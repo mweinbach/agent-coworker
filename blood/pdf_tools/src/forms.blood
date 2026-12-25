@@ -1,0 +1,457 @@
+/// AcroForm dictionaries, widgets and normal appearance streams. Form actions are read as
+/// data. Neither document scripts nor calculation triggers run on the tool thread.
+namespace pdf_tools
+
+struct FormIndex {
+    fields: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    widgets: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new<u64, Vec<u64>>(),
+    pages: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>(),
+    parents: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>(),
+    work: u64 = 0,
+}
+
+fn Book.form(d: Book) -> u64 { d.get(d.root, "AcroForm") }
+
+fn Book.form_index(d: Book) -> FormIndex fails { tool_core.Error } {
+    let map = FormIndex {}
+    let form = d.form()
+    if form == 0 { return map }
+    if d.get(form, "XFA") != 0 { fail tool_core.error("This tool needs a standard AcroForm, without XFA.") }
+    for i in 0..d.pages.len() {
+        let list = d.items(d.pages[i], "Annots")
+        map.work += list.len
+        if map.work > OBJECT_LIMIT { fail tool_core.error(TOO_BIG) }
+        for id in list { if d.tag(id, "Subtype") == "Widget" { map.pages.insert(id, i) } }
+    }
+    let todo: Vec<(u64, str, u64, u64)> = []
+    for root in d.items(form, "Fields") { todo.push((root, "", 0, 0)) }
+    while !todo.is_empty() {
+        let (id, prefix, depth, parent) = todo.pop() ?? (0u64, "", 0u64, 0u64)
+        if id == 0 || map.parents.contains(id) { fail tool_core.error("Circular or duplicate PDF form field.") }
+        if depth > 32 || map.parents.len() > 8000 || prefix.len() > 4096 { fail tool_core.error(TOO_BIG) }
+        map.parents.insert(id, parent)
+        let own = d.text(id, "T")
+        let key = if prefix.is_empty() { own } else { "$prefix.$own" }
+        if key.len() > 4096 { fail tool_core.error(TOO_BIG) }
+        let widgets: Vec<u64> = []
+        if d.tag(id, "Subtype") == "Widget" { widgets.push(id) }
+        let subfields = false
+        let kids = d.items(id, "Kids")
+        map.work += kids.len
+        if map.work > OBJECT_LIMIT { fail tool_core.error(TOO_BIG) }
+        for kid in kids {
+            if d.tag(kid, "Subtype") == "Widget" && d.get(kid, "T") == 0 { widgets.push(kid) }
+            else { todo.push((kid, key.clone(), depth + 1, id)); subfields = true }
+        }
+        if !subfields || !widgets.is_empty() {
+            if map.fields.contains(key) { fail tool_core.error("Ambiguous PDF field '$key'.") }
+            map.fields.insert(move key, id)
+            map.widgets.insert(id, move widgets)
+        }
+    }
+    map
+}
+
+fn FormIndex.named(f: FormIndex, name: str) -> u64 fails { tool_core.Error } {
+    let .Some(n) = f.fields.get_cloned(name) else { fail tool_core.error("No field named '$name'. List the fields for exact names.") }
+    n
+}
+
+fn Book.field_kind(d: Book, slot: u64) -> str fails { tool_core.Error } {
+    let flags = d.number(d.inherited(slot, "Ff")?, 0.0)
+    let bits = if flags <= 0.0 { 0u64 } else { flags.to_u64() }
+    let kind = d.name_of(d.inherited(slot, "FT")?)
+    match kind {
+        "Tx" => if bits & 4096 != 0 { "text (multiline)" } else { "text" },
+        "Btn" => if bits & 65536 != 0 { "button" } else if bits & 32768 != 0 { "radio" } else { "check" },
+        "Ch" => if bits & 131072 != 0 { "combo" } else if bits & 2097152 != 0 { "list (multiple)" } else { "list" },
+        "Sig" => "signature",
+        _ => "other",
+    }
+}
+
+fn Book.choice_values(d: Book, id: u64) -> Vec<(str, str)> fails { tool_core.Error } {
+    let options = d.items(id, "Opt")
+    if options.len > 2000 { fail tool_core.error(TOO_BIG) }
+    let list: Vec<(str, str)> = []
+    for k in options {
+        let values = d.objects[k].values
+        if values.len() == 2 { list.push((d.value(values[0]), d.value(values[1]))) }
+        else { list.push((d.value(k), d.value(k))) }
+    }
+    list
+}
+
+fn Book.on_state(d: Book, widget: u64) -> str {
+    let normal = d.get(d.get(widget, "AP"), "N")
+    if d.objects[normal].kind == .Dict {
+        for key in d.objects[normal].entries.keys_cloned() { if key != "Off" { return key.clone() } }
+    }
+    "Yes"
+}
+
+fn Book.described_field(d: Book, name: str, id: u64, f: FormIndex) -> std.json.Value fails { tool_core.Error } {
+    let widgets: Vec<std.json.Value> = []
+    let kind = d.field_kind(id)?
+    let text = d.value(d.inherited(id, "V")?)
+    let flags = d.number(d.inherited(id, "Ff")?, 0.0).to_i64()
+    let value = if kind == "check" { loose.flag(!text.is_empty() && text != "Off" && text != "No") }
+        else if kind == "signature" { jt(if d.get(id, "V") != 0 { "signed" } else { "" }) }
+        else if flags & 8192 != 0 { jt("[password]") }
+        else if d.objects[d.get(id, "V")].kind == .Array { loose.list([jt(d.value(x)) for x in d.items(id, "V")]) }
+        else { jt(text) }
+    let list = f.widgets.get_cloned(id) ?? []
+    if list.len() > 1000 { fail tool_core.error(TOO_BIG) }
+    for slot in list {
+        let .Some(index) = f.pages.get_cloned(slot) else { fail tool_core.error("A widget is missing its page.") }
+        let g = d.geometry(d.pages[index])?
+        let rect = g.top.box(d.rect(d.get(slot, "Rect"))?)
+        let o = loose.object([("page", jn(index+1)), ("rect", rect.json())])
+        if kind == "check" || kind == "radio" { o = changed(o, "on", jt(d.on_state(slot))) }
+        if d.dim(slot, "F") & 2 != 0 { o = changed(o, "hidden", loose.flag(true)) }
+        widgets.push(move o)
+    }
+    let result = loose.object([("name", jt(name)), ("kind", jt(kind)), ("value", value), ("widgets", loose.list(widgets))])
+    let options = d.choice_values(id)?
+    if !options.is_empty() { result = changed(result, "options", loose.list([loose.object([("value", jt(k)), ("text", jt(v))]) for (k,v) in options])) }
+    for (bit, key) in [(1u64,"read_only"),(2,"required"),(4,"no_export")] {
+        if flags & bit.to_i64() != 0 { result = changed(result, key, loose.flag(true)) }
+    }
+    let label = d.text(id, "TU")
+    if !label.is_empty() { result = changed(result, "label", jt(label)) }
+    result
+}
+
+fn Book.list_fields(d: Book, f: FormIndex) -> std.json.Value fails { tool_core.Error } {
+    let fields: Vec<std.json.Value> = []
+    let bytes: u64 = 0
+    for (name, id) in f.fields.entries_cloned() {
+        if fields.len() >= 1000 { break }
+        let v = d.described_field(name, id, f)?
+        bytes += v.encode().len()
+        if bytes > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+        fields.push(move v)
+    }
+    let result = loose.object([("fields", loose.list(fields))])
+    if f.fields.len() > 1000 { changed(result, "more", jt("only the first 1000 fields")) } else { result }
+}
+
+fn Book.widget(mut d: Book, field_id: u64, a: std.json.Value, show: str) -> u64 fails { tool_core.Error } {
+    let i = d.page(a)?
+    let page = d.pages[i]
+    let id = d.add_annotation(page, d.geometry(page)?, "Widget", rectangle(a, "rect")?)?
+    d.set(id, "Parent", field_id)
+    d.put_int(id, "F", if flag(a, "hidden", false) { 2 } else { 4 })
+    if show != "" { d.put_name(id, "CoworkOn", show) }
+    d.push(field_id, "Kids", id)?
+    id
+}
+
+fn Book.update_widget(mut d: Book, f: u64, id: u64, look: std.json.Value) fails { tool_core.Error } {
+    let b = d.rect(d.get(id, "Rect"))?
+    let (w,h) = (b.w(), b.h())
+    check_size(w, h)?
+    let subtype = d.field_kind(f)?
+    let value = d.value(d.inherited(f, "V")?)
+    if value.len() > 32768 { fail tool_core.error("This value is too long for a form.") }
+    let ink = color(look, "color", drawing.BLACK)?
+    let fill = color(look, "fill", drawing.WHITE)?
+    let base = "q ${pdf_color(fill)} rg 0 0 ${decimal(w)} ${decimal(h)} re f 0 G 0.8 w 0.5 0.5 ${decimal(w-1.0)} ${decimal(h-1.0)} re S Q\n"
+    if subtype == "check" || subtype == "radio" {
+        let on = d.on_state(id)
+        d.set(id, "CoworkOn", 0)
+        let off = d.appearance(w, h, base)
+        let side = std.f64.min(w,h)
+        let size = decimal(side - 1.0)
+        let shown = d.appearance(w, h, "${base}q ${pdf_color(ink)} RG 1.5 w 1 1 m $size $size l $size 1 m 1 $size l S Q\n")
+        let normal = d.dict()
+        d.set(normal, on, shown)
+        d.set(normal, "Off", off)
+        d.normal(id, normal)
+        d.put_name(id, "AS", if value == on { on } else { "Off" })
+    } else if subtype != "signature" {
+        let size = std.f64.clamp(scalar(look, "font_size", 0.62 * h), 4.0, std.f64.min(h * 0.85, 72.0))
+        let caption = if subtype == "button" { d.text(f, "TU") }
+            else if d.dim(f, "Ff") & 8192 != 0 { "*".repeat(value.char_count()) } else { value }
+        let form = d.caption(w, h, caption, size, ink)?
+        let code = std.bytes.of_str(base)
+        code.append_copy(d.objects[form].bytes)
+        d.objects[form].bytes = move code
+        d.normal(id, form)
+    }
+}
+
+fn Book.field_value(mut d: Book, id: u64, widgets: [u64], value: std.json.Value) fails { tool_core.Error } {
+    let kind = d.field_kind(id)?
+    if d.dim(id, "Ff") & 1 != 0 { fail tool_core.error("This field is read-only.") }
+    if kind == "radio" || kind == "check" {
+        let enabled = if kind == "check" {
+            let .Some(on) = value.as_bool() else { fail tool_core.error("A check box needs true or false.") }
+            if widgets.len == 0 { fail tool_core.error("This check box needs a widget.") }
+            if on { d.on_state(widgets[0]) } else { "Off" }
+        } else { value.as_str() ?? "" }
+        if enabled != "Off" && !(widgets.any { widget => d.on_state(widget) == enabled }) { fail tool_core.error("There is no such button value.") }
+        d.put_name(id, "V", enabled)
+        return
+    }
+    if kind == "signature" || kind == "button" || kind == "other" { fail tool_core.error("Cannot set this type of form field.") }
+    let options = d.choice_values(id)?
+    let requested: Vec<str> = if value is .List { .. } { [v.as_str() ?? "" for v in loose.items_of(value)] }
+        else if value.as_str() is .Some(s) { [s] } else { fail tool_core.error("This field takes text or a choice.") }
+    if requested.is_empty() || requested.len() > 500 || requested.len() > 1 && kind != "list (multiple)" {
+        fail tool_core.error("That number of values isn't valid for this field.")
+    }
+    let limit = d.dim(id, "MaxLen")
+    let valid: Vec<u64> = []
+    for text in requested {
+        if text.len() > 32768 || (limit > 0 && text.char_count() > limit) { fail tool_core.error("This text is too long for the field.") }
+        if !options.is_empty() && d.dim(id, "Ff") & 262144 == 0 && !(options.any { entry => entry.0 == text }) {
+            fail tool_core.error("No such option. Check the field's choices first.")
+        }
+        valid.push(d.string(text))
+    }
+    if valid.len() == 1 { d.set(id, "V", valid[0]) } else { d.put_list(id, "V", move valid) }
+    d.set(id, "I", 0)
+}
+
+fn Book.field_style(mut d: Book, id: u64, spec: std.json.Value) fails { tool_core.Error } {
+    let bits = d.dim(id, "Ff")
+    for (flag_name, bit) in [("read_only", 1u64), ("required", 2), ("no_export", 4), ("multi", 2097152), ("editable", 262144)] {
+        if args_present(spec, flag_name) {
+            if flag(spec, flag_name, false) { bits |= bit } else { bits &= ~bit }
+        }
+    }
+    d.put_int(id, "Ff", bits)
+    if args_present(spec, "label") { d.put_text(id, "TU", string(spec, "label")) }
+    if args_present(spec, "max_len") {
+        let length = integer(spec, "max_len", 0)
+        if length > 32768 { fail tool_core.error("Form field length is too large.") }
+        d.put_int(id, "MaxLen", length)
+    }
+    if args_present(spec, "options") {
+        let options = require_list(spec, "options", 1000)?
+        let list: Vec<u64> = []
+        for item in options {
+            if item.as_str() is .Some(s) { list.push(d.string(s)) }
+            else {
+                let a = d.string(required(item, "value")?)
+                let b = d.string(required(item, "text")?)
+                list.push(d.array([a,b]))
+            }
+        }
+        d.put_list(id, "Opt", move list)
+    }
+}
+
+fn Book.field_result(d: Book, f: u64, kind: str) -> std.json.Value fails { tool_core.Error } {
+    let all = d.form_index()?
+    let value = d.described_field(d.text(f, "T"), f, all)?
+    loose.object([(kind.clone(), jn(1)), ("field", value)])
+}
+
+fn Book.add_field(mut d: Book, args: std.json.Value, scripts: std.json.Value, files: Inputs) -> std.json.Value fails { tool_core.Error } {
+    let name = required(args, "name")?
+    if name.contains(".") || name.len() > 1000 { fail tool_core.error("Give a short, unique field name without dots.") }
+    if d.form_index()?.fields.contains(name) { fail tool_core.error("A field called '$name' already exists.") }
+    let form = d.child(d.root, "AcroForm")?
+    let id = d.link()
+    d.put_text(id, "T", name)
+    let kind = required(args, "kind")?
+    let (ft, bits) = match kind {
+        "text" => ("Tx", 0u64), "multiline" => ("Tx", 4096u64), "password" => ("Tx", 8192u64), "comb" => ("Tx", 16777216u64),
+        "checkbox" => ("Btn", 0u64), "radio" => ("Btn", 32768u64), "button" => ("Btn", 65536u64),
+        "combo" => ("Ch", 131072u64), "list" => ("Ch", 0u64), "signature" => ("Sig", 0u64),
+        _ => fail tool_core.error("Unknown form field kind '$kind'."),
+    }
+    if args_present(args, "image") && kind != "button" { fail tool_core.error("Set image on a push button.") }
+    d.put_name(id, "FT", ft)
+    d.put_int(id, "Ff", bits)
+    d.put_text(id, "DA", "/Helv 11 Tf 0 g")
+    if args_present(args, "default") { d.put_text(id, "DV", string(args, "default")) }
+    d.push(form, "Fields", id)?
+    let slots: Vec<u64> = []
+    if kind == "radio" {
+        for e in require_list(args, "radio_options", 100)? { slots.push(d.widget(id, e, required(e, "value")?)?) }
+    } else { slots.push(d.widget(id, args, if kind == "checkbox" { "Yes" } else { "" })?) }
+    if kind == "checkbox" { d.field_value(id, slots, loose.flag(flag(args, "checked", false)))? }
+    d.field_style(id, args)?
+    if args_present(args, "value") { d.field_value(id, slots, field(args, "value"))? }
+    for w in slots { d.update_widget(id, w, field(args, "look"))? }
+    if kind == "button" && args_present(args,"image") {
+        let icon = d.button_icon(args,files)?
+        for w in slots { d.button_face(w,icon)? }
+    }
+    d.field_scripts(id, scripts)?
+    d.field_result(id, "added")?
+}
+
+fn Book.fill(mut d: Book, a: std.json.Value, f: FormIndex) -> std.json.Value fails { tool_core.Error } {
+    let .Object { keys, values } = field(a, "values") else { fail tool_core.error("Provide values by field name.") }
+    if keys.len() == 0 || keys.len() > 500 { fail tool_core.error("Fill accepts 1 to 500 fields.") }
+    if !flag(a, "no_scripts", false) && d.has_form_actions(f) {
+        fail tool_core.error("This form has actions. Automatic calculation is unavailable here. Use no_scripts only if static values suffice.")
+    }
+    for n in 0..keys.len() {
+        let slot = f.named(keys[n])?
+        let widgets = f.widgets.get_cloned(slot) ?? []
+        d.field_value(slot, widgets, values[n])?
+        for widget in widgets { d.update_widget(slot, widget, .Null)? }
+    }
+    loose.object([("filled", jn(keys.len()))])
+}
+
+fn Book.bake(mut d: Book, page: u64, widget: u64) fails { tool_core.Error } {
+    if d.dim(widget, "F") & 35 != 0 { return }
+    let form = d.get(d.get(widget, "AP"), "N")
+    if d.objects[form].kind == .Dict { form = d.get(form, d.tag(widget, "AS")) }
+    if d.objects[form].kind != .Stream { fail tool_core.error("A form widget lacks a printable appearance. Fill it or edit it before flattening.") }
+    let src = d.transform(form).box(d.rect(d.get(form, "BBox"))?)
+    let dst = d.rect(d.get(widget, "Rect"))?
+    if src.w() <= 0.0 || src.h() <= 0.0 { fail tool_core.error("Invalid form appearance size.") }
+    let resource = d.indirect(form)
+    let key = d.resource(page, "XObject", resource)?
+    let (x, y) = (dst.w() / src.w(), dst.h() / src.h())
+    let m = Matrix { a: x, d: y, e: dst.x0 - x * src.x0, f: dst.y0 - y * src.y0 }
+    d.overlay(page, "q ${m.code()}/$key Do Q\n", false)?
+}
+
+/// Remove only selected widgets. If a leaf loses its last widget, prune the empty
+/// hierarchy. Never touch a signature field that has a signed value.
+fn Book.prune_fields(mut d: Book, op: str, args: std.json.Value, f: FormIndex) -> std.json.Value fails { tool_core.Error } {
+    let names: Vec<str> = if args_present(args, "names") { words(args, "names")? } else if loose.text_at(args, "name") is .Some(k) { [k.clone()] } else { [] }
+    if names.is_empty() && op == "delete" { fail tool_core.error("Give field names to delete.") }
+    let picked = d.selection(args, "pages", true)?
+    let mask = Vec.filled(d.pages.len(), false)
+    for i in picked { mask[i] = true }
+    let gone: u64 = 0
+    let removed: Vec<std.json.Value> = []
+    let all = if names.is_empty() { f.fields.keys_cloned() } else { names }
+    for name in all {
+        let id = f.named(name)?
+        if d.field_kind(id)? == "signature" && d.get(id, "V") != 0 { fail tool_core.error("This form contains a digital signature.") }
+        let kids = f.widgets.get_cloned(id) ?? []
+        let keep: u64 = 0
+        for kid in kids {
+            let .Some(i) = f.pages.get_cloned(kid) else { fail tool_core.error("No page for this form widget.") }
+            if op == "flatten" && !mask[i] { keep += 1; continue }
+            let page = d.pages[i]
+            if op == "flatten" { d.bake(page, kid)? }
+            d.unlink(page, "Annots", kid)
+            if kid != id { d.unlink(id, "Kids", kid) }
+            gone += 1
+        }
+        if keep == 0 {
+            let parent = f.parents.get_cloned(id) ?? 0
+            if parent > 0 { d.unlink(parent, "Kids", id) } else { d.unlink(d.form(), "Fields", id) }
+            d.unlink(d.form(), "CO", id)
+            removed.push(jt(name))
+        }
+    }
+    if gone == 0 { fail tool_core.error("No fields matched.") }
+    if op == "flatten" { loose.object([("flattened", jn(gone))]) }
+    else { loose.object([("deleted", jn(removed.len())), ("names", loose.list(removed))]) }
+}
+
+fn Book.patch_field(mut d: Book, f: FormIndex, a: std.json.Value, scripts: std.json.Value, files: Inputs) -> std.json.Value fails { tool_core.Error } {
+    let name = required(a, "name")?
+    let id = f.named(name)?
+    if d.field_kind(id)? == "signature" && d.get(id, "V") != 0 { fail tool_core.error("Cannot edit a signed field.") }
+    let widgets = f.widgets.get_cloned(id) ?? []
+    let first = if widgets.is_empty() { 0u64 } else { widgets[0] }
+    if a.get_view("image").is_some() && d.field_kind(id)? != "button" { fail tool_core.error("Set image on a push button.") }
+    let edit_icon = a.get_view("image").is_some()
+    let icon = if edit_icon && !field(a, "image").is_null() { d.button_icon(a, files)? } else { 0u64 }
+    if args_present(a, "rename") {
+        let new_name = required(a, "rename")?
+        if f.fields.contains(new_name) || new_name.contains(".") { fail tool_core.error("The new name must be unique and not contain '.'.") }
+        d.put_text(id, "T", new_name)
+    }
+    if args_present(a, "rect") {
+        if first == 0 { fail tool_core.error("No widget for this field.") }
+        let g = d.geometry(d.pages[f.pages.get_cloned(first) ?? 0])?
+        d.put_numbers(first, "Rect", g.pdf.box(rectangle(a, "rect")?).rect())
+    }
+    d.field_style(id, a)?
+    for item in widgets {
+        if args_present(a, "hidden") { d.put_int(item, "F", if flag(a, "hidden", false) { 2 } else { 4 }) }
+        d.update_widget(id, item, field(a, "look"))?
+        if edit_icon { d.button_face(item,icon)? }
+        else if d.field_kind(id)? == "button" {
+            let prior = d.get(d.get(item, "MK"), "I")
+            if prior != 0 { d.button_face(item,prior)? }
+        }
+    }
+    d.field_scripts(id, scripts)?
+    d.field_result(id, "edited")?
+}
+
+fn Book.add_widget(mut d: Book, name: str, a: std.json.Value, f: FormIndex) -> std.json.Value fails { tool_core.Error } {
+    let slot = f.named(name)?
+    if d.tag(slot, "Subtype") == "Widget" {
+        let parent = d.link()
+        let root = d.form()
+        let from = d.items(root, "Fields")
+        let list: Vec<u64> = [if x == slot { parent } else { x } for x in from]
+        if d.get(slot, "Parent") != 0 { fail tool_core.error("Additional widgets on nested merged fields aren't supported.") }
+        for key in ["T","FT","V","DV","Ff","TU","DA","Opt","MaxLen","AA"] {
+            let v = d.get(slot, key)
+            if v != 0 { d.set(parent, key, v); d.set(slot, key, 0) }
+        }
+        d.set(slot, "Parent", parent)
+        d.put_list(parent, "Kids", [slot])
+        d.put_list(root, "Fields", move list)
+        slot = parent
+    }
+    if d.field_kind(slot)? == "radio" { fail tool_core.error("Add all radio widgets as radio_options.") }
+    let widget = d.widget(slot, a, "")?
+    d.update_widget(slot, widget, field(a, "look"))?
+    let result = changed(d.field_result(slot, "added")?, "widget", jt(d.id(widget)))
+    changed(result, "page", jn(d.page(a)?+1))
+}
+
+fn Book.forms(mut d: Book, op: str, args: std.json.Value, files: Inputs) -> std.json.Value fails { tool_core.Error } {
+    let index = d.form_index()?
+    match op {
+        "list" => d.list_fields(index)?,
+        "add" => {
+            let spec = field(args, "field")
+            let scripts = if args_present(spec, "scripts") { field(spec, "scripts") } else { field(args, "scripts") }
+            for key in ["image","image_page","hidden"] {
+                if !args_present(spec,key) && args_present(args,key) { spec = changed(spec,key,field(args,key)) }
+            }
+            d.add_field(spec, scripts, files)?
+        },
+        "fill" => d.fill(args, index)?,
+        "edit" => d.patch_field(index, args, field(args, "scripts"), files)?,
+        "add_widget" => d.add_widget(required(args, "name")?, args, index)?,
+        "flatten" | "delete" => d.prune_fields(op, args, index)?,
+        "tab_order" => {
+            let pages = d.selection(args, "pages", true)?
+            let order = required(args, "order")?
+            let mode = match order {
+                "row" | "r" => "R", "column" | "col" | "c" => "C", "structure" | "s" => "S",
+                _ => fail tool_core.error("Give row, column or structure."),
+            }
+            for i in pages { let p = d.pages[i]; d.put_name(p, "Tabs", mode) }
+            loose.object([("pages", jn(pages.len())), ("tabs", jt(order))])
+        },
+        "set_calculation_order" => {
+            let form = d.child(d.root, "AcroForm")?
+            let names: Vec<str> = if many(args, "fields").is_empty() { [] } else { words(args, "fields")? }
+            let targets: Vec<u64> = []
+            for n in names { targets.push(index.named(n)?) }
+            if targets.is_empty() { d.set(form, "CO", 0) } else { d.put_list(form, "CO", move targets) }
+            loose.object([("fields", field(args, "fields")), ("cleared", loose.flag(names.is_empty()))])
+        },
+        "set_script" => {
+            let name = required(args, "name")?
+            let id = index.named(name)?
+            let event = required(args, "event")?
+            let clear = flag(args, "remove", false)
+            let body = if clear { "" } else { code_input(args, files)? }
+            d.field_event(id, event, body, clear)?
+            loose.object([("name", jt(name)), ("event", jt(event)), ("removed", loose.flag(clear))])
+        },
+        _ => fail tool_core.error("Unknown pdf_forms operation '$op'."),
+    }
+}

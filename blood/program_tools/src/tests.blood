@@ -1,0 +1,283 @@
+/// The Host is outside the dispatcher, exactly as in a turn in the harness. Even the fake tools
+/// use the common prechecks and validation, so tests can't accidentally exercise a side entrance.
+namespace program_tools
+
+fn sample_tools() -> Vec<inference.ToolDefinition> {
+    [
+        tool_core.definition("read", "Return the given string.", r#"{"type":"object","additionalProperties":false,"properties":{"filePath":{"type":"string"}},"required":["filePath"]}"#),
+        tool_core.definition("write", "Write the file.", r#"{"type":"object","properties":{"filePath":{"type":"string"},"content":{"type":"string"}},"required":["filePath","content"]}"#),
+        tool_core.definition("mcp__docs__fetch", "Look up an article", r#"{"type":"object","properties":{"page":{"type":"integer"}}}"#),
+        tool_core.definition("mcpCall", "Pass on.", "{}"),
+        tool_core.definition("html_preview", "A pixel", r#"{"type":"object","properties":{"html":{"type":"string"}}}"#),
+        tool_core.definition("html_render", "Show HTML.", r#"{"type":"object","properties":{"title":{"type":"string"},"height":{"type":"integer"},"html":{"type":"string"}},"required":["title","height"]}"#),
+        tool_core.definition("AskUserQuestion", "Find out what the user wants.", r#"{"type":"object","properties":{"question":{"type":"string"}}}"#),
+    ]
+}
+
+priv layer SampleTools: Dispatch needs { tool_core.Host, std.sys.Clock } {
+    fn parallel_read(name: str) -> bool { name == "read" }
+    fn dispatch(ctx: tool_core.Context, name: str, args: std.json.Value, move child: Child) -> Result<tool_core.Output, tool_core.Error> {
+        provide { Nested(move child) } { try fake(ctx, name, args) }
+    }
+}
+
+priv fn fake(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs { tool_core.Host } fails { tool_core.Error } {
+    tool_core.before(name)?
+    for tool in sample_tools() {
+        if name != tool.name { continue }
+        let input = tool_core.validate(tool.parameters, args)?
+        match name {
+            "read" => return tool_core.text(tool_core.required(input, "filePath")?)
+            "html_preview" => return .Content([.Text { text: "pixel" }, tool_core.image("image/png", "YWJj")])
+            "AskUserQuestion" => {
+                if tool_core.Host.ask(args) is .Ok(answer) { return .Json(answer) }
+                fail tool_core.error(tool_core.ABORTED)
+            }
+            _ => return .Json(input)
+        }
+    }
+    fail tool_core.error("No such tool in ${ctx.session_id}")
+}
+
+fn sample_context() -> tool_core.Context {
+    let c = tool_core.Context.local("/not-used", "/not-used")
+    c.supports_images = true
+    c.call_id = "parent"
+    c
+}
+
+fn go(name: str, args: std.json.Value) -> tool_core.Output needs { Turn } fails { tool_core.Error } {
+    run(sample_context(), name, args)?
+}
+
+fn script(code: str) -> std.json.Value needs { Turn } fails { tool_core.Error } {
+    go("codeMode", loose.object([("code", loose.text(code))]))?.value()
+}
+
+test "a real program suspends, calls the permitted tools and returns their values" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, tool_core.NoHost, SampleTools } {
+        let tools = sample_tools()
+        let plan = inference.ToolPlan { path: .OurCode, behind: ["mcp__docs__fetch"] }
+        let opts = code_mode.CodeModeSetup { can_wait: true }
+        let defs = definitions(plan, tools, opts)
+        assert [t.name.clone() for t in defs] == ["codeMode", "codeModeWait"]
+        let done = with_turn<Option<str>>(plan, tools, [], opts) { move slot =>
+            provide { Active(move slot) } {
+                let ran = try script(r#"const x: string = await tools.read("hi"); return [x, (await tools.search("read")).tools[0].name]"#)
+                match ran {
+                    .Ok(out) => .Some(out.encode())
+                    .Err(e) => .Some(e.message.clone())
+                }
+            }
+        }
+        std.test.assert_msg(done == .Some(r#"["hi","read"]"#), done ?? "No result")
+    }
+}
+
+
+/// Rust parity with cowork-tools/tests/integration/code_mode_rich_result_tests.rs and
+/// cowork-js-vm/tests/integration. Test the rich round trip through the VM, including
+/// a real child returning both a caption and inline bytes.
+test "program returns rich text and native pictures, with exact wrappers and model gating" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, tool_core.NoHost, SampleTools } {
+        let setup = code_mode.CodeModeSetup {}
+        let done = with_turn<Result<(), tool_core.Error>>(inference.ToolPlan { path: .OurCode }, sample_tools(), [], setup) { move slot =>
+            provide { Active(move slot) } { try exercise_content() }
+        }
+        assert done is .Ok(_)
+    }
+}
+
+priv fn exercise_content() needs { Turn } fails { tool_core.Error } {
+    let call = loose.object([("code", loose.text("return await tools.html_preview({html:'<p>Pixel</p>'})"))])
+    let rich = go("codeMode", call)?
+    let .Content(parts) = rich else { fail tool_core.error(rich.value().encode()) }
+    assert parts.len() == 2 && parts[0] == .Text { text: "pixel" } && parts[1] == tool_core.image("image/png", "YWJj")
+    let text_only = sample_context()
+    text_only.supports_images = false
+    assert run(text_only, "codeMode", call)? is .Json(_)
+    for code in [
+        r#"return [{type:"image",mimeType:"image/png",data:"YWJj"}]"#,
+        r#"return {type:"content",content:[{type:"text",text:"see"},{type:"image",mimeType:"image/png",data:"YWJj"}]}"#,
+        r#"return {parts:[{type:"text",text:"hi"}]}"#,
+        r#"return {parts:[{type:"media",kind:"image",source:{type:"base64",mime_type:"image/png",data:"YWJj"}}]}"#,
+    ] {
+        assert go("codeMode", loose.object([("code", loose.text(code))]))? is .Content(_)
+    }
+    for code in [
+        r#"return {nested: await tools.html_preview({html:"<p>...</p>"})}"#,
+        r#"return {parts:[{type:"text",text:"ok"}],note:true}"#,
+        r#"return {parts:[]}"#,
+        r#"return []"#,
+        r#"return [1,2,3]"#,
+        r#"return {parts:[{type:"media",kind:"image",source:{type:"url",url:"https://invalid.test",mime_type:"image/png"}}]}"#,
+        r#"return {parts:[{type:"media",kind:"image",source:{type:"fileRef",path:"local.png",mime_type:"image/png"}}]}"#,
+        r#"return [{type:"text",text:"x"},{type:"video"}]"#,
+        r#"return [{type:"image",data:"",mimeType:"image/png"}]"#,
+        r#"return [{type:"image",data:"not a picture%",mimeType:"image/png"}]"#,
+        r#"return [{type:"image",data:"YWJj",mimeType:"image/png\nOther: bad"}]"#,
+        r#"return [{type:"image",data:"YWJj",mimeType:"audio/ogg"}]"#,
+    ] { assert go("codeMode", loose.object([("code", loose.text(code))]))? is .Json(_) }
+}
+
+test "helper plan separates provider discoveries from local and preserves load failures" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, tool_core.NoHost, SampleTools } {
+        for path in [inference.ToolPath.Direct, .OurCode, .ProviderCode, .OurSearch, .ProviderSearch, .Program] {
+            let tools = sample_tools()
+            let p = inference.ToolPlan { path, behind: ["mcp__docs__fetch", "write"] }
+            let options = code_mode.CodeModeSetup { can_wait: true }
+            let defs = definitions(p, tools, options)
+            assert [d.name.clone() for d in defs] == p.helpers()
+            let errors = [code_mode.ServerError { server: "old", error: "offline" }]
+            let done = with_turn<Result<(), tool_core.Error>>(p, tools, errors, options) { move slot =>
+                provide { Active(move slot) } { try check_search_plan(path) }
+            }
+            assert done is .Ok(_)
+        }
+    }
+}
+
+priv fn check_search_plan(path: inference.ToolPath) needs { Turn } fails { tool_core.Error } {
+    let query = loose.object([("namespace", loose.text("docs")), ("includeSchema", loose.flag(false))])
+    let denied = loose.object([("name", loose.text("read"))])
+    if path is .OurSearch {
+        let page = go("toolSearch", query)?.value()
+        assert page.encode().contains("offline") && page.encode().contains("mcp__docs__fetch")
+        assert !page.encode().contains("inputSchema")
+        assert activated() == ["mcp__docs__fetch"]
+        let args = loose.object([("filePath", loose.text("sample")), ("content", loose.text("yes"))])
+        let req = loose.object([("name", loose.text("write")), ("arguments", args.clone())])
+        assert go("toolCall", req)?.value() == args
+        assert activated() == ["mcp__docs__fetch", "write"]
+        assert (try go("toolCall", denied)).is_err()
+        assert (try script("return 42")).is_err()
+    } else {
+        assert (try go("toolSearch", query)).is_err()
+        assert (try go("toolCall", denied)).is_err()
+        if path is .OurCode {
+            let v = script(r#"const page = await tools.search({ namespace:"docs", limit:1, includeSchema:false });
+                const t=page.tools[0];
+                return [page.errors[0].error, t.call.includes("mcp__docs__fetch"), t.inputSchema === undefined, await tools[t.name]({page:5})];"#)?
+            assert v.encode() == r#"["offline",true,true,{"page":5}]"#
+            assert activated().is_empty()
+        } else { assert (try script("return true;")).is_err() }
+    }
+}
+
+test "codeModeWait yields, polls, joins and consumes a distinct bounded cell once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, tool_core.NoHost, SampleTools } {
+        let checked = with_turn<Result<(), tool_core.Error>>(
+            inference.ToolPlan { path: .OurCode }, sample_tools(), [], code_mode.CodeModeSetup { can_wait: true },
+        ) { move slot => provide { Active(move slot) } { try check_cells() } }
+        assert checked is .Ok(_)
+    }
+}
+
+fn launch(code: str) -> std.json.Value needs { Turn } fails { tool_core.Error } {
+    let args = loose.object([("code", loose.text(code)), ("yieldMs", std.json.Value.from_u64(0))])
+    go("codeMode", args)?.value()
+}
+
+fn wait_args(id: str) -> std.json.Value { loose.object([("cellId", loose.text(id))]) }
+
+priv fn check_cells() needs { Turn } fails { tool_core.Error } {
+    let first = launch("return 42;")?
+    assert pending() && handles("write")
+    let key = tool_core.required(first, "cellId")?
+    assert (try launch("return 1;")).is_err()
+    assert (try go("codeModeWait", wait_args("wrong"))).is_err()
+    assert (try go("read", loose.object([]))).is_err()
+    let one = go("codeModeWait", wait_args(key))?
+    assert one.value().as_u64() == .Some(42)
+    assert !pending()
+    assert (try go("codeModeWait", wait_args(key))).is_err()
+    let second = launch("while (true) {}")?
+    let another = tool_core.required(second, "cellId")?
+    assert key != another
+    let poll = loose.object([("cellId", loose.text(another)), ("yieldMs", std.json.Value.from_u64(1))])
+    assert go("codeModeWait", poll)?.value() == second
+    let end = loose.object([("cellId", loose.text(another)), ("terminate", loose.flag(true))])
+    assert loose.text_at(go("codeModeWait", end)?.value(), "status") == .Some("cancelled")
+    assert !pending() && (try go("codeModeWait", poll)).is_err()
+    assert script("return 13;")?.as_u64() == .Some(13)
+}
+
+test "only approved tools can run, dynamic calls and toolCall cannot redispatch a helper" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, tool_core.NoHost, SampleTools } {
+        let opts = code_mode.CodeModeSetup {}
+        let plan = inference.ToolPlan { path: .OurCode }
+        let direct = sample_tools()
+        let removed = [t.clone() for t in direct if t.name != "write"]
+        let extra = definitions(plan, removed, opts)
+        assert extra.len() == 1 && !extra[0].parameters.encode().contains("yieldMs")
+        assert !extra[0].description.contains("tools.write") && !extra[0].description.contains("tools.mcpCall")
+        let checked = with_turn<Result<(), tool_core.Error>>(plan, removed, [], opts) { move slot =>
+            provide { Active(move slot) } { try check_permissions() }
+        }
+        if checked is .Err(e) { std.test.fail_msg(e.message) }
+        assert checked.is_ok()
+    }
+}
+
+priv fn check_permissions() needs { Turn } fails { tool_core.Error } {
+    let v = script(r#"const tests = [
+      tools.call("write",{filePath:"sample",content:"no"}),tools.call("mcpCall",{}),tools.call("toolCall",{}),tools.call("codeMode",{}),
+      tools.call("codeModeWait",{}),tools.call("prototype",{}),tools.call("__proto__",{}),
+      tools.call("read",3),tools.read({filePath:5}),tools.search({query:"read",includeSchema:42}),
+      tools.read("a","b"),tools.read({filePath:"a",file_path:"b"}),tools.call("read",{filePath:"allowed"})
+    ];
+    const done = await Promise.allSettled(tests);
+    const ok = done.filter(x=>x.status==="fulfilled");
+    return [ok.length,ok[0].value, (await tools.search("*")).tools.some(t=>t.name==="mcpCall"), Object.keys(tools).includes("write")];"#)?
+    if v.encode() != r#"[1,"allowed",false,false]"# { fail tool_core.error("Unexpected answers ${v.encode()}") }
+    let .Err(_) = try launch("return false;") else { fail tool_core.error("An unavailable cell was started") }
+    assert !pending()
+    assert (try script("return await tools.read({filePath:'x',other:true})")).is_err()
+    assert (try script("return await tools.search({query:'x', offset:-1})")).is_err()
+    assert (try go("codeModeWait", wait_args("missing"))).is_err()
+    let caught = script(r#"try { await tools.read({filePath:1}) } catch(e) { return String(e.message); }"#)?
+    if (caught.as_str() ?? "").is_empty() { fail tool_core.error("Call error wasn't available to the program: ${caught.encode()}") }
+}
+
+test "the session holding the cell is the only one who can touch it" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, tool_core.NoHost, SampleTools } {
+        let setup = code_mode.CodeModeSetup { can_wait: true }
+        let done = with_turn<Result<(), tool_core.Error>>(inference.ToolPlan { path: .OurCode }, sample_tools(), [], setup) { move owner =>
+            provide { Active(move owner) } { try check_stop() }
+        }
+        if done is .Err(e) { std.test.fail_msg(e.message) }
+        assert done.is_ok()
+    }
+}
+
+priv fn check_stop() needs { Turn } fails { tool_core.Error } {
+    let initial = launch("for(;;) {}")?
+    let id = tool_core.required(initial, "cellId")?
+    let other = sample_context()
+    other.session_id = "another"
+    assert (try run(other, "codeModeWait", wait_args(id))).is_err()
+    assert pending()
+    cancel()
+    assert !pending()
+    assert script("return 'ok';")? == loose.text("ok")
+    let _ = launch("while (true) { }")?
+    // No final poll, with_turn itself must join it.
+}
+
+
+test "an inline scheduler runs ordinary programs and rejects yielding without starting work" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, tool_core.NoHost, SampleTools } {
+        let setup = code_mode.CodeModeSetup { can_wait: true }
+        let checked = with_turn<Result<(), tool_core.Error>>(inference.ToolPlan { path: .OurCode }, sample_tools(), [], setup) { move slot =>
+            provide { Active(move slot) } { try inline_example() }
+        }
+        if checked is .Err(e) { std.test.fail_msg(e.message) }
+        assert checked.is_ok()
+    }
+}
+
+priv fn inline_example() needs { Turn } fails { tool_core.Error } {
+    let v = script(r#"return await Promise.all([tools.read("first"), tools.read("last")]);"#)?
+    assert v.encode() == r#"["first","last"]"#
+    assert (try launch("return 7;")).is_err() && !pending()
+}

@@ -364,12 +364,16 @@ echo saved > "$log/saved"
         assert t.heard(0)?[3].encode() == "{\"type\":\"control_request\",\"request_id\":\"cowork-interrupt\",\"request\":{\"subtype\":\"interrupt\"}}"
         assert t.file("saved") == "saved\n" && t.left.is_empty()
         let child = std.num.parse_u64(t.file("child").trim())?
-        let is_gone = false
-        for _ in 0..100 {
-            is_gone = (try std.sys.Process.kill(child, 0)) is .Err(_)
-            if is_gone { break }
-            std.sys.Clock.sleep(std.time.millis(10))
-        }
-        assert is_gone
+        assert child_reaped(child)
+    }
+}
+
+/// The kernel can deliver the signal before it drops the process table entry.
+priv fn child_reaped(child: u64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let start = std.sys.Clock.now()
+    loop {
+        if (try std.sys.Process.kill(child, 0)) is .Err(_) { return true }
+        if std.sys.Clock.now() - start >= 1_000_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
     }
 }

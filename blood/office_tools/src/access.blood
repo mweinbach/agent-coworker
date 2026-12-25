@@ -1,0 +1,183 @@
+/// A file and the snapshot that the user saw before deciding. A saved copy is always a new file.
+namespace office_tools
+
+/// The snapshot and permissions must stay with the bytes until publication. Even for a new file a
+/// macro must run on the bytes shown to the user. The target of a read-only source is empty.
+pub struct BookSource {
+    pub path: str
+    pub output: str = ""
+    pub in_place: bool = false
+    pub bytes: Vec<u8>
+    pub notes: Vec<str> = []
+    pub permission: workbooks.Permission = workbooks.Permission {}
+    priv source: Option<tool_files.Snapshot> = .None
+    priv action: str = ""
+    priv locked: bool = false
+}
+
+fn output_of(args: std.json.Value) -> Option<str> fails { tool_core.Error } {
+    let output = text_arg(args, "output")
+    if output.is_some() == flag(args, "in_place") {
+        fail tool_core.error("Pass either 'output' (a new file) or 'in_place: true'.")
+    }
+    output
+}
+
+fn deny_read_only(ctx: tool_core.Context) fails { tool_core.Error } {
+    if ctx.read_only { fail tool_core.error("Changing files is not allowed in a read-only role.") }
+}
+
+fn new_path(ctx: tool_core.Context, output: str) -> str
+needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    deny_read_only(ctx)?
+    let target = tool_files.snapshot(ctx, output, 0)?
+    if target.exists { fail tool_core.error("${target.path} already exists; pick a new path.") }
+    target.path
+}
+
+fn create(ctx: tool_core.Context, output: str, bytes: [u8]) -> str
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    tool_files.create(ctx, output, bytes, "write")?
+}
+
+fn source_file(ctx: tool_core.Context, file: str, action: str, output: Option<str>) -> BookSource
+needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let in_place = !action.is_empty() && output.is_none()
+    if !action.is_empty() { deny_read_only(ctx)? }
+    let snapshot = if in_place { tool_files.snapshot(ctx, file, MAX_OFFICE_BYTES)? } else { tool_files.read_snapshot(ctx, file, MAX_OFFICE_BYTES)? }
+    if snapshot.truncated { fail tool_core.error("${snapshot.path} is larger than the 100 MiB limit for Office tools.") }
+    let bytes = std.mem.take(mut snapshot.bytes) ?? fail tool_core.error("File not found: ${snapshot.path}")
+    let destination = if output is .Some(name) { new_path(ctx, name)? } else if in_place { snapshot.path.clone() } else { "" }
+    BookSource { path: snapshot.path.clone(), output: destination, in_place, bytes, action: action.clone(), source: .Some(snapshot) }
+}
+
+fn BookSource.approve(s: BookSource, reason: str) -> bool needs { Access } {
+    !s.output.is_empty() && Access.override_restrictions(s.path, s.output, s.action, reason)
+}
+
+/// Only call after a restriction actually prevented a change. Applies to one reviewed operation batch.
+pub fn BookSource.ask_override(mut s: BookSource, reason: str) -> bool needs { Access } {
+    if s.permission.restrictions == .Override || !s.approve(reason) { return false }
+    s.permission.restrictions = .Override
+    s.notes.push("The user approved overriding the workbook restrictions for this change.")
+    true
+}
+
+fn BookSource.require_copy_consent(s: BookSource) needs { Access } fails { tool_core.Error } {
+    if !s.locked || s.output.is_empty() { return }
+    if s.in_place { fail tool_core.error("The file has a password. Pass 'output' with a new name. The original stays locked.") }
+    let why = "The new file will have no password. Allow this unprotected copy?"
+    if !s.approve(why) { fail tool_core.error("Saving an unprotected copy needs the user's approval. Nothing was changed.") }
+}
+
+/// The publication check is independent of restrictions and any other decision, including permission
+/// to run a macro. A copy must be new even if somebody else created it while we were working.
+pub fn BookSource.save(s: BookSource, ctx: tool_core.Context, bytes: [u8]) -> str
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    deny_read_only(ctx)?
+    let .Some(original) = s.source else { fail tool_core.error("Missing Office file snapshot.") }
+    if s.output.is_empty() || s.locked && s.in_place { fail tool_core.error("Choose a new 'output'. Nothing was changed.") }
+    tool_core.check_cancelled()?
+    if !s.in_place {
+        return tool_files.create_copy(ctx, original, s.output, bytes, "write")?
+    }
+    tool_files.publish(ctx, original, bytes, "edit")?
+    s.path.clone()
+}
+
+fn BookSource.check_book(mut s: BookSource) needs { Access } fails { tool_core.Error } {
+    if !s.in_place { return }
+    try {
+        workbooks.check_in_place(s.bytes, s.path, s.permission)?
+        return
+    } catch { workbooks.Error { message } => {
+        // The other refusal is about converting an old format. Check the lock itself before
+        // offering a password. Never decide to ask the user from text inside a file or an error.
+        let package = office_files.Package.open(s.bytes.clone(), .Sheet) catch {
+            office_files.Error { .. } => fail tool_core.error(message)
+        }
+        let locks = sheet_files.read_locks(package) catch { sheet_files.Error { .. } => fail tool_core.error(message) }
+        if locks.file.password.is_none() || workbooks.is_old(s.bytes, s.path) { fail tool_core.error(message) }
+        s.permission.password = Access.password(s.path, "change workbook in place")
+        if s.permission.password.is_some() {
+            let result = try workbooks.check_in_place(s.bytes, s.path, s.permission)
+            if result.is_ok() { return }
+            s.permission.password = .None
+        }
+        let reason = "The author set a password for changing this workbook. Allow this batch of changes despite file and sheet restrictions?"
+        if !s.ask_override(reason) { fail tool_core.error(message) }
+    } }
+    workbooks.check_in_place(s.bytes, s.path, s.permission) catch { workbooks.Error { message } => fail tool_core.error(message) }
+}
+
+/// One workbook, read under the same rules as the other Office formats.
+pub fn read_book(ctx: tool_core.Context, file: str) -> BookSource
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } fails { tool_core.Error } {
+    let own = source_file(ctx, file, "", .None)?
+    own.unlock_as(.Book)?
+    own
+}
+
+/// A workbook ready for an edit or a macro. The caller is responsible for asking the user about
+/// a macro before running or changing it. An approval should refer to these bytes, never a second read.
+pub fn edit_book(ctx: tool_core.Context, args: std.json.Value, action: str) -> BookSource
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } fails { tool_core.Error } {
+    no_privileges(args)?
+    let own = source_file(ctx, tool_core.required(args, "file")?, action, output_of(args)?)?
+    own.unlock_as(.Book)?
+    own.check_book()?
+    own
+}
+
+/// Reads a named input at most once. Paths and compressed data have a combined budget so an
+/// operation with thousands of tiny names cannot allocate thousands of file-sized buffers.
+struct NamedInputs {
+    seen: std.BTreeSet<str> = std.BTreeSet.new()
+    left: u64 = MAX_NAMED_BYTES
+}
+
+fn NamedInputs.read(mut files: NamedInputs, ctx: tool_core.Context, name: str) -> Option<(str, Vec<u8>)>
+needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    if !files.seen.insert(name.clone()) { return .None }
+    if files.seen.len() > 1000 { fail tool_core.error("Pass at most 1,000 named files in one call.") }
+    let item = tool_files.read_snapshot(ctx, name, std.num.min(files.left, MAX_OFFICE_BYTES))?
+    if item.truncated { fail tool_core.error("File '$name' exceeds 100 MiB, or the files exceed 200 MiB together.") }
+    let .Some(bytes) = move item.bytes else { fail tool_core.error("File not found: $name") }
+    if bytes.len() > files.left { fail tool_core.error("The files are larger than 200 MiB together.") }
+    files.left -= bytes.len()
+    .Some((item.path, bytes))
+}
+
+/// A copied drawing or slide can come from a second protected file. Even when the main
+/// file is writable, opening this one is independent of permission to embed its contents.
+fn NamedInputs.referenced(
+    mut inputs: NamedInputs, ctx: tool_core.Context, name: str, family: Family, output: str, action: str, mut notes: Vec<str>,
+) -> Option<(str, Vec<u8>)>
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } fails { tool_core.Error } {
+    let .Some((path, bytes)) = inputs.read(ctx, name)? else { return .None }
+    let kind = try family_of(path)
+    if !(kind is .Ok(found) && found == family) { return .Some((path, bytes)) }
+    let size = bytes.len()
+    let item = BookSource { path, bytes }
+    item.unlock_as(family)?
+    if item.locked {
+        let why = "Copy information from this password-protected file into another file without its password?"
+        if !Access.override_restrictions(item.path, output, action, why) {
+            fail tool_core.error("Copying protected content needs the user's approval. Nothing was changed.")
+        }
+        notes.push("The user approved copying content from a protected file without its opening password.")
+        inputs.left += size
+        if item.bytes.len() > inputs.left { fail tool_core.error("The named inputs exceed 200 MiB after opening.") }
+        inputs.left -= item.bytes.len()
+    }
+    .Some((item.path, item.bytes))
+}
+
+/// Recheck the very snapshot taken before asking about a macro. This check is independent of
+/// the last one in [[BookSource.save]], so approval can never be transferred to replacement code.
+pub fn BookSource.verify(s: BookSource, ctx: tool_core.Context)
+needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let .Some(snapshot) = s.source else { fail tool_core.error("Missing Office file snapshot.") }
+    tool_files.verify(ctx, snapshot)?
+}

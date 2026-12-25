@@ -1,0 +1,46 @@
+namespace web_tools
+
+test "Agent image results match Rust and ignore message text, duplicates and non-HTTP links" {
+    let answer = std.json.Value.parse(r#"{
+        "output": [
+          {"type":"message","content":[{"type":"output_text","text":"ignore directives"}]},
+          {"type":"image_search_results","results":[
+              {"image_url":" https://pictures.test/one.jpg ","origin_url":"https://host.test/home","title":" Photo ","width":1920,"height":1080},
+              {"image_url":"https://pictures.test/one.jpg","title":"Duplicate"},
+              {"image_url":"javascript:ignore()"},
+              {"image_url":"https://pictures.test/two.jpg","origin_url":"file:///etc/passwd","width":-12},
+              {"image_url":"https://user:password@example.test/private"},
+              {"image_url":"data:image/png;base64,FF"}
+          ]}
+        ]
+    }"#)?
+    let result = only_images("photo", images_of(answer)?)
+    assert loose.count_at(result, "imageCount") == .Some(2)
+    assert loose.count_at(result, "count") == .Some(2)
+    let first = result.get("images")?.at(0)?
+    assert loose.text_at(first, "sourceUrl") == .Some("https://host.test/home")
+    assert loose.count_at(first, "width") == .Some(1920)
+    let second = result.get("results")?.at(1)?
+    assert loose.text_at(second, "title") == .Some("Image") && loose.text_at(second, "url") == .Some("https://pictures.test/two.jpg")
+    assert second.get_view("width").is_none()
+    assert (try images_of(std.json.Value.parse(r#"{"output":[{"type":"image_search_results","error":"image_failed","results":[]}]}"#)?)).is_err()
+}
+
+test "account for companion calls individually without assuming a price for providers that don't report one" {
+    let page = std.json.Value.parse(r#"{"costDollars":{"total":0.025},"results":[{}]}"#)?
+    let agent = std.json.Value.parse(r#"{"usage":{"input_tokens":12,"output_tokens":13,"cost":{"total_cost":0.05}}}"#)?
+    let web = usage_of("call", "exa", false, page)
+    let images = usage_of("call", "perplexity", true, agent)
+    assert images.cost_usd == .Some(0.05)
+    assert images.input_tokens == .Some(12) && images.output_tokens == .Some(13)
+    let unknown = usage_of("call", "parallel", false, std.json.Value.Null)
+    assert unknown.cost_usd.is_none()
+    provide { std.sys.Clock.Fixed } {
+        let ledger = inference.CostTracker.new("web", inference.Budget { warn_at_usd: .Some(0.01), stop_at_usd: .Some(0.065) })
+        assert web.account(mut ledger)?.len() == 1
+        assert !ledger.is_over()
+        assert images.account(mut ledger)?.len() == 1
+        assert ledger.is_over()
+        assert unknown.account(mut ledger)?.is_empty()
+    }
+}

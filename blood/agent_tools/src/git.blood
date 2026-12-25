@@ -1,0 +1,116 @@
+/// Direct, bounded invocations of the system Git. No model text is ever put into executable code.
+namespace agent_tools
+
+/// A checkout needs to write a new .git file and a few specific folders in .git. An ordinary
+/// WorkspaceWrite command can't. Use the same OS sandbox and process runner with a narrower plan
+/// for this one trusted command. Never fall back to an unwrapped command, even under --yolo.
+pub bundle GitHost = { sandbox.SandboxState, tool_core.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+
+struct Git {
+    cwd: str,
+    timeout_ms: u64,
+    hidden: Vec<sandbox_core.Hidden>,
+}
+
+fn Git.at(ctx: tool_core.Context, cwd: str, timeout_ms: u64) -> Git needs { std.sys.Fs } fails { tool_core.Error } {
+    if timeout_ms == 0 || timeout_ms > 300_000 { fail tool_core.error("Git timeout must be between 1 ms and 5 minutes.") }
+    let hidden: Vec<sandbox_core.Hidden> = []
+    for p in tool_files.hidden_roots(ctx) {
+        let kind: sandbox_core.HiddenKind = match (try std.sys.Fs.lstat(p)) {
+            .Ok(st) => if st.kind is .Dir { .Folder } else { .File }
+            .Err(_) => .Missing
+        }
+        hidden.push(sandbox_core.Hidden { path: p.clone(), kind })
+    }
+    Git { cwd: cwd.clone(), timeout_ms, hidden }
+}
+
+/// Git is a system tool, never an executable from the project or the user's search path. Start
+/// from an empty environment. The launcher and Git itself get no agent sockets, provider keys,
+/// prompts, alternative Git programs, system or user configuration, or permission to fetch.
+fn git_env(index: Option<str>, objects: Option<str>) -> std.sys.EnvMap fails { tool_core.Error } {
+    let env = std.sys.EnvMap.empty()
+    for (key, value) in [
+        ("PATH", "/usr/bin:/bin"), ("LC_ALL", "C"), ("HOME", "/var/empty"),
+        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_ATTR_NOSYSTEM", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"), ("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_LFS_SKIP_SMUDGE", "1"),
+    ] {
+        env = env.set(key, value) catch { std.Malformed { .. } => fail tool_core.error("Invalid Git environment.") }
+    }
+    if index is .Some(at) {
+        env = env.set("GIT_INDEX_FILE", at) catch { std.Malformed { .. } => fail tool_core.error("Invalid worktree index path.") }
+    }
+    if objects is .Some(path) {
+        env = env.set("GIT_OBJECT_DIRECTORY", path) catch { std.Malformed { .. } => fail tool_core.error("Invalid Git object directory.") }
+    }
+    env
+}
+
+/// The two settings required by sandbox, plus these specific to creating a worktree. In particular
+/// worktree add runs reference-transaction as well as post-checkout hooks by default.
+/// On macOS /usr/bin/git is an xcrun shim. It may start xcodebuild and ask for
+/// installation, and requires a cache outside the checkout. Use the installed binary.
+fn installed_git() -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    let file = if std.os.target() is .MacOs { "/Library/Developer/CommandLineTools/usr/bin/git" } else { "/usr/bin/git" }
+    let st = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail tool_core.error("The system installation of Git is missing.") }
+    if !(st.kind is .File) || st.mode & 0o022 != 0 || config.has_link(file) { fail tool_core.error("Expected a fixed system Git binary.") }
+    file
+}
+
+fn git_command(args: [str]) -> sandbox_core.Command needs { std.sys.Fs } fails { tool_core.Error } {
+    let flags: Vec<str> = ["--no-pager", "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "protocol.allow=never",
+        "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "submodule.recurse=false", "-c", "branch.autoSetupMerge=false"]
+    for word in args { flags.push(word.clone()) }
+    sandbox_core.Command { file: installed_git()?, args: flags }
+}
+
+priv fn Git.plan(g: Git, paths: [str], registering: bool) -> sandbox_core.Plan needs { std.sys.Fs } fails { tool_core.Error } {
+    let plan = sandbox_core.Plan { network: false, hidden: g.hidden.clone() }
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if config.has_link(p) || config.canonicalize(p) != p { fail tool_core.error("A worktree or Git folder has moved.") }
+        let state = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => fail tool_core.error("A worktree or Git folder is unavailable.") }
+        if !(state.kind is .Dir) { fail tool_core.error("Expected a real folder for Git.") }
+        // Seatbelt automatically protects a direct .git. Registration may create exactly the
+        // pointer file in the reserved directory. Linux pins the new empty folder via a bind.
+        let pointer = i == 0 && registering && std.os.target() is .MacOs
+        plan.writable.push(sandbox_core.Writable { path: if pointer { config.join(p, ".git") } else { p.clone() }, is_file: pointer })
+        plan.pinned.push(p.clone())
+    }
+    plan
+}
+
+fn Git.run(g: Git, operation: str, args: [str], writes: [str], index: Option<str>, objects: Option<str>) -> str needs { GitHost } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let plan = g.plan(writes, operation == "worktree add")?
+    let command = git_command(args)?
+    let mark = "cowork.git.${std.enc.hex_str(std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail tool_core.error("Cannot mark Git processes.") })}"
+    plan.marks = [mark.clone()]
+    let wrapped = match sandbox.SandboxState.backend() {
+        .Seatbelt => sandbox_core.seatbelt(plan, command)
+        .Bubblewrap { program } => sandbox_core.bubblewrap(program, plan, command, g.cwd)
+        .Missing { .. } => fail tool_core.error("Git worktrees require an enforcing OS sandbox.")
+    }
+    let done = sandbox.execute(sandbox.Start {
+        file: wrapped.file.clone(), args: wrapped.args.clone(), input: wrapped.input.clone(), cwd: g.cwd.clone(),
+        env: git_env(index, objects)?, timeout_ns: g.timeout_ms * 1_000_000, most_output: 65_536,
+    })
+    if done.trouble.is_some() { sandbox.SandboxState.end_marked(mark) }
+    if !writes.is_empty() { sandbox.SandboxState.forget_protected() }
+    tool_core.check_cancelled()?
+    if done.trouble is .Some(.TimedOut) { fail tool_core.error("git $operation failed: timed out after ${g.timeout_ms}ms") }
+    if done.trouble is .Some(.Stopped) { fail tool_core.error(tool_core.ABORTED) }
+    if done.trouble is .Some(why) { fail tool_core.error("git $operation failed: ${why.code()}") }
+    if done.exit_code != 0 {
+        // Config errors and Git's stderr may contain arbitrary data from an include or a remote URL.
+        // Don't send either, or the arguments, back to the model.
+        fail tool_core.error("git $operation failed (exit ${done.exit_code}).")
+    }
+    done.stdout.trim()
+}
+
+fn Git.probe(g: Git, operation: str, args: [str]) -> str needs { GitHost } fails { tool_core.Error } {
+    g.run(operation, args, [], .None, .None)?
+}

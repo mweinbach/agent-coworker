@@ -1,0 +1,31 @@
+/// The tree at the chosen commit is untrusted. In particular an attribute can name a filter
+/// whose process or smudge command comes from the repository's own Git configuration.
+namespace agent_tools
+
+/// Read the tree with a private empty Git directory and only the object store visible to Git as
+/// that repository. The real worktree was registered with --no-checkout. Reading files and the
+/// index separately avoids every checkout filter, even a driver unknown to Cowork.
+fn Repository.check_out(r: Repository, tree: CreatedWorktree, admin: str) needs { GitHost } fails { tool_core.Error } {
+    let token = std.enc.hex_str(std.sys.Random.bytes(12) catch { std.os.Errno { .. } => fail tool_core.error("No randomness for checkout.") })
+    let bare = config.join(admin, "clean-$token")
+    if !config.is_confined_below(r.shared, bare) { fail tool_core.error("The managed checkout's Git metadata moved.") }
+    std.sys.Fs.create_dir_mode(bare, 0o700) catch { std.sys.IoError { .. } => fail tool_core.error("Could not reserve clean Git metadata.") }
+    defer drop_checkout_metadata(admin, bare)
+    let sha256 = tree.base_commit.len() == 64
+    let cmds = [
+        "--git-dir=$bare", "init", "--bare", "--quiet", "--template=", if sha256 { "--object-format=sha256" } else { "--object-format=sha1" }
+    ]
+    let _ = r.git.run("init", cmds, [bare.clone()], .None, .None)?
+    let path = tree.path
+    let objects = config.join(r.shared, "objects")
+    if !config.is_confined_below(r.shared, objects) || !config.is_confined_below(r.shared, admin) {
+        fail tool_core.error("The source Git directory has moved.")
+    }
+    let _ = r.git.run("read-tree", [
+        "--git-dir=$bare", "--work-tree=$path", "read-tree", "--reset", "-u", tree.base_commit.clone(),
+    ], [path.clone(), admin.clone()], .Some(config.join(admin, "index")), .Some(objects))?
+}
+
+priv fn drop_checkout_metadata(admin: str, bare: str) needs { std.sys.Fs } {
+    if config.is_confined_below(admin, bare) { std.sys.Fs.remove_tree(bare) ?? () }
+}

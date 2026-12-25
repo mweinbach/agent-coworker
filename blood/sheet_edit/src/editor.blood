@@ -506,10 +506,11 @@ fn Editor.store_value(mut e: Editor, key: sheet_formulas.Key) fails { Error } {
         text.value = .None
     } else { text.set_result_text(e.book.sheets[sheet].rows.text(cell)) }
     if e.book.sheets[sheet].rows.array(cell) is .Some(area) {
-        if text.formula is .Some(own) {
-            if own.attr("t") == .Some("array") {
+        if text.formula is .Some(formula) {
+            if formula.attr("t") == .Some("array") {
+                let own = formula.clone()
                 own.set_attr("ref", "$area")
-                text.formula = .Some(own.clone())
+                text.formula = .Some(own)
                 e.mark_area(sheet, FilledArea { area, row: key.row, col: key.col })?
             }
         }

@@ -1,0 +1,190 @@
+/// A run never escapes its owning task. A worker sees a plain job with an id, and the dispatcher
+/// sees the same context it gets on a direct call. All worker handles are joined before returning.
+namespace program_tools
+
+priv const PULSE_NS: u64 = 5_000_000
+
+struct Work {
+    ctx: tool_core.Context,
+    code: str,
+    options: js_vm.CodeModeOptions,
+}
+
+/// A small mailbox per run. At most four jobs in flight, including replies the VM hasn't taken yet.
+struct Mail {
+    jobs: std.sync.Channel<js_vm.CodeModeJob>,
+    replies: std.sync.Channel<js_vm.CodeModeReply>,
+}
+
+priv fn Mail.new() -> Mail {
+    Mail {
+        jobs: std.sync.Channel.new<js_vm.CodeModeJob>(WORKERS),
+        replies: std.sync.Channel.new<js_vm.CodeModeReply>(WORKERS),
+    }
+}
+
+priv fn release_mail(move mail: Mail) {
+    let Mail { jobs, replies } = move mail
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move replies)
+}
+
+fn halted(clock: std.sync.Shared<std.sync.Mutex<Control>>) -> bool needs { tool_core.Host, std.sys.Clock } {
+    if std.tasks.scope_cancelled() || tool_core.Host.cancelled() { return true }
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Control, bool>(clock, { mut c => c.cancelled || c.expired(now) })
+}
+
+fn stop(clock: std.sync.Shared<std.sync.Mutex<Control>>) {
+    std.sync.Shared.with_mutex<Control, ()>(clock, { mut c => c.cancelled = true })
+}
+
+fn run_cell(catalog: Catalog, task: Work, clock: std.sync.Shared<std.sync.Mutex<Control>>) -> tool_core.Output
+    needs { Dispatch, tool_core.Host, std.sys.Clock, std.tasks.Tasks } fails { tool_core.Error } {
+    let options = task.options
+    let timeout = options.limits.timeout_ms
+    let mail = Mail.new()
+    defer release_mail(move mail)
+    let result = scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let count = options.limits.max_concurrency
+        for _i in 0..count { hands.push(fork { serve(catalog, task.ctx, mail, clock) }) }
+        let ran = provide { Driver(catalog, task.ctx, mail, clock, false), Events(task.ctx.call_id) } {
+            try js_vm.run_resumable(task.code, options)
+        }
+        if ran is .Err(_) { stop(clock) }
+        mail.jobs.close()
+        std.tasks.scope_token().cancel()
+        hands.drain_with { move t => t.join_ok() }
+        ran
+    }
+    finish_cell(task.ctx, clock, timeout, result)?
+}
+
+/// An inline scheduler cannot leave a task pending. The same suspension loop and dispatcher
+/// still handle the synchronous helper, with one call at a time.
+fn run_inline(index: Catalog, work: Work, clock: std.sync.Shared<std.sync.Mutex<Control>>) -> tool_core.Output
+    needs { Dispatch, tool_core.Host, std.sys.Clock } fails { tool_core.Error } {
+    let mail = Mail.new()
+    defer release_mail(move mail)
+    let ran = provide { Driver(index, work.ctx, mail, clock, true), Events(work.ctx.call_id) } {
+        try js_vm.run_resumable(work.code, work.options)
+    }
+    finish_cell(work.ctx, clock, work.options.limits.timeout_ms, ran)?
+}
+
+priv fn finish_cell(
+    ctx: tool_core.Context, clock: std.sync.Shared<std.sync.Mutex<Control>>, timeout: u64,
+    result: Result<js_vm.CodeModeExecutionResult, js_vm.VmError>,
+) -> tool_core.Output needs { std.sys.Clock, tool_core.Host } fails { tool_core.Error } {
+    let now = std.sys.Clock.now()
+    let (dismissed, expired) = std.sync.Shared.with_mutex<Control, (bool, bool)>(clock, { mut c => (c.dismissed, c.expired(now)) })
+    if dismissed || tool_core.Host.cancelled() || std.tasks.scope_cancelled() { fail tool_core.error(tool_core.ABORTED) }
+    if expired { fail tool_core.error(js_vm.VmError.TimedOut { timeout_ms: timeout }.message()) }
+    match result {
+        .Ok(done) => result_of(done.value, ctx.supports_images)
+        .Err(.Cancelled) => fail tool_core.error(tool_core.ABORTED)
+        .Err(e) => fail tool_core.error(e.message())
+    }
+}
+
+priv layer Driver(index: Catalog, ctx: tool_core.Context, mail: Mail, clock: std.sync.Shared<std.sync.Mutex<Control>>, local: bool): js_vm.CodeModeDriver
+    needs { Dispatch, tool_core.Host, std.sys.Clock } {
+    fn tool_names() -> Vec<str> { index.parameters.keys_cloned() }
+    fn string_parameter(name: str) -> Option<str> { index.parameters.get_cloned(name) ?? .None }
+    fn is_cancelled() -> bool { halted(clock) }
+    fn parallel_read(name: str) -> bool { index.parameters.contains(name) && Dispatch.parallel_read(name) }
+    fn waited_ns() -> u64 {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<Control, u64>(clock, { mut c => c.waited(now) })
+    }
+    fn start(job: js_vm.CodeModeJob) {
+        if local {
+            if mail.replies.try_send(answer(index, ctx, clock, job)) is .Err(_) { stop(clock) }
+        } else if mail.jobs.try_send(job.clone()) is .Err(_) { stop(clock) }
+    }
+    fn next() -> js_vm.CodeModeReply fails { js_vm.VmError } {
+        loop {
+            if halted(clock) { fail .Cancelled }
+            if mail.replies.recv_timeout(PULSE_NS) is .Ok(reply) { return reply }
+        }
+    }
+}
+
+priv fn serve(index: Catalog, ctx: tool_core.Context, mail: Mail, clock: std.sync.Shared<std.sync.Mutex<Control>>)
+    needs { Dispatch, std.sys.Clock, tool_core.Host } {
+    while !halted(clock) {
+        let .Ok(job) = try mail.jobs.recv() else { break }
+        if halted(clock) { break }
+        let reply = answer(index, ctx, clock, job)
+        if mail.replies.try_send(move reply) is .Err(_) { break }
+    }
+}
+
+fn answer(index: Catalog, ctx: tool_core.Context, clock: std.sync.Shared<std.sync.Mutex<Control>>, job: js_vm.CodeModeJob) -> js_vm.CodeModeReply
+    needs { Dispatch, std.sys.Clock, tool_core.Host } {
+    let child = Child { clock: clock.share(), id: job.id }
+    let done: Result<std.json.Value, tool_core.Error> = if job.search {
+        provide { Nested(move child) } { try index.search_in_code(job.input) }
+    } else {
+        let args = loose.member(job.input, "arguments") ?? std.json.Value.Null
+        let nested = child_context(ctx, job.key())
+        match (try index.call(nested, job.name, args, move child)) {
+            .Ok(v) => {
+                // Check the tree before the mailbox or UI can copy it.
+                if v is .Json(raw) && (try tool_core.check_shape(raw)).is_err() {
+                    .Err(tool_core.error("Nested tool value exceeds the JSON size or depth limit."))
+                } else { .Ok(v.value()) }
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    let denied = std.sync.Shared.with_mutex<Control, bool>(clock, { mut state => state.denied.contains(job.id) })
+    let reply: Result<std.json.Value, str> = match done {
+        .Ok(v) => .Ok(v.clone())
+        .Err(e) => {
+            if e.message == tool_core.ABORTED { stop(clock) }
+            .Err(e.message.clone())
+        }
+    }
+    js_vm.CodeModeReply { id: job.id, result: move reply, denied }
+}
+
+priv fn child_context(ctx: tool_core.Context, id: str) -> tool_core.Context {
+    let c = ctx.clone()
+    c.parent_call_id = .Some(ctx.call_id.clone())
+    c.call_id = protocol.code_mode.child_call_key(ctx.call_id, id)
+    c
+}
+
+priv layer Events(parent: str): js_vm.CodeModeCallEventSink needs { tool_core.Host } {
+    fn emit(event: js_vm.CodeModeCallEvent) {
+        let key = event.child_call_key(parent)
+        let data = std.json.object()
+        data.push("parentCallId", loose.text(parent))
+        data.push("key", loose.text(key))
+        match event {
+            .Start { input, operation, name, .. } => {
+                data.push("name", loose.text(name))
+                let args = if operation == "call" { loose.member(input, "arguments") ?? .Null } else { input.clone() }
+                data.push("input", for_chat(args))
+                tool_core.Host.emit("code_mode_start", data.finish())
+            }
+            .End { status, name, duration_ms, output, error, .. } => {
+                data.push("name", loose.text(name))
+                data.push("durationMs", std.json.Value.from_u64(duration_ms))
+                data.push("status", loose.text(status))
+                if output is .Some(v) { data.push("output", for_chat(v)) }
+                if error is .Some(e) { data.push("error", loose.text(e)) }
+                tool_core.Host.emit("code_mode_end", data.finish())
+            }
+        }
+    }
+}
+
+/// Never spool a second copy of a large tool result or its inline image to the UI.
+priv fn for_chat(v: std.json.Value) -> std.json.Value {
+    let size = v.encode().len()
+    if size <= 65_536 { return v.clone() }
+    loose.object([("truncated", loose.flag(true)), ("bytes", std.json.Value.from_u64(size))])
+}

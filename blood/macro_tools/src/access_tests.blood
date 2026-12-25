@@ -1,0 +1,117 @@
+namespace macro_tools
+
+layer ProtectionConsent(secret: Option<str>): office_tools.Access {
+    fn password(path: str, reason: str) -> Option<str> {
+        assert path.ends_with("book.xlsm") && reason.contains("Module1.Mark")
+        secret.clone()
+    }
+    fn override_restrictions(path: str, target: str, action: str, reason: str) -> bool {
+        assert path == target && path.ends_with("book.xlsm") && action == RUN
+        assert !reason.contains("sample-only")
+        true
+    }
+}
+
+test "run approval and a password in the workbook grant no authority to change protection" {
+    provide { std.sys.Host, tool_files.FileSys, Person } {
+        let temp = std.r#test.TempDir.with_prefix("macro-protection")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ctx = folder(temp.path())?
+        let path = config.join(ctx.cwd, "book.xlsm")
+        let book = book_with("Sub Mark()\nRange(\"A1\").Value = 23\nActiveSheet.Protect \"sample-only\"\nEnd Sub")?
+        let args = run_body("Mark")
+        std.sys.Fs.write(path, book)?
+        provide { office_tools.NoAccess } {
+            assert contents(ctx, RUN, args).contains("Only the user may approve")
+        }
+        provide { ProtectionConsent(.None) } {
+            let nope = contents(ctx, RUN, args)
+            assert nope.contains("did not confirm") && !nope.contains("sample-only")
+        }
+        assert std.sys.Fs.read(path)? == book
+        provide { ProtectionConsent(.Some("sample-only")) } {
+            let done = call(ctx, RUN, args)?
+            assert done.contains("saved") && !done.contains("sample-only")
+        }
+        let changed = workbooks.read(std.sys.Fs.read(path)?, path, workbooks.Clock {}, office_files.Progress.new())?
+        assert changed.sheets[0].protection.is_some() && changed.sheets[0].value(0, 0) == .Number(23.0)
+    }
+}
+
+/// This layer is used only with the generated workbook and its test-only write lock.
+layer AllowedForOne: office_tools.Access {
+    fn password(path: str, purpose: str) -> Option<str> {
+        if !path.ends_with("book.xlsm") || purpose != "change workbook in place" { return .None }
+        .Some("test")
+    }
+    fn override_restrictions(_source: str, _destination: str, _action: str, _reason: str) -> bool { false }
+}
+
+fn locked_for_writing(bytes: Vec<u8>) -> Vec<u8> fails { office_files.Error, std.NotFound } {
+    let p = office_files.Package.open(bytes.clone(), .Sheet)?
+    let old = p.text("xl/workbook.xml")?
+    let at = old.find_from(">", old.find("<workbook")?)? + 1
+    let restriction = "<fileSharing readOnlyRecommended=\"1\" userName=\"Pat\" reservationPassword=\"CBEB\"/>"
+    p.set("xl/workbook.xml", std.bytes.of_str("${old[..at]}$restriction${old[at..]}"))
+    p.save()?
+}
+
+test "the workbook write lock is checked before approval and remains on the saved file" {
+    provide { std.sys.Host, tool_files.FileSys, Person } {
+        let temp = std.r#test.TempDir.with_prefix("macro-write-lock")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ctx = folder(temp.path())?
+        let path = config.join(ctx.cwd, "book.xlsm")
+        let original = locked_for_writing(book_with(TRIAL_SOURCE)?)?
+        std.sys.Fs.write(path, original)?
+        let body = run_body("Fill")
+        provide { office_tools.NoAccess } {
+            let denied = contents(ctx, RUN, body)
+            assert denied.contains("password for changing") && std.sys.Fs.read(path)? == original
+            let injected = body.replace("\"in_place\":true", "\"in_place\":true,\"override\":true")
+            assert contents(ctx, RUN, injected).contains("error")
+            assert std.sys.Fs.read(path)? == original
+        }
+        provide { AllowedForOne } {
+            let answer = call(ctx, RUN, body)?
+            assert answer.contains("Ran Module1.Fill") && answer.contains("saved")
+        }
+        let after = std.sys.Fs.read(path)?
+        assert after != original
+        assert (try workbooks.check_in_place(after, path, workbooks.Permission {})).is_err()
+    }
+}
+
+test "the question and the report both say when a digital signature goes" {
+    provide { std.sys.Host, tool_files.FileSys, Person, office_tools.NoAccess } {
+        let temp = std.r#test.TempDir.with_prefix("macro-signed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ctx = folder(temp.path())?
+        let path = config.join(ctx.cwd, "book.xlsm")
+        let file = office_files.Package.open(book_with(TRIAL_SOURCE)?, .Sheet)?
+        let signature = "xl/vbaProjectSignature.bin"
+        let kind = "vbaProjectSignature"
+        file.add_part(signature, "application/vnd.ms-office.$kind", std.bytes.of_str("signed"))?
+        let _ = file.add_relation("xl/vbaProject.bin", "http://schemas.microsoft.com/office/2006/relationships/$kind", .Part(signature))?
+        let before = file.save()?
+        std.sys.Fs.write(path, before)?
+        assert call(ctx, READ, r#"{"file":"book.xlsm"}"#)?.contains("digitally signed")
+        assert call(ctx, EDIT, change_body("' changed"))?.contains("signature of the macros was removed")
+        assert !sheet_edit.has_signed_macros(std.sys.Fs.read(path)?)
+    }
+}
+
+test "a sealed project grants no code, even if the request asks for a module" {
+    let raw = vba_projects.sample_project([("Hidden", .Standard, "Sub ReadMe()\nEnd Sub")])?
+    let .Some(storage) = vba_projects.Storage.open(raw)? else { assert false; return }
+    let .Some(prior) = storage.stream("PROJECT") else { assert false; return }
+    let damaged = prior.to_owned()
+    damaged.push_bytes(b"CMG=\"broken\"\r\n")
+    storage.set("PROJECT", damaged)
+    let file = with_project(sheet_files.blank_xlsx(["Data"])?, storage.write()?)?
+    provide { std.sys.Clock.Fixed, tool_core.NoHost, office_tools.NoAccess } {
+        assert overview(file, "book.xlsm")?.contains("closed for everyone")
+        let .Err(why) = try code_password(file, "book.xlsm") else { assert false; return }
+        assert why.message.contains("no password opens") && !why.message.contains("Sub ReadMe()")
+    }
+}

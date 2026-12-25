@@ -1,0 +1,74 @@
+/// Check and prepare the same page for both the offscreen helper and the published attachment.
+namespace html_tools
+
+fn prepare_document(ctx: tool_core.Context, args: std.json.Value) -> str
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    alive()?
+    let raw = match (loose.string_at(args, "html"), loose.string_at(args, "path")) {
+        (.Some(html), .None) => {
+            if html.trim().is_empty() { fail tool_core.error("`html` must not be empty.") }
+            if std.text.char_count(html) > protocol.html_render.HTML_RENDER_MAX_INLINE_CHARS {
+                fail tool_core.error("`html` exceeds 512000 characters. Write the page to an .html file and pass `path` instead.")
+            }
+            html.clone()
+        }
+        (.None, .Some(path)) => read_document(ctx, path)?
+        _ => fail tool_core.error("Provide exactly one of `html` or `path`.")
+    }
+    alive()?
+    let inlined = inline_images(ctx, raw)?
+    alive()?
+    if protocol.html_render.find_viewport_height_unit(inlined) is .Some(found) {
+        fail tool_core.error("The page uses a viewport height unit (${found}). The frame grows to fit the page, so a size that follows the viewport makes it grow again and again. Let content set height or use fixed pixel heights instead.")
+    }
+    let page = protocol.html_render.inject_bootstrap(inlined)
+    if page.len() > protocol.html_render.HTML_RENDER_MAX_PAGE_BYTES { fail too_big() }
+    alive()?
+    page
+}
+
+fn too_big() -> tool_core.Error {
+    tool_core.error("With its images inlined the page exceeds 25.0 MiB; use smaller images.")
+}
+
+const IMAGE_TOO_BIG: str = "Each local image must be at most 10.0 MiB."
+
+fn local_allowed(ctx: tool_core.Context) -> bool {
+    !ctx.read_only && !(ctx.policy is .ReadOnly { .. })
+}
+
+/// Only the descriptor validated by tool_files can supply bytes. In particular, no path is opened
+/// after checking and closing a different file with the same name.
+fn local(ctx: tool_core.Context, path: str, limit: u64) -> Vec<u8>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    alive()?
+    let real = tool_files.read_path(ctx, path)?
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .Symlink {
+        fail tool_core.error("Expected a regular file without links.")
+    }
+    let fd = tool_files.open_checked(ctx, real)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.len > limit {
+        if limit == protocol.html_render.HTML_RENDER_MAX_IMAGE_BYTES { fail tool_core.error(IMAGE_TOO_BIG) }
+        fail tool_core.error("A page must be at most 25.0 MiB.")
+    }
+    tool_files.from_fd(fd, limit)?
+}
+
+priv fn read_document(ctx: tool_core.Context, path: str) -> str
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    if !local_allowed(ctx) {
+        fail tool_core.error("Pass inline `html` (and `data:` URIs for images) instead of a local `path`. Only writable sessions may pass a local file path.")
+    }
+    if !std.path.is_abs(path) || path.trim() != path || path.starts_with("//") || path.starts_with(r"\\") {
+        fail tool_core.error("`path` must be an absolute path to a full HTML document (.html or .htm).")
+    }
+    let lower = std.text.ascii_lower_str(path)
+    if !lower.ends_with(".htm") && !lower.ends_with(".html") { fail tool_core.error("`path` must resolve to a .html or .htm file.") }
+    let bytes = local(ctx, path, protocol.html_render.HTML_RENDER_MAX_PAGE_BYTES)?
+    let doc = std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail tool_core.error("HTML document is not valid UTF-8.") }
+    if !protocol.html_render.starts_with_html_document(doc) {
+        fail tool_core.error("`path` must point to a full HTML document starting with <!doctype html> or <html>.")
+    }
+    doc
+}

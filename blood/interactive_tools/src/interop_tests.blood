@@ -1,0 +1,79 @@
+/// Rust writes these cases in crates/cowork-tools/tests/blood_interactive_tools.rs.
+namespace interactive_tools
+
+priv fn nullable(s: Option<str>) -> std.json.Value { if s is .Some(value) { loose.text(value) } else { .Null } }
+
+priv fn skill_fields(s: DiscoveredSkill) -> std.json.Value {
+    let meta = std.json.object()
+    for (key, text) in s.metadata.entries_cloned() { meta.push(key, loose.text(text)) }
+    loose.object([
+        ("name", loose.text(s.name)), ("description", loose.text(s.description)),
+        ("triggers", loose.list([loose.text(t) for t in s.triggers])), ("license", nullable(s.license)),
+        ("compatibility", nullable(s.compatibility)), ("allowedTools", nullable(s.allowed_tools)), ("metadata", meta.finish()),
+    ])
+}
+
+test "Rust and Blood agree about the document, metadata, aliases and instruction markers" {
+    provide { std.sys.Host } {
+        for case in interop.cases_of("cowork-tools", "interactive_tools", "documents")? {
+            let raw = interop.str_in(case, "raw")
+            let folder = interop.str_in(case, "dir")
+            let strict = interop.get(case, "strict").as_bool() ?? true
+            let (header, body) = split_yaml_frontmatter(raw)
+            assert nullable(header) == interop.get(case, "head") && loose.text(body) == interop.get(case, "body")
+            let parsed = try parse_document(folder, "SKILL.md", raw, if strict { .Project } else { .BuiltIn }, strict)
+            let value = if parsed is .Ok(entry) { skill_fields(entry) } else { std.json.Value.Null }
+            assert interop.difference(folder, value, interop.get(case, "fields")).is_none()
+        }
+        for case in interop.cases_of("cowork-tools", "interactive_tools", "frames")? {
+            assert frame_untrusted_skill_body(interop.str_in(case, "name"), interop.str_in(case, "body")) == interop.str_in(case, "out")
+        }
+        for case in interop.cases_of("cowork-tools", "interactive_tools", "names")? {
+            let name = interop.str_in(case, "name")
+            assert loose.flag(is_valid_skill_slug(name)) == interop.get(case, "slug")
+            assert nullable(current_skill_name(name)) == interop.get(case, "now")
+        }
+    }
+}
+
+priv fn recorded_answers(args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let (qs, _) = questions_of(args)?
+    let answers = std.json.object()
+    for q in qs {
+        let text = loose.string_at(q.value, "question") ?? ""
+        answers.push(q.id,loose.text(if text.starts_with("Skip") { SKIP_TOKEN } else { "staging" }))
+    }
+    loose.object([("answers",answers.finish())])
+}
+
+test "all three tools and the prompt index against Rust's temporary office skills" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("interactive-interop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let ctx = tool_core.Context.local(config.join(root,"project"), config.join(root,"home"))
+        ctx.can_ask = true
+        for name in ["docs", "sheets", "slides", "plain"] {
+            let group = if name == "plain" { "" } else { "metadata:\n  cowork-group: office\n" }
+            put(ctx.cwd, ".cowork/skills/${name}/SKILL.md", "---\nname: ${name}\ndescription: Tips for ${name}\n${group}---\nBody of ${name}\n")?
+        }
+        provide { tool_core.NoHost } {
+            let index = skill_prompt_index(catalog_for(ctx)?)
+            let encoded = std.json.object()
+            for (name, description) in index.entries_cloned() { encoded.push(name, loose.text(description)) }
+            assert loose.same(encoded.finish(), interop.cases_of("cowork-tools", "interactive_tools", "index")?[0])
+        }
+        for case in interop.cases_of("cowork-tools", "interactive_tools", "calls")? {
+            let name = interop.str_in(case, "name")
+            let args = interop.get(case, "args")
+            let record = Client {}
+            if name == "AskUserQuestion" { record.reply = .Ok(recorded_answers(args)?) }
+            let host = std.sync.Shared.new_mutex(record)
+            defer release_record(move host)
+            let answer = provide { ClientHost(host.share()) } { run(ctx, name, args)?.value() }
+            let output = if name == "skill" && answer.as_str() is .Some(s) { loose.text(s.replace(ctx.cwd, "WORKSPACE")) } else { answer }
+            assert interop.difference(name, output, interop.get(case, "output")).is_none()
+        }
+    }
+}

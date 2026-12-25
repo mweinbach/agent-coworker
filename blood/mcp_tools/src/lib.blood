@@ -1,0 +1,19 @@
+/// MCP tools and the session that answers their servers, from `cowork-tools/src/mcp_tools.rs` and `mcp_host.rs`.
+///
+/// Different from Rust on purpose:
+/// - Only the qualified tools are callable. Every provider uses the same definitions and the same dispatch. There is no
+///   separate `mcpCall` or search of MCP servers. The harness puts the definitions and server errors into `code_mode`.
+/// - A tool keeps the server and the raw tool name it was found with. A name that would now call another tool stops the
+///   call. The input, result and hints are checked again when the server's list changes.
+/// - Profiles skip denied programs before startup. A normalized server name shared by several
+///   entries is refused in a profile. Only the exact dispatched skill tools can avoid truncation.
+/// - Forms reject ambiguous choices, explicit password fields and invalid typed results.
+/// - URL prompts use the client's address rules. A page may use plain HTTP only on this computer.
+/// - The harness supplies the user, browser, session model and cost tracker. No user means no authorizations.
+/// - A server's hints are for scheduling only. They never approve anything.
+///
+/// Limits: the client's message, schema, tool and transport limits apply. The catalog holds up to 32 MiB of definitions.
+/// A form can have 64 fields and 256 choices per field. Its schema and answers get 64 KiB each. A sample may contain
+/// up to 1,024 messages, 4,096 blocks and 256 stop sequences, with an output limit of 16,384 tokens. The harness must
+/// grant only text generation on the session's model without other files, history or tools.
+namespace mcp_tools

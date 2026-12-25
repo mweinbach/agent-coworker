@@ -1,0 +1,147 @@
+/// Principal, endpoint and API key are selected by the harness. Nothing in model arguments can
+/// set an endpoint, add a header, change the origin of a credential, or switch off TLS checks.
+namespace web_tools
+
+priv const PPLX_WEB: str = "https://api.perplexity.ai/search"
+priv const PPLX_AGENT: str = "https://api.perplexity.ai/v1/agent"
+priv const IMAGE_MODEL: str = "openai/gpt-6-luna"
+
+bundle Search = { Network, std.sys.Fs, SearchHost }
+
+struct Provider { id: str, key: std.Redacted<str> }
+
+priv fn local(raw: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(raw.trim())
+    if name is "exa" | "parallel" | "perplexity" { .Some(name) } else { .None }
+}
+
+priv fn preferred(options: std.json.Value) -> Option<str> {
+    if options.get_view("codex-cli") is .Some(codex) {
+        for key in ["webSearchBackend", "webSearchFallbackBackend"] {
+            if loose.string_at(codex, key) is .Some(raw) && local(raw) is .Some(service) { return .Some(service) }
+        }
+    }
+    local(loose.string_at(options, "webSearchProvider") ?? "")
+}
+
+priv fn select_key(saved: Option<str>, env: std.sys.EnvMap, name: str) -> str {
+    let preferred = (saved ?? "").trim()
+    if preferred != "" { return preferred }
+    (env.get(name) ?? "").trim()
+}
+
+fn resolve_provider(ctx: tool_core.Context, images: bool) -> Provider needs { SearchHost } fails { tool_core.Error } {
+    let preferred = preferred(ctx.provider_options)
+    if images && preferred is .Some("exa" | "parallel") {
+        fail tool_core.error("Image search in webSearch requires the Perplexity search provider (Exa and Parallel do not support image search).")
+    }
+    let stored = SearchHost.keys()
+    for (name, label, setting, saved) in [
+        ("exa", "Exa", "EXA_API_KEY", stored.exa),
+        ("parallel", "Parallel", "PARALLEL_API_KEY", stored.parallel),
+        ("perplexity", "Perplexity", "PERPLEXITY_API_KEY", stored.perplexity),
+    ] {
+        if images && name != "perplexity" { continue }
+        if preferred is .Some(only) && only != name { continue }
+        let key = select_key(saved, ctx.env, setting)
+        if key == "" {
+            if images { fail tool_core.error("Perplexity image search requested, but PERPLEXITY_API_KEY is not configured.") }
+            if preferred.is_some() { fail tool_core.error("${label} webSearch requested, but ${setting} is not configured.") }
+            continue
+        }
+        for c in key.chars() {
+            if c < 33 || c > 126 { fail tool_core.error("Invalid ${label} search key.") }
+        }
+        return Provider { id: name.clone(), key: std.Redacted.new(key) }
+    }
+    fail tool_core.error("webSearch requires EXA_API_KEY, PARALLEL_API_KEY, or PERPLEXITY_API_KEY in settings or environment.")
+}
+
+fn setting(env: std.sys.EnvMap, key: str, fallback: str) -> str {
+    let s = (env.get(key) ?? "").trim()
+    if s == "" { fallback.clone() } else { s }
+}
+
+priv struct Job { url: std.url.Url, post: Post, images: bool = false }
+
+priv fn job(p: Provider, label: str, endpoint: str, payload: std.json.Value, images: bool) -> Job fails { tool_core.Error } {
+    let url = search_endpoint(endpoint)?
+    let bearer = p.id == "perplexity"
+    let post = Post {
+        header: if bearer { "Authorization" } else { "x-api-key" },
+        secret: p.key.clone(), body: payload.encode(), label: label.clone(), timeout_ms: if images { 30000 } else { 20000 },
+    }
+    Job { url, post, images }
+}
+
+fn web_job(p: Provider, env: std.sys.EnvMap, q: Query, args: std.json.Value) -> Job fails { tool_core.Error } {
+    match p.id {
+        "exa" => job(p, "Exa", setting(env, "COWORK_EXA_SEARCH_URL", "https://api.exa.ai/search"), exa_body(q, args), false)?
+        "parallel" => job(p, "Parallel", setting(env, "COWORK_PARALLEL_SEARCH_URL", "https://api.parallel.ai/v1beta/search"), parallel_body(q), false)?
+        _ => job(p, "Perplexity", setting(env, "COWORK_PERPLEXITY_SEARCH_URL", PPLX_WEB), perplexity_body(q, args)?, false)?
+    }
+}
+
+fn image_job(p: Provider, env: std.sys.EnvMap, q: Query, args: std.json.Value) -> Job fails { tool_core.Error } {
+    let address = setting(env, "COWORK_PERPLEXITY_AGENT_URL", PPLX_AGENT)
+    let model = setting(env, "COWORK_PERPLEXITY_IMAGE_SEARCH_MODEL", IMAGE_MODEL)
+    job(p, "Perplexity image", address, image_body(q, args, model)?, true)?
+}
+
+/// A trusted endpoint can still reflect the request headers in a result or a tool error. Check
+/// decoded strings, including escaped JSON, before handing any of the reply to the model.
+priv fn echoes_key(value: std.json.Value, key: str) -> bool {
+    match value {
+        .Str { value: s } => return s.contains(key)
+        .List { items } => for i in 0..items.len() { if echoes_key(items[i], key) { return true } }
+        .Object { keys, values } => for i in 0..keys.len() {
+            if keys[i].contains(key) || echoes_key(values[i], key) { return true }
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn post_json(ctx: tool_core.Context, provider: str, plan: Job) -> std.json.Value needs { Search } fails { tool_core.Error } {
+    let received = request(ctx, plan.url, .Some(plan.post.clone()))?
+    let value = std.json.Value.parse_bytes(received.bytes) catch {
+        std.json.Bad { .. } => fail tool_core.error("Invalid ${plan.post.label} JSON.")
+    }
+    // The service sees the cost even for a companion whose search tool later reports an error.
+    if SearchHost.record(usage_of(ctx.call_id, provider, plan.images, value)) is .Err(_) {
+        fail tool_core.error("Could not record search usage.")
+    }
+    tool_core.check_shape(value)?
+    if echoes_key(value, plan.post.secret.expose()) { fail tool_core.error("Search response included a credential.") }
+    interrupted("webSearch")?
+    value
+}
+
+priv fn agent(ctx: tool_core.Context, move job: Result<Job, tool_core.Error>) -> Images needs { Search } fails { tool_core.Error } {
+    let img = job?
+    let data = post_json(ctx, "perplexity", img)?
+    images_of(data)?
+}
+
+fn search(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output needs { Search } fails { tool_core.Error } {
+    allowed(ctx, "webSearch")?
+    let q = Query.read(args)?
+    let p = resolve_provider(ctx, q.only_images())?
+    if q.only_images() {
+        let found = agent(ctx, try image_job(p, ctx.env, q, args))?
+        return .Json(only_images(q.text, found))
+    }
+    let web = web_job(p, ctx.env, q, args)?
+    if p.id == "perplexity" && q.with_pictures {
+        let companion = try image_job(p, ctx.env, q, args)
+        scope {
+            let images = fork { agent(ctx, companion.clone())? }
+            let data = try post_json(ctx, p.id, web)
+            let extra = images.join()
+            interrupted("webSearch")?
+            return .Json(web_results(p.id, q, data?, .Some(extra)))
+        }
+    }
+    let data = post_json(ctx, p.id, web)?
+    .Json(web_results(p.id, q, data, .None))
+}

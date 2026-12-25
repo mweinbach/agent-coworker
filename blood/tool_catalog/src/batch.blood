@@ -1,0 +1,83 @@
+/// A batch of calls, in the order the model wrote them. A run of reads ends at the first call
+/// that might change something, even if the model put it inside another call.
+namespace tool_catalog
+
+/// Also the number of reads a program may have going at once.
+pub const PARALLEL_READS: u64 = 4
+
+pub struct Call {
+    pub id: str,
+    pub name: str,
+    pub args: std.json.Value,
+}
+
+pub struct Reply {
+    pub id: str,
+    pub name: str,
+    pub answer: Result<tool_core.Output, tool_core.Error>,
+}
+
+/// This service gets the same checks, approvals and cancellation as one tool run alone.
+/// [[Executor.parallel]] looks at the target of a wrapper, as its name doesn't say what the call does.
+pub shareable service Executor {
+    fn parallel(call: Call) -> bool;
+    fn run(call: Call) -> Result<tool_core.Output, tool_core.Error>;
+}
+
+priv fn reply(call: Call, move answer: Result<tool_core.Output, tool_core.Error>) -> Reply {
+    Reply { id: call.id.clone(), name: call.name.clone(), answer }
+}
+
+/// The provider needs a reply for every id even when the user has stopped the turn.
+priv fn execute(move call: Call) -> Reply needs { Executor, tool_core.Host } {
+    if tool_core.Host.cancelled() { return interrupted(call) }
+    let answer = Executor.run(call)
+    reply(call, move answer)
+}
+
+priv fn interrupted(call: Call) -> Reply { reply(call, .Err(tool_core.error(tool_core.ABORTED))) }
+
+/// Answer a step. Writes are barriers, so a read after a write will see the change.
+/// A window bounds the number of tasks and the number of outstanding answers.
+pub fn batch(calls: [Call]) -> Vec<Reply> needs { std.tasks.Tasks, Executor, tool_core.Host } {
+    let replies: Vec<Reply> = []
+    while replies.len() < calls.len {
+        let start = replies.len()
+        if tool_core.Host.cancelled() {
+            for i in start..calls.len { replies.push(interrupted(calls[i])) }
+            break
+        }
+        if (try tool_core.check_shape(calls[start].args)) is .Err(problem) {
+            replies.push(reply(calls[start], .Err(problem)))
+            continue
+        }
+        if !Executor.parallel(calls[start]) {
+            replies.push(execute(calls[start].clone()))
+            continue
+        }
+        let end = start + 1
+        while end < calls.len && end - start < PARALLEL_READS {
+            if (try tool_core.check_shape(calls[end].args)).is_err() || !Executor.parallel(calls[end]) { break }
+            end += 1
+        }
+        if end == start + 1 {
+            replies.push(execute(calls[start].clone()))
+            continue
+        }
+        scope {
+            let running = Vec.new_linear<std.tasks.Task<Reply, std.tasks.NoError>>()
+            for i in start..end {
+                running.push(fork { execute(calls[i].clone()) })
+            }
+            // Join in request order even when a later answer arrived before the first.
+            running.drain_with { move t =>
+                let answer = t.join()
+                match move answer {
+                    .Ok(done) => replies.push(move done)
+                    .Err(_) => replies.push(interrupted(calls[replies.len()]))
+                }
+            }
+        }
+    }
+    replies
+}

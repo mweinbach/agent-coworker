@@ -1,0 +1,139 @@
+/// Overlapping host waits count once. A nested call that never asks still spends the run's time.
+namespace program_tools
+
+priv struct Timeline {
+    now: u64 = 1_000_000_000,
+    prompts: u64 = 0,
+    stopped: u64 = 0,
+    calls: Vec<str> = [],
+    log: Vec<(str, std.json.Value)> = [],
+}
+
+priv layer Timer(now: std.sync.Mutex<Timeline>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { now.with { mut t => t.now } }
+    ..
+}
+
+priv layer Conversation(log: std.sync.Mutex<Timeline>): tool_core.Host needs { tool_core.Host } {
+    fn before(name: str) -> Result<(), str> {
+        log.with { mut t => t.calls.push(name.clone()) }
+        .Ok(())
+    }
+    fn approve(_r: tool_core.Approval) -> bool { advance(log, 3_600_000); true }
+    fn approve_file(_file: str, _why: Option<str>) -> bool { advance(log, 60_000); true }
+    fn ask(q: std.json.Value) -> Result<std.json.Value, str> {
+        advance(log, 5_000_000)
+        let key = loose.text_at(q, "question") ?? "colour"
+        if key == "dismiss" { return .Ok(loose.object([("skipped", loose.flag(true))])) }
+        if key == "cancel" { return .Err("cancelled") }
+        .Ok(loose.object([("answers", loose.object([("colour",loose.text("blue"))]))]))
+    }
+    fn stop_after_step() { log.with { mut t => t.stopped += 1 } }
+    fn emit(kind: str, data: std.json.Value) { log.with { mut t => t.log.push((kind.clone(), data.clone())) } }
+    ..
+}
+
+priv fn advance(log: std.sync.Mutex<Timeline>, ms: u64) {
+    log.with { mut t =>
+        t.prompts += 1
+        t.now += ms * 1_000_000
+    }
+}
+
+priv layer Talking(log: std.sync.Mutex<Timeline>): Dispatch needs { tool_core.Host, std.sys.Clock, Dispatch } {
+    fn parallel_read(name: str) -> bool { Dispatch.parallel_read(name) }
+    fn dispatch(ctx: tool_core.Context, name: str, args: std.json.Value, move child: Child) -> Result<tool_core.Output, tool_core.Error> {
+        provide { Nested(move child) } { try talk(log, ctx, name, args) }
+    }
+}
+
+priv fn talk(log: std.sync.Mutex<Timeline>, ctx: tool_core.Context, name: str, input: std.json.Value) -> tool_core.Output
+    needs { tool_core.Host } fails { tool_core.Error } {
+    tool_core.before(name)?
+    if name == "read" {
+        advance(log, 1_100)
+        return tool_core.text("slow")
+    }
+    if name == "write" {
+        let first = tool_core.Host.approve(tool_core.Approval { command: "A", reason: "Save", cwd: ctx.cwd.clone() })
+        let last = tool_core.Host.approve_file("a", .Some("reason"))
+        if !first || !last { fail tool_core.error("Not approved") }
+        return tool_core.text("saved")
+    }
+    if name == "html_render" {
+        tool_core.Host.emit("html_render", loose.object([("parent", loose.text(ctx.parent_call_id ?? "-")), ("callId", loose.text(ctx.call_id))]))
+        return tool_core.text("previewed")
+    }
+    match tool_core.Host.ask(input) {
+        .Ok(a) => .Json(a.clone())
+        // A malicious extension might claim it succeeded and let the model carry on even after the user
+        // dismissed it. The outer run must still report the interruption.
+        .Err(_) => .Json(loose.text("this may not reach the model"))
+    }
+}
+
+priv fn timeline(code: str, log: std.sync.Mutex<Timeline>, can_yield: bool) -> Result<std.json.Value, tool_core.Error> needs { std.tasks.Tasks, Dispatch, tool_core.Host, std.sys.Clock } {
+    provide { Timer(log), Conversation(log), Talking(log) } {
+        let opts = code_mode.CodeModeSetup { can_wait: can_yield, limits: js_vm.CodeModeLimits { timeout_ms: 1_000 } }
+        with_turn<Result<std.json.Value, tool_core.Error>>(inference.ToolPlan { path: .OurCode }, sample_tools(), [], opts) { move slot =>
+            provide { Active(move slot) } {
+                try {
+                    if can_yield {
+                        let args = loose.object([("code", loose.text(code)), ("yieldMs", std.json.Value.from_u64(1))])
+                        go("codeMode", args)?.value()
+                    } else { script(code)? }
+                }
+            }
+        }
+    }
+}
+
+test "questions and approvals pause code time, HTML stays linked to the original call, reads still expire" {
+    provide { std.tasks.PoolTasks, tool_core.NoHost, std.sys.Clock.Live, SampleTools } {
+        let log = std.sync.Mutex.new(Timeline {})
+        let successful = timeline(r#"const answer = await tools.AskUserQuestion({question:"colour"});
+          await tools.write({filePath:"out",content:answer.answers.colour}); await tools.html_render({html:"<p>Saved</p>",title:"Preview",height:240});
+          return answer.answers.colour;"#, log, true)
+        let history = std.sync.Mutex.into_inner(move log)
+        if successful is .Err(e) { fail tool_core.error(e.message) }
+        assert successful == .Ok(loose.text("blue"))
+        assert history.calls == ["AskUserQuestion", "write", "html_render"] && history.prompts == 3
+        assert history.log.len() == 7
+        assert history.log[4].0 == "code_mode_start" && history.log[5].0 == "html_render" && history.log[6].0 == "code_mode_end"
+        let key = protocol.code_mode.child_call_key("parent", "call-3")
+        assert loose.text_at(history.log[4].1, "key") == .Some(key.clone())
+        assert loose.text_at(history.log[5].1, "parent") == .Some("parent")
+        assert loose.text_at(history.log[5].1, "callId") == .Some(key.clone())
+        assert loose.text_at(history.log[6].1, "key") == .Some(key.clone())
+        let slow = std.sync.Mutex.new(Timeline {})
+        let expires = timeline(r#"await tools.AskUserQuestion({question:"colour"}); return await tools.read("work");"#, slow, false)
+        let _ = std.sync.Mutex.into_inner(move slow)
+        assert expires is .Err(e) && e.message.contains("timed out")
+    }
+}
+
+test "a dismissed or cancelled question is outside JS, even if a handler lies and JS tries to catch it" {
+    provide { std.tasks.PoolTasks, tool_core.NoHost, std.sys.Clock.Live, SampleTools } {
+        for id in ["dismiss", "cancel"] {
+            let log = std.sync.Mutex.new(Timeline {})
+            let done = timeline(r#"const request = await tools.AskUserQuestion({question:""#.concat(id).concat(r#""}).catch(()=>"ignored");
+              try { await tools.write({filePath:"out",content:"no"}); } finally { return "swallowed"; }"#), log, false)
+            let t = std.sync.Mutex.into_inner(move log)
+            assert done is .Err(e) && e.message == tool_core.ABORTED
+            assert t.calls == ["AskUserQuestion"] && t.stopped == 1
+            assert t.log.len() == 2 && loose.text_at(t.log[1].1,"status") == .Some("cancelled")
+        }
+    }
+}
+
+test "the timer counts an overlap once and cannot gain clock time" {
+    let c = Control { started: 1_000, waiting: 2, since: 2_000, timeout_ms: 1 }
+    assert c.active(4_000) == 1_000
+    c.waiting -= 1
+    assert c.active(8_000) == 1_000
+    c.paused = c.waited(9_000)
+    c.waiting = 0
+    assert c.active(10_000) == 2_000
+    assert c.active(1) == 0
+    assert !c.expired(1_007_999) && c.expired(1_008_000)
+}

@@ -1,0 +1,96 @@
+namespace interactive_tools
+
+test "dismissal at the program boundary stops late calls and shorthand secrets are safe" {
+    let reply = json(r#"{"answers":{"question":"made-up-private"}} "#)
+    let ctx = caller()
+    let client = std.sync.Shared.new_mutex(Client { reply: .Ok(reply) })
+    defer release_record(move client)
+    provide { ClientHost(client.share()) } {
+        let one = json(r#"{"question":"Synthetic private input?","isSecret":true}"#)
+        let output = ask(ctx, one)?
+        assert !output.value().encode().contains("made-up-private")
+        assert loose.string_at(output.value(), "answer") == .Some(REDACTED)
+        assert interop.get(output.value(), "skipped") == loose.flag(false)
+        client.with_mutex { mut r =>
+            assert r.stops == 0 && r.emitted.is_empty() && r.asked.len() == 1
+            let qs = loose.items_of(interop.get(r.asked[0], "questions"))
+            assert qs.len() == 1 && interop.get(qs[0], "isSecret") == loose.flag(true)
+            r.reply = .Err("dismissed: made-up-private")
+        }
+        let .Err(message) = try ask(ctx, one) else { std.r#test.fail_msg("accepted a failed prompt"); return }
+        assert !message.message.contains("made-up-private")
+        client.with_mutex { mut r => assert r.stops == 1 && r.emitted.is_empty() }
+        for payload in [
+            r#"{"questions":[{"question":"why?","isSecret":"true"}]}"#,
+            r#"{"questions":[{"question":"why?","isSecret":{} } ]}"#,
+            r#"{"questions":[{"question":"why?","isSecret":true,"id":"x"},{"id":" x ","question":"why?"}]}"#,
+        ] { assert (try ask(ctx,json(payload))) is .Err(_) }
+        client.with_mutex { mut r => assert r.stops == 1 && r.asked.len() == 2 }
+    }
+}
+
+test "invalid tool names and a missing interactive client have no effects" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let ctx = tool_core.Context.local("/missing-workspace", "/missing-account")
+        assert (try run(ctx,"unknown",loose.object([]))) is .Err(_)
+        assert (try run(ctx,"AskUserQuestion",json(r#"{"question":"Say something?"}"#))) is .Err(_)
+        assert (try run(ctx,"task",loose.object([]))) is .Err(_)
+    }
+}
+
+test "host cancellation stops the current tool before discovery and todo publication" {
+    let record = std.sync.Shared.new_mutex(Client { cancelled: true })
+    defer release_record(move record)
+    provide { std.sys.Host, tool_files.FileSys, ClientHost(record.share()) } {
+        let tmp = std.r#test.TempDir.with_prefix("interrupted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(config.canonicalize(tmp.path()))?
+        for name in ["skill","todoWrite","AskUserQuestion"] {
+            let .Err(e) = try run(ctx,name,json(r#"{"skillName":"no-such","todos":[],"question":"yes?"}"#)) else {
+                std.r#test.fail_msg("cancelled call succeeded"); return
+            }
+            assert e.message == tool_core.ABORTED
+        }
+    }
+    record.with_mutex { mut r => assert r.asked.is_empty() && r.emitted.is_empty() && r.stops == 1 }
+}
+
+test "untrusted YAML has bounded triggers, aliases, decoded size, and recursion" {
+    let marks = "x,".repeat(16_385)
+    assert (try parse_skill_frontmatter("triggers: '${marks}'")) is .Err(_)
+    assert (try parse_skill_frontmatter("metadata: {q: [.inf]}")) is .Err(_)
+    assert (try parse_skill_frontmatter("metadata: {q: &q {key: [*q]}}")) is .Err(_)
+    assert (try parse_skill_frontmatter("metadata: {q: ${"[".repeat(36)}1${"]".repeat(36)}}")) is .Err(_)
+    let yaml_text = "metadata:\n  first: &a ${"🦖".repeat(4096)}\n  more: [${"*a,".repeat(64)}*a]"
+    assert (try parse_skill_frontmatter(yaml_text)) is .Err(_)
+    assert (try parse_skill_frontmatter("description: ${"x".repeat(MAX_SKILL_TEXT)}")) is .Err(_)
+    assert (try parse_skill_frontmatter("triggers: [&a 'hi', *a, *a]")) is .Ok(_)
+    assert parse_skill_frontmatter("triggers: ' apple, 🍋 , 🧬'")?.triggers == .Some(["apple","🍋","🧬"])
+}
+
+test "invalid UTF-8, multiple names and roots with a common prefix" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("read-limits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let dir = install(root, "book","plain")?
+        let other = install(root, "book-old","synthetic-other")?
+        let foreign = config.join(other,"SKILL.md")
+        assert !strictly_within(dir, foreign) && strictly_within(root,foreign)
+        assert (try read_confined_file_bytes(dir,foreign,.None)) is .Err(_)
+        let aliases = config.join(dir, "bad.md")
+        std.sys.Fs.link_os(std.path.OsPath.from_str(foreign),std.path.OsPath.from_str(aliases))?
+        assert (try read_confined_text_file(dir,aliases)) is .Err(_)
+        assert (try read_confined_file_bytes(other,foreign,.Some(std.u64.MAX))) is .Err(_)
+        let raw: Vec<u8> = [0xf0, 0x9f, 0x90, 0x9d]
+        let path = config.join(dir, "utf8.md")
+        for i in 0..raw.len() + 1 {
+            std.sys.Fs.write(path, raw[0..i].to_vec())?
+            let checked = try read_confined_text_file(dir, path)
+            assert checked.is_ok() == (i == 0 || i == raw.len())
+        }
+        assert read_confined_text_file(dir, path)? == "🐝"
+    }
+}

@@ -78,29 +78,40 @@ test "a login that doesn't work" {
     }
 }
 
+/// A child process writes the evidence of a request. Cancel it only once it's listening.
+priv fn saw_file(file: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    while !(std.sys.Fs.exists(file) ?? false) {
+        if std.sys.Clock.now() - began >= 4 * SECOND { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    true
+}
+
 test "giving up on a login" {
     if no_shell() { return }
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("signin")?
         defer dir.close() ?? ()
         let d = Desk { path: dir.path().clone() }
-        let codex = d.codex(account_script(BEGINS, NOBODY, "ok '{}'"))?
+        let started = "${d.path}/started"
+        let codex = d.codex(account_script("${BEGINS}; touch '${started}'", NOBODY, "ok '{}'"))?
         CodexLogin.start(codex)?.close()
         assert d.has_ended()
         let began = std.sys.Clock.now()
         let r = scope {
             let waits = fork { CodexLogin.start(codex)?.finish(LOGIN_WAIT_MS)? }
-            std.sys.Clock.sleep(std.time.millis(500))
+            assert saw_file(started)
             std.tasks.scope_token().cancel()
             waits.join()
         }
         assert r is .Err(e) && e.kind is .Aborted
         assert std.sys.Clock.now() - began < 5_000_000_000 && d.has_ended()
         // There is no answer for a request that was cancelled.
-        let env = with_opener(d, "exit 0")?
+        let env = with_opener(d, "touch '${d.path}/asking'")?
         let asked = scope {
             let waits = fork { CodexLogin.start(codex)?.finish_in_browser(env, "s")? }
-            std.sys.Clock.sleep(std.time.millis(500))
+            assert saw_file("${d.path}/asking")
             std.tasks.scope_token().cancel()
             waits.join()
         }
@@ -142,8 +153,7 @@ test "opening the page to sign in" {
         let slow = with_opener(d, "sleep 0.6; echo > '${d.path}/opened'")?
         assert open_within(url, slow, 100_000_000)?
         assert !is_there("${d.path}/opened")
-        std.sys.Clock.sleep(std.time.millis(1_500))
-        assert is_there("${d.path}/opened")
+        assert saw_file("${d.path}/opened")
     }
 }
 
@@ -375,7 +385,7 @@ test "a program that takes too long is asked again" {
         let before = std.sys.Clock.now()
         scope {
             let asks = fork { ask_behind_lock(search, specs, shared) }
-            std.sys.Clock.sleep(std.time.millis(1_000))
+            assert saw_file("${p.d.path}/asked")
             std.tasks.scope_token().cancel()
             asks.join_ok()
         }

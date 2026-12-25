@@ -1,0 +1,378 @@
+namespace pdf_tools
+
+const BLOB_LIMIT: u64 = 25165824
+
+fn filename_of(path: str) -> str {
+    let pieces = path.replace("\\", "/").split("/")
+    if pieces.is_empty() { "file" } else { pieces[pieces.len()-1].clone() }
+}
+
+fn Book.file_spec(mut d: Book, name: str, data: [u8], mime: str, desc: str) -> u64 fails { tool_core.Error } {
+    check_key(name)?
+    if data.len > BLOB_LIMIT || d.load_bytes + data.len > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+    d.load_bytes += data.len
+    let body = d.stream(data.to_vec())
+    d.put_name(body, "Type", "EmbeddedFile")
+    if !mime.is_empty() { d.put_name(body, "Subtype", mime) }
+    let params = d.child(body, "Params")?
+    d.put_int(params, "Size", data.len)
+    let spec = d.link()
+    d.put_name(spec, "Type", "Filespec")
+    d.put_text(spec, "F", name)
+    d.put_text(spec, "UF", name)
+    if !desc.is_empty() { d.put_text(spec, "Desc", desc) }
+    let ef = d.child(spec, "EF")?
+    d.set(ef, "F", body)
+    d.set(ef, "UF", body)
+    spec
+}
+
+fn Book.attached(d: Book, spec: u64) -> u64 {
+    let ef = d.get(spec, "EF")
+    let preferred = d.get(ef, "UF")
+    if preferred != 0 { preferred } else { d.get(ef,"F") }
+}
+
+fn Book.attached_name(d: Book, spec: u64, fallback: str) -> str {
+    let title = d.text(spec, "UF")
+    if !title.is_empty() { return title }
+    let other = d.text(spec, "F")
+    if !other.is_empty() { other } else { fallback.clone() }
+}
+
+fn Book.file_items(d: Book) -> Vec<(str, u64, u64)> fails { tool_core.Error } {
+    let found: Vec<(str, u64, u64)> = []
+    let index = d.named_objects("EmbeddedFiles")?
+    let named = std.BTreeMap.new<u64, bool>()
+    for (key, id) in index.entries_cloned() { named.insert(id,true); found.push((key.clone(),id,0)) }
+    let work: u64 = 0
+    for i in 0..d.pages.len() {
+        let ids = d.items(d.pages[i], "Annots")
+        work += ids.len
+        if work > OBJECT_LIMIT || found.len() > 5000 { fail tool_core.error(TOO_BIG) }
+        for id in ids {
+            if d.tag(id, "Subtype") != "FileAttachment" { continue }
+            let spec = d.get(id, "FS")
+            if !named.contains(spec) { found.push((d.attached_name(spec,""),spec,i+1)); named.insert(spec, true) }
+        }
+    }
+    found
+}
+
+fn Book.attachment(mut d: Book, op: str, v: std.json.Value, files: Inputs) -> std.json.Value fails { tool_core.Error } {
+    let items = d.file_items()?
+    let names = d.named_objects("EmbeddedFiles")?
+    let root = d.root
+    if op == "attachments" {
+        let out: Vec<std.json.Value> = []
+        let work: u64 = 0
+        for i in 0..items.len() {
+            let (key, id, p) = items[i]
+            let body = d.attached(id)
+            let bytes = d.dim(d.get(body,"Params"), "Size")
+            let name = d.attached_name(id,key)
+            let desc = d.text(id, "Desc")
+            work += name.len() + desc.len() + key.len()
+            if work > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+            let row = loose.object([("index", jn(i)), ("filename", jt(name)), ("name", jt(name)), ("key", jt(key)),
+                ("size", jn(if bytes == 0 { d.objects[body].bytes.len() } else { bytes })), ("description", jt(desc)),
+                ("mime", jt(d.tag(body,"Subtype"))), ("relationship", jt(d.tag(id,"AFRelationship")))])
+            if p != 0 { row = changed(row, "page", jn(p)) }
+            out.push(move row)
+        }
+        return loose.object([("attachments",loose.list(out))])
+    }
+    if op == "add_attachment" {
+        let path = required(v, "path")?
+        let name = option(v, "name", filename_of(path))
+        for (key, spec, _) in items {
+            if key == name || d.attached_name(spec, key) == name { fail tool_core.error("An attachment with this name already exists.") }
+        }
+        let input = files.read(path)?
+        let spec = d.file_spec(name, input, string(v,"mime"), string(v,"description"))?
+        if args_present(v, "relationship") { d.put_name(spec, "AFRelationship", required(v, "relationship")?); d.push(root, "AF", spec)? }
+        let page: std.json.Value = .Null
+        if args_present(v, "page") {
+            let n = d.page(v)?
+            let id = d.pages[n]
+            let b = if args_present(v,"rect") { rectangle(v,"rect")? } else { box_at(30.0,30.0,18.0,18.0) }
+            let note = d.add_annotation(id, d.geometry(id)?, "FileAttachment", b)?
+            d.set(note, "FS", spec)
+            d.put_name(note, "Name", "Paperclip")
+            d.put_text(note, "Contents", name)
+            page = jn(n+1)
+        } else {
+            names.insert(name.clone(), spec)
+            d.update_names("EmbeddedFiles", names)?
+        }
+        return loose.object([("name",jt(name)), ("bytes",jn(input.len)), ("page",page)])
+    }
+    let remove: Vec<str> = if !many(v,"names").is_empty() { words(v, "names")? } else { [required(v, "name")?] }
+    if remove.len() * items.len() > 500000 { fail tool_core.error(TOO_BIG) }
+    let removed: Vec<std.json.Value> = []
+    let removed_ids = std.BTreeMap.new<u64,bool>()
+    for (key, id, _) in items {
+        let name = d.attached_name(id, key)
+        if !remove.contains(key) && !remove.contains(name) { continue }
+        let _ = names.remove(key)
+        d.unlink(root,"AF",id)
+        removed.push(jt(name))
+        removed_ids.insert(id,true)
+    }
+    if removed.is_empty() { fail tool_core.error("No matching attachments.") }
+    d.update_names("EmbeddedFiles", names)?
+    for i in 0..d.pages.len() {
+        let page = d.pages[i]
+        let before = d.annots(page)?
+        let keep = [x for x in before if !removed_ids.contains(d.get(x,"FS"))]
+        if keep.len() != before.len() { d.put_list(page, "Annots", move keep) }
+    }
+    loose.object([("removed",loose.list(removed))])
+}
+
+fn Book.extract_attached(mut d: Book, index: u64) -> Vec<u8> fails { tool_core.Error } {
+    let items = d.file_items()?
+    if index >= items.len() { fail tool_core.error("Give a zero-based index from attachments.") }
+    let slot = d.attached(items[index].1)
+    if slot == 0 || d.objects[slot].kind != .Stream { fail tool_core.error("This attachment is not an embedded file.") }
+    d.unpack(slot)?
+}
+
+fn Book.media(d: Book, v: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let pages = d.selection(v, "pages", true)?
+    let results: Vec<std.json.Value> = []
+    let count: u64 = 0
+    let cost: u64 = 0
+    for p in pages {
+        let list = d.annots(d.pages[p])?
+        cost += list.len()
+        if cost > OBJECT_LIMIT { fail tool_core.error(TOO_BIG) }
+        for id in list {
+            let tag = d.tag(id,"Subtype")
+            if !one_of(tag,["Sound","Screen","RichMedia","Movie","3D"]) { continue }
+            count += 1
+            if count > 500 { continue }
+            let rendition = d.get(d.get(id, "A"), "R")
+            let clip = d.get(rendition, "C")
+            let file = d.get(clip,"D")
+            let stream = if tag == "Sound" { d.get(id,"Sound") } else { d.attached(file) }
+            let name = d.attached_name(file, d.text(id,"Contents"))
+            if name.len() > 4096 { fail tool_core.error(TOO_BIG) }
+            let mime = if tag == "Sound" { "audio/wav" } else { d.text(clip,"CT") }
+            results.push(loose.object([
+                ("index", jn(count - 1)), ("page", jn(p+1)), ("kind", jt(tag)), ("name", jt(name)), ("mime", jt(mime)),
+                ("bytes",jn(d.objects[stream].bytes.len())), ("id",jt(d.id(id))),
+            ]))
+        }
+    }
+    loose.object([("count",jn(count)), ("items",loose.list(results)), ("truncated",loose.flag(count>500))])
+}
+
+fn Book.add_media(mut d: Book, v: std.json.Value, files: Inputs) -> std.json.Value fails { tool_core.Error } {
+    let p = d.page(v)?
+    let page = d.pages[p]
+    let path = required(v,"path")?
+    let bytes = files.read(path)?
+    let name = filename_of(path)
+    let mime = if name.ends_with(".mp3") { "audio/mpeg" } else if name.ends_with(".mp4") { "video/mp4" }
+        else if name.ends_with(".wav") { "audio/wav" } else { required(v,"mime")? }
+    let silence = !flag(v, "controls", true) && !flag(v,"auto_play",false)
+    let auto = if mime == "audio/wav" && silence { "sound" } else { "screen" }
+    let kind = if string(v,"kind") == "auto" { auto } else { option(v,"kind",auto) }
+    let hidden = flag(v,"hidden",false)
+    let b = if args_present(v,"rect") { rectangle(v, "rect")? } else if hidden { box_at(0.0,0.0,1.0,1.0) } else { fail tool_core.error("Give a rect or hidden.") }
+    let type_name = if kind == "sound" { "Sound" } else if kind == "screen" { "Screen" } else { fail tool_core.error("Expected sound or screen.") }
+    let id = d.add_annotation(page, d.geometry(page)?, type_name, b)?
+    d.put_text(id, "Contents", option(v, "title", name))
+    if hidden { d.put_int(id, "F", 2) }
+    if kind == "sound" {
+        if bytes.len < 44 || bytes[..4] != b"RIFF" || bytes[8..12] != b"WAVE" || bytes[12..16] != b"fmt " || bytes[36..40] != b"data" {
+            fail tool_core.error("A Sound annotation needs a PCM WAV with a 16-byte fmt chunk.")
+        }
+        let bits = bytes[34]
+        let channels = bytes[22]
+        if (bits != 8 && bits != 16) || (channels != 1 && channels != 2) || bytes[20] != 1 { fail tool_core.error("Use 8- or 16-bit PCM audio.") }
+        let rate = bytes[24].to_u64() + (bytes[25].to_u64() << 8) + (bytes[26].to_u64() << 16) + (bytes[27].to_u64() << 24)
+        if rate < 1000 || rate > 384000 || (bits == 16 && bytes.len % 2 != 0) { fail tool_core.error("Invalid WAV header.") }
+        let samples = bytes[44..].to_vec()
+        if bits == 16 { for j in 0..samples.len()/2 { samples.swap(2*j, 2*j+1) } }
+        let stream = d.stream(move samples)
+        d.put_name(stream, "Type","Sound")
+        d.put_name(stream, "E", if bits == 16 { "Signed" } else { "Raw" })
+        d.put_int(stream, "B",bits.to_u64())
+        d.put_int(stream, "R", rate)
+        d.put_int(stream, "C",channels.to_u64())
+        d.set(id,"Sound",stream)
+    } else {
+        let spec = d.file_spec(name, bytes, mime, string(v,"title"))?
+        let clip = d.link()
+        d.put_name(clip, "S","MCD")
+        d.put_text(clip, "CT", mime)
+        d.set(clip,"D",spec)
+        let rendition = d.dict()
+        d.put_name(rendition, "S","MR")
+        d.set(rendition, "C", clip)
+        let play = d.child(rendition, "P")?
+        let options = d.child(play, "BE")?
+        d.put_num(options,"V",std.f64.clamp(scalar(v,"volume",1.0),0.0,1.0) * 100.0)
+        d.put_flag(options,"C",flag(v,"controls",true))
+        d.put_int(options,"RC",if flag(v,"repeat",false) { 0 } else { 1 })
+        let action = d.link()
+        d.put_name(action,"S","Rendition")
+        d.set(action,"R",rendition)
+        d.set(action,"AN",id)
+        d.put_int(action,"OP",0)
+        d.set(id,"A",action)
+        if flag(v,"auto_play",false) { let aa = d.child(id,"AA")?; d.set(aa,"PO",action) }
+    }
+    loose.object([("page",jn(p+1)), ("id", jt(d.id(id))), ("kind",jt(kind))])
+}
+
+fn Book.lookup_layer(d: Book, key: str) -> u64 fails { tool_core.Error } {
+    let list = d.items(d.get(d.root,"OCProperties"),"OCGs")
+    if list.len > 2000 { fail tool_core.error(TOO_BIG) }
+    let found: u64 = 0
+    for slot in list {
+        if d.id(slot) == key { return slot }
+        if d.text(slot,"Name") == key {
+            if found != 0 { fail tool_core.error("That layer name is ambiguous. Use its id.") }
+            found = slot
+        }
+    }
+    if found == 0 { fail tool_core.error("No such PDF layer.") }
+    found
+}
+
+fn Book.toggle(mut d: Book, parent: u64, key: str, id: u64, on: bool) fails { tool_core.Error } {
+    d.unlink(parent,key,id)
+    if on { d.push(parent,key,id)? }
+}
+
+fn Book.layers(mut d: Book, op: str, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let root = d.root
+    if op == "layers" {
+        let catalog = d.get(root,"OCProperties")
+        let config = d.get(catalog,"D")
+        let on = d.items(config,"ON")
+        let off = d.items(config,"OFF")
+        let locked = d.items(config,"Locked")
+        let layers = d.items(catalog,"OCGs")
+        let default_state = option_name(d.tag(config,"BaseState"),"ON")
+        if layers.len + on.len + off.len + locked.len > 4000 { fail tool_core.error(TOO_BIG) }
+        let pages = std.BTreeMap.new<u64,Vec<u64>>()
+        let spent: u64 = 0
+        for n in 0..d.pages.len() {
+            let resources = d.inherited(d.pages[n], "Resources")?
+            let list = d.dict_values(d.get(resources,"Properties"))
+            spent += list.len()
+            if spent > OBJECT_LIMIT { fail tool_core.error(TOO_BIG) }
+            for id in list {
+                let hits = pages.remove(id) ?? []
+                if hits.is_empty() || hits[hits.len()-1] != n { hits.push(n) }
+                pages.insert(id, move hits)
+            }
+        }
+        let result: Vec<std.json.Value> = []
+        for i in 0..layers.len {
+            let layer = layers[i]
+            let uses = pages.get_cloned(layer) ?? []
+            let shown = if included(on,layer) { true } else if included(off,layer) { false } else { default_state != "OFF" }
+            result.push(loose.object([("id",jt(d.id(layer))), ("name",jt(d.text(layer,"Name"))), ("visible",loose.flag(shown)),
+                ("locked",loose.flag(included(locked,layer))), ("order",jn(i)), ("pages",page_numbers(uses))]))
+        }
+        return loose.object([("layers",loose.list(result)), ("base_state",jt(default_state)), ("list_mode",jt(d.tag(config,"ListMode")))])
+    }
+    let props = d.child(root, "OCProperties")?
+    let conf = d.child(props,"D")?
+    let layer = if op == "add_layer" { d.link() } else { d.lookup_layer(required(a,"layer")?)? }
+    if op == "delete_layer" {
+        let list = d.items(props,"OCGs").to_vec()
+        for other in list { if other != layer && d.text(other,"Name") == d.text(layer, "Name") { fail tool_core.error("Layer names conflict.") } }
+        for p in d.pages {
+            let res = d.inherited(p,"Resources")?
+            for old in d.dict_values(d.get(res,"Properties")) { if old == layer { fail tool_core.error("Remove the page's layer references first.") } }
+        }
+        for key in ["ON","OFF","Locked","Order"] { d.unlink(conf,key,layer) }
+        d.unlink(props,"OCGs",layer)
+        return loose.object([("layer",jt(d.id(layer))),("removed",loose.flag(true))])
+    }
+    if op == "assign_layer" {
+        let p = d.page(a)?
+        let page = d.pages[p]
+        let key = d.resource(page, "Properties", layer)?
+        let content = d.contents(page)?
+        let wrapped = std.bytes.Bytes.new()
+        wrapped.push_str("/OC /$key BDC\n")
+        wrapped.push_bytes(content)
+        wrapped.push_str("\nEMC\n")
+        d.set_contents(page, wrapped.into_vec())
+        return loose.object([("page",jn(p+1)), ("layer",jt(d.id(layer)))])
+    }
+    if op == "add_layer" {
+        let name = required(a,"name")?
+        check_key(name)?
+        d.put_name(layer, "Type", "OCG")
+        d.put_text(layer,"Name",name)
+        d.push(props,"OCGs",layer)?
+        d.push(conf,"Order",layer)?
+        let purposes: Vec<str> = if args_present(a,"intent") { words(a,"intent")? } else { ["View"] }
+        let intent: Vec<u64> = []
+        for s in purposes { intent.push(d.name(s)) }
+        d.put_list(layer,"Intent", move intent)
+    } else if args_present(a,"rename") || args_present(a,"name") {
+        d.put_text(layer, "Name", option(a, "rename", string(a,"name")))
+    }
+    if args_present(a,"visible") || args_present(a,"hidden") || op == "add_layer" {
+        let visible = flag(a,"visible",!flag(a,"hidden",false))
+        d.toggle(conf, "ON", layer, visible)?
+        d.toggle(conf, "OFF", layer, !visible)?
+    }
+    if args_present(a,"locked") || op == "add_layer" { d.toggle(conf,"Locked",layer,flag(a,"locked",false))? }
+    for (key, entry) in [("print","Print"),("export","Export")] {
+        if args_present(a,key) {
+            let state = required(a,key)?
+            let usage = d.child(layer,"Usage")?
+            if state == "clear" { d.set(usage,entry,0) }
+            else if state == "on" || state == "off" {
+                let setting = d.child(usage,entry)?
+                d.put_name(setting,"${entry}State",std.text.upper(state))
+            } else { fail tool_core.error("'$key' accepts on, off, or clear.") }
+        }
+    }
+    let result = loose.object([("layer",jt(d.id(layer))),("name",jt(d.text(layer,"Name"))),
+        ("visible",loose.flag(!included(d.items(conf, "OFF"), layer))), ("locked",loose.flag(included(d.items(conf,"Locked"),layer)))])
+    if op == "add_layer" { result } else { changed(result, "updated", loose.flag(true)) }
+}
+fn option_name(s: str, fallback: str) -> str { if s.is_empty() { fallback.clone() } else { s.clone() } }
+
+fn Book.document_ocr(mut d: Book, a: std.json.Value) -> std.json.Value needs { Ocr, tool_core.Host } fails { tool_core.Error } {
+    let force = args_present(a,"pages")
+    let pages = d.selection(a, "pages", true)?
+    if force && pages.len() > 50 { fail tool_core.error("OCR covers at most 50 pages per call.") }
+    let languages = if args_present(a,"languages") { words(a,"languages")? } else { [] }
+    if languages.len() > 8 { fail tool_core.error("OCR takes up to eight languages.") }
+    let report: Vec<std.json.Value> = []
+    for index in pages {
+        tool_core.check_cancelled()?
+        let page = d.pages[index]
+        let scene = d.scene(page)?
+        if !force && !scene.text.trim().is_empty() { continue }
+        if report.len() >= 50 { fail tool_core.error("Pass a narrower OCR page range.") }
+        let terms = d.ocr_page(scene,languages)?
+        if !terms.is_empty() {
+            let font = d.standard_font(page)?
+            let code = "q BT 3 Tr\n"
+            for term in terms {
+                let s = decimal(term.bottom - term.top)
+                let text = win_text(term.text)?
+                let matrix = Matrix { d: -1.0, e: term.left, f: term.bottom }.then(scene.geometry.pdf)?
+                let line = matrix.code().replace(" cm\n", " Tm ")
+                code.push("/$font $s Tf $line $text Tj\n")
+            }
+            code.push("ET Q\n")
+            d.overlay(page,code,false)?
+        }
+        report.push(loose.object([("page",jn(index+1)), ("words",jn(terms.len()))]))
+    }
+    loose.object([("recognized",loose.list(report))])
+}

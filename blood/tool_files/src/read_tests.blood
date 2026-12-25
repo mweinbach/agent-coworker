@@ -1,0 +1,46 @@
+namespace tool_files
+
+test "bounded checked reads match Rust's regular-file and path guards" {
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let ctx = tool_core.Context.local(config.join(root, "ws"), config.join(root, "home"))
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        let file = config.join(ctx.cwd, "hello")
+        std.sys.write_text(file, "hello")?
+        assert read_path(ctx, "hello")? == file
+        assert list(ctx, ctx.cwd, 10)? == [std.sys.DirEntry { name: "hello", kind: .File }]
+        assert read_bytes(ctx, file, 5)? == std.bytes.of_str("hello")
+        assert (try read_bytes(ctx, file, 4)).is_err()
+        let fd = open_checked(ctx, file)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert read_chunk(fd, 2)? == std.bytes.of_str("he")
+        assert read_chunk(fd, 4)? == std.bytes.of_str("llo")
+        assert read_chunk(fd, std.u64.MAX)?.is_empty()
+        assert from_fd(fd, std.u64.MAX)? == std.bytes.of_str("hello")
+    }
+}
+
+test "staged prefix reads, streamed append and atomic create" {
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let ox = tool_core.Context.local(config.join(base, "ws"), config.join(base, "home"))
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..ox.clone() }
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        let path = create(ctx, "some/folder/file.txt", b"one", "write")?
+        assert path == config.join(ctx.cwd, "some/folder/file.txt")
+        assert (try create(ctx, path, b"oops", "write")).is_err()
+        let s = snapshot(ctx, path, 1)?
+        assert s.exists && s.truncated && s.size == 3 && s.bytes == .Some(std.bytes.of_str("o"))
+        append(ctx, s, b" two", "write")?
+        assert std.sys.Fs.read_text(path)? == "one two"
+        assert (try publish(ctx, s, b"lost", "edit")).is_err()
+        let now = snapshot(ctx, path, 7)?
+        assert !now.truncated
+        publish(ctx, now, b"done", "edit")?
+        assert std.sys.Fs.read_text(path)? == "done"
+    }
+}

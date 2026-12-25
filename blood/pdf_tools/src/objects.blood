@@ -1,0 +1,234 @@
+/// The editor keeps an arena of its own. Slot zero is the missing value. References are
+/// shared slots, even when an annotation points to its page or an outline to its parent.
+/// Streams stay compressed until needed. The writer walks only live objects.
+namespace pdf_tools
+
+const INPUT_LIMIT: u64 = 100 * 1024 * 1024
+const STREAM_LIMIT: u64 = 32 * 1024 * 1024
+const OUTPUT_LIMIT: u64 = 160 * 1024 * 1024
+const PAGE_LIMIT: u64 = 20000
+const OBJECT_LIMIT: u64 = 500000
+const TOO_BIG: str = "PDF exceeds the document processing limit."
+
+@derive(Copy, Eq)
+enum Kind { Nil, Name, Token, String, Dict, Array, Stream }
+
+struct Object {
+    kind: Kind = .Nil,
+    number: u64 = 0,
+    generation: u16 = 0,
+    word: str = "",
+    values: Vec<u64> = [],
+    entries: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    bytes: Vec<u8> = [],
+}
+
+struct Book {
+    objects: Vec<Object> = [Object {}],
+    refs: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>(),
+    next_num: u64 = 1,
+    root: u64 = 0,
+    info: u64 = 0,
+    pages: Vec<u64> = [],
+    revision: str = "",
+    load_bytes: u64 = 0,
+    decoded: u64 = 0,
+}
+
+fn Book.add(mut d: Book, move obj: Object) -> u64 {
+    let i = d.objects.len()
+    d.objects.push(move obj)
+    i
+}
+
+fn Book.indirect(mut d: Book, id: u64) -> u64 {
+    if id > 0 && d.objects[id].number == 0 {
+        let n = d.next_num
+        d.next_num += 1
+        d.objects[id].number = n
+        d.refs.insert(n, id)
+    }
+    id
+}
+
+fn Book.link(mut d: Book) -> u64 {
+    let x = d.add(Object { kind: .Dict })
+    d.indirect(x)
+}
+
+fn Book.dict(mut d: Book) -> u64 { d.add(Object { kind: .Dict }) }
+
+fn Book.id(d: Book, slot: u64) -> str { "${d.objects[slot].number} ${d.objects[slot].generation}" }
+
+fn Book.by_id(d: Book, id: str) -> u64 fails { tool_core.Error } {
+    let pieces = id.trim().split(" ")
+    if pieces.len() == 2 {
+        let n = std.num.parse_u64(pieces[0]) ?? 0u64
+        if d.refs.get_cloned(n) is .Some(at) && pieces[1] == "${d.objects[at].generation}" { return at }
+    }
+    fail tool_core.error("Unknown PDF object id. List the objects again to get current ids.")
+}
+
+fn Book.get(d: Book, slot: u64, key: str) -> u64 { d.objects[slot].entries.get_cloned(key) ?? 0 }
+fn Book.child(mut d: Book, id: u64, key: str) -> u64 fails { tool_core.Error } {
+    let existing = d.get(id, key)
+    if existing != 0 {
+        if d.objects[existing].kind != .Dict { fail tool_core.error("Expected a PDF dictionary in /$key.") }
+        return existing
+    }
+    let child = d.dict()
+    d.set(id, key, child)
+    child
+}
+
+fn Book.set(mut d: Book, id: u64, key: str, value: u64) {
+    if value == 0 { let _ = d.objects[id].entries.remove(key) }
+    else { d.objects[id].entries.insert(key.clone(), value) }
+}
+
+fn Book.name(mut d: Book, word: str) -> u64 {
+    d.add(Object { kind: .Name, word: word.clone() })
+}
+
+fn Book.token(mut d: Book, word: str) -> u64 {
+    d.add(Object { kind: .Token, word: word.clone() })
+}
+
+fn Book.string(mut d: Book, value: str) -> u64 {
+    d.add(Object { kind: .String, bytes: pdf_string(value) })
+}
+
+fn Book.num(mut d: Book, n: f64) -> u64 { d.token(decimal(n)) }
+fn Book.array(mut d: Book, move values: Vec<u64>) -> u64 { d.add(Object { kind: .Array, values }) }
+
+fn Book.stream(mut d: Book, move bytes: Vec<u8>) -> u64 {
+    let id = d.add(Object { kind: .Stream, bytes })
+    d.indirect(id)
+}
+
+fn Book.put_name(mut d: Book, id: u64, key: str, word: str) {
+    let x = d.name(word)
+    d.set(id, key, x)
+}
+
+fn Book.put_num(mut d: Book, id: u64, key: str, n: f64) {
+    let x = d.num(n)
+    d.set(id, key, x)
+}
+
+fn Book.put_int(mut d: Book, id: u64, key: str, n: u64) {
+    let x = d.token("$n")
+    d.set(id, key, x)
+}
+
+fn Book.put_flag(mut d: Book, id: u64, key: str, on: bool) {
+    let x = d.token(if on { "true" } else { "false" })
+    d.set(id, key, x)
+}
+
+fn Book.put_text(mut d: Book, id: u64, key: str, s: str) {
+    let x = d.string(s)
+    d.set(id, key, x)
+}
+
+fn Book.put_list(mut d: Book, id: u64, key: str, move a: Vec<u64>) {
+    let x = d.array(move a)
+    d.set(id, key, x)
+}
+
+fn Book.put_numbers(mut d: Book, id: u64, key: str, a: [f64]) {
+    let items: Vec<u64> = []
+    for v in a { items.push(d.num(v)) }
+    d.put_list(id, key, move items)
+}
+
+fn Book.push(mut d: Book, id: u64, key: str, value: u64) fails { tool_core.Error } {
+    let a = d.get(id, key)
+    if a == 0 { d.put_list(id, key, [value]) }
+    else if d.objects[a].kind == .Array { d.objects[a].values.push(value) }
+    else { fail tool_core.error("Expected an array for /$key.") }
+}
+
+fn Book.items(d: Book, id: u64, key: str) -> [u64] from { d } { d.objects[d.get(id, key)].values.view_of() }
+fn Book.name_of(d: Book, id: u64) -> str {
+    if d.objects[id].kind == .Name { d.objects[id].word.clone() } else { "" }
+}
+fn Book.tag(d: Book, id: u64, key: str) -> str { d.name_of(d.get(id, key)) }
+fn Book.value(d: Book, id: u64) -> str {
+    let o = d.objects[id]
+    if o.kind == .String { pdf_text_string(o.bytes) } else { o.word.clone() }
+}
+fn Book.text(d: Book, id: u64, key: str) -> str { d.value(d.get(id, key)) }
+fn Book.number(d: Book, id: u64, fallback: f64) -> f64 {
+    if d.objects[id].kind != .Token { return fallback }
+    let n = std.num.parse_f64(d.objects[id].word) ?? fallback
+    if !drawing.is_finite(n) || std.f64.abs(n) > 1e9 { return fallback }
+    n
+}
+fn Book.at(d: Book, id: u64, key: str, fallback: f64) -> f64 { d.number(d.get(id, key), fallback) }
+fn Book.dim(d: Book, id: u64, key: str) -> u64 {
+    let n = d.at(id, key, 0.0)
+    if n > 0.0 { n.to_u64() } else { 0 }
+}
+
+fn decimal(n: f64) -> str {
+    if !drawing.is_finite(n) || std.f64.abs(n) > 1e9 { return "0" }
+    let scaled = std.f64.round(std.f64.abs(n) * 1000000.0).to_u64()
+    let out = std.bytes.Bytes.new()
+    if n < 0.0 && scaled != 0 { out.push_byte('-') }
+    out.push_u64(scaled / 1000000)
+    let fraction = scaled % 1000000
+    let divisor: u64 = 100000
+    if fraction > 0 { out.push_byte('.') }
+    while fraction > 0 {
+        out.push_byte('0' + (fraction / divisor).to_u8())
+        fraction %= divisor
+        divisor /= 10
+    }
+    out.to_str() ?? "0"
+}
+
+fn pdf_string(text: str) -> Vec<u8> {
+    if text.is_ascii() { return std.bytes.of_str(text) }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0xfeff)
+    for c in text.chars() {
+        if c < 65536 { b.push_u16_be(c.to_u16()) }
+        else {
+            let x = c - 65536
+            b.push_u16_be((0xd800 + (x >> 10)).to_u16())
+            b.push_u16_be((0xdc00 + (x & 1023)).to_u16())
+        }
+    }
+    b.into_vec()
+}
+
+fn utf16be(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let c = bytes[i].to_u32() * 256 + bytes[i + 1].to_u32()
+        i += 2
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < bytes.len() {
+            let lo = bytes[i].to_u32() * 256 + bytes[i + 1].to_u32()
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                c = 65536 + (c - 0xd800) * 1024 + lo - 0xdc00
+                i += 2
+            }
+        }
+        b.push_scalar(if c >= 0xd800 && c <= 0xdfff { 0xfffd } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+fn pdf_text_string(bytes: [u8]) -> str {
+    if bytes.len() >= 2 && bytes[0] == 254 && bytes[1] == 255 { return utf16be(bytes[2..]) }
+    let utf = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => {
+            let b = std.bytes.Bytes.new()
+            for c in bytes { b.push_scalar(c.to_u32()) }
+            return b.to_str() ?? ""
+        }
+    }
+    utf
+}

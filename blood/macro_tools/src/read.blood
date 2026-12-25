@@ -1,0 +1,154 @@
+/// Listing and source reading are separate from the execution environment.
+namespace macro_tools
+
+const MAX_LISTED: u64 = 500
+const NO_CODE: str = "This file has no macros."
+
+fn project_of(bytes: [u8]) -> vba_projects.Project fails { tool_core.Error } {
+    let found = vba_projects.read_workbook_project(bytes.to_vec()) catch { vba_projects.Error { message } => fail error(message) }
+    found ?? fail error(NO_CODE)
+}
+
+/// Pass the actual file name from the guarded read to the private prompt. Never send its answer
+/// to a macro, to Host.ask, to a command approval or to the model.
+fn code_password(bytes: [u8], path: str) -> Option<str>
+needs { office_tools.Access, tool_core.Host } fails { tool_core.Error } {
+    let lock = vba_projects.read_workbook_lock(bytes.to_vec()) catch { vba_projects.Error { message } => fail error(message) }
+    let password: Option<str> = .None
+    if lock is .Password(_) {
+        tool_core.check_cancelled()?
+        password = office_tools.Access.password(path, "VBA project")
+        tool_core.check_cancelled()?
+    }
+    if lock.refusal(password) is .Some(why) {
+        if password.is_none() && lock is .Password(_) {
+            fail error("$why Its macros can be listed and run. The user can unlock the code privately in Cowork.")
+        }
+        fail error(why)
+    }
+    password
+}
+
+fn kind_name(kind: vba_projects.ModuleKind) -> str {
+    match kind {
+        .Standard => "standard module"
+        .Class => "class module"
+        .Document => "code of the workbook or a sheet"
+        .Form => "code of a form"
+    }
+}
+
+/// Count lines as in VBA, ignoring a single final line break. Avoid materializing a vector of
+/// strings for a file made up of short empty lines.
+fn line_count(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == '\n' { count += 1 } }
+    if !text.is_empty() && !text.ends_with("\n") { count += 1 }
+    count
+}
+
+fn numbered(module: vba_projects.Module, first: u64) -> str {
+    let text = module.source
+    let count = line_count(text)
+    let out = "${module.name} (${kind_name(module.kind)}, $count lines), with line numbers:\n"
+    if first > count { return out }
+    let at: u64 = 0
+    let number: u64 = 1
+    while at < text.len() {
+        let begin = at
+        while at < text.len() && text.byte(at) != '\n' { at += 1 }
+        let end = at
+        if at < text.len() {
+            if end > begin && text.byte(end - 1) == '\r' { end -= 1 }
+            at += 1
+        }
+        if number >= first {
+            if out.len() + end - begin > MAX_CODE && number > first {
+                out.push("This answer is full. Read on with \"from_line\": $number.\n")
+                break
+            }
+            out.push("$number\t${text[begin..end]}\n")
+        }
+        number += 1
+    }
+    out
+}
+
+fn code(bytes: [u8], name: str, from: u64) -> str fails { tool_core.Error } {
+    let project = project_of(bytes)?
+    let names: Vec<str> = []
+    for m in project.modules {
+        if m.name.eq_ignore_ascii_case(name) { return numbered(m, std.num.max(1, from)) }
+        if names.len() < MAX_LISTED { names.push(m.name.clone()) }
+    }
+    fail error("There is no module ${quoted(name)}. The modules are ${std.text.join(names, ", ")}.")
+}
+
+fn overview(bytes: [u8], name: str) -> str needs { std.sys.Clock, tool_core.Host } fails { tool_core.Error } {
+    let macros = project_of(bytes)?
+    let entries = sheet_macros.macros(macros)
+    let out = ""
+    if entries.is_empty() {
+        out.push("There is code, but no macro that can be started.\n")
+    } else {
+        out.push("Macros that can be started:\n")
+        for i in 0..std.num.min(MAX_LISTED, entries.len()) {
+            out.push("- ${entries[i].full_name()} (line ${entries[i].line})\n")
+        }
+    }
+    out.push("Modules, whose code can be read with 'module':\n")
+    for i in 0..std.num.min(MAX_LISTED, macros.modules.len()) {
+        let own = macros.modules[i]
+        out.push("- ${own.name} (${kind_name(own.kind)}, ${line_count(own.source)} lines)\n")
+    }
+    if entries.len() > MAX_LISTED || macros.modules.len() > MAX_LISTED {
+        out.push("Only the first $MAX_LISTED of each are listed.\n")
+    }
+    let project = vba_projects.workbook_project(bytes.to_vec()) catch { vba_projects.Error { message } => fail error(message) }
+    if project is .Some(file) {
+        let forms = vba_projects.read_forms(file.clone()) catch { vba_projects.Error { message } => fail error(message) }
+        out.push(listing(forms))
+    }
+    tool_core.check_cancelled()?
+    let book = workbooks.read(bytes.to_vec(), name, office_tools.clock(), office_files.Progress.new()) catch {
+        workbooks.Error { message } => fail error(message)
+    }
+    let left = MAX_LISTED
+    for sheet in book.sheets {
+        for button in sheet.buttons {
+            if left == 0 || out.len() >= MAX_CODE { break }
+            let point = button.anchor.start
+            let at = sheet_model.cell_name(point.row, point.col)
+            out.push("Button ${quoted(short(button.text))} at $at on sheet ${quoted(sheet.name)} runs ${short(button.macro_name)}.\n")
+            left -= 1
+        }
+        if left == 0 || out.len() >= MAX_CODE { break }
+    }
+    if sheet_older.has_old_name(name) || workbooks.is_old(bytes, name) {
+        out.push("Running or changing a macro makes a new file here: pass an 'output' that ends in .xlsm.\n")
+    }
+    let lock = vba_projects.read_workbook_lock(bytes.to_vec()) catch { vba_projects.Error { message } => fail error(message) }
+    match lock {
+        .Open => {}
+        .Password(_) => out.push("The code is protected with a password.\n")
+        .Sealed => out.push("The code is closed for everyone and cannot be read.\n")
+    }
+    if sheet_edit.has_signed_macros(bytes.to_vec()) {
+        out.push("The macros are digitally signed. Changing their code removes the signature.\n")
+    }
+    out
+}
+
+fn inspect(ctx: tool_core.Context, args: std.json.Value) -> str
+needs { Services } fails { tool_core.Error } {
+    let file = tool_core.required(args, "file")?
+    let own = office_tools.read_book(ctx, file)?
+    let out = if office_tools.text_arg(args, "module") is .Some(name) {
+        let _ = code_password(own.bytes, own.path)?
+        code(own.bytes, name, loose.count_at(args, "from_line") ?? 1)?
+    } else {
+        overview(own.bytes, office_tools.file_name(own.path))?
+    }
+    for note in own.notes { out.push("\nNote: $note") }
+    out
+}

@@ -1,0 +1,78 @@
+namespace office_tools
+
+/// Keep the clock, author and named pictures identical on a retry after a protection decision.
+fn word_options(ctx: tool_core.Context, args: std.json.Value, pictures: Vec<str>) -> doc_edit.EditOptions
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let files = NamedInputs {}
+    let made = doc_edit.EditOptions {
+        author: text_arg(args, "author") ?? "Cowork", date: now(),
+        track: if args.get_view("track_changes") is .Some(x) { x.as_bool() } else { .None },
+    }
+    for file in pictures {
+        if files.read(ctx, file)? is .Some((_, bytes)) { made.pictures.insert(file.clone(), bytes) }
+    }
+    made
+}
+
+fn create_word(ctx: tool_core.Context, args: std.json.Value, mut fonts: drawing_text.TextFonts) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, std.tasks.Tasks, drawing_fonts.FontFiles } fails { tool_core.Error } {
+    let file = tool_core.required(args, "output")?
+    if extension(file) != "docx" { fail tool_core.error("'output' must end in .docx.") }
+    let path = new_path(ctx, file)?
+    let spec = doc_edit.read_new_document(without_output(args)) catch {
+        doc_edit.Error { message, .. } => fail tool_core.error("The document is not valid: $message")
+    }
+    let options = word_options(ctx, .Null, doc_edit.new_document_images(spec))?
+    let file = documents.create_file(mut fonts, spec, options, office_files.Progress.new()) catch {
+        documents.Error { message, .. } => fail tool_core.error(message)
+    }
+    let written = create(ctx, path, file.bytes)?
+    file_text("Created $written.\n${file.report}")
+}
+
+/// A request to change restrictions themselves is different from an ordinary edit that happens
+/// to touch a protected paragraph. The former always needs the user, even without a password.
+fn changes_protection(ops: Vec<doc_edit.Op>) -> bool {
+    for op in ops { if op is .RestrictEditing(_) || op is .StopRestricting(_) { return true } }
+    false
+}
+
+fn edit_word(ctx: tool_core.Context, own: BookSource, args: std.json.Value, mut fonts: drawing_text.TextFonts) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access, drawing_fonts.FontFiles } fails { tool_core.Error } {
+    let list = operations_of(args)?
+    for at in 0..list.len() { if list.at_view(at) is .Some(op) { no_privileges(op)? } }
+    let ops = doc_edit.read_ops(list) catch { doc_edit.Error { message, .. } => fail tool_core.error(message) }
+    let options = word_options(ctx, args, doc_edit.op_images(ops))?
+    let progress = office_files.Progress.new()
+    let notes = own.notes.clone()
+    if changes_protection(ops) {
+        let purpose = "This batch explicitly changes the author's editing restrictions. Allow changing those restrictions?"
+        if !own.approve(purpose) { fail tool_core.error("Only the user can approve a change to the document restrictions. Nothing was changed.") }
+        options.restrictions = .Override
+        notes.push("The user approved changing the author's restrictions in this batch.")
+    }
+    let saved = loop {
+        tool_core.check_cancelled()?
+        let answer = try documents.edit_file(mut fonts, own.bytes, own.path, own.output, ops, options.clone(), progress)
+        match move answer {
+            .Ok(made) => break made
+            .Err(why) => match why.kind {
+                .Signed => {
+                    if own.in_place || options.removes_signature || !own.approve("This change will remove the digital signature from the copy. Keep the signed original and save an unsigned copy?") {
+                        fail tool_core.error(why.message)
+                    }
+                    options.removes_signature = true
+                    notes.push("With the user's approval the changed copy has no digital signature. The signed original is unchanged.")
+                }
+                .Restricted | .WrongPassword => {
+                    if options.restrictions == .Override || !own.approve(why.message) { fail tool_core.error(why.message) }
+                    options.restrictions = .Override
+                    notes.push("The user approved overriding the author's restrictions for this change.")
+                }
+                .Other => fail tool_core.error(why.message)
+            }
+        }
+    }
+    let path = own.save(ctx, saved.bytes)?
+    file_text(with_notes("Saved $path.\n${saved.report}", notes))
+}

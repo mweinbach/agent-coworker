@@ -1,0 +1,37 @@
+/// The catalog shared by the skill tool and the harness's prompt and skill manager.
+namespace interactive_tools
+
+/// The same spelling as SkillScope.as_str and the JSON protocol.
+pub fn skill_scope_name(scope: protocol.SkillScope) -> str {
+    match scope {
+        .BuiltIn => "built-in"
+        .Global => "global"
+        .User => "user"
+        .Project => "project"
+    }
+}
+
+pub struct DiscoveredSkill {
+    pub name: str,
+    pub raw_name: str,
+    pub description: str,
+    pub skill_md_path: str,
+    pub dir_path: str,
+    /// Pinned at discovery so a replaced parent (including the catalog directory itself)
+    /// cannot redirect later loads. The displayed path still keeps the user's link spelling.
+    pub canonical_dir: Option<str> = .None,
+    pub scope: protocol.SkillScope,
+    pub enabled: bool = true,
+    pub triggers: Vec<str>,
+    pub license: Option<str> = .None,
+    pub compatibility: Option<str> = .None,
+    pub metadata: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub allowed_tools: Option<str> = .None,
+    pub interface: Option<protocol.SkillInterface> = .None,
+    pub plugin_id: Option<str> = .None,
+    pub plugin_name: Option<str> = .None,
+}
+
+pub const MAX_SKILL_TEXT: u64 = 1_048_576
+pub const MAX_ICON_FILE: u64 = 256 * 1024
+pub const MAX_INLINE_ICON: u64 = 350 * 1024

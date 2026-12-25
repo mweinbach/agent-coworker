@@ -1,0 +1,342 @@
+/// Argument names, types and descriptions shared by the Rust and Blood tools. The rest of the
+/// fields are checked by the operation readers. One schema for each batch keeps even the deferred
+/// tool signature small enough for code mode.
+namespace office_tools
+
+fn fragments(parts: [str]) -> str {
+    let out = ""
+    for part in parts { out.push(part) }
+    out
+}
+
+const PARAGRAPH: str = r##"{"anyOf":[{"type":"string"},{"type":"object","properties":{"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strike":{"type":"boolean"},"size":{"type":"number"},"color":{"type":"string","description":"#RRGGBB, a theme color (text1, text2, background1, background2, accent1 to accent6), or a shade such as 'accent1 lighter 40%' or 'accent2 darker 25%'. Prefer theme colors."},"highlight":{"type":"string","description":"A color behind the text, or 'none'."},"font":{"type":"string","description":"'heading' or 'body' for the theme's fonts, or a font name."},"script":{"type":"string","enum":["super","sub","normal"]},"link":{"type":"string","description":"https://, mailto:, or slide:3 for a slide. 'none' removes a link. In add_media: a video or sound file's path as seen from the deck's folder."},"text":{"type":"string"},"align":{"type":"string","enum":["left","center","right","justify"]},"level":{"type":"integer","minimum":1,"maximum":9,"description":"Outline level. 1 is the top."},"bullet":{"type":["boolean","string"],"description":"true, false, 'number', 'letter', 'roman', or a character."},"line_spacing":{"type":"number","description":"In lines, such as 1.2."},"space_before":{"type":"number","description":"In points."},"space_after":{"type":"number","description":"In points."},"runs":{"type":"array","items":{"type":"object","properties":{"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strike":{"type":"boolean"},"size":{"type":"number"},"color":{"type":"string","description":"#RRGGBB, a theme color (text1, text2, background1, background2, accent1 to accent6), or a shade such as 'accent1 lighter 40%' or 'accent2 darker 25%'. Prefer theme colors."},"highlight":{"type":"string","description":"A color behind the text, or 'none'."},"font":{"type":"string","description":"'heading' or 'body' for the theme's fonts, or a font name."},"script":{"type":"string","enum":["super","sub","normal"]},"link":{"type":"string","description":"https://, mailto:, or slide:3 for a slide. 'none' removes a link. In add_media: a video or sound file's path as seen from the deck's folder."},"text":{"type":"string"},"equation":{"type":"string","description":"An equation in LaTeX, instead of text."}},"required":["text"],"additionalProperties":false},"description":"Instead of text, for mixed formatting in one paragraph."},"equation":{"type":"string","description":"An equation in LaTeX, instead of text."}},"required":[],"additionalProperties":false}]}"##
+
+const CELL_ROW: str = r##"{"type":"object","properties":{"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strike":{"type":"boolean"},"size":{"type":"number"},"color":{"type":"string","description":"#RRGGBB, a theme color (text1, text2, background1, background2, accent1 to accent6), or a shade such as 'accent1 lighter 40%' or 'accent2 darker 25%'. Prefer theme colors."},"highlight":{"type":"string","description":"A color behind the text, or 'none'."},"font":{"type":"string","description":"'heading' or 'body' for the theme's fonts, or a font name."},"script":{"type":"string","enum":["super","sub","normal"]},"link":{"type":"string","description":"https://, mailto:, or slide:3 for a slide. 'none' removes a link. In add_media: a video or sound file's path as seen from the deck's folder."},"align":{"type":"string","enum":["left","center","right","justify"]},"level":{"type":"integer","minimum":1,"maximum":9,"description":"Outline level. 1 is the top."},"bullet":{"type":["boolean","string"],"description":"true, false, 'number', 'letter', 'roman', or a character."},"line_spacing":{"type":"number","description":"In lines, such as 1.2."},"space_before":{"type":"number","description":"In points."},"space_after":{"type":"number","description":"In points."},"text":{"type":["string","number","array"],"description":"As in 'text'."},"fill":{"type":["string","object"],"description":"As in 'fill'."},"border":{"type":["string","object"],"description":"As in 'border'."},"vertical_align":{"type":"string","enum":["top","middle","bottom"]},"row":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1},"equation":{"type":"string","description":"An equation in LaTeX, instead of text."}},"required":["row","column"],"additionalProperties":false}"##
+
+const SLIDE_FIELDS: str = r#"Applied in order. If one fails, nothing is written. Fields per operation ('?' can be left out; operations with 'shape' also need 'slide'):
+add_slide: layout (a name from the outline), title?, body?, notes?, position?, ref?. Answers with the ids of the new slide's placeholders
+duplicate_slide: slide, position?, ref?
+copy_slides: slide, slides, or all, from_file? (another deck, whose ids they are), position?, ref? (for one slide). Copies take on this deck's theme and layouts
+delete_slide: slide or slides
+move_slide: slide, position
+set_layout: slide, layout
+hide_slide: slide or slides, hidden? (default true)
+set_notes: slide, text: speaker notes
+set_background: fill ('none' goes back to the theme's), slide or slides?. Without slides it changes the slide master
+set_transition: slide, slides, or all, type?, direction?, duration? or speed?, advance_after_seconds?, advance_by_itself? (false: stop doing so), advance_on_click?, sound? (a WAV file, 'stop_previous', or 'none'), loop_sound?. What is left out stays, also when only the type changes
+add_animation: shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, bookmark?, position?, ref?, text_by? (word or letter), text_delay? (percent), bounce_end? (seconds), color? (needed for fill_color, line_color, font_color, object_color, and color_pulse), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path), sound? (as in set_transition)
+change_animation: slide, animation, and any field of add_animation but shape and position. trigger 'none' puts it back in the slide's own order
+move_animation: slide, animation, position
+remove_animation: slide, animation, or shape for all of its animations, or all for the whole slide
+set_footer: slide_numbers?, footer?, date?, slide or slides?. Empty text removes one
+set_text: shape, text, text formatting?, box settings?: replaces all text and keeps the look
+format_text: shape, text formatting or box settings, paragraphs? (numbers from 1), find? (only these words)
+replace_text: find, replace, match_case?, notes? (also in speaker notes), slide or slides?
+add_text_box: slide, x, y, width, text, height?, fill?, line?, text formatting?, box settings?, name?, ref?
+add_shape: slide, x, y, width, height, geometry?, text?, fill?, line?, shadow?, corner_radius?, text formatting?, box settings?, name?, alt_text?, ref?
+add_line: slide, x1, y1, x2, y2, or from_shape and to_shape to connect shapes, style?, color?, thickness?, dash?, start_arrow?, end_arrow?, ref?
+add_picture: slide, path, x?, y?, width?, height?, or placeholder, fit?, alt_text?, ref?
+replace_picture: shape, path: keeps position and size
+add_media: slide, path (a video or sound file to put in the deck) or link (to leave it outside, for large files), x?, y?, width?, height?, poster?, length?, start?, volume?, muted?, loop?, hide_when_stopped?, full_screen?, rewind?, across_slides?, trim_start?, trim_end?, fade_in?, fade_out?, bookmarks?, captions?, captions_label?, captions_language?, ref?
+set_media: shape, and any field of add_media from poster on, but length
+add_table: slide, rows, x?, y?, width?, height?, or placeholder, style?, header_row?, banded_rows?, total_row?, first_column?, last_column?, column_widths?, text formatting?, border?, ref?
+set_table_cells: shape, cells, or values with row? and column? as the first cell, style?, column_widths?, row_heights?, header_row?, banded_rows?, total_row?, first_column?, last_column?
+insert_table_rows: shape, position? (default: at the end), count?, values?
+delete_table_rows: shape, position, count?
+insert_table_columns: shape, position?, count?, values? (one list per column)
+delete_table_columns: shape, position, count?
+merge_table_cells: shape, row, column, rows, columns. 1 by 1 splits a merged cell
+add_chart: slide, type, categories, series, x, y, width, height, or placeholder, stacked?, title?, legend?, data_labels?, number_format?, x_title?, y_title?, alt_text?, ref?
+set_chart_data: shape, categories?, series?, title?, legend?, data_labels?, number_format?
+set_position: shape, x?, y?, width?, height?, rotation?, flip_horizontal?, flip_vertical?
+format_shape: shape, fill?, line?, shadow?, geometry?, corner_radius?, box settings?
+order_shape: shape or shapes, to (front, back, forward, backward)
+duplicate_shape: shape, x?, y?, ref?
+copy_shapes: slide, shape or shapes, to_slide? (required with from_file), from_file? (another deck, whose slide and shapes they are), x?, y? (top left of all copies together), ref? (for one shape)
+delete_shape: shape or shapes
+align_shapes: shapes, to (left, center, right, top, middle, bottom), relative_to? (selection or slide)
+distribute_shapes: shapes, direction, relative_to? (default: selection, whose outer shapes stay)
+group_shapes: shapes, name?, ref?
+ungroup_shapes: shape or shapes. Answers with the shapes that were inside
+set_alt_text: shape, text?, name?
+set_slide_size: size, or width and height, scale_content? (default true)
+set_theme_colors: colors, name?
+set_theme_fonts: heading?, body?
+add_equation: slide, latex, x?, y?, width?, height?, size?, color?, ref?. An editable PowerPoint equation
+set_equation: shape, latex, equation? (index from 1 in the shape)
+connect_line: shape, from_shape? or x1 and y1, to_shape? or x2 and y2. A shape may be 'none' to disconnect an end
+split_table_cells: shape, row and column in the merged cell
+set_diagram_text: shape, node and text or texts (null skips a node). SmartArt nodes count from 1 as in slides_read
+add_diagram_node: shape, text, and at most one of below, before or after (a node number)
+remove_diagram_node: shape, node. Changes to diagrams can require PowerPoint to redraw them
+add_layout: name, copy_of? (layout name or number), master? (number, instead of copy_of)
+rename_layout: layout, name
+delete_layout: layout, move_to? (where existing slides should go) or unused: true to remove unused layouts
+add_placeholder: slide (may be layout:Name), kind (title, text, content, picture, chart, table, media, diagram, date, footer or slide_number), name?, text?, x?, y?, width?, height?
+add_section: slide, name. Begin a section at this slide
+rename_section: section, name
+move_section: section, position. Move a section together with its slides
+delete_section: section, delete_slides? (default false)
+add_comment: slide, text, author?, shape?, x?, y?, kind? (modern or classic)
+reply_comment: slide, comment, text, author?
+edit_comment: slide, comment, text
+resolve_comment: slide, comment, resolved? (false reopens the thread)
+delete_comment: slide and comment ('2' or '2.1' for a reply), or all: true for the whole deck
+Text formatting: bold, italic, underline, strike, size, color, highlight, font, script, link, align, level, bullet, line_spacing, space_before, space_after. Box settings: vertical_align, autofit, margins, columns, wrap. A run may have an editable LaTeX equation instead of text. For charts with newer types such as waterfall and histogram, also pass totals, bins or bin_width as appropriate."#
+
+fn sheet_fields(op: str) -> str {
+    fields_of([
+        ("op", op.clone()),
+        ("number_format title x_title y_title address text link macro", r#"{"type":["string","null"]}"#),
+        ("bold italic underline strike wrap shrink locked hide_formula whole_cell match_case hidden gridlines active across remove allow_other stacked labels center overwrite timeline clear show_caption total_row total_column repeat_labels merge_labels blank_lines row_stripes column_stripes array headings zeros formulas tabs very_hidden visible collapsed summary_below summary_right first_column last_column filter_button totals ignore_blank dropdown show_message center_vertically black_and_white draft across_first no_fit start_arrow end_arrow flip_horizontal flip_vertical keep_ratio add delete overlay reversed minor_gridlines smooth equation r_squared vary_colors markers lines hidden_cells circles push stop", r#"{"type":"boolean"}"#),
+        ("font", r#"{"type":["string","object"],"properties":{"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"size":{"type":"number"},"color":{"type":"string","description":"Such as '#1F3864'."},"font":{"type":"string"}},"additionalProperties":false,"description":"A name, or for a part of a chart its whole font."}"#),
+        ("size dx dy row_height transparency line_width forward backward", r#"{"type":"number"}"#),
+        ("color fill pattern_color tab_color", r#"{"type":"string","description":"Such as '#1F3864'."}"#),
+        ("align valign script pattern from to find replace footer name type operator message legend from_file path alt_text refers_to paper print_area repeat_rows repeat_columns new_name pivot table field slicer caption layout subtotals mode corner subject keywords comments category author comment tip column error error_title line dash placement link_tip part place tick_labels ticks minor_ticks axis marker marker_fill separator stacking blanks", r#"{"type":"string"}"#),
+        ("indent count fit_width fit_height scale level start length zoom show_rows show_columns point trendline marker_size period gap hole angle", r#"{"type":"integer","minimum":0}"#),
+        ("rotation overlap", r#"{"type":"integer"}"#),
+        ("borders calculated column_totals", r#"{"type":"object","additionalProperties":{"type":"string"}}"#),
+        ("gradient", r#"{"type":"object","properties":{"angle":{"type":"number"},"colors":{"type":"array","items":{"type":"string"}}},"required":["colors"],"additionalProperties":false}"#),
+        ("range", r#"{"type":"string","description":"Cells such as 'Budget!B2:C9'."}"#),
+        ("sheet", r#"{"type":"string","description":"The sheet, when no range names it."}"#),
+        ("value value2", r#"{"type":["string","number","boolean","null"]}"#),
+        ("values", r#"{"type":["array","string"],"items":{"type":["array","string","number","boolean","null","object"],"items":{"type":["string","number","boolean","null"]},"properties":{"field":{"type":"string"},"function":{"type":"string"},"name":{"type":"string"},"show_as":{"type":"string"},"base_field":{"type":"string"},"base_item":{"type":["string","number","boolean"]},"number_format":{"type":["string","null"]}}},"description":"Rows of cells, the values of a pivot table, or the range or numbers of a chart series."}"#),
+        ("cells custom", r#"{"type":"object","additionalProperties":{"type":["string","number","boolean","null"]}}"#),
+        ("as_typed", r#"{"type":"boolean","description":"Read text as if typed into Excel: '5%' and '$3' become numbers."}"#),
+        ("what", r#"{"type":"string","enum":["all","contents","values","formats","validation"]}"#),
+        ("by", r#"{"type":["array","integer"],"items":{"type":"object","properties":{"column":{"type":["string","integer"]},"row":{"type":"integer","minimum":0},"descending":{"type":"boolean"},"order":{"type":"array","items":{"type":"string"}},"fill":{"type":"string"},"font_color":{"type":"string"},"text_as_numbers":{"type":"boolean"}},"additionalProperties":false},"description":"What to sort by, or how many levels deeper outline puts lines."}"#),
+        ("header", r#"{"type":["boolean","string"]}"#),
+        ("at", r#"{"type":["string","integer"],"description":"A row, a column letter, or the cell where a chart starts."}"#),
+        ("position", r#"{"type":["integer","string"],"description":"The place of a sheet from 1, or where the labels of a chart stand."}"#),
+        ("columns", r#"{"type":["string","integer","array"],"items":{"type":["string","object"],"properties":{"column":{"type":["string","integer"]},"values":{"type":"array","items":{"type":"string"}},"dates":{"type":"array","items":{"type":"string"}},"blanks":{"type":"boolean"},"where":{"type":"array","items":{"type":"string"}},"any":{"type":"boolean"},"top":{"type":"integer","minimum":0},"bottom":{"type":"integer","minimum":0},"percent":{"type":"boolean"},"fill":{"type":"string"},"font_color":{"type":"string"},"average":{"type":"string"},"period":{"type":"string"},"hide_button":{"type":"boolean"}},"additionalProperties":false}}"#),
+        ("rows", r#"{"type":["string","integer","array"],"items":{"type":"string"}}"#),
+        ("width height", r#"{"type":["number","string"],"description":"A number or 'auto'."}"#),
+        ("style order", r#"{"type":["string","integer"]}"#),
+        ("rule", r#"{"type":"object","properties":{"type":{"type":"string"}},"required":["type"]}"#),
+        ("format", r#"{"type":"object","properties":{"number_format":{"type":["string","null"]},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strike":{"type":"boolean"},"font":{"type":"string"},"size":{"type":"number"},"color":{"type":"string","description":"Such as '#1F3864'."},"fill":{"type":"string","description":"Such as '#1F3864'."},"align":{"type":"string"},"valign":{"type":"string"},"wrap":{"type":"boolean"},"shrink":{"type":"boolean"},"indent":{"type":"integer","minimum":0},"rotation":{"type":"integer"},"borders":{"type":"object","additionalProperties":{"type":"string"}},"script":{"type":"string"},"locked":{"type":"boolean"},"hide_formula":{"type":"boolean"},"pattern":{"type":"string"},"pattern_color":{"type":"string","description":"Such as '#1F3864'."},"gradient":{"type":"object","properties":{"angle":{"type":"number"},"colors":{"type":"array","items":{"type":"string"}}},"required":["colors"],"additionalProperties":false}},"additionalProperties":false}"#),
+        ("list", r#"{"type":["array","string"],"items":{"type":["string","number","boolean"]}}"#),
+        ("series", r#"{"type":["array","integer"],"items":{"type":"object","properties":{"name":{"type":"string"},"values":{"type":"string"},"color":{"type":"string","description":"Such as '#1F3864'."}},"required":["values"],"additionalProperties":false},"description":"The data of a chart, or for format_chart the number of a series."}"#),
+        ("categories", r#"{"type":["string","array"],"items":{"type":["string","number","boolean","null"]}}"#),
+        ("colors", r#"{"type":"array","items":{"type":["string","null"]}}"#),
+        ("nth priority number", r#"{"type":"integer","minimum":1}"#),
+        ("orientation", r#"{"type":"string","enum":["portrait","landscape"]}"#),
+        ("source", r#"{"type":"string","description":"The data of a pivot table: cells with a header row, or a table."}"#),
+        ("pivots filters allow column_breaks show", r#"{"type":"array","items":{"type":"string"}}"#),
+        ("select", r#"{"type":"array","items":{"type":["string","number","boolean"]}}"#),
+        ("fields", r#"{"type":"object","additionalProperties":{"type":"object"},"description":"Settings of pivot fields by name."}"#),
+        ("margins", r#"{"type":"object","additionalProperties":{"type":"number"}}"#),
+        ("first_page", r#"{"type":["integer","null"],"minimum":0}"#),
+        ("row_breaks", r#"{"type":"array","items":{"type":"integer","minimum":1}}"#),
+        ("min max major minor log intercept", r#"{"type":["number","null"]}"#),
+        ("crosses", r#"{"type":["number","string"]}"#),
+        ("rounds", r#"{"type":"integer","minimum":1,"maximum":32767}"#),
+        ("change", r#"{"type":"number","minimum":0}"#),
+        ("shift", r#"{"type":"string","enum":["up","down","left","right"]}"#),
+    ], ["op"])
+}
+
+fn deck_fields(op: str) -> str {
+    fields_of([
+        ("op", op.clone()),
+        ("bold italic underline strike hidden flip_horizontal flip_vertical shadow wrap header_row banded_rows total_row first_column last_column data_labels slide_numbers advance_by_itself advance_on_click scale_content muted hide_when_stopped full_screen resolved delete_slides equations", r#"{"type":"boolean"}"#),
+        ("size", r#"{"type":["number","string"],"description":"Text size in points. In set_slide_size: '16:9', '16:10', or '4:3'. In animations: percent."}"#),
+        ("color", r##"{"type":"string","description":"#RRGGBB, a theme color (text1, text2, background1, background2, accent1 to accent6), or a shade such as 'accent1 lighter 40%' or 'accent2 darker 25%'. Prefer theme colors."}"##),
+        ("highlight", r#"{"type":"string","description":"A color behind the text, or 'none'."}"#),
+        ("font", r#"{"type":"string","description":"'heading' or 'body' for the theme's fonts, or a font name."}"#),
+        ("script", r#"{"type":"string","enum":["super","sub","normal"]}"#),
+        ("link", r#"{"type":"string","description":"https://, mailto:, or slide:3 for a slide. 'none' removes a link. In add_media: a video or sound file's path as seen from the deck's folder."}"#),
+        ("align", r#"{"type":"string","enum":["left","center","right","justify"]}"#),
+        ("level", r#"{"type":"integer","minimum":1,"maximum":9,"description":"Outline level. 1 is the top."}"#),
+        ("bullet", r#"{"type":["boolean","string"],"description":"true, false, 'number', 'letter', 'roman', or a character."}"#),
+        ("line_spacing", r#"{"type":"number","description":"In lines, such as 1.2."}"#),
+        ("space_before space_after", r#"{"type":"number","description":"In points."}"#),
+        ("slide", r#"{"type":["string","integer"],"description":"A slide id such as 's258' (best, since positions change), a position from 1, or a 'ref' from this call. Also 'layout:Title Only' or 'master' for their shapes."}"#),
+        ("slides", r#"{"type":"array","items":{"type":["string","integer"]},"description":"Several slides, in place of 'slide'."}"#),
+        ("all", r#"{"type":"boolean","description":"Every slide, in place of 'slide'."}"#),
+        ("shape", r#"{"type":["string","integer"],"description":"A shape id from slides_read, together with 'slide', or a 'ref' from this call."}"#),
+        ("shapes", r#"{"type":"array","items":{"type":["string","integer"]}}"#),
+        ("ref", r#"{"type":"string","description":"A name for the new slide or shape that later operations in this call can use as 'slide' or 'shape'."}"#),
+        ("layout", r#"{"type":["string","integer"],"description":"Name or ordinal of a layout. A layout, and a slide master, can be edited like a slide with slide: 'layout:Title Only' or 'master'."}"#),
+        ("position", r#"{"type":"integer","minimum":1,"description":"Counts from 1."}"#),
+        ("name find replace x_title y_title footer date author latex", r#"{"type":"string"}"#),
+        ("text", fragments([r#"{"description":"The text. A string (each line is a paragraph), or a list of strings and paragraph objects.","type":["string","array"],"items":"#, PARAGRAPH, r#"}"#])),
+        ("title", fragments([r#"{"description":"In add_slide: the title. In charts: a plain string. A string (each line is a paragraph), or a list of strings and paragraph objects.","type":["string","array"],"items":"#, PARAGRAPH, r#"}"#])),
+        ("body", fragments([r#"{"description":"In add_slide: text for the main placeholder. In set_theme_fonts: the font for body text. A string (each line is a paragraph), or a list of strings and paragraph objects.","type":["string","array"],"items":"#, PARAGRAPH, r#"}"#])),
+        ("notes", r#"{"type":["string","array","boolean"],"items":{"type":["string","object"]},"description":"In add_slide: speaker notes. In replace_text: true to include notes."}"#),
+        ("heading", r#"{"type":"string","description":"The font for titles."}"#),
+        ("match_case", r#"{"type":"boolean","description":"Default true."}"#),
+        ("paragraphs", r#"{"type":"array","items":{"type":"integer","minimum":1},"description":"Only these paragraphs of the shape, counted from 1. Without it all of them change."}"#),
+        ("x", r#"{"type":"number","description":"Left edge in points. A 16:9 slide is 960 by 540."}"#),
+        ("y", r#"{"type":"number","description":"Top edge in points."}"#),
+        ("width height x1 y1 x2 y2 thickness degrees angle bin_width", r#"{"type":"number"}"#),
+        ("rotation", r#"{"type":"number","description":"Degrees clockwise."}"#),
+        ("geometry", r#"{"type":"string","description":"rectangle, rounded_rectangle, oval, triangle, diamond, arrow, left_arrow, up_arrow, down_arrow, chevron, pentagon_arrow, hexagon, star, callout, cylinder, cloud, ring, process, decision, terminator, or any PowerPoint preset name."}"#),
+        ("corner_radius", r#"{"type":"number","description":"In points, for rounded_rectangle."}"#),
+        ("fill", r#"{"type":["string","object"],"description":"A color, 'none', or an object: {color, transparency}, {colors: [two or more], angle} for a gradient, or {picture: path}.","properties":{"color":{"type":"string"},"colors":{"type":"array","items":{"type":"string"}},"angle":{"type":"number","description":"Degrees. 0 runs left to right, 90 top to bottom."},"transparency":{"type":"number","minimum":0,"maximum":100},"picture":{"type":"string","description":"Path to a picture."}},"additionalProperties":false}"#),
+        ("line", r#"{"type":["string","object"],"description":"The outline. A color, 'none', or an object.","properties":{"color":{"type":"string"},"thickness":{"type":"number","description":"In points."},"dash":{"type":"string","enum":["solid","dash","dot","dash_dot"]},"start_arrow":{"type":"string","enum":["none","triangle","arrow","stealth","diamond","oval"]},"end_arrow":{"type":"string","enum":["none","triangle","arrow","stealth","diamond","oval"]}},"additionalProperties":false}"#),
+        ("border", r#"{"type":["string","object"],"description":"Cell borders. A color, 'none', or an object.","properties":{"color":{"type":"string"},"thickness":{"type":"number","description":"In points."},"dash":{"type":"string","enum":["solid","dash","dot","dash_dot"]},"start_arrow":{"type":"string","enum":["none","triangle","arrow","stealth","diamond","oval"]},"end_arrow":{"type":"string","enum":["none","triangle","arrow","stealth","diamond","oval"]}},"additionalProperties":false}"#),
+        ("vertical_align", r#"{"type":"string","enum":["top","middle","bottom"],"description":"Where text sits in its box."}"#),
+        ("autofit", r#"{"type":"string","enum":["none","shrink_text","resize_shape"]}"#),
+        ("margins", r#"{"type":["number","array"],"items":{"type":"number"},"description":"Space around the text in points: one number, or [left, top, right, bottom]."}"#),
+        ("columns", r#"{"type":"integer","minimum":1,"description":"Text columns. In merge_table_cells: how many columns to merge."}"#),
+        ("to", r#"{"type":"string","enum":["front","back","forward","backward","left","center","right","top","middle","bottom"],"description":"In order_shape: front, back, forward, or backward. In align_shapes: a side or the middle."}"#),
+        ("relative_to", r#"{"type":"string","enum":["selection","slide"],"description":"Arrange shapes among themselves, or within the slide."}"#),
+        ("direction", r#"{"type":"string","description":"In distribute_shapes: horizontal or vertical. In animations: fly, wipe: from_bottom, from_left, from_right, from_top (fly also from_top_left and the other corners); float, line, arc: up, down (line and arc also left, right); split: vertical_in, vertical_out, horizontal_in, horizontal_out; circle, box, diamond, plus: in, out; random_bars, blinds: horizontal, vertical; checkerboard: across, down; wheel: 1, 2, 3, 4, 8 spokes; zoom: object_center, slide_center; spin: clockwise, counterclockwise. In set_transition: cut: smoothly, through_black; fade: smoothly, through_black; morph: by_object, by_word, by_character; push: from_bottom, from_left, from_right, from_top; wipe: from_right, from_left, from_top, from_bottom; split: vertical_out, vertical_in, horizontal_in, horizontal_out; reveal: from_right, from_left, through_black_from_right, through_black_from_left; cover: from_right, from_left, from_top, from_bottom, from_top_left, from_top_right, from_bottom_left, from_bottom_right; uncover: from_right, from_left, from_top, from_bottom, from_top_left, from_top_right, from_bottom_left, from_bottom_right; random_bars: vertical, horizontal; shape: circle, diamond, plus; zoom: in, out; wheel: 1, 2, 3, 4, 8; wheel_reverse: 1, 2, 3, 4, 8; strips: from_top_right, from_bottom_right, from_top_left, from_bottom_left; blinds: vertical, horizontal; checkerboard: across, down; comb: horizontal, vertical; fall_over: left, right; drape: left, right; wind: right, left; peel_off: left, right; page_curl: double_left, double_right, single_left, single_right; airplane: right, left; origami: left, right; ripple: center, from_top_left, from_top_right, from_bottom_left, from_bottom_right; glitter: hexagon_from_right, hexagon_from_left, hexagon_from_top, hexagon_from_bottom, diamond_from_right, diamond_from_left, diamond_from_top, diamond_from_bottom; vortex: from_right, from_left, from_top, from_bottom; shred: strips_in, strips_out, rectangles_in, rectangles_out; switch: from_right, from_left; flip: from_right, from_left; gallery: from_right, from_left; cube: from_right, from_left, from_top, from_bottom; doors: vertical, horizontal; box: from_right, from_left, from_top, from_bottom; warp: in, out; pan: from_right, from_left, from_top, from_bottom; ferris: from_right, from_left; conveyor: from_right, from_left; rotate: from_right, from_left, from_top, from_bottom; window: vertical, horizontal; orbit: from_right, from_left, from_top, from_bottom; fly_through: in, out, in_with_bounce, out_with_bounce."}"#),
+        ("from_file", r#"{"type":"string","description":"Path to another PowerPoint file to copy from. It does not change."}"#),
+        ("to_slide", r#"{"type":["string","integer"],"description":"The slide of the edited deck that the copies go on."}"#),
+        ("from_shape to_shape", r#"{"type":["string","integer"],"description":"A shape id or 'ref'."}"#),
+        ("style", r#"{"type":"string","enum":["straight","elbow","curved","medium","minimal","grid","none"],"description":"Lines: straight, elbow, or curved. Tables: medium, minimal, grid, or none."}"#),
+        ("dash", r#"{"type":"string","enum":["solid","dash","dot","dash_dot"]}"#),
+        ("start_arrow end_arrow", r#"{"type":"string","enum":["none","triangle","arrow","stealth","diamond","oval"]}"#),
+        ("path", r#"{"type":"string","description":"Path to a picture (PNG, JPEG, GIF, BMP, TIFF, EMF, or WMF), or in add_media to a video or sound (MP4, MOV, M4V, M4A, MP3, or WAV). For the effect custom_path: a line such as 'M 0 0 L 0.25 0.1', in shares of the slide from where the shape is."}"#),
+        ("placeholder", r#"{"type":["string","integer"],"description":"An empty placeholder's shape id to fill. The new content takes its place."}"#),
+        ("fit", r#"{"type":"string","enum":["contain","cover","stretch"],"description":"contain shows the whole picture, cover fills the box and crops."}"#),
+        ("alt_text", r#"{"type":"string","description":"What a picture or chart shows, for screen readers."}"#),
+        ("rows", r##"{"type":["array","integer"],"items":{"type":"array","items":{"anyOf":[{"type":["string","number","null"]},{"type":"object","properties":{"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strike":{"type":"boolean"},"size":{"type":"number"},"color":{"type":"string","description":"#RRGGBB, a theme color (text1, text2, background1, background2, accent1 to accent6), or a shade such as 'accent1 lighter 40%' or 'accent2 darker 25%'. Prefer theme colors."},"highlight":{"type":"string","description":"A color behind the text, or 'none'."},"font":{"type":"string","description":"'heading' or 'body' for the theme's fonts, or a font name."},"script":{"type":"string","enum":["super","sub","normal"]},"link":{"type":"string","description":"https://, mailto:, or slide:3 for a slide. 'none' removes a link. In add_media: a video or sound file's path as seen from the deck's folder."},"align":{"type":"string","enum":["left","center","right","justify"]},"level":{"type":"integer","minimum":1,"maximum":9,"description":"Outline level. 1 is the top."},"bullet":{"type":["boolean","string"],"description":"true, false, 'number', 'letter', 'roman', or a character."},"line_spacing":{"type":"number","description":"In lines, such as 1.2."},"space_before":{"type":"number","description":"In points."},"space_after":{"type":"number","description":"In points."},"text":{"type":["string","number","array"],"description":"As in 'text'."},"fill":{"type":["string","object"],"description":"As in 'fill'."},"border":{"type":["string","object"],"description":"As in 'border'."},"vertical_align":{"type":"string","enum":["top","middle","bottom"]},"equation":{"type":"string","description":"An equation in LaTeX, instead of text."}},"required":[],"additionalProperties":false}]}},"description":"In add_table: rows of cells, each text, a number, or an object with 'text' and formatting. In merge_table_cells: how many rows to merge."}"##),
+        ("cells", fragments([r#"{"type":"array","items":"#, CELL_ROW, r#"}"#])),
+        ("values", r##"{"type":"array","description":"Rows of cells. null leaves a cell as it is.","items":{"type":"array","items":{"anyOf":[{"type":["string","number","null"]},{"type":"object","properties":{"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strike":{"type":"boolean"},"size":{"type":"number"},"color":{"type":"string","description":"#RRGGBB, a theme color (text1, text2, background1, background2, accent1 to accent6), or a shade such as 'accent1 lighter 40%' or 'accent2 darker 25%'. Prefer theme colors."},"highlight":{"type":"string","description":"A color behind the text, or 'none'."},"font":{"type":"string","description":"'heading' or 'body' for the theme's fonts, or a font name."},"script":{"type":"string","enum":["super","sub","normal"]},"link":{"type":"string","description":"https://, mailto:, or slide:3 for a slide. 'none' removes a link. In add_media: a video or sound file's path as seen from the deck's folder."},"align":{"type":"string","enum":["left","center","right","justify"]},"level":{"type":"integer","minimum":1,"maximum":9,"description":"Outline level. 1 is the top."},"bullet":{"type":["boolean","string"],"description":"true, false, 'number', 'letter', 'roman', or a character."},"line_spacing":{"type":"number","description":"In lines, such as 1.2."},"space_before":{"type":"number","description":"In points."},"space_after":{"type":"number","description":"In points."},"text":{"type":["string","number","array"],"description":"As in 'text'."},"fill":{"type":["string","object"],"description":"As in 'fill'."},"border":{"type":["string","object"],"description":"As in 'border'."},"vertical_align":{"type":"string","enum":["top","middle","bottom"]},"equation":{"type":"string","description":"An equation in LaTeX, instead of text."}},"required":[],"additionalProperties":false}]}}}"##),
+        ("row column count equation below node before after master bins", r#"{"type":"integer","minimum":1}"#),
+        ("column_widths", r#"{"type":"array","items":{"type":"number"},"description":"In points, one per column."}"#),
+        ("row_heights", r#"{"type":"array","items":{"type":"number"}}"#),
+        ("type", r#"{"type":"string","description":"Charts: column, bar, line, area, pie, doughnut, or scatter. Transitions: none, cut, fade, morph, push, wipe, split, reveal, cover, uncover, random_bars, shape, zoom, wheel, wheel_reverse, wedge, strips, blinds, checkerboard, dissolve, random, flash, comb, newsflash, fall_over, drape, curtains, wind, prestige, fracture, crush, peel_off, page_curl, airplane, origami, ripple, honeycomb, glitter, vortex, shred, switch, flip, gallery, cube, doors, box, warp, pan, ferris, conveyor, rotate, window, orbit, fly_through."}"#),
+        ("stacked", r#"{"type":"string","enum":["none","stacked","percent"]}"#),
+        ("categories", r#"{"type":"array","items":{"type":["string","number"]}}"#),
+        ("series", r#"{"type":"array","description":"Each series has 'values' with one number (or null for a gap) per category. Pie and doughnut charts show one series. Scatter charts also need 'x'.","items":{"type":"object","properties":{"name":{"type":"string"},"values":{"type":"array","items":{"type":["number","null"]}},"x":{"type":"array","items":{"type":["number","null"]}},"color":{"type":"string"}},"required":["values"],"additionalProperties":false}}"#),
+        ("legend", r#"{"type":"string","enum":["none","top","bottom","left","right"]}"#),
+        ("number_format", r#"{"type":"string","description":"An Excel format such as '0%' or '$#,##0'."}"#),
+        ("speed", r#"{"type":"string","enum":["slow","medium","fast"]}"#),
+        ("advance_after_seconds", r#"{"type":"number","description":"Go on to the next slide by itself."}"#),
+        ("colors", r##"{"type":"object","additionalProperties":{"type":"string"},"description":"Theme colors to change, such as {\"accent1\": \"#0F766E\"}. Names: text1, background1, text2, background2, accent1 to accent6, hyperlink, followed_hyperlink."}"##),
+        ("effect", r#"{"type":"string","enum":["appear","fade","fly","float","wipe","split","wheel","circle","box","diamond","plus","random_bars","blinds","checkerboard","dissolve","zoom","grow_turn","swivel","bounce","pulse","spin","grow_shrink","teeter","transparency","fill_color","line_color","font_color","object_color","color_pulse","darken","lighten","desaturate","complementary_color","underline","bold_flash","bold_reveal","wave","line","arc","circle_path","custom_path"],"description":"Entrance (all but bounce also as exit): appear, fade, fly, float, wipe, split, wheel, circle, box, diamond, plus, random_bars, blinds, checkerboard, dissolve, zoom, grow_turn, swivel, bounce. Emphasis: pulse, spin, grow_shrink, teeter, transparency, fill_color, line_color, font_color, object_color, color_pulse, darken, lighten, desaturate, complementary_color, underline, bold_flash, bold_reveal, wave. Path: line, arc, circle_path, custom_path."}"#),
+        ("kind", r#"{"type":"string","enum":["entrance","emphasis","exit","path","modern","classic","title","text","content","picture","chart","table","media","diagram","date","footer","slide_number"],"description":"Animation class, comment kind or placeholder kind. exit makes an entrance effect take the shape away."}"#),
+        ("animation", r#"{"type":"integer","minimum":1,"description":"Its number in slides_read. Numbers change when others are added, moved, or removed."}"#),
+        ("start", r#"{"type":"string","enum":["on_click","with_previous","after_previous","automatic","in_sequence"],"description":"Animations: on_click (default), with_previous, or after_previous. Media: on_click (default, a click on it), automatic (when the slide opens), or in_sequence (at the next click anywhere)."}"#),
+        ("delay duration fade_in fade_out", r#"{"type":"number","minimum":0,"description":"Seconds."}"#),
+        ("repeat", r#"{"type":["number","string"],"description":"How many times, 'until_click', or 'until_end' of the slide."}"#),
+        ("by_paragraph", r#"{"type":"boolean","description":"One paragraph after another."}"#),
+        ("text_by", r#"{"type":"string","enum":["whole","word","letter"],"description":"Text moves as a whole, or one word or letter after the other."}"#),
+        ("text_delay", r#"{"type":"number","minimum":0,"description":"With text_by: how long each word or letter waits for the one before, in percent of the duration."}"#),
+        ("bounce_end", r#"{"type":"number","minimum":0,"description":"For effects that move the shape: how many of the last seconds it swings around its new place."}"#),
+        ("trigger", r#"{"type":["string","integer"],"description":"A shape. The animation plays when that shape is clicked."}"#),
+        ("transparency volume", r#"{"type":"number","minimum":0,"maximum":100}"#),
+        ("bookmark", r#"{"type":"string","description":"With 'trigger': the animation plays when this bookmark of that video or sound is reached, instead of at a click."}"#),
+        ("bookmarks", r#"{"type":"array","items":{"type":"object"},"description":"All moments of a video or sound where animations can start, each with name and time in seconds of the whole file. A bookmark where an animation starts has to stay."}"#),
+        ("captions", r#"{"type":"string","description":"Path to a WebVTT file with what is said, or 'none' to remove all captions. Each captions_label is one track."}"#),
+        ("captions_label", r#"{"type":"string","description":"Such as English."}"#),
+        ("captions_language", r#"{"type":"string","description":"Such as en-US."}"#),
+        ("poster", r#"{"type":"string","description":"Path to a picture that shows until the video plays."}"#),
+        ("length", r#"{"type":"number","description":"How long the file is in seconds, for a linked file."}"#),
+        ("loop", r#"{"type":"boolean","description":"Play again and again until it is stopped."}"#),
+        ("sound", r#"{"type":"string","description":"What is heard with a transition or animation: the path of a WAV file, 'stop_previous' to end the one before, or 'none'. One plays at a time, also into the next slides."}"#),
+        ("loop_sound", r#"{"type":"boolean","description":"Repeat the sound of the transition until the next one."}"#),
+        ("rewind", r#"{"type":"boolean","description":"Go back to the start after playing."}"#),
+        ("across_slides", r#"{"type":"boolean","description":"Go on playing on the slides that follow."}"#),
+        ("trim_start", r#"{"type":"number","minimum":0,"description":"Seconds to leave out at the start."}"#),
+        ("trim_end", r#"{"type":"number","minimum":0,"description":"Seconds to leave out at the end."}"#),
+        ("runs", r#"{"type":"array","items":{"type":"object","description":"Text runs with formatting, or an equation as LaTeX."}}"#),
+        ("unused", r#"{"type":"boolean","description":"delete_layout: remove the layouts that no slide uses."}"#),
+        ("section copy_of move_to comment", r#"{"type":["integer","string"]}"#),
+        ("totals", r#"{"type":"array","items":{"type":"integer","minimum":1}}"#),
+        ("texts", r#"{"type":"array","items":{"type":["string","array","null"]}}"#),
+        ("crop", r#"{"type":["object","string"]}"#),
+        ("data", r#"{"type":"array"}"#),
+        ("picture", r#"{"type":"string","description":"Path to the picture."}"#),
+    ], ["op"])
+}
+
+fn office_to_pdf_tool() -> inference.ToolDefinition {
+    let form = fields_of([
+        ("file", r#"{"type":"string","description":"Path to the Word, Excel, or PowerPoint file."}"#),
+        ("output", r#"{"type":"string","description":"Path for the new .pdf file. It must not exist yet."}"#),
+        ("pages", r#"{"type":"string","description":"Pages or slides to include, counted from 1, such as '1-3,5' or '2-last'. All by default."}"#),
+    ], ["file","output"])
+    tool_core.definition("office_to_pdf", "Convert, export, or save a Word document (.docx, .doc, .rtf, .odt), Excel spreadsheet or workbook (.xlsx, .xls, .csv), or PowerPoint slides (.pptx) as a new PDF file with selectable text and links. The Office file stays as it is. Check the result with pdf_render. Also works with .odp, .fodt, .xlsb, .ods, .ppt, .pps, .csv and .tsv.", form)
+}
+
+fn sheet_create_tool(edits: str) -> inference.ToolDefinition {
+    let form = fields_of([
+        ("output", r#"{"type":"string","description":"Path for the new file, which ends in .xlsx, .csv, or .tsv. It must not exist yet."}"#),
+        ("sheets", r#"{"type":"array","description":"The sheets, in order. One empty sheet named Sheet1 by default.","items":{"type":"object","properties":{"name":{"type":"string","description":"At most 31 characters."},"values":{"type":"array","description":"Rows from A1 on. Text that starts with = is a formula, and a date such as '2026-01-31' becomes a date.","items":{"type":"array","items":{"type":["string","number","boolean","null"]}}},"table":{"type":"boolean","description":"Make the values an Excel table with a styled header, filters, and a frozen first row."}},"required":["name"],"additionalProperties":false}}"#),
+        ("operations", edits.clone()),
+    ], ["output"])
+    tool_core.definition("sheet_create", "Create a new Excel spreadsheet or workbook (.xlsx) or a CSV/TSV file from rows of values and formulas, with formatting, tables, charts, and several sheets. Takes the same operations as sheet_edit.", form)
+}
+
+fn sheet_edit_tool(edits: str) -> inference.ToolDefinition {
+    let form = fields_of([
+        ("file", r#"{"type":"string","description":"Path to the spreadsheet: .xlsx, .xlsm, .xls, .xlsb, .ods, .csv, or .tsv."}"#),
+        ("operations", edits.clone()),
+        ("output", r#"{"type":"string","description":"Path for the result as a new file. It must not exist yet. Pass this or 'in_place'."}"#),
+        ("in_place", r#"{"type":"boolean","description":"Change the file itself. Pass this or 'output'."}"#),
+        ("sheet", r#"{"type":"string","description":"Sheet to save when 'output' ends in .csv or .tsv. The first visible one by default."}"#),
+    ], ["file","operations"])
+    tool_core.definition("sheet_edit", "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm, .xls, .xlsb, .ods) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, pivot tables, slicers, charts, pictures, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. An .xls, .xlsb, or .ods file is never changed itself: pass an 'output' that ends in .xlsx, or in .xlsm to keep its macros. Also converts, without operations: those files or a .csv to .xlsx, or a sheet to .csv. Also supports shifting cells, table rows, workbook properties, calculation settings and editing individual conditional formatting rules. Changes to protection need a private user decision.", form)
+}
+
+fn sheet_read_tool() -> inference.ToolDefinition {
+    let form = fields_of([
+        ("file", r#"{"type":"string","description":"Path to the spreadsheet: .xlsx, .xlsm, .xls, .xlsb, .ods, .csv, or .tsv."}"#),
+        ("range", r#"{"type":"string","description":"Cells to read, such as 'Budget!A1:F40', 'Budget!A:C', or 'Budget!2:9'. Put sheet names with spaces in single quotes."}"#),
+        ("sheet", r#"{"type":"string","description":"Sheet to read when 'range' does not name one."}"#),
+        ("show", r#"{"type":"string","enum":["values","formulas","raw"],"description":"'values' shows cells as formatted (default), 'formulas' shows formulas where there are any, and 'raw' shows stored numbers with all digits."}"#),
+        ("formats", r#"{"type":"boolean","description":"Also list number formats, fonts, fills, borders, and column widths of the range."}"#),
+        ("find", r#"{"type":"string","description":"Return only the cells whose text or formula contains this, in the range, the sheet, or the whole workbook."}"#),
+    ], ["file"])
+    tool_core.definition("sheet_read", "Read an Excel spreadsheet or workbook (.xlsx, .xlsm, .xls, .xlsb, .ods) or a CSV/TSV file. With only 'file' it lists the sheets with their size, tables, charts, errors, and first rows. With 'range' it returns cells with their addresses, as values or as formulas, and on request the formats. 'find' searches cells. Reports protection, macros and conversion notes.", form)
+}
+
+fn sheet_render_tool() -> inference.ToolDefinition {
+    let form = fields_of([
+        ("file", r#"{"type":"string","description":"Path to the spreadsheet: .xlsx, .xlsm, .xls, .xlsb, .ods, .csv, or .tsv."}"#),
+        ("range", r#"{"type":"string","description":"Cells to draw, such as 'Budget!A1:H40'."}"#),
+        ("sheet", r#"{"type":"string","description":"Sheet to draw. Without 'sheet' and 'range' the printed pages of all sheets are drawn."}"#),
+        ("pages", r#"{"type":"string","description":"Which pictures, such as '3' or '2-5', when there are more than 8."}"#),
+        ("dpi", r#"{"type":"number","minimum":50,"maximum":200,"description":"Sharpness. 110 by default."}"#),
+    ], ["file"])
+    tool_core.definition("sheet_render", "See an Excel spreadsheet, workbook, or CSV file as pictures, with its formatting, charts, and conditional formats, to check how it looks. Draws a range such as 'Budget!A1:H40' or a whole sheet with row and column headings, or the pages as they print. At most 8 pictures a call.", form)
+}
+
+fn slides_create_tool() -> inference.ToolDefinition {
+    let form = fields_of([
+        ("output", r#"{"type":"string","description":"Path for the new .pptx file. It must not exist yet."}"#),
+        ("title", r#"{"type":"string","description":"The deck's title in its file properties."}"#),
+        ("theme", deck_themes()),
+        ("colors", r##"{"type":"object","additionalProperties":{"type":"string"},"description":"Brand colors in place of the theme's, such as {\"accent1\": \"#0F766E\"}. Names: text1, background1, text2, background2, accent1 to accent6, hyperlink."}"##),
+        ("fonts", r#"{"type":"object","properties":{"heading":{"type":"string"},"body":{"type":"string"}},"required":[],"additionalProperties":false}"#),
+        ("size", r#"{"type":"string","enum":["16:9","16:10","4:3"],"description":"Default: 16:9."}"#),
+        ("footer", r#"{"type":"string","description":"Small text at the bottom of each slide."}"#),
+        ("slide_numbers", r#"{"type":"boolean","description":"Default: true for more than one slide."}"#),
+        ("slides", fragments([r#"{"type":"array","minItems":1,"maxItems":1000,"items":{"type":"object","properties":{"layout":{"type":"string","enum":["title","section","content","two_columns","three_columns","picture","big_number","quote","table","chart","closing","title_only","blank"],"description":"Default: content."},"title":{"description":"The slide's title. State the point, not the topic. A string (each line is a paragraph), or a list of strings and paragraph objects.","type":["string","array"],"items":"#, PARAGRAPH, r#"},"subtitle":{"description":"For title slides. A string (each line is a paragraph), or a list of strings and paragraph objects.","type":["string","array"],"items":"#, PARAGRAPH, r#"},"body":{"description":"A string is prose; a list becomes bullets. For content, section, closing, picture, big_number, and beside a table or chart. A string (each line is a paragraph), or a list of strings and paragraph objects.","type":["string","array"],"items":"#, PARAGRAPH, r#"},"left":{"type":["string","array","object"],"description":"Text, a list of points, or an object with an optional 'heading' and one of 'body', 'table', 'chart', or 'picture'.","items":{"type":["string","object"]}},"right":{"type":["string","array","object"],"description":"Text, a list of points, or an object with an optional 'heading' and one of 'body', 'table', 'chart', or 'picture'.","items":{"type":["string","object"]}},"columns":{"type":"array","minItems":1,"maxItems":3,"items":{"type":["string","array","object"],"description":"Text, a list of points, or an object with an optional 'heading' and one of 'body', 'table', 'chart', or 'picture'.","items":{"type":["string","object"]}},"description":"For three_columns."},"picture":{"type":"string","description":"For picture: path to a PNG, JPEG, GIF, BMP, TIFF, EMF, or WMF file."},"fit":{"type":"string","enum":["contain","cover","stretch"]},"alt_text":{"type":"string","description":"What the picture shows."},"number":{"type":["string","number"],"description":"For big_number: the one number to show."},"numbers":{"type":"array","minItems":1,"maxItems":4,"description":"For big_number: several numbers side by side, instead of 'number'.","items":{"type":"object","properties":{"number":{"type":["string","number"]},"label":{"type":["string","array"],"items":{"type":["string","object"]}}},"required":["number","label"],"additionalProperties":false}},"quote":{"description":"For quote. A string (each line is a paragraph), or a list of strings and paragraph objects.","type":["string","array"],"items":"#, PARAGRAPH, r#"},"source":{"description":"For quote: who said it. A string (each line is a paragraph), or a list of strings and paragraph objects.","type":["string","array"],"items":"#, PARAGRAPH, r##"},"table":{"type":["array","object"],"description":"For table: rows of cells, the header first, or an object with 'rows' and any add_table field of slides_edit, such as style (medium, minimal, grid, none) or column_widths.","items":{"type":"array","items":{"anyOf":[{"type":["string","number","null"]},{"type":"object","properties":{"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strike":{"type":"boolean"},"size":{"type":"number"},"color":{"type":"string","description":"#RRGGBB, a theme color (text1, text2, background1, background2, accent1 to accent6), or a shade such as 'accent1 lighter 40%' or 'accent2 darker 25%'. Prefer theme colors."},"highlight":{"type":"string","description":"A color behind the text, or 'none'."},"font":{"type":"string","description":"'heading' or 'body' for the theme's fonts, or a font name."},"script":{"type":"string","enum":["super","sub","normal"]},"link":{"type":"string","description":"https://, mailto:, or slide:3 for a slide. 'none' removes a link. In add_media: a video or sound file's path as seen from the deck's folder."},"align":{"type":"string","enum":["left","center","right","justify"]},"level":{"type":"integer","minimum":1,"maximum":9,"description":"Outline level. 1 is the top."},"bullet":{"type":["boolean","string"],"description":"true, false, 'number', 'letter', 'roman', or a character."},"line_spacing":{"type":"number","description":"In lines, such as 1.2."},"space_before":{"type":"number","description":"In points."},"space_after":{"type":"number","description":"In points."},"text":{"type":["string","number","array"],"description":"As in 'text'."},"fill":{"type":["string","object"],"description":"As in 'fill'."},"border":{"type":["string","object"],"description":"As in 'border'."},"vertical_align":{"type":"string","enum":["top","middle","bottom"]},"equation":{"type":"string","description":"An equation in LaTeX, instead of text."}},"required":[],"additionalProperties":false}]}}},"chart":{"type":"object","description":"For chart. Other add_chart fields of slides_edit also work.","properties":{"type":{"type":"string","enum":["column","bar","line","area","pie","doughnut","scatter"]},"categories":{"type":"array","items":{"type":["string","number"]}},"series":{"type":"array","description":"Each series has 'values' with one number (or null for a gap) per category. Pie and doughnut charts show one series. Scatter charts also need 'x'.","items":{"type":"object","properties":{"name":{"type":"string"},"values":{"type":"array","items":{"type":["number","null"]}},"x":{"type":"array","items":{"type":["number","null"]}},"color":{"type":"string"}},"required":["values"],"additionalProperties":false}},"stacked":{"type":"string","enum":["none","stacked","percent"]},"title":{"type":"string"},"legend":{"type":"string","enum":["none","top","bottom","left","right"]},"data_labels":{"type":"boolean"},"number_format":{"type":"string","description":"An Excel format such as '0%' or '$#,##0'."},"x_title":{"type":"string"},"y_title":{"type":"string"}},"required":["series"]},"notes":{"description":"Speaker notes. A string (each line is a paragraph), or a list of strings and paragraph objects.","type":["string","array"],"items":"##, PARAGRAPH, r#"},"background":{"type":["string","object"],"description":"A color, 'none', or an object: {color, transparency}, {colors: [two or more], angle} for a gradient, or {picture: path}.","properties":{"color":{"type":"string"},"colors":{"type":"array","items":{"type":"string"}},"angle":{"type":"number","description":"Degrees. 0 runs left to right, 90 top to bottom."},"transparency":{"type":"number","minimum":0,"maximum":100},"picture":{"type":"string","description":"Path to a picture."}},"additionalProperties":false},"add":{"type":"array","description":"Extra content: add_text_box, add_shape, add_line, add_picture, add_table, or add_chart operations as in slides_edit, without 'slide'. A 16:9 slide is 960 by 540 points.","items":{"type":"object","properties":{"op":{"type":"string","enum":["add_text_box","add_shape","add_line","add_picture","add_table","add_chart","add_equation"]}},"required":["op"]}}},"required":[],"additionalProperties":false}}"#])),
+    ], ["output","slides"])
+    tool_core.definition("slides_create", "Create, make, or build a new PowerPoint presentation (.pptx slide deck) from an outline: pick a theme and give each slide a layout with its title, text, picture, table, chart, big number, or quote. Makes real layouts and placeholders that stay editable in PowerPoint. Look at the deck with slides_render afterwards.", form)
+}
+
+fn slides_edit_tool() -> inference.ToolDefinition {
+    let form = fields_of([
+        ("file", r#"{"type":"string","description":"Path to the presentation, including .pptx, .pptm, .ppsx, .potx, .ppt, .pps, .pot, .odp, .otp or .fodp."}"#),
+        ("operations", slide_changes()),
+        ("output", r#"{"type":"string","description":"Path for the edited copy. It must not exist yet. Old files (.ppt, .pps, .pot) need this, with a name that ends in .pptx, .ppsx, or .potx, or in .pptm, .ppsm, or .potm to keep macros. OpenDocument presentations need a new .pptx, .ppsx or .potx too."}"#),
+        ("in_place", r#"{"type":"boolean","description":"true changes the file itself. Pass this or 'output'."}"#),
+    ], ["file","operations"])
+    tool_core.definition("slides_edit", "Edit a PowerPoint presentation (.pptx slide deck) with a list of operations: add, copy (also from another deck), move, or delete slides; change, align, or group shapes; change text, pictures, tables, charts, speaker notes, layouts, backgrounds, footers, and theme colors or fonts; add animations, transitions, video, and sound. Everything else in the file stays as it was. Get slide and shape ids from slides_read first, and look at the result with slides_render. Also edits equations, connectors, layouts, placeholders, sections, diagram nodes, table splits, comments and replies. Saves old PowerPoint and OpenDocument files to a new deck.", form)
+}
+
+fn slides_read_tool() -> inference.ToolDefinition {
+    let form = fields_of([
+        ("file", r#"{"type":"string","description":"Path to the presentation, including .pptx, .pptm, .ppsx, .potx, .ppt, .pps, .pot, .odp, .otp or .fodp."}"#),
+        ("slides", r#"{"type":"string","description":"Slides to describe in full: positions from 1 or slide ids, such as '2-4,7', 's258', 'last', or 'all'. At most 10 per call. Leave out for the outline. To inspect a layout or a master use 'layout:Title Only' or 'master'."}"#),
+        ("from", r#"{"type":"integer","minimum":1,"description":"First slide of the outline, for decks with more than 100 slides."}"#),
+        ("formatting", r#"{"type":"boolean","description":"Also list the font, size, color, and links of each piece of text. Only with 'slides'."}"#),
+        ("check", r#"{"type":"boolean","description":"Only list layout problems (text_overflow, off_slide, overlap, low_contrast, small_text, empty_placeholder) on the given slides, or on all of them."}"#),
+    ], ["file"])
+    tool_core.definition("slides_read", "Read a PowerPoint presentation (.pptx slide deck): the outline with slide ids, titles, layouts, and theme, or chosen slides with every shape's id, position, text, table, chart data, animations, transition, video and sound, and speaker notes. Also checks slides for text that overflows, overlaps, or is hard to read. Start here before slides_edit. Includes .odp and .fodp, masters, layouts, sections, threaded comments, equations, SmartArt and embedded media.", form)
+}
+
+fn slides_render_tool() -> inference.ToolDefinition {
+    let form = fields_of([
+        ("file", r#"{"type":"string","description":"Path to the presentation, including .pptx, .pptm, .ppsx, .potx, .ppt, .pps, .pot, .odp, .otp or .fodp."}"#),
+        ("slides", r#"{"type":"string","description":"Slides to draw: positions from 1 or slide ids, such as '1-4', '2,5', 's258', or 'last'. At most 8 per call. Default: the first 8. To inspect a layout or a master use 'layout:Title Only' or 'master'."}"#),
+        ("dpi", r#"{"type":"number","minimum":36,"maximum":200,"description":"Default: 96, which draws a 16:9 slide 1280 pixels wide. Use less for an overview, more for small print."}"#),
+    ], ["file"])
+    tool_core.definition("slides_render", "Render PowerPoint slides (.pptx presentation or deck) as pictures to see how they look: layout, fonts, colors, charts, and images. Also names text that overflows and shapes that overlap. Use it to check a deck after slides_create or slides_edit. Also draws OpenDocument decks, layouts and slide masters.", form)
+}

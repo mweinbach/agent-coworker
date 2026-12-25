@@ -1,0 +1,253 @@
+/// Content streams are postfix programs. Keep byte offsets for edits instead of searching
+/// the file for displayed text. Strings can contain operators, parentheses and arbitrary bytes.
+namespace pdf_tools
+
+@derive(Eq, Copy)
+enum Lex { Word, Name, Number, Bytes, Left, Right }
+
+struct Operand {
+    kind: Lex,
+    start: u64,
+    end: u64,
+    word: str = "",
+    number: f64 = 0.0,
+    bytes: Vec<u8> = [],
+}
+
+fn white(c: u8) -> bool { c == 0 || c == ' ' || (c >= 9 && c <= 13) }
+
+fn delimiter(c: u8) -> bool {
+    white(c) || c == '%' || c == '<' || c == '>' || c == '[' || c == ']' || c == '(' || c == ')' || c == '/'
+}
+
+fn skip_space(data: [u8], mut i: u64) {
+    while i < data.len {
+        let c = data[i]
+        if c == '%' { while i < data.len && data[i] != '\n' && data[i] != '\r' { i += 1 } }
+        else if white(c) { i += 1 }
+        else { break }
+    }
+}
+
+fn read_parens(data: [u8], mut i: u64) -> Vec<u8> fails { tool_core.Error } {
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 1
+    while i < data.len {
+        let c = data[i]
+        i += 1
+        if c == '(' {
+            depth += 1
+            if depth > 256 { fail tool_core.error(TOO_BIG) }
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 { return out.into_vec() }
+        } else if c == '\\' {
+            if i >= data.len { break }
+            c = data[i]
+            i += 1
+            if c == '\n' || c == '\r' {
+                if c == '\r' && i < data.len && data[i] == '\n' { i += 1 }
+                continue
+            }
+            if c >= '0' && c <= '7' {
+                c -= '0'
+                for _ in 0..2 {
+                    if i == data.len || data[i] < '0' || data[i] > '7' { break }
+                    c = (c & 31) * 8 + (data[i] - '0')
+                    i += 1
+                }
+            } else {
+                c = match c { 'n' => '\n', 'r' => '\r', 't' => '\t', 'f' => 12, 'b' => 8, _ => c }
+            }
+        } else if c == '\r' {
+            if i < data.len && data[i] == '\n' { i += 1 }
+            c = '\n'
+        }
+        out.push_byte(c)
+        if out.len() > 4194304 { fail tool_core.error(TOO_BIG) }
+    }
+    fail tool_core.error("Unterminated literal in a PDF content stream.")
+}
+
+fn hex_bytes(data: [u8], mut i: u64) -> Vec<u8> fails { tool_core.Error } {
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    while i < data.len {
+        let ch = data[i]
+        i += 1
+        if ch == '>' {
+            if high is .Some(a) { out.push(a * 16) }
+            return out
+        }
+        if white(ch) { continue }
+        let .Some(n) = std.enc.hex_nibble(ch) else { fail tool_core.error("Invalid hexadecimal PDF string.") }
+        if high is .Some(a) { out.push(a * 16 + n); high = .None }
+        else { high = .Some(n) }
+        if out.len() > 4194304 { fail tool_core.error(TOO_BIG) }
+    }
+    fail tool_core.error("Unterminated hexadecimal PDF string.")
+}
+
+fn read_arg(data: [u8], mut i: u64) -> Operand fails { tool_core.Error } {
+    let start = i
+    let c = data[i]
+    i += 1
+    if c == '(' {
+        let bytes = read_parens(data, mut i)?
+        return Operand { kind: .Bytes, start, end: i, bytes }
+    }
+    if c == '<' && (i == data.len || data[i] != '<') {
+        let bytes = hex_bytes(data, mut i)?
+        return Operand { kind: .Bytes, start, end: i, bytes }
+    }
+    if c == '[' || c == ']' || c == '>' || c == '<' {
+        if (c == '<' || c == '>') && i < data.len && data[i] == c { i += 1 }
+        return Operand { kind: if c == '[' || c == '<' { .Left } else { .Right }, start, end: i }
+    }
+    while i < data.len && !delimiter(data[i]) { i += 1 }
+    if i - start > 4096 { fail tool_core.error(TOO_BIG) }
+    let at = if c == '/' { start + 1 } else { start }
+    let word = std.text.from_utf8_slice(data[at..i]) catch { std.Malformed { .. } => fail tool_core.error("Broken PDF content operator.") }
+    if c == '/' { return Operand { kind: .Name, start, end: i, word } }
+    if c == '.' || c == '+' || c == '-' || (c >= '0' && c <= '9') {
+        let n = std.num.parse_f64(word) catch { std.Malformed { .. } => fail tool_core.error("Invalid number in PDF content.") }
+        if !drawing.is_finite(n) || std.f64.abs(n) > 10000000.0 { fail tool_core.error("Invalid PDF content coordinate.") }
+        return Operand { kind: .Number, start, end: i, number: n }
+    }
+    Operand { kind: .Word, start, end: i, word }
+}
+
+fn as_code(b: [u8]) -> u64 {
+    if b.len > 4 { return std.u64.MAX }
+    let code: u64 = 0
+    for c in b { code = code * 256 + c.to_u64() }
+    code
+}
+
+fn next_token(data: [u8], mut i: u64) -> Operand fails { tool_core.Error } {
+    skip_space(data, mut i)
+    if i == data.len { fail tool_core.error("Premature end of PDF character map.") }
+    read_arg(data, mut i)?
+}
+
+struct Typeface {
+    base: str = "Helvetica",
+    composite: bool = false,
+    step: u64 = 1,
+    unicode: std.BTreeMap<u64, str> = std.BTreeMap.new<u64, str>(),
+    advances: std.BTreeMap<u64, f64> = std.BTreeMap.new<u64, f64>(),
+    fallback: f64 = 520.0,
+}
+
+fn Typeface.map_range(mut font: Typeface, code: u64, up_to: u64, move target: Operand, data: [u8], mut i: u64) fails { tool_core.Error } {
+    if code > up_to || up_to > 0xffffffff || up_to - code + font.unicode.len() >= 65536 { fail tool_core.error(TOO_BIG) }
+    if target.kind == .Left {
+        for n in code..=up_to {
+            let item = next_token(data, mut i)?
+            if item.kind != .Bytes || item.bytes.len() > 256 { fail tool_core.error("Bad ToUnicode range array.") }
+            font.unicode.insert(n, utf16be(item.bytes))
+        }
+        if next_token(data, mut i)?.kind != .Right { fail tool_core.error("Unclosed ToUnicode range.") }
+    } else {
+        if target.kind != .Bytes || target.bytes.is_empty() || target.bytes.len() > 256 { fail tool_core.error("Bad ToUnicode mapping.") }
+        for n in code..=up_to {
+            font.unicode.insert(n, utf16be(target.bytes))
+            if n == up_to { break }
+            for j in 0..target.bytes.len() {
+                let at = target.bytes.len() - 1 - j
+                if target.bytes[at] < 255 { target.bytes[at] += 1; break }
+                target.bytes[at] = 0
+            }
+        }
+    }
+}
+
+/// bfchar and both bfrange forms. Ignore the PostScript program around them.
+fn Typeface.read_map(mut font: Typeface, data: [u8]) fails { tool_core.Error } {
+    if data.len > 4194304 { fail tool_core.error(TOO_BIG) }
+    let work: u64 = 0
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < data.len {
+        skip_space(data, mut at)
+        if at == data.len { break }
+        let tok = read_arg(data, mut at)?
+        if tok.kind == .Number && tok.number >= 0.0 { count = tok.number.to_u64(); continue }
+        if tok.word != "beginbfchar" && tok.word != "beginbfrange" && tok.word != "begincodespacerange" { continue }
+        if count > 65536 { fail tool_core.error(TOO_BIG) }
+        for _ in 0..count {
+            let source = next_token(data, mut at)?
+            let first = as_code(source.bytes)
+            if source.kind != .Bytes || source.bytes.is_empty() || source.bytes.len() > 4 { fail tool_core.error("Bad ToUnicode source.") }
+            font.step = source.bytes.len()
+            if tok.word == "begincodespacerange" { let _ = next_token(data, mut at)?; continue }
+            let end = if tok.word == "beginbfrange" { as_code(next_token(data, mut at)?.bytes) } else { first }
+            if end > 0xffffffff || end < first { fail tool_core.error("Invalid ToUnicode code range.") }
+            work += end - first + 1
+            if work > 65536 { fail tool_core.error(TOO_BIG) }
+            let target = next_token(data, mut at)?
+            font.map_range(first, end, move target, data, mut at)?
+        }
+    }
+}
+
+fn Book.typeface(mut d: Book, id: u64) -> Typeface fails { tool_core.Error } {
+    let composite = d.tag(id, "Subtype") == "Type0"
+    let f = Typeface { base: d.tag(id, "BaseFont"), composite, step: if composite { 2 } else { 1 } }
+    let map = d.get(id, "ToUnicode")
+    if map != 0 {
+        let bytes = d.unpack(map)?
+        f.read_map(bytes)?
+    }
+    let widths = d.items(id, "Widths")
+    let first = d.dim(id, "FirstChar")
+    if widths.len > 65536 { fail tool_core.error(TOO_BIG) }
+    for i in 0..widths.len { f.advances.insert(first + i, d.number(widths[i], 520.0)) }
+    if composite {
+        let descendants = d.items(id, "DescendantFonts")
+        if descendants.len > 0 {
+            let cid = descendants[0]
+            f.fallback = d.at(cid, "DW", 1000.0)
+            let w = d.items(cid, "W")
+            let i: u64 = 0
+            let left: u64 = 65536
+            while i + 1 < w.len {
+                let from = d.number(w[i], 0.0)
+                if from < 0.0 || from > 65535.0 { fail tool_core.error("Invalid CID width range.") }
+                let low = from.to_u64()
+                if d.objects[w[i + 1]].kind == .Array {
+                    let entries = d.objects[w[i + 1]].values
+                    if entries.len() > left { fail tool_core.error(TOO_BIG) }
+                    for k in 0..entries.len() { f.advances.insert(low + k, d.number(entries[k], f.fallback)) }
+                    left -= entries.len()
+                    i += 2
+                } else {
+                    let end = d.number(w[i + 1], 0.0)
+                    if i + 2 >= w.len || end < from || end > 65535.0 || end.to_u64() - low >= left { fail tool_core.error("Invalid CID width interval.") }
+                    let width = d.number(w[i + 2], f.fallback)
+                    for k in low..=end.to_u64() { f.advances.insert(k, width) }
+                    left -= end.to_u64() - low + 1
+                    i += 3
+                }
+            }
+        }
+    }
+    f
+}
+
+fn Typeface.letters(f: Typeface, data: [u8], mut out: std.bytes.Bytes, mut advance: f64, mut budget: u64) fails { tool_core.Error } {
+    let i: u64 = 0
+    while i < data.len {
+        if f.step > data.len - i { fail tool_core.error("Incomplete character code in a PDF font.") }
+        let code = as_code(data[i..i + f.step])
+        i += f.step
+        if f.unicode.get_view(code) is .Some(word) { out.push_str(word) }
+        else if !f.composite && code <= 255 { out.push_scalar(code_pages.from_windows(code.to_u8())) }
+        else if code < 0xd800 || code > 0xdfff && code <= 0xffff { out.push_scalar(code.to_u32()) }
+        else { out.push_scalar(0xfffd) }
+        let width: f64 = if code == 32 { 278.0 } else if code == 105 || code == 108 { 222.0 } else { f.fallback }
+        advance += std.f64.clamp(f.advances.get_cloned(code) ?? width, -10000.0, 10000.0)
+        if out.len() > 262144 || budget == 0 { fail tool_core.error(TOO_BIG) }
+        budget -= 1
+    }
+}

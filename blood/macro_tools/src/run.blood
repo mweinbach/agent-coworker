@@ -1,0 +1,81 @@
+/// Choose a public Sub before the question. After the decision the interpreter receives only the
+/// bytes it was about, never the path of another file, and cannot call back into general tools.
+namespace macro_tools
+
+fn procedure(bytes: [u8], wanted: str) -> str fails { tool_core.Error } {
+    let found = sheet_macros.macros(project_of(bytes)?)
+    if vba.find_macro(found, wanted) is .Some(entry) { return entry.full_name() }
+    let shown = [found[i].full_name() for i in 0..std.num.min(found.len(), 50)]
+    fail error("There is no macro ${quoted(wanted)} that can be started. The macros are: ${std.text.join(shown, ", ")}.")
+}
+
+fn operations(move values: Vec<std.json.Value>) -> Vec<sheet_edit.EditOp> fails { tool_core.Error } {
+    if values.len() > sheet_edit.MAX_OPS { fail error("A macro can save at most ${sheet_edit.MAX_OPS} operations.") }
+    let list = std.json.Value.List { items: values.items }
+    let ops = sheet_edit.parse_ops(list) catch { sheet_edit.Error { message } => fail error(message) }
+    // Reject a request to cross either boundary even if the Excel library gains new members.
+    if !sheet_edit.file_paths(ops).is_empty() { fail error("A macro cannot use another file.") }
+    for op in ops { if op.action is .ChangeMacros(_) { fail error("A macro cannot edit macro code.") } }
+    ops
+}
+
+/// Approval to run a macro is not consent to change protection. Check its proposed changes only
+/// after the interpreter has exited. The private answer never goes into VBA, a form or a message.
+fn protection(source: office_tools.BookSource, name: str, ops: [sheet_edit.EditOp])
+needs { office_tools.Access, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    source.approve_protection(ops)?
+    tool_core.check_cancelled()?
+    let answer: Option<str> = .None
+    for op in ops {
+        let requested = match op.action {
+            .ProtectSheet(own) => own.password.clone()
+            .UnprotectSheet(own) => own.password.clone()
+            .ProtectWorkbook(text) | .UnprotectWorkbook(text) => text.clone()
+            .AllowEdits(own) => own.password.clone()
+            _ => continue
+        }
+        if requested.is_none() { continue }
+        // A workbook cannot trigger a password prompt for every operation. All protected changes
+        // in one run must use the single password that the user confirms for this call.
+        if answer.is_none() {
+            answer = office_tools.Access.password(source.path, "confirm protection changes by ${clean(name)}")
+            tool_core.check_cancelled()?
+        }
+        if answer != requested {
+            fail error("The user did not confirm the password for these protection changes. Nothing was saved.")
+        }
+    }
+}
+
+fn execute_macro(ctx: tool_core.Context, args: std.json.Value) -> str needs { Services } fails { tool_core.Error } {
+    let wanted = tool_core.required(args, "macro")?
+    let host = unattended(args)?
+    let source = edit_source(ctx, args, RUN)?
+    let file = office_tools.file_name(source.path)
+    let draft = for_machine(source.bytes, file)?
+    let name = procedure(draft, wanted)?
+    let clean_name = clean(name)
+    let title = "Run the macro $clean_name in ${clean(file)}?"
+    let what = "Run the Excel macro $clean_name in ${clean(source.path)}"
+    let detail = "Runs VBA code that is stored in the workbook. It can change the whole workbook, but it cannot use other files, programs, or the network."
+    if !approve(ctx, source, RUN, Prompt { title, what, detail })? {
+        return "The user did not approve running $name. Nothing was run or changed."
+    }
+    source.verify(ctx)?
+    tool_core.check_cancelled()?
+    let attempt = try host.run(move draft, file, name, seed()?)
+    let outcome = match move attempt {
+        .Err(fault) => return host.failure(name, fault)
+        .Ok(result) => result
+    }
+    let end = ""
+    for note in outcome.notes { end.push("\nNote: $note") }
+    for why in outcome.refused { end.push("\nNote: $why") }
+    end.push(host.sayings())
+    if outcome.ops.is_empty() { return "The macro $name ran and changed nothing, so no file was written.$end" }
+    let ops = operations(move outcome.ops)?
+    protection(source, name, ops)?
+    let saved = prepared(mut source, ops)?
+    "Ran $name and saved ${publish(ctx, source, saved)?}$end"
+}

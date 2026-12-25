@@ -1,0 +1,129 @@
+namespace file_tools
+
+test "read_open_checked_and_parity: lossy UTF-8 and UTF-16 are invariant under read boundaries" {
+    for (bytes, expected) in [
+        (std.bytes.of_str("a🦀b\n"), "a🦀b\n"),
+        ([0xff, 0xe2, 0x82, '!', 0xef, 0xbf, 0xbd, 0xee, 0x80], "��!��"),
+        ([0xfe, 0xff, 0, 'a', 0xd8, 0, 0, 'z', 0xdc, 0], "a�z�"),
+        ([0xff, 0xfe, 0x3c, 0xd8, 0x0d, 0xdf, 'x'], "🌍�"),
+    ] {
+        let e = encoding(bytes)
+        for j in e.bom_size()..=bytes.len() {
+            let decoder = Decoder { encoding: e }
+            let left = decoder.chunk(bytes[e.bom_size()..j], false)
+            assert decoder.carry.len() <= 3
+            let right = decoder.chunk(bytes[j..], true)
+            std.test.assert_eq("cut $j", "$left$right", expected)
+        }
+    }
+}
+
+/// A wrong open in the shared layer or a special path in the media/document branch would block
+/// waiting for a writer. Never send such a descriptor to a parser.
+test "read_non_regular_file refuses pipes without a peer before media sniffing and decoding" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-pipes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        ctx.supports_images = true
+        for pipe in ["pipe.txt", "picture.png", "doc.pdf"] {
+            let path = config.join(ctx.cwd, pipe)
+            let _ = std.sys.Process.run(std.sys.Command {
+                program: "/usr/bin/mkfifo", args: [path], cwd: "/", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000,
+            })?
+            let fields = loose.object([("filePath", loose.text(pipe))])
+            let .Err(e) = try invoke(ctx, "read", fields) else { assert false; continue }
+            assert e.message == "Cannot read $pipe: not a regular file."
+            let request = loose.object([("path", loose.text(pipe)), ("pattern", loose.text("never"))])
+            assert (try invoke(ctx, "grep", request)).is_err()
+        }
+        assert output(ctx, "glob", r#"{"pattern":"**/*"}"#)? == "No files found."
+    }
+}
+
+test "read_open_checked_and_parity: NUL sniff stops at 8 KiB, UTF-16 may contain zeros" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-sniff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let path = config.join(ctx.cwd, "memo.txt")
+        let args = r#"{"filePath":"memo.txt"}"#
+        let data = "line\n".repeat(4_000)
+        data.push("with\0null\n")
+        std.sys.write_text(path, data)?
+        assert output(ctx, "read", r#"{"filePath":"memo.txt","offset":4001}"#)? == "4001\twith\0null"
+        std.sys.Fs.write(path, [1, 2, 0, 4])?
+        assert (output(ctx, "read", args)?).contains("application/octet-stream, 4 bytes")
+        for e in [Encoding.Utf8, Encoding.Utf8Bom, Encoding.Little, Encoding.Big] {
+            let style = Style { encoding: e, crlf: false }
+            let body = "First\r\nSecond\rThird\r\n"
+            std.sys.Fs.write(path, style.encode(body, false))?
+            assert output(ctx, "read", args)? == "1\tFirst\n2\tSecond\n3\tThird"
+        }
+        std.sys.Fs.write(path, [255, 254, 'a', 0, 1])?
+        assert output(ctx, "read", args)? == "1\ta�"
+        let too_big = invoke(ctx, "read", loose.object([
+            ("filePath", loose.text("memo.txt")), ("offset", std.json.Value.from_u64(std.u64.MAX)),
+        ]))?
+        assert too_big.text() == .Some("")
+    }
+}
+
+test "50 MiB single-line streaming, including an exact deep window and split UTF-8 & UTF-16 pairs" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-stream")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let path = config.join(ctx.cwd, "huge.txt")
+        let lines = "start".concat("a".repeat(50 * 1024 * 1024 - 5))
+        lines.push("\nsecond\n")
+        std.sys.write_text(path, lines)?
+        lines = ""
+        let page = output(ctx, "read", r#"{"filePath":"huge.txt","limit":1}"#)?
+        assert page.starts_with("1\tstart") && page.ends_with("read offset=1 columnOffset=2001 limit=1]")
+        assert output(ctx, "read", r#"{"filePath":"huge.txt","offset":2}"#)? == "2\tsecond"
+        let tail = output(ctx, "read", r#"{"filePath":"huge.txt","columnOffset":52428798,"limit":1}"#)?
+        assert tail == "1\taaa\n\n[Showing lines 1-1; pass offset=2 to continue]"
+        let source = "a".repeat(8190)
+        source.push("🌍".repeat(20_000))
+        source.push("\r\n")
+        for e in [Encoding.Utf8, Encoding.Big, Encoding.Little] {
+            let encoded = Style { encoding: e, crlf: false }.encode(source, false)
+            std.sys.Fs.write(path, encoded)?
+            let from = output(ctx, "read", r#"{"filePath":"huge.txt","columnOffset":23191,"limit":1}"#)?
+            assert from == "1\t${"🌍".repeat(2000)}... [line 1 continues; read offset=1 columnOffset=25191 limit=1]"
+        }
+    }
+}
+
+test "checked paths and walks reject links outside roots even in unhidden and explicit folders" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-scopes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let target = config.join(ctx.home, "private.txt")
+        std.sys.write_text(target, "outside-only marker")?
+        std.sys.Fs.symlink(target, config.join(ctx.cwd, "link.txt"))?
+        std.sys.Fs.symlink(ctx.home, config.join(ctx.cwd, "elsewhere"))?
+        std.sys.Fs.symlink(".", config.join(ctx.cwd, "cycle"))?
+        std.sys.write_text(config.join(ctx.cwd, "safe.txt"), "plain")?
+        for name in ["../home/private.txt", "link.txt", "elsewhere/private.txt"] {
+            let fields = loose.object([("filePath", loose.text(name)), ("content", loose.text("overwritten"))])
+            for tool in ["read", "write"] { assert (try invoke(ctx, tool, fields)).is_err() }
+            let find = loose.object([("path", loose.text(name)), ("pattern", loose.text("outside"))])
+            assert (try invoke(ctx, "grep", find)).is_err()
+        }
+        assert output(ctx, "glob", r#"{"pattern":"**/*"}"#)? == "safe.txt"
+        assert output(ctx, "grep", r#"{"pattern":"outside","fileGlob":"**/*"}"#)? == "No matches found."
+        assert std.sys.Fs.read_text(target)? == "outside-only marker"
+        ctx.targets = [config.join(ctx.cwd, "safe.txt")]
+        assert (try output(ctx, "read", r#"{"filePath":"safe.txt"}"#)).is_ok()
+        assert (try output(ctx, "write", r#"{"filePath":"new.txt","content":"blocked"}"#)).is_err()
+        let expired = ctx.clone()
+        expired.strictness.yolo = false
+        assert (try output(expired, "write", r#"{"filePath":"safe.txt","content":"no"}"#)).is_err()
+        assert std.sys.Fs.read_text(config.join(ctx.cwd, "safe.txt"))? == "plain"
+    }
+}

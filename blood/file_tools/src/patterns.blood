@@ -1,0 +1,239 @@
+/// Glob selects paths relative to a directory, like fast-glob. Ignore files and grep's fileGlob
+/// use git's rules instead. The two share segment matching and globstar transitions.
+namespace file_tools
+
+priv fn drive_root(s: str) -> bool {
+    s.len() >= 3 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == ':' && (s.byte(2) == '/' || s.byte(2) == '\\')
+}
+
+fn separators(pattern: str, windows: bool) -> str {
+    let body = if pattern.starts_with("!") { pattern[1..] } else { pattern[..] }
+    let unc = body.len() >= 3 && body.starts_with("\\\\") && body.byte(2) != '\\' && body.byte(2) != '/'
+    if windows || drive_root(body) || unc { pattern.replace("\\", "/") } else { pattern.clone() }
+}
+
+/// Honor drive and UNC roots on any host. The static prefix goes through the same root policy
+/// as an explicit cwd, including the lexical checks before any filesystem calls.
+fn split_absolute(pattern: str) -> Option<(str, str)> {
+    if !drive_root(pattern) && !pattern.starts_with("/") { return .None }
+    let slash: u64 = 0
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '*' || b == '?' || b == '[' || b == '{' { break }
+        if b == '/' { slash = i }
+    }
+    let start = if slash == 0 || slash == 2 && drive_root(pattern) { slash + 1 } else { slash }
+    .Some((pattern[..start].clone(), pattern[slash + 1..].clone()))
+}
+
+fn check_pattern(pattern: str) fails { tool_core.Error } {
+    if pattern.trim().is_empty() { fail tool_core.error("pattern must not be empty") }
+    let body = if pattern.starts_with("!") { pattern[1..].clone() } else { pattern.clone() }
+    if body.starts_with("/") || drive_root(body) { fail tool_core.error("glob blocked: pattern must be relative to cwd") }
+    if body.split("/").contains("..") { fail tool_core.error("glob blocked: pattern cannot escape cwd") }
+}
+
+@derive(Copy, Eq)
+enum Syntax { Glob, Override, Ignore }
+
+struct Pattern { steps: Vec<Step> = [], glob: bool }
+
+priv struct Step {
+    recursive: bool = false,
+    dot: bool = false,
+    /// A common literal file name, extension or prefix needs no automaton.
+    matcher: Segment,
+}
+
+priv enum Segment { Any, Equal(str), Suffix(str), Prefix(str), Regex(regex.Matcher) }
+
+/// The callers account for the total size of all compiled expressions in a folder.
+fn Pattern.compile(raw: str, syntax: Syntax) -> Pattern fails { tool_core.Error } {
+    let glob = syntax == .Glob
+    let pattern = Pattern { glob }
+    if raw.ends_with("/") || glob && raw.starts_with("!") && !raw.starts_with("!(") { return pattern }
+    if raw.len() > 16 * 1024 { fail tool_core.error("Pattern is longer than 16 KiB.") }
+    for part in raw.split("/") {
+        if part == "" || part == "." { continue }
+        if pattern.steps.len() == 256 { fail tool_core.error("A pattern can have up to 256 path segments.") }
+        if part == "**" {
+            if pattern.steps.is_empty() || !pattern.steps[pattern.steps.len() - 1].recursive {
+                pattern.steps.push(Step { recursive: true, matcher: .Any })
+            }
+        } else {
+            pattern.steps.push(Step { dot: part.starts_with("."), matcher: segment(part, syntax)? })
+        }
+    }
+    pattern
+}
+
+priv fn Segment.accepts(s: Segment, name: str) -> bool {
+    match s {
+        .Any => true
+        .Equal(text) => name == text
+        .Prefix(text) => name.starts_with(text)
+        .Suffix(text) => name.ends_with(text)
+        .Regex(m) => regex.is_match(m, name)
+    }
+}
+
+/// A basename rule need not allocate states for every file or directory.
+fn Pattern.matches_name(p: Pattern, name: str) -> bool {
+    p.steps.len() == 1 && p.steps[0].matcher.accepts(name)
+}
+
+/// A matcher with full regex syntax can hold transition tables and a Unicode alphabet. Charge
+/// it more than a literal or a common suffix when accounting for all inherited ignore rules.
+fn Pattern.rule_cost(p: Pattern) -> u64 {
+    let n = p.steps.len()
+    for step in p.steps { if step.matcher is .Regex(_) { n += 127 } }
+    n
+}
+
+fn Pattern.begin(p: Pattern) -> Vec<u64> {
+    if p.steps.is_empty() { return [] }
+    if p.steps[0].recursive { [0, 1] } else { [0] }
+}
+
+priv fn add_state(mut states: Vec<u64>, i: u64) {
+    if states.is_empty() || states[states.len() - 1] < i { states.push(i) }
+}
+
+/// At a ** both staying on it and advancing past it are possible. Adjacent ** have already been
+/// folded into one. Each state appears once, even on a path with many different matches.
+fn Pattern.step(p: Pattern, states: [u64], name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in states {
+        if i >= p.steps.len() { continue }
+        if p.glob && name.starts_with(".") && !p.steps[i].dot { continue }
+        if !p.steps[i].matcher.accepts(name) { continue }
+        let next = if p.steps[i].recursive { i } else { i + 1 }
+        add_state(mut out, next)
+        if next < p.steps.len() && p.steps[next].recursive { add_state(mut out, next + 1) }
+    }
+    out
+}
+
+fn Pattern.accepts(p: Pattern, states: [u64]) -> bool { !states.is_empty() && states[states.len - 1] == p.steps.len() }
+
+fn Pattern.descends(p: Pattern, states: [u64]) -> bool { !states.is_empty() && states[0] < p.steps.len() }
+
+fn Pattern.matches(p: Pattern, path: str) -> bool {
+    let states = p.begin()
+    for name in path.split("/") {
+        if !p.descends(states) { return false }
+        states = p.step(states, name)
+    }
+    p.accepts(states)
+}
+
+priv fn segment(raw: str, syntax: Syntax) -> Segment fails { tool_core.Error } {
+    if raw == "*" { return .Any }
+    if !raw.contains("\\") && !raw.contains("?") && !raw.contains("[") && !raw.contains("(") && !raw.contains("{") {
+        let count = std.text.count(raw, "*")
+        if count == 0 { return .Equal(raw.clone()) }
+        if count == 1 {
+            if raw.starts_with("*") { return .Suffix(raw[1..].clone()) }
+            if raw.ends_with("*") { return .Prefix(raw[..raw.len() - 1].clone()) }
+        }
+    }
+    let body = translate(raw, syntax)?
+    let matcher = regex.Matcher.compile("^(?:$body)$$", regex.CompileOptions {}) catch { regex.Refused { why, .. } => fail tool_core.error(why) }
+    .Regex(move matcher)
+}
+
+priv fn literal(mut out: str, cp: std.text.Char) {
+    if cp < 128 && r#"\.^$|?*+()[]{}"#.contains(std.text.from_scalar(cp)) { out.push("\\") }
+    out.push_char(cp)
+}
+
+/// Translate ASCII syntax, advancing by whole Unicode scalars everywhere else. Only glob has
+/// extglobs. Only grep's fileGlob expands braces.
+priv fn translate(raw: str, syntax: Syntax) -> str fails { tool_core.Error } {
+    let out = ""
+    let groups: Vec<str> = []
+    let at: u64 = 0
+    let has_end = raw.contains("]")
+    while at < raw.len() {
+        let one = std.text.decode_char(raw, at)
+        let c = one.c
+        at += one.len
+        if c == '\\' && at < raw.len() {
+            let escaped = std.text.decode_char(raw, at)
+            literal(mut out, escaped.c)
+            at += escaped.len
+        } else if syntax == .Glob && at < raw.len() && raw.byte(at) == '(' && (c == '*' || c == '?' || c == '+' || c == '@') {
+            out.push("(?:")
+            groups.push(match c { '*' => ")*", '?' => ")?", '+' => ")+", _ => ")" })
+            at += 1
+        } else if syntax == .Override && c == '{' {
+            groups.push("}")
+            out.push("(?:")
+        } else if syntax == .Override && c == ',' && !groups.is_empty() {
+            out.push("|")
+        } else if (c == ')' && syntax == .Glob || c == '}' && syntax == .Override) && !groups.is_empty() {
+            let end = groups.pop() catch { NotFound { .. } => fail tool_core.error("Unbalanced group.") }
+            out.push(if end == "}" { ")" } else { end })
+        } else if c == '|' && !groups.is_empty() {
+            out.push("|")
+        } else if c == '*' {
+            out.push(".*")
+            while at < raw.len() && raw.byte(at) == '*' { at += 1 }
+        } else if c == '?' {
+            out.push(".")
+        } else if c == '[' && has_end {
+            let .Some((body, next)) = bracket(raw, at) else {
+                if syntax == .Override { fail tool_core.error("Unclosed character class.") }
+                out.push(r#"\["#)
+                has_end = false
+                continue
+            }
+            out.push(body)
+            at = next
+        } else if c == '[' && syntax == .Override {
+            fail tool_core.error("Unclosed character class.")
+        } else {
+            literal(mut out, c)
+        }
+    }
+    if syntax == .Override && !groups.is_empty() { fail tool_core.error("Unclosed alternative group.") }
+    while !groups.is_empty() { out.push(groups.pop() catch { NotFound { .. } => break }) }
+    out
+}
+
+/// A first ']' in a bracket expression is literal. Accept POSIX classes and neutralize regex
+/// set operations. Every cut is at a scalar boundary, including after a backslash.
+priv fn bracket(source: str, from: u64) -> Option<(str, u64)> {
+    let at = from
+    let out = "["
+    if at < source.len() && (source.byte(at) == '!' || source.byte(at) == '^') { out.push("^"); at += 1 }
+    let start = at
+    while at < source.len() {
+        let one = std.text.decode_char(source, at)
+        let c = one.c
+        let i = at
+        at += one.len
+        if c == ']' && i > start { out.push("]"); return .Some((out, at)) }
+        if c == '[' && at < source.len() && source.byte(at) == ':' {
+            let j = at + 1
+            while j < source.len() && std.text.is_ascii_alpha(source.byte(j)) { j += 1 }
+            if j + 1 < source.len() && source.byte(j) == ':' && source.byte(j + 1) == ']' {
+                out.push(source[i..j + 2])
+                at = j + 2
+                continue
+            }
+        }
+        if c == '\\' {
+            if at >= source.len() { return .None }
+            let q = std.text.decode_char(source, at)
+            out.push("\\")
+            out.push_char(q.c)
+            at += q.len
+            continue
+        }
+        let range = c == '-' && i > start && at < source.len() && source.byte(at) != ']'
+        if !range && (c == '[' || c == ']' || c == '^' || c == '&' || c == '~' || c == '-') { out.push("\\") }
+        out.push_char(c)
+    }
+    .None
+}

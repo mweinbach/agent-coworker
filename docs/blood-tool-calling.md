@@ -85,17 +85,14 @@ With the providers. All four are done:
 3. `codex_app_server` and `openai_responses` put hidden tools into namespaces: `cowork_mcp__<server>` for each MCP server, and `cowork` for our other tools. `inference.hidden_groups` makes them. With OpenAI the functions keep their full names, so that nothing else has to know about it.
 4. `code_mode`, a pure package. `code_mode_tool` describes `codeMode` for a plan and never goes over the limit in `CodeModeSetup`. Core tools come first with their signatures, then MCP servers with how many tools they have, then the names of the rest. Give Claude Code the 24,000 characters that we ask it for. `ToolIndex` is the one search behind `tools.search` (`for_code`) and `toolSearch` (`of`). Keep it as long as the tools stay the same.
 
-With the tools and the harness (steps 7c and 8):
+With the tools in step 7c:
 
-5. The tools `codeMode`, `codeModeWait`, `toolSearch` and `toolCall`, as `HostTools`. Calls from code go through the same checks and approvals as direct ones. The time limit of a program stops while the user decides or answers. In Rust it runs on, so an answer after 30 seconds is too late. `js_vm` does this already, if the tools say in `CodeModeCatalog.waited_ns` how long they have waited. The rest is for the harness:
-   - A question from a program belongs to the `codeMode` call in the chat.
-   - `codeMode` doesn't answer that the program is still running while the user is asked something.
-   - If the user dismisses a question, the turn stops as it does for a direct one. The program can't catch that.
-   - A page from `html_render` shows in the chat as it does after a direct call.
-   - If a program returns the result of a tool with a picture, the model gets the picture, as in Rust.
-6. Up to 4 calls at once in `codeMode`, as in Rust. Blood's `js_vm` runs one at a time now.
-7. One section in the system prompt for each case of the plan, and never two.
-8. The settings and the capabilities in the app say what a model really gets.
+5. `program_tools` implements `codeMode`, `codeModeWait`, `toolSearch` and `toolCall`. `tools.with_turn` keeps one permission-filtered registry, VM slot and tool index for the turn. Calls from code inherit the parent call ID. They use the same checks, invocation hook, approval and answer conversion as a direct call. Waiting for the user pauses the cell's deadline and time to its next result. A dismissal stops the turn even if the program catches exceptions. HTML events still reach the host and a returned inline image keeps its MIME type and bytes.
+6. `js_vm` suspends and resumes host calls. Up to four independent reads can be in flight. A change waits for previous calls and blocks later reads. A serial scheduler also runs ordinary programs and omits the wait option when the runner cannot suspend.
+7. `tool_catalog.Offer` supplies one set of definitions and one section of instructions per plan. `Turn.attach` applies them to a fresh request. A program's search is local to that program. A top-level search records the names it found. The names still have to pass dispatch policy.
+8. `Offer.status` reports the chosen method for code and search, the user's settings, effective endpoint capabilities, direct and hidden counts, and whether a running cell can yield. The report and prompt come from the same plan as the request. A provider refusal changes them together when the harness builds the next plan.
+
+Step 8 binds the real approval and question events to the chat, forwards previews and usage, identifies calls from provider programs, records endpoint refusals, and drives subsequent model requests and cancellation. The app shows the settings and capability report when it switches to Blood.
 
 ## How we know it works
 

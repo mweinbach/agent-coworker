@@ -1,0 +1,132 @@
+/// The words, cell effects and ordering here come from the tests of the same three Rust tools.
+namespace macro_tools
+
+const TRIAL_SOURCE: str = r#"Sub Fill()
+    Range("A1").Value = "done"
+    Range("A2").Value = 6 * 7
+    Debug.Print "filled " & Range("A2").Value
+End Sub
+
+Sub Ask()
+    Dim who As String
+    who = InputBox("Who is it for?", , "Ada")
+    If MsgBox("Write " & who & "?", vbYesNo) = vbYes Then Range("B1").Value = who
+End Sub
+
+Sub Broken()
+    Range("A1").Value = "half"
+    Err.Raise 5
+End Sub
+
+Sub Look()
+    MsgBox "All is well"
+End Sub
+
+Sub Forever()
+    Do
+    Loop
+End Sub
+"#
+
+layer Person: tool_core.Host {
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { false }
+    fn approve(req: tool_core.Approval) -> bool {
+        assert req.command.contains("book.xlsm") || req.command.contains("old.xls") || req.command.contains("plain.xlsx")
+        assert !req.command.contains("\n")
+        assert (req.detail ?? "").contains("VBA code")
+        true
+    }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { true }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("The model cannot request a password.") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+fn call(ctx: tool_core.Context, name: str, json: str) -> str needs { Services } fails { tool_core.Error } {
+    let args = std.json.Value.parse(json) catch { std.json.Bad { .. } => fail error("Test input is not JSON.") }
+    for def in definitions() {
+        if def.name == name {
+            let validated = tool_core.validate(def.parameters, args)?
+            let answer = run(ctx, name, validated)?
+            let text = answer.text() ?? fail error("No text.")
+            assert text.contains("Untrusted")
+            return text
+        }
+    }
+    fail error("Missing tool $name.")
+}
+
+fn contents(ctx: tool_core.Context, name: str, body: str) -> str needs { Services } {
+    let result = try call(ctx, name, body)
+    match move result { .Ok(text) => text, .Err(why) => "error: ${why.message}" }
+}
+
+fn folder(root: str) -> tool_core.Context needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = config.canonicalize(root)
+    let ctx = tool_core.Context.local(config.join(path, "workspace"), config.join(path, "home"))
+    std.sys.Fs.make_dir_all(ctx.cwd)?
+    ctx
+}
+
+fn run_body(name: str) -> str {
+    loose.object([("file", loose.text("book.xlsm")), ("macro", loose.text(name)), ("in_place", loose.flag(true))]).encode()
+}
+
+fn change_body(code: str) -> str {
+    let set = loose.object([("action",loose.text("set")),("module",loose.text("Module1")),("code",loose.text(code))])
+    loose.object([("file",loose.text("book.xlsm")),("in_place",loose.flag(true)),("changes",loose.list([move set]))]).encode()
+}
+
+test "the permission is for a file, never an argument or just a writable folder" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, office_tools.NoAccess } {
+        let tmp = std.r#test.TempDir.with_prefix("macro-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = folder(tmp.path())?
+        let path = config.join(ctx.cwd, "book.xlsm")
+        let book = book_with(TRIAL_SOURCE)?
+        std.sys.Fs.write(path, book)?
+        let list = call(ctx, READ, r#"{"file":"book.xlsm"}"#)?
+        assert list.contains("Module1.Fill") && list.contains("standard module, 25 lines")
+        let text = call(ctx, READ, r#"{"file":"book.xlsm","module":"Module1","from_line":3}"#)?
+        assert text.contains("3\t    Range(\"A2\").Value = 6 * 7") && !text.contains("done")
+        assert contents(ctx, READ, r#"{"file":"book.xlsm","password":"untrusted"}"#).contains("error")
+        assert contents(ctx, EDIT, change_body("' new")).contains("did not approve")
+        assert contents(ctx, RUN, run_body("Fill")).contains("did not approve")
+        ctx.read_only = true
+        assert contents(ctx, EDIT, change_body("' new")).contains("error")
+        assert contents(ctx, RUN, run_body("Fill")).contains("error")
+        assert std.sys.Fs.read(path)? == book
+    }
+}
+
+test "unanswered questions and errors roll back the whole macro, approval changes only the requested file" {
+    provide { std.sys.Host, tool_files.FileSys, Person, office_tools.NoAccess } {
+        let tmp = std.r#test.TempDir.with_prefix("macro-run")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = folder(tmp.path())?
+        let path = config.join(ctx.cwd, "book.xlsm")
+        let book = book_with(TRIAL_SOURCE)?
+        std.sys.Fs.write(path, book)?
+        assert call(ctx, RUN, run_body("Look"))?.contains("changed nothing")
+        let first = call(ctx, RUN, run_body("Ask"))?
+        assert first.contains("Nothing was saved") && first.contains("Who is it for?") && first.contains("Ada")
+        let second = call(ctx, RUN, r#"{"file":"book.xlsm","macro":"Ask","in_place":true,"answers":["Bo"]}"#)?
+        assert second.contains("Nothing was saved") && second.contains("Write Bo? (one of Yes, No)")
+        assert call(ctx, RUN, run_body("Broken"))?.contains("Module1, line 15")
+        assert contents(ctx, RUN, run_body("Missing")).contains("Module1.Fill")
+        assert std.sys.Fs.read(path)? == book
+        let copy = call(ctx, RUN, r#"{"file":"book.xlsm","macro":"fill","output":"result.xlsm"}"#)?
+        assert copy.contains("Ran Module1.Fill and saved") && copy.contains("Debug.Print:\nfilled 42")
+        assert std.sys.Fs.read(path)? == book
+        let made = std.sys.Fs.read(config.join(ctx.cwd, "result.xlsm"))?
+        let changed = workbooks.read(made, "result.xlsm", workbooks.Clock {}, office_files.Progress.new())?
+        assert changed.sheets[0].value(0, 0) == .Text("done") && changed.sheets[0].value(1, 0) == .Number(42.0)
+        assert contents(ctx, RUN, r#"{"file":"book.xlsm","macro":"Fill","output":"result.xlsm"}"#).contains("error")
+        let ask = call(ctx, RUN, r#"{"file":"book.xlsm","macro":"Ask","in_place":true,"answers":["Bo","yes"]}"#)?
+        assert ask.contains("Ran Module1.Ask") && ask.contains("- Who is it for?\n- Write Bo?")
+        let saved = workbooks.read(std.sys.Fs.read(path)?, path, workbooks.Clock {}, office_files.Progress.new())?
+        assert saved.sheets[0].value(0, 1) == .Text("Bo")
+        assert code(std.sys.Fs.read(path)?, "Module1", 1)?.contains("Sub Fill()")
+    }
+}

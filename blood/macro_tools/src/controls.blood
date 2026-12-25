@@ -1,0 +1,102 @@
+/// One control, one value. The form engine applies the resulting action and runs its events.
+namespace macro_tools
+
+fn captions(form: macro_forms.FormView, part: macro_forms.PartView) -> Vec<str> {
+    let names: Vec<str> = []
+    if part.control.kind is .TabStrip(strip) {
+        for tab in strip.tabs { names.push(tab.caption.clone()) }
+    } else {
+        for p in form.parts { if p.parent == .Some(part.id) { names.push(p.control.caption.clone()) } }
+    }
+    names
+}
+
+fn typed(move text: str) -> macro_forms.Act {
+    .Text { start: std.text.char_count(text), text, length: 0 }
+}
+
+fn row_of(part: macro_forms.PartView, text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..part.rows.len() {
+        let row = part.rows[i]
+        if std.text.join(row, " | ") == text { return .Some(i) }
+        if found.is_none() {
+            for word in row { if word.eq_ignore_ascii_case(text) { found = .Some(i); break } }
+        }
+    }
+    found
+}
+
+/// Keep the first exact row match and the first match in any column. One pass even for a long set
+/// of selections, and a full row has priority over one column.
+fn choose_many(part: macro_forms.PartView, value: std.json.Value) -> macro_forms.Act fails { tool_core.Error } {
+    let by_row = std.BTreeMap.new<str, u64>()
+    let by_cell = std.BTreeMap.new<str, u64>()
+    for i in 0..part.rows.len() {
+        let line = std.text.join(part.rows[i], " | ")
+        if !by_row.contains(line) { by_row.insert(line, i) }
+        for item in part.rows[i] {
+            let key = std.text.ascii_lower_str(item)
+            if !by_cell.contains(key) { by_cell.insert(key, i) }
+        }
+    }
+    let rows: Vec<u64> = []
+    let row: u64 = 0
+    for wanted in loose.items_of(value) {
+        let .Some(text) = wanted.as_str() else { fail error("Each choice must be the text of a row") }
+        let found = by_row.get_cloned(text) ?? by_cell.get_cloned(std.text.ascii_lower_str(text)) ?? fail no_row(part.control.name, text)
+        rows.push(found)
+        row = found
+    }
+    .ChooseMany { rows, row }
+}
+
+fn no_row(name: str, wanted: str) -> tool_core.Error { error("The list $name has no row ${quoted(wanted)}") }
+
+fn act_for(form: macro_forms.FormView, part: macro_forms.PartView, value: std.json.Value) -> Option<macro_forms.Act> fails { tool_core.Error } {
+    let c = part.control
+    let name = c.name
+    let on = c.value == "1"
+    let written: Option<str> = if value.is_number() { .Some(value.encode()) } else { value.as_str() }
+    match c.kind {
+        .TextBox(_) if written.is_some() => {
+            let text = written ?? ""
+            let own = text.replace("\r\n", "\n").replace("\n", "\r\n")
+            if own == c.value { .None } else { .Some(typed(move own)) }
+        }
+        .ListBox(list) if list.multi_select != .Single && value.is_array() => .Some(choose_many(part, value)?)
+        .ListBox(_) | .ComboBox(_) if value.is_null() => if part.row.is_some() { .Some(.Choose(.None)) } else { .None }
+        .ListBox(_) | .ComboBox(_) if written.is_some() => {
+            let text = written ?? ""
+            if row_of(part, text) is .Some(row) {
+                if part.row == .Some(row) { .None } else { .Some(.Choose(.Some(row))) }
+            } else if c.kind is .ComboBox(list) && !list.is_drop_down_list {
+                .Some(typed(text.clone()))
+            } else { fail no_row(name, text) }
+        }
+        .CheckBox(_) | .ToggleButton(_) if value.as_bool().is_some() => {
+            let wanted = value.as_bool() ?? false
+            if on == wanted && !c.value.is_empty() { .None } else { .Some(.Click) }
+        }
+        .OptionButton(_) if value.as_bool().is_some() => {
+            let wanted = value.as_bool() ?? false
+            if !wanted { fail error("$name is turned off by turning on another option button") }
+            if on { .None } else { .Some(.Click) }
+        }
+        .ScrollBar(range) | .SpinButton(range) if value.is_number() => {
+            let low = std.num.min(range.min, range.max).to_i64()
+            let high = std.num.max(range.min, range.max).to_i64()
+            let why = "$name takes whole numbers from $low to $high"
+            let .Some(n) = value.as_i64() else { fail error(why) }
+            if n < low || n > high { fail error(why) }
+            if n == range.value.to_i64() { .None } else { .Some(.Slide { value: n.to_i32(), is_moving: false }) }
+        }
+        .MultiPage(_) | .TabStrip(_) if value.as_str().is_some() => {
+            let wanted = value.as_str() ?? ""
+            let all = captions(form, part)
+            for i in 0..all.len() { if all[i].eq_ignore_ascii_case(wanted) { return .Some(.Tab(i)) } }
+            fail error("$name has only the tabs ${std.text.join(all, ", ")}")
+        }
+        _ => fail error("$name is a ${c.kind.type_name()} and cannot get the value ${short(value.encode())}")
+    }
+}

@@ -775,6 +775,25 @@ pub fn SchemaValidation.issues(v: SchemaValidation) -> Vec<str> {
     }
 }
 
+/// Checks a value the caller has already read, such as the arguments of a tool. An empty list means it fits.
+/// Keep the same rules and the same work budget as for a workflow result.
+pub fn validate_json_value(schema: std.json.Value, parsed: std.json.Value) -> Vec<str> fails { JournalError } {
+    if !schema.is_object() { fail schema_err("schema must be an object") }
+    let seen_refs: Vec<str> = []
+    check_subschema(schema, schema, 0, mut seen_refs)?
+    issues_for(schema, parsed)
+}
+
+priv fn issues_for(schema: std.json.Value, parsed: std.json.Value) -> Vec<str> {
+    let issues: Vec<str> = []
+    let budget = SchemaBudget { limit: BASE_SCHEMA_STEPS + value_count(parsed) * SCHEMA_STEPS_PER_VALUE }
+    validate_subschema(schema, schema, parsed, "", 0, mut budget, mut issues)
+    if budget.exhausted && issues.is_empty() {
+        issues.push("(root): validation exceeded maximum schema evaluation budget")
+    }
+    issues
+}
+
 /// Validates a child's extracted `<workflow_result>` JSON envelope against a caller-supplied
 /// JSON Schema. Fails [[JournalError]] only when the schema itself is malformed.
 pub fn validate_against_json_schema(
@@ -797,15 +816,7 @@ pub fn validate_against_json_schema(
             issues: ["the block was not valid JSON: ${e.format()}"],
         }
     }
-    let issues: Vec<str> = []
-    let budget = SchemaBudget { limit: BASE_SCHEMA_STEPS + value_count(parsed) * SCHEMA_STEPS_PER_VALUE }
-    validate_subschema(schema, schema, parsed, "", 0, mut budget, mut issues)
-    if budget.exhausted {
-        if issues.is_empty() {
-            issues.push("(root): validation exceeded maximum schema evaluation budget")
-        }
-        return SchemaValidation.Invalid { issues }
-    }
+    let issues = issues_for(schema, parsed)
     if issues.is_empty() {
         SchemaValidation.Ok { value: parsed }
     } else {

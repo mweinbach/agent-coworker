@@ -1,0 +1,45 @@
+namespace workflow_tools
+
+priv layer Probe: js_vm.WorkflowVmBridge, js_vm.WorkflowAgentQueue {
+    let calls: std.sync.Mutex<Vec<(u64, str)>> = std.sync.Mutex.new(Vec.new<(u64, str)>())
+    fn on_meta(_meta: js_vm.WorkflowMeta) fails { js_vm.WorkflowBridgeError } {}
+    fn on_phase(_phase: str) fails { js_vm.WorkflowBridgeError } {}
+    fn on_log(_message: str) {}
+    fn run_agent(payload: str) -> js_vm.WorkflowAgentBridgeReply {
+        js_vm.WorkflowAgentBridgeReply { ok: true, value: .Some(loose.text(payload)) }
+    }
+    fn submit(ticket: u64, payload: str) {
+        calls.with { mut q => q.push((ticket, payload.clone())) }
+    }
+    fn next() -> (u64, js_vm.WorkflowAgentBridgeReply) fails { js_vm.WorkflowBridgeError } {
+        let .Some((ticket, raw)) = calls.with { mut q => (try q.pop()).ok() } else { fail js_vm.WorkflowBridgeError { message: "empty" } }
+        let obj = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail js_vm.WorkflowBridgeError { message: "invalid" } }
+        let s = loose.string_at(obj, "prompt") ?? ""
+        (ticket, js_vm.WorkflowAgentBridgeReply { ok: true, value: .Some(loose.text(s)) })
+    }
+}
+
+test "VM suspends real promises, resumes in completion order and seals the realm" {
+    let code = r#"
+        export const meta = { name: "demo", description: "batch", phases: ["plan"] };
+        export default async function ({ agent }) {
+            const order = [];
+            const all = await Promise.all(["a","b"].map(async (x) => {
+                const answer = await agent(x);
+                order.push(answer);
+                return answer;
+            }));
+            return [all, order, typeof require, typeof tools, typeof __ps_module];
+        }
+    "#
+    let js_compile.WorkflowCompileResult.Ok { js, .. } = js_compile.compile_workflow_source(code) else { assert false; return }
+    provide { std.sys.Host, Probe } {
+        let result = js_vm.execute_workflow_batch(js_vm.WorkflowVmRunOptions { js }) catch {
+            e => {
+                assert e.message() == ""
+                return
+            }
+        }
+        assert result.encode() == r#"[["a","b"],["b","a"],"undefined","undefined","undefined"]"#
+    }
+}

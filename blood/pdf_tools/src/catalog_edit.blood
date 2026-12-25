@@ -1,0 +1,303 @@
+namespace pdf_tools
+
+fn check_key(key: str) fails { tool_core.Error } {
+    if key.trim().is_empty() || key.len() > 500 || key.contains("\0") { fail tool_core.error("Use a PDF key of 1 to 500 bytes.") }
+}
+
+fn Book.index_of_page(d: Book, page: u64) -> Option<u64> {
+    for i in 0..d.pages.len() { if page == d.pages[i] { return .Some(i) } }
+    .None
+}
+
+fn Book.page_ref(d: Book, page: u64) -> std.json.Value {
+    if d.index_of_page(page) is .Some(p) { jn(p + 1) } else { .Null }
+}
+
+fn metadata_key(name: str) -> str {
+    match std.text.lower(name) {
+        "title" => "Title", "author" => "Author", "creator" => "Creator", "subject" => "Subject",
+        "keywords" => "Keywords", "producer" => "Producer", "creation_date" => "CreationDate",
+        "mod_date" => "ModDate", _ => name.clone(),
+    }
+}
+
+fn Book.metadata(d: Book) -> std.json.Value fails { tool_core.Error } {
+    let fields = std.json.object()
+    let bytes: u64 = 0
+    for (key, id) in d.objects[d.info].entries.entries_cloned() {
+        if d.objects[id].kind == .String {
+            let text = d.value(id)
+            bytes += text.len()
+            if bytes > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+            fields.push(key, jt(text))
+        }
+    }
+    fields.finish()
+}
+
+fn Book.set_metadata(mut d: Book, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let .Object { keys, values } = field(a, "properties") else { fail tool_core.error("set_metadata needs properties.") }
+    if keys.len() == 0 || keys.len() > 50 { fail tool_core.error("Set 1 to 50 PDF properties.") }
+    if d.info == 0 { let new = d.link(); d.info = new }
+    let info = d.info
+    for j in 0..keys.len() {
+        let name = metadata_key(keys[j])
+        check_key(name)?
+        if values[j].is_null() { d.set(info, name, 0); continue }
+        let .Some(s) = values[j].as_str() else { fail tool_core.error("Property '$name' needs text or null.") }
+        if s.char_count() > 2000 { fail tool_core.error("A PDF property is limited to 2,000 characters.") }
+        d.put_text(info, name, s)
+    }
+    // Deliberately clear the stale mirror of /Info so an erased property can't reappear.
+    d.set(d.root, "Metadata", 0)
+    loose.object([("metadata", d.metadata()?)])
+}
+
+fn Book.report(d: Book, op: str, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let pages: Vec<std.json.Value> = []
+    if op == "transitions" {
+        let indices = d.selection(a, "pages", true)?
+        for i in indices[0..std.num.min(indices.len(), 500)] {
+            let page = d.pages[i]
+            let tr = d.get(page, "Trans")
+            let transition = if tr == 0 { std.json.Value.Null } else {
+                loose.object([("style", jt(d.tag(tr, "S"))), ("duration", real(d.at(tr, "D", 1.0)))])
+            }
+            let time: std.json.Value = if d.get(page, "Dur") > 0 { real(d.at(page, "Dur", 0.0)) } else { .Null }
+            pages.push(loose.object([("page", jn(i+1)), ("duration", time), ("transition", transition)]))
+        }
+        let out = loose.object([("count", jn(indices.len())), ("pages", loose.list(pages))])
+        return if indices.len() > 500 { changed(out, "more", loose.flag(true)) } else { out }
+    }
+    for p in 0..std.num.min(d.pages.len(), 500) {
+        let g = d.geometry(d.pages[p])?
+        pages.push(loose.list([real(g.w), real(g.h)]))
+    }
+    loose.object([("pages", jn(d.pages.len())), ("page_sizes", loose.list(pages)), ("metadata", d.metadata()?), ("encrypted", loose.flag(false)),
+        ("damage", loose.object([("page_tree", jt("checked")), ("references", jt("resolved"))]))])
+}
+
+fn Book.outline_level(d: Book, first: u64, mut seen: std.BTreeMap<u64, bool>, depth: u64) -> Vec<std.json.Value> fails { tool_core.Error } {
+    let nodes: Vec<std.json.Value> = []
+    let node = first
+    while node != 0 {
+        if depth >= 20 || seen.len() >= 2000 || seen.contains(node) { fail tool_core.error("Malformed, circular or oversized PDF outline.") }
+        seen.insert(node, true)
+        let title = d.text(node, "Title")
+        if title.len() > 4096 { fail tool_core.error(TOO_BIG) }
+        let link = d.get(node, "A")
+        let target = if link == 0 { d.get(node, "Dest") } else { d.get(link, "D") }
+        let values = d.objects[target].values
+        let row = loose.object([("title", jt(title)), ("page", if values.is_empty() { .Null } else { d.page_ref(values[0]) })])
+        if d.tag(link, "S") == "URI" { row = changed(row, "uri", jt(d.text(link, "URI"))) }
+        if d.objects[target].kind == .String || d.objects[target].kind == .Name { row = changed(row, "dest", jt(d.value(target))) }
+        if d.dim(node, "F") & 2 != 0 { row = changed(row, "bold", loose.flag(true)) }
+        if d.dim(node, "F") & 1 != 0 { row = changed(row, "italic", loose.flag(true)) }
+        let inner = d.get(node, "First")
+        if inner > 0 {
+            let kids = d.outline_level(inner, mut seen, depth + 1)?
+            row = changed(row, "children", loose.list(kids))
+        }
+        nodes.push(move row)
+        node = d.get(node, "Next")
+    }
+    nodes
+}
+
+fn Book.outline(d: Book) -> std.json.Value fails { tool_core.Error } {
+    let seen = std.BTreeMap.new<u64, bool>()
+    let roots = d.outline_level(d.get(d.get(d.root, "Outlines"), "First"), mut seen, 0)?
+    loose.object([("outline", loose.list(roots))])
+}
+
+fn Book.make_outline(mut d: Book, parent: u64, rows: [std.json.Value], depth: u64, mut total: u64) fails { tool_core.Error } {
+    if rows.len > 2000 || total + rows.len > 2000 || depth > 20 { fail tool_core.error("Limit the outline to 20 levels and 2000 entries.") }
+    let first = total
+    let previous: u64 = 0
+    for item in rows {
+        let id = d.link()
+        let title = required(item, "title")?
+        if title.len() > 4096 { fail tool_core.error(TOO_BIG) }
+        d.put_text(id, "Title", title)
+        d.set(id, "Parent", parent)
+        if previous == 0 { d.set(parent, "First", id) }
+        else { d.set(previous, "Next", id); d.set(id, "Prev", previous) }
+        if args_present(item, "uri") || args_present(item, "dest") {
+            d.set_target(id, item)?
+            d.set(id, "BS", 0); d.set(id, "H", 0)
+        } else if args_present(item, "page") {
+            let n = d.page(item)?
+            let ref = d.local_dest(d.pages[n], item)?
+            d.set(id, "Dest", ref)
+        }
+        let style: u64 = if flag(item, "bold", false) { 2 } else { 0 }
+        if flag(item, "italic", false) { style += 1 }
+        if style > 0 { d.put_int(id, "F", style) }
+        if args_present(item, "color") { d.put_numbers(id, "C", colors(color(item, "color", drawing.BLACK)?)) }
+        total += 1
+        let children = many(item, "children")
+        if !children.is_empty() { d.make_outline(id, children, depth + 1, mut total)? }
+        previous = id
+    }
+    if previous > 0 {
+        d.set(parent, "Last", previous)
+        d.put_int(parent, "Count", total - first)
+    }
+}
+
+fn Book.set_outline(mut d: Book, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    if !(field(a, "items") is .List { .. }) { fail tool_core.error("set_outline needs items, possibly empty.") }
+    let entries = many(a, "items")
+    let n: u64 = 0
+    let list = if entries.is_empty() { 0u64 } else { d.link() }
+    if list != 0 { d.put_name(list, "Type", "Outlines"); d.make_outline(list, entries, 0, mut n)? }
+    d.set(d.root, "Outlines", list)
+    loose.object([("entries", jn(n))])
+}
+
+fn Book.destinations(mut d: Book, op: str, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let replace = flag(a, "replace", false)
+    let names = if replace && op == "set_destinations" { std.BTreeMap.new<str,u64>() } else { d.named_objects("Dests")? }
+    let old = d.get(d.root, "Dests")
+    if !replace || op == "destinations" {
+        for (key, val) in d.objects[old].entries.entries_cloned() { if !names.contains(key) { names.insert(key.clone(),val) } }
+    }
+    if op == "set_destinations" {
+        if !(field(a, "dests") is .List { .. }) { fail tool_core.error("Give dests with name, page and fit.") }
+        let dests = many(a, "dests")
+        if dests.len() > 5000 { fail tool_core.error(TOO_BIG) }
+        for record in dests {
+            let key = required(record, "name")?
+            check_key(key)?
+            let i = d.page(record)?
+            let dest = d.local_dest(d.pages[i], record)?
+            names.insert(move key, dest)
+        }
+        d.set(d.root, "Dests", 0)
+        d.update_names("Dests", names)?
+        return loose.object([("destinations", jn(dests.len())), ("replace", loose.flag(replace))])
+    }
+    let list: Vec<std.json.Value> = []
+    if names.len() > 2000 || names.len() * d.pages.len() > 10000000 { fail tool_core.error(TOO_BIG) }
+    for (key, id) in names.entries_cloned() {
+        let v = if d.objects[id].kind == .Array { d.objects[id].values.view_of() } else { d.items(id, "D") }
+        if v.len < 2 { fail tool_core.error("Bad destination '$key'.") }
+        list.push(loose.object([("name", jt(key)), ("page", d.page_ref(v[0])), ("fit", jt(d.name_of(v[1])))]))
+    }
+    loose.object([("destinations", loose.list(list))])
+}
+
+fn label_number(n: u64, style: str) -> str fails { tool_core.Error } {
+    if n == 0 || n > 1000000000 { fail tool_core.error("Invalid page number at the start of a label range.") }
+    match style {
+        "D" => "$n",
+        "A" | "a" => {
+            if n > 5200 { fail tool_core.error(TOO_BIG) }
+            let c: u32 = (if style == "A" { 65u32 } else { 97u32 }) + ((n-1)%26).to_u32()
+            std.text.from_scalar(c).repeat((n-1)/26+1)
+        },
+        "R" | "r" => {
+            if n > 10000 { fail tool_core.error(TOO_BIG) }
+            let title = ""
+            let remaining = n
+            for (v, code) in [(1000u64,"M"),(900u64,"CM"),(500u64,"D"),(400u64,"CD"),(100u64,"C"),(90u64,"XC"),(50u64,"L"),(40u64,"XL"),(10u64,"X"),(9u64,"IX"),(5u64,"V"),(4u64,"IV"),(1u64,"I")] {
+                while remaining >= v { title.push(code); remaining -= v }
+            }
+            if style == "r" { std.text.lower(title) } else { title }
+        },
+        "none" | "" => "",
+        _ => fail tool_core.error("Page label style must be D, R, r, A, a or none."),
+    }
+}
+
+fn Book.labels(mut d: Book, op: str, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    if op == "set_page_labels" {
+        if !(field(a, "labels") is .List { .. }) { fail tool_core.error("Give labels, or an empty list to remove them.") }
+        let list = many(a, "labels")
+        let sorted = std.BTreeMap.new<u64,u64>()
+        if list.len() > 5000 { fail tool_core.error(TOO_BIG) }
+        for line in list {
+            let n = d.page(line)?
+            if sorted.contains(n) { fail tool_core.error("Duplicate label range.") }
+            let style = option(line, "style", "D")
+            let start = integer(line, "first", integer(line, "start_num", 1))
+            let _ = label_number(start, style)?
+            let prefix = string(line, "prefix")
+            if prefix.len() > 800 { fail tool_core.error(TOO_BIG) }
+            let id = d.dict()
+            if style != "none" { d.put_name(id, "S", style) }
+            d.put_text(id, "P", prefix)
+            d.put_int(id, "St", start)
+            sorted.insert(n, id)
+        }
+        if sorted.is_empty() { d.set(d.root, "PageLabels", 0) } else {
+            let tree = d.link()
+            let entries: Vec<u64> = []
+            for (start, key) in sorted.entries_cloned() { entries.push(d.token("$start")); entries.push(key) }
+            d.put_list(tree, "Nums", move entries)
+            d.set(d.root, "PageLabels", tree)
+        }
+        return loose.object([("ranges", jn(sorted.len()))])
+    }
+    let root = d.get(d.root, "PageLabels")
+    if !d.items(root, "Kids").is_empty() { fail tool_core.error("Nested page label trees are unsupported.") }
+    let numbers = d.items(root, "Nums")
+    if numbers.len % 2 != 0 || numbers.len > 10000 { fail tool_core.error("Invalid PDF page labels.") }
+    let current: u64 = 0
+    let offset: u64 = 0
+    let ranges: Vec<std.json.Value> = []
+    let rendered: Vec<std.json.Value> = []
+    let prefix = ""
+    let style = "D"
+    let first: u64 = 1
+    for i in 0..d.pages.len() {
+        if current < numbers.len && d.number(numbers[current], -1.0) == i.to_f64() {
+            let id = numbers[current + 1]
+            style = d.tag(id, "S")
+            prefix = d.text(id, "P")
+            if prefix.len() > 500 { fail tool_core.error(TOO_BIG) }
+            first = std.num.max(1, d.dim(id, "St"))
+            offset = i
+            ranges.push(loose.object([("page",jn(i+1)), ("style",jt(if style.is_empty() { "none" } else { style })), ("prefix",jt(prefix)), ("first",jn(first))]))
+            current += 2
+        }
+        let title = label_number(first + i - offset, style)?
+        rendered.push(loose.object([("page", jn(i+1)), ("label", jt("$prefix$title"))]))
+    }
+    loose.object([("ranges", loose.list(ranges)), ("pages", loose.list(rendered))])
+}
+
+fn Book.viewer(mut d: Book, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let root = d.root
+    let prefs = d.child(root, "ViewerPreferences")?
+    for (key, pdf_key) in [("page_mode","PageMode"),("page_layout","PageLayout"),("direction","Direction"),("non_full_screen_page_mode","NonFullScreenPageMode")] {
+        if !args_present(a, key) { continue }
+        let val = std.text.lower(required(a,key)?).replace("_","").replace("-","")
+        let target = if key == "page_mode" || key == "page_layout" { root } else { prefs }
+        let known = for name in ["UseNone","UseOutlines","UseThumbs","FullScreen","UseOC","UseAttachments","L2R","R2L","SinglePage","OneColumn","TwoColumnLeft","TwoColumnRight","TwoPageLeft","TwoPageRight"] {
+            if std.text.lower(name) == val { d.put_name(target, pdf_key, name); break true }
+        } else { false }
+        if !known { fail tool_core.error("Unknown setting for '$key'.") }
+    }
+    for (json, key) in [("display_doc_title","DisplayDocTitle"),("hide_toolbar","HideToolbar"),("hide_menubar","HideMenubar"),("hide_window_ui","HideWindowUI"),
+        ("fit_window","FitWindow"),("center_window","CenterWindow")] {
+        if args_present(a, json) { d.put_flag(prefs, key, flag(a, json, false)) }
+    }
+    if flag(a, "clear_open_action", false) { d.set(root, "OpenAction", 0) }
+    else if args_present(a, "open_page") {
+        let opening_page = integer(a, "open_page", 0)
+        let i = page_number("$opening_page", d.pages.len())? - 1
+        let v = loose.object([("fit", field(a,"open_fit")),("top",field(a,"open_top")),("zoom",field(a,"open_zoom"))])
+        let action = d.local_dest(d.pages[i], v)?
+        d.set(root, "OpenAction", action)
+    } else if args_present(a, "open_dest") { d.put_text(root, "OpenAction", required(a, "open_dest")?) }
+    else if args_present(a, "open_uri") {
+        let u = required(a, "open_uri")?
+        if !u.starts_with("https://") && !u.starts_with("http://") { fail tool_core.error("Viewer links must use HTTPS or HTTP.") }
+        let action = d.link()
+        d.put_name(action, "S", "URI")
+        d.put_text(action, "URI", u)
+        d.set(root, "OpenAction", action)
+    }
+    loose.object([("viewer", loose.flag(true))])
+}

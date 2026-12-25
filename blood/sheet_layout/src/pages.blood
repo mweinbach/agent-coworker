@@ -281,7 +281,8 @@ fn plan_sheet(
         if visible is .Some(seen) { if seen.intersect(areas[i]) is .Some(part) { areas[i] = part } }
     }
     if areas.is_empty() {
-        if visible is .Some(seen) {
+        if visible is .Some(found) {
+            let seen = found
             seen.right = last_text_column(book, sheet, metrics, seen, mut fonts, mut formats)
             areas.push(seen)
         }

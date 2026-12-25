@@ -766,6 +766,11 @@ test "code_mode direct listed tools, suggestions, string shorthand, and error cl
             CodeModeOptions.default(),
         )?
         if clipped.value.as_i64() != .Some(4_000) { failures.push("clip len=${clipped.value.encode()}") }
+        let over = cm_err_msg(try execute_code_mode(
+            r#"try { await tools.call("huge_err", {}); } catch { return "caught"; }"#,
+            CodeModeOptions { limits: CodeModeLimits { max_transport_bytes: 256 } },
+        ))
+        if !over.contains("maxTransportBytes") { failures.push("unbilled rejection: ${over}") }
         assert std.text.join(failures, "; ") == ""
     }
 }
@@ -986,5 +991,19 @@ test "dates in tool arguments survive next to promises" {
             .Err(e) => e.message()
         }
         assert got == r#"{"d":"1970-01-01T00:00:00.000Z","p":1,"q":"1970-01-01T00:00:00.000Z"}"#
+    }
+}
+
+test "the resumable transport preflight counts escaped JSON including empty objects" {
+    for raw in [
+        r#"{"a\n":"\u0000","b\t":true,"mcp__odd[thing].\"":[false,null,123,{},[],[[2]],"😼"]}"#,
+        r#"{"input":""}"#, r#""\"\r\n🙂字""#, "false", "123", "[]", "{}",
+    ] {
+        let v = std.json.Value.parse(raw)?
+        let size = v.encode().len()
+        let room = size
+        std.test.assert_msg(fits_reply(v, 0, mut room) && room == 0, "Budget ${room} left for ${raw}")
+        room = size - 1
+        assert !fits_reply(v, 0, mut room)
     }
 }

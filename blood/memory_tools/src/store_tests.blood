@@ -1,0 +1,167 @@
+namespace memory_tools
+
+priv fn note_at(s: AdvancedMemoryStore, dir: str, slug: str) -> AdvancedMemoryEntry needs {
+    std.sys.Fs, tool_core.Host, tool_files.FileSys
+} fails { tool_core.Error } {
+    for e in s.list_entries_in_dir(dir, "workspace")? { if e.slug == slug { return e.clone() } }
+    fail tool_core.error("Expected a memory at '${slug}'.")
+}
+
+priv fn create_sample(s: AdvancedMemoryStore, slug: str, body: str) -> AdvancedMemoryEntry needs {
+    std.sys.Clock, std.sys.Fs, tool_core.Host, tool_files.FileSys
+} fails { tool_core.Error } {
+    s.upsert_entry("workspace", .None, slug, AdvancedMemoryInput { name: "Sample", description: "Brief", memory_type: "project", body: body.clone() })?
+}
+
+test "the generator and desktop use the same Markdown and fresh summaries as the tools" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let s = AdvancedMemoryStore.for_context(ctx)
+        let dir = s.resolve_scope_dir("workspace", .None)?
+        assert s.render_index(dir, "workspace")? == ""
+        assert !s.delete_entry("workspace", .None, "absent")?
+        assert !std.sys.Fs.exists(dir)?
+        let _ = s.upsert_entry("workspace", .None, "Start", AdvancedMemoryInput { name: "A", description: "Guide", memory_type: "", body: "one" })?
+        let note = config.join(dir, "start.md")
+        let index = config.join(dir, "MEMORY.md")
+        if !(std.os.target() is .Windows) {
+            for path in [note.clone(), index.clone()] { assert (std.sys.Fs.lstat(path)?.mode & 0o777) == 0o600 }
+        }
+        assert note_at(s, dir, "start")?.memory_type == "note"
+        let hand_edit = "---\nname: Locally synced\ndescription: Handwritten\ntype: feedback\nmetadata:\n  type: project\n  originSessionId: sync-4\n---\n\nShared from the old app.\n"
+        std.sys.write_text(note, hand_edit)?
+        std.sys.write_text(index, "# Stale\n")?
+        let other = AdvancedMemoryStore.new(ctx.cowork_home, ctx.cwd, config.join(ctx.cowork_home, "chats"))
+        let regenerated = other.render_index(dir, "workspace")?
+        assert regenerated.contains("Locally synced") && regenerated.contains("[feedback]")
+        assert !regenerated.contains("Stale")
+        assert other.read_index_summary()?.starts_with("### Workspace Memories\n# Memory Index\n")
+        assert std.sys.Fs.read_text(index)? == "# Stale\n"
+        let changed = run(ctx, "manageMemory", parsed(r#"{"action":"update","name":"start","body":"  synced  "}"#))?
+        assert changed.value().get("ok")? == loose.flag(true)
+        let after = note_at(other, dir, "start")?
+        assert after.body == "synced" && after.name == "Locally synced"
+        assert after.memory_type == "feedback" && after.origin_session_id == .Some("sync-4")
+        let saved = std.sys.Fs.read_text(note)?
+        assert !saved.contains("metadata:") && saved.contains("originSessionId: \"sync-4\"")
+        assert std.sys.Fs.read_text(index)? == "${other.render_index(dir, "workspace")?}\n"
+        assert !s.delete_entry("workspace", .None, "missing")?
+        assert other.delete_entry("workspace", .None, "start")?
+        assert s.read_index_summary()? == ""
+        assert (std.sys.Fs.read_text(index)?).trim() == "# Memory Index"
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "mixed and double extensions, accents, dots and underscore collisions round-trip by exact slug" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let s = AdvancedMemoryStore.for_context(ctx)
+        let dir = s.resolve_scope_dir("workspace", .None)?
+        std.sys.Fs.make_dir_all(dir)?
+        let leaves = [
+            "Team Notes.MD", "Mixed_Case.md", "café_menu.md", "x_a.md", "x-a.md", "foo.md", "foo.md.md", "notes.v2.md",
+        ]
+        for file in leaves { std.sys.write_text(config.join(dir, file), "old-${file}")? }
+        let names = [e.slug.clone() for e in s.list_entries_in_dir(dir, "workspace")?]
+        assert names.len() == leaves.len()
+        for slug in names {
+            let original = note_at(s, dir, slug)?
+            let target = original.body["old-".len()..original.body.len()].clone()
+            let out = run(ctx, "manageMemory", loose.object([
+                ("action", loose.text("edit")), ("slug", loose.text(slug)),
+                ("name", loose.text("Current")), ("body", loose.text("new-${target}")),
+            ]))?
+            let saved = out.value().get("entry")?
+            assert field(saved, "slug") == slug && field(saved, "body") == "new-${target}"
+            assert std.sys.Fs.read_text(config.join(dir, target))?.contains("new-${target}")
+        }
+        assert s.list_entries_in_dir(dir, "workspace")?.len() == names.len()
+        assert note_at(s, dir, "foo.md")?.body == "new-foo.md.md"
+        assert note_at(s, dir, "x_a")?.body == "new-x_a.md"
+        assert s.delete_entry("workspace", .None, "foo.md")?
+        assert note_at(s, dir, "foo")?.body == "new-foo.md"
+        for slug in names {
+            if slug != "foo.md" { assert s.delete_entry("workspace", .None, slug)? }
+        }
+        assert s.list_entries_in_dir(dir, "workspace")?.is_empty()
+    }
+}
+
+test "shared chats are read-only for projects, directly writable in chats, and never shadow project titles" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-shared")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let s = AdvancedMemoryStore.for_context(ctx)
+        let chat = AdvancedMemoryStore.new(ctx.cowork_home, config.join(s.default_chats_dir, "a"), s.default_chats_dir)
+        assert folder_key_for_workspace(s.default_chats_dir, s.default_chats_dir) == CHATS_FOLDER
+        assert chat.workspace_folder_key() == CHATS_FOLDER
+        assert chat.readable_scope_dirs().len() == 2 && s.readable_scope_dirs().len() == 3
+        let _ = create_sample(chat, "team-guide", "chat")?
+        let _ = s.upsert_entry("workspace", .None, "guidelines", AdvancedMemoryInput { name: "Team Guide", description: "new", memory_type: "project", body: "local" })?
+        let _ = s.upsert_entry("global", .None, "team-guide", AdvancedMemoryInput { name: "Shared", description: "all", memory_type: "note", body: "remote" })?
+        for (args, last) in [
+            (r#"{"name":"team guide"}"#, "local"),
+            (r#"{"name":"team-guide","scope":"global"}"#, "chat"),
+            (r#"{"name":"Shared","scope":"global"}"#, "remote"),
+        ] {
+            assert (run(ctx, "recallMemory", parsed(args))?.text() ?? "").ends_with(last)
+        }
+        let shared = run(ctx, "manageMemory", parsed(r#"{"action":"read","name":"team-guide","source":"chats"}"#))?.value()
+        assert field(shared, "scope") == "chats" && shared.get("writable")? == loose.flag(false)
+        assert s.read_index_summary()?.contains("### Shared (chats) Memories")
+        assert !chat.read_index_summary()?.contains("### Shared (chats) Memories")
+        assert s.list_folders()?.len() == 3
+        assert s.resolve_scope_dir("general", .None)? == chat.resolve_scope_dir("workspace", .None)?
+        // Named folders are for server routes. They don't become visible to a tool.
+        let made = s.upsert_entry("workspace", .Some("old-project"), "hidden", AdvancedMemoryInput { name: "Hidden", description: "", memory_type: "", body: "other folder" })?
+        assert made.scope == "workspace"
+        let absent = run(ctx, "manageMemory", parsed(r#"{"action":"read","name":"Hidden","folder":"old-project"}"#))?.value()
+        assert absent.get("found")? == loose.flag(false)
+        assert s.list_folders()?.len() == 4
+        assert s.delete_entry("workspace", .Some("old-project"), "hidden")?
+    }
+}
+
+test "duplicates, reserved names and malformed folders do not damage the index or a neighboring entry" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-reserved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let s = AdvancedMemoryStore.for_context(ctx)
+        for key in ["..", " ../ ", "A\\B", ".", "a..b", "", "x/y", "x\nz", "a\0w", "a\u{007f}z"] {
+            assert (try s.resolve_scope_dir("workspace", .Some(key.clone()))).is_err()
+        }
+        assert s.resolve_scope_dir("workspace", .Some(" .hidden "))?.ends_with(".hidden")
+        let create = parsed(r#"{"action":"create","name":"Unique","slug":"safe","body":"original"}"#)
+        let _ = run(ctx, "manageMemory", create)?
+        assert (try run(ctx, "manageMemory", create)).is_err()
+        let dir = s.resolve_scope_dir("workspace", .None)?
+        let index = config.join(dir, "MEMORY.md")
+        let before = std.sys.Fs.read_text(index)?
+        for slug in ["MEMORY", "Memory.md", "  ", "⚽", "---"] {
+            assert (try create_sample(s, slug, "no")).is_err()
+            assert (try s.delete_entry("workspace", .None, slug)).is_err()
+        }
+        assert std.sys.Fs.read_text(index)? == before
+        assert note_at(s, dir, "safe")?.body == "original"
+        let mapped = create_sample(s, "../../Other Folder/favorite.md", "inside only")?
+        assert mapped.slug == "other-folder-favorite"
+        assert !std.sys.Fs.exists(config.join(tmp.path(), "Other Folder/favorite.md"))?
+        assert s.delete_entry("workspace", .None, mapped.slug)?
+        assert std.sys.Fs.read_text(index)? == before
+        for request in [
+            r#"{"action":"edit","slug":"safe"}"#,
+            r#"{"action":"edit","name":"New","body":"replacement"}"#,
+            r#"{"action":"create","slug":"unsafe","body":"replacement"}"#,
+            r#"{"action":"update","name":"safe"}"#,
+            r#"{"action":"delete"}"#,
+        ] { assert (try run(ctx, "manageMemory", parsed(request))).is_err() }
+        assert std.sys.Fs.read_text(index)? == before
+    }
+}

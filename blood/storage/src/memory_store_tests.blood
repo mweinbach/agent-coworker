@@ -32,14 +32,17 @@ test "memories are saved, found, replaced and removed" {
         let tmp = std.r#test.TempDir.with_prefix("storage-memory")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let store = stores(tmp.path())?
-        let first = store.save(.Workspace, .Some("Build"), " Run the tests. ", false)?
-        assert first.id == "build" && first.content == "Run the tests." && first.created_at == first.updated_at
-        let again: Option<Memory> = try store.save(.Workspace, .Some("build.md"), "Other", false)
-        assert again is .None
-        std.sys.Clock.sleep(std.time.millis(5))
-        let second = store.save(.Workspace, .Some("BUILD"), "Changed", true)?
-        assert second.created_at == first.created_at && second.updated_at > first.updated_at
-        assert store.get("build", .None)? == .Some(second)
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            let first = store.save(.Workspace, .Some("Build"), " Run the tests. ", false)?
+            assert first.id == "build" && first.content == "Run the tests." && first.created_at == first.updated_at
+            let again: Option<Memory> = try store.save(.Workspace, .Some("build.md"), "Other", false)
+            assert again is .None
+            std.sys.Clock.Test.advance(std.time.millis(5))
+            let second = store.save(.Workspace, .Some("BUILD"), "Changed", true)?
+            assert second.created_at == first.created_at && second.updated_at > first.updated_at
+            assert store.get("build", .None)? == .Some(second)
+        }
 
         let random = store.save(.User, .Some("  "), "Likes tea", true)?
         assert random.id.len() == 36

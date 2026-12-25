@@ -1,0 +1,52 @@
+/// One ordered change. [[sheet_edit]] writes the project and removes invalid signatures.
+/// An edit can save a syntax mistake, so parse the resulting code too, without running anything.
+namespace macro_tools
+
+/// A replacement can scan and rewrite a whole 16 MiB project. Refuse an arbitrarily long batch
+/// of small requests to do so in one call.
+const MAX_CHANGES: u64 = 100
+
+fn requests(args: std.json.Value) -> Vec<vba_projects.CodeChange> fails { tool_core.Error } {
+    let .Some(list) = args.get_view("changes") else { fail error("'changes' is missing.") }
+    if list.len() == 0 { fail error("'changes' is empty.") }
+    if list.len() > MAX_CHANGES { fail error("Pass at most $MAX_CHANGES macro changes in one call.") }
+    let changes = vba_projects.read_changes(list) catch { vba_projects.Error { message } => fail error("'changes' is not right: $message") }
+    for change in changes {
+        if change is .Add { kind, .. } && kind != .Standard && kind != .Class { fail error("Add only a standard module or a class.") }
+    }
+    changes
+}
+
+fn mistakes(bytes: [u8], changes: [vba_projects.CodeChange], seed: u64) -> str fails { tool_core.Error } {
+    let project = project_of(bytes)?
+    let machine = vba.new_machine(vba.NoApplication {}, sheet_macros.sources_of(project), project.constants, vba.ASSISTANT, seed)
+    if machine.broken.is_empty() { return "" }
+    let problems = std.BTreeMap.new<str, (u32, str)>()
+    for own in machine.broken { problems.insert(own.module.clone(), (own.line, own.text.clone())) }
+    let found = vba_projects.find_mistakes(project, changes) { module, _constants => problems.get_cloned(module.name) }
+    let out = ""
+    for why in found {
+        out.push("\nMistake in ${why.module}, line ${why.line}: ${why.text} Correct it, or the macros of this module do not run here.")
+    }
+    out
+}
+
+fn edit(ctx: tool_core.Context, args: std.json.Value) -> str needs { Services } fails { tool_core.Error } {
+    let changes = requests(args)?
+    let source = edit_source(ctx, args, EDIT)?
+    let password = code_password(source.bytes, source.path)?
+    let op = sheet_edit.EditOp { name: sheet_edit.CHANGE_MACROS, action: .ChangeMacros(sheet_edit.MacroChange {
+        changes: changes.clone(), password
+    }) }
+    let signed = sheet_edit.has_signed_macros(source.bytes.clone())
+    // Prepare the entire batch in memory. Failures, including a replacement with no unique
+    // match, must never trigger a request to approve VBA code.
+    let made = prepared(mut source, [op])?
+    let warnings = mistakes(made.bytes, changes, seed()?)?
+    let what = "Change the Excel macro code in ${clean(source.path)}"
+    let title = "Change the macros in ${clean(office_tools.file_name(source.path))}?"
+    if !approve(ctx, source, EDIT, Prompt { title, what, detail: asked_code(changes, signed) })? {
+        return "The user did not approve the change of the macro code. Nothing was changed."
+    }
+    "Saved ${publish(ctx, source, made)?}$warnings"
+}

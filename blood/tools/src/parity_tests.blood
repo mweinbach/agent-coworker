@@ -1,0 +1,63 @@
+/// All of the model-visible names, including the names that are only offered by some roles.
+/// The helper definitions of a specific model are exercised by program_tools and tool_catalog.
+namespace tools
+
+priv fn workspace() -> tool_core.Context {
+    let ctx = tool_core.Context.local("/project", "/user")
+    ctx.policy = .FullAccess { network: true }
+    ctx.can_ask = true
+    ctx.workflows_enabled = true
+    ctx
+}
+
+priv fn features() -> tool_catalog.Features { tool_catalog.Features { agents: true, threads: true, mcp: true } }
+
+priv fn changed(family: Family) -> bool { family is .Office | .Macros | .Pdf }
+
+test "the registry accounts for every entry of Rust's union of tool catalogs" {
+    provide { std.sys.Host } {
+        let own = builtins(workspace(), features())
+        let names = std.BTreeMap.new<str, bool>()
+        for d in own.defs {
+            assert !names.contains(d.name)
+            names.insert(d.name.clone(), true)
+        }
+        let matched: u64 = 0
+        for item in interop.cases_of("cowork-tools", "tools", "catalog")? {
+            let name = interop.str_in(item, "name")
+            assert interop.get(item, "parallel").as_bool() == .Some(tool_catalog.reads_only(name))
+            if name is "toolSearch" | "mcpCall" { continue }
+            let .Some(group) = own.groups.get_cloned(name) else {
+                std.test.fail_msg("Missing tool ${name}.")
+                continue
+            }
+            for d in own.defs {
+                if d.name != name { continue }
+                if !changed(group) {
+                    std.test.assert_eq(name, d.description, interop.str_in(item, "description"))
+                    if interop.difference(name, d.parameters, interop.get(item, "parameters")) is .Some(message) {
+                        std.test.fail_msg(message)
+                    }
+                }
+                matched += 1
+            }
+        }
+        assert matched == own.defs.len()
+        assert matched == 61
+    }
+}
+
+test "the host profile limits the names that a code cell or search can see" {
+    let ctx = workspace()
+    ctx.allowed_tools = .Some(["read", "skill", "recallMemory", "manageMemory", "spawnAgent", "workflow", "threadManagement", "write"])
+    ctx.advanced_memory = true
+    ctx.read_only = true
+    ctx.is_root = false
+    let have = features()
+    let set = builtins(ctx, have)
+    let c = tool_catalog.Catalog.of(ctx, have, .Openai, set.defs, [], [])?
+    assert c.find("read").is_some() && c.find("skill").is_some() && c.find("recallMemory").is_some()
+    for name in ["bash", "manageMemory", "memory", "spawnAgent", "workflow", "threadManagement", "write", "createTask", "taskUpdate", "reviewTask"] {
+        assert c.find(name).is_none()
+    }
+}

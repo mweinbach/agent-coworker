@@ -1,0 +1,310 @@
+namespace pdf_tools
+
+fn operation(name: str, args: std.json.Value) -> str {
+    match name {
+        "pdf_text" => "text",
+        "pdf_render" => "render",
+        "pdf_find" => "find",
+        "pdf_annotations" | "pdf_forms" => option(args, "op", "list"),
+        _ => string(args, "op"),
+    }
+}
+
+/// Scheduling policy. Do not grant write permission here: only the checked file layer can.
+pub fn read_only(name: str, args: std.json.Value) -> bool {
+    let op = operation(name,args)
+    if op.is_empty() || one_of(op, ["convert","extract_attachment"]) { return false }
+    if flag(args,"dry_run",false) { return true }
+    match name {
+        "pdf_text" | "pdf_render" | "pdf_find" => true,
+        "pdf_annotations" => op == "list" || op == "list_links",
+        "pdf_forms" => op == "list",
+        "pdf_content" => op == "text_runs" || op == "images",
+        "pdf_redact" => op == "preview",
+        "pdf_document" => one_of(op, ["info","outline","attachments","media","layers","destinations","page_labels","scripts","transitions"]),
+        _ => false,
+    }
+}
+
+fn modification(name: str, op: str) -> bool {
+    match name {
+        "pdf_text" | "pdf_render" | "pdf_find" | "pdf_export" => false,
+        "pdf_annotations" => op != "list" && op != "list_links",
+        "pdf_forms" => op != "list",
+        "pdf_content" => op != "text_runs" && op != "images",
+        "pdf_redact" => op != "preview",
+        "pdf_document" => !one_of(op, ["info","outline","attachments","extract_attachment","media","layers","destinations","page_labels","scripts","transitions"]),
+        _ => true,
+    }
+}
+
+fn Book.document(mut d: Book, op: str, a: std.json.Value, inputs: Inputs) -> std.json.Value needs { Ocr, tool_core.Host } fails { tool_core.Error } {
+    match op {
+        "info" | "transitions" => d.report(op, a)?,
+        "set_metadata" => d.set_metadata(a)?,
+        "outline" => d.outline()?,
+        "set_outline" => d.set_outline(a)?,
+        "attachments" | "add_attachment" | "remove_attachment" => d.attachment(op, a, inputs)?,
+        "media" => d.media(a)?,
+        "add_media" => d.add_media(a,inputs)?,
+        "ocr" => d.document_ocr(a)?,
+        "layers" | "add_layer" | "edit_layer" | "delete_layer" | "assign_layer" => d.layers(op, a)?,
+        "destinations" | "set_destinations" => d.destinations(op,a)?,
+        "page_labels" | "set_page_labels" => d.labels(op,a)?,
+        "set_viewer" => d.viewer(a)?,
+        "scripts" | "set_script" | "remove_script" | "set_page_script" => d.scripts(op, a, inputs)?,
+        _ => fail tool_core.error("Unknown pdf_document operation '$op'."),
+    }
+}
+
+fn Book.call(mut d: Book, name: str, op: str, a: std.json.Value, inputs: Inputs) -> std.json.Value needs {
+    Ocr, tool_core.Host
+} fails { tool_core.Error } {
+    match name {
+        "pdf_find" => d.find(a)?,
+        "pdf_pages" => d.page_ops(op, a, inputs)?,
+        "pdf_annotations" => d.annotations(op, a)?,
+        "pdf_forms" => d.forms(op, a, inputs)?,
+        "pdf_content" => d.content(op, a, inputs)?,
+        "pdf_redact" => d.redact(op, a)?,
+        "pdf_document" => d.document(op, a, inputs)?,
+        _ => fail tool_core.error("Unknown PDF tool '$name'."),
+    }
+}
+
+fn read_policy(args: std.json.Value) -> bool { flag(args, "dry_run", false) }
+
+fn Inputs.include(mut files: Inputs, ctx: tool_core.Context, raw: str) needs {
+    std.sys.Fs, tool_core.Host, tool_files.FileSys
+} fails { tool_core.Error } {
+    if files.files.contains(raw) { return }
+    if raw == "-" || raw.trim().is_empty() || files.files.len() >= 100 { fail tool_core.error("Give at most 100 local input file paths.") }
+    let data = tool_files.read_bytes(ctx, raw, INPUT_LIMIT - files.total)?
+    files.total += data.len()
+    if files.total > INPUT_LIMIT { fail tool_core.error("Secondary PDF inputs exceed 100 MiB in total.") }
+    files.files.insert(raw.clone(), move data)
+}
+
+fn gather(ctx: tool_core.Context, name: str, op: str, a: std.json.Value) -> Inputs needs {
+    std.sys.Fs, tool_core.Host, tool_files.FileSys
+} fails { tool_core.Error } {
+    let loaded = Inputs {}
+    if (name == "pdf_pages" && op == "insert_file") || (name == "pdf_content" && (op == "add_image" || op == "replace_image"))
+        || (name == "pdf_document" && (op == "add_media" || op == "add_attachment")) {
+        loaded.include(ctx, required(a, "path")?)?
+    }
+    if name == "pdf_pages" && op == "insert_images" {
+        for file in words(a, "paths")? { loaded.include(ctx, file)? }
+    }
+    if op == "set_script" || op == "set_page_script" {
+        if loose.text_at(a, "code_file") is .Some(path) { loaded.include(ctx, path)? }
+    }
+    if name == "pdf_forms" && op == "add" {
+        if loose.text_at(field(a, "field"), "image") is .Some(file) { loaded.include(ctx, file)? }
+    }
+    for key in ["font_file", "image", "rendition_file", "source_file", "sound"] {
+        if loose.text_at(a, key) is .Some(source) { loaded.include(ctx, source)? }
+    }
+    loaded
+}
+
+/// Reads the first password line through a checked handle. The current parser rejects
+/// encrypted trailers, so even an accepted password file cannot result in a decrypted save.
+fn checked_password(ctx: tool_core.Context, v: std.json.Value) needs {
+    std.sys.Fs, tool_core.Host, tool_files.FileSys
+} fails { tool_core.Error } {
+    if args_present(v, "password") { fail tool_core.error("Do not send a password in tool arguments. Use password_file.") }
+    let .Some(path) = loose.text_at(v, "password_file") else { return }
+    if path.trim().is_empty() { return }
+    let bytes = tool_files.read_bytes(ctx, path.trim(), 4096) catch {
+        e => {
+            if e.message.contains("4096") { fail tool_core.error("password_file exceeds the 4096 bytes tool limit.") }
+            fail move e
+        }
+    }
+    let secret = std.bytes.Bytes.from_vec(move bytes)
+    defer secret.zeroize()
+    if !std.bytes.is_valid_utf8(secret.view_of()) { fail tool_core.error("password_file must be valid UTF-8.") }
+}
+
+fn operation_files(ctx: tool_core.Context, name: str, op: str, args: std.json.Value) -> (str, bool, bool) fails { tool_core.Error } {
+    let external = (name == "pdf_export" && op == "convert") || (name == "pdf_document" && op == "extract_attachment")
+    let source = flag(args,"in_place",false)
+    let dry = read_policy(args)
+    let edit = modification(name,op)
+    if !edit && !external { return ("", false, false) }
+    if ctx.read_only && (external || !dry) { fail tool_core.error("$name '$op' writes a file and is not allowed in a read-only role.") }
+    let output = string(args,"output").trim()
+    if args_present(args,"output") && output.is_empty() { fail tool_core.error("The output path must not be empty.") }
+    if external {
+        let to = string(args,"to").trim()
+        if args_present(args,"to") && to.is_empty() { fail tool_core.error("The export destination must not be empty.") }
+        if !to.is_empty() && !output.is_empty() && to != output { fail tool_core.error("Pass 'to' or 'output', or the same path for both.") }
+        let dest = if !to.is_empty() { to } else { output }
+        if dest.is_empty() || dest == "-" || source { fail tool_core.error("Export needs a new file path in 'to' or 'output'.") }
+        return (dest, true, true)
+    }
+    if !dry && source == !output.is_empty() { fail tool_core.error("A change requires either 'output' (a new file) or 'in_place: true'.") }
+    if source && !output.is_empty() { fail tool_core.error("Give one of output and in_place, not both.") }
+    if output == "-" { fail tool_core.error("output must be a file path.") }
+    (output,false,edit)
+}
+
+fn directory_of(file: str) -> str {
+    let name = filename_of(file)
+    if name.len() + 1 >= file.len() { return if file.starts_with("/") { "/" } else { "" } }
+    file[..file.len()-name.len()-1].clone()
+}
+
+fn image_folder(a: std.json.Value, path: str) -> str fails { tool_core.Error } {
+    if option(a,"format","markdown") != "markdown" || !flag(a,"images",false) && !args_present(a,"images_dir") { return "" }
+    if args_present(a, "images_dir") { return required(a,"images_dir")? }
+    let base = filename_of(path)
+    let dot = base.len()
+    for i in 1..base.len() { if base.byte(i) == '.' { dot = i } }
+    let stem = base[..dot]
+    std.path.join(directory_of(path), "${stem}_images")
+}
+
+fn Book.output_file(mut d: Book, ctx: tool_core.Context, source: tool_files.Snapshot, op: str, args: std.json.Value, to: str)
+    -> tool_core.Output needs { tool_core.Host, tool_files.FileSys, std.sys.Fs, std.sys.Clock } fails { tool_core.Error } {
+    let dest = tool_files.write_path(ctx, to)?
+    let dry = flag(args,"dry_run",false)
+    let directory = if op == "convert" { image_folder(args,dest)? } else { "" }
+    let folder = if directory.is_empty() { "" } else { tool_files.write_path(ctx,directory)? }
+    if !folder.is_empty() && (dest == folder || dest.starts_with("$folder/") || folder.starts_with("$dest/")) {
+        fail tool_core.error("Keep images_dir and the export file separate.")
+    }
+    if exists(dest)? && !dry { fail tool_core.error("$dest already exists. Pick a new destination.") }
+    if !folder.is_empty() && exists(folder)? && !dry { fail tool_core.error("'$folder' exists. Pick a new images_dir.") }
+    let href = if directory_of(folder) == directory_of(dest) { filename_of(folder) } else { folder.clone() }
+    let product = if op == "convert" { d.convert(args,href)? } else {
+        let index = integer(args,"index",std.u64.MAX)
+        Product { data: d.extract_attached(index)? }
+    }
+    let body = loose.object([("written",jt(dest)),("bytes",jn(product.data.len()))])
+    if dry { return answer(changed(body,"dry_run",loose.flag(true)))? }
+    tool_core.check_cancelled()?
+    let saved_images: u64 = 0
+    if !folder.is_empty() {
+        tool_core.before("write")?
+        if !ctx.strictness.yolo && !tool_core.Host.approve_file(folder, .Some("Create a new folder for the figures in this PDF export.")) {
+            tool_core.check_cancelled()?
+            fail tool_core.error("Image folder not approved.")
+        }
+        tool_files.verify(ctx,source)?
+        if tool_files.write_path(ctx, directory)? != folder || exists(folder)? { fail tool_core.error("The images folder changed while waiting for approval.") }
+        // Preflight every destination before the first publication and check every final
+        // component again inside create_copy. Names here come from the selected page number.
+        for f in product.figures {
+            let name = std.path.join(folder,f.name)
+            if tool_files.write_path(ctx,name)? != name || exists(name)? { fail tool_core.error("The image path changed.") }
+        }
+        for f in product.figures {
+            tool_core.check_cancelled()?
+            let path = std.path.join(folder,f.name)
+            let _ = tool_files.create_copy(ctx,source,path,f.data,"Extract PDF image")?
+            saved_images += 1
+        }
+    }
+    tool_core.check_cancelled()?
+    let _ = tool_files.create_copy(ctx,source,dest,product.data,"Export PDF")?
+    if !folder.is_empty() { body = changed(body, "images", jn(saved_images)) }
+    answer(body)?
+}
+
+fn signed_doc(d: Book) -> bool {
+    if d.get(d.root, "Perms") != 0 { return true }
+    for item in 1..d.objects.len() {
+        if d.objects[item].kind != .Dict { continue }
+        if d.tag(item,"Type") == "Sig" || (d.tag(item,"FT") == "Sig" && d.get(item,"V") > 0) { return true }
+    }
+    false
+}
+
+fn Book.apply_to(mut d: Book, ctx: tool_core.Context, name: str, op: str, v: std.json.Value, source: tool_files.Snapshot, output: str) -> tool_core.Output needs {
+    std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Ocr
+} fails { tool_core.Error } {
+    let in_place = flag(v, "in_place", false)
+    let dry = flag(v, "dry_run", false)
+    if signed_doc(d) { fail tool_core.error("This PDF is digitally signed. A rewrite would invalidate its signatures.") }
+    let where = if in_place { source.path.clone() } else if output.is_empty() { "" } else { tool_files.write_path(ctx,output)? }
+    if !dry && !in_place {
+        if where == source.path || exists(where)? { fail tool_core.error("$where already exists. Choose a new output or pass in_place: true.") }
+    }
+    if !dry { let _ = tool_files.write_path(ctx,where)? }
+    let inputs = gather(ctx,name,op,v)?
+    let result = d.call(name,op,v,inputs)?
+    tool_core.check_cancelled()?
+    let bytes = d.write()?
+    // Reparse the actual bytes. Use the same strict page-tree check as a subsequent tool
+    // call, including the requested number of pages. No staging until validation succeeds.
+    let reopened = open_pdf(bytes)?
+    if reopened.pages.len() != d.pages.len() { fail tool_core.error("The changed PDF did not verify. No file written.") }
+    if dry { return answer(changed(result, "dry_run", loose.flag(true)))? }
+    if op == "ocr" && many(result,"recognized").is_empty() { fail tool_core.error("No pages received new OCR text.") }
+    let body = changed(result,"written",jt(where))
+    body = changed(body,"bytes",jn(bytes.len()))
+    body = changed(body,"dry_run",loose.flag(false))
+    let response = answer(body)?
+    tool_core.check_cancelled()?
+    if in_place {
+        tool_files.publish(ctx,source,bytes,"Edit PDF")?
+    } else {
+        let _ = tool_files.create_copy(ctx,source,where,bytes,"Edit PDF")?
+    }
+    response
+}
+
+/// Like Rust's file backend, read outputs are tagged as untrusted. All changes, including
+/// exports and attachment extraction, go through one file boundary. Validate the op before
+/// classifying it. A read-only alias cannot select a mutating handler.
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs {
+    std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Ocr
+} fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let file = required(args,"file")?
+    if file == "-" { fail tool_core.error("Standard input/output isn't supported. Pass a file path.") }
+    let op = operation(name,args)
+    if op.is_empty() { fail tool_core.error("$name needs 'op'.") }
+    if args_present(args, "password") { fail tool_core.error("Use password_file. Never send a password directly.") }
+    if !known_operation(name,op) { fail tool_core.error("No '$op' operation for '$name'.") }
+    let (dest, external, edit) = operation_files(ctx,name,op,args)?
+    checked_password(ctx,args)?
+    let in_place = flag(args, "in_place", false) && edit && !external && !flag(args,"dry_run",false)
+    let source = if in_place { tool_files.snapshot(ctx,file,INPUT_LIMIT)? } else { tool_files.read_snapshot(ctx,file,INPUT_LIMIT)? }
+    if source.truncated { fail tool_core.error("PDF exceeds the 100 MiB PDF tool limit.") }
+    let .Some(bytes) = source.bytes else { fail tool_core.error("File not found: $file") }
+    let d = open_pdf(bytes)?
+    tool_core.check_cancelled()?
+    if name == "pdf_text" { return answer(d.extract(file,args)?)? }
+    if name == "pdf_render" { return d.render(file,args,ctx.supports_images)? }
+    if external { return d.output_file(ctx,source,op,args,dest)? }
+    if edit { return d.apply_to(ctx,name,op,args,source,dest)? }
+    let result = d.call(name,op,args,Inputs {})?
+    tool_core.check_cancelled()?
+    answer(result)?
+}
+
+
+/// Restrict operations to the file backend. The live editor's saved-signature and
+/// open-document-only commands do not belong in the model-facing file tools.
+fn known_operation(name: str, op: str) -> bool {
+    match name {
+        "pdf_annotations" => one_of(op, ["list", "list_links", "add", "add_link", "edit_link", "delete_link", "highlight", "move", "restyle", "delete", "sign"]),
+        "pdf_content" => one_of(op, ["text_runs", "edit_text", "replace", "images", "move_image", "delete_image", "replace_image", "add_image", "stamp", "draw", "add_text"]),
+        "pdf_document" => one_of(op, ["info", "set_metadata", "outline", "set_outline", "attachments", "extract_attachment", "media", "add_media", "ocr", "layers", "add_layer", "edit_layer", "delete_layer", "assign_layer", "add_attachment", "remove_attachment", "destinations", "set_destinations", "page_labels", "set_page_labels", "set_viewer", "scripts", "set_script", "remove_script", "set_page_script", "transitions"]),
+        "pdf_export" => one_of(op, ["convert"]),
+        "pdf_find" => one_of(op, ["find"]),
+        "pdf_forms" => one_of(op, ["list", "fill", "add", "edit", "delete", "flatten", "add_widget", "tab_order", "set_script", "set_calculation_order"]),
+        "pdf_pages" => one_of(op, ["rotate", "delete", "move", "duplicate", "insert_blank", "insert_file", "insert_images", "crop", "uncrop", "resize", "number", "transition"]),
+        "pdf_redact" => one_of(op, ["preview", "apply"]),
+        "pdf_render" => one_of(op, ["render"]),
+        "pdf_text" => one_of(op, ["text"]),
+        _ => false,
+    }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } fails { tool_core.Error } {
+    std.sys.Fs.exists(path) catch { _ => fail tool_core.error("Cannot determine whether '$path' exists.") }
+}

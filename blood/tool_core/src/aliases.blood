@@ -1,0 +1,35 @@
+namespace tool_core
+
+/// Accept the names used by other clients before checking required arguments. An explicit
+/// canonical spelling wins, including when the model supplied it as null.
+pub fn aliases(name: str, args: std.json.Value) -> std.json.Value {
+    if name != "read" && name != "edit" && name != "write" && name != "skill" { return args.clone() }
+    let std.json.Value.Object { keys, values } = args else { return args.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let to = if name == "skill" {
+            other_name(k, keys, "skillName", "skill", "name")
+        } else if k == "file_path" || k == "path" {
+            other_name(k, keys, "filePath", "file_path", "path")
+        } else if name == "edit" {
+            match k {
+                "old_string" => if has_name(keys, "oldString") { k.clone() } else { "oldString" }
+                "new_string" => if has_name(keys, "newString") { k.clone() } else { "newString" }
+                "replace_all" => if has_name(keys, "replaceAll") { k.clone() } else { "replaceAll" }
+                _ => k.clone()
+            }
+        } else { k.clone() }
+        out.push(to, values[i])
+    }
+    out.finish()
+}
+
+priv fn has_name(keys: buf<str>, name: str) -> bool {
+    for i in 0..keys.len() { if keys[i] == name { return true } }
+    false
+}
+
+priv fn other_name(key: str, keys: buf<str>, canonical: str, first: str, second: str) -> str {
+    if !has_name(keys, canonical) && (key == first || key == second && !has_name(keys, first)) { canonical.clone() } else { key.clone() }
+}

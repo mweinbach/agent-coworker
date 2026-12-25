@@ -1,0 +1,77 @@
+/// The index belongs to the turn, beside the dispatcher. Its only state is the names it can
+/// discover for the next step. Looking up a tool does not make it callable in another turn.
+namespace program_tools
+
+struct Catalog {
+    path: inference.ToolPath,
+    setup: code_mode.CodeModeSetup,
+    index: code_mode.ToolIndex,
+    /// Also used to check dynamic tools.call names. An empty namespace must deny every call.
+    parameters: std.BTreeMap<str, Option<str>>,
+    errors: Vec<code_mode.ServerError>,
+}
+
+fn Catalog.of(
+    plan: inference.ToolPlan, tools: [inference.ToolDefinition], errors: [code_mode.ServerError], setup: code_mode.CodeModeSetup,
+) -> Catalog {
+    let behind = hidden_names(plan)
+    let available: Vec<inference.ToolDefinition> = []
+    let parameters = std.BTreeMap.new<str, Option<str>>()
+    for t in tools {
+        if parameters.contains(t.name) || js_vm.is_reserved_code_mode_tool(t.name) || t.name.is_empty() { continue }
+        if plan.path is .OurCode {
+            if !t.suits_our_code() { continue }
+        } else if !(plan.path is .OurSearch) || !behind.contains(t.name) { continue }
+        parameters.insert(t.name.clone(), js_vm.code_mode_string_parameter(t.parameters))
+        available.push(t.clone())
+    }
+    let index = if plan.path is .OurCode { code_mode.ToolIndex.for_code(available) } else { code_mode.ToolIndex.of(available) }
+    Catalog { path: plan.path, index, parameters, errors: [e.clone() for e in errors], setup: effective_setup(setup) }
+}
+
+fn Catalog.offers(c: Catalog, name: str) -> bool {
+    match c.path {
+        .OurCode => name == "codeMode" || (name == "codeModeWait" && c.setup.can_wait)
+        .OurSearch => name is "toolSearch" | "toolCall"
+        _ => false
+    }
+}
+
+fn Catalog.search(c: Catalog, args: std.json.Value) -> code_mode.ToolMatches fails { tool_core.Error } {
+    let query = match code_mode.ToolQuery.of(args) {
+        .Ok(q) => q
+        .Err(message) => fail tool_core.error(message)
+    }
+    if c.path is .OurCode { c.index.search_in_code(query, c.errors) } else { c.index.search(query, c.errors) }
+}
+
+fn Catalog.allowed(c: Catalog, name: str, args: std.json.Value) fails { tool_core.Error } {
+    if !c.parameters.contains(name) || js_vm.is_reserved_code_mode_tool(name) {
+        fail tool_core.error("Tool '${name}' does not exist or is not permitted in this turn.")
+    }
+    if !args.is_object() {
+        let kind = if args.is_null() { "null" } else if args.is_array() { "array" } else if args.is_str() { "string" } else if args.is_bool() { "boolean" } else { "number" }
+        fail tool_core.error("Tool '${name}' arguments must be a JSON object, got ${kind}")
+    }
+}
+
+/// Expose only the local search in the language bridge. Everything else goes through Dispatch.
+fn Catalog.search_in_code(c: Catalog, params: std.json.Value) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
+    // JS has a search even on plans that deliberately don't expose a top-level toolSearch.
+    tool_core.before("toolSearch")?
+    let args = tool_core.validate(code_mode.tool_search_tool().parameters, params)?
+    c.search(args)?.answer
+}
+
+fn Catalog.call(c: Catalog, ctx: tool_core.Context, name: str, input: std.json.Value, move child: Child) -> tool_core.Output
+    needs { Dispatch } fails { tool_core.Error } {
+    let args = if input.is_null() { loose.object([]) } else { input.clone() }
+    if (try c.allowed(name, args)) is .Err(e) {
+        release_child(move child)
+        fail e
+    }
+    match Dispatch.dispatch(ctx, name, args, move child) {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+}

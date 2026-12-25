@@ -1,0 +1,57 @@
+/// Reader MCP's file backend folds Rust's DefaultHasher over the source bytes,
+/// history length (zero) and number of sources (one). This makes find's opaque
+/// match ids interchangeable for identical revisions and character offsets.
+namespace pdf_tools
+
+@derive(Copy)
+struct Revision {
+    a: u64 = 0x736f6d6570736575,
+    b: u64 = 0x646f72616e646f6d,
+    c: u64 = 0x6c7967656e657261,
+    d: u64 = 0x7465646279746573,
+}
+
+fn rot(x: u64, amount: u64) -> u64 { (x << amount) | (x >> (64 - amount)) }
+
+@overflow(wrap)
+fn Revision.round(mut r: Revision) {
+    r.a += r.b
+    r.b = rot(r.b,13) ^ r.a
+    r.a = rot(r.a,32)
+    r.c += r.d
+    r.d = rot(r.d,16) ^ r.c
+    r.a += r.d
+    r.d = rot(r.d,21) ^ r.a
+    r.c += r.b
+    r.b = rot(r.b,17) ^ r.c
+    r.c = rot(r.c,32)
+}
+
+fn Revision.absorb(mut r: Revision, word: u64) {
+    r.d ^= word
+    r.round()
+    r.a ^= word
+}
+
+fn revision_of(data: [u8]) -> str {
+    let r = Revision {}
+    r.absorb(data.len)
+    let at: u64 = 0
+    while data.len - at >= 8 {
+        r.absorb(std.bytes.load_u64_le(data, at))
+        at += 8
+    }
+    // History and source count are little-endian usize on both supported hosts.
+    // Zero history completes an unaligned block without changing any of its bits.
+    let tail: u64 = 0
+    for i in at..data.len { tail |= data[i].to_u64() << (8 * (i-at)) }
+    r.absorb(tail)
+    r.absorb(1u64 << (8 * (data.len - at)))
+    r.absorb(((data.len + 24) & 255) << 56)
+    r.c ^= 255
+    for _ in 0..3 { r.round() }
+    let h = r.a ^ r.b ^ r.c ^ r.d
+    let output = std.bytes.Bytes.new()
+    output.push_hex((h ^ (h >> 32)) & 0xffffffff, 8, .Lower)
+    std.text.from_utf8_lossy(output.view_of())
+}

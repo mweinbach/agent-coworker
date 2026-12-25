@@ -1,0 +1,144 @@
+namespace macro_tools
+
+const ORDER: str = r#"Sub Total()
+    OrderForm.Show
+    Range("C1").Value = "after"
+End Sub
+
+Sub Beside()
+    OrderForm.Show vbModeless
+End Sub
+
+Private Sub Workbook_Open()
+    Range("D1").Value = "opened"
+End Sub
+"#
+
+const EVENT_CODE: str = r#"Private Sub UserForm_Initialize()
+    TownBox.List = Array("Oslo", "Rome")
+    KindList.List = Array("Tea", "Cocoa", "Coffee")
+    KindList.MultiSelect = fmMultiSelectMulti
+End Sub
+
+Private Sub OkButton_Click()
+    Dim at As Long, kinds As String
+    If NameBox.Text = "" Then
+        MsgBox "Type a name."
+        Exit Sub
+    End If
+    For at = 0 To KindList.ListCount - 1
+        If KindList.Selected(at) Then kinds = kinds & KindList.List(at) & " "
+    Next at
+    Range("A1").Value = NameBox.Text & ", " & TownBox.Text & ", " & kinds
+    Range("B1").Value = RushCheck.Value & ", " & BigOption.Value & ", " & CountSpin.Value & ", " & Pages.Value
+    Unload Me
+End Sub
+"#
+
+fn named_box(name: str, move kind: vba_projects.ControlKind) -> vba_projects.Control {
+    let control = vba_projects.Control.new(name, move kind)
+    control.width = 60.0
+    control.height = 18.0
+    control
+}
+
+fn order_book() -> Vec<u8> fails { sheet_files.Error, office_files.Error, vba_projects.Error } {
+    let pages = named_box("Pages", .MultiPage(vba_projects.MultiPage {}))
+    for (name, caption) in [("FirstPage", "First"), ("SecondPage", "Second")] {
+        let page = vba_projects.Control.new(name, .Page(vba_projects.Page {}))
+        page.caption = caption.clone()
+        pages.children.push(page)
+    }
+    let hidden = named_box("HiddenBox", .TextBox(vba_projects.TextBox {}))
+    hidden.is_visible = false
+    let check = named_box("RushCheck", .CheckBox(vba_projects.Choice {}))
+    check.value = "0"
+    let option = named_box("BigOption", .OptionButton(vba_projects.Choice {}))
+    option.value = "0"
+    let form = vba_projects.Form {
+        name: "OrderForm", caption: "New order", width: 200.0, height: 200.0
+        controls: [
+            named_box("NameBox", .TextBox(vba_projects.TextBox {}))
+            named_box("TownBox", .ComboBox(vba_projects.List {}))
+            named_box("KindList", .ListBox(vba_projects.List {}))
+            check, option, named_box("CountSpin", .SpinButton(vba_projects.Range.spin_button())), pages, hidden,
+            named_box("OkButton", .CommandButton(vba_projects.CommandButton {}))
+        ]
+    }
+    let modules: Vec<(str, vba_projects.ModuleKind, str)> = [("Module1", .Standard, ORDER), ("OrderForm", .Form, EVENT_CODE)]
+    let project = vba_projects.sample_project_with_forms(modules, [form])?
+    with_project(sheet_files.blank_xlsx(["Data"])?, project)?
+}
+
+fn order(macro_name: str, forms: str) -> str fails { std.json.Bad } {
+    loose.object([
+        ("file", loose.text("book.xlsm")), ("macro", loose.text(macro_name)), ("in_place", loose.flag(true)), ("forms", std.json.Value.parse(forms)?)
+    ]).encode()
+}
+
+test "a form without a usable matching step never saves the edits made so far" {
+    provide { std.sys.Host, tool_files.FileSys, Person, office_tools.NoAccess } {
+        let dir = std.r#test.TempDir.with_prefix("macro-form-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = folder(dir.path())?
+        let path = config.join(ctx.cwd, "book.xlsm")
+        let bytes = order_book()?
+        std.sys.Fs.write(path, bytes)?
+        let list = call(ctx, READ, r#"{"file":"book.xlsm"}"#)?
+        assert list.contains("Form OrderForm \"New order\" has NameBox (TextBox), TownBox (ComboBox)")
+        assert list.contains("SecondPage (Page), HiddenBox (TextBox), OkButton (CommandButton).")
+        let answer = call(ctx, RUN, order("Total", "[]")?)?
+        for part in [
+            "Nothing was saved", "it shows the form OrderForm (\"New order\"), which waits for a person",
+            "- TownBox (ComboBox) = \"\" with the rows \"Oslo\", \"Rome\"", "- RushCheck (CheckBox) = false",
+            "- CountSpin (SpinButton) = 0, from 0 to 100", "- Pages (MultiPage) with the tabs First, Second",
+            "- HiddenBox (TextBox) = \"\", cannot be used now", "tell them to run this macro in the app"
+        ] { assert answer.contains(part) }
+        for (name, value, why) in [
+            ("Oops", "1", "There is no control \"Oops\"")
+            ("HiddenBox", "\"x\"", "HiddenBox cannot be used")
+            ("KindList", "[\"Milk\"]", "has no row \"Milk\"")
+            ("CountSpin", "101", "whole numbers from 0 to 100")
+            ("OkButton", "true", "OkButton is a CommandButton")
+            ("BigOption", "false", "turning on another option button")
+        ] {
+            let prompt = "[{\"form\":\"OrderForm\",\"set\":[{\"control\":\"$name\",\"value\":$value}]}]"
+            let bad = call(ctx, RUN, order("Total", prompt)?)?
+            assert bad.contains("Nothing was saved") && bad.contains(why)
+        }
+        assert call(ctx, RUN, order("Total", r#"[{"form":"AnotherForm","close":true}]"#)?)?.contains("Nothing was saved")
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "the Rust multi-page order form is filled, clicked, answered again and closed" {
+    provide { std.sys.Host, tool_files.FileSys, Person, office_tools.NoAccess } {
+        let dir = std.r#test.TempDir.with_prefix("macro-input")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = folder(dir.path())?
+        let path = config.join(ctx.cwd, "book.xlsm")
+        let bytes = order_book()?
+        std.sys.Fs.write(path, bytes)?
+        let steps = r#"[
+          {"form":"OrderForm","set":[
+            {"control":"TownBox","value":"rome"},
+            {"control":"KindList","value":["Tea","Coffee"]},
+            {"control":"RushCheck","value":true},
+            {"control":"BigOption","value":true},
+            {"control":"CountSpin","value":3},
+            {"control":"Pages","value":"Second"}
+          ],"click":"OkButton"},
+          {"form":"orderform","set":[{"control":"namebox","value":"Ada"}],"click":"OkButton"}
+        ]"#
+        let filled = call(ctx, RUN, order("Total", steps)?)?
+        assert filled.contains("Ran Module1.Total") && filled.contains("- Type a name.")
+        let book = workbooks.read(std.sys.Fs.read(path)?, path, workbooks.Clock {}, office_files.Progress.new())?
+        let sheet = book.sheets[0]
+        assert sheet.value(0, 0) == .Text("Ada, Rome, Tea Coffee ")
+        assert sheet.value(0, 1) == .Text("True, True, 3, 1")
+        assert sheet.value(0, 2) == .Text("after")
+        assert sheet.value(0, 3) != .Text("opened")
+        assert call(ctx, RUN, order("Total", r#"[{"form":"OrderForm","close":true}]"#)?)?.contains("Module1.Total")
+        assert call(ctx, RUN, order("Beside", "[]")?)?.contains("ran and changed nothing")
+    }
+}

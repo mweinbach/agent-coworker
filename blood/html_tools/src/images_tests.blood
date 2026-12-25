@@ -1,0 +1,115 @@
+namespace html_tools
+
+priv fn path_args(path: str) -> std.json.Value { loose.object([("path", loose.text(path))]) }
+
+test "checked page and image reads reject shortcuts and oversized files" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let t = std.r#test.TempDir.with_prefix("cowork-embed")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ctx = fake_turn(t.path())?
+        let home = ctx.home
+        let file = "${ctx.cwd}/index.HTML"
+        let image = "${ctx.cwd}/logo.png"
+        std.sys.Fs.write(image, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec())?
+        let doc = "<!doctype html><html><body><!-- ${image} --><img src='${image}' alt='${image}'></body></html>"
+        std.sys.write_text(file, doc)?
+        let page = prepare_document(ctx, path_args(file))?
+        assert page.contains("src='data:image/png;base64,") && page.contains("alt='${image}'") && page.contains("<!-- ${image} -->")
+        assert page.contains("cowork-theme")
+        let file_link = "${ctx.cwd}/linked.html"
+        std.sys.Fs.symlink(file, file_link)?
+        assert (try prepare_document(ctx, path_args(file_link))).is_err()
+        std.sys.Fs.remove(file_link)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str(file_link))?
+        assert (try prepare_document(ctx, path_args(file))).is_err()
+        std.sys.Fs.remove(file_link)?
+        let linked = "${ctx.cwd}/alias.png"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(image), std.path.OsPath.from_str(linked))?
+        assert (try inline_images(ctx, doc)).is_err()
+        std.sys.Fs.remove(linked)?
+        for path in ["${ctx.cwd}/missing.png", "${ctx.cwd}/folder.png", "${ctx.cwd}/.cowork/auth/login.png", "${home}/.ssh/a.png"] {
+            assert (try inline_images(ctx, "<img src='file://${path}'>")).is_err()
+        }
+        let outside = "${home}/private.png"
+        std.sys.Fs.write(outside, b"GIF87a".to_vec())?
+        std.sys.Fs.symlink(outside, linked)?
+        for path in [outside, linked, "${home}/notthere.png"] {
+            let .Err(err) = try inline_images(ctx, "<img src='file://${path}'>") else { assert false; return }
+            assert err.message == "These local images could not be read: ${path}. Use absolute paths to existing image files, or remove them."
+        }
+        assert (try prepare_document(ctx, path_args("file://${file}"))).is_err()
+        assert (try prepare_document(ctx, path_args("//remote.invalid/share/page.html"))).is_err()
+        let fake = "${ctx.cwd}/partial.htm"
+        std.sys.write_text(fake, "<p>Hello</p>")?
+        assert (try prepare_document(ctx, path_args(fake))).is_err()
+        std.sys.Fs.write(fake, [0xff])?
+        assert (try prepare_document(ctx, path_args(fake))).is_err()
+        let huge = std.sys.Fs.open(fake, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move huge)
+        std.sys.Fs.truncate(huge, protocol.html_render.HTML_RENDER_MAX_PAGE_BYTES + 1)?
+        assert (try prepare_document(ctx, path_args(fake))).is_err()
+        ctx.read_only = true
+        assert (try prepare_document(ctx, path_args(file))).is_err()
+        assert (try inline_images(ctx, doc)).is_err()
+        ctx.read_only = false
+        ctx.policy = .ReadOnly { network: true }
+        assert (try prepare_document(ctx, path_args(file))).is_err()
+        assert (try inline_images(ctx, doc)).is_err()
+    }
+}
+
+test "comments, captions, hosted paths and web URLs never trigger a local probe in read-only mode" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let ctx = tool_core.Context.local("/test", "/no-home")
+        ctx.policy = .ReadOnly { network: false }
+        let fragment = r#"<html><!-- file:///Users/ghost/i.jpg --> <img ALT = "here > /home/ghost/pic.jpg" src="/assets/logo.png" title='/tmp/f.png' aria-label="/Users/img.png"><img src="https://static.invalid/home/x.png"><img src="//host.invalid/new.png"></html>"#
+        assert inline_images(ctx, fragment)? == fragment
+        let with_unicode = "<!-- unclosed /home/x.png ɑ💡 <! /tmp/test.png"
+        assert inline_images(ctx, with_unicode)? == with_unicode
+        for bad in ["file:///Users/no.jpg", "/home/x.png", "file://host.invalid/x.svg", "/private/tmp/x.BMP", "/tmp/y.jpeg"] {
+            assert (try inline_images(ctx, "<img src='${bad}'>")).is_err()
+        }
+    }
+}
+
+test "Rust image signatures and stricter validation of local SVG" {
+    assert image_mime(b"\x89PNG\r\n\x1a\n") == .Some("image/png")
+    assert image_mime(b"\xff\xd8\xff") == .Some("image/jpeg")
+    assert image_mime(b"GIF87a") == .Some("image/gif")
+    assert image_mime(b"GIF89a") == .Some("image/gif")
+    assert image_mime(b"RIFFabcdWEBP") == .Some("image/webp")
+    assert image_mime(b"BM") == .Some("image/bmp")
+    assert image_mime(b"\0\0\x02\0") == .Some("image/x-icon")
+    assert image_mime(b"\0\0\0\x10ftypavif") == .Some("image/avif")
+    let good = "<svg width='20' height='20'><rect id='abc' width='15' height='15' fill='red'/></svg>"
+    assert image_mime(std.bytes.of_str(good)) == .Some("image/svg+xml")
+    for bad in ["<svg><script>1</script></svg>", "<html><svg/></html>", "<svg><image href='/tmp/img.jpg'/></svg>", "<svg><foreignObject/></svg>"] {
+        assert image_mime(std.bytes.of_str(bad)).is_none()
+    }
+}
+
+test "one cache across CSS and HTML, SVG fragment, image and total byte limits" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_core.NoHost, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-embed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fake_turn(tmp.path())?
+        let file = "${ctx.cwd}/icon.svg"
+        std.sys.write_text(file, "<svg width='20' height='20'><rect id='abc' width='15' height='15' fill='red'/></svg>")?
+        let url = "file://${file}#abc"
+        let page = "<style>a { background:url(${url}) }</style><img src='${file}#abc'>"
+        let inlined = inline_images(ctx, page)?
+        assert inlined.split("data:image/svg+xml;base64,").len() == 3 && inlined.contains("#abc)") && inlined.contains("#abc'")
+        let png = "${ctx.cwd}/large.png"
+        let f = std.sys.Fs.open(png, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move f)
+        std.sys.Fs.write_all(f, b"\x89PNG\r\n\x1a\n")?
+        std.sys.Fs.truncate(f, protocol.html_render.HTML_RENDER_MAX_IMAGE_BYTES + 1)?
+        let .Err(big) = try inline_images(ctx, "<img src='file://${png}'>") else { assert false; return }
+        assert big.message.contains("10.0 MiB")
+        std.sys.Fs.truncate(f, 128 * 1024)?
+        let .Err(total) = try inline_images(ctx, std.text.repeat("<img src='${png}'>", 151)) else { assert false; return }
+        assert total.message.contains("25.0 MiB")
+    }
+}

@@ -1,0 +1,39 @@
+namespace file_tools
+
+fn two_pages(body: str) -> str {
+    let doc = "%PDF-1.4\n"
+    let refs: Vec<str> = ["0000000000 65535 f \n"]
+    let ops = "BT /F1 12 Tf 14 34 Td ($body) Tj ET\n"
+    let id: u64 = 1
+    for obj in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Length ${ops.len()} >>\nstream\n${ops}endstream",
+    ] {
+        let n = "${doc.len()}"
+        refs.push("${"0".repeat(10 - n.len())}$n 00000 n \n")
+        doc.push("$id 0 obj\n$obj\nendobj\n")
+        id += 1
+    }
+    let off = doc.len()
+    doc.push("xref\n0 7\n${std.text.join(refs, "")}trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n$off\n%%EOF\n")
+    doc
+}
+
+test "combined pdf_tools service extracts a checked PDF for explicit read and grep" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        provide { FixturePdf } {
+            let tmp = std.r#test.TempDir.with_prefix("file-pdf")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let ctx = workspace(tmp.path())?
+            let doc = two_pages("Opening words")
+            std.sys.write_text(config.join(ctx.cwd, "report.pdf"), doc)?
+            let read = output(ctx, "read", r#"{"filePath":"report.pdf"}"#)?
+            assert read.contains("Opening words") && read.contains("pdf_render") && read.contains("pdf_text")
+            assert output(ctx, "grep", r#"{"path":"report.pdf","pattern":"Opening"}"#)?.contains("2:Opening words")
+        }
+    }
+}

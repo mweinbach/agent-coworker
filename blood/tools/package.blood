@@ -1,0 +1,35 @@
+/// The tools of a Cowork turn.
+Package {
+    name: "tools"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "agent_tools", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "code_mode", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "file_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "html_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "interactive_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "loose", caps: [] }
+        Dep { name: "macro_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "mcp_tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "memory_tools", caps: [.Clock, .Fs, .Process, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "office_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "pdf_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "program_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "protocol", caps: [] }
+        Dep { name: "runtime_core", caps: [] }
+        Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "shell_tools", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "tool_catalog", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "web_tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "workflow_tools", caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler, .Process], allow_ffi: true }
+    ]
+    test_deps: [Dep { name: "interop", caps: [.Clock, .Fs, .Random] }, Dep { name: "config_core" }]
+}

@@ -464,7 +464,8 @@ fn reference_at(b: [u8], text: str, start: u64, end: u64) -> Option<Found> {
     if is_area {
         let last_end = word_end(b, text, end + 1)
         let has_last_dot = byte_at(b, end + 1) == '.'
-        if read_corner(b, if has_last_dot { end + 2 } else { end + 1 }, last_end) is .Some(last) {
+        if read_corner(b, if has_last_dot { end + 2 } else { end + 1 }, last_end) is .Some(found) {
+            let last = found
             if last.row.is_some() == first.row.is_some() && last.col.is_some() == first.col.is_some() && !is_continued(b, last_end) {
                 first.trims = has_dot
                 last.trims = has_last_dot

@@ -1,0 +1,94 @@
+namespace file_tools
+
+test "write_append_mode and write_symlink_target_and_large_file: chunked writes preserve bytes even across the sniff boundary" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-append")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let dst = config.join(ctx.cwd, "nested/chunks.txt")
+        let created = output(ctx, "write", r#"{"filePath":"nested/chunks.txt","mode":"append","content":"first\r\n"}"#)?
+        assert created == "Appended 7 chars to $dst"
+        assert std.sys.Fs.read(dst)? == std.bytes.of_str("first\r\n")
+        let big = "\u{feff}"
+        big.push("line é中\r\n".repeat(100_000))
+        assert big.len() > 1024 * 1024
+        std.sys.write_text(dst, big)?
+        let appended = output(ctx, "write", r#"{"filePath":"nested/chunks.txt","mode":"append","content":"\uFEFFtail🌍\n"}"#)?
+        assert appended == "Appended 8 chars to $dst"
+        assert std.sys.Fs.read_text(dst)? == "$big${"tail🌍\r\n"}"
+        assert output(ctx, "write", r#"{"filePath":"nested/chunks.txt","content":"a\nb\n"}"#)? == "Updated $dst (9 bytes)"
+        assert std.sys.Fs.read_text(dst)? == "\u{feff}a\r\nb\r\n"
+        let undecodable: Vec<u8> = [0u8, 1, 255, 9]
+        std.sys.Fs.write(dst, undecodable)?
+        let _ = output(ctx, "write", r#"{"filePath":"nested/chunks.txt","mode":"append","content":"tail\r\n"}"#)?
+        assert std.sys.Fs.read(dst)? == [0, 1, 255, 9, 't', 'a', 'i', 'l', 13, 10]
+        assert (try output(ctx, "edit", r#"{"filePath":"nested/chunks.txt","oldString":"tail","newString":"changed"}"#)).is_err()
+        assert (try output(ctx, "write", r#"{"filePath":"nested/chunks.txt","mode":"add","content":"bad"}"#)).is_err()
+        let _ = output(ctx, "write", r#"{"filePath":"nested/chunks.txt","content":"safe"}"#)?
+        assert std.sys.Fs.read_text(dst)? == "safe"
+    }
+}
+
+test "edit caps UTF-16 input, the LF projection and the encoded result, before publishing" {
+    let astral = "🐻".repeat(1_000_001)
+    assert (try string_size(astral, "content")).is_err()
+    assert string_size("a".repeat(2_000_000), "oldString")? == 2_000_000
+    let many = "a".repeat(10)
+    let old = "b".repeat(1_000_001)
+    let .Err(projection) = try replacement(many, "a", old, true) else { assert false; return }
+    assert projection.message == "edit blocked: result would be ~10000010 bytes (max 10000000)."
+    let .Err(ambiguous) = try replacement(many, "a", old, false) else { assert false; return }
+    assert ambiguous.message.contains("matched 10 locations")
+    let style = Style { encoding: .Little, crlf: false }
+    let .Err(encoded) = try replacement(style.encode("aaa", false), "a", "b".repeat(2_000_000), true) else { assert false; return }
+    assert encoded.message == "edit blocked: encoded result would be 12000002 bytes (max 10000000)."
+}
+
+test "read_open_checked_and_parity: edit rejects oversized files before reading them or sending a request" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-size")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let path = config.join(ctx.cwd, "large.txt")
+        std.sys.write_text(path, "abc")?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 10_000_001)?
+        let .Err(err) = try output(ctx, "edit", r#"{"filePath":"large.txt","oldString":"abc","newString":"b"}"#) else { assert false; return }
+        assert err.message == "edit blocked: $path is 10000001 bytes (max 10000000)."
+        assert std.sys.Fs.stat_fd(fd)?.len == 10_000_001
+        let png = config.join(ctx.cwd, "large.png")
+        std.sys.Fs.rename(path, png)?
+        std.sys.Fs.truncate(fd, 25 * 1024 * 1024 + 1)?
+        ctx.supports_images = true
+        let .Err(e) = try output(ctx, "read", r#"{"filePath":"large.png"}"#) else { assert false; return }
+        assert e.message == "File too large to send inline (max 25MB)"
+    }
+}
+
+test "checked path handling and plain text refusals take priority over mutation approval" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-protected")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        for protected in ["../home/secret", ".git/config", ".cowork/config", ".cowork/auth/mcp-credentials.json"] {
+            let args = loose.object([("filePath", loose.text(protected)), ("content", loose.text("denied"))])
+            assert (try invoke(ctx, "write", args)).is_err()
+        }
+        let source = config.join(ctx.cwd, "real.txt")
+        std.sys.write_text(source, "old")?
+        if !(std.os.target() is .Windows) {
+            let link = config.join(ctx.cwd, "dangling")
+            std.sys.Fs.symlink("missing", link)?
+            for mode in ["append","overwrite"] {
+                let args = loose.object([("filePath", loose.text("dangling")), ("mode", loose.text(mode)), ("content", loose.text("x"))])
+                assert (try invoke(ctx, "write", args)).is_err()
+                assert std.sys.Fs.lstat(link)?.kind == .Symlink
+            }
+        }
+        ctx.read_only = true
+        assert (try output(ctx, "edit", r#"{"filePath":"real.txt","oldString":"old","newString":"new"}"#)).is_err()
+        assert (try output(ctx, "write", r#"{"filePath":"real.txt","content":"","mode":"append"}"#)).is_err()
+        assert std.sys.Fs.read_text(source)? == "old"
+    }
+}

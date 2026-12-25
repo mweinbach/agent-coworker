@@ -1,0 +1,231 @@
+/// Numbers in a tool call are in points in the rotated crop box, top left first. Those
+/// stored in the file are in user space and have the other orientation.
+namespace pdf_tools
+
+fn jn(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+fn real(n: f64) -> std.json.Value { .Number { value: std.json.Number { text: decimal(n) } } }
+fn jt(s: str) -> std.json.Value { loose.text(s) }
+fn field(v: std.json.Value, key: str) -> std.json.Value { loose.member(v, key) ?? .Null }
+fn string(v: std.json.Value, key: str) -> str { loose.string_at(v, key) ?? "" }
+fn option(v: std.json.Value, key: str, fallback: str) -> str { loose.text_at(v, key) ?? fallback.clone() }
+fn required(v: std.json.Value, key: str) -> str fails { tool_core.Error } { tool_core.required(v, key)? }
+fn flag(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(b) { b.as_bool() ?? fallback } else { fallback }
+}
+fn integer(v: std.json.Value, key: str, fallback: u64) -> u64 { loose.count_at(v, key) ?? fallback }
+fn scalar(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    let .Some(value) = v.get_view(key) else { return fallback }
+    let n = value.as_f64() ?? fallback
+    if drawing.is_finite(n) && std.f64.abs(n) <= 1000000.0 { n } else { fallback }
+}
+fn many(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(value) = v.get_view(key) else { return [] }
+    loose.items_of(value)
+}
+fn changed(answer: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if answer is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } }
+    }
+    out.push(key, value)
+    out.finish()
+}
+
+fn require_list(args: std.json.Value, key: str, limit: u64) -> Vec<std.json.Value> fails { tool_core.Error } {
+    let values = many(args, key)
+    if values.is_empty() || values.len() > limit { fail tool_core.error("Give one to $limit entries in '$key'.") }
+    values
+}
+
+fn words(args: std.json.Value, key: str) -> Vec<str> fails { tool_core.Error } {
+    let list = require_list(args, key, 500)?
+    let out: Vec<str> = []
+    for x in list {
+        let s = x.as_str() ?? ""
+        if s.trim().is_empty() { fail tool_core.error("'$key' needs nonempty strings.") }
+        out.push(s.clone())
+    }
+    out
+}
+
+fn numbers(args: std.json.Value, key: str, count: u64) -> Vec<f64> fails { tool_core.Error } {
+    let a = many(args, key)
+    if count != a.len() { fail tool_core.error("'$key' needs $count numbers.") }
+    let out: Vec<f64> = []
+    for v in a {
+        let .Some(n) = v.as_f64() else { fail tool_core.error("'$key' needs numbers.") }
+        if !drawing.is_finite(n) || std.f64.abs(n) > 1000000.0 { fail tool_core.error("Invalid '$key' coordinate.") }
+        out.push(n)
+    }
+    out
+}
+
+fn check_size(w: f64, h: f64) fails { tool_core.Error } {
+    if !(w >= 1.0 && h >= 1.0 && w <= 100000.0 && h <= 100000.0) { fail tool_core.error("Invalid or oversized PDF page size.") }
+}
+
+fn page_number(word: str, total: u64) -> u64 fails { tool_core.Error } {
+    let s = std.text.lower(word.trim())
+    if s == "last" { return total }
+    let n = std.num.parse_u64(s) catch { _ => fail tool_core.error("'$s' is not a page number.") }
+    if n == 0 || n > total { fail tool_core.error("Page $n is out of range 1-$total.") }
+    n
+}
+
+/// Match reader_core::parse_page_range. Preserve order and accept reversed and open ranges.
+fn selected(spec: str, total: u64) -> Vec<u64> fails { tool_core.Error } {
+    if total == 0 || total > PAGE_LIMIT { fail tool_core.error("Invalid PDF page count.") }
+    let s = spec.trim()
+    if s.is_empty() || std.text.lower(s) == "all" { return [p for p in 0..total] }
+    if s.len() > 65536 { fail tool_core.error(TOO_BIG) }
+    let seen = Vec.filled(total, false)
+    let indices: Vec<u64> = []
+    let work: u64 = 0
+    for segment in s.split(",") {
+        let part = segment.trim()
+        if part.is_empty() { continue }
+        let pieces = part.split("-")
+        if pieces.len() > 2 { fail tool_core.error("Invalid PDF page range '$part'.") }
+        let a = if pieces[0].trim().is_empty() { 1u64 } else { page_number(pieces[0], total)? }
+        let b = if pieces.len() == 1 { a } else if pieces[1].trim().is_empty() { total } else { page_number(pieces[1], total)? }
+        let size = std.num.max(a, b) - std.num.min(a, b) + 1
+        work += size
+        if work > 200000 { fail tool_core.error("Too many repeated pages in this range.") }
+        for step in 0..size {
+            let p = if a <= b { a + step - 1 } else { a - step - 1 }
+            if !seen[p] { indices.push(p); seen[p] = true }
+        }
+    }
+    if indices.is_empty() { fail tool_core.error("The range selects no pages.") }
+    indices
+}
+
+fn Book.selection(d: Book, args: std.json.Value, key: str, all: bool) -> Vec<u64> fails { tool_core.Error } {
+    let .Some(value) = args.get_view(key) else {
+        if all { return selected("all", d.pages.len())? }
+        fail tool_core.error("Give '$key', such as '1-3,5'.")
+    }
+    let .Some(spec) = value.as_str() else { fail tool_core.error("'$key' needs a string such as '1-3,5' or 'all'.") }
+    if spec.is_empty() { fail tool_core.error("A page range must not be empty.") }
+    selected(spec, d.pages.len())?
+}
+
+fn Book.page(d: Book, args: std.json.Value) -> u64 fails { tool_core.Error } {
+    let n = integer(args, "page", 0)
+    if n == 0 {
+        if loose.text_at(args, "pages") is .Some(one) { return page_number(one, d.pages.len())? - 1 }
+        fail tool_core.error("Give a 1-based page number.")
+    }
+    if n > d.pages.len() { fail tool_core.error("Page $n is out of range (document has ${d.pages.len()} pages).") }
+    n - 1
+}
+
+fn page_numbers(indices: [u64]) -> std.json.Value { loose.list([jn(i + 1) for i in indices]) }
+fn Book.count(d: Book) -> std.json.Value { loose.object([("pages", jn(d.pages.len()))]) }
+
+@derive(Copy, Show)
+struct Box { x0: f64, y0: f64, x1: f64, y1: f64 }
+fn Box.w(r: Box) -> f64 { r.x1 - r.x0 }
+fn Box.h(r: Box) -> f64 { r.y1 - r.y0 }
+fn Box.rect(r: Box) -> Vec<f64> { [r.x0, r.y0, r.x1, r.y1] }
+fn Box.json(r: Box) -> std.json.Value { loose.list([real(x) for x in r.rect()]) }
+fn Box.overlaps(r: Box, b: Box) -> bool { r.x0 < b.x1 && r.x1 > b.x0 && r.y0 < b.y1 && r.y1 > b.y0 }
+fn Box.join(r: Box, b: Box) -> Box {
+    Box { x0: std.f64.min(r.x0, b.x0), y0: std.f64.min(r.y0, b.y0), x1: std.f64.max(r.x1, b.x1), y1: std.f64.max(r.y1, b.y1) }
+}
+fn area(v: [f64]) -> Box {
+    Box {
+        x0: std.f64.min(v[0], v[2]), y0: std.f64.min(v[1], v[3]),
+        x1: std.f64.max(v[0], v[2]), y1: std.f64.max(v[1], v[3]),
+    }
+}
+fn rectangle(v: std.json.Value, key: str) -> Box fails { tool_core.Error } {
+    let b = area(numbers(v, key, 4)?)
+    if b.w() <= 0.0 || b.h() <= 0.0 { fail tool_core.error("'$key' must enclose an area.") }
+    b
+}
+
+@derive(Copy)
+struct Matrix { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+fn Matrix.xy(m: Matrix, x: f64, y: f64) -> (f64, f64) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+
+fn Matrix.then(m: Matrix, n: Matrix) -> Matrix fails { tool_core.Error } {
+    let (e, f) = n.xy(m.e, m.f)
+    let t = Matrix {
+        a: n.a * m.a + n.c * m.b, b: n.b * m.a + n.d * m.b,
+        c: n.a * m.c + n.c * m.d, d: n.b * m.c + n.d * m.d, e, f,
+    }
+    for v in [t.a, t.b, t.c, t.d, e, f] {
+        if !drawing.is_finite(v) || std.f64.abs(v) > 1e8 { fail tool_core.error("Out of bounds PDF transform.") }
+    }
+    t
+}
+
+fn Matrix.box(m: Matrix, b: Box) -> Box {
+    let (x0, y0) = m.xy(b.x0, b.y0)
+    let (x1, y1) = m.xy(b.x1, b.y1)
+    let (x2, y2) = m.xy(b.x1, b.y0)
+    let (x3, y3) = m.xy(b.x0, b.y1)
+    area([x0, y0, x1, y1]).join(area([x2, y2, x3, y3]))
+}
+
+fn Matrix.code(m: Matrix) -> str {
+    "${decimal(m.a)} ${decimal(m.b)} ${decimal(m.c)} ${decimal(m.d)} ${decimal(m.e)} ${decimal(m.f)} cm\n"
+}
+
+struct Geometry { w: f64, h: f64, turn: i64, top: Matrix, pdf: Matrix }
+
+fn Book.inherited(d: Book, page: u64, key: str) -> u64 fails { tool_core.Error } {
+    let id = page
+    for _ in 0..64 {
+        if id == 0 { return 0 }
+        let value = d.get(id, key)
+        if value != 0 { return value }
+        id = d.get(id, "Parent")
+    }
+    fail tool_core.error("Invalid or circular PDF page tree.")
+}
+
+fn Book.rect(d: Book, slot: u64) -> Box fails { tool_core.Error } {
+    let a = d.objects[slot].values
+    if a.len() != 4 { fail tool_core.error("Invalid PDF rectangle.") }
+    let values: Vec<f64> = []
+    for it in a {
+        let x = d.number(it, 1e20)
+        if std.f64.abs(x) > 1000000.0 { fail tool_core.error("Invalid PDF coordinate.") }
+        values.push(x)
+    }
+    area(values)
+}
+
+fn Book.geometry(d: Book, page: u64) -> Geometry fails { tool_core.Error } {
+    let crop = d.inherited(page, "CropBox")?
+    let media = d.inherited(page, "MediaBox")?
+    let media_box = d.rect(media)?
+    let r = if crop > 0 { d.rect(crop)? } else { media_box }
+    check_size(r.w(), r.h())?
+    let rotate = d.number(d.inherited(page, "Rotate")?, 0.0).to_i64()
+    let turn = (rotate % 360 + 360) % 360
+    let x: f64 = r.x0
+    let y: f64 = r.y0
+    let w = r.w()
+    let h = r.h()
+    match turn {
+        0 => Geometry { w, h, turn, top: Matrix { d: -1.0, e: -x, f: r.y1 }, pdf: Matrix { d: -1.0, e: x, f: r.y1 } },
+        90 => Geometry { w: h, h: w, turn, top: Matrix { a: 0.0, b: 1.0, c: 1.0, d: 0.0, e: -y, f: -x }, pdf: Matrix { a: 0.0, b: 1.0, c: 1.0, d: 0.0, e: x, f: y } },
+        180 => Geometry { w, h, turn, top: Matrix { a: -1.0, e: r.x1, f: -y }, pdf: Matrix { a: -1.0, e: r.x1, f: y } },
+        270 => Geometry { w: h, h: w, turn, top: Matrix { a: 0.0, b: -1.0, c: -1.0, d: 0.0, e: r.y1, f: r.x1 }, pdf: Matrix { a: 0.0, b: -1.0, c: -1.0, d: 0.0, e: r.x1, f: r.y1 } },
+        _ => fail tool_core.error("Page rotation is not a multiple of 90 degrees."),
+    }
+}
+
+fn one_of(item: str, choices: [str]) -> bool {
+    for choice in choices { if choice == item { return true } }
+    false
+}
+
+fn included(values:[u64], target:u64) -> bool {
+    for v in values { if v == target { return true } }
+    false
+}

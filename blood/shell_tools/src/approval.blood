@@ -1,0 +1,38 @@
+/// The review table shared with the old desktop app. Like Rust, it only adds prompts to the sandbox's dangerous patterns.
+namespace shell_tools
+
+priv const REVIEW: [str; 14] = [
+    r"\bgit\s+reset\s+--hard\b", r"\bgit\s+clean\b", r"\bgit\s+push\b",
+    r"\b(curl|wget|iwr|invoke-webrequest|invoke-restmethod|irm)\b[\s\S]*\|\s*(sudo\s+)?((ba|z|c|k|tc|da)?sh|fish|python\d?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b",
+    r"\b(iex|invoke-expression)\s*\(\s*(iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget)\b",
+    r"\bdd\b[\s\S]*\bof=", r"\bfind\b[\s\S]*\s-delete\b", r"\bshred\b", r"\bmkfs(\.\w+)?\b",
+    r">\s*/dev/(sd|nvme|disk|hd|mapper)", r"\bnpm\s+publish\b", r"\brm\b",
+    r"\b(cat|less|more|tail|head)\s+(/etc/shadow|[^;&|]*\.ssh/)", r"\bch(mod|own)\s+-[^\s]*R|\btruncate\b",
+]
+
+priv const POWERSHELL: [str; 8] = [
+    r"\b(remove-item|rm|ri|del|erase|rd|rmdir)\b", r"\bformat-volume\b", r"\bclear-disk\b", r"\bremove-partition\b",
+    r"\b(stop-computer|restart-computer)\b", r"\bclear-content\b", r"\bset-executionpolicy\b",
+    r"\b(get-content|gc|type|cat)\b[^\n|;&]*[\\/]\.ssh[\\/]",
+]
+
+priv fn matches(patterns: [str], text: str, plain: str) -> bool {
+    for p in patterns {
+        let m = regex.Matcher.compile("(?i)".concat(p), regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return true }
+        if regex.is_match(m, text) || regex.is_match(m, plain) { return true }
+    }
+    false
+}
+
+/// The plain form also catches quoted names, wrappers and options before Git's subcommand.
+pub fn matches_ts_approval_patterns(command: str, os: std.os.Os) -> bool {
+    let text = command.trim()
+    if text == "" { return false }
+    let plain = sandbox_core.plain_command(text, os)
+    matches(REVIEW, text, plain) || (os is .Windows && matches(POWERSHELL, text, plain))
+}
+
+fn review(command: str, os: std.os.Os) -> Option<sandbox_core.Classified> {
+    let found = sandbox_core.classify(command, .None, os)
+    if found.risk is .Dangerous || matches_ts_approval_patterns(command, os) { .Some(found) } else { .None }
+}

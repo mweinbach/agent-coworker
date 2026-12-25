@@ -1,0 +1,26 @@
+namespace interactive_tools
+
+/// Replaces the whole checklist, including when the new one is empty. No event until the
+/// whole list has passed validation and we know there is at most one current item.
+fn write_todos(args: std.json.Value) -> tool_core.Output needs { tool_core.Host } fails { tool_core.Error } {
+    let .Some(todos) = args.get_view("todos") else { fail tool_core.error("todos array is required") }
+    let .List { items } = todos else { fail tool_core.error("todos array is required") }
+    let summary: Vec<str> = ["Todos updated:"]
+    let normalized: Vec<std.json.Value> = []
+    let in_progress: u64 = 0
+    for i in 0..items.len() {
+        let item = items[i]
+        let content = trimmed(loose.string_at(item, "content")) ?? fail tool_core.error("Each todo item requires non-empty content")
+        let status = loose.string_at(item, "status") ?? "pending"
+        if status == "in_progress" { in_progress += 1 } else if status != "completed" && status != "pending" {
+            fail tool_core.error("Invalid todo status '${status}'.")
+        }
+        let active = loose.string_at(item, "activeForm") ?? content.clone()
+        normalized.push(loose.object([("content", loose.text(content)), ("status", loose.text(status)), ("activeForm", loose.text(active))]))
+        summary.push("- [${status}] ${content}")
+    }
+    if in_progress > 1 { fail tool_core.error("At most 1 todo item may have status 'in_progress' at a time (found ${in_progress}).") }
+    tool_core.check_cancelled()?
+    tool_core.Host.emit("todos", loose.object([("todos", loose.list(normalized))]))
+    .Text(std.text.join(summary, "\n"))
+}

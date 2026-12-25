@@ -1,0 +1,175 @@
+/// Workbook creation, conversion and edits. The editor does the whole batch before a byte can be published.
+namespace office_tools
+
+fn parse_sheet_operations(value: std.json.Value) -> Vec<sheet_edit.EditOp> fails { tool_core.Error } {
+    let std.json.Value.List { items } = value else { fail tool_core.error("'operations' must be an array.") }
+    if items.len() > sheet_edit.MAX_OPS { fail tool_core.error("Pass at most ${sheet_edit.MAX_OPS} operations.") }
+    for i in 0..items.len() { no_privileges(items[i])? }
+    let ops = sheet_edit.parse_ops(value) catch { sheet_edit.Error { message } => fail tool_core.error(message) }
+    for op in ops {
+        // Compare the parsed operation too. Never let embedded macro edits skip the code review.
+        if op.name == sheet_edit.CHANGE_MACROS || op.action is .ChangeMacros(_) {
+            fail tool_core.error("Use sheet_edit_macros to change macros.")
+        }
+    }
+    ops
+}
+
+fn sheet_changes(args: std.json.Value) -> Vec<sheet_edit.EditOp> fails { tool_core.Error } {
+    let .Some(ops) = args.get_view("operations") else { return [] }
+    parse_sheet_operations(ops)?
+}
+
+fn bind_files(
+    ctx: tool_core.Context, move ops: Vec<sheet_edit.EditOp>, mut source: BookSource, mut fonts: drawing_text.TextFonts,
+) -> Vec<sheet_edit.EditOp>
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access, drawing_fonts.FontFiles } fails { tool_core.Error } {
+    let paths = sheet_edit.file_paths(ops)
+    if paths.is_empty() { return ops }
+    // Rows and pictures are encoded once per operation. Repeated references can otherwise
+    // multiply a single file-sized input by the size of the batch before any cell is touched.
+    let copies: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for op in ops {
+        let name: Option<str> = match op.action {
+            .RefreshPivot(request) => request.from_file.clone()
+            .Drawing(request) => match request { .AddPicture(pic) => pic.path.clone(), _ => Option<str>.None }
+            _ => .None
+        }
+        if name is .Some(path) {
+            let count = copies.remove(path) ?? 0
+            copies.insert(path.clone(), count + 1)
+        }
+    }
+    let budget = MAX_NAMED_BYTES
+    let files = sheet_edit.Files.new(source.output)
+    let inputs = NamedInputs {}
+    for name in paths {
+        let .Some((path, bytes)) = inputs.referenced(ctx, name, .Book, source.output, source.action, mut source.notes)? else { continue }
+        let count = copies.remove(name) ?? 0
+        if count > 0 && bytes.len() > budget / count { fail tool_core.error("Repeated picture and pivot sources together exceed 200 MiB.") }
+        budget -= bytes.len() * count
+        files.add(name, path, move bytes)
+    }
+    sheet_edit.load_files(move ops, files, mut fonts) catch { sheet_edit.Error { message } => fail tool_core.error(message) }
+}
+
+fn first_rows(
+    sheet: std.json.Value, name: str, mut fill: Vec<std.json.Value>, mut widths: Vec<std.json.Value>,
+) fails { tool_core.Error } {
+    let .Some(data) = sheet.get_view("values") else { return }
+    let .List { items } = data else { fail tool_core.error("Sheet '$name' needs a list of rows for 'values'.") }
+    if items.len() == 0 { return }
+    if items.len() > sheet_model.MAX_ROWS.to_u64() { fail tool_core.error("Sheet '$name' has too many rows.") }
+    let cols: u64 = 0
+    for i in 0..items.len() {
+        let .List { items: row } = items[i] else { fail tool_core.error("Row ${i + 1} of '$name' is not a list.") }
+        cols = std.num.max(cols, row.len())
+    }
+    if cols > sheet_model.MAX_COLS.to_u64() { fail tool_core.error("Sheet '$name' has too many columns.") }
+    fill.push(loose.object([("op", loose.text("set")), ("sheet", loose.text(name)), ("range", loose.text("A1")), ("values", data.to_owned())]))
+    if cols == 0 { return }
+    if flag(sheet, "table") {
+        let area = sheet_model.Area.new(0, 0, (items.len() - 1).to_u32(), (cols - 1).to_u32())
+        fill.push(loose.object([("op", loose.text("add_table")), ("sheet", loose.text(name)), ("range", loose.text("$area"))]))
+        fill.push(loose.object([("op", loose.text("freeze")), ("sheet", loose.text(name)), ("rows", std.json.Value.from_u64(1))]))
+    }
+    let span = sheet_model.Area.new(0, 0, sheet_model.MAX_ROWS - 1, (cols - 1).to_u32())
+    widths.push(loose.object([("op", loose.text("columns")), ("sheet", loose.text(name)), ("columns", loose.text("$span")), ("width", loose.text("auto"))]))
+}
+
+fn new_sheets(args: std.json.Value) -> (Vec<str>, Vec<sheet_edit.EditOp>) fails { tool_core.Error } {
+    let names: Vec<str> = []
+    let fill: Vec<std.json.Value> = []
+    let widths: Vec<std.json.Value> = []
+    if args.get_view("sheets") is .Some(sheets) {
+        let .List { items } = sheets else { fail tool_core.error("'sheets' must be a list.") }
+        if items.len() > 1000 { fail tool_core.error("A new workbook can have at most 1,000 sheets.") }
+        let used = std.BTreeSet.new<str>()
+        for i in 0..items.len() {
+            let name = text_arg(items[i], "name") ?? fail tool_core.error("Every sheet needs a 'name'.")
+            if !used.insert(std.text.lower(name)) { fail tool_core.error("Duplicate sheet name '$name'.") }
+            first_rows(items[i], name, mut fill, mut widths)?
+            names.push(name)
+        }
+    }
+    if names.is_empty() { names.push("Sheet1") }
+    let ops = parse_sheet_operations(.List { items: fill.items })?
+    let own = sheet_changes(args)?
+    let auto = parse_sheet_operations(.List { items: widths.items })?
+    // Formatting affects measurement. Explicit widths and structural changes have to win.
+    if own.any({ op => op.name.contains("column") || op.name.ends_with("_sheet") }) {
+        ops.append_move(move auto)
+        ops.append_move(move own)
+    } else {
+        ops.append_move(move own)
+        ops.append_move(move auto)
+    }
+    (names, ops)
+}
+
+fn changing_protection(ops: [sheet_edit.EditOp]) -> bool {
+    for op in ops {
+        match op.name {
+            "protect_sheet" | "protect_workbook" | "unprotect_sheet" | "unprotect_workbook" | "allow_edits" => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Require a separate user decision about changes to protection itself, even if editing a
+/// protected cell, running a macro or writing the file is already allowed.
+pub fn BookSource.approve_protection(source: BookSource, ops: [sheet_edit.EditOp]) needs { Access } fails { tool_core.Error } {
+    if changing_protection(ops) && !source.approve("This operation changes sheet or workbook protection itself. Allow changing those restrictions?") {
+        fail tool_core.error("Only the user may approve a change to workbook protection. Nothing was changed.")
+    }
+}
+
+fn write_sheet(ctx: tool_core.Context, args: std.json.Value, is_new: bool, mut fonts: drawing_text.TextFonts) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access, drawing_fonts.FontFiles } fails { tool_core.Error } {
+    let (source, sheet, ops) = if is_new {
+        let path = new_path(ctx, tool_core.required(args, "output")?)?
+        let (names, changes) = new_sheets(args)?
+        let blank = sheet_files.blank_xlsx(names) catch { sheet_files.Error { message } => fail tool_core.error(message) }
+        (BookSource { path: "new.xlsx", output: path, bytes: blank, action: "sheet_create" }, Option<str>.None, changes)
+    } else {
+        let list = args.get_view("operations") ?? fail tool_core.error("'operations' is required.")
+        let edits = parse_sheet_operations(list)?
+        let own = edit_book(ctx, args, "sheet_edit")?
+        (own, text_arg(args, "sheet"), edits)
+    }
+    if !is_new { source.approve_protection(ops)? }
+    let ready = bind_files(ctx, move ops, mut source, mut fonts)?
+    if ready.is_empty() && is_new && extension(source.output) == "xlsx" {
+        let path = create(ctx, source.output, source.bytes)?
+        return file_text("Created $path")
+    }
+    let time = clock()
+    let progress = office_files.Progress.new()
+    // An unlocked older file is already a new package. A conversion with no edits should
+    // preserve that package byte for byte, without starting an empty editor transaction.
+    if ready.is_empty() {
+        if source.in_place { fail tool_core.error("Give at least one operation to edit the file itself.") }
+        let made = workbooks.save_as(std.mem.take(mut source.bytes), source.path, source.output, sheet, time, progress, mut fonts) catch {
+            workbooks.Error { message } => fail tool_core.error(message)
+        }
+        let written = if is_new { create(ctx, source.output, made.bytes)? } else { source.save(ctx, made.bytes)? }
+        let label = if is_new { "Created" } else { "Saved" }
+        return file_text(with_notes(with_notes("$label $written", made.notes), source.notes))
+    }
+    let saved = loop {
+        tool_core.check_cancelled()?
+        let result = try workbooks.edit_file(source.bytes.clone(), source.path, source.output, ready, sheet, source.permission, time, progress, mut fonts)
+        match move result {
+            .Ok(made) => break made
+            .Err(why) => {
+                let denied = sheet_edit.Error { message: why.message.clone() }
+                if !denied.is_restricted() || !source.ask_override(why.message) { fail tool_core.error(why.message) }
+            }
+        }
+    }
+    let written = if is_new { create(ctx, source.output, saved.bytes)? } else { source.save(ctx, saved.bytes)? }
+    let answer = report_text(saved.report, saved.notes)
+    let label = if is_new { "Created" } else { "Saved" }
+    file_text(with_notes("$label $written$answer", source.notes))
+}

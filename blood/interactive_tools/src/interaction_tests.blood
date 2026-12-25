@@ -1,0 +1,168 @@
+/// Only the harness side of interactivity is fake. These tests record the actual UI request,
+/// published changes and stop bit, including changes that must not happen on a failed call.
+namespace interactive_tools
+
+struct Client {
+    reply: Result<std.json.Value, str> = .Ok(.Null),
+    asked: Vec<std.json.Value> = [],
+    emitted: Vec<(str, std.json.Value)> = [],
+    drop_turn: bool = false,
+    cancelled: bool = false,
+    stops: u64 = 0,
+}
+
+layer ClientHost(move record: std.sync.Shared<std.sync.Mutex<Client>>): tool_core.Host {
+    defer release_record(move record)
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { record.with_mutex { mut r => r.cancelled } }
+    fn approve(_request: tool_core.Approval) -> bool { false }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
+    fn ask(questions: std.json.Value) -> Result<std.json.Value, str> {
+        record.with_mutex { mut r =>
+            r.asked.push(questions.clone())
+            if r.drop_turn { r.cancelled = true }
+            r.reply.clone()
+        }
+    }
+    fn emit(kind: str, data: std.json.Value) { record.with_mutex { mut r => r.emitted.push((kind.clone(), data.clone())) } }
+    fn stop_after_step() { record.with_mutex { mut r => r.stops += 1 } }
+}
+
+fn release_record(move record: std.sync.Shared<std.sync.Mutex<Client>>) { std.sync.Shared.release_mutex(move record) }
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null } }
+
+fn caller() -> tool_core.Context {
+    let ctx = tool_core.Context.local("/no-workspace", "/no-account")
+    ctx.can_ask = true
+    ctx
+}
+
+priv fn checked(name: str, text: str) -> std.json.Value fails { tool_core.Error } {
+    for d in definitions() { if d.name == name { return tool_core.validate(d.parameters, json(text))? } }
+    fail tool_core.error("No tool named ${name}")
+}
+
+test "the first Rust catalog has these three tools" {
+    provide { std.sys.Host } {
+        let (tools, _) = (interop.cases_of("cowork-tools", "code_mode", "catalogs")?, ())
+        let n: u64 = 0
+        for d in definitions() {
+            for t in loose.items_of(tools[0]) {
+                if loose.string_at(t, "name") != .Some(d.name.clone()) { continue }
+                assert loose.string_at(t, "description") == .Some(d.description.clone())
+                assert loose.same(interop.get(t, "parameters"), d.parameters)
+                n += 1
+            }
+        }
+        assert n == 3
+    }
+}
+
+test "one shorthand question becomes structured options for the host, and a single answer" {
+    let client = std.sync.Shared.new_mutex(Client { reply: .Ok(json(r#"{"answers":{"question":"yes"}} "#)) })
+    defer release_record(move client)
+    provide { ClientHost(client.share()) } {
+        let result = ask(caller(), checked("AskUserQuestion", r#"{"question":"  Go?  ","options":["yes","no"]}"#)?)?.value()
+        assert loose.same(result, json(r#"{"answer":"yes","skipped":false}"#))
+    }
+    client.with_mutex { mut r =>
+        assert r.stops == 0 && r.emitted.is_empty() && r.asked.len() == 1
+        assert loose.same(r.asked[0], json(r#"{"questions":[{"question":"Go?","id":"question","isOther":false,"isSecret":false,"options":[{"label":"yes"},{"label":"no"}]}]}"#))
+    }
+}
+
+test "environment and notes from the Rust interaction test, plus a secret" {
+    let reply = json(r#"{"answers":{"env":"staging","notes":"[skipped]","Passphrase?":"synthetic-private","extra":"synthetic-private"},"log":"synthetic-private"}"#)
+    let client = std.sync.Shared.new_mutex(Client { reply: .Ok(reply) })
+    defer release_record(move client)
+    let args = checked("AskUserQuestion", """
+        {"questions":[
+          {"id":" env ", "question":" Target env? ", "header":"Deploy", "isOther":true, "options":[{"label":"staging"},{"label":"prod","description":"Live"}]},
+          {"id":"notes","question":"Extra notes?"},
+          {"question":"  Passphrase?  ","isSecret":true}
+        ]}
+        """)?
+    provide { ClientHost(client.share()) } {
+        let result = ask(caller(), args)?
+        assert !result.value().encode().contains("synthetic-private")
+        assert loose.same(result.value(), loose.object([
+            ("answers", loose.object([("env",loose.text("staging")),("notes",loose.text(SKIP_TOKEN)),("Passphrase?",loose.text(REDACTED))])),
+            ("skipped", loose.flag(false)),
+        ]))
+    }
+    client.with_mutex { mut r =>
+        assert r.emitted.is_empty() && r.stops == 0 && r.asked.len() == 1
+        let qs = loose.items_of(interop.get(r.asked[0], "questions"))
+        assert qs.len() == 3
+        assert loose.same(qs[0], json(r#"{"id":"env","question":"Target env?","header":"Deploy","isOther":true,"isSecret":false,"options":[{"label":"staging"},{"label":"prod","description":"Live"}]}"#))
+        assert interop.get(qs[2], "isSecret") == loose.flag(true)
+        assert loose.string_at(qs[2], "id") == .Some("Passphrase?")
+    }
+}
+
+test "skips, dismissal, no answer and cancellation all stop the step" {
+    let q = checked("AskUserQuestion", r#"{"questions":[{"id":"key","question":"Pass?","isSecret":true}]}"#)?
+    for response in [
+        Client { reply: .Ok(json(r#"{"answers":{"key":"[skipped]"}}"#)) }, Client { reply: .Ok(json(r#"{"skipped":true}"#)) },
+        Client { reply: .Ok(json(r#"{"dismissed":true, "answers":{"key":"synthetic-value"}}"#)) }, Client {},
+        Client { reply: .Err("UI sent synthetic-value") }, Client { cancelled: true },
+        Client { drop_turn: true, reply: .Ok(json(r#"{"answers":{"key":"synthetic-value"}}"#)) },
+    ] {
+        let client = std.sync.Shared.new_mutex(response.clone())
+        defer release_record(move client)
+        provide { ClientHost(client.share()) } {
+            match (try ask(caller(), q)) {
+                .Ok(output) => {
+                    assert !response.drop_turn && !response.cancelled && response.reply.is_ok()
+                    assert loose.same(output.value(), json(r#"{"answers":{"key":"[skipped]"},"skipped":true}"#))
+                }
+                .Err(e) => {
+                    assert !e.message.contains("synthetic-value")
+                    if response.cancelled || response.drop_turn { assert e.message == tool_core.ABORTED }
+                }
+            }
+        }
+        client.with_mutex { mut r =>
+            assert r.stops == 1 && r.emitted.is_empty()
+            assert r.asked.len() == if response.cancelled { 0 } else { 1 }
+        }
+    }
+}
+
+test "the client sees no ambiguous questions" {
+    let client = std.sync.Shared.new_mutex(Client {})
+    defer release_record(move client)
+    provide { ClientHost(client.share()) } {
+        for text in [
+            "{}", r#"{"question":"   "}"#, r#"{"questions":[]}"#, r#"{"questions":[{"question":" "}]}"#,
+            r#"{"question":"One?","questions":[{"question":"More?"}]}"#, r#"{"options":["A"]}"#,
+            r#"{"questions":[{"id":"x","question":"One?"},{"question":" x "}]}"#,
+            r#"{"questions":[{"question":"a"},{"question":"b"},{"question":"c"},{"question":"d"},{"question":"e"}]}"#,
+        ] { assert (try ask(caller(), json(text))) is .Err(_) }
+        assert (try ask(tool_core.Context.local("/workspace","/user"), json(r#"{"question":"why?"}"#))) is .Err(_)
+    }
+    client.with_mutex { mut r => assert r.asked.is_empty() && r.stops == 0 }
+}
+
+test "a todo list is published once, normalized and only when valid" {
+    let client = std.sync.Shared.new_mutex(Client {})
+    defer release_record(move client)
+    provide { ClientHost(client.share()) } {
+        let raw = r#"{"todos":[{"content":" Write tests ","status":"completed","activeForm":"Writing tests"},{"content":"Ship code","status":"in_progress"}]}"#
+        let result = write_todos(checked("todoWrite", raw)?)?
+        assert result.text() == .Some("Todos updated:\n- [completed] Write tests\n- [in_progress] Ship code")
+        for bad in [
+            "{}", raw.replace("completed", "in_progress"), raw.replace(" Write tests ", "  "), raw.replace("completed", "unknown"),
+        ] { assert (try write_todos(json(bad))) is .Err(_) }
+        assert write_todos(checked("todoWrite", r#"{"todos":[]}"#)?)?.text() == .Some("Todos updated:")
+        client.with_mutex { mut r => r.cancelled = true }
+        assert (try write_todos(json(raw))) is .Err(_)
+    }
+    client.with_mutex { mut r =>
+        assert r.emitted.len() == 2 && r.asked.is_empty()
+        assert r.emitted[0].0 == "todos"
+        assert loose.same(r.emitted[0].1, json(r#"{"todos":[{"content":"Write tests","status":"completed","activeForm":"Writing tests"},{"content":"Ship code","status":"in_progress","activeForm":"Ship code"}]}"#))
+        assert loose.same(r.emitted[1].1, json(r#"{"todos":[]}"#))
+    }
+}

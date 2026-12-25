@@ -1,0 +1,468 @@
+namespace pdf_tools
+
+fn Book.dict_values(d: Book, key: u64) -> Vec<u64> {
+    [id for (_, id) in d.objects[key].entries.entries_cloned()]
+}
+
+fn remove_one(items: [u64], target: u64) -> Vec<u64> { [entry for entry in items if entry != target] }
+
+fn Book.unlink(mut d: Book, slot: u64, key: str, target: u64) {
+    let rest = remove_one(d.items(slot, key), target)
+    if rest.is_empty() { d.set(slot, key, 0) } else { d.put_list(slot, key, move rest) }
+}
+
+fn Book.annots(d: Book, page: u64) -> Vec<u64> fails { tool_core.Error } {
+    let list = d.items(page, "Annots")
+    if list.len > 20000 { fail tool_core.error(TOO_BIG) }
+    list.to_vec()
+}
+
+fn Book.object_page(d: Book, id: u64) -> Option<u64> {
+    let p = d.get(id, "P")
+    if p != 0 { for i in 0..d.pages.len() { if d.pages[i] == p { return .Some(i) } } }
+    let work: u64 = 0
+    for i in 0..d.pages.len() {
+        let a = d.items(d.pages[i], "Annots")
+        work += a.len
+        if work > OBJECT_LIMIT { break }
+        for slot in a { if slot == id { return .Some(i) } }
+    }
+    .None
+}
+
+fn Book.known_annot(d: Book, args: std.json.Value, need_link: bool) -> (u64, u64) fails { tool_core.Error } {
+    let id = d.by_id(required(args, "id")?)?
+    let .Some(p) = d.object_page(id) else { fail tool_core.error("No corresponding annotation on this page.") }
+    if args_present(args, "page") && d.page(args)? != p { fail tool_core.error("That annotation isn't on this page.") }
+    let ids = d.annots(d.pages[p])?
+    let tag = d.tag(id, "Subtype")
+    if !ids.contains(id) || tag == "Widget" || (tag == "Link") != need_link { fail tool_core.error("Wrong annotation id or kind.") }
+    (p, id)
+}
+
+fn Book.add_annotation(mut d: Book, page: u64, g: Geometry, subtype: str, box: Box) -> u64 fails { tool_core.Error } {
+    if d.items(page, "Annots").len > 20000 { fail tool_core.error(TOO_BIG) }
+    let a = d.link()
+    d.put_name(a, "Type", "Annot")
+    d.put_name(a, "Subtype", subtype)
+    d.put_numbers(a, "Rect", g.pdf.box(box).rect())
+    d.put_int(a, "F", 4)
+    d.set(a, "P", page)
+    d.push(page, "Annots", a)?
+    a
+}
+
+fn point_pair(entry: std.json.Value) -> (f64, f64) fails { tool_core.Error } { point_data(entry)? }
+
+fn Book.point_list(mut d: Book, input: [std.json.Value], g: Geometry, mut bounds: Option<Box>) -> u64 fails { tool_core.Error } {
+    if input.len < 2 || input.len > 3000 { fail tool_core.error("A stroke needs 2 to 3,000 points.") }
+    let points: Vec<u64> = []
+    for point in input {
+        let (x, y) = point_pair(point)?
+        let (a, b) = g.pdf.xy(x, y)
+        points.push(d.num(a)); points.push(d.num(b))
+        let visible = box_at(x - 2.0, y - 2.0, 4.0, 4.0)
+        bounds = .Some(if bounds is .Some(r) { r.join(visible) } else { visible })
+    }
+    d.array(move points)
+}
+
+fn colors(c: drawing.Color) -> Vec<f64> { [c.r.to_f64()/255.0, c.g.to_f64()/255.0, c.b.to_f64()/255.0] }
+
+fn pdf_hex(c: drawing.Color) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_byte('#')
+    for x in [c.r,c.g,c.b] { s.push_hex(x.to_u64(), 2, .Lower) }
+    s.to_str() ?? ""
+}
+
+fn Book.mark_style(mut d: Book, id: u64, v: std.json.Value) fails { tool_core.Error } {
+    let ink = color(v, "color", if d.tag(id, "Subtype") == "Highlight" { drawing.Color.rgb(255, 220, 51) } else { drawing.Color.rgb(216, 38, 25) })?
+    if d.get(id, "C") == 0 || args_present(v, "color") { d.put_numbers(id, "C", colors(ink)) }
+    if args_present(v, "fill_color") || args_present(v, "fill") {
+        let fill = color(v, if args_present(v, "fill_color") { "fill_color" } else { "fill" }, drawing.WHITE)?
+        d.put_numbers(id, "IC", colors(fill))
+    }
+    if args_present(v, "opacity") { d.put_num(id, "CA", std.f64.clamp(scalar(v, "opacity", 1.0), 0.0, 1.0)) }
+    for (arg, key) in [("text", "Contents"), ("author", "T"), ("subject", "Subj"), ("date", "M")] {
+        if args_present(v, arg) { d.put_text(id, key, string(v, arg)) }
+    }
+    if args_present(v, "open") { d.put_flag(id, "Open", flag(v, "open", false)) }
+    if args_present(v, "flags") {
+        let bits = integer(v, "flags", 0)
+        if !field(v, "flags").as_u64().is_some() {
+            let list = if field(v, "flags").as_str() is .Some(one) { one.split(",") } else { words(v, "flags")? }
+            for key in list {
+                bits |= match std.text.lower(key.trim()) {
+                    "print" => 4, "hidden" => 2, "invisible" => 1, "no_zoom" => 8, "no_rotate" => 16,
+                    "no_view" => 32, "read_only" => 64, "locked" => 128, "locked_contents" => 512,
+                    _ => fail tool_core.error("Unknown annotation flag '$key'."),
+                }
+            }
+        }
+        if bits > 1023 { fail tool_core.error("Bad annotation flags.") }
+        d.put_int(id, "F", bits)
+    }
+    if args_present(v, "reply_to") {
+        let reply = d.by_id(required(v, "reply_to")?)?
+        if d.get(reply, "P") == 0 || d.get(reply, "P") != d.get(id, "P") || id == reply { fail tool_core.error("Reply on the original page.") }
+        d.set(id, "IRT", reply)
+    }
+    if args_present(v, "width") || args_present(v, "dash") {
+        let border = d.child(id, "BS")?
+        d.put_num(border, "W", std.f64.clamp(scalar(v, "width", 1.0), 0.0, 100.0))
+        let dash = many(v, "dash")
+        if !dash.is_empty() {
+            let values = numbers(v, "dash", dash.len())?
+            if values.len() > 32 { fail tool_core.error("Give at most 32 dash lengths.") }
+            d.put_name(border, "S", "D")
+            d.put_numbers(border, "D", values)
+        }
+    }
+}
+
+fn Book.appearance(mut d: Book, w: f64, h: f64, commands: str) -> u64 {
+    let form = d.stream(std.bytes.of_str(commands))
+    d.put_name(form, "Type", "XObject")
+    d.put_name(form, "Subtype", "Form")
+    d.put_numbers(form, "BBox", [0.0, 0.0, w, h])
+    form
+}
+
+fn Book.caption(mut d: Book, w: f64, h: f64, s: str, size: f64, c: drawing.Color) -> u64 fails { tool_core.Error } {
+    let shown = win_text(s)?
+    let out = d.appearance(w, h, "q ${pdf_color(c)} rg BT /F1 ${decimal(size)} Tf 2 ${decimal((h - size) / 2.0)} Td $shown Tj ET Q\n")
+    let resources = d.child(out, "Resources")?
+    let fonts = d.child(resources, "Font")?
+    let f = d.link()
+    d.put_name(f, "Type", "Font")
+    d.put_name(f, "Subtype", "Type1")
+    d.put_name(f, "BaseFont", "Helvetica")
+    d.put_name(f, "Encoding", "WinAnsiEncoding")
+    d.set(fonts, "F1", f)
+    out
+}
+
+fn Book.normal(mut d: Book, id: u64, form: u64) {
+    let ap = d.dict()
+    d.set(ap, "N", form)
+    d.set(id, "AP", ap)
+}
+
+fn Book.mark(mut d: Book, a: std.json.Value) -> (u64, u64) fails { tool_core.Error } {
+    let i = d.page(a)?
+    let page = d.pages[i]
+    let g = d.geometry(page)?
+    let kind = required(a, "kind")?
+    let subtype = match kind {
+        "note" => "Text", "highlight" => "Highlight", "underline" => "Underline", "strike" => "StrikeOut",
+        "squiggly" => "Squiggly", "ink" => "Ink", "rectangle" | "square" => "Square", "circle" => "Circle",
+        "caret" => "Caret", "line" | "arrow" => "Line", "polygon" => "Polygon", "polyline" => "PolyLine",
+        "text_box" => "FreeText", _ => fail tool_core.error("Unknown annotation kind '$kind'."),
+    }
+    let bounds: Option<Box> = .None
+    let coords: Vec<f64> = []
+    let strokes: Vec<u64> = []
+    let vertex: u64 = 0
+    if args_present(a, "rect") { bounds = .Some(rectangle(a, "rect")?) }
+    if one_of(kind, ["highlight", "underline", "strike", "squiggly"]) {
+        if args_present(a, "rects") {
+            let lines = require_list(a, "rects", 500)?
+            bounds = .None
+            for line in lines {
+                let r = rectangle(loose.object([("rect", line.clone())]), "rect")?
+                bounds = .Some(if bounds is .Some(b) { r.join(b) } else { r })
+                coords.append_copy(g.quad(r))
+            }
+        } else if bounds is .Some(r) { coords = g.quad(r) }
+        else { fail tool_core.error("A text mark needs rects.") }
+    } else if kind == "ink" {
+        let paths = require_list(a, "strokes", 256)?
+        for path in paths {
+            strokes.push(d.point_list(loose.items_of(path), g, mut bounds)?)
+        }
+    } else if kind == "line" || kind == "arrow" {
+        vertex = d.point_list([field(a, "from"), field(a, "to")], g, mut bounds)?
+    } else if kind == "polygon" || kind == "polyline" {
+        vertex = d.point_list(require_list(a, "points", 2048)?, g, mut bounds)?
+    } else if bounds.is_none() {
+        if kind != "note" && kind != "caret" { fail tool_core.error("Give a rect for '$kind'.") }
+        let pt = numbers(a, "at", 2)?
+        bounds = .Some(box_at(pt[0], pt[1], 18.0, 18.0))
+    }
+    let .Some(r) = bounds else { fail tool_core.error("No markup rectangle.") }
+    let id = d.add_annotation(page, g, subtype, r)?
+    if !coords.is_empty() { d.put_numbers(id, "QuadPoints", coords) }
+    if !strokes.is_empty() { d.put_list(id, "InkList", move strokes) }
+    if vertex > 0 { d.set(id, if subtype == "Line" { "L" } else { "Vertices" }, vertex) }
+    if subtype == "Line" {
+        let a0 = d.name("None")
+        let a1 = d.name(if kind == "arrow" { "ClosedArrow" } else { "None" })
+        d.put_list(id, "LE", [a0, a1])
+    }
+    d.mark_style(id, a)?
+    if kind == "text_box" {
+        let size = std.f64.clamp(scalar(a, "font_size", 12.0), 4.0, 144.0)
+        d.put_text(id, "DA", "/Helv ${decimal(size)} Tf 0 g")
+        let ap = d.caption(r.w(), r.h(), string(a, "text"), size, rgb(0.0, 0.0, 0.0))?
+        d.normal(id, ap)
+    }
+    (i, id)
+}
+
+fn Geometry.quad(g: Geometry, r: Box) -> Vec<f64> {
+    let a: Vec<f64> = []
+    for (x, y) in [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)] {
+        let p = g.pdf.xy(x, y)
+        a.push(p.0); a.push(p.1)
+    }
+    a
+}
+
+fn Book.link_answer(d: Book, id: u64) -> std.json.Value {
+    let action = d.get(id, "A")
+    let kind = d.tag(action, "S")
+    let dest = if action != 0 { d.items(action, "D") } else { d.items(id, "Dest") }
+    let index: std.json.Value = .Null
+    if !dest.is_empty() {
+        for i in 0..d.pages.len() { if d.pages[i] == dest[0] { index = jn(i + 1); break } }
+    }
+    loose.object([("kind", jt(if kind.is_empty() { "GoTo" } else { kind })), ("uri", jt(d.text(action, "URI"))),
+        ("page_target", index), ("dest", jt(d.text(action, "D"))), ("file", jt(d.text(action, "F"))), ("name", jt(d.tag(action, "N")))])
+}
+
+fn Book.list_marks(d: Book, args: std.json.Value, links: bool) -> std.json.Value fails { tool_core.Error } {
+    let indices = d.selection(args, "pages", true)?
+    let out: Vec<std.json.Value> = []
+    let more = indices.len() > 50
+    let budget: u64 = 0
+    for p in indices[0..std.num.min(indices.len(), 50)] {
+        let page = d.pages[p]
+        let g = d.geometry(page)?
+        for id in d.annots(page)? {
+            let kind = d.tag(id, "Subtype")
+            if (kind == "Link") != links || kind == "Widget" { continue }
+            if out.len() >= 500 { more = true; break }
+            let rect = g.top.box(d.rect(d.get(id, "Rect"))?)
+            let row = loose.object([("id", jt(d.id(id))), ("page", jn(p + 1)), ("rect", rect.json())])
+            if links {
+                if d.link_answer(id) is .Object { keys, values } {
+                    for k in 0..keys.len() { row = changed(row, keys[k], values[k]) }
+                }
+                row = changed(row, "border_width", real(d.at(d.get(id, "BS"), "W", 0.0)))
+                row = changed(row, "highlight", jt(d.tag(id, "H")))
+            } else {
+                let editable = one_of(kind, ["Highlight", "Underline", "StrikeOut", "Squiggly", "Text", "FreeText", "Square", "Circle", "Line", "Ink", "Polygon", "PolyLine", "Caret"])
+                row = changed(row, "kind", jt(kind))
+                row = changed(row, "editable", loose.flag(editable))
+                row = changed(row, "color", jt(pdf_hex(d.annotation_color(id))))
+                row = changed(row, "opacity", real(d.at(id, "CA", 1.0)))
+                let body = d.text(id, "Contents")
+                if !body.is_empty() { row = changed(row, "text", jt(body)) }
+            }
+            budget += row.encode().len()
+            if budget > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+            out.push(move row)
+        }
+    }
+    let v = loose.object([(if links { "links" } else { "annotations" }, loose.list(out))])
+    if more { changed(v, "more", jt("List fewer pages at once. Up to 50 pages and 500 items per call.")) } else { v }
+}
+
+fn Book.set_target(mut d: Book, id: u64, a: std.json.Value) fails { tool_core.Error } {
+    let kinds = ["uri", "goto_page", "dest", "named", "gotor", "launch", "sound", "rendition", "rendition_file", "layer_on", "layer_off", "layer_toggle"]
+    let keys = [k.clone() for k in kinds if args_present(a, k)]
+    if keys.is_empty() && d.get(id, "A") == 0 { fail tool_core.error("Give uri, goto_page, dest or named.") }
+    if !keys.is_empty() {
+        if keys.len() != 1 { fail tool_core.error("Give one PDF link target.") }
+        let target = d.dict()
+        match keys[0] {
+            "uri" => {
+                let uri = required(a, "uri")?
+                let lower = std.text.lower(uri)
+                if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
+                    fail tool_core.error("This PDF link format isn't allowed.")
+                }
+                d.put_name(target, "S", "URI")
+                d.put_text(target, "URI", uri)
+            },
+            "goto_page" => {
+                let page = integer(a, "goto_page", 0)
+                if page < 1 || page > d.pages.len() { fail tool_core.error("Invalid goto_page.") }
+                let dest = d.local_dest(d.pages[page - 1], a)?
+                d.put_name(target, "S", "GoTo")
+                d.set(target, "D", dest)
+            },
+            "dest" => { d.put_name(target, "S", "GoTo"); d.put_text(target, "D", required(a, "dest")?) },
+            "named" => {
+                let action = required(a, "named")?
+                if !one_of(action, ["NextPage", "PrevPage", "FirstPage", "LastPage", "GoBack", "GoForward", "Print", "Find"]) {
+                    fail tool_core.error("Unknown named link action.")
+                }
+                d.put_name(target, "S", "Named")
+                d.put_name(target, "N", action)
+            },
+            "gotor" => {
+                d.put_name(target, "S", "GoToR")
+                d.put_text(target, "F", required(a, "gotor")?)
+                if args_present(a, "dest") { d.put_text(target, "D", required(a, "dest")?) }
+                else {
+                    let first = integer(a, "goto_page", 1)
+                    if first == 0 { fail tool_core.error("Remote page numbers start with 1.") }
+                    let n = d.token("${first-1}")
+                    let fit = d.name("Fit")
+                    d.put_list(target, "D", [n, fit])
+                }
+            },
+            _ => fail tool_core.error("This link needs a trusted media, layer or external action provider."),
+        }
+        d.set(id, "Dest", 0)
+        d.set(id, "A", target)
+    }
+    let border = d.child(id, "BS")?
+    d.put_num(border, "W", std.f64.clamp(scalar(a, "border_width", 0.0), 0.0, 100.0))
+    d.put_name(id, "H", match string(a, "highlight") { "none" => "N", "outline" => "O", "push" => "P", _ => "I" })
+}
+
+fn Book.local_dest(mut d: Book, page: u64, v: std.json.Value) -> u64 fails { tool_core.Error } {
+    let fit = std.text.lower(option(v, "fit", "fit"))
+    let key = match fit {
+        "fit" => "Fit", "xyz" => "XYZ", "fith" => "FitH", "fitv" => "FitV", "fitb" => "FitB", "fitr" => "FitR",
+        _ => fail tool_core.error("Unknown destination fit '$fit'."),
+    }
+    let mode = d.name(key)
+    let list: Vec<u64> = [page, mode]
+    if key == "FitR" {
+        let g = d.geometry(page)?
+        for n in g.pdf.box(rectangle(v, "fit_rect")?).rect() { list.push(d.num(n)) }
+    } else {
+        for arg in ["left", "top", "zoom"] {
+            if key == "XYZ" || (key == "FitV" && arg == "left") || (key == "FitH" && arg == "top") {
+                list.push(if args_present(v, arg) { d.num(scalar(v, arg, 0.0)) } else { d.token("null") })
+            }
+        }
+    }
+    d.array(move list)
+}
+
+fn mark_bounds(a: std.json.Value) -> Box fails { tool_core.Error } {
+    if args_present(a, "rect") { return rectangle(a, "rect")? }
+    let at = numbers(a, "at", 2)?
+    box_at(at[0], at[1], 150.0, 36.0)
+}
+
+fn Book.signature(mut d: Book, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let s = field(a, "signature")
+    if args_present(s, "saved") { fail tool_core.error("There are no saved signatures for a file tool. Supply typed text or strokes.") }
+    let p = d.page(a)?
+    let page = d.pages[p]
+    let g = d.geometry(page)?
+    let r = mark_bounds(a)?
+    let c = color(a, "color", drawing.Color.rgb(13, 26, 89))?
+    let id = d.add_annotation(page, g, "Stamp", r)?
+    let appearance = if loose.text_at(s, "typed") is .Some(name) {
+        d.put_text(id, "Contents", name)
+        d.caption(r.w(), r.h(), name, std.f64.min(r.h()*0.72, r.w()/std.f64.max(1.0, name.char_count().to_f64()*0.58)), c)?
+    } else {
+        let lines = require_list(s, "strokes", 100)?
+        let strokes: Vec<Vec<(f64, f64)>> = []
+        let extent: Option<Box> = .None
+        for line in lines {
+            let pts = loose.items_of(line)
+            if pts.len() < 2 || pts.len() > 4096 { fail tool_core.error("A stroke needs two to 4096 points.") }
+            let v: Vec<(f64, f64)> = []
+            for pair in pts {
+                let pt = point_pair(pair)?
+                v.push(pt)
+                let small = box_at(pt.0, pt.1, 0.05, 0.05)
+                extent = .Some(if extent is .Some(prev) { prev.join(small) } else { small })
+            }
+            strokes.push(move v)
+        }
+        let .Some(bbox) = extent else { fail tool_core.error("No ink for the signature.") }
+        let code = "q ${pdf_color(c)} RG 1.5 w 1 J 1 j\n"
+        for points in strokes {
+            for i in 0..points.len() {
+                let x = (points[i].0 - bbox.x0) * r.w() / bbox.w()
+                let y = r.h() - (points[i].1 - bbox.y0) * r.h() / bbox.h()
+                code.push("${decimal(x)} ${decimal(y)} ")
+                code.push(if i == 0 { "m\n" } else { "l\n" })
+            }
+            code.push("S\n")
+        }
+        code.push("Q\n")
+        d.appearance(r.w(), r.h(), code)
+    }
+    d.normal(id, appearance)
+    loose.object([("page", jn(p + 1)), ("id", jt(d.id(id))), ("rect", r.json())])
+}
+
+fn Book.revise_mark(mut d: Book, op: str, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let (p, id) = d.known_annot(a, op == "edit_link")?
+    let page = d.pages[p]
+    let g = d.geometry(page)?
+    if op == "edit_link" { d.set_target(id, a)? }
+    if op == "restyle" { d.mark_style(id, a)? }
+    if op == "move" || args_present(a, "rect") {
+        if d.get(id, "QuadPoints") != 0 { fail tool_core.error("Text marks stay with their text.") }
+        let before = g.top.box(d.rect(d.get(id, "Rect"))?)
+        let r = if args_present(a, "rect") { rectangle(a, "rect")? } else {
+            let delta = numbers(a, "by", 2)?
+            box_at(before.x0 + delta[0], before.y0 + delta[1], before.w(), before.h())
+        }
+        if d.get(id, "InkList") != 0 || d.get(id, "Vertices") != 0 || d.get(id, "L") != 0 {
+            fail tool_core.error("Moving a polyline, line or freehand mark needs its points moved too.")
+        }
+        d.put_numbers(id, "Rect", g.pdf.box(r).rect())
+    }
+    loose.object([("page", jn(p + 1)), ("id", jt(d.id(id)))])
+}
+
+fn Book.annotations(mut d: Book, op: str, a: std.json.Value) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
+    match op {
+        "list" | "list_links" => d.list_marks(a, op == "list_links")?,
+        "add" => {
+            let marks = require_list(a, "marks", 200)?
+            let out: Vec<std.json.Value> = []
+            for mark in marks {
+                let (p, id) = d.mark(mark)?
+                out.push(loose.object([("page", jn(p + 1)), ("id", jt(d.id(id)))]))
+            }
+            loose.object([("added", loose.list(out))])
+        },
+        "add_link" => {
+            let n = d.page(a)?
+            let page = d.pages[n]
+            let g = d.geometry(page)?
+            let r = rectangle(a, "rect")?
+            let id = d.add_annotation(page, g, "Link", r)?
+            d.set_target(id, a)?
+            loose.object([("page", jn(n + 1)), ("id", jt(d.id(id))), ("rect", r.json())])
+        },
+        "highlight" => {
+            let hits = d.targets(a)?
+            if hits.is_empty() { fail tool_core.error("Nothing to highlight.") }
+            let seen: u64 = 0
+            for h in hits {
+                seen += h.boxes.len()
+                if seen > 5000 { fail tool_core.error(TOO_BIG) }
+                let rects = loose.list([r.json() for r in h.boxes])
+                let mark = changed(changed(a, "page", jn(h.page + 1)), "rects", rects)
+                let _ = d.mark(changed(mark, "kind", jt("highlight")))?
+            }
+            loose.object([("highlighted", jn(hits.len())), ("left", jn(0))])
+        },
+        "delete" | "delete_link" => {
+            let targets: Vec<std.json.Value> = if args_present(a, "items") { require_list(a, "items", 500)? } else { [a.clone()] }
+            for t in targets {
+                let (p, id) = d.known_annot(t, op == "delete_link")?
+                let page = d.pages[p]
+                d.unlink(page, "Annots", id)
+            }
+            loose.object([("deleted", jn(targets.len()))])
+        },
+        "edit_link" | "restyle" | "move" => d.revise_mark(op, a)?,
+        "sign" => d.signature(a)?,
+        _ => fail tool_core.error("Unknown pdf_annotations operation '$op'."),
+    }
+}

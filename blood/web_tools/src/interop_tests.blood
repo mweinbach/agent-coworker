@@ -1,0 +1,59 @@
+namespace web_tools
+
+/// First complete catalog saved by the Rust cowork-tools code_mode interop test.
+test "both public definitions exactly match the Rust catalog" {
+    provide { std.sys.Host } {
+        let catalogs = interop.cases_of("cowork-tools", "code_mode", "catalogs")?
+        let catalog = loose.items_of(catalogs[0])
+        let actual = definitions()
+        assert actual.len() == 2
+        for item in actual {
+            let matches = 0u64
+            for expected in catalog {
+                if loose.string_at(expected, "name") != .Some(item.name.clone()) { continue }
+                matches += 1
+                assert loose.string_at(expected, "description") == .Some(item.description.clone())
+                assert loose.same(item.parameters, expected.get("parameters")?)
+                assert item.parameters.is_object()
+            }
+            assert matches == 1
+        }
+    }
+}
+
+test "webFetch host, address and content decisions agree with Rust" {
+    provide { std.sys.Host } {
+        provide { std.sys.Dns.Memory } {
+            for row in interop.cases_of("cowork-tools", "web_tools", "hosts")? {
+                let name = interop.str_in(row, "name")
+                let url = check_url("http://${name}/")?
+                std.sys.DnsTable.set(bare(url.host), ["1.1.1.1"])
+                assert row.get("blocked")?.as_bool() == .Some((try addresses(url, false)).is_err())
+            }
+        }
+        for row in interop.cases_of("cowork-tools", "web_tools", "addresses")? {
+            assert row.get("blocked")?.as_bool() == .Some(runtime_core.is_private_address(interop.str_in(row, "ip")))
+        }
+        for row in interop.cases_of("cowork-tools", "web_tools", "responses")? {
+            let url = check_url(interop.str_in(row, "url"))?
+            let answer = try classify(interop.str_in(row, "mime"), url, interop.str_in(row, "disposition"))
+            let category = interop.str_in(row, "kind")
+            match answer {
+                .Ok(.Text { .. }) => assert category == "inline"
+                .Ok(.Download { kind, name, .. }) => assert category == kind && interop.str_in(row, "name") == name
+                .Err(_) => assert category == "blocked"
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "content extraction and the untrusted web text boundary agree with Rust" {
+    provide { std.sys.Host } {
+        for row in interop.cases_of("cowork-tools", "web_tools", "pages")? {
+            let body = markdown(interop.str_in(row, "raw"), 30000)
+            assert body == interop.str_in(row, "plain")
+            assert framed(interop.str_in(row, "url"), body, 30000) == interop.str_in(row, "answer")
+        }
+    }
+}

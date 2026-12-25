@@ -1,0 +1,51 @@
+/// Places where a *later* list or prompt mustn't decide what an earlier call meant.
+namespace mcp_tools
+
+test "an interrupted list does not leave the server claimed or its session unusable" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-loading")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let (ctx, setup) = fixture(base)?
+        install(setup, base, "demo", "loading")?
+        let log = events("{}")
+        defer free_events(move log)
+        provide { User(log.share()) } {
+            let answer = scope {
+                let list = fork { try load(ctx, .Some(setup.clone())) }
+                let started = received(base, "tools/list", "")
+                std.sync.Shared.with_mutex(log) { mut s => s.cancelled = true }
+                let result = list.join_ok()
+                assert started
+                result
+            }
+            assert answer is .Err(e) && e.message == tool_core.ABORTED
+            std.sync.Shared.with_mutex(log) { mut s => s.cancelled = false }
+            install(setup, base, "demo", "ready")?
+            assert load(ctx, .Some(setup.clone()))?.servers.len() == 1
+            mcp.close_session(ctx.session_id, ctx.cwd)
+        }
+    }
+}
+
+test "a formerly valid qualified name cannot silently move to a different raw server" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, NoSession, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-aliases")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let (ctx, setup) = fixture(base)?
+        install(setup, base, "demo!", "one")?
+        let c = load(ctx, .Some(setup.clone()))?
+        provide { ForTurn(move c) } {
+            assert call_as(ctx, ECHO, json(r#"{"n":7}"#)) == "one"
+            install(setup, base, "demo", "two")?
+            assert call_as(ctx, ECHO, json(r#"{"n":7}"#)).contains("changed")
+            assert !trace_of(base).contains("tools/call")
+            ctx.allowed_mcp_servers = .Some(["demo"])
+            assert call_as(ctx, ECHO, json(r#"{"n":7}"#)).starts_with("error:")
+        }
+        mcp.close_session(ctx.session_id, ctx.cwd)
+    }
+}

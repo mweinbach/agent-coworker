@@ -1,0 +1,67 @@
+/// `html_preview` and `html_render`, from `cowork-tools/src/html_render.rs`. The harness supplies [[HtmlPreview]]
+/// (or [[NoPreview]]) and [[tool_core.Host]]. The server serves only private attachments by ID, behind
+/// protocol.html_render's per-render token and the same sandboxed, no-referrer response as the Rust server.
+///
+/// Intentional differences and limits
+/// - No JavaScript or network request runs in this package. In step 8 the host must isolate the preview
+///   process from files, credentials and the network and stop it on cancellation. The tools relay turn
+///   cancellation and enforce deadlines. Measurements are best effort. A screenshot needs an image-capable model.
+/// - Local files use [[tool_files.open_checked]] and reject links, devices and non-local paths. A local
+///   SVG must be in [[visualization.validate_svg]]'s static dialect. We don't validate user JavaScript,
+///   fetch web images or crawl links. The HTML client still needs its isolated frame.
+/// - Both sessions that can write and those that can't can publish inline pages. A read-only role or a
+///   read-only sandbox can't supply a local path. Only the harness writes artifacts, under Cowork home,
+///   never through the model's file permissions. Storage requires the secure tool_files backend.
+/// - The scanner accepts up to 512 distinct local image candidates per page. It doesn't interpret
+///   script expressions, resolve relative URLs or guess at local names with spaces.
+/// - The final bound includes the bootstrap so an oversized answer can't be published but unreadable.
+///   Only a complete page with a session index is announced. Nested calls also report it through Host.
+namespace html_tools
+
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs {
+    tool_core.Host, tool_files.FileSys, HtmlPreview, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} fails { tool_core.Error } {
+    alive()?
+    if name == protocol.html_render.HTML_PREVIEW_TOOL_NAME {
+        let width = loose.count_at(args, "width") ?? protocol.html_render.HTML_RENDER_COLUMN_WIDTH.to_u64()
+        if width < protocol.html_render.HTML_RENDER_MIN_WIDTH.to_u64() || width > protocol.html_render.HTML_RENDER_MAX_WIDTH.to_u64() {
+            fail tool_core.error("`width` must be between 240 and 1600.")
+        }
+        let appearance = loose.string_at(args, "appearance")
+        if appearance is .Some(theme) && theme != "light" && theme != "dark" {
+            fail tool_core.error("`appearance` must be dark or light.")
+        }
+        let page = prepare_document(ctx, args)?
+        return inspect(ctx, page, width.to_u32(), appearance)?
+    }
+    if name != protocol.html_render.HTML_RENDER_TOOL_NAME { fail tool_core.error("Unknown HTML tool: ${name}") }
+    let title = (loose.string_at(args, "title") ?? "").trim()
+    if title == "" { fail tool_core.error("`title` must not be empty.") }
+    if std.text.char_count(title) > protocol.html_render.HTML_RENDER_MAX_TITLE_CHARS { fail tool_core.error("`title` exceeds 200 characters.") }
+    let .Some(height) = loose.count_at(args, "height") else { fail tool_core.error("`height` is required.") }
+    if height < protocol.html_render.HTML_RENDER_MIN_HEIGHT.to_u64() || height > protocol.html_render.HTML_RENDER_MAX_HEIGHT.to_u64() {
+        fail tool_core.error("`height` must be between 80 and 2000.")
+    }
+    let page = prepare_document(ctx, args)?
+    let heights = measure(page)?
+    let reference = protocol.html_render.HtmlRenderRef {
+        attachment_id: new_id()?, title, height: height.to_u32(), heights,
+    }
+    let value = std.json.Value.parse(wire.encode<protocol.html_render.HtmlRenderRef>(reference)) catch {
+        std.json.Bad { .. } => fail tool_core.error("Cannot describe the HTML render.")
+    }
+    let data = loose.object([
+        ("htmlRender", move value),
+        ("message", loose.text("Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.")),
+    ])
+    alive()?
+    tool_core.before(name)?
+    publish(ctx, reference.attachment_id, page)?
+    tool_core.Host.emit("html_render", data)
+    .Json(data)
+}
+
+fn alive() needs { tool_core.Host } fails { tool_core.Error } {
+    if std.tasks.scope_cancelled() { fail tool_core.error(tool_core.ABORTED) }
+    tool_core.check_cancelled()?
+}

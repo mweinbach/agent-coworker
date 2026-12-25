@@ -1,0 +1,123 @@
+namespace file_tools
+
+const READ_BYTES: u64 = 64 * 1024
+priv const INLINE_LIMIT: u64 = 25 * 1024 * 1024
+
+priv fn media_type(ext: str) -> str {
+    match ext {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "webp" => "image/webp"
+        "gif" => "image/gif"
+        "mp3" => "audio/mpeg"
+        "wav" => "audio/wav"
+        "ogg" => "audio/ogg"
+        "m4a" => "audio/mp4"
+        "aac" => "audio/aac"
+        "flac" => "audio/flac"
+        "mp4" => "video/mp4"
+        "webm" => "video/webm"
+        "mov" => "video/quicktime"
+        "avi" => "video/x-msvideo"
+        "mkv" => "video/x-matroska"
+        _ => ""
+    }
+}
+
+priv fn binary_type(ext: str) -> str {
+    match ext {
+        "zip" => "application/zip"
+        "gz" | "tgz" => "application/gzip"
+        "tar" => "application/x-tar"
+        "wasm" => "application/wasm"
+        "sqlite" | "db" => "application/vnd.sqlite3"
+        "exe" | "dll" | "so" | "dylib" => "application/octet-stream"
+        _ => ""
+    }
+}
+
+priv fn read_media(ctx: tool_core.Context, path: str, name: str, size: u64, mime: str) -> tool_core.Output
+needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    if !mime.starts_with("image/") || !ctx.supports_images {
+        return .Text("Cannot read $name as text ($mime). This file is binary media (image, audio, or video). The read tool does not return audio or video bytes because large tool results can exceed provider response limits. If the file was attached to the turn, use the already-attached media content; otherwise use a dedicated transcription or extraction workflow and write large output to a workspace file.")
+    }
+    if size > INLINE_LIMIT { fail tool_core.error("File too large to send inline (max 25MB)") }
+    let bytes = tool_files.read_bytes(ctx, path, INLINE_LIMIT)?
+    .Content([.Text { text: "Image file: $name" }, tool_core.image(mime, std.enc.base64_str(bytes, .Standard))])
+}
+
+priv fn directory_hint(name: str, file: str) -> str {
+    let hint = loose.object([("pattern", loose.text("*")), ("cwd", loose.text(file))])
+    "Cannot read $name because it is a directory. The read tool accepts concrete file paths only. To list it, call glob with ${hint.encode()}; or use grep, or choose a file inside the directory."
+}
+
+fn read(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Fs, tool_files.FileSys, std.sys.Clock, tool_core.Host, PdfText } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let raw = required_text(args, "filePath")?
+    let path = tool_files.read_path(ctx, raw)?
+    let name = office_tools.file_name(path)
+    if name.is_empty() { name = path.clone() }
+    let stat = tool_files.info(ctx, path)?
+    if stat.kind is .Dir { return .Text(directory_hint(name, raw)) }
+    if stat.kind != .File { fail tool_core.error("Cannot read $name: not a regular file.") }
+    let ext = extension(path)
+    let mime = media_type(ext)
+    if mime != "" { return read_media(ctx, path, name, stat.len, mime)? }
+    let page = Window.of(args)
+    if document(path) is .Some(kind) {
+        let text = kind.text(ctx, path, stat.len)?
+        let _ = page.consume(text)
+        return office_tools.file_text("${kind.header(name)}\n\n${page.finish()}")
+    }
+    let binary = binary_type(ext)
+    if binary != "" {
+        return .Text("Cannot read $name as text ($binary, ${stat.len} bytes). Use dedicated tools or python/bash scripts to inspect this file.")
+    }
+    let fd = tool_files.open_checked(ctx, path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // A process writing a log as we page it must not keep a request for a faraway offset
+    // alive indefinitely. The window reflects at most the extent observed on entry.
+    let head = first_bytes(fd, std.num.min(stat.len, SNIFF_BYTES))?
+    let left = stat.len - head.len()
+    let e = encoding(head)
+    if !e.wide() && looks_binary(head[e.bom_size()..]) {
+        return .Text("Cannot read $name as text (application/octet-stream, ${stat.len} bytes). Use dedicated tools or python/bash scripts to inspect binary files.")
+    }
+    let decoder = Decoder { encoding: e }
+    let _ = page.consume(decoder.chunk(head[e.bom_size()..], left == 0))
+    while left > 0 && !page.done {
+        let bytes = tool_files.read_chunk(fd, std.num.min(left, READ_BYTES))?
+        left -= bytes.len()
+        let eof = left == 0 || bytes.is_empty()
+        let _ = page.consume(decoder.chunk(bytes, eof))
+        if eof { break }
+    }
+    .Text(page.finish())
+}
+
+fn first_bytes(fd: std.os.Fd, size: u64) -> Vec<u8>
+needs { std.sys.Fs, tool_core.Host } fails { tool_core.Error } {
+    let head = std.bytes.Bytes.with_capacity(size)
+    while head.len() < size {
+        let part = tool_files.read_chunk(fd, size - head.len())?
+        if part.is_empty() { break }
+        head.push_bytes(part)
+    }
+    head.into_vec()
+}
+
+struct Decoder {
+    encoding: Encoding,
+    carry: Vec<u8> = [],
+}
+
+fn Decoder.chunk(mut d: Decoder, raw: [u8], eof: bool) -> str {
+    let data = std.bytes.Bytes.with_capacity(d.carry.len() + raw.len)
+    data.push_bytes(d.carry)
+    data.push_bytes(raw)
+    let body = data.view_of()
+    let n = if eof { body.len } else { d.encoding.complete(body) }
+    d.carry = body[n..].to_vec()
+    d.encoding.lossy(body[..n])
+}

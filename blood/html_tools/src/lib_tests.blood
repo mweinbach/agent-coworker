@@ -1,0 +1,128 @@
+namespace html_tools
+
+priv fn render_args(page: str) -> std.json.Value {
+    loose.object([("html", loose.text(page)), ("title", loose.text("  Greeting  ")), ("height", std.json.Value.from_u64(240))])
+}
+
+priv fn fake_turn(base: str) -> tool_core.Context needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = "${base}/home"
+    let ws = "${base}/work"
+    std.sys.Fs.make_dir_all("${home}/.cowork")?
+    std.sys.Fs.make_dir_all(ws)?
+    tool_core.Context.local(std.sys.Fs.resolve(ws)?, std.sys.Fs.resolve(home)?)
+}
+
+test "the two HTML definitions match Cowork's Rust catalog" {
+    provide { std.sys.Host } {
+        let baseline = interop.cases_of("cowork-tools", "tools", "catalog")?
+        let specs = definitions()
+        assert specs.len() == 2
+        for spec in specs {
+            let found = false
+            for item in baseline {
+                if interop.str_in(item, "name") != spec.name { continue }
+                assert interop.str_in(item, "description") == spec.description
+                assert interop.difference(spec.name, spec.parameters, interop.get(item, "parameters")).is_none()
+                found = true
+            }
+            assert found
+        }
+    }
+}
+
+test "session markers and published pages reject links, traversal, oversize data and collisions" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let t = std.r#test.TempDir.with_prefix("cowork-render-store")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ctx = fake_turn(t.path())?
+        let id = new_id()?
+        publish(ctx, id, "stored")?
+        assert (try publish(ctx, id, "changed")).is_err()
+        let doc = page_path(ctx, id)
+        let index = marker(ctx, ctx.session_id, id)
+        assert std.sys.Fs.read_text(doc)? == "stored"
+        for invalid in ["../page", "hr-../x-html", "hr-", "${id}.html"] {
+            assert read_html_render_file(ctx, invalid).is_none()
+        }
+        // A marker can't be shared with, or linked in from, another directory.
+        let second = "${ctx.cwd}/copy"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(index), std.path.OsPath.from_str(second))?
+        assert read_for_session(ctx, id).is_none()
+        delete_session_html_renders(ctx, [ctx.session_id.clone()])
+        assert std.sys.Fs.exists(doc)?
+        std.sys.Fs.remove(second)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(doc), std.path.OsPath.from_str(second))?
+        assert read_for_session(ctx, id).is_none()
+        delete_session_html_renders(ctx, [ctx.session_id.clone()])
+        assert std.sys.Fs.exists(doc)? && std.sys.Fs.exists(index)?
+        std.sys.Fs.remove(second)?
+        let large = std.sys.Fs.open(doc, .ReadWriteNoFollow)?
+        let changed = try std.sys.Fs.truncate(large, protocol.html_render.HTML_RENDER_MAX_PAGE_BYTES + 1)
+        std.sys.Fs.close_quiet(move large)
+        assert changed.is_ok()
+        assert read_html_render_file(ctx, id).is_none()
+        std.sys.Fs.remove(doc)?
+        std.sys.write_text(second, "untouched")?
+        std.sys.Fs.symlink(second, doc)?
+        assert read_html_render_file(ctx, id).is_none()
+        delete_session_html_renders(ctx, [ctx.session_id.clone()])
+        assert std.sys.Fs.read_text(second)? == "untouched" && std.sys.Fs.exists(index)?
+    }
+}
+
+test "linked session index refuses publication and undoes its private page" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let t = std.r#test.TempDir.with_prefix("cowork-render-index")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ctx = fake_turn(t.path())?
+        let store = html_renders_dir(ctx)
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.symlink(ctx.cwd, std.path.join(store, "sessions"))?
+        let id = new_id()?
+        assert (try publish(ctx, id, "page")).is_err()
+        assert read_html_render_file(ctx, id).is_none() && !std.sys.Fs.exists(page_path(ctx, id))?
+        delete_session_html_renders(ctx, [ctx.session_id.clone()])
+        assert std.sys.Fs.list(ctx.cwd)?.len() == 0
+        assert std.sys.Fs.list(store)?.len() == 1
+    }
+}
+
+test "inline HTML only, unavailable preview and invalid arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_core.NoHost, tool_files.FileSys, NoPreview } {
+        let ctx = tool_core.Context.local("/nowhere", "/nonexistent")
+        let out = run(ctx, "html_preview", loose.object([("html", loose.text("<h1>Hello</h1>"))]))?
+        assert loose.member(out.value(), "available") == .Some(loose.flag(false))
+        for bad in [
+            r#"{}"#, r#"{"html":"  "}"#, r#"{"html":"<p/>","path":"/no"}"#, r#"{"path":"a.htm"}"#,
+            r#"{"html":"<h1 style='height:100vh'>Hello</h1>"}"#, r#"{"width":400000,"html":"<p>"}"#,
+        ] { assert (try run(ctx, "html_preview", std.json.Value.parse(bad)?)).is_err() }
+        ctx.read_only = true
+        let .Err(e) = try run(ctx, "html_preview", loose.object([("path", loose.text("/none/no.html"))])) else { assert false; return }
+        assert e.message.contains("inline `html`")
+    }
+}
+
+test "render, persist, read by ID and delete by session, as in Rust" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_core.NoHost, tool_files.FileSys, NoPreview } {
+        let t = std.r#test.TempDir.with_prefix("cowork-html")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ctx = fake_turn(t.path())?
+        let result = run(ctx, "html_render", render_args("<!doctype html><html><body><h1>Hello</h1></body></html>"))?
+        let .Some(r) = protocol.html_render.extract_html_render_ref("html_render", .Some(result.value())) else { assert false; return }
+        assert r.height == 240 && r.title == "Greeting" && r.heights.is_none()
+        assert std.sys.Fs.list(ctx.cwd)?.is_empty()
+        let .Some(bytes) = read_for_session(ctx, r.attachment_id) else { assert false; return }
+        let stored = std.text.from_utf8(bytes)?
+        assert stored.contains("id=\"cowork-theme\"") && stored.contains("<h1>Hello</h1>")
+        let other = ctx.clone()
+        other.session_id = "another"
+        assert read_for_session(other, r.attachment_id).is_none()
+        delete_session_html_renders(ctx, [other.session_id.clone()])
+        assert read_html_render_file(ctx, r.attachment_id).is_some()
+        delete_session_html_renders(ctx, [ctx.session_id.clone()])
+        assert read_html_render_file(ctx, r.attachment_id).is_none()
+    }
+}

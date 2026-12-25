@@ -1,0 +1,37 @@
+{
+"access": [
+{"readOnly":false,"allow":null,"server":null,"any":true,"local":null,"native":true,"off":false},
+{"readOnly":true,"allow":null,"server":null,"any":false,"local":null,"native":false,"off":false},
+{"readOnly":false,"allow":null,"server":"github","any":true,"local":true,"native":true,"off":false},
+{"readOnly":true,"allow":null,"server":"github","any":false,"local":false,"native":false,"off":false},
+{"readOnly":false,"allow":[],"server":"github","any":false,"local":false,"native":false,"off":false},
+{"readOnly":true,"allow":[],"server":"github","any":false,"local":false,"native":false,"off":false},
+{"readOnly":true,"allow":["crm"],"server":null,"any":true,"local":null,"native":false,"off":false},
+{"readOnly":false,"allow":["crm"],"server":null,"any":true,"local":null,"native":false,"off":false},
+{"readOnly":true,"allow":["crm"],"server":"crm","any":true,"local":true,"native":true,"off":false},
+{"readOnly":true,"allow":["crm"],"server":"other","any":true,"local":false,"native":false,"off":false},
+{"readOnly":false,"allow":["crm"],"server":"other","any":true,"local":false,"native":false,"off":false},
+{"readOnly":true,"allow":["GitHub"],"server":"github","any":true,"local":false,"native":false,"off":false},
+{"readOnly":false,"allow":["crm","linear server"],"server":"linear_server","any":true,"local":true,"native":true,"off":false},
+{"readOnly":true,"allow":["linear_server"],"server":" linear  server ","any":true,"local":true,"native":true,"off":false}
+],
+"answers": [
+{"input":{"unusual":true},"schema":null,"ok":true,"value":{"unusual":true}},
+{"input":{"content":[]},"schema":null,"ok":true,"value":""},
+{"input":{"content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]},"schema":null,"ok":true,"value":"one\ntwo"},
+{"input":{"content":[{"type":"resource_link","uri":"file:///a.txt","mimeType":"text/plain","description":"A file"},{"type":"resource","resource":{"uri":"file:///b.txt","text":"B body"}},{"type":"audio","mimeType":"audio/wav","data":"YQ=="}]},"schema":null,"ok":true,"value":"Resource link: file:///a.txt <file:///a.txt> (text/plain) — A file\nfile:///b.txt:\nB body\n[audio (audio/wav) omitted]"},
+{"input":{"content":[{"type":"resource","resource":{"uri":"asset://archive","blob":"eA=="}}]},"schema":null,"ok":true,"value":"[binary resource asset://archive (application/octet-stream) omitted]"},
+{"input":{"content":[],"structuredContent":{"count":3}},"schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]},"ok":true,"value":{"count":3}},
+{"input":{"content":[],"structuredContent":{"count":"bad"}},"schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]},"ok":false,"value":null},
+{"input":{"isError":true,"content":[{"type":"text","text":"bad"}],"structuredContent":{"count":"bad"}},"schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]},"ok":true,"value":{"count":"bad"}},
+{"input":{"content":[],"structuredContent":null},"schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]},"ok":true,"value":""}
+],
+"inline": [
+["mcp__docs_server__mcp_skill_load",true],
+["mcp__docs_server__mcp_skill_read_file",true],
+["mcp__docs_server__mcp_skills_list",false],
+["mcp__docs_server__other_mcp_skill_load",false],
+["mcp__a__b__mcp_skill_load",false],
+["mcp____mcp_skill_load",false]
+]
+}

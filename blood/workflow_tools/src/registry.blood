@@ -1,0 +1,233 @@
+/// The name supplied by the model is a slug, never a path. Roots come from the current
+/// workspace settings and are checked component by component, including .cowork itself.
+namespace workflow_tools
+
+pub bundle Files = { std.sys.Fs, tool_files.FileSys, tool_core.Host }
+
+@derive(wire.Json)
+pub struct Definition {
+    pub name: str,
+    pub scope: str,
+    pub path: str,
+}
+
+priv struct Root {
+    scope: str,
+    base: str,
+}
+
+fn project_dir(ctx: tool_core.Context) -> str needs { std.sys.Fs } {
+    if ctx.dirs is .Some(d) { d.project_cowork.clone() } else { config.project_memory_dir(ctx.cwd, ctx.home) }
+}
+
+priv fn roots(ctx: tool_core.Context) -> Vec<Root> needs { std.sys.Fs } {
+    let user = if ctx.dirs is .Some(d) { d.user.root.clone() } else { ctx.cowork_home.clone() }
+    let builtin = ctx.builtin_dir.clone()
+    if builtin.is_none() && ctx.dirs is .Some(d) { builtin = .Some(d.built_in.clone()) }
+    let out = [Root { scope: "project", base: project_dir(ctx) }, Root { scope: "global", base: user }]
+    if builtin is .Some(path) && !path.is_empty() { out.push(Root { scope: "bundled", base: path.clone() }) }
+    out
+}
+
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 80 || name.starts_with("-") || name.ends_with("-") { return false }
+    let hyphen = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' {
+            if hyphen { return false }
+            hyphen = true
+        } else if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) {
+            hyphen = false
+        } else { return false }
+    }
+    true
+}
+
+fn check_name(name: str) fails { tool_core.Error } {
+    if !valid_name(name) {
+        fail tool_core.error("workflow name must be 1-80 characters of lowercase letters, digits, and single hyphens")
+    }
+}
+
+fn check_inside(base: str, path: str) needs { std.sys.Fs } fails { tool_core.Error } {
+    js_vm.ensure_unlinked_cowork_path(base, path) catch { e => fail tool_core.error(e.message) }
+}
+
+fn status(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { tool_core.Error } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => if e.kind is .NotFound { return .None } else { fail tool_core.error("Cannot stat workflow path $path: ${e.kind.message()}") }
+    }
+    if st.kind == .Symlink { fail tool_core.error("Refusing symlink in workflow path $path") }
+    .Some(st)
+}
+
+/// Read only below a fixed root. A link in the project must not let a script read a global
+/// sibling by surprise. Recheck identity on the opened file, including its link count.
+fn private_bytes(base: str, path: str, limit: u64) -> Vec<u8> needs { Files } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    check_inside(base, path)?
+    let .Some(expected) = status(path)? else { fail tool_core.error("Workflow file not found: $path") }
+    if expected.kind != .File || expected.nlink != 1 { fail tool_core.error("Workflow input must be a regular file without other links: $path") }
+    if expected.len > limit { fail tool_core.error("Workflow file exceeds the ${limit}-byte limit: $path") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail tool_core.error("Cannot read $path: ${e.kind.message()}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let real = tool_files.opened_file_real_path(fd, path)?
+    if real != config.canonicalize(path) || !config.is_strictly_inside(base, real) || status(path)? != .Some(expected) {
+        fail tool_core.error("Workflow file changed while opening $path")
+    }
+    check_inside(base, path)?
+    tool_files.from_fd(fd, limit)?
+}
+
+priv fn Root.folder(root: Root) -> str { config.join(root.base, "workflows") }
+
+priv fn Root.entry(root: Root, name: str) -> Definition {
+    Definition { name: name.clone(), scope: root.scope.clone(), path: config.join(root.folder(), "${name}.ts") }
+}
+
+priv fn Root.check(root: Root) -> bool needs { std.sys.Fs } fails { tool_core.Error } {
+    let dir = root.folder()
+    check_inside(root.base, dir)?
+    let .Some(st) = status(dir)? else { return false }
+    if st.kind != .Dir { fail tool_core.error("Workflow definition directory must be a directory, not a symlink: $dir") }
+    true
+}
+
+pub fn resolve(ctx: tool_core.Context, name: str) -> (Definition, str) needs { Files } fails { tool_core.Error } {
+    let key = name.trim()
+    check_name(key)?
+    for root in roots(ctx) {
+        if !root.check()? { continue }
+        let entry = root.entry(key)
+        if status(entry.path)?.is_some() { return (entry, source(root, entry.path)?) }
+    }
+    fail tool_core.error("saved workflow \"$key\" was not found")
+}
+
+priv fn source(root: Root, path: str) -> str needs { Files } fails { tool_core.Error } {
+    let bytes = private_bytes(root.base, path, MAX_SCRIPT_BYTES)?
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail tool_core.error("Workflow script must be UTF-8.") }
+}
+
+priv fn metadata(script: str) -> js_vm.WorkflowMeta needs { std.sys.Clock } fails { tool_core.Error } {
+    let inspected = js_vm.inspect_workflow_source(script, js_vm.DEFAULT_INSPECTION_TIMEOUT_MS) catch {
+        js_compile.CompileIssues { issues } => fail tool_core.error(std.text.join(["${i.path}: ${i.message}" for i in issues], "; "))
+    }
+    inspected.meta
+}
+
+priv fn entry(item: Definition, meta: js_vm.WorkflowMeta) -> std.json.Value {
+    loose.object([
+        ("name", loose.text(item.name)), ("description", loose.text(meta.description)), ("phases", trusted(meta.phases)),
+        ("scope", loose.text(item.scope)), ("path", loose.text(item.path)),
+    ])
+}
+
+/// Project beats global beats bundled. An invalid higher-priority definition shadows a lower one
+/// for both listing and execution. Never fall back after a read error when explicitly resolving.
+pub fn list(ctx: tool_core.Context) -> std.json.Value needs { Files, std.sys.Clock } fails { tool_core.Error } {
+    let selected = std.BTreeMap.new<str, Root>()
+    let workflows: Vec<std.json.Value> = []
+    let diagnostics: Vec<std.json.Value> = []
+    for root in roots(ctx) {
+        tool_core.check_cancelled()?
+        let .Ok(true) = try root.check() else { continue }
+        let dir = config.canonicalize(root.folder())
+        let names = tool_files.list_names(dir, 4096) catch {
+            tool_core.Error { message } => {
+                diagnostics.push(diagnostic(Definition { name: "", scope: root.scope.clone(), path: dir.clone() }, message))
+                continue
+            }
+        }
+        for file in names {
+            if !file.ends_with(".ts") { continue }
+            let name = file[..file.len() - 3].clone()
+            if !valid_name(name) || selected.contains(name) { continue }
+            let .Ok(st) = try std.sys.Fs.lstat(config.join(dir, file)) else { continue }
+            if st.kind != .File { continue }
+            if selected.len() >= 512 { fail tool_core.error("Workflow catalog exceeds 512 definitions.") }
+            selected.insert(name.clone(), root.clone())
+        }
+    }
+    let started = std.sys.Clock.now()
+    let cache = std.BTreeMap.new<str, Result<js_vm.WorkflowMeta, tool_core.Error>>()
+    while selected.pop_first() is .Some((name, root)) {
+        tool_core.check_cancelled()?
+        if std.sys.Clock.now() - started > 10_000_000_000 { fail tool_core.error("Workflow catalog inspection timed out.") }
+        let item = root.entry(name)
+        let parsed = try {
+            let text = source(root, item.path)?
+            let digest = js_compile.sha256_hex(text)
+            let meta = match cache.get_cloned(digest) {
+                .Some(known) => known
+                .None => {
+                    let inspected = try metadata(text)
+                    if cache.len() < 128 { cache.insert(digest, inspected.clone()) }
+                    inspected
+                }
+            }
+            let result = match meta {
+                .Ok(m) => m
+                .Err(e) => fail e
+            }
+            if result.name != name { fail tool_core.error("workflow filename/name mismatch: expected meta.name \"$name\", found \"${result.name}\"") }
+            entry(item, result)
+        }
+        match parsed {
+            .Ok(v) => workflows.push(v)
+            .Err(e) => diagnostics.push(diagnostic(item, e.message))
+        }
+    }
+    loose.object([("ok", loose.flag(true)), ("workflows", loose.list(workflows)), ("diagnostics", loose.list(diagnostics))])
+}
+
+priv fn diagnostic(item: Definition, message: str) -> std.json.Value {
+    loose.object([
+        ("name", loose.text(item.name)), ("scope", loose.text(item.scope)), ("path", loose.text(item.path)),
+        ("message", loose.text(clipped(message, 4000))),
+    ])
+}
+
+priv fn save(ctx: tool_core.Context, name: str, scope: tool_files.PrivateRoot, script: str, overwrite: bool) -> std.json.Value
+    needs { Files, std.sys.Clock } fails { tool_core.Error } {
+    check_name(name)?
+    let text = "${script.trim_end()}\n"
+    if text.len() > MAX_SCRIPT_BYTES { fail tool_core.error("workflow definition exceeds the ${MAX_SCRIPT_BYTES}-byte limit") }
+    let meta = metadata(text)?
+    if meta.name != name { fail tool_core.error("workflow save name must match meta.name: expected \"$name\", found \"${meta.name}\"") }
+    let where = if scope is .ProjectWorkflows { "project" } else { "global" }
+    let dir = scope.folder(ctx)
+    let path = config.join(dir, "${name}.ts")
+    let .Some(base) = (try std.path.parent(dir)).ok() else { fail tool_core.error("Invalid workflow folder.") }
+    check_inside(base, path)?
+    let before = status(path)?
+    if before is .Some(old) {
+        if old.kind != .File || old.nlink != 1 { fail tool_core.error("refusing to overwrite a workflow path that is not a regular file") }
+        if !overwrite { fail tool_core.error("workflow \"$name\" already exists in $where scope; pass overwrite:true to replace it") }
+    }
+    if where == "global" && !ctx.strictness.yolo && !(ctx.policy is .FullAccess { .. }) {
+        approved(ctx, path, "Save the workflow for all projects")?
+    }
+    let lock = lock_for(ctx, path)?
+    defer config.FileLock.release(move lock)
+    tool_core.before(NAME)?
+    tool_files.put_private(ctx, scope, path, before, std.bytes.of_str(text))?
+    entry(Definition { name: name.clone(), scope: where.clone(), path }, meta)
+}
+
+fn lock_for(ctx: tool_core.Context, path: str) -> config.FileLock needs {
+    std.sys.Fs, std.sys.Clock, tool_core.Host
+} fails { tool_core.Error } {
+    let owner = config.file_lock_root(ctx.cowork_home)
+    for _i in 0..120 {
+        tool_core.check_cancelled()?
+        let handle = try { config.FileLock.acquire(path, owner, config.FileLockOptions { timeout_ms: 100 })? } catch {
+            std.sys.IoError { kind, .. } => fail tool_core.error("Cannot lock '$path': ${kind.message()}")
+            config.Error.LockTimeout { .. } => continue
+            other => fail tool_core.error(other.message())
+        }
+        return move handle
+    }
+    fail tool_core.error("Could not lock '$path'.")
+}

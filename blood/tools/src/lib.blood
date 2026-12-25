@@ -1,0 +1,131 @@
+/// The tool registry and dispatcher for one Cowork turn.
+///
+/// Differences from Rust:
+/// - A turn has one immutable set of names. The definition that passed policy supplies both the
+///   model's schema and the schema used on the way in, also by search, code and provider programs.
+/// - MCP discovery happens once. Pass the user-enabled server setup, workspace and policy here.
+///   Passing no setup starts nothing. Neither the tool name nor its arguments choose a server.
+/// - The caller owns approvals, the runtime and the session services. The VM and nested work are
+///   joined before the turn can escape. Step 8 supplies the model loop and the event consumers.
+/// - No saved Task tools. The memory, subagent, todo and workflow tools have their own lifetimes.
+namespace tools
+
+/// Features and decisions of the harness. Endpoint and the known refusals come from the actual
+/// connection. A program that can't suspend needs can_wait off. No key material gets passed here.
+pub struct Setup {
+    pub ctx: tool_core.Context,
+    pub features: tool_catalog.Features = tool_catalog.Features {},
+    pub endpoint: inference.Endpoint,
+    pub known: inference.KnownEndpoints = inference.KnownEndpoints.new(),
+    pub settings: protocol.ToolCallingConfig,
+    pub now_ms: i64 = 0,
+    pub has_key: bool = false,
+    pub runtime: Option<runtime_core.Runtime> = .None,
+    pub servers: Option<mcp.Setup> = .None,
+    pub code: code_mode.CodeModeSetup = code_mode.CodeModeSetup {},
+    pub threshold: Option<u64> = .Some(tool_files.DEFAULT_THRESHOLD),
+}
+
+/// The request, the UI and the runner share this plan. Notes and server instructions, if included
+/// in a prompt by the harness, belong in a section clearly identified as untrusted data.
+pub struct Turn {
+    pub offer: tool_catalog.Offer,
+    pub servers: Vec<mcp.Connected>,
+    pub notes: Vec<str>,
+    priv table: std.sync.Shared<Registry>,
+    priv slot: std.sync.Shared<program_tools.Slot>,
+    priv discovered: mcp_tools.Catalog,
+}
+
+/// Take the PDF branch of file reads through the built-in text engine.
+pub layer PdfReader: file_tools.PdfText needs { tool_core.Host } {
+    fn extract(bytes: [u8]) -> Result<str, tool_core.Error> { try pdf_tools.text_from_bytes(bytes) }
+}
+
+pub bundle Effects = {
+    workflow_tools.Effects, mcp_tools.Io, mcp_tools.Session, mcp.Servers, tool_core.Host, tool_files.FileSys,
+    agent_tools.ThreadControl, office_tools.Access, html_tools.HtmlPreview, web_tools.SearchHost,
+    std.sys.TlsRoots, std.os.Libc, model_http.AppleTlsSys, sandbox.SandboxState
+}
+
+/// The whole tool lifetime of one turn, including its VM and the steps that consume it.
+/// The callback can attach the offer to fresh requests, execute a batch and collect activation
+/// and interruption events. A new endpoint or a change of settings requires a new turn.
+pub fn with_turn<T>(setup: Setup, body: (Turn) -> T) -> T needs { Effects } fails { tool_core.Error } {
+    let ctx = setup.ctx
+    let have = setup.features
+    have.mcp = have.mcp && mcp_tools.access_enabled(ctx)
+    let servers = mcp_tools.load(ctx, if have.mcp { setup.servers.clone() } else { .None })?
+    let notes = servers.notes.clone()
+    let connected = servers.servers.clone()
+    let errors = servers.errors.clone()
+    let code = setup.code.clone()
+    code.can_wait = code.can_wait && have.can_wait && std.tasks.Tasks.width() > 1
+    provide { mcp_tools.ForTurn(servers.clone()) } {
+        let set = builtins(ctx, have)
+        let catalog = tool_catalog.Catalog.of(ctx, have, setup.endpoint.provider, set.defs, mcp_tools.definitions(), errors)?
+        let offer = catalog.offer(setup.known, setup.endpoint, setup.settings, setup.now_ms, setup.has_key, code)
+        let state = std.sync.Shared.new<Registry>(Registry {
+            ctx: ctx.clone(), groups: set.groups, catalog: catalog.clone(), plan: offer.plan.clone(),
+            helpers: [d.clone() for d in offer.definitions if tool_catalog.reserved(d.name)],
+            threshold: setup.threshold, runtime: setup.runtime.clone(),
+        })
+        let slot = program_tools.new_slot(offer.plan, catalog.all(), catalog.errors, code)
+        let turn = Turn { offer, notes, servers: connected, table: state, slot, discovered: servers }
+        defer close(move turn)
+        provide { Programs(turn.table.share()) } {
+            scope {
+                let worker = fork { program_tools.drive(turn.slot) }
+                let result = body(turn)
+                if program_tools.stop_turn(turn.slot) { std.tasks.scope_token().cancel() }
+                worker.join_ok()
+                result
+            }
+        }
+    }
+}
+
+priv fn close(move turn: Turn) {
+    let Turn { table, slot, .. } = move turn
+    program_tools.release_owner(move slot)
+    release(move table)
+}
+
+/// Send calls from the model here. For calls the provider attributes to its own programs, use
+/// [[Turn.provider_call]]. The registry and the VM are shared for the entire turn, including any
+/// follow-up steps. Entering a batch reuses the turn’s server list and schemas. A call can reconnect to its own server.
+pub fn Turn.replies(t: Turn, calls: [tool_catalog.Call]) -> Vec<tool_catalog.Reply> needs { Effects } {
+    batch(t, .Model, calls)
+}
+
+pub fn Turn.provider_call(t: Turn, call: tool_catalog.Call) -> Result<tool_core.Output, tool_core.Error> needs { Effects } {
+    if (try tool_core.check_shape(call.args)) is .Err(e) { return .Err(e) }
+    let out = batch(t, .ProviderCode, [call.clone()])
+    if out.is_empty() { return .Err(tool_core.error("Missing provider tool result.")) }
+    out[0].answer.clone()
+}
+
+priv fn batch(t: Turn, source: tool_catalog.Caller, calls: [tool_catalog.Call]) -> Vec<tool_catalog.Reply> needs { Effects } {
+    provide { mcp_tools.ForTurn(t.discovered.clone()) } {
+        provide { Programs(t.table.share()) } {
+            provide { program_tools.Active(t.slot.share()) } {
+                provide { Execute(t.table.share(), source) } { tool_catalog.batch(calls) }
+            }
+        }
+    }
+}
+
+/// Names discovered by a helper, for the next model request. Only the search strategy without
+/// a provider helper activates names. Search in a program does not alter the request.
+pub fn Turn.activated(t: Turn) -> Vec<str> { program_tools.names(t.slot) }
+
+pub fn Turn.pending(t: Turn) -> bool { program_tools.waiting(t.slot) }
+
+pub fn Turn.cancel(t: Turn) { program_tools.interrupt(t.slot) }
+
+/// Start with a fresh request. Apply the agent's profile to native server configuration as well
+/// as the servers dispatched through the local registry. No credentials are looked up here.
+pub fn Turn.attach(t: Turn, mut request: inference.StepRequest) {
+    t.offer.attach(mut request)
+    request.options = t.table.with { r => mcp_tools.provider_options(r.ctx, r.catalog.have.mcp, request.options) }
+}

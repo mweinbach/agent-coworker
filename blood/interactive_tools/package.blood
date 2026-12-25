@@ -1,0 +1,19 @@
+/// Questions to the user, the turn's checklist and skills.
+Package {
+    name: "interactive_tools"
+    src: "src"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "mcp_core" }
+        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "protocol" }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "yaml" }
+    ]
+    test_caps: [.Env]
+    test_deps: [Dep { name: "interop", caps: [.Clock, .Fs, .Random] }]
+}

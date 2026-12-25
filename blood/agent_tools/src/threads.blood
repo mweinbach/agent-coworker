@@ -1,0 +1,135 @@
+/// The direct thread tools and the combined threadManagement tool share one dispatch path.
+namespace agent_tools
+
+/// The server implements the nine operations. Bind this to the calling session. For creation and
+/// forks the server must resolve the source to a known project or managed chat before it calls
+/// [[create_worktree]]. Treat cwd as a lookup key until that check has succeeded.
+pub shareable service ThreadControl {
+    fn call(session_id: str, action: ThreadAction, args: std.json.Value) -> Result<std.json.Value, str>;
+}
+
+pub layer NoThreads: ThreadControl {
+    fn call(_session_id: str, _action: ThreadAction, _args: std.json.Value) -> Result<std.json.Value, str> {
+        .Err("Thread management bridge is not attached.")
+    }
+}
+
+fn ThreadAction.reads(t: ThreadAction) -> bool { t is .Projects | .Threads | .Read }
+
+priv fn ThreadAction.starts_turn(t: ThreadAction) -> bool { t is .Create | .Fork | .Send }
+
+/// A setter doesn't start a turn. Creating, forking or messaging does, and the new turn would get
+/// the target's network access even if the caller had none.
+fn ThreadAction.check(t: ThreadAction, ctx: tool_core.Context) fails { tool_core.Error } {
+    check_session(ctx, true)?
+    let name = t.name()
+    if !permitted(ctx, name) { fail tool_core.error("$name is unavailable to this role.") }
+    if t.reads() { return }
+    if ctx.read_only || ctx.policy is .ReadOnly { .. } | .NoProjectWrite { .. } {
+        let mode = if ctx.read_only { "a read-only role" } else { ctx.policy.word() }
+        fail tool_core.error("$name is blocked: this session runs under $mode and may not modify threads or start turns in them.")
+    }
+    if t.starts_turn() && !ctx.policy.allows_network() {
+        fail tool_core.error("$name is blocked: this session's sandbox has network access disabled, and the started turn would not be.")
+    }
+}
+
+/// Keep threadManagement for its remaining actions. Execution checks again, including the selected
+/// action's allowlist entry. A title change can't be reached just by allowing the combined tool.
+pub fn thread_definitions(ctx: tool_core.Context) -> Vec<inference.ToolDefinition> {
+    let out: Vec<inference.ToolDefinition> = []
+    for t in THREADS { if (try t.check(ctx)).is_ok() { out.push(t.definition()) } }
+    if !out.is_empty() && permitted(ctx, "threadManagement") { out.push(combined_definition()) }
+    out
+}
+
+priv const NO_CUTOFF: str = "fork_thread does not support fromTurnIndex: a fork always copies the source thread's full history. Omit fromTurnIndex."
+priv const PROMPT_CONFLICT: str = "send_message_to_thread received both prompt and message with different text. Pass prompt only (message is a deprecated alias for prompt)."
+priv const NO_CREATE_REF: str = "create_thread does not support a worktree base ref: new worktrees start from the workspace's current HEAD. Omit ref."
+priv const BRANCH_CONFLICT: str = "create_thread received different branchName values in environment and at the top level. Pass one."
+
+fn prepare_thread(name: str, args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    if loose.value_at(args, "fromTurnIndex").is_some() { fail tool_core.error(NO_CUTOFF) }
+    let sending = name == "send_message_to_thread" ||
+        (name == "threadManagement" && loose.string_at(args, "action") == .Some("send_message_to_thread"))
+    if !sending || args.get_view("message").is_none() { return args.clone() }
+    let folded = put(args, "message", .Null)
+    let .Some(alias) = loose.value_at(args, "message") else { return folded }
+    let .Some(prompt) = loose.value_at(args, "prompt") else { return put(folded, "prompt", alias) }
+    let same = match (prompt.as_str(), alias.as_str()) {
+        (.Some(p), .Some(m)) => p.trim() == m.trim()
+        _ => prompt == alias
+    }
+    if !same { fail tool_core.error(PROMPT_CONFLICT) }
+    folded
+}
+
+/// The create bridge takes a string and a separate branch. Fork keeps the whole object. A base
+/// requested for create can't be honored and mustn't silently become HEAD.
+priv fn fold_environment(args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let .Some(env) = loose.member(args, "environment") else { return args.clone() }
+    if !env.is_object() { return args.clone() }
+    match (loose.string_at(env, "type") ?? "") {
+        "local" => return put(args, "environment", loose.text("local"))
+        "worktree" => {}
+        _ => fail tool_core.error(r#"environment.type must be "local" or "worktree"."#)
+    }
+    let start = loose.member(env, "startingState") ?? std.json.Value.Null
+    if env.get_view("ref").is_some() || start.get_view("ref").is_some() { fail tool_core.error(NO_CREATE_REF) }
+    let out = put(args, "environment", loose.text("worktree"))
+    let branch_name = loose.value_at(env, "branchName")
+    if branch_name.is_none() { branch_name = loose.value_at(start, "branchName") }
+    if branch_name is .Some(branch) {
+        if loose.value_at(args, "branchName") is .Some(top) && top != branch { fail tool_core.error(BRANCH_CONFLICT) }
+        out = put(out, "branchName", branch)
+    }
+    out
+}
+
+fn thread(ctx: tool_core.Context, name: str, args: std.json.Value) -> std.json.Value
+    needs { tool_core.Host, ThreadControl } fails { tool_core.Error } {
+    check_session(ctx, true)?
+    if !permitted(ctx, name) { fail tool_core.error("$name is unavailable to this role.") }
+    tool_core.check_cancelled()?
+    tool_core.check_shape(args)?
+    let raw = prepare_thread(name, args)?
+    let which = if name == "threadManagement" {
+        let combined = tool_core.validate(combined_definition().parameters, raw)?
+        tool_core.required(combined, "action")?
+    } else { name.clone() }
+    let .Some(t) = ThreadAction.named(which) else { fail tool_core.error("Unsupported threadManagement action.") }
+    t.check(ctx)?
+    let schema = t.definition().parameters
+    let clean = project_args(tool_core.validate(schema, raw)?, schema)
+    if t == .Create { clean = fold_environment(clean)? }
+    if t is .Create | .Fork | .Threads { check_location(clean)? }
+    if !(t is .Projects | .Threads | .Create) && clean.get_view("threadId").is_none() {
+        clean = put(clean, "threadId", loose.text(ctx.session_id))
+    }
+    if name == "threadManagement" { tool_core.before(which)? }
+    tool_core.check_cancelled()?
+    match ThreadControl.call(ctx.session_id, t, clean) {
+        .Ok(answer) => answer
+        .Err(message) => fail tool_core.error(message)
+    }
+}
+
+/// Never hand a network share, device name or automount to a server callback that may resolve it.
+/// Known local project names still need to be checked against the authenticated user's registry.
+priv fn check_location(args: std.json.Value) fails { tool_core.Error } {
+    if loose.string_at(args, "cwd") is .Some(cwd) {
+        if cwd.len() > 4096 || cwd.contains("\0") { fail tool_core.error("Invalid project path.") }
+        for flavor in [std.path.PathFlavor.Posix, .Windows] {
+            if config.LexicalPath.parse(cwd.trim(), flavor).kind.is_some() { fail tool_core.error("Choose a known local workspace.") }
+        }
+    }
+    let env = loose.member(args, "environment") ?? std.json.Value.Null
+    let start = loose.member(env, "startingState") ?? std.json.Value.Null
+    for part in [args.clone(), env.clone(), start.clone()] {
+        for key in ["ref", "branchName"] {
+            let .Some(raw) = loose.string_at(part, key) else { continue }
+            if key == "branchName" && raw.trim() == "" { continue }
+            let _ = assert_safe_ref(raw)?
+        }
+    }
+}

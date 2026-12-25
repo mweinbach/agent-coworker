@@ -1,0 +1,61 @@
+namespace interactive_tools
+
+test "frontmatter respects mixed line endings and a Unicode body" {
+    for line in ["\n", "\r\n"] {
+        let (yaml_text, body) = split_yaml_frontmatter("\u{feff}---${line}name: hello${line}---${line}${line}🐝\n---\nFinish")
+        assert yaml_text == .Some("name: hello") && body == "🐝\n---\nFinish"
+        let (head, rest) = split_yaml_frontmatter("---${line}name: hello${line}---")
+        assert head == .Some("name: hello") && rest == ""
+    }
+    let (yaml_text, body) = split_yaml_frontmatter("\u{feff}---\r\nmissing")
+    assert yaml_text is .None && body == "---\r\nmissing"
+    let (empty, after) = split_yaml_frontmatter("---\n---\nNo fields")
+    assert empty == .Some("") && after == "No fields"
+}
+
+test "slug, directory and character limits" {
+    assert is_valid_skill_slug("v2-3")
+    assert is_valid_skill_slug("a".repeat(64))
+    for bad in ["", "x--y", "-x", "x-", "foo_bar", "file.md", "a".repeat(65), "Ā", "A", "e\u{301}"] { assert !is_valid_skill_slug(bad) }
+    let doc = "---\nname: a\ndescription: ${"絵".repeat(1024)}\ncompatibility: ${"猫".repeat(500)}\n---\n🦓"
+    assert parse_document("a", "SKILL.md", doc, .Project, true)?.triggers == ["a"]
+    for raw in [
+        "", doc.replace("name: a", "name: b"), doc.replace("name: a", "name: Invalid"), doc.replace("name: a", ""),
+        doc.replace("description: ", "description: 💕"), doc.replace("compatibility: ", "compatibility: 💕"),
+        "---\nname: a\n---\n", "---\nname: a\ndescription: '   '\n---\n", "---\nname: [a]\ndescription: ok\n---\n",
+    ] { assert (try parse_document("a", "SKILL.md", raw, .Project, true)) is .Err(_) }
+    let builtin = parse_document("documents", "SKILL.md", "Plain", .BuiltIn, false)?
+    assert builtin.name == "documents" && builtin.triggers == ["docx", "word", "document"]
+}
+
+test "metadata and triggers as in the catalog" {
+    let skill = parse_document("print", "SKILL.md", """
+        ---
+        name: print
+        description: >
+          Read, write
+          and print
+        license: "  Test  "
+        compatibility: "  Local "
+        allowed-tools: print show
+        metadata:
+          triggers: a, b , , c
+          flag: true
+          number: 1
+          detail: {tags: [x, y]}
+        ---
+        Body.
+        """, .Project, true)?
+    assert skill.description == "Read, write and print"
+    assert skill.license == .Some("Test") && skill.compatibility == .Some("Local") && skill.allowed_tools == .Some("print show")
+    assert skill.metadata.get_cloned("flag") == .Some("true")
+    assert skill.metadata.get_cloned("number") == .Some("1")
+    assert skill.metadata.get_cloned("detail") == .Some("{\"tags\":[\"x\",\"y\"]}")
+    assert skill.triggers == ["a", "b", "c"]
+    assert parse_skill_frontmatter("triggers: [sun, moon, ' 🌧,雪 ', '  ']")?.triggers == .Some(["sun", "moon", "🌧,雪"])
+    assert parse_skill_frontmatter("triggers: sun, moon, , rain")?.triggers == .Some(["sun", "moon", "rain"])
+    for bad in ["name: [bad]", "name: a\nname: b", "- not a mapping", "triggers: {x: 1}", "description: [broken",
+        "metadata: {c: &c [*c]}", "metadata: [no]", "compatibility: {x: y}"] {
+        assert (try parse_skill_frontmatter(bad)) is .Err(_)
+    }
+}

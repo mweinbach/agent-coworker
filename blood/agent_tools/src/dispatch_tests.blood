@@ -1,0 +1,220 @@
+/// Test bridges echo the arguments they actually received. Errors before dispatch are observable:
+/// an echo for a refused call would be a failure.
+namespace agent_tools
+
+fn here() -> tool_core.Context {
+    let ctx = tool_core.Context.local("/project", "/home/alex")
+    ctx.session_id = "caller"
+    ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: ctx.cwd.clone() }], network: true }
+    ctx
+}
+
+priv layer EchoAgents: AgentControl {
+    fn call(request: AgentRequest) -> Result<std.json.Value, str> {
+        .Ok(loose.object([
+            ("parent", loose.text(request.session_id)), ("name", loose.text(request.action.name())), ("args", request.args.clone()),
+            ("online", loose.flag(request.policy.allows_network())), ("suffix", loose.text(request.system_prompt_suffix ?? "")),
+        ]))
+    }
+}
+
+layer EchoThreads: ThreadControl {
+    fn call(session_id: str, action: ThreadAction, args: std.json.Value) -> Result<std.json.Value, str> {
+        .Ok(loose.object([("session", loose.text(session_id)), ("name", loose.text(action.name())), ("args", args.clone())]))
+    }
+}
+
+priv fn recorded(ctx: tool_core.Context, tool: str, json: str) -> std.json.Value
+    needs { std.sys.Fs, tool_core.Host, AgentControl, ThreadControl } fails { tool_core.Error, std.json.Bad } {
+    let raw = std.json.Value.parse(json)?
+    let reply = run(ctx, tool, raw)?.value()
+    assert loose.string_at(reply, if AgentAction.named(tool).is_some() { "parent" } else { "session" }) == .Some(ctx.session_id.clone())
+    assert loose.string_at(reply, "name") == (if tool == "threadManagement" { loose.string_at(raw, "action") } else { .Some(tool.clone()) })
+    loose.member(reply, "args") ?? std.json.Value.Null
+}
+
+priv fn rejects(ctx: tool_core.Context, name: str, json: str) -> bool
+    needs { std.sys.Fs, tool_core.Host, AgentControl, ThreadControl } fails { std.json.Bad } {
+    (try run(ctx, name, std.json.Value.parse(json)?)).is_err()
+}
+
+priv fn names(defs: [inference.ToolDefinition]) -> Vec<str> { [d.name.clone() for d in defs] }
+
+test "all 17 tools have Rust's schemas, ids, descriptions and execution policies" {
+    provide { std.sys.Host } {
+        let rel = "../crates/cowork-tools/tests/fixtures/interop/tools.json"
+        let path = if std.sys.Fs.exists(rel)? { rel } else { "../$rel" }
+        let sample = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        let rust = loose.items_of(loose.member(sample, "catalog") ?? .Null)
+        let all = definitions()
+        assert all.len() == 17
+        for tool in all {
+            let found = false
+            for spec in rust {
+                if loose.string_at(spec, "name") != .Some(tool.name.clone()) { continue }
+                assert !found
+                found = true
+                assert loose.string_at(spec, "description") == .Some(tool.description.clone())
+                assert loose.same(tool.parameters, loose.member(spec, "parameters") ?? .Null)
+                assert spec.get_view("parallel") is .Some(.Bool { value: parallel }) && parallel == parallel_read(tool.name)
+                assert !tool.parameters.is_null()
+            }
+            assert found
+        }
+        assert agent_definitions(here()).len() == 7 && thread_definitions(here()).len() == 10
+    }
+}
+
+test "direct and combined thread calls share aliases, defaults and whole-history forks" {
+    provide { std.sys.Host, tool_core.NoHost, NoAgents, EchoThreads } {
+        let ctx = here()
+        for (method, input) in [
+            ("read_thread", "{}"),
+            ("fork_thread", r#"{"threadId":null}"#),
+            ("send_message_to_thread", r#"{"message":"hi","prompt":null}"#),
+            ("set_thread_title", r#"{"title":"updated"}"#),
+            ("set_thread_pinned", r#"{"pinned":true}"#),
+            ("set_thread_archived", r#"{"archived":false}"#),
+        ] {
+            let args = std.json.Value.parse(input)?
+            let u = put(args, "action", loose.text(method))
+            let got = recorded(ctx, method, input)?
+            assert loose.string_at(got, "threadId") == .Some("caller")
+            assert loose.same(got, recorded(ctx, "threadManagement", u.encode())?)
+            let explicit = put(args, "threadId", loose.text("old"))
+            assert loose.string_at(recorded(ctx, method, explicit.encode())?, "threadId") == .Some("old")
+        }
+        for input in [
+            r#"{"message":"hi"}"#, r#"{"prompt":"hi","message":" hi "}"#, r#"{"prompt":"hi","message":null}"#, r#"{"prompt":"hi"}"#,
+        ] {
+            let entry = prepare("send_message_to_thread", std.json.Value.parse(input)?)?
+            assert loose.same(entry, std.json.Value.parse(r#"{"prompt":"hi"}"#)?)
+        }
+        assert rejects(ctx, "send_message_to_thread", r#"{"message":"hi","prompt":"hello"}"#)?
+        assert rejects(ctx, "threadManagement", r#"{"action":"send_message_to_thread","prompt":"x","message":"y"}"#)?
+        assert rejects(ctx, "threadManagement", r#"{"action":"send_message_to_thread"}"#)?
+        assert rejects(ctx, "threadManagement", r#"{"action":"set_thread_pinned"}"#)?
+        assert rejects(ctx, "fork_thread", r#"{"fromTurnIndex":0}"#)?
+        assert rejects(ctx, "threadManagement", r#"{"action":"fork_thread","fromTurnIndex":99}"#)?
+        let forked = recorded(ctx, "fork_thread", r#"{"fromTurnIndex":null}"#)?
+        assert forked.get_view("fromTurnIndex").is_none()
+    }
+}
+
+test "a create flattens the environment, a fork keeps it, malformed choices and conflicts never arrive" {
+    provide { std.sys.Host, tool_core.NoHost, NoAgents, EchoThreads } {
+        let ctx = here()
+        let args = recorded(ctx, "create_thread", r#"{"prompt":"go","environment":{"type":"worktree","startingState":{"branchName":"feat/x"}}}"#)?
+        assert loose.same(args, std.json.Value.parse(r#"{"prompt":"go","environment":"worktree","branchName":"feat/x"}"#)?)
+        let local = recorded(ctx, "threadManagement", r#"{"action":"create_thread","prompt":"go","environment":{"type":"local"}}"#)?
+        assert loose.string_at(local, "environment") == .Some("local")
+        let state = r#"{"type":"worktree","branchName":"x","startingState":{"ref":"v1","branchName":"old"}}"#
+        let fork = recorded(ctx, "fork_thread", "{\"environment\":$state}")?
+        assert loose.same(loose.member(fork, "environment") ?? .Null, std.json.Value.parse(state)?)
+        assert rejects(ctx, "create_thread", "{\"prompt\":\"go\",\"environment\":$state}")?
+        assert rejects(ctx, "create_thread", r#"{"prompt":"go","branchName":"x","environment":{"type":"worktree","branchName":"y"}}"#)?
+        for bad in [r#""container""#, "{}", r#"{"type":"oops"}"#, r#"{"type":"local","ref":"bad"}"#, r#"{"type":"worktree","ref":""}"#,
+            r#"{"type":"worktree","startingState":{"sha":"abc"}}"#, r#"{"type":"worktree","base":"main"}"#] {
+            assert rejects(ctx, "fork_thread", "{\"environment\":$bad}")?
+        }
+    }
+}
+
+test "sandbox network role and scope gates hold for both tool spellings and stale catalogs" {
+    provide { std.sys.Host, tool_core.NoHost, EchoAgents, EchoThreads } {
+        let ctx = here()
+        assert thread_definitions(ctx).len() == 10
+        ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: ctx.cwd.clone() }], network: false }
+        assert thread_definitions(ctx).len() == 7
+        for t in [ThreadAction.Create, .Send, .Fork] {
+            let input = loose.object([("prompt", loose.text("go"))])
+            assert rejects(ctx, t.name(), input.encode())?
+            assert rejects(ctx, "threadManagement", put(input, "action", loose.text(t.name())).encode())?
+        }
+        let _ = recorded(ctx, "set_thread_title", r#"{"title":"ok"}"#)?
+        for policy in [sandbox_core.Policy.ReadOnly { network: true }, .NoProjectWrite { projects: [ctx.cwd.clone()], network: true }] {
+            ctx.policy = policy.clone()
+            assert thread_definitions(ctx).len() == 4
+            let _ = recorded(ctx, "list_threads", "{}")?
+            assert rejects(ctx, "set_thread_archived", r#"{"archived":true}"#)?
+            assert rejects(ctx, "threadManagement", r#"{"action":"set_thread_title","title":"no"}"#)?
+        }
+        ctx = here()
+        ctx.read_only = true
+        assert names(agent_definitions(ctx)) == ["listAgents", "waitForAgent", "inspectAgent"]
+        assert names(thread_definitions(ctx)) == ["list_projects", "list_threads", "read_thread", "threadManagement"]
+        for (name, args) in [
+            ("spawnAgent", r#"{"message":"m"}"#), ("sendAgentInput", r#"{"agentId":"x","message":"m"}"#),
+            ("resumeAgent", r#"{"agentId":"a"}"#), ("closeAgent", r#"{"agentId":"a"}"#),
+        ] { assert rejects(ctx, name, args)? }
+        ctx = here()
+        ctx.allowed_tools = .Some(["threadManagement", "list_threads"])
+        assert names(thread_definitions(ctx)) == ["list_threads", "threadManagement"]
+        assert rejects(ctx, "threadManagement", r#"{"action":"set_thread_archived","archived":false}"#)?
+        ctx = here()
+        ctx.targets = ["src"]
+        assert agent_definitions(ctx).is_empty() && thread_definitions(ctx).is_empty()
+        assert rejects(ctx, "spawnAgent", r#"{"message":"m"}"#)?
+        assert rejects(ctx, "list_threads", "{}")?
+        ctx.targets = []
+        ctx.strictness.scoped = true
+        assert rejects(ctx, "threadManagement", r#"{"action":"list_projects"}"#)?
+        ctx.strictness.scoped = false
+        ctx.is_root = false
+        assert rejects(ctx, "read_thread", "{}")? && rejects(ctx, "listAgents", "{}")?
+    }
+}
+
+test "agent bridge sees only checked names, arguments, scope and the calling parent" {
+    provide { std.sys.Host, tool_core.NoHost, EchoAgents, NoThreads } {
+        let ctx = tool_core.Context.local("/workspace", "/home/test")
+        let raw = std.json.Value.parse(r#"{"message":"  m ","nickname":" nick ","forkContext":true,"systemPromptSuffix":"extra","parentId":"other"}"#)?
+        let sent = child(ctx, .Spawn, raw)?
+        assert sent.get_view("online") is .Some(.Bool { value: false })
+        assert loose.string_at(sent, "suffix") == .Some("")
+        assert loose.same(loose.member(sent, "args") ?? .Null, std.json.Value.parse(r#"{"message":"m","nickname":"nick","forkContext":true,"contextMode":"full"}"#)?)
+        assert loose.string_at(workflow_spawn(ctx, raw, "schema")?, "suffix") == .Some("schema")
+        let spawned = recorded(ctx, "spawnAgent", r#"{"message":" task ","contextMode":"brief","briefing":"  concise "}"#)?
+        assert loose.string_at(spawned, "contextMode") == .Some("brief") && loose.string_at(spawned, "briefing") == .Some("concise")
+        assert loose.string_at(recorded(ctx, "spawnAgent", r#"{"message":"m"}"#)?, "contextMode") == .Some("none")
+        for raw in [
+            r#"{"message":"   "}"#, r#"{"message":"ok","nickname":" "}"#, r#"{"message":"ok","contextMode":"brief"}"#,
+            r#"{"message":"m","contextMode":"brief","briefing":" "}"#, r#"{"message":"m","contextMode":"none","forkContext":true}"#,
+            r#"{"message":"ok","targetPaths":[]}"#, r#"{"message":"ok","targetPaths":[false]}"#, r#"{"message":"ok","role":"root"}"#,
+        ] { assert rejects(ctx, "spawnAgent", raw)? }
+        for (name, raw) in [
+            ("listAgents", "{}"), ("inspectAgent", r#"{"agentId":"a"}"#), ("resumeAgent", r#"{"agentId":"a"}"#),
+            ("closeAgent", r#"{"agentId":"a"}"#), ("sendAgentInput", r#"{"agentId":"a","message":"hi","interrupt":true}"#),
+            ("waitForAgent", r#"{"agentIds":["a","b"],"mode":"all","timeoutMs":300000,"includeReport":true}"#),
+        ] { assert loose.same(recorded(ctx, name, raw)?, std.json.Value.parse(raw)?) }
+        assert rejects(ctx, "waitForAgent", r#"{"agentIds":["a"],"timeoutMs":300001}"#)?
+        assert rejects(ctx, "waitForAgent", r#"{"agentIds":[]}"#)?
+        assert rejects(ctx, "listAgents", r#"{"foreign":true}"#)?
+    }
+}
+
+test "detached bridges refuse every call, including a lookup" {
+    provide { std.sys.Host, tool_core.NoHost, NoAgents, NoThreads } {
+        assert rejects(here(), "list_projects", "{}")?
+        assert rejects(here(), "inspectAgent", r#"{"agentId":"a"}"#)?
+    }
+}
+
+test "neither tool form forwards a foreign workspace or a ref that could be an option" {
+    provide { std.sys.Host, tool_core.NoHost, NoAgents, EchoThreads } {
+        let ctx = here()
+        for bad in [
+            r#"{"cwd":"\\\\host.invalid\\share\\folder"}"#,
+            r#"{"cwd":"/net/host.invalid/work"}"#,
+            r#"{"cwd":"a\u0000b"}"#,
+        ] {
+            let args = put(std.json.Value.parse(bad)?, "prompt", loose.text("go"))
+            assert rejects(ctx, "create_thread", args.encode())?
+            assert rejects(ctx, "threadManagement", put(args, "action", loose.text("create_thread")).encode())?
+        }
+        for raw in [
+            r#"{"branchName":"--force"}"#, r#"{"environment":{"type":"worktree","ref":"--force"}}"#,
+            r#"{"environment":{"type":"worktree","startingState":{"branchName":"--force"}}}"#,
+        ] { assert rejects(ctx, "fork_thread", raw)? }
+    }
+}

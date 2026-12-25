@@ -1,0 +1,84 @@
+namespace file_tools
+
+/// Same minimal Office packages as cowork-tools/tests/integration/read_documents_tests.rs.
+priv fn docx() -> Vec<u8> fails { office_files.Error } {
+    let z = office_files.ArchiveWriter.new()
+    let word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    let text = "<w:document xmlns:w=\"$word\"><w:body>"
+    for line in ["First", "Second", "Third"] { text.push("<w:p><w:r><w:t>$line</w:t></w:r></w:p>") }
+    text.push("</w:body></w:document>")
+    z.add("word/document.xml", std.bytes.of_str(text), true)
+    z.finish([])?
+}
+
+priv fn xlsx() -> Vec<u8> fails { office_files.Error } {
+    let z = office_files.ArchiveWriter.new()
+    let sheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    z.add("xl/workbook.xml", std.bytes.of_str("<workbook xmlns=\"$sheet\" xmlns:r=\"$rel\"><sheets><sheet name=\"Budget\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"), true)
+    z.add("xl/_rels/workbook.xml.rels", std.bytes.of_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$rel/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"), true)
+    z.add("xl/worksheets/sheet1.xml", std.bytes.of_str("<worksheet xmlns=\"$sheet\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Rent</t></is></c><c r=\"B1\"><v>1200</v></c></row></sheetData></worksheet>"), true)
+    z.finish([])?
+}
+
+test "read_documents: explicit text, content provenance, line offsets and skipped Office and PDF counts" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-docs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let original = docx()?
+        let plan = config.join(ctx.cwd, "plan.docx")
+        std.sys.Fs.write(plan, original)?
+        std.sys.Fs.write(config.join(ctx.cwd, "budget.xlsx"), xlsx()?)?
+        std.sys.write_text(config.join(ctx.cwd, "memo.pdf"), two_pages("A needle in a page"))?
+        std.sys.write_text(config.join(ctx.cwd, "old.doc"), r#"{\rtf1\ansi Old words\par}"#)?
+        std.sys.write_text(config.join(ctx.cwd, "notes.txt"), "Second\n")?
+        let d = invoke(ctx, "read", loose.object([("filePath", loose.text("plan.docx"))]))?
+        assert d.parts().len() == 2
+        let all = d.text() ?? ""
+        for piece in ["doc_read", "doc_render", "First", "Second", "Third"] { assert all.contains(piece) }
+        let line = ""
+        for row in all.split("\n") {
+            if row.ends_with("\tSecond") { line = row[..row.len() - 7].clone() }
+        }
+        assert !line.is_empty()
+        let page = output(ctx, "read", "{\"filePath\":\"plan.docx\",\"offset\":$line,\"limit\":1}")?
+        assert page.contains("Second") && !page.contains("First") && !page.contains("Third")
+        assert page.contains("pass offset=${std.num.parse_u64(line)? + 1} to continue")
+        let sheet = output(ctx, "read", r#"{"filePath":"budget.xlsx"}"#)?
+        for piece in ["sheet_read", "Budget", "Rent", "1200"] { assert sheet.contains(piece) }
+        assert (output(ctx, "read", r#"{"filePath":"old.doc"}"#)?).contains("Old words")
+        let skipped = output(ctx, "grep", r#"{"pattern":"Second"}"#)?
+        assert skipped.contains("notes.txt:1:Second") && skipped.contains("Not searched: 4 Word")
+        let found = output(ctx, "grep", r#"{"pattern":"Second","path":"plan.docx"}"#)?
+        assert found.contains("Second") && !found.contains("Third") && found.contains("$line:Second")
+        let pdf = output(ctx, "read", r#"{"filePath":"memo.pdf"}"#)?
+        assert pdf.contains("pdf_text") && pdf.contains("pdf_render") && pdf.contains("No text on this page")
+        let article = output(ctx, "grep", r#"{"pattern":"needle","path":"memo.pdf"}"#)?
+        assert article.contains("2:A needle in a page")
+        let .Err(e) = try output(ctx, "edit", r#"{"filePath":"plan.docx","oldString":"First","newString":"Last"}"#) else { assert false; return }
+        assert e.message.contains("doc_edit") && std.sys.Fs.read(plan)? == original
+    }
+}
+
+test "ODP text comes from the checked Office package and plain text writes cannot damage binary documents" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-doc-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let deck = office_fixtures.bytes("interop/slide_odp/powerpoint.odp")?
+        let path = config.join(ctx.cwd, "talk.ODP")
+        std.sys.Fs.write(path, deck)?
+        let words = output(ctx, "read", r#"{"filePath":"talk.ODP"}"#)?
+        assert words.contains("slides_read") && words.contains("Slide 1")
+        for (name, use) in [("new.docm", "doc_create"), ("budget.XLSX", "sheet_create"), ("slides.pptx", "slides_create"), ("talk.ODP", "slides_create"), ("new.PDF", "office_to_pdf")] {
+            let call = loose.object([("filePath", loose.text(name)), ("content", loose.text("plain"))])
+            let .Err(e) = try invoke(ctx, "write", call) else { assert false; continue }
+            assert e.message.contains(use)
+        }
+        assert std.sys.Fs.read(path)? == deck && document("win.pot").is_none()
+        std.sys.write_text(config.join(ctx.cwd, "broken.pptx"), "not zip")?
+        let .Err(e) = try output(ctx, "read", r#"{"filePath":"broken.pptx"}"#) else { assert false; return }
+        assert e.message.contains("Could not read broken.pptx")
+    }
+}

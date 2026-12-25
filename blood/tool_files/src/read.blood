@@ -1,0 +1,117 @@
+namespace tool_files
+
+/// Never an allocation sized by the model, or the unbounded tail of a growing file.
+pub const MAX_BUFFER: u64 = 256 * 1024 * 1024
+const CHUNK: u64 = 64 * 1024
+priv const MAX_BATCH: u64 = 1024 * 1024
+
+pub fn info(ctx: tool_core.Context, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { tool_core.Error } {
+    let real = read_path(ctx, path)?
+    let st = std.sys.Fs.lstat(real) catch { e => fail io("stat", real, e.kind) }
+    if st.kind == .File { regular(st, real)? }
+    if st.kind == .Symlink { fail link_error(path) }
+    st
+}
+
+fn regular(st: std.sys.Stat, path: str) fails { tool_core.Error } {
+    if st.kind == .Dir { fail tool_core.error("'$path' is a directory, not a file.") }
+    if st.kind == .Symlink { fail link_error(path) }
+    if st.kind != .File { fail tool_core.error("Cannot read $path: not a regular file.") }
+    if st.nlink != 1 { fail tool_core.error("Refusing to access '$path': the file has another name or its link count is unknown.") }
+}
+
+fn link_error(path: str) -> tool_core.Error {
+    tool_core.error("Refusing to access '$path': the path is a symbolic link, not a regular file.")
+}
+
+fn changed(path: str) -> tool_core.Error { tool_core.error("File '$path' changed during mutation or read. Please try again.") }
+
+fn stat_open(fd: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { tool_core.Error } {
+    std.sys.Fs.stat_fd(fd) catch { e => fail tool_core.error("Could not check opened file: ${e.kind.message()}") }
+}
+
+/// Verifies that the name returned by the kernel still names this handle. A caller with a different root,
+/// such as a skills folder, must also authorize the returned path.
+pub fn opened_file_real_path(fd: std.os.Fd, path: str) -> str needs { std.sys.Fs, FileSys } fails { tool_core.Error } {
+    let st = stat_open(fd)?
+    regular(st, path)?
+    let real = real_name(fd)?
+    let entry = std.sys.Fs.lstat(real) catch { std.sys.IoError { .. } => fail changed(path) }
+    if st.file_id().is_none() || entry != st { fail changed(path) }
+    real
+}
+
+fn open_regular(path: str) -> std.os.Fd from {} needs { std.sys.Fs, FileSys } fails { tool_core.Error } {
+    let before = std.sys.Fs.lstat(path) catch { e => fail io("stat", path, e.kind) }
+    regular(before, path)?
+    // Refuse links even on a last-moment swap. A FIFO cannot make this wait for a writer.
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail io("open", path, e.kind) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if opened_file_real_path(fd, path)? != path || stat_open(fd)? != before { fail changed(path) }
+    move fd
+}
+
+/// For a path returned by [[read_path]]. A stale path confers no right to its new target.
+pub fn open_checked(ctx: tool_core.Context, path: str) -> std.os.Fd from {} needs {
+    std.sys.Fs, tool_core.Host, FileSys
+} fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let real = read_path(ctx, path)?
+    if real != path { fail link_error(path) }
+    let fd = open_regular(real)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if read_path(ctx, opened_file_real_path(fd, path)?)? != real { fail changed(path) }
+    tool_core.check_cancelled()?
+    move fd
+}
+
+/// On a checked descriptor, one chunk of at most 1 MiB, empty at EOF.
+pub fn read_chunk(fd: std.os.Fd, limit: u64) -> Vec<u8> needs { std.sys.Fs, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let bytes = std.bytes.Bytes.with_capacity(std.num.min(limit, MAX_BATCH))
+    let _ = std.sys.Fs.read_some_max(fd, mut bytes, std.num.min(limit, MAX_BATCH)) catch {
+        e => fail tool_core.error("Failed to read file: ${e.kind.message()}")
+    }
+    tool_core.check_cancelled()?
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// A prefix with one extra byte when the contents ran over the limit. The numbers only move forward,
+/// even with a sparse file, an endless source or short reads.
+priv fn prefix(fd: std.os.Fd, limit: u64) -> (Vec<u8>, bool) needs { std.sys.Fs, tool_core.Host } fails { tool_core.Error } {
+    let cap = std.num.min(MAX_BUFFER, limit)
+    let data = std.bytes.Bytes.new()
+    while data.len() <= cap {
+        tool_core.check_cancelled()?
+        let at = data.len()
+        let n = std.sys.Fs.read_at(fd, at, std.num.min(CHUNK, cap + 1 - at), mut data) catch {
+            e => fail tool_core.error("Failed to read file: ${e.kind.message()}")
+        }
+        if n == 0 { break }
+    }
+    tool_core.check_cancelled()?
+    let truncated = data.len() > cap
+    if truncated { data.truncate(cap) }
+    (std.bytes.Bytes.into_vec(move data), truncated)
+}
+
+/// The complete file behind a checked handle. Leaves the stream position as it was.
+pub fn from_fd(fd: std.os.Fd, limit: u64) -> Vec<u8> needs { std.sys.Fs, tool_core.Host } fails { tool_core.Error } {
+    let before = stat_open(fd)?
+    regular(before, "opened file")?
+    let cap = std.num.min(MAX_BUFFER, limit)
+    if before.len > cap { fail tool_core.error("File exceeds the $cap-byte size limit.") }
+    let (bytes, truncated) = prefix(fd, cap)?
+    if truncated { fail tool_core.error("File exceeds the $cap-byte size limit.") }
+    if bytes.len() != before.len || stat_open(fd)? != before { fail changed("opened file") }
+    bytes
+}
+
+/// A complete read. For a prefix or large text, use [[read_chunk]] on the fd from [[open_checked]].
+pub fn read_bytes(ctx: tool_core.Context, path: str, limit: u64) -> Vec<u8> needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let fd = open_checked(ctx, read_path(ctx, path)?)?
+    defer std.sys.Fs.close_quiet(move fd)
+    from_fd(fd, limit)?
+}

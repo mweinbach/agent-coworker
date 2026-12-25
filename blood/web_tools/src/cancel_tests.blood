@@ -1,0 +1,53 @@
+/// Rust web_tools_cancellation_tests covers header and body stalls, including Agent image requests.
+namespace web_tools
+
+priv layer StoppedAfter(when: u64): tool_core.Host needs { tool_core.Host, std.sys.Clock } {
+    fn cancelled() -> bool { std.sys.Clock.now() >= when }
+    ..
+}
+
+test "stop a request already waiting for a head, an inline response, a download or a query" {
+    provide { TestHost, Session(config.ToolApiKeys { exa: .Some("dummy-only"), parallel: .Some("dummy-only"), perplexity: .Some("dummy-only") }) } {
+        let server = model_http.Loopback.open()?
+        defer server.close()
+        let service = "http://127.0.0.1:${server.port}/stuck"
+        let ctx = online()
+        ctx.env = std.sys.EnvMap.from([
+            ("COWORK_EXA_SEARCH_URL", service.clone()), ("COWORK_PARALLEL_SEARCH_URL", service.clone()),
+            ("COWORK_PERPLEXITY_SEARCH_URL", service.clone()), ("COWORK_PERPLEXITY_AGENT_URL", service.clone()),
+        ])?
+        scope {
+            let listener = fork { server.serve { mut c => respond_slow(mut c) } }
+            let outcomes: Vec<(str, Result<tool_core.Output, tool_core.Error>, u64)> = []
+            for (endpoint, what) in [("exa", "web"), ("parallel", "web"), ("perplexity", "web"), ("perplexity", "image"), ("fetch", "headers"), ("fetch", "partial")] {
+                let tool = if endpoint == "fetch" { "webFetch" } else { "webSearch" }
+                let url = "http://slow.example.test:${server.port}/${what}"
+                let args = if tool == "webSearch" {
+                    loose.object([("query", loose.text("waiting")), ("searchType", loose.text(what))])
+                } else { loose.object([("url", loose.text(url))]) }
+                ctx.provider_options = loose.object([("webSearchProvider", loose.text(endpoint))])
+                let then = std.sys.Clock.now()
+                let returned = provide { std.sys.Dns.Memory, StoppedAfter(then + 200_000_000), ToFixture } {
+                    std.sys.DnsTable.set("slow.example.test", ["8.8.8.8"])
+                    try run(ctx, tool, args)
+                }
+                outcomes.push((tool.clone(), returned, std.sys.Clock.now() - then))
+            }
+            listener.cancel()
+            for (tool, answer, elapsed) in outcomes {
+                let .Err(e) = answer else { fail tool_core.error("stalled server returned an answer") }
+                assert e.message.contains("${tool} aborted")
+                assert elapsed < 5_000_000_000
+            }
+        }
+    }
+}
+
+priv fn respond_slow(mut c: model_http.Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(req) = c.head() ?? .None else { return }
+    let _ = c.body(8192) ?? []
+    if req.path == "/partial" && c.begin(200, [("content-type", "text/plain")]) {
+        let _ = c.send("first")
+    }
+    c.gone()
+}

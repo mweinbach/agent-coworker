@@ -1,0 +1,52 @@
+/// An AcroForm push button uses a form XObject as its icon. /AP draws the icon at
+/// widget size so a viewer that does not regenerate appearances sees it too.
+namespace pdf_tools
+
+fn button_fit(w: f64, h: f64, iw: f64, ih: f64) -> Box {
+    let k = std.f64.min(w / iw, h / ih)
+    let x = (w - iw * k) * 0.5
+    let y = (h - ih * k) * 0.5
+    Box { x0: x, y0: y, x1: w - x, y1: h - y }
+}
+
+fn Book.button_icon(mut d: Book, spec: std.json.Value, files: Inputs) -> u64 fails { tool_core.Error } {
+    let name = required(spec,"image")?
+    let page = integer(spec,"image_page",1)
+    if page == 0 { fail tool_core.error("image_page is 1-based.") }
+    let bytes = files.read(name)?
+    let (id,w,h) = if std.bytes.starts_with(bytes, b"%PDF-") {
+        let src = open_pdf(bytes)?
+        if page > src.pages.len() { fail tool_core.error("Image page does not exist.") }
+        let scene = src.scene(src.pages[page-1])?
+        if scene.uncertain { fail tool_core.error("Cannot render this PDF page as a button image.") }
+        let art = src.page_picture(scene, 144.0, true)?
+        d.new_image(png(art)?)?
+    } else {
+        if page != 1 { fail tool_core.error("A bitmap has one page.") }
+        d.new_image(bytes)?
+    }
+    if w < 1.0 || h < 1.0 { fail tool_core.error("The icon is empty.") }
+    let icon = d.appearance(w,h,"q ${decimal(w)} 0 0 ${decimal(h)} 0 0 cm /Image Do Q\n")
+    let res = d.child(icon, "Resources")?
+    let xobjects = d.child(res, "XObject")?
+    d.set(xobjects, "Image", id)
+    icon
+}
+
+fn Book.button_face(mut d: Book, widget: u64, icon: u64) fails { tool_core.Error } {
+    let mk = d.child(widget, "MK")?
+    d.set(mk,"I",icon)
+    d.put_int(mk,"TP",if icon == 0 { 0 } else { 1 })
+    if icon == 0 { return }
+    let bounds = d.rect(d.get(icon, "BBox"))?
+    let frame = d.rect(d.get(widget,"Rect"))?
+    check_size(frame.w(),frame.h())?
+    if bounds.w() <= 0.0 || bounds.h() <= 0.0 { fail tool_core.error("Invalid button aspect ratio.") }
+    let b = button_fit(frame.w(),frame.h(), bounds.w(),bounds.h())
+    let code = "q ${decimal(b.w()/bounds.w())} 0 0 ${decimal(b.h()/bounds.h())} ${decimal(b.x0)} ${decimal(b.y0)} cm /Icon Do Q\n"
+    let normal = d.appearance(frame.w(), frame.h(), code)
+    let res = d.child(normal, "Resources")?
+    let icons = d.child(res, "XObject")?
+    d.set(icons,"Icon",icon)
+    d.normal(widget, normal)
+}

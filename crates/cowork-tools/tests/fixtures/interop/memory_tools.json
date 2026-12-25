@@ -1,0 +1,663 @@
+{
+  "tools": [
+    {
+      "name": "memory",
+      "description": "Read, write, search, or delete persistent SQLite memory entries across workspace and global scopes.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "read",
+              "write",
+              "search",
+              "delete"
+            ],
+            "description": "Operation to perform."
+          },
+          "key": {
+            "type": "string",
+            "description": "Memory key (defaults to 'AGENT.md' for read; required for write/delete)."
+          },
+          "content": {
+            "type": "string",
+            "description": "Content to store when action is 'write'."
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query when action is 'search'."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "workspace",
+              "global",
+              "both"
+            ],
+            "description": "Memory scope (default: workspace for write/delete, both for search)."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "recallMemory",
+      "description": "Read or search Markdown memories in the advanced memory store by name, slug, or keyword query.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Exact memory name or slug to read."
+          },
+          "query": {
+            "type": "string",
+            "description": "Optional search keyword across workspace, shared (chats), and global memories."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "workspace",
+              "global",
+              "both"
+            ],
+            "description": "workspace = this workspace's memories; global = shared (chats) and global memories; both (default) = all."
+          }
+        }
+      }
+    },
+    {
+      "name": "manageMemory",
+      "description": "List, read, create, edit, update, delete, or refresh structured Markdown memories. Writes target the workspace (default) or global scope. Use list/read before creating or editing.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "read",
+              "create",
+              "edit",
+              "refresh_index",
+              "update",
+              "delete"
+            ],
+            "description": "Memory management action to perform."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-facing memory name. Required for create; usable as a read target. With edit it renames the memory. Without slug it is also the update/delete target, and an update keeps the existing name."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Stable memory slug. Required for edit; targets read/update/delete; optional for create. With slug, an update's name renames the memory."
+          },
+          "description": {
+            "type": "string",
+            "description": "Concise 1-line summary shown in MEMORY.md."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "feedback",
+              "project",
+              "note"
+            ],
+            "description": "Memory type. Defaults to note when creating."
+          },
+          "body": {
+            "type": "string",
+            "description": "Markdown body for create, edit, or update."
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "active",
+              "chats"
+            ],
+            "description": "Read source: auto (default) searches every readable folder, active only this session's folder, chats only the shared (chats) folder."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "workspace",
+              "global"
+            ],
+            "description": "Folder that create/edit/update/delete/refresh_index write to. Defaults to workspace."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "readPastConversation",
+      "description": "List or inspect past conversation transcripts from the current workspace stored in SessionDb.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "list": {
+            "type": "boolean",
+            "description": "When true, list recent past conversations in this workspace."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "Specific past session ID to read."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Index of the first message to read (default: 0). When a read stops early, its last line gives the offset to continue from."
+          },
+          "maxTurns": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum messages to return when reading a session. By default a read returns as many messages as fit in the transcript size limit."
+          }
+        }
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "memory",
+      "args": {
+        "action": "read"
+      },
+      "output": "No memory entry found for key 'AGENT.md'."
+    },
+    {
+      "name": "memory",
+      "args": {
+        "action": "write",
+        "key": "AGENT.md",
+        "content": "  Hot note  "
+      },
+      "output": {
+        "ok": true,
+        "scope": "workspace",
+        "key": "hot",
+        "tier": "hot",
+        "updatedAt": "TIME"
+      }
+    },
+    {
+      "name": "memory",
+      "args": {
+        "action": "write",
+        "scope": "global",
+        "key": "Preferences.md",
+        "content": "Global note"
+      },
+      "output": {
+        "ok": true,
+        "scope": "user",
+        "key": "preferences",
+        "tier": "cold",
+        "updatedAt": "TIME"
+      }
+    },
+    {
+      "name": "memory",
+      "args": {
+        "action": "read"
+      },
+      "output": "Hot note"
+    },
+    {
+      "name": "memory",
+      "args": {
+        "action": "search",
+        "query": "GLOBAL"
+      },
+      "output": "[global] cold: preferences — Global note"
+    },
+    {
+      "name": "memory",
+      "args": {
+        "action": "delete",
+        "scope": "global",
+        "key": "Preferences.md"
+      },
+      "output": {
+        "ok": true,
+        "deleted": true,
+        "key": "Preferences.md",
+        "scope": "user"
+      }
+    },
+    {
+      "name": "memory",
+      "args": {
+        "action": "search",
+        "query": "global"
+      },
+      "output": "No matching memory entries."
+    },
+    {
+      "name": "recallMemory",
+      "args": {
+        "name": "Style"
+      },
+      "output": "# Style (feedback, scope=chats)\nShared\n\nUse tabs."
+    },
+    {
+      "name": "recallMemory",
+      "args": {
+        "query": "tabs",
+        "scope": "global"
+      },
+      "output": "- [chats] Style (`team_style`): Shared\n  Use tabs."
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "create",
+        "name": "Team Notes",
+        "slug": "Team_Notes.md",
+        "type": "project",
+        "description": "Guide",
+        "body": " v1 "
+      },
+      "output": {
+        "ok": true,
+        "action": "create",
+        "folder": "WORKSPACE",
+        "entry": {
+          "slug": "team_notes",
+          "name": "Team Notes",
+          "description": "Guide",
+          "type": "project",
+          "scope": "workspace",
+          "body": "v1",
+          "updatedAt": "TIME"
+        }
+      }
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "update",
+        "name": "team_notes",
+        "body": "v2"
+      },
+      "output": {
+        "ok": true,
+        "action": "update",
+        "folder": "WORKSPACE",
+        "entry": {
+          "slug": "team_notes",
+          "name": "Team Notes",
+          "description": "Guide",
+          "type": "project",
+          "scope": "workspace",
+          "body": "v2",
+          "updatedAt": "TIME"
+        }
+      }
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "edit",
+        "slug": "team_notes",
+        "name": "Renamed"
+      },
+      "output": {
+        "ok": true,
+        "action": "edit",
+        "folder": "WORKSPACE",
+        "entry": {
+          "slug": "team_notes",
+          "name": "Renamed",
+          "description": "Guide",
+          "type": "project",
+          "scope": "workspace",
+          "body": "v2",
+          "updatedAt": "TIME"
+        }
+      }
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "list"
+      },
+      "output": {
+        "activeFolder": "WORKSPACE",
+        "writableFolder": "WORKSPACE",
+        "readableFolders": [
+          "WORKSPACE",
+          "(chats)",
+          "_global"
+        ],
+        "memoriesDir": "ROOT/memories",
+        "writeRoots": [
+          "ROOT/memories/WORKSPACE",
+          "ROOT/memories/_global"
+        ],
+        "readRoots": [
+          "ROOT/memories/WORKSPACE",
+          "ROOT/memories/(chats)",
+          "ROOT/memories/_global"
+        ],
+        "folders": [
+          {
+            "folder": "WORKSPACE",
+            "scope": "workspace",
+            "path": "ROOT/memories/WORKSPACE",
+            "writable": true,
+            "memories": [
+              {
+                "slug": "team_notes",
+                "name": "Renamed",
+                "description": "Guide",
+                "type": "project",
+                "updatedAt": "TIME"
+              }
+            ]
+          },
+          {
+            "folder": "(chats)",
+            "scope": "chats",
+            "path": "ROOT/memories/(chats)",
+            "writable": false,
+            "memories": [
+              {
+                "slug": "team_style",
+                "name": "Style",
+                "description": "Shared",
+                "type": "feedback",
+                "updatedAt": "TIME",
+                "originSessionId": "ts-1"
+              }
+            ]
+          },
+          {
+            "folder": "_global",
+            "scope": "global",
+            "path": "ROOT/memories/_global",
+            "writable": true,
+            "memories": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "read",
+        "name": "renamed"
+      },
+      "output": {
+        "found": true,
+        "folder": "WORKSPACE",
+        "scope": "workspace",
+        "writable": true,
+        "memory": {
+          "slug": "team_notes",
+          "name": "Renamed",
+          "description": "Guide",
+          "type": "project",
+          "scope": "workspace",
+          "body": "v2",
+          "updatedAt": "TIME"
+        }
+      }
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "read",
+        "name": "Style",
+        "source": "chats"
+      },
+      "output": {
+        "found": true,
+        "folder": "(chats)",
+        "scope": "chats",
+        "writable": false,
+        "memory": {
+          "slug": "team_style",
+          "name": "Style",
+          "description": "Shared",
+          "type": "feedback",
+          "scope": "chats",
+          "body": "Use tabs.",
+          "updatedAt": "TIME",
+          "originSessionId": "ts-1"
+        }
+      }
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "read",
+        "slug": "missing"
+      },
+      "output": {
+        "found": false,
+        "target": "missing",
+        "searchedFolders": [
+          "WORKSPACE",
+          "(chats)",
+          "_global"
+        ]
+      }
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "edit",
+        "slug": "missing",
+        "body": "never"
+      },
+      "output": {
+        "ok": false,
+        "action": "edit",
+        "folder": "WORKSPACE",
+        "slug": "missing",
+        "reason": "not_found"
+      }
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "refresh_index"
+      },
+      "output": {
+        "ok": true,
+        "action": "refresh_index",
+        "folder": "WORKSPACE",
+        "indexPath": "ROOT/memories/WORKSPACE/MEMORY.md"
+      }
+    },
+    {
+      "name": "recallMemory",
+      "args": {
+        "query": "v2"
+      },
+      "output": "- [workspace] Renamed (`team_notes`): Guide\n  v2"
+    },
+    {
+      "name": "manageMemory",
+      "args": {
+        "action": "delete",
+        "slug": "team_notes"
+      },
+      "output": {
+        "ok": true,
+        "deleted": true,
+        "slug": "team_notes",
+        "scope": "workspace"
+      }
+    },
+    {
+      "name": "readPastConversation",
+      "args": {
+        "list": true
+      },
+      "output": "- `past` — **Title past** (updated 2026-10-30T10:05:00.000Z, 4 messages)"
+    },
+    {
+      "name": "readPastConversation",
+      "args": {
+        "sessionId": "past"
+      },
+      "output": "# Title past (past)\nUpdated: 2026-10-30T10:05:00.000Z\n\nUSER: Which database?\nASSISTANT → lookup({\"query\":\"db\"})\nTOOL[lookup]: SQLite\n[image: image/png]\nASSISTANT: SQLite.\n\nShowing messages 1–4 of 4."
+    },
+    {
+      "name": "readPastConversation",
+      "args": {
+        "sessionId": "past",
+        "maxTurns": 2
+      },
+      "output": "# Title past (past)\nUpdated: 2026-10-30T10:05:00.000Z\n\nUSER: Which database?\nASSISTANT → lookup({\"query\":\"db\"})\n\nShowing messages 1–2 of 4. More remain: call again with offset=2."
+    },
+    {
+      "name": "readPastConversation",
+      "args": {
+        "sessionId": "past",
+        "offset": 2
+      },
+      "output": "# Title past (past)\nUpdated: 2026-10-30T10:05:00.000Z\n\nTOOL[lookup]: SQLite\n[image: image/png]\nASSISTANT: SQLite.\n\nShowing messages 3–4 of 4."
+    },
+    {
+      "name": "readPastConversation",
+      "args": {
+        "sessionId": "past",
+        "offset": 9
+      },
+      "output": "# Title past (past)\nUpdated: 2026-10-30T10:05:00.000Z\n\nNo messages at offset 9; this conversation has 4."
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Which "
+        },
+        {
+          "type": "text",
+          "text": "database?"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "private"
+        },
+        {
+          "type": "toolCall",
+          "id": "x",
+          "name": "lookup",
+          "arguments": {
+            "query": "db"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "toolResult",
+          "toolCallId": "x",
+          "content": [
+            {
+              "type": "text",
+              "text": "SQLite"
+            },
+            {
+              "type": "media",
+              "kind": "image",
+              "source": {
+                "mimeType": "image/png",
+                "data": "YWJj"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "SQLite."
+        }
+      ]
+    }
+  ],
+  "legacy": "---\nname: Style\ndescription: Shared\nmetadata:\n  type: feedback\n  originSessionId: ts-1\n---\n\nUse tabs.\n",
+  "slugs": [
+    [
+      "Team_Preferences.md",
+      "team_preferences"
+    ],
+    [
+      "notes.v2.md",
+      "notes.v2"
+    ],
+    [
+      "İstanbul",
+      "i-stanbul"
+    ],
+    [
+      "a..b__c--d",
+      "a..b__c-d"
+    ],
+    [
+      "foo.md.md",
+      "foo.md"
+    ],
+    [
+      "﻿Team_Notes.md﻿",
+      "team_notes"
+    ],
+    [
+      "x.md",
+      "x.md"
+    ],
+    [
+      "日本語メモ",
+      "memory"
+    ],
+    [
+      "café_menu.v1",
+      "caf-_menu.v1"
+    ],
+    [
+      "--x--",
+      "x"
+    ],
+    [
+      "Build Commands",
+      "build-commands"
+    ],
+    [
+      "Memory.MD",
+      "memory"
+    ],
+    [
+      "   ",
+      "memory"
+    ],
+    [
+      "Mixed_Case.Notes",
+      "mixed_case.notes"
+    ]
+  ]
+}

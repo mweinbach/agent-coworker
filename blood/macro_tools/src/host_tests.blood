@@ -1,0 +1,35 @@
+namespace macro_tools
+
+test "the interpreter receives the messages and clock of one call" {
+    provide { std.sys.Clock.Fixed, tool_core.NoHost } {
+        let args = std.json.Value.parse(r#"{"answers":["Bo"," yes ",null]}"#)?
+        let h = unattended(args)?
+        let q = vba.Question { title: "", text: "Who is it for?", default: "Ada" }
+        assert h.question(q) == .Some("Bo")
+        let m = vba.Message { title: "", text: "Write Bo?", buttons: [.Yes, .No] }
+        assert h.message(m) == .Some(.Yes)
+        assert h.question(q).is_none() && h.open.is_none()
+        assert h.question(q).is_none() && (h.open ?? "").contains("it suggests \"Ada\"")
+        assert h.sayings().contains("- Who is it for?\n- Write Bo?")
+        assert h.stopped()
+    }
+}
+
+test "an invalid file never starts a macro" {
+    provide { std.sys.Clock.Fixed, tool_core.NoHost } {
+        let h = unattended(loose.object([]))?
+        let result = try h.run([], "broken.xlsm", "Main", 19)
+        let .Err(fault) = result else { assert false; return }
+        assert h.failure("Main", fault).contains("Nothing was saved")
+    }
+}
+
+test "limits on what a macro prints respect UTF-8" {
+    let output = Lines {}
+    let line = ""
+    for _i in 0..10_001 { line.push("é") }
+    output.add(line)
+    output.add("another")
+    assert output.text.ends_with("é\n[The rest is left out.]")
+    assert output.text.len() < 10_030
+}

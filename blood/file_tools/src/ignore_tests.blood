@@ -1,0 +1,47 @@
+namespace file_tools
+
+test "git root and checked personal excludes, negation, inheritance and no rule leak to siblings" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-ignore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        for p in ["one/sub", "two", "three"] { std.sys.Fs.make_dir_all(config.join(ctx.cwd, p))? }
+        for rel in ["one/sub/page", "one/one.txt", "two/two.txt", "one/private", "three/private", "header.h", "#literal"] {
+            std.sys.write_text(config.join(ctx.cwd, rel), "FOUND")?
+        }
+        std.sys.write_text(config.join(ctx.cwd, ".gitignore"), "private\n*.h\n")?
+        std.sys.write_text(config.join(ctx.cwd, ".ignore"), "\\#literal\n/one/sub/**\n*.bak\n")?
+        std.sys.write_text(config.join(ctx.cwd, "one/.ignore"), "*.txt\n")?
+        let global = config.join(ctx.home, ".config/git")
+        std.sys.Fs.make_dir_all(global)?
+        std.sys.write_text(config.join(global, "ignore"), "two.txt\n")?
+        let all = output(ctx, "grep", r#"{"pattern":"FOUND"}"#)?
+        for file in ["header.h", "one/private", "two/two.txt", "three/private"] { assert all.contains("/$file:1:") }
+        assert !all.contains("/one/one.txt") && !all.contains("#literal") && !all.contains("one/sub/page")
+        let git = config.join(ctx.cwd, ".git/info")
+        std.sys.Fs.make_dir_all(git)?
+        std.sys.write_text(config.join(git, "exclude"), "/three/\n")?
+        std.sys.write_text(config.join(ctx.cwd, "one/.gitignore"), "!private\n")?
+        let now = output(ctx, "grep", r#"{"pattern":"FOUND"}"#)?
+        assert now == "${ctx.cwd}/one/private:1:FOUND\n${ctx.cwd}/two/two.txt:1:FOUND\n"
+        ctx.read_roots.push(ctx.home.clone())
+        assert output(ctx, "grep", r#"{"pattern":"FOUND"}"#)? == "${ctx.cwd}/one/private:1:FOUND\n"
+        assert output(ctx, "grep", r#"{"path":"one","pattern":"FOUND"}"#)? == "${ctx.cwd}/one/private:1:FOUND\n"
+        assert output(ctx, "grep", r#"{"path":"two/two.txt","pattern":"FOUND"}"#)? == "1:FOUND\n"
+    }
+}
+
+test "ignore files cannot force an unbounded number of automata or bytes" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-ignore-budget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let ignore = config.join(ctx.cwd, ".ignore")
+        std.sys.write_text(ignore, "#".repeat(1024 * 1024 + 1))?
+        let .Err(large) = try output(ctx, "grep", r#"{"pattern":"FOUND"}"#) else { assert false; return }
+        assert large.message.contains("1 MiB")
+        std.sys.write_text(ignore, "e[ab]?\n".repeat(257))?
+        let .Err(groups) = try output(ctx, "grep", r#"{"pattern":"FOUND"}"#) else { assert false; return }
+        assert groups.message.contains("too many wildcards")
+    }
+}

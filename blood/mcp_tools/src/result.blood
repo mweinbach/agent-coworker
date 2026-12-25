@@ -1,0 +1,95 @@
+/// What to give the model from a CallToolResult.
+namespace mcp_tools
+
+/// Keep output nulls. Dropping one here, as for optional input parameters, could turn
+/// malformed output into a result that seems to fit the advertised schema.
+pub fn result(value: std.json.Value, schema: Option<std.json.Value>, images: bool) -> tool_core.Output fails { tool_core.Error } {
+    tool_core.check_shape(value)?
+    let structured = loose.value_at(value, "structuredContent")
+    let is_error = (loose.member(value, "isError") ?? .Null).as_bool() == .Some(true)
+    if !is_error && schema is .Some(s) && structured is .Some(data) {
+        tool_core.verify(s, data) catch { e => fail tool_core.error("MCP tool structuredContent failed outputSchema validation: ${e.message}") }
+    }
+    let .Some(std.json.Value.List { items }) = value.get_view("content") else { return .Json(value.clone()) }
+    let parts: Vec<inference.ToolResultPart> = []
+    let media = false
+    for i in 0..items.len() {
+        let .Some(p) = part_of(items[i], images) else { continue }
+        if p is .Media { .. } { media = true }
+        parts.push(p)
+    }
+    if media {
+        if structured is .Some(data) && !already_in(parts, data) { parts.push(.Text { text: data.encode() }) }
+        return .Content(parts)
+    }
+    if structured is .Some(data) { return .Json(data.clone()) }
+    let lines: Vec<str> = []
+    for p in parts { if p is .Text { text } { lines.push(text.clone()) } }
+    .Text(std.text.join(lines, "\n"))
+}
+
+priv fn text_part(s: str) -> inference.ToolResultPart { .Text { text: s.clone() } }
+
+priv fn part_of(block: std.json.Value, images: bool) -> Option<inference.ToolResultPart> {
+    let mime = loose.string_at(block, "mimeType") ?? "application/octet-stream"
+    match loose.string_at(block, "type") ?? "" {
+        "text" => .Some(text_part(loose.string_at(block, "text") ?? ""))
+        "image" => {
+            if images && loose.string_at(block, "data") is .Some(data) { return .Some(tool_core.image(mime, data)) }
+            .Some(text_part("[image ($mime) omitted: this model does not read images]"))
+        }
+        "audio" => .Some(text_part("[audio ($mime) omitted]"))
+        "resource_link" => {
+            let uri = loose.string_at(block, "uri") ?? ""
+            let name = loose.string_at(block, "name") ?? uri.clone()
+            let text = "Resource link: $name <$uri>"
+            if loose.string_at(block, "mimeType") is .Some(kind) { text.push(" ($kind)") }
+            if loose.string_at(block, "description") is .Some(desc) { text.push(" — $desc") }
+            .Some(text_part(text))
+        }
+        "resource" => {
+            let .Some(r) = block.get_view("resource") else { return .None }
+            let uri = loose.string_at(r, "uri") ?? ""
+            let kind = loose.string_at(r, "mimeType") ?? "application/octet-stream"
+            if loose.string_at(r, "text") is .Some(t) { return .Some(text_part("${uri}:\n$t")) }
+            let .Some(blob) = loose.string_at(r, "blob") else { return .None }
+            if images && kind.starts_with("image/") { return .Some(tool_core.image(kind, blob)) }
+            .Some(text_part("[binary resource $uri ($kind) omitted]"))
+        }
+        _ => .Some(text_part(block.encode()))
+    }
+}
+
+/// A server often sends both plain JSON text and structured data. With an image we
+/// keep both kinds of *part* but don't need to repeat the same data.
+priv fn already_in(parts: [inference.ToolResultPart], data: std.json.Value) -> bool {
+    for p in parts {
+        let .Text { text } = p else { continue }
+        let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => continue }
+        if (try tool_core.check_shape(parsed)).is_ok() && equivalent(parsed, data) { return true }
+    }
+    false
+}
+
+/// Compared to [[loose.same]], use a tree here. A server can send very large objects
+/// with the same keys in different orders.
+priv fn equivalent(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !equivalent(xs[i], ys[i]) { return false } }
+            true
+        }
+        (.Object { keys, values }, .Object { keys: other, values: rest }) => {
+            if keys.len() != other.len() { return false }
+            let which = std.BTreeMap.new<str, u64>()
+            for i in 0..keys.len() { which.insert(keys[i].clone(), i) }
+            for j in 0..other.len() {
+                let .Some(i) = which.get_cloned(other[j]) else { return false }
+                if !equivalent(values[i], rest[j]) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}

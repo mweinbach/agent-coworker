@@ -1,0 +1,16 @@
+/// Implements the four helper tools for a model step. No filesystem or network access in a program.
+Package {
+    name: "program_tools"
+    src: "src"
+    caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "code_mode", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "js_vm", caps: [.Clock, .Fs] }
+        Dep { name: "loose" }
+        Dep { name: "protocol" }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "wire" }
+    ]
+}

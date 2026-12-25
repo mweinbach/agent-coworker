@@ -1,0 +1,139 @@
+/// `bash`, from Cowork's `bash.rs`. Pass a turn's resolved policy, real workspace path and server
+/// environment in [[tool_core.Context]]. Keep one [[sandbox.KeptSandboxState]] for the server.
+///
+/// Intentional differences and limits
+/// - Target-scoped agents can't invoke this tool even through another tool. A read-only role with a
+///   writable policy is refused. Neither approval nor --yolo can lift a final Blood policy.
+/// - Only explicit approval permits a fallback without a backend. A denial may get one approved
+///   retry, under the policy chosen by [[sandbox_core.Escalation]], with the same filtered environment.
+/// - Both a cancelled task scope and a cancelled turn stop the command. The harness should cancel
+///   its scope too, so cancellation also works immediately when the task pool is full.
+/// - Commands must fit in 120 KiB, below Linux's single-argument limit. Windows has no enforcing
+///   sandbox yet. The process and credential limitations of [[sandbox]] apply to every run.
+namespace shell_tools
+
+priv const DEFAULT_SECONDS: u64 = 300
+priv const MAX_SECONDS: u64 = 600
+priv const MAX_COMMAND_BYTES: u64 = 120 * 1024
+
+pub fn definitions() -> Vec<inference.ToolDefinition> {
+    [tool_core.definition(
+        "bash",
+        "Execute a shell command inside the native OS sandbox. Prefer dedicated read/write/edit/glob/grep tools for file operations.",
+        r#"{"type":"object","properties":{"command":{"type":"string","description":"The shell command to execute."},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":600,"description":"Maximum runtime in seconds before the command process group is terminated (default: 300, max: 600)."}},"required":["command"]}"#,
+    )]
+}
+
+/// Older workflows use milliseconds. Clamp before rounding so even the largest u64 fits.
+priv fn seconds(args: std.json.Value) -> u64 fails { tool_core.Error } {
+    if loose.value_at(args, "timeoutSeconds").is_some() {
+        let .Some(n) = loose.count_at(args, "timeoutSeconds") else { fail tool_core.error("timeoutSeconds must be an integer.") }
+        if n < 1 || n > MAX_SECONDS { fail tool_core.error("timeoutSeconds must be between 1 and 600.") }
+        return n
+    }
+    if loose.count_at(args, "timeout") is .Some(ms) { return (std.num.clamp(ms, 1, MAX_SECONDS * 1_000) + 999) / 1_000 }
+    DEFAULT_SECONDS
+}
+
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
+    needs { tool_core.Host, sandbox.SandboxState, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { tool_core.Error } {
+    run_with_runtime(ctx, name, args, .None)?
+}
+
+/// When the harness installed a runtime, pass `Ready.runtime` here and keep its lease open until this returns.
+/// Like Rust, [[run]] can also use a PATH the harness has already prepared.
+pub fn run_with_runtime(ctx: tool_core.Context, name: str, args: std.json.Value, runtime: Option<runtime_core.Runtime>) -> tool_core.Output
+    needs { tool_core.Host, sandbox.SandboxState, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { tool_core.Error } {
+    if name != "bash" { fail tool_core.error("Unknown shell tool: ${name}") }
+    if !ctx.targets.is_empty() || ctx.strictness.scoped { fail tool_core.error("Scoped agents cannot call bash.") }
+    if ctx.read_only && !(ctx.policy is .ReadOnly { .. } | .NoProjectWrite { .. }) { fail tool_core.error("A read-only agent needs a read-only shell policy.") }
+    let .Some(command) = loose.string_at(args, "command") else { fail tool_core.error("command is required") }
+    if command.len() > MAX_COMMAND_BYTES || command.contains("\u{0}") {
+        fail tool_core.error("The shell command must be at most 120 KiB and contain no NUL bytes.")
+    }
+    let secs = seconds(args)?
+    if interrupted() { return answer("", "Command aborted.", 130) }
+    if !ctx.strictness.yolo && review(command, std.os.target()) is .Some(why) {
+        if !ask(ctx, command, why.reason_code, .None, why.pattern) { return answer("", "Command was not approved.", 1) }
+    }
+    tool_core.before("bash")?
+    let environment = runtime_core.ShellEnv {
+        base: ctx.env.clone(), runtime: runtime.clone(), is_sandboxed: ctx.policy.restricts(),
+        cowork_home: .Some(ctx.cowork_home.clone()), scratch: ctx.env.get("TMPDIR") ?? "/tmp",
+    }
+    let env = environment.build(std.os.target())
+    let shell = runtimes.Shell.of(command, env, ctx.cowork_home) catch { e => fail tool_core.error(e.message) }
+    defer shell.close()
+    let request = sandbox.Request {
+        command: shell.command.clone(), policy: ctx.policy.clone(), how: ctx.strictness, cwd: ctx.cwd.clone(), env,
+        hide: protected_paths(ctx), chat: ctx.session_id.clone(), timeout_ns: secs * 1_000_000_000,
+    }
+    let done = attempt(ctx, command, request)?
+    if done.escalation is .Some(offer) && !ctx.policy.is_final(ctx.strictness) && !ctx.strictness.yolo && !interrupted() {
+        if ask(ctx, command, sandbox_core.SANDBOX_DENIED, .Some(offer.denied.category()), .Some(offer.denied.describe())) {
+            tool_core.before("bash")?
+            request.policy = offer.retry.clone()
+            done = attempt(ctx, command, request)?
+        }
+    }
+    output(done, secs)
+}
+
+/// The model's file tools and sandbox protect the same roots. The sandbox also follows the
+/// user's overrides and the real targets of links inside credential folders.
+priv fn protected_paths(ctx: tool_core.Context) -> Vec<str> needs { std.sys.Fs } {
+    let hide = tool_files.hidden_roots(ctx)
+    let env = runtime_core.with(ctx.env, "HOME", ctx.home)
+    for path in sandbox.credential_paths(env, ctx.cwd, ctx.project) {
+        if !hide.contains(path) { hide.push(path.clone()) }
+    }
+    hide
+}
+
+priv fn interrupted() -> bool needs { tool_core.Host } { tool_core.Host.cancelled() || std.tasks.scope_cancelled() }
+
+priv fn ask(ctx: tool_core.Context, command: str, reason: str, category: Option<str>, detail: Option<str>) -> bool needs { tool_core.Host } {
+    !interrupted() && tool_core.Host.approve(tool_core.Approval {
+        command: command.clone(), reason: reason.clone(), category: category.clone(), detail: detail.clone(), cwd: ctx.cwd.clone(),
+    })
+}
+
+/// An approval to retry with more rights isn't an approval to run without the sandbox.
+priv fn attempt(ctx: tool_core.Context, command: str, request: sandbox.Request) -> sandbox.Outcome
+    needs { tool_core.Host, sandbox.SandboxState, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { tool_core.Error } {
+    let approved = false
+    if sandbox.check(request.policy, request.how) is .AskFirst { warning } {
+        approved = ask(ctx, command, sandbox_core.SANDBOX_DENIED, .None, .Some(warning.clone()))
+        if approved { tool_core.before("bash")? }
+    }
+    if interrupted() { return sandbox.Outcome { exit_code: 130, stdout: "", stderr: "", sandbox: "none", trouble: .Some(.Stopped) } }
+    // sandbox.run watches the scope even between reads. Also relay hosts whose cancellation lives outside the scope.
+    scope {
+        let both = std.tasks.scope_token()
+        let work = fork {
+            defer both.cancel()
+            sandbox.run(request, approved)
+        }
+        while !both.wait_timeout(20_000_000) {
+            if tool_core.Host.cancelled() { both.cancel(); break }
+        }
+        work.join_ok()
+    }
+}
+
+priv fn answer(stdout: str, stderr: str, code: i32) -> tool_core.Output {
+    .Json(loose.object([("stdout", loose.text(stdout)), ("stderr", loose.text(stderr)), ("exitCode", std.json.Value.from_i64(code.to_i64()))]))
+}
+
+priv fn output(done: sandbox.Outcome, secs: u64) -> tool_core.Output {
+    let (code, stderr): (i32, str) = match done.trouble {
+        .Some(.TimedOut) => (124, "Command timed out after ${secs}s. The child process was terminated.")
+        .Some(.Stopped) => (130, if done.stderr.is_empty() { "Command aborted." } else { done.stderr.clone() })
+        _ => (done.exit_code, done.stderr.clone())
+    }
+    if done.warning is .Some(warn) && !(done.trouble is .Some(.Refused)) {
+        let tail = if done.sandbox == "none" { "; command ran without an OS sandbox." } else { "" }
+        stderr = "[sandbox] ${warn}${tail}\n${stderr}"
+    }
+    answer(done.stdout, stderr, code)
+}

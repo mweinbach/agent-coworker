@@ -86,15 +86,7 @@ test "all that it started ends with it" {
         assert std.sys.Clock.now() - before < 4_000_000_000
         assert pid > 0
         // The system may need a moment to clear away the process it killed.
-        let gone = false
-        for _ in 0..100 {
-            if (try std.sys.Process.kill(pid, 0)) is .Err(_) {
-                gone = true
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(10))
-        }
-        assert gone
+        assert child_reaped(pid)
     }
 }
 
@@ -226,4 +218,14 @@ test "tool results for a program" {
     }
     let items = out.items({ t => loose.text(t) }, { mime, data => loose.text("${mime}:${data}") })
     assert loose.list(items).encode() == "[\"a\",\"image/png:AA\",\"[Unsupported image tool result]\"]"
+}
+
+/// The kernel can deliver the signal before it drops the process table entry.
+priv fn child_reaped(child: u64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let start = std.sys.Clock.now()
+    loop {
+        if (try std.sys.Process.kill(child, 0)) is .Err(_) { return true }
+        if std.sys.Clock.now() - start >= 1_000_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
 }

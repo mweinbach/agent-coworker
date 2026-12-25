@@ -1,0 +1,173 @@
+namespace tool_files
+
+/// Cancellable slices of the same SQLite write lock as Rust, including the same name for aliases.
+priv fn lock_for(ctx: tool_core.Context, target: str) -> config.FileLock needs {
+    std.sys.Fs, std.sys.Clock, tool_core.Host
+} fails { tool_core.Error } {
+    let root = config.join(fixed_root(ctx.cowork_home), "locks/files")
+    if config.has_link(root) || config.file_lock_root(ctx.cowork_home) != root {
+        fail tool_core.error("Refusing to lock a link in Cowork state.")
+    }
+    let began = std.sys.Clock.now()
+    let options = config.FileLockOptions { timeout_ms: 100, retry_ms: 10 }
+    for _i in 0..150 {
+        tool_core.check_cancelled()?
+        let got = try {
+            config.FileLock.acquire(target, root, options)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail io("lock", target, kind),
+            config.Error.LockTimeout { .. } => continue,
+            e => fail tool_core.error(e.message()),
+        }
+        return move got
+    }
+    let end = std.sys.Clock.now()
+    let elapsed = (end - std.num.min(end, began)) / 1_000_000
+    fail tool_core.error("Failed to lock '$target' after ${elapsed}ms.")
+}
+
+/// Replace the version captured by [[snapshot]]. This never holds a database or file lock across a user prompt.
+pub fn publish(ctx: tool_core.Context, s: Snapshot, bytes: [u8], reason: str) needs {
+    std.sys.Fs, std.sys.Clock, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    update(ctx, s, bytes, reason, .Replace, s)?
+}
+
+/// Stage a streamed copy and the new tail, even if [[snapshot]] only read a prefix.
+pub fn append(ctx: tool_core.Context, s: Snapshot, bytes: [u8], reason: str) needs {
+    std.sys.Fs, std.sys.Clock, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    update(ctx, s, bytes, reason, .Append, s)?
+}
+
+/// Atomic creation. A name acquired by someone else during approval or staging is never replaced.
+pub fn create(ctx: tool_core.Context, path: str, bytes: [u8], reason: str) -> str needs {
+    std.sys.Fs, std.sys.Clock, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let fresh = snapshot(ctx, path, 0)?
+    if fresh.exists { fail tool_core.error("File already exists: ${fresh.path}") }
+    publish(ctx, fresh, bytes, reason)?
+    fresh.path
+}
+
+/// Publish a new file only while its source still has the version used to render the copy.
+pub fn create_copy(ctx: tool_core.Context, source: Snapshot, path: str, bytes: [u8], reason: str) -> str needs {
+    std.sys.Fs, std.sys.Clock, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    if !source.exists { fail tool_core.error("The source no longer exists.") }
+    let fresh = snapshot(ctx, path, 0)?
+    if fresh.exists { fail tool_core.error("File already exists: ${fresh.path}") }
+    update(ctx, fresh, bytes, reason, .Replace, source)?
+    fresh.path
+}
+
+priv fn update(ctx: tool_core.Context, s: Snapshot, bytes: [u8], reason: str, how: Change, source: Snapshot) needs {
+    std.sys.Fs, std.sys.Clock, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    if s.access != .Write { fail tool_core.error("Cannot change a read-only snapshot.") }
+    may_publish(ctx, s, source, reason)?
+    if !ctx.strictness.yolo && !tool_core.Host.approve_file(s.path, .Some(reason.clone())) {
+        tool_core.check_cancelled()?
+        fail tool_core.error("File change was not approved for '${s.path}'.")
+    }
+    may_publish(ctx, s, source, reason)?
+    let lock = lock_for(ctx, s.path)?
+    defer config.FileLock.release(move lock)
+    may_publish(ctx, s, source, reason)?
+    let target = Target { path: s.path.clone(), previous: s.version }
+    staged(target, bytes, how) { try may_publish(ctx, s, source, reason) }?
+}
+
+priv fn may_publish(ctx: tool_core.Context, target: Snapshot, source: Snapshot, reason: str) needs {
+    std.sys.Fs, tool_core.Host
+} fails { tool_core.Error } {
+    tool_core.before(reason)?
+    verify(ctx, target)?
+    if source.path != target.path { verify(ctx, source)? }
+}
+
+@derive(Copy, Eq)
+enum Change { Replace, Append, Private }
+
+struct Target { path: str, previous: Option<std.sys.Stat> }
+
+/// Staging a growing file cannot run forever. Read exactly the approved length, in fixed windows.
+priv const MAX_APPEND_SOURCE: u64 = 1024 * 1024 * 1024
+priv fn copy_old(source: std.os.Fd, stage: std.os.Fd, count: u64) needs { std.sys.Fs, tool_core.Host } fails {
+    tool_core.Error, std.sys.IoError
+} {
+    if count > MAX_APPEND_SOURCE { fail tool_core.error("The file is too large to append to safely (maximum 1 GiB).") }
+    let block = std.bytes.Bytes.with_capacity(CHUNK)
+    let left = count
+    while left != 0 {
+        tool_core.check_cancelled()?
+        block.clear()
+        let n = std.sys.Fs.read_some_max(source, mut block, std.num.min(CHUNK, left))?
+        if n == 0 { fail changed("append source") }
+        std.sys.Fs.write_all(stage, block.view_of())?
+        left -= n
+    }
+}
+
+priv fn fill(stage: std.os.Fd, bytes: [u8]) needs { std.sys.Fs, tool_core.Host } fails { std.sys.IoError, tool_core.Error } {
+    let start: u64 = 0
+    while start < bytes.len {
+        tool_core.check_cancelled()?
+        let n = std.num.min(bytes.len - start, CHUNK)
+        std.sys.Fs.write_all(stage, bytes[start..start + n])?
+        start += n
+    }
+}
+
+priv fn stage_bytes(t: Target, fd: std.os.Fd, bytes: [u8], how: Change) needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    try {
+        if t.previous is .Some(original) && how != .Private {
+            let source = open_regular(t.path)?
+            defer std.sys.Fs.close_quiet(move source)
+            if stat_open(source)? != original { fail changed(t.path) }
+            if how == .Append { copy_old(source, fd, original.len)? }
+            fill(fd, bytes)?
+            preserve(source, fd)?
+            if stat_open(source)? != original { fail changed(t.path) }
+        } else {
+            fill(fd, bytes)?
+            std.sys.set_file_mode(fd, config.PRIVATE_FILE_MODE)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io("write staging file for", t.path, kind),
+        e => fail e,
+    }
+}
+
+fn Target.recheck(t: Target, dir: std.os.Fd, name: str) needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    if real_name(dir)? != parent(t.path)? || pinned_entry(dir, name)? != t.previous { fail changed(t.path) }
+}
+
+/// The parent directory stays open through the rename. The last callback is the last approval,
+/// cancellation and path check. Cleanup only removes a staging file that still belongs to us.
+fn staged(t: Target, bytes: [u8], how: Change, ready: || -> Result<(), tool_core.Error> from { ready }) needs {
+    FileSys, std.sys.Fs, tool_core.Host
+} fails { tool_core.Error } {
+    if bytes.len > MAX_BUFFER { fail tool_core.error("File contents exceed the $MAX_BUFFER-byte size limit.") }
+    let dir = directory(parent(t.path)?, true)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let name = leaf_name(t.path)?
+    t.recheck(dir, name)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(name)
+    let tmp = ".cowork-stage-$pid-$nonce.tmp"
+    let fd = temp_file(dir, tmp)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let id = stat_open(fd)?.file_id()
+    defer discard(dir, tmp, id, 0)
+    stage_bytes(t, fd, bytes, how)?
+    let completed = stat_open(fd)?
+    regular(completed, tmp)?
+    if ready() is .Err(e) { fail e }
+    t.recheck(dir, name)?
+    if id.is_none() || stat_open(fd)? != completed || pinned_entry(dir, tmp)? != .Some(completed) { fail changed(tmp) }
+    tool_core.check_cancelled()?
+    put_name(dir, tmp, name, t.previous.is_some())?
+}

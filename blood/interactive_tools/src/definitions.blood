@@ -1,0 +1,19 @@
+/// The public names and schemas in Cowork's tool catalog.
+namespace interactive_tools
+
+pub fn definitions() -> Vec<inference.ToolDefinition> {
+    [
+        tool_core.definition(
+            "AskUserQuestion", "Ask the user 1 to 4 concise clarifying questions with optional multiple-choice options when requirements are genuinely ambiguous.",
+            r#"{"type":"object","properties":{"question":{"type":"string","description":"Single question text (shorthand when asking one question)."},"options":{"type":"array","items":{"type":"string"},"description":"Optional answer choices for single-question mode."},"questions":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"id":{"type":"string"},"header":{"type":"string"},"question":{"type":"string"},"isOther":{"type":"boolean"},"isSecret":{"type":"boolean"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"description":{"type":"string"}},"required":["label"]}}},"required":["question"]}}}}"#,
+        ),
+        tool_core.definition(
+            "todoWrite", "Create or update the structured session task checklist. At most one task may be 'in_progress' at a time.",
+            r#"{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]},"activeForm":{"type":"string"}},"required":["content","status"]}}},"required":["todos"]}"#,
+        ),
+        tool_core.definition(
+            "skill", "Load instructions by exact skillName. An @plugin/ or @group/ index returns member names and descriptions only; then load the exact member.",
+            r#"{"type":"object","properties":{"skillName":{"type":"string","description":"Exact name of the skill to load."}},"required":["skillName"]}"#,
+        ),
+    ]
+}

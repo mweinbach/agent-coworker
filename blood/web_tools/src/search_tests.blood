@@ -1,0 +1,98 @@
+namespace web_tools
+
+test "native Gemini and Codex registration follows config_core" {
+    let ctx = tool_core.Context.local("/tmp/space", "/tmp/empty")
+    ctx.provider = "google"
+    assert !includes_custom_web_search(ctx)
+    ctx.provider_options = std.json.Value.parse(r#"{"google":{"nativeWebSearch":" off "}}"#)?
+    assert includes_custom_web_search(ctx)
+    ctx.provider_options = std.json.Value.parse(r#"{"codex-cli":{"webSearchBackend":"perplexity"}}"#)?
+    assert includes_custom_web_search(ctx)
+    ctx.provider = "codex-cli"
+    assert includes_custom_web_search(ctx)
+    ctx.provider_options = std.json.Value.parse(r#"{"codex-cli":{"webSearchBackend":"Exa"}}"#)?
+    assert !includes_custom_web_search(ctx)
+    ctx.provider = "openai"
+    assert includes_custom_web_search(ctx)
+}
+
+test "preference, fallback, saved settings before environment, and image capability" {
+    provide { tool_core.NoHost, Session(config.ToolApiKeys { exa: .Some(" fixture "), parallel: .Some("  "), perplexity: .Some("unused") }) } {
+        let ctx = online()
+        ctx.env = std.sys.EnvMap.from([("EXA_API_KEY", "env-one"), ("PARALLEL_API_KEY", "env-two")])?
+        let first = resolve_provider(ctx, false)?
+        assert first.id == "exa" && first.key.eq_str("fixture")
+        assert resolve_provider(ctx, true)?.id == "perplexity"
+        ctx.provider_options = std.json.Value.parse(r#"{"codex-cli":{"webSearchBackend":"native","webSearchFallbackBackend":"Parallel"},"webSearchProvider":"exa"}"#)?
+        let second = resolve_provider(ctx, false)?
+        assert second.id == "parallel" && second.key.eq_str("env-two")
+        assert (try resolve_provider(ctx, true)).is_err()
+        ctx.provider_options = std.json.Value.parse(r#"{"webSearchProvider":"perplexity","codex-cli":{"webSearchBackend":"bogus"}}"#)?
+        assert resolve_provider(ctx, false)?.id == "perplexity"
+    }
+}
+
+test "missing selected key never silently falls back or consults the user's own settings" {
+    provide { tool_core.NoHost, Session(config.ToolApiKeys {}) } {
+        let ctx = online()
+        assert (try resolve_provider(ctx, false)).is_err()
+        ctx.env = std.sys.EnvMap.from([("EXA_API_KEY", "dummy")])?
+        ctx.provider_options = std.json.Value.parse(r#"{"webSearchProvider":"perplexity"}"#)?
+        assert (try resolve_provider(ctx, false)).is_err()
+    }
+}
+
+test "keys require HTTPS or explicit local HTTP, never credentials or a redirect" {
+    for url in ["https://api.exa.ai/search", "https://api.parallel.ai/v1beta/search", "https://api.perplexity.ai/search",
+        "https://api.perplexity.ai/v1/agent", "http://127.0.0.1:88/search", "http://[::1]/", "http://localhost:1234"] {
+        assert (try search_endpoint(url)).is_ok()
+    }
+    for url in ["http://api.exa.ai/search", "http://10.0.0.1/search", "file:///etc/passwd", "https://owner:word@test.com/search", "http://a@127.0.0.1:5"] {
+        assert (try search_endpoint(url)).is_err()
+    }
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("localhost", ["8.8.8.8"])
+        assert (try addresses(search_endpoint("http://localhost:8080")?, true)).is_err()
+        assert (try addresses(search_endpoint("https://127.0.0.1:8080/search")?, true)).is_ok()
+        assert (try addresses(search_endpoint("https://10.0.0.1:9000/search")?, true)).is_err()
+    }
+}
+
+test "real loopback JSON, account usage, no redirects or leaks of provider error bodies" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_core.NoHost, Session(config.ToolApiKeys { exa: .Some("local-test-key") }) } {
+        let listener = model_http.Loopback.open()?
+        defer listener.close()
+        let root = "http://127.0.0.1:${listener.port}"
+        let args = search_args(r#"{"q":"  latest search   results "}"#)?
+        scope {
+            let worker = fork {
+                listener.serve { mut c =>
+                    let .Some(h) = c.head() ?? .None else { return }
+                    let body = c.body(8192) ?? []
+                    let valid = h.header("x-api-key") == .Some("local-test-key") && std.text.from_utf8_lossy(body).contains("latest search results")
+                    if !valid { c.answer(400, [], "") }
+                    else if h.path == "/redirect" { c.answer(302, [("Location", "/ok")], "") }
+                    else if h.path == "/ok" { c.answer(200, [], r#"{"costDollars":{"total":0.01},"results":[{"title":"Exa result"}]}"#) }
+                    else if h.path == "/echo" { c.answer(200, [], r#"{"results":[{"title":"local-test-\u006bey"}]}"#) }
+                    else { c.answer(403, [], "echo local-test-key") }
+                }
+            }
+            let outcomes: Vec<Result<tool_core.Output, tool_core.Error>> = []
+            for path in ["/ok", "/redirect", "/forbidden", "/echo"] {
+                let ctx = online()
+                ctx.env = std.sys.EnvMap.from([("COWORK_EXA_SEARCH_URL", "${root}${path}")]) ?? std.sys.EnvMap.empty()
+                outcomes.push(try search(ctx, args))
+            }
+            worker.cancel()
+            assert outcomes[0].is_ok()
+            let .Ok(out) = outcomes[0] else { fail std.Malformed { at: 0 } }
+            assert loose.text_at(out.value(), "provider") == .Some("exa")
+            assert loose.count_at(out.value(), "count") == .Some(1)
+            for i in 1..4 {
+                let .Err(error) = outcomes[i] else { fail std.Malformed { at: 1 } }
+                assert !error.message.contains("local-test-key")
+                assert error.message.contains(if i == 1 { "302" } else if i == 2 { "403" } else { "credential" })
+            }
+        }
+    }
+}

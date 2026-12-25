@@ -1,0 +1,189 @@
+namespace web_tools
+
+priv bundle TestHost = { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost }
+
+priv fn ask_page(ctx: tool_core.Context, url: str) -> str needs { Fetch, SearchHost } fails { tool_core.Error } {
+    let args = loose.object([("url", loose.text(url)), ("maxChars", std.json.Value.from_u64(500))])
+    let result = run(ctx, "webFetch", tool_core.validate(fetch_definition().parameters, args)?)?
+    result.text() ?? ""
+}
+
+priv fn fixture(mut peer: model_http.Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(req) = peer.head() ?? .None else { return }
+    let redirect: u16 = 302
+    let h = req.header("host") ?? ""
+    let port = if (try h.rsplit_once(":")) is .Ok(p) { p.after.clone() } else { "" }
+    match req.path {
+        "/old/start" => peer.answer(redirect, [("Location", "../new?a=1")], "")
+        "/new" => peer.answer(redirect, [("Location", "//later.example.test:${port}/main")], "")
+        "/relative" => peer.answer(redirect, [("Location", "/main")], "")
+        "/loop" => peer.answer(redirect, [("Location", "loop")], "")
+        "/private" => peer.answer(redirect, [("Location", "http://169.254.169.254/path")], "")
+        "/local" => peer.answer(redirect, [("Location", "//127.0.0.1/private")], "")
+        "/bad" => peer.answer(redirect, [("Location", "file:///tmp/hidden")], "")
+        "/missing" => peer.answer(redirect, [], "")
+        "/main" => {
+            let text = std.text.repeat("INTRO-NOISE ", 500)
+            peer.answer(200, [("Content-Type", "text/html; charset=utf-8")], "<body><div>$text</div><main><h2>Welcome</h2><p>Requested content</p></main></body>")
+        }
+        "/partial" => {
+            if peer.begin(200, []) {
+                let _ = peer.send("first")
+                peer.gone()
+            }
+        }
+        "/unanswered" => peer.gone()
+        "/long" => {
+            if peer.begin(200, [("content-type", "text/plain")]) {
+                let chunk = std.text.repeat("🙂", 8192)
+                for _ in 0..166 { if !peer.send(chunk) { return } }
+                peer.finish()
+            }
+        }
+        "/bytes/report.pdf" => peer.answer(200, [("content-type", "application/pdf")], b"%PDF-1.7\n\xff\xfe\0\x01\x80\x81binary\0tail")
+        "/attachment" => peer.answer(200, [
+            ("content-type", "application/octet-stream"), ("content-disposition", "attachment; filename*=utf-8''..%2Fchart.png"),
+        ], b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\xde\xad\xbe\xef")
+        "/empty.jpg" => peer.answer(204, [("content-type", "image/jpeg")], "")
+        "/huge.pdf" => {
+            if peer.begin(200, [("content-type", "application/pdf")]) {
+                let bytes = std.text.repeat("X", 1024 * 1024)
+                for _ in 0..52 { if !peer.send(bytes) { return } }
+                peer.finish()
+            }
+        }
+        "/unknown" => peer.answer(200, [("content-type", "application/zip")], b"PK\x03\x04\xff")
+        _ => peer.answer(404, [], "no")
+    }
+}
+
+priv fn apply(ctx: tool_core.Context, root: str, paths: [str]) -> Vec<Result<str, tool_core.Error>> needs {
+    Fetch, SearchHost
+} {
+    let got: Vec<Result<str, tool_core.Error>> = []
+    for path in paths { got.push(try ask_page(ctx, "${root}${path}")) }
+    got
+}
+
+test "real HTML and inline streams, per-hop redirects, Location required and blocked hops" {
+    provide { TestHost, Session(config.ToolApiKeys {}) } {
+        let listener = model_http.Loopback.open()?
+        defer listener.close()
+        let ctx = online()
+        let origin = "http://docs.example.test:${listener.port}"
+        let all = scope {
+            let server = fork { listener.serve { mut c => fixture(mut c) } }
+            let received = provide { std.sys.Dns.Memory, ToFixture } {
+                std.sys.DnsTable.set("docs.example.test", ["8.8.8.8"])
+                std.sys.DnsTable.set("later.example.test", ["8.8.8.8"])
+                apply(ctx, origin, ["/old/start", "/relative", "/loop", "/private", "/local", "/bad", "/missing", "/404", "/long"])
+            }
+            server.cancel()
+            received
+        }
+        let main = all[0].clone()?
+        assert main.starts_with("[BEGIN UNTRUSTED WEB CONTENT from http://later.example.test:")
+        assert main.contains("## Welcome") && main.contains("Requested content") && !main.contains("INTRO-NOISE")
+        assert main.ends_with(END) && all[1].clone()?.contains("from ${origin}/main")
+        for (n, part) in [(2u64, "redirects (5)"), (3u64, "Blocked"), (4u64, "Blocked"), (5u64, "Blocked"), (6u64, "Location"), (7u64, "404")] {
+            let .Err(err) = all[n] else { fail tool_core.error("hop should have failed") }
+            assert err.message.contains(part)
+        }
+        assert all[8].clone()?.contains(std.text.repeat("🙂", 500)) && all[8].clone()?.contains("[Truncated at 500 chars]")
+    }
+}
+
+test "Rust download bytes, suffixes, permissions and streaming limits with real tool_files" {
+    provide { TestHost, Session(config.ToolApiKeys {}) } {
+        let root = std.r#test.TempDir.with_prefix("web-downloads")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let tmp = config.canonicalize(root.path())
+        let c = tool_core.Context.local(config.join(tmp, "ws"), config.join(tmp, "home"))
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..c.clone() }
+        ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: ctx.cwd.clone() }], network: true }
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        std.sys.Fs.make_dir_all(ctx.home)?
+        let server = model_http.Loopback.open()?
+        defer server.close()
+        let origin = "http://files.example.test:${server.port}"
+        let outcomes = scope {
+            let worker = fork { server.serve { mut peer => fixture(mut peer) } }
+            let results = provide { std.sys.Dns.Memory, ToFixture } {
+                std.sys.DnsTable.set("files.example.test", ["8.8.8.8"])
+                apply(ctx, origin, ["/bytes/report.pdf", "/bytes/report.pdf", "/attachment", "/unknown", "/huge.pdf"])
+            }
+            worker.cancel()
+            results
+        }
+        assert outcomes[0].clone()?.contains("report.pdf") && outcomes[0].clone()?.contains("pdf_text")
+        assert outcomes[1].clone()?.contains("report-2.pdf") && outcomes[2].clone()?.contains("chart.png")
+        for name in ["report.pdf", "report-2.pdf"] {
+            assert tool_files.read_bytes(ctx, download_path(ctx, name), 64)? == b"%PDF-1.7\n\xff\xfe\0\x01\x80\x81binary\0tail"
+        }
+        assert tool_files.read_bytes(ctx, download_path(ctx, "chart.png"), 64)? == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\xde\xad\xbe\xef"
+        let .Err(unknown) = outcomes[3] else { fail tool_core.error("zip file was accepted") }
+        assert unknown.message.contains("Blocked non-text content type")
+        let .Err(over) = outcomes[4] else { fail tool_core.error("accepted oversized download") }
+        assert over.message.contains("exceeded 50MB limit")
+        assert tool_files.list(ctx, config.join(ctx.cwd, "Downloads"), 10)?.len() == 3
+        ctx.read_only = true
+        assert (try save(ctx, Download { from: "http://fixture.test/", kind: "document", name: "new.pdf", mime: "application/pdf" }, "not saved")).is_err()
+        ctx.read_only = false
+        ctx.strictness = sandbox_core.Strictness {}
+        assert (try save(ctx, Download { from: "http://fixture.test/", kind: "document", name: "new.pdf", mime: "application/pdf" }, "not approved")).is_err()
+        assert tool_files.list(ctx, config.join(ctx.cwd, "Downloads"), 10)?.len() == 3
+    }
+}
+
+test "active policy disables both tools before any lookup including in yolo" {
+    provide { TestHost, Session(config.ToolApiKeys {}) } {
+        let local = tool_core.Context.local("/workspace", "/isolated")
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..local.clone() }
+        for pair in [("webFetch", loose.object([("url", loose.text("http://example.test/"))])), ("webSearch", loose.object([("q", loose.text("rust"))]))] {
+            let .Err(blocked) = try run(ctx, pair.0, pair.1) else { fail tool_core.error("network was allowed") }
+            assert blocked.message.contains("Network access is disabled")
+        }
+    }
+}
+
+test "downloads never follow a workspace Downloads symlink" {
+    provide { TestHost } {
+        let root = std.r#test.TempDir.with_prefix("web-link")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let tmp = config.canonicalize(root.path())
+        let c = tool_core.Context.local(config.join(tmp, "workspace"), config.join(tmp, "home"))
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..c.clone() }
+        std.sys.Fs.make_dir_all(ctx.home)?
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        // Even an alias to a writable directory of the same workspace is unsafe here.
+        let real = config.join(ctx.cwd, "other")
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.Fs.symlink(real, config.join(ctx.cwd, "Downloads"))?
+        let doc = Download { from: "https://doc.example.test/", kind: "document", name: "secret.pdf", mime: "application/pdf" }
+        assert (try save(ctx, doc, "no")).is_err()
+        assert tool_files.list(ctx, real, 10)?.is_empty()
+    }
+}
+
+test "parallel downloads of the same name keep each writer's bytes" {
+    provide { TestHost } {
+        let root = std.r#test.TempDir.with_prefix("web-race")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let tmp = config.canonicalize(root.path())
+        let c = tool_core.Context.local(config.join(tmp, "workspace"), config.join(tmp, "home"))
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..c.clone() }
+        std.sys.Fs.make_dir_all(ctx.home)?
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        let doc = Download { from: "https://doc.example.test/", kind: "document", name: "budget.xls", mime: "application/vnd.ms-excel" }
+        scope {
+            let one = fork { save(ctx, doc, "first")? }
+            let two = fork { save(ctx, doc, "second")? }
+            let a = one.join()
+            let b = two.join()
+            assert a? != b?
+            let saved = tool_files.read_bytes(ctx, download_path(ctx, doc.name), 6)?
+            let second = tool_files.read_bytes(ctx, download_path(ctx, "budget-2.xls"), 6)?
+            assert (saved == b"first" && second == b"second") || (saved == b"second" && second == b"first")
+        }
+    }
+}

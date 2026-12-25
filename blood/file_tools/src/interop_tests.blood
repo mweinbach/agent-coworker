@@ -1,0 +1,46 @@
+namespace file_tools
+
+priv fn case_bytes(value: std.json.Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in loose.items_of(value) {
+        let b = v.as_u64() ?? 256
+        assert b < 256
+        if b < 256 { out.push(b.to_u8()) }
+    }
+    out
+}
+
+test "blood_file_tools.rs: deterministic Rust outcomes for files, byte-for-byte changes, glob and grep" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-interop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        std.sys.Fs.make_dir_all(config.join(ctx.cwd, ".git"))?
+        let files = interop.cases_of("cowork-tools", "file_tools", "files")?
+        for i in 0..files.len() {
+            let full = config.join(ctx.cwd, interop.str_in(files[i], "name"))
+            std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), full)?)?
+            let bytes = case_bytes(interop.get(files[i], "bytes"))
+            std.sys.Fs.write(full, bytes)?
+            let stamp = (1_700_000_000 + i).to_i64() * 1_000_000_000
+            std.sys.Fs.set_times(full, .Omit, .At { value: std.time.Timestamp { ns: stamp } })?
+        }
+        let tests = interop.cases_of("cowork-tools", "file_tools", "calls")?
+        for test_case in tests {
+            let tool = interop.str_in(test_case, "name")
+            let args = interop.get(test_case, "args")
+            let rust = interop.str_in(test_case, "answer").replace("WORKSPACE", ctx.cwd)
+            let actual = match try invoke(ctx, tool, args) {
+                .Ok(o) => o.text() ?? "missing text"
+                .Err(e) => e.message
+            }
+            std.test.assert_eq("$tool ${args.encode()} got ${actual.clone()} expected ${rust.clone()}", actual, rust)
+            let after = interop.get(test_case, "after")
+            if !after.is_null() {
+                let file = config.join(ctx.cwd, interop.str_in(args, "filePath"))
+                let bytes = case_bytes(after)
+                assert std.sys.Fs.read(file)? == bytes
+            }
+        }
+    }
+}

@@ -1,0 +1,71 @@
+namespace macro_tools
+
+test "a new project, each kind of change in order, and a syntax mistake saved like Excel" {
+    provide { std.sys.Host, tool_files.FileSys, Person, office_tools.NoAccess } {
+        let temp = std.r#test.TempDir.with_prefix("macro-edit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ctx = folder(temp.path())?
+        let plain = sheet_files.blank_xlsx(["Data"])?
+        let path = config.join(ctx.cwd, "plain.xlsx")
+        std.sys.Fs.write(path, plain)?
+        let initial = r#"[{"action":"add","name":"Module1","code":"Sub Hi()\nEnd Sub"}]"#
+        let bad = loose.object([("file",loose.text("plain.xlsx")),("changes",std.json.Value.parse(initial)?),("in_place",loose.flag(true))])
+        assert contents(ctx, EDIT, bad.encode()).contains(".xlsm")
+        let good = loose.object([("file",loose.text("plain.xlsx")),("changes",std.json.Value.parse(initial)?),("output",loose.text("book.xlsm"))])
+        let first = call(ctx, EDIT, good.encode())?
+        assert first.contains("Saved ") && first.contains("Added the module Module1.")
+        assert std.sys.Fs.read(path)? == plain
+        let entry = config.join(ctx.cwd, "book.xlsm")
+        assert call(ctx, READ, r#"{"file":"book.xlsm"}"#)?.contains("Module1.Hi (line 1)")
+        let before = std.sys.Fs.read(entry)?
+        let wrong = r#"{"file":"book.xlsm","changes":[{"action":"remove","module":"Module1"},{"action":"remove","module":"Absent"}],"in_place":true}"#
+        assert contents(ctx, EDIT, wrong).contains("no module named")
+        assert std.sys.Fs.read(entry)? == before
+        let steps = r#"{"file":"book.xlsm","changes":[{"action":"replace","module":"Module1","find":"Hi()","replace":"Hello()"},{"action":"rename","module":"Module1","name":"Out"},{"action":"add","name":"Other","kind":"class"},{"action":"remove","module":"Other"}],"in_place":true}"#
+        let result = call(ctx, EDIT, steps)?
+        assert result.contains("Changed the code of Module1.") && result.contains("Renamed the module Module1 to Out.")
+        let list = overview(std.sys.Fs.read(entry)?, entry)?
+        assert list.contains("Out.Hello") && !list.contains("Other (class")
+        let code = "Sub Hi()\n  x = = 1\nEnd Sub"
+        let fix = call(ctx, EDIT, change_body(code).replace("Module1", "Out"))?
+        assert fix.contains("Saved ") && fix.contains("Mistake in Out, line 2")
+        let saved = project_of(std.sys.Fs.read(entry)?)?
+        assert saved.modules.any { m => m.name == "Out" && m.source == code }
+    }
+}
+
+test "old workbooks and those with a false extension only produce new macro workbooks" {
+    provide { std.sys.Host, tool_files.FileSys, Person, office_tools.NoAccess } {
+        let temp = std.r#test.TempDir.with_prefix("old-macros")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ctx = folder(temp.path())?
+        let old = office_fixtures.bytes("macros.xls")?
+        let path = config.join(ctx.cwd, "old.xlsm")
+        std.sys.Fs.write(path, old)?
+        let list = call(ctx, READ, r#"{"file":"old.xlsm"}"#)?
+        assert list.contains("Module1.Fill") && list.contains("'output' that ends in .xlsm")
+        let changes = r#"{"file":"old.xlsm","changes":[{"action":"add","name":"More","code":"Sub B()\nEnd Sub"}],"output":"new.xlsm"}"#
+        assert contents(ctx, EDIT, changes.replace("\"output\":\"new.xlsm\"", "\"in_place\":true")).contains("stays as it is")
+        assert call(ctx, EDIT, changes)?.contains("Saved ")
+        let more = call(ctx, READ, r#"{"file":"new.xlsm"}"#)?
+        assert more.contains("Module1.Fill") && more.contains("More.B")
+        let result = call(ctx, RUN, r#"{"file":"old.xlsm","macro":"Fill","output":"run.xlsm"}"#)?
+        assert result.contains("Ran Module1.Fill")
+        let book = workbooks.read(std.sys.Fs.read(config.join(ctx.cwd, "run.xlsm"))?, "run.xlsm", workbooks.Clock {}, office_files.Progress.new())?
+        assert book.sheets[0].value(0, 0) == .Number(42.0)
+        assert old == std.sys.Fs.read(path)?
+    }
+}
+
+test "wrong changes fail before any question" {
+    for json in [
+        r#"{"changes":[]}"#, r#"{"changes":[{"action":"set","module":"One"}]}"#,
+        r#"{"changes":[{"action":"add","name":"Bad","kind":"form","code":""}]}"#,
+        r#"{"changes":[{"action":"remove","module":"Two","password":"no"}]}"#
+    ] {
+        assert (try requests(std.json.Value.parse(json)?)).is_err()
+    }
+    let batch: Vec<std.json.Value> = []
+    for _i in 0..=MAX_CHANGES { batch.push(loose.object([("action",loose.text("remove")),("module",loose.text("A"))])) }
+    assert (try requests(loose.object([("changes", loose.list(batch))]))).is_err()
+}

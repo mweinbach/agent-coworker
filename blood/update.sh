@@ -3,6 +3,7 @@
 #   - the Blood compiler, from its latest release, in ${BLOOD_HOME:-~/.blood}
 #   - vendor/psychoscript, from the tip of its `dev` branch
 #   - pkg/bsqlite, pkg/http, pkg/image, pkg/regex, pkg/schedule, pkg/tar, pkg/tls, pkg/verify, pkg/xml, pkg/yaml and pkg/zip, from the compiler's own release
+#   - pdf, using the release of the compiler that just got installed
 # It also turns the JSON files in ../config into Blood code for `config_core`, and Noto Sans into Blood code for `drawing_fonts`.
 # Git ignores all of it. Set BLOOD_VERSION=X.Y.Z to try an older compiler.
 set -euo pipefail
@@ -43,6 +44,8 @@ for name in bsqlite http image regex schedule tar tls verify xml yaml zip; do
   rm -rf "pkg/$name"
   mv "$tmp/blood-$version/pkg/$name" pkg/
 done
+
+"$root/default/blood" pkg lock
 
 config_core/embed.sh
 drawing_fonts/embed.sh

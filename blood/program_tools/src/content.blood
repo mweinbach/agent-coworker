@@ -1,0 +1,52 @@
+/// A rich value can travel through a local program and back to a model. Its whole shape has to
+/// match. In particular the model can't use this to have a provider open a path or follow a URL.
+namespace program_tools
+
+fn result_of(value: std.json.Value, supports: bool) -> tool_core.Output {
+    if content(value, supports) is .Some(parts) { return .Content(parts) }
+    .Json(value.clone())
+}
+
+priv fn content(value: std.json.Value, supports: bool) -> Option<Vec<inference.ToolResultPart>> {
+    if value.is_array() { return read_parts(value, supports) }
+    if !value.is_object() { return .None }
+    if value.len() == 1 { return read_parts(value.get_view("parts")?, supports) }
+    if loose.text_at(value, "type") == .Some("content") { return read_parts(value.get_view("content")?, supports) }
+    .None
+}
+
+priv fn read_parts(body: std.json.Value, supports: bool) -> Option<Vec<inference.ToolResultPart>> {
+    if !body.is_array() || body.len() == 0 { return .None }
+    let parts: Vec<inference.ToolResultPart> = []
+    for i in 0..body.len() {
+        let part = body.at_view(i)?
+        match loose.text_at(part, "type") ?? "" {
+            "text" => parts.push(.Text { text: loose.string_at(part, "text")? })
+            "image" => {
+                if !supports { return .None }
+                parts.push(picture(part, "mimeType")?)
+            }
+            "media" => {
+                if !supports || loose.text_at(part, "kind") != .Some("image") { return .None }
+                let source = part.get_view("source")?
+                if loose.text_at(source, "type") != .Some("base64") { return .None }
+                parts.push(picture(source, if source.get_view("mime_type").is_some() { "mime_type" } else { "mimeType" })?)
+            }
+            _ => return .None
+        }
+    }
+    .Some(parts)
+}
+
+priv fn picture(source: std.json.Value, field: str) -> Option<inference.ToolResultPart> {
+    let mime = loose.text_at(source, field)?
+    if !mime.starts_with("image/") || mime.len() <= 6 || mime.len() > 127 { return .None }
+    for i in 6..mime.len() {
+        let b = mime.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return .None }
+    }
+    let bytes = loose.text_at(source, "data")?
+    let decoded = std.enc.base64_decode_vec(bytes, .Standard) catch { std.Malformed { .. } => return .None }
+    if decoded.is_empty() { return .None }
+    .Some(tool_core.image(mime, bytes))
+}

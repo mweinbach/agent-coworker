@@ -1,0 +1,71 @@
+/// Only this service is supplied by the combined Cowork tools. It has no paths or access to
+/// the caller's files. It receives checked bytes and is never asked to open a PDF with a password.
+namespace file_tools
+
+pub shareable service PdfText {
+    fn extract(bytes: [u8]) -> Result<str, tool_core.Error>;
+}
+
+@derive(Copy, Eq)
+enum Document { Word, Excel, PowerPoint, Pdf }
+
+fn extension(path: str) -> str {
+    let file = office_files.file_of(path)
+    let at = file.rfind(".") catch { NotFound { .. } => { return "" } }
+    if at == 0 { return "" }
+    let ext = file[at + 1..].clone()
+    std.text.ascii_lower_str(ext)
+}
+
+/// A .pot is usually a translation template. Leave that one to the plain text tools.
+fn document(path: str) -> Option<Document> {
+    match extension(path) {
+        "docx" | "docm" | "dotx" | "dotm" | "doc" | "odt" | "ott" | "fodt" => .Some(.Word)
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xls" | "xlt" | "xla" | "xlsb" | "ods" => .Some(.Excel)
+        "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | "ppt" | "pps" | "odp" | "otp" | "fodp" => .Some(.PowerPoint)
+        "pdf" => .Some(.Pdf)
+        _ => .None
+    }
+}
+
+priv fn Document.noun(d: Document) -> str {
+    match d { .Word => "Word document", .Excel => "spreadsheet", .PowerPoint => "presentation", .Pdf => "PDF" }
+}
+
+fn Document.header(d: Document, name: str) -> str {
+    let how = match d {
+        .Word => "doc_read for structure and block ids, or doc_render to see the pages"
+        .Excel => "sheet_read for ranges, formulas, and formats, or sheet_render to see the sheets"
+        .PowerPoint => "slides_read for structure and shape ids, or slides_render to see the slides"
+        .Pdf => "pdf_text for chosen pages and scanned text, or pdf_render to see the pages"
+    }
+    "$name (${d.noun()}), text only. Use $how."
+}
+
+fn refuse_document(path: str, tool: str) fails { tool_core.Error } {
+    let .Some(d) = document(path) else { return }
+    let instead = match d {
+        .Word => "doc_create for a new file or doc_edit to change one"
+        .Excel => "sheet_create for a new file or sheet_edit to change one"
+        .PowerPoint => "slides_create for a new file or slides_edit to change one"
+        .Pdf => "office_to_pdf to make one from an Office file, or the pdf_* tools to change one"
+    }
+    fail tool_core.error("$tool only handles plain text, and $path is a ${d.noun()}. Use $instead.")
+}
+
+/// Checked bytes go to the existing document parsers. No password prompt and no edit override.
+fn Document.text(d: Document, ctx: tool_core.Context, path: str, size: u64) -> str
+needs { std.sys.Fs, std.sys.Clock, tool_core.Host, tool_files.FileSys, PdfText } fails { tool_core.Error } {
+    let name = office_tools.file_name(path)
+    if size > office_tools.MAX_OFFICE_BYTES { fail tool_core.error("Could not read $name: it is larger than the 100 MiB limit.") }
+    let bytes = tool_files.read_bytes(ctx, path, office_tools.MAX_OFFICE_BYTES)?
+    if d is .Pdf {
+        let text = match PdfText.extract(bytes) {
+            .Ok(s) => s
+            .Err(e) => fail tool_core.error("Could not read $name: ${e.message}")
+        }
+        tool_core.check_cancelled()?
+        return text
+    }
+    provide { office_tools.NoAccess } { office_tools.to_text(move bytes, path)? }
+}

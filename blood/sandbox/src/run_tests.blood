@@ -5,6 +5,16 @@ priv fn free(w: World, script: str) -> Request needs { std.sys.Fs, std.sys.Env }
     w.request(Scope { settings: config.Sandbox { mode: .DangerFullAccess }, cwd: w.ws.clone() }, script)?
 }
 
+/// The file that a command left running promised to write.
+priv fn appeared(file: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let began = std.sys.Clock.now()
+    while !std.sys.Fs.exists(file)? {
+        if std.sys.Clock.now() - began >= 4_000_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
 /// Whether the process that `file` names is gone soon.
 priv fn is_gone(file: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let pid = std.sys.Fs.read_text(file)?.trim()
@@ -61,14 +71,12 @@ test "what a command leaves running goes on" {
         let w = World.new()?
         defer w.clean_up()
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
-            let began = std.sys.Clock.now()
-            let out = run(free(w, "(sleep 0.3; echo later >late) >/dev/null 2>&1 & echo hi")?, false)
-            assert out.stdout == "hi\n" && out.exit_code == 0 && std.sys.Clock.now() - began < 280_000_000
-            for _ in 0..200 {
-                if std.sys.Fs.exists("${w.ws}/late")? { break }
-                std.sys.Clock.sleep(std.time.millis(20))
-            }
-            assert std.sys.Fs.exists("${w.ws}/late")?
+            // The child can't finish before run returns. A slow computer can take its time starting it.
+            let child = "n=0; while [ ! -f go ]; do n=$$((n+1)); [ $$n -le 200 ] || exit 1; sleep 0.02; done; echo later >late"
+            let out = run(free(w, "(${child}) >/dev/null 2>&1 & echo hi")?, false)
+            assert out.stdout == "hi\n" && out.exit_code == 0
+            std.sys.write_text("${w.ws}/go", "go")?
+            assert appeared("${w.ws}/late")?
         }
     }
 }

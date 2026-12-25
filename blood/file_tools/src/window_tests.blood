@@ -1,0 +1,34 @@
+namespace file_tools
+
+priv fn window(text: str, first: u64, column: u64, limit: u64) -> str {
+    let w = Window.new(first, column, limit)
+    let _ = w.consume(text)
+    w.finish()
+}
+
+test "read_open_checked_and_parity: high offsets, partial first line, empty files and mixed newlines" {
+    assert window("", 1, 1, 2) == "1\t"
+    assert window("\n\n", 1, 1, 2) == "1\t\n2\t"
+    assert window("a\r\nb\r\nc\r\n", 1, 1, 2) == "1\ta\n2\tb\n\n[Showing lines 1-2; pass offset=3 to continue]"
+    assert window("a\r\nb\r\nc\r\n", 2, 1, 2) == "2\tb\n3\tc"
+    assert window("abcdef\nghijkl\nmnopqr\n", 1, 4, 3) == "1\tdef\n2\tghijkl\n3\tmnopqr"
+    assert window("a🌍👋🏾\rb", 1, 3, 2) == "1\t👋🏾\n2\tb"
+    assert window("x\n", std.u64.MAX, 1, 5) == ""
+    for delta in [0u64, 500, 1998] {
+        assert window("h".repeat(2500).concat("\n"), 1, std.u64.MAX - delta, 1) == "1\t"
+    }
+}
+
+test "read_open_checked_and_parity: columns count code points and large lines finish early" {
+    let w = Window.new(1, 3, 1)
+    assert !w.consume("ab")
+    assert !w.consume("🌍".repeat(2000))
+    assert w.consume("last\nsecond\n")
+    assert w.finish() == "1\t${"🌍".repeat(2000)}... [line 1 continues; read offset=1 columnOffset=2003 limit=1]"
+    let cr = Window.new(1, 1, 1)
+    assert !cr.consume("a\r")
+    assert !cr.consume("\n")
+    assert !cr.consume("")
+    assert cr.consume("b")
+    assert cr.finish() == "1\ta\n\n[Showing lines 1-1; pass offset=2 to continue]"
+}

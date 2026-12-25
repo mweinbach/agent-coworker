@@ -26,7 +26,7 @@ Run these from `blood/`:
 
 That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped to every first-party package returned by `./packages.sh` (derived directly from `workspace.blood`), so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. Pass `check`, `lint`, or `test` plus extra flags (e.g. `./check.sh test --all-reaching`) to run one phase. CI uses the same `./check.sh` helper on macOS and Linux.
 
-`.blood/` is the compiler's local store. `vendor/`, `pkg/` and `config_core/src/bundled.blood` come from `update.sh`. Git ignores all four.
+`.blood/` is the compiler's local store. `vendor/`, `pkg/` and `config_core/src/bundled.blood` come from `update.sh`. Git ignores all four. The compiler also creates `package.lock` for the PDF dependency. Run `blood pkg lock` after a change of compiler or PDF package.
 
 ## Packages
 
@@ -119,6 +119,23 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `presentations/` | `presentations` | `crates/cowork-office/src/slides/`: `mod.rs`, `read.rs` | Done (`caps: []`). Presentations of all formats: opening, also with a password, text and answers for models, changes, new ones, pictures and PDF |
 | `office_fixtures/` | `office_fixtures` | New | Reads the files that Rust wrote for the tests of the Office packages. Only tests use it |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
+| `tool_core/` | `tool_core` | `crates/cowork-tools/` | Tool definitions, argument validation, the turn context, approvals, cancellation and rich results |
+| `tool_catalog/` | `tool_catalog` | `crates/cowork-tools/` | Turn policies, credentials-free model capabilities, tool plans, instructions and read batches |
+| `tool_files/` | `tool_files` | `crates/cowork-tools/` | Workspace access, file snapshots, atomic publication and spill files |
+| `file_tools/` | `file_tools` | `crates/cowork-tools/` | Read, write, edit, glob, grep and text from documents |
+| `shell_tools/` | `shell_tools` | `crates/cowork-tools/` | Bash, the prepared runtime and the project sandbox |
+| `web_tools/` | `web_tools` | `crates/cowork-tools/` | Fetch, downloads and search with the configured backend |
+| `pdf_tools/` | `pdf_tools` | `crates/cowork-tools/` | Ten tools for PDF text, pictures, search, changes and export |
+| `office_tools/` | `office_tools` | `crates/cowork-tools/` | Built-in Word, Excel, PowerPoint, OpenDocument, previews and export |
+| `macro_tools/` | `macro_tools` | `crates/cowork-tools/` | Workbook VBA inspection, editing, forms and approved execution |
+| `mcp_tools/` | `mcp_tools` | `crates/cowork-tools/` | Tool discovery, policy, consent and per-turn routing over the existing MCP client |
+| `program_tools/` | `program_tools` | `crates/cowork-tools/` | Code mode, waiting, tool lookup, deferred calls and VM suspension |
+| `interactive_tools/` | `interactive_tools` | `crates/cowork-tools/` | Questions, todos, skills, discovery and prompts |
+| `html_tools/` | `html_tools` | `crates/cowork-tools/` | HTML artifacts and the preview service |
+| `agent_tools/` | `agent_tools` | `crates/cowork-tools/` | Session calls, subagents, threads and checked Git worktrees |
+| `workflow_tools/` | `workflow_tools` | `crates/cowork-tools/` | Workflow programs, child scheduling, replay, limits and costs |
+| `memory_tools/` | `memory_tools` | `crates/cowork-tools/` | Persistent memory, daily files and conversation recall |
+| `tools/` | `tools` | `crates/cowork-tools/` | The dispatcher for a turn and its provider, search and code paths |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
@@ -193,6 +210,12 @@ COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-mcp --test integration blood
 ```
 
 The tests in `mcp/` talk to made-up servers: small shell scripts, and HTTP servers on 127.0.0.1. They need no network, and never read your own servers or logins.
+
+## Compare the tools with Rust
+
+Run `cargo test --locked -p cowork-tools` at the root and `blood test tools/` from here. To compare an individual family, include its package in the same Blood command. The generators `crates/cowork-tools/tests/blood_*.rs` check recorded inputs and answers under `tests/fixtures/interop/`. The Office and macro tests also use the files created by the Office tests. Review any change to an expected answer against both implementations before regenerating it.
+
+The registry test compares 61 built-in entries across the roles, including the names of the thread operations. The Rust fixture also contains the two old wrappers. Plans now supply either a provider's own helpers or the helpers defined in `program_tools`. A restricted session cannot activate a name that its role excluded. The descriptions and schemas for native Office, VBA and PDF describe the engines that run here. Each package lists the differences and limits at the top of its main module.
 
 ## Try a provider for real
 

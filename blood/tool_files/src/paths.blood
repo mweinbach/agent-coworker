@@ -1,0 +1,247 @@
+namespace tool_files
+
+priv const MAX_PATH: u64 = 4096
+priv const SCRATCH: str = ".cowork/.cowork-scratchpad"
+
+/// The first check is on the names as written. Keep the original as well: following a link *before*
+/// folding '..' can lead to a different folder.
+pub fn lexical_path(ctx: tool_core.Context, path: str) -> str fails { tool_core.Error } {
+    let raw = path.trim()
+    if raw.is_empty() { fail tool_core.error("filePath must not be empty") }
+    if raw.len() > MAX_PATH || raw.contains("\0") { fail tool_core.error("Invalid or overlong file path.") }
+    let flavor = std.path.host_flavor()
+    let full = config.resolve_lexically(ctx.cwd, raw, flavor)
+    if full.len() > MAX_PATH || !std.path.is_abs_in(flavor, full) { fail tool_core.error("Invalid or overlong file path.") }
+    full
+}
+
+/// Both spellings of every login folder. The deny list is independent of the sandbox mode.
+/// Keep this in sync with sandbox.credential_paths. No directory enumeration or reading files here.
+pub fn hidden_roots(ctx: tool_core.Context) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for dir in ["auth", "config", "mobile-pairing"] { paths.push(config.join(ctx.cowork_home, dir)) }
+    paths.push(config.join(ctx.cwd, ".cowork/auth"))
+    if ctx.project is .Some(project) { paths.push(config.join(project, ".cowork/auth")) }
+    // A workspace can be a nested checkout of a larger project.
+    let up = ctx.cwd.clone()
+    for _step in 0..256 {
+        let .Ok(dir) = try std.path.parent(up) else { break }
+        if dir == up || dir == ctx.home || dir.is_empty() { break }
+        paths.push(config.join(dir, ".cowork/auth"))
+        up = move dir
+    }
+    let homes: Vec<str> = [ctx.home.clone()]
+    for key in ["HOME", "USERPROFILE"] {
+        if ctx.env.get(key) is .Some(h) && h != "" && !homes.any({ v => v == h }) { homes.push(h.clone()) }
+    }
+    for home in homes {
+        for name in [
+            ".ssh", ".aws", ".gnupg", ".kube", ".azure", ".config/gcloud", ".config/gh", ".config/git/credentials", ".git-credentials",
+            ".netrc", ".npmrc", ".pypirc", ".docker/config.json", ".cargo/credentials", ".cargo/credentials.toml", ".codex/auth.json",
+            ".claude/.credentials.json", ".gemini/oauth_creds.json", ".cowork/auth", ".cowork/config", ".cowork/mobile-pairing",
+        ] { paths.push(config.join(home, name)) }
+        if std.os.target() is .MacOs { paths.push(config.join(home, "Library/Keychains")) }
+    }
+    config.root_spellings(paths)
+}
+
+pub fn home_read_roots(home: str) -> Vec<str> { [config.join(home, "skills"), config.join(home, "plugins")] }
+
+fn scratchpad(ctx: tool_core.Context) -> str { config.join(ctx.cwd, SCRATCH) }
+
+@derive(Copy, Eq)
+enum Access { Read, Write, Spill }
+
+priv fn Access.roots(how: Access, ctx: tool_core.Context) -> Vec<str> needs { std.sys.Fs } fails { tool_core.Error } {
+    let roots = [ctx.cwd.clone()]
+    for p in [ctx.output.clone(), ctx.uploads.clone()] { if !p.is_empty() { roots.push(p.clone()) } }
+    if how == .Read {
+        for r in ctx.read_roots { roots.push(r.clone()) }
+        for r in home_read_roots(ctx.cowork_home) { roots.push(r.clone()) }
+        return roots
+    }
+    if ctx.read_only || ctx.policy is .ReadOnly { .. } {
+        fail tool_core.error("File writes are blocked because this session is running in read-only mode.")
+    }
+    match ctx.policy {
+        .NoProjectWrite { projects, .. } => {
+            if how == .Spill || std.os.target() is .Windows { return [] }
+            // A project in /tmp (or under another name for /tmp) suppresses the entire grant.
+            let dirs: Vec<str> = ["/tmp"]
+            if std.os.target() is .MacOs { dirs.push("/private/tmp") }
+            for project in config.root_spellings(projects) {
+                if dirs.any({ dir => under_any_case(project, dir) || under_any_case(dir, project) }) { return [] }
+            }
+            return dirs
+        }
+        .WorkspaceWrite { roots: extra, .. } => for r in extra { roots.push(r.path.clone()) },
+        .FullAccess { .. } => if ctx.project is .Some(dir) { roots.push(dir.clone()) },
+        .ReadOnly { .. } => {}
+    }
+    roots
+}
+
+fn under_any_case(path: str, dir: str) -> bool {
+    let flavor = std.path.host_flavor()
+    dir != "" && config.LexicalPath.parse(path, flavor).is_inside_any_case(config.LexicalPath.parse(dir, flavor))
+}
+
+fn under_one(path: str, roots: [str]) -> bool {
+    config.lexical_verdict(path, roots, std.path.host_flavor()) is .Inside
+}
+
+priv fn special_name(kind: config.SpecialPath) -> str {
+    match kind {
+        .Unc => "UNC network path",
+        .Device => "device namespace path",
+        .Verbatim => "verbatim path",
+        .Automount => "network automount path",
+    }
+}
+
+priv fn Access.outside(how: Access, ctx: tool_core.Context, path: str) -> tool_core.Error {
+    if how == .Read { return tool_core.error("Read access outside configured readRoots is blocked: $path") }
+    if ctx.policy is .NoProjectWrite { .. } { return tool_core.error("Write to '$path' is blocked by no-project-write policy.") }
+    tool_core.error("Write to '$path' is blocked: outside writable workspace roots.")
+}
+
+priv fn Access.check_names(how: Access, ctx: tool_core.Context, path: str, roots: [str], hidden: [str]) fails { tool_core.Error } {
+    let flavor = std.path.host_flavor()
+    if path.contains(".cowork-stage-") && config.LexicalPath.parse(path, flavor).names.any({ n => n.starts_with(".cowork-stage-") && n.ends_with(".tmp") }) {
+        fail tool_core.error("The staging files of pending writes are private.")
+    }
+    if hidden.any({ root => under_any_case(path, root) }) {
+        let which = if how == .Read { "Access" } else { "Write access" }
+        fail tool_core.error("$which to protected credential path is blocked: $path")
+    }
+    match config.lexical_verdict(path, roots, flavor) {
+        .Inside => {}
+        .Special { kind } => fail tool_core.error("Access to ${special_name(kind)} outside the allowed roots is blocked: $path")
+        .Outside => fail how.outside(ctx, path)
+    }
+}
+
+/// Rights attach to the names the harness fixed at the beginning of this turn. Resolving them
+/// again after an approval would give us a bigger grant if a replaced root is now a link.
+/// These three system aliases are the spellings shipped on macOS.
+fn fixed_root(dir: str) -> str needs { std.sys.Fs } {
+    let p = config.absolute(dir)
+    if std.os.target() is .MacOs && under_one(p, ["/tmp", "/var", "/etc"]) { return "/private".concat(p) }
+    p
+}
+
+fn anchors(roots: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for dir in roots { if !dir.is_empty() { out.push(fixed_root(dir)) } }
+    out
+}
+
+fn in_home(ctx: tool_core.Context, path: str) -> bool needs { std.sys.Fs } {
+    under_any_case(path, ctx.cowork_home) || under_any_case(path, config.canonicalize(ctx.cowork_home))
+}
+
+priv fn assigned(ctx: tool_core.Context, real: str) -> bool needs { std.sys.Fs } {
+    if ctx.targets.is_empty() { return !ctx.strictness.scoped }
+    let roots: Vec<str> = []
+    for raw in ctx.targets { if raw.trim() != "" { roots.push(config.resolve_lexically(ctx.cwd, raw.trim(), std.path.host_flavor())) } }
+    under_one(real, anchors(roots))
+}
+
+priv fn check_read(ctx: tool_core.Context, real: str) needs { std.sys.Fs } fails { tool_core.Error } {
+    let own = under_one(real, anchors([ctx.cwd.clone(), ctx.output.clone(), ctx.uploads.clone()]))
+    let scratch = under_one(real, anchors([scratchpad(ctx)]))
+    let skills = under_one(real, anchors(home_read_roots(ctx.cowork_home)))
+    let state = in_home(ctx, real)
+    if state && !skills && !(under_any_case(ctx.cwd, ctx.cowork_home) && under_one(real, [fixed_root(ctx.cwd)])) {
+        fail Access.Read.outside(ctx, real)
+    }
+    let external = under_one(real, anchors(ctx.read_roots)) && (!state || skills)
+    if (own || !external) && !scratch && !assigned(ctx, real) {
+        fail tool_core.error("Path '$real' is outside assigned targetPaths scope.")
+    }
+    if !(own || external || skills) { fail Access.Read.outside(ctx, real) }
+}
+
+priv fn check_write(ctx: tool_core.Context, path: str, how: Access) needs { std.sys.Fs } fails { tool_core.Error } {
+    let flavor = std.path.host_flavor()
+    let work = config.canonicalize(ctx.cwd)
+    let key = config.LexicalPath.parse(path, flavor)
+    let base = config.LexicalPath.parse(work, flavor)
+    let scratch = how == .Spill && under_one(path, [config.join(work, SCRATCH)])
+    if !scratch {
+        let first = if key.is_inside(base) { base.names.len() } else { 0 }
+        for i in first..key.names.len() {
+            let name = std.text.ascii_lower_str(key.names[i])
+            if name is ".git" | ".cowork" { fail tool_core.error("Write access to protected '$name' directory is blocked: $path") }
+        }
+    }
+    if in_home(ctx, path) {
+        let quick = (try std.path.parent(work)) == .Ok(config.canonicalize(config.join(ctx.cowork_home, "chats")))
+        if !(scratch && quick) { fail tool_core.error("Write access to protected Cowork state directory is blocked: $path") }
+    }
+    let inputs = config.join(ctx.cwd, ".ModelScratchpad/workflows/inputs")
+    if under_any_case(path, inputs) || under_any_case(path, config.canonicalize(inputs)) {
+        fail tool_core.error("Write access to read-only workflow input directory is blocked: $path")
+    }
+    if !assigned(ctx, path) { fail tool_core.error("Write to '$path' is blocked: outside assigned targetPaths scope.") }
+    if ctx.policy is .NoProjectWrite { projects, .. } {
+        if config.root_spellings(projects).any({ p => under_any_case(path, p) }) { fail how.outside(ctx, path) }
+    }
+}
+
+fn authorized(ctx: tool_core.Context, requested: str, how: Access) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    let roots = how.roots(ctx)?
+    let hidden = hidden_roots(ctx)
+    let granted = config.root_spellings(roots)
+    how.check_names(ctx, requested, granted, hidden)?
+    // Folding ".." can erase the very spelling that causes a mount or a credential lookup.
+    // Check each such prefix as well before resolving any component supplied by the caller.
+    if requested.contains("..") {
+        let flavor = std.path.host_flavor()
+        let parents: u64 = 0
+        for pos in 1..requested.len() {
+            if requested.byte(pos) != '.' || !std.path.is_sep_in(flavor, requested.byte(pos - 1)) { continue }
+            if pos + 1 >= requested.len() || requested.byte(pos + 1) != '.' { continue }
+            if pos + 2 < requested.len() && !std.path.is_sep_in(flavor, requested.byte(pos + 2)) { continue }
+            parents += 1
+            if parents > 64 { fail tool_core.error("Too many parent steps in path.") }
+            how.check_names(ctx, requested[0..pos].clone(), granted, hidden)?
+        }
+    }
+    let real = std.sys.Fs.resolve(requested) catch {
+        e => if e.kind == .NotFound { config.canonicalize_physical(requested) } else { fail io("resolve", requested, e.kind) }
+    }
+    if real.len() > MAX_PATH { fail tool_core.error("The resolved name is too long.") }
+    let physical = config.canonicalize(real)
+    how.check_names(ctx, physical, anchors(roots), hidden)?
+    if how == .Read { check_read(ctx, physical)? } else {
+        check_write(ctx, std.path.normalize_in(std.path.host_flavor(), requested), how)?
+        check_write(ctx, physical, how)?
+    }
+    physical
+}
+
+/// Resolves a relative or absolute model path, checking its spelling before its target.
+pub fn read_path(ctx: tool_core.Context, path: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    authorized(ctx, lexical_path(ctx, path)?, .Read)?
+}
+
+/// For a write. The result is suitable for display. Publish through [[publish]] or [[create]].
+pub fn write_path(ctx: tool_core.Context, path: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    authorized(ctx, lexical_path(ctx, path)?, .Write)?
+}
+
+/// Only for a result the harness spills, confined to this workspace's scratchpad.
+pub fn spill_path(ctx: tool_core.Context, path: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    let wanted = lexical_path(ctx, path)?
+    let real = authorized(ctx, wanted, .Spill)?
+    if !under_one(real, [config.join(config.canonicalize(ctx.cwd), SCRATCH)]) || read_path(ctx, wanted)? != real {
+        fail tool_core.error("Cannot save tool output outside this workspace's scratchpad.")
+    }
+    real
+}
+
+fn io(action: str, path: str, kind: std.sys.IoKind) -> tool_core.Error {
+    if kind is .NotFound { return tool_core.error("File not found: $path") }
+    tool_core.error("Failed to $action '$path': ${kind.message()}")
+}

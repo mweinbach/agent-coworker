@@ -1,0 +1,127 @@
+namespace memory_tools
+
+/// The model cannot pass its own approval as an argument. Any question other than Rust's single
+/// approve/deny question fails the test. The generic command and file prompts may never approve.
+priv layer Yes: tool_core.Host {
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { false }
+    fn approve(_request: tool_core.Approval) -> bool { false }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
+    fn ask(asked: std.json.Value) -> Result<std.json.Value, str> {
+        let questions = loose.items_of(loose.member(asked, "questions") ?? .Null)
+        if questions.len() != 1 || field(questions[0], "id") != "question" ||
+           field(questions[0], "question") != "Allow saving this memory?" {
+            return .Err("Unexpected question")
+        }
+        let choices = loose.items_of(loose.member(questions[0], "options") ?? .Null)
+        if choices.len() != 2 || field(choices[0], "label") != "approve" || field(choices[1], "label") != "deny" {
+            return .Err("Unexpected choices")
+        }
+        .Ok(parsed(r#"{"answers":{"question":" APPROVE "}}"#))
+    }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+priv fn write_sqlite(ctx: tool_core.Context) -> tool_core.Output needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    run(ctx, "memory", parsed(r#"{"action":"write","key":"AGENT.md","content":"Prefer small commits."}"#))?
+}
+
+priv fn check_mutations(ctx: tool_core.Context) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, tool_files.FileSys, tool_core.Host, std.r#test.Asserts
+} {
+    let denied = ctx.policy is .ReadOnly { .. } | .NoProjectWrite { .. }
+    let ops = [
+        ("memory", r#"{"action":"write","key":"AGENT.md","content":"never"}"#),
+        ("memory", r#"{"action":"delete","key":"AGENT.md"}"#),
+        ("manageMemory", r#"{"action":"create","name":"never","body":"never"}"#),
+        ("manageMemory", r#"{"action":"update","slug":"sample","body":"never"}"#),
+        ("manageMemory", r#"{"action":"edit","slug":"sample","name":"never"}"#),
+        ("manageMemory", r#"{"action":"delete","slug":"sample"}"#),
+        ("manageMemory", r#"{"action":"refresh_index"}"#),
+    ]
+    for (name, raw) in ops {
+        let attempt = try run(ctx, name, parsed(raw))
+        if denied {
+            let .Err(e) = attempt else { assert false; return }
+            assert e.message.contains(name) && e.message.contains(ctx.policy.word())
+        } else {
+            let .Ok(answer) = attempt else { assert false; return }
+            assert answer.text() == .Some("Memory save denied by user.")
+        }
+    }
+}
+
+test "approval must be possible, explicit and later than a role or sandbox denial" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-approval")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        ctx.memory_require_approval = true
+        let store = AdvancedMemoryStore.for_context(ctx)
+        let dir = store.resolve_scope_dir("workspace", .None)?
+        let project = config.join(ctx.cwd, ".cowork")
+        provide { Yes } {
+            check_mutations(ctx)
+            assert !std.sys.Fs.exists(dir)? && !std.sys.Fs.exists(project)?
+            ctx.can_ask = true
+            assert field(write_sqlite(ctx)?.value(), "key") == storage.HOT_MEMORY_ID
+            let created = run(ctx, "manageMemory", parsed(r#"{"action":"create","name":"Sample","body":"before"}"#))?
+            assert created.value().get("ok")? == loose.flag(true)
+        }
+        provide { tool_core.NoHost } {
+            check_mutations(ctx)
+            ctx.can_ask = false
+            check_mutations(ctx)
+            ctx.memory_require_approval = false
+            ctx.read_only = true
+            assert (try write_sqlite(ctx)).is_err()
+            assert (try run(ctx, "memory", parsed(r#"{"action":"delete","key":"AGENT.md"}"#))).is_err()
+            assert (try run(ctx, "manageMemory", parsed(r#"{"action":"list"}"#))).is_err()
+            let read = run(ctx, "memory", parsed(r#"{"action":"read"}"#))?
+            assert read.text() == .Some("Prefer small commits.")
+            let recalled = run(ctx, "recallMemory", parsed(r#"{"name":"sample"}"#))?
+            assert (recalled.text() ?? "").ends_with("before")
+            ctx.read_only = false
+            for sandbox in [sandbox_core.Policy.ReadOnly { network: false }, .NoProjectWrite { projects: [], network: true }] {
+                ctx.policy = sandbox.clone()
+                check_mutations(ctx)
+                assert run(ctx, "memory", parsed(r#"{"action":"read"}"#))?.text() == .Some("Prefer small commits.")
+                assert run(ctx, "manageMemory", parsed(r#"{"action":"read","slug":"sample"}"#))?.value().get("found")? == loose.flag(true)
+            }
+            let index = config.join(dir, MEMORY_INDEX_FILE)
+            let generated = std.sys.Fs.read_text(index)?
+            assert generated.contains("Sample") && !generated.contains("never")
+            ctx.targets = ["one-file"]
+            assert (try run(ctx, "recallMemory", parsed("{}"))).is_err()
+            ctx.targets = []
+            ctx.enable_memory = false
+            assert (try run(ctx, "memory", parsed(r#"{"action":"read"}"#))).is_err()
+        }
+    }
+}
+
+test "an approval for one memory never carries to the next mutation" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-sandbox")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        ctx.can_ask = true
+        ctx.memory_require_approval = true
+        check_mutations(ctx)
+        assert !std.sys.Fs.exists(ctx.cowork_home)?
+        assert !std.sys.Fs.exists(config.join(ctx.cwd, ".cowork"))?
+        ctx.memory_require_approval = false
+        let _ = write_sqlite(ctx)?
+        ctx.memory_require_approval = true
+        check_mutations(ctx)
+        ctx.memory_require_approval = false
+        ctx.policy = .FullAccess { network: false }
+        let answer = run(ctx, "memory", parsed(r#"{"action":"delete","key":"AGENT.md"}"#))?
+        assert answer.value().get("deleted")? == loose.flag(true)
+        let note = run(ctx, "manageMemory", parsed(r#"{"action":"update","slug":"note","body":"ok"}"#))?
+        assert note.value().get("ok")? == loose.flag(true)
+    }
+}

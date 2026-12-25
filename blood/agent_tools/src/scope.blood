@@ -1,0 +1,39 @@
+/// The harness may impose additional limits after loading the profile. Give it the strongest
+/// ceiling we know already. The network and backend settings always come from the parent.
+namespace agent_tools
+
+/// A target grants less access than the whole project. A read-only role or a read-only parent
+/// remains read-only even if the model tries to select a writable folder, full access or --yolo.
+fn narrow_for_child(ctx: tool_core.Context, mut request: AgentRequest) needs { std.sys.Fs } fails { tool_core.Error } {
+    let role = loose.string_at(request.args, "role") ?? "default"
+    let paths = loose.member(request.args, "targetPaths") ?? std.json.Value.Null
+    request.targets = [v.as_str() ?? "" for v in loose.items_of(paths)]
+    let scoped = !request.targets.is_empty()
+    request.strictness.scoped = ctx.strictness.scoped || scoped
+    let network = ctx.policy.allows_network()
+    if ctx.policy is .ReadOnly { .. } || role is "explorer" | "research" | "reviewer" {
+        request.read_only = true
+        request.policy = .ReadOnly { network }
+        return
+    }
+    if !scoped { return }
+    if ctx.policy is .NoProjectWrite { .. } {
+        request.policy = .ReadOnly { network }
+        return
+    }
+    // Only grant targets that the parent could also write, even if its policy no longer covers
+    // the whole turn's cwd. Scope also rejects links, e.g. one put there by another child.
+    let scope = sandbox.Scope {
+        cwd: ctx.cwd.clone(), project: ctx.project.clone(), targets: request.targets.clone(),
+        settings: config.Sandbox { network, require_backend: ctx.strictness.require_backend },
+    }
+    let .WorkspaceWrite { roots, .. } = scope.policy() else { fail tool_core.error("Cannot build a scoped child sandbox.") }
+    if ctx.policy is .WorkspaceWrite { roots: allowed, .. } {
+        for root in roots {
+            if !allowed.any({ p => config.is_inside(p.path, root.path) }) {
+                fail tool_core.error("spawnAgent targetPaths would exceed this session's write scope.")
+            }
+        }
+    }
+    request.policy = .WorkspaceWrite { roots: roots.clone(), network }
+}

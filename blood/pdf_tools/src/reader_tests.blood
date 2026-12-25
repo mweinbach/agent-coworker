@@ -1,0 +1,232 @@
+/// Same independent six-entry cross reference table as the Rust cowork-tools fixture.
+/// Keeping the test writer separate detects round-trip errors shared by the reader and saver.
+namespace pdf_tools
+
+fn rust_report(program: str, extra: str, page_box: str) -> Vec<u8> {
+    let data = "%PDF-1.4\n"
+    let offsets: Vec<u64> = []
+    for body in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [$page_box] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Length ${program.len()} >>\nstream\n${program}endstream",
+    ] {
+        offsets.push(data.len())
+        data.push("${offsets.len()} 0 obj\n$body\nendobj\n")
+    }
+    let xref = data.len()
+    data.push("xref\n0 6\n0000000000 65535 f \n")
+    for offset in offsets {
+        let line = "$offset"
+        for _ in line.len()..10 { data.push("0") }
+        data.push("$line 00000 n \n")
+    }
+    data.push("trailer\n<< /Size 6 /Root 1 0 R $extra>>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.of_str(data)
+}
+
+fn report_bytes() -> Vec<u8> {
+    rust_report("BT /F1 12 Tf 10 50 Td (Hello Darkline MCP) Tj ET\n", "", "0 0 200 100")
+}
+
+fn payload(out: tool_core.Output) -> std.json.Value fails { tool_core.Error } {
+    let parts = out.parts()
+    let .Text { text: prefix } = parts[0] else { fail tool_core.error("Missing first part.") }
+    let .Text { text: body } = parts[1] else { fail tool_core.error("Missing result.") }
+    if prefix != UNTRUSTED { fail tool_core.error("Missing document warning.") }
+    std.json.Value.parse(body) catch { _ => fail tool_core.error("Result is not JSON.") }
+}
+
+test "cowork-tools report.pdf assertions on raster output, revision ids and policy" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, LocalOcr } {
+        let tmp = std.r#test.TempDir.with_prefix("reader-parity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let local = tool_core.Context.local(ws, std.path.join(tmp.path(), "home"))
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, supports_images: true, ..local }
+        let source = std.path.join(ws,"report.pdf")
+        std.sys.Fs.write(source, report_bytes())?
+        let a = example_args(r#"{"file":"report.pdf"}"#)
+        let extracted = payload(run(ctx,"pdf_text",a)?)?
+        assert integer(extracted,"page_count",0) == 1
+        assert string(many(extracted,"pages")[0],"text").contains("Hello Darkline MCP")
+        let query = changed(a,"query",jt("darkline"))
+        let hits = payload(run(ctx,"pdf_find",query)?)?
+        assert integer(hits,"count",0) == 1
+        let ids = many(hits,"matches")
+        assert ids.len() == 1
+        let marks = example_args(r#"{"file":"report.pdf","op":"add","marks":[{"kind":"note","page":1,"at":[30,30],"text":"Agent comment"}],"in_place":true}"#)
+        let result = payload(run(ctx,"pdf_annotations",marks)?)?
+        assert !flag(result,"dry_run",true)
+        let id = string(many(result,"added")[0],"id")
+        assert !id.is_empty() && !id.ends_with("new")
+        let contents = payload(run(ctx,"pdf_annotations",a)?)?
+        assert contents.encode().contains("Agent comment") && contents.encode().contains(id)
+        let page = changed(changed(a,"page",jn(1)),"dpi",jn(72))
+        let image_answer = run(ctx,"pdf_render",page)?
+        assert image_answer.contains_media() && image_answer.parts().len() == 3
+        let old_id = changed(a,"ids",loose.list([field(ids[0],"id")]))
+        assert (try run(ctx,"pdf_redact",changed(old_id,"op",jt("preview")))).is_err()
+        let denied = changed(changed(marks,"in_place",loose.flag(false)),"output",jt("../outside-secret.pdf"))
+        assert (try run(ctx,"pdf_annotations",denied)).is_err()
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(),"outside-secret.pdf"))?
+        let readonly = tool_core.Context { read_only: true, ..ctx }
+        assert (try run(readonly,"pdf_annotations",marks)).is_err()
+        assert (try run(readonly,"pdf_text",changed(a,"file",jt("../outside.pdf")))).is_err()
+    }
+}
+
+layer FilesTest(cancel: bool): tool_core.Host {
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { cancel }
+    fn approve(_request: tool_core.Approval) -> bool { false }
+    fn approve_file(path: str, _reason: Option<str>) -> bool { !cancel && path.ends_with("approved.md") }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("offline") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+test "export paths, figures directory, cancellation, and the password size boundary" {
+    provide { std.sys.Host, tool_files.FileSys, LocalOcr } {
+        let tmp = std.r#test.TempDir.with_prefix("pdf-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let ctx = tool_core.Context.local(ws, std.path.join(tmp.path(), "home"))
+        let source = std.path.join(ws,"report.pdf")
+        let original = report_bytes()
+        std.sys.Fs.write(source, original)?
+        let a = example_args(r#"{"file":"report.pdf","op":"convert","to":"approved.md"}"#)
+        let images = changed(a,"images",loose.flag(true))
+        provide { FilesTest(false) } {
+            assert (try run(ctx,"pdf_export",changed(a,"output",jt("blocked.md")))).is_err()
+            let dry = payload(run(ctx,"pdf_export",changed(images,"dry_run",loose.flag(true)))?)?
+            assert flag(dry,"dry_run",false)
+            assert (try run(ctx,"pdf_export",images)).is_err()
+            assert !std.sys.Fs.exists(std.path.join(ws,"approved.md"))?
+            assert !std.sys.Fs.exists(std.path.join(ws,"approved_images"))?
+            let ok = payload(run(ctx,"pdf_export",a)?)?
+            assert integer(ok, "bytes", 0) > 0
+            assert std.sys.Fs.read_text(std.path.join(ws,"approved.md"))?.contains("Hello Darkline")
+            std.sys.Fs.write(std.path.join(ws,"password.txt"), Vec.filled(4097, 97u8))?
+            let .Err(err) = try run(ctx,"pdf_text",changed(a,"password_file",jt("password.txt"))) else { assert false; return }
+            assert err.message.contains("4096 bytes")
+        }
+        provide { FilesTest(true) } {
+            for n in ["pdf_render","pdf_text","pdf_find","pdf_pages","pdf_export"] {
+                let .Err(err) = try run(ctx,n,a) else { assert false; continue }
+                assert err.message == tool_core.ABORTED
+            }
+        }
+        assert std.sys.Fs.read(source)? == original
+    }
+}
+
+test "bad xref, encrypted trailer, corrupt content and huge page geometry fail safely" {
+    let original = report_bytes()
+    for end in 0..original.len() {
+        if end % 7 == 0 && end + 30 < original.len() {
+            assert (try open_pdf(original[..end])).is_err()
+        }
+    }
+    let locked = rust_report("q Q\n", "/Encrypt 4 0 R ", "0 0 200 100")
+    assert (try open_pdf(locked)).is_err()
+    let huge = open_pdf(rust_report("q Q\n", "", "0 0 10000000 9999999"))?
+    assert (try huge.geometry(huge.pages[0])).is_err()
+    for stream in ["BT (unclosed", "BT <02fG> Tj ET", "BT /F1 12 Tf (bad) Tj /F1", "BI /W 999999999999 ID"] {
+        let d = open_pdf(rust_report("$stream\n", "", "0 0 200 100"))?
+        assert (try d.scene(d.pages[0])).is_err()
+    }
+}
+
+test "a button can show a page or a bitmap, print, be cleared, and flatten" {
+    let d = open_pdf(sample_pdf("Form")?)?
+    let files = Inputs {}
+    files.files.insert("face.pdf", report_bytes())
+    let add = example_args(r#"{"field":{"name":"badge","page":1,"kind":"button","rect":[15,15,170,62],"image":"face.pdf"}}"#)
+    let _ = d.forms("add", add, files)?
+    let reopened = open_pdf(d.write()?)?
+    let p = reopened.pages[0]
+    let w = reopened.items(p,"Annots")[0]
+    assert reopened.get(reopened.get(w,"MK"),"I") != 0
+    let scene = reopened.scene(p)?
+    let pic = reopened.page_picture(scene, 72.0, true)?
+    files.files.insert("face.png", png(pic)?)
+    let change = example_args(r#"{"name":"badge","image":"face.png"}"#)
+    let _ = reopened.forms("edit", change, files)?
+    assert (try reopened.forms("edit", changed(change,"image_page",jn(2)), files)).is_err()
+    let clear = open_pdf(reopened.write()?)?
+    let _ = clear.forms("edit", changed(change,"image",.Null),files)?
+    let page = clear.pages[0]
+    let widget = clear.items(page,"Annots")[0]
+    assert clear.get(clear.get(widget,"MK"),"I") == 0
+    let _ = reopened.forms("flatten", .Null, files)?
+    let saved = open_pdf(reopened.write()?)?
+    let out = saved.scene(saved.pages[0])?
+    assert out.images.len() == 1
+}
+
+test "file revision agrees with reader_mcp on every partial eight-byte word" {
+    // Fold the hash of a byte slice 0..n, followed by (0usize, 1usize).
+    let expected = ["5ba4b336","5cdffba6","a9fe94e4","e10765e6","02b5024d","e2b9f4e6","54fc1a53","ee13c62c","e0520e6b","5af95bbf"]
+    let bytes: [u8] = [0,1,2,3,4,5,6,7,8]
+    for n in 0..expected.len { assert revision_of(bytes[..n]) == expected[n] }
+}
+
+test "nonzero object generations survive editing and stale generations do not resolve" {
+    let data = std.text.from_utf8(report_bytes())?.replace("3 0 R","3 2 R").replace("3 0 obj","3 2 obj")
+    let rows = data.split(" 00000 n ")
+    assert rows.len() == 6
+    let head = std.text.join([rows[0].clone(),rows[1].clone(),rows[2].clone()], " 00000 n ")
+    let tail = std.text.join([rows[3].clone(),rows[4].clone(),rows[5].clone()], " 00000 n ")
+    let doc = open_pdf("$head 00002 n $tail")?
+    assert doc.id(doc.pages[0]) == "3 2"
+    assert (try doc.by_id("3 0")).is_err()
+    let back = open_pdf(doc.write()?)?
+    assert back.by_id("3 2")? == back.pages[0]
+}
+
+test "inline image length is decoded, including EI in the samples" {
+    for filter in ["", "/F /Fl", "/F /AHx"] {
+        let d = open_pdf(report_bytes())?
+        let p = d.pages[0]
+        let code = std.bytes.Bytes.new()
+        code.push_str("q 20 0 0 5 3 4 cm BI /W 4 /H 1 /CS /G /BPC 8 $filter ID\n")
+        if filter.is_empty() { code.push_str(" EI ") }
+        else if filter == "/F /Fl" { code.push_bytes(std.compress.deflate.deflate_zlib(b" EI ")) }
+        else { code.push_str("20454920>") }
+        code.push_str("\nEI Q BT /F1 12 Tf (After the pixels) Tj ET\n")
+        d.set_contents(p, code.into_vec())
+        let back = open_pdf(d.write()?)?
+        let scene = back.scene(back.pages[0])?
+        assert scene.text == "After the pixels" && scene.images.len() == 1
+        let image = back.picture(scene.images[0].slot)?
+        assert image.width == 4 && image.height == 1 && image.rgba[4] == 'E'
+    }
+    for data in ["ID", "ID 123", "ID 1234 whatever", "/F /Fl ID some junk EI"] {
+        let d = open_pdf(rust_report("BI /W 4 /H 1 /CS /G /BPC 8 $data\n", "", "0 0 200 100"))?
+        assert (try d.scene(d.pages[0])).is_err()
+    }
+}
+
+test "area redaction rewrites decoded picture pixels and proves the saved mask" {
+    provide { tool_core.NoHost } {
+        let program = "q 200 0 0 100 0 0 cm BI /W 2 /H 1 /CS /G /BPC 8 ID\n~~\nEI Q\n"
+        let d = open_pdf(rust_report(program,"","0 0 200 100"))?
+        let args = example_args(r#"{"areas":[{"page":1,"rect":[25,20,90,60]}]}"#)
+        let result = d.redact("apply",args)?
+        assert flag(field(result,"report"),"verified",false)
+        let proof = open_pdf(d.write()?)?
+        assert proof.get(proof.root, "Names") == 0
+        let s = proof.scene(proof.pages[0])?
+        assert s.images.len() == 1 && s.runs.is_empty()
+        let image = proof.picture(s.images[0].slot)?
+        let inside = 4 * (image.width * 70 + 100)
+        assert image.rgba[inside] == 0 && image.rgba[inside+1] == 0 && image.rgba[inside+2] == 0
+        assert image.rgba[4*(image.width * 70 + 240)] > 70
+        let mixed = open_pdf(rust_report("$program BT /F1 12 Tf (private) Tj ET\n", "", "0 0 200 100"))?
+        assert (try mixed.redact("apply",args)).is_err()
+    }
+}

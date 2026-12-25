@@ -1,0 +1,85 @@
+/// Paths come from trusted catalog roots and directory entries. The only paths a model can
+/// supply are *names* to look up in a filtered catalog.
+namespace interactive_tools
+
+pub fn skill_dir_must_stay_in_root(scope: protocol.SkillScope) -> bool { scope is .Project }
+
+/// A comparison only. Both paths are already canonical. Resolving either of them again
+/// would let an intervening change to the directory tree move the boundary.
+fn strictly_within(root: str, child: str) -> bool {
+    if root == "" || child == "" { return false }
+    let flavor = std.path.host_flavor()
+    let a = config.LexicalPath.parse(root, flavor)
+    let b = config.LexicalPath.parse(child, flavor)
+    !a.root.is_empty() && b.names.len() > a.names.len() && b.is_inside(a)
+}
+
+fn real_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return .None }
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .None }
+    let info = try { std.sys.Fs.lstat(real)? } catch { std.sys.IoError { .. } => return .None }
+    if info.kind is .Dir { .Some(real) } else { .None }
+}
+
+pub fn confine_skill_dir(root_canon: str, skill_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(real) = real_dir(skill_dir) else { return .None }
+    if strictly_within(root_canon, real) { .Some(real) } else { .None }
+}
+
+pub fn resolve_scoped_skill_dir(dir: str, scope: protocol.SkillScope) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    if !skill_dir_must_stay_in_root(scope) { return real_dir(dir) ?? fail tool_core.error("'${dir}' is not a directory.") }
+    let root = std.path.parent_in(std.path.host_flavor(), dir) ?? fail tool_core.error("Skill directory has no parent.")
+    let canon = real_dir(root) ?? fail tool_core.error("Skill directory has no root.")
+    // A caller validating a detached project entry has no trusted workspace anchor.
+    // Refuse a symlink as the skills root itself, before trusting its descendants.
+    let st = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => fail tool_core.error("Skill directory has no root.") }
+    if !(st.kind is .Dir) { fail tool_core.error("The project's skills root cannot be a link.") }
+    confine_skill_dir(canon, dir) ?? fail tool_core.error("Skill directory '${dir}' resolves outside '${canon}'.")
+}
+
+/// A canonical root, an existing absolute path below it and a byte bound. First reject paths
+/// which should never reach the filesystem. Check the *open descriptor*, then read from that
+/// descriptor only. In particular a FIFO can't hold this open while waiting for a writer.
+pub fn read_confined_file_bytes(root_canon: str, path: str, max_bytes: Option<u64>) -> Vec<u8>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let limit = std.num.min(max_bytes ?? MAX_SKILL_TEXT, MAX_SKILL_TEXT)
+    let outside = tool_core.error("'${path}' must be a regular file inside its skill directory.")
+    if path.contains("\0") || path.len() > 4096 || !strictly_within(root_canon, path) || !(config.lexical_verdict(path, [root_canon.clone()], std.path.host_flavor()) is .Inside) {
+        fail outside
+    }
+    let before = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail outside }
+    if !(before.kind is .File) || before.nlink != 1 { fail outside }
+    if before.len > limit { fail tool_core.error("'${path}' exceeds ${limit} bytes.") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => fail outside }
+    defer std.sys.Fs.close_quiet(move fd)
+    let actual = tool_files.opened_file_real_path(fd, path)?
+    if !strictly_within(root_canon, actual) { fail outside }
+    let opened = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail outside }
+    if before != opened { fail outside }
+    tool_files.from_fd(fd, limit)?
+}
+
+pub fn read_confined_text_file(root_canon: str, path: str) -> str
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let bytes = read_confined_file_bytes(root_canon, path, .Some(MAX_SKILL_TEXT))?
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail tool_core.error("Skill files must contain UTF-8.") }
+}
+
+pub fn read_skill_md_confined(dir: str, scope: protocol.SkillScope) -> str
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let root = resolve_scoped_skill_dir(dir, scope)?
+    read_confined_text_file(root, config.join(root, "SKILL.md"))?
+}
+
+pub fn parse_and_validate_skill_md(dir: str, path: str, raw: str, scope: protocol.SkillScope, strict: bool) -> DiscoveredSkill
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let skill = parse_document(dir, path, raw, scope, strict)?
+    // The manager validates a candidate even before making its folder on disk.
+    if (try resolve_scoped_skill_dir(dir, scope)) is .Ok(root) {
+        skill.canonical_dir = .Some(root.clone())
+        skill.interface = interface_inside(root)
+    }
+    tool_core.check_cancelled()?
+    skill
+}

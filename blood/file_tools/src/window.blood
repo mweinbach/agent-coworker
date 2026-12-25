@@ -1,0 +1,82 @@
+/// The line window is bounded even when a source line is gigabytes long. Both offsets count
+/// from one. The column applies to the first requested line only and counts Unicode scalars.
+namespace file_tools
+
+priv const COLUMNS: u64 = 2000
+
+struct Window {
+    first: u64,
+    column: u64,
+    last: u64,
+    number: u64 = 1,
+    length: u64 = 0,
+    text: str = "",
+    out: str = "",
+    after_cr: bool = false,
+    more: bool = false,
+    done: bool = false,
+}
+
+fn Window.new(first: u64, column: u64, limit: u64) -> Window {
+    let offset = std.num.max(first, 1)
+    let count = std.num.clamp(limit, 1, 20_000)
+    Window { first: offset, column: std.num.max(column, 1), last: offset.saturating_add(count - 1) }
+}
+
+fn Window.of(args: std.json.Value) -> Window {
+    Window.new(loose.count_at(args, "offset") ?? 1, loose.count_at(args, "columnOffset") ?? 1, loose.count_at(args, "limit") ?? 2000)
+}
+
+priv fn Window.emit(mut w: Window) {
+    if w.number < w.first { return }
+    if !w.out.is_empty() { w.out.push("\n") }
+    w.out.push("${w.number}\t")
+    w.out.push(w.text)
+    let start = if w.number == w.first { w.column - 1 } else { 0u64 }
+    if w.length > start.saturating_add(COLUMNS) {
+        w.out.push("... [line ${w.number} continues; read offset=${w.number} columnOffset=${start + COLUMNS + 1} limit=1]")
+    }
+}
+
+/// Return true as soon as the answer is decided, including the continuation hint. A CR and an
+/// LF may be split across calls, and a final terminator alone doesn't mean there's another line.
+fn Window.consume(mut w: Window, chunk: str) -> bool {
+    if w.done { return true }
+    for c in chunk.chars() {
+        if w.after_cr {
+            w.after_cr = false
+            if c == '\n' { continue }
+        }
+        if w.number > w.last {
+            w.more = true
+            w.done = true
+            return true
+        }
+        if c == '\r' || c == '\n' {
+            w.emit()
+            w.after_cr = c == '\r'
+            w.number += 1
+            w.length = 0
+            w.text.clear()
+            continue
+        }
+        if w.number >= w.first {
+            let start = if w.number == w.first { w.column - 1 } else { 0u64 }
+            if w.length >= start && w.length - start < COLUMNS { w.text.push_char(c) }
+            if w.number == w.last && w.length == start.saturating_add(COLUMNS) {
+                w.length += 1
+                w.emit()
+                w.done = true
+                return true
+            }
+        }
+        w.length += 1
+    }
+    false
+}
+
+fn Window.finish(move w: Window) -> str {
+    if !w.done && (w.length > 0 || w.number == 1) { w.emit() }
+    if w.more { w.out.push("\n\n[Showing lines ${w.first}-${w.last}; pass offset=${w.number} to continue]") }
+    w.out
+}

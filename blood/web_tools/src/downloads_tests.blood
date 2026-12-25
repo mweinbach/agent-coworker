@@ -1,0 +1,16 @@
+namespace web_tools
+
+test "binary classification, disposition, extensions and safe leaf names" {
+    let url = check_url("https://docs.example.test/pub/Quarter%201.pdf?query=1")?
+    assert classify("application/pdf", url, "")? is .Download { kind: "document", name: "Quarter 1.pdf", .. }
+    assert classify("application/octet-stream", url, "attachment; filename=photo.gif; filename*=UTF-8''..%2Fchart.PNG")? is .Download { kind: "image", name: "chart.PNG", .. }
+    assert classify("text/html", url, "attachment; filename=photo.png")? is .Text { html: true }
+    assert classify("application/json", url, "")? is .Text { html: false }
+    assert classify("application/octet-stream", url, "")? is .Download { kind: "document", name: "Quarter 1.pdf", .. }
+    assert classify("Image/JPEG; charset=binary", url, "attachment; filename=\"..\\a:b.txt\"")? is .Download { kind: "image", name: "a-b.jpg", .. }
+    assert safe_name("../..") == "download"
+    assert safe_name("abc/..\\fine\t?.pdf") == "fine--.pdf"
+    assert candidate("Report.PDF", 2) == "Report-2.pdf"
+    assert candidate("Report.PDF", 1) == "Report.PDF"
+    assert (try classify("application/zip", check_url("https://allowed.example.test/a.zip")?, "")).is_err()
+}

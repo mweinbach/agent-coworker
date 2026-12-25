@@ -1,0 +1,34 @@
+/// The spreadsheet and macro tools use the same answer for one transaction.
+namespace office_tools
+
+pub fn report_text(report: sheet_edit.EditReport, notes: [str]) -> str {
+    let out = ""
+    for i in 0..std.num.min(report.steps.len(), 60) { out.push("\n- ${report.steps[i]}") }
+    if report.steps.len() > 60 { out.push("\n- and ${report.steps.len() - 60} more steps") }
+    if report.recalculated_total > 0 {
+        out.push("\nFormulas with a new value: ${report.recalculated_total}")
+        for i in 0..std.num.min(report.recalculated.len(), 40) {
+            let changed = report.recalculated[i]
+            let before = if changed.before.is_empty() { "empty" } else { changed.before.clone() }
+            out.push("\n  ${changed.cell}: $before -> ${changed.after}")
+        }
+        if report.recalculated_total > 40 { out.push("\n  The others can be read with sheet_read.") }
+    }
+    if !report.new_errors.is_empty() {
+        out.push("\nCells that now show an error and should be fixed:")
+        for i in 0..std.num.min(report.new_errors.len(), 40) {
+            let cell = report.new_errors[i]
+            out.push("\n  ${cell.cell}: ${cell.text}")
+        }
+    }
+    if report.kept_total > 0 {
+        out.push("\n${report.kept_total} formulas were not calculated here and keep their last value until Excel opens the file:")
+        for i in 0..std.num.min(report.kept.len(), 20) {
+            let cell = report.kept[i]
+            out.push("\n  ${cell.cell}: ${cell.text}")
+        }
+    }
+    for note in report.notes { out.push("\nNote: $note") }
+    for note in notes { out.push("\nNote: $note") }
+    out
+}

@@ -1,0 +1,73 @@
+namespace memory_tools
+
+test "legacy Markdown migrates once to SQLite and keeps the workspace and global scopes distinct" {
+    provide { std.sys.Host, tool_core.NoHost, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-legacy-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let project = config.project_memory_dir(ctx.cwd, ctx.home)
+        std.sys.Fs.make_dir_all(ctx.cowork_home)?
+        std.sys.Fs.make_dir_all(config.join(project, "memory/topics"))?
+        std.sys.write_text(config.join(project, "AGENT.md"), " This project. ")?
+        std.sys.write_text(config.join(project, "memory/topics/Learn.md"), "Examples 🧪")?
+        std.sys.write_text(config.join(ctx.cowork_home, "AGENT.md"), "Global rules.")?
+        let read = parsed(r#"{"action":"read"}"#)
+        let second = parsed(r#"{"action":"read","scope":"global"}"#)
+        assert run(ctx, "memory", read)?.text() == .Some("This project.")
+        assert run(ctx, "memory", second)?.text() == .Some("Global rules.")
+        let search = parsed(r#"{"action":"search","query":"EXAMPLE","scope":"both"}"#)
+        assert run(ctx, "memory", search)?.text() == .Some("[workspace] cold: topics/learn — Examples 🧪")
+        let keep = parsed(r#"{"action":"write","key":"  Topics\\Learn.md  ","content":"   changed   "}"#)
+        assert field(run(ctx, "memory", keep)?.value(), "key") == "topics/learn"
+        std.sys.write_text(config.join(project, "memory/topics/Learn.md"), "stale")?
+        let reread = parsed(r#"{"action":"read","key":"topics/LEARN"}"#)
+        assert run(ctx, "memory", reread)?.text() == .Some("changed")
+        let clear = parsed(r#"{"action":"delete","key":"topics/learn.md"}"#)
+        assert run(ctx, "memory", clear)?.value().get("deleted")? == loose.flag(true)
+        assert run(ctx, "memory", clear)?.value().get("deleted")? == loose.flag(false)
+        for name in ["まど口.md", "архив.md", "API_version.v2.md"] {
+            let args = loose.object([
+                ("action", loose.text("write")), ("key", loose.text(name)), ("content", loose.text(name)),
+            ])
+            let saved = run(ctx, "memory", args)?.value()
+            let key = field(saved, "key")
+            assert key == storage.memory_id(name)
+            let lookup = loose.object([("action", loose.text("read")), ("key", loose.text(key))])
+            assert run(ctx, "memory", lookup)?.text() == .Some(name.clone())
+        }
+        for bad in [
+            r#"{"action":"write","key":"   ","content":"x"}"#,
+            r#"{"action":"write","key":"k"}"#,
+            r#"{"action":"delete","key":"  "}"#,
+        ] { assert (try run(ctx, "memory", parsed(bad))).is_err() }
+        let new_ctx = fixture_context(tmp.path())?
+        assert run(new_ctx, "memory", read)?.text() == .Some("This project.")
+        assert run(new_ctx, "memory", second)?.text() == .Some("Global rules.")
+    }
+}
+
+test "global SQLite keys and individual chat SQLite keys are not mixed with another project" {
+    provide { std.sys.Host, tool_core.NoHost, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first = fixture_context(tmp.path())?
+        let user = parsed(r#"{"action":"write","scope":"global","key":"AGENT.md","content":"Public preference"}"#)
+        let own = parsed(r#"{"action":"write","key":"AGENT.md","content":"Project preference"}"#)
+        let read = parsed(r#"{"action":"read"}"#)
+        let _ = run(first, "memory", user)?
+        let _ = run(first, "memory", own)?
+        let other = first.clone()
+        other.cwd = config.join(tmp.path(), "different")
+        assert run(other, "memory", read)?.text() != .Some("Project preference")
+        let shared = run(other, "memory", parsed(r#"{"action":"read","scope":"global"}"#))?
+        assert shared.text() == .Some("Public preference")
+        let chats = config.CoworkPaths.of_home(first.home).chats
+        other.cwd = config.join(chats, "one")
+        std.sys.Fs.make_dir_all(other.cwd)?
+        let _ = run(other, "memory", own)?
+        other.cwd = config.join(chats, "two")
+        std.sys.Fs.make_dir_all(other.cwd)?
+        assert run(other, "memory", read)?.text() == .Some("Project preference")
+        assert !std.sys.Fs.exists(config.join(other.cwd, ".cowork/memory.sqlite"))?
+    }
+}

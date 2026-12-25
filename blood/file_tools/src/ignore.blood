@@ -1,0 +1,159 @@
+/// Ignore files are part of the input, not configuration grants. Do not follow links in them or
+/// ask git to run. Parent rules are visible only within the same read policy as the search.
+namespace file_tools
+
+priv const MAX_RULE_BYTES: u64 = 1024 * 1024
+priv const MAX_RULES: u64 = 16_384
+
+/// Later lines override earlier ones of the same kind. .rgignore beats .ignore which in turn
+/// beats .gitignore, even a nearer one. Git's personal and repository excludes come last.
+priv struct Rule {
+    rank: u8,
+    base: str,
+    by_name: bool,
+    only_folders: bool,
+    negative: bool,
+    pattern: Pattern,
+}
+
+priv fn rule(text: str, base: str, rank: u8) -> Option<Rule> fails { tool_core.Error } {
+    let line = text.trim_end()
+    if line.len() < text.len() && line.ends_with("\\") { line.push(" ") }
+    if line.is_empty() || (rank != 6 && line.starts_with("#")) { return .None }
+    let negative = line.starts_with("!")
+    let start: u64 = if negative { 1 } else { 0 }
+    let only_folders = line.ends_with("/")
+    let end = line.len() - if only_folders { 1u64 } else { 0 }
+    if end <= start { return .None }
+    let raw = line[start..end].clone()
+    let pattern = Pattern.compile(raw, if rank == 6 { .Override } else { .Ignore })?
+    if pattern.begin().is_empty() { return .None }
+    let by_name = !raw.contains("/")
+    .Some(Rule { rank, base: if by_name { "" } else { base.clone() }, by_name, only_folders, negative, pattern })
+}
+
+priv fn Rule.applies(r: Rule, path: str, name: str, dir: bool) -> bool {
+    if r.only_folders && !dir { return false }
+    if r.by_name { return r.pattern.matches_name(name) }
+    if !path.starts_with(r.base) { return false }
+    let at = r.base.len()
+    if at >= path.len() { return false }
+    let relative = path[at..].clone()
+    r.pattern.matches(relative)
+}
+
+struct Ignores {
+    rules: Vec<Rule> = [],
+    over: Option<Rule> = .None,
+    /// Account for all live ignore files on the chain to the current directory.
+    budget: u64 = 0,
+    compiled: u64 = 0,
+}
+
+fn Ignores.new(root: str, file_glob: str, windows: bool) -> Ignores fails { tool_core.Error } {
+    let filters = Ignores {}
+    if file_glob == "" { return filters }
+    let source = separators(file_glob, windows)
+    filters.over = rule(source, directory_prefix(root), 6) catch {
+        e => fail tool_core.error("Invalid fileGlob '$source': ${e.message}")
+    }
+    filters
+}
+
+priv fn directory_prefix(dir: str) -> str { if dir.ends_with("/") { dir.clone() } else { "$dir/" } }
+
+priv fn hidden_floor(name: str) -> bool {
+    match std.text.ascii_lower_str(name) { ".git" | ".ssh" | ".aws" | ".gnupg" | ".kube" | ".azure" => true, _ => false }
+}
+
+/// A fileGlob is an override. Naming a hidden file selects it but does not by itself make its
+/// hidden parents traversable. An explicit file is searched separately, without filters.
+fn Ignores.search(i: Ignores, path: str, name: str, dir: bool, git_at: u64) -> bool {
+    if dir && hidden_floor(name) { return false }
+    if i.over is .Some(o) {
+        if o.applies(path, name, dir) { return !o.negative }
+        if !o.negative && !dir { return false }
+    }
+    let keep = !name.starts_with(".")
+    let priority: u8 = 0
+    let index = i.rules.len()
+    while index > 0 {
+        index -= 1
+        let rank = i.rules[index].rank
+        if rank <= priority { continue }
+        if rank == 1 && git_at == std.u64.MAX || (rank == 2 || rank == 3) && index < git_at { continue }
+        if !i.rules[index].applies(path, name, dir) { continue }
+        priority = i.rules[index].rank
+        keep = i.rules[index].negative
+        if priority == 5 { break }
+    }
+    keep
+}
+
+fn Ignores.read(mut rules: Ignores, ctx: tool_core.Context, base: str, leaf: str, rank: u8, timer: Deadline)
+needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { tool_core.Error, Stop } {
+    timer.check()?
+    let path = if rank == 1 { leaf.clone() } else { std.path.join(base, leaf) }
+    let .Ok(real) = try tool_files.read_path(ctx, path) else { return }
+    if real != path { return }
+    let .Ok(meta) = try tool_files.info(ctx, real) else { return }
+    if meta.kind != .File { return }
+    let room = MAX_RULE_BYTES - rules.budget
+    if meta.len > room { fail tool_core.error("Ignore files exceed 1 MiB. Narrow the search path.") }
+    let .Ok(bytes) = try tool_files.read_bytes(ctx, real, room) else { return }
+    rules.budget += bytes.len()
+    let text = std.text.from_utf8_lossy(bytes)
+    let prefix = directory_prefix(base)
+    let at: u64 = 0
+    while at < text.len() {
+        timer.check()?
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end].clone()
+        at = end + 1
+        let .Ok(.Some(one)) = try rule(line, prefix, rank) else { continue }
+        if rules.rules.len() == MAX_RULES { fail tool_core.error("Too many ignore rules. Narrow the search path.") }
+        rules.compiled += one.pattern.rule_cost()
+        if rules.compiled > 32_768 { fail tool_core.error("Ignore files have too many wildcards. Narrow the search path.") }
+        rules.rules.push(move one)
+    }
+}
+
+fn Ignores.add(mut rules: Ignores, ctx: tool_core.Context, dir: str, parent_repo: u64, timer: Deadline) -> u64
+needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { tool_core.Error, Stop } {
+    let repo = parent_repo
+    let git = std.path.join(dir, ".git")
+    if (try tool_files.info(ctx, git)) is .Ok(stat) && (stat.kind is .Dir | .File) {
+        repo = rules.rules.len()
+        if stat.kind is .Dir { rules.read(ctx, dir, ".git/info/exclude", 2, timer)? }
+    }
+    if repo != std.u64.MAX { rules.read(ctx, dir, ".gitignore", 3, timer)? }
+    rules.read(ctx, dir, ".ignore", 4, timer)?
+    rules.read(ctx, dir, ".rgignore", 5, timer)?
+    repo
+}
+
+/// rg reads ignores in parents too. Stop at the first inaccessible ancestor. Never follow a
+/// worktree .git pointer into a second checkout or let an ignore file choose another path to read.
+fn Ignores.parents(mut rules: Ignores, ctx: tool_core.Context, root: str, timer: Deadline) -> u64
+needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { tool_core.Error, Stop } {
+    let ancestors: Vec<str> = []
+    let path = root.clone()
+    loop {
+        timer.check()?
+        let .Ok(base) = try std.path.parent(path) else { break }
+        if base == path || (try tool_files.read_path(ctx, base)) != .Ok(base.clone()) { break }
+        ancestors.push(base.clone())
+        path = base
+    }
+    // The XDG default may be in a read root, for example in a checkout with a disposable
+    // test home. It has lower priority than every in-tree source. No git config includes.
+    if !ctx.home.is_empty() {
+        rules.read(ctx, root, std.path.join(ctx.home, ".config/git/ignore"), 1, timer)?
+    }
+    let repo = std.u64.MAX
+    while !ancestors.is_empty() {
+        let dir = ancestors.pop() catch { NotFound { .. } => break }
+        repo = rules.add(ctx, dir, repo, timer)?
+    }
+    repo
+}

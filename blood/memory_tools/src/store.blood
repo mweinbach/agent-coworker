@@ -1,0 +1,179 @@
+namespace memory_tools
+
+@derive(Copy, Eq)
+enum WriteMode {
+    /// Create never replaces another writer's entry.
+    CreateNew,
+    /// Edit never resurrects a deleted note.
+    ExistingOnly,
+    /// Upsert by explicit slug.
+    Upsert,
+    /// The legacy update uses the name as a target. An existing title wins.
+    ByName,
+}
+
+struct EntryPatch {
+    name: Option<str>,
+    description: Option<str>,
+    memory_type: Option<str>,
+    body: Option<str>,
+}
+
+priv fn length(s: Option<str>) -> u64 { if s is .Some(v) { v.len() } else { 0 } }
+
+priv fn EntryPatch.check_size(p: EntryPatch) fails { tool_core.Error } {
+    if length(p.name) + length(p.description) + length(p.memory_type) + length(p.body) > MAX_MEMORY_FILE_BYTES {
+        fail tool_core.error("Memory file exceeds 2 MiB.")
+    }
+}
+
+priv fn EntryPatch.apply(
+    p: EntryPatch, how: WriteMode, target: str, slug: str, scope: str, previous: Option<AdvancedMemoryEntry>,
+) -> AdvancedMemoryEntry needs { std.sys.Clock } {
+    let name = p.name.clone() ?? target.clone()
+    let desc = p.description.clone() ?? name.clone()
+    let body = p.body.clone() ?? ""
+    let kind = not_blank(p.memory_type)
+    let origin: Option<str> = .None
+    if previous is .Some(old) {
+        if how == .ByName || p.name.is_none() { name = old.name.clone() }
+        desc = p.description.clone() ?? old.description.clone()
+        body = p.body.clone() ?? old.body.clone()
+        if kind.is_none() { kind = .Some(old.memory_type.clone()) }
+        origin = old.origin_session_id.clone()
+    }
+    AdvancedMemoryEntry {
+        slug: slug.clone(), scope: scope.clone(), name: name.trim(), description: desc.trim(), body: body.trim(),
+        memory_type: (kind ?? DEFAULT_MEMORY_TYPE).trim(), updated_at: config.now_iso(), origin_session_id: origin,
+    }
+}
+
+/// Required fields of an entry supplied by the harness. Unlike a partial edit, an
+/// assignment carries the whole body. An empty type asks the store to keep the old one.
+pub struct AdvancedMemoryInput {
+    pub name: str,
+    pub description: str,
+    pub memory_type: str,
+    pub body: str,
+}
+
+/// The harness may choose another user-owned folder, e.g. when generating entries for an explicit
+/// folder in the desktop. This method is for preauthorized callers, never raw model input.
+pub fn AdvancedMemoryStore.upsert_entry(
+    store: AdvancedMemoryStore, scope: str, folder: Option<str>, slug_or_name: str, input: AdvancedMemoryInput,
+) -> AdvancedMemoryEntry needs {
+    std.sys.Clock, std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let fields = EntryPatch {
+        name: .Some(input.name.clone()), description: .Some(input.description.clone()),
+        memory_type: .Some(input.memory_type.clone()), body: .Some(input.body.clone()),
+    }
+    let .Some(saved) = store.write_entry(.Upsert, scope, folder, slug_or_name, fields)? else {
+        fail tool_core.error("Memory upsert wrote no entry.")
+    }
+    saved
+}
+
+fn AdvancedMemoryStore.write_entry(
+    store: AdvancedMemoryStore, how: WriteMode, scope: str, folder: Option<str>, requested: str, patch: EntryPatch,
+) -> Option<AdvancedMemoryEntry> needs {
+    std.sys.Clock, std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    patch.check_size()?
+    let dir = store.resolve_scope_dir(scope, folder)?
+    // Reserve the index even before taking a lock. Resolve again while holding it to prevent
+    // a concurrent create or a sync of a legacy filename from changing the target.
+    let _ = resolve_target(dir, requested, membership(store, dir)?)?
+    let lock = store.lock(dir)?
+    defer config.FileLock.release(move lock)
+    let names = membership(store, dir)?
+    let (slug, path) = resolve_target(dir, requested, names)?
+    let version = regular_version(path)?
+    if how == .CreateNew && version.is_some() {
+        fail tool_core.error("Memory \"${slug}\" already exists in active folder \"${folder_name(dir)}\".")
+    }
+    if how == .ExistingOnly && version.is_none() { return .None }
+    let entries = read_folder(store.ctx, dir, scope, names)?
+    let previous: Option<AdvancedMemoryEntry> = .None
+    let files: Vec<AdvancedMemoryEntry> = []
+    let used: u64 = 0
+    for file in entries {
+        if file.path == path && version == .Some(file.stat) {
+            previous = .Some(file.entry.clone())
+        } else {
+            used += file.stat.len
+            files.push(file.entry.clone())
+        }
+    }
+    // An unreadable, invalid UTF-8 or oversized file is never an empty entry to patch.
+    if version.is_some() && previous.is_none() { fail tool_core.error("Cannot safely update this memory file.") }
+    if version.is_none() && files.len() >= MAX_MEMORY_ENTRIES_PER_DIR {
+        fail tool_core.error("Memory folder reached maximum of 200 entries; consolidate or delete stale memories first.")
+    }
+    let entry = patch.apply(how, requested, slug, scope, previous)
+    let markdown = entry_markdown(entry)
+    if markdown.len() > MAX_MEMORY_FILE_BYTES { fail tool_core.error("Memory file exceeds 2 MiB.") }
+    if markdown.len() + used > MAX_FOLDER_BYTES { fail too_much() }
+    files.push(entry.clone())
+    let index = config.join(dir, MEMORY_INDEX_FILE)
+    let saved = plan_index(index, files)?
+    tool_files.put_private(store.ctx, .Memories, path, version, std.bytes.of_str(markdown))?
+    saved.write(store.ctx)?
+    .Some(entry)
+}
+
+priv struct Index { path: str, version: Option<std.sys.Stat>, text: str }
+
+/// Check the index before changing an entry. A link that replaced MEMORY.md cannot cause a
+/// successful edit followed by an ordinary, predictable index failure.
+priv fn plan_index(path: str, entries: Vec<AdvancedMemoryEntry>) -> Index needs { std.sys.Fs } fails { tool_core.Error } {
+    let sorted = entries.clone()
+    sorted.sort_by { a, b => first_order(a, b) }
+    Index {
+        path: path.clone(), version: regular_version(path)?,
+        text: "${render_memory_index(sorted)}\n",
+    }
+}
+
+priv fn Index.write(index: Index, ctx: tool_core.Context) needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    tool_files.put_private(ctx, .Memories, index.path, index.version, std.bytes.of_str(index.text))?
+}
+
+pub fn AdvancedMemoryStore.refresh_index(store: AdvancedMemoryStore, scope: str, folder: Option<str>) -> str needs {
+    std.sys.Clock, std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let dir = store.resolve_scope_dir(scope, folder)?
+    let lock = store.lock(dir)?
+    defer config.FileLock.release(move lock)
+    let path = config.join(dir, MEMORY_INDEX_FILE)
+    plan_index(path, store.list_entries_in_dir(dir, scope)?)?.write(store.ctx)?
+    path
+}
+
+pub fn AdvancedMemoryStore.delete_entry(
+    store: AdvancedMemoryStore, scope: str, folder: Option<str>, slug_or_name: str,
+) -> bool needs { std.sys.Clock, std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let (_, deleted) = store.delete_resolved(scope, folder, slug_or_name)?
+    deleted
+}
+
+fn AdvancedMemoryStore.delete_resolved(
+    store: AdvancedMemoryStore, scope: str, folder: Option<str>, target: str,
+) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let dir = store.resolve_scope_dir(scope, folder)?
+    let _ = resolve_target(dir, target, membership(store, dir)?)?
+    let lock = store.lock(dir)?
+    defer config.FileLock.release(move lock)
+    let names = membership(store, dir)?
+    let (slug, path) = resolve_target(dir, target, names)?
+    let .Some(version) = metadata(path)? else { return (slug, false) }
+    if version.kind != .File || version.nlink != 1 { return (slug, false) }
+    let files = read_folder(store.ctx, dir, scope, names)?
+    let keep = [file.entry.clone() for file in files if file.path != path]
+    let index = plan_index(config.join(dir, MEMORY_INDEX_FILE), keep)?
+    tool_files.remove_private(store.ctx, .Memories, path, version)?
+    index.write(store.ctx)?
+    (slug, true)
+}

@@ -1,0 +1,179 @@
+namespace memory_tools
+
+/// The dispatcher chooses legacy or advanced tools for each session. Only recallMemory and
+/// readPastConversation may run in parallel with other reads.
+pub fn definitions() -> Vec<inference.ToolDefinition> {
+    [
+        tool_core.definition(
+            "memory",
+            "Read, write, search, or delete persistent SQLite memory entries across workspace and global scopes.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "read",
+                    "write",
+                    "search",
+                    "delete"
+                  ],
+                  "description": "Operation to perform."
+                },
+                "key": {
+                  "type": "string",
+                  "description": "Memory key (defaults to 'AGENT.md' for read; required for write/delete)."
+                },
+                "content": {
+                  "type": "string",
+                  "description": "Content to store when action is 'write'."
+                },
+                "query": {
+                  "type": "string",
+                  "description": "Search query when action is 'search'."
+                },
+                "scope": {
+                  "type": "string",
+                  "enum": [
+                    "workspace",
+                    "global",
+                    "both"
+                  ],
+                  "description": "Memory scope (default: workspace for write/delete, both for search)."
+                }
+              },
+              "required": [
+                "action"
+              ]
+            }
+            """,
+        ),
+        tool_core.definition(
+            "recallMemory",
+            "Read or search Markdown memories in the advanced memory store by name, slug, or keyword query.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "Exact memory name or slug to read."
+                },
+                "query": {
+                  "type": "string",
+                  "description": "Optional search keyword across workspace, shared (chats), and global memories."
+                },
+                "scope": {
+                  "type": "string",
+                  "enum": [
+                    "workspace",
+                    "global",
+                    "both"
+                  ],
+                  "description": "workspace = this workspace's memories; global = shared (chats) and global memories; both (default) = all."
+                }
+              }
+            }
+            """,
+        ),
+        tool_core.definition(
+            "manageMemory",
+            "List, read, create, edit, update, delete, or refresh structured Markdown memories. Writes target the workspace (default) or global scope. Use list/read before creating or editing.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "list",
+                    "read",
+                    "create",
+                    "edit",
+                    "refresh_index",
+                    "update",
+                    "delete"
+                  ],
+                  "description": "Memory management action to perform."
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Human-facing memory name. Required for create; usable as a read target. With edit it renames the memory. Without slug it is also the update/delete target, and an update keeps the existing name."
+                },
+                "slug": {
+                  "type": "string",
+                  "description": "Stable memory slug. Required for edit; targets read/update/delete; optional for create. With slug, an update's name renames the memory."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "Concise 1-line summary shown in MEMORY.md."
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "feedback",
+                    "project",
+                    "note"
+                  ],
+                  "description": "Memory type. Defaults to note when creating."
+                },
+                "body": {
+                  "type": "string",
+                  "description": "Markdown body for create, edit, or update."
+                },
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "active",
+                    "chats"
+                  ],
+                  "description": "Read source: auto (default) searches every readable folder, active only this session's folder, chats only the shared (chats) folder."
+                },
+                "scope": {
+                  "type": "string",
+                  "enum": [
+                    "workspace",
+                    "global"
+                  ],
+                  "description": "Folder that create/edit/update/delete/refresh_index write to. Defaults to workspace."
+                }
+              },
+              "required": [
+                "action"
+              ]
+            }
+            """,
+        ),
+        tool_core.definition(
+            "readPastConversation",
+            "List or inspect past conversation transcripts from the current workspace stored in SessionDb.",
+            """
+            {
+              "type": "object",
+              "properties": {
+                "list": {
+                  "type": "boolean",
+                  "description": "When true, list recent past conversations in this workspace."
+                },
+                "sessionId": {
+                  "type": "string",
+                  "description": "Specific past session ID to read."
+                },
+                "offset": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Index of the first message to read (default: 0). When a read stops early, its last line gives the offset to continue from."
+                },
+                "maxTurns": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Maximum messages to return when reading a session. By default a read returns as many messages as fit in the transcript size limit."
+                }
+              }
+            }
+            """,
+        ),
+    ]
+}

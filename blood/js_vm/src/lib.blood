@@ -7,6 +7,12 @@
 /// (isolated module evaluation, resource limits, determinism modes, intrinsic
 /// sealing, and bounded console capture), `code_mode.blood`, and
 /// `workflow_vm.blood` on top of `psychoscript`.
+///
+/// Code mode suspends on actual host calls. Its driver owns the VM, resumes promises on reply,
+/// and can schedule parallel reads without sharing the runtime. Program time excludes user prompts.
+/// [[execute_code_mode]] keeps a sequential adapter for existing inline catalogs. The resumable
+/// bridge uses the Blood namespace tag and suspension codes from the Psychoscript ABI. Its clock
+/// can interrupt bytecode, though a single native operation must finish on its own.
 namespace js_vm
 
 /// Default per-isolate heap ceiling in bytes (`64 MiB`).

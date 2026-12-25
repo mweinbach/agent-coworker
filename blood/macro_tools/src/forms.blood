@@ -1,0 +1,174 @@
+/// Translate the caller's steps to actions on the current screen. Each action can run code that
+/// changes the form. Always look the control up again on the next screen.
+namespace macro_tools
+
+const MAX_CONTROLS: u64 = 100
+const MAX_ROWS: u64 = 20
+/// The machine starts its own limits again on each action. Bound the whole conversation too.
+const MAX_ACTIONS: u64 = 1_000
+
+enum Deed { Set(str, std.json.Value), Click(str), Close }
+struct Step { form: str, deeds: Vec<Deed> = [] }
+
+struct Filler {
+    screen: macro_forms.Screen = macro_forms.Screen.new()
+    steps: Vec<Step> = []
+    step: u64 = 0
+    at: u64 = 0
+    clicks: u64 = 0
+    number: u64 = 0
+}
+
+fn filler(args: std.json.Value) -> Filler fails { tool_core.Error } {
+    let out = Filler {}
+    let .Some(entries) = args.get_view("forms") else { return out }
+    let .List { items } = entries else { fail error("'forms' is not right.") }
+    let actions = items.len()
+    if actions > MAX_ACTIONS { fail error("Pass at most $MAX_ACTIONS forms and controls together.") }
+    for i in 0..items.len() {
+        let entry = items[i]
+        let .Some(form) = loose.string_at(entry, "form") else { fail error("'forms' is not right.") }
+        let step = Step { form }
+        if entry.get_view("set") is .Some(list) {
+            let .List { items: controls } = list else { fail error("'set' is not right.") }
+            actions += controls.len()
+            if actions > MAX_ACTIONS { fail error("Pass at most $MAX_ACTIONS forms and controls together.") }
+            for j in 0..controls.len() {
+                let .Some(name) = loose.string_at(controls[j], "control") else { fail error("'control' is missing.") }
+                let .Some(value) = loose.member(controls[j], "value") else { fail error("'value' is missing.") }
+                step.deeds.push(.Set(name, value))
+            }
+        }
+        if loose.string_at(entry, "click") is .Some(name) { step.deeds.push(.Click(name)) }
+        if entry.get_view("close") is .Some(close) && close.as_bool() == .Some(true) { step.deeds.push(.Close) }
+        out.steps.push(step)
+    }
+    out
+}
+
+fn Filler.next(mut f: Filler, waits: bool) -> Option<str> fails { tool_core.Error } {
+    if f.screen.forms.is_empty() { return .None }
+    let form = f.screen.forms[f.screen.forms.len() - 1]
+    while f.step < f.steps.len() {
+        let step = f.steps[f.step]
+        // An event handler may have put a different form in front in the middle of this step.
+        if (f.at == 0 || f.at < step.deeds.len()) && !step.form.eq_ignore_ascii_case(form.form.name) { break }
+        if f.at >= step.deeds.len() {
+            f.step += 1
+            f.at = 0
+            continue
+        }
+        let own = action_for(form, step.deeds[f.at]) catch {
+            tool_core.Error { message } => fail error("$message. Now ${waiting(form)}")
+        }
+        // A three-state check box can need one more click. Check its new value before trying.
+        if own is .Some(action) && action.act is .Click && step.deeds[f.at] is .Set(_, _) && f.clicks < 2 {
+            f.clicks += 1
+        } else {
+            f.at += 1
+            f.clicks = 0
+        }
+        let .Some(action) = own else { continue }
+        f.number += 1
+        action.number = f.number
+        return .Some(action.encode())
+    }
+    if waits { fail error(waiting(form)) }
+    .None
+}
+
+fn action_for(form: macro_forms.FormView, deed: Deed) -> Option<macro_forms.Action> fails { tool_core.Error } {
+    let action = macro_forms.Action { number: 0, form: form.id, control: .None, act: .Close }
+    let name = match deed {
+        .Set(name, _) | .Click(name) => name.clone()
+        .Close => return .Some(action)
+    }
+    let .Some(part) = form.named(name) else { fail error("There is no control ${quoted(name)}") }
+    if !usable(form, part) { fail error("$name cannot be used") }
+    action.control = .Some(part.id)
+    if deed is .Set(_, value) {
+        let .Some(act) = act_for(form, part, value)? else { return .None }
+        action.act = act
+    } else {
+        action.act = .Click
+    }
+    .Some(action)
+}
+
+fn usable(form: macro_forms.FormView, part: macro_forms.PartView) -> bool {
+    if !form.form.is_enabled || !part.control.is_visible || !part.control.is_enabled { return false }
+    let next = part.parent
+    for _i in 0..form.parts.len() {
+        let .Some(id) = next else { return true }
+        let .Some(p) = form.part(id) else { return false }
+        if !p.control.is_visible || !p.control.is_enabled { return false }
+        next = p.parent
+    }
+    next.is_none()
+}
+
+/// The form in front, including the information needed to supply a missing answer.
+fn waiting(form: macro_forms.FormView) -> str {
+    let caption = quoted(short(form.form.caption))
+    let out = "it shows the form ${form.form.name} ($caption), which waits for a person. Its controls are:"
+    let count: u64 = 0
+    for part in form.parts {
+        if part.control.kind is .Page(_) { continue }
+        if count == MAX_CONTROLS || out.len() >= MAX_CODE { out.push("\n- and more"); break }
+        out.push("\n${describe(form, part)}")
+        count += 1
+    }
+    out.push("\nPass what to do in it with 'forms'. Ask the user when you do not know that, or tell them to run this macro in the app and fill in the form there")
+    out
+}
+
+fn describe(form: macro_forms.FormView, part: macro_forms.PartView) -> str {
+    let c = part.control
+    let out = "- ${c.name} (${c.kind.type_name()})"
+    if !c.caption.is_empty() { out.push(" ${quoted(short(c.caption))}") }
+    match c.kind {
+        .TextBox(_) | .ComboBox(_) => out.push(" = ${quoted(short(c.value))}")
+        .CheckBox(_) | .OptionButton(_) | .ToggleButton(_) => out.push(match c.value {
+            "1" => " = true"
+            "0" => " = false"
+            _ => " = neither"
+        })
+        .ScrollBar(range) | .SpinButton(range) => out.push(" = ${range.value}, from ${range.min} to ${range.max}")
+        .MultiPage(_) | .TabStrip(_) => out.push(" with the tabs ${std.text.join(captions(form, part), ", ")}")
+        _ => {}
+    }
+    if c.kind is .ListBox(_) || c.kind is .ComboBox(_) {
+        let rows: Vec<str> = []
+        for i in 0..std.num.min(MAX_ROWS, part.rows.len()) {
+            rows.push(quoted(short(std.text.join(part.rows[i], " | "))))
+        }
+        out.push(" with the rows ${std.text.join(rows, ", ")}")
+        if part.rows.len() > MAX_ROWS { out.push(", and ${part.rows.len() - MAX_ROWS} more") }
+        if part.row is .Some(row) && row < part.rows.len() { out.push("; row ${row + 1} is chosen") }
+    }
+    if !usable(form, part) { out.push(", cannot be used now") }
+    out
+}
+
+fn listing(forms: Vec<vba_projects.Form>) -> str {
+    let out = ""
+    for form in forms {
+        if out.len() >= MAX_CODE { out.push("And more forms.\n"); break }
+        let names: Vec<str> = []
+        control_names(form.controls, mut names)
+        out.push("Form ${form.name} ${quoted(short(form.caption))} has ${std.text.join(names, ", ")}.\n")
+    }
+    out
+}
+
+/// Go down one child at a time, with no copies of the children. Forms can have frames inside frames.
+fn control_names(controls: Vec<vba_projects.Control>, mut names: Vec<str>) {
+    for c in controls {
+        if names.len() >= MAX_CONTROLS {
+            if names.len() == MAX_CONTROLS { names.push("and more") }
+            return
+        }
+        names.push("${c.name} (${c.kind.type_name()})")
+        control_names(c.children, mut names)
+    }
+}

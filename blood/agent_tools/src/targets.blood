@@ -1,0 +1,51 @@
+/// A target is a path where a child may work, including a path that doesn't exist yet.
+namespace agent_tools
+
+/// Each path takes file-system checks, and every later tool call by this child has to check the
+/// resulting scope. Bound their number independently of the common JSON budget.
+priv const MOST_TARGETS: u64 = 256
+
+/// Require positive containment, even on Windows where ordinary file lookup may try same-drive
+/// paths outside a root to handle short names. Check protected names below the root only.
+fn inside_workspace(path: str, roots: [str], flavor: std.path.PathFlavor) -> bool {
+    if !(config.lexical_verdict(path, roots, flavor) is .Inside) { return false }
+    let target = config.LexicalPath.parse(path, flavor)
+    for ws in roots {
+        let .Some(rest) = target.names_below(config.LexicalPath.parse(ws, flavor)) else { continue }
+        for component in rest {
+            let name = std.text.ascii_lower_str(component)
+            if name == ".git" || name == ".cowork" { return false }
+            if flavor == .Windows && (name.ends_with(".") || name.ends_with(" ") || name.contains(":")) { return false }
+        }
+    }
+    true
+}
+
+/// Only consider the model's spellings once they pass the lexical gate. The physical result must
+/// still be under the real workspace, even when another read root includes it.
+pub fn resolve_targets(ctx: tool_core.Context, paths: std.json.Value) -> Vec<str> needs { std.sys.Fs } fails { tool_core.Error } {
+    let std.json.Value.List { items } = paths else { fail tool_core.error("targetPaths must be an array") }
+    if items.len() == 0 { fail tool_core.error("spawnAgent targetPaths must not be empty; omit it for whole-workspace scope.") }
+    if items.len() > MOST_TARGETS { fail tool_core.error("spawnAgent supports up to $MOST_TARGETS target paths.") }
+
+    let flavor = std.path.host_flavor()
+    let real = config.canonicalize(ctx.cwd)
+    let roots = [ctx.cwd.clone(), real.clone()]
+    let out: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..items.len() {
+        let raw = items[i].as_str() ?? ""
+        if raw.len() > 4096 { fail tool_core.error("A spawnAgent target path is too long.") }
+        let path = tool_files.lexical_path(ctx, raw)?
+        if !inside_workspace(path, roots, flavor) { fail bad_target(raw) }
+        let actual = tool_files.read_path(ctx, path) catch { tool_core.Error { .. } => fail bad_target(raw) }
+        if !inside_workspace(actual, [real.clone()], flavor) { fail bad_target(raw) }
+        let key = if flavor == .Windows { config.windows_compare_key(actual) } else { actual.clone() }
+        if seen.insert(key) { out.push(actual) }
+    }
+    out
+}
+
+priv fn bad_target(raw: str) -> tool_core.Error {
+    tool_core.error("spawnAgent targetPaths must be inside the workspace and outside .git/.cowork; invalid: $raw")
+}

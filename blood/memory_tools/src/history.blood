@@ -1,0 +1,62 @@
+namespace memory_tools
+
+priv fn history(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { tool_core.Error } {
+    let .Some(root) = ctx.sessions_root else {
+        fail tool_core.error("SessionDb is not attached to this tool context.")
+    }
+    // Only the harness may attach a database. A model cannot create one by guessing a path.
+    if root.trim().is_empty() || !std.path.is_abs_in(std.path.host_flavor(), root) || !config.is_confined_below(root, config.join(root, "sessions.db")) {
+        fail tool_core.error("Invalid session database root.")
+    }
+    check_home(root)?
+    if !(std.sys.Fs.exists(config.join(root, "sessions.db")) ?? false) {
+        fail tool_core.error("No session database is attached at this root.")
+    }
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: root.clone() }) catch {
+        _ => fail tool_core.error("Could not open the session database.")
+    }
+    defer storage.SessionDb.close(move db)
+    past_conversation(mut db, ctx.cwd, ctx.session_id, args)?
+}
+
+/// Harness entry point when the database is already open. Check the workspace before loading any
+/// messages, then again on the returned record in case a session moved during the read.
+pub fn past_conversation(mut db: storage.SessionDb, cwd: str, active: str, args: std.json.Value) -> tool_core.Output needs {
+    std.sys.Fs
+} fails { tool_core.Error } {
+    if loose.string_at(args, "sessionId") is .Some(id) {
+        if id == active { fail tool_core.error("Cannot read the current active session as a past conversation.") }
+        let not_found = tool_core.error("Past session '${id}' not found.")
+        let denied = tool_core.error("Access denied: requested session belongs to a different workspace.")
+        let .Some(workspace) = db.working_directory(id) catch {
+            bsqlite.Error.Busy => fail tool_core.error("The session database is busy.")
+            _ => fail tool_core.error("Could not look up this conversation.")
+        } else { fail not_found }
+        if !config.same_workspace(cwd, workspace) { fail denied }
+        let .Some(past) = db.session(id) catch {
+            storage.Error.Validation { message, .. } => fail tool_core.error(message)
+            _ => fail tool_core.error("Could not load this conversation.")
+        } else { fail not_found }
+        if !config.same_workspace(cwd, past.data.working_directory) { fail denied }
+        let offset = loose.count_at(args, "offset") ?? 0
+        let count = loose.count_at(args, "maxTurns") ?? std.u64.MAX
+        let page = read_transcript_page(past.data.messages, offset, count)
+        let title = "# ${past.data.title} (${past.session_id})\nUpdated: ${past.data.updated_at}"
+        let lines: Vec<str> = [title]
+        if !page.transcript.is_empty() { lines.push(page.transcript.clone()) }
+        lines.push(page.footer.clone())
+        return .Text(std.text.join(lines, "\n\n"))
+    }
+    let sessions = db.summaries(.Some(cwd.clone())) catch {
+        _ => fail tool_core.error("Could not list past conversations.")
+    }
+    let listed: Vec<str> = []
+    for s in sessions {
+        if s.session_id == active { continue }
+        listed.push("- `${s.session_id}` — **${s.title}** (updated ${s.updated_at}, ${s.message_count} messages)")
+        if listed.len() == 25 { break }
+    }
+    .Text(if listed.is_empty() { "No past conversations found in this workspace." } else { std.text.join(listed, "\n") })
+}

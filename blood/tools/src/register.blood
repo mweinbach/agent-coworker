@@ -1,0 +1,49 @@
+/// Only definitions decide the route. Independent tables of names for registration and execution
+/// drift the first time a tool gets added, especially for agents and the two memory configurations.
+namespace tools
+
+@derive(Copy, Eq)
+priv enum Family { Files, Shell, Web, Pdf, Office, Macros, Interactive, Html, Agents, Workflow, Memory }
+
+priv struct Builtins {
+    defs: Vec<inference.ToolDefinition> = [],
+    groups: std.BTreeMap<str, Family> = std.BTreeMap.new(),
+}
+
+priv fn Builtins.add(mut b: Builtins, family: Family, definitions: [inference.ToolDefinition]) {
+    for d in definitions {
+        b.groups.insert(d.name.clone(), family)
+        b.defs.push(d.clone())
+    }
+}
+
+priv fn builtins(ctx: tool_core.Context, have: tool_catalog.Features) -> Builtins {
+    let out = Builtins {}
+    out.add(.Files, file_tools.definitions())
+    out.add(.Shell, shell_tools.definitions())
+    out.add(.Web, web_tools.definitions())
+    out.add(.Pdf, pdf_tools.definitions())
+    out.add(.Office, office_tools.definitions())
+    out.add(.Macros, macro_tools.definitions())
+    out.add(.Interactive, interactive_tools.definitions())
+    out.add(.Html, html_tools.definitions())
+    if have.agents { out.add(.Agents, agent_tools.agent_definitions(ctx)) }
+    if have.threads { out.add(.Agents, agent_tools.thread_definitions(ctx)) }
+    if have.agents && workflow_tools.enabled(ctx) { out.add(.Workflow, workflow_tools.definitions()) }
+    out.add(.Memory, memory_tools.definitions())
+    out
+}
+
+priv struct Registry {
+    ctx: tool_core.Context,
+    groups: std.BTreeMap<str, Family>,
+    catalog: tool_catalog.Catalog,
+    plan: inference.ToolPlan,
+    helpers: Vec<inference.ToolDefinition>,
+    threshold: Option<u64>,
+    runtime: Option<runtime_core.Runtime>,
+}
+
+priv fn release(move shared: std.sync.Shared<Registry>) {
+    std.sync.Shared.release_with(move shared) { move r => let _ = move r }
+}

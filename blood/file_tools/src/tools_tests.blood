@@ -1,0 +1,102 @@
+/// Local files and deterministic services only. The main tool catalog replays these same calls
+/// through all the hooks. Here fixtures exercise the package below the harness boundary.
+namespace file_tools
+
+layer FixturePdf: PdfText needs { tool_core.Host } {
+    fn extract(bytes: [u8]) -> Result<str, tool_core.Error> { try pdf_tools.text_from_bytes(bytes) }
+}
+
+fn workspace(dir: str) -> tool_core.Context needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = config.canonicalize(dir)
+    let context = tool_core.Context.local(config.join(base, "work"), config.join(base, "home"))
+    std.sys.Fs.make_dir_all(context.cwd)?
+    std.sys.Fs.make_dir_all(context.home)?
+    context.read_roots = [context.cwd.clone()]
+    context.strictness.yolo = true
+    context
+}
+
+fn invoke(ctx: tool_core.Context, tool: str, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_core.Host, tool_files.FileSys, PdfText } fails { tool_core.Error } {
+    for d in definitions() {
+        if d.name == tool { return run(ctx, tool, tool_core.validate(d.parameters, tool_core.aliases(tool, args))?)? }
+    }
+    fail tool_core.error("No definition for $tool")
+}
+
+fn output(ctx: tool_core.Context, name: str, json: str) -> str
+needs { std.sys.Fs, std.sys.Clock, tool_core.Host, tool_files.FileSys, PdfText } fails { tool_core.Error } {
+    let args = std.json.Value.parse(json) catch { std.json.Bad { .. } => fail tool_core.error("Invalid test input.") }
+    let result = invoke(ctx, name, args)?
+    result.text() ?? fail tool_core.error("Expected text.")
+}
+
+
+test "the Rust catalog and recorded tool calls, including the exact bytes left on disk" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-interop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let tools = definitions()
+        let n: u64 = 0
+        for item in interop.cases_of("cowork-tools", "tools", "catalog")? {
+            for actual in tools {
+                if interop.str_in(item, "name") != actual.name { continue }
+                std.test.assert_eq(actual.name, actual.description, interop.str_in(item, "description"))
+                if interop.difference(actual.name, actual.parameters, interop.get(item, "parameters")) is .Some(message) {
+                    std.test.fail_msg(message)
+                }
+                assert interop.get(item, "parallel").as_bool() == .Some(actual.name != "edit" && actual.name != "write")
+                n += 1
+            }
+        }
+        assert n == 5
+        let calls: u64 = 0
+        for test_case in interop.cases_of("cowork-tools", "tools", "calls")? {
+            let name = interop.str_in(test_case, "name")
+            if !(name is "read" | "write" | "edit") { continue }
+            let args = interop.get(test_case, "args")
+            let expected = interop.get(test_case, "answer")
+            let result = try invoke(ctx, name, args)
+            match result {
+                .Ok(answer) => std.test.assert_eq(args.encode(), answer.text() ?? "not text", interop.str_in(expected, "text").replace("WORKSPACE", ctx.cwd))
+                .Err(err) => std.test.assert_eq(args.encode(), err.message, interop.str_in(expected, "error"))
+            }
+            let saved = std.sys.Fs.read_text(config.join(ctx.cwd, "letters.txt"))?
+            std.test.assert_eq(name, saved, interop.str_in(test_case, "after"))
+            calls += 1
+        }
+        assert calls >= 9
+    }
+}
+
+test "read_directory_glob_hint is executable and the image guard depends on this turn's model" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-parts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let path = config.join(ctx.cwd, "src")
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text(config.join(path, "lib.rs"), "fn main() {}\n")?
+        let hint = output(ctx, "read", r#"{"filePath":"src"}"#)?
+        assert hint.starts_with("Cannot read src because it is a directory.")
+        let glob_args = hint.split("call glob with ")[1].split(";")[0]
+        assert output(ctx, "glob", glob_args)? == "lib.rs"
+        let file = config.join(ctx.cwd, "a.PNG")
+        std.sys.Fs.write(file, [0, 255, 1])?
+        let one = loose.object([("filePath", loose.text("a.PNG"))])
+        let hidden = invoke(ctx, "read", one)?
+        assert hidden is .Text(_)
+        assert (hidden.text() ?? "").starts_with("Cannot read a.PNG as text (image/png). This file is binary media")
+        ctx.supports_images = true
+        let shown = invoke(ctx, "read", one)?
+        let parts = shown.parts()
+        assert parts.len() == 2 && parts[0] == .Text { text: "Image file: a.PNG" }
+        assert parts[1] == tool_core.image("image/png", "AP8B")
+        for (name, mime) in [("clip.mp3", "audio/mpeg"), ("song.flac", "audio/flac"), ("movie.mkv", "video/x-matroska")] {
+            std.sys.write_text(config.join(ctx.cwd, name), "not really media")?
+            let ans = invoke(ctx, "read", loose.object([("filePath", loose.text(name))]))?
+            assert (ans.text() ?? "").starts_with("Cannot read $name as text ($mime). This file is binary media")
+        }
+    }
+}

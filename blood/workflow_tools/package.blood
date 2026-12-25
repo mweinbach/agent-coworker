@@ -1,0 +1,20 @@
+/// Workflow registry and concurrent, resumable agents.
+Package {
+    name: "workflow_tools"
+    src: "src"
+    caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler, .Process]
+    deps: [
+        Dep { name: "agent_tools", caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler, .Process], allow_ffi: true }
+        Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "js_compile" }
+        Dep { name: "js_vm", caps: [.Clock, .Fs] }
+        Dep { name: "loose" }
+        Dep { name: "protocol" }
+        Dep { name: "sandbox_core" }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Env]
+}

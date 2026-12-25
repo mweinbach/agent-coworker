@@ -1,0 +1,197 @@
+namespace shell_tools
+
+test "bash definition exactly matches Rust's catalog" {
+    provide { std.sys.Host } {
+        let tools = definitions()
+        assert tools.len() == 1 && tools[0].name == "bash"
+        let rust = interop.cases_of("cowork-tools", "tools", "catalog")?
+        for def in rust {
+            if interop.str_in(def, "name") == "bash" {
+                assert interop.str_in(def, "description") == tools[0].description
+                assert interop.difference("bash", tools[0].parameters, interop.get(def, "parameters")).is_none()
+                return
+            }
+        }
+        assert false
+    }
+}
+
+test "Rust approval and review patterns, including the normalized command" {
+    for cmd in [
+        "rm victim.txt", "cat ~/.ssh/id_rsa", "r''m -rf src/", "\\rm -rf src/", "/bin/rm -rf src/", "git -C . push --force",
+        "git -C . push origin main", "git -c foo=bar reset --hard", "git --git-dir=.git clean -fd", "truncate file", "npm publish",
+        "find . -delete", "chmod -R files", "printf x > /dev/disk1", "curl something | node",
+    ] { assert "${cmd}: ${review(cmd, .Linux).is_some()}" == "${cmd}: true" }
+    for cmd in ["", "echo hello", "ls", "cargo test", "git status", "true", "sleep 1"] { assert review(cmd, .MacOs).is_none() }
+    for cmd in ["Remove-Item x", "format-volume", "Get-Content C:\\User\\.ssh\\id", "set-executionpolicy"] { assert review(cmd, .Windows).is_some() }
+    assert review("git reset --hard", .Linux) is .Some(c) && c.pattern == .Some("git reset --hard")
+    assert review("rm a", .Linux) is .Some(c) && c.reason_code == "requires_manual_review"
+}
+
+test "legacy timeout in milliseconds, explicit timeout and overflow" {
+    assert seconds(std.json.Value.Null)? == 300
+    let cases: [(u64, u64); 8] = [(0, 1), (1, 1), (999, 1), (1000, 1), (1001, 2), (599999, 600), (600001, 600), (std.u64.MAX, 600)]
+    for (ms, expected) in cases {
+        assert seconds(loose.object([("timeout", std.json.Value.from_u64(ms))]))? == expected
+    }
+    assert seconds(std.json.Value.parse(r#"{"timeoutSeconds":2,"timeout":4}"#)?)? == 2
+    for bad in ["0", "601", "-1", "1.25", "true"] { assert (try seconds(std.json.Value.parse("{\"timeoutSeconds\":${bad}}")?)) is .Err(_) }
+}
+
+priv layer Missing: sandbox.SandboxState {
+    fn backend() -> sandbox_core.Backend { .Missing { warning: "no sandbox here" } }
+    fn protected_in(_root: str) -> Vec<str> { [] }
+    fn forget_protected() {}
+    fn temp_dir(_rights: str) -> Option<str> { .None }
+    fn end_marked(_mark: str) {}
+    fn hold(_path: str, _kind: sandbox_core.RootKind) -> bool { false }
+    fn let_go(_path: str) {}
+}
+
+/// The turn can become locked while a question is on the screen.
+priv layer Review(answer: bool, lock_on: str, stop: Option<str>): tool_core.Host needs { std.sys.Fs } {
+    let locked: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn before(_name: str) -> Result<(), str> {
+        if locked.with({ mut l => l }) { .Err("chat locked") } else { .Ok(()) }
+    }
+    fn cancelled() -> bool { if stop is .Some(path) { std.sys.Fs.exists(path) ?? false } else { false } }
+    fn approve(request: tool_core.Approval) -> bool {
+        if request.reason == lock_on { locked.with { mut l => l = true } }
+        answer
+    }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("no questions") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+priv fn args_for(command: str) -> std.json.Value { loose.object([("command", loose.text(command))]) }
+
+test "a scoped call, a locked chat or a refused approval never launch the shell" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Missing } {
+        let ctx = tool_core.Context.local("/nowhere", "/nonexistent")
+        provide { tool_core.NoHost } {
+            let scoped = ctx.clone()
+            scoped.targets = ["one.txt"]
+            assert (try run(scoped, "bash", args_for("echo x"))).is_err()
+            let stop = run(ctx, "bash", args_for("rm file.txt"))?
+            assert stop == answer("", "Command was not approved.", 1)
+            scope {
+                std.tasks.scope_token().cancel()
+                assert run(ctx, "bash", args_for("echo hi"))? == answer("", "Command aborted.", 130)
+            }
+        }
+        for (reason, command) in [("requires_manual_review", "rm file.txt"), ("matches_dangerous_pattern", "git reset --hard"), ("sandbox_denied", "echo hi")] {
+            provide { Review(true, reason, .None) } {
+                assert (try run(ctx, "bash", args_for(command))) == .Err(tool_core.error("chat locked"))
+            }
+        }
+    }
+}
+
+priv fn fixture(root: str) -> tool_core.Context needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let home = "${root}/home"
+    let ws = "${root}/ws"
+    std.sys.Fs.make_dir_all("${home}/.cowork")?
+    std.sys.Fs.make_dir_all(ws)?
+    let ctx = tool_core.Context.local(std.sys.Fs.resolve(ws)?, std.sys.Fs.resolve(home)?)
+    ctx.env = std.sys.EnvMap.from([("HOME", ctx.home.clone()), ("PATH", "/usr/bin:/bin"), ("MY_TOKEN", "fake"), ("COWORK_DESKTOP_PARENT_MANAGED", "1")])?
+    ctx
+}
+
+test "Rust-shaped bash result, cwd, shell environment, manual approval and unsandboxed warning" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, Missing, Review(true, "", .None) } {
+        let t = std.r#test.TempDir.with_prefix("cowork-bash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ctx = fixture(t.path())?
+        let out = run(ctx, "bash", args_for("pwd; echo \"$${MY_TOKEN-none} $${COWORK_DESKTOP_PARENT_MANAGED-none}\"; echo err >&2; exit 3"))?
+        assert out == answer("${ctx.cwd}\nnone none\n", "[sandbox] no sandbox here; command ran without an OS sandbox.\nerr\n", 3)
+        let limited = ctx.clone()
+        limited.strictness.require_backend = true
+        let .Json(v) = run(limited, "bash", args_for("echo no"))? else { assert false; return }
+        assert loose.count_at(v, "exitCode") == .Some(1) && loose.text_at(v, "stdout").is_none()
+        let .Some(msg) = loose.text_at(v, "stderr") else { assert false; return }
+        assert msg.contains("requireBackend") && !msg.contains("command ran")
+        ctx.policy = .ReadOnly { network: false }
+        let .Json(refused) = run(ctx, "bash", args_for("echo no"))? else { assert false; return }
+        assert loose.count_at(refused, "exitCode") == .Some(1) && loose.text_at(refused, "stdout").is_none()
+    }
+}
+
+test "an interrupted turn stops the active shell; output and exit codes survive" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, Missing } {
+        let t = std.r#test.TempDir.with_prefix("cowork-bash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ctx = fixture(t.path())?
+        ctx.policy = .FullAccess { network: true }
+        provide { Review(true, "", .Some("${ctx.cwd}/started")) } {
+            let call = "printf partial; : >started; sleep 4"
+            let .Json(result) = run(ctx, "bash", args_for(call))? else { assert false; return }
+            assert loose.count_at(result, "exitCode") == .Some(130)
+            assert loose.text_at(result, "stdout") == .Some("partial")
+            assert loose.text_at(result, "stderr") == .Some("Command aborted.")
+        }
+        provide { tool_core.NoHost } {
+            let capped = sandbox.Request {
+                command: sandbox_core.Command { file: "/bin/sh", args: ["-c", "printf 123456789"] },
+                cwd: ctx.cwd.clone(), policy: ctx.policy.clone(), env: ctx.env.clone(), most_output: 5, timeout_ns: 1_000_000_000,
+            }
+            let result = attempt(ctx, "printf 123456789", capped)?
+            assert result.trouble == .Some(.TooMuchOutput) && result.stdout == "12345"
+        }
+    }
+}
+
+test "only an approved sandbox retry may widen the policy and a new lock stops even that" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sandbox.SandboxSys } {
+        let t = std.r#test.TempDir.with_prefix("cowork-bash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ctx = fixture(t.path())?
+        provide { sandbox.KeptSandboxState(ctx.env) } {
+            if sandbox.SandboxState.backend() is .Missing { .. } { return }
+            // Ask for a write outside the project, still in this test's own directory.
+            let cmd = "printf written >../probe"
+            provide { Review(true, sandbox_core.SANDBOX_DENIED, .None) } {
+                assert (try run(ctx, "bash", args_for(cmd))) == .Err(tool_core.error("chat locked"))
+                assert !(std.sys.Fs.exists(t.join("probe"))?)
+            }
+            provide { Review(true, "", .None) } {
+                ctx.read_only = true
+                ctx.policy = .ReadOnly { network: false }
+                let .Json(no) = run(ctx, "bash", args_for("printf no >here"))? else { assert false; return }
+                assert loose.count_at(no, "exitCode") != .Some(0)
+                assert !(std.sys.Fs.exists("${ctx.cwd}/here")?)
+                ctx.read_only = false
+                ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: ctx.cwd.clone() }], network: false }
+                ctx.strictness.yolo = true
+                let .Json(also_no) = run(ctx, "bash", args_for(cmd))? else { assert false; return }
+                assert loose.count_at(also_no, "exitCode") != .Some(0)
+                assert !(std.sys.Fs.exists(t.join("probe"))?)
+                ctx.strictness.yolo = false
+                assert run(ctx, "bash", args_for(cmd))? == answer("", "", 0)
+                assert std.sys.Fs.read_text(t.join("probe"))? == "written"
+            }
+        }
+    }
+}
+
+test "sandbox.run executes with a fixed offline policy and timeout" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sandbox.SandboxSys, tool_core.NoHost } {
+        let t = std.r#test.TempDir.with_prefix("cowork-bash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ctx = fixture(t.path())?
+        provide { sandbox.KeptSandboxState(ctx.env) } {
+            if sandbox.SandboxState.backend() is .Missing { .. } { return }
+            ctx.strictness.require_backend = true
+            let cmd = "echo \"$$COWORK_SANDBOX_NETWORK_DISABLED:$${MY_TOKEN-none}\"; echo e >&2; exit 9"
+            assert run(ctx, "bash", args_for(cmd))? == answer("1:none\n", "e\n", 9)
+            let .Json(timeout) = run(ctx, "bash", std.json.Value.parse(r#"{"command":"sleep 8","timeoutSeconds":1}"#)?)? else { assert false; return }
+            assert loose.count_at(timeout, "exitCode") == .Some(124)
+            assert loose.text_at(timeout, "stderr") == .Some("Command timed out after 1s. The child process was terminated.")
+        }
+    }
+}

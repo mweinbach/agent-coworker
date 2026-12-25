@@ -13,6 +13,35 @@ priv fn call_listed(setup: Setup, l: Loaded, qualified: str) -> str needs { Host
     "not listed"
 }
 
+test "a profile skips an unlisted required server without taking another session's connection" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost, KeptServers } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        let hidden = script_server(base, "another", "modern")?
+        hidden.required = .Some(true)
+        add_server(setup, hidden)?
+        add_server(setup, script_server(base, "linear server", "modern")?)?
+        let none = load_selected(setup, "s1", .Some([]))?
+        assert none.servers.is_empty() && none.tools.is_empty() && none.errors.is_empty()
+        assert log_of(base, "another") == "" && log_of(base, "linear server") == ""
+        assert load_selected(setup, "s1", .Some(["linear_server"]))?.servers.is_empty()
+        let one = load_selected(setup, "s1", .Some(["linear server"]))?
+        assert one.servers.len() == 1 && one.errors.is_empty() && log_of(base, "another") == ""
+        assert one.servers[0].name == "linear server" && one.tools.len() == 3
+        let all = load_tools(setup, "s2")?
+        assert all.servers.len() == 2
+        let _ = load_selected(setup, "s1", .Some(["linear server"]))?
+        assert call_listed_as(setup, all, "s2") == "yes  mcp"
+        assert count_in(log_of(base, "another"), "start\n") == 1
+        assert count_in(log_of(base, "linear server"), "start\n") == 1
+        close_session("s1", setup.dirs.working)
+        close_session("s2", setup.dirs.working)
+    }
+}
+
 test "sessions share servers, and changes need no restart" {
     if std.os.target() is .Windows { return }
     provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost, KeptServers } {

@@ -1,0 +1,130 @@
+namespace interactive_tools
+
+priv fn install_office(plugin: str, name: str, repo: str, bootstrap: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    put(plugin, ".cowork-plugin/plugin.json", loose.object([("name", loose.text(name)), ("version", loose.text("1.0.0")), ("description", loose.text("Demo"))]).encode())?
+    let receipt = loose.object([
+        ("version",std.json.Value.from_u64(1)),
+        ("source",loose.object([("kind",loose.text("github")),("repo",loose.text(repo))])),
+        ("bootstrap",loose.object([("name",loose.text(bootstrap ?? ""))])),
+    ])
+    put(plugin, ".cowork-plugin/install.json", receipt.encode())?
+    for old in ["documents","pdf","presentations","spreadsheets","charts"] {
+        let _ = install(config.join(plugin,"skills"),old,"original ${old}")?
+    }
+}
+
+test "old names, marketplace provenance and an explicit override of a shipped plugin" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("office-skills")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let ctx = workspace(root)?
+        let dirs = ctx.dirs.clone() ?? fail tool_core.error("no dirs")
+        let built = config.join(dirs.built_in,"skills")
+        let plugin = config.join(dirs.user_plugins, "workspace-tools")
+        install_office(plugin, "workspace-tools", MARKETPLACE_REPO, .None)?
+        assert catalog_for(ctx)?.len() == 5
+        assert available(dirs, "pdf").is_none()
+        for name in ["documents","pdfs","presentations","spreadsheets"] { let _ = install(built, name, "built-in tools")? }
+        assert available(dirs, "pdf") == .Some("pdfs")
+        let expected: Vec<str> = ["documents","pdfs","presentations","spreadsheets","workspace-tools:charts"]
+        assert catalog_for(ctx)?.keys_cloned() == expected
+        assert (load_in(ctx,"workspace-tools:PDF")?.text() ?? "").contains("built-in tools")
+        assert std.sys.Fs.exists(config.join(plugin,"skills/pdf/SKILL.md"))?
+        put(dirs.user.config,"plugins.json", r#"{"version":2,"skills":{"workspace-tools:pdf":{"enabled":true}}}"#)?
+        let actual = catalog_for(ctx)?
+        assert actual.len() == 6 && actual.contains("workspace-tools:pdf")
+        assert (load_in(ctx,"workspace-tools:pdf")?.text() ?? "").contains("original pdf")
+        assert !actual.contains("workspace-tools:documents")
+        put(dirs.user.config,"plugins.json", r#"{"version":2,"skills":{"workspace-tools:pdf":{"enabled":false}}}"#)?
+        assert catalog_for(ctx)?.keys_cloned() == expected
+        // Disabling the plugin skill doesn't disable the replacement.
+        assert (load_in(ctx,"workspace-tools:pdf")?.text() ?? "").contains("built-in tools")
+        ctx.allowed_skills = .Some(["workspace-tools:pdf"])
+        assert (try load_in(ctx,"workspace-tools:pdf")) is .Err(_)
+        ctx.allowed_skills = .Some(["workspace-tools:pdf","pdfs"])
+        assert load_in(ctx,"workspace-tools:pdf")?.value().encode().contains("built-in tools")
+        let disabled = Discovery { dirs: dirs.clone() }
+        disabled.dirs.skills = []
+        assert disabled.discover()?.contains("workspace-tools:documents")
+    }
+}
+
+test "our global and plugin runtime installs yield only to a usable built-in" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("old-office")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(config.canonicalize(tmp.path()))?
+        let dirs = ctx.dirs.clone() ?? fail tool_core.error("no dirs")
+        let built = config.join(dirs.built_in,"skills")
+        let _ = install(built,"pdfs","new")?
+        let old = install(dirs.user.skills,"pdf","user-pdf")?
+        put(old, ".cowork-skill.json", r#"{"installationId":"bootstrap-pdf","origin":{"kind":"user"}}"#)?
+        assert catalog_for(ctx)?.contains("pdf")
+        for id in ["bootstrap-pdf", "bootstrap-${RUNTIME_BOOTSTRAP}-pdf"] {
+            put(old, ".cowork-skill.json", loose.object([
+                ("installationId",loose.text(id)), ("origin",loose.object([("kind",loose.text("bootstrap"))])),
+            ]).encode())?
+            assert !catalog_for(ctx)?.contains("pdf")
+        }
+        assert (load_in(ctx,"workspace-tools:pdf")?.text() ?? "").contains("new")
+        install_office(config.join(dirs.user_plugins,"runtime"), "runtime", "other/repo", .Some(RUNTIME_BOOTSTRAP))?
+        let catalog = catalog_for(ctx)?
+        assert !catalog.contains("runtime:pdf") && catalog.contains("runtime:presentations") && catalog.contains("runtime:charts")
+        put(built, "pdfs/SKILL.md", "---\nname: [\n---\n")?
+        assert available(dirs, "pdf").is_none()
+        let restored = catalog_for(ctx)?
+        assert restored.contains("pdf") && restored.contains("runtime:pdf") && !restored.contains("pdfs")
+    }
+}
+
+test "do not replace a user's skill, marketplace fork or workspace installation" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("other-office")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(config.canonicalize(tmp.path()))?
+        let dirs = ctx.dirs.clone() ?? fail tool_core.error("no dirs")
+        for name in ["documents","pdfs","presentations","spreadsheets"] {
+            let _ = install(config.join(dirs.built_in,"skills"),name,"built-in tools")?
+            let _ = install(dirs.user.skills,name,"my own rules")?
+        }
+        install_office(config.join(dirs.user_plugins,"workspace-tools"),"workspace-tools","someone/fork",.None)?
+        install_office(config.join(dirs.user_plugins,"office-kit"),"office-kit",MARKETPLACE_REPO,.None)?
+        install_office(config.join(dirs.workspace_plugins,"primary"),"primary",MARKETPLACE_REPO,.Some(RUNTIME_BOOTSTRAP))?
+        let catalog = catalog_for(ctx)?
+        for name in ["workspace-tools:documents","office-kit:documents","primary:documents"] { assert catalog.contains(name) }
+        assert (load_in(ctx,"documents")?.text() ?? "").contains("my own rules")
+        assert (load_in(ctx,"primary:pdf")?.text() ?? "").starts_with("[BEGIN UNTRUSTED PROJECT SKILL")
+    }
+}
+
+test "bundled workflow and memory depend on the turn, durable tasks stay out" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("builtin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let ctx = workspace(root)?
+        let dirs = ctx.dirs.clone() ?? fail tool_core.error("no dirs")
+        for name in ["workflow","memories","task","visible"] { put(dirs.built_in,"skills/${name}/SKILL.md","plain body")? }
+        let cases: Vec<(bool, bool, Vec<str>)> = [
+            (false,false,["visible"]), (true,false,["memories","visible"]),
+            (false,true,["visible","workflow"]), (true,true,["memories","visible","workflow"]),
+        ]
+        for (advanced,flows,expected) in cases {
+            ctx.advanced_memory = advanced
+            ctx.workflows_enabled = flows
+            assert catalog_for(ctx)?.keys_cloned() == expected
+        }
+        let builtin = ctx.dirs.clone() ?? fail tool_core.error("no dirs")
+        builtin.skills = []
+        ctx.dirs = .Some(builtin)
+        assert catalog_for(ctx)?.is_empty()
+        ctx.dirs = .None
+        ctx.bundled_skills_dir = .Some(config.join(dirs.built_in,"skills"))
+        assert catalog_for(ctx)?.keys_cloned() == ["memories","visible","workflow"]
+    }
+}

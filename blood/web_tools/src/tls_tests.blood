@@ -1,0 +1,73 @@
+/// Local TLS fixture from model_http's connection tests. The public test vectors are for
+/// example.test only. Both the socket and trust roots are isolated.
+namespace web_tools
+
+priv const LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const LEAF_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+priv const ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+
+priv layer FixtureRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource {
+        .Der { certs: [std.text.from_hex(ROOT) ?? []], ca_only: false, denied: [] }
+    }
+}
+
+priv fn fixture_tls(listener: std.os.Fd) -> str needs { std.sys.Net } fails { tls.ServerConfigError } {
+    let seed = std.text.from_hex(LEAF_KEY) ?? []
+    if seed.len() != 32 { return "" }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = seed[i] }
+    let server = tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [std.text.from_hex(LEAF) ?? []], key: tls.ServerKey.ed25519(key), names: ["example.test"] }],
+        fallback: .Some(0), alpn: ["http/1.1"],
+    })?
+    defer server.close()
+    let fd = std.sys.Net.accept(listener) ?? { return "" }
+    let hello = tls.io.Handshake.server_manual(server, move fd, [7; 32])
+    let stream = loop {
+        let step = hello.advance() ?? { return "" }
+        match move step {
+            .Open { stream } => break stream
+            .Waiting { hs } => hello = hs
+        }
+    }
+    let head = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(head.view_of()).contains("\r\n\r\n") {
+        let (next, flow) = stream.read(mut head)
+        stream = next
+        if flow is .Ended | .Failed { .. } || head.len() >= 65536 {
+            stream.close()
+            return ""
+        }
+    }
+    let (after, _) = stream.write(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecure")
+    let _ = after.shutdown_write().close()
+    std.text.from_utf8_lossy(head.view_of())
+}
+
+test "TLS over the pinned address verifies the original certificate name before sending any HTTP" {
+    provide { TestHost, Session(config.ToolApiKeys {}) } {
+        let ctx = online()
+        for name in ["example.test", "different.test"] {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move fd)
+            let port = std.sys.Net.local_port(fd)?
+            let url = "https://${name}:${port}/pinned"
+            let (page, head) = scope {
+                let peer = fork { try fixture_tls(fd) }
+                let answer = provide { std.sys.Dns.Memory, FixtureRoots, ToFixture } {
+                    std.sys.DnsTable.set(name, ["8.8.8.8"])
+                    try ask_page(ctx, url)
+                }
+                (answer, peer.join_ok())
+            }
+            if name == "example.test" {
+                assert page?.contains("secure")
+                assert head?.contains("Host: example.test:${port}")
+            } else {
+                assert page.is_err()
+                assert head? == ""
+            }
+        }
+    }
+}

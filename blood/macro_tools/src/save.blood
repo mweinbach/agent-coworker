@@ -1,0 +1,67 @@
+/// Edits and macro results go through the regular workbook editor. A session never has write
+/// access to a real file. Approval, the write lock, and permission to open code are independent.
+namespace macro_tools
+
+fn edit_source(ctx: tool_core.Context, args: std.json.Value, name: str) -> office_tools.BookSource
+needs { Services } fails { tool_core.Error } {
+    let source = office_tools.edit_book(ctx, args, name)?
+    if !sheet_older.can_hold_macros(source.output) {
+        fail error("The result must keep the macros. Pass 'output' with a name that ends in .xlsm.")
+    }
+    tool_core.check_cancelled()?
+    source
+}
+
+/// Convert once, in memory, for the interpreter, which takes .xlsx and .xlsm bytes. Use the same
+/// draft for parsing, choosing a procedure and running it. The original is still held for saving.
+fn for_machine(bytes: [u8], path: str) -> Vec<u8> fails { tool_core.Error } {
+    let made = workbooks.convert(bytes.to_vec(), path, .Keep, office_files.Progress.new()) catch {
+        workbooks.Error { message } => fail error(message)
+    }
+    if made is .Some(file) { file.bytes.clone() } else { bytes.to_vec() }
+}
+
+fn edit_bytes(move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], permission: workbooks.Permission,
+              clock: workbooks.Clock) -> workbooks.EditedFile fails { workbooks.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        workbooks.edit_file(move bytes, source, output, ops, .None, permission, clock, office_files.Progress.new(), mut fonts)?
+    }
+}
+
+fn prepared(mut source: office_tools.BookSource, ops: [sheet_edit.EditOp]) -> workbooks.EditedFile
+needs { tool_core.Host, office_tools.Access, std.sys.Clock } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let clock = office_tools.clock()
+    let first = try edit_bytes(source.bytes.clone(), source.path, source.output, ops, source.permission, clock)
+    let .Err(why) = first else { let .Ok(made) = first else { fail error("The workbook could not be saved.") }; return made }
+    // The host may ask only about the restriction that actually prevented this specific edit.
+    if !(sheet_edit.Error { message: why.message.clone() }).is_restricted() || !source.ask_override(why.message) {
+        fail error(why.message)
+    }
+    tool_core.check_cancelled()?
+    edit_bytes(source.bytes.clone(), source.path, source.output, ops, source.permission, clock) catch {
+        workbooks.Error { message } => fail error(message)
+    }
+}
+
+/// Also after a user decision, verify that this is a valid in-place save with these permissions.
+/// [[office_tools.BookSource.save]] then verifies the original snapshot and publishes atomically.
+fn publish(ctx: tool_core.Context, source: office_tools.BookSource, saved: workbooks.EditedFile) -> str
+needs { Services } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    if source.in_place {
+        workbooks.check_in_place(source.bytes, source.path, source.permission) catch {
+            workbooks.Error { message } => fail error(message)
+        }
+    }
+    let path = source.save(ctx, saved.bytes)?
+    let notes = saved.notes.clone()
+    for note in source.notes { notes.push(note.clone()) }
+    "$path${office_tools.report_text(saved.report, notes)}"
+}
+
+fn seed() -> u64 needs { std.sys.Random } fails { tool_core.Error } {
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail error("The system gave no random numbers for the macro.") }
+    std.bytes.load_u64_le(bytes, 0)
+}

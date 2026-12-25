@@ -1,0 +1,196 @@
+/// Only directories immediately under the harness's private memories root are stores. The model
+/// chooses neither roots nor paths. Entry addresses use the actual leaf found by enumeration.
+namespace memory_tools
+
+/// Larger folders may have come from sync or have content added by hand. Limit materialization
+/// independently from Rust's 200-entry *creation* limit. Reject rather than publish a partial index.
+priv const MAX_LISTING: u64 = 8_192
+
+fn file_error(action: str, kind: std.sys.IoKind) -> tool_core.Error {
+    tool_core.error("Failed to ${action}: ${kind.message()}.")
+}
+
+priv fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { tool_core.Error } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => if e.kind is .NotFound { return .None } else { fail file_error("inspect memory", e.kind) }
+    }
+    .Some(st)
+}
+
+/// The shared home is also the trusted parent of the SQLite, Markdown and lock files. A
+/// configuration path may be absent, but an existing symlink is never a valid home directory.
+fn check_home(path: str) needs { std.sys.Fs } fails { tool_core.Error } {
+    if metadata(path)? is .Some(st) && st.kind != .Dir {
+        fail tool_core.error("Cowork's home must be a real directory.")
+    }
+}
+
+fn AdvancedMemoryStore.directory_exists(s: AdvancedMemoryStore, dir: str) -> bool needs { std.sys.Fs } fails { tool_core.Error } {
+    check_home(s.ctx.cowork_home)?
+    let root = s.memories_base_dir()
+    let leaf = folder_name(dir)
+    if leaf.is_empty() || leaf == "." || leaf == ".." || config.join(root, leaf) != dir ||
+        leaf.contains("/") || leaf.contains("\\") || leaf.contains(":") || has_control(leaf) {
+        fail tool_core.error("Invalid memory folder.")
+    }
+    let .Some(base) = metadata(root)? else { return false }
+    if base.kind != .Dir || !config.is_confined_below(s.ctx.cowork_home, root) {
+        fail tool_core.error("The memories folder must be a real directory.")
+    }
+    let .Some(now) = metadata(dir)? else { return false }
+    if now.kind != .Dir || !config.is_confined_below(root, dir) {
+        fail tool_core.error("Memory directory '${dir}' must be a real directory, not a symbolic link.")
+    }
+    true
+}
+
+fn AdvancedMemoryStore.lock(s: AdvancedMemoryStore, dir: str) -> config.FileLock needs {
+    std.sys.Clock, std.sys.Fs, tool_core.Host
+} fails { tool_core.Error } {
+    let _ = s.directory_exists(dir)?
+    tool_core.check_cancelled()?
+    let locks = config.join(config.join(s.ctx.cowork_home, "locks"), "files")
+    if !config.is_confined_below(s.ctx.cowork_home, locks) { fail tool_core.error("Unsafe memory lock directory.") }
+    config.FileLock.acquire(dir, locks, config.FileLockOptions { timeout_ms: 10_000, retry_ms: 10 }) catch {
+        std.sys.IoError { kind, .. } => fail file_error("lock the memory folder", kind)
+        _ => fail tool_core.error("Could not lock the memory folder.")
+    }
+}
+
+pub fn AdvancedMemoryStore.list_folders(s: AdvancedMemoryStore) -> Vec<str> needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    check_home(s.ctx.cowork_home)?
+    let base = s.memories_base_dir()
+    if !config.is_confined_below(s.ctx.cowork_home, base) { return [] }
+    let .Some(meta) = metadata(base)? else { return [] }
+    if meta.kind != .Dir { return [] }
+    let folders: Vec<str> = []
+    for name in tool_files.list_names(base, MAX_LISTING)? {
+        let .Ok(key) = try clean_folder(name) else { continue }
+        if key == name && (try s.directory_exists(config.join(base, key))) is .Ok(true) { folders.push(key) }
+    }
+    folders.sort()
+    folders
+}
+
+/// The path is from a real directory entry or the slugifier, never a raw argument. The version is
+/// the very file we read, not a second lookup. A successful replacement must still match it.
+struct MarkdownFile {
+    path: str, stat: std.sys.Stat, entry: AdvancedMemoryEntry,
+}
+
+priv fn readable(st: std.sys.Stat) -> bool { st.kind is .File && st.nlink == 1 && st.len <= MAX_MEMORY_FILE_BYTES }
+
+priv fn read_note(ctx: tool_core.Context, path: str, slug: str, scope: str, st: std.sys.Stat) -> Option<MarkdownFile> needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    if !readable(st) { return .None }
+    let .Ok(.Some(bytes)) = try tool_files.read_private(ctx, .Memories, path, MAX_MEMORY_FILE_BYTES) else {
+        tool_core.check_cancelled()?
+        return .None
+    }
+    if (try std.sys.Fs.lstat(path)) != .Ok(st) { return .None }
+    let .Ok(raw) = try std.bytes.to_str(bytes) else { return .None }
+    .Some(MarkdownFile { path: path.clone(), stat: st, entry: parse_entry(slug, scope, raw, st.modified) })
+}
+
+fn membership(s: AdvancedMemoryStore, dir: str) -> Vec<str> needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    if !s.directory_exists(dir)? { return [] }
+    let names = tool_files.list_names(dir, MAX_LISTING)?
+    names.sort()
+    names
+}
+
+fn first_order(a: AdvancedMemoryEntry, b: AdvancedMemoryEntry) -> Ordering {
+    let by_date = b.updated_at.cmp(a.updated_at)
+    if by_date is .Equal { a.slug.cmp(b.slug) } else { by_date }
+}
+
+/// The 32 MiB budget bounds the combined cost of synchronized or hand-made entries. Never
+/// truncate a folder and subsequently save an index that silently lost those last entries.
+fn read_folder(ctx: tool_core.Context, dir: str, scope: str, names: Vec<str>) -> Vec<MarkdownFile> needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let notes: Vec<MarkdownFile> = []
+    let left = MAX_FOLDER_BYTES
+    for name in names {
+        let .Some(slug) = listed_slug(name) else { continue }
+        let path = config.join(dir, name)
+        let .Ok(stat) = try std.sys.Fs.lstat(path) else { continue }
+        if !readable(stat) { continue }
+        if stat.len > left { fail too_much() }
+        if read_note(ctx, path, slug, scope, stat)? is .Some(file) {
+            left -= stat.len
+            notes.push(file.clone())
+        }
+    }
+    notes.sort_by { a, b => first_order(a.entry, b.entry) }
+    notes
+}
+
+pub fn AdvancedMemoryStore.list_entries_in_dir(s: AdvancedMemoryStore, dir: str, label: str) -> Vec<AdvancedMemoryEntry> needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let .Ok(found) = try s.directory_exists(dir) else { return [] }
+    if !found { return [] }
+    let files = read_folder(s.ctx, dir, label, membership(s, dir)?)?
+    [file.entry.clone() for file in files]
+}
+
+pub fn AdvancedMemoryStore.render_index(s: AdvancedMemoryStore, dir: str, label: str) -> str needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let found = s.list_entries_in_dir(dir, label)?
+    if found.is_empty() { "" } else { render_memory_index(found) }
+}
+
+/// Prompt injection reads the entries themselves and never trusts stale or edited MEMORY.md.
+pub fn AdvancedMemoryStore.read_index_summary(s: AdvancedMemoryStore) -> str needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let sections: Vec<str> = []
+    for (label, dir) in s.readable_scope_dirs() {
+        let index = s.render_index(dir, label)?
+        if !index.is_empty() { sections.push("### ${scope_display_label(label)} Memories\n${index}") }
+    }
+    std.text.join(sections, "\n\n")
+}
+
+fn regular_version(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { tool_core.Error } {
+    let version = metadata(path)?
+    if version is .Some(st) && (st.kind != .File || st.nlink != 1) {
+        fail tool_core.error("Memory file '${path}' must be a regular file without links.")
+    }
+    version
+}
+
+/// Exact listed slugs win, including foo.md (from foo.md.md), mixed case and spaces. A model
+/// string that wasn't listed can only become a *new* filename via the TS slugifier.
+fn resolve_target(dir: str, raw: str, names: Vec<str>) -> (str, str) needs { std.sys.Fs } fails { tool_core.Error } {
+    let picked: Option<(str, str)> = .None
+    for wanted in [raw.clone(), raw.trim()] {
+        if wanted.is_empty() { continue }
+        for file in names {
+            let .Some(slug) = listed_slug(file) else { continue }
+            if slug != wanted { continue }
+            let path = config.join(dir, file)
+            if metadata(path)? is .Some(st) && st.kind == .File && st.nlink == 1 {
+                picked = .Some((slug, file.clone()))
+                break
+            }
+        }
+        if picked.is_some() { break }
+    }
+    let slug = slugify_memory_name(raw)
+    let (key, leaf) = picked ?? (slug.clone(), "${slug}.md")
+    if std.text.eq_ignore_ascii_case(key, "memory") || std.text.eq_ignore_ascii_case(leaf, MEMORY_INDEX_FILE) {
+        fail tool_core.error("MEMORY.md is reserved for the generated index. Choose a different name or slug.")
+    }
+    if leaf.len() > 255 || leaf.contains(":") || leaf.contains("\\") || leaf.contains("/") || has_control(leaf) {
+        fail tool_core.error("Invalid or overly long memory file name.")
+    }
+    (key, config.join(dir, leaf))
+}

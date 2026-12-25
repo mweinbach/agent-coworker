@@ -1,0 +1,84 @@
+/// The four memory tools in `cowork-tools/src/memory.rs`. [[storage.MemoryStore]] owns the SQLite
+/// files. [[AdvancedMemoryStore]] is also used by prompt assembly, the memory generator and the UI.
+///
+/// Different from Rust on purpose:
+/// - The harness supplies trusted settings and paths on [[tool_core.Context]]. No default database
+///   is looked up in the process environment. A session root is required for conversation history.
+/// - Body and metadata patches are merged under the same cross-process lock as the write. They
+///   can't quietly undo a field edited by another writer while approval was pending.
+/// - Reject an oversized write rather than saving something that disappears from the next read.
+///   Like Rust the store caps new entries at 200 per folder and 2 MiB per file. A scan also
+///   bounds all entries to 32 MiB total and a listing to 8,192 names. YAML has a 32-level,
+///   8,192-node and 64-alias ceiling. Invalid headers fall back to a plain note.
+/// - Linked files (including hard links) never count as data. Markdown writes require the native
+///   FileSys layer on macOS or Linux. No compile-time assumption that Windows provides it.
+/// - Markdown changes use tool_files. An entry and MEMORY.md are two atomic files.
+///   An interruption between them can leave a stale index. Reads always use the entry files.
+/// - Conversation pages render only the requested messages. The bounded call-name table holds
+///   4 MiB including per-call overhead. Tool names are capped at 512 UTF-16 units.
+///   A mixed result with an unknown part never causes embedded media to be printed as raw JSON.
+namespace memory_tools
+
+const MAX_FOLDER_BYTES: u64 = 32 * 1024 * 1024
+const DENIED: str = "Memory save denied by user."
+
+/// The model never chooses a database, a memory directory, or a folder outside its visible scopes.
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    if !ctx.enable_memory || !ctx.targets.is_empty() {
+        fail tool_core.error("Memory tools are unavailable in this session.")
+    }
+    if name == "memory" {
+        check_home(ctx.cowork_home)?
+        let workspace = if ctx.dirs is .Some(dirs) {
+            dirs.project_memory_db.clone()
+        } else {
+            config.join(config.project_memory_dir(ctx.cwd, ctx.home), config.MEMORY_DB_NAME)
+        }
+        let store = storage.MemoryStore {
+            workspace_db: workspace,
+            user_db: config.join(ctx.cowork_home, config.MEMORY_DB_NAME),
+        }
+        return legacy(ctx, store, args)?
+    }
+    if name == "readPastConversation" { return history(ctx, args)? }
+    let store = AdvancedMemoryStore.for_context(ctx)
+    match name {
+        "recallMemory" => recall(store, args)?
+        "manageMemory" => manage(ctx, store, args)?
+        _ => fail tool_core.error("Unknown memory tool '${name}'.")
+    }
+}
+
+/// Called for every mutation, including delete and refresh_index. Nobody can ask on behalf of a
+/// role or sandbox that cannot save in the first place. Approval precedes opening a DB or lock.
+fn can_save(ctx: tool_core.Context, name: str) -> bool needs { tool_core.Host } fails { tool_core.Error } {
+    if ctx.policy is .ReadOnly { .. } | .NoProjectWrite { .. } {
+        fail tool_core.error("${name} mutation blocked: sandbox is ${ctx.policy.word()}.")
+    }
+    tool_core.check_cancelled()?
+    if !ctx.memory_require_approval { return true }
+    if !ctx.can_ask { return false }
+    let questions = std.json.Value.parse(
+        """
+        {"questions":[{"id":"question","question":"Allow saving this memory?","isOther":false,"isSecret":false,
+             "options":[{"label":"approve"},{"label":"deny"}]}] }
+        """
+    ) catch { std.json.Bad { .. } => return false }
+    let reply = tool_core.Host.ask(questions)
+    tool_core.check_cancelled()?
+    let .Ok(answer) = reply else { return false }
+    if answer.get_view("skipped") is .Some(flag) && flag.as_bool() == .Some(true) { return false }
+    let .Some(answers) = answer.get_view("answers") else { return false }
+    std.text.ascii_lower_str(field(answers, "question").trim()) == "approve"
+}
+
+fn field(args: std.json.Value, key: str) -> str { loose.string_at(args, key) ?? "" }
+
+fn not_blank(raw: Option<str>) -> Option<str> {
+    if raw is .Some(s) && !s.trim().is_empty() { return .Some(s.clone()) }
+    .None
+}
+
+fn too_much() -> tool_core.Error { tool_core.error("Too much memory to show at once. Narrow the search.") }

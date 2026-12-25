@@ -1,0 +1,66 @@
+namespace office_tools
+
+/// A path may be a picture, a video, a sample presentation or a sound. No links are followed.
+fn slide_files(ctx: tool_core.Context, value: std.json.Value, output: str, action: str, mut notes: Vec<str>) -> slide_edit.Files
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } fails { tool_core.Error } {
+    let files = slide_edit.Files.new()
+    files.author = "Cowork"
+    files.now = now()
+    files.today = today()
+    let inputs = NamedInputs {}
+    for path in slide_edit.file_paths(value) {
+        if inputs.referenced(ctx, path, .Slides, output, action, mut notes)? is .Some((_, bytes)) { files.add(path, bytes) }
+    }
+    files
+}
+
+fn slide_report(answer: std.json.Value, path: str, notes: [str]) -> tool_core.Output {
+    let std.json.Value.Object { keys, values } = answer else { return file_text(with_notes(answer.encode(), notes)) }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i], values[i]) }
+    out.push("file", loose.text(path))
+    if !notes.is_empty() { out.push("notes", loose.list([loose.text(note) for note in notes])) }
+    file_text(out.finish().encode())
+}
+
+fn create_slides(ctx: tool_core.Context, args: std.json.Value, mut fonts: drawing_text.TextFonts) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access, drawing_fonts.FontFiles } fails { tool_core.Error } {
+    let path = new_path(ctx, tool_core.required(args, "output")?)?
+    let spec = without_output(args)
+    let notes: Vec<str> = []
+    let files = slide_files(ctx, spec, path, "slides_create", mut notes)?
+    let made = presentations.create_file(mut fonts, spec, path, files, files.now, office_files.Progress.new()) catch {
+        presentations.Error { message, .. } => fail tool_core.error(message)
+    }
+    let written = create(ctx, path, made.bytes)?
+    slide_report(made.answer, written, notes)
+}
+
+fn edit_slides(ctx: tool_core.Context, own: BookSource, args: std.json.Value, mut fonts: drawing_text.TextFonts) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access, drawing_fonts.FontFiles } fails { tool_core.Error } {
+    let ops = operations_of(args)?
+    for i in 0..ops.len() { if ops.at_view(i) is .Some(op) { no_privileges(op)? } }
+    let notes = own.notes.clone()
+    let files = slide_files(ctx, ops, own.output, own.action, mut notes)?
+    let options = presentations.EditOptions {}
+    let progress = office_files.Progress.new()
+    let saved = loop {
+        tool_core.check_cancelled()?
+        let answer = try presentations.edit_file(mut fonts, own.bytes, own.path, own.output, ops, files, options, progress)
+        match move answer {
+            .Ok(made) => break made
+            .Err(why) => {
+                if why.kind == .Other || options.restrictions == .Override { fail tool_core.error(why.message) }
+                if options.password.is_none() && why.kind == .Restricted {
+                    options.password = Access.password(own.path, "change presentation in place")
+                    if options.password.is_some() { continue }
+                }
+                if !own.approve(why.message) { fail tool_core.error(why.message) }
+                options.restrictions = .Override
+                notes.push("The user approved overriding the author's restrictions for this change.")
+            }
+        }
+    }
+    let written = own.save(ctx, saved.bytes)?
+    slide_report(saved.answer, written, notes)
+}

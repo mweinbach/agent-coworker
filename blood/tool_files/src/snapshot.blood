@@ -1,0 +1,95 @@
+namespace tool_files
+
+/// What a write or edit is based on. A missing file and an empty file are different.
+/// A result with [[truncated]] can be used to sniff the encoding but never as the whole old text.
+pub struct Snapshot {
+    pub path: str,
+    pub bytes: Option<Vec<u8>>,
+    pub truncated: bool,
+    pub exists: bool,
+    pub size: u64,
+    priv requested: str,
+    priv version: Option<std.sys.Stat>,
+    priv anchor_dir: Ancestor,
+    priv access: Access,
+}
+
+/// The nearest folder that exists before approval. Recreating a folder with the same spelling
+/// cannot transfer an approval to its replacement, even if the final file never existed.
+struct Ancestor { path: str, id: std.sys.FileId }
+
+priv fn ancestor(path: str) -> Ancestor needs { std.sys.Fs } fails { tool_core.Error } {
+    let up = parent(path)?
+    loop {
+        if up.len() > MAX_PATH { fail changed(path) }
+        let .Ok(stat) = try std.sys.Fs.lstat(up) else {
+            up = parent(up)?
+            continue
+        }
+        if stat.kind != .Dir { fail changed(path) }
+        let .Some(id) = stat.file_id() else { fail changed(path) }
+        return Ancestor { path: up, id }
+    }
+}
+
+fn version_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { tool_core.Error } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => if e.kind is .NotFound { return .None } else { fail io("stat", path, e.kind) }
+    }
+    regular(st, path)?
+    .Some(st)
+}
+
+priv fn captured(ctx: tool_core.Context, input: str, limit: u64, how: Access) -> Snapshot needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let requested = lexical_path(ctx, input)?
+    let path = authorized(ctx, requested, how)?
+    if how == .Write && (try std.sys.Fs.lstat(requested)) is .Ok(st) && st.kind is .Symlink {
+        fail link_error(requested)
+    }
+    let anchor_dir = ancestor(path)?
+    let version = version_of(path)?
+    let .Some(previous) = version else {
+        if how == .Read { fail tool_core.error("File not found: $path") }
+        return Snapshot { path, requested, version, anchor_dir, access: how, exists: false, bytes: .None, truncated: false, size: 0 }
+    }
+    // An additional write root alone must never expose the old contents through a tool answer.
+    if how == .Write && limit > 0 && read_path(ctx, requested)? != path { fail changed(path) }
+    let fd = open_regular(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if stat_open(fd)? != previous || authorized(ctx, requested, how)? != path { fail changed(path) }
+    let (bytes, truncated) = prefix(fd, limit)?
+    if stat_open(fd)? != previous || version_of(path)? != version || bytes.len() != std.num.min(previous.len, std.num.min(limit, MAX_BUFFER)) {
+        fail changed(path)
+    }
+    Snapshot { path, requested, version, anchor_dir, access: how, exists: true, bytes: .Some(bytes), truncated, size: previous.len }
+}
+
+/// For a mutation, even if some of the folders along the way don't exist yet. Nothing is created until approval.
+pub fn snapshot(ctx: tool_core.Context, path: str, limit: u64) -> Snapshot needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    captured(ctx, path, limit, .Write)?
+}
+
+/// For a source read to produce a new file. A read-only snapshot can never be published.
+pub fn read_snapshot(ctx: tool_core.Context, path: str, limit: u64) -> Snapshot needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    captured(ctx, path, limit, .Read)?
+}
+
+/// Confirms the same pathname, inode, size, timestamps (including ctime), links and permissions.
+/// Callers can also check a read-only source here before publishing another file.
+pub fn verify(ctx: tool_core.Context, s: Snapshot) needs { std.sys.Fs, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    if authorized(ctx, s.requested, s.access)? != s.path || config.canonicalize_physical(s.path) != s.path {
+        fail tool_core.error("File mutation blocked: path '${s.requested}' changed during mutation (was authorized as '${s.path}').")
+    }
+    let folder = std.sys.Fs.lstat(s.anchor_dir.path) catch { std.sys.IoError { .. } => fail changed(s.path) }
+    if folder.kind != .Dir || folder.file_id() != .Some(s.anchor_dir.id) { fail changed(s.path) }
+    if s.access == .Write && (try std.sys.Fs.lstat(s.requested)) is .Ok(st) && st.kind == .Symlink { fail changed(s.path) }
+    if version_of(s.path)? != s.version { fail changed(s.path) }
+}

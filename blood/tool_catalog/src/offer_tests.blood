@@ -1,0 +1,114 @@
+namespace tool_catalog
+
+priv const BOTH: protocol.ToolCallingConfig = protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy: .Auto }
+
+priv fn stub(name: str) -> inference.ToolDefinition { tool_core.definition(name, "A test", r#"{"type":"object"}"#) }
+
+priv fn simple() -> Vec<inference.ToolDefinition> { [stub("read"), stub("write"), stub("bash"), stub("edit"), stub("skill"), stub("AskUserQuestion")] }
+
+priv fn server_tools() -> Vec<inference.ToolDefinition> { [stub("mcp__mail__letter_${i}") for i in 0..24] }
+
+priv fn contains(ts: [inference.ToolDefinition], name: str) -> bool {
+    for t in ts { if t.name == name { return true } }
+    false
+}
+
+priv fn feature_set() -> Features { Features { mcp: true, threads: true, agents: true } }
+
+priv fn demo() -> Catalog fails { tool_core.Error } {
+    let ctx = tool_core.Context.local("/project", "/home")
+    ctx.can_ask = true
+    Catalog.of(ctx, feature_set(), .Openai, simple(), server_tools(), [])?
+}
+
+test "definitions, instructions and what settings says have a single source" {
+    let c = demo()?
+    for (provider, model) in [
+        (protocol.ProviderId.Openai, "gpt-5.6-sol"), (.Openai, "gpt-5.5"), (.Anthropic, "claude-opus-5-6"),
+        (.Google, "gemini-4-pro"), (.Bedrock, "claude"), (.ClaudeSdk, "claude"), (.CodexCli, "m"), (.AntigravityAcp, "m"),
+    ] {
+        let at = inference.Endpoint.of(config_core.ProviderSpecs.bundled()?.of(provider), .None, model)
+        for (code, search) in [(true, true), (false, false), (false, true), (true, false)] {
+            let known = inference.KnownEndpoints.new()
+            let how = protocol.ToolCallingConfig { code_mode: code, deferred_tool_search: search, strategy: .Auto }
+            for refused in [inference.RefusedTools {}, inference.RefusedTools { search: true }, inference.RefusedTools { code: true }] {
+                known.learn_refused(at, refused)
+                let turn = c.offer(known, at, how, 10, false, code_mode.CodeModeSetup { can_wait: true })
+                let req = inference.StepRequest { model: model.clone(), turn_id: "turn" }
+                turn.attach(mut req)
+                let defs = req.tools
+                let our_code = contains(defs, "codeMode")
+                let our_search = contains(defs, "toolSearch")
+                assert our_code == turn.instructions.contains("codeMode") && our_search == turn.instructions.contains("toolSearch")
+                assert our_code == contains(defs, "codeModeWait") && our_search == contains(defs, "toolCall")
+                assert !(our_code && our_search) && !contains(defs, "mcpCall")
+                assert !(our_search || our_code) || turn.plan.native.search.is_none()
+                assert !our_code || turn.plan.native.code_calls.is_none()
+                assert turn.status.path == turn.plan.path
+                assert turn.status.direct + turn.status.hidden == c.all().len
+                assert turn.status.can_wait == our_code
+                assert turn.status.endpoint.native_tool_search.is_some() == turn.plan.native.search.is_some()
+                for t in c.all() {
+                    let hidden = turn.plan.behind.contains(t.name)
+                    assert contains(defs, t.name) == !hidden
+                    assert !hidden || c.permits(turn.plan, .Program, t.name) || c.permits(turn.plan, .Search, t.name)
+                    assert c.permits(turn.plan, .Model, t.name) == !hidden
+                    if hidden && our_code { assert !c.permits(turn.plan, .Search, t.name) }
+                    if hidden && our_search { assert !c.permits(turn.plan, .Program, t.name) }
+                }
+                for name in ["toolCall", "toolSearch", "mcpCall", "codeMode", "codeModeWait", "unknown"] {
+                    assert !c.permits(turn.plan, .Program, name) && !c.permits(turn.plan, .Search, name)
+                }
+            }
+        }
+    }
+}
+
+test "one provider refusal changes the next step and the controls together" {
+    let c = demo()?
+    let e = inference.Endpoint.of(config_core.ProviderSpecs.bundled()?.of(.Anthropic), .None, "claude-opus-5-6")
+    let known = inference.KnownEndpoints.new()
+    let setup = code_mode.CodeModeSetup {}
+    let native = c.offer(known, e, BOTH, 2, true, setup)
+    assert native.plan.path is .ProviderCode
+    assert !native.plan.native.for_code.contains("AskUserQuestion") && !native.plan.native.for_code.contains("bash")
+    known.learn_refused(e, inference.RefusedTools { search: true })
+    let next = c.offer(known, e, BOTH, 3, true, setup)
+    assert next.plan.path is .OurCode && next.status.code == "Cowork"
+    assert next.plan.native.search.is_none() && next.plan.native.code_calls.is_none()
+    assert next.status.endpoint.native_tool_search.is_none() && next.status.endpoint.native_programmatic_tool_calling.is_none()
+    assert !next.status.can_wait && !contains(next.definitions, "codeModeWait")
+    assert next.instructions.contains("tools.search") && !next.instructions.contains("toolSearch")
+    assert !next.instructions.contains("codeModeWait") && c.permits(next.plan, .Program, "AskUserQuestion")
+    let how = BOTH
+    how.code_mode = false
+    let search = c.offer(known, e, how, 4, true, setup)
+    assert search.plan.path is .OurSearch && search.instructions.contains("toolSearch") && !search.instructions.contains("codeMode")
+}
+
+test "an empty allowlist and no tools give no helpers or prompt" {
+    let ctx = tool_core.Context.local("a", "b")
+    ctx.allowed_tools = .Some([])
+    let c = Catalog.of(ctx, Features {}, .Openai, simple(), [], [])?
+    let ep = inference.Endpoint { provider: .Openai, url: "", model: "m" }
+    let out = c.offer(inference.KnownEndpoints.new(), ep, BOTH, 0, false, code_mode.CodeModeSetup {})
+    assert out.definitions.is_empty() && out.instructions == "" && out.plan.path is .Direct
+}
+
+test "the category and namespace of every allowed name are fixed before hiding tools" {
+    let ctx = tool_core.Context.local("/project", "/home")
+    ctx.can_ask = true
+    let own = simple()
+    let mcps = server_tools()
+    assert (try Catalog.of(ctx, feature_set(), .Google, own, [stub("read")], [])).is_err()
+    assert (try Catalog.of(ctx, feature_set(), .Google, own, [stub("CoDeMoDe")], [])).is_err()
+    assert (try Catalog.of(ctx, feature_set(), .Google, own, [mcps[0].clone(), mcps[0].clone()], [])).is_err()
+    ctx.allowed_mcp_servers = .Some(["mail"])
+    ctx.allowed_tools = .Some(["read", "extra"])
+    let one = Catalog.of(ctx, feature_set(), .Google, own, [mcps[0].clone(), stub("mcp__notmine__delete")], [])?
+    assert one.all().len == 2 && one.find("read").is_some() && one.is_mcp(mcps[0].name)
+    assert one.find("mcp__notmine__delete").is_none() && one.find("bash").is_none()
+    ctx.allowed_mcp_servers = .Some([])
+    let none = Catalog.of(ctx, feature_set(), .Google, own, mcps, [])?
+    assert none.all().len == 1
+}

@@ -1,0 +1,128 @@
+/// The plan for one step and everything it says about that step.
+namespace tool_catalog
+
+/// The same answer supplies settings, model capabilities and the instructions. The user may have enabled
+/// search even though there are too few tools to need one.
+pub struct Calling {
+    pub settings: protocol.ToolCallingConfig,
+    pub endpoint: protocol.ModelCapabilities,
+    pub path: inference.ToolPath,
+    pub code: str,
+    pub search: str,
+    pub can_wait: bool,
+    pub direct: u64,
+    pub hidden: u64,
+}
+
+/// What this model gets, after any refusal from the server.
+pub struct Offer {
+    pub plan: inference.ToolPlan,
+    pub definitions: Vec<inference.ToolDefinition>,
+    pub instructions: str,
+    pub status: Calling,
+}
+
+/// Appending a definition from the raw catalog here would give the model a second way to discover tools.
+/// Use this once on a fresh request with its usual system prompt.
+pub fn Offer.attach(o: Offer, mut request: inference.StepRequest) {
+    request.tools = o.definitions.clone()
+    request.set_native_tools(o.plan.native)
+    if !o.instructions.is_empty() {
+        if !request.system_prompt.is_empty() { request.system_prompt.push("\n\n") }
+        request.system_prompt.push(o.instructions)
+    }
+}
+
+/// Make this again after a change of settings, tools or model. A refusal takes effect in the next turn,
+/// when the same endpoint's [[inference.KnownEndpoints.tools]] leaves out what the server refused.
+pub fn Catalog.offer(
+    c: Catalog, known: inference.KnownEndpoints, at: inference.Endpoint, settings: protocol.ToolCallingConfig,
+    now_ms: i64, has_key: bool, setup: code_mode.CodeModeSetup,
+) -> Offer {
+    let how = settings
+    if !c.have.can_run_code { how.code_mode = false }
+    let can = known.tools(at, how, now_ms)
+    let all = c.tools.view_of()
+    let plan = if all.len == 0 { inference.ToolPlan { path: .Direct } } else {
+        inference.ToolPlan.of(inference.ToolPlanFor { provider: at.provider, can, how, has_key }, all)
+    }
+    let options = setup.clone()
+    options.can_wait = setup.can_wait && c.have.can_wait
+    let defs = plan.in_request(all)
+    let direct = defs.len()
+    let helpers = program_tools.definitions(plan, all, options)
+    for t in helpers { defs.push(t.clone()) }
+    let report = known.report(at, settings.strategy, now_ms)
+    report.native_tool_search = if plan.native.search.is_some() || !plan.native.deferred.is_empty() && plan.path is .Program { report.native_tool_search } else { .None }
+    report.native_programmatic_tool_calling = if plan.native.code_calls.is_some() || plan.native.codex_code_mode == .Some(true) {
+        report.native_programmatic_tool_calling
+    } else { .None }
+    let state = calling(plan, settings, report, direct, options.can_wait)
+    Offer { instructions: state.prompt(), definitions: defs, plan, status: state }
+}
+
+pub fn Catalog.behind(c: Catalog, p: inference.ToolPlan) -> Vec<inference.ToolDefinition> {
+    let out: Vec<inference.ToolDefinition> = []
+    for name in p.behind { if c.find(name) is .Some(t) { out.push(t.to_owned()) } }
+    out
+}
+
+priv fn calling(p: inference.ToolPlan, settings: protocol.ToolCallingConfig, endpoint: protocol.ModelCapabilities, visible: u64, waits: bool) -> Calling {
+    let hidden = p.behind.len() + p.native.deferred.len()
+    let code = match p.path {
+        .OurCode => "Cowork"
+        .ProviderCode => "Provider"
+        .Program => if p.native.codex_code_mode == .Some(true) { "Codex" } else { "Off" }
+        _ => "Off"
+    }
+    let search = if hidden == 0 { "All tools listed" } else {
+        match p.path {
+            .OurCode => "In codeMode"
+            .OurSearch => "Cowork"
+            .Program => "Agent program"
+            .ProviderCode | .ProviderSearch => "Provider"
+            .Direct => "All tools listed"
+        }
+    }
+    Calling { settings, endpoint: endpoint.clone(), path: p.path, code, search, can_wait: waits && p.path is .OurCode, direct: visible - p.native.deferred.len(), hidden }
+}
+
+/// The one paragraph of instructions about tools for this turn. A tool's own description covers its
+/// options. That leaves one place to tell the model where to look for tools, including MCP.
+pub fn Calling.prompt(c: Calling) -> str {
+    if c.direct == 0 && c.hidden == 0 { return "" }
+    let instructions = match c.path {
+        .Direct => "Call the tools in this request directly."
+        .OurCode => {
+            let wait = if c.can_wait { " When the result says a cell is running, call codeModeWait with its cellId before any other tool." } else { "" }
+            "Call a listed tool directly for one operation. For related operations use codeMode. Inside the program, find tools with await tools.search({query: \"keywords\"}) and use the exact call shown. Call up to four independent reads with Promise.all. Return only the evidence needed next. An approval or an answer can take as long as the user needs.${wait}"
+        }
+        .OurSearch => "Call a listed tool directly. Use toolSearch with a query or namespace for the rest. Use toolCall with the exact name and arguments it returns."
+        .Program => if c.code == "Codex" {
+            "Use the program's own code mode. Its list of available tools includes the tools of Cowork and its MCP servers."
+        } else if c.hidden > 0 {
+            "Use the program's built-in discovery to look up a tool by name or purpose. Call it as the program shows."
+        } else { "Call the tools that the program lists." }
+        .ProviderCode => {
+            let find = if c.hidden == 0 { "" } else { " Use the provider's tool search before starting a program to find the tools it needs." }
+            "Call individual tools directly. Use the provider's own code execution to combine calls and filter results. Call tools that require confirmation or show a picture directly.${find}"
+        }
+        .ProviderSearch => "Use the provider's tool search to find additional tools. Call each tool directly with the arguments in its definition."
+    }
+    "## Tools\n${instructions}"
+}
+
+/// Whether the harness should run an ordinary tool on behalf of a caller. This only narrows the
+/// catalog, never widens it. Helpers are handled separately, above this check.
+@derive(Copy, Eq)
+pub enum Caller { Model, Program, Search, ProviderCode }
+
+pub fn Catalog.permits(c: Catalog, p: inference.ToolPlan, caller: Caller, name: str) -> bool {
+    let .Some(t) = c.find(name) else { return false }
+    match caller {
+        .Model => !p.behind.contains(name)
+        .Program => p.path is .OurCode && t.suits_our_code()
+        .Search => p.path is .OurSearch && p.behind.contains(name)
+        .ProviderCode => p.path is .ProviderCode && p.native.for_code.contains(name)
+    }
+}

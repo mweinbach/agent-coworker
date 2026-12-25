@@ -67,7 +67,8 @@ pub fn Theme.named(t: Theme, name: str) -> Option<drawing.Color> {
 /// are named after it. None is the automatic color.
 pub fn Theme.color(t: Theme, x: office_files.Xml, node: office_files.NodeId, plain: str, themed: str) -> Option<drawing.Color> {
     if x.attr(node, themed) is .Some(name) {
-        if t.named(name) is .Some(color) {
+        if t.named(name) is .Some(found) {
+            let color = found
             // `w:themeTint` belongs to `w:themeColor`, and `w:themeFillTint` to `w:themeFill`.
             let stem = if themed.ends_with("Color") { "${themed[..themed.len() - 5]}" } else { "$themed" }
             if share_of(x, node, "${stem}Tint") is .Some(share) { color = with_luminance(color, share, 1.0 - share) }

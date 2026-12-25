@@ -1,0 +1,92 @@
+namespace workflow_tools
+
+priv fn line(i: u64, value: str) -> js_vm.WorkflowJournalEntry {
+    js_vm.WorkflowJournalEntry {
+        index:i, digest:js_compile.sha256_hex("prompt"), phase:.None, label:.Some("check"),
+        result:loose.text(value), agent_id:.Some("child-$i"), usd_cost:.Some(0.5),
+    }
+}
+
+test "journal rejects traversal and links, preserves committed lines after an incomplete write" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let ctx = tool_core.Context.local(config.join(base, "ws"), config.join(base, "home"))
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        std.sys.Fs.make_dir_all(ctx.home)?
+        let tape = Tape.open(ctx, "wf_reverse", .None, false)?
+        for i in [2u64, 0u64, 1u64] { tape.append(line(i, "result-$i"))? }
+        let prev = std.sys.Fs.read_text(tape.path)?
+        std.sys.write_text(tape.path, "${prev}{broken\n$prev")?
+        let recovered = Tape.open(ctx, "wf_recovered", .Some("wf_reverse"), false)?
+        let key = js_compile.sha256_hex("prompt")
+        for k in 0..3 {
+            let .Some(row) = recovered.take(key) else { assert false; return }
+            assert row.index == k && row.result.as_str() == .Some("result-$k")
+        }
+        assert recovered.take(key).is_none()
+        assert (try Tape.open(ctx, "wf_untouched", .Some("wf_../bad"), false)).is_err()
+        let foreign = config.join(ctx.home, "unrelated")
+        std.sys.write_text(foreign, "unrelated")?
+        if std.os.target() is .Windows { return }
+        std.sys.Fs.remove(tape.path)?
+        std.sys.Fs.symlink(foreign, tape.path)?
+        assert (try Tape.open(ctx, "wf_escape", .Some("wf_reverse"), false)).is_err()
+        assert (try tape.append(line(3, "no"))).is_err()
+        std.sys.Fs.remove(tape.path)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(foreign), std.path.OsPath.from_str(tape.path))?
+        assert (try Tape.open(ctx, "wf_link", .Some("wf_reverse"), false)).is_err()
+        assert (try tape.append(line(3, "no"))).is_err()
+        assert std.sys.Fs.read_text(foreign)? == "unrelated"
+    }
+}
+
+test "an untrusted project cannot indirect the project memory directory or the prompt spill directory" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-root")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = config.canonicalize(tmp.path())
+        let ctx = tool_core.Context.local(config.join(home, "ws"), config.join(home, "home"))
+        ctx.strictness.yolo = true
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        std.sys.Fs.make_dir_all(ctx.home)?
+        let base = project_dir(ctx)
+        let .Some(parent) = (try std.path.parent(base)).ok() else { assert false; return }
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.symlink(ctx.home, base)?
+        let src = r#"
+            export const meta = {name:"locked",description:"blocked",phases:["one"]};
+            export default function () { return "no"; }
+        "#
+        assert (try save(ctx, "locked", .ProjectWorkflows, src, false)).is_err()
+        assert (try Tape.open(ctx, "wf_escaped", .None, false)).is_err()
+        assert !std.sys.Fs.exists(config.join(ctx.home, "workflows"))?
+        let inputs = tool_files.PrivateRoot.WorkflowInputs.folder(ctx)
+        let .Some(folder) = (try std.path.parent(inputs)).ok() else { assert false; return }
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.symlink(ctx.home, inputs)?
+        let c = parse_call(loose.object([("prompt", loose.text(std.text.repeat("m", 24_500)))]).encode())?
+        assert (try spill(ctx, c, "input")).is_err()
+    }
+}
+
+test "progress compaction always retains running work and the most recent twenty terminal runs" {
+    let all: Vec<protocol.WorkflowRun> = []
+    for i in 0..40 {
+        let item = Ledger.new("wf_$i", .None, false, Budget {}).progress
+        item.outcome = if i % 2 == 0 { .Some(.Completed) } else { .None }
+        retain_progress(mut all, item)
+    }
+    let last_item = Ledger.new("wf_41", .None, false, Budget {}).progress
+    last_item.outcome = .Some(.Cancelled)
+    retain_progress(mut all, last_item)
+    assert all.len() == 40 && all[0].run_id == "wf_1"
+    assert all[39].run_id == "wf_41"
+    let replacement = Ledger.new("wf_19", .None, false, Budget {}).progress
+    replacement.outcome = .Some(.Completed)
+    retain_progress(mut all, replacement)
+    assert all.len() == 39 && all[0].run_id == "wf_1" && all[1].run_id == "wf_3"
+    assert concurrency(0) == 12 && concurrency(1) == 1 && concurrency(std.u64.MAX) == 16
+}

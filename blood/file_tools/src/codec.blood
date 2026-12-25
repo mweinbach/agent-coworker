@@ -1,0 +1,135 @@
+/// Read and grep can replace a damaged character for display. Edit must be able to recover every
+/// original character. Write inspects just the first MiB for the encoding and line endings.
+namespace file_tools
+
+const EDIT_LIMIT: u64 = 10_000_000
+const SNIFF_BYTES: u64 = 8192
+
+@derive(Copy, Eq)
+enum Encoding { Utf8, Utf8Bom, Little, Big }
+
+fn encoding(bytes: [u8]) -> Encoding {
+    if bytes.len >= 2 {
+        if bytes[0] == 255 && bytes[1] == 254 { return .Little }
+        if bytes[0] == 254 && bytes[1] == 255 { return .Big }
+        if bytes.len >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { return .Utf8Bom }
+    }
+    .Utf8
+}
+
+fn Encoding.bom_size(e: Encoding) -> u64 {
+    match e { .Utf8 => 0, .Utf8Bom => 3, .Little | .Big => 2 }
+}
+
+fn Encoding.wide(e: Encoding) -> bool { e is .Little | .Big }
+
+priv fn Encoding.page(e: Encoding) -> code_pages.Encoding {
+    match e { .Little => .Utf16Le, .Big => .Utf16Be, _ => .Utf8 }
+}
+
+priv fn Encoding.unit(e: Encoding, body: [u8], i: u64) -> u16 {
+    if e is .Little { std.bytes.load_u16_le(body, i) } else { std.bytes.load_u16_be(body, i) }
+}
+
+/// Where a chunk can be split without cutting a code point. Keep at most three bytes for the next one.
+fn Encoding.complete(e: Encoding, body: [u8]) -> u64 {
+    if !e.wide() { return std.bytes.utf8_safe_prefix_len(body, body.len) }
+    let end = body.len - body.len % 2
+    if end >= 2 {
+        let last = e.unit(body, end - 2)
+        if last >= 0xd800 && last < 0xdc00 { return end - 2 }
+    }
+    end
+}
+
+fn Encoding.lossy(e: Encoding, body: [u8]) -> str { code_pages.decode(body, e.page()) }
+
+fn looks_binary(body: [u8]) -> bool {
+    std.bytes.find_byte_opt(body[..std.num.min(body.len, SNIFF_BYTES)], 0).is_some()
+}
+
+fn Encoding.strict(e: Encoding, body: [u8]) -> str fails { tool_core.Error } {
+    if !e.wide() {
+        if looks_binary(body) { fail tool_core.error("File appears to be binary (contains NUL bytes).") }
+        return std.text.from_utf8_slice(body) catch { std.Malformed { .. } => fail tool_core.error("File is not valid UTF-8 text.") }
+    }
+    let name = if e is .Little { "UTF-16LE" } else { "UTF-16BE" }
+    if body.len % 2 != 0 { fail tool_core.error("Invalid $name file (odd byte length).") }
+    let at: u64 = 0
+    while at < body.len {
+        let unit = e.unit(body, at)
+        at += 2
+        if unit < 0xd800 || unit >= 0xe000 { continue }
+        if unit < 0xdc00 && at < body.len {
+            let low = e.unit(body, at)
+            if low >= 0xdc00 && low < 0xe000 { at += 2; continue }
+        }
+        fail tool_core.error("Invalid $name surrogate sequence.")
+    }
+    e.lossy(body)
+}
+
+@derive(Copy, Eq)
+struct Style { encoding: Encoding, crlf: bool }
+
+fn Style.of(text: str, encoding: Encoding) -> Style {
+    let pairs = std.text.count(text, "\r\n")
+    Style { encoding, crlf: pairs > 0 && 2 * pairs >= std.text.count(text, "\n") }
+}
+
+fn Style.sniff(bytes: [u8], truncated: bool) -> Option<Style> {
+    let e = encoding(bytes)
+    let body = bytes[e.bom_size()..]
+    let end = if truncated { e.complete(body) } else { body.len }
+    let text = e.strict(body[..end]) catch { tool_core.Error { .. } => return .None }
+    .Some(Style.of(text, e))
+}
+
+fn normalize(text: str) -> str {
+    if !text.contains("\r") { return text.clone() }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// A replacement starts with the original BOM. An appended chunk never gets a second one.
+fn Style.encode(s: Style, lf_text: str, append: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(lf_text.len() + 3)
+    if !append {
+        match s.encoding {
+            .Utf8 => (),
+            .Utf8Bom => out.push_str("\u{feff}"),
+            .Little => out.push_u16_le(0xfeff),
+            .Big => out.push_u16_be(0xfeff),
+        }
+    }
+    let from: u64 = if lf_text.starts_with("\u{feff}") { 3 } else { 0 }
+    let body = lf_text[from..].clone()
+    let text = if s.crlf { body.replace("\n", "\r\n") } else { body }
+    if s.encoding.wide() {
+        out.push_bytes(code_pages.encode_lossy(text, s.encoding.page()))
+    } else {
+        out.push_str(text)
+    }
+    out.into_vec()
+}
+
+/// Zod and the TS append result both count UTF-16 code units.
+fn string_size(text: str, key: str) -> u64 fails { tool_core.Error } {
+    let units: u64 = 0
+    for c in text.chars() {
+        units += if c > 0xffff { 2 } else { 1 }
+        if units > 2_000_000 { fail tool_core.error("Invalid tool arguments: $key: Too big: expected string to have <=2000000 characters") }
+    }
+    units
+}
+
+@derive(Copy, Eq)
+enum Mode { Overwrite, Append }
+
+fn for_write(content: str, prefix: Option<Vec<u8>>, truncated: bool, mode: Mode) -> Vec<u8> {
+    if prefix is .Some(bytes) {
+        if Style.sniff(bytes, truncated) is .Some(style) { return style.encode(normalize(content), mode == .Append) }
+        if mode is .Append { return std.bytes.of_str(content) }
+    }
+    let style = Style.of(content, if content.starts_with("\u{feff}") { .Utf8Bom } else { .Utf8 })
+    style.encode(normalize(content), false)
+}

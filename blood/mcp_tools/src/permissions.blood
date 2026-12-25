@@ -1,0 +1,66 @@
+/// The same rules for the list, a call by name and a server invoked by a provider.
+namespace mcp_tools
+
+/// Without a profile an explorer, researcher or reviewer gets no servers. A profile may select
+/// servers even for those roles. It compares the whole name, preserving case.
+pub fn access_enabled(ctx: tool_core.Context) -> bool {
+    if ctx.allowed_mcp_servers is .Some(names) { !names.is_empty() } else { !ctx.read_only }
+}
+
+pub fn server_allowed(ctx: tool_core.Context, server: str) -> bool {
+    let .Some(names) = ctx.allowed_mcp_servers else { return !ctx.read_only }
+    let part = mcp_core.slug(server)
+    for name in names { if mcp_core.slug(name) == part { return true } }
+    false
+}
+
+/// A provider calls such a server on its own. An unnamed one can never match an allowlist.
+pub fn native_server_allowed(ctx: tool_core.Context, enabled: bool, server: Option<str>) -> bool {
+    if !enabled { return false }
+    if server is .Some(name) { return server_allowed(ctx, name) }
+    !ctx.read_only && ctx.allowed_mcp_servers.is_none()
+}
+
+/// Apply this to the step's options even when no servers were loaded here. The provider may have its own.
+pub fn provider_options(ctx: tool_core.Context, enabled: bool, options: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    google_interactions.keep_mcp_servers(options) { server => native_server_allowed(ctx, enabled, server) }
+}
+
+/// A read-only hint may let the scheduler overlap two calls. A destructive hint always wins.
+fn reads_only(t: mcp_core.Tool) -> bool {
+    let .Some(h) = t.annotations else { return false }
+    h.read_only_hint == .Some(true) && h.destructive_hint != .Some(true)
+}
+
+/// Only the client's two verified skill tools have instructions or files that mustn't be cut.
+/// Pass the *actual* dispatch target here, before applying the common output limit.
+pub fn skill_content(qualified: str) -> bool { has_two_parts(qualified) && mcp_core.is_skill_content(qualified) }
+
+/// A server may disappear or be renamed between turns. A normalized name shared by several
+/// configured servers doesn't identify one server in a profile. Refuse it there.
+struct Permission {
+    names: Option<std.BTreeMap<str, bool>>,
+    ambiguous: std.BTreeMap<str, bool> = std.BTreeMap.new(),
+}
+
+fn permissions(ctx: tool_core.Context, configured: [str]) -> Permission {
+    let .Some(list) = ctx.allowed_mcp_servers else {
+        return Permission { names: if ctx.read_only { .Some(std.BTreeMap.new()) } else { .None } }
+    }
+    let allowed = std.BTreeMap.new<str, bool>()
+    for name in list { allowed.insert(mcp_core.slug(name), true) }
+    let seen = std.BTreeMap.new<str, bool>()
+    let p = Permission { names: .Some(allowed) }
+    for name in configured {
+        let part = mcp_core.slug(name)
+        if seen.contains(part) { p.ambiguous.insert(part.clone(), true) }
+        seen.insert(part, true)
+    }
+    p
+}
+
+fn Permission.allows(p: Permission, server: str) -> bool {
+    let .Some(names) = p.names else { return true }
+    let part = mcp_core.slug(server)
+    names.contains(part) && !p.ambiguous.contains(part)
+}

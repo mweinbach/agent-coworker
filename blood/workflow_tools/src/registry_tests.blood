@@ -1,0 +1,40 @@
+namespace workflow_tools
+
+test "agent() option defaults, trimmed values and rejected hostile formats" {
+    let c = parse_call(r#"{"prompt":"  do the work ","opts":{"model":"  openai:gpt-5.4 ","isolation":"brief","briefing":" stay in src/ ","targetPaths":[" src "],"label":" fix "}}"#)?
+    assert c.prompt == "do the work"
+    assert c.opts.model == .Some("openai:gpt-5.4")
+    assert c.opts.target_paths == .Some(["src"])
+    assert c.opts.briefing == .Some("stay in src/")
+    let v = trusted(c.opts)
+    assert loose.string_at(v, "onError") == .Some("fail")
+    assert loose.count_at(v, "timeoutMs") == .Some(600000)
+    assert loose.member(v, "effort").is_none()
+    for fmt in ["md", "JSON", "  ndjson_v1-2  ", "a123456789012345"] {
+        assert parse_call(loose.object([("prompt", loose.text("a")), ("opts", loose.object([("inputFormat", loose.text(fmt))]))]).encode())?.opts.input_format == .Some(fmt.trim())
+    }
+    for raw in [
+        r#"{"prompt":"ok","opts":{"isolation":"full"}}"#, r#"{"prompt":"ok","opts":{"isolation":"brief"}}"#,
+        r#"{"prompt":"ok","opts":{"isolation":"brief","briefing":"\t"}}"#, r#"{"prompt":"ok","opts":{"onError":"throw"}}"#,
+        r#"{"prompt":"ok","opts":{"phase":"   "}}"#, r#"{"prompt":"ok","opts":{"effort":"over"}}"#,
+        r#"{"prompt":"ok","opts":{"inputFormat":"_x"}}"#, r#"{"prompt":"ok","opts":{"inputFormat":"../bad"}}"#,
+        r#"{"prompt":"ok","opts":{"schema":true}}"#, r#"{"prompt":"ok","opts":{"label":7}}"#,
+        r#"{"prompt":"ok","opts":{"timeoutMs":999}}"#, r#"{"prompt":"ok","opts":{"timeoutMs":3600001}}"#,
+        r#"{"prompt":"ok","opts":{"targetPaths":[" "]}}"#, r#"{"prompt":"ok","opts":{"scope":"full"}}"#,
+        r#"{"prompt":"ok","opts":{},"filesystem":true}"#, r#"{"prompt":" \n ","opts":null}"#,
+    ] { assert (try parse_call(raw)).is_err() }
+}
+
+test "registry names and strict cross-action checks" {
+    assert valid_name("9") && valid_name("custom-check") && valid_name("deep-research")
+    for raw in ["", "../entry", "a.b", "a\\b", "-x", "x-", "X", "foo--bar", "x y", "x\0.ts", "résumé"] {
+        assert !valid_name(raw)
+    }
+    for bad in [
+        "{}", r#"{"script":"1","name":"x"}"#, r#"{"action":"save","name":"x","script":"s"}"#,
+        r#"{"action":"save","scope":"bundled","name":"x","script":"s"}"#, r#"{"action":"list","args":null}"#,
+        r#"{"name":"x","scope":"project"}"#, r#"{"script":"1","overwrite":false}"#, r#"{"script":"s","targetPaths":["."]}"#,
+        r#"{"name":"x","resumeFromRunId":"wf_../../a"}"#, r#"{"name":"x","dryRun":true,"resumeFromRunId":"wf_x"}"#,
+    ] { assert (try request(std.json.Value.parse(bad)?)).is_err() }
+    assert (try request(std.json.Value.parse(r#"{"action":"list","dryRun":null}"#)?)).is_ok()
+}

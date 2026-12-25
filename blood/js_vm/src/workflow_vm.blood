@@ -6,13 +6,8 @@
 /// `STRIPPED_GLOBALS`, `WORKFLOW_CLOCK_DENY_MESSAGE`, `WORKFLOW_RANDOM_DENY_MESSAGE`).
 ///
 /// Known `psychoscript` (Blood) vs `0.4.0` (Rust) differences (matching `realm.blood`):
-/// - Runs synchronously via `ps.run_pure` with `HOST_FLAG_SYNC` host callbacks (staying within
-///   `js_vm`'s `caps: [.Fs, .Clock]` with no `.Scheduler` / async task runtime or detached-thread
-///   abort). `Promise.all`, `parallel`, `pipeline`, and `judge` therefore invoke
-///   [[WorkflowVmBridge.run_agent]] sequentially in call order rather than concurrently, and a
-///   single blocking `run_agent` call cannot be preempted mid-call. (`psychoscript` also
-///   exposes `ps.rt_eval_resumable_batch` / `ps.rt_resume_call` over `ps.OsAbi` for when Step 7/8
-///   wires concurrent execution with `.Scheduler`.)
+/// - [[execute_workflow_batch]] supports concurrent calls through durable promises. The plain
+///   entry point can still use [[WorkflowVmBridge.run_agent]] directly without a scheduler.
 /// - Unsettled promises with no host call (e.g. `await new Promise(() => {})`) fail fast with
 ///   `VmError.Execution` ("The program stopped with an unresolved promise.") instead of waiting
 ///   behind an async keepalive future until `timeout_ms` or cancellation.
@@ -21,7 +16,7 @@
 ///   before start and around every `meta` / `phase` / `log` / `agent` bridge call; any terminal
 ///   failure invokes `WorkflowVmBridge.on_cancel` at most once. Bytecode loops are still
 ///   interrupted by `ps.Limits.timeout_ms` and optional `max_steps` at VM fuel checks (`slice_ms`
-///   stays `.None` while host calls are synchronous).
+///   is only needed while driving the resumable VM).
 /// - Because `ps.Value.Function` cannot carry a host-function closure inside an object, the four
 ///   bridge functions (`meta`, `phase`, `log`, `agent`) are registered as globals, captured into
 ///   `__cw_raw`, overwritten/deleted on the real `globalThis`, and shadowed to `undefined` inside
@@ -87,8 +82,8 @@ pub struct WorkflowAgentBridgeReply {
 
 /// Host bridge callbacks consumed by [[execute_workflow_module]].
 ///
-/// Mirrors Rust's `WorkflowVmBridge` trait synchronously to match `ps.run_pure`'s
-/// `HOST_FLAG_SYNC` host-call model. Override `is_cancelled` for cooperative mid-run cancellation
+/// The direct entry point calls [[WorkflowVmBridge.run_agent]] itself. The batch entry point
+/// sends calls to [[WorkflowAgentQueue]] instead. Override `is_cancelled` for cooperative mid-run cancellation
 /// and `on_cancel` to observe terminal failures / timeouts (called at most once per run).
 pub service WorkflowVmBridge {
     fn on_meta(meta: WorkflowMeta) fails { WorkflowBridgeError }
@@ -97,6 +92,13 @@ pub service WorkflowVmBridge {
     fn run_agent(raw_payload: str) -> WorkflowAgentBridgeReply
     fn is_cancelled() -> bool { false }
     fn on_cancel() {}
+}
+
+/// Each invocation suspends a VM promise. The host accepts the call immediately with its ticket,
+/// retaining its phase and position, and returns the next completed ticket to the suspended isolate.
+pub service WorkflowAgentQueue {
+    fn submit(ticket: u64, payload: str)
+    fn next() -> (u64, WorkflowAgentBridgeReply) fails { WorkflowBridgeError }
 }
 
 /// Options controlling [[execute_workflow_module]].
@@ -854,13 +856,10 @@ priv fn wf_handle_log(
     ps.Return.Value { value: ps.Value.Undefined }
 }
 
-priv fn wf_handle_agent(
+priv fn wf_agent_slot(
     st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
-    args: Vec<ps.Value>,
-) -> ps.Return needs { WorkflowVmBridge, std.sys.Clock } {
-    if wf_check_stop(st) {
-        return ps.Return.Interrupt
-    }
+) -> bool needs { WorkflowVmBridge, std.sys.Clock } {
+    if wf_check_stop(st) { return false }
     let within_ceiling = std.sync.Shared.with_mutex<WfHostState, bool>(st, { mut s =>
         if s.agent_count >= WORKFLOW_MAX_AGENTS_PER_RUN {
             s.agent_ceiling_error = .Some("workflow exceeded the ${WORKFLOW_MAX_AGENTS_PER_RUN}-agent ceiling")
@@ -873,10 +872,15 @@ priv fn wf_handle_agent(
     })
     if !within_ceiling {
         wf_notify_cancel_once(st)
-        return ps.Return.Interrupt
+        return false
     }
-    let payload = wf_arg_string(args, 0)
-    let reply = WorkflowVmBridge.run_agent(payload)
+    true
+}
+
+priv fn wf_agent_ok(
+    st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
+    reply: WorkflowAgentBridgeReply,
+) -> bool needs { WorkflowVmBridge, std.sys.Clock } {
     if reply.fatal {
         let msg = reply.message.clone() ?? "workflow fatal error"
         std.sync.Shared.with_mutex<WfHostState, ()>(st, { mut s =>
@@ -884,11 +888,21 @@ priv fn wf_handle_agent(
             s.cancelled = true
         })
         wf_notify_cancel_once(st)
-        return ps.Return.Interrupt
+        return false
     }
     if wf_check_stop(st) {
-        return ps.Return.Interrupt
+        return false
     }
+    true
+}
+
+priv fn wf_handle_agent(
+    st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
+    args: Vec<ps.Value>,
+) -> ps.Return needs { WorkflowVmBridge, std.sys.Clock } {
+    if !wf_agent_slot(st) { return ps.Return.Interrupt }
+    let reply = WorkflowVmBridge.run_agent(wf_arg_string(args, 0))
+    if !wf_agent_ok(st, reply) { return ps.Return.Interrupt }
     ps.Return.Value { value: ps.str(wf_serialize_reply(reply)) }
 }
 
@@ -931,6 +945,20 @@ priv layer WfHost(move st: std.sync.Shared<std.sync.Mutex<WfHostState>>): ps.Hos
 pub fn execute_workflow_module(
     opts: WorkflowVmRunOptions,
 ) -> std.json.Value needs { WorkflowVmBridge, std.sys.Clock } fails { VmError } {
+    provide { WfDirectQueue } { wf_execute(opts, false)? }
+}
+
+/// Same sealed workflow API as [[execute_workflow_module]], suspending only `agent` and
+/// settling promises as children finish. The queue owns scheduling, cancellation and replay.
+pub fn execute_workflow_batch(
+    opts: WorkflowVmRunOptions,
+) -> std.json.Value needs { WorkflowAgentQueue, WorkflowVmBridge, std.sys.Clock } fails { VmError } {
+    wf_execute(opts, true)?
+}
+
+priv fn wf_execute(
+    opts: WorkflowVmRunOptions, batch: bool,
+) -> std.json.Value needs { WorkflowAgentQueue, WorkflowVmBridge, std.sys.Clock } fails { VmError } {
     if opts.cancelled || WorkflowVmBridge.is_cancelled() {
         WorkflowVmBridge.on_cancel()
         fail VmError.Cancelled
@@ -983,7 +1011,7 @@ pub fn execute_workflow_module(
         derive_prefixes: [],
         globals: move globals,
         bindings: [],
-        limits: computed.ps_limits,
+        limits: computed.ps_limits.clone(),
         std: .None,
         typescript: false,
     }
@@ -993,7 +1021,16 @@ pub fn execute_workflow_module(
     let shared = std.sync.Shared.new_mutex<WfHostState>(WfHostState { deadline_ns })
     let for_host = shared.share()
     let outcome = provide { WfHost(move for_host), ps.InternalSecrets } {
-        ps.run_pure(spec, script)
+        if batch {
+            let abi = shared.share()
+            provide { ps.NoOs, ps.NoCodeStore } {
+                provide { WfAgentCalls(move abi) } {
+                    wf_drive(shared, script.code, computed, max_memory_bytes)
+                }
+            }
+        } else {
+            ps.run_pure(spec, script)
+        }
     }
 
     let summary = std.sync.Shared.with_mutex<WfHostState, WfHostSummary>(shared, { mut s =>
@@ -1088,4 +1125,104 @@ priv fn wf_trim_unicode_view(s: str) -> view str {
         }
     }
     s[start..end]
+}
+
+/// A direct bridge can also be used with a single ready queue.
+priv layer WfDirectQueue: WorkflowAgentQueue needs { WorkflowVmBridge } {
+    let ready: std.sync.Mutex<std.BTreeMap<u64, WorkflowAgentBridgeReply>> = std.sync.Mutex.new(std.BTreeMap.new<u64, WorkflowAgentBridgeReply>())
+    fn submit(ticket: u64, payload: str) {
+        let reply = WorkflowVmBridge.run_agent(payload)
+        ready.with { mut q => q.insert(ticket, move reply) }
+    }
+    fn next() -> (u64, WorkflowAgentBridgeReply) fails { WorkflowBridgeError } {
+        let .Some(call) = ready.with { mut q => q.pop_first() } else { fail WorkflowBridgeError { message: "workflow has no pending agent" } }
+        call
+    }
+}
+
+/// Only the durable agent function may suspend. All other operations go to ps.NoOs.
+/// This is an opaque callback key above PsychoScript's reserved range, never a function pointer.
+priv const WF_AGENT_KEY: u64 = 0x1000
+priv layer WfAgentCalls(move st: std.sync.Shared<std.sync.Mutex<WfHostState>>): ps.OsAbi needs {
+    ps.OsAbi, WorkflowAgentQueue, WorkflowVmBridge, std.sys.Clock,
+} {
+    defer wf_release_host_state(move st)
+    fn invoke(fp: u64, _ud: u64, ticket: u64, _path: [u8], args: [u8], _lent: [u8], _kind: u32, mut _out: [u8]) -> i64 {
+        if fp != WF_AGENT_KEY || !wf_agent_slot(st) { return -101i64 }
+        let payload = try {
+            let raw = std.json.Cursor.new(args).decode<Vec<str>>()?
+            raw.get_cloned(0) ?? ""
+        } catch { std.json.Bad { .. } => return -101i64 }
+        WorkflowAgentQueue.submit(ticket, payload)
+        -100i64
+    }
+    ..
+}
+
+priv fn wf_drive(
+    st: std.sync.Shared<std.sync.Mutex<WfHostState>>,
+    source: str,
+    limits: ComputedLimits,
+    heap: u64,
+) -> ps.Outcome needs { WorkflowAgentQueue, WorkflowVmBridge, ps.Host, ps.OsAbi, ps.Secrets, ps.CodeStore, std.sys.Clock } {
+    let rt = ps.rt_new()
+    let lim = ps.diag_limits_default()
+    lim.has_timeout_ms = true
+    lim.timeout_ms = limits.timeout_ms
+    lim.has_max_heap_bytes = true
+    lim.max_heap_bytes = heap
+    lim.has_max_output_bytes = true
+    lim.max_output_bytes = limits.ps_limits.max_output_bytes ?? 1_048_576
+    lim.has_max_result_bytes = true
+    lim.max_result_bytes = heap
+    lim.max_source_bytes = source.len() + 2048
+    if limits.max_steps is .Some(n) {
+        lim.has_max_steps = true
+        lim.max_steps = n
+    }
+    if ps.rt_set_limits(mut rt, lim) is .Some(reason) { return wf_failed("InvalidLimit", reason) }
+    ps.rt_set_plan_mode(mut rt, true, WORKFLOW_CLOCK_DENY_MESSAGE, WORKFLOW_RANDOM_DENY_MESSAGE)
+    let prefix = "\"use strict\";\n"
+    for k in STRIPPED_GLOBALS { if k != "%import" { prefix.push("const $k = undefined;\n") } }
+    prefix.push("const console=undefined;\n")
+    prefix.push(source)
+    for k in [WF_HOST_CONSOLE_FN, WF_HOST_META_FN, WF_HOST_PHASE_FN, WF_HOST_LOG_FN] {
+        ps.rt_register_host_fn(mut rt, k, 1u32, ps.HOST_FLAG_BLOOD, 0, 0)
+    }
+    ps.rt_register_host_fn(mut rt, WF_HOST_AGENT_FN, 1u32, ps.HOST_FLAG_ASYNC | ps.HOST_FLAG_DURABLE, WF_AGENT_KEY, 0)
+    let outcome = ps.rt_eval_resumable_batch(mut rt, prefix)
+    // Suspension reports null. The sealed harness always returns a string, even for
+    // undefined. No snapshots, no parsing or copying pending calls on every completion.
+    while outcome.ok && outcome.value_json == "null" && !wf_check_stop(st) {
+        let (ticket, reply) = try { WorkflowAgentQueue.next()? } catch {
+            WorkflowBridgeError { message } => return wf_failed("HostFailure", message)
+        }
+        if !wf_agent_ok(st, reply) { break }
+        let answer = std.json.encode<str>(wf_serialize_reply(reply))
+        outcome = ps.rt_resume_call(mut rt, ticket, false, "", answer)
+    }
+    if !outcome.ok {
+        // Diagnostic kind constants are private to PsychoScript's resumable API.
+        let kind = match outcome.error.kind {
+            3 => "TimeoutExceeded"
+            4 => "SliceExceeded"
+            5 => "MemoryLimitExceeded"
+            6 => "StepExceeded"
+            _ => "ExecutionFailure"
+        }
+        return wf_failed(kind, outcome.error.message)
+    }
+    let payload = try { std.json.decode<str>(outcome.value_json)? } catch {
+        std.json.Bad { .. } => return wf_failed("ExecutionFailure", "workflow returned invalid JSON")
+    }
+    ps.Outcome { result: .Done { value: ps.str(payload) }, logs: [] }
+}
+
+priv fn wf_failed(kind: str, message: str) -> ps.Outcome {
+    ps.Outcome {
+        result: .Failed { error: ps.RunError {
+            kind: kind.clone(), message: message.clone(), line: 0, column: 0, located: false, suggestions: [],
+        } },
+        logs: [],
+    }
 }

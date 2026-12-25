@@ -1,0 +1,44 @@
+namespace agent_tools
+
+priv layer ScopeControl: AgentControl {
+    fn call(req: AgentRequest) -> Result<std.json.Value, str> {
+        let roots = if req.policy is .WorkspaceWrite { roots: places, .. } {
+            [loose.text(p.path) for p in places]
+        } else { [] }
+        .Ok(loose.object([
+            ("scoped", loose.flag(req.strictness.scoped)), ("backend", loose.flag(req.strictness.require_backend)),
+            ("mode", loose.text(req.policy.word())), ("online", loose.flag(req.policy.allows_network())), ("roots", loose.list(roots)),
+        ]))
+    }
+}
+
+test "spawning narrows the parent's sandbox for built-in roles and explicit scopes without raising its floor" {
+    provide { std.sys.Host, tool_core.NoHost, ScopeControl } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = config.canonicalize(tmp.path())
+        let dir_ws = config.join(dir, ".cowork/worktrees/managed")
+        std.sys.Fs.make_dir_all(config.join(dir_ws, "src"))?
+        let ctx = tool_core.Context.local(dir_ws, dir)
+        ctx.strictness.require_backend = true
+        for role in ["explorer", "reviewer", "research"] {
+            let response = child(ctx, .Spawn, loose.object([("message", loose.text("look")), ("role", loose.text(role))]))?
+            assert loose.string_at(response, "mode") == .Some("read-only")
+            assert response.get_view("online") is .Some(.Bool { value: false })
+        }
+        let input = std.json.Value.parse(r#"{"message":"fix","role":"worker","targetPaths":["src"]}"#)?
+        for policy in [ctx.policy.clone(), sandbox_core.Policy.FullAccess { network: false }] {
+            ctx.policy = policy.clone()
+            let info = child(ctx, .Spawn, input)?
+            assert loose.string_at(info, "mode") == .Some("workspace-write")
+            assert info.get_view("online") is .Some(.Bool { value: false })
+            assert info.get_view("scoped") is .Some(.Bool { value: true }) && info.get_view("backend") is .Some(.Bool { value: true })
+            assert loose.member(info, "roots") == .Some(loose.list([loose.text("${dir_ws}/src")]))
+        }
+        ctx.policy = .ReadOnly { network: true }
+        let result = child(ctx, .Spawn, input)?
+        assert loose.string_at(result, "mode") == .Some("read-only") && result.get_view("online") is .Some(.Bool { value: true })
+        ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: "${dir_ws}/docs" }], network: false }
+        assert (try child(ctx, .Spawn, input)).is_err()
+    }
+}

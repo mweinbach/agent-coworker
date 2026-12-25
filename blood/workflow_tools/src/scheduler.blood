@@ -1,0 +1,197 @@
+/// An isolate owns this state. It never runs on the workers. Every durable call gets a
+/// position at submission time and retains it through completion, progress and journal replay.
+namespace workflow_tools
+
+priv bundle QueueEffects = { std.sys.Fs, std.sys.Clock, Control, tool_core.Host }
+
+priv const MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024
+priv const CHECK_EVERY_NS: u64 = 25_000_000
+
+struct Staged {
+    ticket: u64,
+    position: u64,
+    digest: str,
+    return_null: bool,
+}
+
+struct Session {
+    book: Ledger,
+    tape: Tape,
+    hash: str,
+    route: Routing,
+    deadline: u64,
+    width: u64,
+    aborted: bool = false,
+    // Everything below is bounded by the VM's per-run call ceiling. Never block inside a VM
+    // host callback. Slots are filled as completions arrive, including a new call on a resumption.
+    early: std.BTreeMap<u64, (u64, js_vm.WorkflowAgentBridgeReply)> = std.BTreeMap.new<u64, (u64, js_vm.WorkflowAgentBridgeReply)>(),
+    jobs: std.BTreeMap<u64, Job> = std.BTreeMap.new<u64, Job>(),
+    live: std.BTreeMap<u64, Staged> = std.BTreeMap.new<u64, Staged>(),
+    running: u64 = 0,
+    inputs: u64 = 0,
+}
+
+priv fn Session.stop(s: Session) -> bool needs { tool_core.Host, std.sys.Clock } {
+    s.aborted || interrupted() || std.sys.Clock.now() >= s.deadline
+}
+
+priv fn Session.reject(mut s: Session, position: u64, message: str, allow_null: bool, terminal: bool) -> js_vm.WorkflowAgentBridgeReply needs {
+    tool_core.Host, std.sys.Clock
+} {
+    let note = clipped(message, 4000)
+    s.book.failed(position, note)
+    s.book.notify(false)
+    let hard = terminal || task_locked(note) || s.stop()
+    js_vm.WorkflowAgentBridgeReply {
+        ok: allow_null && !hard, fatal: hard, message: .Some(note),
+        value: if allow_null && !hard { .Some(.Null) } else { .None }, spent_usd: s.book.progress.spent_usd,
+    }
+}
+
+priv fn Session.success(s: Session, move output: std.json.Value) -> js_vm.WorkflowAgentBridgeReply {
+    js_vm.WorkflowAgentBridgeReply { ok: true, value: .Some(move output), spent_usd: s.book.progress.spent_usd }
+}
+
+priv fn Session.entry(s: Session, ticket: u64, index: u64, call: Call) -> Staged {
+    Staged { ticket, position: index, digest: call_digest(s.route, s.hash, call), return_null: call.opts.on_error == "null" }
+}
+
+priv fn Session.replay(mut s: Session, item: Staged, call: Call) -> Option<js_vm.WorkflowAgentBridgeReply> needs { QueueEffects } {
+    let .Some(saved) = s.tape.take(item.digest) else { return .None }
+    if !can_replay(s.route, call, saved.result) { return .None }
+    // Replayed calls cost the parent nothing. The original observation stays on the
+    // journal record, allowing a third run to resume from this one.
+    s.book.progress.agents[item.position].state = .Cached
+    s.book.progress.agents[item.position].usd_cost = .Some(0.0)
+    s.book.notify(false)
+    saved.index = item.position
+    if (try s.tape.append(saved)) is .Err(e) { return .Some(s.reject(item.position, e.message, false, true)) }
+    .Some(s.success(saved.result.clone()))
+}
+
+fn Session.submit(mut s: Session, ticket: u64, raw: str) needs { QueueEffects } {
+    let position = s.book.progress.agents.len()
+    let answer = s.admit(ticket, position, raw)
+    if answer is .Some(reply) { s.early.insert(position, (ticket, reply.clone())) }
+}
+
+priv fn Session.admit(mut s: Session, ticket: u64, index: u64, payload: str) -> Option<js_vm.WorkflowAgentBridgeReply> needs { QueueEffects } {
+    let fallback = "agent-${index + 1}"
+    if payload.len() > MAX_PAYLOAD_BYTES - s.inputs {
+        return .Some(js_vm.WorkflowAgentBridgeReply { ok: false, fatal: true, message: .Some("workflow exceeds the 64 MiB agent input budget") })
+    }
+    s.inputs += payload.len()
+    let call = parse_call(payload) catch {
+        tool_core.Error { message } => {
+            let i = s.book.push(fallback, s.book.progress.current_phase.clone())
+            return .Some(s.reject(i, "invalid agent() call: $message", false, false))
+        }
+    }
+    let phase = if call.opts.phase.is_some() { call.opts.phase.clone() } else { s.book.progress.current_phase.clone() }
+    let label = call.opts.label.clone() ?? fallback
+    let pos = s.book.push(label, phase)
+    if phase is .Some(p) && s.book.phase_error(p) is .Some(error) {
+        return .Some(s.reject(pos, "invalid agent() call: $error", false, false))
+    }
+    if s.book.dry {
+        s.book.progress.agents[pos].state = .Completed
+        s.book.progress.agents[pos].usd_cost = .Some(0.0)
+        return .Some(s.success(loose.text("[dry-run] $label")))
+    }
+    let item = s.entry(ticket, pos, call)
+    if s.replay(item, call) is .Some(reply) { return .Some(reply.clone()) }
+    s.live.insert(ticket, move item)
+    s.jobs.insert(pos, Job { ticket, position: pos, label, call })
+    .None
+}
+
+/// No child starts after its budget gate shuts. A finite hard stop sets width=1, so a
+/// completion is always charged before the next admission even for parallel([...]).
+priv fn Session.start(
+    mut s: Session, pending: std.sync.Channel<Job>,
+) -> Option<(u64, js_vm.WorkflowAgentBridgeReply)> needs { QueueEffects } {
+    while s.running < s.width && !s.jobs.is_empty() {
+        if s.stop() { break }
+        let .Some((pos, job)) = s.jobs.pop_first() else { break }
+        let ticket = job.ticket
+        if s.book.blocks() {
+            let _ = s.live.remove(ticket)
+            return .Some((ticket, s.reject(pos, "workflow budget exhausted", job.call.opts.on_error == "null", false)))
+        }
+        s.book.progress.agents[pos].state = .Running
+        s.running += 1
+        s.book.notify(false)
+        if pending.try_send(move job) is .Err(_) {
+            return .Some((ticket, s.reject(pos, "workflow child queue is closed", false, true)))
+        }
+    }
+    .None
+}
+
+priv fn Session.record(mut s: Session, cmd: Staged, payload: std.json.Value) needs { std.sys.Fs } fails { tool_core.Error } {
+    let row = s.book.progress.agents[cmd.position]
+    let item = js_vm.WorkflowJournalEntry {
+        index: cmd.position, digest: cmd.digest.clone(), phase: row.phase.clone(), label: .Some(row.label.clone()),
+        result: payload.clone(), agent_id: row.agent_id.clone(), usd_cost: row.usd_cost,
+    }
+    s.tape.append(item)?
+}
+
+priv fn Session.settle(mut s: Session, done: Done) -> (u64, js_vm.WorkflowAgentBridgeReply) needs { QueueEffects } fails { js_vm.WorkflowBridgeError } {
+    let .Some(cmd) = s.live.remove(done.ticket) else { fail js_vm.WorkflowBridgeError { message: "agent finished twice" } }
+    if cmd.position != done.position || cmd.position >= s.book.progress.agents.len() || s.running == 0 {
+        fail js_vm.WorkflowBridgeError { message: "invalid agent completion" }
+    }
+    s.running -= 1
+    let i = done.position
+    s.book.charge(done.cost)
+    s.book.progress.agents[i].usd_cost = done.cost
+    if s.stop() { fail js_vm.WorkflowBridgeError { message: "workflow cancelled" } }
+    let reply = match done.result {
+        .Ok(value) => {
+            tool_core.check_shape(value) catch { tool_core.Error { message } => return (done.ticket, s.reject(i, message, false, true)) }
+            s.book.progress.agents[i].state = .Completed
+            s.book.notify(false)
+            if (try s.record(cmd, value)) is .Err(err) { return (done.ticket, s.reject(i, err.message, false, true)) }
+            s.success(value.clone())
+        }
+        .Err(error) => {
+            let answer = s.reject(i, error.message, cmd.return_null, false)
+            if answer.ok && s.book.progress.agents[i].agent_id.is_some() {
+                if (try s.record(cmd, .Null)) is .Err(err) { return (done.ticket, s.reject(i, err.message, false, true)) }
+            }
+            answer
+        }
+    }
+    (done.ticket, move reply)
+}
+
+fn Session.receive_reply(
+    mut s: Session, pending: std.sync.Channel<Job>, events: std.sync.Channel<Event>,
+) -> (u64, js_vm.WorkflowAgentBridgeReply) needs { QueueEffects } fails { js_vm.WorkflowBridgeError } {
+    loop {
+        if s.stop() { fail js_vm.WorkflowBridgeError { message: "workflow cancelled" } }
+        if s.early.pop_first() is .Some((_, pair)) { return pair }
+        if s.start(pending) is .Some(pair) { return pair }
+        if s.running == 0 { fail js_vm.WorkflowBridgeError { message: "no pending workflow agent" } }
+        let ev = match events.recv_timeout(CHECK_EVERY_NS) {
+            .Ok(e) => e
+            .Err(.Timeout) => {
+                if s.book.dirty { s.book.notify(false) }
+                continue
+            }
+            .Err(.Closed) => fail js_vm.WorkflowBridgeError { message: "workflow agent channel closed" }
+        }
+        match ev {
+            .Started { index, id } => {
+                if index < s.book.progress.agents.len() {
+                    s.book.progress.agents[index].agent_id = .Some(id.clone())
+                    s.book.notify(index == 0)
+                }
+            }
+            .Spilled(note) => s.book.log(note)
+            .Finished(done) => return s.settle(done)?
+        }
+    }
+    fail js_vm.WorkflowBridgeError { message: "workflow cancelled" }
+}

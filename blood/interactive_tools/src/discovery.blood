@@ -1,0 +1,204 @@
+/// Discovery from the least to the most local. A later entry with the same exact name
+/// supersedes an earlier one. A broken skill is isolated to that installation.
+namespace interactive_tools
+
+/// The three tools only need names and descriptions. The session's skill manager may also
+/// need agent prompts and images, which can be much larger than the document itself.
+pub struct Discovery {
+    pub dirs: config.ConfigDirs,
+    pub advanced_memory: bool = false,
+    pub workflows_enabled: bool = false,
+    pub include_interface: bool = true,
+}
+
+pub fn Discovery.of_config(cfg: config.AgentConfig) -> Discovery {
+    Discovery { dirs: cfg.dirs.clone(), advanced_memory: cfg.advanced_memory, workflows_enabled: cfg.feature_flags.workflows }
+}
+
+pub fn is_builtin_skill_feature_gated(name: str, cfg: config.AgentConfig) -> bool {
+    gated(name, cfg.advanced_memory, cfg.feature_flags.workflows)
+}
+
+priv fn gated(name: str, memory: bool, workflows: bool) -> bool {
+    match name {
+        "task" => true
+        "memories" => !memory
+        "workflow" => !workflows
+        _ => false
+    }
+}
+
+priv struct Catalog {
+    skills: std.BTreeMap<str, DiscoveredSkill> = std.BTreeMap.new(),
+    offered: std.BTreeSet<str> = std.BTreeSet.new(),
+    advanced_memory: bool = false,
+    workflows_enabled: bool = false,
+    include_interface: bool = true,
+    /// Per turn, across all search paths. Count failures and overrides too.
+    entries_left: u64 = 8_192,
+    bytes_left: u64 = 67_108_864,
+}
+
+/// A folder and the authority of its entries. An anchor is required on every project root,
+/// including the root itself, and on every folder opened inside a plugin.
+priv struct Source {
+    root: str,
+    scope: protocol.SkillScope,
+    anchor: Option<str> = .None,
+    plugin: Option<str> = .None,
+    runtime_install: bool = false,
+    replaces_ours: bool = false,
+}
+
+/// Each root is a trusted setting or derived from one. A project cannot nominate a root
+/// outside its workspace (even by aliasing .cowork or the whole skills folder).
+priv fn Source.real(s: Source) -> Option<str> needs { std.sys.Fs } {
+    if s.root == "" || s.root.contains("\0") { return .None }
+    let .Some(anchor) = s.anchor else { return real_dir(s.root) }
+    if !strictly_within(anchor, s.root) { return .None }
+    confine_skill_dir(anchor, s.root)
+}
+
+priv fn Source.directory(s: Source, root: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(real) = real_dir(dir) else { return .None }
+    if skill_dir_must_stay_in_root(s.scope) && !strictly_within(root, real) { return .None }
+    if s.anchor is .Some(anchor) && !strictly_within(anchor, real) { return .None }
+    .Some(real)
+}
+
+priv fn Catalog.spend(mut c: Catalog, n: u64) fails { tool_core.Error } {
+    if n > c.bytes_left { fail tool_core.error("The skill catalog exceeds the 64 MiB discovery budget.") }
+    c.bytes_left -= n
+}
+
+priv fn Catalog.read(mut c: Catalog, src: Source, real: str, entry: str, switches: mcp_core.Overrides) -> Option<DiscoveredSkill>
+    needs { std.sys.Fs, tool_core.Host, tool_files.FileSys } fails { tool_core.Error } {
+    let path = config.join(real, "SKILL.md")
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { return .None }
+    if !(meta.kind is .File) || meta.len > MAX_SKILL_TEXT { return .None }
+    c.spend(meta.len)?
+    let .Ok(raw) = try read_confined_text_file(real, path) else { return .None }
+    if raw.len() > meta.len { c.spend(raw.len() - meta.len)? }
+    let display = if src.plugin.is_some() { real.clone() } else { entry.clone() }
+    let strict = !(src.scope is .BuiltIn)
+    let .Ok(skill) = try parse_document(display, config.join(display, "SKILL.md"), raw, src.scope, strict) else { return .None }
+    if src.scope is .BuiltIn {
+        if gated(skill.name, c.advanced_memory, c.workflows_enabled) { return .None }
+        let _ = c.offered.insert(skill.name.clone())
+    }
+    if src.runtime_install && replaced_by(c.offered, skill.name).is_some() && is_runtime_installation(real, skill.name) { return .None }
+    if src.plugin is .Some(plugin) {
+        let override = switches.skills.get_cloned(mcp_core.override_key(plugin, skill.raw_name))
+        if override == .Some(false) || (src.replaces_ours && override.is_none() && replaced_by(c.offered, skill.raw_name).is_some()) { return .None }
+        skill.plugin_id = .Some(plugin.clone())
+        skill.plugin_name = .Some(plugin.clone())
+        skill.name = "${plugin}:${skill.raw_name}"
+    }
+    // Pin the actual folder across the later load. Re-resolving this as the root of an
+    // agents/ scan would give an intervening link a chance to redefine "inside".
+    skill.canonical_dir = .Some(real.clone())
+    // Also charge retained data. Aliases and comma-separated lists can make a short
+    // source produce large entries, and a plugin name can be repeated many times.
+    c.spend(skill.name.len() + skill.description.len() + skill.dir_path.len() + skill.skill_md_path.len()
+        + (skill.license ?? "").len() + (skill.compatibility ?? "").len() + (skill.allowed_tools ?? "").len())?
+    for trigger in skill.triggers { c.spend(24 + trigger.len())? }
+    for (key, text) in skill.metadata.entries_cloned() { c.spend(48 + key.len() + text.len())? }
+    if c.include_interface {
+        skill.interface = agent_files(real, mut c.bytes_left)
+        if skill.interface is .Some(info) { c.spend((info.icon_small ?? "").len() + (info.icon_large ?? "").len())? }
+    }
+    .Some(skill)
+}
+
+priv fn Catalog.scan(mut c: Catalog, src: Source, switches: mcp_core.Overrides)
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let .Some(root) = src.real() else { return }
+    // Never fall back to a lower priority skill when a catalog failed partway through.
+    let dirs = tool_files.list_names(root, c.entries_left)?
+    c.entries_left -= dirs.len()
+    dirs.sort()
+    for name in dirs {
+        tool_core.check_cancelled()?
+        if src.plugin.is_none() && name.starts_with(".") { continue }
+        let entry = config.join(root, name)
+        let .Some(real) = src.directory(root, entry) else { continue }
+        if c.read(src, real, entry, switches)? is .Some(s) { c.skills.insert(s.name.clone(), s) }
+    }
+}
+
+priv fn Catalog.projects(mut c: Catalog, work: str, agents: str, cowork: str)
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let .Some(anchor) = real_dir(work) else { return }
+    for dot in [config.join(work, ".claude"), agents.clone(), cowork.clone()] {
+        let skills = config.join(dot, "skills")
+        // A workspace entered through a symlink still has the original project as its boundary.
+        if !strictly_within(work, skills) { continue }
+        let .Some(dir) = confine_skill_dir(anchor, skills) else { continue }
+        c.scan(Source { root: dir, anchor: .Some(anchor.clone()), scope: .Project }, mcp_core.Overrides {})?
+    }
+}
+
+priv fn Catalog.plugins(mut c: Catalog, dirs: config.ConfigDirs)
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let plugins = mcp_files.find_plugins(dirs)
+    tool_core.check_cancelled()?
+    let workspace = real_dir(dirs.working)
+    for scope in [protocol.InstallScope.User, .Workspace] {
+        let switches = mcp_files.saved_overrides(dirs, scope)
+        for plugin in plugins.plugins {
+            tool_core.check_cancelled()?
+            if plugin.scope != scope || !plugin.enabled { continue }
+            if plugin.name.len() > 256 || plugin.name.starts_with("@") || plugin.name.contains(":") { continue }
+            let .Some(root) = real_dir(plugin.root) else { continue }
+            if scope is .Workspace {
+                let .Some(ws) = workspace else { continue }
+                if !strictly_within(ws, root) { continue }
+            }
+            let old = is_predecessor_plugin(plugin)
+            for dir in plugin.skills {
+                c.scan(Source {
+                    root: dir.clone(), anchor: .Some(root.clone()), plugin: .Some(plugin.name.clone()), replaces_ours: old,
+                    scope: if scope is .Workspace { .Project } else { .User },
+                }, switches)?
+            }
+        }
+    }
+}
+
+pub fn Discovery.discover(d: Discovery) -> std.BTreeMap<str, DiscoveredSkill>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let catalog = Catalog {
+        advanced_memory: d.advanced_memory, workflows_enabled: d.workflows_enabled, include_interface: d.include_interface,
+    }
+    let none = mcp_core.Overrides {}
+    if builtins_at(d.dirs) is .Some(root) { catalog.scan(Source { root, scope: .BuiltIn }, none)? }
+    catalog.scan(Source { root: config.join(d.dirs.user_agents, "skills"), scope: .Global }, none)?
+    catalog.scan(Source { root: d.dirs.user.skills.clone(), scope: .Global, runtime_install: true }, none)?
+    catalog.plugins(d.dirs)?
+    catalog.projects(d.dirs.working, d.dirs.workspace_agents, d.dirs.project_cowork)?
+    tool_core.check_cancelled()?
+    catalog.skills
+}
+
+pub fn discover_skills_for_config(cfg: config.AgentConfig) -> std.BTreeMap<str, DiscoveredSkill>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    Discovery.of_config(cfg).discover()?
+}
+
+fn standalone(bundled_skills_dir: Option<str>, cowork_home: str, working_directory: str, settings: Catalog) -> std.BTreeMap<str, DiscoveredSkill>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let catalog = settings.clone()
+    let none = mcp_core.Overrides {}
+    if bundled_skills_dir is .Some(root) { catalog.scan(Source { root: root.clone(), scope: .BuiltIn }, none)? }
+    catalog.scan(Source { root: config.join(cowork_home, "skills"), scope: .Global }, none)?
+    catalog.projects(working_directory, config.join(working_directory, ".agents"), config.join(working_directory, ".cowork"))?
+    tool_core.check_cancelled()?
+    catalog.skills
+}
+
+pub fn discover_skills(bundled_skills_dir: Option<str>, cowork_home: str, working_directory: str) -> std.BTreeMap<str, DiscoveredSkill>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    standalone(bundled_skills_dir, cowork_home, working_directory, Catalog {})?
+}

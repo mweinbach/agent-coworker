@@ -1,0 +1,119 @@
+/// The harness owns all interaction with the user. It should retain a secret answer only at
+/// the UI boundary and reply with a placeholder. Never pass its value, an unknown answer or
+/// an error message from that boundary into a model result.
+namespace interactive_tools
+
+pub const SKIP_TOKEN: str = "[skipped]"
+pub const REDACTED: str = "[redacted]"
+
+priv struct Question {
+    id: str,
+    is_secret: bool,
+    value: std.json.Value,
+}
+
+priv fn choice(o: std.json.Value, shorthand: bool) -> std.json.Value fails { tool_core.Error } {
+    let text = if shorthand { o.as_str() } else { loose.string_at(o, "label") }
+    let label = text ?? fail tool_core.error("Each option must have a label.")
+    let option = std.json.object()
+    option.push("label", loose.text(label))
+    if !shorthand && loose.string_at(o, "description") is .Some(d) { option.push("description", loose.text(d)) }
+    option.finish()
+}
+
+priv fn flag_at(item: std.json.Value, key: str) -> bool fails { tool_core.Error } {
+    let .Some(value) = item.get_view(key) else { return false }
+    value.as_bool() ?? fail tool_core.error("${key} must be a boolean.")
+}
+
+/// Rebuild the known fields, as this value goes to a client. In particular an unknown key
+/// on a shorthand request must not be able to turn off secret input for a structured one.
+priv fn question_of(item: std.json.Value, shorthand: bool) -> Question fails { tool_core.Error } {
+    let question = trimmed(loose.string_at(item, "question")) ?? fail tool_core.error(
+        if shorthand { "Either 'question' or 'questions' must be provided." } else { "question text must not be empty" })
+    let id = if shorthand { "question" } else { trimmed(loose.string_at(item, "id")) ?? question.clone() }
+    let secret = flag_at(item, "isSecret")?
+    let o = std.json.object()
+    o.push("id", loose.text(id))
+    o.push("question", loose.text(question))
+    o.push("isSecret", loose.flag(secret))
+    o.push("isOther", loose.flag(!shorthand && flag_at(item, "isOther")?))
+    if !shorthand && loose.string_at(item, "header") is .Some(header) { o.push("header", loose.text(header)) }
+    if item.get_view("options") is .Some(opts) && !opts.is_null() {
+        if !opts.is_array() { fail tool_core.error("Expected a list of options.") }
+        let options: Vec<std.json.Value> = []
+        for option in loose.items_of(opts) { options.push(choice(option, shorthand)?) }
+        o.push("options", loose.list(options))
+    }
+    Question { id, is_secret: secret, value: o.finish() }
+}
+
+priv fn questions_of(args: std.json.Value) -> (Vec<Question>, bool) fails { tool_core.Error } {
+    let single = loose.value_at(args, "question").is_some()
+    let many = loose.value_at(args, "questions")
+    if single && many.is_some() { fail tool_core.error("Use either `question` or `questions`, not both.") }
+    if !single && loose.value_at(args, "options").is_some() { fail tool_core.error("`options` is only valid with `question`.") }
+    let .Some(group) = many else { return ([question_of(args, true)?], true) }
+    if !group.is_array() || group.len() < 1 || group.len() > 4 { fail tool_core.error("questions must contain between 1 and 4 items.") }
+    let out: Vec<Question> = []
+    for item in loose.items_of(group) {
+        let q = question_of(item, false)?
+        if out.any({ before => before.id == q.id }) { fail tool_core.error("Structured ask questions must have unique answer keys.") }
+        out.push(q)
+    }
+    (out, false)
+}
+
+priv fn stopped(message: str) -> tool_core.Error needs { tool_core.Host } {
+    tool_core.Host.stop_after_step()
+    tool_core.error(message)
+}
+
+priv fn check_question_cancelled() needs { tool_core.Host } fails { tool_core.Error } {
+    if tool_core.Host.cancelled() { fail stopped(tool_core.ABORTED) }
+}
+
+priv fn dismissed(reply: std.json.Value) -> bool {
+    for key in ["skipped", "cancelled", "dismissed"] {
+        if reply.get_view(key) is .Some(b) && b.as_bool() == .Some(true) { return true }
+    }
+    false
+}
+
+/// The only answers allowed back are strings for ids we sent. Rebuild instead of modifying the
+/// reply: an extra field, duplicated key or a diagnostic may also contain an unmasked answer.
+priv fn answers_for(qs: Vec<Question>, reply: std.json.Value, single: bool) -> tool_core.Output needs { tool_core.Host } {
+    let all = dismissed(reply)
+    let answers = std.json.object()
+    let first = ""
+    let skipped = true
+    for q in qs {
+        let answer = SKIP_TOKEN
+        if !all && reply.get_view("answers") is .Some(map) && map.get_view(q.id) is .Some(v) && v.as_str_view() is .Some(text) && !text.trim_view().is_empty() {
+            if text != SKIP_TOKEN {
+                skipped = false
+                answer = if q.is_secret { REDACTED } else { text.to_owned() }
+            }
+        }
+        if single { first = answer } else { answers.push(q.id, loose.text(answer)) }
+    }
+    if skipped { tool_core.Host.stop_after_step() }
+    let field = if single { ("answer", loose.text(first)) } else { ("answers", answers.finish()) }
+    .Json(loose.object([field, ("skipped", loose.flag(skipped))]))
+}
+
+fn ask(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output needs { tool_core.Host } fails { tool_core.Error } {
+    check_question_cancelled()?
+    if !ctx.can_ask { fail tool_core.error("AskUserQuestion is unavailable because no interactive client handler is attached.") }
+    let (qs, single) = questions_of(args)?
+    let request = loose.object([("questions", loose.list([q.value.clone() for q in qs]))])
+    check_question_cancelled()?
+    let reply = tool_core.Host.ask(request)
+    check_question_cancelled()?
+    let .Ok(value) = reply else { fail stopped("The question was dismissed.") }
+    // Bound the reply before looking up the requested keys. No host diagnostics leave this layer.
+    if (try tool_core.check_shape(value)).is_err() {
+        fail stopped("The answer could not be read.")
+    }
+    answers_for(qs, value, single)
+}

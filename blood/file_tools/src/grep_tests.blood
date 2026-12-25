@@ -1,0 +1,98 @@
+namespace file_tools
+
+priv fn sample_workspace(ctx: tool_core.Context, git: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in [".venv", "ignored", "node_modules/p", "src"] { std.sys.Fs.make_dir_all(config.join(ctx.cwd, path))? }
+    if git { std.sys.Fs.make_dir_all(config.join(ctx.cwd, ".git"))? }
+    for (path, content) in [
+        (".gitignore", "ignored/\n*.log\n"),
+        ("a.ts", "needle top\n"),
+        (".env", "needle env\n"),
+        (".venv/x.ts", "needle venv\n"),
+        ("ignored/y.ts", "needle ignored\n"),
+        ("z.log", "needle log\n"),
+        ("node_modules/p/n.ts", "needle nm\n"),
+        ("src/b.ts", "l1\nneedle b\nl3\n"),
+        ("src/.hidden.ts", "needle hidden\n"),
+    ] { std.sys.write_text(config.join(ctx.cwd, path), content)? }
+}
+
+test "search_tools_ts_parity: rg hidden files, git ignores, fileGlob overrides and absolute file names" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-grep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        sample_workspace(ctx, true)?
+        let root = ctx.cwd
+        let out = output(ctx, "grep", r#"{"pattern":"needle"}"#)?
+        std.test.assert_eq("default", out, "$root/a.ts:1:needle top\n$root/node_modules/p/n.ts:1:needle nm\n$root/src/b.ts:2:needle b\n")
+        let ts = output(ctx, "grep", r#"{"pattern":"needle","fileGlob":"*.ts"}"#)?
+        std.test.assert_eq("override", ts, "$root/a.ts:1:needle top\n$root/node_modules/p/n.ts:1:needle nm\n$root/src/.hidden.ts:1:needle hidden\n$root/src/b.ts:2:needle b\n")
+        assert output(ctx, "grep", r#"{"pattern":"needle","fileGlob":"*.log"}"#)? == "$root/z.log:1:needle log\n"
+        let all = output(ctx, "grep", r#"{"pattern":"needle","fileGlob":"**/*"}"#)?
+        for rel in [".env", ".venv/x.ts", "ignored/y.ts", "z.log", "src/.hidden.ts", "a.ts"] {
+            assert all.contains("$root/$rel:1:")
+        }
+        let grouped = output(ctx, "grep", r#"{"pattern":"needle (top|b)","contextLines":1}"#)?
+        assert grouped == "$root/a.ts:1:needle top\n--\n$root/src/b.ts-1-l1\n$root/src/b.ts:2:needle b\n$root/src/b.ts-3-l3\n"
+    }
+}
+
+test "search_tools_ts_parity: explicit files, scoped ignore files, .rgignore and credentials" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        sample_workspace(ctx, false)?
+        let initial = output(ctx, "grep", r#"{"pattern":"needle"}"#)?
+        assert initial.contains("/ignored/y.ts:1:") && initial.contains("/z.log:1:")
+        assert !initial.contains("/.env:") && !initial.contains("/.venv/")
+        let source = config.join(ctx.cwd, "src")
+        for dir in [".GIT", ".SSH", ".aWs", ".GNUPG", ".kube", ".azure", ".cowork/auth"] {
+            let inner = config.join(ctx.cwd, dir)
+            std.sys.Fs.make_dir_all(inner)?
+            std.sys.write_text(config.join(inner, "test.ts"), "private marker")?
+        }
+        assert output(ctx, "grep", r#"{"pattern":"private marker","fileGlob":"**/*"}"#)? == "No matches found."
+        assert output(ctx, "grep", r#"{"pattern":"needle","path":".env","fileGlob":"*.nope"}"#)? == "1:needle env\n"
+        std.sys.write_text(config.join(ctx.cwd, ".ignore"), "*.ts\n!src/b.ts\n")?
+        std.sys.write_text(config.join(source, ".rgignore"), "b.ts\n!.hidden.ts\n")?
+        let selected = output(ctx, "grep", r#"{"pattern":"needle","path":"src"}"#)?
+        assert selected == "$source/.hidden.ts:1:needle hidden\n"
+        assert output(ctx, "grep", r#"{"pattern":"needle","path":"src","fileGlob":"!b.ts"}"#)? == selected
+        assert output(ctx, "grep", r#"{"pattern":"(?i)^NEEDLE","path":"src/b.ts","fileGlob":"["}"#)? == "2:needle b\n"
+        assert (try output(ctx, "grep", r#"{"pattern":"bad","fileGlob":"[abc"}"#)).is_err()
+    }
+}
+
+test "search_tools_ts_parity: context up to 50, no cap on the number of hits, NUL and BOMs" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
+        let tmp = std.r#test.TempDir.with_prefix("file-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = workspace(tmp.path())?
+        let body = ""
+        let want = "1:hit 1\n"
+        for i in 1..=120 {
+            body.push(if i == 1 || i == 120 { "hit $i\n" } else { "line $i\n" })
+            if i > 1 && i <= 51 || i >= 70 && i < 120 { want.push("$i-line $i\n") }
+            if i == 51 { want.push("--\n") }
+        }
+        want.push("120:hit 120\n")
+        let file = config.join(ctx.cwd, "ctx.txt")
+        std.sys.write_text(file, body)?
+        assert output(ctx, "grep", r#"{"pattern":"hit","path":"ctx.txt","contextLines":50}"#)? == want
+        for bad in [
+            r#"{"pattern":"hit","contextLines":51}"#, r#"{"pattern":"hit","timeoutSeconds":601}"#, r#"{"pattern":"hit","timeoutSeconds":0}"#,
+        ] { assert (try output(ctx, "grep", bad)).is_err() }
+        std.sys.write_text(file, "match\n".repeat(800))?
+        let hits = output(ctx, "grep", r#"{"pattern":"^match","path":"ctx.txt","timeoutSeconds":600}"#)?
+        assert std.text.count(hits, ":match\n") == 800
+        std.sys.Fs.write(file, [255, 254, 'a', 0, 10, 0, 0, 0])?
+        assert output(ctx, "grep", r#"{"pattern":"a","path":"ctx.txt"}"#)? == "No matches found."
+        for e in [Encoding.Utf8Bom, Encoding.Little, Encoding.Big] {
+            let style = Style { encoding: e, crlf: true }
+            std.sys.Fs.write(file, style.encode("needle first\nA\nline 🌍\n", false))?
+            let text = output(ctx, "grep", r#"{"pattern":"^NEEDLE|🌍","caseSensitive":false,"path":"ctx.txt"}"#)?
+            assert text == "1:needle first\r\n3:line 🌍\r\n"
+        }
+    }
+}

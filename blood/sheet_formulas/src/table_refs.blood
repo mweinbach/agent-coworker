@@ -318,7 +318,8 @@ fn LostColumn.narrowed(lost: LostColumn, r: Reference) -> Option<Reference> {
     let to = if is_near { old + 1 } else { old - 1 }
     let new = r
     new.first.col = replaced(r.first.col, old, to)
-    if r.last is .Some(last) {
+    if r.last is .Some(found) {
+        let last = found
         last.col = replaced(last.col, old, to)
         new.last = .Some(last)
     }

@@ -1,0 +1,90 @@
+namespace tools
+
+priv fn call(id: str, name: str, raw: str) -> tool_catalog.Call {
+    let args = std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null }
+    tool_catalog.Call { id: id.clone(), name: name.clone(), args }
+}
+
+priv fn local() -> Setup {
+    Setup {
+        ctx: workspace(), settings: protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto },
+        endpoint: inference.Endpoint { provider: .Openai, url: "", model: "local" },
+    }
+}
+
+test "direct calls use the actual checked workspace, preserve order and reject unregistered helpers" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("dispatcher")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let setup = local()
+        setup.ctx = tool_core.Context.local(tmp.path(), tmp.path())
+        setup.ctx.allowed_tools = .Some(["glob", "read", "grep"])
+        setup.ctx.read_roots = [setup.ctx.cwd.clone()]
+        setup.ctx.strictness.yolo = true
+        std.sys.Fs.write(config.join(tmp.path(), "example.txt"), b"Here is a needle.\n")?
+        provide { sandbox.SandboxSys } {
+            provide { sandbox.KeptSandboxState(setup.ctx.env) } {
+                provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
+                    provide { NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                        let ok = with_turn<bool>(setup) { turn =>
+                            let calls = [
+                                call("r", "read", r#"{"path":"example.txt"}"#),
+                                call("g", "glob", r#"{"pattern":"*.txt"}"#),
+                                call("bad", "read", r#"{"filePath":false}"#),
+                                call("w", "write", r#"{"filePath":"example.txt","content":"changed"}"#),
+                                call("helper", "toolCall", r#"{"name":"write","arguments":{}}"#),
+                                call("mcp", "mcpCall", "{}"),
+                            ]
+                            let out = turn.replies(calls)
+                            if out.len() != calls.len() || turn.offer.definitions.len() != 3 { return false }
+                            let .Ok(read) = out[0].answer else { return false }
+                            let .Ok(glob) = out[1].answer else { return false }
+                            for i in 0..out.len() {
+                                if out[i].id != calls[i].id || (i >= 2 && out[i].answer.is_ok()) { return false }
+                            }
+                            if turn.provider_call(calls[0]).is_ok() { return false }
+                            if turn.pending() || !turn.activated().is_empty() { return false }
+                            let request = inference.StepRequest { model: "offline", turn_id: "test" }
+                            turn.attach(mut request)
+                            if request.tools.len() != 3 { return false }
+                            read.value().encode().contains("needle") && glob.value().encode().contains("example.txt")
+                        }?
+                        assert ok
+                        let how = setup.settings
+                        how.code_mode = true
+                        how.deferred_tool_search = true
+                        setup.settings = how
+                        let ran = with_turn<bool>(setup) { turn =>
+                            if !turn.offer.instructions.contains("codeMode") { return false }
+                            let nested = call("vm", "codeMode", r#"{"code":"return await tools.read(\"example.txt\")"}"#)
+                            let replies = turn.replies([nested.clone()])
+                            if replies.len() != 1 || turn.pending() || !turn.activated().is_empty() { return false }
+                            let .Ok(value) = replies[0].answer else { return false }
+                            value.value().encode().contains("needle")
+                        }?
+                        assert ran
+                        setup.ctx.allowed_tools = .None
+                        how.code_mode = false
+                        setup.settings = how
+                        let found = with_turn<bool>(setup) { turn =>
+                            if !turn.offer.instructions.contains("toolSearch") { return false }
+                            let .Some(target) = turn.offer.plan.behind.get_cloned(0) else { return false }
+                            let denied = call("guess", target, "{}")
+                            let requests = [
+                                call("search", "toolSearch", loose.object([("query", loose.text(target))]).encode()),
+                                call("inner", "toolCall", r#"{"name":"read","arguments":{}}"#),
+                            ]
+                            let replies = turn.replies(requests)
+                            if replies.len() != 2 || !turn.activated().contains(target) { return false }
+                            if replies[0].answer.is_err() || replies[1].answer.is_ok() { return false }
+                            // Activation records discovery. It can't open a direct route outside this plan.
+                            let back = turn.replies([denied.clone()])
+                            back.len() == 1 && back[0].answer.is_err()
+                        }?
+                        assert found
+                    }
+                }
+            }
+        }
+    }
+}

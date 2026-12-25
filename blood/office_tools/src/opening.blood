@@ -1,0 +1,123 @@
+/// Passwords are deliberately a capability of the caller, independent of the file write policy.
+/// Unlock in memory only. Keep the original path beside the bytes for approval and version checks.
+namespace office_tools
+
+@derive(Copy, Eq)
+enum Family { Word, Book, Slides }
+
+fn family_of(path: str) -> Family fails { tool_core.Error } {
+    // Use the same set of workbook names as the grid. A grid session resolves its own paths.
+    // Here all reads and writes still have to go through tool_files.
+    if spreadsheet_files.read_kind(path).is_some() { return .Book }
+    match extension(path) {
+        "docx" | "docm" | "dotx" | "dotm" | "doc" | "rtf" | "odt" | "fodt" | "ott" | "xml" | "html" | "htm" | "mht" | "mhtml" => .Word
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" | "odp" | "otp" | "fodp" => .Slides
+        "pdf" => fail tool_core.error("The file is already a PDF.")
+        _ => fail tool_core.error("Use a Word document, workbook or PowerPoint presentation, such as .docx, .odt, .xlsx, .csv, .pptx or .odp.")
+    }
+}
+
+fn opening_password(path: str) -> str needs { Access, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let answer = Access.password(path, "open Office file")
+    tool_core.check_cancelled()?
+    answer ?? fail tool_core.error("The file needs a password from the user. Ask the user to unlock it privately in Cowork.")
+}
+
+fn opening_failed() -> tool_core.Error {
+    tool_core.error("Cowork could not open this file with the supplied password. Have the user check it privately.")
+}
+
+/// Office can also wrap a file with its own lock. Keep that original intact too.
+fn BookSource.open_package(mut s: BookSource, progress: office_files.Progress) needs { Access, tool_core.Host } fails { tool_core.Error } {
+    let made = office_locks.unlock_package_with_notes(s.bytes, .None, progress) catch { office_locks.Error { .. } => {
+        let secret = opening_password(s.path)?
+        office_locks.unlock_package_with_notes(s.bytes, .Some(secret), progress) catch { office_locks.Error { .. } => fail opening_failed() }
+    } }
+    let office_locks.Unlocked { bytes, notes } = move made
+    if office_locks.is_locked_package(bytes) { fail tool_core.error("A locked file within another locked file is not supported.") }
+    s.bytes = bytes
+    s.locked = true
+    s.notes = notes
+    s.notes.push("The new file has no password.")
+}
+
+fn BookSource.unlock_as(mut s: BookSource, family: Family) needs { Access, std.sys.Clock, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let progress = office_files.Progress.new()
+    if office_locks.is_locked_package(s.bytes) { s.open_package(progress)? }
+    match family {
+        .Word => {
+            if doc_older.is_locked(s.bytes) || doc_odt.is_locked(s.bytes) {
+                let password = opening_password(s.path)?
+                let made = documents.unlock(s.bytes, password, progress) catch { documents.Error { .. } => fail opening_failed() }
+                s.bytes = move made.bytes
+                s.notes = made.notes
+                s.locked = true
+            }
+        }
+        .Slides => {
+            if presentations.is_old(s.bytes) {
+                let date = today()
+                let opened = try presentations.open(s.bytes, date)
+                if opened is .Err(e) {
+                    if !e.needs_password() { fail tool_core.error(e.message) }
+                    let password = opening_password(s.path)?
+                    let made = provide { drawing_fonts.FontFiles.Nothing } {
+                        let fonts = text_fonts()
+                        presentations.unlock(mut fonts, s.bytes, password, date, progress) catch { presentations.Error { .. } => fail opening_failed() }
+                    }
+                    s.bytes = move made.bytes
+                    s.notes = made.notes
+                    s.locked = true
+                }
+            }
+        }
+        .Book => {
+            // Look for locked streams by content. A spreadsheet named .xlsx can be OpenDocument.
+            let locked = if office_files.is_zip(s.bytes) {
+                let package = office_files.Package.open(s.bytes.clone(), .Sheet) catch {
+                    office_files.Error { message } => fail tool_core.error(message)
+                }
+                office_locks.is_locked_open_document(package)
+            } else if office_files.is_compound(s.bytes) || extension(s.path) == "xls" {
+                // In older XLS files only conversion can see a lock in one of the streams.
+                let made = try workbooks.convert(s.bytes.clone(), s.path, .Keep, progress)
+                made is .Err(e) && e.needs_password()
+            } else { false }
+            if locked {
+                let password = opening_password(s.path)?
+                let own = provide { drawing_fonts.FontFiles.Nothing } {
+                    let fonts = text_fonts()
+                    workbooks.unlock(std.mem.take(mut s.bytes), s.path, password, .Keep, progress, mut fonts) catch { workbooks.Error { .. } => fail opening_failed() }
+                }
+                s.bytes = move own.bytes
+                s.notes = own.notes
+                s.locked = true
+            }
+        }
+    }
+    if s.locked && s.in_place { fail tool_core.error("The file has a password. Pass 'output' with a new name. The original stays locked.") }
+    s.require_copy_consent()?
+    tool_core.check_cancelled()?
+}
+
+fn untrusted_read(path: str, message: str) -> tool_core.Error { tool_core.error("Could not read ${file_name(path)}: $message") }
+
+/// For `read` and `grep`. Pass only bytes from a checked read and their full path. The caller
+/// marks the result as untrusted, for instance by [[file_text]]. No other file is opened.
+pub fn to_text(move bytes: Vec<u8>, path: str) -> str
+needs { std.sys.Clock, tool_core.Host, Access } fails { tool_core.Error } {
+    if bytes.len() > MAX_OFFICE_BYTES { fail untrusted_read(path, "it is larger than the 100 MiB limit.") }
+    let family = family_of(path)?
+    let file = BookSource { path: path.clone(), bytes }
+    file.unlock_as(family)?
+    let progress = office_files.Progress.new()
+    let raw = match family {
+        .Word => documents.to_text(file.bytes) catch { documents.Error { message, .. } => fail untrusted_read(path, message) }
+        .Book => workbooks.to_text(move file.bytes, path, clock(), progress) catch { workbooks.Error { message } => fail untrusted_read(path, message) }
+        .Slides => presentations.to_text(file.bytes, today(), progress) catch { presentations.Error { message, .. } => fail untrusted_read(path, message) }
+    }
+    tool_core.check_cancelled()?
+    with_notes(raw, file.notes)
+}

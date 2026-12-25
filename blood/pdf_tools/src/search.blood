@@ -1,0 +1,297 @@
+/// One interpretation of a query for find, replace, highlight and redaction. Ids bind
+/// matches to a revision. Offsets in files and in regex are bytes, ids count characters.
+namespace pdf_tools
+
+const MAX_HITS: u64 = 10000
+struct Hit {
+    page: u64, from: u64, until: u64, lo: u64, hi: u64, boxes: Vec<Box>,
+}
+fn Hit.id(h: Hit, revision: str) -> str { "$revision.${h.page + 1}.${h.from}.${h.until}" }
+
+fn standard_pattern(tag: str) -> str fails { tool_core.Error } {
+    match tag {
+        "email" => r"[a-z0-9][a-z0-9._%+\-]*@[a-z0-9][a-z0-9.-]*\.[a-z]{2,}",
+        "phone" => r"\+?\(?[0-9][0-9(). -]{4,22}[0-9]",
+        "iban" => r"[a-z]{2}[0-9]{2}(?: ?[a-z0-9]){11,40}",
+        "card" => r"[2-6](?:[ -]?[0-9]){12,18}",
+        "date" => r"[0-9]{1,4}[./-][0-9]{1,2}[./-][0-9]{1,4}|(?:[0-9]{1,2}(?:st|nd|rd|th)?[ -])?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? [0-9]{1,4}(?:,? [0-9]{4})?",
+        "url" => r#"(?:https?://|ftp://|www\.)[^\s<>"'\x60]+"#,
+        _ => fail tool_core.error("Unknown pattern. Use email, phone, iban, card, date or url."),
+    }
+}
+
+fn check_candidate(candidate: str, tag: str) -> bool {
+    if tag == "email" { return candidate.len() <= 254 && !candidate.contains("..") && !candidate.contains(".@") }
+    if tag == "card" || tag == "phone" {
+        let digits: Vec<u32> = [c - '0' for c in candidate.chars() if c >= '0' && c <= '9']
+        if tag == "phone" { return digits.len() >= 7 && digits.len() <= 15 && (candidate.len() > digits.len() || candidate.starts_with("0")) }
+        if digits.len() < 13 || digits.len() > 19 || (digits.all { x => x == digits[0] }) { return false }
+        let sum: u32 = 0
+        for k in 0..digits.len() {
+            let a = digits[digits.len() - k - 1]
+            sum += if k % 2 == 0 { a } else if a > 4 { a * 2 - 9 } else { a * 2 }
+        }
+        return sum % 10 == 0
+    }
+    if tag == "iban" {
+        let s = std.text.upper(candidate.replace(" ", ""))
+        if s.len() < 15 || s.len() > 34 { return false }
+        let rem: u64 = 0
+        for i in 4..(4 + s.len()) {
+            let c = s.byte(i % s.len())
+            if c >= '0' && c <= '9' { rem = (rem * 10 + (c - '0').to_u64()) % 97 }
+            else if c >= 'A' && c <= 'Z' { rem = (rem * 100 + (c - 'A' + 10).to_u64()) % 97 }
+            else { return false }
+        }
+        return rem == 1
+    }
+    if tag == "date" {
+        let pieces = candidate.replace("-", "/").replace(".", "/").split("/")
+        if pieces.len() != 3 { return true }
+        let ns: Vec<u64> = [std.num.parse_u64(s) ?? 0 for s in pieces]
+        let md = std.num.min(ns[0], ns[1])
+        let dd = std.num.max(ns[0], ns[1])
+        if pieces[0].len() == 4 { md = ns[1]; dd = ns[2] }
+        if dd == 0 || md == 0 || md > 12 { return false }
+        let lengths: [u64; 12] = [31,29,31,30,31,30,31,31,30,31,30,31]
+        if pieces[0].len() == 4 && md == 2 && dd == 29 {
+            return ns[0] % 4 == 0 && (ns[0] % 100 != 0 || ns[0] % 400 == 0)
+        }
+        return dd <= lengths[md - 1]
+    }
+    true
+}
+
+fn without_accent(c: u32) -> u32 {
+    if c < 128 { return c }
+    if c >= 0x0300 && c <= 0x036f { return 0 }
+    let table: [(str, u32); 14] = [
+        ("áàäâãåąāă", 'a'), ("čćç", 'c'), ("ďđ", 'd'), ("éèëêēęěė", 'e'), ("íìïîīį", 'i'),
+        ("łľ", 'l'), ("ñńň", 'n'), ("óòôöõøō", 'o'), ("ŕř", 'r'), ("ßśšş", 's'), ("ť", 't'),
+        ("úùüûūů", 'u'), ("ýÿ", 'y'), ("žźż", 'z'),
+    ]
+    for (letters, base) in table {
+        if letters.contains(std.text.lower(std.text.from_scalar(c))) {
+            return if std.text.upper(std.text.from_scalar(c)) == std.text.from_scalar(c) { base - 32 } else { base }
+        }
+    }
+    c
+}
+
+fn normalize_search(text: str, mut positions: Vec<u64>) -> str {
+    let folded = ""
+    for (offset, c) in text.char_indices() {
+        let base = without_accent(c)
+        if base == 0 { continue }
+        folded.push_scalar(base)
+        for _ in positions.len()..folded.len() { positions.push(offset) }
+    }
+    positions.push(text.len())
+    folded
+}
+
+fn escaped_query(text: str) -> str {
+    let word = ""
+    for c in text.chars() {
+        if "\\.^$|?*+()[]{}".contains(std.text.from_scalar(c)) { word.push("\\") }
+        word.push_scalar(c)
+    }
+    word
+}
+
+struct Query { matcher: regex.Matcher, tag: str, fold: bool }
+
+fn query_of(args: std.json.Value) -> Query fails { tool_core.Error } {
+    let tag = std.text.lower(string(args, "pattern"))
+    let q = string(args, "query")
+    if !tag.is_empty() && !q.is_empty() { fail tool_core.error("Give query or pattern, not both.") }
+    if tag.is_empty() && q.is_empty() { fail tool_core.error("Give query or pattern (email, phone, iban, card, date or url).") }
+    if q.len() > 2048 { fail tool_core.error("Search pattern is too long.") }
+    let fold = flag(args, "ignore_diacritics", false)
+    let table: Vec<u64> = []
+    let s = if fold { normalize_search(q, mut table) } else { q }
+    let pattern = if !tag.is_empty() { standard_pattern(tag)? }
+        else if flag(args, "regex", false) { s.clone() } else { escaped_query(s) }
+    if !flag(args, "case_sensitive", false) || !tag.is_empty() { pattern = "(?i)$pattern" }
+    let opts = regex.CompileOptions { word: flag(args, "whole_word", false) || !tag.is_empty(), budget: .Runtime }
+    let matcher = regex.Matcher.compile(pattern, opts) catch { _ => fail tool_core.error("Invalid or overly complex PDF search expression.") }
+    if regex.find(matcher, "") is .Some(_) { fail tool_core.error("A PDF query must match nonempty text.") }
+    Query { matcher, tag, fold }
+}
+
+fn positions_of(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for (at, _) in text.char_indices() { out.push(at) }
+    out.push(text.len())
+    out
+}
+
+fn position(a: [u64], byte: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = a.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a[mid] < byte { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Run.piece(r: Run, start: u64, end: u64) -> Box {
+    let n = (r.hi - r.lo).to_f64()
+    let step = r.advance / n
+    let x1 = (std.num.max(start, r.lo) - r.lo).to_f64() * step
+    let x2 = (std.num.min(end, r.hi) - r.lo).to_f64() * step
+    if r.text.is_ascii() && std.f64.abs(r.matrix.b) < 0.001 {
+        let clipped = area([r.matrix.e + x1 * r.matrix.a, r.rect.y0, r.matrix.e + x2 * r.matrix.a, r.rect.y1])
+        return clipped
+    }
+    r.rect
+}
+
+fn Scene.hit(s: Scene, page: u64, first: u64, last: u64, offsets: [u64]) -> Hit fails { tool_core.Error } {
+    if first >= last || last >= offsets.len { fail tool_core.error("Invalid match id. Use ids returned by pdf_find.") }
+    let lo = offsets[first]
+    let hi = offsets[last]
+    let a: u64 = 0
+    let b = s.runs.len()
+    while a < b {
+        let mid = (a + b) / 2
+        if s.runs[mid].hi <= lo { a = mid + 1 } else { b = mid }
+    }
+    let boxes: Vec<Box> = []
+    for i in a..s.runs.len() {
+        let run = s.runs[i]
+        if run.lo >= hi { break }
+        let r = run.piece(lo, hi)
+        if !boxes.is_empty() {
+            let j = boxes.len() - 1
+            let prev = boxes[j]
+            if std.f64.abs(prev.y0 - r.y0) < 1.0 && std.f64.abs(prev.x1 - r.x0) < 8.0 {
+                boxes[j] = prev.join(r)
+                continue
+            }
+        }
+        if boxes.len() == 200 { fail tool_core.error("A match covers too many text runs.") }
+        boxes.push(r)
+    }
+    Hit { page, lo, hi, from: first, until: last, boxes }
+}
+
+fn Scene.search(s: Scene, page: u64, q: Query, limit: u64, offsets: [u64], mut out: Vec<Hit>) -> u64 fails { tool_core.Error } {
+    let positions: Vec<u64> = []
+    let normalized = if q.fold { normalize_search(s.text, mut positions) } else { s.text.clone() }
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < normalized.len() {
+        let .Some(span) = regex.find_at(q.matcher, normalized, at) else { break }
+        if span.hi <= span.lo || span.hi <= at || !normalized.is_char_boundary(span.lo) || !normalized.is_char_boundary(span.hi) {
+            fail tool_core.error("A PDF search must match complete, nonempty characters.")
+        }
+        at = span.hi
+        if !q.tag.is_empty() && !check_candidate(normalized[span.lo..span.hi], q.tag) { continue }
+        n += 1
+        if out.len() >= limit { continue }
+        let lo = if q.fold { positions[span.lo] } else { span.lo }
+        let hi = if q.fold { positions[span.hi] } else { span.hi }
+        out.push(s.hit(page, position(offsets, lo), position(offsets, hi), offsets)?)
+    }
+    n
+}
+
+fn Book.find(mut d: Book, args: std.json.Value) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
+    let q = query_of(args)?
+    let detail = option(args, "detail", "ids")
+    let include = detail != "count"
+    let max = std.num.min(std.num.max(integer(args, "max", 500), 1), 5000)
+    let pages = d.selection(args, "pages", true)?
+    pages.sort()
+    let total: u64 = 0
+    let shown: u64 = 0
+    let bytes: u64 = 0
+    let matches: Vec<std.json.Value> = []
+    let counts: Vec<std.json.Value> = []
+    for p in pages {
+        tool_core.check_cancelled()?
+        let id = d.pages[p]
+        let s = d.scene(id)?
+        bytes += s.text.len()
+        if bytes > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+        let offsets = positions_of(s.text)
+        let found: Vec<Hit> = []
+        let n = s.search(p, q, if include { max - shown } else { 0 }, offsets, mut found)?
+        total += n
+        if n > 0 { counts.push(loose.object([("page", jn(p + 1)), ("n", jn(n))])) }
+        for hit in found {
+            let m = loose.object([
+                ("id", jt(hit.id(d.revision))), ("page", jn(p + 1)), ("rects", loose.list([r.json() for r in hit.boxes])),
+            ])
+            if detail == "text" {
+                let a = offsets[hit.from - std.num.min(hit.from, 40)]
+                let b = offsets[std.num.min(hit.until + 40, offsets.len() - 1)]
+                if hit.hi - hit.lo > 65536 { fail tool_core.error("PDF match too long to show. Ask for ids.") }
+                m = changed(m, "text", jt(s.text[hit.lo..hit.hi].clone().replace("\n", " ")))
+                m = changed(m, "before", jt(s.text[a..hit.lo].clone().replace("\n", " ")))
+                m = changed(m, "after", jt(s.text[hit.hi..b].clone().replace("\n", " ")))
+            }
+            matches.push(move m)
+            shown += 1
+        }
+    }
+    let v = loose.object([("count", jn(total)), ("pages", loose.list(counts))])
+    if !include { return v }
+    if total > shown { v = changed(v, "more", jt("only the first $max matches: give pages, or a larger max")) }
+    changed(v, "matches", loose.list(matches))
+}
+
+fn Book.targets(mut d: Book, args: std.json.Value) -> Vec<Hit> needs { tool_core.Host } fails { tool_core.Error } {
+    let by_page = std.BTreeMap.new<u64, Vec<(u64, u64)>>()
+    if args.get_view("ids").is_some() {
+        for id in words(args, "ids")? {
+            let v = id.split(".")
+            if v.len() != 4 || v[0] != d.revision { fail tool_core.error("Stale match id. Find again after a document changes.") }
+            let page = page_number(v[1], d.pages.len())? - 1
+            let start = std.num.parse_u64(v[2]) catch { _ => fail tool_core.error("Invalid match id.") }
+            let end = std.num.parse_u64(v[3]) catch { _ => fail tool_core.error("Invalid match id.") }
+            let ids = by_page.remove(page) ?? []
+            ids.push((start, end))
+            by_page.insert(page, move ids)
+        }
+    }
+    let query: Option<Query> = if string(args, "query") != "" || string(args, "pattern") != "" { .Some(query_of(args)?) } else { .None }
+    let picks = if query.is_some() { d.selection(args, "pages", true)? } else { [] }
+    let selected_pages = Vec.filled(d.pages.len(), false)
+    for p in picks { selected_pages[p] = true }
+    let hits: Vec<Hit> = []
+    let work: u64 = 0
+    for i in 0..d.pages.len() {
+        if !selected_pages[i] && !by_page.contains(i) { continue }
+        tool_core.check_cancelled()?
+        let page = d.pages[i]
+        let s = d.scene(page)?
+        let offsets = positions_of(s.text)
+        work += s.text.len()
+        if work > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+        if by_page.get_view(i) is .Some(ids) {
+            for (a, b) in ids.view_of() {
+                if a >= b || b >= offsets.len() { fail tool_core.error("Invalid PDF match range.") }
+                work += b - a
+                if work > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+                hits.push(s.hit(i, a, b, offsets)?)
+            }
+        }
+        if selected_pages[i] && query is .Some(q) {
+            let count = s.search(i, q, MAX_HITS, offsets, mut hits)?
+            if count > MAX_HITS || hits.len() >= MAX_HITS { fail tool_core.error("More than $MAX_HITS matching items. Select fewer pages.") }
+        }
+    }
+    hits.sort_by() { a, b => if a.page != b.page { a.page.cmp(b.page) } else if a.lo != b.lo { a.lo.cmp(b.lo) } else { a.hi.cmp(b.hi) } }
+    let out: Vec<Hit> = []
+    for hit in move hits {
+        if !out.is_empty() {
+            let last = out[out.len() - 1]
+            if last.page == hit.page && last.lo == hit.lo && last.hi == hit.hi { continue }
+        }
+        out.push(move hit)
+    }
+    out
+}

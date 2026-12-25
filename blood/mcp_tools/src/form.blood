@@ -1,0 +1,156 @@
+/// Form elicitation. Field names, titles and descriptions come from a server. Never use a
+/// server-supplied question as one of Cowork's approvals or ask for a credential in it.
+namespace mcp_tools
+
+/// Anything longer than a human can reasonably fill in should be a link that they may choose to open.
+priv const MOST_FIELDS: u64 = 64
+priv const MOST_CHOICES: u64 = 256
+priv const MOST_FORM_BYTES: u64 = 64 * 1024
+
+priv struct Field {
+    key: str,
+    kind: str,
+    required: bool,
+    prompt: std.json.Value,
+    choices: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+fn ask_form(server: str, params: std.json.Value) -> std.json.Value needs { tool_core.Host } {
+    let schema = loose.member(params, "requestedSchema") ?? loose.object([])
+    if !schema.is_object() || (try tool_core.check_shape(schema)) is .Err(_) || schema.encode().len() > MOST_FORM_BYTES { return action("decline") }
+    let message = loose.string_at(params, "message") ?? "The server needs more information."
+    let .Some(fields) = fields_of(server, message, schema) else { return action("decline") }
+    if fields.is_empty() {
+        let confirm = question("confirm", "MCP: $server", "The MCP server \"$server\" asks: $message", [label("Yes"), label("No")])
+        let .Some(answers) = ask([confirm]) else { return action("cancel") }
+        if loose.string_at(answers, "confirm") != .Some("Yes") { return action("decline") }
+        return acceptance(loose.object([]))
+    }
+    let .Some(answers) = ask([f.prompt.clone() for f in fields]) else { return action("cancel") }
+    if answers.encode().len() > MOST_FORM_BYTES { return action("decline") }
+    form_answer(fields, answers, schema)
+}
+
+priv fn fields_of(server: str, message: str, schema: std.json.Value) -> Option<Vec<Field>> {
+    let required = std.BTreeMap.new<str, bool>()
+    for s in loose.items_of(loose.member(schema, "required") ?? .Null) {
+        let .Some(name) = s.as_str() else { return .None }
+        required.insert(name.clone(), true)
+    }
+    let fields: Vec<Field> = []
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        if keys.len() > MOST_FIELDS { return .None }
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            if name == "" || mcp_core.clean_line(name, 128) != name { return .None }
+            let prefix = if i == 0 { "The MCP server \"$server\" asks: $message\n\n" } else { "" }
+            fields.push(field_of(name, values[i], prefix, required.contains(name))?)
+            let _ = required.remove(name)
+        }
+    }
+    if required.is_empty() { .Some(fields) } else { .None }
+}
+
+priv fn field_of(key: str, prop: std.json.Value, prefix: str, required: bool) -> Option<Field> {
+    let title = mcp_core.clean_line(loose.text_at(prop, "title") ?? key.clone(), 200)
+    let text = "${prefix}$title"
+    if loose.text_at(prop, "description") is .Some(d) { text.push(" — ${mcp_core.clean(d)}") }
+    if loose.string_at(prop, "format") == .Some("password") || (loose.member(prop, "writeOnly") ?? .Null).as_bool() == .Some(true) {
+        return .None
+    }
+    let options: Vec<std.json.Value> = []
+    let choices = std.BTreeMap.new<str, str>()
+    let kind = loose.string_at(prop, "type") ?? "string"
+    match kind {
+        "integer" => text.push(" (a whole number)")
+        "number" => text.push(" (a number)")
+        "boolean" => options = [label("Yes"), label("No")]
+        "string" | "array" => {
+            let many = kind == "array"
+            let schema = if many { loose.member(prop, "items") ?? .Null } else { prop.clone() }
+            let labels = labels_of(schema, mut choices)?
+            if many {
+                if labels.is_empty() || labels.any({ v => v.contains(",") }) { return .None }
+                text.push("\n(one or more, comma-separated: ${std.text.join(labels, ", ")})")
+            } else { options = [label(x) for x in labels] }
+        }
+        _ => return .None
+    }
+    if !required { text.push(" (optional)") }
+    .Some(Field { key: key.clone(), kind, required, choices, prompt: question(key, title, text, options) })
+}
+
+/// Refuse an ambiguous answer. Two different values mustn't be selectable with the same label.
+priv fn labels_of(s: std.json.Value, mut values: std.BTreeMap<str, str>) -> Option<Vec<str>> {
+    let names = loose.items_of(loose.member(s, "enumNames") ?? .Null)
+    let strings = s.get_view("enum").is_some()
+    let list = loose.member(s, "enum") ?? loose.member(s, "oneOf") ?? loose.member(s, "anyOf") ?? .Null
+    let .List { items } = list else { return .Some([]) }
+    if items.len() == 0 || items.len() > MOST_CHOICES { return .None }
+    let labels: Vec<str> = []
+    for i in 0..items.len() {
+        let value = if strings { items[i].as_str()? } else { loose.string_at(items[i], "const")? }
+        let label: Option<str> = if !strings { loose.string_at(items[i], "title") } else if i < names.len() { names[i].as_str() } else { .None }
+        let title = label ?? value.clone()
+        if value.len() > 1_024 || mcp_core.has_control(value) { return .None }
+        if title == "" || title == "[skipped]" || mcp_core.clean_line(title, 512) != title { return .None }
+        labels.push(title.clone())
+        for word in [title, value.clone()] {
+            if values.get_cloned(word) is .Some(old) && old != value { return .None }
+            values.insert(word.clone(), value.clone())
+        }
+    }
+    .Some(labels)
+}
+
+priv fn form_answer(fields: [Field], answers: std.json.Value, schema: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for f in fields {
+        let raw = loose.string_at(answers, f.key) ?? ""
+        let s = raw.trim()
+        let .Some(v) = f.coerce(s) else {
+            if f.required { return action("decline") }
+            continue
+        }
+        out.push(f.key, v)
+    }
+    let content = out.finish()
+    if content == loose.object([]) || (try tool_core.verify(schema, content)) is .Err(_) { return action("decline") }
+    acceptance(content)
+}
+
+priv fn Field.coerce(f: Field, s: str) -> Option<std.json.Value> {
+    if s == "" || s == "[skipped]" { return .None }
+    match f.kind {
+        "boolean" => match std.text.ascii_lower_str(s) {
+            "yes" | "true" | "y" => .Some(loose.flag(true))
+            "no" | "false" | "n" => .Some(loose.flag(false))
+            _ => .None
+        }
+        "integer" => {
+            let n = std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+            .Some(std.json.Value.from_i64(n))
+        }
+        "number" => {
+            let n = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+            if std.f64.is_finite(n) { .Some(std.json.Value.from_f64(n)) } else { .None }
+        }
+        "array" => {
+            let picked: Vec<std.json.Value> = []
+            if s.len() > MOST_FORM_BYTES { return .None }
+            let seen = std.BTreeMap.new<str, bool>()
+            for part in s.split(",") {
+                if picked.len() >= MOST_CHOICES { return .None }
+                let word = part.trim()
+                if word == "" { continue }
+                let .Some(value) = f.choices.get_cloned(word) else { continue }
+                if !seen.contains(value) {
+                    seen.insert(value.clone(), true)
+                    picked.push(loose.text(value))
+                }
+            }
+            if picked.is_empty() { .None } else { .Some(loose.list(picked)) }
+        }
+        _ => if f.choices.is_empty() { .Some(loose.text(s)) } else { .Some(loose.text(f.choices.get_cloned(s)?)) }
+    }
+}

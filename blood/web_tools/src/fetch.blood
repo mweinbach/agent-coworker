@@ -1,0 +1,70 @@
+namespace web_tools
+
+bundle Fetch = { Network, std.sys.Fs, tool_files.FileSys }
+
+fn fetch(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output needs { Fetch } fails { tool_core.Error } {
+    allowed(ctx, "webFetch")?
+    let first = check_url(tool_core.required(args, "url")?)?
+    let limit = std.num.clamp(loose.count_at(args, "maxChars") ?? 30_000, 500, 200_000)
+    let url = first.clone()
+    for hop in 0..=MAX_REDIRECTS {
+        let response = request(ctx, url, .None)?
+        interrupted("webFetch")?
+        match response.content {
+            .Redirect { location } => {
+                if hop == MAX_REDIRECTS { fail tool_core.error("Exceeded maximum redirects (${MAX_REDIRECTS}) while fetching '${first.text}'.") }
+                url = redirect(url, location)?
+            }
+            .Text { html } => {
+                let text = std.text.from_utf8_lossy(response.bytes)
+                let rendered = if html { markdown(text, limit) } else { text }
+                interrupted("webFetch")?
+                return .Text(framed(url.text, rendered, limit))
+            }
+            .Download { kind, name, mime } => return .Text(save(ctx, Download { from: url.text.clone(), kind, name, mime }, response.bytes)?)
+            .Json => fail tool_core.error("Unexpected search answer to webFetch.")
+        }
+    }
+    fail tool_core.error("Exceeded maximum redirects (${MAX_REDIRECTS}).")
+}
+
+fn redirect(from: std.url.Url, destination: str) -> std.url.Url fails { tool_core.Error } {
+    check_reference(destination)?
+    if destination.trim() == "" { fail tool_core.error("Invalid redirect Location.") }
+    let next = from.resolve(destination) catch { std.Malformed { .. } => fail tool_core.error("Invalid redirect Location.") }
+    check_url(next.text)?
+}
+
+const MAX_SUFFIX: u64 = 1000
+
+struct Download { from: str, kind: str, name: str, mime: str }
+
+/// File names only come from the classifier. tool_files checks both the requested name and the
+/// real parent again at publication. An approval is for one path, including its numbered suffix.
+fn save(ctx: tool_core.Context, file: Download, bytes: [u8]) -> str needs {
+    std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let Download { from, kind: category, name, mime } = file
+    for suffix in 1..=MAX_SUFFIX {
+        interrupted("webFetch")?
+        let output = download_path(ctx, candidate(name, suffix))
+        let before = tool_files.snapshot(ctx, output, 0)?
+        if before.exists { continue }
+        let saved = before.path
+        if saved != config.join(config.join(config.canonicalize(ctx.cwd), "Downloads"), candidate(name, suffix)) {
+            fail tool_core.error("Downloads must be inside the working directory and not a symbolic link.")
+        }
+        if (try tool_files.publish(ctx, before, bytes, "webFetch")) is .Err(e) {
+            if (try tool_files.snapshot(ctx, output, 0)) is .Ok(now) && now.exists && now.path == saved {
+                // A parallel writer won create-if-absent while the user was approving this name.
+                continue
+            }
+            fail e
+        }
+        let label = if mime.is_empty() { "unknown content type" } else { mime.clone() }
+        let text = "File downloaded ${saved} (${category}, ${bytes.len} bytes, ${label}) from ${from}"
+        if reading_tools(saved) is .Some(tools) { text.push("\nOpen it with read for its text, ${tools}.") }
+        return text
+    }
+    fail tool_core.error("Could not find an available download filename for \"${name}\" after ${MAX_SUFFIX} attempts.")
+}

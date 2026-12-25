@@ -1,0 +1,28 @@
+namespace shell_tools
+
+test "bash passes the leased runtime and hides the same scratch login folders as file tools" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-shell-runtime")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture(tmp.path())?
+        let auth = "${ctx.cwd}/.cowork/auth"
+        std.sys.Fs.make_dir_all(auth)?
+        std.sys.write_text("${auth}/sample", "fixture")?
+        let bin = "${ctx.cwd}/bin"
+        let runtime = runtime_core.Runtime {
+            version: "fixture", asset: "native", dir: ctx.cwd.clone(), bin: bin.clone(),
+            node: "${bin}/node", python: "${bin}/python", node_modules: "${ctx.cwd}/modules", node_resolver: "${ctx.cwd}/resolver.mjs",
+        }
+        let roots = protected_paths(ctx)
+        for dir in [auth, "${ctx.cowork_home}/auth", "${ctx.home}/.ssh"] { assert roots.contains(dir) }
+        provide { sandbox.KeptSandboxState(ctx.env), Review(true, "", .None) } {
+            if sandbox.SandboxState.backend() is .Missing { .. } { return }
+            ctx.strictness.require_backend = true
+            // Only a fixture. Manual approval grants no access to Cowork's own files.
+            let cmd = "test ! -r .cowork/auth/sample && printf '%s\\n' \"$$COWORK_RUNTIME_VERSION\" \"$$UV_PYTHON\" \"$$COWORK_RUNTIME_BIN\""
+            let result = run_with_runtime(ctx, "bash", args_for(cmd), .Some(runtime.clone()))?
+            assert result == answer("fixture\n${runtime.python}\n${bin}\n", "", 0)
+        }
+    }
+}

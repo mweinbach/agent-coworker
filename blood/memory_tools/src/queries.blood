@@ -1,0 +1,165 @@
+namespace memory_tools
+
+/// A project reads its own folder first, then shared chats and finally global. The shared root
+/// remains visible to projects but is writable only when it is itself the active folder.
+priv fn lookup(entries: Vec<AdvancedMemoryEntry>, target: str) -> Option<AdvancedMemoryEntry> {
+    let exact = target.trim()
+    for e in entries { if e.slug == target || e.slug == exact { return .Some(e.clone()) } }
+    let normalized = slugify_memory_name(target)
+    for e in entries { if e.slug == normalized { return .Some(e.clone()) } }
+    let lower = std.text.lower(exact)
+    for e in entries {
+        if std.text.lower(e.name.trim()) == lower || e.slug == lower { return .Some(e.clone()) }
+    }
+    .None
+}
+
+fn recall(store: AdvancedMemoryStore, args: std.json.Value) -> tool_core.Output needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let scope = field(args, "scope")
+    let name = loose.string_at(args, "name")
+    let query = std.text.ascii_lower_str(field(args, "query"))
+    let blocks: Vec<str> = []
+    let bytes: u64 = 0
+    for (label, dir) in store.readable_scope_dirs() {
+        if (scope == "workspace" && label != "workspace") || (scope == "global" && label == "workspace") { continue }
+        let entries = store.list_entries_in_dir(dir, label)?
+        if name is .Some(wanted) {
+            if lookup(entries, wanted) is .Some(hit) {
+                return .Text("# ${hit.name} (${hit.memory_type}, scope=${hit.scope})\n${hit.description}\n\n${hit.body}")
+            }
+            continue
+        }
+        for e in entries {
+            let matches = query.is_empty() || std.text.ascii_lower_str(e.name).contains(query) ||
+                std.text.ascii_lower_str(e.description).contains(query) || std.text.ascii_lower_str(e.body).contains(query)
+            if !matches { continue }
+            let text = "- [${label}] ${e.name} (`${e.slug}`): ${e.description}\n  ${e.body}"
+            if text.len() > MAX_FOLDER_BYTES - bytes { fail too_much() }
+            bytes += text.len()
+            blocks.push(text)
+        }
+    }
+    if name is .Some(wanted) { return .Text("No memory entry named '${wanted}' found.") }
+    .Text(if blocks.is_empty() { "No matching memories found." } else { std.text.join(blocks, "\n\n") })
+}
+
+priv fn listing(store: AdvancedMemoryStore) -> std.json.Value needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let active = loose.text(store.workspace_folder_key())
+    let folders: Vec<std.json.Value> = []
+    let names: Vec<std.json.Value> = []
+    let read: Vec<std.json.Value> = []
+    let write: Vec<std.json.Value> = []
+    for (scope, dir) in store.readable_scope_dirs() {
+        let summaries = [entry_summary(e) for e in store.list_entries_in_dir(dir, scope)?]
+        let writable = scope != "chats"
+        let name = folder_name(dir)
+        names.push(loose.text(name))
+        if writable { write.push(loose.text(dir)) }
+        read.push(loose.text(dir))
+        folders.push(loose.object([
+            ("folder", loose.text(name)), ("scope", loose.text(scope)), ("path", loose.text(dir)),
+            ("writable", loose.flag(writable)), ("memories", loose.list(summaries)),
+        ]))
+    }
+    loose.object([
+        ("activeFolder", active.clone()), ("writableFolder", active), ("readableFolders", loose.list(names)),
+        ("memoriesDir", loose.text(store.memories_base_dir())), ("writeRoots", loose.list(write)),
+        ("readRoots", loose.list(read)), ("folders", loose.list(folders)),
+    ])
+}
+
+priv fn read_memory(store: AdvancedMemoryStore, target: str, source: str) -> std.json.Value needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let searched: Vec<std.json.Value> = []
+    for (scope, dir) in store.readable_scope_dirs() {
+        let folder = folder_name(dir)
+        if source == "active" && scope != "workspace" { continue }
+        if source == "chats" && folder != CHATS_FOLDER { continue }
+        searched.push(loose.text(folder))
+        if lookup(store.list_entries_in_dir(dir, scope)?, target) is .Some(e) {
+            return loose.object([
+                ("found", loose.flag(true)), ("folder", loose.text(folder)), ("scope", loose.text(scope)),
+                ("writable", loose.flag(scope != "chats")), ("memory", e.value()),
+            ])
+        }
+    }
+    loose.object([
+        ("found", loose.flag(false)), ("target", loose.text(target.trim())), ("searchedFolders", loose.list(searched)),
+    ])
+}
+
+priv fn target_of(args: std.json.Value) -> str fails { tool_core.Error } {
+    if not_blank(loose.string_at(args, "slug")) is .Some(slug) { return slug.clone() }
+    if not_blank(loose.string_at(args, "name")) is .Some(name) { return name.clone() }
+    fail tool_core.error("manageMemory name or slug is required.")
+}
+
+fn manage(ctx: tool_core.Context, store: AdvancedMemoryStore, args: std.json.Value) -> tool_core.Output needs {
+    std.sys.Clock, std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    if ctx.read_only { fail tool_core.error("manageMemory is disabled in read-only sessions.") }
+    let action = field(args, "action")
+    let scope = loose.string_at(args, "scope") ?? "workspace"
+    if action == "list" { return .Json(listing(store)?) }
+    if action == "read" { return .Json(read_memory(store, target_of(args)?, field(args, "source"))?) }
+    let patch = EntryPatch {
+        name: not_blank(loose.string_at(args, "name")), description: loose.string_at(args, "description"),
+        memory_type: loose.string_at(args, "type"), body: loose.string_at(args, "body"),
+    }
+    let slug_arg = not_blank(loose.string_at(args, "slug"))
+    let target = ""
+    match action {
+        "refresh_index" => {}
+        "edit" => {
+            let .Some(slug) = slug_arg else { fail tool_core.error("manageMemory edit slug is required.") }
+            target = slug.clone()
+            if patch.name.is_none() && loose.string_at(args, "name").is_none() && patch.description.is_none() &&
+                patch.memory_type.is_none() && patch.body.is_none() {
+                fail tool_core.error("manageMemory edit requires at least one field to update.")
+            }
+        }
+        "delete" => target = target_of(args)?
+        "create" | "update" => {
+            target = target_of(args)?
+            if action == "create" && patch.name.is_none() { fail tool_core.error("manageMemory create name is required.") }
+            if patch.body.is_none() { fail tool_core.error("body is required for create/update") }
+        }
+        _ => fail tool_core.error("Unsupported manageMemory action '${action}'")
+    }
+    if !can_save(ctx, "manageMemory")? { return .Text(DENIED) }
+    let dir = store.resolve_scope_dir(scope, .None)?
+    let folder = folder_name(dir)
+    if action == "refresh_index" {
+        let index = store.refresh_index(scope, .None)?
+        return .Json(loose.object([
+            ("ok", loose.flag(true)), ("action", loose.text(action)), ("folder", loose.text(folder)),
+            ("indexPath", loose.text(index)),
+        ]))
+    }
+    if action == "delete" {
+        let (slug, deleted) = store.delete_resolved(scope, .None, target)?
+        return .Json(loose.object([
+            ("ok", loose.flag(true)), ("deleted", loose.flag(deleted)),
+            ("slug", loose.text(slug)), ("scope", loose.text(scope)),
+        ]))
+    }
+    let how = match action {
+        "create" => WriteMode.CreateNew
+        "edit" => WriteMode.ExistingOnly
+        _ => if slug_arg.is_some() { WriteMode.Upsert } else { WriteMode.ByName }
+    }
+    let .Some(saved) = store.write_entry(how, scope, .None, target, patch)? else {
+        return .Json(loose.object([
+            ("ok", loose.flag(false)), ("action", loose.text(action)), ("folder", loose.text(folder)),
+            ("slug", loose.text(slugify_memory_name(target))), ("reason", loose.text("not_found")),
+        ]))
+    }
+    .Json(loose.object([
+        ("ok", loose.flag(true)), ("action", loose.text(action)), ("folder", loose.text(folder)), ("entry", saved.value()),
+    ]))
+}

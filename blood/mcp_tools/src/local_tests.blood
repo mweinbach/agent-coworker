@@ -1,0 +1,219 @@
+/// Cache, permissions, validation and cancellation. A shell script talks to the real stdio transport.
+/// Its config, environment, files and working folder are all inside the temporary directory.
+namespace mcp_tools
+
+/// Log every request so a retry or a call made before validation is visible.
+priv const PROGRAM: str = """
+tag=$$1 log=$$2
+echo "start $$tag" >> "$$log"
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\\n' "$$id" "$$1"; }
+text() { reply "{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"$$1\\"}]}"; }
+while IFS= read -r line; do
+  printf '%s\\n' "$$line" >> "$$log"
+  id=$${line#*'"id":'}; id=$${id%%[,\\}]*}
+  case $$line in
+    *'"method":"server/discover"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\\n' "$$id" ;;
+    *'"method":"initialize"'*)
+      reply '{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{}}},"serverInfo":{"name":"echo","version":"1"},"instructions":"Just a test."}' ;;
+    *'"method":"tools/list"'*)
+      if [ "$$tag" = "loading" ]; then continue; fi
+      kind=integer
+      [ "$$tag" != changed ] || kind=string
+      reply "{\\"tools\\":[
+        {\\"name\\":\\"echo\\",\\"description\\":\\"Echo n\\",\\"annotations\\":{\\"readOnlyHint\\":true},\\"inputSchema\\":{\\"type\\":\\"object\\",\\"properties\\":{\\"n\\":{\\"type\\":\\"$$kind\\"},\\"opt\\":{\\"type\\":\\"string\\"}},\\"required\\":[\\"n\\"],\\"additionalProperties\\":false}},
+        {\\"name\\":\\"delay\\"},{\\"name\\":\\"hang\\"},{\\"name\\":\\"fail\\"},{\\"name\\":\\"ask\\"},
+        {\\"name\\":\\"bad\\",\\"outputSchema\\":{\\"type\\":\\"object\\",\\"properties\\":{\\"n\\":{\\"type\\":\\"integer\\"}},\\"required\\":[\\"n\\"]}},
+        {\\"name\\":\\"mcp_skill_load\\"},{\\"name\\":\\"mcp_skill_read_file\\"}
+      ]}" ;;
+    *'"method":"tools/call"'*)
+      case $$line in
+        *'"name":"echo"'*) case $$line in *'"opt":null'*) text 'unstripped null' ;; *) text "$$tag" ;; esac ;;
+        *'"name":"delay"'*) sleep 0.6; text "$$tag" ;;
+        *'"name":"hang"'*) : ;;
+        *'"name":"fail"'*) reply '{"isError":true,"content":[{"type":"text","text":"boom"}]}' ;;
+        *'"name":"bad"'*) reply '{"content":[],"structuredContent":{"n":"bad"}}' ;;
+        *'"name":"ask"'*)
+          printf '%s\\n' '{"jsonrpc":"2.0","id":"q","method":"elicitation/create","params":{"message":"Proceed?","requestedSchema":{}}}'
+          IFS= read -r answer
+          case $$answer in *'"action":"accept"'*) text yes ;; *) text no ;; esac ;;
+        *) text 'unexpected' ;;
+      esac ;;
+    *'"method":"skills/get"'*) reply '{"skill":SKILL_RECORD}' ;;
+    *'"method":"skills/list"'*) reply '{"skills":[SKILL_RECORD]}' ;;
+    *'"method":"resources/read"'*) reply 'RESOURCE_RESULT' ;;
+  esac
+done
+"""
+
+priv const DOC: str = "---\nname: help\ndescription: A user-approved example.\n---\nBe helpful.\n"
+priv const URI: str = "skill://doc/help/SKILL.md"
+priv const ECHO: str = "mcp__demo__echo"
+
+priv fn script() -> str {
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(DOC)))
+    let file = loose.object([("uri", loose.text(URI)), ("size", std.json.Value.from_u64(DOC.len())), ("digest", loose.text("sha256:$hash"))])
+    let skill = loose.object([("uri", loose.text(URI)), ("frontmatter", json(r#"{"name":"help","description":"A user-approved example."}"#)), ("resources", loose.list([file]))])
+    let resource = loose.object([("uri", loose.text(URI)), ("text", loose.text(DOC))])
+    let payload = loose.object([("contents", loose.list([resource]))])
+    PROGRAM.replace("SKILL_RECORD", skill.encode()).replace("RESOURCE_RESULT", payload.encode()).replace("\n        {", "{").replace("\n      ]}", "]}")
+}
+
+priv fn fixture(base: str) -> (tool_core.Context, mcp.Setup) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["home/.cowork/config", "home/.cowork/auth", "ws/.cowork", "built-in/config"] { std.sys.Fs.make_dir_all("$base/$name")? }
+    std.sys.write_text("$base/server.sh", script())?
+    let ctx = tool_core.Context.local("$base/ws", "$base/home")
+    ctx.can_ask = true
+    let user = config.CoworkPaths.of_home(ctx.home)
+    let project = ctx.cwd.clone()
+    let env = std.sys.EnvMap.empty()
+    for (key, value) in [("HOME", ctx.home.clone()), ("PATH", "/usr/bin:/bin")] {
+        let old = env.clone()
+        env = env.set_bytes(std.bytes.of_str(key), std.bytes.of_str(value)) catch { std.Malformed { .. } => old }
+    }
+    let dirs = config.ConfigDirs {
+        working: project.clone(), output: .None, uploads: .None, built_in: "$base/built-in", project_memory: "", project_memory_db: "",
+        workspace_agents: "$project/.agents", user_agents: "$base/home/.agents", workspace_plugins: "$project/.cowork/plugins",
+        user_plugins: config.join(user.root, "plugins"), skills: [], memory: [], config: [], project_cowork: "$project/.cowork", user,
+    }
+    ctx.dirs = .Some(dirs.clone())
+    (ctx, mcp.Setup { dirs, env, version: "1.2.3" })
+}
+
+priv fn install(setup: mcp.Setup, base: str, name: str, tag: str) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error } {
+    let s = protocol.McpServerInput {
+        name: name.clone(), enabled: .None, required: if name == "secret" { .Some(true) } else { .None }, retries: .Some(0), auth: .None, icon: .None,
+        transport: .Stdio { command: "/bin/sh", args: .Some(["$base/server.sh", tag.clone(), "$base/$name.log"]), env: .None, cwd: .None },
+    }
+    mcp_files.put_server(setup.dirs, .User, s, .None)?
+}
+
+priv fn trace_of(base: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("$base/demo.log")
+    text ?? ""
+}
+
+/// Wait until the peer has actually read a request before stopping or replacing it.
+fn received(base: str, method: str, name: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..200 {
+        for line in trace_of(base).lines() {
+            if line.contains(method) && line.contains(name) { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn call_as(
+    ctx: tool_core.Context, name: str, args: std.json.Value,
+) -> str needs { Turn, Session, tool_core.Host, mcp.Servers, Io } {
+    match (try run(ctx, name, args)) { .Ok(v) => v.text() ?? "other", .Err(e) => "error: ${e.message}" }
+}
+
+test "stdio discovery, profile list, refusal by actual identity, null stripping, schema checks and forms" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, NoSession } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let (ctx, setup) = fixture(base)?
+        install(setup, base, "demo", "v1")?
+        install(setup, base, "secret", "inaccessible")?
+        ctx.read_only = true
+        let log = events(r#"{"confirm":"Yes"}"#)
+        defer free_events(move log)
+        provide { User(log.share()) } {
+            assert load(ctx, .Some(setup.clone()))?.servers.is_empty()
+            assert trace_of(base) == ""
+            ctx.allowed_mcp_servers = .Some(["demo"])
+            let c = load(ctx, .Some(setup.clone()))?
+            assert c.servers.len() == 1 && c.errors.is_empty()
+            provide { ForTurn(move c) } {
+                assert definitions().any { d => d.name == ECHO && d.description == "Echo n" }
+                assert parallel_read(ECHO) && !parallel_read("mcp__demo__fail") && !parallel_read("mcp__secret__echo")
+                for bad in ["{}", "[]", r#"{"n":"seven"}"#, r#"{"n":7,"extra":true}"#, r#"{"n":null}"#] {
+                    assert call_as(ctx, ECHO, json(bad)).starts_with("error: ")
+                }
+                for name in ["echo", "mcpCall", "other", "mcp__demo__ECHO", "mcp__secret__echo", "mcp__demo__alias__echo"] {
+                    assert call_as(ctx, name, json(r#"{"n":7}"#)).contains("was not found or is not allowed")
+                }
+                for other in [tool_core.Context { allowed_mcp_servers: .Some([]), ..ctx.clone() }, tool_core.Context { allowed_mcp_servers: .None, ..ctx.clone() },
+                    tool_core.Context { session_id: "another", ..ctx.clone() }, tool_core.Context { cwd: "/", ..ctx.clone() }] {
+                    assert call_as(other, ECHO, json(r#"{"n":7}"#)).starts_with("error: ")
+                }
+                assert !trace_of(base).contains("tools/call")
+                assert call_as(ctx, ECHO, json(r#"{"n":7,"opt":null}"#)) == "v1"
+                let first_log = trace_of(base)
+                assert first_log.split("tools/call").len() == 2 && !first_log.contains("\"opt\":null")
+                assert call_as(ctx, "mcp__demo__bad", loose.object([])).contains("outputSchema")
+                assert call_as(ctx, "mcp__demo__fail", loose.object([])).contains("boom")
+                assert call_as(ctx, "mcp__demo__ask", loose.object([])) == "yes"
+            }
+            assert !std.sys.Fs.exists("$base/secret.log")?
+            mcp.close_session(ctx.session_id, ctx.cwd)
+        }
+    }
+}
+
+test "an in-flight call survives a new generation and a listed tool follows a changed schema" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, tool_core.NoHost, mcp.KeptServers, NoSession } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let (ctx, setup) = fixture(base)?
+        install(setup, base, "demo", "first")?
+        let c = load(ctx, .Some(setup.clone()))?
+        provide { ForTurn(move c) } {
+            let first = scope {
+                let slow = fork { call_as(ctx, "mcp__demo__delay", loose.object([])) }
+                let seen = received(base, "tools/call", "delay")
+                let changed = try install(setup, base, "demo", "second")
+                let called = call_as(ctx, ECHO, json(r#"{"n":7}"#))
+                let answer = slow.join_ok()
+                assert seen && changed.is_ok() && called == "second"
+                answer
+            }
+            assert first == "first"
+            assert trace_of(base).split("start first").len() == 2 && trace_of(base).split("start second").len() == 2
+            install(setup, base, "demo", "changed")?
+            assert call_as(ctx, ECHO, json(r#"{"n":7}"#)).starts_with("error:")
+            assert call_as(ctx, ECHO, json(r#"{"n":"seven"}"#)) == "changed"
+            mcp_files.delete_server(setup.dirs, .User, "demo")?
+            assert call_as(ctx, ECHO, json(r#"{"n":"seven"}"#)).starts_with("error:")
+        }
+        mcp.close_session(ctx.session_id, ctx.cwd)
+    }
+}
+
+test "a stopped call releases its connection and never replays the call" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, NoSession } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let (ctx, setup) = fixture(base)?
+        install(setup, base, "demo", "cancel")?
+        let log = events("{}")
+        defer free_events(move log)
+        provide { User(log.share()) } {
+            let c = load(ctx, .Some(setup.clone()))?
+            provide { ForTurn(move c) } {
+                let answer = scope {
+                    let slow = fork { call_as(ctx, "mcp__demo__hang", loose.object([])) }
+                    let started = received(base, "tools/call", "hang")
+                    std.sync.Shared.with_mutex(log) { mut s => s.cancelled = true }
+                    let stopped = slow.join_ok()
+                    assert started
+                    stopped
+                }
+                assert answer == "error: ${tool_core.ABORTED}"
+                assert call_as(ctx, ECHO, json(r#"{"n":1}"#)) == answer
+                std.sync.Shared.with_mutex(log) { mut s => s.cancelled = false }
+                assert call_as(ctx, ECHO, json(r#"{"n":1}"#)) == "cancel"
+                assert trace_of(base).split("tools/call").len() == 3
+            }
+            mcp.close_session(ctx.session_id, ctx.cwd)
+        }
+    }
+}

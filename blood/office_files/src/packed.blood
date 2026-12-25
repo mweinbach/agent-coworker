@@ -53,6 +53,9 @@ fn Packer.pack_with(mut p: Packer, text: [u8], level: u8) -> Packed {
     Packed { deflated, crc: std.hash.crc32(text), size: text.len }
 }
 
+/// Whether the last piece is in place and the part can be written.
+pub fn Packed.closed(p: Packed) -> bool { p.is_closed }
+
 /// Bytes when unpacked.
 pub fn Packed.len(p: Packed) -> u64 { p.size }
 

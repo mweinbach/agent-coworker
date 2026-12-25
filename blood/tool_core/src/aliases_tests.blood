@@ -1,0 +1,12 @@
+namespace tool_core
+
+test "aliases for files and skills are independent of object order" {
+    let raw = std.json.Value.parse(r#"{"path":"/p","old_string":"a","new_string":"b","replace_all":true}"#)?
+    let current = std.json.Value.parse(r#"{"filePath":"/p","oldString":"a","newString":"b","replaceAll":true}"#)?
+    assert loose.same(aliases("edit", raw), current)
+    let conflict = std.json.Value.parse(r#"{"filePath":"x","path":"y"}"#)?
+    assert aliases("write", conflict) == conflict
+    let both = loose.object([("name", loose.text("a")), ("skill", loose.text("b"))])
+    assert loose.text_at(aliases("skill", both), "skillName") == .Some("b")
+    assert aliases("recallMemory", raw) == raw
+}

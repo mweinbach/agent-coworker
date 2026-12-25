@@ -1,0 +1,258 @@
+/// A redacted PDF starts as an empty catalog. Only a simple horizontal text page can be
+/// typeset again from the kept characters. An image area is rendered and its pixels changed
+/// before encoding. Unsupported or uncertain pages refuse the whole change. Reopen a new
+/// single-revision file and verify it before any staged file can be published.
+namespace pdf_tools
+
+struct Areas {
+    by_page: std.BTreeMap<u64, Vec<Box>> = std.BTreeMap.new<u64, Vec<Box>>(),
+    total: u64 = 0,
+}
+
+fn Areas.include(mut a: Areas, index: u64, b: Box) fails { tool_core.Error } {
+    if a.total >= 2000 { fail tool_core.error("Up to 2000 PDF areas per call.") }
+    let group = a.by_page.remove(index) ?? []
+    group.push(b)
+    a.by_page.insert(index, move group)
+    a.total += 1
+}
+
+fn Areas.result(a: Areas) -> std.json.Value {
+    let entries: Vec<std.json.Value> = []
+    for (page, boxes) in a.by_page.entries_cloned() {
+        entries.push(loose.object([("page", jn(page + 1)), ("rects", loose.list([b.json() for b in boxes]))]))
+    }
+    loose.list(entries)
+}
+
+fn Book.redaction_areas(d: Book, a: std.json.Value, hits: [Hit]) -> Areas fails { tool_core.Error } {
+    let areas = Areas {}
+    let explicit = many(a, "areas")
+    if explicit.len() > 2000 { fail tool_core.error(TOO_BIG) }
+    for entry in explicit {
+        let index = d.page(entry)?
+        let page = d.pages[index]
+        let g = d.geometry(page)?
+        let b = rectangle(entry, "rect")?
+        if b.x0 < 0.0 || b.y0 < 0.0 || b.x1 > g.w || b.y1 > g.h { fail tool_core.error("A redaction area extends off the page.") }
+        areas.include(index, b)?
+    }
+    for h in hits {
+        if h.boxes.is_empty() { fail tool_core.error("The match has no visible bounds.") }
+        for b in h.boxes {
+            areas.include(h.page, Box { x0: b.x0 - 0.5, y0: b.y0 - 0.5, x1: b.x1 + 0.5, y1: b.y1 + 0.5 })?
+        }
+    }
+    if areas.total == 0 { fail tool_core.error("Nothing to redact. Give areas, ids or a query or pattern that matches.") }
+    areas
+}
+
+fn contains_any(s: str, terms: [str], mut left: u64) -> bool fails { tool_core.Error } {
+    if s.is_empty() { return false }
+    for t in terms {
+        if left < s.len() { fail tool_core.error(TOO_BIG) }
+        left -= s.len()
+        if s.contains(t) { return true }
+    }
+    false
+}
+
+fn Book.private_terms(d: Book, terms: [str]) -> Vec<std.json.Value> fails { tool_core.Error } {
+    let budget: u64 = 64000000
+    let hidden: Vec<std.json.Value> = []
+    for (id, kind) in [(d.info, "metadata"), (d.root, "document")] {
+        for (k, v) in d.objects[id].entries.entries_cloned() {
+            if d.objects[v].kind == .String && contains_any(d.value(v), terms, mut budget)? {
+                hidden.push(loose.object([("kind", jt(kind)), ("key", jt(k))]))
+            }
+        }
+    }
+    if d.get(d.root, "Outlines") != 0 { hidden.push(loose.object([("kind", jt("outline")), ("label", jt("Bookmarks are removed on apply."))])) }
+    hidden
+}
+
+fn Book.terms(mut d: Book, areas: Areas) -> Vec<str> fails { tool_core.Error } {
+    let terms = std.BTreeMap.new<str, bool>()
+    let work: u64 = 0
+    let bytes: u64 = 0
+    for (i, regions) in areas.by_page.entries_cloned() {
+        let page = d.pages[i]
+        let s = d.scene(page)?
+        work += s.runs.len() * regions.len()
+        if work > 5000000 { fail tool_core.error(TOO_BIG) }
+        for r in s.runs {
+            for b in regions {
+                if !r.rect.overlaps(b) { continue }
+                let removed = r.text.trim()
+                if !removed.is_empty() {
+                    bytes += removed.len()
+                    if bytes > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+                    terms.insert(move removed, true)
+                }
+                break
+            }
+        }
+    }
+    terms.keys_cloned()
+}
+
+fn Book.fresh() -> Book {
+    let clean = Book {}
+    let root = clean.link()
+    clean.root = root
+    clean.put_name(root, "Type", "Catalog")
+    clean
+}
+
+fn rgb_bytes(p: drawing.Picture) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(p.width * p.height * 3)
+    for i in 0..p.width * p.height { bytes.push_bytes(p.rgba[4*i..4*i+3]) }
+    bytes.into_vec()
+}
+
+/// The output has new page objects, a single known base font and no other resources.
+/// Subset fonts, invisible text, form objects, actions and hidden strings cannot be copied
+/// here. Keep vector-only pages as pixels only when none of the terms touch them.
+fn Book.sanitized(mut d: Book, a: Areas, hits: [Hit], terms: [str]) -> Book needs { tool_core.Host } fails { tool_core.Error } {
+    let clean = Book.fresh()
+    let order: Vec<u64> = []
+    let operations: u64 = 0
+    for i in 0..d.pages.len() {
+        tool_core.check_cancelled()?
+        let p = d.pages[i]
+        let s = d.scene(p)?
+        let g = s.geometry
+        let boxes = a.by_page.get_cloned(i) ?? []
+        let size = std.num.max(1, boxes.len())
+        operations += size * (1 + s.runs.len())
+        if operations > 5000000 || s.runs.len() > 4000 { fail tool_core.error(TOO_BIG) }
+        if s.uncertain { fail tool_core.error("Redaction refused: page ${i+1} uses unsupported drawing instructions.") }
+        let fresh = clean.blank(g.w, g.h)?
+        order.push(fresh)
+        let bbox = box_at(0.0, 0.0, g.w, g.h)
+        if s.steps.len() != s.runs.len() {
+            if !hits.is_empty() || !terms.is_empty() || !s.runs.is_empty() {
+                fail tool_core.error("Redaction refused: cannot verify removal across text and graphics on this document.")
+            }
+            let picture = d.page_picture(s, 144.0, false)?
+            let rgb = rgb_bytes(picture)
+            let width = picture.width
+            let height = picture.height
+            operations += width * height
+            if operations > 25000000 { fail tool_core.error(TOO_BIG) }
+            for b in boxes {
+                let left = std.f64.floor(b.x0 * width.to_f64() / g.w).to_u64()
+                let top = std.f64.floor(b.y0 * height.to_f64() / g.h).to_u64()
+                let right = std.num.min(width, std.f64.ceil(b.x1 * width.to_f64() / g.w).to_u64())
+                let bottom = std.num.min(height, std.f64.ceil(b.y1 * height.to_f64() / g.h).to_u64())
+                if left >= right || top >= bottom { fail tool_core.error("Could not resolve the pixels of an area.") }
+                operations += (right - left) * (bottom - top)
+                if operations > 25000000 { fail tool_core.error(TOO_BIG) }
+                for y in top..bottom {
+                    for j in (width * y + left) * 3..(width * y + right) * 3 { rgb[j] = 0 }
+                }
+            }
+            let stream = clean.pixel_stream(rgb, width, height, "DeviceRGB")?
+            clean.show_image(fresh, stream, bbox, false)?
+            continue
+        }
+        let code = ""
+        let font = clean.standard_font(fresh)?
+        for r in s.runs {
+            if r.form || !r.simple || r.hidden || r.matrix.a <= 0.0 || r.matrix.d >= 0.0 || r.matrix.b != 0.0 || r.matrix.c != 0.0
+                || !one_of(r.font, ["Helvetica", "Helvetica-Bold", "Times-Roman", "Courier"]) {
+                fail tool_core.error("Redaction refused: page ${i+1} has unsupported or hidden text.")
+            }
+            let marked = for b in boxes { if r.rect.overlaps(b) { break true } } else { false }
+            if marked {
+                // Remove the entire showing string. Advance estimates cannot locate a
+                // boundary inside a glyph with enough certainty for partial removal.
+                let safe = Box { x0: r.rect.x0 - 1.0, x1: r.rect.x1 + 1.0, y0: r.rect.y0 - 1.0, y1: r.rect.y1 + 1.0 }
+                code.push(black_box(safe, g.h))
+                continue
+            }
+            let ink = pdf_color(r.color)
+            let x = decimal(r.matrix.e)
+            let y = decimal(g.h - r.matrix.f)
+            let text = win_text(r.text)?
+            code.push("q $ink rg BT /$font ${decimal(r.size)} Tf $x $y Td $text Tj ET Q\n")
+            if code.len() > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+        }
+        for box in boxes { code.push(black_box(box, g.h)) }
+        clean.set_contents(fresh, std.bytes.of_str(code))
+    }
+    clean.arrange(move order)?
+    clean
+}
+
+fn black_box(b: Box, h: f64) -> str {
+    "q 0 g ${decimal(b.x0)} ${decimal(h - b.y1)} ${decimal(b.w())} ${decimal(b.h())} re f Q\n"
+}
+
+/// Verify a freshly serialized revision, not the editor's in-memory view.
+fn check_redacted(saved: [u8], terms: [str], areas: Areas, args: std.json.Value) needs { tool_core.Host } fails { tool_core.Error } {
+    let proof = open_pdf(saved)?
+    let budget: u64 = 134217728
+    if proof.info != 0 || proof.get(proof.root, "Names") != 0 || proof.get(proof.root, "Metadata") != 0 || proof.get(proof.root, "AcroForm") != 0 {
+        fail tool_core.error("Hidden content remains after redaction.")
+    }
+    if args_present(args, "query") || args_present(args, "pattern") {
+        let after = proof.find(changed(args, "detail", jt("count")))?
+        if integer(after, "count", 1) != 0 { fail tool_core.error("The query still matches. No file written.") }
+    }
+    for p in 0..proof.pages.len() {
+        tool_core.check_cancelled()?
+        let slot = proof.pages[p]
+        let s = proof.scene(slot)?
+        if contains_any(s.text, terms, mut budget)? { fail tool_core.error("A redacted term still occurs. No file written.") }
+        if proof.get(slot, "Annots") != 0 || s.uncertain { fail tool_core.error("Could not verify redaction.") }
+        let .Some(zones) = areas.by_page.get_view(p) else { continue }
+        for r in s.runs {
+            for b in zones.view_of() {
+                if r.rect.overlaps(b) { fail tool_core.error("Text still touches a redaction area. No file written.") }
+            }
+        }
+        if !s.images.is_empty() {
+            if s.images.len() != 1 || !s.runs.is_empty() { fail tool_core.error("Could not verify redacted images.") }
+            let pic = proof.picture(s.images[0].slot)?
+            for b in zones.view_of() {
+                let x0 = std.f64.floor(b.x0 * pic.width.to_f64() / s.geometry.w).to_u64()
+                let y0 = std.f64.floor(b.y0 * pic.height.to_f64() / s.geometry.h).to_u64()
+                let x1 = std.num.min(pic.width, std.f64.ceil(b.x1 * pic.width.to_f64() / s.geometry.w).to_u64())
+                let y1 = std.num.min(pic.height, std.f64.ceil(b.y1 * pic.height.to_f64() / s.geometry.h).to_u64())
+                if x0 >= x1 || y0 >= y1 { fail tool_core.error("Cannot verify these redacted pixels.") }
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let i = 4 * (y * pic.width + x)
+                        if pic.rgba[i] != 0 || pic.rgba[i + 1] != 0 || pic.rgba[i + 2] != 0 { fail tool_core.error("Image pixels remain under a redaction area.") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn Book.redact(mut d: Book, op: str, args: std.json.Value) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
+    if op != "preview" && op != "apply" { fail tool_core.error("redact needs preview or apply.") }
+    let hits = d.targets(args)?
+    let areas = d.redaction_areas(args, hits)?
+    let terms = d.terms(areas)?
+    let summary = areas.result()
+    if op == "preview" {
+        let hidden = d.private_terms(terms)?
+        return loose.object([
+            ("matches", jn(hits.len())), ("areas", summary), ("text", loose.list([jt(s) for s in terms])),
+            ("hidden", loose.list(hidden)), ("scope", jt("Apply rebuilds the document, removes every touched text run in full and drops all interactive elements, attachments and metadata.")),
+        ])
+    }
+    if flag(args, "keep_hidden", false) { fail tool_core.error("Cannot verify redaction while keeping hidden data.") }
+    let clean = d.sanitized(areas, hits, terms)?
+    let bytes = clean.write()?
+    check_redacted(bytes, terms, areas, args)?
+    d = move clean
+    loose.object([
+        ("redacted", jn(hits.len())), ("left", jn(0)), ("areas", summary),
+        ("report", loose.object([("verified", loose.flag(true)), ("removed_complete_runs", jn(terms.len())),
+            ("warnings", loose.list([jt("Fresh PDF. Entire intersecting runs, interactive content, attachments and metadata removed.")]))])),
+    ])
+}

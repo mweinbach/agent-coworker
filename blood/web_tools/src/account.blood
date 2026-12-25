@@ -1,0 +1,74 @@
+/// A chat supplies the saved tool keys. There is no access to the login store from a tool.
+namespace web_tools
+
+/// One paid call. Combined search has two, even when it only returns web results. A service
+/// may bill by request, so record it even when the response gives no price. No query, server
+/// response, URL or credential is ever sent to the ledger.
+pub struct SearchUsage {
+    pub call_id: str,
+    pub provider: str,
+    pub image: bool,
+    pub cost_usd: Option<f64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+/// A session may price unquoted searches itself. Never infer dollars from the model handling
+/// this turn. A search provider bills separately.
+pub fn SearchUsage.account(u: SearchUsage, mut tracker: inference.CostTracker) -> Vec<inference.BudgetAlert>
+    needs { std.sys.Clock } fails { inference.BadBudget } {
+    if u.cost_usd is .Some(usd) { return tracker.record_other(usd)? }
+    []
+}
+
+pub shareable service SearchHost {
+    fn keys() -> config.ToolApiKeys;
+    fn record(usage: SearchUsage) -> Result<(), str>;
+}
+
+/// For a harness that accounts through tool events. Supply the session's saved tool_api_keys
+/// explicitly or an empty config.ToolApiKeys to use only the environment of the turn.
+pub layer Session(stored: config.ToolApiKeys): SearchHost needs { tool_core.Host } {
+    fn keys() -> config.ToolApiKeys { stored.clone() }
+
+    fn record(usage: SearchUsage) -> Result<(), str> {
+        let event = std.json.object()
+        event.push("callId", loose.text(usage.call_id))
+        event.push("provider", loose.text(usage.provider))
+        event.push("image", loose.flag(usage.image))
+        if usage.cost_usd is .Some(cost) { event.push("costUsd", std.json.Value.from_f64(cost)) }
+        if usage.input_tokens is .Some(n) { event.push("inputTokens", std.json.Value.from_u64(n)) }
+        if usage.output_tokens is .Some(n) { event.push("outputTokens", std.json.Value.from_u64(n)) }
+        tool_core.Host.emit("web_search_usage", event.finish())
+        .Ok(())
+    }
+}
+
+priv fn dollars(data: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = data.get_view(key) else { return .None }
+    if v.as_f64() is .Some(usd) && usd >= 0.0 && std.f64.is_finite(usd) { return .Some(usd) }
+    .None
+}
+
+priv fn explicit_price(data: std.json.Value) -> Option<f64> {
+    if data.get_view("costDollars") is .Some(cost) && dollars(cost, "total") is .Some(d) { return .Some(d) }
+    if data.get_view("usage") is .Some(usage) {
+        if usage.get_view("cost") is .Some(cost) && dollars(cost, "total_cost") is .Some(d) { return .Some(d) }
+        if dollars(usage, "cost_usd") is .Some(d) { return .Some(d) }
+    }
+    dollars(data, "cost_usd")
+}
+
+priv fn tokens(data: std.json.Value, primary: str, other: str) -> Option<u64> {
+    let .Some(usage) = data.get_view("usage") else { return .None }
+    if loose.count_at(usage, primary) is .Some(n) { return .Some(n) }
+    loose.count_at(usage, other)
+}
+
+fn usage_of(id: str, provider: str, image: bool, response: std.json.Value) -> SearchUsage {
+    SearchUsage {
+        call_id: id.clone(), provider: provider.clone(), image, cost_usd: explicit_price(response),
+        input_tokens: tokens(response, "input_tokens", "prompt_tokens"),
+        output_tokens: tokens(response, "output_tokens", "completion_tokens"),
+    }
+}

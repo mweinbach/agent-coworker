@@ -1,0 +1,120 @@
+/// An incoming reference reserves its slot before we fetch it. Only direct objects use
+/// recursion, so a long list of references cannot grow the program stack.
+namespace pdf_tools
+
+struct Reader {
+    doc: pdf.Doc,
+    pending: Vec<(u32, u16, u64)> = [],
+    slots: std.BTreeMap<u32, u64> = std.BTreeMap.new<u32, u64>(),
+}
+
+fn Reader.reserve(mut r: Reader, mut d: Book, num: u32, gen: u16) -> u64 fails { tool_core.Error } {
+    if r.slots.get_cloned(num) is .Some(slot) {
+        if d.objects[slot].generation != gen { fail tool_core.error("Conflicting generations of PDF object $num.") }
+        return slot
+    }
+    let slot = d.add(Object { number: num.to_u64(), generation: gen })
+    d.refs.insert(num.to_u64(), slot)
+    r.slots.insert(num, slot)
+    r.pending.push((num, gen, slot))
+    slot
+}
+
+fn Reader.span(r: Reader, data: [u8], s: pdf.ByteSpan) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    pdf.push_span(mut b, data, r.doc.arena.pool(), r.doc.objstm_pool.view_of(), s)
+    b.into_vec()
+}
+
+fn Reader.label(r: Reader, data: [u8], s: pdf.ByteSpan) -> str fails { tool_core.Error } {
+    if s.len > 4096 { fail tool_core.error(TOO_BIG) }
+    std.text.from_utf8(r.span(data, s)) catch { _ => fail tool_core.error("Invalid name in PDF dictionary.") }
+}
+
+fn Reader.read(mut r: Reader, data: [u8], mut d: Book, id: pdf.ObjId, depth: u64) -> u64 fails { tool_core.Error } {
+    if depth > 48 || d.objects.len() >= OBJECT_LIMIT || d.load_bytes > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+    let obj = pdf.arena_get(r.doc.arena, id)
+    if obj is .Ref { num, gen } { return r.reserve(mut d, num, gen)? }
+    let node = r.object(data, mut d, obj, depth)?
+    d.add(move node)
+}
+
+fn Reader.object(mut r: Reader, data: [u8], mut d: Book, obj: pdf.Obj, depth: u64) -> Object fails { tool_core.Error } {
+    match obj {
+        .Null => Object {},
+        .Bool(b) => Object { kind: .Token, word: if b { "true" } else { "false" } },
+        .Int(n) => Object { kind: .Token, word: "$n" },
+        .Real(s) => Object { kind: .Token, word: r.label(data, s)? },
+        .Name(s) => Object { kind: .Name, word: r.label(data, s)? },
+        .Str(s) => {
+            d.load_bytes += s.len
+            if d.load_bytes > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+            Object { kind: .String, bytes: r.span(data, s) }
+        },
+        .Array { start, len } => {
+            let values: Vec<u64> = []
+            for i in start.to_u64()..(start.to_u64() + len.to_u64()) {
+                let item = r.doc.arena.items()[i]
+                values.push(r.read(data, mut d, item, depth + 1)?)
+            }
+            Object { kind: .Array, values }
+        },
+        .Dict { start, len } => {
+            let o = Object { kind: .Dict }
+            for i in start.to_u64()..(start.to_u64() + len.to_u64()) {
+                let entry = r.doc.arena.entries()[i]
+                let key = r.label(data, entry.key)?
+                if o.entries.contains(key) { fail tool_core.error("Duplicate /$key in a PDF dictionary.") }
+                let value = r.read(data, mut d, entry.val, depth + 1)?
+                o.entries.insert(move key, value)
+            }
+            o
+        },
+        .Stream { dict, data_src, data_start, data_len } => {
+            d.load_bytes += data_len
+            if d.load_bytes > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+            let sub = pdf.arena_get(r.doc.arena, dict)
+            let o = r.object(data, mut d, sub, depth)?
+            o.kind = .Stream
+            o.bytes = r.span(data, pdf.ByteSpan { src: data_src, start: data_start, len: data_len })
+            o
+        },
+        .Ref { .. } => fail tool_core.error("An indirect PDF object cannot consist of only another reference."),
+    }
+}
+
+fn open_pdf(bytes: [u8]) -> Book fails { tool_core.Error } {
+    if bytes.len() > INPUT_LIMIT { fail tool_core.error("PDF exceeds the 100 MiB PDF tool limit.") }
+    let doc = pdf.parse_doc(bytes) catch { e => fail tool_core.error("Failed to open PDF: ${pdf.format_pdf_error(e)}") }
+    let pages = pdf.collect_pages_strict(bytes, mut doc) catch { e => fail tool_core.error(pdf.format_pdf_error(e)) }
+    if pages.is_empty() || pages.len() > PAGE_LIMIT { fail tool_core.error("PDF must have 1 to $PAGE_LIMIT pages.") }
+    let .Some((root, gen)) = doc.root_ref else { fail tool_core.error("No PDF catalog.") }
+    let next_num = doc.declared_size
+    if next_num > 2000000 { fail tool_core.error(TOO_BIG) }
+    let d = Book { next_num, revision: revision_of(bytes) }
+    let r = Reader { doc }
+    let catalog = r.reserve(mut d, root, gen)?
+    d.root = catalog
+    if r.doc.info_ref is .Some((n, g)) {
+        let info = r.reserve(mut d, n, g)?
+        d.info = info
+    }
+    for p in pages {
+        let page = r.reserve(mut d, p.obj_num, p.gen)?
+        d.pages.push(page)
+    }
+    let i: u64 = 0
+    while i < r.pending.len() {
+        let (n, g, slot) = r.pending[i]
+        let reference = pdf.arena_push(mut r.doc.arena, .Ref { num: n, gen: g }) catch { e => fail tool_core.error(pdf.format_pdf_error(e)) }
+        let id = pdf.resolve_obj(bytes, mut r.doc, reference) catch { e => fail tool_core.error(pdf.format_pdf_error(e)) }
+        let obj = pdf.arena_get(r.doc.arena, id)
+        let node = r.object(bytes, mut d, obj, 0)?
+        node.number = n.to_u64()
+        node.generation = g
+        d.next_num = std.num.max(d.next_num, n.to_u64() + 1)
+        d.objects[slot] = move node
+        i += 1
+    }
+    d
+}

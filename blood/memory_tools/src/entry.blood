@@ -1,0 +1,123 @@
+namespace memory_tools
+
+/// Mirrors the SQLite migration's Markdown safety rules, with Rust's larger limit for advanced memories.
+pub const MAX_MEMORY_FILE_BYTES: u64 = 2 * 1024 * 1024
+pub const MAX_MEMORY_ENTRIES_PER_DIR: u64 = 200
+
+/// Markdown, with the scope label used to reach it. A session's own (chats) entry is a workspace
+/// memory to that session and a chats memory to sessions in other projects.
+@derive(Eq, Show)
+pub struct AdvancedMemoryEntry {
+    pub slug: str,
+    pub name: str,
+    pub description: str,
+    pub memory_type: str,
+    pub scope: str,
+    pub body: str,
+    pub updated_at: str,
+    pub origin_session_id: Option<str> = .None,
+}
+
+/// The shape used by manageMemory read/create/update/edit. Its summaries omit body and scope.
+pub fn AdvancedMemoryEntry.value(e: AdvancedMemoryEntry) -> std.json.Value { entry_json(e, .Full) }
+
+@derive(Copy)
+priv enum Detail { Full, Summary }
+
+fn entry_summary(e: AdvancedMemoryEntry) -> std.json.Value { entry_json(e, .Summary) }
+
+priv fn entry_json(e: AdvancedMemoryEntry, detail: Detail) -> std.json.Value {
+    let o = std.json.object()
+    o.push("slug", loose.text(e.slug))
+    o.push("name", loose.text(e.name))
+    o.push("description", loose.text(e.description))
+    o.push("type", loose.text(e.memory_type))
+    if detail is .Full {
+        o.push("scope", loose.text(e.scope))
+        o.push("body", loose.text(e.body))
+    }
+    o.push("updatedAt", loose.text(e.updated_at))
+    if e.origin_session_id is .Some(id) { o.push("originSessionId", loose.text(id)) }
+    o.finish()
+}
+
+/// JSON strings are also valid YAML, including embedded newlines and quotes.
+fn entry_markdown(e: AdvancedMemoryEntry) -> str {
+    let origin = if e.origin_session_id is .Some(id) { "originSessionId: ${std.json.encode(id)}\n" } else { "" }
+    "---\nname: ${std.json.encode(e.name)}\ndescription: ${std.json.encode(e.description)}\ntype: ${std.json.encode(e.memory_type)}\nupdated_at: ${std.json.encode(e.updated_at)}\n${origin}---\n\n${e.body}\n"
+}
+
+/// UTF-8 BOM, LF or CRLF, and a closing delimiter at EOF are all accepted. A missing closing
+/// delimiter is part of the body. Only a line containing exactly '---' is a delimiter.
+priv fn frontmatter(text: str) -> (Option<str>, str) {
+    let raw = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    let start: u64 = if raw.starts_with("---\n") { 4 } else if raw.starts_with("---\r\n") { 5 } else { 0 }
+    if start > 0 {
+        let i = start
+        while i + 3 <= raw.len() {
+            if raw.byte(i) == '-' && raw.byte(i + 1) == '-' && raw.byte(i + 2) == '-' {
+                let after = i + 3
+                if after < raw.len() && raw.byte(after) == '\r' { after += 1 }
+                if after == raw.len() || raw.byte(after) == '\n' {
+                    return (.Some(raw[start..i].clone()), raw[after..raw.len()].trim())
+                }
+            }
+            let .Ok(next) = try raw.find_from("\n", i) else { break }
+            i = next + 1
+        }
+    }
+    (.None, raw.trim())
+}
+
+priv fn scalar(doc: yaml.Doc, key: Option<yaml.NodeId>, name: str) -> Option<str> {
+    let .Some(parent) = key else { return .None }
+    let .Some(node) = doc.get(parent, name) else { return .None }
+    let budget: u64 = 16
+    let .Some(id) = doc.resolve_with_budget(node, mut budget) else { return .None }
+    if doc.kind(id) != .Scalar || doc.is_null(id) { return .None }
+    doc.as_str(id)
+}
+
+/// TS stored two fields in metadata; they may be absent, blank, or non-strings. Avoid building a
+/// tree of arbitrary metadata and never materialize an expanded YAML alias.
+priv fn legacy_string(doc: yaml.Doc, meta: Option<yaml.NodeId>, key: str) -> Option<str> {
+    let .Some(parent) = meta else { return .None }
+    let .Some(node) = doc.get(parent, key) else { return .None }
+    if doc.is_null(node) || doc.as_bool(node).is_some() || doc.as_f64(node).is_some() { return .None }
+    let .Some(text) = doc.as_str(node) else { return .None }
+    not_blank(.Some(text.trim()))
+}
+
+fn parse_entry(slug: str, scope: str, raw: str, modified: std.time.Timestamp) -> AdvancedMemoryEntry {
+    let (header, body) = frontmatter(raw)
+    let entry = AdvancedMemoryEntry {
+        slug: slug.clone(), name: slug.clone(), description: "", memory_type: DEFAULT_MEMORY_TYPE,
+        scope: scope.clone(), body, updated_at: config.iso_millis(modified),
+    }
+    let .Some(front) = header else { return entry }
+    let .Ok(doc) = try yaml.parse_with(front, yaml.Options {
+        max_depth: 32, max_nodes: 8_192, max_input_bytes: MAX_MEMORY_FILE_BYTES,
+        max_alias_expansions: 64, max_decoded_bytes: MAX_MEMORY_FILE_BYTES,
+    }) else { return entry }
+    let root = doc.root_id()
+    let .Some(id) = root else { return entry }
+    let meta = doc.get(id, "metadata")
+    if scalar(doc, root, "name") is .Some(name) { entry.name = name.clone() }
+    entry.description = scalar(doc, root, "description") ?? ""
+    entry.memory_type = not_blank(scalar(doc, root, "type")) ?? legacy_string(doc, meta, "type") ?? DEFAULT_MEMORY_TYPE
+    entry.origin_session_id = if not_blank(scalar(doc, root, "originSessionId")) is .Some(value) {
+        .Some(value.clone())
+    } else { legacy_string(doc, meta, "originSessionId") }
+    if scalar(doc, root, "updated_at") is .Some(updated) && updated != "" { entry.updated_at = updated.clone() }
+    entry
+}
+
+/// The file keeps one final newline. The injected prompt does not.
+fn render_memory_index(entries: Vec<AdvancedMemoryEntry>) -> str {
+    let lines: Vec<str> = ["# Memory Index", ""]
+    for e in entries {
+        let line = "- **${e.name}** (`${e.slug}` [${e.memory_type}]): ${e.description}"
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}

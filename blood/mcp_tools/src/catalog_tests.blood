@@ -1,0 +1,112 @@
+/// The permissions and hints in `mcp_tools.rs`, and Rust's skill overflow cases.
+namespace mcp_tools
+
+fn json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => {
+        assert false
+        .Null
+    } }
+}
+
+fn local() -> tool_core.Context { tool_core.Context.local("/tmp/ws", "/tmp/home") }
+
+fn ping() -> mcp_core.Tool {
+    mcp_core.Tool {
+        name: "ping", description: "Ping a server",
+        input: json(r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}"#),
+    }
+}
+
+fn listed(servers: [str]) -> mcp.Loaded {
+    let out = mcp.Loaded { tools: mcp_core.name_tools([(s.clone(), [ping()]) for s in servers]) }
+    for name in servers {
+        out.servers.push(mcp.Connected { name: name.clone(), title: .None, instructions: .Some("Instructions of $name") })
+        out.errors.push(mcp.ServerError { server: name.clone(), error: "a message from $name" })
+    }
+    out
+}
+
+test "read-only roles and profiles, normalized names and server errors" {
+    let c = local()
+    let servers = ["github", "linear server", "other"]
+    assert access_enabled(c)
+    assert catalog_of(c, listed(servers)).tools.len() == 3
+    let explorer = tool_core.Context { read_only: true, ..c.clone() }
+    assert !access_enabled(explorer)
+    assert catalog_of(explorer, listed(servers)).tools.is_empty()
+    for original in [c, explorer] {
+        let base = original.clone()
+        base.allowed_mcp_servers = .Some([])
+        assert !access_enabled(base) && catalog_of(base, listed(servers)).servers.is_empty()
+        for s in ["linear server", "linear  server", "linear_server", " linear server "] {
+            base.allowed_mcp_servers = .Some([s.clone()])
+            assert access_enabled(base) && server_allowed(base, "linear server")
+            let visible = catalog_of(base, listed(servers))
+            assert visible.servers.len() == 1 && visible.servers[0].name == "linear server"
+            assert visible.errors == [code_mode.ServerError { server: "linear server", error: "a message from linear server" }]
+            assert visible.tools.len() == 1 && visible.tools[0].qualified == "mcp__linear_server__ping"
+        }
+        base.allowed_mcp_servers = .Some(["GitHub"])
+        assert !server_allowed(base, "github")
+        assert catalog_of(base, listed(["GitHub", "GitHub!"])).tools.is_empty()
+    }
+}
+
+test "native servers, even when one is unnamed or uses an alternative section or spelling" {
+    let ctx = local()
+    assert native_server_allowed(ctx, true, .Some("x")) && native_server_allowed(ctx, true, .None)
+    assert !native_server_allowed(ctx, false, .Some("x")) && !native_server_allowed(ctx, false, .None)
+    ctx.read_only = true
+    assert !native_server_allowed(ctx, true, .Some("crm")) && !native_server_allowed(ctx, true, .None)
+    ctx.allowed_mcp_servers = .Some(["crm"])
+    assert !native_server_allowed(ctx, false, .Some("crm")) && !native_server_allowed(ctx, true, .None)
+    let options: Map<str, std.json.Value> = Map.new()
+    let own = json(r#"{"nativeMcpServers":[{"name":" crm "},{"name":"other"},{}],"native_mcp_server":{"name":"blocked"}}"#)
+    for section in ["google", "vertex"] { options.insert(section.clone(), own.clone()) }
+    options.insert("nativeMcpServer", json(r#"{"name":"other"}"#))
+    options.insert("native_mcp_servers", json(r#"[{"name":"crm"},{"name":"other"},{}]"#))
+    let only_crm = provider_options(ctx, true, options)
+    for section in ["google", "vertex"] {
+        let v = only_crm.get_cloned(section) ?? .Null
+        assert loose.member(v, "nativeMcpServers") == .Some(json(r#"[{"name":" crm "}]"#))
+        assert loose.member(v, "native_mcp_server") == .Some(.Null)
+    }
+    assert only_crm.get_cloned("nativeMcpServer") == .Some(.Null)
+    assert only_crm.get_cloned("native_mcp_servers") == .Some(json(r#"[{"name":"crm"}]"#))
+    assert provider_options(ctx, false, options).get_cloned("native_mcp_servers") == .Some(loose.list([]))
+}
+
+test "unknown, destructive or conflicting MCP annotations are sequential" {
+    let a = ping()
+    assert !reads_only(a)
+    a.annotations = .Some(mcp_core.Annotations { read_only_hint: .Some(true) })
+    assert reads_only(a)
+    a.annotations = .Some(mcp_core.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(true) })
+    assert !reads_only(a)
+    a.annotations = .Some(mcp_core.Annotations { destructive_hint: .Some(false) })
+    assert !reads_only(a)
+}
+
+test "only the actual skill load and read targets can skip overflow, as in Rust" {
+    provide { std.sys.Host } {
+        for c in interop.cases_of("cowork-mcp", "mcp", "skillTools")? {
+            assert skill_content(interop.str_in(c, "name")) == (interop.get(c, "made").as_bool() ?? false)
+        }
+    }
+    for id in ["mcp__docs_server__mcp_skill_load", "mcp__docs_server__mcp_skill_read_file", "mcp__a__mcp_skill_load"] { assert skill_content(id) }
+    for id in ["mcp_skill_load", "mcp____mcp_skill_load", "mcp__docs_server__not_mcp_skill_load", "mcp__docs_server__mcp_skill_load_2",
+        "mcp__docs_server__mcp_skill_loader", "mcp__docs_server__mcp_skills_list", "mcp__a__b__mcp_skill_load", "read", "toolCall", "mcpCall"] { assert !skill_content(id) }
+}
+
+test "a qualified name has exactly one server and tool and the index sees it once" {
+    let shown = listed(["one", "two", "three"])
+    shown.tools[1].qualified = shown.tools[0].qualified.clone()
+    let c = catalog_of(local(), move shown)
+    provide { ForTurn(move c) } {
+        assert definitions().len() == 1
+        assert Turn.named("mcp__one__ping").is_none() && Turn.named("ping").is_none()
+        let words = code_mode.ToolIndex.of(definitions())
+        let .Ok(q) = code_mode.ToolQuery.of(json(r#"{"query":"*","namespace":"three"}"#)) else { assert false; return }
+        assert words.search(q, []).names == ["mcp__three__ping"]
+    }
+}

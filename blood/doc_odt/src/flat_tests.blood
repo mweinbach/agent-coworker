@@ -48,8 +48,9 @@ test "pictures, headers and what a flat file says about itself" {
         let body = "<office:body><office:text><text:p>Before$frame</text:p><text:p>After</text:p></office:text></office:body>"
         let file = std.bytes.of_str("\u{feff}<?xml version=\"1.0\"?><office:document $NAMES $FLAT>$meta$shared$body</office:document>")
         let parts = read(file)?.parts
-        assert parts.media.items.len() == 1
-        assert parts.media.items[0].bytes == picture()
+        let made = made_of(file)?
+        assert made.parts.get_cloned("word/media/image0.png") == .Some(hex_text(picture()))
+        assert made.parts.get_cloned("word/media/image1.png").is_none()
         assert parts.body.xml.contains("<pic:pic")
         assert parts.bands.any { b => b.text.xml.contains("On top") }
         assert parts.properties.title == "Plan"

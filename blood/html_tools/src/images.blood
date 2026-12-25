@@ -1,0 +1,171 @@
+/// Local paths are recognized in linear time. In particular we never rescan the page prefix
+/// for every slash, and never add the full length of an image until we know the result will fit.
+namespace html_tools
+
+/// A file handle can be much more expensive than its name. Bound probes too, including failures.
+priv const MAX_SOURCES: u64 = 512
+priv const MAX_NAME: u64 = 4096
+
+fn inline_images(ctx: tool_core.Context, raw: str) -> str needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host,
+} fails { tool_core.Error } {
+    if !raw.contains("/") { return raw.clone() }
+    let out = std.text.Builder.with_capacity(raw.len())
+    let cache = std.BTreeMap.new<str, Option<str>>()
+    let cursor = Markup {}
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        if at % 65536 == 0 { alive()? }
+        let start = at
+        if cursor.skip(raw, mut at) { continue }
+        let explicit = at_file(raw, start)
+        if !explicit && raw.byte(start) != '/' { continue }
+        if start > 0 && !is_boundary(raw.byte(start - 1)) { continue }
+        let file = if explicit { start + 7 } else { start }
+        if file >= raw.len() || raw.byte(file) != '/' || (file + 1 < raw.len() && raw.byte(file + 1) == '/') {
+            // A remote file authority is never a workspace path.
+            if explicit { fail tool_core.error("Use a local image or a data: URI; remote file paths are not allowed.") }
+            continue
+        }
+        let end = file + 1
+        while end < raw.len() && !ends_path(raw.byte(end)) { end += 1 }
+        at = end
+        if end - file > MAX_NAME || !raw.is_char_boundary(end) {
+            if explicit { fail tool_core.error("Invalid or overlong local image path.") }
+            continue
+        }
+        let path = raw[file..end].clone()
+        let svg = std.text.ascii_lower_str(path).ends_with(".svg")
+        if !svg && !is_image_name(path) { continue }
+        let looks_local = explicit || is_local_name(path)
+        if !local_allowed(ctx) {
+            if looks_local { fail tool_core.error("Embed these images as data: URIs instead of local paths: ${path}. Only writable sessions may pass a local image path.") }
+            continue
+        }
+        if !cache.contains(path) {
+            if cache.len() >= MAX_SOURCES { fail tool_core.error("Too many distinct image paths. Embed images as data: URIs.") }
+            let uri = image_uri(ctx, path, looks_local)?
+            cache.insert(path.clone(), move uri)
+        }
+        let .Some(.Some(uri)) = cache.get_view(path) else { continue }
+        let frag = end
+        if end < raw.len() && raw.byte(end) == '#' {
+            let k = end + 1
+            while k < raw.len() && is_fragment_byte(raw.byte(k)) { k += 1 }
+            if k > end + 1 { at = k }
+        }
+        let extra = if svg { at - frag } else { 0 }
+        if out.len() + start - last + uri.len() + extra + raw.len() - at > protocol.html_render.HTML_RENDER_MAX_PAGE_BYTES { fail too_big() }
+        out.push_str_range(raw, last, start - last)
+        out.push_str(uri)
+        if extra != 0 { out.push_str_range(raw, frag, extra) }
+        last = at
+    }
+    if last == 0 { return raw.clone() }
+    out.push_str_range(raw, last, raw.len() - last)
+    out.finish()
+}
+
+priv fn at_file(s: str, i: u64) -> bool {
+    i + 7 <= s.len() && (s.byte(i) == 'f' || s.byte(i) == 'F') && std.bytes.eq_ignore_ascii_case(s, i, i + 7, "file://")
+}
+
+priv fn ends_path(c: u8) -> bool { std.text.is_ascii_space(c) || (c is '"' | '\'' | '\x60' | '<' | '>' | '(' | ')' | '\\' | '?' | '#' | 0) }
+
+priv fn is_boundary(c: u8) -> bool { std.text.is_ascii_space(c) || (c is '"' | '\'' | '\x60' | '(' | '=' | ',') }
+
+priv fn is_fragment_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || (c is '-' | '_' | '.' | ':') }
+
+priv fn is_local_name(path: str) -> bool {
+    for p in ["/Users/", "/home/", "/tmp/", "/var/", "/private/", "/Volumes/", "/opt/"] {
+        if path.starts_with(p) { return true }
+    }
+    false
+}
+
+priv fn is_image_name(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// Single forward scan. A quote in a caption may contain '>' or the spelling of another attribute.
+@derive(Copy)
+priv struct Markup { in_tag: bool = false, quote: u8 = 0, in_caption: bool = false }
+
+priv fn Markup.skip(mut m: Markup, raw: str, mut pos: u64) -> bool {
+    let start = pos
+    let b = raw.byte(start)
+    pos += 1
+    if m.quote != 0 {
+        if b == m.quote { m.quote = 0; m.in_caption = false; return true }
+        return m.in_caption
+    }
+    if b == '<' {
+        if std.text.matches_at(raw, start, "<!--") {
+            let end = raw.find_from("-->", start + 4) catch { NotFound => { pos = raw.len(); return true } }
+            pos = end + 3
+        } else { m.in_tag = true }
+        return true
+    }
+    if !m.in_tag { return false }
+    if b == '>' { m.in_tag = false; return true }
+    if b == '\'' || b == '"' { m.quote = b; m.in_caption = text_attribute(raw, start); return true }
+    false
+}
+
+priv fn text_attribute(raw: str, at: u64) -> bool {
+    let end = at
+    while end > 0 && std.text.is_ascii_space(raw.byte(end - 1)) { end -= 1 }
+    if end == 0 || raw.byte(end - 1) != '=' { return false }
+    end -= 1
+    while end > 0 && std.text.is_ascii_space(raw.byte(end - 1)) { end -= 1 }
+    for name in ["title", "alt", "placeholder", "aria-label", "aria-description"] {
+        if end > name.len() && std.text.is_ascii_space(raw.byte(end - name.len() - 1))
+            && std.bytes.eq_ignore_ascii_case(raw, end - name.len(), end, name) { return true }
+    }
+    false
+}
+
+priv fn image_uri(ctx: tool_core.Context, path: str, looks_local: bool) -> Option<str>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    alive()?
+    let bytes = local(ctx, path, protocol.html_render.HTML_RENDER_MAX_IMAGE_BYTES) catch {
+        e => {
+            alive()?
+            if !looks_local { return .None }
+            if e.message == IMAGE_TOO_BIG { fail e }
+            fail missing(path)
+        }
+    }
+    let .Some(mime) = image_mime(bytes) else { fail missing(path) }
+    alive()?
+    .Some("data:${mime};base64,${std.enc.base64_str(bytes, .Standard)}")
+}
+
+priv fn missing(path: str) -> tool_core.Error {
+    tool_core.error("These local images could not be read: ${path}. Use absolute paths to existing image files, or remove them.")
+}
+
+/// An extension selects candidates, never the type of the data URI. Even valid XML must be a safe
+/// static SVG before a file can be included. Never take other active content just because it mentions SVG.
+fn image_mime(bytes: [u8]) -> Option<str> {
+    if std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n") { return .Some("image/png") }
+    if std.bytes.starts_with(bytes, b"\xff\xd8\xff") { return .Some("image/jpeg") }
+    if std.bytes.starts_with(bytes, b"GIF87a") || std.bytes.starts_with(bytes, b"GIF89a") { return .Some("image/gif") }
+    if bytes.len >= 12 && std.bytes.starts_with(bytes, b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP") { return .Some("image/webp") }
+    if std.bytes.starts_with(bytes, b"BM") { return .Some("image/bmp") }
+    if std.bytes.starts_with(bytes, b"\0\0\x01\0") || std.bytes.starts_with(bytes, b"\0\0\x02\0") { return .Some("image/x-icon") }
+    if bytes.len >= 12 && std.bytes.eq(bytes[4..8], b"ftyp") {
+        for brand in ["avif", "avis", "mif1", "msf1"] { if std.bytes.eq(bytes[8..12], brand) { return .Some("image/avif") } }
+    }
+    if bytes.len > visualization.MAX_HTML_BYTES { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .None }
+    if text.contains("<svg") && !std.text.ascii_lower_str(text).contains("<html") && (try visualization.validate_svg(text)).is_ok() {
+        return .Some("image/svg+xml")
+    }
+    .None
+}

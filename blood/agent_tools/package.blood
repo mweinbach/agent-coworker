@@ -1,0 +1,16 @@
+/// Child agents, thread management and isolated Git worktrees.
+Package {
+    name: "agent_tools"
+    src: "src"
+    caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "sandbox_core" }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+    ]
+    test_caps: [.Env]
+}

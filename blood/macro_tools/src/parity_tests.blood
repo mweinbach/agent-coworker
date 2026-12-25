@@ -1,0 +1,71 @@
+namespace macro_tools
+
+/// Load the same source and all four printed lines recorded by Cowork's Rust Office engine.
+/// The tool must preserve the spaces between columns and leave the file alone.
+test "application settings give the Rust Debug.Print transcript through the full tool" {
+    provide { std.sys.Host, tool_files.FileSys, Person, office_tools.NoAccess } {
+        let base = "interop/sheet_macros/application"
+        let own = office_fixtures.json("$base.json")?.at(0)?
+        assert interop.str_in(own, "name") == "settings"
+        let lines: Vec<str> = []
+        for line in loose.items_of(interop.get(own, "lines")) { lines.push(line.as_str() ?? "") }
+        assert lines.len() == 4
+        let temp = std.r#test.TempDir.with_prefix("macro-raw")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ctx = folder(temp.path())?
+        let path = config.join(ctx.cwd, "book.xlsm")
+        let input = book_with(office_fixtures.text("$base.bas")?)?
+        std.sys.Fs.write(path, input)?
+        let text = call(ctx, RUN, run_body("T_settings"))?
+        assert text.contains("ran and changed nothing")
+        assert text.ends_with("\nDebug.Print:\n${std.text.join(lines, "\n")}")
+        assert std.sys.Fs.read(path)? == input
+    }
+}
+
+/// Compare the raw tools from the Rust interop catalog. Keep insertion order, required keys and
+/// descriptions. The two obsolete password slots are the only intentionally removed properties.
+test "the three schemas match the Rust catalog except for private credentials" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        let ours = definitions()
+        for entry in interop.cases_of("cowork-tools", "tools", "catalog")? {
+            let name = interop.str_in(entry, "name")
+            for made in ours {
+                if name != made.name { continue }
+                count += 1
+                assert made.description == interop.str_in(entry, "description")
+                let rust = interop.get(entry, "parameters")
+                let fields = interop.get(rust, "properties")
+                let .Object { keys, values } = fields else { assert false; return }
+                let props = std.json.object()
+                for i in 0..keys.len() { if keys[i] != "password" { props.push(keys[i], values[i]) } }
+                let expected = loose.object([
+                    ("type", loose.text("object")), ("properties", props.finish()), ("required", interop.get(rust, "required")),
+                    ("additionalProperties", loose.flag(false))
+                ])
+                assert interop.difference(name, made.parameters, expected).is_none()
+            }
+        }
+        assert count == 3
+    }
+}
+
+test "approval preview includes replacements, added and removed modules, and signature loss" {
+    let changes: Vec<vba_projects.CodeChange> = [
+        .Set { module: "Orders", code: "'one" }
+        .Replace { module: "Orders", find: "before", replace: "after" }
+        .Add { name: "Another", kind: .Standard, code: "Sub A()\nEnd Sub" }
+        .Rename { module: "Orders", name: "Billing" }
+        .Remove { module: "Billing" }
+    ]
+    let text = asked_code(changes, true)
+    assert text.contains("this removes the signature") && text.contains("New code of Orders:\n'one")
+    assert text.contains("instead of\nbefore\nthis:\nafter")
+    assert text.contains("New module Another:") && text.contains("Orders to Billing") && text.contains("Billing with its code")
+    let long = ""
+    for _i in 0..MAX_ASKED { long.push("🧾") }
+    let shown = asked_code([.Set { module: "Main", code: long }], false)
+    assert shown.starts_with("This is too long to show in full:") && shown.contains("characters are not shown below.\nChanges VBA code")
+    assert clean("a\nb\u{202e}c.xlsm") == "a b c.xlsm"
+}

@@ -1,0 +1,110 @@
+/// A replay is a multiset. Start order, not the order workers finish, selects the next
+/// answer for identical calls. The canonical digest and every JSONL record come from js_vm.
+namespace workflow_tools
+
+const MAX_JOURNAL: u64 = js_vm.MAX_WORKFLOW_JOURNAL_BYTES
+const MAX_LINE: u64 = 8 * 1024 * 1024
+priv const JOURNAL_NAME: str = "journal.jsonl"
+
+struct Tape {
+    base: str = "",
+    path: str = "",
+    next_byte: u64 = 0,
+    id: Option<std.sys.FileId> = .None,
+    cache: std.BTreeMap<str, Vec<js_vm.WorkflowJournalEntry>> = std.BTreeMap.new<str, Vec<js_vm.WorkflowJournalEntry>>(),
+}
+
+fn file_for(base: str, run: str) -> str fails { tool_core.Error } {
+    config.join(js_vm.workflow_run_dir(base, run) catch { e => fail tool_core.error(e.message) }, JOURNAL_NAME)
+}
+
+fn Tape.open(ctx: tool_core.Context, run_id: str, resume: Option<str>, dry: bool) -> Tape needs { Files } fails { tool_core.Error } {
+    if dry { return Tape {} }
+    let base = project_dir(ctx)
+    let path = file_for(base, run_id)?
+    let out = Tape { base, path }
+    if resume is .Some(from_run) {
+        let prev = file_for(out.base, from_run)?
+        check_inside(out.base, prev)?
+        if tool_files.read_private(ctx, .ProjectWorkflows, prev, MAX_JOURNAL)? is .Some(bytes) {
+            let raw = std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail tool_core.error("Invalid workflow journal encoding.") }
+            out.index_prior(raw)?
+        }
+    }
+    // The guarded publisher creates the parent through pinned handles and checks a fresh name.
+    check_inside(out.base, out.path)?
+    tool_files.put_private(ctx, .ProjectWorkflows, out.path, .None, [])?
+    let .Some(st) = status(out.path)? else { fail tool_core.error("Workflow journal disappeared.") }
+    if st.nlink != 1 || st.kind != .File || st.len != 0 || st.file_id().is_none() { fail tool_core.error("Unsafe workflow journal.") }
+    out.id = st.file_id()
+    out
+}
+
+/// A crashed last write can leave a partial line. Stop there, never interpret later lines.
+/// Do not allocate one string or one option per newline across a 64 MiB hostile file.
+priv fn Tape.index_prior(mut tape: Tape, text: str) fails { tool_core.Error } {
+    let lines = std.BTreeMap.new<(u64, u64), js_vm.WorkflowJournalEntry>()
+    let begin: u64 = 0
+    let ordinal: u64 = 0
+    while begin < text.len() {
+        let end = std.text.find_byte_in(text, begin, text.len(), '\n')
+        let line = text[begin..end].trim_view()
+        begin = end + 1
+        if line.is_empty() { continue }
+        if line.len() > MAX_LINE || ordinal >= js_vm.WORKFLOW_MAX_AGENTS_PER_RUN {
+            fail tool_core.error("Workflow journal exceeds the run limits.")
+        }
+        let parsed: Option<js_vm.WorkflowJournalEntry> = try wire.parse<js_vm.WorkflowJournalEntry>(line)
+        let .Some(entry) = parsed else { break }
+        ordinal += 1
+        if entry.agent_id is .Some(id) && id.starts_with("dry-")
+            && entry.result.as_str_view() is .Some(s) && s.starts_with("[dry-run] ") { continue }
+        if entry.digest.len() != 64 || entry.index >= js_vm.WORKFLOW_MAX_AGENTS_PER_RUN { continue }
+        tool_core.check_shape(entry.result)?
+        lines.insert((entry.index, ordinal), move entry)
+    }
+    while lines.pop_last() is .Some((_, item)) {
+        let group = tape.cache.remove(item.digest) ?? []
+        let key = item.digest.clone()
+        group.push(move item)
+        tape.cache.insert(move key, move group)
+    }
+}
+
+fn Tape.take(mut tape: Tape, digest: str) -> Option<js_vm.WorkflowJournalEntry> {
+    let .Some(group) = tape.cache.remove(digest) else { return .None }
+    let hit = (try group.pop()).ok()
+    if !group.is_empty() { tape.cache.insert(digest.clone(), move group) }
+    hit
+}
+
+/// There is a single writer per new, random run id. We never create through an unchecked
+/// pathname, truncate an existing run, wait on a foreign advisory lock or follow a link.
+/// Write to the verified existing descriptor and recheck identity on each checkpoint.
+fn Tape.append(mut t: Tape, row: js_vm.WorkflowJournalEntry) needs { std.sys.Fs } fails { tool_core.Error } {
+    if t.path.is_empty() { return }
+    let line = wire.encode<js_vm.WorkflowJournalEntry>(row)
+    line.push("\n")
+    if line.len() > MAX_LINE || line.len() > MAX_JOURNAL - t.next_byte {
+        fail tool_core.error("Workflow journal entry exceeds the replay limit.")
+    }
+    check_inside(t.base, t.path)?
+    let fd = std.sys.Fs.open(t.path, .ReadWriteNoFollow) catch { e => fail tool_core.error("Could not open workflow journal: ${e.kind.message()}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail tool_core.error(e.kind.message()) }
+    if st.nlink != 1 || st.kind != .File || st.len != t.next_byte || st.file_id() != t.id || status(t.path)? != .Some(st) {
+        fail tool_core.error("Workflow journal changed during execution.")
+    }
+    check_inside(t.base, t.path)?
+    let content = std.bytes.of_str(line)
+    let offset: u64 = 0
+    while offset < content.len() {
+        let count = std.sys.Fs.write_at(fd, t.next_byte + offset, content[offset..content.len()]) catch {
+            e => fail tool_core.error("Could not append workflow journal: ${e.kind.message()}")
+        }
+        if count == 0 || count > content.len() - offset { fail tool_core.error("Short write to workflow journal.") }
+        offset += count
+    }
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail tool_core.error("Could not flush workflow journal: ${e.kind.message()}") }
+    t.next_byte += content.len()
+}

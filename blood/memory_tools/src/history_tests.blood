@@ -1,0 +1,162 @@
+namespace memory_tools
+
+test "past conversation scope uses the same paths for reads and summaries, never the active session" {
+    provide { std.sys.Host, tool_core.NoHost, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-session-workspace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let path = ctx.cwd.clone()
+        let message = parsed(r#"{"role":"assistant","content":"never show private thoughts"}"#)
+        seed_chat(ctx.cowork_home, path, ctx.session_id, [message.clone()])?
+        seed_chat(ctx.cowork_home, "${path}/", "past-project", [parsed(r#"{"role":"user","content":"same work"}"#)])?
+        seed_chat(ctx.cowork_home, "${path}2", "other-project", [message.clone()])?
+        seed_chat(ctx.cowork_home, "${path}/../project/./", "same-project", [])?
+        let report = run(ctx, "readPastConversation", parsed("{}"))?.text() ?? ""
+        assert report.contains("past-project") && report.contains("same-project")
+        assert !report.contains("other-project") && !report.contains(ctx.session_id)
+        let current = loose.object([("sessionId", loose.text(ctx.session_id))])
+        assert (try run(ctx, "readPastConversation", current)).is_err()
+        let wrong = try run(ctx, "readPastConversation", parsed(r#"{"sessionId":"other-project"}"#))
+        let .Err(e) = wrong else { assert false; return }
+        assert e.message.contains("different workspace") && !e.message.contains("private thoughts")
+        let missing = parsed(r#"{"sessionId":"invented"}"#)
+        assert (try run(ctx, "readPastConversation", missing)).is_err()
+        let args = parsed(r#"{"sessionId":"past-project","list":true}"#)
+        assert (run(ctx, "readPastConversation", args)?.text() ?? "").contains("USER: same work")
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: ctx.cowork_home.clone() })?
+        defer storage.SessionDb.close(move db)
+        let direct = past_conversation(mut db, path, ctx.session_id, args)?
+        assert (direct.text() ?? "").contains("same work")
+        ctx.sessions_root = .None
+        assert (try run(ctx, "readPastConversation", args)).is_err()
+    }
+}
+
+test "only the 25 most recent inactive chats are listed, across a second database connection" {
+    provide { std.sys.Host, tool_core.NoHost, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-history-list")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: ctx.cowork_home.clone() })?
+        defer storage.SessionDb.close(move db)
+        let empty = past_conversation(mut db, ctx.cwd, ctx.session_id, parsed("{}"))?
+        assert empty.text() == .Some("No past conversations found in this workspace.")
+        for i in 0..31 {
+            let ts = "2026-10-30T10:00:${if i<10 { "0" } else { "" }}${i}.000Z"
+            let change = storage.SessionChange {
+                session_id: "chat-${i}", event_type: "session.saved",
+                data: storage.SessionData {
+                    title: "T${i}", provider: .Google, model: "gemini", working_directory: ctx.cwd.clone(),
+                    created_at: ts.clone(), updated_at: ts,
+                },
+            }
+            let _ = db.save_session(change, .None)?
+        }
+        ctx.session_id = "chat-30"
+        let out = past_conversation(mut db, ctx.cwd, ctx.session_id, parsed("{}"))?.text() ?? ""
+        assert out.lines().len() == 25 && out.starts_with("- `chat-29`")
+        assert out.contains("`chat-5`") && !out.contains("`chat-4`") && !out.contains("`chat-30`")
+    }
+}
+
+test "the result resolves its call across offsets and both AI-SDK and provider shapes elide reasoning" {
+    let messages = loose.items_of(parsed(r#"
+    [
+      {"role":"system","content":"never include"},
+      {"role":"assistant","content":[
+        {"type":"reasoning","text":"never include"},
+        {"type":"tool-call","toolCallId":"id1","toolName":"search","input":{"term":"test"}},
+        {"type":"tool_call","id":"id2","name":"open","args":{"path":"test.md"}},
+        {"type":"providerNativeTool","name":"fetch","arguments":{"limit":2}},
+        {"type":"providerNativeTool","name":"fetch","role":"result","isError":true,"result":{"value":"timeout"}}
+      ]},
+      {"role":"tool","content":[
+        {"type":"tool-result","toolCallId":"id1","output":{"type":"error-text","value":"no matches"}},
+        {"type":"tool_result","toolCallId":"id2","output":{"type":"content","value":[
+            {"type":"text","text":"diagram"},
+            {"type":"media","kind":"image","mediaType":"image/svg+xml","data":"hidden"}
+        ]}},
+        {"type":"tool-result","toolName":"a","output":{"value":{"code":2}}}
+      ]},
+      {"role":"tool","content":"OpenAI text","tool_call_id":"id1"},
+      {"role":"toolResult","isError":true,"toolName":"fetch","content":[{"type":"text","text":"expired"}]},
+      {"role":"assistant","content":[{"type":"output_text","text":"done"}]}
+    ]
+    "#))
+    let page = read_transcript_page(messages, 0, 20)
+    let expected: Vec<str> = [
+        r#"ASSISTANT → search({"term":"test"})"#,
+        r#"ASSISTANT → open({"path":"test.md"})"#,
+        r#"ASSISTANT → fetch({"limit":2})"#,
+        "TOOL[fetch] (error): timeout",
+        "TOOL[search] (error): no matches",
+        "TOOL[open]: diagram\n[image: image/svg+xml]",
+        r#"TOOL[a]: {"value":{"code":2}}"#,
+        "TOOL[search]: OpenAI text",
+        "TOOL[fetch] (error): expired",
+        "ASSISTANT: done",
+    ]
+    assert page.transcript == std.text.join(expected, "\n")
+    assert read_transcript_page(messages, 2, 1).transcript.starts_with("TOOL[search] (error)")
+    assert read_transcript_page(messages, 3, 1).transcript == "TOOL[search]: OpenAI text"
+    assert read_transcript_page(messages, 4, 1).transcript == "TOOL[fetch] (error): expired"
+    assert read_transcript_page(messages, 0, 1).transcript == ""
+}
+
+test "UTF-16 page and per-tool boundaries preserve surrogate pairs and the final message" {
+    assert truncate_utf16("a😀b", 3) == "a…"
+    assert truncate_utf16("😀", 2) == "😀"
+    assert truncate_utf16("😀😀", 3) == "😀…"
+    assert truncate_utf16("héllo", 5) == "héllo"
+    let huge = std.text.repeat("😀", 14_000)
+    let one = loose.object([("role", loose.text("user")), ("content", loose.text(huge))])
+    let done = parsed(r#"{"role":"assistant","content":"done"}"#)
+    let first = read_transcript_page([one.clone(), done.clone()], 0, std.u64.MAX)
+    assert first.transcript.ends_with("…") && units(first.transcript) <= PAGE_CAP
+    assert first.footer.ends_with("offset=1.")
+    let records: Vec<std.json.Value> = []
+    let big = std.text.repeat("m", 250)
+    for i in 0..260 {
+        records.push(loose.object([("role", loose.text("user")), ("content", loose.text("message ${i} ${big}"))]))
+    }
+    let next: u64 = 0
+    let pages: u64 = 0
+    while next < records.len() {
+        let page = read_transcript_page(records, next, std.u64.MAX)
+        assert page.transcript.starts_with("USER: message ${next} ")
+        assert !page.transcript.contains("…") && units(page.transcript) <= PAGE_CAP
+        let before = next
+        next += page.transcript.lines().len()
+        pages += 1
+        assert next > before && next <= records.len()
+        if next < records.len() { assert page.footer.ends_with("offset=${next}.") }
+    }
+    assert pages >= 3
+    assert read_transcript_page(records, std.u64.MAX, std.u64.MAX).transcript.is_empty()
+    assert read_transcript_page(records, 0, 0).transcript.lines().len() == 1
+    let args = loose.object([("query", loose.text(huge))])
+    let result = loose.object([
+        ("role", loose.text("toolResult")), ("content", loose.text(huge)), ("toolName", loose.text("x")),
+    ])
+    let call = loose.object([("type", loose.text("tool-call")), ("toolName", loose.text("x")), ("args", args)])
+    let m = loose.object([("role", loose.text("assistant")), ("content", loose.list([call]))])
+    let lines = read_transcript_page([m, result], 0, 2).transcript.split("\n")
+    assert lines.len() == 2
+    assert lines[0].ends_with("…)") && units(lines[0]) <= ARGS_CAP + 16
+    assert lines[1].ends_with("…") && units(lines[1]) <= RESULT_CAP + 10
+}
+
+test "a single batched response cannot amplify a call name or print an unknown media payload" {
+    let long = std.text.repeat("A", 120_000)
+    let origin = loose.object([
+        ("type", loose.text("toolCall")), ("id", loose.text("m")), ("name", loose.text(long)),
+    ])
+    let call = loose.object([("role", loose.text("assistant")), ("content", loose.list([origin]))])
+    let item = parsed(r#"{"type":"toolResult","toolCallId":"m","content":[{"type":"x"},{"type":"image","data":"HIDDEN123","mimeType":"image/png"}]}"#)
+    let results = loose.list([item.clone() for _ in 0..1_024])
+    let reply = loose.object([("role", loose.text("tool")), ("content", results)])
+    let page = read_transcript_page([call, reply], 1, 1)
+    assert !page.transcript.contains("HIDDEN123")
+    assert page.transcript.contains("[image: image/png]")
+    assert units(page.transcript) <= PAGE_CAP && page.transcript.ends_with("…")
+}

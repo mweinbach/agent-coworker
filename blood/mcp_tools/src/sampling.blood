@@ -1,0 +1,147 @@
+/// Sampling, exactly once on the session's model and only after the user explicitly agrees.
+namespace mcp_tools
+
+const NO_SAMPLING: str = "Sampling is not available for this request"
+
+pub struct Sample {
+    pub server: str,
+    pub system_prompt: Option<str>,
+    pub messages: Vec<Message>,
+    pub max_tokens: u64,
+    pub temperature: Option<f64>,
+    pub stop_sequences: Vec<str>,
+}
+
+pub struct Message { pub assistant: bool, pub text: str }
+
+pub struct Completion {
+    pub text: str,
+    pub model: str,
+    /// `endTurn`, `maxTokens` or `stopSequence`.
+    pub stop_reason: str,
+    pub usage: protocol.TurnUsage,
+}
+
+/// A server might ask for millions of tiny or empty messages in a single 10 MiB frame.
+priv const MOST_MESSAGES: u64 = 1_024
+priv const MOST_BLOCKS: u64 = 4_096
+priv const MOST_TOKENS: u64 = 16_384
+priv const NO_MESSAGES: str = "sampling request has no messages"
+
+fn sample_once(ctx: tool_core.Context, server: str, params: std.json.Value) -> Result<std.json.Value, str> needs { Session, tool_core.Host } {
+    if !may_ask(ctx) || !Session.can_sample() { return .Err(NO_SAMPLING) }
+    let request = sample_of(server, params)?
+    budget_allows()?
+    let once = Approval { id: "sampling", yes: "Allow", why: "Run this request once on the current model", no: "Deny" }
+    if !approved(server, request.preview(), once) {
+        return .Err("User rejected sampling request")
+    }
+    // Another call may have spent the rest of the budget while the question was open.
+    budget_allows()?
+    if !may_ask(ctx) { return .Err(NO_SAMPLING) }
+    let .Ok(response) = Session.complete(request) else { return .Err("The model could not complete this request.") }
+    // This inference has already been paid for, even if the user has since stopped the call.
+    Session.charge(ctx.provider, response.model, response.usage)
+    if !may_ask(ctx) || response.text.len() > mcp_core.MOST_MESSAGE { return .Err(NO_SAMPLING) }
+    .Ok(loose.object([
+        ("role", loose.text("assistant")), ("content", mcp_core.text_part(response.text)),
+        ("model", loose.text(response.model)), ("stopReason", loose.text(response.stop_reason)),
+    ]))
+}
+
+priv fn budget_allows() -> Result<(), str> needs { Session } {
+    if Session.budget() is .Some(b) && b.stop_triggered {
+        let used = money(b.current_cost_usd ?? 0.0)
+        let limit = money(b.stop_at_usd ?? 0.0)
+        return .Err("Sampling refused: session cost budget exceeded ($used >= $limit stopAtUsd)")
+    }
+    .Ok(())
+}
+
+priv fn money(usd: f64) -> str {
+    let out = "$$"
+    std.text.push_f64_ties_even(mut out, usd, 4)
+    out
+}
+
+fn sample_of(server: str, params: std.json.Value) -> Result<Sample, str> {
+    if (try tool_core.check_shape(params)) is .Err(_) { return .Err("sampling request is too large") }
+    let .Some(std.json.Value.List { items }) = params.get_view("messages") else { return .Err(NO_MESSAGES) }
+    if items.len() == 0 { return .Err(NO_MESSAGES) }
+    if items.len() > MOST_MESSAGES { return .Err("too many messages in the sampling request") }
+    let messages: Vec<Message> = []
+    let left = MOST_BLOCKS
+    for i in 0..items.len() {
+        let texts: Vec<str> = []
+        if items[i].get_view("content") is .Some(content) {
+            if content is .List { items: blocks } {
+                for j in 0..blocks.len() { add_block(blocks[j], mut texts, mut left)? }
+            } else if content.is_object() { add_block(content, mut texts, mut left)? }
+        }
+        messages.push(Message { assistant: loose.string_at(items[i], "role") == .Some("assistant"), text: std.text.join(texts, "\n") })
+    }
+    let stop_sequences: Vec<str> = []
+    if params.get_view("stopSequences") is .Some(.List { items: stops }) {
+        if stops.len() > 256 { return .Err("too many stop sequences") }
+        for i in 0..stops.len() { if stops[i].as_str() is .Some(s) { stop_sequences.push(s) } }
+    }
+    let temperature: Option<f64> = if params.get_view("temperature") is .Some(t) { t.as_f64() } else { .None }
+    let max_tokens = std.num.min(std.num.max(loose.count_at(params, "maxTokens") ?? 1_024, 1), MOST_TOKENS)
+    .Ok(Sample { server: server.clone(), system_prompt: loose.string_at(params, "systemPrompt"), messages, max_tokens, temperature, stop_sequences })
+}
+
+priv fn add_block(block: std.json.Value, mut texts: Vec<str>, mut left: u64) -> Result<(), str> {
+    if left == 0 { return .Err("too many content blocks") }
+    left -= 1
+    match loose.string_at(block, "type") ?? "" {
+        "text" => texts.push(loose.string_at(block, "text") ?? "")
+        "image" => texts.push("[image omitted]")
+        "audio" => texts.push("[audio omitted]")
+        "" => {}
+        other => return .Err("sampling content of type \"${mcp_core.clean_line(other, 60)}\" is not supported")
+    }
+    .Ok(())
+}
+
+/// Counts Unicode scalars only up to `left`. A long system prompt mustn't hide the conversation.
+priv fn show_some(mut out: str, text: str, mut left: u64) -> bool {
+    for c in text.chars() {
+        if left == 0 { return false }
+        left -= 1
+        out.push_scalar(c)
+    }
+    true
+}
+
+fn Sample.preview(s: Sample) -> str {
+    let out = "The MCP server \"${s.server}\" wants to run a request on your current model (up to ${s.max_tokens} output tokens)."
+    let system: u64 = 400
+    if s.system_prompt is .Some(t) {
+        out.push("\n\nSystem prompt:\n")
+        if !show_some(mut out, t, mut system) { out.push(" … [system prompt truncated]") }
+    }
+    let left: u64 = 1_100 + system
+    let shown: u64 = 0
+    let cut = false
+    out.push("\n\nConversation:")
+    for m in s.messages {
+        let label = if m.assistant { "\n[assistant] " } else { "\n[user] " }
+        if label.len() >= left {
+            cut = true
+            break
+        }
+        out.push(label)
+        left -= label.len()
+        shown += 1
+        if !show_some(mut out, m.text, mut left) {
+            out.push(" …")
+            cut = true
+            break
+        }
+    }
+    if cut {
+        let noun = if s.messages.len() == 1 { "message" } else { "messages" }
+        out.push("\n… [truncated: showing $shown of ${s.messages.len()} $noun]")
+    }
+    mcp_core.clean(out)
+}

@@ -130,7 +130,8 @@ fn OpenPivot.placed(mut o: OpenPivot, before: [bool]) {
         let is_there = o.pivot.is_on_axis(field)
         if before[i] && !is_there {
             o.left.insert(field)
-            if o.fields.get_cloned(field) is .Some(change) {
+            if o.fields.get_cloned(field) is .Some(found) {
+                let change = found
                 change.sort = false
                 change.placed = 0
                 change.items = false

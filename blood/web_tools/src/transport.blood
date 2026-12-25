@@ -1,0 +1,135 @@
+/// A single hop. Fetch and search deliberately share address validation and transport.
+namespace web_tools
+
+const MAX_FETCH_BYTES: u64 = 5 * 1024 * 1024
+const MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024
+const MAX_REDIRECTS: u64 = 5
+
+bundle Network = {
+    tool_core.Host, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+    std.os.Libc, model_http.AppleTlsSys
+}
+
+priv bundle Stream = { tool_core.Host, model_http.Tls, model_http.Connections, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+struct Post {
+    label: str,
+    header: str,
+    secret: std.Redacted<str>,
+    body: str,
+    timeout_ms: u64,
+}
+
+enum Content {
+    Redirect { location: str },
+    Text { html: bool },
+    Download { kind: str, name: str, mime: str },
+    Json,
+}
+
+struct Received { content: Content, bytes: Vec<u8> = [] }
+
+/// This transport has no proxy, implicit redirects, retries or shared connections. HTTP gets
+/// the actual URL. The validated addresses are the only ones available to the dialer.
+/// The parent scope already cancels all HTTP polling. Bridge hosts which signal Stop through
+/// Host.cancelled alone as well, including a wait for the first byte. No task survives the hop.
+fn request(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>) -> Received needs { Network, std.sys.Fs } fails { tool_core.Error } {
+    scope {
+        let both = std.tasks.scope_token()
+        let work = fork { exchange(ctx, url, post, both)? }
+        let watcher = fork {
+            while !both.wait_timeout(40_000_000) {
+                if tool_core.Host.cancelled() { both.cancel() }
+            }
+        }
+        let result = work.join()
+        watcher.join_ok()
+        if tool_core.Host.cancelled() { fail tool_core.error(if post.is_some() { "webSearch aborted." } else { "webFetch aborted." }) }
+        result?
+    }
+}
+
+priv fn exchange(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, both: std.tasks.CancelToken) -> Received needs { Network, std.sys.Fs } fails { tool_core.Error } {
+    defer both.cancel()
+    let name = if post.is_some() { "webSearch" } else { "webFetch" }
+    let ms = if post is .Some(p) { p.timeout_ms } else { 20_000u64 }
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    allowed(ctx, name)?
+    let checked = addresses(url, post.is_some())?
+    interrupted(name)?
+    if std.sys.Clock.now() >= until { fail tool_core.error("${name} timed out.") }
+    let ask = model_http.Ask {
+        url: url.text.clone(), headers_timeout_ms: (until - std.num.min(until, std.sys.Clock.now())) / 1_000_000,
+        follows: false, plain_http: post.is_none(), resends: false,
+    }
+    ask.headers.insert("Accept-Encoding", "identity")
+    if post is .Some(p) {
+        ask.method = .Post
+        ask.headers.insert("Content-Type", "application/json")
+        let key = p.secret.expose()
+        ask.headers.insert(p.header.clone(), if p.header == "Authorization" { "Bearer ${key}" } else { key.to_owned() })
+        ask.body = std.bytes.of_str(p.body)
+    } else {
+        ask.headers.insert("User-Agent", "Cowork-Agent/1.0")
+        ask.headers.insert("Accept", "text/markdown, text/html;q=0.9, application/json;q=0.8, text/plain;q=0.7, */*;q=0.5")
+    }
+    // Never share the application's previous connection for this name. BloodTls uses these
+    // services for the socket as well as the TLS handshake, on macOS too.
+    provide { Pinned(bare(url.host), checked), model_http.BloodTls, model_http.KeptConnections } {
+        let reply = model_http.Reply.open(ask) catch { _ => {
+            interrupted(name)?
+            fail tool_core.error(if post is .Some(p) { "${p.label} search request failed." } else { "Fetch failed." })
+        } }
+        defer reply.close()
+        receive(ctx, url, post, mut reply, until)?
+    }
+}
+
+priv fn receive(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, mut reply: model_http.Reply, until: u64) -> Received
+    needs { Stream, std.sys.Fs } fails { tool_core.Error } {
+    let status = reply.status()
+    if !reply.is_ok() {
+        if post is .Some(p) { fail tool_core.error("${p.label} search failed with HTTP ${status}") }
+        if status >= 300 && status < 400 {
+            let .Some(location) = reply.headers().lookup("location") else { fail tool_core.error("Redirect response missing Location header.") }
+            return Received { content: .Redirect { location } }
+        }
+        fail tool_core.error("HTTP ${status} while fetching '${url.text}'")
+    }
+    let encoding = reply.headers().lookup("content-encoding") ?? "identity"
+    if !std.text.eq_ignore_ascii_case(encoding, "identity") { fail tool_core.error("Unsupported HTTP content encoding.") }
+    let content = if post.is_some() {
+        Content.Json
+    } else {
+        let mime = reply.headers().lookup("content-type") ?? ""
+        let disposition = reply.headers().lookup("content-disposition") ?? ""
+        classify(mime, url, disposition)?
+    }
+    let name = if post.is_some() { "webSearch" } else { "webFetch" }
+    let most = if content is .Download { name: file, .. } {
+        let _ = tool_files.write_path(ctx, download_path(ctx, file))?
+        MAX_DOWNLOAD_BYTES
+    } else { MAX_FETCH_BYTES }
+    let problem = if post is .Some(p) {
+        "${p.label} search response exceeded ${most}-byte limit"
+    } else { "webFetch download exceeded 50MB limit" }
+    let expected = std.num.parse_u64(reply.headers().lookup("content-length") ?? "") ?? 0
+    let inline = content is .Text { .. }
+    if !inline && expected > most { fail tool_core.error(problem) }
+    let body = std.bytes.Bytes.new()
+    loop {
+        interrupted(name)?
+        if std.sys.Clock.now() >= until { fail tool_core.error("${name} timed out.") }
+        let piece = reply.next(.Some(until)) catch { _ => {
+            interrupted(name)?
+            fail tool_core.error("${name} could not read the response body.")
+        } }
+        let .Some(part) = piece else { break }
+        let left = most - body.len()
+        if part.len() > left && !inline { fail tool_core.error(problem) }
+        body.push_bytes(part.view_of()[0..std.num.min(part.len(), left)])
+        if inline && body.len() == most { break }
+    }
+    interrupted(name)?
+    Received { content, bytes: body.into_vec() }
+}

@@ -1,0 +1,156 @@
+namespace tool_files
+
+/// Local tools, synthetic files in a fresh TempDir only. No shell or configuration in the environment.
+priv fn command(program: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let result = std.sys.Process.run(std.sys.Command {
+        program: program.clone(), args: args.to_vec(), cwd: "/", stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000,
+    })?
+    result.stdout
+}
+
+/// Rust file_mutation_metadata: a new inode must have the old access list, mode and attributes.
+test "an overwrite and append keep metadata, never transferring set-id" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tool-files-attrs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = local(config.canonicalize(tmp.path()))?
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..base.clone() }
+        let path = config.join(ctx.cwd, "program")
+        std.sys.write_text(path, "old")?
+        assert config.set_mode(path, 0o751)
+        let entry = "everyone deny execute"
+        if std.os.target() is .MacOs {
+            let _ = command("/bin/chmod", ["+a", entry.clone(), path.clone()])?
+            let _ = command("/usr/bin/xattr", ["-w", "test.note", "a marker", path.clone()])?
+        }
+        let first = snapshot(ctx, path, 1)?
+        publish(ctx, first, b"replace", "write")?
+        let second = snapshot(ctx, path, 2)?
+        append(ctx, second, b" appending", "write")?
+        assert std.sys.Fs.read_text(path)? == "replace appending"
+        let final = std.sys.Fs.lstat(path)?
+        assert final.mode & 0o777 == 0o751
+        assert first.version is .Some(old) && final.file_id() != old.file_id()
+        if std.os.target() is .MacOs {
+            assert command("/bin/ls", ["-le", path.clone()])?.contains(entry)
+            assert command("/usr/bin/xattr", ["-p", "test.note", path.clone()])?.trim() == "a marker"
+            let _ = command("/bin/chmod", ["-N", path.clone()])?
+        }
+        assert config.set_mode(path, 0o4751)
+        let special = snapshot(ctx, path, 0)?
+        let .Err(e) = try publish(ctx, special, b"new", "edit") else { fail tool_core.error("replaced a set-id file") }
+        assert e.message.contains("set-id")
+        assert std.sys.Fs.lstat(path)?.mode & 0o7777 == 0o4751
+        assert std.sys.Fs.read_text(path)? == "replace appending"
+        assert !staged_beside(path)
+    }
+}
+
+/// Rust open_read_checked, mutation_non_regular_and_cancel and overflow.rs. Neither a named pipe nor
+/// a regular file swapped for a special file may hang the turn, return bytes, or receive data.
+test "symlink changes, dangling names, hardlinks and a pipe without a writer are refused" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tool-files-types")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        let actual = config.join(ctx.cwd, "real")
+        std.sys.write_text(actual, "hello")?
+        let alias = config.join(ctx.cwd, "alias")
+        std.sys.Fs.symlink(actual, alias)?
+        if (try open_checked(ctx, alias)) is .Ok(f) { std.sys.Fs.close_quiet(move f); fail tool_core.error("accepted a link") }
+        let stale = read_path(ctx, "real")?
+        let old = open_checked(ctx, stale)?
+        defer std.sys.Fs.close_quiet(move old)
+        std.sys.Fs.rename(actual, "$actual.new")?
+        std.sys.Fs.symlink("$actual.new", actual)?
+        if (try open_checked(ctx, stale)) is .Ok(f) { std.sys.Fs.close_quiet(move f); fail tool_core.error("accepted a swap") }
+        assert (try snapshot(ctx, stale, 1)).is_err()
+        assert (try list_names(ctx.cwd, 1)).is_err()
+        assert list_names(ctx.cwd, 3)?.len() == 3
+        assert list(ctx, ctx.cwd, 3)?.len() == 1
+        std.sys.Fs.symlink(config.join(ctx.cwd, "missing"), config.join(ctx.cwd, "dangling"))?
+        assert (try snapshot(ctx, "dangling", 0)).is_err()
+        assert (try read_bytes(ctx, ctx.cwd, 10)).is_err()
+        let link = config.join(ctx.cwd, "hard")
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$actual.new"), std.path.OsPath.from_str(link))?
+        assert (try read_bytes(ctx, link, 5)).is_err()
+        assert (try snapshot(ctx, link, 128)).is_err()
+        let pipe = config.join(ctx.cwd, "pipe")
+        let _ = command("/usr/bin/mkfifo", [pipe.clone()])?
+        assert (try read_bytes(ctx, pipe, 1024)).is_err()
+        assert (try snapshot(ctx, pipe, 0)).is_err()
+        assert std.sys.Fs.lstat(pipe)?.kind == .Other
+        assert (try list_names(ctx.cwd, 2)).is_err()
+        assert info(ctx, ctx.cwd)?.kind == .Dir
+    }
+}
+
+test "a streaming append respects an approved prefix and cannot chase growth or a huge sparse length" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-growth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = local(config.canonicalize(tmp.path()))?
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..base.clone() }
+        let path = config.join(ctx.cwd, "big.bin")
+        let size: u64 = 3 * 1024 * 1024
+        let source: Vec<u8> = []
+        for i in 0..size { source.push((i % 251).to_u8()) }
+        std.sys.Fs.write(path, source)?
+        let s = snapshot(ctx, path, 4096)?
+        assert s.exists && s.truncated && s.bytes == .Some(source.slice(0, 4096))
+        append(ctx, s, b"TAIL", "write")?
+        let after = read_bytes(ctx, path, size + 4)?
+        assert after.len() == size + 4 && std.bytes.eq(after[0..size], source.view_of())
+        assert std.bytes.eq(after[size..size + 4], b"TAIL")
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 2_147_483_648)?
+        let header = snapshot(ctx, path, 10)?
+        assert header.truncated && header.size == 2_147_483_648
+        assert (try from_fd(fd, std.u64.MAX)).is_err()
+        assert (try append(ctx, header, b"bar", "write")).is_err()
+        assert std.sys.Fs.stat_fd(fd)?.len == 2_147_483_648
+        assert !staged_beside(path)
+    }
+}
+
+/// Test the *open* after the early stat has already seen a regular file.
+priv layer SwapOnOpen(file: str, replacement: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == file && how == .ReadNonBlockNoFollow {
+            std.sys.Fs.rename(file, "$file.original")?
+            std.sys.Fs.rename(replacement, file)?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "a last-instant symlink, FIFO or byte-for-byte replacement is caught by the checked open" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-checked-swap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        for name in ["same", "link", "pipe"] {
+            let real = config.join(ctx.cwd, name)
+            let next = "$real.new"
+            std.sys.write_text(real, "same bytes")?
+            if name == "pipe" {
+                let _ = command("/usr/bin/mkfifo", [next.clone()])?
+            } else if name == "link" {
+                std.sys.Fs.symlink("$real.original", next)?
+            } else {
+                std.sys.write_text(next, "same bytes")?
+            }
+            provide { SwapOnOpen(real, next) } {
+                let failed = try read_bytes(ctx, name, 100)
+                assert failed.is_err()
+            }
+            assert std.sys.Fs.read_text("$real.original")? == "same bytes"
+        }
+    }
+}

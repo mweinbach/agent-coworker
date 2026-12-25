@@ -1,0 +1,52 @@
+/// All three PDF writers keep the structure of the original file and remap links to selected pages.
+namespace office_tools
+
+fn to_pdf(ctx: tool_core.Context, args: std.json.Value, mut fonts: drawing_text.TextFonts) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access, std.tasks.Tasks, drawing_fonts.FontFiles } fails { tool_core.Error } {
+    let path = tool_core.required(args, "file")?
+    let output = tool_core.required(args, "output")?
+    if extension(output) != "pdf" { fail tool_core.error("'output' must end in .pdf.") }
+    let pages = text_arg(args, "pages") ?? "all"
+    let family = family_of(path)?
+    let source = source_file(ctx, path, "office_to_pdf", .Some(output))?
+    source.unlock_as(family)?
+    let progress = office_files.Progress.new()
+    let (bytes, report) = try {
+        match family {
+            .Word => {
+                let pdf = documents.to_pdf(mut fonts, source.bytes, source.path, pages, progress)?
+                (pdf.bytes, pdf.report)
+            }
+            .Slides => {
+                let pdf = presentations.to_pdf(mut fonts, source.bytes, source.path, pages, today(), progress)?
+                (pdf.bytes, pdf.report)
+            }
+            .Book => {
+                let time = clock()
+                let opened = open_sheet(std.mem.take(mut source.bytes), source.path, time, progress, mut fonts)?
+                let made = opened.to_pdf(mut fonts, time, progress) { total =>
+                    match try documents.parse_pages(pages, total) {
+                        .Ok(parts) => .Ok(parts.clone())
+                        .Err(why) => .Err(workbooks.Error { message: "'pages' is not valid: ${why.message}" })
+                    }
+                }?
+                let info = "${made.pages} page(s), ${(made.bytes.len() + 1023) / 1024} KB."
+                for note in opened.book.notes { info.push("\nNote: $note") }
+                (made.bytes, with_notes(info, made.notes))
+            }
+        }
+    } catch {
+        documents.Error { message, .. } => fail tool_core.error(message)
+        workbooks.Error { message } => fail tool_core.error(message)
+        presentations.Error { message, .. } => fail tool_core.error(message)
+        tool_core.Error { message } => fail tool_core.error(message)
+    }
+    let written = source.save(ctx, bytes)?
+    file_text(with_notes("Wrote $written: $report", source.notes))
+}
+
+fn open_sheet(
+    move bytes: Vec<u8>, path: str, time: workbooks.Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> workbooks.OpenBook needs { drawing_fonts.FontFiles } fails { tool_core.Error } {
+    workbooks.open_with_fonts(bytes, path, time, progress, mut fonts) catch { workbooks.Error { message } => fail tool_core.error(message) }
+}

@@ -1,0 +1,52 @@
+/// One user decision per change or run, tied to the checked source and destination.
+namespace macro_tools
+
+const MAX_ASKED: u64 = 4_000
+
+/// Untrusted names cannot add lines to the question or change the direction it reads in.
+fn clean(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let hidden = c < 32 || c >= 127 && c <= 159 || c == 0x200e || c == 0x200f ||
+            c >= 0x2028 && c <= 0x202e || c >= 0x2066 && c <= 0x2069
+        if hidden { out.push(" ") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// The warning goes at the top. It must be visible even if the user never scrolls to the end.
+fn asked_code(changes: [vba_projects.CodeChange], signed: bool) -> str {
+    let out = "Changes VBA code in the workbook. It does not run now, but anyone who opens the file in Excel may run it.\n"
+    if signed { out.push("The macros are signed, and this removes the signature.\n") }
+    for change in changes {
+        let (what, body) = match change {
+            .Set { module, code } => ("New code of ${clean(module)}:", code.clone())
+            .Replace { module, find, replace } => ("In ${clean(module)}, instead of\n$find\nthis:", replace.clone())
+            .Add { name, code, .. } => ("New module ${clean(name)}:", code.clone())
+            .Rename { module, name } => ("Renames ${clean(module)} to ${clean(name)}.", "")
+            .Remove { module } => ("Deletes ${clean(module)} with its code.", "")
+        }
+        out.push("\n$what\n")
+        if !body.is_empty() { out.push(body); out.push("\n") }
+    }
+    let count = std.text.char_count(out)
+    if count <= MAX_ASKED { return out }
+    let end: u64 = 0
+    for _i in 0..MAX_ASKED { end += std.text.decode_char(out, end).len }
+    "This is too long to show in full: ${count - MAX_ASKED} more characters are not shown below.\n${out[..end]}"
+}
+
+struct Prompt { title: str, what: str, detail: str }
+
+fn approve(ctx: tool_core.Context, source: office_tools.BookSource, name: str, move prompt: Prompt) -> bool
+needs { tool_core.Host } fails { tool_core.Error } {
+    let result = if source.in_place { "change this file" } else { "save the result as ${clean(source.output)}" }
+    tool_core.check_cancelled()?
+    let accepted = tool_core.Host.approve(tool_core.Approval {
+        title: .Some(prompt.title), command: "${prompt.what} and $result", reason: "requires_manual_review",
+        detail: .Some(prompt.detail), cwd: ctx.cwd.clone()
+    })
+    tool_core.check_cancelled()?
+    if accepted { tool_core.before(name)? }
+    accepted
+}

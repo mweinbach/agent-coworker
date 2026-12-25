@@ -1,0 +1,80 @@
+namespace macro_tools
+
+@derive(Copy, Eq)
+enum During { TurnCancelled, Locked, NewWorkbook, NewCopy, StopLoop }
+
+/// Races with the tool only in the isolated folder of a test.
+layer DuringReview(when: During, path: str): tool_core.Host needs { std.sys.Fs } {
+    fn before(_name: str) -> Result<(), str> {
+        if when == .Locked { return .Err("This workbook was locked while the question was open.") }
+        .Ok(())
+    }
+    fn cancelled() -> bool { when == .StopLoop || when == .TurnCancelled && (try std.sys.Fs.lstat("$path.stop")).is_ok() }
+    fn approve(req: tool_core.Approval) -> bool {
+        if when == .TurnCancelled { return (try std.sys.write_text("$path.stop", "")).is_ok() }
+        if when == .NewWorkbook { return (try std.sys.write_text(path, "another person's work")).is_ok() }
+        if when == .NewCopy { return (try std.sys.write_text("$path.copy.xlsm", "existing")).is_ok() }
+        req.detail.is_some()
+    }
+    fn approve_file(_target: str, _reason: Option<str>) -> bool { true }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("no") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+test "guards and cancellation are checked again after a prompt, for both kinds of publication" {
+    provide { std.sys.Host, tool_files.FileSys, office_tools.NoAccess } {
+        let temp = std.r#test.TempDir.with_prefix("macro-guard")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let ctx = folder(temp.path())?
+        let path = config.join(ctx.cwd, "book.xlsm")
+        let bytes = book_with(TRIAL_SOURCE)?
+        std.sys.Fs.write(path, bytes)?
+        for (name, args) in [(RUN, run_body("Fill")), (EDIT, change_body("' new"))] {
+            provide { DuringReview(.Locked, path) } {
+                assert contents(ctx, name, args).contains("locked while")
+            }
+            provide { DuringReview(.TurnCancelled, path) } {
+                assert contents(ctx, name, args).contains(tool_core.ABORTED)
+            }
+            assert std.sys.Fs.read(path)? == bytes
+            std.sys.Fs.remove("$path.stop")?
+            let copy = args.replace("\"in_place\":true", "\"output\":\"book.xlsm.copy.xlsm\"")
+            provide { DuringReview(.NewCopy, path) } {
+                assert contents(ctx, name, copy).contains("error")
+            }
+            assert std.sys.Fs.read_text("$path.copy.xlsm")? == "existing"
+            std.sys.Fs.remove("$path.copy.xlsm")?
+            for own in [args.clone(), copy.clone()] {
+                provide { DuringReview(.NewWorkbook, path) } {
+                    assert contents(ctx, name, own).contains("changed")
+                }
+                assert std.sys.Fs.read_text(path)? == "another person's work"
+                assert !std.sys.Fs.exists("$path.copy.xlsm")?
+                std.sys.Fs.write(path, bytes)?
+            }
+        }
+    }
+}
+
+test "a stopped macro cannot return edits, even if it handles errors" {
+    provide { std.sys.Host, DuringReview(.StopLoop, "") } {
+        let program = "Sub Forever()\nRange(\"A1\").Value = 100\nOn Error Resume Next\nDo\nLoop\nEnd Sub"
+        let book = book_with(program)?
+        let host = unattended(loose.object([]))?
+        let action = try host.run(move book, "book.xlsm", "Forever", 11)
+        let .Err(why) = action else { assert false; return }
+        assert why.kind == .Stopped
+        assert host.failure("Module1.Forever", why).contains("it was stopped")
+    }
+}
+
+test "invalid operation batches and outside files never reach the editor" {
+    let op = std.json.Value.parse(r#"{"op":"change_macros","changes":[{"action":"remove","module":"M"}]}"#)?
+    let denied = try operations([op])
+    let .Err(why) = denied else { assert false; return }
+    assert why.message.contains("cannot edit macro code")
+    assert (try operations([loose.text("unknown")])).is_err()
+    let picture = std.json.Value.parse(r#"{"op":"add_picture","sheet":"Data","from_file":"unapproved.png","at":"A1"}"#)?
+    assert (try operations([move picture])).is_err()
+}

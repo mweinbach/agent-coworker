@@ -1,0 +1,21 @@
+namespace tool_catalog
+
+priv layer Script: Executor {
+    fn parallel(call: Call) -> bool { reads_only(call.name) }
+    fn run(call: Call) -> Result<tool_core.Output, tool_core.Error> {
+        .Ok(.Text(call.id.clone()))
+    }
+}
+
+test "overlapping reads have answers in their original positions even around a write" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_core.NoHost, Script } {
+        let calls = [Call { id: "${i}", name: if i == 7 || i == 12 { "write" } else { "read" }, args: .Null } for i in 0..21]
+        let answers = batch(calls)
+        assert answers.len() == calls.len()
+        for i in 0..calls.len() {
+            assert answers[i].id == "${i}" && answers[i].name == calls[i].name
+            assert answers[i].answer == .Ok(tool_core.Output.Text("${i}"))
+        }
+        assert batch([]).is_empty()
+    }
+}

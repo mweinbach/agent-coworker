@@ -1,0 +1,61 @@
+namespace file_tools
+
+/// Long nearly equal strings can make repeated substring searches quadratic. Compute a prefix
+/// table once. Leave the cursor after each match so overlapping occurrences don't count.
+priv fn prefix_lengths(needle: str) -> Vec<u32> {
+    let table: Vec<u32> = [0]
+    let matched: u64 = 0
+    for i in 1..needle.len() {
+        while matched > 0 && needle.byte(i) != needle.byte(matched) { matched = table[matched - 1].to_u64() }
+        if needle.byte(i) == needle.byte(matched) { matched += 1 }
+        table.push(matched.to_u32())
+    }
+    table
+}
+
+priv fn next_literal(text: str, from: u64, needle: str, table: [u32]) -> u64 {
+    if needle.len() == 1 { return std.bytes.find_byte(text, from, text.len(), needle.byte(0)) }
+    let matched: u64 = 0
+    for i in from..text.len() {
+        while matched > 0 && text.byte(i) != needle.byte(matched) { matched = table[matched - 1].to_u64() }
+        if text.byte(i) == needle.byte(matched) {
+            matched += 1
+            if matched == needle.len() { return i + 1 - matched }
+        }
+    }
+    text.len()
+}
+
+fn replacement(bytes: [u8], old_string: str, new_string: str, all: bool) -> (Vec<u8>, u64) fails { tool_core.Error } {
+    let e = encoding(bytes)
+    let raw = e.strict(bytes[e.bom_size()..])?
+    let style = Style.of(raw, e)
+    let (text, old, new) = (normalize(raw), normalize(old_string), normalize(new_string))
+    if old.is_empty() { fail tool_core.error("oldString must not be empty") }
+    if old == new { fail tool_core.error("oldString and newString must be different") }
+    let table = prefix_lengths(old)
+    let (count, from) = (0u64, 0u64)
+    while from < text.len() {
+        let at = next_literal(text, from, old, table)
+        if at == text.len() { break }
+        count += 1
+        from = at + old.len()
+    }
+    if count == 0 { fail tool_core.error("oldString was not found in the file. Read the file again to get exact surrounding lines.") }
+    if count > 1 && !all { fail tool_core.error("oldString matched $count locations. Include more surrounding lines to make oldString unique, or pass replaceAll: true.") }
+    // The file and argument limits bound the product by 10,000,000 * 6,000,000.
+    let size = text.len() - count * old.len() + count * new.len()
+    if size > EDIT_LIMIT { fail tool_core.error("edit blocked: result would be ~${size} bytes (max ${EDIT_LIMIT}).") }
+    let out = ""
+    from = 0
+    for _ in 0..count {
+        let at = next_literal(text, from, old, table)
+        out.push(text[from..at])
+        out.push(new)
+        from = at + old.len()
+    }
+    out.push(text[from..])
+    let result = style.encode(out, false)
+    if result.len() > EDIT_LIMIT { fail tool_core.error("edit blocked: encoded result would be ${result.len()} bytes (max ${EDIT_LIMIT}).") }
+    (result, count)
+}

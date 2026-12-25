@@ -1,0 +1,148 @@
+namespace tool_files
+
+fn local(root: str) -> tool_core.Context needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ctx = tool_core.Context.local(config.join(root, "ws"), config.join(root, "home"))
+    std.sys.Fs.make_dir_all(ctx.cwd)?
+    std.sys.Fs.make_dir_all(ctx.home)?
+    ctx
+}
+
+/// Rust context.rs, workspace_credentials_* and path_lexical_gate_and_confinement.
+test "first the name, then the real path, in every policy even yolo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let base = local(root)?
+        let full = tool_core.Context {
+            policy: .FullAccess { network: true }, strictness: sandbox_core.Strictness { yolo: true },
+            project: .Some(root.clone()), ..base.clone()
+        }
+        for ctx in [base.clone(), move full] {
+            assert (try read_path(ctx, "/net/host/../../${ctx.cwd}/notes")).is_err()
+            assert (try read_path(ctx, "../home/notes")).is_err()
+            assert (try read_path(ctx, "here/../../outside")).is_err()
+            assert (try read_path(ctx, "/net/fake/share")).is_err()
+            assert (try read_path(ctx, "/Network/Servers/example.name/h")).is_err()
+            assert (try read_path(ctx, "")).is_err()
+            assert (try read_path(ctx, " \t ")).is_err()
+            assert (try read_path(ctx, "x\0y")).is_err()
+            assert (try read_path(ctx, "x".repeat(4097))).is_err()
+            assert (try write_path(ctx, "../home/.profile")).is_err() || ctx.policy is .FullAccess { .. }
+            assert (try write_path(ctx, "../../outside")).is_err()
+            assert (try write_path(ctx, ".GiT/hooks/pre-commit")).is_err()
+            assert (try write_path(ctx, "x/.COWORK/private")).is_err()
+            assert (try write_path(ctx, ".ModelScratchpad/WORKFLOWS/inputs/one")).is_err()
+            assert (try write_path(ctx, ".modelscratchpad/workflows/INPUTS/two")).is_err()
+            assert write_path(ctx, "notes.txt")? == config.join(ctx.cwd, "notes.txt")
+            assert write_path(ctx, config.join(ctx.output, "ok"))? == config.join(ctx.output, "ok")
+            assert read_path(ctx, config.join(ctx.uploads, "new.txt"))? == config.join(ctx.uploads, "new.txt")
+            assert (try read_path(ctx, "${ctx.cwd}-other/file")).is_err()
+            for cred in [".cowork/auth", ".COWORK/AUTH/key", "a/../.Cowork/auth/s"] {
+                assert (try read_path(ctx, cred)).is_err()
+                assert (try write_path(ctx, cred)).is_err()
+            }
+            for rel in ["auth/x", "config/mcp-servers.json", "mobile-pairing/tls-key.pem"] {
+                let path = config.join(ctx.cowork_home, rel)
+                let .Err(e) = try read_path(ctx, path) else { fail tool_core.error("read allowed") }
+                assert e.message.contains("protected credential")
+                assert (try write_path(ctx, path)).is_err()
+            }
+            assert read_path(ctx, config.join(ctx.cowork_home, "skills"))? == config.join(ctx.cowork_home, "skills")
+            assert read_path(ctx, ".cowork/config.json")? == config.join(ctx.cwd, ".cowork/config.json")
+        }
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink(base.home, config.join(base.cwd, "elsewhere"))?
+            let .Err(e) = try read_path(base, "elsewhere/file") else { fail tool_core.error("outside the workspace") }
+            assert e.message.contains("readRoots")
+            assert (try write_path(base, "elsewhere/newfile")).is_err()
+            std.sys.Fs.symlink(base.home, config.join(base.cwd, "output"))?
+            assert (try write_path(base, "output/injected")).is_err()
+            assert (try read_path(base, "output/x")).is_err()
+            std.sys.Fs.make_dir_all(config.join(base.cwd, ".cowork"))?
+            std.sys.Fs.make_dir_all(config.join(base.cwd, "data"))?
+            std.sys.Fs.symlink(config.join(base.cwd, "data"), config.join(base.cwd, ".cowork/auth"))?
+            assert (try read_path(base, "data/logins.json")).is_err()
+            assert (try write_path(base, "data/logins.json")).is_err()
+        }
+    }
+}
+
+test "readRoots, child scope, scratchpad and quick chats have Rust's separate rules" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let base = local(root)?
+        let ctx = tool_core.Context {
+            targets: ["src"], read_roots: [base.home.clone(), base.cwd.clone()], ..base.clone()
+        }
+        for p in [".SSH", ".aws", ".gnupg", ".kube", ".azure", ".codex/auth.json", ".cowork/sessions"] {
+            assert (try read_path(ctx, config.join(ctx.home, p))).is_err()
+        }
+        let skill = config.join(ctx.cowork_home, "plugins/browser/README")
+        assert read_path(ctx, skill)? == skill
+        let external = config.join(ctx.home, "public")
+        assert read_path(ctx, external)? == external
+        assert (try read_path(ctx, "./hidden.txt")).is_err()
+        assert (try write_path(ctx, "README")).is_err()
+        assert (try write_path(ctx, "src-old/main")).is_err()
+        assert read_path(ctx, "./src/file")? == config.join(ctx.cwd, "src/file")
+        assert write_path(ctx, "src/file")? == config.join(ctx.cwd, "src/file")
+        let scratch = config.join(scratchpad(ctx), "x.txt")
+        assert read_path(ctx, scratch)? == scratch
+        assert (try write_path(ctx, scratch)).is_err()
+        assert (try spill_path(ctx, scratch)).is_err()
+        let chat = tool_core.Context.local(config.join(base.cowork_home, "chats/one"), ctx.home)
+        std.sys.Fs.make_dir_all(chat.cwd)?
+        let good = config.join(scratchpad(chat), "one.txt")
+        assert spill_path(chat, good)? == good && read_path(chat, good)? == good
+        assert (try write_path(chat, good)).is_err()
+        assert (try write_path(chat, "ordinary")).is_err()
+        assert (try spill_path(chat, "${chat.cwd}/../two/$SCRATCH/file")).is_err()
+    }
+}
+
+test "workspace roots and target paths never get wider through a symlink" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        std.sys.Fs.make_dir_all(config.join(ctx.cwd, "real"))?
+        std.sys.Fs.symlink(config.join(ctx.cwd, "real"), config.join(ctx.cwd, "link"))?
+        assert write_path(ctx, "link/./x/../a.txt")? == config.join(ctx.cwd, "real/a.txt")
+        assert (try write_path(ctx, "link/../.git/index")).is_err()
+        let scoped = tool_core.Context { targets: ["link"], ..ctx.clone() }
+        assert (try write_path(scoped, "link/unrelated")).is_err()
+        let extra = config.join(ctx.cwd, "other.txt")
+        std.sys.write_text(extra, "hi")?
+        std.sys.Fs.symlink(extra, config.join(ctx.cwd, "alias"))?
+        assert read_path(ctx, "alias")? == extra
+        let ro = tool_core.Context { policy: .ReadOnly { network: false }, ..ctx.clone() }
+        assert (try write_path(ro, "file")).is_err()
+        let child = tool_core.Context { read_only: true, ..ctx.clone() }
+        assert (try write_path(child, "file")).is_err()
+        let nowhere = tool_core.Context { policy: .NoProjectWrite { projects: [ctx.cwd.clone()], network: false }, ..ctx.clone() }
+        assert (try write_path(nowhere, "x")).is_err()
+        std.sys.Fs.rename(ctx.cwd, "${ctx.cwd}.saved")?
+        std.sys.Fs.symlink(ctx.home, ctx.cwd)?
+        assert (try read_path(ctx, "a")).is_err()
+        assert (try write_path(ctx, "b")).is_err()
+    }
+}
+
+test "an encompassing folder still cannot disclose server state or a protected staging name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-broad-home")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let ctx = tool_core.Context.local(root, config.join(root, "home"))
+        assert (try read_path(ctx, "home/.cowork/sessions/a")).is_err()
+        assert (try read_path(ctx, "home/.cowork/logs/one")).is_err()
+        assert (try read_path(ctx, ".cowork-stage-42-1234.tmp")).is_err()
+        let skills = config.join(ctx.cowork_home, "skills/greetings/SKILL.md")
+        assert read_path(ctx, skills)? == skills
+        assert (try read_path(ctx, "x/../.Cowork/auth/key")).is_err()
+    }
+}

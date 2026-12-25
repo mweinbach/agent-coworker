@@ -1,0 +1,103 @@
+/// Publication for the harness. No rights granted by the model-facing path or approval checks
+/// apply to these callers. Each supplies an internal name and holds its own lock and approvals.
+namespace tool_files
+
+/// Only the directories used by the memory, workflow and HTML tools.
+@derive(Copy, Eq)
+pub enum PrivateRoot { Memories, ProjectMemory, HtmlRenders, ProjectWorkflows, UserWorkflows, WorkflowInputs }
+
+pub fn PrivateRoot.folder(root: PrivateRoot, ctx: tool_core.Context) -> str needs { std.sys.Fs } {
+    let project = if ctx.dirs is .Some(d) { d.project_cowork.clone() } else { config.project_memory_dir(ctx.cwd, ctx.home) }
+    match root {
+        .Memories => config.join(ctx.cowork_home, "memories"),
+        .ProjectMemory => if ctx.dirs is .Some(d) { d.project_memory.clone() } else { config.join(project, "memory") },
+        .HtmlRenders => config.join(ctx.cowork_home, "html-renders"),
+        .ProjectWorkflows => config.join(project, "workflows"),
+        .UserWorkflows => config.join(ctx.cowork_home, "workflows"),
+        .WorkflowInputs => config.join(ctx.cwd, ".ModelScratchpad/workflows/inputs"),
+    }
+}
+
+/// Resolves an internal descendant for listing, keeping the typed root and every component free of links.
+pub fn PrivateRoot.checked(root: PrivateRoot, ctx: tool_core.Context, path: str) -> str needs {
+    std.sys.Fs
+} fails { tool_core.Error } {
+    let out = tool_core.error("Refusing a link or an out-of-scope private file.")
+    let base = root.folder(ctx)
+    if path.len() > MAX_PATH || path.contains("\0") || path != std.path.normalize_in(std.path.host_flavor(), path) || path == base || !under_one(path, [base.clone()]) {
+        fail out
+    }
+    // The spelling of /var and /tmp may differ on macOS. Trust only the anchor above Cowork,
+    // never a link in the workspace such as project/.cowork -> ~/.cowork.
+    let anchor = if root == .WorkflowInputs { ctx.cwd.clone() } else if root is .ProjectMemory | .ProjectWorkflows {
+        parent(parent(base)?)?
+    } else { parent(ctx.cowork_home)? }
+    let .Some(parts) = config.LexicalPath.parse(path, std.path.host_flavor()).names_below(
+        config.LexicalPath.parse(anchor, std.path.host_flavor())
+    ) else { fail out }
+    let real = fixed_root(anchor)
+    for name in parts { real = config.join(real, name) }
+    if config.canonicalize_physical(path) != real || config.has_link(real) { fail out }
+    real
+}
+
+/// Reads a regular, linked-once harness file. Only a genuinely absent file answers none.
+pub fn read_private(ctx: tool_core.Context, root: PrivateRoot, path: str, limit: u64) -> Option<Vec<u8>> needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let real = root.checked(ctx, path)?
+    if version_of(real)?.is_none() { return .None }
+    let fd = open_regular(real)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = from_fd(fd, limit)?
+    if root.checked(ctx, path)? != real || version_of(real)? != .Some(stat_open(fd)?) { fail changed(path) }
+    .Some(bytes)
+}
+
+/// A caller publishing private data takes care of its own policy, lock and approval. None means create new.
+pub fn put_private(ctx: tool_core.Context, root: PrivateRoot, path: str, version: Option<std.sys.Stat>, bytes: [u8]) needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let real = root.checked(ctx, path)?
+    if version_of(real)? != version { fail changed(path) }
+    staged(Target { path: real.clone(), previous: version }, bytes, .Private) {
+        try {
+            if root.checked(ctx, path)? != real { fail changed(path) }
+        }
+    }?
+}
+
+/// Removes only a file the caller has seen and approved under its own lock.
+pub fn remove_private(ctx: tool_core.Context, root: PrivateRoot, path: str, version: std.sys.Stat) needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    regular(version, path)?
+    erase_checked(ctx, root, path, version, 0)?
+}
+
+/// Removes one harness-owned directory only when still empty and still the approved directory.
+pub fn remove_empty_private_dir(ctx: tool_core.Context, root: PrivateRoot, path: str, version: std.sys.Stat) needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    if version.kind != .Dir { fail changed(path) }
+    erase_checked(ctx, root, path, version, std.os.AT_REMOVEDIR)?
+}
+
+priv fn erase_checked(ctx: tool_core.Context, root: PrivateRoot, path: str, version: std.sys.Stat, how: i32) needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let real = root.checked(ctx, path)?
+    let folder = directory(parent(real)?, false)?
+    defer std.sys.Fs.close_quiet(move folder)
+    let name = leaf_name(real)?
+    let target = Target { path: real.clone(), previous: .Some(version) }
+    if root.checked(ctx, path)? != real { fail changed(real) }
+    target.recheck(folder, name)?
+    tool_core.check_cancelled()?
+    if std.os.target() is .Windows { fail unsupported() }
+    provide { std.mem.Arena } {
+        if FileSys.unlink_at(raw(folder)?, leaf(name)?, how) != 0 { fail tool_core.error("Failed to remove '$path'.") }
+    }
+}

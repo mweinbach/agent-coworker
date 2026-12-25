@@ -1,0 +1,54 @@
+namespace file_tools
+
+priv fn search_example(bytes: [u8], context: u64) -> str
+needs { std.sys.Clock, tool_core.Host } fails { Stop, tool_core.Error } {
+    let s = Search { re: grep_pattern("hit", true)?, timer: Deadline.start(300), context }
+    let f = Lines { path: "" }
+    if f.chunk(mut s, bytes)? { f.finish(mut s)? }
+    s.out
+}
+
+test "line_searcher_quits_on_nul_and_handles_context_breaks_and_trailing_line" {
+    provide { std.sys.Host, tool_core.NoHost } {
+        assert search_example(b"hit 1\n\0hit 2\n", 0)? == ""
+        assert search_example(b"hit 1\n2\n3\nhit 4", 1)? == "1:hit 1\n2-2\n3-3\n4:hit 4\n"
+        assert search_example(b"hit 1\n2\n3\n4\nhit 5\n", 1)? == "1:hit 1\n2-2\n--\n4-4\n5:hit 5\n"
+        assert search_example([], 1)? == ""
+        assert search_example([255, 'h', 'i', 't'], 0)? == "1:�hit\n"
+        let want = "1:hit 1\n2-2\n3-3\n4:hit 4\n"
+        let bytes: [u8] = b"hit 1\n2\n3\nhit 4"
+        for at in 0..=bytes.len {
+            let s = Search { re: grep_pattern("hit", true)?, timer: Deadline.start(10), context: 1 }
+            let f = Lines { path: "" }
+            assert f.chunk(mut s, bytes[..at])?
+            assert f.chunk(mut s, bytes[at..])?
+            f.finish(mut s)?
+            std.test.assert_eq("groups across chunk $at", s.out, want)
+        }
+    }
+}
+
+test "file_sink checks exact byte budget before output, including lossy UTF-8 and context separators" {
+    let s = Search {
+        re: grep_pattern("hi", true)?, timer: Deadline { seconds: 1, end: 0 },
+        out: "x".repeat(GREP_BUFFER - 11),
+    }
+    s.print("a.ts", 10, ":", b"hi")?
+    assert s.out.len() == GREP_BUFFER && s.out.ends_with("a.ts:10:hi\n")
+    assert (try s.push("\n")).is_err()
+    s.out = "x".repeat(GREP_BUFFER - 5)
+    assert (try s.print("", 1, ":", [255])).is_err()
+    assert s.out.len() == GREP_BUFFER - 5
+}
+
+test "a grep deadline is checked even inside a single stream" {
+    provide { std.sys.Host, tool_core.NoHost } {
+        let s = Search { re: grep_pattern("word", true)?, timer: Deadline { seconds: 1, end: std.u64.MAX } }
+        let f = Lines { path: "" }
+        assert f.chunk(mut s, b"hello word\n")?
+        s.timer.end = 0
+        let .Err(e) = try f.chunk(mut s, b"more words\n") else { assert false; return }
+        assert e.message == "grep timed out after 1s."
+        assert s.out == "1:hello word\n"
+    }
+}

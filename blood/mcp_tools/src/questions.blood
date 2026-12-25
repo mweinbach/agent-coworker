@@ -1,0 +1,52 @@
+/// The questions use the same structured prompt as the other tools. Only the exact
+/// positive label in a reply to *this* question counts as an approval.
+namespace mcp_tools
+
+fn question(id: str, header: str, text: str, choices: Vec<std.json.Value>) -> std.json.Value {
+    let q = std.json.object()
+    q.push("id", loose.text(id))
+    q.push("header", loose.text(mcp_core.clean_line(header, 300)))
+    q.push("question", loose.text(mcp_core.clean(text)))
+    q.push("isOther", loose.flag(false))
+    q.push("isSecret", loose.flag(false))
+    if !choices.is_empty() { q.push("options", loose.list(choices)) }
+    q.finish()
+}
+
+fn label(title: str) -> std.json.Value { loose.object([("label", loose.text(title))]) }
+
+fn ask(questions: Vec<std.json.Value>) -> Option<std.json.Value> needs { tool_core.Host } {
+    if tool_core.Host.cancelled() || std.tasks.scope_cancelled() { return .None }
+    let .Ok(reply) = tool_core.Host.ask(loose.object([("questions", loose.list(questions))])) else { return .None }
+    if tool_core.Host.cancelled() || std.tasks.scope_cancelled() || (try tool_core.check_shape(reply)) is .Err(_) { return .None }
+    if (loose.member(reply, "skipped") ?? .Null).as_bool() == .Some(true) { return .None }
+    loose.value_at(reply, "answers")
+}
+
+struct Approval { id: str, yes: str, why: str, no: str }
+
+fn approved(server: str, text: str, prompt: Approval) -> bool needs { tool_core.Host } {
+    let choice = loose.object([("label", loose.text(prompt.yes)), ("description", loose.text(prompt.why))])
+    let .Some(answers) = ask([question(prompt.id, "MCP: $server", text, [choice, label(prompt.no)])]) else { return false }
+    loose.string_at(answers, prompt.id) == .Some(prompt.yes.clone())
+}
+
+fn action(what: str) -> std.json.Value { loose.object([("action", loose.text(what))]) }
+
+fn acceptance(content: std.json.Value) -> std.json.Value {
+    loose.object([("action", loose.text("accept")), ("content", content.clone())])
+}
+
+fn ask_url(server: str, params: std.json.Value) -> std.json.Value needs { tool_core.Host, Session } {
+    let raw = loose.string_at(params, "url") ?? ""
+    if !Session.can_open_url() || raw.len() > 8_192 || !sign_in.may_open(raw) || raw.contains(" ") || mcp_core.clean(raw) != raw {
+        return action("decline")
+    }
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => return action("decline") }
+    let message = loose.string_at(params, "message") ?? ""
+    let prompt = "The MCP server \"${server}\" asks you to open this link:\n\n${raw}\n\nDomain: ${u.host}\n\n$message"
+    let open = loose.object([("label", loose.text("Open in browser")), ("description", loose.text("Open ${u.host} in your browser"))])
+    let .Some(reply) = ask([question("open", "MCP: $server", prompt, [open, label("Decline")])]) else { return action("cancel") }
+    if loose.string_at(reply, "open") != .Some("Open in browser") { return action("decline") }
+    if Session.open_url(raw) { action("accept") } else { action("cancel") }
+}

@@ -1,0 +1,234 @@
+/// Run, save and list sealed TypeScript workflows (the `workflow` tool).
+///
+/// Different from Rust on purpose:
+/// - Journal failures are surfaced. Dry runs have no directories, events or children.
+/// - The harness supplies the session's [[Control]] and [[agent_tools.AgentControl]]. Only
+///   the fixed calls in the workflow wrapper enter the host. Child tools keep their direct gates.
+/// - A catalog holds up to 512 definitions and has a ten-second inspection window. No global cache.
+/// - Save and spill use the guarded file service. Event data is clipped before it goes on the wire.
+/// - Replay revalidates structured results. Rows are limited to 8 MiB in a 64 MiB journal.
+/// - The VM permits 1,000 calls. This host bounds aggregate call payloads to 64 MiB, child
+///   replies to 8 MiB and width to 16. A hard budget admits one child at a time.
+namespace workflow_tools
+
+pub const NAME: str = "workflow"
+pub const MAX_SCRIPT_BYTES: u64 = 200_000
+
+pub fn definitions() -> Vec<inference.ToolDefinition> {
+    [tool_core.definition(NAME, r#"Run, save, or list multi-agent TypeScript workflows (`meta` + `export default async function({ workflow, agent, parallel, pipeline, judge, compact, phase, log, args, budget })`)."#, r#"{"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["run","save","list"],"description":"Workflow operation (default: 'run')."},"name":{"type":"string","minLength":1,"maxLength":80,"description":"Registered workflow name (lowercase letters, digits, and single hyphens)."},"script":{"type":"string","minLength":1,"maxLength":200000,"description":"TypeScript module exporting `meta` and a default async function. Not supported: imports, #private members, class static blocks, new.target, `using`, Symbol(...), Reflect, Proxy, and `new` on a plain function (use a class)."},"scope":{"type":"string","enum":["project","global"],"description":"Where to save a reusable workflow definition."},"overwrite":{"type":"boolean","description":"Replace an existing workflow in the selected scope."},"args":{"description":"JSON value exposed to the script as `args`."},"resumeFromRunId":{"type":"string","minLength":1,"maxLength":64,"description":"Replay a prior run's journal: unchanged agent() calls return cached results at $0 model cost."},"dryRun":{"type":"boolean","description":"Execute the script with agent() stubbed without spawning child agents."}}}"#)]
+}
+
+/// The active turn supplies settings when it registers the tool. Run-time settings are intentionally
+/// outside the script arguments. The model cannot increase them or change its parent's routing.
+pub struct Settings {
+    pub max_concurrent_agents: u64 = 12,
+    pub run_timeout_ms: u64 = 3_600_000,
+    pub max_memory_bytes: u64 = js_vm.DEFAULT_ISOLATE_HEAP_LIMIT_BYTES,
+    pub max_steps: Option<u64> = .None,
+    pub routing: Option<config.ChildRouting> = .None,
+}
+
+@derive(Copy)
+pub struct Budget {
+    pub stop_at_usd: Option<f64> = .None,
+    pub current_usd: f64 = 0.0,
+    pub stop_triggered: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum ModelOrigin { Local, Foreign, Unknown }
+
+/// The session's cost tracker, routing and model registry. Child costs are cumulative across a
+/// repair turn and charged once, on completion. The control bridge must honor task cancellation
+/// when blocked and accept Close for cleanup even after its turn was interrupted.
+pub shareable service Control {
+    fn settings() -> Settings;
+    fn budget() -> Budget;
+    fn record_cost(usd: f64);
+    fn model_origin(provider: protocol.ProviderId, model: str) -> ModelOrigin;
+}
+
+pub bundle Effects = { std.sys.Fs, std.sys.Random, std.sys.Clock, tool_files.FileSys, std.tasks.Tasks, tool_core.Host, agent_tools.AgentControl, Control }
+
+/// Offer only to a root with child control, with the feature on and without assigned targets.
+/// Agent availability is a harness decision. Read-only roots may list definitions and use dryRun.
+pub fn enabled(ctx: tool_core.Context) -> bool {
+    ctx.is_root && ctx.workflows_enabled && ctx.targets.is_empty() && !ctx.strictness.scoped
+        && (ctx.allowed_tools is .None || (ctx.allowed_tools is .Some(names) && names.contains(NAME)))
+}
+
+priv fn writable(ctx: tool_core.Context) fails { tool_core.Error } {
+    if ctx.policy is .ReadOnly { .. } { fail tool_core.error("workflow mutation blocked: sandbox mode is read-only") }
+    if ctx.policy is .NoProjectWrite { .. } { fail tool_core.error("workflow mutation blocked: sandbox mode is no-project-write") }
+    if ctx.read_only { fail tool_core.error("workflow mutation blocked: role is read-only") }
+}
+
+priv fn trusted<T: wire.Json>(item: T) -> std.json.Value {
+    std.json.Value.parse(wire.encode<T>(item)) catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn clipped(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let at: u64 = 0
+    for _ in 0..n {
+        if at >= s.len() { break }
+        at += std.text.decode_char(s, at).len
+    }
+    s[..at].clone()
+}
+
+priv fn approved(ctx: tool_core.Context, path: str, reason: str) needs { tool_core.Host } fails { tool_core.Error } {
+    writable(ctx)?
+    if !tool_core.Host.approve_file(path, .Some(reason.clone())) { fail tool_core.error("Workflow write was not approved.") }
+    tool_core.check_cancelled()?
+}
+
+priv struct Request {
+    action: str,
+    name: Option<str>,
+    script: Option<str>,
+    scope: Option<str>,
+    overwrite: Option<bool>,
+    args: Option<std.json.Value>,
+    resume: Option<str>,
+    dry_run: Option<bool>,
+}
+
+priv fn toggle(raw: std.json.Value, field: str) -> Option<bool> fails { tool_core.Error } {
+    let .Some(v) = raw.get_view(field) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_bool().is_none() { fail tool_core.error("${field} must be a boolean") }
+    v.as_bool()
+}
+
+fn input_field(raw: std.json.Value, field: str) -> Option<str> fails { tool_core.Error } {
+    let .Some(v) = raw.get_view(field) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(s) = v.as_str() else { fail tool_core.error("${field} must be a string") }
+    .Some(s.trim())
+}
+
+priv fn request(raw: std.json.Value) -> Request fails { tool_core.Error } {
+    tool_core.check_shape(raw)?
+    let .Object { keys, .. } = raw else { fail tool_core.error("Invalid workflow arguments") }
+    for k in 0..keys.len() {
+        if !(keys[k] is "action" | "name" | "script" | "scope" | "overwrite" | "args" | "resumeFromRunId" | "dryRun") {
+            fail tool_core.error("Invalid workflow arguments: unknown field '${keys[k]}'")
+        }
+    }
+    let action = input_field(raw, "action")? ?? "run"
+    let name = input_field(raw, "name")?
+    if name is .Some(n) { check_name(n)? }
+    let script = input_field(raw, "script")?
+    if script is .Some(s) && (s.is_empty() || s.len() > MAX_SCRIPT_BYTES) {
+        fail tool_core.error("script must be 1..=${MAX_SCRIPT_BYTES} bytes")
+    }
+    let scope = input_field(raw, "scope")?
+    if scope is .Some(s) && !(s is "project" | "global") { fail tool_core.error("scope must be 'project' or 'global'") }
+    let overwrite = toggle(raw, "overwrite")?
+    let dry_run = toggle(raw, "dryRun")?
+    let resume = input_field(raw, "resumeFromRunId")?
+    if resume is .Some(raw_id) {
+        let _ = js_vm.assert_safe_workflow_run_id(raw_id) catch { e => fail tool_core.error(e.message) }
+    }
+    let args = loose.member(raw, "args")
+    let has_run_fields = args.is_some() || resume.is_some() || dry_run.is_some()
+    match action {
+        "list" => if name.is_some() || script.is_some() || scope.is_some() || overwrite.is_some() || has_run_fields {
+            fail tool_core.error("list does not accept run or save fields")
+        }
+        "save" => {
+            if name.is_none() { fail tool_core.error("save requires name") }
+            if script.is_none() { fail tool_core.error("save requires script") }
+            if scope.is_none() { fail tool_core.error("save requires scope") }
+            if has_run_fields { fail tool_core.error("args, resumeFromRunId, and dryRun are only valid for action=run") }
+        }
+        "run" => {
+            if name.is_some() == script.is_some() { fail tool_core.error("run requires exactly one of name or script") }
+            if scope.is_some() || overwrite.is_some() { fail tool_core.error("scope and overwrite are only valid for action=save") }
+            if dry_run == .Some(true) && resume.is_some() { fail tool_core.error("dryRun cannot resume from a prior journal") }
+        }
+        _ => fail tool_core.error("action must be 'run', 'save', or 'list'")
+    }
+    Request { action, name, script, scope, overwrite, args, resume, dry_run }
+}
+
+/// Call this as a sequential tool after the dispatcher checks approval and schema.
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs { Effects } fails { tool_core.Error } {
+    if name != NAME || !enabled(ctx) { fail tool_core.error("workflow is unavailable in this session.") }
+    tool_core.check_cancelled()?
+    let req = request(args)?
+    let output = match req.action {
+        "list" => list(ctx)?
+        "save" => {
+            writable(ctx)?
+            let scope = if req.scope == .Some("global") { tool_files.PrivateRoot.UserWorkflows } else { tool_files.PrivateRoot.ProjectWorkflows }
+            let saved = save(ctx, req.name ?? "", scope, req.script ?? "", req.overwrite ?? false)?
+            loose.object([("ok", loose.flag(true)), ("saved", saved)])
+        }
+        _ => {
+            if req.dry_run != .Some(true) { writable(ctx)? }
+            run_request(ctx, move req)?
+        }
+    }
+    tool_core.Output.Json(move output)
+}
+
+priv fn run_request(ctx: tool_core.Context, move req: Request) -> std.json.Value needs { Effects } fails { tool_core.Error } {
+    let source: Option<Definition> = .None
+    let script = if req.name is .Some(slug) {
+        let (item, text) = resolve(ctx, slug)?
+        source = .Some(move item)
+        text.clone()
+    } else { req.script.clone() ?? "" }
+    let (code, digest) = match js_compile.compile_workflow_source(script) {
+        .Ok { js, source_hash } => (js.clone(), source_hash.clone())
+        .Err { issues } => return loose.object([
+            ("ok", loose.flag(false)), ("error", loose.text("the workflow script did not compile")),
+            ("issues", trusted(issues)),
+        ])
+    }
+    tool_core.check_cancelled()?
+    let dry = req.dry_run ?? false
+    let raw = std.sys.Random.bytes(6) catch { e => fail tool_core.error(e.message()) }
+    let run_id = "wf_${std.text.to_hex(raw)}"
+    let start = std.sys.Clock.now()
+    let tape = Tape.open(ctx, run_id, req.resume, dry)?
+    let settings = Control.settings()
+    let budget = Control.budget()
+    let timeout = std.num.max(settings.run_timeout_ms, 1)
+    let width = if dry { 0u64 } else if budget.stop_at_usd.is_some() { 1u64 } else { concurrency(settings.max_concurrent_agents) }
+    let args = req.args.clone() ?? loose.object([])
+    let opts = js_vm.WorkflowVmRunOptions {
+        js: move code, args_json: args.encode(), budget_total: budget.available(),
+        run_timeout_ms: timeout, max_memory_bytes: settings.max_memory_bytes, max_steps: settings.max_steps,
+    }
+    let deadline = deadline_after(start, timeout)
+    let state = std.sync.Mutex.new(Session {
+        book: Ledger.new(run_id, req.name, dry, budget), tape: move tape,
+        hash: js_vm.hash_workflow_args(args), route: routing(ctx, settings), deadline, width,
+    })
+    let (outcome, book) = dispatch(move state, ctx, opts, width)
+    let now = std.sys.Clock.now()
+    if interrupted() {
+        book.end(.Cancelled, .Some("workflow cancelled"))
+        fail tool_core.error("workflow cancelled")
+    }
+    if now >= deadline || outcome is .Err(.TimedOut { .. }) {
+        let msg = "workflow $run_id exceeded ${timeout}ms"
+        book.end(.Errored, .Some(msg.clone()))
+        fail tool_core.error(msg)
+    }
+    let answer = match outcome {
+        .Ok(answer) => answer.clone()
+        .Err(err) => {
+            let cancelled = err is .Cancelled
+            let msg = if cancelled { "workflow cancelled" } else { err.message() }
+            book.end(if cancelled { .Cancelled } else { .Errored }, .Some(msg.clone()))
+            fail tool_core.error(msg)
+        }
+    }
+    book.end(.Completed, .None)
+    let elapsed = if now < start { 0u64 } else { (now - start) / 1_000_000 }
+    book.summary(digest, elapsed, answer, req.resume, source)
+}

@@ -1,0 +1,88 @@
+/// Only installations we can identify as the old shipped ones retire. Keep the user's own
+/// skills and forks, and keep every replacement until the built-in is present.
+namespace interactive_tools
+
+priv const PLUGIN: str = "workspace-tools"
+priv const MARKETPLACE_REPO: str = "mweinbach/cowork-skills-plugins"
+priv const RUNTIME_BOOTSTRAP: str = "codex-primary-runtime"
+priv const OLD: [str; 4] = ["documents", "pdf", "presentations", "spreadsheets"]
+
+priv fn successor(skill: str) -> Option<str> {
+    match skill {
+        "pdf" => .Some("pdfs")
+        "documents" | "presentations" | "spreadsheets" => .Some(skill.clone())
+        _ => .None
+    }
+}
+
+pub fn current_skill_name(name: str) -> Option<str> {
+    let .Ok(pair) = try name.split_once(":") else { return .None }
+    if std.text.eq_ignore_ascii_case(pair.before, PLUGIN) { successor(std.text.ascii_lower_str(pair.after)) } else { .None }
+}
+
+fn builtins_at(dirs: config.ConfigDirs) -> Option<str> {
+    let path = config.join(dirs.built_in, "skills")
+    if dirs.skills.contains(path) { .Some(path) } else { .None }
+}
+
+fn available(dirs: config.ConfigDirs, name: str) -> Option<str> needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let .Some(new) = successor(name) else { return .None }
+    let .Some(dir) = builtins_at(dirs) else { return .None }
+    let folder = config.join(dir, new)
+    let path = config.join(folder, "SKILL.md")
+    let .Ok(text) = try read_skill_md_confined(folder, .BuiltIn) else { return .None }
+    let .Ok(builtin) = try parse_document(folder, path, text, .BuiltIn, false) else { return .None }
+    if builtin.name == new { .Some(new) } else { .None }
+}
+
+fn installation(root: str, file: str) -> Option<std.json.Value> needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let .Some(canon) = real_dir(root) else { return .None }
+    let .Ok(text) = try read_confined_text_file(canon, config.join(canon, file)) else { return .None }
+    let .Ok(value) = try std.json.Value.parse(text) else { return .None }
+    .Some(value)
+}
+
+priv fn nested(install: std.json.Value, section: str, key: str) -> Option<str> {
+    let .Some(obj) = install.get_view(section) else { return .None }
+    loose.string_at(obj, key)
+}
+
+fn is_predecessor_plugin(p: mcp_files.Plugin) -> bool needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    if !(p.scope is .User) { return false }
+    let .Some(installed) = installation(p.root, ".cowork-plugin/install.json") else { return false }
+    if nested(installed, "bootstrap", "name") == .Some(RUNTIME_BOOTSTRAP) { return true }
+    let .Some(repo) = nested(installed, "source", "repo") else { return false }
+    p.id == PLUGIN && std.text.eq_ignore_ascii_case(repo, MARKETPLACE_REPO)
+}
+
+pub fn plugin_skill_replacement(cfg: config.AgentConfig, plugin: mcp_files.Plugin, overrides: mcp_core.Overrides, skill: str) -> Option<str>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let .Some(new) = available(cfg.dirs, skill) else { return .None }
+    if overrides.skills.get_cloned(mcp_core.override_key(plugin.id, skill)) == .Some(true) { return .None }
+    if is_predecessor_plugin(plugin) { .Some(new) } else { .None }
+}
+
+pub fn marketplace_plugin_is_built_in(cfg: config.AgentConfig, repo: str, plugin: str) -> bool needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    if plugin != PLUGIN || !std.text.eq_ignore_ascii_case(repo, MARKETPLACE_REPO) { return false }
+    for old in OLD { if available(cfg.dirs, old).is_none() { return false } }
+    true
+}
+
+fn is_runtime_installation(dir: str, name: str) -> bool needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let .Some(manifest) = installation(dir, ".cowork-skill.json") else { return false }
+    let .Some(id) = loose.string_at(manifest, "installationId") else { return false }
+    nested(manifest, "origin", "kind") == .Some("bootstrap")
+        && (id == "bootstrap-${name}" || id == "bootstrap-${RUNTIME_BOOTSTRAP}-${name}")
+}
+
+pub fn global_skill_replacement(cfg: config.AgentConfig, skill_dir: str, skill: str) -> Option<str>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let .Some(new) = available(cfg.dirs, skill) else { return .None }
+    if is_runtime_installation(skill_dir, skill) { .Some(new) } else { .None }
+}
+
+/// Used during discovery with the already loaded built-ins. A malformed or disabled
+/// built-in must not hide the old skill. Discovery never scans an untrusted directory here.
+fn replaced_by(builtins: std.BTreeSet<str>, name: str) -> Option<str> {
+    if successor(name) is .Some(s) && builtins.contains(s) { .Some(s) } else { .None }
+}

@@ -1,0 +1,90 @@
+namespace file_tools
+
+priv struct Hit { path: str, modified: i64 }
+
+/// Same tie break at every prune and at the end. Never hold more than twice maxResults.
+priv fn newest(mut hits: Vec<Hit>, limit: u64) {
+    hits.sort_by { a, b =>
+        if a.modified == b.modified { a.path.cmp(b.path) } else { b.modified.cmp(a.modified) }
+    }
+    if hits.len() > limit { hits.truncate(limit) }
+}
+
+priv struct Folder { path: str, relative: str, states: Vec<u64> }
+
+fn child_path(relative: str, name: str) -> str {
+    if relative.is_empty() { return name.clone() }
+    "$relative/$name"
+}
+
+priv fn Folder.cost(f: Folder) -> u64 { f.path.len() + f.relative.len() + 8 * f.states.len() + 64 }
+
+/// A workspace can be changing while we walk. Never let a very broad tree fill memory with
+/// pending absolute names and automaton states. A failed directory read cannot authorize a child.
+priv fn matching(ctx: tool_core.Context, root: str, p: Pattern, limit: u64) -> (Vec<Hit>, bool)
+needs { std.sys.Fs, tool_core.Host, tool_files.FileSys } fails { tool_core.Error } {
+    let hits: Vec<Hit> = []
+    let clipped = false
+    let stack: Vec<Folder> = [Folder { path: root.clone(), relative: "", states: p.begin() }]
+    let pending = stack[0].cost()
+    while !stack.is_empty() {
+        tool_core.check_cancelled()?
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        pending -= dir.cost()
+        if !p.descends(dir.states) { continue }
+        let entries = tool_files.list(ctx, dir.path, 100_000) catch {
+            e => {
+                if dir.relative.is_empty() || e.message.starts_with("Too many entries") || tool_core.Host.cancelled() { fail e }
+                continue
+            }
+        }
+        for entry in entries {
+            tool_core.check_cancelled()?
+            let next = p.step(dir.states, entry.name)
+            if next.is_empty() { continue }
+            let path = std.path.join(dir.path, entry.name)
+            let relative = child_path(dir.relative, entry.name)
+            if entry.kind is .Dir && p.descends(next) {
+                let child = Folder { path, relative, states: next }
+                pending += child.cost()
+                if pending > 32 * 1024 * 1024 { fail tool_core.error("Too many pending directories. Narrow the pattern or cwd.") }
+                stack.push(move child)
+            } else if entry.kind == .File && p.accepts(next) {
+                let .Ok(real) = try tool_files.read_path(ctx, path) else { continue }
+                if real != path { continue }
+                let .Ok(meta) = try tool_files.info(ctx, real) else { continue }
+                if meta.kind != .File { continue }
+                hits.push(Hit { path: relative, modified: meta.modified.ns })
+                if hits.len() > 2 * limit { clipped = true; newest(mut hits, limit) }
+            }
+        }
+    }
+    let truncated = clipped || hits.len() > limit
+    newest(mut hits, limit)
+    (hits, truncated)
+}
+
+fn glob(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let source = required_text(args, "pattern")?
+    let limit = loose.count_at(args, "maxResults") ?? 2000
+    if limit == 0 || limit > 10_000 { fail tool_core.error("Invalid tool arguments: maxResults must be between 1 and 10000.") }
+    let normalized = separators(source, std.os.target() is .Windows)
+    let (cwd, body) = match split_absolute(normalized) {
+        .None => (loose.text_at(args, "cwd") ?? "", normalized)
+        .Some((base, rest)) => (base, rest)
+    }
+    check_pattern(body)?
+    let p = Pattern.compile(body, .Glob) catch { e => fail tool_core.error("Invalid glob pattern '$body': ${e.message}") }
+    let root = tool_files.read_path(ctx, if cwd.trim().is_empty() { ctx.cwd } else { cwd })?
+    let directory = match try tool_files.info(ctx, root) { .Ok(stat) => stat.kind == .Dir, .Err(_) => false }
+    if !directory {
+        fail tool_core.error("glob cwd is not a directory: $root")
+    }
+    let (hits, truncated) = matching(ctx, root, p, limit)?
+    if hits.is_empty() { return .Text("No files found.") }
+    let out = std.text.join([h.path.clone() for h in hits], "\n")
+    if truncated { out.push("\n... truncated to $limit matches") }
+    .Text(out)
+}

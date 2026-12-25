@@ -1,0 +1,168 @@
+/// Rust cowork-tools' simultaneous reads, serialization lock, hung child and large reply cases.
+/// The barrier needs all four workers. No assertion of overlap or order depends on a short sleep.
+namespace program_tools
+
+priv struct Stats {
+    readers: u64 = 0,
+    high: u64 = 0,
+    writes: u64 = 0,
+    overlaps: u64 = 0,
+    seq: Vec<str> = [],
+    was_cancelled: bool = false,
+}
+
+/// Dispatch and the test have the same observations. A bounded wait makes a regression fail
+/// locally instead of ever hanging the test. The first reply also has to release a task in JS
+/// while a sibling that arrived earlier is still suspended.
+priv layer Parallel(log: std.sync.Mutex<Stats>, four: std.sync.WaitFlag, replayed: std.sync.WaitFlag, hangs: std.sync.WaitFlag):
+    Dispatch needs { std.sys.Clock, tool_core.Host } {
+    fn parallel_read(name: str) -> bool { name == "read" }
+    fn dispatch(ctx: tool_core.Context, name: str, args: std.json.Value, move child: Child) -> Result<tool_core.Output, tool_core.Error> {
+        provide { Nested(move child) } {
+            try observe(log, four, replayed, hangs, ctx, name, args)
+        }
+    }
+}
+
+test "terminating a suspended cell cancels and joins a running host call" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, tool_core.NoHost } {
+        let counts = std.sync.Mutex.new(Stats {})
+        let four = std.sync.WaitFlag.new()
+        let replayed = std.sync.WaitFlag.new()
+        let blocked = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move four)
+        defer std.sync.WaitFlag.close(move replayed)
+        defer std.sync.WaitFlag.close(move blocked)
+        let done = check_termination(counts, four, replayed, blocked)
+        if done is .Err(e) { std.test.fail_msg(e.message) }
+        assert done.is_ok()
+        let observed = std.sync.Mutex.into_inner(move counts)
+        assert observed.was_cancelled && observed.readers == 0
+    }
+}
+
+priv fn check_termination(
+    counts: std.sync.Mutex<Stats>, four: std.sync.WaitFlag, replayed: std.sync.WaitFlag, blocked: std.sync.WaitFlag,
+) -> Result<(), tool_core.Error> needs { std.sys.Clock, std.tasks.Tasks, tool_core.Host } {
+    provide { Parallel(counts, four, replayed, blocked) } {
+        with_turn<Result<(), tool_core.Error>>(
+            inference.ToolPlan { path: .OurCode }, sample_tools(), [], code_mode.CodeModeSetup { can_wait: true },
+        ) { move slot => provide { Active(move slot) } { try stop_child(blocked) } }
+    }
+}
+
+priv fn stop_child(blocked: std.sync.WaitFlag) needs { Turn } fails { tool_core.Error } {
+    let running = launch(r#"try { return await tools.read("hang") } catch { return "ignored" }"#)?
+    let id = tool_core.required(running, "cellId")?
+    if !blocked.wait_cancel(.Some(3_000_000_000)) { fail tool_core.error("No child started") }
+    let args = loose.object([("cellId", loose.text(id)), ("terminate", loose.flag(true))])
+    let status = go("codeModeWait", args)?.value()
+    assert loose.text_at(status, "status") == .Some("cancelled")
+    assert !pending() && script("return 'done'")? == loose.text("done")
+}
+
+priv fn observe(
+    log: std.sync.Mutex<Stats>, four: std.sync.WaitFlag, resumed: std.sync.WaitFlag, hangs: std.sync.WaitFlag,
+    ctx: tool_core.Context, name: str, args: std.json.Value,
+) -> tool_core.Output needs { std.sys.Clock, tool_core.Host } fails { tool_core.Error } {
+    tool_core.before(name)?
+    assert ctx.parent_call_id == .Some("parent") && protocol.code_mode.parent_item_id(ctx.call_id) == .Some("parent")
+    let input = if name == "read" { tool_core.required(args, "filePath")? } else { tool_core.required(args, "content")? }
+    if name != "read" {
+        let first = log.with { mut s =>
+            if s.readers > 0 || s.writes != 0 { s.overlaps += 1 }
+            s.seq.push(input.clone())
+            s.writes += 1
+            s.seq.len() == 1
+        }
+        // The second change must see the effect of the first one, as in the Rust "lock" test.
+        defer leave_write(log)
+        if first { return tool_core.text(input) }
+        fail tool_core.error("chat locked by the first write")
+    }
+    let active = log.with { mut s =>
+        if s.writes > 0 { s.overlaps += 1 }
+        s.readers += 1
+        s.high = std.num.max(s.high, s.readers)
+        s.readers
+    }
+    defer leave_read(log)
+    if active == 4 { four.notify_all() }
+    if input.starts_with("g") && !four.wait_cancel(.Some(4_000_000_000)) { fail tool_core.error("only ${active} read(s) started") }
+    if input == "late" && !resumed.wait_cancel(.Some(3_000_000_000)) { fail tool_core.error("continuation wasn't run until the batch ended") }
+    if input == "wake" { resumed.notify_all() }
+    if input == "hang" {
+        hangs.notify_all()
+        let start = std.sys.Clock.now()
+        while !tool_core.Host.cancelled() && span(std.sys.Clock.now(), start) < 5_000_000_000 { std.sys.Clock.sleep(std.time.millis(1)) }
+        log.with { mut s => s.was_cancelled = tool_core.Host.cancelled() }
+        tool_core.check_cancelled()?
+    }
+    if input == "huge" {
+        if !hangs.wait_cancel(.Some(3_000_000_000)) { fail tool_core.error("no sibling") }
+        return tool_core.text(std.text.repeat("x", 2_048))
+    }
+    tool_core.text(input)
+}
+
+priv fn leave_read(log: std.sync.Mutex<Stats>) { log.with { mut s => s.readers -= 1 } }
+priv fn leave_write(log: std.sync.Mutex<Stats>) { log.with { mut s => s.writes -= 1 } }
+
+priv fn observed(
+    code: str, limits: js_vm.CodeModeLimits,
+) -> (Result<std.json.Value, tool_core.Error>, Stats) needs { std.sys.Clock, std.tasks.Tasks, tool_core.Host } {
+    let log = std.sync.Mutex.new(Stats {})
+    let four = std.sync.WaitFlag.new()
+    let resumed = std.sync.WaitFlag.new()
+    let blocked = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move four)
+    defer std.sync.WaitFlag.close(move resumed)
+    defer std.sync.WaitFlag.close(move blocked)
+    let result = observe_program(log, four, resumed, blocked, code, limits)
+    (move result, std.sync.Mutex.into_inner(move log))
+}
+
+priv fn observe_program(
+    log: std.sync.Mutex<Stats>, four: std.sync.WaitFlag, resumed: std.sync.WaitFlag, blocked: std.sync.WaitFlag, code: str, limits: js_vm.CodeModeLimits,
+) -> Result<std.json.Value, tool_core.Error> needs { std.sys.Clock, std.tasks.Tasks, tool_core.Host } {
+    provide { Parallel(log, four, resumed, blocked) } {
+        with_turn<Result<std.json.Value, tool_core.Error>>(
+           inference.ToolPlan { path: .OurCode }, sample_tools(), [], code_mode.CodeModeSetup { can_wait: true, limits: limits.clone() },
+        ) { move slot => provide { Active(move slot) } { try script(code) } }
+    }
+}
+
+test "Promise.all actually overlaps four reads, maintains result order, and serializes all mutations" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, tool_core.NoHost } {
+        let code = r#"const inputs = ["g1","g2","g3","g4","g5","g6","g7"];
+          const got = await Promise.all(inputs.map(path => tools.read(path)));
+          const statuses = await Promise.allSettled([
+            tools.read("g8"),tools.write({filePath:"x",content:"one"}),tools.write({filePath:"x",content:"two"}),tools.read("g9")
+          ]);
+          const ready = await Promise.all([tools.read("late"), tools.read("early").then(() => tools.read("wake"))]);
+          return [got, statuses.map(x=>x.status), ready];"#
+        let (done, counts) = observed(code, js_vm.CodeModeLimits { max_concurrency: 9, timeout_ms: 9_000 })
+        if done is .Err(e) { fail tool_core.error(e.message) }
+        let .Ok(v) = done else { fail tool_core.error("No result") }
+        assert v.encode() == r#"[["g1","g2","g3","g4","g5","g6","g7"],["fulfilled","fulfilled","rejected","fulfilled"],["late","wake"]]"#
+        assert counts.high == 4 && counts.readers == 0
+        assert counts.seq == ["one", "two"] && counts.writes == 0 && counts.overlaps == 0
+    }
+}
+
+test "transport exhaustion and deadline cancel the active child and cannot be caught" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, tool_core.NoHost } {
+        for (body, want) in [
+            (r#"await Promise.all([tools.read("hang"),tools.read("huge")]);"#, "maxTransportBytes"),
+            (r#"await tools.read("hang");"#, "timed out"),
+        ] {
+            let ms: u64 = if want == "timed out" { 160 } else { 3_000 }
+            let (done, stats) = observed("try { ${body} } catch { return 'caught'; }", js_vm.CodeModeLimits {
+                timeout_ms: ms, max_transport_bytes: 500,
+            })
+            let message = match done { .Err(e) => e.message.clone(), .Ok(v) => v.encode() }
+            std.test.assert_msg(message.contains(want), message)
+            assert stats.was_cancelled && stats.readers == 0
+        }
+    }
+}

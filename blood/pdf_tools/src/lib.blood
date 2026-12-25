@@ -1,0 +1,36 @@
+/// Cowork's ten PDF tools, ported from pdf_tools.rs and Reader's file backend.
+/// Use definitions and run after the shared argument validator and turn hook. Reads
+/// return the untrusted-document preamble. Preview arguments confer no write authority.
+///
+/// Scope and differences from Rust and Reader
+///
+/// - Input is an unencrypted PDF with a strict page tree. The Blood pdf package
+///   handles classic and stream xrefs, object streams and earlier revisions. We
+///   reject encrypted trailers even with a checked password file. The editor saves
+///   a full new revision, refuses signed files, and supports visual signatures only.
+/// - Text uses PDF text operators, simple encodings, widths and ToUnicode maps.
+///   Rasterization uses bundled fonts. Kerning, vertical and complex script layout,
+///   clipping, optional content, transparency, shadings and arbitrary annotation
+///   appearances can differ from a full viewer. Image support includes common
+///   Flate, raw and JPEG streams. Inline images, JPX and fax filters are limited.
+/// - LocalOcr matches clean, separated printed English letters and numbers. Scans
+///   with other fonts, noisy backgrounds or handwriting need a better Ocr layer.
+///   An unreadable scan has no invented transcription. OCR only adds a text layer.
+/// - Simple text operators can be edited. Editing a shared form or custom glyph
+///   encoding can fail. Embedded JavaScript can be edited but is never run. Filling
+///   a scripted form requires explicit no_scripts. XFA and signing keys aren't handled.
+/// - Redaction is deliberately narrow. It builds a fresh document, discarding
+///   attachments, annotations, forms and metadata. It removes entire intersecting
+///   simple text runs or overwrites pixels in a picture-only document. Mixed or
+///   uncertain content is refused. Verification reopens the proposed bytes, checks
+///   the targeted terms and regions, and refuses publication on a failed check.
+/// - DOCX, XLSX and Markdown use extracted page order, text positions and row gaps.
+///   Complex tables, figures and page furniture can differ from Reader. Markdown
+///   figures and the main file each publish atomically, after their own checks.
+///   A later failure can leave figures in a newly approved output directory.
+/// - Match ids use Reader's folded revision and character ranges. Positions depend
+///   on the extractor. The file service owns path checks and publishing. Approval,
+///   role, cancellation and OCR are host inputs, never fields in model arguments.
+///   Per-call limits include 100 MiB input, 20,000 pages, 500,000 objects,
+///   32 MiB decoded per stream and 10 million pixels per image.
+namespace pdf_tools

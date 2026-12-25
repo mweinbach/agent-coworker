@@ -1,0 +1,96 @@
+/// Inline samples are binary. Determine the exact payload length from dimensions
+/// or a self-delimiting decoder before accepting EI. Searching for a delimiter in
+/// compressed bytes can hide subsequent operators or reinterpret pixels as text.
+namespace pdf_tools
+
+fn inline_int(v: Operand) -> u64 fails { tool_core.Error } {
+    if v.kind != .Number || v.number < 1.0 || v.number > 30000.0 || std.f64.floor(v.number) != v.number {
+        fail tool_core.error("Invalid PDF inline image dimension.")
+    }
+    v.number.to_u64()
+}
+
+fn inline_item(data: [u8], mut i: u64) -> Operand fails { tool_core.Error } {
+    skip_space(data, mut i)
+    if i >= data.len { fail tool_core.error("Unfinished PDF inline image.") }
+    read_arg(data, mut i)?
+}
+
+fn Interpreter.inline_picture(m: Interpreter, data: [u8], mut i: u64, mut d: Book, mut s: Scene) fails { tool_core.Error } {
+    let w: u64 = 0
+    let h: u64 = 0
+    let bits: u64 = 0
+    let filter = ""
+    let color = ""
+    let invert = false
+    for _ in 0..33 {
+        let key = inline_item(data, mut i)?
+        if key.kind == .Word && key.word == "ID" { break }
+        if key.kind != .Name { fail tool_core.error("Invalid inline image key.") }
+        let value = inline_item(data, mut i)?
+        match key.word {
+            "W" | "Width" => w = inline_int(value)?,
+            "H" | "Height" => h = inline_int(value)?,
+            "BPC" | "BitsPerComponent" => bits = inline_int(value)?,
+            "CS" | "ColorSpace" => color = match value.word {
+                "G" | "DeviceGray" => "DeviceGray",
+                "RGB" | "DeviceRGB" => "DeviceRGB",
+                "CMYK" | "DeviceCMYK" => "DeviceCMYK",
+                _ => fail tool_core.error("Unsupported inline image color space."),
+            },
+            "F" | "Filter" => filter = value.word.clone(),
+            "I" | "Interpolate" => {},
+            "D" | "Decode" => {
+                if value.kind != .Left || color != "DeviceGray" { fail tool_core.error("Unsupported inline image decode array.") }
+                let a = inline_item(data, mut i)?
+                let b = inline_item(data, mut i)?
+                let end = inline_item(data, mut i)?
+                if end.kind != .Right || a.kind != .Number || b.kind != .Number || a.number + b.number != 1.0 || a.number != 0.0 && b.number != 0.0 {
+                    fail tool_core.error("Unsupported inline image decode range.")
+                }
+                invert = a.number == 1.0
+            },
+            _ => fail tool_core.error("Unsupported inline image key /${key.word}."),
+        }
+    } else { fail tool_core.error("Too many inline image entries.") }
+    if w == 0 || h == 0 || w*h > IMAGE_PIXELS || (bits != 8 && !(bits == 1 && color == "DeviceGray")) || color.is_empty() {
+        fail tool_core.error("Invalid inline picture size, color or bit depth.")
+    }
+    let components: u64 = if color == "DeviceGray" { 1 } else if color == "DeviceRGB" { 3 } else { 4 }
+    let size = ((w * bits * components + 7) / 8) * h
+    if size > STREAM_LIMIT || size > OUTPUT_LIMIT - d.decoded || d.objects.len() > OBJECT_LIMIT - 20 { fail tool_core.error(TOO_BIG) }
+    if i >= data.len || !white(data[i]) { fail tool_core.error("Missing inline image separator.") }
+    i += 1
+    if i < data.len && data[i-1] == '\r' && data[i] == '\n' { i += 1 }
+    let raw: Vec<u8> = []
+    match filter {
+        "" => {
+            if size > data.len - i { fail tool_core.error("Short inline image.") }
+            raw = data[i..i+size].to_vec()
+            i += size
+        },
+        "Fl" | "FlateDecode" => {
+            let count = std.compress.deflate.inflate_zlib_consumed_into(data[i..], std.compress.deflate.Options { max_out: size, max_blocks: 100000 }, mut raw) catch {
+                _ => fail tool_core.error("Damaged Flate inline image.")
+            }
+            i += count.consumed
+        },
+        "AHx" | "ASCIIHexDecode" => raw = hex_bytes(data, mut i)?,
+        _ => fail tool_core.error("Unsupported filter on an inline image."),
+    }
+    if raw.len() != size || i >= data.len || !white(data[i]) { fail tool_core.error("Wrong number of bytes in inline image.") }
+    let end = inline_item(data, mut i)?
+    if end.kind != .Word || end.word != "EI" { fail tool_core.error("Missing EI after inline image.") }
+    d.decoded += size
+    let id = d.add(Object { kind: .Stream, bytes: move raw })
+    d.put_name(id, "Subtype", "Image")
+    d.put_name(id, "ColorSpace", color)
+    d.put_int(id, "BitsPerComponent", bits)
+    d.put_int(id, "Width", w)
+    d.put_int(id, "Height", h)
+    if invert { d.put_numbers(id,"Decode",[1.0,0.0]) }
+    let t = m.state.matrix
+    let r = t.box(area([0.0, 0.0, 1.0, 1.0]))
+    s.steps.push(.Picture(s.images.len()))
+    s.images.push(ImageUse { slot: id, name: "", rect: r, matrix: t, start: m.start, end: i, form: m.depth != 0 })
+}

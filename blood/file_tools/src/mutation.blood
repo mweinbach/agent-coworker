@@ -1,0 +1,63 @@
+namespace file_tools
+
+/// Check the requested and resolved names. A link spelled .txt cannot turn an Office file into a
+/// destination for a plain text write.
+priv fn destination(ctx: tool_core.Context, args: std.json.Value, tool: str) -> (str, str)
+needs { std.sys.Fs } fails { tool_core.Error } {
+    if ctx.read_only { fail tool_core.error("Changing files is not allowed in a read-only role.") }
+    let raw = required_text(args, "filePath")?
+    refuse_document(raw, tool)?
+    let path = tool_files.lexical_path(ctx, raw)?
+    let allowed = tool_files.write_path(ctx, path)?
+    refuse_document(allowed, tool)?
+    (path, allowed)
+}
+
+fn write(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let content = required_text(args, "content")?
+    let count = string_size(content, "content")?
+    let (path, _) = destination(ctx, args, "write")?
+    let mode: Mode = match loose.string_at(args, "mode") ?? "overwrite" {
+        "append" => .Append
+        "overwrite" => .Overwrite
+        _ => fail tool_core.error("Invalid tool arguments: mode must be overwrite or append.")
+    }
+    let snap = tool_files.snapshot(ctx, path, 1024 * 1024)?
+    refuse_document(snap.path, "write")?
+    let bytes = for_write(content, std.mem.take(mut snap.bytes), snap.truncated, mode)
+    if mode is .Append && snap.exists {
+        tool_files.append(ctx, snap, bytes, "write")?
+    } else {
+        tool_files.publish(ctx, snap, bytes, "write")?
+    }
+    if mode is .Append { return .Text("Appended $count chars to $path") }
+    let verb = if snap.exists { "Updated" } else { "Created" }
+    .Text("$verb $path (${bytes.len()} bytes)")
+}
+
+priv fn check_size(path: str, size: u64) fails { tool_core.Error } {
+    if size > EDIT_LIMIT { fail tool_core.error("edit blocked: $path is $size bytes (max ${EDIT_LIMIT}).") }
+}
+
+fn edit(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let old = required_text(args, "oldString")?
+    let new = required_text(args, "newString")?
+    let all = flag_at(args, "replaceAll", false)
+    let _ = string_size(old, "oldString")?
+    let _ = string_size(new, "newString")?
+    let (path, allowed) = destination(ctx, args, "edit")?
+    if (try tool_files.info(ctx, allowed)) is .Ok(meta) { check_size(path, meta.len)? }
+    let snap = tool_files.snapshot(ctx, path, EDIT_LIMIT)?
+    refuse_document(snap.path, "edit")?
+    let .Some(bytes) = std.mem.take(mut snap.bytes) else {
+        fail tool_core.error("File '$path' does not exist. Use the write tool to create new files.")
+    }
+    check_size(path, snap.size)?
+    if snap.truncated { check_size(path, EDIT_LIMIT + 1)? }
+    let (result, n) = replacement(bytes, old, new, all)?
+    tool_files.publish(ctx, snap, result, "edit")?
+    let suffix = if n == 1 { "" } else { "s" }
+    .Text("Edited $path ($n replacement$suffix)")
+}

@@ -1,0 +1,158 @@
+/// Every repository here is a fresh one in a test folder. No test calls Git in Cowork's checkout.
+namespace agent_tools
+
+priv layer PermitTree: tool_core.Host {
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { false }
+    fn approve(a: tool_core.Approval) -> bool {
+        a.command == "git worktree add" && a.category == .Some("git") && a.detail is .Some(d) && d.contains("baseCommit") && d.contains("branchName")
+    }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("No questions") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+test "Git accepts trimmed refs and rejects option injection and control bytes" {
+    assert assert_safe_ref("  main ")? == "main"
+    for bad in ["--force", "-b", "--lock", "\t -B", "main\n--force", "ma\tin", "x\x7fy", "x\0y", "", "   "] {
+        assert (try assert_safe_ref(bad)).is_err()
+    }
+    assert slug("mixed  case  TEXT _ δ?", "x") == "mixed-case-text"
+    assert slug("---", "session") == "session"
+    assert slug(std.text.repeat("a", 1000), "ignored").len() == 64
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.Host } {
+            let cmd = git_command(["rev-parse", "--verify", "--end-of-options", "literal;name^{commit}"])?
+            assert cmd.file == installed_git()? && cmd.args.contains("literal;name^{commit}")
+            for flag in ["safe.bareRepository=explicit", "core.fsmonitor=false", "core.hooksPath=/dev/null", "protocol.allow=never"] { assert cmd.args.contains(flag) }
+        }
+    }
+    let env = git_env(.None, .None)?
+    assert env.get("GIT_TERMINAL_PROMPT") == .Some("0")
+    for key in ["SSH_AUTH_SOCK", "GIT_CONFIG_PARAMETERS", "GIT_ASKPASS", "GIT_SSH_COMMAND", "GIT_DIR", "OPENAI_API_KEY", "LD_PRELOAD"] {
+        assert env.get(key).is_none()
+    }
+}
+
+test "managed paths neither escape a root with .. nor use its sibling or a symlink" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-tree")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = config.canonicalize(tmp.path())
+        let root = config.join(dir, "managed")
+        std.sys.Fs.make_dir_all(root)?
+        require_managed(root, config.join(root, "good"))?
+        for bad in [root.clone(), dir.clone(), "${root}/../other", "${root}2/also-out", "${root}/../managed/y"] {
+            assert (try require_managed(root, bad)).is_err()
+        }
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink(dir, config.join(root, "escape"))?
+            assert (try require_managed(root, "${root}/escape/child")).is_err()
+        }
+    }
+}
+
+priv fn scratch_repo(root: str) -> tool_core.Context needs { GitHost } fails { std.sys.IoError, tool_core.Error } {
+    let cwd = config.join(root, "scratch example")
+    let home = config.join(root, "home")
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.make_dir_all(cwd)?
+    let ctx = tool_core.Context.local(cwd, home)
+    let g = Git.at(ctx, cwd, 3_000)?
+    let _ = g.run("init", ["init", "--quiet", "--template=", "--initial-branch=main"], [root.clone()], .None, .None)?
+    std.sys.write_text(config.join(cwd, "README.md"), "initial contents\n")?
+    std.sys.write_text(config.join(cwd, ".gitattributes"), "*.md filter=coworktest\n")?
+    let _ = g.run("add", ["add", "--", "README.md", ".gitattributes"], [root.clone()], .None, .None)?
+    let _ = g.run("commit", [
+        "-c", "user.name=Test", "-c", "user.email=unit@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "initial"
+    ], [root.clone()], .None, .None)?
+    let _ = g.run("tag", ["tag", "v1"], [root.clone()], .None, .None)?
+    ctx
+}
+
+priv fn require_live_backend() -> bool needs { sandbox.SandboxState, std.sys.Env } {
+    let missing = sandbox.SandboxState.backend() is .Missing { .. }
+    if missing && !(std.os.target() is .Windows) {
+        assert std.sys.Env.var("COWORK_TEST_NEEDS_SANDBOX").is_none()
+    }
+    !missing
+}
+
+test "real Git creates a private worktree at a verified tag with no local hooks or configured filters" {
+    provide { sandbox.SandboxSys, std.sys.Host, std.tasks.PoolTasks, PermitTree } {
+        provide { sandbox.KeptSandboxState(std.sys.Env.snapshot()) } {
+            if !require_live_backend() { return }
+            let tmp = std.r#test.TempDir.with_prefix("cowork-git")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = config.canonicalize(tmp.path())
+            let ctx = scratch_repo(dir)?
+            let service = WorktreeService {}
+            let g = Git.at(ctx, ctx.cwd, 30_000)?
+            let commit = g.probe("rev-parse", ["rev-parse", "HEAD"])?
+            let dot = config.join(ctx.cwd, ".git")
+
+            // If enabled, this filter would fail the checkout. No real commands run in hooks.
+            let _ = g.run("config", ["config", "filter.coworktest.smudge", "/usr/bin/false"], [dir.clone()], .None, .None)?
+            let _ = g.run("config", ["config", "filter.coworktest.required", "true"], [dir.clone()], .None, .None)?
+            let hooks = config.join(dot, "hooks")
+            std.sys.Fs.make_dir_all(hooks)?
+            for name in ["post-checkout", "reference-transaction"] {
+                let hook = config.join(hooks, name)
+                std.sys.write_text(hook, "#!/bin/sh\nexit 1\n")?
+                assert config.set_mode(hook, 0o700)
+            }
+            std.sys.write_text(config.join(ctx.cwd, "README.md"), "local edit\n")?
+            let opts = WorktreeOptions { base_ref: .Some(" v1 "), branch_name: .Some(" feature/a;literal "), title_hint: .Some("Ref test") }
+            let wt = service.create_worktree(ctx, opts)?
+            assert wt.repo_root == ctx.cwd && wt.base_ref == "v1" && wt.base_commit == commit
+            assert wt.path.starts_with("${worktrees_root(ctx)}/scratch-example-ref-test-") && wt.branch_name == "feature/a;literal"
+            assert std.sys.Fs.read_text(config.join(wt.path, "README.md"))? == "initial contents\n"
+            assert std.sys.Fs.read_text(config.join(ctx.cwd, "README.md"))? == "local edit\n"
+            let linked = Git.at(ctx, wt.path, 30_000)?
+            assert linked.probe("symbolic-ref", ["symbolic-ref", "--short", "HEAD"])? == wt.branch_name
+            assert linked.probe("rev-parse", ["rev-parse", "HEAD"])? == commit
+            let linked_ctx = tool_core.Context.local(wt.path, ctx.home)
+            linked_ctx.project = .Some(ctx.cwd.clone())
+            assert service.detect_repo_root(linked_ctx)? == wt.path
+            let locked = ctx.clone()
+            locked.targets = [config.join(ctx.cwd, "README.md")]
+            assert (try create_worktree(locked, WorktreeOptions {})).is_err()
+            locked.targets = []
+            locked.read_only = true
+            assert (try create_worktree(locked, WorktreeOptions {})).is_err()
+            assert (try create_worktree(ctx, opts)).is_err()
+            assert std.sys.Fs.lstat(worktrees_root(ctx))?.mode & 0o777 == 0o700
+            assert std.sys.Fs.list(worktrees_root(ctx))?.len() == 1
+        }
+    }
+}
+
+test "Git refusal and invalid refs never register a worktree or change the source repository" {
+    provide { sandbox.SandboxSys, std.sys.Host, std.tasks.PoolTasks, tool_core.NoHost } {
+        provide { sandbox.KeptSandboxState(std.sys.Env.snapshot()) } {
+            if !require_live_backend() { return }
+            let tmp = std.r#test.TempDir.with_prefix("cowork-refusal")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let ctx = scratch_repo(config.canonicalize(tmp.path()))?
+            let denied = try create_worktree(ctx, WorktreeOptions { branch_name: .Some("new") })
+            assert denied is .Err(tool_core.Error { message: "Worktree creation was declined." })
+            let g = Git.at(ctx, ctx.cwd, 30_000)?
+            for bad in ["no-such-ref", "--help", "HEAD^{tree}", "refs/heads/main:README.md"] {
+                assert (try create_worktree(ctx, WorktreeOptions { base_ref: .Some(bad.clone()) })).is_err()
+            }
+            for bad in ["bad..name", "with space", "ends.lock", "trailing/", "a~b", "a^b", "a:b", "-B", "a\rb"] {
+                assert (try g.branch(.Some(bad.clone()), "")).is_err()
+            }
+            assert g.probe("branch", ["branch", "--list"])?.trim() == "* main"
+            assert !std.sys.Fs.exists(worktrees_root(ctx))?
+            assert (try WorktreeService { timeout_ms: 0 }.detect_repo_root(ctx)).is_err()
+            let failed = try Git.at(ctx, ctx.cwd, 1)?.probe("rev-parse", ["rev-parse", "--show-toplevel"])
+            assert failed is .Err(tool_core.Error { message }) && message.contains("timed out")
+            let before = WorktreeService {}.repo(ctx)?
+            std.sys.Fs.rename(before.shared, config.join(ctx.cwd, ".git.old"))?
+            std.sys.Fs.make_dir_all(before.shared)?
+            assert (try before.check_paths()).is_err()
+        }
+    }
+}

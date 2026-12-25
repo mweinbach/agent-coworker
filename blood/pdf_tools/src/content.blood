@@ -1,0 +1,351 @@
+namespace pdf_tools
+
+fn Book.text_runs(mut d: Book, args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let i = d.page(args)?
+    let slot = d.pages[i]
+    let scene = d.scene(slot)?
+    let out = std.json.object()
+    let runs: Vec<std.json.Value> = []
+    for index in 0..std.num.min(scene.runs.len(), 2000) {
+        let r = scene.runs[index]
+        let obj = loose.object([
+            ("index", jn(index)), ("text", jt(r.text)), ("rect", r.rect.json()), ("font", jt(r.font)), ("size", real(r.size)),
+        ])
+        if !r.simple || r.form { obj = changed(obj, "blocked", jt("This run uses a form, spacing, or a custom font encoding.")) }
+        runs.push(move obj)
+    }
+    out.push("page", jn(i + 1))
+    out.push("runs", loose.list(runs))
+    if scene.runs.len() > 2000 { out.push("more", loose.flag(true)) }
+    out.finish()
+}
+
+struct Patch { start: u64, end: u64, code: str }
+
+fn Book.splice(mut d: Book, s: Scene, move edits: Vec<Patch>) fails { tool_core.Error } {
+    edits.sort_by { a, b => a.start.cmp(b.start) }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for edit in edits {
+        if edit.start < at || edit.start > edit.end || edit.end > s.data.len() { fail tool_core.error("Overlapping edits or nested PDF operators.") }
+        out.push_bytes(s.data[at..edit.start])
+        out.push_str(edit.code)
+        if out.len() > STREAM_LIMIT { fail tool_core.error(TOO_BIG) }
+        at = edit.end
+    }
+    out.push_bytes(s.data[at..s.data.len()])
+    if out.len() > STREAM_LIMIT { fail tool_core.error(TOO_BIG) }
+    d.set_contents(s.page, out.into_vec())
+}
+
+fn Run.edit(r: Run, text: str) -> Patch fails { tool_core.Error } {
+    if r.form || !r.simple { fail tool_core.error("The text is in a shared form or a font with a custom encoding and cannot safely be rewritten.") }
+    if text.contains("\n") || text.contains("\r") { fail tool_core.error("edit_text changes one run. Use add_text for lines.") }
+    Patch { start: r.start, end: r.end, code: "${win_text(text)?} Tj" }
+}
+
+fn Book.edit_text(mut d: Book, args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    if args_present(args, "font_file") || args_present(args, "font") { fail tool_core.error("Editing a run keeps its original font. To change fonts use a new text object.") }
+    let i = d.page(args)?
+    let page = d.pages[i]
+    let s = d.scene(page)?
+    let .Some(text) = loose.string_at(args, "text") else { fail tool_core.error("edit_text needs text.") }
+    if text.len() > 16000 { fail tool_core.error("edit_text accepts up to 4000 characters.") }
+    let .Some(index) = loose.count_at(args, "index") else {
+        let value = required(args, "match")?
+        let matches: Vec<u64> = [j for j in 0..s.runs.len() if s.runs[j].text == value]
+        if matches.is_empty() { fail tool_core.error("No run on this page has that exact text.") }
+        let occurrence = integer(args, "occurrence", if matches.len() == 1 { 1 } else { 0 })
+        if !flag(args, "all", false) {
+            if occurrence == 0 || occurrence > matches.len() { fail tool_core.error("Give occurrence (1-based) or all: true.") }
+            matches = [matches[occurrence - 1]]
+        }
+        if matches.len() * std.num.max(text.len(), 64) > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+        let edits: Vec<Patch> = []
+        for j in matches { edits.push(s.runs[j].edit(text)?) }
+        d.splice(s, move edits)?
+        return loose.object([("page", jn(i + 1)), ("indices", loose.list([jn(n) for n in matches])), ("edited", jn(matches.len()))])
+    }
+    if args_present(args, "match") || index >= s.runs.len() { fail tool_core.error("Give only index (0-based, from text_runs) or match.") }
+    d.splice(s, [s.runs[index].edit(text)?])?
+    loose.object([("page", jn(i + 1)), ("index", jn(index))])
+}
+
+fn Book.replace(mut d: Book, args: std.json.Value) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
+    let .Some(replacement) = loose.string_at(args, "with") else { fail tool_core.error("replace needs 'with'.") }
+    if replacement.len() > 16000 || replacement.contains("\n") { fail tool_core.error("Give one line of replacement text.") }
+    if !args_present(args, "ids") && !args_present(args, "query") && !args_present(args, "pattern") {
+        fail tool_core.error("replace needs match ids, query or pattern.")
+    }
+    let targets = d.targets(args)?
+    if targets.len() * replacement.len() > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+    let first: u64 = 0
+    let replaced: u64 = 0
+    let refused: Vec<std.json.Value> = []
+    let left: u64 = 0
+    while first < targets.len() {
+        tool_core.check_cancelled()?
+        let p = targets[first].page
+        let id = d.pages[p]
+        let scene = d.scene(id)?
+        let end = first
+        while end < targets.len() && targets[end].page == p { end += 1 }
+        let edits: Vec<Patch> = []
+        let index: u64 = 0
+        let old: Vec<str> = []
+        while first < end {
+            let h = targets[first]
+            while index < scene.runs.len() && scene.runs[index].hi <= h.lo { index += 1 }
+            if index == scene.runs.len() || h.lo < scene.runs[index].lo || h.hi > scene.runs[index].hi
+                || !scene.runs[index].simple || scene.runs[index].form {
+                refused.push(loose.object([
+                    ("id", jt(h.id(d.revision))), ("page", jn(p + 1)), ("kind", jt("text")),
+                    ("reason", jt("The match crosses runs, a form or a custom encoding.")),
+                ]))
+                first += 1
+                continue
+            }
+            let r = scene.runs[index]
+            let b = std.bytes.Bytes.new()
+            let at = r.lo
+            while first < end && targets[first].lo < r.hi && targets[first].hi <= r.hi {
+                let hit = targets[first]
+                if hit.lo < at { fail tool_core.error("Overlapping text matches.") }
+                old.push(scene.text[hit.lo..hit.hi].clone())
+                b.push_str(scene.text[at..hit.lo])
+                b.push_str(replacement)
+                at = hit.hi
+                replaced += 1
+                first += 1
+            }
+            b.push_str(scene.text[at..r.hi])
+            let text = b.to_str() catch { _ => fail tool_core.error("Invalid replacement.") }
+            edits.push(r.edit(text)?)
+        }
+        if !edits.is_empty() {
+            d.splice(scene, move edits)?
+            let after = d.page_text(id)?
+            let probes: u64 = 0
+            for term in old {
+                probes += after.len()
+                if probes > 67108864 { fail tool_core.error(TOO_BIG) }
+                if after.contains(term) { left += 1 }
+            }
+        }
+    }
+    if args_present(args, "query") || args_present(args, "pattern") {
+        let again = changed(args, "detail", jt("count"))
+        left = integer(d.find(again)?, "count", 0)
+    } else { left += refused.len() }
+    loose.object([("replaced", jn(replaced)), ("refused", loose.list(refused)), ("left", jn(left))])
+}
+
+fn Book.images(mut d: Book, op: str, v: std.json.Value, files: Inputs) -> std.json.Value fails { tool_core.Error } {
+    let p = d.page(v)?
+    let page = d.pages[p]
+    let scene = d.scene(page)?
+    let g = scene.geometry
+    if op == "images" {
+        let images: Vec<std.json.Value> = []
+        for i in 0..std.num.min(scene.images.len(), 500) {
+            let x = scene.images[i]
+            let record = loose.object([("index", jn(i)), ("rect", x.rect.json()), ("bounds", box_at(0.0, 0.0, g.w, g.h).json())])
+            if x.form { record = changed(record, "fixed", jt("The image is in a shared form.")) }
+            images.push(move record)
+        }
+        return loose.object([("page", jn(p + 1)), ("images", loose.list(images))])
+    }
+    if op == "add_image" {
+        let (item, w, h) = d.new_image(files.read(required(v, "path")?)?)?
+        let scale = std.f64.min(1.0, std.f64.min(g.w / (w * 2.0), g.h / (h * 2.0)))
+        let r = placement(v, g, w * scale, h * scale)?
+        d.show_image(page, item, r, flag(v, "under", false))?
+        return loose.object([("page", jn(p + 1)), ("rect", r.json())])
+    }
+    let i = integer(v, "index", std.u64.MAX)
+    if i >= scene.images.len() { fail tool_core.error("Give an image index from images, starting at 0.") }
+    let image = scene.images[i]
+    if image.form || scene.uncertain { fail tool_core.error("This image is in a form or a complex graphics state.") }
+    let code = ""
+    if op == "move_image" {
+        let b = rectangle(v, "rect")?
+        let want = Matrix { a: b.w(), d: -b.h(), e: b.x0, f: b.y1 }
+        let .Some(inv) = image.matrix.transform().inverse() else { fail tool_core.error("The image has no on-page size.") }
+        let back = Matrix { a: inv.sx, b: inv.ky, c: inv.kx, d: inv.sy, e: inv.tx, f: inv.ty }
+        code = "q ${want.then(back)?.code()}/${image.name} Do Q"
+    } else if op == "replace_image" {
+        let (id, _, _) = d.new_image(files.read(required(v, "path")?)?)?
+        let name = d.resource(page, "XObject", id)?
+        code = "/$name Do"
+    }
+    d.splice(scene, [Patch { start: image.start, end: image.end, code }])?
+    loose.object([("page", jn(p + 1)), ("index", jn(i))])
+}
+
+fn placement(v: std.json.Value, g: Geometry, width: f64, height: f64) -> Box fails { tool_core.Error } {
+    if args_present(v, "rect") { return rectangle(v, "rect")? }
+    if args_present(v, "at") {
+        let point = numbers(v, "at", 2)?
+        return box_at(point[0], point[1], width, height)
+    }
+    let (x, y) = anchor(g, "", 0.0, option(v, "position", "center"))
+    let pos = string(v, "position")
+    let left = if pos.contains("left") { x } else if pos.contains("right") { x - width } else { (g.w - width) / 2.0 }
+    let top = if pos.starts_with("top") { y } else if pos.starts_with("bottom") { y - height } else { (g.h - height) / 2.0 }
+    box_at(left, top, width, height)
+}
+
+fn Book.stamp(mut d: Book, a: std.json.Value, op: str) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
+    let text = required(a, "text")?
+    if text.len() > 20480 { fail tool_core.error("Give at most 20000 bytes of text.") }
+    if args_present(a, "font_file") { fail tool_core.error("Use a built-in PDF face. A custom font file cannot be embedded by this editor.") }
+    let stamp = op == "stamp"
+    let pages: Vec<u64> = if stamp { d.selection(a, "pages", true)? } else { [d.page(a)?] }
+    let size = std.f64.clamp(scalar(a, "font_size", if stamp { 32.0 } else { 12.0 }), 4.0, 400.0)
+    let ink = color(a, "color", drawing.BLACK)?
+    let spacing = scalar(a, "letter_spacing", 0.0)
+    let angle = scalar(a, "rotate", 0.0)
+    let turn = drawing.Transform.rotate(angle)
+    let rotation = Matrix { a: turn.sx, b: turn.ky, c: turn.kx, d: turn.sy }
+    let alpha = std.f64.clamp(scalar(a, "opacity", 1.0), 0.0, 1.0)
+    let r = box_at(0.0, 0.0, 1.0, 1.0)
+    let lines = text.split("\n")
+    if pages.len() * (text.len() + lines.len() * 100) > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+    for i in pages {
+        tool_core.check_cancelled()?
+        let page = d.pages[i]
+        let g = d.geometry(page)?
+        let h = size * 1.2 * lines.len().to_f64()
+        let w = std.f64.min(g.w, std.f64.max(1.0, size * text.char_count().to_f64() * 0.55))
+        r = placement(a, g, w, h)?
+        if r.h() + 1.0 < size { fail tool_core.error("Text is taller than this rectangle.") }
+        let font = d.standard_font(page)?
+        let code = "q\n${pdf_color(ink)} rg\n"
+        if alpha < 1.0 {
+            let gs = d.link()
+            d.put_num(gs, "ca", alpha)
+            let k = d.resource(page, "ExtGState", gs)?
+            code.push("/$k gs\n")
+        }
+        let line = r.y0
+        for raw in lines {
+            let visible = win_text(raw)?
+            let width = (size * 0.54 + spacing) * raw.char_count().to_f64()
+            let x = match string(a, "align") { "right" => r.x1 - width, "center" => (r.x0 + r.x1 - width) / 2.0, _ => r.x0 }
+            let m = rotation.then(Matrix { d: -1.0, e: x, f: line + size * 0.8 })?.then(g.pdf)?
+            code.push("q\n${m.code()}BT /$font ${decimal(size)} Tf ${decimal(spacing)} Tc ")
+            if flag(a, "invisible", false) { code.push("3 Tr ") }
+            code.push("$visible Tj ET Q\n")
+            line += size * 1.2
+        }
+        code.push("Q\n")
+        d.overlay(page, code, flag(a, "under", false))?
+    }
+    if stamp { loose.object([("stamped", jn(pages.len()))]) }
+    else { loose.object([("page", jn(pages[0]+1)), ("rect", r.json())]) }
+}
+
+fn point_data(v: std.json.Value) -> (f64, f64) fails { tool_core.Error } {
+    let .Some(a) = v.at_view(0) else { fail tool_core.error("Expected point [x, y].") }
+    let .Some(b) = v.at_view(1) else { fail tool_core.error("Expected point [x, y].") }
+    let (x, y) = (a.as_f64() ?? 1e20, b.as_f64() ?? 1e20)
+    if std.f64.abs(x) > 100000.0 || std.f64.abs(y) > 100000.0 || !drawing.is_finite(x + y) { fail tool_core.error("Invalid PDF point.") }
+    (x, y)
+}
+
+fn shape_code(v: std.json.Value, g: Geometry) -> str fails { tool_core.Error } {
+    let op = required(v, "kind")?
+    let fill = color(v, "fill", drawing.BLACK)?
+    let pen = color(v, "stroke", drawing.BLACK)?
+    let filled = args_present(v, "fill")
+    let edged = args_present(v, "stroke") || !filled
+    let thick = decimal(std.f64.clamp(scalar(v, "width", 1.0), 0.1, 1000.0))
+    let code = "q ${g.pdf.code()}${pdf_color(fill)} rg ${pdf_color(pen)} RG $thick w\n"
+    if args_present(v, "clip_rect") {
+        let clip = rectangle(v, "clip_rect")?
+        code.push("${decimal(clip.x0)} ${decimal(clip.y0)} ${decimal(clip.w())} ${decimal(clip.h())} re W n\n")
+    }
+    match op {
+        "line" => {
+            let a = numbers(v, "from", 2)?
+            let b = numbers(v, "to", 2)?
+            code.push("${decimal(a[0])} ${decimal(a[1])} m ${decimal(b[0])} ${decimal(b[1])} l\n")
+        },
+        "rect" | "rectangle" | "ellipse" | "circle" => {
+            let r = rectangle(v, "rect")?
+            let (x, y, w, h) = (r.x0, r.y0, r.w(), r.h())
+            if op == "rect" || op == "rectangle" {
+                code.push("${decimal(x)} ${decimal(y)} ${decimal(w)} ${decimal(h)} re\n")
+            } else {
+                let (cx, cy) = (x + 0.5 * w, y + 0.5 * h)
+                for i in 0..48 {
+                    let angle = i.to_f64() * 0.1308996939
+                    let (px, py) = (cx + 0.5 * w * std.f64.cos(angle), cy + 0.5 * h * std.f64.sin(angle))
+                    code.push("${decimal(px)} ${decimal(py)} ")
+                    code.push(if i == 0 { "m " } else { "l " })
+                }
+                code.push("h\n")
+            }
+        },
+        "polygon" | "polyline" => {
+            let points = require_list(v, "points", 4096)?
+            if points.len() < 2 { fail tool_core.error("Draw a path with two or more points.") }
+            let first = true
+            for pair in points {
+                let (x, y) = point_data(pair)?
+                code.push("${decimal(x)} ${decimal(y)} ")
+                code.push(if first { "m " } else { "l " })
+                first = false
+            }
+            if op == "polygon" { code.push("h\n") }
+        },
+        "path" => {
+            let parts = required(v, "path")?.replace(",", " ").split(" ")
+            if parts.len() > 8192 { fail tool_core.error(TOO_BIG) }
+            let pos: u64 = 0
+            while pos < parts.len() {
+                let cmd = std.text.lower(parts[pos])
+                pos += 1
+                if cmd.is_empty() { continue }
+                let n: u64 = match cmd { "m" | "l" => 2, "c" => 6, "z" => 0, _ => fail tool_core.error("A path uses M, L, C or Z.") }
+                if pos + n > parts.len() { fail tool_core.error("Incomplete path segment.") }
+                for i in pos..pos + n {
+                    let x = std.num.parse_f64(parts[i]) ?? 1e20
+                    if !drawing.is_finite(x) || std.f64.abs(x) > 1e6 { fail tool_core.error("Invalid path operand.") }
+                    code.push("${decimal(x)} ")
+                }
+                pos += n
+                code.push(if cmd == "z" { "h " } else { "$cmd " })
+            }
+        },
+        _ => fail tool_core.error("Unknown drawing kind '$op'."),
+    }
+    code.push(if filled && edged { " B Q\n" } else if filled { " f Q\n" } else { " S Q\n" })
+    code
+}
+
+fn Book.draw(mut d: Book, a: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let i = d.page(a)?
+    let page = d.pages[i]
+    let g = d.geometry(page)?
+    let one: Vec<std.json.Value> = if args_present(a, "shapes") { require_list(a, "shapes", 200)? } else { [a.clone()] }
+    let code = ""
+    for shape in one {
+        code.push(shape_code(shape, g)?)
+        if code.len() > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+    }
+    d.overlay(page, code, flag(a, "under", false))?
+    loose.object([("page", jn(i + 1)), ("drawn", jn(one.len()))])
+}
+
+fn Book.content(mut d: Book, op: str, args: std.json.Value, files: Inputs) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
+    match op {
+        "text_runs" => d.text_runs(args)?,
+        "edit_text" => d.edit_text(args)?,
+        "replace" => d.replace(args)?,
+        "images" | "move_image" | "delete_image" | "replace_image" | "add_image" => d.images(op, args, files)?,
+        "stamp" | "add_text" => d.stamp(args, op)?,
+        "draw" => d.draw(args)?,
+        _ => fail tool_core.error("Unknown pdf_content operation '$op'."),
+    }
+}

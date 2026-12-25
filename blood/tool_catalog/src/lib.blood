@@ -1,0 +1,134 @@
+/// The catalog for a turn, its instructions, and what settings shows for that turn.
+///
+/// Different from Rust on purpose:
+/// - A single [[inference.ToolPlan]] determines the instructions, definitions and helpers. Its choice
+///   also tells the app where code runs and how the model can find tools. Nothing has to guess from flags.
+/// - Permissions and the agent's allowlist apply before tools go into the catalog, so no helper, including
+///   one running in a program, knows about any tool outside it. The reserved names can't be used for MCP.
+/// - All the tools of an MCP server have their own definitions. The only wrappers are Cowork's, when needed.
+/// - The three tools for durable Tasks are retired. The subagent and workflow tools are independent of them.
+namespace tool_catalog
+
+/// What the harness can do for this session. A child can be confined to part of a project.
+@derive(Copy)
+pub struct Features {
+    pub threads: bool = false,
+    pub agents: bool = false,
+    pub mcp: bool = false,
+    pub can_run_code: bool = true,
+    pub can_wait: bool = true,
+}
+
+/// Names of Cowork's helpers and the old wrappers that can never take their place.
+pub fn reserved(name: str) -> bool {
+    let key = std.text.ascii_lower_str(name)
+    config_core.one_of(key, ["codemode", "codemodewait", "toolsearch", "toolcall", "mcpcall"])
+}
+
+priv fn thread_writes(name: str) -> bool {
+    config_core.one_of(name, ["create_thread", "fork_thread", "send_message_to_thread", "set_thread_title", "set_thread_archived", "set_thread_pinned"])
+}
+
+priv fn starts_turn(name: str) -> bool { config_core.one_of(name, ["create_thread", "fork_thread", "send_message_to_thread"]) }
+
+priv fn subagent(name: str) -> bool {
+    config_core.one_of(name, ["spawnAgent", "sendAgentInput", "waitForAgent", "inspectAgent", "listAgents", "resumeAgent", "closeAgent"])
+}
+
+/// Uses only the two sections that decide on local search. Their names come from Cowork.
+priv fn has_search(engine: protocol.ProviderId, options: std.json.Value) -> bool {
+    let known: Map<str, std.json.Value> = Map.new()
+    for k in ["google", "codex-cli"] { if options.get_view(k) is .Some(v) { known.insert(k.clone(), v.to_owned()) } }
+    match engine {
+        .Google => !config_core.google_native_web_search(known)
+        .CodexCli => (config_core.codex_web_search_backend(known) ?? .Native) != .Native
+        _ => true
+    }
+}
+
+priv fn allowed_in_turn(ctx: tool_core.Context, have: Features, provider: protocol.ProviderId, name: str) -> bool {
+    if ctx.allowed_tools is .Some(only) && !only.contains(name) { return false }
+    let scoped = !ctx.targets.is_empty()
+    let can_write = !ctx.read_only && !(ctx.policy is .ReadOnly { .. } | .NoProjectWrite { .. })
+    if subagent(name) { return ctx.is_root && !scoped && have.agents }
+    if name == "threadManagement" || thread_writes(name) || config_core.one_of(name, ["list_projects", "list_threads", "read_thread"]) {
+        if !ctx.is_root || scoped || !have.threads { return false }
+        if starts_turn(name) && !ctx.policy.allows_network() { return false }
+        return can_write || !thread_writes(name)
+    }
+    match name {
+        "bash" => !scoped
+        "edit" | "write" => !ctx.read_only
+        "webSearch" => has_search(provider, ctx.provider_options)
+        "AskUserQuestion" => ctx.is_root && ctx.can_ask
+        "memory" => !scoped && ctx.enable_memory && !ctx.advanced_memory
+        "manageMemory" => !scoped && ctx.enable_memory && ctx.advanced_memory && !ctx.read_only
+        "recallMemory" | "readPastConversation" => !scoped && ctx.enable_memory && ctx.advanced_memory
+        "workflow" => !scoped && have.agents && ctx.is_root && ctx.workflows_enabled
+        _ => true
+    }
+}
+
+/// Built-in tools with no side effects. Read hints on an MCP tool belong to that server. Everything else defaults to one at a time.
+pub fn reads_only(name: str) -> bool {
+    config_core.one_of(name, [
+        "read", "glob", "grep", "webFetch", "webSearch", "skill", "toolSearch", "inspectAgent", "listAgents",
+        "list_projects", "list_threads", "read_thread", "readPastConversation", "recallMemory", "pdf_render", "pdf_text",
+        "doc_read", "doc_render", "sheet_macros", "sheet_read", "sheet_render", "slides_read", "slides_render",
+    ])
+}
+
+/// The definitions of the built-in tools and of the servers the user enabled. Servers have already passed
+/// their profile and their own checks in `mcp_tools`.
+pub struct Catalog {
+    pub have: Features,
+    priv tools: Vec<inference.ToolDefinition>,
+    priv names: std.BTreeMap<str, u64>,
+    priv servers: std.BTreeMap<str, bool>,
+    pub errors: Vec<code_mode.ServerError>,
+}
+
+pub fn Catalog.of(
+    ctx: tool_core.Context, have: Features, provider: protocol.ProviderId, own: [inference.ToolDefinition],
+    loaded: [inference.ToolDefinition], errors: [code_mode.ServerError],
+) -> Catalog fails { tool_core.Error } {
+    let c = Catalog { have, tools: [], names: std.BTreeMap.new(), servers: std.BTreeMap.new(), errors: [] }
+    // An MCP client doesn't get to register a tool with a built-in name, even a filtered-out one.
+    let builtins = std.BTreeMap.new<str, bool>()
+    for t in own {
+        if reserved(t.name) { continue }
+        if builtins.contains(t.name) { fail tool_core.error("More than one built-in tool named '${t.name}'.") }
+        builtins.insert(t.name.clone(), true)
+        if allowed_in_turn(ctx, have, provider, t.name) { c.add(t)? }
+    }
+    if have.mcp {
+        if ctx.allowed_mcp_servers is .Some(names) && names.is_empty() { return c }
+        for t in loaded {
+            if reserved(t.name) || builtins.contains(t.name) { fail tool_core.error("MCP name '${t.name}' belongs to Cowork.") }
+            if ctx.allowed_mcp_servers is .Some(allowed) {
+                let .Some((server, _)) = inference.mcp_parts(t.name) else { continue }
+                if !allowed.any({ name => mcp_core.slug(name) == server }) { continue }
+            }
+            c.add(t)?
+            c.servers.insert(t.name.clone(), true)
+        }
+        c.errors = [e.clone() for e in errors]
+    }
+    c
+}
+
+priv fn Catalog.add(mut c: Catalog, t: inference.ToolDefinition) fails { tool_core.Error } {
+    if t.name.trim() == "" || c.names.contains(t.name) { fail tool_core.error("Empty or duplicate tool name '${t.name}'.") }
+    tool_core.check_shape(t.parameters)?
+    c.names.insert(t.name.clone(), c.tools.len())
+    c.tools.push(t.clone())
+}
+
+pub fn Catalog.find(c: Catalog, name: str) -> Option<view inference.ToolDefinition> {
+    let .Some(i) = c.names.get_cloned(name) else { return .None }
+    c.tools.get_view(i)
+}
+
+pub fn Catalog.is_mcp(c: Catalog, name: str) -> bool { c.servers.contains(name) }
+
+pub fn Catalog.all(c: Catalog) -> [inference.ToolDefinition] { c.tools }

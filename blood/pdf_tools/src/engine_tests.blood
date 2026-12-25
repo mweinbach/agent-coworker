@@ -1,0 +1,468 @@
+namespace pdf_tools
+
+test "object strings keep Unicode, a damaged header fails, the model sees ten tools" {
+    assert pdf_text_string(pdf_string("Letters: α 😀")) == "Letters: α 😀"
+    assert decimal(-42.135) == "-42.135"
+    assert (try open_pdf("not PDF")).is_err()
+    assert definitions().len() == 10
+}
+
+fn sample_pdf(text: str) -> Vec<u8> fails { tool_core.Error } {
+    let d = Book {}
+    let root = d.link()
+    d.root = root
+    let tree = d.link()
+    let p = d.link()
+    let f = d.link()
+    d.pages.push(p)
+    d.put_name(root, "Type", "Catalog")
+    d.set(root, "Pages", tree)
+    d.put_name(tree, "Type", "Pages")
+    d.put_int(tree, "Count", 1)
+    d.put_list(tree, "Kids", [p])
+    d.put_name(p, "Type", "Page")
+    d.set(p, "Parent", tree)
+    d.put_numbers(p, "MediaBox", [0.0, 0.0, 200.0, 100.0])
+    let res = d.dict()
+    let fonts = d.dict()
+    d.set(fonts, "F1", f)
+    d.set(res, "Font", fonts)
+    d.set(p, "Resources", res)
+    d.put_name(f, "Type", "Font")
+    d.put_name(f, "Subtype", "Type1")
+    d.put_name(f, "BaseFont", "Helvetica")
+    d.set_contents(p, std.bytes.of_str("BT /F1 12 Tf 10 50 Td ($text) Tj ET\n"))
+    d.write()?
+}
+
+test "round trip catalog, page and raw stream" {
+    let bytes = sample_pdf("Hello Darkline MCP")?
+    let d = open_pdf(bytes)?
+    assert d.pages.len() == 1
+    assert d.tag(d.root, "Type") == "Catalog"
+    assert d.tag(d.pages[0], "Type") == "Page"
+    assert d.items(d.pages[0], "MediaBox").len() == 4
+    let data = d.contents(d.pages[0])?
+    assert std.text.from_utf8_slice(data)?.contains("Hello Darkline MCP")
+    let reopened = open_pdf(d.write()?)?
+    assert reopened.pages.len() == 1
+}
+
+test "Reader page order, open ranges, duplicates and bad bounds" {
+    assert selected("last - 3,1,3", 5)? == [4, 3, 2, 0]
+    assert selected("-2,4-", 5)? == [0, 1, 3, 4]
+    assert (try selected("0", 2)).is_err()
+    assert (try selected("1-999999999999999999999999", 1)).is_err()
+    let d = open_pdf(sample_pdf("abc")?)?
+    let g = d.geometry(d.pages[0])?
+    assert g.w == 200.0 && g.h == 100.0
+    assert g.top.xy(10.0, 50.0) == (10.0, 50.0)
+}
+
+test "literal, hex and ToUnicode ranges are bounded" {
+    let data: [u8] = b"(x(\\)\\123\\n)) <F> "
+    let at: u64 = 0
+    let op = read_arg(data, mut at)?
+    assert op.kind == .Bytes
+    let font = Typeface {}
+    font.read_map(b"1 beginbfrange\n<0010><0013><0041>\nendbfrange")?
+    let b = std.bytes.Bytes.new()
+    let advance = 0.0
+    let budget: u64 = 5
+    font.letters([0,16,0,17,0,18,0,19], mut b, mut advance, mut budget)?
+    assert b.to_str()? == "ABCD"
+    assert tool_core.required(loose.object([("file", jt("a"))]), "file")? == "a"
+    assert real(12.34).as_f64() == .Some(12.34)
+}
+
+test "the same positioned text drives file read and the model tools" {
+    provide { tool_core.NoHost } {
+        let bytes = sample_pdf("Hello Darkline MCP")?
+        let d = open_pdf(bytes)?
+        let p = d.pages[0]
+        let scene = d.scene(p)?
+        assert scene.text == "Hello Darkline MCP"
+        assert scene.runs.len() == 1
+        assert scene.runs[0].rect.x0 == 10.0
+        assert scene.runs[0].rect.y0 < 50.0
+        assert text_from_bytes(bytes)? == "--- Page 1 of 1 ---\nHello Darkline MCP\n"
+    }
+}
+
+test "rendering a page gives actual glyphs, PNG media and fallback text" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Picture")?)?
+        let s = d.scene(d.pages[0])?
+        let pixels = d.page_picture(s, 72.0, false)?
+        assert pixels.width == 200 && pixels.height == 100
+        assert pixels.rgba.any { x => x < 128 }
+        let args = loose.object([("page", jn(1)), ("dpi", jn(72))])
+        let rendered = d.render("report.pdf", args, true)?
+        assert rendered.parts().len() == 3
+        assert rendered.parts()[2] is .Media { .. }
+        let .Text(notice) = d.render("a.pdf", args, false)? else { assert false; return }
+        assert notice.contains("200x100")
+    }
+}
+
+test "OCR has real local pixels to read and never says guesses are native text" {
+    provide { tool_core.NoHost, LocalOcr } {
+        let d = open_pdf(sample_pdf("ABCD 123")?)?
+        let p = d.scene(d.pages[0])?
+        let words = d.ocr_page(p, ["en"])?
+        assert !words.is_empty() && words[0].text == "ABCD"
+        let answer = d.extract("report.pdf", loose.object([("ocr", jt("never"))]))?
+        assert integer(answer, "page_count", 0) == 1
+        let page = many(answer, "pages")[0]
+        assert !flag(page, "ocr", true)
+        assert string(page, "text") == "ABCD 123"
+    }
+}
+
+test "find returns positions, context, counts and revision bound targets" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Hello Darkline MCP")?)?
+        let answer = d.find(loose.object([("query", jt("darkline")), ("detail", jt("text"))]))?
+        assert integer(answer, "count", 0) == 1
+        let m = many(answer, "matches")[0]
+        assert string(m, "text") == "Darkline"
+        assert string(m, "before") == "Hello "
+        let ids = loose.object([("ids", loose.list([field(m, "id")]))])
+        let target = d.targets(ids)?
+        assert target.len() == 1 && target[0].lo == 6
+        let d2 = open_pdf(sample_pdf("Hello wrong page")?)?
+        assert (try d2.targets(ids)).is_err()
+        assert integer(d.find(loose.object([("query", jt("H.llo")), ("regex", loose.flag(true))]))?, "count", 0) == 1
+        assert check_candidate("4012 8888 8888 1881", "card")
+        assert !check_candidate("4012 8888 8888 1882", "card")
+    }
+}
+
+fn example_args(value: str) -> std.json.Value { std.json.Value.parse(value) ?? .Null }
+
+test "Reader pages survive repeated editing, crop and a second file" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("first")?)?
+        let empty = Inputs {}
+        let _ = d.page_ops("duplicate", example_args(r#"{"pages":"1"}"#), empty)?
+        let _ = d.page_ops("rotate", example_args(r#"{"pages":"1","degrees":90}"#), empty)?
+        let _ = d.page_ops("crop", example_args(r#"{"pages":"2","margins":[5,15,25,35]}"#), empty)?
+        assert d.geometry(d.pages[0])?.h == 200.0
+        assert d.geometry(d.pages[1])?.h == 70.0
+        let _ = d.page_ops("uncrop", example_args(r#"{"pages":"2"}"#), empty)?
+        let _ = d.page_ops("resize", example_args(r#"{"pages":"2","size":"letter"}"#), empty)?
+        let _ = d.page_ops("insert_blank", example_args(r#"{"before":2,"size":"a4"}"#), empty)?
+        let _ = d.page_ops("number", example_args(r#"{"pages":"2","format":"number {n}"}"#), empty)?
+        let _ = d.page_ops("transition", example_args(r#"{"pages":"last","seconds":3,"style":"wipe"}"#), empty)?
+        let _ = d.page_ops("delete", example_args(r#"{"pages":"1"}"#), empty)?
+        let _ = d.page_ops("move", example_args(r#"{"pages":"1"}"#), empty)?
+        let imported = Inputs {}
+        imported.files.insert("another.pdf", sample_pdf("imported")?)
+        let _ = d.page_ops("insert_file", example_args(r#"{"path":"another.pdf","before":2}"#), imported)?
+        let opened = open_pdf(d.write()?)?
+        assert opened.pages.len() == 3
+        assert opened.geometry(opened.pages[0])?.w == 612.0
+        assert opened.at(opened.pages[0], "Dur", 0.0) == 3.0
+        assert opened.page_text(opened.pages[1])? == "imported"
+        assert opened.page_text(opened.pages[2])? == "number 1"
+        assert (try opened.page_ops("delete", example_args(r#"{"pages":"all"}"#), empty)).is_err()
+    }
+}
+
+test "content offsets change only the selected show operator and bitmap" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Hello searchable content")?)?
+        let i = Inputs {}
+        let runs = d.content("text_runs", example_args(r#"{"page":1}"#), i)?
+        assert string(many(runs, "runs")[0], "text") == "Hello searchable content"
+        let before = d.find(example_args(r#"{"query":"searchable"}"#))?
+        let matched = many(before, "matches")[0]
+        let edit = loose.object([("ids", loose.list([field(matched, "id")])), ("with", jt("edited"))])
+        assert integer(d.content("replace", edit, i)?, "replaced", 0) == 1
+        assert d.page_text(d.pages[0])? == "Hello edited content"
+        let _ = d.content("edit_text", example_args(r#"{"page":1,"index":0,"text":"New text"}"#), i)?
+        let _ = d.content("add_text", example_args(r#"{"page":1,"at":[20,5],"text":"Second","font_size":8}"#), i)?
+        let _ = d.content("stamp", example_args(r#"{"text":"Stamp","position":"bottom","under":true}"#), i)?
+        let _ = d.content("draw", example_args(r##"{"page":1,"kind":"rect","rect":[1,2,3,4],"fill":"#ff0000"}"##), i)?
+        let pic = drawing.Picture { width: 2, height: 1, rgba: [1,2,3,255,4,5,6,128] }
+        i.files.insert("logo.png", png(pic)?)
+        let _ = d.content("add_image", example_args(r#"{"page":1,"rect":[4,3,24,13],"path":"logo.png"}"#), i)?
+        let current = open_pdf(d.write()?)?
+        let s = current.scene(current.pages[0])?
+        assert s.text.contains("New text") && s.text.contains("Second") && s.text.contains("Stamp")
+        assert s.images.len() == 1
+        assert current.picture(s.images[0].slot)? == pic
+        let _ = current.content("move_image", example_args(r#"{"page":1,"index":0,"rect":[30,55,70,75]}"#), i)?
+        let _ = current.content("replace_image", example_args(r#"{"page":1,"index":0,"path":"logo.png"}"#), i)?
+        let images = current.content("images", example_args(r#"{"page":1}"#), i)?
+        assert many(many(images, "images")[0], "rect")[0].as_f64() == .Some(30.0)
+        let _ = current.content("delete_image", example_args(r#"{"page":1,"index":0}"#), i)?
+        assert current.scene(current.pages[0])?.images.is_empty()
+    }
+}
+
+test "redact writes a new revision, verifies after decoding and refuses hidden remnants" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Private 4589")?)?
+        let a = example_args(r#"{"query":"Private"}"#)
+        let view = d.redact("preview", a)?
+        assert integer(view, "matches", 0) == 1
+        assert d.page_text(d.pages[0])? == "Private 4589"
+        let out = d.redact("apply", a)?
+        assert integer(out, "left", 999) == 0
+        let bytes = d.write()?
+        assert !std.text.from_utf8_lossy(bytes).contains("Private")
+        let proof = open_pdf(bytes)?
+        assert proof.page_text(proof.pages[0])?.is_empty()
+        assert (try check_redacted(sample_pdf("Private 4589")?, ["Private 4589"], Areas {}, a)).is_err()
+        assert (try proof.redact("apply", a)).is_err()
+        let d2 = open_pdf(sample_pdf("Private 4589")?)?
+        let hidden = changed(a, "keep_hidden", loose.flag(true))
+        assert (try d2.redact("apply", hidden)).is_err()
+    }
+}
+
+test "saved annotation references, highlights, links, move, restyle and autograph" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Match this")?)?
+        let add = example_args(r#"{"marks":[{"page":1,"kind":"note","at":[30,30],"text":"Agent comment"}]}"#)
+        let result = d.annotations("add", add)?
+        let id = string(many(result, "added")[0], "id")
+        assert !id.ends_with("new")
+        let report = open_pdf(d.write()?)?
+        let listed = report.annotations("list", .Null)?
+        assert string(many(listed, "annotations")[0], "text") == "Agent comment"
+        let edit = loose.object([("id", jt(id)), ("text", jt("Replied")), ("by", loose.list([jn(8),jn(5)]))])
+        let _ = report.annotations("move", edit)?
+        let _ = report.annotations("restyle", edit)?
+        let _ = report.annotations("highlight", example_args(r#"{"query":"match"}"#))?
+        let link = report.annotations("add_link", example_args(r#"{"page":1,"rect":[40,50,65,68],"uri":"https://example.org"}"#))?
+        assert many(report.annotations("list_links", .Null)?, "links").len() == 1
+        let _ = report.annotations("edit_link", changed(link, "uri", jt("https://example.com")) )?
+        let _ = report.annotations("delete_link", link)?
+        let _ = report.annotations("delete", edit)?
+        let _ = report.annotations("sign", example_args(r#"{"page":1,"rect":[30,55,100,83],"signature":{"typed":"Alice"}}"#))?
+        let back = open_pdf(report.write()?)?
+        assert many(back.annotations("list", .Null)?, "annotations").len() == 2
+        let scene = back.scene(back.pages[0])?
+        let _ = back.page_picture(scene, 72.0, true)?
+    }
+}
+
+test "fill updates form values, tab order, script bodies, appearances and the reopened page" {
+    let d = open_pdf(sample_pdf("Form")?)?
+    let args = example_args(r#"{"field":{"name":"note","kind":"text","page":1,"rect":[10,10,95,35],"label":"First"}}"#)
+    let files = Inputs {}
+    let _ = d.forms("add", args, files)?
+    let _ = d.forms("edit", example_args(r#"{"name":"note","rename":"account"}"#), files)?
+    let _ = d.forms("add_widget", example_args(r#"{"name":"account","page":1,"rect":[100,10,185,35]}"#), files)?
+    let _ = d.forms("add", example_args(r#"{"field":{"name":"paid","page":1,"kind":"checkbox","rect":[100,55,125,80]}}"#), files)?
+    let _ = d.forms("tab_order", example_args(r#"{"order":"column"}"#), files)?
+    let _ = d.forms("set_script", example_args(r#"{"name":"account","event":"validate","code":"event.rc = false"}"#), files)?
+    let _ = d.forms("set_calculation_order", example_args(r#"{"fields":["account"]}"#), files)?
+    let values = example_args(r#"{"values":{"account":"Success","paid":true}}"#)
+    assert (try d.forms("fill", values, files)).is_err()
+    let result = d.forms("fill", changed(values, "no_scripts", loose.flag(true)), files)?
+    assert integer(result, "filled", 0) == 2
+    let reopened = open_pdf(d.write()?)?
+    let script = reopened.scripts("scripts", example_args(r#"{"source":true}"#), files)?
+    assert many(script, "scripts").len() == 1
+    let fields = many(reopened.forms("list", .Null, files)?, "fields")
+    assert fields.len() == 2 && string(fields[0], "value") == "Success"
+    assert many(fields[0], "widgets").len() == 2
+    assert flag(fields[1], "value", false)
+    let _ = reopened.forms("delete", example_args(r#"{"name":"paid"}"#), files)?
+    let _ = reopened.forms("flatten", .Null, files)?
+    let flat = open_pdf(reopened.write()?)?
+    assert many(flat.forms("list", .Null, files)?, "fields").is_empty()
+    assert flat.page_text(flat.pages[0])?.contains("Success")
+}
+
+test "outlines destinations labels viewer and metadata rebuild catalog objects" {
+    let d = open_pdf(sample_pdf("Chapters")?)?
+    let _ = d.set_metadata(example_args(r#"{"properties":{"title":"Q1","subject":"Income"}}"#))?
+    let _ = d.set_outline(example_args(r#"{"items":[{"title":"First","page":1,"children":[{"title":"Totals","page":1}]}]}"#))?
+    let _ = d.destinations("set_destinations", example_args(r#"{"dests":[{"name":"home","page":1,"fit":"fit"}]}"#))?
+    let _ = d.labels("set_page_labels", example_args(r#"{"labels":[{"page":1,"prefix":"Sheet ","style":"r","first":4}]}"#))?
+    let _ = d.viewer(example_args(r#"{"page_mode":"UseOutlines","fit_window":true,"open_page":1}"#))?
+    let rc = open_pdf(d.write()?)?
+    let info = rc.report("info", .Null)?
+    assert integer(info,"pages",0) == 1
+    assert string(field(info,"metadata"),"Title") == "Q1"
+    assert string(many(rc.labels("page_labels",.Null)?, "pages")[0], "label") == "Sheet iv"
+    let node = many(rc.outline()?, "outline")[0]
+    assert string(many(node, "children")[0], "title") == "Totals"
+    assert string(many(rc.destinations("destinations",.Null)?, "destinations")[0], "name") == "home"
+    assert rc.tag(rc.root, "PageMode") == "UseOutlines"
+    assert integer(rc.report("transitions", .Null)?, "count", 0) == 1
+    assert (try rc.set_outline(example_args(r#"{"items":[{"title":"OOB","page":3}]}"#))).is_err()
+}
+
+layer TestRecognition: Ocr {
+    fn recognize(page: drawing.Picture, lang: [str]) -> Result<Vec<Word>, str> {
+        if page.width == 0 || lang.len == 0 { return .Err("no language or image") }
+        .Ok([Word { text: "sample", left: 4.0, right: 96.0, top: 15.0, bottom: 38.0 }])
+    }
+}
+
+test "a media stream and an attachment stay embedded; removal removes old bytes" {
+    let d = open_pdf(sample_pdf("Attachment")?)?
+    let x: u64 = 0
+    let files = Inputs {}
+    files.files.insert("in/data.bin", std.bytes.of_str("evidence 404"))
+    files.files.insert("sound.mp3", [0x49,0x44,0x33,0x03,0x00,0x00,0x00,0x00,0x00,0x00])
+    let _ = d.attachment("add_attachment", example_args(r#"{"path":"in/data.bin","description":"the source","relationship":"Source"}"#), files)?
+    let _ = d.add_media(example_args(r#"{"kind":"screen","page":1,"rect":[1,2,10,20],"path":"sound.mp3"}"#), files)?
+    let r = open_pdf(d.write()?)?
+    assert integer(r.media(.Null)?,"count",0) == 1
+    let entries = many(r.attachment("attachments",.Null,files)?, "attachments")
+    assert entries.len() == 1 && string(entries[0],"filename") == "data.bin"
+    assert r.extract_attached(x)? == std.bytes.of_str("evidence 404")
+    assert (try r.extract_attached(1)).is_err()
+    let _ = r.attachment("remove_attachment", example_args(r#"{"name":"data.bin"}"#), files)?
+    let b = r.write()?
+    assert !std.text.from_utf8_lossy(b).contains("evidence 404")
+}
+
+test "layer visibility assignment and embedded OCR survive a save" {
+    provide { tool_core.NoHost, TestRecognition } {
+        let d = open_pdf(sample_pdf("Layer text")?)?
+        let a = example_args(r#"{"name":"printed","visible":true}"#)
+        let _ = d.layers("add_layer", a)?
+        let op = example_args(r#"{"layer":"printed","page":1,"hide":true,"locked":true}"#)
+        let _ = d.layers("edit_layer", op)?
+        let _ = d.layers("assign_layer", op)?
+        let layer = many(d.layers("layers", .Null)?, "layers")[0]
+        assert string(layer, "name") == "printed" && flag(layer,"locked",false)
+        let second = d.layers("add_layer", example_args(r#"{"name":"second"}"#))?
+        let _ = d.layers("delete_layer", second)?
+        let result = d.document_ocr(example_args(r#"{"pages":"1","languages":["en"]}"#))?
+        assert integer(many(result,"recognized")[0], "words", 0) == 1
+        let reopened = open_pdf(d.write()?)?
+        let page = reopened.pages[0]
+        let s = reopened.scene(page)?
+        assert s.text.contains("sample")
+        assert s.runs[s.runs.len() - 1].hidden
+        let _ = reopened.scripts("set_script", example_args(r#"{"name":"init","code":"var x=12;"}"#), Inputs {})?
+        let _ = reopened.scripts("set_page_script", example_args(r#"{"page":1,"event":"open","code":"var x=1;"}"#), Inputs {})?
+        let _ = reopened.scripts("remove_script", example_args(r#"{"name":"init"}"#), Inputs {})?
+        assert many(reopened.scripts("scripts", .Null, Inputs {})?, "scripts").len() == 1
+    }
+}
+
+test "office and text exports are real packages with untrusted cell text and page order" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Q1 final report")?)?
+        let docx = d.convert(example_args(r#"{"format":"docx"}"#), "")?
+        let doc = zip.Archive.from_bytes(docx.data)?
+        assert std.text.from_utf8(doc.bytes("word/document.xml", zip.Options.default())?)?.contains("Q1 final report")
+        let xlsx = d.convert(example_args(r#"{"format":"xlsx","sheets":"page"}"#), "")?
+        let table = zip.Archive.from_bytes(xlsx.data)?
+        assert table.find("xl/worksheets/sheet1.xml").is_some()
+        let plain = d.convert(example_args(r#"{"format":"text"}"#), "")?
+        assert std.text.from_utf8_slice(plain.data)? == "Q1 final report"
+        let flow = d.convert(example_args(r#"{"format":"json"}"#), "")?
+        let parsed = std.json.Value.parse(std.text.from_utf8_slice(flow.data)?)?
+        assert string(many(many(parsed,"pages")[0],"blocks")[0],"text") == "Q1 final report"
+        let md = d.convert(example_args(r#"{"format":"markdown","page_markers":true}"#), "figures")?
+        assert std.text.from_utf8_slice(md.data)?.contains("<!-- page 1 -->")
+    }
+}
+
+test "dispatcher reads and writes real checked files and treats dry_run as a preview" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, LocalOcr } {
+        let tmp = std.r#test.TempDir.with_prefix("pdf-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let sandbox = tool_core.Context.local(std.path.join(root, "ws"), std.path.join(root, "home"))
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, supports_images: true, ..sandbox }
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        let original = sample_pdf("All ten tools")?
+        let src = std.path.join(ctx.cwd, "report.pdf")
+        std.sys.Fs.write(src, original)?
+        let a = example_args(r#"{"file":"report.pdf","ocr":"never"}"#)
+        let text = run(ctx, "pdf_text", a)?
+        assert text.parts().len() == 2 && (text.text() ?? "").starts_with(UNTRUSTED)
+        assert document_text(ctx, src)?.contains("All ten tools")
+        let search = changed(a,"query", jt("TEN"))
+        assert (run(ctx,"pdf_find",search)?.text() ?? "").contains("matches")
+        let show = changed(a,"page",jn(1))
+        assert run(ctx, "pdf_render",show)?.parts().len() == 3
+        let info = changed(a,"op",jt("info"))
+        assert (run(ctx,"pdf_document",info)?.text() ?? "").contains("page_sizes")
+        let rotate = example_args(r#"{"op":"rotate","degrees":90,"pages":"1","file":"report.pdf","output":"turn.pdf"}"#)
+        let preview = changed(rotate, "dry_run",loose.flag(true))
+        assert read_only("pdf_pages",preview) && !read_only("pdf_pages",rotate)
+        assert (run(ctx,"pdf_pages", preview)?.text() ?? "").contains("dry_run")
+        assert !std.sys.Fs.exists(std.path.join(ctx.cwd,"turn.pdf"))?
+        let _ = run(ctx,"pdf_pages",rotate)?
+        let turn = open_pdf(tool_files.read_bytes(ctx,"turn.pdf",4096)?)?
+        assert turn.geometry(turn.pages[0])?.w == 100.0
+        assert (try run(ctx,"pdf_pages",rotate)).is_err()
+        let marks = example_args(r#"{"op":"add","marks":[{"page":1,"kind":"note","at":[30,30],"text":"Agent comment"}],"file":"report.pdf","in_place":true}"#)
+        let _ = run(ctx,"pdf_annotations",marks)?
+        let items = run(ctx,"pdf_annotations",example_args(r#"{"op":"list","file":"report.pdf"}"#))?
+        assert (items.text() ?? "").contains("Agent comment")
+        assert (try run(ctx, "pdf_pages", changed(rotate,"in_place",loose.flag(true)))).is_err()
+        let form = example_args(r#"{"op":"list","file":"report.pdf"}"#)
+        let _ = run(ctx, "pdf_forms",form)?
+        let _ = run(ctx, "pdf_content",changed(show,"op",jt("text_runs")))?
+        let removal = changed(search,"op",jt("preview"))
+        let _ = run(ctx,"pdf_redact",removal)?
+        let copy = example_args(r#"{"op":"convert","file":"report.pdf","format":"text","to":"copy.txt"}"#)
+        assert !read_only("pdf_export",copy)
+        let _ = run(ctx,"pdf_export",copy)?
+        assert std.text.from_utf8(tool_files.read_bytes(ctx, "copy.txt",4096)?)?.contains("All ten tools")
+    }
+}
+
+test "PDF model tools agree with all descriptions and input schemas from Rust" {
+    provide { std.sys.Host } {
+        let tools = definitions()
+        let rust = interop.cases_of("cowork-tools", "code_mode", "signatures")?
+        assert tools.len() == 10
+        for d in tools {
+            let found = for item in rust {
+                let t = interop.get(item, "tool")
+                if interop.str_in(t,"name") != d.name { continue }
+                assert interop.str_in(t, "description") == d.description
+                assert interop.difference(d.name, d.parameters, interop.get(t, "parameters")).is_none()
+                break true
+            } else { false }
+            assert found
+        }
+    }
+}
+
+test "checked publication asks the host, refuses existing copies and verifies new OCR text" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, TestRecognition } {
+        let tmp = std.r#test.TempDir.with_prefix("pdf-check")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let local = tool_core.Context.local(std.path.join(root, "ws"), std.path.join(root, "home"))
+        std.sys.Fs.make_dir_all(local.cwd)?
+        std.sys.Fs.make_dir_all(local.home)?
+        let source = sample_pdf("Before OCR")?
+        let path = std.path.join(local.cwd,"scan.pdf")
+        std.sys.Fs.write(path, source)?
+        let a = example_args(r#"{"op":"ocr","pages":"1","languages":["en"],"file":"scan.pdf","output":"new/page.pdf"}"#)
+        let pretend = changed(a, "approved", loose.flag(true))
+        assert (try run(local,"pdf_document", pretend)).is_err()
+        assert !std.sys.Fs.exists(std.path.join(local.cwd,"new"))?
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..local }
+        let denied = tool_core.Context { read_only: true, ..ctx.clone() }
+        assert (try run(denied,"pdf_document", a)).is_err()
+        assert !std.sys.Fs.exists(std.path.join(ctx.cwd,"new"))?
+        let result = run(ctx,"pdf_document", a)?
+        assert (result.text() ?? "").contains("recognized")
+        let copy = std.path.join(ctx.cwd,"new/page.pdf")
+        assert document_text(ctx,copy)?.contains("sample")
+        assert !document_text(ctx,path)?.contains("sample")
+        assert (try run(ctx,"pdf_document", a)).is_err()
+        assert (try run(ctx,"pdf_text", changed(a,"password", jt("secret")))).is_err()
+        let bad = changed(a,"password_file",jt("bad.txt"))
+        std.sys.Fs.write(std.path.join(ctx.cwd,"bad.txt"), [0xfe,0xff])?
+        assert (try run(ctx,"pdf_document", bad)).is_err()
+        assert std.sys.Fs.read(path)? == source
+    }
+}

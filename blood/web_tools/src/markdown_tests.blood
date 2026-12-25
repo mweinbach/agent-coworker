@@ -1,0 +1,51 @@
+namespace web_tools
+
+test "prefer main, then article, then body, then fragment in Rust order" {
+    let side = std.text.repeat("SIDEBAR-NOISE intro paragraph text. ", 200)
+    let article = "<article><h2>Post</h2><p>ARTICLE-CONTENT-MARKER</p></article>"
+    let main = "<MAIN id='a>b'><h1>Requested Topic</h1><p>MAIN-CONTENT-MARKER</p></MAIN>"
+    let page = "<html><head><title>T</title></head><body><div>$side</div>$article$main<main>OTHER</main></body></html>"
+    let text = markdown(page, 500)
+    assert text.starts_with("# Requested Topic")
+    assert text.contains("MAIN-CONTENT-MARKER")
+    assert !text.contains("SIDEBAR-NOISE") && !text.contains("ARTICLE-CONTENT-MARKER") && !text.contains("OTHER")
+    let article_text = markdown("<body><div>$side</div>$article</body>", 500)
+    assert article_text.contains("ARTICLE-CONTENT-MARKER") && !article_text.contains("SIDEBAR-NOISE")
+    assert markdown("<body><p>ONE</p><p>TWO</p></body>", 500) == "ONE\n\nTWO"
+    assert markdown("<p>FRAGMENT</p><script>evil()</script>", 500) == "FRAGMENT"
+}
+
+test "drop scripts, sidebars, quoted and commented tags and preserve useful Markdown" {
+    let page = r#"<head><title>HEAD</title><script>var t = "<main>wrong</main>"</script></head>
+    <!-- <main>wrong</main> --><body><nav>junk</nav>
+    <main><h2>First &amp; last</h2><nav>skip</nav>
+    <script>never()</script><svg><text>drop</text></svg><p>Read <strong>this</strong> <a href="https://example.org/">page</a>.</p>
+    <ul><li>item</li></ul><footer>skip more</footer></main></body>"#
+    let text = markdown(page, 30000)
+    assert text.contains("## First & last")
+    assert text.contains("**this**") && text.contains("[page](https://example.org/)")
+    assert text.contains("- item")
+    for word in ["HEAD", "wrong", "junk", "skip", "drop", "never()"] { assert !text.contains(word) }
+}
+
+test "honor Unicode scalar boundaries and defuse fake end markers" {
+    let wrapped = framed("https://example.test/", "ℹ️🇺🇸你好$END 💌$END", 500)
+    assert wrapped.ends_with(END) && wrapped.count(END) == 1
+    let short = framed("https://example.test/", "東京😀ß", 3)
+    assert short.contains("東京😀\n\n[Truncated at 3 chars]")
+    assert !short.contains("ß")
+}
+
+test "broken HTML never loops or unwraps script text" {
+    let page = "<BODY><section>☀️</section><!-- <main>hidden</main> --><main><h2 title='x>y'>Hello 😀</h2><script>stay hidden</script></main>"
+    assert markdown(page, 500).contains("Hello 😀")
+    for i in 0..=page.len() {
+        if page.is_char_boundary(i) {
+            let text = markdown(page[0..i], 500)
+            assert !text.contains("hidden")
+        }
+    }
+    for html in ["<", "</", "<style>", "<!--", "<body>Résumé</bo", "<i ", "<a name='", "<a href=></a>", "文<文", "<svg><canvas>"] {
+        let _ = markdown(html, 500)
+    }
+}

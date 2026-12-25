@@ -1,0 +1,135 @@
+/// Public schemas for both individual actions and the combined thread tool.
+namespace agent_tools
+
+/// The workflow host uses the same checked agent calls as the model.
+@derive(Copy, Eq, Show)
+pub enum AgentAction { Spawn, List, Send, Wait, Inspect, Resume, Close }
+
+@derive(Copy, Eq, Show)
+pub enum ThreadAction { Projects, Threads, Read, Create, Send, Fork, Title, Pinned, Archived }
+
+const CHILDREN: [AgentAction; 7] = [.Spawn, .List, .Send, .Wait, .Inspect, .Resume, .Close]
+const THREADS: [ThreadAction; 9] = [.Projects, .Threads, .Read, .Create, .Send, .Fork, .Title, .Pinned, .Archived]
+
+priv const ONE_AGENT: str = r#"{"type":"object","properties":{"agentId":{"type":"string","minLength":1}},"required":["agentId"]}"#
+priv const ENVIRONMENT: str = r#"{"anyOf":[{"type":"string","enum":["local","worktree"]},{"type":"object","properties":{"type":{"type":"string","const":"local"}},"required":["type"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"worktree"},"ref":{"type":"string","minLength":1},"branchName":{"type":"string","minLength":1},"startingState":{"type":"object","properties":{"ref":{"type":"string","minLength":1},"branchName":{"type":"string","minLength":1}},"additionalProperties":false}},"required":["type"],"additionalProperties":false}],"description":"\"local\" or \"worktree\", or an object: { \"type\": \"local\" } or { \"type\": \"worktree\", \"ref\"?, \"branchName\"?, \"startingState\"?: { \"ref\"?, \"branchName\"? } }."}"#
+
+pub fn AgentAction.name(a: AgentAction) -> str {
+    match a {
+        .Spawn => "spawnAgent",
+        .List => "listAgents",
+        .Send => "sendAgentInput",
+        .Wait => "waitForAgent",
+        .Inspect => "inspectAgent",
+        .Resume => "resumeAgent",
+        .Close => "closeAgent",
+    }
+}
+
+fn AgentAction.named(name: str) -> Option<AgentAction> {
+    for a in CHILDREN { if name == a.name() { return .Some(a) } }
+    .None
+}
+
+fn AgentAction.definition(a: AgentAction) -> inference.ToolDefinition {
+    let (about, schema) = match a {
+        .Spawn => (
+            "Spawn a collaborative child agent for a well-scoped task. Supports contextMode ('none' | 'brief' | 'full'), targetPaths confinement (which withholds bash), built-in roles, custom profileRef, and model overrides.",
+            r#"{"type":"object","properties":{"message":{"type":"string","minLength":1,"maxLength":20000},"role":{"type":"string","enum":["default","explorer","research","worker","reviewer"]},"profileRef":{"type":"string"},"model":{"type":"string"},"reasoningEffort":{"type":"string","enum":["none","minimal","light","low","medium","high","xhigh","max"]},"nickname":{"type":"string"},"taskType":{"type":"string"},"targetPaths":{"type":"array","items":{"type":"string"}},"contextMode":{"type":"string","enum":["none","brief","full"]},"briefing":{"type":"string","maxLength":20000},"includeParentTodos":{"type":"boolean"},"includeHarnessContext":{"type":"boolean"},"forkContext":{"type":"boolean"}},"required":["message"]}"#,
+        )
+        .List => (
+            "List collaborative child agents for the current parent session.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        )
+        .Send => (
+            "Send a follow-up message to an existing child agent. Set interrupt=true to steer/interrupt an in-flight turn immediately.",
+            r#"{"type":"object","properties":{"agentId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1,"maxLength":20000},"interrupt":{"type":"boolean"}},"required":["agentId","message"]}"#,
+        )
+        .Wait => (
+            "Wait for one or more child agents to reach terminal states ('any' or 'all'). Set includeFinalMessage=true and/or includeReport=true to retrieve full output and parsed <agent_report>.",
+            r#"{"type":"object","properties":{"agentIds":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"timeoutMs":{"type":"integer","minimum":0,"maximum":300000},"mode":{"type":"string","enum":["any","all"]},"includeFinalMessage":{"type":"boolean"},"includeReport":{"type":"boolean"}},"required":["agentIds"]}"#,
+        )
+        .Inspect => (
+            "Read the latest detailed result for a child agent, including full assistant text and parsed <agent_report>.",
+            ONE_AGENT,
+        )
+        .Resume => (
+            "Resume a previously closed child agent by id so it can receive new input and waits.",
+            ONE_AGENT,
+        )
+        .Close => (
+            "Close a child agent when it is no longer needed and return its last known status.",
+            ONE_AGENT,
+        )
+    }
+    tool_core.definition(a.name(), about, schema)
+}
+
+pub fn ThreadAction.name(a: ThreadAction) -> str {
+    match a {
+        .Projects => "list_projects",
+        .Threads => "list_threads",
+        .Read => "read_thread",
+        .Create => "create_thread",
+        .Send => "send_message_to_thread",
+        .Fork => "fork_thread",
+        .Title => "set_thread_title",
+        .Pinned => "set_thread_pinned",
+        .Archived => "set_thread_archived",
+    }
+}
+
+fn ThreadAction.named(name: str) -> Option<ThreadAction> {
+    for a in THREADS { if name == a.name() { return .Some(a) } }
+    .None
+}
+
+fn ThreadAction.definition(a: ThreadAction) -> inference.ToolDefinition {
+    let (about, schema) = match a {
+        .Projects => (
+            "List known workspaces/projects across persisted threads.",
+            r#"{"type":"object","properties":{}}"#,
+        )
+        .Threads => (
+            "List recent local Cowork threads across known projects and managed one-off chats (pass cwd to narrow to one workspace). Archived threads are hidden unless matched by query or includeArchived is true; pinned threads sort first.",
+            r#"{"type":"object","properties":{"cwd":{"type":"string"},"includeArchived":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":200},"query":{"type":"string","minLength":1}}}"#,
+        )
+        .Read => (
+            "Read a compact, paginated transcript for a Cowork thread without subscribing to live updates. Tool outputs are omitted unless includeOutputs is true. Defaults to the current thread when threadId is omitted.",
+            r#"{"type":"object","properties":{"threadId":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1},"includeOutputs":{"type":"boolean"},"maxOutputCharsPerItem":{"type":"integer","minimum":1,"maximum":20000},"turnLimit":{"type":"integer","minimum":1,"maximum":50}}}"#,
+        )
+        .Create => (
+            "Create a new Cowork thread in a known project workspace or managed one-off chat (cwd defaults to the server workspace), optionally in an isolated git worktree of it, start the prompt in the background, and return the new thread summary.",
+            r#"{"type":"object","properties":{"prompt":{"type":"string","minLength":1,"maxLength":100000},"cwd":{"type":"string"},"title":{"type":"string"},"model":{"type":"string"},"thinking":{"type":"string","minLength":1},"environment":"#.concat(ENVIRONMENT).concat(r#","branchName":{"type":"string"}},"required":["prompt"]}"#),
+        )
+        .Send => (
+            "Send a follow-up user message (prompt) to an idle Cowork thread, optionally switching its model and/or reasoning level (thinking) first. Busy threads return queued=false/busy=true rather than being steered; nothing is applied to them. Defaults to the current thread when threadId is omitted.",
+            r#"{"type":"object","properties":{"threadId":{"type":"string"},"prompt":{"type":"string","minLength":1,"maxLength":100000},"model":{"type":"string"},"thinking":{"type":"string","minLength":1}},"required":["prompt"]}"#,
+        )
+        .Fork => (
+            "Fork an existing thread into a new root thread (optionally into a fresh git worktree), optionally on a different model and/or reasoning level (thinking), and optionally start a prompt on the fork in the background. Defaults to the current thread when threadId is omitted.",
+            r#"{"type":"object","properties":{"threadId":{"type":"string"},"title":{"type":"string"},"prompt":{"type":"string","minLength":1,"maxLength":100000},"model":{"type":"string"},"thinking":{"type":"string","minLength":1},"environment":"#.concat(ENVIRONMENT).concat(r#","branchName":{"type":"string"}}}"#),
+        )
+        .Title => (
+            "Rename a thread. Defaults to the current thread when threadId is omitted.",
+            r#"{"type":"object","properties":{"threadId":{"type":"string"},"title":{"type":"string"}},"required":["title"]}"#,
+        )
+        .Pinned => (
+            "Pin or unpin a thread. Defaults to the current thread when threadId is omitted.",
+            r#"{"type":"object","properties":{"threadId":{"type":"string"},"pinned":{"type":"boolean"}},"required":["pinned"]}"#,
+        )
+        .Archived => (
+            "Archive or unarchive a thread. Defaults to the current thread when threadId is omitted.",
+            r#"{"type":"object","properties":{"threadId":{"type":"string"},"archived":{"type":"boolean"}},"required":["archived"]}"#,
+        )
+    }
+    tool_core.definition(a.name(), about, schema)
+}
+
+fn combined_definition() -> inference.ToolDefinition {
+    tool_core.definition(
+        "threadManagement",
+        "Manage projects and threads (list_projects, list_threads, read_thread, create_thread, send_message_to_thread, fork_thread, set_thread_title, set_thread_pinned, set_thread_archived).",
+        r#"{"type":"object","properties":{"action":{"type":"string","enum":["list_projects","list_threads","read_thread","create_thread","send_message_to_thread","fork_thread","set_thread_title","set_thread_pinned","set_thread_archived"]},"threadId":{"type":"string"},"cwd":{"type":"string"},"title":{"type":"string"},"prompt":{"type":"string","minLength":1,"maxLength":100000},"model":{"type":"string"},"thinking":{"type":"string","minLength":1},"pinned":{"type":"boolean"},"archived":{"type":"boolean"},"includeArchived":{"type":"boolean"},"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string","minLength":1},"includeOutputs":{"type":"boolean"},"maxOutputCharsPerItem":{"type":"integer","minimum":1,"maximum":20000},"turnLimit":{"type":"integer","minimum":1,"maximum":50},"environment":"#.concat(ENVIRONMENT).concat(r#","branchName":{"type":"string"}},"required":["action"]}"#),
+    )
+}

@@ -1,0 +1,272 @@
+/// Export returns owned bytes, never an open file or a pathname from a PDF. The caller
+/// stages the primary and the optional PNGs through the same checked source snapshot.
+namespace pdf_tools
+
+struct Figure { name: str, data: Vec<u8> }
+struct Product { data: Vec<u8>, figures: Vec<Figure> = [] }
+
+struct Row { y: f64, x: f64, height: f64, cells: Vec<str>, last: f64, text: str, box: Box }
+struct Flow { page: u64, rows: Vec<Row>, w: f64, h: f64, pictures: Vec<(Box, u64)> }
+
+fn Row.place(mut r: Row, s: Run, tables: str) {
+    let gap = s.rect.x0 - r.last
+    let space = if s.text.starts_with(" ") || r.text.ends_with(" ") || gap < s.size * 0.12 { "" } else { " " }
+    let split = !r.cells.is_empty() && tables != "none" && gap > std.f64.max(s.size, if tables == "stream" { 4.0 } else { 8.0 })
+    if split || r.cells.is_empty() { r.cells.push(s.text.trim()) }
+    else { let i = r.cells.len()-1; r.cells[i].push(space); r.cells[i].push(s.text) }
+    if !r.text.is_empty() { r.text.push(if split { "\t" } else { space }) }
+    r.text.push(s.text)
+    r.last = s.rect.x1
+    r.box = r.box.join(s.rect)
+    r.height = std.f64.max(r.height,s.size)
+}
+
+fn page_rows(s: Scene, mode: str) -> Vec<Row> fails { tool_core.Error } {
+    let sorted: Vec<u64> = [i for i in 0..s.runs.len() if !s.runs[i].text.trim().is_empty()]
+    sorted.sort_by { i, j =>
+        let a = s.runs[i]
+        let b = s.runs[j]
+        let y = std.f64.round(a.matrix.f * 0.5).to_i64().cmp(std.f64.round(b.matrix.f * 0.5).to_i64())
+        if y == .Equal { std.f64.round(a.rect.x0 * 100.0).to_i64().cmp(std.f64.round(b.rect.x0 * 100.0).to_i64()) } else { y }
+    }
+    let rows: Vec<Row> = []
+    for i in sorted {
+        let run = s.runs[i]
+        let new = if rows.is_empty() { true } else {
+            let last = rows[rows.len()-1]
+            std.f64.abs(last.y - run.matrix.f) > std.f64.max(2.0, run.size * 0.25)
+        }
+        if new {
+            rows.push(Row { y: run.matrix.f, x: run.rect.x0, height: run.size, cells: [], last: run.rect.x0, text: "", box: run.rect })
+        }
+        let idx = rows.len()-1
+        rows[idx].place(run, mode)
+        if rows.len() > 10000 || rows[idx].cells.len() > 1024 { fail tool_core.error(TOO_BIG) }
+    }
+    rows
+}
+
+fn Book.reading_order(mut d: Book, args: std.json.Value) -> Vec<Flow> needs { tool_core.Host } fails { tool_core.Error } {
+    let selected_pages = d.selection(args,"pages",true)?
+    let tables = option(args,"tables","auto")
+    if !one_of(tables, ["auto","lattice","stream","none"]) { fail tool_core.error("Unknown table detection mode.") }
+    let pages: Vec<Flow> = []
+    let total: u64 = 0
+    let lines: u64 = 0
+    let furniture = std.BTreeMap.new<str,u64>()
+    for idx in selected_pages {
+        tool_core.check_cancelled()?
+        let page = d.pages[idx]
+        let s = d.scene(page)?
+        total += s.text.len() + s.runs.len() * 32 + s.images.len() * 64
+        if total > MAX_TEXT { fail tool_core.error("Select fewer pages for this export.") }
+        let rows = page_rows(s, tables)?
+        lines += rows.len()
+        if lines > 100000 { fail tool_core.error(TOO_BIG) }
+        let h = s.geometry.h
+        for row in rows {
+            if row.y > h * 0.06 && row.y < h * 0.94 { continue }
+            let key = row.text
+            let n = furniture.get_cloned(key) ?? 0
+            furniture.insert(key.clone(), n+1)
+        }
+        pages.push(Flow { page: idx+1, w: s.geometry.w, h, rows, pictures: [(im.rect,im.slot) for im in s.images] })
+    }
+    if !flag(args, "keep_furniture", false) && pages.len() >= 3 {
+        for p in mut pages {
+            let keep: Vec<Row> = []
+            for row in move std.mem.take(mut p.rows) {
+                if row.y <= p.h * 0.06 || row.y >= p.h * 0.94 {
+                    let n = furniture.get_cloned(row.text) ?? 0
+                    if n * 2 >= selected_pages.len() || row.text.trim() == "${p.page}" { continue }
+                }
+                keep.push(move row)
+            }
+            p.rows = move keep
+        }
+    }
+    pages
+}
+
+fn style_of(opt: str) -> str fails { tool_core.Error } {
+    if !one_of(opt, ["paragraphs","lines","layout"]) { fail tool_core.error("text_mode is paragraphs, lines or layout.") }
+    opt.clone()
+}
+
+/// Keep spaces for the words in a line. A larger vertical gap begins a new paragraph.
+fn Flow.plain(p: Flow, mode: str) -> str fails { tool_core.Error } {
+    let s = ""
+    let bottom = 0.0
+    for r in p.rows {
+        if !s.is_empty() {
+            if mode == "paragraphs" && r.y - bottom < r.height * 1.4 { s.push(" ") }
+            else if mode == "paragraphs" { s.push("\n\n") }
+            else { s.push("\n") }
+        }
+        if mode == "layout" {
+            let indent = std.f64.clamp(r.x / (r.height * 0.5 + 1.0), 0.0, 200.0).to_u64()
+            s.push(" ".repeat(indent))
+        }
+        s.push(r.text)
+        bottom = r.y
+        if s.len() > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+    }
+    s
+}
+
+fn Flow.blocks(p: Flow) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for r in p.rows {
+        let tag = if r.height >= 16.0 { "heading" } else { "paragraph" }
+        let item = loose.object([("page",jn(p.page)),("rect",r.box.json()), ("text",jt(r.text)), ("kind",jt(tag))])
+        if r.cells.len() >= 2 {
+            item = changed(item,"kind",jt("table_row"))
+            item = changed(item,"cells",loose.list([jt(v) for v in r.cells]))
+        }
+        rows.push(move item)
+    }
+    loose.object([("page", jn(p.page)), ("width",real(p.w)), ("height",real(p.h)), ("blocks",loose.list(rows))])
+}
+
+fn protect_markdown(raw: str) -> str {
+    let safe = ""
+    for c in raw.chars() {
+        if c == '<' { safe.push("&lt;") } else if c == '>' { safe.push("&gt;") }
+        else {
+            if c == '[' || c == ']' || c == '*' || c == '_' || c == '\\' || c == '|' || c == 96 || c == '#' || c == '!' { safe.push("\\") }
+            safe.push_scalar(c)
+        }
+    }
+    safe
+}
+
+fn Book.flow_markdown(mut d: Book, pages: [Flow], args: std.json.Value, folder: str, mut pictures: Vec<Figure>) -> str needs { tool_core.Host } fails { tool_core.Error } {
+    let out = ""
+    let total: u64 = 0
+    if flag(args,"front_matter",false) { out.push("---\nsource: pdf\npages: ${pages.len}\n---\n\n") }
+    for p in pages {
+        tool_core.check_cancelled()?
+        if flag(args,"page_markers",false) { out.push("<!-- page ${p.page} -->\n\n") }
+        let columns: u64 = 0
+        for row in p.rows {
+            if row.cells.len() >= 2 {
+                let cells = [protect_markdown(c) for c in row.cells]
+                out.push("| ${std.text.join(cells," | ")} |\n")
+                if columns != cells.len() {
+                    out.push("|")
+                    for _ in cells { out.push(" --- |") }
+                    out.push("\n")
+                }
+                columns = cells.len()
+            } else {
+                if columns > 0 { out.push("\n") }
+                columns = 0
+                if row.height >= 16.0 { out.push("## ") }
+                out.push(protect_markdown(row.text))
+                out.push("\n\n")
+            }
+        }
+        if folder.is_empty() { continue }
+        for i in 0..p.pictures.len() {
+            if pictures.len() >= 250 { fail tool_core.error("Export at most 250 images at a time.") }
+            let name = "page-${p.page}-image-${i + 1}.png"
+            let data = png(d.picture(p.pictures[i].1)?)?
+            total += data.len()
+            if total > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+            let href = folder.replace("%", "%25").replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+            out.push("\n![Page ${p.page} figure ${i+1}]($href/$name)\n\n")
+            pictures.push(Figure { name, data })
+        }
+        if out.len() > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+    }
+    out
+}
+
+fn word_copy(pages: [Flow]) -> Vec<u8> fails { tool_core.Error } {
+    let blocks: Vec<doc_edit.BlockSpec> = []
+    for i in 0..pages.len {
+        if i > 0 { blocks.push(.PageBreak) }
+        for row in pages[i].rows {
+            if row.height >= 16.0 { blocks.push(.Heading(doc_edit.HeadingSpec { level: 1, runs: doc_edit.plain(row.text) })) }
+            else { blocks.push(.Paragraph(doc_edit.ParagraphSpec { runs: doc_edit.plain(row.text) })) }
+        }
+        if blocks.len() > 50000 { fail tool_core.error("Select fewer pages for a Word document.") }
+    }
+    let doc = doc_edit.NewDocument { blocks }
+    let edited = doc_edit.create(doc, doc_edit.EditOptions {}) catch { e => fail tool_core.error(e.message) }
+    edited.bytes
+}
+
+fn as_cell(s: str) -> sheet_model.Value {
+    let t = s.trim()
+    if t.len() <= 16 && !t.starts_with("0") && !(t.starts_with("-0") && !t.starts_with("-0.")) && t.len() > 0 {
+        if (try std.num.parse_f64(t)) is .Ok(n) && drawing.is_finite(n) { return .Number(n) }
+    }
+    .Text(t)
+}
+
+fn excel_copy(pages: [Flow], how: str) -> Vec<u8> fails { tool_core.Error } {
+    if !one_of(how, ["document","page","table"]) { fail tool_core.error("sheets is table, page or document.") }
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("PDF")
+    let row: u32 = 0
+    let count: u64 = 0
+    let cells: u64 = 0
+    for p in pages {
+        let on = false
+        for one in p.rows {
+            let table = one.cells.len() > 1
+            if how == "table" && !table { on = false; continue }
+            if !on && (how == "table" || (how == "page" && row == 0)) {
+                if row > 0 { book.sheets.push(move sheet) }
+                count += 1
+                if count > 500 { fail tool_core.error("Select fewer pages or use a document sheet.") }
+                let label = if how == "table" { "Table $count" } else { "Page ${p.page}" }
+                sheet = sheet_model.Sheet.named(label)
+                row = 0
+            }
+            on = true
+            cells += one.cells.len()
+            if cells > 300000 { fail tool_core.error(TOO_BIG) }
+            for j in 0..one.cells.len() {
+                if one.cells[j].char_count() > 32767 { fail tool_core.error("A cell exceeds Excel's 32,767 character limit.") }
+                sheet.rows.set_value(row, j.to_u32(), as_cell(one.cells[j]))
+            }
+            row += 1
+        }
+        if how == "page" {
+            if row > 0 { book.sheets.push(move sheet) }
+            sheet = sheet_model.Sheet.named("PDF")
+            row = 0
+        } else if how == "document" { row += 1 }
+    }
+    if row > 0 { book.sheets.push(move sheet) }
+    if book.sheets.is_empty() { fail tool_core.error("Found no tables. For the page text use sheets: page or document.") }
+    sheet_files.to_xlsx(book) catch { e => fail tool_core.error(e.message) }
+}
+
+fn Book.convert(mut d: Book, a: std.json.Value, folder: str) -> Product needs { tool_core.Host } fails { tool_core.Error } {
+    let format = option(a,"format","markdown")
+    let data: Vec<u8> = []
+    let pictures: Vec<Figure> = []
+    let pages = d.reading_order(a)?
+    match format {
+        "text" => {
+            let mode = style_of(option(a,"text_mode","paragraphs"))?
+            let separator = if flag(a,"page_breaks",false) { "\n\x0c\n" } else { "\n\n" }
+            let body = std.text.join([p.plain(mode)? for p in pages], separator)
+            data = std.bytes.of_str(body)
+        },
+        "json" => {
+            for i in 1..pages.len() { if pages[i].page != pages[i - 1].page + 1 { fail tool_core.error("JSON export needs a run of consecutive pages.") } }
+            let flow = loose.object([("pages",loose.list([p.blocks() for p in pages]))])
+            data = std.bytes.of_str(flow.encode())
+        },
+        "markdown" => data = std.bytes.of_str(d.flow_markdown(pages, a, folder, mut pictures)?),
+        "docx" => data = word_copy(pages)?,
+        "xlsx" => data = excel_copy(pages, option(a,"sheets","table"))?,
+        _ => fail tool_core.error("export's format is markdown, text, docx, xlsx or json."),
+    }
+    if data.len() > INPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+    Product { data, figures: pictures }
+}

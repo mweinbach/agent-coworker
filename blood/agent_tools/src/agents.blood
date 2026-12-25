@@ -1,0 +1,103 @@
+/// The seven subagent tools. A request carries only the parent's id, its sandbox ceiling and
+/// checked model arguments. In particular the child's session can't choose another parent.
+namespace agent_tools
+
+pub struct AgentRequest {
+    pub session_id: str,
+    pub action: AgentAction,
+    pub args: std.json.Value,
+    pub policy: sandbox_core.Policy,
+    pub strictness: sandbox_core.Strictness,
+    pub read_only: bool = false,
+    pub targets: Vec<str> = [],
+    /// Only the workflow host supplies its instructions for returning JSON of a particular shape.
+    pub system_prompt_suffix: Option<str> = .None,
+}
+
+/// Calls are scoped to one parent. The harness checks ownership before reading any id, applies the
+/// parent's policy to every turn, and narrows it for the resolved profile and targetPaths. With
+/// targetPaths it must withhold bash and revalidate the paths again at the start of each turn.
+pub shareable service AgentControl {
+    fn call(request: AgentRequest) -> Result<std.json.Value, str>;
+}
+
+pub layer NoAgents: AgentControl {
+    fn call(_request: AgentRequest) -> Result<std.json.Value, str> { .Err("Child agents are unavailable in this session.") }
+}
+
+priv fn AgentAction.changes(a: AgentAction) -> bool { a is .Spawn | .Send | .Resume | .Close }
+
+priv fn AgentAction.check(a: AgentAction, ctx: tool_core.Context) fails { tool_core.Error } {
+    check_session(ctx, false)?
+    let name = a.name()
+    if !permitted(ctx, name) { fail tool_core.error("$name is unavailable to this role.") }
+    if ctx.read_only && a.changes() { fail tool_core.error("$name is blocked in read-only mode.") }
+}
+
+/// Only offer the tools that the current root may also call. A network limit is inherited by a
+/// child, so local agents can still collaborate offline.
+pub fn agent_definitions(ctx: tool_core.Context) -> Vec<inference.ToolDefinition> {
+    let out: Vec<inference.ToolDefinition> = []
+    for a in CHILDREN { if (try a.check(ctx)).is_ok() { out.push(a.definition()) } }
+    out
+}
+
+/// The same validation and policy for direct calls and workflows. Caller runs the before hook.
+pub fn child(ctx: tool_core.Context, action: AgentAction, args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, tool_core.Host, AgentControl } fails { tool_core.Error } {
+    call_child(ctx, action, args, .None)?
+}
+
+/// For a workflow with a result schema. A model's extra `systemPromptSuffix` field is ignored
+/// even here. Only the argument that the workflow runtime built itself may set it.
+pub fn workflow_spawn(ctx: tool_core.Context, args: std.json.Value, suffix: str) -> std.json.Value
+    needs { std.sys.Fs, tool_core.Host, AgentControl } fails { tool_core.Error } {
+    call_child(ctx, .Spawn, args, .Some(suffix.clone()))?
+}
+
+priv fn call_child(ctx: tool_core.Context, action: AgentAction, args: std.json.Value, suffix: Option<str>) -> std.json.Value
+    needs { std.sys.Fs, tool_core.Host, AgentControl } fails { tool_core.Error } {
+    action.check(ctx)?
+    tool_core.check_cancelled()?
+    let schema = action.definition().parameters
+    let clean = project_args(tool_core.validate(schema, args)?, schema)
+    let request = AgentRequest {
+        session_id: ctx.session_id.clone(), action, args: clean,
+        policy: ctx.policy.clone(), strictness: ctx.strictness, system_prompt_suffix: suffix.clone(),
+    }
+    if action == .Spawn {
+        request.args = spawn_args(ctx, request.args)?
+        narrow_for_child(ctx, mut request)?
+    }
+    tool_core.check_cancelled()?
+    match AgentControl.call(request) {
+        .Ok(value) => value
+        .Err(message) => fail tool_core.error(message)
+    }
+}
+
+priv fn spawn_args(ctx: tool_core.Context, args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { tool_core.Error } {
+    let message = (loose.string_at(args, "message") ?? "").trim()
+    if message.is_empty() { fail tool_core.error("spawnAgent message must not be empty") }
+    let clean = put(args, "message", loose.text(message))
+    if loose.string_at(args, "nickname") is .Some(nick) {
+        if nick.trim() == "" { fail tool_core.error("spawnAgent nickname must not be empty") }
+        clean = put(clean, "nickname", loose.text(nick.trim()))
+    }
+
+    let fork = args.get_view("forkContext") is .Some(.Bool { value: true })
+    let mode = (loose.string_at(args, "contextMode") ?? if fork { "full" } else { "none" }).trim()
+    if fork && mode != "full" { fail tool_core.error("forkContext=true conflicts with contextMode!='full'.") }
+    clean = put(clean, "contextMode", loose.text(mode))
+    let brief = (loose.string_at(args, "briefing") ?? "").trim()
+    if mode == "brief" && brief == "" { fail tool_core.error("spawnAgent requires a non-empty 'briefing' when contextMode is 'brief'.") }
+    if args.get_view("briefing").is_some() {
+        clean = put(clean, "briefing", if brief.is_empty() { .Null } else { loose.text(brief) })
+    }
+
+    if loose.member(args, "targetPaths") is .Some(paths) {
+        let checked = resolve_targets(ctx, paths)?
+        clean = put(clean, "targetPaths", loose.list([loose.text(path) for path in checked]))
+    }
+    clean
+}

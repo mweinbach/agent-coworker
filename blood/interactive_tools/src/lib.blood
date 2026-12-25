@@ -1,0 +1,46 @@
+/// `interactive_tools` ports questions, todos and skills from `interactive.rs` and `replaced_skills.rs`.
+///
+/// A caller supplies [[tool_core.Host]] for the current step, [[std.sys.Fs]] and [[tool_files.FileSys]].
+/// Call [[definitions]] for the three schemas and [[run]] after the usual checks. Only `skill`
+/// may run as a parallel read. On a call to `skill`, set `skillName` from `skill`, then `name`,
+/// if missing before validating. For a configured turn pass `ctx.dirs`, `advanced_memory` and
+/// `workflows_enabled`. [[Discovery.of_config]] gives the same search to the session's prompt
+/// builder. For a model, pass [[skills_for_turn]] to [[skill_prompt_index]] to honor its profile.
+///
+/// Set `ctx.can_ask` only where Host.ask can wait for an answer. Its input is
+/// `{"questions":[{"id":…,"question":…,"header"?,"isOther","isSecret","options"?:[{"label","description"?}]}]}`.
+/// It returns `{"answers":{"id":"text or [skipped]"}}` or `{"skipped":true}`. The shorthand's
+/// single id is "question". A secret stays with the client. It should reply with [[REDACTED]],
+/// never log the answer. A stop requested by [[tool_core.Host.stop_after_step]] must end a
+/// program even if the program catches a tool error. Host.emit("todos", {"todos":[...]})
+/// replaces the session's checklist only after validating the whole call.
+///
+/// Intentional differences from Rust
+/// - Keep all question fields at the client boundary. Mask secret replies even from an old
+///   client. Dismissal, cancellation or a reply without an answer stops the program.
+/// - No durable Task mode. The retired built-in is always hidden. A bundled skill must
+///   actually pass discovery before it hides a bootstrap or marketplace installation.
+/// - Also confine a project's skills root to its workspace and pin each real skill directory.
+///   Reads reject hard links and unsupported handle checks. They require FileSys on macOS or
+///   Linux. Windows has no verified-handle implementation yet.
+/// - Inline images require decodable base64. Reject parent traversal, device and network
+///   references before icon lookup. No remote fetch. Text is at most 1 MiB, local icons
+///   256 KiB, inline data URLs 350 KiB. Agent lookup considers 256 entries per agents folder.
+/// - Parse YAML 1.2 with the workspace's parser. The first closing fence wins even in mixed
+///   line endings. Limit depth to 32, nodes and triggers to 16,384, alias expansions to 128
+///   and expanded metadata/trigger text to 1 MiB each. Reject duplicate keys and non-finite numbers.
+/// - A scan allows 8,192 entries across the skills roots and a 64 MiB budget for documents
+///   and catalog data. The plugin manager still discovers manifests and override files under
+///   its own rules. Loading instructions skips the optional UI metadata entirely.
+namespace interactive_tools
+
+/// Runs a call after the dispatcher's approval hook and [[tool_core.validate]].
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
+    needs { tool_core.Host, std.sys.Fs, tool_files.FileSys } fails { tool_core.Error } {
+    match name {
+        "AskUserQuestion" => ask(ctx, args)?
+        "todoWrite" => write_todos(args)?
+        "skill" => load_skill(ctx, args)?
+        _ => fail tool_core.error("Unknown interactive tool '${name}'.")
+    }
+}

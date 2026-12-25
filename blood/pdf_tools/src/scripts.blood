@@ -1,0 +1,176 @@
+/// Static storage only. Never invoke an action from an untrusted file. All file input here
+/// already came through checked reads. An object ID in a PDF cannot grant file access.
+namespace pdf_tools
+
+fn code_input(args: std.json.Value, files: Inputs) -> str fails { tool_core.Error } {
+    if args_present(args, "code") && args_present(args, "code_file") { fail tool_core.error("Give code or code_file, not both.") }
+    let code = if args_present(args, "code_file") {
+        std.text.from_utf8_slice(files.read(required(args, "code_file")?)?) catch { _ => fail tool_core.error("Not a UTF-8 script.") }
+    } else { required(args, "code")? }
+    if code.len() > 131072 { fail tool_core.error("The document script exceeds 128 KiB.") }
+    code
+}
+
+fn event_key(event: str) -> str fails { tool_core.Error } {
+    match std.text.lower(event) {
+        "validate" | "v" => "V", "keystroke" | "k" => "K", "calculate" | "c" => "C", "format" | "f" => "F",
+        "mouse_up" | "u" => "U", "mouse_down" | "d" => "D", "enter" | "e" => "E", "exit" | "x" => "X",
+        "focus" | "fo" => "Fo", "blur" | "bl" => "Bl", "action" | "a" => "A",
+        _ => fail tool_core.error("Unknown PDF widget event '$event'."),
+    }
+}
+
+fn Book.javascript(mut d: Book, code: str) -> u64 {
+    let a = d.link()
+    d.put_name(a, "S", "JavaScript")
+    d.put_text(a, "JS", code)
+    a
+}
+
+fn Book.field_event(mut d: Book, field_id: u64, event: str, code: str, remove: bool) fails { tool_core.Error } {
+    let key = event_key(event)?
+    if !remove && (code.is_empty() || code.len() > 131072) { fail tool_core.error("Give a nonempty field script under 128 KiB.") }
+    let action = if remove { 0u64 } else { d.javascript(code) }
+    if key == "K" || key == "F" || key == "C" || key == "V" {
+        let aa = d.child(field_id, "AA")?
+        d.set(aa, key, action)
+    } else {
+        let widgets = d.items(field_id, "Kids").to_vec()
+        if widgets.is_empty() { widgets.push(field_id) }
+        for w in widgets {
+            if key == "A" { d.set(w, key, action) }
+            else { let aa = d.child(w, "AA")?; d.set(aa, key, action) }
+        }
+    }
+}
+
+fn Book.field_scripts(mut d: Book, id: u64, scripts: std.json.Value) fails { tool_core.Error } {
+    if scripts.is_null() { return }
+    let .Object { keys, values } = scripts else { fail tool_core.error("'scripts' must map events to code.") }
+    if keys.len() > 12 { fail tool_core.error("Too many script events.") }
+    for i in 0..keys.len() {
+        let code = values[i].as_str() ?? ""
+        d.field_event(id, keys[i], code, values[i].is_null())?
+    }
+}
+
+fn Book.has_form_actions(d: Book, f: FormIndex) -> bool {
+    if d.get(d.root, "OpenAction") != 0 || d.get(d.root, "AA") != 0 || d.get(d.get(d.root, "Names"), "JavaScript") != 0 { return true }
+    for id in d.dict_values(d.form()) { if d.tag(id, "S") == "JavaScript" { return true } }
+    for (_, slot) in f.fields.entries_cloned() {
+        if d.get(slot, "A") != 0 || d.get(slot, "AA") != 0 { return true }
+        for kid in d.items(slot, "Kids") {
+            if d.get(kid, "A") != 0 || d.get(kid, "AA") != 0 { return true }
+        }
+    }
+    false
+}
+
+fn Book.named_objects(d: Book, branch: str) -> std.BTreeMap<str, u64> fails { tool_core.Error } {
+    let tree = d.get(d.get(d.root, "Names"), branch)
+    let answer = std.BTreeMap.new<str, u64>()
+    if tree == 0 { return answer }
+    let seen = std.BTreeMap.new<u64,bool>()
+    let pending: Vec<u64> = [tree]
+    let total: u64 = 0
+    while !pending.is_empty() {
+        let cur = pending.pop() ?? 0
+        if seen.contains(cur) { fail tool_core.error("Duplicate name tree node.") }
+        seen.insert(cur, true)
+        let list = d.items(cur, "Names")
+        let kids = d.items(cur, "Kids")
+        total += list.len + kids.len
+        if total > 50000 || list.len % 2 != 0 { fail tool_core.error("Invalid or oversized PDF name tree.") }
+        for i in 0..list.len/2 {
+            let k = d.value(list[2*i])
+            if k.len() > 4096 || answer.contains(k) { fail tool_core.error("Invalid or duplicate PDF name.") }
+            answer.insert(move k, list[2*i+1])
+        }
+        pending.append_copy(kids.to_vec())
+    }
+    answer
+}
+fn Book.update_names(mut d: Book, branch: str, entries: std.BTreeMap<str, u64>) fails { tool_core.Error } {
+    let names = d.child(d.root, "Names")?
+    if entries.is_empty() { d.set(names, branch, 0); return }
+    let tree = d.link()
+    let ids: Vec<u64> = []
+    for (key, value) in entries.entries_cloned() {
+        ids.push(d.string(key))
+        ids.push(value)
+    }
+    d.put_list(tree, "Names", move ids)
+    d.set(names, branch, tree)
+}
+
+fn Book.script_row(mut d: Book, rows: [u64], location: str, name: str, event: str, include: bool, mut out: Vec<std.json.Value>) fails { tool_core.Error } {
+    let todo = rows.to_vec()
+    let seen = std.BTreeMap.new<u64,bool>()
+    while !todo.is_empty() {
+        let id = todo.pop() ?? 0
+        if id == 0 || seen.contains(id) { continue }
+        seen.insert(id, true)
+        if seen.len() > 256 || out.len() > 500 { fail tool_core.error("Too many scripts.") }
+        let next = d.get(id, "Next")
+        if d.objects[next].kind == .Array { todo.append_copy(d.items(id,"Next").to_vec()) } else if next > 0 { todo.push(next) }
+        if d.tag(id, "S") != "JavaScript" { continue }
+        let row = loose.object([("where", jt(location)), ("name", jt(name)), ("event", jt(event))])
+        if include {
+            let js = d.get(id, "JS")
+            let source = if d.objects[js].kind == .Stream { std.text.from_utf8_lossy(d.unpack(js)?) } else { d.value(js) }
+            if source.len() > 65536 { fail tool_core.error("One script exceeds 64 KiB.") }
+            row = changed(row, "code", jt(source))
+        }
+        out.push(move row)
+    }
+}
+
+fn Book.read_scripts(mut d: Book, args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let catalog = d.root
+    let scripts: Vec<std.json.Value> = []
+    let source = flag(args, "source", false)
+    let named = d.named_objects("JavaScript")?
+    for (name, id) in named.entries_cloned() { d.script_row([id], "document", name, "named", source, mut scripts)? }
+    let first = d.get(catalog, "OpenAction")
+    d.script_row([first], "document", "", "open", source, mut scripts)?
+    let forms = d.form_index()?
+    let roots: Vec<(u64, str, str)> = [(catalog, "document", "")]
+    for p in 0..d.pages.len() { roots.push((d.pages[p], "page", "${p+1}")) }
+    for (name, id) in forms.fields.entries_cloned() { roots.push((id, "field", name.clone())) }
+    for (owner, kind, name) in roots {
+        for (key, id) in d.objects[d.get(owner, "AA")].entries.entries_cloned() {
+            d.script_row([id], kind, name, key, source, mut scripts)?
+        }
+        if kind == "field" {
+            let action = d.get(owner, "A")
+            d.script_row([action], kind, name, "action", source, mut scripts)?
+        }
+    }
+    let co = d.items(d.form(), "CO")
+    if co.len > 4096 { fail tool_core.error(TOO_BIG) }
+    loose.object([("scripts", loose.list(scripts)), ("calculation_order", loose.list([jt(d.text(id, "T")) for id in co])),
+        ("xfa", loose.flag(d.get(d.form(), "XFA") != 0))])
+}
+
+fn Book.scripts(mut d: Book, op: str, a: std.json.Value, inputs: Inputs) -> std.json.Value fails { tool_core.Error } {
+    if op == "scripts" { return d.read_scripts(a)? }
+    let remove = op == "remove_script" || flag(a, "remove", false)
+    let action = if remove { 0u64 } else { d.javascript(code_input(a, inputs)?) }
+    if op == "set_page_script" {
+        let index = d.page(a)?
+        let page = d.pages[index]
+        let aa = d.child(page, "AA")?
+        let event = required(a, "event")?
+        let key = match event { "open" => "O", "close" => "C", _ => fail tool_core.error("A page event is open or close.") }
+        d.set(aa, key, action)
+        return loose.object([("page", jn(index + 1)), ("event", jt(event)), ("removed", loose.flag(remove))])
+    }
+    let name = required(a, "name")?
+    if name.len() > 500 { fail tool_core.error("Keep a document script name shorter than 500 bytes.") }
+    let index = d.named_objects("JavaScript")?
+    if remove {
+        if index.remove(name).is_none() { fail tool_core.error("No document script named '$name'.") }
+    } else { index.insert(name.clone(), action) }
+    d.update_names("JavaScript", index)?
+    loose.object([("name", jt(name)), (if remove { "removed" } else { "set" }, loose.flag(true))])
+}

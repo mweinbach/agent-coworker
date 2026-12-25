@@ -1,0 +1,177 @@
+/// Single-revision PDF writer. Keeping indirect numbers stable also makes the ids returned
+/// by annotations.add and forms.add valid after saving. Old revisions and unreferenced
+/// streams never get copied.
+namespace pdf_tools
+
+struct OutputFile {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    offsets: Vec<u64>,
+    queue: Vec<u64> = [],
+    left: u64 = 2000000,
+}
+
+fn push_name(mut b: std.bytes.Bytes, name: str) {
+    b.push_byte('/')
+    for c in std.bytes.of_str(name) {
+        if c <= 32 || c >= 127 || c == '#' || c == '%' || c == '(' || c == ')' || c == '<' || c == '>'
+            || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' {
+            b.push_byte('#')
+            b.push_hex(c.to_u64(), 2, .Upper)
+        } else { b.push_byte(c) }
+    }
+}
+
+fn push_hex_string(mut b: std.bytes.Bytes, bytes: [u8]) {
+    b.push_byte('<')
+    for c in bytes { b.push_hex(c.to_u64(), 2, .Upper) }
+    b.push_byte('>')
+}
+
+fn OutputFile.ref_to(mut f: OutputFile, d: Book, slot: u64) {
+    let n = d.objects[slot].number
+    if f.offsets[n] == 0 { f.queue.push(slot); f.offsets[n] = 1 }
+    f.out.push_u64(n)
+    f.out.push_str(" ${d.objects[slot].generation} R")
+}
+
+fn OutputFile.entry(mut f: OutputFile, d: Book, slot: u64, depth: u64) fails { tool_core.Error } {
+    if depth > 64 || f.left == 0 || f.out.len() > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+    f.left -= 1
+    let o = d.objects[slot]
+    if depth > 0 && o.number != 0 { f.ref_to(d, slot); return }
+    match o.kind {
+        .Nil => f.out.push_str("null"),
+        .Name => push_name(mut f.out, o.word),
+        .String => {
+            if o.bytes.len() * 2 + f.out.len() > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+            push_hex_string(mut f.out, o.bytes)
+        },
+        .Token => f.out.push_str(o.word),
+        .Array => {
+            f.out.push_byte('[')
+            for value in o.values {
+                f.out.push_byte(' ')
+                f.entry(d, value, depth + 1)?
+            }
+            f.out.push_str(" ]")
+        },
+        .Dict | .Stream => {
+            f.out.push_str("<<")
+            for (key, value) in o.entries.entries_cloned() {
+                if key != "Length" || o.kind != .Stream {
+                    f.out.push_byte(' ')
+                    push_name(mut f.out, key)
+                    f.out.push_byte(' ')
+                    f.entry(d, value, depth + 1)?
+                }
+            }
+            if o.kind == .Stream {
+                if f.out.len() + o.bytes.len() > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+                f.out.push_str(" /Length ${o.bytes.len()} >>\nstream\n")
+                f.out.push_bytes(o.bytes)
+                f.out.push_str("\nendstream")
+            } else { f.out.push_str(" >>") }
+        },
+    }
+}
+
+fn Book.write(d: Book) -> Vec<u8> fails { tool_core.Error } {
+    if d.root == 0 || d.next_num > 2500000 || d.pages.is_empty() { fail tool_core.error("Cannot save this PDF.") }
+    let f = OutputFile { offsets: Vec.filled(d.next_num, 0u64) }
+    f.out.push_str("%PDF-1.7\n%")
+    f.out.push_bytes([0xe2, 0xe3, 0xcf, 0xd3, 10])
+    f.queue.push(d.root)
+    if d.info != 0 { f.queue.push(d.info) }
+    let i: u64 = 0
+    while i < f.queue.len() {
+        let slot = f.queue[i]
+        let n = d.objects[slot].number
+        if f.offsets[n] < 2 {
+            f.offsets[n] = f.out.len()
+            f.out.push_str("${d.id(slot)} obj\n")
+            f.entry(d, slot, 0)?
+            f.out.push_str("\nendobj\n")
+        }
+        i += 1
+    }
+    let start = f.out.len()
+    f.out.push_str("xref\n0 ${d.next_num}\n0000000000 65535 f \n")
+    for ix in 1..f.offsets.len() {
+        let at = f.offsets[ix]
+        if at == 0 { f.out.push_str("0000000000 00000 f \n") }
+        else {
+            let digits = "$at"
+            for _ in digits.len()..10 { f.out.push_byte('0') }
+            f.out.push_str("$digits ")
+            let .Some(slot) = d.refs.get_cloned(ix) else { fail tool_core.error("Dangling object number in PDF cross reference table.") }
+            let generation = "${d.objects[slot].generation}"
+            for _ in generation.len()..5 { f.out.push_byte('0') }
+            f.out.push_str("$generation n \n")
+        }
+    }
+    f.out.push_str("trailer\n<< /Size ${d.next_num} /Root ${d.id(d.root)} R")
+    if d.info != 0 { f.out.push_str(" /Info ${d.id(d.info)} R") }
+    f.out.push_str(" >>\nstartxref\n$start\n%%EOF\n")
+    if f.out.len() > INPUT_LIMIT { fail tool_core.error("The edited PDF would exceed 100 MiB.") }
+    f.out.into_vec()
+}
+
+/// Decode only the bytes actually consumed by a call, charging repeated references too.
+fn Book.unpack(mut d: Book, slot: u64) -> Vec<u8> fails { tool_core.Error } {
+    if d.objects[slot].kind != .Stream { fail tool_core.error("This PDF object is not a stream.") }
+    if d.get(slot, "F") != 0 { fail tool_core.error("External PDF streams are refused.") }
+    let filter = d.get(slot, "Filter")
+    let name = if d.objects[filter].kind == .Array && d.objects[filter].values.len() == 1 {
+        d.name_of(d.objects[filter].values[0])
+    } else { d.name_of(filter) }
+    let raw = d.objects[slot].bytes.view_of()
+    let cap = std.num.min(STREAM_LIMIT, OUTPUT_LIMIT - d.decoded)
+    let data: Vec<u8> = if filter == 0 {
+        if raw.len() > cap { fail tool_core.error(TOO_BIG) }
+        raw.to_vec()
+    } else if name == "FlateDecode" || name == "Fl" {
+        if d.dim(d.get(slot, "DecodeParms"), "Predictor") > 1 { fail tool_core.error("Unsupported PDF predictor.") }
+        std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options { max_out: cap, max_blocks: 1000000 }) catch { _ => fail tool_core.error("Invalid or oversized compressed PDF stream.") }
+    } else { fail tool_core.error("Unsupported PDF stream filter /$name.") }
+    d.decoded += data.len()
+    data
+}
+
+fn Book.contents(mut d: Book, page: u64) -> Vec<u8> fails { tool_core.Error } {
+    let at = d.get(page, "Contents")
+    if at == 0 || d.objects[at].kind == .Nil { return [] }
+    if d.objects[at].kind == .Stream { return d.unpack(at)? }
+    if d.objects[at].kind != .Array { fail tool_core.error("Invalid page contents.") }
+    let b = std.bytes.Bytes.new()
+    for i in 0..d.objects[at].values.len() {
+        let stream = d.objects[at].values[i]
+        let data = d.unpack(stream)?
+        if b.len() + data.len() >= STREAM_LIMIT { fail tool_core.error(TOO_BIG) }
+        b.push_bytes(data)
+        b.push_byte('\n')
+    }
+    b.into_vec()
+}
+
+fn Book.set_contents(mut d: Book, page: u64, move data: Vec<u8>) {
+    let stream = d.stream(move data)
+    d.set(page, "Contents", stream)
+}
+
+fn Book.overlay(mut d: Book, page: u64, code: str, under: bool) fails { tool_core.Error } {
+    let contents = d.get(page, "Contents")
+    let streams: Vec<u64> = []
+    let extra = d.stream(std.bytes.of_str(code))
+    if under { streams.push(extra) }
+    if contents != 0 {
+        let push = d.stream(std.bytes.of_str("q\n"))
+        streams.push(push)
+        if d.objects[contents].kind == .Stream { streams.push(contents) }
+        else if d.objects[contents].kind == .Array { streams.append_copy(d.objects[contents].values) }
+        else { fail tool_core.error("Invalid /Contents on this page.") }
+        let pop = d.stream(std.bytes.of_str("\nQ\n"))
+        streams.push(pop)
+    }
+    if !under { streams.push(extra) }
+    d.put_list(page, "Contents", move streams)
+}

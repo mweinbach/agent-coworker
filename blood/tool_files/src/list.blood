@@ -1,0 +1,72 @@
+namespace tool_files
+
+/// Names only, including names of links, for a trusted canonical directory such as a skill catalog.
+/// For paths from the model always use [[list]].
+pub fn list_names(dir: str, limit: u64) -> Vec<str> needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    if dir.len() > MAX_PATH || dir.contains("\0") || !std.path.is_abs(dir) { fail tool_core.error("Invalid folder path.") }
+    let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) catch { e => fail io("list", dir, e.kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = stat_open(fd)?
+    if st.kind != .Dir || real_name(fd)? != dir { fail tool_core.error("'$dir' is not a real folder.") }
+    let names: Vec<str> = []
+    let base = std.sys.DirSeek { pos: 0 }
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(CHUNK, 0)
+    // The kernel supplies at least one record per nonempty page. This also bounds a folder changing
+    // while it is being listed and records with names that aren't UTF-8.
+    let max_names = std.num.min(limit, 100_000)
+    let seen: u64 = 0
+    loop {
+        tool_core.check_cancelled()?
+        let n = names_block(fd, mut buffer.slice_mut(0, CHUNK), mut base)?
+        if n == 0 { break }
+        let layout = std.sys.dirent_layout()
+        let start: u64 = 0
+        while start < n {
+            let raw = buffer.view_of()
+            if n - start <= layout.name_at { fail tool_core.error("Incomplete directory entry.") }
+            let size = raw[start + 16].to_u64() | (raw[start + 17].to_u64() << 8)
+            if size <= layout.name_at || size > n - start { fail tool_core.error("Malformed directory entry.") }
+            let at = start + layout.name_at
+            let end = std.bytes.find_byte(raw, at, start + size, 0)
+            start += size
+            if end == at || end == start { fail tool_core.error("Malformed directory entry.") }
+            seen += 1
+            if seen > max_names + 2 { fail tool_core.error("Too many entries in '$dir'.") }
+            let .Ok(name) = try std.bytes.to_str(raw[at..end]) else { continue }
+            if name == "." || name == ".." || name.contains("/") { continue }
+            if names.len() == max_names { fail tool_core.error("Too many entries in '$dir'.") }
+            names.push(name)
+        }
+    }
+    if real_name(fd)? != dir || (try std.sys.Fs.lstat(dir)) != .Ok(st) { fail changed(dir) }
+    names
+}
+
+/// Visible, regular children of a canonical [[read_path]], without following links.
+pub fn list(ctx: tool_core.Context, path: str, limit: u64) -> Vec<std.sys.DirEntry> needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let dir = read_path(ctx, path)?
+    if dir != path { fail link_error(path) }
+    let folder = directory(dir, false)?
+    defer std.sys.Fs.close_quiet(move folder)
+    let before = stat_open(folder)?
+    let hidden = hidden_roots(ctx)
+    let entries: Vec<std.sys.DirEntry> = []
+    for name in list_names(dir, limit)? {
+        tool_core.check_cancelled()?
+        if name.starts_with(".cowork-stage-") && name.ends_with(".tmp") { continue }
+        let child = config.join(dir, name)
+        if child.len() > MAX_PATH || hidden.any({ root => under_any_case(child, root) }) { continue }
+        if (ctx.strictness.scoped || !ctx.targets.is_empty() || in_home(ctx, child)) && (try check_read(ctx, child)).is_err() { continue }
+        let .Ok(.Some(meta)) = try pinned_entry(folder, name) else { continue }
+        if !(meta.kind == .Dir || (meta.kind == .File && meta.nlink == 1)) { continue }
+        entries.push(std.sys.DirEntry { name: name.clone(), kind: meta.kind })
+    }
+    if read_path(ctx, dir)? != dir || real_name(folder)? != dir || stat_open(folder)? != before { fail changed(dir) }
+    entries
+}

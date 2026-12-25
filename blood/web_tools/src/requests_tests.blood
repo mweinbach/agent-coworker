@@ -1,0 +1,57 @@
+namespace web_tools
+
+fn search_args(text: str) -> std.json.Value fails { std.json.Bad, tool_core.Error } {
+    let raw = std.json.Value.parse(text)?
+    tool_core.validate(search_definition().parameters, prepare("webSearch", raw))?
+}
+
+test "Exa type and category, default mode, news alias and Parallel excerpts match Rust" {
+    let args = search_args(r#"{"searchQuery":"  latest   sdk\tchangelog ","numResults":3}"#)?
+    let q = Query.read(args)?
+    assert q.text == "latest sdk changelog"
+    assert loose.same(exa_body(q, args), std.json.Value.parse(r#"{
+        "query":"latest sdk changelog","numResults":3,"type":"auto","contents":{"highlights":{"maxCharacters":2500}}
+    }"#)?)
+    let deep = search_args(r#"{"query":"latest nvidia news", "category":"news article", "type":"deep", "maxResults":30}"#)?
+    let out = exa_body(Query.read(deep)?, deep)
+    assert loose.text_at(out, "category") == .Some("news")
+    assert loose.text_at(out, "type") == .Some("deep")
+    assert loose.count_at(out, "numResults") == .Some(20)
+    let parallel = Query.read(search_args(r#"{"query":" latest parallel search updates ","maxResults":2}"#)?)?
+    assert loose.same(parallel_body(parallel), std.json.Value.parse(r#"{
+        "objective":"latest parallel search updates","search_queries":["latest parallel search updates"],
+        "mode":"agentic","max_results":2,"excerpts":{"max_chars_per_result":2500,"max_chars_total":5000}
+    }"#)?)
+}
+
+test "Perplexity web and image bodies and limits" {
+    let args = search_args(r#"{"query":"  battery   recycling policy ", "searchType":"fast", "maxResults":5, "includeDomains":["energy.gov"], "excludeDomains":["reddit.com"], "recency":"month", "country":"us", "type":"deep", "category":"news"}"#)?
+    let query = Query.read(args)?
+    assert loose.same(perplexity_body(query, args)?, std.json.Value.parse(r#"{
+        "query":"battery recycling policy","max_results":5,"max_tokens_per_page":1024,"search_type":"fast",
+        "search_domain_filter":["energy.gov","-reddit.com"],"search_recency_filter":"month","country":"US"
+    }"#)?)
+    assert (try image_body(query, args, "mock")).is_err()
+    let img = search_args(r#"{"query":"photo","search_type":"image","maxResults":8,"excludeDomains":["gettyimages.com"],"imageFormats":["jpeg","png"],"safeSearch":true}"#)?
+    let ask = image_body(Query.read(img)?, img, "mock")?
+    assert loose.same(ask.get("tools")?.at(0)?, std.json.Value.parse(r#"{
+        "type":"image_search","max_results":8,"filters":{"domain_filter":["-gettyimages.com"],"format_filter":["jpeg","png"],"safe_search":true}
+    }"#)?)
+    assert ask.get("tool_choice")?.get("type")?.as_str() == .Some("image_search")
+}
+
+test "query aliases, whitespace and bounds" {
+    let q = search_args(r#"{"q":"   🎈\n apples \t sunrise  ","prompt":"second","numResults":10,"maxResults":4,"include_images":true}"#)?
+    assert Query.read(q)?.text == "🎈 apples sunrise"
+    assert Query.read(q)?.max_results == 4 && Query.read(q)?.with_pictures
+    for key in ["q", "text", "searchQuery", "prompt"] {
+        assert Query.read(prepare("webSearch", loose.object([(key.clone(), loose.text("one"))])))?.text == "one"
+    }
+    for bad in [" ", "x\u{01}y", std.text.repeat("✨", 1001)] {
+        assert (try Query.read(loose.object([("query", loose.text(bad))]))).is_err()
+    }
+    for invalid in [r#"{"query":"x","type":"keyword"}"#, r#"{"query":"x","category":"blog"}"#] {
+        let rejected: Option<std.json.Value> = try search_args(invalid)
+        assert rejected.is_none()
+    }
+}

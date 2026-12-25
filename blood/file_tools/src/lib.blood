@@ -1,0 +1,42 @@
+/// `file_tools` ports read, write, edit, glob and grep from `cowork-tools`. The dispatcher validates
+/// the arguments and runs reads in parallel. It serializes write and edit with other mutations.
+///
+/// Limits and differences from Rust
+///
+/// - A text read stops at the size seen on entry, even if the file keeps growing. Documents
+///   use checked bytes (100 MiB maximum) without password prompts or permission overrides.
+///   Explicit OpenDocument presentations also yield text. Write and edit refuse those formats.
+/// - Searches and ignore files share the turn's read policy. Grep does not follow .git pointers
+///   or git config includes. The Blood regex engine and path matcher can differ from grep-regex
+///   and globset on unusual classes, grouping, repetition and syntax errors. A pattern can take
+///   16 KiB and a glob can have 256 components.
+/// - Traversal allows 100,000 entries per folder, 32 MiB of pending directories in glob and
+///   64 MiB of pending entries in grep. Active ignore files share 1 MiB and 16,384 rules.
+/// - Grep's 10 MiB output bound also limits a single input line, even without a match. Grep
+///   checks its deadline between chunks, lines and directory entries. A single match, parser
+///   call or blocking filesystem operation can run past that deadline.
+namespace file_tools
+
+/// Strings can include significant whitespace. In particular, an edit may delete text.
+fn required_text(args: std.json.Value, name: str) -> str fails { tool_core.Error } {
+    loose.string_at(args, name) ?? fail tool_core.error("$name is required")
+}
+
+fn flag_at(args: std.json.Value, name: str, default: bool) -> bool {
+    let .Some(v) = args.get_view(name) else { return default }
+    v.as_bool() ?? default
+}
+
+/// The dispatcher first applies aliases, the tool hook and tool_core.validate with the
+/// corresponding schema in [[definitions]]. File authorization still runs at the point of use.
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_core.Host, tool_files.FileSys, PdfText } fails { tool_core.Error } {
+    match name {
+        "read" => read(ctx, args)?
+        "write" => write(ctx, args)?
+        "edit" => edit(ctx, args)?
+        "glob" => glob(ctx, args)?
+        "grep" => grep(ctx, args)?
+        _ => fail tool_core.error("Unknown file tool '$name'.")
+    }
+}

@@ -1,0 +1,147 @@
+namespace memory_tools
+
+test "links and oversized or invalid files cannot replace an entry or its index" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let s = AdvancedMemoryStore.for_context(ctx)
+        let good = create_sample(s, "keep", "stay")?
+        let dir = s.resolve_scope_dir("workspace", .None)?
+        let elsewhere = config.join(tmp.path(), "elsewhere")
+        std.sys.Fs.make_dir_all(elsewhere)?
+        let untouched = config.join(elsewhere, "unrelated.md")
+        std.sys.write_text(untouched, "private")?
+        for name in ["bad.md", "note.md", "linked.md"] {
+            std.sys.Fs.symlink(untouched, config.join(dir, name))?
+        }
+        let huge = config.join(dir, "huge.md")
+        std.sys.write_text(huge, std.text.repeat("z", MAX_MEMORY_FILE_BYTES + 1))?
+        std.sys.Fs.write(config.join(dir, "broken.md"), [0xff, 0xfe, 0xf7])?
+        let seen = s.list_entries_in_dir(dir, "workspace")?
+        assert seen.len() == 1 && seen[0] == good
+        for blocked in ["bad", "note", "huge", "broken"] {
+            assert (try create_sample(s, blocked, "cannot overwrite")).is_err()
+        }
+        let index = config.join(dir, MEMORY_INDEX_FILE)
+        std.sys.Fs.remove(index)?
+        std.sys.Fs.symlink(untouched, index)?
+        assert (try s.refresh_index("workspace", .None)).is_err()
+        assert (try s.delete_entry("workspace", .None, "keep")).is_err()
+        assert (try create_sample(s, "keep", "replaced")).is_err()
+        assert note_at(s, dir, "keep")?.body == "stay"
+        assert !s.delete_entry("workspace", .None, "bad")?
+        assert std.sys.Fs.lstat(config.join(dir, "bad.md"))?.kind == .Symlink
+        let global = s.resolve_scope_dir("global", .None)?
+        std.sys.Fs.symlink(elsewhere, global)?
+        assert s.list_entries_in_dir(global, "global")?.is_empty()
+        assert (try s.delete_entry("global", .None, "unrelated")).is_err()
+        assert (try s.upsert_entry("global", .None, "unrelated", AdvancedMemoryInput { name: "bad", description: "", memory_type: "", body: "bad" })).is_err()
+        assert s.list_folders()?.len() == 1
+        assert std.sys.Fs.read_text(untouched)? == "private"
+        assert !std.sys.Fs.exists(config.join(elsewhere, MEMORY_INDEX_FILE))?
+    }
+}
+
+test "a linked memories root cannot disclose even regular files or accept an index" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-root-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let store = AdvancedMemoryStore.for_context(ctx)
+        let global = store.resolve_scope_dir("global", .None)?
+        let outside = config.join(ctx.cwd, "data")
+        std.sys.Fs.make_dir_all(config.join(outside, "_global"))?
+        std.sys.write_text(config.join(outside, "_global/x.md"), "elsewhere")?
+        std.sys.Fs.make_dir_all(ctx.cowork_home)?
+        std.sys.Fs.symlink(outside, store.memories_base_dir())?
+        assert store.list_entries_in_dir(global, "global")?.is_empty()
+        assert (try store.refresh_index("global", .None)).is_err()
+        assert (try store.delete_entry("global", .None, "x")).is_err()
+        assert !std.sys.Fs.exists(config.join(outside, "_global/MEMORY.md"))?
+        assert std.sys.Fs.read_text(config.join(outside, "_global/x.md"))? == "elsewhere"
+    }
+}
+
+test "honor the TS creation cap but keep old files editable and deletable" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-full")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let s = AdvancedMemoryStore.for_context(ctx)
+        let dir = s.resolve_scope_dir("workspace", .None)?
+        std.sys.Fs.make_dir_all(dir)?
+        for i in 0..MAX_MEMORY_ENTRIES_PER_DIR { std.sys.write_text(config.join(dir, "n${i}.md"), "still here")? }
+        let failed = try create_sample(s, "last", "new")
+        assert failed.is_err()
+        assert !std.sys.Fs.exists(config.join(dir, "last.md"))?
+        let saved = create_sample(s, "n0", "updating at 200 is fine")?
+        assert saved.body == "updating at 200 is fine"
+        assert s.delete_entry("workspace", .None, "n1")?
+        assert create_sample(s, "last", "changed")?.slug == "last"
+        assert s.list_entries_in_dir(dir, "workspace")?.len() == MAX_MEMORY_ENTRIES_PER_DIR
+        assert !std.sys.Fs.read_text(config.join(dir, MEMORY_INDEX_FILE))?.contains("`n1`")
+    }
+}
+
+test "strict UTF-8 size limit includes quoting and metadata and leaves no oversized artifact" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-max-bytes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let s = AdvancedMemoryStore.for_context(ctx)
+        let payload = std.text.repeat("🐈", MAX_MEMORY_FILE_BYTES / 4)
+        let dir = s.resolve_scope_dir("workspace", .None)?
+        let raw = config.join(dir, "large.md")
+        assert (try create_sample(s, "large", payload)).is_err()
+        assert !std.sys.Fs.exists(raw)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(raw, payload)?
+        assert note_at(s, dir, "large")?.body == payload
+        assert (try create_sample(s, "large", payload)).is_err()
+        assert std.sys.Fs.read_text(raw)? == payload
+    }
+}
+
+test "frontmatter is bounded and a broken or cut header has a deterministic body" {
+    let source = "---\r\nname: \"Line: 1\"\r\ndescription: >-\r\n  First\r\n  line\r\nmetadata:\r\n  type: feedback\r\n  originSessionId: legacy\r\n---\r\n\r\n 😀 \r\n"
+    for end in 0..source.len() + 1 {
+        if !source.is_char_boundary(end) { continue }
+        let note = parse_entry("Title", "workspace", source[0..end], std.time.Timestamp { ns: 0 })
+        assert note.memory_type != "" && note.updated_at == "1970-01-01T00:00:00.000Z"
+    }
+    let e = parse_entry("title", "workspace", source, std.time.Timestamp { ns: 0 })
+    assert e.name == "Line: 1" && e.description == "First line"
+    assert e.memory_type == "feedback" && e.origin_session_id == .Some("legacy") && e.body == "😀"
+    let weird = parse_entry("a", "workspace", "---\nname: Good\nmetadata: not-a-map\n---\n\nv", std.time.Timestamp { ns: 0 })
+    assert weird.name == "Good" && weird.memory_type == "note"
+    let cycle = parse_entry("b", "workspace", "---\nname: &n [*n]\nmetadata:\n  type: *n\n---\n\nok", std.time.Timestamp { ns: 0 })
+    assert cycle.memory_type == "note" && cycle.name == "b" && cycle.body == "ok"
+    let nested = std.text.repeat("[", 512)
+    let too_deep = parse_entry("d", "workspace", "---\nname: ${nested}\n---\n\nok", std.time.Timestamp { ns: 0 })
+    assert too_deep.body == "ok"
+    let invalid = "---\nname: broken\nbody still belongs here\n"
+    assert parse_entry("f", "workspace", invalid, std.time.Timestamp { ns: 0 }).body == invalid.trim()
+}
+
+test "a substituted shared home cannot redirect any tool to a different synthetic account" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-root-changed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fixture_context(tmp.path())?
+        let other = config.join(tmp.path(), "other")
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.Fs.symlink(other, ctx.cowork_home)?
+        let write = parsed(r#"{"action":"write","scope":"global","key":"note","content":"no"}"#)
+        let create = parsed(r#"{"action":"create","name":"No","body":"no"}"#)
+        assert (try run(ctx, "memory", write)).is_err()
+        assert (try run(ctx, "manageMemory", create)).is_err()
+        assert (try run(ctx, "readPastConversation", parsed("{}"))).is_err()
+        assert std.sys.Fs.list(other)?.is_empty()
+        let store = AdvancedMemoryStore.for_context(ctx)
+        assert (try store.list_folders()).is_err()
+    }
+}

@@ -33,7 +33,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 6 | The rest of `cowork-providers` | 83,400 |
 | 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp`. Done | 50,800 |
 | 7b | `cowork-office`. Done | 258,800 |
-| 7c | `cowork-tools`. Needs 7a and 7b | 48,000 |
+| 7c | `cowork-tools`. Done. Live sessions follow in step 8 | 48,000 |
 | 8 | `cowork-harness`, `cowork-server` | 183,400 |
 | 9 | `cowork-cli`, `cowork-release` | 7,500 |
 | 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest, except the Office editors, which need 7b | 257,100 |
@@ -308,6 +308,38 @@ The MCP client is ported, in `blood/mcp_core` (the rules), `blood/mcp_files` (co
 - It works with real servers on macOS: Claude Code's (`claude mcp serve`), and the examples of the official TypeScript SDK 1.32.3 over HTTP and SSE, with a login in the browser, a question to the user and a task. Not tried: a real server of the 2026-07-28 generation, a login from a real provider, and `npx` on Windows.
 
 Done when the sandbox tests pass on macOS and Linux, the tool tests give the same output, and Office files come out of an edit the same in both versions.
+
+### 7c. The tools
+
+The packages for `cowork-tools` build in this order. A turn has one catalog and one policy. The same checks apply to a direct call, a call from a program, a call from an MCP client and a call from a provider's own code.
+
+| Package | What moves here |
+| --- | --- |
+| `tool_core` | Arguments and schemas, the turn's policy, approvals, cancellation, answers and media |
+| `tool_files` | Who may read or change a path, checked opens and changes, file versions, locks and long results in the scratchpad |
+| `pdf_tools` | PDF text, pictures, search, changes and export. Rust uses Darkline |
+| `office_tools`, `macro_tools` | Word documents, workbooks, macros, slides and PDF from Office. Use the built-in editors. Only the user can grant an exception for a protected file |
+| `file_tools` | Text and image reads, text encodings, document text, write, edit, glob and grep |
+| `shell_tools` | Bash, with the runtime prepared by `runtimes` and the turn's policy from `sandbox` |
+| `web_tools` | Reading pages, downloads and web search |
+| `mcp_tools` | MCP server tools, their names, permissions and answers. Keep the connections from step 7a |
+| `program_tools` | `codeMode`, `codeModeWait`, `toolSearch`, `toolCall` and the bridge from `js_vm` to the catalog |
+| `interactive_tools`, `html_tools` | Questions, todos, skills, HTML artifacts and previews. Use `visualization` to check drawings |
+| `agent_tools`, `workflow_tools` | Threads, agents, Git worktrees, saved workflows, calls from programs and the replay journal |
+| `memory_tools` | Memories and past conversations with the permissions of the current workspace, using `storage` |
+| `tool_catalog` | Session and role filters, names, parallel read scheduling and the instructions and settings for the step's actual tool plan |
+| `tools` | Combine definitions, perform the checks and route direct and nested calls through the same registry |
+
+The 61 built-in entries include separate thread operations and both memory configurations. Each session sees only the ones it may call. The plan adds its own helpers. There is no durable Task mode. See the Rust comparisons in [the Blood README](../blood/README.md#compare-the-tools-with-rust) and the decisions at the top of each package's main module. These are package tests. No model account, live browser or desktop session is needed to run them.
+
+#### What the harness supplies
+
+1. Start with `tool_core.Context` from trusted paths, the profile's limits, the workspace sandbox, the role and the current session. Supply the environment prepared by `runtimes`. The host owns any provider and tool API credentials. Keep model arguments separate. It also supplies the read/write roots, file versions, output directory, skills and memory settings. Pass `Features` for the services this turn can reach.
+2. Provide `tools.Effects`. Use the sandbox state for this turn and the shared MCP servers from 7a. Keep the setup with the workspace and the user's trust decision. Close the session's connections at shutdown. Supply approvals, events, interruption and questions through `tool_core.Host`. Send artifacts and previews through `html_tools`. A search session gets only the user's configured search keys. Attach `mcp_tools.Session` to this turn's confirmations, model and cost tracker.
+3. Call `tools.with_turn` once for the lifetime of the tools. The turn exposes the model's offer, the description for settings, connected servers and notes. Treat server instructions and file contents as untrusted. Use `Turn.attach` once on each fresh request. It supplies a single tools section and filters the provider's own MCP options. Rebuild the plan after a refusal or change of model or policy. See [tool calling](blood-tool-calling.md).
+4. Supply unique call IDs and bounded parsed inputs. Pass ordinary calls to `Turn.replies` in request order. Use `Turn.provider_call` only for nested calls the provider identified outside the model's arguments. Forward invocation events and the status of every reply. Honor a stopped turn, including a dismissed question from a program. `Turn.activated`, `pending` and `cancel` belong to that same turn. Returning joins the worker, including a program with an uncollected result.
+5. Install `office_tools.Access` at the user interface. Ask privately for each password or restricted operation, specific to the source the user saw. Keep passwords out of arguments, events, VM state and model replies. A save or export can need a second decision. See [the Office caller's responsibilities](blood-office.md). Keep `NoAccess` when nobody can answer.
+6. Step 8 owns delivery of thread commands and agent events, resolution of the actual workspace and Git roots, children and their cancellation, routing, budget and charging through `agent_tools` and `workflow_tools.Control`. Omit unavailable definitions. Use the memory store and the filtered skill index of the same session when building prompts and saving history. Client event delivery, the inference loop and persistence are still harness work. Settings and the native preview window are app work.
 
 ### 8. Harness and server
 

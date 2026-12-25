@@ -1,0 +1,193 @@
+namespace workflow_tools
+
+pub const MAX_TERMINAL_RUNS: u64 = 20
+priv const MAX_LOGS: u64 = 500
+priv const MAX_ERROR_CHARS: u64 = 4_000
+
+/// Used on the harness' retained vector. Preserve insertion order and every still-active run.
+pub fn retain_progress(mut runs: Vec<protocol.WorkflowRun>, incoming: protocol.WorkflowRun) {
+    let out: Vec<protocol.WorkflowRun> = []
+    let terminal: u64 = 0
+    let found = false
+    for i in 0..runs.len() {
+        if runs[i].run_id == incoming.run_id {
+            if found { continue }
+            runs[i] = incoming.clone()
+            found = true
+        }
+        if runs[i].outcome.is_some() { terminal += 1 }
+    }
+    if !found {
+        runs.push(incoming.clone())
+        if incoming.outcome.is_some() { terminal += 1 }
+    }
+    if terminal <= MAX_TERMINAL_RUNS { return }
+    let discard = terminal - MAX_TERMINAL_RUNS
+    for row in runs {
+        if discard > 0 && row.outcome.is_some() {
+            discard -= 1
+        } else { out.push(row.clone()) }
+    }
+    runs = move out
+}
+
+priv fn valid_cost(cost: f64) -> bool { std.f64.is_finite(cost) && cost > 0.0 }
+
+fn Budget.available(b: Budget) -> Option<f64> {
+    let .Some(cap) = b.stop_at_usd else { return .None }
+    if !std.f64.is_finite(cap) || !std.f64.is_finite(b.current_usd) { return .Some(0.0) }
+    .Some(std.num.max(0.0, cap - std.num.max(0.0, b.current_usd)))
+}
+
+pub fn concurrency(configured: u64) -> u64 {
+    if configured == 0 { 12 } else { std.num.min(configured, 16) }
+}
+
+struct Ledger {
+    progress: protocol.WorkflowRun,
+    name: Option<str>,
+    dry: bool,
+    budget: Option<f64>,
+    stopped: bool,
+    description: str = "",
+    last_flush: u64 = 0,
+    dirty: bool = false,
+    error_chars: u64 = 0,
+}
+
+fn Ledger.new(run_id: str, expected: Option<str>, dry: bool, limit: Budget) -> Ledger {
+    Ledger {
+        progress: protocol.WorkflowRun {
+            run_id: run_id.clone(), name: "workflow", phases: [], current_phase: .None, agents: [],
+            logs: [], spent_usd: 0.0, error: .None, outcome: .None,
+        },
+        name: expected.clone(), dry, budget: limit.available(), stopped: limit.stop_triggered || limit.available() == .Some(0.0),
+    }
+}
+
+fn Ledger.meta(mut s: Ledger, meta: js_vm.WorkflowMeta) fails { js_vm.WorkflowBridgeError } {
+    if s.name is .Some(want) && want != meta.name {
+        fail js_vm.WorkflowBridgeError {
+            message: "workflow filename/name mismatch: expected meta.name \"$want\", found \"${meta.name}\"",
+        }
+    }
+    for item in meta.phases {
+        if std.text.char_count(item) > 200 { fail js_vm.WorkflowBridgeError { message: "phase names must fit the 200-character event limit" } }
+    }
+    s.progress.name = meta.name.clone()
+    s.progress.phases = meta.phases.clone()
+    s.description = meta.description.clone()
+}
+
+fn Ledger.phase_error(s: Ledger, title: str) -> Option<str> {
+    if s.progress.phases.contains(title) { return .None }
+    let values = if s.progress.phases.is_empty() { "(none)" } else { std.text.join(s.progress.phases, ", ") }
+    .Some("unknown phase \"$title\"; meta.phases declares: $values")
+}
+
+fn Ledger.charge(mut s: Ledger, cost: Option<f64>) needs { Control } {
+    let .Some(usd) = cost else { return }
+    if !valid_cost(usd) { return }
+    Control.record_cost(usd)
+    let total = s.progress.spent_usd + usd
+    if !std.f64.is_finite(total) {
+        s.stopped = true
+        return
+    }
+    s.progress.spent_usd = total
+    if s.budget is .Some(cap) && total >= cap { s.stopped = true }
+}
+
+fn Ledger.blocks(s: Ledger) -> bool needs { Control } {
+    if s.stopped { return true }
+    let b = Control.budget()
+    b.stop_triggered || b.available() == .Some(0.0)
+}
+
+fn Ledger.log(mut s: Ledger, msg: str) needs { tool_core.Host, std.sys.Clock } {
+    if s.progress.logs.len() < MAX_LOGS {
+        s.progress.logs.push(clipped(msg, 2000))
+        s.notify(false)
+    }
+}
+
+/// A single isolate can issue 1,000 agent calls and 500 log calls before yielding. Snapshot
+/// at most every 50 ms while they accumulate, always at a phase, first start and terminal state.
+fn Ledger.notify(mut s: Ledger, flush: bool) needs { tool_core.Host, std.sys.Clock } {
+    if s.dry { return }
+    let now = std.sys.Clock.now()
+    if !flush && s.last_flush > 0 && now >= s.last_flush && now - s.last_flush < 50_000_000 {
+        s.dirty = true
+        return
+    }
+    s.last_flush = now
+    s.dirty = false
+    tool_core.Host.emit("workflow_progress", trusted(s.progress))
+}
+
+fn Ledger.push(mut s: Ledger, label: str, phase: Option<str>) -> u64 needs { tool_core.Host, std.sys.Clock } {
+    let index = s.progress.agents.len()
+    s.progress.agents.push(protocol.WorkflowRunAgent {
+        index, label: label.clone(), phase: phase.clone(), state: .Queued, agent_id: .None, usd_cost: .None, error: .None,
+    })
+    s.notify(index == 0)
+    index
+}
+
+fn Ledger.failed(mut s: Ledger, index: u64, message: str) {
+    if index >= s.progress.agents.len() { return }
+    s.progress.agents[index].state = .Errored
+    let available = 256_000 - s.error_chars
+    let error = clipped(message, std.num.min(available, MAX_ERROR_CHARS))
+    s.error_chars += std.text.char_count(error)
+    if !error.is_empty() { s.progress.agents[index].error = .Some(move error) }
+}
+
+fn Ledger.end(mut s: Ledger, outcome: protocol.WorkflowRunOutcome, message: Option<str>) needs { tool_core.Host, std.sys.Clock } {
+    if s.progress.outcome.is_some() { return }
+    s.progress.outcome = .Some(outcome)
+    if message is .Some(e) {
+        s.progress.error = .Some(clipped(e, MAX_ERROR_CHARS))
+        for row in mut s.progress.agents {
+            if row.state is .Queued | .Running { row.state = .Errored }
+        }
+    }
+    s.notify(true)
+}
+
+@derive(wire.Json)
+priv struct Summary {
+    @wire.Json(always_json: "true") ok: () = (),
+    run_id: str,
+    script_hash: str,
+    name: str,
+    description: str,
+    phases: Vec<str>,
+    agent_count: u64,
+    cached_count: u64,
+    errored_count: u64,
+    spent_usd: f64,
+    duration_ms: u64,
+    result: std.json.Value,
+    logs: Vec<str>,
+    @wire.Json(optional) resumed_from_run_id: Option<str>,
+    @wire.Json(optional) definition: Option<Definition>,
+}
+
+fn Ledger.summary(
+    s: Ledger, script_hash: str, duration_ms: u64, result: std.json.Value, resume: Option<str>, source: Option<Definition>,
+) -> std.json.Value {
+    let cached: u64 = 0
+    let errors: u64 = 0
+    for agent in s.progress.agents {
+        if agent.state == .Cached { cached += 1 }
+        if agent.state == .Errored { errors += 1 }
+    }
+    trusted(Summary {
+        run_id: s.progress.run_id.clone(), script_hash: script_hash.clone(), name: s.progress.name.clone(),
+        description: s.description.clone(), phases: s.progress.phases.clone(), agent_count: s.progress.agents.len(),
+        cached_count: cached, errored_count: errors, spent_usd: s.progress.spent_usd,
+        duration_ms, result: result.clone(), logs: s.progress.logs.clone(), resumed_from_run_id: resume.clone(),
+        definition: source.clone(),
+    })
+}

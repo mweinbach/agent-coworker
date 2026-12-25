@@ -1,0 +1,110 @@
+/// Agent manifests have just one part we need. Their icon references are either small, inline
+/// images or files of this very skill. Nothing here fetches a resource from the network.
+namespace interactive_tools
+
+priv fn inline_icon(uri: str) -> Option<str> {
+    if uri.len() > MAX_INLINE_ICON { return .None }
+    let at = uri.find(",") ?? return .None
+    if at + 1 >= uri.len() { return .None }
+    if at > 32 { return .None }
+    let header = std.text.ascii_lower_str(uri[0..at].clone())
+    match header {
+        "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/webp;base64" | "data:image/gif;base64" => {
+            let payload = uri[at + 1..uri.len()]
+            let alphabet = if payload.ends_with("=") { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+            if (try std.enc.base64_decode_vec(payload, alphabet)).is_err() { return .None }
+            .Some(uri.clone())
+        }
+        _ => .None
+    }
+}
+
+pub fn encode_confined_icon_data_url(root_canon: str, raw_ref: str) -> Option<str>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let trimmed_ref = raw_ref.trim()
+    if trimmed_ref == "" || trimmed_ref.contains("\0") { return .None }
+    if trimmed_ref.len() > MAX_INLINE_ICON { return .None }
+    if std.text.ascii_lower_str(trimmed_ref).starts_with("data:") {
+        return inline_icon(trimmed_ref)
+    }
+    // Test the spelling before using it. In particular a UNC or automount path could otherwise
+    // contact another computer even on a failing lookup.
+    if trimmed_ref.len() > 4096 || trimmed_ref.contains("\\") || trimmed_ref.contains(":") { return .None }
+    for part in trimmed_ref.split("/") { if part == ".." { return .None } }
+    let flavor = std.path.host_flavor()
+    let path = config.resolve_lexically(root_canon, trimmed_ref, flavor)
+    if !(config.lexical_verdict(path, [root_canon.clone()], flavor) is .Inside) { return .None }
+    let .Ok(canon) = try std.sys.Fs.resolve(path) else { return .None }
+    if !strictly_within(root_canon, canon) { return .None }
+    let ext = std.path.extension_in(flavor, canon) ?? return .None
+    let mime = match std.text.ascii_lower_str(ext) {
+        "svg" => "image/svg+xml"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "webp" => "image/webp"
+        _ => return .None
+    }
+    let .Ok(bytes) = try read_confined_file_bytes(root_canon, canon, .Some(MAX_ICON_FILE)) else { return .None }
+    if bytes.is_empty() { return .None }
+    .Some("data:${mime};base64,${std.enc.base64_str(bytes, .Standard)}")
+}
+
+priv fn agent_interface(root: str, text: str) -> Option<protocol.SkillInterface>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let doc = yaml_document(text)?
+    let .Some(map) = doc.root_id() else { return .None }
+    let .Some(fields) = yaml_field(doc, map, "interface") else { return .None }
+    if !(doc.kind(fields) is .Map) { return .None }
+    let small = yaml_string(doc, fields, "icon_small")?
+    let large = yaml_string(doc, fields, "icon_large")?
+    .Some(protocol.SkillInterface {
+        display_name: trimmed(yaml_string(doc, fields, "display_name")?),
+        short_description: trimmed(yaml_string(doc, fields, "short_description")?),
+        default_prompt: trimmed(yaml_string(doc, fields, "default_prompt")?),
+        icon_small: if small is .Some(icon) { encode_confined_icon_data_url(root, icon) } else { .None },
+        icon_large: if large is .Some(icon) { encode_confined_icon_data_url(root, icon) } else { .None },
+        agents: .None,
+    })
+}
+
+pub fn read_skill_agent_interface_metadata(skill_dir: str) -> Option<protocol.SkillInterface>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let .Some(root) = real_dir(skill_dir) else { return .None }
+    interface_inside(root)
+}
+
+fn interface_inside(root: str) -> Option<protocol.SkillInterface>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let room = MAX_SKILL_TEXT * 8
+    agent_files(root, mut room)
+}
+
+/// A folder with hundreds of malformed manifests should not make the harness parse
+/// the maximum for each. Charge candidate bytes even when there is no usable entry.
+fn agent_files(root: str, mut remaining: u64) -> Option<protocol.SkillInterface>
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let .Some(agents) = confine_skill_dir(root, config.join(root, "agents")) else { return .None }
+    let .Ok(files) = try tool_files.list_names(agents, 256) else { return .None }
+    files.sort()
+    let sorted: Vec<str> = []
+    if files.contains("openai.yaml") { sorted.push("openai.yaml") }
+    for file in files {
+        let ext = std.text.ascii_lower_str(std.path.extension(file) ?? "")
+        if file != "openai.yaml" && (ext == "yaml" || ext == "yml") { sorted.push(file.clone()) }
+    }
+    for name in sorted {
+        if tool_core.Host.cancelled() { break }
+        let path = config.join(agents, name)
+        let .Ok(st) = try std.sys.Fs.lstat(path) else { continue }
+        if !(st.kind is .File) || st.len > MAX_SKILL_TEXT { continue }
+        if st.len > remaining { return .None }
+        remaining -= st.len
+        let .Ok(text) = try read_confined_text_file(root, path) else { continue }
+        if text.len() > st.len {
+            if text.len() - st.len > remaining { return .None }
+            remaining -= text.len() - st.len
+        }
+        if (try agent_interface(root, text)) is .Ok(.Some(value)) { return .Some(value) }
+    }
+    .None
+}

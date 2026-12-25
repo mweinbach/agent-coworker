@@ -1,0 +1,152 @@
+/// Discovery, and what stays the same until the next turn.
+namespace mcp_tools
+
+/// Provide `mcp.KeptServers` once per program. Provide [[ForTurn]] for one session's turn.
+pub bundle Io = {
+    model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+}
+
+/// The caller owns the catalog until it installs it in [[ForTurn]]. Include its errors in the
+/// one search of all tools. Instructions are untrusted text for the model.
+pub struct Catalog {
+    setup: Option<mcp.Setup> = .None,
+    session: str = "",
+    working: str = "",
+    names: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    tools: Vec<mcp_core.NamedTool> = [],
+    pub servers: Vec<mcp.Connected> = [],
+    pub errors: Vec<code_mode.ServerError> = [],
+    pub notes: Vec<str> = [],
+}
+
+/// `None` means MCP was disabled for the session. The trust bit in [[mcp.Setup]] has to come from
+/// the user's own config, never a tool argument, project setting or program.
+pub fn load(ctx: tool_core.Context, setup: Option<mcp.Setup>) -> Catalog needs { tool_core.Host, mcp.Servers, Io } fails { tool_core.Error } {
+    check_live()?
+    let .Some(s) = setup else { return Catalog {} }
+    if !access_enabled(ctx) { return Catalog {} }
+    if ctx.session_id == "" || s.dirs.working != ctx.cwd || s.dirs.user.root != ctx.cowork_home { fail tool_core.error("The MCP settings do not belong to this session.") }
+    let listed = provide { mcp.NoHost } { discover(ctx, s)? }
+    let out = catalog_of(ctx, move listed)
+    out.setup = .Some(s.clone())
+    out.session = ctx.session_id.clone()
+    out.working = ctx.cwd.clone()
+    out
+}
+
+/// At most 2,000 tools' worth of ordinary 16 KiB definitions may reach the providers in one turn.
+/// A single enormous input or output schema must not squeeze out all other servers.
+priv const CATALOG_BYTES: u64 = 32 * 1024 * 1024
+
+fn catalog_of(ctx: tool_core.Context, move found: mcp.Loaded) -> Catalog {
+    let p = permissions(ctx, [s.name.clone() for s in found.servers])
+    let out = Catalog {}
+    if ctx.allowed_mcp_servers.is_none() { out.notes = found.notes.clone() }
+    for s in found.servers { if p.allows(s.name) {
+        out.servers.push(mcp.Connected { name: s.name.clone(), title: s.title.clone(), instructions: s.instructions.clone() })
+    } }
+    for e in found.errors { if p.allows(e.server) {
+        out.errors.push(code_mode.ServerError { server: e.server.clone(), error: e.error.clone() })
+    } }
+    let used = std.BTreeMap.new<str, bool>()
+    let duplicate = std.BTreeMap.new<str, bool>()
+    for t in found.tools {
+        if used.contains(t.qualified) { duplicate.insert(t.qualified.clone(), true) }
+        used.insert(t.qualified.clone(), true)
+    }
+    let left = CATALOG_BYTES
+    let full = false
+    for t in move found.tools {
+        if !p.allows(t.server) || duplicate.contains(t.qualified) || !has_two_parts(t.qualified) { continue }
+        let size = t.qualified.len() + t.server.len() + t.tool.description.len() + t.tool.input.encode().len() + output_size(t.tool)
+        if size > left {
+            full = true
+            continue
+        }
+        left -= size
+        out.names.insert(t.qualified.clone(), out.tools.len())
+        out.tools.push(t)
+    }
+    if full { out.errors.push(code_mode.ServerError { server: "MCP", error: "Some MCP definitions did not fit in the turn's 32 MiB catalog." }) }
+    out
+}
+
+priv fn output_size(t: mcp_core.Tool) -> u64 { if t.output is .Some(schema) { schema.encode().len() } else { 0 } }
+
+priv fn has_two_parts(name: str) -> bool {
+    if name.len() > 64 || !name.starts_with("mcp__") { return false }
+    let .Some((server, operation)) = inference.mcp_parts(name) else { return false }
+    mcp_core.slug(server) == server && mcp_core.slug(operation) == operation
+}
+
+/// A catalog is immutable and can be shared between calls of the turn. It keeps no connection
+/// or approval. The client keeps those separately in [[mcp.KeptServers]].
+pub shareable service Turn {
+    fn definitions() -> Vec<inference.ToolDefinition>;
+    fn named(name: str) -> Option<mcp_core.NamedTool>;
+    fn setup(session: str, cwd: str) -> Option<mcp.Setup>;
+}
+
+pub layer ForTurn(move catalog: Catalog): Turn {
+    fn definitions() -> Vec<inference.ToolDefinition> {
+        [inference.ToolDefinition { name: t.qualified.clone(), description: t.tool.description.clone(), parameters: t.tool.input.clone() } for t in catalog.tools]
+    }
+    fn named(name: str) -> Option<mcp_core.NamedTool> {
+        let .Some(at) = catalog.names.get_cloned(name) else { return .None }
+        catalog.tools.get_cloned(at)
+    }
+    fn setup(session: str, cwd: str) -> Option<mcp.Setup> {
+        if session == catalog.session && cwd == catalog.working { catalog.setup.clone() } else { .None }
+    }
+}
+
+pub fn definitions() -> Vec<inference.ToolDefinition> needs { Turn } { Turn.definitions() }
+
+/// False also for an unknown name or conflicting hints. Permission is checked independently.
+pub fn parallel_read(name: str) -> bool needs { Turn } {
+    let .Some(t) = Turn.named(name) else { return false }
+    reads_only(t.tool)
+}
+
+fn discover(ctx: tool_core.Context, setup: mcp.Setup) -> mcp.Loaded needs { tool_core.Host, mcp.Servers, mcp.Host, Io } fails { tool_core.Error } {
+    let selected: Option<Vec<str>> = .None
+    if ctx.allowed_mcp_servers.is_some() {
+        let wanted = mcp_files.servers_to_start(setup.dirs, setup.trusts_workspace)
+        let all = [s.entry.server.name.clone() for s in wanted.servers]
+        let p = permissions(ctx, all)
+        selected = .Some([s.clone() for s in all if p.allows(s)])
+    }
+    ask_servers(setup, ctx.session_id, selected)?
+}
+
+/// An interruption of Cowork's turn and one of the enclosing task scope both end the same call.
+fn check_live() needs { tool_core.Host } fails { tool_core.Error } {
+    if std.tasks.scope_cancelled() { fail tool_core.error(tool_core.ABORTED) }
+    tool_core.check_cancelled()?
+}
+
+fn watch_for_stop(both: std.tasks.CancelToken) needs { tool_core.Host, std.tasks.Tasks } {
+    while !both.wait_timeout(20_000_000) {
+        if tool_core.Host.cancelled() {
+            both.cancel()
+            return
+        }
+    }
+}
+
+priv fn ask_servers(setup: mcp.Setup, session: str, selected: Option<Vec<str>>) -> mcp.Loaded needs { tool_core.Host, mcp.Servers, mcp.Host, Io } fails { tool_core.Error } {
+    let made = scope {
+        let both = std.tasks.scope_token()
+        let work = fork {
+            defer both.cancel()
+            try mcp.load_selected(setup, session, selected)
+        }
+        watch_for_stop(both)
+        work.join_ok()
+    }
+    check_live()?
+    match made {
+        .Ok(found) => found
+        .Err(e) => fail tool_core.error(e.message)
+    }
+}

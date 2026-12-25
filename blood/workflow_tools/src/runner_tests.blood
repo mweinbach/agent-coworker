@@ -1,0 +1,525 @@
+/// Exercises the registered tool with the actual compiler/VM and a local agent service.
+namespace workflow_tools
+
+priv layer Fixed: Control {
+    fn settings() -> Settings { Settings { max_concurrent_agents: 2, run_timeout_ms: 12_000 } }
+    fn budget() -> Budget { Budget {} }
+    fn record_cost(_usd: f64) {}
+    fn model_origin(_provider: protocol.ProviderId, _model: str) -> ModelOrigin { .Local }
+}
+
+priv fn context(base: str) -> tool_core.Context needs { std.sys.Fs } fails { std.sys.IoError } {
+    let canonical = config.canonicalize(base)
+    let ctx = tool_core.Context.local(config.join(canonical, "ws"), config.join(canonical, "home"))
+    ctx.session_id = "parent"
+    ctx.workflows_enabled = true
+    ctx.strictness.yolo = true
+    ctx.provider = "openai"
+    ctx.model = "gpt-5.4"
+    std.sys.Fs.make_dir_all(ctx.cwd)?
+    std.sys.Fs.make_dir_all(ctx.home)?
+    ctx
+}
+
+priv const DRY: str = r#"
+    export const meta = {name:"dry-probe", description:"dry", phases:["p1"]};
+    export default async function ({ workflow, agent, log }) {
+        log("start");
+        return await workflow("p1", () => agent("check", { label:"probe" }));
+    }
+"#
+
+test "workflow dryRun under a read-only policy emits a plan without touching the registry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, agent_tools.NoAgents, Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-dry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        ctx.read_only = true
+        let opts = loose.object([("script", loose.text(DRY)), ("dryRun", loose.flag(true))])
+        let out = run(ctx, NAME, opts)?.value()
+        assert loose.string_at(out, "result") == .Some("[dry-run] probe")
+        assert loose.count_at(out, "agentCount") == .Some(1)
+        assert out.get("ok")?.as_bool() == .Some(true)
+        assert !std.sys.Fs.exists(project_dir(ctx))?
+        assert (try run(ctx, NAME, loose.object([("script", loose.text(DRY))]))).is_err()
+        let invalid = loose.object([("dryRun", loose.flag(true)), ("script", loose.text("import bad from './hidden';\n$DRY"))])
+        let issues = run(ctx, NAME, invalid)?.value()
+        assert issues.get("ok")?.as_bool() == .Some(false)
+        assert issues.get("issues")?.len() > 0
+    }
+}
+
+
+priv struct Observation {
+    prompts: Vec<std.json.Value> = [],
+    ids: Vec<str> = [],
+    closed: Vec<str> = [],
+    interrupt_after: u64 = 0,
+    suffixes: u64 = 0,
+    sends: u64 = 0,
+    waits: u64 = 0,
+    charged: f64 = 0.0,
+    progress: Vec<protocol.WorkflowRun> = [],
+    posts: u64 = 0,
+    repaired: bool = false,
+    stopped: bool = false,
+    cap: Option<f64> = .None,
+}
+
+priv layer LocalChildren(
+    calls: std.sync.Mutex<Observation>, ready: std.sync.WaitFlag,
+): Control, tool_core.Host, agent_tools.AgentControl {
+    fn settings() -> Settings { Settings { max_concurrent_agents: 2, run_timeout_ms: 12_000 } }
+    fn budget() -> Budget { calls.with { s => Budget { stop_at_usd: s.cap, current_usd: s.charged } } }
+    fn record_cost(usd: f64) { calls.with { mut s => s.charged += usd } }
+    fn model_origin(_provider: protocol.ProviderId, _model: str) -> ModelOrigin { .Local }
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool {
+        calls.with { mut s =>
+            if s.interrupt_after > 0 && ready.is_set() {
+                s.interrupt_after -= 1
+                if s.interrupt_after == 0 { s.stopped = true }
+            }
+            s.stopped
+        }
+    }
+    fn approve(_request: tool_core.Approval) -> bool { false }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("No prompts") }
+    fn emit(kind: str, data: std.json.Value) {
+        if kind != "workflow_progress" { return }
+        calls.with { mut s =>
+            s.posts += 1
+            let reply: Option<protocol.WorkflowRun> = try wire.parse<protocol.WorkflowRun>(data.encode())
+            if reply is .Some(update) { retain_progress(mut s.progress, update) }
+            if data.get_view("currentPhase") is .Some(.Str { value: "interrupt" }) { ready.notify_all() }
+        }
+    }
+    fn stop_after_step() {}
+    fn call(r: agent_tools.AgentRequest) -> Result<std.json.Value, str> {
+        if r.session_id != "parent" { return .Err("wrong parent") }
+        match r.action {
+            .Spawn => {
+                let .Some(msg) = loose.string_at(r.args, "message") else { return .Err("no message") }
+                if msg == "fail" { return .Err("spawn unavailable") }
+                if loose.string_at(r.args, "model") == .Some("openai:") { return .Err("unsupported child model openai:") }
+                if msg == "locked" { return .Err("task_locked: parent ended") }
+                let id = calls.with { mut s =>
+                    if r.system_prompt_suffix.is_some() { s.suffixes += 1 }
+                    let name = "child-${s.ids.len()}"
+                    s.ids.push(name.clone())
+                    s.prompts.push(r.args.clone())
+                    name
+                }
+                if msg == "wake" { ready.notify_all() }
+                .Ok(loose.object([("agentId", loose.text(id))]))
+            }
+            .Wait => {
+                let .Some(ids) = r.args.get_view("agentIds") else { return .Err("missing agentIds") }
+                let .Some(id) = ids.at_view(0).and_then({ move a => a.as_str() }) else { return .Err("missing id") }
+                let (msg, nickname, repaired) = calls.with { mut s =>
+                    s.waits += 1
+                    let prompt = ""
+                    let nickname = ""
+                    for j in 0..s.ids.len() {
+                        if s.ids[j] == id {
+                            prompt = loose.string_at(s.prompts[j], "message") ?? ""
+                            nickname = loose.string_at(s.prompts[j], "nickname") ?? ""
+                        }
+                    }
+                    if prompt == "stop" { s.stopped = true }
+                    (move prompt, move nickname, s.repaired)
+                }
+                if msg == "sleep" && !ready.wait_cancel(.Some(3_000_000_000)) { return .Err("blocked child was not released") }
+                if msg == "stall" {
+                    let _ = ready.wait_cancel(.Some(5_000_000_000))
+                    return .Err("stopped")
+                }
+                if msg == "broken" { return .Err("read failure") }
+                let text = if nickname.starts_with("jury:") {
+                    r#"<workflow_result>{"pass":true,"score":0.75,"reason":"checked"}</workflow_result>"#
+                } else if nickname.starts_with("research") || nickname.starts_with("verify:") {
+                    research_output(nickname)
+                } else if msg.starts_with("repair") {
+                    if repaired { r#"<workflow_result>{"count":42}</workflow_result>"# } else { r#"<workflow_result>{"count":"wrong"}</workflow_result>"# }
+                } else if msg.contains("Input file:") { "saw spill" } else { msg.clone() }
+                let row = loose.object([
+                    ("agentId", loose.text(id)), ("executionState", loose.text("completed")), ("latestAssistantText", loose.text(text)),
+                ])
+                .Ok(loose.object([
+                    ("timedOut", loose.flag(false)), ("agents", loose.list([row.clone()])), ("inspections", loose.list([row.clone()])),
+                ]))
+            }
+            .Send => {
+                calls.with { mut s =>
+                    s.repaired = true
+                    s.sends += 1
+                }
+                .Ok(.Null)
+            }
+            .Inspect => .Ok(loose.object([("sessionUsage", loose.object([("estimatedTotalCostUsd", std.json.Value.from_f64(0.25))]))]))
+            .Close => {
+                let .Some(id) = loose.string_at(r.args, "agentId") else { return .Err("missing child on close") }
+                calls.with { mut s => s.closed.push(id.clone()) }
+                .Ok(.Null)
+            }
+            _ => .Err("unexpected agent operation")
+        }
+    }
+}
+
+priv bundle TestHost = { tool_files.FileSys, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+
+priv fn drive_tool(
+    ctx: tool_core.Context, req: std.json.Value, calls: std.sync.Mutex<Observation>, ready: std.sync.WaitFlag,
+) -> Result<tool_core.Output, tool_core.Error> needs { TestHost } {
+    provide { LocalChildren(calls, ready) } { try run(ctx, NAME, req) }
+}
+
+priv fn actual(
+    ctx: tool_core.Context, req: std.json.Value, cap: Option<f64>,
+) -> (Result<tool_core.Output, tool_core.Error>, Observation) needs { TestHost } {
+    let calls = std.sync.Mutex.new(Observation { cap })
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    let value = drive_tool(ctx, req, calls, gate)
+    (move value, std.sync.Mutex.into_inner(move calls))
+}
+
+priv fn completed(result: Result<tool_core.Output, tool_core.Error>) -> std.json.Value fails { tool_core.Error } {
+    match result {
+        .Ok(o) => o.value()
+        .Err(e) => fail tool_core.error(e.message)
+    }
+}
+
+priv const PARALLEL: str = r#"
+    export const meta = { name:"fan", description:"parallel test", phases:["go"] };
+    export default async function ({ agent, phase, log }) {
+        phase("go");
+        log("started");
+        const order = [];
+        const outputs = await Promise.all(["sleep","fast","wake"].map(async (p) => {
+            const answer = await agent(p, {label:p});
+            order.push(p);
+            return answer;
+        }));
+        return {outputs, order};
+    }
+"#
+
+test "two children overlap, the third resumes the first, replay checks the earlier run's actual JSONL" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-parallel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        let (first, obs) = actual(ctx, loose.object([("script", loose.text(PARALLEL))]), .None)
+        let value = completed(first)?
+        let result = value.get("result")?
+        assert loose.count_at(value, "agentCount") == .Some(3)
+        assert result.get("outputs")?.encode() == r#"["sleep","fast","wake"]"#
+        assert result.get("order")?.at(0)?.as_str() == .Some("fast")
+        assert obs.ids.len() == 3 && obs.closed.len() == 3 && obs.charged == 0.75
+        assert obs.posts >= 3 && obs.progress.len() == 1
+        assert obs.progress[0].outcome == .Some(.Completed)
+        assert obs.progress[0].agents.len() == 3 && obs.progress[0].agents[0].label == "sleep"
+        assert obs.progress[0].current_phase == .Some("go")
+        assert obs.progress[0].logs == ["started"]
+        let run_id = value.get("runId")?
+        let script = PARALLEL.replace("log(\"started\")", "log(\"reran\")")
+        let (again, replay) = actual(ctx, loose.object([("script", loose.text(script)), ("resumeFromRunId", run_id)]), .None)
+        let cached = completed(again)?
+        assert loose.count_at(cached, "cachedCount") == .Some(3)
+        assert cached.get("result")?.get("outputs")? == result.get("outputs")?
+        assert replay.ids.len() == 0 && replay.charged == 0.0
+        assert replay.progress[0].agents[0].state == .Cached
+    }
+}
+
+
+priv const SPILL_AND_FIX: str = r#"
+    export const meta = {name:"spill", description:"read files", phases:["ingest","synthesize"]};
+    export default async function ({ workflow, agent, args }) {
+        const parsed = await workflow("ingest", () => agent("repair the count", {
+            label:"repair-count", schema:{type:"object", properties:{count:{type:"integer"}}, required:["count"],additionalProperties:false}
+        }));
+        const text = await workflow("synthesize", () => agent(args.big, {
+            label:"reader", targetPaths:["docs","docs"], inputFormat:"txt"
+        }));
+        return [parsed, text];
+    }
+"#
+
+test "a single repair reuses the session, oversized input is pinned read-only, and only changed calls rerun" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-spill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        std.sys.Fs.make_dir_all(config.join(ctx.cwd, "docs"))?
+        let large = std.text.repeat("あ", 24_500)
+        let args = loose.object([("big", loose.text(large))])
+        let (first, obs) = actual(ctx, loose.object([("script", loose.text(SPILL_AND_FIX)), ("args", args.clone())]), .None)
+        let summary = completed(first)?
+        let result = summary.get("result")?
+        assert result.encode() == r#"[{"count":42},"saw spill"]"#
+        assert obs.ids.len() == 2 && obs.suffixes == 1 && obs.sends == 1 && obs.waits == 3
+        assert obs.closed.len() == 2 && obs.charged == 0.5
+        let .Some(prompt) = loose.string_at(obs.prompts[1], "message") else { assert false; return }
+        let .Some(targets) = obs.prompts[1].get_view("targetPaths") else { assert false; return }
+        assert targets.len() == 2
+        let digest = js_compile.sha256_hex("txt\0$large")
+        let expected = ".ModelScratchpad/workflows/inputs/${digest}.txt"
+        assert prompt.contains(expected) && prompt.contains("24,500") && prompt.contains("columnOffset")
+        let path = config.join(ctx.cwd, expected)
+        assert std.sys.Fs.read_text(path)? == large
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o400
+        let second = SPILL_AND_FIX.replace("agent(args.big", "agent('changed'")
+        let (again, obs2) = actual(ctx, loose.object([
+            ("script", loose.text(second)), ("args", args.clone()), ("resumeFromRunId", summary.get("runId")?),
+        ]), .None)
+        let replay = completed(again)?
+        assert obs2.ids.len() == 1 && obs2.sends == 0 && obs2.charged == 0.25
+        assert loose.count_at(replay, "cachedCount") == .Some(1)
+        assert replay.get("result")?.encode() == r#"[{"count":42},"changed"]"#
+        assert replay.get("resumedFromRunId")? == summary.get("runId")?
+    }
+}
+
+priv fn script(body: str) -> std.json.Value {
+    loose.object([("script", loose.text(std.text.join([r#"
+        export const meta = {name:"probe",description:"probe",phases:["go"]};
+        export default async function ({agent, budget, log, phase}) {
+    "#, body.clone(), "\n}"], "")))])
+}
+
+test "budget gates even a simultaneous burst, errors become null only when requested" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-budget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        let opts = script(r#"
+            const results = await Promise.all(["a","b","c"].map(s=>agent(s,{onError:"null"})));
+            return [results, budget.spent];
+        "#)
+        let (reply, obs) = actual(ctx, opts, .Some(0.25))
+        let value = completed(reply)?
+        assert value.get("result")?.at(0)?.encode() == r#"["a",null,null]"#
+        assert obs.ids.len() == 1 && obs.closed.len() == 1 && obs.charged == 0.25
+        assert loose.count_at(value, "erroredCount") == .Some(2)
+        let (failed, skipped) = actual(ctx, script("return await agent('check');"), .Some(0.0))
+        assert failed is .Err(e) && e.message.contains("budget")
+        assert skipped.ids.len() == 0
+        assert skipped.progress[0].outcome == .Some(.Errored)
+        let (bad, rejected) = actual(ctx, script("phase('bad'); return agent('never');"), .None)
+        assert bad is .Err(e) && e.message.contains("phase")
+        assert rejected.ids.is_empty()
+        let (bang, failure) = actual(ctx, script("return await agent('broken',{onError:'null'});"), .None)
+        assert completed(bang)?.get("result")?.is_null()
+        assert failure.closed.len() == 1 && failure.charged == 0.25
+    }
+}
+
+test "scope cancellation interrupts a wait and still closes the child and emits terminal state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-cancel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        let (reply, obs) = actual(ctx, script("return await agent('stop');"), .None)
+        assert reply is .Err(e) && e.message.contains("cancel")
+        assert obs.ids.len() == 1 && obs.closed == obs.ids
+        assert obs.progress.len() == 1 && obs.progress[0].outcome == .Some(.Cancelled)
+        let (failed, cleaned) = actual(ctx, script("await agent('stall',{ timeoutMs:1000 });"), .None)
+        assert failed is .Err(e) && e.message.contains("timed out")
+        assert cleaned.closed == cleaned.ids && cleaned.ids.len() == 1
+        assert cleaned.progress[0].outcome == .Some(.Errored)
+    }
+}
+
+
+priv fn research_output(label: str) -> str {
+    let body = match label {
+        "research-plan" => r#"{"questions":[{"title":"Caps","focus":"Memory"},{"title":"Limits","focus":"Timeout"}],"planningLimitations":[]}"#
+        "research-synthesis" => r#"{"title":"VM","executiveSummary":"bounded","reportMarkdown":"VM notes"}"#
+        "research:1" | "research:2" => r#"{"claims":[{"statement":"bounded","evidence":"settings","sources":[{"title":"doc","locator":"fixture.ts"}],"uncertainty":"none"}],"reportMarkdown":"constraints","sources":[{"title":"doc","locator":"fixture.ts"}],"limitations":[]}"#
+        _ => {
+            let n = if label == "verify:1" { "0" } else { "1" }
+            r#"{"claims":[{"candidateIndex":X,"verified":true,"reason":"matched","evidence":"doc","sources":[{"title":"doc","locator":"fixture.ts"}],"correctedStatement":"bounded"}],"limitations":[]}"#.replace(":X", ":$n")
+        }
+    }
+    "<workflow_result>$body</workflow_result>"
+}
+
+test "bundled deep-research runs the repository's actual TypeScript through all four phases" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-bundled")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        ctx.builtin_dir = .Some(config.canonicalize(".."))
+        let (answer, obs) = actual(ctx, std.json.Value.parse(r#"{
+            "name":"deep-research","args":{"query":"VM isolation","maxQuestions":2,"maxClaimsPerQuestion":2}
+        }"#)?, .None)
+        let summary = completed(answer)?
+        let result = summary.get("result")?
+        assert loose.string_at(result, "status") == .Some("complete")
+        assert result.get("coverage")?.get("verifiedClaims")?.as_u64() == .Some(2)
+        assert result.get("reportMarkdown")?.as_str() is .Some(text) && text.contains("## Complete Research Record")
+        assert summary.get("definition")?.get("scope")?.as_str() == .Some("bundled")
+        assert loose.count_at(summary, "agentCount") == .Some(6)
+        assert obs.ids.len() == 6 && obs.suffixes == 6 && obs.closed.len() == 6 && obs.charged == 1.5
+        assert obs.progress[0].current_phase == .Some("synthesize")
+    }
+}
+
+/// Mirror the Rust seeded TS options exactly. The input is a preexisting line, not a
+/// self-generated answer from call_digest. Recheck today's registry and provider every time.
+test "same-provider explicit replay is free, malformed and foreign models cannot bypass host dispatch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-legacy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        let seed = "wf_seeded_legacy_parity"
+        let tape = Tape.open(ctx, seed, .None, false)?
+        let hash = js_vm.hash_workflow_args(loose.object([]))
+        for i in 0..2 {
+            let opts = if i == 0 {
+                r#"{"model":"openai:gpt-5.4","onError":"fail","timeoutMs":600000}"#
+            } else { r#"{"model":"openai:","onError":"fail","timeoutMs":600000}"# }
+            let body = if i == 0 { "plan prompt" } else { "bad ref prompt" }
+            tape.append(js_vm.WorkflowJournalEntry {
+                index:i, digest: js_vm.digest_agent_call(hash, body, std.json.Value.parse(opts)?),
+                phase:.Some("p1"), label:.Some("agent-${i+1}"), result:loose.text("seeded-from-ts-journal"),
+                agent_id:.Some("ag-seeded-$i"), usd_cost:.Some(0.25),
+            })?
+        }
+        let code = r#"
+            export const meta = {name:"replay-check",description:"parity",phases:["p1"]};
+            export default async function({phase, agent}) {
+                phase("p1");
+                return await agent("plan prompt",{model:"openai:gpt-5.4"});
+            }
+        "#
+        let params = loose.object([("script", loose.text(code)), ("resumeFromRunId", loose.text(seed))])
+        let (first, hit) = actual(ctx, params, .None)
+        let cached = completed(first)?
+        assert loose.count_at(cached, "cachedCount") == .Some(1)
+        assert loose.string_at(cached, "result") == .Some("seeded-from-ts-journal")
+        assert hit.ids.len() == 0 && hit.charged == 0.0
+        ctx.provider = "google"
+        let (second, miss) = actual(ctx, params, .None)
+        assert loose.string_at(completed(second)?, "result") == .Some("plan prompt")
+        assert miss.ids.len() == 1
+        ctx.provider = "openai"
+        let invalid = code.replace("gpt-5.4", "").replace("plan prompt", "bad ref prompt")
+        let (bad, stopped) = actual(ctx, loose.object([("script",loose.text(invalid)), ("resumeFromRunId",loose.text(seed))]), .None)
+        assert bad.is_err() && stopped.ids.is_empty()
+    }
+}
+
+
+test "a CPU-only workflow stops promptly when the harness cancels its turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-bytecode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        let ready = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ready)
+        let calls = std.sync.Mutex.new(Observation { interrupt_after: 64 })
+        let req = loose.object([("script", loose.text(r#"
+            export const meta = {name:"cancel-busy",description:"loop",phases:["interrupt"]};
+            export default function ({phase}) {
+                phase("interrupt");
+                let n = 0; while (true) { n += 1; }
+            }
+        "#))])
+        // Interrupt from inside the bytecode fuel check, after the phase was delivered.
+        let result = drive_tool(ctx, req, calls, ready)
+        let recorded = std.sync.Mutex.into_inner(move calls)
+        assert ready.is_set()
+        assert result is .Err(err) && err.message.contains("cancel")
+        assert recorded.progress.len() == 1 && recorded.progress[0].outcome == .Some(.Cancelled)
+    }
+}
+
+
+test "judging replays the three independent votes and a modified pipeline tail is billed once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-judge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        let code = r#"
+            export const meta={name:"compare",description:"vote",phases:["jury","write"]};
+            export default async function({agent,workflow,judge,compact,pipeline,log,args}){
+                const review=await workflow("jury",()=>judge("candidate", {n:3, aggregate:"majority",agent:{label:"jury"}}));
+                const filtered=compact([null,"keep",undefined,0,false]);
+                const rows=await workflow("write",()=>pipeline(["itemA"],
+                    (item,orig,i)=>Promise.resolve(item+":"+orig+":"+i),
+                    (acc)=>agent(args.version+":"+acc,{label:"tail-step"})));
+                for (let j=0;j<510;j++) log("entry "+j);
+                return [review.verdict,review.score,review.votes.length,filtered,rows];
+            }
+        "#
+        let args = loose.object([("version",loose.text("v1"))])
+        let (reply, observed) = actual(ctx, loose.object([("script", loose.text(code)), ("args", args.clone())]), .None)
+        let one = completed(reply)?
+        assert one.get("result")?.encode() == r#"["pass",0.75,3,["keep",0,false],["v1:itemA:itemA:0"]]"#
+        assert one.get("logs")?.len() == 500
+        assert observed.ids.len() == 4 && observed.charged == 1.0 && observed.closed.len() == 4
+        assert observed.progress[0].agents[0].label == "jury:1"
+        assert observed.progress[0].agents[2].label == "jury:3"
+        let next = code.replace("args.version+", "'changed'+")
+        let (resumed, live) = actual(ctx, loose.object([
+            ("script", loose.text(next)), ("args", args.clone()), ("resumeFromRunId", one.get("runId")?),
+        ]), .None)
+        let two = completed(resumed)?
+        assert loose.count_at(two, "cachedCount") == .Some(3)
+        assert two.get("result")?.at(4)?.encode() == r#"["changed:itemA:itemA:0"]"#
+        assert live.ids.len() == 1 && live.charged == 0.25
+        assert live.progress[0].spent_usd == 0.25
+    }
+}
+
+test "locking a parent is fatal even inside onError:null and catch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-task-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        let req = script(r#"
+            try { await agent("locked", {onError:"null"}); } catch {}
+            return "ignored";
+        "#)
+        let (error, info) = actual(ctx, req, .None)
+        assert error is .Err(e) && e.message.contains("task_locked")
+        assert info.ids.len() == 0 && info.progress[0].outcome == .Some(.Errored)
+        let (recovered, retry) = actual(ctx, script("return await Promise.all([agent('ok'), agent('recovered')]);"), .None)
+        assert completed(recovered)?.get("result")?.encode() == r#"["ok","recovered"]"#
+        assert retry.closed.len() == 2
+    }
+}
+
+
+test "cancelled turns can replay a successful prefix without repeating it or caching the interrupted reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-resume")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = context(tmp.path())?
+        let req = script("const first=await agent('prefix'); return [first,await agent('stop')];")
+        let (interrupted_turn, prior) = actual(ctx, req, .None)
+        assert interrupted_turn is .Err(e) && e.message.contains("cancel")
+        assert prior.ids.len() == 2 && prior.ids == prior.closed && prior.progress.len() == 1
+        assert prior.progress[0].agents[0].state == .Completed
+        let resume = loose.text(prior.progress[0].run_id)
+        let resumed = loose.object([
+            ("script", script("const first=await agent('prefix'); return [first,await agent('continue')];").get("script")?),
+            ("resumeFromRunId", resume.clone()),
+        ])
+        let (again, child) = actual(ctx, resumed, .None)
+        let value = completed(again)?
+        assert value.get("result")?.encode() == r#"["prefix","continue"]"#
+        assert loose.count_at(value, "cachedCount") == .Some(1)
+        assert child.ids.len() == 1 && child.charged == 0.25 && child.ids == child.closed
+        assert child.progress[0].agents[0].state == .Cached && child.progress[0].agents[0].usd_cost == .Some(0.0)
+        let path = file_for(project_dir(ctx), prior.progress[0].run_id)?
+        let records = std.sys.Fs.read_text(path)?
+        assert records.contains("prefix") && !records.contains("child-1")
+    }
+}

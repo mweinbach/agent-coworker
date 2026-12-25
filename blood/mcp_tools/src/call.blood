@@ -1,0 +1,57 @@
+/// One path for a call from the model, deferred tools, a provider's program and code mode.
+namespace mcp_tools
+
+/// The common dispatcher checks the approval hook against this exact name, and passes just the
+/// arguments of this tool. Only names actually offered for the turn can reach the server.
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
+    needs { Turn, Session, tool_core.Host, mcp.Servers, Io } fails { tool_core.Error } {
+    check_live()?
+    if ctx.read_only && ctx.allowed_mcp_servers.is_none() {
+        fail tool_core.error("MCP tool calls are blocked because this session is running in read-only mode.")
+    }
+    let .Some(setup) = Turn.setup(ctx.session_id, ctx.cwd) else { fail tool_core.error("MCP is not enabled for this session.") }
+    let .Some(listed) = Turn.named(name) else { fail missing(name) }
+    if !server_allowed(ctx, listed.server) || setup.dirs.user.root != ctx.cowork_home { fail missing(name) }
+    let visited = current(ctx, listed, setup)?
+    let clean = tool_core.validate(visited.tool.input, args)?
+    check_live()?
+    let reply = provide { ForCall(ctx) } { send(setup, ctx.session_id, visited, clean)? }
+    result(reply, visited.tool.output, ctx.supports_images)?
+}
+
+priv fn missing(name: str) -> tool_core.Error {
+    tool_core.error("MCP tool '${mcp_core.clean_line(name, 80)}' was not found or is not allowed.")
+}
+
+/// A tool's definition may live longer than the server program. The transport gets the latest
+/// generation by server and raw tool name. Refresh the schemas too, and refuse a tool that took
+/// another's place, or can no longer be run in parallel according to its description.
+priv fn current(ctx: tool_core.Context, was: mcp_core.NamedTool, setup: mcp.Setup) -> mcp_core.NamedTool
+    needs { tool_core.Host, mcp.Servers, Io } fails { tool_core.Error } {
+    let list = provide { mcp.NoHost } { discover(ctx, setup)? }
+    let same = catalog_of(ctx, move list)
+    let .Some(i) = same.names.get_cloned(was.qualified) else { fail missing(was.qualified) }
+    let now = same.tools[i]
+    if was.server != now.server || was.tool.name != now.tool.name || was.tool.is_ours != now.tool.is_ours || (reads_only(was.tool) && !reads_only(now.tool)) {
+        fail tool_core.error("MCP tool '${was.qualified}' changed. Reload the tools before calling it.")
+    }
+    now.clone()
+}
+
+priv fn send(setup: mcp.Setup, session: str, tool: mcp_core.NamedTool, args: std.json.Value) -> std.json.Value
+    needs { tool_core.Host, mcp.Servers, mcp.Host, Io } fails { tool_core.Error } {
+    let answer = scope {
+        let both = std.tasks.scope_token()
+        let work = fork {
+            defer both.cancel()
+            try mcp.call_tool(setup, session, tool, args)
+        }
+        watch_for_stop(both)
+        work.join_ok()
+    }
+    check_live()?
+    match answer {
+        .Ok(value) => value
+        .Err(e) => fail tool_core.error(e.message)
+    }
+}

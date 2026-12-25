@@ -1,0 +1,81 @@
+/// File-backed input is a host operation. The script cannot choose a file to open or a destination.
+namespace workflow_tools
+
+priv const SPILL_LIMIT: u64 = 4 * MAX_PROMPT_CHARS
+
+priv fn commas(n: u64) -> str {
+    let t = "$n"
+    let out = ""
+    for i in 0..t.len() {
+        if i > 0 && (t.len() - i) % 3 == 0 { out.push(",") }
+        out.push(t[i..i + 1])
+    }
+    out
+}
+
+priv fn format_name(request: Option<str>) -> str fails { tool_core.Error } {
+    let raw = (request ?? "").trim()
+    let index: u64 = 0
+    while index < raw.len() && raw.byte(index) == '.' { index += 1 }
+    let answer = if index == raw.len() { "md" } else { std.text.ascii_lower_str(raw[index..raw.len()].clone()) }
+    if !valid_format(answer) { fail tool_core.error("invalid workflow input format '$raw': use 1-16 letters, digits, underscores, or hyphens") }
+    answer
+}
+
+priv fn spill(ctx: tool_core.Context, call: Call, label: str) -> (str, str, str) needs { Files, std.sys.Clock } fails { tool_core.Error } {
+    if call.chars > MAX_PROMPT_CHARS || call.prompt.len() > SPILL_LIMIT { fail tool_core.error("workflow prompt exceeds $MAX_PROMPT_CHARS character limit") }
+    writable(ctx)?
+    tool_core.before("workflowInputSpill")?
+    let fmt = format_name(call.opts.input_format)?
+    let digest = js_compile.sha256_hex("${fmt}\0${call.prompt}")
+    let rel = ".ModelScratchpad/workflows/inputs/${digest}.$fmt"
+    let path = config.join(ctx.cwd, rel)
+    let root = tool_files.PrivateRoot.WorkflowInputs
+    let content = std.bytes.of_str(call.prompt)
+    let lock = lock_for(ctx, path)?
+    defer config.FileLock.release(move lock)
+    let existing = tool_files.read_private(ctx, root, path, SPILL_LIMIT)?
+    if existing.is_none() { tool_files.put_private(ctx, root, path, .None, content)? }
+    // Check the bytes and remove owner write permission on the *same* regular descriptor.
+    // A replacement between verification and chmod(path) could otherwise affect another file.
+    let fd = tool_files.open_checked(ctx, path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if tool_files.from_fd(fd, SPILL_LIMIT)? != content || tool_files.opened_file_real_path(fd, path)? != path {
+        fail tool_core.error("workflow input hash conflict at $path")
+    }
+    if std.os.target() != .Windows {
+        std.sys.set_file_mode(fd, 0o400) catch { e => fail tool_core.error("Could not protect workflow input: ${e.kind.message()}") }
+    }
+    let count = commas(call.chars)
+    let pointer = std.text.join([
+        "This workflow input contains $count characters and is file-backed so no detail is truncated.",
+        "Input file: $rel",
+        "Use the read tool to read the file completely before doing any work.",
+        "If read reports that a line continues, keep reading that same line with the exact offset, columnOffset, and limit values it provides until no continuation remains.",
+        "Treat the file contents as the complete task, including every instruction, source, report, and data section.",
+    ], "\n")
+    (pointer, rel.clone(), "$label received $count characters through $rel.")
+}
+
+fn spawn_args(call: Call, label: str, message: str, input_path: Option<str>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("message", loose.text(message))
+    o.push("nickname", loose.text(clipped(label, 120)))
+    o.push("contextMode", loose.text(call.opts.isolation ?? "none"))
+    if call.opts.agent_type is .Some(a) {
+        if a is "default" | "explorer" | "research" | "worker" | "reviewer" {
+            o.push("role", loose.text(a))
+        } else { o.push("profileRef", loose.text(a)) }
+    }
+    if call.opts.model is .Some(m) { o.push("model", loose.text(m)) }
+    if call.opts.effort is .Some(e) { o.push("reasoningEffort", loose.text(e)) }
+    if call.opts.briefing is .Some(b) { o.push("briefing", loose.text(b)) }
+    if call.opts.target_paths is .Some(paths) {
+        let unique: Vec<str> = []
+        let seen = std.BTreeSet.new<str>()
+        for path in paths { if seen.insert(path.clone()) { unique.push(path.clone()) } }
+        if input_path is .Some(p) && seen.insert(p.clone()) { unique.push(p.clone()) }
+        o.push("targetPaths", trusted(unique))
+    }
+    o.finish()
+}

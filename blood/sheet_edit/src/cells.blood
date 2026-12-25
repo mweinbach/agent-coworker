@@ -214,7 +214,8 @@ fn Editor.format_at(mut e: Editor, sheet: u64, row: u32, col: u32) -> u64 fails 
 
 /// Gives a cell a style.
 fn Editor.set_style(mut e: Editor, sheet: u64, row: u32, col: u32, style: u32) fails { Error } {
-    if e.model_cell(sheet, row, col) is .Some(cell) {
+    if e.model_cell(sheet, row, col) is .Some(found) {
+        let cell = found
         if cell.style == style { return }
         let text = e.cell_text(sheet, row, col)? ?? sheet_files.CellText {}
         text.set_style(style)

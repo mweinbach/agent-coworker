@@ -1,0 +1,19 @@
+/// Which tools a turn has and how a model can reach them.
+Package {
+    name: "tool_catalog"
+    src: "src"
+    caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "code_mode", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "config_core" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "js_vm", caps: [.Clock, .Fs] }
+        Dep { name: "loose" }
+        Dep { name: "mcp_core" }
+        Dep { name: "program_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "protocol" }
+        Dep { name: "sandbox_core" }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [Dep { name: "wire" }]
+}

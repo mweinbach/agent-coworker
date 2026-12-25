@@ -1,0 +1,78 @@
+namespace file_tools
+
+/// Table from search_tools.rs, also run on the TS path fixtures.
+test "fast-glob dot and segment semantics" {
+    for (raw, file, expected) in [
+        (r#"**/*"#, "a.ts", true),
+        (r#"**/*"#, ".env", false),
+        (r#"**/*"#, ".venv/x.ts", false),
+        (r#"**/*"#, "src/.hidden.ts", false),
+        (r#"**/*"#, "node_modules/p/n.ts", true),
+        (r#"*.ts"#, "a.ts", true),
+        (r#"*.ts"#, "src/b.ts", false),
+        (r#"**/*.ts"#, "src/b.ts", true),
+        (r#"**/*.ts"#, "a.ts", true),
+        (r#".*"#, ".env", true),
+        (r#"**/.*"#, "src/.hidden.ts", true),
+        (r#"**/.*"#, ".venv/.x", false),
+        (r#".venv/**"#, ".venv/v.ts", true),
+        (r#"**/.hid/*"#, "src/.hid/c.ts", true),
+        (r#"lit{a,b}.ts"#, "lit{a,b}.ts", true),
+        (r#"{a,b}.ts"#, "a.ts", false),
+        (r#"sub/**"#, "sub/deep/d.ts", true),
+        (r#"src/**/*.ts"#, "src/b.ts", true),
+        (r#"src/**/*.ts"#, "src/x/y/b.ts", true),
+        (r#"[ab].ts"#, "a.ts", true),
+        (r#"[!a].ts"#, "a.ts", false),
+        (r#"[!a].ts"#, "b.ts", true),
+        (r#"+(a|b).ts"#, "a.ts", true),
+        (r#"@(a).ts"#, "b.ts", false),
+        (r#"?.ts"#, "a.ts", true),
+        (r#"?.ts"#, "ab.ts", false),
+        (r#"./src/*"#, "src/b.ts", true),
+        (r#"\*.ts"#, "*.ts", true),
+        (r#"\*.ts"#, "a.ts", false),
+        (r#"sub/**/"#, "sub/deep/d.ts", false),
+        (r#"!a.ts"#, "a.ts", false),
+        ("**/a/**/b", "a/b", true),
+        ("a/[[:digit:]].txt", "a/3.txt", true),
+        ("a/[![:digit:]].txt", "a/3.txt", false),
+        ("??", "字🦀", true),
+        ("**/*", "a/.b/x", false),
+        ("**/[x]*", "f/x", true),
+    ] {
+        let glob = Pattern.compile(raw, .Glob)?
+        std.test.assert_eq("$raw on $file", glob.matches(file), expected)
+    }
+}
+
+test "glob_windows_pattern_normalization: drive roots UNC and POSIX escapes" {
+    for (pattern, root, rest) in [
+        (r#"C:\src\**\*.ts"#, "C:/src", "**/*.ts"),
+        (r#"X:\*.rs"#, "X:/", "*.rs"),
+        (r#"\\srv\share\**"#, "//srv/share", "**"),
+        ("/a/b/c", "/a/b", "c"),
+        ("/a/b/**/*.ts", "/a/b", "**/*.ts"),
+        ("/*.ts", "/", "*.ts"),
+    ] {
+        for windows in [true, false] { assert split_absolute(separators(pattern, windows)) == .Some((root.clone(), rest.clone())) }
+    }
+    assert separators(r#"src\**\*.ts"#, true) == "src/**/*.ts"
+    assert separators(r#"src\*.ts"#, false) == r#"src\*.ts"#
+    assert separators(r#"!D:\a\*"#, false) == "!D:/a/*"
+    for pattern in ["", "!/a/*.rs", "src/*.rs", r#"!C:\own\**"#] { assert split_absolute(separators(pattern, false)).is_none() }
+    for bad in ["", "../out/*", "a/../*", "!/etc/*", "C:/bad", "!C:/bad"] { assert (try check_pattern(bad)).is_err() }
+}
+
+test "globstar states are distinct even for overlapping recursive paths" {
+    let p = Pattern.compile("**/**/a/**/a/**/b", .Glob)?
+    let states = p.begin()
+    for _ in 0..1000 {
+        states = p.step(states, "a")
+        assert states.len() <= 6
+    }
+    assert p.accepts(p.step(states, "b"))
+    assert (try Pattern.compile("[z-a]", .Glob)).is_err()
+    assert (try Pattern.compile("[", .Override)).is_err()
+    assert Pattern.compile("**/*.{ts,js}", .Override)?.matches(".here/a.js")
+}

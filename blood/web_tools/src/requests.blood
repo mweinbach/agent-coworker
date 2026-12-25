@@ -1,0 +1,136 @@
+/// Outgoing bodies, compared to the requests in web_search_exa_request_tests.rs.
+namespace web_tools
+
+const EXCERPT: u64 = 2500
+
+struct Query {
+    text: str,
+    mode: str,
+    max_results: u64,
+    with_pictures: bool,
+}
+
+fn Query.read(args: std.json.Value) -> Query fails { tool_core.Error } {
+    let text = ""
+    let space = false
+    let length: u64 = 0
+    let .Some(raw) = args.get_view("query") else { fail tool_core.error("query is required") }
+    let .Some(words) = raw.as_str_view() else { fail tool_core.error("query is required") }
+    for c in words.chars() {
+        if std.text.is_whitespace(c) {
+            space = !text.is_empty()
+            continue
+        }
+        if c <= 31 { fail tool_core.error("webSearch query contains unsupported control characters") }
+        if space {
+            text.push(" ")
+            space = false
+            length += 1
+        }
+        length += 1
+        if length > 1000 { fail tool_core.error("webSearch query is too long (max 1000 characters)") }
+        text.push_scalar(c)
+    }
+    if text == "" { fail tool_core.error("webSearch requires a non-empty query") }
+    Query {
+        text, mode: loose.string_at(args, "searchType") ?? "web",
+        max_results: std.num.clamp(loose.count_at(args, "maxResults") ?? 10, 1, 30),
+        with_pictures: if args.get_view("includeImages") is .Some(on) { on.as_bool() ?? false } else { false },
+    }
+}
+
+fn Query.only_images(q: Query) -> bool { q.mode is "image" | "image_search" }
+
+fn exa_body(q: Query, args: std.json.Value) -> std.json.Value {
+    let payload = std.json.object()
+    payload.push("query", loose.text(q.text))
+    payload.push("numResults", std.json.Value.from_u64(std.num.min(q.max_results, 20)))
+    payload.push("type", loose.text(loose.string_at(args, "type") ?? "auto"))
+    payload.push("contents", loose.object([("highlights", loose.object([("maxCharacters", std.json.Value.from_u64(EXCERPT))]))]))
+    if loose.string_at(args, "category") is .Some(category) {
+        payload.push("category", loose.text(if category == "news article" { "news" } else { category }))
+    }
+    for key in ["includeDomains", "excludeDomains"] {
+        if args.get_view(key) is .Some(sites) { payload.push(key, sites) }
+    }
+    payload.finish()
+}
+
+fn parallel_body(q: Query) -> std.json.Value {
+    let count = std.num.min(q.max_results, 20)
+    let excerpts = loose.object([
+        ("max_chars_per_result", std.json.Value.from_u64(EXCERPT)),
+        ("max_chars_total", std.json.Value.from_u64(count * EXCERPT)),
+    ])
+    loose.object([
+        ("objective", loose.text(q.text)), ("search_queries", loose.list([loose.text(q.text)])), ("mode", loose.text("agentic")),
+        ("max_results", std.json.Value.from_u64(count)), ("excerpts", excerpts),
+    ])
+}
+
+priv fn strings(args: std.json.Value, key: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(array) = args.get_view(key) else { return out }
+    let std.json.Value.List { items } = array else { return out }
+    for i in 0..items.len() {
+        if out.len() == limit { break }
+        let .Some(raw) = items[i].as_str_view() else { continue }
+        let s = raw.trim()
+        if s != "" { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn sites(args: std.json.Value, limit: u64) -> Vec<std.json.Value> fails { tool_core.Error } {
+    let only = strings(args, "includeDomains", limit)
+    let skip = strings(args, "excludeDomains", limit)
+    if limit == 10 && !only.is_empty() && !skip.is_empty() {
+        fail tool_core.error("Perplexity image search supports either includeDomains or excludeDomains, not both.")
+    }
+    let domains = [loose.text(s) for s in only]
+    for s in skip {
+        if domains.len() == limit { break }
+        domains.push(loose.text(if s.starts_with("-") { s } else { "-${s}" }))
+    }
+    domains
+}
+
+fn perplexity_body(q: Query, args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    let count = if q.mode == "people" { q.max_results } else { std.num.min(q.max_results, 20) }
+    let payload = std.json.object()
+    payload.push("query", loose.text(q.text))
+    payload.push("max_results", std.json.Value.from_u64(count))
+    payload.push("max_tokens_per_page", std.json.Value.from_u64(1024))
+    if q.mode is "fast" | "people" { payload.push("search_type", loose.text(q.mode)) }
+    let domains = sites(args, 200)?
+    if !domains.is_empty() { payload.push("search_domain_filter", loose.list(domains)) }
+    if loose.string_at(args, "recency") is .Some(word) { payload.push("search_recency_filter", loose.text(word)) }
+    let place = (loose.string_at(args, "country") ?? "").trim()
+    if !place.is_empty() {
+        if place.len() != 2 || !std.text.is_ascii_alpha(place.byte(0)) || !std.text.is_ascii_alpha(place.byte(1)) {
+            fail tool_core.error("webSearch country must be a 2-letter ISO 3166-1 alpha-2 code (e.g. \"US\").")
+        }
+        payload.push("country", loose.text(std.text.ascii_upper_str(place)))
+    }
+    payload.finish()
+}
+
+fn image_body(q: Query, args: std.json.Value, model: str) -> std.json.Value fails { tool_core.Error } {
+    let tool = std.json.object()
+    let count = if q.only_images() { q.max_results } else { std.num.min(q.max_results, 10) }
+    tool.push("type", loose.text("image_search"))
+    tool.push("max_results", std.json.Value.from_u64(count))
+    let filters = std.json.object()
+    let domains = sites(args, 10)?
+    if !domains.is_empty() { filters.push("domain_filter", loose.list(domains)) }
+    let formats = strings(args, "imageFormats", 10)
+    if !formats.is_empty() { filters.push("format_filter", loose.list([loose.text(std.text.ascii_lower_str(s)) for s in formats])) }
+    if args.get_view("safeSearch") is .Some(safe) && safe.is_bool() { filters.push("safe_search", safe) }
+    if filters.keys.len() > 0 { tool.push("filters", filters.finish()) }
+    loose.object([
+        ("model", loose.text(model)),
+        ("instructions", loose.text("Call the image_search tool once for the exact query, then reply briefly with done.")),
+        ("input", loose.text(q.text)), ("max_steps", std.json.Value.from_u64(3)), ("max_output_tokens", std.json.Value.from_u64(64)),
+        ("tools", loose.list([tool.finish()])), ("tool_choice", loose.object([("type", loose.text("image_search"))])),
+    ])
+}

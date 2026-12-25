@@ -1,0 +1,45 @@
+/// A program needs JSON. A model needs all the attachments. The scratchpad needs the text only.
+namespace tool_core
+
+pub fn Output.value(o: Output) -> std.json.Value {
+    match o {
+        .Text(text) => loose.text(text)
+        .Json(v) => v.clone()
+        .Content(parts) => {
+            let encoded = wire.encode<Vec<inference.ToolResultPart>>(parts)
+            let list = std.json.Value.parse(encoded) catch { std.json.Bad { .. } => return .Null }
+            loose.object([("parts", move list)])
+        }
+    }
+}
+
+pub fn Output.parts(o: Output) -> Vec<inference.ToolResultPart> {
+    match o {
+        .Text(text) => [.Text { text: text.clone() }]
+        .Json(v) => [.Text { text: v.encode() }]
+        .Content(parts) => parts.clone()
+    }
+}
+
+pub fn Output.text(o: Output) -> Option<str> {
+    match o {
+        .Text(s) => .Some(s.clone())
+        .Json(v) => .Some(std.json.encode_pretty<std.json.Value>(v))
+        .Content(parts) => {
+            let all: Vec<str> = []
+            for p in parts { if p is .Text { text } { all.push(text.clone()) } }
+            if all.is_empty() { .None } else { .Some(std.text.join(all, "\n")) }
+        }
+    }
+}
+
+pub fn Output.contains_media(o: Output) -> bool {
+    if o is .Content(parts) { parts.any { p => p is .Media { .. } } } else { false }
+}
+
+/// A text answer that cannot be mistaken for a changed file or a picture.
+pub fn text(s: str) -> Output { .Text(s.clone()) }
+
+pub fn image(mime: str, data: str) -> inference.ToolResultPart {
+    .Media { kind: .Image, source: .Base64 { mime_type: mime.clone(), data: data.clone() } }
+}

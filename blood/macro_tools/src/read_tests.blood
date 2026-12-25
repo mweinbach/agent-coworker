@@ -1,0 +1,39 @@
+namespace macro_tools
+
+fn with_project(move bytes: Vec<u8>, move project: Vec<u8>) -> Vec<u8> fails { office_files.Error } {
+    let part = "xl/vbaProject.bin"
+    let package = office_files.Package.open(move bytes, .Sheet)?
+    package.add_part(part, "application/vnd.ms-office.vbaProject", project)?
+    let _ = package.add_relation("xl/workbook.xml", "vbaProject", .Part(part))?
+    package.set_type("xl/workbook.xml", "application/vnd.ms-excel.sheet.macroEnabled.main+xml")?
+    package.save()?
+}
+
+fn book_with(source: str) -> Vec<u8> fails { sheet_files.Error, vba_projects.Error, office_files.Error } {
+    let workbook = sheet_files.blank_xlsx(["Data"])?
+    let project = vba_projects.sample_project([("Module1", .Standard, source.clone())])?
+    with_project(workbook, project)?
+}
+
+test "line numbers, empty modules, old line endings and the end of a page" {
+    let own = vba_projects.Module { name: "One", source: "First\r\nSecond\nLast" }
+    assert numbered(own, 2) == "One (standard module, 3 lines), with line numbers:\n2\tSecond\n3\tLast\n"
+    assert numbered(own, std.u64.MAX).ends_with("with line numbers:\n")
+    assert line_count("") == 0 && line_count("\n\n") == 2 && line_count("abc\n") == 1
+    let big = vba_projects.Module { name: "Unicode" }
+    for _i in 0..1_000 { big.source.push("λ | 😀 | 123456789 | 𐍈 | abcdefghijklmnopqrstuvwxyz\n") }
+    let lines = numbered(big, 1)
+    assert lines.len() < MAX_CODE + 100 && lines.contains("Read on with \"from_line\"")
+    assert lines.trim().ends_with(".") && !lines.contains("1000\t")
+}
+
+test "a list and source of a module never run it" {
+    let file = book_with("Sub Hi()\nEnd Sub")?
+    provide { std.sys.Clock.Fixed, tool_core.NoHost, office_tools.NoAccess } {
+        let list = overview(file, "a.xlsm")?
+        assert list.contains("Module1.Hi (line 1)") && list.contains("- Module1 (standard module, 2 lines)")
+        assert code(file, "mODULE1", 2)?.ends_with("2\tEnd Sub\n")
+        assert (try code(file, "Bad", 1)).is_err()
+        assert (try code_password(file, "a.xlsm")) is .Ok(.None)
+    }
+}

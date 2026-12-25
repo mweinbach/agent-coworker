@@ -1,0 +1,98 @@
+/// Checks shared by a call in the chat, a program and a deferred call.
+namespace tool_core
+
+/// For the constant schemas of built-in tools. A bad one can't be called.
+pub fn definition(name: str, description: str, schema: str) -> inference.ToolDefinition {
+    let parameters = std.json.Value.parse(schema) catch { std.json.Bad { .. } => std.json.Value.Null }
+    inference.ToolDefinition { name: name.clone(), description: description.clone(), parameters }
+}
+
+pub fn required(args: std.json.Value, key: str) -> str fails { Error } {
+    let word = (loose.string_at(args, key) ?? "").trim()
+    if word == "" { fail error("'${key}' is required.") }
+    word
+}
+
+/// Count the tree before copying it, encoding it or following references from a schema.
+/// A write can carry two million characters. Even as four-byte characters they fit here, as do
+/// both halves of the longest edit.
+pub fn check_shape(value: std.json.Value) fails { Error } {
+    let left: u64 = 16 * 1024 * 1024
+    measure(value, 0, mut left)?
+}
+
+priv fn spend(n: u64, mut left: u64) fails { Error } {
+    if n > left { fail error("The tool arguments are too large.") }
+    left -= n
+}
+
+priv fn measure(value: std.json.Value, depth: u64, mut left: u64) fails { Error } {
+    if depth > 64 { fail error("Tool arguments are nested too deeply.") }
+    spend(24, mut left)?
+    match value {
+        .Str { value: s } => spend(s.len(), mut left)?
+        .List { items } => for i in 0..items.len() { measure(items[i], depth + 1, mut left)? }
+        .Object { keys, values } => {
+            if keys.len() != values.len() { fail error("Incomplete JSON object.") }
+            let seen = std.BTreeMap.new<str, bool>()
+            for i in 0..keys.len() {
+                spend(keys[i].len(), mut left)?
+                if seen.contains(keys[i]) { fail error("Duplicate field in tool arguments.") }
+                seen.insert(keys[i].clone(), true)
+                measure(values[i], depth + 1, mut left)?
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn names(v: std.json.Value, name: str) -> bool {
+    if v is .List { items } {
+        for i in 0..items.len() { if items[i].as_str() == .Some(name.clone()) { return true } }
+        return false
+    }
+    v.as_str() == .Some(name.clone())
+}
+
+/// Providers sometimes send null for every optional property they wanted to omit. A required null,
+/// a nullable property and a key outside the schema all have to survive this pass.
+priv fn without_optional_nulls(schema: std.json.Value, args: std.json.Value) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = args else { return args.clone() }
+    let .Some(properties) = schema.get_view("properties") else { return args.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(child) = properties.get_view(key) else {
+            out.push(key, values[i])
+            continue
+        }
+        if values[i].is_null() {
+            let must = if schema.get_view("required") is .Some(req) { names(req, key) } else { false }
+            let nullable = if child.get_view("type") is .Some(t) { names(t, "null") } else { false }
+            if !must && !nullable { continue }
+        }
+        out.push(key, without_optional_nulls(child, values[i]))
+    }
+    out.finish()
+}
+
+/// For a server's structured answer, where every null stays.
+pub fn verify(schema: std.json.Value, value: std.json.Value) fails { Error } {
+    check_shape(schema)?
+    check_shape(value)?
+    check_schema(schema, value)?
+}
+
+priv fn check_schema(schema: std.json.Value, value: std.json.Value) fails { Error } {
+    let issues = js_vm.validate_json_value(schema, value) catch { js_vm.JournalError { message } => fail error("invalid tool schema: ${message}") }
+    if !issues.is_empty() { fail error("Invalid tool arguments: ${issues[0]}") }
+}
+
+pub fn validate(schema: std.json.Value, args: std.json.Value) -> std.json.Value fails { Error } {
+    if !args.is_object() { fail error("Tool arguments must be a JSON object") }
+    check_shape(schema)?
+    check_shape(args)?
+    let clean = without_optional_nulls(schema, args)
+    check_schema(schema, clean)?
+    clean
+}

@@ -1,0 +1,23 @@
+/// The file boundary shared by Cowork's tools.
+Package {
+    name: "tool_files"
+    src: "src"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "mcp_core" }
+        Dep { name: "sandbox_core" }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_caps: [.Env, .Process]
+    ffi: Ffi {
+        symbols: [
+            "fcntl", "getdents64", "__getdirentries64", "__error", "memcpy", "fstatat",
+            "fchown", "fstat", "fcopyfile", "acl_get_fd", "acl_init", "acl_set_fd", "acl_free",
+            "flistxattr", "fgetxattr", "fsetxattr", "fremovexattr",
+            "openat", "renameat", "unlinkat", "linkat", "mkdirat",
+        ]
+    }
+}

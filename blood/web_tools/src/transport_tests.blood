@@ -1,0 +1,38 @@
+namespace web_tools
+
+priv layer ToFixture: std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        assert addr.ip().text() is "8.8.8.8" | "127.0.0.1"
+        std.sys.Net.connect_start(std.sys.SocketAddr.localhost(addr.port()))?
+    }
+    ..
+}
+
+fn online() -> tool_core.Context {
+    let ctx = tool_core.Context.local("/workspace", "/isolated")
+    ctx.policy = .FullAccess { network: true }
+    ctx
+}
+
+test "pin a real GET, keep Host and path, no proxy or external connection" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_core.NoHost } {
+        let server = model_http.Loopback.open()?
+        defer server.close()
+        let url = check_url("http://docs.example.test:${server.port}/page")?
+        scope {
+            let worker = fork { server.serve { mut c =>
+                let .Some(req) = c.head() ?? .None else { return }
+                let code: u16 = if req.header("host") == .Some("docs.example.test:${server.port}") && req.path == "/page" { 200 } else { 400 }
+                c.answer(code, [("content-type", "text/plain")], "pinned")
+            } }
+            let ctx = online()
+            let out = provide { std.sys.Dns.Memory, ToFixture } {
+                std.sys.DnsTable.set("docs.example.test", ["8.8.8.8"])
+                try request(ctx, url, .None)
+            }
+            worker.cancel()
+            let page = out?
+            assert std.text.from_utf8_lossy(page.bytes) == "pinned"
+        }
+    }
+}

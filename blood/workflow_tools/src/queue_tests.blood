@@ -1,0 +1,33 @@
+namespace workflow_tools
+
+test "authorized registry stores project and global definitions, masks faulty overrides" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-registry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let ctx = tool_core.Context.local(config.join(base, "ws"), config.join(base, "home"))
+        ctx.strictness.yolo = true
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        std.sys.Fs.make_dir_all(ctx.home)?
+        let script = r#"
+            export const meta = { name: "version", description: "global", phases: ["build"] };
+            export default async function () { return "global"; }
+        "#
+        let local = script.replace("global", "project")
+        let _ = save(ctx, "version", .UserWorkflows, script, false)?
+        let _ = save(ctx, "version", .ProjectWorkflows, local, false)?
+        let (item, body) = resolve(ctx, "version")?
+        assert body == "${local.trim_end()}\n" && item.scope == "project"
+        assert (try save(ctx, "version", .ProjectWorkflows, script, false)).is_err()
+        assert (try save(ctx, "bad-name", .ProjectWorkflows, script, true)).is_err()
+        let listed = list(ctx)?
+        let .Some(workflows) = listed.get_view("workflows") else { assert false; return }
+        assert workflows.len() == 1
+        assert workflows.at(0)?.get("description")?.as_str() == .Some("project")
+        let _ = save(ctx, "version", .ProjectWorkflows, script, true)?
+        assert resolve(ctx, "version")?.1.contains("global")
+        std.sys.write_text(item.path, "export default () => 1;")?
+        assert list(ctx)?.get("diagnostics")?.len() == 1
+        assert list(ctx)?.get("workflows")?.len() == 0
+    }
+}

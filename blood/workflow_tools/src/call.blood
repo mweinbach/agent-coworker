@@ -1,0 +1,174 @@
+/// Parsing and canonicalizing the JSON that crosses the one child-agent callback.
+namespace workflow_tools
+
+const INLINE_CHARS: u64 = 20_000
+const MAX_PROMPT_CHARS: u64 = 2_000_000
+
+@derive(wire.Json)
+struct Options {
+    @wire.Json(optional) agent_type: Option<str> = .None,
+    @wire.Json(optional) model: Option<str> = .None,
+    @wire.Json(optional) effort: Option<str> = .None,
+    @wire.Json(optional) isolation: Option<str> = .None,
+    @wire.Json(optional) briefing: Option<str> = .None,
+    @wire.Json(optional) target_paths: Option<Vec<str>> = .None,
+    @wire.Json(optional) input_format: Option<str> = .None,
+    @wire.Json(optional) schema: Option<std.json.Value> = .None,
+    @wire.Json(default_json: "600000") timeout_ms: u64 = 600_000,
+    @wire.Json(default_json: "\"fail\"") on_error: str = "fail",
+    @wire.Json(optional) label: Option<str> = .None,
+    @wire.Json(optional) phase: Option<str> = .None,
+}
+
+struct Call {
+    prompt: str,
+    chars: u64,
+    opts: Options,
+}
+
+fn valid_format(ext: str) -> bool {
+    if ext.len() == 0 || ext.len() > 16 || !std.text.is_ascii_alnum(ext.byte(0)) { return false }
+    for i in 1..ext.len() {
+        let b = ext.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+fn non_empty(name: str, move s: Option<str>) -> Option<str> fails { tool_core.Error } {
+    let .Some(raw) = s else { return .None }
+    let v = raw.trim()
+    if v.is_empty() { fail tool_core.error("$name must not be empty") }
+    .Some(move v)
+}
+
+fn parse_call(payload: str) -> Call fails { tool_core.Error } {
+    let root = std.json.Value.parse(payload) catch { e => fail tool_core.error(e.format()) }
+    tool_core.check_shape(root)?
+    let .Object { keys, .. } = root else { fail tool_core.error("agent call payload must be an object") }
+    for i in 0..keys.len() {
+        if !(keys[i] is "prompt" | "opts") { fail tool_core.error("unknown agent call field '${keys[i]}'") }
+    }
+    let .Some(raw) = loose.string_at(root, "prompt") else { fail tool_core.error("prompt must be a string") }
+    let prompt = raw.trim()
+    if prompt.is_empty() { fail tool_core.error("prompt must not be empty") }
+    let chars = std.text.char_count(prompt)
+    if chars > MAX_PROMPT_CHARS { fail tool_core.error("prompt exceeds $MAX_PROMPT_CHARS character limit") }
+    let cleaned = std.json.object()
+    if root.get_view("opts") is .Some(obj) && !obj.is_null() {
+        let .Object { keys: names, values } = obj else { fail tool_core.error("opts must be an object") }
+        for i in 0..names.len() {
+            if !values[i].is_null() { cleaned.push(names[i], values[i]) }
+        }
+    }
+    let opts = wire.decode<Options>(cleaned.finish()) catch { e => fail tool_core.error(e.message()) }
+    opts.agent_type = non_empty("agentType", opts.agent_type.clone())?
+    opts.model = non_empty("model", opts.model.clone())?
+    if opts.effort is .Some(e) && !(e is "none" | "minimal" | "light" | "low" | "medium" | "high" | "xhigh" | "max") {
+        fail tool_core.error("invalid effort '$e'")
+    }
+    if opts.isolation is .Some(mode) && !(mode is "none" | "brief") { fail tool_core.error("invalid isolation '$mode'") }
+    if opts.briefing is .Some(b) {
+        let t = b.trim()
+        if t.is_empty() || std.text.char_count(t) > 20_000 { fail tool_core.error("briefing must be 1..=20000 characters") }
+        opts.briefing = .Some(move t)
+    }
+    if opts.isolation == .Some("brief") && opts.briefing.is_none() {
+        fail tool_core.error("briefing is required when isolation is \"brief\"")
+    }
+    if opts.target_paths is .Some(paths) {
+        let cleaned_paths: Vec<str> = []
+        for p in paths {
+            let t = p.trim()
+            if t.is_empty() { fail tool_core.error("targetPaths entries must be non-empty") }
+            cleaned_paths.push(move t)
+        }
+        opts.target_paths = .Some(move cleaned_paths)
+    }
+    if opts.input_format is .Some(ext) {
+        let e = ext.trim()
+        if !valid_format(e) { fail tool_core.error("invalid inputFormat '$ext'") }
+        opts.input_format = .Some(move e)
+    }
+    if opts.schema is .Some(s) && !s.is_object() { fail tool_core.error("schema must be a JSON object") }
+    if opts.timeout_ms < 1000 || opts.timeout_ms > 3_600_000 { fail tool_core.error("timeoutMs must be between 1000 and 3600000") }
+    if !(opts.on_error is "fail" | "null") { fail tool_core.error("invalid onError '${opts.on_error}'") }
+    if opts.label is .Some(l) {
+        let t = l.trim()
+        if t.is_empty() || std.text.char_count(t) > 120 { fail tool_core.error("label must be 1..=120 characters") }
+        opts.label = .Some(move t)
+    }
+    opts.phase = non_empty("phase", opts.phase.clone())?
+    Call { prompt, chars, opts }
+}
+
+struct Routing {
+    provider: str,
+    model: str,
+    cross_provider: bool,
+    allowed: Vec<str>,
+    registry_available: bool,
+}
+
+fn routing(ctx: tool_core.Context, s: Settings) -> Routing {
+    let cross_provider = s.routing is .Some(r) && r.mode is .CrossProviderAllowlist
+    let allowed: Vec<str> = []
+    if cross_provider && s.routing is .Some(cfg) {
+        let seen = std.BTreeSet.new<str>()
+        for item in cfg.allowed_refs { if seen.insert(item.clone()) { allowed.push(item.clone()) } }
+        allowed.sort()
+    }
+    Routing {
+        provider: ctx.provider.clone(), model: ctx.model.clone(), cross_provider, allowed,
+        registry_available: ctx.builtin_dir.is_some() || ctx.dirs.is_some(),
+    }
+}
+
+/// Preserve TS/Rust digests for explicitly named providers. Implicit selection is sensitive to
+/// the turn's provider, default model and *set* of eligible child routes, including routing mode.
+fn call_digest(r: Routing, args_hash: str, c: Call) -> str {
+    let opts = trusted(c.opts)
+    let .Object { keys, values } = opts else { return "" }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i], values[i]) }
+    if c.opts.model is .Some(model) {
+        if config.parse_child_model_ref(model, .None).is_none() && !explicit_provider_prefix(model) {
+            out.push("provider", loose.text(r.provider))
+        }
+    } else {
+        out.push("provider", loose.text(r.provider))
+        out.push("model", loose.text(r.model))
+        out.push("childModelRoutingMode", loose.text(if r.cross_provider { "cross-provider-allowlist" } else { "same-provider" }))
+        if r.cross_provider && !r.allowed.is_empty() { out.push("allowedChildModelRefs", trusted(r.allowed)) }
+    }
+    js_vm.digest_agent_call(args_hash, c.prompt, out.finish())
+}
+
+priv fn explicit_provider_prefix(name: str) -> bool {
+    if (try name.find(":")) is .Ok(pos) { protocol.ProviderId.parse(name[..pos]).is_some() } else { false }
+}
+
+/// A cross-provider hit would bypass today's allowlist and authentication gate. An empty explicit
+/// model (e.g. "openai:") must reach the live rejection path too, even for a seeded digest.
+fn can_replay(r: Routing, c: Call, value: std.json.Value) -> bool needs { Control } {
+    if c.opts.schema is .Some(schema) && !value.is_null() {
+        let .Ok(issues) = try js_vm.validate_json_value(schema, value) else { return false }
+        if !issues.is_empty() { return false }
+    }
+    if value.is_null() && c.opts.on_error != "null" {
+        let .Some(schema) = c.opts.schema else { return false }
+        let .Ok(issues) = try js_vm.validate_json_value(schema, value) else { return false }
+        if !issues.is_empty() { return false }
+    }
+    let .Some(model) = c.opts.model else { return true }
+    if !explicit_provider_prefix(model) { return true }
+    let .Some(child) = config.parse_child_model_ref(model, .None) else { return false }
+    if child.provider.text() != r.provider { return false }
+    if child.provider is .Lmstudio | .Bedrock || !r.registry_available { return true }
+    !(Control.model_origin(child.provider, child.model) is .Foreign)
+}
+
+fn task_locked(message: str) -> bool {
+    let lower = std.text.ascii_lower_str(message)
+    lower.contains("task_locked") || lower.contains("locked by active task") || lower.contains("locked by task")
+}

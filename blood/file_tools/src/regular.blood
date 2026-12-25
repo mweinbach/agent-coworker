@@ -1,0 +1,140 @@
+/// grep follows grep-regex in refusing a pattern that asks for a literal newline. A single
+/// character set such as [\n;], (\n|;) or \s may include a newline. It still searches per line.
+namespace file_tools
+
+fn grep_pattern(source: str, sensitive: bool) -> regex.Matcher fails { tool_core.Error } {
+    if source.is_empty() { fail tool_core.error("pattern must not be empty") }
+    // The compiler has separate limits on the expanded program. Bound its input as well.
+    if source.len() > 16 * 1024 { fail tool_core.error("The regular expression is longer than 16 KiB.") }
+    let pattern = if sensitive { source.clone() } else { "(?i)$source" }
+    let parsed = regex.parse_runtime(pattern) catch { e => fail rejected(source, e.why) }
+    let info = parsed.info()
+    if info.has_lookaround { fail rejected(source, "look-around is not supported") }
+    if info.literal_newline_at.is_some() {
+        let scan = Newlines { }
+        let part = scan.group(pattern, false, 0)
+        if part is .LineFeed | .Invalid { fail rejected(source, r#"the literal "\n" is not allowed in a regex"#) }
+    }
+    regex.Matcher.from_parsed(parsed, regex.CompileOptions {}) catch { e => fail rejected(source, e.why) }
+}
+
+priv fn rejected(pattern: str, why: str) -> tool_core.Error { tool_core.error("Invalid regex pattern '$pattern': $why") }
+
+@derive(Copy, Eq)
+priv enum Atom { Empty, LineFeed, Single, Other, Invalid }
+
+@derive(Copy)
+priv struct Newlines { at: u64 = 0, verbose: bool = false }
+
+/// The syntax has already been checked. Only the pieces that can simplify to a single newline
+/// matter here. No expansion of counted repeats, searching over Unicode, or class recompilation.
+priv fn Newlines.group(mut scan: Newlines, source: str, captures: bool, depth: u64) -> Atom {
+    if depth > 64 { return .Invalid }
+    let saved = scan.verbose
+    let (linefeed, another, many) = (false, false, false)
+    let piece = Atom.Empty
+    loop {
+        let c = if scan.at < source.len() { source.byte(scan.at) } else { 0 }
+        if scan.at == source.len() || c == ')' || c == '|' {
+            if piece == .LineFeed { linefeed = true } else if piece == .Single { another = true } else { many = true }
+            if scan.at < source.len() { scan.at += 1 }
+            if c != '|' { break }
+            piece = .Empty
+            continue
+        }
+        let at = scan.at
+        let decoded = std.text.decode_char(source, at)
+        scan.at += decoded.len
+        if scan.verbose && std.text.is_whitespace(decoded.c) { continue }
+        if scan.verbose && c == '#' {
+            let end = std.bytes.find_byte(source, scan.at, source.len(), '\n')
+            scan.at = std.num.min(source.len(), end + 1)
+            continue
+        }
+        let atom: Atom = match c {
+            '[' => scan.class(source)
+            '\\' => scan.escape(source)
+            '(' => scan.nested(source, depth)
+            '\n' => .LineFeed
+            '^' | '$' | '*' | '+' | '?' | '{' => .Other
+            _ => .Single
+        }
+        if atom == .Empty { continue }
+        if atom == .Invalid || piece == .LineFeed || atom == .LineFeed && piece != .Empty { return .Invalid }
+        piece = if piece == .Empty { atom } else { .Other }
+    }
+    scan.verbose = saved
+    if linefeed && many { return .Invalid }
+    if linefeed && !another { return if captures { .Invalid } else { .LineFeed } }
+    if captures || many { .Other } else { .Single }
+}
+
+priv fn Newlines.nested(mut scan: Newlines, source: str, depth: u64) -> Atom {
+    if scan.at == source.len() || source.byte(scan.at) != '?' { return scan.group(source, true, depth + 1) }
+    scan.at += 1
+    let outer = scan.verbose
+    let negative = false
+    while scan.at < source.len() {
+        let b = source.byte(scan.at)
+        scan.at += 1
+        if b == ')' { return .Empty }
+        if b == 'x' { scan.verbose = !negative }
+        if b == '-' { negative = true }
+        if b == ':' || b == '>' {
+            let piece = scan.group(source, b == '>', depth + 1)
+            scan.verbose = outer
+            return piece
+        }
+    }
+    .Other
+}
+
+priv fn Newlines.escape(mut scan: Newlines, source: str) -> Atom {
+    if scan.at == source.len() { return .Other }
+    let what = std.text.decode_char(source, scan.at)
+    let c = what.c
+    scan.at += what.len
+    if c == 'n' || c == '\n' { return .LineFeed }
+    if c == 'b' || c == 'B' || c == 'A' || c == 'z' || c == '<' || c == '>' { return .Other }
+    if c != 'x' && c != 'u' && c != 'U' && c != 'p' && c != 'P' { return .Single }
+    let curly = scan.at < source.len() && source.byte(scan.at) == '{'
+    if curly { scan.at += 1 }
+    let start = scan.at
+    let digits = if c == 'x' { 2u64 } else if c == 'U' { 8 } else if c == 'u' { 4 } else { 1 }
+    while scan.at < source.len() {
+        if curly && source.byte(scan.at) == '}' || !curly && scan.at - start >= digits { break }
+        scan.at += std.text.decode_char(source, scan.at).len
+    }
+    let end = scan.at
+    if curly && end < source.len() { scan.at += 1 }
+    if c == 'p' || c == 'P' { return .Single }
+    let a = start
+    while a < end && source.byte(a) == '0' { a += 1 }
+    if end - a == 1 && (source.byte(a) == 'a' || source.byte(a) == 'A') { .LineFeed } else { .Single }
+}
+
+priv fn Newlines.class(mut scan: Newlines, source: str) -> Atom {
+    let start = scan.at
+    let only_lf = true
+    let other = false
+    let intersection = false
+    let depth: u64 = 1
+    while scan.at < source.len() {
+        let at = scan.at
+        let ch = std.text.decode_char(source, at)
+        scan.at += ch.len
+        if ch.c == ']' && at > start {
+            depth -= 1
+            if depth == 0 { return if only_lf && (!other || intersection) { .LineFeed } else { .Single } }
+        } else if ch.c == '[' {
+            depth += 1
+        } else if ch.c == '&' && scan.at < source.len() && source.byte(scan.at) == '&' {
+            intersection = true
+            only_lf = true
+            scan.at += 1
+        } else if ch.c == '\\' {
+            if scan.escape(source) != .LineFeed { only_lf = false; other = true }
+        } else if ch.c != '\n' { only_lf = false; other = true }
+    }
+    .Single
+}

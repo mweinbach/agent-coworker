@@ -1,0 +1,73 @@
+/// The exact URL that will go on the wire and the complete list of addresses it may connect to.
+namespace web_tools
+
+/// Also bounds a chain of relative redirects and the URL in the answer.
+priv const MAX_URL_BYTES: u64 = 16 * 1024
+
+priv fn local_name(host: str) -> bool {
+    let name = std.text.ascii_lower_str(std.text.strip_suffix(host.trim(), ".") ?? host.trim())
+    if name.contains("..") || name.ends_with(".") { return true }
+    for suffix in ["localhost", "local", "internal", "home.arpa"] {
+        if name == suffix || name.ends_with(".${suffix}") { return true }
+    }
+    config_core.one_of(name, ["", "metadata", "metadata.goog", "instance-data", "broadcasthost"])
+}
+
+fn bare(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+fn check_reference(raw: str) fails { tool_core.Error } {
+    if raw.len() > MAX_URL_BYTES { fail tool_core.error("URL is too long.") }
+    for c in raw.chars() {
+        if c < 32 || (c >= 127 && c < 160) || c == '\\' { fail tool_core.error("Blocked invalid URL.") }
+    }
+}
+
+/// Do not put the raw input in an error. A rejected URL can contain a password.
+fn check_url(raw: str) -> std.url.Url fails { tool_core.Error } {
+    check_reference(raw)?
+    let url = std.url.parse(raw.trim()) catch { std.Malformed { .. } => fail tool_core.error("Invalid URL.") }
+    if !(url.scheme is "http" | "https") { fail tool_core.error("Blocked unsupported URL scheme (only http and https are allowed).") }
+    if url.userinfo != "" { fail tool_core.error("Blocked URL containing embedded credentials.") }
+    if url.host == "" || url.host.len() > 254 || url.port == .Some(0) || url.host.contains("%") {
+        fail tool_core.error("Blocked invalid hostname or port.")
+    }
+    if url.text.len() > MAX_URL_BYTES { fail tool_core.error("URL is too long.") }
+    url
+}
+
+/// A provider URL is a setting from the host. The model never picks it. As in Rust, a trusted
+/// local search server may listen on this computer. Every address of that name must be local then.
+fn search_endpoint(raw: str) -> std.url.Url fails { tool_core.Error } {
+    check_reference(raw)?
+    let url = model_http.check_endpoint(raw) catch { e => fail tool_core.error(e.message) }
+    check_url(url.text)?
+}
+
+fn addresses(url: std.url.Url, for_search: bool) -> Vec<str> needs { std.sys.Dns } fails { tool_core.Error } {
+    let host = bare(url.host)
+    let local = for_search && runtime_core.is_loopback(url)
+    if !local && local_name(host) { fail tool_core.error("Blocked local/internal hostname.") }
+    let found = if (try std.sys.IpAddr.parse(host)).is_ok() { [host.clone()] } else {
+        std.sys.Dns.resolve(host) catch { _ => fail tool_core.error("DNS lookup failed.") }
+    }
+    if found.is_empty() { fail tool_core.error("DNS lookup returned no addresses.") }
+    for address in found {
+        if local {
+            if !(address is "127.0.0.1" | "::1") { fail tool_core.error("Blocked non-loopback answer for a local provider.") }
+        } else if runtime_core.is_private_address(address) {
+            fail tool_core.error("Blocked private, loopback or reserved IP address.")
+        }
+    }
+    found
+}
+
+/// The original name stays in the URL, Host header, SNI and certificate check. Nothing in the
+/// transport may resolve it again through the system, including TLS and address fallback.
+priv layer Pinned(host: str, checked: Vec<str>): std.sys.Dns {
+    fn resolve(name: str) -> Vec<str> fails { std.sys.DnsError } {
+        if name != host { fail .InvalidHost { host: name.clone() } }
+        checked.clone()
+    }
+}

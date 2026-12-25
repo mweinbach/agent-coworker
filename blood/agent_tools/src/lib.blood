@@ -1,0 +1,90 @@
+/// Child agents, thread management and isolated Git worktrees, from cowork-tools.
+///
+/// The harness supplies [[AgentControl]] for the parent session and [[ThreadControl]] for the server.
+/// It owns session storage, profiles, the set of known projects and the lifetime of turns. A harness
+/// without these facilities can use [[NoAgents]] and [[NoThreads]] and omit their definitions.
+///
+/// Different from Rust on purpose:
+/// - Dispatch rechecks the root, scope, tool allowlist and role even for direct agent calls. A child
+///   gets the parent's sandbox as a ceiling, including when the parent has no network.
+/// - The combined thread tool checks the selected action's required arguments, role grant and
+///   approval hook too. Remote or device workspace names stop before a server lookup.
+/// - Child scopes have at most 256 input paths of 4096 bytes each. We check them against the file
+///   tools' read restrictions and deduplicate equivalent paths.
+///   Targets are grants for the harness to check again when it starts a turn, never open handles.
+/// - Worktrees require approval and an enforcing sandbox. Git runs offline, without user
+///   settings, hooks or checkout filters. Windows has no backend yet. We require the Git installed
+///   under /usr/bin on Linux or Apple's Command Line Tools on macOS. Refs and output are bounded,
+///   stderr stays private and a timed-out Git is stopped after 30 seconds by default.
+/// - The workspace must have its own .git or a checked link to the registered project. Incomplete
+///   object stores fail offline. A turn interrupted after Git registers the branch may leave a
+///   worktree to recover. Never remove a possibly changed registration behind the user's back.
+namespace agent_tools
+
+/// Full catalog, for schema lookup. Use [[agent_definitions]] and [[thread_definitions]] for a turn.
+pub fn definitions() -> Vec<inference.ToolDefinition> {
+    let all = [a.definition() for a in CHILDREN]
+    for t in THREADS { all.push(t.definition()) }
+    all.push(combined_definition())
+    all
+}
+
+/// Model calls from a child or a path-scoped session can't start or control more agents or reach
+/// other sessions. This is checked again when a call runs, even if it came from a deferred catalog.
+fn check_session(ctx: tool_core.Context, threads: bool) fails { tool_core.Error } {
+    if !ctx.is_root {
+        fail tool_core.error(if threads { "Thread management tools are restricted to root sessions." } else { "Child agents are unavailable in this session." })
+    }
+    if !ctx.targets.is_empty() || ctx.strictness.scoped {
+        if threads { fail tool_core.error("Thread management tools are unavailable to path-scoped (targetPaths) sessions.") }
+        fail tool_core.error("Child agents are unavailable to path-scoped (targetPaths) sessions.")
+    }
+}
+
+fn permitted(ctx: tool_core.Context, name: str) -> bool {
+    let .Some(names) = ctx.allowed_tools else { return true }
+    names.contains(name)
+}
+
+/// Parallel reads in a batch. A wait and a combined call are both sequential, as in Rust.
+pub fn parallel_read(name: str) -> bool {
+    if AgentAction.named(name) is .Some(a) { return a is .List | .Inspect }
+    if ThreadAction.named(name) is .Some(t) { return t.reads() }
+    false
+}
+
+/// Call this before schema validation. A model may still use the old `message` spelling for a follow-up.
+pub fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+    tool_core.check_shape(args)?
+    if AgentAction.named(name).is_some() { return args.clone() }
+    if name != "threadManagement" && ThreadAction.named(name).is_none() { fail tool_core.error("Unknown agent or thread tool.") }
+    prepare_thread(name, args)?
+}
+
+/// The dispatcher has already run the turn's approval hook. The policy here applies to calls through
+/// either spelling, even ones from code, and can't be lifted by an approval for another tool.
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
+    needs { std.sys.Fs, tool_core.Host, AgentControl, ThreadControl } fails { tool_core.Error } {
+    if AgentAction.named(name) is .Some(action) { return .Json(child(ctx, action, args)?) }
+    .Json(thread(ctx, name, args)?)
+}
+
+/// Keep only the fields of this action. In particular a caller cannot pass the workflow host's
+/// system prompt suffix, another parent's id, or settings meant for some other thread action.
+fn project_args(args: std.json.Value, schema: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if schema.get_view("properties") is .Some(.Object { keys, .. }) {
+        for i in 0..keys.len() { if args.get_view(keys[i]) is .Some(v) { o.push(keys[i], v.to_owned()) } }
+    }
+    o.finish()
+}
+
+/// Replace or omit one member. A null optional property is omitted by the common validator.
+fn put(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != key { o.push(keys[i], values[i]) } }
+    }
+    if !value.is_null() { o.push(key, value) }
+    o.finish()
+}

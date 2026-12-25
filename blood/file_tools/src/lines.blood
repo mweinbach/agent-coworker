@@ -1,0 +1,187 @@
+/// File-local line numbers and context, writing into the same byte-limited response for the
+/// entire search. Keep undecoded bytes until after matching: invalid UTF-8 must not hide a hit.
+namespace file_tools
+
+const GREP_BUFFER: u64 = 10 * 1024 * 1024
+
+struct Stop { message: str }
+
+@derive(Copy)
+struct Deadline {
+    seconds: u64,
+    end: u64,
+}
+
+fn Deadline.start(seconds: u64) -> Deadline needs { std.sys.Clock } {
+    let s = std.num.clamp(seconds, 1, 600)
+    Deadline { seconds: s, end: std.sys.Clock.now().saturating_add(s * 1_000_000_000) }
+}
+
+fn Deadline.timeout_message(t: Deadline) -> str { "grep timed out after ${t.seconds}s." }
+
+fn Deadline.check(t: Deadline) needs { std.sys.Clock, tool_core.Host } fails { Stop } {
+    if std.sys.Clock.now() >= t.end { fail Stop { message: t.timeout_message() } }
+    if tool_core.Host.cancelled() { fail Stop { message: "grep aborted." } }
+}
+
+fn overflow() -> Stop {
+    Stop { message: "grep failed: output exceeded the ${GREP_BUFFER}-byte buffer (ERR_CHILD_PROCESS_STDIO_MAXBUFFER). Narrow pattern, path, or fileGlob." }
+}
+
+struct Search {
+    re: regex.Matcher,
+    scratch: regex.Scratch = regex.Scratch.new(),
+    timer: Deadline,
+    context: u64 = 0,
+    out: str = "",
+    skipped: u64 = 0,
+}
+
+fn Search.of(args: std.json.Value) -> Search needs { std.sys.Clock } fails { tool_core.Error } {
+    let timer = Deadline.start(loose.count_at(args, "timeoutSeconds") ?? 300)
+    let pattern = required_text(args, "pattern")?
+    let re = grep_pattern(pattern, flag_at(args, "caseSensitive", true))?
+    let context = loose.count_at(args, "contextLines") ?? 0
+    if context > 50 { fail tool_core.error("Invalid tool arguments: contextLines must be between 0 and 50.") }
+    Search { re, timer, context }
+}
+
+fn Search.finish(move s: Search, document: bool) -> tool_core.Output {
+    if s.out.is_empty() {
+        s.out.push("No matches found.")
+    } else if document { return office_tools.file_text(s.out) }
+    if s.skipped > 0 {
+        s.out.push("\n[Not searched: ${s.skipped} Word, Excel, PowerPoint, or PDF file(s). To search one, pass its path.]")
+    }
+    .Text(s.out)
+}
+
+priv struct Line { index: u64, body: Vec<u8> }
+
+/// No path prefix when the caller passed a single file. The before-context is bounded by both
+/// the requested count and the amount of output that could ever fit. Remember through which
+/// line we've lost context, so a match in range overflows rather than printing an incomplete group.
+struct Lines {
+    path: str,
+    number: u64 = 0,
+    last: u64 = 0,
+    through: u64 = 0,
+    before: std.VecDeque<Line> = std.VecDeque.new<Line>(),
+    held: u64 = 0,
+    dropped: u64 = 0,
+    partial: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+fn Search.push(mut s: Search, what: str) fails { Stop } {
+    if what.len() > GREP_BUFFER - s.out.len() { fail overflow() }
+    s.out.push(what)
+}
+
+fn Search.print(mut s: Search, path: str, n: u64, sep: str, body: [u8]) fails { Stop } {
+    let head = if path.is_empty() { "$n$sep" } else { "$path$sep$n$sep" }
+    let room = GREP_BUFFER - s.out.len()
+    // Lossy UTF-8 only expands bytes. Check before decoding and again after.
+    if head.len() + body.len + 1 > room { fail overflow() }
+    let text = std.text.from_utf8_lossy(body)
+    if head.len() + text.len() + 1 > room { fail overflow() }
+    s.out.push(head)
+    s.out.push(text)
+    s.out.push("\n")
+}
+
+priv fn Lines.remember(mut f: Lines, body: [u8], context: u64) {
+    while !f.before.is_empty() && (f.before.len() == context || f.held + body.len > GREP_BUFFER) {
+        let .Some(old) = f.before.pop_front() else { break }
+        f.held -= old.body.len()
+        f.dropped = old.index
+    }
+    f.before.push_back(Line { index: f.number, body: body.to_vec() })
+    f.held += body.len
+}
+
+priv fn Lines.handle(mut f: Lines, mut s: Search, body: [u8]) needs { std.sys.Clock, tool_core.Host } fails { Stop } {
+    f.number += 1
+    if f.number % 256 == 0 || body.len > READ_BYTES { s.timer.check()? }
+    if body.len > GREP_BUFFER { fail overflow() }
+    if s.re.is_match_bytes_at_scratch(body, 0, mut s.scratch) {
+        if f.dropped > 0 && f.number - f.dropped <= s.context { fail overflow() }
+        let first = if f.before.front() is .Some(row) { row.index } else { f.number }
+        if s.context > 0 && (f.last == 0 && !s.out.is_empty() || f.last != 0 && first > f.last + 1) { s.push("--\n")? }
+        while f.before.pop_front() is .Some(prior) { s.print(f.path, prior.index, "-", prior.body)? }
+
+        f.held = 0
+        s.print(f.path, f.number, ":", body)?
+        f.through = f.number + s.context
+        f.last = f.number
+    } else if f.number <= f.through {
+        s.print(f.path, f.number, "-", body)?
+        f.last = f.number
+    } else if s.context != 0 { f.remember(body, s.context) }
+}
+
+/// A NUL means binary. Discard this whole chunk, as rg does, not just the suffix after the NUL.
+fn Lines.chunk(mut f: Lines, mut s: Search, data: [u8]) -> bool
+needs { std.sys.Clock, tool_core.Host } fails { Stop } {
+    s.timer.check()?
+    if std.bytes.find_byte_opt(data, 0).is_some() { return false }
+    let at: u64 = 0
+    while at < data.len {
+        let end = std.bytes.find_byte(data, at, data.len, '\n')
+        if end - at > GREP_BUFFER - f.partial.len() { fail overflow() }
+        if end == data.len { f.partial.push_bytes(data[at..]); break }
+        if f.partial.is_empty() {
+            f.handle(mut s, data[at..end])?
+        } else {
+            f.partial.push_bytes(data[at..end])
+            let whole = std.mem.take(mut f.partial)
+            f.handle(mut s, whole.view_of())?
+        }
+        at = end + 1
+    }
+    true
+}
+
+fn Lines.finish(move f: Lines, mut s: Search) needs { std.sys.Clock, tool_core.Host } fails { Stop } {
+    if !f.partial.is_empty() { f.handle(mut s, f.partial.view_of().to_vec())? }
+    s.timer.check()?
+}
+
+/// A wide file is transcoded per chunk. UTF-8 needs no conversion until a match is printed.
+/// The caller opens and closes the handle. Cancellation and the deadline are checked per block.
+fn Search.scan(mut s: Search, fd: std.os.Fd, path: str)
+needs { std.sys.Fs, std.sys.Clock, tool_core.Host } fails { tool_core.Error, Stop } {
+    let f = Lines { path: path.clone() }
+    s.timer.check()?
+    let prefix = first_bytes(fd, READ_BYTES)?
+    let e = encoding(prefix)
+    let decoder = Decoder { encoding: e }
+    let block = prefix
+    let start = e.bom_size()
+    while !block.is_empty() {
+        s.timer.check()?
+        if e.wide() {
+            let piece = decoder.chunk(block[start..], false)
+            if !f.chunk(mut s, piece)? { return }
+        } else if !f.chunk(mut s, block[start..])? { return }
+        start = 0
+        block = tool_files.read_chunk(fd, READ_BYTES)?
+    }
+    if e.wide() {
+        let tail = decoder.chunk([], true)
+        if !f.chunk(mut s, tail)? { return }
+    }
+    f.finish(mut s)?
+}
+
+/// Office and PDF text is already UTF-8. Give it the same grouping rules and the same NUL check.
+fn Search.in_document(mut s: Search, text: str) needs { std.sys.Clock, tool_core.Host } fails { Stop } {
+    let lines = Lines { path: "" }
+    let bytes: [u8] = text
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    while from < bytes.len {
+        let to = std.num.min(from + READ_BYTES, bytes.len)
+        if !lines.chunk(mut s, bytes[from..to])? { return }
+        from = to
+    }
+    lines.finish(mut s)?
+}

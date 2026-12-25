@@ -39,7 +39,32 @@ pub fn main() -> u8 {
                 check_agent_runtimes()
                 check_runtimes(env)
                 provide { model_http.SystemTls, model_http.KeptConnections } {
-                    provide { mcp.KeptServers, mcp.NoHost } { reached(try check_mcp(env)) }
+                    provide { mcp.KeptServers, mcp.NoHost } {
+                        reached(try check_mcp(env))
+                        // Type check and lower the whole dispatcher, including a real invocation.
+                        let context = tool_core.Context.local("project", "home")
+                        let inputs = tools.Setup {
+                            ctx: context,
+                            settings: protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto },
+                            endpoint: inference.Endpoint { provider: .Openai, url: "", model: "local" },
+                        }
+                        provide { sandbox.SandboxSys } {
+                            provide { sandbox.KeptSandboxState(env) } {
+                                provide { tool_files.FileSys, tool_core.NoHost } {
+                                    provide { mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
+                                        provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                                            let exercised = try tools.with_turn<bool>(inputs) { turn =>
+                                                let calls = [tool_catalog.Call { id: "x", name: "read", args: std.json.Value.Null }]
+                                                let answers = turn.replies(calls)
+                                                answers.len() == 1 && !turn.offer.definitions.is_empty()
+                                            }
+                                            let _ = exercised
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

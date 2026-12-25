@@ -1,0 +1,174 @@
+namespace memory_tools
+
+pub const CHATS_FOLDER: str = "(chats)"
+pub const MEMORY_INDEX_FILE: str = "MEMORY.md"
+pub const WORKSPACE_SCOPE_LABEL: str = "workspace"
+pub const CHATS_SCOPE_LABEL: str = "chats"
+pub const GLOBAL_SCOPE_LABEL: str = "global"
+pub const DEFAULT_MEMORY_TYPE: str = "note"
+
+pub fn scope_display_label(scope: str) -> str {
+    match scope {
+        "chats" => "Shared (chats)"
+        "global" => "Global"
+        _ => "Workspace"
+    }
+}
+
+pub struct AdvancedMemoryStore {
+    ctx: tool_core.Context,
+    pub working_directory: str,
+    pub default_chats_dir: str,
+}
+
+pub fn AdvancedMemoryStore.new(cowork_home: str, working_directory: str, default_chats_dir: str) -> AdvancedMemoryStore {
+    AdvancedMemoryStore {
+        ctx: tool_core.Context { cowork_home: cowork_home.clone(), ..tool_core.Context.local(working_directory, cowork_home) },
+        working_directory: working_directory.clone(),
+        default_chats_dir: default_chats_dir.clone(),
+    }
+}
+
+pub fn AdvancedMemoryStore.for_context(ctx: tool_core.Context) -> AdvancedMemoryStore {
+    AdvancedMemoryStore {
+        ctx: ctx.clone(), working_directory: ctx.cwd.clone(), default_chats_dir: config.CoworkPaths.of_home(ctx.home).chats,
+    }
+}
+
+pub fn AdvancedMemoryStore.memories_base_dir(store: AdvancedMemoryStore) -> str {
+    config.join(store.ctx.cowork_home, "memories")
+}
+
+pub fn folder_key_for_workspace(cwd: str, default_chats_dir: str) -> str needs { std.sys.Fs } {
+    if config.is_inside(default_chats_dir, cwd) { return CHATS_FOLDER }
+    let windows = std.os.target() is .Windows
+    // Node ignores trailing separators and treats the filesystem root as having no basename.
+    let stop = cwd.len()
+    while stop > 0 && std.path.is_sep_in(std.path.host_flavor(), cwd.byte(stop - 1)) { stop -= 1 }
+    let base = std.path.file_name(cwd[0..stop]) catch { NotFound => "workspace" }
+    let label = if base.is_empty() || (windows && base.len() == 2 && base.ends_with(":")) { "workspace" } else { base.trim() }
+    let path = if cwd.trim().is_empty() { "" } else { config.absolute(cwd.trim()) }
+    let canonical = if windows { std.text.lower(path) } else { path }
+    let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical)))
+    "${slugify_clean(label)}-${hex[0..12]}"
+}
+
+pub fn AdvancedMemoryStore.workspace_folder_key(store: AdvancedMemoryStore) -> str needs { std.sys.Fs } {
+    folder_key_for_workspace(store.working_directory, store.default_chats_dir)
+}
+
+/// One folder component supplied by desktop memory administration. Do not apply this to a slug
+/// from the TS app: an entry slug may contain two adjacent dots.
+fn clean_folder(raw: str) -> str fails { tool_core.Error } {
+    let clean = raw.trim()
+    if clean.is_empty() || clean == "." || clean.contains("..") || clean.contains("/") ||
+       clean.contains("\\") || clean.contains(":") || has_control(clean) {
+        fail tool_core.error("Invalid memory folder name '${raw}'.")
+    }
+    clean
+}
+
+fn has_control(s: str) -> bool {
+    for c in s.chars() { if c < 32 || (c >= 127 && c <= 159) { return true } }
+    false
+}
+
+pub fn AdvancedMemoryStore.resolve_scope_dir(store: AdvancedMemoryStore, scope: str, explicit_folder: Option<str>) -> str needs {
+    std.sys.Fs
+} fails { tool_core.Error } {
+    let folder = if explicit_folder is .Some(raw) { clean_folder(raw)? } else {
+        match scope {
+            "global" => "_global"
+            "general" => CHATS_FOLDER
+            _ => store.workspace_folder_key()
+        }
+    }
+    config.join(store.memories_base_dir(), folder)
+}
+
+/// Scope and absolute directory in prompt, search and name lookup order.
+pub fn AdvancedMemoryStore.readable_scope_dirs(store: AdvancedMemoryStore) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let base = store.memories_base_dir()
+    let active = store.workspace_folder_key()
+    let out: Vec<(str, str)> = [(WORKSPACE_SCOPE_LABEL, config.join(base, active))]
+    if active != CHATS_FOLDER { out.push((CHATS_SCOPE_LABEL, config.join(base, CHATS_FOLDER))) }
+    out.push((GLOBAL_SCOPE_LABEL, config.join(base, "_global")))
+    out
+}
+
+fn folder_name(dir: str) -> str { std.path.file_name(dir) catch { NotFound => dir.clone() } }
+
+/// The ECMAScript trim set agrees with Unicode White_Space except for BOM and NEL.
+priv fn letter_or_digit(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn js_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xa0 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||
+        c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+/// The stable TS slug. Do not truncate long names or lose an underscore or an interior dot.
+pub fn slugify_memory_name(raw: str) -> str {
+    let start = raw.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    for c in raw.chars() {
+        let next = i + std.text.decode_char(raw, i).len
+        if !js_space(c) {
+            start = std.num.min(i, start)
+            end = next
+        }
+        i = next
+    }
+    if start >= end { return "memory" }
+    slugify_clean(raw[start..end])
+}
+
+priv fn slugify_clean(raw: str) -> str {
+    // ECMAScript lowercase maps the Kelvin sign to k and I-with-dot to i followed by a
+    // combining dot. Every other non-ASCII result maps to the same dash.
+    let lower = std.text.ascii_lower_str(raw.replace("K", "k").replace("İ", "i-"))
+    let up_to = if lower.ends_with(".md") { lower.len() - 3 } else { lower.len() }
+    let made = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..up_to {
+        let b = lower.byte(i)
+        if letter_or_digit(b) || b == '.' || b == '_' {
+            if made.is_empty() && b == '.' { continue }
+            if dash && !made.is_empty() { made.push_byte('-') }
+            made.push_byte(b)
+            dash = false
+        } else { dash = true }
+    }
+    let value = made.into_str_lossy()
+    let stop = value.len()
+    while stop > 0 && (value.byte(stop - 1) == '.' || value.byte(stop - 1) == '-') { stop -= 1 }
+    if stop == 0 { "memory" } else { value[0..stop].clone() }
+}
+
+/// The separate, older ASCII worktree slug.
+pub fn slugify(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !letter_or_digit(b) { dash = !out.is_empty(); continue }
+        if dash { out.push_byte('-') }
+        if out.len() < 64 { out.push_byte(std.text.ascii_lower(b)) }
+        if out.len() == 64 { break }
+        dash = false
+    }
+    out.into_str_lossy()
+}
+
+/// Remove exactly one .md, and only if it comes from a listing. Comparing the end as bytes avoids
+/// cutting inside a Unicode scalar when a non-Markdown name happens to be at least three bytes.
+fn listed_slug(file: str) -> Option<str> {
+    if file.len() < 3 || std.text.eq_ignore_ascii_case(file, MEMORY_INDEX_FILE) { return .None }
+    let n = file.len() - 3
+    if file.byte(n) != '.' || std.text.ascii_lower(file.byte(n + 1)) != 'm' ||
+       std.text.ascii_lower(file.byte(n + 2)) != 'd' { return .None }
+    .Some(file[0..n].clone())
+}

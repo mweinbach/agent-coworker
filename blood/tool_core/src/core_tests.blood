@@ -1,0 +1,35 @@
+namespace tool_core
+
+test "a call checks required, nullable, unknown and nested arguments" {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"},"count":{"type":"integer","minimum":1},"note":{"type":["null","string"]},"options":{"type":"object","properties":{"on":{"type":"boolean"}}}},"required":["path"],"additionalProperties":false}"#)?
+    let raw = std.json.Value.parse(r#"{"path":"a","count":null,"note":null,"options":{"on":null}}"#)?
+    let got = validate(schema, raw)?
+    assert loose.same(got, std.json.Value.parse(r#"{"path":"a","note":null,"options":{}}"#)?)
+    assert raw.get_view("count").is_some()
+    assert (try verify(schema, raw)).is_err()
+    for text in [r#"{"path":null}"#, r#"{"path":"a","count":0}"#, r#"{"path":"a","extra":1}"#, "[]", "1", "{}"] {
+        assert (try validate(schema, std.json.Value.parse(text)?)).is_err()
+    }
+}
+
+test "text, JSON and pictures keep their kind" {
+    let answer = Output.Text("out")
+    assert answer.text() == .Some("out") && answer.value() == loose.text("out")
+    assert !answer.contains_media() && answer.parts().len() == 1
+    let json = Output.Json(loose.object([("x", loose.flag(false))]))
+    assert json.parts() == [inference.ToolResultPart.Text { text: r#"{"x":false}"# }]
+    let rich = Output.Content([.Text { text: "line" }, image("image/png", "AA=="), .Text { text: "two" }])
+    assert rich.contains_media() && rich.text() == .Some("line\ntwo")
+    assert rich.parts().len() == 3
+    assert loose.items_of(loose.member(rich.value(), "parts") ?? .Null).len() == 3
+    assert Output.Content([image("image/png", "")]).text().is_none()
+}
+
+test "a host without a user refuses approvals and has no answers" {
+    provide { NoHost } {
+        before("read")?
+        assert !Host.approve_file("a", .None)
+        assert !Host.approve(Approval { command: "a", reason: "", cwd: "b" })
+        assert Host.ask(loose.object([])).is_err()
+    }
+}

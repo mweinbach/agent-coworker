@@ -1,0 +1,124 @@
+/// With a cost tracker shared between the model, the user prompt and several calls.
+namespace mcp_tools
+
+priv fn request() -> std.json.Value {
+    json("""
+        {
+          "systemPrompt":"Be brief",
+          "maxTokens":1000000,
+          "messages":[
+            {"role":"user","content":{"type":"text","text":"Summarize this"}},
+            {"role":"assistant","content":[{"type":"text","text":"Sure"}]},
+            {"role":"user","content":[{"type":"text","text":"Go"},{"type":"image","data":"x"},{"type":"audio","data":"x"}]}
+          ],
+          "temperature":0.3, "stopSequences":["stop"]
+        }
+        """)
+}
+
+test "a sample charges inference to the turn once, prevents a second sample over budget" {
+    let log = events(r#"{"sampling":"Allow"}"#)
+    defer free_events(move log)
+    provide { User(log.share()), AtDesk(log.share()), ForCall(interactive()) } {
+        let f = mcp.Host.features()
+        assert f.sampling && !f.sampling_tools
+        let .Ok(made) = mcp.Host.sample("summarizer", request()) else { assert false; return }
+        assert loose.same(made, json(r#"{"role":"assistant","content":{"type":"text","text":"hello"},"model":"local","stopReason":"endTurn"}"#))
+        let next = mcp.Host.sample("summarizer", request())
+        assert next is .Err(why) && why == "Sampling refused: session cost budget exceeded ($1.5000 >= $1.0000 stopAtUsd)"
+    }
+    std.sync.Shared.with_mutex(log) { mut s =>
+        assert s.samples.len() == 1 && s.usage == [("test-provider", "local", 48)]
+        let one = s.samples[0]
+        assert one.max_tokens == 16_384 && one.system_prompt == .Some("Be brief") && one.stop_sequences == ["stop"]
+        assert one.temperature == .Some(0.3) && one.messages[1].assistant
+        assert one.messages[2].text == "Go\n[image omitted]\n[audio omitted]"
+        assert s.prompts.len() == 1
+        let preview = s.prompts[0].encode()
+        assert preview.contains("summarizer") && preview.contains("Be brief") && preview.contains("[user] Summarize this")
+    }
+}
+
+test "an over-budget call doesn't ask or run, even when the budget runs out during the prompt" {
+    for already in [true, false] {
+        let log = events(r#"{"sampling":"Allow"}"#)
+        defer free_events(move log)
+        std.sync.Shared.with_mutex(log) { mut s =>
+            s.stopped = already
+            s.spend_on_ask = true
+        }
+        provide { User(log.share()), AtDesk(log.share()), ForCall(interactive()) } {
+            assert mcp.Host.sample("s", request()) is .Err(why) && why.starts_with("Sampling refused:")
+        }
+        std.sync.Shared.with_mutex(log) { mut s =>
+            assert s.samples.is_empty() && s.usage.is_empty()
+            assert s.prompts.len() == (if already { 0 } else { 1 })
+        }
+    }
+}
+
+test "sampling requires a user and exact approval for each paid call" {
+    let log = events(r#"{"sampling":"Deny"}"#)
+    defer free_events(move log)
+    provide { User(log.share()), AtDesk(log.share()), ForCall(interactive()) } {
+        for answer in ["Deny", "Yes", "Run", "Allow once", "Allow ", "[skipped]"] {
+            std.sync.Shared.with_mutex(log) { mut s => s.answers = loose.object([("sampling", loose.text(answer))]) }
+            assert mcp.Host.sample("s", request()) == .Err("User rejected sampling request")
+        }
+    }
+    answer(log.share(), r#"{"sampling":"Allow"}"#)
+    provide { User(log.share()), AtDesk(log.share()), ForCall(local()) } {
+        assert !mcp.Host.features().sampling && mcp.Host.sample("s", request()).is_err()
+    }
+    provide { User(log.share()), NoSession, ForCall(interactive()) } {
+        assert !mcp.Host.features().sampling && mcp.Host.sample("s", request()).is_err()
+    }
+    std.sync.Shared.with_mutex(log) { mut s => assert s.samples.is_empty() && s.usage.is_empty() && s.prompts.len() == 6 }
+}
+
+test "a loan can't include tools or a conversation of unbounded size" {
+    for params in ["{}", "null", "{\"messages\":[]}", r#"{"messages":[{"content":{"type":"tool_use"}}]}"#, r#"{"messages":[{"content":[{"type":"tool_result"}]}]}"#] {
+        assert sample_of("s", json(params)).is_err()
+    }
+    let .Ok(s) = sample_of("s", json(r#"{"messages":[{"content":[]}],"maxTokens":0}"#)) else { assert false; return }
+    assert s.max_tokens == 1
+    assert sample_of("s", loose.object([("messages", loose.list([std.json.Value.Null for _ in 0..1_025]))])).is_err()
+    let blocks = loose.list([mcp_core.text_part("hey") for _ in 0..4_097])
+    let message = loose.object([("role", loose.text("user")), ("content", blocks)])
+    assert sample_of("s", loose.object([("messages", loose.list([message]))])).is_err()
+}
+
+priv fn characters(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+test "a system prompt cannot displace the conversation and the preview respects UTF-8 characters" {
+    let .Ok(s) = sample_of("demo", request()) else { assert false; return }
+    s.system_prompt = .Some(std.text.join(["é" for _ in 0..5_000], ""))
+    s.messages = [Message { assistant: false, text: "Visible user request" }]
+    let preview = s.preview()
+    assert preview.contains("[system prompt truncated]") && preview.contains("[user] Visible user request")
+    assert !preview.contains("showing ") && characters(preview) < 1_800
+    s.system_prompt = .None
+    s.messages = [Message { assistant: i % 2 == 1, text: std.text.join(["彡" for _ in 0..500], "") } for i in 0..20]
+    assert s.preview().contains("of 20 messages") && characters(s.preview()) < 1_800
+    s.system_prompt = .Some("This is who I am.")
+    s.messages = [Message { assistant: false, text: std.text.join(["🐥" for _ in 0..8_000], "") }]
+    assert s.preview().contains("showing 1 of 1 message]") && characters(s.preview()) < 1_800
+}
+
+test "progress reports to the call's session" {
+    let log = events("{}")
+    defer free_events(move log)
+    let c = local()
+    c.call_id = "c1"
+    provide { User(log.share()), NoSession, ForCall(c) } {
+        mcp.Host.progress("records", mcp.Progress { done: std.f64.INFINITY, total: .None, message: .None })
+        mcp.Host.progress("records", mcp.Progress { done: 0.5, total: .Some(1.0), message: .Some("half\u{1b}") })
+    }
+    let notices = std.sync.Shared.with_mutex(log) { mut s => s.notices.clone() }
+    assert notices.len() == 1 && notices[0].0 == "mcp_progress"
+    assert loose.same(notices[0].1, json(r#"{"server":"records","callId":"c1","progress":0.5,"total":1.0,"message":"half"}"#))
+}

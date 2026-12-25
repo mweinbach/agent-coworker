@@ -1,0 +1,30 @@
+namespace file_tools
+
+/// The acceptance table in cowork-tools/src/search_tools.rs was compared with grep-regex.
+test "grep refuses patterns which need an LF and permits other uses" {
+    for text in [
+        "a\nb", r#"a\nb"#, r#"\n"#, r#"a\x0Ab"#, r#"a\x{A}b"#, r#"a\u{A}b"#, r#"a\n?"#,
+        r#"a(\n|$$)"#, r#"a|b\n"#, r#"(\n)"#, r#"[\n]"#, r#"[\s&&\n]"#, "(?x) a \\n # c", "(?x: a ) \n",
+    ] {
+        let .Err(e) = try grep_pattern(text, true) else { std.test.fail_msg("accepted: $text"); continue }
+        std.test.assert_eq(text, e.message, "Invalid regex pattern '$text': the literal \"\\n\" is not allowed in a regex")
+    }
+    for text in [
+        r#"\s"#, "[^a]", r#"[\n;]"#, r#"(\n|;)"#, r#"(?:a|\n|b)"#, r#"\\n"#, r#"[]\n]"#, r#"\x41"#,
+        "(?x) a # not \\n\n b", "(?x)\n a", r#"\d|\n"#, r#"\w{400}"#,
+    ] {
+        let _ = grep_pattern(text, true)?
+    }
+    assert regex.is_match(grep_pattern(r#"a[\n;]"#, true)?, "a;")
+    assert !regex.is_match(grep_pattern(r#"a[\n;]"#, true)?, "a")
+}
+
+test "grep uses Unicode matching, raw bytes and a linear-time engine" {
+    for p in ["", "(?=a)", "(?!a)", "[z-a]", "(", "[ä", ")", "(a)\\1", "x".repeat(16_385)] {
+        assert (try grep_pattern(p, true)).is_err()
+    }
+    assert regex.is_match(grep_pattern("(?i)^ü.*🦀$$", true)?, "Ünï { } // 🦀")
+    assert regex.is_match(grep_pattern("κόσμοσ", false)?, "ΚΌΣΜΟΣ")
+    assert regex.is_match_bytes(grep_pattern("hi", true)?, [255, 'h', 'i', 253])
+    assert !regex.is_match(grep_pattern("(?:a+)+b", true)?, "a".repeat(8000))
+}

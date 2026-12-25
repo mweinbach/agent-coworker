@@ -1,0 +1,108 @@
+/// The shape the model sees. No links from a provider are opened here.
+namespace web_tools
+
+struct Images { pictures: Vec<std.json.Value> = [], results: Vec<std.json.Value> = [] }
+
+priv fn url_at(entry: std.json.Value, field: str) -> Option<str> {
+    let .Some(link) = loose.string_at(entry, field) else { return .None }
+    let text = link.trim()
+    if (try check_url(text)).is_err() { return .None }
+    .Some(text)
+}
+
+priv fn Images.add(mut out: Images, entry: std.json.Value, url: str) {
+    let origin = url_at(entry, "origin_url")
+    let title = (loose.string_at(entry, "title") ?? "").trim()
+    let image = std.json.object()
+    let result = std.json.object()
+    image.push("type", loose.text("image"))
+    image.push("uri", loose.text(url))
+    image.push("imageUrl", loose.text(url))
+    result.push("imageUrl", loose.text(url))
+    if origin is .Some(source) {
+        for member in ["sourceUrl", "originUrl", "url"] { image.push(member, loose.text(source)) }
+        result.push("originUrl", loose.text(source))
+        result.push("url", loose.text(source))
+    } else { result.push("url", loose.text(url)) }
+    if title != "" { image.push("title", loose.text(title)) }
+    result.push("title", loose.text(if title != "" { title } else { "Image" }))
+    for key in ["width", "height"] {
+        if loose.count_at(entry, key) is .Some(n) {
+            image.push(key, std.json.Value.from_u64(n))
+            result.push(key, std.json.Value.from_u64(n))
+        }
+    }
+    out.pictures.push(image.finish())
+    out.results.push(result.finish())
+}
+
+/// Only typed tool results are data. The Agent's free-form reply is never an answer to the query.
+fn images_of(data: std.json.Value) -> Images fails { tool_core.Error } {
+    let out = Images {}
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let first_error = ""
+    let .Some(output) = data.get_view("output") else { return out }
+    let std.json.Value.List { items } = output else { return out }
+    for i in 0..items.len() {
+        let item = items[i]
+        if loose.string_at(item, "type") != .Some("image_search_results") { continue }
+        let note = (loose.string_at(item, "error") ?? "").trim()
+        if note != "" && first_error == "" { first_error = note[0..note.floor_char_boundary(std.num.min(note.len(), 512))].clone() }
+        let .Some(group) = item.get_view("results") else { continue }
+        let std.json.Value.List { items: entries } = group else { continue }
+        for j in 0..entries.len() {
+            let .Some(url) = url_at(entries[j], "image_url") else { continue }
+            if !seen.insert(url.clone()) { continue }
+            out.add(entries[j], url)
+            // The largest request asks for 30. A provider must not multiply the 5 MiB response
+            // into thousands of result objects with the same long links.
+            if out.pictures.len() == 30 { return out }
+        }
+    }
+    if out.pictures.is_empty() && first_error != "" { fail tool_core.error("Perplexity image search failed (${first_error}).") }
+    out
+}
+
+priv fn fields(provider: str, query: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("provider", loose.text(provider))
+    out.push("query", loose.text(query))
+    out
+}
+
+priv fn put_images(mut out: std.json.ObjectBuilder, pictures: Vec<std.json.Value>) {
+    out.push("imageCount", std.json.Value.from_u64(pictures.len()))
+    out.push("images", loose.list(pictures))
+}
+
+fn only_images(query: str, found: Images) -> std.json.Value {
+    let out = fields("perplexity", query)
+    out.push("searchType", loose.text("image_search"))
+    out.push("count", std.json.Value.from_u64(found.results.len()))
+    out.push("results", loose.list(found.results))
+    put_images(mut out, found.pictures)
+    out.finish()
+}
+
+fn web_results(provider: str, q: Query, reply: std.json.Value, companion: Option<Result<Images, tool_core.Error>>) -> std.json.Value {
+    let out = fields(provider, q.text)
+    if reply.get_view("results") is .Some(items) && items.is_array() {
+        out.push("count", std.json.Value.from_u64(items.len()))
+        out.push("results", items)
+    } else {
+        out.push("count", std.json.Value.from_u64(0))
+        out.push("results", loose.list([]))
+    }
+    match companion {
+        .Some(.Ok(images)) => put_images(mut out, images.pictures)
+        .Some(.Err(err)) => {
+            put_images(mut out, [])
+            out.push("imageSearchError", loose.text(err.message))
+        }
+        .None => if q.with_pictures {
+            put_images(mut out, [])
+            out.push("imageSearchNote", loose.text("Image search is only supported when the Perplexity search provider is selected."))
+        }
+    }
+    out.finish()
+}

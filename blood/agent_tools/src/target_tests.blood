@@ -1,0 +1,49 @@
+namespace agent_tools
+
+test "foreign drives, sibling prefixes, device names, network mounts and private files stop before lookup" {
+    let ws = r"C:\ws"
+    for bad in [
+        r"\\bad.example\share\path", "//bad.example/share/x", r"\\?\UNC\bad\share\x", r"\??\UNC\bad\share\x",
+        r"\\.\pipe\example", r"\\.\UNC\bad\share\x", r"\\?\GLOBALROOT\Device\Mup\server\share",
+        r"\\?\D:\else", r"D:\other", "D:other", r"C:\other", r"\other", r"..\outside", r"src\..\..\outside",
+        r"C:\ws-sibling", r"src\.CoWoRk\auth", r".git\HEAD", r".git.\HEAD",
+    ] {
+        assert !inside_workspace(config.resolve_lexically(ws, bad, .Windows), [ws.clone()], .Windows)
+    }
+    for good in [r"src\a", r"C:\ws\lib", "c:/WS/docs", r"\ws\tests", "C:bin", r"\\?\C:\ws\pkg", r"src\..\README.md"] {
+        assert inside_workspace(config.resolve_lexically(ws, good, .Windows), [ws.clone()], .Windows)
+    }
+    for bad in ["../outside", "src/../../escape", "/w-sibling", "/net/server/share", "/Network/Servers/path", ".git/hooks", "src/.COWORK/private"] {
+        assert !inside_workspace(config.resolve_lexically("/w", bad, .Posix), ["/w"], .Posix)
+    }
+}
+
+test "target scopes deduplicate real spellings, retain new tails and refuse escaping links, even into other read roots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let ws = config.join(base, "ws")
+        let outside = config.join(base, "outside")
+        std.sys.Fs.make_dir_all(config.join(ws, "src"))?
+        std.sys.Fs.make_dir_all(config.join(ws, ".git/hooks"))?
+        std.sys.Fs.make_dir_all(outside)?
+        let ctx = tool_core.Context.local(ws, base)
+        ctx.read_roots = [outside.clone()]
+        let inputs = loose.list([loose.text(" src "), loose.text("${ws}/src"), loose.text("./src/new/file.rs"), loose.text("src/../src")])
+        assert resolve_targets(ctx, inputs)? == ["${ws}/src", "${ws}/src/new/file.rs"]
+        let too_many = loose.list([loose.text("x") for _ in 0..MOST_TARGETS + 1])
+        assert (try resolve_targets(ctx, too_many)).is_err()
+        for bad in ["", " ", "\0", "../outside", outside.clone(), ".gIt/hooks", ".cowork/auth", "sub/../.git/config"] {
+            assert (try resolve_targets(ctx, loose.list([loose.text("src"), loose.text(bad)]))).is_err()
+        }
+        if std.os.target() is .Windows { return }
+        std.sys.Fs.symlink(outside, "${ws}/escape")?
+        std.sys.Fs.symlink("${ws}/.git", "${ws}/metadata")?
+        std.sys.Fs.symlink("${ws}/src", "${ws}/inside")?
+        for link in ["escape", "escape/new.rs", "metadata/hooks", "metadata/missing"] {
+            assert (try resolve_targets(ctx, loose.list([loose.text(link)]))).is_err()
+        }
+        assert resolve_targets(ctx, loose.list([loose.text("inside/new"), loose.text("src/new")]))? == ["${ws}/src/new"]
+    }
+}

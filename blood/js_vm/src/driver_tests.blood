@@ -1,0 +1,15 @@
+namespace js_vm
+
+test "resumable runtime can install tools" {
+    provide { std.sys.Clock.Live } {
+        let vm = ps.rt_new()
+        let limits = ps.diag_limits_default()
+        limits.max_source_bytes = 256_000
+        assert ps.rt_set_limits(mut vm, limits).is_none()
+        let name: [u8] = "tools"
+        assert ps.abi_register_namespace(mut vm, name, 0, 0, 0, 0x5053_424c_4f4f_4400) == 0
+        ps.rt_register_host_fn(mut vm, "__cw_pause", 0u32, ps.HOST_FLAG_ASYNC | ps.HOST_FLAG_DURABLE, 0x1000, 0)
+        let out = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } { ps.rt_eval_resumable_batch(mut vm, "return typeof tools;") }
+        assert out.ok && out.value_json == "\"function\""
+    }
+}

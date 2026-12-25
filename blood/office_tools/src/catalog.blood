@@ -1,0 +1,88 @@
+/// The caller keeps these with its catalog. The examples and operation names come from the
+/// readers of the operations, so a new one can't be forgotten by the tool that offers it.
+namespace office_tools
+
+pub fn definitions() -> Vec<inference.ToolDefinition> {
+    let out: Vec<inference.ToolDefinition> = [sheet_read_tool()]
+    let changes = sheet_edits()
+    out.push(sheet_edit_tool(changes))
+    out.push(sheet_create_tool(changes))
+    out.push(sheet_render_tool())
+    for d in documents.tools() {
+        let tool = tool_core.definition(d.name, d.description, d.input)
+        if d.name == "doc_edit" {
+            tool.parameters = for_model(tool.parameters)
+            tool.description.push(" Passwords, exceptions to editing restrictions and removing a signature from a new copy require the user through the app. Never request a password in chat.")
+        }
+        out.push(tool)
+    }
+    out.push(slides_read_tool())
+    out.push(slides_edit_tool())
+    out.push(slides_create_tool())
+    out.push(slides_render_tool())
+    out.push(office_to_pdf_tool())
+    out
+}
+
+/// documents.tools also describes the desktop editor, where the user can make these decisions.
+/// Here the host is the only caller that may make them. Do not even advertise those fields.
+fn for_model(schema: std.json.Value) -> std.json.Value {
+    if schema is .List { items } {
+        return loose.list([for_model(items[i]) for i in 0..items.len()])
+    }
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        match key {
+            "password" | "current_password" | "override_restrictions" | "remove_signature" => continue
+            "description" => {
+                let say = values[i].as_str() ?? ""
+                let about = say.replace("password?, current_password?", "user approval required").replace("password?", "user approval required")
+                out.push(key, loose.text(about))
+            }
+            _ => out.push(key, for_model(values[i]))
+        }
+    }
+    out.finish()
+}
+
+fn fields_of(fields: [(str, str)], needed: [str]) -> str {
+    let members: Vec<str> = []
+    for (keys, shape) in fields {
+        for name in keys.split(" ") { members.push("${std.json.encode(name)}:$shape") }
+    }
+    let names = [std.json.encode(name) for name in needed]
+    "{\"type\":\"object\",\"properties\":{${std.text.join(members, ",")}},\"required\":[${std.text.join(names, ",")}],\"additionalProperties\":false}"
+}
+
+fn sheet_edits() -> str {
+    let names: Vec<str> = []
+    let about = "The operation. How each one is written:\n"
+    for u in sheet_edit.USAGE {
+        names.push(u.name.clone())
+        about.push("${u.example} ")
+        if u.more.contains("password") {
+            about.push("Protection changes require a decision by the user. Passwords are handled privately by the app.")
+        } else { about.push(u.more) }
+        about.push("\n")
+    }
+    let item = sheet_fields("{\"type\":\"string\",\"enum\":${std.json.encode(names)},\"description\":${std.json.encode(about)}}")
+    "{\"type\":\"array\",\"description\":\"Changes, applied in order. When one fails, nothing is changed.\",\"items\":$item}"
+}
+
+fn slide_changes() -> str {
+    let op = "{\"type\":\"string\",\"enum\":${std.json.encode([name.clone() for name in slide_edit.OPERATIONS])}}"
+    let shape = deck_fields(op)
+    "{\"type\":\"array\",\"minItems\":1,\"maxItems\":1000,\"items\":$shape,\"description\":${std.json.encode(SLIDE_FIELDS)}}"
+}
+
+fn deck_themes() -> str {
+    let choices: Vec<str> = []
+    let description = "Default: clean."
+    for t in slide_edit.themes() {
+        choices.push(t.name.clone())
+        description.push(" ${t.name}: ${t.about}")
+    }
+    "{\"type\":\"string\",\"enum\":${std.json.encode(choices)},\"description\":${std.json.encode(description)}}"
+}

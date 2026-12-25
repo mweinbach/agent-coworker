@@ -1,0 +1,183 @@
+namespace tool_files
+
+/// Runs in the same turn as the tool. There is no process global state to reset between cases.
+@derive(Copy, Eq)
+enum During { Ask, MoveParent, AnotherWriter, Stop, Locked, LockAtEnd, SpillLocked, SpillMidway }
+
+layer Hook(when: During, path: str): tool_core.Host needs { std.sys.Fs } {
+    fn before(name: str) -> Result<(), str> {
+        if when == .Locked { return .Err("locked") }
+        if name == "toolOutputOverflow" {
+            if when == .SpillLocked || (when == .SpillMidway && (try std.sys.Fs.lstat(path)).is_ok()) { return .Err("already running") }
+        }
+        if when == .LockAtEnd && staged_beside(path) { return .Err("locked at publication") }
+        .Ok(())
+    }
+    fn cancelled() -> bool { when == .Stop && staged_beside(path) }
+    fn approve(_request: tool_core.Approval) -> bool { false }
+    fn approve_file(target: str, _reason: Option<str>) -> bool {
+        if when == .MoveParent {
+            let .Ok(dir) = try parent(target) else { return false }
+            return (try {
+                std.sys.Fs.rename(dir, "$dir.saved")?
+                std.sys.Fs.symlink(path, dir)?
+            }).is_ok()
+        }
+        if when == .AnotherWriter { return (try std.sys.write_text(path, "user's change")).is_ok() }
+        true
+    }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("none") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+fn staged_beside(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(dir) = try parent(path) else { return false }
+    for entry in std.sys.Fs.list(dir) ?? [] { if entry.name.starts_with(".cowork-stage-") { return true } }
+    false
+}
+
+/// Rust file_mutation_revalidation and mutation.rs. No write or stage via a moved parent, even in scope.
+test "approval is bound to both endpoints, before touching a parent or staging" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-swap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let ctx = local(root)?
+        let path = config.join(ctx.cwd, "sub/target.txt")
+        let folder = parent(path)?
+        let out = config.join(ctx.home, "target.txt")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(out, "outside original")?
+        std.sys.write_text(path, "inside original")?
+        provide { Hook(.MoveParent, ctx.home) } {
+            let state = snapshot(ctx, "sub/target.txt", 1024)?
+            let .Err(e) = try publish(ctx, state, b"redirected", "write") else { fail tool_core.error("allowed a link") }
+            assert e.message.contains("blocked") || e.message.contains("changed during")
+        }
+        assert std.sys.Fs.lstat(folder)?.kind == .Symlink
+        assert std.sys.Fs.read_text(out)? == "outside original"
+        assert std.sys.Fs.read_text("$folder.saved/target.txt")? == "inside original"
+        assert !staged_beside(out)
+        let new = config.join(ctx.cwd, "fresh/folder/file")
+        provide { tool_core.NoHost } {
+            assert (try create(ctx, new, b"not approved", "write")).is_err()
+        }
+        assert !std.sys.Fs.exists(config.join(ctx.cwd, "fresh"))?
+        provide { Hook(.AnotherWriter, new) } {
+            std.sys.Fs.make_dir_all(parent(new)?)?
+            assert (try create(ctx, new, b"too late", "write")).is_err()
+        }
+        assert std.sys.Fs.read_text(new)? == "user's change"
+        provide { Hook(.AnotherWriter, new) } {
+            let src = read_snapshot(ctx, new, 4)?
+            let .Err(_) = try create_copy(ctx, src, "result", b"copy", "doc_edit") else { fail tool_core.error("stale copy") }
+            assert !std.sys.Fs.exists(config.join(ctx.cwd, "result"))?
+            assert (try publish(ctx, src, b"unapproved", "write")).is_err()
+        }
+    }
+}
+
+/// Rust mutation_task_lock, mutation_non_regular_and_cancel. Throw away only our staging file.
+test "stop, task lock, and an identical-length edit while awaiting approval both keep the other contents" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-stop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        let path = config.join(ctx.cwd, "version")
+        for at in [During.Stop, .Locked, .LockAtEnd, .AnotherWriter] {
+            std.sys.write_text(path, "our old bytes")?
+            provide { Hook(at, path) } {
+                let state = snapshot(ctx, path, 1000)?
+                let .Err(e) = try publish(ctx, state, b"new", "edit") else { fail tool_core.error("lost the old file") }
+                if at == .Stop { assert e.message == tool_core.ABORTED }
+                if at == .Locked { assert e.message == "locked" }
+                if at == .LockAtEnd { assert e.message == "locked at publication" }
+            }
+            assert std.sys.Fs.read_text(path)? == if at == .AnotherWriter { "user's change" } else { "our old bytes" }
+            assert !staged_beside(path)
+        }
+    }
+}
+
+test "memory publication is relative to a typed private root and compares each version" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-private")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        let memories = PrivateRoot.Memories
+        let path = config.join(memories.folder(ctx), "common/item.md")
+        let outside = config.join(ctx.cowork_home, "auth/forbidden")
+        assert read_private(ctx, memories, path, 100)?.is_none()
+        assert (try put_private(ctx, memories, outside, .None, b"no")).is_err()
+        assert (try put_private(ctx, memories, config.join(memories.folder(ctx), "../auth/login"), .None, b"no")).is_err()
+        put_private(ctx, memories, path, .None, b"one")?
+        assert read_private(ctx, memories, path, 3)? == .Some(std.bytes.of_str("one"))
+        assert (try read_private(ctx, memories, path, 2)).is_err()
+        let first = std.sys.Fs.lstat(path)?
+        put_private(ctx, memories, path, .Some(first), b"two")?
+        assert (try remove_private(ctx, memories, path, first)).is_err()
+        let changed = std.sys.Fs.lstat(path)?
+        assert changed.mode & 0o777 == 0o600
+        remove_private(ctx, memories, path, changed)?
+        let up = parent(path)?
+        remove_empty_private_dir(ctx, memories, up, std.sys.Fs.lstat(up)?)?
+        assert !std.sys.Fs.exists(up)?
+        std.sys.Fs.symlink(ctx.cwd, up)?
+        assert (try put_private(ctx, memories, path, .None, b"bad")).is_err()
+        assert (try read_private(ctx, memories, path, 4)).is_err()
+        assert !std.sys.Fs.exists(config.join(ctx.cwd, "item.md"))?
+    }
+}
+
+priv layer StopWhileWaiting(since: u64): tool_core.Host needs { tool_core.Host, std.sys.Clock } {
+    fn cancelled() -> bool { std.sys.Clock.now() >= since + 150_000_000 }
+    ..
+}
+
+/// Like Rust write_cancelled_while_waiting_for_file_lock. Use an actual held Rust-compatible
+/// SQLite transaction and a timer in place of the test thread's stop signal.
+test "a stopped turn leaves the held file lock alone and wakes within a poll interval" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-wait")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = local(config.canonicalize(tmp.path()))?
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..base.clone() }
+        let path = config.join(ctx.cwd, "held.txt")
+        std.sys.write_text(path, "unchanged")?
+        let s = snapshot(ctx, path, 20)?
+        let owner = config.FileLock.acquire(path, config.file_lock_root(ctx.cowork_home), config.FileLockOptions {})?
+        let start = std.sys.Clock.now()
+        let res = provide { StopWhileWaiting(start) } { try publish(ctx, s, b"late", "write") }
+        config.FileLock.release(move owner)
+        let spent = std.sys.Clock.now() - start
+        assert spent >= 150_000_000 && spent < 5_000_000_000
+        let .Err(problem) = res else { fail tool_core.error("published a cancelled change") }
+        assert problem.message == tool_core.ABORTED
+        assert std.sys.Fs.read_text(path)? == "unchanged" && !staged_beside(path)
+        publish(ctx, s, b"after unlocking", "write")?
+        assert std.sys.Fs.read_text(path)? == "after unlocking"
+    }
+}
+
+test "even an absent file remembers the approved parent's identity" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-rebind")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = local(config.canonicalize(tmp.path()))?
+        let ctx = tool_core.Context { strictness: sandbox_core.Strictness { yolo: true }, ..base.clone() }
+        let folder = config.join(ctx.cwd, "out")
+        std.sys.Fs.make_dir_all(folder)?
+        let name = config.join(folder, "new")
+        let original = snapshot(ctx, name, 1)?
+        std.sys.Fs.rename(folder, "$folder.saved")?
+        std.sys.Fs.make_dir_all(folder)?
+        assert (try publish(ctx, original, b"stale", "write")).is_err()
+        assert !std.sys.Fs.exists(name)? && !staged_beside(name)
+    }
+}

@@ -1,0 +1,201 @@
+/// The inline fallback is always usable. It must never imply that a file exists after a policy
+/// refusal, failed write, held task lock or cancellation.
+namespace tool_files
+
+pub const DEFAULT_THRESHOLD: u64 = 25_000
+pub const PREVIEW_CHARS: u64 = 5_000
+priv const OVERFLOW: str = "toolOutputOverflow"
+priv const MAX_RESULT: u64 = 64 * 1024 * 1024
+
+/// Keep whole results that a model has no way of paging, including an MCP server's own skill files.
+pub fn is_exempt(name: str, inner: Option<str>) -> bool {
+    if exempt(name) { return true }
+    let .Some(called) = inner else { return false }
+    if name == "toolCall" { return exempt(called) }
+    name == "mcpCall" && mcp_core.is_skill_content(called)
+}
+
+priv fn exempt(name: str) -> bool {
+    name is "read" | "html_render" | "html_preview" | "skill" | "toolSearch" |
+        "spawnAgent" | "listAgents" | "sendAgentInput" | "waitForAgent" | "inspectAgent" | "resumeAgent" | "closeAgent"
+        || mcp_core.is_skill_content(name)
+}
+
+pub fn wrapped_name(name: str, args: std.json.Value) -> Option<str> {
+    if !(name is "toolCall" | "mcpCall") { return .None }
+    if name == "mcpCall" && loose.string_at(args, "tool") is .Some(s) { return .Some(s.trim()) }
+    if loose.string_at(args, "name") is .Some(s) { return .Some(s.trim()) }
+    .None
+}
+
+fn segment(raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in raw.chars() {
+        if b.len() >= 64 { break }
+        let keep = c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+        b.push_byte(if keep { c.to_u8() } else { '_' })
+    }
+    if b.len() == 0 { "item" } else { b.to_str() ?? "item" }
+}
+
+priv enum Spill { Sent { file: str }, Truncated { hint: str } }
+priv enum Refused { Policy, Locked(str), Link(str), Io }
+
+priv fn may_change() needs { tool_core.Host } fails { Refused } {
+    if tool_core.Host.before(OVERFLOW) is .Err(reason) { fail .Locked(reason) }
+}
+
+/// Creates only the two reserved folders and removes just the ones we created if a later check fails.
+priv fn scratch_child(at: std.os.Fd, name: str) -> (std.os.Fd, Option<std.sys.FileId>) from {} needs {
+    FileSys, std.sys.Fs
+} fails { Refused } {
+    let old = pinned_entry(at, name) catch { tool_core.Error { .. } => fail .Io }
+    if old is .Some(st) && st.kind == .Symlink {
+        fail .Link("Refusing to use symlinked scratchpad directory: $name")
+    }
+    if old.is_none() { make_folder(at, name) catch { tool_core.Error { .. } => fail .Io } }
+    let child = child_dir(at, name, false) catch { tool_core.Error { .. } => fail .Io }
+    errdefer std.sys.Fs.close_quiet(move child)
+    let meta = stat_open(child) catch { tool_core.Error { .. } => fail .Io }
+    if meta.kind != .Dir { fail .Io }
+    std.sys.set_file_mode(child, config.PRIVATE_DIR_MODE) catch { std.sys.IoError { .. } => fail .Io }
+    (move child, if old.is_none() { meta.file_id() } else { .None })
+}
+
+priv fn write_spill(ctx: tool_core.Context, target: str, body: str) -> str needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { Refused } {
+    let path = spill_path(ctx, target) catch { tool_core.Error { .. } => fail .Policy }
+    let work = config.canonicalize(ctx.cwd)
+    if std.os.target() is .Windows { fail .Io }
+    may_change()?
+    let root = directory(work, false) catch { tool_core.Error { .. } => fail .Io }
+    defer std.sys.Fs.close_quiet(move root)
+    let (cowork, ours) = scratch_child(root, ".cowork")?
+    defer std.sys.Fs.close_quiet(move cowork)
+    errdefer discard(root, ".cowork", ours, std.os.AT_REMOVEDIR)
+    let (scratch, made) = scratch_child(cowork, ".cowork-scratchpad")?
+    defer std.sys.Fs.close_quiet(move scratch)
+    errdefer discard(cowork, ".cowork-scratchpad", made, std.os.AT_REMOVEDIR)
+    may_change()?
+    let name = leaf_name(path) catch { tool_core.Error { .. } => fail .Io }
+    if (try real_name(scratch)) != .Ok(config.join(work, SCRATCH)) { fail .Policy }
+    let prior = pinned_entry(scratch, name) catch { tool_core.Error { .. } => fail .Io }
+    if prior is .Some(old) {
+        if old.kind == .Symlink { fail .Link("Refusing to overwrite symlink in scratchpad") }
+        if old.kind != .File || old.nlink != 1 { fail .Io }
+    }
+    let wanted = config.join(config.join(work, SCRATCH), name)
+    if path != wanted || (try spill_path(ctx, target)) != .Ok(wanted) { fail .Policy }
+    let t = Target { path: path.clone(), previous: prior }
+    staged(t, std.bytes.of_str(body), .Private) {
+        try {
+            if spill_path(ctx, target)? != path || real_name(scratch)? != parent(path)? { fail changed(path) }
+        }
+    } catch { tool_core.Error { .. } => fail .Io }
+    path
+}
+
+priv fn save(ctx: tool_core.Context, filename: str, body: str, threshold: u64, count: u64) -> Spill needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let hint = "Output exceeded $threshold chars and workspace scratchpad is read-only; narrow your query or filter output."
+    if ctx.read_only || ctx.policy is .ReadOnly { .. } | .NoProjectWrite { .. } { return .Truncated { hint } }
+    let short = "Tool output truncated ($count chars). Full output was not saved because "
+    let suffix = "; narrow your query or filter output."
+    let file = write_spill(ctx, config.join(scratchpad(ctx), filename), body) catch {
+        Refused.Link(why) => fail tool_core.error(why),
+        Refused.Policy => return .Truncated { hint: "${short}this turn cannot write and read the spill file$suffix" },
+        Refused.Locked(why) => return .Truncated { hint: "${short}the workspace is locked for task mutation ($why)$suffix" },
+        Refused.Io => return .Truncated { hint },
+    }
+    .Sent { file }
+}
+
+/// Count Unicode scalar values, as Rust's chars() does. Preserve the last line unless the last
+/// newline already ended it. Do not split into a vector with one allocation per line.
+priv fn measured(s: str) -> (u64, u64, str) needs { tool_core.Host } fails { tool_core.Error } {
+    let chars: u64 = 0
+    let lines: u64 = 0
+    let end: u64 = 0
+    for i in 0..s.len() {
+        if i % CHUNK == 0 { tool_core.check_cancelled()? }
+        let b = s.byte(i)
+        if b == '\n' { lines += 1 }
+        if b & 0xc0 != 0x80 {
+            if chars == PREVIEW_CHARS { end = i }
+            chars += 1
+        }
+    }
+    if chars <= PREVIEW_CHARS { end = s.len() }
+    if !s.is_empty() && !s.ends_with("\n") { lines += 1 }
+    (chars, lines, s[0..end].clone())
+}
+
+/// An optional threshold of zero turns spilling off. [[wrapped_name]] reports the tool a
+/// wrapper actually ran. A JSON result uses the same two-space indentation as Rust.
+pub fn spill(
+    ctx: tool_core.Context, name: str, inner: Option<str>, call: str, move output: tool_core.Output, threshold: Option<u64>,
+) -> tool_core.Output needs { std.sys.Fs, FileSys, tool_core.Host } fails { tool_core.Error } {
+    let limit = threshold ?? 0
+    if limit == 0 || is_exempt(name, inner) || (name is "codeMode" | "codeModeWait" && output.contains_media()) {
+        return move output
+    }
+    if output is .Text(text) && text.len() > MAX_RESULT { fail tool_core.error("Tool output is too large.") }
+    if name.len() > 4096 || call.len() > 4096 || (inner is .Some(s) && s.len() > 4096) {
+        fail tool_core.error("Tool or call name is too long.")
+    }
+    if output is .Json(v) { tool_core.check_shape(v)? }
+    if output is .Content(parts) {
+        let room = MAX_RESULT
+        if parts.len() > 100_000 { fail tool_core.error("Too many parts in tool output.") }
+        for part in parts {
+            if part is .Text { text } {
+                if text.len() > room { fail tool_core.error("Tool output is too large.") }
+                room -= text.len()
+            } else if part is .Media { source, .. } {
+                let size = match source {
+                    .Base64 { data, .. } => data.len(),
+                    .FileRef { path, .. } => path.len(),
+                    .Url { url, .. } => url.len(),
+                }
+                if size > room { fail tool_core.error("Tool output is too large.") }
+                room -= size
+            }
+        }
+    }
+    let .Some(body) = output.text() else { return move output }
+    if body.len() > MAX_RESULT { fail tool_core.error("Tool output is too large.") }
+    let (count, lines, preview) = measured(body)?
+    if count <= limit { return move output }
+    let tool = inner ?? name.clone()
+    let ext = if output is .Json(_) { "json" } else { "txt" }
+    let filename = "${segment(tool)}-${segment(call)}.$ext"
+    let result = save(ctx, filename, body, limit, count)?
+    tool_core.check_cancelled()?
+    let notice = std.json.object()
+    notice.push("overflow", loose.flag(true))
+    notice.push("tool", loose.text(tool))
+    notice.push("totalChars", std.json.Value.from_u64(count))
+    notice.push("preview", loose.text(preview))
+    match result {
+        .Sent { file } => {
+            notice.push("filePath", loose.text(file))
+            notice.push("totalLines", std.json.Value.from_u64(lines))
+            notice.push("hint", loose.text(
+                "Output exceeded $limit chars and was saved to ${file}. Use `read` (with offset/limit) or `grep` on that filePath to inspect specific sections."
+            ))
+        }
+        .Truncated { hint } => {
+            notice.push("spilledToDisk", loose.flag(false))
+            notice.push("hint", loose.text(hint))
+        }
+    }
+    let v = notice.finish()
+    if output.contains_media() && (move output) is .Content(parts) {
+        let kept: Vec<inference.ToolResultPart> = [.Text { text: v.encode() }]
+        for part in move parts { if part is .Media { .. } { kept.push(move part) } }
+        return .Content(kept)
+    }
+    .Json(move v)
+}

@@ -1,0 +1,78 @@
+namespace memory_tools
+
+priv fn scope_name(s: storage.MemoryScope) -> str { if s is .User { "user" } else { "workspace" } }
+
+priv fn tier(key: str) -> str { if key == storage.HOT_MEMORY_ID { "hot" } else { "cold" } }
+
+/// The harness may attach an explicit pair of databases instead of the usual per-workspace pair.
+pub fn legacy(ctx: tool_core.Context, store: storage.MemoryStore, args: std.json.Value) -> tool_core.Output needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, tool_core.Host
+} fails { tool_core.Error } {
+    try {
+        sqlite_memory(ctx, store, args)?
+    } catch {
+        storage.Error.Validation { message, .. } | storage.Error.InvalidPath { message } | storage.Error.Conflict { message } => fail tool_core.error(message)
+        tool_core.Error { message } => fail tool_core.error(message)
+        std.os.Errno { .. } => fail tool_core.error("Failed to open the memory database.")
+        std.sys.IoError { kind, .. } => fail tool_core.error("Memory database: ${kind.message()}.")
+        _ => fail tool_core.error("The memory database could not be accessed.")
+    }
+}
+
+priv fn sqlite_memory(ctx: tool_core.Context, store: storage.MemoryStore, args: std.json.Value) -> tool_core.Output needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, tool_core.Host
+} fails { tool_core.Error, storage.Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let action = field(args, "action")
+    let single: Option<storage.MemoryScope> = match field(args, "scope") {
+        "global" | "user" => .Some(.User)
+        "workspace" => .Some(.Workspace)
+        _ => .None
+    }
+    let scope = single ?? storage.MemoryScope.Workspace
+    match action {
+        "read" => {
+            let key = loose.string_at(args, "key") ?? "AGENT.md"
+            let .Some(m) = store.get(key, .Some(scope))? else {
+                return .Text("No memory entry found for key '${key}'.")
+            }
+            .Text(m.content.clone())
+        }
+        "search" => {
+            let matches = store.search(field(args, "query"), single)?
+            if matches.is_empty() { return .Text("No matching memory entries.") }
+            let lines: Vec<str> = []
+            let used: u64 = 0
+            for m in matches {
+                let label = if m.scope is .User { "global" } else { "workspace" }
+                used += m.id.len() + m.content.len() + 32
+                if used > MAX_FOLDER_BYTES { fail too_much() }
+                lines.push("[${label}] ${tier(m.id)}: ${m.id} — ${m.content}")
+            }
+            .Text(std.text.join(lines, "\n"))
+        }
+        "write" | "delete" => {
+            if ctx.read_only {
+                let what = if action == "write" { "writes" } else { "deletes" }
+                fail tool_core.error("Memory ${what} are disabled in read-only sessions.")
+            }
+            let key = field(args, "key").trim()
+            if key.is_empty() { fail tool_core.error("key is required for memory ${action}") }
+            let content = loose.string_at(args, "content")
+            if action == "write" && content.is_none() { fail tool_core.error("content is required for memory write") }
+            if !can_save(ctx, "memory")? { return .Text(DENIED) }
+            if action == "delete" {
+                return .Json(loose.object([
+                    ("ok", loose.flag(true)), ("deleted", loose.flag(store.remove(scope, key)?)),
+                    ("key", loose.text(key)), ("scope", loose.text(scope_name(scope))),
+                ]))
+            }
+            let saved = store.save(scope, .Some(key), content ?? "", true)?
+            .Json(loose.object([
+                ("ok", loose.flag(true)), ("scope", loose.text(scope_name(scope))),
+                ("key", loose.text(saved.id)), ("tier", loose.text(tier(saved.id))),
+                ("updatedAt", loose.text(saved.updated_at)),
+            ]))
+        }
+        _ => fail tool_core.error("Unsupported memory action '${action}'")
+    }
+}

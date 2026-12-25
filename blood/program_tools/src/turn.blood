@@ -1,0 +1,286 @@
+/// The cell is owned by a scope of one turn. Its only client is the model loop. It can yield while
+/// its task remains live, without transferring the VM or storing handles outside the task scope.
+namespace program_tools
+
+/// The coordinator lives across steps, with one mailbox in each direction. A second start can't
+/// occupy the slot while the previous answer is waiting for codeModeWait.
+pub struct Slot {
+    priv catalog: Catalog,
+    priv background: bool,
+    priv cell: std.sync.Mutex<SlotState>,
+    priv clock: std.sync.Shared<std.sync.Mutex<Control>>,
+    priv work: std.sync.Channel<Work>,
+    priv answers: std.sync.Channel<Result<tool_core.Output, tool_core.Error>>,
+}
+
+priv struct SlotState {
+    current: Option<str> = .None,
+    session: str = "",
+    waiting: bool = false,
+    counter: u64 = 0,
+    active: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+}
+
+priv fn release_slot(move slot: Slot) {
+    let Slot { cell, clock, work, answers, .. } = move slot
+    let _ = std.sync.Mutex.into_inner(move cell)
+    release_clock(move clock)
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move answers)
+}
+
+pub fn release_owner(move owner: std.sync.Shared<Slot>) {
+    std.sync.Shared.release_with(move owner) { move s => release_slot(move s) }
+}
+
+/// Allocate a slot for one turn. The caller owns it until it is moved into [[Active]].
+/// Provide the active layer in a task scope with [[drive]]. See [[with_turn]] for the lifetime.
+pub fn new_slot(
+    plan: inference.ToolPlan, tools: [inference.ToolDefinition], errors: [code_mode.ServerError], setup: code_mode.CodeModeSetup,
+) -> std.sync.Shared<Slot> needs { std.tasks.Tasks } {
+    // On a single-threaded scheduler a fork can run inline. An idle receiver would deadlock.
+    let background = plan.path is .OurCode && std.tasks.Tasks.width() > 1
+    let slot = std.sync.Shared.new<Slot>(Slot {
+        background,
+        catalog: Catalog.of(plan, tools, errors, setup),
+        cell: std.sync.Mutex.new(SlotState {}),
+        clock: std.sync.Shared.new_mutex<Control>(Control {}),
+        work: std.sync.Channel.new<Work>(1),
+        answers: std.sync.Channel.new<Result<tool_core.Output, tool_core.Error>>(1),
+    })
+    slot
+}
+
+/// On an inline scheduler this returns immediately. Otherwise this task owns every live VM.
+pub fn drive(slot: std.sync.Shared<Slot>) needs { Dispatch, tool_core.Host, std.sys.Clock, std.tasks.Tasks } {
+    slot.with { s => if s.background { s.own_runs() } }
+}
+
+/// Close intake before joining the worker. A cell may be awaiting a reply when the host stops.
+pub fn stop_turn(slot: std.sync.Shared<Slot>) -> bool {
+    let running = slot.with { s =>
+        if s.background {
+            stop(s.clock)
+            s.work.close()
+        }
+        s.background
+    }
+    running
+}
+
+/// Own one slot during 'body'. The caller installs [[Active]] around dispatch with its own
+/// slot. Scope exit joins the VM and all children even when the body ended without a final wait.
+pub fn with_turn<T>(
+    plan: inference.ToolPlan, tools: [inference.ToolDefinition], errors: [code_mode.ServerError], setup: code_mode.CodeModeSetup, body: (move std.sync.Shared<Slot>) -> T,
+) -> T needs { Dispatch, tool_core.Host, std.sys.Clock, std.tasks.Tasks } {
+    let slot = new_slot(plan, tools, errors, setup)
+    defer release_owner(move slot)
+    scope {
+        let worker = fork { drive(slot) }
+        let result = body(slot.share())
+        if stop_turn(slot) { std.tasks.scope_token().cancel() }
+        worker.join_ok()
+        result
+    }
+}
+
+/// This service can be shared by a tool batch. Its transition from idle to pending is atomic.
+pub layer Active(move owner: std.sync.Shared<Slot>): Turn needs { Dispatch, tool_core.Host, std.sys.Clock } {
+    defer release_owner(move owner)
+    fn pending() -> bool { waiting(owner) }
+    fn cancel() { interrupt(owner) }
+    fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> Result<tool_core.Output, tool_core.Error> {
+        owner.with { s => try s.dispatch(ctx, name, args) }
+    }
+    fn activated() -> Vec<str> { names(owner) }
+}
+
+/// Tools made available by a top-level toolSearch or toolCall. Code search leaves it unchanged.
+pub fn activated() -> Vec<str> needs { Turn } { Turn.activated() }
+
+fn Slot.activate(s: Slot, names: [str]) {
+    s.cell.with { mut c =>
+        for name in names { if s.catalog.parameters.contains(name) { c.active.insert(name.clone()) } }
+    }
+}
+
+priv fn Slot.dispatch(s: Slot, ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
+    needs { Dispatch, tool_core.Host, std.sys.Clock } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    if name != "codeModeWait" && s.cell.with({ mut c => c.current.clone() }) is .Some(id) { fail collect_first(id) }
+    if !s.catalog.offers(name) { fail tool_core.error("Tool '${name}' isn't enabled for this step.") }
+    match name {
+        "toolSearch" => {
+            let found = s.catalog.search(args)?
+            s.activate(found.names)
+            .Json(found.answer)
+        }
+        "toolCall" => {
+            let target = tool_core.required(args, "name")?
+            let input = loose.member(args, "arguments") ?? loose.object([])
+            s.catalog.allowed(target, input)?
+            s.activate([target.clone()])
+            let clock = std.sync.Shared.new_mutex<Control>(Control {})
+            defer release_clock(move clock)
+            let child = Child { clock: clock.share(), id: 1 }
+            let done = try s.catalog.call(ctx, target, input, move child)
+            if halted(clock) { fail tool_core.error(tool_core.ABORTED) }
+            match done { .Ok(v) => v.clone(), .Err(e) => fail e }
+        }
+        "codeMode" => s.start(ctx, args)?
+        _ => s.wait(ctx, args)?
+    }
+}
+
+priv fn collect_first(id: str) -> tool_core.Error { tool_core.error("Collect cell ${id} with codeModeWait first") }
+
+priv fn Slot.own_runs(s: Slot) needs { Dispatch, tool_core.Host, std.sys.Clock, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        let .Ok(task) = try s.work.recv() else { break }
+        let done = try run_cell(s.catalog, task, s.clock)
+        if s.answers.try_send(move done) is .Err(_) { break }
+    }
+}
+
+priv fn Slot.start(s: Slot, ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output
+    needs { Dispatch, tool_core.Host, std.sys.Clock } fails { tool_core.Error } {
+    let .Some(code) = loose.text_at(args, "code") else { fail tool_core.error("code is required") }
+    let yielding = loose.count_at(args, "yieldMs")
+    let limits = s.catalog.setup.limits.clone()
+    if code.len() > limits.max_source_bytes { fail tool_core.error("code mode source exceeds maxSourceBytes") }
+    if yielding.is_some() {
+        if !s.catalog.setup.can_wait { fail tool_core.error("This turn cannot leave a program running.") }
+        if !s.background { fail tool_core.error("This scheduler cannot keep a cell running between calls.") }
+        limits.timeout_ms = js_vm.MAX_CODE_MODE_WALL_MS
+    }
+    if yielding is .Some(ms) { if ms > code_mode.MOST_WAIT_MS { fail tool_core.error("yieldMs is too long.") } }
+    let start = std.sys.Clock.now()
+    let idle: Result<str, tool_core.Error> = s.cell.with { mut c =>
+        if c.current is .Some(other) { return .Err(collect_first(other)) }
+        if c.counter == std.u64.MAX { return .Err(tool_core.error("This turn has exhausted its cell IDs.")) }
+        // Initialize before publishing the id. A concurrent cancel must never be overwritten.
+        std.sync.Shared.with_mutex<Control, ()>(s.clock, { mut state => state = Control { started: start, timeout_ms: limits.timeout_ms } })
+        c.counter += 1
+        let id = "cell-${start}-${c.counter}"
+        c.session = ctx.session_id.clone()
+        c.current = .Some(id.clone())
+        c.waiting = true
+        .Ok(id)
+    }
+    let id = match idle { .Ok(current) => current.clone(), .Err(e) => fail e }
+    let options = js_vm.CodeModeOptions { limits: limits.clone(), execution_id: id.clone(), emit_events: true }
+    let task = Work { ctx: ctx.clone(), code, options }
+    if !s.background {
+        defer s.reset()
+        return run_inline(s.catalog, task, s.clock)?
+    }
+    if s.work.try_send(move task) is .Err(_) {
+        s.reset()
+        fail tool_core.error("The turn has ended.")
+    }
+    s.collect(id, yielding)?
+}
+
+priv fn Slot.wait(s: Slot, ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output
+    needs { tool_core.Host, std.sys.Clock } fails { tool_core.Error } {
+    let .Some(id) = loose.string_at(args, "cellId") else { fail tool_core.error("cellId is required") }
+    let ms = loose.count_at(args, "yieldMs") ?? code_mode.MOST_WAIT_MS
+    if ms == 0 || ms > code_mode.MOST_WAIT_MS { fail tool_core.error("yieldMs must be between 1 and ${code_mode.MOST_WAIT_MS}") }
+    let ready: Result<(), tool_core.Error> = s.cell.with { mut c =>
+        let .Some(current) = c.current else { return .Err(tool_core.error("No running cell in this turn")) }
+        if current != id || c.session != ctx.session_id { return .Err(tool_core.error("Unknown codeMode cellId")) }
+        if c.waiting { return .Err(collect_first(current)) }
+        c.waiting = true
+        .Ok(())
+    }
+    if ready is .Err(e) { fail e }
+    if loose.value_at(args, "terminate") is .Some(.Bool { value: true }) {
+        s.terminate()
+        return status(id, "cancelled")
+    }
+    s.collect(id, .Some(ms))?
+}
+
+priv fn status(id: str, value: str) -> tool_core.Output {
+    .Json(loose.object([("status", loose.text(value)), ("cellId", loose.text(id))]))
+}
+
+priv fn Slot.collect(s: Slot, id: str, yield_ms: Option<u64>) -> tool_core.Output
+    needs { tool_core.Host, std.sys.Clock } fails { tool_core.Error } {
+    let issued = std.sys.Clock.now()
+    let paused = std.sync.Shared.with_mutex<Control, u64>(s.clock, { mut c => c.waited(issued) })
+    loop {
+        if tool_core.Host.cancelled() || std.tasks.scope_cancelled() {
+            s.terminate()
+            fail tool_core.error(tool_core.ABORTED)
+        }
+        let now = std.sys.Clock.now()
+        let ready = std.sync.Shared.with_mutex<Control, bool>(s.clock, { mut c =>
+            if c.waiting > 0 || c.cancelled { return false }
+            let passed = span(now, issued)
+            let ignored = span(c.waited(now), paused)
+            yield_ms is .Some(ms) && (passed - std.num.min(passed, ignored)) / 1_000_000 >= ms
+        })
+        if ready && (yield_ms == .Some(0) || s.answers.len() == 0) {
+            // The next child may have opened a prompt while we checked the mailbox.
+            let yielded = s.cell.with { mut c =>
+                std.sync.Shared.with_mutex<Control, bool>(s.clock, { mut state =>
+                    if state.waiting > 0 || state.cancelled { return false }
+                    c.waiting = false
+                    true
+                })
+            }
+            if yielded { return status(id, "running") }
+        }
+        if s.answers.recv_timeout(PULSE_NS) is .Ok(done) {
+            let interrupted = s.cell.with { mut c =>
+                let was_stopped = std.sync.Shared.with_mutex<Control, bool>(s.clock, { mut state => state.cancelled })
+                c.clear()
+                was_stopped
+            }
+            match done {
+                .Ok(output) => {
+                    if interrupted { fail tool_core.error(tool_core.ABORTED) }
+                    return output
+                }
+                .Err(e) => fail e
+            }
+        }
+    }
+}
+
+priv fn Slot.cancel_cell(s: Slot) {
+    let own = s.cell.with { mut c =>
+        if c.current.is_none() { return false }
+        stop(s.clock)
+        if c.waiting { return false }
+        c.waiting = true
+        true
+    }
+    if own { s.terminate() }
+}
+
+/// Do not allow another call until every child has acknowledged cancellation. A cancellation
+/// from the outer task scope also wakes blocking receives, so don't spin in that case.
+priv fn Slot.terminate(s: Slot) {
+    stop(s.clock)
+    if (try s.answers.recv()) is .Err(_) { s.work.close() }
+    s.reset()
+}
+
+priv fn Slot.reset(s: Slot) {
+    s.cell.with { mut c => c.clear() }
+}
+
+priv fn SlotState.clear(mut c: SlotState) {
+    c.waiting = false
+    c.current = .None
+    c.session = ""
+}
+
+/// Call between model requests. Never widen the set of executable helpers based on this list.
+pub fn names(slot: std.sync.Shared<Slot>) -> Vec<str> { slot.with { s => s.cell.with { mut c => c.active.to_vec_cloned() } } }
+
+pub fn waiting(slot: std.sync.Shared<Slot>) -> bool { slot.with { s => s.cell.with { mut c => c.current.is_some() } } }
+
+pub fn interrupt(slot: std.sync.Shared<Slot>) { slot.with { s => s.cancel_cell() } }

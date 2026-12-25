@@ -1,0 +1,57 @@
+/// The workbook's code is always data until the user approves a particular run. Reading and
+/// preparing a code change never start a macro. The VBA host supplies time and the arguments of
+/// the call, and has no way to open a file or start a program. The file boundary is the same as
+/// for the other Office tools.
+///
+/// Deliberate differences from Rust and limits of these tools
+/// - The user supplies passwords through office_tools.Access, never through arguments to a tool.
+///   Even an unrestricted file policy cannot give access to a closed project.
+/// - Editing or running always requests approval. Protection changes need a separate user
+///   decision. One call can use only one user-confirmed sheet or workbook protection password.
+/// - A call accepts at most 100 project changes, 1,000 answers and 1,000 form steps and values.
+///   Lists, output and previews are bounded. Actions never carry over to a different form.
+/// - The interpreter uses vba.ASSISTANT. Its 60-second deadline covers controls, messages and waits
+///   in the same run. Waiting for the user's approval takes no time away from the interpreter.
+/// - Control actions use macro_forms.Screen and Action. There is no desktop UI or live interaction.
+namespace macro_tools
+
+const READ: str = "sheet_macros"
+const EDIT: str = "sheet_edit_macros"
+const RUN: str = "sheet_run_macro"
+const MAX_CODE: u64 = 40_000
+
+/// No file path or decision from a workbook goes round these services.
+bundle Services = { std.sys.Fs, std.sys.Clock, std.sys.Random, tool_files.FileSys, tool_core.Host, office_tools.Access }
+
+fn error(message: str) -> tool_core.Error { tool_core.error(message) }
+
+/// The dispatcher checks the schema and runs the invocation hook before calling this function.
+/// Only `sheet_macros` is a parallel read. Two independent approvals may be necessary for a
+/// macro and the file it writes. Keep their hooks on the same turn.
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs { Services } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    if args.get_view("password").is_some() {
+        fail error("Only the user can supply a password through the private Office prompt.")
+    }
+    if ctx.read_only && name != READ { fail error("This role can read macro code but cannot run or change it.") }
+    let answer = match name {
+        "sheet_macros" => inspect(ctx, args)?
+        "sheet_edit_macros" => edit(ctx, args)?
+        "sheet_run_macro" => execute_macro(ctx, args)?
+        _ => fail error("Unknown macro tool: $name.")
+    }
+    tool_core.check_cancelled()?
+    office_tools.file_text(answer)
+}
+
+fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// Short previews of what a form displays. A code point stays whole even at the limit.
+fn short(text: str) -> str {
+    let at: u64 = 0
+    for _i in 0..200 {
+        if at == text.len() { return text.clone() }
+        at += std.text.decode_char(text, at).len
+    }
+    if at < text.len() { "${text[0..at]}…" } else { text.clone() }
+}

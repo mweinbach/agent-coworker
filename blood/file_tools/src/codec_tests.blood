@@ -1,0 +1,42 @@
+namespace file_tools
+
+test "append takes the dominant CRLF even on a tie, counts UTF-16 and adds no BOM" {
+    let utf8 = std.bytes.of_str("\u{feff}a\r\nb\nc\r\n")
+    assert for_write("\u{feff}d\ne\n", .Some(utf8), false, .Append) == std.bytes.of_str("d\r\ne\r\n")
+    assert for_write("abc", .None, false, .Overwrite) == std.bytes.of_str("abc")
+    assert for_write("🌍", .Some([0xfe, 0xff]), false, .Append) == [0xd8, 0x3c, 0xdf, 0x0d]
+    assert for_write("x\n", .Some([0xff, 0xfe, 13, 0, 10, 0]), false, .Append) == [120, 0, 13, 0, 10, 0]
+    assert for_write("x\r\n", .Some([0, 1, 255]), false, .Append) == std.bytes.of_str("x\r\n")
+    assert string_size("a🌍", "content")? == 3
+}
+
+test "lossy streams can split any wide character and odd files cannot be edited" {
+    for e in [Encoding.Utf8Bom, Encoding.Little, Encoding.Big] {
+        let style = Style { encoding: e, crlf: true }
+        let bytes = style.encode("a\n🌍", false)
+        let body = bytes[e.bom_size()..]
+        for cut in 0..=body.len {
+            let n = e.complete(body[..cut])
+            assert n <= cut && cut - n <= 3
+            assert e.strict(body[..n])?.concat(e.strict(body[n..])?) == "a\r\n🌍"
+        }
+        assert Style.sniff(bytes[..bytes.len() - 1], true) is .Some(s) && s.crlf
+        assert Style.sniff(bytes[..bytes.len() - 1], false).is_none()
+    }
+    assert Style.sniff([0xff, 0xfe, 0x00, 0xdc], false).is_none()
+    assert Style.sniff([0xfe, 0xff, 0xd8, 0x00, 0x00, 0x00], false).is_none()
+    assert Style.sniff([0xff], false).is_none()
+}
+
+test "edit uses exact non-overlapping matches and literal replacements on LF text" {
+    let style = Style { encoding: .Little, crlf: true }
+    let bytes = style.encode("line1 = old\nline2 = keep\n", false)
+    let (updated, n) = replacement(bytes, "old\r\nline2", "new_$$1\nline2", false)?
+    assert n == 1 && updated == style.encode("line1 = new_$$1\nline2 = keep\n", false)
+    let (three, count) = replacement(std.bytes.of_str("aaaaaaa"), "aa", "$$&", true)?
+    assert count == 3 && three == std.bytes.of_str("$$&$$&$$&a")
+    for (old, new, message) in [("", "x", "empty"), ("a", "a", "different"), ("c", "d", "not found"), ("a", "x", "matched 2")] {
+        let .Err(e) = try replacement(b"aa", old, new, false) else { assert false; continue }
+        assert e.message.contains(message)
+    }
+}

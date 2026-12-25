@@ -1,0 +1,218 @@
+/// The head of a SKILL.md and the keys we understand.
+namespace interactive_tools
+
+pub fn is_valid_skill_slug(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return false }
+    for b in std.bytes.of_str(name) {
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' { return false }
+    }
+    true
+}
+
+/// The text between the first two fences, without a BOM, and what follows. The first closing
+/// fence counts even when its line ending differs from the opening one's.
+pub fn split_yaml_frontmatter(raw: str) -> (Option<str>, str) {
+    let from: u64 = if raw.starts_with("\u{feff}") { 3 } else { 0 }
+    let text = raw[from..raw.len()]
+    let first: u64 = if text.starts_with("---\n") { 4 } else if text.starts_with("---\r\n") { 5 } else { return (.None, text.clone()) }
+    let at = first
+    while at < text.len() {
+        let end = std.text.find_byte_in(text, at, text.len(), '\n')
+        if text[at..end] == "---" || text[at..end] == "---\r" {
+            let last = at
+            if last > first && text.byte(last - 1) == '\n' { last -= 1 }
+            if last > first && text.byte(last - 1) == '\r' { last -= 1 }
+            let body = end
+            while body < text.len() && (text.byte(body) == '\r' || text.byte(body) == '\n') { body += 1 }
+            return (.Some(text[first..last].clone()), text[body..text.len()].clone())
+        }
+        at = end + 1
+    }
+    (.None, text.clone())
+}
+
+pub struct ParsedSkillFrontmatter {
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub license: Option<str> = .None,
+    pub compatibility: Option<str> = .None,
+    pub metadata: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub allowed_tools: Option<str> = .None,
+    pub triggers: Option<Vec<str>> = .None,
+}
+
+/// Both agent manifests and SKILL.md files are untrusted. Bound the source, then also the
+/// expanded tree, including the *bytes* copied through aliases of large scalars.
+fn yaml_document(text: str) -> yaml.Doc fails { tool_core.Error } {
+    yaml.parse_with(text, yaml.Options {
+        max_depth: 32, max_nodes: 16_384, max_decoded_bytes: MAX_SKILL_TEXT, max_input_bytes: MAX_SKILL_TEXT,
+        max_alias_expansions: 128, allow_duplicate_keys: false, validate_aliases: true,
+    }) catch { e => fail tool_core.error("Invalid YAML at line ${e.line}, column ${e.col}.") }
+}
+
+fn yaml_field(doc: yaml.Doc, root: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let .Some(node) = doc.get(root, key) else { return .None }
+    let .Some(id) = doc.resolve(node) else { return .None }
+    if doc.is_null(id) { .None } else { .Some(id) }
+}
+
+fn yaml_string(doc: yaml.Doc, root: yaml.NodeId, key: str) -> Option<str> fails { tool_core.Error } {
+    let .Some(node) = yaml_field(doc, root, key) else { return .None }
+    .Some(doc.as_str(node) ?? fail tool_core.error("'${key}' must be text."))
+}
+
+fn trimmed(value: Option<str>) -> Option<str> {
+    let text = (value ?? "").trim()
+    if text == "" { .None } else { .Some(text) }
+}
+
+/// Bound the number of parts before allocating any strings. A MiB of commas cannot turn
+/// into half a million owned strings.
+priv fn comma_list(value: str) -> Vec<str> fails { tool_core.Error } {
+    let at: u64 = 0
+    let out: Vec<str> = []
+    while at < value.len() {
+        let end = std.text.find_byte_in(value, at, value.len(), ',')
+        let part = value[at..end].trim()
+        if !part.is_empty() {
+            if out.len() == 16_384 { fail tool_core.error("Too many skill triggers.") }
+            out.push(part)
+        }
+        at = end + 1
+    }
+    out
+}
+
+priv fn read_triggers(doc: yaml.Doc, root: yaml.NodeId) -> Option<Vec<str>> fails { tool_core.Error } {
+    let .Some(node) = yaml_field(doc, root, "triggers") else { return .None }
+    if doc.as_str(node) is .Some(value) { return .Some(comma_list(value)?) }
+    if !(doc.kind(node) is .Seq) { fail tool_core.error("Expected a list or a string for 'triggers'.") }
+    let out: Vec<str> = []
+    let room = MAX_SKILL_TEXT
+    let next = doc.first_child(node)
+    while next is .Some(child) {
+        let id = doc.resolve(child) ?? fail tool_core.error("Invalid trigger.")
+        let raw = doc.as_str(id) ?? fail tool_core.error("Each trigger must be text.")
+        if raw.len() > room { fail tool_core.error("Skill triggers exceed 1 MiB.") }
+        room -= raw.len()
+        if trimmed(.Some(raw)) is .Some(t) { out.push(t) }
+        next = doc.next_child(node, child)
+    }
+    .Some(out)
+}
+
+@derive(Copy)
+priv struct Budget { nodes: u64 = 16_384, bytes: u64 = MAX_SKILL_TEXT }
+
+priv fn Budget.take(mut b: Budget, doc: yaml.Doc, id: yaml.NodeId) -> str fails { tool_core.Error } {
+    let s = doc.as_str(id) ?? fail tool_core.error("A metadata key must be text.")
+    if s.len() > b.bytes { fail tool_core.error("Skill metadata exceeds 1 MiB.") }
+    b.bytes -= s.len()
+    s
+}
+
+/// Metadata is a string map. Render any nested values as compact JSON, like serde_json.
+priv fn metadata_value(doc: yaml.Doc, node: yaml.NodeId, mut budget: Budget, depth: u64) -> std.json.Value fails { tool_core.Error } {
+    if depth > 32 || budget.nodes == 0 { fail tool_core.error("Skill metadata is too large or deeply nested.") }
+    budget.nodes -= 1
+    let id = doc.resolve(node) ?? fail tool_core.error("Invalid YAML alias.")
+    match doc.kind(id) {
+        .Map => {
+            let object = std.json.object()
+            let key = doc.first_child(id)
+            while key is .Some(k) {
+                let value = doc.next_child(id, k) ?? fail tool_core.error("Missing metadata value.")
+                object.push(budget.take(doc, k)?, metadata_value(doc, value, mut budget, depth + 1)?)
+                key = doc.next_child(id, value)
+            }
+            object.finish()
+        }
+        .Seq => {
+            let items: Vec<std.json.Value> = []
+            let next = doc.first_child(id)
+            while next is .Some(item) {
+                items.push(metadata_value(doc, item, mut budget, depth + 1)?)
+                next = doc.next_child(id, item)
+            }
+            loose.list(items)
+        }
+        _ => {
+            let text = budget.take(doc, id)?
+            if doc.is_null(id) { return .Null }
+            if doc.as_bool(id) is .Some(b) { return loose.flag(b) }
+            if doc.as_i64(id) is .Some(n) { return std.json.Value.from_i64(n) }
+            if doc.as_u64(id) is .Some(n) { return std.json.Value.from_u64(n) }
+            if doc.as_f64(id) is .Some(n) {
+                if !std.f64.is_finite(n) { fail tool_core.error("Metadata numbers must be finite.") }
+                return std.json.Value.from_f64(n)
+            }
+            loose.text(text)
+        }
+    }
+}
+
+priv fn metadata_of(doc: yaml.Doc, root: yaml.NodeId) -> std.BTreeMap<str, str> fails { tool_core.Error } {
+    let out = std.BTreeMap.new<str, str>()
+    let .Some(meta) = yaml_field(doc, root, "metadata") else { return out }
+    if !(doc.kind(meta) is .Map) { fail tool_core.error("'metadata' must be a mapping.") }
+    let left = Budget {}
+    let key = doc.first_child(meta)
+    while key is .Some(k) {
+        let value = doc.next_child(meta, k) ?? fail tool_core.error("Missing metadata value.")
+        let item = metadata_value(doc, value, mut left, 0)?
+        let text = item.as_str() ?? item.encode()
+        out.insert(left.take(doc, k)?, text)
+        key = doc.next_child(meta, value)
+    }
+    out
+}
+
+pub fn parse_skill_frontmatter(raw: str) -> ParsedSkillFrontmatter fails { tool_core.Error } {
+    let doc = yaml_document(raw)?
+    let .Some(root) = doc.root_id() else { return ParsedSkillFrontmatter {} }
+    if !(doc.kind(root) is .Map) { fail tool_core.error("Expected a mapping.") }
+    ParsedSkillFrontmatter {
+        name: yaml_string(doc, root, "name")?, description: yaml_string(doc, root, "description")?,
+        license: yaml_string(doc, root, "license")?, compatibility: yaml_string(doc, root, "compatibility")?,
+        metadata: metadata_of(doc, root)?, triggers: read_triggers(doc, root)?, allowed_tools: yaml_string(doc, root, "allowed-tools")?,
+    }
+}
+
+priv fn default_triggers(name: str) -> Vec<str> {
+    match name {
+        "documents" => ["docx", "word", "document"]
+        "spreadsheets" => ["xlsx", "excel", "spreadsheet"]
+        "presentations" => ["pptx", "slides", "deck", "presentation"]
+        "pdfs" => ["pdf"]
+        _ => [name.clone()]
+    }
+}
+
+priv fn parse_document(dir: str, path: str, raw: str, scope: protocol.SkillScope, strict: bool) -> DiscoveredSkill fails { tool_core.Error } {
+    if raw.len() > MAX_SKILL_TEXT { fail tool_core.error("SKILL.md exceeds ${MAX_SKILL_TEXT} bytes.") }
+    let (yaml_text, _) = split_yaml_frontmatter(raw)
+    let fm = if yaml_text is .Some(head) {
+        parse_skill_frontmatter(head) catch { e => fail tool_core.error("Invalid YAML frontmatter in SKILL.md: ${e.message}") }
+    } else {
+        if strict { fail tool_core.error("Missing YAML frontmatter delimited by '---' in SKILL.md.") }
+        ParsedSkillFrontmatter {}
+    }
+    let folder = std.path.file_name_in(std.path.host_flavor(), dir) ?? ""
+    let name = trimmed(fm.name) ?? ""
+    let description = (fm.description ?? "").trim()
+    if strict {
+        if name == "" { fail tool_core.error("SKILL.md frontmatter is missing required 'name' field.") }
+        if !is_valid_skill_slug(name) { fail tool_core.error("Invalid skill name '${name}'; expected lowercase alphanumeric words separated by single hyphens (1..=64 chars).") }
+        if folder != "" && folder != name { fail tool_core.error("Skill frontmatter name '${name}' must match directory name '${folder}'.") }
+        if description.is_empty() || std.text.char_count(description) > 1024 {
+            fail tool_core.error("SKILL.md frontmatter requires a non-empty 'description' (<= 1024 chars).")
+        }
+    } else if name == "" { name = folder }
+    if fm.compatibility is .Some(s) && std.text.char_count(s) > 500 { fail tool_core.error("SKILL.md 'compatibility' must be <= 500 chars.") }
+    let triggers = fm.triggers ?? comma_list(fm.metadata.get_cloned("triggers") ?? "")?
+    if triggers.is_empty() { triggers = default_triggers(name) }
+    DiscoveredSkill {
+        name: name.clone(), raw_name: name, description, dir_path: dir.clone(), skill_md_path: path.clone(), scope, triggers,
+        license: trimmed(fm.license), compatibility: trimmed(fm.compatibility), metadata: fm.metadata, allowed_tools: trimmed(fm.allowed_tools),
+    }
+}

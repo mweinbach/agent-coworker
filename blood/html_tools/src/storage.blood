@@ -1,0 +1,103 @@
+/// Private Cowork state. These paths are derived from the harness session, never from tool arguments.
+/// Keep the Rust layout for the server's scoped attachment route and session cleanup.
+namespace html_tools
+
+priv const STORE: tool_files.PrivateRoot = .HtmlRenders
+
+pub fn html_renders_dir(ctx: tool_core.Context) -> str needs { std.sys.Fs } { STORE.folder(ctx) }
+
+priv fn session_dir(ctx: tool_core.Context, session_id: str) -> str needs { std.sys.Fs } {
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(session_id)))
+    std.path.join(std.path.join(html_renders_dir(ctx), "sessions"), hash)
+}
+
+priv fn marker(ctx: tool_core.Context, session_id: str, id: str) -> str needs { std.sys.Fs } {
+    std.path.join(session_dir(ctx, session_id), id)
+}
+
+priv fn page_path(ctx: tool_core.Context, id: str) -> str needs { std.sys.Fs } { std.path.join(html_renders_dir(ctx), "${id}.html") }
+
+fn new_id() -> str needs { std.sys.Random } fails { tool_core.Error } {
+    let random = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail tool_core.error("Cannot generate an HTML attachment ID.") }
+    // UUID v4, in simple form.
+    random[6] = (random[6] & 0x0f) | 0x40
+    random[8] = (random[8] & 0x3f) | 0x80
+    "hr-${std.enc.hex_str(random)}-html"
+}
+
+/// Each publication owns a fresh, unguessable name. A no-replace publish is its lock. Only a private
+/// marker, published last, makes the file a member of the session. Roll back our page on failure.
+fn publish(ctx: tool_core.Context, id: str, html: str) needs {
+    tool_core.Host, tool_files.FileSys, std.sys.Fs,
+} fails { tool_core.Error } {
+    if ctx.session_id.trim() == "" || !protocol.html_render.is_valid_attachment_id(id) || html.len() > protocol.html_render.HTML_RENDER_MAX_PAGE_BYTES {
+        fail tool_core.error("Invalid HTML render attachment.")
+    }
+    let file = page_path(ctx, id)
+    let index = marker(ctx, ctx.session_id, id)
+    let bytes = std.bytes.of_str(html)
+    alive()?
+    tool_files.put_private(ctx, STORE, file, .None, bytes)?
+    errdefer undo(ctx, file)
+    alive()?
+    tool_files.put_private(ctx, STORE, index, .None, [])?
+    errdefer undo(ctx, index)
+    alive()?
+}
+
+/// Only called immediately after creating a new page or marker from a random ID. Don't let
+/// cancellation prevent cleaning up a failed publication.
+priv fn undo(ctx: tool_core.Context, path: str) needs { tool_files.FileSys, std.sys.Fs } {
+    provide { tool_core.NoHost } { remove(ctx, path) catch { tool_core.Error { .. } => return } }
+}
+
+/// Fetches a private render by validated ID. The HTTP harness checks the attachment-scoped
+/// browser token and applies the sandbox headers before sending these bytes.
+pub fn read_html_render_file(ctx: tool_core.Context, attachment_id: str) -> Option<Vec<u8>> needs {
+    tool_files.FileSys, tool_core.Host, std.sys.Fs,
+} {
+    if !protocol.html_render.is_valid_attachment_id(attachment_id) { return .None }
+    let file = page_path(ctx, attachment_id)
+    tool_files.read_private(ctx, STORE, file, protocol.html_render.HTML_RENDER_MAX_PAGE_BYTES) catch { tool_core.Error { .. } => .None }
+}
+
+/// For callers that have a session in addition to an ID. A different session, even on the same
+/// machine and workspace, cannot claim the render.
+pub fn read_for_session(ctx: tool_core.Context, attachment_id: str) -> Option<Vec<u8>> needs {
+    tool_files.FileSys, tool_core.Host, std.sys.Fs,
+} {
+    if !protocol.html_render.is_valid_attachment_id(attachment_id) || ctx.session_id.trim() == "" { return .None }
+    if !has_marker(ctx, ctx.session_id, attachment_id) { return .None }
+    read_html_render_file(ctx, attachment_id)
+}
+
+priv fn has_marker(ctx: tool_core.Context, session_id: str, id: str) -> bool needs { tool_files.FileSys, tool_core.Host, std.sys.Fs } {
+    (try tool_files.read_private(ctx, STORE, marker(ctx, session_id, id), 0)) is .Ok(.Some(_))
+}
+
+priv fn remove(ctx: tool_core.Context, path: str) needs { tool_files.FileSys, tool_core.Host, std.sys.Fs } fails { tool_core.Error } {
+    let version = std.sys.Fs.lstat(path) catch { e => if e.kind is .NotFound { return } else { fail tool_core.error("Cannot check stored HTML render.") } }
+    tool_files.remove_private(ctx, STORE, path, version)?
+}
+
+/// The harness calls this on session deletion. Best effort like Rust. Don't walk subdirectories, follow links,
+/// interpret an ID as a path or remove a marker until its page is gone. A bounded listing permits cleanup
+/// even when another writer keeps adding entries.
+pub fn delete_session_html_renders(ctx: tool_core.Context, session_ids: [str]) needs { tool_files.FileSys, tool_core.Host, std.sys.Fs } {
+    for sid in session_ids {
+        if tool_core.Host.cancelled() || std.tasks.scope_cancelled() { return }
+        if sid.trim() == "" { continue }
+        let bucket = session_dir(ctx, sid)
+        let .Ok(real) = try STORE.checked(ctx, bucket) else { continue }
+        let .Ok(names) = try tool_files.list_names(real, 100_000) else { continue }
+        for id in names {
+            if tool_core.Host.cancelled() || std.tasks.scope_cancelled() { return }
+            if !protocol.html_render.is_valid_attachment_id(id) || !has_marker(ctx, sid, id) { continue }
+            let .Ok(()) = try remove(ctx, page_path(ctx, id)) else { continue }
+            let .Ok(()) = try remove(ctx, marker(ctx, sid, id)) else { continue }
+        }
+        if (try std.sys.Fs.lstat(bucket)) is .Ok(version) && version.kind == .Dir {
+            let .Ok(()) = try tool_files.remove_empty_private_dir(ctx, STORE, bucket, version) else { continue }
+        }
+    }
+}

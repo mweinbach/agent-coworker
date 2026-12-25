@@ -1,0 +1,109 @@
+/// MCP client callbacks. A server asks the session that owns the call, never the model.
+namespace mcp_tools
+
+/// The operations supplied by the session harness. [[tool_core.Host]] handles the prompts.
+/// Approving a sample only authorizes the conversation in [[Sample]]. Send no other context,
+/// credentials or tools. The same budget and usage tracker serve the rest of the turn.
+pub shareable service Session {
+    fn can_open_url() -> bool;
+    fn open_url(url: str) -> bool;
+    fn can_sample() -> bool;
+    fn budget() -> Option<protocol.BudgetStatus>;
+    fn complete(request: Sample) -> Result<Completion, str>;
+    fn charge(provider: str, model: str, usage: protocol.TurnUsage);
+}
+
+/// Sessions without a browser or a model to lend. Forms and skill approvals can still use [[tool_core.Host]].
+pub layer NoSession: Session {
+    fn can_open_url() -> bool { false }
+    fn open_url(_url: str) -> bool { false }
+    fn can_sample() -> bool { false }
+    fn budget() -> Option<protocol.BudgetStatus> { .None }
+    fn complete(_request: Sample) -> Result<Completion, str> { .Err(NO_SAMPLING) }
+    fn charge(_provider: str, _model: str, _usage: protocol.TurnUsage) {}
+}
+
+/// A layer for one *call*. Neither questions nor the model are cached with a server.
+pub layer ForCall(ctx: tool_core.Context): mcp.Host needs { Session, tool_core.Host } {
+    fn features() -> mcp_core.Features {
+        let asks = may_ask(ctx)
+        mcp_core.Features {
+            sampling: asks && Session.can_sample(), elicit_form: asks, elicit_url: asks && Session.can_open_url(),
+        }
+    }
+
+    fn roots() -> Vec<std.json.Value> { extra_roots(ctx) }
+
+    fn elicit(server: str, params: std.json.Value) -> std.json.Value {
+        if !may_ask(ctx) { return action("cancel") }
+        if loose.string_at(params, "mode") == .Some("url") { return ask_url(server, params) }
+        ask_form(server, params)
+    }
+
+    fn sample(server: str, params: std.json.Value) -> Result<std.json.Value, str> {
+        if !may_ask(ctx) || !Session.can_sample() { return .Err(NO_SAMPLING) }
+        sample_once(ctx, server, params)
+    }
+
+    fn progress(server: str, p: mcp.Progress) {
+        if !std.f64.is_finite(p.done) { return }
+        let data = std.json.object()
+        data.push("server", loose.text(server))
+        data.push("callId", loose.text(ctx.call_id))
+        data.push("progress", std.json.Value.from_f64(p.done))
+        if p.total is .Some(n) && std.f64.is_finite(n) { data.push("total", std.json.Value.from_f64(n)) }
+        if p.message is .Some(s) { data.push("message", loose.text(mcp_core.clean_line(s, mcp_core.MOST_SHOWN))) }
+        tool_core.Host.emit("mcp_progress", data.finish())
+    }
+
+    fn can_approve_skills() -> bool { may_ask(ctx) }
+
+    fn approves_skill(q: mcp.SkillQuestion) -> bool {
+        if !may_ask(ctx) || !skill_allowed(ctx, q.name) { return false }
+        let question = "The MCP server \"${q.server}\" offers the skill \"${q.name}\": ${q.description}\n\nURI: ${q.uri}"
+        if !q.files.is_empty() { question.push("\nFiles: ${std.text.join(q.files, ", ")}") }
+        question.push("\n\nLoad its instructions into this conversation?")
+        approved(q.server, question, Approval { id: "skill", yes: "Load skill", why: "Approve this version of the skill", no: "Don't load" })
+    }
+
+    fn may_use_skill(name: str) -> bool { skill_allowed(ctx, name) }
+}
+
+fn may_ask(ctx: tool_core.Context) -> bool needs { tool_core.Host } {
+    ctx.can_ask && !tool_core.Host.cancelled() && !std.tasks.scope_cancelled()
+}
+
+priv fn skill_allowed(ctx: tool_core.Context, name: str) -> bool {
+    if ctx.allowed_skills is .Some(names) { names.contains(name) } else { true }
+}
+
+priv fn extra_roots(ctx: tool_core.Context) -> Vec<std.json.Value> {
+    let roots: Vec<std.json.Value> = []
+    let seen = std.BTreeMap.new<str, bool>()
+    seen.insert(folder_uri(ctx.cwd), true)
+    for dir in ctx.read_roots {
+        if !std.path.is_abs_in(std.path.host_flavor(), dir) || mcp_core.has_control(dir) { continue }
+        let uri = folder_uri(dir)
+        if seen.contains(uri) { continue }
+        seen.insert(uri.clone(), true)
+        let name: Option<str> = try std.path.file_name_in(std.path.host_flavor(), dir)
+        roots.push(loose.object([("uri", loose.text(uri)), ("name", loose.text(name ?? dir.clone()))]))
+    }
+    roots
+}
+
+/// Match the URI that the client uses for the working directory, so that it occurs only once.
+priv fn folder_uri(dir: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let path = if std.path.host_flavor() is .Windows { dir.replace("\\", "/") } else { dir.clone() }
+    let out = if path.starts_with("/") { "file://" } else { "file:///" }
+    for b in std.bytes.of_str(path) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' || b == ':'
+        if plain { out.push(std.text.from_utf8_lossy([b])) } else {
+            let (hi, lo) = ((b / 16).to_u64(), (b % 16).to_u64())
+            out.push("%${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        }
+    }
+    if !out.ends_with("/") { out.push("/") }
+    out
+}

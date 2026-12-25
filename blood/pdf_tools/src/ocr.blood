@@ -1,0 +1,232 @@
+/// OCR takes only pixels, never a path, a password or a document. A host with a local
+/// language engine can supply it without giving that engine authority over the file.
+namespace pdf_tools
+
+pub struct Word {
+    pub text: str, pub left: f64, pub top: f64, pub right: f64, pub bottom: f64,
+}
+
+pub service Ocr {
+    fn recognize(picture: drawing.Picture, languages: [str]) -> Result<Vec<Word>, str>;
+}
+
+/// Local OCR for clean printed Latin characters. The templates are made with the bundled
+/// font and the same rasterizer as the rest of the desktop. No models are fetched.
+pub layer LocalOcr: Ocr {
+    fn recognize(picture: drawing.Picture, languages: [str]) -> Result<Vec<Word>, str> {
+        for s in languages {
+            if s != "en" && s != "eng" { return .Err("Local PDF OCR currently reads English printed text.") }
+        }
+        try { .Ok(recognize_print(picture)?) } catch { e => .Err(e.message) }
+    }
+}
+
+@derive(Copy)
+struct Extent { x: u64, y: u64, w: u64, h: u64 }
+
+fn dark(p: drawing.Picture, x: u64, y: u64) -> bool {
+    let at = 4 * (y * p.width + x)
+    p.rgba[at].to_u64() + 2 * p.rgba[at + 1].to_u64() + p.rgba[at + 2].to_u64() < 600 && p.rgba[at + 3] > 127
+}
+
+/// Tight bound plus a 10 by 14 occupancy map. The comparison is independent of the
+/// resolution used for the scan. Keep the aspect ratio too so an I differs from a dash.
+struct GlyphSample { shape: Vec<bool>, ratio: f64, letter: u32 }
+
+fn sample(p: drawing.Picture, r: Extent, letter: u32) -> GlyphSample {
+    let bits: Vec<bool> = []
+    for y in 0..14 {
+        for x in 0..10 {
+            let px = r.x + (2 * x + 1) * r.w / 20
+            let py = r.y + (2 * y + 1) * r.h / 28
+            bits.push(dark(p, px, py))
+        }
+    }
+    GlyphSample { shape: bits, ratio: r.w.to_f64() / r.h.to_f64(), letter }
+}
+
+fn letters_on_line(p: drawing.Picture, first: u64, limit: u64) -> Vec<Extent> fails { tool_core.Error } {
+    let out: Vec<Extent> = []
+    let start: u64 = 0
+    let top = limit
+    let bottom = first
+    for x in 0..=p.width {
+        let ink = false
+        if x < p.width {
+            for y in first..limit {
+                if dark(p, x, y) { ink = true; top = std.num.min(top, y); bottom = std.num.max(bottom, y) }
+            }
+        }
+        if !ink {
+            if x > start && bottom >= top + 3 {
+                if out.len() >= 1024 { fail tool_core.error(TOO_BIG) }
+                out.push(Extent { x: start, y: top, w: x - start, h: bottom - top + 1 })
+            }
+            start = x + 1
+            top = limit
+            bottom = first
+        }
+    }
+    out
+}
+
+fn make_samples() -> Vec<GlyphSample> fails { tool_core.Error } {
+    let choices = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let out: Vec<GlyphSample> = []
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        for size in [18.0f64, 30.0] {
+            let page = drawing.Page { width: 2600.0, height: 64.0 }
+            let at: f64 = 0.0
+            for c in choices.chars() {
+                let s = drawing_text.TextStyle { size }
+                let run = drawing_text.TextRun { style: s, text: std.text.from_scalar(c) }
+                let item = drawing_text.layout_paragraph(mut fonts, [run], drawing_text.ParagraphOptions {})
+                item.draw(drawing.Point.at(at + 2.0, 1.0), mut page.ops)
+                at += 40.0
+            }
+            let bits = drawing_text.page_to_picture(mut fonts, page, drawing.Pictures.new(), drawing_raster.Options { scale: 1.0, max_side: 2600 }) catch {
+                _ => fail tool_core.error("OCR alphabet could not be rasterized.")
+            }
+            let symbols = letters_on_line(bits, 0, bits.height)?
+            for b in symbols {
+                let i = b.x / 40
+                if i < choices.len() { out.push(sample(bits, b, choices.byte(i).to_u32())) }
+            }
+        }
+    }
+    out
+}
+
+fn nearest(samples: [GlyphSample], letter: GlyphSample) -> Option<u32> {
+    let score = 33.0
+    let best: Option<u32> = .None
+    for s in samples {
+        let distance = std.f64.abs(letter.ratio - s.ratio) * 36.0
+        if distance >= score { continue }
+        for i in 0..s.shape.len() {
+            if s.shape[i] != letter.shape[i] { distance += 1.0 }
+            if distance >= score { break }
+        }
+        if distance < score { best = .Some(s.letter); score = distance }
+    }
+    best
+}
+
+fn recognize_print(p: drawing.Picture) -> Vec<Word> fails { tool_core.Error } {
+    if p.width == 0 || p.width > 10000 || p.height == 0 || p.height > 10000 || p.width * p.height > IMAGE_PIXELS
+        || p.width * p.height * 4 != p.rgba.len() { fail tool_core.error("Invalid OCR page dimensions.") }
+    let samples = make_samples()?
+    let first: u64 = 0
+    let out: Vec<Word> = []
+    let count: u64 = 0
+    for y in 0..=p.height {
+        let used = false
+        if y < p.height {
+            for x in 0..p.width { if dark(p, x, y) { used = true; break } }
+        }
+        if used { continue }
+        if y >= first + 6 {
+            let letters = letters_on_line(p, first, y)?
+            count += letters.len()
+            if count > 4096 { fail tool_core.error("Too many glyphs for local OCR.") }
+            let index: u64 = 0
+            let text = ""
+            let unknown: u64 = 0
+            while index < letters.len() {
+                let b = letters[index]
+                if nearest(samples, sample(p, b, 0)) is .Some(c) { text.push_scalar(c) } else { unknown += 1 }
+                let last = index + 1 == letters.len() || letters[index + 1].x - (b.x + b.w) > (y - first) * 2 / 5
+                if last {
+                    if unknown == 0 && !text.is_empty() {
+                        out.push(Word { text: text.clone(), left: letters[0].x.to_f64(), top: first.to_f64(), right: (b.x + b.w).to_f64(), bottom: y.to_f64() })
+                    }
+                    unknown = 0
+                    text.clear()
+                    if index + 1 < letters.len() { letters[0] = letters[index + 1] }
+                }
+                index += 1
+            }
+        }
+        first = y + 1
+    }
+    out
+}
+
+fn Book.ocr_page(mut d: Book, scene: Scene, languages: [str]) -> Vec<Word> needs {
+    Ocr, tool_core.Host
+} fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let p = d.page_picture(scene, 180.0, false)?
+    let result = Ocr.recognize(p, languages)
+    tool_core.check_cancelled()?
+    let words = match result {
+        .Ok(found) => found,
+        .Err(reason) => fail tool_core.error(reason),
+    }
+    if words.len() > 20000 { fail tool_core.error(TOO_BIG) }
+    let bytes: u64 = 0
+    let out: Vec<Word> = []
+    for word in words {
+        bytes += word.text.len()
+        if bytes > 1048576 { fail tool_core.error(TOO_BIG) }
+        if word.text.trim().is_empty() { continue }
+        if !(word.left >= 0.0 && word.top >= 0.0 && word.right > word.left && word.bottom > word.top &&
+            word.right <= p.width.to_f64() && word.bottom <= p.height.to_f64()) {
+            fail tool_core.error("OCR gave a word outside the image.")
+        }
+        let sx = scene.geometry.w / p.width.to_f64()
+        let sy = scene.geometry.h / p.height.to_f64()
+        out.push(Word { text: word.text.clone(), left: word.left * sx, top: word.top * sy, right: word.right * sx, bottom: word.bottom * sy })
+    }
+    out
+}
+
+fn ocr_text(words: [Word]) -> str {
+    let s = ""
+    let previous: f64 = 0.0
+    for word in words {
+        if !s.is_empty() { s.push(if std.f64.abs(word.top - previous) > (word.bottom - word.top) / 2.0 { "\n" } else { " " }) }
+        s.push(word.text)
+        previous = word.top
+    }
+    s
+}
+
+fn Book.extract(mut d: Book, file: str, args: std.json.Value) -> std.json.Value needs { Ocr, tool_core.Host } fails { tool_core.Error } {
+    let mode = option(args, "ocr", "auto")
+    if mode != "auto" && mode != "always" && mode != "never" { fail tool_core.error("ocr must be 'auto', 'always', or 'never'.") }
+    let spec = string(args, "pages").trim()
+    let indices = if spec.is_empty() { [i for i in 0..std.num.min(10, d.pages.len())] } else { selected(spec, d.pages.len())? }
+    if indices.len() > 25 { fail tool_core.error("pdf_text reads at most 25 pages per call; pass a narrower 'pages' range.") }
+    let pages: Vec<std.json.Value> = []
+    let note = ""
+    let total: u64 = 0
+    for i in indices {
+        tool_core.check_cancelled()?
+        let page = d.pages[i]
+        let scene = d.scene(page)?
+        let text = scene.text.trim_end()
+        let used = false
+        if mode == "always" || (mode == "auto" && text.trim().is_empty() && !scene.images.is_empty()) {
+            let words = d.ocr_page(scene, []) catch {
+                e => {
+                    tool_core.check_cancelled()?
+                    if note.is_empty() { note = e.message.clone() }
+                    []
+                }
+            }
+            let read = ocr_text(words)
+            if !read.is_empty() && !text.contains(read) {
+                if !text.is_empty() { text.push("\n") }
+                text.push(read)
+                used = true
+            }
+        }
+        total += text.len()
+        if total > MAX_TEXT { fail tool_core.error(TOO_BIG) }
+        pages.push(loose.object([("page", jn(i + 1)), ("text", jt(text)), ("ocr", loose.flag(used))]))
+    }
+    let result = loose.object([("file", jt(file)), ("page_count", jn(d.pages.len())), ("pages", loose.list(pages))])
+    if note.is_empty() { result } else { changed(result, "ocr_unavailable", jt(note)) }
+}

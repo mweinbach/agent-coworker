@@ -1,0 +1,49 @@
+/// The real skill loader checks the SHA-256 manifest. The tool layer must give that loader only
+/// the current profile and session, and a fresh answer from the right person.
+namespace mcp_tools
+
+priv const LOAD: str = "mcp__demo__mcp_skill_load"
+
+test "a kept connection shares neither approvals nor skill permissions between sessions" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, NoSession } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-skills")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let (ctx, setup) = fixture(base)?
+        install(setup, base, "demo", "skills")?
+        let input = loose.object([("uri", loose.text(URI))])
+        let log = events(r#"{"skill":"Load skill"}"#)
+        defer free_events(move log)
+        provide { User(log.share()) } {
+            let listed = load(ctx, .Some(setup.clone()))?
+            provide { ForTurn(move listed) } {
+                assert definitions().any { d => d.name == LOAD }
+                assert !definitions().any { d => d.name == "${LOAD}_2" }
+                assert skill_content(LOAD)
+                let first = call_as(ctx, LOAD, input)
+                assert first.contains("Be helpful.") && !first.starts_with("error:")
+                assert call_as(ctx, LOAD, input) == first
+                let refused = tool_core.Context { allowed_skills: .Some([]), ..ctx.clone() }
+                assert call_as(refused, LOAD, input).contains("profile")
+                // Even a previously approved skill needs an interactive session.
+                let silent = tool_core.Context { can_ask: false, ..ctx.clone() }
+                assert call_as(silent, LOAD, input).starts_with("error:")
+                assert call_as(ctx, "mcp__demo__mcp_resources_read", input).contains("skill files")
+            }
+            assert std.sync.Shared.with_mutex(log) { mut s => s.prompts.len() } == 1
+            let other = tool_core.Context { session_id: "other", ..ctx.clone() }
+            answer(log.share(), r#"{"skill":"Yes"}"#)
+            let second = load(other, .Some(setup.clone()))?
+            provide { ForTurn(move second) } { assert call_as(other, LOAD, input).contains("not approved") }
+            // Ending one session drops its approvals without closing a connection the other one still uses.
+            mcp.close_session(ctx.session_id, ctx.cwd)
+            let third = load(ctx, .Some(setup.clone()))?
+            provide { ForTurn(move third) } { assert call_as(ctx, LOAD, input).contains("not approved") }
+            assert std.sync.Shared.with_mutex(log) { mut s => s.prompts.len() } == 3
+            assert trace_of(base).split("start skills").len() == 2
+            mcp.close_session(other.session_id, ctx.cwd)
+            mcp.close_session(ctx.session_id, ctx.cwd)
+        }
+    }
+}

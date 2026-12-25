@@ -1,0 +1,87 @@
+/// One model turn's tools for finding and calling the other tools. This package owns none of
+/// the tools it can call. The dispatcher that executes direct calls implements [[Dispatch]].
+///
+/// Different from Rust on purpose:
+/// - [[inference.ToolPlan]] chooses one of the two pairs, or neither. The same [[code_mode.ToolIndex]]
+///   serves all searches of a turn. A search in a program never changes the next model request.
+/// - JS promises suspend in Psychoscript. A scoped worker owns the VM throughout the run. It runs
+///   up to four independent reads together and uses each other operation as an ordering barrier.
+/// - A turn owns one cell, including a result waiting for collection. Closing the turn cancels it
+///   and joins all the work it started. Stop and dismissal are turn outcomes outside JavaScript.
+/// - Waiting for the user pauses both time limits. Overlapping waits count only once. The host
+///   must honour cancellation in pending UI callbacks and blocking tools, as for ordinary calls.
+/// - A returned picture must be inline with a valid MIME token and base64. File and URL references
+///   remain plain JSON. The provider retains the same image gate it has on a direct call.
+/// - Live cells require a concurrent task scheduler. On an inline scheduler ordinary programs run
+///   on the caller, one tool at a time, and requests to yield fail immediately.
+/// - The common host tree bound (16 MiB, depth 64) applies before relaying structured child output.
+///   A run also shares the VM's call and transport budgets, including rejected promises.
+namespace program_tools
+
+/// The same cap appears in the description and applies to the work queue.
+priv const WORKERS: u64 = 4
+
+fn effective_setup(setup: code_mode.CodeModeSetup) -> code_mode.CodeModeSetup {
+    let bounded = setup.clone()
+    bounded.limits.max_concurrency = std.num.min(WORKERS, bounded.limits.max_concurrency)
+    bounded
+}
+
+fn hidden_names(plan: inference.ToolPlan) -> std.BTreeSet<str> {
+    let hidden = std.BTreeSet.new<str>()
+    for name in plan.behind { hidden.insert(name.clone()) }
+    hidden
+}
+
+/// The helpers alone. Use the same permitted definitions and plan for this and [[with_turn]].
+pub fn definitions(
+    plan: inference.ToolPlan, tools: [inference.ToolDefinition], setup: code_mode.CodeModeSetup,
+) -> Vec<inference.ToolDefinition> {
+    match plan.path {
+        .OurCode => {
+            let behind = hidden_names(plan)
+            let direct: Vec<inference.ToolDefinition> = []
+            let hidden: Vec<inference.ToolDefinition> = []
+            for t in tools {
+                if behind.contains(t.name) { hidden.push(t.clone()) } else { direct.push(t.clone()) }
+            }
+            let start = code_mode.code_mode_tool(direct, hidden, effective_setup(setup))
+            if setup.can_wait { [move start, code_mode.code_mode_wait_tool()] } else { [move start] }
+        }
+        .OurSearch => [code_mode.tool_search_tool(), code_mode.tool_call_tool()]
+        _ => []
+    }
+}
+
+/// The only way to invoke another tool. Implement this with the normal dispatcher, including
+/// policy, Host.before, schema validation, sandbox and approval. Supply [[Nested]] over Host at the
+/// call site. Unknown tools and helper recursion have already been ruled out here.
+pub shareable service Dispatch {
+    fn parallel_read(name: str) -> bool;
+    fn dispatch(ctx: tool_core.Context, name: str, args: std.json.Value, move child: Child) -> Result<tool_core.Output, tool_core.Error>;
+}
+
+/// The provider of this service belongs to one turn. When [[pending]] is true the batch runner
+/// must route all calls here, also ordinary ones, so none can race a cell or cross turns.
+pub shareable service Turn {
+    fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> Result<tool_core.Output, tool_core.Error>;
+    fn pending() -> bool;
+    fn activated() -> Vec<str>;
+    fn cancel();
+}
+
+/// Both helpers and ordinary names while there's a cell to collect.
+pub fn handles(name: str) -> bool needs { Turn } { Turn.pending() || name is "codeMode" | "codeModeWait" | "toolSearch" | "toolCall" }
+
+/// Outer dispatch has already applied [[tool_core.before]] and [[tool_core.validate]].
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs { Turn } fails { tool_core.Error } {
+    match Turn.run(ctx, name, args) {
+        .Ok(output) => output.clone()
+        .Err(e) => fail e
+    }
+}
+
+pub fn pending() -> bool needs { Turn } { Turn.pending() }
+
+/// Terminate a pending program on interrupt. A later turn always has its own slot.
+pub fn cancel() needs { Turn } { Turn.cancel() }

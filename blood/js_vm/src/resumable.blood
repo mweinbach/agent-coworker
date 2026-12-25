@@ -1,0 +1,337 @@
+/// The VM runs only here. Runtime values and even its host argument buffers never leave this task.
+/// A driver starts independent reads and gives answers back as they arrive. The VM's own ids decide
+/// which promise settles, including when promises are issued while handling a previous reply.
+namespace js_vm
+
+pub struct CodeModeJob {
+    pub id: u64,
+    pub search: bool,
+    pub name: str,
+    /// Search options, or the call envelope { name, arguments }.
+    pub input: std.json.Value,
+}
+
+pub fn CodeModeJob.key(j: CodeModeJob) -> str { "call-${j.id}" }
+
+pub struct CodeModeReply {
+    pub id: u64,
+    pub result: Result<std.json.Value, str>,
+    pub denied: bool = false,
+}
+
+/// The caller supplies a queue local to one execution, including its cancellation and wait clocks.
+/// [[next]] must observe cancellation and the wall budget while blocked, and must stop all children
+/// on exit. Host code can run on worker tasks. Only plain data crosses this boundary.
+pub shareable service CodeModeDriver {
+    fn start(job: CodeModeJob);
+    fn next() -> CodeModeReply fails { VmError };
+    fn parallel_read(name: str) -> bool;
+    fn tool_names() -> Vec<str>;
+    fn string_parameter(name: str) -> Option<str>;
+    fn is_cancelled() -> bool;
+    fn waited_ns() -> u64;
+}
+
+priv layer InlineDriver: CodeModeDriver needs { CodeModeCatalog } {
+    let replies: std.sync.Mutex<Vec<CodeModeReply>> = std.sync.Mutex.new<Vec<CodeModeReply>>([])
+    fn start(job: CodeModeJob) {
+        let result = if job.search { CodeModeCatalog.search_with_options(job.input) } else {
+            let args = job.input.get("arguments") ?? std.json.Value.Null
+            CodeModeCatalog.call(job.name, args)
+        }
+        replies.with { mut q => q.push(CodeModeReply { id: job.id, result: result.clone() }) }
+    }
+    fn next() -> CodeModeReply fails { VmError } {
+        let .Some(r) = replies.with { mut q => q.try_remove(0) } else { fail .Cancelled }
+        r
+    }
+    fn parallel_read(_name: str) -> bool { false }
+    fn tool_names() -> Vec<str> { CodeModeCatalog.tool_names() }
+    fn string_parameter(name: str) -> Option<str> { CodeModeCatalog.string_parameter(name) }
+    fn is_cancelled() -> bool { CodeModeCatalog.is_cancelled() }
+    fn waited_ns() -> u64 { CodeModeCatalog.waited_ns() }
+}
+
+/// The resumable callback API uses the same ABI as the C binding. No callback pointer is ever
+/// invoked. Only this callback exists, and the VM still has no OS services (including FFI).
+priv const CM_PAUSE: str = "__cw_pause"
+priv const CM_CALLBACK: u64 = 4096
+priv const CM_SUSPEND: i64 = -100
+priv const CM_INTERRUPT: i64 = -101
+/// The namespace tag used by ps.Global.Namespace (psychoscript host.blood). Its Blood resolver
+/// implements suggestions and accepts bracketed names without ever interpreting them as code.
+priv const CM_BLOOD_NAMESPACE: u64 = 0x5053_424c_4f4f_4400
+priv const CM_TRANSPORT_ERROR: str = "code mode exceeded maxTransportBytes"
+
+priv layer PauseTool(move st: std.sync.Shared<std.sync.Mutex<CmHostState>>): ps.OsAbi needs { ps.OsAbi } {
+    defer cm_release_state(move st)
+
+    fn invoke(fp: u64, _data: u64, call_id: u64, _path: [u8], args: [u8], _lent: [u8], _kind: u32, mut _out: [u8]) -> i64 {
+        std.sync.Shared.with_mutex<CmHostState, i64>(st, { mut s =>
+            if fp != CM_CALLBACK || args.len() != 2 || s.cancelled || s.fatal.is_some() { return CM_INTERRUPT }
+            if std.mem.take(mut s.staged) is .Some(job) {
+                s.ready.push(CodeModeJob { id: call_id, ..job.clone() })
+            } else if s.drain.is_none() {
+                s.drain = .Some(call_id)
+            } else {
+                return CM_INTERRUPT
+            }
+            CM_SUSPEND
+        })
+    }
+    ..
+}
+
+fn cm_call_name(input: std.json.Value) -> str {
+    let .Some(v) = input.get_view("name") else { return "unknown" }
+    v.as_str() ?? "unknown"
+}
+
+fn charge(mut s: CmHostState, n: u64) -> bool {
+    if n > s.limits.max_transport_bytes - s.transport_bytes { return false }
+    s.transport_bytes += n
+    true
+}
+
+fn cm_runtime(limits: CodeModeLimits, computed: ComputedLimits, source_bytes: u64) -> ps.Runtime needs { std.sys.Clock } fails { VmError } {
+    let vm = ps.rt_new()
+    let budgets = ps.diag_limits_default()
+    budgets.max_source_bytes = source_bytes
+    budgets.has_max_heap_bytes = true
+    budgets.max_heap_bytes = limits.max_memory_bytes
+    budgets.has_max_output_bytes = true
+    // The wrapper returns a string of JSON. Serializing that string adds escaping.
+    budgets.max_output_bytes = 2 * limits.max_output_bytes + 4_096
+    budgets.has_max_result_bytes = true
+    budgets.max_result_bytes = budgets.max_output_bytes
+    budgets.has_timeout_ms = true
+    budgets.timeout_ms = computed.timeout_ms
+    budgets.has_slice_ms = true
+    budgets.slice_ms = std.num.min<u64>(computed.timeout_ms, DEFAULT_WALL_CLOCK_TIMEOUT_MS)
+    if computed.max_steps is .Some(n) {
+        budgets.has_max_steps = true
+        budgets.max_steps = n
+    }
+    if ps.rt_set_limits(mut vm, budgets) is .Some(message) { fail .Execution { message } }
+    ps.rt_set_bindings_json(mut vm, r#"{"__cw_bridge":{}}"#)
+    for name in [CM_HOST_LOG_FN, CM_HOST_CALL_FN, CM_HOST_SEARCH_FN, CM_HOST_DIRECT_FN] {
+        ps.rt_register_host_fn(mut vm, name, 0, ps.HOST_FLAG_SYNC | ps.HOST_FLAG_BLOOD, 0, 0)
+    }
+    ps.rt_register_host_fn(mut vm, CM_PAUSE, 0, ps.HOST_FLAG_ASYNC | ps.HOST_FLAG_DURABLE, CM_CALLBACK, 0)
+    let tools: [u8] = CM_TOOLS_GLOBAL
+    if ps.abi_register_namespace(mut vm, tools, 0, 0, 0, CM_BLOOD_NAMESPACE) != 0 {
+        fail .Execution { message: "Could not install the tools namespace." }
+    }
+    vm
+}
+
+/// A stop must reach an infinite bytecode loop, too. Psychoscript polls this clock for its fuel
+/// checks. On cancellation move beyond the maximum deadline, then discard the isolate's outcome.
+priv layer InterruptClock(paused: u64): std.sys.Clock needs { std.sys.Clock, CodeModeDriver } {
+    fn now() -> u64 {
+        let real = std.sys.Clock.now()
+        if CodeModeDriver.is_cancelled() && real < std.u64.MAX / 2 { return real + 1_000_000_000_000 }
+        if real > paused { real - paused } else { 0 }
+    }
+    ..
+}
+
+priv struct Flight {
+    id: u64,
+    name: str,
+    operation: str,
+    started_ns: u64,
+}
+
+priv struct Driver {
+    limits: CodeModeLimits,
+    execution_id: str,
+    emit_events: bool,
+    started: u64,
+    paused: u64 = 0,
+    queue: Vec<CodeModeJob> = [],
+    head: u64 = 0,
+    active: Vec<Flight> = [],
+    serial: bool = false,
+}
+
+fn Driver.budget(d: Driver) needs { std.sys.Clock, CodeModeDriver } fails { VmError } {
+    if CodeModeDriver.is_cancelled() { fail .Cancelled }
+    let passed = elapsed(d.started)
+    if (passed - std.num.min(d.paused, passed)) / 1_000_000 >= d.limits.timeout_ms { fail .TimedOut { timeout_ms: d.limits.timeout_ms } }
+}
+
+fn elapsed(started: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > started { now - started } else { 0 }
+}
+
+/// Calls that can change anything are ordering barriers, even between two groups of reads.
+/// Release the next ready call as soon as a slot is free, in issue order.
+fn Driver.launch(mut d: Driver) needs { CodeModeDriver, CodeModeCallEventSink, std.sys.Clock } fails { VmError } {
+    while !d.serial && d.active.len() < d.limits.max_concurrency && d.head < d.queue.len() {
+        let read = d.queue[d.head].search || CodeModeDriver.parallel_read(d.queue[d.head].name)
+        if !read && !d.active.is_empty() { break }
+        d.budget()?
+        let job = std.mem.replace(mut d.queue[d.head], CodeModeJob { id: 0, name: "", input: .Null, search: false })
+        d.head += 1
+        let op = if job.search { "search" } else { "call" }
+        if d.emit_events {
+            CodeModeCallEventSink.emit(.Start {
+                execution_id: d.execution_id.clone(), call_id: job.key(), operation: op.clone(),
+                name: job.name.clone(), input: job.input.clone(),
+            })
+        }
+        d.serial = !read
+        d.active.push(Flight { id: job.id, name: job.name.clone(), operation: op, started_ns: std.sys.Clock.now() })
+        CodeModeDriver.start(job)
+    }
+}
+
+fn Driver.end(
+    d: Driver, task: Flight, status: str, output: Option<std.json.Value>, error: Option<str>,
+) needs { CodeModeCallEventSink, std.sys.Clock } {
+    if !d.emit_events { return }
+    CodeModeCallEventSink.emit(.End {
+        execution_id: d.execution_id.clone(), call_id: "call-${task.id}", operation: task.operation.clone(), name: task.name.clone(),
+        status: status.clone(), duration_ms: elapsed(task.started_ns) / 1_000_000, output: output.clone(), error: error.clone(),
+    })
+}
+
+fn Driver.cancel_rest(d: Driver) needs { CodeModeCallEventSink, std.sys.Clock } {
+    for task in d.active { d.end(task, "cancelled", .None, .None) }
+}
+
+/// Count before encoding. A caller may hand back a result much larger than the remaining budget,
+/// or a tree assembled in host code that would be too deep for the JSON writer.
+fn fits_reply(value: std.json.Value, depth: u64, mut room: u64) -> bool {
+    if depth > std.json.MAX_DEPTH || room == 0 { return false }
+    let n: u64 = match value {
+        .Str { value: text } => std.json.str_encoded_len(text)
+        .Number { value: number } => number.text.len()
+        .Bool { value: b } => if b { 4 } else { 5 }
+        .Null => 4
+        .List { items } => {
+            if items.len() > room { return false }
+            for i in 0..items.len() { if !fits_reply(items[i], depth + 1, mut room) { return false } }
+            std.num.max<u64>(items.len(), 1) + 1
+        }
+        .Object { keys, values } => {
+            if keys.len() != values.len() || keys.len() > room { return false }
+            for i in 0..keys.len() {
+                let key = std.json.str_encoded_len(keys[i]) + 1
+                if key > room { return false }
+                room -= key
+                if !fits_reply(values[i], depth + 1, mut room) { return false }
+            }
+            std.num.max<u64>(keys.len(), 1) + 1
+        }
+    }
+    if n > room { return false }
+    room -= n
+    true
+}
+
+priv struct Settlement { id: u64, rejected: bool, json: str }
+
+fn Driver.finish(mut d: Driver, state: std.sync.Shared<std.sync.Mutex<CmHostState>>, reply: CodeModeReply) -> Settlement
+    needs { CodeModeDriver, CodeModeCallEventSink, std.sys.Clock } fails { VmError } {
+    let task = d.take(reply.id)?
+    if d.serial { d.serial = false }
+    let cancelled = CodeModeDriver.is_cancelled()
+    match reply.result {
+        .Ok(v) => {
+            let fits = std.sync.Shared.with_mutex<CmHostState, bool>(state, { mut s =>
+                let room = s.limits.max_transport_bytes - s.transport_bytes
+                if !fits_reply(v, 0, mut room) || room < CM_RESULT_ENVELOPE_BYTES { return false }
+                s.transport_bytes = s.limits.max_transport_bytes - room + CM_RESULT_ENVELOPE_BYTES
+                true
+            })
+            if !fits {
+                d.end(task, "failed", .None, .Some(CM_TRANSPORT_ERROR))
+                fail .Execution { message: CM_TRANSPORT_ERROR }
+            }
+            d.end(task, if cancelled { "cancelled" } else { "succeeded" }, .Some(v.clone()), .None)
+            if cancelled { fail .Cancelled }
+            Settlement { id: reply.id, rejected: false, json: v.encode() }
+        }
+        .Err(message) => {
+            let clipped = clip_str_chars_and_bytes(message, CM_MAX_TOOL_ERROR_CHARS, message.len())
+            let encoded = std.json.encode(clipped)
+            // Rejections use the same aggregate budget. Repeated catches must not open another lane.
+            let fits = std.sync.Shared.with_mutex<CmHostState, bool>(state, { mut s => charge(mut s, encoded.len() + CM_RESULT_ENVELOPE_BYTES) })
+            if !fits {
+                d.end(task, "failed", .None, .Some(CM_TRANSPORT_ERROR))
+                fail .Execution { message: CM_TRANSPORT_ERROR }
+            }
+            let status = if cancelled { "cancelled" } else if reply.denied { "denied" } else { "failed" }
+            d.end(task, status, .None, .Some(clipped.clone()))
+            if cancelled { fail .Cancelled }
+            Settlement { id: reply.id, rejected: true, json: move encoded }
+        }
+    }
+}
+
+fn Driver.take(mut d: Driver, id: u64) -> Flight fails { VmError } {
+    for i in 0..d.active.len() {
+        if d.active[i].id == id && d.active.try_remove(i) is .Some(task) { return task }
+    }
+    fail VmError.Execution { message: "unexpected tool reply in code mode" }
+}
+
+/// There is exactly one VM. Reading the call ids as each suspension occurs avoids serializing and
+/// reparsing the list of pending arguments on every resume.
+fn cm_drive(
+    state: std.sync.Shared<std.sync.Mutex<CmHostState>>, source: str, limits: CodeModeLimits, computed: ComputedLimits,
+) -> str needs { ps.Host, ps.Secrets, ps.CodeStore, CodeModeDriver, CodeModeCallEventSink, std.sys.Clock } fails { VmError } {
+    let (execution_id, emit_events) = std.sync.Shared.with_mutex<CmHostState, (str, bool)>(state, { mut s => (s.execution_id.clone(), s.emit_events) })
+    let d = Driver { limits: limits.clone(), execution_id, emit_events, started: std.sys.Clock.now() }
+    defer d.cancel_rest()
+    let vm = cm_runtime(limits, computed, source.len())?
+    let owner = state.share()
+    provide { ps.NoOs, PauseTool(move owner) } {
+        let out = provide { InterruptClock(d.paused) } { ps.rt_eval_resumable_batch(mut vm, source) }
+        loop {
+            d.budget()?
+            if !out.ok { fail cm_runtime_error(out.error, limits, computed) }
+            let jobs = std.sync.Shared.with_mutex<CmHostState, Vec<CodeModeJob>>(state, { mut s => std.mem.take(mut s.ready) })
+            for job in jobs { d.queue.push(job.clone()) }
+            if d.active.is_empty() && d.head == d.queue.len() {
+                let drain = std.sync.Shared.with_mutex<CmHostState, Option<u64>>(state, { mut s => std.mem.take(mut s.drain) })
+                if drain is .Some(id) {
+                    out = provide { InterruptClock(d.paused) } { ps.rt_resume_call(mut vm, id, false, "", "") }
+                    continue
+                }
+                let parsed = std.json.Value.parse(out.value_json) catch { e => fail .Execution { message: e.format() } }
+                let .Some(text) = parsed.as_str() else { fail .Execution { message: "invalid JSON return value: expected JSON string" } }
+                return text
+            }
+            let suspended_at = std.sys.Clock.now()
+            let before = CodeModeDriver.waited_ns()
+            d.launch()?
+            let reply = CodeModeDriver.next()?
+            let after = CodeModeDriver.waited_ns()
+            if after > before { d.paused += std.num.min(after - before, elapsed(suspended_at)) }
+            let settlement = d.finish(state, reply)?
+            d.budget()?
+            out = provide { InterruptClock(d.paused) } { ps.rt_resume_call(mut vm, settlement.id, settlement.rejected, "Error", settlement.json) }
+        }
+    }
+}
+
+/// The lower level runtime returns the stable diagnostic discriminant rather than a named RunError.
+fn cm_runtime_error(e: ps.Diagnostic, limits: CodeModeLimits, computed: ComputedLimits) -> VmError {
+    let kind = match e.kind {
+        0 => "ParseError"
+        1 => "UnsupportedSyntax"
+        3 => "TimeoutExceeded"
+        4 => "SliceExceeded"
+        5 => "MemoryLimitExceeded"
+        6 => "StepExceeded"
+        _ => e.host_kind.clone()
+    }
+    let error = ps.RunError {
+        kind, message: e.message.clone(), line: e.line, column: e.col, located: e.has_loc, suggestions: e.suggestions.clone(),
+    }
+    cm_map_error(error, computed.timeout_ms, computed.slice_ms, limits.max_memory_bytes, computed.max_steps)
+}

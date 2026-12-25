@@ -1,0 +1,28 @@
+namespace tool_core
+
+test "each decision on required, optional and nullable properties agrees with the Rust validator" {
+    provide { std.sys.Host } {
+        for item in interop.cases_of("cowork-tools", "tools", "arguments")? {
+            let args = interop.get(item, "args")
+            let rust = interop.get(item, "normalized")
+            let got = try validate(interop.get(item, "schema"), args)
+            match move got {
+                .Ok(v) => assert interop.difference(args.encode(), v, rust).is_none()
+                .Err(_) => assert rust.is_null()
+            }
+        }
+    }
+}
+
+test "duplicate fields, deep inputs and schemas that point outside the request fail closed" {
+    let keys: Vec<str> = ["repeat", "repeat"]
+    let values: Vec<std.json.Value> = [.Null, loose.text("second")]
+    assert (try check_shape(.Object { keys: keys.items, values: values.items })).is_err()
+    let nested = std.json.Value.Null
+    for _ in 0..66 { nested = loose.list([move nested]) }
+    assert (try check_shape(nested)).is_err()
+    let external = std.json.Value.parse(r#"{"$ref":"https://example.invalid/anything"}"#)?
+    assert (try verify(external, loose.object([]))).is_err()
+    let dangling = std.json.Value.parse(r##"{"$ref":"#/$defs/missing"}"##)?
+    assert (try validate(dangling, loose.object([]))).is_err()
+}

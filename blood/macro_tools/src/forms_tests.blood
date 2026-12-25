@@ -1,0 +1,37 @@
+namespace macro_tools
+
+test "schemas keep user decisions out of model arguments" {
+    let all = definitions()
+    assert all.len() == 3 && all[0].name == READ && all[1].name == EDIT && all[2].name == RUN
+    for tool in all {
+        let .Some(props) = tool.parameters.get_view("properties") else { assert false; return }
+        assert props.get_view("file").is_some() && props.get_view("password").is_none()
+    }
+    assert (try tool_core.validate(all[0].parameters, std.json.Value.parse(r#"{"file":"a","password":"x"}"#)?)).is_err()
+}
+
+test "forms turn a typed value into a numbered action" {
+    let args = std.json.Value.parse(r#"{"forms":[{"form":"Names","set":[{"control":"box","value":"Ada"}],"close":true}]}"#)?
+    let fill = filler(args)?
+    let box = vba_projects.Control.new("Box", .TextBox(vba_projects.TextBox {}))
+    fill.screen.forms.push(macro_forms.FormView {
+        id: 10, form: vba_projects.Form { name: "Names" }, picture: 0, focus: .None, is_modal: true
+        parts: [macro_forms.PartView {
+            id: 20, parent: .None, control: box, picture: 0, rows: [], heads: [], row: .None, chosen: [], top_row: 0,
+            selection: macro_forms.Selection { start: 0, length: 0 }, wants: macro_forms.Wants { keys: false, mouse: false, moves: false }
+        }]
+    })
+    let .Some(first) = fill.next(true)? else { assert false; return }
+    let .Some(typed) = macro_forms.Action.decode(first) else { assert false; return }
+    assert typed.number == 1 && typed.control == .Some(20)
+    assert typed.act == .Text { text: "Ada", start: 3, length: 0 }
+    // Changing the text may open a different form. Its close button is never the one we meant.
+    fill.screen.forms.push(macro_forms.FormView {
+        id: 11, form: vba_projects.Form { name: "Confirm" }, picture: 0, focus: .None, is_modal: true, parts: []
+    })
+    assert (try fill.next(true)).is_err()
+    let _ = fill.screen.forms.pop()?
+    let .Some(last) = fill.next(true)? else { assert false; return }
+    assert macro_forms.Action.decode(last) == .Some(macro_forms.Action { number: 2, form: 10, control: .None, act: .Close })
+    assert fill.next(false)?.is_none()
+}

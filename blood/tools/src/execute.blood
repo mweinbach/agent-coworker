@@ -1,0 +1,108 @@
+/// All the routes back to a real tool. The reserved helpers may call this file only through
+/// [[Programs]]. A tool's arguments cannot claim to come from search or from a provider program.
+namespace tools
+
+priv bundle DispatchEffects = { Effects, mcp_tools.Turn }
+priv bundle Step = { DispatchEffects, program_tools.Turn }
+
+priv fn is_read(r: Registry, name: str) -> bool needs { mcp_tools.Turn } {
+    if r.catalog.is_mcp(name) { return mcp_tools.parallel_read(name) }
+    if r.groups.get_cloned(name) == .Some(.Agents) { return agent_tools.parallel_read(name) }
+    tool_catalog.reads_only(name)
+}
+
+priv layer Programs(move table: std.sync.Shared<Registry>): program_tools.Dispatch needs { DispatchEffects } {
+    defer release(move table)
+    fn parallel_read(name: str) -> bool { table.with { r => is_read(r, name) } }
+    fn dispatch(ctx: tool_core.Context, name: str, args: std.json.Value, move child: program_tools.Child) -> Result<tool_core.Output, tool_core.Error> {
+        provide { program_tools.Nested(move child) } {
+            table.with { r =>
+                let source = if r.plan.path is .OurSearch { tool_catalog.Caller.Search } else { tool_catalog.Caller.Program }
+                try invoke_tool(r, ctx, source, name, args)
+            }
+        }
+    }
+}
+
+priv layer Execute(move table: std.sync.Shared<Registry>, source: tool_catalog.Caller): tool_catalog.Executor needs { Step } {
+    defer release(move table)
+    fn parallel(call: tool_catalog.Call) -> bool {
+        if program_tools.pending() { return false }
+        table.with { r =>
+            if call.name == "toolSearch" { return source == .Model }
+            if call.name == "toolCall" && source == .Model {
+                let .Some(inner) = tool_files.wrapped_name(call.name, call.args) else { return false }
+                return r.catalog.permits(r.plan, .Search, inner) && is_read(r, inner)
+            }
+            if !r.catalog.permits(r.plan, source, call.name) { return false }
+            if r.groups.get_cloned(call.name) == .Some(.Pdf) { return pdf_tools.read_only(call.name, call.args) }
+            is_read(r, call.name)
+        }
+    }
+    fn run(call: tool_catalog.Call) -> Result<tool_core.Output, tool_core.Error> {
+        table.with { r => try direct_call(r, source, call) }
+    }
+}
+
+priv fn direct_call(r: Registry, source: tool_catalog.Caller, call: tool_catalog.Call) -> tool_core.Output
+    needs { Step } fails { tool_core.Error } {
+    let ctx = r.ctx.clone()
+    ctx.call_id = call.id.clone()
+    ctx.parent_call_id = .None
+    let name = call.name
+    if source == .Model && program_tools.handles(name) {
+        // Let the owner of a running program reject even a second ordinary call.
+        if program_tools.pending() && name != "codeModeWait" {
+            return program_tools.run(ctx, name, call.args)?
+        }
+        for d in r.helpers {
+            if name != d.name { continue }
+            tool_core.before(name)?
+            let args = tool_core.validate(d.parameters, call.args)?
+            let answer = program_tools.run(ctx, name, args)?
+            return publish_answer(r, ctx, call, move answer)?
+        }
+        fail disabled(name)
+    }
+    let answer = invoke_tool(r, ctx, source, name, call.args)?
+    publish_answer(r, ctx, call, move answer)?
+}
+
+priv fn publish_answer(r: Registry, ctx: tool_core.Context, call: tool_catalog.Call, move answer: tool_core.Output) -> tool_core.Output
+    needs { tool_core.Host, tool_files.FileSys, std.sys.Fs } fails { tool_core.Error } {
+    tool_files.spill(ctx, call.name, tool_files.wrapped_name(call.name, call.args), call.id, move answer, r.threshold)?
+}
+
+priv fn disabled(name: str) -> tool_core.Error { tool_core.error("Tool '${name}' isn't enabled for this step.") }
+
+priv fn invoke_tool(r: Registry, ctx: tool_core.Context, source: tool_catalog.Caller, name: str, input: std.json.Value)
+    -> tool_core.Output needs { DispatchEffects } fails { tool_core.Error } {
+    if !r.catalog.permits(r.plan, source, name) { fail disabled(name) }
+    let .Some(d) = r.catalog.find(name) else { fail disabled(name) }
+    tool_core.before(name)?
+    tool_core.check_shape(input)?
+    if r.catalog.is_mcp(name) {
+        // Recheck the server generation and validate against the current schema in mcp_tools.
+        return mcp_tools.run(ctx, name, input)?
+    }
+    let .Some(family) = r.groups.get_cloned(name) else { fail disabled(name) }
+    let normalized = match family {
+        .Agents => agent_tools.prepare(name, input)?
+        .Web => web_tools.prepare(name, input)
+        _ => tool_core.aliases(name, input)
+    }
+    let args = tool_core.validate(d.parameters, normalized)?
+    match family {
+        .Files => provide { PdfReader } { file_tools.run(ctx, name, args)? }
+        .Shell => shell_tools.run_with_runtime(ctx, name, args, r.runtime)?
+        .Web => web_tools.run(ctx, name, args)?
+        .Pdf => provide { pdf_tools.LocalOcr } { pdf_tools.run(ctx, name, args)? }
+        .Office => office_tools.run(ctx, name, args)?
+        .Macros => macro_tools.run(ctx, name, args)?
+        .Interactive => interactive_tools.run(ctx, name, args)?
+        .Html => html_tools.run(ctx, name, args)?
+        .Agents => agent_tools.run(ctx, name, args)?
+        .Workflow => workflow_tools.run(ctx, name, args)?
+        .Memory => memory_tools.run(ctx, name, args)?
+    }
+}

@@ -125,10 +125,10 @@ test "letters that are SVG are pictures in a PDF, and stay text" {
         let .Group(moved) = page.ops[0] else { assert false; return }
         let .Glyphs(run) = moved.ops[0] else { assert false; return }
         assert fonts.knows_picture(run.face, glyph)
-        let kept = fonts.picture_bytes
+        let kept = fonts.cached_picture_bytes()
         // Reading them again changes nothing.
         read_svg_glyphs(mut fonts, page.ops)
-        assert kept > 0 && fonts.picture_bytes == kept
+        assert kept > 0 && fonts.cached_picture_bytes() == kept
     }
 }
 

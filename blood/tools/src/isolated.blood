@@ -1,0 +1,11 @@
+/// A host with no child model, user answers, web credentials, bookkeeping or document access.
+/// The cross-target compile entry uses this with agent and workflow registration off. The
+/// production harness provides [[workflow_tools.Control]] from its actual budget and routing.
+namespace tools
+
+pub layer NoWorkflow: workflow_tools.Control {
+    fn settings() -> workflow_tools.Settings { workflow_tools.Settings {} }
+    fn budget() -> workflow_tools.Budget { workflow_tools.Budget { stop_triggered: true } }
+    fn record_cost(_usd: f64) {}
+    fn model_origin(_provider: protocol.ProviderId, _model: str) -> workflow_tools.ModelOrigin { .Unknown }
+}

@@ -722,7 +722,8 @@ fn Book.size_rows(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, first: u3
     // Rows that are hidden one after the other are one operation.
     if first > 0 {
         if b.last_logged() is .Some(at) {
-            if b.joined_rows(b.log[at], op, first) is .Some(area) {
+            if b.joined_rows(b.log[at], op, first) is .Some(found) {
+                let area = found
                 area.bottom = last
                 let name = b.name(id, area)?
                 set_field(mut b.log[at], "rows", json_text(name))

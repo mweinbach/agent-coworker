@@ -1,0 +1,114 @@
+/// Each in-flight call has its own denial status. Its cancellation and clocks belong to the
+/// containing program. A nested call uses the same turn controls as a direct one.
+namespace program_tools
+
+/// Time while the user decides is neither VM work nor waiting for a tool. When two children
+/// prompt at the same time, only the last user to answer restarts the clocks.
+struct Control {
+    started: u64 = 0,
+    timeout_ms: u64 = 0,
+    waiting: u64 = 0,
+    since: u64 = 0,
+    paused: u64 = 0,
+    cancelled: bool = false,
+    dismissed: bool = false,
+    denied: std.BTreeSet<u64> = std.BTreeSet.new<u64>(),
+}
+
+fn span(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+fn Control.waited(c: Control, now: u64) -> u64 {
+    let open = if c.waiting > 0 { span(now, c.since) } else { 0 }
+    c.paused + std.num.min(std.u64.MAX - c.paused, open)
+}
+
+fn Control.active(c: Control, now: u64) -> u64 {
+    let passed = span(now, c.started)
+    passed - std.num.min(passed, c.waited(now))
+}
+
+fn Control.expired(c: Control, now: u64) -> bool { c.timeout_ms != 0 && c.active(now) / 1_000_000 >= c.timeout_ms }
+
+/// A single-use handle for the dispatcher. Give it to [[Nested]] even when the tool can only read.
+pub struct Child {
+    priv clock: std.sync.Shared<std.sync.Mutex<Control>>,
+    priv id: u64,
+}
+
+fn release_clock(move clock: std.sync.Shared<std.sync.Mutex<Control>>) { std.sync.Shared.release_mutex<Control>(move clock) }
+
+/// Discards a request the dispatcher refuses before installing [[Nested]].
+pub fn release_child(move child: Child) {
+    let Child { clock, .. } = move child
+    release_clock(move clock)
+}
+
+fn Child.begin(c: Child) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Control, ()>(c.clock, { mut state =>
+        if state.waiting == 0 { state.since = now }
+        state.waiting += 1
+    })
+}
+
+fn Child.end(c: Child, approved: bool) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Control, ()>(c.clock, { mut state =>
+        if !approved { state.denied.insert(c.id) }
+        if state.waiting == 0 { return }
+        if state.waiting == 1 { state.paused = state.waited(now) }
+        state.waiting -= 1
+    })
+}
+
+fn Child.dismiss(c: Child) needs { tool_core.Host } {
+    let first = std.sync.Shared.with_mutex<Control, bool>(c.clock, { mut state =>
+        let first = !state.dismissed
+        state.cancelled = true
+        state.dismissed = true
+        first
+    })
+    if first { tool_core.Host.stop_after_step() }
+}
+
+fn Child.stopped(c: Child) -> bool needs { tool_core.Host, std.sys.Clock } { halted(c.clock) }
+
+/// Bind around ordinary nested dispatch. It preserves all policy decisions and event payloads,
+/// while widening cancellation to the cell and excluding consent/question time from its deadline.
+pub layer Nested(move child: Child): tool_core.Host needs { tool_core.Host, std.sys.Clock } {
+    defer release_child(move child)
+
+    fn cancelled() -> bool { child.stopped() }
+
+    fn approve(request: tool_core.Approval) -> bool {
+        if child.stopped() { return false }
+        child.begin()
+        let ok = tool_core.Host.approve(request)
+        child.end(ok)
+        ok && !child.stopped()
+    }
+
+    fn approve_file(path: str, reason: Option<str>) -> bool {
+        if child.stopped() { return false }
+        child.begin()
+        let ok = tool_core.Host.approve_file(path, reason)
+        child.end(ok)
+        ok && !child.stopped()
+    }
+
+    fn ask(questions: std.json.Value) -> Result<std.json.Value, str> {
+        if child.stopped() { return .Err(tool_core.ABORTED) }
+        child.begin()
+        let answer = tool_core.Host.ask(questions)
+        child.end(true)
+        if answer is .Err(_) || (answer is .Ok(v) && loose.member(v, "skipped") is .Some(std.json.Value.Bool { value: true })) {
+            child.dismiss()
+            return .Err(tool_core.ABORTED)
+        }
+        if child.stopped() { return .Err(tool_core.ABORTED) }
+        answer
+    }
+
+    fn stop_after_step() { child.dismiss() }
+    ..
+}

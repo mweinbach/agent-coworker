@@ -242,12 +242,23 @@ pub struct ServerError {
 /// The tools of all servers that are switched on, for a turn of `session`. Connects to those that aren't yet, all at the
 /// same time. Servers that the config no longer has end. Fails if one with `required` doesn't work.
 pub fn load_tools(setup: Setup, session: str) -> Loaded needs { Host, Servers, Io } fails { mcp_core.Error } {
+    load_selected(setup, session, .None)?
+}
+
+/// Like [[load_tools]], but only connects to the servers in `allowed` (exact configured names).
+/// None selects all and an empty list selects none. A required server only counts for sessions
+/// that selected it. Other sessions may still be using an unselected server in the same workspace.
+pub fn load_selected(setup: Setup, session: str, allowed: Option<Vec<str>>) -> Loaded needs { Host, Servers, Io } fails { mcp_core.Error } {
     let workspace = config.canonicalize(setup.dirs.working)
     Servers.join(session, workspace)
     let wanted = mcp_files.servers_to_start(setup.dirs, setup.trusts_workspace)
     Servers.forget(.Except { workspace: workspace.clone(), keys: [key_of(workspace, s) for s in wanted.servers] })
+    let names = std.BTreeMap.new<str, bool>()
+    if allowed is .Some(list) { for name in list { names.insert(name.clone(), true) } }
+    let positions = [i for i in 0..wanted.servers.len() if allowed.is_none() || names.contains(wanted.servers[i].entry.server.name)]
     let found: std.sync.Mutex<Vec<(u64, Result<Reached, Failure>)>> = std.sync.Mutex.new([])
-    std.tasks.for_n_unordered(wanted.servers.len(), 32) { i =>
+    std.tasks.for_n_unordered(positions.len(), 32) { at =>
+        let i = positions[at]
         reach_into(found, i, setup, workspace, wanted.servers[i])
     }
     let all = std.sync.Mutex.into_inner(move found)

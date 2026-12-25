@@ -1,0 +1,159 @@
+namespace file_tools
+
+pub fn definitions() -> Vec<inference.ToolDefinition> {
+    [
+        tool_core.definition("edit",
+            r#"Perform exact literal string replacements in an existing text file while preserving UTF-8/UTF-16 BOM and dominant CRLF/LF line endings."#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "filePath": {
+                        "type": "string",
+                        "description": "Path to the existing file to edit."
+                    },
+                    "oldString": {
+                        "type": "string",
+                        "maxLength": 2000000,
+                        "description": "Exact text to locate in the file."
+                    },
+                    "newString": {
+                        "type": "string",
+                        "maxLength": 2000000,
+                        "description": "Replacement text."
+                    },
+                    "replaceAll": {
+                        "type": "boolean",
+                        "description": "Replace every occurrence instead of requiring oldString to be unique (default: false)."
+                    }
+                },
+                "required": [
+                    "filePath",
+                    "oldString",
+                    "newString"
+                ]
+            }"#),
+        tool_core.definition("glob",
+            r#"Find files matching a glob pattern. Returns paths sorted by modification time."#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Glob pattern to match (e.g. **/*.ts)"
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Directory to search from (defaults to working directory)"
+                    },
+                    "maxResults": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "default": 2000,
+                        "description": "Maximum files to return"
+                    }
+                },
+                "required": [
+                    "pattern"
+                ],
+                "additionalProperties": false
+            }"#),
+        tool_core.definition("grep",
+            r#"Search file contents for a regex pattern using ripgrep (rg). Returns matching lines with filenames and line numbers. Folder searches skip Word, Excel, PowerPoint, and PDF files; pass the path of one to search its text. Defaults to a 300s timeout."#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Regex pattern"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "File or directory to search"
+                    },
+                    "fileGlob": {
+                        "type": "string",
+                        "description": "Glob to filter files (e.g. *.ts)"
+                    },
+                    "contextLines": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 50,
+                        "description": "Context lines around matches"
+                    },
+                    "caseSensitive": {
+                        "type": "boolean",
+                        "default": true
+                    },
+                    "timeoutSeconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 600,
+                        "description": "Maximum time for the search in seconds. Defaults to 300s; max 600s."
+                    }
+                },
+                "required": [
+                    "pattern"
+                ]
+            }"#),
+        tool_core.definition("read",
+            r#"Read a concrete file from the filesystem, not a directory. Returns line-numbered text for text files (UTF-8 and UTF-16 BOM). Use offset/limit for large files and columnOffset to continue a source line longer than 2,000 characters. For images, returns visual content when the model supports image input. For Word, Excel, PowerPoint, and PDF files, returns their text; to see pages, keep structure, or edit them, use the doc_*, sheet_*, slides_*, and pdf_* tools. Audio and video files are not returned through read; use attached media or a transcription workflow."#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "filePath": {
+                        "type": "string",
+                        "description": "Path to the file to read (absolute or relative to the working directory). Text files, images, .docx, .xlsx, .pptx, and .pdf are supported."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based starting line number (default: 1). For Office and PDF files, lines are those of the extracted text."
+                    },
+                    "columnOffset": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based starting character in the first returned line (default: 1)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20000,
+                        "description": "Maximum number of lines to return (default: 2000, max: 20000)."
+                    }
+                },
+                "required": [
+                    "filePath"
+                ]
+            }"#),
+        tool_core.definition("write",
+            r#"Create a new file or atomically overwrite an existing file (default), or append a chunk with mode "append" (creating the file if needed). Creates parent directories if needed. Plain text only: use doc_create, sheet_create, or slides_create for Word, Excel, and PowerPoint files. Preserves an existing text file's BOM/encoding and dominant CRLF/LF line endings."#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "filePath": {
+                        "type": "string",
+                        "description": "Path to the file to write (absolute or relative to the working directory)."
+                    },
+                    "content": {
+                        "type": "string",
+                        "maxLength": 2000000,
+                        "description": "Content to write: the full file for overwrite, or the chunk to add for append."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": [
+                            "overwrite",
+                            "append"
+                        ],
+                        "default": "overwrite",
+                        "description": "Use overwrite for a full replacement, or append to add a chunk"
+                    }
+                },
+                "required": [
+                    "filePath",
+                    "content"
+                ]
+            }"#),
+    ]
+}

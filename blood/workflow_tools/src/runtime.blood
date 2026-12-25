@@ -1,0 +1,106 @@
+/// A bounded worker pool tied to the isolate's task scope. Workers cannot enter a live VM.
+/// The queue driver races each pending promise against turn interruption and the run deadline.
+namespace workflow_tools
+
+struct Mail {
+    pending: std.sync.Channel<Job>,
+    events: std.sync.Channel<Event>,
+}
+
+priv fn release_mail(move m: Mail) {
+    let Mail { pending, events } = move m
+    let _ = std.sync.Channel.into_vec(move pending)
+    let _ = std.sync.Channel.into_vec(move events)
+}
+
+priv layer Bridge(
+    state: std.sync.Mutex<Session>, mail: Mail,
+): js_vm.WorkflowVmBridge, js_vm.WorkflowAgentQueue needs { QueueEffects } {
+    fn on_meta(meta: js_vm.WorkflowMeta) fails { js_vm.WorkflowBridgeError } {
+        state.with { mut s =>
+            s.book.meta(meta)?
+            s.book.notify(true)
+        }
+    }
+    fn on_phase(title: str) fails { js_vm.WorkflowBridgeError } {
+        state.with { mut s =>
+            if s.book.phase_error(title) is .Some(err) { fail js_vm.WorkflowBridgeError { message: err.clone() } }
+            s.book.progress.current_phase = .Some(title.clone())
+            s.book.notify(true)
+        }
+    }
+    fn on_log(message: str) { state.with { mut s => s.book.log(message) } }
+    fn run_agent(raw_payload: str) -> js_vm.WorkflowAgentBridgeReply {
+        // Sequential consumers can use the very same scheduler.
+        state.with { mut s => s.submit(0, raw_payload) }
+        let .Ok((_, answer)) = try drive_next(state, mail) else {
+            return js_vm.WorkflowAgentBridgeReply { ok: false, fatal: true, message: .Some("workflow cancelled") }
+        }
+        answer
+    }
+    fn submit(ticket: u64, payload: str) { state.with { mut s => s.submit(ticket, payload) } }
+    fn next() -> (u64, js_vm.WorkflowAgentBridgeReply) fails { js_vm.WorkflowBridgeError } {
+        drive_next(state, mail)?
+    }
+    fn is_cancelled() -> bool {
+        // No re-entry into the host around mutex operations. Child tasks communicate by event only.
+        interrupted()
+    }
+    fn on_cancel() {
+        state.with { mut s => s.aborted = true }
+    }
+}
+
+priv fn drive_next(state: std.sync.Mutex<Session>, mail: Mail) -> (u64, js_vm.WorkflowAgentBridgeReply)
+    needs { QueueEffects } fails { js_vm.WorkflowBridgeError } {
+    state.with { mut s => s.receive_reply(mail.pending, mail.events)? }
+}
+
+priv fn child_service(ctx: tool_core.Context, mail: Mail) needs { Effects } {
+    worker(ctx, mail.pending, mail.events)
+}
+
+/// PsychoScript polls Clock at fuel checks even inside an agent-free loop. Advance past the
+/// maximum workflow deadline on interruption. dispatch discards the VM outcome for a cancelled turn.
+priv layer TurnClock: std.sys.Clock needs { std.sys.Clock, tool_core.Host } {
+    fn now() -> u64 {
+        let actual = std.sys.Clock.now()
+        if interrupted() && actual < std.u64.MAX / 2 { return std.u64.MAX / 2 }
+        actual
+    }
+    ..
+}
+
+priv fn evaluate(state: std.sync.Mutex<Session>, mail: Mail, opts: js_vm.WorkflowVmRunOptions)
+    -> Result<std.json.Value, js_vm.VmError> needs { QueueEffects } {
+    provide { Bridge(state, mail), TurnClock } { try js_vm.execute_workflow_batch(opts) }
+}
+
+fn dispatch(move state: std.sync.Mutex<Session>, ctx: tool_core.Context, opts: js_vm.WorkflowVmRunOptions, width: u64) -> (Result<std.json.Value, js_vm.VmError>, Ledger)
+    needs { Effects } {
+    let mail = Mail {
+        pending: std.sync.Channel.new<Job>(std.num.max(width, 1)),
+        events: std.sync.Channel.new<Event>(std.num.max(width, 1) * 3),
+    }
+    defer release_mail(move mail)
+    let result = scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..width { workers.push(fork { child_service(ctx, mail) }) }
+        let value = evaluate(state, mail, opts)
+        mail.pending.close()
+        std.tasks.scope_token().cancel()
+        workers.drain_with { move t => t.join_ok() }
+        value
+    }
+    let s = std.sync.Mutex.into_inner(move state)
+    // A child may have completed in the same instant as cancellation or a fatal script failure.
+    // Always account for it, never turn it into a second terminal progress notification.
+    while mail.events.try_recv() is .Ok(ev) {
+        match ev {
+            .Started { index, id } => if index < s.book.progress.agents.len() { s.book.progress.agents[index].agent_id = .Some(id.clone()) }
+            .Spilled(note) => s.book.log(note)
+            .Finished(done) => s.book.charge(done.cost)
+        }
+    }
+    (result, s.book)
+}

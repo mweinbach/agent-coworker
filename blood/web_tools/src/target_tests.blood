@@ -1,0 +1,68 @@
+namespace web_tools
+
+test "the Rust special address corpus, also as DNS replies" {
+    for ip in [
+        "192.88.99.0", "192.88.99.255", "2002::1", "2002:c000:0204::", "2001::1", "2001:0:4136:e378::1",
+        "::127.0.0.1", "::169.254.169.254", "::ffff:0:0:0", "::ffff:0:127.0.0.1", "fec0::1", "feff::1", "100::", "100::ffff:ffff:ffff:ffff",
+        "0.255.1.1", "100.100.100.200", "198.18.0.1", "10.1.1.1", "203.0.113.9", "2001:db8::32", "::ffff:192.168.0.1",
+    ] { assert runtime_core.is_private_address(ip) }
+    for ip in [
+        "1.1.1.1", "8.8.8.8", "192.88.98.1", "192.88.100.1", "2001:4860:4860::8888", "2606:4700:4700::1111", "::ffff:1.1.1.1", "100:0:0:1::1",
+    ] { assert !runtime_core.is_private_address(ip) }
+}
+
+test "every address must be public, including when the same name gets another answer" {
+    provide { std.sys.Dns.Memory } {
+        let url = check_url("https://docs.example.test:8888/file")?
+        std.sys.DnsTable.set("docs.example.test", ["8.8.8.8"])
+        let first = addresses(url, false)?
+        assert first == ["8.8.8.8"]
+        std.sys.DnsTable.set("docs.example.test", ["8.8.8.8", "10.0.0.1"])
+        assert (try addresses(url, false)).is_err()
+        provide { Pinned(url.host, first) } {
+            assert std.sys.Dns.resolve("docs.example.test")? == ["8.8.8.8"]
+            assert (try std.sys.Dns.resolve("different.test")).is_err()
+        }
+    }
+}
+
+test "host policy, literal spellings, ports, bad paths and cross-origin redirect validation" {
+    provide { std.sys.Dns.Memory } {
+        for name in ["localhost", "LOCALHOST.", "Localhost..", "broadcasthost", "sub.localhost.", "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
+            "router.local", "service.internal", "v6.home.arpa", "local.", "internal.", "foo.home.arpa."] {
+            std.sys.DnsTable.set(name, ["1.1.1.1"])
+            let answer: Option<Vec<str>> = try addresses(check_url("http://${name}/hidden")?, false)
+            assert answer.is_none()
+        }
+        let good = check_url("https://docs.example.test/team/posts")?
+        for input in [
+            "file:///etc/passwd", "javascript:alert()", "ftp://a.test/b", "https://me:secret@service.test/",
+            "http://[fE80::1]/", "http://127.1/", "http://127.0.0.1/", "http://[::1]/", "http://192.168.0.2",
+            "http://[::FFFF:c0a8:0002]/", "http://2130706433", "http://0x7f000001", "http://0177.0.0.1",
+            "http://metadata.google.internal./", "http://broadcasthost./", "http://[::]/", "https://host.test:0/",
+            "http://test/\r\nX-Header: injected", "https://test.example\\@127.0.0.1/", "https://test.example/new\nline",
+        ] {
+            let answer: Option<Vec<str>> = try { addresses(check_url(input)?, false)? }
+            assert answer.is_none()
+        }
+        let a = redirect(good, "../topic?x=2")?
+        assert a.text == "https://docs.example.test/topic?x=2"
+        assert (try redirect(good, "/news\nhidden")).is_err()
+        assert (try redirect(good, "//docs.test\\@public.test")).is_err()
+        assert (try redirect(good, "file:///tmp/data")).is_err()
+        assert (try redirect(good, "http://user:pass@doc.test")).is_err()
+        assert (try addresses(redirect(good, "//localhost/")?, false)).is_err()
+        assert (try addresses(redirect(good, "//[::ffff:169.254.169.254]/")?, false)).is_err()
+        std.sys.DnsTable.set("public.test", ["1.1.1.1", "2001:4860:4860::8888"])
+        assert addresses(redirect(good, "//public.test/")?, false)?.len() == 2
+        std.sys.DnsTable.set("public.test", [])
+        assert (try addresses(redirect(good, "//public.test/")?, false)).is_err()
+    }
+}
+
+test "invalid authorities are rejected without echoing embedded secrets" {
+    for bad in ["http://user:private@host.invalid/p", "https://private:pw@api.invalid/", "mailto:private", "https://abc.test:99999"] {
+        let .Err(e) = try check_url(bad) else { fail tool_core.error("accepted unwanted userinfo or bad port") }
+        assert !e.message.contains("private")
+    }
+}

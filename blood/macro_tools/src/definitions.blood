@@ -1,0 +1,166 @@
+/// The model never holds the password to the workbook or project.
+namespace macro_tools
+
+pub fn definitions() -> Vec<inference.ToolDefinition> {
+    [
+        tool_core.definition("sheet_macros", "List the VBA macros of an Excel workbook (.xlsm, .xltm, .xlam, .xls, .xlsb) with its modules and the buttons that run them, or read the code of a module. Reading never runs anything.", r#"
+{
+    "type": "object",
+    "properties": {
+        "file": {
+            "type": "string",
+            "description": "Path to the workbook."
+        },
+        "module": {
+            "type": "string",
+            "description": "Module whose code to read, such as 'Module1'. Without it the macros and modules are listed."
+        },
+        "from_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "First line of the code to read, for a long module."
+        }
+    },
+    "required": ["file"],
+    "additionalProperties": false
+}
+"#),
+        tool_core.definition("sheet_edit_macros", "Change the VBA code of an Excel workbook (.xlsm, .xltm, .xls, .xlsb): write, add, rename, or delete modules. The user has to approve each change. Read the code with sheet_macros first. Files of other types stay as they are: pass an 'output' that ends in .xlsm, also for the first macro of an .xlsx.", r#"
+{
+    "type": "object",
+    "properties": {
+        "file": {
+            "type": "string",
+            "description": "Path to the workbook."
+        },
+        "changes": {
+            "type": "array",
+            "minItems": 1,
+            "description": "Changes, applied in order. When one fails, nothing is changed.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["set", "replace", "add", "rename", "remove"],
+                        "description": "set: gives 'module' the whole new 'code'. replace: puts 'replace' in place of the text 'find', which has to be in 'module' exactly once. add: makes the module 'name' of 'kind' with 'code'. rename: gives 'module' the 'name'. remove: deletes 'module'. The modules of the workbook, of sheets, and of forms keep their names."
+                    },
+                    "module": {
+                        "type": "string",
+                        "description": "Module to change, such as 'Module1' or 'ThisWorkbook'."
+                    },
+                    "code": {
+                        "type": "string",
+                        "description": "VBA code without line numbers."
+                    },
+                    "find": {
+                        "type": "string"
+                    },
+                    "replace": {
+                        "type": "string"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Name of the new module, or new name."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["standard", "class"],
+                        "description": "'standard' by default."
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        "output": {
+            "type": "string",
+            "description": "Path for the result as a new file. It must not exist yet. Pass this or 'in_place'."
+        },
+        "in_place": {
+            "type": "boolean",
+            "description": "Change the file itself. Pass this or 'output'."
+        }
+    },
+    "required": ["file", "changes"],
+    "additionalProperties": false
+}
+"#),
+        tool_core.definition("sheet_run_macro", "Run a VBA macro of an Excel workbook (.xlsm, .xltm, .xls, .xlsb) and save the changed workbook. An .xls or .xlsb file stays as it is: pass an 'output' that ends in .xlsm. The user has to approve each run. Read the code with sheet_macros first. The macro can change only this workbook: files, programs, the network, and other workbooks are refused. It gets the answers and forms that you pass. The code for events of the workbook, such as Workbook_Open, does not run. If it fails, nothing is saved.", r#"
+{
+    "type": "object",
+    "properties": {
+        "file": {
+            "type": "string",
+            "description": "Path to the workbook."
+        },
+        "macro": {
+            "type": "string",
+            "description": "Macro to run, such as 'Module1.Update'."
+        },
+        "answers": {
+            "type": "array",
+            "items": {
+                "type": ["string", "null"]
+            },
+            "description": "Answers to the questions of the macro in the order it asks: the text for an InputBox (null for Cancel), or the button for a MsgBox with more than one, such as 'Yes'."
+        },
+        "forms": {
+            "type": "array",
+            "description": "What to do in the forms that the macro shows, in order. Each entry is used the next time a form waits. Without a fitting entry the macro ends, nothing is saved, and the answer lists the controls of the form.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "form": {
+                        "type": "string",
+                        "description": "Name of the form, such as 'UserForm1'."
+                    },
+                    "set": {
+                        "type": "array",
+                        "description": "Controls to fill in, in this order.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "control": {
+                                    "type": "string"
+                                },
+                                "value": {
+                                    "type": ["string", "number", "boolean", "array", "null"],
+                                    "items": {
+                                        "type": "string"
+                                    },
+                                    "description": "A text for a text box or combo box, the text of a row for a list (an array for a list with several choices), true or false for a check box or toggle button, true for an option button, a number for a scroll bar or spin button, or the caption of a tab for pages."
+                                }
+                            },
+                            "required": ["control", "value"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "click": {
+                        "type": "string",
+                        "description": "Control to click after that, such as 'OKButton'."
+                    },
+                    "close": {
+                        "type": "boolean",
+                        "description": "Close the form with its close button instead."
+                    }
+                },
+                "required": ["form"],
+                "additionalProperties": false
+            }
+        },
+        "output": {
+            "type": "string",
+            "description": "Path for the result as a new file. It must not exist yet. Pass this or 'in_place'."
+        },
+        "in_place": {
+            "type": "boolean",
+            "description": "Change the file itself. Pass this or 'output'."
+        }
+    },
+    "required": ["file", "macro"],
+    "additionalProperties": false
+}
+"#),
+    ]
+}

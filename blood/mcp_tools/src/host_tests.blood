@@ -1,0 +1,216 @@
+/// Scripted user, browser, model and cost tracker. No browser is opened and nothing here uses a provider login.
+namespace mcp_tools
+
+struct Events {
+    answers: std.json.Value = .Null,
+    prompts: Vec<std.json.Value> = [],
+    pages: Vec<str> = [],
+    opened: bool = true,
+    stopped: bool = false,
+    spend_on_ask: bool = false,
+    samples: Vec<Sample> = [],
+    usage: Vec<(str, str, u64)> = [],
+    notices: Vec<(str, std.json.Value)> = [],
+    cancelled: bool = false,
+}
+
+fn free_events(move state: std.sync.Shared<std.sync.Mutex<Events>>) { std.sync.Shared.release_mutex(move state) }
+
+layer User(move log: std.sync.Shared<std.sync.Mutex<Events>>): tool_core.Host {
+    defer free_events(move log)
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { std.sync.Shared.with_mutex(log) { mut s => s.cancelled } }
+    // Even a fully permissive command handler mustn't be an alternative route to a prompt.
+    fn approve(_request: tool_core.Approval) -> bool { true }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { true }
+    fn ask(prompts: std.json.Value) -> Result<std.json.Value, str> {
+        std.sync.Shared.with_mutex(log) { mut s =>
+            s.prompts.push(prompts.clone())
+            if s.spend_on_ask { s.stopped = true }
+            if s.answers.is_null() { return .Err("dismissed") }
+            .Ok(loose.object([("answers", s.answers.clone())]))
+        }
+    }
+    fn emit(kind: str, data: std.json.Value) { std.sync.Shared.with_mutex(log) { mut s => s.notices.push((kind.clone(), data.clone())) } }
+    fn stop_after_step() {}
+}
+
+layer AtDesk(move log: std.sync.Shared<std.sync.Mutex<Events>>): Session {
+    defer free_events(move log)
+    fn can_open_url() -> bool { true }
+    fn open_url(url: str) -> bool { std.sync.Shared.with_mutex(log) { mut s =>
+        s.pages.push(url.clone())
+        s.opened
+    } }
+    fn can_sample() -> bool { true }
+    fn budget() -> Option<protocol.BudgetStatus> { std.sync.Shared.with_mutex(log) { mut s =>
+        .Some(protocol.BudgetStatus {
+            configured: true, warn_at_usd: .None, stop_at_usd: .Some(1.0),
+            warning_triggered: false, stop_triggered: s.stopped, current_cost_usd: if s.stopped { .Some(1.5) } else { .Some(0.0) },
+        })
+    } }
+    fn complete(request: Sample) -> Result<Completion, str> {
+        std.sync.Shared.with_mutex(log) { mut s => s.samples.push(request.clone()) }
+        .Ok(Completion {
+            text: "hello", model: "local", stop_reason: "endTurn",
+            usage: protocol.TurnUsage { prompt_tokens: 40, completion_tokens: 8, total_tokens: 48 },
+        })
+    }
+    fn charge(provider: str, model: str, usage: protocol.TurnUsage) {
+        std.sync.Shared.with_mutex(log) { mut s =>
+            s.stopped = true
+            s.usage.push((provider.clone(), model.clone(), usage.total_tokens))
+        }
+    }
+}
+
+fn interactive() -> tool_core.Context {
+    let c = local()
+    c.can_ask = true
+    c.provider = "test-provider"
+    c
+}
+
+fn events(reply: str) -> std.sync.Shared<std.sync.Mutex<Events>> {
+    std.sync.Shared.new_mutex(Events { answers: json(reply) })
+}
+
+fn answer(move e: std.sync.Shared<std.sync.Mutex<Events>>, replies: str) {
+    defer free_events(move e)
+    std.sync.Shared.with_mutex(e) { mut state => state.answers = json(replies) }
+}
+
+test "the session advertises only the capabilities it can use and discloses its read roots once" {
+    let ctx = local()
+    ctx.allowed_skills = .Some([])
+    ctx.read_roots = [ctx.cwd.clone(), "/data with spaces/é#file", "/data with spaces/é#file/", "relative"]
+    provide { tool_core.NoHost, NoSession, ForCall(ctx) } {
+        assert !mcp.Host.features().sampling && !mcp.Host.features().elicit_url && !mcp.Host.features().elicit_form
+        assert !mcp.Host.can_approve_skills() && !mcp.Host.may_use_skill("x")
+        assert mcp.Host.elicit("s", .Null) == action("cancel")
+        assert (mcp.Host.sample("s", .Null)).is_err()
+        if std.os.target() is .Windows { return }
+        let roots = mcp.Host.roots()
+        assert roots.len() == 1 && loose.string_at(roots[0], "uri") == .Some("file:///data%20with%20spaces/%C3%A9%23file/")
+    }
+}
+
+test "a form maps its server's labels to typed answers, never just sending every response" {
+    let log = events(r#"{"env":"Production","replicas":"3","dryRun":"No","regions":"us, eu","note":"[skipped]","unexpected":"not in form"}"#)
+    defer free_events(move log)
+    let params = json("""
+        {"message":"Configure the deploy","requestedSchema":{"type":"object",
+          "properties":{
+             "env":{"type":"string","title":"Environment","oneOf":[{"const":"prod","title":"Production"},{"const":"stg","title":"Staging"}]},
+             "replicas":{"type":"integer","description":"How many","minimum":1},
+             "dryRun":{"type":"boolean"},
+             "regions":{"type":"array","items":{"enum":["us","eu"]}},
+             "note":{"type":"string"}
+          },
+          "required":["env","replicas"]}}
+        """)
+    provide { User(log.share()), NoSession, ForCall(interactive()) } {
+        let made = mcp.Host.elicit("deployer", params)
+        let wanted = json(r#"{"action":"accept","content":{"env":"prod","replicas":3,"dryRun":false,"regions":["us","eu"]}}"#)
+        assert loose.same(made, wanted)
+        std.sync.Shared.with_mutex(log) { mut s =>
+            assert s.prompts.len() == 1
+            let qs = loose.items_of(loose.member(s.prompts[0], "questions") ?? .Null)
+            assert qs.len() == 5
+            let q = qs[0]
+            let shown = loose.string_at(q, "question") ?? ""
+            assert shown.contains("deployer") && shown.contains("Configure the deploy")
+            assert loose.member(q, "options") == .Some(json(r#"[{"label":"Production"},{"label":"Staging"}]"#))
+            for ask in qs { assert loose.member(ask, "isSecret") == .Some(loose.flag(false)) }
+        }
+        for bad in ["three", "0", "1e420", "9223372036854775808", "[skipped]", "", "null"] {
+            std.sync.Shared.with_mutex(log) { mut s => s.answers = loose.object([("env", loose.text("prod")), ("replicas", loose.text(bad))]) }
+            assert mcp.Host.elicit("deployer", params) == action("decline")
+        }
+        answer(log.share(), "{}")
+        assert mcp.Host.elicit("deployer", params) == action("decline")
+        answer(log.share(), "null")
+        assert mcp.Host.elicit("deployer", params) == action("cancel")
+    }
+}
+
+test "typed answers, legacy options, a plain confirmation and malformed forms" {
+    let log = events(r#"{"n":"-1.25","flags":"Second, x, first","pick":"b","valid":"y","confirm":"Yes"}"#)
+    defer free_events(move log)
+    provide { User(log.share()), NoSession, ForCall(interactive()) } {
+        let request = json("""
+            {"requestedSchema":{"type":"object","properties":{
+              "n":{"type":"number"},"flags":{"type":"array","items":{"enum":["first","second"],"enumNames":["First","Second"]}},
+              "pick":{"type":"string","oneOf":[{"const":"a","title":"One"},{"const":"b","title":"Two"}]},"valid":{"type":"boolean"}
+            }}}
+            """)
+        let v = mcp.Host.elicit("x", request)
+        assert loose.same(v, json(r#"{"action":"accept","content":{"n":-1.25,"flags":["second","first"],"pick":"b","valid":true}}"#))
+        assert mcp.Host.elicit("x", json(r#"{"message":"ok"}"#)) == acceptance(loose.object([]))
+        let bad = json(r#"{"requestedSchema":{"properties":{"password":{"type":"object"}}}}"#)
+        assert mcp.Host.elicit("x", bad) == action("decline")
+        let shadow = json(r#"{"requestedSchema":{"properties":{"x":{"enum":["a","b"],"enumNames":["same","same"]}}}}"#)
+        assert mcp.Host.elicit("x", shadow) == action("decline")
+        for prop in [r#"{"type":"string","format":"password"}"#, r#"{"writeOnly":true}"#, r#"{"type":"array","items":{"enum":["one,two"]}}"#] {
+            let form = json(r#"{"requestedSchema":{"properties":{"x":FIELD}}}"#.replace("FIELD", prop))
+            assert mcp.Host.elicit("x", form) == action("decline")
+        }
+        let many = std.json.object()
+        for i in 0..130 { many.push("x$i", loose.object([])) }
+        let huge = loose.object([("requestedSchema", loose.object([("properties", many.finish())]))])
+        assert mcp.Host.elicit("x", huge) == action("decline")
+    }
+    assert std.sync.Shared.with_mutex(log) { mut s => s.prompts.len() } == 2
+}
+
+test "show the exact URL, ask and only then let the browser open it" {
+    let log = events(r#"{"open":"Open in browser"}"#)
+    defer free_events(move log)
+    let url = "https://auth.example.invalid/approve?x=1"
+    let page = json(r#"{"mode":"url","message":"Authenticate","url":"https://auth.example.invalid/approve?x=1"}"#)
+    provide { User(log.share()), AtDesk(log.share()), ForCall(interactive()) } {
+        assert mcp.Host.features().elicit_url
+        for s in ["file:///tmp/a", "https://evil.invalid@safe.invalid/path", "relative", "http://other.invalid", "https://ok.invalid\n", "https://x.invalid\\y"] {
+            assert mcp.Host.elicit("s", mcp_core.with_member(page, "url", loose.text(s))) == action("decline")
+        }
+        assert mcp.Host.elicit("s", page) == action("accept")
+        std.sync.Shared.with_mutex(log) { mut s =>
+            assert s.prompts.len() == 1 && s.pages == [url.clone()]
+            let shown = s.prompts[0].encode()
+            assert shown.contains(url) && shown.contains("Domain: auth.example.invalid")
+            s.opened = false
+        }
+        assert mcp.Host.elicit("s", page) == action("cancel")
+        answer(log.share(), r#"{"open":"Yes"}"#)
+        assert mcp.Host.elicit("s", page) == action("decline")
+        answer(log.share(), "null")
+        assert mcp.Host.elicit("s", page) == action("cancel")
+    }
+    assert std.sync.Shared.with_mutex(log) { mut s => s.pages.len() } == 2
+}
+
+test "skills are available by profile and require precisely this approval" {
+    let log = events(r#"{"skill":"Yes","other":"Load skill"}"#)
+    defer free_events(move log)
+    let q = mcp.SkillQuestion {
+        server: "reviews", uri: "skill://code-review/SKILL.md", name: "code-review", description: "Review code",
+        files: ["references/checklist.md"],
+    }
+    let ctx = interactive()
+    ctx.allowed_skills = .Some(["code-review"])
+    provide { User(log.share()), NoSession, ForCall(ctx) } {
+        assert mcp.Host.can_approve_skills() && mcp.Host.may_use_skill("code-review") && !mcp.Host.may_use_skill("Code-Review")
+        assert !mcp.Host.approves_skill(q)
+        answer(log.share(), r#"{"skill":"Load skill"}"#)
+        assert mcp.Host.approves_skill(q)
+        assert !mcp.Host.approves_skill(mcp.SkillQuestion { name: "other", ..q.clone() })
+        std.sync.Shared.with_mutex(log) { mut s =>
+            assert s.prompts.len() == 2
+            let shown = s.prompts[0].encode()
+            assert shown.contains("reviews") && shown.contains("references/checklist.md") && shown.contains("skill://code-review/SKILL.md")
+        }
+    }
+    provide { User(log.share()), NoSession, ForCall(local()) } {
+        assert !mcp.Host.can_approve_skills() && !mcp.Host.approves_skill(q) && mcp.Host.may_use_skill("anything")
+    }
+}

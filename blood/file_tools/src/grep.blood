@@ -1,0 +1,134 @@
+namespace file_tools
+
+/// Save just one folder's sorted entries at each depth to keep the same order as ignore's
+/// sort_by_file_path. Popping a folder also removes all and only its ignore rules.
+priv struct FolderFrame {
+    dir: str,
+    names: Vec<std.sys.DirEntry>,
+    next: u64 = 0,
+    inherited: u64,
+    used: u64,
+    compiled: u64,
+    git_from: u64,
+    cost: u64,
+}
+
+priv fn enter(ctx: tool_core.Context, dir: str, mut filters: Ignores, git_from: u64, timer: Deadline) -> FolderFrame
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error, Stop } {
+    timer.check()?
+    let entries = tool_files.list(ctx, dir, 100_000)?
+    let start = filters.rules.len()
+    let used = filters.budget
+    let compiled = filters.compiled
+    let current = filters.add(ctx, dir, git_from, timer)?
+    let cost = dir.len() + 128
+    for entry in entries { cost += entry.name.len() + 32 }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    FolderFrame { dir: dir.clone(), names: move entries, inherited: start, used, compiled, git_from: current, cost }
+}
+
+priv fn Search.file(mut s: Search, ctx: tool_core.Context, path: str, explicit: bool)
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error, Stop } {
+    let fd = tool_files.open_checked(ctx, path) catch {
+        e => {
+            s.timer.check()?
+            if !explicit { return }
+            fail tool_core.error("grep could not open '$path': ${e.message}")
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        s.scan(fd, if explicit { "" } else { path })?
+    } catch {
+        tool_core.Error { .. } => s.timer.check()?,
+        stop => fail stop,
+    }
+}
+
+priv fn Search.walk(mut s: Search, ctx: tool_core.Context, root: str, file_glob: str)
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { tool_core.Error, Stop } {
+    let windows = std.os.target() is .Windows
+    let display_root = if windows { root.replace("\\", "/") } else { root.clone() }
+    let filters = Ignores.new(display_root, file_glob, windows)?
+    let git_from = filters.parents(ctx, root, s.timer)?
+    let stack: Vec<FolderFrame> = [enter(ctx, root, mut filters, git_from, s.timer)?]
+    let live = stack[0].cost
+    while !stack.is_empty() {
+        s.timer.check()?
+        let i = stack.len() - 1
+        let next = stack[i].next
+        if next == stack[i].names.len() {
+            let dir = stack.pop() catch { NotFound { .. } => break }
+            live -= dir.cost
+            filters.rules.truncate(dir.inherited)
+            filters.budget = dir.used
+            filters.compiled = dir.compiled
+            continue
+        }
+        stack[i].next += 1
+        let name = stack[i].names[next].name
+        let dir = stack[i].names[next].kind == .Dir
+        let path = std.path.join(stack[i].dir, name)
+        let normal = if windows { path.replace("\\", "/") } else { path.clone() }
+        if !filters.search(normal, name, dir, stack[i].git_from) { continue }
+        if dir {
+            let sub = enter(ctx, path, mut filters, stack[i].git_from, s.timer) catch {
+                Stop { message } => fail Stop { message }
+                e => {
+                    s.timer.check()?
+                    if e.message.starts_with("Too many entries") || e.message.starts_with("Too many ignore") || e.message.starts_with("Ignore files") { fail e }
+                    continue
+                }
+            }
+            live += sub.cost
+            if live > 64 * 1024 * 1024 { fail tool_core.error("Too many pending files. Narrow path or fileGlob.") }
+            stack.push(move sub)
+        } else if document(path).is_some() {
+            // An inaccessible file must not affect even the skipped document count.
+            if (try tool_files.read_path(ctx, path)) == .Ok(path) { s.skipped += 1 }
+        } else {
+            s.file(ctx, path, false)?
+        }
+    }
+}
+
+/// Include the shared file boundary's inner loops, e.g. reading one very broad directory, in
+/// the grep timeout. All other host operations still go to the original layer.
+priv layer WithinSearch(deadline: u64): tool_core.Host needs { std.sys.Clock, tool_core.Host } {
+    fn cancelled() -> bool { tool_core.Host.cancelled() || std.sys.Clock.now() >= deadline }
+    ..
+}
+
+fn grep(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, PdfText } fails { tool_core.Error } {
+    let s = Search.of(args)?
+    let timer = s.timer
+    provide { WithinSearch(timer.end) } {
+        s.execute(ctx, args) catch {
+            Stop { message } => if std.sys.Clock.now() >= timer.end { .Text(timer.timeout_message()) } else { .Text(message) },
+            e => {
+                if std.sys.Clock.now() >= timer.end { return .Text(timer.timeout_message()) }
+                if tool_core.Host.cancelled() { return .Text("grep aborted.") }
+                fail e
+            }
+        }
+    }
+}
+
+priv fn Search.execute(move s: Search, ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, PdfText } fails { tool_core.Error, Stop } {
+    s.timer.check()?
+    let path = loose.string_at(args, "path") ?? ""
+    let root = tool_files.read_path(ctx, if path.trim().is_empty() { ctx.cwd } else { path })?
+    let stat = tool_files.info(ctx, root) catch { e => fail tool_core.error("Search path not found '$root': ${e.message}") }
+    if stat.kind == .Dir {
+        s.walk(ctx, root, loose.string_at(args, "fileGlob") ?? "")?
+    } else if document(root) is .Some(kind) && stat.kind == .File {
+        let text = kind.text(ctx, root, stat.len)?
+        s.in_document(text)?
+        return s.finish(true)
+    } else {
+        s.file(ctx, root, true)?
+    }
+    s.finish(false)
+}

@@ -1,0 +1,142 @@
+namespace interactive_tools
+
+fn put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let path = config.join(root, rel)
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path)?)?
+    std.sys.write_text(path, text)?
+}
+
+fn valid(name: str, body: str) -> str { "---\nname: ${name}\ndescription: Test skill ${name}\n---\n${body}\n" }
+
+fn install(root: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let folder = config.join(root, name)
+    put(folder, "SKILL.md", valid(name, body))?
+    folder
+}
+
+test "confined UTF-8 files enforce the same size cap as Rust" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("confined")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let exact = "a".repeat(MAX_SKILL_TEXT)
+        let path = config.join(root, "exact.md")
+        std.sys.write_text(path, exact)?
+        assert read_confined_text_file(root, path)? == exact
+        std.sys.write_text(path, "${exact}x")?
+        let .Err(too_large) = try read_confined_text_file(root, path) else { std.r#test.fail_msg("accepted an oversized file"); return }
+        assert too_large.message.contains("exceeds")
+        std.sys.Fs.write(path, [0xff,0xfe,0x90])?
+        assert (try read_confined_text_file(root, path)) is .Err(_)
+        assert (try read_confined_text_file(root, root)) is .Err(_)
+        let prefix = "interface:\n  display_name: "
+        put(root,"agents/openai.yaml","${prefix}${exact}")?
+        assert read_skill_agent_interface_metadata(root) is .None
+    }
+}
+
+test "the project has no route to an external instruction, a global directory link still works" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("confined")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let external = install(root, "linked", "synthetic-outside")?
+        let outside = config.join(external, "SKILL.md")
+        let skills = config.join(root,"ws/skills")
+        std.sys.Fs.make_dir_all(skills)?
+        let alias = config.join(skills, "linked")
+        std.sys.Fs.symlink(external,alias)?
+        assert confine_skill_dir(skills, alias).is_none()
+        assert (try read_skill_md_confined(alias, .Project)) is .Err(_)
+        assert read_skill_md_confined(alias, .Global)?.contains("synthetic-outside")
+        let sibling = install(skills, "local", "here")?
+        std.sys.Fs.symlink(sibling, config.join(skills,"within"))?
+        assert read_skill_md_confined(config.join(skills, "within"), .Project)?.contains("here")
+        std.sys.Fs.symlink(skills, config.join(skills,"cycle"))?
+        assert confine_skill_dir(skills, config.join(skills,"cycle")).is_none()
+        for scope in [protocol.SkillScope.Global, .User, .Project, .BuiltIn] {
+            let dir = install(skills, "refuse", "plain")?
+            let path = config.join(dir,"SKILL.md")
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.symlink(outside,path)?
+            let .Err(e) = try read_skill_md_confined(dir, scope) else { std.r#test.fail_msg("followed SKILL.md"); return }
+            assert !e.message.contains("synthetic-outside")
+            std.sys.Fs.remove(path)?
+        }
+        assert (try read_confined_text_file(skills, outside)) is .Err(_)
+        std.sys.Fs.symlink(external, config.join(sibling, "nested"))?
+        assert (try read_confined_text_file(sibling, config.join(sibling, "nested/SKILL.md"))) is .Err(_)
+    }
+}
+
+test "inline and local icons from interactive.rs" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("icons")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let prefix = "data:image/png;base64,"
+        let exact = prefix.concat("A".repeat(MAX_INLINE_ICON - prefix.len()))
+        for good in [
+            "data:image/png;base64,iVBORw0KGgo=", "DATA:IMAGE/JPEG;BASE64,/9j/4AAQ",
+            "data:image/webp;base64,UklGRg==", "Data:Image/Gif;Base64,R0lGODlh", exact.clone(), "  data:image/png;base64,AA==  ",
+        ] { assert encode_confined_icon_data_url(root, good) == .Some(good.trim()) }
+        for bad in [
+            "", "    ", "data:image/svg+xml;base64,PHN2Zy8+", "DATA:IMAGE/SVG+XML;BASE64,PHN2Zy8+", "data:image/svg+xml,<svg/>",
+            "data:image/png,raw-not-base64", "data:image/png;charset=utf-8;base64,AA==", "data:image/png;base64,", "data:image/png;base64",
+            "data:image/x-icon;base64,AA==", "data:text/html;base64,PHNjcmlwdD4=", "DATA:text/html,<script>alert(1)</script>", "data:image/png;base64,%unsafe",
+            exact.concat("A"), "../escape.png", r"\\outside\icon.jpg", r"C:\icon.jpg", "https://localhost/a.jpg", "🐝🌧", "📐.webp", "./icon.svg\0.png",
+        ] { assert encode_confined_icon_data_url(root, bad).is_none() }
+        for (ext, mime) in [("svg", "svg+xml"), ("jpeg", "jpeg"), ("WEBP", "webp"), ("jpg", "jpeg"), ("png", "png")] {
+            put(root, "pic.${ext}", "<svg/>")?
+            assert encode_confined_icon_data_url(root, "./pic.${ext}") == .Some("data:image/${mime};base64,PHN2Zy8+")
+        }
+        put(root, "pic.svg", "")?
+        assert encode_confined_icon_data_url(root, "pic.svg").is_none()
+        put(root, "pic.svg", "x".repeat(MAX_ICON_FILE + 1))?
+        assert encode_confined_icon_data_url(root, "pic.svg").is_none()
+        put(root, "pic.svg", "x".repeat(MAX_ICON_FILE))?
+        assert encode_confined_icon_data_url(root, "pic.svg").is_some()
+    }
+}
+
+test "agent manifests prefer openai.yaml, skip bad files and links, keep only their own icons" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("agents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let root = install(base, "report", "Report")?
+        let external = config.join(base, "external")
+        let agents = config.join(root, "agents")
+        let preferred = config.join(agents,"openai.yaml")
+        put(external, "openai.yaml", "interface:\n  display_name: outside")?
+        put(external, "icon.png", "elsewhere")?
+        std.sys.Fs.symlink(external, agents)?
+        assert read_skill_agent_interface_metadata(root).is_none()
+        std.sys.Fs.remove(agents)?
+        std.sys.Fs.make_dir_all(agents)?
+        std.sys.Fs.symlink(config.join(external, "openai.yaml"), preferred)?
+        assert read_skill_agent_interface_metadata(root).is_none()
+        std.sys.Fs.remove(preferred)?
+        std.sys.Fs.symlink(config.join(external, "icon.png"), config.join(root, "icon.png"))?
+        put(root,"agents/openai.yaml", """
+            interface:
+              display_name: " 報告  "
+              short_description: "  "
+              icon_small: ./icon.png
+              icon_large: ./local.png
+              default_prompt: "Print."
+            """)?
+        put(root,"local.png", "local")?
+        put(root, "agents/aaa.yml", "not: [yaml")?
+        put(root, "agents/before.YAML", "interface: {display_name: Fallback}")?
+        let meta = read_skill_agent_interface_metadata(root) ?? fail tool_core.error("agent")
+        assert meta.display_name == .Some("報告") && meta.short_description.is_none() && meta.default_prompt == .Some("Print.")
+        assert meta.icon_small.is_none() && meta.icon_large == .Some("data:image/png;base64,bG9jYWw=")
+        put(root, "agents/openai.yaml", "not-an-interface: null")?
+        assert (read_skill_agent_interface_metadata(root) ?? fail tool_core.error("no fallback")).display_name == .Some("Fallback")
+    }
+}

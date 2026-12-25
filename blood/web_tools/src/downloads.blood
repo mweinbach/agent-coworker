@@ -1,0 +1,190 @@
+/// All response classification is by MIME type and file name. No path from a server is trusted.
+namespace web_tools
+
+priv fn suffix_for(mime: str) -> str {
+    match mime {
+        "image/png" => ".png"
+        "image/jpeg" => ".jpg"
+        "image/jpg" => ".jpg"
+        "image/webp" => ".webp"
+        "image/gif" => ".gif"
+        "application/epub+zip" => ".epub"
+        "application/msword" => ".doc"
+        "application/pdf" => ".pdf"
+        "application/rtf" => ".rtf"
+        "application/vnd.ms-excel" => ".xls"
+        "application/vnd.ms-excel.sheet.macroenabled.12" => ".xlsm"
+        "application/vnd.ms-powerpoint" => ".ppt"
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12" => ".pptm"
+        "application/vnd.ms-word.document.macroenabled.12" => ".docm"
+        "application/vnd.oasis.opendocument.presentation" => ".odp"
+        "application/vnd.oasis.opendocument.spreadsheet" => ".ods"
+        "application/vnd.oasis.opendocument.text" => ".odt"
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => ".pptx"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => ".xlsx"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => ".docx"
+        "text/csv" => ".csv"
+        "text/markdown" => ".md"
+        "text/rtf" => ".rtf"
+        "text/tab-separated-values" => ".tsv"
+        "text/x-markdown" => ".md"
+        _ => ""
+    }
+}
+
+priv fn document_name(name: str) -> bool {
+    config_core.one_of(extension(name), [
+        ".csv", ".doc", ".docm", ".docx", ".epub", ".markdown", ".md", ".odp", ".ods", ".odt", ".pdf", ".ppt", ".pptm", ".pptx", ".rtf", ".tsv", ".xls", ".xlsm", ".xlsx",
+    ])
+}
+
+priv fn percent_decode(raw: str) -> str {
+    let data: [u8] = raw
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < data.len() {
+        if data[at] == '%' && at + 2 < data.len() &&
+            std.enc.hex_nibble(data[at + 1]) is .Some(hi) && std.enc.hex_nibble(data[at + 2]) is .Some(lo) {
+            out.push_byte(hi * 16 + lo)
+            at += 3
+        } else {
+            out.push_byte(data[at])
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn url_name(url: std.url.Url) -> str {
+    let path = std.text.trim_matches(url.path, "/")
+    let tail = if (try path.rsplit_once("/")) is .Ok(pair) { pair.after.clone() } else { path }
+    percent_decode(tail)
+}
+
+/// Prefer filename* to filename. An ordinary quoted name can contain a semicolon.
+priv fn disposition_name(header: str) -> str {
+    let fallback = ""
+    let start: u64 = 0
+    let quoted = false
+    let bytes: [u8] = header
+    for i in 0..=bytes.len() {
+        if i < bytes.len() && bytes[i] == '"' { quoted = !quoted }
+        if i < bytes.len() && (quoted || bytes[i] != ';') { continue }
+        let part = header[start..i]
+        start = i + 1
+        let .Ok(pair) = try part.split_once("=") else { continue }
+        let raw = std.text.trim_matches(pair.after.trim(), "\"")
+        if raw.trim() == "" { continue }
+        match std.text.ascii_lower_str(pair.before.trim()) {
+            "filename*" => {
+                let encoded = if (try raw.split_once("''")) is .Ok(p) { p.after.clone() } else { raw.clone() }
+                let decoded = percent_decode(encoded)
+                if !decoded.trim().is_empty() { return decoded }
+            }
+            "filename" => if fallback == "" { fallback = raw }
+            _ => {}
+        }
+    }
+    fallback
+}
+
+priv fn extension(name: str) -> str {
+    let dot = name.rfind(".") ?? 0
+    if dot == 0 { return "" }
+    std.text.ascii_lower_str(name[dot..].clone())
+}
+
+/// Take exactly one component. Leave space for a number, a MIME extension and a temporary file.
+fn safe_name(raw: str) -> str {
+    let replaced = raw.replace("\\", "/")
+    let base = if (try replaced.rsplit_once("/")) is .Ok(p) { p.after.clone() } else { replaced }
+    let name = ""
+    let gap = false
+    for c in base.chars() {
+        if c < 32 || (c >= 127 && c < 160) || c is '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            if gap { name.push(" ") }
+            gap = false
+            name.push("-")
+        } else if std.text.is_whitespace(c) {
+            gap = !name.is_empty()
+        } else {
+            if gap { name.push(" ") }
+            gap = false
+            name.push_scalar(c)
+        }
+    }
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) is ' ' | '.' { end -= 1 }
+    if end == 0 { return "download" }
+    let clean = name[0..end]
+    let prefix = std.text.ascii_lower_str(clean[0..clean.find(".") ?? clean.len()].trim())
+    if config_core.one_of(prefix, ["con", "prn", "aux", "nul", "conin$$", "conout$$"]) || (prefix.len() == 4 && (prefix.starts_with("com") || prefix.starts_with("lpt")) && std.text.is_ascii_digit(prefix.byte(3))) {
+        return "download-${clean}"
+    }
+    clean.clone()
+}
+
+priv fn image_suffix(ext: str) -> str {
+    match ext {
+        ".png" | ".jpg" | ".webp" | ".gif" => ext.clone()
+        ".jpeg" => ".jpg"
+        _ => ""
+    }
+}
+
+priv fn with_suffix(name: str, wanted: str) -> str {
+    let ext = extension(name)
+    let keep = if wanted == "" { ext.clone() } else { wanted.clone() }
+    let base = name[0..name.len() - ext.len()]
+    let stem = base[0..base.floor_char_boundary(std.num.min(base.len(), 180))]
+    if base.len() == stem.len() && (wanted == "" || wanted == ext) { name.clone() } else { "${stem}${keep}" }
+}
+
+fn classify(content_type: str, url: std.url.Url, disposition: str) -> Content fails { tool_core.Error } {
+    let mime = std.text.ascii_lower_str(content_type[0..content_type.find(";") ?? content_type.len()].trim())
+    let declared = safe_name(disposition_name(disposition))
+    let from_url = safe_name(url_name(url))
+    let name = if declared != "download" { declared.clone() } else { from_url.clone() }
+    let suffix = suffix_for(mime)
+    let actual = if mime.starts_with("image/") { suffix.clone() } else { "" }
+    if actual.is_empty() && (mime is "" | "application/octet-stream") {
+        actual = image_suffix(extension(declared))
+        if actual.is_empty() { actual = image_suffix(extension(from_url)) }
+    }
+    if !actual.is_empty() {
+        return .Download { kind: "image", name: with_suffix(name, actual), mime: content_type.clone() }
+    }
+
+    let structured = mime is "text/html" | "application/xhtml+xml" || mime.contains("json") || mime.contains("xml") || mime.contains("javascript")
+    if !structured {
+        for picked in [declared, from_url] {
+            if document_name(picked) {
+                return .Download { kind: "document", name: with_suffix(picked, ""), mime: content_type.clone() }
+            }
+        }
+    }
+    if !suffix.is_empty() {
+        return .Download { kind: "document", name: with_suffix(name, suffix), mime: content_type.clone() }
+    }
+    if mime == "" || mime.starts_with("text/") || structured { return .Text { html: mime.contains("html") } }
+    fail tool_core.error("Blocked non-text content type: ${content_type}")
+}
+
+/// Numbered names preserve the file's extension.
+fn candidate(name: str, suffix: u64) -> str {
+    if suffix == 1 { return name.clone() }
+    let ext = extension(name)
+    "${name[0..name.len() - ext.len()]}-${suffix}${ext}"
+}
+
+fn download_path(ctx: tool_core.Context, name: str) -> str { config.join(config.join(ctx.cwd, "Downloads"), name) }
+
+fn reading_tools(path: str) -> Option<str> {
+    match extension(path) {
+        ".doc" | ".docx" | ".docm" | ".odt" => .Some("doc_read for structure and block ids, or doc_render to see the pages")
+        ".xls" | ".xlsx" | ".xlsm" | ".ods" => .Some("sheet_read for ranges, formulas, and formats, or sheet_render to see the sheets")
+        ".ppt" | ".pptx" | ".pptm" => .Some("slides_read for structure and shape ids, or slides_render to see the slides")
+        ".pdf" => .Some("pdf_text for chosen pages and scanned text, or pdf_render to see the pages")
+        _ => .None
+    }
+}

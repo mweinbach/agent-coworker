@@ -1,0 +1,35 @@
+/// Word, workbook and presentation tools, with the built-in Office readers, editors and exporters.
+Package {
+    name: "office_tools"
+    src: "src"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "doc_edit" }
+        Dep { name: "doc_older" }
+        Dep { name: "doc_odt" }
+        Dep { name: "documents" }
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_text" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "office_files" }
+        Dep { name: "office_locks" }
+        Dep { name: "presentations" }
+        Dep { name: "sheet_edit" }
+        Dep { name: "sheet_files" }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_parts" }
+        Dep { name: "slide_edit" }
+        Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "workbooks" }
+    ]
+    test_caps: [.Env]
+    test_deps: [
+        Dep { name: "config", caps: [.Fs, .Clock, .Stdio] }
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

@@ -246,3 +246,6 @@ fn clean(x: f64, low: f64, high: f64, other: f64) -> f64 {
     if x > high { return high }
     other
 }
+
+/// How many bytes of glyph pictures the cache holds.
+pub fn TextFonts.cached_picture_bytes(f: TextFonts) -> u64 { f.picture_bytes }

@@ -1,0 +1,28 @@
+/// Rust compares the same file in `crates/cowork-tools/tests/blood_mcp_tools.rs`.
+namespace mcp_tools
+
+test "server permissions, structured results and overflow agree with the Rust entry points" {
+    provide { std.sys.Host } {
+        for c in interop.cases_of("cowork-tools", "mcp_tools", "access")? {
+            let ctx = local()
+            ctx.read_only = interop.get(c, "readOnly").as_bool() ?? false
+            let allow = interop.get(c, "allow")
+            if allow.is_array() { ctx.allowed_mcp_servers = .Some([s.as_str() ?? "" for s in loose.items_of(allow)]) }
+            let server = interop.get(c, "server").as_str()
+            assert access_enabled(ctx) == (interop.get(c, "any").as_bool() ?? false)
+            if server is .Some(name) { assert server_allowed(ctx, name) == (interop.get(c, "local").as_bool() ?? false) }
+            assert native_server_allowed(ctx, true, server) == (interop.get(c, "native").as_bool() ?? false)
+            assert native_server_allowed(ctx, false, server) == (interop.get(c, "off").as_bool() ?? true)
+        }
+        for c in interop.cases_of("cowork-tools", "mcp_tools", "answers")? {
+            let out = try result(interop.get(c, "input"), loose.value_at(c, "schema"), false)
+            assert out.is_ok() == (interop.get(c, "ok").as_bool() ?? false)
+            if out is .Ok(value) { assert interop.difference("result", value.value(), interop.get(c, "value")).is_none() }
+        }
+        for c in interop.cases_of("cowork-tools", "mcp_tools", "inline")? {
+            let pair = loose.items_of(c)
+            assert pair.len() == 2
+            assert skill_content(pair[0].as_str() ?? "") == (pair[1].as_bool() ?? false)
+        }
+    }
+}

@@ -1,0 +1,386 @@
+/// Page tree edits keep existing page references. Materialize inherited attributes
+/// before cutting parents. Use the original numbering for a move's insertion point.
+namespace pdf_tools
+
+struct Inputs {
+    files: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new<str, Vec<u8>>(),
+    total: u64 = 0,
+}
+
+fn Inputs.read(s: Inputs, path: str) -> [u8] from { s } fails { tool_core.Error } {
+    let .Some(bytes) = s.files.get_view(path) else { fail tool_core.error("No checked input for this PDF operation.") }
+    bytes.view_of()
+}
+
+fn Book.copy_dict(mut d: Book, src: u64) -> u64 {
+    let copy = d.objects[src].entries.clone()
+    d.add(Object { kind: .Dict, entries: copy })
+}
+
+fn Book.resource(mut d: Book, page: u64, kind: str, item: u64) -> str fails { tool_core.Error } {
+    let resources = d.copy_dict(d.inherited(page, "Resources")?)
+    let group = d.copy_dict(d.get(resources, kind))
+    let key = "Cowork${d.objects[item].number}"
+    if d.get(group, key) != 0 && d.get(group, key) != item { fail tool_core.error("PDF resource name is already in use.") }
+    d.set(group, key, item)
+    d.set(resources, kind, group)
+    d.set(page, "Resources", resources)
+    key
+}
+
+fn Book.standard_font(mut d: Book, page: u64) -> str fails { tool_core.Error } {
+    let font = d.link()
+    d.put_name(font, "Type", "Font")
+    d.put_name(font, "Subtype", "Type1")
+    d.put_name(font, "BaseFont", "Helvetica")
+    d.put_name(font, "Encoding", "WinAnsiEncoding")
+    d.resource(page, "Font", font)?
+}
+
+/// PDF strings in dictionaries can be Unicode. A string shown with WinAnsi must use
+/// that font's codes. Refuse a missing glyph rather than save a question mark.
+fn win_text(text: str) -> str fails { tool_core.Error } {
+    if text.len() > 32768 { fail tool_core.error(TOO_BIG) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('<')
+    for c in text.chars() {
+        let .Some(byte) = code_pages.to_windows(c) else { fail tool_core.error("Text needs a font that can show this alphabet.") }
+        out.push_hex(byte.to_u64(), 2, .Upper)
+    }
+    out.push_byte('>')
+    out.to_str() ?? ""
+}
+
+fn Book.label(mut d: Book, page: u64, g: Geometry, x: f64, y: f64, text: str, size: f64, ink: drawing.Color) -> str fails { tool_core.Error } {
+    let resource = d.standard_font(page)?
+    let code = win_text(text)?
+    let matrix = Matrix { d: -1.0, e: x, f: y + size * 0.8 }.then(g.pdf)?
+    "q ${matrix.code()}${pdf_color(ink)} rg BT /$resource ${decimal(size)} Tf $code Tj ET Q\n"
+}
+
+fn Book.blank(mut d: Book, w: f64, h: f64) -> u64 fails { tool_core.Error } {
+    check_size(w, h)?
+    let page = d.link()
+    d.put_name(page, "Type", "Page")
+    d.put_numbers(page, "MediaBox", [0.0, 0.0, w, h])
+    let resources = d.dict()
+    d.set(page, "Resources", resources)
+    page
+}
+
+fn Book.local_attrs(mut d: Book, page: u64) fails { tool_core.Error } {
+    for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+        let value = d.inherited(page, key)?
+        if value != 0 { d.set(page, key, value) }
+    }
+}
+
+fn Book.arrange(mut d: Book, move order: Vec<u64>) fails { tool_core.Error } {
+    if order.is_empty() { fail tool_core.error("A PDF needs at least one page.") }
+    if order.len() > PAGE_LIMIT { fail tool_core.error(TOO_BIG) }
+    let tree = d.link()
+    d.put_name(tree, "Type", "Pages")
+    d.put_int(tree, "Count", order.len())
+    for page in order {
+        d.local_attrs(page)?
+        d.set(page, "Parent", tree)
+    }
+    d.put_list(tree, "Kids", order.clone())
+    d.set(d.root, "Pages", tree)
+    d.pages = move order
+}
+
+fn Book.duplicate(mut d: Book, page: u64) -> u64 fails { tool_core.Error } {
+    let copy = d.copy_dict(page)
+    let new_page = d.indirect(copy)
+    let orig = d.items(page, "Annots").to_vec()
+    let list: Vec<u64> = []
+    if orig.len() > 10000 { fail tool_core.error(TOO_BIG) }
+    for id in orig {
+        if d.tag(id, "Subtype") == "Widget" { fail tool_core.error("A duplicated form page needs new widget names. Flatten it first.") }
+        let annotation = d.copy_dict(id)
+        d.set(annotation, "P", new_page)
+        list.push(d.indirect(annotation))
+    }
+    if !list.is_empty() { d.put_list(new_page, "Annots", move list) }
+    new_page
+}
+
+/// Move every object into the new arena once. No copying the same font for every page
+/// or following the imported catalog's names into the destination catalog.
+fn Book.import(mut d: Book, move other: Book, indices: [u64]) -> Vec<u64> fails { tool_core.Error } {
+    if other.objects.len() + d.objects.len() > OBJECT_LIMIT || other.load_bytes + d.load_bytes > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+    d.load_bytes += other.load_bytes
+    let shift = d.objects.len() - 1
+    let order: Vec<u64> = []
+    for i in indices {
+        let page = other.pages[i]
+        other.local_attrs(page)?
+        if other.get(other.root, "AcroForm") != 0 && !other.items(page, "Annots").is_empty() {
+            fail tool_core.error("Flatten forms in the source before importing these pages.")
+        }
+        other.set(page, "Parent", 0)
+        order.push(page + shift)
+    }
+    let slot: u64 = 0
+    for obj in move other.objects {
+        slot += 1
+        if slot == 1 { continue }
+        let indirect = obj.number != 0
+        obj.number = 0
+        obj.generation = 0
+        for v in mut obj.values { if v > 0 { v += shift } }
+        for (k, v) in obj.entries.entries_cloned() { if v > 0 { obj.entries.insert(k.clone(), v + shift) } }
+        let id = d.add(move obj)
+        if indirect { let _ = d.indirect(id) }
+    }
+    order
+}
+
+fn paper(size: str) -> (f64, f64) fails { tool_core.Error } {
+    let s = std.text.lower(size.trim())
+    match s {
+        "a3" => (841.89, 1190.55), "a4" => (595.28, 841.89), "a5" => (419.53, 595.28),
+        "letter" => (612.0, 792.0), "legal" => (612.0, 1008.0),
+        _ => {
+            let parts = s.split("x")
+            if parts.len() != 2 { fail tool_core.error("Give a4, letter, legal, a3, a5 or WxH in points.") }
+            let w = std.num.parse_f64(parts[0].trim()) ?? 0.0
+            let h = std.num.parse_f64(parts[1].trim()) ?? 0.0
+            if !(w >= 36.0 && h >= 36.0 && w <= 14400.0 && h <= 14400.0) {
+                fail tool_core.error("Page lengths must be between 36 and 14400 points.")
+            }
+            (w, h)
+        },
+    }
+}
+
+fn Book.blank_size(d: Book, args: std.json.Value, target: u64) -> (f64, f64) fails { tool_core.Error } {
+    if loose.text_at(args, "size") is .Some(s) { return paper(s)? }
+    let index = if target == 0 { 0u64 } else { target - 1 }
+    let g = d.geometry(d.pages[index])?
+    (g.w, g.h)
+}
+
+fn Book.new_image(mut d: Book, data: [u8]) -> (u64, f64, f64) fails { tool_core.Error } {
+    let picture = image.decode(data, image.Caps { max_pixels: IMAGE_PIXELS }) catch { _ => fail tool_core.error("Not a supported picture, or its dimensions are too large.") }
+    let width = picture.w.to_u64()
+    let height = picture.h.to_u64()
+    let rgb = std.bytes.Bytes.new()
+    let alpha = std.bytes.Bytes.new()
+    let opaque = true
+    for i in 0..width * height {
+        for c in 0..3 { rgb.push_byte(picture.pixels[4 * i + c]) }
+        alpha.push_byte(picture.pixels[4 * i + 3])
+        if picture.pixels[4 * i + 3] != 255 { opaque = false }
+    }
+    let id = d.pixel_stream(rgb.view_of(), width, height, "DeviceRGB")?
+    if !opaque {
+        let mask = d.pixel_stream(alpha.view_of(), width, height, "DeviceGray")?
+        d.set(id, "SMask", mask)
+    }
+    (id, width.to_f64(), height.to_f64())
+}
+
+fn Book.pixel_stream(mut d: Book, rgb: [u8], width: u64, height: u64, space: str) -> u64 fails { tool_core.Error } {
+    d.load_bytes += rgb.len
+    if d.load_bytes > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+    let packed = std.compress.deflate.deflate_zlib(rgb)
+    let id = d.stream(move packed)
+    d.put_name(id, "Type", "XObject")
+    d.put_name(id, "Subtype", "Image")
+    d.put_name(id, "Filter", "FlateDecode")
+    d.put_name(id, "ColorSpace", space)
+    d.put_int(id, "BitsPerComponent", 8)
+    d.put_int(id, "Width", width)
+    d.put_int(id, "Height", height)
+    id
+}
+
+fn Book.show_image(mut d: Book, page: u64, id: u64, b: Box, under: bool) fails { tool_core.Error } {
+    let name = d.resource(page, "XObject", id)?
+    let g = d.geometry(page)?
+    let m = Matrix { a: b.w(), d: -b.h(), e: b.x0, f: b.y1 }.then(g.pdf)?
+    d.overlay(page, "q\n${m.code()}/$name Do\nQ\n", under)?
+}
+
+fn Book.order(mut d: Book, op: str, args: std.json.Value, files: Inputs) fails { tool_core.Error } {
+    let count = d.pages.len()
+    let before = integer(args, "before", count + 1)
+    if before == 0 || before > count + 1 { fail tool_core.error("before is 1 to ${count+1}.") }
+    let at = before - 1
+    let chosen = if op.starts_with("insert_") { [] } else { d.selection(args, "pages", false)? }
+    let parts: Vec<u64> = []
+    let drop = Vec.filled(count, false)
+    for i in chosen { drop[i] = true }
+    match op {
+        "duplicate" | "delete" => {
+            for i in 0..count {
+                let page = d.pages[i]
+                if !drop[i] || op == "duplicate" { parts.push(page) }
+                if drop[i] && op == "duplicate" { parts.push(d.duplicate(page)?) }
+            }
+            d.arrange(move parts)?
+            return
+        },
+        "move" => for i in chosen { parts.push(d.pages[i]) },
+        "insert_blank" => {
+            let n = integer(args, "count", 1)
+            if n < 1 || n > 100 { fail tool_core.error("Insert 1 to 100 blank pages.") }
+            let (w, h) = d.blank_size(args, at)?
+            for _ in 0..n { parts.push(d.blank(w, h)?) }
+        },
+        "insert_file" => {
+            let path = required(args, "path")?
+            let source = open_pdf(files.read(path)?)?
+            let picked = source.selection(args, "from_pages", true)?
+            parts = d.import(move source, picked)?
+        },
+        "insert_images" => {
+            let paths = words(args, "paths")?
+            if paths.len() > 100 { fail tool_core.error("Insert at most 100 images per call.") }
+            for path in paths {
+                let (id, w, h) = d.new_image(files.read(path)?)?
+                let page = d.blank(w, h)?
+                d.show_image(page, id, box_at(0.0, 0.0, w, h), false)?
+                parts.push(page)
+            }
+        },
+        _ => fail tool_core.error("Unknown page operation '$op'."),
+    }
+    let result: Vec<u64> = []
+    for i in 0..=count {
+        if i == at { result.append_copy(parts) }
+        if i < count && (op != "move" || !drop[i]) { result.push(d.pages[i]) }
+    }
+    d.arrange(move result)?
+}
+
+fn Book.transition(mut d: Book, page: u64, a: std.json.Value) fails { tool_core.Error } {
+    if flag(a, "clear", false) { d.set(page, "Trans", 0); d.set(page, "Dur", 0); return }
+    let style = string(a, "style")
+    let seconds = scalar(a, "seconds", -1.0)
+    if std.f64.abs(seconds) <= 86400.0 && seconds >= 0.0 { d.put_num(page, "Dur", seconds) }
+    else if style.is_empty() { fail tool_core.error("transition needs seconds, style or clear.") }
+    if !style.is_empty() {
+        let t = d.dict()
+        d.put_name(t, "Type", "Trans")
+        let name = match std.text.lower(style) {
+            "split" => "Split", "blinds" => "Blinds", "box" => "Box", "wipe" => "Wipe", "dissolve" => "Dissolve",
+            "glitter" => "Glitter", "fly" => "Fly", "push" => "Push", "cover" => "Cover", "uncover" => "Uncover",
+            "fade" => "Fade", "replace" => "R", _ => fail tool_core.error("Unknown PDF transition '$style'."),
+        }
+        d.put_name(t, "S", name)
+        d.put_num(t, "D", std.f64.clamp(scalar(a, "duration", 1.0), 0.0, 600.0))
+        if args_present(a, "dimension") { d.put_name(t, "Dm", if string(a, "dimension") == "vertical" { "V" } else { "H" }) }
+        if args_present(a, "motion") { d.put_name(t, "M", if string(a, "motion") == "out" { "O" } else { "I" }) }
+        if args_present(a, "direction") { d.put_num(t, "Di", scalar(a, "direction", 0.0)) }
+        if args_present(a, "scale") { d.put_num(t, "SS", scalar(a, "scale", 1.0)) }
+        if args_present(a, "opaque") { d.put_flag(t, "B", flag(a, "opaque", false)) }
+        d.set(page, "Trans", t)
+    }
+}
+
+fn args_present(args: std.json.Value, key: str) -> bool {
+    if args.get_view(key) is .Some(v) { !v.is_null() } else { false }
+}
+
+fn Book.resize(mut d: Book, page: u64, a: std.json.Value, g: Geometry) fails { tool_core.Error } {
+    let (w, h) = paper(required(a, "size")?)?
+    let ratio = if string(a, "fit") == "centre" { 1.0 } else { std.f64.min(w / g.w, h / g.h) }
+    let dx = (w - ratio * g.w) * 0.5
+    let dy = (h - ratio * g.h) * 0.5
+    let new = Matrix { a: ratio, d: -ratio, e: dx, f: h - dy }
+    let map = g.top.then(new)?
+    let data = d.contents(page)?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("q\n${map.code()}")
+    bytes.push_bytes(data)
+    bytes.push_str("\nQ\n")
+    d.set_contents(page, bytes.into_vec())
+    for key in ["Rotate", "CropBox", "BleedBox", "TrimBox", "ArtBox"] { d.set(page, key, 0) }
+    d.put_numbers(page, "MediaBox", [0.0, 0.0, w, h])
+    d.put_int(page, "Rotate", 0)
+    let annots = d.items(page, "Annots").to_vec()
+    for id in annots {
+        if d.get(id, "Rect") != 0 {
+            let r = map.box(d.rect(d.get(id, "Rect"))?)
+            d.put_numbers(id, "Rect", r.rect())
+        }
+        for key in ["QuadPoints", "Vertices", "L", "CL"] {
+            let points = d.items(id, key)
+            if points.len % 2 != 0 { fail tool_core.error("Invalid annotation coordinates.") }
+            if points.len == 0 { continue }
+            let next: Vec<f64> = []
+            for i in 0..points.len / 2 {
+                let (x, y) = map.xy(d.number(points[i * 2], 0.0), d.number(points[i * 2 + 1], 0.0))
+                next.push(x); next.push(y)
+            }
+            d.put_numbers(id, key, next)
+        }
+    }
+}
+
+fn Book.page_ops(mut d: Book, op: str, a: std.json.Value, files: Inputs) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
+    if one_of(op, ["delete", "duplicate", "move", "insert_blank", "insert_file", "insert_images"]) {
+        d.order(op, a, files)?
+        return d.count()
+    }
+    let pages = d.selection(a, "pages", op != "rotate")?
+    if d.objects.len() + pages.len() * 30 > OBJECT_LIMIT { fail tool_core.error(TOO_BIG) }
+    for pos in 0..pages.len() {
+        tool_core.check_cancelled()?
+        let i = pages[pos]
+        let page = d.pages[i]
+        let g = d.geometry(page)?
+        match op {
+            "rotate" => {
+                let angle = scalar(a, "degrees", 0.0)
+                let n = angle.to_i64()
+                if angle == 0.0 || n % 90 != 0 || n.to_f64() != angle { fail tool_core.error("rotate needs degrees: 90, 180 or 270 (clockwise).") }
+                d.put_int(page, "Rotate", ((g.turn + n) % 360 + 360).to_u64() % 360)
+            },
+            "crop" => {
+                let r = if args_present(a, "rect") { rectangle(a, "rect")? } else {
+                    let m = numbers(a, "margins", 4)?
+                    Box { x0: m[3], y0: m[0], x1: g.w - m[1], y1: g.h - m[2] }
+                }
+                check_size(r.w(), r.h())?
+                if r.x0 < 0.0 || r.y0 < 0.0 || r.x1 > g.w || r.y1 > g.h { fail tool_core.error("Crop extends beyond the page.") }
+                d.put_numbers(page, "CropBox", g.pdf.box(r).rect())
+            },
+            "uncrop" => {
+                let media = d.inherited(page, "MediaBox")?
+                d.set(page, "CropBox", media)
+            }
+            "resize" => d.resize(page, a, g)?,
+            "number" => {
+                let start = integer(a, "start", 1)
+                if start > 1000000000 { fail tool_core.error("Invalid numbering start.") }
+                let template = option(a, "format", "{n}")
+                if template.len() > 512 { fail tool_core.error("Numbering template is too long.") }
+                let title = template.replace("{n}", "${start + pos}").replace("{pages}", "${d.pages.len()}")
+                let size = std.f64.clamp(scalar(a, "font_size", 10.0), 1.0, 500.0)
+                let (x, y) = anchor(g, title, size, option(a, "position", "bottom"))
+                let command = d.label(page, g, x, y, title, size, drawing.BLACK)?
+                d.overlay(page, command, false)?
+            },
+            "transition" => d.transition(page, a)?,
+            _ => fail tool_core.error("Unknown pdf_pages operation '$op'."),
+        }
+    }
+    if op == "transition" {
+        let result = loose.object([("pages", page_numbers(pages))])
+        if flag(a, "clear", false) { return changed(result, "cleared", loose.flag(true)) }
+        let one = changed(result, "seconds", field(a, "seconds"))
+        return changed(one, "transition", field(a, "style"))
+    }
+    d.count()
+}
+
+fn anchor(g: Geometry, word: str, size: f64, position: str) -> (f64, f64) {
+    let wide = size * 0.51 * word.char_count().to_f64()
+    let x = if position.contains("left") { 18.0 } else if position.contains("right") { g.w - wide - 18.0 } else { (g.w - wide) / 2.0 }
+    let y = if position.starts_with("top") { 14.0 } else if position.starts_with("bottom") { g.h - size - 14.0 } else { (g.h - size) / 2.0 }
+    (x, y)
+}

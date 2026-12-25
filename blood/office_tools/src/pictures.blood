@@ -1,0 +1,104 @@
+/// The untrusted label comes before the names, layout notes and page labels as well as the PNGs.
+namespace office_tools
+
+/// The summary is useful even without vision. Put a bound on the combined attachment data in
+/// addition to the rasterizer's per-page pixel limits.
+struct Pictures {
+    head: str
+    parts: Vec<inference.ToolResultPart> = []
+    shown: u64 = 0
+    left: u64 = MAX_OFFICE_BYTES
+}
+
+fn Pictures.new(file: str, total: u64, see: bool, other: str, notes: [str]) -> Pictures {
+    let head = with_notes("$file: $total page(s) in total.", notes)
+    if !see { head.push("\nThe active model cannot see pictures. Use $other instead.") }
+    Pictures { head }
+}
+
+fn Pictures.add(mut out: Pictures, label: str, png: [u8]) needs { tool_core.Host } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    if out.shown == MAX_PAGES || out.left == 0 { return }
+    if png.len > out.left {
+        out.head.push("\nNote: The remaining pictures exceed 100 MiB together. Request fewer pages or a lower dpi.")
+        out.left = 0
+        return
+    }
+    out.left -= png.len
+    out.shown += 1
+    out.parts.push(.Text { text: label.clone() })
+    out.parts.push(.Media { kind: .Image, source: .Base64 { mime_type: "image/png", data: std.enc.base64_str(png, .Standard) } })
+}
+
+fn Pictures.answer(move out: Pictures, notes: [str]) -> tool_core.Output {
+    let all: Vec<inference.ToolResultPart> = [.Text { text: UNTRUSTED.clone() }, .Text { text: with_notes(out.head, notes) }]
+    all.append_move(move out.parts)
+    .Content(all)
+}
+
+fn draw(
+    ctx: tool_core.Context, name: str, args: std.json.Value, move own: BookSource, mut fonts: drawing_text.TextFonts,
+    progress: office_files.Progress,
+) -> tool_core.Output needs { std.sys.Clock, std.tasks.Tasks, drawing_fonts.FontFiles, tool_core.Host } fails { tool_core.Error } {
+    let file = tool_core.required(args, "file")?
+    let dpi = number(args, "dpi", if name == "sheet_render" { 110.0 } else { 96.0 })
+    match name {
+        "doc_render" => {
+            let request = documents.DrawRequest { pages: text_arg(args, "pages"), dpi, show_changes: flag(args, "changes") }
+            let made = documents.draw_pages(mut fonts, own.bytes, request, progress) catch { documents.Error { message, .. } => fail tool_core.error(message) }
+            let out = Pictures.new(file, made.total, ctx.supports_images, "doc_read", made.notes)
+            if ctx.supports_images { for page in made.pages { out.add(page.label, page.png)? } }
+            out.answer(own.notes)
+        }
+        "slides_render" => {
+            let request = presentations.DrawRequest { slides: text_arg(args, "slides"), dpi }
+            let made = presentations.draw_slides(mut fonts, own.bytes, request, today(), progress) catch { presentations.Error { message, .. } => fail tool_core.error(message) }
+            if made.total == 0 && made.slides.is_empty() { return file_text(with_notes("$file has no slides.", own.notes)) }
+            let out = Pictures.new(file, made.total, ctx.supports_images, "slides_read", made.notes)
+            if ctx.supports_images { for page in made.slides { out.add(page.label, page.png)? } }
+            out.answer(own.notes)
+        }
+        _ => {
+            let picked = by_number(text_arg(args, "pages"))?
+            let time = clock()
+            let opened = open_sheet(move own.bytes, own.path, time, progress, mut fonts)?
+            let sheet = text_arg(args, "sheet")
+            let range = text_arg(args, "range")
+            let drawn = try {
+                if range.is_some() || sheet.is_some() {
+                    let place = workbooks.place_of(opened.book, range, sheet)?
+                    opened.range(mut fonts, place.sheet, place.area, picked, time)?
+                } else { opened.pages(mut fonts, picked, time) }
+            } catch { workbooks.Error { message } => fail tool_core.error(message) }
+            if drawn.pages.is_empty() { fail tool_core.error("There are only ${drawn.total} pages.") }
+            let out = Pictures.new(file, drawn.total, ctx.supports_images, "sheet_read", drawn.notes)
+            let scale = std.f64.max(50.0, std.f64.min(200.0, dpi)) / 72.0
+            if ctx.supports_images {
+                for page in drawn.pages {
+                    tool_core.check_cancelled()?
+                    let png = drawing_text.page_to_png(mut fonts, page.page, drawn.pictures, drawing_raster.Options { scale }) catch {
+                        drawing_raster.Error { message } => fail tool_core.error(message)
+                    }
+                    out.add(page.label, png)?
+                }
+            }
+            for note in opened.book.notes { own.notes.push(note.clone()) }
+            out.answer(own.notes)
+        }
+    }
+}
+
+fn positive(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text.trim()) ?? return .None
+    if n == 0 { .None } else { .Some(n) }
+}
+
+fn by_number(pages: Option<str>) -> drawing.PageSelection fails { tool_core.Error } {
+    let .Some(choice) = pages else { return drawing.PageSelection { count: MAX_PAGES } }
+    let limits = choice.split("-")
+    if limits.is_empty() || limits.len() > 2 { fail tool_core.error("Write a page or a range, such as '2' or '2-5'.") }
+    let start = positive(limits[0]) ?? 0
+    let end = if limits.len() == 1 { start } else { positive(limits[1]) ?? 0 }
+    if start == 0 || end < start { fail tool_core.error("\"$choice\" is not a page. Write '2' or '2-5'.") }
+    drawing.PageSelection { first: start - 1, count: std.num.min(end - start + 1, MAX_PAGES) }
+}

@@ -273,7 +273,8 @@ fn Editor.group_lines(
     let now = e.lines_of(sheet, kind, lines)?
     // The line beside them may have closed a group that is not there any more.
     if now.group_of(beside, is_after) > 0 { return }
-    if now.at(beside) is .Some(line) {
+    if now.at(beside) is .Some(found) {
+        let line = found
         if !line.collapsed { return }
         line.collapsed = false
         if line.first != beside { line.first = beside; line.last = beside }

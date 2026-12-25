@@ -1,0 +1,132 @@
+namespace html_tools
+
+priv fn release_events(move buf: std.sync.Shared<std.sync.Mutex<Vec<(str, std.json.Value)>>>) {
+    std.sync.Shared.release_mutex(move buf)
+}
+
+/// An in-memory harness. Keep the published data on the harness side so a test can compare it to
+/// the answer just as a bridged call's owner would.
+priv layer Events(move record: std.sync.Shared<std.sync.Mutex<Vec<(str, std.json.Value)>>>, stop: bool): tool_core.Host {
+    defer release_events(move record)
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { stop }
+    fn approve(_request: tool_core.Approval) -> bool { false }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("no questions") }
+    fn emit(kind: str, data: std.json.Value) { record.with_mutex { mut r => r.push((kind.clone(), data.clone())) } }
+    fn stop_after_step() {}
+}
+
+priv layer Offscreen: HtmlPreview {
+    fn preview(q: PreviewRequest) -> Result<PreviewResponse, str> {
+        if !q.html.contains(r#"id="cowork-theme""#) || !q.html.contains("Hello") { return .Err("not prepared") }
+        if q.appearance == .Some("light") { return .Err("unsupported_platform") }
+        if q.width == 250 { return .Err("test failure") }
+        .Ok(PreviewResponse {
+            width: q.width, content_height: 7000, captured_height: 4000,
+            console_messages: [ConsoleMessage { level: "log", text: q.appearance.clone() ?? "theme" }],
+            missing_images: ["missing.png"], screenshot_png: [137, 80, 78, 71], screenshot_width: q.width, screenshot_height: 4000,
+        })
+    }
+    fn measure_heights(html: str, widths: Vec<u32>) -> Vec<protocol.html_render.MeasuredHeight> {
+        if !html.contains("cowork-theme") || widths.len() != 9 { return [] }
+        [
+            protocol.html_render.MeasuredHeight { width: 728, height: 152 }, protocol.html_render.MeasuredHeight { width: 320, height: 234 },
+            protocol.html_render.MeasuredHeight { width: 500, height: 0 }, protocol.html_render.MeasuredHeight { width: 0, height: 100 },
+            protocol.html_render.MeasuredHeight { width: 320, height: 999 }, protocol.html_render.MeasuredHeight { width: 641, height: std.u32.MAX },
+        ]
+    }
+}
+
+test "preview returns Rust's summary and only sends a screenshot to image models" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, Offscreen } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fake_turn(tmp.path())?
+        let request = std.json.Value.parse(r#"{"html":"<body>Hello</body>","appearance":"dark","width":400}"#)?
+        let first = run(ctx, "html_preview", request)?
+        assert !first.contains_media()
+        let v = first.value()
+        assert loose.text_at(v, "note") == .Some("This model does not support image input; screenshot omitted.")
+        assert loose.count_at(v, "width") == .Some(400) && loose.count_at(v, "capturedHeight") == .Some(4000)
+        assert loose.count_at(v, "contentHeight") == .Some(7000)
+        assert interop.get(v, "consoleMessages").encode() == r#"[{"level":"log","text":"dark"}]"#
+        assert interop.get(v, "missingImages").encode() == r#"["missing.png"]"#
+        ctx.supports_images = true
+        let second = run(ctx, "html_preview", request)?
+        assert second.contains_media() && second.parts().len() == 2
+        assert second.parts()[1] == tool_core.image("image/png", "iVBORw==")
+        let report = std.json.Value.parse(second.text() ?? "")?
+        assert loose.text_at(report, "note").is_none()
+        let unsupported = run(ctx, "html_preview", std.json.Value.parse(r#"{"html":"Hello","appearance":"light"}"#)?)?
+        assert loose.member(unsupported.value(), "available") == .Some(loose.flag(false))
+        let .Err(failure) = try run(ctx, "html_preview", std.json.Value.parse(r#"{"html":"Hello","width":250}"#)?) else { assert false; return }
+        assert failure.message == "HTML preview failed: test failure"
+        assert !std.sys.Fs.exists(html_renders_dir(ctx))?
+    }
+}
+
+test "publication reports the same reference even in a nested read-only call" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, Offscreen } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-render")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = fake_turn(tmp.path())?
+        ctx.parent_call_id = .Some("codeMode")
+        ctx.policy = .ReadOnly { network: false }
+        ctx.read_only = true
+        let events = std.sync.Shared.new_mutex<Vec<(str, std.json.Value)>>([])
+        defer release_events(move events)
+        provide { Events(events.share(), false) } {
+            let reply = run(ctx, "html_render", render_args("<h1>Success</h1>"))?
+            let data = reply.value()
+            let .Some(reference) = protocol.html_render.extract_html_render_ref("html_render", .Some(data.clone())) else { assert false; return }
+            assert reference.title == "Greeting"
+            let .Some(pairs) = reference.heights else { assert false; return }
+            assert pairs.len() == 2 && pairs[0].width == 320 && pairs[0].height == 234 && pairs[1].width == 728
+            assert events.with_mutex({ mut all => all.len() == 1 && all[0].0 == "html_render" && loose.same(all[0].1, data) })
+            assert read_for_session(ctx, reference.attachment_id).is_some()
+            assert std.sys.Fs.list(ctx.cwd)?.len() == 0
+            let count = std.sys.Fs.list(html_renders_dir(ctx))?.len()
+            provide { Events(events.share(), true) } {
+                assert (try run(ctx, "html_render", render_args("<h1>Later</h1>"))).is_err()
+            }
+            assert std.sys.Fs.list(html_renders_dir(ctx))?.len() == count
+            assert events.with_mutex({ mut all => all.len() == 1 })
+        }
+    }
+}
+
+test "preview summary bounds helper-controlled strings, breakpoints and dimensions" {
+    let long = std.text.repeat("😎", 640)
+    let messages = [ConsoleMessage { level: "info", text: long.clone() } for _ in 0..35]
+    let response = PreviewResponse { width: 400, content_height: 100, captured_height: 100, console_messages: messages }
+    let v = summary(response, true)?.value()
+    let records = loose.items_of(interop.get(v, "consoleMessages"))
+    assert records.len() == protocol.html_render.HTML_RENDER_MAX_CONSOLE_MESSAGES
+    assert std.text.char_count(interop.str_in(records[0], "text")) == protocol.html_render.HTML_RENDER_MAX_CONSOLE_CHARS
+    response.captured_height = 12_000
+    assert (try summary(response, true)).is_err()
+}
+
+test "offscreen deadlines and turn interruption stop the helper without cancelling other work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let events = std.sync.Shared.new_mutex<Vec<(str, std.json.Value)>>([])
+        defer release_events(move events)
+        provide { tool_core.NoHost } {
+            scope {
+                let token = std.tasks.scope_token()
+                assert !wait_for(token, 0)
+                assert token.is_cancelled()
+            }
+        }
+        provide { Events(events.share(), true) } {
+            scope {
+                let token = std.tasks.scope_token()
+                assert !wait_for(token, 8_000_000_000)
+                assert token.is_cancelled()
+            }
+        }
+        assert !std.tasks.scope_cancelled()
+    }
+}

@@ -1,0 +1,139 @@
+/// The two parallel reads. Downloading also needs the checked write path.
+namespace web_tools
+
+pub fn definitions() -> Vec<inference.ToolDefinition> { [fetch_definition(), search_definition()] }
+
+priv fn fetch_definition() -> inference.ToolDefinition {
+    tool_core.definition("webFetch",
+        "Fetch a public HTTP/HTTPS URL with DNS-pinned SSRF protection, converting HTML pages to clean Markdown, preserving direct text responses, or saving supported image and document downloads (PDF, Office, images; max 50MB) into the workspace Downloads folder and returning the saved path.",
+        r#"{
+    "type": "object",
+    "properties": {
+        "url": {
+            "type": "string",
+            "description": "Public http:// or https:// URL to fetch."
+        },
+        "maxChars": {
+            "type": "integer",
+            "minimum": 500,
+            "maximum": 200000,
+            "description": "Maximum characters to return after conversion (default: 30000)."
+        }
+    },
+    "required": [
+        "url"
+    ]
+}"#)
+}
+
+priv fn search_definition() -> inference.ToolDefinition {
+    tool_core.definition("webSearch",
+        "Search the web via Exa, Parallel, or Perplexity and return ranked titles, URLs, and snippets. Supports optional Exa search type/category controls (ignored by other providers), and Perplexity searchType (web/fast/people/image) plus includeImages for Agent API image search.",
+        r#"{
+    "type": "object",
+    "properties": {
+        "query": {
+            "type": "string",
+            "description": "Search query string."
+        },
+        "searchType": {
+            "type": "string",
+            "enum": [
+                "web",
+                "fast",
+                "people",
+                "image",
+                "image_search"
+            ],
+            "description": "Optional search mode. Use \"image\" (or \"image_search\") for Perplexity image search; \"fast\" or \"people\" select Perplexity's lower-latency or people search index (default: \"web\")."
+        },
+        "includeImages": {
+            "type": "boolean",
+            "description": "When true with Perplexity web search, also runs image search and returns structured image results in `images` and `imageCount`."
+        },
+        "imageFormats": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": [
+                    "bmp",
+                    "gif",
+                    "jpeg",
+                    "png",
+                    "webp",
+                    "svg"
+                ]
+            },
+            "description": "Optional Perplexity image search format filter (e.g. [\"jpeg\", \"png\"], up to 10)."
+        },
+        "safeSearch": {
+            "type": "boolean",
+            "description": "Optional Perplexity image search safe-search filter (defaults to true)."
+        },
+        "recency": {
+            "type": "string",
+            "enum": [
+                "hour",
+                "day",
+                "week",
+                "month",
+                "year"
+            ],
+            "description": "Optional publication recency filter supported by Perplexity web search."
+        },
+        "country": {
+            "type": "string",
+            "description": "Optional 2-letter ISO 3166-1 alpha-2 country code (e.g. \"US\") for Perplexity web search."
+        },
+        "type": {
+            "type": "string",
+            "enum": [
+                "neural",
+                "fast",
+                "auto",
+                "deep",
+                "deep-reasoning",
+                "instant"
+            ],
+            "description": "Optional Exa-only search type for more deliberate retrieval. Ignored by other web search providers."
+        },
+        "category": {
+            "type": "string",
+            "enum": [
+                "company",
+                "research paper",
+                "news",
+                "tweet",
+                "personal site",
+                "financial report",
+                "people",
+                "news article"
+            ],
+            "description": "Optional Exa-only result category for focused search. Ignored by other web search providers."
+        },
+        "maxResults": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "description": "Maximum search results to return (default: 10; clamped to 20 for web search and 30 for Perplexity image/people search)."
+        },
+        "includeDomains": {
+            "type": "array",
+            "items": {
+                "type": "string"
+            },
+            "description": "Optional allowlist of domains to restrict search results."
+        },
+        "excludeDomains": {
+            "type": "array",
+            "items": {
+                "type": "string"
+            },
+            "description": "Optional blocklist of domains to exclude."
+        }
+    },
+    "required": [
+        "query"
+    ]
+}"#)
+}

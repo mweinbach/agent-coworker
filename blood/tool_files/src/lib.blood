@@ -1,0 +1,26 @@
+/// Shared file boundary from Cowork's Rust context, checked opens, mutations, metadata and output overflow.
+///
+/// A program provides [[FileSys]], std.sys.Host and the session's [[tool_core.Host]]. The harness supplies
+/// absolute grants fixed to the physical workspace at the start of the turn. [[read_path]] and [[write_path]]
+/// answer policy questions, never durable permissions. Read using [[read_bytes]] or [[open_checked]].
+/// For an edit, capture a [[snapshot]], make the change in memory, and call [[publish]] or [[append]].
+/// [[create]] and [[create_copy]] require a fresh name. Tool results go through [[spill]] once per call.
+///
+/// Different from Rust on purpose:
+/// - No mutation lock while a person decides. Compare the approved alias, closest existing parent and
+///   full stat version after each wait and before publication. A second writer has to take a fresh snapshot.
+/// - The real path comes from the handle. Also reject hard links, dangling final links, set-id files and
+///   changed grants. Check credential names case-insensitively in either spelling. Treat the workspace's
+///   output, uploads and targets as fixed names, including when a link inside the workspace replaces one.
+/// - Pin the publication directory component by component. Stage privately beside the target. Use an
+///   exclusive link for a new name and rename for an existing name. The last inode comparison and an
+///   overwrite rename are separate kernel calls. Writers outside our SQLite lock can race that final pair.
+/// - Cap in-memory file reads at 256 MiB, staged append sources at 1 GiB, folder listings at 100,000
+///   names, paths at 4096 bytes and spillable tool results at 64 MiB. Check cancellation between chunks.
+/// - [[PrivateRoot]] is for internally named artifacts only. Callers own their separate authorization.
+///   Spill files also use private staging and atomic publication. Deprecated tasks are omitted.
+///
+/// Platform limits: macOS and Linux. Linux needs /proc/self/fd. These call installed system libraries
+/// directly from Blood. Windows builds but refuses operations that require verified handle names,
+/// descriptor-relative publication, or exact ACL transfer. No permission-dropping or in-place fallback.
+namespace tool_files

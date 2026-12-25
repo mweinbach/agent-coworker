@@ -1,0 +1,136 @@
+/// Worktree creation is also used by the server when a user forks from the app. The source
+/// workspace belongs to the authenticated session, never to a string passed through from the model.
+namespace agent_tools
+
+/// The server sets [[tool_core.Context.cwd]] to the approved workspace. To start from a linked
+/// worktree, also supply the registered home project in [[tool_core.Context.project]].
+@derive(Copy)
+pub struct WorktreeService {
+    pub timeout_ms: u64 = 30_000,
+}
+
+pub struct WorktreeOptions {
+    pub base_ref: Option<str> = .None,
+    pub branch_name: Option<str> = .None,
+    pub title_hint: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct CreatedWorktree {
+    pub path: str,
+    pub repo_root: str,
+    pub branch_name: str,
+    pub base_ref: str,
+    pub base_commit: str,
+}
+
+/// The caller keeps this with the new thread and shows the approved commit, even if the ref moves.
+pub fn CreatedWorktree.to_json(tree: CreatedWorktree) -> std.json.Value {
+    loose.object([
+        ("path", loose.text(tree.path)), ("repoRoot", loose.text(tree.repo_root)), ("branchName", loose.text(tree.branch_name)),
+        ("baseRef", loose.text(tree.base_ref)), ("baseCommit", loose.text(tree.base_commit)),
+    ])
+}
+
+pub fn worktrees_root(ctx: tool_core.Context) -> str { config.join(ctx.cowork_home, "worktrees") }
+
+/// Validate before passing a value as an operand. Bound the length by the path budget before making
+/// argv, limit Git's revision parser to one name, and require a single object id in its answer.
+pub fn assert_safe_ref(raw: str) -> str fails { tool_core.Error } {
+    if raw.len() > 4096 { fail tool_core.error("Worktree ref is too long.") }
+    let name = raw.trim()
+    if name == "" { fail tool_core.error("Worktree ref must be non-empty") }
+    if name.starts_with("-") { fail tool_core.error("Worktree ref must not start with '-'") }
+    for i in 0..name.len() {
+        if name.byte(i) < 32 || name.byte(i) == 127 { fail tool_core.error("Worktree ref contains control characters") }
+    }
+    name
+}
+
+priv fn slug(raw: str, fallback: str) -> str {
+    let word = ""
+    let dash = false
+    for i in 0..raw.len() {
+        let c = std.text.ascii_lower(raw.byte(i))
+        if std.text.is_ascii_lower(c) || (c >= '0' && c <= '9') {
+            if dash && !word.is_empty() { word.push("-") }
+            if std.text.Char.check(c.to_u32()) is .Some(ch) { word.push_char(ch) }
+            if word.len() >= 64 { return word[0..64].clone() }
+            dash = false
+        } else { dash = true }
+    }
+    if word.is_empty() { fallback.clone() } else { word }
+}
+
+priv fn safe_object_id(word: str) -> bool {
+    if word.len() != 40 && word.len() != 64 { return false }
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+/// Keep branch and base names as argv entries throughout. Worktree creation consumes a verified
+/// hash. A ref changing while the user considers the question can't change what gets checked out.
+priv fn Git.commit(g: Git, name: str) -> str needs { GitHost } fails { tool_core.Error } {
+    let spec = "${name}^{commit}"
+    let id = g.probe("rev-parse --verify", ["rev-parse", "--verify", "--end-of-options", spec.clone()])?
+    if !safe_object_id(id) { fail tool_core.error("Git returned an invalid commit id.") }
+    id
+}
+
+fn Git.branch(g: Git, requested: Option<str>, tail: str) -> str needs { GitHost } fails { tool_core.Error } {
+    let raw = requested ?? ""
+    let proposed = if raw.trim() == "" { "cowork/$tail" } else { assert_safe_ref(raw)? }
+    let name = g.probe("check-ref-format --branch", ["check-ref-format", "--branch", proposed.clone()])?
+    if name != proposed { fail tool_core.error("Pass a literal new branch name.") }
+    name
+}
+
+priv fn can_write_repo(ctx: tool_core.Context, repo: str) -> bool needs { std.sys.Fs } {
+    if !ctx.is_root || ctx.read_only || ctx.strictness.scoped || !ctx.targets.is_empty() { return false }
+    match ctx.policy {
+        .FullAccess { .. } => true
+        .WorkspaceWrite { roots, .. } => roots.any({ r => config.is_inside(r.path, repo) })
+        _ => false
+    }
+}
+
+/// Detect a worktree from the turn's current folder or one of its parents up to the project root.
+pub fn WorktreeService.detect_repo_root(s: WorktreeService, ctx: tool_core.Context) -> str needs { GitHost } fails { tool_core.Error } {
+    s.repo(ctx)?.root
+}
+
+/// Create a managed worktree and its own new branch. No edits to the source checkout, no fetching
+/// missing objects, no force, no reuse of a caller-supplied destination and no unapproved retry.
+pub fn WorktreeService.create_worktree(s: WorktreeService, ctx: tool_core.Context, options: WorktreeOptions) -> CreatedWorktree
+    needs { GitHost } fails { tool_core.Error } {
+    tool_core.check_cancelled()?
+    let base_ref = assert_safe_ref(options.base_ref ?? "HEAD")?
+    let id = std.enc.hex_str(std.sys.Random.bytes(4) catch { std.os.Errno { .. } => fail tool_core.error("No randomness for a worktree name.") })
+    let repo = s.repo(ctx)?
+    let git = repo.git
+    let base_commit = git.commit(base_ref)?
+    let hint = slug(options.title_hint ?? "", "session")
+    let branch_name = git.branch(options.branch_name, "$hint-$id")?
+    let label = slug(std.path.file_name(repo.root) ?? "", "repo")
+    let managed = worktrees_root(ctx)
+    let path = config.join(managed, "$label-$hint-$id")
+    let result = CreatedWorktree { path, repo_root: repo.root.clone(), branch_name, base_ref, base_commit }
+
+    let request = tool_core.Approval {
+        title: .Some("Create an isolated Git worktree"), command: "git worktree add",
+        reason: "Create a new branch and a linked checkout under Cowork's managed worktrees folder.",
+        detail: .Some(result.to_json().encode()), category: .Some("git"), cwd: repo.root.clone(),
+    }
+    if !tool_core.Host.approve(request) { fail tool_core.error("Worktree creation was declined.") }
+    tool_core.check_cancelled()?
+    repo.register_and_check_out(ctx, result)?
+    result
+}
+
+/// Convenience entry for the default 30 seconds per Git invocation.
+pub fn create_worktree(ctx: tool_core.Context, options: WorktreeOptions) -> CreatedWorktree needs { GitHost } fails { tool_core.Error } {
+    WorktreeService {}.create_worktree(ctx, options)?
+}

@@ -1,0 +1,126 @@
+namespace tool_files
+
+/// Rust overflow.rs, mcp_skill_overflow_exemption and overflow_spill_task_lock.
+test "exemptions belong to the actual inner tool and only the two supported wrappers" {
+    assert is_exempt("toolCall", .Some("read"))
+    assert !is_exempt("mcpCall", .Some("read"))
+    let server = "mcp__docs_server__mcp_skill_load"
+    let file = "mcp__docs__mcp_skill_read_file"
+    for skill in [server.clone(), file] {
+        assert is_exempt(skill, .None)
+        assert is_exempt("toolCall", .Some(skill.clone()))
+        assert is_exempt("mcpCall", .Some(skill.clone()))
+        assert !is_exempt("grep", .Some(skill.clone()))
+    }
+    let args = loose.object([("tool", loose.text("  $server  ")), ("name", loose.text(" read "))])
+    assert wrapped_name("mcpCall", args) == .Some(server)
+    assert wrapped_name("toolCall", args) == .Some("read")
+    assert wrapped_name("grep", args).is_none()
+    assert is_exempt("read", .None) && is_exempt("html_render", .None) && !is_exempt("grep", .None)
+    assert segment("") == "item" && segment("x/\\🐻.") == "x____"
+    assert segment("🐻".repeat(1000)).len() == 64
+}
+
+fn json_answer(o: tool_core.Output) -> std.json.Value fails { tool_core.Error } {
+    let .Json(value) = o else { fail tool_core.error("Expected a JSON notice.") }
+    value.clone()
+}
+
+fn oversized() -> str { "🐻".repeat(PREVIEW_CHARS).concat("1\n2🧁\n") }
+
+fn trimmed_notice(ctx: tool_core.Context) -> std.json.Value needs {
+    std.sys.Fs, FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let body = oversized()
+    let answer = spill(ctx, "grep", .None, "a", .Text(body.clone()), .Some(10))?
+    let v = json_answer(answer)?
+    assert loose.member(v, "spilledToDisk") == .Some(loose.flag(false)) && loose.member(v, "filePath").is_none()
+    assert loose.count_at(v, "totalChars") == .Some(PREVIEW_CHARS + 5)
+    assert loose.string_at(v, "preview") == .Some("🐻".repeat(PREVIEW_CHARS))
+    v
+}
+
+test "spills use Unicode scalar values, observable policy scope and preserve attachments" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-spill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        let scoped = tool_core.Context { targets: ["src"], ..ctx.clone() }
+        let denied = trimmed_notice(scoped)?
+        assert (loose.string_at(denied, "hint") ?? "").contains("cannot write and read")
+        assert !std.sys.Fs.exists(config.join(ctx.cwd, ".cowork"))?
+        let ro = tool_core.Context { read_only: true, ..ctx.clone() }
+        assert (loose.string_at(trimmed_notice(ro)?, "hint") ?? "").contains("read-only")
+        let text = oversized()
+        assert spill(ctx, "grep", .None, "id", .Text(text.clone()), .Some(0))? == .Text(text.clone())
+        let image = tool_core.image("image/png", "aGVsbG8=")
+        let media = tool_core.Output.Content([.Text { text: text.clone() }, image.clone()])
+        assert spill(ctx, "codeMode", .None, "id", media.clone(), .Some(10))? == media
+        let sent = spill(ctx, "mcpCall", .Some("server/test"), "../id", media.clone(), .Some(10))?
+        assert sent.contains_media()
+        assert sent.parts().len() == 2 && sent.parts()[1] == image
+        let notice = std.json.Value.parse(sent.text() ?? "")?
+        let path = loose.string_at(notice, "filePath") ?? ""
+        assert loose.count_at(notice, "totalChars") == .Some(PREVIEW_CHARS + 5)
+        assert loose.count_at(notice, "totalLines") == .Some(2)
+        assert loose.string_at(notice, "tool") == .Some("server/test")
+        assert path == config.join(scratchpad(ctx), "server_test-___id.txt")
+        assert read_bytes(ctx, path, 32_000)? == std.bytes.of_str(text)
+        assert (try write_path(ctx, path)).is_err()
+        let _ = spill(ctx, "mcpCall", .Some("server/test"), "../id", .Text("short"), .Some(3))?
+        assert std.sys.Fs.read_text(path)? == "short"
+        let json = loose.object([("n", std.json.Value.from_u64(4))])
+        let n = json_answer(spill(ctx, "fetch", .None, "ok", .Json(json.clone()), .Some(2))?)?
+        let saved = loose.string_at(n, "filePath") ?? ""
+        assert saved.ends_with("fetch-ok.json")
+        assert std.sys.Fs.read_text(saved)? == "{\n  \"n\": 4\n}"
+    }
+}
+
+test "overflow rechecks the task lock after mkdir and rolls back only its own empty folders" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        let scratch = scratchpad(ctx)
+        let state = config.join(ctx.cwd, ".cowork")
+        for mode in [During.SpillLocked, .SpillMidway] {
+            provide { Hook(mode, scratch) } {
+                let preview = trimmed_notice(ctx)?
+                assert (loose.text_at(preview, "hint") ?? "").contains("locked for task mutation")
+            }
+            assert !std.sys.Fs.exists(state)?
+        }
+        std.sys.Fs.make_dir_all(scratch)?
+        provide { Hook(.SpillMidway, scratch) } {
+            let _ = trimmed_notice(ctx)?
+            assert std.sys.Fs.lstat(scratch)?.kind == .Dir && std.sys.Fs.list(scratch)?.is_empty()
+        }
+    }
+}
+
+test "a scratchpad link or a linked leaf never receives a tool result" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-spill-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        let scratch = scratchpad(ctx)
+        let name = config.join(scratch, "grep-a.txt")
+        let old = config.join(ctx.cwd, "keep")
+        std.sys.Fs.make_dir_all(scratch)?
+        std.sys.write_text(old, "private")?
+        std.sys.Fs.symlink(old, name)?
+        let result = try spill(ctx, "grep", .None, "a", .Text(oversized()), .Some(10))
+        if result is .Ok(inline) { assert loose.member(inline.value(), "spilledToDisk") == .Some(loose.flag(false)) }
+        assert std.sys.Fs.read_text(old)? == "private"
+        assert std.sys.Fs.lstat(name)?.kind == .Symlink
+        std.sys.Fs.rename(scratch, "$scratch-moved")?
+        std.sys.Fs.symlink(ctx.home, scratch)?
+        assert (try spill(ctx, "grep", .None, "a", .Text(oversized()), .Some(10))).is_err()
+            || !std.sys.Fs.exists(config.join(ctx.home, "grep-a.txt"))?
+        assert std.sys.Fs.list(ctx.home)?.is_empty()
+    }
+}

@@ -1,0 +1,22 @@
+namespace agent_tools
+
+priv layer RejectTitle: tool_core.Host {
+    fn before(name: str) -> Result<(), str> {
+        if name == "set_thread_title" { .Err("Title changes need approval.") } else { .Ok(()) }
+    }
+    fn cancelled() -> bool { false }
+    fn approve(_request: tool_core.Approval) -> bool { false }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("No answers") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+test "the combined tool obeys the underlying action approval even when the outer hook passed" {
+    provide { std.sys.Host, RejectTitle, NoAgents, EchoThreads } {
+        let ctx = here()
+        tool_core.before("threadManagement")?
+        let input = std.json.Value.parse(r#"{"action":"set_thread_title","title":"forbidden"}"#)?
+        assert (try run(ctx, "threadManagement", input)) is .Err(tool_core.Error { message: "Title changes need approval." })
+    }
+}

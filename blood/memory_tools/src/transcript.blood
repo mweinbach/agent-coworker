@@ -1,0 +1,245 @@
+namespace memory_tools
+
+priv const RESULT_CAP: u64 = 600
+priv const ARGS_CAP: u64 = 300
+priv const PAGE_CAP: u64 = 24_000
+
+/// Names from earlier pages remain available. A malformed history may try to amplify one
+/// giant name through many results. Limit this lookup table to 4 MiB including per-record overhead.
+priv struct CallNames {
+    by_id: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(),
+    remaining: u64 = 4_194_304,
+}
+
+priv fn CallNames.record(mut m: CallNames, id: str, name: str) {
+    let size = 96 + id.len() + name.len()
+    if size > m.remaining { return }
+    m.remaining -= size
+    m.by_id.insert(id.clone(), name.clone())
+}
+
+priv fn display_name(raw: str) -> str { truncate_utf16(raw, 512) }
+
+pub struct TranscriptPage { pub transcript: str, pub footer: str }
+
+priv fn units(text: str) -> u64 {
+    let count: u64 = 0
+    for c in text.chars() { count += if c > 0xffff { 2 } else { 1 } }
+    count
+}
+
+/// Ellipsis takes one code unit. A pair that straddles the cut never gives an isolated surrogate.
+fn truncate_utf16(text: str, max: u64) -> str {
+    if max == 0 { return "" }
+    if text.len() <= max { return text.clone() }
+    let used: u64 = 0
+    let end: u64 = 0
+    let cut: u64 = 0
+    for c in text.chars() {
+        used += if c > 0xffff { 2 } else { 1 }
+        if used > max { return "${text[0..cut]}…" }
+        end += std.text.decode_char(text, end).len
+        if used < max { cut = end }
+    }
+    text.clone()
+}
+
+priv fn first_string(o: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if loose.string_at(o, key) is .Some(s) { return not_blank(.Some(s.clone())) }
+    }
+    .None
+}
+
+priv fn member(o: std.json.Value, keys: [str]) -> std.json.Value {
+    for key in keys { if o.get_view(key) is .Some(v) { return v.to_owned() } }
+    .Null
+}
+
+priv fn flagged(o: std.json.Value) -> bool {
+    for key in ["isError", "is_error"] {
+        if o.get_view(key) is .Some(value) && value.as_bool() == .Some(true) { return true }
+    }
+    false
+}
+
+/// Apply the same depth and size bound as a live provider call ahead of fallback encoding.
+priv fn json_text(v: std.json.Value) -> str {
+    if (try tool_core.check_shape(v)).is_err() { return "…" }
+    v.encode()
+}
+
+priv fn tool_args(v: std.json.Value) -> str {
+    if v.is_null() { return "" }
+    truncate_utf16(json_text(v), ARGS_CAP)
+}
+
+priv fn media(part: std.json.Value, ty: str) -> str {
+    let kind = loose.string_at(part, "kind") ?? ty.clone()
+    let mime = first_string(part, ["mediaType", "mimeType", "mime_type"])
+    if mime.is_none() && part.get_view("source") is .Some(src) { mime = first_string(src, ["mimeType", "mime_type"]) }
+    if mime is .Some(m) { "[${kind}: ${m}]" } else { "[${kind}]" }
+}
+
+priv fn parts_text(parts: std.json.Value) -> str {
+    let .List { items } = parts else { return "" }
+    let out: Vec<str> = []
+    let used: u64 = 0
+    let had_media = false
+    let unknown = false
+    for i in 0..items.len() {
+        let p = items[i]
+        let typ = field(p, "type")
+        let line = match typ {
+            "text" => {
+                let .Some(s) = loose.string_at(p, "text") else { unknown = true; continue }
+                s.clone()
+            }
+            "media" | "image" | "image-data" | "audio" | "video" | "document" | "file" | "file-data" => {
+                had_media = true
+                media(p, typ)
+            }
+            _ => { unknown = true; continue }
+        }
+        used += line.len() + 1
+        if used > 4 * RESULT_CAP { out.push(truncate_utf16(line, RESULT_CAP + 1)); break }
+        out.push(line)
+    }
+    if unknown && !had_media { return json_text(parts) }
+    std.text.join(out, "\n")
+}
+
+priv fn tool_output(output: std.json.Value) -> str {
+    if output.is_null() { return "" }
+    if output.as_str() is .Some(s) { return s.clone() }
+    if output is .List { .. } { return parts_text(output) }
+    if loose.string_at(output, "value") is .Some(s) { return s.clone() }
+    if field(output, "type") == "content" {
+        let parts = member(output, ["value", "content"])
+        if parts is .List { .. } { return parts_text(parts) }
+    }
+    json_text(output)
+}
+
+priv fn result_line(name: str, text: str, problem: bool) -> str {
+    let answer = truncate_utf16(text.trim(), RESULT_CAP)
+    if answer.is_empty() { return "" }
+    let flag = if problem { " (error)" } else { "" }
+    "TOOL[${name}]${flag}: ${answer}"
+}
+
+priv fn result_part(part: std.json.Value, names: CallNames) -> str {
+    let name = first_string(part, ["toolName", "tool_name", "name"])
+    if name.is_none() && first_string(part, ["toolCallId", "tool_call_id", "callId", "id"]) is .Some(id) {
+        name = names.by_id.get_cloned(id)
+    }
+    let out = member(part, ["output", "result", "content"])
+    let error = flagged(part) || field(out, "type").starts_with("error")
+    result_line(display_name(name ?? "tool"), tool_output(out), error)
+}
+
+priv fn assistant_part(part: std.json.Value, mut names: CallNames, visible: bool) -> str {
+    let kind = field(part, "type")
+    if kind == "tool-call" || kind == "toolCall" || kind == "tool_call" {
+        let name = display_name(first_string(part, ["toolName", "name"]) ?? "tool")
+        if first_string(part, ["toolCallId", "id", "callId"]) is .Some(id) {
+            names.record(id, name)
+        }
+        if !visible { return "" }
+        let input = member(part, ["input", "args", "arguments"])
+        return "ASSISTANT → ${name}(${tool_args(input)})"
+    }
+    if !visible { return "" }
+    if kind == "text" || kind == "output_text" { return turn_line("ASSISTANT", field(part, "text")) }
+    if kind != "providerNativeTool" { return "" }
+    let name = display_name(first_string(part, ["name"]) ?? "tool")
+    if field(part, "role") == "result" { return result_line(name, tool_output(member(part, ["result"])), flagged(part)) }
+    "ASSISTANT → ${name}(${tool_args(member(part, ["arguments"]))})"
+}
+
+priv fn turn_line(role: str, text: str) -> str {
+    let visible = truncate_utf16(text.trim(), PAGE_CAP + 1)
+    if visible.is_empty() { "" } else { "${role}: ${visible}" }
+}
+
+priv fn message_lines(message: std.json.Value, mut names: CallNames, visible: bool) -> Vec<str> {
+    let role = field(message, "role")
+    if !visible && role != "assistant" { return [] }
+    if role == "toolResult" { return [result_part(message, names)] }
+    let .Some(content) = message.get_view("content") else { return [] }
+    if content.as_str() is .Some(s) {
+        return match role {
+            "user" => [turn_line("USER", s)]
+            "assistant" => if visible { [turn_line("ASSISTANT", s)] } else { [] }
+            "tool" => [result_part(message, names)]
+            _ => []
+        }
+    }
+    let .List { items } = content else { return [] }
+    let lines: Vec<str> = []
+    if role == "user" {
+        let text = std.bytes.Bytes.new()
+        for i in 0..items.len() {
+            let p = items[i]
+            if p.get_view("text") is .Some(t) && t.as_str() is .Some(part) { text.push_str(part) }
+        }
+        return [turn_line("USER", text.into_str_lossy())]
+    }
+    // Stop building this message as soon as it cannot fit. The prefix determines whether to
+    // truncate an overlong first message or leave a later one for the next page.
+    let cost: u64 = 0
+    for i in 0..items.len() {
+        let part = items[i]
+        if role == "assistant" {
+            let line = assistant_part(part, mut names, visible)
+            if !line.is_empty() {
+                cost += units(line) + 1
+                lines.push(line)
+                if cost > PAGE_CAP { break }
+            }
+        } else if role == "tool" {
+            let ty = field(part, "type")
+            if ty == "toolResult" || ty == "tool-result" || ty == "tool_result" {
+                let line = result_part(part, names)
+                if !line.is_empty() {
+                    cost += units(line) + 1
+                    lines.push(line)
+                    if cost > PAGE_CAP { break }
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Whole messages, even when some don't render a line. One overlong first message is returned,
+/// truncated, so the next offset always makes progress. A list of calls survives page boundaries.
+pub fn read_transcript_page(messages: Vec<std.json.Value>, offset: u64, max_turns: u64) -> TranscriptPage {
+    let total = messages.len()
+    if offset >= total {
+        return TranscriptPage {
+            transcript: "", footer: "No messages at offset ${offset}; this conversation has ${total}.",
+        }
+    }
+    let limit = offset + std.num.min(total - offset, std.num.max(1, max_turns))
+    let names = CallNames {}
+    let lines: Vec<str> = []
+    let used: u64 = 0
+    let end = offset
+    for i in 0..limit {
+        let rendered = message_lines(messages[i], mut names, i >= offset)
+        if i < offset { continue }
+        let size: u64 = 0
+        for line in rendered { if line != "" { size += units(line) + 1 } }
+        if i > offset && used + size > PAGE_CAP { break }
+        used += size
+        end = i + 1
+        for line in rendered { if line != "" { lines.push(line.clone()) } }
+    }
+    let footer = if end < total {
+        "Showing messages ${offset + 1}–${end} of ${total}. More remain: call again with offset=${end}."
+    } else {
+        "Showing messages ${offset + 1}–${end} of ${total}."
+    }
+    TranscriptPage { transcript: truncate_utf16(std.text.join(lines, "\n"), PAGE_CAP), footer }
+}

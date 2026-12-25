@@ -1,0 +1,38 @@
+namespace file_tools
+
+priv fn select(ctx: tool_core.Context, text: str) -> str
+needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let .Text(out) = glob(ctx, std.json.Value.parse(text) catch { std.json.Bad { .. } => fail tool_core.error("Not JSON") })? else { return "" }
+    out
+}
+
+test "search_tools_ts_parity: glob uses cwd, skips dot names, ignores gitignore and orders by date" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-glob")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = config.canonicalize(dir.path())
+        let ctx = tool_core.Context.local(config.join(root, "workspace"), config.join(root, "home"))
+        ctx.read_roots = [ctx.cwd.clone()]
+        for path in ["ignored", ".venv", "node_modules/p", "src"] { std.sys.Fs.make_dir_all(config.join(ctx.cwd, path))? }
+        for path in ["a.ts", ".env", ".venv/x.ts", "ignored/y.ts", "z.log", "node_modules/p/n.ts", "src/b.ts", "src/.hidden.ts"] {
+            std.sys.write_text(config.join(ctx.cwd, path), "needle")?
+        }
+        std.sys.write_text(config.join(ctx.cwd, ".gitignore"), "ignored/\n*.log\n")?
+        let all = select(ctx, r#"{"pattern":"**/*"}"#)?.split("\n")
+        all.sort()
+        assert all == ["a.ts", "ignored/y.ts", "node_modules/p/n.ts", "src/b.ts", "z.log"]
+        assert select(ctx, r#"{"pattern":"*.ts"}"#)? == "a.ts"
+        assert select(ctx, r#"{"pattern":"**/.*.ts"}"#)? == "src/.hidden.ts"
+        assert select(ctx, r#"{"pattern":".venv/**"}"#)? == ".venv/x.ts"
+        assert select(ctx, r#"{"pattern":"*.ts","cwd":"src"}"#)? == "b.ts"
+        let absolute = loose.object([("pattern", loose.text("${ctx.cwd}/src/*.ts"))])
+        assert (glob(ctx, absolute)?).text() == .Some("b.ts")
+        assert select(ctx, r#"{"pattern":"**/*.absent"}"#)? == "No files found."
+        assert (try select(ctx, r#"{"pattern":"../*"}"#)).is_err()
+        for bad in [0u64, 10_001] {
+            assert (try select(ctx, r#"{"pattern":"a.ts","maxResults":"#.concat("${bad}}"))).is_err()
+        }
+        let matches = select(ctx, r#"{"pattern":"**/*","maxResults":2}"#)?
+        assert matches.ends_with("\n... truncated to 2 matches")
+    }
+}

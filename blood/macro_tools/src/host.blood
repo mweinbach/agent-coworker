@@ -1,0 +1,125 @@
+/// The only things VBA can ask the outside world for here. Messages, pictures and controls are
+/// untrusted workbook content. A message can take an answer from this call, never from the user
+/// service that opens files or grants rights.
+namespace macro_tools
+
+const MAX_OUTPUT: u64 = 10_000
+
+struct Lines { text: str = "", is_full: bool = false }
+
+fn Lines.add(mut lines: Lines, text: str) {
+    if lines.is_full { return }
+    let left = MAX_OUTPUT - std.num.min(MAX_OUTPUT, lines.text.len())
+    lines.text.push("\n")
+    if text.len() <= left { lines.text.push(text); return }
+    let end = text.floor_char_boundary(left)
+    lines.text.push(text[..end])
+    lines.text.push("\n[The rest is left out.]")
+    lines.is_full = true
+}
+
+struct Unattended {
+    answers: Vec<std.json.Value> = []
+    at: u64 = 0
+    forms: Filler
+    shown: Lines = Lines {}
+    printed: Lines = Lines {}
+    /// A question without an answer stops the unattended macro. Keep the first reason even if
+    /// its code handles Cancel and pretends that it succeeded.
+    open: Option<str> = .None
+    started: u64
+}
+
+fn unattended(args: std.json.Value) -> Unattended fails { tool_core.Error } {
+    let answers = if args.get_view("answers") is .Some(list) { loose.items_of(list) } else { [] }
+    if answers.len() > MAX_ACTIONS { fail error("Pass at most $MAX_ACTIONS answers.") }
+    Unattended { answers, forms: filler(args)?, started: 0 }
+}
+
+fn Unattended.sayings(h: Unattended) -> str {
+    let out = ""
+    if !h.shown.text.is_empty() { out.push("\nMessages of the macro:${h.shown.text}") }
+    if !h.printed.text.is_empty() { out.push("\nDebug.Print:${h.printed.text}") }
+    out
+}
+
+fn Unattended.unanswered(mut h: Unattended, question: str) {
+    h.open = .Some("it asked something that 'answers' has no fitting answer for: $question. Pass the answers to all its questions, in order. Ask the user when you do not know one")
+}
+
+fn Unattended.message(mut h: Unattended, m: vba.Message) -> Option<vba.Button> {
+    h.shown.add("- ${m.text}")
+    if m.buttons.len() == 1 { return .Some(m.buttons[0]) }
+    if h.at < h.answers.len() {
+        h.at += 1
+        if h.answers[h.at - 1].as_str() is .Some(text) {
+            let wanted = text.trim()
+            for button in m.buttons { if button.label().eq_ignore_ascii_case(wanted) { return .Some(button) } }
+        }
+    }
+    let labels = [b.label() for b in m.buttons]
+    h.unanswered("${m.text} (one of ${std.text.join(labels, ", ")})")
+    .None
+}
+
+fn Unattended.question(mut h: Unattended, q: vba.Question) -> Option<str> {
+    h.shown.add("- ${q.text}")
+    if h.at >= h.answers.len() {
+        h.unanswered("${q.text} (a text, or null for Cancel; it suggests ${quoted(q.default)})")
+        return .None
+    }
+    h.at += 1
+    // An explicit null is a valid answer, unlike a missing one.
+    h.answers[h.at - 1].as_str()
+}
+
+fn Unattended.exchange(mut h: Unattended, topic: str, content: str) -> Option<str> {
+    if topic == macro_forms.CAN_SHOW { return .Some("yes") }
+    if topic == macro_forms.SHOW {
+        if !h.forms.screen.take(content) { h.open = .Some("the form could not be read") }
+    } else if topic == macro_forms.WAIT || topic == macro_forms.NEXT {
+        return h.forms.next(topic == macro_forms.WAIT) catch { tool_core.Error { message } => { h.open = .Some(message); .None } }
+    }
+    // For text_width the workbook has a font-independent fallback.
+    .None
+}
+
+fn elapsed() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn Unattended.stopped(h: Unattended) -> bool needs { std.sys.Clock, tool_core.Host } {
+    h.open.is_some() || tool_core.Host.cancelled() || elapsed() >= h.started + vba.ASSISTANT.milliseconds
+}
+
+fn Unattended.reply(mut h: Unattended, request: vba.Request) -> vba.Reply needs { std.sys.Clock, tool_core.Host } {
+    match request {
+        .Message(m) => .Button(h.message(m))
+        .Question(q) => .Text(h.question(q))
+        .Print(line) => { h.printed.add(line); .Done }
+        .IsStopped => .Bool(h.stopped())
+        .Now => .Date(25_569.0 + std.sys.Clock.wall().ns.to_f64() / 86_400_000_000_000.0)
+        .Elapsed => .Count(elapsed())
+        .Sleep(ms) => {
+            let left = std.num.min(ms, vba.ASSISTANT.milliseconds)
+            while left > 0 && !h.stopped() {
+                let step = std.num.min(left, 50)
+                std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+                left -= step
+            }
+            .Done
+        }
+        .Exchange(topic, content) => .Text(h.exchange(topic, content))
+    }
+}
+
+fn Unattended.failure(h: Unattended, name: str, fault: vba.Fault) -> str {
+    let why = h.open ?? if fault.kind == .Stopped { "it was stopped" } else { fault.shown() }
+    "Nothing was saved. The macro $name did not finish: $why${h.sayings()}"
+}
+
+fn Unattended.run(mut h: Unattended, move bytes: Vec<u8>, file: str, name: str, seed: u64) -> sheet_macros.Outcome
+needs { std.sys.Clock, tool_core.Host } fails { vba.Fault } {
+    h.started = elapsed()
+    let out = sheet_macros.run_macro(move bytes, file, name, { (r: vba.Request) -> vba.Reply => h.reply(r) }, vba.ASSISTANT, seed)?
+    if h.stopped() { fail vba.Fault.stopped() }
+    out
+}

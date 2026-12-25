@@ -1,0 +1,22 @@
+namespace memory_tools
+
+test "memory slugs and folder keys match TypeScript" {
+    provide { std.sys.Host } {
+        if !(std.os.target() is .Windows) {
+            for (path, expected) in [
+                ("/srv/workspaces/My Project.md", "my-project-cea71bfdfbbf"),
+                ("/work/./Apps/../client/", "client-bd2a1720aaac"),
+                ("/", "workspace-8a5edab28263"),
+                ("/srv/__..__", "__..__-0d1c7a42ed85"),
+                ("/srv/Ünïcode Dir", "n-code-dir-3860836f7a31"),
+            ] { assert folder_key_for_workspace(path, "/unlikely-chat-root") == expected }
+        }
+        assert slugify_memory_name(" A..b__c--d.md ") == "a..b__c-d"
+        assert slugify_memory_name("x.md\u{0085}") == "x.md"
+        assert slugify_memory_name("日本語") == "memory"
+        assert listed_slug("foo.md.md") == .Some("foo.md")
+        assert listed_slug("MEMORY.MD") == .None
+        assert listed_slug("🚀") == .None
+        assert slugify("a b_c/9") == "a-b-c-9"
+    }
+}

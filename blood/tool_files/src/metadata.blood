@@ -1,0 +1,119 @@
+/// Access metadata belongs to the open source, not the live spelling of its name. Apply it only
+/// once all the new data has been written, so an inherited ACL cannot expose a partially written edit.
+namespace tool_files
+
+fn preserve(source: std.os.Fd, stage: std.os.Fd) needs { std.sys.Fs, FileSys } fails { tool_core.Error } {
+    if std.os.target() is .Windows { fail unsupported() }
+    let (old, new) = (raw(source)?, raw(stage)?)
+    try {
+        let (a, b) = (std.sys.zero_stat(), std.sys.zero_stat())
+        let _ = FileSys.status(old, mut a)?
+        let _ = FileSys.status(new, mut b)?
+        let mode = std.sys.stat_mode(a).to_u32()
+        if mode & 0o6000 != 0 { fail tool_core.error("Refusing to replace a set-id file.") }
+        if std.sys.stat_uid(a) != std.sys.stat_uid(b) || std.sys.stat_gid(a) != std.sys.stat_gid(b) {
+            let _ = FileSys.owner(new, std.sys.stat_uid(a), std.sys.stat_gid(a))?
+        }
+        std.sys.set_file_mode(stage, mode & 0o7777)?
+        if std.os.target() is .MacOs {
+            copy_acl(old, new)?
+            // COPYFILE_XATTR copies Finder information and resource forks, never the data fork.
+            let _ = FileSys.copy_file(old, new, 0, 4)?
+        }
+        if std.os.target() is .Linux { keep_attrs(old, new)? }
+    } catch {
+        std.os.Errno { code } => fail tool_core.error("Could not preserve file metadata: ${(std.os.Errno { code }).message()}"),
+        std.sys.IoError { kind, .. } => fail tool_core.error("Could not restore file permissions: ${kind.message()}"),
+        e => fail e,
+    }
+}
+
+/// __error returns the address of the calling thread’s errno. Copy precisely one int.
+priv fn last_error() -> i32 needs { FileSys } {
+    if !(std.os.target() is .MacOs) { return std.os.ENOTSUP }
+    let code: i32 = 0
+    let _ = FileSys.copy_error(mut code, FileSys.error_place(), 4)
+    code
+}
+
+priv fn copy_acl(old: i32, new: i32) needs { FileSys } fails { std.os.Errno } {
+    if !(std.os.target() is .MacOs) { return }
+    let acl = FileSys.acl_of(old)
+    if acl == 0 {
+        let code = last_error()
+        if code == std.os.ENOTSUP { return }
+        if code != std.os.ENOENT { fail std.os.Errno { code } }
+        // An empty list removes entries inherited from the parent after the old file was made.
+        let inherited = FileSys.acl_of(new)
+        if inherited == 0 {
+            let why = last_error()
+            if why == std.os.ENOENT { return }
+            fail std.os.Errno { code: why }
+        }
+        let _ = FileSys.free_acl(inherited)
+        acl = FileSys.empty_acl(0)
+        if acl == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+    }
+    defer { let _ = FileSys.free_acl(acl) }
+    let _ = FileSys.set_acl(new, acl)?
+}
+
+// Linux bounds one value and the name list at 64 KiB. Reuse two buffers, even with thousands
+// of names. Refuse a moving list rather than dropping attributes in the middle.
+priv const XATTR_BYTES: u64 = 65_536
+priv const ACL_ACCESS: str = "system.posix_acl_access"
+priv const NO_DATA: i32 = 61
+
+priv fn read_attribute(fd: i32, key: std.ffi.CStr, mut data: [u8]) -> Option<u64> needs { FileSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { return .None }
+    let n = FileSys.value(fd, key, mut data) catch {
+        e => if e.code == NO_DATA || e.code == std.os.ENOTSUP { return .None } else { fail e }
+    }
+    if n < 0 || n.to_u64() > data.len { fail std.os.Errno { code: std.os.ERANGE } }
+    .Some(n.to_u64())
+}
+
+priv fn keep_attrs(old: i32, new: i32) needs { FileSys } fails { tool_core.Error, std.os.Errno } {
+    if !(std.os.target() is .Linux) { return }
+    let keys = std.bytes.Bytes.new()
+    keys.resize(XATTR_BYTES, 0)
+    let n = FileSys.names(old, mut keys.slice_mut(0, XATTR_BYTES)) catch {
+        e => if e.code == std.os.ENOTSUP { return } else { fail e }
+    }
+    if n < 0 || n.to_u64() > keys.len() { fail tool_core.error("The attribute list changed during mutation.") }
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    a.resize(XATTR_BYTES, 0)
+    b.resize(XATTR_BYTES, 0)
+    let pos: u64 = 0
+    let first = true
+    while first || pos < n.to_u64() {
+        let name = ACL_ACCESS.clone()
+        if !first {
+            let end = std.bytes.find_byte(keys.view_of(), pos, n.to_u64(), 0)
+            if end == n.to_u64() { fail tool_core.error("Malformed extended attributes.") }
+            name = keys.to_str_range(pos, end) catch { std.Malformed { .. } => fail tool_core.error("Malformed extended attribute name.") }
+            pos = end + 1
+            if name == ACL_ACCESS { continue }
+        }
+        first = false
+        if name is "security.capability" | "security.ima" | "security.evm" {
+            fail tool_core.error("Refusing to transfer privileges or a signature to changed file contents.")
+        }
+        provide { std.mem.Arena } {
+            let key = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail tool_core.error("Invalid extended attribute name.") }
+            let want = read_attribute(old, key, mut a.slice_mut(0, XATTR_BYTES))?
+            let have = read_attribute(new, key, mut b.slice_mut(0, XATTR_BYTES))?
+            if want is .Some(bytes) {
+                // A label such as SELinux may be correct already but not settable by us.
+                if have != want || !std.bytes.eq(a.view_range(0, bytes), b.view_range(0, bytes)) {
+                    let _ = FileSys.set_value(new, key, a.view_range(0, bytes), 0)?
+                }
+            } else if name != ACL_ACCESS {
+                fail tool_core.error("File attributes changed during mutation.")
+            } else if have.is_some() {
+                let _ = FileSys.remove_value(new, key)?
+            }
+        }
+    }
+}

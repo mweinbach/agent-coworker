@@ -1,0 +1,106 @@
+/// The arguments, answer and decisions that all of Cowork's tools share.
+///
+/// Different from Rust on purpose:
+/// - The policy is made once when the turn starts. The tools can't grant each other more rights.
+/// - The harness answers through [[Host]]. Where nobody can answer, [[NoHost]] refuses approvals.
+/// - Every way of calling a tool goes through the same check of the arguments.
+namespace tool_core
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+pub fn error(message: str) -> Error { Error { message: message.clone() } }
+
+/// The harness supplies this for one turn. All paths here come from Cowork.
+pub struct Context {
+    pub cwd: str,
+    pub home: str,
+    pub cowork_home: str,
+    pub session_id: str,
+    pub call_id: str = "",
+    pub parent_call_id: Option<str> = .None,
+    pub dirs: Option<config.ConfigDirs> = .None,
+    pub policy: sandbox_core.Policy,
+    pub strictness: sandbox_core.Strictness = sandbox_core.Strictness {},
+    pub targets: Vec<str> = [],
+    pub read_roots: Vec<str> = [],
+    pub read_only: bool = false,
+    pub project: Option<str> = .None,
+    pub output: str = "",
+    pub uploads: str = "",
+    pub env: std.sys.EnvMap = std.sys.EnvMap.empty(),
+    pub provider: str = "",
+    pub model: str = "",
+    pub provider_options: std.json.Value = .Null,
+    pub supports_images: bool = false,
+    pub can_ask: bool = false,
+    pub is_root: bool = true,
+    pub builtin_dir: Option<str> = .None,
+    pub bundled_skills_dir: Option<str> = .None,
+    pub allowed_skills: Option<Vec<str>> = .None,
+    pub allowed_mcp_servers: Option<Vec<str>> = .None,
+    pub allowed_tools: Option<Vec<str>> = .None,
+    pub advanced_memory: bool = false,
+    pub enable_memory: bool = true,
+    pub memory_require_approval: bool = false,
+    pub sessions_root: Option<str> = .None,
+    pub workflows_enabled: bool = false,
+}
+
+/// One workspace, without the network or any of the user's own settings.
+pub fn Context.local(cwd: str, home: str) -> Context {
+    Context {
+        cwd: cwd.clone(), home: home.clone(), cowork_home: config.join(home, ".cowork"), session_id: "local",
+        output: config.join(cwd, "output"), uploads: config.join(cwd, "uploads"),
+        policy: .WorkspaceWrite { roots: [sandbox_core.Root { path: cwd.clone() }], network: false },
+    }
+}
+
+@derive(Eq)
+pub enum Output {
+    Text(str),
+    Json(std.json.Value),
+    Content(Vec<inference.ToolResultPart>),
+}
+
+pub struct Approval {
+    pub title: Option<str> = .None,
+    pub command: str,
+    pub reason: str,
+    pub category: Option<str> = .None,
+    pub detail: Option<str> = .None,
+    pub cwd: str,
+}
+
+/// Questions, approvals and events go to the session that owns a call, including calls from programs.
+pub shareable service Host {
+    fn before(name: str) -> Result<(), str>;
+    fn cancelled() -> bool;
+    fn approve(request: Approval) -> bool;
+    fn approve_file(path: str, reason: Option<str>) -> bool;
+    fn ask(questions: std.json.Value) -> Result<std.json.Value, str>;
+    fn emit(kind: str, data: std.json.Value);
+    fn stop_after_step();
+}
+
+pub layer NoHost: Host {
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { false }
+    fn approve(_request: Approval) -> bool { false }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("There is nobody to ask.") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+pub const ABORTED: str = "Tool call was not executed: the turn was interrupted."
+
+pub fn check_cancelled() needs { Host } fails { Error } {
+    if Host.cancelled() { fail error(ABORTED) }
+}
+
+pub fn before(name: str) needs { Host } fails { Error } {
+    check_cancelled()?
+    if Host.before(name) is .Err(message) { fail error(message) }
+    check_cancelled()?
+}

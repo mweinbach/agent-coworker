@@ -1,0 +1,75 @@
+/// CallToolResult examples from `mcp_host.rs`, including large answers that the common output policy must spill.
+namespace mcp_tools
+
+test "structured data wins over plain text, but only after validation" {
+    let schema = json(r#"{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}"#)
+    let correct = json(r#"{"content":[{"type":"text","text":"three"}],"structuredContent":{"count":3}}"#)
+    assert result(correct, .Some(schema.clone()), false)? == .Json(json(r#"{"count":3}"#))
+    let wrong = json(r#"{"content":[],"structuredContent":{"count":"not a number"}}"#)
+    let bad = try result(wrong, .Some(schema.clone()), false)
+    assert bad is .Err(e) && e.message.contains("outputSchema")
+    let error = json(r#"{"content":[{"type":"text","text":"boom"}],"isError":true,"structuredContent":{"count":"ignored on error"}}"#)
+    assert (try result(error, .Some(schema.clone()), false)).is_ok()
+    assert result(loose.object([("weird", loose.flag(true))]), .None, false)?.value() == json(r#"{"weird":true}"#)
+    assert result(json(r#"{"content":[]}"#), .None, false)? == .Text("")
+    let required_null = json(r#"{"content":[],"structuredContent":{"count":null}}"#)
+    assert (try result(required_null, .Some(schema.clone()), false)) is .Err(_)
+    let optional = json(r#"{"type":"object","properties":{"count":{"type":"integer"}}}"#)
+    assert (try result(required_null, .Some(optional), false)) is .Err(_)
+    assert result(json(r#"{"content":[{"type":"text","text":"literal"}],"structuredContent":null}"#), .Some(schema), false)? == .Text("literal")
+}
+
+test "mixed calls include text, inline images, omitted audio, links and embedded resources in order" {
+    let raw = json("""
+        {"content":[
+          {"type":"text","text":"see"},
+          {"type":"image","data":"aGk=","mimeType":"image/png"},
+          {"type":"resource_link","name":"a.txt","uri":"file:///a.txt","mimeType":"text/plain","description":"A note"},
+          {"type":"resource","resource":{"text":"B body","uri":"file:///b.txt"}},
+          {"type":"audio","data":"YQ==","mimeType":"audio/wav"},
+          {"type":"resource","resource":{"uri":"image://c","mimeType":"image/gif","blob":"Yw=="}},
+          {"type":"resource","resource":{"uri":"file:///d.zip","blob":"ZA=="}},
+          {"type":"other","weird":42}
+        ]}
+        """)
+    let rich = result(raw, .None, true)?
+    let parts = rich.parts()
+    assert parts.len() == 8 && parts[0] == .Text { text: "see" }
+    assert parts[1] == tool_core.image("image/png", "aGk=")
+    assert parts[2] == .Text { text: "Resource link: a.txt <file:///a.txt> (text/plain) — A note" }
+    assert parts[3] == .Text { text: "file:///b.txt:\nB body" } && parts[4] == .Text { text: "[audio (audio/wav) omitted]" }
+    assert parts[5] == tool_core.image("image/gif", "Yw==")
+    assert parts[6] == .Text { text: "[binary resource file:///d.zip (application/octet-stream) omitted]" }
+    assert parts[7] is .Text { text } && text.contains("weird")
+    let plain = result(raw, .None, false)?
+    assert !plain.contains_media()
+    assert plain is .Text(t) && t.contains("see\n[image (image/png) omitted") && t.contains("[binary resource image://c (image/gif) omitted]")
+}
+
+test "an image keeps structured content once, even when objects have different key order" {
+    let image = json(r#"{"type":"image","data":"aGk=","mimeType":"image/png"}"#)
+    let structured = json(r#"{"a":1,"b":[2,{"c":3}]}"#)
+    let raw = loose.object([("content", loose.list([image.clone()])), ("structuredContent", structured.clone())])
+    assert result(raw, .None, true)?.parts().len() == 2
+    assert result(raw, .None, false)? == .Json(structured.clone())
+    let same = mcp_core.text_part("{ \"b\": [2, { \"c\": 3 }],\n \"a\": 1 }")
+    let repeated = mcp_core.with_member(raw, "content", loose.list([image.clone(), same]))
+    let parts = result(repeated, .None, true)?.parts()
+    assert parts.len() == 2 && parts[1] is .Text { .. }
+    let rows = [loose.object([("id", loose.text("rec_$i")), ("label", loose.text("detected object"))]) for i in 0..2_000]
+    let big = loose.object([("rows", loose.list(rows))])
+    let kept = result(mcp_core.with_member(raw, "structuredContent", big), .None, true)?
+    assert kept.contains_media() && kept.parts().len() == 2 && kept.parts()[1] == .Text { text: big.encode() }
+}
+
+test "malformed and hostile results fail without indexing, guessing or fetching" {
+    for id in ["", "x", "mcp__", "mcp__s__", "mcp____a", "mcp__a__b__c", "x__a__x", "mcp__a__x__"] { assert !has_two_parts(id) }
+    let value = json(r#"{"ok":true}"#)
+    for _ in 0..70 { value = loose.list([value.clone()]) }
+    assert (try result(value, .None, true)).is_err()
+    let out = json(r#"{"content":[{"type":"image","data":"ABCD"}],"structuredContent":{}}"#)
+    let remote = json(r#"{"$ref":"https://outside.invalid/example.json"}"#)
+    assert (try result(out, .Some(remote), true)).is_err()
+    let rec = json(r##"{"type":"object","anyOf":[{"$ref":"#"},{"$ref":"#"}]}"##)
+    assert (try result(out, .Some(rec), true)).is_err()
+}

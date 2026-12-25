@@ -1,0 +1,205 @@
+/// One bounded, cancellable child conversation. The parent owns the channel and is the only
+/// place allowed to commit a journal record, settle a VM promise, charge costs or publish progress.
+namespace workflow_tools
+
+priv const WAIT_SLICE_MS: u64 = 120_000
+priv const MAX_ANSWER_BYTES: u64 = 8 * 1024 * 1024
+
+struct Job {
+    ticket: u64,
+    position: u64,
+    label: str,
+    call: Call,
+    spilled: Option<str> = .None,
+}
+
+enum Event {
+    Started { index: u64, id: str },
+    Spilled(str),
+    Finished(Done),
+}
+
+struct Done {
+    ticket: u64,
+    position: u64,
+    cost: Option<f64>,
+    result: Result<std.json.Value, tool_core.Error>,
+}
+
+priv bundle ChildEffects = { std.sys.Fs, std.sys.Clock, tool_core.Host, agent_tools.AgentControl, std.tasks.Tasks }
+
+fn deadline_after(start: u64, ms: u64) -> u64 {
+    if ms > (std.u64.MAX - start) / 1_000_000 { std.u64.MAX } else { start + ms * 1_000_000 }
+}
+
+fn interrupted() -> bool needs { tool_core.Host } { std.tasks.scope_cancelled() || tool_core.Host.cancelled() }
+
+priv struct Child {
+    label: str,
+    deadline: u64,
+    id: str = "",
+    cost: Option<f64> = .None,
+}
+
+priv fn Child.left(c: Child) -> u64 needs { tool_core.Host, std.sys.Clock } fails { tool_core.Error } {
+    if interrupted() { fail tool_core.error("workflow cancelled") }
+    let now = std.sys.Clock.now()
+    if now >= c.deadline {
+        let who = if c.id == "" { "\"${c.label}\"" } else { c.id.clone() }
+        fail tool_core.error("agent $who timed out")
+    }
+    c.deadline - now
+}
+
+priv fn Child.one(c: Child) -> std.json.Value { loose.object([("agentId", loose.text(c.id))]) }
+
+priv fn Child.action(c: Child, ctx: tool_core.Context, action: agent_tools.AgentAction, params: std.json.Value) -> std.json.Value
+    needs { ChildEffects } fails { tool_core.Error } {
+    let _ = c.left()?
+    tool_core.before(action.name())?
+    let value = agent_tools.child(ctx, action, params)?
+    let _ = c.left()?
+    value
+}
+
+priv fn Child.wait(c: Child, ctx: tool_core.Context) -> str needs { ChildEffects } fails { tool_core.Error } {
+    loop {
+        let left_ns = c.left()?
+        let slice = std.num.clamp(left_ns / 1_000_000, 1, WAIT_SLICE_MS)
+        let waited = c.action(ctx, .Wait, loose.object([
+            ("agentIds", loose.list([loose.text(c.id)])), ("timeoutMs", std.json.Value.from_u64(slice)),
+            ("mode", loose.text("all")), ("includeFinalMessage", loose.flag(true)),
+        ]))?
+        if waited.get_view("timedOut") is .Some(.Bool { value: true }) {
+            // An immediately timed-out harness must yield instead of looping at 100% CPU.
+            let now = std.sys.Clock.now()
+            if now < c.deadline && c.deadline - now > left_ns - std.num.min(left_ns, 1_000_000) {
+                std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => fail tool_core.error("workflow cancelled") }
+            }
+            continue
+        }
+        let exec = state_for(waited, "agents", c.id, "executionState")
+        if exec == "errored" { fail tool_core.error("agent ${c.id} errored") }
+        let final_text = state_for(waited, "inspections", c.id, "latestAssistantText").trim()
+        if final_text.len() > MAX_ANSWER_BYTES { fail tool_core.error("agent ${c.id} exceeded the workflow answer limit") }
+        if !final_text.is_empty() { return final_text }
+        if exec == "closed" { fail tool_core.error("agent ${c.id} closed without producing a result") }
+        fail tool_core.error("agent ${c.id} returned no output")
+    }
+    ""
+}
+
+priv fn state_for(answer: std.json.Value, key: str, id: str, field: str) -> str {
+    if answer.get_view(key) is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if loose.string_at(items[i], "agentId") == .Some(id.clone()) { return loose.string_at(items[i], field) ?? "" }
+        }
+    }
+    ""
+}
+
+priv fn checked_result(schema: std.json.Value, text: str) -> js_vm.SchemaValidation fails { tool_core.Error } {
+    js_vm.validate_against_json_schema(schema, js_vm.extract_result_envelope(.Some(text.clone()))) catch {
+        js_vm.JournalError { message } => fail tool_core.error(message)
+    }
+}
+
+priv fn Child.finish(c: Child, ctx: tool_core.Context, call: Call) -> std.json.Value needs {
+    ChildEffects
+} fails { tool_core.Error } {
+    let answer = c.wait(ctx)?
+    let .Some(schema) = call.opts.schema else { return loose.text(answer) }
+    let first = checked_result(schema, answer)?
+    if first is .Ok { value } { return value.clone() }
+    // Exactly one repair, on the same session, schema and original deadline.
+    let repair = js_vm.build_repair_instruction(first.issues())
+    let _ = c.action(ctx, .Send, loose.object([("agentId", loose.text(c.id)), ("message", loose.text(repair))]))?
+    let repaired = checked_result(schema, c.wait(ctx)?)?
+    if repaired is .Ok { value } { return value.clone() }
+    fail tool_core.error("agent \"${c.label}\" did not return a valid result: ${std.text.join(repaired.issues(), "; ")}")
+}
+
+/// Once a child is ours, cleanup is unconditional. The user or a sibling may have stopped
+/// the scope, which disallows model calls. The id here *only* comes from this run's Spawn.
+priv fn Child.close(c: Child, ctx: tool_core.Context) needs { agent_tools.AgentControl } {
+    if c.id.is_empty() { return }
+    let _ = agent_tools.AgentControl.call(agent_tools.AgentRequest {
+        session_id: ctx.session_id.clone(), action: .Close, args: c.one(), policy: ctx.policy.clone(),
+        strictness: ctx.strictness,
+    })
+}
+
+priv fn Child.inspect(c: Child, ctx: tool_core.Context) -> Option<f64> needs { ChildEffects } {
+    let .Ok(data) = try c.action(ctx, .Inspect, c.one()) else { return .None }
+    let .Some(usage) = data.get_view("sessionUsage") else { return .None }
+    let .Some(raw) = usage.get_view("estimatedTotalCostUsd") else { return .None }
+    let .Some(cost) = raw.as_f64() else { return .None }
+    if std.f64.is_finite(cost) && cost >= 0.0 { .Some(cost) } else { .None }
+}
+
+priv fn Child.work(
+    mut c: Child, ctx: tool_core.Context, job: Job, events: std.sync.Channel<Event>,
+) -> std.json.Value needs { ChildEffects } fails { tool_core.Error } {
+    let _ = c.left()?
+    let message = if job.call.opts.schema is .Some(s) {
+        "${job.call.prompt}\n${js_vm.build_schema_instruction(s)}"
+    } else { job.call.prompt.clone() }
+    let spawn = spawn_args(job.call, c.label, message, job.spilled)
+    tool_core.before(agent_tools.AgentAction.Spawn.name())?
+    let raw = if job.call.opts.schema.is_some() {
+        agent_tools.workflow_spawn(ctx, spawn, js_vm.build_schema_system_instruction())?
+    } else { agent_tools.child(ctx, .Spawn, spawn)? }
+    let .Some(agent) = loose.text_at(raw, "agentId") else { fail tool_core.error("spawn_agent returned no agentId") }
+    if agent.len() > 512 { fail tool_core.error("spawn_agent returned an invalid agentId") }
+    c.id = agent
+    let _ = events.try_send(.Started { index: job.position, id: c.id.clone() })
+    let result = try c.finish(ctx, job.call)
+    c.cost = c.inspect(ctx)
+    match result {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+}
+
+priv fn limited(state: std.sync.Mutex<Child>, ctx: tool_core.Context, job: Job, events: std.sync.Channel<Event>) -> Result<std.json.Value, tool_core.Error> needs { ChildEffects } {
+    state.with { mut actor => try actor.work(ctx, job, events) }
+}
+
+fn work(ctx: tool_core.Context, job: Job, events: std.sync.Channel<Event>) -> Done needs { ChildEffects } {
+    let timeout = job.call.opts.timeout_ms
+    let state = std.sync.Mutex.new(Child { label: job.label.clone(), deadline: deadline_after(std.sys.Clock.now(), timeout) })
+    let result: Result<std.json.Value, tool_core.Error> = try {
+        with_timeout(std.time.millis(timeout.to_i64())) { limited(state, ctx, job, events) }
+    } catch {
+        std.tasks.Timeout {} => {
+            let who = state.with { c => if c.id.is_empty() { "\"${job.label}\"" } else { c.id.clone() } }
+            .Err(tool_core.error("agent $who timed out"))
+        }
+    }
+    let actor = std.sync.Mutex.into_inner(move state)
+    actor.close(ctx)
+    Done { ticket: job.ticket, position: job.position, cost: actor.cost, result }
+}
+
+priv fn execute(ctx: tool_core.Context, mut job: Job, events: std.sync.Channel<Event>) -> Done needs { Effects } {
+    if job.call.chars > INLINE_CHARS {
+        let (msg, rel, note) = spill(ctx, job.call, job.label) catch {
+            tool_core.Error { message } => return Done {
+                ticket: job.ticket, position: job.position, cost: .None, result: .Err(tool_core.error(message)),
+            }
+        }
+        job.call.prompt = msg
+        job.spilled = .Some(rel)
+        let _ = events.try_send(.Spilled(move note))
+    }
+    work(ctx, job, events)
+}
+
+fn worker(ctx: tool_core.Context, incoming: std.sync.Channel<Job>, events: std.sync.Channel<Event>) needs { Effects } {
+    loop {
+        let .Ok(job) = try incoming.recv() else { return }
+        if interrupted() { return }
+        let done = execute(ctx, mut job, events)
+        if events.try_send(.Finished(move done)).is_err() { return }
+    }
+}

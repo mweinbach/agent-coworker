@@ -1,0 +1,114 @@
+/// The caller applies tool_core.before and tool_core.validate for every route, including code mode.
+namespace office_tools
+
+/// No rendering backend, editor or PDF exporter can open a path. The operation-specific loaders
+/// pass along only bytes obtained from tool_files. The bundled font book includes embedded faces.
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } fails { tool_core.Error } {
+    tool_core.check_shape(args)?
+    tool_core.check_cancelled()?
+    no_privileges(args)?
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.Tasks.Deterministic } {
+        let fonts = text_fonts()
+        match name {
+            "doc_create" => create_word(ctx, args, mut fonts)?
+            "sheet_create" => write_sheet(ctx, args, true, mut fonts)?
+            "sheet_edit" => write_sheet(ctx, args, false, mut fonts)?
+            "slides_create" => create_slides(ctx, args, mut fonts)?
+            "doc_edit" | "slides_edit" => {
+                let file = tool_core.required(args, "file")?
+                let output = output_of(args)?
+                if name == "doc_edit" {
+                    documents.check_edit_names(file, output) catch { documents.Error { message, .. } => fail tool_core.error(message) }
+                } else {
+                    presentations.check_edit_names(file, output) catch { presentations.Error { message, .. } => fail tool_core.error(message) }
+                }
+                let own = source_file(ctx, file, name, output)?
+                if name == "doc_edit" {
+                    own.unlock_as(.Word)?
+                    edit_word(ctx, own, args, mut fonts)?
+                } else {
+                    if own.in_place { presentations.check_in_place(own.bytes, own.path) catch { presentations.Error { message, .. } => fail tool_core.error(message) } }
+                    own.unlock_as(.Slides)?
+                    edit_slides(ctx, own, args, mut fonts)?
+                }
+            }
+            "office_to_pdf" => to_pdf(ctx, args, mut fonts)?
+            "doc_read" | "doc_render" | "sheet_read" | "sheet_render" | "slides_read" | "slides_render" => {
+                let file = tool_core.required(args, "file")?
+                let own = source_file(ctx, file, "", .None)?
+                let family: Family = match name { "doc_read" | "doc_render" => .Word, "sheet_read" | "sheet_render" => .Book, _ => .Slides }
+                own.unlock_as(family)?
+                read_or_draw(ctx, name, args, own, mut fonts)?
+            }
+            _ => fail tool_core.error("There is no Office tool named '$name'.")
+        }
+    }
+}
+
+fn read_or_draw(
+    ctx: tool_core.Context, name: str, args: std.json.Value, move own: BookSource, mut fonts: drawing_text.TextFonts,
+) -> tool_core.Output needs { std.sys.Clock, std.tasks.Tasks, drawing_fonts.FontFiles, tool_core.Host } fails { tool_core.Error } {
+    let progress = office_files.Progress.new()
+    let out = try {
+        match name {
+            "doc_read" => {
+                let request = documents.ReadRequest {
+                    block: text_arg(args, "block"), start: loose.count_at(args, "start"), count: loose.count_at(args, "count"),
+                    pages: text_arg(args, "pages"),
+                    options: documents.ReadOptions { formatting: flag(args, "formatting"), comments: flag(args, "comments"), changes: flag(args, "changes") },
+                }
+                let answer = documents.read_file(mut fonts, own.bytes, own.path, request, progress)?
+                file_text(with_notes(answer, own.notes))
+            }
+            "slides_read" => {
+                let request = presentations.ReadRequest {
+                    slides: text_arg(args, "slides"), from: loose.count_at(args, "from"), check: flag(args, "check"),
+                    options: presentations.ReadOptions { formatting: flag(args, "formatting") },
+                }
+                let answer = presentations.read_file(mut fonts, own.bytes, request, today(), progress)?
+                file_text(with_notes(answer.encode(), own.notes))
+            }
+            "sheet_read" => {
+                let show: sheet_parts.GridText = match text_arg(args, "show") ?? "values" {
+                    "values" => .Values
+                    "formulas" => .Formulas
+                    "raw" => .Raw
+                    _ => fail tool_core.error("Choose 'values', 'formulas', or 'raw' for 'show'.")
+                }
+                let question = workbooks.Question {
+                    range: text_arg(args, "range"), sheet: text_arg(args, "sheet"), find: text_arg(args, "find"),
+                    with_formats: flag(args, "formats"), show,
+                }
+                let opened = workbooks.open(move own.bytes, own.path, clock(), progress)?
+                let answer = workbooks.answer(opened.book, question)?
+                if question.range.is_none() && question.sheet.is_none() && question.find.is_none() && opened.has_macros() {
+                    answer.push("\nThe file has macros. sheet_macros shows them.")
+                }
+                file_text(with_notes(answer, own.notes))
+            }
+            _ => draw(ctx, name, args, move own, mut fonts, progress)?
+        }
+    } catch {
+        presentations.Error { message, .. } => fail tool_core.error(message)
+        documents.Error { message, .. } => fail tool_core.error(message)
+        workbooks.Error { message } => fail tool_core.error(message)
+        tool_core.Error { message } => fail tool_core.error(message)
+    }
+    tool_core.check_cancelled()?
+    out
+}
+
+/// Creation APIs read the fields of the document, not the tool's output path.
+fn without_output(args: std.json.Value) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = args else { return .Null }
+    let out = std.json.object()
+    for i in 0..keys.len() { if keys[i] != "output" { out.push(keys[i], values[i]) } }
+    out.finish()
+}
+
+fn operations_of(args: std.json.Value) -> view std.json.Value fails { tool_core.Error } {
+    let .Some(list) = args.get_view("operations") else { fail tool_core.error("'operations' is required.") }
+    if !list.is_array() || list.len() == 0 { fail tool_core.error("'operations' must list at least one operation.") }
+    list
+}

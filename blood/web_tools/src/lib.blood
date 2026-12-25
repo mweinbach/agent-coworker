@@ -1,0 +1,72 @@
+/// web_tools ports webFetch and webSearch from crates/cowork-tools/src/web.rs.
+///
+/// Call [[includes_custom_web_search]] when registering tools and [[prepare]] before validating
+/// webSearch. Both are parallel reads. As for any tool, run the host hook and validate its schema
+/// before [[run]]. Downloads go through tool_files, including its write and approval checks.
+///
+/// Different from Rust on purpose:
+/// - The harness supplies an explicit snapshot of saved tool keys and accounts for each successful
+///   search through [[SearchHost]]. There is no global store, environment, proxy or HTTP pool.
+/// - Every network hop, including a search request, has a fresh set of checked addresses. Search
+///   never follows redirects. Only a trusted search setting may name a loopback server.
+/// - For DNS pinning, HTTPS uses model_http.BloodTls on every platform. The Apple layer would do a
+///   separate lookup. Blood TLS supports TLS 1.3 only and is unaudited. A system DNS lookup already
+///   in progress may outlast cancellation or the deadline.
+/// - The first main, article or body is read with office_html's bounded document reader. Markdown
+///   is for reading. It can differ in spacing, tables, links and malformed markup. The request asks
+///   for identity encoding. Unknown compressed content is refused. Text is decoded as lossy UTF-8.
+/// - Web input is capped at 5 MiB, downloads at 50 MiB. Inline text defaults to 30,000 Unicode
+///   characters with an explicit maximum of 200,000. Five redirects and 1,000 download names at most.
+namespace web_tools
+
+/// Rust omits the local tool where the provider already does the search for the model.
+pub fn includes_custom_web_search(ctx: tool_core.Context) -> bool {
+    if !(ctx.provider is "google" | "codex-cli") { return true }
+    let options = config_core.object_of(ctx.provider_options) ?? Map.new()
+    if ctx.provider == "google" { return !config_core.google_native_web_search(options) }
+    (config_core.codex_web_search_backend(options) ?? .Native) != .Native
+}
+
+/// Like Rust's raw arguments, including aliases. A canonical field always wins.
+pub fn prepare(name: str, args: std.json.Value) -> std.json.Value {
+    if name != "webSearch" || !args.is_object() { return args.clone() }
+    let out = std.json.object()
+    if args is .Object { keys, values } {
+        if keys.len() != values.len() { return args.clone() }
+        for i in 0..keys.len() { out.push(keys[i], values[i]) }
+    }
+    let used_query = false
+    for (key, alias) in [
+        ("query", "q"), ("query", "searchQuery"), ("query", "text"), ("query", "prompt"),
+        ("maxResults", "numResults"), ("searchType", "search_type"), ("includeImages", "include_images"),
+    ] {
+        if args.get_view(key).is_some() { continue }
+        if key == "query" && used_query { continue }
+        if args.get_view(alias) is .Some(v) {
+            out.push(key, v)
+            if key == "query" { used_query = true }
+        }
+    }
+    out.finish()
+}
+
+fn allowed(ctx: tool_core.Context, name: str) needs { tool_core.Host } fails { tool_core.Error } {
+    if !ctx.policy.allows_network() { fail tool_core.error("Network access is disabled by the active sandbox policy.") }
+    if name == "webSearch" && !includes_custom_web_search(ctx) { fail tool_core.error("Use the provider's native search in this turn.") }
+    interrupted(name)?
+}
+
+fn interrupted(name: str) needs { tool_core.Host } fails { tool_core.Error } {
+    if tool_core.Host.cancelled() || std.tasks.scope_cancelled() { fail tool_core.error("${name} aborted.") }
+}
+
+/// Expects [[prepare]] and tool_core.validate to have run. The session supplies SearchHost and
+/// tool_core.Host, the program supplies std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys,
+/// std.tasks.PoolTasks and the relevant services of std.sys.Host.
+pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output needs { Fetch, SearchHost } fails { tool_core.Error } {
+    match name {
+        "webFetch" => fetch(ctx, args)?
+        "webSearch" => search(ctx, args)?
+        _ => fail tool_core.error("Unknown web tool.")
+    }
+}

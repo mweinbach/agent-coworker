@@ -1,0 +1,92 @@
+/// System interfaces not on std.sys.Fs. A program provides [[FileSys]] like std.sys.Host.
+/// The only descriptors we pass are live while the call runs, and issued by SystemFs.
+namespace tool_files
+
+@repr(C)
+priv struct PathBuffer { bytes: [u8; 1024] }
+
+pub shareable extern service FileSys {
+    @target(os: "macos")
+    priv fn get_path(fd: i32, command: i32, ...mut out: PathBuffer) -> i32 fails { std.os.Errno } = "fcntl";
+    @target(os: "macos")
+    priv fn entries(fd: i32, mut out: [u8], mut base: std.sys.DirSeek) -> i64 fails { std.os.Errno } = "__getdirentries64";
+    @target(os: "linux")
+    priv fn dents(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "getdents64";
+
+    @target(os: "macos", os: "linux")
+    priv fn open_at(dir: i32, name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    @target(os: "macos", os: "linux")
+    priv fn mkdir_at(dir: i32, name: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
+    @target(os: "macos", os: "linux")
+    priv fn unlink_at(dir: i32, name: std.ffi.CStr, how: i32) -> i32 = "unlinkat";
+    @target(os: "macos", os: "linux")
+    priv fn rename_at(dir: i32, name: std.ffi.CStr, parent: i32, target: std.ffi.CStr) -> i32 fails { std.os.Errno } = "renameat";
+    @target(os: "macos", os: "linux")
+    priv fn link_at(dir: i32, name: std.ffi.CStr, parent: i32, target: std.ffi.CStr, how: i32) -> i32 fails { std.os.Errno } = "linkat";
+    @target(os: "macos", os: "linux")
+    priv fn stat_at(dir: i32, name: std.ffi.CStr, mut data: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    @target(os: "macos", os: "linux")
+    priv fn status(fd: i32, mut data: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    @target(os: "macos", os: "linux")
+    priv fn owner(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
+
+    @target(os: "macos")
+    priv fn copy_file(old: i32, new: i32, state: u64, what: u32) -> i32 fails { std.os.Errno } = "fcopyfile";
+    @target(os: "macos")
+    priv fn acl_of(fd: i32) -> u64 = "acl_get_fd";
+    @target(os: "macos")
+    priv fn empty_acl(n: i32) -> u64 = "acl_init";
+    @target(os: "macos")
+    priv fn set_acl(fd: i32, acl: u64) -> i32 fails { std.os.Errno } = "acl_set_fd";
+    @target(os: "macos")
+    priv fn free_acl(acl: u64) -> i32 = "acl_free";
+    @target(os: "macos")
+    priv fn error_place() -> std.ffi.Ptr<i32> = "__error";
+    @target(os: "macos")
+    priv fn copy_error(mut value: i32, source: std.ffi.Ptr<i32>, count: u64) -> u64 = "memcpy";
+
+    @target(os: "linux")
+    priv fn names(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "flistxattr";
+    @target(os: "linux")
+    priv fn value(fd: i32, name: std.ffi.CStr, mut out: [u8]) -> i64 fails { std.os.Errno } = "fgetxattr";
+    @target(os: "linux")
+    priv fn set_value(fd: i32, name: std.ffi.CStr, data: [u8], flags: i32) -> i32 fails { std.os.Errno } = "fsetxattr";
+    @target(os: "linux")
+    priv fn remove_value(fd: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "fremovexattr";
+}
+
+fn raw(fd: std.os.Fd) -> i32 needs { std.sys.Fs } fails { tool_core.Error } {
+    if std.sys.Fs.native_fd(fd).is_none() { fail tool_core.error("A native file descriptor is required.") }
+    fd.borrow().raw_fd()
+}
+
+fn real_name(fd: std.os.Fd) -> str needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    let unverified = tool_core.error("Could not verify the opened file's real path.")
+    let n = raw(fd)?
+    if std.os.target() is .MacOs {
+        let out = PathBuffer { bytes: [0; 1024] }
+        let _ = FileSys.get_path(n, 50, mut out) catch { std.os.Errno { .. } => fail unverified }
+        let end = std.bytes.find_byte(out.bytes, 0, 1024, 0)
+        if end == 0 || end == 1024 { fail unverified }
+        return std.bytes.to_str(out.bytes[0..end]) catch { std.Malformed { .. } => fail unverified }
+    }
+    if std.os.target() is .Linux {
+        let path = std.sys.Fs.read_link("/proc/self/fd/$n") catch { std.sys.IoError { .. } => fail unverified }
+        if !path.starts_with("/") || path.ends_with(" (deleted)") { fail unverified }
+        return path
+    }
+    fail unverified
+}
+
+/// Reads at most 64 KiB of names per call. Blood's Fs.list allocates the entire directory before returning.
+fn names_block(fd: std.os.Fd, mut out: [u8], mut base: std.sys.DirSeek) -> u64 needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    let n = raw(fd)?
+    let count: i64 = 0
+    if std.os.target() is .MacOs {
+        count = FileSys.entries(n, mut out, mut base) catch { e => fail tool_core.error(e.message()) }
+    } else if std.os.target() is .Linux {
+        count = FileSys.dents(n, mut out) catch { e => fail tool_core.error(e.message()) }
+    } else { fail tool_core.error("Cannot list a folder safely on this platform.") }
+    if count < 0 || count.to_u64() > out.len { fail tool_core.error("Malformed folder listing.") }
+    count.to_u64()
+}

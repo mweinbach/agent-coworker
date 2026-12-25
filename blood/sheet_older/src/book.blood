@@ -309,7 +309,7 @@ pub fn Book.add_part(mut book: Book, name: str, kind: str, content: [u8]) {
     book.types.insert(name.clone(), kind.clone())
 }
 
-fn Book.add_packed(mut book: Book, name: str, kind: str, move content: office_files.Packed) requires content.is_closed {
+fn Book.add_packed(mut book: Book, name: str, kind: str, move content: office_files.Packed) requires content.closed() {
     book.package.set_packed(name, content)
     book.types.insert(name.clone(), kind.clone())
 }

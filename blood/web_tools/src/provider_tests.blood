@@ -1,0 +1,128 @@
+namespace web_tools
+
+/// The turn ledger receives just the bill and the call id, including companion purchases.
+priv layer Metered(move ledger: std.sync.Shared<std.sync.Mutex<Vec<SearchUsage>>>): SearchHost {
+
+    fn keys() -> config.ToolApiKeys { config.ToolApiKeys { exa: .Some("fake-exa"), parallel: .Some("fake-par"), perplexity: .Some("fake-pplx") } }
+    fn record(usage: SearchUsage) -> Result<(), str> {
+        ledger.with_mutex { mut rows => rows.push(usage.clone()) }
+        .Ok(())
+    }
+}
+
+priv fn simulated_service(mut caller: model_http.Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(req) = caller.head() ?? .None else { return }
+    let body = caller.body(8192) ?? []
+    let .Ok(payload) = try std.json.Value.parse_bytes(body) else { return }
+    let can_read = req.method == .Post && req.header("content-type") == .Some("application/json")
+    if !can_read { return }
+    match req.path {
+        "/exa" => {
+            if req.header("x-api-key") != .Some("fake-exa") || loose.count_at(payload, "numResults") != .Some(10) { return }
+            caller.answer(200, [], r#"{"costDollars":{"total":0.006},"results":[{"title":"Exa test"}]}"#)
+        }
+        "/parallel" => {
+            if req.header("x-api-key") != .Some("fake-par") || loose.string_at(payload, "objective") != .Some("latest news") { return }
+            caller.answer(200, [], r#"{"results":[{"title":"Parallel test","url":"https://public.example.test"}]}"#)
+        }
+        "/web" => {
+            if req.bearer() != .Some("fake-pplx") || loose.count_at(payload, "max_tokens_per_page") != .Some(1024) { return }
+            caller.answer(200, [], r#"{"results":[{"title":"Test page"}],"usage":{"cost_usd":0.01}}"#)
+        }
+        "/image" => {
+            if req.bearer() != .Some("fake-pplx") || loose.string_at(payload, "model") != .Some("fixture-model") { return }
+            if loose.string_at(payload, "input") == .Some("FAIL_IMAGES") {
+                caller.answer(200, [], r#"{"output":[{"type":"image_search_results","results":[],"error":"image_search_failed"}]}"#)
+                return
+            }
+            caller.answer(200, [], r#"{"usage":{"cost":{"total_cost":0.02}},"output":[{"type":"image_search_results","results":[
+                {"image_url":"https://img.fixture.test/abc.jpg","origin_url":"https://images.fixture.test/doc","width":1920,"height":1080,"title":"Golden Gate Bridge"}
+            ]}]}"#)
+        }
+        "/json-limit" => {
+            if caller.begin(200, [("content-type", "application/json")]) {
+                let block = std.text.repeat(" ", 524288)
+                for _ in 0..10 { if !caller.send(block) { return } }
+                let _ = caller.send("{}")
+                caller.finish()
+            }
+        }
+        "/invalid" => caller.answer(200, [], "bad JSON fake-pplx")
+        _ => caller.answer(500, [], "unexpected test path")
+    }
+}
+
+test "all four injectable endpoints, real POSTs and typed web, image and companion responses" {
+    provide { TestHost } {
+        let server = model_http.Loopback.open()?
+        defer server.close()
+        let local = "http://127.0.0.1:${server.port}"
+        let ctx = online()
+        ctx.call_id = "call-one"
+        ctx.env = std.sys.EnvMap.from([
+            ("COWORK_EXA_SEARCH_URL", "${local}/exa"), ("COWORK_PARALLEL_SEARCH_URL", "${local}/parallel"),
+            ("COWORK_PERPLEXITY_SEARCH_URL", "${local}/web"), ("COWORK_PERPLEXITY_AGENT_URL", "${local}/image"),
+            ("COWORK_PERPLEXITY_IMAGE_SEARCH_MODEL", "fixture-model"),
+        ])?
+        let asks = [
+            ("exa", search_args(r#"{"query":"contracts","includeImages":true}"#)?),
+            ("parallel", search_args(r#"{"text":"latest news"}"#)?),
+            ("perplexity", search_args(r#"{"query":"sunset","searchType":"image_search"}"#)?),
+            ("perplexity", search_args(r#"{"query":"test pictures","includeImages":true}"#)?),
+            ("perplexity", search_args(r#"{"query":"FAIL_IMAGES","includeImages":true}"#)?),
+            ("perplexity", search_args(r#"{"query":"FAIL_IMAGES","searchType":"image"}"#)?),
+            ("perplexity", search_args(r#"{"query":"mixed","includeDomains":["a.test"],"excludeDomains":["b.test"],"includeImages":true}"#)?),
+        ]
+        let ledger = std.sync.Shared.new_mutex<Vec<SearchUsage>>([])
+        defer std.sync.Shared.release_mutex(move ledger)
+        let all = provide { Metered(ledger.share()), std.sys.Dns.Memory } {
+            scope {
+                let server_task = fork { server.serve { mut caller => simulated_service(mut caller) } }
+                let got: Vec<Result<tool_core.Output, tool_core.Error>> = []
+                for (name, args) in asks {
+                    ctx.provider_options = loose.object([("webSearchProvider", loose.text(name))])
+                    got.push(try run(ctx, "webSearch", args))
+                }
+                for path in ["invalid", "json-limit"] {
+                    ctx.env = std.sys.EnvMap.from([("COWORK_PERPLEXITY_SEARCH_URL", "${local}/${path}")]) ?? std.sys.EnvMap.empty()
+                    got.push(try run(ctx, "webSearch", asks[1].1))
+                }
+                server_task.cancel()
+                got
+            }
+        }
+        let exa = all[0].clone()?.value()
+        assert loose.text_at(exa, "provider") == .Some("exa")
+        assert loose.count_at(exa, "count") == .Some(1) && loose.count_at(exa, "imageCount") == .Some(0)
+        assert exa.get_view("imageSearchNote").is_some()
+        let parallel = all[1].clone()?.value()
+        assert loose.text_at(parallel, "provider") == .Some("parallel")
+        let images = all[2].clone()?.value()
+        assert loose.text_at(images, "provider") == .Some("perplexity")
+        assert loose.text_at(images, "searchType") == .Some("image_search")
+        assert loose.text_at(images.get("results")?.at(0)?, "title") == .Some("Golden Gate Bridge")
+        let combined = all[3].clone()?.value()
+        assert loose.count_at(combined, "imageCount") == .Some(1)
+        assert loose.count_at(combined, "count") == .Some(1)
+        let partial = all[4].clone()?.value()
+        assert loose.count_at(partial, "count") == .Some(1)
+        assert loose.count_at(partial, "imageCount") == .Some(0)
+        assert partial.get("imageSearchError")?.encode().contains("image_search_failed")
+        assert all[5].is_err()
+        assert all[6].clone()?.value().get("imageSearchError")?.encode().contains("not both")
+        let .Err(malformed) = all[7] else { fail tool_core.error("accepted malformed JSON") }
+        assert !malformed.message.contains("fake-pplx")
+        let .Err(too_many) = all[8] else { fail tool_core.error("accepted oversized JSON") }
+        assert too_many.message.contains("5242880-byte limit")
+        let recorded = ledger.with_mutex { mut entries => entries.clone() }
+        assert recorded.len() == 9
+        let with_images: u64 = 0
+        let overall: f64 = 0.0
+        for item in recorded {
+            assert item.call_id == "call-one"
+            if item.image { with_images += 1 }
+            overall += item.cost_usd ?? 0.0
+        }
+        assert with_images == 4 && overall > 0.075 && overall < 0.077
+    }
+}

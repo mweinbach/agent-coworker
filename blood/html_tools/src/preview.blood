@@ -1,0 +1,141 @@
+/// The step 8 harness implements this with its offscreen helper. The tool never opens a window.
+namespace html_tools
+
+pub struct PreviewRequest {
+    pub html: str,
+    pub width: u32,
+    pub appearance: Option<str> = .None,
+    pub measure_widths: Vec<u32> = [],
+}
+
+pub struct ConsoleMessage { pub level: str, pub text: str }
+
+pub struct PreviewResponse {
+    pub width: u32,
+    pub content_height: u32,
+    pub captured_height: u32,
+    pub console_messages: Vec<ConsoleMessage> = [],
+    pub missing_images: Vec<str> = [],
+    pub screenshot_png: Vec<u8> = [],
+    pub screenshot_width: u32 = 0,
+    pub screenshot_height: u32 = 0,
+    pub heights: Vec<protocol.html_render.MeasuredHeight> = [],
+}
+
+/// Start a fresh, isolated helper with no page privileges, network, cookies, local files or inherited
+/// user settings. Never execute the page on Cowork's origin. A response must be bounded (32 MiB on the
+/// wire including base64). Honour task cancellation, hard-kill on timeout and limit concurrent helpers
+/// as in Cowork's server. Never put raw helper stderr, a page or the environment into an error.
+pub shareable service HtmlPreview {
+    fn preview(request: PreviewRequest) -> Result<PreviewResponse, str>;
+    fn measure_heights(html: str, widths: Vec<u32>) -> Vec<protocol.html_render.MeasuredHeight>;
+}
+
+/// Without a preview helper, render still publishes with the caller's estimated height.
+pub layer NoPreview: HtmlPreview {
+    fn preview(_request: PreviewRequest) -> Result<PreviewResponse, str> { .Err("unavailable") }
+    fn measure_heights(_html: str, _widths: Vec<u32>) -> Vec<protocol.html_render.MeasuredHeight> { [] }
+}
+
+priv const PREVIEW_NS: u64 = 8_000_000_000
+priv const MEASURE_NS: u64 = 6_000_000_000
+priv const POLL_NS: u64 = 20_000_000
+
+/// Like the server, use a separate scope for a helper so that a missed layout sample can't
+/// cancel a publication. A provider must cooperate: no language-level timeout can preempt WebKit.
+priv fn wait_for(both: std.tasks.CancelToken, limit: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock, tool_core.Host } {
+    let start = std.sys.Clock.now()
+    while !both.wait_timeout(POLL_NS) {
+        if tool_core.Host.cancelled() || std.sys.Clock.now() - start >= limit {
+            both.cancel()
+            return false
+        }
+    }
+    true
+}
+
+fn measure(page: str) -> Option<Vec<protocol.html_render.MeasuredHeight>>
+    needs { HtmlPreview, std.tasks.Tasks, std.sys.Clock, tool_core.Host } fails { tool_core.Error } {
+    alive()?
+    let dims = scope {
+        let both = std.tasks.scope_token()
+        let work = fork {
+            defer both.cancel()
+            HtmlPreview.measure_heights(page, [w for w in protocol.html_render.HTML_RENDER_MEASURE_WIDTHS])
+        }
+        let ready = wait_for(both, MEASURE_NS)
+        let got = work.join_ok()
+        if ready { got } else { [] }
+    }
+    alive()?
+    // At most 24 widths on the wire. Keep the first positive height for each width.
+    let pairs: Vec<protocol.html_render.MeasuredHeight> = []
+    for i in 0..std.num.min(dims.len(), protocol.html_render.HTML_RENDER_MAX_HEIGHTS) {
+        let m = dims[i]
+        if m.width > 0 && m.width <= 10_000 && m.height > 0 && m.height <= protocol.html_render.HTML_RENDER_MAX_FIT_HEIGHT
+            && !pairs.any({ p => p.width == m.width }) { pairs.push(m) }
+    }
+    if pairs.is_empty() { return .None }
+    pairs.sort()
+    .Some(pairs)
+}
+
+fn inspect(ctx: tool_core.Context, page: str, width: u32, appearance: Option<str>) -> tool_core.Output
+    needs { HtmlPreview, std.tasks.Tasks, std.sys.Clock, tool_core.Host } fails { tool_core.Error } {
+    alive()?
+    let result = scope {
+        let both = std.tasks.scope_token()
+        let work = fork {
+            defer both.cancel()
+            HtmlPreview.preview(PreviewRequest { html: page.clone(), width, appearance: appearance.clone() })
+        }
+        let ready = wait_for(both, PREVIEW_NS)
+        let got = work.join_ok()
+        if ready { got } else { Result.Err<PreviewResponse, str>("timed out") }
+    }
+    alive()?
+    match result {
+        .Ok(response) => summary(response, ctx.supports_images)?
+        .Err(why) => {
+            let message = match why {
+                "unavailable" => "html_preview is unavailable in this environment (currently macOS only). Call html_render directly with an estimated height."
+                "unsupported_platform" => "html_preview is currently only available on macOS. Call html_render directly with an estimated height."
+                _ => fail tool_core.error("HTML preview failed: ${clip(why, 512)}")
+            }
+            .Json(loose.object([("available", loose.flag(false)), ("message", loose.text(message))]))
+        }
+    }
+}
+
+priv fn summary(r: PreviewResponse, supports_images: bool) -> tool_core.Output fails { tool_core.Error } {
+    if r.width == 0 || r.width > protocol.html_render.HTML_RENDER_MAX_WIDTH || r.captured_height > protocol.html_render.HTML_RENDER_MAX_CAPTURE_HEIGHT
+        || r.screenshot_png.len() > 24 * 1024 * 1024 { fail tool_core.error("HTML preview failed: invalid or oversized capture.") }
+    let messages: Vec<std.json.Value> = []
+    for i in 0..std.num.min(r.console_messages.len(), protocol.html_render.HTML_RENDER_MAX_CONSOLE_MESSAGES) {
+        let msg = r.console_messages[i]
+        messages.push(loose.object([("level", loose.text(clip(msg.level, 32))), ("text", loose.text(clip(msg.text, protocol.html_render.HTML_RENDER_MAX_CONSOLE_CHARS)))]))
+    }
+    let o = std.json.object()
+    o.push("width", std.json.Value.from_u64(r.width.to_u64()))
+    o.push("contentHeight", std.json.Value.from_u64(r.content_height.to_u64()))
+    o.push("capturedHeight", std.json.Value.from_u64(r.captured_height.to_u64()))
+    o.push("consoleMessages", loose.list(messages))
+    if !r.missing_images.is_empty() {
+        let missing: Vec<std.json.Value> = []
+        for i in 0..std.num.min(r.missing_images.len(), 100) { missing.push(loose.text(clip(r.missing_images[i], 4_096))) }
+        o.push("missingImages", loose.list(missing))
+    }
+    if !supports_images { o.push("note", loose.text("This model does not support image input; screenshot omitted.")) }
+    let data = o.finish()
+    if !supports_images || r.screenshot_png.is_empty() { return .Json(move data) }
+    .Content([.Text { text: data.encode() }, tool_core.image("image/png", std.enc.base64_str(r.screenshot_png, .Standard))])
+}
+
+priv fn clip(s: str, limit: u64) -> str {
+    let i: u64 = 0
+    for _ in 0..limit {
+        if i == s.len() { break }
+        i += std.text.decode_char(s, i).len
+    }
+    s[0..i].clone()
+}

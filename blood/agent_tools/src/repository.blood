@@ -1,0 +1,141 @@
+/// Trusted workspace discovery and repository metadata for [[WorktreeService]].
+namespace agent_tools
+
+struct Repository {
+    root: str,
+    shared: str,
+    dot_stat: std.sys.Stat,
+    shared_stat: std.sys.Stat,
+    git: Git,
+}
+
+priv fn real_folder(path: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail tool_core.error("The workspace directory is unavailable.") }
+    let info = std.sys.Fs.lstat(real) catch { std.sys.IoError { .. } => fail tool_core.error("The workspace directory is unavailable.") }
+    if !(info.kind is .Dir) { fail tool_core.error("Expected a workspace folder.") }
+    config.canonicalize(real)
+}
+
+/// Do not let Git discover repositories in arbitrary parents, follow nested .git files out of
+/// the approved workspace or treat a bare folder as the source of a linked checkout.
+fn WorktreeService.repo(s: WorktreeService, ctx: tool_core.Context) -> Repository needs { GitHost } fails { tool_core.Error } {
+    if !can_write_repo(ctx, ctx.cwd) { fail tool_core.error("This session may not create Git worktrees.") }
+    let cwd = real_folder(ctx.cwd)?
+    let root = cwd.clone()
+    let boundary = config.canonicalize(ctx.project ?? ctx.cwd)
+    let limit = if config.is_inside(boundary, cwd) { boundary.clone() } else { cwd.clone() }
+    loop {
+        let dot = config.join(root, ".git")
+        if (try std.sys.Fs.lstat(dot)) is .Ok(st) {
+            if !can_write_repo(ctx, root) { fail tool_core.error("The repository root is outside this turn's write scope.") }
+            let shared = if st.kind is .Dir { dot.clone() } else { config.join(boundary, ".git") }
+            if config.has_link(shared) { fail tool_core.error("Git metadata may not be a link.") }
+            if !(st.kind is .File | .Dir) || (try std.sys.Fs.lstat(config.join(shared, "commondir"))).is_ok() {
+                fail tool_core.error("Cowork needs the registered main Git directory for this project.")
+            }
+            let g = Git.at(ctx, cwd, s.timeout_ms)?
+            let shared_stat = std.sys.Fs.lstat(shared) catch { std.sys.IoError { .. } => fail tool_core.error("Missing project Git directory.") }
+            let repo = Repository { root: root.clone(), shared: shared.clone(), dot_stat: st, shared_stat, git: Git.at(ctx, root, s.timeout_ms)? }
+            repo.check_paths()?
+            let top = g.probe("rev-parse --show-toplevel", ["rev-parse", "--show-toplevel"])?
+            if top != root && !config.same_path(root, top) { fail tool_core.error("Unexpected Git repository root.") }
+            let common = g.probe("rev-parse --git-common-dir", ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+            if !config.same_path(shared, common) { fail tool_core.error("Unrecognized shared Git directory.") }
+            return repo
+        }
+        if root == limit { break }
+        let .Ok(up) = (try std.path.parent(root)) else { break }
+        if up == "" || up == root || !config.is_inside(limit, up) { break }
+        root = up
+    }
+    fail tool_core.error("git rev-parse --show-toplevel failed: no Git repository in the registered project.")
+}
+
+/// Linked worktrees keep an absolute pointer to their own administration folder. Check the
+/// containing directory, the back-pointer and the common directory before using it as a write root.
+fn linked_admin(common: str, path: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    let dot = config.join(path, ".git")
+    let metadata = config.read_text_bounded(dot, 4096) catch { std.sys.IoError { .. } => fail tool_core.error("Invalid worktree metadata.") }
+    if !metadata.starts_with("gitdir: ") { fail tool_core.error("Invalid worktree Git directory.") }
+    let admin = metadata[8..].trim()
+    let parent = std.path.parent(admin) catch { NotFound => fail tool_core.error("Invalid worktree Git directory.") }
+    if parent != config.join(common, "worktrees") || !config.is_confined_below(common, admin) || config.has_link(admin) || config.canonicalize(admin) != admin {
+        fail tool_core.error("Worktree administrative data is outside the trusted project.")
+    }
+    let back = config.read_text_bounded(config.join(admin, "gitdir"), 4096) catch { std.sys.IoError { .. } => fail tool_core.error("Missing worktree back-pointer.") }
+    let up = config.read_text_bounded(config.join(admin, "commondir"), 4096) catch { std.sys.IoError { .. } => fail tool_core.error("Missing common Git directory.") }
+    if back.trim() != dot || up.trim() != "../.." { fail tool_core.error("Mismatched worktree registration.") }
+    admin
+}
+
+/// Writes are bound to the registered .git folder. A worktree made by this service can itself be
+/// the base of a fork. Any other .git file must be independently authorized by the server.
+fn Repository.check_paths(r: Repository) needs { std.sys.Fs } fails { tool_core.Error } {
+    let dot = config.join(r.root, ".git")
+    if config.has_link(dot) || config.has_link(r.shared) { fail tool_core.error("Git metadata moved.") }
+    let now = std.sys.Fs.lstat(dot) catch { std.sys.IoError { .. } => fail tool_core.error("The source Git directory moved.") }
+    let shared = std.sys.Fs.lstat(r.shared) catch { std.sys.IoError { .. } => fail tool_core.error("The project Git directory moved.") }
+    if !(shared.kind is .Dir) || now.file_id() != r.dot_stat.file_id() || shared.file_id() != r.shared_stat.file_id() {
+        fail tool_core.error("The source Git directory was replaced.")
+    }
+    if now.kind is .File { let _ = linked_admin(r.shared, r.root)? }
+    for name in ["refs/heads", "logs/refs/heads", "worktrees", "objects", "config"] {
+        let path = config.join(r.shared, name)
+        if !config.is_confined_below(r.shared, path) { fail tool_core.error("Git metadata must remain under the project's .git folder.") }
+    }
+}
+
+priv fn create_folder(path: str) needs { std.sys.Fs } fails { tool_core.Error } {
+    std.sys.Fs.create_dir_mode(path, config.PRIVATE_DIR_MODE) catch { std.sys.IoError { .. } => fail tool_core.error("Failed to reserve a private worktree folder.") }
+}
+
+priv fn managed_root(ctx: tool_core.Context, dest: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
+    let root = worktrees_root(ctx)
+    let home = config.canonicalize(ctx.cowork_home)
+    if home == "" || !std.path.is_abs(ctx.cowork_home) || config.has_link(root) || !config.is_confined_below(home, root) {
+        fail tool_core.error("The managed worktree folder may not contain links.")
+    }
+    config.ensure_private_dir(root) catch { std.sys.IoError { .. } => fail tool_core.error("Failed to create worktrees directory.") }
+    let real = real_folder(root)?
+    if !config.set_mode(real, 0o700) || real != root { fail tool_core.error("Can't secure the worktrees directory.") }
+    require_managed(real, dest)?
+    real
+}
+
+fn require_managed(root: str, path: str) needs { std.sys.Fs } fails { tool_core.Error } {
+    if !config.is_confined_below(root, path) || !config.is_strictly_inside(root, path) {
+        fail tool_core.error("Managed worktree path escaped ~/.cowork/worktrees")
+    }
+}
+
+/// Only a private empty directory may be supplied as a new worktree. A short slug and a fresh
+/// random id, independent of the branch name, keep user input out of directory names.
+priv fn Repository.reserve(r: Repository, root: str, path: str) -> Vec<str> needs { std.sys.Fs } fails { tool_core.Error } {
+    let roots = [path.clone()]
+    for part in ["refs/heads", "logs/refs/heads", "worktrees"] {
+        let dir = config.join(r.shared, part)
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail tool_core.error("Failed to prepare Git worktree metadata.") }
+        if !config.is_confined_below(r.shared, dir) { fail tool_core.error("Git metadata moved.") }
+        roots.push(dir)
+    }
+    create_folder(path)?
+    require_managed(root, path)?
+    roots
+}
+
+fn Repository.register_and_check_out(r: Repository, ctx: tool_core.Context, tree: CreatedWorktree) needs { GitHost } fails { tool_core.Error } {
+    // The user may have spent time reading the question. Recheck the write roots afterwards.
+    r.check_paths()?
+    let root = managed_root(ctx, tree.path)?
+    let rights = r.reserve(root, tree.path)?
+    // The command grants only a new branch. No -B or --force, even on retries.
+    let args = ["worktree", "add", "--no-checkout", "--quiet", "-b", tree.branch_name.clone(), "--", tree.path.clone(), tree.base_commit.clone()]
+    if (try r.git.run("worktree add", args, rights, .None, .None)) is .Err(e) {
+        let _ = config.removed(tree.path)
+        fail e
+    }
+    require_managed(root, tree.path)?
+    let admin = linked_admin(r.shared, tree.path)?
+    r.check_out(tree, admin)?
+    require_managed(root, tree.path)?
+}

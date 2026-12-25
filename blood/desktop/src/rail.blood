@@ -291,8 +291,9 @@ priv fn tab_menu(s: State) -> Vec<MenuItem> {
 fn file_pane(s: State, mut v: ui.View<Msg>, p: Paint) {
     let path = s.open_path()
     let full = s.screen == .Preview
-    let q = p.on(p.panel)
-    let bg = fill(mut v,p.panel)
+    let ground = if full { p.bg } else { p.panel }
+    let q = p.on(ground)
+    let bg = fill(mut v,ground)
     v.col("file",ui.Box { h: .Fill }) { mut v =>
         if path == "" || !s.file_shown() {
             v.col("wait",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>

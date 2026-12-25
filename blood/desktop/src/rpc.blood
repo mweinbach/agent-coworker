@@ -50,6 +50,7 @@ fn State.closed(mut s: State, reason: str) {
     s.pending_auth = false
     s.disconnect_for = ""
     s.extensions = Registry {}
+    s.pages.servers = ServersPage {}
     s.resources = Catalog {}
     if s.backups.writing() { s.info = "Backup change interrupted. Check the workspace and refresh before trying again." }
     s.backups = BackupPanel {}
@@ -312,10 +313,6 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         }
     }
     if resource_method(p.method) { s.resource_failed(p); return }
-    if extension_method(p.method) {
-        s.extension_failed(p,message)
-        return
-    }
     if p.method.starts_with("cowork/provider/auth/") {
         s.pending_auth = false
         s.error = "The provider could not complete that sign-in request. Check the server’s authentication settings."
@@ -334,7 +331,6 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if page_method(p.method) { s.page_result(p,v); return }
     if p.method == UPLOAD_METHOD { s.attachment_uploaded(p,get(v,"event")); return }
     if resource_method(p.method) { s.resource_result(p,v); return }
-    if extension_method(p.method) { s.extension_result(p,v); return }
     if p.thread != "" && p.thread != s.active { return }
     if p.thread != "" && p.stamp != s.generation { return }
     if p.method == "thread/read" && p.value.starts_with("usage-") { s.usage_read(p,v); return }

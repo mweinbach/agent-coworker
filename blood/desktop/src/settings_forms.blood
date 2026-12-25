@@ -60,7 +60,7 @@ fn pick(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, options: 
 fn check_box(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, enabled: bool, move msg: Msg) {
     let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0, hover_bg: if enabled { .Some(p.hover) } else { .None }, opacity: if enabled { 1.0 } else { 0.4 } })
     v.row(key,ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: hover, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
-        if enabled { v.on_click(move msg); v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },if on { "On" } else { "Off" }) }
+        if enabled { v.on_click(move msg); v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"") }
         tick(mut v,p,on)
         caption(mut v,"label",label,p.text,13.0,0,true)
     }
@@ -126,14 +126,16 @@ fn Pages.reset_text(mut o: Pages, name: str, value: str) {
 }
 
 /// Something in a list: its letters, its name with `marks` after it, a line about it, and controls that are `needs` wide.
-/// The controls go below the words in a narrow window.
-fn item_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Vec<(str,Hue)>, needs: f32, controls: |mut ui.View<Msg>| -> ()) {
+/// The controls go below the words in a narrow window. `open` is for a click on the words.
+fn item_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Vec<(str,Hue)>, needs: f32, move open: Option<Msg> = .None, controls: |mut ui.View<Msg>| -> ()) {
     let (name,about) = words
     let whole = page_width(v)
     let below = whole-needs < 300.0
     let width = whole-16.0-44.0-if below { 0.0 } else { needs+12.0 }
     let outer = if below { v.open_col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0,12.0) }) } else { v.open_row(key,ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0,12.0) }) }
-    v.row("words",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+    let style = if open.is_some() { v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 8.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) }) } else { ui.Box {}.style }
+    v.row("words",ui.Box { style, gap: 12.0, align: .Center }) { mut v =>
+        if open is .Some(msg) { v.on_click(msg.clone()) }
         monogram(mut v,p,"mark",name)
         v.col("text",ui.Box { gap: 2.0 }) { mut v =>
             name_flow(mut v,p,name,marks,width)
@@ -159,7 +161,7 @@ fn name_flow(mut v: ui.View<Msg>, p: Paint, name: str, marks: Vec<(str,Hue)>, wi
     v.col("names",ui.Box { gap: 4.0 }) { mut v =>
         for i in 0..rows.len() {
             v.row_ix(i,ui.Box { h: .Fixed { pt: 21.0 }, gap: 8.0, align: .Center }) { mut v =>
-                if i == 0 { caption(mut v,"name",name,p.text,14.0,0,full >= width) }
+                if i == 0 && name != "" { caption(mut v,"name",name,p.text,14.0,0,full >= width) }
                 for k in rows[i] { badge(mut v,p,"mark-$k",marks[k].0,marks[k].1) }
             }
         }
@@ -204,7 +206,3 @@ test "initials and typed forms" {
     o.fill("name","Bo")
     assert o.text("name") == "Anna" && o.changed("name")
 }
-
-// Until Tool Access has its page.
-fn State.server_names(s: State) -> Vec<str> { let out: Vec<str> = []; for e in s.resources.entries { out.push(e.id.clone()) }; out }
-fn State.skill_names(s: State) -> Vec<str> { let out: Vec<str> = []; for e in s.extensions.skills { if e.enabled { out.push(e.title.clone()) } }; out }

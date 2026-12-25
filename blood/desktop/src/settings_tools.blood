@@ -1,0 +1,492 @@
+/// Settings, Tool Access: plugins, skills, marketplaces and web search. The connectors are in `settings_connectors.blood`,
+/// and the requests in `extensions.blood`.
+namespace desktop
+
+fn State.tools_tab(s: State) -> str {
+    let tab = s.pages.text("tools tab")
+    if tab == "" || (tab == "Apps" && !s.flag("openAiNativeConnectors")) { "Plugins" } else { tab }
+}
+
+fn tools_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let open = s.link == .Open
+    let tab = s.tools_tab()
+    if tab is "Plugins" | "Skills" { press(mut v,p,"import","","Import",.Soft,open,.Set(.Tool(.Bring { plugin: tab == "Plugins", codex: false }))) }
+    let busy = s.extensions.loading || s.asking("cowork/mcp/servers/read") || s.asking("cowork/marketplaces/read")
+    press(mut v,p,"refresh","refresh-ccw",if busy { "Refreshing…" } else { "Refresh" },.Soft,open && !busy,.Set(.Tool(.Refresh)))
+}
+
+fn tools_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let names: Vec<str> = ["Plugins","Skills","Connectors"]
+    if s.flag("openAiNativeConnectors") { names.push("Apps") }
+    names.push("Search")
+    let at: u64 = 0
+    for i in 0..names.len() { if names[i] == s.tools_tab() { at = i } }
+    tabs(s,mut v,p,"tools-tabs",names,at) { i => .Set(.Type { name: "tools tab", value: names[i].clone() }) }
+    spacer(mut v,"below-tabs",28.0)
+    connection_notice(s,mut v,p)
+    if s.root == "" { empty_state(mut v,p,"no-folder","wrench",("No workspace selected","Select or add a workspace to manage its tools.")) { mut v => nothing(mut v) }; return }
+    if names[at] is "Plugins" | "Skills" && s.extensions.problem != "" {
+        notice(mut v,p,"problem",.Bad,s.extensions.problem) { mut v => press(mut v,p,"again","","Retry",.Soft,s.link == .Open,.Set(.Tool(.Refresh))) }
+        spacer(mut v,"below-problem",20.0)
+    }
+    match names[at].clone() {
+        "Skills" => skills_tab(s,mut v,p)
+        "Connectors" => connectors_tab(s,mut v,p)
+        "Apps" => apps_tab(s,mut v,p)
+        "Search" => search_tab(s,mut v,p)
+        _ => plugins_tab(s,mut v,p)
+    }
+}
+
+priv const FIRST_ROWS: u64 = 60
+
+/// How many of `total` rows show until someone asks for all of them.
+fn Pages.rows_of(o: Pages, name: str, total: u64) -> u64 { if o.text("all $name") != "" { total } else { std.num.min(total,FIRST_ROWS) } }
+
+fn more_rows(s: State, mut v: ui.View<Msg>, p: Paint, name: str, total: u64) {
+    if total <= s.pages.rows_of(name,total) { return }
+    v.row("more $name",ui.Box { justify: .Center, pad: ui.Insets.xy(0.0,12.0) }) { mut v => press(mut v,p,"all","","Show all $total",.Soft,true,.Set(.Type { name: "all $name", value: "yes" })) }
+}
+
+/// The width of buttons with these names beside each other.
+fn buttons_width(mut v: ui.View<Msg>, names: Vec<str>) -> f32 {
+    let w: f32 = 0.0
+    for n in names { w += v.measure_text(n,ui.Font.sized(13.0,1))+30.0 }
+    w
+}
+
+priv fn plugins_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let x = s.extensions
+    let open = s.link == .Open
+    let add: Msg = .Set(.Tool(.Install { plugin: true, source: "" }))
+    section_header(mut v,p,"installed","Installed plugins","Toggle plugins on or off or inspect their bundled skills and MCP servers.",0.0) { mut v =>
+        if !x.plugins.is_empty() { press(mut v,p,"add","plus","Install plugin",.Primary,open,add.clone()) }
+    }
+    if !x.warnings.is_empty() { spacer(mut v,"above-warnings",8.0); notice(mut v,p,"warnings",.Warning,std.text.join(x.warnings,"\n")) { mut v => nothing(mut v) } }
+    let q = s.pages.text("plugin search")
+    if x.plugins.is_empty() {
+        if x.loaded { empty_state(mut v,p,"none","wrench",("No plugins installed","Install a plugin from a GitHub repository, URL, or local path.")) { mut v => press(mut v,p,"add","plus","Install plugin",.Primary,open,add.clone()) } }
+        else if x.loading { prose(mut v,"reading","Loading plugins…",p.dim) }
+    } else {
+        let found: Vec<u64> = []
+        for i in 0..x.plugins.len() { let e = x.plugins[i]; if found_in(q,e.label,e.title,e.description) { found.push(i) } }
+        list_search(s,mut v,p,"plugin search","Search installed plugins...",300.0,"${found.len()} of ${x.plugins.len()}")
+        if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching plugins","No plugins matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
+        for k in 0..s.pages.rows_of("plugins",found.len()) {
+            if k > 0 { hairline(mut v,"line-$k",p) }
+            plugin_row(s,mut v,p,found[k])
+        }
+        more_rows(s,mut v,p,"plugins",found.len())
+    }
+    offers(s,mut v,p,true,x.plugin_offers,q)
+}
+
+priv fn plugin_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
+    let e = s.extensions.plugins[i]
+    let marks: Vec<(str,Hue)> = []
+    if e.update { marks.push(("Update available",.Warning)) }
+    if e.built_in() { marks.push(("Built into Cowork",.Plain)) }
+    if !e.enabled { marks.push(("Disabled",.Plain)) }
+    let facts = "${counted(e.skills,"skill")} · ${counted(e.servers,"MCP server")} · ${if e.scope == "workspace" { "Workspace" } else { "Library" }}"
+    let can = s.link == .Open && !s.extensions.changing
+    let show: Msg = .Set(.Tool(.Open { plugin: true, at: i }))
+    let needs = buttons_width(mut v,["Details"])+44.0+if e.update { buttons_width(mut v,["Update"]) } else { 0.0 }
+    item_row(mut v,p,"plugin ${e.scope} ${e.id}",(e.label.clone(),if e.description == "" { facts } else { "${e.description}\n$facts" }),marks,needs,.Some(show.clone())) { mut v =>
+        if e.update { press(mut v,p,"update","","Update",.Soft,can,.Set(.Tool(.Update { plugin: true, at: i }))) }
+        switch(mut v,p,"on","Enable ${e.label}",e.enabled,.Set(.Tool(.Switch { plugin: true, at: i })),can)
+        press(mut v,p,"details","","Details",.Quiet,true,show.clone())
+    }
+}
+
+/// Whether Cowork has everything in this plugin built in.
+priv fn Extension.built_in(e: Extension) -> bool { e.skills > 0 && e.replaced == e.skills && e.servers == 0 && e.apps == 0 }
+
+/// What marketplaces have to install.
+priv fn offers(s: State, mut v: ui.View<Msg>, p: Paint, plugin: bool, list: Vec<Listing>, q: str) {
+    let found: Vec<u64> = []
+    for i in 0..list.len() { if found_in(q,list[i].name,list[i].description,list[i].market) { found.push(i) } }
+    if found.is_empty() { return }
+    let key = if plugin { "plugin offers" } else { "skill offers" }
+    section_header(mut v,p,key,if plugin { "Available plugins" } else { "Available skills" },
+        if plugin { "Marketplace plugins ready to install into your library or active workspace." } else { "Marketplace skills ready to install globally or per project." },28.0) { mut v => nothing(mut v) }
+    for k in 0..s.pages.rows_of(key,found.len()) {
+        let o = list[found[k]]
+        if k > 0 { hairline(mut v,"$key-line-$k",p) }
+        let marks: Vec<(str,Hue)> = if o.market == "" { [] } else { [(o.market.clone(),.Plain)] }
+        let word = if o.source == "" { "Install…" } else { "Preview" }
+        item_row(mut v,p,"$key ${found[k]}",(o.name.clone(),o.description.clone()),marks,buttons_width(mut v,[word.clone()])) { mut v =>
+            press(mut v,p,"get","",word,.Soft,s.link == .Open,.Set(.Tool(.Install { plugin, source: o.source.clone() })))
+        }
+    }
+    more_rows(s,mut v,p,key,found.len())
+}
+
+/// The name of the place where a skill is installed.
+priv fn skill_place(scope: str) -> str {
+    match scope { "project" | "workspace" => "Workspace", "global" => "Cowork Library", "user" => "User", "built-in" => "Built-in", _ => "Other" }
+}
+
+priv fn Extension.removable(e: Extension) -> bool { e.writable && e.owner == "" && e.scope != "built-in" }
+
+priv fn skills_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let x = s.extensions
+    let open = s.link == .Open
+    let add: Msg = .Set(.Tool(.Install { plugin: false, source: "" }))
+    let q = s.pages.text("skill search")
+    // Skills that a plugin brought go with the plugin.
+    let total: u64 = 0
+    let found: Vec<u64> = []
+    for i in 0..x.skills.len() {
+        let e = x.skills[i]
+        if e.owner != "" { continue }
+        total += 1
+        if found_in(q,e.label,e.title,e.description) { found.push(i) }
+    }
+    section_header(mut v,p,"installed","Installed skills","Enable, disable, inspect, or remove installed agent skills.",0.0) { mut v =>
+        if total > 0 { press(mut v,p,"add","plus","Install skill",.Primary,open,add.clone()) }
+    }
+    if x.blocked != "" { spacer(mut v,"above-blocked",8.0); notice(mut v,p,"blocked",.Warning,x.blocked) { mut v => nothing(mut v) } }
+    if total == 0 {
+        if x.loaded { empty_state(mut v,p,"none","sparkles",("No skills installed","Install a skill from GitHub, a URL, or a local SKILL.md directory.")) { mut v => press(mut v,p,"add","plus","Install skill",.Primary,open,add.clone()) } }
+        else if x.loading { prose(mut v,"reading","Loading skills…",p.dim) }
+    } else {
+        list_search(s,mut v,p,"skill search","Search skills...",300.0,"${found.len()} of $total")
+        if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching skills","No skills matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
+        for k in 0..s.pages.rows_of("skills",found.len()) {
+            if k > 0 { hairline(mut v,"line-$k",p) }
+            skill_row(s,mut v,p,found[k])
+        }
+        more_rows(s,mut v,p,"skills",found.len())
+    }
+    offers(s,mut v,p,false,x.skill_offers,q)
+    markets_section(s,mut v,p)
+}
+
+priv fn skill_state(e: Extension) -> Option<(str,Hue)> {
+    match e.state {
+        "shadowed" => .Some(("Shadowed",.Plain)), "invalid" => .Some(("Invalid",.Bad)), "disabled" => .Some(("Disabled",.Plain))
+        _ => if e.enabled { .None } else { .Some(("Disabled",.Plain)) }
+    }
+}
+
+priv fn skill_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
+    let e = s.extensions.skills[i]
+    let marks: Vec<(str,Hue)> = [(skill_place(e.scope),.Plain)]
+    if !e.writable { marks.push(("Read-only",.Plain)) }
+    if skill_state(e) is .Some(m) { marks.push(m) }
+    if e.update { marks.push(("Update available",.Warning)) }
+    let can = s.link == .Open && !s.extensions.changing && s.extensions.blocked == ""
+    let show: Msg = .Set(.Tool(.Open { plugin: false, at: i }))
+    let needs = buttons_width(mut v,["Details"])+44.0
+    if e.removable() { needs += buttons_width(mut v,["Delete"]) }
+    if e.update && e.removable() { needs += buttons_width(mut v,["Update"]) }
+    item_row(mut v,p,"skill ${e.id}",(e.label.clone(),e.description.clone()),marks,needs,.Some(show.clone())) { mut v =>
+        if e.update && e.removable() { press(mut v,p,"update","","Update",.Soft,can,.Set(.Tool(.Update { plugin: false, at: i }))) }
+        switch(mut v,p,"on","Enable ${e.label}",e.enabled,.Set(.Tool(.Switch { plugin: false, at: i })),can && e.writable)
+        press(mut v,p,"details","","Details",.Quiet,true,show.clone())
+        if e.removable() { press(mut v,p,"delete","","Delete",.Danger,can,delete_question(false,e)) }
+    }
+}
+
+priv fn delete_question(plugin: bool, e: Extension) -> Msg {
+    let yes: Msg = .Set(.Tool(.Remove { plugin, id: e.id.clone(), scope: e.scope.clone() }))
+    if plugin { ask_first("Uninstall plugin","Remove plugin \"${e.label}\"? Skills and MCP tools provided by this plugin will stop working.","Uninstall",true,move yes) }
+    else { ask_first("Delete skill","Delete skill \"${e.label}\"? This removes it from the active scope.","Delete",true,move yes) }
+}
+
+priv fn markets_section(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let x = s.extensions
+    let open = s.link == .Open
+    section_header(mut v,p,"markets","Marketplace sources","Catalogs Cowork can install plugins and skills from.",28.0) { mut v =>
+        press(mut v,p,"add","plus","Add marketplace",.Soft,open,.Set(.Tool(.AddMarket)))
+    }
+    if x.markets.is_empty() && x.markets_read { empty_state(mut v,p,"no-markets","package",("No marketplaces configured","Add a GitHub repository or URL containing a Cowork marketplace index.")) { mut v => nothing(mut v) } }
+    for i in 0..x.markets.len() {
+        let m = x.markets[i]
+        if i > 0 { hairline(mut v,"market-line-$i",p) }
+        let facts: Vec<str> = []
+        if m.repo != "" { facts.push(m.repo.clone()) }
+        if m.plugins is .Some(n) { facts.push(counted(n,"plugin")) }
+        if m.skills is .Some(n) { facts.push(counted(n,"skill")) }
+        v.col("market ${m.id}",ui.Box {}) { mut v =>
+            item_row(mut v,p,"row",(m.name.clone(),std.text.join(facts," · ")),[],buttons_width(mut v,["Browse","Remove"])) { mut v =>
+                press(mut v,p,"browse","","Browse",.Soft,open,.Set(.Tool(.Browse(m.id.clone()))))
+                press(mut v,p,"remove","","Remove",.Danger,open,ask_first("Remove marketplace","Remove marketplace \"${m.name}\"? Already installed items stay intact.","Remove",true,.Set(.Tool(.DropMarket(m.id.clone())))))
+            }
+            if m.problem != "" { v.row("fault",ui.Box { pad: ui.Insets { left: 52.0, right: 8.0, bottom: 10.0 } }) { mut v => prose(mut v,"words",m.problem,p.danger) } }
+        }
+    }
+}
+
+fn tool_dialog(s: State, mut v: ui.View<Msg>, p: Paint, which: ToolDialog) {
+    match which {
+        .Detail => detail_dialog(s,mut v,p)
+        .Install => install_dialog(s,mut v,p)
+        .AddMarket => add_market_dialog(s,mut v,p)
+        .Market => market_dialog(s,mut v,p)
+        .Bring => bring_dialog(s,mut v,p)
+    }
+}
+
+/// The width inside a dialog that is `most` wide.
+fn dialog_width(v: ui.View<Msg>, most: f32) -> f32 { std.num.min(most,v.vp().w-32.0)-40.0 }
+
+/// A part of a dialog that scrolls when it is taller than `most`.
+fn dialog_scroll(mut v: ui.View<Msg>, key: str, most: f32, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll(key,ui.Box { max_h: std.num.clamp(v.vp().h-230.0,120.0,most), gap }) { mut v => body(mut v) }
+}
+
+fn detail_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let .Some((e,at)) = s.extensions.detailed() else { return }
+    let d = s.extensions.detail
+    let plugin = d.plugin
+    let can = s.link == .Open && !s.extensions.changing && (plugin || s.extensions.blocked == "")
+    dialog(mut v,p,"detail",if plugin { "Plugin details" } else { "Skill details" },if plugin { 500.0 } else { 560.0 },|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
+        let width = dialog_width(v,if plugin { 500.0 } else { 560.0 })
+        dialog_scroll(mut v,"about",430.0,12.0) { mut v =>
+            v.row("head",ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                monogram(mut v,p,"mark",e.label)
+                v.col("names",ui.Box { gap: 2.0 }) { mut v =>
+                    caption(mut v,"name",e.label,p.text,14.0,0,true)
+                    if plugin { caption(mut v,"id",e.id,p.dim,14.0,0,true) }
+                    else { name_flow(mut v,p,"",[(skill_place(e.scope),.Plain),skill_state(e) ?? ("Active",.Good),(if e.writable { "Writable" } else { "Read-only" },.Plain)],width-42.0) }
+                }
+            }
+            if e.description != "" { prose(mut v,"description",e.description,p.dim) }
+            if plugin {
+                v.row("counts",ui.Box { gap: 10.0 }) { mut v =>
+                    stat_tile(mut v,p,"Skills","${e.skills}","")
+                    stat_tile(mut v,p,"MCP Servers","${e.servers}","")
+                    stat_tile(mut v,p,"Apps","${e.apps}","")
+                }
+                if e.built_in() { notice(mut v,p,"built-in",.Info,"Cowork now has these skills built in and uses its own. You can remove this plugin.") { mut v => nothing(mut v) } }
+                else if e.replaced > 0 { notice(mut v,p,"built-in",.Info,"Cowork uses its own built-in skills instead of ${e.replaced} of the ${e.skills} in this plugin.") { mut v => nothing(mut v) } }
+            } else {
+                if e.over != "" { prose(mut v,"shadowed","Shadowed by a higher-precedence ${skill_place(e.over)} installation.",p.dim) }
+            }
+            for i in 0..e.problems.len() { notice(mut v,p,"problem-$i",if plugin { .Warning } else { .Bad },e.problems[i]) { mut v => nothing(mut v) } }
+            if !plugin && e.origin != "" { prose(mut v,"origin","Source: ${e.origin}",p.dim) }
+            if !(plugin && e.built_in()) && (plugin || e.removable()) {
+                v.row("updates",ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    press(mut v,p,"check","",if d.checking { "Checking…" } else { "Check for updates" },.Soft,s.link == .Open && !d.checking,.Set(.Tool(.Check)))
+                    if d.checked { prose(mut v,"answer",if d.can_update { "An update is available." } else if d.reason != "" { d.reason.clone() } else { "No updates available." },p.dim) }
+                }
+            }
+            if d.problem != "" { notice(mut v,p,"problem",.Bad,d.problem) { mut v => nothing(mut v) } }
+            if !plugin { skill_text(mut v,p,d) }
+        }
+        let more = e.update || (d.checked && d.can_update)
+        v.row("answer",ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            if plugin || e.removable() { press(mut v,p,"delete","",if plugin { "Remove plugin" } else { "Delete" },.Danger,can,delete_question(plugin,e)) }
+            v.space()
+            if more && (plugin || e.removable()) { press(mut v,p,"update","","Update",.Soft,can,.Set(.Tool(.Update { plugin, at }))) }
+            press(mut v,p,"switch","",if e.enabled { "Disable" } else { "Enable" },.Soft,can && e.writable,.Set(.Tool(.Switch { plugin, at })))
+            press(mut v,p,"close","","Close",.Quiet,true,.Set(.Ask(.Nothing)))
+        }
+    }
+}
+
+priv fn skill_text(mut v: ui.View<Msg>, p: Paint, d: Detail) {
+    let .Some(words) = d.text else { prose(mut v,"reading","Loading skill documentation…",p.dim); return }
+    if words.trim_view().is_empty() { if d.problem == "" { prose(mut v,"no-text","This installation has no readable skill documentation.",p.dim) }; return }
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0, clip_children: true })
+    v.scroll("text",ui.Box { h: .Fixed { pt: 198.0 }, style, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.text_box("words",words,.Fill,.Hug,v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.0,ui.FACE_MONO), pad: ui.Insets.zero() }))
+    }
+}
+
+/// A number with its name above and a remark below.
+fn stat_tile(mut v: ui.View<Msg>, p: Paint, name: str, value: str, hint: str) {
+    let style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.edge), border_w: 1.0, radius: 12.0 })
+    v.col(name,ui.Box { style, gap: 4.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+        caption(mut v,"name",name,p.dim,12.0,1,true)
+        v.row("value",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center }) { mut v => caption(mut v,"words",value,p.text,24.0,1,true) }
+        if hint != "" { caption(mut v,"hint",hint,p.dim,12.0,0,true) }
+    }
+}
+
+fn install_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let i = s.extensions.install
+    let title = if i.plugin { "Install plugin" } else { "Install skill" }
+    dialog(mut v,p,"install",title,536.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
+        let width = dialog_width(v,536.0)
+        prose(mut v,"about","Enter a GitHub repository, URL or local directory. Review the contents before installing.",p.dim)
+        segments(mut v,p,"place",if width < 400.0 { ["Library","Workspace"] } else { ["Library (all projects)","Workspace only"] },if i.folder { 1 } else { 0 }) { at => .Set(.Tool(.Folder(at == 1))) }
+        text_area(s,mut v,p,"install source","Source","owner/repo or https://github.com/owner/repo",Area { rows: 2, width })
+        if i.busy && !i.found { prose(mut v,"busy","Loading preview…",p.dim) }
+        else if i.problem != "" { notice(mut v,p,"problem",.Bad,i.problem) { mut v => nothing(mut v) } }
+        if i.found && s.install_fresh() { found_items(mut v,p,i) }
+        v.row("answer",ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            press(mut v,p,"cancel","","Cancel",.Quiet,true,.Set(.Ask(.Nothing)))
+            press(mut v,p,"preview","","Preview",.Soft,s.link == .Open && !i.busy && s.pages.text("install source").trim() != "",.Set(.Tool(.Preview)))
+            press(mut v,p,"go","",if i.busy && i.found { "Installing…" } else { title },.Primary,s.install_ready() && !s.extensions.changing,.Set(.Tool(.Confirm)))
+        }
+    }
+}
+
+priv fn found_items(mut v: ui.View<Msg>, p: Paint, i: Install) {
+    dialog_scroll(mut v,"found",210.0,10.0) { mut v =>
+        for k in 0..i.notes.len() { notice(mut v,p,"note-$k",.Warning,i.notes[k]) { mut v => nothing(mut v) } }
+        if i.items.is_empty() { prose(mut v,"none","No installable items found in this source.",p.dim) }
+        else if i.plugin && i.items.count(|c| c.good()) > 1 { notice(mut v,p,"several",.Warning,"This source contains several plugins. Enter the path or URL of the plugin you want to install.") { mut v => nothing(mut v) } }
+        for k in 0..i.items.len() {
+            let c = i.items[k]
+            v.col_ix(k,ui.Box { gap: 4.0 }) { mut v =>
+                if i.plugin { prose(mut v,"name",c.name,p.text) } else { check_box(mut v,p,"pick",c.name,i.chosen.contains(c.id),c.good(),.Set(.Tool(.Choose(c.id.clone())))) }
+                if c.clash != "" { notice(mut v,p,"clash",.Warning,"Replaces an existing installation in ${c.clash}.") { mut v => nothing(mut v) } }
+                if c.hidden { prose(mut v,"hidden","A higher-priority installation will remain active.",p.dim) }
+                if c.about != "" { prose(mut v,"about",c.about,p.dim) }
+                if c.path != "" { prose(mut v,"path",c.path,p.dim) }
+                for n in 0..c.problems.len() { notice(mut v,p,"problem-$n",.Warning,c.problems[n]) { mut v => nothing(mut v) } }
+            }
+        }
+    }
+}
+
+fn add_market_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
+    dialog(mut v,p,"add-market","Add marketplace",460.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
+        prose(mut v,"about","Add a GitHub repo (owner/repo) or marketplace URL to browse installable skills and plugins.",p.dim)
+        form_field(s,mut v,p,"marketplace source","owner/repo or https://github.com/owner/repo",0.0)
+        if s.extensions.market.problem != "" { notice(mut v,p,"problem",.Bad,s.extensions.market.problem) { mut v => nothing(mut v) } }
+        let busy = s.asking("cowork/marketplaces/add")
+        dialog_answer(mut v,p,if busy { "Adding…" } else { "Add marketplace" },.Primary,s.link == .Open && !busy && s.pages.text("marketplace source").trim() != "",.Set(.Tool(.SaveMarket)))
+    }
+}
+
+fn market_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let m = s.extensions.market
+    dialog(mut v,p,"market","Marketplace details",540.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
+        if m.name != "" { caption(mut v,"name",m.name,p.text,15.0,1,true) }
+        dialog_scroll(mut v,"list",370.0,8.0) { mut v =>
+            if m.repo != "" && m.repo != m.name { prose(mut v,"repo",m.repo,p.dim) }
+            if m.problem != "" { notice(mut v,p,"problem",.Warning,m.problem) { mut v => nothing(mut v) } }
+            if !m.loaded && m.problem == "" { prose(mut v,"reading","Loading marketplace…",p.dim) }
+            if m.loaded && m.groups.is_empty() { prose(mut v,"none","This marketplace has no available items.",p.dim) }
+            for (group,rows) in m.groups {
+                prose(mut v,group,group,p.dim)
+                for k in 0..s.pages.rows_of("market $group",rows.len()) {
+                    let x = rows[k]
+                    v.row("$group-$k",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.col("text",ui.Box { gap: 3.0 }) { mut v =>
+                            prose(mut v,"name",x.name,p.text)
+                            for n in 0..x.lines.len() { prose(mut v,"line-$n",x.lines[n],p.dim) }
+                        }
+                        if x.badge != "" { badge(mut v,p,"state",x.badge) }
+                        else if x.source != "" { press(mut v,p,"get","","Preview",.Soft,s.link == .Open,.Set(.Tool(.Install { plugin: group == "Plugins", source: x.source.clone() }))) }
+                    }
+                }
+                more_rows(s,mut v,p,"market $group",rows.len())
+            }
+        }
+        v.row("answer",ui.Box { justify: .End }) { mut v => press(mut v,p,"close","","Close",.Quiet,true,.Set(.Ask(.Nothing))) }
+    }
+}
+
+fn bring_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let b = s.extensions.bring
+    let close: Msg = if b.copying { .Set(.Ask(.Tool(.Bring))) } else { .Set(.Ask(.Nothing)) }
+    dialog(mut v,p,"import",if b.plugin { "Import plugins" } else { "Import skills" },570.0,|| -> Msg { close.clone() }) { mut v,p =>
+        segments(mut v,p,"from",["Claude Code","Codex"],if b.codex { 1 } else { 0 }) { at => .Set(.Tool(.Bring { plugin: b.plugin, codex: at == 1 })) }
+        dialog_scroll(mut v,"list",350.0,14.0) { mut v =>
+            if b.note != "" { notice(mut v,p,"note",.Good,b.note) { mut v => nothing(mut v) } }
+            if b.copying { prose(mut v,"copying","Importing…",p.dim) }
+            if b.problem != "" { notice(mut v,p,"problem",.Bad,b.problem) { mut v => nothing(mut v) } }
+            if !b.loaded { prose(mut v,"reading","Looking for items…",p.dim) }
+            else if b.items.is_empty() && b.problem == "" { prose(mut v,"none",if b.home { "No matching items were found." } else { "No local installation was found." },p.dim) }
+            for k in 0..s.pages.rows_of("import",b.items.len()) {
+                let x = b.items[k]
+                v.col_ix(k,ui.Box { gap: 5.0 }) { mut v =>
+                    prose(mut v,"name",x.name,p.text)
+                    if x.about != "" { prose(mut v,"about",x.about,p.dim) }
+                    prose(mut v,"path",x.path,p.dim)
+                    if x.convert { prose(mut v,"convert","Cowork will convert a copy of this plugin.",p.dim) }
+                    for n in 0..x.problems.len() { notice(mut v,p,"problem-$n",.Warning,x.problems[n]) { mut v => nothing(mut v) } }
+                    v.row("copy",ui.Box { gap: 8.0 }) { mut v =>
+                        let can = s.link == .Open && !b.copying && x.path != ""
+                        press(mut v,p,"library","",if x.in_library { "In library" } else { "Import to library" },.Soft,can && !x.in_library,.Set(.Tool(.Copy { at: k, folder: false })))
+                        press(mut v,p,"folder","",if x.in_folder { "In workspace" } else { "Import to workspace" },.Soft,can && !x.in_folder,.Set(.Tool(.Copy { at: k, folder: true })))
+                    }
+                }
+            }
+            more_rows(s,mut v,p,"import",b.items.len())
+        }
+        v.row("answer",ui.Box { justify: .End }) { mut v => press(mut v,p,"close","","Close",.Quiet,!b.copying,.Set(.Ask(.Nothing))) }
+    }
+}
+
+priv const LOCAL_SEARCH: [(str,str); 3] = [("exa","Exa Search"),("parallel","Parallel Search"),("perplexity","Perplexity Search")]
+
+/// The search that models use, the local tool for models without their own, and how Codex searches.
+fn search_choice(options: std.json.Value) -> (str,str,str) {
+    let codex = get(options,"codex-cli")
+    let spare = string(codex,"webSearchFallbackBackend")
+    if !(spare is "parallel" | "perplexity") { spare = "exa" }
+    let main = string(codex,"webSearchBackend")
+    if !(main is "exa" | "parallel" | "perplexity") { main = if get(get(options,"google"),"nativeWebSearch").as_bool() == .Some(false) { spare.clone() } else { "native" } }
+    let mode = string(codex,"webSearchMode")
+    (main,spare,if mode is "disabled" | "live" { mode } else { "cached" })
+}
+
+/// Sets one search option and keeps the others.
+priv fn search_patch(options: std.json.Value, key: str, value: str) -> Msg {
+    let codex = loose.object([(key.clone(),loose.text(value))])
+    let patch = if key == "webSearchBackend" { loose.object([("codex-cli",move codex),("google",loose.object([("nativeWebSearch",loose.flag(value == "native"))]))]) } else { loose.object([("codex-cli",move codex)]) }
+    .Set(.SearchOptions(merged(options,patch)))
+}
+
+priv fn search_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let options = get(s.defaults.config,"providerOptions")
+    let (main,spare,mode) = search_choice(options)
+    let native = main == "native"
+    section_header(mut v,p,"search","Search","Choose provider-native search or a local search tool for models that need one.",0.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"backend",Setting { title: "Search provider", first: true, wide: 220.0, about: if native { "Use provider-native search when the active model supports it." } else { "Use the local webSearch tool for models without built-in search." } }) { mut v =>
+        let all: Vec<(str,str)> = [("native","Provider native")]
+        for x in LOCAL_SEARCH { all.push((x.0.clone(),x.1.clone())) }
+        pick(s,mut v,p,"search-backend","Web search provider",all,main,220.0) { id => search_patch(options,"webSearchBackend",id) }
+    }
+    if native {
+        setting(mut v,p,"spare",Setting { title: "Fallback local search tool", wide: 220.0, about: "Used for non-Codex models without provider-native web search." }) { mut v =>
+            pick(s,mut v,p,"search-spare","Fallback local search tool",LOCAL_SEARCH,spare,220.0) { id => search_patch(options,"webSearchFallbackBackend",id) }
+        }
+    }
+    setting(mut v,p,"mode",Setting { title: "Codex web search mode", wide: 220.0, about: "Controls Codex app-server native search behavior when native search is enabled." }) { mut v =>
+        if native { pick(s,mut v,p,"search-mode","Codex web search mode",[("disabled","disabled"),("cached","cached"),("live","live")],mode,220.0) { id => search_patch(options,"webSearchMode",id) } }
+        else { closed_choice(mut v,p,"search-mode",mode,220.0) }
+    }
+    section_header(mut v,p,"keys","Tool providers","API keys powering local web search tools for models without native search.",28.0) { mut v => nothing(mut v) }
+    let saved: std.BTreeMap<str,str> = std.BTreeMap.new()
+    for x in s.providers { if x.id == "google" { saved = x.account.keys.clone() } }
+    let first = true
+    for (id,name,about) in [("exa_api_key","Exa","Semantic web search and page content extraction."),("parallel_api_key","Parallel","Parallel AI search queries and curated web extracts."),("perplexity_api_key","Perplexity","Perplexity Search API for ranked web results, plus Agent API image search.")] {
+        if !first { hairline(mut v,"$id-line",p) }
+        first = false
+        let form = "secret key google $id"
+        let mask = saved.get_cloned(id) ?? ""
+        v.col(id,ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0,14.0) }) { mut v =>
+            v.row("head",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.col("text",ui.Box { gap: 2.0 }) { mut v => prose(mut v,"name",name,p.text); prose(mut v,"about",about,p.dim) }
+                badge(mut v,p,"state",if mask == "" { "Not configured" } else { "Configured ($mask)" },if mask == "" { .Plain } else { .Good })
+            }
+            v.row("enter",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                secret_field(s,mut v,p,form,if mask == "" { "Paste $name API key…" } else { "Enter replacement API key…" },field_width(v,280.0,90.0))
+                press(mut v,p,"save","","Save key",.Soft,s.link == .Open && !s.pending_auth && s.pages.text(form).trim() != "",.Set(.Models(.SaveKey("google",id.clone()))))
+            }
+        }
+    }
+}
+
+/// A select that cannot change now.
+priv fn closed_choice(mut v: ui.View<Msg>, p: Paint, key: str, value: str, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0, opacity: 0.4 })
+    v.row(key,ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        caption(mut v,"value",value,p.text,14.0,0,true)
+        symbol(mut v,"arrow","chevron-down",14.0,p.dim)
+    }
+}
+
+test "search options change one at a time" {
+    let old = std.json.Value.parse(r#"{"codex-cli":{"webSearchMode":"live","other":1},"google":{"nativeWebSearch":false,"x":2}}"#)?
+    assert search_choice(old) == ("exa","exa","live") && search_choice(.Null) == ("native","exa","cached")
+    let .Set(.SearchOptions(new)) = search_patch(old,"webSearchBackend","native") else { assert false; return }
+    assert search_choice(new).0 == "native" && loose.count_at(get(new,"codex-cli"),"other") == .Some(1) && loose.count_at(get(new,"google"),"x") == .Some(2)
+}

@@ -68,7 +68,7 @@ fn connection_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 priv fn provider_rows(s: State, mut v: ui.View<Msg>, p: Paint, list: [u64]) {
     for k in 0..list.len {
-        if k > 0 { hairline(mut v,"line-$k",p) }
+        if k > 0 { hairline(mut v,"line-${list[k]}",p) }
         provider_row(s,mut v,p,s.providers[list[k]])
     }
 }
@@ -527,7 +527,7 @@ priv fn offer_row(mut v: ui.View<Msg>, p: Paint, x: Provider, m: Offer, i: u64, 
     v.row_ix(i,ui.Box { h: .Fixed { pt: 44.0 }, style, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         v.row("pick",ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
             if can { v.on_click(.Set(.Models(.Turn(x.id.clone(),m.id.clone(),!m.on)))) }
-            v.describe(if m.on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },if m.on { "Enabled" } else { "Disabled" })
+            v.describe(if m.on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
             if x.id == "google" {
                 on_context(mut v,"compact ${m.id}") {
                     [MenuItem { label: "Automatic", group: .Some("Context compaction"), checked: m.compacts, msg: .Set(.Models(.Compact(x.id.clone(),m.id.clone(),true))) },

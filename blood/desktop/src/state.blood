@@ -212,7 +212,7 @@ enum Msg {
     InsertLine, JumpLine(bool), JoinLine, PasteLines, ReadDraft,
     ReloadResources, RequestChange(u64,u64), ApplyChange(u64,u64), CancelChange, CreateMemory,
     Grant(str,str), SignOut(str), ContinueAuth, CancelAuth, RefreshModels,
-    ExportDiagnostics, ExtensionCatalog, ToggleExtension(ExtensionEdit), Notifications, TestNotification,
+    ExportDiagnostics, Notifications, TestNotification,
     ClearProjects, KeepProjects, Startup,
     Draft(ui.FieldChange), Text { input: Input, value: str }, Error(str), New, Sidebar, Inspector,
     Drawer, StepResult(bool), ChooseResult(u64),
@@ -431,8 +431,6 @@ fn State.act(mut s: State, move msg: Msg) {
             s.effects.push(.Remember)
         }
         .ExportDiagnostics => s.effects.push(.SaveDiagnostics)
-        .ExtensionCatalog => s.read_extensions()
-        .ToggleExtension(edit) => s.toggle_extension(edit)
         .Notifications => { s.notify = !s.notify; s.effects.push(.Remember) }
         .TestNotification => if s.notify { s.effects.push(.Notify) }
         .ClearProjects => { s.projects.clear(); s.effects.push(.Remember) }
@@ -534,6 +532,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.show_archived = false
     s.backups = BackupPanel {}
     s.extensions = Registry {}
+    s.pages.servers = ServersPage {}
     s.resources = Catalog {}
     s.memory_draft.set("")
     s.reading = .None

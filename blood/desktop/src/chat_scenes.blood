@@ -19,6 +19,9 @@ ask-steps
 popup-model
 popup-model-search
 popup-effort
+gallery
+image-preview
+math
 composer-offline
 composer-reconnecting
 composer-steer
@@ -63,6 +66,13 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
             s.feed.record("a","p",.Checklist,"Plan","✓  Read the log\n›  Fix the import\n○  Build again\n","",true)
             s.feed.record("a","e",.Failure,"Error","The model stopped answering. The provider returned status 529 with the text \"overloaded\" three times in a row, and the request was not sent again because the turn had already changed files in the project. Try again in a minute, or choose another model for this chat. See https://example.com/status for the current state.","overloaded",true)
         }
+        "gallery" | "image-preview" => {
+            s.sample_chat("Release review","Dashboard colors","Show the dashboard in every color we considered.",COLOR_STUDY)
+            if name == "image-preview" {
+                s.act(.Chat(.Look(.Open([Seen { key: picture_key("Cool.svg"), label: "Cool dashboard" },Seen { key: picture_key("Neutral.svg"), label: "Neutral dashboard" },Seen { key: picture_key("Warm.svg"), label: "Warm dashboard" }],1),Stage {})))
+            }
+        }
+        "math" => s.sample_chat("","Waiting times","How long do people wait in a queue with one clerk?",QUEUE_MATH)
         _ => return s.composer_scene(name)
     }
     true
@@ -256,3 +266,52 @@ const DEMO_MODELS: str = r#"{"connected":["anthropic","openai","google","bedrock
 {"id":"openai","name":"OpenAI","models":[{"id":"gpt-5.4","displayName":"GPT-5.4","reasoning":{"defaultEffort":"medium","availableEfforts":["none","low","medium","high","xhigh"]}},{"id":"gpt-4.1","displayName":"GPT-4.1"}]},
 {"id":"google","name":"Google","models":[{"id":"gemini-2.5-pro","displayName":"Gemini 2.5 Pro"}]},
 {"id":"bedrock","name":"Amazon Bedrock","models":[{"id":"claude-sonnet-4-6","displayName":"Claude Sonnet 4.6"}]}]}"#
+
+priv const COLOR_STUDY: str = r#"All three keep the same layout.
+
+```ui
+{
+  "type": "gallery",
+  "images": [
+    {"src": "Cool.svg", "alt": "Cool dashboard", "caption": "Cool"},
+    {"src": "Warm.svg", "alt": "Warm dashboard", "caption": "Warm"},
+    {"src": "Neutral.svg", "alt": "Neutral dashboard", "caption": "Neutral"}
+  ]
+}
+```
+
+The neutral one leaves the most room for data:
+
+![Neutral dashboard](Neutral.svg)
+
+```ui
+{"type": "image", "src": "Cool.svg", "alt": "Cool banner", "fit": "cover", "height": 120, "caption": "As a banner"}
+```
+
+The old one is gone: ![Old dashboard](Old.png)"#
+
+priv const QUEUE_MATH: str = r#"With arrivals at rate $$\lambda$$ and service at rate $$\mu$$, the clerk is busy a share $$\rho = \frac{\lambda}{\mu}$$ of the time. The line stays finite only when $$\rho < 1$$, and then its mean length is $$L = \sum_{n=0}^{\infty} n\,p_n$$.
+
+$$
+L = \sum_{n=0}^{\infty} n (1-\rho)\rho^n = \frac{\rho}{1-\rho}, \qquad W = \frac{L}{\lambda} = \frac{1}{\mu-\lambda}
+$$
+
+> The variance is $$\sigma^2 = \frac{\rho}{(1-\rho)^2}$$.
+
+- Half busy, $$\rho = \tfrac12$$: one person on average
+- A normal curve has $$\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}$$
+
+| Load | Length | Formula |
+|---|---:|---|
+| 50% | 1 | $$\frac{0.5}{0.5}$$ |
+| 90% | 9 | $$\frac{0.9}{0.1}$$ |
+
+$$
+A = \begin{pmatrix} a & b \\ c & d \end{pmatrix}, \quad \hat{x} = \arg\min_x \|Ax-b\|_2
+$$
+
+This one is wrong:
+
+$$
+\frac{a}{b
+$$"#

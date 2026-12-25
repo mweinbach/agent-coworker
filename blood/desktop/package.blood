@@ -18,6 +18,7 @@ Package {
         Dep { name: "workbooks" }
         Dep { name: "drawing" }
         Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_math" }
         Dep { name: "drawing_pictures" }
         Dep { name: "drawing_raster" }
         Dep { name: "drawing_text" }

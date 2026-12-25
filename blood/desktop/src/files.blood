@@ -74,6 +74,7 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
         if id == s.upload.request { s.attachment_read(q,status,body.view_of()) }
         return
     }
+    if q.method == PICTURE_METHOD { s.got_picture(q.value,status,move body); return }
     if !(q.method is "fs/list" | "fs/preview") || q.stamp != s.browser.stamp { return }
     s.browser.busy = false
     let quietly = s.browser.self_refresh

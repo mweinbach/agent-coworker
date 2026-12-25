@@ -188,7 +188,8 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
     let .Some(sel) = scene_args(args) else { std.sys.Stdio.eprintln("Use --list-scenes or --scene NAME --tree PATH --snap PATH."); return 2 }
     let s = fixture(sel.scene)
     if sel.scene != "light" { s.dark = sel.dark }
-    s.resolve_fixture_jobs()
+    let kit = PictureFonts { letters: std.sys.Fs.read(math_font()) ?? [] }
+    s.resolve_fixture_jobs(mut kit)
     s.feed.settle()
     if sel.time { return benchmark(mut s,sel) }
     let width = sel.width.to_f32()
@@ -200,8 +201,9 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         defer sh.close()
         let _ = sh.font(FACE_DISPLAY,display_font(),0)
         let _ = sh.font(FACE_ITALIC,italic_font(),0)
-        s.images(mut sh)
         for _ in 0..sel.frames {
+            s.resolve_fixture_jobs(mut kit)
+            s.images(mut sh)
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.feed.measured(w) { w.invalidate() }
             let _ = sh.present_offscreen(mut w, kind, true)
@@ -590,7 +592,8 @@ fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys
     std.sys.Stdio.eprintln("400 messages · 120 frames · 0 idle commits  p50 ${elapsed[60] / 1000} µs  p95 ${elapsed[114] / 1000} µs  p99 ${elapsed[118] / 1000} µs  nodes ${w.node_count()}")
     0
 }
-priv fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
+priv fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) needs { std.sys.Clock } {
+    let _ = s.resolve_pictures(mut kit)
     provide { SafeSvg } {
         let jobs = std.mem.take(mut s.work)
         let guard = visualization.RunawayGuard.new()
@@ -605,6 +608,7 @@ priv fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
                     let result = try evaluate_ui(source,dark,state,event,mut guard)
                     Completion.Generated { stamp, result }
                 }
+                .Pictures(_) => continue
             }
             s.accept_job(move value)
         }
@@ -651,13 +655,15 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     for name in scene_names() {
         for narrow in [false,true] {
             let state = fixture(name)
-            state.resolve_fixture_jobs()
+            let kit = PictureFonts { letters: [] }
+            state.resolve_fixture_jobs(mut kit)
             state.feed.settle()
             let w = ui.Scene.open<Msg>(8192,if narrow { 520.0 } else { 1200.0 },if narrow { 680.0 } else { 800.0 })
             let host = ui.FakeShell {}
             let settled = for _ in 0..15 {
                 let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
-                if !state.feed.measured(w) { break true }
+                let grew = state.resolve_pictures(mut kit)
+                if !state.feed.measured(w) && !grew { break true }
                 w.invalidate()
             } else { false }
             let valid = w.node_count() > 8 && w.node_count() < 8192 && w.a11y_count() > 4 && semantic_ids_ok(w)
@@ -684,7 +690,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
                     for i in 0..state.widget.controls.len() {
                         if state.widget.controls[i].kind == .Toggle { state.widget_event(stamp,i); break }
                     }
-                    state.resolve_fixture_jobs()
+                    state.resolve_fixture_jobs(mut kit)
                     if !state.widget.controls.any(|c| c.kind == .Toggle && c.checked) {
                         std.sys.Stdio.eprintln("Generated toggle did not update its state.")
                         return 1

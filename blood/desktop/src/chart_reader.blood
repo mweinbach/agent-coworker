@@ -30,7 +30,7 @@ fn enlarged_chart(s: State, f: Figure, mut v: ui.View<Msg>, p: Paint) {
         }
         v.scroll("chart",ui.Box { h: .Fill, gap: 24.0, pad: ui.Insets.xy((v.vp().w-40.0-width)/2.0,0.0) }) { mut v =>
             v.col("large",ui.Box {}) { mut v => chart_view(s,mut v,p,f,"reader",width,std.num.clamp(v.vp().h-330.0,155.0,620.0),.None) }
-            figure_table(mut v,p,f,width)
+            figure_table(s,mut v,p,f,width)
         }
     }
     v.key(.Escape,ui.Mods {},.ExitReader)
@@ -38,7 +38,7 @@ fn enlarged_chart(s: State, f: Figure, mut v: ui.View<Msg>, p: Paint) {
 }
 
 /// The numbers of the chart as a table.
-priv fn figure_table(mut v: ui.View<Msg>, p: Paint, f: Figure, width: f32) {
+priv fn figure_table(s: State, mut v: ui.View<Msg>, p: Paint, f: Figure, width: f32) {
     let cells: Vec<Vec<Vec<Span>>> = [[[Span { text: "" }]]]
     let columns: Vec<markdown.Alignment> = [.Left]
     for s in f.series { cells[0].push([Span { text: s.name.clone() }]); columns.push(.Right) }
@@ -52,5 +52,5 @@ priv fn figure_table(mut v: ui.View<Msg>, p: Paint, f: Figure, width: f32) {
         for _ in f.series { row.push([Span { text: "${exact_text(goal)} ${f.unit}".trim_end() }]) }
         cells.push(move row)
     }
-    v.row("numbers",ui.Box { w: .Fixed { pt: width } }) { mut v => table(mut v,p,Block { kind: .Table, body: "", cells: move cells, columns: move columns },width,p.body()) }
+    v.row("numbers",ui.Box { w: .Fixed { pt: width } }) { mut v => table(s,mut v,p,Block { kind: .Table, body: "", cells: move cells, columns: move columns },width,p.body()) }
 }

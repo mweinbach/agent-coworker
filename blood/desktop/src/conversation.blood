@@ -7,6 +7,8 @@ struct ChatView {
     copied: str = "",
     charts: Vec<(str,ChartLook)> = [],
     comparison: Option<Comparison> = .None,
+    /// The picture that fills the window.
+    picture: Option<Look> = .None,
     /// The row of the menu for @ and /, and the word for which the user closed it.
     suggested: u64 = 0,
     unwanted: str = "",
@@ -29,6 +31,7 @@ enum ChatAction {
     Focus, EditLine(u64),
     Suggest(bool), PickSuggestion(u64), TakeSuggestion, HideSuggestions,
     Resend, DropUnsent,
+    Look(LookAction,Stage),
 }
 
 fn State.chat_action(mut s: State, move action: ChatAction) {
@@ -56,6 +59,7 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .HideSuggestions => s.chat.unwanted = s.draft.value.clone()
         .Resend => s.resend()
         .DropUnsent => s.chat.unsent = .None
+        .Look(action,stage) => s.look(move action,stage)
         .EndCompare => s.chat.comparison = .None
         .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }
     }

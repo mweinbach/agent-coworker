@@ -6,6 +6,7 @@ fn in_window(name: str) -> ui.Id { ui.key("window").child(name) }
 fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("window",ui.Box.fill()) { mut v =>
         draw_page(s,mut v)
+        picture_layer(s,mut v,s.paint())
         popup_layer(s,mut v,s.paint())
     }
 }

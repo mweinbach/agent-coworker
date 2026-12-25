@@ -1,7 +1,444 @@
-/// The pictures of a chat. A frame asks for the ones it shows, a worker reads them, and the least used go first.
+/// The pictures and equations of a chat, as textures. After each event, [[State.ask_pictures]] asks for those of the rows
+/// that show. The worker of `jobs.blood` reads them, and the ones that were not on the screen for longest go first.
 namespace desktop
 
-/// Placeholder.
-fn gallery(_s: State, mut v: ui.View<Msg>, p: Paint, pictures: Vec<Picture>, _width: f32) {
-    for i in 0..pictures.len() { passage(mut v,"picture-$i",if pictures[i].alt == "" { pictures[i].caption } else { pictures[i].alt },p.small(p.dim)) }
+@derive(Copy, Eq)
+enum ShotState { Asked, Ready, Failed }
+
+/// A picture that was asked for. Sizes are in points.
+@derive(Copy)
+struct Shot {
+    state: ShotState = .Asked, image: ui.ImageId = ui.ImageId.none(),
+    width: f32 = 0.0, height: f32 = 0.0,
+    /// How far the line that an equation stands on is below its top.
+    base: f32 = 0.0,
+    bytes: u64 = 0, used: u64 = 0,
+    /// A file that may have changed. The old picture stays until the new one is there.
+    stale: bool = false,
+}
+
+struct Shots {
+    known: std.BTreeMap<str,Shot> = std.BTreeMap.new(),
+    /// Files of the project that the page needs and nobody asked for yet.
+    files: Vec<str> = [],
+    jobs: Vec<PictureJob> = [],
+    busy: bool = false,
+    /// What the window has to upload and to forget.
+    fresh: Vec<(str,image.Image)> = [],
+    dropped: Vec<ui.ImageId> = [],
+    bytes: u64 = 0, clock: u64 = 0,
+}
+
+struct PictureJob { key: str, what: PictureSource }
+
+enum PictureSource { File(Vec<u8>), Inline(str), Math { tex: str, display: bool, dark: bool } }
+
+/// What came out of a [[PictureJob]]. Without pixels, the picture can't be shown.
+struct Drawn { key: str, image: Option<image.Image> = .None, width: f32 = 0.0, height: f32 = 0.0, base: f32 = 0.0 }
+
+priv const SHOT_BYTES: u64 = 96 * 1024 * 1024
+/// The longer side of a texture, in pixels.
+priv const SHOT_SIDE: u64 = 2048
+priv const FILES_AT_ONCE: u64 = 4
+
+/// A short name for a picture. A picture inside a message can be megabytes long, so its name has samples of it.
+fn picture_key(src: str) -> str {
+    if src.len() <= 1024 { return "p:$src" }
+    let key = "d:${src.len()}:"
+    for i in 0..64 {
+        let at = src.floor_char_boundary(src.len()/64*i)
+        key.push(src[at..src.floor_char_boundary(at+16)])
+    }
+    key.push(src[src.floor_char_boundary(src.len()-128)..])
+    key
+}
+
+fn math_key(tex: str, display: bool, dark: bool) -> str { "m:${if display { "d" } else { "i" }}${if dark { "d" } else { "l" }}:$tex" }
+
+/// Longer equations stay text.
+priv const MAX_TEX: u64 = 4096
+
+fn Shots.get(t: Shots, key: str) -> Option<Shot> { t.known.get_cloned(key) }
+
+/// The equation, when it can be drawn.
+fn Shots.equation(t: Shots, tex: str, display: bool, dark: bool) -> Option<Shot> {
+    if tex.len() > MAX_TEX { return .None }
+    let .Some(shot) = t.get(math_key(tex,display,dark)) else { return .None }
+    if shot.state == .Ready { .Some(shot) } else { .None }
+}
+
+priv fn Shots.put(mut t: Shots, key: str, shot: Shot) { let _ = t.known.insert(key.clone(),shot) }
+
+/// Says that the page shows a picture. False when it is not known yet.
+priv fn Shots.touch(mut t: Shots, key: str) -> bool {
+    let .Some(shot) = t.get(key) else { return false }
+    if shot.used != t.clock { shot.used = t.clock; t.put(key,shot) }
+    !(shot.stale && shot.state != .Asked)
+}
+
+priv fn Shots.need(mut t: Shots, src: str) {
+    if src == "" { return }
+    let key = picture_key(src)
+    if t.touch(key) { return }
+    if !is_inline(src) { if t.files.len() < 64 { t.files.push(src.clone()) }; return }
+    t.put(key,Shot { used: t.clock })
+    t.jobs.push(PictureJob { key, what: .Inline(src.clone()) })
+}
+
+priv fn Shots.need_math(mut t: Shots, tex: str, display: bool, dark: bool) {
+    if tex.len() > MAX_TEX || tex.trim_view().is_empty() { return }
+    let key = math_key(tex,display,dark)
+    if t.touch(key) { return }
+    t.put(key,Shot { used: t.clock })
+    t.jobs.push(PictureJob { key, what: .Math { tex: tex.clone(), display, dark } })
+}
+
+priv fn Shots.need_spans(mut t: Shots, spans: Vec<Span>, dark: bool) { for s in spans { if s.math { t.need_math(s.text,false,dark) } } }
+
+fn Shots.need_blocks(mut t: Shots, blocks: Vec<Block>, most: u64, dark: bool) {
+    for i in 0..std.num.min(blocks.len(),most) {
+        let b = blocks[i]
+        t.need_spans(b.spans,dark)
+        match b.kind {
+            .Image => t.need(b.tag)
+            .Math => t.need_math(b.body,true,dark)
+            .Table => for r in 0..std.num.min(b.cells.len(),TABLE_ROWS) { for cell in b.cells[r] { t.need_spans(cell,dark) } }
+            _ => {}
+        }
+        if b.report is .Some(report) {
+            match report {
+                .Card { note, .. } => t.need_blocks(note,most,dark)
+                .Callout { note, .. } => t.need_blocks(note,most,dark)
+                .Pictures(list) => for picture in list { t.need(picture.src) }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Asks for the pictures of the page. It looks only at rows that show, so it runs after every event.
+fn State.ask_pictures(mut s: State) {
+    s.shots.clock += 1
+    if s.chat.picture is .Some(look) { for item in look.items { let _ = s.shots.touch(item.key) } }
+    if s.screen is .Preview { s.shots.need_blocks(s.preview.blocks,192,s.dark) }
+    if s.screen is .Chat {
+        if s.chat.comparison is .Some(c) && c.handoff.picture is .Some(picture) { s.shots.need(picture.src) }
+        let at = s.feed.list.shown()
+        for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
+            if s.feed.rows[i].is_step() { s.ask_steps(i); continue }
+            s.shots.need_blocks(s.feed.rows[i].blocks,MAX_BLOCKS,s.dark)
+            s.shots.need_blocks(s.feed.rows[i].tail,MAX_BLOCKS,s.dark)
+        }
+    }
+    s.fetch_pictures()
+}
+
+/// The pictures of the open steps in the group that begins at row `head`.
+priv fn State.ask_steps(mut s: State, head: u64) {
+    if s.feed.rows[head].group.count == 0 || !s.feed.is_open(head) { return }
+    for i in head..std.num.min(s.feed.rows.len(),s.feed.rows[head].group.last+1) {
+        if s.feed.rows[i].hidden || !s.feed.rows[i].fold.open(s.feed.rows[i].starts_open()) { continue }
+        s.shots.need_blocks(s.feed.rows[i].blocks,MAX_BLOCKS,s.dark)
+        if s.feed.rows[i].step is .Some(step) { for picture in step.pictures { s.shots.need(picture.src) } }
+    }
+}
+
+/// Reads files of the project through the server, a few at a time. The others are asked for again after the next event.
+priv fn State.fetch_pictures(mut s: State) {
+    let files = std.mem.take(mut s.shots.files)
+    if files.is_empty() { return }
+    let going: u64 = 0
+    s.pending.for_each() { _, q => if q.method == PICTURE_METHOD { going += 1 } }
+    for src in files {
+        let key = picture_key(src)
+        let .Some(path) = picture_path(s.root,src) else { s.shots.fail(key); continue }
+        if s.link != .Open || !s.project_folder() || going >= FILES_AT_ONCE { continue }
+        let shot = s.shots.get(key) ?? Shot { used: s.shots.clock }
+        s.serial += 1
+        let id = "desktop-picture-${s.serial}"
+        let encoded = ""
+        std.url.encode_component(mut encoded,path)
+        s.pending.insert(id.clone(),Pending { method: PICTURE_METHOD, value: key.clone(), stamp: s.serial })
+        s.effects.push(.File { id, path: "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_FILE+1}" })
+        going += 1
+        shot.stale = false
+        s.shots.put(key,shot)
+    }
+}
+
+const PICTURE_METHOD: str = "fs/picture"
+
+fn State.got_picture(mut s: State, key: str, status: u16, move body: Vec<u8>) {
+    if s.shots.get(key).is_none() { return }
+    if status != 200 || body.is_empty() || body.len() > MAX_FILE { s.shots.fail(key); return }
+    s.shots.jobs.push(PictureJob { key: key.clone(), what: .File(move body) })
+}
+
+priv fn is_inline(src: str) -> bool { src.len() > 5 && std.text.ascii_lower_str(src[..src.floor_char_boundary(5)].clone()) == "data:" }
+
+/// The file that a reply means, when it is a picture inside the project.
+fn picture_path(root: str, src: str) -> Option<str> {
+    let path = src.trim().clone()
+    if path.len() > 4096 { return .None }
+    if path.starts_with("file://") { path = path[7..].clone() }
+    if path.contains("%") {
+        let plain = ""
+        let read = try std.url.decode_component(path,mut plain)
+        if read.is_ok() { path = move plain }
+    }
+    while path.starts_with("./") { path = path[2..].clone() }
+    if path == "" || path.contains("://") || !is_picture(path) { return .None }
+    let full = if std.path.is_abs(path) { path } else { std.path.join(root,path) }
+    if allowed(root,full) { .Some(full) } else { .None }
+}
+
+priv fn Shots.fail(mut t: Shots, key: str) {
+    let old = t.get(key) ?? Shot {}
+    t.release(old)
+    t.put(key,Shot { state: .Failed, used: t.clock })
+}
+
+priv fn Shots.release(mut t: Shots, shot: Shot) {
+    if !shot.image.is_none() { t.dropped.push(shot.image) }
+    t.bytes -= std.num.min(t.bytes,shot.bytes)
+}
+
+fn Shots.receive(mut t: Shots, move drawn: Vec<Drawn>) {
+    t.busy = false
+    for d in move drawn {
+        let Drawn { key, image, width, height, base } = move d
+        let .Some(old) = t.get(key) else { continue }
+        let .Some(pic) = move image else { t.fail(key); continue }
+        let bytes = pic.pixels.len()
+        t.bytes = t.bytes-std.num.min(t.bytes,old.bytes)+bytes
+        t.put(key,Shot { state: .Ready, image: old.image, width, height, base, bytes, used: old.used })
+        t.fresh.push((key,move pic))
+    }
+    t.make_room()
+}
+
+/// Forgets the pictures that were off the page for longest until the rest fits.
+priv fn Shots.make_room(mut t: Shots) {
+    while t.bytes > SHOT_BYTES {
+        let oldest: Option<(str,u64)> = .None
+        for (key,shot) in t.known.entries_cloned() {
+            if shot.state != .Ready || shot.used >= t.clock { continue }
+            if oldest is .Some(best) && best.1 <= shot.used { continue }
+            oldest = .Some((key.clone(),shot.used))
+        }
+        let .Some(found) = oldest else { return }
+        t.forget(found.0)
+    }
+}
+
+priv fn Shots.forget(mut t: Shots, key: str) {
+    if t.known.remove(key) is .Some(shot) { t.release(shot) }
+}
+
+/// The files of the project may have changed, because a turn ended or another chat was opened.
+fn Shots.age(mut t: Shots) {
+    for (key,shot) in t.known.entries_cloned() {
+        if key.starts_with("p:") && shot.state != .Asked { t.put(key,Shot { stale: true, ..shot }) }
+    }
+}
+
+/// The connection ended, and answers that it owed never come.
+fn Shots.lost(mut t: Shots) {
+    t.jobs.clear()
+    t.busy = false
+    for (key,shot) in t.known.entries_cloned() { if shot.state == .Asked { let _ = t.known.remove(key) } }
+    t.age()
+}
+
+/// Another project has other files with the same names.
+fn Shots.clear(mut t: Shots) {
+    for (_,shot) in t.known.entries_cloned() { t.release(shot) }
+    t.known.clear()
+    t.jobs.clear()
+    t.fresh.clear()
+    t.bytes = 0
+}
+
+fn Shots.waits(t: Shots) -> bool { t.busy || !t.jobs.is_empty() }
+
+fn Shots.has_images(t: Shots) -> bool { !t.fresh.is_empty() || !t.dropped.is_empty() }
+
+fn Shots.upload(mut t: Shots, mut win: ui.Window) needs { ui.WindowHost } {
+    for image in std.mem.take(mut t.dropped) { win.release_image(image) }
+    for (key,pic) in std.mem.take(mut t.fresh) {
+        let .Some(shot) = t.get(key) else { continue }
+        shot.image = win.replace_image(shot.image,pic.pixels.view_of(),pic.w.to_u64(),pic.h.to_u64())
+        if shot.image.is_none() { t.fail(key) } else { t.put(key,shot) }
+    }
+}
+
+/// The fonts of the worker. They are read when the first picture needs them.
+struct PictureFonts { letters: Vec<u8>, fonts: Option<drawing_text.TextFonts> = .None }
+
+priv const MATH_FAMILY: str = "Cowork Math"
+
+/// Where macOS keeps a font for equations. Without it, `drawing_math` draws the signs itself.
+fn math_font() -> str { if std.os.target() == .MacOs { "/System/Library/Fonts/Supplemental/STIXTwoMath.otf" } else { "" } }
+
+fn draw_pictures(move jobs: Vec<PictureJob>, mut kit: PictureFonts) -> Vec<Drawn> {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = if std.mem.take(mut kit.fonts) is .Some(f) { move f } else {
+            let made = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+            if !kit.letters.is_empty() { let _ = try made.embed(MATH_FAMILY,drawing_fonts.Emphasis {},kit.letters.view_of(),"") }
+            made
+        }
+        let out: Vec<Drawn> = []
+        for job in move jobs {
+            let PictureJob { key, what } = move job
+            let drawn: Option<Drawn> = match move what {
+                .File(bytes) => read_picture(bytes.view_of(),mut fonts)
+                .Inline(src) => if inline_bytes(src) is .Some(bytes) { read_picture(bytes.view_of(),mut fonts) } else { .None }
+                .Math { tex, display, dark } => draw_equation(mut fonts,tex,display,dark)
+            }
+            if move drawn is .Some(d) { d.key = move key; out.push(move d) } else { out.push(Drawn { key }) }
+        }
+        kit.fonts = .Some(move fonts)
+        out
+    }
+}
+
+/// The bytes of a `data:` address.
+fn inline_bytes(src: str) -> Option<Vec<u8>> {
+    let comma = src.find(",") catch { _ => return .None }
+    if comma > 256 { return .None }
+    let head = std.text.ascii_lower_str(src[..comma].clone())
+    if !head.starts_with("data:image/") { return .None }
+    if !head.ends_with(";base64") {
+        let text = ""
+        std.url.decode_component(src[comma+1..],mut text) catch { _ => return .None }
+        return .Some(std.bytes.of_str(text))
+    }
+    let clean: Vec<u8> = Vec.with_capacity(src.len()-comma)
+    for i in comma+1..src.len() { let b = src.byte(i); if b > 32 { clean.push(b) } }
+    let bytes = std.enc.base64_decode_vec_with(clean.view_of(),.Standard,.Lenient) catch { _ => return .None }
+    .Some(move bytes)
+}
+
+priv fn read_picture(bytes: [u8], mut fonts: drawing_text.TextFonts) -> Option<Drawn> needs { drawing_fonts.FontFiles } {
+    let inner = drawing.Pictures.new()
+    let page = drawing_pictures.to_page(bytes,mut fonts,mut inner) catch { _ => return .None }
+    if page is .Some(page) {
+        // An SVG counts in pixels, of which 96 are 72 points.
+        let width = page.width*4.0/3.0
+        let height = page.height*4.0/3.0
+        if !(width >= 1.0 && height >= 1.0 && width <= 20000.0 && height <= 20000.0) { return .None }
+        drawing_pictures.read_svg_glyphs(mut fonts,page.ops)
+        let pic = drawing_text.page_to_picture(mut fonts,page,inner,drawing_raster.Options { scale: 8.0/3.0, max_side: SHOT_SIDE }) catch { _ => return .None }
+        return .Some(Drawn { key: "", image: .Some(as_image(move pic)), width: width.to_f32(), height: height.to_f32() })
+    }
+    let pic = drawing_raster.decode(bytes) catch { _ => return .None }
+    if pic.width == 0 || pic.height == 0 { return .None }
+    let width = pic.width.to_f32()
+    let height = pic.height.to_f32()
+    let made = as_image(move pic)
+    let long = std.num.max(width,height)
+    if long > SHOT_SIDE.to_f32() {
+        let k = SHOT_SIDE.to_f32()/long
+        made = image.resize_with_cap(made,std.num.max(1.0,width*k).to_u32(),std.num.max(1.0,height*k).to_u32(),64*1024*1024) catch { _ => return .None }
+    }
+    .Some(Drawn { key: "", image: .Some(move made), width, height })
+}
+
+priv fn as_image(move pic: drawing.Picture) -> image.Image { image.Image { w: pic.width.to_u32(), h: pic.height.to_u32(), pixels: move pic.rgba } }
+
+/// The sizes that `math.rs` uses. An equation in other text is scaled.
+const MATH_SIZE: f32 = 15.0
+const DISPLAY_MATH_SIZE: f32 = 16.5
+
+fn draw_equation(mut fonts: drawing_text.TextFonts, tex: str, display: bool, dark: bool) -> Option<Drawn> needs { drawing_fonts.FontFiles } {
+    let math = drawing_math.parse_latex(tex) catch { _ => return .None }
+    let ink = if dark { drawing.Color { r: 0xf5, g: 0xf4, b: 0xef } } else { drawing.Color { r: 0x1f, g: 0x1e, b: 0x1d } }
+    let size = if display { DISPLAY_MATH_SIZE } else { MATH_SIZE }
+    let styles: Vec<drawing_text.TextStyle> = [drawing_text.TextStyle { family: MATH_FAMILY, size: size.to_f64(), color: ink } for _ in math.looks]
+    let boxes = fonts.with_reader() { mut r =>
+        let made: Vec<drawing_math.MathBox> = []
+        if display { made.push(drawing_math.set(mut r,math,styles.view_of(),drawing_math.SetOptions {})) }
+        else { made = drawing_math.set_inline(mut r,math,styles.view_of(),drawing_math.SetOptions {}) }
+        made
+    }
+    let base = 0.0
+    let below = 0.0
+    let width = 0.0
+    for b in boxes {
+        base = std.f64.max(base,b.baseline)
+        below = std.f64.max(below,b.height-b.baseline)
+        width += b.width
+    }
+    let height = base+below
+    if !(width >= 0.5 && height >= 0.5 && width <= 4000.0 && height <= 4000.0) { return .None }
+    // Slanted letters reach over their box.
+    let edge = 1.0
+    let page = drawing.Page { width: width+2.0*edge, height: height+2.0*edge, background: drawing.Color { r: 0, g: 0, b: 0, a: 0 } }
+    let x = edge
+    for b in boxes { b.draw(drawing.Point.at(x,edge+base-b.baseline),mut page.ops); x += b.width }
+    let pic = drawing_text.page_to_picture(mut fonts,page,drawing.Pictures.new(),drawing_raster.Options { scale: 3.0, max_side: 4096 }) catch { _ => return .None }
+    .Some(Drawn { key: "", image: .Some(as_image(move pic)), width: page.width.to_f32(), height: page.height.to_f32(), base: (edge+base).to_f32() })
+}
+
+/// Pictures below each other or side by side, each with its caption. A press opens the preview.
+fn gallery(s: State, mut v: ui.View<Msg>, p: Paint, pictures: Vec<Picture>, width: f32) {
+    let n = pictures.len()
+    if n == 0 { return }
+    let least: f32 = if n == 3 { 174.0 } else { 224.0 }
+    let columns = std.num.max(1,std.num.min(n,((width+12.0)/(least+12.0)).to_u64()))
+    let each = (width-12.0*(columns-1).to_f32())/columns.to_f32()
+    let most: f32 = if n == 1 { 480.0 } else { 240.0 }
+    v.col("gallery",ui.Box { gap: 12.0 }) { mut v =>
+        for r in 0..(n+columns-1)/columns {
+            v.row_ix(r,ui.Box { gap: 12.0 }) { mut v =>
+                for i in r*columns..std.num.min(n,(r+1)*columns) {
+                    v.col_ix(i,ui.Box { w: .Fixed { pt: each }, gap: 6.0, align: if n == 1 { .Start } else { .Center } }) { mut v =>
+                        picture(s,mut v,p,pictures,i,each,most)
+                        if pictures[i].caption != "" { passage(mut v,"caption",pictures[i].caption,Type { size: 13.0, height: 18.0, ink: p.dim }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Picture.name(p: Picture) -> str { if p.alt != "" { p.alt.clone() } else if p.caption != "" { p.caption.clone() } else { "image" } }
+
+priv fn picture(s: State, mut v: ui.View<Msg>, p: Paint, all: Vec<Picture>, i: u64, width: f32, most: f32) {
+    let shown = all[i]
+    let known = s.shots.get(picture_key(shown.src))
+    let shot = known ?? Shot {}
+    if shot.width <= 0.0 || shot.state == .Failed {
+        let style = v.style(ui.Style { bg: .Some(p.soft), radius: 10.0 })
+        let q = p.on(p.soft)
+        let gone = shot.state == .Failed || (known.is_none() && s.link != .Open)
+        v.row("waiting",ui.Box { w: .Fixed { pt: std.num.min(width,360.0) }, h: .Fixed { pt: if gone { 56.0 } else { 120.0 } }, style, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            symbol(mut v,"icon","image",16.0,q.faint)
+            caption(mut v,"words",if gone { "Image unavailable" } else { "Loading image…" },q.dim,13.0,0,false)
+        }
+        return
+    }
+    let tall = if shown.height > 0.0 { std.num.min(shown.height,most) } else { most }
+    let fit = std.num.min(1.0,std.num.min(width/shot.width,tall/shot.height))
+    let room = ui.Size { w: std.num.max(1.0,shot.width*fit), h: std.num.max(1.0,shot.height*fit) }
+    let inner = room
+    let grow: f32 = 1.0
+    if shown.cover {
+        // The picture fits into the frame and is then made larger from its middle, so that the frame cuts what is too much.
+        room = ui.Size { w: width, h: if shown.height > 0.0 { tall } else { std.num.min(tall,260.0) } }
+        let k = std.num.max(room.w/shot.width,room.h/shot.height)
+        let part = std.num.min(room.w/shot.width,room.h/shot.height)
+        inner = ui.Size { w: shot.width*part, h: shot.height*part }
+        grow = k/part
+    }
+    let items: Vec<Seen> = [Seen { key: picture_key(one.src), label: one.name() } for one in all]
+    let frame = v.style(ui.Style { radius: 12.0, clip_children: true })
+    v.stack("picture",ui.Box { w: .Fixed { pt: room.w }, h: .Fixed { pt: room.h }, style: frame }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0,0), pad: ui.Insets.zero(), radius: 12.0 })
+        v.button_box("open","Enlarge ${shown.name()}",.Fill,.Fill,clear,.Chat(.Look(.Open(move items,i),Stage {})))
+        v.col("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.image_styled("image",inner,shot.image,v.style(ui.Style { scale: grow, radius: if shown.cover { 0.0 } else { 12.0 } }))
+        }
+    }
 }

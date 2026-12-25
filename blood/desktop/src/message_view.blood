@@ -5,14 +5,14 @@ namespace desktop
 fn user_bubble(s: State, row: Row, mut v: ui.View<Msg>, p: Paint, how: Prose) {
     v.col("person",ui.Box { align: .End, gap: 4.0 }) { mut v =>
         let style = v.style(ui.Style { bg: .Some(p.soft), radius: 16.0 })
-        v.col("bubble",ui.Box { w: .Hug, max_w: 580.0, style, pad: ui.Insets.xy(14.0,9.0) }) { mut v => user_text(mut v,p,shorten(row.text,8192),std.num.min(552.0,how.width-28.0)) }
+        v.col("bubble",ui.Box { w: .Hug, max_w: 580.0, style, pad: ui.Insets.xy(14.0,9.0) }) { mut v => user_text(s,mut v,p,shorten(row.text,8192),std.num.min(552.0,how.width-28.0)) }
         let copied = s.chat.copied == copy_name(how.key,.None)
         v.row("below",ui.Box { w: .Hug, style: shows_on_hover(mut v,copied) }) { mut v => copy_chip(mut v,p,"copy","Copy",copied,.CopyText(how.key.clone())) }
     }
 }
 
 /// Code between backticks stands on a chip. Other marks stay as they were typed.
-priv fn user_text(mut v: ui.View<Msg>, p: Paint, text: str, width: f32) {
+priv fn user_text(s: State, mut v: ui.View<Msg>, p: Paint, text: str, width: f32) {
     let q = p.on(p.soft)
     let p = Paint { code: q.tint(q.text,0.10), ..q }
     let t = Type { height: 22.0, ..p.body() }
@@ -24,7 +24,7 @@ priv fn user_text(mut v: ui.View<Msg>, p: Paint, text: str, width: f32) {
         lines.push(move spans)
     }
     v.col("message",ui.Box { w: .Fixed { pt: std.num.min(width,widest+1.0) } }) { mut v =>
-        for i in 0..lines.len() { v.col_ix(i,ui.Box { min_h: t.height }) { mut v => if !lines[i].is_empty() { flow(mut v,p,"line",lines[i],t,std.num.min(width,widest+1.0)) } } }
+        for i in 0..lines.len() { v.col_ix(i,ui.Box { min_h: t.height }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],t,std.num.min(width,widest+1.0)) } } }
     }
 }
 

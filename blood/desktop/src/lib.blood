@@ -116,6 +116,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         std.sys.Stdio.eprintln("Use absolute workspace and home paths.")
         return 2
     }
+    let letters = std.sys.Fs.read(math_font()) ?? []
     let nonce = std.sys.Random.bytes(16) catch {
         _ => { std.sys.Stdio.eprintln("Could not initialize the runtime identity."); return 2 }
     }
@@ -174,13 +175,14 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         defer inputs.release()
         defer results.release()
         scope {
-            let processor = fork { background(inputs,results) }
+            let processor = fork { background(inputs,results,letters.clone()) }
             let io = fork { worker.run(options) }
             while !s.quit && !s.reconnect {
-                r.set_idle_wait_ms(if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
+                r.set_idle_wait_ms(if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() || s.shots.waits() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
                 if !r.next(mut s, shell, window, update) { s.quit = true; break }
                 let dirty = s.pump(worker)
-                if !s.work.is_empty() || s.preview.page_requested() { s.start_jobs(inputs) }
+                s.ask_pictures()
+                if !s.work.is_empty() || !s.shots.jobs.is_empty() || s.preview.page_requested() { s.start_jobs(inputs) }
                 let complete = s.finish_jobs(results)
                 let reflow = false
                 s.feed.settle()

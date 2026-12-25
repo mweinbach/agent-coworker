@@ -200,7 +200,7 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
                 set_text(mut v,"words",step.error,p.trace(p.danger),wide-22.0)
             }
         }
-        if d.command != "" { command_block(mut v,p,d.command,wide) }
+        if d.command != "" { command_block(s,mut v,p,d.command,wide) }
         if d.output != "" { v.scroll("output",ui.Box { max_h: 420.0 }) { mut v => set_text(mut v,"text",d.output,Type { ink: p.dim, ..mono },wide) } }
         if d.meta != "" { passage(mut v,"meta",d.meta,Type { size: 12.5, height: 18.0, ink: p.dim }) }
         if d.path != "" { set_text(mut v,"path",d.path,p.trace(p.text),wide) }
@@ -241,7 +241,7 @@ fn small_button(mut v: ui.View<Msg>, p: Paint, key: str, icon: str, label: str, 
     }
 }
 
-fn command_block(mut v: ui.View<Msg>, p: Paint, command: str, width: f32) {
+fn command_block(s: State, mut v: ui.View<Msg>, p: Paint, command: str, width: f32) {
     let style = v.style(ui.Style { radius: 10.0, border: .Some(p.edge), border_w: 1.0 })
     v.row("command",ui.Box { style, gap: 8.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
         let mono = Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.text }
@@ -249,7 +249,7 @@ fn command_block(mut v: ui.View<Msg>, p: Paint, command: str, width: f32) {
         v.text_box("prompt","$$",.Hug,.Hug,mark)
         let lines = shell_lines(shorten(command,8192))
         v.col("lines",ui.Box {}) { mut v =>
-            for i in 0..std.num.min(lines.len(),200) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !lines[i].is_empty() { flow(mut v,p,"line",lines[i],mono,width-46.0) } } }
+            for i in 0..std.num.min(lines.len(),200) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],mono,width-46.0) } } }
         }
     }
 }
@@ -308,7 +308,7 @@ priv fn code_panel(s: State, mut v: ui.View<Msg>, p: Paint, key: str, d: Detail,
         v.scroll("scroll",ui.Box { max_h: if raw { 340.0 } else { 280.0 } }) { mut v =>
             v.col("text",ui.Box { pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
                 if raw { set_text(mut v,"code",d.raw,mono,width-26.0); return }
-                for i in 0..std.num.min(d.code.len(),TINTED_LINES) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !d.code[i].is_empty() { flow(mut v,p,"line",d.code[i],mono,width-26.0) } } }
+                for i in 0..std.num.min(d.code.len(),TINTED_LINES) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !d.code[i].is_empty() { flow(s,mut v,p,"line",d.code[i],mono,width-26.0) } } }
             }
         }
     }

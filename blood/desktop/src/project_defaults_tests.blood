@@ -39,3 +39,14 @@ test "an answer for another folder changes nothing" {
     s.defaults_result(old,std.json.Value.parse(r#"{"events":[{"type":"session_config","config":{"workflowMaxConcurrentAgents":16}}]}"#)?)
     assert !s.defaults.loaded && !s.defaults.reading
 }
+
+test "turning off the saving of large output sends null, and the usual limit shows until a number is set" {
+    let s = State { root: "/Work", link: .Open }
+    assert s.defaults.saves_output()
+    s.act(.Set(.Overflow(loose.object([("toolOutputOverflowChars",.Null)]))))
+    let req = sent(s,0)
+    assert string(req,"method") == FOLDER_SET && get(get(req,"params"),"config").get_view("toolOutputOverflowChars") is .Some(.Null)
+    s.receive(r#"{"id":"desktop-1","result":{"event":{"config":{}}}}"#)
+    s.receive(r#"{"id":"desktop-2","result":{"events":[{"type":"session_config","config":{"toolOutputOverflowChars":null}}]}}"#)
+    assert !s.defaults.saves_output() && s.pages.text("threshold") == "25000"
+}

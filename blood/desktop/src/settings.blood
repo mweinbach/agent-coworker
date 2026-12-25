@@ -72,7 +72,7 @@ priv fn list_over_page(s: State, mut v: ui.View<Msg>, p: Paint) {
 /// The page that is open. The Models screen is the same page as the one here.
 fn State.settings_page(s: State) -> Section { if s.screen == .Models { .Models } else { s.settings } }
 
-priv fn has_actions(s: State) -> bool { s.settings_page() is .Models | .Agents | .Tools | .Defaults | .Backups | .Usage | .Updates }
+priv fn has_actions(s: State) -> bool { s.settings_page() is .Models | .Agents | .Tools | .Defaults | .Access | .Backups | .Chats | .Usage | .Updates }
 
 /// Buttons for a page, at the right of its title.
 priv fn page_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -81,7 +81,9 @@ priv fn page_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
         .Agents => helpers_actions(s,mut v,p)
         .Tools => tools_actions(s,mut v,p)
         .Defaults => behavior_actions(s,mut v,p)
+        .Access => remote_actions(s,mut v,p)
         .Backups => backups_actions(s,mut v,p)
+        .Chats => chats_actions(s,mut v,p)
         .Usage => usage_actions(s,mut v,p)
         .Updates => updates_actions(s,mut v,p)
         _ => {}
@@ -97,7 +99,7 @@ priv fn page_body(s: State, mut v: ui.View<Msg>, p: Paint) {
         .Defaults => behavior_page(s,mut v,p)
         .Access => remote_page(s,mut v,p)
         .Backups => backups_page(s,mut v,p)
-        .Chats => conversation_import_page(s,mut v,p)
+        .Chats => chats_page(s,mut v,p)
         .Usage => usage_page(s,mut v,p)
         .Privacy => privacy_page(s,mut v,p)
         .Desktop => desktop_page(s,mut v,p)
@@ -172,13 +174,14 @@ fn State.load_section(mut s: State) {
     if s.screen != .Settings || s.link != .Open { return }
     match s.settings {
         .Backups => s.read_backups()
-        .Defaults => s.read_defaults()
+        .Defaults | .Diagnostics => s.read_defaults()
         .Agents => { s.read_helpers(); s.read_defaults(); s.read_extensions(); s.read_servers() }
         .Memory => { s.read_memories(); s.read_defaults() }
         .Tools => {
             s.read_extensions(); s.read_markets(); s.read_servers(); s.read_defaults()
             if s.flag("openAiNativeConnectors") { s.read_apps(false) }
         }
+        .Chats => s.read_archive()
         .Usage => s.request_usage()
         .Models => { s.study_models(); s.read_defaults() }
         _ => {}

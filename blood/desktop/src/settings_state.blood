@@ -20,6 +20,7 @@ struct Pages {
     agents: SubagentsPage = SubagentsPage {},
     servers: ServersPage = ServersPage {},
     memory: MemoryPage = MemoryPage {},
+    archive: Archive = Archive {},
     /// How many seconds the local time is ahead of UTC. None until the computer said it.
     zone: i64 = 0,
     /// The settings list is open over the page in a narrow window.
@@ -36,11 +37,13 @@ enum Ask { Nothing, NewProvider, ModelList(str), Helper, Tool(ToolDialog), Serve
 enum SettingAction {
     Typing(TypingAction), Type { name: str, value: str },
     Ask(Ask), Question(Question), Answer(bool), Reveal(str), List(bool),
-    ReadDefaults, Behavior(BehaviorAction), Models(ModelsAction), Agents(HelperAction), Tool(ToolAction), Server(ServerAction), Memory(MemoryAction), Zone(i64), SearchOptions(std.json.Value),
+    ReadDefaults, Behavior(BehaviorAction), Models(ModelsAction), Agents(HelperAction), Tool(ToolAction), Server(ServerAction), Memory(MemoryAction), Archive(ArchiveAction), Zone(i64), SearchOptions(std.json.Value),
     Theme(Look), SystemLook(bool), Seen(bool), Motion(bool), Reduce, Flag(str),
     Shortcut(ShortcutAction),
     Telemetry(Channel), NoTelemetry,
     HiddenFiles, Developer, RunSetup,
+    /// Part of the folder's settings: how much tool output stays in the chat.
+    Overflow(std.json.Value),
     MakeReport, ShowReport, OpenLogs, CopySummary, ReadServer,
 }
 
@@ -62,6 +65,7 @@ fn State.setting_action(mut s: State, move action: SettingAction) {
         .Tool(a) => s.tool_action(move a)
         .Server(a) => s.server_action(move a)
         .Memory(a) => s.memory_action(move a)
+        .Archive(a) => s.archive_action(move a)
         .Zone(seconds) => s.pages.zone = seconds
         .SearchOptions(all) => { let _ = s.save_config([("providerOptions",move all)]) }
         .List(open) => s.pages.list_open = open
@@ -80,6 +84,9 @@ fn State.setting_action(mut s: State, move action: SettingAction) {
         .NoTelemetry => { s.pages.options.channels.clear(); s.effects.push(.Remember) }
         .HiddenFiles => { s.pages.options.hidden_files = !s.pages.options.hidden_files; s.effects.push(.Remember) }
         .Developer => { s.pages.options.developer = !s.pages.options.developer; s.effects.push(.Remember) }
+        .Overflow(config) => if s.save_defaults(loose.object([("config",move config)])) {
+            s.pages.reset_text("threshold","${loose.count_at(s.defaults.config,"toolOutputOverflowChars") ?? USUAL_OVERFLOW}")
+        }
         .RunSetup => s.act(.Navigate(.Onboarding))
         .MakeReport => s.effects.push(.SaveReport)
         .ShowReport => if s.pages.report.path != "" { s.effects.push(.Reveal(s.pages.report.path.clone())) }
@@ -127,6 +134,8 @@ struct Options {
     shortcut_on: bool = false,
     shortcut: str = USUAL_CHORD,
     channels: Vec<Channel> = [],
+    /// Days after which archived chats are deleted. 0 keeps them.
+    delete_after: u64 = 0,
     /// What the server may do once it starts: use tools, MCP servers and saved memory, and skip every approval.
     tools: bool = false,
     mcp: bool = false,
@@ -161,7 +170,7 @@ fn Options.saved(o: Options) -> std.json.Value {
         ("look",loose.text(o.look.id())), ("lively",loose.flag(o.lively)), ("still",loose.flag(o.still)),
         ("hiddenFiles",loose.flag(o.hidden_files)), ("developer",loose.flag(o.developer)),
         ("shortcutOn",loose.flag(o.shortcut_on)), ("shortcut",loose.text(o.shortcut)),
-        ("telemetry",loose.list(on)), ("flags",flags.finish()),
+        ("deleteArchivedAfter",number(o.delete_after)), ("telemetry",loose.list(on)), ("flags",flags.finish()),
         ("allowTools",loose.flag(o.tools)), ("allowMcp",loose.flag(o.mcp)), ("memory",loose.text(o.memory)), ("yolo",loose.flag(o.yolo)),
         ("perFolder",loose.flag(o.per_folder)), ("shared",if o.shared.encode().len() > 32768 { .Null } else { o.shared.clone() }),
         ("noStudio",loose.flag(o.no_studio)), ("hiddenModels",loose.list(texts(o.hidden_models))),
@@ -177,6 +186,7 @@ fn Options.read(v: std.json.Value, dark: bool) -> Options {
     o.hidden_files = get(v,"hiddenFiles").as_bool() ?? false
     o.developer = get(v,"developer").as_bool() ?? false
     o.shortcut_on = get(v,"shortcutOn").as_bool() ?? false
+    o.delete_after = std.num.min(loose.count_at(v,"deleteArchivedAfter") ?? 0,3650)
     o.tools = get(v,"allowTools").as_bool() ?? false
     o.mcp = get(v,"allowMcp").as_bool() ?? false
     if string(v,"memory") is "off" | "review" | "auto" { o.memory = string(v,"memory") }

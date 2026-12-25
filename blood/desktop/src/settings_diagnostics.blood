@@ -60,6 +60,8 @@ fn diagnostics_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         badge(mut v,p,"waiting","${counted(s.pending.len(),"request")} waiting",.Plain)
     }
 
+    large_output(s,mut v,p)
+
     section_header(mut v,p,"files","File explorer","Configure how files are displayed in the workspace.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"hidden",Setting { title: "Show hidden files", about: "Display dotfiles and other hidden system files.", first: true }) { mut v => switch(mut v,p,"hidden","Show hidden files",s.pages.options.hidden_files,.Set(.HiddenFiles)) }
 
@@ -71,6 +73,44 @@ fn diagnostics_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         v.row("again",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
             badge(mut v,p,"state",word,h)
             press(mut v,p,"run","","Run onboarding again",.Soft,true,ask_first("Run onboarding again?","This opens the first-time setup walkthrough. Your chats, projects and settings stay as they are.","Run onboarding again",false,.Set(.RunSetup)))
+        }
+    }
+}
+
+/// Characters of one tool result that stay in the chat unless the folder says otherwise.
+const USUAL_OVERFLOW: u64 = 25_000
+
+fn Defaults.saves_output(d: Defaults) -> bool { !(d.config.get_view("toolOutputOverflowChars") is .Some(.Null)) }
+
+priv fn large_output(s: State, mut v: ui.View<Msg>, p: Paint) {
+    section_header(mut v,p,"output","Large tool output handling","Save very large tool output to scratch files instead of keeping all of it inline.",28.0) { mut v => nothing(mut v) }
+    if s.root == "" {
+        setting(mut v,p,"no-folder",Setting { title: "No workspace available", about: "Add a workspace to configure large tool output handling.", first: true }) { mut v => nothing(mut v) }
+        return
+    }
+    let d = s.defaults
+    let can = s.link == .Open && d.loaded
+    let (word,h): (str,Hue) = match s.link { .Open => ("Running",.Good), .Starting => ("Starting",.Warning), .Offline => ("Stopped",.Plain) }
+    setting(mut v,p,"folder",Setting { title: s.workspace_label(), about: s.root.clone(), first: true }) { mut v => badge(mut v,p,"server",word,h) }
+    let on = d.saves_output()
+    let name = "Save oversized tool output to scratch files"
+    let flip = if on { loose.object([("toolOutputOverflowChars",.Null)]) } else { loose.object([("clearToolOutputOverflowChars",loose.flag(true))]) }
+    setting(mut v,p,"save-output",Setting { title: name.clone(), about: "When enabled, oversized tool results are saved to disk instead of filling chat history." }) { mut v =>
+        switch(mut v,p,"save-output",name,on,.Set(.Overflow(flip.clone())),can)
+    }
+    let active = loose.count_at(d.config,"toolOutputOverflowChars") ?? USUAL_OVERFLOW
+    let typed = std.num.parse_u64(s.pages.text("threshold").trim()) catch { _ => std.u64.MAX }
+    let fits = typed <= 4_294_967_295
+    hairline(mut v,"threshold-line",p)
+    v.col("spill",ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0,16.0) }) { mut v =>
+        prose(mut v,"title","Spill after this many characters",p.text)
+        prose(mut v,"about","Characters kept inline before writing oversized tool output to disk.",p.dim)
+        form_field(s,mut v,p,"threshold","$USUAL_OVERFLOW",220.0)
+        if on && !fits { prose(mut v,"wrong","Use a non-negative whole number.",p.danger) }
+        else { prose(mut v,"active","Active threshold: $active characters (stored under ${s.root}/.ModelScratchpad). Set to 0 to keep everything in the chat.",p.dim) }
+        v.row("buttons",ui.Box { gap: 8.0 }) { mut v =>
+            press(mut v,p,"save","","Save threshold",.Soft,can && on && fits && typed != active,.Set(.Overflow(loose.object([("toolOutputOverflowChars",number(typed))]))))
+            press(mut v,p,"reset","","Reset to default",.Soft,can && (!on || d.config.get_view("defaultToolOutputOverflowChars").is_some()),.Set(.Overflow(loose.object([("clearToolOutputOverflowChars",loose.flag(true))]))))
         }
     }
 }
@@ -99,6 +139,8 @@ fn button_flow(mut v: ui.View<Msg>, p: Paint, key: str, move buttons: Vec<(str,s
 fn settings_dialogs(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.pages.question is .Some(q) { question_dialog(mut v,p,q); return }
     if s.backup_page() { backup_question(s,mut v,p); return }
+    if s.remote.review is .Some(review) && s.on_remote_page() { remote_question(mut v,p,review); return }
+    if s.importer.open { import_dialog(s,mut v,p); return }
     match s.pages.ask {
         .Nothing => {}
         .NewProvider => new_provider_dialog(s,mut v,p)

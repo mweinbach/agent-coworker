@@ -33,6 +33,7 @@ fn State.ready(mut s: State) {
     s.complete_quick_launch()
     if s.backup_page() { s.read_backups() }
     if s.screen == .Settings && !(s.settings is .Models | .Backups) { s.load_section() }
+    if s.pages.options.delete_after > 0 && !s.pages.archive.reading { s.read_archive() }
     if s.active != "" { let id = s.active.clone(); s.load(id) }
 }
 
@@ -51,6 +52,7 @@ fn State.closed(mut s: State, reason: str) {
     s.disconnect_for = ""
     s.extensions = Registry {}
     s.pages.servers = ServersPage {}
+    s.pages.archive = Archive {}
     s.pages.memory.saving = false
     if s.backups.writing() { s.info = "Backup change interrupted. Check the workspace and refresh before trying again." }
     s.backups = BackupPanel {}
@@ -258,6 +260,7 @@ fn State.take_frame(mut s: State, move frame: protocol.Incoming) {
 fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,.Null); return }
     if is_chat_change(p) { s.chat_change_reply(p,.Some(message.clone())); return }
+    if is_archive_rpc(p) { s.archive_reply(p,.Null,message); return }
     if is_backup_rpc(p) { s.backup_failed(p); return }
     if p.method == BUDGET_METHOD || (p.method == "thread/read" && p.value.starts_with("usage-")) {
         if p.thread != s.active || p.stamp != s.generation { return }
@@ -318,6 +321,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
     if is_chat_change(p) { s.chat_change_reply(p,.None); return }
+    if is_archive_rpc(p) { s.archive_reply(p,v,""); return }
     if is_backup_rpc(p) { s.backup_result(p,v); return }
     if is_setup_model_rpc(p) { s.setup_model_reply(p,v); return }
     if defaults_method(p.method) { s.defaults_result(p,v); return }

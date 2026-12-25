@@ -1,0 +1,224 @@
+/// The Chats page: conversations to import, how long archived chats stay, and the archived chats of this workspace.
+/// The list is read in full, unlike the chat list at the left, which has one page of it.
+namespace desktop
+
+/// An archived chat. `at` is the time as the server wrote it, which it checks again before it deletes.
+struct OldChat { id: str, title: str, at: str, when: u64 }
+
+struct Archive {
+    chats: Vec<OldChat> = [],
+    loaded: bool = false,
+    /// Rows of the list that is on its way, and its number. Answers to an older one do not count.
+    coming: Vec<OldChat> = [],
+    reading: bool = false,
+    round: u64 = 0,
+    /// Chats with a change on its way.
+    busy: Vec<str> = [],
+    /// Chats that were kept long enough and go next.
+    expired: Vec<OldChat> = [],
+    problem: str = "",
+}
+
+enum ArchiveAction { Refresh, Restore(str), Delete(str), Keep(u64) }
+
+const PERIODS: [(str,str); 4] = [("0","Never auto-delete"),("7","After 7 days"),("30","After 30 days"),("90","After 90 days")]
+
+priv const ARCHIVE: str = "archive-page "
+/// More archived chats than this are not listed.
+priv const MOST_ARCHIVED: u64 = 20_000
+priv const DELETES_AT_ONCE: u64 = 8
+
+fn is_archive_rpc(p: Pending) -> bool { p.value.starts_with(ARCHIVE) }
+
+fn State.archive_action(mut s: State, move action: ArchiveAction) {
+    match move action {
+        .Refresh => s.read_archive()
+        .Restore(id) => s.change_archived(id,"thread/archived/set",loose.object([("threadId",loose.text(id)),("archived",loose.flag(false))]))
+        .Delete(id) => {
+            if s.busy_chat(id) { s.pages.archive.problem = "Finish, answer or stop this turn first."; return }
+            if id == s.active { s.select("") }
+            s.change_archived(id,"cowork/session/delete",loose.object([("targetSessionId",loose.text(id))]))
+        }
+        .Keep(days) => {
+            s.pages.options.delete_after = days
+            s.effects.push(.Remember)
+            // Only the server's own times count, so its list comes first.
+            if days > 0 { s.read_archive() } else { s.pages.archive.expired.clear() }
+        }
+    }
+}
+
+fn State.read_archive(mut s: State) {
+    if s.link != .Open { return }
+    s.pages.archive.round += 1
+    s.pages.archive.coming.clear()
+    s.pages.archive.reading = s.read_archive_from(0)
+}
+
+priv fn State.read_archive_from(mut s: State, offset: u64) -> bool {
+    s.issue("thread/list",loose.object([("limit",number(HISTORY_PAGE)),("offset",number(offset))]),"","$ARCHIVE${s.pages.archive.round} $offset")
+}
+
+priv fn State.change_archived(mut s: State, id: str, method: str, data: std.json.Value) {
+    if s.pages.archive.busy.contains(id) { return }
+    s.pages.archive.problem = ""
+    if s.issue(method,data,"","$ARCHIVE$id") { s.pages.archive.busy.push(id.clone()) }
+}
+
+fn State.archive_reply(mut s: State, p: Pending, v: std.json.Value, error: str) {
+    let name = p.value[ARCHIVE.len()..].clone()
+    if p.method == "thread/list" { s.archive_page(name,v,error); return }
+    let old = s.pages.archive.chats.find({ c => c.id == name })
+    s.pages.archive.busy.retain({ id => id != name })
+    if error == "" {
+        s.pages.archive.chats.retain({ c => c.id != name })
+        if p.method == "cowork/session/delete" { s.chrome.gone.push(name.clone()) }
+    } else if p.thread == "" {
+        let verb = if p.method == "cowork/session/delete" { "delete" } else { "restore" }
+        s.pages.archive.problem = "Could not $verb \"${shorten(if old is .Some(c) { c.title.clone() } else { name.clone() },60)}\". ${shorten(error,300)}"
+    }
+    s.delete_expired()
+    if s.pages.archive.busy.is_empty() { s.refresh() }
+}
+
+priv fn State.archive_page(mut s: State, name: str, v: std.json.Value, error: str) {
+    let .Ok(part) = try name.split_once(" ") else { return }
+    if part.before != "${s.pages.archive.round}" { return }
+    let .List { items } = get(v,"threads") else {
+        s.pages.archive.reading = false
+        s.pages.archive.problem = if error == "" { "Could not read the archived chats." } else { shorten(error,300) }
+        return
+    }
+    let n = std.num.min(items.len(),HISTORY_PAGE)
+    for i in 0..n {
+        if get(items[i],"archived").as_bool() != .Some(true) || s.pages.archive.coming.len() >= MOST_ARCHIVED { continue }
+        let .Some(c) = parse_chat(items[i]) else { continue }
+        let at = string(items[i],"archivedAt")
+        let when = seconds_of(at)
+        s.pages.archive.coming.push(OldChat { id: c.id.clone(), title: chat_title(c), at, when: if when == 0 { c.updated } else { when } })
+    }
+    let next = (std.num.parse_u64(part.after) ?? 0)+n
+    if n > 0 && next < (loose.count_at(v,"total") ?? next) && s.pages.archive.coming.len() < MOST_ARCHIVED && s.read_archive_from(next) { return }
+    s.pages.archive.reading = false
+    s.pages.archive.loaded = true
+    s.pages.archive.problem = ""
+    s.pages.archive.chats = newest_once(std.mem.take(mut s.pages.archive.coming))
+    s.find_expired()
+}
+
+/// The chats by the time they were archived. The list may shift between two of its pages, so a chat can come twice.
+priv fn newest_once(move rows: Vec<OldChat>) -> Vec<OldChat> {
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    let out: Vec<OldChat> = []
+    for c in move rows { if !seen.contains(c.id) { seen.insert(c.id.clone(),true); out.push(move c) } }
+    out.sort_by({ a, b => b.when.cmp(a.when) })
+    out
+}
+
+priv fn OldChat.expired(c: OldChat, now: u64, days: u64) -> bool { days > 0 && c.when > 0 && now.saturating_sub(c.when) > days*86400 }
+
+/// The chats that a choice of `days` would delete at once.
+priv fn State.expired_count(s: State, days: u64) -> u64 {
+    let n: u64 = 0
+    for c in s.pages.archive.chats { if c.at != "" && c.expired(s.chrome.now,days) { n += 1 } }
+    n
+}
+
+/// Deletes what was archived long enough ago. The open chat stays until another one is open.
+priv fn State.find_expired(mut s: State) {
+    let days = s.pages.options.delete_after
+    if days == 0 || s.chrome.now == 0 || s.chrome.window != 0 { return }
+    let out: Vec<OldChat> = []
+    for c in s.pages.archive.chats {
+        if c.at != "" && c.expired(s.chrome.now,days) && c.id != s.active && !s.pages.archive.busy.contains(c.id) { out.push(c.clone()) }
+    }
+    s.pages.archive.expired = move out
+    s.delete_expired()
+}
+
+priv fn State.delete_expired(mut s: State) {
+    while s.pages.archive.busy.len() < DELETES_AT_ONCE {
+        let .Ok(c) = try s.pages.archive.expired.pop() else { return }
+        if c.id == s.active { continue }
+        // The server refuses when the chat was restored or archived again in the meantime.
+        let data = loose.object([("targetSessionId",loose.text(c.id)),("ifArchivedAt",loose.text(c.at))])
+        if !s.issue("cowork/session/delete",data,"expired","$ARCHIVE${c.id}") { return }
+        s.pages.archive.busy.push(c.id.clone())
+    }
+}
+
+/// Asks first when the choice deletes chats right away.
+fn State.keep_message(s: State, days: u64) -> Msg {
+    let go: Msg = .Set(.Archive(.Keep(days)))
+    let n = s.expired_count(days)
+    if n == 0 { return go }
+    ask_first("Delete older archived chats?","${counted(n,"chat")} ${if n == 1 { "was" } else { "were" }} archived more than $days days ago and will be permanently deleted with their transcripts. Chats you archive later are deleted $days days after that. This cannot be undone.",
+        "Delete and turn on",true,move go)
+}
+
+fn chats_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
+    press(mut v,p,"refresh","refresh-ccw","Refresh archived",.Soft,s.link == .Open && !s.pages.archive.reading,.Set(.Archive(.Refresh)))
+}
+
+fn chats_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let open = s.link == .Open && !s.reconnect && s.root != ""
+    v.col("chats",ui.Box { gap: 28.0 }) { mut v =>
+        v.col("import",ui.Box {}) { mut v =>
+            section_header(mut v,p,"header","Import conversations","Import transcripts from Codex, Claude Code, or Cowork backups.",0.0) { mut v => nothing(mut v) }
+            setting(mut v,p,"importer",Setting { title: "Conversation importer", about: "Scan local archives, review matching conversations, and skip already-imported threads.", first: true, wide: 170.0 }) { mut v =>
+                press(mut v,p,"open","","Import conversations…",.Soft,open,.ConversationImport(.Open))
+            }
+        }
+        v.col("retention",ui.Box {}) { mut v =>
+            section_header(mut v,p,"header","Retention","Delete archived chats for good after a chosen period.",0.0) { mut v => nothing(mut v) }
+            setting(mut v,p,"keep",Setting { title: "Auto-delete archived chats", about: "Permanently deletes archived chats and their transcripts in every workspace once they have been archived this long.", first: true, wide: 210.0 }) { mut v =>
+                let days = s.pages.options.delete_after
+                choice_box(mut v,p,s,"chats-keep","Auto-delete archived chats",period_name(days),210.0) {
+                    let items: Vec<MenuItem> = []
+                    for (id,name) in PERIODS { let n = std.num.parse_u64(id) ?? 0; items.push(MenuItem { label: name.clone(), msg: s.keep_message(n), checked: n == days }) }
+                    items
+                }
+            }
+        }
+        v.col("archived",ui.Box {}) { mut v => archived_list(s,mut v,p) }
+    }
+}
+
+priv fn period_name(days: u64) -> str {
+    for (id,name) in PERIODS { if id == "$days" { return name.clone() } }
+    "After $days days"
+}
+
+priv fn archived_list(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let a = s.pages.archive
+    section_header(mut v,p,"header","Archived chats","Restore conversations back to the sidebar or permanently remove them.",0.0) { mut v => nothing(mut v) }
+    let q = s.pages.text("archived search")
+    let found: Vec<u64> = []
+    for i in 0..a.chats.len() { if found_in(q,a.chats[i].title,a.chats[i].id) { found.push(i) } }
+    v.row("find",ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(0.0,12.0) }) { mut v =>
+        v.col("box",ui.Box { w: .Fill, max_w: 320.0 }) { mut v =>
+            search_text(mut v,p,"search","Search archived titles...",q) { move value => .Set(.Type { name: "archived search", value: move value }) }
+        }
+        badge(mut v,p,"count","${found.len()} archived")
+    }
+    if a.problem != "" { notice(mut v,p,"problem",.Bad,a.problem) { mut v => nothing(mut v) } }
+    if !a.loaded && a.reading { prose(mut v,"reading","Loading archived chats…",p.dim); return }
+    if found.is_empty() {
+        let words = if q.trim() == "" { ("No archived chats","Archive threads from the chat list to store them cleanly here.") } else { ("No matching archived chats","Try a different search query.") }
+        empty_state(mut v,p,"none","archive-restore",words) { mut v => nothing(mut v) }
+        return
+    }
+    for k in s.pages.rows_from("archived",found.len())..s.pages.rows_to("archived",found.len()) {
+        let c = a.chats[found[k]]
+        let free = s.link == .Open && !a.busy.contains(c.id)
+        let time = if c.at == "" { "" } else { " · Archived ${s.pages.local_time(c.at)}" }
+        setting(mut v,p,"chat-$k",Setting { title: c.title.clone(), about: "${s.workspace_label()}$time", first: k == 0, wide: 190.0 }) { mut v =>
+            v.row("actions",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                press(mut v,p,"restore","refresh-ccw","Restore",.Soft,free,.Set(.Archive(.Restore(c.id.clone()))))
+                press(mut v,p,"delete","trash-2","Delete",.Soft,free,ask_first("Delete archived chat permanently?",
+                    "Permanently deletes \"${shorten(c.title,120)}\" and its transcript from this workspace. This cannot be undone.","Delete chat",true,.Set(.Archive(.Delete(c.id.clone())))))
+            }
+        }
+    }
+    more_rows(s,mut v,p,"archived",found.len())
+}

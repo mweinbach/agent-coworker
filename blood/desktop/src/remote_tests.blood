@@ -111,22 +111,22 @@ test "Remote Access device controls require confirmation and accept only server 
     s.remote.accept(.Devices { port: 6400, devices: mobile_sample() },0)
     assert s.remote.devices.len() == 1 && s.remote.port == 6400
     for key in 0..7u64 {
-        s.act(.Remote(.Toggle(key)))
+        s.act(.Remote(.Toggle(0,key)))
         assert s.remote.review.is_some() && s.remote.request.is_none()
         s.act(.Remote(.Confirm))
         assert s.remote.request is .Some(.Set { id: "test-phone", permission, enabled: true }) && permission == key
         assert !s.remote.devices[0].permissions[key]
         s.remote.request = .None
     }
-    s.act(.Remote(.Toggle(7)))
+    s.act(.Remote(.Toggle(0,7)))
     assert s.remote.review.is_none()
-    s.act(.Remote(.Forget))
+    s.act(.Remote(.Forget(0)))
     s.act(.Remote(.Cancel))
     assert s.remote.request.is_none()
-    s.act(.Remote(.Forget))
+    s.act(.Remote(.Forget(0)))
     s.act(.Remote(.Confirm))
     assert s.remote.request is .Some(.Forget("test-phone"))
-    s.act(.Remote(.Toggle(0)))
+    s.act(.Remote(.Toggle(0,0)))
     assert s.remote.review.is_none()
     s.remote.request = .None
     s.act(.Remote(.ForgetAll))
@@ -149,7 +149,7 @@ test "Remote Access draws native settings without exposing pairing text or persi
             let host = ui.FakeShell {}
             let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
             assert semantic_ids_ok(w)
-            assert accessibility_tree(w).contains("Remote Access")
+            assert accessibility_tree(w).contains("Remote access")
             s.remote.host = "127.0.0.1"
             s.remote.accept(.Devices { port: 6400, devices: mobile_sample() },0)
             s.remote.showing = true
@@ -163,7 +163,7 @@ test "Remote Access draws native settings without exposing pairing text or persi
             let body = std.sys.Fs.read_text(scratch.join("prefs/desktop-preferences.json")?)?
             let private = "${body} ${s.diagnostic_json()}"
             assert !private.contains("test-only-pin") && !private.contains("cowork-pair://") && !private.contains("127.0.0.1")
-            s.act(.Remote(.Toggle(1)))
+            s.act(.Remote(.Toggle(0,1)))
             assert !s.remote.showing && !s.remote.needs_image()
             w.invalidate()
             let _ = w.step_with(s,mut host,ui.OutlineText {},draw)

@@ -1,0 +1,67 @@
+namespace desktop
+
+priv fn read(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "a reply names the pages that it cites, those that its turn found, and the servers that it asked" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("sources")
+        let last = s.feed.rows.len()-1
+        let from = s.feed.sources_of(last)
+        assert from.servers == ["Linear"] && from.pictures && from.searched
+        // The two cited pages were also found, so they count once.
+        assert from.links == 4 && from.pages.len() == 4 && from.pages[0].title == "Announcing Rust 1.90.0"
+        assert s.feed.rows[last].sources == from.count() && from.count() == 6
+        // A link to a cited page became a mark, and the mark of the model is gone.
+        let marks = s.feed.rows[last].blocks[0].spans.filter({ x => x.link.starts_with(CITED) })
+        assert marks.len() == 2 && !s.feed.rows[last].text.contains("\u{e200}")
+        let d = ChatWindow.new(mut s)
+        assert s.shows_sources(last) && d.press(mut s,"Sources & Plugins · 6")
+        assert !s.shows_sources(last)
+        s.act(.Chat(.Sources(last)))
+        d.show(mut s)
+        assert d.says("Of this reply")
+        assert d.press(mut s,"Show whole chat") && !d.says("Of this reply")
+    }
+}
+
+test "hidden links of Google share one line, and other pages keep their own" {
+    let answer = read(r#"{"results":[{"title":"x","url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/1"},{"title":"x","url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/2"},{"url":"https://www.example.org/a"},{"url":"https://example.org/b"},{"url":"javascript:alert(1)"}]}"#)
+    let pages = found_in(.Null,answer)
+    assert pages.len() == 4 && pages[2].host == "example.org" && pages[2].title == "example.org"
+    let out = Sources {}
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    for url in ["1","2"] {
+        let .Some(page) = source("https://vertexaisearch.cloud.google.com/grounding-api-redirect/$url","","") else { assert false; return }
+        out.add_page(page,mut seen)
+    }
+    assert out.pages.len() == 1 && out.pages[0].urls.len() == 2 && out.links == 2
+}
+
+test "marks without an end and made-up marks do no harm" {
+    assert without_marks("a \u{e200}cite\u{e202}turn0\u{e201} b") == "a b"
+    assert without_marks("a \u{e200}cite\u{e202}turn0") == "a \u{e200}cite\u{e202}turn0"
+    let s = fixture("sources")
+    for mark in ["","cowork-cite:","cowork-cite:9:9","cowork-cite:x:0","cowork-cite:4","cowork-cite:99999999999999999999:0"] { assert s.cited(mark).is_none() }
+    assert server_title("google_drive-api") == "Google Drive API" && server_title("LinearApp") == "LinearApp" && server_title("__") == "MCP"
+}
+
+test "a line names each new day of the chat" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("days")
+        let _ = s.feed.date_rows()
+        let names: Vec<str> = []
+        for i in 0..s.feed.rows.len() { let name = s.feed.day_line(i); if name != "" { names.push(move name) } }
+        assert names == ["Mon, Mar 16","Yesterday","Today"]
+        assert day_name(20452,20530) == "Dec 30, 2025"
+    }
+}
+
+test "the pill counts what came in while the reader was above, and goes back to the end" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("scrolled-up")
+        let d = ChatWindow { w: ui.Scene.open<Msg>(4096,900.0,500.0), host: ui.FakeShell {} }
+        d.show(mut s)
+        assert s.feed.missed() == .Some(2) && d.press(mut s,"2 new updates")
+        assert s.feed.follow && s.feed.missed().is_none()
+    }
+}

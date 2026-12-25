@@ -264,7 +264,7 @@ priv fn tab_menu(s: State) -> Vec<MenuItem> {
         MenuItem { label: "Files", icon: "side-folder", msg: .Rail(.Show(.Files)), checked: open.contains(.Files) },
         MenuItem { label: "Context", icon: "side-right", msg: .Rail(.Show(.Context)), checked: open.contains(.Context) },
     ]
-    if !s.sources().is_empty() || open.contains(.Sources) { items.push(MenuItem { label: "Sources & Plugins", icon: "globe", msg: .Rail(.Show(.Sources)), checked: open.contains(.Sources) }) }
+    if s.sources().count() > 0 || open.contains(.Sources) { items.push(MenuItem { label: "Sources & Plugins", icon: "globe", msg: .Rail(.Show(.Sources)), checked: open.contains(.Sources) }) }
     let first = true
     for tab in open {
         if tab is .File(path) {

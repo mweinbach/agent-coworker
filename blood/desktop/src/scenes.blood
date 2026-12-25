@@ -584,7 +584,7 @@ fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys
 /// Does all that the worker would do. True when something changed.
 fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) -> bool needs { std.sys.Clock } {
     let guard = visualization.RunawayGuard.new()
-    let changed = false
+    let changed = s.feed.date_rows()
     for _ in 0..64 {
         if s.resolve_pictures(mut kit) { changed = true }
         s.ask_live()
@@ -626,7 +626,7 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
     assert w.node_count() < 512
     assert s.feed.list.shown().first > 900
     assert s.feed.list.shown().end == s.feed.rows.len()
-    let key = in_window("shell").child("main").child("chat").child("transcript")
+    let key = in_window("shell").child("main").child("chat").child("feed").child("transcript")
     let .Some(rect) = w.rect_of(key) else { assert false; return }
     assert rect.w > 0.0 && rect.h > 0.0
     let start = s.feed.list.offset()

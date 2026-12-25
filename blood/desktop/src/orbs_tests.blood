@@ -1,0 +1,33 @@
+namespace desktop
+
+/// The numbers of the original's resting pose: dots at 20, 32 and 64 points, and the nearest small dot.
+test "orbs match the original's dots" {
+    let wanted: [((u64,u64,u64),(f64,f64,f64)); 9] = [
+        ((39,100,516),(9.23071,10.20614,1.32136)), ((54,86,204),(8.42533,9.02005,0.78566)), ((30,62,138),(8.42239,13.14405,0.8299)),
+        ((42,62,134),(10.76728,10.47705,0.68461)), ((9,17,48),(5.57303,8.16656,0.81657)), ((35,64,153),(9.83298,10.47397,0.3)),
+        ((208,258,566),(10.0,6.75983,0.4316)), ((120,184,484),(3.8839,5.5564,0.519)), ((18,20,24),(7.57409,3.33488,0.83119)),
+    ]
+    for i in 0..9 {
+        let kind = ORBS[i].1
+        let (counts,(x,y,r)) = wanted[i]
+        let small = orb_frame(kind,.Inline,.None)
+        assert small.dots.len() == counts.0
+        assert orb_frame(kind,.Medium,.None).dots.len() == counts.1
+        assert orb_frame(kind,.Large,.None).dots.len() == counts.2
+        let near = small.dots[small.dots.len()-1]
+        assert std.f64.abs(near.x-x) < 0.0001 && std.f64.abs(near.y-y) < 0.0001 && std.f64.abs(near.r-r) < 0.0001
+    }
+}
+
+test "orbs move and stay finite at any time" {
+    for (_,kind) in ORBS {
+        let start = orb_frame(kind,.Medium,.Some(0.0))
+        let later = orb_frame(kind,.Medium,.Some(1.0))
+        let moved = false
+        for i in 0..std.num.min(start.dots.len(),later.dots.len()) { if start.dots[i].x != later.dots[i].x { moved = true } }
+        assert moved
+        for t in [-1.0f64,6.8999999999999995,1.0e12,std.f64.INFINITY,std.f64.NAN] {
+            for d in orb_frame(kind,.Inline,.Some(t)).dots { assert std.f64.is_finite(d.x) && std.f64.is_finite(d.y) && std.f64.is_finite(d.r) }
+        }
+    }
+}

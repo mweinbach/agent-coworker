@@ -69,7 +69,8 @@ priv struct Reader {
 fn rich_text(text: str) -> Vec<Block> { read_blocks(text,false) }
 
 /// `open` is for a text whose end is still being written.
-priv fn read_blocks(text: str, open: bool) -> Vec<Block> {
+priv fn read_blocks(raw: str, open: bool) -> Vec<Block> {
+    let text = without_marks(raw)
     let r = Reader {}
     let from: u64 = 0
     for part in display_math(text) {

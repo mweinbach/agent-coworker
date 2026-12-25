@@ -55,6 +55,7 @@ fn link_action(link: str) -> Msg { if link.starts_with("https://") { .OpenUrl(li
 priv struct Piece { span: u64, from: u64, to: u64, width: f32, shot: Option<Shot> = .None }
 
 priv fn Span.font(s: Span, t: Type) -> ui.Font {
+    if s.link.starts_with(CITED) { return font(11.5,1) }
     if s.code || s.math { return font(t.size*0.9,ui.FACE_MONO) }
     if s.italic && !s.bold { return font(t.size,FACE_ITALIC) }
     font(t.size,if s.bold { ui.FACE_SEMIBOLD } else { t.face })
@@ -74,6 +75,14 @@ priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>
             let w = shot.width*t.size/MATH_SIZE
             if x+w > width && x > 0.0 { lines.push(std.mem.take(mut row)); x = 0.0 }
             row.push(Piece { span: i, from: 0, to: text.len(), width: std.num.min(w,width), shot: .Some(shot) })
+            x += w
+            loose = false
+            continue
+        }
+        if spans[i].link.starts_with(CITED) {
+            let w = std.num.min(v.measure_text(text,font)+10.0,width)
+            if x+w > width && x > 0.0 { lines.push(std.mem.take(mut row)); x = 0.0 }
+            row.push(Piece { span: i, from: 0, to: text.len(), width: w })
             x += w
             loose = false
             continue
@@ -157,6 +166,12 @@ priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: T
     let text = s.text[run.from..run.to]
     let ink = if s.link != "" { p.accent } else if s.tint != .None { p.tinted(s.tint) } else { t.ink }
     if run.shot is .Some(shot) { inline_equation(mut v,p,key,s.text,shot,t,run.width); return }
+    if s.link.starts_with(CITED) {
+        let style = v.style(ui.Style { bg: .Some(p.popup), hover_bg: .Some(ui.Color.over_srgb(p.popup,p.text,0.08)), border: .Some(p.edge), border_w: 1.0, radius: 5.0, color: .Some(p.dim), font: s.font(t), text_trim: .Cap, text_align: .Some(.Center), pad: ui.Insets.zero() })
+        v.button_box(key,text,.Fixed { pt: run.width },.Fixed { pt: 18.0 },style,.Popup(.Close))
+        opens_popup(mut v) { at => Popup { key: s.link.clone(), at, card: .Cited, width: CITED_WIDTH } }
+        return
+    }
     let chip = (s.code || s.math) && t.face != ui.FACE_MONO
     let style = v.style(ui.Style {
         color: .Some(ink), font: s.font(t), text_trim: .Cap, skip_text_measure: true, pad: ui.Insets.zero(), radius: 4.0,

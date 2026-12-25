@@ -1,4 +1,4 @@
-/// The tab about the open chat: what it costs, its plan, its helpers and its workflow runs. And the tab with its sources.
+/// The tab about the open chat: what it costs, its plan, its helpers and its workflow runs.
 namespace desktop
 
 struct Todo { status: str, words: str }
@@ -117,7 +117,7 @@ fn state_look(state: str) -> (str,Hue,str) {
 
 /// A group of the tab: its picture and name, then what it holds. A line above parts it from the one before.
 @inline
-priv fn part(mut v: ui.View<Msg>, p: Paint, key: str, name: str, title: str, mut first: bool, body: |mut ui.View<Msg>| -> ()) {
+fn part(mut v: ui.View<Msg>, p: Paint, key: str, name: str, title: str, mut first: bool, body: |mut ui.View<Msg>| -> ()) {
     if !first { hairline(mut v,"above-$key",p) }
     first = false
     v.col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
@@ -263,75 +263,5 @@ fn run_sheet(s: State, id: str, mut v: ui.View<Msg>, p: Paint) {
             if !r.log.is_empty() { well(mut v,q,"log",std.text.join(r.log,"\n")) }
         }
         if r.steps.is_empty() && r.log.is_empty() && r.problem == "" { paragraph(mut v,"none","No output summary recorded for this workflow run.",q.dim) }
-    }
-}
-
-struct Source { title: str, url: str, host: str }
-
-/// The web pages that the replies of the open chat link to, each once.
-fn State.sources(s: State) -> Vec<Source> {
-    let out: Vec<Source> = []
-    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
-    for row in s.feed.rows {
-        if !(row.role is .Agent) { continue }
-        for b in row.blocks {
-            add_sources(mut out,mut seen,b.spans)
-            for line in b.cells { for cell in line { add_sources(mut out,mut seen,cell) } }
-        }
-    }
-    out
-}
-
-priv fn add_sources(mut out: Vec<Source>, mut seen: std.BTreeMap<str,bool>, spans: Vec<Span>) {
-    for i in 0..spans.len() {
-        let url = spans[i].link
-        if !url.starts_with("https://") || seen.contains(url) || out.len() >= 200 { continue }
-        seen.insert(url.clone(),true)
-        let host = url_host(url)
-        // A link can change its style on the way.
-        let title = ""
-        for j in i..spans.len() { if spans[j].link != url { break }; title.push(spans[j].text) }
-        out.push(Source { title: if title.trim_view().is_empty() || title == url { host.clone() } else { shorten(title,160) }, url: url.clone(), host })
-    }
-}
-
-/// The tools that ran in the open chat, each once.
-priv fn State.tools_used(s: State) -> Vec<str> {
-    let out: Vec<str> = []
-    for row in s.feed.rows {
-        if !(row.role is .Tool) { continue }
-        let name = row.label.splitn("  ·  ",2)[0].clone()
-        if name != "" && !out.contains(name) && out.len() < 64 { out.push(move name) }
-    }
-    out
-}
-
-fn sources_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let sources = s.sources()
-    let tools = s.tools_used()
-    let first = true
-    v.scroll("sources",ui.Box { h: .Fill, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
-        if !sources.is_empty() {
-            part(mut v,p,"pages","globe","Sources (${sources.len()})",mut first) { mut v =>
-                for i in 0..sources.len() {
-                    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
-                    v.row("source-$i",ui.Box { h: .Fixed { pt: 46.0 }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
-                        v.on_click(.OpenUrl(sources[i].url.clone()))
-                        symbol(mut v,"icon","globe",16.0,p.dim)
-                        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
-                            caption(mut v,"title",sources[i].title,p.text,14.0,0,true)
-                            caption(mut v,"host",sources[i].host,p.dim,13.0,0,true)
-                        }
-                        symbol(mut v,"open","external-link",14.0,p.faint)
-                    }
-                }
-            }
-        }
-        if !tools.is_empty() {
-            part(mut v,p,"tools","wrench","Tools used",mut first) { mut v =>
-                for i in 0..tools.len() { v.row("tool-$i",ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v => symbol(mut v,"icon","wrench",14.0,p.dim); caption(mut v,"name",tools[i],p.text,14.0,0,true) } }
-            }
-        }
-        if first { empty_state(mut v,p,"none","globe",("No sources","Pages and tools that the replies used appear here.")) { mut v => nothing(mut v) } }
     }
 }

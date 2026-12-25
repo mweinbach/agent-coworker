@@ -1,15 +1,15 @@
 namespace desktop
 
 /// A window with a chat, whose worker answers at once.
-priv struct ChatWindow { w: ui.Scene<Msg>, host: ui.FakeShell }
+struct ChatWindow { w: ui.Scene<Msg>, host: ui.FakeShell }
 
-priv fn ChatWindow.new(mut s: State) -> ChatWindow needs { std.sys.Clock } {
+fn ChatWindow.new(mut s: State) -> ChatWindow needs { std.sys.Clock } {
     let d = ChatWindow { w: ui.Scene.open<Msg>(4096,1200.0,1700.0), host: ui.FakeShell {} }
     d.show(mut s)
     d
 }
 
-priv fn ChatWindow.show(mut d: ChatWindow, mut s: State) needs { std.sys.Clock } {
+fn ChatWindow.show(mut d: ChatWindow, mut s: State) needs { std.sys.Clock } {
     let kit = PictureFonts { letters: [] }
     s.feed.settle()
     for _ in 0..8 {
@@ -20,7 +20,7 @@ priv fn ChatWindow.show(mut d: ChatWindow, mut s: State) needs { std.sys.Clock }
 }
 
 /// Presses the control with this name.
-priv fn ChatWindow.press(mut d: ChatWindow, mut s: State, name: str) -> bool needs { std.sys.Clock } {
+fn ChatWindow.press(mut d: ChatWindow, mut s: State, name: str) -> bool needs { std.sys.Clock } {
     let nodes: Vec<ui.engine.A11yNode> = []
     let removed: Vec<u64> = []
     let bytes: Vec<u8> = []
@@ -39,7 +39,7 @@ priv fn ChatWindow.press(mut d: ChatWindow, mut s: State, name: str) -> bool nee
     false
 }
 
-priv fn ChatWindow.says(d: ChatWindow, words: str) -> bool { accessibility_tree(d.w).contains(words) }
+fn ChatWindow.says(d: ChatWindow, words: str) -> bool { accessibility_tree(d.w).contains(words) }
 
 /// The value that a control of the first view has.
 priv fn value_of(s: State, tag: str) -> str {

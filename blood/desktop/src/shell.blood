@@ -17,6 +17,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 
 priv fn draw_page(s: State, mut v: ui.View<Msg>) {
     let p = s.paint()
+    if s.chat.orbs { orb_gallery(mut v,p); return }
     if s.mode == .Utility { overview(s,mut v,p); return }
     if s.reading is .Some(book) { full_reply(s,book,mut v,p); return }
     workspace_shell(s,mut v,p)

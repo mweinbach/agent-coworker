@@ -29,10 +29,31 @@ composer-steer
 composer-lost
 composer-commands
 composer-long
+orbs
+days
+scrolled-up
+sources
+source-card
+chat-loading
+chat-offline
 """
 
 fn State.chat_scene(mut s: State, name: str) -> bool {
     match name {
+        "orbs" => s.chat.orbs = true
+        "days" | "scrolled-up" => {
+            s.long_chat()
+            if name == "scrolled-up" { s.act(.Scroll(-400.0)); for i in 0..2 { s.feed.record("late","late-$i",.Agent,"Cowork","One more thing about the release.","",true) } }
+        }
+        "sources" | "source-card" => {
+            s.feed = s.new_feed()
+            s.title = "Rust release"
+            for line in SOURCED.lines() { s.feed.item("a",std.json.Value.parse(line) ?? .Null,true) }
+            for i in 0..s.feed.rows.len() { if s.feed.rows[i].sources > 0 && name == "sources" { s.show_sources(i) } }
+            if name == "source-card" { s.act(.Popup(.Open(Popup { key: "${CITED}4:0", at: ui.Rect.new(420.0,180.0,60.0,18.0), card: .Cited, width: CITED_WIDTH }))) }
+        }
+        "chat-loading" => { s.feed = s.new_feed(); s.active = "a"; s.loading = true }
+        "chat-offline" => { s.feed = s.new_feed(); s.active = "a"; s.link = .Offline }
         "prose" => {
             s.feed = Feed {}
             s.feed.record("a","q",.User,"You","What does the settings page do?","",true)
@@ -316,3 +337,29 @@ This one is wrong:
 $$
 \frac{a}{b
 $$"#
+
+/// Messages from three days, read from a snapshot as the server sends it.
+priv fn State.long_chat(mut s: State) {
+    let items: Vec<std.json.Value> = []
+    let feed: Vec<std.json.Value> = []
+    for i in 0..12 {
+        let id = "m$i"
+        let mine = i % 2 == 0
+        let words = if mine { "What changed since step ${i/2+1}?" } else { "The build got faster and two tests were added.\n\n- The parser reads long files in parts\n- The cache keeps its newest entries" }
+        items.push(if mine { loose.object([("type",loose.text("userMessage")),("id",loose.text(id)),("content",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(words))])]))]) }
+            else { loose.object([("type",loose.text("agentMessage")),("id",loose.text(id)),("text",loose.text(words))]) })
+        let day = if i < 4 { "2025-12-30" } else if i < 8 { "2026-03-16" } else if i < 10 { "2026-03-17" } else { "2026-03-18" }
+        feed.push(loose.object([("kind",loose.text("message")),("role",loose.text(if mine { "user" } else { "assistant" })),("id",loose.text(id)),("ts",loose.text("${day}T12:00:00Z")),("text",loose.text(words))]))
+    }
+    let turn = loose.object([("id",loose.text("a")),("status",loose.text("completed")),("items",loose.list(items))])
+    s.feed = s.new_feed()
+    s.feed.now = seconds_of("2026-03-18T15:00:00Z")
+    s.title = "Release notes"
+    let _ = s.feed.load(loose.object([("turns",loose.list([turn]))]),loose.object([("feed",loose.list(feed))]))
+}
+
+priv const SOURCED: str = r##"{"id":"q","type":"userMessage","content":[{"type":"text","text":"What is new in the latest Rust release? Check our tracker too."}]}
+{"id":"w","type":"toolCall","toolName":"webSearch","state":"completed","args":{"query":"latest Rust release"},"result":{"results":[{"title":"Announcing Rust 1.90","url":"https://blog.rust-lang.org/releases/1.90"},{"title":"Release notes","url":"https://doc.rust-lang.org/stable/releases.html"},{"title":"This week in Rust","url":"https://this-week-in-rust.org/"},{"title":"example.org","url":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"}]}}
+{"id":"l","type":"toolCall","toolName":"mcp__linear__list_issues","state":"completed","args":{"query":"rust"},"result":{"issues":[]}}
+{"id":"h","type":"toolCall","toolName":"html_render","state":"completed","args":{"html":"<p>chart</p>"},"result":{"ok":true}}
+{"id":"m","type":"agentMessage","text":"The new release makes **LLD** the default linker on Linux [blog.rust-lang.org](https://blog.rust-lang.org/releases/1.90), so large programs link faster.\ue200cite\ue202turn0\ue201 Cargo can now publish a whole workspace at once [Release notes](https://doc.rust-lang.org/stable/releases.html).\n\nNothing in your tracker depends on the old linker.","annotations":[{"type":"url_citation","url":"https://blog.rust-lang.org/releases/1.90","title":"Announcing Rust 1.90.0"},{"type":"url_citation","url":"https://doc.rust-lang.org/stable/releases.html","title":"Rust release notes"}]}"##

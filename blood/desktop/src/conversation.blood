@@ -16,6 +16,10 @@ struct ChatView {
     unsent: Option<Unsent> = .None,
     /// The message goes out when the connection is back.
     send_next: bool = false,
+    /// The picture of all thinking orbs, instead of a chat.
+    orbs: bool = false,
+    /// The reply whose sources show beside the chat. Without one the tab has those of the whole chat.
+    sources: Option<RowKey> = .None,
 }
 
 /// What only the conversation does.
@@ -33,6 +37,8 @@ enum ChatAction {
     Resend, DropUnsent,
     Look(LookAction,Stage),
     Live(LiveEdit),
+    /// The sources of the reply in a row, of all replies, and the page behind another mark.
+    Sources(u64), AllSources, Cited(str),
 }
 
 fn State.chat_action(mut s: State, move action: ChatAction) {
@@ -62,6 +68,9 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .DropUnsent => s.chat.unsent = .None
         .Look(action,stage) => s.look(move action,stage)
         .Live(edit) => s.live_action(move edit)
+        .Sources(at) => s.show_sources(at)
+        .AllSources => s.chat.sources = .None
+        .Cited(mark) => if s.popup.card == .Cited { s.popup.key = move mark }
         .EndCompare => s.chat.comparison = .None
         .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }
     }
@@ -70,32 +79,39 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
 /// `room` is the width of the pane inside its padding.
 fn conversation(s: State, mut v: ui.View<Msg>, p: Paint, room: f32) {
     let width = std.num.min(768.0,room)
+    if s.feed.rows.is_empty() && s.running == "" { v.col("empty",ui.Box { h: .Fill, justify: .Center }) { mut v => no_messages(s,mut v,p) }; return }
     let at = s.feed.list.shown()
-    if s.loading { line(mut v,"Loading messages…",p.dim) }
     if s.feed.skipped { line(mut v,"The transcript reached its display limit.",p.dim,13.0) }
-    v.list("transcript",ui.Box { h: .Fill, max_w: 768.0 },at) { mut v =>
-        for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
-            let row = s.feed.rows[i]
-            // A row that another one draws, or that nobody sees, takes no room.
-            if row.hidden && row.head == i && row.group.count == 0 || row.is_step() && (row.head != i || row.group.count == 0) { v.col_ix(i,ui.Box { h: .Fixed { pt: 0.0 } }) { mut _v => }; continue }
-            v.col_ix(i,ui.Box { pad: ui.Insets.xy(0.0,7.0) }) { mut v =>
-                if row.is_step() { turn_activity(s,mut v,p,i,width); return }
-                let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
-                message(s,row,i,mut v,p,Prose { width, key: move key })
+    v.stack("feed",ui.Box { h: .Fill, max_w: 768.0 }) { mut v =>
+        v.list("transcript",ui.Box { h: .Fill },at) { mut v =>
+            for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
+                let row = s.feed.rows[i]
+                // A row that another one draws, or that nobody sees, takes no room.
+                if row.hidden && row.head == i && row.group.count == 0 || row.is_step() && (row.head != i || row.group.count == 0) { v.col_ix(i,ui.Box { h: .Fixed { pt: 0.0 } }) { mut _v => }; continue }
+                v.col_ix(i,ui.Box { pad: ui.Insets { top: if i == 0 { 20.0 } else { 7.0 }, bottom: 7.0 } }) { mut v =>
+                    let day = s.feed.day_line(i)
+                    if day != "" { day_mark(mut v,p,day) }
+                    if row.is_step() { turn_activity(s,mut v,p,i,width); return }
+                    let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
+                    message(s,row,i,mut v,p,Prose { width, key: move key })
+                }
+                // The whole message is what the pointer is over, so that its buttons show. The wheel stops at the first handler.
+                v.on_input(transcript_event)
             }
-            // The whole message is what the pointer is over, so that its buttons show. The wheel stops at the first handler.
-            v.on_input(transcript_event)
         }
+        v.on_input(transcript_event)
+        latest_pill(s,mut v,p)
     }
-    v.on_input(transcript_event)
     if s.waits_for_words() { v.col("wait",ui.Box { max_w: 768.0 }) { mut v => working_row(mut v,p) } }
-    if !s.feed.follow {
-        v.row("follow",ui.Box { max_w: 768.0 }) { mut v =>
-            if at.first != 0 { action(mut v,p,"earlier","Earlier messages",.Soft,.More) }
-            v.space()
-            action(mut v,p,"latest","Jump to latest",.Soft,.Latest)
-        }
-    }
+}
+
+/// What stands in a chat without messages.
+priv fn no_messages(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let (picture,title,about) = if s.loading { ("circle-dashed","Loading chat","Restoring messages and reconnecting the session.") }
+        else if s.link is .Starting { ("circle-dashed","Reconnecting","Reconnecting automatically. Your draft is safe.") }
+        else if s.link is .Offline { ("message-square","Disconnected","Send a message or use Reconnect to continue.") }
+        else { ("message-square","No messages yet","Send a message to start.") }
+    empty_state(mut v,p,"none",picture,(title,about)) { mut v => nothing(mut v) }
 }
 
 priv fn transcript_event(move e: ui.InputEvent) -> ui.Reply<Msg> {

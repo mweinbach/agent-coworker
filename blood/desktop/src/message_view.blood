@@ -52,14 +52,15 @@ fn below_reply(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, key: 
     if row.text.trim() == "" || s.feed.is_note(at) { return }
     if !row.finalized { spacer(mut v,"below",32.0); return }
     let copied = s.chat.copied == copy_name(key,.None)
-    v.row("below",ui.Box { h: .Fixed { pt: 32.0 }, align: .End, gap: 4.0, style: shows_on_hover(mut v,copied) }) { mut v =>
+    v.row("below",ui.Box { h: .Fixed { pt: 32.0 }, align: .End, gap: 4.0, style: shows_on_hover(mut v,copied || s.shows_sources(at)) }) { mut v =>
         copy_chip(mut v,p,"copy","Copy",copied,.CopyText(key.clone()))
+        sources_chip(s,mut v,p,row,at)
         if row.text.len() > 2048 || row.blocks.len() > 32 { quiet_button(mut v,p,"all","Read in full",.InspectText(key.clone())) }
     }
 }
 
 /// Whether a group of steps follows this reply in the same turn.
-priv fn Feed.is_note(f: Feed, at: u64) -> bool {
+fn Feed.is_note(f: Feed, at: u64) -> bool {
     for i in at+1..f.rows.len() {
         if f.rows[i].is_step() && f.rows[i].head == i && f.rows[i].group.count > 0 { return f.rows[i].turn == f.rows[at].turn }
         if !f.rows[i].hidden && !f.rows[i].is_step() { return false }

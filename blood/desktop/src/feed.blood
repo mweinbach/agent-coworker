@@ -30,6 +30,12 @@ struct Feed {
     turn_began: u64 = 0,
     /// Rows come from a snapshot, and groups are made at its end.
     loading: bool = false,
+    /// How many rows know their day, today, and the quarter of an hour in which that was read.
+    dated: u64 = 0,
+    today: i64 = 0,
+    quarter: u64 = 0,
+    /// How many rows there were when the reader left the end.
+    seen: u64 = 0,
 }
 
 /// Whether something is open: as usual, or as the user left it.
@@ -73,6 +79,12 @@ struct Row {
     group_fold: Fold = .Usual,
     fold: Fold = .Usual,
     hidden: bool = false,
+    /// The web pages that it cites or found, and how many sources its turn has.
+    pages: Vec<Source> = [],
+    sources: u64 = 0,
+    /// When it was written, in seconds, and the day of that at this place. 0 when unknown.
+    at: u64 = 0,
+    day: i64 = 0,
     /// When it arrived live, in seconds of `Feed.now`.
     began: u64 = 0,
     retryable: bool = false,
@@ -86,8 +98,6 @@ fn Row.block(row: Row, at: u64) -> Option<Block> {
     .None
 }
 
-fn Feed.more(mut feed: Feed) { feed.pan(-feed.measured_h) }
-
 fn Feed.index(mut f: Feed, turn: str, item: str, role: Role) -> Option<u64> {
     if turn == "" || item == "" || turn.len() > 1024 || item.len() > 1024 { return .None }
     let key = "${turn.len()}:$turn$item"
@@ -95,7 +105,7 @@ fn Feed.index(mut f: Feed, turn: str, item: str, role: Role) -> Option<u64> {
     if f.rows.len() >= MAX_FEED_ROWS || f.total >= MAX_TEXT { f.skipped = true; return .None }
     let n = f.rows.len()
     f.by_item.insert(key,n)
-    f.rows.push(Row { turn: turn.clone(), item: item.clone(), role, head: n, began: if f.loading { 0 } else { f.now } })
+    f.rows.push(Row { turn: turn.clone(), item: item.clone(), role, head: n, began: if f.loading { 0 } else { f.now }, at: if f.loading { 0 } else { f.now } })
     let _ = f.list.push(80.0,false)
     f.join(n)
     .Some(n)
@@ -130,7 +140,7 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     let next = Row {
         turn: turn.clone(), item: item.clone(), role, label: shorten(label, 160),
         text: body[..n].clone(), details: details[..m].clone(), finalized: done,
-        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, step: step.clone(),
+        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(),
     }
     if role is .Agent | .Reason {
         if done { next.blocks = rich_text(next.text) }
@@ -150,6 +160,7 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
 fn Feed.load(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value = .Null) -> str {
     f.loading = true
     let active = f.load_rows(thread,snapshot)
+    f.stamp(snapshot)
     f.loading = false
     f.turn = active.clone()
     f.turn_began = 0
@@ -214,11 +225,15 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
             }
             f.record(turn,id,.User,"You",std.text.join(lines,"\n"),"",done)
         }
-        "agentMessage" => f.record(turn,id,.Agent,"Cowork",string(data,"text"),"",done)
+        "agentMessage" => {
+            f.record(turn,id,.Agent,"Cowork",without_marks(string(data,"text")),"",done)
+            if done { f.cite(turn,id,data) }
+        }
         "reasoning" => f.record(turn,id,.Reason,"Thinking",string(data,"text"),"",done)
         "toolCall" => {
             let status = string(data,"state")
             f.record(turn,id,.Tool,string(data,"toolName"),kept_json(get(data,"args")),kept_json(get(data,"result")),done,.Some(step_in(data)))
+            if done { f.cite(turn,id,data) }
             if done && (data.get_view("inputDigest").is_some() || data.get_view("retryOf").is_some()) { f.retry_status(turn,id,data,status) }
         }
         "todos" => {
@@ -241,6 +256,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
 fn Feed.pan(mut f: Feed, amount: f32) {
     if !amount.is_finite() { return }
     f.settle()
+    if f.follow { f.seen = f.rows.len() }
     let _ = f.list.scroll_by(amount)
     f.follow = f.list.offset() + ui.engine.units(f.measured_h) + 64 >= f.list.rows.total()
 }
@@ -272,6 +288,7 @@ fn Feed.regroup(mut f: Feed) {
     }
     for i in 0..f.rows.len() { f.join(i) }
     for i in 0..f.rows.len() { if f.rows[i].head == i { f.sum_up(i) } }
+    for i in 0..f.rows.len() { if !f.is_note(i) { f.count_sources(i) } }
 }
 
 /// Settles a row that changed: what it hides, its group, and its height until it is measured.
@@ -373,7 +390,7 @@ fn Feed.settle(mut f: Feed) {
 
 fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>) -> bool {
     if f.rows.is_empty() || f.rows.len() != f.list.len() { return false }
-    let key = in_window("shell").child("main").child("chat").child("transcript")
+    let key = in_window("shell").child("main").child("chat").child("feed").child("transcript")
     let .Some(box) = scene.rect_of(key) else { return false }
     if !box.h.is_finite() || !box.w.is_finite() || box.h <= 0.0 || box.w <= 0.0 { return false }
     let at = f.list.shown()

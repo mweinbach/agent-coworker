@@ -1,0 +1,100 @@
+/// When the rows of a chat were written: the line between two days, and the pill that counts what came in below.
+namespace desktop
+
+const DAY: i64 = 86400
+
+/// Takes over when the saved rows were written. The snapshot knows it, the turns don't.
+fn Feed.stamp(mut f: Feed, snapshot: std.json.Value) {
+    let .List { items } = get(snapshot,"feed") else { return }
+    let times: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for i in items.len().saturating_sub(MAX_FEED_ROWS)..items.len() {
+        let id = string(items[i],"id")
+        if id != "" && id.len() <= 1024 { times.insert(move id,seconds_of(string(items[i],"ts"))) }
+    }
+    for row in mut f.rows { row.at = times.get_cloned(row.item) ?? 0 }
+}
+
+/// Finds the local day of the rows that have none yet, and of today. Says whether something on the screen changed.
+fn Feed.date_rows(mut f: Feed) -> bool needs { std.sys.Clock } {
+    let changed = false
+    if f.now/900 != f.quarter {
+        f.quarter = f.now/900
+        let today = local_day(f.now)
+        changed = today != f.today
+        f.today = today
+    }
+    // The zone can only change its offset on a quarter of an hour.
+    let quarter: u64 = 0
+    let day: i64 = 0
+    for i in f.dated..f.rows.len() {
+        let at = f.rows[i].at
+        if at == 0 { continue }
+        if at/900 != quarter { quarter = at/900; day = local_day(at) }
+        f.rows[i].day = day
+        changed = true
+    }
+    f.dated = f.rows.len()
+    changed
+}
+
+priv fn local_day(at: u64) -> i64 needs { std.sys.Clock } {
+    if at == 0 || at > 9_000_000_000 { return 0 }
+    let t = std.time.Timestamp { ns: at.to_i64()*1_000_000_000 }
+    let offset = std.sys.Clock.zone_offset(t) catch { _ => 0 }
+    (at.to_i64()+offset)/DAY
+}
+
+/// The name of the day that starts with row `i`, when the row before it is from another day.
+fn Feed.day_line(f: Feed, i: u64) -> str {
+    let day = f.rows[i].day
+    if day == 0 { return "" }
+    let at = i
+    while at > 0 {
+        at -= 1
+        if f.rows[at].is_step() { at = f.rows[at].head }
+        if f.rows[at].hidden && f.rows[at].group.count == 0 { continue }
+        let before = f.rows[at].day
+        return if before == 0 || before == day { "" } else { day_name(day,f.today) }
+    }
+    ""
+}
+
+fn day_name(day: i64, today: i64) -> str {
+    if day == today { return "Today" }
+    if day == today-1 { return "Yesterday" }
+    let (year,month,date) = civil(day)
+    let name = MONTHS[(month-1).to_u64()][..3].clone()
+    if civil(today).0 != year { return "$name $date, $year" }
+    "${std.time.weekday_short(std.time.weekday(std.time.civil_from_days(day)))}, $name $date"
+}
+
+fn day_mark(mut v: ui.View<Msg>, p: Paint, name: str) {
+    v.row("day",ui.Box { h: .Fixed { pt: 32.0 }, justify: .Center }) { mut v => caption(mut v,"name",name,p.faint,12.0,0,false) }
+}
+
+/// How many rows came in since the reader left the end, or nothing while the end shows or is near.
+fn Feed.missed(f: Feed) -> Option<u64> {
+    if f.follow { return .None }
+    let n: u64 = 0
+    for i in std.num.min(f.seen,f.rows.len())..f.rows.len() { if !f.rows[i].hidden { n += 1 } }
+    let below = f.list.rows.total()-f.list.offset()-ui.engine.units(f.measured_h)
+    if n == 0 && below <= ui.engine.units(160.0) { .None } else { .Some(n) }
+}
+
+/// The way back to the end of the chat, over the lower edge of the messages.
+fn latest_pill(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(n) = s.feed.missed() else { return }
+    let q = p.on(p.popup)
+    v.col("latest",ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        let lifted = v.style(ui.Style { overlay: true })
+        let style = v.style(ui.Style { bg: .Some(p.popup), hover_bg: .Some(ui.Color.over_srgb(p.popup,p.text,0.06)), pressed_bg: .Some(ui.Color.over_srgb(p.popup,p.text,0.10)), corners: .Capsule, border: .Some(q.edge), border_w: 1.0, shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: if p.dark { 0.4 } else { 0.14 } })
+        v.row("over",ui.Box { w: .Hug, h: .Hug, style: lifted }) { mut v =>
+            v.row("pill",ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+                v.on_click(.Latest)
+                symbol(mut v,"icon","arrow-down",14.0,q.text)
+                caption(mut v,"label",if n == 0 { "Scroll to bottom" } else if n == 1 { "1 new update" } else { "$n new updates" },q.text,12.0,1,false)
+            }
+            v.describe(0u8,"")
+        }
+    }
+}

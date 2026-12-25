@@ -519,7 +519,7 @@ priv fn day_number(year: i64, month: i64, day: i64) -> i64 {
     std.time.days_from_civil(std.time.date(year.to_i32(),m,d) catch { _ => return 0 })
 }
 
-priv fn civil(day: i64) -> (i64,i64,i64) {
+fn civil(day: i64) -> (i64,i64,i64) {
     let d = std.time.civil_from_days(day)
     (d.year.to_i64(),d.month.to_i64(),d.day.to_i64())
 }
@@ -540,7 +540,7 @@ priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
 priv fn month_name(year: i64, month: i64) -> str { "${if year < 10 { "000" } else if year < 100 { "00" } else if year < 1000 { "0" } else { "" }}$year-${two(month)}" }
 priv fn iso(year: i64, month: i64, day: i64) -> str { "${month_name(year,month)}-${two(day)}" }
 
-priv const MONTHS: [str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+const MONTHS: [str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"]
 
 fn date_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
     let value = day_in(n.word("value"))
@@ -592,7 +592,7 @@ priv fn Node.with_id(n: Node, id: u64) -> Option<Node> {
 
 /// One month, Monday first.
 priv fn calendar(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
-    let today = (s.feed.now/86400).to_i64()
+    let today = if s.feed.today == 0 { (s.feed.now/86400).to_i64() } else { s.feed.today }
     let value = day_in(n.word("value"))
     let least = day_in(n.word("min")) ?? std.i64.MIN
     let most = day_in(n.word("max")) ?? std.i64.MAX

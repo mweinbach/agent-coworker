@@ -167,7 +167,7 @@ priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats>
             if !state.feed.has_report() { return .None }
             // Keep semantics out of the timer. Decoding a chart alone cannot
             // demonstrate that the streaming transcript lets a reader open it.
-            let transcript = in_window("shell").child("main").child("chat").child("transcript")
+            let transcript = in_window("shell").child("main").child("chat").child("feed").child("transcript")
             let figure = transcript.index(state.feed.rows.len()-1).index(2).child("figure").child("head").child("enlarge").child("hit")
             let .Some(box) = scene.rect_of(figure) else { return .None }
             if box.w < 20.0 || box.h < 20.0 || !accessibility_tree(scene).contains("Expand chart") { return .None }

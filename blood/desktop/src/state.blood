@@ -254,7 +254,7 @@ enum Msg {
     Rename, Pin(bool), Archive(bool), Fork, Retry, Trace, ToggleTools, ToggleArchived,
     UseModel(u64), SetModel, SettingsSave, Attach, Attached(str), Detach(u64),
     Workspace(str), ChooseFolder, Reconnect, Approve(u64,bool), Answer(u64,AnswerMove),
-    Theme(bool), Accent(Accent), Contrast, CheckRelease, More, Quit, Dismiss,
+    Theme(bool), Accent(Accent), Contrast, CheckRelease, Quit, Dismiss,
     Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
     Browse(str), ViewFile(str), FilePage(i32), Sheet(u64), ChangeBlock(u64), GridMove(i32,i32), WalkCells(i32,i32), EditEmpty(u64,u64), CommitEdit, SaveCopy, Zoom(i32), CloseFile,
     ResetFile, SearchText,
@@ -522,7 +522,6 @@ fn State.act(mut s: State, move msg: Msg) {
             s.attachment_selection_changed()
             let _ = s.attachments.remove(i) ?? ""
         }
-        .More => s.feed.more()
     }
     if s.importer.active() && (!s.import_page_open() || s.reconnect) {
         if s.importer.stage != .Applying || s.importer.root != s.root { s.importer = ConversationImport {} }

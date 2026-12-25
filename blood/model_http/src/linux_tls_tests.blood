@@ -1,0 +1,125 @@
+/// Tests of OpenSSL on Linux, against the same loopback server as on macOS. It speaks TLS 1.3.
+namespace model_http
+
+/// 1 January 2027, within the lifetime of the test certificate.
+priv const VALID_AT: i64 = 1_798_761_600
+
+priv layer LinuxWithRoot(at: i64): Tls needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> TlsLink fails { inference.CallError } {
+        let root = TestRoot { der: std.text.from_hex(APPLE_ROOT) ?? [], at }
+        TlsLink.linux(LinuxLink.open(url, proxies, deadline, .Some(root))?)
+    }
+    fn read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool fails { Stop } { link_read(mut link, mut into, until)? }
+    fn write(mut link: TlsLink, data: [u8], until: u64) fails { Stop } { link_write(mut link, data, until)? }
+    fn close(move link: TlsLink) { link_close(move link) }
+}
+
+/// Answers from the server, what the proxy was asked and the number of requests on this connection.
+priv fn ask_linux(host: str, at: i64, through_proxy: bool, lines: Vec<Line>, body: str, times: u64) -> (Vec<str>, Vec<str>, Vec<u64>)
+    needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, tls.ServerConfigError } {
+    let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let (url, proxies, says): (str, ProxySettings, Vec<str>) = if through_proxy {
+        let proxy = ProxySettings.from_env(std.sys.EnvMap.from([("HTTPS_PROXY", "http://127.0.0.1:${port}")])?)
+        ("https://${host}/", proxy, ["HTTP/1.1 200 Connection established\r\n\r\n"])
+    } else { ("https://${host}:${port}/", ProxySettings.none(), []) }
+    scope {
+        let server = fork { try serve_apple(listener, says, lines) }
+        let answers: Vec<str> = []
+        provide { LinuxWithRoot(at), KeptConnections } {
+            for _ in 0..times { answers.push(ask_with(Post { url: url.clone(), body: body.clone(), headers_timeout_ms: 5_000, proxies: proxies.clone() })) }
+        }
+        let (asked, counts) = server.join_ok()?
+        (answers, asked, counts)
+    }
+}
+
+test "OpenSSL uses one CONNECT tunnel for several streamed requests" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        if !(std.os.target() is .Linux) { return }
+        let long = "0123456789".repeat(150_000)
+        let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${long.len() + 8}\r\n\r\ndata: ${long}\n\n"
+        let chunked = chunks("9\r\ndata: b\n\n\r\n0\r\n\r\n")
+        let (answers, asked, counts) = ask_linux("example.test", VALID_AT, true, [Line { answers: [answer, chunked, SHORT] }], long, 3)?
+        assert answers == [long, "b", "a"] && counts == [3]
+        assert asked.len() == 1 && asked[0].starts_with("CONNECT example.test:443 HTTP/1.1\r\n")
+    }
+}
+
+test "OpenSSL checks the origin's name and certificate dates" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        if !(std.os.target() is .Linux) { return }
+        for (host, at, proxy, why) in [
+            ("127.0.0.1", VALID_AT, false, "it is for another name"),
+            ("other.test", VALID_AT, true, "it is for another name"),
+            ("localhost", VALID_AT + 31_536_000, false, "it has expired"),
+            ("localhost", VALID_AT - 31_536_000, false, "it isn't valid yet"),
+        ] {
+            let (answers, _, counts) = ask_linux(host, at, proxy, [Line { answers: [SHORT] }], "{}", 1)?
+            assert answers == ["TLS error: the server's certificate isn't valid: ${why}"]
+            assert counts == [0]
+        }
+    }
+}
+
+test "Linux SystemTls refuses the test issuer without retrying" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        if !(std.os.target() is .Linux) { return }
+        let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { try serve_apple(listener, [], [Line { answers: [SHORT] }]) }
+            provide { SystemTls, KeptConnections } {
+                match (try EventStream.open(Post { url: "https://localhost:${port}/", body: "{}", headers_timeout_ms: 5_000 })) {
+                    .Ok(s) => { s.close(); assert false }
+                    .Err(e) => assert e.message.contains("certificate isn't valid") && !e.can_retry()
+                }
+            }
+            let (_, counts) = server.join_ok()?
+            assert counts == [0]
+        }
+    }
+}
+
+test "OpenSSL accepts a clean end and reports a cut-off stream" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        if !(std.os.target() is .Linux) { return }
+        let (answers, _, counts) = ask_linux("localhost", VALID_AT, false, [Line { answers: [ENDLESS] }, Line { answers: [ENDLESS], cut: true }], "{}", 2)?
+        assert answers == ["a", "SSE stream decode error: HTTP transport error: the server closed the connection"]
+        assert counts == [1, 1]
+    }
+}
+
+priv fn during_handshake(url: str, limit_ms: u64, cancel_ms: i64) -> str
+    needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let answer = ""
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork { cancel_after(token, cancel_ms) }
+        answer = ask_with(Post { url: url.clone(), body: "{}", headers_timeout_ms: limit_ms })
+        cancel.join_ok()
+    }
+    answer
+}
+
+test "an OpenSSL handshake observes the header deadline and cancellation" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        if !(std.os.target() is .Linux) { return }
+        for (cancel_ms, limit_ms, expected) in [(300i64, 150u64, "Provider response headers timed out after 150ms"), (100, 5_000, inference.CallError.aborted().message)] {
+            let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let url = "https://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+            let began = std.sys.Clock.now()
+            scope {
+                let server = fork { say_nothing(listener) }
+                provide { LinuxWithRoot(VALID_AT), KeptConnections } {
+                    assert during_handshake(url, limit_ms, cancel_ms) == expected
+                }
+                server.join_ok()
+            }
+            assert std.sys.Clock.now() - began < 2_000_000_000
+        }
+    }
+}

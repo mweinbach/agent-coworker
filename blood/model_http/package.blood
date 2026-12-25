@@ -1,8 +1,9 @@
 /// `model_http`: sends a request to a model provider and reads the events that come back, ported from
 /// `crates/cowork-providers/src/sse.rs`.
 ///
-/// TLS goes only through this package's `Tls` service. On macOS that is Apple's, through `apple_tls.c`. The
-/// `caps` are what `http` declares.
+/// The `Tls` service uses Network.framework on macOS, Schannel on Windows and the installed
+/// OpenSSL (1.1.1 or later) on Linux. One target-specific ABI bridge links into a native build.
+/// The `caps` are what `http` declares.
 Package {
     name: "model_http"
     src: "src"
@@ -16,6 +17,15 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["cowork_tls_*"]
+        linux: Link {
+            c_sources: ["src/c/linux_tls.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["ssl", "crypto"]
+        }
+        windows: Link {
+            c_sources: ["src/c/windows_tls.c"]
+            libs: ["secur32"]
+        }
         macos: Link {
             c_sources: ["src/c/apple_tls.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]

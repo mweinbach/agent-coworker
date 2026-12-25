@@ -13,10 +13,11 @@
 /// - An address that doesn't answer within 5 seconds is passed over if the name has more.
 /// - An event can have at most 64 MiB.
 /// - A connection isn't used again after the computer slept for long or changed networks.
-/// - On macOS, [[SystemTls]] encrypts with Apple's Network framework, which also dials, looks up names and goes
-///   through the proxy. Elsewhere it is Blood's own TLS, which speaks TLS 1.3 only and nobody has audited.
-/// - Blood's TLS reads the system's root certificates again after 10 minutes, or after it refused a certificate.
+/// - [[SystemTls]] uses Network.framework on macOS, Schannel on Windows and the installed OpenSSL on Linux.
+///   Apple also dials, resolves the name and connects through the proxy. On the other two systems, Blood owns
+///   the sockets, deadlines and proxy requests. All three use the platform's certificate checks.
+/// - [[BloodTls]] remains available for comparison and for other targets. It speaks only TLS 1.3 and reads
+///   the system's roots again after 10 minutes or a certificate failure. Blood calls that code unaudited.
 ///
-/// Not here yet: system TLS on Windows and Linux. Looking up a name can't be cancelled or timed out, except by
-/// Apple's TLS, because the system's function for it can't.
+/// Looking up a name cannot be cancelled or timed out outside Apple's Network framework.
 namespace model_http

@@ -1,0 +1,159 @@
+/// The state and buffer rules are testable without Windows, a trust-store change or a provider.
+namespace model_http
+
+test "Schannel gets only the validated, terminated origin name" {
+    for (host, expected) in [
+        ("API.Example.test.", "api.example.test"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("[2001:db8::1]", "2001:db8::1"),
+    ] {
+        let wide = windows_target(host)?
+        assert wide.len() == expected.len() + 1 && wide[expected.len()] == 0
+        assert std.utf16.utf16_to_utf8_strict(wide[0..expected.len()])? == expected
+    }
+    for host in ["", "a\u{0}b", "*.example.test", "test:443", "192.0.2.07", "a..b", "a".repeat(254)] {
+        assert (try windows_target(host)) is .Err(Stop.Refused { .. })
+    }
+}
+
+test "Schannel accepts only TLS 1.2 or 1.3 and a bounded stream layout" {
+    for protocol in [0x0800u32, 0x2000] {
+        windows_check_sizes(WindowsSizes { header: 5, trailer: 17, maximum: 16_384, protocol })?
+    }
+    for protocol in [0u32, 0x80, 0x200, 0x400, 0x1000, 0x2800] {
+        assert (try windows_check_sizes(WindowsSizes { header: 5, trailer: 17, maximum: 16_384, protocol })) is .Err(Stop.Refused { .. })
+    }
+    for (header, trailer, maximum) in [(0u32, 12u32, 1u32), (5, 24, 0), (5, 24, 16_385), (5, 2049, 1), (0xffff_ffff, 2, 12)] {
+        assert (try windows_check_sizes(WindowsSizes { header, trailer, maximum, protocol: 0x2000 })).is_err()
+    }
+}
+
+test "Schannel leaves complete extra bytes, never an impossible count or a step with no progress" {
+    assert windows_consumed(0, 0, true)? == 0
+    assert windows_consumed(19, 8, false)? == 11
+    assert (try windows_consumed(9, 9, false)).is_err()
+    assert (try windows_consumed(9, 10, true)).is_err()
+    assert (try windows_consumed(1, 0xffff_ffff, false)).is_err()
+}
+
+test "Schannel handshake steps bound missing data, tokens, extra data and post-handshake messages" {
+    let empty = WindowsBuffers {}
+    let hello = WindowsBuffers { count: 86 }
+    let final = WindowsBuffers { attributes: 0x8010, extra: 5 }
+    assert windows_handshake_step(0x0009_0312, hello, 0, true, 0)? is .Continue
+    assert (try windows_handshake_step(0x0009_0312, empty, 0, true, 0)).is_err()
+    assert windows_handshake_step(0x8009_0318, empty, 17, false, 0)? is .Receive
+    assert windows_handshake_step(0, final, 47, false, 0)? is .Ready
+    assert windows_handshake_step(0, final, 5, true, 1)? is .Ready
+    assert windows_handshake_step(0, WindowsBuffers { attributes: 0x8010 }, 0, true, WINDOWS_REKEYS)? is .Ready
+    assert (try windows_handshake_step(0, final, 47, false, WINDOWS_REKEYS + 1)).is_err()
+    assert (try windows_handshake_step(0x8009_0318, empty, WINDOWS_FLIGHT, false, 0)).is_err()
+    assert (try windows_handshake_step(0, empty, 1, false, 0)).is_err()
+    for attributes in [0x0010u32, 0x8000, 0x0008_8010] {
+        assert (try windows_handshake_step(0, WindowsBuffers { attributes }, 47, false, 0)).is_err()
+    }
+    assert (try windows_handshake_step(0, final, 5, false, 0)).is_err()
+    assert (try windows_handshake_step(0, final, 4, false, 0)).is_err()
+    assert (try windows_handshake_step(0x0009_0312, WindowsBuffers { count: 65_537 }, 0, true, 0)).is_err()
+    assert (try windows_handshake_step(0x0009_0320, empty, 64, false, 0)) is .Err(Stop.Refused { .. })
+}
+
+test "Schannel appends only authenticated plaintext and retains the next record" {
+    let wire = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    body.push_str("before ")
+    wire.push_str("HEADhelloTAGHEADworldTAGALERT")
+    assert windows_plaintext(0, WindowsBuffers { offset: 4, count: 5, extra: 17 }, mut wire, mut body)?
+    assert body.to_str()? == "before hello" && wire.to_str()? == "HEADworldTAGALERT"
+    assert windows_plaintext(0, WindowsBuffers { offset: 4, count: 5, extra: 5 }, mut wire, mut body)?
+    assert body.to_str()? == "before helloworld" && wire.to_str()? == "ALERT"
+    assert !windows_plaintext(0x0009_0317, WindowsBuffers {}, mut wire, mut body)?
+    assert wire.is_empty() && body.to_str()? == "before helloworld"
+}
+
+test "Schannel fails closed on invalid buffer ranges, trailing bytes at shutdown and integrity errors" {
+    let input = std.bytes.Bytes.zeroed(WINDOWS_RECORD)
+    let got = std.bytes.Bytes.new()
+    let n = input.len().to_u32()
+    for bad in [
+        WindowsBuffers { offset: 0xffff_ffff, count: 4 }, WindowsBuffers { offset: 1, count: 16_385 },
+        WindowsBuffers { extra: n }, WindowsBuffers { extra: n + 1 }, WindowsBuffers { offset: 6, count: 4, extra: n - 9 },
+    ] {
+        assert (try windows_plaintext(0, bad, mut input, mut got)).is_err()
+        assert input.len() == WINDOWS_RECORD && got.is_empty()
+    }
+    for status in [0x8009_0317u32, 0x8009_0318, 0x8009_030f, 0x8009_0308, 0x0009_0317] {
+        assert (try windows_plaintext(status, WindowsBuffers { extra: 1 }, mut input, mut got)).is_err()
+        assert input.len() == WINDOWS_RECORD && got.is_empty()
+    }
+}
+
+test "Schannel certificate failures are permanent and have no URL or credentials" {
+    for status in [0x8009_0322u32, 0x8009_0325, 0x8009_0327, 0x8009_0328, 0x800b_010c, 0x800b_010f, 0x800b_0110] {
+        let e = tls_failure(windows_error(status), Deadline { at_ns: 50, ms: 10 })
+        assert !e.can_retry() && e.message.starts_with("TLS error: the server's certificate")
+        assert !e.message.contains("://")
+    }
+    assert windows_error(0x8009_0318) is .Broken { .. }
+    assert windows_error(0x8009_0331) is .Refused { .. }
+}
+
+test "Schannel's socket waits keep the caller's deadline, limit each receive and reject truncated EOF" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = check_endpoint("https://127.0.0.1:${std.sys.Net.local_port(listener)?}/")?
+        let deadline = Deadline.after(5_000)
+        let fd = dial(url, ProxySettings.none(), deadline)?
+        defer std.sys.Net.close_quiet(move fd)
+        let peer = std.sys.Net.accept(listener)?
+        let input = std.bytes.Bytes.new()
+        assert (try windows_receive(fd, mut input, .Some(0), WINDOWS_RECORD)) is .Err(Stop.TimedOut)
+        assert (try windows_receive(fd, mut input, .Some(1), WINDOWS_RECORD)) is .Err(Stop.TimedOut)
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            assert (try windows_receive(fd, mut input, .Some(deadline.at_ns), WINDOWS_RECORD)) is .Err(Stop.Cancelled)
+        }
+        let sent = try std.sys.Net.send(peer, "short")
+        std.sys.Net.close_quiet(move peer)
+        sent?
+        while input.len() < 3 { windows_receive(fd, mut input, .Some(deadline.at_ns), 3)? }
+        assert input.to_str()? == "sho"
+        assert (try windows_receive(fd, mut input, .Some(deadline.at_ns), 3)) is .Err(Stop.Broken { .. })
+        while input.len() < 5 { windows_receive(fd, mut input, .Some(deadline.at_ns), WINDOWS_RECORD)? }
+        assert input.to_str()? == "short"
+        assert (try windows_receive(fd, mut input, .Some(deadline.at_ns), WINDOWS_RECORD)) is .Err(Stop.Broken { .. })
+        input.clear()
+        assert (try windows_receive(fd, mut input, .Some(deadline.at_ns), WINDOWS_RECORD)) is .Err(Stop.Closed)
+    }
+}
+
+/// A TLS header and only three of the promised sixteen bytes. This peer never presents a certificate.
+priv fn cut_windows_handshake(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let hello = std.bytes.Bytes.new()
+    if (std.sys.Net.recv_upto(fd, mut hello, 8192) ?? 0) == 0 { return false }
+    std.sys.Net.send(fd, [22u8, 3, 3, 0, 16, 2, 0, 0]) ?? ()
+    hello.byte(0) == 22
+}
+
+priv fn is_windows_tls() -> bool { std.os.target() is .Windows }
+
+test "on Windows Schannel sends a ClientHello and refuses an incomplete server handshake" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        if !is_windows_tls() { return }
+        let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = check_endpoint("https://127.0.0.1:${std.sys.Net.local_port(listener)?}/")?
+        scope {
+            let server = fork { cut_windows_handshake(listener) }
+            match (try WindowsLink.open(url, ProxySettings.none(), Deadline.after(5_000))) {
+                .Ok(link) => { link.close(); assert false }
+                .Err(e) => assert e.message.starts_with("TLS error: ")
+            }
+            assert server.join_ok()
+        }
+    }
+}

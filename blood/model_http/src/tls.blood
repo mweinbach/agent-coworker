@@ -14,17 +14,24 @@ pub shareable service Tls {
 
 pub linear struct TlsLink { priv side: Side }
 
-priv linear enum Side { Blood { stream: tls.io.Stream }, Apple { link: AppleLink } }
+priv linear enum Side { Blood { stream: tls.io.Stream }, Apple { link: AppleLink }, Linux { link: LinuxLink }, Windows { link: WindowsLink } }
 
 fn TlsLink.apple(move link: AppleLink) -> TlsLink { TlsLink { side: .Apple { link } } }
 
-/// The system's own TLS where we have that, which is only on macOS so far. Elsewhere it is [[BloodTls]].
+fn TlsLink.linux(move link: LinuxLink) -> TlsLink { TlsLink { side: .Linux { link } } }
+
+/// The platform owns certificate verification. Use Apple's Network framework
+/// on macOS, Schannel on Windows and OpenSSL on Linux. Only an unsupported
+/// target may fall back to [[BloodTls]]. Never retry a certificate failure
+/// in another implementation.
 pub layer SystemTls: Tls needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let roots: std.sync.Mutex<Roots> = std.sync.Mutex.new(Roots {})
     defer forget_roots(move roots)
 
     fn open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> TlsLink fails { inference.CallError } {
         if std.os.target() is .MacOs { return TlsLink.apple(AppleLink.open(url, proxies, deadline, .None)?) }
+        if std.os.target() is .Windows { return TlsLink { side: .Windows { link: WindowsLink.open(url, proxies, deadline)? } } }
+        if std.os.target() is .Linux { return TlsLink.linux(LinuxLink.open(url, proxies, deadline, .None)?) }
         blood_open(url, proxies, deadline, roots)?
     }
 
@@ -62,6 +69,16 @@ fn link_read(mut link: TlsLink, mut into: std.bytes.Bytes, until: Option<u64>) -
             link = TlsLink { side: .Apple { link: apple } }
             more?
         }
+        .Linux { link: linux } => {
+            let more = try linux.read(mut into, until)
+            link = TlsLink { side: .Linux { link: linux } }
+            more?
+        }
+        .Windows { link: windows } => {
+            let more = try windows.read(mut into, until)
+            link = TlsLink { side: .Windows { link: windows } }
+            more?
+        }
     }
 }
 
@@ -78,6 +95,16 @@ fn link_write(mut link: TlsLink, data: [u8], until: u64) needs { AppleTlsSys, st
             link = TlsLink { side: .Apple { link: apple } }
             done?
         }
+        .Linux { link: linux } => {
+            let done = try linux.write(data, until)
+            link = TlsLink { side: .Linux { link: linux } }
+            done?
+        }
+        .Windows { link: windows } => {
+            let done = try windows.write(data, until)
+            link = TlsLink { side: .Windows { link: windows } }
+            done?
+        }
     }
 }
 
@@ -86,6 +113,8 @@ fn link_close(move link: TlsLink) needs { AppleTlsSys, std.sys.Net } {
     match move side {
         .Blood { stream } => { let _ = stream.shutdown_write().close() }
         .Apple { link: apple } => apple.close()
+        .Linux { link: linux } => linux.close()
+        .Windows { link: windows } => windows.close()
     }
 }
 

@@ -5,7 +5,8 @@
 /// with a length, `Answer.next` notices that it was cut off. For any other the format has to, by its last event.
 namespace model_http
 
-/// The functions of `c/apple_tls.c`. A program provides it before [[SystemTls]], because Blood lets only programs do that.
+/// One set of native bindings for [[SystemTls]]. Each target links its own source in `c/`.
+/// Keep the original service name so a program can still provide it before [[SystemTls]].
 pub shareable extern service AppleTlsSys {
     @target(os: "macos")
     priv fn open(host: [u8], port: u16, proxy: [u8], proxy_port: u16, login: [u8], root: [u8], root_time: i64) -> u64 = "cowork_tls_open";
@@ -21,6 +22,33 @@ pub shareable extern service AppleTlsSys {
     priv fn error(handle: u64, mut domain: i32, mut code: i32, mut into: [u8]) -> u64 = "cowork_tls_error";
     @target(os: "macos")
     priv fn close(handle: u64) = "cowork_tls_close";
+
+    @target(os: "windows")
+    priv fn windows_acquire(mut keys: WindowsHandles, flags: u32, disabled: u32) -> u32 = "cowork_tls_windows_acquire";
+    @target(os: "windows")
+    priv fn windows_step(mut keys: WindowsHandles, target: [u16], flags: u32, mut input: [u8], mut output: [u8], mut result: WindowsBuffers) -> u32 = "cowork_tls_windows_step";
+    @target(os: "windows")
+    priv fn windows_sizes(mut keys: WindowsHandles, mut sizes: WindowsSizes) -> u32 = "cowork_tls_windows_sizes";
+    @target(os: "windows")
+    priv fn windows_decrypt(mut keys: WindowsHandles, mut input: [u8], mut result: WindowsBuffers) -> u32 = "cowork_tls_windows_decrypt";
+    @target(os: "windows")
+    priv fn windows_encrypt(mut keys: WindowsHandles, mut record: [u8], header: u32, plain: u32, mut sent: u32) -> u32 = "cowork_tls_windows_encrypt";
+    @target(os: "windows")
+    priv fn windows_shutdown(mut keys: WindowsHandles) -> u32 = "cowork_tls_windows_shutdown";
+    @target(os: "windows")
+    priv fn windows_release(mut keys: WindowsHandles) = "cowork_tls_windows_release";
+    @target(os: "linux")
+    priv fn linux_open(fd: i32, host: [u8], root: [u8], at: i64) -> u64 = "cowork_tls_linux_open";
+    @target(os: "linux")
+    priv fn linux_connect(handle: u64) -> i64 = "cowork_tls_linux_connect";
+    @target(os: "linux")
+    priv fn linux_read(handle: u64, mut into: [u8]) -> i64 = "cowork_tls_linux_read";
+    @target(os: "linux")
+    priv fn linux_write(handle: u64, data: [u8]) -> i64 = "cowork_tls_linux_write";
+    @target(os: "linux")
+    priv fn linux_error(handle: u64, mut into: [u8]) -> u64 = "cowork_tls_linux_error";
+    @target(os: "linux")
+    priv fn linux_close(handle: u64) = "cowork_tls_linux_close";
 }
 
 /// The numbers of `c/apple_tls.h`.

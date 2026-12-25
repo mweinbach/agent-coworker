@@ -1,0 +1,306 @@
+/// Schannel never sees a socket. It operates on one token or record at a time. The socket, the bytes it
+/// hasn't taken and both SSPI handles belong to this link, even between requests.
+namespace model_http
+
+/// The layouts in `c/windows_tls.c`. No Blood pointer survives a call.
+@repr(C)
+@derive(Copy)
+struct WindowsHandles { cred_low: u64 = 0, cred_high: u64 = 0, ctx_low: u64 = 0, ctx_high: u64 = 0 }
+
+@repr(C)
+@derive(Copy)
+struct WindowsBuffers { extra: u32 = 0, offset: u32 = 0, count: u32 = 0, attributes: u32 = 0 }
+
+@repr(C)
+@derive(Copy)
+struct WindowsSizes { header: u32 = 0, trailer: u32 = 0, maximum: u32 = 0, protocol: u32 = 0 }
+
+/// Schannel checks the server name and chain against Windows' trust store. No automatic client certificate,
+/// no manual validation and no protocol older than TLS 1.2. SCH_CREDENTIALS leaves newer versions to Windows.
+priv const SCH_CRED_NO_DEFAULT_CREDS: u32 = 0x10
+priv const SCH_CRED_AUTO_CRED_VALIDATION: u32 = 0x20
+priv const SCH_USE_STRONG_CRYPTO: u32 = 0x0040_0000
+priv const WINDOWS_CRED_FLAGS: u32 = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_AUTO_CRED_VALIDATION | SCH_USE_STRONG_CRYPTO
+priv const WINDOWS_DISABLED: u32 = 0x0000_02aa // PCT, SSL 2, SSL 3, TLS 1.0 and 1.1 (client)
+priv const TLS12_CLIENT: u32 = 0x0800
+priv const TLS13_CLIENT: u32 = 0x2000
+
+/// A confidential stream, with replay and sequence checks. ISC_REQ_USE_SUPPLIED_CREDS keeps the client's
+/// certificate list empty even if a server asks for one.
+priv const ISC_STREAM: u32 = 0x8000
+priv const ISC_CONFIDENTIALITY: u32 = 0x10
+priv const ISC_USE_SUPPLIED_CREDS: u32 = 0x80
+priv const ISC_MANUAL_VALIDATION: u32 = 0x0008_0000
+priv const WINDOWS_REQUEST: u32 = ISC_STREAM | ISC_CONFIDENTIALITY | ISC_USE_SUPPLIED_CREDS | 0x08 | 0x04
+
+priv const SEC_OK: u32 = 0
+priv const SEC_CONTINUE: u32 = 0x0009_0312
+priv const SEC_EXPIRED: u32 = 0x0009_0317
+priv const SEC_RENEGOTIATE: u32 = 0x0009_0321
+priv const SEC_INCOMPLETE: u32 = 0x8009_0318
+
+/// TLS 1.2 permits 2 KiB of overhead, TLS 1.3 less. Schannel can need more than one record for a handshake.
+const WINDOWS_PLAIN: u64 = 16 * 1024
+const WINDOWS_RECORD: u64 = 5 + WINDOWS_PLAIN + 2048
+const WINDOWS_TOKEN: u64 = 64 * 1024
+const WINDOWS_FLIGHT: u64 = 512 * 1024
+const WINDOWS_STEPS: u64 = 128
+const WINDOWS_REKEYS: u64 = 8
+priv const WINDOWS_ONLY: str = "Schannel is only available on Windows"
+
+linear struct WindowsLink {
+    priv fd: std.os.Fd,
+    priv handles: WindowsHandles,
+    priv target: Vec<u16>,
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv sizes: WindowsSizes = WindowsSizes {},
+    priv rekeys: u64 = 0,
+    priv ended: bool = false,
+    priv can_shutdown: bool = false,
+}
+
+/// Use the origin, even inside a CONNECT tunnel. Validate before making a NUL-terminated name for SSPI.
+fn windows_target(host: str) -> Vec<u16> fails { Stop } {
+    let name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => fail .Refused { why: "invalid TLS server name" } }
+    let target = match name {
+        .Dns { name: dns } => dns.clone()
+        _ => bare_host(host)
+    }
+    let wide = std.utf16.utf8_to_utf16(target)
+    wide.push(0)
+    wide
+}
+
+fn WindowsLink.open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline) -> WindowsLink
+    needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    if !(std.os.target() is .Windows) { fail refused(WINDOWS_ONLY) }
+    let target = windows_target(url.host) catch { e => fail tls_failure(e, deadline) }
+    let fd = dial(url, proxies, deadline)?
+    let _ = keep_alive(fd)
+    let handles = WindowsHandles {}
+    let status = AppleTlsSys.windows_acquire(mut handles, WINDOWS_CRED_FLAGS, WINDOWS_DISABLED)
+    if status != SEC_OK {
+        std.sys.Net.close_quiet(move fd)
+        fail tls_failure(windows_error(status), deadline)
+    }
+    let link = WindowsLink { fd, handles, target }
+    errdefer link.close()
+    link.handshake(deadline.at_ns) catch { e => fail tls_failure(e, deadline) }
+    link
+}
+
+/// Idle connections are probed with zero: try what is ready without ever waiting.
+priv fn windows_time(until: Option<u64>) needs { std.sys.Clock } fails { Stop } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if until is .Some(end) { if end != 0 && std.sys.Clock.now() >= end { fail .TimedOut } }
+}
+
+/// Only close_notify, never a TCP EOF, can end a response without a length.
+fn windows_receive(fd: std.os.Fd, mut input: std.bytes.Bytes, until: Option<u64>, limit: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if input.len() >= limit { fail windows_invalid() }
+    loop {
+        windows_time(until)?
+        let left = limit - input.len()
+        match (try std.sys.Net.recv_upto(fd, mut input, std.num.min(left, 65_536))) {
+            .Ok(0) => fail if input.is_empty() { Stop.Closed } else { Stop.Broken { why: "the TLS record was cut off" } }
+            .Ok(_) => return
+            .Err(e) => if !can_wait(e) { fail stop_of(e) }
+        }
+        wait_for(fd.borrow(), READABLE, until)?
+    }
+}
+
+priv fn WindowsLink.handshake(mut link: WindowsLink, until: u64)
+    needs { AppleTlsSys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if !(std.os.target() is .Windows) { fail windows_invalid() }
+    link.can_shutdown = false
+    // A post-handshake message can already be in the SSPI context. Give it one turn before waiting.
+    let first = true
+    let output = std.bytes.Bytes.zeroed(WINDOWS_TOKEN)
+    let used: u64 = 0
+    for _ in 0..WINDOWS_STEPS {
+        windows_time(.Some(until))?
+        if !first && link.input.is_empty() { windows_receive(link.fd, mut link.input, .Some(until), WINDOWS_FLIGHT - used)? }
+        let n = link.input.len()
+        let result = WindowsBuffers {}
+        let status = AppleTlsSys.windows_step(mut link.handles, link.target, WINDOWS_REQUEST,
+            mut link.input.slice_mut(0, n), mut output.slice_mut(0, WINDOWS_TOKEN), mut result)
+        let next = windows_handshake_step(status, result, n, first, link.rekeys)?
+        if next is .Receive {
+            windows_receive(link.fd, mut link.input, .Some(until), WINDOWS_FLIGHT - used)?
+            continue
+        }
+        let consumed = n - result.extra.to_u64()
+        used += consumed
+        link.input.consume(consumed)
+        if result.count != 0 {
+            output.truncate(result.count.to_u64())
+            socket_write(link.fd, output, until)?
+            output.resize(WINDOWS_TOKEN, 0)
+        }
+        if next is .Ready {
+            let sizes = WindowsSizes {}
+            let queried = AppleTlsSys.windows_sizes(mut link.handles, mut sizes)
+            if queried != SEC_OK { fail windows_error(queried) }
+            windows_check_sizes(sizes)?
+            if link.rekeys > 0 && sizes.protocol != link.sizes.protocol { fail windows_invalid() }
+            windows_time(.Some(until))?
+            link.sizes = sizes
+            link.can_shutdown = true
+            return
+        }
+        first = false
+    }
+    fail .Broken { why: "too many steps in the TLS handshake" }
+}
+
+@derive(Copy)
+enum WindowsStep { Receive, Continue, Ready }
+
+/// SECBUFFER_MISSING is a hint, not a size to allocate or a count already consumed. Only the first call
+/// of a handshake can make progress with no input. The first handshake must produce a ClientHello.
+fn windows_handshake_step(status: u32, result: WindowsBuffers, n: u64, first: bool, rekeys: u64) -> WindowsStep fails { Stop } {
+    if rekeys > WINDOWS_REKEYS || n > WINDOWS_FLIGHT { fail windows_invalid() }
+    if status == SEC_INCOMPLETE {
+        if (first && rekeys == 0) || n == WINDOWS_FLIGHT { fail windows_invalid() }
+        return .Receive
+    }
+    if status != SEC_OK && status != SEC_CONTINUE { fail windows_error(status) }
+    // A key update can finish entirely in the context while leaving all the following records untouched.
+    let _ = windows_consumed(n, result.extra, first && (n == 0 || (rekeys > 0 && status == SEC_OK)))?
+    if result.count.to_u64() > WINDOWS_TOKEN { fail windows_invalid() }
+    if first && rekeys == 0 && (status != SEC_CONTINUE || result.count == 0) { fail windows_invalid() }
+    if status == SEC_CONTINUE { return .Continue }
+    let required = ISC_STREAM | ISC_CONFIDENTIALITY
+    if (result.attributes & (required | ISC_MANUAL_VALIDATION)) != required { fail windows_invalid() }
+    .Ready
+}
+
+/// An incomplete token is retried intact. Otherwise Schannel leaves only the last `extra` bytes to process.
+fn windows_consumed(n: u64, extra: u32, empty_ok: bool) -> u64 fails { Stop } {
+    let rest = extra.to_u64()
+    if rest > n || (!empty_ok && n == rest) { fail windows_invalid() }
+    n - rest
+}
+
+fn windows_check_sizes(s: WindowsSizes) fails { Stop } {
+    if s.protocol != TLS12_CLIENT && s.protocol != TLS13_CLIENT { fail .Refused { why: "Windows didn't negotiate TLS 1.2 or 1.3" } }
+    if s.header == 0 || s.maximum == 0 || s.maximum.to_u64() > WINDOWS_PLAIN ||
+        s.header.to_u64() + s.trailer.to_u64() > WINDOWS_RECORD - WINDOWS_PLAIN { fail windows_invalid() }
+}
+
+fn WindowsLink.read(mut link: WindowsLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool
+    needs { AppleTlsSys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if !(std.os.target() is .Windows) { fail windows_invalid() }
+    if link.ended { return false }
+    for _ in 0..WINDOWS_STEPS {
+        windows_time(until)?
+        if link.input.is_empty() { windows_receive(link.fd, mut link.input, until, WINDOWS_RECORD)? }
+        let n = link.input.len()
+        let result = WindowsBuffers {}
+        let status = AppleTlsSys.windows_decrypt(mut link.handles, mut link.input.slice_mut(0, n), mut result)
+        if status == SEC_INCOMPLETE {
+            // A connection with a partial, unsolicited record isn't idle.
+            if until is .Some(0) { fail .Closed }
+            windows_receive(link.fd, mut link.input, until, WINDOWS_RECORD)?
+            continue
+        }
+        if status == SEC_RENEGOTIATE {
+            // Includes 1.3 session tickets and key updates. Feed SSPI the extra token before reading again.
+            if link.rekeys >= WINDOWS_REKEYS { fail .Refused { why: "too many TLS renegotiations" } }
+            let used = windows_consumed(n, result.extra, true)?
+            link.input.consume(used)
+            link.rekeys += 1
+            link.handshake(until ?? Deadline.after(30_000).at_ns) catch { e => {
+                // A zero-time idle probe mustn't put a half-finished handshake back in the pool.
+                if until is .Some(0) && e is .TimedOut { fail .Closed }
+                fail e
+            } }
+            continue
+        }
+        let more = windows_plaintext(status, result, mut link.input, mut into)?
+        if !more { link.ended = true; return false }
+        if result.count != 0 { return true }
+    }
+    fail .Broken { why: "too many empty TLS records" }
+}
+
+/// `SECBUFFER_DATA` points inside the original input. Keep the following ciphertext for the next read.
+fn windows_plaintext(status: u32, result: WindowsBuffers, mut input: std.bytes.Bytes, mut into: std.bytes.Bytes) -> bool fails { Stop } {
+    if status == SEC_EXPIRED {
+        if input.is_empty() || result.extra != 0 || result.count != 0 { fail windows_invalid() }
+        input.clear()
+        return false
+    }
+    if status != SEC_OK { fail windows_error(status) }
+    let used = windows_consumed(input.len(), result.extra, false)?
+    let at = result.offset.to_u64()
+    let end = at + result.count.to_u64()
+    if end > used || result.count.to_u64() > WINDOWS_PLAIN { fail windows_invalid() }
+    into.push_bytes(input.view_range(at, end))
+    input.consume(used)
+    true
+}
+
+fn WindowsLink.write(mut link: WindowsLink, data: [u8], until: u64)
+    needs { AppleTlsSys, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if !(std.os.target() is .Windows) { fail windows_invalid() }
+    if link.ended { fail .Closed }
+    let header = link.sizes.header.to_u64()
+    let trailer = link.sizes.trailer.to_u64()
+    let maximum = link.sizes.maximum.to_u64()
+    let record = std.bytes.Bytes.with_capacity(header + maximum + trailer)
+    let sent: u64 = 0
+    while sent < data.len {
+        windows_time(.Some(until))?
+        let take = std.num.min(data.len - sent, maximum)
+        let full = header + take + trailer
+        record.resize(header, 0)
+        record.push_bytes(data[sent..sent + take])
+        record.resize(full, 0)
+        let n: u32 = 0
+        link.can_shutdown = false
+        let status = AppleTlsSys.windows_encrypt(mut link.handles, mut record.slice_mut(0, full), link.sizes.header, take.to_u32(), mut n)
+        if status != SEC_OK { fail windows_error(status) }
+        if n.to_u64() <= take || n.to_u64() > full { fail windows_invalid() }
+        record.truncate(n.to_u64())
+        socket_write(link.fd, record, until)?
+        windows_time(.Some(until))?
+        link.can_shutdown = true
+        sent += take
+    }
+}
+
+/// Close cannot wait. Try to send close_notify on the nonblocking socket unless a token or record was cut off.
+fn WindowsLink.close(move link: WindowsLink) needs { AppleTlsSys, std.sys.Net } {
+    let WindowsLink { fd, handles, target, can_shutdown, .. } = move link
+    defer std.sys.Net.close_quiet(move fd)
+    if !(std.os.target() is .Windows) { return }
+    defer AppleTlsSys.windows_release(mut handles)
+    if !can_shutdown || AppleTlsSys.windows_shutdown(mut handles) != SEC_OK { return }
+    let input = std.bytes.Bytes.new()
+    let token = std.bytes.Bytes.zeroed(WINDOWS_TOKEN)
+    let result = WindowsBuffers {}
+    let status = AppleTlsSys.windows_step(mut handles, target, WINDOWS_REQUEST, mut input.slice_mut(0, 0), mut token.slice_mut(0, WINDOWS_TOKEN), mut result)
+    if (status == SEC_OK || status == SEC_EXPIRED || status == SEC_CONTINUE) && result.count.to_u64() <= WINDOWS_TOKEN {
+        token.truncate(result.count.to_u64())
+        if !token.is_empty() { let _ = std.sys.Net.send_from(fd, token, 0) ?? 0 }
+    }
+}
+
+fn windows_invalid() -> Stop { .Broken { why: "invalid TLS record or handshake" } }
+
+/// Security statuses from SSPI and the Windows certificate chain engine. Never report a token, host or URL.
+fn windows_error(status: u32) -> Stop {
+    match status {
+        0x8009_0322 | 0x800b_010f => bad_certificate("it is for another name")
+        0x8009_0325 | 0x800b_0109 | 0x800b_010a => bad_certificate("this computer doesn't trust its issuer")
+        0x8009_0328 | 0x800b_0101 => bad_certificate("it has expired or isn't valid yet")
+        0x800b_010c | 0x8009_2010 => bad_certificate("it was revoked")
+        0x8009_0327 | 0x8009_0349 | 0x800b_0110 => bad_certificate("Windows doesn't accept it for this use")
+        0x0009_0320 | 0x8009_030e => .Refused { why: "the server requires a client certificate" }
+        0x8009_0331 => .Refused { why: "there is no common TLS protocol or cipher" }
+        _ => .Broken { why: "Schannel error $status" }
+    }
+}

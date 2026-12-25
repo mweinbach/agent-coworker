@@ -1,0 +1,78 @@
+/// Linux's OpenSSL on a socket from [[dial]]. Blood owns the descriptor and all the waits. An OpenSSL read
+/// can need to send, and a write can need to receive, even after the handshake.
+namespace model_http
+
+linear struct LinuxLink { priv fd: std.os.Fd, priv handle: u64 }
+
+/// What `c/linux_tls.h` returns instead of a count.
+priv const NEED_READ: i64 = -1
+priv const NEED_WRITE: i64 = -2
+priv const CUT_OFF: i64 = -3
+priv const INVALID_CERT: i64 = -4
+priv const LINUX_ONLY: str = "OpenSSL is used only on Linux"
+
+fn LinuxLink.open(url: std.url.Url, proxies: ProxySettings, deadline: Deadline, test_root: Option<TestRoot>) -> LinuxLink
+    needs { AppleTlsSys, std.os.Libc, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    if !(std.os.target() is .Linux) { fail refused(LINUX_ONLY) }
+    let fd = dial(url, proxies, deadline)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    if std.sys.Net.native_fd(fd) is .None { fail refused("OpenSSL needs a system socket") }
+    let _ = keep_alive(fd)
+    let root = test_root ?? TestRoot { der: [], at: 0 }
+    let handle = AppleTlsSys.linux_open(fd.borrow().raw_fd(), bare_host(url.host), root.der, root.at)
+    if handle == 0 { fail refused("Could not set up OpenSSL for this server") }
+    errdefer AppleTlsSys.linux_close(handle)
+    loop {
+        let n = AppleTlsSys.linux_connect(handle)
+        if n > 0 { return LinuxLink { fd, handle } }
+        linux_wait(fd, handle, n, .Some(deadline.at_ns)) catch { e => fail tls_failure(e, deadline) }
+    }
+}
+
+fn LinuxLink.read(mut link: LinuxLink, mut into: std.bytes.Bytes, until: Option<u64>) -> bool needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if !(std.os.target() is .Linux) { fail .Broken { why: LINUX_ONLY.clone() } }
+    let piece: [u8; 16_384] = [0; 16_384]
+    loop {
+        // Try OpenSSL first, even for the pool's zero-time check. It may already have another record.
+        let n = AppleTlsSys.linux_read(link.handle, mut piece)
+        if n > 0 {
+            into.push_bytes(piece[0..n.to_u64()])
+            return true
+        }
+        if n == 0 { return false }
+        linux_wait(link.fd, link.handle, n, until)?
+    }
+}
+
+fn LinuxLink.write(mut link: LinuxLink, data: [u8], until: u64) needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if !(std.os.target() is .Linux) { fail .Broken { why: LINUX_ONLY.clone() } }
+    let sent: u64 = 0
+    while sent < data.len {
+        let n = AppleTlsSys.linux_write(link.handle, data[sent..])
+        if n > 0 { sent += n.to_u64() }
+        else { linux_wait(link.fd, link.handle, n, .Some(until))? }
+    }
+}
+
+fn LinuxLink.close(move link: LinuxLink) needs { AppleTlsSys, std.sys.Net } {
+    let LinuxLink { fd, handle } = move link
+    defer std.sys.Net.close_quiet(move fd)
+    if !(std.os.target() is .Linux) { return }
+    AppleTlsSys.linux_close(handle)
+}
+
+priv fn linux_wait(fd: std.os.Fd, handle: u64, n: i64, until: Option<u64>) needs { AppleTlsSys, std.sys.Poll, std.sys.Clock } fails { Stop } {
+    if !(std.os.target() is .Linux) { fail .Broken { why: LINUX_ONLY.clone() } }
+    match n {
+        NEED_READ => wait_for(fd.borrow(), READABLE, until)?
+        NEED_WRITE => wait_for(fd.borrow(), WRITABLE, until)?
+        CUT_OFF | 0 => fail .Closed
+        _ => {
+            let text: [u8; 256] = [0; 256]
+            let len = AppleTlsSys.linux_error(handle, mut text)
+            let why = std.text.from_utf8_lossy(text[0..len])
+            if n == INVALID_CERT { fail bad_certificate(why) }
+            fail .Broken { why }
+        }
+    }
+}

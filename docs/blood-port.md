@@ -156,9 +156,9 @@ Blood 0.0.19 can't compile `with_timeout` where the type of the result is generi
 
 ### 6. Providers
 
-Requests go through the system's own TLS, with a small shim per platform. macOS has one: `blood/model_http/src/c/apple_tls.c`, on Apple's Network framework. Windows (Schannel) and Linux (OpenSSL) still need theirs and use Blood's TLS until then. Blood's docs call it unaudited and say not to use it in production, so treat it as a stand-in.
+For provider requests, `model_http` selects Network.framework on macOS, Schannel on Windows and the system OpenSSL on Linux. The files in [src/c](../blood/model_http/src/c/) adapt the native ABIs. The Blood code owns the request, the proxy policy, the connection pool and its deadlines. On Linux build with OpenSSL 1.1.1 or later and its development headers. On Windows build with a recent 64-bit Windows SDK and link against Secur32.
 
-Reach TLS only through the `Tls` service of `blood/model_http`. Its layer `SystemTls` picks the system's TLS where we have it, so a new shim changes nothing outside that package. Blood has a service for this too, `http.Tls`, but tasks can't share it, so they couldn't share connections either.
+Programs use one `SystemTls` through `model_http.Tls`. The `AppleTlsSys` binding kept its original name so existing callers still build. The bridge is chosen when compiling the program. A certificate failure ends that request without trying another verifier. `BloodTls` is available for comparisons and on other targets. The upstream library describes it as unaudited.
 
 Don't use Blood's HTTP clients for requests to providers. `http.HttpStream` closes the connection after each answer, `http.ClientFetch` and the HTTP/2 socket call Blood's TLS directly, and none of them knows IPv6 or proxies. `blood/model_http` uses only their parts that read and write HTTP.
 
@@ -222,7 +222,7 @@ What we've seen work for real:
 
 Known gaps in `model_http`:
 
-- Windows and Linux have no system TLS. Blood's speaks TLS 1.3 only, so a company proxy or a server of the user's own that stops at 1.2 won't work there.
+- On this Mac the OpenSSL tests used a private issuer and loopback sockets. Schannel tests used scripted responses. Both targets emitted IR here. Native Linux and Windows runtime coverage is still required.
 - Looking up a host name can't be cancelled, except by Apple's TLS.
 - Nobody has run the keepalive settings on Windows or Linux. They compile, and the tests check them on macOS.
 
@@ -384,7 +384,7 @@ We already have tests for this. `COWORK_TEST_SERVER_BINARY` points our TypeScrip
 
 Done when those tests pass on the Blood server, the Rust desktop app and the mobile app both work with it, and it has run as an opt-in for at least one release. Then it becomes the default, with the Rust server kept as a fallback for one more release.
 
-Open question: does system TLS have to land on Windows and Linux before the Blood server becomes the default? From then on, everyone's API keys go through it.
+Before changing the default, verify the native TLS clients on each shipping system with a local test issuer, including the proxy and connection reuse cases. IR compilation alone cannot link a platform library or check a trust store.
 
 ### 9. CLI and release tools
 
@@ -436,7 +436,7 @@ Done when every screen in the Rust app has a Blood version, it's at least as fas
 | AWS SDK crates | Our own |
 | serde, schemars | Our own `wire` package, which derives the JSON code, the checks and the schema from one type |
 | reqwest, axum, tokio-tungstenite | Blood's `http` |
-| rustls, aws-lc-rs | System TLS: Apple's on macOS. Blood's `tls` elsewhere for now |
+| rustls, aws-lc-rs | System TLS with Network.framework on macOS, Schannel on Windows and OpenSSL on Linux |
 | rusqlite | Blood's `bsqlite` |
 | Rune | Blood's `ui`, plus the missing pieces listed in step 10 |
 | serde-saphyr, zip, quick-xml, regex, notify | Blood's `yaml`, `zip`, `xml`, `regex` and `watch` |

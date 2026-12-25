@@ -7,6 +7,7 @@ priv fn Pane.at(mut a: Pane, mut s: State, ms: u64) needs { ui.WindowHost } {
 }
 
 priv fn Pane.width(a: Pane, id: ui.Id) -> f32 { if a.w.rect_of(id) is .Some(r) { r.w } else { 0.0 } }
+priv fn Pane.height(a: Pane, id: ui.Id) -> f32 { if a.w.rect_of(id) is .Some(r) { r.h } else { 0.0 } }
 
 test "the sidebar slides away and back with the page beside it, and jumps when motion is reduced" {
     provide { ui.WindowHost } {
@@ -46,14 +47,43 @@ test "a menu that opens or leaves takes no press from the page once it is closed
         a.show(s)
         let list = in_window("shell").child("side").child("pane").child("sidebar").child("navigation")
         let row = list.child("project-${s.root}").child("tree").child("chats").child("chat-research")
-        let .Some(_) = a.press(mut s,row,RIGHT) else { return }
+        assert a.press(mut s,row,RIGHT) is .Some(_)
         assert s.popup.is_open()
         for i in 1..=60 { a.at(mut s,i*8) }
         s.act(.Popup(.Close))
         a.show(s)
         a.at(mut s,488)
         // The picture of the menu still fades here, above the row.
-        let .Some(_) = a.press(mut s,row,0u32) else { return }
+        assert a.press(mut s,row,0u32) is .Some(_)
         assert s.active == "research" && !s.popup.is_open()
+    }
+}
+
+test "a group of steps closes and opens in small moves, and its row ends as tall as it was" {
+    provide { ui.WindowHost } {
+        let s = State {}
+        s.trace_scene("chat-demo")
+        let a = Pane.new(s)
+        a.w.prefer(.Full)
+        a.show(s)
+        let row = in_window("shell").child("main").child("chat").child("feed").child("transcript").index(1)
+        let full = a.height(row)
+        assert full > 60.0
+        s.act(.Chat(.Group(1)))
+        a.show(s)
+        let last = full
+        let between: u64 = 0
+        for i in 1..=60 {
+            a.at(mut s,i*8)
+            let now = a.height(row)
+            assert now <= last+0.5
+            if now < full-1.0 && now > 45.0 { between += 1 }
+            last = now
+        }
+        assert between > 3 && last < 45.0
+        s.act(.Chat(.Group(1)))
+        a.show(s)
+        for i in 61..=130 { a.at(mut s,i*8) }
+        assert (a.height(row)-full).abs() < 0.5
     }
 }

@@ -110,7 +110,7 @@ priv fn setup_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
             if !s.setup.manual && s.setup.step != 2 && s.setup.step != 3 { v.key(.Enter,ui.Mods {},move msg) }
         } else {
             let style = v.style(ui.Style {
-                bg: .Some(p.tint(p.strong,0.45)), color: .Some(p.tint(p.on_strong,0.55)), font: font(13.0,1), radius: 8.0,
+                bg: .Some(p.tint(p.send,0.45)), color: .Some(p.tint(p.on_strong,0.55)), font: font(14.0,1), radius: 8.0,
                 text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0)
             })
             v.button_box("next",label,.Hug,.Fixed { pt: CONTROL },style,.Setup(.Next))

@@ -52,16 +52,16 @@ fn more_rows(s: State, mut v: ui.View<Msg>, p: Paint, name: str, total: u64) {
     let from = s.pages.rows_from(name,total)
     let to = s.pages.rows_to(name,total)
     v.row("more $name",ui.Box { gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0,12.0) }) { mut v =>
-        press(mut v,p,"back","chevron-left","Previous",.Soft,from > 0,.Set(.Type { name: "page $name", value: "${from/PAGE_ROWS-if from > 0 { 1 } else { 0 }}" }))
+        press(mut v,p,"back","chevron-left","Previous",.Soft,from > 0,.Set(.Type { name: "page $name", value: "${from/PAGE_ROWS-if from > 0 { 1 } else { 0 }}" }),.Small)
         caption(mut v,"range","${from+1}–$to of $total",p.dim,13.0,0,false)
-        press(mut v,p,"next","chevron-right","Next",.Soft,to < total,.Set(.Type { name: "page $name", value: "${from/PAGE_ROWS+1}" }))
+        press(mut v,p,"next","chevron-right","Next",.Soft,to < total,.Set(.Type { name: "page $name", value: "${from/PAGE_ROWS+1}" }),.Small)
     }
 }
 
-/// The width of buttons with these names beside each other.
+/// The width of small buttons with these names beside each other.
 fn buttons_width(mut v: ui.View<Msg>, names: Vec<str>) -> f32 {
     let w: f32 = 0.0
-    for n in names { w += v.measure_text(n,font(13.0,1))+30.0 }
+    for n in names { w += v.measure_text(n,font(12.0,1))+26.0 }
     w
 }
 
@@ -70,7 +70,7 @@ priv fn plugins_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     let open = s.link == .Open
     let add: Msg = .Set(.Tool(.Install { plugin: true, source: "" }))
     section_header(mut v,p,"installed","Installed plugins","Toggle plugins on or off or inspect their bundled skills and MCP servers.",0.0) { mut v =>
-        if !x.plugins.is_empty() { press(mut v,p,"add","plus","Install plugin",.Primary,open,add.clone()) }
+        if !x.plugins.is_empty() { press(mut v,p,"add","plus","Install plugin",.Primary,open,add.clone(),.Small) }
     }
     if !x.warnings.is_empty() { spacer(mut v,"above-warnings",8.0); notice(mut v,p,"warnings",.Warning,std.text.join(x.warnings,"\n")) { mut v => nothing(mut v) } }
     let q = s.pages.text("plugin search")
@@ -102,9 +102,9 @@ priv fn plugin_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
     let show: Msg = .Set(.Tool(.Open { plugin: true, at: i }))
     let needs = buttons_width(mut v,["Details"])+44.0+if e.update { buttons_width(mut v,["Update"]) } else { 0.0 }
     item_row(mut v,p,"plugin ${e.scope} ${e.id}",(e.label.clone(),if e.description == "" { facts } else { "${e.description}\n$facts" }),marks,needs,.Some(show.clone())) { mut v =>
-        if e.update { press(mut v,p,"update","","Update",.Soft,can,.Set(.Tool(.Update { plugin: true, at: i }))) }
+        if e.update { press(mut v,p,"update","","Update",.Soft,can,.Set(.Tool(.Update { plugin: true, at: i })),.Small) }
         limited_switch(mut v,p,"on","Enable ${e.label}",Flip { on: e.enabled, can },.Set(.Tool(.Switch { plugin: true, at: i })))
-        press(mut v,p,"details","","Details",.Quiet,true,show.clone())
+        press(mut v,p,"details","","Details",.Quiet,true,show.clone(),.Small)
     }
 }
 
@@ -125,7 +125,7 @@ priv fn offers(s: State, mut v: ui.View<Msg>, p: Paint, plugin: bool, list: Vec<
         let marks: Vec<(str,Hue)> = if o.market == "" { [] } else { [(o.market.clone(),.Plain)] }
         let word = if o.source == "" { "Install…" } else { "Preview" }
         item_row(mut v,p,"$key ${found[k]}",(o.name.clone(),o.description.clone()),marks,buttons_width(mut v,[word.clone()])) { mut v =>
-            press(mut v,p,"get","",word,.Soft,s.link == .Open,.Set(.Tool(.Install { plugin, source: o.source.clone() })))
+            press(mut v,p,"get","",word,.Soft,s.link == .Open,.Set(.Tool(.Install { plugin, source: o.source.clone() })),.Small)
         }
     }
     more_rows(s,mut v,p,key,found.len())
@@ -153,7 +153,7 @@ priv fn skills_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
         if search_hits(q,[e.label.clone(),e.title.clone(),e.description.clone()]) { found.push(i) }
     }
     section_header(mut v,p,"installed","Installed skills","Enable, disable, inspect, or remove installed agent skills.",0.0) { mut v =>
-        if total > 0 { press(mut v,p,"add","plus","Install skill",.Primary,open,add.clone()) }
+        if total > 0 { press(mut v,p,"add","plus","Install skill",.Primary,open,add.clone(),.Small) }
     }
     if x.blocked != "" { spacer(mut v,"above-blocked",8.0); notice(mut v,p,"blocked",.Warning,x.blocked) { mut v => nothing(mut v) } }
     if total == 0 {
@@ -191,10 +191,10 @@ priv fn skill_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
     if e.removable() { needs += buttons_width(mut v,["Delete"]) }
     if e.update && e.removable() { needs += buttons_width(mut v,["Update"]) }
     item_row(mut v,p,"skill ${e.id}",(e.label.clone(),e.description.clone()),marks,needs,.Some(show.clone())) { mut v =>
-        if e.update && e.removable() { press(mut v,p,"update","","Update",.Soft,can,.Set(.Tool(.Update { plugin: false, at: i }))) }
+        if e.update && e.removable() { press(mut v,p,"update","","Update",.Soft,can,.Set(.Tool(.Update { plugin: false, at: i })),.Small) }
         limited_switch(mut v,p,"on","Enable ${e.label}",Flip { on: e.enabled, can: can && e.writable },.Set(.Tool(.Switch { plugin: false, at: i })))
-        press(mut v,p,"details","","Details",.Quiet,true,show.clone())
-        if e.removable() { press(mut v,p,"delete","","Delete",.Danger,can,delete_question(false,e)) }
+        press(mut v,p,"details","","Details",.Quiet,true,show.clone(),.Small)
+        if e.removable() { press(mut v,p,"delete","","Delete",.Danger,can,delete_question(false,e),.Small) }
     }
 }
 
@@ -220,8 +220,8 @@ priv fn markets_section(s: State, mut v: ui.View<Msg>, p: Paint) {
         if m.skills is .Some(n) { facts.push(counted(n,"skill")) }
         v.col("market ${m.id}",ui.Box {}) { mut v =>
             item_row(mut v,p,"row",(m.name.clone(),std.text.join(facts," · ")),[],buttons_width(mut v,["Browse","Remove"])) { mut v =>
-                press(mut v,p,"browse","","Browse",.Soft,open,.Set(.Tool(.Browse(m.id.clone()))))
-                press(mut v,p,"remove","","Remove",.Danger,open,ask_first("Remove marketplace","Remove marketplace \"${m.name}\"? Already installed items stay intact.","Remove",true,.Set(.Tool(.DropMarket(m.id.clone())))))
+                press(mut v,p,"browse","","Browse",.Soft,open,.Set(.Tool(.Browse(m.id.clone()))),.Small)
+                press(mut v,p,"remove","","Remove",.Danger,open,ask_first("Remove marketplace","Remove marketplace \"${m.name}\"? Already installed items stay intact.","Remove",true,.Set(.Tool(.DropMarket(m.id.clone())))),.Small)
             }
             if m.problem != "" { v.row("fault",ui.Box { pad: ui.Insets { left: 52.0, right: 8.0, bottom: 10.0 } }) { mut v => page_text(mut v,"words",m.problem,p.danger) } }
         }
@@ -278,7 +278,7 @@ fn detail_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             if !plugin && e.origin != "" { page_text(mut v,"origin","Source: ${e.origin}",p.dim) }
             if !(plugin && e.built_in()) && (plugin || e.removable()) {
                 v.row("updates",ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    press(mut v,p,"check","",if d.checking { "Checking…" } else { "Check for updates" },.Soft,s.link == .Open && !d.checking,.Set(.Tool(.Check)))
+                    press(mut v,p,"check","",if d.checking { "Checking…" } else { "Check for updates" },.Soft,s.link == .Open && !d.checking,.Set(.Tool(.Check)),.Small)
                     if d.checked { page_text(mut v,"answer",if d.can_update { "An update is available." } else if d.reason != "" { d.reason.clone() } else { "No updates available." },p.dim) }
                 }
             }
@@ -382,7 +382,7 @@ fn market_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                             for n in 0..x.lines.len() { page_text(mut v,"line-$n",x.lines[n],p.dim) }
                         }
                         if x.badge != "" { badge(mut v,p,"state",x.badge) }
-                        else if x.source != "" { press(mut v,p,"get","","Preview",.Soft,s.link == .Open,.Set(.Tool(.Install { plugin: group == "Plugins", source: x.source.clone() }))) }
+                        else if x.source != "" { press(mut v,p,"get","","Preview",.Soft,s.link == .Open,.Set(.Tool(.Install { plugin: group == "Plugins", source: x.source.clone() })),.Small) }
                     }
                 }
                 more_rows(s,mut v,p,"market $group",rows.len())
@@ -413,8 +413,8 @@ fn bring_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                     for n in 0..x.problems.len() { notice(mut v,p,"problem-$n",.Warning,x.problems[n]) { mut v => nothing(mut v) } }
                     v.row("copy",ui.Box { gap: 8.0 }) { mut v =>
                         let can = s.link == .Open && !b.copying && x.path != ""
-                        press(mut v,p,"library","",if x.in_library { "In library" } else { "Import to library" },.Soft,can && !x.in_library,.Set(.Tool(.Copy { at: k, folder: false })))
-                        press(mut v,p,"folder","",if x.in_folder { "In workspace" } else { "Import to workspace" },.Soft,can && !x.in_folder,.Set(.Tool(.Copy { at: k, folder: true })))
+                        press(mut v,p,"library","",if x.in_library { "In library" } else { "Import to library" },.Soft,can && !x.in_library,.Set(.Tool(.Copy { at: k, folder: false })),.Small)
+                        press(mut v,p,"folder","",if x.in_folder { "In workspace" } else { "Import to workspace" },.Soft,can && !x.in_folder,.Set(.Tool(.Copy { at: k, folder: true })),.Small)
                     }
                 }
             }

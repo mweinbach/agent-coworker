@@ -24,7 +24,7 @@ fn State.signin_methods(mut s: State, event: std.json.Value) {
             if method == "" || method.len() > 128 || label == "" { continue }
             if !api && string(items[k],"type") != "oauth" { continue }
             let form: Vec<FormItem> = []
-            if get(items[k],"fields") is .List { items: fields } {
+            if items[k].get_view("fields") is .Some(.List { items: fields }) {
                 if fields.len() > 12 || (!api && fields.len() > 0) { continue }
                 let valid = for pos in 0..fields.len() {
                     let x = fields[pos]

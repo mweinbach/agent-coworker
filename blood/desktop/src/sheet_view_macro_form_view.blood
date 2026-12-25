@@ -888,7 +888,7 @@ priv fn form_strip(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
     let soft = p.on(p.soft)
     v.row("origin",ui.Box { h: .Fixed { pt: FORM_STRIP }, style: v.style(ui.Style { bg: .Some(p.soft) }), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
         caption(mut v,"words",words,soft.dim,12.0,0,true)
-        sheet_small_button(mut v,soft,"stop",label,!stopping,.Sheet(.Macro(move what)))
+        press(mut v,soft,"stop","",label,.Soft,!stopping,.Sheet(.Macro(move what)),.Small)
     }
 }
 

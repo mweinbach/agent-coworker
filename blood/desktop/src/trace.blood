@@ -77,7 +77,7 @@ fn turn_activity(s: State, mut v: ui.View<Msg>, p: Paint, head: u64, width: f32)
         v.row("line",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0, style }) { mut v =>
             v.on_click(.Chat(.Group(s.row_number(head))))
             trace_words(mut v,p,line,room)
-            symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
+            fold_mark(mut v,p,"arrow",open,14.0,p.dim)
         }
         if can_retry && g.retry is .Some(at) {
             v.space()
@@ -85,9 +85,11 @@ fn turn_activity(s: State, mut v: ui.View<Msg>, p: Paint, head: u64, width: f32)
             small_button(mut v,p,"retry","rotate-ccw","Retry",.RetryTool(move key))
         }
     }
-    if !open { return }
-    spacer(mut v,"gap",8.0)
-    v.row("body",ui.Box {}) { mut v =>
+    let at = openness(mut v,p,"open",open,.Fold)
+    if at <= 0.0 { return }
+    spacer(mut v,"gap",8.0*at)
+    let list = fold_box(mut v,at,39.0*(g.count.to_f32()+1.0),0.0)
+    v.row("body",list) { mut v =>
         if live { v.spacer("slot",.Fixed { pt: 30.0 },.Fixed { pt: 1.0 }) }
         let wide = if live { width-30.0 } else { width }
         let style = v.style(ui.Style { radius: 12.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })
@@ -163,7 +165,7 @@ priv fn cell_head(mut v: ui.View<Msg>, p: Paint, move msg: Msg, open: bool, body
         v.on_click(move msg)
         body(mut v)
         v.space()
-        symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
+        fold_mark(mut v,p,"arrow",open,14.0,p.dim)
     }
 }
 
@@ -192,12 +194,14 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
     let words = step_line(step)
     if step.kind == .Subagent && s.chrome.facts.agents.find({ a => a.id == step.agent }) is .Some(a) { words.object = a.name.clone() }
     cell_head(mut v,p,move opens,open) { mut v => trace_words(mut v,p,words,width-52.0) }
-    if !open { return }
+    let far = openness(mut v,p,"open",open,.Fold)
+    if far <= 0.0 { return }
     let .Some(d) = step.detail else { return }
     let key = RowKey { index: at, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
     let wide = width-24.0
     let mono = Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.text }
-    v.col("detail",ui.Box { gap: 10.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 2.0, bottom: 12.0 } }) { mut v =>
+    let list = fold_box(mut v,far,if far < 1.0 { 200.0+19.0*std.num.min(d.output.lines().len()+d.patch.len(),40).to_f32() } else { 0.0 },10.0)
+    v.col("detail",ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top: 2.0, bottom: 12.0 }, ..list }) { mut v =>
         if step.error != "" {
             v.row("error",ui.Box { gap: 8.0 }) { mut v =>
                 v.col("icon",ui.Box { w: .Hug, pad: ui.Insets { top: 3.0 } }) { mut v => symbol(mut v,"alert","triangle-alert",14.0,p.danger) }

@@ -2,7 +2,6 @@
 namespace desktop
 
 const SHEET_TOOL: f32 = 28.0
-const SMALL_BUTTON: f32 = 26.0
 const FILLED_FIELD: f32 = 32.0
 
 /// Ink for what can't be used right now.
@@ -48,24 +47,13 @@ fn small_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, word: str, us
 /// The button of `small_choice`, for what opens something else than a menu.
 fn small_opener(mut v: ui.View<Msg>, p: Paint, key: str, word: str, press: ToolLook) {
     let ink = if press.usable { p.dim } else { sheet_off_ink(p,p.dim) }
-    let style = v.style(ui.Style { bg: .Some(if press.on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if press.usable { p.hover } else { ui.Color.clear() }), pressed_bg: .Some(p.pressed), radius: 8.0 })
-    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: SMALL_BUTTON }, style, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+    let style = v.style(ui.Style { bg: .Some(if press.on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if press.usable { p.hover } else { ui.Color.clear() }), pressed_bg: .Some(p.pressed), radius: 7.0 })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: Size.Small.height() }, style, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         if press.usable { v.on_click(.Popup(.Close)) }
-        caption(mut v,"word",word,ink,12.0,1,false)
+        caption(mut v,"word",word,ink,12.0,0,false)
         symbol(mut v,"arrow","chevron-down",14.0,ink)
     }
     v.describe(if press.on { ui.EXPANDED } else { 0u8 },"")
-}
-
-/// A small button with a word.
-fn sheet_small_button(mut v: ui.View<Msg>, p: Paint, key: str, word: str, usable: bool, move msg: Msg, tone: Tone = .Soft) {
-    if !usable {
-        let style = v.style(ui.Style { bg: .Some(p.tint(p.text,0.03)), radius: 8.0 })
-        v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: SMALL_BUTTON }, style, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v => caption(mut v,"word",word,sheet_off_ink(p,p.text),12.0,1,false) }
-        return
-    }
-    let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.select), radius: 8.0, color: .Some(if tone == .Danger { p.danger } else { p.text }), font: font(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
-    v.button_box(key,word,.Hug,.Fixed { pt: SMALL_BUTTON },style,move msg)
 }
 
 /// A field that is only a soft fill until it is typed in.
@@ -76,17 +64,6 @@ fn filled_field(mut v: ui.View<Msg>, p: Paint, label: str, hint: str, field: ui.
         border: .Some(if focused { p.accent } else { ui.Color.clear() }), border_w: 1.5, font: font(14.0,0), pad: ui.Insets.xy(10.0,4.0),
     })
     v.text_field("text",if empty { hint } else { label },field,ui.FieldSpec { h: .Fixed { pt: FILLED_FIELD }, style, font: .Some(font(14.0,0)) }) { move change => .Sheet(send(move change)) }
-}
-
-fn small_primary(mut v: ui.View<Msg>, p: Paint, key: str, word: str, usable: bool, move msg: Msg) {
-    if !usable { sheet_small_button(mut v,p,key,word,false,move msg); return }
-    let style = v.style(ui.Style { bg: .Some(p.strong), hover_bg: .Some(p.strong_hover), pressed_bg: .Some(p.strong_hover), radius: 8.0, color: .Some(p.on_strong), font: font(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
-    v.button_box(key,word,.Hug,.Fixed { pt: SMALL_BUTTON },style,move msg)
-}
-
-fn small_quiet(mut v: ui.View<Msg>, p: Paint, key: str, word: str, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, color: .Some(p.text), font: font(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
-    v.button_box(key,word,.Hug,.Fixed { pt: SMALL_BUTTON },style,move msg)
 }
 
 /// A wide field that shows an answer and opens a menu with others.

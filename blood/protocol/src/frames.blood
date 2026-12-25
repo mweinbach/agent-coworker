@@ -54,6 +54,7 @@ pub fn read(raw: [u8]) -> Incoming fails { BadFrame } {
         std.json.Bad { .. } => fail BadFrame { id: .None, fault: Fault.new(protocol.error_codes.PARSE_ERROR, "Invalid JSON") }
     }
     if !frame.is_object() { fail BadFrame { id: .None, fault: Fault.new(protocol.error_codes.INVALID_REQUEST, "Expected object") } }
+    if frame.len() == 2 && frame.get_view("result").is_some() && good_id(frame) is .Some(id) { return Incoming.Answer { id, answer: .Ok(result_of(move frame)) } }
     try { frame_of(frame)? } catch {
         e => fail BadFrame {
             id: good_id(frame),
@@ -64,6 +65,14 @@ pub fn read(raw: [u8]) -> Incoming fails { BadFrame } {
             },
         }
     }
+}
+
+/// Takes the result out of an answer. It can be a whole chat, so it isn't copied.
+priv fn result_of(move frame: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = move frame else { return .Null }
+    let parts = Vec { items: move values }
+    for i in 0..parts.len() { if keys[i] == "result" { return std.mem.replace(mut parts[i],.Null) } }
+    .Null
 }
 
 priv fn frame_of(frame: std.json.Value) -> Incoming fails { wire.Invalid } {

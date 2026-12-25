@@ -52,9 +52,9 @@ fn page_intro(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn section_list(s: State, mut v: ui.View<Msg>, p: Paint) {
     let bg = fill(mut v,p.well)
     v.col("sections",ui.Box { w: .Fixed { pt: 268.0 }, h: .Fill, style: bg,
-        pad: ui.Insets { left: 8.0, right: 8.0, top: if window_controls() > 0.0 { BAR } else { 10.0 } } }) { mut v =>
+        pad: ui.Insets { left: 12.0, right: 12.0, top: if window_controls() > 0.0 { BAR } else { 10.0 } } }) { mut v =>
         nav_icon(mut v,p,"close","arrow-left","Back to chat",false,.Navigate(.Chat))
-        v.scroll("tabs",ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { bottom: 10.0 } }) { mut v => topic_links(s,mut v,p) }
+        v.scroll("tabs",ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { bottom: 10.0 } }) { mut v => topic_links(s,mut v,p) }
     }
 }
 

@@ -60,7 +60,7 @@ fn State.model_title(s: State, provider: str, model: str) -> str {
 }
 
 fn State.models(mut s: State, event: std.json.Value) {
-    let .List { items } = get(event,"all") else { return }
+    let .Some(.List { items }) = event.get_view("all") else { return }
     let connected = strings(event,"connected",64)
     let previous = std.mem.take(mut s.providers)
     for value in items.view_of() {

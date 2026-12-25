@@ -118,7 +118,7 @@ priv fn group(s: State, mut v: ui.View<Msg>, p: Paint, name: str, folds: bool, a
         v.row("fold",ui.Box { w: .Hug, h: .Fill, style, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
             if folds { v.on_click(.Chrome(.Fold(name.clone()))) }
             caption(mut v,"label",name,p.dim,13.0,1,false)
-            if folds { symbol(mut v,"chevron",if s.chrome.folded.contains(name) { "chevron-right" } else { "chevron-down" },14.0,p.dim) }
+            if folds { fold_mark(mut v,p,"chevron",!s.chrome.folded.contains(name),14.0,p.dim) }
         }
         v.space()
         if add != "" { small_glyph(mut v,p,"add","plus",add,true,move plus) }
@@ -259,7 +259,7 @@ priv fn section_rows(s: State, g: ChatSection, mut v: ui.View<Msg>, p: Paint) {
     v.col(key,ui.Box { gap: 1.0 }) { mut v =>
         side_row(mut v,p,"head",false,10.0,.Chrome(.Fold(key.clone()))) { mut v =>
             caption(mut v,"label",g.name,p.dim,13.0,1,false)
-            symbol(mut v,"chevron",if shut { "chevron-right" } else { "chevron-down" },14.0,p.dim)
+            fold_mark(mut v,p,"chevron",!shut,14.0,p.dim)
             v.space()
         }
         on_context(mut v,key) { [MenuItem { label: "Delete section", msg: .Chrome(.DropSection(g.id.clone())), danger: true }] }

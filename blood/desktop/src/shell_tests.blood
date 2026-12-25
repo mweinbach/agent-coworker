@@ -147,3 +147,23 @@ test "going to another chat puts away the column that lies over a narrow window"
     s.act(.Select("brief"))
     assert !s.chrome.rail_over
 }
+
+test "a long folder draws the rows near its visible part, and those of its end after a scroll" {
+    provide { ui.WindowHost } {
+        let s = fixture("files")
+        s.browser.most = 1000
+        for i in 0..300 { s.browser.items.push(Entry { path: "${s.root}/row-$i.txt", name: "row-$i.txt", folder: false, bytes: 5 }) }
+        let a = Pane.new(s)
+        for _ in 0..4 { if s.measured(a.w) { a.show(s) } }
+        let tree = in_window("shell").child("rail").child("body").child("tree")
+        let .Some(place) = a.w.rect_of(tree) else { assert false; return }
+        assert a.w.rect_of(tree.child("entry ${s.root}/row-5.txt")).is_some() && a.w.rect_of(tree.child("entry ${s.root}/row-150.txt")).is_none() && a.w.rect_of(tree.child("entry ${s.root}/row-299.txt")).is_none()
+        a.w.input_with(mut s,.Wheel { x: place.x+20.0, y: place.y+20.0, dy: 100000.0 },draw,on_scene)
+        a.show(s)
+        for _ in 0..4 { if s.measured(a.w) { a.show(s) } }
+        let .Some(last) = a.w.rect_of(tree.child("entry ${s.root}/row-299.txt")) else { assert false; return }
+        assert last.y > place.y && last.y+last.h <= place.y+place.h+1.0
+        assert a.w.rect_of(tree.child("entry ${s.root}/row-5.txt")).is_none()
+        assert s.browser.end-s.browser.first < 80
+    }
+}

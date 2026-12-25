@@ -94,11 +94,11 @@ priv fn skills_part(s: State, mut v: ui.View<Msg>, p: Paint) {
             select_box(s,mut v,p,"improvement-scope","Skill improvement scope",[("user","User skills"),("all","All eligible skills")],if s.defaults.text("skillImprovementScope") == "all" { "all" } else { "user" },190.0) { id => .Set(.Memory(.ImproveScope(id.clone()))) }
         }
         setting(mut v,p,"included",Setting { title: "Included skills", about: "Checked skills can be improved when they are used." }) { mut v =>
-            press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,open && !s.asking("cowork/skills/improvement/status"),.Set(.Memory(.ReadSkills)))
+            press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,open && !s.asking("cowork/skills/improvement/status"),.Set(.Memory(.ReadSkills)),.Small)
         }
         v.col("included-list",ui.Box { pad: ui.Insets { bottom: 16.0 } }) { mut v => skill_boxes(s,mut v,p,c) }
         setting(mut v,p,"jobs",Setting { title: "Queued jobs", about: "Queued jobs run after the debounce window or when started manually." }) { mut v =>
-            press(mut v,p,"run","",if c.busy { "Running…" } else { "Run queued" },.Soft,open && !c.jobs.is_empty() && !c.busy && !s.asking("cowork/skills/improvement/run"),.Set(.Memory(.Run)))
+            press(mut v,p,"run","",if c.busy { "Running…" } else { "Run queued" },.Soft,open && !c.jobs.is_empty() && !c.busy && !s.asking("cowork/skills/improvement/run"),.Set(.Memory(.Run)),.Small)
         }
         v.col("job-list",ui.Box { gap: 4.0, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
             if c.jobs.is_empty() { page_text(mut v,"none","No queued skill jobs.",p.dim) }
@@ -122,7 +122,7 @@ priv fn skills_part(s: State, mut v: ui.View<Msg>, p: Paint) {
         for name in c.copies {
             v.row(name,ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 page_text(mut v,"name",name,p.text)
-                press(mut v,p,"restore","refresh-ccw","Restore",.Soft,open && !c.busy,ask_first("Restore skill","Restore \"$name\" from its pre-improvement backup? Current local changes in that skill will be replaced by the stored backup.","Restore",true,.Set(.Memory(.Restore(name.clone())))))
+                press(mut v,p,"restore","refresh-ccw","Restore",.Soft,open && !c.busy,ask_first("Restore skill","Restore \"$name\" from its pre-improvement backup? Current local changes in that skill will be replaced by the stored backup.","Restore",true,.Set(.Memory(.Restore(name.clone())))),.Small)
             }
         }
     }
@@ -176,7 +176,7 @@ priv fn memory_row(s: State, mut v: ui.View<Msg>, p: Paint, key: str, row: Memor
             v.row("open",ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, style, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
                 v.on_click(.Set(.Memory(.Open(key.clone()))))
                 v.describe(if open { ui.EXPANDED } else { 0u8 },"")
-                symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
+                fold_mark(mut v,p,"arrow",open,14.0,p.dim)
                 caption(mut v,"words",name,p.text,13.0,1,true)
             }
             badge(mut v,p,"mark",row.mark)
@@ -189,8 +189,8 @@ priv fn memory_row(s: State, mut v: ui.View<Msg>, p: Paint, key: str, row: Memor
         if !open { return }
         v.col("body",ui.Box { pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }) }) { mut v => page_text(mut v,"words",if body.len() > 20000 { shorten(body,20000) } else { body.clone() },p.text) }
         v.row("actions",ui.Box { gap: 8.0 }) { mut v =>
-            press(mut v,p,"edit","","Edit",.Soft,s.link == .Open,edit.clone())
-            press(mut v,p,"delete","trash-2","Delete",.Quiet,s.link == .Open,move forget)
+            press(mut v,p,"edit","","Edit",.Soft,s.link == .Open,edit.clone(),.Small)
+            press(mut v,p,"delete","trash-2","Delete",.Quiet,s.link == .Open,move forget,.Small)
         }
     }
 }
@@ -199,7 +199,7 @@ priv fn files_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     let m = s.pages.memory
     let open = s.link == .Open
     section_header(mut v,p,"files-head","Memory files","Indexed memory files maintained automatically as you work, or added manually.",28.0) { mut v =>
-        press(mut v,p,"add","plus","Add memory",.Soft,open,.Set(.Memory(.New { file: true })))
+        press(mut v,p,"add","plus","Add memory",.Soft,open,.Set(.Memory(.New { file: true })),.Small)
     }
     if m.files.is_empty() {
         if m.files_read { empty_state(mut v,p,"none","bot",("No memories yet","They are written automatically as you work, or add one yourself.")) { mut v => nothing(mut v) } }
@@ -251,8 +251,8 @@ priv fn fact_tools(s: State, mut v: ui.View<Msg>, p: Paint, scope: str, one: boo
     segments(mut v,p,"memory-scopes",["All","Workspace","Everywhere"],match scope { "workspace" => 1, "everywhere" => 2, _ => 0 }) { i => .Set(.Memory(.Scope(i))) }
     v.row("find",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.col("search",ui.Box { w: .Fixed { pt: 160.0 } }) { mut v => search_text(mut v,p,"field","Filter facts…",s.pages.text("fact search")) { move value => .Set(.Type { name: "fact search", value: move value }) } }
-        press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,open && !s.asking("cowork/memory/list"),.Set(.Memory(.Read)))
-        press(mut v,p,"add","plus","Add memory",.Soft,open,move add)
+        press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,open && !s.asking("cowork/memory/list"),.Set(.Memory(.Read)),.Small)
+        press(mut v,p,"add","plus","Add memory",.Soft,open,move add,.Small)
     }
     v.end(move whole)
 }

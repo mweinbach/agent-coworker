@@ -343,7 +343,7 @@ fn tree_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
                 // A folder opens, and everything can be chosen.
                 if folder && toggle != "" { v.on_click(b.does(toggle,loose.text(r.id))) }
                 else if choose != "" { v.on_click(b.does(choose,loose.object([("id",loose.text(r.id)),("label",loose.text(label))]))) }
-                if folder { symbol(mut v,"arrow",if open.contains(r.id) { "chevron-down" } else { "chevron-right" },12.0,q.dim) } else { v.spacer("no-arrow",.Fixed { pt: 12.0 },.Fixed { pt: 1.0 }) }
+                if folder { fold_mark(mut v,p,"arrow",open.contains(r.id),12.0,q.dim) } else { v.spacer("no-arrow",.Fixed { pt: 12.0 },.Fixed { pt: 1.0 }) }
                 symbol(mut v,"icon",named_icon(entry_word(r.item,["icon"])) ?? if holds { "folder" } else { "file-text" },14.0,q.dim)
                 caption(mut v,"label",label,if on { p.accent } else { q.text },13.0,if holds || on { ui.FACE_MEDIUM } else { 0 },true)
                 if entry_word(r.item,["detail","meta"]) != "" { caption(mut v,"detail",entry_word(r.item,["detail","meta"]),q.faint,12.0,0,false) }

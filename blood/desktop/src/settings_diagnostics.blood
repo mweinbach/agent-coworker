@@ -120,7 +120,7 @@ fn button_flow(mut v: ui.View<Msg>, p: Paint, key: str, move buttons: Vec<(str,s
     let rows: Vec<Vec<(str,str,Tone,bool,Msg)>> = [[]]
     let x: f32 = 0.0
     for b in move buttons {
-        let w = v.measure_text(b.1,font(13.0,1))+24.0+if b.0 == "" { 0.0 } else { 21.0 }
+        let w = v.measure_text(b.1,font(14.0,1))+24.0+if b.0 == "" { 0.0 } else { 22.0 }
         if x > 0.0 && x+w > width { rows.push([]); x = 0.0 }
         x += w+8.0
         let last = rows.len()-1

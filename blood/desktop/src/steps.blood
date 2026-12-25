@@ -147,7 +147,7 @@ fn step_path(input: std.json.Value) -> str { pick(input,["file_path","path","fil
 
 priv fn queries(input: std.json.Value) -> Vec<str> {
     let found: Vec<str> = []
-    let .List { items } = get(input,"queries") else { return found }
+    let .Some(.List { items }) = input.get_view("queries") else { return found }
     for i in 0..std.num.min(items.len(),64) { if items[i].as_str() is .Some(q) && !q.trim().is_empty() { found.push(q.trim()) } }
     found
 }
@@ -241,7 +241,7 @@ priv fn step_object(kind: StepKind, tool: str, input: std.json.Value) -> str {
         .Fetch => {
             let url = pick(input,["url"])
             if url != "" { return url }
-            let .List { items } = get(input,"urls") else { return "" }
+            let .Some(.List { items }) = input.get_view("urls") else { return "" }
             if items.len() == 0 { return "" }
             let first = items[0].as_str() ?? ""
             if items.len() > 1 { "$first +${items.len()-1} more" } else { first }
@@ -416,7 +416,7 @@ fn is_picture(path: str) -> bool {
 
 priv fn pictures_in(output: std.json.Value) -> Vec<Picture> {
     let found: Vec<Picture> = []
-    let .List { items } = get(output,"images") else { return found }
+    let .Some(.List { items }) = output.get_view("images") else { return found }
     for i in 0..std.num.min(items.len(),6) {
         let data = string(items[i],"data")
         let mime = pick(items[i],["mimeType","mime_type"])
@@ -451,7 +451,7 @@ priv fn line_counts(kind: StepKind, data: std.json.Value, input: std.json.Value,
     }
     if kind == .Create { return (string(input,"content").lines().len(),0) }
     if kind != .Edit { return (0,0) }
-    let .List { items } = get(input,"edits") else { return change_counts(input) }
+    let .Some(.List { items }) = input.get_view("edits") else { return change_counts(input) }
     let added: u64 = 0
     let removed: u64 = 0
     for i in 0..items.len() {
@@ -684,7 +684,7 @@ priv fn Detail.read_patch(mut d: Detail, patch: str, step: Step, input: std.json
         return
     }
     if step.kind != .Edit { return }
-    if get(input,"edits") is .List { items } {
+    if input.get_view("edits") is .Some(.List { items }) {
         for i in 0..items.len() { if d.patch.len() < PATCH_LINES { d.change(step_path(input),items[i],i == 0) } }
         return
     }

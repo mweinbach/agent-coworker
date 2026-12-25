@@ -53,7 +53,7 @@ test "composer sends picked PNG and PDF bytes in selection order with tools off 
     assert string(rpc,"method") == "turn/start" && !frame.contains("/Project/") && !frame.contains("data:")
     let params = get(rpc,"params")
     assert string(params,"threadId") == "alpha" && string(params,"tools") == "none"
-    let .List { items } = get(params,"input") else { assert false; return }
+    let .Some(.List { items }) = params.get_view("input") else { assert false; return }
     assert items.len() == 3 && string(items[0],"text") == "Please compare\nboth."
     for i in 1..3 {
         assert string(items[i],"type") == "file" && get(items[i],"path").is_null()

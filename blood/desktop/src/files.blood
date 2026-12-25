@@ -21,6 +21,9 @@ struct Browser {
     /// Folders that the server was asked for.
     asked: std.BTreeMap<str,bool> = std.BTreeMap.new(),
     most: u64 = TREE_ROWS,
+    /// The rows that are drawn: those near the visible part of the tree.
+    first: u64 = 0,
+    end: u64 = 60,
     renaming: str = "",
     rename_error: str = "",
     /// The file that is opening.
@@ -272,10 +275,46 @@ fn file_tree(s: State, mut v: ui.View<Msg>, p: Paint) {
         if !s.project_folder() { tree_note(mut v,p,"No workspace selected."); return }
         if s.browser.folder == "" { tree_note(mut v,p,if s.link is .Open | .Starting { "Loading files…" } else { "Reconnect to see the files." }); return }
         if s.browser.items.is_empty() { tree_note(mut v,p,"This folder is empty."); return }
-        let left = s.browser.most
-        tree_rows(s,s.browser.items,0,mut left,mut v,p)
-        if left == 0 { tree_line(mut v,p,"more",0) { mut v => action(mut v,p,"show","Show more",.Muted,.File(.More)) } }
+        let t = TreeDraw { left: s.browser.most }
+        tree_rows(s,s.browser.items,0,mut t,mut v,p)
+        t.close_gap(mut v)
+        if t.left == 0 { tree_line(mut v,p,"more",0) { mut v => action(mut v,p,"show","Show more",.Muted,.File(.More)) } }
     }
+}
+
+/// A row and the gap below it.
+priv const TREE_STEP: f32 = 29.0
+
+/// How far the drawing of the tree is: the rows that may still come, the next one, and how many were left out before it.
+priv struct TreeDraw { left: u64, next: u64 = 0, out: u64 = 0 }
+
+/// Whether the next row is drawn. Rows far from the visible part only keep their room.
+priv fn TreeDraw.shows(mut t: TreeDraw, s: State, mut v: ui.View<Msg>, always: bool = false) -> bool {
+    let at = t.next
+    t.next += 1
+    if !always && (at < s.browser.first || at >= s.browser.end) { t.out += 1; return false }
+    t.close_gap(mut v)
+    true
+}
+
+priv fn TreeDraw.close_gap(mut t: TreeDraw, mut v: ui.View<Msg>) {
+    if t.out == 0 { return }
+    v.spacer("out ${t.next}",.Fill,.Fixed { pt: t.out.to_f32()*TREE_STEP-1.0 })
+    t.out = 0
+}
+
+/// Notes which rows are near the visible part. Says whether others have to be drawn.
+fn Browser.measured(mut b: Browser, scene: ui.Scene<Msg>, rail: ui.Id) -> bool {
+    let tree = rail.child("body").child("tree")
+    let .Some(r) = scene.rect_of(tree) else { return false }
+    if !r.h.is_finite() || r.h <= 0.0 { return false }
+    let top = (std.num.max(0.0,scene.scroll_of(tree))/TREE_STEP).to_u64()
+    let end = top+(r.h/TREE_STEP).to_u64()+2
+    // Ten rows more on each side, so that a small scroll needs no other rows.
+    if b.first <= top.saturating_sub(2) && b.end >= end+2 && b.end-b.first <= end-top+40 { return false }
+    b.first = top.saturating_sub(10)
+    b.end = end+10
+    true
 }
 
 priv fn tree_note(mut v: ui.View<Msg>, p: Paint, words: str) {
@@ -286,18 +325,18 @@ priv fn tree_line(mut v: ui.View<Msg>, _p: Paint, key: str, depth: u64, body: |m
     v.row(key,ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets { left: 24.0+16.0*depth.to_f32() } }) { mut v => body(mut v) }
 }
 
-priv fn tree_rows(s: State, items: Vec<Entry>, depth: u64, mut left: u64, mut v: ui.View<Msg>, p: Paint) {
+priv fn tree_rows(s: State, items: Vec<Entry>, depth: u64, mut t: TreeDraw, mut v: ui.View<Msg>, p: Paint) {
     for e in items {
-        if left == 0 { return }
-        left -= 1
-        if s.browser.renaming == e.path { rename_entry(s,e,depth,mut v,p); continue }
+        if t.left == 0 { return }
+        t.left -= 1
+        if s.browser.renaming == e.path { let _ = t.shows(s,mut v,true); rename_entry(s,e,depth,mut v,p); continue }
         let open = e.folder && s.browser.open.contains(e.path)
-        tree_row(s,e,depth,open,mut v,p)
+        if t.shows(s,mut v) { tree_row(s,e,depth,open,mut v,p) }
         if !open || depth+1 >= TREE_DEPTH { continue }
         match s.browser.inside.get_view(e.path) {
-            .None => tree_line(mut v,p,"loading ${e.path}",depth) { mut v => caption(mut v,"words","Loading…",p.faint,14.0,0,false) }
-            .Some(inner) => if inner.is_empty() { tree_line(mut v,p,"empty ${e.path}",depth) { mut v => caption(mut v,"words","Empty folder",p.faint,14.0,0,false) } }
-                else { tree_rows(s,inner,depth+1,mut left,mut v,p) }
+            .None => if t.shows(s,mut v) { tree_line(mut v,p,"loading ${e.path}",depth) { mut v => caption(mut v,"words","Loading…",p.faint,14.0,0,false) } }
+            .Some(inner) => if inner.is_empty() { if t.shows(s,mut v) { tree_line(mut v,p,"empty ${e.path}",depth) { mut v => caption(mut v,"words","Empty folder",p.faint,14.0,0,false) } } }
+                else { tree_rows(s,inner,depth+1,mut t,mut v,p) }
         }
     }
 }
@@ -319,7 +358,7 @@ priv fn tree_row(s: State, e: Entry, depth: u64, open: bool, mut v: ui.View<Msg>
 }
 
 priv fn entry_icons(mut v: ui.View<Msg>, p: Paint, e: Entry, open: bool) {
-    if e.folder { symbol(mut v,"chevron",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim) } else { v.spacer("indent",.Fixed { pt: 14.0 },.Fixed { pt: 1.0 }) }
+    if e.folder { fold_mark(mut v,p,"chevron",open,14.0,p.dim) } else { v.spacer("indent",.Fixed { pt: 14.0 },.Fixed { pt: 1.0 }) }
     let (name,h) = if e.folder { ("side-folder",Hue.Plain) } else { file_icon(e.name) }
     symbol(mut v,"icon",name,16.0,hue(p,h))
 }

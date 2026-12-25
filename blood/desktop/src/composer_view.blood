@@ -297,7 +297,7 @@ priv fn composer_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
     let inner = p.on(p.tint(hue(p,.Bad),0.10))
     v.col("banner-unsent",wide) { mut v =>
         notice(mut v,p,"unsent",.Bad,"Message wasn’t sent. ${lost.reason}") { mut v =>
-            if s.running == "" && s.link is .Open { action_icon(mut v,inner,"again","rotate-ccw","Retry exact message",.Danger,.Chat(.Resend)) }
+            if s.running == "" && s.link is .Open { action_icon(mut v,inner,"again","rotate-ccw","Retry exact message",.Danger,.Chat(.Resend),.Small) }
             glyph(mut v,inner,"dismiss","x","Dismiss send failure",false,.Chat(.DropUnsent))
         }
     }

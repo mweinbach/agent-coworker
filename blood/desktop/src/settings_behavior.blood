@@ -110,7 +110,7 @@ priv fn tool_way(id: str) -> str {
 }
 
 fn behavior_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
-    if s.flag("workspaceLifecycle") { press(mut v,p,"add","plus","Add folder",.Soft,true,.ChooseFolder) }
+    if s.flag("workspaceLifecycle") { press(mut v,p,"add","plus","Add folder",.Soft,true,.ChooseFolder,.Small) }
 }
 
 fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -193,11 +193,11 @@ fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.flag("workspaceLifecycle") {
         let starting = s.link == .Starting
         setting(mut v,p,"restart",Setting { title: "Restart server", about: "Restart the agent server for this folder or chat if unresponsive." }) { mut v =>
-            press(mut v,p,"again","refresh-ccw",if starting { "Restarting…" } else { "Restart" },.Soft,!starting,.Reconnect)
+            press(mut v,p,"again","refresh-ccw",if starting { "Restarting…" } else { "Restart" },.Soft,!starting,.Reconnect,.Small)
         }
         if !s.one_off {
             setting(mut v,p,"remove",Setting { title: "Remove from Cowork", about: "Remove this folder or chat from the app. Files on disk are not affected.", danger: true }) { mut v =>
-                press(mut v,p,"remove","trash-2","Remove",.Danger,true,ask_first("Remove from Cowork","Remove \"$name\" from Cowork? Files on disk will not be affected.","Remove",true,.Set(.Behavior(.Remove))))
+                press(mut v,p,"remove","trash-2","Remove",.Danger,true,ask_first("Remove from Cowork","Remove \"$name\" from Cowork? Files on disk will not be affected.","Remove",true,.Set(.Behavior(.Remove))),.Small)
             }
         }
     }

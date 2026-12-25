@@ -98,7 +98,7 @@ priv fn trusted_phones(s: State, mut v: ui.View<Msg>, p: Paint) {
     if a.host != "" {
         v.row("all",ui.Box { gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
             press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,free,.Remote(.Refresh))
-            if n > 0 { press(mut v,p,"forget-all","trash-2","Forget all devices",.Danger,free,.Remote(.ForgetAll)) }
+            if n > 0 { press(mut v,p,"forget-all","trash-2","Forget all devices",.Danger,free,.Remote(.ForgetAll),.Small) }
         }
     }
     if n == 0 {
@@ -127,7 +127,7 @@ priv fn phone_card(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, free: bool) 
                 if d.paired != "" { page_text(mut v,"paired","Paired: ${s.pages.local_time(d.paired)}",p.dim) }
                 if d.connected != "" { page_text(mut v,"connected","Last connected: ${s.pages.local_time(d.connected)}",p.dim) }
             }
-            press(mut v,p,"forget","trash-2","Forget",.Danger,free,.Remote(.Forget(i)))
+            press(mut v,p,"forget","trash-2","Forget",.Danger,free,.Remote(.Forget(i)),.Small)
         }
         hairline(mut v,"line",p)
         page_text(mut v,"rights","Permissions",p.dim)

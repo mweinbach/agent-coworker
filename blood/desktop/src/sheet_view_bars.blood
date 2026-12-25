@@ -112,8 +112,7 @@ priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
         v.space()
         sheet_tool(mut v,p,"find","search","Find",ToolLook { usable: !g.raw },.Sheet(.Do(if g.find.open { .FindClose } else { .Find })))
         if !g.text_file && (g.has_macros() || g.can_hold_macros()) { sheet_tool(mut v,p,"macros","sheet-macro","Macros",ToolLook { on: !(g.macros.shown is .None) || g.macros.on },.Sheet(.Macro(.Open))) }
-        let ask = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, color: .Some(p.dim), font: font(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
-        v.button_box("ask","Ask agent",.Hug,.Fixed { pt: SMALL_BUTTON },ask,.Sheet(.Do(.Ask)))
+        action(mut v,p,"ask","Ask agent",.Muted,.Sheet(.Do(.Ask)),.Small)
     }
 }
 
@@ -230,8 +229,8 @@ priv fn sheet_find_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
                     v.on_key(.Enter,ui.Mods {},.Sheet(.Do(.Replace)))
                     v.on_key(.Escape,ui.Mods {},.Sheet(.Do(.FindClose)))
                 }
-                sheet_small_button(mut v,p,"one","Replace",any,.Sheet(.Do(.Replace)))
-                sheet_small_button(mut v,p,"all","Replace all",any,.Sheet(.Do(.ReplaceAll)))
+                press(mut v,p,"one","","Replace",.Soft,any,.Sheet(.Do(.Replace)),.Small)
+                press(mut v,p,"all","","Replace all",.Soft,any,.Sheet(.Do(.ReplaceAll)),.Small)
             }
         }
     }
@@ -252,16 +251,16 @@ priv fn sheet_notices(s: State, mut v: ui.View<Msg>, p: Paint) {
     let g = s.sheet
     if g.notice != "" {
         sheet_note(mut v,p,"notice",p.danger,g.notice) { mut v =>
-            if !g.pivots.blocked.is_empty() { sheet_small_button(mut v,p,"replace","Replace",true,.Sheet(.Pivot(.Replace))) }
+            if !g.pivots.blocked.is_empty() { action(mut v,p,"replace","Replace",.Soft,.Sheet(.Pivot(.Replace)),.Small) }
             if g.save.stuck {
-                sheet_small_button(mut v,p,"retry","Try again",true,.Sheet(.Do(.Retry)))
-                sheet_small_button(mut v,p,"reload","Load the file",true,.Sheet(.Do(.Reload)))
-            } else { sheet_small_button(mut v,p,"close","Close",true,.Sheet(.Do(.CloseNotice))) }
+                action(mut v,p,"retry","Try again",.Soft,.Sheet(.Do(.Retry)),.Small)
+                action(mut v,p,"reload","Load the file",.Soft,.Sheet(.Do(.Reload)),.Small)
+            } else { action(mut v,p,"close","Close",.Soft,.Sheet(.Do(.CloseNotice)),.Small) }
         }
     }
     if g.save.old || g.ask is .KeepMacros | .Leave { older_notice(g,mut v,p); return }
     if g.notice != "" || g.left_out.is_empty() || g.hide_banner { return }
-    sheet_note(mut v,p,"notes",p.warning,std.text.join(g.left_out," ")) { mut v => sheet_small_button(mut v,p,"close","Close",true,.Sheet(.Do(.HideBanner))) }
+    sheet_note(mut v,p,"notes",p.warning,std.text.join(g.left_out," ")) { mut v => action(mut v,p,"close","Close",.Soft,.Sheet(.Do(.HideBanner)),.Small) }
 }
 
 priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -296,11 +295,11 @@ priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
         v.row("state",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
             if g.macros.on {
                 caption(mut v,"macros","Macros are on",p.dim,12.0,0,false)
-                small_quiet(mut v,p,"macros-off","Turn off",.Sheet(.Macro(.TurnOff)))
+                action(mut v,p,"macros-off","Turn off",.Soft,.Sheet(.Macro(.TurnOff)),.Small)
             }
             if totals > 0.0 { caption(mut v,"totals",g.totals,p.dim,12.0,0,false) }
             if status != "" { caption(mut v,"status",status,p.dim,12.0,0,false) }
-            if g.save.old { small_primary(mut v,p,"save",if g.save.busy { "Saving…" } else { "Save as new file" },!g.save.busy,.Sheet(.Do(.Save))) }
+            if g.save.old { press(mut v,p,"save","",if g.save.busy { "Saving…" } else { "Save as new file" },.Primary,!g.save.busy,.Sheet(.Do(.Save)),.Small) }
         }
     }
 }

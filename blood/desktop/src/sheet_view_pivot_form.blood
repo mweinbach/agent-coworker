@@ -453,8 +453,8 @@ fn pivot_form(s: State, mut v: ui.View<Msg>, p: Paint, kind: PivotAsk, field: u3
             }
         }
         v.row("done",ui.Box { gap: 8.0 }) { mut v =>
-            small_primary(mut v,p,"apply","Apply",true,.Sheet(.Pivot(.Submit)))
-            if g.pivot_removal(pivot,cache,questions,kind,field) is .Some(gone) { sheet_small_button(mut v,p,"remove",gone.0,true,.Sheet(.Pivot(.Finish(g.pivot_op("change_pivot",gone.1))))) }
+            action(mut v,p,"apply","Apply",.Primary,.Sheet(.Pivot(.Submit)),.Small)
+            if g.pivot_removal(pivot,cache,questions,kind,field) is .Some(gone) { action(mut v,p,"remove",gone.0,.Soft,.Sheet(.Pivot(.Finish(g.pivot_op("change_pivot",gone.1)))),.Small) }
         }
     }
 }

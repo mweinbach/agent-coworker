@@ -113,7 +113,7 @@ fn fold_row(mut v: ui.View<Msg>, p: Paint, key: str, name: str, words: (str,str)
             caption(mut v,"about",about,p.dim,14.0,0,true)
         }
         badge(mut v,p,"state",state.0,state.1)
-        symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },16.0,p.dim)
+        fold_mark(mut v,p,"arrow",open,16.0,p.dim)
     }
 }
 
@@ -121,9 +121,11 @@ priv fn provider_card(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     let open = s.pages.models.open == x.id
     v.col("provider ${x.id}",ui.Box {}) { mut v =>
         fold_row(mut v,p,"head",x.title(),(x.title(),provider_about(s,x)),provider_badge(x),open,.Set(.Models(.Open(x.id.clone()))))
-        if !open { return }
+        let at = openness(mut v,p,"open",open,.Fold)
+        if at <= 0.0 { return }
         hairline(mut v,"edge",p)
-        v.col("body",ui.Box { gap: 14.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 12.0, bottom: 16.0 } }) { mut v => provider_body(s,mut v,p,x) }
+        let list = fold_box(mut v,at,320.0,14.0)
+        v.col("body",ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, top: 12.0, bottom: 16.0 }, ..list }) { mut v => provider_body(s,mut v,p,x) }
     }
 }
 
@@ -150,7 +152,7 @@ priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     if app != "" && !managed && !s.connected(x) {
         v.row("client",ui.Box { gap: 8.0, align: .Center }) { mut v =>
             page_note(mut v,"about","Sign in to $app, then check again.",p.dim)
-            press(mut v,p,"again","","Check again",.Soft,can,.RefreshModels)
+            press(mut v,p,"again","","Check again",.Soft,can,.RefreshModels,.Small)
         }
     }
     if x.account.limits != "" { notice(mut v,p,"limits",.Plain,x.account.limits) { mut v => nothing(mut v) } }
@@ -165,7 +167,7 @@ priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     if !managed && s.connected(x) && x.id != "lmstudio" {
         hairline(mut v,"leave-line",p)
         v.row("leave",ui.Box { justify: .End }) { mut v =>
-            press(mut v,p,"out","","Disconnect provider",.Danger,can,ask_first("Disconnect provider?","Removes the stored credentials for ${x.id}, along with its saved models and any workspace defaults that use it. Existing chats keep their history.","Disconnect",true,.Set(.Models(.Disconnect(x.id.clone())))))
+            press(mut v,p,"out","","Disconnect provider",.Danger,can,ask_first("Disconnect provider?","Removes the stored credentials for ${x.id}, along with its saved models and any workspace defaults that use it. Existing chats keep their history.","Disconnect",true,.Set(.Models(.Disconnect(x.id.clone())))),.Small)
         }
     }
 }
@@ -212,7 +214,7 @@ priv fn key_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<
             }
             v.row("right",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 if saved > 0 { badge(mut v,p,"saved","$saved saved",.Good) }
-                press(mut v,p,"open","","Manage search keys",.Soft,true,.Set(.Models(.SearchKeys)))
+                press(mut v,p,"open","","Manage search keys",.Soft,true,.Set(.Models(.SearchKeys)),.Small)
             }
         }
     }
@@ -267,7 +269,7 @@ priv fn oauth_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Ve
             if mine && s.challenge is .Some(c) {
                 if c.instructions != "" { page_text(mut v,"instructions",c.instructions,p.text) }
                 v.row("after",ui.Box { gap: 8.0 }) { mut v =>
-                    if c.url != "" { press(mut v,p,"open","external-link","Open verification link",.Primary,true,.OpenUrl(c.url.clone())) }
+                    if c.url != "" { press(mut v,p,"open","external-link","Open verification link",.Primary,true,.OpenUrl(c.url.clone()),.Small) }
                     if !m.code { press(mut v,p,"done","","I’ve signed in",.Soft,can,.Set(.Models(.SendCode))) }
                     press(mut v,p,"stop","","Cancel",.Quiet,can,.CancelAuth)
                 }
@@ -290,9 +292,9 @@ priv fn runtime_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, manag
             page_note(mut v,"about",about,p.dim)
         }
         v.row("right",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-            press(mut v,p,"check","refresh-ccw",if r.busy { "Checking…" } else if managed { "Check again" } else { "Check" },.Soft,s.link == .Open && !r.busy,.Set(.Models(.CheckRuntime(x.id.clone()))))
+            press(mut v,p,"check","refresh-ccw",if r.busy { "Checking…" } else if managed { "Check again" } else { "Check" },.Soft,s.link == .Open && !r.busy,.Set(.Models(.CheckRuntime(x.id.clone()))),.Small)
             if x.id != "codex-cli" && !(r.source is "system" | "override") && (x.id != "antigravity-acp" || r.known) {
-                press(mut v,p,"get","download",if r.source == "managed" { "Update" } else { "Download" },.Soft,s.link == .Open && !r.busy,.Set(.Models(.GetRuntime(x.id.clone()))))
+                press(mut v,p,"get","download",if r.source == "managed" { "Update" } else { "Download" },.Soft,s.link == .Open && !r.busy,.Set(.Models(.GetRuntime(x.id.clone()))),.Small)
             }
         }
     }
@@ -307,7 +309,7 @@ priv fn enabled_models(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
                 caption(mut v,"name","Available models",p.dim,13.0,0,false)
                 caption(mut v,"count",if x.offers.is_empty() { "No discovered models" } else { "$on of ${x.offers.len()} enabled" },p.faint,12.0,0,true)
             }
-            press(mut v,p,"manage","sliders-horizontal","Manage models",.Soft,true,.Set(.Models(.Manage(x.id.clone()))))
+            press(mut v,p,"manage","sliders-horizontal","Manage models",.Soft,true,.Set(.Models(.Manage(x.id.clone()))),.Small)
         }
         if on == 0 { page_note(mut v,"none","No models enabled. Choose Manage models to enable models for chat.",p.dim); return }
         let words: Vec<str> = []
@@ -419,7 +421,7 @@ priv fn model_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     hairline(mut v,"helpers-line",p)
     setting(mut v,p,"helpers",Setting { title: "Subagents", first: true, about: "Subagents are helpers Cowork runs alongside your chat to work on tasks in parallel. Choose where their models come from." }) { mut v =>
-        press(mut v,p,"profiles","","Manage profiles",.Soft,true,.Settings(.Agents))
+        press(mut v,p,"profiles","","Manage profiles",.Soft,true,.Settings(.Agents),.Small)
     }
     let across = s.defaults.text("childModelRoutingMode") == "cross-provider-allowlist"
     let preferred = s.defaults.text("preferredChildModel")
@@ -469,7 +471,7 @@ fn new_provider_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                         caption(mut v,"title",x.title(),p.text,14.0,0,true)
                         caption(mut v,"about",provider_about(s,x),p.dim,14.0,0,true)
                     }
-                    press(mut v,p,"choose","","Configure",.Soft,true,.Set(.Models(.Show(x.id.clone()))))
+                    press(mut v,p,"choose","","Configure",.Soft,true,.Set(.Models(.Show(x.id.clone()))),.Small)
                 }
             }
             if first { page_text(mut v,"none","All providers in the catalog are already connected.",p.dim) }

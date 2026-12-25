@@ -357,7 +357,7 @@ priv fn card_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, roo
                     if about != "" { passage(mut v,"about",about,q.ui_text(q.dim)) }
                 }
                 tag(mut v,q,n,h)
-                if folds { symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },16.0,q.dim) }
+                if folds { fold_mark(mut v,p,"arrow",open,16.0,q.dim) }
             }
             if folds { v.describe(if open { ui.EXPANDED } else { 0u8 },"") }
             if full { hairline(mut v,"line",q) }

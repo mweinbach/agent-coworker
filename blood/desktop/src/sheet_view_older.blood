@@ -11,18 +11,18 @@ struct SheetOpening { stamp: u64, name: str, since_ns: u64 = 0, words: str = "",
 fn older_notice(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
     if g.ask == .KeepMacros {
         older_question(mut v,p,"This file has macros. Should the new file keep them? They run only when you start one or turn them on.") { mut v =>
-            small_primary(mut v,p,"yes","Keep macros (.${new_kind(g,true)})",true,.Sheet(.Answer(true)))
-            sheet_small_button(mut v,p,"other","Leave out macros (.${new_kind(g,false)})",true,.Sheet(.Do(.LeaveMacros)))
-            small_quiet(mut v,p,"no","Cancel",.Sheet(.Answer(false)))
+            action(mut v,p,"yes","Keep macros (.${new_kind(g,true)})",.Primary,.Sheet(.Answer(true)),.Small)
+            action(mut v,p,"other","Leave out macros (.${new_kind(g,false)})",.Soft,.Sheet(.Do(.LeaveMacros)),.Small)
+            action(mut v,p,"no","Cancel",.Quiet,.Sheet(.Answer(false)),.Small)
         }
         return
     }
     if g.ask == .Leave {
         let usable = !g.save.busy
         older_question(mut v,p,"Save your changes before leaving?") { mut v =>
-            sheet_small_button(mut v,p,"no","Keep editing",usable,.Sheet(.Answer(false)))
-            sheet_small_button(mut v,p,"other","Discard",usable,.Sheet(.Do(.Discard)),.Danger)
-            small_primary(mut v,p,"yes","Save changes",usable,.Sheet(.Answer(true)))
+            press(mut v,p,"no","","Keep editing",.Soft,usable,.Sheet(.Answer(false)),.Small)
+            press(mut v,p,"other","","Discard",.Danger,usable,.Sheet(.Do(.Discard)),.Small)
+            press(mut v,p,"yes","","Save changes",.Primary,usable,.Sheet(.Answer(true)),.Small)
         }
         return
     }
@@ -37,7 +37,7 @@ fn older_notice(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
                 for i in 0..g.left_out.len() { paragraph(mut v,"note-$i",g.left_out[i],p.dim,13.0) }
             }
         }
-        small_quiet(mut v,p,"close","Got it",.Sheet(.Do(.HideBanner)))
+        action(mut v,p,"close","Got it",.Quiet,.Sheet(.Do(.HideBanner)),.Small)
     }
 }
 

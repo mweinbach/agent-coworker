@@ -84,7 +84,7 @@ fn State.archive_reply(mut s: State, p: Pending, v: std.json.Value, error: str) 
 priv fn State.archive_page(mut s: State, name: str, v: std.json.Value, error: str) {
     let .Ok(part) = try name.split_once(" ") else { return }
     if part.before != "${s.pages.archive.round}" { return }
-    let .List { items } = get(v,"threads") else {
+    let .Some(.List { items }) = v.get_view("threads") else {
         s.pages.archive.reading = false
         s.pages.archive.problem = if error == "" { "Could not read the archived chats." } else { shorten(error,300) }
         return
@@ -214,9 +214,9 @@ priv fn archived_list(s: State, mut v: ui.View<Msg>, p: Paint) {
         let time = if c.at == "" { "" } else { " · Archived ${s.pages.local_time(c.at)}" }
         setting(mut v,p,"chat-$k",Setting { title: c.title.clone(), about: "${s.workspace_label()}$time", first: k == 0, wide: 190.0 }) { mut v =>
             v.row("actions",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-                press(mut v,p,"restore","refresh-ccw","Restore",.Soft,free,.Set(.Archive(.Restore(c.id.clone()))))
+                press(mut v,p,"restore","refresh-ccw","Restore",.Soft,free,.Set(.Archive(.Restore(c.id.clone()))),.Small)
                 press(mut v,p,"delete","trash-2","Delete",.Soft,free,ask_first("Delete archived chat permanently?",
-                    "Permanently deletes \"${shorten(c.title,120)}\" and its transcript from this workspace. This cannot be undone.","Delete chat",true,.Set(.Archive(.Delete(c.id.clone())))))
+                    "Permanently deletes \"${shorten(c.title,120)}\" and its transcript from this workspace. This cannot be undone.","Delete chat",true,.Set(.Archive(.Delete(c.id.clone())))),.Small)
             }
         }
     }

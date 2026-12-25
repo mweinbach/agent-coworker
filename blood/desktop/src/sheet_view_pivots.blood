@@ -685,7 +685,7 @@ fn pivot_body(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
     v.scroll("body",ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v => body(mut v) }
 }
 
-fn submit_row(mut v: ui.View<Msg>, p: Paint, label: str) { v.row("done",ui.Box { gap: 8.0 }) { mut v => small_primary(mut v,p,"submit",label,true,.Sheet(.Pivot(.Submit))) } }
+fn submit_row(mut v: ui.View<Msg>, p: Paint, label: str) { v.row("done",ui.Box { gap: 8.0 }) { mut v => action(mut v,p,"submit",label,.Primary,.Sheet(.Pivot(.Submit)),.Small) } }
 
 /// Something to fill in, below its name.
 @inline
@@ -774,8 +774,8 @@ priv fn pivot_items(g: SheetView, mut v: ui.View<Msg>, p: Paint, field: u32) {
         filled_field(mut v,p,"Search items","Search items",own.text,false) { move change => .Pivot(.Query(move change)) }
         v.on_key(.Escape,ui.Mods {},.Sheet(.Pivot(.Cancel)))
         v.row("all",ui.Box { gap: 4.0 }) { mut v =>
-            small_quiet(mut v,p,"on","Select all",.Sheet(.Pivot(.MarkAll(true))))
-            small_quiet(mut v,p,"off","Clear",.Sheet(.Pivot(.MarkAll(false))))
+            action(mut v,p,"on","Select all",.Muted,.Sheet(.Pivot(.MarkAll(true))),.Small)
+            action(mut v,p,"off","Clear",.Muted,.Sheet(.Pivot(.MarkAll(false))),.Small)
         }
     }
     v.scroll("list",ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 8.0 } }) { mut v =>
@@ -785,7 +785,7 @@ priv fn pivot_items(g: SheetView, mut v: ui.View<Msg>, p: Paint, field: u32) {
     }
     hairline(mut v,"over-done",p)
     v.row("done",ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0,8.0) }) { mut v =>
-        small_primary(mut v,p,"apply","Apply",own.items.any({ item => item.on }),.Sheet(.Pivot(.Apply)))
-        sheet_small_button(mut v,p,"cancel","Cancel",true,.Sheet(.Pivot(.Cancel)))
+        press(mut v,p,"apply","","Apply",.Primary,own.items.any({ item => item.on }),.Sheet(.Pivot(.Apply)),.Small)
+        action(mut v,p,"cancel","Cancel",.Soft,.Sheet(.Pivot(.Cancel)),.Small)
     }
 }

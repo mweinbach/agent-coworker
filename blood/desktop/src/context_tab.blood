@@ -41,7 +41,7 @@ fn State.work_notice(mut s: State, method: str, p: std.json.Value) -> bool {
     if !(method is "cowork/session/agentList" | "cowork/session/agentSpawned" | "cowork/session/agentStatus" | "cowork/session/workflowProgress") { return false }
     if !s.facts_for(string(p,"sessionId")) { return true }
     match method {
-        "cowork/session/agentList" => if get(p,"agents") is .List { items } {
+        "cowork/session/agentList" => if p.get_view("agents") is .Some(.List { items }) {
             s.chrome.facts.agents.clear()
             for i in 0..std.num.min(items.len(),MAX_HELPERS) { s.keep_helper(items[i]) }
         }
@@ -81,7 +81,7 @@ priv fn State.keep_run(mut s: State, v: std.json.Value) {
     let id = string(v,"runId")
     if id == "" || id.len() > 1024 { return }
     let steps: Vec<RunStep> = []
-    if get(v,"agents") is .List { items } {
+    if v.get_view("agents") is .Some(.List { items }) {
         for i in 0..std.num.min(items.len(),64) {
             let name = string(items[i],"label")
             steps.push(RunStep { name: if name == "" { "Agent ${i+1}" } else { shorten(name,160) }, state: shorten(string(items[i],"state"),40) })
@@ -101,16 +101,19 @@ fn State.learn_plan(mut s: State, item: std.json.Value) {
     if string(item,"type") != "todos" { return }
     let id = s.active.clone()
     if !s.facts_for(id) { return }
-    let .List { items } = get(item,"todos") else { return }
+    let .Some(.List { items }) = item.get_view("todos") else { return }
     let todos: Vec<Todo> = []
     for i in 0..std.num.min(items.len(),100) { todos.push(Todo { status: shorten(string(items[i],"status"),40), words: shorten(string(items[i],"content"),400) }) }
     s.chrome.facts.todos = move todos
 }
 
 fn State.learn_plans(mut s: State, thread: std.json.Value) {
-    let .List { items: turns } = get(thread,"turns") else { return }
+    // Views, because a pattern would copy the whole chat.
+    let .Some(turns) = thread.get_view("turns") else { return }
     for i in 0..turns.len() {
-        if get(turns[i],"items") is .List { items } { for j in 0..items.len() { s.learn_plan(items[j]) } }
+        if turns.at_view(i) is .Some(t) && t.get_view("items") is .Some(items) {
+            for j in 0..items.len() { if items.at_view(j) is .Some(x) { s.learn_plan(x) } }
+        }
     }
 }
 
@@ -206,7 +209,7 @@ priv fn context_usage(s: State, c: UsageCount, mut v: ui.View<Msg>, p: Paint) {
 fn cap_reached(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.row("capped",ui.Box { align: .Center, h: .Fixed { pt: 32.0 } }) { mut v =>
         caption(mut v,"words","Hard cap reached",p.danger,14.0,0,true)
-        if s.can_edit_budget() { action(mut v,p,"clear","Clear cap",.Danger,.Usage(.DropStop(s.generation))) }
+        if s.can_edit_budget() { action(mut v,p,"clear","Clear cap",.Danger,.Usage(.DropStop(s.generation)),.Small) }
     }
 }
 

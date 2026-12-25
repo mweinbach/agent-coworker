@@ -132,7 +132,7 @@ fn details_card(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         let models = s.chat_models()
         if !models.is_empty() {
-            action(mut v,p,"breakdown",if s.chrome.breakdown { "Hide model breakdown" } else { "Model breakdown" },.Quiet,.Rail(.Breakdown))
+            action(mut v,p,"breakdown",if s.chrome.breakdown { "Hide model breakdown" } else { "Model breakdown" },.Quiet,.Rail(.Breakdown),.Small)
             if s.chrome.breakdown {
                 v.col("models",ui.Box { gap: 4.0 }) { mut v =>
                     for i in 0..models.len() {
@@ -147,7 +147,7 @@ fn details_card(s: State, mut v: ui.View<Msg>, p: Paint) {
                 }
             }
         }
-        if s.usage.stopped() && s.can_edit_budget() { action(mut v,p,"clear","Clear usage hard cap",.Danger,.Usage(.DropStop(s.generation))) }
+        if s.usage.stopped() && s.can_edit_budget() { action(mut v,p,"clear","Clear usage hard cap",.Danger,.Usage(.DropStop(s.generation)),.Small) }
     }
 }
 
@@ -164,7 +164,7 @@ fn connection_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
             caption(mut v,"title",title,p.text,14.0,1,true)
             if v.vp().w >= 560.0 { caption(mut v,"about",about,p.dim,13.0,0,true) }
         }
-        if !waits { action(mut v,p,"restart","Restart server",.Soft,.Reconnect) }
+        if !waits { action(mut v,p,"restart","Restart server",.Soft,.Reconnect,.Small) }
     }
 }
 

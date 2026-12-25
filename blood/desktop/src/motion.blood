@@ -41,6 +41,25 @@ fn fold_box(mut v: ui.View<Msg>, at: f32, most: f32, gap: f32) -> ui.Box {
     ui.Box { gap, max_h: std.num.max(0.5,most*at), style: v.style(ui.Style { clip_children: true }) }
 }
 
+/// An arrow to the right in a box of 24.
+priv const ARROW: [f32; 14] = [9.0,18.0,9.0,18.0,15.0,12.0,8.49,15.0,12.0,15.0,12.0,9.0,6.0,8.49]
+
+/// The arrow of something that folds: it points right while it is shut, and turns down as it opens.
+fn fold_mark(mut v: ui.View<Msg>, p: Paint, key: str, open: bool, size: f32, ink: ui.Color) {
+    let turn = 0.5*std.f32.PI*openness(mut v,p,"$key-turn",open,.Fold)
+    outlines(mut v,key,size) { mut d =>
+        let mid = ui.canvas.Pt.new(12.0,12.0)
+        let pts = ARROW
+        for at in [0u64,2,4,7,9,11] {
+            let to = ui.canvas.Pt.new(ARROW[at],ARROW[at+1]).rotate(mid,turn)
+            pts[at] = to.x
+            pts[at+1] = to.y
+        }
+        trace_outline(mut d,pts,size,ink)
+    }
+    v.decorative()
+}
+
 /// The widths of the columns at this moment. [[State.frame]] has those at rest.
 @derive(Copy)
 struct Shown { side: f32, side_full: f32, rail: f32, rail_full: f32, page: f32 }

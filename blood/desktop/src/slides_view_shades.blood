@@ -1154,4 +1154,3 @@ fn bend_wind(m: Bend, uv: V2) -> V4 {
     let cast = 0.3 * force * (1.0 - gone) * m.cover(q.minus(v2(0.03, 0.04)), 25.0)
     over(lit(m.old_at(q.by(mirror), 1.2), light), lit(below, 1.0 - cast))
 }
-

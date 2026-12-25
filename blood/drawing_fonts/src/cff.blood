@@ -262,7 +262,11 @@ fn find_range(d: [u8], at: u64, count: u64, first: u64, value: u64, glyph: u64) 
 /// The glyph of a character in the oldest encoding, for a glyph that is an accent on a letter.
 fn Cff.standard_glyph(c: Cff, d: [u8], code: u64) -> Option<u64> {
     if code > 255 { return .None }
-    let name = STANDARD_NAMES[code].to_u64()
+    c.glyph_called(d, STANDARD_NAMES[code].to_u64())
+}
+
+/// The glyph with the name of this number, or for the fonts of East Asia the one with this number.
+fn Cff.glyph_called(c: Cff, d: [u8], name: u64) -> Option<u64> {
     if name == 0 || c.charset == 0 { return if name < c.chars.count { .Some(name) } else { .None } }
     if c.charset <= 2 { return .None }
     let format = be8(d, c.charset)?

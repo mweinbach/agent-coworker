@@ -4,7 +4,7 @@ namespace desktop
 
 /// Whether the file in the editor has changes.
 fn State.file_edited(s: State) -> bool {
-    if s.preview.dirty || s.saving.is_some() { return true }
+    if s.preview.dirty || s.saving.is_some() || s.slides.is_dirty() || s.slides.file.saving.is_some() { return true }
     if s.preview.picked is .Some(ix) && ix < s.preview.fields.len() {
         return s.edit.value != s.preview.edit_text(ix)
     }
@@ -17,12 +17,13 @@ fn State.pending_file_changes(s: State) -> bool { s.file_edited() || s.parked_ed
 /// A file with changes in another tab.
 fn State.parked_edits(s: State) -> str {
     for path in s.chrome.parked.keys_cloned() { if s.chrome.parked.get_view(path) is .Some(d) && d.dirty { return path.clone() } }
+    for path in s.decks.parked.keys_cloned() { if s.decks.parked.get_view(path) is .Some(d) && d.is_dirty() { return path.clone() } }
     ""
 }
 
 fn State.unsaved_work(s: State) -> bool {
     s.pending_file_changes() || s.has_draft_content() || !s.attachments.is_empty()
-        || !s.references.is_empty() || !s.drafts.is_empty() || !s.memory_draft.value.trim_view().is_empty()
+        || !s.references.is_empty() || !s.drafts.is_empty()
         || s.prompt.is_some() || s.waiting || s.running != "" || s.starting
 }
 
@@ -30,7 +31,7 @@ fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
     let quitting = s.verifying_exit
     dialog(mut v,p,"close",if quitting { "Close Cowork?" } else { "Discard your edits?" },440.0,{ => .KeepOpen }) { mut v, q =>
         if if quitting { s.pending_file_changes() } else { s.file_edited() } {
-            let name = std.path.file_name(if s.file_edited() { s.preview.path.clone() } else { s.parked_edits() }) ?? "This document"
+            let name = std.path.file_name(if s.file_edited() { s.open_path() } else { s.parked_edits() }) ?? "This document"
             paragraph(mut v,"local","$name has unsaved edits. The original file is unchanged.",q.dim)
         }
         if quitting && (s.running != "" || s.waiting || s.prompt.is_some()) {
@@ -42,7 +43,8 @@ fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
         if s.error != "" { paragraph(mut v,"problem",s.error,q.danger) }
         if s.info != "" { paragraph(mut v,"result",s.info,q.accent) }
         v.row("answers",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            if s.file_edited() && s.saving.is_none() { action(mut v,q,"save","Save a copy…",.Primary,.SaveCopy) }
+            if s.slides.is_dirty() { action(mut v,q,"save",if s.slides.file.saving.is_some() { "Saving…" } else { "Save changes" },.Primary,.Slides(.File(.Save))) }
+            else if s.file_edited() && !s.is_saving() { action(mut v,q,"save",if s.word_open() || s.pdf_open() { "Save" } else { "Save a copy…" },.Primary,s.save_message()) }
             v.space()
             action(mut v,q,"stay","Cancel",.Soft,.KeepOpen)
             action(mut v,q,"leave",if quitting { "Close anyway" } else { "Discard" },.Danger,if quitting { .ConfirmClose } else { .DiscardPreview })
@@ -50,23 +52,22 @@ fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-test "closing, project changes and discard preserve even uncommitted field edits" {
+test "closing, project changes and discard preserve the edits of a Word document" {
     let s = fixture("word-editor")
-    s.edit.set("An unfinished paragraph")
     s.act(.Quit)
     s.act(.Quit)
     assert s.verifying_exit && !s.quit
     assert s.pending_file_changes()
     s.act(.KeepOpen)
     s.act(.Workspace("/Another"))
-    assert s.root != "/Another" && !s.preview.fields.is_empty()
+    assert s.root != "/Another" && s.word_open()
     s.act(.ResetFile)
     assert s.discard_requested && s.preview.dirty
     s.act(.KeepPreview)
     assert !s.discard_requested && s.preview.dirty
     s.act(.ResetFile)
     s.act(.DiscardPreview)
-    assert !s.pending_file_changes() && s.screen == .Chat
+    assert !s.pending_file_changes() && s.screen == .Chat && !s.word_open()
     s.act(.Quit)
     assert s.quit
 }

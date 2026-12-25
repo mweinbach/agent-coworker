@@ -1,0 +1,438 @@
+/// Typing on a slide. The words are edited here and drawn by the desk, with the font, size and shape they have on the slide.
+/// They become part of the deck as one step once typing ends.
+namespace desktop
+
+struct TypingState { text: str, sources: Vec<slide_edit.Source>, anchor: u64, focus: u64 }
+
+fn no_part() -> (u64,u64) { (0,0) }
+fn no_view() -> (u64,u64,u64) { (0,0,0) }
+
+struct SlideTyping {
+    of: slide_files.WordsOf,
+    /// How the words look. They can be a little older than the text.
+    words: slide_files.Words,
+    /// The text that is in the deck.
+    base: str,
+    text: str,
+    /// Which character of `base` each one is or follows. New ones look like what they follow.
+    sources: Vec<slide_edit.Source>,
+    anchor: u64,
+    focus: u64,
+    is_new: bool = false,
+    undo: Vec<TypingState> = [],
+    redo: Vec<TypingState> = [],
+    /// Whether the last change was a letter, so that letters undo together.
+    letters: bool = false,
+    /// Text of an input method that isn't final yet.
+    composing: (u64,u64) = no_part(),
+    /// Counts what changes the picture.
+    rev: u64 = 1,
+    /// What the picture on its way was asked for, and what the one on screen shows: the count, and both ends of the selection.
+    asked: (u64,u64,u64) = no_view(),
+    seen: (u64,u64,u64) = no_view(),
+    lines: Vec<SlideLine> = [],
+    /// Where the caret would be across the line, for going up and down.
+    goal: Option<f64> = .None,
+}
+
+fn SlideTyping.typed(t: SlideTyping) -> SlideTyped { SlideTyped { of: t.of.clone(), text: t.text.clone(), sources: t.sources.clone() } }
+
+fn Slides.begin_typing(mut d: Slides, shape: str, cell: Option<slide_files.CellPlace>, is_new: bool) {
+    d.selected = [shape.clone()]
+    d.ask(.Begin { slide: d.current.clone(), of: slide_files.WordsOf { shape: shape.clone(), cell }, at: d.place(), is_new })
+}
+
+fn Slides.type_in_selected(mut d: Slides) -> bool {
+    if d.selected.len() != 1 { return false }
+    let shapes = d.shapes()
+    let .Some(shape) = shape_of(shapes,d.selected[0]) else { return false }
+    let cell: Option<slide_files.CellPlace> = if shape.grid.is_some() { .Some(shape.cell_over(slide_files.CellPlace { row: 0, column: 0 })) } else { .None }
+    d.begin_typing(shape.id.clone(),cell,false)
+    true
+}
+
+fn Slides.start_typing(mut d: Slides, move of: slide_files.WordsOf, move words: slide_files.Words, is_new: bool) {
+    let end = words.text.len()
+    let (anchor,focus) = std.mem.take(mut d.resume) ?? (end,end)
+    d.typing = .Some(SlideTyping {
+        of, base: words.text.clone(), text: words.text.clone(), sources: own_sources(words.text), words, is_new,
+        anchor: words.text.floor_char_boundary(std.num.min(anchor,end)), focus: words.text.floor_char_boundary(std.num.min(focus,end)),
+    })
+    d.focus = .Stage
+}
+
+/// Sends what was typed to the deck. An empty new box goes away again.
+fn Slides.end_typing(mut d: Slides) {
+    let .Some(t) = d.typing else { return }
+    if d.ending { return }
+    let drop = t.is_new && t.text.trim() == ""
+    let ask = SlideAsk.End { slide: d.current.clone(), typed: .Some(t.typed()), drop, at: d.place() }
+    d.ending = true
+    d.ask(move ask)
+}
+
+/// Whether a point is on the words that are typed, or on the rest of their shape or cell.
+fn Slides.is_in_text(d: Slides, at: (f64,f64)) -> bool {
+    let .Some(t) = d.typing else { return false }
+    let shapes = d.shapes()
+    let .Some(shape) = shape_of(shapes,t.of.shape) else { return false }
+    if !shape.placed.contains(drawing.Point.at(at.0,at.1),4.0) { return false }
+    let .Some(cell) = t.of.cell else { return true }
+    cell_at(shape,at) == .Some(cell)
+}
+
+fn is_word(c: u32) -> bool { c == '\'' || c == '_' || c == 0x2019 || std.text.Char.check(c) is .Some(own) && std.text.is_alphanumeric(own) }
+
+/// The word around a place, if there is one.
+fn slide_word_at(text: str, at: u64) -> Option<(u64,u64)> {
+    let (from,to): (u64,u64) = (0,0)
+    let i: u64 = 0
+    while i < text.len() {
+        let c = std.text.decode_char(text,i)
+        if is_word(c.c) { to = i+c.len } else {
+            if i >= at { break }
+            from = i+c.len
+            to = from
+        }
+        i += c.len
+    }
+    if from <= at && at <= to && from < to { .Some((from,to)) } else { .None }
+}
+
+fn char_before(text: str, at: u64) -> u64 { if at == 0 { 0 } else { text.floor_char_boundary(at-1) } }
+fn char_after(text: str, at: u64) -> u64 { if at >= text.len() { text.len() } else { at+std.text.decode_char(text,at).len } }
+
+fn word_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_word(std.text.decode_char(text,char_before(text,i)).c) { i = char_before(text,i) }
+    while i > 0 && is_word(std.text.decode_char(text,char_before(text,i)).c) { i = char_before(text,i) }
+    i
+}
+
+fn word_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && !is_word(std.text.decode_char(text,i).c) { i = char_after(text,i) }
+    while i < text.len() && is_word(std.text.decode_char(text,i).c) { i = char_after(text,i) }
+    i
+}
+
+fn paragraph_at(text: str, at: u64) -> (u64,u64) {
+    let from = (text[0..at].rfind("\n") catch { NotFound => return (0,text.find("\n") ?? text.len()) })+1
+    (from,text.find_from("\n",at) ?? text.len())
+}
+
+fn SlideTyping.span(t: SlideTyping) -> (u64,u64) { (std.num.min(t.anchor,t.focus),std.num.max(t.anchor,t.focus)) }
+
+fn chars_in(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn SlideTyping.state(t: SlideTyping) -> TypingState { TypingState { text: t.text.clone(), sources: t.sources.clone(), anchor: t.anchor, focus: t.focus } }
+
+priv fn SlideTyping.take(mut t: SlideTyping, move s: TypingState) {
+    t.text = s.text
+    t.sources = s.sources
+    t.anchor = s.anchor
+    t.focus = s.focus
+    t.rev += 1
+    t.letters = false
+    t.goal = .None
+}
+
+/// Puts text in place of a part. It looks like the character before it, or the one after it at the start of a line.
+fn SlideTyping.put(mut t: SlideTyping, from: u64, to: u64, words: str, letter: bool) {
+    if !(letter && t.letters) {
+        t.undo.push(t.state())
+        if t.undo.len() > 200 { t.undo.drop_front(1) }
+    }
+    t.redo = []
+    t.letters = letter
+    let head = chars_in(t.text[0..from].clone())
+    let gone = chars_in(t.text[from..to].clone())
+    let at_start = from == 0 || t.text.byte(from-1) == '\n'
+    let at = if !at_start && head > 0 { t.sources[head-1].at }
+        else if head < t.sources.len() { t.sources[head].at }
+        else if head > 0 { t.sources[head-1].at + (if t.sources[head-1].is_old { 1 } else { 0 }) }
+        else { 0 }
+    let sources: Vec<slide_edit.Source> = []
+    for i in 0..head { sources.push(t.sources[i]) }
+    for _ in 0..chars_in(words) { sources.push(slide_edit.Source { at, is_old: false }) }
+    for i in head+gone..t.sources.len() { sources.push(t.sources[i]) }
+    t.sources = sources
+    t.text = "${t.text[0..from]}$words${t.text[to..]}"
+    t.anchor = from+words.len()
+    t.focus = t.anchor
+    t.rev += 1
+    t.goal = .None
+    if t.text == t.base { t.sources = own_sources(t.base) }
+}
+
+fn typed_letters(text: str) -> str {
+    let out = ""
+    for c in text.replace("\r\n","\n").replace("\r","\n").chars() { if c >= 32 && c != 127 || c == '\n' || c == '\t' { out.push_scalar(c) } }
+    out
+}
+
+fn Slides.type_text(mut d: Slides, text: str) {
+    let words = typed_letters(text)
+    if words == "" { return }
+    let .Some(t) = std.mem.take(mut d.typing) else {
+        // Typing on a selected shape replaces its text. A table has no one text to replace.
+        if d.selected.len() != 1 { return }
+        let has_grid = shape_of(d.shapes(),d.selected[0]) is .Some(s) && s.grid.is_some()
+        if has_grid { return }
+        d.resume = .Some((0,0xffff_ffff))
+        if !d.type_in_selected() { d.resume = .None; return }
+        d.later.push(.Stage(ui.InputEvent { kind: .Text { text: words }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0,0.0,d.stage.0,d.stage.1), mods: ui.Mods {}, time_ns: 0 }))
+        return
+    }
+    let (from,to) = if t.composing.0 < t.composing.1 { t.composing } else { t.span() }
+    t.composing = (0,0)
+    t.put(from,to,words,chars_in(words) == 1 && words != " " && words != "\n")
+    d.typing = .Some(t)
+}
+
+/// Shows the text of an input method in its place. The next text replaces it.
+fn Slides.compose(mut d: Slides, text: str, caret: u64) {
+    let .Some(t) = std.mem.take(mut d.typing) else { return }
+    let (from,to) = if t.composing.0 < t.composing.1 { t.composing } else { t.span() }
+    let words = typed_letters(text).replace("\n"," ")
+    if words != "" || from < to {
+        t.put(from,to,words,true)
+        t.composing = if words == "" { (0,0) } else { (from,from+words.len()) }
+        t.focus = from+words.floor_char_boundary(std.num.min(caret,words.len()))
+        t.anchor = t.focus
+    }
+    d.typing = .Some(t)
+}
+
+/// The lines of the text, as far as they are known: those of the picture on screen.
+fn SlideTyping.is_seen(t: SlideTyping) -> bool { t.seen.0 == t.rev }
+
+/// Takes the lines of a picture that was drawn while typing.
+fn Slides.lines_from(mut d: Slides, view: DrawnView) {
+    let .Some(t) = std.mem.take(mut d.typing) else { return }
+    if view.want == d.asked_id {
+        t.seen = t.asked
+        t.lines = view.lines.clone()
+        if view.words is .Some(words) { t.words = words.clone() }
+        if t.is_seen() && std.mem.take(mut d.typing_from) is .Some(at) && text_at_point(t.lines,at.0,at.1) is .Some(byte) {
+            t.anchor = std.num.min(byte,t.text.len())
+            t.focus = t.anchor
+        }
+    }
+    d.typing = .Some(t)
+}
+
+fn Slides.press_text(mut d: Slides, at: (f64,f64), clicks: u32, shift: bool) {
+    let .Some(t) = std.mem.take(mut d.typing) else { return }
+    if text_at_point(t.lines,at.0,at.1) is .Some(found) {
+        let byte = t.text.floor_char_boundary(std.num.min(found,t.text.len()))
+        t.focus = byte
+        if !shift { t.anchor = byte }
+        if clicks == 2 && slide_word_at(t.text,byte) is .Some(word) { t.anchor = word.0; t.focus = word.1 }
+        if clicks > 2 { let (a,b) = paragraph_at(t.text,byte); t.anchor = a; t.focus = b }
+        t.letters = false
+        t.goal = .None
+        if clicks < 2 { d.gesture = .Some(SlideGesture { grip: .Words, from: at, at }) }
+    }
+    d.typing = .Some(t)
+}
+
+fn Slides.drag_text(mut d: Slides, at: (f64,f64)) {
+    let .Some(t) = std.mem.take(mut d.typing) else { return }
+    if text_at_point(t.lines,at.0,at.1) is .Some(byte) { t.focus = t.text.floor_char_boundary(std.num.min(byte,t.text.len())) }
+    d.typing = .Some(t)
+}
+
+/// Goes one line up or down.
+priv fn SlideTyping.step_line(mut t: SlideTyping, up: bool) {
+    let .Some((line,x)) = caret_place(t.lines,t.focus) else { return }
+    let goal = t.goal ?? x
+    if up && line == 0 { t.focus = 0 }
+    else if !up && line+1 >= t.lines.len() { t.focus = t.text.len() }
+    else {
+        let to: view SlideLine = t.lines[if up { line-1 } else { line+1 }]
+        // The end of a wrapped line is the start of the next one, so stay before its last space.
+        let byte = to.nearest(goal) ?? t.focus
+        t.focus = t.text.floor_char_boundary(std.num.min(byte,t.text.len()))
+        t.goal = .Some(goal)
+    }
+}
+
+fn Slides.typing_key(mut d: Slides, key: ui.KeyIn, m: ui.Mods) {
+    let .Some(t) = std.mem.take(mut d.typing) else { return }
+    let far = m.cmd || m.ctrl
+    let (from,to) = t.span()
+    let (para,para_end) = paragraph_at(t.text,t.focus)
+    let look = t.paragraph()
+    let is_item = look is .Some(p) && (p.has_bullet || p.is_numbered)
+    let ends_list = t.anchor == t.focus && is_item && (key is .Backspace && t.focus == para || key is .Enter && para == para_end)
+    if ends_list { d.typing = .Some(t); d.act(.Format(loose.object([("bullet",loose.flag(false))]))); return }
+    if far && (is_char(key,'z') || is_char(key,'y')) {
+        let redo = is_char(key,'y') || m.shift
+        // The text undoes its own typing first.
+        let step = if redo { t.redo.try_pop() } else { t.undo.try_pop() }
+        if step is .Some(s) {
+            if redo { t.undo.push(t.state()) } else { t.redo.push(t.state()) }
+            t.take(move s)
+            d.typing = .Some(t)
+            return
+        }
+        d.typing = .Some(t)
+        d.step_in_text(redo)
+        return
+    }
+    if far && is_char(key,'a') { t.anchor = 0; t.focus = t.text.len(); d.typing = .Some(t); return }
+    if far && (is_char(key,'c') || is_char(key,'x')) {
+        if from < to {
+            d.clip.write = .Some(t.text[from..to].clone())
+            d.clip.token = 0
+            if is_char(key,'x') { t.put(from,to,"",false) }
+        }
+        d.typing = .Some(t)
+        return
+    }
+    if far && !(key is .Char { .. }) || !far && !(key is .Tab) {
+        let old = t.focus
+        let goal = t.goal
+        let moved = true
+        t.goal = .None
+        match key {
+            .Left => t.focus = if far { para } else if m.opt { word_start(t.text,t.focus) } else if from < to && !m.shift { from } else { char_before(t.text,t.focus) }
+            .Right => t.focus = if far { para_end } else if m.opt { word_end(t.text,t.focus) } else if from < to && !m.shift { to } else { char_after(t.text,t.focus) }
+            .Up => if far { t.focus = 0 } else { t.goal = goal; t.step_line(true) }
+            .Down => if far { t.focus = t.text.len() } else { t.goal = goal; t.step_line(false) }
+            .Home => t.focus = para
+            .End => t.focus = para_end
+            _ => moved = false
+        }
+        if moved { if !m.shift { t.anchor = t.focus }; t.letters = false; let _ = old; d.typing = .Some(t); return }
+    }
+    match key {
+        .Escape => { d.typing = .Some(t); d.act(.Escape); return }
+        .Backspace | .Delete => {
+            if from < to { t.put(from,to,"",false) }
+            else if key is .Backspace && t.focus > 0 { t.put(if far { para } else if m.opt { word_start(t.text,t.focus) } else { char_before(t.text,t.focus) },t.focus,"",!far && !m.opt) }
+            else if key is .Delete && t.focus < t.text.len() { t.put(t.focus,if m.opt { word_end(t.text,t.focus) } else { char_after(t.text,t.focus) },"",!m.opt) }
+        }
+        .Enter => t.put(from,to,"\n",false)
+        .Space if !far => t.put(from,to," ",false)
+        .Tab if !far => { d.typing = .Some(t); d.tab(m.shift); return }
+        .PageUp | .PageDown => { let here = d.index(); d.typing = .Some(t); d.act(.Go(if key is .PageUp { std.num.max(here,1)-1 } else { here+1 })); return }
+        _ => {
+            d.typing = .Some(t)
+            if !far { return }
+            if is_char(key,'v') { d.act(.Paste(true)); return }
+            let _ = d.shared_key(key,m)
+            return
+        }
+    }
+    d.typing = .Some(t)
+}
+
+/// Undoes a step of the deck, and goes on typing in the same place if that is still there.
+priv fn Slides.step_in_text(mut d: Slides, redo: bool) {
+    let .Some(t) = d.typing else { return }
+    if redo && !d.facts.can_redo || !redo && !d.facts.can_undo { return }
+    let of = t.of.clone()
+    d.end_typing()
+    d.later.push(if redo { .Redo } else { .Undo })
+    d.later.push(.Resume { of, anchor: 0xffff_ffff, focus: 0xffff_ffff })
+}
+
+/// How the paragraph with the caret looks.
+fn SlideTyping.paragraph(t: SlideTyping) -> Option<slide_files.ParagraphLook> {
+    let at = std.num.min(t.span().0,t.words.text.len())
+    for p in t.words.paragraphs { if at <= p.span.to { return .Some(p.clone()) } }
+    if t.words.paragraphs.is_empty() { .None } else { .Some(t.words.paragraphs[t.words.paragraphs.len()-1].clone()) }
+}
+
+/// How the text that formatting would change looks now.
+fn Slides.look(d: Slides) -> Option<(slide_files.Look,Option<slide_files.ParagraphLook>)> {
+    if d.typing is .Some(t) {
+        let end = t.words.text.len()
+        let (a,b) = t.span()
+        return .Some((t.words.look_at(slide_files.Span { from: std.num.min(a,end), to: std.num.min(b,end) }),t.paragraph()))
+    }
+    let .Some(view) = d.view else { return .None }
+    let .Some(words) = view.words else { return .None }
+    if d.selected.len() != 1 || view.slide != d.current || view.look != d.selected[0] { return .None }
+    .Some((words.look_at(slide_files.Span { from: 0, to: 0 }),if words.paragraphs.is_empty() { .None } else { .Some(words.paragraphs[0].clone()) }))
+}
+
+fn Slides.is_on(d: Slides, field: str) -> bool {
+    let .Some((look,_)) = d.look() else { return false }
+    match field { "bold" => look.bold, "italic" => look.italic, _ => look.underline }
+}
+
+/// Applies fields of `format_text` to the selected characters or shapes. With only a caret that is the word there, or else the
+/// paragraph.
+fn Slides.format(mut d: Slides, move fields: std.json.Value) {
+    let .Some(t) = std.mem.take(mut d.typing) else {
+        let ops: Vec<std.json.Value> = []
+        for id in d.text_shapes() {
+            let op = fields.clone()
+            add_fields(mut op,[("op",loose.text("format_text")),("slide",loose.text(d.current)),("shape",loose.text(id))])
+            ops.push(op)
+        }
+        d.run(move ops)
+        return
+    }
+    let (from,to) = t.span()
+    if from == to {
+        if slide_word_at(t.text,from) is .Some(word) { from = word.0; to = word.1 }
+        else { let (a,b) = paragraph_at(t.text,from); from = a; to = b }
+    }
+    d.ask(.Words { slide: d.current.clone(), typed: t.typed(), span: slide_files.Span { from, to }, format: .Some(fields), at: d.place() })
+    d.committing = true
+    d.typing = .Some(t)
+}
+
+/// Writes what was typed, and the notes, into the deck, and goes on typing.
+fn Slides.commit(mut d: Slides) {
+    if d.typing is .Some(t) && t.text != t.base && !d.ending {
+        d.ask(.Words { slide: d.current.clone(), typed: t.typed(), span: slide_files.Span { from: 0, to: 0 }, format: .None, at: d.place() })
+        d.committing = true
+    }
+    d.keep_notes()
+}
+
+/// The text is in the deck now. Typing goes on.
+fn SlideTyping.commit(mut t: SlideTyping) {
+    t.base = t.text.clone()
+    t.sources = own_sources(t.text)
+    t.undo = []
+    t.redo = []
+    t.is_new = false
+    t.rev += 1
+}
+
+/// Goes to the next cell of a table, or changes the outline level of the paragraph.
+priv fn Slides.tab(mut d: Slides, back: bool) {
+    let .Some(t) = d.typing else { return }
+    let .Some(cell) = t.of.cell else {
+        let level = (if t.paragraph() is .Some(p) { p.level } else { 1 }).to_i64() + (if back { -1 } else { 1 })
+        if level >= 1 && level <= 5 { d.act(.Format(loose.object([("level",std.json.Value.from_i64(level))]))) }
+        return
+    }
+    let shapes = d.shapes()
+    let .Some(shape) = shape_of(shapes,t.of.shape) else { return }
+    let .Some(grid) = shape.grid else { return }
+    let columns = std.num.max(grid.columns.len(),1)
+    let count = columns*grid.rows.len()
+    let at = cell.row*columns+cell.column
+    loop {
+        if back && at == 0 || !back && at+1 >= count { return }
+        at = if back { at-1 } else { at+1 }
+        let next = slide_files.CellPlace { row: at/columns, column: at%columns }
+        // What a merged cell covers is not a place to type.
+        if shape.cell_over(next) != next { continue }
+        let of = slide_files.WordsOf { shape: t.of.shape.clone(), cell: .Some(next) }
+        d.end_typing()
+        d.later.push(.Resume { of, anchor: 0xffff_ffff, focus: 0xffff_ffff })
+        return
+    }
+}

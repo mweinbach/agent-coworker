@@ -127,7 +127,6 @@ fn Shots.need_blocks(mut t: Shots, blocks: Vec<Block>, most: u64, dark: bool) {
 fn State.ask_pictures(mut s: State) {
     s.shots.clock += 1
     if s.chat.picture is .Some(look) { for item in look.items { let _ = s.shots.touch(item.key) } }
-    if s.screen is .Preview { s.shots.need_blocks(s.preview.blocks,192,s.dark) }
     if s.screen is .Chat {
         if s.chat.comparison is .Some(c) && c.handoff.picture is .Some(picture) { s.shots.need(picture.src) }
         s.ask_rows()

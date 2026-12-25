@@ -1,0 +1,319 @@
+/// Animations, transitions, and how video and sound play: what the panel beside the slide knows and does. Its menus are in
+/// `slides_view_effects.blood` and its look in `slides_view_panel.blood`.
+namespace desktop
+
+/// What moves on the open slide, with the lines of the list of animations. Their numbers count from 1.
+struct MotionView { motion: slide_motion.Motion, rows: Vec<slide_motion.Row> }
+
+struct SlideMotion {
+    open: bool = false,
+    /// The animation that was chosen.
+    picked: Option<u64> = .None,
+    /// The number that is being typed.
+    draft: Option<(MotionField,ui.TextField)> = .None,
+    /// The volume while its slider moves.
+    volume: Option<f64> = .None,
+    /// Where the next bookmark goes, in seconds.
+    mark: f64 = 0.0,
+}
+
+/// The numbers that can be typed.
+@derive(Copy,Eq)
+enum MotionField { Transition, Advance, Duration, Delay, Amount, TextDelay, Bounce, TrimStart, TrimEnd, FadeIn, FadeOut, Mark }
+
+/// A number of the panel, and what it may be.
+struct MotionNumber { now: Option<f64>, low: f64 = 0.0, high: f64 = 600.0, step: f64 = 0.25, unit: str = "s" }
+
+enum MotionAction {
+    Pick(u64), Add { effect: str, class: slide_motion.Class }, Change { fields: std.json.Value, plays: bool }, Shift(bool), Remove, Play,
+    Transition { fields: std.json.Value, plays: bool }, Spread,
+    Media(std.json.Value), Volume { to: f64, done: bool }, AddMark, RemoveMark(str),
+    /// Of the transition, or of the chosen animation.
+    Sound { transition: bool, word: str }, ChooseSound { transition: bool }, ChooseCaptions,
+    Edit(MotionField), Type(ui.FieldChange), Step(bool), Done, Cancel,
+}
+
+fn Slides.moving(d: Slides) -> Option<view MotionView> {
+    let .Some(view) = d.view else { return .None }
+    if view.slide != d.current { return .None }
+    let .Some(own) = view.motion else { return .None }
+    .Some(own)
+}
+
+fn Slides.transition(d: Slides) -> Option<slide_motion.Transition> { if d.moving() is .Some(own) { own.motion.transition.clone() } else { .None } }
+
+/// The effect that starts a line of the list.
+fn MotionView.first(m: MotionView, number: u64) -> Option<view slide_motion.Effect> {
+    if number == 0 || number > m.rows.len() { return .None }
+    m.motion.timeline.first_of(m.rows[number-1])
+}
+
+fn MotionView.cause(m: MotionView, row: slide_motion.Row) -> Option<slide_motion.Cause> {
+    let .Some(at) = row.trigger else { return .None }
+    .Some(m.motion.timeline.triggers[at].cause.clone())
+}
+
+/// Whether a line belongs in the list. That a video or sound plays when it is clicked goes without saying, and its own settings
+/// say how it starts.
+fn MotionView.is_listed(m: MotionView, number: u64) -> bool {
+    let .Some(first) = m.first(number) else { return false }
+    if first.class != .Media { return true }
+    !(m.cause(m.rows[number-1]) is .Some(own) && own.is_click_on(first.shape))
+}
+
+/// The animation whose settings are shown: the chosen one, or the first of the chosen shape.
+fn Slides.animation(d: Slides) -> Option<u64> {
+    if d.selected.len() != 1 { return .None }
+    let .Some(m) = d.moving() else { return .None }
+    if d.motion.picked is .Some(n) {
+        // After an edit, its number is known before the new list is.
+        if d.view is .Some(view) && view.stamp != d.stamp(d.current) { return .Some(n) }
+        if m.first(n) is .Some(own) && own.shape == d.selected[0] && m.is_listed(n) { return .Some(n) }
+    }
+    for n in 1..=m.rows.len() { if m.first(n) is .Some(own) && own.shape == d.selected[0] && m.is_listed(n) { return .Some(n) } }
+    .None
+}
+
+/// Whether the chosen animation can go one place up or down. What a click on a shape starts stays apart from the rest.
+fn MotionView.can_shift(m: MotionView, number: u64, up: bool) -> bool {
+    let other = if up { number-1 } else { number+1 }
+    if other == 0 || other > m.rows.len() { return false }
+    m.cause(m.rows[number-1]) == m.cause(m.rows[other-1])
+}
+
+/// The video or sound that is chosen on the slide.
+fn Slides.chosen_media(d: Slides) -> Option<view slide_motion.Media> {
+    if d.selected.len() != 1 { return .None }
+    let .Some(m) = d.moving() else { return .None }
+    for own in m.motion.media { if own.shape == d.selected[0] { return .Some(own) } }
+    .None
+}
+
+/// The number for how much an effect does: its name, and its field in an edit.
+fn amount_of(effect: str) -> Option<(str,str)> {
+    match effect {
+        "grow_shrink" => .Some(("Size","size"))
+        "spin" => .Some(("Turn","degrees"))
+        "transparency" => .Some(("Clear","transparency"))
+        _ => .None
+    }
+}
+
+fn Slides.effect(d: Slides) -> Option<view slide_motion.Effect> {
+    let .Some(m) = d.moving() else { return .None }
+    m.first(d.animation() ?? 0)
+}
+
+fn Slides.motion_number(d: Slides, field: MotionField) -> MotionNumber {
+    match field {
+        .Transition => MotionNumber { now: if d.transition() is .Some(t) { .Some(t.duration) } else { .None }, low: 0.01, high: 60.0 }
+        .Advance => MotionNumber { now: if d.transition() is .Some(t) { t.after } else { .None }, high: 3600.0, step: 1.0 }
+        .Mark => MotionNumber { now: .Some(d.motion.mark), high: 86400.0 }
+        .TrimStart | .TrimEnd | .FadeIn | .FadeOut => {
+            let .Some(m) = d.chosen_media() else { return MotionNumber { now: .None } }
+            let now = match field { .TrimStart => m.trim.start, .TrimEnd => m.trim.end, .FadeIn => m.fade.start, _ => m.fade.end }
+            MotionNumber { now: .Some(now), high: 86400.0 }
+        }
+        _ => {
+            let .Some(own) = d.effect() else { return MotionNumber { now: .None } }
+            let long = own.pace.duration
+            match field {
+                .Delay => MotionNumber { now: .Some(own.delay) }
+                .Amount => {
+                    let name = if own.known() is .Some(known) { known.kind.name } else { "" }
+                    MotionNumber { now: own.amount(), high: match name { "grow_shrink" => 1000.0, "spin" => 3600.0, _ => 100.0 }, step: 10.0, unit: if name == "spin" { "°" } else { "%" } }
+                }
+                .TextDelay => {
+                    let gap = if d.moving() is .Some(m) && m.motion.timeline.spread_of(m.rows[(d.animation() ?? 1)-1]) is .Some(own) { own.gap } else { 0.0 }
+                    MotionNumber { now: .Some(gap/std.f64.max(long,0.001)*100.0), high: 100.0, step: 5.0, unit: "%" }
+                }
+                .Bounce => MotionNumber { now: .Some(own.bounce*long), high: long*0.95 }
+                _ => MotionNumber { now: .Some(long) }
+            }
+        }
+    }
+}
+
+/// A number with at most two decimals.
+fn short_number(x: f64) -> str {
+    let hundredths = std.f64.round(std.f64.clamp(x,-1000000.0,1000000.0)*100.0).to_i64()
+    let out = "${std.i64.abs(hundredths)/100}"
+    let rest = std.i64.abs(hundredths)%100
+    if rest != 0 { out.push(if rest%10 == 0 { ".${rest/10}" } else if rest < 10 { ".0$rest" } else { ".$rest" }) }
+    if hundredths < 0 { "-$out" } else { out }
+}
+
+fn MotionNumber.words(n: MotionNumber) -> str { if n.now is .Some(x) { short_number(x) } else { "" } }
+
+fn Slides.move_things(mut d: Slides, move a: MotionAction) {
+    match move a {
+        .Pick(number) => {
+            let .Some(m) = d.moving() else { return }
+            let .Some(own) = m.first(number) else { return }
+            d.selected = [own.shape.clone()]
+            d.motion.picked = .Some(number)
+        }
+        .Add { effect, class } => d.add_animation(effect,class)
+        .Change { fields, plays } => d.change_animation(move fields,if plays { .PlayAnimation } else { .PickAnimation })
+        .Shift(up) => {
+            let .Some(n) = d.animation() else { return }
+            d.run([slide_op("move_animation",d.current,[("animation",std.json.Value.from_u64(n)),("position",std.json.Value.from_u64(if up { n-1 } else { n+1 }))])],.PickAnimation)
+        }
+        .Remove => if d.animation() is .Some(n) { d.run([slide_op("remove_animation",d.current,[("animation",std.json.Value.from_u64(n))])],.PickAnimation) }
+        .Play => if d.animation() is .Some(n) { d.rehearse(.Animation(n)) }
+        .Transition { fields, plays } => d.change_transition(move fields,plays)
+        .Spread => d.spread_transition()
+        .Media(fields) => d.change_media(move fields)
+        .Volume { to, done } => {
+            let share = std.f64.clamp(std.f64.round(to),0.0,100.0)
+            d.motion.volume = if done { .None } else { .Some(share) }
+            if done { d.change_media(loose.object([("volume",exact(share))])) }
+        }
+        .AddMark => d.add_mark()
+        .RemoveMark(name) => {
+            let .Some(m) = d.chosen_media() else { return }
+            let left: Vec<std.json.Value> = [mark_value(own.name,own.at) for own in m.bookmarks if own.name != name]
+            d.change_media(loose.object([("bookmarks",loose.list(left))]))
+        }
+        .Sound { transition, word } => {
+            let fields = loose.object([("sound",loose.text(word))])
+            if transition { d.change_transition(fields,true) } else { d.change_animation(fields,.PlayAnimation) }
+        }
+        .ChooseSound { transition } => if d.sound_op(transition) is .Some(op) { d.clip.choose_for = .Some(.Sound(op)) }
+        .ChooseCaptions => if d.chosen_media() is .Some(m) { d.clip.choose_for = .Some(.Captions(slide_op("set_media",d.current,[("shape",loose.text(m.shape))]))) }
+        .Edit(field) => {
+            if d.motion.draft is .Some((own,_)) && own == field { return }
+            d.keep_number()
+            let text = ui.TextField {}
+            text.set(d.motion_number(field).words())
+            text.select_all()
+            d.motion.draft = .Some((field,text))
+        }
+        .Type(change) => if d.motion.draft is .Some(_) {
+            let .Some((field,text)) = std.mem.take(mut d.motion.draft) else { return }
+            let _ = text.apply_change(change)
+            d.motion.draft = .Some((field,text))
+        }
+        .Step(up) => d.step_number(up)
+        .Done => d.keep_number()
+        .Cancel => { d.motion.draft = .None; d.focus = .Stage }
+    }
+}
+
+fn mark_value(name: str, at: f64) -> std.json.Value { loose.object([("name",loose.text(name)),("time",std.json.Value.from_f64(at))]) }
+
+/// Gives every selected shape an effect. They all move at the same click.
+priv fn Slides.add_animation(mut d: Slides, effect: str, class: slide_motion.Class) {
+    let .Some(kind) = slide_motion.EffectKind.find(effect,.Some(class)) else { return }
+    let ops: Vec<std.json.Value> = []
+    for id in d.selected {
+        let op = slide_op("add_animation",d.current,[
+            ("shape",loose.text(id)),("effect",loose.text(effect)),("kind",loose.text(class.name())),("start",loose.text(if ops.is_empty() { "on_click" } else { "with_previous" })),
+        ])
+        if kind.needs_color { add_fields(mut op,[("color",loose.text("accent2"))]) }
+        ops.push(op)
+    }
+    d.run(move ops,.PlayAnimation)
+}
+
+priv fn Slides.change_animation(mut d: Slides, move fields: std.json.Value, then: SlideThen) {
+    let .Some(n) = d.animation() else { return }
+    add_fields(mut fields,[("op",loose.text("change_animation")),("slide",loose.text(d.current)),("animation",std.json.Value.from_u64(n))])
+    d.run([fields],then)
+}
+
+/// Changes how the chosen slides come on screen.
+priv fn Slides.change_transition(mut d: Slides, move fields: std.json.Value, plays: bool) {
+    add_fields(mut fields,[("op",loose.text("set_transition")),("slides",text_list(d.chosen()))])
+    d.run([fields],if plays { .PlayTransition } else { .Nothing })
+}
+
+/// The edit that changes the sound of the transition, or of the chosen animation.
+priv fn Slides.sound_op(d: Slides, transition: bool) -> Option<std.json.Value> {
+    if transition { return .Some(slide_op("set_transition","",[("slides",text_list(d.chosen()))])) }
+    let n = d.animation()?
+    .Some(slide_op("change_animation",d.current,[("animation",std.json.Value.from_u64(n))]))
+}
+
+/// Gives every slide the transition of this one, with its sound. Without one, only a click goes on.
+priv fn Slides.spread_transition(mut d: Slides) {
+    let op = slide_op("set_transition","",[("all",loose.flag(true))])
+    let file = ""
+    if d.transition() is .Some(own) {
+        add_fields(mut op,[("type",loose.text(own.name)),("advance_on_click",loose.flag(own.on_click))])
+        if own.kind.is_some() { add_fields(mut op,[("duration",std.json.Value.from_f64(own.duration))]) }
+        if own.direction is .Some(way) { add_fields(mut op,[("direction",loose.text(way))]) }
+        if own.after is .Some(after) { add_fields(mut op,[("advance_after_seconds",std.json.Value.from_f64(after))]) } else { add_fields(mut op,[("advance_by_itself",loose.flag(false))]) }
+        match own.sound {
+            .None => add_fields(mut op,[("sound",loose.text("none"))])
+            .Some(.Stop) => add_fields(mut op,[("sound",loose.text(slide_motion.STOP))])
+            // Without its file, the others keep the sounds they have.
+            .Some(.Play { file: .Inside(part), name, loops, .. }) => {
+                file = part.clone()
+                add_fields(mut op,[("sound",loose.text(if name is "" | "none" | "stop_previous" { "Sound.wav" } else { name })),("loop_sound",loose.flag(loops))])
+            }
+            _ => {}
+        }
+    } else { add_fields(mut op,[("type",loose.text("none")),("advance_on_click",loose.flag(true)),("advance_by_itself",loose.flag(false)),("sound",loose.text("none"))]) }
+    d.ask(.Spread { op, file, at: d.place() })
+}
+
+priv fn Slides.change_media(mut d: Slides, move fields: std.json.Value) {
+    let .Some(m) = d.chosen_media() else { return }
+    add_fields(mut fields,[("op",loose.text("set_media")),("slide",loose.text(d.current)),("shape",loose.text(m.shape))])
+    d.run([fields])
+}
+
+priv fn Slides.add_mark(mut d: Slides) {
+    d.keep_number()
+    let .Some(m) = d.chosen_media() else { return }
+    let n: u64 = 1
+    while (m.bookmarks.any { own => own.name == "Bookmark $n" }) { n += 1 }
+    let all: Vec<std.json.Value> = [mark_value(own.name,own.at) for own in m.bookmarks]
+    // Times on screen count from where the file starts to play.
+    all.push(mark_value("Bookmark $n",d.motion.mark+m.trim.start))
+    d.change_media(loose.object([("bookmarks",loose.list(all))]))
+}
+
+/// Takes over the number that was typed. One that makes no sense changes nothing.
+fn Slides.keep_number(mut d: Slides) {
+    let .Some((field,text)) = std.mem.take(mut d.motion.draft) else { return }
+    let own = d.motion_number(field)
+    let typed = text.value.trim()
+    if typed == own.words() { return }
+    if typed == "" { if field == .Advance { d.set_number(field,.None) }; return }
+    let x = std.num.parse_f64(typed.replace(",",".")) catch { std.Malformed { .. } => return }
+    if std.f64.is_finite(x) { d.set_number(field,.Some(std.f64.clamp(x,own.low,std.f64.max(own.high,own.low)))) }
+}
+
+priv fn Slides.step_number(mut d: Slides, up: bool) {
+    let .Some((field,text)) = std.mem.take(mut d.motion.draft) else { return }
+    let own = d.motion_number(field)
+    let now = std.num.parse_f64(text.value.trim().replace(",",".")) catch { std.Malformed { .. } => own.now ?? 0.0 }
+    let next = std.f64.clamp((if std.f64.is_finite(now) { now } else { 0.0 })+(if up { own.step } else { -own.step }),own.low,std.f64.max(own.high,own.low))
+    text.set(short_number(next))
+    text.select_all()
+    d.motion.draft = .Some((field,text))
+}
+
+priv fn Slides.set_number(mut d: Slides, field: MotionField, to: Option<f64>) {
+    let value = std.json.Value.from_f64(to ?? 0.0)
+    match field {
+        .Transition => d.change_transition(loose.object([("duration",value)]),false)
+        .Advance => d.change_transition(if to.is_some() { loose.object([("advance_after_seconds",value)]) } else { loose.object([("advance_by_itself",loose.flag(false))]) },false)
+        .Mark => d.motion.mark = to ?? 0.0
+        .TrimStart => d.change_media(loose.object([("trim_start",value)]))
+        .TrimEnd => d.change_media(loose.object([("trim_end",value)]))
+        .FadeIn => d.change_media(loose.object([("fade_in",value)]))
+        .FadeOut => d.change_media(loose.object([("fade_out",value)]))
+        .Amount => {
+            let .Some(own) = d.effect() else { return }
+            let .Some(known) = own.known() else { return }
+            if amount_of(known.kind.name) is .Some((_,name)) { d.change_animation(loose.object([(name,value)]),.PlayAnimation) }
+        }
+        .Duration => d.change_animation(loose.object([("duration",value)]),.PickAnimation)
+        .Delay => d.change_animation(loose.object([("delay",value)]),.PickAnimation)
+        .TextDelay => d.change_animation(loose.object([("text_delay",value)]),.PickAnimation)
+        .Bounce => d.change_animation(loose.object([("bounce_end",value)]),.PickAnimation)
+    }
+}

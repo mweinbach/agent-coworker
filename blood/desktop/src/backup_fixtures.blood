@@ -32,11 +32,23 @@ fn sample_backup_settings() -> std.json.Value {
     ]}"#) ?? .Null
 }
 
+priv fn sample_backups(name: str) -> std.json.Value {
+    if name == "settings-backups-empty" { return std.json.Value.parse(r#"{"event":{"type":"workspace_backups","sessionId":"fixture-control","workspacePath":"/Example/Launch notes","backups":[]}}"#) ?? .Null }
+    if name != "settings-backups-many" { return sample_backup_list() }
+    let .Ok(reply) = try wire.decode<protocol.WorkspaceBackupsResult>(sample_backup_list()) else { return .Null }
+    for i in 4u64..=20 {
+        reply.event.backups[0].checkpoints.push(protocol.BackupCheckpoint { id: "cp-${10000+i}", index: i, created_at: "2026-12-25T${9+i/4}:${10+i%4*15}:00Z", trigger: .Auto, changed: true, patch_bytes: 1500*i })
+    }
+    std.json.Value.parse(wire.encode<protocol.WorkspaceBackupsResult>(reply)) ?? .Null
+}
+
 fn State.backup_fixture(mut s: State, name: str) {
     s.act(.Settings(.Backups))
-    s.receive(client.answer(.Text("desktop-1"),sample_backup_list()))
+    s.receive(client.answer(.Text("desktop-1"),sample_backups(name)))
     s.receive(client.answer(.Text("desktop-2"),sample_backup_settings()))
-    if name == "backup-restore" { s.act(.Backup(.Review(s.backups.revision,.Restore))) }
+    if name == "settings-backups-empty" { s.backups.enabled = .Some(false) }
+    else if name == "settings-backups-many" { s.act(.Backup(.Select(s.backups.revision,8))) }
+    else if name == "backup-restore" { s.act(.Backup(.Review(s.backups.revision,.Restore))) }
     else {
         s.act(.Backup(.Inspect(s.backups.revision)))
         s.receive(client.answer(.Text("desktop-${s.serial}"),sample_backup_delta()))

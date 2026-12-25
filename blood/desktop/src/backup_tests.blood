@@ -25,15 +25,15 @@ test "Backups fixtures display real semantic controls and require a separate con
             let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
             assert semantic_ids_ok(w)
             let tree = accessibility_tree(w)
-            assert tree.contains("Backups") && tree.contains("cp-0003")
+            assert tree.contains("cp-0003")
             if name == "backup-restore" {
-                assert tree.contains("Restore workspace files?") && tree.contains("Restore files") && tree.contains("Cancel")
-                assert tree.contains("/Example/Launch notes") && tree.contains("thread") && !tree.contains("Delete checkpoint…")
+                assert tree.contains("Restore workspace from backup?") && tree.contains("Restore backup") && tree.contains("Cancel")
+                assert tree.contains("/Example/Launch notes") && tree.contains("thread::cp-0003")
             } else {
-                assert tree.contains("Create checkpoint") && tree.contains("Inspect delta")
-                assert tree.contains("Restore checkpoint…") && tree.contains("Delete checkpoint…")
-                assert tree.contains("Saved changes") && tree.contains("Roadmap.csv")
-                assert !tree.contains("Restore files")
+                assert tree.contains("Backups") && tree.contains("Create checkpoint") && tree.contains("Inspect delta")
+                assert tree.contains("Restore checkpoint") && tree.contains("Delete snapshot")
+                assert tree.contains("+1 added") && tree.contains("Roadmap.csv")
+                assert !tree.contains("Restore backup")
             }
         }
     }
@@ -478,9 +478,9 @@ test "Backups explains the local copy before opt in and the scope of completed t
         let tree = accessibility_tree(w)
         assert semantic_ids_ok(w)
         if on {
-            assert tree.contains("Turn off") && tree.contains("successful turns that change files")
+            assert tree.contains("successful turns that change files")
         } else {
-            assert tree.contains("Turn on") && tree.contains("copy project files into local history")
+            assert tree.contains("copy project files into local history")
         }
         assert s.effects.is_empty() && s.backups.enabled == .Some(on)
     }

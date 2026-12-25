@@ -77,7 +77,7 @@ fn State.palette_hits(s: State) -> Vec<Hit> {
         Hit { group: "Actions", icon: "side-folder", title: "Toggle left sidebar", about: "Show or collapse workspace and thread navigation", msg: .Sidebar },
         Hit { group: "Actions", icon: "type-text", title: "Toggle context inspector", about: "Show or hide usage, subagents, workflows, and files", msg: .Inspector },
         Hit { group: "Actions", icon: "side-sparkles", title: if s.dark { "Switch to Light theme" } else { "Switch to Dark theme" }, about: "Toggle appearance mode", msg: .Theme(!s.dark) },
-        Hit { group: "Actions", icon: "side-settings", title: "Open Settings", about: "Configure providers, models, MCP, tools, and privacy", msg: .Settings(.General) },
+        Hit { group: "Actions", icon: "side-settings", title: "Open Settings", about: "Configure providers, models, MCP, tools, and privacy", msg: .Navigate(.Settings) },
     ]
     if s.active != "" && !s.busy_chat(s.active) {
         actions.push(Hit { group: "Actions", icon: "git-fork", title: "Fork chat", about: "Continue a copy of this conversation", msg: .Fork })
@@ -85,8 +85,9 @@ fn State.palette_hits(s: State) -> Vec<Hit> {
     for hit in move actions { if matches(q,hit.title,hit.about) { out.push(move hit) } }
     s.chat_hits(q,"Recent Chats",PALETTE_CHATS,mut out)
     s.folder_hits(q,"Workspaces",SEARCH_FOLDERS,mut out)
-    for (_,pages) in topics() {
-        for (section,name,picture) in pages {
+    for (_,pages) in topics(s) {
+        for (section,picture) in pages {
+            let name = section_title(section)
             if matches(q,"Settings: $name","") { out.push(Hit { group: "Settings", icon: picture.clone(), title: "Settings: $name", msg: .Settings(section) }) }
         }
     }

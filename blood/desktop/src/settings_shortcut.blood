@@ -1,0 +1,195 @@
+/// The key combination that opens a quick chat from any app: how it is written down, recorded and registered.
+namespace desktop
+
+/// Modifiers and one key, saved in the form that the Rust settings use, such as `CommandOrControl+Shift+Space`.
+@derive(Copy,Eq)
+struct Chord { mods: ui.Mods, key: ui.KeyIn }
+
+const USUAL_CHORD: str = "CommandOrControl+Shift+Space"
+const CHORD_ID: u32 = 1
+
+struct Recorder {
+    /// The next keys are the new shortcut.
+    on: bool = false,
+    problem: str = "",
+    /// What the system knows now.
+    active: str = "",
+    /// It could not register this one, so it is not tried again.
+    refused: str = "",
+}
+
+@derive(Copy)
+enum ShortcutAction { Toggle, Record(bool), Take(Chord), Usual, Clear }
+
+/// The code of a key on a Mac keyboard, which is also what the window library expects elsewhere.
+priv fn key_code(key: ui.KeyIn) -> Option<u32> {
+    let code: u32 = match key {
+        .Space => 49, .Enter => 36, .Tab => 48, .Backspace => 51, .Delete => 117, .Home => 115, .End => 119, .PageUp => 116, .PageDown => 121,
+        .Left => 123, .Right => 124, .Down => 125, .Up => 126,
+        .F { n } => return match n { 1 => .Some(122), 2 => .Some(120), 3 => .Some(99), 4 => .Some(118), 5 => .Some(96), 6 => .Some(97), 7 => .Some(98), 8 => .Some(100), 9 => .Some(101), 10 => .Some(109), 11 => .Some(103), 12 => .Some(111), _ => .None }
+        .Char { ch } => return match ch {
+            'a' => .Some(0), 's' => .Some(1), 'd' => .Some(2), 'f' => .Some(3), 'h' => .Some(4), 'g' => .Some(5), 'z' => .Some(6), 'x' => .Some(7), 'c' => .Some(8), 'v' => .Some(9),
+            'b' => .Some(11), 'q' => .Some(12), 'w' => .Some(13), 'e' => .Some(14), 'r' => .Some(15), 'y' => .Some(16), 't' => .Some(17), '1' => .Some(18), '2' => .Some(19), '3' => .Some(20),
+            '4' => .Some(21), '6' => .Some(22), '5' => .Some(23), '=' => .Some(24), '9' => .Some(25), '7' => .Some(26), '-' => .Some(27), '8' => .Some(28), '0' => .Some(29), ']' => .Some(30),
+            'o' => .Some(31), 'u' => .Some(32), '[' => .Some(33), 'i' => .Some(34), 'p' => .Some(35), 'l' => .Some(37), 'j' => .Some(38), '\'' => .Some(39), 'k' => .Some(40), ';' => .Some(41),
+            '\\' => .Some(42), ',' => .Some(43), '/' => .Some(44), 'n' => .Some(45), 'm' => .Some(46), '.' => .Some(47), '`' => .Some(50), _ => .None
+        }
+        _ => return .None
+    }
+    .Some(code)
+}
+
+priv fn named_keys() -> Vec<(str,ui.KeyIn,str)> {
+    [("Space",.Space,"Space"),("Enter",.Enter,"↵"),("Tab",.Tab,"⇥"),("Backspace",.Backspace,"⌫"),("Delete",.Delete,"⌦"),("Home",.Home,"Home"),("End",.End,"End"),
+        ("PageUp",.PageUp,"Page Up"),("PageDown",.PageDown,"Page Down"),("Left",.Left,"←"),("Right",.Right,"→"),("Up",.Up,"↑"),("Down",.Down,"↓")]
+}
+
+fn Chord.text(c: Chord) -> str {
+    let parts: Vec<str> = []
+    if c.mods.cmd { parts.push("CommandOrControl") }
+    if c.mods.ctrl { parts.push("Control") }
+    if c.mods.opt { parts.push("Option") }
+    if c.mods.shift { parts.push("Shift") }
+    match c.key {
+        .F { n } => parts.push("F$n")
+        .Char { ch } => { let s = ""; s.push_char(std.text.Char(ch)); parts.push(s.upper()) }
+        key => for (name,known,_) in named_keys() { if known == key { parts.push(name.clone()) } }
+    }
+    std.text.join(parts,"+")
+}
+
+fn Chord.read(raw: str) -> Option<Chord> {
+    if raw == "" || raw.len() > 80 { return .None }
+    let mods = ui.Mods {}
+    let key: Option<ui.KeyIn> = .None
+    for part in raw.split("+") {
+        if key.is_some() { return .None }
+        match part {
+            "CommandOrControl" => mods.cmd = true
+            "Control" => mods.ctrl = true
+            "Option" => mods.opt = true
+            "Shift" => mods.shift = true
+            word => {
+                for (name,known,_) in named_keys() { if name == word { key = .Some(known) } }
+                if key.is_none() && word.len() == 1 { key = .Some(.Char { ch: word.lower().byte(0).to_u32() }) }
+                if key.is_none() && word.starts_with("F") { let n: Option<u64> = try std.num.parse_u64(word[1..]); if n is .Some(n) && n >= 1 && n <= 12 { key = .Some(.F { n: n.to_u8() }) } }
+            }
+        }
+    }
+    let c = Chord { mods, key: key? }
+    if c.usable() { .Some(c) } else { .None }
+}
+
+/// One that would not swallow ordinary typing.
+fn Chord.usable(c: Chord) -> bool { key_code(c.key).is_some() && (c.mods.cmd || c.mods.ctrl || c.mods.opt || c.key is .F { .. }) }
+
+/// The way menus write it.
+fn chord_label(raw: str) -> str {
+    let signs = chord_signs(raw)
+    if signs.is_empty() { "Unset" } else { std.text.join(signs,if std.os.macos() { " " } else { "+" }) }
+}
+
+priv fn chord_signs(raw: str) -> Vec<str> {
+    let .Some(c) = Chord.read(raw) else { return [] }
+    let mac = std.os.macos()
+    let parts: Vec<str> = []
+    if c.mods.cmd { parts.push(if mac { "⌘" } else { "Ctrl" }) }
+    if c.mods.ctrl { parts.push(if mac { "⌃" } else { "Ctrl" }) }
+    if c.mods.opt { parts.push(if mac { "⌥" } else { "Alt" }) }
+    if c.mods.shift { parts.push(if mac { "⇧" } else { "Shift" }) }
+    let whole = c.text()
+    let last = whole.split("+")
+    let name = last[last.len()-1].clone()
+    for (known,_,sign) in named_keys() { if known == name { name = sign.clone() } }
+    parts.push(name)
+    parts
+}
+
+fn State.shortcut_action(mut s: State, a: ShortcutAction) {
+    let r = Recorder { active: s.pages.shortcut.active.clone() }
+    match a {
+        .Toggle => s.pages.options.shortcut_on = !s.pages.options.shortcut_on
+        .Record(on) => { r.on = on; s.pages.shortcut = move r; return }
+        .Take(c) => {
+            if !c.usable() { r.on = true; r.problem = "Add ⌘, ⌃ or ⌥ to the shortcut."; s.pages.shortcut = move r; return }
+            s.pages.options.shortcut = c.text()
+        }
+        .Usual => s.pages.options.shortcut = USUAL_CHORD
+        .Clear => s.pages.options.shortcut = ""
+    }
+    s.pages.shortcut = move r
+    s.effects.push(.Remember)
+}
+
+/// The shortcut that the system should know.
+priv fn State.wanted_chord(s: State) -> str { if s.pages.options.shortcut_on { s.pages.options.shortcut.clone() } else { "" } }
+
+fn State.shortcut_stale(s: State) -> bool {
+    let wanted = s.wanted_chord()
+    s.chrome.window == 0 && wanted != s.pages.shortcut.active && wanted != s.pages.shortcut.refused
+}
+
+/// Tells the system about a new shortcut.
+fn State.register_shortcut(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    let wanted = s.wanted_chord()
+    if s.pages.shortcut.active != "" { let _ = win.unregister_hotkey(CHORD_ID) }
+    s.pages.shortcut.active = ""
+    s.pages.shortcut.refused = ""
+    let .Some(c) = Chord.read(wanted) else { s.pages.shortcut.refused = wanted; return }
+    let .Some(code) = key_code(c.key) else { s.pages.shortcut.refused = wanted; s.pages.shortcut.problem = "This key cannot be a shortcut."; return }
+    if win.register_hotkey(CHORD_ID,code,c.mods) { s.pages.shortcut.active = wanted; return }
+    s.pages.shortcut.refused = wanted
+    s.pages.shortcut.problem = "Another app may already use this shortcut."
+}
+
+/// The button that shows the shortcut and, once pressed, waits for a new one.
+fn shortcut_box(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let on = s.pages.shortcut.on
+    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0,
+        border: .Some(if on { p.focus } else { p.edge }), border_w: if on { 1.5 } else { 1.0 }, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+    v.stack("shortcut",ui.Box.fixed(width,32.0)) { mut v =>
+        v.button_box("action","Quick chat shortcut",.Fill,.Fill,style,.Set(.Shortcut(.Record(!on))))
+        v.on_input() { move e =>
+            if !on { return .Pass }
+            match e.kind {
+                .Key { key, repeat } => {
+                    if repeat { return .Take }
+                    let plain = !(e.mods.cmd || e.mods.ctrl || e.mods.opt || e.mods.shift)
+                    if key is .Escape { return .Send(.Set(.Shortcut(.Record(false)))) }
+                    if key is .Tab && plain { return .Pass }
+                    if key is .Backspace && plain { return .Send(.Set(.Shortcut(.Clear))) }
+                    .Send(.Set(.Shortcut(.Take(Chord { mods: e.mods, key }))))
+                }
+                .Blur => .Send(.Set(.Shortcut(.Record(false))))
+                _ => .Pass
+            }
+        }
+        v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+            v.decorative()
+            let signs = chord_signs(s.pages.options.shortcut)
+            if on || signs.is_empty() { caption(mut v,"value",if on { "Press a shortcut…" } else { "Unset" },p.dim,14.0,0,true); return }
+            let cap = v.style(ui.Style { bg: .Some(p.soft), radius: 5.0 })
+            for i in 0..signs.len() {
+                v.row_ix(i,ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, style: cap, align: .Center, pad: ui.Insets.xy(5.0,0.0) }) { mut v => caption(mut v,"key",signs[i],p.dim,12.0,1,false) }
+            }
+        }
+    }
+}
+
+test "a shortcut survives being saved, and one that would swallow typing is refused" {
+    let .Some(c) = Chord.read(USUAL_CHORD) else { assert false; return }
+    assert c.text() == USUAL_CHORD && c.mods.cmd && c.mods.shift
+    let f = Chord { mods: ui.Mods {}, key: .F { n: 5 } }
+    assert Chord.read(f.text()) == .Some(f)
+    for bad in ["","A","Shift+A","CommandOrControl","CommandOrControl+A+B","CommandOrControl+Euro","+++"] { assert Chord.read(bad).is_none() }
+    let s = State {}
+    s.act(.Set(.Shortcut(.Toggle)))
+    assert s.shortcut_stale()
+    s.act(.Set(.Shortcut(.Record(true))))
+    s.act(.Set(.Shortcut(.Take(Chord { mods: ui.Mods {}, key: .Char { ch: 'k' } }))))
+    assert s.pages.shortcut.on && s.pages.shortcut.problem != "" && s.pages.options.shortcut == USUAL_CHORD
+    s.act(.Set(.Shortcut(.Take(Chord { mods: ui.Mods { opt: true }, key: .Char { ch: 'k' } }))))
+    assert !s.pages.shortcut.on && s.pages.options.shortcut == "Option+K"
+    s.act(.Set(.Shortcut(.Clear)))
+    assert chord_label(s.pages.options.shortcut) == "Unset"
+}

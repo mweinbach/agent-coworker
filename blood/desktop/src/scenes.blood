@@ -27,20 +27,14 @@ thread-window
 utility
 files
 comparison-csv
-word
-word-editor
 sheet-editor
-slides-editor
 updates
-plugins
 archived
 handoff
 comparison
 file-starters
 diagnostics
 settings-general
-settings-models
-settings-tools
 settings-updates
 markdown
 reconnecting
@@ -48,18 +42,7 @@ preview-error
 editor-dirty
 sign-in
 provider-status
-extensions
-mcp-servers
-connectors
-memory
-agent-profiles
-settings-privacy
-settings-memory
-settings-mcp
-settings-connectors
-settings-agents
 vector-preview
-pdf-preview
 workspace-markdown
 commands
 mentions
@@ -87,24 +70,27 @@ multiline-composer
 draft-reader
 formula-bar
 formula-edit
-settings-chats
-conversation-import
-conversation-import-review
-conversation-import-complete
 settings-backups
+settings-backups-empty
+settings-backups-many
 backup-restore
 settings-usage
 usage-models
+usage-sessions
+usage-workspaces
+usage-stopped
+usage-estimates
+usage-empty
 usage-limit
 usage-error
 project-picker
-settings-defaults
 first-launch
 setup-project
 setup-workspace-ready
 setup-provider
 setup-provider-permission
 setup-provider-expanded
+setup-provider-key
 setup-defaults
 setup-starters
 project-files
@@ -117,7 +103,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES,SHELL_SCENES,CHAT_SCENES,GENUI_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES,SLIDES_SCENES,WORD_SCENES,PDF_SCENES,TEXT_SCENES,CHAT_SCENES,GENUI_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -177,22 +163,34 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
     .Some(select)
 }
 
-fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, std.tasks.Tasks } {
     if args.len == 1 && args[0] == "--list-scenes" {
         if (try std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(scene_names(),"\n")}\n"))).is_err() { return 2 }
         return 0
     }
     if args.len == 1 && args[0] == "--scene-test" { return exercise_scenes() }
     let .Some(sel) = scene_args(args) else { std.sys.Stdio.eprintln("Use --list-scenes or --scene NAME --tree PATH --snap PATH."); return 2 }
+    provide { system_fonts.Files } { show_scene(sel) }
+}
+
+priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, drawing_fonts.FontFiles, std.tasks.Tasks } {
     let s = fixture(sel.scene)
     if sel.scene != "light" { s.dark = sel.dark }
+    // Documents are drawn with the fonts of this computer.
+    if s.word_open() { provide { system_fonts.Files } { let _ = s.word_scene(sel.scene,installed_fonts(),ui.Size { w: sel.width.to_f32(), h: sel.height.to_f32() }) } }
     let kit = PictureFonts { letters: std.sys.Fs.read(math_font()) ?? [] }
     let _ = s.resolve_fixture_jobs(mut kit)
+    let desk = SlideStand.new(if s.slides.is_open() { drawing_fonts.FontBook.new(system_fonts.list(font_places())) } else { drawing_fonts.FontBook.bundled_only() })
+    desk.transitions = std.sys.Env.var("COWORK_SCENE_TRANSITIONS") ?? ""
+    if sel.retina { s.slides.scale = 2.0 }
+    s.fill_slides_scene(sel.scene,mut desk)
     s.feed.settle()
     if sel.time { return benchmark(mut s,sel) }
     let width = sel.width.to_f32()
     let height = sel.height.to_f32()
     let w = ui.Scene.open<Msg>(4096,width,height)
+    let pdf = PdfScene {}
+    let installed = if s.pdf.opening.is_some() { provide { system_fonts.Files } { installed_fonts() } } else { [] }
     if sel.snap != "" {
         let sh = ui.Window.open(width,height,"Cowork",if s.dark { .Dark } else { .Light },.Headless { scale: if sel.retina { .Retina2x } else { .Scale1x } })
         if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
@@ -201,11 +199,27 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         let _ = sh.font(FACE_ITALIC,italic_font(),0)
         let files = typeface_files(std.path.join(std.path.parent(sel.snap) ?? ".",".fonts"))
         for i in 0..files.len() { let _ = sh.font(FACE_INTER+i.to_u8(),files[i],0) }
+        s.images(mut sh)
+        s.remote.update_image(mut sh)
         for _ in 0..sel.frames {
             let _ = s.resolve_fixture_jobs(mut kit)
             s.images(mut sh)
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.measured(w) { w.invalidate() }
+            if s.slides.measured(w) { s.answer_slides(mut desk); w.invalidate() }
+            if s.slides.textures(mut sh) { w.invalidate() }
+            if provide { system_fonts.Files } { s.word_scene_step(w,1.0) } { s.word_upload(mut sh); w.invalidate() }
+            for _ in 0..12 {
+                let is_changed = s.text_scene_step(sel.scene,w)
+                if !s.text_in_window(mut sh,w) && !is_changed { break }
+                w.invalidate()
+                let _ = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
+            }
+            while provide { system_fonts.Files } { pdf.step(mut s,sel.scene,w,1.0,installed) } {
+                let _ = s.pdf_in_window(mut sh,w)
+                w.invalidate()
+                let _ = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
+            }
             let _ = sh.present_offscreen(mut w, kind, true)
         }
         if !sh.screenshot(sel.snap) { std.sys.Stdio.eprintln("Could not write the scene image."); return 3 }
@@ -273,9 +287,9 @@ fn fixture(name: str) -> State {
         welcome.effects.clear()
         return welcome
     }
-    if name is "setup-workspace-ready" | "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-defaults" | "setup-starters" {
+    if name is "setup-workspace-ready" | "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-provider-key" | "setup-defaults" | "setup-starters" {
         s.screen = .Onboarding
-        s.setup.step = match name { "setup-workspace-ready" => 1, "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" => 2, "setup-defaults" => 3, _ => 4 }
+        s.setup.step = match name { "setup-workspace-ready" => 1, "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-provider-key" => 2, "setup-defaults" => 3, _ => 4 }
         s.setup.reached = s.setup.step
         s.setup_models.grants = client.Startup { providers: [.Openai,.Anthropic], settings: true, mcp: true }
         s.setup_models.root = s.root.clone()
@@ -283,6 +297,10 @@ fn fixture(name: str) -> State {
             s.setup_models.grants = client.Startup {}
             s.act(.SetupModel(.Expand("openai")))
             if name == "setup-provider-permission" { s.act(.SetupModel(.Request)) }
+        }
+        if name == "setup-provider-key" {
+            s.signin_methods(std.json.Value.parse(r#"{"methods":{"anthropic":[{"id":"api_key","label":"API key","type":"api"}]}}"#) ?? .Null)
+            s.act(.SetupModel(.Expand("anthropic")))
         }
         if s.setup.step >= 3 {
             s.setup.step = 3
@@ -322,22 +340,22 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
-    if s.desktop_page_scene(name) || s.shell_scene(name) || s.chat_scene(name) || s.genui_scene(name) { return s }
+    if s.desktop_page_scene(name) || s.server_page_scene(name) || s.tools_scene(name) || s.chats_scene(name) || s.remote_scene(name) || s.shell_scene(name) || s.slides_scene(name) || s.chat_scene(name) || s.genui_scene(name) { return s }
+    provide { drawing_fonts.FontFiles.Nothing } { if s.word_scene(name,[],ui.Size { w: 1200.0, h: 800.0 }) { return s } }
+    if s.pdf_scene(name) || s.text_scene(name) { return s }
     match name {
-        "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
-            s.import_fixture(name)
         "commands" => s.draft.set("/")
         "mentions" => {
             s.draft.set("@")
             s.extensions.skills.push(Extension { id: "summary", title: "summarize", description: "Summarize an attached report.", enabled: true, scope: "workspace" })
             s.extensions.plugins.push(Extension { id: "writer", title: "editorial", description: "Review a draft.", enabled: true, scope: "user" })
         }
-        "settings-backups" | "backup-restore" => s.backup_fixture(name)
-        "settings-usage" | "usage-models" | "usage-limit" | "usage-error" => s.usage_scene(name)
+        "settings-backups" | "settings-backups-empty" | "settings-backups-many" | "backup-restore" => s.backup_fixture(name)
+        "settings-usage" | "usage-models" | "usage-sessions" | "usage-workspaces" | "usage-stopped" | "usage-estimates" | "usage-empty" | "usage-limit" | "usage-error" => s.usage_scene(name)
         "settings" | "settings-general" => s.screen = .Settings
         "settings-updates" => { s.screen = .Settings; s.settings = .Updates }
         "editor-undo" | "sheet-dirty" => {
-            s.load_office_scene(if name == "sheet-dirty" { "sheet-editor" } else { "word-editor" })
+            s.load_office_scene(if name == "sheet-dirty" { "sheet-editor" } else { "slides-editor" })
             s.edit.set("Studio schedule")
             s.commit_edit()
             if name == "editor-undo" { s.act(.UndoFile) }
@@ -382,13 +400,10 @@ fn fixture(name: str) -> State {
         "quick-compose" => { s.active = ""; s.feed = Feed {}; s.mode = .Quick; s.draft.set("Summarize this project in one paragraph") }
         "thread-compact" => s.mode = .Thread
         "unsaved-before-close" | "discard-edits" => {
-            s.load_office_scene("word-editor")
-            s.edit.set("An unfinished paragraph")
+            provide { drawing_fonts.FontFiles.Nothing } { let _ = s.word_scene("word-editor",[],ui.Size { w: 1200.0, h: 800.0 }) }
             if name == "discard-edits" { s.act(.ResetFile) } else { s.act(.Quit) }
         }
         "quit-draft" => { s.draft.set("This is still a draft"); s.act(.Quit) }
-        "settings-tools" => { s.screen = .Settings; s.settings = .Tools }
-        "settings-models" => { s.screen = .Settings; s.settings = .Models }
         "diagnostics" => { s.screen = .Settings; s.settings = .Diagnostics }
         "reconnecting" => { s.link = .Offline; s.error = "The workspace server disconnected." }
         "handoff" | "comparison" => {
@@ -404,37 +419,11 @@ fn fixture(name: str) -> State {
             let data = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"540\" height=\"245\"><rect fill=\"#332e2d\" width=\"540\" height=\"245\" rx=\"18\"/><rect x=\"54\" y=\"32\" width=\"438\" height=\"40\" rx=\"12\" fill=\"#f99054\"/><rect x=\"54\" y=\"100\" width=\"189\" height=\"40\" rx=\"12\" fill=\"#9ec3e6\"/><rect x=\"54\" y=\"168\" width=\"261\" height=\"40\" rx=\"12\" fill=\"#5fbc92\"/></svg>"
             s.work.push(.Inspect { stamp: s.browser.stamp, path: std.path.join(s.root,"Graphic.svg"), bytes: std.bytes.of_str(data) })
         }
-        "pdf-preview" => s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.pdf"),std.bytes.of_str(sample_pdf())) })
         "markdown" | "workspace-markdown" => {
             let content = "# Launch notes\n\nConfirm handoff dates with the design team.\n\n- Review checklist\n- Schedule the walk-through"
             s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.md"),std.bytes.of_str(content)) })
         }
         "updates" => { s.screen = .Settings; s.settings = .Updates }
-        "extensions" => {
-            s.screen = .Settings
-            s.settings = .Tools
-            s.extensions.plugins.push(Extension { id: "readme", title: "Project notes", enabled: true,
-                scope: "workspace", description: "Read and search project notes." })
-        }
-        "mcp-servers" | "settings-mcp" | "memory" | "settings-memory" | "connectors" | "settings-connectors" | "agent-profiles" | "settings-agents" => {
-            s.screen = .Settings
-            s.settings = match name {
-                "memory" | "settings-memory" => .Memory
-                "agent-profiles" | "settings-agents" => .Agents
-                "connectors" | "settings-connectors" => .Connectors
-                _ => .ProtocolServers
-            }
-            s.resources = Catalog { stamp: 2, tab: s.settings, loaded: true }
-            let data = match s.settings {
-                .Memory => r#"{"event":{"memories":[{"id":"date","content":"Include release dates in the Friday handoff.","scope":"workspace","updatedAt":"Nov 8, 2026"}]}}"#
-                .Connectors => r#"{"event":{"connectors":[{"id":"notes","name":"Team documents","isEnabled":true,"isAccessible":true,"description":"Search shared working notes."}]}}"#
-                .Agents => r#"{"event":{"catalog":{"profiles":[{"scope":"workspace","profile":{"id":"review","displayName":"Editorial review","description":"Check clarity and consistency in the draft."}}]}}}"#
-                _ => r#"{"event":{"servers":[{"name":"Design library","source":"workspace","enabled":true,"transport":{"type":"stdio"}},{"name":"Research notes","source":"user","enabled":false}]}}"#
-            }
-            s.resource_result(Pending { method: "cowork/mcp/servers/read", value: "2" },std.json.Value.parse(data) ?? .Null)
-        }
-        "settings-privacy" => { s.screen = .Settings; s.settings = .Privacy }
-        "settings-defaults" => { s.screen = .Settings; s.settings = .Defaults; s.behavior = sample_behavior() }
         "project-picker" => {
             s.root = ""
             s.active = ""
@@ -443,7 +432,6 @@ fn fixture(name: str) -> State {
             s.choosing_first_project = true
             s.screen = .Workspace
         }
-        "plugins" => { s.screen = .Settings; s.settings = .Tools }
         "models" => s.screen = .Models
         "search" => s.open_sheet(.Search)
         "history" => { s.open_sheet(.Search); s.query.set("project") }
@@ -457,7 +445,7 @@ fn fixture(name: str) -> State {
                 s.browser.items.push(Entry { path: std.path.join(s.root,path), name: path.clone(), folder: false, bytes: 1852 })
             }
         }
-        "comparison-csv" | "sheet-editor" | "slides-editor" | "word" | "word-editor" => s.load_office_scene(name)
+        "comparison-csv" | "sheet-editor" => s.load_office_scene(name)
         "activity" => { s.running = "turn"; s.act(.Rail(.Show(.Context))); s.effects.clear(); s.pending.clear() }
         "thread-window" => { s.side = false; s.mode = .Thread }
         "approval" => {
@@ -483,7 +471,7 @@ fn fixture(name: str) -> State {
             s.info = "Choose a file in this project."
         }
         "editor-dirty" => {
-            s.load_office_scene("word-editor")
+            s.load_office_scene("slides-editor")
             s.edit.set("The revised date is Friday.")
             s.commit_edit()
         }
@@ -593,9 +581,11 @@ fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) -> bool needs
         changed = true
         for job in std.mem.take(mut s.work) {
             s.accept_job(match job {
+                .Word { stamp, read, is_new } => Completion.Word { stamp, is_new, result: open_word(read.clone(),[]) }
+                .TextPicture { place, bytes } => Completion.TextPicture { place: place.clone(), shown: read_shown_picture(bytes,TEXT_SHOT_SIDE) }
                 .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                 .Inspect { stamp, path, bytes } => {
-                    let result = provide { SafeSvg } { try inspect_asset(path,bytes.clone()) }
+                    let result = try document(path,bytes.clone())
                     Completion.Document { stamp, result }
                 }
                 .Generate { stamp, run } => {
@@ -644,7 +634,7 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
 
 /// Sample both responsive breakpoints offline. Each stage goes through the
 /// production renderer, native semantic projection and ordinary draw function.
-priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
     let count: u64 = 0
     let faults: u64 = 0
     for name in scene_names() {
@@ -653,17 +643,25 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             let kit = PictureFonts { letters: [] }
             let _ = state.resolve_fixture_jobs(mut kit)
             state.feed.settle()
+            let desk = SlideStand.new(drawing_fonts.FontBook.bundled_only())
+            desk.transitions = "fade, wheel, pan"
+            provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs } { state.fill_slides_scene(name,mut desk) }
             let w = ui.Scene.open<Msg>(8192,if narrow { 520.0 } else { 1200.0 },if narrow { 680.0 } else { 800.0 })
             let host = ui.FakeShell {}
-            let settled = for _ in 0..15 {
+            let pdf = PdfScene {}
+            let settled = for _ in 0..30 {
                 let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
+                let moved = state.slides.measured(w)
+                if moved { provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs } { state.answer_slides(mut desk) } }
+                let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) || pdf.step(mut state,name,w,1.0,[]) } || state.text_scene_step(name,w)
                 let grew = state.resolve_fixture_jobs(mut kit)
-                if !state.measured(w) && !grew { break true }
+                if !state.measured(w) && !grew && !moved && !is_moved { break true }
                 w.invalidate()
             } else { false }
-            let valid = w.node_count() > 8 && w.node_count() < 8192 && w.a11y_count() > 4 && semantic_ids_ok(w)
+            // A slide show is one picture.
+            let valid = (state.slides.is_showing() || w.node_count() > 8 && w.a11y_count() > 4) && w.node_count() < 8192 && semantic_ids_ok(w)
             if !settled || !valid || !state.work.is_empty() {
-                std.sys.Stdio.eprintln("Invalid layout or unhandled effects in $name. Nodes ${w.node_count()}, accessible nodes ${w.a11y_count()}.")
+                std.sys.Stdio.eprintln("Invalid layout or unhandled effects in $name. Nodes ${w.node_count()}, accessible nodes ${w.a11y_count()}. ${bad_node(w)}")
                 return 1
             }
             let fault = misplaced(w)
@@ -676,7 +674,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
                 return 1
             }
             if name is "approval" | "needs-input" && state.prompt.is_none() { std.sys.Stdio.eprintln("Decision was not mounted in $name."); return 1 }
-            if name is "word" | "sheet-editor" | "slides-editor" | "comparison-csv" | "word-editor" {
+            if name is "sheet-editor" | "comparison-csv" {
                 if state.preview.fields.is_empty() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
             }
             if name.starts_with("genui") {
@@ -829,15 +827,21 @@ fn misplaced(w: ui.Scene<Msg>) -> str {
     ""
 }
 
-fn semantic_ids_ok(w: ui.Scene<Msg>) -> bool {
+fn semantic_ids_ok(w: ui.Scene<Msg>) -> bool { bad_node(w) == "" }
+
+/// The first accessible node that has the id of an earlier one, or no place in the window.
+priv fn bad_node(w: ui.Scene<Msg>) -> str {
     let nodes: Vec<ui.engine.A11yNode> = []
     let removed: Vec<u64> = []
     let text: Vec<u8> = []
     let _ = w.a11y.pack_full(mut nodes,mut removed,mut text)
     let keys: std.BTreeSet<u64> = std.BTreeSet.new()
     for n in nodes {
-        if !keys.insert(n.id) || n.label_at.to_u64() + n.label_len.to_u64() > text.len() { return false }
-        if n.w < 0.0 || n.h < 0.0 || !n.x.is_finite() || !n.y.is_finite() || !n.w.is_finite() || !n.h.is_finite() { return false }
+        let end = n.label_at.to_u64()+n.label_len.to_u64()
+        let sized = n.w >= 0.0 && n.h >= 0.0 && n.x.is_finite() && n.y.is_finite() && n.w.is_finite() && n.h.is_finite()
+        if keys.insert(n.id) && end <= text.len() && sized { continue }
+        let label = if end <= text.len() { std.text.from_utf8_slice(text.view_of()[n.label_at.to_u64()..end]) ?? "" } else { "" }
+        return "The node \"$label\" at ${n.x},${n.y} repeats an id or has no size"
     }
-    true
+    ""
 }

@@ -9,21 +9,21 @@ priv fn frame_state() -> State {
 }
 
 /// A window of the app without a screen. It takes the events that the system sends.
-priv struct Pane { w: ui.Scene<Msg>, sh: ui.Window }
+struct Pane { w: ui.Scene<Msg>, sh: ui.Window }
 
-priv fn Pane.new(s: State) -> Pane needs { ui.WindowHost } {
+fn Pane.new(s: State) -> Pane needs { ui.WindowHost } {
     let a = Pane { w: ui.Scene.open<Msg>(4096,1280.0,820.0), sh: ui.Window.headless(.Dark) }
     a.w.prefer(.Instant)
     a.show(s)
     a
 }
 
-priv fn Pane.show(mut a: Pane, s: State) needs { ui.WindowHost } {
+fn Pane.show(mut a: Pane, s: State) needs { ui.WindowHost } {
     a.w.invalidate()
     let _ = a.w.step_with(s,mut a.sh,ui.OutlineText {},draw)
 }
 
-priv fn Pane.press(mut a: Pane, mut s: State, id: ui.Id, mods: u32) -> Option<ui.Rect> needs { ui.WindowHost } {
+fn Pane.press(mut a: Pane, mut s: State, id: ui.Id, mods: u32) -> Option<ui.Rect> needs { ui.WindowHost } {
     let .Some(r) = a.w.rect_of(id) else { assert false; return .None }
     for kind in [ui.engine.EV_MOVE,ui.engine.EV_DOWN,ui.engine.EV_UP] {
         let ev = ui.engine.HostEvent { kind, mods: if kind == ui.engine.EV_MOVE { 0u32 } else { mods }, a: ((r.x+r.w/2.0)*16.0).to_i32(), b: ((r.y+r.h/2.0)*16.0).to_i32(), t_ns: 1_000_000 }

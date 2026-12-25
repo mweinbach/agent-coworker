@@ -1,0 +1,32 @@
+/// Scenes of the Remote access page. No listener runs and the names are made up.
+namespace desktop
+
+const REMOTE_SCENES: str = """
+settings-remote
+settings-remote-running
+settings-remote-code
+settings-remote-allow
+settings-remote-problem
+"""
+
+fn State.remote_scene(mut s: State, name: str) -> bool {
+    if !REMOTE_SCENES.lines().contains(name) || name == "" { return false }
+    s.screen = .Settings
+    s.settings = .Access
+    s.pages.options.flags.insert("remoteAccess",true)
+    if name == "settings-remote" { return true }
+    s.remote.host = "192.168.0.24"
+    s.remote.port = 7443
+    if name == "settings-remote-problem" { s.remote.failure(); return true }
+    s.remote.devices = [
+        TrustedPhone { id: "phone-7f2c91d0", name: "Dana's phone", fingerprint: "9C:41:7E:02:B8:55", paired: "2026-11-02T09:14:00Z", connected: "2026-11-18T16:40:00Z", permissions: [true,true,false,false,false,false,true] },
+        TrustedPhone { id: "phone-11ab04e7", name: "Test tablet", fingerprint: "3F:0A:66:D1:20:9B", paired: "2026-11-10T12:00:00Z", connected: "", permissions: [false,false,false,false,false,false,true] },
+    ]
+    if name == "settings-remote-code" {
+        s.remote.showing = true
+        s.remote.code = .Some(std.Redacted.new("cowork-pair://${"a".repeat(644)}"))
+        s.remote.pixels = .Some(std.Redacted.new(pairing_pixels("cowork-pair://${"a".repeat(644)}") ?? []))
+    }
+    if name == "settings-remote-allow" { s.act(.Remote(.Toggle(0,2))) }
+    true
+}

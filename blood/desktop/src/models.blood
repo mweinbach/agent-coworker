@@ -145,18 +145,14 @@ fn State.start_with_effort(mut s: State) -> bool {
 /// Marks the setting that the first turn of a chat waits for.
 const FIRST_TURN: str = "first"
 
-fn model_from(entry: std.json.Value, provider: str) -> Option<Model> {
-    let id = string(entry,"id")
-    if id == "" || id.len() > 200 || get(entry,"enabled").as_bool() == .Some(false) { return .None }
+/// Whether a model can think, the steps that it offers, and the usual one.
+fn efforts_of(entry: std.json.Value) -> (bool,Vec<str>,str) {
     let thinking = get(entry,"reasoning")
     let listed = if thinking.is_null() { strings(entry,"reasoningEfforts",EFFORTS.len()) } else { strings(thinking,"availableEfforts",EFFORTS.len()) }
     let efforts: Vec<str> = []
     for level in listed { if known_effort(level) && !efforts.contains(level) { efforts.push(level.clone()) } }
-    .Some(Model {
-        label: shorten(loose.text_at(entry,"displayName") ?? id.clone(),100), provider: provider.clone(),
-        reasons: get(entry,"supportsReasoning").as_bool() ?? (!thinking.is_null() || !efforts.is_empty()),
-        effort: string(thinking,"defaultEffort").trim(), efforts, id,
-    })
+    let on = get(entry,"supportsReasoning").as_bool() ?? (!thinking.is_null() || !efforts.is_empty())
+    (on,efforts,string(thinking,"defaultEffort").trim())
 }
 
 fn Picker.saved(k: Picker) -> std.json.Value {

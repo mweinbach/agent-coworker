@@ -1,160 +1,504 @@
-/// The project server owns discovery and enablement. Bind an action to a
-/// catalog generation and enforce the scope returned with the installation.
-/// Available listings are not treated as installed and cannot run here.
+/// Plugins, skills and marketplaces as the server has them, and the requests that change them.
+/// The pages that show them are in `settings_tools.blood`.
 namespace desktop
 
 struct Registry {
     revision: u64 = 0,
     loading: bool = false,
     changing: bool = false,
-    pending: bool = false,
-    warning: str = "",
+    loaded: bool = false,
     plugins: Vec<Extension> = [],
     skills: Vec<Extension> = [],
+    /// What the marketplaces have and Cowork has not.
+    plugin_offers: Vec<Listing> = [],
+    skill_offers: Vec<Listing> = [],
+    warnings: Vec<str> = [],
+    /// Why skills cannot change now.
+    blocked: str = "",
+    problem: str = "",
+    markets: Vec<Market> = [],
+    markets_read: bool = false,
+    detail: ToolDetail = ToolDetail {},
+    install: Install = Install {},
+    market: MarketPage = MarketPage {},
+    bring: Bring = Bring {},
 }
 
+/// An installed plugin or skill.
 struct Extension {
+    /// The id of the plugin, or of the installation of the skill.
     id: str, title: str, scope: str, description: str, enabled: bool,
+    /// The name for people.
+    label: str = "",
+    update: bool = false, reason: str = "",
+    /// What a plugin brings, and how many of its skills Cowork has built in.
+    skills: u64 = 0, servers: u64 = 0, apps: u64 = 0, replaced: u64 = 0,
+    /// Of a skill: whether it is used, whether it can change, and the plugin it belongs to.
+    state: str = "effective", writable: bool = true, owner: str = "", over: str = "", origin: str = "",
+    problems: Vec<str> = [],
 }
 
-priv fn extension_method(method: str) -> bool {
-    method.starts_with("cowork/plugins/") || method.starts_with("cowork/skills/")
+/// Something that a marketplace offers.
+struct Listing { name: str, description: str, market: str, source: str }
+
+struct Market { id: str, name: str, repo: str, plugins: Option<u64>, skills: Option<u64>, problem: str = "" }
+
+/// The dialog about one plugin or skill.
+struct ToolDetail {
+    plugin: bool = false, id: str = "", scope: str = "",
+    /// The text of the skill. It has none until the server answers.
+    text: Option<str> = .None, problem: str = "",
+    checking: bool = false, checked: bool = false, can_update: bool = false, reason: str = "",
 }
+
+/// The dialog that installs. `asked` and `asked_folder` are the source and place that `found` is about.
+struct Install {
+    plugin: bool = false, folder: bool = false,
+    asked: str = "", asked_folder: bool = false, stamp: str = "",
+    busy: bool = false, problem: str = "",
+    found: bool = false, notes: Vec<str> = [], items: Vec<Candidate> = [], chosen: Vec<str> = [],
+}
+
+struct Candidate { id: str, name: str, about: str, path: str, clash: str, hidden: bool, problems: Vec<str> }
+
+struct MarketPage { id: str = "", name: str = "", repo: str = "", problem: str = "", loaded: bool = false, groups: Vec<(str,Vec<MarketItem>)> = [] }
+struct MarketItem { name: str, lines: Vec<str>, badge: str, source: str }
+
+/// The dialog that copies plugins or skills from Claude Code or Codex.
+struct Bring {
+    plugin: bool = false, codex: bool = false, stamp: str = "",
+    loaded: bool = false, home: bool = true, items: Vec<BringItem> = [],
+    problem: str = "", note: str = "", copying: bool = false,
+}
+struct BringItem { name: str, about: str, path: str, convert: bool, in_library: bool, in_folder: bool, problems: Vec<str> }
+
+/// The dialogs of the plugin and skill pages.
+@derive(Copy,Eq)
+enum ToolDialog { Detail, Install, AddMarket, Market, Bring }
+
+enum ToolAction {
+    Read, Refresh, Switch { plugin: bool, at: u64 }, Update { plugin: bool, at: u64 }, Remove { plugin: bool, id: str, scope: str },
+    Open { plugin: bool, at: u64 }, Check,
+    Install { plugin: bool, source: str }, Folder(bool), Preview, Choose(str), Confirm,
+    AddMarket, SaveMarket, Browse(str), DropMarket(str),
+    Bring { plugin: bool, codex: bool }, Copy { at: u64, folder: bool },
+}
+
+fn extension_method(method: str) -> bool {
+    method.starts_with("cowork/plugins/") || method.starts_with("cowork/marketplaces/") || method is "cowork/import/list" | "cowork/import/plugin" | "cowork/import/skill"
+        || (method.starts_with("cowork/skills/") && !method.starts_with("cowork/skills/improvement/"))
+}
+
+priv const PLUGINS: str = "cowork/plugins/catalog/read"
+priv const SKILLS: str = "cowork/skills/catalog/read"
 
 fn State.read_extensions(mut s: State) {
     if s.link != .Open || s.extensions.loading || s.extensions.changing { return }
-    s.serial += 1
-    s.extensions.revision = s.serial
-    let stamp = "${s.serial}"
-    let scope = loose.object([("cwd",loose.text(s.root))])
-    s.extensions.warning = ""
-    let a = s.issue("cowork/plugins/catalog/read",scope,"",stamp)
-    let b = s.issue("cowork/skills/catalog/read",scope,"",stamp)
-    s.extensions.loading = a || b
-    s.extensions.pending = a && b
+    s.extensions.problem = ""
+    s.ask(PLUGINS,s.here([]),"")
+    s.ask(SKILLS,s.here([]),"")
+    s.extensions.loading = s.asking(PLUGINS) || s.asking(SKILLS)
 }
 
-@derive(Copy)
-struct ExtensionEdit { plugin: bool, at: u64, enabled: bool, stamp: u64 }
+fn State.read_markets(mut s: State) { if s.link == .Open && !s.asking("cowork/marketplaces/read") { s.ask("cowork/marketplaces/read",s.here([]),"") } }
 
-fn State.toggle_extension(mut s: State, edit: ExtensionEdit) {
-    let plugin = edit.plugin
-    let index = edit.at
-    let enabled = edit.enabled
-    let stamp = edit.stamp
-    if stamp != s.extensions.revision || s.extensions.loading || s.extensions.changing || s.link != .Open { return }
-    let .Some(entry) = (if plugin { s.extensions.plugins.get_cloned(index) } else { s.extensions.skills.get_cloned(index) }) else { return }
-    if entry.enabled == enabled { return }
-    let verb = if enabled { "enable" } else { "disable" }
-    let endpoint = if plugin { "cowork/plugins/$verb" } else { "cowork/skills/installation/$verb" }
+/// The parameters of a request about the open folder.
+fn State.here(s: State, more: [(str,std.json.Value)]) -> std.json.Value {
     let o = std.json.object()
-    o.push("cwd",loose.text(s.root))
-    if plugin {
-        if !(entry.scope is "workspace" | "user") { return }
-        o.push("pluginId",loose.text(entry.id))
-        o.push("scope",loose.text(entry.scope))
-    } else { o.push("installationId",loose.text(entry.id)) }
-    s.extensions.changing = s.issue(endpoint,o.finish(),"","$stamp")
+    if s.root != "" { o.push("cwd",loose.text(s.root)) }
+    for (key,value) in more { o.push(key,value) }
+    o.finish()
 }
 
-fn State.extension_failed(mut s: State, p: Pending, reason: str) {
-    if p.value != "${s.extensions.revision}" { return }
-    if p.method.ends_with("/catalog/read") { s.finish_catalog() }
-    else { s.extensions.changing = false }
-    s.extensions.warning = shorten(reason,256)
+priv fn Registry.row(x: Registry, plugin: bool, at: u64) -> Option<Extension> { if plugin { x.plugins.get_cloned(at) } else { x.skills.get_cloned(at) } }
+
+/// The one that the detail dialog is about, as it is now.
+fn Registry.detailed(x: Registry) -> Option<(Extension,u64)> {
+    let list = if x.detail.plugin { x.plugins.view_of() } else { x.skills.view_of() }
+    for i in 0..list.len { if list[i].id == x.detail.id && (!x.detail.plugin || list[i].scope == x.detail.scope) { return .Some((list[i].clone(),i)) } }
+    .None
 }
 
-priv fn State.finish_catalog(mut s: State) {
-    if !s.extensions.pending { s.extensions.loading = false }
-    s.extensions.pending = false
+fn Install.place(i: Install) -> str { if i.folder { if i.plugin { "workspace" } else { "project" } } else if i.plugin { "user" } else { "global" } }
+
+/// Asks the server to do `verb` to a plugin or skill.
+priv fn State.change_extension(mut s: State, plugin: bool, id: str, scope: str, verb: str) -> bool {
+    if plugin { s.issue("cowork/plugins/$verb",s.here([("pluginId",loose.text(id)),("scope",loose.text(scope))]),"",id) }
+    else { s.issue("cowork/skills/installation/$verb",s.here([("installationId",loose.text(id))]),"",id) }
 }
 
-fn State.extension_result(mut s: State, p: Pending, data: std.json.Value) {
-    if p.value != "${s.extensions.revision}" { return }
-    if !p.method.ends_with("/catalog/read") {
-        s.extensions.changing = false
-        s.read_extensions()
-        return
-    }
-    s.finish_catalog()
-    let cat = get(get(data,"event"),"catalog")
-    let skill = p.method.starts_with("cowork/skills/")
-    let .List { items } = get(cat,if skill { "installations" } else { "plugins" }) else {
-        s.extensions.warning = "The project server returned an invalid catalog."
-        return
-    }
-    let rows: Vec<Extension> = []
-    for i in 0..std.num.min(items.len(),96) {
-        let item = items[i]
-        let id = string(item,if skill { "installationId" } else { "id" })
-        if id == "" || id.len() > 512 { continue }
-        let .Some(enabled) = get(item,"enabled").as_bool() else { continue }
-        rows.push(Extension {
-            id, title: shorten(string(item,"name"),96), description: shorten(string(item,"description"),360),
-            scope: shorten(string(item,"scope"),24), enabled,
-        })
-    }
-    if skill { s.extensions.skills = move rows } else { s.extensions.plugins = move rows }
-}
-
-fn extension_panel(s: State, mut v: ui.View<Msg>, p: Paint) {
-    line(mut v,"Plugins and skills",p.text,20.0,1)
-    if s.link != .Open { line(mut v,"Connect to a workspace to view its tools.",p.dim); return }
-    let x = s.extensions
-    if x.loading || x.changing { line(mut v,"Updating tool access…",p.dim,14.0) }
-    else { action(mut v,p,"sync","Refresh installed tools",.Soft,.ExtensionCatalog) }
-    if x.warning != "" { paragraph(mut v,"problem",x.warning,p.danger,14.0) }
-    if x.plugins.is_empty() && x.skills.is_empty() && x.warning == "" && !x.loading && x.revision != 0 {
-        paragraph(mut v,"empty","No plugins or skills are installed in this workspace.",p.dim)
-    }
-    let total = std.num.min(96,x.plugins.len() + x.skills.len())
-    for k in 0..total {
-        let plugin = k < x.plugins.len()
-        let at = if plugin { k } else { k - x.plugins.len() }
-        let item = if plugin { x.plugins[at].clone() } else { x.skills[at].clone() }
-        let bg = surface(mut v,p,p.panel)
-        v.col_ix(k,ui.Box { pad: ui.Insets.all(14.0), style: bg, gap: 7.0 }) { mut v =>
-            line(mut v,item.title,p.text,16.0,1)
-            line(mut v,if plugin { "Plugin  ·  ${item.scope}" } else { "Skill  ·  ${item.scope}" },p.dim,13.0)
-            if item.description != "" { paragraph(mut v,"desc",item.description,p.dim,14.0) }
-            if !x.changing && !x.loading {
-                action(mut v,p,"toggle",if item.enabled { "Disable" } else { "Enable" },.Soft,
-                    .ToggleExtension(ExtensionEdit { plugin, at, enabled: !item.enabled, stamp: x.revision }))
+fn State.tool_action(mut s: State, move a: ToolAction) {
+    match move a {
+        .Read => s.read_extensions()
+        .Refresh => {
+            s.read_extensions()
+            match s.tools_tab() {
+                "Connectors" => s.read_servers()
+                "Apps" => s.read_apps(true)
+                "Search" => s.act(.RefreshModels)
+                _ => s.read_markets()
             }
+        }
+        .Switch { plugin, at } => {
+            let .Some(x) = s.extensions.row(plugin,at) else { return }
+            if s.extensions.changing || !x.writable { return }
+            s.extensions.changing = s.change_extension(plugin,x.id,x.scope,if x.enabled { "disable" } else { "enable" })
+        }
+        .Update { plugin, at } => {
+            let .Some(x) = s.extensions.row(plugin,at) else { return }
+            if s.extensions.changing { return }
+            s.extensions.detail.checked = false
+            s.extensions.changing = s.change_extension(plugin,x.id,x.scope,"update")
+        }
+        .Remove { plugin, id, scope } => {
+            if s.extensions.changing { return }
+            s.pages.ask = .Nothing
+            s.extensions.changing = s.change_extension(plugin,id,scope,"delete")
+        }
+        .Open { plugin, at } => {
+            let .Some(x) = s.extensions.row(plugin,at) else { return }
+            s.extensions.detail = ToolDetail { plugin, id: x.id.clone(), scope: x.scope.clone() }
+            s.pages.ask = .Tool(.Detail)
+            if !plugin { let _ = s.change_extension(false,x.id,x.scope,"read") }
+        }
+        .Check => {
+            let d = s.extensions.detail.clone()
+            if d.checking { return }
+            s.extensions.detail.checked = false
+            s.extensions.detail.checking = s.change_extension(d.plugin,d.id,d.scope,"checkUpdate")
+        }
+        .Install { plugin, source } => {
+            s.extensions.install = Install { plugin, folder: s.extensions.install.folder }
+            s.pages.reset_text("install source",source)
+            s.pages.ask = .Tool(.Install)
+            if source != "" { s.tool_action(.Preview) }
+        }
+        .Folder(on) => s.extensions.install.folder = on
+        .Preview => s.preview_install()
+        .Choose(name) => toggle_text(mut s.extensions.install.chosen,name)
+        .Confirm => s.confirm_install()
+        .AddMarket => { s.extensions.market = MarketPage {}; s.pages.reset_text("marketplace source",""); s.pages.ask = .Tool(.AddMarket) }
+        .SaveMarket => {
+            let source = s.pages.text("marketplace source").trim()
+            if source == "" || s.asking("cowork/marketplaces/add") { return }
+            s.extensions.market.problem = ""
+            s.ask("cowork/marketplaces/add",s.here([("sourceInput",loose.text(source))]),"")
+        }
+        .Browse(id) => {
+            s.extensions.market = MarketPage { id: id.clone() }
+            s.pages.ask = .Tool(.Market)
+            let _ = s.issue("cowork/marketplaces/detail",s.here([("id",loose.text(id))]),"",id)
+        }
+        .DropMarket(id) => s.ask("cowork/marketplaces/remove",s.here([("id",loose.text(id))]),"")
+        .Bring { plugin, codex } => {
+            if s.extensions.bring.copying { return }
+            s.extensions.bring = Bring { plugin, codex }
+            s.pages.ask = .Tool(.Bring)
+            s.list_brought()
+        }
+        .Copy { at, folder } => {
+            let b = s.extensions.bring
+            let .Some(item) = b.items.get_cloned(at) else { return }
+            if b.copying { return }
+            let fields: Vec<(str,std.json.Value)> = [("source",loose.text(if b.codex { "codex" } else { "claude" })),("sourcePath",loose.text(item.path)),("targetScope",loose.text(if folder { "workspace" } else { "user" }))]
+            if b.plugin { fields.push(("conversionRequired",loose.flag(item.convert))) }
+            let method = if b.plugin { "cowork/import/plugin" } else { "cowork/import/skill" }
+            s.extensions.bring.problem = ""
+            s.extensions.bring.note = ""
+            s.extensions.bring.copying = s.issue(method,s.here(fields),"","")
         }
     }
 }
 
-fn diagnostics(s: State, mut v: ui.View<Msg>, p: Paint) {
-    line(mut v,match s.link { .Open => "Connected", .Starting => "Connecting…", .Offline => "Disconnected" },p.dim,16.0,1)
-    if s.error != "" { paragraph(mut v,"error",s.error,p.danger) }
-    paragraph(mut v,"description","Cowork runs a local project server. Reconnecting reloads the current chat from the server. Drafts stay in this window.",p.dim)
-    line(mut v,"Pending requests    ${s.pending.len()}",p.text,14.0)
-    line(mut v,"Loaded chats    ${s.chats.len()}",p.text,14.0)
-    line(mut v,"Transcript rows    ${s.feed.rows.len()}",p.text,14.0)
-    if s.running == "" && s.prompt.is_none() && !s.waiting {
-        action(mut v,p,"retry","Reconnect to workspace",.Soft,.Reconnect)
-    }
-    if s.profile_loaded { paragraph(mut v,"saved","Using local desktop preferences.",p.dim,13.0) }
-    if s.previous_exit_unclean {
-        paragraph(mut v,"recovery","The desktop did not close cleanly. Check the latest message in your chat before sending a draft again.",p.danger)
-    }
-    line(mut v,"Diagnostic information",p.text,17.0,1)
-    paragraph(mut v,"export-details","Export counts, application version and connection state. Project names, messages, error text and account details are excluded. No report is sent automatically.",p.dim)
-    action(mut v,p,"export","Save report…",.Soft,.ExportDiagnostics)
+priv fn State.list_brought(mut s: State) {
+    s.serial += 1
+    let stamp = "${s.serial}"
+    s.extensions.bring.stamp = stamp.clone()
+    let b = s.extensions.bring
+    let _ = s.issue("cowork/import/list",s.here([("source",loose.text(if b.codex { "codex" } else { "claude" })),("kind",loose.text(if b.plugin { "plugin" } else { "skill" }))]),"",stamp)
 }
 
-test "extensions turn on or off only for an explicitly selected installed identifier" {
+priv fn State.preview_install(mut s: State) {
+    let i = s.extensions.install
+    let source = s.pages.text("install source").trim()
+    if source == "" || s.link != .Open { return }
+    s.serial += 1
+    let stamp = "${s.serial}"
+    let sent = s.issue(if i.plugin { "cowork/plugins/install/preview" } else { "cowork/skills/install/preview" },
+        s.here([("sourceInput",loose.text(source)),("targetScope",loose.text(i.place()))]),"",stamp)
+    s.extensions.install = Install { plugin: i.plugin, folder: i.folder, asked: source, asked_folder: i.folder, stamp, busy: sent }
+}
+
+/// Whether the preview is about what the dialog says now.
+fn State.install_fresh(s: State) -> bool {
+    let i = s.extensions.install
+    i.asked != "" && i.asked == s.pages.text("install source").trim() && i.asked_folder == i.folder
+}
+
+fn Candidate.good(c: Candidate) -> bool { c.id != "" && c.problems.is_empty() }
+
+fn State.install_ready(s: State) -> bool {
+    let i = s.extensions.install
+    if !i.found || i.busy || !s.install_fresh() { return false }
+    if i.plugin { i.items.count(|c| c.good()) == 1 } else { !i.chosen.is_empty() }
+}
+
+priv fn State.confirm_install(mut s: State) {
+    if !s.install_ready() || s.extensions.changing { return }
+    let i = s.extensions.install
+    let fields: Vec<(str,std.json.Value)> = [("sourceInput",loose.text(i.asked)),("targetScope",loose.text(i.place()))]
+    if !i.plugin { fields.push(("selectedSkillNames",loose.list(texts(i.chosen)))) }
+    let method = if i.plugin { "cowork/plugins/install" } else { "cowork/skills/install" }
+    s.extensions.install.problem = ""
+    s.extensions.changing = s.issue(method,s.here(fields),"","")
+    s.extensions.install.busy = s.extensions.changing
+}
+
+fn State.extension_failed(mut s: State, r: Pending, reason: str) {
+    let why = shorten(reason,600)
+    match r.method {
+        "cowork/plugins/install/preview" | "cowork/skills/install/preview" => { if r.value == s.extensions.install.stamp { s.extensions.install.busy = false; s.extensions.install.problem = why } }
+        "cowork/plugins/install" | "cowork/skills/install" => { s.extensions.changing = false; s.extensions.install.busy = false; s.extensions.install.problem = why }
+        "cowork/plugins/checkUpdate" | "cowork/skills/installation/checkUpdate" => { if r.value == s.extensions.detail.id { s.extensions.detail.checking = false; s.extensions.detail.problem = why } }
+        "cowork/skills/installation/read" => { if r.value == s.extensions.detail.id { s.extensions.detail.text = .Some(""); s.extensions.detail.problem = why } }
+        "cowork/import/list" => { if r.value == s.extensions.bring.stamp { s.extensions.bring.loaded = true; s.extensions.bring.problem = why } }
+        "cowork/import/plugin" | "cowork/import/skill" => { s.extensions.bring.copying = false; s.extensions.bring.problem = why }
+        "cowork/marketplaces/add" | "cowork/marketplaces/detail" => s.extensions.market.problem = why
+        _ => {
+            s.extensions.loading = s.asking(PLUGINS) || s.asking(SKILLS)
+            if !(r.method is "cowork/plugins/catalog/read" | "cowork/skills/catalog/read" | "cowork/marketplaces/read") { s.extensions.changing = false }
+            s.extensions.problem = why
+        }
+    }
+}
+
+fn State.extension_result(mut s: State, r: Pending, reply: std.json.Value) {
+    let event = get(reply,"event")
+    match r.method {
+        "cowork/plugins/install/preview" | "cowork/skills/install/preview" => { if r.value == s.extensions.install.stamp { s.extensions.install.read_preview(get(event,"preview")) }; return }
+        "cowork/plugins/checkUpdate" | "cowork/skills/installation/checkUpdate" => {
+            if r.value != s.extensions.detail.id { return }
+            let found = get(event,"result")
+            s.extensions.detail.checking = false
+            s.extensions.detail.checked = true
+            s.extensions.detail.can_update = get(found,"canUpdate").as_bool() ?? false
+            s.extensions.detail.reason = shorten(string(found,"reason"),600)
+            return
+        }
+        "cowork/skills/installation/read" => { if r.value == s.extensions.detail.id { s.extensions.detail.text = .Some(shorten(string(event,"content"),200000)) }; return }
+        "cowork/import/list" => { if r.value == s.extensions.bring.stamp { s.extensions.bring.read_items(event) }; return }
+        "cowork/marketplaces/detail" => { if r.value == s.extensions.market.id { s.extensions.market.read(get(event,"detail")) }; return }
+        _ => {}
+    }
+    let came = s.adopt_events(reply)
+    match r.method {
+        "cowork/plugins/catalog/read" | "cowork/skills/catalog/read" => { s.extensions.loading = s.asking(PLUGINS) || s.asking(SKILLS); return }
+        "cowork/marketplaces/read" => return
+        "cowork/plugins/install" | "cowork/skills/install" => { if s.pages.ask is .Tool(.Install) { s.pages.ask = .Nothing }; s.extensions.install = Install { folder: s.extensions.install.folder } }
+        "cowork/import/plugin" | "cowork/import/skill" => {
+            s.extensions.bring.copying = false
+            s.extensions.bring.note = "Imported into Cowork. The original stays in place."
+            s.list_brought()
+        }
+        "cowork/marketplaces/add" => { if s.pages.ask is .Tool(.AddMarket) { s.pages.ask = .Nothing } }
+        _ => {}
+    }
+    s.extensions.changing = false
+    // Some answers tell only what the request named. A plugin also brings skills and servers.
+    if !came.contains("plugins_catalog") { s.ask(PLUGINS,s.here([]),"") }
+    if !came.contains("skills_catalog") { s.ask(SKILLS,s.here([]),"") }
+    if r.method.starts_with("cowork/plugins/") && !came.contains("mcp_servers") && s.pages.servers.loaded { s.read_servers() }
+}
+
+/// Takes every list in an answer, and tells which there were.
+priv fn State.adopt_events(mut s: State, reply: std.json.Value) -> Vec<str> {
+    let came: Vec<str> = []
+    let all = loose.items_of(get(reply,"events"))
+    all.push(get(reply,"event"))
+    for e in all {
+        let kind = string(e,"type")
+        match kind {
+            "plugins_catalog" => s.extensions.read_plugins(get(e,"catalog"))
+            "skills_catalog" => s.extensions.read_skills(e)
+            "marketplaces_list" => s.extensions.read_markets(e)
+            "mcp_servers" => s.pages.servers.adopt(e)
+            _ => {}
+        }
+        came.push(kind)
+    }
+    came
+}
+
+priv const MOST_ROWS: u64 = 4096
+
+priv fn by_name(a: str, b: str) -> Ordering { a.lower().cmp(b.lower()) }
+
+priv fn title_of(item: std.json.Value) -> str {
+    let shown = string(get(item,"interface"),"displayName")
+    let name = if shown != "" { shown } else { string(item,"displayName") }
+    shorten(if name != "" { name } else { string(item,"name") },120)
+}
+
+priv fn messages(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in loose.items_of(list) { if out.len() < 20 { let m = if d is .Str { value } { value.clone() } else { string(d,"message") }; if m != "" { out.push(shorten(m,400)) } } }
+    out
+}
+
+fn Registry.read_plugins(mut x: Registry, cat: std.json.Value) {
+    let rows: Vec<Extension> = []
+    for item in loose.items_of(get(cat,"plugins")) {
+        let id = string(item,"id")
+        let .Some(enabled) = get(item,"enabled").as_bool() else { continue }
+        if id == "" || id.len() > 512 || rows.len() >= MOST_ROWS { continue }
+        let skills = loose.items_of(get(item,"skills"))
+        rows.push(Extension {
+            id, title: shorten(string(item,"name"),96), label: title_of(item), scope: shorten(string(item,"scope"),24), enabled,
+            description: shorten(string(item,"description"),600), update: get(item,"updateAvailable").as_bool() ?? false,
+            reason: shorten(string(item,"updateCheckReason"),400), skills: skills.len(), replaced: skills.count(|k| string(k,"replacedBy") != ""),
+            servers: loose.items_of(get(item,"mcpServers")).len(), apps: loose.items_of(get(item,"apps")).len(), problems: messages(get(item,"warnings")),
+        })
+    }
+    rows.sort_by(|a,b| by_name(a.label,b.label))
+    x.plugins = move rows
+    x.plugin_offers = listings(get(cat,"availablePlugins"))
+    x.warnings = messages(get(cat,"warnings"))
+    x.revision += 1
+    x.loaded = true
+}
+
+fn Registry.read_skills(mut x: Registry, event: std.json.Value) {
+    let cat = get(event,"catalog")
+    let rows: Vec<Extension> = []
+    for item in loose.items_of(get(cat,"installations")) {
+        let id = string(item,"installationId")
+        let .Some(enabled) = get(item,"enabled").as_bool() else { continue }
+        if id == "" || id.len() > 512 || rows.len() >= MOST_ROWS { continue }
+        let origin = get(item,"origin")
+        let from = ""
+        for key in ["url","repo","sourcePath"] { if from == "" { from = string(origin,key) } }
+        let plugin = get(item,"plugin")
+        rows.push(Extension {
+            id, title: shorten(string(item,"name"),96), label: title_of(item), scope: shorten(string(item,"scope"),24), enabled,
+            description: shorten(string(item,"description"),600), update: get(item,"updateAvailable").as_bool() ?? false,
+            state: shorten(string(item,"state"),24), writable: get(item,"writable").as_bool() ?? false,
+            owner: shorten(if string(plugin,"displayName") != "" { string(plugin,"displayName") } else { string(plugin,"name") },120),
+            over: shorten(string(item,"shadowedByScope"),24), origin: shorten(from,400), problems: messages(get(item,"diagnostics")),
+        })
+    }
+    rows.sort_by(|a,b| if (a.state == "effective") != (b.state == "effective") { if a.state == "effective" { .Less } else { .Greater } } else { by_name(a.label,b.label) })
+    x.skills = move rows
+    x.skill_offers = listings(get(cat,"availableSkills"))
+    x.blocked = if get(event,"mutationBlocked").as_bool() ?? false { shorten(string(event,"mutationBlockedReason"),400) } else { "" }
+    x.revision += 1
+    x.loaded = true
+}
+
+priv fn listings(list: std.json.Value) -> Vec<Listing> {
+    let out: Vec<Listing> = []
+    for item in loose.items_of(list) {
+        if out.len() >= MOST_ROWS || get(item,"installed").as_bool() == .Some(true) { continue }
+        out.push(Listing { name: title_of(item), description: shorten(string(item,"description"),600), market: title_of(get(item,"marketplace")), source: string(item,"installSource") })
+    }
+    out
+}
+
+fn Registry.read_markets(mut x: Registry, event: std.json.Value) {
+    x.markets.clear()
+    x.markets_read = true
+    for m in loose.items_of(get(event,"marketplaces")) {
+        let id = string(m,"id")
+        if id == "" || x.markets.len() >= 512 { continue }
+        let repo = shorten(string(m,"repo"),200)
+        let name = title_of(m)
+        x.markets.push(Market { id, name: if name == "" { repo.clone() } else { name }, repo, plugins: loose.count_at(m,"pluginCount"), skills: loose.count_at(m,"skillCount"), problem: shorten(string(m,"fetchError"),400) })
+    }
+}
+
+fn Install.read_preview(mut i: Install, v: std.json.Value) {
+    i.busy = false
+    i.found = true
+    i.notes = messages(get(v,"warnings"))
+    i.items.clear()
+    i.chosen.clear()
+    for c in loose.items_of(get(v,"candidates")) {
+        if i.items.len() >= 512 { break }
+        let id = string(c,if i.plugin { "pluginId" } else { "name" })
+        let row = Candidate {
+            name: if string(c,"displayName") != "" { shorten(string(c,"displayName"),120) } else { shorten(id,120) }, id,
+            about: shorten(string(c,"description"),600), path: shorten(string(c,"relativeRootPath"),400), clash: shorten(string(c,"conflictsWithScope"),24),
+            hidden: get(c,if i.plugin { "wouldBePrimary" } else { "wouldBeEffective" }).as_bool() == .Some(false), problems: messages(get(c,"diagnostics")),
+        }
+        if !i.plugin && row.good() { i.chosen.push(row.id.clone()) }
+        i.items.push(move row)
+    }
+}
+
+fn Bring.read_items(mut b: Bring, event: std.json.Value) {
+    b.loaded = true
+    b.home = get(event,"homeExists").as_bool() ?? true
+    b.items.clear()
+    for x in loose.items_of(get(event,"items")) {
+        if b.items.len() >= 2048 { break }
+        let name = title_of(x)
+        b.items.push(BringItem {
+            name: if name == "" { shorten(string(x,"id"),120) } else { name }, about: shorten(string(x,"description"),600), path: string(x,"sourcePath"),
+            convert: get(x,"conversionRequired").as_bool() ?? false, problems: messages(get(x,"diagnostics")),
+            in_library: get(x,"alreadyInstalledGlobal").as_bool() ?? false, in_folder: get(x,"alreadyInstalledWorkspace").as_bool() ?? false,
+        })
+    }
+}
+
+fn MarketPage.read(mut m: MarketPage, v: std.json.Value) {
+    let source = get(v,"source")
+    m.loaded = true
+    m.repo = shorten(string(source,"repo"),200)
+    m.name = title_of(source)
+    if m.name == "" { m.name = if m.repo == "" { shorten(m.id,200) } else { m.repo.clone() } }
+    m.problem = shorten(string(source,"fetchError"),400)
+    m.groups.clear()
+    for (key,title) in [("plugins","Plugins"),("skills","Skills"),("connectors","Connectors")] {
+        let rows: Vec<MarketItem> = []
+        for x in loose.items_of(get(v,key)) {
+            if rows.len() >= MOST_ROWS { break }
+            let lines: Vec<str> = []
+            for name in [string(x,"pluginDisplayName"),string(x,"category")] { if name != "" && lines.is_empty() { lines.push(shorten(name,120)) } }
+            for (list,word) in [("skills","Skills"),("mcpServers","Connectors")] {
+                let names = strings(x,list,256)
+                if !names.is_empty() { lines.push("$word · ${shorten(std.text.join(names,", "),600)}") }
+            }
+            let badge = if get(x,"installed").as_bool() == .Some(true) { if get(x,"enabled").as_bool() == .Some(false) { "Disabled" } else { "Installed" } }
+                else if get(x,"builtIn").as_bool() == .Some(true) { "Built into Cowork" } else { "" }
+            rows.push(MarketItem { name: title_of(x), lines, badge, source: if key == "connectors" { "" } else { string(x,"installSource") } })
+        }
+        if !rows.is_empty() { m.groups.push((title.clone(),move rows)) }
+    }
+}
+
+fn State.skill_names(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.extensions.skills { if e.enabled && !out.contains(e.title) { out.push(e.title.clone()) } }
+    out
+}
+
+test "a plugin switches by its id and scope, and only the newest preview can be installed" {
     let s = State { root: "/Example", link: .Open }
-    let data = std.json.Value.parse(r#"{"event":{"catalog":{"plugins":[{"id":"dev","scope":"workspace","name":"Design","description":"Design notes","enabled":true}],"availablePlugins":[{"id":"other"}]}}}"#)?
-    s.extensions.revision = 12
-    s.extension_result(Pending { method: "cowork/plugins/catalog/read", value: "12" },data)
-    assert s.extensions.plugins.len() == 1
-    s.toggle_extension(ExtensionEdit { plugin: true, at: 0, enabled: false, stamp: 11 })
-    assert s.effects.is_empty()
-    s.toggle_extension(ExtensionEdit { plugin: true, at: 0, enabled: false, stamp: 12 })
+    s.extension_result(Pending { method: "cowork/plugins/catalog/read" },std.json.Value.parse(r#"{"event":{"type":"plugins_catalog","catalog":{"plugins":[{"id":"dev","scope":"workspace","name":"Design","description":"Design notes","enabled":true}],"availablePlugins":[{"id":"other","name":"other"}]}}}"#)?)
+    assert s.extensions.plugins.len() == 1 && s.extensions.plugin_offers.len() == 1 && s.effects.is_empty()
+    s.act(.Set(.Tool(.Switch { plugin: true, at: 0 })))
+    s.act(.Set(.Tool(.Switch { plugin: true, at: 0 })))
     assert s.effects.len() == 1
     let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
-    assert frame.contains("cowork/plugins/disable")
-    assert !frame.contains("other")
+    assert frame.contains("cowork/plugins/disable") && frame.contains(r#""pluginId":"dev""#) && frame.contains(r#""scope":"workspace""#)
+    s.act(.Set(.Tool(.Install { plugin: false, source: "a/b" })))
+    let old = s.extensions.install.stamp.clone()
+    s.pages.reset_text("install source","c/d")
+    s.act(.Set(.Tool(.Preview)))
+    let preview = std.json.Value.parse(r#"{"event":{"preview":{"warnings":[],"candidates":[{"name":"good","diagnostics":[]},{"name":"bad","diagnostics":[{"code":"x","severity":"error","message":"No description."}]}]}}}"#)?
+    s.extension_result(Pending { method: "cowork/skills/install/preview", value: old },preview)
+    assert !s.install_ready()
+    s.extension_result(Pending { method: "cowork/skills/install/preview", value: s.extensions.install.stamp.clone() },preview)
+    assert s.install_ready() && s.extensions.install.chosen == ["good"]
+    s.act(.Set(.Tool(.Folder(true))))
+    assert !s.install_ready()
 }

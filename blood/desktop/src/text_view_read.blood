@@ -1,0 +1,281 @@
+/// Reads source code, plain text and Markdown into parts for the preview. It runs on the worker, as a file can be long.
+namespace desktop
+
+/// Rust shows this much of a file, and this many lines of code.
+priv const TEXT_BYTES: u64 = 512 * 1024
+priv const CODE_LINES: u64 = 10_000
+/// How far a list goes in, and a quote.
+const LIST_STEP: f32 = 32.0
+const QUOTE_STEP: f32 = 14.5
+
+/// Which letters a stretch of text has.
+@derive(Copy,Eq)
+enum TextCut { Body, Strong, Slant, Code }
+
+/// A stretch of a part in one style. `link` counts from 1.
+@derive(Copy)
+struct TextBit { from: u64, to: u64, cut: TextCut = .Body, ink: TextInk = .Plain, link: u64 = 0, is_struck: bool = false, has_ground: bool = false }
+
+@derive(Copy,Eq)
+enum TextKind { Paragraph, Heading(u64), Code, Cell, Rule, Picture }
+
+/// Text that is chosen, copied and searched as one. The lines of code are one part.
+struct TextPart {
+    kind: TextKind = .Paragraph,
+    text: str = "",
+    /// Empty for text in one style.
+    bits: Vec<TextBit> = [],
+    left: f32 = 0.0,
+    /// The room above and below.
+    above: f32 = 0.0, below: f32 = 12.0,
+    /// Where the bars of quotes stand.
+    bars: Vec<f32> = [],
+    /// The bullet or number of a list item.
+    mark: str = "",
+    task: Option<bool> = .None,
+    /// The table of a cell, from 1, and its place in it.
+    table: u64 = 0, line: u64 = 0, column: u64 = 0,
+    /// Where a picture is.
+    source: str = "",
+}
+
+struct TextTable { columns: Vec<markdown.Alignment>, first: u64, end: u64 = 0, lines: u64 = 0 }
+
+/// What the worker makes of a file.
+struct TextRead {
+    is_markdown: bool = false,
+    /// Code has numbers in front of its lines, and long lines don't wrap.
+    is_code: bool = false,
+    parts: Vec<TextPart> = [],
+    tables: Vec<TextTable> = [],
+    links: Vec<str> = [],
+    lines: u64 = 0,
+    /// Lines or bytes are missing at the end.
+    is_short: bool = false, is_cut: bool = false,
+}
+
+fn read_text(path: str, source: str) -> TextRead {
+    let end = source.floor_char_boundary(std.num.min(source.len(),TEXT_BYTES))
+    let is_cut = end < source.len()
+    if format(path) is .Markdown {
+        let read = read_markdown(source[..end].clone())
+        read.is_cut = is_cut
+        return read
+    }
+    let read = TextRead { is_cut }
+    let family = code_family(path)
+    let to = end
+    if family.is_some() {
+        let at: u64 = 0
+        while at < end {
+            if source.byte(at) == '\n' { read.lines += 1; if read.lines == CODE_LINES { to = at; break } }
+            at += 1
+        }
+        read.is_short = to+1 < end
+        if to == end { read.lines += 1 }
+        read.is_code = true
+    }
+    let text: str = source[..to].clone()
+    let bits: Vec<TextBit> = if family is .Some(f) { color_code(text,f) } else { [] }
+    read.parts.push(TextPart { kind: .Code, text, bits, below: 0.0 })
+    read
+}
+
+@derive(Copy)
+priv struct TextList { next: Option<u64>, is_loose: bool = false }
+
+priv struct MarkdownPen {
+    read: TextRead = TextRead { is_markdown: true },
+    now: TextPart = TextPart {},
+    lists: Vec<TextList> = [],
+    quotes: Vec<f32> = [],
+    strong: u64 = 0, slant: u64 = 0, struck: u64 = 0, link: u64 = 0,
+    /// The bullet that the next part gets.
+    mark: str = "",
+    task: Option<bool> = .None,
+    /// The language of a block of code.
+    code: Option<str> = .None,
+    html: str = "",
+    line: u64 = 0, column: u64 = 0,
+    /// The address of a picture, whose text is what shows without it.
+    picture: str = "",
+}
+
+fn read_markdown(text: str) -> TextRead {
+    let doc = markdown.read(text)
+    let pen = MarkdownPen {}
+    for event in doc.events {
+        match event {
+            .Start(tag) => pen.start(doc,tag)
+            .End(tag) => pen.end(tag)
+            .Text(span) => pen.write(doc.text_of(span),.Body)
+            .Code(span) => pen.write(doc.text_of(span),.Code)
+            .Html(span) => pen.html.push(doc.text_of(span))
+            .InlineHtml(span) => if doc.text_of(span).to_owned().lower().starts_with("<br") { pen.write("\n",.Body) }
+            .SoftBreak => pen.write(" ",.Body)
+            .HardBreak => pen.write("\n",.Body)
+            .Rule => { pen.close(); pen.read.parts.push(TextPart { kind: .Rule, left: pen.left(), above: 32.0, below: 32.0, bars: pen.quotes.clone() }) }
+            .TaskListMarker(done) => pen.task = .Some(done)
+            _ => {}
+        }
+    }
+    pen.close()
+    let read = move pen.read
+    if !read.parts.is_empty() { read.parts[0].above = 0.0 }
+    read
+}
+
+/// Deeper levels stay where this one is.
+priv const LEVELS: u64 = 12
+
+priv fn MarkdownPen.left(m: MarkdownPen) -> f32 { std.num.min(m.lists.len(),LEVELS).to_f32()*LIST_STEP+std.num.min(m.quotes.len(),LEVELS).to_f32()*QUOTE_STEP }
+priv fn MarkdownPen.bars(m: MarkdownPen) -> Vec<f32> { m.quotes.slice(0,std.num.min(m.quotes.len(),LEVELS)) }
+
+priv fn MarkdownPen.write(mut m: MarkdownPen, words: view str, cut: TextCut) {
+    let from = m.now.text.len()
+    m.now.text.push(words)
+    let to = m.now.text.len()
+    if m.code.is_some() { return }
+    let is_code = cut == .Code
+    let bit = TextBit {
+        from, to, link: m.link, is_struck: m.struck > 0, has_ground: is_code,
+        cut: if is_code { .Code } else if m.strong > 0 { .Strong } else if m.slant > 0 { .Slant } else { .Body },
+        ink: if m.link > 0 { .Link } else if m.quotes.is_empty() { .Plain } else { .Dim },
+    }
+    let n = m.now.bits.len()
+    if n > 0 {
+        let last = m.now.bits[n-1]
+        if last.link == bit.link && last.cut == bit.cut && last.ink == bit.ink && last.is_struck == bit.is_struck && !is_code { m.now.bits[n-1].to = to; return }
+    }
+    m.now.bits.push(bit)
+}
+
+/// Ends the part that is being written, if there is anything in it.
+priv fn MarkdownPen.close(mut m: MarkdownPen) {
+    let part = std.mem.replace(mut m.now,TextPart {})
+    let is_task = m.task.is_some()
+    if part.text.trim_view().is_empty() && !(part.kind is .Code) && !is_task { return }
+    part.left = m.left()
+    part.bars = m.bars()
+    part.mark = std.mem.take(mut m.mark)
+    part.task = std.mem.take(mut m.task)
+    if part.kind is .Paragraph && !m.lists.is_empty() { let gap: f32 = if m.lists[m.lists.len()-1].is_loose { 8.0 } else { 4.0 }; part.above = gap; part.below = gap }
+    m.read.parts.push(move part)
+}
+
+priv fn MarkdownPen.start(mut m: MarkdownPen, doc: markdown.Document, tag: markdown.Tag) {
+    match tag {
+        .Paragraph => { m.close(); if !m.lists.is_empty() { let n = m.lists.len(); m.lists[n-1].is_loose = true } }
+        .Heading(level) => {
+            m.close()
+            let (above,below): (f32,f32) = match level { 1 => (28.0,12.0), 2 => (24.0,10.0), _ => (20.0,8.0) }
+            m.now = TextPart { kind: .Heading(level.to_u64()), above, below }
+        }
+        .BlockQuote => { m.close(); let at = m.left(); m.quotes.push(at) }
+        .List(first) => { m.close(); m.lists.push(TextList { next: first }) }
+        .Item => {
+            m.close()
+            let n = m.lists.len()
+            if n == 0 { return }
+            m.mark = if m.lists[n-1].next is .Some(i) { m.lists[n-1].next = .Some(i.saturating_add(1)); "$i." } else { "•" }
+        }
+        .FencedCode(span) => {
+            m.close()
+            m.code = .Some(std.text.split_whitespace(doc.text_of(span).to_owned()).get_cloned(0) ?? "")
+            m.now = TextPart { kind: .Code, above: 8.0 }
+        }
+        .IndentedCode => { m.close(); m.code = .Some(""); m.now = TextPart { kind: .Code, above: 8.0 } }
+        .HtmlBlock => { m.close(); m.html = "" }
+        .Table(columns) => { m.close(); m.line = 0; m.read.tables.push(TextTable { columns: doc.alignments_of(columns).to_vec(), first: m.read.parts.len() }) }
+        .TableHead | .TableRow => m.column = 0
+        .TableCell => m.now = TextPart { kind: .Cell }
+        .Strong => m.strong += 1
+        .Emphasis => m.slant += 1
+        .Strikethrough => m.struck += 1
+        .Link(target) => {
+            let address = doc.text_of(target.address).to_owned()
+            if address != "" && address.len() <= 4096 { m.read.links.push(address); m.link = m.read.links.len() }
+        }
+        .Image(target) => {
+            let address = doc.text_of(target.address).to_owned()
+            // In a cell and in a link only its words show.
+            if address == "" || m.link > 0 || m.now.kind is .Cell | .Heading(_) { return }
+            m.close()
+            m.picture = address
+        }
+        _ => {}
+    }
+}
+
+priv fn MarkdownPen.end(mut m: MarkdownPen, tag: markdown.TagEnd) {
+    match tag {
+        .Paragraph | .Heading(_) | .Item => m.close()
+        .BlockQuote => { m.close(); m.quotes.truncate(m.quotes.len().saturating_sub(1)) }
+        .List(_) => {
+            m.close()
+            m.lists.truncate(m.lists.len().saturating_sub(1))
+            if m.lists.is_empty() && !m.read.parts.is_empty() { let n = m.read.parts.len(); m.read.parts[n-1].below = 12.0 }
+        }
+        .CodeBlock => {
+            let language = std.mem.take(mut m.code) ?? ""
+            if m.now.text.ends_with("\n") { m.now.text = m.now.text[..m.now.text.len()-1].clone() }
+            if language != "" { m.now.bits = color_code(m.now.text,family_of(language.lower())) }
+            m.close()
+        }
+        .HtmlBlock => { let words = without_tags(std.mem.take(mut m.html)); if !words.trim_view().is_empty() { m.write(words.trim(),.Body) }; m.close() }
+        .TableCell => {
+            let cell = std.mem.replace(mut m.now,TextPart {})
+            cell.table = m.read.tables.len()
+            cell.line = m.line
+            cell.column = m.column
+            m.column += 1
+            if m.line == 0 { for bit in mut cell.bits { if bit.cut == .Body { bit.cut = .Strong } } }
+            m.read.parts.push(move cell)
+        }
+        .TableHead | .TableRow => m.line += 1
+        .Table => {
+            let n = m.read.tables.len()
+            if n == 0 { return }
+            m.read.tables[n-1].end = m.read.parts.len()
+            m.read.tables[n-1].lines = m.line
+        }
+        .Strong => m.strong = m.strong.saturating_sub(1)
+        .Emphasis => m.slant = m.slant.saturating_sub(1)
+        .Strikethrough => m.struck = m.struck.saturating_sub(1)
+        .Link => m.link = 0
+        .Image => if m.picture != "" {
+            let part = std.mem.replace(mut m.now,TextPart {})
+            m.read.parts.push(TextPart { kind: .Picture, text: move part.text, left: m.left(), above: 12.0, below: 12.0, bars: m.bars(), source: std.mem.take(mut m.picture) })
+        }
+        _ => {}
+    }
+}
+
+/// The words of HTML. Nothing in it runs.
+priv fn without_tags(html: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < html.len() {
+        let open = (try html.find_from("<",at)).ok() ?? html.len()
+        out.push(html[at..open])
+        if open == html.len() { break }
+        let rest: str = if html[open..].starts_with("<!--") { "-->" } else { ">" }
+        at = if (try html.find_from(rest,open)).ok() is .Some(end) { end+rest.len() } else { html.len() }
+    }
+    out
+}
+
+/// The name of a heading in links to it, as GitHub makes it.
+fn heading_name(words: str) -> str {
+    let out = ""
+    let low = words.lower()
+    let at: u64 = 0
+    while at < low.len() {
+        let to = at+1
+        while to < low.len() && !low.is_char_boundary(to) { to += 1 }
+        let b = low.byte(at)
+        if b == ' ' { out.push("-") } else if b is '-' | '_' || b >= 128 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') { out.push(low[at..to]) }
+        at = to
+    }
+    out
+}

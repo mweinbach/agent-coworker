@@ -6,15 +6,25 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "pdf", source: .Blood }
+        Dep { name: "pdf_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_parts" }
         Dep { name: "updater", caps: [.Fs] }
         Dep { name: "svg" }
         Dep { name: "office_previews" }
+        Dep { name: "doc_edit" }
         Dep { name: "doc_files" }
         Dep { name: "doc_layout" }
+        Dep { name: "doc_session" }
+        Dep { name: "documents" }
         Dep { name: "slide_files" }
         Dep { name: "slide_layout" }
+        Dep { name: "slide_edit" }
+        Dep { name: "slide_motion" }
+        Dep { name: "slide_shows" }
+        Dep { name: "presentations" }
+        Dep { name: "system_fonts", caps: [.Fs] }
         Dep { name: "workbooks" }
         Dep { name: "drawing" }
         Dep { name: "drawing_fonts" }
@@ -25,6 +35,7 @@ Package {
         Dep { name: "sheet_edit" }
         Dep { name: "sheet_formulas" }
         Dep { name: "office_files" }
+        Dep { name: "office_html" }
         Dep { name: "image" }
         Dep { name: "visualization" }
         Dep { name: "js_compile" }

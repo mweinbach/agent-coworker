@@ -6,13 +6,13 @@ namespace desktop
 enum Page { Chat, Search, Settings, Files, Preview, Models, Workspace, Activity, Palette, Onboarding, Progress, Projects }
 
 @derive(Copy, Eq)
-enum Section { Connectors, ProtocolServers, General, Models, Tools, Defaults, Memory, Access, Backups, Chats, Usage, Privacy, Desktop, Updates, Experiments, Diagnostics, Agents }
+enum Section { Models, Tools, Defaults, Memory, Access, Backups, Chats, Usage, Privacy, Desktop, Updates, Experiments, Diagnostics, Agents }
 
 @derive(Copy, Eq)
 enum Link { Offline, Starting, Open }
 
 @derive(Copy, Eq)
-enum Input { NewMemory, Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress, BackupFilter, FindModel }
+enum Input { Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress, BackupFilter, FindModel }
 
 @derive(Copy,Eq)
 enum Mode { Main, Quick, Utility, Thread }
@@ -41,9 +41,12 @@ struct State {
     endpoint: str = "",
     link: Link = .Offline,
     screen: Page = .Chat,
-    settings: Section = .General,
+    settings: Section = .Models,
+    pages: Pages = Pages {},
     importer: ConversationImport = ConversationImport {},
     backups: BackupPanel = BackupPanel {},
+    slides: Slides = Slides {},
+    decks: Decks = Decks {},
     remote: RemoteAccess = RemoteAccess {},
     next_mobile_host: str = "",
     phone_relay: Option<client.Relay> = .None,
@@ -61,6 +64,8 @@ struct State {
     error: str = "",
     info: str = "",
     quit: bool = false,
+    /// Bring the window to the front.
+    raise: bool = false,
     verifying_exit: bool = false,
     discard_requested: bool = false,
     reconnect: bool = false,
@@ -72,8 +77,6 @@ struct State {
     active: str = "",
     title: str = "New chat",
     chats: Vec<Chat> = [],
-    resources: Catalog = Catalog {},
-    memory_draft: ui.TextField = ui.TextField {},
     extensions: Registry = Registry {},
     notify: bool = false,
     projects: Vec<str> = [],
@@ -81,6 +84,10 @@ struct State {
     feed: Feed = Feed {},
     browser: Browser = Browser {},
     preview: Document = Document {},
+    word: WordView = WordView {},
+    pdf: PdfView = PdfView {},
+    shots_of_text: TextShots = TextShots {},
+    opening: Opening = Opening {},
     reading: Option<ReadMessage> = .None,
     copy_request: Option<str> = .None,
     chat: ChatView = ChatView {},
@@ -107,7 +114,7 @@ struct State {
     model_input: ui.TextField = ui.TextField {},
     next_provider: str = "",
     next_model: str = "",
-    behavior: Behavior = Behavior {},
+    defaults: Defaults = Defaults {},
     model: str = "",
     provider: str = "",
     choices: Vec<Model> = [],
@@ -163,8 +170,6 @@ struct Chat {
 }
 
 struct Draft { text: str, files: Vec<str>, mentions: Vec<Mention> = [] }
-
-struct Provider { id: str, name: str, model: str, status: str, ready: bool }
 
 struct Model {
     id: str,
@@ -227,18 +232,24 @@ enum Effect {
     CheckRelease,
     OpenUrl(str),
     SaveCopy,
+    ReadLook, ReadZone, SaveReport, OpenLogs,
+    WordSaveAs, WordPicture,
+    WritePdf(PdfWrite),
     Reveal(str), OpenFile(str), Trash(str), RenameFile(str,str),
 }
 
 enum Msg {
+    Set(SettingAction),
+    Word(WordAction), Pdf(PdfAction), Reading(TextAction), Picture(PictureAction), StopOpening,
     Window(WindowAction),
     Popup(PopupAction), Chrome(ChromeAction), Rail(RailAction), File(FileAction),
     Chat(ChatAction), Model(ModelAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
+    Slides(SlidesAction),
     Usage(UsageAction),
-    Behavior(BehaviorEdit), InheritModel,
+    InheritModel,
     Remote(RemoteAction),
     RetryTool(RowKey), InspectText(RowKey), InspectChart(ChartKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
     UndoFile, RedoFile, PagePreview, ReturnToEditor, FitPage(bool),
@@ -246,9 +257,8 @@ enum Msg {
     ConfirmClose, KeepOpen, DiscardPreview, KeepPreview, ResolveTurn,
     Command(str), Mention(str,str,u64), Unmention(u64),
     InsertLine, JumpLine(bool), JoinLine, PasteLines, ReadDraft,
-    ReloadResources, RequestChange(u64,u64), ApplyChange(u64,u64), CancelChange, CreateMemory,
     Grant(str,str), SignOut(str), ContinueAuth, CancelAuth, RefreshModels,
-    ExportDiagnostics, ExtensionCatalog, ToggleExtension(ExtensionEdit), Notifications, TestNotification,
+    ExportDiagnostics, Notifications, TestNotification,
     ClearProjects, KeepProjects, Startup,
     Draft(ui.FieldChange), Text { input: Input, value: str }, Error(str), New, Sidebar, Inspector,
     Drawer, StepResult(bool), ChooseResult(u64),
@@ -272,6 +282,21 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         update(mut s,move picked,mut cmds)
         return
     }
+    if msg is .Word(_) {
+        let .Word(action) = move msg else { return }
+        word_update(mut s,move action,mut cmds)
+        return
+    }
+    if msg is .Pdf(_) {
+        let .Pdf(action) = move msg else { return }
+        pdf_update(mut s,move action,mut cmds)
+        return
+    }
+    if msg is .Reading(_) {
+        let .Reading(action) = move msg else { return }
+        text_update(mut s,move action,mut cmds)
+        return
+    }
     let copied = s.chat.copied.clone()
     let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     let looks = msg is .Chat(.Look(.Open(_,_),_))
@@ -285,11 +310,12 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if compose && s.screen == .Chat {
         cmds.focus(composer_key(s.active == "" && s.feed.rows.is_empty()))
     }
+    if s.slides.focus == .Stage { s.slides.focus = .Stay; cmds.focus(s.slides.stage_key()) }
 }
 
 fn State.act(mut s: State, move msg: Msg) {
     // Text goes to the fields of a popup too, and the model pop-up closes itself.
-    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. } | .Model(_) | .Rail(.Breakdown)) { s.popup = Popup {} }
+    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. } | .Model(_) | .Rail(.Breakdown)) && !(msg is .Word(a) && a.keeps_popup()) { s.popup = Popup {} }
     if s.chrome.sheet.is_open() && !s.sheet_keeps(msg) { s.chrome.sheet = .None }
     if s.backups.writing() && msg is .Workspace(_) | .QuickSpace | .Reconnect | .Send | .Retry | .RetryTool(_) | .SaveCopy {
         s.error = "Wait for the backup operation to finish first."
@@ -309,6 +335,12 @@ fn State.act(mut s: State, move msg: Msg) {
     }
     if s.for_helper(msg) { s.helper_act(move msg); return }
     match move msg {
+        .Set(action) => s.setting_action(move action)
+        .Word(action) => s.word_action(move action)
+        .Pdf(action) => s.pdf_action(move action)
+        .Reading(action) => s.text_action(move action)
+        .Picture(action) => s.picture_action(action)
+        .StopOpening => s.stop_opening()
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
         .Chrome(action) => s.chrome_action(move action)
         .Window(action) => s.window_action(move action)
@@ -324,6 +356,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .StarterFiles(paths) => s.set_starter_files(paths)
         .ConversationImport(action) => s.import_action(move action)
         .Backup(action) => s.backup_action(move action)
+        .Slides(action) => s.slides_action(move action)
         .Usage(action) => s.usage_action(move action)
         .Remote(action) => s.remote_action(move action)
         .Error(error) => s.error = move error
@@ -373,8 +406,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .CommitEdit => s.commit_edit()
         .UndoFile => s.undo_edit(false)
         .RedoFile => s.undo_edit(true)
-        .SaveCopy => if s.flush_editor() && s.preview.can_save() { s.effects.push(.SaveCopy) }
-        .CloseFile => if s.preview.layout.is_some() { s.preview.close_layout() } else if s.preview.path != "" { let path = s.preview.path.clone(); s.act(.Rail(.Close(.File(path)))) }
+        .SaveCopy => if s.pdf_open() { s.save_pdf(false) } else if s.word_open() { s.word_action(.File(.SaveAs)) } else if s.flush_editor() && s.preview.can_save() { s.effects.push(.SaveCopy) }
+        .CloseFile => if s.preview.layout.is_some() { s.preview.close_layout() } else if s.open_path() != "" { let path = s.open_path(); s.act(.Rail(.Close(.File(path)))) }
         .ResetFile => {
             if s.file_edited() { s.discard_requested = true }
             else { s.forget_preview() }
@@ -399,7 +432,10 @@ fn State.act(mut s: State, move msg: Msg) {
             s.show_topics = false
             s.disconnect_for = ""
             s.screen = .Settings
-            s.settings = tab
+            s.settings = if s.has_section(tab) { tab } else { .Models }
+            s.pages.list_open = false
+            s.pages.ask = .Nothing
+            s.pages.wipe_secrets()
             s.load_section()
         }
         .New => { s.mode = if s.mode is .Thread { .Main } else { s.mode }; s.select("") }
@@ -430,7 +466,6 @@ fn State.act(mut s: State, move msg: Msg) {
             match input {
                 .BackupFilter => s.filter_backups(value)
                 .Search | .Find => { s.query.set(value); s.highlighted = 0 }
-                .NewMemory => s.memory_draft.set(value)
                 .Answer => s.answer.set(value)
                 .Path => s.enter_project_path(value)
                 .Title | .Name => s.rename.set(value)
@@ -455,7 +490,6 @@ fn State.act(mut s: State, move msg: Msg) {
         .ToggleArchived => s.show_archived = !s.show_archived
         .ChooseFolder => if !s.effects.any(|e| e is .Folder) { s.effects.push(.Folder) }
         .Workspace(path) => s.change_project(path,false)
-        .Behavior(edit) => s.behavior_change(move edit)
         .InheritModel => {
             s.next_model = ""
             s.next_provider = ""
@@ -483,8 +517,6 @@ fn State.act(mut s: State, move msg: Msg) {
             s.effects.push(.Remember)
         }
         .ExportDiagnostics => s.effects.push(.SaveDiagnostics)
-        .ExtensionCatalog => s.read_extensions()
-        .ToggleExtension(edit) => s.toggle_extension(edit)
         .Notifications => { s.notify = !s.notify; s.effects.push(.Remember) }
         .TestNotification => if s.notify { s.effects.push(.Notify) }
         .ClearProjects => { s.projects.clear(); s.effects.push(.Remember) }
@@ -498,13 +530,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .SignOut(provider) => s.disconnect_provider(provider)
         .ContinueAuth => s.continue_challenge()
         .CancelAuth => { if !s.pending_auth { s.challenge = .None; s.disconnect_for = "" } }
-        .ReloadResources => s.read_resources()
-        .RequestChange(stamp,at) => s.ask_change(stamp,at)
-        .ApplyChange(stamp,at) => s.apply_change(stamp,at)
-        .CancelChange => s.resources.confirmation = .None
-        .CreateMemory => s.create_memory()
         .RefreshModels => s.study_models()
-        .Theme(dark) => { s.dark = dark; s.lend_look(); s.effects.push(.Remember) }
+        .Theme(dark) => s.setting_action(.Theme(if dark { .Dark } else { .Light }))
         .Accent(accent) => { s.accent = accent; s.lend_look(); s.effects.push(.Remember) }
         .Contrast => { s.contrast = !s.contrast; s.lend_look(); s.effects.push(.Remember) }
         .SettingsSave => s.effects.push(.Remember)
@@ -533,7 +560,7 @@ fn State.act(mut s: State, move msg: Msg) {
 
 fn State.change_project(mut s: State, path: str, quick: bool) {
     if s.pending_auth { s.error = "Complete the account action before switching folders."; return }
-    if s.saving.is_some() { s.error = "Finish saving the copy before changing projects."; return }
+    if s.is_saving() { s.error = "Finish saving before changing projects."; return }
     if !s.flush_editor() { return }
     if s.pending_file_changes() { s.error = "Save a copy or discard your local file edits first."; return }
     if !project_path(path) {
@@ -558,19 +585,16 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
         s.effects.push(.Remember)
         return
     }
-    if !s.memory_draft.value.trim_view().is_empty() {
-        s.error = "Save or clear your memory draft before changing projects."
-        return
-    }
     if !s.remember_draft() { return }
     s.reset_send()
     s.generation += 1
     s.keep_elsewhere()
     s.root = path.clone()
+    s.forget_shots()
     s.shots.clear()
     s.chat.picture = .None
     s.helper.clear()
-    s.behavior = Behavior {}
+    s.defaults = Defaults {}
     if !quick { s.quick_send = .None }
     s.reset_setup_models()
     s.starter_files.clear()
@@ -578,7 +602,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     if !quick { s.track_project(s.root) }
     s.screen = if setup { .Onboarding } else { .Chat }
     s.active = ""
-    s.usage = UsageBook {}
+    s.usage.switch_chat("")
     s.for_next_chat()
     s.chats = s.chrome.elsewhere.remove(if quick { "" } else { path.clone() }) ?? []
     s.chat_range = ChatRange {}
@@ -589,13 +613,15 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.chrome.rail = [.Files]
     s.chrome.tab = .Files
     s.chrome.parked.clear()
+    s.drop_all_slides()
     s.show_archived = false
     s.backups = BackupPanel {}
     s.extensions = Registry {}
-    s.resources = Catalog {}
-    s.memory_draft.set("")
+    s.pages.servers = ServersPage {}
+    s.pages.memory = MemoryPage {}
     s.reading = .None
     s.copy_request = .None
+    s.close_all_pages()
     s.preview = Document {}
     s.live = LiveBlocks {}
     s.challenge = .None

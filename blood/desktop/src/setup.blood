@@ -101,6 +101,7 @@ fn State.setup_accepts(s: State, msg: Msg) -> bool {
         .Reconnect => (s.setup_workspace() || s.setup.return_page.is_some()) && s.link == .Offline
         .ContinueAuth | .CancelAuth => s.setup.step == 2
         .OpenUrl(url) => s.setup.step == 2 && s.challenge is .Some(c) && c.url != "" && c.url == url
+        .Set(a) => a is .Seen(_) | .SystemLook(_) | .Zone(_) || (s.setup.step == 2 && a is .Typing(_) | .Type { .. } | .Reveal(_))
         .RefreshModels => s.setup.step is 2 | 3
         .SetupModel(_) => s.setup.step is 2 | 3
         .InheritModel => s.setup.step == 3 && s.setup_models.ticket == ""
@@ -122,6 +123,7 @@ fn State.setup_action(mut s: State, move action: SetupAction) {
         }
         return
     }
+    s.pages.wipe_secrets()
     let step = s.setup.step
     if s.setup_models.requested.is_some() {
         if action is .Close | .Back { s.setup_models.requested = .None }

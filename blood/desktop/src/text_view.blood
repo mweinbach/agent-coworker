@@ -1,0 +1,585 @@
+/// The preview of source code, plain text and Markdown: what shows, what is chosen, and what the user does with it. As Rust's
+/// `views/preview/documents.rs`, with searching, zoom and links to headings on top.
+namespace desktop
+
+/// More hits than this are not counted.
+const TEXT_HITS: u64 = 10_000
+
+/// A place between two letters.
+@derive(Copy,Eq)
+struct TextPlace { part: u64, at: u64 }
+
+@derive(Copy,Eq)
+struct TextRange { from: TextPlace, to: TextPlace }
+
+@derive(Copy)
+struct TextHit { part: u64, from: u64, to: u64 }
+
+struct TextFind { words: str = "", hits: Vec<TextHit> = [], at: u64 = 0 }
+
+/// A press of the pointer that isn't over yet. `anchor` is what it chose first.
+@derive(Copy)
+struct TextPress { x: f32, y: f32, grain: u32, anchor: TextRange, is_moved: bool }
+
+/// Where the top of the view was, to go on there after the lines broke anew.
+@derive(Copy)
+struct TextAnchor { place: TextPlace, into: f64 }
+
+/// What a stretch of a line is washed with.
+@derive(Copy)
+struct TextWash { x: f32, w: f32, kind: MarkKind }
+
+/// A line that shows.
+struct TextLine { index: u64, row: TextRow, pieces: Vec<TextPiece>, washes: Vec<TextWash> = [] }
+
+enum TextAction {
+    Press { x: f32, y: f32, clicks: u32, extends: bool }, Drag { x: f32, y: f32 }, Release, Hover(u64),
+    /// `sway` is the box under the pointer, from 1.
+    Scroll { dx: f32, dy: f32, sway: u64 }, ScrollTo(f32), Turn(f32), Edge(bool),
+    All, Copy, CopyPart(u64), Find(PdfFindStep), Words(str), Escape, Refocus,
+}
+
+struct TextPane {
+    read: TextRead = TextRead {},
+    /// The folder of the file, for links and pictures.
+    folder: str = "",
+    pane: ui.Size = ui.Size { w: 0.0, h: 0.0 },
+    zoom: i32 = 100,
+    layout: TextLayout = TextLayout {},
+    widths: TextWidths = TextWidths {},
+    top: f64 = 0.0,
+    anchor: Option<TextAnchor> = .None,
+    /// How far each box went sideways, by its first part.
+    pans: std.BTreeMap<u64,f32> = std.BTreeMap.new(),
+    lines: Vec<TextLine> = [],
+    /// The lines that show are the right ones.
+    is_drawn: bool = false,
+    range: Option<TextRange> = .None,
+    press: Option<TextPress> = .None,
+    find: Option<TextFind> = .None,
+    /// The link under the pointer, from 1.
+    link: u64 = 0,
+    /// A place to bring into view once its line is known.
+    wanted: Option<TextPlace> = .None,
+    /// Presses wait for the window, which knows how wide letters are.
+    todo: Vec<TextAction> = [],
+}
+
+/// Whether the open file shows as text.
+fn State.text_open(s: State) -> bool { s.preview.kind is .Plain | .Markdown && s.preview.path != "" && !s.word_shows() }
+
+fn TextPane.new(path: str, source: str) -> TextPane {
+    TextPane { read: read_text(path,source), folder: std.path.parent(path) ?? "" }
+}
+
+/// Goes on where the file was before it was read again.
+fn TextPane.keep_place(mut t: TextPane, old: TextPane) {
+    t.pane = old.pane
+    t.zoom = old.zoom
+    t.anchor = old.top_place()
+    t.pans = old.pans.clone()
+    if old.find is .Some(find) { t.search(find.words); if t.find is .Some(now) && find.at < now.hits.len() { let f = std.mem.take(mut t.find) ?? TextFind {}; f.at = find.at; t.find = .Some(move f) }; t.wanted = .None }
+}
+
+/// The first line that shows.
+fn TextPane.top_place(t: TextPane) -> Option<TextAnchor> {
+    if t.top <= 0.0 || t.layout.rows.is_empty() { return t.anchor }
+    let i = std.num.min(t.layout.first_row(t.top),t.layout.rows.len()-1)
+    let row = t.layout.rows[i]
+    .Some(TextAnchor { place: TextPlace { part: row.part, at: row.from }, into: t.top-row.top })
+}
+
+/// The first line whose bottom is below `y`.
+fn TextLayout.first_row(l: TextLayout, y: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = l.rows.len()
+    let above = y-l.tallest.to_f64()
+    while lo < hi { let mid = (lo+hi)/2; if l.rows[mid].top <= above { lo = mid+1 } else { hi = mid } }
+    while lo < l.rows.len() && l.rows[lo].top+l.rows[lo].height.to_f64() <= y { lo += 1 }
+    lo
+}
+
+fn TextPane.whole(t: TextPane) -> f64 { t.layout.height+(if t.read.is_cut { 28.0 } else { 0.0 })+TEXT_PAD }
+
+priv fn TextPane.settle(mut t: TextPane) {
+    t.top = std.num.clamp(t.top,0.0,std.num.max(t.whole()-t.pane.h.to_f64(),0.0))
+    t.is_drawn = false
+}
+
+fn TextPane.pan_of(t: TextPane, sway: u64) -> f32 {
+    if sway == 0 || sway > t.layout.sways.len() { return 0.0 }
+    let box = t.layout.sways[sway-1]
+    std.num.clamp(t.pans.get_cloned(box.key) ?? 0.0,0.0,std.num.max(box.whole-box.w,0.0))
+}
+
+/// Places in the lines need the widths of letters. All others are done at once.
+fn State.text_action(mut s: State, move a: TextAction) {
+    if !s.text_open() { return }
+    match move a {
+        .Press { x, y, clicks, extends } => { s.popup = Popup {}; s.preview.text.todo.push(.Press { x, y, clicks, extends }) }
+        .Drag { x, y } => {
+            // Only the last of several moves counts.
+            let n = s.preview.text.todo.len()
+            if n > 0 && s.preview.text.todo[n-1] is .Drag { .. } { s.preview.text.todo.truncate(n-1) }
+            s.preview.text.todo.push(.Drag { x, y })
+        }
+        .Release => s.preview.text.todo.push(.Release)
+        .Hover(link) => s.preview.text.link = link
+        .Scroll { dx, dy, sway } => s.preview.text.scroll(dx,dy,sway)
+        .ScrollTo(top) => { s.preview.text.top = top.to_f64(); s.preview.text.settle() }
+        .Turn(pages) => { let step = pages*std.num.max(s.preview.text.pane.h-40.0,40.0); s.preview.text.scroll(0.0,step,0) }
+        .Edge(is_end) => { s.preview.text.top = if is_end { s.preview.text.whole() } else { 0.0 }; s.preview.text.settle() }
+        .All => {
+            let n = s.preview.text.read.parts.len()
+            if n == 0 { return }
+            let end = s.preview.text.read.parts[n-1].text.len()
+            s.preview.text.range = .Some(TextRange { from: TextPlace { part: 0, at: 0 }, to: TextPlace { part: n-1, at: end } })
+            s.preview.text.is_drawn = false
+        }
+        .Copy => if s.preview.text.range is .Some(r) { s.copy_request = .Some(s.preview.text.words_of(r)) }
+        .CopyPart(i) => if i < s.preview.text.read.parts.len() { s.copy_request = .Some(s.preview.text.read.parts[i].text.clone()) }
+        .Find(step) => s.preview.text.find_step(step)
+        .Words(words) => { let short = shorten(words,1024); s.preview.text.search(short) }
+        .Escape => {
+            if s.preview.text.find.is_some() { s.preview.text.find = .None } else { s.preview.text.range = .None }
+            s.preview.text.is_drawn = false
+        }
+        .Refocus => {}
+    }
+}
+
+priv fn TextPane.scroll(mut t: TextPane, dx: f32, dy: f32, sway: u64) {
+    if !dx.is_finite() || !dy.is_finite() { return }
+    if dx != 0.0 && sway > 0 && sway <= t.layout.sways.len() && std.f32.abs(dx) > std.f32.abs(dy) {
+        let box = t.layout.sways[sway-1]
+        t.pans.insert(box.key,std.num.clamp(t.pan_of(sway)+dx,0.0,std.num.max(box.whole-box.w,0.0)))
+        t.is_drawn = false
+        return
+    }
+    t.top += dy.to_f64()
+    t.settle()
+}
+
+/// The chosen text. Cells are apart by tabs, their lines and all other parts by line ends.
+fn TextPane.words_of(t: TextPane, r: TextRange) -> str {
+    let out = ""
+    let i = r.from.part
+    while i <= r.to.part && i < t.read.parts.len() {
+        let p: view TextPart = t.read.parts[i]
+        if i > r.from.part {
+            let before: view TextPart = t.read.parts[i-1]
+            out.push(if p.table > 0 && p.table == before.table { if p.line == before.line { "\t" } else { "\n" } } else if p.mark != "" || p.task.is_some() { "\n" } else { "\n\n" })
+        }
+        let from = if i == r.from.part { r.from.at } else { 0 }
+        let to = if i == r.to.part { std.num.min(r.to.at,p.text.len()) } else { p.text.len() }
+        if from == 0 && p.mark != "" && p.task.is_none() { out.push("${p.mark} ") }
+        if from < to { out.push(p.text[from..to]) }
+        i += 1
+    }
+    out
+}
+
+// Searching
+
+priv fn TextPane.find_step(mut t: TextPane, step: PdfFindStep) {
+    match step {
+        .Toggle => t.find = if t.find.is_some() { .None } else { .Some(TextFind {}) }
+        .Open => if t.find.is_none() { t.find = .Some(TextFind {}) }
+        .Close => t.find = .None
+        .Next | .Previous => {
+            let .Some(find) = std.mem.take(mut t.find) else { return }
+            let n = find.hits.len()
+            if n > 0 {
+                find.at = if step == .Next { (find.at+1) % n } else { (find.at+n-1) % n }
+                t.wanted = .Some(TextPlace { part: find.hits[find.at].part, at: find.hits[find.at].from })
+            }
+            t.find = .Some(move find)
+        }
+    }
+    t.is_drawn = false
+}
+
+/// Finds words without regard to the case of plain letters. The hit that shows first is the first one below the top.
+priv fn TextPane.search(mut t: TextPane, words: str) {
+    let find = TextFind { words: words.clone() }
+    let low = std.text.ascii_lower_str(words)
+    let here = if t.top_place() is .Some(a) { a.place } else { TextPlace { part: 0, at: 0 } }
+    let first: Option<u64> = .None
+    if low != "" {
+        for i in 0..t.read.parts.len() {
+            if find.hits.len() >= TEXT_HITS { break }
+            let text = std.text.ascii_lower_str(t.read.parts[i].text)
+            let at: u64 = 0
+            while find.hits.len() < TEXT_HITS {
+                let .Some(from) = (try text.find_from(low,at)).ok() else { break }
+                if first.is_none() && (i > here.part || (i == here.part && from >= here.at)) { first = .Some(find.hits.len()) }
+                find.hits.push(TextHit { part: i, from, to: from+low.len() })
+                at = from+low.len()
+            }
+        }
+        find.at = first ?? 0
+        if find.at < find.hits.len() { t.wanted = .Some(TextPlace { part: find.hits[find.at].part, at: find.hits[find.at].from }) }
+    }
+    t.find = .Some(move find)
+    t.is_drawn = false
+}
+
+fn TextFind.count(f: TextFind) -> str {
+    if f.words == "" { return "" }
+    let n = f.hits.len()
+    if n == 0 { return "0 / 0" }
+    "${f.at+1} / $n${if n >= TEXT_HITS { "+" } else { "" }}"
+}
+
+// Places
+
+/// The line at a height of the view, as its number in `lines`. Of several beside each other, the nearest to `x`.
+priv fn TextPane.line_near(t: TextPane, x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: f64 = 0.0
+    let at = t.top+y.to_f64()
+    for i in 0..t.lines.len() {
+        let row = t.lines[i].row
+        let (left,right) = t.line_edges(t.lines[i])
+        let up = if at < row.top { row.top-at } else if at > row.top+row.height.to_f64() { at-row.top-row.height.to_f64() } else { 0.0 }
+        let side = if x < left { left-x } else if x > right { x-right } else { 0.0 }
+        let far = up*1000.0+side.to_f64()
+        if best.is_none() || far < least { best = .Some(i); least = far }
+    }
+    best
+}
+
+/// Where a line begins and ends in the view.
+priv fn TextPane.line_edges(t: TextPane, line: TextLine) -> (f32,f32) {
+    let left = TEXT_PAD.to_f32()+line.row.left-t.pan_of(line.row.sway)
+    let n = line.pieces.len()
+    (left,left+(if n > 0 { line.pieces[n-1].x+line.pieces[n-1].w } else { 0.0 }))
+}
+
+/// The place between letters that is nearest to a point of the view.
+priv fn TextPane.place_near(mut t: TextPane, x: f32, y: f32) -> Option<TextPlace> needs { ui.WindowHost } {
+    let i = t.line_near(x,y)?? return .None
+    let row = t.lines[i].row
+    let (left,_) = t.line_edges(t.lines[i])
+    let k = std.mem.take(mut t.widths)
+    let at = t.read.parts[row.part].letter_near(mut k,t.lines[i],x-left,t.zoom.to_f32()/100.0)
+    t.widths = move k
+    .Some(TextPlace { part: row.part, at })
+}
+
+priv fn TextPart.letter_near(p: TextPart, mut k: TextWidths, line: TextLine, x: f32, scale: f32) -> u64 needs { ui.WindowHost } {
+    if x <= 0.0 || line.pieces.is_empty() { return line.row.from }
+    for piece in line.pieces {
+        if x > piece.x+piece.w { continue }
+        // The first letter whose middle is right of the point.
+        let at = piece.from
+        let left = piece.x
+        while at < piece.to {
+            let end = at+1
+            while end < piece.to && !p.text.is_char_boundary(end) { end += 1 }
+            let right = piece.x+p.prefix(mut k,piece,end,scale)
+            if x < (left+right)/2.0 { return at }
+            left = right
+            at = end
+        }
+        return piece.to
+    }
+    line.row.to
+}
+
+/// How wide a piece is up to a place in it.
+priv fn TextPart.prefix(p: TextPart, mut k: TextWidths, piece: TextPiece, to: u64, scale: f32) -> f32 needs { ui.WindowHost } {
+    if to <= piece.from { return 0.0 }
+    if to >= piece.to { return piece.w }
+    let (size,face) = text_font(p.kind,piece.bit.cut,scale)
+    k.of(p.text[piece.from..to],size,face)
+}
+
+/// Where a place is in a line, from the start of the line.
+fn TextPart.x_in(p: TextPart, mut k: TextWidths, pieces: Vec<TextPiece>, at: u64, scale: f32) -> f32 needs { ui.WindowHost } {
+    let x: f32 = 0.0
+    for piece in pieces {
+        if at < piece.from { return x }
+        if at <= piece.to { return piece.x+p.prefix(mut k,piece,at,scale) }
+        x = piece.x+piece.w
+    }
+    x
+}
+
+/// The word, line or part around a place, for two and three clicks.
+priv fn TextPane.around(t: TextPane, place: TextPlace, grain: u32) -> TextRange {
+    if grain < 2 { return TextRange { from: place, to: place } }
+    let text: view str = t.read.parts[place.part].text
+    let from = place.at
+    let to = place.at
+    if grain == 2 {
+        while from > 0 && is_word_byte(text.byte(from-1)) { from -= 1 }
+        while to < text.len() && is_word_byte(text.byte(to)) { to += 1 }
+        if from == to && to < text.len() { to += 1; while to < text.len() && !text.is_char_boundary(to) { to += 1 } }
+    } else {
+        while from > 0 && text.byte(from-1) != '\n' { from -= 1 }
+        while to < text.len() && text.byte(to) != '\n' { to += 1 }
+    }
+    TextRange { from: TextPlace { part: place.part, at: from }, to: TextPlace { part: place.part, at: to } }
+}
+
+priv fn is_word_byte(b: u8) -> bool { b == '_' || b >= 128 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn TextPlace.is_before(a: TextPlace, b: TextPlace) -> bool { a.part < b.part || (a.part == b.part && a.at < b.at) }
+
+priv fn range_over(a: TextRange, b: TextRange) -> TextRange {
+    TextRange { from: if b.from.is_before(a.from) { b.from } else { a.from }, to: if a.to.is_before(b.to) { b.to } else { a.to } }
+}
+
+/// What the pointer is over: a link, from 1, or nothing.
+fn TextPane.link_at(t: TextPane, x: f32, y: f32) -> u64 {
+    let i = t.line_near(x,y)?? return 0
+    let row = t.lines[i].row
+    let at = t.top+y.to_f64()
+    if at < row.top || at > row.top+row.height.to_f64() { return 0 }
+    let (left,_) = t.line_edges(t.lines[i])
+    for piece in t.lines[i].pieces { if x >= left+piece.x && x <= left+piece.x+piece.w { return piece.bit.link } }
+    0
+}
+
+/// The box that goes sideways under a place of the view, from 1.
+fn TextPane.sway_at(t: TextPane, y: f32) -> u64 {
+    let i = t.sway_block(y)
+    if i > 0 && t.layout.sways[i-1].whole > t.layout.sways[i-1].w { i } else { 0 }
+}
+
+/// The box of code or a wide table under a place of the view, from 1.
+fn TextPane.sway_block(t: TextPane, y: f32) -> u64 {
+    let at = t.top+y.to_f64()
+    for i in 0..t.layout.sways.len() { let b = t.layout.sways[i]; if at >= b.top && at <= b.top+b.h.to_f64() { return i+1 } }
+    0
+}
+
+/// The picture at a place of the view, as the number of its part.
+fn TextPane.picture_at(t: TextPane, x: f32, y: f32) -> Option<u64> {
+    let (left,top) = (x-TEXT_PAD.to_f32(),t.top+y.to_f64())
+    for shape in t.layout.shapes {
+        if !(shape.kind is .Picture(_)) || top < shape.top || top > shape.top+shape.h.to_f64() || left < shape.left || left > shape.left+shape.w { continue }
+        if shape.kind is .Picture(part) { return .Some(part) }
+    }
+    .None
+}
+
+/// Does what waited for the widths of letters. It gives what the window has to do for a followed link.
+priv fn TextPane.point(mut t: TextPane, root: str) -> Option<Msg> needs { ui.WindowHost } {
+    let out: Option<Msg> = .None
+    for a in std.mem.take(mut t.todo) {
+        match a {
+            .Press { x, y, clicks, extends } => {
+                let place = t.place_near(x,y)?? continue
+                let grain = std.num.clamp(clicks,1,3)
+                let anchor = t.around(place,grain)
+                if extends && t.range is .Some(r) {
+                    // The nearer end moves.
+                    let fixed = if place.is_before(r.from) { r.to } else { r.from }
+                    anchor = TextRange { from: fixed, to: fixed }
+                    t.range = .Some(range_over(anchor,TextRange { from: place, to: place }))
+                } else { t.range = if grain > 1 { .Some(anchor) } else { .None } }
+                t.press = .Some(TextPress { x, y, grain: if extends { 1 } else { grain }, anchor, is_moved: grain > 1 || extends })
+            }
+            .Drag { x, y } => {
+                let .Some(press) = t.press else { continue }
+                if !press.is_moved && std.f32.abs(x-press.x)+std.f32.abs(y-press.y) < 3.0 { continue }
+                press.is_moved = true
+                t.press = .Some(press)
+                // Beyond the edge the text moves along.
+                let over = if y < 0.0 { y } else if y > t.pane.h { y-t.pane.h } else { 0.0 }
+                if over != 0.0 { t.top += std.num.clamp(over.to_f64(),-40.0,40.0); t.settle(); t.show_lines() }
+                let place = t.place_near(x,std.num.clamp(y,0.0,t.pane.h))?? continue
+                let range = range_over(press.anchor,t.around(place,press.grain))
+                t.range = if range.from == range.to { .None } else { .Some(range) }
+            }
+            .Release => {
+                let .Some(press) = std.mem.take(mut t.press) else { continue }
+                if !press.is_moved { out = t.follow(root,press.x,press.y) }
+            }
+            _ => {}
+        }
+        t.is_drawn = false
+    }
+    out
+}
+
+/// What a press on a link or a picture opens.
+priv fn TextPane.follow(mut t: TextPane, root: str, x: f32, y: f32) -> Option<Msg> {
+    let link = t.link_at(x,y)
+    if link > 0 && link <= t.read.links.len() {
+        let address = t.read.links[link-1].clone()
+        if address.starts_with("#") { t.go_to_heading(address[1..].clone()); return .None }
+        if document_target(root,t.folder,address) is .Some(path) { return .Some(.ViewFile(path)) }
+        return if safe_link(address) { .Some(.OpenUrl(address)) } else { .None }
+    }
+    if t.picture_at(x,y) is .Some(part) { if document_target(root,t.folder,t.read.parts[part].source) is .Some(path) { return .Some(.ViewFile(path)) } }
+    .None
+}
+
+priv fn TextPane.go_to_heading(mut t: TextPane, name: str) {
+    let plain = ""
+    if (try std.url.decode_component(name,mut plain)).is_err() { return }
+    let wanted = heading_name(plain)
+    for i in 0..t.read.parts.len() {
+        if t.read.parts[i].kind is .Heading(_) && heading_name(t.read.parts[i].text) == wanted { t.anchor = .Some(TextAnchor { place: TextPlace { part: i, at: 0 }, into: -8.0 }); t.is_drawn = false; return }
+    }
+}
+
+/// The file of the project that an address in a document means.
+fn document_target(root: str, folder: str, address: str) -> Option<str> {
+    let full = address_path(folder,address)?? return .None
+    if allowed(root,full) { .Some(full) } else { .None }
+}
+
+priv fn address_path(folder: str, address: str) -> Option<str> {
+    let end = (try address.find("#")).ok() ?? address.len()
+    let bare: str = address[..end].clone()
+    if (try bare.find("?")).ok() is .Some(at) { bare = bare[..at].clone() }
+    if bare.starts_with("file://") { bare = bare[7..].clone() }
+    // `https:`, `mailto:`, `data:` and the like.
+    let colon = (try bare.find(":")).ok()
+    if colon is .Some(at) && at > 1 && !bare[..at].contains("/") { return .None }
+    let path = ""
+    if bare == "" || (try std.url.decode_component(bare,mut path)).is_err() || path.contains("\u{0}") { return .None }
+    .Some(std.path.normalize_in(std.path.host_flavor(),if std.path.is_abs(path) { path } else { std.path.join(folder,path) }))
+}
+
+/// By what a picture of a document is known: its place on the disk, or its address when that holds the picture itself.
+fn picture_place(folder: str, source: str) -> str {
+    if source.starts_with("data:") { return "data ${source.len()} ${std.hash.fnv1a_from(std.hash.FNV_BASIS,std.bytes.of_str(source).view_of())}" }
+    address_path(folder,source) ?? ""
+}
+
+/// Lays out what the view needs, and does what waited. True if something changed that shows.
+fn TextPane.turn(mut t: TextPane, zoom: i32, pictures: std.BTreeMap<str,TextShot>, root: str, mut out: Option<Msg>) -> bool needs { ui.WindowHost } {
+    if t.pane.w < 1.0 || t.pane.h < 1.0 { return false }
+    let width = std.num.max(t.pane.w-2.0*TEXT_PAD.to_f32(),40.0)
+    if t.layout.width != width || t.zoom != zoom {
+        if t.layout.width > 0.0 { t.anchor = t.top_place() }
+        t.zoom = zoom
+        t.layout = TextLayout { width, scale: zoom.to_f32()/100.0 }
+        t.is_drawn = false
+    }
+    let was_done = t.is_done()
+    if !was_done { t.lay_out(pictures) }
+    if t.anchor is .Some(a) {
+        if t.row_of(a.place) is .Some(i) { t.top = t.layout.rows[i].top+a.into; t.anchor = .None; t.settle() }
+        else if t.is_done() { t.anchor = .None; t.settle() }
+    }
+    if t.wanted is .Some(place) {
+        if t.row_of(place) is .Some(i) { t.wanted = .None; t.reveal(i,place) } else if t.is_done() { t.wanted = .None }
+    }
+    if !t.todo.is_empty() { t.show_lines(); out = t.point(root) }
+    if t.is_drawn { return !was_done }
+    t.show_lines()
+    true
+}
+
+/// Escape closes something of the text first.
+fn TextPane.has_open(t: TextPane) -> bool { t.find.is_some() || t.range.is_some() }
+
+fn TextPane.is_done(t: TextPane) -> bool { t.layout.next >= t.read.parts.len() }
+
+/// Whether another turn is needed.
+fn TextPane.waits(t: TextPane) -> bool { t.pane.w >= 1.0 && t.pane.h >= 1.0 && (!t.todo.is_empty() || !t.is_drawn || t.anchor.is_some() || t.wanted.is_some() || !t.is_done()) }
+
+/// Lays out until the view is full and the place to go to is there, and a while on.
+priv fn TextPane.lay_out(mut t: TextPane, pictures: std.BTreeMap<str,TextShot>) needs { ui.WindowHost } {
+    let need = t.top+t.pane.h.to_f64()*2.0
+    let part: u64 = if t.anchor is .Some(a) { a.place.part+1 } else if t.wanted is .Some(w) { w.part+1 } else { 0 }
+    let first = t.layout.next
+    let k = std.mem.take(mut t.widths)
+    let layout = std.mem.replace(mut t.layout,TextLayout {})
+    let _ = layout.go_on(mut k,t.read,pictures,t.folder) { l => l.next > part && l.height > need && l.next >= first+200 }
+    t.layout = move layout
+    t.widths = move k
+}
+
+/// The line that has a place.
+priv fn TextPane.row_of(t: TextPane, place: TextPlace) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..t.layout.rows.len() {
+        let row = t.layout.rows[i]
+        if row.part == place.part && (row.from <= place.at || found.is_none()) { found = .Some(i) }
+        if row.part == place.part && place.at < row.to { return found }
+    }
+    found
+}
+
+/// Brings a place into view, and its box sideways too.
+priv fn TextPane.reveal(mut t: TextPane, i: u64, place: TextPlace) needs { ui.WindowHost } {
+    let row = t.layout.rows[i]
+    let h = t.pane.h.to_f64()
+    if row.top < t.top+24.0 || row.top+row.height.to_f64() > t.top+h-24.0 { t.top = row.top-h/3.0; t.settle() }
+    if row.sway == 0 { return }
+    let box = t.layout.sways[row.sway-1]
+    let k = std.mem.take(mut t.widths)
+    let scale = t.zoom.to_f32()/100.0
+    let pieces = t.read.parts[row.part].pieces(mut k,row.from,row.to,scale)
+    let x = row.left-box.left+t.read.parts[row.part].x_in(mut k,pieces,place.at,scale)
+    t.widths = move k
+    let pan = t.pan_of(row.sway)
+    if x < pan+12.0 || x > pan+box.w-48.0 { t.pans.insert(box.key,std.num.clamp(x-box.w/3.0,0.0,std.num.max(box.whole-box.w,0.0))) }
+}
+
+/// Finds the lines that show, with their letters at their places. Those that showed before keep them.
+priv fn TextPane.show_lines(mut t: TextPane) needs { ui.WindowHost } {
+    let k = std.mem.take(mut t.widths)
+    let old = std.mem.take(mut t.lines)
+    let scale = t.zoom.to_f32()/100.0
+    let i = t.layout.first_row(t.top)
+    let bottom = t.top+t.pane.h.to_f64()
+    while i < t.layout.rows.len() && t.layout.rows[i].top < bottom {
+        let row = t.layout.rows[i]
+        let p: view TextPart = t.read.parts[row.part]
+        let known: Option<u64> = .None
+        for j in 0..old.len() { if old[j].index == i && old[j].row.from == row.from && old[j].row.to == row.to && old[j].row.part == row.part && old[j].row.height == row.height { known = .Some(j); break } }
+        let pieces = if known is .Some(j) { std.mem.take(mut old[j].pieces) } else { p.pieces(mut k,row.from,row.to,scale) }
+        let washes = t.washes(mut k,p,row,pieces,scale)
+        t.lines.push(TextLine { index: i, row, pieces, washes })
+        i += 1
+    }
+    t.widths = move k
+    t.is_drawn = true
+}
+
+priv fn TextPane.washes(t: TextPane, mut k: TextWidths, p: TextPart, row: TextRow, pieces: Vec<TextPiece>, scale: f32) -> Vec<TextWash> needs { ui.WindowHost } {
+    let out: Vec<TextWash> = []
+    if t.range is .Some(r) && row.part >= r.from.part && row.part <= r.to.part {
+        let from = if row.part == r.from.part { std.num.max(r.from.at,row.from) } else { row.from }
+        let to = if row.part == r.to.part { std.num.min(r.to.at,row.to) } else { row.to }
+        let goes_on = row.part < r.to.part || r.to.at > row.to
+        if from <= row.to && (from < to || (goes_on && from == to)) {
+            let x = p.x_in(mut k,pieces,from,scale)
+            // A chosen line end shows as a small mark.
+            out.push(TextWash { x, w: p.x_in(mut k,pieces,to,scale)-x+(if goes_on { 5.0 } else { 0.0 }), kind: .Selected })
+        }
+    }
+    let .Some(find) = t.find else { return out }
+    // The hits are in order, and there can be many.
+    let lo: u64 = 0
+    let hi = find.hits.len()
+    while lo < hi { let mid = (lo+hi)/2; let hit = find.hits[mid]; if hit.part < row.part || (hit.part == row.part && hit.to <= row.from) { lo = mid+1 } else { hi = mid } }
+    for i in lo..find.hits.len() {
+        let hit = find.hits[i]
+        if hit.part != row.part || hit.from >= row.to { break }
+        let x = p.x_in(mut k,pieces,std.num.max(hit.from,row.from),scale)
+        out.push(TextWash { x, w: p.x_in(mut k,pieces,std.num.min(hit.to,row.to),scale)-x, kind: if i == find.at { .Current } else { .Found } })
+    }
+    out
+}
+
+/// Takes in what the user did. The keyboard goes to the field that opened, or back to the text.
+fn text_update(mut s: State, move a: TextAction, mut cmds: ui.Cmds<Msg>) {
+    if a is .Refocus {
+        if !s.text_open() || s.popup.is_open() { return }
+        let root = text_root(s)
+        cmds.focus(if s.preview.text.find.is_some() { root.child("find-bar").child("box").child("words") } else { root.child("text") })
+        return
+    }
+    let moves = a is .Find(.Toggle | .Open | .Close) | .Press { .. } | .Escape
+    s.act(.Reading(move a))
+    if moves { cmds.after(std.time.millis(15),.Reading(.Refocus)) }
+}

@@ -185,7 +185,7 @@ fn server_card(s: State, mut v: ui.View<Msg>, p: Paint) {
             v.row("answers",ui.Box { gap: 8.0 }) { mut v =>
                 action(mut v,p,"retry","Retry server start",.Primary,.Reconnect)
                 if v.vp().w >= 560.0 { action(mut v,p,"export","Export diagnostics",.Soft,.ExportDiagnostics) }
-                action(mut v,p,"settings","Open Settings",.Quiet,.Settings(.General))
+                action(mut v,p,"settings","Open Settings",.Quiet,.Navigate(.Settings))
             }
         }
     }

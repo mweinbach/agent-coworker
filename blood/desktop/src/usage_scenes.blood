@@ -48,10 +48,14 @@ fn example_usage_read(id: str, usage: std.json.Value, kind: str = "root") -> std
 }
 
 fn State.usage_scene(mut s: State, name: str) {
-    s.usage_snapshot(example_usage_read(s.active,example_usage(s.active,name == "usage-limit")))
-    if name == "usage-limit" { return }
     s.settings = .Usage
+    if name == "usage-empty" { s.active = ""; s.screen = .Settings; return }
+    s.usage_snapshot(example_usage_read(s.active,example_usage(s.active,name == "usage-limit" || name == "usage-stopped")))
+    if name == "usage-limit" { return }
     s.screen = .Settings
     if name == "usage-models" { s.usage.tab = .Models }
+    if name == "usage-sessions" { s.usage.tab = .Sessions }
+    if name == "usage-workspaces" { s.usage.tab = .Workspaces }
+    if name == "usage-estimates" { s.pages.ask = .Estimates }
     if name == "usage-error" { s.usage.unavailable() }
 }

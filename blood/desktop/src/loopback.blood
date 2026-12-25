@@ -110,7 +110,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
                 let .Ok(job) = try s.work.pop() else { s.error = "The preview was not scheduled."; return false }
                 let .Inspect { stamp, path, bytes } = move job else { return false }
                 s.accept_job(.Document { stamp, result: try document(path,move bytes) })
-                if s.preview.blocks.is_empty() || !s.preview.body.contains("Native preview") {
+                if !s.preview.text.read.parts.any(|part| part.text.contains("Native preview")) {
                     s.error = "The preview did not render the local document."
                     return false
                 }
@@ -193,7 +193,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
 /// Use scratch paths only. No file panel appears. Exercise the actual preview
 /// completion, off-thread packer and create-new save path for each document.
 priv fn verify_editor_save(dir: str) -> bool needs { std.sys.Fs } {
-    for key in ["word-editor","sheet-editor","slides-editor","comparison-csv"] {
+    for key in ["word-editor","sheet-editor","comparison-csv"] {
         let s = fixture(key)
         if s.preview.fields.len() < 2 { return false }
         let ext = std.path.extension(s.preview.path) ?? return false

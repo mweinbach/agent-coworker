@@ -1,0 +1,339 @@
+/// The panel beside the slide, or below it in a narrow window: how the slide comes on screen, what moves on it, and how a video or
+/// sound plays.
+namespace desktop
+
+const MOTION_WIDTH: f32 = 264.0
+const MOTION_LOW: f32 = 240.0
+const MOTION_LABEL: f32 = 78.0
+/// Lines of the list of animations that are shown.
+const MAX_ANIMATIONS: u64 = 400
+
+/// `wide` is its width in points.
+fn motion_panel(s: State, mut v: ui.View<Msg>, p: Paint, wide: f32, low: bool) {
+    let d: view Slides = s.slides
+    let room = wide-24.0
+    v.col("motion-panel",ui.Box { w: .Fixed { pt: wide }, h: if low { .Fixed { pt: MOTION_LOW } } else { .Fill }, style: fill(mut v,p.bg) }) { mut v =>
+        let playing = d.show.kind == .Rehearsal
+        let moves = d.transition().is_some() || d.moving() is .Some(m) && !(m.motion.timeline.steps.is_empty() && m.motion.inherited.steps.is_empty())
+        v.row("header",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: 16.0, right: 10.0 } }) { mut v =>
+            caption(mut v,"title","Animations",p.text,14.0,1,true)
+            if playing { motion_glyph(mut v,p,"play","slides-stop","Stop",.Slides(.Show(.End))) }
+            else if moves { motion_glyph(mut v,p,"play","slides-play","Play this slide",.Slides(.Rehearse(.All))) }
+            else { tool_off(mut v,p,"play","slides-play") }
+            motion_glyph(mut v,p,"close","x","Close",.Slides(.MotionPanel))
+        }
+        hairline(mut v,"below-header",p)
+        v.scroll("body",ui.Box { h: .Fill }) { mut v =>
+            v.col("sections",ui.Box { gap: 16.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                if d.chosen_media() is .Some(m) { playback(s,mut v,p,m,room) }
+                animations(s,mut v,p,room)
+                transition(s,mut v,p,room)
+            }
+        }
+    }
+    v.on_key(.Escape,ui.Mods {},.Slides(.MotionPanel))
+}
+
+fn motion_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+    v.stack(key,ui.Box.fixed(28.0,TOOL)) { mut v =>
+        v.button_box("action",label,.Fill,.Fill,style,move msg)
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v,"icon",name,16.0,p.dim)
+        }
+    }
+}
+
+/// A small button that stands for itself in the panel.
+priv fn motion_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, ready: bool, move msg: Msg) {
+    if !ready {
+        v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: TOOL }, style: v.style(ui.Style { bg: .Some(p.tint(p.soft,0.5)), radius: 7.0 }), align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v => caption(mut v,"word",label,p.tint(p.dim,0.5),13.0,1,false) }
+        return
+    }
+    let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.edge_strong), pressed_bg: .Some(p.pressed), color: .Some(p.text), font: font(13.0,1), text_trim: .Cap, radius: 7.0, pad: ui.Insets.xy(10.0,0.0) })
+    v.button_box(key,label,.Hug,.Fixed { pt: TOOL },style,move msg)
+}
+
+/// A control with its name before it.
+@inline
+priv fn motion_line(mut v: ui.View<Msg>, p: Paint, key: str, name: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        let style = v.style(ui.Style { color: .Some(p.dim), font: font(13.0,0), text_trim: .Cap })
+        v.text_box("name",name,.Fixed { pt: MOTION_LABEL },.Fixed { pt: 20.0 },style)
+        v.decorative()
+        control(mut v)
+    }
+}
+
+@inline
+priv fn motion_choice(s: State, mut v: ui.View<Msg>, p: Paint, key: str, name: str, value: str, room: f32, items: || -> Vec<MenuItem>) {
+    motion_line(mut v,p,"line-$key",name) { mut v => choice_box(mut v,p,s,key,name,value,room-MOTION_LABEL-8.0) { items() } }
+}
+
+priv fn motion_check(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move action: MotionAction) {
+    v.stack(key,ui.Box { h: .Fixed { pt: 20.0 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 5.0, font: font(0.0,0), pad: ui.Insets.zero() })
+        v.button_box("action",label,.Fill,.Fill,style,.Slides(.Motion(move action)))
+        v.describe_switch(on)
+        v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.decorative()
+            let box = v.style(ui.Style { bg: .Some(if on { p.strong } else { p.input }), border: .Some(if on { p.strong } else { p.edge_strong }), border_w: 1.0, radius: 5.0 })
+            v.row("box",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: box, align: .Center, justify: .Center }) { mut v => if on { symbol(mut v,"check","check",11.0,p.on_strong) } }
+            caption(mut v,"label",label,p.dim,14.0,0,true)
+        }
+    }
+}
+
+/// A number that can be typed. It is taken over with Enter or when the keyboard goes elsewhere.
+priv fn motion_field(d: Slides, mut v: ui.View<Msg>, p: Paint, field: MotionField, name: str, label: str) {
+    let own = d.motion_number(field)
+    motion_line(mut v,p,"line-$name",name) { mut v =>
+        let idle = ui.TextField {}
+        idle.set(own.words())
+        let editing = d.motion.draft is .Some((at,_)) && at == field
+        let frame = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(if editing { p.focus } else { p.edge }), border_w: 1.0 })
+        v.row("frame",ui.Box { h: .Fixed { pt: 32.0 }, style: frame, align: .Center, pad: ui.Insets { right: 10.0 } }) { mut v =>
+            let shown = if d.motion.draft is .Some((at,text)) && at == field { text.clone() } else { idle }
+            let empty = shown.value == ""
+            let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets { left: 10.0, top: 4.0, right: 4.0, bottom: 4.0 } })
+            v.text_field("number",if empty && field == .Advance { "Never" } else { label },shown,ui.FieldSpec { style, h: .Fill }) { move change => .Slides(.Motion(.Type(move change))) }
+            v.on_input() { move e =>
+                match e.kind {
+                    // The first press selects the whole number. The next ones put the caret somewhere.
+                    .Down { .. } => if editing { .Pass } else { .Send(.Slides(.Motion(.Edit(field)))) }
+                    .Focus => .Send(.Slides(.Motion(.Edit(field))))
+                    .Blur => .Send(.Slides(.Motion(.Done)))
+                    .Key { key, .. } => match key {
+                        .Enter => .Send(.Slides(.Motion(.Done)))
+                        .Escape => .Send(.Slides(.Motion(.Cancel)))
+                        .Up => .Send(.Slides(.Motion(.Step(true))))
+                        .Down => .Send(.Slides(.Motion(.Step(false))))
+                        _ => .Pass
+                    }
+                    _ => .Pass
+                }
+            }
+            caption(mut v,"unit",own.unit,p.dim,13.0,0,false)
+        }
+    }
+}
+
+@inline
+priv fn motion_section(mut v: ui.View<Msg>, p: Paint, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key,ui.Box { gap: 8.0 }) { mut v =>
+        caption(mut v,"title",title,p.text,14.0,1,true)
+        body(mut v)
+    }
+}
+
+// Transition
+
+priv fn transition(s: State, mut v: ui.View<Msg>, p: Paint, room: f32) {
+    let d: view Slides = s.slides
+    let own = d.transition()
+    motion_section(mut v,p,"transition","Transition") { mut v =>
+        motion_choice(s,mut v,p,"motion-transition","Effect",transition_words(own),room) { d.transition_menu() }
+        if own is .Some(t) {
+            if t.direction is .Some(way) && d.transition_ways().len() > 1 { motion_choice(s,mut v,p,"motion-way","Direction",direction_words(way),room) { d.way_menu() } }
+            if t.duration > 0.0 { motion_field(d,mut v,p,.Transition,"Duration","Duration of the transition") }
+        }
+        let sound: Option<slide_motion.Sound> = if own is .Some(t) { t.sound.clone() } else { .None }
+        motion_choice(s,mut v,p,"motion-sound","Sound",sound_words(sound),room) { d.sound_menu(true) }
+        if sound is .Some(.Play { loops, .. }) { motion_check(mut v,p,"loops","Loop until the next sound",loops,.Transition { fields: loose.object([("loop_sound",loose.flag(!loops))]), plays: false }) }
+        let goes_on = if own is .Some(t) { t.on_click } else { true }
+        motion_check(mut v,p,"on-click","Next slide on click",goes_on,.Transition { fields: loose.object([("advance_on_click",loose.flag(!goes_on))]), plays: false })
+        motion_field(d,mut v,p,.Advance,"Next after","Seconds until the next slide")
+        // Another program's transition stays where it is, but it can't be made again.
+        let known = if own is .Some(t) { slide_motion.TransitionInfo.of(t.name).is_some() } else { true }
+        v.row("all",ui.Box { h: .Hug }) { mut v => motion_button(mut v,p,"button","Use for all slides",known && d.facts.slides.len() > 1,.Slides(.Motion(.Spread))) }
+    }
+}
+
+// Animations
+
+priv fn class_hue(class: slide_motion.Class) -> Hue { match class { .Entrance => .Good, .Emphasis => .Warning, .Exit => .Bad, .Path => .Info, .Media => .Plain } }
+
+priv fn animations(s: State, mut v: ui.View<Msg>, p: Paint, room: f32) {
+    let d: view Slides = s.slides
+    motion_section(mut v,p,"animations","Animations") { mut v =>
+        let ready = !d.selected.is_empty()
+        if !ready { paragraph(mut v,"hint","Select something on the slide to animate it.",p.dim,13.0) }
+        v.row("add",ui.Box { h: .Hug }) { mut v =>
+            motion_button(mut v,p,"button","Add animation",ready,.Popup(.Close))
+            if ready { opens_popup(mut v) { at => Popup { key: "motion-add", at, items: add_menu() } } }
+        }
+        let .Some(m) = d.moving() else { return }
+        if !m.motion.inherited.is_empty() { paragraph(mut v,"inherited","The layout of this slide has animations too. They play before the ones here.",p.dim,13.0) }
+        let picked = d.animation() ?? 0
+        v.col("list",ui.Box { gap: 2.0 }) { mut v =>
+            let before: Option<slide_motion.Cause> = .None
+            for number in 1..=std.num.min(m.rows.len(),MAX_ANIMATIONS) {
+                if !m.is_listed(number) { continue }
+                let .Some(first) = m.first(number) else { continue }
+                let row: view slide_motion.Row = m.rows[number-1]
+                let cause = m.cause(row)
+                if cause != before && cause is .Some(own) {
+                    let name = d.shape_name(own.shape)
+                    v.col("cause-$number",ui.Box { h: .Hug, pad: ui.Insets { top: 4.0 } }) { mut v => paragraph(mut v,"words",if own.bookmark is .Some(mark) { "When $name gets to $mark" } else { "On a click on $name" },p.dim,12.0) }
+                }
+                before = cause
+                let place = row.effects[0]
+                let click = if place.step.trigger.is_none() && place.effect == 0 { "${place.step.step+(if m.motion.timeline.starts_itself { 0 } else { 1 })}" } else { "" }
+                animation_row(mut v,p,number,d.shape_name(first.shape),first,click,number == picked)
+                if number == picked { animation_settings(s,mut v,p,m,number,room) }
+            }
+            if m.rows.len() > MAX_ANIMATIONS { paragraph(mut v,"more","Only the first $MAX_ANIMATIONS animations are shown.",p.dim,12.0) }
+        }
+    }
+}
+
+priv fn animation_row(mut v: ui.View<Msg>, p: Paint, number: u64, name: str, first: slide_motion.Effect, click: str, picked: bool) {
+    let words = effect_words(first)
+    v.stack("animation-$number",ui.Box { h: .Fixed { pt: 44.0 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(if picked { p.soft } else { ui.Color.clear() }), hover_bg: .Some(if picked { p.soft } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), pad: ui.Insets.zero() })
+        v.button_box("action","$number. $name, $words, ${std.text.ascii_lower_str(start_words(first.start))}",.Fill,.Fill,style,.Slides(.Motion(.Pick(number))))
+        v.describe(if picked { ui.SELECTED } else { 0u8 },"")
+        v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
+            v.decorative()
+            v.text_box("click",click,.Fixed { pt: 14.0 },.Fixed { pt: 19.0 },v.style(ui.Style { color: .Some(p.dim), font: font(12.0,0), text_trim: .Cap }))
+            dot(mut v,p,"dot",class_hue(first.class))
+            v.col("words",ui.Box { gap: 0.0 }) { mut v =>
+                caption(mut v,"name",name,p.text,13.0,0,true)
+                caption(mut v,"effect",words,p.dim,12.0,0,true)
+            }
+        }
+    }
+}
+
+/// The settings of the chosen animation, and the buttons that move or remove it.
+priv fn animation_settings(s: State, mut v: ui.View<Msg>, p: Paint, m: MotionView, number: u64, room: f32) {
+    let d: view Slides = s.slides
+    let .Some(first) = m.first(number) else { return }
+    let row: view slide_motion.Row = m.rows[number-1]
+    let is_media = first.class == .Media
+    let known = first.known()
+    v.col("settings",ui.Box { gap: 6.0, pad: ui.Insets { top: 4.0, bottom: 8.0 } }) { mut v =>
+        if !is_media { motion_choice(s,mut v,p,"motion-effect","Effect",if known is .Some(own) { own.kind.label } else { "Other" },room) { d.effect_menu() } }
+        if known is .Some(own) {
+            if own.kind.directions().len() > 1 { motion_choice(s,mut v,p,"motion-direction","Direction",direction_words(own.direction),room) { d.direction_menu() } }
+            if amount_of(own.kind.name) is .Some((name,_)) { motion_field(d,mut v,p,.Amount,name,name) }
+            if own.kind.needs_color { effect_color(s,mut v,p,first.color(),room) }
+        }
+        let start = if m.cause(row) is .Some(own) { if own.bookmark is .Some(mark) { "At $mark" } else { "On ${d.shape_name(own.shape)}" } } else { start_words(first.start) }
+        motion_choice(s,mut v,p,"motion-start","Start",start,room) { d.start_menu() }
+        if !is_media { motion_field(d,mut v,p,.Duration,"Duration","Duration of the animation") }
+        if known is .Some(own) && own.kind.can_bounce() { motion_field(d,mut v,p,.Bounce,"Bounce end","Seconds of bouncing at the end") }
+        motion_field(d,mut v,p,.Delay,"Delay","Delay of the animation")
+        if !is_media {
+            motion_choice(s,mut v,p,"motion-repeat","Repeat",repeat_words(first),room) { d.repeat_menu() }
+            motion_choice(s,mut v,p,"motion-effect-sound","Sound",sound_words(first.sound),room) { d.sound_menu(false) }
+            let has_text = shape_of(d.shapes(),first.shape) is .Some(shape) && shape.kind is "shape" | "text"
+            let is_split = m.motion.timeline.is_by_paragraph(row)
+            if has_text && known.is_some() {
+                let spread = m.motion.timeline.spread_of(row)
+                let unit: Option<slide_motion.Unit> = if spread is .Some(own) { .Some(own.unit) } else { .None }
+                motion_choice(s,mut v,p,"motion-text","Text",unit_words(unit),room) { unit_menu(unit) }
+                if unit.is_some() { motion_field(d,mut v,p,.TextDelay,"Each after","Delay between words or letters") }
+            }
+            if known.is_some() && (has_text || is_split) {
+                motion_check(mut v,p,"split","By paragraph",is_split,.Change { fields: loose.object([("by_paragraph",loose.flag(!is_split))]), plays: false })
+            }
+        }
+        v.row("buttons",ui.Box { h: .Fixed { pt: TOOL }, align: .Center, gap: 2.0 }) { mut v =>
+            motion_glyph(mut v,p,"play","slides-play","Play this animation",.Slides(.Motion(.Play)))
+            if m.can_shift(number,true) { motion_glyph(mut v,p,"up","slides-up","Move earlier",.Slides(.Motion(.Shift(true)))) } else { tool_off(mut v,p,"up","slides-up") }
+            if m.can_shift(number,false) { motion_glyph(mut v,p,"down","slides-down","Move later",.Slides(.Motion(.Shift(false)))) } else { tool_off(mut v,p,"down","slides-down") }
+            v.space()
+            motion_glyph(mut v,p,"remove","x","Remove animation",.Slides(.Motion(.Remove)))
+        }
+    }
+}
+
+/// The color that an effect changes to.
+priv fn effect_color(s: State, mut v: ui.View<Msg>, p: Paint, now: Option<drawing.Color>, room: f32) {
+    let ink = if now is .Some(c) { ui.Color.from_rgb(c.r.to_u32()*65536+c.g.to_u32()*256+c.b.to_u32(),1.0) } else { p.soft }
+    motion_line(mut v,p,"line-color","Color") { mut v =>
+        let style = v.style(ui.Style { bg: .Some(ink), hover_bg: .Some(ui.Color.over_srgb(ink,p.text,0.08)), radius: 8.0, border: .Some(if s.popup.key == "motion-color" { p.focus } else { p.edge_strong }), border_w: 1.0, font: font(0.0,0), pad: ui.Insets.zero() })
+        v.button_box("button","Color",.Fixed { pt: room-MOTION_LABEL-8.0 },.Fixed { pt: 32.0 },style,.Popup(.Close))
+        opens_popup(mut v) { at => Popup { key: "motion-color", at, card: .Slides(.Motion), width: 234.0 } }
+    }
+}
+
+// Video and sound
+
+/// A time as a clock shows it.
+fn clock_words(seconds: f64) -> str {
+    let whole = std.f64.clamp(seconds,0.0,1000000.0).to_u64()
+    "${whole/60}:${if whole%60 < 10 { "0" } else { "" }}${whole%60}"
+}
+
+/// How the chosen video or sound plays.
+priv fn playback(s: State, mut v: ui.View<Msg>, p: Paint, m: slide_motion.Media, room: f32) {
+    let d: view Slides = s.slides
+    motion_section(mut v,p,"media",if m.is_video { "Video" } else { "Sound" }) { mut v =>
+        motion_choice(s,mut v,p,"motion-media-start","Start",media_start_words(m.start),room) { media_menu(m.start) }
+        volume_slider(d.motion.volume ?? std.f64.round(m.volume*100.0),d.motion.volume.is_some(),room-MOTION_LABEL-8.0,mut v,p)
+        let flags: Vec<(str,str,bool)> = [
+            ("Mute","muted",m.is_muted),("Loop until stopped","loop",m.loops),("Hide while not playing","hide_when_stopped",m.hides_when_stopped),
+            ("Rewind after playing","rewind",m.rewinds),("Play across slides","across_slides",m.plays_across_slides()),
+        ]
+        if m.is_video { flags.push(("Play full screen","full_screen",m.full_screen)) }
+        for (label,field,on) in flags { motion_check(mut v,p,"check-$field",label,on,.Media(loose.object([(field.clone(),loose.flag(!on))]))) }
+        // A file that is missing or online does not play here.
+        if !(m.file is .Inside(_) | .Linked(_)) { return }
+        motion_field(d,mut v,p,.TrimStart,"Skip first","Seconds to skip at the start")
+        motion_field(d,mut v,p,.TrimEnd,"Skip last","Seconds to skip at the end")
+        motion_field(d,mut v,p,.FadeIn,"Fade in","Seconds to fade in")
+        motion_field(d,mut v,p,.FadeOut,"Fade out","Seconds to fade out")
+        if !m.bookmarks.is_empty() { paragraph(mut v,"marks","Bookmarks",p.dim,12.0) }
+        for mark in m.bookmarks {
+            motion_entry(mut v,p,"mark-${mark.name}",clock_words(mark.at-m.trim.start),.RemoveMark(mark.name.clone()),mark.name,"Remove ${mark.name}")
+        }
+        motion_field(d,mut v,p,.Mark,"Bookmark","Seconds at which the new bookmark is")
+        paragraph(mut v,"marks-hint","An animation can start at a bookmark.",p.dim,12.0)
+        v.row("add-mark",ui.Box { h: .Hug }) { mut v => motion_button(mut v,p,"button","Add a bookmark at ${clock_words(d.motion.mark)}",true,.Slides(.Motion(.AddMark))) }
+        if !m.captions.is_empty() {
+            let names: Vec<str> = [if own.label != "" { own.label.clone() } else if own.language != "" { own.language.clone() } else { "Captions" } for own in m.captions]
+            paragraph(mut v,"captions","Captions",p.dim,12.0)
+            motion_entry(mut v,p,"captions-list","",.Media(field_of("captions","none")),std.text.join(names,", "),"Remove captions")
+        }
+        v.row("add-captions",ui.Box { h: .Hug }) { mut v => motion_button(mut v,p,"button","Add captions",true,.Slides(.Motion(.ChooseCaptions))) }
+    }
+}
+
+/// A line with something that can be taken away.
+priv fn motion_entry(mut v: ui.View<Msg>, p: Paint, key: str, time: str, move action: MotionAction, name: str, label: str) {
+    v.row(key,ui.Box { h: .Fixed { pt: TOOL }, align: .Center, gap: 8.0 }) { mut v =>
+        if time != "" { caption(mut v,"time",time,p.dim,13.0,0,false) }
+        caption(mut v,"name",name,p.text,13.0,0,true)
+        motion_glyph(mut v,p,"remove","x",label,.Slides(.Motion(move action)))
+    }
+}
+
+priv fn volume_slider(now: f64, dragging: bool, wide: f32, mut v: ui.View<Msg>, p: Paint) {
+    motion_line(mut v,p,"line-volume","Volume") { mut v =>
+        v.stack("slider",ui.Box { h: .Fixed { pt: 20.0 } }) { mut v =>
+            v.row("track",ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                v.rect("full",ui.Box { w: .Fixed { pt: wide*(now/100.0).to_f32() }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(p.strong), radius: 2.0 }) })
+                v.rect("rest",ui.Box { h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(p.edge_strong), radius: 2.0 }) })
+            }
+        }
+        v.on_input() { move e =>
+            let to = (e.x/std.f32.max(e.rect.w,1.0)*100.0).to_f64()
+            match e.kind {
+                .Down { button, .. } => if button == .Left { .Send(.Slides(.Motion(.Volume { to, done: false }))) } else { .Pass }
+                .Move => if dragging { .Send(.Slides(.Motion(.Volume { to, done: false }))) } else { .Pass }
+                .Up { .. } => .Send(.Slides(.Motion(.Volume { to, done: true })))
+                .Key { key, .. } => match key {
+                    .Left | .Down => .Send(.Slides(.Motion(.Volume { to: now-5.0, done: true })))
+                    .Right | .Up => .Send(.Slides(.Motion(.Volume { to: now+5.0, done: true })))
+                    _ => .Pass
+                }
+                _ => .Pass
+            }
+        }
+        v.describe(0u8,"Volume, ${short_number(now)}%")
+    }
+}

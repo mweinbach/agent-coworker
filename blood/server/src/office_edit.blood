@@ -14,8 +14,8 @@ fn office_ext(path: str) -> str {
 priv fn office_kind(path: str) -> protocol.OfficeKind fails { protocol.OfficeOpenError } {
     match office_ext(path) {
         "docx" | "docm" => .Word
-        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" => .Slides
-        _ => fail office_problem(.UnsupportedFormat,"Choose a .docx, .pptx, or .ppt file.")
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" | "odp" | "otp" | "fodp" => .Slides
+        _ => fail office_problem(.UnsupportedFormat,"Choose a .docx, .pptx, .ppt or .odp file.")
     }
 }
 
@@ -54,9 +54,15 @@ priv fn for_blocks(move bytes: Vec<u8>, kind: protocol.OfficeKind, target: Optio
 }
 
 @derive(Copy)
-priv enum EditorAction { Read, Edit }
+priv enum EditorAction {
+    Read
+    Edit
+    /// Putting a whole edited deck or Word file in place of this one.
+    Replace
+}
 
-/// Raw copies and wholesale replacement lack the engine's per-block permission check.
+/// Changes to blocks and raw copies skip the engine's check of what the author allows, so a restricted file refuses them.
+/// The Word editor makes that check itself, with the person at the screen, and sends the whole file.
 priv fn inspect_package(bytes: [u8], kind: protocol.OfficeKind, action: EditorAction) -> u64 needs {
     std.sys.Clock
 } fails { protocol.OfficeOpenError } {
@@ -64,6 +70,7 @@ priv fn inspect_package(bytes: [u8], kind: protocol.OfficeKind, action: EditorAc
         let word = documents.open(bytes) catch { documents.Error { message, .. } => fail bad_office(message) }
         let limits = word.docx.restrictions()
         if limits.is_signed { fail bad_office(RESTRICTED_OFFICE) }
+        if action is .Replace && limits.protection.write_password.is_some() { fail office_problem(.WriteError,RESTRICTED_OFFICE) }
         if action is .Edit && (limits.protection.is_restricting() || limits.protection.write_password.is_some()
             || limits.locked_controls > 0 || limits.protection.locks_theme || limits.protection.locks_quick_styles) {
             fail office_problem(.WriteError,RESTRICTED_OFFICE)
@@ -73,7 +80,9 @@ priv fn inspect_package(bytes: [u8], kind: protocol.OfficeKind, action: EditorAc
     let opened = open_slides(bytes)?
     let guard = opened.deck.guard()
     if guard.is_signed { fail bad_office(RESTRICTED_OFFICE) }
-    if action is .Edit && (guard.is_final || guard.password.is_some()) { fail office_problem(.WriteError,RESTRICTED_OFFICE) }
+    // The editor asks the person before it takes the mark of a final deck out, and what it sends is checked as an edit.
+    // A deck with a password for changes stays as it is, and the changes go into a copy.
+    if guard.password.is_some() && !(action is .Read) || guard.is_final && action is .Edit { fail office_problem(.WriteError,RESTRICTED_OFFICE) }
     opened.slides.len()
 }
 
@@ -153,7 +162,7 @@ priv fn receive_archive(raw: str, kind: protocol.OfficeKind, destination: str) -
     }
     if decoded.len() > OFFICE_INLINE_LIMIT { fail office_problem(.TooLarge,OFFICE_LARGE) }
     if presentations.is_old(decoded) || documents.is_convertible(decoded) { fail office_problem(.UnsupportedFormat,"Send a modern Office file.") }
-    let content = editor_content(decoded,kind,.Edit)?
+    let content = editor_content(decoded,kind,if kind == .Word { .Read } else { .Edit })?
     let prepared = fit_copy(decoded,kind,destination)?
     if prepared.len() > OFFICE_INLINE_LIMIT { fail office_problem(.TooLarge,OFFICE_LARGE) }
     (prepared,content)
@@ -208,7 +217,7 @@ priv fn save_archive(
             if !target && kind == .Slides && (presentations.is_old(read.data) || presentations.new_extension(office_ext(original)).is_some()) {
                 fail office_problem(.UnsupportedFormat,"Save changes to an old presentation as a new .pptx file.")
             }
-            let _ = inspect_package(read.data,kind,.Edit)?
+            let _ = inspect_package(read.data,kind,if p.file.is_some() { .Replace } else { .Edit })?
         }
         if p.file is .Some(file) {
             receive_archive(file,kind,path)?

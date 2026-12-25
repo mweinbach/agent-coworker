@@ -1,0 +1,466 @@
+/// Everything around the pages: the head with the name, the bars to find and link, comments and changes, and the foot.
+namespace desktop
+
+/// Comments go beside the pages from this width on, and below them in a narrower pane.
+priv const NOTES_BESIDE: f32 = 700.0
+priv const NOTES_WIDTH: f32 = 252.0
+priv const MAX_CHANGES: u64 = 100
+/// The parts of one edit that show.
+priv const MAX_PARTS: u64 = 12
+priv const MAX_COMMENTS: u64 = 200
+
+/// Where the view of a file is in the window, to give a part of it the keyboard and to read the size of the pages.
+fn preview_root(s: State) -> ui.Id {
+    let f = s.frame(s.word.window)
+    let shell = in_window("shell")
+    (if s.screen == .Preview || f.file_fills || f.rail == 0.0 { shell.child("main") } else { shell.child("rail").child("body") }).child("file")
+}
+
+fn word_root(s: State) -> ui.Id { preview_root(s).child("word") }
+
+fn word_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
+    v.col("word",ui.Box { h: .Fill }) { mut v =>
+        if s.word.doc.is_empty() { word_locked(s,mut v,p); return }
+        let d: view WordDoc = s.word.doc[0]
+        let width = if s.word.pane.w > 0.0 { s.word.width } else { v.vp().w }
+        if d.is_editable { word_toolbar(s,d,mut v,p,width) } else { word_reading_bar(s,d,mut v,p) }
+        hairline(mut v,"bar-line",p)
+        word_notices(s,d,mut v,p)
+        if d.find is .Some(find) { find_bar(d,find,mut v,p) }
+        if d.link is .Some(address) { link_bar(d,address,mut v,p) }
+        let has_notes = d.shows_notes() || d.draft.is_some()
+        if width >= NOTES_BESIDE {
+            v.row("body",ui.Box { h: .Fill }) { mut v =>
+                word_pages(s,d,mut v,p)
+                if has_notes {
+                    v.rect("notes-line",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
+                    v.scroll("notes",ui.Box { w: .Fixed { pt: NOTES_WIDTH }, h: .Fill, gap: 8.0, pad: ui.Insets.all(10.0), style: fill(mut v,p.bg) }) { mut v => word_notes(d,mut v,p) }
+                }
+            }
+        } else {
+            v.col("body",ui.Box { h: .Fill }) { mut v =>
+                word_pages(s,d,mut v,p)
+                if has_notes {
+                    hairline(mut v,"notes-line",p)
+                    v.scroll("notes",ui.Box { h: .Hug, max_h: 210.0, gap: 8.0, pad: ui.Insets.all(10.0), style: fill(mut v,p.bg) }) { mut v => word_notes(d,mut v,p) }
+                }
+            }
+        }
+        if d.is_editable { hairline(mut v,"foot-line",p); word_foot(s,d,mut v,p) }
+    }
+}
+
+/// Changes between reading and editing, in the bar with the name of the file.
+fn word_edit_button(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let d: view WordDoc = s.word.doc[0]
+    if s.word.file.asked is .Some((_,why)) && why == .Edit { caption(mut v,"opening","Opening…",p.dim,13.0,0,false) }
+    else if d.is_editable { action(mut v,p,"done","Done",.Soft,.Word(.File(.Done))) }
+    else if can_edit_word(d.file.path) { action_icon(mut v,p,"edit","pencil","Edit",.Quiet,.Word(.File(.Edit))) }
+}
+
+/// A file that opens with a password.
+priv fn word_locked(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(locked) = s.word.file.locked else { return }
+    v.col("locked",ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        symbol(mut v,"icon","lock",24.0,p.faint)
+        caption(mut v,"title","${folder_title(locked.path)} has a password",p.text,15.0,1,false)
+        v.col("form",ui.Box { w: .Fixed { pt: std.num.min(320.0,v.vp().w-48.0) }, gap: 8.0 }) { mut v =>
+            text_area(s,mut v,p,WORD_PASSWORD,"Password","Password",Area { rows: 1, width: std.num.min(320.0,v.vp().w-48.0), secret: true })
+            v.on_key(.Enter,ui.Mods {},.Word(.File(.Unlock)))
+            if locked.is_wrong { paragraph(mut v,"wrong","That is not the password.",p.danger,13.0) }
+            v.row("actions",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                action(mut v,p,"open","Open",.Primary,.Word(.File(.Unlock)))
+                action(mut v,p,"close","Close",.Quiet,.Word(.File(.Close)))
+            }
+        }
+    }
+}
+
+/// Rows about the file: what is asked before leaving, what went wrong, and what the author restricted.
+priv fn word_notices(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
+    let f = s.word.file
+    if d.file.is_asking {
+        note_box(mut v,p,"macros","This file has macros. Should the new file keep them? Cowork does not run macros in documents, but Office can.") { mut v =>
+            action(mut v,p,"keep","Keep macros (.docm)",.Primary,.Word(.File(.Macros(true))))
+            action(mut v,p,"drop","Leave out macros (.docx)",.Soft,.Word(.File(.Macros(false))))
+            action(mut v,p,"cancel","Cancel",.Quiet,.Word(.File(.Stay)))
+        }
+    } else if f.leave is .Some(next) {
+        let reloads = next is .Reload
+        note_box(mut v,p,"leave",if reloads { "Discard edits and reload from disk?" } else { "Save your changes before leaving?" }) { mut v =>
+            action(mut v,p,"stay","Keep editing",.Quiet,.Word(.File(.Stay)))
+            action(mut v,p,"drop",if reloads { "Discard and reload" } else { "Discard" },.Danger,.Word(.File(.Leave { saves: false })))
+            if !reloads && !f.is_stale { action(mut v,p,"save","Save changes",.Primary,.Word(.File(.Leave { saves: true }))) }
+        }
+    } else if f.error != "" {
+        note_box(mut v,p,"error",f.error) { mut v =>
+            if d.is_dirty() { action(mut v,p,"copy","Save a copy",.Soft,.Word(.File(.SaveAs))) }
+            if f.is_stale { action(mut v,p,"reload","Reload",.Soft,.Word(.File(.Reload))) }
+            action(mut v,p,"dismiss","Dismiss",.Quiet,.Word(.Dismiss))
+        }
+    }
+    if d.is_editable && d.file.copy.is_some() && !d.file.is_explained {
+        note_box(mut v,p,"older",d.file.explains()) { mut v =>
+            for i in 0..std.num.min(d.file.notes.len(),6) { paragraph(mut v,"left-$i",d.file.notes[i],p.dim,13.0) }
+            action(mut v,p,"close","Got it",.Quiet,.Word(.File(.GotIt)))
+        }
+    }
+    if d.is_editable { word_restrictions(s,d,mut v,p) }
+    if d.problem != "" {
+        v.row("problem",ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, right: 8.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+            paragraph(mut v,"words",d.problem,p.danger,13.0)
+            action(mut v,p,"dismiss","Dismiss",.Quiet,.Word(.Dismiss))
+        }
+    }
+}
+
+/// What the author allows, and the way around it, which only the user can take.
+priv fn word_restrictions(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
+    let shield = d.restrictions.protection
+    if !shield.is_restricting() && !(d.is_refused && d.restrictions.locked_controls > 0) { return }
+    if d.session.restraint() == .Override {
+        v.row("override",ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
+            caption(mut v,"words","You are editing in spite of the author's restrictions.",p.warning,13.0,0,true)
+            action(mut v,p,"respect","Respect them again",.Quiet,.Word(.Override(false)))
+        }
+        return
+    }
+    let words = match shield.enforced() {
+        .Some(.ReadOnly) => "The author made this document read-only."
+        .Some(.Comments) => "The author only allows comments in this document."
+        .Some(.TrackedChanges) => "The author only allows tracked changes in this document."
+        .Some(.Forms) => "The author only allows filling in the form in this document."
+        _ => if d.restrictions.locked_controls > 0 { "The author locked parts of this document." } else { "The author restricted the formatting of this document." }
+    }
+    note_box(mut v,p,"restricted",words) { mut v =>
+        if shield.password.is_some() {
+            v.col("password-box",ui.Box { w: .Fixed { pt: 170.0 } }) { mut v =>
+                text_area(s,mut v,p,WORD_PASSWORD,"Author's password","Author's password",Area { rows: 1, width: 170.0, secret: true })
+                v.on_key(.Enter,ui.Mods {},.Word(.File(.Unprotect)))
+            }
+        }
+        if shield.is_restricting() { action(mut v,p,"unprotect","Stop protection",.Soft,.Word(.File(.Unprotect))) }
+        action(mut v,p,"override","Edit anyway",.Soft,.Word(.Override(true)))
+    }
+}
+
+/// Words with their buttons in a line below.
+@inline
+fn note_box(mut v: ui.View<Msg>, p: Paint, key: str, words: str, controls: |mut ui.View<Msg>| -> ()) {
+    v.col(key,ui.Box { gap: 7.0, pad: ui.Insets.xy(14.0,9.0), style: fill(mut v,p.soft) }) { mut v =>
+        let on = p.on(p.soft)
+        paragraph(mut v,"words",words,on.text,13.0)
+        v.row("actions",ui.Box { gap: 6.0, align: .Center }) { mut v => controls(mut v) }
+    }
+}
+
+priv fn bar_field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, value: str, width: f32, field: WordField) {
+    let spec = field_style(mut v,p,value == "")
+    v.col("$key-box",ui.Box { w: .Fixed { pt: width } }) { mut v =>
+        v.field(key,label,value,spec) { move value => .Word(.Field { field, value: move value }) }
+        match field {
+            .Query => {
+                v.on_key(.Enter,ui.Mods {},.Word(.Find(.Next)))
+                v.on_key(.Enter,ui.Mods { shift: true },.Word(.Find(.Previous)))
+                v.on_key(.Escape,ui.Mods {},.Word(.Find(.Close)))
+            }
+            .With => {
+                v.on_key(.Enter,ui.Mods {},.Word(.Find(.Replace)))
+                v.on_key(.Escape,ui.Mods {},.Word(.Find(.Close)))
+            }
+            .Address => {
+                v.on_key(.Enter,ui.Mods {},.Word(.Link(.Put)))
+                v.on_key(.Escape,ui.Mods {},.Word(.Link(.Close)))
+            }
+            .Comment => {}
+        }
+    }
+}
+
+priv fn find_bar(d: WordDoc, find: WordFind, mut v: ui.View<Msg>, p: Paint) {
+    let count = find.found.len()
+    v.col("find-bar",ui.Box { gap: 6.0, pad: ui.Insets.xy(10.0,6.0) }) { mut v =>
+        v.row("find-row",ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 4.0 }) { mut v =>
+            bar_field(mut v,p,"find","Find",find.query,180.0,.Query)
+            glyph(mut v,p,"previous","chevron-up","Previous match",false,.Word(.Find(.Previous)))
+            glyph(mut v,p,"next","chevron-down","Next match",false,.Word(.Find(.Next)))
+            caption(mut v,"count",if find.query == "" { "" } else if count == 0 { "No matches" } else { "${find.at+1} of $count" },p.dim,13.0,0,true)
+            glyph(mut v,p,"close","x","Close search",false,.Word(.Find(.Close)))
+        }
+        if d.is_editable {
+            v.row("replace-row",ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                bar_field(mut v,p,"with","Replace with",find.with,180.0,.With)
+                action(mut v,p,"replace","Replace",.Quiet,.Word(.Find(.Replace)))
+                action(mut v,p,"replace-all","Replace all",.Quiet,.Word(.Find(.ReplaceAll)))
+            }
+        }
+    }
+    hairline(mut v,"find-line",p)
+}
+
+priv fn link_bar(d: WordDoc, address: str, mut v: ui.View<Msg>, p: Paint) {
+    let narrow = d.view.width > 0.0 && d.view.width < 560.0
+    v.row("link-bar",ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        bar_field(mut v,p,"address","Web address",address,if narrow { 180.0 } else { 280.0 },.Address)
+        action(mut v,p,"apply","Apply",.Primary,.Word(.Link(.Put)))
+        if d.look.link.is_some() { if narrow { glyph(mut v,p,"remove","unlink","Remove link",false,.Word(.Link(.Remove))) } else { action(mut v,p,"remove","Remove link",.Quiet,.Word(.Link(.Remove))) } }
+        v.space()
+        glyph(mut v,p,"close","x","Close",false,.Word(.Link(.Close)))
+    }
+    hairline(mut v,"link-line",p)
+}
+
+// Comments and tracked changes
+
+priv fn word_notes(d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
+    if d.draft is .Some(draft) && draft.answers == "" { draft_box(draft,mut v,p) }
+    else if d.is_editable { v.row("new",ui.Box { h: .Fixed { pt: CONTROL } }) { mut v => action(mut v,p,"comment","Comment on the selected text",.Soft,.Word(.Comment(.New))) } }
+    let shown: u64 = 0
+    for c in d.comments {
+        if c.parent.is_some() { continue }
+        if shown == MAX_COMMENTS { break }
+        shown += 1
+        comment_card(d,c,mut v,p)
+    }
+    if d.comments.is_empty() && d.changes.is_empty() && !d.is_editable { line(mut v,"No comments or changes",p.dim,13.0) }
+    let n = d.edits.len()
+    if n == 0 { return }
+    caption(mut v,"changes",if n == 1 { "1 tracked change" } else { "$n tracked changes" },p.dim,12.0,1,true)
+    for i in 0..std.num.min(n,MAX_CHANGES) { change_card(d,i,mut v,p) }
+    if n > MAX_CHANGES { paragraph(mut v,"more-changes","${n-MAX_CHANGES} more follow once some of these are accepted or rejected.",p.dim,12.0) }
+}
+
+priv fn draft_box(draft: WordDraft, mut v: ui.View<Msg>, p: Paint) {
+    let is_reply = draft.answers != ""
+    v.col("draft",ui.Box { gap: 6.0 }) { mut v =>
+        let spec = field_style(mut v,p,draft.text == "")
+        v.field("text",if is_reply { "Reply" } else { "New comment" },draft.text,spec) { move value => .Word(.Field { field: .Comment, value: move value }) }
+        v.on_key(.Escape,ui.Mods {},.Word(.Comment(.Drop)))
+        v.on_key(.Enter,if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } },.Word(.Comment(.Put)))
+        v.row("actions",ui.Box { gap: 6.0, h: .Fixed { pt: CONTROL } }) { mut v =>
+            action(mut v,p,"put",if is_reply { "Reply" } else { "Comment" },if draft.text.trim() == "" { .Soft } else { .Primary },.Word(.Comment(.Put)))
+            action(mut v,p,"drop","Cancel",.Quiet,.Word(.Comment(.Drop)))
+        }
+    }
+}
+
+priv fn comment_card(d: WordDoc, c: doc_edit.Comment, mut v: ui.View<Msg>, p: Paint) {
+    let is_active = c.id == d.active_comment
+    let style = v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.hover), radius: 10.0, border: .Some(if is_active { p.accent } else { p.edge }), border_w: 1.0 })
+    v.col("comment-${c.id}",ui.Box { style, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.on_click(.Word(.Comment(.Show(c.id.clone()))))
+        if c.quote != "" { paragraph(mut v,"quote",shorten(c.quote,120),p.dim,13.0) }
+        comment_words(c,mut v,p)
+        for answer in d.comments {
+            if answer.parent != .Some(c.id.clone()) { continue }
+            v.row("reply-${answer.id}",ui.Box { gap: 8.0 }) { mut v =>
+                v.rect("line",ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: fill(mut v,p.edge) })
+                v.col("words",ui.Box { gap: 4.0 }) { mut v => comment_words(answer,mut v,p) }
+            }
+        }
+        if !d.is_editable { return }
+        if d.draft is .Some(draft) && draft.answers == c.id { draft_box(draft,mut v,p); return }
+        v.row("actions",ui.Box { gap: 0.0, h: .Fixed { pt: CONTROL } }) { mut v =>
+            action(mut v,p,"reply","Reply",.Accent,.Word(.Comment(.Reply(c.id.clone()))))
+            if c.is_resolved { action(mut v,p,"open","Reopen",.Accent,.Word(.Comment(.Reopen(c.id.clone())))) }
+            else { action(mut v,p,"resolve","Resolve",.Accent,.Word(.Comment(.Resolve(c.id.clone())))) }
+            action(mut v,p,"delete","Delete",.Accent,.Word(.Comment(.Delete(c.id.clone()))))
+        }
+    }
+}
+
+priv fn day_of(date: str) -> str { if date.len() >= 10 && date.is_char_boundary(10) { date[..10].clone() } else { "" } }
+
+priv fn comment_words(c: doc_edit.Comment, mut v: ui.View<Msg>, p: Paint) {
+    v.row("who",ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        caption(mut v,"author",if c.author == "" { "Unknown" } else { shorten(c.author,80) },p.text,13.0,1,true)
+        if c.is_resolved { badge(mut v,p,"resolved","Resolved") }
+        caption(mut v,"day",day_of(c.date),p.dim,12.0,0,false)
+    }
+    paragraph(mut v,"text",shorten(c.text,4000),p.text,13.0)
+}
+
+priv fn change_words(kind: str) -> str {
+    match kind {
+        "insertion" => "Added"
+        "deletion" => "Removed"
+        "moved from here" => "Moved from here"
+        "moved here" => "Moved here"
+        "paragraph insertion" => "Added a paragraph break"
+        "paragraph deletion" => "Removed a paragraph break"
+        "row insertion" => "Added a table row"
+        "row deletion" => "Removed a table row"
+        "cell insertion" => "Added a table cell"
+        "cell deletion" => "Removed a table cell"
+        _ => "Changed the formatting"
+    }
+}
+
+priv fn change_card(d: WordDoc, at: u64, mut v: ui.View<Msg>, p: Paint) {
+    let edit = d.edits[at]
+    let first: view doc_edit.Tracked = d.changes[edit.from]
+    let style = v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.hover), radius: 10.0, border: .Some(p.edge), border_w: 1.0 })
+    v.col("change-$at",ui.Box { style, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.on_click(.Word(.ShowChange(edit.from)))
+        v.row("who",ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0 }) { mut v =>
+            caption(mut v,"author",if first.author == "" { "Unknown" } else { shorten(first.author,80) },p.text,13.0,1,true)
+            caption(mut v,"day",day_of(first.date),p.dim,12.0,0,false)
+        }
+        for i in edit.from..std.num.min(edit.to,edit.from+MAX_PARTS) {
+            let part: view doc_edit.Tracked = d.changes[i]
+            v.col("part-$i",ui.Box { gap: 2.0 }) { mut v =>
+                paragraph(mut v,"kind",change_words(part.kind),p.dim,12.0)
+                if part.text.trim() != "" { paragraph(mut v,"text",shorten(part.text.trim(),240),p.text,13.0) }
+            }
+        }
+        if edit.to > edit.from+MAX_PARTS { caption(mut v,"more","and ${edit.to-edit.from-MAX_PARTS} more",p.dim,12.0,0,true) }
+        if !d.is_editable { return }
+        v.row("actions",ui.Box { h: .Fixed { pt: CONTROL } }) { mut v =>
+            action(mut v,p,"accept","Accept",.Accent,.Word(.Settle { verdict: .Accept, edit: .Some(at) }))
+            action(mut v,p,"reject","Reject",.Accent,.Word(.Settle { verdict: .Reject, edit: .Some(at) }))
+        }
+    }
+}
+
+priv fn word_foot(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
+    let is_saving = s.word.file.saving.is_some()
+    let is_tight = s.word.width < 420.0 && s.word.pane.w > 0.0
+    v.row("foot",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
+        caption(mut v,"place",word_place(d),p.dim,12.0,0,false)
+        if d.session.is_tracking() { badge(mut v,p,"tracking",if is_tight { "Tracking" } else { "Tracking changes" },.Accent) }
+        v.space()
+        if d.is_dirty() { if !is_tight { caption(mut v,"state","Unsaved changes",p.accent,13.0,0,false) } }
+        else if d.file.outcome != "" { caption(mut v,"state",d.file.outcome,p.dim,13.0,0,false) }
+        action(mut v,p,"save-as","Save As…",.Quiet,.Word(.File(.SaveAs)))
+        let label = if is_saving { "Saving…" } else if d.file.copy.is_some() { "Save as new file" } else { "Save" }
+        action(mut v,p,"save",label,if is_saving || !(d.is_dirty() || d.file.copy.is_some()) { .Soft } else { .Primary },.Word(.File(.Save)))
+    }
+}
+
+// The pages
+
+fn wash_of(kind: MarkKind, p: Paint) -> ui.Color {
+    // Shares for paper, which is white in every theme. The window blends in linear light, so they are above those in Rust.
+    match kind {
+        .Selected => ui.Color.from_rgb(accent_hex(p),0.34)
+        .Found | .ActiveComment => ui.Color.from_rgb(0xffc800,0.42)
+        .Current => ui.Color.from_rgb(0xff8c00,0.52)
+        .Comment => ui.Color.from_rgb(0xffc800,0.24)
+    }
+}
+
+priv fn accent_hex(p: Paint) -> u32 { match p.shade { .BurntOrange => 0xea8c64, .OchreAmber => 0xde9e35, .KhakiSand => 0xcbb27d } }
+
+/// The white sheet of a page with its shadow, as far as it is in the pane.
+fn paper_sheet(mut v: ui.View<Msg>, spot: PageSpot, pane: ui.Size) {
+    let top = std.num.max(spot.y.to_f32(),-24.0)
+    let bottom = std.num.min((spot.y+spot.h).to_f32(),pane.h+24.0)
+    let left = std.num.max(spot.x.to_f32(),-24.0)
+    let right = std.num.min((spot.x+spot.w).to_f32(),pane.w+24.0)
+    put_at(mut v,"paper-${spot.index}",ui.Rect.new(left,top,right-left,bottom-top)) { mut v =>
+        v.rect("paper",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: 0.18 }) })
+    }
+}
+
+fn word_pages(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
+    let pane = ui.Size { w: d.view.width.to_f32(), h: d.view.height.to_f32() }
+    let ground = v.style(ui.Style { bg: .Some(p.well), clip_children: true })
+    v.stack("pages",ui.Box { h: .Fill, style: ground }) { mut v =>
+        for spot in d.spots { paper_sheet(mut v,spot,pane) }
+        for spot in d.spots { d.paper.strips_of(mut v,spot,d.scale,pane.h) }
+        v.stack("marks",ui.Box { h: .Fill }) { mut v =>
+            for mark in d.marks { for spot in d.spots { if spot.index == mark.page {
+                let _ = v.paint_rect(ui.PaintRect { at: on_screen(d,spot,mark.rect), fill: wash_of(mark.kind,p) })
+            } } }
+        }
+        v.stack("caret",ui.Box { h: .Fill }) { mut v => word_caret(s,d,mut v,p) }
+        scroll_thumb(pane,d.view.top,d.whole_height,mut v,p)
+    }
+    v.describe(0u8,if d.is_editable { "Document" } else { "Document preview" })
+    let is_editable = d.is_editable
+    v.on_input() { move e => match e.kind {
+        .Down { button, clicks } => match button {
+            .Left => if e.x > e.rect.w-14.0 && d.whole_height > d.view.height { .Send(.Word(.ScrollTo(thumb_target(pane,d.whole_height,e.y)))) } else { .Send(.Word(.Press { x: e.x, y: e.y, clicks, mods: e.mods })) }
+            .Right => .Send(.Word(.Point { x: e.x, y: e.y, at: ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0) }))
+            _ => .Pass
+        }
+        .Move => if d.press.is_some() { .Send(.Word(.Drag { x: e.x, y: e.y })) } else { .Pass }
+        .Up { .. } | .Cancel => if d.press.is_some() { .Send(.Word(.Release)) } else { .Pass }
+        .Wheel { dx, dy, .. } => .Send(.Word(.Scroll { dx, dy }))
+        .Text { text } => if is_editable { .Send(.Word(.Type(text.clone()))) } else { .Pass }
+        .Composing { text, .. } => if is_editable { .Send(.Word(.Compose(text.clone()))) } else { .Pass }
+        .Key { key, .. } => if key is .Escape { if d.has_open() { .Send(.Word(.Key { key, mods: e.mods })) } else { .Pass } } else if takes_key(key,e.mods,is_editable) { .Send(.Word(.Key { key, mods: e.mods })) } else { .Pass }
+        .Focus => .Send(.Word(.Focus(true)))
+        .Blur => .Send(.Word(.Focus(false)))
+        _ => .Pass
+    } }
+}
+
+/// Whether the document wants a key. All others are commands of the window.
+priv fn takes_key(key: ui.KeyIn, m: ui.Mods, is_editable: bool) -> bool {
+    let chord = if std.os.macos() { m.cmd } else { m.ctrl }
+    match key {
+        .Char { ch } => {
+            if !chord { return false }
+            let c = if ch >= 'A' && ch <= 'Z' { ch+32u32 } else { ch }
+            if m.opt { return is_editable && ((c >= '0' && c <= '6') || c == 'm') }
+            if c is 'a' | 'c' | 'f' | 'g' { return true }
+            is_editable && c is 'b' | 'i' | 'u' | 'x' | 'v' | 'z' | 'y' | 'k' | 's' | '7' | '8' | '&' | '*'
+        }
+        .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown | .Space => true
+        .Enter | .Backspace | .Delete | .Tab => is_editable
+        _ => false
+    }
+}
+
+priv fn on_screen(d: WordDoc, spot: PageSpot, r: drawing.Rect) -> ui.Rect {
+    ui.Rect.new((spot.x+r.x*d.scale).to_f32(),(spot.y+r.y*d.scale).to_f32(),(r.w*d.scale).to_f32(),(r.h*d.scale).to_f32())
+}
+
+/// Where the caret is in the pane.
+fn WordDoc.caret_box(d: WordDoc) -> Option<ui.Rect> {
+    let .Some(at) = d.caret else { return .None }
+    for spot in d.spots {
+        if spot.index != at.page { continue }
+        let box = on_screen(d,spot,at.rect)
+        let x = std.f32.round(box.x*d.view.device.to_f32())/d.view.device.to_f32()
+        return .Some(ui.Rect.new(x-0.5,box.y,1.5,std.num.max(box.h,8.0)))
+    }
+    .None
+}
+
+priv fn word_caret(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
+    if !d.is_editable { return }
+    let .Some(box) = d.caret_box() else { return }
+    if d.composing != "" {
+        // The text of an input method stands over the page until it is finished.
+        let size = std.num.max(box.h*0.74,8.0)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box.x,box.y,v.measure_text(d.composing,font(size,0))+2.0,box.h), fill: ui.Color.from_rgb(0xffffff,1.0) })
+        let _ = v.paint_text(d.composing,ui.PaintText { at: ui.Rect.new(box.x+1.0,box.y,1.0,box.h), pin_y: .Center, font: font(size,0), color: ui.Color.from_rgb(0x1a1a1a,1.0) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box.x,box.y+box.h-1.5,v.measure_text(d.composing,font(size,0))+2.0,1.5), fill: p.accent })
+        return
+    }
+    if d.session.has_selection() || (s.word.is_caret_off && s.word.is_focused) { return }
+    let _ = v.paint_rect(ui.PaintRect { at: box, fill: ui.Color.from_rgb(0x1a1a1a,if s.word.is_focused { 1.0 } else { 0.45 }) })
+}
+
+// The bar at the right edge
+
+/// How long the thumb is for pages of this height, in points.
+priv fn thumb_size(pane: ui.Size, whole: f64) -> f32 { std.num.max(28.0,(pane.h.to_f64()*pane.h.to_f64()/std.num.max(whole,1.0)).to_f32()) }
+
+/// Where the pages scroll to for a click at this height.
+fn thumb_target(pane: ui.Size, whole: f64, y: f32) -> f32 {
+    let room = pane.h-thumb_size(pane,whole)
+    if room <= 0.0 { return 0.0 }
+    std.num.clamp((y-thumb_size(pane,whole)/2.0)/room,0.0,1.0)*(whole-pane.h.to_f64()).to_f32()
+}
+
+fn scroll_thumb(pane: ui.Size, at: f64, whole: f64, mut v: ui.View<Msg>, p: Paint) {
+    if whole <= pane.h.to_f64() || pane.h <= 0.0 { return }
+    let size = thumb_size(pane,whole)
+    let top = (at/(whole-pane.h.to_f64())).to_f32()*(pane.h-size)
+    v.stack("thumb",ui.Box { h: .Fill }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(pane.w-9.0,top+2.0,6.0,size-4.0), fill: p.on(p.well).edge_strong, radius: 3.0 })
+    }
+}

@@ -122,6 +122,9 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     s.launch = std.enc.hex_str(nonce.view_of())
     s.restore_preferences()
+    s.allow_from_options()
+    if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
+    s.pages.zone = time_zone()
     s.prepare_project(folder,explicit)
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
@@ -146,6 +149,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 .CheckRelease => d.main.review_release()
                 .OpenUrl(url) => d.main.launch_link(url)
                 .Reveal(path) => d.main.reveal(path)
+                .ReadLook => d.main.act(.Set(.SystemLook(system_is_dark())))
+                .ReadZone => d.main.act(.Set(.Zone(time_zone())))
+                .SaveReport => d.main.save_report()
+                .OpenLogs => d.main.open_logs()
                 _ => {}
             }
             r.invalidate(0)
@@ -154,67 +161,88 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     if d.main.root.is_empty() { return 0 }
     d.main.reconnect = true
-    while !d.main.quit && d.main.reconnect {
-        d.main.reconnect = false
-        d.main.link = .Starting
-        let worker = client.Worker.new()
-        defer worker.release()
-        let phone = d.main.take_mobile_host()
-        let options = client.Options {
-            dir: d.main.root.clone(), name: "cowork-desktop", home: d.main.home.clone(),
-            server: d.main.server.clone(), mobile_host: phone.clone(), startup: d.main.setup_models.grants.clone(),
-            relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
-        }
-        let inputs = std.sync.Channel.new<WorkerInput>(2)
-        let results = std.sync.Channel.new<Completion>(2)
-        defer inputs.release()
-        defer results.release()
-        scope {
-            let processor = fork { background(inputs,results,letters.clone()) }
-            let io = fork { worker.run(options) }
-            while !d.main.quit && !d.main.reconnect {
-                r.set_idle_wait_ms(d.pause())
-                if !turn(mut r,mut d) { d.main.quit = true; break }
-                let dirty = d.pump(worker)
-                d.start_jobs(inputs)
-                if d.finish_jobs(results) { dirty = true }
-                if d.look_after(mut r) { dirty = true }
-                if dirty { r.invalidate_all() }
+    let slide_asks = std.sync.Channel.new<SlideTask>(32)
+    let slide_answers = std.sync.Channel.new<SlideReply>(32)
+    defer slide_asks.release()
+    defer slide_answers.release()
+    let show_asks = std.sync.Channel.new<ShowAsk>(32)
+    let show_frames = std.sync.Channel.new<ShowFrame>(4)
+    defer show_asks.release()
+    defer show_frames.release()
+    let desks = std.sync.Channel.new<PdfDesk>(1)
+    defer desks.release()
+    let author = std.sys.Env.var("USER") ?? std.sys.Env.var("USERNAME") ?? "Cowork"
+    let places = font_places()
+    scope {
+        // Open presentations live on this thread, so they last longer than a connection.
+        let desk = fork { slides_worker(places,slide_asks,slide_answers) }
+        let projector = fork { show_worker(show_asks,show_frames) }
+        while !d.main.quit && d.main.reconnect {
+            d.main.reconnect = false
+            d.main.restart_pdf()
+            d.main.link = .Starting
+            let worker = client.Worker.new()
+            defer worker.release()
+            let phone = d.main.take_mobile_host()
+            let options = client.Options {
+                dir: d.main.root.clone(), name: "cowork-desktop", home: d.main.home.clone(),
+                server: d.main.server.clone(), mobile_host: phone.clone(), startup: d.main.setup_models.grants.clone(), yolo: d.main.pages.options.yolo,
+                relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
             }
-            worker.stop()
-            inputs.close()
-            results.close()
-            io.join_ok()
-            processor.join_ok()
+            let inputs = std.sync.Channel.new<WorkerInput>(2)
+            let results = std.sync.Channel.new<Completion>(2)
+            defer inputs.release()
+            defer results.release()
+            scope {
+                let processor = fork { background(inputs,results,author,places,desks,letters.clone()) }
+                let io = fork { worker.run(options) }
+                while !d.main.quit && !d.main.reconnect {
+                    r.set_idle_wait_ms(d.pause())
+                    if !turn(mut r,mut d) { d.main.quit = true; break }
+                    let dirty = d.pump(worker)
+                    d.start_jobs(inputs)
+                    d.main.ask_pdf(inputs)
+                    if d.finish_jobs(results) { dirty = true }
+                    if d.main.slides_turn(slide_asks,slide_answers) { dirty = true }
+                    if d.main.show_turn(show_asks,show_frames) { dirty = true }
+                    if d.look_after(mut r) { dirty = true }
+                    if dirty { r.invalidate_all() }
+                }
+                worker.stop()
+                inputs.close()
+                results.close()
+                io.join_ok()
+                processor.join_ok()
+            }
+            if d.main.reconnect {
+                d.main.closed("")
+                d.main.error = ""
+                for s in mut d.small { s.closed(""); s.error = "" }
+                r.invalidate_all()
+            }
         }
-        if d.main.reconnect {
-            d.main.closed("")
-            d.main.error = ""
-            for s in mut d.small { s.closed(""); s.error = "" }
-            r.invalidate_all()
-        }
+        slide_asks.close()
+        slide_answers.close()
+        show_asks.close()
+        show_frames.close()
+        desk.join_ok()
+        projector.join_ok()
     }
     if r.open_error_count() == 0 { 0 } else { 2 }
 }
 
 /// What every window needs between two turns. Says whether something on the screen changed.
-priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, std.sys.Clock } {
+priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
     let dirty = d.settle()
     let now = unix_now()
     if d.main.look_after(0,now,mut r) { dirty = true }
     for s in mut d.small { let id = s.chrome.window; if s.look_after(id,now,mut r) { dirty = true } }
-    if d.key_on != d.main.chrome.quick_key && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
-        d.key_on = d.main.chrome.quick_key
-        // Space, as each system numbers its keys.
-        if !d.key_on { let _ = slot.sh.unregister_hotkey(QUICK_KEY) }
-        else if slot.sh.has_cap(ui.CAP_HOTKEYS) { let _ = slot.sh.register_hotkey(QUICK_KEY,if std.os.macos() { 49 } else { 32 },ui.Mods { cmd: true, shift: true }) }
-        r.restore_slot(i,move slot)
-    }
     dirty
 }
 
-priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, std.sys.Clock } {
+priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
     let dirty = s.tick(now)
+    if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
     if s.feed.tick(now,s.running) { dirty = true }
     if s.feed.date_rows() { dirty = true }
     s.feed.settle()
@@ -224,11 +252,15 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         if h.feed.date_rows() { dirty = true }
         h.feed.settle()
     }
-    let wants = s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || (!s.feed.rows.is_empty() && s.screen is .Chat)
+    let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || s.slides.wants_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }
     let .Some(slot) = r.take_slot(i) else { return dirty }
     if s.clipboard(mut slot.sh) { dirty = true }
+    if s.tend_window(mut slot.sh) { dirty = true }
+    if s.word_in_window(mut slot.sh,slot.session.scene) { dirty = true }
+    if s.pdf_in_window(mut slot.sh,slot.session.scene) { dirty = true }
+    if s.text_in_window(mut slot.sh,slot.session.scene) { dirty = true }
     s.images(mut slot.sh)
     s.remote.update_image(mut slot.sh)
     if s.measured(slot.session.scene) { dirty = true }
@@ -237,6 +269,12 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         let _ = slot.sh.set_ui_scale(s.chrome.scale.to_u64())
         dirty = true
     }
+    if s.chrome.still != s.pages.options.still {
+        s.chrome.still = s.pages.options.still
+        slot.session.set_motion(if s.chrome.still { .Reduced } else { .Full })
+    }
+    if s.slides_window(mut slot.sh) { dirty = true }
+    if s.showing_slides() && s.slides.measured(slot.session.scene) { dirty = true }
     r.restore_slot(i,move slot)
     dirty
 }
@@ -245,7 +283,7 @@ priv fn State.launch_link(mut s: State, url: str) needs { ui.desktop.Host } {
     if !safe_link(url) || (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the link." }
 }
 
-priv fn State.reveal(mut s: State, path: str) needs { ui.desktop.Host } {
+fn State.reveal(mut s: State, path: str) needs { ui.desktop.Host } {
     if (try ui.desktop.reveal_file(path)).is_err() { s.error = "Could not show this file." }
 }
 
@@ -255,7 +293,10 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
     let dirty = false
     if s.paste_requested {
         s.paste_requested = false
-        if s.screen == .Chat && s.prompt.is_none() {
+        if s.pages.typing.name != "" {
+            if win.clipboard_read() is .Some(body) { s.act(.Set(.Typing(.Insert(body)))) }
+            dirty = true
+        } else if s.screen == .Chat && s.prompt.is_none() {
             if win.clipboard_read() is .Some(body) { s.insert_lines(body) }
             else { s.error = "The clipboard has no text." }
             dirty = true
@@ -270,7 +311,7 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
 }
 
 /// Does what the reducer asked for outside the window.
-fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process } {
+fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     if s.effects.is_empty() { return false }
     let dirty = false
     let actions = std.mem.take(mut s.effects)
@@ -284,6 +325,9 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .Attach => { s.choose(.Files); dirty = true }
             .StarterFiles => { s.choose(.Starters); dirty = true }
             .SaveCopy => { s.save_as(); dirty = true }
+            .WordSaveAs => { s.word_save_as(); dirty = true }
+            .WordPicture => { s.word_choose_picture(); dirty = true }
+            .WritePdf(file) => { s.write_pdf(file); dirty = true }
             .WriteCopy { stamp, prepared } => { s.write_copy(stamp,move prepared); dirty = true }
             .ProviderProgram(provider) => { s.choose_provider_program(provider); dirty = true }
             .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }
@@ -297,6 +341,10 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .Remember => if s.chrome.window == 0 { s.store_preferences(); dirty = true }
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
+            .ReadLook => { s.act(.Set(.SystemLook(system_is_dark()))); dirty = true }
+            .ReadZone => { s.act(.Set(.Zone(time_zone()))); dirty = true }
+            .SaveReport => { s.save_report(); dirty = true }
+            .OpenLogs => { s.open_logs(); dirty = true }
             .Reveal(path) => { s.reveal(path); dirty = true }
             .OpenFile(path) => { s.open_outside(path); dirty = true }
             .Trash(path) => { s.trash_file(path); dirty = true }

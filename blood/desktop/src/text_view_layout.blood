@@ -1,0 +1,405 @@
+/// Where the parts of a text stand in a pane of some width. Only what is near the view gets its exact places, so a long file
+/// opens at once.
+namespace desktop
+
+const TEXT_PAD: f64 = 12.0
+/// The path above the text, with its gap.
+priv const TEXT_HEAD: f64 = 36.0
+priv const TEXT_CELL_PAD: (f32,f32) = (10.0,6.0)
+/// Columns get no narrower than this. A wider table goes sideways.
+priv const MIN_COLUMN: f32 = 120.0
+
+/// A line on the screen: `from` to `to` of a part. `sway` is the box that goes sideways with it, from 1.
+@derive(Copy)
+struct TextRow { top: f64, height: f32, left: f32, part: u64, from: u64, to: u64, sway: u64 = 0 }
+
+@derive(Copy,Eq)
+enum TextShapeKind { Bar, Ground, Head, Rule, Frame, Task(bool), Picture(u64) }
+
+@derive(Copy)
+struct TextShape { kind: TextShapeKind, top: f64, left: f32, w: f32, h: f32, sway: u64 = 0 }
+
+/// A box whose content is wider than it: code, or a table. `key` is its first part.
+@derive(Copy)
+struct TextSway { key: u64, top: f64, left: f32, w: f32, h: f32, whole: f32 }
+
+/// A stretch of a line at its place.
+@derive(Copy)
+struct TextPiece { from: u64, to: u64, x: f32, w: f32, bit: TextBit }
+
+struct TextLayout {
+    width: f32 = 0.0, scale: f32 = 1.0,
+    rows: Vec<TextRow> = [],
+    shapes: Vec<TextShape> = [],
+    sways: Vec<TextSway> = [],
+    /// Where the next part begins, and which one it is.
+    height: f64 = 0.0, next: u64 = 0,
+    /// The bottom of the part before, and the room that it wants.
+    below: f32 = 0.0,
+    /// The highest line, for looking up what shows.
+    tallest: f32 = 0.0,
+    /// The numbers in front of lines of code need this much.
+    numbers: f32 = 0.0,
+}
+
+/// Widths that are known already. Words come again and again. `window` measures them. Without one all letters are as wide as each other.
+@derive(std.Default)
+struct TextWidths { known: std.BTreeMap<str,f32> = std.BTreeMap.new(), window: u64 = 0 }
+
+/// The size, height and face of a stretch.
+fn text_font(kind: TextKind, cut: TextCut, scale: f32) -> (f32,u8) {
+    let size: f32 = match kind {
+        .Heading(level) => match level { 1 => 18.0, 2 => 16.0, 3 => 14.5, _ => 13.0 }
+        .Code => 12.5
+        _ => 15.0
+    }
+    let face: u8 = match cut {
+        .Code => ui.FACE_MONO
+        .Slant => if kind is .Heading(_) { ui.FACE_SEMIBOLD } else { FACE_ITALIC }
+        .Strong => ui.FACE_SEMIBOLD
+        .Body => if kind is .Heading(_) { ui.FACE_SEMIBOLD } else if kind is .Code { ui.FACE_MONO } else { 0 }
+    }
+    (size*scale*(if cut is .Code && !(kind is .Code) { 0.9 } else { 1.0 }),face)
+}
+
+fn text_height(kind: TextKind, scale: f32) -> f32 {
+    scale*match kind {
+        .Heading(level) => match level { 1 => 25.0, 2 => 23.0, 3 => 21.0, _ => 20.0 }
+        .Code => 18.0
+        _ => 22.4
+    }
+}
+
+/// How wide a text in one style is.
+fn TextWidths.of(mut k: TextWidths, text: view str, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    if text.is_empty() { return 0.0 }
+    // All plain letters of this face are as wide as each other.
+    if face == ui.FACE_MONO {
+        let is_even = for i in 0..text.len() { let b = text.byte(i); if b < 32 || b > 126 { break false } } else { true }
+        if is_even && text.len() > 1 { return k.of("0",size,face)*text.len().to_f32() }
+    }
+    if text.len() > 64 { return k.measure(text,size,face) }
+    let key = "$face ${std.f32.round(size*20.0).to_u64()} $text"
+    if k.known.get_cloned(key) is .Some(w) { return w }
+    let w = k.measure(text,size,face)
+    if k.known.len() > 65536 { k.known.clear() }
+    k.known.insert(key,w)
+    w
+}
+
+priv fn TextWidths.measure(k: TextWidths, text: view str, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    let bytes = std.bytes.of_str(text)
+    if k.window != 0 {
+        let w = ui.WindowHost.measure_text(k.window,bytes.view_of(),size,ui_face(face).to_u64(),[])
+        if w > 0.0 && w.is_finite() { return w }
+    }
+    let n: u64 = 0
+    for b in bytes { if (b & 0xc0) != 0x80 { n += 1 } }
+    n.to_f32()*size*0.6
+}
+
+/// The number that the window knows a face by.
+priv fn ui_face(face: u8) -> u8 { font(12.0,face).face }
+
+/// The style at a place, and where it ends.
+fn TextPart.bit_at(p: TextPart, at: u64, end: u64) -> TextBit {
+    let lo: u64 = 0
+    let hi = p.bits.len()
+    while lo < hi { let mid = (lo+hi)/2; if p.bits[mid].to <= at { lo = mid+1 } else { hi = mid } }
+    let cut: TextCut = if p.kind is .Code { .Code } else { .Body }
+    if lo == p.bits.len() || p.bits[lo].from >= end { return TextBit { from: at, to: end, cut } }
+    let b = p.bits[lo]
+    if b.from > at { return TextBit { from: at, to: b.from, cut } }
+    TextBit { from: at, to: std.num.min(b.to,end), ..b }
+}
+
+/// The stretches of a line at their places, with tabs as wide as they are.
+fn TextPart.pieces(p: TextPart, mut k: TextWidths, from: u64, to: u64, scale: f32) -> Vec<TextPiece> needs { ui.WindowHost } {
+    let out: Vec<TextPiece> = []
+    let x: f32 = 0.0
+    let at = from
+    while at < to {
+        let bit = p.bit_at(at,to)
+        let (size,face) = text_font(p.kind,bit.cut,scale)
+        let end = bit.to
+        if p.kind is .Code {
+            if p.text.byte(at) == '\t' {
+                let step = k.of("    ",size,face)
+                let next = (std.f32.floor(x/step+0.01)+1.0)*step
+                out.push(TextPiece { from: at, to: at+1, x, w: next-x, bit: TextBit { from: at, to: at+1, cut: .Code } })
+                x = next
+                at += 1
+                continue
+            }
+            // Long lines come in stretches, so that only those in view are drawn.
+            if end > at+200 { end = std.num.max(p.text.floor_char_boundary(at+200),at+1) }
+            for i in at..end { if p.text.byte(i) == '\t' { end = i; break } }
+        }
+        let w = k.of(p.text[at..end],size,face)
+        out.push(TextPiece { from: at, to: end, x, w, bit })
+        x += w
+        at = end
+    }
+    out
+}
+
+/// Breaks a part into lines that are at most `width` wide. It gives the place after each line, and how wide the widest is.
+fn TextPart.break_lines(p: TextPart, mut k: TextWidths, width: f32, scale: f32) -> (Vec<(u64,u64)>,f32) needs { ui.WindowHost } {
+    let out: Vec<(u64,u64)> = []
+    let widest: f32 = 0.0
+    let n = p.text.len()
+    let from: u64 = 0
+    let at: u64 = 0
+    let x: f32 = 0.0
+    // The end of the line without the spaces after it.
+    let inked: u64 = 0
+    while at < n {
+        if p.text.byte(at) == '\n' {
+            out.push((from,at))
+            at += 1
+            from = at; inked = at; x = 0.0
+            continue
+        }
+        let is_space = p.text.byte(at) is ' ' | '\t'
+        let end = at
+        while end < n && p.text.byte(end) != '\n' && (p.text.byte(end) is ' ' | '\t') == is_space {
+            end += 1
+            // Scripts without spaces break between any two letters.
+            if end < n && end-at >= 256 && p.text.is_char_boundary(end) { break }
+            if end < n && p.text.byte(end) >= 0xe3 && p.text.byte(end) <= 0xed && p.text.is_char_boundary(end) { break }
+        }
+        let w = p.width_of(mut k,at,end,scale)
+        if is_space { x += w; at = end; continue }
+        if x+w <= width { x += w; at = end; inked = end; widest = std.num.max(widest,x); continue }
+        if from < at && inked > from { out.push((from,inked)); from = at; inked = at; x = 0.0; continue }
+        // A word that is wider than the line breaks where the line is full.
+        let to = p.fitting(mut k,at,end,width-x,scale)
+        out.push((from,to))
+        widest = std.num.max(widest,width)
+        at = to
+        from = to; inked = to; x = 0.0
+    }
+    if from < n || out.is_empty() || (n > 0 && p.text.byte(n-1) == '\n') { out.push((from,if inked > from && !(p.kind is .Code) { inked } else { n })) }
+    (out,widest)
+}
+
+priv fn TextPart.width_of(p: TextPart, mut k: TextWidths, from: u64, to: u64, scale: f32) -> f32 needs { ui.WindowHost } {
+    let w: f32 = 0.0
+    let at = from
+    while at < to {
+        let bit = p.bit_at(at,to)
+        let (size,face) = text_font(p.kind,bit.cut,scale)
+        w += k.of(p.text[at..bit.to],size,face)
+        at = bit.to
+    }
+    w
+}
+
+/// The end of the longest start of a word that fits, and at least one letter.
+priv fn TextPart.fitting(p: TextPart, mut k: TextWidths, from: u64, to: u64, width: f32, scale: f32) -> u64 needs { ui.WindowHost } {
+    let at = from
+    let x: f32 = 0.0
+    while at < to {
+        let end = at+1
+        while end < to && !p.text.is_char_boundary(end) { end += 1 }
+        x += p.width_of(mut k,at,end,scale)
+        if x > width && at > from { return at }
+        at = end
+    }
+    to
+}
+
+/// Lays out the parts from the next one on, until `is_enough` says so. True when all have their place.
+fn TextLayout.go_on(mut l: TextLayout, mut k: TextWidths, read: TextRead, pictures: std.BTreeMap<str,TextShot>, folder: str, is_enough: |TextLayout| -> bool) -> bool needs { ui.WindowHost } {
+    if l.next == 0 { l.height = TEXT_HEAD+(if read.is_short { 20.0 } else { 0.0 }) }
+    while l.next < read.parts.len() {
+        if is_enough(l) { return false }
+        let part: view TextPart = read.parts[l.next]
+        if part.table > 0 && part.table <= read.tables.len() {
+            let table: view TextTable = read.tables[part.table-1]
+            l.space(12.0,16.0)
+            l.add_table(mut k,read,table)
+            l.next = std.num.max(table.end,l.next+1)
+            continue
+        }
+        l.space(part.above,part.below)
+        let top = l.height
+        match part.kind {
+            .Rule => { l.shapes.push(TextShape { kind: .Rule, top, left: part.left, w: std.num.max(l.width-part.left,20.0), h: 1.0 }); l.height += 1.0 }
+            .Picture => l.add_picture(mut k,part,pictures,folder)
+            .Code => if read.is_markdown { l.add_code(mut k,part,part.left) } else if read.is_code { l.add_source(mut k,part,read.lines) } else { l.add_lines(mut k,part,0.0,l.width,0) }
+            _ => {
+                if part.task is .Some(done) { l.shapes.push(TextShape { kind: .Task(done), top: top+3.0, left: part.left-24.0, w: 16.0, h: 16.0 }) }
+                l.add_lines(mut k,part,part.left,l.width-part.left,0)
+            }
+        }
+        for bar in part.bars {
+            // The bar goes through the gap to the part before, when that is in the same quote.
+            let joins = l.next > 0 && read.parts[l.next-1].bars.contains(bar)
+            let from = if joins { top-std.num.max(part.above,read.parts[l.next-1].below).to_f64() } else { top }
+            l.shapes.push(TextShape { kind: .Bar, top: from, left: bar, w: 2.5, h: (l.height-from).to_f32() })
+        }
+        l.next += 1
+    }
+    true
+}
+
+/// The room between two parts is the larger of what they want.
+priv fn TextLayout.space(mut l: TextLayout, above: f32, below: f32) {
+    if l.next > 0 { l.height += std.num.max(l.below,above).to_f64() }
+    l.below = below
+}
+
+priv fn TextLayout.add_lines(mut l: TextLayout, mut k: TextWidths, p: TextPart, left: f32, width: f32, sway: u64) needs { ui.WindowHost } {
+    let height = text_height(p.kind,l.scale)
+    let (lines,_) = p.break_lines(mut k,std.num.max(width,24.0),l.scale)
+    for (from,to) in lines {
+        l.rows.push(TextRow { top: l.height, height, left, part: l.next, from, to, sway })
+        l.height += height.to_f64()
+    }
+    l.tallest = std.num.max(l.tallest,height)
+}
+
+/// Lines of code, which don't wrap. Gives how wide the widest is.
+priv fn TextLayout.add_unbroken(mut l: TextLayout, mut k: TextWidths, p: TextPart, left: f32, sway: u64) -> f32 needs { ui.WindowHost } {
+    let height = text_height(.Code,l.scale)
+    let (size,face) = text_font(.Code,.Code,l.scale)
+    let widest: f32 = 0.0
+    let from: u64 = 0
+    while true {
+        let to = from
+        let tabs: u64 = 0
+        while to < p.text.len() && p.text.byte(to) != '\n' { if p.text.byte(to) == '\t' { tabs += 1 }; to += 1 }
+        let end = if to > from && p.text.byte(to-1) == '\r' { to-1 } else { to }
+        l.rows.push(TextRow { top: l.height, height, left, part: l.next, from, to: end, sway })
+        l.height += height.to_f64()
+        widest = std.num.max(widest,k.of(p.text[from..end],size,face)+k.of("0",size,face)*4.0*tabs.to_f32())
+        if to >= p.text.len() { break }
+        from = to+1
+    }
+    l.tallest = std.num.max(l.tallest,height)
+    widest
+}
+
+priv fn TextLayout.add_code(mut l: TextLayout, mut k: TextWidths, p: TextPart, left: f32) needs { ui.WindowHost } {
+    let top = l.height
+    let width = std.num.max(l.width-left,40.0)
+    let sway = l.sways.len()+1
+    l.sways.push(TextSway { key: l.next, top, left, w: width, h: 0.0, whole: 0.0 })
+    l.height += 10.0
+    let widest = l.add_unbroken(mut k,p,left+12.0,sway)
+    l.height += 10.0
+    let h = (l.height-top).to_f32()
+    l.sways[sway-1].h = h
+    l.sways[sway-1].whole = widest+24.0
+    l.shapes.push(TextShape { kind: .Ground, top, left, w: width, h })
+}
+
+/// A file of code, with the numbers of its lines before it.
+priv fn TextLayout.add_source(mut l: TextLayout, mut k: TextWidths, p: TextPart, lines: u64) needs { ui.WindowHost } {
+    let (size,face) = text_font(.Code,.Code,l.scale)
+    l.numbers = k.of("0",size,face)*"$lines".len().to_f32()
+    let left = l.numbers+14.0
+    let top = l.height
+    l.sways.push(TextSway { key: l.next, top, left, w: std.num.max(l.width-left,40.0), h: 0.0, whole: 0.0 })
+    let widest = l.add_unbroken(mut k,p,left,1)
+    l.sways[0].h = (l.height-top).to_f32()
+    l.sways[0].whole = widest+8.0
+}
+
+priv fn TextLayout.add_picture(mut l: TextLayout, mut k: TextWidths, p: TextPart, pictures: std.BTreeMap<str,TextShot>, folder: str) needs { ui.WindowHost } {
+    let room = std.num.max(l.width-p.left,40.0)
+    if pictures.get_view(picture_place(folder,p.source)) is .Some(shot) && shot.w > 0.0 {
+        let w = std.num.min(shot.w*l.scale,room)
+        let h = shot.h*w/shot.w
+        l.shapes.push(TextShape { kind: .Picture(l.next), top: l.height, left: p.left, w, h })
+        l.height += h.to_f64()
+        return
+    }
+    // Without it, its words show.
+    l.add_lines(mut k,p,p.left,room,0)
+}
+
+priv fn TextLayout.add_table(mut l: TextLayout, mut k: TextWidths, read: TextRead, table: TextTable) needs { ui.WindowHost } {
+    let count = table.columns.len()
+    if count == 0 || table.end <= table.first { return }
+    let left = read.parts[table.first].left
+    let room = std.num.max(l.width-left,40.0)
+    let (pad_x,pad_y) = TEXT_CELL_PAD
+    // How wide each column would be, and its widest word.
+    let wide: Vec<f32> = []
+    for _ in 0..count { wide.push(24.0) }
+    for i in table.first..table.end {
+        let cell: view TextPart = read.parts[i]
+        if cell.column >= count { continue }
+        let (_,w) = cell.break_lines(mut k,100000.0,l.scale)
+        wide[cell.column] = std.num.max(wide[cell.column],std.f32.ceil(w)+2.0*pad_x)
+    }
+    narrow_widest(mut wide,room)
+    let whole: f32 = 0.0
+    for w in wide { whole += w }
+    let sway: u64 = if whole > room+0.5 { l.sways.push(TextSway { key: table.first, top: l.height, left, w: room, h: 0.0, whole }); l.sways.len() } else { 0 }
+    let top = l.height
+    let height = text_height(.Cell,l.scale)
+    l.tallest = std.num.max(l.tallest,height)
+    let i = table.first
+    while i < table.end {
+        let line = read.parts[i].line
+        let first_row = l.rows.len()
+        let most: u64 = 1
+        while i < table.end && read.parts[i].line == line {
+            let cell: view TextPart = read.parts[i]
+            if cell.column < count {
+                let x = left
+                for c in 0..cell.column { x += wide[c] }
+                let inner = wide[cell.column]-2.0*pad_x
+                let (lines,_) = cell.break_lines(mut k,std.num.max(inner,8.0),l.scale)
+                for j in 0..lines.len() {
+                    let (from,to) = lines[j]
+                    let slack = inner-cell.width_of(mut k,from,to,l.scale)
+                    let shift = match table.columns[cell.column] { .Right => slack, .Center => slack/2.0, _ => 0.0 }
+                    l.rows.push(TextRow { top: l.height+pad_y.to_f64()+j.to_f64()*height.to_f64(), height, left: x+pad_x+std.num.max(shift,0.0), part: i, from, to, sway })
+                }
+                most = std.num.max(most,lines.len())
+            }
+            i += 1
+        }
+        // Lines are looked up by where they are.
+        if most > 1 { sort_rows(mut l.rows,first_row) }
+        let h = most.to_f32()*height+2.0*pad_y
+        if line == 0 { l.shapes.push(TextShape { kind: .Head, top: l.height, left, w: std.num.min(whole,100000.0), h, sway }) }
+        else { l.shapes.push(TextShape { kind: .Rule, top: l.height, left, w: whole, h: 1.0, sway }) }
+        l.height += h.to_f64()
+    }
+    let h = (l.height-top).to_f32()
+    let x = left
+    for c in 0..count-1 { x += wide[c]; l.shapes.push(TextShape { kind: .Rule, top, left: x, w: 1.0, h, sway }) }
+    l.shapes.push(TextShape { kind: .Frame, top, left, w: whole, h, sway })
+    if sway > 0 { l.sways[sway-1].h = h }
+}
+
+/// By top, then as they were. The rows of one line of a table are few.
+priv fn sort_rows(mut rows: Vec<TextRow>, from: u64) {
+    let some = rows.slice(from,rows.len())
+    some.sort_by { a, b => if a.top < b.top { .Less } else if a.top > b.top { .Greater } else if a.part < b.part { .Less } else if a.part > b.part { .Greater } else { .Equal } }
+    rows.truncate(from)
+    rows.append_move(move some)
+}
+
+/// The widest columns give way first until all fit in `room`, or are as narrow as they get.
+priv fn narrow_widest(mut wide: Vec<f32>, room: f32) {
+    // Halves the range of the widest that is allowed.
+    let total: f32 = 0.0
+    let most: f32 = 0.0
+    for w in wide { total += w; most = std.num.max(most,w) }
+    if total <= room { return }
+    let lo = std.num.min(MIN_COLUMN,most)
+    let hi = most
+    for _ in 0..24 {
+        let mid = (lo+hi)/2.0
+        let sum: f32 = 0.0
+        for w in wide { sum += std.num.min(w,mid) }
+        if sum > room { hi = mid } else { lo = mid }
+    }
+    for w in mut wide { w = std.num.min(w,lo) }
+}

@@ -1,0 +1,1157 @@
+/// The transitions that bend or break the whole picture. Each says what color a place on screen has at a moment, from finished
+/// pictures of the old and the new slide.
+///
+/// Places are measured in slide heights from the middle, right and down, and depth goes away from the viewer. Colors have their
+/// opacity multiplied in.
+namespace desktop
+
+const SHADE_PI: f32 = 3.14159265
+/// How far the eye is from the slide.
+const EYE: f32 = 2.5
+/// Steps to the cells next to one.
+const AROUND: [f32; 3] = [-1.0, 0.0, 1.0]
+
+@derive(Copy)
+struct V2 { x: f32, y: f32 }
+
+@derive(Copy)
+struct V3 { x: f32, y: f32, z: f32 }
+
+/// A color.
+@derive(Copy)
+struct V4 { r: f32, g: f32, b: f32, a: f32 }
+
+@inline
+fn v2(x: f32, y: f32) -> V2 { V2 { x, y } }
+@inline
+fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+@inline
+fn v4(r: f32, g: f32, b: f32, a: f32) -> V4 { V4 { r, g, b, a } }
+
+@inline
+fn V2.all(k: f32) -> V2 { v2(k, k) }
+@inline
+fn V2.plus(a: V2, b: V2) -> V2 { v2(a.x + b.x, a.y + b.y) }
+@inline
+fn V2.minus(a: V2, b: V2) -> V2 { v2(a.x - b.x, a.y - b.y) }
+@inline
+fn V2.by(a: V2, b: V2) -> V2 { v2(a.x * b.x, a.y * b.y) }
+@inline
+fn V2.per(a: V2, b: V2) -> V2 { v2(a.x / b.x, a.y / b.y) }
+@inline
+fn V2.times(a: V2, k: f32) -> V2 { v2(a.x * k, a.y * k) }
+@inline
+fn V2.dot(a: V2, b: V2) -> f32 { a.x * b.x + a.y * b.y }
+@inline
+fn V2.length(a: V2) -> f32 { std.f32.sqrt(a.dot(a)) }
+@inline
+fn V2.unit(a: V2) -> V2 { a.times(1.0 / a.length()) }
+@inline
+fn V2.abs(a: V2) -> V2 { v2(std.f32.abs(a.x), std.f32.abs(a.y)) }
+@inline
+fn V2.floor(a: V2) -> V2 { v2(std.f32.floor(a.x), std.f32.floor(a.y)) }
+@inline
+fn V2.sign(a: V2) -> V2 { v2(sign_of(a.x), sign_of(a.y)) }
+@inline
+fn V2.clamp(a: V2, lo: V2, hi: V2) -> V2 { v2(std.f32.min(std.f32.max(a.x, lo.x), hi.x), std.f32.min(std.f32.max(a.y, lo.y), hi.y)) }
+@inline
+fn V2.mix(a: V2, b: V2, t: f32) -> V2 { v2(mix(a.x, b.x, t), mix(a.y, b.y, t)) }
+@inline
+fn V2.yx(a: V2) -> V2 { v2(a.y, a.x) }
+@inline
+fn V2.deep(a: V2, z: f32) -> V3 { v3(a.x, a.y, z) }
+
+@inline
+fn V3.xy(a: V3) -> V2 { v2(a.x, a.y) }
+@inline
+fn V3.plus(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+@inline
+fn V3.minus(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+@inline
+fn V3.times(a: V3, k: f32) -> V3 { v3(a.x * k, a.y * k, a.z * k) }
+@inline
+fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+fn V3.cross(a: V3, b: V3) -> V3 { v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+
+@inline
+fn V4.all(k: f32) -> V4 { v4(k, k, k, k) }
+@inline
+fn V4.plus(a: V4, b: V4) -> V4 { v4(a.r + b.r, a.g + b.g, a.b + b.b, a.a + b.a) }
+@inline
+fn V4.times(a: V4, k: f32) -> V4 { v4(a.r * k, a.g * k, a.b * k, a.a * k) }
+@inline
+fn V4.mix(a: V4, b: V4, t: f32) -> V4 { a.times(1.0 - t).plus(b.times(t)) }
+
+@inline
+fn sign_of(x: f32) -> f32 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+@inline
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@inline
+fn edge_step(edge: f32, x: f32) -> f32 { if x >= edge { 1.0 } else { 0.0 } }
+
+/// Slow at both ends.
+@inline
+fn smooth(t: f32) -> f32 {
+    let x = std.f32.clamp(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// How far t is on the way from a to b.
+@inline
+fn span(t: f32, a: f32, b: f32) -> f32 { std.f32.clamp((t - a) / (b - a), 0.0, 1.0) }
+
+/// A number between 0 and 1 that looks random.
+fn hash1(p: V2) -> f32 {
+    let qx = wrapped(p.x * 0.1031 + 0.37)
+    let qy = wrapped(p.y * 0.1030 + 0.37)
+    let more = qx * (qy + 33.33) + qy * (qx + 33.33)
+    wrapped((qx + qy + more * 2.0) * ((qx + more) * 7.13 + 1.7))
+}
+
+@inline
+fn hash2(p: V2) -> V2 { v2(hash1(p), hash1(p.plus(v2(17.3, 41.7)))) }
+
+@inline
+fn wrapped(x: f32) -> f32 { x - std.f32.floor(x) }
+
+@inline
+fn spin(p: V2, angle: f32) -> V2 {
+    let (s, c) = std.f32.sin_cos(angle)
+    v2(p.x * c - p.y * s, p.x * s + p.y * c)
+}
+
+@inline
+fn over(top: V4, below: V4) -> V4 { top.plus(below.times(1.0 - top.a)) }
+
+@inline
+fn lit(c: V4, light: f32) -> V4 { v4(std.f32.min(c.r * light, c.a), std.f32.min(c.g * light, c.a), std.f32.min(c.b * light, c.a), c.a) }
+
+fn paper(light: f32) -> V4 {
+    let k = std.f32.clamp(light, 0.0, 1.05)
+    v4(0.95 * k, 0.95 * k, 0.94 * k, 1.0)
+}
+
+/// Where the line of sight through p meets a flat thing at o with the sides ax and ay. The first two numbers are the place on it.
+/// The third is how far away it is, or below 0 for a miss.
+fn hit(p: V2, o: V3, ax: V3, ay: V3) -> V3 {
+    let ray = p.deep(EYE)
+    let n = ax.cross(ay)
+    let along = ray.dot(n)
+    if std.f32.abs(along) < 0.0001 { return v3(0.0, 0.0, -1.0) }
+    let eye = v3(0.0, 0.0, -EYE)
+    let k = o.minus(eye).dot(n) / along
+    if k <= 0.02 { return v3(0.0, 0.0, -1.0) }
+    let q = eye.plus(ray.times(k)).minus(o)
+    v3(q.dot(ax), q.dot(ay), k)
+}
+
+@inline
+fn faces(p: V2, ax: V3, ay: V3) -> bool { p.deep(EYE).dot(ax.cross(ay)) > 0.0 }
+
+/// A moment of such a transition.
+struct Bend {
+    /// How much of it is over.
+    share: f32,
+    way: V2,
+    form: f32,
+    /// Only what is on the slides moves, over one background that turns into the other.
+    is_content: bool,
+    aspect: f32,
+    half: V2,
+    pixel: f32,
+    old: Canvas,
+    new: Canvas,
+    old_ground: Option<Canvas> = .None,
+    new_ground: Option<Canvas> = .None,
+}
+
+fn Bend.of(own: slide_motion.Shade, share: f64, move old: Canvas, move new: Canvas) -> Bend {
+    let aspect = old.width.to_f32() / std.num.max(old.height, 1).to_f32()
+    Bend {
+        share: std.f64.clamp(share, 0.0, 1.0).to_f32(), way: v2(own.way.x.to_f32(), own.way.y.to_f32()),
+        // Peeling off is the third way to turn a page.
+        form: if own.kind == .PeelOff { 2.0 } else { own.form.to_f32() },
+        is_content: own.kind.moves_content(), aspect, half: v2(aspect * 0.5, 0.5), pixel: 1.0 / std.num.max(old.height, 1).to_f32(), old, new,
+    }
+}
+
+@inline
+fn Bend.place(m: Bend, uv: V2) -> V2 { v2((uv.x - 0.5) * m.aspect, uv.y - 0.5) }
+@inline
+fn Bend.share_of(m: Bend, p: V2) -> V2 { v2(p.x / m.aspect + 0.5, p.y + 0.5) }
+
+/// How much of a pixel at p is on the slide. `far` is how much smaller things are there.
+@inline
+fn Bend.cover(m: Bend, p: V2, far: f32) -> f32 {
+    let gap = m.half.minus(p.abs())
+    std.f32.clamp(std.f32.min(gap.x, gap.y) / (m.pixel * std.f32.max(far, 0.01)) + 0.5, 0.0, 1.0)
+}
+
+@inline
+fn Bend.old_of(m: Bend, uv: V2) -> V4 { m.old.color_at(uv.x, uv.y) }
+
+fn Bend.old_at(m: Bend, p: V2, far: f32) -> V4 {
+    let on = m.cover(p, far)
+    if on <= 0.0 { return V4.all(0.0) }
+    let uv = m.share_of(p)
+    m.old.color_at(uv.x, uv.y).times(on)
+}
+
+fn Bend.new_at(m: Bend, p: V2, far: f32) -> V4 {
+    let on = m.cover(p, far)
+    if on <= 0.0 { return V4.all(0.0) }
+    let uv = m.share_of(p)
+    m.new.color_at(uv.x, uv.y).times(on)
+}
+
+/// What is behind everything: the dark, or one background fading into the other.
+fn Bend.ground(m: Bend, uv: V2) -> V4 {
+    let dark = v4(0.0, 0.0, 0.0, 1.0)
+    let .Some(new) = m.new_ground else { return dark }
+    let after = new.color_at(uv.x, uv.y)
+    let .Some(old) = m.old_ground else { return over(after.times(smooth(m.share)), dark) }
+    over(old.color_at(uv.x, uv.y).mix(after, smooth(m.share)), dark)
+}
+
+/// The color at a place, in shares of the slide.
+fn bend(m: Bend, kind: slide_motion.ShadeKind, uv: V2) -> V4 {
+    match kind {
+        .Airplane => bend_airplane(m, uv)
+        .Comb => bend_comb(m, uv)
+        .Conveyor => bend_conveyor(m, uv)
+        .Crush => bend_crush(m, uv)
+        .Cube | .Rotate => bend_cube(m, uv)
+        .Curtains => bend_curtains(m, uv)
+        .Doors | .Window => bend_doors(m, uv)
+        .Drape => bend_drape(m, uv)
+        .FallOver => bend_fall(m, uv)
+        .Ferris => bend_ferris(m, uv)
+        .Flash => bend_flash(m, uv)
+        .Flip => bend_flip(m, uv)
+        .FlyThrough => bend_fly_through(m, uv)
+        .Fracture => bend_fracture(m, uv)
+        .Gallery => bend_gallery(m, uv)
+        .Glitter => bend_glitter(m, uv)
+        .Honeycomb => bend_honeycomb(m, uv)
+        .Newsflash => bend_newsflash(m, uv)
+        .Origami => bend_origami(m, uv)
+        .PageCurl | .PeelOff => bend_curl(m, uv)
+        .Pan => bend_pan(m, uv)
+        .Prestige => bend_prestige(m, uv)
+        .Ripple => bend_ripple(m, uv)
+        .Shred => bend_shred(m, uv)
+        .Switch => bend_switch(m, uv)
+        .Vortex => bend_vortex(m, uv)
+        .Warp => bend_warp(m, uv)
+        .Wind => bend_wind(m, uv)
+    }
+}
+
+// The slide folds into a paper plane and flies off.
+fn airplane_folded(q: V2, n: V2, nose: V2, c: f32) -> V3 {
+    // Where a flap that turns around a line comes from. The third number is 1 for a hit.
+    let d = q.minus(nose).dot(n)
+    if std.f32.abs(c) < 0.02 || d * c <= 0.0 { return q.deep(0.0) }
+    let from_d = d / c
+    q.plus(n.times(from_d - d)).deep(1.0)
+}
+
+fn airplane_first(m: Bend, q: V2, nose: V2, c: f32) -> V4 {
+    let n = v2(0.70711, 0.70711)
+    let flap = airplane_folded(q, n, nose, c)
+    let on = m.cover(flap.xy(), 1.0) * flap.z
+    // The flap lies on the sheet, so its edge must not let the slide behind shine through.
+    if c < 0.0 && on > 0.5 { return paper(0.93 - 0.1 * (1.0 + c)) }
+    if c > 0.0 && flap.z > 0.0 { return v4(0.2, 0.0, 0.0, on) }
+    if q.minus(nose).dot(n) > 0.0 { return V4.all(0.0) }
+    v4(0.1, 0.0, 0.0, m.cover(q, 1.0))
+}
+
+fn bend_airplane(m: Bend, uv: V2) -> V4 {
+    let t = m.share
+    let side = m.way.x
+    let p = m.place(uv)
+    p.x *= side
+    let behind = m.new_at(m.place(uv), 1.0)
+    let c1 = std.f32.cos(SHADE_PI * smooth(span(t, 0.0, 0.2)))
+    let c2 = std.f32.cos(SHADE_PI * smooth(span(t, 0.2, 0.4)))
+    let small = smooth(span(t, 0.05, 0.5))
+    let fly = span(t, 0.5, 1.0)
+    let go = fly * fly
+    let center = v2(go * (m.aspect + 0.4), std.f32.sin(fly * SHADE_PI * 1.1) * 0.16 - go * 0.35)
+    let size = mix(1.0, 0.5, small) * mix(1.0, 0.45, go)
+    let angle = mix(0.0, -0.25, smooth(span(t, 0.4, 0.6))) + std.f32.sin(fly * SHADE_PI * 2.0) * 0.12
+    let q = spin(p.minus(center), -angle).times(1.0 / size)
+    // The wings stand up a little.
+    let wing = mix(1.0, 0.5, smooth(span(t, 0.4, 0.55)))
+    let is_low = q.y > 0.0
+    q.y = q.y / wing
+    let flipped = v2(q.x, std.f32.abs(q.y))
+    let nose = v2(m.half.x, 0.0)
+    let n = v2(0.38268, 0.92388)
+    let flap = airplane_folded(flipped, n, nose, c2)
+    let from_q = flipped
+    let out = V4.all(0.0)
+    if c2 < 0.0 && flap.z > 0.0 {
+        let sheet = airplane_first(m, flap.xy(), nose, c1)
+        out = paper(0.88).times(sheet.a)
+    }
+    if out.a < 0.99 {
+        let beyond = flipped.minus(nose).dot(n) > 0.0
+        if c2 > 0.0 && flap.z > 0.0 {
+            from_q = flap.xy()
+            beyond = false
+        }
+        if !beyond {
+            let sheet = airplane_first(m, from_q, nose, c1)
+            if sheet.r < 0.3 && sheet.a > 0.0 {
+                // Still the front of the slide.
+                let source = from_q
+                if sheet.r > 0.15 { source = airplane_folded(from_q, v2(0.70711, 0.70711), nose, c1).xy() }
+                source.y *= (if is_low { 1.0 } else { -1.0 })
+                source.x *= side
+                sheet = m.old_at(source, 1.0)
+            }
+            out = over(out, sheet)
+        }
+    }
+    let fold = smooth(span(t, 0.4, 0.55))
+    out = lit(out, mix(1.0, if is_low { 0.72 } else { 1.0 }, fold))
+    let shadow = 0.25 * small * (1.0 - span(t, 0.1, 0.3)) * m.cover(p.minus(center).times(1.0 / size).minus(v2(0.02, 0.04)), 30.0)
+    over(out, lit(behind, 1.0 - shadow))
+}
+
+// Strips of both slides move past each other.
+fn bend_comb(m: Bend, uv: V2) -> V4 {
+    let along = m.way.abs()
+    let s = smooth(m.share)
+    let strip = std.f32.floor(uv.dot(along.yx()) * 10.0)
+    let side = 1.0 - 2.0 * (strip - 2.0 * std.f32.floor(strip * 0.5))
+    let shifted = uv.minus(along.times(side).times(s))
+    let at = shifted.dot(along)
+    if at >= 0.0 && at <= 1.0 { return m.old_at(m.place(shifted), 1.0) }
+    m.new_at(m.place(shifted.plus(along.times(side))), 0.01)
+}
+
+// The content goes by on a belt.
+fn conveyor_item(m: Bend, p: V2, at: f32, t: f32) -> V3 {
+    let lift = std.f32.sin(SHADE_PI * t)
+    let turn = 0.5 * lift * m.way.x
+    let o = v3(at * m.aspect * 1.15, lift * 0.06, 0.7 * lift)
+    hit(p, o, v3(std.f32.cos(turn), 0.0, std.f32.sin(turn)), v3(0.0, 1.0, 0.0))
+}
+
+fn bend_conveyor(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let s = smooth(t)
+    let a = conveyor_item(m, p, s * m.way.x, t)
+    let b = conveyor_item(m, p, (s - 1.0) * m.way.x, t)
+    let out = m.ground(uv)
+    if a.z > 0.0 { out = over(m.old_at(a.xy(), a.z), out) }
+    if b.z > 0.0 { out = over(m.new_at(b.xy(), b.z), out) }
+    out
+}
+
+// The slide is crumpled into a ball that drops.
+// Which way the piece at p leans, and how far it is to the next one.
+fn crush_facet(p: V2) -> V3 {
+    let cell = p.floor()
+    let best: f32 = 9.0
+    let second: f32 = 9.0
+    let id = cell
+    for y in AROUND {
+        for x in AROUND {
+            let c = cell.plus(v2(x, y))
+            let d = p.minus(c).minus(hash2(c)).length()
+            if d < best {
+                second = best
+                best = d
+                id = c
+            } else if d < second {
+                second = d
+            }
+        }
+    }
+    hash2(id.plus(V2.all(7.0))).times(2.0).minus(V2.all(1.0)).deep(second - best)
+}
+
+fn bend_crush(m: Bend, uv: V2) -> V4 {
+    let t = m.share
+    let p = m.place(uv)
+    let below = m.new_at(p, 1.0)
+    let k = smooth(span(t, 0.0, 0.62))
+    let drop = span(t, 0.62, 1.0)
+    let center = v2(0.0, drop * drop * 1.3 - std.f32.sin(drop * SHADE_PI) * 0.06)
+    let q = spin(p.minus(center), drop * 2.5 + k * 0.5)
+    let size = mix(1.0, 0.36, k)
+    let big = crush_facet(q.times(1.0 / size).times(4.0).plus(V2.all(3.0)))
+    let small = crush_facet(q.times(1.0 / size).times(9.0).plus(V2.all(11.0)))
+    let slope = big.xy().times(0.65).plus(small.xy().times(0.35))
+    let sheet = m.half.times(size).minus(q.abs())
+    let ball = 0.2 - q.length()
+    let gap = mix(std.f32.min(sheet.x, sheet.y), ball, k * k) + (big.x * 0.03 + small.y * 0.015) * k
+    let on = std.f32.clamp(gap / m.pixel + 0.5, 0.0, 1.0)
+    let source = q.times(1.0 / size).plus(slope.times(0.22).times(k)).clamp(m.half.times(-1.0), m.half)
+    let round = 1.0 - 0.45 * k * std.f32.smoothstep(0.05, 0.22, q.length())
+    let crease = 1.0 - 0.35 * k * (1.0 - std.f32.smoothstep(0.0, 0.08, big.z))
+    let light = (1.0 - slope.y * 0.45 * k - slope.x * 0.3 * k) * round * crease
+    // More of the back shows the smaller it gets.
+    let is_back = edge_step(0.55, hash1(big.xy().times(50.0).floor())) * std.f32.smoothstep(0.35, 0.8, k)
+    let color = lit(m.old_at(source, 0.01), light).mix(paper(light * 0.95), is_back).times(on)
+    let shadow = 0.4 * k * (1.0 - drop) * (1.0 - std.f32.smoothstep(0.0, 0.2, p.minus(center).minus(v2(0.03, 0.05)).length() - 0.12))
+    over(color, lit(below, 1.0 - shadow))
+}
+
+// Two sides of a block that turns. Form 1 is seen from inside.
+fn bend_cube(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let s = smooth(t)
+    let is_inside = m.form > 0.5
+    let w = m.way
+    let deep = std.f32.abs(w.dot(m.half))
+    let back = std.f32.sin(SHADE_PI * t) * (if is_inside { 0.25 } else { 0.55 })
+    let sign_in: f32 = if is_inside { -1.0 } else { 1.0 }
+    let middle = v3(0.0, 0.0, deep * sign_in + back)
+    let out = V4.all(0.0)
+    let nearest: f32 = 1000.0
+    for i in 0..2 {
+        let turn = (s - i.to_f32()) * SHADE_PI * 0.5 * sign_in
+        let c = std.f32.cos(turn)
+        let n = std.f32.sin(turn)
+        // The side, and which way it looks.
+        let normal = w.times(n).deep(-c).times(sign_in)
+        let ax = v3(1.0, 0.0, 0.0)
+        let ay = v3(0.0, 1.0, 0.0)
+        if std.f32.abs(w.x) > 0.5 { ax = v3(c, 0.0, n * w.x) } else { ay = v3(0.0, c, n * w.y) }
+        let h = hit(p, middle.plus(normal.times(deep)), ax, ay)
+        if h.z <= 0.0 || !faces(p, ax, ay) { continue }
+        let color = m.new_at(h.xy(), h.z)
+        if i == 0 { color = m.old_at(h.xy(), h.z) }
+        let light = if m.is_content { 1.0 - 0.15 * std.f32.abs(n) } else { 1.0 - 0.45 * std.f32.abs(n) }
+        color = lit(color, light)
+        if h.z < nearest { out = over(color, out) } else { out = over(out, color) }
+        nearest = std.f32.min(nearest, h.z)
+    }
+    over(out, m.ground(uv))
+}
+
+// A page that rolls off. Form 0 turns a leaf of a book, 1 turns the page, 2 peels it off.
+fn curl_sheet_of(m: Bend, p: V2, is_leaf: bool) -> f32 {
+    let on = m.cover(p, 1.0)
+    if is_leaf { on *= std.f32.clamp(p.x / m.pixel + 0.5, 0.0, 1.0) }
+    on
+}
+
+fn bend_curl(m: Bend, uv: V2) -> V4 {
+    let t = m.share
+    let s = mix(t, smooth(t), 0.7)
+    // Everything is worked out for a page that turns to the left.
+    let mirror = v2(if m.way.x > 0.0 { -1.0 } else { 1.0 }, 1.0)
+    let p = m.place(uv).by(mirror)
+    let is_leaf = m.form < 0.5
+    let is_peel = m.form > 1.5
+    let lean = (if is_peel { 0.75 } else { 0.12 }) * (1.0 - s) * (if is_leaf { 0.8 } else { 1.0 })
+    let d = v2(1.0, lean).unit()
+    let reach = d.dot(m.half)
+    let radius: f32 = if is_peel { 0.14 } else { 0.1 }
+    let line = mix(reach, -reach - 3.2 * radius, s)
+    if is_leaf {
+        radius = 0.09 * std.f32.sin(SHADE_PI * std.f32.clamp(s, 0.0, 1.0)) + 0.0005
+        line = mix(reach, 0.0, s)
+    }
+    let a = p.dot(d)
+    let under = m.new_at(p.by(mirror), 0.01)
+    let out = under
+    if a <= line { out = m.old_at(p.by(mirror), 0.01) }
+    // The shadow of the roll on both pages.
+    let away = std.f32.abs(a - line) - radius
+    let dark = 0.45 * (1.0 - std.f32.smoothstep(0.0, 0.16, away)) * std.f32.sin(SHADE_PI * std.f32.clamp(s * 1.02, 0.0, 1.0))
+    out = lit(out, 1.0 - dark)
+    if a > line + radius { return out }
+    if a > line {
+        // The part that starts to rise.
+        let turn = std.f32.asin(std.f32.clamp((a - line) / radius, 0.0, 1.0))
+        let q = p.plus(d.times(line + radius * turn - a))
+        out = over(lit(m.old_at(q.by(mirror), 0.01), 1.0 - 0.35 * std.f32.sin(turn)).times(curl_sheet_of(m, q, false)), out)
+        let q2 = p.plus(d.times(line + radius * (SHADE_PI - turn) - a))
+        let on = curl_sheet_of(m, q2, is_leaf)
+        let light = 0.72 + 0.28 * (1.0 - std.f32.sin(turn)) + 0.08 * std.f32.sin(turn * 2.0)
+        let back = paper(light).mix(lit(m.old_at(q2.by(mirror), 0.01), light), 0.12)
+        if is_leaf { back = lit(m.new_at(v2(-q2.x, q2.y).by(mirror), 0.01), light) }
+        return over(back.times(on), out)
+    }
+    let q3 = p.plus(d.times(2.0 * (line - a) + SHADE_PI * radius))
+    let on = curl_sheet_of(m, q3, is_leaf)
+    let light = 1.0 - 0.14 * (1.0 - std.f32.smoothstep(0.0, 0.1, line - a))
+    let back = paper(light).mix(lit(m.old_at(q3.by(mirror), 0.01), light), 0.12)
+    if is_leaf { back = lit(m.new_at(v2(-q3.x, q3.y).by(mirror), 0.01), light) }
+    over(back.times(on), out)
+}
+
+// The slide becomes the two halves of a stage curtain, which open.
+fn bend_curtains(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let half = m.half.x
+    let side: f32 = if p.x > 0.0 { 1.0 } else { -1.0 }
+    // Counted from the outer end of the half.
+    let x = half - std.f32.abs(p.x)
+    let hang = uv.y
+    let soft = smooth(span(t, 0.0, 0.25))
+    let open = smooth(span(t, 0.2 + 0.06 * hang, 0.94 + 0.06 * hang))
+    let gather = 1.0 - 0.25 * std.f32.sin(SHADE_PI * std.f32.clamp(hang * 1.15, 0.0, 1.0)) * open
+    let width = std.f32.max(half * (1.0 - open * 1.04) * gather, 0.0001)
+    let u = x / width
+    let below = m.new_at(p, 1.0)
+    let shade = lit(below, 1.0 - 0.5 * (1.0 - std.f32.smoothstep(0.0, 0.12, x - width)) * (1.0 - open))
+    if u > 1.0 { return shade }
+    let folds: f32 = 7.0
+    let wave = u * folds * 2.0 * SHADE_PI + std.f32.sin(t * 9.0 + hang * 3.0) * 0.35 * soft
+    let source = v2(side * (half - std.f32.clamp(u + std.f32.sin(wave) * 0.02 * soft, 0.0, 1.0) * half), p.y)
+    let light = 1.0 - soft * (0.28 - 0.3 * std.f32.cos(wave)) - 0.15 * open
+    let hem = 0.5 - 0.012 * soft * (1.0 - std.f32.cos(wave)) - p.y
+    let on = std.f32.clamp(hem / m.pixel + 0.5, 0.0, 1.0)
+    over(lit(m.old_at(source, 0.01), light).times(on), shade)
+}
+
+// The slide opens in the middle and the new one comes through.
+fn bend_doors(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let s = smooth(t)
+    let along = m.way.abs()
+    let is_content = m.is_content
+    let out = m.ground(uv)
+    let far = hit(p, v3(0.0, 0.0, 1.8 * (1.0 - s)), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0))
+    let enter = if is_content { smooth(span(t, 0.2, 0.9)) } else { 1.0 - 0.7 * (1.0 - s) }
+    if is_content {
+        out = over(m.new_at(far.xy(), far.z).times(enter), out)
+    } else {
+        out = over(lit(m.new_at(far.xy(), far.z), enter), out)
+    }
+    let deep = along.dot(m.half)
+    // Doors open towards the viewer, windows away.
+    let swing = s * (if is_content { -1.6 } else { 1.75 })
+    let leave = if is_content { 1.0 - smooth(span(t, 0.35, 0.95)) } else { 1.0 }
+    for i in 0..2 {
+        let side = i.to_f32() * 2.0 - 1.0
+        // From the hinge at the outer edge to the middle.
+        let c = std.f32.cos(swing)
+        let n = std.f32.sin(swing)
+        let arm = along.times(c).deep(side * n)
+        let hinge = along.times(side).times(deep).deep(0.0)
+        let ax = v3(1.0, 0.0, 0.0)
+        let ay = v3(0.0, 1.0, 0.0)
+        if along.x > 0.5 { ax = arm } else { ay = arm }
+        let h = hit(p, hinge, ax, ay)
+        let q = h.xy().plus(along.times(side).times(deep))
+        if h.z <= 0.0 || q.dot(along) * side < 0.0 { continue }
+        out = over(lit(m.old_at(q, h.z), 1.0 - 0.5 * std.f32.abs(n)).times(leave), out)
+    }
+    out
+}
+
+// The slide is a cloth that is drawn away to one side.
+fn bend_drape(m: Bend, uv: V2) -> V4 {
+    let t = m.share
+    let mirror = v2(if m.way.x > 0.0 { -1.0 } else { 1.0 }, 1.0)
+    let p = m.place(uv).by(mirror)
+    let hang = uv.y
+    let half = m.half.x
+    let below = m.new_at(p.by(mirror), 0.01)
+    // The top is pulled first, and the rest swings after it.
+    let pull = smooth(span(t, 0.0, 0.8))
+    let swing = smooth(span(t, 0.05 + 0.2 * hang, 0.8 + 0.2 * hang))
+    let edge = mix(half, -half - 0.12, mix(pull, swing, hang))
+    let width = edge + half
+    let x = p.x + half
+    let gap = x - width
+    let shade = lit(below, 1.0 - 0.45 * (1.0 - std.f32.smoothstep(0.0, 0.14, gap)) * std.f32.sin(SHADE_PI * t))
+    if width <= 0.0005 { return below }
+    let tight = 1.0 - width / (2.0 * half)
+    let u = std.f32.clamp(x / width, 0.0, 1.0)
+    // More and deeper folds the closer it is drawn, leaning as it swings.
+    let wave = u * 26.0 + hang * 5.0 * swing + t * 4.0
+    let deep = std.f32.smoothstep(0.0, 0.35, tight)
+    let source = v2((std.f32.clamp(u + std.f32.sin(wave) * 0.018 * deep, 0.0, 1.0) * 2.0 - 1.0) * half, p.y)
+    let light = 1.0 + deep * (0.26 * std.f32.cos(wave) - 0.2) - 0.1 * tight
+    let hem = 0.5 - deep * 0.02 * (1.0 + std.f32.sin(wave)) - 0.3 * tight * tight * u - p.y
+    let on = std.f32.clamp(hem / m.pixel + 0.5, 0.0, 1.0) * std.f32.clamp(-gap / m.pixel + 0.5, 0.0, 1.0)
+    over(lit(m.old_at(source.by(mirror), 0.01), light).times(on), shade)
+}
+
+// The slide tips over its corner and falls.
+fn bend_fall(m: Bend, uv: V2) -> V4 {
+    let t = m.share
+    let mirror = v2(if m.way.x > 0.0 { -1.0 } else { 1.0 }, 1.0)
+    let p = m.place(uv).by(mirror)
+    let below = m.new_at(p.by(mirror), 0.01)
+    // Slow at first, then faster, as things fall.
+    let turn = -1.75 * std.f32.pow(t, 2.4)
+    let tilt = 0.9 * t * t
+    let corner = v3(-m.half.x, 0.5 + 0.9 * std.f32.pow(t, 5.0), 0.0)
+    let across = v3(std.f32.cos(turn), std.f32.sin(turn), 0.0)
+    let down = v3(-std.f32.sin(turn) * std.f32.cos(tilt), std.f32.cos(turn) * std.f32.cos(tilt), -std.f32.sin(tilt))
+    let h = hit(p, corner, across, down)
+    let q = h.xy().plus(v2(-m.half.x, 0.5))
+    let cast = m.cover(p.minus(v2(-0.4 * t, 0.2 * t)), 40.0) * (1.0 - t) * std.f32.min(t * 6.0, 1.0)
+    let shade = lit(below, 1.0 - 0.35 * cast)
+    if h.z <= 0.0 { return shade }
+    over(lit(m.old_at(q.by(mirror), h.z), 1.0 - 0.4 * t), shade)
+}
+
+// The content hangs on a large wheel and stays upright.
+const FERRIS_WHEEL: f32 = 2.1
+
+fn ferris_offset(m: Bend, turn: f32) -> V2 { v2(std.f32.sin(turn) * m.way.x, 1.0 - std.f32.cos(turn)).times(FERRIS_WHEEL) }
+
+fn bend_ferris(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let s = smooth(m.share)
+    let whole: f32 = 1.3
+    let a = p.minus(ferris_offset(m, s * whole))
+    let b = p.minus(ferris_offset(m, (s - 1.0) * whole))
+    over(m.new_at(b, 1.0), over(m.old_at(a, 1.0), m.ground(uv)))
+}
+
+// A flash, out of which the new slide comes.
+fn bend_flash(m: Bend, uv: V2) -> V4 {
+    let t = m.share
+    let p = m.place(uv)
+    let white = V4.all(1.0)
+    if t < 0.2 { return m.old_at(p, 0.01).mix(white, smooth(t / 0.2)) }
+    white.mix(m.new_at(p, 0.01), smooth(span(t, 0.25, 1.0)))
+}
+
+// The slide turns over, with the new one on its back.
+fn bend_flip(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let turn = smooth(t) * SHADE_PI * m.way.x
+    let o = v3(0.0, 0.0, 0.7 * std.f32.sin(SHADE_PI * t))
+    let ax = v3(std.f32.cos(turn), 0.0, std.f32.sin(turn))
+    let ay = v3(0.0, 1.0, 0.0)
+    let h = hit(p, o, ax, ay)
+    let out = m.ground(uv)
+    if h.z <= 0.0 { return out }
+    let light = 1.0 - 0.45 * std.f32.abs(std.f32.sin(turn))
+    if faces(p, ax, ay) { return over(lit(m.old_at(h.xy(), h.z), light), out) }
+    over(lit(m.new_at(v2(-h.x, h.y), h.z), light), out)
+}
+
+// The content comes from far away, or from behind the viewer. Forms: in, out, and both with a
+// bounce.
+fn bend_fly_through(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let f = m.form
+    let is_out = f > 0.5 && f < 1.5 || f > 2.5
+    let leave = smooth(span(t, 0.0, 0.6))
+    let enter = smooth(span(t, 0.25, 1.0))
+    if f > 1.5 {
+        // Goes a little too far and swings back.
+        let u = span(t, 0.25, 1.0)
+        enter = 1.0 - std.f32.exp(-6.0 * u) * std.f32.cos(9.0 * u) * (1.0 - u)
+    }
+    let a = 1.0 + 2.2 * leave
+    let b = mix(0.25, 1.0, enter)
+    if is_out {
+        a = 1.0 - 0.75 * leave
+        b = mix(3.0, 1.0, enter)
+    }
+    let out = over(m.old_at(p.times(1.0 / a), 1.0 / a).times(1.0 - leave), m.ground(uv))
+    out = over(m.new_at(p.times(1.0 / b), 1.0 / b).times(smooth(span(t, 0.25, 0.7))), out)
+    out
+}
+
+// The slide breaks into pieces that fall out of it.
+const FRACTURE_GRID: V2 = V2 { x: 10.0, y: 6.0 }
+
+fn fracture_seed(cell: V2) -> V2 { cell.plus(V2.all(0.15)).plus(hash2(cell.plus(V2.all(3.0))).times(0.7)) }
+
+// The piece that a place belongs to, and how close it is to the next one.
+fn fracture_piece(p: V2) -> V3 {
+    let cell = p.floor()
+    let best: f32 = 9.0
+    let second: f32 = 9.0
+    let id = cell
+    for y in AROUND {
+        for x in AROUND {
+            let c = cell.plus(v2(x, y))
+            if c.x < 0.0 || c.y < 0.0 || c.x >= FRACTURE_GRID.x || c.y >= FRACTURE_GRID.y { continue }
+            let d = p.minus(fracture_seed(c)).length()
+            if d < best {
+                second = best
+                best = d
+                id = c
+            } else if d < second {
+                second = d
+            }
+        }
+    }
+    id.deep(second - best)
+}
+
+fn bend_fracture(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let full = m.half.times(2.0)
+    let out = m.new_at(p, 0.01)
+    let nearest: f32 = 1000.0
+    for y in 0..6 {
+        for x in 0..10 {
+            let id = v2(x.to_f32(), y.to_f32())
+            let home = fracture_seed(id).per(FRACTURE_GRID).by(full).minus(m.half)
+            let chance = hash2(id.plus(V2.all(20.0)))
+            let begin = 0.1 + 0.35 * home.minus(v2(0.1, -0.05)).length() + 0.12 * chance.x
+            let e = std.f32.max(t - begin, 0.0) / 0.6
+            let o = home.plus(home.times(e).times(0.5)).plus(v2(0.0, 1.9 * e * e)).deep(-0.9 * e * (0.4 + chance.y))
+            let near = EYE / (EYE + o.z)
+            if p.minus(o.xy().times(near)).length() > 0.24 * near { continue }
+            let yaw = e * 2.6 * (chance.x - 0.5) * 2.0
+            let pitch = e * 2.6 * (chance.y - 0.5) * 2.0
+            let ax = v3(std.f32.cos(yaw), 0.0, std.f32.sin(yaw))
+            let ay = v3(std.f32.sin(pitch) * std.f32.sin(yaw), std.f32.cos(pitch), -std.f32.sin(pitch) * std.f32.cos(yaw))
+            let h = hit(p, o, ax, ay)
+            if h.z <= 0.0 || h.z >= nearest { continue }
+            let q = home.plus(h.xy())
+            if m.cover(q, 1.0) <= 0.0 { continue }
+            let own = fracture_piece(q.plus(m.half).per(full).by(FRACTURE_GRID))
+            if own.x != id.x || own.y != id.y { continue }
+            nearest = h.z
+            let crack = span(t, 0.0, 0.12) * (1.0 - std.f32.smoothstep(0.0, 0.05, own.z))
+            let light = 1.0 + 0.35 * std.f32.sin(yaw) - 0.3 * std.f32.abs(std.f32.sin(pitch)) + 0.35 * crack
+            out = lit(m.old_at(q, 0.01), light - 0.6 * crack * edge_step(0.02, own.z))
+        }
+    }
+    out
+}
+
+// The slides hang side by side over a floor that mirrors them.
+fn gallery_wall(m: Bend, p: V2, at: f32, back: f32) -> V3 {
+    let turn = std.f32.clamp(at, -1.0, 1.0) * 0.5
+    let o = v3(at * m.aspect * 1.12, 0.0, back + std.f32.abs(at) * 0.35)
+    hit(p, o, v3(std.f32.cos(turn), 0.0, -std.f32.sin(turn)), v3(0.0, 1.0, 0.0))
+}
+
+fn gallery_hung(m: Bend, p: V2, at: f32, back: f32, is_new: bool) -> V4 {
+    let h = gallery_wall(m, p, at, back)
+    if h.z <= 0.0 { return V4.all(0.0) }
+    let q = h.xy()
+    let light = 1.0 - 0.3 * std.f32.min(std.f32.abs(at), 1.0)
+    if q.y > 0.5 {
+        q.y = 1.03 - q.y
+        light *= 0.4 * std.f32.max(q.y + 0.5, 0.0) * back * 2.0
+    }
+    if is_new { return lit(m.new_at(q, h.z), light) }
+    lit(m.old_at(q, h.z), light)
+}
+
+fn bend_gallery(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let s = smooth(t)
+    let back = 0.5 * std.f32.sin(SHADE_PI * t)
+    let a = gallery_hung(m, p, s * m.way.x, back, false)
+    let b = gallery_hung(m, p, (s - 1.0) * m.way.x, back, true)
+    let out = m.ground(uv)
+    if s < 0.5 { return over(a, over(b, out)) }
+    over(b, over(a, out))
+}
+
+// Small tiles turn over one after the other and catch the light. Form 0 has six sides, 1 four.
+fn glitter_tile(m: Bend, p: V2) -> V2 {
+    if m.form > 0.5 {
+        // Squares that stand on a corner.
+        let q = v2(p.x + p.y, p.x - p.y)
+        let c = q.floor().plus(V2.all(0.5))
+        return v2(c.x + c.y, c.x - c.y).times(0.5)
+    }
+    let s = v2(1.0, 1.7320508)
+    let a = p.per(s).floor().by(s).plus(s.times(0.5))
+    let b = p.plus(s.times(0.5)).per(s).floor().by(s)
+    if p.minus(a).dot(p.minus(a)) < p.minus(b).dot(p.minus(b)) { return a }
+    b
+}
+
+fn bend_glitter(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let size: f32 = 0.045
+    let home = glitter_tile(m, p.times(1.0 / size)).times(size)
+    let chance = hash2(home.times(400.0).floor())
+    // The wave starts at the side that things come from.
+    let far = std.f32.clamp(m.share_of(home).minus(V2.all(0.5)).dot(m.way) + 0.5, 0.0, 1.0)
+    let f = span(t, far * 0.62 + chance.x * 0.12, far * 0.62 + chance.x * 0.12 + 0.26)
+    let turn = smooth(f) * SHADE_PI
+    let c = std.f32.cos(turn)
+    let local = p.minus(home)
+    let squeezed = v2(local.x / std.f32.max(std.f32.abs(c), 0.03), local.y)
+    let is_new = c < 0.0
+    let color = v4(0.0, 0.0, 0.0, 1.0)
+    let on = glitter_tile(m, home.plus(squeezed).times(1.0 / size)).times(size)
+    let is_same = on.minus(home).length() < size * 0.1
+    if is_same {
+        if is_new { color = m.new_at(home.plus(squeezed), 0.01) } else { color = m.old_at(home.plus(squeezed), 0.01) }
+    }
+    let active = std.f32.sin(SHADE_PI * f)
+    let glint = std.f32.pow(std.f32.max(std.f32.sin(turn * 2.0 + chance.y * 6.0), 0.0), 6.0) * active * edge_step(0.55, chance.y)
+    color = lit(color, 1.0 - 0.35 * active + 0.6 * glint)
+    over(V4.all(0.85).times(glint).times(if is_same { 1.0 } else { 0.0 }), color)
+}
+
+// The slide breaks into cells that swirl past, and the new one is put together from them.
+fn honeycomb_cell_of(p: V2) -> V3 {
+    let s = v2(1.0, 1.7320508)
+    let a = p.per(s).floor().by(s).plus(s.times(0.5))
+    let b = p.plus(s.times(0.5)).per(s).floor().by(s)
+    let c = b
+    if p.minus(a).dot(p.minus(a)) < p.minus(b).dot(p.minus(b)) { c = a }
+    let q = p.minus(c).abs()
+    // How far it is to the edge of the cell.
+    let edge = 0.5 - std.f32.max(q.x, q.dot(v2(0.5, 0.8660254)))
+    c.deep(edge)
+}
+
+fn honeycomb_layer(m: Bend, p: V2, e: f32, side: f32, is_new: bool) -> V4 {
+    // The whole comes closer and turns while its cells come loose.
+    let near = 1.0 + e * e * 5.0
+    let q = spin(p, side * e * 1.7).times(1.0 / near)
+    let size: f32 = 0.13
+    let c = honeycomb_cell_of(q.times(1.0 / size))
+    let home = c.xy().times(size)
+    let chance = hash1(home.times(100.0).floor().plus(V2.all(0.5)))
+    let gone = smooth(span(e, 0.45 + 0.3 * chance, 1.0 + 0.2 * chance))
+    let gap = c.z - 0.5 * gone - 0.03 * std.f32.min(e * 6.0, 1.0)
+    let on = std.f32.clamp(gap * size * near / m.pixel + 0.5, 0.0, 1.0) * (1.0 - 0.4 * gone) * (1.0 - span(e, 0.85, 1.0))
+    let rim = 1.0 + 0.5 * e * (1.0 - std.f32.smoothstep(0.0, 0.08, gap))
+    let color = m.old_at(q, 1.0)
+    if is_new { color = m.new_at(q, 1.0) }
+    lit(color, rim * (1.0 - 0.3 * e)).times(on)
+}
+
+fn bend_honeycomb(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let out = m.ground(uv)
+    let enter = 1.0 - span(t, 0.3, 1.0)
+    let leave = span(t, 0.0, 0.7)
+    if t > 0.3 { out = over(honeycomb_layer(m, p, enter * enter * (3.0 - 2.0 * enter), -1.0, true), out) }
+    if t < 0.7 { out = over(honeycomb_layer(m, p, smooth(leave), 1.0, false), out) }
+    out
+}
+
+// The new slide spins out of the middle.
+fn bend_newsflash(m: Bend, uv: V2) -> V4 {
+    let t = m.share
+    let p = m.place(uv)
+    let size = std.f32.max(smooth(t), 0.0001)
+    let q = spin(p, (1.0 - smooth(t)) * 4.0 * SHADE_PI).times(1.0 / size)
+    over(m.new_at(q, 1.0 / size), m.old_at(p, 0.01))
+}
+
+// The slide folds up into a bird, which flies away.
+fn origami_beside(p: V2, a: V2, b: V2) -> f32 {
+    let d = b.minus(a)
+    ((p.x - a.x) * d.y - (p.y - a.y) * d.x) / std.f32.max(d.length(), 0.0001)
+}
+
+// How far p is inside of a triangle.
+fn origami_corner(p: V2, a: V2, b: V2, c: V2) -> f32 {
+    // The corners can go around either way.
+    let side: f32 = if origami_beside(c, a, b) > 0.0 { 1.0 } else { -1.0 }
+    std.f32.min(origami_beside(p, a, b) * side, std.f32.min(origami_beside(p, b, c) * side, origami_beside(p, c, a) * side))
+}
+
+fn origami_facet(m: Bend, out: V4, p: V2, a: V2, b: V2, c: V2, color: V4, size: f32) -> V4 {
+    let on = std.f32.clamp(origami_corner(p, a, b, c) * size / m.pixel + 0.5, 0.0, 1.0)
+    over(color.times(on), out)
+}
+
+fn bend_origami(m: Bend, uv: V2) -> V4 {
+    let t = m.share
+    let mirror = v2(if m.way.x > 0.0 { -1.0 } else { 1.0 }, 1.0)
+    let p = m.place(uv).by(mirror)
+    let out = m.new_at(p.by(mirror), 0.01)
+    let fold = smooth(span(t, 0.0, 0.28))
+    let shrink = smooth(span(t, 0.05, 0.42))
+    let bird = smooth(span(t, 0.38, 0.55))
+    let fly = span(t, 0.55, 1.0)
+    if bird < 1.0 {
+        // All four corners fold to the middle.
+        let size = V2.all(1.0).mix(v2(0.42 / m.aspect * 1.3, 0.5), shrink).by(v2(1.0 - 0.75 * bird, 1.0))
+        let q = p.per(size)
+        let n = m.half.yx().unit()
+        let q1 = q.abs()
+        let d = q1.dot(n) - m.half.x * n.x
+        let c = std.f32.cos(SHADE_PI * fold)
+        let color = V4.all(0.0)
+        if d <= 0.0 { color = lit(m.old_at(q.by(mirror), 1.0), 1.0 - 0.1 * fold) }
+        if d * c > 0.0 && std.f32.abs(c) > 0.02 {
+            let from_q = q1.plus(n.times(d / c - d))
+            let on = m.cover(from_q, 1.0)
+            if c > 0.0 {
+                color = over(m.old_at(from_q.by(q.sign()).by(mirror), 1.0), color)
+            } else {
+                let light = 0.98 - 0.16 * edge_step(0.0, -q.x) - 0.12 * edge_step(0.0, q.y)
+                color = over(paper(light).times(on), color)
+            }
+        }
+        out = over(color, lit(out, 1.0 - 0.2 * shrink * (1.0 - fold) * m.cover(q.minus(V2.all(0.05)), 30.0)))
+    }
+    if bird > 0.0 {
+        let go = fly * fly
+        let center = v2(-go * (m.half.x + 0.55), -go * 0.45 + 0.05 * std.f32.sin(fly * 14.0))
+        let size = 0.5 * mix(1.0, 0.6, go)
+        let q = p.minus(center).times(1.0 / size)
+        // The wings open, then beat.
+        let beat = mix(1.2, std.f32.cos(fly * 22.0), edge_step(0.0001, fly))
+        let up = mix(0.15, 0.55, bird) * beat
+        let tint = m.old_of(v2(0.5, 0.35)).times(0.35).plus(m.old_of(v2(0.2, 0.75)).times(0.25)).plus(paper(1.0).times(0.4))
+        let w = bird
+        // The far wing, the tail, the body, the neck with its beak, and the near wing.
+        out = origami_facet(m, out, q, v2(-0.14, 0.02), v2(0.2, 0.02), v2(0.22 * w, -up * 0.95 - 0.02), lit(tint, 0.62), size)
+        out = origami_facet(m, out, q, v2(0.05, 0.06), v2(0.2, 0.02), v2(0.62 * w + 0.1, -0.22 * w), lit(tint, 0.8), size)
+        out = origami_facet(m, out, q, v2(-0.24, 0.0), v2(0.24, 0.0), v2(0.0, 0.2), lit(tint, 0.9), size)
+        out = origami_facet(m, out, q, v2(-0.24, 0.0), v2(0.24, 0.0), v2(0.0, -0.1), lit(tint, 1.0), size)
+        out = origami_facet(m, out, q, v2(-0.2, 0.05), v2(-0.1, 0.0), v2(-0.42 * w - 0.05, -0.3 * w), lit(tint, 0.84), size)
+        out = origami_facet(m, out, q, v2(-0.42 * w - 0.05, -0.3 * w), v2(-0.37 * w - 0.05, -0.22 * w), v2(-0.56 * w - 0.05, -0.2 * w), lit(tint, 0.7), size)
+        out = origami_facet(m, out, q, v2(-0.16, 0.04), v2(0.18, 0.04), v2(0.12 * w, -up + 0.02), lit(tint, 1.05), size)
+    }
+    out
+}
+
+// The content of both slides moves by together.
+fn bend_pan(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let far = m.way.by(m.half).times(2.0)
+    let s = smooth(m.share)
+    let a = m.old_at(p.minus(far.times(s)), 1.0)
+    let b = m.new_at(p.minus(far.times(s - 1.0)), 1.0)
+    over(b, over(a, m.ground(uv)))
+}
+
+// The slide fans out into cards that close again as the new one.
+fn bend_prestige(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let open = std.f32.sin(SHADE_PI * smooth(t))
+    let out = m.ground(uv)
+    // From the outside in, so that the middle card is on top.
+    for back in 0..4 {
+        let ring = 3.0 - back.to_f32()
+        for i in 0..2 {
+            if ring == 0.0 && i == 1 { continue }
+            let n = ring * (i.to_f32() * 2.0 - 1.0)
+            let turn = (n * 0.34 + (t - 0.5) * 1.2) * open
+            let o = v3(n * 0.46 * open, 0.0, (0.75 + 0.3 * std.f32.abs(n)) * open)
+            let h = hit(p, o, v3(std.f32.cos(turn), 0.0, std.f32.sin(turn)), v3(0.0, 1.0, 0.0))
+            if h.z <= 0.0 { continue }
+            let swap = smooth(span(t, 0.3 + 0.05 * (n + 3.0) * 0.6, 0.55 + 0.05 * (n + 3.0) * 0.6))
+            let color = m.old_at(h.xy(), h.z).mix(m.new_at(h.xy(), h.z), swap)
+            let seen = std.f32.min(open * 2.0, 1.0) * (0.8 - 0.12 * std.f32.abs(n))
+            if ring == 0.0 { seen = 1.0 - 0.12 * open }
+            out = over(lit(color, 1.0 - 0.12 * std.f32.abs(n) * open).times(seen), out)
+        }
+    }
+    out
+}
+
+// Waves run over the slide and leave the new one behind.
+fn bend_ripple(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let start = m.way.times(-1.0).by(m.half)
+    let reach = m.half.length() * (if m.way.length() > 0.5 { 2.0 } else { 1.0 })
+    let d = p.minus(start)
+    let r = d.length()
+    let front = t * (reach + 0.75)
+    let behind = front - r
+    // Highest at the front, and calm again after it and at the end.
+    let calm = std.f32.exp(-std.f32.max(behind, 0.0) * 2.6) * std.f32.smoothstep(-0.06, 0.05, behind) * (1.0 - smooth(span(t, 0.7, 1.0)))
+    let wave = std.f32.sin(behind * 34.0) * calm
+    let shift = d.times(1.0 / std.f32.max(r, 0.001)).times(wave).times(0.022)
+    let q = p.plus(shift).clamp(m.half.times(-1.0), m.half)
+    let color = m.old_at(q, 0.01).mix(m.new_at(q, 0.01), std.f32.smoothstep(0.0, 0.42, behind))
+    let glint = std.f32.cos(behind * 34.0) * calm
+    over(V4.all(0.22).times(std.f32.max(glint, 0.0)), lit(color, 1.0 - 0.25 * std.f32.max(-glint, 0.0)))
+}
+
+// Pieces of the slide fly apart in depth, and those of the new one come together. Forms 0 and 1
+// are strips, 2 and 3 rectangles. The even ones move in.
+fn shred_pieces(m: Bend, p: V2, e: f32, side: f32, is_new: bool, below: V4) -> V4 {
+    let grid = v2(22.0, 1.0)
+    if m.form > 1.5 { grid = v2(9.0, 6.0) }
+    let full = m.half.times(2.0)
+    let half = full.per(grid).times(0.5)
+    let count = (grid.x * grid.y).to_i64()
+    let out = below
+    let nearest: f32 = 1000.0
+    for i in 0..count {
+        let n = i.to_f32()
+        let id = v2(n - std.f32.floor(n / grid.x) * grid.x, std.f32.floor(n / grid.x))
+        let chance = hash2(id.plus(V2.all(5.0)))
+        let own = e * (0.45 + 0.9 * chance.x)
+        let home = id.plus(V2.all(0.5)).per(grid).by(full).minus(m.half)
+        let o = home.times(1.0 + own * 0.3).plus(chance.minus(V2.all(0.5)).times(own).times(0.5)).deep(side * own * 2.0)
+        let turn = own * 2.2 * (chance.y - 0.5) * 2.0
+        let h = hit(p, o, v3(std.f32.cos(turn), 0.0, std.f32.sin(turn)), v3(0.0, 1.0, 0.0))
+        if h.z <= 0.0 || h.z >= nearest { continue }
+        // The pieces touch as long as they are in place.
+        if std.f32.abs(h.x) > half.x || std.f32.abs(h.y) > half.y { continue }
+        let color = m.old_at(home.plus(h.xy()), 0.01)
+        if is_new { color = m.new_at(home.plus(h.xy()), 0.01) }
+        nearest = h.z
+        out = over(lit(color, 1.0 - 0.5 * std.f32.abs(std.f32.sin(turn))).times(1.0 - smooth(span(e, 0.45, 1.0))), below)
+    }
+    out
+}
+
+fn bend_shred(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let f = m.form
+    let is_out = f > 0.5 && f < 1.5 || f > 2.5
+    let side: f32 = if is_out { -1.0 } else { 1.0 }
+    let out = m.ground(uv)
+    let leave = span(t, 0.0, 0.6)
+    let enter = 1.0 - span(t, 0.35, 1.0)
+    if t > 0.35 { out = shred_pieces(m, p, enter * enter, -side, true, out) }
+    if t < 0.6 { out = shred_pieces(m, p, leave * leave, side, false, out) }
+    out
+}
+
+// The slides change places, one passing behind the other.
+fn switch_card(m: Bend, p: V2, turn: f32, side: f32) -> V3 {
+    let o = v3(std.f32.sin(turn) * side * m.aspect * 0.62, 0.0, (1.0 - std.f32.cos(turn)) * 0.75)
+    let yaw = -std.f32.sin(turn) * side * 0.75
+    hit(p, o, v3(std.f32.cos(yaw), 0.0, std.f32.sin(yaw)), v3(0.0, 1.0, 0.0))
+}
+
+fn bend_switch(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let turn = smooth(m.share) * SHADE_PI
+    let side = m.way.x
+    let a = switch_card(m, p, turn, side)
+    let b = switch_card(m, p, SHADE_PI - turn, -side)
+    let old = V4.all(0.0)
+    let new = V4.all(0.0)
+    if a.z > 0.0 { old = lit(m.old_at(a.xy(), a.z), 1.0 - 0.3 * (1.0 - std.f32.cos(turn))) }
+    if b.z > 0.0 { new = lit(m.new_at(b.xy(), b.z), 1.0 - 0.3 * (1.0 + std.f32.cos(turn))) }
+    // The far one is still seen while it goes dark.
+    let out = m.ground(uv)
+    let fade = 1.0 - smooth(span(m.share, 0.75, 1.0))
+    let rise = smooth(span(m.share, 0.0, 0.25))
+    if turn < SHADE_PI * 0.5 { return over(old, over(new.times(rise), out)) }
+    over(new, over(old.times(fade), out))
+}
+
+// Small tiles are drawn into a whirl, out of which those of the new slide come.
+const VORTEX_TILE: f32 = 0.05
+
+fn vortex_held(r: f32, e: f32) -> f32 {
+    // The share of its distance that something keeps. The middle goes first.
+    1.0 - smooth(e * 1.5 - r * 0.5)
+}
+
+fn vortex_whirl(r: f32, e: f32) -> f32 { e * e * 3.5 + (1.0 - vortex_held(r, e)) * 3.2 }
+
+fn vortex_tiles(m: Bend, p: V2, center: V2, e: f32, side: f32, is_new: bool) -> V4 {
+    let d = p.minus(center)
+    let far = d.length()
+    // Which distance ends up here.
+    let low: f32 = 0.0
+    let high: f32 = 2.4
+    for i in 0..12 {
+        let mid = (low + high) * 0.5
+        if mid * vortex_held(mid, e) < far { low = mid } else { high = mid }
+    }
+    let r = (low + high) * 0.5
+    let from_d = spin(d, -side * vortex_whirl(r, e)).times(r / std.f32.max(far, 0.0001))
+    let guess = center.plus(from_d).times(1.0 / VORTEX_TILE).floor()
+    let out = V4.all(0.0)
+    for y in AROUND {
+        for x in AROUND {
+            let id = guess.plus(v2(x, y))
+            let home = id.plus(V2.all(0.5)).times(VORTEX_TILE)
+            if m.cover(home, 1.0) <= 0.0 { continue }
+            let h = home.minus(center)
+            let own = h.length()
+            let keep = vortex_held(own, e)
+            let angle = side * vortex_whirl(own, e)
+            let at = center.plus(spin(h, angle).times(keep))
+            let chance = hash1(id.plus(V2.all(40.0)))
+            let size = std.f32.max(keep, 0.05) * (1.0 - 0.25 * std.f32.min(e * 4.0, 1.0))
+            let q = spin(p.minus(at), -angle - (1.0 - keep) * (chance - 0.5) * 6.0).times(1.0 / size)
+            if std.f32.max(std.f32.abs(q.x), std.f32.abs(q.y)) > VORTEX_TILE * 0.505 { continue }
+            let color = m.old_at(home.plus(q), 0.01)
+            if is_new { color = m.new_at(home.plus(q), 0.01) }
+            out = over(lit(color, 1.0 - (1.0 - keep) * (0.2 + 0.5 * chance)).times(std.f32.smoothstep(0.02, 0.2, keep)), out)
+        }
+    }
+    out
+}
+
+fn bend_vortex(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let center = m.way.times(-1.0).by(m.half).times(0.5).times(std.f32.sin(SHADE_PI * t))
+    let side: f32 = if m.way.x + m.way.y > 0.0 { 1.0 } else { -1.0 }
+    let out = m.ground(uv)
+    if t > 0.4 { out = over(vortex_tiles(m, p, center, std.f32.pow(1.0 - span(t, 0.4, 1.0), 1.5), -side, true), out) }
+    if t < 0.6 { out = over(vortex_tiles(m, p, center, std.f32.pow(span(t, 0.0, 0.6), 1.5), side, false), out) }
+    out
+}
+
+// Both slides rush by while one fades into the other. Form 1 moves out.
+fn warp_rush(m: Bend, p: V2, size: f32, blur: f32, is_new: bool) -> V4 {
+    let sum = V4.all(0.0)
+    // Every pixel starts elsewhere, so that the steps do not show.
+    let start = hash1(p.plus(V2.all(3.0)).times(1.0 / m.pixel).floor())
+    for i in 0..16 {
+        let q = p.times(1.0 / (size * (1.0 + blur * ((i.to_f32() + start) / 16.0 - 0.5))))
+        let at = q.clamp(m.half.times(-1.0), m.half)
+        if is_new { sum = sum.plus(m.new_at(at, 0.01)) } else { sum = sum.plus(m.old_at(at, 0.01)) }
+    }
+    sum.times(1.0 / 16.0)
+}
+
+fn bend_warp(m: Bend, uv: V2) -> V4 {
+    let p = m.place(uv)
+    let t = m.share
+    let s = smooth(t)
+    let blur = 0.22 * std.f32.sin(SHADE_PI * t)
+    // Moving in, both grow. Moving out, both shrink. The edges never come into view.
+    let a = 1.0 + 0.8 * s
+    let b = 1.0 + 0.25 * (1.0 - s) * s
+    if m.form > 0.5 {
+        a = 1.0 + 0.25 * (1.0 - s) * s
+        b = 1.0 + 0.8 * (1.0 - s)
+    }
+    warp_rush(m, p, a, blur, false).mix(warp_rush(m, p, b, blur, true), s)
+}
+
+// A gust carries the slide off like a flag.
+fn bend_wind(m: Bend, uv: V2) -> V4 {
+    let t = m.share
+    let mirror = v2(if m.way.x > 0.0 { 1.0 } else { -1.0 }, 1.0)
+    let p = m.place(uv).by(mirror)
+    let below = m.new_at(p.by(mirror), 0.01)
+    let force = smooth(span(t, 0.0, 0.35))
+    let gone = span(t, 0.3, 1.0)
+    let shift = gone * gone * (m.aspect + 0.35)
+    let q = p.minus(v2(shift, -0.18 * gone * gone))
+    // The free end flaps more than the one that is held.
+    let loose = 0.35 + 0.65 * std.f32.clamp(q.x / m.aspect + 0.5, 0.0, 1.0)
+    let wave = q.x * 7.5 + q.y * 1.6 - t * 24.0
+    let deep = force * loose
+    q.y = q.y + std.f32.sin(wave) * 0.045 * deep + 0.1 * gone * q.x
+    q.x = q.x + std.f32.cos(wave * 0.9) * 0.03 * deep - 0.12 * gone * q.y
+    let light = 1.0 + 0.32 * deep * std.f32.cos(wave) - 0.08 * force
+    let cast = 0.3 * force * (1.0 - gone) * m.cover(q.minus(v2(0.03, 0.04)), 25.0)
+    over(lit(m.old_at(q.by(mirror), 1.2), light), lit(below, 1.0 - cast))
+}
+

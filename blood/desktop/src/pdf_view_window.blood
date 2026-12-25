@@ -1,0 +1,93 @@
+/// Where the PDF view meets the window and the disk.
+namespace desktop
+
+/// A changed PDF on its way to the disk.
+struct PdfWrite { doc: u64, path: str, hash: str, bytes: Vec<u8>, edits: u64, overwrites: bool }
+
+/// Reads how large the pane for the pages is. True if it changed.
+fn State.pdf_measure(mut s: State, w: ui.Scene<Msg>, device: f64) -> bool {
+    if s.pdf.doc.is_empty() { return false }
+    s.word.window = w.slab.v.vp().w
+    let .Some(pane) = w.rect_of(pdf_root(s).child("pages")) else { return false }
+    s.pdf.doc[0].place_in(ui.Size { w: pane.w, h: pane.h },device)
+}
+
+/// One turn for the open document. True if the window has to be drawn again.
+fn State.pdf_in_window(mut s: State, mut win: ui.Window, w: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+    for id in std.mem.take(mut s.pdf.unused) { win.release_image(id) }
+    if s.pdf.doc.is_empty() { return false }
+    let view = w.slab.v.vp()
+    let wide = win.pixel_size().w
+    let is_changed = s.pdf_measure(w,if view.w > 0.0 && wide > 0 { wide.to_f64()/view.w.to_f64() } else { 1.0 })
+    if s.pdf.doc[0].is_over_link { let _ = win.set_cursor(.Pointer) }
+    s.pdf.doc[0].upload(mut win) || is_changed
+}
+
+/// Hands the finished pictures to the window. True if there were any.
+fn PdfDoc.upload(mut d: PdfDoc, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+    for id in std.mem.take(mut d.unused) { win.release_image(id) }
+    let is_changed = false
+    for strip in mut d.strips {
+        let .Some(picture) = std.mem.take(mut strip.picture) else { continue }
+        strip.image = win.replace_image(strip.image,picture.rgba.view_of(),picture.width,picture.height)
+        is_changed = true
+    }
+    is_changed
+}
+
+/// Sends what the worker has room for.
+fn State.ask_pdf(mut s: State, requests: std.sync.Channel<WorkerInput>) {
+    while s.next_pdf_job() is .Some(job) {
+        let .Err(e) = requests.try_send(.Pdf(move job)) else { continue }
+        // It goes first the next time.
+        s.pdf.asked -= 1
+        if move e is .Full { item } | .Closed { item } { if move item is .Pdf(back) { s.pdf.jobs.insert(0,move back) ?? return } }
+        return
+    }
+}
+
+/// Writes the changed file, unless another program changed it meanwhile.
+fn State.write_pdf(mut s: State, w: PdfWrite) needs { std.sys.Fs } {
+    if s.pdf.doc.is_empty() || s.pdf.doc[0].id != w.doc { return }
+    let done = try s.put_pdf(w)
+    s.pdf.doc[0].is_saving = false
+    match move done {
+        .Ok(_) => {
+            s.pdf.doc[0].hash = sha_name(w.bytes.view_of())
+            s.pdf.doc[0].is_stale = false
+            s.pdf.doc[0].is_conflict = false
+            s.pdf.doc[0].error = ""
+            // Later changes aren't in the file.
+            s.pdf.doc[0].changing += 1
+            s.pdf.jobs.push(PdfJob { doc: w.doc, ask: .Saved(w.edits) })
+            s.info = "Saved."
+        }
+        .Err(FileError { message }) => {
+            s.pdf.doc[0].is_conflict = message == "$PDF_CONFLICT"
+            s.pdf.doc[0].error = message
+            s.pdf.doc[0].leave = .None
+        }
+    }
+    s.pdf_status()
+}
+
+const PDF_CONFLICT: str = "This PDF changed on disk since it was opened. Reload to see external edits, or save again to overwrite."
+
+priv fn State.put_pdf(s: State, w: PdfWrite) needs { std.sys.Fs } fails { FileError } {
+    let failed = FileError { message: "Could not write this PDF. Your changes are still here." }
+    // A link inside of the workspace may lead out of it, and its target is what has to be written.
+    let path = std.path.resolve(w.path) catch { std.sys.IoError { .. } => w.path.clone() }
+    let root = std.path.resolve(s.root) catch { std.sys.IoError { .. } => fail failed }
+    if !allowed(root,path) && !allowed(s.root,path) { fail FileError { message: "This PDF is outside of the project." } }
+    if !w.overwrites {
+        let now = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail FileError { message: "$PDF_CONFLICT" } }
+        if sha_name(now.view_of()) != w.hash { fail FileError { message: "$PDF_CONFLICT" } }
+    }
+    // The new file is as private as the old one.
+    let mode: u32 = if (try std.sys.Fs.lstat(path)) is .Ok(old) && old.mode != 0 { old.mode.to_u32() & 0o777 } else { 0o600 }
+    try {
+        let file = std.sys.AtomicFile.create(path,mode)?
+        if (try file.write_all(w.bytes.view_of())).is_err() { file.abort(); fail failed }
+        file.commit_durable(.Stable)?
+    } catch { std.sys.IoError { .. } => fail failed, e => fail e }
+}

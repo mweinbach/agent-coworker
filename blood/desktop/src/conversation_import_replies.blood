@@ -34,7 +34,8 @@ fn ConversationImport.discovery(mut i: ConversationImport, data: std.json.Value)
     for src in mut i.sources {
         if !src.enabled { continue }
         src.available = false
-        src.status = "Source unavailable"
+        src.status = "missing"
+        src.warning = ""
         let found = false
         for j in 0..items.len() {
             let item = items[j]
@@ -43,9 +44,9 @@ fn ConversationImport.discovery(mut i: ConversationImport, data: std.json.Value)
             if found { return false }
             found = true
             src.available = info.available
-            src.status = if !info.available { "Unavailable" }
-                else if info.conversation_count is .Some(n) { "$n found" } else { "Available" }
-            if info.warning is .Some(w) { src.status.push("  ·  ${import_label(w,180,"Check the export.")}") }
+            src.status = if !info.available { "missing" }
+                else if info.conversation_count is .Some(n) { "$n found" } else { "available" }
+            if info.warning is .Some(w) { src.warning = import_label(w,180,"Check the export.") }
         }
     }
     true
@@ -75,10 +76,10 @@ fn State.read_import_preview(mut s: State, v: std.json.Value) -> bool {
         let imported = chat.already_imported_thread_id.is_some()
         let matched = chat.mapping is .Matched { workspace_path, .. } && workspace_path == s.importer.root
         let messages = if chat.message_count == 1 { "1 message" } else { "${chat.message_count} messages" }
-        let details = "${import_name(source)}  ·  $messages"
-        if chat.tool_count != 0 { details.push(if chat.tool_count == 1 { "  ·  1 tool" } else { "  ·  ${chat.tool_count} tools" }) }
-        if chat.original_model is .Some(model) { details.push("  ·  ${import_label(model,48)}") }
-        if chat.updated_at.len() >= 10 && chat.updated_at.is_char_boundary(10) { details.push("  ·  ${import_label(chat.updated_at[..10],10)}") }
+        let details = messages.clone()
+        if chat.tool_count != 0 { details.push(if chat.tool_count == 1 { " · 1 tool call" } else { " · ${chat.tool_count} tool calls" }) }
+        if chat.original_model is .Some(model) { details.push(" · ${import_label(model,48)}") }
+        if chat.updated_at.len() >= 10 && chat.updated_at.is_char_boundary(10) { details.push(" · ${import_label(chat.updated_at[..10],10)}") }
         let warning = ""
         if !chat.warnings.is_empty() {
             warning = import_label(chat.warnings[0].message,180,"Some content could not be imported.")
@@ -91,7 +92,6 @@ fn State.read_import_preview(mut s: State, v: std.json.Value) -> bool {
         })
     }
     s.importer.rows = move rows
-    s.importer.first = 0
     true
 }
 
@@ -148,7 +148,7 @@ fn State.read_import_outcome(mut s: State, v: std.json.Value) -> bool {
         let reason = import_label(entry.message,220,"Couldn’t import this conversation.")
         failed.push("${row.title} — $reason")
     }
-    s.importer.summary = "${outcome.imported.len()} imported  ·  ${outcome.skipped.len()} skipped  ·  ${failed.len()} failed"
+    s.importer.summary = "Imported ${outcome.imported.len()}, skipped ${outcome.skipped.len()}, failed ${failed.len()}."
     s.importer.failures = move failed
     true
 }

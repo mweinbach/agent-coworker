@@ -7,14 +7,14 @@ const IMPORT_PREVIEW: str = "cowork/conversationImport/preview"
 const IMPORT_VALIDATE: str = "cowork/conversationImport/workspaceMappings/validate"
 const IMPORT_APPLY: str = "cowork/conversationImport/import"
 const IMPORT_LIMIT: u64 = 250
-const IMPORT_PAGE: u64 = 8
 
 @derive(Copy,Eq)
-enum ImportStage { Setup, Listing, Found, Reading, Choosing, Validating, Review, Applying, Complete }
+enum ImportStage { Setup, Listing, Found, Reading, Choosing, Validating, Applying, Complete }
 
 enum ImportAction {
-    Source(u64), Path(u64,str), Discover, Preview, Edit, Toggle(u64), All(bool),
-    Destination(u64), Page(bool), Validate, Back, Confirm(u64), Finish,
+    Open, Source(u64), Path(u64,str), Scan, Toggle(u64), All(bool),
+    /// Puts a chat without a folder here into this project, or all of them.
+    Destination(u64), AllHere, Import, Finish,
 }
 
 struct ChatSource {
@@ -22,20 +22,22 @@ struct ChatSource {
     enabled: bool = false,
     path: ui.TextField = ui.TextField {},
     status: str = "",
+    warning: str = "",
     available: bool = false,
 }
 
 struct ConversationImport {
+    /// The dialog shows.
+    open: bool = false,
     sources: Vec<ChatSource> = [
-        ChatSource { kind: "codex", name: "Codex", hint: "Rollout folder or thread index" },
-        ChatSource { kind: "claude-code", name: "Claude Code", hint: "Projects folder or JSONL file" },
-        ChatSource { kind: "cowork", name: "Cowork backup", hint: "Copy of sessions.db or its folder" },
+        ChatSource { kind: "codex", name: "Codex", hint: "Copy of ~/.codex/sessions in this project" },
+        ChatSource { kind: "claude-code", name: "Claude Code", hint: "Copy of ~/.claude/projects in this project" },
+        ChatSource { kind: "cowork", name: "Cowork backup", hint: "Copy of a .cowork folder in this project" },
     ],
     root: str = "",
     stage: ImportStage = .Setup,
     ticket: u64 = 0,
     rows: Vec<ImportRow> = [],
-    first: u64 = 0,
     problem: str = "",
     summary: str = "",
     failures: Vec<str> = [],
@@ -49,7 +51,7 @@ struct ImportRow {
 fn State.import_page_open(s: State) -> bool { s.screen == .Settings && s.settings == .Chats }
 
 fn ConversationImport.active(i: ConversationImport) -> bool {
-    i.root != "" || i.stage != .Setup
+    i.open || i.root != "" || i.stage != .Setup
 }
 
 fn ConversationImport.selected(i: ConversationImport) -> u64 {
@@ -58,13 +60,20 @@ fn ConversationImport.selected(i: ConversationImport) -> u64 {
     count
 }
 
+/// Chosen chats that still need a folder.
+fn ConversationImport.homeless(i: ConversationImport) -> u64 {
+    let count: u64 = 0
+    for row in i.rows { if row.selected && !row.matched && !row.fallback { count += 1 } }
+    count
+}
+
 fn ConversationImport.can_validate(i: ConversationImport) -> bool {
-    i.selected() > 0 && !i.rows.any(|row| row.selected && (row.imported || (!row.matched && !row.fallback)))
+    i.selected() > 0 && i.homeless() == 0 && !i.rows.any(|row| row.selected && row.imported)
 }
 
 priv fn ConversationImport.edit(mut i: ConversationImport) {
-    i = ConversationImport { sources: std.mem.take(mut i.sources), root: std.mem.take(mut i.root) }
-    for src in mut i.sources { src.status = ""; src.available = false }
+    i = ConversationImport { open: i.open, sources: std.mem.take(mut i.sources), root: std.mem.take(mut i.root) }
+    for src in mut i.sources { src.status = ""; src.warning = ""; src.available = false }
 }
 
 // Empty or truncated paths must not turn into implicit scans of a login profile.
@@ -126,7 +135,7 @@ priv fn State.import_request(s: State, method: str) -> Option<std.json.Value> {
 
 priv fn State.request_import(mut s: State, method: str, stage: ImportStage) {
     let .Some(data) = s.import_request(method) else {
-        s.importer.problem = "Select a source and enter a file or subfolder inside this project for each selection."
+        s.importer.problem = "Choose a source and enter a file or subfolder inside this project for each one."
         return
     }
     let ticket = s.serial + 1
@@ -143,8 +152,10 @@ fn State.import_action(mut s: State, move action: ImportAction) {
     if stage == .Applying { return }
     if s.importer.root != "" && s.importer.root != s.root { s.importer = ConversationImport {}; return }
     if s.importer.root == "" { s.importer.root = s.root.clone() }
-    let setup = stage is .Setup | .Found
+    // A new choice of sources throws the scan away, and its late answers.
+    let setup = stage != .Validating
     match move action {
+        .Open => s.importer.open = true
         .Source(k) => if setup && k < s.importer.sources.len() {
             s.importer.edit()
             s.importer.sources[k].enabled = !s.importer.sources[k].enabled
@@ -160,14 +171,10 @@ fn State.import_action(mut s: State, move action: ImportAction) {
             }
             s.importer.sources[k].path.set(value)
         }
-        .Discover => if setup {
+        .Scan => if setup && !(stage is .Listing | .Reading) {
             s.importer.edit()
             s.request_import(IMPORT_LIST,.Listing)
         }
-        .Preview => if stage == .Found && s.importer.sources.any(|source| source.available) {
-            s.request_import(IMPORT_PREVIEW,.Reading)
-        }
-        .Edit => s.importer.edit()
         .Toggle(k) => if stage == .Choosing && k < s.importer.rows.len() && !s.importer.rows[k].imported {
             s.importer.rows[k].selected = !s.importer.rows[k].selected
             s.importer.problem = ""
@@ -182,21 +189,12 @@ fn State.import_action(mut s: State, move action: ImportAction) {
             s.importer.rows[k].fallback = !row.fallback
             s.importer.problem = ""
         }
-        .Page(next) => if stage == .Choosing {
-            let first = s.importer.first
-            if next && first + IMPORT_PAGE < s.importer.rows.len() { s.importer.first += IMPORT_PAGE }
-            if !next && first >= IMPORT_PAGE { s.importer.first -= IMPORT_PAGE }
-        }
-        .Validate => if stage == .Choosing && s.importer.can_validate() {
-            s.request_import(IMPORT_VALIDATE,.Validating)
-        }
-        .Back => if stage is .Review | .Validating {
-            s.importer.stage = .Choosing
+        .AllHere => if stage == .Choosing {
+            for row in mut s.importer.rows { if row.selected && !row.matched { row.fallback = true } }
             s.importer.problem = ""
         }
-        .Confirm(ticket) => if stage == .Review && ticket == s.importer.ticket && s.importer.can_validate() {
-            s.request_import(IMPORT_APPLY,.Applying)
-        }
+        // The server says where each chat would go. Only when that is this project does the import follow.
+        .Import => if stage == .Choosing && s.importer.can_validate() { s.request_import(IMPORT_VALIDATE,.Validating) }
         .Finish => s.importer = ConversationImport {}
     }
 }
@@ -207,7 +205,10 @@ fn State.import_reply(mut s: State, p: Pending, v: std.json.Value) {
     if !s.import_page_open() && i.stage != .Applying { return }
     match p.method {
         method if method == IMPORT_LIST && i.stage == .Listing => {
-            if s.importer.discovery(v) { s.importer.stage = .Found }
+            if s.importer.discovery(v) {
+                s.importer.stage = .Found
+                if s.importer.sources.any(|src| src.available) { s.request_import(IMPORT_PREVIEW,.Reading) }
+            }
             else {
                 s.importer.stage = .Setup
                 s.importer.problem = "Couldn’t scan the selected sources. Check the project paths and connection."
@@ -221,10 +222,10 @@ fn State.import_reply(mut s: State, p: Pending, v: std.json.Value) {
             }
         }
         method if method == IMPORT_VALIDATE && i.stage == .Validating => {
-            if s.import_destinations_valid(v) { s.importer.stage = .Review }
+            if s.import_destinations_valid(v) { s.request_import(IMPORT_APPLY,.Applying) }
             else {
                 s.importer.stage = .Choosing
-                s.importer.problem = "The server didn’t confirm every destination. Review the selection and validate again."
+                s.importer.problem = "The server didn’t confirm every destination. Check the selection and try again."
             }
         }
         method if method == IMPORT_APPLY && i.stage == .Applying => {
@@ -235,7 +236,7 @@ fn State.import_reply(mut s: State, p: Pending, v: std.json.Value) {
             // transcript metadata, even when the user switched screens.
             s.importer = if s.import_page_open() {
                 ConversationImport {
-                    stage: .Complete, root: s.root.clone(), problem: std.mem.take(mut s.importer.problem),
+                    open: true, stage: .Complete, root: s.root.clone(), problem: std.mem.take(mut s.importer.problem),
                     summary: std.mem.take(mut s.importer.summary), failures: std.mem.take(mut s.importer.failures),
                 }
             } else { ConversationImport {} }

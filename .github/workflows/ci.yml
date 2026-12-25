@@ -651,7 +651,9 @@ jobs:
   blood-test:
     name: Blood tests (${{ matrix.host }}, ${{ matrix.part }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # Compiling the server and harness tests needs far more memory than the macOS runner has, so it takes about
+    # three times as long there.
+    timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
       matrix:
@@ -660,10 +662,13 @@ jobs:
         include:
           - host: linux-x86_64
             runner: ubuntu-24.04
+            minutes: 30
           - host: linux-arm64
             runner: ubuntu-24.04-arm
+            minutes: 30
           - host: macos-arm64
             runner: macos-15
+            minutes: 90
     defaults:
       run:
         shell: bash

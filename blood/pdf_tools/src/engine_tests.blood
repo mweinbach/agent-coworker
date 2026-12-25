@@ -69,7 +69,8 @@ test "literal, hex and ToUnicode ranges are bounded" {
     let b = std.bytes.Bytes.new()
     let advance = 0.0
     let budget: u64 = 5
-    font.letters([0,16,0,17,0,18,0,19], mut b, mut advance, mut budget)?
+    let marks: Vec<Letter> = []
+    font.letters([0,16,0,17,0,18,0,19], mut b, mut advance, mut budget, mut marks)?
     assert b.to_str()? == "ABCD"
     assert tool_core.required(loose.object([("file", jt("a"))]), "file")? == "a"
     assert real(12.34).as_f64() == .Some(12.34)

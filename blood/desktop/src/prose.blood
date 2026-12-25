@@ -1,0 +1,439 @@
+/// Markdown, read once into blocks of styled spans. `prose_view.blood` draws them.
+///
+/// A reply that still streams is read again only from its last settled block, so a long one costs no more per word
+/// than a short one.
+namespace desktop
+
+/// A stretch of text in one style.
+struct Span {
+    text: str,
+    bold: bool = false, italic: bool = false, code: bool = false, strike: bool = false,
+    /// An equation, still as TeX.
+    math: bool = false,
+    /// What a press opens: a web address or a file of the project.
+    link: str = "",
+    tint: Tint = .None,
+}
+
+/// What a word of a program is, for its colour.
+@derive(Copy,Eq)
+enum Tint { None, Keyword, String, Number, Type, Call, Comment, Mark, Dim, Faint, Accent, Good, Warning, Bad, Info }
+
+@derive(Copy, Eq)
+enum Kind { Text, Heading, Item, Check, Code, Quote, Rule, Table, Gen, Diff, Image, Math }
+
+struct Block {
+    kind: Kind,
+    /// Its text without any style.
+    body: str,
+    /// The language of code, or where a picture is.
+    tag: str = "",
+    report: Option<Report> = .None,
+    spans: Vec<Span> = [],
+    /// The level of a heading, or how many lists a block is in.
+    level: u64 = 0,
+    /// The bullet or number of a list item. Its later paragraphs have none.
+    mark: str = "",
+    done: bool = false,
+    quoted: bool = false,
+    /// The rows of a table. The first is its head.
+    cells: Vec<Vec<Vec<Span>>> = [],
+    columns: Vec<markdown.Alignment> = [],
+    /// Code in lines, with the colours of its language.
+    lines: Vec<Vec<Span>> = [],
+}
+
+/// Longer code stays plain. It is one text then, which is fast at any length.
+priv const TINTED_LINES: u64 = 240
+priv const TINTED_BYTES: u64 = 16384
+
+priv struct Reader {
+    blocks: Vec<Block> = [],
+    spans: Vec<Span> = [],
+    kind: Kind = .Text,
+    level: u64 = 0,
+    tag: str = "",
+    mark: str = "",
+    done: bool = false,
+    bold: u64 = 0, italic: u64 = 0, strike: u64 = 0, quotes: u64 = 0,
+    link: str = "",
+    /// The next number of each list that is open. Bullets have none.
+    lists: Vec<Option<u64>> = [],
+    cells: Vec<Vec<Vec<Span>>> = [],
+    columns: Vec<markdown.Alignment> = [],
+    /// The equations in lines, by the number of their place in the text.
+    tex: Vec<str> = [],
+}
+
+/// No HTML runs and no picture is fetched. What looks like HTML is plain text.
+fn rich_text(text: str) -> Vec<Block> { read_blocks(text,false) }
+
+/// `open` is for a text whose end is still being written.
+priv fn read_blocks(raw: str, open: bool) -> Vec<Block> {
+    let text = without_marks(raw)
+    let r = Reader {}
+    let from: u64 = 0
+    for part in display_math(text) {
+        if part.from > from { r.read(text[from..part.from].clone(),false) }
+        r.blocks.push(Block { kind: .Math, body: text[part.inner.from..part.inner.to].trim() })
+        from = part.to
+    }
+    if from < text.len() { r.read(text[from..].clone(),open) }
+    if r.blocks.is_empty() && !text.trim_view().is_empty() { r.blocks.push(Block { kind: .Text, body: text.clone() }) }
+    r.blocks
+}
+
+priv fn Reader.read(mut r: Reader, text: str, open: bool) {
+    r.tex = []
+    let doc = markdown.read(r.set_aside(text,open))
+    let next: u64 = 0
+    for i in 0..doc.events.len() {
+        match doc.events[i] {
+            .Start(tag) => r.start(doc,tag)
+            .Text(span) | .Html(span) | .InlineHtml(span) => r.add(doc.text_of(span).to_owned())
+            .Code(span) => {
+                while next < doc.equations.len() && doc.equations[next] < i { next += 1 }
+                let math = next < doc.equations.len() && doc.equations[next] == i
+                r.spans.push(r.styled(r.literal(doc.text_of(span).to_owned()),!math,math))
+            }
+            .SoftBreak => r.add(" ")
+            .HardBreak => r.add("\n")
+            .Rule => { r.close(); r.blocks.push(Block { kind: .Rule, body: "" }) }
+            .TaskListMarker(checked) => { r.kind = .Check; r.done = checked }
+            .End(end) => r.end(end)
+            _ => {}
+        }
+    }
+    r.close()
+}
+
+priv fn Reader.start(mut r: Reader, doc: markdown.Document, tag: markdown.Tag) {
+    match tag {
+        .Heading(level) => { r.close(); r.kind = .Heading; r.level = level.to_u64() }
+        .Paragraph => if r.kind != .Check { r.close() }
+        .List(first) => { r.close(); if r.lists.len() < 32 { r.lists.push(first) } }
+        .Item => {
+            r.close()
+            r.kind = .Item
+            let depth = r.lists.len()
+            if depth == 0 { return }
+            r.mark = if r.lists[depth-1] is .Some(n) { r.lists[depth-1] = .Some(n.saturating_add(1)); "$n." } else { "•" }
+        }
+        .BlockQuote => { r.close(); r.quotes += 1 }
+        .FencedCode(span) => {
+            r.close()
+            let info = doc.text_of(span).to_owned().trim()
+            r.tag = (std.text.split_whitespace(info).get_cloned(0) ?? "")
+            r.kind = if r.tag is "ui" | "genui" { .Gen } else if r.tag is "diff" | "patch" { .Diff } else { .Code }
+        }
+        .IndentedCode => { r.close(); r.kind = .Code; r.tag = "" }
+        .HtmlBlock => r.close()
+        .Table(columns) => { r.close(); r.cells = []; r.columns = doc.alignments_of(columns).to_vec() }
+        .TableHead | .TableRow => r.cells.push([])
+        .Strong => r.bold += 1
+        .Emphasis => r.italic += 1
+        .Strikethrough => r.strike += 1
+        .Link(target) => {
+            let address = r.literal(doc.text_of(target.address).to_owned())
+            if safe_link(address) || project_attachment(address) { r.link = address }
+        }
+        .Image(target) => {
+            let address = r.literal(doc.text_of(target.address).to_owned())
+            if address.len() <= 2048 && r.cells.is_empty() { r.close(); r.kind = .Image; r.tag = address }
+        }
+        _ => {}
+    }
+}
+
+priv fn Reader.end(mut r: Reader, end: markdown.TagEnd) {
+    match end {
+        .Paragraph | .Heading(_) | .CodeBlock | .HtmlBlock | .Item | .Image => r.close()
+        .List(_) => { r.close(); let _ = r.lists.pop() ?? .None }
+        .BlockQuote => { r.close(); r.quotes = r.quotes.saturating_sub(1) }
+        .TableCell => {
+            let n = r.cells.len()
+            if n > 0 { r.cells[n-1].push(std.mem.take(mut r.spans)) }
+        }
+        .Table => {
+            let body = ""
+            for row in r.cells {
+                for i in 0..row.len() { if i > 0 { body.push("\t") }; for span in row[i] { body.push(span.text) } }
+                body.push("\n")
+            }
+            r.blocks.push(Block { kind: .Table, body, cells: std.mem.take(mut r.cells), columns: std.mem.take(mut r.columns), level: r.lists.len() })
+        }
+        .Strong => r.bold = r.bold.saturating_sub(1)
+        .Emphasis => r.italic = r.italic.saturating_sub(1)
+        .Strikethrough => r.strike = r.strike.saturating_sub(1)
+        .Link => r.link = ""
+        _ => {}
+    }
+}
+
+priv fn Reader.styled(r: Reader, move text: str, code: bool, math: bool) -> Span {
+    // A path in backticks opens the file.
+    let link = if code && r.link == "" { code_path(text) } else { r.link.clone() }
+    Span { text: move text, bold: r.bold > 0, italic: r.italic > 0, strike: r.strike > 0, code, math, link }
+}
+
+priv fn Reader.add(mut r: Reader, move text: str) {
+    if r.tex.is_empty() || !text.contains(MATH_FROM) { r.push(move text); return }
+    if r.kind is .Code | .Gen | .Diff | .Image { r.push(r.literal(text)); return }
+    let at: u64 = 0
+    while next_place(text,at,r.tex.len()) is .Some(place) {
+        r.push(text[at..place.from].clone())
+        let tex = r.tex[place.at].clone()
+        let half = tex.starts_with(r"$$")
+        r.spans.push(r.styled(move tex,half,!half))
+        at = place.to
+    }
+    r.push(text[at..].clone())
+}
+
+priv fn Reader.push(mut r: Reader, move text: str) {
+    if text.is_empty() { return }
+    let n = r.spans.len()
+    let next = r.styled("",false,false)
+    if n > 0 && r.spans[n-1].same_style(next) { r.spans[n-1].text.push(text); return }
+    next.text = move text
+    r.spans.push(move next)
+}
+
+fn Span.same_style(a: Span, b: Span) -> bool {
+    a.bold == b.bold && a.italic == b.italic && a.strike == b.strike && a.code == b.code && !a.math && !b.math && a.link == b.link && a.tint == b.tint
+}
+
+fn plain(spans: Vec<Span>) -> str {
+    let body = ""
+    for span in spans { body.push(span.text) }
+    body
+}
+
+/// Ends the block that is open, if it has any text.
+priv fn Reader.close(mut r: Reader) {
+    let spans = std.mem.take(mut r.spans)
+    let kind = std.mem.replace(mut r.kind,.Text)
+    let body = plain(spans)
+    let tag = std.mem.take(mut r.tag)
+    if kind is .Code | .Gen | .Diff {
+        let b = Block { kind, body: body.trim_end(), tag, level: r.lists.len(), quoted: r.quotes > 0 }
+        if kind is .Gen && b.tag == "ui" { b.report = report_in(b.body) }
+        if kind is .Code { b.lines = tinted(b.body,b.tag) }
+        r.blocks.push(move b)
+        return
+    }
+    if kind is .Image {
+        r.blocks.push(Block { kind, body, tag })
+        return
+    }
+    if body.trim_view().is_empty() && !(kind is .Check) {
+        // The marker of a list item goes to the first block with a text.
+        if kind is .Item { r.kind = .Item }
+        return
+    }
+    r.blocks.push(Block {
+        kind, body, spans, level: if kind is .Heading { r.level } else { r.lists.len() },
+        mark: std.mem.take(mut r.mark), done: r.done, quoted: r.quotes > 0,
+    })
+    r.done = false
+}
+
+/// The file that code such as `src/main.rs:12` names, or nothing.
+fn code_path(code: str) -> str {
+    let token = code.trim_view()
+    if token.is_empty() || token.len() > 260 || token.starts_with("-") || token.contains("://") { return "" }
+    for b in std.bytes.of_str(token) { if b <= 32 { return "" } }
+    let path = token.to_owned()
+    // A line and a column can follow.
+    for _ in 0..2 {
+        let .Ok(parts) = try path.rsplit_once(":") else { break }
+        if !all_digits(parts.after) { break }
+        path = parts.before.clone()
+    }
+    if path.starts_with("./") { path = path[2..].clone() }
+    let known = file_extension(path) is "rs" | "ts" | "tsx" | "js" | "jsx" | "json" | "toml" | "md" | "mdx" | "py" | "go" | "css" | "html" | "yml" | "yaml" | "sh" | "sql" | "blood"
+    if (known || path.contains("/")) && project_attachment(path) { path } else { "" }
+}
+
+priv fn all_digits(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }
+    !text.is_empty()
+}
+
+// Markdown would read the `_`, `*`, `|` and `\` of an equation in a line, so a number between these stands for it.
+priv const MATH_FROM: str = "\u{E000}"
+priv const MATH_TO: str = "\u{E001}"
+
+/// Takes each `$$ … $$` in a line out of a text, as a number in its place. A single `$` is a price.
+priv fn Reader.set_aside(mut r: Reader, text: str, open: bool) -> str {
+    if !text.contains(r"$$") || text.contains(MATH_FROM) { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    let fence = ""
+    while at < text.len() {
+        if at == 0 || text.byte(at-1) == '\n' {
+            let end = text.find_from("\n",at) ?? text.len()
+            let line = text[at..end].trim_view()
+            let code = fence != ""
+            if code { if line.starts_with(fence) && only_marks(line,fence) { fence = "" } }
+            else if line.starts_with("```") || line.starts_with("~~~") { fence = line[..run_length(line,0)].clone() }
+            if code || fence != "" { at = end+1; continue }
+        }
+        let b = text.byte(at)
+        if b == '\\' { at += 2; continue }
+        if b == '`' {
+            let n = run_length(text,at)
+            at = closing_ticks(text,at+n,n) ?? at+n
+            continue
+        }
+        if b != '$' || at+1 >= text.len() || text.byte(at+1) != '$' { at += 1; continue }
+        let stop = text.find_from(r"$$",at+2) ?? text.len()
+        let tex = text[at+2..stop].clone()
+        let half = stop == text.len()
+        if (half && !open) || has_blank_line(tex) { at += 2; continue }
+        if tex.trim_view().is_empty() { at = stop+2; continue }
+        out.push(text[from..at])
+        out.push("$MATH_FROM${r.tex.len()}$MATH_TO")
+        r.tex.push(if half { text[at..].clone() } else { move tex })
+        at = std.num.min(stop+2,text.len())
+        from = at
+    }
+    if from < text.len() { out.push(text[from..]) }
+    out
+}
+
+priv struct Place { from: u64, to: u64, at: u64 }
+
+/// The next number that stands for one of `count` equations.
+priv fn next_place(text: str, start: u64, count: u64) -> Option<Place> {
+    let .Ok(from) = try text.find_from(MATH_FROM,start) else { return .None }
+    let first = from+MATH_FROM.len()
+    let .Ok(end) = try text.find_from(MATH_TO,first) else { return .None }
+    let at: Option<u64> = try std.num.parse_u64(text[first..end])
+    let .Some(at) = at else { return .None }
+    if at < count { .Some(Place { from, to: end+MATH_TO.len(), at }) } else { .None }
+}
+
+/// The text as it was written, for code and addresses.
+priv fn Reader.literal(r: Reader, text: str) -> str {
+    if r.tex.is_empty() || !text.contains(MATH_FROM) { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while next_place(text,at,r.tex.len()) is .Some(place) {
+        out.push(text[at..place.from])
+        let tex = r.tex[place.at]
+        if tex.starts_with(r"$$") { out.push(tex) } else { out.push("$$$$$tex$$$$") }
+        at = place.to
+    }
+    out.push(text[at..])
+    out
+}
+
+/// How often the byte at `at` repeats.
+priv fn run_length(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() && text.byte(end) == text.byte(at) { end += 1 }
+    end-at
+}
+
+/// The end of the next run of exactly `n` backticks.
+priv fn closing_ticks(text: str, from: u64, n: u64) -> Option<u64> {
+    let at = text.find_from("`",from) ?? text.len()
+    while at < text.len() {
+        let run = run_length(text,at)
+        if run == n { return .Some(at+n) }
+        at = text.find_from("`",at+run) ?? text.len()
+    }
+    .None
+}
+
+priv fn has_blank_line(text: str) -> bool {
+    let empty = false
+    let b = std.bytes.of_str(text)
+    for x in b {
+        if x == '\n' { if empty { return true }; empty = true }
+        else if x != ' ' && x != '\t' && x != '\r' { empty = false }
+    }
+    false
+}
+
+/// Where an equation of its own lines is in a text.
+priv struct Equation { from: u64, to: u64, inner: markdown.Span }
+
+/// Finds `$$ … $$` and `\[ … \]` that begin a line, outside of code.
+priv fn display_math(text: str) -> Vec<Equation> {
+    let found: Vec<Equation> = []
+    if !text.contains(r"$$") && !text.contains("\\[") { return found }
+    let at: u64 = 0
+    let fence = ""
+    while at < text.len() {
+        let end = text.find_from("\n",at) ?? text.len()
+        let line = text[at..end].trim_view()
+        if fence != "" { if line.starts_with(fence) { fence = "" } }
+        else if line.starts_with("```") { fence = "```" }
+        else if line.starts_with("~~~") { fence = "~~~" }
+        else if (line.starts_with(r"$$") || line.starts_with("\\[")) && !text[at..end].starts_with("    ") {
+            let close = if line.starts_with(r"$$") { r"$$" } else { "\\]" }
+            let open = (text.find_from(if close == r"$$" { r"$$" } else { "\\[" },at) ?? at)+2
+            let .Ok(stop) = try text.find_from(close,open) else { return found }
+            let rest = text[stop+2..text.find_from("\n",stop) ?? text.len()].trim_view()
+            // With a blank line inside or words behind, these are only dollars or an equation in a line.
+            if rest.is_empty() && (line is r"$$" | "\\[" || !text[open..stop].contains("\n\n")) {
+                found.push(Equation { from: at, to: stop+2, inner: markdown.Span { from: open, to: stop } })
+                at = stop+2
+                continue
+            }
+        }
+        at = end+1
+    }
+    found
+}
+
+/// The end of what no later word can change: a blank line outside of code, before a line that begins a new block.
+fn settled_end(text: str, from: u64) -> u64 {
+    let end = from
+    let at = from
+    let fence = ""
+    let math = false
+    let blank = false
+    while at < text.len() {
+        let .Ok(stop) = try text.find_from("\n",at) else { break }
+        let line = text[at..stop]
+        let trimmed = line.trim_view()
+        if fence != "" {
+            if trimmed.starts_with(fence) && only_marks(trimmed,fence) { fence = ""; end = stop+1 }
+        } else if trimmed.is_empty() { blank = !math; at = stop+1; continue }
+        else {
+            let first = trimmed.byte(0)
+            let own = !line.starts_with(" ") && !line.starts_with("\t") && !(first is '-' | '*' | '+') && !(first >= '0' && first <= '9')
+            if blank && own { end = at }
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                let n: u64 = 3
+                while n < trimmed.len() && trimmed.byte(n) == trimmed.byte(0) { n += 1 }
+                fence = trimmed[..n].clone()
+            }
+            if trimmed == r"$$" { math = !math }
+        }
+        blank = false
+        at = stop+1
+    }
+    end
+}
+
+/// Whether a line is nothing but a closing fence.
+priv fn only_marks(line: str, fence: str) -> bool {
+    for b in std.bytes.of_str(line) { if b != fence.byte(0) { return false } }
+    true
+}
+
+/// Reads what arrived since the last time. Only the block that is still open is read twice.
+fn Row.advance(mut row: Row) {
+    if row.finalized { return }
+    let end = settled_end(row.text,row.preview_end)
+    if end > row.preview_end {
+        for b in rich_text(row.text[row.preview_end..end].clone()) { row.blocks.push(b.clone()) }
+        row.preview_end = end
+    }
+    row.tail = if row.preview_end < row.text.len() { read_blocks(row.text[row.preview_end..].clone(),true) } else { [] }
+}

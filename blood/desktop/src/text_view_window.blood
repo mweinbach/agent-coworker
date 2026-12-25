@@ -4,7 +4,7 @@ namespace desktop
 /// Pictures that stay in the window's memory, and requests at the same time.
 priv const TEXT_SHOTS: u64 = 48
 priv const TEXT_ASKS: u64 = 4
-const SHOT_SIDE: u64 = 2048
+const TEXT_SHOT_SIDE: u64 = 2048
 const SHOT_METHOD: str = "fs/document-picture"
 
 /// A picture of a document. Its size stays known when it leaves the memory.

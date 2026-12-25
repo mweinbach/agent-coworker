@@ -1,0 +1,72 @@
+namespace desktop
+
+priv fn step_from(text: str) -> Step { step_in(std.json.Value.parse(text) ?? .Null) }
+
+priv fn trace_feed() -> Feed {
+    let s = State {}
+    s.trace_scene("trace-collapsed")
+    s.feed.clone()
+}
+
+test "neighbouring steps are one group with a sentence, and messages divide them" {
+    let f = trace_feed()
+    let lines: Vec<str> = []
+    for i in 0..f.rows.len() { if f.rows[i].is_step() && f.rows[i].head == i { lines.push(f.rows[i].group.sentence.clone()) } }
+    assert lines.len() == 5
+    assert lines[0] == "Read 5 files, ran a command, updating plan, 1 failed"
+    assert lines[1] == "Read 2 files, ran 3 commands"
+    assert lines[3] == "Edited theme.rs, ran a command"
+    assert lines[4] == "Created 2 files, ran a command, edited a file, ran a subagent"
+}
+
+test "steps count the lines of patches, new files and replaced text" {
+    let patch = step_from(r#"{"type":"toolCall","toolName":"apply_patch","state":"completed","args":{"path":"a.rs"},"diff":"--- a/a.rs\n+++ b/a.rs\n@@ -7,2 +7,3 @@\n same\n-old\n+new\n+more\n"}"#)
+    assert patch.added == 2 && patch.removed == 1
+    let d = detail_in(patch,r#"{"path":"a.rs"}"#,"")
+    assert d.files == 1 && d.patch.len() == 6
+    assert d.patch[0].kind == .File && d.patch[0].text == "a.rs"
+    assert d.patch[3].kind == .Removed && d.patch[3].old == 8 && d.patch[5].new == 9
+    let edit = r#"{"path":"b.rs","old_string":"one\ntwo\nthree","new_string":"one\n2\nthree\nfour"}"#
+    let step = step_from("{\"type\":\"toolCall\",\"toolName\":\"edit_file\",\"state\":\"completed\",\"args\":$edit}")
+    assert step.added > 0 && !detail_in(step,edit,"").patch.is_empty()
+}
+
+test "hostile step data stays small and never traps" {
+    for text in ["null","[]","{}",r#"{"toolName":7,"args":[1],"result":"x"}"#,r#"{"toolName":"bash","args":{"command":["bash","-lc"]}}"#,
+        r#"{"toolName":"edit_file","args":{"edits":[null,3,{}]}}"#,r#"{"toolName":"apply_patch","args":{"patch":"@@ -99999999999999999999 +é @@\n+\n-\né"}}"#] {
+        let v = std.json.Value.parse(text) ?? .Null
+        let step = step_in(v)
+        let d = detail_in(step,kept_json(get(v,"args")),kept_json(get(v,"result")))
+        assert d.raw != ""
+    }
+    let big = loose.object([("content",loose.text("é".repeat(300000)))])
+    let kept = kept_json(big)
+    assert kept.len() <= 100000 && (try std.json.Value.parse(kept)) is .Ok(_)
+}
+
+test "a failed step opens its group, and a press closes it again" {
+    let s = State {}
+    s.trace_scene("chat-demo")
+    let head: u64 = 1
+    assert s.feed.is_open(head)
+    s.act(.Chat(.Group(head)))
+    assert !s.feed.is_open(head)
+    s.act(.Chat(.Group(head)))
+    let at: u64 = 3
+    assert s.feed.rows[at].step is .Some(shut) && shut.detail.is_none()
+    s.act(.Chat(.Step(at)))
+    assert s.feed.rows[at].step is .Some(step) && step.detail is .Some(d) && d.command.starts_with("ls -R") && d.output.starts_with("before")
+}
+
+test "an error can send its question again once" {
+    let s = State { active: "thread", link: .Open }
+    s.feed.record("a","q",.User,"You","Fix it","",true)
+    s.feed.record("a","e",.Failure,"Error","Stopped","",true)
+    assert s.can_retry_turn(1)
+    s.act(.Chat(.RetryTurn(1)))
+    assert s.waiting && s.effects.len() == 1
+    let .Send(text) = s.effects[0] else { assert false; return }
+    assert text.contains("\"turn/start\"") && text.contains("Fix it") && text.contains("clientMessageId")
+    s.act(.Chat(.RetryTurn(1)))
+    assert s.effects.len() == 1
+}

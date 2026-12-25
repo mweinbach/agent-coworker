@@ -1,154 +1,186 @@
-/// Declarative report blocks in saved conversations. No events, execution,
-/// resource fetch or source transformation. Unknown formats keep their source.
+/// The `ui` blocks of a reply: cards, callouts, metrics, charts, pictures and handoffs. They are data, not programs.
+/// A block is read once, when its fence closes. Drawing never parses JSON.
 namespace desktop
 
-struct Datum { label: str, display: str, value: f64 = 0.0, hint: str = "" }
+struct Datum { label: str, display: str, hint: str = "" }
+struct Picture { src: str, alt: str = "", caption: str = "", height: f32 = 0.0, cover: bool = false }
 
 enum Report {
-    Card { title: str, subtitle: str, text: str, warning: bool },
+    Card { title: str, subtitle: str, note: Vec<Block>, hue: Hue },
+    Callout { title: str, note: Vec<Block>, hue: Hue, tip: bool },
     Stats(Vec<Datum>),
-    Chart { title: str, name: str, values: Vec<Datum>, scale: f64, target: str },
+    Chart(Figure),
+    Pictures(Vec<Picture>),
+    Handoff(Handoff),
+    /// Something that can't be shown, and why.
+    Broken { what: str, why: str },
 }
 
-priv fn report_label(v: std.json.Value, key: str) -> Option<str> {
-    let .Some(s) = loose.text_at(v,key) else { return .None }
-    if s.trim_view().is_empty() || s.len() > 300 { return .None }
-    .Some(s.clone())
+/// The text under `key`, without the blanks around it.
+fn words_at(v: std.json.Value, key: str, most: u64 = 4096) -> str {
+    let .Some(text) = loose.text_at(v,key) else { return "" }
+    shorten(text.trim(),most)
 }
 
-/// Large groups and charts with several axes remain available in source form.
-/// Build the view model only when a fence closes. Drawing never parses JSON.
+fn named_hue(name: str) -> Hue {
+    match std.text.ascii_lower_str(name) {
+        "danger" | "error" | "red" => .Bad
+        "success" | "green" => .Good
+        "warning" | "warn" | "yellow" | "amber" => .Warning
+        "info" | "blue" => .Info
+        _ => .Accent
+    }
+}
+
+fn hue_icon(h: Hue) -> str {
+    match h { .Bad => "shield-alert", .Good => "circle-check", .Warning => "triangle-alert", .Info => "info", _ => "sparkles" }
+}
+
+/// Nothing for text that is not JSON, such as a program for the interactive preview.
 fn report_in(source: str) -> Option<Report> {
-    if source.len() > 49152 || !source.trim_view().starts_with("{") { return .None }
-    let .Ok(doc) = try std.json.Value.parse(source) else { return .None }
-    let .Some(kind) = loose.text_at(doc,"type") else { return .None }
-    if kind is "card" | "callout" {
-        let title = report_label(doc,"title") ?? return .None
-        let text = loose.text_at(doc,"body") ?? return .None
-        let subtitle = loose.string_at(doc,"subtitle") ?? ""
-        if text.len() > 4096 || subtitle.len() > 300 { return .None }
-        let warning = loose.text_at(doc,"kind") is .Some("warning")
-        return .Some(.Card { title, subtitle, text, warning })
-    }
-    if kind == "stats" {
-        let .Some(.List { items }) = doc.get_view("items") else { return .None }
-        if items.len() == 0 || items.len() > 12 { return .None }
-        let stats: Vec<Datum> = []
-        for j in 0..items.len() {
-            let item = items[j]
-            let label = report_label(item,"label") ?? return .None
-            let display = report_label(item,"value") ?? return .None
-            let hint = loose.string_at(item,"hint") ?? ""
-            if hint.len() > 300 { return .None }
-            stats.push(Datum { label, display, hint })
+    if !source.trim_view().starts_with("{") { return .None }
+    let .Ok(doc) = try std.json.Value.parse(source) else { return .Some(.Broken { what: "Couldn’t display this content.", why: "The block is not valid JSON." }) }
+    let kind = std.text.ascii_lower_str(words_at(doc,"type",40))
+    match kind {
+        "card" => {
+            let title = words_at(doc,"title",300)
+            let subtitle = words_at(doc,"subtitle",300)
+            let body = words_at(doc,"body",MAX_ROW)
+            if title == "" && subtitle == "" && body == "" { return .Some(.Broken { what: "This card has no content.", why: "" }) }
+            .Some(.Card { title, subtitle, note: rich_text(body), hue: named_hue(words_at(doc,"accent",40)) })
         }
-        return .Some(.Stats(move stats))
-    }
-    if kind != "chart" || !(loose.text_at(doc,"kind") is .Some("line" | "bar")) { return .None }
-    let title = report_label(doc,"title") ?? return .None
-    let unit = loose.string_at(doc,"unit") ?? ""
-    if unit.len() > 24 { return .None }
-    let .Some(.List { items: labels }) = doc.get_view("labels") else { return .None }
-    let .Some(.List { items: groups }) = doc.get_view("series") else { return .None }
-    if groups.len() != 1 || labels.len() == 0 || labels.len() > 32 { return .None }
-    let name = report_label(groups[0],"name") ?? return .None
-    let .Some(.List { items: data }) = groups[0].get_view("values") else { return .None }
-    if data.len() != labels.len() { return .None }
-    let scale: f64 = 0.0
-    let target = ""
-    if doc.get_view("target") is .Some(goal) {
-        scale = goal.as_f64() ?? return .None
-        if scale < 0.0 || !scale.is_finite() { return .None }
-        target = "Target  ${goal.encode()} $unit".trim_end()
-    }
-    let values: Vec<Datum> = []
-    for i in 0..data.len() {
-        let .Some(label) = labels[i].as_str() else { return .None }
-        let .Some(x) = data[i].as_f64() else { return .None }
-        if x < 0.0 || !x.is_finite() || label.len() > 160 || label.trim_view().is_empty() { return .None }
-        if x > scale { scale = x }
-        values.push(Datum { label: label.clone(), display: "${data[i].encode()} $unit".trim_end(), value: x })
-    }
-    .Some(.Chart { title,name,values,scale,target })
-}
-
-fn report_panel(panel: Report, mut v: ui.View<Msg>, p: Paint) {
-    let style = surface(mut v,p,p.panel,12.0)
-    v.col("report",ui.Box { pad: ui.Insets.all(15.0), gap: 8.0, style }) { mut v =>
-        match panel {
-            .Card { title, subtitle, text, warning } => {
-                paragraph(mut v,"title",title,if warning { p.accent } else { p.text },17.0,1)
-                if subtitle != "" { paragraph(mut v,"subtitle",subtitle,p.dim,13.0) }
-                let blocks = rich_text(text)
-                for part in 0..std.num.min(blocks.len(),16) {
-                    let b = blocks[part]
-                    paragraph(mut v,"note-$part",if b.kind is .Bullet { "•  ${b.body}" } else { b.body.clone() },p.text,15.0)
+        "callout" => {
+            let title = words_at(doc,"title",300)
+            let body = words_at(doc,"body",MAX_ROW)
+            if title == "" && body == "" { return .Some(.Broken { what: "This callout has no content.", why: "" }) }
+            let name = if words_at(doc,"kind",40) == "" { "info" } else { std.text.ascii_lower_str(words_at(doc,"kind",40)) }
+            .Some(.Callout { title, note: rich_text(body), hue: named_hue(name), tip: name is "tip" | "idea" })
+        }
+        "stats" => {
+            let stats: Vec<Datum> = []
+            if doc.get_view("items") is .Some(.List { items }) {
+                for i in 0..std.num.min(48,items.len()) {
+                    let item = items[i]
+                    let label = words_at(item,"label",300)
+                    let display = words_at(item,"value",300)
+                    if item.get_view("value") is .Some(x) && x.as_f64().is_some() { display = x.encode() }
+                    if label == "" && display == "" { continue }
+                    stats.push(Datum { label, display: if display == "" { "—" } else { display }, hint: words_at(item,"hint",300) })
                 }
             }
-            .Stats(items) => {
-                let across: u64 = if v.vp().w >= 920.0 { 3 } else { 1 }
-                for group in 0..(items.len()+across-1)/across {
-                    v.row_ix(group,ui.Box { gap: 12.0 }) { mut v =>
-                        for j in group*across..std.num.min(items.len(),(group+1)*across) {
-                            let entry=items[j]
-                            v.col_ix(j,ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                                paragraph(mut v,"metric",entry.label,p.dim,13.0)
-                                paragraph(mut v,"number",entry.display,p.text,20.0,1)
-                                if entry.hint != "" { paragraph(mut v,"hint",entry.hint,p.dim,13.0) }
-                            }
+            if stats.is_empty() { return .Some(.Broken { what: "No metrics to display.", why: "" }) }
+            .Some(.Stats(move stats))
+        }
+        "chart" => match figure_in(doc) {
+            .Ok(figure) => .Some(.Chart(figure))
+            .Err(why) => .Some(.Broken { what: "Couldn’t display this chart.", why })
+        }
+        "image" => .Some(.Pictures([picture_in(doc)]))
+        "gallery" => {
+            let pictures: Vec<Picture> = []
+            if doc.get_view("images") is .Some(.List { items }) { for i in 0..std.num.min(48,items.len()) { pictures.push(picture_in(items[i])) } }
+            if pictures.is_empty() { return .Some(.Broken { what: "No images in this gallery.", why: "" }) }
+            .Some(.Pictures(move pictures))
+        }
+        "handoff" => .Some(.Handoff(handoff_in(doc)))
+        _ => .Some(.Broken { what: "This type of content isn’t supported.", why: "" })
+    }
+}
+
+fn picture_in(v: std.json.Value) -> Picture {
+    let height: f32 = if v.get_view("height") is .Some(x) && x.as_f64() is .Some(h) && h.is_finite() { std.num.clamp(h.to_f32(),48.0,640.0) } else { 0.0 }
+    Picture { src: words_at(v,"src",MAX_ROW), alt: words_at(v,"alt",300), caption: words_at(v,"caption",600), height, cover: std.text.ascii_lower_str(words_at(v,"fit",20)) is "cover" | "fill" | "stretch" }
+}
+
+fn card_style(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.panel), radius: 12.0, border: .Some(p.edge), border_w: 1.0 })
+}
+
+/// A square in the colour of a state, with its icon.
+fn hue_tile(mut v: ui.View<Msg>, p: Paint, key: str, name: str, h: Hue) {
+    let style = v.style(ui.Style { bg: .Some(p.tint(hue(p,h),if p.dark { 0.14 } else { 0.10 })), radius: 8.0 })
+    v.row(key,ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, style, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        symbol(mut v,"icon",name,19.0,hue(p,h))
+    }
+}
+
+/// Text inside a card has no actions of its own.
+fn inside(width: f32) -> Prose { Prose { width, key: RowKey { index: 0, gen: 0, turn: "", item: "" } } }
+
+fn report_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: Prose) {
+    let .Some(report) = b.report else { return }
+    match report {
+        .Card { title, subtitle, note, hue: h } => {
+            let style = card_style(mut v,p)
+            let q = p.on(p.panel)
+            v.col("card",ui.Box { style }) { mut v =>
+                if title != "" || subtitle != "" {
+                    v.row("head",ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+                        hue_tile(mut v,q,"tile",hue_icon(h),h)
+                        v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+                            if title != "" { passage(mut v,"title",title,Type { size: 17.0, height: 23.0, face: ui.FACE_SEMIBOLD, ink: q.text }); v.describe_heading() }
+                            if subtitle != "" { passage(mut v,"subtitle",subtitle,Type { size: 13.0, height: 18.0, ink: q.dim }) }
                         }
+                    }
+                    if !note.is_empty() { hairline(mut v,"line",q) }
+                }
+                if !note.is_empty() { v.col("note",ui.Box { pad: ui.Insets.xy(16.0,12.0) }) { mut v => prose(s,mut v,q,note,0,note.len(),inside(how.width-32.0),q.body()) } }
+            }
+        }
+        .Callout { title, note, hue: h, tip } => {
+            let ink = hue(p,h)
+            let ground = p.tint(ink,if p.dark { 0.115 } else { 0.075 })
+            let q = p.on(ground)
+            let style = v.style(ui.Style { bg: .Some(ground), radius: 12.0, border: .Some(q.tint(ink,0.18)), border_w: 1.0 })
+            v.row("callout",ui.Box { style, gap: 10.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+                v.row("mark",ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center }) { mut v => v.decorative(); symbol(mut v,"icon",if tip { "lightbulb" } else { hue_icon(h) },18.0,ink) }
+                v.col("words",ui.Box { gap: 4.0 }) { mut v =>
+                    if title != "" { passage(mut v,"title",title,Type { face: ui.FACE_SEMIBOLD, ..q.body() }); v.describe_heading() }
+                    prose(s,mut v,q,note,0,note.len(),inside(how.width-60.0),q.body())
+                }
+            }
+        }
+        .Stats(items) => metrics(mut v,p,items,how.width)
+        .Chart(figure) => {
+            let open: Option<Msg> = if how.key.item == "" { .None } else { .Some(.InspectChart(ChartKey { row: how.key.clone(), part: at, body: b.body.clone() })) }
+            chart_view(s,mut v,p,figure,copy_name(how.key,.Some(at)),how.width,200.0,open)
+        }
+        .Pictures(pictures) => gallery(s,mut v,p,pictures,how.width)
+        .Handoff(h) => handoff_card(mut v,p,h,how.width,.Chat(.Compare { key: how.key.clone(), part: at }))
+        .Broken { what, why } => {
+            let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+            v.row("broken",ui.Box { style, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                v.row("mark",ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => symbol(mut v,"icon","triangle-alert",14.0,p.warning) }
+                v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+                    passage(mut v,"what",what,Type { size: 13.0, height: 18.0, ink: p.dim })
+                    if why != "" { passage(mut v,"why",why,Type { size: 12.0, height: 17.0, ink: p.dim }) }
+                }
+            }
+        }
+    }
+}
+
+fn metrics(mut v: ui.View<Msg>, p: Paint, items: Vec<Datum>, width: f32) {
+    let fit = std.num.max(1,std.num.min(items.len(),((width+8.0)/146.0).to_u64()))
+    let rows = (items.len()+fit-1)/fit
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 12.0 })
+    let q = p.on(p.soft)
+    v.col("metrics",ui.Box { gap: 8.0 }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r,ui.Box { gap: 8.0 }) { mut v =>
+                for i in r*fit..std.num.min(items.len(),(r+1)*fit) {
+                    let m = items[i]
+                    v.col_ix(i,ui.Box { h: .Fill, gap: 3.0, style, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+                        if m.label != "" { passage(mut v,"metric",m.label,Type { size: 13.0, height: 18.0, face: ui.FACE_MEDIUM, ink: q.dim }) }
+                        passage(mut v,"number",m.display,if m.display.len() > 14 { Type { size: 17.0, height: 23.0, face: ui.FACE_SEMIBOLD, ink: q.text } } else { Type { size: 24.0, height: 30.0, face: ui.FACE_SEMIBOLD, ink: q.text } })
+                        if m.hint != "" { passage(mut v,"hint",m.hint,Type { size: 12.0, height: 16.0, ink: q.dim }) }
                     }
                 }
             }
-            .Chart { title,name,values,scale,target } => {
-                paragraph(mut v,"title",title,p.text,17.0,1)
-                paragraph(mut v,"series",name,p.dim,13.0)
-                let nav: f32 = if v.vp().w < 740.0 { 0.0 } else { 264.0 }
-                let room = std.num.clamp(v.vp().w-nav-232.0,48.0,484.0)
-                let tint = v.style(ui.Style { bg: .Some(p.accent), radius: 4.0 })
-                let rail = v.style(ui.Style { bg: .Some(p.rim), radius: 4.0 })
-                for j in 0..values.len() {
-                    let entry = values[j]
-                    v.row_ix(j,ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                        v.col("day",ui.Box { w: .Fixed { pt: 49.0 } }) { mut v =>
-                            paragraph(mut v,"label",entry.label,p.dim,13.0)
-                        }
-                        let length = if scale > 0.0 { room*(entry.value/scale).to_f32() } else { 0.0 }
-                        v.row("scale",ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: 8.0 }, style: rail }) { mut v =>
-                            if length > 0.0 {
-                                v.col("bar",ui.Box { w: .Fixed { pt: length }, h: .Fill, style: tint }) { mut v => v.space() }
-                            }
-                        }
-                        paragraph(mut v,"data",entry.display,p.text,13.0,1)
-                    }
-                }
-                if target != "" { paragraph(mut v,"target",target,p.dim,13.0,1) }
-            }
         }
     }
 }
-
-/// Flush only complete, leading report fences while the rest of the reply is
-/// streaming. Split UTF-8 and delimiters may arrive in different socket frames.
-/// Final item replay goes through the full Markdown parser and replaces this prefix.
-fn Row.commit_reports(mut row: Row, old: u64 = 0) {
-    if row.finalized || old > 65536 { return }
-    let cursor = if old > 5 { old-5 } else { 0 }
-    let bound = std.num.min(row.text.len(),65536)
-    let cursor_at = row.text.floor_char_boundary(cursor)
-    let end_at = row.text.floor_char_boundary(bound)
-    if !row.text[cursor_at..end_at].contains("\n```") { return }
-    while row.preview_end < end_at && row.blocks.len() < 32 {
-        let rest = row.text[row.preview_end..end_at].trim_start()
-        if !rest.starts_with("```ui\n") { return }
-        let .Ok(fence) = try rest[6..].split_once("\n```\n") else { return }
-        let .Some(panel) = report_in(fence.before) else { return }
-        let next = end_at - fence.after.len()
-        row.blocks.push(Block { kind: .Gen, tag: "ui", body: fence.before.clone(), report: .Some(move panel) })
-        row.preview_end = next
-    }
-}
-
 
 /// Same card, metrics, chart and warning that the Rust release-check example
 /// streams. The three-tick fence is made outside the JSON.
@@ -158,8 +190,8 @@ fn Feed.has_report(f: Feed) -> bool {
     let .Some(row) = f.rows.get_view(if !f.rows.is_empty() { f.rows.len()-1 } else { return false }) else { return false }
     row.blocks.len() >= 4 && row.blocks[0].report is .Some(.Card { .. })
         && row.blocks[1].report is .Some(.Stats(stats)) && stats.len() == 3
-        && row.blocks[2].report is .Some(.Chart { values,.. }) && values.len() == 7
-        && row.blocks[3].report is .Some(.Card { warning: true,.. })
+        && row.blocks[2].report is .Some(.Chart(figure)) && figure.labels.len() == 7
+        && row.blocks[3].report is .Some(.Callout { hue: .Warning,.. })
 }
 
 test "a streaming report retains its chart while Markdown continues and converges with replay" {
@@ -183,13 +215,11 @@ test "a streaming report retains its chart while Markdown continues and converge
 
 test "incomplete reports, unmatched axes, non-numeric points and action programs stay inert" {
     for invalid in [
-        r#"{"type":"stats","items":[{"label":"x","value":{}}]}"#,
         r#"{"type":"chart","kind":"line","title":"X","labels":[],"series":[]}"#,
         r#"{"type":"chart","kind":"line","title":"X","labels":["a"],"series":[{"name":"s","values":[1,2]}]}"#,
         r#"{"type":"chart","kind":"line","title":"X","labels":["a"],"series":[{"name":"s","values":["bad"]}]}"#,
-        r#"{"type":"chart","kind":"bar","title":"X","labels":["a"],"series":[{"name":"s","values":[-1]}]}"#,
         r#"{"type":"action","text":"send"}"#, "{}", "null", "[]",
-    ] { assert report_in(invalid).is_none() }
+    ] { assert report_in(invalid) is .None | .Some(.Broken { .. }) }
     let f = Feed {}
     f.stream("turn","m",.Agent,"```ui\n{\"type\":\"card\",\"title\":\"Test\",\"body\":\"Read this\"}\n``")
     assert f.rows[0].blocks.is_empty()

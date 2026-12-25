@@ -2,12 +2,6 @@
 /// `views/preview/documents.rs`, with searching, zoom and links to headings on top.
 namespace desktop
 
-/// Slanted letters.
-const FACE_SLANT: u8 = 17
-
-/// Inter comes without slanted letters.
-fn slant_font() -> str { if std.os.macos() { "HelveticaNeue-Italic" } else if std.os.windows() { "Segoe UI Italic" } else { "DejaVu Sans Oblique" } }
-
 /// More hits than this are not counted.
 const TEXT_HITS: u64 = 10_000
 
@@ -333,7 +327,7 @@ priv fn is_word_byte(b: u8) -> bool { b == '_' || b >= 128 || (b >= '0' && b <= 
 
 priv fn TextPlace.is_before(a: TextPlace, b: TextPlace) -> bool { a.part < b.part || (a.part == b.part && a.at < b.at) }
 
-priv fn joined(a: TextRange, b: TextRange) -> TextRange {
+priv fn range_over(a: TextRange, b: TextRange) -> TextRange {
     TextRange { from: if b.from.is_before(a.from) { b.from } else { a.from }, to: if a.to.is_before(b.to) { b.to } else { a.to } }
 }
 
@@ -384,7 +378,7 @@ priv fn TextPane.point(mut t: TextPane, root: str) -> Option<Msg> needs { ui.Win
                     // The nearer end moves.
                     let fixed = if place.is_before(r.from) { r.to } else { r.from }
                     anchor = TextRange { from: fixed, to: fixed }
-                    t.range = .Some(joined(anchor,TextRange { from: place, to: place }))
+                    t.range = .Some(range_over(anchor,TextRange { from: place, to: place }))
                 } else { t.range = if grain > 1 { .Some(anchor) } else { .None } }
                 t.press = .Some(TextPress { x, y, grain: if extends { 1 } else { grain }, anchor, is_moved: grain > 1 || extends })
             }
@@ -397,7 +391,7 @@ priv fn TextPane.point(mut t: TextPane, root: str) -> Option<Msg> needs { ui.Win
                 let over = if y < 0.0 { y } else if y > t.pane.h { y-t.pane.h } else { 0.0 }
                 if over != 0.0 { t.top += std.num.clamp(over.to_f64(),-40.0,40.0); t.settle(); t.show_lines() }
                 let place = t.place_near(x,std.num.clamp(y,0.0,t.pane.h))?? continue
-                let range = joined(press.anchor,t.around(place,press.grain))
+                let range = range_over(press.anchor,t.around(place,press.grain))
                 t.range = if range.from == range.to { .None } else { .Some(range) }
             }
             .Release => {

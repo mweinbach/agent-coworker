@@ -1,0 +1,461 @@
+/// Small moving spheres of dots for work that goes on, after `thinking-orbs` by Jakub Antalik (MIT, see `desktop/licenses`).
+/// The numbers are those of `crates/cowork-desktop/src/views/base/activity/orb.rs`. They stay f64: the hash needs the digits.
+namespace desktop
+
+@derive(Copy,Eq)
+enum Orb { Working, Searching, Solving, Listening, Connecting, Weaving, Composing, Breathing, Shaping }
+
+@derive(Copy,Eq)
+enum OrbSize { Inline, Medium, Large }
+
+const ORBS: [(str,Orb); 9] = [("Working",.Working),("Searching",.Searching),("Solving",.Solving),("Listening",.Listening),("Connecting",.Connecting),("Weaving",.Weaving),("Composing",.Composing),("Breathing",.Breathing),("Shaping",.Shaping)]
+
+fn OrbSize.points(size: OrbSize) -> f64 { match size { .Inline => 20.0, .Medium => 32.0, .Large => 64.0 } }
+
+fn OrbSize.of(size: OrbSize, small: f64, medium: f64, large: f64) -> f64 { match size { .Inline => small, .Medium => medium, .Large => large } }
+
+/// `white` is the grey on a light page, from 0 for black. A dark page turns it round.
+@derive(Copy)
+struct OrbDot { x: f64, y: f64, z: f64, r: f64, white: f64, alpha: f64 }
+
+@derive(Copy)
+struct OrbLine { x: f64, y: f64, to_x: f64, to_y: f64, alpha: f64, width: f64 }
+
+@derive(Copy)
+struct Ball { x: f64, y: f64, z: f64 }
+
+/// How a point of the sphere lands on the picture.
+@derive(Copy)
+struct Lens { mid: f64, scale: f64, sin_yaw: f64, cos_yaw: f64, sin_tilt: f64, cos_tilt: f64 }
+
+struct OrbFrame {
+    size: OrbSize, side: f64, time: f64, density: f64, dot: f64, scale: f64,
+    dots: Vec<OrbDot> = [], lines: Vec<OrbLine> = [],
+}
+
+priv const TAU: f64 = 6.283185307179586
+priv const PI: f64 = 3.141592653589793
+priv const QUARTER: f64 = 1.5707963267948966
+
+/// `elapsed` is in seconds. Without it the orb rests in one clear pose, as for reduced motion.
+fn orb(mut v: ui.View<Msg>, p: Paint, key: str, kind: Orb, size: OrbSize, elapsed: Option<f64> = .None) {
+    let f = orb_frame(kind,size,elapsed)
+    let side = f.side.to_f32()
+    let area = ui.Size { w: side, h: side }
+    v.stack(key,ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+        let total = f.lines.len()+f.dots.len()
+        // One canvas holds 256 strokes.
+        for sheet in 0..(total+255)/256 {
+            v.canvas_static("sheet$sheet",area) { mut c =>
+                for i in sheet*256..std.num.min((sheet+1)*256,total) {
+                    if i < f.lines.len() {
+                        let l = f.lines[i]
+                        c.line(orb_point(l.x,l.y),orb_point(l.to_x,l.to_y),ui.canvas.StrokeStyle { ink: orb_ink(p,0.42,l.alpha), width: l.width.to_f32() })
+                    } else {
+                        let d = f.dots[i-f.lines.len()]
+                        c.line(orb_point(d.x,d.y),orb_point(d.x+0.01,d.y),ui.canvas.StrokeStyle { ink: orb_ink(p,d.white,d.alpha), width: 2.0*d.r.to_f32(), caps: ui.CAP_ROUND })
+                    }
+                }
+            }
+            v.decorative()
+        }
+    }
+}
+
+priv fn orb_point(x: f64, y: f64) -> ui.canvas.Pt { ui.canvas.Pt.new(x.to_f32(),y.to_f32()) }
+
+priv fn orb_ink(p: Paint, white: f64, alpha: f64) -> ui.Color {
+    let level = std.num.clamp(if p.dark { 1.0-white } else { white },0.0,1.0).to_f32()
+    p.tint(ui.Color.mix_srgb(color(0),color(0xffffff),level),std.num.min(1.0,alpha).to_f32())
+}
+
+/// Speed, density and dot size of a kind. Each size has its own, they aren't scaled copies.
+priv fn orb_preset(kind: Orb, size: OrbSize) -> (f64,f64,f64) {
+    match kind {
+        .Working => (size.of(3.9,2.9072,1.885),size.of(0.238,0.4251,1.0),size.of(2.4,1.6849,1.0))
+        .Searching => (size.of(2.665,2.3803,2.015),size.of(0.105,0.1839,0.42),size.of(1.75,1.4769,1.15))
+        .Solving => (size.of(1.95,1.8964,1.82),size.of(0.088,0.1537,0.35),size.of(1.9,1.4951,1.05))
+        .Listening => (size.of(3.998,4.1512,4.388),size.of(0.105,0.169,0.341),size.of(1.6,1.3232,1.0))
+        .Connecting => (size.of(6.63,5.0104,3.315),size.of(0.25,0.4942,1.35),size.of(1.52,1.2571,0.95))
+        .Weaving => (size.of(2.75,2.2234,1.625),size.of(0.1125,0.2056,0.5),size.of(1.36,1.2011,1.0))
+        .Composing => (size.of(3.12,2.7776,2.34),size.of(0.051,0.0969,0.25),size.of(1.073,0.9766,0.85))
+        .Breathing => (size.of(3.78,3.5517,3.24),size.of(0.028,0.0678,0.25),size.of(1.622,1.31,0.956))
+        .Shaping => (size.of(2.08,2.2057,2.405),size.of(0.53,0.5937,0.702),size.of(1.011,0.6916,0.395))
+    }
+}
+
+/// The dots at a moment, the farthest first.
+fn orb_frame(kind: Orb, size: OrbSize, elapsed: Option<f64>) -> OrbFrame {
+    let (speed,density,dot) = orb_preset(kind,size)
+    let side = size.points()
+    let seconds = elapsed ?? 0.0
+    let time = if elapsed is .None || !std.f64.is_finite(seconds) { 0.6 } else { seconds*speed }
+    let f = OrbFrame { size, side, density, dot, time, scale: std.f64.pow(side/300.0,0.6) }
+    match kind {
+        .Working => f.orbits()
+        .Searching => f.searching()
+        .Solving => f.solving()
+        .Listening => f.listening()
+        .Connecting => f.web()
+        .Weaving => f.braid()
+        .Composing | .Breathing => f.ribbon(kind == .Breathing)
+        .Shaping => f.morph()
+    }
+    f.dots.sort_by { a, b => if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { .Equal } }
+    f
+}
+
+priv fn OrbFrame.count(f: OrbFrame, n: f64) -> u64 { std.f64.max(1.0,std.f64.round(n*f.density)).to_u64() }
+
+/// The same for one side of a grid.
+priv fn OrbFrame.axis(f: OrbFrame, n: f64) -> u64 { std.f64.max(2.0,std.f64.round(n*std.f64.sqrt(f.density))).to_u64() }
+
+priv fn OrbFrame.lens(f: OrbFrame, yaw: f64, tilt: f64, scale: f64) -> Lens {
+    let (sin_yaw,cos_yaw) = std.f64.sin_cos(yaw)
+    let (sin_tilt,cos_tilt) = std.f64.sin_cos(tilt)
+    Lens { mid: f.side/2.0, scale, sin_yaw, cos_yaw, sin_tilt, cos_tilt }
+}
+
+priv fn Lens.see(l: Lens, at: Ball) -> Ball {
+    let x = at.x*l.cos_yaw+at.z*l.sin_yaw
+    let z = at.z*l.cos_yaw-at.x*l.sin_yaw
+    Ball { x: l.mid+x*l.scale, y: l.mid-(at.y*l.cos_tilt-z*l.sin_tilt)*l.scale, z: at.y*l.sin_tilt+z*l.cos_tilt }
+}
+
+priv fn OrbFrame.put(mut f: OrbFrame, at: Ball, r: f64, white: f64, alpha: f64) {
+    if alpha >= 0.02 { f.dots.push(OrbDot { x: at.x, y: at.y, z: at.z, r: std.f64.max(0.3,r), white, alpha }) }
+}
+
+priv fn orb_hash(a: f64, b: f64) -> f64 { fraction(std.f64.sin(a*12.9898+b*78.233)*43758.5453) }
+
+/// From 0 up to 1, also below zero.
+priv fn fraction(x: f64) -> f64 { x-std.f64.floor(x) }
+
+priv fn ease(x: f64) -> f64 { x*x*(3.0-2.0*x) }
+
+priv fn orb_noise(x: f64, y: f64) -> f64 {
+    let (u,w,x,y) = (ease(fraction(x)),ease(fraction(y)),std.f64.floor(x),std.f64.floor(y))
+    let above = orb_hash(x,y)*(1.0-u)+orb_hash(x+1.0,y)*u
+    let below = orb_hash(x,y+1.0)*(1.0-u)+orb_hash(x+1.0,y+1.0)*u
+    above*(1.0-w)+below*w
+}
+
+/// Point `i` of `n` spread evenly over a sphere.
+priv fn even_spot(i: u64, n: u64) -> Ball {
+    let y = 1.0-2.0*(i.to_f64()+0.5)/n.to_f64()
+    let r = std.f64.sqrt(1.0-y*y)
+    let (s,c) = std.f64.sin_cos(i.to_f64()*(PI*(3.0-std.f64.sqrt(5.0))))
+    Ball { x: r*c, y, z: r*s }
+}
+
+priv fn Ball.times(a: Ball, n: f64) -> Ball { Ball { x: a.x*n, y: a.y*n, z: a.z*n } }
+
+priv fn Ball.length(a: Ball) -> f64 { std.f64.sqrt(a.x*a.x+a.y*a.y+a.z*a.z) }
+
+priv fn Ball.unit(a: Ball) -> Ball { a.times(1.0/std.f64.max(1e-6,a.length())) }
+
+priv fn OrbFrame.orbits(mut f: OrbFrame) {
+    let lens = f.lens(f.time*0.12,0.3,1.0)
+    let scale = f.scale*f.dot
+    let ghosts = f.count(40.0)
+    for i in 0..f.count(12.0) {
+        let (h1,h2,h3) = (orb_hash(i.to_f64(),1.7),orb_hash(i.to_f64(),5.2),orb_hash(i.to_f64(),8.9))
+        let r = f.side*0.41*(0.45+0.52*h1)
+        let (s,c) = std.f64.sin_cos(TAU*h1)
+        let (sp,cp) = std.f64.sin_cos(std.f64.acos(2.0*h2-1.0))
+        // Two directions that span the plane of this orbit.
+        let (nx,ny,nz) = (sp*c,cp,sp*s)
+        let u = Ball { x: -ny, y: nx, z: 0.0 }.unit()
+        let w = Ball { x: -nz*u.y, y: nz*u.x, z: nx*u.y-ny*u.x }
+        for k in 0..ghosts {
+            let at = lens.see(on_orbit(u,w,r,k.to_f64()/ghosts.to_f64()*TAU))
+            f.put(at,0.9*scale,0.72,0.2+0.3*(at.z/r+1.0)/2.0)
+        }
+        let speed = (0.25+0.55*h3)*if h3 > 0.5 { 1.0 } else { -1.0 }
+        for k in 0..3 {
+            let at = lens.see(on_orbit(u,w,r,f.time*speed+k.to_f64()/3.0*TAU+h2*6.0))
+            let d = (at.z/r+1.0)/2.0
+            f.put(at,(1.2+1.6*d)*scale,0.3-0.22*d,1.0)
+        }
+    }
+}
+
+priv fn on_orbit(u: Ball, w: Ball, r: f64, angle: f64) -> Ball {
+    let (s,c) = std.f64.sin_cos(angle)
+    Ball { x: (u.x*c+w.x*s)*r, y: (u.y*c+w.y*s)*r, z: w.z*s*r }
+}
+
+priv fn OrbFrame.web(mut f: OrbFrame) {
+    let t = f.time
+    let lens = f.lens(t*0.12,0.32,f.side*0.4)
+    let n = f.count(30.0)
+    let scale = f.dot*f.scale
+    let nodes: Vec<Ball> = []
+    for i in 0..n {
+        let at = even_spot(i,n)
+        let i = i.to_f64()
+        let node = Ball {
+            x: at.x+0.6*(orb_noise(i*0.31+9.0,t*0.24)-0.5)
+            y: at.y+0.6*(orb_noise(i*0.53+27.0,t*0.21)-0.5)
+            z: at.z+0.6*(orb_noise(i*0.77+55.0,t*0.27)-0.5)
+        }.unit()
+        let seen = lens.see(node)
+        let d = (seen.z+1.0)/2.0
+        f.put(seen,(1.4+1.8*d)*(1.0+0.25*std.f64.sin(t*1.4+i*2.7))*scale,0.55-0.45*d,1.0)
+        nodes.push(node)
+    }
+    for i in 0..n { for j in i+1..n {
+        let (a,b) = (nodes[i],nodes[j])
+        let far = Ball { x: a.x-b.x, y: a.y-b.y, z: a.z-b.z }.length()
+        let (from,to) = (lens.see(a),lens.see(b))
+        let alpha = (1.0-far/0.72)*(0.3+0.55*(from.z+to.z+2.0)/4.0)
+        if alpha >= 0.02 { f.lines.push(OrbLine { x: from.x, y: from.y, to_x: to.x, to_y: to.y, alpha, width: std.f64.max(0.6,0.8*f.scale) }) }
+    } }
+    // Bright signals go between two other nodes on each beat.
+    for s in 0..f.count(5.0) {
+        let s = s.to_f64()
+        let beat = t*0.55+s*7.31
+        let first = (orb_hash(std.f64.floor(beat),s*3.1+1.7)*n.to_f64()).to_u64()
+        let second = (orb_hash(std.f64.floor(beat),s*5.7+4.2)*n.to_f64()).to_u64()
+        if first == second { continue }
+        let (a,b,way) = (nodes[first],nodes[second],fraction(beat))
+        let at = lens.see(Ball { x: a.x+(b.x-a.x)*way, y: a.y+(b.y-a.y)*way, z: a.z+(b.z-a.z)*way }.unit())
+        let d = (at.z+1.0)/2.0
+        f.put(at,(2.1+1.8*d)*scale,0.05,0.5+0.5*d)
+    }
+}
+
+/// How many dots ring `i` of `rings` has, and its height and radius.
+priv fn ring_of(i: u64, rings: u64, density: u64) -> (u64,f64,f64) {
+    let (y,r) = std.f64.sin_cos(i.to_f64()/rings.to_f64()*PI-QUARTER)
+    (std.f64.max(1.0,std.f64.round(std.f64.abs(r)*density.to_f64())).to_u64(),y,r)
+}
+
+priv fn OrbFrame.searching(mut f: OrbFrame) {
+    let t = f.time
+    let lens = f.lens(t*0.5,0.4+0.06*std.f64.sin(t*0.35),f.side*0.41)
+    let scan = t*1.2*f.size.of(4.335,4.2301,4.08)
+    let (rings,density) = (f.axis(17.0),f.axis(44.0))
+    for i in 0..=rings {
+        let (count,y,r) = ring_of(i,rings,density)
+        for j in 0..count {
+            let turn = j.to_f64()/count.to_f64()*TAU
+            let (s,c) = std.f64.sin_cos(turn)
+            let at = lens.see(Ball { x: r*c, y, z: r*s })
+            let d = (at.z+1.0)/2.0
+            let off = std.f64.rem_euclid(turn-scan+PI,TAU)-PI
+            let boost = std.f64.exp(-off*off/0.18)*std.f64.max(0.0,at.z)
+            f.put(at,((0.6+1.7*d)*f.dot+boost)*f.scale,0.62-0.54*d,0.45+0.55*boost)
+        }
+    }
+}
+
+priv fn OrbFrame.listening(mut f: OrbFrame) {
+    let t = f.time
+    let radius = f.side*0.437
+    let lens = f.lens(t*0.18,0.38,1.0)
+    let (rings,density) = (f.axis(15.0),f.axis(40.0))
+    for i in 0..=rings {
+        let (count,y,r) = ring_of(i,rings,density)
+        let wave = 0.62*std.f64.sin(t*2.1-i.to_f64()*0.52)+0.38*std.f64.sin(t*1.27+i.to_f64()*0.83)
+        let crest = std.f64.max(0.0,wave)
+        for j in 0..count {
+            let (s,c) = std.f64.sin_cos(j.to_f64()/count.to_f64()*TAU)
+            let at = lens.see(Ball { x: r*c, y, z: r*s }.times(radius*(0.88+0.105*wave)))
+            let d = (at.z/radius+1.0)/2.0
+            f.put(at,(0.6+1.7*d)*(1.0+0.4*crest)*f.dot*f.scale,0.66-0.56*d-0.1*crest,1.0)
+        }
+    }
+}
+
+/// A quarter turn of one slice of the sphere, or a part of it.
+@derive(Copy)
+struct Twist { axis: u64, low: f64, sin: f64, cos: f64, active: bool }
+
+priv fn OrbFrame.solving(mut f: OrbFrame) {
+    let t = f.time
+    let lens = f.lens(t*0.55,0.35+0.1*std.f64.sin(t*0.9),f.side*0.41)
+    let moves = twists(t)
+    let (rings,density) = (f.axis(15.0),f.axis(40.0))
+    for i in 0..=rings {
+        let (count,y,r) = ring_of(i,rings,density)
+        for j in 0..count {
+            let (s,c) = std.f64.sin_cos(j.to_f64()/count.to_f64()*TAU)
+            let spot = Ball { x: r*c, y, z: r*s }
+            let active = false
+            for m in moves { if m.turn(mut spot) { active = m.active } }
+            let at = lens.see(spot)
+            let d = (at.z+1.0)/2.0
+            f.put(at,(0.6+1.7*d+if active { 0.3 } else { 0.0 })*f.dot*f.scale,0.62-0.54*d-if active { 0.14 } else { 0.0 },1.0)
+        }
+    }
+}
+
+priv fn Twist.turn(m: Twist, mut at: Ball) -> bool {
+    let along = if m.axis == 0 { at.x } else if m.axis == 1 { at.y } else { at.z }
+    if along < m.low || along >= m.low+0.5 { return false }
+    if m.axis == 0 { let (a,b) = (at.y,at.z); at.y = a*m.cos-b*m.sin; at.z = a*m.sin+b*m.cos }
+    else if m.axis == 1 { let (a,b) = (at.z,at.x); at.z = a*m.cos-b*m.sin; at.x = a*m.sin+b*m.cos }
+    else { let (a,b) = (at.x,at.y); at.x = a*m.cos-b*m.sin; at.y = a*m.sin+b*m.cos }
+    true
+}
+
+/// Fourteen quarter turns, then the same ones backwards, then a rest.
+priv fn twists(t: f64) -> Vec<Twist> {
+    let slot_time = 0.42
+    let time = std.f64.rem_euclid(t,28.0*slot_time+1.2)
+    let slot = std.f64.floor(time/slot_time).to_u64()
+    let list: Vec<Twist> = []
+    if slot >= 28 { return list }
+    let undo = slot >= 14
+    let active = if undo { 27-slot } else { slot }
+    let left = 1.0-std.f64.min(1.0,(time-slot.to_f64()*slot_time)/(slot_time*0.7))
+    let left = left*left*left
+    for i in 0..=active {
+        let amount = if i < active { 1.0 } else if undo { left } else { 1.0-left }
+        if amount <= 0.0 { continue }
+        let n = i.to_f64()
+        let angle = if orb_hash(n,7.7) < 0.5 { QUARTER } else { -QUARTER }
+        let (sin,cos) = std.f64.sin_cos(angle*amount)
+        list.push(Twist { axis: (orb_hash(n,2.3)*3.0).to_u64(), low: 0.5*std.f64.floor(orb_hash(n,5.9)*4.0)-1.0, sin, cos, active: i == active })
+    }
+    list
+}
+
+/// The pale sphere behind the threads and the ribbon.
+priv fn OrbFrame.ghosts(mut f: OrbFrame, r: f64, lens: Lens) {
+    let n = f.count(150.0)
+    for i in 0..n {
+        let at = lens.see(even_spot(i,n).times(r))
+        f.put(at,0.8*f.scale,0.78,0.1+0.22*(at.z/r+1.0)/2.0)
+    }
+}
+
+priv fn OrbFrame.braid(mut f: OrbFrame) {
+    let r = f.side*0.38
+    let lens = f.lens(f.time*0.4,0.3,1.0)
+    f.ghosts(r,lens)
+    let n = f.count(52.0)
+    for strand in 0..3 {
+        for i in 0..n {
+            let u = (fraction(i.to_f64()/n.to_f64()+f.time*0.045)*2.0-1.0)*0.96
+            let a = u*PI*3.0+strand.to_f64()/3.0*TAU
+            let weave = 1.0+0.075*std.f64.sin(a*2.0+f.time*0.8)
+            let out = std.f64.sqrt(1.0-u*u)*r*weave
+            let (s,c) = std.f64.sin_cos(a)
+            let at = lens.see(Ball { x: c*out, y: u*r*weave, z: s*out })
+            let d = (at.z/r+1.0)/2.0
+            let fade = std.f64.min(1.0,(1.0-std.f64.abs(u))/0.1)
+            f.put(at,(1.2+1.8*d)*f.dot*f.scale,0.55-0.45*d,fade*(0.45+0.55*d))
+        }
+    }
+}
+
+/// A band round a sphere, or a ring seen from the front that swells and shrinks.
+priv fn OrbFrame.ribbon(mut f: OrbFrame, ring: bool) {
+    let r = f.side*0.39
+    let lens = f.lens(0.0,0.3,1.0)
+    if !ring { f.ghosts(r,lens) }
+    let band = if ring { f.size.of(3.968,3.8265,3.627) } else { f.size.of(4.94,4.49,3.9) }
+    let wobble = if ring { f.size.of(0.565,0.4751,0.368) } else { 1.0 }
+    let (st,ct) = std.f64.sin_cos(if ring { -0.3 } else { 0.55 })
+    let lanes = std.f64.round(f.axis(5.0).to_f64()*band).to_u64()
+    let segments = f.axis(88.0)
+    let mid = (lanes.to_f64()-1.0)/2.0
+    for lane in 0..lanes {
+        let offset = lane.to_f64()-mid
+        let edge = std.f64.abs(offset)/mid
+        for k in 0..segments {
+            let a = k.to_f64()/segments.to_f64()*TAU
+            let wave = (0.16*std.f64.sin(a*3.0-f.time*1.7+lane.to_f64()*0.22)+0.07*std.f64.sin(a*5.0+f.time*1.1))*wobble
+            let out = if ring { r/(1.0+0.85*0.23*wobble)*(1.0+wave) } else { r }
+            let off = offset*0.075+if ring { 0.0 } else { wave }
+            let (s,c) = std.f64.sin_cos(a)
+            let at = lens.see(Ball { x: c, y: ct*s-st*off, z: st*s+ct*off }.unit().times(out))
+            let d = (at.z/r+1.0)/2.0
+            f.put(at,(1.1+1.7*d)*(1.0-0.25*edge)*f.dot*f.scale,0.52-0.44*d+0.18*edge,0.4+0.6*d)
+        }
+    }
+}
+
+/// A ring of dots that becomes a triangle, a square and a ring again.
+priv fn OrbFrame.morph(mut f: OrbFrame) {
+    let cycle = std.f64.rem_euclid(f.time,6.9)
+    let shape = std.num.min(2,std.f64.floor(cycle/2.3).to_u64())
+    let local = std.f64.max(0.0,cycle-shape.to_f64()*2.3)
+    let mix = ease(std.num.clamp((local-1.4)/0.9,0.0,1.0))
+    let path: Vec<(f64,f64)> = []
+    for i in 0..160 {
+        let at = i.to_f64()/160.0
+        let (a,b) = (outline_at(shape,at),outline_at((shape+1)%3,at))
+        path.push((a.0+(b.0-a.0)*mix,a.1+(b.1-a.1)*mix))
+    }
+    let scale = 1.45*f.side*(1.0+0.02*std.f64.sin(local*3.1))
+    let r = std.f64.max(0.35,0.021*f.dot*1.35*1.45*f.side)
+    let n = f.count(34.0)
+    // Measured after the mix, so that the gaps stay even.
+    for i in 0..n {
+        let (x,y) = round_path(path,i.to_f64()/n.to_f64())
+        f.put(Ball { x: f.side/2.0+x*scale, y: f.side/2.0+y*scale, z: 0.0 },r,0.1,1.0)
+    }
+}
+
+priv fn outline_at(shape: u64, at: f64) -> (f64,f64) {
+    if shape == 0 { let (s,c) = std.f64.sin_cos(at*TAU-QUARTER); return (c*0.24,s*0.24) }
+    if shape == 1 { return round_path([(0.0,-0.26),(0.24,0.16),(-0.24,0.16)],at) }
+    round_path([(0.0,-0.2),(0.2,-0.2),(0.2,0.2),(-0.2,0.2),(-0.2,-0.2)],at)
+}
+
+/// The point after the share `at` of the way round a closed path.
+priv fn round_path(path: [(f64,f64)], at: f64) -> (f64,f64) {
+    let whole = 0.0
+    for i in 0..path.len() { whole += step_length(path,i) }
+    let left = whole*at
+    for i in 0..path.len() {
+        let step = step_length(path,i)
+        if left > step && i+1 < path.len() { left -= step; continue }
+        let (a,b) = (path[i],path[(i+1)%path.len()])
+        return (a.0+(b.0-a.0)*left/step,a.1+(b.1-a.1)*left/step)
+    }
+    path[0]
+}
+
+priv fn step_length(path: [(f64,f64)], i: u64) -> f64 {
+    let (a,b) = (path[i],path[(i+1)%path.len()])
+    std.f64.hypot(b.0-a.0,b.1-a.1)
+}
+
+/// Every kind and size side by side, for a picture.
+fn orb_gallery(mut v: ui.View<Msg>, p: Paint) {
+    let width = std.num.min(560.0,v.width()-48.0)
+    let part = width/4.0
+    let page = fill(mut v,p.bg)
+    v.scroll("orbs",ui.Box { h: .Fill, pad: ui.Insets.xy(std.num.max(24.0,(v.width()-width)/2.0),56.0), style: page }) { mut v =>
+        v.row("heading",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 44.0 }, align: .Center, gap: 12.0 }) { mut v =>
+            caption(mut v,"title","Thinking orbs",p.text,18.0,2,true)
+            caption(mut v,"word","Original",p.dim,13.0,0,false)
+            working_row(mut v,p)
+        }
+        v.row("names",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+            caption(mut v,"kind","Variant",p.dim,13.0,0,true)
+            for (key,word) in [("large","64 pt"),("medium","32 pt")] {
+                v.row(key,ui.Box { w: .Fixed { pt: part }, justify: .Center }) { mut v => caption(mut v,"word",word,p.dim,13.0,0,false) }
+            }
+            v.row("small",ui.Box { w: .Fixed { pt: part } }) { mut v => caption(mut v,"word","In chat · 20 pt",p.dim,13.0,0,false) }
+        }
+        for (name,kind) in ORBS {
+            v.col(name,ui.Box { w: .Fixed { pt: width } }) { mut v =>
+                hairline(mut v,"above",p)
+                v.row("sizes",ui.Box { h: .Fixed { pt: 72.0 }, align: .Center }) { mut v =>
+                    caption(mut v,"kind",name,p.text,14.0,1,true)
+                    v.row("large",ui.Box { w: .Fixed { pt: part }, justify: .Center }) { mut v => orb(mut v,p,"orb",kind,.Large) }
+                    v.row("medium",ui.Box { w: .Fixed { pt: part }, justify: .Center }) { mut v => orb(mut v,p,"orb",kind,.Medium) }
+                    v.row("small",ui.Box { w: .Fixed { pt: part }, align: .Center, gap: 10.0 }) { mut v =>
+                        orb(mut v,p,"orb",kind,.Inline)
+                        caption(mut v,"word","Working",p.dim,15.0,0,false)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -4,7 +4,7 @@ namespace desktop
 /// How long one turn of the event loop may work on pages, in nanoseconds.
 priv const WORD_SLICE: u64 = 10_000_000
 /// The largest picture that can be put in.
-priv const MAX_PICTURE: u64 = 32 * 1024 * 1024
+priv const MAX_WORD_PICTURE: u64 = 32 * 1024 * 1024
 priv const PICTURE_TYPES: [str; 5] = ["png","jpg","jpeg","gif","bmp"]
 
 /// The time as Word writes it.
@@ -69,7 +69,7 @@ priv fn State.word_clipboard(mut s: State, mut win: ui.Window) -> bool needs { u
     if is_plain { return false }
     let .Ok(picture) = try ui.desktop.clipboard_read_png() else { return false }
     let .Some(bytes) = move picture else { return false }
-    if bytes.is_empty() || bytes.len() > MAX_PICTURE { return false }
+    if bytes.is_empty() || bytes.len() > MAX_WORD_PICTURE { return false }
     s.word_action(.Picture { name: "Pasted picture.png", bytes: move bytes })
     true
 }
@@ -102,7 +102,7 @@ fn State.word_choose_picture(mut s: State) needs { ui.desktop.Host, std.sys.Fs }
     let .Some(paths) = move chosen else { return }
     if paths.is_empty() { return }
     let .Ok(info) = try std.sys.Fs.stat(paths[0]) else { s.word.file.error = "Could not read this picture."; return }
-    if info.len > MAX_PICTURE { s.word.file.error = "This picture is larger than 32 MB."; return }
+    if info.len > MAX_WORD_PICTURE { s.word.file.error = "This picture is larger than 32 MB."; return }
     let .Ok(bytes) = try std.sys.Fs.read(paths[0]) else { s.word.file.error = "Could not read this picture."; return }
     s.word_action(.Picture { name: folder_title(paths[0]), bytes: move bytes })
 }

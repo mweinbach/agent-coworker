@@ -11,7 +11,7 @@ struct Pages {
     filled: std.BTreeMap<str,str> = std.BTreeMap.new(),
     /// The hidden field that shows its text.
     reveal: str = "",
-    ask: Ask = .Nothing,
+    ask: PageDialog = .Nothing,
     question: Option<Question> = .None,
     /// The last actions of the Behavior page are open.
     advanced: bool = false,
@@ -32,13 +32,13 @@ struct Pages {
 }
 
 /// The dialog that is open over the page.
-enum Ask { Nothing, NewProvider, ModelList(str), Helper, Tool(ToolDialog), Server, Memory, Estimates }
+enum PageDialog { Nothing, NewProvider, ModelList(str), Helper, Tool(ToolDialog), Server, Memory, Estimates }
 
 enum SettingAction {
     Typing(TypingAction), Type { name: str, value: str },
-    Ask(Ask), Question(Question), Answer(bool), Reveal(str), List(bool),
+    Ask(PageDialog), Question(Question), Answer(bool), Reveal(str), List(bool),
     ReadDefaults, Behavior(BehaviorAction), Models(ModelsAction), Agents(HelperAction), Tool(ToolAction), Server(ServerAction), Memory(MemoryAction), Archive(ArchiveAction), Zone(i64), SearchOptions(std.json.Value),
-    Theme(Look), SystemLook(bool), Seen(bool), Motion(bool), Reduce, Flag(str),
+    Theme(ThemeChoice), SystemLook(bool), Seen(bool), Motion(bool), Reduce, Flag(str),
     Shortcut(ShortcutAction),
     Telemetry(Channel), NoTelemetry,
     HiddenFiles, Developer, RunSetup,
@@ -126,7 +126,7 @@ fn Pages.wipe_secrets(mut o: Pages) {
 
 /// The desktop choices that only this computer keeps.
 struct Options {
-    look: Look = .Dark,
+    look: ThemeChoice = .Dark,
     lively: bool = true,
     still: bool = false,
     hidden_files: bool = false,
@@ -152,13 +152,14 @@ struct Options {
 }
 
 @derive(Copy,Eq)
-enum Look { System, Light, Dark }
+enum ThemeChoice { System, Light, Dark }
 
-const LOOKS: [Look; 3] = [.System,.Light,.Dark]
-fn Look.id(l: Look) -> str { match l { .System => "system", .Light => "light", .Dark => "dark" } }
+const LOOKS: [ThemeChoice; 3] = [.System,.Light,.Dark]
+fn ThemeChoice.id(l: ThemeChoice) -> str { match l { .System => "system", .Light => "light", .Dark => "dark" } }
 
 fn State.apply_look(mut s: State) {
     s.dark = match s.pages.options.look { .System => s.pages.system_dark, .Light => false, .Dark => true }
+    s.lend_look()
 }
 
 fn Options.saved(o: Options) -> std.json.Value {

@@ -5,7 +5,7 @@ namespace desktop
 const TEXT_PAD: f64 = 12.0
 /// The path above the text, with its gap.
 priv const TEXT_HEAD: f64 = 36.0
-priv const CELL_PAD: (f32,f32) = (10.0,6.0)
+priv const TEXT_CELL_PAD: (f32,f32) = (10.0,6.0)
 /// Columns get no narrower than this. A wider table goes sideways.
 priv const MIN_COLUMN: f32 = 120.0
 
@@ -55,7 +55,7 @@ fn text_font(kind: TextKind, cut: TextCut, scale: f32) -> (f32,u8) {
     }
     let face: u8 = match cut {
         .Code => ui.FACE_MONO
-        .Slant => if kind is .Heading(_) { ui.FACE_SEMIBOLD } else { FACE_SLANT }
+        .Slant => if kind is .Heading(_) { ui.FACE_SEMIBOLD } else { FACE_ITALIC }
         .Strong => ui.FACE_SEMIBOLD
         .Body => if kind is .Heading(_) { ui.FACE_SEMIBOLD } else if kind is .Code { ui.FACE_MONO } else { 0 }
     }
@@ -325,7 +325,7 @@ priv fn TextLayout.add_table(mut l: TextLayout, mut k: TextWidths, read: TextRea
     if count == 0 || table.end <= table.first { return }
     let left = read.parts[table.first].left
     let room = std.num.max(l.width-left,40.0)
-    let (pad_x,pad_y) = CELL_PAD
+    let (pad_x,pad_y) = TEXT_CELL_PAD
     // How wide each column would be, and its widest word.
     let wide: Vec<f32> = []
     for _ in 0..count { wide.push(24.0) }

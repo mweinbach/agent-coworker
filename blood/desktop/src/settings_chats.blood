@@ -194,7 +194,7 @@ priv fn archived_list(s: State, mut v: ui.View<Msg>, p: Paint) {
     section_header(mut v,p,"header","Archived chats","Restore conversations back to the sidebar or permanently remove them.",0.0) { mut v => nothing(mut v) }
     let q = s.pages.text("archived search")
     let found: Vec<u64> = []
-    for i in 0..a.chats.len() { if found_in(q,[a.chats[i].title.clone(),a.chats[i].id.clone()]) { found.push(i) } }
+    for i in 0..a.chats.len() { if search_hits(q,[a.chats[i].title.clone(),a.chats[i].id.clone()]) { found.push(i) } }
     v.row("find",ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(0.0,12.0) }) { mut v =>
         v.col("box",ui.Box { w: .Fill, max_w: 320.0 }) { mut v =>
             search_text(mut v,p,"search","Search archived titles...",q) { move value => .Set(.Type { name: "archived search", value: move value }) }
@@ -202,7 +202,7 @@ priv fn archived_list(s: State, mut v: ui.View<Msg>, p: Paint) {
         badge(mut v,p,"count","${found.len()} archived")
     }
     if a.problem != "" { notice(mut v,p,"problem",.Bad,a.problem) { mut v => nothing(mut v) } }
-    if !a.loaded && a.reading { prose(mut v,"reading","Loading archived chats…",p.dim); return }
+    if !a.loaded && a.reading { page_text(mut v,"reading","Loading archived chats…",p.dim); return }
     if found.is_empty() {
         let words = if q.trim() == "" { ("No archived chats","Archive threads from the chat list to store them cleanly here.") } else { ("No matching archived chats","Try a different search query.") }
         empty_state(mut v,p,"none","archive-restore",words) { mut v => nothing(mut v) }

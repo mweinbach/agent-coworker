@@ -104,7 +104,7 @@ fn State.models_action(mut s: State, move a: ModelsAction) {
         .TurnAll(id,on) => {
             let q = s.pages.text("model search")
             let names: Vec<str> = []
-            for p in s.providers { if p.id == id { for m in p.offers { if m.on != on && found_in(q,[m.id.clone(),m.name.clone()]) { names.push(m.id.clone()) } } } }
+            for p in s.providers { if p.id == id { for m in p.offers { if m.on != on && search_hits(q,[m.id.clone(),m.name.clone()]) { names.push(m.id.clone()) } } } }
             // The server takes 256 models at a time.
             let at: u64 = 0
             while at < names.len() { s.turn_models(id,names.slice(at,std.num.min(at+256,names.len())),on); at += 256 }

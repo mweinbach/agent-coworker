@@ -43,7 +43,7 @@ priv fn settings_body(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
 fn page_intro(s: State, mut v: ui.View<Msg>, p: Paint) {
     let compact = v.vp().w < SETTINGS_WIDE
     v.col("intro",ui.Box { gap: 8.0, pad: ui.Insets { bottom: 24.0 } }) { mut v =>
-        prose(mut v,"about",section_about(s.settings_page()),p.dim)
+        page_text(mut v,"about",section_about(s.settings_page()),p.dim)
         if compact && has_actions(s) { v.row("actions",ui.Box { gap: 8.0, align: .Center }) { mut v => page_actions(s,mut v,p) } }
         banner(s,mut v,p)
     }

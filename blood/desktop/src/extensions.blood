@@ -18,7 +18,7 @@ struct Registry {
     problem: str = "",
     markets: Vec<Market> = [],
     markets_read: bool = false,
-    detail: Detail = Detail {},
+    detail: ToolDetail = ToolDetail {},
     install: Install = Install {},
     market: MarketPage = MarketPage {},
     bring: Bring = Bring {},
@@ -44,7 +44,7 @@ struct Listing { name: str, description: str, market: str, source: str }
 struct Market { id: str, name: str, repo: str, plugins: Option<u64>, skills: Option<u64>, problem: str = "" }
 
 /// The dialog about one plugin or skill.
-struct Detail {
+struct ToolDetail {
     plugin: bool = false, id: str = "", scope: str = "",
     /// The text of the skill. It has none until the server answers.
     text: Option<str> = .None, problem: str = "",
@@ -157,7 +157,7 @@ fn State.tool_action(mut s: State, move a: ToolAction) {
         }
         .Open { plugin, at } => {
             let .Some(x) = s.extensions.row(plugin,at) else { return }
-            s.extensions.detail = Detail { plugin, id: x.id.clone(), scope: x.scope.clone() }
+            s.extensions.detail = ToolDetail { plugin, id: x.id.clone(), scope: x.scope.clone() }
             s.pages.ask = .Tool(.Detail)
             if !plugin { let _ = s.change_extension(false,x.id,x.scope,"read") }
         }

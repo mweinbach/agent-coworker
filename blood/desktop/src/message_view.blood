@@ -1,0 +1,159 @@
+/// One message of the conversation and what stands below it.
+namespace desktop
+
+/// What the user wrote, at the right and as wide as its text.
+fn user_bubble(s: State, row: Row, mut v: ui.View<Msg>, p: Paint, how: Prose) {
+    v.col("person",ui.Box { align: .End, gap: 4.0 }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.soft), radius: 16.0 })
+        v.col("bubble",ui.Box { w: .Hug, max_w: 580.0, style, pad: ui.Insets.xy(14.0,9.0) }) { mut v => user_text(s,mut v,p,shorten(row.text,8192),std.num.min(552.0,how.width-28.0)) }
+        let copied = s.chat.copied == copy_name(how.key,.None)
+        v.row("below",ui.Box { w: .Hug, style: shows_on_hover(mut v,copied) }) { mut v => copy_chip(mut v,p,"copy","Copy",copied,.CopyText(how.key.clone())) }
+    }
+}
+
+/// Code between backticks stands on a chip. Other marks stay as they were typed.
+priv fn user_text(s: State, mut v: ui.View<Msg>, p: Paint, text: str, width: f32) {
+    let q = p.on(p.soft)
+    let p = Paint { code: q.tint(q.text,0.10), ..q }
+    let t = Type { height: 22.0, ..p.body() }
+    let lines: Vec<Vec<Span>> = []
+    let widest: f32 = 0.0
+    for text in text.lines() {
+        let spans = code_spans(text)
+        widest = std.num.max(widest,natural_width(mut v,spans,t))
+        lines.push(move spans)
+    }
+    v.col("message",ui.Box { w: .Fixed { pt: std.num.min(width,widest+1.0) } }) { mut v =>
+        for i in 0..lines.len() { v.col_ix(i,ui.Box { min_h: t.height }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],t,std.num.min(width,widest+1.0)) } } }
+    }
+}
+
+priv fn code_spans(text: str) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let open = text.find_from("`",from) ?? text.len()
+        let close = if open+1 < text.len() { text.find_from("`",open+1) ?? text.len() } else { text.len() }
+        if close == text.len() || close == open+1 { spans.push(Span { text: text[from..].clone() }); break }
+        if open > from { spans.push(Span { text: text[from..open].clone() }) }
+        spans.push(Span { text: text[open+1..close].clone(), code: true })
+        from = close+1
+    }
+    spans
+}
+
+/// Style of what only shows while the pointer is over the message, or while it has something to say.
+fn shows_on_hover(mut v: ui.View<Msg>, now: bool) -> ui.StyleId {
+    v.style(ui.Style { opacity: if now { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), pressed_opacity: .Some(1.0), inherit_hover: true })
+}
+
+/// Copy and the rest, below a reply. A note between two groups of steps has none.
+fn below_reply(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, key: RowKey) {
+    if row.text.trim() == "" || s.feed.is_note(at) { return }
+    if !row.finalized { spacer(mut v,"below",32.0); return }
+    let copied = s.chat.copied == copy_name(key,.None)
+    v.row("below",ui.Box { h: .Fixed { pt: 32.0 }, align: .End, gap: 4.0, style: shows_on_hover(mut v,copied || s.shows_sources(at)) }) { mut v =>
+        copy_chip(mut v,p,"copy","Copy",copied,.CopyText(key.clone()))
+        sources_chip(s,mut v,p,row,at)
+        if row.text.len() > 2048 || row.blocks.len() > 32 { quiet_button(mut v,p,"all","Read in full",.InspectText(key.clone())) }
+    }
+}
+
+/// Whether a group of steps follows this reply in the same turn.
+fn Feed.is_note(f: Feed, at: u64) -> bool {
+    for i in at+1..f.rows.len() {
+        if f.rows[i].is_step() && f.rows[i].head == i && f.rows[i].group.count > 0 { return f.rows[i].turn == f.rows[at].turn }
+        if !f.rows[i].hidden && !f.rows[i].is_step() { return false }
+    }
+    false
+}
+
+priv const LONG_ERROR: u64 = 240
+
+fn failure_card(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, key: RowKey, width: f32) {
+    let long = row.text.len() > LONG_ERROR
+    let open = row.fold.open(false)
+    let ground = p.tint(p.danger,if p.dark { 0.14 } else { 0.10 })
+    let style = v.style(ui.Style { bg: .Some(ground), radius: 12.0 })
+    v.col("failure",ui.Box { style, gap: 8.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+        let p = p.on(ground)
+        v.row("head",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 20.0 } }) { mut v =>
+            symbol(mut v,"icon","triangle-alert",14.0,p.danger)
+            caption(mut v,"title","Turn error",p.danger,14.0,1,true)
+            if row.details != "" { badge(mut v,p,"code",shorten(row.details,40),.Bad) }
+        }
+        set_text(mut v,"words",shorten(row.text,if long && !open { LONG_ERROR } else { 16384 }),p.small(p.text),width-32.0)
+        v.row("actions",ui.Box { align: .Center, justify: .End, gap: 6.0 }) { mut v =>
+            if long { quiet_button(mut v,p,"more",if open { "Show less" } else { "Show more" },.Chat(.Step(s.row_number(at)))) }
+            if s.can_retry_turn(at) { small_button(mut v,p,"retry","rotate-ccw","Retry",.Chat(.RetryTurn(at))) }
+            copy_chip(mut v,p,"copy","Copy",s.chat.copied == copy_name(key,.None),.CopyText(key.clone()))
+        }
+    }
+}
+
+/// The plan of the turn. Each line starts with its mark.
+fn plan_card(row: Row, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let style = card_style(mut v,p)
+    let lines = row.text.lines()
+    v.col("plan",ui.Box { style, gap: 8.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+        v.row("head",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 20.0 } }) { mut v =>
+            symbol(mut v,"icon","list-checks",14.0,p.dim)
+            let count: u64 = 0
+            for text in lines { if text != "" { count += 1 } }
+            caption(mut v,"title","Plan ($count ${if count == 1 { "item" } else { "items" }})",p.text,14.0,1,true)
+        }
+        for i in 0..lines.len() {
+            let text = lines[i]
+            if text == "" { continue }
+            let done = text.starts_with("✓")
+            let now = text.starts_with("›")
+            v.row_ix(i,ui.Box { gap: 8.0 }) { mut v =>
+                v.col("mark",ui.Box { w: .Hug, pad: ui.Insets { top: 3.0 } }) { mut v =>
+                    symbol(mut v,"icon",if done { "circle-check" } else if now { "clock" } else { "circle-dashed" },14.0,if done { p.green } else if now { p.accent } else { p.faint })
+                }
+                set_text(mut v,"words",text[text.find("  ") ?? 0..].trim().clone(),p.small(if done { p.dim } else { p.text }),width-54.0)
+            }
+        }
+    }
+}
+
+/// A line of the server that only shows with the activity details.
+fn note_row(row: Row, mut v: ui.View<Msg>, p: Paint) {
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+    v.row("note",ui.Box { style, gap: 8.0, pad: ui.Insets.xy(12.0,8.0) }) { mut v =>
+        badge(mut v,p,"kind",std.text.ascii_lower_str(row.label))
+        passage(mut v,"words",shorten(row.text,4096),Type { size: 12.5, height: 18.0, face: ui.FACE_MONO, ink: p.dim })
+    }
+}
+
+/// The last error of a chat can send its question again.
+fn State.can_retry_turn(s: State, at: u64) -> bool {
+    if s.link != .Open || s.active == "" || s.loading || s.starting || s.waiting || s.running != "" || s.reconnect || s.prompt.is_some() || s.retry_id != "" || s.usage.stopped() { return false }
+    for i in at+1..s.feed.rows.len() { if s.feed.rows[i].role is .Failure | .User { return false } }
+    s.feed.question(at).is_some()
+}
+
+/// The last question before a row.
+priv fn Feed.question(f: Feed, at: u64) -> Option<u64> {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if f.rows[i].role is .User && f.rows[i].text.trim() != "" { return .Some(i) }
+    }
+    .None
+}
+
+fn State.retry_turn_at(mut s: State, at: u64) {
+    if at >= s.feed.rows.len() || !(s.feed.rows[at].role is .Failure) || !s.can_retry_turn(at) { return }
+    let i = at
+    while i > 0 {
+        i -= 1
+        let row = s.feed.rows[i]
+        if row.role is .User { break }
+        if row.retryable && s.can_retry_tool() { s.retry_tool(RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }); return }
+    }
+    let .Some(from) = s.feed.question(at) else { return }
+    let text = s.feed.rows[from].text.clone()
+    let item = s.feed.rows[at].item.clone()
+    let _ = s.start_retry(item,text,.None)
+}

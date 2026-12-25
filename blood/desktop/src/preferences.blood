@@ -30,6 +30,7 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
     s.notify = get(data,"notify").as_bool() ?? false
     s.tools = get(data,"tools").as_bool() ?? true
     s.trace = get(data,"trace").as_bool() ?? false
+    s.picker.restore(get(data,"efforts"))
     let provider = string(data,"provider")
     let model = string(data,"model")
     if provider.len() <= 128 && model.len() <= 256 && !provider.contains("\u{0}") && !model.contains("\u{0}") {
@@ -58,7 +59,7 @@ priv fn State.preference_body(s: State) -> str {
         ("setup",s.setup.saved()),("frame",s.chrome.saved()),("options",s.pages.options.saved()),("quickSpace",loose.text(s.chat_space_id)),
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
         ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
-        ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)),
+        ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)), ("efforts",s.picker.saved()),
         ("autoStart",loose.flag(s.auto_start)), ("notify",loose.flag(s.notify)),
     ]).encode()
 }

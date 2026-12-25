@@ -82,9 +82,8 @@ fn AllWindows.close(mut d: AllWindows, i: u64) {
         d.small[i].chrome.unseen = true
         d.small[i].chrome.asked = if s.prompt is .Some(q) { q.ticket } else { 0 }
         // The window takes its pictures with it.
-        d.small[i].widget = Widget {}
+        d.small[i].shots = Shots {}
         d.small[i].texture = ui.ImageId.none()
-        d.small[i].generated_texture = ui.ImageId.none()
         return
     }
     let _ = d.small.try_remove(i)
@@ -294,8 +293,8 @@ priv fn State.pause(s: State) -> u64 {
     if s.slides.show.kind != .Off { if s.slides.show.drawing { 2 } else { 12 } }
     else if s.slides_owed() { 5 }
     else if s.pdf.is_busy() || s.text_is_busy() { 8 }
-    else if s.word.has_work || s.word_busy() || s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 }
-    else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 }
+    else if s.word.has_work || s.word_busy() || s.browser.busy || s.live.waits() || s.helper.any({ h => h.live.waits() }) || s.saving.is_some() || s.preview.laying_out() || s.shots.waits() { 24 }
+    else if s.link is .Offline { 750 } else if s.running != "" || s.waiting || s.helper.any({ h => h.running != "" }) { 16 } else { 70 }
 }
 
 /// Declares the windows that are open.

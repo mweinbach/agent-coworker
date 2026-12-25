@@ -61,8 +61,8 @@ fn usage_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 fn estimates_dialog(mut v: ui.View<Msg>, p: Paint) {
     dialog(mut v,p,"estimates","How usage estimates work",460.0,|| -> Msg { .Usage(.Estimates(false)) }) { mut v,p =>
-        prose(mut v,"local","Estimated cost is computed locally from provider-reported input, output, and cached prompt tokens multiplied by Cowork's model pricing catalog.",p.dim)
-        prose(mut v,"bill","Actual invoices may differ based on provider discounts, subscription tiers, cached-read pricing, or custom endpoints.",p.dim)
+        page_text(mut v,"local","Estimated cost is computed locally from provider-reported input, output, and cached prompt tokens multiplied by Cowork's model pricing catalog.",p.dim)
+        page_text(mut v,"bill","Actual invoices may differ based on provider discounts, subscription tiers, cached-read pricing, or custom endpoints.",p.dim)
         v.row("answer",ui.Box { justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v => press(mut v,p,"close","","Close",.Soft,true,.Usage(.Estimates(false))) }
     }
 }

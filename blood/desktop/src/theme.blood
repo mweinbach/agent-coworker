@@ -238,7 +238,7 @@ fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
     }
 }
 
-priv fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone) -> ui.StyleId {
+fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone) -> ui.StyleId {
     let (bg,fg) = tone_colors(p,tone)
     v.style(ui.Style {
         bg: .Some(bg), color: .Some(fg), font: font(13.0,1), text_trim: .Cap,
@@ -252,6 +252,14 @@ priv fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone) -> ui.StyleId {
 fn action(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, move msg: Msg) {
     let style = tone_style(mut v,p,tone)
     v.button_box(key,label,.Hug,.Fixed { pt: CONTROL },style,move msg)
+}
+
+/// The same button while it does nothing.
+fn action_off(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone = .Primary) {
+    let (bg,fg) = tone_colors(p,tone)
+    let style = v.style(ui.Style { bg: .Some(bg), radius: 8.0, opacity: 0.45 })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v => caption(mut v,"label",label,fg,13.0,1,false) }
+    v.describe(ui.DISABLED,"")
 }
 
 /// A labelled button with an icon before or after its text.

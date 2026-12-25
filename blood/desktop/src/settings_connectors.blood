@@ -26,12 +26,12 @@ fn connectors_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !o.warnings.is_empty() { spacer(mut v,"above-warnings",8.0); notice(mut v,p,"warnings",.Warning,std.text.join(o.warnings,"\n")) { mut v => nothing(mut v) } }
     if o.list.is_empty() {
         if o.loaded { empty_state(mut v,p,"none","wrench",("No custom connectors configured","Add a hosted remote server URL or a local stdio command.")) { mut v => press(mut v,p,"add","plus","Add connector",.Primary,open,.Set(.Server(.New))) } }
-        else if s.asking("cowork/mcp/servers/read") { prose(mut v,"reading","Loading connectors…",p.dim) }
+        else if s.asking("cowork/mcp/servers/read") { page_text(mut v,"reading","Loading connectors…",p.dim) }
         return
     }
     let q = s.pages.text("connector search")
     let found: Vec<u64> = []
-    for i in 0..o.list.len() { let c = o.list[i]; if found_in(q,[c.name.clone(),"${source_name(c.source)}\n${c.kind}",c.line.clone()]) { found.push(i) } }
+    for i in 0..o.list.len() { let c = o.list[i]; if search_hits(q,[c.name.clone(),"${source_name(c.source)}\n${c.kind}",c.line.clone()]) { found.push(i) } }
     list_search(s,mut v,p,"connector search","Search connectors...",280.0,"${found.len()} of ${o.list.len()}")
     if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching connectors","No connectors matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
     for k in s.pages.rows_from("connectors",found.len())..s.pages.rows_to("connectors",found.len()) { connector_row(s,mut v,p,found[k]) }
@@ -75,7 +75,7 @@ priv fn connector_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
 priv fn fact(mut v: ui.View<Msg>, p: Paint, name: str, value: str) {
     let whole = if page_width(v) < 480.0 { v.open_col(name,ui.Box { gap: 2.0 }) } else { v.open_row(name,ui.Box { gap: 12.0 }) }
     v.row("name",ui.Box { w: .Fixed { pt: 110.0 }, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v => caption(mut v,"words",name,p.dim,13.0,0,true) }
-    prose(mut v,"value",value,p.text)
+    page_text(mut v,"value",value,p.text)
     v.end(move whole)
 }
 
@@ -99,7 +99,7 @@ priv fn connector_body(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, can: boo
         if c.editable() { buttons.push(("","Remove",.Danger,can,ask_first("Remove connector","Remove connector \"${c.name}\"? Cowork will no longer be able to use tools from this server.","Remove",true,.Set(.Server(.Remove(c.name.clone(),c.source.clone())))))) }
         button_flow(mut v,p,"actions",buttons,room)
         if o.code == key {
-            if o.about != "" { prose(mut v,"how",o.about,p.dim) }
+            if o.about != "" { page_text(mut v,"how",o.about,p.dim) }
             if o.url != "" {
                 v.row("page",ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     if safe_link(o.url) { press(mut v,p,"open","external-link","Open sign-in page",.Primary,true,.OpenUrl(o.url.clone())) }
@@ -129,7 +129,7 @@ fn server_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
         let width = dialog_width(v,520.0)
         let narrow = width < 460.0
         dialog_scroll(mut v,"form",520.0,10.0) { mut v =>
-            prose(mut v,"about","Configure a remote MCP endpoint or a local command-line connector.",p.dim)
+            page_text(mut v,"about","Configure a remote MCP endpoint or a local command-line connector.",p.dim)
             if !old {
                 labelled(mut v,p,"scope","Scope") { mut v => segments(mut v,p,"parts",[if narrow { "User" } else { "User (all workspaces)" },"Workspace"],if d.folder { 1 } else { 0 }) { i => .Set(.Server(.Place(i == 1))) } }
             }
@@ -151,7 +151,7 @@ fn server_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             v.row("more",ui.Box {}) { mut v => press(mut v,p,"button",if d.more { "chevron-down" } else { "chevron-right" },if d.more { "Hide advanced" } else { "Advanced" },.Quiet,true,.Set(.Server(.More))) }
             if d.more { server_extras(s,mut v,p,d,narrow) }
             v.row("enabled",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                prose(mut v,"name","Enable connector immediately",p.text)
+                page_text(mut v,"name","Enable connector immediately",p.text)
                 switch(mut v,p,"switch","Enable connector immediately",d.enabled,.Set(.Server(.Enabled)))
             }
         }
@@ -180,8 +180,8 @@ priv fn server_extras(s: State, mut v: ui.View<Msg>, p: Paint, d: ServerDraft, n
     field_pair(s,mut v,p,narrow,("Icon URL (optional)","server icon","https://example.com/icon.png"),("Retries (optional)","server retries","3"),110.0)
     v.row("required",ui.Box { gap: 12.0, align: .Center }) { mut v =>
         v.col("text",ui.Box { gap: 2.0 }) { mut v =>
-            prose(mut v,"name","Required",p.text)
-            prose(mut v,"about","Treat sessions as broken when this connector fails to start.",p.dim)
+            page_text(mut v,"name","Required",p.text)
+            page_text(mut v,"about","Treat sessions as broken when this connector fails to start.",p.dim)
         }
         switch(mut v,p,"switch","Required",d.required,.Set(.Server(.Required)))
     }
@@ -196,17 +196,17 @@ fn apps_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     if a.note != "" { spacer(mut v,"above-note",8.0); notice(mut v,p,"note",.Plain,a.note) { mut v => nothing(mut v) } }
     if a.list.is_empty() {
         if a.loaded { empty_state(mut v,p,"none","wrench",("No connectors loaded","Refresh after signing in to Codex or connecting ChatGPT apps.")) { mut v => nothing(mut v) } }
-        else { prose(mut v,"reading","Loading apps…",p.dim) }
+        else { page_text(mut v,"reading","Loading apps…",p.dim) }
         return
     }
     let q = s.pages.text("app search")
     let only = s.pages.text("apps on") != ""
     let found: Vec<u64> = []
-    for i in 0..a.list.len() { let x = a.list[i]; if (x.enabled || !only) && found_in(q,[x.name.clone(),x.id.clone(),x.about.clone()]) { found.push(i) } }
+    for i in 0..a.list.len() { let x = a.list[i]; if (x.enabled || !only) && search_hits(q,[x.name.clone(),x.id.clone(),x.about.clone()]) { found.push(i) } }
     list_search(s,mut v,p,"app search","Search connectors by name, id, or description",340.0,"")
     v.row("only",ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
         switch(mut v,p,"switch","Enabled only",only,.Set(.Server(.OnlyOn)))
-        prose(mut v,"name","Enabled only",p.dim)
+        page_text(mut v,"name","Enabled only",p.dim)
     }
     if found.is_empty() { empty_state(mut v,p,"no-match","search",("No connectors match the current filters","Adjust the search query or turn off \"Enabled only\".")) { mut v => nothing(mut v) } }
     for k in s.pages.rows_from("apps",found.len())..s.pages.rows_to("apps",found.len()) {

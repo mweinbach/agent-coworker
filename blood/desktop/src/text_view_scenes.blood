@@ -131,6 +131,6 @@ fn State.text_scene_step(mut s: State, name: str, w: ui.Scene<Msg>) -> bool need
     }
     if !s.text_open() { return false }
     let is_changed = s.text_turn()
-    if !s.work.is_empty() { s.resolve_fixture_jobs(); return true }
+    if !s.work.is_empty() { let kit = PictureFonts { letters: [] }; let _ = s.resolve_fixture_jobs(mut kit); return true }
     is_changed
 }

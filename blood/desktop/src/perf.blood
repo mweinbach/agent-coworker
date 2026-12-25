@@ -101,7 +101,7 @@ priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats>
     let font = ui.OutlineText {}
     for _ in 0..12 {
         let _ = scene.step_with(state,mut host,font,draw)
-        if !state.feed.measured(scene) { break }
+        if !state.measured(scene) { break }
         scene.invalidate()
     }
     let idle = host.presented
@@ -156,7 +156,7 @@ priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats>
         state.feed.settle()
         if !idle_case { scene.invalidate() }
         let _ = scene.step_with(state,mut host,font,draw)
-        let _ = state.feed.measured(scene)
+        let _ = state.measured(scene)
         times.push(std.sys.Clock.now() - before)
         highest = std.num.max(highest,scene.node_count())
     }
@@ -167,10 +167,10 @@ priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats>
             if !state.feed.has_report() { return .None }
             // Keep semantics out of the timer. Decoding a chart alone cannot
             // demonstrate that the streaming transcript lets a reader open it.
-            let transcript = in_window("shell").child("main").child("chat").child("transcript")
-            let figure = transcript.index(state.feed.rows.len()-1).index(2).child("enlarge")
+            let transcript = in_window("shell").child("main").child("chat").child("feed").child("transcript")
+            let figure = transcript.index(state.feed.rows.len()-1).index(2).child("figure").child("head").child("enlarge").child("hit")
             let .Some(box) = scene.rect_of(figure) else { return .None }
-            if box.w < 20.0 || box.h < 20.0 || !accessibility_tree(scene).contains("Enlarge visualization") { return .None }
+            if box.w < 20.0 || box.h < 20.0 || !accessibility_tree(scene).contains("Expand chart") { return .None }
         }
     }
     times.sort()

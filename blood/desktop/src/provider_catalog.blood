@@ -13,7 +13,12 @@ struct Provider {
 }
 
 /// A model that a provider has.
-struct Offer { id: str, name: str, on: bool = true, custom: bool = false, thinks: bool = false, compacts: bool = false }
+struct Offer {
+    id: str, name: str, on: bool = true, custom: bool = false, thinks: bool = false, compacts: bool = false,
+    /// The steps of thinking that it offers, and the usual one.
+    efforts: Vec<str> = [],
+    effort: str = "",
+}
 
 struct Account {
     known: bool = false,
@@ -75,9 +80,10 @@ fn State.models(mut s: State, event: std.json.Value) {
             let model = string(entry,"id")
             if model == "" || model.len() > 200 { continue }
             let options = get(entry,"runtimeOptions")
+            let (thinks,efforts,effort) = efforts_of(entry)
             provider.offers.push(Offer {
                 name: shorten(loose.text_at(entry,"displayName") ?? model.clone(),160), id: model, on: get(entry,"enabled").as_bool() ?? true,
-                custom: string(options,"source") == "custom", thinks: get(entry,"reasoning") is .Object { .. }, compacts: string(options,"compaction") == "auto",
+                custom: string(options,"source") == "custom", thinks, efforts, effort, compacts: string(options,"compaction") == "auto",
             })
         }
         provider.offers.sort_by(|a,b| model_order(a,b))
@@ -94,7 +100,7 @@ fn State.list_choices(mut s: State) {
         if studio && s.pages.options.no_studio { continue }
         for m in p.offers {
             if !m.on || (studio && (!speaks(m.id) || s.pages.options.hidden_models.contains(m.id))) { continue }
-            s.choices.push(Model { id: m.id.clone(), label: shorten(m.name,100), provider: p.id.clone() })
+            s.choices.push(Model { id: m.id.clone(), label: shorten(m.name,100), provider: p.id.clone(), reasons: m.thinks, efforts: m.efforts.clone(), effort: m.effort.clone() })
         }
     }
 }
@@ -158,16 +164,16 @@ fn model_order(a: Offer, b: Offer) -> Ordering {
 
 priv fn early(m: Offer) -> bool { let words = "${m.id} ${m.name}".lower(); words.contains("eap") || words.contains("confidential") }
 
-priv fn is_digit(s: str, i: u64) -> bool { i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 }
+priv fn digit_at(s: str, i: u64) -> bool { i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 }
 
 /// Compares names part by part: words by their letters, numbers with the higher one first, so `4.5` comes before `4` and `10` before `9`.
 priv fn name_order(a: str, b: str) -> Ordering {
     let i: u64 = 0
     let j: u64 = 0
     while i < a.len() && j < b.len() {
-        if is_digit(a,i) && is_digit(b,j) {
-            let (x,m) = number_at(a,i)
-            let (y,n) = number_at(b,j)
+        if digit_at(a,i) && digit_at(b,j) {
+            let (x,m) = count_text(a,i)
+            let (y,n) = count_text(b,j)
             if x != y { return if x > y { .Less } else { .Greater } }
             i = m
             j = n
@@ -176,7 +182,7 @@ priv fn name_order(a: str, b: str) -> Ordering {
         let (x,y) = (a.byte(i),b.byte(j))
         if x != y {
             // A version that goes on is a later one.
-            if i > 0 && is_digit(a,i-1) && (x == 46) != (y == 46) { return if x == 46 { .Less } else { .Greater } }
+            if i > 0 && digit_at(a,i-1) && (x == 46) != (y == 46) { return if x == 46 { .Less } else { .Greater } }
             return if x < y { .Less } else { .Greater }
         }
         i += 1
@@ -188,10 +194,10 @@ priv fn name_order(a: str, b: str) -> Ordering {
     if rest_a { .Greater } else { .Less }
 }
 
-priv fn number_at(s: str, from: u64) -> (u64,u64) {
+priv fn count_text(s: str, from: u64) -> (u64,u64) {
     let i = from
     let n: u64 = 0
-    while is_digit(s,i) { n = std.num.min(n,1000000000000)*10+s.byte(i).to_u64()-48; i += 1 }
+    while digit_at(s,i) { n = std.num.min(n,1000000000000)*10+s.byte(i).to_u64()-48; i += 1 }
     (n,i)
 }
 

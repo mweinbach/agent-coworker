@@ -1,0 +1,650 @@
+/// The controls of `ui` blocks: buttons, sliders, pickers and fields. A press runs the program again.
+namespace desktop
+
+/// One of the options of a control.
+priv struct Choice { label: str, value: std.json.Value, about: str = "", count: str = "", tone: Hue = .Plain, off: bool = false }
+
+priv fn Node.choices(n: Node, most: u64) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for item in n.items("options",most) {
+        if !item.is_object() { let word = plain_text(item); if word != "" { out.push(Choice { label: word, value: item.clone() }) }; continue }
+        let label = entry_word(item,["label","title","value"])
+        if label == "" { label = "Option" }
+        let value = if item.get_view("value") is .Some(v) { v.to_owned() } else { loose.text(label) }
+        out.push(Choice { value, label, about: entry_word(item,["description","hint"]), count: entry_word(item,["count"]), tone: tone_named(entry_word(item,["tone"])), off: entry_flag(item,"disabled") })
+    }
+    out
+}
+
+/// Programs mix "2" and 2.
+priv fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    let word = plain_text(a)
+    if word != "" { word == plain_text(b) } else { a.encode() == b.encode() }
+}
+
+priv fn Node.value(n: Node) -> std.json.Value { if n.props.get_view("value") is .Some(v) { v.to_owned() } else { .Null } }
+
+/// The first of these handlers that the program has, unless the control is off.
+fn Node.on(n: Node, names: [str]) -> str {
+    if n.flag("disabled") { return "" }
+    for name in names { let id = n.handler(name); if id != "" { return id } }
+    ""
+}
+
+priv fn numeric(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+
+/// The label of a checkbox or a switch.
+fn Node.option_label(n: Node, usual: str) -> str { let word = n.word("label"); if word == "" { word = n.text().trim() }; if word == "" { usual.clone() } else { word } }
+
+/// The name above a control.
+priv fn over_label(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) { if n.word("label") != "" { set_text(mut v,"label",n.word("label"),p.ui_text(p.dim),width) } }
+
+fn tone_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, picture: str, tone: Tone, msg: Option<Msg>) { press_button(mut v,p,key,(label.clone(),picture.clone()),tone,.Hug,26.0,msg) }
+
+/// A button of any width. Without a message it is off.
+priv fn press_button(mut v: ui.View<Msg>, p: Paint, key: str, face: (str,str), tone: Tone, w: ui.Sizing, h: f32, msg: Option<Msg>) {
+    let (label,picture) = face
+    let (bg,ink) = tone_colors(p,tone)
+    let live = msg.is_some()
+    let style = if live { tone_style(mut v,p,tone) } else { v.style(ui.Style { bg: .Some(bg), radius: 8.0, opacity: 0.45 }) }
+    v.row(key,ui.Box { w, h: .Fixed { pt: h }, style, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.xy(if h < 28.0 { 10.0 } else { 12.0 },0.0) }) { mut v =>
+        if msg is .Some(m) { v.on_click(m.clone()) }
+        if picture != "" { symbol(mut v,"icon",picture,14.0,ink) }
+        caption(mut v,"label",label,ink,13.0,1,false)
+    }
+    v.describe(if live { 0u8 } else { ui.DISABLED },"")
+}
+
+/// What a button says and shows. The words of a copy button change after a press.
+priv fn Node.button_face(n: Node) -> (str,str) {
+    let link = safe_link(n.first(["href","url"]))
+    let copies = n.first(["copy","copyText"]) != ""
+    let label = n.word("label")
+    if label == "" { label = n.text().trim() }
+    if label == "" { label = if copies { "Copy" } else if n.word("prompt") != "" { "Ask" } else if link { "Open" } else { "Button" } }
+    (label,if copies { "copy" } else { named_icon(n.word("icon")) ?? if link { "external-link" } else { "" } })
+}
+
+fn button_width(mut v: ui.View<Msg>, n: Node) -> f32 {
+    let (label,picture) = n.button_face()
+    v.measure_text(label,font(13.0,1))+1.0+if n.word("size") is "sm" | "small" { 20.0 } else { 24.0 }+if picture == "" { 0.0 } else { 20.0 }
+}
+
+fn button_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let (label,picture) = n.button_face()
+    let copy = n.first(["copy","copyText"])
+    let mark = if copy == "" { "" } else { "${b.key}#${n.id}" }
+    if mark != "" && s.chat.copied == mark { label = "Copied"; picture = "check" }
+    let link = n.first(["href","url"])
+    let press = Press { handler: n.press(), copy, mark, prompt: n.word("prompt"), sends: n.flag("send"), link: if safe_link(link) { link } else { "" } }
+    let idle = n.flag("disabled") || (press.handler == "" && press.copy == "" && press.prompt == "" && press.link == "")
+    let tone: Tone = match std.text.ascii_lower_str(n.word("variant")) {
+        "primary" | "submit" | "accent" => .Primary, "ghost" => .Muted, "quiet" => .Quiet, "danger" | "destructive" => .Danger
+        _ => if n.flag("active") { .Primary } else { .Soft }
+    }
+    press_button(mut v,p,"button",(label,picture),tone,.Fixed { pt: width },if n.word("size") is "sm" | "small" { 26.0 } else { CONTROL },if idle { .None } else { .Some(.Chat(.Live(.Press { block: b.key.clone(), press }))) })
+}
+
+/// A box or a circle with words, and a line about them below.
+priv fn option_row(mut v: ui.View<Msg>, p: Paint, key: str, label: str, about: str, on: bool, round: bool, width: f32, msg: Option<Msg>, off: bool) {
+    v.row(key,ui.Box { gap: 12.0, style: v.style(ui.Style { opacity: if off { 0.5 } else { 1.0 }, radius: 6.0 }) }) { mut v =>
+        if msg is .Some(m) { v.on_click(m.clone()) }
+        v.row("mark",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+            if !round { check_mark(mut v,p,on); return }
+            let ring = v.style(ui.Style { bg: .Some(if on { p.strong } else { p.soft }), corners: .Circle, border: .Some(if on { p.strong } else { p.edge_strong }), border_w: 1.0 })
+            v.row("ring",ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style: ring, align: .Center, justify: .Center }) { mut v =>
+                if on { v.rect("dot",ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(p.on_strong), corners: .Circle }) }) }
+            }
+        }
+        v.col("words",ui.Box { gap: 1.0, pad: ui.Insets.xy(0.0,2.0) }) { mut v =>
+            set_text(mut v,"label",label,p.plain_text(p.text),width-28.0)
+            if about != "" { set_text(mut v,"about",about,p.caption_text(p.dim),width-28.0) }
+        }
+    }
+    v.describe((if on { ui.CHECKED } else { 0u8 }) | (if off { ui.DISABLED } else { 0u8 }),"")
+}
+
+fn check_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let on = n.flag("checked")
+    let handler = n.on(["onChange","onToggle"])
+    option_row(mut v,p,"check",n.option_label("Option"),n.word("description"),on,false,width,if handler == "" { .None } else { .Some(b.does(handler,.Bool { value: !on })) },n.flag("disabled"))
+}
+
+fn switch_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let on = n.flag("checked")
+    let handler = n.on(["onChange","onToggle"])
+    let label = n.option_label("Toggle")
+    v.row("switch",ui.Box { gap: 8.0, align: .Center, min_h: 24.0 }) { mut v =>
+        if handler != "" { switch(mut v,p,"control",label,on,b.does(handler,.Bool { value: !on })) } else {
+            let track = v.style(ui.Style { bg: .Some(if on { p.strong } else { p.edge_strong }), corners: .Capsule, opacity: 0.5 })
+            v.row("track",ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, style: track, align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0,0.0) }) { mut v =>
+                v.rect("knob",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(color(0xffffff)), corners: .Circle }) })
+            }
+        }
+        set_text(mut v,"label",label,p.plain_text(if n.flag("disabled") { p.dim } else { p.text }),width-44.0)
+    }
+}
+
+/// The least, the most and the step of a slider.
+@derive(Copy)
+priv struct Scale { least: f64, most: f64, step: f64 }
+
+priv fn Node.scale(n: Node) -> Scale {
+    let least = n.number("min") ?? 0.0
+    Scale { least, most: std.num.max(n.number("max") ?? 100.0,least+0.0001), step: std.num.max(0.0,n.number("step") ?? 1.0) }
+}
+
+/// The nearest value that the steps reach, without the crumbs of binary fractions.
+priv fn Scale.near(k: Scale, x: f64) -> f64 {
+    let to = if k.step > 0.0 { k.least+std.f64.round((x-k.least)/k.step)*k.step } else { x }
+    std.f64.round(std.num.clamp(to,k.least,k.most)*1000000.0)/1000000.0
+}
+
+priv fn Scale.share(k: Scale, x: f64) -> f32 { std.num.clamp((x-k.least)/(k.most-k.least),0.0,1.0).to_f32() }
+
+/// The step for the arrow keys.
+priv fn Scale.stride(k: Scale) -> f64 { if k.step > 0.0 { k.step } else { (k.most-k.least)/100.0 } }
+
+/// The name of a slider at the left and its value at the right.
+priv fn slider_head(mut v: ui.View<Msg>, p: Paint, n: Node, words: str) {
+    let label = n.word("label")
+    let shows = n.flag("showValue",label != "")
+    if label == "" && !shows { return }
+    v.row("head",ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        caption(mut v,"label",label,p.dim,13.0,0,true)
+        if shows { caption(mut v,"value",words,p.text,13.0,ui.FACE_SEMIBOLD,false) }
+    }
+}
+
+priv const KNOB: f32 = 18.0
+
+priv fn track(mut c: ui.canvas.Ctx, p: Paint, w: f32, from: f32, to: f32, knobs: [f32]) {
+    c.line(ui.canvas.Pt.new(2.0,12.0),ui.canvas.Pt.new(w-2.0,12.0),ui.canvas.StrokeStyle { ink: p.tint(p.text,if p.dark { 0.13 } else { 0.10 }), width: 4.0, caps: ui.CAP_ROUND })
+    if to > from+2.0 { c.line(ui.canvas.Pt.new(from+2.0,12.0),ui.canvas.Pt.new(to,12.0),ui.canvas.StrokeStyle { ink: p.strong, width: 4.0, caps: ui.CAP_ROUND }) }
+    for x in knobs {
+        if !p.dark { c.line(ui.canvas.Pt.new(x,12.0),ui.canvas.Pt.new(x+0.1,12.0),ui.canvas.StrokeStyle { ink: p.edge_strong, width: KNOB, caps: ui.CAP_ROUND }) }
+        c.line(ui.canvas.Pt.new(x,12.0),ui.canvas.Pt.new(x+0.1,12.0),ui.canvas.StrokeStyle { ink: color(0xffffff), width: if p.dark { KNOB } else { KNOB-1.5 }, caps: ui.CAP_ROUND })
+    }
+}
+
+/// The value below a place on the track.
+priv fn Scale.under(k: Scale, x: f32, w: f32) -> f64 { k.near(k.least+((x-KNOB/2.0)/(w-KNOB)).to_f64()*(k.most-k.least)) }
+
+fn slider_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let k = n.scale()
+    let now = std.num.clamp(n.number("value") ?? k.least,k.least,k.most)
+    let words = if n.word("valueText") == "" { exact_text(now) } else { n.word("valueText") }
+    let handler = n.on(["onChange"])
+    let at = KNOB/2.0+k.share(now)*(width-KNOB)
+    v.col("slider",ui.Box { gap: 4.0, style: v.style(ui.Style { opacity: if n.flag("disabled") { 0.5 } else { 1.0 } }) }) { mut v =>
+        slider_head(mut v,p,n,words)
+        v.stack("track",ui.Box.fixed(width,24.0)) { mut v =>
+            v.canvas_static("line",ui.Size { w: width, h: 24.0 }) { mut c => track(mut c,p,width,0.0,at,[at]) }
+            v.decorative()
+            if handler == "" { return }
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.0,0), pad: ui.Insets.zero(), radius: 8.0 })
+            let label = n.word("label")
+            v.button_box("action",if label == "" { "Value" } else { label },.Fill,.Fill,clear,b.does(handler,numeric(k.near(now+k.stride()))))
+            v.describe(0u8,words)
+            v.on_drag() { e =>
+                if e.kind == .Cancel { return .None }
+                let to = k.under(e.x-e.rect.x,width)
+                if to == now { .None } else { .Some(b.does(handler,numeric(to))) }
+            }
+            let less = b.does(handler,numeric(k.near(now-k.stride())))
+            let more = b.does(handler,numeric(k.near(now+k.stride())))
+            v.on_key(.Left,ui.Mods {},less.clone())
+            v.on_key(.Down,ui.Mods {},less)
+            v.on_key(.Right,ui.Mods {},more.clone())
+            v.on_key(.Up,ui.Mods {},more)
+            v.on_key(.Home,ui.Mods {},b.does(handler,numeric(k.least)))
+            v.on_key(.End,ui.Mods {},b.does(handler,numeric(k.most)))
+        }
+    }
+}
+
+/// Two knobs. A drag moves the nearer one. The arrows move the lower one, and with Shift the upper one.
+fn range_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let k = n.scale()
+    let pair = [finite(x) ?? 0.0 for x in n.items("value",2)]
+    let low = if pair.len() == 2 { std.num.clamp(pair[0],k.least,k.most) } else { k.least }
+    let high = if pair.len() == 2 { std.num.clamp(pair[1],low,k.most) } else { k.most }
+    let apart = std.num.clamp(n.number("minGap") ?? 0.0,0.0,k.most-k.least)
+    let unit = if n.word("unit") == "" { "" } else { " ${n.word("unit")}" }
+    let words = if n.word("valueText") == "" { "${exact_text(low)}$unit – ${exact_text(high)}$unit" } else { n.word("valueText") }
+    let handler = n.on(["onChange"])
+    let (from,to) = (KNOB/2.0+k.share(low)*(width-KNOB),KNOB/2.0+k.share(high)*(width-KNOB))
+    v.col("range",ui.Box { gap: 4.0, style: v.style(ui.Style { opacity: if n.flag("disabled") { 0.5 } else { 1.0 } }) }) { mut v =>
+        slider_head(mut v,p,n,words)
+        v.stack("track",ui.Box.fixed(width,24.0)) { mut v =>
+            v.canvas_static("line",ui.Size { w: width, h: 24.0 }) { mut c => track(mut c,p,width,from,to,[from,to]) }
+            v.decorative()
+            if handler == "" { return }
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.0,0), pad: ui.Insets.zero(), radius: 8.0 })
+            let label = n.word("label")
+            v.button_box("action",if label == "" { "Range" } else { label },.Fill,.Fill,clear,b.does(handler,both(low,high)))
+            v.describe(0u8,words)
+            v.on_drag() { e =>
+                if e.kind == .Cancel { return .None }
+                let x = e.x-e.rect.x
+                let to_value = k.under(x,width)
+                let lower = if x-from == to-x { x < from } else { std.f32.abs(x-from) < std.f32.abs(x-to) }
+                let (a,z) = if lower { (std.num.min(to_value,std.num.max(k.least,high-apart)),high) } else { (low,std.num.max(to_value,std.num.min(k.most,low+apart))) }
+                if a == low && z == high { .None } else { .Some(b.does(handler,both(a,z))) }
+            }
+            v.on_key(.Left,ui.Mods {},b.does(handler,both(k.near(low-k.stride()),high)))
+            v.on_key(.Right,ui.Mods {},b.does(handler,both(std.num.min(k.near(low+k.stride()),std.num.max(low,high-apart)),high)))
+            v.on_key(.Left,ui.Mods { shift: true },b.does(handler,both(low,std.num.max(k.near(high-k.stride()),std.num.min(high,low+apart)))))
+            v.on_key(.Right,ui.Mods { shift: true },b.does(handler,both(low,k.near(high+k.stride()))))
+        }
+    }
+}
+
+priv fn both(a: f64, z: f64) -> std.json.Value { loose.list([numeric(a),numeric(z)]) }
+
+priv fn segment_width(mut v: ui.View<Msg>, label: str) -> f32 { v.measure_text(label,font(13.0,1))+30.0 }
+
+fn segments_width(mut v: ui.View<Msg>, n: Node) -> f32 {
+    let sum: f32 = 6.0
+    for c in n.choices(12) { sum += segment_width(mut v,c.label) }
+    sum
+}
+
+/// A few choices beside each other, in more than one line when there is no room.
+fn segmented_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let all = n.choices(12)
+    if all.is_empty() { return }
+    let now = n.value()
+    let at: u64 = 0
+    for i in 0..all.len() { if same_value(all[i].value,now) { at = i; break } }
+    let handler = n.on(["onChange","onSelect"])
+    let rows = wrap_rows([segment_width(mut v,c.label) for c in all],width-6.0,0.0)
+    v.col("choices",ui.Box { gap: 4.0 }) { mut v =>
+        if !n.flag("hideLabel") { over_label(mut v,p,n,width) }
+        for r in 0..rows.len() {
+            let (from,to) = rows[r]
+            segments(mut v,p,"part-$r",[all[i].label.clone() for i in from..to],if at >= from { at-from } else { to }) { i => b.does(handler,all[from+i].value.clone()) }
+        }
+    }
+}
+
+fn radios_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let all = n.choices(24)
+    let now = n.value()
+    let handler = n.on(["onChange","onSelect"])
+    let across = n.first(["orientation","direction"]) is "horizontal" | "row"
+    let wide = [if across { std.num.min(width,30.0+v.measure_text(c.label,font(14.0,0))) } else { width } for c in all]
+    let rows = wrap_rows(wide,width+0.5,if across { 14.0 } else { 1.0 })
+    v.col("radios",ui.Box { gap: 4.0 }) { mut v =>
+        over_label(mut v,p,n,width)
+        if n.word("description") != "" { set_text(mut v,"about",n.word("description"),p.caption_text(p.dim),width) }
+        for r in 0..rows.len() {
+            v.row_ix(r,ui.Box { gap: 14.0 }) { mut v =>
+                for i in rows[r].0..rows[r].1 {
+                    let c = all[i]
+                    let off = c.off || n.flag("disabled")
+                    v.col_ix(i,ui.Box { w: .Fixed { pt: wide[i] } }) { mut v =>
+                        option_row(mut v,p,"option",c.label,c.about,!now.is_null() && same_value(c.value,now),true,wide[i],if off || handler == "" { .None } else { .Some(b.does(handler,c.value.clone())) },off)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn select_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let all = n.choices(64)
+    let now = n.value()
+    let handler = n.on(["onChange","onSelect"])
+    let shown = if n.word("placeholder") == "" { "Select…" } else { n.word("placeholder") }
+    let wide: f32 = v.measure_text(shown,font(14.0,0))
+    for c in all { wide = std.num.max(wide,v.measure_text(c.label,font(14.0,0))); if !now.is_null() && same_value(c.value,now) { shown = c.label.clone() } }
+    let own = std.num.min(width,std.num.clamp(wide+44.0,120.0,480.0))
+    let name = if n.word("label") == "" { "Select" } else { n.word("label") }
+    v.col("select",ui.Box { gap: 4.0 }) { mut v =>
+        over_label(mut v,p,n,width)
+        if handler == "" { quiet_box(mut v,p,shown,own,"chevron-down"); return }
+        choice_box(mut v,p,s,"${b.key}#${n.id}",name,shown,own) {
+            [MenuItem { label: c.label.clone(), detail: c.about.clone(), checked: !now.is_null() && same_value(c.value,now), disabled: c.off, msg: b.does(handler,c.value.clone()) } for c in all]
+        }
+    }
+}
+
+/// A field or a list that can't be used.
+priv fn quiet_box(mut v: ui.View<Msg>, p: Paint, words: str, width: f32, picture: str) {
+    let style = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(p.edge), border_w: 1.0, opacity: 0.5 })
+    v.row("off",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+        caption(mut v,"words",words,p.text,14.0,0,true)
+        if picture != "" { symbol(mut v,"arrow",picture,14.0,p.dim) }
+    }
+    v.describe(ui.DISABLED,"")
+}
+
+priv fn chip_width(mut v: ui.View<Msg>, c: Choice, ticked: bool) -> f32 {
+    23.0+v.measure_text(c.label,font(13.0,1))+if ticked { 17.0 } else { 0.0 }+if c.count == "" { 0.0 } else { 5.0+v.measure_text(c.count,font(12.0,0)) }
+}
+
+fn chips_width(mut v: ui.View<Msg>, n: Node) -> f32 {
+    let sum: f32 = 0.0
+    for c in n.choices(32) { sum += chip_width(mut v,c,true)+6.0 }
+    sum
+}
+
+/// Pills that can be on or off, or one of which is on.
+fn chips_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let all = n.choices(32)
+    let many = n.flag("multiple",true)
+    let empties = n.flag("clearable",n.flag("allowEmpty"))
+    let now = n.value()
+    let chosen: Vec<std.json.Value> = if many { n.items("value",64) } else if now.is_null() { [] } else { [now] }
+    let handler = n.on(["onChange","onSelect","onPick"])
+    let on = [chosen.any({ x => same_value(x,c.value) }) for c in all]
+    let wide = [std.num.min(width,chip_width(mut v,all[i],many && on[i])) for i in 0..all.len()]
+    let rows = wrap_rows(wide,width,6.0)
+    v.col("chips",ui.Box { gap: 6.0 }) { mut v =>
+        over_label(mut v,p,n,width)
+        for r in 0..rows.len() {
+            v.row_ix(r,ui.Box { gap: 6.0 }) { mut v =>
+                for i in rows[r].0..rows[r].1 {
+                    let c = all[i]
+                    let off = c.off || handler == ""
+                    let ink = hue(p,if c.tone != .Plain { c.tone } else if n.word("tone") != "" && tone_named(n.word("tone")) != .Plain { tone_named(n.word("tone")) } else { .Accent })
+                    let words = if on[i] { ink } else if off { p.faint } else { p.text }
+                    let bg = if on[i] { p.tint(ink,if p.dark { 0.14 } else { 0.10 }) } else { p.soft }
+                    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: if off { .None } else { .Some(ui.Color.over_srgb(bg,p.text,0.06)) }, corners: .Capsule, border: .Some(if on[i] { p.tint(ink,0.55) } else { p.edge }), border_w: 1.0 })
+                    v.row_ix(i,ui.Box { w: .Fixed { pt: wide[i] }, h: .Fixed { pt: 28.0 }, style, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+                        if !off {
+                            let next = if many {
+                                let rest = [x.clone() for x in chosen if !same_value(x,c.value)]
+                                if !on[i] { rest.push(c.value.clone()) }
+                                loose.list(rest)
+                            } else if on[i] && empties { std.json.Value.Null } else { c.value.clone() }
+                            v.on_click(b.does(handler,next))
+                        }
+                        if many && on[i] { symbol(mut v,"tick","check",12.0,ink) }
+                        caption(mut v,"label",c.label,words,13.0,if on[i] { 1 } else { 0 },false)
+                        if c.count != "" { caption(mut v,"count",c.count,if on[i] { ink } else { p.dim },12.0,0,false) }
+                    }
+                    v.describe((if on[i] { ui.CHECKED } else { 0u8 }) | (if off { ui.DISABLED } else { 0u8 }),"")
+                }
+            }
+        }
+    }
+}
+
+fn stepper_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let least = n.number("min") ?? -1.0e15
+    let k = Scale { least, most: std.num.max(least,n.number("max") ?? 1.0e15), step: std.num.max(n.number("step") ?? 1.0,0.0001) }
+    let now = std.num.clamp(n.number("value") ?? 0.0,k.least,k.most)
+    let handler = n.on(["onChange","onStep"])
+    // Without a least value the steps count from the value itself.
+    let steps = if n.number("min").is_some() { k } else { Scale { least: now-1.0e6*k.step, most: k.most, step: k.step } }
+    let less = steps.near(now-k.step)
+    let more = steps.near(now+k.step)
+    let label = n.word("label")
+    let words = "${exact_text(now)}${if n.word("unit") == "" { "" } else { " ${n.word("unit")}" }}"
+    v.row("stepper",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if label != "" { set_text(mut v,"label",label,p.plain_text(p.text),width-std.num.max(36.0,v.measure_text(words,font(14.0,2)))-84.0) }
+        tone_button(mut v,p,"less","−","",.Soft,if handler == "" || now <= k.least { .None } else { .Some(b.does(handler,numeric(std.num.max(k.least,less)))) })
+        v.row("value",ui.Box { w: .Hug, min_w: 36.0, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v => caption(mut v,"number",words,p.text,14.0,ui.FACE_SEMIBOLD,false) }
+        tone_button(mut v,p,"more","+","",.Soft,if handler == "" || now >= k.most { .None } else { .Some(b.does(handler,numeric(more))) })
+    }
+}
+
+/// A line of text. What was typed stays until the program has answered it.
+fn input_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    v.col("input",ui.Box { gap: 4.0 }) { mut v =>
+        over_label(mut v,p,n,width)
+        if n.flag("disabled") { quiet_box(mut v,p,if n.word("value") == "" { n.word("placeholder") } else { n.word("value") },width,""); return }
+        text_field(mut v,p,b,n,n.word("placeholder"),if n.word("label") == "" { "Input" } else { n.word("label") },n.handler("onChange"),n.handler("onSubmit"))
+    }
+}
+
+/// `n` is the element whose value the field shows.
+fn text_field(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, hint: str, name: str, handler: str, enter: str) {
+    let text = b.text(n)
+    let style = v.style(ui.Style {
+        bg: .Some(p.input), radius: 8.0, color: .Some(if text == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent),
+        border: .Some(p.edge), border_w: 1.0, pad: ui.Insets.xy(10.0,4.0), font: font(14.0,0),
+    })
+    let was = n.word(n.text_prop())
+    v.field("text",if hint == "" { name } else { hint },text,ui.FieldSpec { style }) { move value =>
+        .Chat(.Live(.Type { block: b.key.clone(), field: TypedText { field: n.field(), text: move value, was: was.clone() }, handler: handler.clone() }))
+    }
+    if enter != "" { v.on_key(.Enter,ui.Mods {},b.does(enter,loose.text(text))) }
+}
+
+fn disclosure_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let open = n.flag("open")
+    let title = n.first(["title","label"])
+    if title == "" { title = "Details" }
+    let handler = n.on(["onToggle","onChange"])
+    let grouped = n.flag("grouped")
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: if grouped { 0.0 } else { 8.0 } })
+    v.col("disclosure",ui.Box { gap: if grouped { 0.0 } else { 8.0 } }) { mut v =>
+        v.row("head",ui.Box { w: if grouped { .Fill } else { .Hug }, min_h: if grouped { 40.0 } else { 30.0 }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,if grouped { 10.0 } else { 0.0 }) }) { mut v =>
+            if handler != "" { v.on_click(b.does(handler,.Bool { value: !open })) }
+            if !grouped { symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },12.0,p.text) }
+            v.col("words",ui.Box { gap: 1.0, w: if grouped { .Fill } else { .Hug } }) { mut v =>
+                if grouped { set_text(mut v,"title",title,Type { face: ui.FACE_MEDIUM, ..p.plain_text(p.text) },width-60.0) } else { caption(mut v,"title",title,p.text,13.0,ui.FACE_SEMIBOLD,false) }
+                if grouped && n.word("subtitle") != "" { set_text(mut v,"about",n.word("subtitle"),p.caption_text(p.dim),width-60.0) }
+            }
+            if grouped { tag(mut v,p,n); symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },16.0,p.dim) }
+        }
+        v.describe(if open { ui.EXPANDED } else { 0u8 },"")
+        if !open { return }
+        if grouped { v.col("body",ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, bottom: 12.0 } }) { mut v => inner_view(s,mut v,p,b,n,8.0,width-24.0) }; return }
+        v.col("body",ui.Box { style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }), pad: ui.Insets.all(12.0) }) { mut v => inner_view(s,mut v,p.on(p.soft),b,n,8.0,width-24.0) }
+    }
+}
+
+fn accordion_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    if n.children.is_empty() { return }
+    let q = p.on(p.panel)
+    v.col("accordion",ui.Box { style: v.style(ui.Style { bg: .Some(p.panel), radius: 12.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>
+        for i in 0..n.children.len() {
+            if i > 0 { hairline(mut v,"line-$i",q) }
+            v.col_ix(i,ui.Box {}) { mut v => node_view(s,mut v,q,b,n.children[i],Room { width }) }
+        }
+    }
+}
+
+priv fn star(mut c: ui.canvas.Ctx, size: f32, half: bool, ink: ui.Color) {
+    let mid = ui.canvas.Pt.new(size*0.5,size*0.52)
+    let points: Vec<ui.canvas.Pt> = []
+    for i in 0..11 {
+        let turn = -std.f32.PI/2.0+i.to_f32()*std.f32.PI/5.0
+        let r = size*0.46*if i%2 == 0 { 1.0 } else { 0.42 }
+        points.push(ui.canvas.Pt.new(mid.x+r*std.f32.cos(turn),mid.y+r*std.f32.sin(turn)))
+    }
+    let edge = ui.canvas.StrokeStyle { ink, width: 0.8, caps: ui.CAP_ROUND }
+    for i in (if half { 5u64 } else { 0u64 })..10 { c.tri_solid(mid,points[i],points[i+1],ink,0); c.line(points[i],points[i+1],edge) }
+}
+
+priv fn Node.stars(n: Node) -> (u64,f32,str) {
+    let most = std.f32.round(n.size("max",5.0,1.0,10.0)).to_u64()
+    let value = std.num.clamp(n.number("value") ?? 0.0,0.0,most.to_f64())
+    (most,n.size("size",18.0,12.0,32.0),if n.flag("showValue") { "${exact_text(value)}/$most" } else { "" })
+}
+
+fn rating_width(mut v: ui.View<Msg>, n: Node) -> f32 {
+    let (most,size,words) = n.stars()
+    most.to_f32()*(size+6.0)+if words == "" { 0.0 } else { 7.0+v.measure_text(words,font(13.0,0)) }
+}
+
+fn rating_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node) {
+    let (most,size,words) = n.stars()
+    let value = n.number("value") ?? 0.0
+    let h = tone_named(n.word("tone"))
+    let ink = hue(p,if h == .Plain { .Warning } else { h })
+    let handler = if n.flag("readOnly") { "" } else { n.on(["onChange","onSelect"]) }
+    v.col("rating",ui.Box { gap: 4.0 }) { mut v =>
+        over_label(mut v,p,n,400.0)
+        v.row("stars",ui.Box { gap: 2.0, align: .Center }) { mut v =>
+            for i in 1..=most {
+                let full = value-(i-1).to_f64()
+                v.stack("star-$i",ui.Box.fixed(size+4.0,size+4.0)) { mut v =>
+                    if handler != "" {
+                        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), font: font(0.0,0), pad: ui.Insets.zero(), radius: 4.0 })
+                        v.button_box("action","$i of $most stars",.Fill,.Fill,clear,b.does(handler,numeric(i.to_f64())))
+                    }
+                    v.col("look",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.canvas_static("shape",ui.Size { w: size, h: size }) { mut c =>
+                            if full < 0.75 { star(mut c,size,false,p.edge_strong) }
+                            if full >= 0.75 { star(mut c,size,false,ink) } else if full >= 0.25 { star(mut c,size,true,ink) }
+                        }
+                        v.decorative()
+                    }
+                }
+            }
+            if words != "" { v.row("words",ui.Box { w: .Hug, pad: ui.Insets { left: 5.0 } }) { mut v => caption(mut v,"value",words,p.dim,13.0,0,false) } }
+        }
+    }
+}
+
+/// A day as days since 1970.
+priv fn day_in(text: str) -> Option<i64> {
+    let parts = text.trim().split("-")
+    if parts.len() != 3 || parts[0].len() != 4 { return .None }
+    let year = std.num.parse_i64(parts[0]) catch { _ => return .None }
+    let month = std.num.parse_i64(parts[1]) catch { _ => return .None }
+    let day = std.num.parse_i64(parts[2]) catch { _ => return .None }
+    if year < 1 || month < 1 || month > 12 || day < 1 || day > month_days(year,month) { return .None }
+    .Some(day_number(year,month,day))
+}
+
+priv fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    let m = std.time.Month.check(month.to_u8()) ?? return 0
+    let d = std.time.Day.check(day.to_u8()) ?? return 0
+    std.time.days_from_civil(std.time.date(year.to_i32(),m,d) catch { _ => return 0 })
+}
+
+fn civil(day: i64) -> (i64,i64,i64) {
+    let d = std.time.civil_from_days(day)
+    (d.year.to_i64(),d.month.to_i64(),d.day.to_i64())
+}
+
+priv fn month_in(text: str) -> Option<(i64,i64)> {
+    let parts = text.trim().split("-")
+    if parts.len() < 2 || parts[0].len() != 4 { return .None }
+    let year = std.num.parse_i64(parts[0]) catch { _ => return .None }
+    let month = std.num.parse_i64(parts[1]) catch { _ => return .None }
+    if year < 1 || month < 1 || month > 12 { .None } else { .Some((year,month)) }
+}
+
+priv fn month_days(year: i64, month: i64) -> i64 {
+    match month { 2 => if year%4 == 0 && (year%100 != 0 || year%400 == 0) { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn month_name(year: i64, month: i64) -> str { "${if year < 10 { "000" } else if year < 100 { "00" } else if year < 1000 { "0" } else { "" }}$year-${two(month)}" }
+priv fn iso(year: i64, month: i64, day: i64) -> str { "${month_name(year,month)}-${two(day)}" }
+
+const MONTHS: [str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+
+fn date_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let value = day_in(n.word("value"))
+    v.col("date",ui.Box { gap: 4.0 }) { mut v =>
+        over_label(mut v,p,n,width)
+        if n.flag("inline",n.tag == "Calendar") {
+            v.col("card",ui.Box { w: .Fixed { pt: std.num.min(width,248.0) }, style: card_style(mut v,p) }) { mut v => calendar(s,mut v,p.on(p.panel),b,n,std.num.min(width,248.0)) }
+            return
+        }
+        let shown = if value is .Some(day) { let (y,m,d) = civil(day); "${MONTHS[(m-1).to_u64()][0..3]} $d, $y" } else if n.word("placeholder") == "" { "Pick a date…" } else { n.word("placeholder") }
+        let own = std.num.min(width,188.0)
+        if n.flag("disabled") { quiet_box(mut v,p,shown,own,"clock"); return }
+        let key = "${b.key}#${n.id}"
+        let open = s.popup.key == key
+        let style = v.style(ui.Style {
+            bg: .Some(p.input), hover_bg: .Some(ui.Color.over_srgb(p.input,p.text,0.05)), radius: 8.0, border: .Some(if open { p.focus } else { p.edge }), border_w: 1.0, font: font(0.0,0), pad: ui.Insets.zero(),
+        })
+        v.stack("trigger",ui.Box.fixed(own,32.0)) { mut v =>
+            v.button_box("action",if n.word("label") == "" { "Date" } else { n.word("label") },.Fill,.Fill,style,.Popup(.Close))
+            v.describe(if open { ui.EXPANDED } else { 0u8 },shown)
+            opens_popup(mut v) { at => Popup { key: key.clone(), at, card: .Date, width: 248.0 } }
+            v.row("look",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+                v.decorative()
+                symbol(mut v,"icon","clock",14.0,p.dim)
+                caption(mut v,"value",shown,if value.is_none() { p.faint } else { p.text },14.0,0,true)
+                symbol(mut v,"arrow","chevron-down",14.0,p.dim)
+            }
+        }
+    }
+}
+
+const CALENDAR_HEIGHT: f32 = 288.0
+
+/// The calendar of the date field whose popup is open.
+fn calendar_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    calendar_for(s,mut v,p,s.popup.key)
+    for h in s.helper { calendar_for(h,mut v,p,s.popup.key) }
+}
+
+priv fn calendar_for(s: State, mut v: ui.View<Msg>, p: Paint, key: str) {
+    for b in s.live.blocks {
+        if !key.starts_with("${b.key}#") { continue }
+        let id = std.num.parse_u64(key[b.key.len()+1..]) catch { _ => return }
+        if b.view is .Some(view) && view.with_id(id) is .Some(n) { calendar(s,mut v,p,b,n,248.0) }
+        return
+    }
+}
+
+priv fn Node.with_id(n: Node, id: u64) -> Option<Node> {
+    if n.id == id { return .Some(n.clone()) }
+    for child in n.children { if child.with_id(id) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// One month, Monday first.
+priv fn calendar(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let today = if s.feed.today == 0 { (s.feed.now/86400).to_i64() } else { s.feed.today }
+    let value = day_in(n.word("value"))
+    let least = day_in(n.word("min")) ?? std.i64.MIN
+    let most = day_in(n.word("max")) ?? std.i64.MAX
+    let (ty,tm,_) = civil(value ?? today)
+    let (year,month) = month_in(n.word("viewMonth")) ?? (ty,tm)
+    let first = day_number(year,month,1)
+    let lead = ((first+3)%7+7)%7
+    let days = month_days(year,month)
+    let pick = n.on(["onChange","onSelect"])
+    let turn = n.on(["onNavigate"])
+    let cell = (width-16.0-12.0)/7.0
+    v.col("calendar",ui.Box { gap: 2.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+            glyph(mut v,p,"before","chevron-left","Previous month",false,b.does(turn,loose.text(if month == 1 { month_name(year-1,12) } else { month_name(year,month-1) })))
+            v.row("month",ui.Box { justify: .Center }) { mut v => caption(mut v,"name","${MONTHS[(month-1).to_u64()]} $year",p.text,13.0,ui.FACE_SEMIBOLD,false) }
+            glyph(mut v,p,"after","chevron-right","Next month",false,b.does(turn,loose.text(if month == 12 { month_name(year+1,1) } else { month_name(year,month+1) })))
+        }
+        v.row("names",ui.Box { gap: 2.0, h: .Fixed { pt: 22.0 } }) { mut v =>
+            for name in ["Mo","Tu","We","Th","Fr","Sa","Su"] { v.row(name,ui.Box { w: .Fixed { pt: cell }, h: .Fill, align: .Center, justify: .Center }) { mut v => caption(mut v,"name",name,p.faint,12.0,0,false) } }
+        }
+        for week in 0..((lead+days+6)/7).to_u64() {
+            v.row_ix(week,ui.Box { gap: 2.0 }) { mut v =>
+                for i in 0..7 {
+                    let day = (week*7+i).to_i64()-lead+1
+                    if day < 1 || day > days { v.spacer("none-$i",.Fixed { pt: cell },.Fixed { pt: 28.0 }); continue }
+                    let at = first+day-1
+                    let (on,now,off) = (value == .Some(at),at == today,at < least || at > most || pick == "")
+                    let style = v.style(ui.Style {
+                        bg: .Some(if on { p.accent } else { ui.Color.clear() }), hover_bg: if on || off { .None } else { .Some(p.hover) }, radius: 6.0,
+                        border: if now && !on { .Some(p.tint(p.accent,0.45)) } else { .None }, border_w: if now && !on { 1.0 } else { 0.0 },
+                    })
+                    v.row_ix(i,ui.Box { w: .Fixed { pt: cell }, h: .Fixed { pt: 28.0 }, style, align: .Center, justify: .Center }) { mut v =>
+                        if !off { v.on_click(b.does(pick,loose.text(iso(year,month,day)))) }
+                        caption(mut v,"day","$day",if on { p.panel } else if off { p.faint } else if now { p.accent } else { p.text },13.0,if on || now { ui.FACE_SEMIBOLD } else { 0 },false)
+                    }
+                    v.describe((if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }) | (if off { ui.DISABLED } else { 0u8 }),"")
+                }
+            }
+        }
+        let reachable = today >= least && today <= most && pick != ""
+        let clears = n.flag("clearable") && value.is_some() && pick != ""
+        if !reachable && !clears { return }
+        hairline(mut v,"line",p)
+        v.row("foot",ui.Box { align: .Center, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            if reachable { let (y,m,d) = civil(today); tone_button(mut v,p,"today","Today","",.Quiet,.Some(b.does(pick,loose.text(iso(y,m,d))))) }
+            v.space()
+            if clears { tone_button(mut v,p,"clear","Clear","",.Quiet,.Some(b.does(pick,.Null))) }
+        }
+    }
+}

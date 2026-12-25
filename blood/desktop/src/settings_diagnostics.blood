@@ -41,8 +41,8 @@ fn diagnostics_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     v.col("actions",ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0,16.0) }) { mut v =>
         v.col("text",ui.Box { gap: 2.0 }) { mut v =>
-            prose(mut v,"title","Bundle actions",p.text)
-            prose(mut v,"about","Export a redacted diagnostics report excluding prompts, completions, file contents, and credentials.",p.dim)
+            page_text(mut v,"title","Bundle actions",p.text)
+            page_text(mut v,"about","Export a redacted diagnostics report excluding prompts, completions, file contents, and credentials.",p.dim)
         }
         let buttons: Vec<(str,str,Tone,bool,Msg)> = [("archive-restore","Create Diagnostics Bundle",.Primary,true,.Set(.MakeReport)),("save","Save a copy…",.Soft,true,.ExportDiagnostics),("folder","Open Logs Folder",.Soft,true,.Set(.OpenLogs))]
         if r.path != "" { buttons.push(("","Reveal Bundle",.Soft,true,.Set(.ShowReport))) }
@@ -103,11 +103,11 @@ priv fn large_output(s: State, mut v: ui.View<Msg>, p: Paint) {
     let fits = typed <= 4_294_967_295
     hairline(mut v,"threshold-line",p)
     v.col("spill",ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0,16.0) }) { mut v =>
-        prose(mut v,"title","Spill after this many characters",p.text)
-        prose(mut v,"about","Characters kept inline before writing oversized tool output to disk.",p.dim)
+        page_text(mut v,"title","Spill after this many characters",p.text)
+        page_text(mut v,"about","Characters kept inline before writing oversized tool output to disk.",p.dim)
         form_field(s,mut v,p,"threshold","$USUAL_OVERFLOW",220.0)
-        if on && !fits { prose(mut v,"wrong","Use a non-negative whole number.",p.danger) }
-        else { prose(mut v,"active","Active threshold: $active characters (stored under ${s.root}/.ModelScratchpad). Set to 0 to keep everything in the chat.",p.dim) }
+        if on && !fits { page_text(mut v,"wrong","Use a non-negative whole number.",p.danger) }
+        else { page_text(mut v,"active","Active threshold: $active characters (stored under ${s.root}/.ModelScratchpad). Set to 0 to keep everything in the chat.",p.dim) }
         v.row("buttons",ui.Box { gap: 8.0 }) { mut v =>
             press(mut v,p,"save","","Save threshold",.Soft,can && on && fits && typed != active,.Set(.Overflow(loose.object([("toolOutputOverflowChars",number(typed))]))))
             press(mut v,p,"reset","","Reset to default",.Soft,can && (!on || d.config.get_view("defaultToolOutputOverflowChars").is_some()),.Set(.Overflow(loose.object([("clearToolOutputOverflowChars",loose.flag(true))]))))

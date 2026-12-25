@@ -9,6 +9,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         if s.chrome.window == 0 { v.key(.Hotkey { id: CHORD_ID },ui.Mods {},.Chrome(.QuickWindow)) }
         draw_page(s,mut v)
         if s.screen == .Onboarding { setup_dialog(s,mut v,p) }
+        picture_layer(s,mut v,p)
         if s.verifying_exit || s.discard_requested { closing_question(s,mut v,p) } else { sheet_layer(s,mut v,p) }
         toast_layer(s,mut v,p)
         popup_layer(s,mut v,p)
@@ -17,8 +18,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 
 priv fn draw_page(s: State, mut v: ui.View<Msg>) {
     let p = s.paint()
+    if s.chat.orbs { orb_gallery(mut v,p); return }
     if s.mode == .Utility { overview(s,mut v,p); return }
-    if s.reading is .Some(book) { full_reply(book,mut v,p); return }
+    if s.reading is .Some(book) { full_reply(s,book,mut v,p); return }
     if !s.slides.gallery.is_empty() { slides_gallery(s,mut v,p); return }
     if s.showing_slides() && s.slides.is_showing() { show_page(s,mut v); return }
     workspace_shell(s,mut v,p)
@@ -47,7 +49,7 @@ priv fn workspace_shell(s: State, mut v: ui.View<Msg>, p: Paint) {
                     .Projects | .Workspace => projects(s,mut v,p)
                     .Settings | .Models => settings(s,mut v,p)
                     .Preview => file_pane(s,mut v,p)
-                    _ => if s.widget.source != "" { widget_screen(s,mut v,p) } else if f.file_fills { file_pane(s,mut v,p) } else { chat(s,mut v,p) }
+                    _ => if f.file_fills { file_pane(s,mut v,p) } else { chat(s,mut v,p) }
                 }
             }
         }
@@ -71,7 +73,7 @@ priv fn drawers(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame) {
             backdrop(mut v,p.scrim,move close)
             v.row("place",ui.Box { h: .Fill, justify: if left { .Start } else { .End } }) { mut v =>
                 let room = v.vp().w-44.0
-                if left { sidebar(s,mut v,p.on(p.well),std.num.min(OVERLAY_SIDE,room),true) } else { rail(s,mut v,p,std.num.min(OVERLAY_RAIL,room),true) }
+                if left { sidebar(s,mut v,p.on(p.well),std.num.min(OVERLAY_SIDE,room),true) } else { rail(s,mut v,p,std.num.min(if s.chrome.tab is .Agent { .. } { HELPER_WIDTH } else { OVERLAY_RAIL },room),true) }
             }
         }
     }

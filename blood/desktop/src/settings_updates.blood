@@ -38,5 +38,5 @@ fn updates_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         else { "Choose a signed release file to see what it holds. Checking never downloads or installs an app." }
     setting(mut v,p,"status",Setting { title: "Release status", about: detail }) { mut v => caption(mut v,"pending",if off { "Unavailable" } else { "No pending restart" },p.dim,14.0,0,false) }
     section_header(mut v,p,"notes","Release notes","",28.0) { mut v => press(mut v,p,"open","external-link","View online",.Soft,true,.OpenUrl(updater.RELEASE_NOTES_URL)) }
-    if state.notes is .Some(notes) { v.col("text",ui.Box { pad: ui.Insets.xy(0.0,14.0) }) { mut v => prose(mut v,"notes",shorten(notes,8192),p.dim) } }
+    if state.notes is .Some(notes) { v.col("text",ui.Box { pad: ui.Insets.xy(0.0,14.0) }) { mut v => page_text(mut v,"notes",shorten(notes,8192),p.dim) } }
 }

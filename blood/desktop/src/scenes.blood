@@ -22,7 +22,6 @@ approval
 activity
 streaming
 insights
-genui
 quick-chat
 thread-window
 utility
@@ -38,10 +37,7 @@ diagnostics
 settings-general
 settings-updates
 markdown
-genui-card
 reconnecting
-genui-toggle
-genui-svg
 preview-error
 editor-dirty
 sign-in
@@ -107,7 +103,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES,SLIDES_SCENES,WORD_SCENES,PDF_SCENES,TEXT_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES,SLIDES_SCENES,WORD_SCENES,PDF_SCENES,TEXT_SCENES,CHAT_SCENES,GENUI_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -182,7 +178,8 @@ priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     if sel.scene != "light" { s.dark = sel.dark }
     // Documents are drawn with the fonts of this computer.
     if s.word_open() { provide { system_fonts.Files } { let _ = s.word_scene(sel.scene,installed_fonts(),ui.Size { w: sel.width.to_f32(), h: sel.height.to_f32() }) } }
-    s.resolve_fixture_jobs()
+    let kit = PictureFonts { letters: std.sys.Fs.read(math_font()) ?? [] }
+    let _ = s.resolve_fixture_jobs(mut kit)
     let desk = SlideStand.new(if s.slides.is_open() { drawing_fonts.FontBook.new(system_fonts.list(font_places())) } else { drawing_fonts.FontBook.bundled_only() })
     desk.transitions = std.sys.Env.var("COWORK_SCENE_TRANSITIONS") ?? ""
     if sel.retina { s.slides.scale = 2.0 }
@@ -199,14 +196,16 @@ priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
         defer sh.close()
         let _ = sh.font(FACE_DISPLAY,display_font(),0)
-        let _ = sh.font(FACE_SLANT,slant_font(),0)
+        let _ = sh.font(FACE_ITALIC,italic_font(),0)
         let files = typeface_files(std.path.join(std.path.parent(sel.snap) ?? ".",".fonts"))
         for i in 0..files.len() { let _ = sh.font(FACE_INTER+i.to_u8(),files[i],0) }
         s.images(mut sh)
         s.remote.update_image(mut sh)
         for _ in 0..sel.frames {
+            let _ = s.resolve_fixture_jobs(mut kit)
+            s.images(mut sh)
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
-            if s.feed.measured(w) { w.invalidate() }
+            if s.measured(w) { w.invalidate() }
             if s.slides.measured(w) { s.answer_slides(mut desk); w.invalidate() }
             if s.slides.textures(mut sh) { w.invalidate() }
             if provide { system_fonts.Files } { s.word_scene_step(w,1.0) } { s.word_upload(mut sh); w.invalidate() }
@@ -227,12 +226,13 @@ priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     } else {
         let sh = ui.FakeShell {}
         let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
-        if s.feed.measured(w) { w.invalidate(); let _ = w.step_with(s,mut sh,ui.OutlineText {},draw) }
+        if s.measured(w) { w.invalidate(); let _ = w.step_with(s,mut sh,ui.OutlineText {},draw) }
     }
     if sel.tree != "" {
         let text = accessibility_tree(w)
         std.sys.Fs.write_atomic(sel.tree,std.bytes.of_str(text).view_of()) catch { _ => { std.sys.Stdio.eprintln("Could not write the accessibility tree."); return 3 } }
     }
+    for b in s.live.blocks { if b.error != "" { std.sys.Stdio.eprintln("The view failed. ${b.error}") } }
     std.sys.Stdio.eprintln("${sel.scene}  ${w.node_count()} nodes  ${w.a11y_count()} semantic nodes")
     0
 }
@@ -312,9 +312,10 @@ fn fixture(name: str) -> State {
         }
         return s
     }
-    if name is "default" | "light" | "dark" | "quick-chat" | "utility" | "file-starters" | "project-home" {
+    if name is "default" | "light" | "dark" | "quick-chat" | "utility" | "file-starters" | "project-home" | "landing-menu" {
         if name is "quick-chat" | "utility" { s.side = false; s.mode = if name == "quick-chat" { .Quick } else { .Utility } }
         if name == "utility" { s.screen = .Activity; s.ready_once = true }
+        if name == "landing-menu" { s.popup = Popup { key: "target", at: ui.Rect.new(570.0,280.0,TARGET_MENU,32.0), items: target_menu(s), width: TARGET_MENU } }
         if name is "file-starters" | "project-home" {
             s.browser.folder = s.root.clone()
             for file in ["Budget.xlsx","Planning.csv","Launch brief.docx"] {
@@ -339,7 +340,7 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
-    if s.desktop_page_scene(name) || s.server_page_scene(name) || s.tools_scene(name) || s.chats_scene(name) || s.remote_scene(name) || s.shell_scene(name) || s.slides_scene(name) { return s }
+    if s.desktop_page_scene(name) || s.server_page_scene(name) || s.tools_scene(name) || s.chats_scene(name) || s.remote_scene(name) || s.shell_scene(name) || s.slides_scene(name) || s.chat_scene(name) || s.genui_scene(name) { return s }
     provide { drawing_fonts.FontFiles.Nothing } { if s.word_scene(name,[],ui.Size { w: 1200.0, h: 800.0 }) { return s } }
     if s.pdf_scene(name) || s.text_scene(name) { return s }
     match name {
@@ -371,7 +372,7 @@ fn fixture(name: str) -> State {
             if name != "file-approval" {
                 s.receive(r#"{"id":"pick","method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"turn","requestId":"two","question":"Which version should go in Friday’s meeting packet? Changes to the draft will stay in this folder until the owner reviews them.","options":["The new working copy, with both alternatives and a brief explanation of the trade-off.","The previous baseline only","I’ll send the final version later"]}}"#)
             }
-            if name == "awaiting-receipt" && s.prompt is .Some(q) { s.decide(q.ticket,.Some(false),"") }
+            if name == "awaiting-receipt" && s.prompt is .Some(q) { s.approve(q.ticket,false) }
             if name == "long-question" { s.resolve_decision("one") }
         }
         "formula-bar" | "formula-edit" => {
@@ -462,11 +463,6 @@ fn fixture(name: str) -> State {
             let report = "## Response times improved\n\nThe median fell by 22 ms. The smallest change was in the slowest requests.\n\n| Metric | Monday | Friday |\n|---|---|---|\n| Median | 92 ms | 70 ms |\n| 95th percentile | 243 ms | 225 ms |\n| Failed | 0.3% | 0.2% |\n\n- [x] Review latency\n- [ ] Verify the final canary before rollout"
             s.feed.record("turn","answer",.Agent,"Cowork",report,"",true)
         }
-        "genui-toggle" | "genui-svg" => {
-            let src = if name == "genui-svg" { SVG_EXAMPLE.clone() } else { TOGGLE_EXAMPLE.clone() }
-            s.feed.record("turn","widget",.Agent,"Cowork",src,"",true)
-            s.open_widget(s.feed.rows.len()-1,0)
-        }
         "preview-error" => {
             s.files_open = true
             s.browser.folder = s.root.clone()
@@ -502,7 +498,6 @@ fn fixture(name: str) -> State {
                 }
             }
         }
-        "genui-card" | "genui" => { s.feed.record("turn","chart",.Agent,"Cowork",GEN_EXAMPLE,"",true); s.open_widget(s.feed.rows.len()-1,0) }
         "streaming" => {
             s.running = "turn"
             s.feed.stream("turn","live",.Agent,"Checking the other two milestones now…")
@@ -514,11 +509,6 @@ fn fixture(name: str) -> State {
 
 /// Narrow-window example with long category labels and an all-zero baseline.
 const CHART_NARROW_FIXTURE: str = "```ui\n{\"type\":\"chart\",\"kind\":\"bar\",\"title\":\"Requests waiting for review\",\"unit\":\"requests\",\"labels\":[\"Waiting for team assignment\",\"Scheduled for compliance review\",\"Waiting for a project decision\"],\"series\":[{\"name\":\"Open requests by next action\",\"values\":[0,0,0]}],\"target\":0}\n```\n"
-
-const SVG_EXAMPLE: str = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"510\" height=\"154\" viewBox=\"0 0 510 154\"><rect x=\"20\" y=\"25\" width=\"430\" height=\"34\" rx=\"12\" fill=\"#67cfa0\"/><rect x=\"20\" y=\"83\" width=\"306\" height=\"34\" rx=\"12\" fill=\"#f58b56\"/></svg>\n```"
-const TOGGLE_EXAMPLE: str = "```genui\nconst [ready,setReady] = useState(false)\n<Card><Heading>Review checklist</Heading><Checkbox checked={ready} onChange={setReady} label=\"Check the project dates\" /><Text>{ready ? 'Reviewed' : 'Not reviewed'}</Text></Card>\n```"
-
-const GEN_EXAMPLE: str = "```genui\nconst [ready,setReady] = useState(false)\n<Card><Heading>Launch readiness</Heading><Text>{ready ? 'Review complete' : 'Review before Friday'}</Text><Progress value={ready ? 100 : 82} max={100} /><Button onClick={() => setReady(!ready)}>{ready ? 'Reopen' : 'Mark reviewed'}</Button></Card>\n```"
 
 /// The same semantic nodes handed to the native screen reader, not an
 /// independent description of intended layout. Only explicit scene data is used.
@@ -557,7 +547,7 @@ fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys
     s.feed.settle()
     for _ in 0..10 {
         let _ = w.step_with(s,mut shell,t,draw)
-        if !s.feed.measured(w) { break }
+        if !s.measured(w) { break }
         w.invalidate()
     }
     let idle = shell.presented
@@ -572,34 +562,42 @@ fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys
         s.feed.settle()
         w.invalidate()
         let _ = w.step_with(s,mut shell,t,draw)
-        let _ = s.feed.measured(w)
+        let _ = s.measured(w)
         elapsed.push(std.sys.Clock.now()-at)
     }
     elapsed.sort()
     std.sys.Stdio.eprintln("400 messages · 120 frames · 0 idle commits  p50 ${elapsed[60] / 1000} µs  p95 ${elapsed[114] / 1000} µs  p99 ${elapsed[118] / 1000} µs  nodes ${w.node_count()}")
     0
 }
-fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
-    provide { SafeSvg } {
-        let jobs = std.mem.take(mut s.work)
-        let guard = visualization.RunawayGuard.new()
-        for job in jobs {
-            let value = match job {
+/// Does all that the worker would do. True when something changed.
+fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) -> bool needs { std.sys.Clock } {
+    let guard = visualization.RunawayGuard.new()
+    let changed = s.feed.date_rows()
+    for h in mut s.helper { if h.feed.date_rows() { changed = true }; h.feed.settle() }
+    for _ in 0..64 {
+        if s.resolve_pictures(mut kit) { changed = true }
+        s.ask_live()
+        if s.work.is_empty() { break }
+        changed = true
+        for job in std.mem.take(mut s.work) {
+            s.accept_job(match job {
                 .Word { stamp, read, is_new } => Completion.Word { stamp, is_new, result: open_word(read.clone(),[]) }
+                .TextPicture { place, bytes } => Completion.TextPicture { place: place.clone(), shown: read_shown_picture(bytes,TEXT_SHOT_SIDE) }
                 .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                 .Inspect { stamp, path, bytes } => {
                     let result = try document(path,bytes.clone())
                     Completion.Document { stamp, result }
                 }
-                .TextPicture { place, bytes } => Completion.TextPicture { place: place.clone(), shown: read_shown_picture(bytes,SHOT_SIDE) }
-                .Generate { stamp, source, dark, state, event } => {
-                    let result = try evaluate_ui(source,dark,state,event,mut guard)
+                .Generate { stamp, run } => {
+                    let result = try run_program(run.clone(),mut guard,mut kit)
                     Completion.Generated { stamp, result }
                 }
-            }
-            s.accept_job(move value)
+                .Pictures { .. } => continue
+            })
         }
     }
+    s.lend_pictures()
+    changed
 }
 
 test "real list scroll keeps a stable anchor as text streams and jumps to the tail" {
@@ -613,14 +611,14 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
     let settled = false
     for _ in 0..10 {
         let _ = w.step_with(s,mut host,font,draw)
-        if !s.feed.measured(w) { settled = true; break }
+        if !s.measured(w) { settled = true; break }
         w.invalidate()
     }
     assert settled
     assert w.node_count() < 512
     assert s.feed.list.shown().first > 900
     assert s.feed.list.shown().end == s.feed.rows.len()
-    let key = in_window("shell").child("main").child("chat").child("transcript")
+    let key = in_window("shell").child("main").child("chat").child("feed").child("transcript")
     let .Some(rect) = w.rect_of(key) else { assert false; return }
     assert rect.w > 0.0 && rect.h > 0.0
     let start = s.feed.list.offset()
@@ -642,7 +640,8 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.
     for name in scene_names() {
         for narrow in [false,true] {
             let state = fixture(name)
-            state.resolve_fixture_jobs()
+            let kit = PictureFonts { letters: [] }
+            let _ = state.resolve_fixture_jobs(mut kit)
             state.feed.settle()
             let desk = SlideStand.new(drawing_fonts.FontBook.bundled_only())
             desk.transitions = "fade, wheel, pan"
@@ -655,7 +654,8 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.
                 let moved = state.slides.measured(w)
                 if moved { provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs } { state.answer_slides(mut desk) } }
                 let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) || pdf.step(mut state,name,w,1.0,[]) } || state.text_scene_step(name,w)
-                if !state.feed.measured(w) && !moved && !is_moved { break true }
+                let grew = state.resolve_fixture_jobs(mut kit)
+                if !state.measured(w) && !grew && !moved && !is_moved { break true }
                 w.invalidate()
             } else { false }
             // A slide show is one picture.
@@ -677,19 +677,8 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.
             if name is "sheet-editor" | "comparison" | "comparison-csv" {
                 if state.preview.fields.is_empty() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
             }
-            if name is "genui-card" | "genui" | "genui-toggle" | "genui-svg" {
-                if name == "genui-toggle" {
-                    let stamp = state.widget.stamp
-                    for i in 0..state.widget.controls.len() {
-                        if state.widget.controls[i].kind == .Toggle { state.widget_event(stamp,i); break }
-                    }
-                    state.resolve_fixture_jobs()
-                    if !state.widget.controls.any(|c| c.kind == .Toggle && c.checked) {
-                        std.sys.Stdio.eprintln("Generated toggle did not update its state.")
-                        return 1
-                    }
-                }
-                if state.widget.controls.is_empty() || state.widget.error != "" { std.sys.Stdio.eprintln("Widget failed to render in $name."); return 1 }
+            if name.starts_with("genui") {
+                if state.live.blocks.is_empty() || state.live.blocks[0].view.is_none() != (name == "genui-broken") { std.sys.Stdio.eprintln("The view of $name did not run. ${if state.live.blocks.is_empty() { "" } else { state.live.blocks[0].error }}"); return 1 }
             }
             count += 1
         }

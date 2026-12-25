@@ -30,7 +30,7 @@ enum HelperAction {
 
 priv const ROLES: [(str,str); 5] = [("default","Default"),("explorer","Explorer"),("research","Research"),("worker","Worker"),("reviewer","Reviewer")]
 priv const BUILT_IN: [str; 11] = ["bash","read","write","edit","glob","grep","webSearch","webFetch","skill","memory","todoWrite"]
-priv const EFFORTS: [str; 8] = ["none","minimal","light","low","medium","high","xhigh","max"]
+priv const HELPER_EFFORTS: [str; 8] = ["none","minimal","light","low","medium","high","xhigh","max"]
 
 priv fn SavedHelper.key(h: SavedHelper) -> str { "${if h.folder { "workspace" } else { "global" }}:${h.id}" }
 priv fn SavedHelper.fixed(h: SavedHelper) -> bool { h.locked || h.id == "default" }
@@ -233,7 +233,7 @@ fn helpers_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
     }
     spacer(mut v,"below-scope",8.0)
-    prose(mut v,"which-about",if a.folder { "Workspace subagents only apply to the selected workspace. One-off chats always use global subagents." } else { "Global subagents are available in every workspace and chat." },p.dim)
+    page_text(mut v,"which-about",if a.folder { "Workspace subagents only apply to the selected workspace. One-off chats always use global subagents." } else { "Global subagents are available in every workspace and chat." },p.dim)
     let place = if s.root == "" { "this workspace" } else { folder_name(s.root) }
     if a.folder && s.root != "" { setting(mut v,p,"place",Setting { title: "Profile workspace: $place", about: s.root.clone(), first: true }) { mut v => nothing(mut v) } }
     if a.problem != "" || !a.warnings.is_empty() { spacer(mut v,"above-notice",12.0) }
@@ -242,13 +242,13 @@ fn helpers_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let shown: u64 = 0
     for i in 0..a.profiles.len() {
         let h = a.profiles[i]
-        if h.folder != a.folder || !found_in(q,[h.name.clone(),h.id.clone(),h.about.clone()]) { continue }
+        if h.folder != a.folder || !search_hits(q,[h.name.clone(),h.id.clone(),h.about.clone()]) { continue }
         if shown > 0 { hairline(mut v,"line-$i",p) }
         shown += 1
         helper_row(s,mut v,p,h,i)
     }
     if shown > 0 { return }
-    if !a.loaded { if open { prose(mut v,"reading","Loading subagents…",p.dim) }; return }
+    if !a.loaded { if open { page_text(mut v,"reading","Loading subagents…",p.dim) }; return }
     let search = q.trim() != ""
     let title = if search { "No matching subagents" } else if a.folder { "No subagents in $place" } else { "No global subagents" }
     empty_state(mut v,p,"none","users-round",(title,if search { "Clear the search filter or create a new subagent profile." } else { "Create a subagent to delegate focused work to it from any chat." })) { mut v =>
@@ -284,16 +284,16 @@ fn helper_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
         let width = std.num.min(620.0,v.vp().w-32.0)-40.0
         let narrow = width < 480.0
         v.scroll("form",ui.Box { h: .Fixed { pt: std.num.clamp(v.vp().h-190.0,160.0,430.0) }, gap: 14.0 }) { mut v =>
-            prose(mut v,"about","One-off chats can only use global profiles. Choose Global if this subagent should be available there.",p.dim)
+            page_text(mut v,"about","One-off chats can only use global profiles. Choose Global if this subagent should be available there.",p.dim)
             v.row("kind",ui.Box { gap: 12.0, align: .End }) { mut v =>
                 v.col("scope",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
                     field_name(mut v,p,"name","Scope")
                     if old { v.row("fixed",ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => badge(mut v,p,"word",if h.folder { "Workspace" } else { "Global" }) } }
-                    else { pick(s,mut v,p,"agent-scope","Subagent profile scope",[("global","Global"),("workspace","Workspace")],if h.folder { "workspace" } else { "global" },if narrow { 120.0 } else { 150.0 }) { id => .Set(.Agents(.Scope(id == "workspace"))) } }
+                    else { select_box(s,mut v,p,"agent-scope","Subagent profile scope",[("global","Global"),("workspace","Workspace")],if h.folder { "workspace" } else { "global" },if narrow { 120.0 } else { 150.0 }) { id => .Set(.Agents(.Scope(id == "workspace"))) } }
                 }
                 v.col("role",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
                     field_name(mut v,p,"name","Template")
-                    pick(s,mut v,p,"agent-role","Subagent base role",ROLES,h.role,if narrow { 130.0 } else { 160.0 }) { id => .Set(.Agents(.Role(id.clone()))) }
+                    select_box(s,mut v,p,"agent-role","Subagent base role",ROLES,h.role,if narrow { 130.0 } else { 160.0 }) { id => .Set(.Agents(.Role(id.clone()))) }
                 }
                 v.col("on",ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
                     field_name(mut v,p,"name","Enabled")
@@ -317,14 +317,14 @@ fn helper_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                 field_name(mut v,p,"name","Model target")
                 let list: Vec<(str,str)> = [("","Inherit parent model")]
                 for m in s.choices { list.push(("${m.provider}:${m.id}","${s.provider_title(m.provider)} · ${m.label}")) }
-                pick(s,mut v,p,"agent-model","Subagent model",list,h.model,260.0) { id => .Set(.Agents(.Model(id.clone()))) }
+                select_box(s,mut v,p,"agent-model","Subagent model",list,h.model,260.0) { id => .Set(.Agents(.Model(id.clone()))) }
             }
             if takes_effort(h.model) {
                 v.col("effort",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
                     field_name(mut v,p,"name","Reasoning")
                     let list: Vec<(str,str)> = [("","Inherit")]
-                    for e in EFFORTS { list.push((e.clone(),e.clone())) }
-                    pick(s,mut v,p,"agent-effort","Subagent reasoning effort",list,h.effort,150.0) { id => .Set(.Agents(.Effort(id.clone()))) }
+                    for e in HELPER_EFFORTS { list.push((e.clone(),e.clone())) }
+                    select_box(s,mut v,p,"agent-effort","Subagent reasoning effort",list,h.effort,150.0) { id => .Set(.Agents(.Effort(id.clone()))) }
                 }
             }
             v.end(move models)
@@ -362,7 +362,7 @@ priv fn check_group(mut v: ui.View<Msg>, p: Paint, name: str, all: Vec<str>, on:
             while at < all.len() {
                 v.row_ix(at,ui.Box {}) { mut v =>
                     for i in at..at+columns {
-                        if i < all.len() { check_box(mut v,inner,"tick-$i",all[i],Flip { on: on.contains(all[i]) },make(all[i])) }
+                        if i < all.len() { tick_row(mut v,inner,"tick-$i",all[i],Flip { on: on.contains(all[i]) },make(all[i])) }
                         else { v.col_ix(i,ui.Box { w: .Fill }) { mut v => nothing(mut v) } }
                     }
                 }

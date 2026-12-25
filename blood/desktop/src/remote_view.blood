@@ -11,7 +11,7 @@ fn remote_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 fn remote_question(mut v: ui.View<Msg>, p: Paint, r: RemoteReview) {
     dialog(mut v,p,"confirm",r.title,440.0,|| -> Msg { .Remote(.Cancel) }) { mut v,p =>
-        prose(mut v,"about",r.question,p.dim)
+        page_text(mut v,"about",r.question,p.dim)
         dialog_answer(mut v,p,r.label,if r.danger { .Danger } else { .Primary },true,.Remote(.Confirm),.Remote(.Cancel))
     }
 }
@@ -86,7 +86,7 @@ priv fn pairing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
             press(mut v,p,"copy","copy",if a.copied { "Pairing key copied" } else { "Copy pairing key" },.Soft,a.code.is_some(),.Remote(.Copy))
             press(mut v,p,"hide","eye-off","Hide",.Soft,true,.Remote(.Hide))
         }
-        prose(mut v,"note","Works once, for ten minutes after access was enabled. Keep it private.",p.dim,true)
+        page_text(mut v,"note","Works once, for ten minutes after access was enabled. Keep it private.",p.dim,true)
     }
 }
 
@@ -102,7 +102,7 @@ priv fn trusted_phones(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
     }
     if n == 0 {
-        if a.busy || a.request.is_some() { spacer(mut v,"above",12.0); prose(mut v,"reading","Checking device access…",p.dim); return }
+        if a.busy || a.request.is_some() { spacer(mut v,"above",12.0); page_text(mut v,"reading","Checking device access…",p.dim); return }
         empty_state(mut v,p,"none","smartphone",("No trusted device yet","Scan the pairing QR to connect your first mobile device.")) { mut v => nothing(mut v) }
         return
     }
@@ -122,15 +122,15 @@ priv fn phone_card(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, free: bool) 
                     symbol(mut v,"icon","smartphone",15.0,p.text)
                     caption(mut v,"words",d.name,p.text,14.0,0,true)
                 }
-                prose(mut v,"id","Device ID: ${shorten(d.id,80)}",p.dim)
-                prose(mut v,"key","Fingerprint: ${d.fingerprint}",p.dim)
-                if d.paired != "" { prose(mut v,"paired","Paired: ${s.pages.local_time(d.paired)}",p.dim) }
-                if d.connected != "" { prose(mut v,"connected","Last connected: ${s.pages.local_time(d.connected)}",p.dim) }
+                page_text(mut v,"id","Device ID: ${shorten(d.id,80)}",p.dim)
+                page_text(mut v,"key","Fingerprint: ${d.fingerprint}",p.dim)
+                if d.paired != "" { page_text(mut v,"paired","Paired: ${s.pages.local_time(d.paired)}",p.dim) }
+                if d.connected != "" { page_text(mut v,"connected","Last connected: ${s.pages.local_time(d.connected)}",p.dim) }
             }
             press(mut v,p,"forget","trash-2","Forget",.Danger,free,.Remote(.Forget(i)))
         }
         hairline(mut v,"line",p)
-        prose(mut v,"rights","Permissions",p.dim)
+        page_text(mut v,"rights","Permissions",p.dim)
         let names = permission_names()
         // Rust begins with reading, which the server names last.
         for k in 0..names.len() {

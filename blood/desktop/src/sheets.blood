@@ -11,8 +11,8 @@ enum Sheet {
     /// The chat that goes into the new section.
     Section(str),
     Trash(str),
-    /// A helper or a workflow run of the open chat.
-    Agent(str), Run(str),
+    /// A workflow run of the open chat.
+    Run(str),
 }
 
 fn Sheet.is_open(h: Sheet) -> bool { !(h is .None) }
@@ -154,7 +154,6 @@ fn sheet_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
         .Delete(id,title) => question(mut v,p,"delete-chat",("Delete chat permanently?","Delete \"$title\"? All messages and artifacts in this chat will be removed.",""),"Delete",.Chrome(.Change(id.clone(),.Delete,"")))
         .Trash(path) => question(mut v,p,"trash",("Move to Trash","Are you sure you want to move this file to the trash?",path.clone()),"Move to Trash",.Chrome(.ToTrash(path.clone())))
         .Section(_) => section_question(s,mut v,p)
-        .Agent(id) => agent_sheet(s,id,mut v,p)
         .Run(id) => run_sheet(s,id,mut v,p)
     }
 }

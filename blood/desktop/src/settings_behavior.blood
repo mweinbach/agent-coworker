@@ -137,7 +137,7 @@ fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         above = 28.0
     }
-    v.col("run-about",ui.Box { pad: ui.Insets { top: above, bottom: 4.0 } }) { mut v => prose(mut v,"about",if apart { "Execution and visibility options for this folder or chat." } else { "Execution and visibility options for all folders and chats." },p.dim) }
+    v.col("run-about",ui.Box { pad: ui.Insets { top: above, bottom: 4.0 } }) { mut v => page_text(mut v,"about",if apart { "Execution and visibility options for this folder or chat." } else { "Execution and visibility options for all folders and chats." },p.dim) }
     setting(mut v,p,"tools",Setting { title: "Tools", about: "Let Cowork read and edit files, run commands and search the web in your folders. The server restarts to apply this change.", first: true }) { mut v =>
         switch(mut v,p,"switch","Tools",s.tools && s.has_tools(),.Set(.Behavior(.Tools)))
     }
@@ -159,7 +159,7 @@ fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     let strategy = string(get(s.defaults.config,"toolCalling"),"strategy")
     setting(mut v,p,"strategy",Setting { title: "Execution strategy", about: "Auto probes the active provider endpoint and uses native OpenAI, Anthropic, or Codex envelopes when supported, falling back cleanly to the Cowork harness.", wide: 230.0 }) { mut v =>
-        pick(s,mut v,p,"strategy-choice","Execution strategy",[("auto","Auto (recommended)"),("native","Native provider wire format"),("harness","Cowork harness")],if strategy == "" { "auto" } else { strategy },230.0) { id => .Set(.Behavior(.Strategy(id.clone()))) }
+        select_box(s,mut v,p,"strategy-choice","Execution strategy",[("auto","Auto (recommended)"),("native","Native provider wire format"),("harness","Cowork harness")],if strategy == "" { "auto" } else { strategy },230.0) { id => .Set(.Behavior(.Strategy(id.clone()))) }
     }
     let e = s.pages.endpoint
     let mine = e.ticket != "" && e.about == s.endpoint_target().encode()
@@ -170,7 +170,7 @@ fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     if provider != "" {
         v.col("active",ui.Box { gap: 8.0, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
             hairline(mut v,"line",p)
-            v.col("title",ui.Box { pad: ui.Insets { top: 16.0 } }) { mut v => prose(mut v,"words","Active capabilities",p.text) }
+            v.col("title",ui.Box { pad: ui.Insets { top: 16.0 } }) { mut v => page_text(mut v,"words","Active capabilities",p.text) }
             v.row("pills",ui.Box { gap: 6.0 }) { mut v =>
                 badge(mut v,p,"model",if model == "" { provider } else { "$provider: $model" })
                 badge(mut v,p,"negotiated",if s.tool_lineage { "Capabilities negotiated" } else { "Cowork harness active" },.Good)

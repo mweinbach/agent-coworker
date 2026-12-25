@@ -118,7 +118,7 @@ fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pic
 
 /// Running text of 14 points. One line is 20 high. The lines of a longer text are closer, because text on macOS is drawn
 /// with the spacing of the font, whatever `line_height` says.
-fn prose(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, centred: bool = false) {
+fn page_text(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, centred: bool = false) {
     v.text_box(key,body,.Fill,.Hug,v.style(ui.Style { color: .Some(ink), font: font(14.0,0), pad: ui.Insets.xy(0.0,1.5), text_align: if centred { .Some(.Center) } else { .None } }))
 }
 
@@ -129,7 +129,7 @@ fn section_header(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: st
         v.col("text",ui.Box { gap: 2.0, max_w: 580.0 }) { mut v =>
             line(mut v,title,p.text,15.0,1)
             v.describe_heading()
-            if about != "" { prose(mut v,"about",about,p.dim) }
+            if about != "" { page_text(mut v,"about",about,p.dim) }
         }
         controls(mut v)
     }
@@ -160,9 +160,9 @@ fn setting(mut v: ui.View<Msg>, p: Paint, key: str, r: Setting, control: |mut ui
     let marked: Option<ui.Group> = if r.mark == "" { .None } else { .Some(v.open_row("marked",ui.Box { gap: 12.0, align: .Center })) }
     if r.mark != "" { monogram(mut v,p,"mark",r.mark) }
     v.col("text",ui.Box { gap: 2.0, max_w: 580.0 }) { mut v =>
-        prose(mut v,"title",r.title,if r.danger { p.danger } else { p.text })
-        if r.about != "" { prose(mut v,"about",r.about,p.dim) }
-        if r.meta != "" { prose(mut v,"meta",r.meta,p.faint) }
+        page_text(mut v,"title",r.title,if r.danger { p.danger } else { p.text })
+        if r.about != "" { page_text(mut v,"about",r.about,p.dim) }
+        if r.meta != "" { page_text(mut v,"meta",r.meta,p.faint) }
     }
     if move marked is .Some(row) { v.end(move row) }
     if r.badge == "" { control(mut v) }
@@ -195,7 +195,7 @@ fn notice(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue, words: str, controls:
     let style = v.style(ui.Style { bg: .Some(ground), radius: 8.0 })
     v.row(key,ui.Box { style, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
         symbol(mut v,"icon",match h { .Good => "circle-check", .Warning | .Bad => "triangle-alert", _ => "info" },16.0,ink)
-        prose(mut v,"words",words,p.text)
+        page_text(mut v,"words",words,p.text)
         controls(mut v)
     }
 }
@@ -206,8 +206,8 @@ fn empty_state(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (st
     v.col(key,ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(24.0) }) { mut v =>
         symbol(mut v,"icon",picture,24.0,p.dim)
         v.col("text",ui.Box { align: .Center, gap: 2.0, max_w: 420.0 }) { mut v =>
-            prose(mut v,"title",title,p.text,true)
-            if about != "" { prose(mut v,"about",about,p.dim,true) }
+            page_text(mut v,"title",title,p.text,true)
+            if about != "" { page_text(mut v,"about",about,p.dim,true) }
         }
         controls(mut v)
     }

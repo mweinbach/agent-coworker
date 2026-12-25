@@ -102,6 +102,7 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
         return
     }
     if q.method == SHOT_METHOD { s.got_shot(q,status,move body); return }
+    if q.method == PICTURE_METHOD { s.got_picture(q.value,status,move body); return }
     if q.method == "fs/list" { s.got_folder(q,status,move body); return }
     if q.method != "fs/preview" || q.stamp != s.browser.stamp { return }
     s.browser.busy = false
@@ -422,5 +423,5 @@ test "workspace documents in Markdown stay inside the sidecar" {
         assert !project_attachment(bad)
     }
     let blocks = rich_text("[Preview](docs/report.docx)")
-    assert blocks.any(|part| part.kind == .Link && part.tag == "docs/report.docx")
+    assert blocks.len() == 1 && blocks[0].spans[0].link == "docs/report.docx"
 }

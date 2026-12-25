@@ -53,7 +53,7 @@ fn State.shell_scene(mut s: State, name: str) -> bool {
             s.chrome.facts = Facts {
                 chat: s.active.clone(),
                 todos: [Todo { status: "completed", words: "Read the launch plan" },Todo { status: "in_progress", words: "Compare the milestones" },Todo { status: "pending", words: "List open decisions" }],
-                agents: [Helper { id: "helper", name: "Timeline check", role: "explorer", model: "gpt-5.4-mini", state: "running", last: "Comparing the dates in Roadmap.csv with the plan." }],
+                agents: [Helper { id: "helper", name: "Timeline check", role: "explorer", model: "gpt-5.4-mini", state: "running" }],
             }
             s.chrome.rail_over = true
             if name == "helper-details" { s.act(.Rail(.Agent("helper"))) }

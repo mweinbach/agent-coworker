@@ -9,7 +9,7 @@ namespace desktop
 
 /// Cards that draw more than rows. Each reads what it shows from the state.
 @derive(Copy,Eq)
-enum Card { None, Details, WordColor, WordHighlight, WordTable, Slides(SlidesCard) }
+enum Card { None, Details, Models, Effort, Date, Cited, WordColor, WordHighlight, WordTable, Slides(SlidesCard) }
 
 /// A row of a menu.
 struct MenuItem {
@@ -262,13 +262,26 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
 
 /// The height that a card wants. It gets less in a small window, so a card scrolls what can be long.
 priv fn card_height(s: State, card: Card) -> f32 {
-    match card { .None => 0.0, .Details => details_height(s), .WordColor | .WordHighlight | .WordTable => word_card_height(card), .Slides(own) => swatches_height(s.slides,own) }
+    match card {
+        .None => 0.0
+        .Details => details_height(s)
+        .Models => models_height(s)
+        .Effort => effort_height()
+        .Date => CALENDAR_HEIGHT
+        .Cited => CITED_HEIGHT
+        .WordColor | .WordHighlight | .WordTable => word_card_height(card)
+        .Slides(own) => swatches_height(s.slides,own)
+    }
 }
 
 priv fn card_body(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) {
     match card {
         .None => {}
         .Details => details_card(s,mut v,p)
+        .Models => models_card(s,mut v,p)
+        .Effort => effort_card(s,mut v,p,EFFORT_WIDTH)
+        .Date => calendar_card(s,mut v,p)
+        .Cited => cited_card(s,mut v,p)
         .WordColor | .WordHighlight | .WordTable => word_card(s,card,mut v,p)
         .Slides(own) => swatches(s.slides,own,mut v,p)
     }

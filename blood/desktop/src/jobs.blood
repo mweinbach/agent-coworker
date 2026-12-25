@@ -8,7 +8,8 @@ enum Work {
     Export { stamp: u64, doc: Document },
     Inspect { stamp: u64, path: str, bytes: Vec<u8> },
     TextPicture { place: str, bytes: Vec<u8> },
-    Generate { stamp: u64, source: str, dark: bool, state: protocol.genui.UiStateSnapshot, event: Option<protocol.genui.UiEvent> },
+    Generate { stamp: u64, run: LiveRun },
+    Pictures { stamp: u64, jobs: Vec<PictureJob> },
 }
 
 /// A page request is a snapshot of the latest view selection. Ordinary jobs
@@ -21,55 +22,56 @@ enum Completion {
     Page { stamp: u64, result: Result<OfficeRaster,FileError> },
     Exported { stamp: u64, result: Result<Document,FileError> },
     Document { stamp: u64, result: Result<Document,FileError> },
-    Generated { stamp: u64, result: Result<Widget,FileError> },
+    Generated { stamp: u64, result: Result<Rendered,FileError> },
+    Pictures { stamp: u64, drawn: Vec<Drawn> },
     TextPicture { place: str, shown: Option<ShownPicture> },
 }
 
 fn Completion.stamp(c: Completion) -> u64 {
-    match c { .Word { stamp, .. } | .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } => 0 }
+    match c { .Word { stamp, .. } | .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } | .Pictures { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } => 0 }
 }
 
-/// The open PDF waits in `desks` between two connections, for the worker of the next one.
-fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, author: str, places: system_fonts.Places, desks: std.sync.Channel<PdfDesk>) needs { std.sys.Clock, std.sys.Fs } {
+/// `letters` is a font for equations. The open PDF waits in `desks` between two connections, for the worker of the next one.
+fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, author: str, places: system_fonts.Places, desks: std.sync.Channel<PdfDesk>, move letters: Vec<u8>) needs { std.sys.Clock, std.sys.Fs } {
     let fonts: Option<Vec<drawing_fonts.Installed>> = .None
     let desk = desks.try_recv().ok() ?? PdfDesk {}
-    provide { SafeSvg } {
-        let guard = visualization.RunawayGuard.new()
-        while true {
-            let .Ok(w) = try work.recv() else { break }
-            let task = match move w {
-                .Pdf(job) => {
-                    if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
-                    let doc = job.doc
-                    let answer = provide { system_fonts.Files, pdf_tools.LocalOcr } { desk.answer(move job,fonts ?? []) }
-                    Completion.Pdf { doc, answer }
-                }
-                .Page(request) => {
-                    // Supply the print header's date and time outside the pure renderer.
-                    let seconds = std.sys.Clock.wall().ns.div_floor(1_000_000_000)
-                    finish_page(move request,workbooks.Clock { seconds })
-                }
-                .Job(job) => match move job {
-                    .Word { stamp, read, is_new } => {
-                        if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
-                        read.author = author.clone()
-                        read.origin = std.sys.Clock.wall().ns.to_u64()
-                        Completion.Word { stamp, is_new, result: open_word(move read,fonts ?? []) }
-                    }
-                    .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
-                    .Inspect { stamp, path, bytes } => {
-                        let result = try document(path,move bytes)
-                        Completion.Document { stamp, result }
-                    }
-                    .TextPicture { place, bytes } => Completion.TextPicture { shown: read_shown_picture(bytes.view_of(),SHOT_SIDE), place }
-                    .Generate { stamp, source, dark, state, event } => {
-                        let result = try evaluate_ui(source,dark,state,event,mut guard)
-                        Completion.Generated { stamp, result }
-                    }
-                }
+    let guard = visualization.RunawayGuard.new()
+    let kit = PictureFonts { letters: move letters }
+    while true {
+        let .Ok(w) = try work.recv() else { break }
+        let task = match move w {
+            .Pdf(job) => {
+                if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
+                let doc = job.doc
+                let answer = provide { system_fonts.Files, pdf_tools.LocalOcr } { desk.answer(move job,fonts ?? []) }
+                Completion.Pdf { doc, answer }
             }
-            if results.send(move task).is_err() { break }
+            .Page(request) => {
+                // Supply the print header's date and time outside the pure renderer.
+                let seconds = std.sys.Clock.wall().ns.div_floor(1_000_000_000)
+                finish_page(move request,workbooks.Clock { seconds })
+            }
+            .Job(job) => match move job {
+                .Word { stamp, read, is_new } => {
+                    if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
+                    read.author = author.clone()
+                    read.origin = std.sys.Clock.wall().ns.to_u64()
+                    Completion.Word { stamp, is_new, result: open_word(move read,fonts ?? []) }
+                }
+                .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
+                .Inspect { stamp, path, bytes } => {
+                    let result = try document(path,move bytes)
+                    Completion.Document { stamp, result }
+                }
+                .TextPicture { place, bytes } => Completion.TextPicture { shown: read_shown_picture(bytes.view_of(),TEXT_SHOT_SIDE), place }
+                .Generate { stamp, run } => {
+                    let result = try run_program(move run,mut guard,mut kit)
+                    Completion.Generated { stamp, result }
+                }
+                .Pictures { stamp, jobs } => Completion.Pictures { stamp, drawn: draw_pictures(move jobs,mut kit) }
+            }
         }
+        if results.send(move task).is_err() { break }
     }
     if desks.try_send(move desk).is_err() { return }
 }
@@ -95,18 +97,18 @@ fn State.accept_job(mut s: State, move job: Completion) {
                 .Err(e) => { s.saving = .None; s.info = ""; s.error = shorten(e.message,320) }
             }
         }
-        .Generated { stamp, result } => {
-            if stamp != s.widget.stamp { return }
-            s.widget.busy = false
-            match move result {
-                .Ok(ui) => { ui.stamp = stamp; s.widget = move ui }
-                .Err(e) => s.widget.error = shorten(e.message,320)
-            }
-        }
+        .Generated { stamp, result } => s.got_live(stamp,move result)
+        .Pictures { drawn, .. } => s.shots.receive(move drawn)
     }
 }
 
 fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
+    if !s.chrome.unseen { s.ask_pictures(); s.ask_live() }
+    // One batch of pictures at a time, so that a document never waits behind several.
+    if !s.shots.busy && !s.shots.jobs.is_empty() {
+        s.shots.busy = true
+        s.work.push(.Pictures { stamp: s.serial, jobs: std.mem.take(mut s.shots.jobs) })
+    }
     if s.work.is_empty() && !s.preview.page_requested() { return }
     let queued = std.mem.take(mut s.work)
     // Work entries can own MiB of untrusted document bytes. Move the bounded
@@ -119,7 +121,11 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
             .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
             .TextPicture { place, .. } => s.forget_shot(place)
-            .Generate { .. } => { s.widget.busy = false; s.widget.error = "The renderer is busy. Try again in a moment." }
+            .Generate { stamp, run } => {
+                for h in mut s.helper { if h.live.runs(stamp) { h.live.put_back(stamp,run.clone()) } }
+                s.live.put_back(stamp,move run)
+            }
+            .Pictures { jobs, .. } => { s.shots.busy = false; s.shots.jobs = move jobs }
         }
     }
     if s.preview.take_page_request() is .Some(request) {
@@ -144,15 +150,10 @@ fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
         win.release_image(s.texture)
         s.texture = ui.ImageId.none()
     }
-    if s.widget.image_id.is_none() && !s.generated_texture.is_none() {
-        win.release_image(s.generated_texture)
-        s.generated_texture = ui.ImageId.none()
-    }
-    s.widget.images(mut win)
-    s.generated_texture = s.widget.image_id
+    s.shots.upload(mut win)
+    s.lend_pictures()
 }
 
 fn State.has_images(s: State) -> bool {
-    s.preview.image.is_some() || (s.preview.image_id.is_none() && !s.texture.is_none()) || s.widget.bitmap.is_some()
-        || (s.widget.image_id.is_none() && !s.generated_texture.is_none())
+    s.shots.has_images() || s.preview.image.is_some() || (s.preview.image_id.is_none() && !s.texture.is_none())
 }

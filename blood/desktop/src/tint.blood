@@ -1,0 +1,101 @@
+/// Colours for code in replies: comments, strings, numbers, keywords, types and calls. It knows words, not grammar,
+/// so it is quick, never fails, and works for most languages.
+namespace desktop
+
+priv const KEYWORDS: str = " abstract and as assert async await begin break case catch class const continue crate def default defer del delete do done dyn elif else elsif end enum esac except export extends extern fail fails false fi finally fn for from func function global goto if impl implements import in include inline instanceof interface is lambda let local loop match mod module move mut namespace needs new nil none not null of or package pass priv private protected provide pub public raise ref return self static struct super switch then this throw trait true try type typedef typeof undefined union unless unsafe until use using var virtual void volatile when where while with yield select insert update set into values table join left right inner outer on group order by limit create alter drop "
+
+/// The code in lines of coloured spans, or nothing for a long one and for plain text.
+fn tinted(source: str, language: str) -> Vec<Vec<Span>> {
+    if language is "" | "text" | "txt" | "plain" | "plaintext" | "console" | "output" || source.len() > TINTED_BYTES { return [] }
+    let rows: Vec<Vec<Span>> = []
+    let hash = language is "sh" | "bash" | "zsh" | "shell" | "python" | "py" | "ruby" | "rb" | "yaml" | "yml" | "toml" | "make" | "makefile" | "dockerfile" | "r" | "perl"
+    let dashes = language is "sql" | "lua" | "haskell" | "hs"
+    // A block comment or a long string goes on in the next line.
+    let within = ""
+    for text in source.lines() {
+        if rows.len() >= TINTED_LINES { return [] }
+        let row: Vec<Span> = []
+        let at: u64 = 0
+        while at < text.len() {
+            if within != "" {
+                let end = (try text.find_from(within,at)).ok()
+                let to = if end is .Some(e) { e+within.len() } else { text.len() }
+                put(mut row,text[at..to].clone(),if within == "*/" { .Comment } else { .String })
+                if end.is_some() { within = "" }
+                at = to
+                continue
+            }
+            let rest = text[at..]
+            if rest.starts_with("//") || (hash && rest.starts_with("#")) || (dashes && rest.starts_with("--")) { put(mut row,rest.clone(),.Comment); break }
+            if rest.starts_with("/*") { within = "*/"; continue }
+            if rest.starts_with("\"\"\"") { put(mut row,"\"\"\"",.String); within = "\"\"\""; at += 3; continue }
+            let (to,tint) = word_at(text,at)
+            put(mut row,text[at..to].clone(),tint)
+            at = to
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn put(mut row: Vec<Span>, move text: str, tint: Tint) {
+    let n = row.len()
+    if n > 0 && row[n-1].tint == tint { row[n-1].text.push(text); return }
+    row.push(Span { text, tint })
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The end of the word at `at`, and what it is.
+priv fn word_at(text: str, at: u64) -> (u64,Tint) {
+    let first = text.byte(at)
+    let to = at+1
+    if first is '"' | '`' | '\'' {
+        while to < text.len() {
+            let b = text.byte(to)
+            to += 1
+            if b == '\\' && to < text.len() { to += 1; continue }
+            if b == first { return (text.floor_char_boundary(to),.String) }
+        }
+        // An apostrophe or a lifetime, not a string.
+        if first == '\'' { return (at+1,.Mark) }
+        return (text.len(),.String)
+    }
+    if is_digit(first) {
+        while to < text.len() && (is_digit(text.byte(to)) || is_letter(text.byte(to)) || text.byte(to) == '.') { to += 1 }
+        return (text.floor_char_boundary(to),.Number)
+    }
+    if is_letter(first) {
+        while to < text.len() && (is_letter(text.byte(to)) || is_digit(text.byte(to))) { to += 1 }
+        let word = text[at..to]
+        if KEYWORDS.contains(" $word ") { return (to,.Keyword) }
+        if first >= 'A' && first <= 'Z' { return (to,.Type) }
+        if to < text.len() && text.byte(to) is '(' | '!' { return (to,.Call) }
+        return (to,.None)
+    }
+    if first == ' ' {
+        while to < text.len() && text.byte(to) == ' ' { to += 1 }
+        return (to,.None)
+    }
+    (to,.Mark)
+}
+
+fn Paint.tinted(p: Paint, t: Tint) -> ui.Color {
+    match t {
+        .None => p.text
+        .Mark | .Dim => p.dim
+        .Faint => p.faint
+        .Accent => p.accent
+        .Good => p.green
+        .Warning => p.warning
+        .Bad => p.danger
+        .Info => p.info
+        .Comment => ui.Color.mix_srgb(p.dim,p.faint,0.4)
+        .Keyword => color(if p.dark { 0xcfb0f4 } else { 0x7955a0 })
+        .String => color(if p.dark { 0x97d198 } else { 0x357a3a })
+        .Number => color(if p.dark { 0xf0b17d } else { 0x9a5505 })
+        .Type => color(if p.dark { 0x67d4d4 } else { 0x007d7e })
+        .Call => color(if p.dark { 0x94c3ff } else { 0x346aac })
+    }
+}

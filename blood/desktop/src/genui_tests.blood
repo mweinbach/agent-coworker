@@ -1,0 +1,213 @@
+namespace desktop
+
+/// A window with a chat, whose worker answers at once.
+struct ChatWindow { w: ui.Scene<Msg>, host: ui.FakeShell }
+
+fn ChatWindow.new(mut s: State) -> ChatWindow needs { std.sys.Clock } {
+    let d = ChatWindow { w: ui.Scene.open<Msg>(4096,1200.0,1700.0), host: ui.FakeShell {} }
+    d.show(mut s)
+    d
+}
+
+fn ChatWindow.show(mut d: ChatWindow, mut s: State) needs { std.sys.Clock } {
+    let kit = PictureFonts { letters: [] }
+    s.feed.settle()
+    for _ in 0..8 {
+        d.w.invalidate()
+        let _ = d.w.step_with(s,mut d.host,ui.OutlineText {},draw)
+        if !s.resolve_fixture_jobs(mut kit) && !s.measured(d.w) { return }
+    }
+}
+
+/// Presses the control with this name.
+fn ChatWindow.press(mut d: ChatWindow, mut s: State, name: str) -> bool needs { std.sys.Clock } {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = d.w.a11y.pack_full(mut nodes,mut removed,mut bytes)
+    for n in nodes {
+        let from = n.label_at.to_u64()
+        if n.role == 6 || (std.text.from_utf8_slice(bytes.view_of()[from..from+n.label_len.to_u64()]) ?? "") != name { continue }
+        let (x,y,up) = (n.x+n.w/2.0,n.y+n.h/2.0,n.parent)
+        for _ in 0..64 { for m in nodes { if m.id == up { x += m.x; y += m.y; up = m.parent; break } } }
+        d.w.input_with(mut s,.Move { x,y },draw,on_scene)
+        d.w.input_with(mut s,.Down { x,y },draw,on_scene)
+        d.w.input_with(mut s,.Up { x,y },draw,on_scene)
+        d.show(mut s)
+        return true
+    }
+    false
+}
+
+fn ChatWindow.says(d: ChatWindow, words: str) -> bool { accessibility_tree(d.w).contains(words) }
+
+/// The value that a control of the first view has.
+priv fn value_of(s: State, tag: str) -> str {
+    let .Some(view) = s.live.blocks[0].view else { return "" }
+    let left: Vec<Node> = [view.clone()]
+    while !left.is_empty() {
+        let n = left.pop() ?? return ""
+        if n.tag == tag { return n.word("value") }
+        for child in n.children { left.push(child.clone()) }
+    }
+    ""
+}
+
+priv fn view_of(source: str) -> Node needs { std.sys.Clock } {
+    let kit = PictureFonts { letters: [] }
+    let run = LiveRun { source: source.clone(), done: true, theme: State {}.paint().ui_theme(), state: protocol.genui.UiStateSnapshot.new() }
+    let guard = visualization.RunawayGuard.new()
+    let got = run_program(move run,mut guard,mut kit) catch { e => return Node { tag: "Failed", fault: e.message } }
+    got.view
+}
+
+test "a view in the chat answers presses and keeps its state through a new theme and a new reading of the chat" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("genui-toggle")
+        let d = ChatWindow.new(mut s)
+        assert d.says("Not reviewed")
+        assert d.press(mut s,"Check the project dates")
+        assert d.says("Reviewed") && !d.says("Not reviewed")
+        s.act(.Theme(!s.dark))
+        d.show(mut s)
+        assert d.says("Reviewed") && !d.says("Not reviewed")
+        // The same reply again, as after a reconnect.
+        s.live.blocks.clear()
+        assert s.genui_scene("genui-toggle")
+        d.show(mut s)
+        assert d.says("Not reviewed")
+        assert s.work.is_empty() && !s.live.waits()
+    }
+}
+
+test "a press that comes while a program runs is not lost" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("genui-card")
+        let d = ChatWindow.new(mut s)
+        let key = s.live.blocks[0].key.clone()
+        let .Some(view) = s.live.blocks[0].view else { assert false; return }
+        let button = view.children[view.children.len()-1].clone()
+        s.act(.Chat(.Live(.Press { block: key, press: Press { handler: button.press() } })))
+        s.ask_live()
+        assert s.work.len() == 1 && s.live.waits()
+        // The worker is busy, so the run comes back.
+        let work = std.mem.take(mut s.work)
+        let .Generate { stamp, run } = work.pop()? else { assert false; return }
+        assert run.events.len() == 1
+        s.live.put_back(stamp,move run)
+        // An answer for an older run changes nothing.
+        s.accept_job(.Generated { stamp: stamp+9, result: .Err(FileError { message: "old" }) })
+        assert s.live.blocks[0].error == ""
+        d.show(mut s)
+        assert d.says("Review complete") && d.says("Reopen")
+    }
+}
+
+test "a program that fails can be explained and given back to the assistant" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("genui-broken")
+        s.link = .Offline
+        let d = ChatWindow.new(mut s)
+        assert d.says("Couldn’t display this preview.") && !d.says("prices")
+        assert d.press(mut s,"Details") && d.says("prices")
+        assert d.press(mut s,"Ask to fix")
+        assert s.draft_text().contains("a `ui` block") && s.draft_text().contains("prices") && s.effects.is_empty()
+    }
+}
+
+test "a view that is still being written shows what is there, and a broken end keeps it" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("genui-streaming")
+        let d = ChatWindow.new(mut s)
+        assert d.says("Canary share") && d.says("Updating preview…")
+        s.feed.stream("a","m",.Agent,"\n<Card title={unknown.name}>")
+        d.show(mut s)
+        assert d.says("Canary share")
+    }
+}
+
+test "a button with a prompt sends it, or leaves it in the composer when a draft waits" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("genui")
+        s.link = .Open
+        s.running = ""
+        let d = ChatWindow.new(mut s)
+        s.set_draft("Wait")
+        d.show(mut s)
+        let name = "Start canary at 25%"
+        assert d.press(mut s,name)
+        assert s.draft_text().starts_with("Wait\n\n") && s.draft_text().contains("25%") && s.pending.is_empty()
+        s.set_draft("")
+        d.show(mut s)
+        assert d.press(mut s,name)
+        assert !s.pending.is_empty()
+    }
+}
+
+test "a table is sorted by its numbers, filtered and cut into pages" {
+    provide { std.sys.Clock.Live } {
+        let table = r#"<Table sortKey="ms" sortDir="desc" pageSize={2} copyCsv query="QUERY" columns={["name", { key: "ms", numeric: true }]} rows={[["a", "9 ms"], ["b, c", "1,200 ms"], ["d", null], ["e", { value: "88 ms", tone: "danger" }]]} />"#
+        let n = view_of(table.replace("QUERY",""))
+        let .Some(g) = n.grid else { assert false; return }
+        assert g.total == 4 && g.pages == 2 && g.rows.len() == 2
+        assert g.rows[0].cells[0].text == "b, c" && g.rows[1].cells[1].text == "88 ms" && g.rows[1].cells[1].tone == .Bad
+        assert g.csv == "name,ms\n\"b, c\",\"1,200 ms\"\ne,88 ms\na,9 ms\nd,"
+        let found = view_of(table.replace("QUERY","88"))
+        assert found.grid is .Some(one) && one.total == 1 && one.rows[0].index == 3
+        assert view_of("<Table rows={[]} />").fault != ""
+    }
+}
+
+test "what a program says is read once, with tones and links that are safe" {
+    provide { std.sys.Clock.Live } {
+        let text = view_of("<Text>All <strong>good</strong> <Text tone=\"danger\">but</Text> <Link href=\"javascript:alert(1)\">this</Link></Text>")
+        assert text.text() == "All good but this" && text.spans[1].bold && text.spans.any({ x => x.tint == .Bad }) && text.spans.all({ x => x.link == "" })
+        let words = view_of("<Diff before=\"starts at 10% today\" after=\"starts at 25% today\" />")
+        assert [c.text.clone() for c in words.changes] == ["starts at","10%","25%","today"]
+        assert view_of("<Svg markup=\"<svg><script/></svg>\" />").fault != ""
+        let nested = "<Text>x</Text>"
+        for _ in 0..200 { nested = "<Stack>$nested</Stack>" }
+        let _ = view_of(nested)
+        assert view_of("while (true) {}\n<Text>never</Text>").tag == "Failed"
+    }
+}
+
+test "a calendar knows its months and moves by days" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("genui-date")
+        let d = ChatWindow.new(mut s)
+        assert d.says("March 2026") && d.says("Release on 2026-03-18")
+        assert d.press(mut s,"12") && d.says("Release on 2026-03-12")
+        // Before the first day that is allowed.
+        let _ = d.press(mut s,"2")
+        assert d.says("Release on 2026-03-12")
+        assert d.press(mut s,"Next month") && d.says("April 2026")
+        assert d.press(mut s,"30") && d.says("Release on 2026-04-30")
+        assert d.press(mut s,"Clear") && d.says("no day yet")
+    }
+}
+
+test "a date field and a list of choices open in the window and close after a choice" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("genui-controls")
+        let d = ChatWindow.new(mut s)
+        assert d.press(mut s,"Release day") && s.popup.card == .Date && d.says("March 2026")
+        assert d.press(mut s,"20")
+        assert s.popup.key == ""
+        assert value_of(s,"DatePicker") == "2026-03-20"
+        assert d.press(mut s,"Region") && s.popup.items.len() == 3
+        s.act(.Popup(.Pick(2)))
+        d.show(mut s)
+        assert value_of(s,"Select") == "ap"
+    }
+}
+
+test "a code holds short texts in a small square and long ones in a larger one" {
+    let last: u64 = 0
+    for length in [1u64,17,18,78,106,107,150,230,271,272,500,718] {
+        let .Some((pixels,side)) = qr_pixels("q".repeat(length),1) else { assert false; return }
+        assert pixels.len() == side*side*4 && side >= last && side <= QR_SIZE
+        last = side
+    }
+    assert last == QR_SIZE && qr_pixels("",1).is_none() && qr_pixels("q".repeat(719),1).is_none()
+}

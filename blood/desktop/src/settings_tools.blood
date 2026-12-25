@@ -76,10 +76,10 @@ priv fn plugins_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     let q = s.pages.text("plugin search")
     if x.plugins.is_empty() {
         if x.loaded { empty_state(mut v,p,"none","wrench",("No plugins installed","Install a plugin from a GitHub repository, URL, or local path.")) { mut v => press(mut v,p,"add","plus","Install plugin",.Primary,open,add.clone()) } }
-        else if x.loading { prose(mut v,"reading","Loading plugins…",p.dim) }
+        else if x.loading { page_text(mut v,"reading","Loading plugins…",p.dim) }
     } else {
         let found: Vec<u64> = []
-        for i in 0..x.plugins.len() { let e = x.plugins[i]; if found_in(q,[e.label.clone(),e.title.clone(),e.description.clone()]) { found.push(i) } }
+        for i in 0..x.plugins.len() { let e = x.plugins[i]; if search_hits(q,[e.label.clone(),e.title.clone(),e.description.clone()]) { found.push(i) } }
         list_search(s,mut v,p,"plugin search","Search installed plugins...",300.0,"${found.len()} of ${x.plugins.len()}")
         if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching plugins","No plugins matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
         for k in s.pages.rows_from("plugins",found.len())..s.pages.rows_to("plugins",found.len()) {
@@ -114,7 +114,7 @@ priv fn Extension.built_in(e: Extension) -> bool { e.skills > 0 && e.replaced ==
 /// What marketplaces have to install.
 priv fn offers(s: State, mut v: ui.View<Msg>, p: Paint, plugin: bool, list: Vec<Listing>, q: str) {
     let found: Vec<u64> = []
-    for i in 0..list.len() { if found_in(q,[list[i].name.clone(),list[i].description.clone(),list[i].market.clone()]) { found.push(i) } }
+    for i in 0..list.len() { if search_hits(q,[list[i].name.clone(),list[i].description.clone(),list[i].market.clone()]) { found.push(i) } }
     if found.is_empty() { return }
     let key = if plugin { "plugin offers" } else { "skill offers" }
     section_header(mut v,p,key,if plugin { "Available plugins" } else { "Available skills" },
@@ -150,7 +150,7 @@ priv fn skills_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
         let e = x.skills[i]
         if e.owner != "" { continue }
         total += 1
-        if found_in(q,[e.label.clone(),e.title.clone(),e.description.clone()]) { found.push(i) }
+        if search_hits(q,[e.label.clone(),e.title.clone(),e.description.clone()]) { found.push(i) }
     }
     section_header(mut v,p,"installed","Installed skills","Enable, disable, inspect, or remove installed agent skills.",0.0) { mut v =>
         if total > 0 { press(mut v,p,"add","plus","Install skill",.Primary,open,add.clone()) }
@@ -158,7 +158,7 @@ priv fn skills_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     if x.blocked != "" { spacer(mut v,"above-blocked",8.0); notice(mut v,p,"blocked",.Warning,x.blocked) { mut v => nothing(mut v) } }
     if total == 0 {
         if x.loaded { empty_state(mut v,p,"none","sparkles",("No skills installed","Install a skill from GitHub, a URL, or a local SKILL.md directory.")) { mut v => press(mut v,p,"add","plus","Install skill",.Primary,open,add.clone()) } }
-        else if x.loading { prose(mut v,"reading","Loading skills…",p.dim) }
+        else if x.loading { page_text(mut v,"reading","Loading skills…",p.dim) }
     } else {
         list_search(s,mut v,p,"skill search","Search skills...",300.0,"${found.len()} of $total")
         if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching skills","No skills matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
@@ -223,7 +223,7 @@ priv fn markets_section(s: State, mut v: ui.View<Msg>, p: Paint) {
                 press(mut v,p,"browse","","Browse",.Soft,open,.Set(.Tool(.Browse(m.id.clone()))))
                 press(mut v,p,"remove","","Remove",.Danger,open,ask_first("Remove marketplace","Remove marketplace \"${m.name}\"? Already installed items stay intact.","Remove",true,.Set(.Tool(.DropMarket(m.id.clone())))))
             }
-            if m.problem != "" { v.row("fault",ui.Box { pad: ui.Insets { left: 52.0, right: 8.0, bottom: 10.0 } }) { mut v => prose(mut v,"words",m.problem,p.danger) } }
+            if m.problem != "" { v.row("fault",ui.Box { pad: ui.Insets { left: 52.0, right: 8.0, bottom: 10.0 } }) { mut v => page_text(mut v,"words",m.problem,p.danger) } }
         }
     }
 }
@@ -262,7 +262,7 @@ fn detail_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                     else { name_flow(mut v,p,"",[(skill_place(e.scope),.Plain),skill_state(e) ?? ("Active",.Good),(if e.writable { "Writable" } else { "Read-only" },.Plain)],width-42.0) }
                 }
             }
-            if e.description != "" { prose(mut v,"description",e.description,p.dim) }
+            if e.description != "" { page_text(mut v,"description",e.description,p.dim) }
             if plugin {
                 v.row("counts",ui.Box { gap: 10.0 }) { mut v =>
                     stat_tile(mut v,p,"Skills","${e.skills}","")
@@ -272,14 +272,14 @@ fn detail_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                 if e.built_in() { notice(mut v,p,"built-in",.Info,"Cowork now has these skills built in and uses its own. You can remove this plugin.") { mut v => nothing(mut v) } }
                 else if e.replaced > 0 { notice(mut v,p,"built-in",.Info,"Cowork uses its own built-in skills instead of ${e.replaced} of the ${e.skills} in this plugin.") { mut v => nothing(mut v) } }
             } else {
-                if e.over != "" { prose(mut v,"shadowed","Shadowed by a higher-precedence ${skill_place(e.over)} installation.",p.dim) }
+                if e.over != "" { page_text(mut v,"shadowed","Shadowed by a higher-precedence ${skill_place(e.over)} installation.",p.dim) }
             }
             for i in 0..e.problems.len() { notice(mut v,p,"problem-$i",if plugin { .Warning } else { .Bad },e.problems[i]) { mut v => nothing(mut v) } }
-            if !plugin && e.origin != "" { prose(mut v,"origin","Source: ${e.origin}",p.dim) }
+            if !plugin && e.origin != "" { page_text(mut v,"origin","Source: ${e.origin}",p.dim) }
             if !(plugin && e.built_in()) && (plugin || e.removable()) {
                 v.row("updates",ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     press(mut v,p,"check","",if d.checking { "Checking…" } else { "Check for updates" },.Soft,s.link == .Open && !d.checking,.Set(.Tool(.Check)))
-                    if d.checked { prose(mut v,"answer",if d.can_update { "An update is available." } else if d.reason != "" { d.reason.clone() } else { "No updates available." },p.dim) }
+                    if d.checked { page_text(mut v,"answer",if d.can_update { "An update is available." } else if d.reason != "" { d.reason.clone() } else { "No updates available." },p.dim) }
                 }
             }
             if d.problem != "" { notice(mut v,p,"problem",.Bad,d.problem) { mut v => nothing(mut v) } }
@@ -296,9 +296,9 @@ fn detail_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-priv fn skill_text(mut v: ui.View<Msg>, p: Paint, d: Detail) {
-    let .Some(words) = d.text else { prose(mut v,"reading","Loading skill documentation…",p.dim); return }
-    if words.trim_view().is_empty() { if d.problem == "" { prose(mut v,"no-text","This installation has no readable skill documentation.",p.dim) }; return }
+priv fn skill_text(mut v: ui.View<Msg>, p: Paint, d: ToolDetail) {
+    let .Some(words) = d.text else { page_text(mut v,"reading","Loading skill documentation…",p.dim); return }
+    if words.trim_view().is_empty() { if d.problem == "" { page_text(mut v,"no-text","This installation has no readable skill documentation.",p.dim) }; return }
     let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0, clip_children: true })
     v.scroll("text",ui.Box { h: .Fixed { pt: 198.0 }, style, pad: ui.Insets.all(10.0) }) { mut v =>
         v.text_box("words",words,.Fill,.Hug,v.style(ui.Style { color: .Some(p.text), font: font(12.0,ui.FACE_MONO), pad: ui.Insets.zero() }))
@@ -320,10 +320,10 @@ fn install_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
     let title = if i.plugin { "Install plugin" } else { "Install skill" }
     dialog(mut v,p,"install",title,536.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
         let width = dialog_width(v,536.0)
-        prose(mut v,"about","Enter a GitHub repository, URL or local directory. Review the contents before installing.",p.dim)
+        page_text(mut v,"about","Enter a GitHub repository, URL or local directory. Review the contents before installing.",p.dim)
         segments(mut v,p,"place",if width < 400.0 { ["Library","Workspace"] } else { ["Library (all projects)","Workspace only"] },if i.folder { 1 } else { 0 }) { at => .Set(.Tool(.Folder(at == 1))) }
         text_area(s,mut v,p,"install source","Source","owner/repo or https://github.com/owner/repo",Area { rows: 2, width })
-        if i.busy && !i.found { prose(mut v,"busy","Loading preview…",p.dim) }
+        if i.busy && !i.found { page_text(mut v,"busy","Loading preview…",p.dim) }
         else if i.problem != "" { notice(mut v,p,"problem",.Bad,i.problem) { mut v => nothing(mut v) } }
         if i.found && s.install_fresh() { found_items(mut v,p,i) }
         v.row("answer",ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
@@ -337,16 +337,16 @@ fn install_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn found_items(mut v: ui.View<Msg>, p: Paint, i: Install) {
     dialog_scroll(mut v,"found",210.0,10.0) { mut v =>
         for k in 0..i.notes.len() { notice(mut v,p,"note-$k",.Warning,i.notes[k]) { mut v => nothing(mut v) } }
-        if i.items.is_empty() { prose(mut v,"none","No installable items found in this source.",p.dim) }
+        if i.items.is_empty() { page_text(mut v,"none","No installable items found in this source.",p.dim) }
         else if i.plugin && i.items.count(|c| c.good()) > 1 { notice(mut v,p,"several",.Warning,"This source contains several plugins. Enter the path or URL of the plugin you want to install.") { mut v => nothing(mut v) } }
         for k in 0..i.items.len() {
             let c = i.items[k]
             v.col_ix(k,ui.Box { gap: 4.0 }) { mut v =>
-                if i.plugin { prose(mut v,"name",c.name,p.text) } else { check_box(mut v,p,"pick",c.name,Flip { on: i.chosen.contains(c.id), can: c.good() },.Set(.Tool(.Choose(c.id.clone())))) }
+                if i.plugin { page_text(mut v,"name",c.name,p.text) } else { tick_row(mut v,p,"pick",c.name,Flip { on: i.chosen.contains(c.id), can: c.good() },.Set(.Tool(.Choose(c.id.clone())))) }
                 if c.clash != "" { notice(mut v,p,"clash",.Warning,"Replaces an existing installation in ${c.clash}.") { mut v => nothing(mut v) } }
-                if c.hidden { prose(mut v,"hidden","A higher-priority installation will remain active.",p.dim) }
-                if c.about != "" { prose(mut v,"about",c.about,p.dim) }
-                if c.path != "" { prose(mut v,"path",c.path,p.dim) }
+                if c.hidden { page_text(mut v,"hidden","A higher-priority installation will remain active.",p.dim) }
+                if c.about != "" { page_text(mut v,"about",c.about,p.dim) }
+                if c.path != "" { page_text(mut v,"path",c.path,p.dim) }
                 for n in 0..c.problems.len() { notice(mut v,p,"problem-$n",.Warning,c.problems[n]) { mut v => nothing(mut v) } }
             }
         }
@@ -355,7 +355,7 @@ priv fn found_items(mut v: ui.View<Msg>, p: Paint, i: Install) {
 
 fn add_market_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
     dialog(mut v,p,"add-market","Add marketplace",460.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
-        prose(mut v,"about","Add a GitHub repo (owner/repo) or marketplace URL to browse installable skills and plugins.",p.dim)
+        page_text(mut v,"about","Add a GitHub repo (owner/repo) or marketplace URL to browse installable skills and plugins.",p.dim)
         form_field(s,mut v,p,"marketplace source","owner/repo or https://github.com/owner/repo",0.0)
         if s.extensions.market.problem != "" { notice(mut v,p,"problem",.Bad,s.extensions.market.problem) { mut v => nothing(mut v) } }
         let busy = s.asking("cowork/marketplaces/add")
@@ -368,18 +368,18 @@ fn market_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
     dialog(mut v,p,"market","Marketplace details",540.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
         if m.name != "" { caption(mut v,"name",m.name,p.text,15.0,1,true) }
         dialog_scroll(mut v,"list",370.0,8.0) { mut v =>
-            if m.repo != "" && m.repo != m.name { prose(mut v,"repo",m.repo,p.dim) }
+            if m.repo != "" && m.repo != m.name { page_text(mut v,"repo",m.repo,p.dim) }
             if m.problem != "" { notice(mut v,p,"problem",.Warning,m.problem) { mut v => nothing(mut v) } }
-            if !m.loaded && m.problem == "" { prose(mut v,"reading","Loading marketplace…",p.dim) }
-            if m.loaded && m.groups.is_empty() { prose(mut v,"none","This marketplace has no available items.",p.dim) }
+            if !m.loaded && m.problem == "" { page_text(mut v,"reading","Loading marketplace…",p.dim) }
+            if m.loaded && m.groups.is_empty() { page_text(mut v,"none","This marketplace has no available items.",p.dim) }
             for (group,rows) in m.groups {
-                prose(mut v,group,group,p.dim)
+                page_text(mut v,group,group,p.dim)
                 for k in s.pages.rows_from("market $group",rows.len())..s.pages.rows_to("market $group",rows.len()) {
                     let x = rows[k]
                     v.row("$group-$k",ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         v.col("text",ui.Box { gap: 3.0 }) { mut v =>
-                            prose(mut v,"name",x.name,p.text)
-                            for n in 0..x.lines.len() { prose(mut v,"line-$n",x.lines[n],p.dim) }
+                            page_text(mut v,"name",x.name,p.text)
+                            for n in 0..x.lines.len() { page_text(mut v,"line-$n",x.lines[n],p.dim) }
                         }
                         if x.badge != "" { badge(mut v,p,"state",x.badge) }
                         else if x.source != "" { press(mut v,p,"get","","Preview",.Soft,s.link == .Open,.Set(.Tool(.Install { plugin: group == "Plugins", source: x.source.clone() }))) }
@@ -399,17 +399,17 @@ fn bring_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
         segments(mut v,p,"from",["Claude Code","Codex"],if b.codex { 1 } else { 0 }) { at => .Set(.Tool(.Bring { plugin: b.plugin, codex: at == 1 })) }
         dialog_scroll(mut v,"list",350.0,14.0) { mut v =>
             if b.note != "" { notice(mut v,p,"note",.Good,b.note) { mut v => nothing(mut v) } }
-            if b.copying { prose(mut v,"copying","Importing…",p.dim) }
+            if b.copying { page_text(mut v,"copying","Importing…",p.dim) }
             if b.problem != "" { notice(mut v,p,"problem",.Bad,b.problem) { mut v => nothing(mut v) } }
-            if !b.loaded { prose(mut v,"reading","Looking for items…",p.dim) }
-            else if b.items.is_empty() && b.problem == "" { prose(mut v,"none",if b.home { "No matching items were found." } else { "No local installation was found." },p.dim) }
+            if !b.loaded { page_text(mut v,"reading","Looking for items…",p.dim) }
+            else if b.items.is_empty() && b.problem == "" { page_text(mut v,"none",if b.home { "No matching items were found." } else { "No local installation was found." },p.dim) }
             for k in s.pages.rows_from("import",b.items.len())..s.pages.rows_to("import",b.items.len()) {
                 let x = b.items[k]
                 v.col_ix(k,ui.Box { gap: 5.0 }) { mut v =>
-                    prose(mut v,"name",x.name,p.text)
-                    if x.about != "" { prose(mut v,"about",x.about,p.dim) }
-                    prose(mut v,"path",x.path,p.dim)
-                    if x.convert { prose(mut v,"convert","Cowork will convert a copy of this plugin.",p.dim) }
+                    page_text(mut v,"name",x.name,p.text)
+                    if x.about != "" { page_text(mut v,"about",x.about,p.dim) }
+                    page_text(mut v,"path",x.path,p.dim)
+                    if x.convert { page_text(mut v,"convert","Cowork will convert a copy of this plugin.",p.dim) }
                     for n in 0..x.problems.len() { notice(mut v,p,"problem-$n",.Warning,x.problems[n]) { mut v => nothing(mut v) } }
                     v.row("copy",ui.Box { gap: 8.0 }) { mut v =>
                         let can = s.link == .Open && !b.copying && x.path != ""
@@ -452,15 +452,15 @@ priv fn search_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     setting(mut v,p,"backend",Setting { title: "Search provider", first: true, wide: 220.0, about: if native { "Use provider-native search when the active model supports it." } else { "Use the local webSearch tool for models without built-in search." } }) { mut v =>
         let all: Vec<(str,str)> = [("native","Provider native")]
         for x in LOCAL_SEARCH { all.push((x.0.clone(),x.1.clone())) }
-        pick(s,mut v,p,"search-backend","Web search provider",all,main,220.0) { id => search_patch(options,"webSearchBackend",id) }
+        select_box(s,mut v,p,"search-backend","Web search provider",all,main,220.0) { id => search_patch(options,"webSearchBackend",id) }
     }
     if native {
         setting(mut v,p,"spare",Setting { title: "Fallback local search tool", wide: 220.0, about: "Used for non-Codex models without provider-native web search." }) { mut v =>
-            pick(s,mut v,p,"search-spare","Fallback local search tool",LOCAL_SEARCH,spare,220.0) { id => search_patch(options,"webSearchFallbackBackend",id) }
+            select_box(s,mut v,p,"search-spare","Fallback local search tool",LOCAL_SEARCH,spare,220.0) { id => search_patch(options,"webSearchFallbackBackend",id) }
         }
     }
     setting(mut v,p,"mode",Setting { title: "Codex web search mode", wide: 220.0, about: "Controls Codex app-server native search behavior when native search is enabled." }) { mut v =>
-        if native { pick(s,mut v,p,"search-mode","Codex web search mode",[("disabled","disabled"),("cached","cached"),("live","live")],mode,220.0) { id => search_patch(options,"webSearchMode",id) } }
+        if native { select_box(s,mut v,p,"search-mode","Codex web search mode",[("disabled","disabled"),("cached","cached"),("live","live")],mode,220.0) { id => search_patch(options,"webSearchMode",id) } }
         else { closed_choice(mut v,p,"search-mode",mode,220.0) }
     }
     section_header(mut v,p,"keys","Tool providers","API keys powering local web search tools for models without native search.",28.0) { mut v => nothing(mut v) }
@@ -474,7 +474,7 @@ priv fn search_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
         let mask = saved.get_cloned(id) ?? ""
         v.col(id,ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0,14.0) }) { mut v =>
             v.row("head",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                v.col("text",ui.Box { gap: 2.0 }) { mut v => prose(mut v,"name",name,p.text); prose(mut v,"about",about,p.dim) }
+                v.col("text",ui.Box { gap: 2.0 }) { mut v => page_text(mut v,"name",name,p.text); page_text(mut v,"about",about,p.dim) }
                 badge(mut v,p,"state",if mask == "" { "Not configured" } else { "Configured ($mask)" },if mask == "" { .Plain } else { .Good })
             }
             v.row("enter",ui.Box { gap: 8.0, align: .Center }) { mut v =>

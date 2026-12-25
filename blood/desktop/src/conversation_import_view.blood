@@ -17,9 +17,9 @@ fn import_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
             if i.problem != "" { notice(mut v,p,"problem",.Bad,i.problem) { mut v => nothing(mut v) } }
             match i.stage {
-                .Listing | .Reading => prose(mut v,"scanning","Scanning conversations…",p.dim)
-                .Setup => prose(mut v,"start","Scan the selected sources to preview conversations.",p.dim)
-                .Found => prose(mut v,"none","No conversations found.",p.dim)
+                .Listing | .Reading => page_text(mut v,"scanning","Scanning conversations…",p.dim)
+                .Setup => page_text(mut v,"start","Scan the selected sources to preview conversations.",p.dim)
+                .Found => page_text(mut v,"none","No conversations found.",p.dim)
                 .Complete => import_outcome(i,mut v,p)
                 .Choosing | .Validating | .Applying => import_choices(s,mut v,p,width)
             }
@@ -42,10 +42,10 @@ fn import_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn import_sources(i: ConversationImport, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let can = !(i.stage is .Validating | .Applying)
     let boxes = if width < 380.0 { v.open_col("sources",ui.Box {}) } else { v.open_row("sources",ui.Box { gap: 14.0 }) }
-    for k in 0..i.sources.len() { check_box(mut v,p,"source-$k",i.sources[k].name,Flip { on: i.sources[k].enabled, can },.ConversationImport(.Source(k))) }
+    for k in 0..i.sources.len() { tick_row(mut v,p,"source-$k",i.sources[k].name,Flip { on: i.sources[k].enabled, can },.ConversationImport(.Source(k))) }
     v.end(move boxes)
     if !i.sources.any(|src| src.enabled) { return }
-    prose(mut v,"where","Cowork reads only exports inside this project. Copy them here first, then enter their paths.",p.dim)
+    page_text(mut v,"where","Cowork reads only exports inside this project. Copy them here first, then enter their paths.",p.dim)
     let found: Vec<(str,Hue)> = []
     for k in 0..i.sources.len() {
         let src = i.sources[k]
@@ -64,13 +64,13 @@ priv fn import_sources(i: ConversationImport, mut v: ui.View<Msg>, p: Paint, wid
 
 priv fn import_outcome(i: ConversationImport, mut v: ui.View<Msg>, p: Paint) {
     if i.summary != "" { notice(mut v,p,"summary",if i.failures.is_empty() { .Good } else { .Warning },i.summary) { mut v => nothing(mut v) } }
-    for j in 0..i.failures.len() { prose(mut v,"failure-$j",i.failures[j],p.dim) }
+    for j in 0..i.failures.len() { page_text(mut v,"failure-$j",i.failures[j],p.dim) }
 }
 
 priv fn import_choices(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let i = s.importer
     let count = i.rows.len()
-    if count == 0 { prose(mut v,"none","No conversations found.",p.dim); return }
+    if count == 0 { page_text(mut v,"none","No conversations found.",p.dim); return }
     let can = i.stage == .Choosing
     let new: u64 = 0
     for row in i.rows { if !row.imported { new += 1 } }
@@ -87,7 +87,7 @@ priv fn import_choices(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
             press(mut v,p,"here","","Use ${shorten(s.workspace_label(),24)} for all",.Soft,can,.ConversationImport(.AllHere))
         }
     }
-    if count == IMPORT_LIMIT { prose(mut v,"limit","Only the first $IMPORT_LIMIT chats show. Choose a smaller export to see others.",p.dim) }
+    if count == IMPORT_LIMIT { page_text(mut v,"limit","Only the first $IMPORT_LIMIT chats show. Choose a smaller export to see others.",p.dim) }
     for j in s.pages.rows_from("import",count)..s.pages.rows_to("import",count) {
         let row = i.rows[j]
         v.col("chat-$j",ui.Box { gap: 4.0 }) { mut v =>
@@ -95,8 +95,8 @@ priv fn import_choices(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
                 import_check(mut v,p,row,can,j)
                 badge(mut v,p,"from",if row.imported { "Imported" } else { import_name(row.source) })
             }
-            prose(mut v,"details",row.details,p.dim)
-            if row.warning != "" && !row.imported { prose(mut v,"warning",row.warning,p.dim) }
+            page_text(mut v,"details",row.details,p.dim)
+            if row.warning != "" && !row.imported { page_text(mut v,"warning",row.warning,p.dim) }
             if row.selected && !row.matched {
                 v.row("target",ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     caption(mut v,"name","Destination workspace",p.dim,14.0,0,true)

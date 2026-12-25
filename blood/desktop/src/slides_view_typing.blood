@@ -84,7 +84,7 @@ fn Slides.is_in_text(d: Slides, at: (f64,f64)) -> bool {
 fn is_word(c: u32) -> bool { c == '\'' || c == '_' || c == 0x2019 || std.text.Char.check(c) is .Some(own) && std.text.is_alphanumeric(own) }
 
 /// The word around a place, if there is one.
-fn word_at(text: str, at: u64) -> Option<(u64,u64)> {
+fn slide_word_at(text: str, at: u64) -> Option<(u64,u64)> {
     let (from,to): (u64,u64) = (0,0)
     let i: u64 = 0
     while i < text.len() {
@@ -232,7 +232,7 @@ fn Slides.press_text(mut d: Slides, at: (f64,f64), clicks: u32, shift: bool) {
         let byte = t.text.floor_char_boundary(std.num.min(found,t.text.len()))
         t.focus = byte
         if !shift { t.anchor = byte }
-        if clicks == 2 && word_at(t.text,byte) is .Some(word) { t.anchor = word.0; t.focus = word.1 }
+        if clicks == 2 && slide_word_at(t.text,byte) is .Some(word) { t.anchor = word.0; t.focus = word.1 }
         if clicks > 2 { let (a,b) = paragraph_at(t.text,byte); t.anchor = a; t.focus = b }
         t.letters = false
         t.goal = .None
@@ -383,7 +383,7 @@ fn Slides.format(mut d: Slides, move fields: std.json.Value) {
     }
     let (from,to) = t.span()
     if from == to {
-        if word_at(t.text,from) is .Some(word) { from = word.0; to = word.1 }
+        if slide_word_at(t.text,from) is .Some(word) { from = word.0; to = word.1 }
         else { let (a,b) = paragraph_at(t.text,from); from = a; to = b }
     }
     d.ask(.Words { slide: d.current.clone(), typed: t.typed(), span: slide_files.Span { from, to }, format: .Some(fields), at: d.place() })

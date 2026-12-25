@@ -10,7 +10,7 @@ const NAMES =
 arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug
 cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down
 chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help
-circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy
+circle-dashed circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy
 corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis
 ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json
 file-pen file-plus file-search file-spreadsheet file-text file-video flag flask-conical folder folder-input folder-open
@@ -20,7 +20,7 @@ layout-grid layout-template lightbulb link list list-checks list-filter list-ord
 log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon
 mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip
 pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2
-refresh-ccw rotate-ccw rotate-cw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes
+refresh-ccw rotate-ccw rotate-cw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes shield-alert
 share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check
 square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2
 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock

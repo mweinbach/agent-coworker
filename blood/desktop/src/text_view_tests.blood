@@ -180,7 +180,8 @@ test "pictures of a document are asked for once, and those outside the project n
         s.settle_text()
         let _ = s.text_turn()
         assert s.effects.len() == 1 && s.effects[0] is .File { .. }
-        s.resolve_fixture_jobs()
+        let kit = PictureFonts { letters: [] }
+        let _ = s.resolve_fixture_jobs(mut kit)
         s.settle_text()
         assert s.preview.text.layout.shapes.len() == 1 && s.preview.text.layout.shapes[0].h == 20.0
         let .File { id, .. } = s.effects[0] else { return }

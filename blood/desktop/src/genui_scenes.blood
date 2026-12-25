@@ -1,0 +1,228 @@
+/// `ui` blocks for pictures and tests.
+namespace desktop
+
+const GENUI_SCENES: str = """
+genui
+genui-streaming
+genui-controls
+genui-date
+genui-data
+genui-words
+genui-card
+genui-toggle
+genui-svg
+genui-broken
+"""
+
+fn State.genui_scene(mut s: State, name: str) -> bool {
+    match name {
+        "genui" => s.sample_chat("GenUI demo","Canary rollout planner",PLANNER_QUESTION,ROLLOUT_PLANNER)
+        "genui-streaming" => {
+            s.feed = Feed {}
+            s.title = "Canary rollout planner"
+            s.feed.record("a","q",.User,"You",PLANNER_QUESTION,"",true)
+            s.running = "a"
+            s.feed.stream("a","m",.Agent,ROLLOUT_PLANNER[..ROLLOUT_PLANNER.floor_char_boundary(ROLLOUT_PLANNER.len()*3/5)])
+        }
+        "genui-date" => s.sample_chat("GenUI demo","Release day","When should we release?",DAY_PICKER)
+        "genui-controls" => s.sample_chat("GenUI demo","Release settings","Let me set up the release.",EVERY_CONTROL)
+        "genui-data" => s.sample_chat("GenUI demo","Service health","How are the services doing?",EVERY_CHART)
+        "genui-words" => s.sample_chat("GenUI demo","Launch plan","What is the plan?",EVERY_TEXT)
+        "genui-card" => s.sample_chat("GenUI demo","Launch readiness","Are we ready?",READY_CARD)
+        "genui-toggle" => s.sample_chat("GenUI demo","Review checklist","What is left to do?",TOGGLE_CARD)
+        "genui-svg" => s.sample_chat("GenUI demo","Requests","Draw the requests by region.",DRAWING)
+        "genui-broken" => s.sample_chat("GenUI demo","Costs","What does it cost?",BROKEN_VIEW)
+        _ => return false
+    }
+    true
+}
+
+priv const PLANNER_QUESTION: str = "Give me an interactive rollout planner for v2.4 with checks, diff, and traffic split."
+
+/// The same reply as in `crates/cowork-desktop/examples/genui-demo`.
+const ROLLOUT_PLANNER: str = r##"Here is an interactive rollout planner built directly with inline native GenUI blocks. Every control keeps its state as you toggle light and dark mode.
+
+```ui
+const [batch, setBatch] = useState(2)
+const [canaryPct, setCanaryPct] = useState(25)
+const [checks, setChecks] = useState([true, false, false])
+const toggle = (i) => setChecks(checks.map((v, j) => (j === i ? !v : v)))
+const done = checks.filter(Boolean).length
+
+const barW = 420
+const fillW = Math.round((barW * canaryPct) / 100)
+const stablePct = 100 - canaryPct
+
+<Stack gap="md">
+  <Grid cols={3} gap="sm">
+    <Stat label="Canary share" value={`${canaryPct}%`} hint={`${stablePct}% stable`} tone="accent" />
+    <Stat label="Wave size" value={`${batch * 12}k`} hint={`${batch} regional batches`} />
+    <Stat label="Checks complete" value={`${done} / ${checks.length}`} tone={done === checks.length ? "success" : "info"} />
+  </Grid>
+
+  <Grid cols={2} gap="md">
+    <Card title="Canary rollout" subtitle="Progressive exposure with automatic rollback" badge="Recommended" accent="success">
+      <Stack gap="sm">
+        <Slider label="Traffic routed to v2.4" value={canaryPct} min={5} max={100} step={5} valueText={`${canaryPct}%`} onChange={setCanaryPct} />
+        <Stepper label="Regional batches" value={batch} min={1} max={8} onChange={setBatch} />
+        <svg viewBox="0 0 420 56" width={420} height={56} caption="Live split updates with your theme">
+          <rect x="0" y="14" width={barW} height="18" rx="9" fill={theme.well} stroke={theme.border} strokeWidth="1" />
+          <rect x="0" y="14" width={Math.max(18, fillW)} height="18" rx="9" fill={theme.accent} />
+          <text x="0" y="49" fontSize="11" fill={theme.muted}>v2.4 canary ({canaryPct}%)</text>
+          <text x="420" y="49" fontSize="11" textAnchor="end" fill={theme.muted}>v2.3 stable ({stablePct}%)</text>
+        </svg>
+      </Stack>
+    </Card>
+
+    <Card title="Launch checklist" subtitle="Early checks stay interactive mid-stream" accent="info">
+      <Stack gap="sm">
+        <Progress value={done} max={checks.length} label="Readiness" showValue />
+        <Checkbox label="Verify synthetic checkout trace" checked={checks[0]} onChange={() => toggle(0)} />
+        <Checkbox label="Confirm error budget above 99.9%" checked={checks[1]} onChange={() => toggle(1)} />
+        <Checkbox label="Pin rollback image digest" checked={checks[2]} onChange={() => toggle(2)} />
+        <Disclosure title="Rollback thresholds">
+          <Stack gap="xs">
+            <KeyValue label="5xx rate" value="> 0.5% for 2 min" tone="danger" />
+            <KeyValue label="P95 latency" value="> 250 ms" tone="warning" />
+          </Stack>
+        </Disclosure>
+      </Stack>
+    </Card>
+  </Grid>
+
+  <Tabs defaultValue="diff">
+    <Tab label="Release note diff" value="diff">
+      <Diff
+        before="Canary traffic starts at 10% for one region and promotes manually after 24 hours."
+        after="Canary traffic starts at 25% across two regional batches and promotes automatically when SLOs hold for 2 hours."
+      />
+    </Tab>
+    <Tab label="Latency trend" value="chart">
+      <Chart
+        title="Canary P95 latency"
+        kind="line"
+        unit="ms"
+        labels={["T+0", "T+15m", "T+30m", "T+45m", "T+60m"]}
+        series={[
+          { name: "v2.4", values: [212, 198, 189, 184, 179] },
+          { name: "v2.3", values: [218, 221, 215, 219, 214] },
+        ]}
+        target={250}
+      />
+    </Tab>
+  </Tabs>
+
+  <Chart
+    title="Request volume by wave"
+    kind="bar"
+    unit="req/s"
+    labels={["Mon", "Tue", "Wed", "Thu", "Fri"]}
+    series={[
+      { name: "Canary", values: [420, 680, 950, 1240, 1580] },
+      { name: "Baseline", values: [3100, 2940, 2720, 2410, 2090] },
+    ]}
+  />
+
+  <Button variant="primary" prompt={`Start the canary at ${canaryPct}% across ${batch} regional batches.`} send>Start canary at {canaryPct}%</Button>
+</Stack>
+```"##
+
+const EVERY_CONTROL: str = r##"```ui
+const [name, setName] = useState("Checkout service")
+const [region, setRegion] = useState("eu")
+const [mode, setMode] = useState("auto")
+const [tags, setTags] = useState(["Payments", "Mobile"])
+const [quiet, setQuiet] = useState(true)
+const [hours, setHours] = useState([9, 17])
+const [stars, setStars] = useState(4)
+const [day, setDay] = useState("2026-03-18")
+const [notes, setNotes] = useState("")
+<Stack gap="md">
+  <SectionHeader title="Release settings" description="Changes stay in this view until you send them." badge="Draft" />
+  <Grid cols={2} gap="md">
+    <Stack gap="sm">
+      <Input label="Service" value={name} onChange={setName} />
+      <Select label="Region" value={region} onChange={setRegion} options={[{ value: "eu", label: "Europe" }, { value: "us", label: "North America" }, { value: "ap", label: "Asia Pacific" }]} />
+      <DatePicker label="Release day" value={day} onChange={setDay} />
+      <TextArea label="Notes" value={notes} onChange={setNotes} placeholder="Anything the team should know" />
+    </Stack>
+    <Stack gap="sm">
+      <Segmented value={mode} onChange={setMode} options={["auto", "manual", "off"]} />
+      <Switch label="Quiet hours" hint="No releases while the team sleeps" checked={quiet} onChange={setQuiet} />
+      <RangeSlider label="Working hours" value={hours} min={0} max={24} onChange={setHours} valueText={`${hours[0]}:00 to ${hours[1]}:00`} disabled={!quiet} />
+      <Rating label="Confidence" value={stars} onChange={setStars} />
+    </Stack>
+  </Grid>
+  <RadioGroup label="Rollback" value="fast" options={[{ value: "fast", label: "At once", description: "All traffic returns to the old version" }, { value: "slow", label: "Step by step" }]} />
+  <Chips multiple value={tags} onChange={setTags} options={["Payments", "Mobile", "Search", "Emails", "Reports"]} />
+  <Accordion items={[{ title: "Who is told?", content: "Support and sales, an hour before." }, { title: "What if it fails?", content: "The old version takes over." }]} />
+  <Row gap="sm"><Button variant="primary" icon="check">Save</Button><Button>Compare</Button><Button variant="ghost">Cancel</Button><Button variant="danger" icon="trash-2">Delete</Button><Button disabled>Publish</Button></Row>
+</Stack>
+```"##
+
+const DAY_PICKER: str = r##"```ui
+const [day, setDay] = useState("2026-03-18")
+<Row gap="md" align="start"><DatePicker inline value={day} onChange={setDay} min="2026-03-05" clearable /><Text>Release on {day || "no day yet"}</Text></Row>
+```"##
+
+const EVERY_CHART: str = r##"```ui
+const [sort, setSort] = useState("p95")
+const [open, setOpen] = useState(["src"])
+const [find, setFind] = useState("")
+<Stack gap="md">
+  <Table searchable copyCsv query={find} onSearch={setFind} sortable sortKey={sort} sortDir="desc" onSort={setSort} pageSize={3}
+    columns={[{ key: "service", label: "Service" }, { key: "p95", label: "P95", numeric: true }, { key: "state", label: "State" }, { key: "owner", label: "Owner" }]}
+    rows={[
+      { service: "checkout", p95: { value: "231 ms", tone: "warning" }, state: { value: "Watch", badge: true, tone: "warning" }, owner: "Payments" },
+      { service: "search", p95: "88 ms", state: { value: "Healthy", badge: true, tone: "success" }, owner: "Discovery" },
+      { service: "mail", p95: "412 ms", state: { value: "Failing", badge: true, tone: "danger" }, owner: "Messaging", _tone: "danger" },
+      { service: "login", p95: "61 ms", state: { value: "Healthy", badge: true, tone: "success" }, owner: "Accounts" },
+    ]} />
+  <Grid cols={3} gap="md">
+    <Donut centerValue="1.2k" centerLabel="requests" segments={[{ label: "Europe", value: 540 }, { label: "Americas", value: 410 }, { label: "Asia", value: 250 }]} />
+    <Row gap="md"><Gauge value={72} label="Capacity" /><Gauge value={96} label="Disk" tone="danger" /></Row>
+    <Stack gap="sm"><Sparkline values={[4, 6, 5, 9, 8, 12, 11, 15]} kind="area" /><Sparkline values={[4, 6, 5, 9, 8, 12, 11, 15]} kind="bar" tone="success" /><Sparkline values={[9, 7, 8, 5, 6, 4]} target={5} tone="warning" /></Stack>
+  </Grid>
+  <Progress label="Budget" valueText="$8.4k of $12k" max={12} segments={[{ label: "Compute", value: 5 }, { label: "Storage", value: 2.2 }, { label: "Network", value: 1.2 }]} showValue />
+  <Steps items={["Build", { label: "Canary", description: "25% of traffic" }, "Everyone"]} current={1} />
+  <Grid cols={2} gap="md">
+    <Timeline items={[{ title: "Build finished", time: "09:12", status: "done", body: "All 1,204 tests passed." }, { title: "Canary started", time: "09:30", status: "active", badge: "25%" }, { title: "Everyone", time: "11:30", status: "pending" }]} />
+    <Tree expanded={open} selected="main" onToggle={(id) => setOpen(open.includes(id) ? open.filter((x) => x !== id) : [...open, id])} items={[{ id: "src", label: "src", children: [{ id: "main", label: "main.rs", detail: "4 KB" }, { id: "lib", label: "lib.rs", badge: "new", badgeTone: "success" }] }, { id: "docs", label: "docs", children: [{ id: "a", label: "a.md" }] }]} />
+  </Grid>
+  <CodeBlock title="deploy.sh" language="sh" lineNumbers code={"set -e\ncargo build --release\n./deploy --region eu"} />
+  <Terminal command="cargo test" output={"running 12 tests\ntest result: ok. 12 passed"} exitCode={0} />
+  <Row gap="md"><AvatarGroup items={[{ name: "Ada Lovelace", status: "online" }, { name: "Grace Hopper", tone: "accent" }, { name: "Alan Turing" }]} max={2} /><Avatar name="Ada Lovelace" status="busy" /><Kbd keys={["Cmd", "K"]} /><Spinner label="Checking" /><StatusDot label="Healthy" status="online" /><Badge tone="info">Beta</Badge></Row>
+  <Row gap="md" align="start"><QrCode value="https://example.com/release" size={120} caption="Open on a phone" /><Skeleton lines={3} width={240} /></Row>
+</Stack>
+```"##
+
+const EVERY_TEXT: str = r##"```ui
+<Stack gap="md">
+  <Heading level={1}>Launch plan</Heading>
+  <Text>The release goes to <strong>two regions</strong> first. It can be <em>stopped</em> with `Stop`, and the <Text tone="danger">error budget</Text> decides.</Text>
+  <Callout tone="warning" title="Needs a decision" body="The **backup region** has no capacity until Thursday." />
+  <Row gap="sm" align="center"><Well><Text>Build</Text></Well><Connector direction="right" label="then" /><Well><Text>Canary</Text></Well><Connector direction="right" dashed /><Well><Text>Everyone</Text></Well></Row>
+  <Diff before={"let a = 1\nlet b = 2"} after={"let a = 1\nlet b = 3"} />
+  <Formula code="\lambda = \frac{1}{\mu}" />
+  <EmptyState title="No incidents" description="Nothing happened this week." icon="success" />
+  <Handoff title="Vendor quote" type="table" summary="Two quotes, side by side." />
+</Stack>
+```"##
+
+const READY_CARD: str = r##"```genui
+const [ready,setReady] = useState(false)
+<Card><Heading>Launch readiness</Heading><Text>{ready ? 'Review complete' : 'Review before Friday'}</Text><Progress value={ready ? 100 : 82} max={100} /><Button onClick={() => setReady(!ready)}>{ready ? 'Reopen' : 'Mark reviewed'}</Button></Card>
+```"##
+
+const TOGGLE_CARD: str = r##"```genui
+const [ready,setReady] = useState(false)
+<Card><Heading>Review checklist</Heading><Checkbox checked={ready} onChange={setReady} label="Check the project dates" /><Text>{ready ? 'Reviewed' : 'Not reviewed'}</Text></Card>
+```"##
+
+const DRAWING: str = r##"```ui
+<svg width={510} height={154} viewBox="0 0 510 154" caption="Requests by region"><rect x="20" y="25" width="430" height="34" rx="12" fill={theme.success}/><rect x="20" y="83" width="306" height="34" rx="12" fill={theme.accent}/></svg>
+```"##
+
+const BROKEN_VIEW: str = r##"```ui
+<Card title="Costs">{prices.map((p) => <Text>{p}</Text>)}</Card>
+```"##

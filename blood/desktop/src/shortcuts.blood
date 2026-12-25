@@ -26,7 +26,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
         v.key(.Char { ch: 'i' },ui.Mods { cmd: true, opt: true },s.rail_toggle(f))
         v.key(.Char { ch: 'b' },shifted,s.rail_toggle(f))
     }
-    if s.screen is .Chat && s.widget.source == "" { v.key(.Char { ch: 'o' },shifted,.Attach) }
+    if s.screen is .Chat { v.key(.Char { ch: 'o' },shifted,.Attach) }
     // The presentation editor has keys of its own.
     if s.showing_slides() {}
     else if s.file_shown() {
@@ -64,7 +64,6 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     else if s.file_shown() && ((s.pdf_open() && s.pdf.doc[0].has_open()) || (s.text_open() && s.preview.text.has_open())) {}
     else if s.screen == .Preview { v.key(.Escape,ui.Mods {},if s.preview.layout.is_some() { .ReturnToEditor } else { .Rail(.Restore) }) }
     else if s.screen != .Chat { v.key(.Escape,ui.Mods {},.Navigate(.Chat)) }
-    else if s.widget.source != "" { v.key(.Escape,ui.Mods {},.EndWidget) }
 }
 
 test "the drawer closes when a sheet, project or screen is opened" {

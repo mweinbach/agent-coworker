@@ -15,15 +15,15 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     hairline(mut v,"record-line",p)
     v.col("record",ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0,16.0) }) { mut v =>
         v.col("text",ui.Box { gap: 2.0 }) { mut v =>
-            prose(mut v,"title","Change shortcut",p.text)
-            prose(mut v,"about","Global accelerator registered for summoning the Quick Chat window.",p.dim)
+            page_text(mut v,"title","Change shortcut",p.text)
+            page_text(mut v,"about","Global accelerator registered for summoning the Quick Chat window.",p.dim)
         }
         v.row("box",ui.Box { gap: 8.0, align: .Center }) { mut v =>
             shortcut_box(s,mut v,p,if v.vp().w < 560.0 { 180.0 } else { 260.0 })
             press(mut v,p,"usual","","Use default",.Soft,o.shortcut != USUAL_CHORD,.Set(.Shortcut(.Usual)))
             press(mut v,p,"clear","","Clear",.Quiet,o.shortcut != "",.Set(.Shortcut(.Clear)))
         }
-        prose(mut v,"help","Click the recorder and press a modifier combination. Press Escape to cancel or Backspace to clear.",p.dim)
+        page_text(mut v,"help","Click the recorder and press a modifier combination. Press Escape to cancel or Backspace to clear.",p.dim)
         if s.pages.shortcut.problem != "" { notice(mut v,p,"problem",.Bad,s.pages.shortcut.problem) { mut v => nothing(mut v) } }
     }
 

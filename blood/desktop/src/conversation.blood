@@ -1,107 +1,171 @@
+/// The transcript: the rows of [[Feed]] in a virtual list.
 namespace desktop
 
-fn conversation(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let at = s.feed.list.shown()
-    if s.loading { line(mut v,"Loading messages…",p.dim) }
-    if s.feed.skipped { line(mut v,"The transcript reached its display limit.",p.dim,13.0) }
-    v.list("transcript",ui.Box { h: .Fill, max_w: 768.0 },at) { mut v =>
-        for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
-            v.col_ix(i,ui.Box { gap: 5.0, min_h: 44.0, pad: ui.Insets.xy(4.0,10.0) }) { mut v =>
-                let row = s.feed.rows[i]
-                message(row,i,mut v,p,s.trace,s.generation)
-                if row.retryable && s.can_retry_tool() {
-                    let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
-                    action(mut v,p,"retry-tool","Ask to retry",.Soft,.RetryTool(move key))
-                }
-            }
+/// What the conversation remembers about how it is read.
+struct ChatView {
+    /// The copy button that says "Copied" now.
+    copied: str = "",
+    charts: Vec<(str,ChartLook)> = [],
+    comparison: Option<Comparison> = .None,
+    /// The picture that fills the window.
+    picture: Option<Look> = .None,
+    /// The row of the menu for @ and /, and the word for which the user closed it.
+    suggested: u64 = 0,
+    unwanted: str = "",
+    steers: Vec<Steer> = [],
+    unsent: Option<Unsent> = .None,
+    /// The message goes out when the connection is back.
+    send_next: bool = false,
+    /// The picture of all thinking orbs, instead of a chat.
+    orbs: bool = false,
+    /// The reply whose sources show beside the chat. Without one the tab has those of the whole chat.
+    sources: Option<RowKey> = .None,
+    /// What a helper was asked to do, and whether all of it shows.
+    asked: Vec<Block> = [], asked_text: str = "", asked_open: bool = false,
+}
+
+/// What only the conversation does.
+enum ChatAction {
+    /// The word "Copied" was there long enough.
+    CopySeen(str),
+    Chart(str,ChartEdit),
+    Compare { key: RowKey, part: u64 }, EndCompare, Differences,
+    /// Opens or closes a group of steps, a step, and the data of one.
+    Group(u64), Step(u64), Raw(u64), Split(u64,bool),
+    CopyStep { key: RowKey, raw: bool },
+    RetryTurn(u64),
+    Focus, EditLine(u64),
+    Suggest(bool), PickSuggestion(u64), TakeSuggestion, HideSuggestions,
+    Resend, DropUnsent,
+    Look(LookAction,Stage),
+    Live(LiveEdit),
+    /// The sources of the reply in a row, of all replies, and the page behind another mark.
+    Sources(u64), AllSources, Cited(str),
+    /// The transcript of a helper: the wheel, the way to its end, and its whole prompt.
+    HelperScroll(f32), HelperLatest, Prompt,
+}
+
+fn State.chat_action(mut s: State, move action: ChatAction) {
+    match move action {
+        .CopySeen(name) => {
+            if s.chat.copied == name { s.chat.copied = "" }
+            for h in mut s.helper { if h.chat.copied == name { h.chat.copied = "" } }
         }
-    }
-    v.on_input(transcript_event)
-    if s.running != "" { line(mut v,"Working…",p.accent,13.0) }
-    if !s.feed.follow {
-        v.row("follow",ui.Box { max_w: 768.0 }) { mut v =>
-            if at.first != 0 { action(mut v,p,"earlier","Earlier messages",.Soft,.More) }
-            v.space()
-            action(mut v,p,"latest","Jump to latest",.Soft,.Latest)
+        .Chart(key,edit) => {
+            for h in mut s.helper { h.chat.edit_chart(key,edit) }
+            s.chat.edit_chart(key,edit)
         }
+        .Compare { key, part } => s.open_comparison(key,part)
+        .Group(at) => s.fold(at,true)
+        .Step(at) => s.fold(at,false)
+        .Raw(at) => s.change_step(at,true,false)
+        .Split(at,on) => s.change_step(at,false,on)
+        .CopyStep { key, raw } => if s.same_row(key) && s.feed.rows[key.index].step is .Some(step) && step.detail is .Some(d) {
+            s.copy_request = .Some(if raw { d.raw.clone() } else { d.code_text.clone() })
+            s.chat.copied = copy_name(key,.Some(if raw { 1 } else { 0 }))
+        }
+        .RetryTurn(at) => s.retry_turn_at(at)
+        .Focus => {}
+        .EditLine(at) => s.edit_line(at)
+        .Suggest(down) => {
+            let n = s.suggestions().len()
+            if n > 0 { s.chat.suggested = if down { (s.chat.suggested+1) % n } else { (s.chat.suggested+n-1) % n } }
+        }
+        .PickSuggestion(at) => { s.chat.suggested = at; s.take_suggestion() }
+        .TakeSuggestion => s.take_suggestion()
+        .HideSuggestions => s.chat.unwanted = s.draft.value.clone()
+        .Resend => s.resend()
+        .DropUnsent => s.chat.unsent = .None
+        .Look(action,stage) => s.look(move action,stage)
+        .Live(edit) => s.live_action(move edit)
+        .Sources(at) => s.show_sources(at)
+        .AllSources => s.chat.sources = .None
+        .Cited(mark) => if s.popup.card == .Cited { s.popup.key = move mark }
+        .HelperScroll(dy) => for h in mut s.helper { h.feed.pan(dy) }
+        .HelperLatest => for h in mut s.helper { h.feed.follow = true; h.feed.settle() }
+        .Prompt => for h in mut s.helper { h.chat.asked_open = !h.chat.asked_open }
+        .EndCompare => s.chat.comparison = .None
+        .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }
     }
 }
 
-priv fn transcript_event(move e: ui.InputEvent) -> ui.Reply<Msg> {
+/// `room` is the width of the pane inside its padding.
+fn conversation(s: State, mut v: ui.View<Msg>, p: Paint, room: f32) {
+    let width = std.num.min(768.0,room)
+    if s.feed.rows.is_empty() && s.running == "" { v.col("empty",ui.Box { h: .Fill, justify: .Center }) { mut v => no_messages(s,mut v,p) }; return }
+    transcript(s,mut v,p,width)
+    if s.waits_for_words() { v.col("wait",ui.Box { max_w: 768.0 }) { mut v => working_row(mut v,p) } }
+}
+
+/// The rows of a feed, with the way back to its end.
+fn transcript(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let at = s.feed.list.shown()
+    if s.feed.skipped { line(mut v,"The transcript reached its display limit.",p.dim,13.0) }
+    let helper = s.is_helper()
+    v.stack("feed",ui.Box { h: .Fill, max_w: 768.0 }) { mut v =>
+        v.list("transcript",ui.Box { h: .Fill },at) { mut v =>
+            for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
+                let row = s.feed.rows[i]
+                // A row that another one draws, or that nobody sees, takes no room.
+                if row.hidden && row.head == i && row.group.count == 0 || row.is_step() && (row.head != i || row.group.count == 0) { v.col_ix(i,ui.Box { h: .Fixed { pt: 0.0 } }) { mut _v => }; continue }
+                v.col_ix(i,ui.Box { pad: ui.Insets { top: if i == 0 { 20.0 } else { 7.0 }, bottom: 7.0 } }) { mut v =>
+                    let day = s.feed.day_line(i)
+                    if day != "" { day_mark(mut v,p,day) }
+                    if row.is_step() { turn_activity(s,mut v,p,i,width); return }
+                    let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
+                    message(s,row,i,mut v,p,Prose { width, key: move key })
+                }
+                // The whole message is what the pointer is over, so that its buttons show. The wheel stops at the first handler.
+                v.on_input() { move e => transcript_event(move e,helper) }
+            }
+        }
+        v.on_input() { move e => transcript_event(move e,helper) }
+        latest_pill(s,mut v,p)
+    }
+}
+
+/// What stands in a chat without messages.
+priv fn no_messages(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let (picture,title,about) = if s.loading { ("circle-dashed","Loading chat","Restoring messages and reconnecting the session.") }
+        else if s.link is .Starting { ("circle-dashed","Reconnecting","Reconnecting automatically. Your draft is safe.") }
+        else if s.link is .Offline { ("message-square","Disconnected","Send a message or use Reconnect to continue.") }
+        else { ("message-square","No messages yet","Send a message to start.") }
+    empty_state(mut v,p,"none",picture,(title,about)) { mut v => nothing(mut v) }
+}
+
+priv fn transcript_event(move e: ui.InputEvent, helper: bool) -> ui.Reply<Msg> {
     match e.kind {
-        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        .Wheel { dy, .. } => .Send(if helper { .Chat(.HelperScroll(dy)) } else { .Scroll(dy) })
         _ => .Pass
     }
 }
 
-fn message(row: Row, ix: u64, mut v: ui.View<Msg>, p: Paint, trace: bool, generation: u64) {
-    let key = RowKey { index: ix, gen: generation, turn: row.turn.clone(), item: row.item.clone() }
-    if row.role is .User {
-        let bg = v.style(ui.Style { bg: .Some(p.select), radius: 12.0 })
-        v.col("person",ui.Box { style: bg, gap: 7.0, pad: ui.Insets.all(14.0) }) { mut v =>
-            paragraph(mut v,"message",shorten(row.text,8192),p.text,15.0)
-            view_actions(row,key,mut v,p)
-        }
-        return
-    }
-    if row.role is .Tool | .Reason {
-        action_icon(mut v,p,"details",if row.open != trace { "chevron-down" } else { "chevron-right" },row.label,.Muted,.Expand(ix))
-        if row.open == trace { return }
-        if row.details != "" { paragraph(mut v,"details",row.details,p.dim,13.0,2) }
-    } else if row.role is .Checklist | .Failure { line(mut v,row.label,p.accent,14.0,1) }
-    if row.blocks.is_empty() {
-        paragraph(mut v,"body",shorten(row.text,8192),if row.role is .Failure { p.danger } else { p.text },15.0)
-        view_actions(row,key,mut v,p)
-        return
-    }
-    for j in 0..std.num.min(row.blocks.len(),32) {
-        let b = row.blocks[j]
-        v.col_ix(j,ui.Box { gap: 6.0 }) { mut v =>
-            if b.report is .Some(g) {
-                report_panel(g,mut v,p)
-                if g is .Chart { .. } && row.role is .Agent {
-                    let figure = ChartKey { row: key.clone(), part: j, body: b.body.clone() }
-                    action(mut v,p,"enlarge","Enlarge visualization",.Soft,.InspectChart(move figure))
-                }
-                return
-            }
-            if b.kind == .Gen || b.tag == "svg" {
-                action(mut v,p,"show","Open interactive preview",.Accent,.Generate { row: ix, part: j })
-            }
-            render_block(b,mut v,p)
-            if b.kind is .Code | .Diff {
-                action(mut v,p,"copy-excerpt","Copy code",.Muted,.CopyCode { key: key.clone(), block: j })
-            }
-        }
-    }
-    if row.preview_end > 0 && row.preview_end < row.text.len() {
-        paragraph(mut v,"stream",shorten(row.text[row.preview_end..].trim_start(),8192),p.text,15.0)
-    }
-    view_actions(row,key,mut v,p)
+/// Whether a turn runs and nothing on the page shows it.
+fn State.waits_for_words(s: State) -> bool {
+    if s.running == "" { return false }
+    let .Some(i) = s.feed.last() else { return true }
+    !(s.feed.rows[i].is_step() || (s.feed.rows[i].role is .Agent && !s.feed.rows[i].finalized))
 }
 
-fn render_block(b: Block, mut v: ui.View<Msg>, p: Paint) {
-    match b.kind {
-        .Heading => paragraph(mut v,"h",shorten(b.body,2048),p.text,19.0,1)
-        .Bullet => paragraph(mut v,"li","•  ${shorten(b.body,2048)}",p.text,15.0)
-        .Quote | .Check => paragraph(mut v,"note",shorten(b.body,4096),p.dim)
-        .Code | .Gen | .Cells | .Diff => {
-            let style = surface(mut v,p,p.well,9.0)
-            v.col("code",ui.Box { gap: 7.0, pad: ui.Insets.all(13.0), style }) { mut v =>
-                if b.tag != "" { line(mut v,b.tag,p.dim,12.0,2) }
-                paragraph(mut v,"code",shorten(b.body,8192),p.text,13.0,2)
-            }
-        }
-        .Link => if project_attachment(b.tag) {
-            let title = std.path.file_name(b.tag) ?? b.tag.clone()
-            v.row("file",ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                action(mut v,p,"open","▧   ${shorten(title,65)}",.Soft,.ViewFile(b.tag.clone()))
-                line(mut v,"Project file",p.dim,12.0)
-            }
-        } else if safe_link(b.tag) {
-            action(mut v,p,"link","${shorten(b.body,65)}  ↗",.Accent,.OpenUrl(b.tag.clone()))
-        }
-        .Rule => rule(mut v,"divider",p)
-        _ => paragraph(mut v,"body",shorten(b.body,8192),p.text,15.0)
+priv fn message(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, how: Prose) {
+    match row.role {
+        .User => { user_bubble(s,row,mut v,p,how); return }
+        .Failure => { failure_card(s,row,at,mut v,p,how.key,how.width); return }
+        .Checklist => { plan_card(row,mut v,p,how.width); return }
+        .Note => { note_row(row,mut v,p); return }
+        _ => {}
     }
+    if row.blocks.is_empty() && row.tail.is_empty() { set_text(mut v,"body",shorten(row.text,8192),p.body(),how.width) }
+    else {
+        let shown = std.num.min(row.blocks.len(),MAX_BLOCKS)
+        prose(s,mut v,p,row.blocks,0,shown,how,p.body())
+        if row.blocks.len() <= MAX_BLOCKS && !row.tail.is_empty() {
+            if shown > 0 { spacer(mut v,"gap-tail",10.0) }
+            prose(s,mut v,p,row.tail,0,std.num.min(row.tail.len(),MAX_BLOCKS),Prose { width: how.width, key: how.key.clone(), first: shown, live: true },p.body())
+        }
+    }
+    below_reply(s,row,at,mut v,p,how.key)
 }
+
+/// A reply with more blocks than this offers the rest in the reader, so that one row never slows down the list.
+const MAX_BLOCKS: u64 = 160

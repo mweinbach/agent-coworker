@@ -14,7 +14,7 @@ const FILE_MIN: f32 = 340.0
 const CHAT_MIN: f32 = 300.0
 
 @derive(Eq)
-enum RailTab { Files, Context, Sources, File(str) }
+enum RailTab { Files, Context, Sources, Agent { id: str, name: str }, File(str) }
 
 /// The widths of the parts, in points. A part that doesn't show has none.
 @derive(Copy)
@@ -30,13 +30,14 @@ fn State.frame(s: State, w: f32) -> Frame {
     let shows = s.files_open && s.has_rail() && (s.screen == .Chat || (s.screen == .Preview && !file))
     if !shows { return Frame { narrow, side, rail: 0.0, page: left, file_fills: false } }
     if narrow || (file && left < CHAT_MIN+FILE_MIN+1.0) { return Frame { narrow, side, rail: 0.0, page: left, file_fills: file } }
+    let least = if s.chrome.tab is .Agent { .. } { std.num.max(HELPER_WIDTH,s.chrome.rail_width) } else { s.chrome.rail_width }
     let rail = if file { std.num.clamp(if s.chrome.file_width > 0.0 { s.chrome.file_width } else { left*0.623 },FILE_MIN,left-CHAT_MIN-1.0) }
-        else { std.num.clamp(s.chrome.rail_width,RAIL_MIN,std.num.max(RAIL_MIN,std.num.min(RAIL_MAX,left-CHAT_MIN-20.0))) }
+        else { std.num.clamp(least,RAIL_MIN,std.num.max(RAIL_MIN,std.num.min(RAIL_MAX,left-CHAT_MIN-20.0))) }
     Frame { narrow, side, rail, page: left-rail-1.0, file_fills: false }
 }
 
-/// Whether there is anything for the right column. A chat without a project has only its context.
-fn State.has_rail(s: State) -> bool { s.mode == .Main && s.root != "" && !s.choosing_first_project && s.widget.source == "" && s.screen is .Chat | .Preview }
+/// Whether there is anything for the right column. The small windows only show a helper in it.
+fn State.has_rail(s: State) -> bool { (s.mode == .Main || s.chrome.tab is .Agent { .. }) && s.root != "" && !s.choosing_first_project && s.screen is .Chat | .Preview }
 
 /// The width that the open file has.
 fn State.file_width(s: State, w: f32) -> f32 {
@@ -53,11 +54,11 @@ fn State.file_shown(s: State) -> bool {
 fn State.showing_file(s: State, path: str) -> bool { s.open_path() == path && s.file_shown() }
 
 fn RailTab.label(t: RailTab) -> str {
-    match t { .Files => "Files", .Context => "Context", .Sources => "Sources & Plugins", .File(path) => std.path.file_name(path) ?? path.clone() }
+    match t { .Files => "Files", .Context => "Context", .Sources => "Sources & Plugins", .Agent { name, .. } => name.clone(), .File(path) => std.path.file_name(path) ?? path.clone() }
 }
 
 priv fn RailTab.picture(t: RailTab) -> (str,Hue) {
-    match t { .Files => ("side-folder",.Plain), .Context => ("side-right",.Plain), .Sources => ("globe",.Plain), .File(path) => file_icon(path) }
+    match t { .Files => ("side-folder",.Plain), .Context => ("side-right",.Plain), .Sources => ("globe",.Plain), .Agent { .. } => ("bot",.Plain), .File(path) => file_icon(path) }
 }
 
 enum RailAction { Show(RailTab), Close(RailTab), Width(f32), Maximize, Restore, Over(bool), Breakdown, Agent(str), Run(str) }
@@ -71,7 +72,7 @@ fn State.rail_action(mut s: State, move action: RailAction) {
         .Restore => { s.screen = .Chat; s.files_open = true }
         .Over(on) => { s.chrome.rail_over = on; if on { s.drawer = false; s.show_tab_contents() } }
         .Breakdown => s.chrome.breakdown = !s.chrome.breakdown
-        .Agent(id) => s.open_sheet(.Agent(id))
+        .Agent(id) => s.show_helper(id)
         .Run(id) => s.open_sheet(.Run(id))
     }
 }
@@ -86,7 +87,7 @@ priv fn State.show_tab(mut s: State, tab: RailTab) {
 }
 
 priv fn State.show_tab_contents(mut s: State) {
-    match s.chrome.tab { .Files => s.ensure_files(), .Context => s.ask_agents(), _ => {} }
+    match s.chrome.tab { .Files => s.ensure_files(), .Context => s.ask_agents(), .Agent { id, .. } => s.need_helper(id), _ => {} }
 }
 
 fn State.toggle_files(mut s: State) {
@@ -113,6 +114,7 @@ priv fn State.close_tab(mut s: State, tab: RailTab) {
 }
 
 fn State.remove_tab(mut s: State, tab: RailTab) {
+    if tab is .Agent { .. } { s.leave_helper() }
     if tab is .File(path) {
         let _ = s.chrome.parked.remove(path)
         s.forget_pages(path)
@@ -242,7 +244,7 @@ fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, over: bool) {
                 // Tabs get narrower together. The menu lists all open files too, for when even that is not enough.
                 let room = std.num.clamp((width-88.0)/s.chrome.rail.len().to_f32()-4.0,28.0,220.0)
                 v.row("strip",ui.Box { h: .Fill, align: .Center, gap: 4.0, style: v.style(ui.Style { clip_children: true }) }) { mut v => for i in 0..s.chrome.rail.len() { tab_pill(s,s.chrome.rail[i],i,room,mut v,q) } }
-                menu_button(mut v,q,s,"add-tab","plus","Open tab") { tab_menu(s) }
+                if s.mode == .Main { menu_button(mut v,q,s,"add-tab","plus","Open tab") { tab_menu(s) } }
                 glyph(mut v,q,"hide","side-right",if over { "Close sidebar" } else { "Hide sidebar" },!over,if over { .Rail(.Over(false)) } else { .Inspector })
             }
             hairline(mut v,"under-tabs",q)
@@ -250,6 +252,7 @@ fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, over: bool) {
                 .Files => file_tree(s,mut v,q)
                 .Context => context_tab(s,mut v,q)
                 .Sources => sources_tab(s,mut v,q)
+                .Agent { .. } => helper_tab(s,mut v,q,width)
                 .File(path) => if s.screen == .Preview && s.open_path() == path {
                     empty_state(mut v,q,"elsewhere","maximize-2",("This file is open in the main area.","")) { mut v => action(mut v,q,"here","Show it here",.Soft,.Rail(.Restore)) }
                 } else { file_pane(s,mut v,p) }
@@ -284,7 +287,7 @@ priv fn tab_menu(s: State) -> Vec<MenuItem> {
         MenuItem { label: "Files", icon: "side-folder", msg: .Rail(.Show(.Files)), checked: open.contains(.Files) },
         MenuItem { label: "Context", icon: "side-right", msg: .Rail(.Show(.Context)), checked: open.contains(.Context) },
     ]
-    if !s.sources().is_empty() || open.contains(.Sources) { items.push(MenuItem { label: "Sources & Plugins", icon: "globe", msg: .Rail(.Show(.Sources)), checked: open.contains(.Sources) }) }
+    if s.sources().count() > 0 || open.contains(.Sources) { items.push(MenuItem { label: "Sources & Plugins", icon: "globe", msg: .Rail(.Show(.Sources)), checked: open.contains(.Sources) }) }
     let first = true
     for tab in open {
         if tab is .File(path) {

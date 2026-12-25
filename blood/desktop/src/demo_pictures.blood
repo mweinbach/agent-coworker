@@ -1,0 +1,83 @@
+/// Pictures that the scenes show. No server runs, so this file has the answers.
+namespace desktop
+
+/// Answers what the page asks for, without a server. True when a picture came.
+fn State.resolve_pictures(mut s: State, mut kit: PictureFonts) -> bool {
+    s.ask_pictures()
+    let kept: Vec<Effect> = []
+    let asked = std.mem.take(mut s.effects)
+    for effect in move asked {
+        if effect is .File { id, path } && s.pending.get_cloned(id) is .Some(q) && q.method == PICTURE_METHOD {
+            let source = demo_picture(path)
+            s.got_file(id,if source == "" { 404 } else { 200 },std.bytes.of_str(source))
+        } else { kept.push(move effect) }
+    }
+    s.effects = move kept
+    if s.shots.jobs.is_empty() { return false }
+    s.shots.receive(draw_pictures(std.mem.take(mut s.shots.jobs),mut kit))
+    true
+}
+
+priv fn demo_picture(path: str) -> str {
+    for (name,source) in [("Cool.svg",COOL),("Warm.svg",WARM),("Neutral.svg",NEUTRAL),("e7771d5587d96605e4e19e105ad681f73746c3ace7b5a6002fb44409bf976b2f.png",TIMELINE)] {
+        if path.contains(name) { return source.clone() }
+    }
+    ""
+}
+
+priv const COOL: str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="256" viewBox="0 0 240 128">
+  <title>Cool dashboard color study</title>
+  <rect width="240" height="128" fill="#d7efea"/>
+  <rect x="18" y="13" width="204" height="102" rx="8" fill="#f5fcfa"/>
+  <circle cx="34" cy="28" r="4.5" fill="#147d70"/>
+  <rect x="44" y="26" width="50" height="4" rx="2" fill="#123f3c"/>
+  <rect x="181" y="23" width="28" height="10" rx="5" fill="#147d70"/>
+  <path d="M30 42H209 M30 99H151 M30 81H151 M30 63H151" stroke="#d7efea" fill="none"/>
+  <path d="M30 91L42 79L54 83L66 74L78 78L90 62L102 68L114 56L126 66L138 63L151 51V99H30Z" fill="#94ccc0" opacity=".3"/>
+  <path d="M30 91L42 79L54 83L66 74L78 78L90 62L102 68L114 56L126 66L138 63L151 51" stroke="#147d70" fill="none" stroke-width="2.5" stroke-linejoin="round"/>
+  <circle cx="151" cy="51" r="3" fill="#147d70"/>
+  <circle cx="188" cy="70" r="15" stroke="#d7efea" fill="none" stroke-width="7"/>
+  <path d="M188 55a15 15 0 1 1 -14 20" stroke="#147d70" fill="none" stroke-width="7" stroke-linecap="round"/>
+  <rect x="170" y="96" width="36" height="3" rx="1.5" fill="#94ccc0"/>
+</svg>"##
+
+priv const WARM: str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="256" viewBox="0 0 240 128">
+  <title>Warm dashboard color study</title>
+  <rect width="240" height="128" fill="#f8e5cb"/>
+  <rect x="18" y="13" width="204" height="102" rx="8" fill="#fff9f0"/>
+  <circle cx="34" cy="28" r="4.5" fill="#b65623"/>
+  <rect x="44" y="26" width="50" height="4" rx="2" fill="#613724"/>
+  <rect x="181" y="23" width="28" height="10" rx="5" fill="#b65623"/>
+  <path d="M30 42H209 M30 99H151 M30 81H151 M30 63H151" stroke="#f8e5cb" fill="none"/>
+  <path d="M30 91L42 79L54 83L66 74L78 78L90 62L102 68L114 56L126 66L138 63L151 51V99H30Z" fill="#f1b777" opacity=".3"/>
+  <path d="M30 91L42 79L54 83L66 74L78 78L90 62L102 68L114 56L126 66L138 63L151 51" stroke="#b65623" fill="none" stroke-width="2.5" stroke-linejoin="round"/>
+  <circle cx="151" cy="51" r="3" fill="#b65623"/>
+  <circle cx="188" cy="70" r="15" stroke="#f8e5cb" fill="none" stroke-width="7"/>
+  <path d="M188 55a15 15 0 1 1 -14 20" stroke="#b65623" fill="none" stroke-width="7" stroke-linecap="round"/>
+  <rect x="170" y="96" width="36" height="3" rx="1.5" fill="#f1b777"/>
+</svg>"##
+
+priv const NEUTRAL: str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="256" viewBox="0 0 240 128">
+  <title>Neutral dashboard color study</title>
+  <rect width="240" height="128" fill="#e2e6f2"/>
+  <rect x="18" y="13" width="204" height="102" rx="8" fill="#f9faff"/>
+  <circle cx="34" cy="28" r="4.5" fill="#5d70b7"/>
+  <rect x="44" y="26" width="50" height="4" rx="2" fill="#303a62"/>
+  <rect x="181" y="23" width="28" height="10" rx="5" fill="#5d70b7"/>
+  <path d="M30 42H209 M30 99H151 M30 81H151 M30 63H151" stroke="#e2e6f2" fill="none"/>
+  <path d="M30 91L42 79L54 83L66 74L78 78L90 62L102 68L114 56L126 66L138 63L151 51V99H30Z" fill="#a3b0d2" opacity=".3"/>
+  <path d="M30 91L42 79L54 83L66 74L78 78L90 62L102 68L114 56L126 66L138 63L151 51" stroke="#5d70b7" fill="none" stroke-width="2.5" stroke-linejoin="round"/>
+  <circle cx="151" cy="51" r="3" fill="#5d70b7"/>
+  <circle cx="188" cy="70" r="15" stroke="#e2e6f2" fill="none" stroke-width="7"/>
+  <path d="M188 55a15 15 0 1 1 -14 20" stroke="#5d70b7" fill="none" stroke-width="7" stroke-linecap="round"/>
+  <rect x="170" y="96" width="36" height="3" rx="1.5" fill="#a3b0d2"/>
+</svg>"##
+
+priv const TIMELINE: str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="960" height="300" viewBox="0 0 960 300" font-family="sans-serif">
+  <rect width="960" height="300" fill="#ffffff"/>
+  <g stroke="#e4e2dc"><path d="M170 40V250 M320 40V250 M470 40V250 M620 40V250 M770 40V250 M920 40V250"/></g>
+  <g fill="#6f6d66" font-size="16" text-anchor="middle"><text x="170" y="280">0</text><text x="320" y="280">2</text><text x="470" y="280">4</text><text x="620" y="280">6</text><text x="770" y="280">8</text><text x="920" y="280">10</text></g>
+  <g fill="#1f1e1d" font-size="18" text-anchor="end"><text x="155" y="96">Alder Studio</text><text x="155" y="196">Finch Films</text></g>
+  <rect x="170" y="66" width="750" height="48" rx="6" fill="#b9b6ac"/><rect x="170" y="166" width="375" height="48" rx="6" fill="#c8643c"/>
+  <g fill="#ffffff" font-size="16"><text x="186" y="96">10 business days</text><text x="186" y="196">5 business days</text></g>
+</svg>"##

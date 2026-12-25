@@ -11,7 +11,7 @@ fn ask_first(title: str, about: str, label: str, danger: bool, move yes: Msg) ->
 
 fn question_dialog(mut v: ui.View<Msg>, p: Paint, q: Question) {
     dialog(mut v,p,"confirm",q.title,440.0,|| -> Msg { .Set(.Answer(false)) }) { mut v,p =>
-        prose(mut v,"about",q.about,p.dim)
+        page_text(mut v,"about",q.about,p.dim)
         dialog_answer(mut v,p,q.label,if q.danger { .Danger } else { .Primary },true,.Set(.Answer(true)),.Set(.Answer(false)))
     }
 }
@@ -46,7 +46,7 @@ fn secret_field(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, 
 }
 
 /// A select with (value, label) pairs. A value that is not among them shows as it is.
-fn pick(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, options: [(str,str)], value: str, width: f32, make: |str| -> Msg) {
+fn select_box(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, options: [(str,str)], value: str, width: f32, make: |str| -> Msg) {
     let shown = value.clone()
     for (id,name) in options { if id == value { shown = name.clone() } }
     choice_box(mut v,p,s,key,label,shown,width) {
@@ -57,7 +57,7 @@ fn pick(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, options: 
 }
 
 /// A box to tick, with its name.
-fn check_box(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Flip, move msg: Msg) {
+fn tick_row(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Flip, move msg: Msg) {
     let on = state.on
     let enabled = state.can
     let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0, hover_bg: if enabled { .Some(p.hover) } else { .None }, opacity: if enabled { 1.0 } else { 0.4 } })
@@ -108,7 +108,7 @@ fn list_search(s: State, mut v: ui.View<Msg>, p: Paint, name: str, hint: str, wi
 }
 
 /// Whether one of the texts has all of what was typed.
-fn found_in(words: str, texts: [str]) -> bool {
+fn search_hits(words: str, texts: [str]) -> bool {
     let q = words.trim().lower()
     q == "" || texts.any(|t| t.lower().contains(q))
 }
@@ -141,7 +141,7 @@ fn item_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Ve
         monogram(mut v,p,"mark",name)
         v.col("text",ui.Box { gap: 2.0 }) { mut v =>
             name_flow(mut v,p,name,marks,width)
-            if about != "" { prose(mut v,"about",about,p.dim) }
+            if about != "" { page_text(mut v,"about",about,p.dim) }
         }
     }
     v.row("controls",ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { left: if below { 44.0 } else { 0.0 } } }) { mut v => controls(mut v) }
@@ -179,12 +179,12 @@ fn monogram(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
     let style = v.style(ui.Style { bg: .Some(if h%5 == 0 { p.soft } else { p.tint(ink,0.14) }), radius: 8.0 })
     v.row(key,ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style, align: .Center, justify: .Center }) { mut v =>
         v.decorative()
-        caption(mut v,"letters",initials(name),ink,12.0,1,false)
+        caption(mut v,"letters",name_letters(name),ink,12.0,1,false)
     }
 }
 
 /// The first letters of the first two words.
-fn initials(name: str) -> str {
+fn name_letters(name: str) -> str {
     let out = ""
     let words: Vec<str> = []
     for w in std.text.replace(std.text.replace(name,"-"," "),"_"," ").split(" ") { if w.trim() != "" { words.push(w.trim()) } }
@@ -200,7 +200,7 @@ priv fn first_letter(word: str) -> str {
 }
 
 test "initials and typed forms" {
-    assert initials("Claude Code") == "CC" && initials("google") == "G" && initials("é") == "É" && initials(" ") == "?"
+    assert name_letters("Claude Code") == "CC" && name_letters("google") == "G" && name_letters("é") == "É" && name_letters(" ") == "?"
     let o = Pages {}
     o.fill("name","Ann")
     assert o.text("name") == "Ann" && !o.changed("name")

@@ -1,0 +1,182 @@
+/// The pop-ups of the composer: providers with their models, and the effort slider.
+namespace desktop
+
+const MODELS_WIDTH: f32 = 576.0
+const EFFORT_WIDTH: f32 = 280.0
+const FIND_HEIGHT: f32 = 40.0
+const MODEL_LIST: f32 = 308.0
+const MODEL_ROW: f32 = 32.0
+
+fn models_height(s: State) -> f32 { FIND_HEIGHT+MODEL_LIST+2.0+if s.efforts().is_empty() { 40.0 } else { effort_height() } }
+
+fn effort_height() -> f32 { 116.0 }
+
+fn model_find_key() -> ui.Id { in_window("popup").child("place").child("panel").child("find").child("text") }
+
+fn models_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let width = std.num.min(MODELS_WIDTH,v.vp().w-2.0*POPUP_EDGE)
+    if !s.providers.any({ x => x.ready }) {
+        v.col("none",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            line(mut v,"No configured models",p.text,14.0,1)
+            paragraph(mut v,"about","Connect a provider in Settings to choose a model.",p.dim)
+            v.row("open",ui.Box { justify: .End }) { mut v => action(mut v,p,"settings","Open Settings",.Primary,.Settings(.Models)) }
+        }
+        return
+    }
+    v.row("find",ui.Box { h: .Fixed { pt: FIND_HEIGHT }, align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+        symbol(mut v,"icon","search",15.0,p.dim)
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if s.picker.query.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
+        v.field("text","Search providers or models…",s.picker.query.value,ui.FieldSpec { style }) { move value => .Text { input: .FindModel, value: move value } }
+        v.on_key(.Down,ui.Mods {},.Model(.Move(true)))
+        v.on_key(.Up,ui.Mods {},.Model(.Move(false)))
+        v.on_key(.Enter,ui.Mods {},.Model(.Take))
+    }
+    hairline(mut v,"under-find",p)
+    v.row("both",ui.Box { h: .Fill }) { mut v =>
+        provider_rail(s,mut v,p,if width < 460.0 { width*0.37 } else { 188.0 },width < 460.0)
+        v.rect("between",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
+        model_list(s,mut v,p)
+    }
+    hairline(mut v,"over-effort",p)
+    if s.efforts().is_empty() {
+        let words = if s.model_at().is_some() { "Reasoning not configurable for this model" } else { "Choose a model to configure reasoning" }
+        v.row("fixed",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets.xy(14.0,0.0) }) { mut v => caption(mut v,"words",words,p.dim,13.0,0,true) }
+    } else { effort_card(s,mut v,p,width) }
+}
+
+priv fn provider_rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, narrow: bool) {
+    v.col("rail",ui.Box { w: .Fixed { pt: width }, h: .Fill, style: fill(mut v,p.tint(p.text,if p.dark { 0.03 } else { 0.024 })) }) { mut v =>
+        v.scroll("providers",ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.all(8.0) }) { mut v =>
+            let total: u64 = 0
+            let rows: Vec<(u64,u64)> = []
+            for k in 0..s.providers.len() {
+                if !s.providers[k].ready { continue }
+                let count: u64 = 0
+                for m in s.choices { if m.provider == s.providers[k].id { count += 1 } }
+                if count > 0 { rows.push((k,count)); total += count }
+            }
+            provider_row(mut v,p,"all",("","All providers",total),s.picker.provider == "",narrow)
+            for (k,count) in rows {
+                let x = s.providers[k]
+                provider_row(mut v,p,"of-$k",(x.id.clone(),x.name.clone(),count),s.picker.provider == x.id,narrow)
+            }
+        }
+        hairline(mut v,"over-manage",p)
+        v.col("foot",ui.Box { pad: ui.Insets.all(8.0) }) { mut v => action_icon(mut v,p,"manage","settings","Manage…",.Muted,.Settings(.Models)) }
+    }
+}
+
+priv fn provider_row(mut v: ui.View<Msg>, p: Paint, key: str, what: (str,str,u64), on: bool, narrow: bool) {
+    let (id,name,count) = what
+    let style = v.style(ui.Style {
+        bg: .Some(if on { p.tint(p.text,if p.dark { 0.12 } else { 0.08 }) } else { ui.Color.clear() }), radius: 8.0,
+        border: .Some(if on { p.edge } else { ui.Color.clear() }), border_w: 1.0,
+        hover_bg: .Some(if on { p.tint(p.text,0.14) } else { p.hover }), pressed_bg: .Some(p.pressed),
+    })
+    v.row(key,ui.Box { h: .Fixed { pt: MODEL_ROW }, align: .Center, gap: 8.0, pad: ui.Insets.xy(7.0,0.0), style }) { mut v =>
+        v.on_click(.Model(.Provider(id.clone())))
+        if !narrow { provider_mark(mut v,p,id,name) }
+        caption(mut v,"name",name,p.text,14.0,if on { 2 } else { 0 },true)
+        if !narrow { caption(mut v,"count","$count",if on { p.text } else { p.faint },12.0,0,false) }
+    }
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+}
+
+/// The initials of a provider in a tinted square.
+fn provider_mark(mut v: ui.View<Msg>, p: Paint, id: str, name: str) {
+    let ink = if id == "" { p.dim } else { hue(p,match id { "anthropic" | "claude-sdk" | "openai" | "codex" => .Accent, "bedrock" | "aws" => .Warning, "google" => .Plain, _ => .Info }) }
+    let style = v.style(ui.Style { bg: .Some(p.tint(ink,0.16)), radius: 5.0 })
+    v.row("mark",ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.decorative()
+        if id == "" { symbol(mut v,"icon","layout-grid",11.0,ink); return }
+        let initials = ""
+        for word in name.split(" ") { if initials.len() < 2 && word != "" { initials.push(std.text.ascii_upper_str(word[..word.floor_char_boundary(1)].clone())) } }
+        caption(mut v,"letters",initials,ink,if initials.len() > 1 { 9.0 } else { 11.0 },2,false)
+    }
+}
+
+priv fn model_list(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let rows = s.model_rows()
+    let headed = s.picker.provider == "" || !s.picker.query.value.trim_view().is_empty()
+    let current = s.model_at()
+    v.scroll("models",ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        if rows.is_empty() { empty_state(mut v,p,"none","search",("No matching models","Try another model or provider name."),nothing) }
+        for n in 0..rows.len() {
+            let i = rows[n]
+            let m = s.choices[i]
+            if headed && (n == 0 || s.choices[rows[n-1]].provider != m.provider) {
+                v.col("head-$i",ui.Box { pad: ui.Insets { left: 8.0, top: if n == 0 { 4.0 } else { 12.0 }, bottom: 4.0 } }) { mut v => line(mut v,s.provider_name(m.provider),p.dim,12.0,1) }
+            }
+            let on = current == .Some(i)
+            let lit = s.picker.chosen == i
+            let style = v.style(ui.Style { bg: .Some(if lit { p.pressed } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+            v.row("model-$i",ui.Box { h: .Fixed { pt: MODEL_ROW }, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0,0.0), style }) { mut v =>
+                v.on_click(.Model(.Use(i)))
+                caption(mut v,"name",m.label,p.text,14.0,if on { 1 } else { 0 },true)
+                if m.reasons { symbol(mut v,"thinks","lightbulb",13.5,if on { p.accent } else { p.faint }) }
+                if on { symbol(mut v,"check","check",14.0,p.text) } else { v.spacer("no-check",.Fixed { pt: 14.0 },.Fixed { pt: 1.0 }) }
+            }
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+        }
+    }
+}
+
+priv fn bar(mut c: ui.canvas.Ctx, from: f32, to: f32, ink: ui.Color, width: f32) {
+    c.line(ui.canvas.Pt.new(from,11.0),ui.canvas.Pt.new(to,11.0),ui.canvas.StrokeStyle { ink, width, caps: ui.CAP_ROUND })
+}
+
+/// The slider with its stops, their names and what the chosen one means.
+fn effort_card(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let levels = s.efforts()
+    let now = s.effort()
+    let n = levels.len()
+    if n == 0 { return }
+    let at: u64 = 0
+    for i in 0..n { if levels[i] == now { at = i } }
+    let (word,_) = effort_words(now)
+    let w = width-28.0
+    let inset: f32 = 7.0
+    let gap = if n > 1 { (w-2.0*inset)/(n-1).to_f32() } else { 0.0 }
+    v.col("effort",ui.Box { h: .Fixed { pt: effort_height() }, gap: 6.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 10.0, bottom: 12.0 } }) { mut v =>
+        v.row("title",ui.Box { h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+            caption(mut v,"name","Reasoning effort",p.text,14.0,1,true)
+            badge(mut v,p,"now",word)
+        }
+        v.stack("slider",ui.Box.fixed(w,22.0)) { mut v =>
+            v.canvas_static("track",ui.Size { w, h: 22.0 }) { mut c =>
+                let thumb = inset+at.to_f32()*gap
+                bar(mut c,2.0,w-2.0,p.tint(p.text,if p.dark { 0.13 } else { 0.10 }),4.0)
+                if at > 0 { bar(mut c,2.0,thumb,p.accent,4.0) }
+                for i in at+1..n { let x = inset+i.to_f32()*gap; bar(mut c,x,x+0.1,p.tint(p.text,if p.dark { 0.36 } else { 0.28 }),4.0) }
+                bar(mut c,thumb,thumb+0.1,p.accent,14.0)
+                bar(mut c,thumb,thumb+0.1,ui.Color.from_rgb(0xffffff,1.0),10.0)
+            }
+            let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.0,0), pad: ui.Insets.zero() })
+            v.button_box("action","Reasoning effort",.Fill,.Fill,style,.Model(.Step(true)))
+            v.describe(0u8,word)
+            v.on_drag() { e =>
+                if e.kind == .Cancel || n < 2 { return .None }
+                let near = std.f32.round(std.num.clamp((e.x-e.rect.x-inset)/gap,0.0,(n-1).to_f32())).to_u64()
+                if levels[near] == now { .None } else { .Some(.Model(.Effort(levels[near].clone()))) }
+            }
+            v.on_key(.Left,ui.Mods {},.Model(.Step(false)))
+            v.on_key(.Down,ui.Mods {},.Model(.Step(false)))
+            v.on_key(.Right,ui.Mods {},.Model(.Step(true)))
+            v.on_key(.Up,ui.Mods {},.Model(.Step(true)))
+        }
+        v.stack("names",ui.Box.fixed(w,18.0)) { mut v =>
+            for i in 0..n {
+                let (full,short) = effort_words(levels[i])
+                let wide = std.num.max(gap,40.0)
+                let x = if i == 0 { 3.0 } else if i+1 == n { w-wide-3.0 } else { inset+i.to_f32()*gap-wide/2.0 }
+                v.row("at-$i",ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: x } }) { mut v =>
+                    v.row("box",ui.Box { w: .Fixed { pt: wide }, h: .Fill, align: .Center, justify: if i == 0 { .Start } else if i+1 == n { .End } else { .Center } }) { mut v =>
+                        v.on_click(.Model(.Effort(levels[i].clone())))
+                        caption(mut v,"name",if n >= 5 { short } else { full },if i == at { p.text } else { p.dim },12.0,if i == at { 2 } else { 0 },false)
+                    }
+                }
+            }
+        }
+        caption(mut v,"about",effort_about(now),p.dim,13.0,0,false)
+    }
+}

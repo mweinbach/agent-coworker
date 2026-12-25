@@ -112,7 +112,7 @@ fn Slides.notes_key(mut d: Slides, key: ui.KeyIn, m: ui.Mods) {
 fn Slides.notes_press(mut d: Slides, at: u64, clicks: u32, extend: bool) {
     d.notes.move_to(at,extend)
     d.notes.dragging = clicks < 2
-    if clicks == 2 && word_at(d.notes.text,at) is .Some((a,b)) { d.notes.anchor = a; d.notes.focus = b }
+    if clicks == 2 && slide_word_at(d.notes.text,at) is .Some((a,b)) { d.notes.anchor = a; d.notes.focus = b }
     if clicks > 2 { let (a,b) = paragraph_at(d.notes.text,at); d.notes.anchor = a; d.notes.focus = b }
 }
 

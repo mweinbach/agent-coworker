@@ -26,7 +26,7 @@ priv const HIGHLIGHTS: [Swatch; 8] = [
 priv const FONTS: [str; 10] = ["Aptos","Arial","Calibri","Cambria","Courier New","Garamond","Georgia","Helvetica","Times New Roman","Verdana"]
 priv const SIZES: [u64; 14] = [8,9,10,11,12,14,16,18,20,24,28,36,48,72]
 const ZOOMS: [u64; 6] = [50,75,100,125,150,200]
-const TABLE_ROWS: u64 = 6
+const WORD_TABLE_ROWS: u64 = 6
 const TABLE_COLUMNS: u64 = 8
 
 @derive(Copy,Eq)
@@ -76,7 +76,7 @@ priv fn bar_item(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint, item: BarI
         }
         .Undo => if d.session.can_undo() { word_tool(mut v,p,"undo","undo-2","Undo",false,.Undo) } else { glyph_off(mut v,p,"undo","undo-2") }
         .Redo => if d.session.can_redo() { word_tool(mut v,p,"redo","redo-2","Redo",false,.Redo) } else { glyph_off(mut v,p,"redo","redo-2") }
-        .Style => bar_choice(mut v,p,s,"style","Paragraph style",capital(if look.style == "" { "Mixed" } else { look.style.clone() }),136.0) { style_rows(d) }
+        .Style => bar_choice(mut v,p,s,"style","Paragraph style",big_first(if look.style == "" { "Mixed" } else { look.style.clone() }),136.0) { style_rows(d) }
         .Font => bar_choice(mut v,p,s,"font","Font",look.font ?? "Mixed",112.0) { font_rows(d) }
         .Size => bar_choice(mut v,p,s,"size","Font size",if look.size is .Some(n) { point_words(n) } else { "–" },70.0) { size_rows(d) }
         .Bold => word_tool(mut v,p,"bold","bold","Bold",look.bold,.Toggle(.Bold))
@@ -131,7 +131,7 @@ priv fn bar_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str
 }
 
 /// Word stores the names of its own headings in small letters.
-priv fn capital(name: str) -> str {
+priv fn big_first(name: str) -> str {
     if name == "" { return "" }
     let end: u64 = 1
     while !name.is_char_boundary(end) { end += 1 }
@@ -148,7 +148,7 @@ priv fn align_icon(align: Option<doc_edit.Align>) -> str { match align { .Some(.
 
 priv fn style_rows(d: WordDoc) -> Vec<MenuItem> {
     let rows: Vec<MenuItem> = []
-    for style in d.styles { rows.push(MenuItem { label: capital(style.name), msg: .Word(.Style(style.name.clone())), checked: style.name == d.look.style }) }
+    for style in d.styles { rows.push(MenuItem { label: big_first(style.name), msg: .Word(.Style(style.name.clone())), checked: style.name == d.look.style }) }
     rows
 }
 
@@ -280,7 +280,7 @@ fn word_place(d: WordDoc) -> str {
 fn word_card_height(card: Card) -> f32 {
     match card {
         .WordColor | .WordHighlight => 12.0+MENU_ROW+6.0+22.0+(if card == .WordColor { 28.0 } else { 0.0 })+12.0
-        .WordTable => 12.0+22.0+TABLE_ROWS.to_f32()*21.0+10.0
+        .WordTable => 12.0+22.0+WORD_TABLE_ROWS.to_f32()*21.0+10.0
         _ => 0.0
     }
 }

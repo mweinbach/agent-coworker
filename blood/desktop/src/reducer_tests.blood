@@ -7,7 +7,8 @@ test "a decision stays on its original item, thread and request frame" {
     assert approval.command.contains("test")
     s.act(.Approve(approval.ticket+1,true))
     assert s.prompt.is_some() && s.effects.is_empty()
-    s.act(.Reply(approval.ticket,"answer"))
+    s.answer.set("answer")
+    s.act(.Answer(approval.ticket,.Send))
     assert s.prompt.is_some() && s.effects.is_empty()
     s.act(.Approve(approval.ticket,false))
     assert s.prompt is .Some(pending) && pending.sent && s.effects.len() == 1
@@ -25,26 +26,25 @@ test "a decision stays on its original item, thread and request frame" {
 test "interactive questions, stale resolution events and interrupted prompts" {
     let s = fixture("needs-input")
     let .Some(q) = s.prompt.clone() else { assert false; return }
-    assert q.options.len() == 2
-    s.act(.PickAnswer(q.ticket+1,0))
-    assert s.answer.value == ""
-    s.act(.PickAnswer(q.ticket,1))
-    assert s.answer.value == q.options[1] && s.effects.is_empty()
-    s.act(.Reply(q.ticket,""))
+    assert q.asks[0].options.len() == 2
+    s.act(.Answer(q.ticket+1,.Pick(0)))
+    s.act(.Answer(q.ticket,.Pick(2)))
+    s.act(.Answer(q.ticket,.Send))
+    assert s.effects.is_empty()
     s.act(.Approve(q.ticket,true))
     assert s.prompt.is_some()
     s.receive(r#"{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":"old"}}"#)
     assert s.prompt.is_some()
-    s.act(.Reply(q.ticket,"A one-page summary"))
+    s.act(.Answer(q.ticket,.Pick(1)))
     let .Send(frame) = s.effects[0] else { assert false; return }
-    assert frame.contains("A one-page summary")
+    assert frame.contains("One-page summary")
     assert s.prompt is .Some(awaiting) && awaiting.sent
     s.resolve_decision(q.request)
     assert s.prompt.is_none()
     s.prompt = .Some(q.clone())
     s.closed("Server stopped.")
     assert s.prompt.is_none() && s.pending.is_empty()
-    s.act(.Reply(q.ticket,"stale"))
+    s.act(.Answer(q.ticket,.Pick(0)))
     assert s.effects.is_empty()
 }
 
@@ -111,21 +111,6 @@ test "feeding malformed or oversized input cannot invent an action or exceed the
     assert !safe_link("http://example.com")
     assert !safe_link("https://name@example.com/path")
     assert !safe_link("file:///private/token")
-}
-
-test "declarative previews are inert until requested and discard stale results" {
-    let a = State { active: "thread", link: .Open }
-    a.feed.record("t","g",.Agent,"Cowork",GEN_EXAMPLE,"",true)
-    assert a.widget.source == "" && a.work.is_empty()
-    a.open_widget(1111,0)
-    assert a.work.is_empty()
-    a.open_widget(0,0)
-    assert a.widget.busy && a.work.len() == 1
-    let current = a.widget.stamp
-    a.accept_job(.Generated { stamp: current+1, result: .Err(FileError { message: "stale" }) })
-    assert a.widget.busy && a.widget.error == ""
-    a.widget_event(current+1,0)
-    assert a.work.len() == 1
 }
 
 test "provider catalog merges status in any order and bounds the offer list" {

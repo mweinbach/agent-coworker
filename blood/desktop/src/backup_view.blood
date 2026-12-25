@@ -61,7 +61,7 @@ priv fn snapshots(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
             badge(mut v,p,"count","$count")
         }
         search_field(mut v,p,"filter","Search snapshots...",b.filter,.BackupFilter)
-        if count == 0 { prose(mut v,"none",if b.loaded || b.request.is_none() { "No snapshots loaded." } else { "Loading snapshots…" },p.dim); return }
+        if count == 0 { page_text(mut v,"none",if b.loaded || b.request.is_none() { "No snapshots loaded." } else { "Loading snapshots…" },p.dim); return }
         let chosen: u64 = 0
         for i in 0..count { if b.selected == .Some(b.visible[i]) { chosen = i; break } }
         let start = chosen/BACKUP_PAGE_SIZE*BACKUP_PAGE_SIZE
@@ -108,7 +108,7 @@ priv fn snapshot_pane(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let b = s.backups
     let .Some(row) = b.current() else {
         v.col("pane",ui.Box { pad: ui.Insets.all(20.0) }) { mut v =>
-            if !b.loaded && b.request.is_some() { prose(mut v,"loading",b.progress(),p.dim,true); return }
+            if !b.loaded && b.request.is_some() { page_text(mut v,"loading",b.progress(),p.dim,true); return }
             let why = if b.filter.value.trim() != "" { "No snapshots match this search." }
                 else if !b.loaded { "Refresh to load the saved snapshots." }
                 else if b.enabled == .Some(false) { "Enable workspace backups to start saving recovery points." }
@@ -150,9 +150,9 @@ priv fn snapshot_pane(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
         if row.can_review(.DeleteCheckpoint) { buttons.push(("trash-2","Delete snapshot",.Soft,free,.Backup(.Review(stamp,.DeleteCheckpoint)))) }
         if row.can_review(.DeleteEntry) { buttons.push(("trash-2","Delete backup",.Soft,free,.Backup(.Review(stamp,.DeleteEntry)))) }
         if !buttons.is_empty() { button_flow(mut v,p,"actions",move buttons,width) }
-        if b.request.is_some() { prose(mut v,"busy",b.progress(),p.dim) }
+        if b.request.is_some() { page_text(mut v,"busy",b.progress(),p.dim) }
         if b.delta is .Some(d) { snapshot_changes(d,mut v,p) }
-        prose(mut v,"effect","Restoring overwrites modified workspace files with this snapshot while recording a safety checkpoint.",p.dim)
+        page_text(mut v,"effect","Restoring overwrites modified workspace files with this snapshot while recording a safety checkpoint.",p.dim)
     }
 }
 
@@ -192,7 +192,7 @@ fn backup_question(s: State, mut v: ui.View<Msg>, p: Paint) {
             "Delete backup")
     }
     dialog(mut v,p,"backup-review",title,440.0,|| -> Msg { .Backup(.Cancel(ticket)) }) { mut v,p =>
-        prose(mut v,"about",about,p.dim)
+        page_text(mut v,"about",about,p.dim)
         paragraph(mut v,"target","${row.title}\n${s.pages.local_time(row.date)}\n${r.workspace}",p.dim,13.0)
         dialog_answer(mut v,p,verb,.Danger,true,.Backup(.Confirm(ticket,r.op)),.Backup(.Cancel(ticket)))
     }

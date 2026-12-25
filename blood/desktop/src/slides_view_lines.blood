@@ -30,7 +30,7 @@ fn stand_ins(text: str) -> (str,Vec<u64>) {
     (out,at)
 }
 
-priv fn turned(t: drawing.Transform, x: f64, y: f64) -> (f64,f64) { (t.sx*x + t.kx*y, t.ky*x + t.sy*y) }
+priv fn turn_point(t: drawing.Transform, x: f64, y: f64) -> (f64,f64) { (t.sx*x + t.kx*y, t.ky*x + t.sy*y) }
 
 fn inks_of(ops: [drawing.Op], t: drawing.Transform, depth: u64, mut runs: u64, mut out: Vec<SlideInk>) {
     if depth > 32 { return }
@@ -54,7 +54,7 @@ fn inks_of(ops: [drawing.Op], t: drawing.Transform, depth: u64, mut runs: u64, m
                     let step = g.advance / chars.len().to_f64()
                     for n in 0..chars.len() {
                         let k = n.to_f64()
-                        out.push(SlideInk { c: chars[n], x: p.x, y: p.y, across: turned(t,1.0,0.0), up: turned(t,0.0,-1.0), size: run.size, from: k*step, to: (k+1.0)*step, run: runs })
+                        out.push(SlideInk { c: chars[n], x: p.x, y: p.y, across: turn_point(t,1.0,0.0), up: turn_point(t,0.0,-1.0), size: run.size, from: k*step, to: (k+1.0)*step, run: runs })
                     }
                 }
             }

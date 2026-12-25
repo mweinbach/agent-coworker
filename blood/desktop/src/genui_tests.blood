@@ -5,6 +5,8 @@ struct ChatWindow { w: ui.Scene<Msg>, host: ui.FakeShell }
 
 fn ChatWindow.new(mut s: State) -> ChatWindow needs { std.sys.Clock } {
     let d = ChatWindow { w: ui.Scene.open<Msg>(4096,1200.0,1700.0), host: ui.FakeShell {} }
+    // Panels and menus are in their places at once.
+    d.w.prefer(.Reduced)
     d.show(mut s)
     d
 }

@@ -123,7 +123,7 @@ priv fn run_case(name: str, o: PerfOptions) -> bool needs { PerfHost } {
         fields.push(("total_p95_us",number(percent(both,95)/1000)))
         fields.push(("total_max_us",number(percent(both,100)/1000)))
     }
-    std.sys.Stdio.write_out(std.bytes.of_str("${loose.object(fields).encode()}\n")) catch { _ => return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("${loose.object(fields).encode()}\n")) catch { std.sys.IoError { .. } => return false }
     if !o.gate { return true }
     let shown = if both.is_empty() { sorted } else { both }
     let over = over_budget(name,shown,percent(sorted,50),t.commits)
@@ -404,7 +404,7 @@ priv fn Rig.play(mut r: Rig, name: str, mut t: Samples, items: u64) needs { Perf
                 let _ = r.time(mut t) { mut r => r.input(.Resize { width: 1280.0-out.to_f32()*by, height: 820.0 }) }
             }
         }
-        "idle" => { r.start_long(); for _ in 0..240 { let _ = r.time(mut t) { mut r => {} } } }
+        "idle" => { r.start_long(); for _ in 0..240 { let _ = r.time(mut t) { mut _r => {} } } }
         "idle_with_bg_activity" => {
             r.start_long()
             let other = perf_chat(2)
@@ -419,7 +419,7 @@ priv fn Rig.play(mut r: Rig, name: str, mut t: Samples, items: u64) needs { Perf
             for _ in 0..6 {
                 let (first,turns) = (t.cpu.len(),t.turns.len())
                 let more = r.time(mut t) { mut r => r.act(if left { .Sidebar } else { .Inspector }) }
-                while more && t.cpu.len()-first < PERF_REST { more = r.time(mut t) { mut r => {} } }
+                while more && t.cpu.len()-first < PERF_REST { more = r.time(mut t) { mut _r => {} } }
                 let took: u64 = 0
                 for i in first..t.cpu.len() { took += t.cpu[i] }
                 t.rest.push(took)

@@ -1,0 +1,59 @@
+namespace desktop
+
+/// The frame that the screen shows at this time, in milliseconds.
+priv fn Pane.at(mut a: Pane, mut s: State, ms: u64) needs { ui.WindowHost } {
+    a.w.input_with(mut s,.Tick { now_ns: ms*1_000_000 },draw,on_scene)
+    let _ = a.w.step_with(s,mut a.sh,ui.OutlineText {},draw)
+}
+
+priv fn Pane.width(a: Pane, id: ui.Id) -> f32 { if a.w.rect_of(id) is .Some(r) { r.w } else { 0.0 } }
+
+test "the sidebar slides away and back with the page beside it, and jumps when motion is reduced" {
+    provide { ui.WindowHost } {
+        let s = frame_state()
+        let a = Pane.new(s)
+        a.w.prefer(.Full)
+        a.show(s)
+        let side = in_window("shell").child("side")
+        let full = a.width(side)
+        assert full > 100.0
+        s.act(.Sidebar)
+        a.show(s)
+        let last = full
+        for i in 1..=100 {
+            a.at(mut s,i*8)
+            let now = a.width(side)
+            assert now <= last
+            last = now
+        }
+        assert last == 0.0
+        s.act(.Sidebar)
+        a.show(s)
+        for i in 101..=106 { a.at(mut s,i*8) }
+        let now = a.width(side)
+        assert now > 0.0 && now < full
+        a.w.prefer(.Reduced)
+        a.show(s)
+        assert a.width(side) == full
+    }
+}
+
+test "a menu that opens or leaves takes no press from the page once it is closed" {
+    provide { ui.WindowHost } {
+        let s = frame_state()
+        let a = Pane.new(s)
+        a.w.prefer(.Full)
+        a.show(s)
+        let list = in_window("shell").child("side").child("pane").child("sidebar").child("navigation")
+        let row = list.child("project-${s.root}").child("tree").child("chats").child("chat-research")
+        let .Some(_) = a.press(mut s,row,RIGHT) else { return }
+        assert s.popup.is_open()
+        for i in 1..=60 { a.at(mut s,i*8) }
+        s.act(.Popup(.Close))
+        a.show(s)
+        a.at(mut s,488)
+        // The picture of the menu still fades here, above the row.
+        let .Some(_) = a.press(mut s,row,0u32) else { return }
+        assert s.active == "research" && !s.popup.is_open()
+    }
+}

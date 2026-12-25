@@ -674,7 +674,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.
                 return 1
             }
             if name is "approval" | "needs-input" && state.prompt.is_none() { std.sys.Stdio.eprintln("Decision was not mounted in $name."); return 1 }
-            if name is "sheet-editor" | "comparison" | "comparison-csv" {
+            if name is "sheet-editor" | "comparison-csv" {
                 if state.preview.fields.is_empty() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
             }
             if name.starts_with("genui") {

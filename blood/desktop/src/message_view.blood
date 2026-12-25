@@ -3,43 +3,36 @@ namespace desktop
 
 /// What the user wrote, at the right and as wide as its text.
 fn user_bubble(s: State, row: Row, mut v: ui.View<Msg>, p: Paint, how: Prose) {
+    let sent = sent_parts(row.text)
+    let width = std.num.min(552.0,how.width-28.0)
     v.col("person",ui.Box { align: .End, gap: 4.0 }) { mut v =>
         let style = v.style(ui.Style { bg: .Some(p.soft), radius: 16.0 })
-        v.col("bubble",ui.Box { w: .Hug, max_w: 580.0, style, pad: ui.Insets.xy(14.0,9.0) }) { mut v => user_text(s,mut v,p,shorten(row.text,8192),std.num.min(552.0,how.width-28.0)) }
+        v.col("bubble",ui.Box { w: .Hug, max_w: 580.0, gap: 8.0, style, pad: ui.Insets.xy(14.0,9.0) }) { mut v =>
+            if sent.about != "" { document_badge(mut v,p,sent.about) }
+            if sent.text != "" { user_text(s,mut v,p,shorten(sent.text,8192),width) }
+            sent_files(s,mut v,p,sent.files,row.files,width)
+        }
+        if sent.text == "" { return }
         let copied = s.chat.copied == copy_name(how.key,.None)
         v.row("below",ui.Box { w: .Hug, style: shows_on_hover(mut v,copied) }) { mut v => copy_chip(mut v,p,"copy","Copy",copied,.CopyText(how.key.clone())) }
     }
 }
 
-/// Code between backticks stands on a chip. Other marks stay as they were typed.
 priv fn user_text(s: State, mut v: ui.View<Msg>, p: Paint, text: str, width: f32) {
     let q = p.on(p.soft)
     let p = Paint { code: q.tint(q.text,0.10), ..q }
     let t = Type { height: 22.0, ..p.body() }
+    let names = if text.contains("@") { s.mention_names() } else { [] }
     let lines: Vec<Vec<Span>> = []
     let widest: f32 = 0.0
     for text in text.lines() {
-        let spans = code_spans(text)
+        let spans = sent_spans(text,names)
         widest = std.num.max(widest,natural_width(mut v,spans,t))
         lines.push(move spans)
     }
     v.col("message",ui.Box { w: .Fixed { pt: std.num.min(width,widest+1.0) } }) { mut v =>
         for i in 0..lines.len() { v.col_ix(i,ui.Box { min_h: t.height }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],t,std.num.min(width,widest+1.0)) } } }
     }
-}
-
-priv fn code_spans(text: str) -> Vec<Span> {
-    let spans: Vec<Span> = []
-    let from: u64 = 0
-    while from < text.len() {
-        let open = text.find_from("`",from) ?? text.len()
-        let close = if open+1 < text.len() { text.find_from("`",open+1) ?? text.len() } else { text.len() }
-        if close == text.len() || close == open+1 { spans.push(Span { text: text[from..].clone() }); break }
-        if open > from { spans.push(Span { text: text[from..open].clone() }) }
-        spans.push(Span { text: text[open+1..close].clone(), code: true })
-        from = close+1
-    }
-    spans
 }
 
 /// Style of what only shows while the pointer is over the message, or while it has something to say.

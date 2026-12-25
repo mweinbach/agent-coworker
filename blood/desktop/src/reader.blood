@@ -49,7 +49,7 @@ fn State.copy_reply(mut s: State, k: RowKey, part: Option<u64>) {
             s.copy_request = .Some(b.body.clone())
             s.chat.copied = copy_name(k,part)
         }
-    } else if row.text != "" { s.copy_request = .Some(row.text.clone()); s.chat.copied = copy_name(k,part) }
+    } else if row.text != "" { s.copy_request = .Some(if row.role is .User { sent_parts(row.text).text } else { row.text.clone() }); s.chat.copied = copy_name(k,part) }
 }
 
 fn full_reply(s: State, r: ReadMessage, mut v: ui.View<Msg>, p: Paint) {

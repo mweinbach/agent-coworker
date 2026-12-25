@@ -78,8 +78,9 @@ priv fn attached(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) -> f32 {
             v.row("row-$r",ui.Box { gap: 8.0 }) { mut v =>
                 for i in r*across..std.num.min(n,(r+1)*across) {
                     if i < s.attachments.len() {
-                        let name = std.path.file_name(s.attachments[i]) ?? s.attachments[i].clone()
-                        extra_card(mut v,p,"file-$i",each,("file-text",name,"File attachment"),.Detach(i))
+                        let path = s.attachments[i]
+                        let name = std.path.file_name(path) ?? path.clone()
+                        file_card(s,mut v,p,"file-$i",each,34.0,name,path) { mut v => remove_button(mut v,p,name,.Detach(i)) }
                     } else {
                         let m = s.references[i-s.attachments.len()]
                         extra_card(mut v,p,"mention-$i",each,if m.kind == "plugin" { ("plug",m.name,"Plugin") } else { ("sparkles",m.name,"Skill") },.Unmention(i-s.attachments.len()))
@@ -100,11 +101,15 @@ priv fn extra_card(mut v: ui.View<Msg>, p: Paint, key: str, width: f32, what: (s
             caption(mut v,"name",name,p.text,13.0,2,true)
             caption(mut v,"kind",kind,p.dim,13.0,0,true)
         }
-        let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), pad: ui.Insets.zero() })
-        v.stack("remove",ui.Box.fixed(24.0,24.0)) { mut v =>
-            v.button_box("action","Remove $name",.Fill,.Fill,quiet,move remove)
-            v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); symbol(mut v,"icon","x",13.0,p.dim) }
-        }
+        remove_button(mut v,p,name,move remove)
+    }
+}
+
+priv fn remove_button(mut v: ui.View<Msg>, p: Paint, name: str, move msg: Msg) {
+    let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), pad: ui.Insets.zero() })
+    v.stack("remove",ui.Box.fixed(24.0,24.0)) { mut v =>
+        v.button_box("action","Remove $name",.Fill,.Fill,quiet,move msg)
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); symbol(mut v,"icon","x",13.0,p.dim) }
     }
 }
 

@@ -131,6 +131,7 @@ fn State.ask_pictures(mut s: State) {
     if s.screen is .Chat {
         if s.chat.comparison is .Some(c) && c.handoff.picture is .Some(picture) { s.shots.need(picture.src) }
         s.ask_rows()
+        for path in s.attachments { s.shots.need(path) }
         for h in s.helper { s.shots.need_blocks(h.chat.asked,MAX_BLOCKS,s.dark) }
         s.with_helper() { h => h.ask_rows() }
     }
@@ -142,6 +143,7 @@ priv fn State.ask_rows(mut s: State) {
     let at = s.feed.list.shown()
     for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
         if s.feed.rows[i].is_step() { s.ask_steps(i); continue }
+        for path in s.feed.rows[i].files { s.shots.need(path) }
         s.shots.need_blocks(s.feed.rows[i].blocks,MAX_BLOCKS,s.dark)
         s.shots.need_blocks(s.feed.rows[i].tail,MAX_BLOCKS,s.dark)
     }

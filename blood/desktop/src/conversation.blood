@@ -42,6 +42,8 @@ enum ChatAction {
     /// The sources of the reply in a row, of all replies, and the page behind another mark.
     Sources(u64), AllSources, Cited(str),
     /// The transcript of a helper: the wheel, the way to its end, and its whole prompt.
+    /// Stops the turn, with or without its helpers.
+    Stop(bool),
     HelperScroll(f32), HelperLatest, Prompt,
 }
 
@@ -81,6 +83,7 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .Sources(at) => s.show_sources(at)
         .AllSources => s.chat.sources = .None
         .Cited(mark) => if s.popup.card == .Cited { s.popup.key = move mark }
+        .Stop(all) => { s.chrome.sheet = .None; s.stop_turn(all) }
         .HelperScroll(dy) => for h in mut s.helper { h.feed.pan(dy) }
         .HelperLatest => for h in mut s.helper { h.feed.follow = true; h.feed.settle() }
         .Prompt => for h in mut s.helper { h.chat.asked_open = !h.chat.asked_open }

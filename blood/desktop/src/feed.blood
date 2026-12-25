@@ -20,6 +20,8 @@ struct Feed {
     by_item: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     total: u64 = 0,
     skipped: bool = false,
+    /// The transcript of a helper, whose reports come in tags.
+    helper: bool = false,
     expanded: bool = false,
     version: u64 = 0,
     /// Developers see the notes of the server, and every group of steps starts open.
@@ -67,6 +69,8 @@ struct Row {
     label: str = "",
     text: str = "",
     details: str = "",
+    /// Where the files of a message are, while the app that sent it runs.
+    files: Vec<str> = [],
     /// The blocks that no later word changes, and while a reply streams, what comes after `preview_end`.
     blocks: Vec<Block> = [],
     tail: Vec<Block> = [],
@@ -226,7 +230,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
             f.record(turn,id,.User,"You",std.text.join(lines,"\n"),"",done)
         }
         "agentMessage" => {
-            f.record(turn,id,.Agent,"Cowork",without_marks(string(data,"text")),"",done)
+            f.record(turn,id,.Agent,"Cowork",without_marks(if f.helper { helper_words(string(data,"text")) } else { string(data,"text") }),"",done)
             if done { f.cite(turn,id,data) }
         }
         "reasoning" => f.record(turn,id,.Reason,"Thinking",string(data,"text"),"",done)

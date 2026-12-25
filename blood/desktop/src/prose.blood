@@ -13,6 +13,8 @@ struct Span {
     /// What a press opens: a web address or a file of the project.
     link: str = "",
     tint: Tint = .None,
+    /// The name of a skill or plugin after an @.
+    mention: bool = false,
 }
 
 /// What a word of a program is, for its colour.

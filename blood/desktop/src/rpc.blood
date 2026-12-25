@@ -149,7 +149,7 @@ fn State.start_turn(mut s: State) {
     o.push("threadId",loose.text(s.active))
     let parts: Vec<std.json.Value> = []
     if s.sending_text != "" || s.sending_files.is_empty() {
-        parts.push(loose.object([("type",loose.text("text")),("text",loose.text(s.sending_text))]))
+        parts.push(loose.object([("type",loose.text("text")),("text",loose.text(with_mentions(s.sending_text,s.sent_refs)))]))
     }
     for file in s.upload.parts { parts.push(file.clone()) }
     o.push("input",loose.list(parts))
@@ -194,10 +194,16 @@ fn State.retry(mut s: State) {
     s.send()
 }
 
+/// Stops the turn. Helpers that still work are asked about first.
 fn State.interrupt(mut s: State) {
+    if s.running != "" && s.upload.request == "" && s.busy_helpers() > 0 { s.open_sheet(.StopAll); return }
+    s.stop_turn(false)
+}
+
+fn State.stop_turn(mut s: State, helpers: bool) {
     if s.upload.request != "" { s.cancel_attachment_send(); return }
     if s.running == "" || s.active == "" { return }
-    let p = loose.object([("threadId",loose.text(s.active)),("turnId",loose.text(s.running))])
+    let p = loose.object([("threadId",loose.text(s.active)),("turnId",loose.text(s.running)),("includeSubagents",loose.flag(helpers))])
     let id = s.active.clone()
     s.ask("turn/interrupt",p,id)
 }
@@ -436,8 +442,9 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 s.load(p.thread)
             } else {
                 s.running = id.clone()
-                let body = attachment_note(s.sending_text,s.sending_files.view_of())
+                let body = attachment_note(with_mentions(s.sending_text,s.sent_refs),s.sending_files.view_of())
                 s.feed.record(id,token,.User,"You",body,"",true)
+                if s.feed.rows.len() > 0 { s.feed.rows[s.feed.rows.len()-1].files = s.sending_files.clone() }
                 s.feed.follow = true
                 s.feed.settle()
             }

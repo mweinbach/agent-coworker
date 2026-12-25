@@ -39,6 +39,8 @@ chat-offline
 helper
 helper-transcript
 helper-window
+stop-helpers
+sent-files
 """
 
 fn State.chat_scene(mut s: State, name: str) -> bool {
@@ -66,6 +68,16 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
             ] }
             s.act(.Rail(.Agent(if name == "helper" { "sub-shell-1" } else { "sub-settings-1" })))
             if name != "helper" { s.helper_transcript() }
+        }
+        "stop-helpers" => { let _ = s.chat_scene("helper-transcript"); s.act(.Interrupt) }
+        "sent-files" => {
+            s.feed = Feed {}
+            s.extensions.skills = [Extension { id: "slides", title: "slides", scope: "workspace", description: "Makes presentations.", enabled: true }]
+            s.feed.record("a","q",.User,"You","@slides Make five slides from `plan.md` and the numbers in the workbook.\n[Attached: Launch plan with a very long name for a file.md]\n[Attached: Budget 2026.xlsx]\n[Attached: Cool.svg]","",true)
+            s.feed.rows[0].files = ["/Example/Launch notes/plan.md","/Example/Launch notes/Budget 2026.xlsx","Cool.svg"]
+            s.feed.record("a","m",.Agent,"Cowork","I'll read all three first.","",true)
+            s.feed.record("b","r",.User,"You",ABOUT_A_FILE,"",true)
+            s.title = "Launch deck"
         }
         "prose" => {
             s.feed = Feed {}
@@ -358,6 +370,13 @@ priv fn State.helper_transcript(mut s: State) {
     let turn = loose.object([("id",loose.text("h")),("status",loose.text("inProgress")),("items",loose.list(items))])
     for h in mut s.helper { h.read_helper(loose.object([("turns",loose.list([turn.clone()]))]),.Null) }
 }
+
+priv const ABOUT_A_FILE: str = r#"<canvas_request version="1" source="document">
+  <assistant_instructions><instruction>The user is viewing this document in Canvas.</instruction></assistant_instructions>
+  <file name="Launch plan.docx" path="/Example/Launch plan.docx" kind="document" />
+  <selection>We launch when it's ready &amp; tested.</selection>
+  <user_request>Give this a date.</user_request>
+</canvas_request>"#
 
 priv const HELPER_STEPS: str = r##"{"id":"q","type":"userMessage","content":[{"type":"text","text":"You are migrating one area of a Rust desktop app (Rune + rune_kit) onto a new base primitive library so the UI reads like the Claude desktop app."}]}
 {"id":"r","type":"toolCall","toolName":"read","state":"completed","args":{"path":"src/views/settings/mod.rs"},"result":{"content":"mod usage;"}}

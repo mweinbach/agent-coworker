@@ -1,146 +1,344 @@
-/// The sidebar exposes only the current connection's transcript. A recent
-/// folder switches workspaces through the reducer before any chat is read.
+/// The column at the left: new chat, search, and the chats of every project.
+///
+/// The server only lists the chats of the open folder. The ones of folders that were open earlier come from
+/// [[Chrome.elsewhere]], and a click on one opens its folder first.
 namespace desktop
 
+const ROW: f32 = 32.0
+/// The chats a project shows before "Show more".
+const FEW_CHATS: u64 = 5
+
+fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, drawer: bool) {
+    let inner = width-if drawer { 0.0 } else { 1.0 }
+    v.stack("side",ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+        v.row("pane",ui.Box { h: .Fill }) { mut v =>
+            let bg = fill(mut v,p.well)
+            v.col("sidebar",ui.Box { w: .Fixed { pt: inner }, h: .Fill, style: bg, pad: ui.Insets { left: 8.0, right: if drawer { 8.0 } else { 7.0 }, bottom: 8.0 } }) { mut v =>
+                if !drawer {
+                    v.row("brand",ui.Box { h: .Fixed { pt: BAR }, align: .Center, pad: ui.Insets { left: controls_gap(8.0) } }) { mut v =>
+                        glyph(mut v,p,"show","side-left","Hide sidebar",false,.Sidebar)
+                        sidebar_history(s,mut v,p)
+                    }
+                }
+                v.scroll("navigation",ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                    main_links(s,mut v,p)
+                    pinned(s,mut v,p)
+                    loose_chats(s,mut v,p)
+                    project_list(s,mut v,p)
+                    spacer(mut v,"end",12.0)
+                }
+                hairline(mut v,"rule",p)
+                spacer(mut v,"above-settings",4.0)
+                side_link(mut v,p,"settings","side-settings","Settings",s.screen == .Settings,.Settings(.General))
+            }
+            if !drawer { divider(mut v,p) }
+        }
+        if !drawer {
+            v.row("edge",ui.Box { h: .Fill, justify: .End }) { mut v =>
+                v.row("resize",grip(mut v,p)) { mut v => v.decorative(); v.on_drag() { e => .Some(.Chrome(if e.kind is .End | .Cancel { .WidthDone } else { .SideWidth(e.rect.x+e.rect.w+e.dx) })) } }
+            }
+        }
+    }
+}
+
+/// The strip that drags the edge of a column.
+fn grip(mut v: ui.View<Msg>, p: Paint) -> ui.Box {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.accent.with_alpha(0.35)), pressed_bg: .Some(p.accent.with_alpha(0.5)) })
+    ui.Box { w: .Fixed { pt: 5.0 }, h: .Fill, style }
+}
+
 fn sidebar_history(s: State, mut v: ui.View<Msg>, p: Paint) {
-    if s.screen == .Preview { glyph(mut v,p,"back","chevron-left","Back",false,.CloseFile) }
-    else if s.choosing_first_project && !(s.screen is .Chat | .Onboarding) { glyph(mut v,p,"back","chevron-left","Back",false,.Navigate(.Chat)) }
-    else if !s.project_nav.back.is_empty() { glyph(mut v,p,"back","chevron-left","Back",false,.Project(.Back)) }
-    else { glyph_off(mut v,p,"no-back","chevron-left") }
-    if !s.project_nav.forward.is_empty() { glyph(mut v,p,"next","chevron-right","Forward",false,.Project(.Forward)) }
-    else { glyph_off(mut v,p,"no-next","chevron-right") }
+    if s.project_nav.back.is_empty() { glyph_off(mut v,p,"no-back","side-back") }
+    else { glyph(mut v,p,"back","side-back","Back",false,.Project(.Back)) }
+    if s.project_nav.forward.is_empty() { glyph_off(mut v,p,"no-next","side-forward") }
+    else { glyph(mut v,p,"next","side-forward","Forward",false,.Project(.Forward)) }
 }
 
-fn sidebar_link(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chosen: bool, move msg: Msg) {
+/// A row with a round fill when it is chosen. `body` starts `left` points in.
+fn side_row(mut v: ui.View<Msg>, p: Paint, key: str, chosen: bool, left: f32, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
     let style = v.style(ui.Style {
-        bg: .Some(if chosen { p.select } else { ui.Color.clear() }),
-        hover_bg: .Some(p.hover), pressed_bg: .Some(p.rim), radius: 8.0,
+        bg: .Some(if chosen { p.select } else { p.well }), hover_bg: .Some(if chosen { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0,
     })
-    v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+    v.row(key,ui.Box { h: .Fixed { pt: ROW }, style, align: .Center, gap: 10.0, pad: ui.Insets { left, right: 10.0 } }) { mut v =>
         v.on_click(move msg)
-        icon(mut v,p,"icon",name)
-        caption(mut v,"label",label,p.text,14.0,0,true)
-        if key == "new" { caption(mut v,"shortcut",if std.os.macos() { "⌘N" } else { "Ctrl N" },p.faint,12.0,0,false) }
+        body(mut v)
     }
 }
 
-priv fn section_label(mut v: ui.View<Msg>, p: Paint, label: str, closed: bool, move cmd: Msg) {
-    let style = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.rim), radius: 8.0,
-    })
-    v.row("fold",ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
-        v.on_click(move cmd)
-        caption(mut v,"label",label,p.dim,13.0,1,false)
-        symbol(mut v,"chevron",if closed { "chevron-right" } else { "chevron-down" },13.0,p.faint)
+fn side_link(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chosen: bool, move msg: Msg, muted: bool = false) {
+    side_row(mut v,p,key,chosen,10.0,move msg) { mut v =>
+        let ink = if muted { p.dim } else { p.text }
+        symbol(mut v,"icon",name,18.0,ink)
+        caption(mut v,"label",label,ink,14.0,0,true)
+        if key == "new" { caption(mut v,"shortcut",if std.os.macos() { "⌘N" } else { "Ctrl N" },p.faint,13.0,0,false) }
     }
 }
 
-fn sidebar_sections(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let open = !s.choosing_first_project && s.root != ""
-    let loose_chats = open && s.one_off
-    let project = s.project_folder()
-    v.row("chat-heading",ui.Box { align: .Center }) { mut v =>
-        section_label(mut v,p,"Chats",s.project_nav.hide_chats,.Project(.FoldChats))
-        v.space()
-        if loose_chats { action(mut v,p,"new","New",.Muted,.New) }
-    }
-    if !s.project_nav.hide_chats {
-        if loose_chats { project_conversations(s,mut v,p) }
-        else if !open && s.chat_space_id == "" {
-            v.col("no-history",ui.Box { pad: ui.Insets.xy(10.0,7.0) }) { mut v =>
-                line(mut v,"No chats yet",p.faint)
-            }
-        } else {
-            nav(mut v,p,"loose",if s.chat_space_id == "" { "Start quick chat" } else { "Open Chats" },false,.QuickSpace)
+fn State.wants_input(s: State, c: Chat) -> bool { !c.archived && (c.attention || (c.id == s.active && s.prompt.is_some())) }
+
+fn State.asks(s: State) -> u64 {
+    let n: u64 = 0
+    for c in s.chats { if s.wants_input(c) { n += 1 } }
+    n
+}
+
+priv fn main_links(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let fresh = s.active == "" && s.screen is .Chat | .Onboarding
+    side_link(mut v,p,"new","plus","New chat",fresh && !s.project_folder(),.New)
+    side_link(mut v,p,"search","side-search","Search",false,.Navigate(.Search))
+    let asks = s.asks()
+    if asks > 0 {
+        let on = s.chrome.asks_only
+        side_row(mut v,p,"pending",on,10.0,.Chrome(.AsksOnly)) { mut v =>
+            symbol(mut v,"icon","side-alert",18.0,p.text)
+            caption(mut v,"label",if on { "Showing needs input" } else { "Needs input" },p.text,14.0,0,true)
+            caption(mut v,"count","$asks",p.dim,13.0,0,false)
+            v.row("mark",ui.Box { w: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v => dot(mut v,p,"dot",.Warning) }
         }
     }
-    spacer(mut v,"before-projects",10.0)
-    v.row("project-heading",ui.Box { gap: 3.0, align: .Center }) { mut v =>
-        section_label(mut v,p,"Projects",s.project_nav.hide_projects,.Project(.FoldProjects))
-        v.space()
-        if open || !s.projects.is_empty() { action(mut v,p,"manage","Manage",.Muted,.Navigate(.Projects)) }
-        if s.project_nav.hide_projects || open || !s.projects.is_empty() {
-            glyph(mut v,p,"add-folder","plus","Add project folder…",false,.ChooseFolder)
+    side_link(mut v,p,"plugins","side-plugins","Plugins & tools",false,.Settings(.Tools))
+}
+
+/// Which chats the sidebar lists now.
+priv fn State.listable(s: State, c: Chat) -> bool {
+    if s.chrome.asks_only && s.asks() > 0 { return s.wants_input(c) }
+    c.archived == s.show_archived
+}
+
+/// The name of a group with a chevron to fold it, and a "+" that shows under the pointer.
+priv fn group(s: State, mut v: ui.View<Msg>, p: Paint, name: str, folds: bool, add: str, move plus: Msg) {
+    spacer(mut v,"above-$name",10.0)
+    v.row("head-$name",ui.Box { h: .Fixed { pt: ROW }, align: .Center, pad: ui.Insets { right: 10.0 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.well), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+        v.row("fold",ui.Box { w: .Hug, h: .Fill, style, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+            if folds { v.on_click(.Chrome(.Fold(name.clone()))) }
+            caption(mut v,"label",name,p.dim,13.0,1,false)
+            if folds { symbol(mut v,"chevron",if s.chrome.folded.contains(name) { "chevron-right" } else { "chevron-down" },14.0,p.dim) }
         }
+        v.space()
+        if add != "" { small_glyph(mut v,p,"add","plus",add,true,move plus) }
     }
-    if !s.project_nav.hide_projects {
-        if project {
-            v.row("active-project",ui.Box { gap: 2.0, align: .Center }) { mut v =>
-                glyph(mut v,p,"fold",if s.project_nav.hide_current { "chevron-right" } else { "chevron-down" },
-                    if s.project_nav.hide_current { "Show project chats" } else { "Hide project chats" },false,.Project(.FoldCurrent))
-                nav(mut v,p,"folder",s.folder_label(s.root),s.screen == .Chat && s.active == "",.Navigate(.Chat))
-                glyph(mut v,p,"new","plus","New chat in this project",false,.New)
+}
+
+priv fn pinned(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if !s.chats.any({ c => c.pinned && s.listable(c) }) { return }
+    group(s,mut v,p,"Pinned",true,"",.Dismiss)
+    if s.chrome.folded.contains("Pinned") { return }
+    v.col("pins",ui.Box { gap: 1.0 }) { mut v => for c in s.chats { if c.pinned && s.listable(c) { chat_row(s,c,true,mut v,p) } } }
+}
+
+/// The chats that belong to no project.
+priv fn loose_chats(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let here = s.root != "" && s.one_off
+    let known = s.chrome.elsewhere.get_cloned("") ?? []
+    let shut = s.chrome.folded.contains("Chats")
+    let later = !here && known.is_empty() && s.chat_space_id != ""
+    // With chats in a project, only the name and its "+" are left of an empty group.
+    let bare = !here && known.is_empty() && !later && !s.chats.is_empty()
+    group(s,mut v,p,"Chats",!bare,"New chat",if here { .New } else { .QuickSpace })
+    if shut || bare { return }
+    v.col("loose",ui.Box { gap: 1.0 }) { mut v =>
+        if here { open_chats(s,mut v,p) }
+        else if !known.is_empty() { known_chats(s,"",known,mut v,p) }
+        else if later { quiet_row(mut v,p,"earlier","Show earlier chats",.QuickSpace) }
+        else { note(mut v,p,"none","No chats yet") }
+    }
+}
+
+priv fn project_list(s: State, mut v: ui.View<Msg>, p: Paint) {
+    group(s,mut v,p,"Projects",true,"Add project folder",.ChooseFolder)
+    if s.chrome.folded.contains("Projects") { return }
+    let shown = false
+    if s.project_folder() && !s.projects.contains(s.root) { project_row(s,s.root,mut v,p); shown = true }
+    for path in s.projects {
+        if !project_path(path) { continue }
+        project_row(s,path,mut v,p)
+        shown = true
+    }
+    if !shown { side_link(mut v,p,"add","side-folder-plus","Add a project folder…",false,.ChooseFolder,true) }
+}
+
+priv fn project_row(s: State, path: str, mut v: ui.View<Msg>, p: Paint) {
+    let here = s.project_folder() && path == s.root
+    let known = s.chrome.elsewhere.get_cloned(path) ?? []
+    let shut = s.chrome.folded.contains("folder $path") || (!here && known.is_empty())
+    let name = s.folder_label(path)
+    v.col("project-$path",ui.Box { gap: 1.0 }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed { pt: ROW }, align: .Center, pad: ui.Insets { left: 7.0 } }) { mut v =>
+            let style = v.style(ui.Style { bg: .Some(p.well), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+            v.stack("fold",ui.Box.fixed(24.0,24.0)) { mut v =>
+                v.button_box("action",if shut { "Expand $name" } else { "Collapse $name" },.Fill,.Fill,style,if here || !known.is_empty() { .Chrome(.Fold("folder $path")) } else { .Workspace(path.clone()) })
+                v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    symbol(mut v,"icon",if shut { "side-folder" } else { "side-folder-open" },16.0,p.dim)
+                }
             }
-            if !s.project_nav.hide_current {
-                v.col("inside",ui.Box { gap: 2.0, pad: ui.Insets { left: 20.0 } }) { mut v =>
-                    sidebar_link(mut v,p,"files","folder","Files",s.showing_files(v.vp().w),s.files_intent(v.vp().w))
-                    project_conversations(s,mut v,p)
+            side_row(mut v,p,"open",here && s.active == "" && s.screen is .Chat | .Onboarding,7.0,if here { .New } else { .Workspace(path.clone()) }) { mut v =>
+                caption(mut v,"label",name,p.text,14.0,0,true)
+                small_glyph(mut v,p,"add","plus","New chat in project",true,if here { .New } else { .Workspace(path.clone()) })
+            }
+            on_context(mut v,"project $path") { project_menu(s,path,here) }
+        }
+        if !shut {
+            v.row("tree",ui.Box { pad: ui.Insets { left: 18.0 } }) { mut v =>
+                let guide = fill(mut v,p.edge)
+                v.rect("guide",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: guide })
+                v.col("chats",ui.Box { gap: 1.0, pad: ui.Insets { left: 9.0 } }) { mut v =>
+                    if here { open_chats(s,mut v,p) } else { known_chats(s,path,known,mut v,p) }
                 }
             }
         }
-        for i in 0..s.projects.len() {
-            let path = s.projects[i]
-            if path == s.root || !project_path(path) { continue }
-            sidebar_link(mut v,p,"folder-$i","folder",s.folder_label(path),false,.Workspace(path.clone()))
-        }
-        sidebar_link(mut v,p,"add","folder-plus","Add project folder…",false,.ChooseFolder)
     }
 }
 
-/// Lines up with the titles of the rows below it.
-priv fn group_label(mut v: ui.View<Msg>, p: Paint, label: str) {
-    v.row(label,ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v =>
-        caption(mut v,"group",label,p.faint,12.0,1,false)
+fn project_menu(s: State, path: str, here: bool) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = [
+        MenuItem { label: "New chat", msg: if here { .New } else { .Workspace(path.clone()) } },
+        MenuItem { label: reveal_label(), msg: .Chrome(.Reveal(path.clone())) },
+        MenuItem { label: "Copy path", msg: .Project(.CopyPath(path.clone())) },
+    ]
+    if here {
+        items.push(MenuItem { label: "Workspace settings", msg: .Settings(.Defaults), group: .Some("") })
+        items.push(MenuItem { label: "Show archived chats", msg: .ToggleArchived, checked: s.show_archived })
     }
+    let at: u64 = s.projects.len()
+    for i in 0..s.projects.len() { if s.projects[i] == path { at = i } }
+    if at < s.projects.len() && s.projects.len() > 1 {
+        items.push(MenuItem { label: "Move up", msg: .Chrome(.MoveProject(path.clone(),false)), disabled: at == 0, group: .Some("") })
+        items.push(MenuItem { label: "Move down", msg: .Chrome(.MoveProject(path.clone(),true)), disabled: at+1 == s.projects.len() })
+    }
+    if !here { items.push(MenuItem { label: "Remove from sidebar", msg: .Project(.Remove(path.clone())), danger: true, group: .Some("") }) }
+    items
 }
 
-priv fn project_conversations(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let pinned = !s.show_archived && s.chats.any({ c => c.pinned && !c.archived })
-    if pinned {
-        v.col("pins",ui.Box { gap: 2.0 }) { mut v =>
-            group_label(mut v,p,"Pinned")
-            for i in 0..s.chats.len() {
-                let c = s.chats[i]
-                if c.pinned && !c.archived { chat_link(s,c,i,mut v,p) }
-            }
-        }
+/// The chats of the open folder: its sections, then the rest.
+priv fn open_chats(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let filtered = s.chrome.asks_only && s.asks() > 0
+    for g in s.chrome.sections {
+        if filtered && !s.chats.any({ c => c.section == g.id && s.listable(c) }) { continue }
+        section_rows(s,g,mut v,p)
     }
-    v.row("chat-actions",ui.Box { align: .Center }) { mut v =>
-        if s.show_archived { group_label(mut v,p,"Archived") }
-        else if !s.chats.is_empty() { group_label(mut v,p,"Recent") }
-        v.space()
-        if !s.chats.is_empty() || s.show_archived || s.chat_range.has_more() {
-            action(mut v,p,"archive",if s.show_archived { "All chats" } else { "Archive" },.Muted,.ToggleArchived)
-        }
-    }
-    history_links(s,mut v,p)
-    let other: u64 = 0
+    let all = filtered || s.project_nav.all_chats
+    let shown: u64 = 0
     let hidden: u64 = 0
-    for i in 0..s.chats.len() {
-        let c = s.chats[i]
-        if c.archived != s.show_archived || (pinned && c.pinned) { continue }
-        if !s.project_nav.all_chats && other >= 5 && c.id != s.active {
-            hidden += 1
-            continue
+    for c in s.chats {
+        if !s.listable(c) || s.chrome.sections.any({ g => g.id == c.section }) { continue }
+        if !all && shown >= FEW_CHATS { hidden += 1; continue }
+        chat_row(s,c,!c.pinned || s.chrome.folded.contains("Pinned"),mut v,p)
+        shown += 1
+    }
+    if hidden > 0 || (s.project_nav.all_chats && shown > FEW_CHATS) {
+        quiet_row(mut v,p,"more",if hidden > 0 { "Show $hidden more" } else { "Show less" },.Project(.ShowMore))
+    }
+    if shown == 0 && s.chrome.sections.is_empty() { note(mut v,p,"none",if s.show_archived { "No archived chats" } else { "No chats yet" }) }
+    if hidden == 0 {
+        if s.chat_range.after < s.chat_range.total { quiet_row(mut v,p,"older","Older chats",.HistoryPage(true)) }
+        if s.chat_range.start != 0 { quiet_row(mut v,p,"newer","Newer chats",.HistoryPage(false)) }
+    }
+    if s.show_archived { quiet_row(mut v,p,"current","Back to current chats",.ToggleArchived) }
+}
+
+priv fn section_rows(s: State, g: ChatSection, mut v: ui.View<Msg>, p: Paint) {
+    let key = "section ${g.id}"
+    let shut = s.chrome.folded.contains(key)
+    v.col(key,ui.Box { gap: 1.0 }) { mut v =>
+        side_row(mut v,p,"head",false,10.0,.Chrome(.Fold(key.clone()))) { mut v =>
+            caption(mut v,"label",g.name,p.dim,13.0,1,false)
+            symbol(mut v,"chevron",if shut { "chevron-right" } else { "chevron-down" },14.0,p.dim)
+            v.space()
         }
-        chat_link(s,c,i,mut v,p)
-        other += 1
-    }
-    if hidden > 0 || (s.project_nav.all_chats && other > 5) {
-        action(mut v,p,"more",if hidden > 0 { "Show $hidden more" } else { "Show less" },.Muted,.Project(.ShowMore))
-    }
-    if other == 0 && !pinned {
-        let hint = if s.chat_range.has_more() { "Try another page" }
-            else if s.show_archived { "No archived chats" } else { "No chats yet" }
-        group_label(mut v,p,hint)
+        on_context(mut v,key) { [MenuItem { label: "Delete section", msg: .Chrome(.DropSection(g.id.clone())), danger: true }] }
+        if shut { return }
+        for c in s.chats { if c.section == g.id && s.listable(c) { chat_row(s,c,!c.pinned || s.chrome.folded.contains("Pinned"),mut v,p) } }
     }
 }
 
-priv fn chat_link(s: State, c: Chat, i: u64, mut v: ui.View<Msg>, p: Paint) {
-    let mark = if c.unread && !c.attention { "•  " } else { "" }
-    let chosen = c.id == s.active && s.screen is .Chat | .Palette
-    v.row_ix(i,ui.Box { align: .Center }) { mut v =>
-        nav_icon(mut v,p,"select",if c.attention { "circle-alert" } else { "" },"$mark${shorten(c.title,37)}",chosen,.Select(c.id.clone()))
-        if chosen { glyph(mut v,p,"menu","ellipsis","Chat options",false,.Navigate(.Palette)) }
+/// The chats of a folder that is not open.
+priv fn known_chats(s: State, path: str, chats: Vec<Chat>, mut v: ui.View<Msg>, p: Paint) {
+    let shown: u64 = 0
+    for c in chats {
+        if c.archived { continue }
+        if shown >= FEW_CHATS { break }
+        side_row(mut v,p,"chat-${c.id}",false,10.0,.Chrome(.Elsewhere(path.clone(),c.id.clone()))) { mut v => caption(mut v,"label",chat_title(c),p.text,14.0,0,true) }
+        shown += 1
     }
+    if shown < chats.len() { quiet_row(mut v,p,"more","Show all",if path == "" { .QuickSpace } else { .Workspace(path.clone()) }) }
+}
+
+priv fn note(mut v: ui.View<Msg>, p: Paint, key: str, words: str) {
+    v.row(key,ui.Box { h: .Fixed { pt: ROW }, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v => caption(mut v,"words",words,p.dim,14.0,0,true) }
+}
+
+priv fn quiet_row(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
+    side_row(mut v,p,key,false,10.0,move msg) { mut v => caption(mut v,"label",label,p.dim,14.0,0,true) }
+}
+
+/// One chat. The slot at its end keeps its place: a mark at rest, and the menu button under the pointer.
+/// A pinned chat is listed twice, and only its `first` row takes a new title.
+priv fn chat_row(s: State, c: Chat, first: bool, mut v: ui.View<Msg>, p: Paint) {
+    if first && s.chrome.renaming == c.id { rename_row(s,c,mut v,p); return }
+    let menu = "chat-menu ${c.id}"
+    let open = s.popup.key == menu
+    let chosen = c.id == s.active && s.screen is .Chat | .Preview
+    side_row(mut v,p,"chat-${c.id}",chosen,10.0,.Select(c.id.clone())) { mut v =>
+        caption(mut v,"label",chat_title(c),p.text,14.0,0,true)
+        v.stack("end",ui.Box.fixed(20.0,20.0)) { mut v =>
+            if !open { chat_mark(s,c,mut v,p) }
+            small_glyph(mut v,p,"menu","ellipsis","Chat actions",!open,.Popup(.Close))
+            opens_popup(mut v) { at => Popup { key: menu.clone(), at, items: chat_menu(s,c) } }
+        }
+    }
+    on_context(mut v,"chat ${c.id}") { chat_menu(s,c) }
+}
+
+priv fn chat_mark(s: State, c: Chat, mut v: ui.View<Msg>, p: Paint) {
+    let ask = s.wants_input(c)
+    let busy = s.busy_chat(c.id) || c.busy
+    if !ask && !busy && !c.unread { return }
+    let look = v.style(ui.Style { opacity: 1.0, hover_opacity: .Some(0.0), inherit_hover: true })
+    v.row("mark",ui.Box { h: .Fill, align: .Center, justify: .Center, style: look }) { mut v =>
+        v.decorative()
+        if ask { dot(mut v,p,"dot",.Warning) } else if busy { ui.kit.spinner(mut v,"busy",12.0,p.dim) } else { dot(mut v,p,"dot",.Accent) }
+    }
+}
+
+priv fn rename_row(s: State, c: Chat, mut v: ui.View<Msg>, p: Paint) {
+    let frame = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(p.focus), border_w: 1.0 })
+    v.row("chat-${c.id}",ui.Box { h: .Fixed { pt: ROW }, style: frame, align: .Center, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(p.text), caret_ink: .Some(p.accent), font: ui.Font.sized(14.0,0), pad: ui.Insets.xy(5.0,4.0) })
+        v.field("name","Chat title",s.rename.value,ui.FieldSpec { style, h: .Fixed { pt: 30.0 } }) { move value => .Text { input: .Title, value: move value } }
+        v.on_key(.Enter,ui.Mods {},.Chrome(.RenameDone))
+        v.on_key(.Escape,ui.Mods {},.Chrome(.RenameCancel))
+    }
+}
+
+/// Where the field for a new title is, to put the caret there.
+fn State.rename_field(s: State) -> ui.Id {
+    let list = in_window("shell").child("side").child("pane").child("sidebar").child("navigation")
+    let id = "chat-${s.chrome.renaming}"
+    let .Some(at) = s.chat_at(s.chrome.renaming) else { return ui.Id.none() }
+    let c = s.chats[at]
+    if c.pinned && !s.chrome.folded.contains("Pinned") { return list.child("pins").child(id).child("name") }
+    let rows = if s.one_off { list.child("loose") } else { list.child("project-${s.root}").child("tree").child("chats") }
+    if s.chrome.sections.any({ g => g.id == c.section }) { return rows.child("section ${c.section}").child(id).child("name") }
+    rows.child(id).child("name")
+}
+
+fn chat_menu(s: State, c: Chat) -> Vec<MenuItem> {
+    let id = c.id.clone()
+    let sections: Vec<MenuItem> = [MenuItem { label: "No section", msg: .Chrome(.Change(id.clone(),.Section,"")), checked: c.section == "" }]
+    for g in s.chrome.sections { sections.push(MenuItem { label: g.name.clone(), msg: .Chrome(.Change(id.clone(),.Section,g.id.clone())), checked: g.id == c.section }) }
+    sections.push(MenuItem { label: "New section...", icon: "folder-plus", msg: .Chrome(.AskSection(id.clone())), group: .Some("") })
+    let blank = c.preview == "" && !(id == s.active && !s.feed.rows.is_empty())
+    [
+        MenuItem { label: "Open in new window", msg: .Chrome(.OpenWindow(id.clone())) },
+        MenuItem { label: "Mark as unread", msg: .Chrome(.Change(id.clone(),.Unread,"true")), keys: "U" },
+        MenuItem { label: if c.pinned { "Unpin" } else { "Pin" }, msg: .Chrome(.Change(id.clone(),.Pinned,if c.pinned { "false" } else { "true" })), keys: "P", group: .Some("") },
+        MenuItem { label: "Rename", msg: .Chrome(.Rename(id.clone())), keys: "R" },
+        MenuItem { label: "Move to section", msg: .Dismiss, more: sections },
+        MenuItem { label: if s.chrome.remembering == id { "Generating memory…" } else { "Generate memory from conversation" },
+            msg: .Chrome(.Remember(id.clone())), disabled: blank || s.chrome.remembering != "", group: .Some("") },
+        MenuItem { label: if c.archived { "Restore" } else { "Archive" }, msg: .Chrome(.Change(id.clone(),.Archived,if c.archived { "false" } else { "true" })), keys: "A" },
+        MenuItem { label: "Delete", msg: .Chrome(.AskDelete(id.clone())), keys: "D", danger: true },
+    ]
 }

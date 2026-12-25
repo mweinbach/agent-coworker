@@ -150,10 +150,13 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 .SaveDiagnostics => s.export_diagnostics()
                 .CheckRelease => s.review_release()
                 .OpenUrl(url) => s.launch_link(url)
+                .Reveal(path) => s.reveal(path)
                 _ => {}
             }
             r.invalidate(0)
         }
+        if s.tick(unix_now()) { r.invalidate(0) }
+        fit_scale(mut s,mut r)
     }
     if s.root.is_empty() { return 0 }
     s.reconnect = true
@@ -190,6 +193,8 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                     reflow = s.feed.measured(slot.session.scene)
                     r.restore_slot(i,move slot)
                 }
+                if s.tick(unix_now()) { dirty = true }
+                fit_scale(mut s,mut r)
                 if dirty || complete || reflow { r.invalidate(0) }
             }
             worker.stop()
@@ -205,6 +210,23 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
 
 priv fn State.launch_link(mut s: State, url: str) needs { ui.desktop.Host } {
     if !safe_link(url) || (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the link." }
+}
+
+priv fn State.reveal(mut s: State, path: str) needs { ui.desktop.Host } {
+    if (try ui.desktop.reveal_file(path)).is_err() { s.error = "Could not show this file." }
+}
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } { (std.num.max(0,std.time.wall_ns())/1_000_000_000).to_u64() }
+
+/// Sizes everything in the window after "Zoom In" or "Zoom Out".
+priv fn fit_scale(mut s: State, mut r: ui.app.Runner<u8,Msg>) needs { ui.WindowHost } {
+    if s.chrome.scale == s.chrome.scale_now { return }
+    let .Some(i) = r.find_slot(0) else { return }
+    let .Some(slot) = r.take_slot(i) else { return }
+    s.chrome.scale_now = s.chrome.scale
+    slot.sh.set_ui_scale(s.chrome.scale.to_u64())
+    r.restore_slot(i,move slot)
+    r.invalidate(0)
 }
 
 priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost } {
@@ -225,7 +247,7 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
     dirty
 }
 
-fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
     let dirty = false
     let began = std.sys.Clock.now()
     for _ in 0..48 {
@@ -264,6 +286,11 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
             .Remember => { s.store_preferences(); dirty = true }
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
+            .Reveal(path) => { s.reveal(path); dirty = true }
+            .OpenFile(path) => { s.open_outside(path); dirty = true }
+            .Trash(path) => { s.trash_file(path); dirty = true }
+            .RenameFile(path,name) => { s.rename_file(path,name); dirty = true }
+            .NewWindow(_,_) => {}
         }
         if !ok {
             worker.stop()
@@ -286,7 +313,8 @@ fn State.choose(mut s: State, purpose: Pickup) needs { ui.desktop.Host } {
     }
     let .Ok(chosen) = try ui.desktop.open_files(opts) else {
             if s.screen == .Onboarding { s.setup.manual = true }
-            else { s.screen = if project { .Workspace } else { .Files } }
+            else if project { s.screen = .Workspace }
+            else { s.act(.Rail(.Show(.Files))) }
             s.info = "File dialogs are unavailable here. Enter the path instead."
             return
     }

@@ -333,7 +333,7 @@ test "composer enters known slash commands locally and reconnects only a selecte
     w.input_with(mut s,.Down { x,y },draw,on_scene)
     w.input_with(mut s,.Up { x,y },draw,on_scene)
     w.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw,on_scene)
-    assert s.screen == .Search && s.draft_text() == "" && s.effects.is_empty()
+    assert s.chrome.sheet is .Search && s.draft_text() == "" && s.effects.is_empty()
     s.act(.New)
     s.link = .Offline
     s.set_draft("Keep writing")

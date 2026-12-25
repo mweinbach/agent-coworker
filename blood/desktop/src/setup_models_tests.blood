@@ -405,7 +405,7 @@ test "the integrated setup screen walks live reducer frames all the way to a dra
     let s = onboarding_project()
     let tree = ui.Scene.open<Msg>(8192,1160.0,748.0)
     let host = ui.FakeShell {}
-    let guide = in_window("setup").child("onboarding").child("guide")
+    let guide = in_window("onboarding").child("guide")
     let next = guide.child("footer").child("next")
     s.setup.step = 0
     for i in 0..5 {

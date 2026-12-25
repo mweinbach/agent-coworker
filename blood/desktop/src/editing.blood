@@ -146,20 +146,17 @@ fn State.write_copy(mut s: State, stamp: u64, move ready: Document) needs { std.
 
 fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
     let d = s.preview
-    let compact = v.vp().w < 880.0
+    let room = s.file_width(v.vp().w)
+    let compact = room < 616.0
     v.col("preview",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(18.0,10.0) }) { mut v =>
         v.row("toolbar",ui.Box { gap: 8.0, align: .Center }) { mut v =>
             if d.layout.is_some() { action_icon(mut v,p,"editor","arrow-left","Editor",.Soft,.ReturnToEditor) }
-            else { action_icon(mut v,p,"files","arrow-left","Files",.Muted,.CloseFile) }
-            let name = std.path.file_name(d.path) ?? d.path.clone()
-            let style = label_style(mut v,p.text,16.0,1)
-            v.text_box("name",shorten(name,120),.Fill,.Hug,style)
+            v.space()
             if d.kind is .Word | .Deck | .Grid {
                 if s.pending_file_changes() { action(mut v,p,"discard","Discard",.Danger,.ResetFile) }
                 if s.saving.is_some() { line(mut v,"Saving…",p.dim) }
                 else if d.can_save() || (d.layout.is_none() && d.picked.is_some()) { action(mut v,p,"save","Save a copy…",.Primary,.SaveCopy) }
             }
-            if !compact { action(mut v,p,"attach","Attach",.Soft,.Attached(d.path.clone())) }
         }
         if d.layout is .Some(page) { office_page_view(s,page,mut v,p); return }
         v.row("actions",ui.Box { gap: 4.0, align: .Center }) { mut v =>
@@ -180,7 +177,6 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
                 field(mut v,p,"filter","Find in preview",s.query,.Find)
             }
             v.space()
-            if compact { action(mut v,p,"attach","Attach",.Soft,.Attached(d.path.clone())) }
             glyph(mut v,p,"less","minus","Zoom out",false,.Zoom(-10))
             line(mut v,"${d.zoom}%",p.dim,13.0)
             glyph(mut v,p,"more","plus","Zoom in",false,.Zoom(10))
@@ -207,13 +203,13 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
                 .Picture => {
                     if d.image_id.is_none() { line(mut v,"Preparing image…",p.dim) }
                     else {
-                        let w = std.num.max(1.0,std.num.min(d.width.to_f32()*scale, v.vp().w - 155.0))
+                        let w = std.num.max(1.0,std.num.min(d.width.to_f32()*scale, room - 72.0))
                         let h = d.height.to_f32() * w / std.num.max(1.0,d.width.to_f32())
                         v.image("picture",ui.Size { w, h },d.image_id)
                     }
                 }
                 .Word | .Deck => pages(d,mut v,p,scale)
-                .Grid => cells(d,mut v,p,scale)
+                .Grid => cells(d,mut v,p,scale,room)
                 .Markdown => {
                     for i in 0..std.num.min(192,d.blocks.len()) {
                         v.col_ix(i,ui.Box { gap: 8.0, max_w: 900.0 }) { mut v => render_block(d.blocks[i],mut v,p) }
@@ -264,9 +260,9 @@ fn pages(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32) {
 /// A page examines at most 16,384 used addresses. Blank positions are represented
 /// by the visible cells themselves, so an XFD1048576 reference never expands
 /// into a huge sparse grid. Each button edits the original sheet and address.
-fn cells(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32) {
+fn cells(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32, room: f32) {
     let .Some(tab) = d.tabs.get_cloned(d.page) else { line(mut v,"This workbook has no visible sheets.",p.dim); return }
-    let columns: u64 = if v.vp().w < 620.0 { 2 } else if v.vp().w < 920.0 { 3 } else if v.vp().w < 1400.0 { 5 } else { 8 }
+    let columns: u64 = if room < 500.0 { 2 } else if room < 656.0 { 3 } else if room < 1136.0 { 5 } else { 8 }
     let start = d.left_column
     let top = d.top_row
     let last = std.num.min(16384,start + columns)

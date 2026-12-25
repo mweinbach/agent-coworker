@@ -55,15 +55,7 @@ fn State.accept_job(mut s: State, move job: Completion) {
             if stamp != s.browser.stamp { return }
             s.browser.busy = false
             match move result {
-                .Ok(file) => {
-                    if !s.flush_editor() { return }
-                    if s.preview.dirty { s.error = "Save a copy or discard edits before changing files."; return }
-                    s.preview = move file
-                    s.screen = .Preview
-                    s.answer.set("")
-                    s.query.set("")
-                    s.edit.set("")
-                }
+                .Ok(file) => s.file_arrived(move file)
                 .Err(e) => s.error = shorten(e.message,384)
             }
         }

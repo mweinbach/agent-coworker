@@ -361,7 +361,7 @@ fn fixture(name: str) -> State {
             s.set_draft("Summarize the launch notes.\n\n• What changed?\n• Who owns each item?\n\nUse one brief paragraph per team.")
             if name == "draft-reader" { s.act(.ReadDraft) }
         }
-        "command-palette" => s.screen = .Palette
+        "command-palette" => s.open_sheet(.Palette)
         "compact-drawer" => s.drawer = true
         "message-reader" => {
             let row = s.feed.rows[3]
@@ -440,23 +440,20 @@ fn fixture(name: str) -> State {
         }
         "plugins" => { s.screen = .Settings; s.settings = .Tools }
         "models" => s.screen = .Models
-        "search" => { s.screen = .Search; s.query.set("project") }
-        "history" => s.screen = .Palette
+        "search" => s.open_sheet(.Search)
+        "history" => { s.open_sheet(.Search); s.query.set("project") }
         "archived" => s.show_archived = true
         "files" | "chat-files-pane" | "project-files" => {
-            s.screen = if name == "files" { .Files } else { .Chat }
-            s.files_open = s.screen == .Chat
+            s.files_open = true
             s.browser.folder = s.root.clone()
             if name == "project-files" { s.active = ""; s.feed = Feed {}; s.title = "New chat" }
-            if s.files_open {
-                s.browser.items.push(Entry { path: std.path.join(s.root,"Design"), name: "Design", bytes: 0, folder: true })
-            }
+            s.browser.items.push(Entry { path: std.path.join(s.root,"Design"), name: "Design", bytes: 0, folder: true })
             for path in ["Launch brief.docx","Budget.xlsx","Presentation.pptx","Planning.csv","Notes.md"] {
                 s.browser.items.push(Entry { path: std.path.join(s.root,path), name: path.clone(), folder: false, bytes: 1852 })
             }
         }
         "comparison-csv" | "sheet-editor" | "slides-editor" | "word" | "word-editor" => s.load_office_scene(name)
-        "activity" => { s.running = "turn"; s.screen = .Activity }
+        "activity" => { s.running = "turn"; s.act(.Rail(.Show(.Context))); s.effects.clear(); s.pending.clear() }
         "thread-window" => { s.side = false; s.mode = .Thread }
         "approval" => {
             s.running = "turn"
@@ -479,7 +476,8 @@ fn fixture(name: str) -> State {
             s.open_widget(s.feed.rows.len()-1,0)
         }
         "preview-error" => {
-            s.screen = .Files
+            s.files_open = true
+            s.browser.folder = s.root.clone()
             s.open_file("../../Private.md")
             s.error = ""
             s.info = "Choose a file in this project."
@@ -708,7 +706,7 @@ priv fn verify_first_window() -> bool needs { MainThread } {
     let r = ui.app.Runner.open_headless<u8,Msg>(.Scale1x)
     defer r.close()
     r.set_idle_wait_ms(0)
-    let dialog = in_window("setup").child("onboarding").child("guide")
+    let dialog = in_window("onboarding").child("guide")
     let footer = dialog.child("footer")
     for button in ["next","back","not-now","skip","choose-project"] {
         if !r.next(mut s,shell,window,update) || !r.is_open(0) || r.open_error_count() != 0 { return false }

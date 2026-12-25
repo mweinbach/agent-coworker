@@ -151,9 +151,9 @@ fn controls_gap(edge: f32) -> f32 {
 }
 
 /// Stroke one generated outline, scaled from its 24-unit grid.
-fn trace_outline(mut c: ui.canvas.Ctx, points: [f32], size: f32, ink: ui.Color) {
+fn trace_outline(mut c: ui.canvas.Ctx, points: [f32], size: f32, ink: ui.Color, weight: f32 = 1.9) {
     let k = size/24.0
-    let stroke = ui.canvas.StrokeStyle { ink, width: std.num.max(1.25,1.9*k), caps: ui.CAP_ROUND }
+    let stroke = ui.canvas.StrokeStyle { ink, width: std.num.max(if weight < 1.9 { 1.0 } else { 1.25 },weight*k), caps: ui.CAP_ROUND }
     for i in 0..points.len()/6 {
         let at = i*6
         let from = ui.canvas.Pt.new(points[at]*k,points[at+1]*k)

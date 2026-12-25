@@ -1,0 +1,304 @@
+/// What lies over the window until it is answered or closed: the command palette, the search, and questions.
+/// One is open at a time. [[Chrome.sheet]] says which.
+namespace desktop
+
+enum Sheet {
+    None, Palette, Search,
+    /// A link that a message or page wants to open.
+    Link(str),
+    /// A chat, by its id and title.
+    Delete(str,str),
+    /// The chat that goes into the new section.
+    Section(str),
+    Trash(str),
+    /// A helper or a workflow run of the open chat.
+    Agent(str), Run(str),
+}
+
+fn Sheet.is_open(h: Sheet) -> bool { !(h is .None) }
+fn Sheet.lists(h: Sheet) -> bool { h is .Palette | .Search }
+
+/// Something to pick in the palette or the search.
+struct Hit { group: str, icon: str, title: str, about: str = "", msg: Msg }
+
+const PALETTE_CHATS: u64 = 8
+const SEARCH_CHATS: u64 = 15
+const SEARCH_FOLDERS: u64 = 8
+
+fn State.open_sheet(mut s: State, move sheet: Sheet) {
+    s.query.set("")
+    s.highlighted = 0
+    s.chrome.scope = .None
+    s.chrome.sheet = move sheet
+}
+
+/// The field that gets the caret when the sheet opens.
+fn State.sheet_field(s: State) -> ui.Id {
+    match s.chrome.sheet {
+        .Palette | .Search => in_window("sheet").child("place").child("card").child("head").child("query").child("text")
+        .Section(_) => in_window("new-section").child("place").child("card").child("name")
+        _ => ui.Id.none()
+    }
+}
+
+fn State.hits(s: State) -> Vec<Hit> { if s.chrome.sheet is .Search { s.search_hits() } else { s.palette_hits() } }
+
+fn State.step_hit(mut s: State, down: bool) {
+    if !s.chrome.sheet.lists() { return }
+    let n = s.hits().len()
+    if down { if s.highlighted+1 < n { s.highlighted += 1 } } else if s.highlighted > 0 { s.highlighted -= 1 }
+}
+
+fn State.take_hit(mut s: State, at: u64) {
+    if !s.chrome.sheet.lists() { return }
+    let i: u64 = 0
+    for hit in move s.hits() {
+        if i == at { s.chrome.sheet = .None; s.query.set(""); s.act(move hit.msg); return }
+        i += 1
+    }
+}
+
+priv fn matches(q: str, title: str, about: str) -> bool { q == "" || title.lower().contains(q) || about.lower().contains(q) }
+
+fn State.palette_hits(s: State) -> Vec<Hit> {
+    let q = s.query.value.trim().lower()
+    let out: Vec<Hit> = []
+    let c = if std.os.macos() { "⌘" } else { "Ctrl+" }
+    let actions: Vec<Hit> = [
+        Hit { group: "Actions", icon: "plus", title: "New chat", about: "Start a fresh conversation in the active workspace", msg: .New },
+        Hit { group: "Actions", icon: "side-popout", title: "Open Quick Chat", about: "Launch compact floating Quick Chat", msg: .Chrome(.QuickWindow) },
+        Hit { group: "Actions", icon: "zoom-in", title: "Zoom In", about: "Increase interface scale ($c=)", msg: .Chrome(.Scale(1)) },
+        Hit { group: "Actions", icon: "zoom-out", title: "Zoom Out", about: "Decrease interface scale ($c-)", msg: .Chrome(.Scale(-1)) },
+        Hit { group: "Actions", icon: "side-refresh", title: "Actual Size", about: "Reset interface zoom scale to 100% (${c}0)", msg: .Chrome(.Scale(0)) },
+        Hit { group: "Actions", icon: "side-folder-plus", title: "Add project folder...", about: "Choose a workspace directory from disk", msg: .ChooseFolder },
+        Hit { group: "Actions", icon: "side-folder", title: "Toggle left sidebar", about: "Show or collapse workspace and thread navigation", msg: .Sidebar },
+        Hit { group: "Actions", icon: "type-text", title: "Toggle context inspector", about: "Show or hide usage, subagents, workflows, and files", msg: .Inspector },
+        Hit { group: "Actions", icon: "side-sparkles", title: if s.dark { "Switch to Light theme" } else { "Switch to Dark theme" }, about: "Toggle appearance mode", msg: .Theme(!s.dark) },
+        Hit { group: "Actions", icon: "side-settings", title: "Open Settings", about: "Configure providers, models, MCP, tools, and privacy", msg: .Settings(.General) },
+    ]
+    if s.active != "" && !s.busy_chat(s.active) {
+        actions.push(Hit { group: "Actions", icon: "git-fork", title: "Fork chat", about: "Continue a copy of this conversation", msg: .Fork })
+    }
+    for hit in move actions { if matches(q,hit.title,hit.about) { out.push(move hit) } }
+    s.chat_hits(q,"Recent Chats",PALETTE_CHATS,mut out)
+    s.folder_hits(q,"Workspaces",SEARCH_FOLDERS,mut out)
+    for (_,pages) in topics() {
+        for (section,name,picture) in pages {
+            if matches(q,"Settings: $name","") { out.push(Hit { group: "Settings", icon: picture.clone(), title: "Settings: $name", msg: .Settings(section) }) }
+        }
+    }
+    for (name,about) in shortcuts() {
+        if matches(q,name,about) { out.push(Hit { group: "Commands", icon: "square-terminal", title: name.clone(), about: about.clone(), msg: .Chrome(.Command(name.clone())) }) }
+    }
+    out
+}
+
+fn State.search_hits(s: State) -> Vec<Hit> {
+    let q = s.query.value.trim().lower()
+    let out: Vec<Hit> = []
+    s.chat_hits(q,"Chats",SEARCH_CHATS,mut out)
+    s.folder_hits(q,"Projects",SEARCH_FOLDERS,mut out)
+    out
+}
+
+/// The chats that match, newest first. Those of other folders are the ones known from when they were open.
+priv fn State.chat_hits(s: State, q: str, group: str, most: u64, mut out: Vec<Hit>) {
+    let found: Vec<(u64,Hit)> = []
+    let here = if s.one_off { "" } else { s.root.clone() }
+    if s.in_scope(here) {
+        for c in s.chats { s.chat_hit(q,group,c,s.workspace_label(),.Select(c.id.clone()),mut found) }
+    }
+    for path in s.chrome.elsewhere.keys_cloned() {
+        if path == here || !s.in_scope(path) { continue }
+        for c in s.chrome.elsewhere.get_cloned(path) ?? [] {
+            s.chat_hit(q,group,c,if path == "" { "Chats" } else { folder_title(path) },.Chrome(.Elsewhere(path.clone(),c.id.clone())),mut found)
+        }
+    }
+    found.sort_by({ a, b => b.0.cmp(a.0) })
+    let n: u64 = 0
+    for (_,hit) in move found {
+        if n == most { return }
+        out.push(move hit)
+        n += 1
+    }
+}
+
+priv fn State.chat_hit(s: State, q: str, group: str, c: Chat, place: str, move msg: Msg, mut found: Vec<(u64,Hit)>) {
+    if !matches(q,chat_title(c),"$place ${c.preview}") { return }
+    let old = age(c.updated,s.chrome.now)
+    let about = if old == "" { place.clone() } else { "$place · $old" }
+    if c.archived { about.push(" · Archived") }
+    found.push((c.updated,Hit { group: group.clone(), icon: "side-chat", title: shorten(chat_title(c),90), about, msg: move msg }))
+}
+
+priv fn State.folder_hits(s: State, q: str, group: str, most: u64, mut out: Vec<Hit>) {
+    let n: u64 = 0
+    for path in s.projects {
+        if n == most { return }
+        if !project_path(path) || !s.in_scope(path) || !matches(q,folder_title(path),path) { continue }
+        out.push(Hit { group: group.clone(), icon: "side-folder", title: folder_title(path), about: path.clone(), msg: .Workspace(path.clone()) })
+        n += 1
+    }
+}
+
+priv fn State.in_scope(s: State, path: str) -> bool { match s.chrome.scope { .None => true, .Some(only) => only == path } }
+
+/// Draws the open sheet, above the page and below menus.
+fn sheet_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
+    match s.chrome.sheet {
+        .None => {}
+        .Palette | .Search => finder(s,mut v,p)
+        .Link(url) => link_question(url,mut v,p)
+        .Delete(id,title) => question(mut v,p,"delete-chat",("Delete chat permanently?","Delete \"$title\"? All messages and artifacts in this chat will be removed.",""),"Delete",.Chrome(.Change(id.clone(),.Delete,"")))
+        .Trash(path) => question(mut v,p,"trash",("Move to Trash","Are you sure you want to move this file to the trash?",path.clone()),"Move to Trash",.Chrome(.ToTrash(path.clone())))
+        .Section(_) => section_question(s,mut v,p)
+        .Agent(id) => agent_sheet(s,id,mut v,p)
+        .Run(id) => run_sheet(s,id,mut v,p)
+    }
+}
+
+/// A question with a thing it is about in a well, and one answer that does it.
+priv fn question(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str,str), yes: str, msg: Msg) {
+    let (title,about,thing) = words
+    dialog(mut v,p,key,title,420.0,{ => .Chrome(.CloseSheet) }) { mut v, q =>
+        paragraph(mut v,"about",about,q.dim,14.0)
+        if thing != "" { well(mut v,q,"thing",thing) }
+        v.row("answers",ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            action(mut v,q,"cancel","Cancel",.Soft,.Chrome(.CloseSheet))
+            action(mut v,q,"yes",yes,.Danger,msg.clone())
+        }
+    }
+}
+
+/// A path or address, in the letters of code.
+fn well(mut v: ui.View<Msg>, p: Paint, key: str, words: str) {
+    let frame = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+    v.row(key,ui.Box { style: frame, pad: ui.Insets.xy(10.0,8.0) }) { mut v => paragraph(mut v,"words",words,p.text,13.0,ui.FACE_MONO) }
+}
+
+fn url_host(url: str) -> str {
+    let .Ok(parts) = try std.url.parse_view(url) else { return "" }
+    parts.host.clone()
+}
+
+priv fn link_question(url: str, mut v: ui.View<Msg>, p: Paint) {
+    dialog(mut v,p,"open-link","Open external link?",440.0,{ => .Chrome(.CloseSheet) }) { mut v, q =>
+        paragraph(mut v,"about","Review the destination domain (${url_host(url)}) before opening in your browser.",q.dim,14.0)
+        well(mut v,q,"url",shorten(url,600))
+        v.row("answers",ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            action(mut v,q,"cancel","Cancel",.Soft,.Chrome(.CloseSheet))
+            action_icon(mut v,q,"open","external-link","Open link",.Primary,.Chrome(.FollowLink))
+        }
+    }
+    v.key(.Enter,ui.Mods {},.Chrome(.FollowLink))
+}
+
+priv fn section_question(s: State, mut v: ui.View<Msg>, p: Paint) {
+    dialog(mut v,p,"new-section","New section",420.0,{ => .Chrome(.CloseSheet) }) { mut v, q =>
+        paragraph(mut v,"about","Group related chats under a section in the sidebar.",q.dim,14.0)
+        field(mut v,q,"name","Section name",s.rename,.Name)
+        v.on_key(.Enter,ui.Mods {},.Chrome(.MakeSection))
+        v.on_key(.Escape,ui.Mods {},.Chrome(.CloseSheet))
+        v.row("answers",ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            action(mut v,q,"cancel","Cancel",.Soft,.Chrome(.CloseSheet))
+            action(mut v,q,"create","Create section",.Primary,.Chrome(.MakeSection))
+        }
+    }
+}
+
+priv fn finder(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let search = s.chrome.sheet is .Search
+    let vp = v.vp()
+    let hits = s.hits()
+    let chosen = std.num.min(s.highlighted,hits.len().saturating_sub(1))
+    v.stack("sheet",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.key(.Escape,ui.Mods {},.Chrome(.CloseSheet))
+        v.key(.Down,ui.Mods {},.StepResult(true))
+        v.key(.Up,ui.Mods {},.StepResult(false))
+        v.key(.Enter,ui.Mods {},.ChooseResult(chosen))
+        if search { for i in 0..std.num.min(hits.len(),9) { v.key(.Char { ch: '1'+i.to_u32() },ui.Mods { cmd: true },.ChooseResult(i)) } }
+        backdrop(mut v,p.scrim,.Chrome(.CloseSheet))
+        v.col("place",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 16.0, right: 16.0, top: BAR, bottom: 16.0 } }) { mut v =>
+            let panel = floating(mut v,p,16.0)
+            let q = p.on(p.popup)
+            let wide = std.num.min(if search { 600.0 } else { 580.0 },vp.w-32.0)
+            v.col("card",ui.Box { w: .Fixed { pt: wide }, h: .Hug, max_h: std.num.min(520.0,vp.h-BAR-16.0), style: panel }) { mut v =>
+                v.row("head",ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                    finder_field(s,mut v,q,search,chosen)
+                    if !search { action(mut v,q,"close","Close",.Quiet,.Chrome(.CloseSheet)) }
+                }
+                hairline(mut v,"under-head",q)
+                if search { scopes(s,mut v,q) }
+                v.scroll("hits",ui.Box { h: .Hug, max_h: std.num.min(if search { 330.0 } else { 410.0 },vp.h-BAR-16.0-140.0), gap: 1.0, pad: ui.Insets.all(6.0) }) { mut v =>
+                    let group = ""
+                    for i in 0..hits.len() {
+                        let hit = hits[i]
+                        if hit.group != group {
+                            group = hit.group.clone()
+                            v.col("group-$group",ui.Box { h: .Fixed { pt: 30.0 }, justify: .End, pad: ui.Insets { left: 10.0, bottom: 5.0 } }) { mut v => caption(mut v,"name",group,q.dim,13.0,1,true) }
+                        }
+                        let keys = if search && i < 9 { if std.os.macos() { "⌘${i+1}" } else { "Ctrl ${i+1}" } } else if !search && i == chosen { "↵" } else { "" }
+                        hit_row(mut v,q,i,hit,i == chosen,keys)
+                    }
+                    if hits.is_empty() {
+                        empty_state(mut v,q,"none","side-search",(if search { "No chats or projects match your search." } else { "No matching actions, threads, or settings." },"")) { mut v => nothing(mut v) }
+                    }
+                }
+                hairline(mut v,"above-foot",q)
+                v.row("foot",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 12.0, pad: ui.Insets { left: 16.0, right: if search { 8.0 } else { 16.0 } } }) { mut v =>
+                    caption(mut v,"keys",if !search { "↑↓ navigate · Enter run" } else if wide < 460.0 { "↑↓ navigate · Enter open" } else { "↑↓ navigate · Enter open · ⌘1-9 quick jump · Esc close" },q.faint,12.0,0,true)
+                    if search { action(mut v,q,"close","Close",.Quiet,.Chrome(.CloseSheet)) } else { badge(mut v,q,"escape","Esc close") }
+                }
+            }
+        }
+    }
+}
+
+priv fn finder_field(s: State, mut v: ui.View<Msg>, p: Paint, search: bool, chosen: u64) {
+    let frame = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(p.focus), border_w: 1.5 })
+    let hint = if search { "Search chats and projects…" } else if v.vp().w < 720.0 { "Search or run…" } else { "Search chats, projects, commands, or settings…" }
+    v.row("query",ui.Box { h: .Fixed { pt: 32.0 }, style: frame, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 5.0 } }) { mut v =>
+        symbol(mut v,"icon","side-search",16.0,p.dim)
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if s.query.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: ui.Font.sized(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
+        v.field("text",hint,s.query.value,ui.FieldSpec { style, h: .Fixed { pt: 30.0 } }) { move value => .Text { input: .Search, value: move value } }
+        v.on_key(.Down,ui.Mods {},.StepResult(true))
+        v.on_key(.Up,ui.Mods {},.StepResult(false))
+        v.on_key(.Enter,ui.Mods {},.ChooseResult(chosen))
+        v.on_key(.Escape,ui.Mods {},.Chrome(.CloseSheet))
+        if s.query.value != "" { small_glyph(mut v,p,"clear","x","Clear search",false,.Text { input: .Search, value: "" }) }
+    }
+}
+
+/// Search in one project or in all.
+priv fn scopes(s: State, mut v: ui.View<Msg>, p: Paint) {
+    v.row("scopes",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0,0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        scope_chip(mut v,p,"all","All projects",s.chrome.scope.is_none(),.Chrome(.Scope(.None)))
+        for i in 0..std.num.min(5,s.projects.len()) {
+            let path = s.projects[i]
+            if project_path(path) { scope_chip(mut v,p,"project-$i",shorten(folder_title(path),20),s.chrome.scope == .Some(path.clone()),.Chrome(.Scope(.Some(path.clone())))) }
+        }
+    }
+    hairline(mut v,"under-scopes",p)
+}
+
+priv fn scope_chip(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if on { p.soft } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text),
+        font: ui.Font.sized(13.0,1), text_trim: .Cap, radius: 7.0, pad: ui.Insets.xy(10.0,0.0),
+    })
+    v.button_box(key,label,.Hug,.Fixed { pt: 26.0 },style,move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+}
+
+priv fn hit_row(mut v: ui.View<Msg>, p: Paint, i: u64, hit: Hit, chosen: bool, keys: str) {
+    let style = v.style(ui.Style { bg: .Some(if chosen { p.select } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    v.row("hit-$i",ui.Box { h: .Fixed { pt: if hit.about == "" { ROW } else { 44.0 } }, style, align: .Center, gap: 11.0, pad: ui.Insets.xy(11.0,0.0) }) { mut v =>
+        v.on_click(.ChooseResult(i))
+        symbol(mut v,"icon",hit.icon,16.0,p.text)
+        v.col("text",ui.Box {}) { mut v =>
+            caption(mut v,"title",hit.title,p.text,14.0,0,true)
+            if hit.about != "" { caption(mut v,"about",hit.about,p.dim,13.5,0,true) }
+        }
+        if keys != "" { caption(mut v,"keys",keys,p.dim,13.0,0,false) }
+    }
+}

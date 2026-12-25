@@ -9,7 +9,7 @@ namespace desktop
 
 /// Cards that draw more than rows. Each reads what it shows from the state.
 @derive(Copy,Eq)
-enum Card { None }
+enum Card { None, Details }
 
 /// A row of a menu.
 struct MenuItem {
@@ -23,6 +23,8 @@ struct MenuItem {
     checked: bool = false,
     danger: bool = false,
     disabled: bool = false,
+    /// Rows that open beside this one.
+    more: Vec<MenuItem> = [],
     /// Begins a new group. Its name can be empty, which draws only the line.
     group: Option<str> = .None,
 }
@@ -39,11 +41,14 @@ struct Popup {
     right: bool = false,
     /// The row that Enter takes.
     chosen: u64 = 0,
+    /// The row whose own rows are open, and the one of those that Enter takes.
+    branch: Option<u64> = .None,
+    twig: u64 = 0,
 }
 
 fn Popup.is_open(o: Popup) -> bool { o.key != "" }
 
-enum PopupAction { Open(Popup), Close, Pick(u64), Move(bool), Take }
+enum PopupAction { Open(Popup), Close, Pick(u64), PickTwig(u64), Move(bool), Take, Branch, Leave }
 
 /// Does the action. A row that was picked gives its message.
 fn State.popup_action(mut s: State, move action: PopupAction) -> Option<Msg> {
@@ -57,13 +62,17 @@ fn State.popup_action(mut s: State, move action: PopupAction) -> Option<Msg> {
         }
         .Close => { s.popup = Popup {}; .None }
         .Move(down) => { s.popup.step(down); .None }
-        .Take => s.pick_row(s.popup.chosen)
+        .Take => if s.popup.branch is .Some(_) { s.pick_twig(s.popup.twig) } else { s.pick_row(s.popup.chosen) }
         .Pick(row) => s.pick_row(row)
+        .PickTwig(row) => s.pick_twig(row)
+        .Branch => { if s.popup.branch.is_none() { s.popup.open_branch(s.popup.chosen) }; .None }
+        .Leave => { s.popup.branch = .None; .None }
     }
 }
 
 priv fn State.pick_row(mut s: State, row: u64) -> Option<Msg> {
     if row >= s.popup.items.len() || s.popup.items[row].disabled { return .None }
+    if s.popup.open_branch(row) { return .None }
     let popup = std.mem.replace(mut s.popup,Popup {})
     let at: u64 = 0
     for item in move popup.items {
@@ -73,19 +82,57 @@ priv fn State.pick_row(mut s: State, row: u64) -> Option<Msg> {
     .None
 }
 
-priv fn Popup.first_row(o: Popup) -> u64 {
-    for i in 0..o.items.len() { if o.items[i].checked && !o.items[i].disabled { return i } }
-    for i in 0..o.items.len() { if !o.items[i].disabled { return i } }
+/// Opens the rows of a row that has some.
+priv fn Popup.open_branch(mut o: Popup, row: u64) -> bool {
+    if row >= o.items.len() || o.items[row].disabled || o.items[row].more.is_empty() { return false }
+    o.chosen = row
+    o.branch = .Some(row)
+    o.twig = first_open(o.items[row].more)
+    true
+}
+
+priv fn State.pick_twig(mut s: State, row: u64) -> Option<Msg> {
+    let .Some(at) = s.popup.branch else { return .None }
+    if at >= s.popup.items.len() || row >= s.popup.items[at].more.len() || s.popup.items[at].more[row].disabled { return .None }
+    let popup = std.mem.replace(mut s.popup,Popup {})
+    let i: u64 = 0
+    for item in move popup.items {
+        if i == at {
+            let j: u64 = 0
+            for twig in move item.more {
+                if j == row { return .Some(move twig.msg) }
+                j += 1
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn first_open(items: Vec<MenuItem>) -> u64 {
+    for i in 0..items.len() { if items[i].checked && !items[i].disabled { return i } }
+    for i in 0..items.len() { if !items[i].disabled { return i } }
     0
 }
 
+priv fn Popup.first_row(o: Popup) -> u64 {
+    first_open(o.items)
+}
+
 priv fn Popup.step(mut o: Popup, down: bool) {
-    let n = o.items.len()
-    let at = o.chosen
+    if o.branch is .Some(row) { o.twig = step_open(o.items[row].more,o.twig,down) }
+    else { o.chosen = step_open(o.items,o.chosen,down) }
+}
+
+priv fn step_open(items: Vec<MenuItem>, from: u64, down: bool) -> u64 {
+    let n = items.len()
+    let at = from
     for _ in 0..n {
         at = if down { (at+1) % n } else { (at+n-1) % n }
-        if !o.items[at].disabled { o.chosen = at; return }
+        if !items[at].disabled { return at }
     }
+    from
 }
 
 const MENU_ROW: f32 = 32.0
@@ -123,7 +170,7 @@ fn floating(mut v: ui.View<Msg>, p: Paint, radius: f32 = 12.0) -> ui.StyleId {
 }
 
 /// Covers the window, so that nothing behind takes the click that closes what is open.
-priv fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
+fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
     let style = v.style(ui.Style { bg: .Some(scrim), pad: ui.Insets.zero() })
     v.rect("backdrop",ui.Box { w: .Fill, h: .Fill, style })
     v.on_click(move msg)
@@ -146,6 +193,9 @@ fn popup_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
             v.key(.Down,ui.Mods {},.Popup(.Move(true)))
             v.key(.Up,ui.Mods {},.Popup(.Move(false)))
             v.key(.Enter,ui.Mods {},.Popup(.Take))
+            v.key(.Right,ui.Mods {},.Popup(.Branch))
+            v.key(.Left,ui.Mods {},.Popup(.Leave))
+            for i in 0..o.items.len() { if o.items[i].keys.len() == 1 { v.key(.Char { ch: o.items[i].keys.lower().byte(0).to_u32() },ui.Mods {},.Popup(.Pick(i))) } }
         }
         backdrop(mut v,ui.Color.clear(),.Popup(.Close))
         v.col("place",ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
@@ -159,10 +209,34 @@ fn popup_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
                 } else { card_body(s,o.card,mut v,inner) }
             }
         }
+        if o.branch is .Some(row) { branch_panel(o,row,at,vp,mut v,p) }
     }
 }
 
-priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: bool) {
+/// The rows of one row, beside it, or at its other side when there is no room.
+priv fn branch_panel(o: Popup, row: u64, menu: ui.Rect, vp: ui.Size, mut v: ui.View<Msg>, p: Paint) {
+    let rows = o.items[row].more
+    let y = menu.y+1.0
+    for i in 0..row { y += o.items[i].height() }
+    if o.items[row].group is .Some(name) { y += if name == "" { 13.0 } else { 28.0 } }
+    let tall = 2.0*MENU_PAD+2.0
+    for item in rows { tall += item.height() }
+    tall = std.num.min(tall,vp.h-2.0*POPUP_EDGE)
+    let wide = std.num.min(MENU_WIDTH,vp.w-2.0*POPUP_EDGE)
+    let right = menu.x+menu.w+4.0
+    let x = if right+wide+POPUP_EDGE <= vp.w { right } else { std.num.max(POPUP_EDGE,menu.x-wide-4.0) }
+    v.col("beside",ui.Box { h: .Fill, pad: ui.Insets { left: x, top: std.num.max(POPUP_EDGE,std.num.min(y,vp.h-POPUP_EDGE-tall)) } }) { mut v =>
+        let panel = floating(mut v,p)
+        let inner = p.on(p.popup)
+        v.col("panel",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, style: panel }) { mut v =>
+            v.scroll("rows",ui.Box { h: .Fill, pad: ui.Insets.all(MENU_PAD) }) { mut v =>
+                for i in 0..rows.len() { menu_row(mut v,inner,i,rows[i],i == o.twig,true) }
+            }
+        }
+    }
+}
+
+priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: bool, twig: bool = false) {
     if m.group is .Some(name) {
         if name == "" { v.col("rule-$i",ui.Box { h: .Fixed { pt: 13.0 }, justify: .Center }) { mut v => hairline(mut v,"line",p) } }
         else { v.col("group-$i",ui.Box { h: .Fixed { pt: 28.0 }, justify: .End, pad: ui.Insets { left: 10.0, bottom: 5.0 } }) { mut v => caption(mut v,"name",name,p.faint,12.0,1,true) } }
@@ -174,7 +248,7 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
         opacity: if m.disabled { 0.6 } else { 1.0 },
     })
     v.row("row-$i",ui.Box { h: .Fixed { pt: if m.detail == "" { MENU_ROW } else { MENU_TALL_ROW } }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
-        if !m.disabled { v.on_click(.Popup(.Pick(i))) }
+        if !m.disabled { v.on_click(.Popup(if twig { .PickTwig(i) } else { .Pick(i) })) }
         if m.icon != "" { symbol(mut v,"icon",m.icon,16.0,if m.danger { p.danger } else { p.dim }) }
         v.col("text",ui.Box { gap: 1.0 }) { mut v =>
             caption(mut v,"label",m.label,ink,14.0,0,true)
@@ -182,13 +256,14 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
         }
         if m.keys != "" { caption(mut v,"keys",m.keys,p.faint,12.0,0,false) }
         if m.checked { symbol(mut v,"check","check",16.0,p.text) }
+        if !m.more.is_empty() { symbol(mut v,"more","chevron-right",14.0,p.dim) }
     }
 }
 
 /// The height that a card wants. It gets less in a small window, so a card scrolls what can be long.
-priv fn card_height(_s: State, card: Card) -> f32 { match card { .None => 0.0 } }
+priv fn card_height(s: State, card: Card) -> f32 { match card { .None => 0.0, .Details => details_height(s) } }
 
-priv fn card_body(_s: State, card: Card, mut _v: ui.View<Msg>, _p: Paint) { match card { .None => {} } }
+priv fn card_body(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) { match card { .None => {}, .Details => details_card(s,mut v,p) } }
 
 /// Opens a popup when the control that was just closed is pressed, or gets Enter or Space.
 /// `make` runs only then.
@@ -252,7 +327,10 @@ fn dialog(mut v: ui.View<Msg>, p: Paint, key: str, title: str, width: f32, close
             let panel = floating(mut v,p,16.0)
             let inner = p.on(p.popup)
             v.col("card",ui.Box { w: .Fixed { pt: std.num.min(width,vp.w-32.0) }, h: .Hug, max_h: vp.h-48.0, style: panel, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
-                v.row("title",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v => caption(mut v,"text",title,p.text,16.0,1,true) }
+                v.row("title",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+                    caption(mut v,"text",title,p.text,16.0,1,true)
+                    glyph(mut v,inner,"close","x","Close",false,close())
+                }
                 body(mut v,inner)
             }
         }

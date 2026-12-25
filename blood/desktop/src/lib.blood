@@ -9,6 +9,9 @@
 /// A new profile starts at the project picker before any sidecar or provider runs.
 /// Project defaults are separate from the model override for new chats. Spending
 /// totals cover recently opened root chats and preserve missing prices.
+/// The chat expands one locally validated report series as labeled bars.
+/// Rust can present a line plot. Blood keeps the exact number and category
+/// together at narrow widths. Unsupported axes remain visible as source.
 /// Durable Task mode is intentionally absent.
 namespace desktop
 

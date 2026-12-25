@@ -187,7 +187,7 @@ enum Msg {
     Usage(UsageAction),
     Behavior(BehaviorEdit), InheritModel,
     Remote(RemoteAction),
-    RetryTool(RowKey), InspectText(RowKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
+    RetryTool(RowKey), InspectText(RowKey), InspectChart(ChartKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
     UndoFile, RedoFile, PagePreview, ReturnToEditor, FitPage(bool),
     Topics,
     ConfirmClose, KeepOpen, DiscardPreview, KeepPreview, ResolveTurn,
@@ -238,6 +238,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Dismiss => { s.error = ""; s.info = "" }
         .RetryTool(key) => s.retry_tool(key)
         .InspectText(key) => s.inspect_reply(key)
+        .InspectChart(key) => s.inspect_chart(key)
         .CopyText(key) => s.copy_reply(key,.None)
         .CopyCode { key, block } => s.copy_reply(key,.Some(block))
         .CopyCurrent => if s.reading is .Some(page) { s.copy_request = .Some(page.text.clone()) }
@@ -526,6 +527,7 @@ fn State.select(mut s: State, id: str) {
         s.widget = Widget {}
     }
     s.generation += 1
+    s.reading = .None
     s.usage.switch_chat(id)
     s.running = ""
     s.title = "New chat"

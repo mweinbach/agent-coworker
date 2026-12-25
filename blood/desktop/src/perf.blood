@@ -163,7 +163,15 @@ priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats>
     if streaming {
         let .Some(reply) = state.feed.rows.get_view(state.feed.rows.len()-1) else { return .None }
         if state.error != "" || reply.text != document || reply.item != "last" { return .None }
-        if name == "streaming_ui" && !state.feed.has_report() { return .None }
+        if name == "streaming_ui" {
+            if !state.feed.has_report() { return .None }
+            // Keep semantics out of the timer. Decoding a chart alone cannot
+            // demonstrate that the streaming transcript lets a reader open it.
+            let transcript = ui.key("shell").child("main").child("chat").child("transcript")
+            let figure = transcript.index(state.feed.rows.len()-1).index(2).child("enlarge")
+            let .Some(box) = scene.rect_of(figure) else { return .None }
+            if box.w < 20.0 || box.h < 20.0 || !accessibility_tree(scene).contains("Enlarge visualization") { return .None }
+        }
     }
     times.sort()
     let .Some(peak) = times.get_cloned(samples-1) else { return .None }

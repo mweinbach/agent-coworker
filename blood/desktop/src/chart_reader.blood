@@ -1,0 +1,57 @@
+/// A report figure is a local, read-only view of a single validated block.
+/// The original event stays attached to the exact row and closed fence.
+/// No model code, resources, generated events or clipboard writes on open.
+namespace desktop
+
+struct ChartKey { row: RowKey, part: u64, body: str }
+
+fn State.inspect_chart(mut s: State, key: ChartKey) {
+    if s.screen != .Chat || !s.same_row(key.row) || s.prompt.is_some() || s.widget.source != "" ||
+        s.reading.is_some() || s.drawer || s.verifying_exit || s.discard_requested { return }
+    let row = s.feed.rows[key.row.index]
+    if row.role != .Agent || key.part >= row.blocks.len() { return }
+    let b = row.blocks[key.part]
+    if b.kind != .Gen || b.tag != "ui" || b.body != key.body { return }
+    let .Some(.Chart { title,.. }) = b.report else { return }
+    s.reading = .Some(ReadMessage {
+        title: title.clone(), text: b.body.clone(), lines: [], figure: b.report.clone(),
+    })
+}
+
+/// Stack labels and values on narrow screens. Keep the data and title in
+/// one scroller so that long content never moves the close button offscreen.
+fn enlarged_chart(chart: Report, mut v: ui.View<Msg>, p: Paint) {
+    let .Chart { title,name,values,scale,target } = chart else { return }
+    let bg = fill(mut v,p.bg)
+    let tick = v.style(ui.Style { bg: .Some(p.accent), radius: 5.0 })
+    let track = v.style(ui.Style { bg: .Some(p.rim), radius: 5.0 })
+    let lane = std.num.clamp(v.vp().w-84.0,40.0,876.0)
+    v.col("figure-reader",ui.Box { h: .Fill, pad: ui.Insets.all(18.0), style: bg, gap: 14.0 }) { mut v =>
+        v.row("toolbar",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            action(mut v,p,"back","‹  Back",.Soft,.ExitReader)
+            v.space()
+            action(mut v,p,"copy","Copy chart data",.Soft,.CopyCurrent)
+        }
+        v.scroll("chart",ui.Box { h: .Fill, gap: 12.0, max_w: 960.0 }) { mut v =>
+            paragraph(mut v,"title",title,p.text,24.0,1)
+            paragraph(mut v,"series",name,p.dim,15.0,1)
+            if target != "" { paragraph(mut v,"target",target,p.accent,14.0,1) }
+            for i in 0..values.len() {
+                let item = values[i]
+                let height = 12.0f32
+                let extent = if scale > 0.0 { lane * (item.value/scale).to_f32() } else { 0.0 }
+                v.col_ix(i,ui.Box { gap: 6.0, pad: ui.Insets.xy(0.0,4.0) }) { mut v =>
+                    paragraph(mut v,"point",item.label,p.dim,14.0,1)
+                    paragraph(mut v,"value",item.display,p.text,18.0,1)
+                    v.row("track",ui.Box { w: .Fixed { pt: lane }, h: .Fixed { pt: height }, style: track }) { mut v =>
+                        if extent > 0.0 {
+                            v.col("value-band",ui.Box { w: .Fixed { pt: extent }, h: .Fill, style: tick }) { mut v => v.space() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.key(.Escape,ui.Mods {},.ExitReader)
+    v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.CopyCurrent)
+}

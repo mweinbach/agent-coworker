@@ -2,7 +2,7 @@
 /// ordinary reducer, native renderer and accessibility projection are used.
 namespace desktop
 
-priv const SCENES: str = "default\nlight\ndark\nchat\nchat-demo\nrelease-check\nsettings\nmodels\nonboarding\nsearch\nhistory\nneeds-input\napproval\nactivity\nstreaming\ninsights\ngenui\nquick-chat\nthread-window\nutility\nfiles\ncomparison-csv\nword\nword-editor\nsheet-editor\nslides-editor\nupdates\nplugins\narchived\nhandoff\ncomparison\nfile-starters\ndiagnostics\nsettings-general\nsettings-models\nsettings-tools\nsettings-desktop\nsettings-updates\nmarkdown\ngenui-card\nreconnecting\ngenui-toggle\ngenui-svg\npreview-error\neditor-dirty\nsign-in\nprovider-status\nextensions\nmcp-servers\nconnectors\nmemory\nagent-profiles\nsettings-privacy\nsettings-memory\nsettings-mcp\nsettings-connectors\nsettings-agents\nvector-preview\npdf-preview\nworkspace-markdown\ncommands\nmentions\nsettings-project\nunsaved-before-close\nquit-draft\ndiscard-edits\nthread-compact\nquick-compose\nsettings-account\ncredential-error\neditor-undo\nsheet-dirty\naccount-switch\ncomposer-attachments\nsmoke-compact\nmessage-reader\ncommand-palette\ncompact-drawer\nqueued-decisions\nawaiting-receipt\nfile-approval\nlong-question\nmultiline-composer\ndraft-reader\nformula-bar\nformula-edit\nsettings-chats\nconversation-import\nconversation-import-review\nconversation-import-complete\nsettings-backups\nbackup-restore\nsettings-usage\nusage-models\nusage-limit\nusage-error\nproject-picker\nsettings-defaults"
+priv const SCENES: str = "default\nlight\ndark\nchat\nchat-demo\nrelease-check\nchart-reader\nchart-long-labels\nsettings\nmodels\nonboarding\nsearch\nhistory\nneeds-input\napproval\nactivity\nstreaming\ninsights\ngenui\nquick-chat\nthread-window\nutility\nfiles\ncomparison-csv\nword\nword-editor\nsheet-editor\nslides-editor\nupdates\nplugins\narchived\nhandoff\ncomparison\nfile-starters\ndiagnostics\nsettings-general\nsettings-models\nsettings-tools\nsettings-desktop\nsettings-updates\nmarkdown\ngenui-card\nreconnecting\ngenui-toggle\ngenui-svg\npreview-error\neditor-dirty\nsign-in\nprovider-status\nextensions\nmcp-servers\nconnectors\nmemory\nagent-profiles\nsettings-privacy\nsettings-memory\nsettings-mcp\nsettings-connectors\nsettings-agents\nvector-preview\npdf-preview\nworkspace-markdown\ncommands\nmentions\nsettings-project\nunsaved-before-close\nquit-draft\ndiscard-edits\nthread-compact\nquick-compose\nsettings-account\ncredential-error\neditor-undo\nsheet-dirty\naccount-switch\ncomposer-attachments\nsmoke-compact\nmessage-reader\ncommand-palette\ncompact-drawer\nqueued-decisions\nawaiting-receipt\nfile-approval\nlong-question\nmultiline-composer\ndraft-reader\nformula-bar\nformula-edit\nsettings-chats\nconversation-import\nconversation-import-review\nconversation-import-complete\nsettings-backups\nbackup-restore\nsettings-usage\nusage-models\nusage-limit\nusage-error\nproject-picker\nsettings-defaults"
 
 priv struct Selection {
     scene: str = "default",
@@ -310,12 +310,22 @@ fn fixture(name: str) -> State {
             s.signin_methods(std.json.Value.parse(r#"{"methods":{"anthropic":[{"id":"browser","label":"Sign in with browser","type":"oauth"},{"id":"key","label":"Connect with a key file","type":"api"}]}}"#) ?? .Null)
             if name == "sign-in" { s.connect_provider("anthropic","key") }
         }
-        "release-check" => {
+        "release-check" | "chart-reader" | "chart-long-labels" => {
             s.feed = Feed {}
             s.active = "review"
             s.title = "Release checks"
             s.feed.record("question","initial",.User,"You","Can we start the release?","",true)
-            s.feed.stream("review","check",.Agent,REVIEW_FENCES)
+            if name == "chart-long-labels" {
+                s.feed.record("review","check",.Agent,"Cowork",CHART_NARROW_FIXTURE,"",true)
+            } else { s.feed.stream("review","check",.Agent,REVIEW_FENCES) }
+            if name != "release-check" {
+                let part: u64 = if name=="chart-reader" { 2 } else { 0 }
+                let key = RowKey { index: 1, gen: s.generation, turn: "review",item: "check" }
+                if s.feed.rows.len() > 1 && part < s.feed.rows[1].blocks.len() {
+                    let data = s.feed.rows[1].blocks[part].body.clone()
+                    s.act(.InspectChart(ChartKey { row: move key, part, body:move data }))
+                }
+            }
         }
         "genui-card" | "genui" => { s.feed.record("turn","chart",.Agent,"Cowork",GEN_EXAMPLE,"",true); s.open_widget(s.feed.rows.len()-1,0) }
         "streaming" => {
@@ -326,6 +336,9 @@ fn fixture(name: str) -> State {
     }
     s
 }
+
+/// Narrow-window example with long category labels and an all-zero baseline.
+const CHART_NARROW_FIXTURE: str = "```ui\n{\"type\":\"chart\",\"kind\":\"bar\",\"title\":\"Requests waiting for review\",\"unit\":\"requests\",\"labels\":[\"Waiting for team assignment\",\"Scheduled for compliance review\",\"Waiting for a project decision\"],\"series\":[{\"name\":\"Open requests by next action\",\"values\":[0,0,0]}],\"target\":0}\n```\n"
 
 const SVG_EXAMPLE: str = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"510\" height=\"154\" viewBox=\"0 0 510 154\"><rect x=\"20\" y=\"25\" width=\"430\" height=\"34\" rx=\"12\" fill=\"#67cfa0\"/><rect x=\"20\" y=\"83\" width=\"306\" height=\"34\" rx=\"12\" fill=\"#f58b56\"/></svg>\n```"
 const TOGGLE_EXAMPLE: str = "```genui\nconst [ready,setReady] = useState(false)\n<Card><Heading>Review checklist</Heading><Checkbox checked={ready} onChange={setReady} label=\"Check the project dates\" /><Text>{ready ? 'Reviewed' : 'Not reviewed'}</Text></Card>\n```"

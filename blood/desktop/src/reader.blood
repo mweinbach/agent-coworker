@@ -1,10 +1,14 @@
 /// An item identity binds each action to its message. Expanded text uses an
 /// immutable local snapshot while the underlying conversation keeps streaming.
+/// A validated chart uses the same close, approval and clipboard handling.
 namespace desktop
 
 struct RowKey { index: u64, gen: u64, turn: str, item: str }
 
-struct ReadMessage { title: str, text: str, lines: Vec<str> }
+struct ReadMessage {
+    title: str, text: str, lines: Vec<str>,
+    figure: Option<Report> = .None,
+}
 
 fn State.same_row(s: State, key: RowKey) -> bool {
     if key.gen != s.generation || key.index >= s.feed.rows.len() { return false }
@@ -58,6 +62,7 @@ fn view_actions(m: Row, key: RowKey, mut v: ui.View<Msg>, p: Paint) {
 }
 
 fn full_reply(r: ReadMessage, mut v: ui.View<Msg>, p: Paint) {
+    if r.figure is .Some(chart) { enlarged_chart(chart,mut v,p); return }
     let bg = fill(mut v,p.bg)
     v.col("raw-message",ui.Box { h: .Fill, pad: ui.Insets.all(20.0), style: bg, gap: 12.0 }) { mut v =>
         v.row("toolbar",ui.Box { align: .Center, gap: 6.0 }) { mut v =>

@@ -57,7 +57,14 @@ fn message(row: Row, ix: u64, mut v: ui.View<Msg>, p: Paint, trace: bool, genera
     for j in 0..std.num.min(row.blocks.len(),32) {
         let b = row.blocks[j]
         v.col_ix(j,ui.Box { gap: 6.0 }) { mut v =>
-            if report_drawn(b,mut v,p) { return }
+            if b.report is .Some(g) {
+                report_panel(g,mut v,p)
+                if g is .Chart { .. } && row.role is .Agent {
+                    let figure = ChartKey { row: key.clone(), part: j, body: b.body.clone() }
+                    action(mut v,p,"enlarge","Enlarge visualization",.Soft,.InspectChart(move figure))
+                }
+                return
+            }
             if b.kind == .Gen || b.tag == "svg" {
                 action(mut v,p,"show","Open interactive preview",.Accent,.Generate { row: ix, part: j })
             }
@@ -71,12 +78,6 @@ fn message(row: Row, ix: u64, mut v: ui.View<Msg>, p: Paint, trace: bool, genera
         paragraph(mut v,"stream",shorten(row.text[row.preview_end..].trim_start(),8192),p.text,15.0)
     }
     view_actions(row,key,mut v,p)
-}
-
-priv fn report_drawn(b: Block, mut v: ui.View<Msg>, p: Paint) -> bool {
-    let .Some(g) = b.report else { return false }
-    report_panel(g,mut v,p)
-    true
 }
 
 fn render_block(b: Block, mut v: ui.View<Msg>, p: Paint) {

@@ -239,7 +239,7 @@ Use `--list-scenes` for the current registry. The list includes every active Rus
 The deprecated durable Tasks view is excluded.
 
 ```text
-default light dark chat chat-demo release-check settings models onboarding search history needs-input
+default light dark chat chat-demo release-check chart-reader chart-long-labels settings models onboarding search history needs-input
 approval activity streaming insights genui quick-chat thread-window utility files comparison-csv word
 word-editor sheet-editor slides-editor updates plugins archived handoff comparison file-starters diagnostics
 settings-general settings-models settings-tools settings-desktop settings-updates markdown genui-card
@@ -289,11 +289,25 @@ any frames. If a reference case stops on a rendering assertion, report it
 separately and compare only the rows it completed. The renderer and event
 sequence affect the numbers in both programs.
 
+### Reading a chart
+
+Choose **Enlarge visualization** as soon as the chart in a report has arrived.
+Cowork opens a snapshot with the title, target, series, category labels and
+values. The labels sit above the bars so the numbers remain readable in narrow
+windows. A single line series uses the same view as a bar series. Scrolling
+the chart leaves your place in the conversation alone. Back or Escape returns
+to the conversation. An incoming approval closes this reader.
+
+Choose **Copy chart data** or press Command-C to copy the JSON for just that
+chart. Opening the reader does not execute anything or copy any data. It needs
+no provider, network, tool call or interactive preview. Unsupported charts
+keep their source, so their original information stays available.
+
 ### What streaming UI measures
 
 A release report uses four complete `ui` fences at the start of an agent message. Cards, metric summaries and a single numeric series become native controls as each fence closes. Later text remains live. Finalization replaces the temporary prefix with Markdown and keeps the same labels and values. An unrecognized block retains its source. A report never executes code in the transcript. Other supported interactive programs still require a preview click.
 
-The `streaming` and `streaming_ui` cases feed 150 separate JSON-RPC deltas through the client decoder. Both verify the entire text at the end of the run. The report case also checks the summary, three metrics, seven chart points and a warning. The offscreen budgets measure CPU work. The Rust runner requires an enlarged chart control which its current fixture did not produce on this Mac, so we cannot claim the Rust comparison gate has passed.
+The `streaming` and `streaming_ui` cases feed 150 separate JSON-RPC deltas through the client decoder. Both verify the entire text at the end of the run. The report case also checks the summary, three metrics, seven chart points, a warning and the actual expand control after timing. The offscreen budgets measure CPU work. The Rust runner requires an enlarged chart control which its current fixture did not produce on this Mac, so we cannot claim the Rust comparison gate has passed.
 
 ## Opt-in transport integration
 

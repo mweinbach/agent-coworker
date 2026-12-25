@@ -1,0 +1,186 @@
+namespace desktop
+
+priv fn chart_chat(finalized: bool = false) -> State {
+    let s = fixture("chat-demo")
+    s.error = ""
+    s.info = ""
+    s.feed = Feed {}
+    s.running = if finalized { "" } else { "run" }
+    s.drawer = false
+    s.side = false
+    s.widget = Widget {}
+    s.error = ""
+    s.info = ""
+    if finalized { s.feed.record("run","answer",.Agent,"Cowork",REVIEW_FENCES,"",true) }
+    else { s.feed.stream("run","answer",.Agent,REVIEW_FENCES) }
+    s
+}
+
+priv fn chart_selection(s: State) -> ChartKey {
+    let requested = RowKey { index: 0,turn: "run",item: "answer",gen: s.generation }
+    ChartKey { row: move requested, part: 2, body: s.feed.rows[0].blocks[2].body.clone() }
+}
+
+test "A streamed chart is a local read snapshot. Escape restores the composer while updates continue" {
+    for finalized in [false,true] {
+        let s = chart_chat(finalized)
+        assert s.feed.has_report() && s.reading.is_none() && s.effects.is_empty()
+        let selection = chart_selection(s)
+        let source = selection.body.clone()
+        s.draft.set("Keep this draft")
+        s.act(.InspectChart(move selection))
+        if !finalized { s.feed.stream("run","answer",.Agent,"Later Markdown keeps arriving.") }
+        let .Some(book) = s.reading else { assert false; return }
+        assert book.figure is .Some(.Chart { .. }) && book.text==source && book.lines.is_empty()
+        assert s.copy_request.is_none() && s.effects.is_empty() && s.widget.source == ""
+        let w = ui.Scene.open<Msg>(4096,390.0,720.0)
+        let host = ui.FakeShell {}
+        let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+        assert semantic_ids_ok(w)
+        let tree = accessibility_tree(w)
+        assert tree.contains("Copy chart data") && tree.contains("Back")
+        assert !tree.contains("Open interactive preview") && !tree.contains("Keep this draft")
+        w.input_with(mut s,.Key { key: .Escape, mods: ui.Mods {} },draw,on_scene)
+        assert s.reading.is_none() && s.draft.value == "Keep this draft"
+        assert s.effects.is_empty() && s.copy_request.is_none()
+        if !finalized { assert s.feed.rows[0].text.ends_with("Later Markdown keeps arriving.") }
+    }
+}
+
+test "Chart action uses the exact fence and row, cannot follow a changed message and does not dispatch model control" {
+    let s = chart_chat()
+    let k = chart_selection(s)
+    let malformed = k.clone()
+    malformed.part = std.u64.MAX
+    s.act(.InspectChart(move malformed))
+    assert s.reading.is_none()
+    let card = k.clone()
+    card.part = 0
+    card.body = s.feed.rows[0].blocks[0].body.clone()
+    s.act(.InspectChart(move card))
+    assert s.reading.is_none()
+    s.feed.record("run","answer",.Agent,"Cowork",REVIEW_FENCES.replace("API response time (P95)","Replacement latency"),"",true)
+    assert s.feed.has_report()
+    s.act(.InspectChart(k.clone()))
+    assert s.reading.is_none()
+    let fresh = chart_selection(s)
+    s.generation += 1
+    s.act(.InspectChart(move fresh))
+    assert s.reading.is_none() && s.effects.is_empty()
+    let current = chart_selection(s)
+    s.act(.InspectChart(move current))
+    assert s.reading.is_some()
+    // Only a committed chat change should drop the reader.
+    s.act(.Select(""))
+    assert s.reading.is_some() && s.error.contains("before switching chats")
+    s.running = ""
+    s.link = .Offline
+    s.act(.Select(""))
+    assert s.reading.is_none()
+    assert s.widget.source == "" && s.copy_request.is_none()
+}
+
+test "Chart value labels, units and targets stay readable for zero scales, narrow widths and long series" {
+    let config = r#"{"type":"chart","title":"Baseline at launch","kind":"bar","labels":["Birmingham in the Midlands","Gothenburg by the harbour"],"series":[{"name":"Observed volume","values":[0,0]}],"target":0,"unit":"orders"}"#
+    let s = fixture("chat-demo")
+    s.feed = Feed {}
+    s.feed.record("run","answer",.Agent,"Cowork","```ui\n$config\n```\n","",true)
+    let token = ChartKey { row: RowKey { index: 0,turn:"run",item:"answer",gen:s.generation }, part: 0, body: s.feed.rows[0].blocks[0].body.clone() }
+    s.act(.InspectChart(move token))
+    assert s.reading.is_some()
+    for width in [360.0f32,480.0f32,1280.0f32] {
+        let w = ui.Scene.open<Msg>(4096,width,720.0)
+        let host = ui.FakeShell {}
+        let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+        let tree = accessibility_tree(w)
+        assert tree.contains("Baseline at launch") && tree.contains("Observed volume")
+        assert tree.contains("Gothenburg by the harbour") && tree.contains("Birmingham in the Midlands")
+        assert tree.contains("0 orders") && tree.contains("Target") && semantic_ids_ok(w)
+    }
+    assert s.copy_request.is_none() && s.effects.is_empty()
+    s.act(.CopyCurrent)
+    assert s.copy_request is .Some(request) && request.trim_view()==config
+    s.act(.ExitReader)
+    assert s.reading.is_none()
+}
+
+/// Read the presented window coordinates, not the relative child frames in
+/// the semantic tree. A scrolled transcript translates both the list and its row.
+priv fn click_figure_button(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id, width: f32, height: f32) {
+    let .Some(rect) = w.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    assert rect.w >= 24.0 && rect.h >= 24.0 && x>0.0 && y>0.0 && x<width && y<height
+    w.input_with(mut s,.Move { x,y },draw,on_scene)
+    w.input_with(mut s,.Down { x,y },draw,on_scene)
+    assert w.pressed()==id && w.focused()==id
+    w.input_with(mut s,.Up { x,y },draw,on_scene)
+}
+
+test "Click the chart from a rendered, streaming report then read and return without shifting the chat" {
+    for (width,height) in [(390.0f32,720.0f32),(1280.0f32,820.0f32)] {
+        let s = chart_chat()
+        s.feed.settle()
+        let w = ui.Scene.open<Msg>(8192,width,height)
+        let shell = ui.FakeShell {}
+        let font = ui.OutlineText {}
+        for _ in 0..12 {
+            let _ = w.step_with(s,mut shell,font,draw)
+            if !s.feed.measured(w) { break }
+            w.invalidate()
+        }
+        assert s.reading.is_none() && semantic_ids_ok(w)
+        assert accessibility_tree(w).contains("Enlarge visualization")
+        let at = s.feed.list.offset()
+        let transcript = ui.key("shell").child("main").child("chat").child("transcript")
+        let button = transcript.index(0).index(2).child("enlarge")
+        click_figure_button(mut w,mut s,button,width,height)
+        assert s.reading.is_some()
+        w.invalidate()
+        let _ = w.step_with(s,mut shell,font,draw)
+        let tree = accessibility_tree(w)
+        assert tree.contains("API response time (P95)") && !tree.contains("Enlarge visualization")
+        assert tree.contains("P95 latency") && tree.contains("250 ms") && tree.contains("222 ms")
+        assert semantic_ids_ok(w) && !tree.contains("Open interactive preview")
+        let toolbar = ui.key("figure-reader").child("toolbar")
+        click_figure_button(mut w,mut s,toolbar.child("back"),width,height)
+        assert s.reading.is_none() && s.feed.list.offset()==at
+        assert s.effects.is_empty() && s.copy_request.is_none() && s.widget.source == ""
+    }
+}
+
+test "An inline chart yields to an incoming question and a delayed click cannot cover the prompt" {
+    let s = chart_chat()
+    s.active = "thread"
+    s.running = "turn"
+    let key = chart_selection(s)
+    s.act(.InspectChart(key.clone()))
+    assert s.reading.is_some() && s.effects.is_empty()
+    s.receive(r#"{"id":"local","method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"turn","requestId":"choose","question":"Which day?"}}"#)
+    assert s.reading.is_none() && s.prompt.is_some()
+    s.act(.InspectChart(move key))
+    assert s.reading.is_none() && s.prompt.is_some() && s.effects.is_empty()
+    assert s.copy_request.is_none() && s.widget.source == ""
+}
+
+test "Named chart reader scenes open the actual validated report and a scrollable table at both widths" {
+    for name in ["chart-reader","chart-long-labels"] {
+        let s = fixture(name)
+        let .Some(book) = s.reading else { assert false; return }
+        assert book.figure is .Some(.Chart { .. }) && book.text.starts_with("{")
+        assert s.active == "review" && s.effects.is_empty() && s.widget.source == ""
+        for width in [360.0f32,1160.0f32] {
+            let w = ui.Scene.open<Msg>(8192,width,740.0)
+            let shell = ui.FakeShell {}
+            let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+            let tree = accessibility_tree(w)
+            assert semantic_ids_ok(w) && tree.contains("Copy chart data")
+            if name == "chart-reader" {
+                assert tree.contains("API response time (P95)") && tree.contains("222 ms") && tree.contains("250 ms")
+            } else {
+                assert tree.contains("Open requests by next action") && tree.contains("0 requests")
+                assert tree.contains("Scheduled for compliance review")
+            }
+        }
+    }
+}

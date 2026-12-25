@@ -1,0 +1,361 @@
+/// Reading and writing the file of the spreadsheet editor.
+///
+/// The file is read here, as the server sends no more than 12 MB. It is written only by the server, which checks that nobody else
+/// changed it. One request is on its way at a time, and changes that were refused wait until the user tries again or gives them up.
+namespace desktop
+
+const PATCH_METHOD: str = "cowork/workspace/spreadsheet/patch"
+/// A request may have 2 MB. Changes that are longer go as the whole file.
+const MAX_SHEET_OPS: u64 = 1_500_000
+/// A larger file goes through a folder that only this user can read.
+const MAX_SENT_FILE: u64 = 1024 * 1024
+const WATCH_NS: u64 = 2_000_000_000
+/// Names that are tried for a new file.
+const MAX_NEW_NAMES: u32 = 100
+
+struct SheetSave {
+    /// Changes that weren't sent, and whether the whole file has to go instead.
+    waiting: Vec<str> = [],
+    whole: bool = false,
+    /// What the request on its way has.
+    sent: Vec<str> = [],
+    sent_whole: bool = false,
+    busy: bool = false,
+    /// The server refused the changes that wait.
+    stuck: bool = false,
+    saved: bool = false,
+    /// The file as it was read or written last, as the server names it.
+    version: std.json.Value = .Null,
+    print: str = "",
+    /// The user decided to go past what the author restricted, or changed the protection.
+    person: bool = false,
+    /// A file with an older format goes into a new file, when the user saves.
+    old: bool = false,
+    changed: bool = false,
+    number: u32 = 1,
+    keeps_macros: Option<bool> = .None,
+    /// What to do after saving.
+    then: SheetNext = .None,
+    checked_ns: u64 = 0,
+    /// The number of the read that is wanted.
+    reading: u64 = 0,
+}
+
+enum SheetNext { None, Close, Open(str) }
+
+/// A file that was read for the editor.
+struct SheetBytes { path: str, bytes: Vec<u8>, version: protocol.FileVersion, can_write: bool }
+
+struct OpenedSheet { path: str, file: workbooks.OpenFile, clock: workbooks.Clock, version: protocol.FileVersion, can_write: bool }
+
+fn SheetView.unsaved(v: SheetView) -> bool {
+    v.is_open() && (v.save.busy || v.save.stuck || !v.save.waiting.is_empty() || v.save.whole || v.save.changed || !(v.entry is .None))
+}
+
+/// Whether the open workbook can go. A file that waits to be saved goes on with `next` afterwards.
+fn State.leave_sheet(mut s: State, move next: SheetNext) -> bool {
+    if !s.sheet.is_open() { return true }
+    if !s.sheet_commit() || !s.commit_chart() { s.screen = .Preview; return false }
+    if !s.sheet.unsaved() { return true }
+    s.sheet.save.then = move next
+    if s.sheet.save.stuck || s.sheet.save.changed {
+        s.sheet.ask = .Leave
+        s.screen = .Preview
+    }
+    false
+}
+
+/// Closes the workbook. Its images are freed in the next frame.
+fn State.drop_sheet(mut s: State) {
+    let old = std.mem.replace(mut s.sheet,SheetView {})
+    s.sheet.tiles = move old.tiles
+    s.sheet.stamp = old.stamp+1
+}
+
+fn State.close_sheet(mut s: State) {
+    if !s.leave_sheet(.Close) { return }
+    s.drop_sheet()
+    s.preview = Document {}
+    s.act(.Navigate(.Files))
+}
+
+/// Gives up what wasn't saved, and goes where the user wanted.
+fn State.discard_sheet(mut s: State) {
+    let next = std.mem.replace(mut s.sheet.save.then,.None)
+    s.drop_sheet()
+    s.preview = Document {}
+    if next is .Open(path) { s.open_file(path) } else { s.act(.Navigate(.Files)) }
+}
+
+fn State.after_saving(mut s: State) {
+    match std.mem.replace(mut s.sheet.save.then,.None) {
+        .None => {}
+        .Close => s.close_sheet()
+        .Open(path) => s.open_file(path)
+    }
+}
+
+fn State.save_sheet_ops(mut s: State, ops: Vec<str>) {
+    if s.sheet.save.old { s.sheet.save.changed = true; return }
+    if !s.sheet.save.whole { for op in ops { s.sheet.save.waiting.push(op.clone()) } }
+    s.start_save()
+}
+
+fn State.save_sheet_whole(mut s: State) {
+    if s.sheet.save.old { s.sheet.save.changed = true; return }
+    s.sheet.save.waiting.clear()
+    s.sheet.save.whole = true
+    s.start_save()
+}
+
+priv fn State.start_save(mut s: State) {
+    if s.sheet.save.busy || s.sheet.save.stuck || (s.sheet.save.waiting.is_empty() && !s.sheet.save.whole) { return }
+    let long: u64 = 0
+    for op in s.sheet.save.waiting { long += op.len()+40 }
+    s.sheet.save.busy = true
+    s.sheet.save.sent_whole = s.sheet.save.whole || long > MAX_SHEET_OPS
+    s.sheet.save.sent = std.mem.take(mut s.sheet.save.waiting)
+    s.sheet.save.whole = false
+    if s.sheet.save.sent_whole { s.effects.push(.WriteSheet); return }
+    let list = ""
+    for op in s.sheet.save.sent { list.push("${if list == "" { "" } else { "," }}{\"type\":\"edit\",\"operation\":$op}") }
+    let ops = std.json.Value.parse("[$list]") catch { _ => { s.save_failed("This change can't be sent."); return } }
+    s.send_sheet(ops,"")
+}
+
+/// Sends operations for the file. With a name they go into a new file beside it.
+priv fn State.send_sheet(mut s: State, ops: std.json.Value, name: str) {
+    let o = std.json.object()
+    o.push("cwd",loose.text(s.root))
+    o.push("path",loose.text(s.sheet.path))
+    o.push("operations",ops)
+    if !(s.sheet.save.version is .Null) { o.push("expectedFileVersion",s.sheet.save.version.clone()) }
+    if name != "" { o.push("saveAs",loose.text(name)) }
+    if s.sheet.save.person { o.push("userOverride",loose.flag(true)) }
+    let path = s.sheet.path.clone()
+    if s.link != .Open || !s.issue(PATCH_METHOD,o.finish(),"",path) {
+        s.save_failed(if s.sheet.save.old { "This file's workspace is not open, so nothing was saved." } else { "This file's workspace is not open, so the change is not saved." })
+    }
+}
+
+/// Packs the whole file and sends it.
+fn State.write_sheet(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.sheet.is_open() || !s.sheet.save.busy { return }
+    let packed = try s.sheet.file[0].save()
+    let .Ok(bytes) = packed else { s.save_failed("The new file could not be made."); return }
+    let name = ""
+    if s.sheet.save.old {
+        let path = s.sheet.new_file()
+        name = std.path.file_name(path) ?? ""
+        match try sheet_older.fit_file_kind(bytes,name) {
+            .Ok(.New(fitted)) => bytes = move fitted
+            .Ok(_) => {}
+            .Err(e) => { s.save_failed(e.message); return }
+        }
+    }
+    let op = if bytes.len() <= MAX_SENT_FILE { loose.object([("type",loose.text("restore")),("content",loose.text(std.enc.base64_str(bytes,.Standard)))]) } else {
+        let path = spreadsheet_files.stage(std.path.join(s.home,".cowork"),bytes) catch { _ => { s.save_failed("The new file could not be made."); return } }
+        loose.object([("type",loose.text("replace")),("path",loose.text(path)),("size",std.json.Value.from_u64(bytes.len()))])
+    }
+    // An undone change passed the same checks when it was made, so the file as a whole may go where the author restricted parts of it.
+    if !workbooks.restrictions(s.sheet.book()).is_empty() { s.sheet.save.person = true }
+    s.send_sheet(loose.list([op]),name)
+}
+
+/// Where a file with an older format is saved.
+fn SheetView.new_file(v: SheetView) -> str { sheet_older.new_path(v.path,v.save.number,v.save.keeps_macros ?? false) }
+
+fn SheetView.has_macros(v: SheetView) -> bool { v.is_open() && v.file[0].part("xl/vbaProject.bin").is_some() }
+
+/// Leaves out what a refusal tells an agent to do.
+fn for_person(message: str) -> str {
+    let .Ok(from) = try message.find(" The restrictions can be overridden") else { return message.clone() }
+    let rest = message[from+1..].clone()
+    let end = if (try rest.find(". ")) is .Ok(i) { from+2+i } else { message.len() }
+    "${message[..from]}${message[end..]}"
+}
+
+priv fn State.save_failed(mut s: State, message: str) {
+    let sent = std.mem.take(mut s.sheet.save.sent)
+    s.sheet.save.busy = false
+    s.sheet.save.then = .None
+    s.sheet.notice = shorten(for_person(message),400)
+    if s.sheet.save.old { s.sheet.save.keeps_macros = .None; s.sheet.save.number = 1; return }
+    if s.sheet.save.sent_whole { s.sheet.save.whole = true; s.sheet.save.waiting.clear() }
+    else {
+        for op in s.sheet.save.waiting { sent.push(op.clone()) }
+        s.sheet.save.waiting = move sent
+    }
+    s.sheet.save.stuck = true
+}
+
+/// Takes the answer to a request of the editor.
+fn State.sheet_saved(mut s: State, p: Pending, answer: std.json.Value) {
+    if p.value != s.sheet.path || !s.sheet.save.busy { return }
+    if !(get(answer,"ok").as_bool() ?? false) {
+        let error = get(answer,"error")
+        if s.sheet.save.old && string(error,"kind") == "already_exists" && s.sheet.save.number < MAX_NEW_NAMES {
+            s.sheet.save.number += 1
+            s.effects.push(.WriteSheet)
+            return
+        }
+        let message = string(error,"message")
+        s.save_failed(if message == "" { "Nothing was saved." } else { message })
+        return
+    }
+    let version = get(answer,"version")
+    if s.sheet.save.old {
+        let new = s.sheet.new_file()
+        let before = std.path.file_name(s.sheet.path) ?? ""
+        let next = std.mem.replace(mut s.sheet.save.then,.None)
+        s.drop_sheet()
+        s.info = "Saved as ${std.path.file_name(new) ?? ""}. $before stays as it was."
+        match move next { .None => s.open_file(new), .Close => { s.preview = Document {}; s.act(.Navigate(.Files)) }, .Open(path) => s.open_file(path) }
+        return
+    }
+    s.sheet.save.busy = false
+    s.sheet.save.saved = true
+    s.sheet.save.person = s.sheet.override_lock
+    s.sheet.save.sent.clear()
+    if !(version is .Null) {
+        s.sheet.save.print = string(version,"fingerprint")
+        s.sheet.save.version = move version
+    }
+    s.start_save()
+    if !s.sheet.unsaved() { s.after_saving() }
+}
+
+fn State.sheet_unanswered(mut s: State, message: str) { if s.sheet.save.busy { s.save_failed(message) } }
+
+/// Saves when the user asks. Changes to a file that is written in place are saved already.
+fn State.save_sheet(mut s: State) {
+    if s.sheet.read_only || s.sheet.save.busy { return }
+    if !s.sheet.save.old { if s.sheet.save.stuck { s.retry_sheet() }; return }
+    if s.sheet.has_macros() && s.sheet.save.keeps_macros.is_none() { s.sheet.ask = .KeepMacros; return }
+    s.sheet.notice = ""
+    s.sheet.save.busy = true
+    s.sheet.save.sent_whole = true
+    s.effects.push(.WriteSheet)
+}
+
+fn State.retry_sheet(mut s: State) {
+    s.sheet.save.stuck = false
+    s.sheet.notice = ""
+    s.start_save()
+}
+
+/// Gives up the changes that weren't saved.
+fn State.reload_sheet(mut s: State) {
+    s.sheet.save = SheetSave { old: s.sheet.save.old, print: "", ..SheetSave {} }
+    s.sheet.entry = .None
+    s.sheet.notice = ""
+    s.read_sheet_again()
+}
+
+priv fn State.read_sheet_again(mut s: State) {
+    s.serial += 1
+    s.sheet.save.reading = s.serial
+    s.effects.push(.ReadSheet { path: s.sheet.path.clone(), stamp: s.serial })
+}
+
+/// The state of the file, at the end of the row with the sheets.
+fn State.sheet_status(s: State) -> str {
+    let v = s.sheet
+    if v.save.reading != 0 { return "Loading…" }
+    if v.save.busy || !v.save.waiting.is_empty() && !v.save.stuck { return "Saving…" }
+    if v.save.stuck { return "Not saved" }
+    if v.save.old { return if v.save.changed { "Not saved yet" } else { "" } }
+    if v.is_part { return "Only part of this file is open, so it can only be read" }
+    if v.read_only { return "This file is read-only" }
+    if v.save.saved { "Saved" } else { "" }
+}
+
+/// Opens a file on the worker.
+fn open_sheet(move file: SheetBytes, clock: workbooks.Clock) -> OpenedSheet fails { FileError } {
+    OpenedSheet { path: file.path.clone(), file: open_sheet_file(file.path,move file.bytes,clock)?, clock, version: file.version, can_write: file.can_write }
+}
+
+/// Reads a workbook that was chosen in the project. Links must not lead out of it.
+fn State.read_sheet(mut s: State, path: str, stamp: u64) needs { std.sys.Fs } {
+    let read = try {
+        let root = std.sys.Fs.resolve(s.root)?
+        let real = std.sys.Fs.resolve(path)?
+        if !allowed(root,real) { fail std.sys.io(.Denied,path) }
+        let before = spreadsheet_files.file_version(real) catch { spreadsheet_files.Error { .. } => fail std.sys.io(.NotFound,path) }
+        if before.size > MAX_SHEET_FILE { s.sheet_refused(stamp,TOO_LARGE_SHEET); return }
+        let bytes = std.sys.Fs.read(real)?
+        let after = spreadsheet_files.file_version(real) catch { spreadsheet_files.Error { .. } => fail std.sys.io(.NotFound,path) }
+        if after.fingerprint != before.fingerprint { s.sheet_refused(stamp,"The file changed while it was read. Try again."); return }
+        SheetBytes { path: path.clone(), bytes, version: after, can_write: spreadsheet_files.can_write(real) }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            s.sheet_refused(stamp,if kind is .Denied { "The workspace denied access to this file." } else { "That file is no longer available." })
+            return
+        }
+    }
+    s.work.push(.Sheet { stamp, file: move read })
+}
+
+const TOO_LARGE_SHEET: str = "This workbook is over 100 MB, which is too large to open here. Split it into smaller files, or remove large pictures from it."
+
+fn State.sheet_refused(mut s: State, stamp: u64, message: str) {
+    if s.sheet.save.reading == stamp {
+        s.sheet.save.reading = 0
+        s.sheet.notice = "This file could not be loaded. $message"
+    } else if s.browser.stamp == stamp && s.browser.busy { s.browser.busy = false; s.error = message.clone() }
+}
+
+/// Takes a file that the worker opened.
+fn State.sheet_opened(mut s: State, stamp: u64, move result: Result<OpenedSheet,FileError>) {
+    let again = s.sheet.save.reading == stamp && s.sheet.is_open()
+    if !again && !(s.browser.stamp == stamp && s.browser.busy) { return }
+    match move result {
+        .Err(e) => s.sheet_refused(stamp,e.message)
+        .Ok(opened) => {
+            if !again { s.browser.busy = false }
+            // What was typed or changed meanwhile isn't thrown away.
+            if again && s.sheet.unsaved() { s.sheet.save.reading = 0; return }
+            let version = opened.version
+            let can_write = opened.can_write
+            let path = opened.path.clone()
+            let clock = opened.clock
+            s.show_workbook(path,move opened.file,clock)
+            s.sheet.save.print = version.fingerprint.clone()
+            s.sheet.save.version = std.json.Value.parse(wire.encode(version)) ?? .Null
+            if !can_write && !s.sheet.save.old { s.sheet.read_only = true }
+        }
+    }
+}
+
+/// Looks now and then whether someone else changed the file. Gives whether there is something to show.
+fn State.watch_sheet(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !s.sheet.is_open() || s.sheet.save.print == "" || s.sheet.save.busy || s.sheet.save.reading != 0 || s.screen != .Preview { return false }
+    let now = std.sys.Clock.now()
+    if now-s.sheet.save.checked_ns < WATCH_NS { return false }
+    s.sheet.save.checked_ns = now
+    let version = spreadsheet_files.file_version(s.sheet.path) catch { spreadsheet_files.Error { .. } => return false }
+    if version.fingerprint == s.sheet.save.print { return false }
+    if s.sheet.unsaved() {
+        let words = if s.sheet.save.changed { "Someone else changed this file. Your changes are kept, and go into a new file." } else { "Someone else changed this file. Press Escape to give up this value and see it." }
+        if s.sheet.notice == words { return false }
+        s.sheet.notice = words
+        return true
+    }
+    s.read_sheet_again()
+    true
+}
+
+/// Reads the lines of a text file as they would be saved now.
+fn SheetView.read_raw(mut v: SheetView) {
+    v.raw_lines.clear()
+    let bytes = v.file[0].save() catch { workbooks.Error { message } => { v.notice = message.clone(); return } }
+    let text = std.text.from_utf8_lossy(bytes)
+    for line in text.lines() { v.raw_lines.push(line.clone()) }
+}
+
+fn State.open_outside(mut s: State, folder: bool) {
+    let encoded = ""
+    std.url.encode_component(mut encoded,s.sheet.path)
+    s.serial += 1
+    s.effects.push(.File { id: "desktop-outside-${s.serial}", path: "/cowork/fs/${if folder { "reveal" } else { "open" }}?path=$encoded" })
+}

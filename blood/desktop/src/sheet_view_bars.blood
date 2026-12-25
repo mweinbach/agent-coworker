@@ -1,0 +1,351 @@
+/// What is around the cells of the spreadsheet editor: the file's name, the toolbar, the formula bar, the find bar, notices
+/// and the tabs of the sheets.
+namespace desktop
+
+const SHEET_NAME_ROW: f32 = 40.0
+const SHEET_FOOTER: f32 = 36.0
+const RAW_LINE: f32 = 20.0
+
+fn sheet_view(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    let bg = v.style(ui.Style { bg: .Some(p.bg) })
+    v.col("sheet",ui.Box { h: .Fill, style: bg }) { mut v =>
+        sheet_name_row(s,mut v,p)
+        hairline(mut v,"under-name",p)
+        sheet_toolbar(s,mut v,p)
+        hairline(mut v,"under-tools",p)
+        if !(g.text_file && g.raw) {
+            formula_bar(s,mut v,p)
+            hairline(mut v,"under-formula",p)
+        }
+        if g.find.open {
+            find_bar(s,mut v,p)
+            hairline(mut v,"under-find",p)
+        }
+        sheet_notices(s,mut v,p)
+        v.row("middle",ui.Box { h: .Fill }) { mut v =>
+            v.stack("cells",ui.Box { h: .Fill }) { mut v =>
+                if g.text_file && g.raw { raw_lines(g,mut v,p) } else { sheet_grid(s,mut v,p) }
+            }
+        }
+        hairline(mut v,"over-tabs",p)
+        sheet_footer(s,mut v,p.on(p.well))
+    }
+    if !(g.entry is .None) { completion_list(s,mut v,p) }
+}
+
+priv fn sheet_name_row(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let path = s.sheet.path
+    v.row("name",ui.Box { h: .Fixed { pt: SHEET_NAME_ROW }, align: .Center, gap: 2.0, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
+        symbol(mut v,"icon","file-spreadsheet",16.0,p.green)
+        v.spacer("gap",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 })
+        caption(mut v,"text",std.path.file_name(path) ?? path.clone(),p.text,13.0,1,true)
+        glyph(mut v,p,"attach","paperclip","Attach to the message",false,.Attached(path.clone()))
+        glyph(mut v,p,"open","external-link","Open in its own program",false,.Sheet(.Outside(false)))
+        glyph(mut v,p,"reveal","folder","Show in folder",false,.Sheet(.Outside(true)))
+        glyph(mut v,p,"close","x","Close",false,.CloseFile)
+    }
+}
+
+/// A toolbar button that can be off or not usable right now.
+priv fn tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, usable: bool, move msg: SheetAction) {
+    if usable { glyph(mut v,p,key,name,label,on,.Sheet(move msg)) } else { glyph_off(mut v,p,key,name) }
+}
+
+priv fn tool_gap(mut v: ui.View<Msg>, key: str) { v.spacer(key,.Fixed { pt: 8.0 },.Fixed { pt: 1.0 }) }
+
+/// A button for a colour, with the last one below its icon.
+priv fn color_tool(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, now: ui.Color, card: Card) {
+    let style = v.style(ui.Style { bg: .Some(if s.popup.key == key { p.select } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+    v.stack(key,ui.Box.fixed(CONTROL,CONTROL)) { mut v =>
+        v.button_box("action",label,.Fill,.Fill,style,.Popup(.Close))
+        opens_popup(mut v) { at => Popup { key: key.clone(), at, card, width: SWATCHES_WIDE } }
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 1.0 }) { mut v =>
+            v.decorative()
+            symbol(mut v,"icon",name,15.0,p.dim)
+            let line = v.style(ui.Style { bg: .Some(now), radius: 1.0, border: .Some(p.edge), border_w: 0.5 })
+            v.rect("line",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 3.0 }, style: line })
+        }
+    }
+}
+
+priv fn font_ink(c: Option<drawing.Color>) -> ui.Color { if c is .Some(own) { paper_ink(own) } else { color(0) } }
+
+priv fn fill_ink(f: Option<sheet_model.CellFill>) -> ui.Color { if f is .Some(own) && own.color() is .Some(c) { paper_ink(c) } else { color(PAPER) } }
+
+/// In a narrow window the last groups of tools move into a menu.
+priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    let can = !g.read_only && !g.text_file
+    let look = g.style_at(g.picked.at)
+    let room = (if g.size.w > 0.0 { g.size.w } else { v.vp().w })-72.0-132.0-44.0
+    let shown: u64 = 0
+    if can {
+        for wide in [236.0f32,182.0,150.0,108.0] { if room >= wide { room -= wide; shown += 1 } else { break } }
+        if shown == 4 { room = 0.0 }
+    }
+    v.row("tools",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+        tool(mut v,p,"undo","undo-2","Undo",false,!g.undo.is_empty(),.Do(.Undo))
+        tool(mut v,p,"redo","redo-2","Redo",false,!g.redo.is_empty(),.Do(.Redo))
+        tool_gap(mut v,"gap-1")
+        if shown > 0 {
+            let button = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, bg: .Some(if s.popup.key == "sheet-numbers" { p.select } else { ui.Color.clear() }) })
+            v.row("numbers",ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style: button, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+                v.on_click(.Popup(.Close))
+                caption(mut v,"name",format_name(look.number_format),p.dim,13.0,1,false)
+                symbol(mut v,"arrow","chevron-down",13.0,p.dim)
+            }
+            v.describe(0u8,"Number format")
+            opens_popup(mut v) { at => Popup { key: "sheet-numbers", at, items: number_items(look.number_format), width: 260.0 } }
+            tool(mut v,p,"fewer","decimals-arrow-left","Fewer decimals",false,can_change_decimals(look.number_format,false),.Do(.FewerDecimals))
+            tool(mut v,p,"more","decimals-arrow-right","More decimals",false,can_change_decimals(look.number_format,true),.Do(.MoreDecimals))
+            tool_gap(mut v,"gap-2")
+        }
+        if shown > 1 {
+            tool(mut v,p,"bold","bold","Bold",look.font.bold,true,.Do(.Bold))
+            tool(mut v,p,"italic","italic","Italic",look.font.italic,true,.Do(.Italic))
+            tool(mut v,p,"underline","underline","Underline",look.font.underline,true,.Do(.Underline))
+            color_tool(mut v,p,s,"sheet-ink","baseline","Text color",font_ink(look.font.color),.SheetInk)
+            color_tool(mut v,p,s,"sheet-fill","paint-bucket","Fill color",fill_ink(look.fill),.SheetFill)
+            tool_gap(mut v,"gap-3")
+        }
+        if shown > 2 {
+            menu_button(mut v,p,s,"align",match look.align.horizontal { .Center => "align-center", .Right => "align-right", _ => "align-left" },"Alignment") { align_items(look) }
+            tool(mut v,p,"wrap","text-wrap","Wrap text",look.align.wrap,true,.Do(.Wrap))
+            let merged = g.page().merge_at(g.picked.at.row,g.picked.at.col).is_some()
+            tool(mut v,p,"merge","table-cells-merge",if merged { "Unmerge cells" } else { "Merge cells" },merged,merged || g.area().cells() > 1,.Do(if merged { .Unmerge } else { .Merge }))
+            menu_button(mut v,p,s,"borders","grid-2x2","Borders") { border_items() }
+            tool_gap(mut v,"gap-4")
+        }
+        if shown > 3 || (g.text_file && !g.read_only) { tool(mut v,p,"sum","sigma","Sum",false,true,.Do(.Sum)) }
+        if shown > 3 {
+            menu_button(mut v,p,s,"chart","chart-column","Insert chart") { chart_items() }
+            menu_button(mut v,p,s,"table","table","Table, filter and rules") { table_items(g) }
+        }
+        if can && shown < 4 { menu_button(mut v,p,s,"others","ellipsis","More tools") { more_tools(g,look,shown) } }
+        if g.text_file {
+            tool_gap(mut v,"gap-5")
+            v.row("how",ui.Box { w: .Fixed { pt: 130.0 }, align: .Center }) { mut v => segments(mut v,p,"which",["Table","Raw"],if g.raw { 1 } else { 0 }) { i => .Sheet(.Do(if i == 0 { .Table } else { .Raw })) } }
+        }
+        v.space()
+        glyph(mut v,p,"find","search","Find",g.find.open,.Sheet(.Do(if g.find.open { .FindClose } else { .Find })))
+        action(mut v,p,"ask","Ask agent",.Quiet,.Sheet(.Do(.Ask)))
+    }
+}
+
+/// The tools that don't fit, as a menu.
+priv fn more_tools(g: SheetView, look: sheet_model.Style, shown: u64) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    if shown < 1 { for item in number_items(look.number_format) { items.push(item.clone()) } }
+    if shown < 2 {
+        let first = items.len()
+        items.push(MenuItem { label: "Bold", icon: "bold", keys: "⌘B", checked: look.font.bold, msg: .Sheet(.Do(.Bold)) })
+        items.push(MenuItem { label: "Italic", icon: "italic", keys: "⌘I", checked: look.font.italic, msg: .Sheet(.Do(.Italic)) })
+        items.push(MenuItem { label: "Underline", icon: "underline", keys: "⌘U", checked: look.font.underline, msg: .Sheet(.Do(.Underline)) })
+        items.push(MenuItem { label: "Text color", icon: "baseline", msg: .Sheet(.Colors(.Text)) })
+        items.push(MenuItem { label: "Fill color", icon: "paint-bucket", msg: .Sheet(.Colors(.Fill)) })
+        items[first].group = .Some("Text")
+    }
+    if shown < 3 {
+        let first = items.len()
+        for item in align_items(look) { items.push(item.clone()) }
+        let merged = g.page().merge_at(g.picked.at.row,g.picked.at.col).is_some()
+        items.push(MenuItem { label: "Wrap text", icon: "text-wrap", checked: look.align.wrap, msg: .Sheet(.Do(.Wrap)) })
+        items.push(MenuItem { label: if merged { "Unmerge cells" } else { "Merge cells" }, icon: "table-cells-merge", disabled: !merged && g.area().cells() == 1, msg: .Sheet(.Do(if merged { .Unmerge } else { .Merge })) })
+        items[first].group = .Some("Alignment")
+        first = items.len()
+        for item in border_items() { items.push(item.clone()) }
+        items[first].group = .Some("Borders")
+    }
+    let first = items.len()
+    items.push(MenuItem { label: "Sum", icon: "sigma", msg: .Sheet(.Do(.Sum)) })
+    for item in table_items(g) { items.push(item.clone()) }
+    items[first].group = .Some("Insert")
+    first = items.len()
+    for item in chart_items() { items.push(item.clone()) }
+    items[first].group = .Some("Charts")
+    items
+}
+
+priv fn formula_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    v.row("formula",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+        let at = sheet_model.Area.cell(g.picked.at.row,g.picked.at.col)
+        let area = g.area()
+        let place = if g.drawing.is_some() { "Drawing" } else if area == g.active_area() { "$at" } else { "$at in $area" }
+        v.row("place",ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+            let style = v.style(ui.Style { color: .Some(p.dim), font: ui.Font.sized(13.0,ui.FACE_MONO), text_trim: .Cap })
+            v.text_box("text",place,.Hug,.Fixed { pt: 20.0 },style)
+            if place.len() < 6 { v.spacer("rest",.Fixed { pt: 56.0-8.0*place.len().to_f32() },.Fixed { pt: 1.0 }) }
+        }
+        let typing = !(g.entry is .None)
+        let style = v.style(ui.Style {
+            bg: .Some(p.input), color: .Some(p.text), caret_ink: .Some(p.accent), radius: 8.0, border: .Some(if typing { p.accent } else { p.edge }), border_w: if typing { 1.5 } else { 1.0 },
+            font: ui.Font.sized(13.0,ui.FACE_MONO), pad: ui.Insets.xy(10.0,6.0),
+        })
+        v.text_field("text","Value or formula",g.field,ui.FieldSpec { h: .Fixed { pt: 30.0 }, style, font: .Some(ui.Font.sized(13.0,ui.FACE_MONO)) }) { move change => .Sheet(.Field(move change)) }
+        let entry = g.entry
+        v.on_input() { move e => match e.kind { .Key { key, .. } => sheet_key(key,e.mods,entry), _ => .Pass } }
+    }
+}
+
+/// Names that go on from what is typed, below the formula bar.
+priv fn completion_list(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let names = s.sheet.completions()
+    if names.is_empty() { return }
+    let .Some(at) = s.sheet.field_at else { return }
+    v.stack("completions",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.col("place",ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: at.x, top: at.y+at.h+4.0 } }) { mut v =>
+            let panel = floating(mut v,p,10.0)
+            let inner = p.on(p.popup)
+            v.col("panel",ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, style: panel, pad: ui.Insets.all(4.0) }) { mut v =>
+                for i in 0..names.len() {
+                    let style = v.style(ui.Style { bg: .Some(if i == s.sheet.completing { inner.hover } else { ui.Color.clear() }), hover_bg: .Some(inner.hover), radius: 6.0 })
+                    v.row("name-$i",ui.Box { h: .Fixed { pt: 26.0 }, style, align: .Center, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+                        v.on_click(.Sheet(.Complete(i)))
+                        caption(mut v,"text",names[i],inner.text,13.0,ui.FACE_MONO,true)
+                        if i == s.sheet.completing { caption(mut v,"key","Tab",inner.faint,12.0,0,false) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn find_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let f = s.sheet.find
+    let small = v.vp().w < 760.0
+    v.row("find",ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+        let spec = field_style(mut v,p,f.text.value == "")
+        spec.h = .Fixed { pt: 30.0 }
+        v.row("what",ui.Box { w: if small { .Fill } else { .Fixed { pt: 240.0 } } }) { mut v =>
+            v.text_field("text","Find in this sheet",f.text,spec) { move change => .Sheet(.FindText(move change)) }
+            v.on_key(.Enter,ui.Mods {},.Sheet(.Do(.FindNext)))
+            v.on_key(.Enter,ui.Mods { shift: true },.Sheet(.Do(.FindBack)))
+            v.on_key(.Char { ch: 'g' },ui.Mods { cmd: true },.Sheet(.Do(.FindNext)))
+            v.on_key(.Escape,ui.Mods {},.Sheet(.Do(.FindClose)))
+        }
+        glyph(mut v,p,"back","chevron-up","Previous match",false,.Sheet(.Do(.FindBack)))
+        glyph(mut v,p,"next","chevron-down","Next match",false,.Sheet(.Do(.FindNext)))
+        caption(mut v,"count",f.count(),p.dim,13.0,0,false)
+        if !small { v.space() }
+        if !s.sheet.read_only && !small {
+            let with = field_style(mut v,p,f.with.value == "")
+            with.h = .Fixed { pt: 30.0 }
+            v.row("with",ui.Box { w: .Fixed { pt: 200.0 } }) { mut v =>
+                v.text_field("text","Replace with",f.with,with) { move change => .Sheet(.ReplaceText(move change)) }
+                v.on_key(.Enter,ui.Mods {},.Sheet(.Do(.Replace)))
+                v.on_key(.Escape,ui.Mods {},.Sheet(.Do(.FindClose)))
+            }
+            action(mut v,p,"one","Replace",.Soft,.Sheet(.Do(.Replace)))
+            action(mut v,p,"all","Replace all",.Soft,.Sheet(.Do(.ReplaceAll)))
+        }
+        glyph(mut v,p,"close","x","Close search",false,.Sheet(.Do(.FindClose)))
+    }
+}
+
+priv fn sheet_notices(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    if g.notice != "" {
+        v.col("notice",ui.Box { h: .Hug, pad: ui.Insets.xy(12.0,6.0) }) { mut v =>
+            notice(mut v,p,"bar",if g.save.stuck { .Bad } else { .Warning },g.notice) { mut v =>
+                if g.save.stuck {
+                    action(mut v,p,"retry","Try again",.Soft,.Sheet(.Do(.Retry)))
+                    action(mut v,p,"reload","Load the file",.Soft,.Sheet(.Do(.Reload)))
+                } else { glyph(mut v,p,"close","x","Close",false,.Sheet(.Do(.CloseNotice))) }
+            }
+        }
+    }
+    let notes = g.left_out
+    if !notes.is_empty() && !g.hide_banner {
+        v.col("notes",ui.Box { h: .Hug, pad: ui.Insets.xy(12.0,6.0) }) { mut v =>
+            notice(mut v,p,"bar",.Info,std.text.join(notes," ")) { mut v => action(mut v,p,"close","Got it",.Soft,.Sheet(.Do(.HideBanner))) }
+        }
+    }
+}
+
+priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    let bg = v.style(ui.Style { bg: .Some(p.well) })
+    let status = s.sheet_status()
+    let full = if g.size.w > 0.0 { g.size.w } else { v.vp().w }
+    let small = ui.Font.sized(12.0,0)
+    let totals = if g.totals != "" && full > 560.0 { v.measure_text(g.totals,small)+12.0 } else { 0.0 }
+    let room = full-34.0-60.0-totals-(if status == "" { 0.0 } else { v.measure_text(status,small)+12.0 })
+    v.row("tabs",ui.Box { h: .Fixed { pt: SHEET_FOOTER }, style: bg, align: .Center, gap: 2.0, pad: ui.Insets { left: 8.0, right: 14.0 } }) { mut v =>
+        if !g.text_file {
+            let sheets = g.book().sheets
+            let all: f32 = 0.0
+            for sheet in sheets { if sheet.visibility is .Visible { all += tab_wide(sheet.name)+2.0 } }
+            let long = all > room
+            let left = if long { g.first_tab } else { 0u64 }
+            let used: f32 = if long { 64.0 } else { 0.0 }
+            let more = false
+            if long { tool(mut v,p,"back","chevron-left","Sheets before",false,left > 0,.MoreTabs(false)) }
+            for i in left..sheets.len() {
+                if !(sheets[i].visibility is .Visible) { continue }
+                used += tab_wide(sheets[i].name)+2.0
+                if long && used > room && i > left { more = true; break }
+                if g.renaming is .Some(at) && at == i { tab_field(g,mut v,p); continue }
+                sheet_tab(g,mut v,p,i)
+            }
+            if long { tool(mut v,p,"next","chevron-right","Sheets after",false,more,.MoreTabs(true)) }
+            if !g.read_only { glyph(mut v,p,"add","plus","Add sheet",false,.Sheet(.Do(.AddSheet))) }
+        }
+        v.space()
+        if totals > 0.0 { caption(mut v,"totals",g.totals,p.dim,12.0,0,false); v.spacer("gap",.Fixed { pt: 10.0 },.Fixed { pt: 1.0 }) }
+        if status != "" { caption(mut v,"status",status,p.dim,12.0,0,false) }
+    }
+}
+
+priv fn sheet_tab(g: SheetView, mut v: ui.View<Msg>, p: Paint, i: u64) {
+    let sheet = g.book().sheets[i]
+    let on = i == g.sheet
+    let style = v.style(ui.Style { bg: .Some(if on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    v.stack("tab-$i",ui.Box { w: .Hug, max_w: 190.0, h: .Fixed { pt: 26.0 }, style }) { mut v =>
+        v.row("label",ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v => caption(mut v,"text",sheet.name,if on { p.text } else { p.dim },13.0,if on { 1 } else { 0 },false) }
+        if sheet.tab_color is .Some(c) {
+            let line = v.style(ui.Style { bg: .Some(paper_ink(c)), radius: 1.0 })
+            v.col("color",ui.Box { h: .Fill, pad: ui.Insets { left: 10.0, right: 10.0, top: 22.0 } }) { mut v => v.rect("line",ui.Box { h: .Fixed { pt: 2.0 }, style: line }) }
+        }
+    }
+    v.on_input() { move e =>
+        if e.kind is .Down { button, clicks } {
+            if button == .Right { return .Send(.Sheet(.TabMenu { at: i, x: e.rect.x+e.x, y: e.rect.y+e.y })) }
+            return .Send(.Sheet(if clicks == 2 { .RenameTab(i) } else { .Tab(i) }))
+        }
+        .Pass
+    }
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },sheet.name)
+}
+
+priv fn tab_field(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
+    v.row("rename",ui.Box { w: .Fixed { pt: 140.0 } }) { mut v =>
+        let spec = field_style(mut v,p,false)
+        spec.h = .Fixed { pt: 26.0 }
+        v.text_field("text","Sheet name",g.name,spec) { move change => .Sheet(.TabName(move change)) }
+        v.on_key(.Enter,ui.Mods {},.Sheet(.NameDone(true)))
+        v.on_key(.Escape,ui.Mods {},.Sheet(.NameDone(false)))
+    }
+}
+
+/// The lines of a text file as they are.
+priv fn raw_lines(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
+    let clip = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    v.stack("grid",ui.Box { h: .Fill, style: clip }) { mut v =>
+        let digits = "${g.raw_lines.len()}".len().to_f32()*8.0+4.0
+        let number = ui.Font { align: .Right, ..ui.Font.sized(12.0,ui.FACE_MONO) }
+        let first = (std.num.max(g.raw_y-8.0,0.0)/RAW_LINE).to_u64()
+        for i in first..g.raw_lines.len() {
+            let y = 8.0+i.to_f32()*RAW_LINE-g.raw_y
+            if y > g.size.h { break }
+            // Letters far outside of the window aren't drawn.
+            let line = shorten(g.raw_lines[i],4000)
+            let _ = v.paint_text(line,ui.PaintText { at: ui.Rect.new(digits+26.0-g.raw_x,y+2.0,16000.0,16.0), color: p.text, font: ui.Font.sized(12.0,ui.FACE_MONO) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,digits+20.0,RAW_LINE), fill: p.bg })
+            let _ = v.paint_text("${i+1}",ui.PaintText { at: ui.Rect.new(12.0,y+2.0,digits,16.0), color: p.faint, font: number })
+        }
+    }
+    v.on_input() { move e => if e.kind is .Wheel { dx, dy, .. } { .Send(.Sheet(.Wheel { dx, dy, mods: e.mods })) } else { .Pass } }
+    v.describe(0u8,"${g.raw_lines.len()} lines")
+}

@@ -1,0 +1,486 @@
+/// Charts, pictures and shapes on the grid: choosing, moving, resizing and changing them.
+namespace desktop
+
+/// Points that an arrow key moves a drawing by.
+const DRAWING_STEP: f64 = 10.0
+/// The smallest side of a drawing.
+const SMALLEST_DRAWING: f64 = 24.0
+const GRIP_SIZE: f32 = 9.0
+/// The grip number for moving all of a drawing. The others count the 3 by 3 places of a frame from its top left corner.
+const WHOLE_GRIP: u8 = 4
+const CARD_ROW: f32 = 44.0
+
+/// What can be typed about the chosen drawing.
+struct ChartFields { title: ui.TextField = ui.TextField {}, range: ui.TextField = ui.TextField {}, across: ui.TextField = ui.TextField {}, down: ui.TextField = ui.TextField {} }
+
+@derive(Copy,Eq)
+enum ChartField { Title, Range, Across, Down }
+
+fn SheetView.drawing_frame_at(v: SheetView, i: u64) -> drawing.Rect { sheet_layout.drawing_rect(v.metrics(),v.page().drawings[i].anchor) }
+
+/// The kind of a chart as operations name it. One with several kinds has none.
+fn chart_kind(chart: sheet_model.Chart) -> str {
+    if chart.plots.len() != 1 { return "" }
+    match chart.plots[0].kind { .Column(_) => "column", .Bar(_) => "bar", .Line(_) => "line", .Area(_) => "area", .Pie(hole) => if hole > 0.0 { "doughnut" } else { "pie" }, .Scatter(_) => "scatter" }
+}
+
+fn SheetView.picked_chart(v: SheetView) -> Option<view std.Box<sheet_model.Chart>> {
+    let .Some(i) = v.drawing else { return .None }
+    chart_in(v.page().drawings[i])
+}
+priv fn chart_in(d: sheet_model.Drawing) -> Option<view std.Box<sheet_model.Chart>> {
+    match d.kind { .Chart(own) => .Some(own), _ => .None }
+}
+
+fn SheetView.drawing_word(v: SheetView) -> str {
+    let .Some(i) = v.drawing else { return "" }
+    match v.page().drawings[i].kind { .Chart(_) => "Chart", .Picture { .. } => "Picture", .Shape(_) => "Shape", .Slicer(s) => if s.view().face is .Timeline(_) { "Timeline" } else { "Slicer" }, .Other(_) => "Drawing" }
+}
+
+fn SheetView.pick_drawing(mut v: SheetView, i: u64) {
+    v.drawing = .Some(i)
+    v.read_chart()
+    v.read_field()
+}
+
+/// Puts what the chosen drawing says into the fields of its card.
+fn SheetView.read_chart(mut v: SheetView) {
+    v.chart = ChartFields {}
+    let .Some(i) = v.drawing else { return }
+    let (title,range,across,down) = match v.page().drawings[i].kind {
+        .Chart(own) => { let c = own.view(); (c.title.clone(),sheet_files.range_of(v.book(),v.page().name,c) ?? "",c.category_axis.title.clone(),c.value_axis.title.clone()) }
+        .Slicer(s) => (s.view().caption.clone(),"","","")
+        _ => ("","","","")
+    }
+    v.chart.title.set(title)
+    v.chart.range.set(range)
+    v.chart.across.set(across)
+    v.chart.down.set(down)
+}
+
+/// The start of an operation on a drawing. Several can have the same name.
+fn SheetView.drawing_op(v: SheetView, op: str, i: u64) -> SheetOp {
+    let list = v.page().drawings
+    let name = list[i].name.clone()
+    let before: u64 = 0
+    let all: u64 = 0
+    for k in 0..list.len() { if list[k].name == name { all += 1; if k < i { before += 1 } } }
+    let out = sheet_op(op).text("sheet",v.page().name).text("name",name)
+    if all > 1 { out.number("nth",(before+1).to_f64()) } else { out }
+}
+
+priv fn cents(n: f64) -> f64 { std.f64.round(n*100.0)/100.0 }
+
+fn SheetView.place_op(v: SheetView, i: u64, to: drawing.Rect) -> str {
+    let from = v.drawing_frame_at(i)
+    let op = v.drawing_op("place_drawing",i)
+    let m = v.metrics()
+    if to.x != from.x || to.y != from.y {
+        let row = std.num.min(m.row_at(to.y),sheet_model.MAX_ROWS-1)
+        let col = std.num.min(m.col_at(to.x),sheet_model.MAX_COLS-1)
+        op = op.text("at","${sheet_model.Area.cell(row,col)}").number("dx",cents(to.x-m.x(col))).number("dy",cents(to.y-m.y(row)))
+    }
+    if to.w != from.w || to.h != from.h { op = op.number("width",cents(std.num.max(to.w,5.0))).number("height",cents(std.num.max(to.h,5.0))) }
+    op.done()
+}
+
+/// A frame after one of its parts was dragged.
+fn drag_frame(r: drawing.Rect, grip: u8, dx: f64, dy: f64, keeps_shape: bool) -> drawing.Rect {
+    if grip == WHOLE_GRIP { return drawing.Rect { x: std.num.max(r.x+dx,0.0), y: std.num.max(r.y+dy,0.0), w: r.w, h: r.h } }
+    let (x,w) = drag_side(grip%3,r.x,r.w,dx)
+    let (y,h) = drag_side(grip/3,r.y,r.h,dy)
+    if !keeps_shape || grip%3 == 1 || grip/3 == 1 || r.w <= 0.0 || r.h <= 0.0 { return drawing.Rect { x, y, w: w, h: h } }
+    let by = std.num.max(w/r.w,h/r.h)
+    if grip%3 == 0 { by = std.num.min(by,(r.x+r.w)/r.w) }
+    if grip/3 == 0 { by = std.num.min(by,(r.y+r.h)/r.h) }
+    let (nw,nh) = (r.w*by,r.h*by)
+    drawing.Rect { x: if grip%3 == 0 { r.x+r.w-nw } else { x }, y: if grip/3 == 0 { r.y+r.h-nh } else { y }, w: nw, h: nh }
+}
+
+priv fn drag_side(side: u8, start: f64, size: f64, by: f64) -> (f64,f64) {
+    if side == 0 {
+        // The far side stays where it is.
+        let at = std.num.clamp(start+by,0.0,std.num.max(start+size-SMALLEST_DRAWING,0.0))
+        return (at,start+size-at)
+    }
+    if side == 2 { (start,std.num.max(size+by,SMALLEST_DRAWING)) } else { (start,size) }
+}
+
+/// The drawing under a point on paper, the topmost first.
+fn SheetView.drawing_at(v: SheetView, x: f64, y: f64) -> Option<u64> {
+    let n = v.page().drawings.len()
+    for k in 0..n {
+        let i = n-1-k
+        let r = v.drawing_frame_at(i)
+        if x >= r.x && x <= r.x+r.w && y >= r.y && y <= r.y+r.h { return .Some(i) }
+    }
+    .None
+}
+
+/// The grip of the chosen drawing at a point on paper.
+fn SheetView.grip_at(v: SheetView, x: f64, y: f64) -> Option<u8> {
+    let .Some(i) = v.drawing else { return .None }
+    if v.read_only { return .None }
+    let r = v.drawing_frame_at(i)
+    let by = (GRIP_SIZE/2.0+1.0).to_f64()/v.unit()
+    for grip in 0..9 {
+        let g = grip.to_u8()
+        if g == WHOLE_GRIP { continue }
+        let gx = r.x+r.w*(g%3).to_f64()/2.0
+        let gy = r.y+r.h*(g/3).to_f64()/2.0
+        if std.f64.abs(gx-x) <= by && std.f64.abs(gy-y) <= by { return .Some(g) }
+    }
+    .None
+}
+
+/// A press on the cells that may hit a drawing. Gives whether it did.
+fn State.drawing_down(mut s: State, x: f32, y: f32, right: bool, mods: ui.Mods) -> bool {
+    let (px,py) = s.sheet.paper_at(x,y)
+    let grip = s.sheet.grip_at(px,py)
+    let hit = if grip.is_some() { s.sheet.drawing } else { s.sheet.drawing_at(px,py) }
+    let .Some(i) = hit else {
+        if s.sheet.drawing.is_some() { let _ = s.commit_chart(); s.sheet.drawing = .None; s.sheet.read_field() }
+        return false
+    }
+    if !right && grip.is_none() && s.press_slicer(i,px,py,mods) { return true }
+    if s.sheet.drawing != .Some(i) {
+        if !s.commit_chart() || !s.sheet_commit() { return true }
+        s.sheet.pick_drawing(i)
+    }
+    if right {
+        s.popup = Popup { key: "sheet-drawing-menu", at: ui.Rect.new(s.sheet.corner.0+x,s.sheet.corner.1+y,0.0,0.0), items: s.sheet.drawing_items() }
+        return true
+    }
+    if s.sheet.read_only { return true }
+    let from = s.sheet.drawing_frame_at(i)
+    s.sheet.drag = .Drawing { grip: grip ?? WHOLE_GRIP, x: px, y: py, from, now: from, moved: false }
+    s.sheet.pressed = (x,y)
+    true
+}
+
+fn SheetView.drag_drawing(mut v: SheetView, x: f32, y: f32) {
+    let .Drawing { grip, x: px, y: py, from, moved, .. } = v.drag else { return }
+    let .Some(i) = v.drawing else { return }
+    let (nx,ny) = v.paper_at(x,y)
+    // A hand that is not quite still only chooses.
+    let far = moved || std.f32.abs(x-v.pressed.0) > 2.0 || std.f32.abs(y-v.pressed.1) > 2.0
+    if !far { return }
+    let picture = v.page().drawings[i].kind is .Picture { .. }
+    v.drag = .Drawing { grip, x: px, y: py, from, now: drag_frame(from,grip,nx-px,ny-py,picture), moved: true }
+}
+
+fn State.drop_drawing(mut s: State, drag: SheetDrag) {
+    let .Drawing { from, now, moved, .. } = drag else { return }
+    let .Some(i) = s.sheet.drawing else { return }
+    if moved && now != from { let _ = s.sheet_change(s.sheet.place_op(i,now)) }
+}
+
+/// Uses what was typed about the chosen chart. False when it is refused.
+fn State.commit_chart(mut s: State) -> bool {
+    let .Some(i) = s.sheet.drawing else { return true }
+    let v = s.sheet
+    let title = v.chart.title.value.trim()
+    if v.page().drawings[i].kind is .Slicer(own) {
+        let slicer = own.view()
+        if title == slicer.caption.trim() { return true }
+        return s.sheet_change(sheet_op("change_slicer").text("slicer",slicer.name).text("caption",title).done())
+    }
+    let .Some(own_chart) = v.picked_chart() else { return true }
+    let c = own_chart.view()
+    let op = v.drawing_op("change_chart",i)
+    let any = false
+    let pairs: [(str,str,str); 3] = [("title",title,c.title.trim()),("x_title",v.chart.across.value.trim(),c.category_axis.title.trim()),("y_title",v.chart.down.value.trim(),c.value_axis.title.trim())]
+    for p in pairs {
+        if p.1 == p.2 { continue }
+        op = op.raw(p.0,if p.1 == "" { "null" } else { quoted(p.1) })
+        any = true
+    }
+    let range = v.chart.range.value.trim()
+    if range != "" && range != (sheet_files.range_of(v.book(),v.page().name,c) ?? "") { op = op.text("range",range); any = true }
+    if !any { return true }
+    if !s.sheet_change(op.done()) { return false }
+    s.sheet.read_chart()
+    true
+}
+
+/// Changes one thing about the chosen chart.
+fn State.set_chart(mut s: State, name: str, json: str) {
+    let .Some(i) = s.sheet.drawing else { return }
+    if !s.commit_chart() { return }
+    let _ = s.sheet_change(s.sheet.drawing_op("change_chart",i).raw(name,json).done())
+    s.sheet.read_chart()
+}
+
+fn State.series_color(mut s: State, at: u64, rgb: Option<u32>) {
+    let list = "["
+    for _ in 0..std.num.min(at,1000) { list.push("null,") }
+    list.push(if rgb is .Some(c) { quoted(hex_color(c)) } else { "null" })
+    list.push("]")
+    s.set_chart("colors",list)
+}
+
+fn State.delete_drawing(mut s: State) {
+    let .Some(i) = s.sheet.drawing else { return }
+    let op = s.sheet.drawing_op("delete_drawing",i).done()
+    s.sheet.drawing = .None
+    let _ = s.sheet_change(op)
+}
+
+/// Makes a chart from the selected cells, or from the filled ones around the only one, and puts it beside them.
+fn State.add_chart(mut s: State, kind: str) {
+    if !s.sheet_commit() { return }
+    let v = s.sheet
+    let area = v.block()
+    let shown = area.intersect(v.page().used_area() ?? area) ?? area
+    let row = std.num.max(shown.top,v.metrics().row_at((v.scroll_y+v.frozen().1)/v.unit()))
+    let col = std.num.min(shown.right+2,sheet_model.MAX_COLS-1)
+    while row < sheet_model.MAX_ROWS-3 && v.page().drawings.any({ d => d.anchor.start.row == row && d.anchor.start.col == col }) {
+        row += 2
+        col = std.num.min(col+1,sheet_model.MAX_COLS-1)
+    }
+    let op = sheet_op("add_chart").text("sheet",v.page().name).text("type",kind).text("range","$area").text("at","${sheet_model.Area.cell(row,col)}").number("width",360.0).number("height",216.0)
+    if s.sheet_change(op.done()) && !s.sheet.page().drawings.is_empty() { s.sheet.pick_drawing(s.sheet.page().drawings.len()-1) }
+}
+
+/// A key while a drawing is chosen. False leaves it to the cells. What would change them does nothing, as the drawing hides which ones they are.
+fn State.drawing_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let .Some(i) = s.sheet.drawing else { return false }
+    let can = !s.sheet.read_only
+    if mods.cmd || mods.ctrl {
+        match key {
+            .Char { ch } => match ch {
+                'c' => s.sheet.copy_drawing(false)
+                'x' => if can { s.sheet.copy_drawing(true) }
+                'd' => if can { s.duplicate_drawing() }
+                'v' => return mods.shift
+                'r' | 'b' | 'i' | 'u' | 'V' => {}
+                _ => return false
+            }
+            .Enter => {}
+            _ => return false
+        }
+        return true
+    }
+    let (dx,dy) = match key {
+        .Escape => { s.sheet.drawing = .None; s.sheet.read_field(); return true }
+        .Tab => {
+            let n = s.sheet.page().drawings.len()
+            let next = (i+if mods.shift { n-1 } else { 1 })%n
+            s.sheet.pick_drawing(next)
+            s.sheet.reveal_drawing(next)
+            return true
+        }
+        .PageUp | .PageDown | .Home => { s.sheet.drawing = .None; s.sheet.read_field(); return false }
+        .Backspace | .Delete => { if can { s.delete_drawing() }; return true }
+        .Left => (-DRAWING_STEP,0.0f64)
+        .Right => (DRAWING_STEP,0.0f64)
+        .Up => (0.0f64,-DRAWING_STEP)
+        .Down => (0.0f64,DRAWING_STEP)
+        _ => return true
+    }
+    if can { let _ = s.sheet_change(s.sheet.place_op(i,drag_frame(s.sheet.drawing_frame_at(i),if mods.shift { 8 } else { WHOLE_GRIP },dx,dy,false))) }
+    true
+}
+
+fn SheetView.reveal_drawing(mut v: SheetView, i: u64) {
+    let r = v.drawing_frame_at(i)
+    let m = v.metrics()
+    let first = Spot { row: std.num.min(m.row_at(r.y),sheet_model.MAX_ROWS-1), col: std.num.min(m.col_at(r.x),sheet_model.MAX_COLS-1) }
+    let last = Spot { row: std.num.min(m.row_at(r.y+r.h),sheet_model.MAX_ROWS-1), col: std.num.min(m.col_at(r.x+r.w),sheet_model.MAX_COLS-1) }
+    v.reveal_spot(last)
+    v.reveal_spot(first)
+}
+
+/// Marks what is on the clipboard as a drawing of this workbook.
+const DRAWING_MARK: str = "Cowork drawing: "
+
+fn SheetView.copy_drawing(mut v: SheetView, cut: bool) {
+    let .Some(i) = v.drawing else { return }
+    let name = v.page().drawings[i].name.clone()
+    let text = "$DRAWING_MARK$name"
+    v.clipboard = .Some(text.clone())
+    v.copied = .Some(SheetCopied { area: sheet_model.Area.cell(0,0), sheet: v.page().name.clone(), cut: cut && !v.read_only, text, path: v.path.clone(), picture: name })
+}
+
+/// Pastes a copied drawing at the selected cell, or a little beside the original while that is chosen.
+fn State.paste_drawing(mut s: State, text: str) -> bool {
+    let .Some(c) = s.sheet.copied else { return false }
+    if c.picture == "" || c.text != text { return false }
+    if s.sheet.text_file { s.sheet.notice = "A text file cannot hold charts and pictures. Paste them into an Excel workbook."; return true }
+    if c.path != s.sheet.path { s.sheet.notice = "Charts and pictures can only be pasted into the workbook that they come from."; return true }
+    let .Some(from) = s.sheet.book().sheet_index(c.sheet) else { return true }
+    let list = s.sheet.book().sheets[from.to_u64()].drawings
+    let at: Option<u64> = .None
+    for i in 0..list.len() { if list[i].name == c.picture { at = .Some(i) } }
+    let .Some(i) = at else { return true }
+    let to = s.sheet.picked.at
+    if s.sheet.drawing.is_some() || (c.sheet == s.sheet.page().name && list[i].anchor.start.row == to.row && list[i].anchor.start.col == to.col) {
+        to = Spot { row: std.num.min(list[i].anchor.start.row+1,sheet_model.MAX_ROWS-1), col: std.num.min(list[i].anchor.start.col+1,sheet_model.MAX_COLS-1) }
+    }
+    let ops: Vec<str> = [sheet_op("copy_drawing").text("sheet",c.sheet).text("name",c.picture).text("to",s.sheet.place(sheet_model.Area.cell(to.row,to.col))).done()]
+    if c.cut { ops.push(sheet_op("delete_drawing").text("sheet",c.sheet).text("name",c.picture).done()) }
+    let cut = c.cut
+    if s.sheet_changes(ops) {
+        s.sheet.pick_drawing(s.sheet.page().drawings.len()-1)
+        if cut { s.sheet.copied = .None }
+    }
+    true
+}
+
+fn State.duplicate_drawing(mut s: State) {
+    let .Some(i) = s.sheet.drawing else { return }
+    let start = s.sheet.page().drawings[i].anchor.start
+    let to = sheet_model.Area.cell(std.num.min(start.row+1,sheet_model.MAX_ROWS-1),std.num.min(start.col+1,sheet_model.MAX_COLS-1))
+    if s.sheet_change(s.sheet.drawing_op("copy_drawing",i).text("to",s.sheet.place(to)).done()) { s.sheet.pick_drawing(s.sheet.page().drawings.len()-1) }
+}
+
+fn SheetView.kind_items(v: SheetView) -> Vec<MenuItem> {
+    let now = if v.picked_chart() is .Some(c) { chart_kind(c.view()) } else { "" }
+    let items: Vec<MenuItem> = []
+    for k in CHART_KINDS { items.push(MenuItem { label: k.0.clone(), icon: k.2.clone(), checked: k.1 == now, msg: .Sheet(.SetChart("type",quoted(k.1))) }) }
+    items
+}
+
+fn SheetView.drawing_items(v: SheetView) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    let can = !v.read_only
+    let slicer = v.drawing is .Some(i) && v.page().drawings[i].kind is .Slicer(_)
+    if can && v.picked_chart().is_some() { items = v.kind_items() }
+    if can && slicer { items = v.slicer_items() }
+    let first = items.len()
+    if can && !slicer { items.push(MenuItem { label: "Cut", keys: "⌘X", msg: .Sheet(.Do(.Cut)) }) }
+    if !slicer { items.push(MenuItem { label: "Copy", keys: "⌘C", msg: .Sheet(.Do(.Copy)) }) }
+    if can && !slicer {
+        items.push(MenuItem { label: "Paste", keys: "⌘V", msg: .Sheet(.Do(.Paste)) })
+        items.push(MenuItem { label: "Duplicate", keys: "⌘D", msg: .Sheet(.Do(.Duplicate)) })
+    }
+    if first > 0 && first < items.len() { items[first].group = .Some("") }
+    if can { items.push(MenuItem { label: "Delete", danger: true, group: .Some(""), msg: .Sheet(.Do(.DeleteDrawing)) }) }
+    items
+}
+
+/// The frame and the grips of the chosen drawing.
+fn drawing_frame(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane, ink: ui.Color) {
+    let .Some(i) = g.drawing else { return }
+    let r = if g.drag is .Drawing { now, .. } { now } else { g.drawing_frame_at(i) }
+    let u = g.unit()
+    let x = ((r.x-pane.left)*u).to_f32()
+    let y = ((r.y-pane.top)*u).to_f32()
+    let w = (r.w*u).to_f32()
+    let h = (r.h*u).to_f32()
+    if x > pane.w || y > pane.h || x+w < 0.0 || y+h < 0.0 { return }
+    frame_mark(mut v,ui.Rect.new(x,y,w,h),1.5,ink)
+    if g.read_only { return }
+    for k in 0..9 {
+        if k == 4 { continue }
+        let gx = x+w*(k%3).to_f32()/2.0-GRIP_SIZE/2.0
+        let gy = y+h*(k/3).to_f32()/2.0-GRIP_SIZE/2.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(gx,gy,GRIP_SIZE,GRIP_SIZE), fill: color(PAPER), radius: 2.0, border_w: 1.5, border_color: ink })
+    }
+}
+
+priv fn SheetView.card_rows(g: SheetView) -> f32 {
+    let .Some(own_chart) = g.picked_chart() else { return 1.0 }
+    let c = own_chart.view()
+    if !g.look_open { 1.0 } else if g.series_colors(c).is_empty() { 2.0 } else { 3.0 }
+}
+
+fn SheetView.series_colors(g: SheetView, c: sheet_model.Chart) -> Vec<sheet_layout.NamedColor> {
+    let formats = sheet_model.FormatCache.new()
+    sheet_layout.chart_colors(c,g.book(),mut formats)
+}
+
+/// The settings of the chosen drawing, below it when there is room, or above, or over its end.
+fn drawing_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    let .Some(i) = g.drawing else { return }
+    if g.read_only || !(g.drag is .None) { return }
+    let r = g.in_grid(g.drawing_frame_at(i))
+    if r.x > g.size.w || r.y > g.size.h || r.x+r.w < g.side() || r.y+r.h < HEADING { return }
+    let slicer = g.page().drawings[i].kind is .Slicer(_)
+    let own: f32 = if g.picked_chart().is_some() { 540.0 } else if slicer { 460.0 } else { 220.0 }
+    let wide = std.num.max(std.num.min(own,g.size.w-24.0),120.0)
+    let tall = CARD_ROW*g.card_rows()
+    let last = g.size.h-tall-16.0
+    let below = r.y+r.h+10.0
+    let above = r.y-tall-10.0
+    let top = if below <= last { below } else if above >= HEADING { above } else { last }
+    let left = std.num.max(std.num.min(r.x,g.size.w-wide-16.0),g.side()+4.0)
+    v.col("card-place",ui.Box { h: .Fill, pad: ui.Insets { left, top: std.num.max(top,0.0) } }) { mut v =>
+        let panel = floating(mut v,p,10.0)
+        let p = p.on(p.popup)
+        v.col("card",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, style: panel }) { mut v =>
+            v.row("first",ui.Box { h: .Fixed { pt: CARD_ROW }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+                if g.picked_chart() is .Some(c) {
+                    let name = "Combined"
+                    let kind = chart_kind(c.view())
+                    for k in CHART_KINDS { if k.1 == kind { name = k.0.clone() } }
+                    card_choice(mut v,p,s,"sheet-chart-kind",name) { g.kind_items() }
+                    card_field(mut v,p,"title","No title",g.chart.title,.Title)
+                    card_field(mut v,p,"range","Several ranges",g.chart.range,.Range)
+                    glyph(mut v,p,"look","palette","Colors, legend, and labels",g.look_open,.Sheet(.Do(.ChartLook)))
+                } else if slicer { slicer_settings(s,mut v,p) }
+                else {
+                    let what = g.page().drawings[i]
+                    caption(mut v,"name",if what.name == "" { g.drawing_word() } else { "${g.drawing_word()}: ${what.name}" },p.text,13.0,0,true)
+                }
+                glyph(mut v,p,"delete","trash-2","Delete",false,.Sheet(.Do(.DeleteDrawing)))
+            }
+            if g.look_open && g.picked_chart() is .Some(c) { chart_look(s,c.view(),mut v,p) }
+        }
+        v.on_input() { move e => if e.kind is .Down { .. } | .Wheel { .. } { .Take } else { .Pass } }
+    }
+}
+
+/// A quiet button that opens a menu below it.
+@inline
+fn card_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, items: || -> Vec<MenuItem>) {
+    action_icon(mut v,p,key,"chevron-down",label,.Quiet,.Popup(.Close),true)
+    v.describe(if s.popup.key == key { ui.EXPANDED } else { 0u8 },"")
+    opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } }
+}
+
+fn card_field(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, field: ui.TextField, which: ChartField) {
+    let spec = field_style(mut v,p,field.value == "")
+    spec.h = .Fixed { pt: 30.0 }
+    v.row(key,ui.Box {}) { mut v =>
+        v.text_field("text",hint,field,spec) { move change => .Sheet(.ChartText { which, change: move change }) }
+        v.on_key(.Enter,ui.Mods {},.Sheet(.Do(.ChartDone)))
+        v.on_key(.Escape,ui.Mods {},.Sheet(.Do(.ChartReset)))
+    }
+}
+
+priv fn legend_items(c: sheet_model.Chart) -> Vec<MenuItem> {
+    let now = match c.legend { .None => "none", .Some(place) => match place { .Top => "top", .Bottom => "bottom", .Left => "left", .Right => "right" } }
+    let items: Vec<MenuItem> = []
+    let places: [(str,str); 5] = [("none","None"),("top","Top"),("bottom","Bottom"),("left","Left"),("right","Right")]
+    for l in places { items.push(MenuItem { label: l.1.clone(), checked: l.0 == now, msg: .Sheet(.SetChart("legend",quoted(l.0))) }) }
+    items
+}
+
+priv fn chart_look(s: State, c: sheet_model.Chart, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    v.row("words",ui.Box { h: .Fixed { pt: CARD_ROW }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+        card_choice(mut v,p,s,"sheet-chart-legend","Legend") { legend_items(c) }
+        let labels = c.plots.any({ plot => plot.series.any({ one => one.labels }) })
+        glyph(mut v,p,"labels","tag","Data labels",labels,.Sheet(.SetChart("labels",if labels { "false" } else { "true" })))
+        if !c.plots.is_empty() && !(c.plots[0].kind is .Pie(_)) {
+            let bar = c.plots[0].kind is .Bar(_)
+            card_field(mut v,p,"across",if bar { "Vertical axis title" } else { "Horizontal axis title" },g.chart.across,.Across)
+            card_field(mut v,p,"down",if bar { "Horizontal axis title" } else { "Vertical axis title" },g.chart.down,.Down)
+        }
+    }
+    let colors = g.series_colors(c)
+    if colors.is_empty() { return }
+    v.row("colors",ui.Box { h: .Fixed { pt: CARD_ROW }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+        caption(mut v,"label","Colors",p.dim,13.0,0,false)
+        for i in 0..std.num.min(colors.len(),16) {
+            let key = "sheet-series-$i"
+            let open = s.popup.key == key
+            let c = paper_ink(colors[i].color)
+            let style = v.style(ui.Style { bg: .Some(c), hover_bg: .Some(c), radius: 4.0, border: .Some(if open { p.accent } else { p.edge_strong }), border_w: if open { 2.0 } else { 1.0 }, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+            v.button_box("color-$i","Color of ${colors[i].name}",.Fixed { pt: 20.0 },.Fixed { pt: 20.0 },style,.Popup(.Close))
+            opens_popup(mut v) { at => Popup { key: "sheet-series-$i", at, card: .SheetSeries(i), width: SWATCHES_WIDE } }
+        }
+    }
+}

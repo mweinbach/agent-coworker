@@ -23,7 +23,7 @@ pause pencil percent pilcrow pin pin-off pipette play plug plus power presentati
 refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes
 share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check
 square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2
-table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock
+table-cells-merge table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock
 upload user user-round user-round-cog users-round wand-sparkles workflow wrench x zap zoom-in zoom-out`.split(
     /\s+/,
   );

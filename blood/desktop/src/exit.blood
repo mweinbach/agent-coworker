@@ -3,7 +3,7 @@
 namespace desktop
 
 fn State.pending_file_changes(s: State) -> bool {
-    if s.preview.dirty || s.saving.is_some() { return true }
+    if s.preview.dirty || s.sheet.unsaved() || s.saving.is_some() { return true }
     if s.preview.picked is .Some(ix) && ix < s.preview.fields.len() {
         return s.edit.value != s.preview.edit_text(ix)
     }
@@ -18,6 +18,7 @@ fn State.unsaved_work(s: State) -> bool {
 
 fn State.forget_preview(mut s: State) {
     s.preview = Document {}
+    s.drop_sheet()
     s.edit.set("")
     s.screen = .Files
 }
@@ -41,7 +42,7 @@ fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
             if s.error != "" { paragraph(mut v,"problem",s.error,p.danger) }
             if s.info != "" { paragraph(mut v,"result",s.info,p.accent) }
-            if s.pending_file_changes() && s.saving.is_none() { action(mut v,p,"save","Save a copy…",.Primary,.SaveCopy) }
+            if s.pending_file_changes() && !s.sheet.is_open() && s.saving.is_none() { action(mut v,p,"save","Save a copy…",.Primary,.SaveCopy) }
             v.row("choice",ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 action(mut v,p,"stay","Cancel",.Soft,.KeepOpen)
                 v.space()

@@ -1,0 +1,208 @@
+/// Filters of tables and sheets: the buttons in their headers, and the card where the user chooses what a column shows.
+namespace desktop
+
+const FILTER_WIDE: f32 = 260.0
+const FILTER_ROWS: u64 = 200
+
+struct FilterCard {
+    /// The header cell.
+    at: Spot = Spot {},
+    area: sheet_model.Area = sheet_model.Area {},
+    values: Vec<(str,bool)> = [],
+    /// There were more different values than a filter may list.
+    more: bool = false,
+    ruled: bool = false,
+    text: ui.TextField = ui.TextField {},
+}
+
+/// The area that the filter button of a cell belongs to, with its rules.
+fn SheetView.filter_at(v: SheetView, at: Spot) -> Option<(sheet_model.Area,Vec<sheet_model.FilterColumn>)> {
+    let page = v.page()
+    if page.auto_filter is .Some(area) && area.top == at.row && area.contains(at.row,at.col) { return .Some((area,page.filter_rules.clone())) }
+    for table in page.tables {
+        if table.shows_filter && table.header_rows > 0 && table.area.top == at.row && table.area.contains(at.row,at.col) {
+            let area = table.area
+            area.bottom -= std.num.min(table.totals_rows,area.bottom-area.top)
+            return .Some((area,table.filter_rules.clone()))
+        }
+    }
+    .None
+}
+
+/// Where the button of a header cell is, on paper.
+priv fn SheetView.filter_button(v: SheetView, at: Spot) -> drawing.Rect {
+    let r = v.paper(sheet_model.Area.cell(at.row,at.col))
+    let side = std.num.min(12.0,r.h-1.0)
+    drawing.Rect { x: r.x+std.num.max(r.w-side-1.5,0.0), y: r.y+r.h-side-1.0, w: side, h: side }
+}
+
+/// Header cells with a filter button in a pane.
+priv fn SheetView.filters_in(v: SheetView, pane: SheetPane) -> Vec<(Spot,bool)> {
+    let page = v.page()
+    let found: Vec<(Spot,bool)> = []
+    if page.auto_filter.is_none() && page.tables.is_empty() { return found }
+    let m = v.metrics()
+    let u = v.unit()
+    let sight = sheet_model.Area.new(m.row_at(pane.top),m.col_at(pane.left),m.row_at(pane.top+pane.h.to_f64()/u),m.col_at(pane.left+pane.w.to_f64()/u))
+    let homes: Vec<(sheet_model.Area,[sheet_model.FilterColumn])> = []
+    if page.auto_filter is .Some(area) { homes.push((area,page.filter_rules.view_of())) }
+    for table in page.tables { if table.shows_filter && table.header_rows > 0 { homes.push((table.area,table.filter_rules.view_of())) } }
+    for i in 0..homes.len() {
+        let (area,rules) = homes[i]
+        if area.top < sight.top || area.top > sight.bottom { continue }
+        for col in std.num.max(area.left,sight.left)..std.num.min(area.right,sight.right)+1 {
+            let wide = m.x(col+1)-m.x(col)
+            if wide < 14.0 { continue }
+            found.push((Spot { row: area.top, col },rules.any({ rule => rule.col == col-area.left })))
+        }
+    }
+    found
+}
+
+fn filter_buttons(g: SheetView, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
+    for (spot,ruled) in g.filters_in(pane) {
+        let r = g.in_pane(pane,g.filter_button(spot))
+        let _ = v.paint_rect(ui.PaintRect { at: r, fill: if ruled { p.accent } else { color(PAPER) }, radius: 3.0, border_w: 1.0, border_color: if ruled { p.accent } else { color(0xb5b5b0) } })
+        let ink = if ruled { color(PAPER) } else { color(0x55554f) }
+        // A small arrow down, in rows of one point.
+        for i in 0..4 {
+            let half = 4.0-i.to_f32()
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x+r.w*0.5-half,r.y+r.h*0.5-2.0+i.to_f32(),2.0*half,1.0), fill: ink })
+        }
+    }
+}
+
+/// Opens the card when a press in the grid hits the button of a cell.
+fn State.press_filter(mut s: State, x: f32, y: f32, spot: Spot) -> bool {
+    let .Some((area,rules)) = s.sheet.filter_at(spot) else { return false }
+    let r = s.sheet.filter_button(spot)
+    let (px,py) = s.sheet.paper_at(x,y)
+    if px < r.x || py < r.y { return false }
+    let left = (px-r.x)*s.sheet.unit()
+    let top = (py-r.y)*s.sheet.unit()
+    let size = (r.w*s.sheet.unit()).to_f32()
+    if s.sheet.read_only { return false }
+    s.sheet.filter = s.sheet.filter_values(spot,area,rules)
+    let (cx,cy) = s.sheet.corner
+    let at = ui.Rect.new(cx+x-left.to_f32(),cy+y-top.to_f32(),size,size)
+    s.act(.Popup(.Open(Popup { key: "sheet-filter", at, card: .SheetFilter, width: FILTER_WIDE })))
+    true
+}
+
+/// The different values of a column as the cells show them, and which of them are shown now.
+fn SheetView.filter_values(v: SheetView, at: Spot, area: sheet_model.Area, rules: Vec<sheet_model.FilterColumn>) -> FilterCard {
+    let card = FilterCard { at, area }
+    let chosen: Option<std.Set<str>> = .None
+    let blanks = true
+    for rule in rules {
+        if rule.col != at.col-area.left { continue }
+        card.ruled = true
+        if rule.rule is .Values { values, dates, has_blanks } && dates.is_empty() {
+            let set: std.Set<str> = std.Set.new()
+            for value in values { let _ = set.insert(value.lower()) }
+            chosen = .Some(move set)
+            blanks = has_blanks
+        }
+    }
+    let page = v.page()
+    let formats = sheet_model.FormatCache.new()
+    let seen = std.BTreeMap.new<str,str>()
+    let has_empty = false
+    for row in area.top+1..area.bottom+1 {
+        let text = if page.cell(row,at.col) is .Some(cell) { v.book().shown(page,cell,mut formats).text.trim().clone() } else { "" }
+        if text == "" { has_empty = true; continue }
+        if seen.len() >= sheet_model.MAX_FILTER_VALUES { card.more = true; break }
+        let key = text.lower()
+        if !seen.contains(key) { seen.insert(key,text) }
+    }
+    if has_empty { card.values.push(("",blanks)) }
+    seen.for_each { key, text => card.values.push((text.clone(),if chosen is .Some(set) { set.contains(key) } else { true })) }
+    card
+}
+
+@derive(Copy,Eq)
+enum FilterDo { Toggle(u64), All(bool), Apply, Clear, Sort(bool) }
+
+fn FilterCard.fits(c: FilterCard, i: u64) -> bool { c.text.value == "" || c.values[i].0.lower().contains(c.text.value.lower()) }
+
+fn State.filter_do(mut s: State, what: FilterDo) {
+    let card = s.sheet.filter.clone()
+    match what {
+        .Toggle(i) => { if i < card.values.len() { s.sheet.filter.values[i].1 = !card.values[i].1 }; return }
+        .All(on) => { for i in 0..card.values.len() { if card.fits(i) { s.sheet.filter.values[i].1 = on } }; return }
+        _ => {}
+    }
+    s.popup = Popup {}
+    let op = sheet_op("auto_filter").text("range",s.sheet.place(card.area))
+    let col = quoted(sheet_model.col_name(card.at.col))
+    match what {
+        .Sort(down) => {
+            let _ = s.sheet_change(sheet_op("sort").text("range",s.sheet.place(card.area)).raw("by","[{\"column\":$col,\"descending\":$down}]").flag("header",true).done())
+        }
+        .Clear => { let _ = s.sheet_change(op.raw("columns","[{\"column\":$col}]").done()) }
+        .Apply => {
+            let wanted: Vec<str> = []
+            let blanks = false
+            let all = !card.more
+            // With a search only what it found stays, as in Excel.
+            for i in 0..card.values.len() {
+                if !card.values[i].1 || !card.fits(i) { all = false; continue }
+                if card.values[i].0 == "" { blanks = true } else { wanted.push(card.values[i].0.clone()) }
+            }
+            if wanted.is_empty() && !blanks { s.sheet.notice = "Choose at least one value to show."; return }
+            let rule = if all { "" } else { ",\"values\":${std.json.encode<Vec<str>>(wanted)},\"blanks\":$blanks" }
+            let _ = s.sheet_change(op.raw("columns","[{\"column\":$col$rule}]").done())
+        }
+        _ => {}
+    }
+}
+
+fn SheetView.filter_height(v: SheetView) -> f32 { 12.0+3.0*MENU_ROW+13.0+38.0+34.0+std.num.min(v.filter.values.len().to_f32()*28.0,224.0)+46.0 }
+
+fn filter_card(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
+    let card = g.filter
+    v.col("filter",ui.Box { h: .Fill, pad: ui.Insets.all(MENU_PAD) }) { mut v =>
+        filter_row(mut v,p,"up","Sort A to Z","arrow-up",true,.Sort(false))
+        filter_row(mut v,p,"down","Sort Z to A","arrow-down",true,.Sort(true))
+        filter_row(mut v,p,"clear","Show all","x",card.ruled,.Clear)
+        v.col("rule",ui.Box { h: .Fixed { pt: 13.0 }, justify: .Center }) { mut v => hairline(mut v,"line",p) }
+        v.row("search",ui.Box { h: .Fixed { pt: 38.0 }, pad: ui.Insets.xy(4.0,3.0) }) { mut v =>
+            let spec = field_style(mut v,p,card.text.value == "")
+            spec.h = .Fixed { pt: 32.0 }
+            v.text_field("text","Find a value",card.text,spec) { move change => .Sheet(.FilterText(move change)) }
+            v.on_key(.Enter,ui.Mods {},.Sheet(.Filter(.Apply)))
+        }
+        v.row("which",ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 4.0 }) { mut v =>
+            action(mut v,p,"all","Select all",.Quiet,.Sheet(.Filter(.All(true))))
+            action(mut v,p,"none","Clear",.Quiet,.Sheet(.Filter(.All(false))))
+        }
+        v.scroll("values",ui.Box { h: .Fill }) { mut v =>
+            let shown: u64 = 0
+            for i in 0..card.values.len() {
+                if !card.fits(i) { continue }
+                if shown == FILTER_ROWS { paragraph(mut v,"more","Search to find the other values.",p.dim,12.0); break }
+                shown += 1
+                let (text,on) = card.values[i]
+                let look = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 6.0 })
+                v.row("value-$i",ui.Box { h: .Fixed { pt: 28.0 }, style: look, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+                    v.on_click(.Sheet(.Filter(.Toggle(i))))
+                    symbol(mut v,"box",if on { "square-check" } else { "square" },16.0,if on { p.accent } else { p.dim })
+                    caption(mut v,"text",if text == "" { "(empty)" } else { shorten(text,80) },if text == "" { p.dim } else { p.text },13.0,0,true)
+                }
+            }
+        }
+        v.row("done",ui.Box { h: .Fixed { pt: 46.0 }, align: .Center, justify: .End, gap: 6.0, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+            action(mut v,p,"cancel","Cancel",.Quiet,.Popup(.Close))
+            action(mut v,p,"apply","Apply",.Primary,.Sheet(.Filter(.Apply)))
+        }
+    }
+}
+
+priv fn filter_row(mut v: ui.View<Msg>, p: Paint, key: str, label: str, icon: str, usable: bool, what: FilterDo) {
+    let look = v.style(ui.Style { hover_bg: if usable { .Some(p.hover) } else { .None }, radius: 8.0 })
+    v.row(key,ui.Box { h: .Fixed { pt: MENU_ROW }, style: look, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        if usable { v.on_click(.Sheet(.Filter(what))) }
+        symbol(mut v,"icon",icon,16.0,if usable { p.dim } else { p.faint })
+        caption(mut v,"text",label,if usable { p.text } else { p.faint },14.0,0,true)
+    }
+}

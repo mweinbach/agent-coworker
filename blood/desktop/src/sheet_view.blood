@@ -1,0 +1,347 @@
+/// The spreadsheet editor: an open workbook, what is selected in it, and what the user does to it.
+///
+/// A change goes into [[SheetView.file]] at once, and to the server as the same operation. So the grid never waits, and the file
+/// is written by the one who also writes it for agents. One request is on its way at a time.
+///
+/// The parts: `sheet_view_grid.blood` draws and measures the cells, `sheet_view_input.blood` has the mouse and the keys,
+/// `sheet_view_bars.blood` what is around the grid, `sheet_view_commands.blood` what buttons and menus do, and
+/// `sheet_view_saving.blood` talks to the server.
+namespace desktop
+
+/// The largest workbook that is opened.
+const MAX_SHEET_FILE: u64 = 100 * 1024 * 1024
+const MAX_SHEET_STEPS: u64 = 100
+const MAX_SHEET_HISTORY: u64 = 256 * 1024 * 1024
+
+/// A cell, both parts counted from zero.
+@derive(Copy,Eq,Show)
+struct Spot { row: u32 = 0, col: u32 = 0 }
+
+/// Selected cells. Shift and dragging move `end` and leave `start`. Typing goes to `at`, which Enter and Tab move among them.
+/// Whole rows reach to the last column, and whole columns to the last row.
+@derive(Copy,Eq,Show)
+struct Picked { start: Spot = Spot {}, end: Spot = Spot {}, at: Spot = Spot {} }
+
+/// What typing goes to.
+@derive(Copy,Eq,Show)
+enum Typing { None, Typed, Editing }
+
+/// What the pointer drags.
+@derive(Copy,Eq,Show)
+enum SheetDrag {
+    None, Cells, Rows, Columns,
+    /// A range that goes into the formula.
+    Reference { from: Spot },
+    Fill { to: sheet_model.Area },
+    Width { col: u32, points: f64 },
+    Height { row: u32, points: f64 },
+    BarX { grab: f32 }, BarY { grab: f32 },
+    /// A picked drawing. `grip` 4 moves all of it.
+    Drawing { grip: u8, x: f64, y: f64, from: drawing.Rect, now: drawing.Rect, moved: bool },
+    /// Tiles of a timeline.
+    Days { index: u64, first: u64, last: u64 },
+    SlicerBar { index: u64, from: f64, x: f64, y: f64 },
+}
+
+struct SheetStep { version: workbooks.FileVersion, sheet: u64, picked: Picked }
+
+/// A piece of the sheet as an image. `at` counts pieces from the corner of the sheet.
+struct SheetTile { x: i64, y: i64, stamp: u64, image: ui.ImageId, used: u64 }
+
+/// Cells that were copied.
+struct SheetCopied { area: sheet_model.Area, sheet: str, cut: bool, text: str, path: str, picture: str = "" }
+
+struct SheetFind { open: bool = false, focus: bool = false, text: ui.TextField = ui.TextField {}, with: ui.TextField = ui.TextField {}, hits: Vec<Spot> = [], at: u64 = 0, stamp: u64 = 0, more: bool = false }
+
+/// A question over the grid that has to be answered first.
+@derive(Copy,Eq)
+enum SheetAsk { None, KeepMacros, Leave, Restricted, Note, Link, Protect, Unprotect }
+
+struct SheetView {
+    path: str = "",
+    /// The open file, as a list so that it changes where it is. The same for the next two.
+    file: Vec<workbooks.OpenFile> = [],
+    canvas: Vec<sheet_layout.SheetCanvas> = [],
+    fonts: Vec<drawing_text.TextFonts> = [],
+    clock: workbooks.Clock = workbooks.Clock {},
+    read_only: bool = false,
+    /// Rows were left out while reading, so that writing it would lose them.
+    is_part: bool = false,
+    text_file: bool = false,
+    raw: bool = false,
+    raw_lines: Vec<str> = [],
+    raw_x: f32 = 0.0,
+    raw_y: f32 = 0.0,
+
+    sheet: u64 = 0,
+    picked: Picked = Picked {},
+    /// Where each sheet was left.
+    left_at: std.BTreeMap<str,(Picked,f64,f64)> = std.BTreeMap.new(),
+    /// In points of the screen, from the first cell that isn't frozen.
+    scroll_x: f64 = 0.0,
+    scroll_y: f64 = 0.0,
+    zoom: f64 = 1.0,
+    /// The grid in the window, with its headings.
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 },
+    pixels: f64 = 1.0,
+    drag: SheetDrag = .None,
+    pointer: (f32,f32) = origin(),
+    pressed: (f32,f32) = origin(),
+    shown_cursor: ui.PointerCursor = .Default,
+    /// Where the grid is in the window, and the text of the formula bar.
+    corner: (f32,f32) = origin(),
+    field_at: Option<ui.Rect> = .None,
+    /// Another number after each change that the cells show.
+    stamp: u64 = 1,
+    tiles: Vec<SheetTile> = [],
+    forget_tiles: bool = false,
+    frame: u64 = 0,
+
+    field: ui.TextField = ui.TextField {},
+    entry: Typing = .None,
+    /// Cells that arrow keys or the mouse put into a formula, and where their name stands in the text.
+    pointed: Option<(sheet_model.Area,u64,u64)> = .None,
+    completing: u64 = 0,
+    /// The column that Enter goes back to after some cells with Tab.
+    row_start: Option<u32> = .None,
+    clipboard: Option<str> = .None,
+    /// Whether to paste, and then whether only values.
+    paste_wanted: Option<bool> = .None,
+    refocus: bool = false,
+
+    undo: Vec<SheetStep> = [],
+    redo: Vec<SheetStep> = [],
+    copied: Option<SheetCopied> = .None,
+    find: SheetFind = SheetFind {},
+    notice: str = "",
+    ask: SheetAsk = .None,
+    /// Changes that a protected sheet refused.
+    refused: Vec<str> = [],
+    override_lock: bool = false,
+    renaming: Option<u64> = .None,
+    name: ui.TextField = ui.TextField {},
+
+    /// The first tab in sight when they don't all fit.
+    first_tab: u64 = 0,
+    answer: ui.TextField = ui.TextField {},
+
+    drawing: Option<u64> = .None,
+    filter: FilterCard = FilterCard {},
+    chart: ChartFields = ChartFields {},
+    slicers: SlicerState = SlicerState {},
+    look_open: bool = false,
+    totals: str = "",
+    facts: u64 = 0,
+
+    save: SheetSave = SheetSave {},
+    left_out: Vec<str> = [],
+    hide_banner: bool = false,
+}
+
+/// A field's default can't be a tuple.
+priv fn origin() -> (f32,f32) { (0.0,0.0) }
+
+fn SheetView.is_open(v: SheetView) -> bool { !v.file.is_empty() }
+
+/// Names for the formats of workbooks and tables that open here.
+fn is_sheet_path(path: str) -> bool {
+    (std.path.extension(path) ?? "").lower() is "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlt" | "xlsb" | "ods" | "ots" | "fods" | "csv" | "tsv" | "tab"
+}
+
+/// Opens the bytes of a file. The worker does it, as it takes long for a large one.
+fn open_sheet_file(path: str, move bytes: Vec<u8>, clock: workbooks.Clock) -> workbooks.OpenFile fails { FileError } {
+    if bytes.len() > MAX_SHEET_FILE {
+        fail FileError { message: TOO_LARGE_SHEET }
+    }
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let name = std.path.file_name(path) ?? path.clone()
+        workbooks.open_file(move bytes,name,clock,office_files.Progress.new(),mut fonts) catch {
+            workbooks.Error { message } => fail FileError { message: message.clone() }
+        }
+    }
+}
+
+/// Shows a file that was opened. After a change by someone else the place in it stays.
+fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, clock: workbooks.Clock) {
+    let again = s.sheet.path == path && s.sheet.is_open()
+    let old = std.mem.replace(mut s.sheet,SheetView {})
+    let v = SheetView { path: path.clone(), clock, copied: move old.copied, tiles: move old.tiles, stamp: old.stamp+1, size: old.size, pixels: old.pixels, zoom: if again { old.zoom } else { 1.0 } }
+    v.text_file = file.kind() is .Csv
+    v.left_out = file.notes()
+    v.sheet = file.book().active.to_u64()
+    if v.sheet >= file.book().sheets.len() || !(file.book().sheets[v.sheet].visibility is .Visible) { v.sheet = first_visible(file.book()) }
+    v.is_part = file.book().sheets.any({ sheet => sheet.truncated })
+    v.read_only = v.is_part
+    v.save.old = file.needs_new_name()
+    v.file.push(move file)
+    v.fonts.push(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+    s.sheet = move v
+    s.preview = Document { path: path.clone(), kind: .Grid }
+    s.screen = .Preview
+    if again && old.sheet < s.sheet.book().sheets.len() {
+        s.sheet.sheet = old.sheet
+        s.sheet.picked = old.picked
+        s.sheet.scroll_x = old.scroll_x
+        s.sheet.scroll_y = old.scroll_y
+        s.sheet.find = move old.find
+    }
+    s.sheet.settle()
+    s.sheet.read_field()
+    s.sheet.refocus = true
+}
+
+fn first_visible(book: sheet_model.Workbook) -> u64 {
+    for i in 0..book.sheets.len() { if book.sheets[i].visibility is .Visible { return i } }
+    0
+}
+
+fn SheetView.book(v: SheetView) -> view sheet_model.Workbook from { v } { v.file[0].book() }
+
+fn SheetView.page(v: SheetView) -> view sheet_model.Sheet from { v } { sheet_at(v.file[0].book(),v.sheet) }
+priv fn sheet_at(book: sheet_model.Workbook, at: u64) -> view sheet_model.Sheet { book.sheets[at] }
+
+fn SheetView.metrics(v: SheetView) -> view sheet_layout.Metrics from { v } { v.canvas[0].metrics() }
+
+fn SheetView.moment(v: SheetView) -> sheet_formulas.Moment { v.clock.moment(v.book().date1904) }
+
+/// Brings what is known about the shown sheet up to date after a change.
+fn SheetView.settle(mut v: SheetView) {
+    if v.file.is_empty() { return }
+    if v.sheet >= v.book().sheets.len() || !(v.book().sheets[v.sheet].visibility is .Visible) { v.sheet = first_visible(v.book()) }
+    if v.canvas.is_empty() || v.canvas[0].sheet().to_u64() != v.sheet { v.canvas = [sheet_layout.SheetCanvas.new(v.sheet.to_u32())] }
+    let moment = v.moment()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        v.canvas[0].update(v.file[0].book(),mut v.fonts[0],moment) catch { sheet_layout.Error { message } => { v.notice = message.clone() } }
+    }
+    v.stamp += 1
+    v.facts = 0
+    if v.drawing is .Some(i) && i >= v.page().drawings.len() { v.drawing = .None }
+    if v.text_file && v.raw { v.read_raw() }
+}
+
+/// The selected cells, with merged ones whole.
+fn SheetView.area(v: SheetView) -> sheet_model.Area { v.whole_merges(sheet_model.Area.new(v.picked.start.row,v.picked.start.col,v.picked.end.row,v.picked.end.col)) }
+
+/// Grows an area until no merged cell is cut.
+fn SheetView.whole_merges(v: SheetView, area: sheet_model.Area) -> sheet_model.Area {
+    let a = area
+    let merges = v.page().merges
+    for _ in 0..8 {
+        let before = a
+        for m in merges { if m.touches(a) { a = a.union(m) } }
+        if a == before { break }
+    }
+    a
+}
+
+fn SheetView.active_area(v: SheetView) -> sheet_model.Area {
+    let at = v.picked.at
+    v.page().merge_at(at.row,at.col) ?? sheet_model.Area.cell(at.row,at.col)
+}
+
+/// What a person would type to get the content of a cell.
+fn SheetView.input_at(v: SheetView, at: Spot) -> str {
+    let .Some(cell) = v.page().cell(at.row,at.col) else { return "" }
+    let formats = sheet_model.FormatCache.new()
+    v.book().input(v.page(),cell,mut formats)
+}
+
+fn SheetView.style_at(v: SheetView, at: Spot) -> sheet_model.Style {
+    let sheet = v.page()
+    let index = if sheet.cell(at.row,at.col) is .Some(cell) { cell.style } else { sheet.style_at(at.row,at.col) }
+    v.book().style(index).to_owned()
+}
+
+/// Puts the content of the active cell into the formula bar, all of it selected, so that typing replaces it.
+fn SheetView.read_field(mut v: SheetView) {
+    if v.file.is_empty() { return }
+    v.entry = .None
+    v.pointed = .None
+    v.completing = 0
+    v.field.set(if v.drawing.is_some() { "" } else { v.input_at(v.picked.at) })
+    v.field.select_all()
+}
+
+/// Writes ops as the server and the engine read them.
+struct SheetOp { body: str }
+
+fn sheet_op(name: str) -> SheetOp { SheetOp { body: "{\"op\":${quoted(name)}" } }
+fn quoted(text: str) -> str { std.json.encode<str>(text) }
+fn SheetOp.text(move o: SheetOp, key: str, value: str) -> SheetOp { o.raw(key,quoted(value)) }
+fn SheetOp.number(move o: SheetOp, key: str, value: f64) -> SheetOp { o.raw(key,sheet_model.full_precision(value)) }
+fn SheetOp.flag(move o: SheetOp, key: str, value: bool) -> SheetOp { o.raw(key,if value { "true" } else { "false" }) }
+fn SheetOp.raw(move o: SheetOp, key: str, json: str) -> SheetOp {
+    o.body.push(",\"$key\":$json")
+    move o
+}
+fn SheetOp.done(move o: SheetOp) -> str {
+    o.body.push("}")
+    o.body.clone()
+}
+
+/// An area with the name of its sheet, for operations.
+fn SheetView.place(v: SheetView, area: sheet_model.Area) -> str { on_sheet(v.page().name,area) }
+fn on_sheet(name: str, area: sheet_model.Area) -> str { "'${name.replace("'","''")}'!$area" }
+
+fn State.sheet_change(mut s: State, op: str) -> bool { s.sheet_changes([op.clone()]) }
+
+/// Does operations here and sends them. All of them or none happen. Gives whether they did.
+fn State.sheet_changes(mut s: State, ops: Vec<str>) -> bool {
+    if ops.is_empty() || !s.sheet.is_open() { return false }
+    if s.sheet.read_only { s.sheet.notice = "This file can only be read here."; return false }
+    if s.sheet.save.stuck { s.sheet.notice = "Your last changes are not saved. Try again, or load the file to give them up."; return false }
+    let step = SheetStep { version: s.sheet.file[0].version(), sheet: s.sheet.sheet, picked: s.sheet.picked }
+    let done = try s.sheet.apply(ops)
+    if done is .Err(e) {
+        if e.message.contains("restrictions can be overridden") && !s.sheet.override_lock {
+            s.sheet.refused = ops.clone()
+            s.sheet.ask = .Restricted
+        }
+        s.sheet.notice = shorten(for_person(e.message),400)
+        return false
+    }
+    s.sheet.notice = ""
+    s.sheet.undo.push(move step)
+    s.sheet.redo.clear()
+    s.sheet.trim_history()
+    s.sheet.settle()
+    if s.sheet.entry is .None { s.sheet.read_field() }
+    s.save_sheet_ops(ops)
+    true
+}
+
+fn SheetView.apply(mut v: SheetView, ops: Vec<str>) fails { sheet_edit.Error } {
+    let wrong = sheet_edit.Error { message: "This change can't be read." }
+    let list = std.json.Value.parse("[${std.text.join(ops,",")}]") catch { _ => fail wrong }
+    let parsed = sheet_edit.parse_ops(list)?
+    let clock = v.clock
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let _ = v.file[0].edit(parsed,clock,office_files.Progress.new(),mut v.fonts[0]) catch {
+            workbooks.Error { message, .. } => fail sheet_edit.Error { message: message.clone() }
+        }
+    }
+}
+
+priv fn SheetView.trim_history(mut v: SheetView) {
+    while v.undo.len() > MAX_SHEET_STEPS || (v.undo.len() > 1 && v.file[0].history_bytes() > MAX_SHEET_HISTORY) {
+        let _ = v.undo.remove(0) ?? break
+        if !v.undo.is_empty() { let first = v.undo[0].version; v.file[0].forget_before(first) }
+    }
+}
+
+/// Goes one step back or forward.
+fn State.sheet_step(mut s: State, forward: bool) {
+    if !s.sheet.is_open() || s.sheet.read_only { return }
+    let step = if forward { s.sheet.redo.pop() ?? return } else { s.sheet.undo.pop() ?? return }
+    let back = SheetStep { version: s.sheet.file[0].version(), sheet: s.sheet.sheet, picked: s.sheet.picked }
+    let moved = provide { drawing_fonts.FontFiles.Nothing } { s.sheet.file[0].restore(step.version,mut s.sheet.fonts[0]) }
+    if !moved { s.sheet.notice = "This step can't be undone anymore."; return }
+    if forward { s.sheet.undo.push(move back) } else { s.sheet.redo.push(move back) }
+    s.sheet.sheet = step.sheet
+    s.sheet.picked = step.picked
+    s.sheet.settle()
+    s.sheet.read_field()
+    s.sheet.reveal()
+    s.save_sheet_whole()
+}

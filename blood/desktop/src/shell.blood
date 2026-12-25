@@ -7,6 +7,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("window",ui.Box.fill()) { mut v =>
         draw_page(s,mut v)
         popup_layer(s,mut v,s.paint())
+        sheet_question(s,mut v,s.paint())
     }
 }
 

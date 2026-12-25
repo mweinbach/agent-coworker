@@ -9,7 +9,7 @@ namespace desktop
 
 /// Cards that draw more than rows. Each reads what it shows from the state.
 @derive(Copy,Eq)
-enum Card { None }
+enum Card { None, SheetInk, SheetFill, SheetTab(u64), SheetSeries(u64), SheetSlicer, SheetFilter }
 
 /// A row of a menu.
 struct MenuItem {
@@ -186,9 +186,19 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
 }
 
 /// The height that a card wants. It gets less in a small window, so a card scrolls what can be long.
-priv fn card_height(_s: State, card: Card) -> f32 { match card { .None => 0.0 } }
+priv fn card_height(s: State, card: Card) -> f32 { match card { .None => 0.0, .SheetSlicer => SLICER_STYLES_HIGH, .SheetFilter => s.sheet.filter_height(), _ => SHEET_COLORS_HIGH } }
 
-priv fn card_body(_s: State, card: Card, mut _v: ui.View<Msg>, _p: Paint) { match card { .None => {} } }
+priv fn card_body(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) {
+    match card {
+        .None => {}
+        .SheetInk => sheet_colors(s.sheet,mut v,p,.Text)
+        .SheetFill => sheet_colors(s.sheet,mut v,p,.Fill)
+        .SheetTab(at) => sheet_colors(s.sheet,mut v,p,.Tab { at })
+        .SheetSeries(at) => sheet_colors(s.sheet,mut v,p,.Series { at })
+        .SheetSlicer => slicer_styles(s.sheet,mut v,p)
+        .SheetFilter => filter_card(s.sheet,mut v,p)
+    }
+}
 
 /// Opens a popup when the control that was just closed is pressed, or gets Enter or Space.
 /// `make` runs only then.

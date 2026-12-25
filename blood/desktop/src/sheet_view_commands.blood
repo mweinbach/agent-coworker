@@ -1,0 +1,788 @@
+/// What the buttons, menus and shortcuts of the spreadsheet editor do.
+namespace desktop
+
+/// Cells that one copy may put on the clipboard.
+const MAX_COPIED: u64 = 500_000
+/// Cells that one series may fill.
+const MAX_SERIES: u32 = 200_000
+/// Characters of a selection that go into a question to the agent.
+const MAX_ASKED: u64 = 6000
+
+/// Types what is in the formula bar into its cell. Gives whether something else can happen now: a value that is refused stays.
+fn State.sheet_commit(mut s: State) -> bool {
+    if s.sheet.entry is .None { return true }
+    let at = s.sheet.picked.at
+    let text = s.sheet.field.value.clone()
+    if text == s.sheet.input_at(at) { s.sheet.read_field(); return true }
+    if text.starts_with("=") { text = closed(text) }
+    let area = sheet_model.Area.cell(at.row,at.col)
+    let before = s.sheet.entry
+    s.sheet.entry = .None
+    if s.sheet_change(s.sheet.set_op(area,[[text]])) { return true }
+    s.sheet.entry = before
+    false
+}
+
+/// Adds the brackets that are missing at the end of a formula, as Excel does.
+fn closed(text: str) -> str {
+    let open: i64 = 0
+    let quoted = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' { quoted = !quoted }
+        if quoted { continue }
+        if b == '(' { open += 1 }
+        if b == ')' { open -= 1 }
+    }
+    let out = text.clone()
+    if !quoted && open > 0 && open < 64 { for _ in 0..open { out.push(")") } }
+    out
+}
+
+/// Puts what was typed into every selected cell.
+fn State.fill_typed(mut s: State) {
+    if s.sheet.entry is .None { return }
+    let area = s.sheet.area()
+    if area.cells() == 1 { let _ = s.sheet_commit(); return }
+    let text = s.sheet.field.value.clone()
+    let ops: Vec<str> = []
+    let merged = s.sheet.page().merges.any({ m => m.touches(area) })
+    if area.cells() > MAX_COPIED || !merged { ops.push(sheet_op("set").text("range",s.sheet.place(area)).raw("value",s.sheet.entry_json(text)).flag("as_typed",true).done()) }
+    else if text.starts_with("=") && !s.sheet.text_file {
+        // Copies of a formula name other cells, as they do without merged ones.
+        let first = sheet_model.Area.cell(area.top,area.left)
+        ops.push(s.sheet.set_op(first,[[text]]))
+        ops.push(sheet_op("copy").text("from",s.sheet.place(first)).text("to",s.sheet.place(area)).text("what","contents").done())
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for _ in 0..area.rows() {
+            let row: Vec<str> = []
+            for _ in 0..area.cols() { row.push(text.clone()) }
+            rows.push(move row)
+        }
+        ops.push(s.sheet.set_op(area,rows))
+    }
+    let before = s.sheet.entry
+    s.sheet.entry = .None
+    if !s.sheet_changes(ops) { s.sheet.entry = before }
+}
+
+/// A typed value for an operation. A text file keeps it letter for letter.
+fn SheetView.entry_json(v: SheetView, text: str) -> str {
+    if text == "" { return "null" }
+    quoted(if v.text_file { "'$text" } else { text.clone() })
+}
+
+/// Types values into an area, but not under merged cells.
+fn SheetView.set_op(v: SheetView, area: sheet_model.Area, values: Vec<Vec<str>>) -> str {
+    let hides = v.page().merges.any({ m => m.touches(area) })
+    let out = ""
+    if !hides {
+        for r in 0..values.len() {
+            out.push(if r == 0 { "[" } else { ",[" })
+            for c in 0..values[r].len() { if c > 0 { out.push(",") }; out.push(v.entry_json(values[r][c])) }
+            out.push("]")
+        }
+        return sheet_op("set").text("range",v.place(area)).raw("values","[$out]").flag("as_typed",true).done()
+    }
+    for r in 0..values.len() {
+        for c in 0..values[r].len() {
+            let row = area.top+r.to_u32()
+            let col = area.left+c.to_u32()
+            if v.page().merge_at(row,col) is .Some(m) && (m.top != row || m.left != col) { continue }
+            if out != "" { out.push(",") }
+            out.push("${quoted(v.place(sheet_model.Area.cell(row,col)))}:${v.entry_json(values[r][c])}")
+        }
+    }
+    sheet_op("set").raw("cells","{$out}").flag("as_typed",true).done()
+}
+
+/// Changes the look of the selected cells. `look` has the members of the operation.
+fn State.sheet_format(mut s: State, look: str) {
+    if s.sheet.text_file || !s.sheet_commit() { return }
+    let op = sheet_op("format").text("range",s.sheet.place(s.sheet.area()))
+    op.body.push(",$look")
+    let _ = s.sheet_change(op.done())
+}
+
+fn State.sheet_do(mut s: State, what: SheetDo) {
+    let v = s.sheet
+    let place = v.place(v.area())
+    let look = v.style_at(v.picked.at)
+    match what {
+        .CloseNotice => { s.sheet.notice = ""; return }
+        .Find => { s.sheet.find.open = true; s.sheet.find.focus = true; s.sheet.find.text.select_all(); return }
+        .FindNext | .FindBack => { s.sheet.next_hit(what == .FindBack); return }
+        .FindClose => { s.sheet.find.open = false; return }
+        .HideBanner => { s.sheet.hide_banner = true; return }
+        .Copy | .Cut => { s.sheet.copy_cells(what == .Cut); return }
+        .Paste | .PasteValues => { s.sheet.paste_wanted = .Some(what == .PasteValues); return }
+        .Ask => { s.ask_about_cells(); return }
+        .Retry => { s.retry_sheet(); return }
+        .Reload => { s.reload_sheet(); return }
+        .OpenLink => { let at = s.sheet.picked.at; let _ = s.open_link(at); return }
+        .LeaveMacros => { s.sheet.ask = .None; s.sheet.save.keeps_macros = .Some(false); s.save_sheet(); return }
+        .Discard => { s.discard_sheet(); return }
+        _ => {}
+    }
+    if what == .Undo || what == .Redo {
+        if !(s.sheet.entry is .None) { s.sheet.read_field(); return }
+        s.sheet_step(what == .Redo)
+        return
+    }
+    if !s.sheet_commit() { return }
+    match what {
+        .Save => s.save_sheet()
+        .Raw => { s.sheet.raw = true; s.sheet.read_raw() }
+        .Table => s.sheet.raw = false
+        .Clear => { let _ = s.sheet_change(sheet_op("clear").text("range",place).done()) }
+        .ClearLook => { let _ = s.sheet_change(sheet_op("clear").text("range",place).text("what","formats").done()) }
+        .Bold => s.sheet_format("\"bold\":${!look.font.bold}")
+        .Italic => s.sheet_format("\"italic\":${!look.font.italic}")
+        .Underline => s.sheet_format("\"underline\":${!look.font.underline}")
+        .Wrap => s.sheet_format("\"wrap\":${!look.align.wrap}")
+        .MoreDecimals | .FewerDecimals => if change_decimals(look.number_format,what == .MoreDecimals) is .Some(code) { s.sheet_format("\"number_format\":${quoted(code)}") }
+        .Merge => { let _ = s.sheet_change(sheet_op("merge").text("range",place).done()) }
+        .Unmerge => { let _ = s.sheet_change(sheet_op("unmerge").text("range",place).done()) }
+        .Sum => s.add_sum()
+        .InsertAbove | .InsertBelow | .DeleteRows => {
+            let a = s.sheet.area()
+            let at = if what == .InsertBelow { a.bottom+2 } else { a.top+1 }
+            if s.sheet_change(sheet_op(if what == .DeleteRows { "delete_rows" } else { "insert_rows" }).text("sheet",s.sheet.page().name).number("at",at.to_f64()).number("count",a.rows().to_f64()).done()) && what == .InsertBelow {
+                s.sheet.shift_picked(a.rows(),0)
+            }
+        }
+        .InsertLeft | .InsertRight | .DeleteCols => {
+            let a = s.sheet.area()
+            let at = if what == .InsertRight { a.right+2 } else { a.left+1 }
+            if s.sheet_change(sheet_op(if what == .DeleteCols { "delete_columns" } else { "insert_columns" }).text("sheet",s.sheet.page().name).number("at",at.to_f64()).number("count",a.cols().to_f64()).done()) && what == .InsertRight {
+                s.sheet.shift_picked(0,a.cols())
+            }
+        }
+        .Fit | .Hide | .Show => {
+            let rows = s.sheet.area().is_all_cols()
+            let op = sheet_op(if rows { "rows" } else { "columns" }).text(if rows { "rows" } else { "columns" },place)
+            let done = if what == .Fit { op.text(if rows { "height" } else { "width" },"auto") } else { op.flag("hidden",what == .Hide) }
+            let _ = s.sheet_change(done.done())
+        }
+        .SortUp | .SortDown => s.sort_cells(what == .SortDown)
+        .Freeze => {
+            let at = s.sheet.picked.at
+            let _ = s.sheet_change(sheet_op("freeze").text("sheet",s.sheet.page().name).number("rows",at.row.to_f64()).number("columns",at.col.to_f64()).done())
+        }
+        .Unfreeze => { let _ = s.sheet_change(sheet_op("freeze").text("sheet",s.sheet.page().name).number("rows",0.0).number("columns",0.0).done()) }
+        .AddSheet => s.add_sheet()
+        .Replace => s.replace_hit()
+        .ReplaceAll => {
+            let find = s.sheet.find.text.value.clone()
+            if find == "" { return }
+            let _ = s.sheet_change(sheet_op("replace").text("find",find).text("replace",s.sheet.find.with.value).text("sheet",s.sheet.page().name).done())
+            s.sheet.search(false)
+        }
+        .InsertTable => { let a = s.sheet.block(); if s.sheet_change(sheet_op("add_table").text("range",s.sheet.place(a)).done()) { s.sheet.choose(Spot { row: a.top, col: a.left },Spot { row: a.bottom, col: a.right }) } }
+        .RemoveTable => if s.sheet.table_here() is .Some(name) { let _ = s.sheet_change(sheet_op("delete_table").text("name",name).done()) }
+        .Filter => {
+            let op = sheet_op("auto_filter")
+            let done = if s.sheet.page().auto_filter.is_some() { op.text("sheet",s.sheet.page().name).flag("remove",true) } else { op.text("range",s.sheet.place(s.sheet.block())) }
+            let _ = s.sheet_change(done.done())
+        }
+        .Chart => s.add_chart("column")
+        .Note => s.ask_sheet(.Note,if s.sheet.note_at(s.sheet.picked.at) is .Some(note) { note.text.clone() } else { "" })
+        .DeleteNote => { let at = s.sheet.picked.at; let _ = s.sheet_change(sheet_op("note").text("range",s.sheet.place(sheet_model.Area.cell(at.row,at.col))).raw("text","null").done()) }
+        .Link => s.ask_sheet(.Link,s.sheet.link_at(s.sheet.picked.at) ?? "")
+        .Protect => s.ask_sheet(.Protect,"")
+        .Unprotect => s.ask_sheet(.Unprotect,"")
+        .Duplicate => s.duplicate_drawing()
+        .DeleteDrawing => s.delete_drawing()
+        .ChartLook => s.sheet.look_open = !s.sheet.look_open
+        .ChartDone => { let _ = s.commit_chart() }
+        .ChartReset => s.sheet.read_chart()
+        _ => {}
+    }
+}
+
+priv fn SheetView.shift_picked(mut v: SheetView, rows: u32, cols: u32) {
+    v.picked = Picked { start: v.picked.start.moved(rows,cols), end: v.picked.end.moved(rows,cols), at: v.picked.at.moved(rows,cols) }
+    v.read_field()
+}
+
+priv fn Spot.moved(at: Spot, rows: u32, cols: u32) -> Spot { Spot { row: std.num.min(at.row+rows,sheet_model.MAX_ROWS-1), col: std.num.min(at.col+cols,sheet_model.MAX_COLS-1) } }
+
+/// What a selection has on the clipboard: what the cells show, with a tab between them.
+fn SheetView.cells_text(v: SheetView, area: sheet_model.Area) -> Option<str> {
+    let sheet = v.page()
+    let formats = sheet_model.FormatCache.new()
+    if area.cells() == 1 {
+        return .Some(if sheet.cell(area.top,area.left) is .Some(c) { v.book().shown(sheet,c,mut formats).text.clone() } else { "" })
+    }
+    let used = sheet.used_area() ?? sheet_model.Area.cell(0,0)
+    let a = area
+    a.bottom = std.num.min(a.bottom,std.num.max(used.bottom,a.top))
+    a.right = std.num.min(a.right,std.num.max(used.right,a.left))
+    if a.cells() > MAX_COPIED { return .None }
+    let out = ""
+    for row in a.top..=a.bottom {
+        if row > a.top { out.push("\n") }
+        for col in a.left..=a.right {
+            if col > a.left { out.push("\t") }
+            let .Some(cell) = sheet.cell(row,col) else { continue }
+            let text = v.book().shown(sheet,cell,mut formats).text
+            if text.contains("\t") || text.contains("\n") || text.contains("\r") || text.contains("\"") { out.push("\"${text.replace("\"","\"\"")}\"") }
+            else { out.push(text) }
+        }
+    }
+    .Some(out)
+}
+
+fn SheetView.copy_cells(mut v: SheetView, cut: bool) {
+    if v.drawing.is_some() { v.copy_drawing(cut); return }
+    let area = v.area()
+    let .Some(text) = v.cells_text(area) else { v.notice = "That is too much to copy at once. Choose fewer cells."; return }
+    v.clipboard = .Some(text.clone())
+    v.notice = ""
+    v.copied = .Some(SheetCopied { area, sheet: v.page().name.clone(), cut: cut && !v.read_only, text, path: v.path.clone() })
+}
+
+/// Copied text as rows of cells.
+fn cells_from_text(text: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell = ""
+    let quoted = false
+    let fresh = true
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if quoted {
+            if b == '"' {
+                if at+1 < text.len() && text.byte(at+1) == '"' { cell.push("\""); at += 2; continue }
+                quoted = false
+                at += 1
+                continue
+            }
+            let end = at+1
+            while end < text.len() && text.byte(end) != '"' { end += 1 }
+            cell.push(text[at..end])
+            at = end
+            continue
+        }
+        if b == '"' && fresh { quoted = true; fresh = false; at += 1; continue }
+        if b == '\t' { row.push(std.mem.take(mut cell)); fresh = true; at += 1; continue }
+        if b is '\n' | '\r' {
+            if b == '\r' && at+1 < text.len() && text.byte(at+1) == '\n' { at += 1 }
+            row.push(std.mem.take(mut cell))
+            rows.push(std.mem.take(mut row))
+            fresh = true
+            at += 1
+            continue
+        }
+        let end = at+1
+        while end < text.len() && !(text.byte(end) is '\t' | '\n' | '\r') { end += 1 }
+        cell.push(text[at..end])
+        fresh = false
+        at = end
+    }
+    // Copied cells end with a line break that isn't a row of its own.
+    if !(rows.len() > 0 && row.is_empty() && cell == "") { row.push(cell); rows.push(move row) }
+    rows
+}
+
+/// Where a block goes: over all selected cells when it fits evenly into them, or else once.
+fn paste_area(area: sheet_model.Area, rows: u32, cols: u32) -> sheet_model.Area {
+    let fits = area.rows()%rows == 0 && area.cols()%cols == 0
+    let high = if fits { area.rows() } else { rows }
+    let wide = if fits { area.cols() } else { cols }
+    sheet_model.Area.new(area.top,area.left,std.num.min(area.top+high-1,sheet_model.MAX_ROWS-1),std.num.min(area.left+wide-1,sheet_model.MAX_COLS-1))
+}
+
+/// Puts copied cells, or text of another program, where the selection is. `plain` leaves out looks and formulas.
+fn State.paste_cells(mut s: State, text: str, plain: bool) {
+    if s.sheet.read_only { return }
+    if !(s.sheet.entry is .None) { let _ = s.sheet.field.paste(text); s.sheet.typed(); return }
+    if s.paste_drawing(text) { return }
+    if s.sheet.drawing.is_some() { return }
+    let area = s.sheet.area()
+    let own = if s.sheet.copied is .Some(c) { c.path == s.sheet.path && c.text == text.replace("\r\n","\n") && s.sheet.book().sheet_index(c.sheet).is_some() } else { false }
+    if !own {
+        if text == "" { return }
+        let rows = cells_from_text(text)
+        let cols: u64 = 1
+        let count: u64 = 0
+        for row in rows { cols = std.num.max(cols,row.len()) }
+        let to = paste_area(area,rows.len().to_u32(),cols.to_u32())
+        count = to.cells()
+        if count > MAX_COPIED { s.sheet.notice = "That is too much to paste at once."; return }
+        let values: Vec<Vec<str>> = []
+        for r in 0..to.rows().to_u64() {
+            let from = rows[r%rows.len()]
+            let row: Vec<str> = []
+            for c in 0..to.cols().to_u64() { row.push(from.get_cloned(c%cols) ?? "") }
+            values.push(move row)
+        }
+        let lost = false
+        if rows.len()*cols > 1 {
+            for r in 0..values.len() { for c in 0..values[r].len() {
+                let row = to.top+r.to_u32()
+                let col = to.left+c.to_u32()
+                if values[r][c] != "" && s.sheet.page().merge_at(row,col) is .Some(m) && (m.top != row || m.left != col) { lost = true }
+            } }
+        }
+        if s.sheet_change(s.sheet.set_op(to,values)) {
+            s.sheet.choose(Spot { row: to.top, col: to.left },Spot { row: to.bottom, col: to.right })
+            if lost { s.sheet.notice = "Values that belong under merged cells were not pasted." }
+        }
+        return
+    }
+    let .Some(c) = s.sheet.copied else { return }
+    let from = c.area
+    let source = on_sheet(c.sheet,from)
+    let cut = c.cut && !plain
+    let same = c.sheet == s.sheet.page().name
+    let to = if cut { paste_area(sheet_model.Area.cell(area.top,area.left),from.rows(),from.cols()) } else { paste_area(area,from.rows(),from.cols()) }
+    let op = if cut { sheet_op("move").text("from",source).text("to",s.sheet.place(sheet_model.Area.cell(to.top,to.left))).done() }
+        else { sheet_op("copy").text("from",source).text("to",s.sheet.place(to)).text("what",if plain || s.sheet.text_file { "values" } else { "all" }).done() }
+    if !s.sheet_change(op) { return }
+    s.sheet.choose(Spot { row: to.top, col: to.left },Spot { row: to.bottom, col: to.right })
+    // What was copied can be pasted again, unless this changed it.
+    if cut || (same && from.touches(to)) { s.sheet.copied = .None }
+}
+
+/// Fills the selection from its first row or column.
+fn State.fill_cells(mut s: State, down: bool) {
+    let all = s.sheet.area()
+    let from = all
+    let rest = all
+    if down {
+        if all.rows() == 1 { if all.top == 0 { return }; all.top -= 1 }
+        from = sheet_model.Area { bottom: all.top, ..all }
+        rest = sheet_model.Area { top: all.top+1, ..all }
+    } else {
+        if all.cols() == 1 { if all.left == 0 { return }; all.left -= 1 }
+        from = sheet_model.Area { right: all.left, ..all }
+        rest = sheet_model.Area { left: all.left+1, ..all }
+    }
+    let _ = s.sheet_change(s.sheet.copy_op(from,rest))
+}
+
+priv fn SheetView.copy_op(v: SheetView, from: sheet_model.Area, to: sheet_model.Area) -> str {
+    sheet_op("copy").text("from",v.place(from)).text("to",v.place(to)).text("what",if v.text_file { "values" } else { "all" }).done()
+}
+
+fn State.fill_to(mut s: State, all: sheet_model.Area) {
+    let from = s.sheet.area()
+    if all == from { return }
+    if s.sheet_changes(s.sheet.fill_ops(from,all)) { s.sheet.choose(Spot { row: all.top, col: all.left },Spot { row: all.bottom, col: all.right }) }
+}
+
+/// What fills `all` from the cells in `from`, which lie at one of its ends.
+fn SheetView.fill_ops(v: SheetView, from: sheet_model.Area, all: sheet_model.Area) -> Vec<str> {
+    let down = all.rows() > from.rows()
+    let new = all
+    if down { if all.top == from.top { new.top = from.bottom+1 } else { new.bottom = from.top-1 } }
+    else if all.left == from.left { new.left = from.right+1 } else { new.right = from.left-1 }
+    let back = if down { new.bottom < from.top } else { new.right < from.left }
+    let ops: Vec<str> = []
+    let rest = new
+    let size = if down { from.rows() } else { from.cols() }
+    let part = (if down { new.rows() } else { new.cols() })%size
+    let last = ""
+    if part > 0 {
+        // Going up or left the first cells take the end of the pattern, and going on the last ones take its start.
+        let source = from
+        let to = rest
+        if down {
+            if back { source.top = from.bottom+1-part; to.bottom = new.top+part-1; rest.top += part }
+            else { source.bottom = from.top+part-1; to.top = new.bottom+1-part }
+        } else if back { source.left = from.right+1-part; to.right = new.left+part-1; rest.left += part }
+        else { source.right = from.left+part-1; to.left = new.right+1-part }
+        if back { ops.push(v.copy_op(source,to)) } else { last = v.copy_op(source,to) }
+    }
+    let whole = (if down { new.rows() } else { new.cols() })-part
+    if whole > 0 {
+        if last != "" { if down { rest.bottom -= part } else { rest.right -= part } }
+        ops.push(v.copy_op(from,rest))
+    }
+    if last != "" { ops.push(last) }
+    let length = if down { new.rows() } else { new.cols() }
+    if length > MAX_SERIES { return ops }
+    let (first,end) = if down { (from.left,from.right) } else { (from.top,from.bottom) }
+    for line in first..=std.num.min(end,first+1000) {
+        let .Some((start,step)) = v.series(from,line,down) else { continue }
+        let offset = if down { new.top.to_f64()-from.top.to_f64() } else { new.left.to_f64()-from.left.to_f64() }
+        let out = ""
+        for i in 0..length {
+            if i > 0 { out.push(",") }
+            // Fifteen digits, so that steps of 0.1 don't end in 0.30000000000000004.
+            let n = sheet_model.full_precision(sheet_model.round_to_digits(start+step*(offset+i.to_f64())))
+            if down { out.push("[$n]") } else { out.push(n) }
+        }
+        let to = new
+        if down { to.left = line; to.right = line } else { to.top = line; to.bottom = line }
+        ops.push(sheet_op("set").text("range",v.place(to)).raw("values",if down { "[$out]" } else { "[[$out]]" }).done())
+    }
+    ops
+}
+
+/// Where numbers start and how much each adds, when they go up or down evenly. One date alone goes on day by day.
+priv fn SheetView.series(v: SheetView, from: sheet_model.Area, line: u32, down: bool) -> Option<(f64,f64)> {
+    let count = if down { from.rows() } else { from.cols() }
+    if count > MAX_SERIES { return .None }
+    let numbers: Vec<f64> = []
+    let date = false
+    for i in 0..count {
+        let row = if down { from.top+i } else { line }
+        let col = if down { line } else { from.left+i }
+        let .Some(cell) = v.page().cell(row,col) else { return .None }
+        if cell.has_formula() { return .None }
+        let .Some(n) = cell.number() else { return .None }
+        if i == 0 { date = sheet_model.NumberFormat.parse(v.style_at(Spot { row, col }).number_format).is_date() }
+        numbers.push(n)
+    }
+    let first = numbers[0]
+    if numbers.len() == 1 { return if date && std.f64.trunc(first) == first { .Some((first,1.0)) } else { .None } }
+    let step = (numbers[numbers.len()-1]-first)/(numbers.len()-1).to_f64()
+    let room = std.num.max(std.f64.abs(step),1.0)*0.000000001
+    for i in 0..numbers.len() { if std.f64.abs(first+step*i.to_f64()-numbers[i]) > room { return .None } }
+    .Some((first,step))
+}
+
+/// The filled cells around the selected one, or the selection when it has several.
+fn SheetView.block(v: SheetView) -> sheet_model.Area {
+    let a = v.area()
+    if a != v.active_area() { return a }
+    let used = v.page().used_area() ?? return a
+    if !a.touches(sheet_model.Area { top: used.top.saturating_sub(1), left: used.left.saturating_sub(1), bottom: used.bottom+1, right: used.right+1 }) { return a }
+    // What was empty beside each edge is remembered, so that a long table is read only once.
+    let empty: Vec<Option<sheet_model.Area>> = [.None,.None,.None,.None]
+    while true {
+        let before = a
+        if a.top > 0 && v.more_beside(mut empty,0,sheet_model.Area { top: a.top-1, bottom: a.top-1, ..a }) { a.top -= 1 }
+        if a.bottom < used.bottom && v.more_beside(mut empty,1,sheet_model.Area { top: a.bottom+1, bottom: a.bottom+1, ..a }) { a.bottom += 1 }
+        if a.left > 0 && v.more_beside(mut empty,2,sheet_model.Area { left: a.left-1, right: a.left-1, ..a }) { a.left -= 1 }
+        if a.right < used.right && v.more_beside(mut empty,3,sheet_model.Area { left: a.right+1, right: a.right+1, ..a }) { a.right += 1 }
+        if a == before { break }
+    }
+    a
+}
+
+priv fn SheetView.more_beside(v: SheetView, mut empty: Vec<Option<sheet_model.Area>>, side: u64, edge: sheet_model.Area) -> bool {
+    let known = empty[side]
+    let found = if known is .Some(k) && edge.covers(k) {
+        (k.top > edge.top && v.has_content(sheet_model.Area { bottom: k.top-1, ..edge })) || (k.left > edge.left && v.has_content(sheet_model.Area { right: k.left-1, ..edge }))
+            || (k.bottom < edge.bottom && v.has_content(sheet_model.Area { top: k.bottom+1, ..edge })) || (k.right < edge.right && v.has_content(sheet_model.Area { left: k.right+1, ..edge }))
+    } else { v.has_content(edge) }
+    empty[side] = if found { .None } else { .Some(edge) }
+    found
+}
+
+fn SheetView.has_content(v: SheetView, a: sheet_model.Area) -> bool {
+    let rows = v.page().rows
+    for at in rows.range(a.top,a.bottom) { for cell in rows.row(at).cells_in(a.left,a.right) { if cell.has_content() { return true } } }
+    false
+}
+
+/// Puts sums below several numbers, or right of one row of them. One cell alone starts a sum of what is above or left of it.
+priv fn State.add_sum(mut s: State) {
+    let v = s.sheet
+    if v.area() != v.active_area() {
+        let cells = v.sums(v.area())
+        if cells.is_empty() { s.sheet.notice = "There is no empty cell for the sum."; return }
+        let list = ""
+        for c in cells { list.push("${if list == "" { "" } else { "," }}${quoted(v.place(sheet_model.Area.cell(c.0.row,c.0.col)))}:${quoted("=SUM(${c.1})")}") }
+        if s.sheet_change(sheet_op("set").raw("cells","{$list}").flag("as_typed",true).done()) { s.sheet.choose(cells[0].0,cells[cells.len()-1].0) }
+        return
+    }
+    let at = v.picked.at
+    let range: Option<sheet_model.Area> = .None
+    if at.row > 0 && v.has_number(at.row-1,at.col) {
+        let top = at.row-1
+        while top > 0 && v.has_number(top-1,at.col) { top -= 1 }
+        range = .Some(sheet_model.Area.new(top,at.col,at.row-1,at.col))
+    } else if at.col > 0 && v.has_number(at.row,at.col-1) {
+        let left = at.col-1
+        while left > 0 && v.has_number(at.row,left-1) { left -= 1 }
+        range = .Some(sheet_model.Area.new(at.row,left,at.row,at.col-1))
+    }
+    let text = if range is .Some(r) { "=SUM($r)" } else { "=SUM(" }
+    s.sheet.entry = .Typed
+    s.sheet.field.set(text)
+    let end = if range.is_some() { text.len()-1 } else { text.len() }
+    s.sheet.field.select(end,end)
+    if range is .Some(r) { s.sheet.pointed = .Some((r,5,end)) }
+}
+
+priv fn SheetView.has_number(v: SheetView, row: u32, col: u32) -> bool { if v.page().cell(row,col) is .Some(c) { c.number().is_some() } else { false } }
+
+/// Where sums of an area go, and what they add up.
+priv fn SheetView.sums(v: SheetView, area: sheet_model.Area) -> Vec<(Spot,sheet_model.Area)> {
+    let list: Vec<(Spot,sheet_model.Area)> = []
+    let used = v.page().used_area() ?? return list
+    let a = area.intersect(used) ?? return list
+    if a.rows() == 1 {
+        let last: Option<u32> = .None
+        for col in a.left..=a.right { if v.has_number(a.top,col) { last = .Some(col) } }
+        let end = last ?? return list
+        for col in end+1..std.num.min(used.right+3,sheet_model.MAX_COLS) {
+            if !v.filled(Spot { row: a.top, col }) { list.push((Spot { row: a.top, col },sheet_model.Area.new(a.top,a.left,a.top,end))); break }
+        }
+        return list
+    }
+    let cols: Vec<u32> = []
+    let end = a.top
+    for at in v.page().rows.range(a.top,a.bottom) {
+        for cell in v.page().rows.row(at).cells_in(a.left,a.right) {
+            if cell.number().is_none() { continue }
+            end = std.num.max(end,at.number)
+            if !cols.contains(cell.col.to_u32()) { cols.push(cell.col.to_u32()) }
+        }
+    }
+    cols.sort()
+    if cols.is_empty() { return list }
+    for row in end+1..std.num.min(used.bottom+3,sheet_model.MAX_ROWS) {
+        if cols.any({ col => v.filled(Spot { row, col: col }) }) { continue }
+        for col in cols { list.push((Spot { row, col },sheet_model.Area.new(a.top,col,end,col))) }
+        break
+    }
+    list
+}
+
+priv fn State.sort_cells(mut s: State, down: bool) {
+    let at = s.sheet.picked.at
+    let one = s.sheet.area() == s.sheet.active_area() || s.sheet.area().is_all_rows()
+    let a = if one { s.sheet.block() } else { s.sheet.area() }
+    // The first row is a header when it has text above other things.
+    let header = one && a.rows() > 1 && s.sheet.is_header(a)
+    let op = sheet_op("sort").text("range",s.sheet.place(a)).raw("by","[{\"column\":${quoted(sheet_model.col_name(std.num.clamp(at.col,a.left,a.right)))},\"descending\":$down}]").flag("header",header)
+    let _ = s.sheet_change(op.done())
+}
+
+fn SheetView.is_header(v: SheetView, a: sheet_model.Area) -> bool {
+    let differs = false
+    for col in a.left..=a.right {
+        let .Some(first) = v.page().cell(a.top,col) else { return false }
+        if first.text_id() == 0 { return false }
+        if v.page().cell(a.top+1,col) is .Some(next) && next.has_content() && next.text_id() == 0 { differs = true }
+    }
+    differs
+}
+
+fn SheetView.table_here(v: SheetView) -> Option<str> {
+    let at = v.picked.at
+    for table in v.page().tables { if table.area.contains(at.row,at.col) { return .Some(table.name.clone()) } }
+    .None
+}
+
+/// Puts the selection into the message that is being written.
+fn State.ask_about_cells(mut s: State) {
+    let v = s.sheet
+    let area = v.area()
+    let context = "In \"${std.path.relative(s.root,v.path)}\", look at ${v.place(area)}:\n"
+    if v.cells_text(area) is .Some(text) {
+        if text.len() > MAX_ASKED { context.push(text[..text.floor_char_boundary(MAX_ASKED)]); context.push("\n[The rest of the selection is left out.]") }
+        else { context.push(text) }
+    } else { context.push("[The selection is too large to include.]") }
+    if !s.sheet_commit() { return }
+    let draft = s.draft_text()
+    if draft.trim_view() != "" { draft.push("\n\n") }
+    draft.push(context)
+    s.set_draft(draft)
+    s.act(.Navigate(.Chat))
+}
+
+/// Opens the link of a cell. A place in the workbook is shown, and everything else opens outside.
+fn State.open_link(mut s: State, at: Spot) -> bool {
+    let .Some(address) = s.sheet.link_at(at) else { return false }
+    if !address.starts_with("#") { s.act(.OpenUrl(address)); return true }
+    let name = address[1..].clone()
+    let v = s.sheet
+    let place = name.clone()
+    if sheet_model.Area.parse(name[after_mark(name)..]).is_none() {
+        if sheet_formulas.find_name(v.book(),v.sheet.to_u32(),name) is .Some(found) { place = found.formula.clone() }
+    }
+    let cut = after_mark(place)
+    let area = sheet_model.Area.parse(place[cut..])
+    let sheet = if cut == 0 { Option.Some(v.sheet.to_u32()) } else {
+        let own = place[..cut-1].clone()
+        if own.starts_with("'") && own.ends_with("'") && own.len() > 1 { own = own[1..own.len()-1].clone().replace("''","'").clone() }
+        v.book().sheet_index(own)
+    }
+    if area is .Some(a) && sheet is .Some(i) {
+        if i.to_u64() != s.sheet.sheet { s.show_tab(i.to_u64()) }
+        s.sheet.choose(Spot { row: a.top, col: a.left },Spot { row: a.bottom, col: a.right })
+        s.sheet.reveal_spot(Spot { row: a.top, col: a.left })
+        return true
+    }
+    s.sheet.notice = "The place \"$name\" of this link does not exist."
+    true
+}
+
+fn SheetView.link_at(v: SheetView, at: Spot) -> Option<str> {
+    for link in v.page().links { if link.area.contains(at.row,at.col) { return .Some(link.text.clone()) } }
+    .None
+}
+
+fn State.show_tab(mut s: State, at: u64) {
+    if at >= s.sheet.book().sheets.len() || at == s.sheet.sheet || !s.sheet_commit() { return }
+    s.sheet.left_at.insert(s.sheet.page().name.clone(),(s.sheet.picked,s.sheet.scroll_x,s.sheet.scroll_y))
+    s.sheet.sheet = at
+    let (picked,x,y) = s.sheet.left_at.get_cloned(s.sheet.book().sheets[at].name) ?? (Picked {},0.0,0.0)
+    s.sheet.picked = picked
+    s.sheet.scroll_x = x
+    s.sheet.scroll_y = y
+    s.sheet.drawing = .None
+    s.sheet.renaming = .None
+    s.sheet.row_start = .None
+    s.sheet.forget_tiles = true
+    s.sheet.reveal_tab()
+    s.sheet.settle()
+    s.sheet.read_field()
+    if s.sheet.find.open { s.sheet.search(false) }
+}
+
+/// Rough width of a tab. Drawing and choosing count with the same one.
+fn tab_wide(name: str) -> f32 { std.num.min(26.0+7.6*name.len().to_f32(),190.0) }
+
+/// Brings the tab of the shown sheet into sight.
+priv fn SheetView.reveal_tab(mut v: SheetView) {
+    if v.sheet < v.first_tab { v.first_tab = v.sheet; return }
+    let room = v.size.w-130.0
+    let wide: f32 = 0.0
+    let at = v.sheet
+    while true {
+        if v.book().sheets[at].visibility is .Visible { wide += tab_wide(v.book().sheets[at].name) }
+        if wide > room { v.first_tab = std.num.max(v.first_tab,std.num.min(at+1,v.sheet)); return }
+        if at == 0 || at == v.first_tab { return }
+        at -= 1
+    }
+}
+
+fn State.move_tab(mut s: State, from: u64, right: bool) {
+    let name = s.sheet.book().sheets[from].name.clone()
+    // Positions count from one and are where the sheet stands afterwards.
+    let to = if right { from+2 } else { from }
+    if !s.sheet_commit() || !s.sheet_change(sheet_op("move_sheet").text("sheet",name).number("position",to.to_f64()).done()) { return }
+    if s.sheet.book().sheet_index(name) is .Some(at) { s.sheet.sheet = at.to_u64(); s.sheet.settle(); s.sheet.read_field() }
+}
+
+fn State.end_rename(mut s: State, keep: bool) {
+    let .Some(at) = std.mem.take(mut s.sheet.renaming) else { return }
+    let name = s.sheet.name.value.trim()
+    let old = s.sheet.book().sheets[at].name.clone()
+    if !keep || name == "" || name == old { return }
+    let _ = s.sheet_change(sheet_op("rename_sheet").text("sheet",old).text("name",name).done())
+}
+
+priv fn State.add_sheet(mut s: State) {
+    let n = s.sheet.book().sheets.len()+1
+    while s.sheet.book().sheet_index("Sheet$n").is_some() { n += 1 }
+    if s.sheet_change(sheet_op("add_sheet").text("name","Sheet$n").number("position",(s.sheet.sheet+2).to_f64()).done()) { s.show_tab(s.sheet.sheet+1) }
+}
+
+/// Finds the cells that have a text. `jump` goes to the first one after the selected cell.
+fn SheetView.search(mut v: SheetView, jump: bool) {
+    let text = v.find.text.value.lower()
+    v.find.hits.clear()
+    v.find.at = 0
+    v.find.more = false
+    if text == "" { return }
+    let formats = sheet_model.FormatCache.new()
+    let hits: Vec<Spot> = []
+    let sheet = v.page()
+    if sheet.used_area() is .Some(used) {
+        for row in used.top..=used.bottom {
+            if v.hides_row(row) { continue }
+            for col in used.left..=used.right {
+                let .Some(cell) = sheet.cell(row,col) else { continue }
+                if !cell.has_content() || v.hides_col(col) { continue }
+                if v.book().shown(sheet,cell,mut formats).text.lower().contains(text) || (cell.has_formula() && v.book().input(sheet,cell,mut formats).lower().contains(text)) { hits.push(Spot { row, col }) }
+            }
+            if hits.len() >= MAX_HITS { v.find.more = true; break }
+        }
+    }
+    let at = v.picked.at
+    let first: u64 = 0
+    for i in 0..hits.len() { if hits[i].row > at.row || (hits[i].row == at.row && hits[i].col >= at.col) { first = i; break } }
+    v.find.hits = move hits
+    v.find.at = first
+    v.find.stamp = v.stamp
+    if jump && !v.find.hits.is_empty() { v.show_hit() }
+}
+
+const MAX_HITS: u64 = 10_000
+
+priv fn SheetView.show_hit(mut v: SheetView) {
+    let at = v.find.hits[v.find.at]
+    v.choose(at,at)
+    v.reveal_spot(at)
+}
+
+fn SheetView.next_hit(mut v: SheetView, back: bool) {
+    if v.find.text.value == "" { return }
+    if v.find.stamp != v.stamp { v.search(false) }
+    let n = v.find.hits.len()
+    if n == 0 { return }
+    // The first press goes to the match at the selection, later ones move on.
+    if v.find.hits[v.find.at] == v.picked.at { v.find.at = if back { (v.find.at+n-1)%n } else { (v.find.at+1)%n } }
+    v.show_hit()
+}
+
+priv fn State.replace_hit(mut s: State) {
+    if s.sheet.find.hits.is_empty() { return }
+    let at = s.sheet.find.hits[s.sheet.find.at]
+    let cell = sheet_model.Area.cell(at.row,at.col)
+    let _ = s.sheet_change(sheet_op("replace").text("find",s.sheet.find.text.value).text("replace",s.sheet.find.with.value).text("range",s.sheet.place(cell)).done())
+    s.sheet.search(false)
+    s.sheet.next_hit(false)
+}
+
+/// What the find bar says about the matches.
+fn SheetFind.count(f: SheetFind) -> str {
+    let n = f.hits.len()
+    if f.text.value == "" { return "" }
+    if n == 0 { return "No matches" }
+    if f.more { return "more than $MAX_HITS" }
+    "${f.at+1} of $n"
+}
+
+/// Rough places of the matches in a pane, for the marks on them.
+fn SheetView.found_in(v: SheetView, pane: SheetPane) -> Vec<ui.Rect> {
+    let list: Vec<ui.Rect> = []
+    if !v.find.open { return list }
+    for hit in v.find.hits {
+        let r = v.in_pane(pane,v.paper(sheet_model.Area.cell(hit.row,hit.col)))
+        if r.x > pane.w || r.y > pane.h || r.x+r.w < 0.0 || r.y+r.h < 0.0 { continue }
+        list.push(r)
+        if list.len() == 500 { break }
+    }
+    list
+}
+
+/// Sum, average and count of the selected numbers.
+fn SheetView.sum_up(mut v: SheetView) {
+    if v.facts == v.stamp { return }
+    v.facts = v.stamp
+    v.totals = ""
+    let area = v.area()
+    let used = v.page().used_area() ?? return
+    if area.cells() == 1 { return }
+    let a = area.intersect(used) ?? return
+    let sum = 0.0
+    let numbers: u64 = 0
+    let filled: u64 = 0
+    let format = ""
+    // A very large selection takes too long to add up while it is dragged.
+    if a.cells() > 5_000_000 { return }
+    for row in v.page().rows.range(a.top,a.bottom) {
+        for cell in v.page().rows.row(row).cells_in(a.left,a.right) {
+            if !cell.has_content() { continue }
+            filled += 1
+            if cell.number() is .Some(n) { sum += n; numbers += 1; if format == "" { format = v.book().style(cell.style).number_format.clone() } }
+        }
+    }
+    if filled < 2 { return }
+    if numbers == 0 { v.totals = "Count: $filled"; return }
+    let code = if sheet_model.NumberFormat.parse(format).is_date() { "General" } else { format.clone() }
+    let total = sheet_model.format_value(code,.Number(sum),v.book().date1904).text
+    let average = sheet_model.format_value(code,.Number(sum/numbers.to_f64()),v.book().date1904).text
+    v.totals = "Sum: $total   ·   Average: $average   ·   Count: $filled"
+}

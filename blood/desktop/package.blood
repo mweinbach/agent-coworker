@@ -8,6 +8,10 @@ Package {
         Dep { name: "pdf", source: .Blood }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_parts" }
+        Dep { name: "sheet_files" }
+        Dep { name: "sheet_layout" }
+        Dep { name: "sheet_older" }
+        Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
         Dep { name: "updater", caps: [.Fs] }
         Dep { name: "svg" }
         Dep { name: "office_previews" }

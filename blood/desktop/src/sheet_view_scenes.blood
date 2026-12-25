@@ -1,0 +1,178 @@
+/// Scenes of the spreadsheet editor. They show the same workbook as those of the Rust desktop.
+namespace desktop
+
+const SHEET_SCENES: str = """
+sheet-view
+sheet-view-select
+sheet-view-type
+sheet-view-menu
+sheet-view-chart
+sheet-view-chart-kinds
+sheet-view-chart-look
+sheet-view-chart-color
+sheet-view-chart-insert
+sheet-view-numbers
+sheet-view-fill
+sheet-view-find
+sheet-view-filter
+sheet-view-slicers
+sheet-view-slicer
+sheet-view-slicer-style
+sheet-view-slicer-pivots
+sheet-view-slicer-level
+sheet-view-note
+sheet-view-link
+sheet-view-protect
+sheet-view-restricted
+sheet-view-csv
+sheet-view-raw
+"""
+
+priv const SAMPLE_CLOCK: workbooks.Clock = workbooks.Clock {}
+
+priv const BUDGET: str = r##"[
+{"op":"set","range":"Budget!A1","values":[["Month","Income","Rent","Food","Travel","Total cost","Left"],
+["Jan",5200,1650,612.4,90,"=SUM(C2:E2)","=B2-F2"],["Feb",5200,1650,580.15,420,"=SUM(C3:E3)","=B3-F3"],
+["Mar",5450,1650,641.9,0,"=SUM(C4:E4)","=B4-F4"],["Apr",5450,1650,598.3,3310,"=SUM(C5:E5)","=B5-F5"],
+["May",5450,1700,655.75,120,"=SUM(C6:E6)","=B6-F6"],["Jun",5900,1700,602.2,1480,"=SUM(C7:E7)","=B7-F7"],
+["Total","=SUM(B2:B7)","=SUM(C2:C7)","=SUM(D2:D7)","=SUM(E2:E7)","=SUM(F2:F7)","=SUM(G2:G7)"]]},
+{"op":"format","range":"Budget!A1:G1","bold":true,"fill":"#1F3864","color":"#FFFFFF"},
+{"op":"format","range":"Budget!B1:G1","align":"right"},
+{"op":"format","range":"Budget!B2:G8","number_format":"$#,##0.00;[Red]-$#,##0.00"},
+{"op":"format","range":"Budget!A8:G8","bold":true,"borders":{"top":"thin","bottom":"double"}},
+{"op":"columns","columns":"Budget!A:A","width":10},
+{"op":"columns","columns":"Budget!B:G","width":13},
+{"op":"conditional_format","range":"Budget!E2:E7","rule":{"type":"data_bar","color":"#5B9BD5"}},
+{"op":"conditional_format","range":"Budget!G2:G7","rule":{"type":"cell","operator":"<","value":0},"format":{"fill":"#FFC7CE"}},
+{"op":"freeze","sheet":"Budget","rows":1,"columns":1},
+{"op":"add_chart","sheet":"Budget","type":"column","title":"Income and cost","categories":"Budget!A2:A7",
+"series":[{"name":"Budget!B1","values":"Budget!B2:B7"},{"name":"Budget!F1","values":"Budget!F2:F7"}],"at":"B11","width":460,"height":230},
+{"op":"set","range":"Notes!A1","values":[["Rent goes up in May."]]},
+{"op":"set","range":"Orders!A1","values":ORDERS},
+{"op":"create_pivot","source":"Orders!A1:D49","at":"Orders!F1","name":"Sales","rows":["Region","Item"],"columns":["Quarter"],"values":["Sales"]}
+]"##
+
+/// A sheet with visits by day, a pivot table of them, and what filters it.
+priv const VISITS: [str; 10] = [
+    r##"{"op":"add_sheet","name":"Visits"}"##,
+    r##"{"op":"set","range":"Visits!A1","values":ROWS,"as_typed":true}"##,
+    r##"{"op":"columns","columns":"Visits!A","width":11}"##,
+    r##"{"op":"create_pivot","source":"Visits!A1:D61","at":"Visits!F1","name":"Guests","rows":["City"],"values":["Guests"]}"##,
+    r##"{"op":"add_slicer","pivot":"Guests","field":"City","at":"F10","width":130,"height":130}"##,
+    r##"{"op":"add_slicer","pivot":"Guests","field":"Kind","at":"I10","style":"SlicerStyleDark2","columns":2,"height":90}"##,
+    r##"{"op":"add_slicer","pivot":"Guests","field":"Day","at":"F19","timeline":true,"width":330,"style":"TimeSlicerStyleLight6"}"##,
+    r##"{"op":"slice","slicer":"City","select":["Oslo","Rome","Vienna"]}"##,
+    r##"{"op":"slice","slicer":"Kind","select":["Tour"]}"##,
+    r##"{"op":"slice","slicer":"Day","from":"2025-02-01","to":"2025-05-31"}"##,
+]
+
+priv fn orders() -> str {
+    let rows = "[[\"Region\",\"Item\",\"Quarter\",\"Sales\"]"
+    let regions = ["North","South","East","West"]
+    let items = ["Tea","Coffee","Cocoa"]
+    for r in 0..4 { for i in 0..3 { for q in 1..5 { rows.push(",[\"${regions[r]}\",\"${items[i]}\",\"Q$q\",${120+(r*37+i*53+q*29)%90}]") } } }
+    rows.push("]")
+    rows
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn visits() -> str {
+    let rows = "[[\"Day\",\"City\",\"Kind\",\"Guests\"]"
+    let cities = ["Lisbon","Oslo","Rome","Vienna","Zurich"]
+    let kinds = ["Tour","Talk","Workshop"]
+    for n in 0..60 { rows.push(",[\"${2025+n/40}-${two(n*7%12+1)}-${two(n%28+1)}\",\"${cities[n%5]}\",\"${kinds[n*5%3]}\",${5+n*13%40}]") }
+    rows.push("]")
+    rows
+}
+
+/// The workbook of the scenes, also for tests.
+fn State.show_sample_sheet(mut s: State) -> bool {
+    let .Ok(blank) = try sheet_files.blank_xlsx(["Budget","Notes","Orders"]) else { return false }
+    let .Ok(file) = try open_sheet_file("/Example/Launch notes/Budget.xlsx",move blank,SAMPLE_CLOCK) else { return false }
+    s.show_workbook("/Example/Launch notes/Budget.xlsx",move file,SAMPLE_CLOCK)
+    let ops = BUDGET.trim().replace("ORDERS",orders())
+    let done = try s.sheet.apply([ops[1..ops.len()-1].clone()])
+    if done is .Err(e) { s.error = e.message.clone(); return false }
+    s.sheet.settle()
+    s.sheet.read_field()
+    s.effects.clear()
+    true
+}
+
+fn State.sheet_scene(mut s: State, name: str) -> bool {
+    if !SHEET_SCENES.lines().contains(name) { return false }
+    s.side = false
+    let pose = if name.len() > 11 { name[11..].clone() } else { "" }
+    if pose is "csv" | "raw" {
+        let text = "Region,Item,Sales\nNorth,Tea,120\nSouth,\"Coffee, ground\",185.5\nEast,Cocoa,97\n"
+        let .Ok(file) = try open_sheet_file("/Example/Launch notes/Planning.csv",std.bytes.of_str(text),SAMPLE_CLOCK) else { return true }
+        s.show_workbook("/Example/Launch notes/Planning.csv",move file,SAMPLE_CLOCK)
+        if pose == "raw" { s.act(.Sheet(.Do(.Raw))) }
+        return true
+    }
+    if !s.show_sample_sheet() { return true }
+    s.pose_sheet(pose)
+    s.sheet.undo.clear()
+    s.sheet.redo.clear()
+    s.effects.clear()
+    s.sheet.save = SheetSave {}
+    true
+}
+
+priv fn State.pose_sheet(mut s: State, pose: str) {
+    s.sheet.choose(Spot { row: 1, col: 1 },if pose == "" { Spot { row: 1, col: 1 } } else { Spot { row: 4, col: 3 } })
+    let tools = ui.Rect.new(140.0,86.0,30.0,30.0)
+    match pose {
+        "type" => {
+            s.sheet.choose(Spot { row: 9, col: 1 },Spot { row: 9, col: 1 })
+            s.sheet.field.commit("=AVERAGE(",0)
+            s.sheet.typed()
+            s.sheet.point(Spot { row: 1, col: 1 },Spot { row: 6, col: 1 })
+        }
+        "menu" => s.popup = Popup { key: "sheet-cells", at: ui.Rect.new(420.0,380.0,0.0,0.0), items: s.sheet.cell_items(), width: 230.0 }
+        "chart" => s.sheet.pick_drawing(0)
+        "chart-kinds" => { s.sheet.pick_drawing(0); s.popup = Popup { key: "sheet-chart-kind", at: ui.Rect.new(150.0,470.0,30.0,30.0), items: s.sheet.kind_items() } }
+        "chart-look" => { s.sheet.pick_drawing(0); s.sheet.look_open = true }
+        "chart-color" => { s.sheet.pick_drawing(0); s.sheet.look_open = true; s.popup = Popup { key: "sheet-series-0", at: ui.Rect.new(260.0,520.0,30.0,30.0), card: .SheetSeries(0), width: SWATCHES_WIDE } }
+        "chart-insert" => s.popup = Popup { key: "sheet-chart", at: ui.Rect.new(720.0,85.0,30.0,30.0), items: chart_items() }
+        "numbers" => s.popup = Popup { key: "sheet-numbers", at: tools, items: number_items(s.sheet.style_at(s.sheet.picked.at).number_format), width: 260.0 }
+        "fill" => s.popup = Popup { key: "sheet-fill", at: ui.Rect.new(400.0,85.0,30.0,30.0), card: .SheetFill, width: SWATCHES_WIDE }
+        "find" => { s.sheet.choose(Spot { row: 1, col: 0 },Spot { row: 1, col: 0 }); s.sheet_do(.Find); s.sheet.find.text.set("re"); s.sheet.search(true) }
+        "filter" => {
+            s.sheet_action(.Tab(2))
+            let _ = s.sheet_change(sheet_op("add_table").text("range","Orders!A1:D49").done())
+            let _ = s.sheet_change(r##"{"op":"auto_filter","range":"Orders!A1:D49","columns":[{"column":"B","values":["Tea","Cocoa"]}]}"##)
+            let .Some((area,rules)) = s.sheet.filter_at(Spot { row: 0, col: 1 }) else { return }
+            s.sheet.filter = s.sheet.filter_values(Spot { row: 0, col: 1 },area,rules)
+            s.popup = Popup { key: "sheet-filter", at: ui.Rect.new(150.0,166.0,16.0,16.0), card: .SheetFilter, width: FILTER_WIDE }
+        }
+        "slicers" | "slicer" | "slicer-style" | "slicer-pivots" | "slicer-level" => {
+            let ops: Vec<str> = []
+            for op in VISITS { ops.push(op.replace("ROWS",visits())) }
+            let _ = s.sheet_changes(ops)
+            s.sheet_action(.Tab(3))
+            s.sheet.choose(Spot { row: 9, col: 0 },Spot { row: 9, col: 0 })
+            if pose != "slicers" { s.sheet.pick_drawing(1) }
+            if pose == "slicer-level" { s.sheet.pick_drawing(2) }
+            let at = ui.Rect.new(640.0,320.0,30.0,30.0)
+            match pose {
+                "slicer-style" => s.popup = Popup { key: "sheet-slicer-style", at, card: .SheetSlicer, width: SLICER_STYLES_WIDE }
+                "slicer-pivots" => { if s.sheet.slicer(1) is .Some(slicer) { s.popup = Popup { key: "sheet-slicer-pivots", at, items: s.sheet.shared_items(slicer.view()) } } }
+                "slicer-level" => { if s.sheet.slicer(2) is .Some(slicer) { s.popup = Popup { key: "sheet-slicer-level", at, items: level_items(slicer.view()) } } }
+                _ => {}
+            }
+        }
+        "note" => {
+            let _ = s.sheet_change(r##"{"op":"note","cell":"Budget!B2","text":"Paid on the first of the month."}"##)
+            s.sheet_do(.Note)
+        }
+        "link" => s.sheet_do(.Link)
+        "protect" => s.sheet_do(.Protect)
+        "restricted" => {
+            let _ = s.sheet_change(sheet_op("protect_sheet").text("sheet","Budget").done())
+            let _ = s.sheet_change(r##"{"op":"set","range":"Budget!B2","values":[[1]]}"##)
+        }
+        _ => {}
+    }
+}

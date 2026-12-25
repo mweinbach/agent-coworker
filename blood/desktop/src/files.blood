@@ -52,6 +52,17 @@ priv fn State.read_path(mut s: State, path: str, dir: bool) {
     if !dir && s.saving.is_some() { s.error = "Finish saving the copy before opening another file."; return }
     if !dir && full == s.preview.path && s.preview.dirty { s.screen = .Preview; return }
     if !dir && s.preview.dirty { s.error = "Save a copy or discard your edits before opening another file."; return }
+    if !dir && !s.leave_sheet(.Open(full.clone())) { return }
+    if !dir && is_sheet_path(full) {
+        s.serial += 1
+        s.browser.self_refresh = false
+        s.browser.stamp = s.serial
+        s.browser.busy = true
+        s.error = ""
+        s.info = ""
+        s.effects.push(.ReadSheet { path: full, stamp: s.serial })
+        return
+    }
     let encoded = ""
     std.url.encode_component(mut encoded,full)
     let method = if dir { "fs/list" } else { "fs/preview" }
@@ -165,6 +176,7 @@ fn State.address_intent(s: State) -> Msg {
 }
 
 fn files(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.screen is .Preview && s.sheet.is_open() { sheet_view(s,mut v,p); return }
     if s.screen is .Preview && !s.preview.path.is_empty() {
         if s.files_open && s.project_folder() && v.vp().w >= 1260.0 {
             v.row("reader-files",ui.Box { h: .Fill }) { mut v =>

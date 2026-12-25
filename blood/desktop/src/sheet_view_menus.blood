@@ -1,0 +1,270 @@
+/// Menus of the spreadsheet editor, and the card with colours.
+namespace desktop
+
+/// Number formats by their name, with an example.
+const NUMBER_FORMATS: [(str,str,str); 10] = [
+    ("General","General","1234.5"),
+    ("Number","#,##0.00","1,234.50"),
+    ("Whole number","#,##0","1,235"),
+    ("Currency","$#,##0.00","$1,234.50"),
+    ("Accounting",r#"_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)"#,"$ 1,234.50"),
+    ("Percent","0.00%","12.50%"),
+    ("Date","yyyy-mm-dd","2026-01-31"),
+    ("Time","h:mm AM/PM","3:30 PM"),
+    ("Scientific","0.00E+00","1.23E+03"),
+    ("Text","@",""),
+]
+
+const SWATCHES_WIDE: f32 = 274.0
+const SWATCHES: [(str,u32); 30] = [
+    ("Black",0x000000),("Dark gray",0x404040),("Gray",0x7F7F7F),("Medium gray",0xA6A6A6),("Silver",0xBFBFBF),
+    ("Light gray",0xD9D9D9),("Pale gray",0xF2F2F2),("White",0xFFFFFF),("Dark blue",0x1F3864),("Dark green",0x375623),
+    ("Dark red",0xC00000),("Red",0xFF0000),("Orange",0xFFC000),("Yellow",0xFFFF00),("Light green",0x92D050),
+    ("Green",0x00B050),("Light blue",0x00B0F0),("Blue",0x0070C0),("Navy",0x002060),("Purple",0x7030A0),
+    ("Pale red",0xFFC7CE),("Pale orange",0xFCE4D6),("Pale yellow",0xFFF2CC),("Pale lime",0xE2EFDA),("Pale green",0xC6EFCE),
+    ("Pale teal",0xD0E0E3),("Pale blue",0xDDEBF7),("Pale navy",0xD9E1F2),("Pale purple",0xE4DFEC),("Pale pink",0xEAD1DC),
+]
+
+/// What to call a number format in the toolbar.
+fn format_name(code: str) -> str {
+    for f in NUMBER_FORMATS { if f.1 == code { return f.0.clone() } }
+    if sheet_model.NumberFormat.parse(code).is_date() { return "Date" }
+    if code.contains("%") { return "Percent" }
+    if code.contains("$") || code.contains("€") || code.contains("£") || code.contains("¥") { return "Currency" }
+    if code.contains("E+") { return "Scientific" }
+    "Number"
+}
+
+fn number_items(now: str) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    for f in NUMBER_FORMATS { items.push(MenuItem { label: f.0.clone(), keys: f.2.clone(), checked: f.1 == now, msg: .Sheet(.Format("\"number_format\":${quoted(f.1)}")) }) }
+    items
+}
+
+/// A format with one decimal more or fewer in each of its sections, or nothing when it has no digits to change.
+fn change_decimals(code: str, more: bool) -> Option<str> {
+    if code == "General" || code == "" { return .Some(if more { "0.0" } else { "0" }) }
+    if code.contains("@") && !code.contains(";") { return .None }
+    if sheet_model.NumberFormat.parse(code).is_date() { return .None }
+    let out = ""
+    let at: u64 = 0
+    // The last digit of the section and whether a point came before it.
+    let digit: Option<u64> = .None
+    let point: Option<u64> = .None
+    let done = false
+    while at <= code.len() {
+        let b: u8 = if at < code.len() { code.byte(at) } else { ';' }
+        if b == ';' {
+            if digit is .Some(d) {
+                if more { if point.is_some() { out = "${out[..d]}0${out[d..]}" } else { out = "${out[..d]}.0${out[d..]}" } }
+                else if point is .Some(p) { out = if d == p+2 { "${out[..p]}${out[d..]}" } else if d > p+1 { "${out[..d-1]}${out[d..]}" } else { out.clone() } }
+            }
+            digit = .None
+            point = .None
+            done = false
+            if at < code.len() { out.push(";") }
+            at += 1
+            continue
+        }
+        let end = at+1
+        if b == '"' { while end < code.len() && code.byte(end) != '"' { end += 1 }; end += 1 }
+        else if b == '[' { while end < code.len() && code.byte(end) != ']' { end += 1 }; end += 1 }
+        else if b is '\\' | '_' | '*' { end += 1 }
+        end = std.num.min(end,code.len())
+        while end < code.len() && !code.is_char_boundary(end) { end += 1 }
+        // Digits after an exponent or a slash belong to that.
+        if b is 'E' | 'e' | '/' { done = true }
+        out.push(code[at..end])
+        if !done && b is '0' | '#' | '?' { digit = .Some(out.len()) }
+        if !done && b == '.' { point = .Some(out.len()-1); digit = .Some(out.len()) }
+        at = end
+    }
+    if out == code { .None } else { .Some(out) }
+}
+
+fn can_change_decimals(code: str, more: bool) -> bool { change_decimals(code,more).is_some() }
+
+priv fn look_item(label: str, look: str, icon: str = "", checked: bool = false) -> MenuItem {
+    MenuItem { label: label.clone(), icon: icon.clone(), checked, msg: .Sheet(.Format(look.clone())) }
+}
+
+fn align_items(look: sheet_model.Style) -> Vec<MenuItem> {
+    let h = look.align.horizontal
+    let up = look.align.vertical
+    [
+        look_item("Automatic","\"align\":\"general\"","",h == .General),
+        look_item("Left","\"align\":\"left\"","align-left",h == .Left),
+        look_item("Center","\"align\":\"center\"","align-center",h == .Center),
+        look_item("Right","\"align\":\"right\"","align-right",h == .Right),
+        MenuItem { group: .Some(""), ..look_item("Top","\"valign\":\"top\"","",up == .Top) },
+        look_item("Middle","\"valign\":\"center\"","",up == .Center),
+        look_item("Bottom","\"valign\":\"bottom\"","",up == .Bottom),
+    ]
+}
+
+fn border_items() -> Vec<MenuItem> {
+    [
+        look_item("All borders","\"borders\":{\"all\":\"thin\"}"),
+        look_item("Outline","\"borders\":{\"outline\":\"thin\"}"),
+        look_item("Thick outline","\"borders\":{\"outline\":\"medium\"}"),
+        look_item("Top","\"borders\":{\"top\":\"thin\"}"),
+        look_item("Bottom","\"borders\":{\"bottom\":\"thin\"}"),
+        look_item("Double line at the bottom","\"borders\":{\"bottom\":\"double\"}"),
+        MenuItem { group: .Some(""), ..look_item("No borders","\"borders\":{\"all\":\"none\"}") },
+    ]
+}
+
+/// The kinds of charts, with the name that operations have for them.
+const CHART_KINDS: [(str,str,str); 7] = [
+    ("Column","column","chart-column"),("Bar","bar","chart-bar"),("Line","line","chart-line"),("Area","area","chart-area"),
+    ("Pie","pie","chart-pie"),("Doughnut","doughnut","circle"),("Scatter","scatter","chart-scatter"),
+]
+
+fn chart_items() -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    for k in CHART_KINDS { items.push(MenuItem { label: k.0.clone(), icon: k.2.clone(), msg: .Sheet(.InsertChart(k.1.clone())) }) }
+    items
+}
+
+priv fn does(label: str, what: SheetDo, icon: str = "", keys: str = "") -> MenuItem { MenuItem { label: label.clone(), icon: icon.clone(), keys: keys.clone(), msg: .Sheet(.Do(what)) } }
+
+fn table_items(g: SheetView) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    let in_table = g.table_here().is_some()
+    if in_table { items.push(does("Turn table into cells",.RemoveTable,"table")) } else { items.push(does("Make a table",.InsertTable,"table")) }
+    let filtered = g.page().auto_filter.is_some()
+    if !in_table { items.push(does(if filtered { "Remove the filter" } else { "Filter" },.Filter,"funnel")) }
+    let place = g.place(g.area())
+    let rules: [(str,str); 6] = [
+        ("Data bars",r##""rule":{"type":"data_bar"}"##),
+        ("Color scale",r##""rule":{"type":"color_scale"}"##),
+        ("Arrows",r##""rule":{"type":"icons"}"##),
+        ("Highlight the top 10",r##""rule":{"type":"top","count":10},"format":{"fill":"#C6EFCE","color":"#006100"}"##),
+        ("Highlight duplicates",r##""rule":{"type":"duplicates"},"format":{"fill":"#FFC7CE","color":"#9C0006"}"##),
+        ("Highlight above average",r##""rule":{"type":"average"},"format":{"fill":"#FFEB9C","color":"#9C5700"}"##),
+    ]
+    for i in 0..rules.len {
+        items.push(MenuItem { label: rules[i].0.clone(), group: if i == 0 { .Some("Rules for the selection") } else { .None },
+            msg: .Sheet(.Edit(["{\"op\":\"conditional_format\",\"range\":${quoted(place)},${rules[i].1}}"])) })
+    }
+    if !g.page().conditional.is_empty() { items.push(MenuItem { label: "Clear rules here", msg: .Sheet(.Edit([sheet_op("clear_conditional_formats").text("range",place).done()])) }) }
+    items
+}
+
+priv fn how_many(n: u32, one: str) -> str { if n == 1 { one.clone() } else { "$n ${one}s" } }
+
+/// The rows of the menu for the selected cells.
+fn SheetView.cell_items(v: SheetView) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    let can = !v.read_only
+    if can { items.push(does("Cut",.Cut,"","⌘X")) }
+    items.push(does("Copy",.Copy,"","⌘C"))
+    if v.link_at(v.picked.at).is_some() { items.push(does("Open link",.OpenLink)) }
+    if !can { items.push(MenuItem { group: .Some(""), ..does("Ask agent about this",.Ask) }); return items }
+    items.push(does("Paste",.Paste,"","⌘V"))
+    items.push(does("Paste values",.PasteValues,"","⌘⇧V"))
+    let a = v.area()
+    let whole_rows = a.is_all_cols()
+    let whole_cols = a.is_all_rows()
+    let first = items.len()
+    if !whole_cols {
+        items.push(does("Insert ${how_many(a.rows(),"row")} above",.InsertAbove))
+        items.push(does("Insert ${how_many(a.rows(),"row")} below",.InsertBelow))
+    }
+    if !whole_rows {
+        items.push(does("Insert ${how_many(a.cols(),"column")} to the left",.InsertLeft))
+        items.push(does("Insert ${how_many(a.cols(),"column")} to the right",.InsertRight))
+    }
+    if !whole_cols { items.push(does("Delete ${how_many(a.rows(),"row")}",.DeleteRows)) }
+    if !whole_rows { items.push(does("Delete ${how_many(a.cols(),"column")}",.DeleteCols)) }
+    if first < items.len() { items[first].group = .Some("") }
+    if whole_rows != whole_cols && !v.text_file {
+        items.push(does("Fit to content",.Fit))
+        items.push(does("Hide",.Hide))
+        items.push(does("Show hidden",.Show))
+    }
+    items.push(MenuItem { group: .Some(""), ..does("Clear contents",.Clear) })
+    if !v.text_file { items.push(does("Clear formatting",.ClearLook)) }
+    items.push(does("Sort A to Z",.SortUp))
+    items.push(does("Sort Z to A",.SortDown))
+    if !v.text_file {
+        let has_note = v.note_at(v.picked.at).is_some()
+        items.push(MenuItem { group: .Some(""), ..does(if has_note { "Edit note" } else { "Add note" },.Note) })
+        if has_note { items.push(does("Delete note",.DeleteNote)) }
+        items.push(does(if v.link_at(v.picked.at).is_some() { "Edit link" } else { "Add link" },.Link))
+        if v.picked.at != (Spot {}) { items.push(does("Freeze above and to the left",.Freeze)) }
+        if v.page().frozen_rows > 0 || v.page().frozen_cols > 0 { items.push(does("Unfreeze",.Unfreeze)) }
+    }
+    if v.table_slicer() is .Some(row) { items.push(move row) }
+    items.push(MenuItem { group: .Some(""), ..does("Ask agent about this",.Ask) })
+    items
+}
+
+fn SheetView.tab_items(v: SheetView, at: u64) -> Vec<MenuItem> {
+    let sheets = v.book().sheets
+    let name = sheets[at].name.clone()
+    let shown: u64 = 0
+    for sheet in sheets { if sheet.visibility is .Visible { shown += 1 } }
+    let items: Vec<MenuItem> = []
+    if v.read_only { return items }
+    items.push(MenuItem { label: "Rename", msg: .Sheet(.RenameTab(at)) })
+    items.push(MenuItem { label: "Duplicate", msg: .Sheet(.Edit([sheet_op("copy_sheet").text("sheet",name).done()])) })
+    items.push(MenuItem { label: "Tab color", msg: .Sheet(.TabColors(at)) })
+    items.push(MenuItem { label: "Move left", disabled: at == 0, msg: .Sheet(.MoveTab { from: at, right: false }), group: .Some("") })
+    items.push(MenuItem { label: "Move right", disabled: at+1 == sheets.len(), msg: .Sheet(.MoveTab { from: at, right: true }) })
+    items.push(MenuItem { label: "Hide", disabled: shown < 2, msg: .Sheet(.Edit([sheet_op("sheet_view").text("sheet",name).flag("hidden",true).done()])) })
+    for sheet in sheets {
+        if sheet.visibility is .Hidden { items.push(MenuItem { label: "Show ${sheet.name}", msg: .Sheet(.Edit([sheet_op("sheet_view").text("sheet",sheet.name).flag("hidden",false).done()])) }) }
+    }
+    let locked = sheets[at].protection.is_some()
+    items.push(MenuItem { label: if locked { "Unprotect sheet" } else { "Protect sheet" }, icon: if locked { "unlock" } else { "lock" }, group: .Some(""), msg: .Sheet(.Do(if locked { .Unprotect } else { .Protect })) })
+    items.push(MenuItem { label: "Delete", danger: true, disabled: shown < 2, group: .Some(""), msg: .Sheet(.Edit([sheet_op("delete_sheet").text("sheet",name).done()])) })
+    items
+}
+
+/// Colours of a workbook as they are on paper.
+fn paper_ink(c: drawing.Color) -> ui.Color { color(c.r.to_u32()*65536+c.g.to_u32()*256+c.b.to_u32()) }
+
+fn hex_color(rgb: u32) -> str {
+    let out = "#"
+    let digits = "0123456789ABCDEF"
+    for i in 0..6 { let d = ((rgb >> ((5-i)*4).to_u32()) & 15).to_u64(); out.push(digits[d..d+1]) }
+    out
+}
+
+/// What the card with colours changes.
+@derive(Copy,Eq)
+enum Inked { Text, Fill, Tab { at: u64 }, Series { at: u64 } }
+
+const SHEET_COLORS_HIGH: f32 = 137.0
+
+fn sheet_colors(g: SheetView, mut v: ui.View<Msg>, p: Paint, what: Inked) {
+    v.col("colors",ui.Box { pad: ui.Insets.all(MENU_PAD) }) { mut v =>
+        let clear = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+        v.row("none",ui.Box { h: .Fixed { pt: MENU_ROW }, style: clear, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+            v.on_click(g.inks(what,.None))
+            caption(mut v,"text",match what { .Text | .Series { .. } => "Automatic", .Fill => "No fill", .Tab { .. } => "No color" },p.text,14.0,0,true)
+        }
+        v.col("rule",ui.Box { h: .Fixed { pt: 13.0 }, justify: .Center }) { mut v => hairline(mut v,"line",p) }
+        for line in 0..3 {
+            v.row("line-$line",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+                for i in 0..10 {
+                    let (name,rgb) = SWATCHES[line*10+i]
+                    let style = v.style(ui.Style { bg: .Some(color(rgb)), hover_bg: .Some(color(rgb)), radius: 4.0, border: .Some(p.edge_strong), border_w: 1.0, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+                    v.button_box("color-$i",name,.Fixed { pt: 20.0 },.Fixed { pt: 20.0 },style,g.inks(what,.Some(rgb)))
+                }
+            }
+        }
+    }
+}
+
+/// The message that gives something a colour.
+priv fn SheetView.inks(g: SheetView, what: Inked, rgb: Option<u32>) -> Msg {
+    let name = if rgb is .Some(c) { hex_color(c) } else { "none" }
+    match what {
+        .Text => .Sheet(.Format("\"color\":\"$name\""))
+        .Fill => .Sheet(.Format("\"fill\":\"$name\""))
+        .Tab { at } => .Sheet(.Edit([sheet_op("sheet_view").text("sheet",g.book().sheets[at].name).raw("tab_color",if rgb.is_some() { quoted(name) } else { "\"none\"" }).done()]))
+        .Series { at } => .Sheet(.SeriesColor { at, rgb })
+    }
+}

@@ -1,0 +1,462 @@
+/// Slicers and timelines on the grid: their buttons, their settings and the menus that add one.
+///
+/// The cells below are images that have the slicers too. What can be clicked is painted over them, so that it can scroll.
+namespace desktop
+
+const SLICER_BAR: f64 = 4.0
+/// The width of the name of the steps of a timeline.
+const LEVEL_WIDTH: f64 = 74.0
+/// Fields and pivot tables that a menu lists.
+const MAX_LISTED: u64 = 100
+
+struct SlicerState {
+    /// How far each one is scrolled, by its name.
+    scrolls: std.BTreeMap<str,f64> = std.BTreeMap.new(),
+    /// The slicer in which each click adds or removes one.
+    several: str = "",
+    /// The last item that was clicked, for Shift.
+    last_name: str = "",
+    last_at: u64 = 0,
+}
+
+@derive(Copy,Eq,Show)
+enum SlicerClick { Only, Toggle, Through }
+
+/// What is at a point of a slicer.
+@derive(Copy,Eq,Show)
+enum SlicerPart { None, Item(u64), Several, Clear, Level, Bar }
+
+/// The items to choose after a click on one of them. None when nothing changes, and an empty list when everything shows again.
+fn after_click(chosen: Vec<bool>, last: Option<u64>, at: u64, how: SlicerClick) -> Option<Vec<u64>> {
+    let count: u64 = 0
+    for one in chosen { if one { count += 1 } }
+    if how == .Only && count == 1 && chosen[at] { return .None }
+    let from = if last is .Some(l) && l < chosen.len() { l } else { at }
+    let low = std.num.min(from,at)
+    let high = std.num.max(from,at)
+    let items: Vec<u64> = []
+    for i in 0..chosen.len() {
+        let on = match how { .Only => i == at, .Toggle => chosen[i] != (i == at), .Through => i >= low && i <= high }
+        if on { items.push(i) }
+    }
+    if items.len() == chosen.len() { items.clear() }
+    .Some(items)
+}
+
+fn SheetView.slicer(v: SheetView, i: u64) -> Option<view std.Box<sheet_model.Slicer>> {
+    if i >= v.page().drawings.len() { return .None }
+    slicer_in(v.page().drawings[i])
+}
+priv fn slicer_in(d: sheet_model.Drawing) -> Option<view std.Box<sheet_model.Slicer>> {
+    match d.kind { .Slicer(own) => .Some(own), _ => .None }
+}
+
+fn SheetView.can_slice(v: SheetView, slicer: sheet_model.Slicer) -> bool { !v.read_only && slicer.obstacle.is_none() && slicer.cache_part != "" }
+
+priv fn SheetView.slicer_body(v: SheetView, i: u64, slicer: sheet_model.Slicer) -> sheet_layout.SlicerPlaces {
+    let r = v.drawing_frame_at(i)
+    sheet_layout.slicer_places(slicer,sheet_model.Size { width: r.w, height: r.h })
+}
+
+priv fn row_step(own: sheet_model.SlicerButtons) -> f64 { own.row_height+sheet_layout.SLICER_GAP }
+
+/// How long the content is, how much of it is in sight, and where it stands.
+priv fn SheetView.slicer_reach(v: SheetView, i: u64, slicer: sheet_model.Slicer) -> (f64,f64,f64) {
+    let body = v.slicer_body(i,slicer).body
+    let (content,shown,start) = match slicer.face {
+        .Buttons(own) => {
+            let columns = std.num.max(own.columns,1).to_u64()
+            (((own.items.len()+columns-1)/columns).to_f64()*row_step(own)-sheet_layout.SLICER_GAP,body.h,0.0f64)
+        }
+        .Timeline(own) => {
+            let tiles = own.tiles()
+            (tiles.len().to_f64()*sheet_layout.TILE_WIDTH,body.w,sheet_layout.first_tile(own,tiles.view_of(),body.w).to_f64()*sheet_layout.TILE_WIDTH)
+        }
+    }
+    let end = std.num.max(content-shown,0.0)
+    (content,shown,std.num.clamp(v.slicers.scrolls.get_cloned(slicer.name) ?? start,0.0,end))
+}
+
+priv fn SheetView.slicer_columns(own: sheet_model.SlicerButtons, body: drawing.Rect, long: bool) -> (u64,f64) {
+    (std.num.max(own.columns,1).to_u64(),sheet_layout.button_width(own.columns,if long { body.w-SLICER_BAR-2.0 } else { body.w }))
+}
+
+/// The part of a slicer at a point on paper.
+fn SheetView.slicer_part(v: SheetView, i: u64, px: f64, py: f64) -> SlicerPart {
+    let .Some(own_slicer) = v.slicer(i) else { return .None }
+    let slicer = own_slicer.view()
+    let r = v.drawing_frame_at(i)
+    let x = px-r.x
+    let y = py-r.y
+    let places = v.slicer_body(i,slicer)
+    if places.clear is .Some(c) && v.can_slice(slicer) && y >= c.y-1.0 && y <= c.y+15.0 {
+        if x >= c.x-1.0 && x <= c.x+15.0 && slicer.is_filtering() { return .Clear }
+        if x >= c.x-20.0 && x <= c.x-4.0 && !slicer.is_timeline() { return .Several }
+    }
+    let body = places.body
+    if slicer.is_timeline() && y >= body.y-sheet_layout.SLICER_SUMMARY && y < body.y && x >= body.x+body.w-LEVEL_WIDTH && x <= body.x+body.w { return if v.read_only { .None } else { .Level } }
+    if x < body.x || x > body.x+body.w || y < body.y || y > body.y+body.h { return .None }
+    let (content,shown,at) = v.slicer_reach(i,slicer)
+    let long = content > shown+0.5
+    match slicer.face {
+        .Buttons(own) => {
+            if long && x > body.x+body.w-SLICER_BAR-2.0 { return .Bar }
+            let (columns,wide) = SheetView.slicer_columns(own,body,long)
+            let col = ((x-body.x)/(wide+sheet_layout.SLICER_GAP)).to_u64()
+            let row = ((y-body.y+at)/row_step(own)).to_u64()
+            let item = row*columns+col
+            if col >= columns || item >= own.items.len() { .None } else { .Item(item) }
+        }
+        .Timeline(own) => {
+            if long && y > body.y+body.h-SLICER_BAR-2.0 { return .Bar }
+            let item = ((x-body.x+at)/sheet_layout.TILE_WIDTH).to_u64()
+            if y < body.y+2.0*sheet_layout.SLICER_LABEL || item >= own.tiles().len() { .None } else { .Item(item) }
+        }
+    }
+}
+
+/// A press on a slicer. Gives false when it hit only its frame, which chooses it as a drawing.
+fn State.press_slicer(mut s: State, i: u64, px: f64, py: f64, mods: ui.Mods) -> bool {
+    let part = s.sheet.slicer_part(i,px,py)
+    if part == .None { return false }
+    if !s.sheet_commit() { return true }
+    let .Some(own_slicer) = s.sheet.slicer(i) else { return false }
+    let slicer = own_slicer.view()
+    let name = slicer.name.clone()
+    let timeline = slicer.is_timeline()
+    match part {
+        .Several => s.sheet.slicers.several = if s.sheet.slicers.several == name { "" } else { name }
+        .Clear => { let _ = s.sheet_change(slice_op(name).flag("clear",true).done()) }
+        .Level => {
+            let r = s.sheet.in_grid(s.sheet.drawing_frame_at(i))
+            s.popup = Popup { key: "sheet-slicer-level", at: ui.Rect.new(s.sheet.corner.0+s.sheet.pointer.0,s.sheet.corner.1+s.sheet.pointer.1+4.0,0.0,0.0), items: level_items(slicer) }
+            let _ = r
+        }
+        .Bar => {
+            let (_,_,at) = s.sheet.slicer_reach(i,slicer)
+            s.sheet.drag = .SlicerBar { index: i, from: at, x: px, y: py }
+        }
+        .Item(at) => {
+            if !s.sheet.can_slice(slicer) { return true }
+            if timeline { s.sheet.drag = .Days { index: i, first: at, last: at }; return true }
+            s.choose_item(i,at,if mods.shift { .Through } else if mods.cmd || mods.ctrl { .Toggle } else { .Only })
+        }
+        .None => {}
+    }
+    true
+}
+
+priv fn slice_op(name: str) -> SheetOp { sheet_op("slice").text("slicer",name) }
+
+priv fn State.choose_item(mut s: State, i: u64, at: u64, click: SlicerClick) {
+    let .Some(own_slicer) = s.sheet.slicer(i) else { return }
+    let slicer = own_slicer.view()
+    let .Buttons(own) = slicer.face else { return }
+    let how = if click == .Only && s.sheet.slicers.several == slicer.name { SlicerClick.Toggle } else { click }
+    let last: Option<u64> = if s.sheet.slicers.last_name == slicer.name { .Some(s.sheet.slicers.last_at) } else { .None }
+    let chosen: Vec<bool> = []
+    for item in own.items { chosen.push(item.chosen) }
+    let .Some(items) = after_click(chosen,last,at,how) else { return }
+    let names = ""
+    for k in items { names.push("${if names == "" { "" } else { "," }}${quoted(own.items[k].text)}") }
+    let op = slice_op(slicer.name)
+    let done = if items.is_empty() { op.flag("clear",true) } else { op.raw("select","[$names]") }
+    if how != .Through { s.sheet.slicers.last_name = slicer.name.clone(); s.sheet.slicers.last_at = at }
+    let _ = s.sheet_change(done.done())
+}
+
+/// Chooses the days from one tile of a timeline to another.
+fn State.choose_days(mut s: State, i: u64, a: u64, b: u64) {
+    let .Some(own_slicer) = s.sheet.slicer(i) else { return }
+    let slicer = own_slicer.view()
+    let .Timeline(own) = slicer.face else { return }
+    let tiles = own.tiles()
+    if a >= tiles.len() || b >= tiles.len() { return }
+    let first = tiles[std.num.min(a,b)].days.first
+    let last = tiles[std.num.max(a,b)].days.last
+    if own.chosen is .Some(days) && days.first == first && days.last == last { return }
+    let op = slice_op(slicer.name).text("from",day_text(first,own.date1904)).text("to",day_text(last,own.date1904))
+    let _ = s.sheet_change(op.done())
+}
+
+priv fn day_text(day: f64, date1904: bool) -> str { sheet_model.format_value("yyyy-mm-dd",.Number(day),date1904).text.clone() }
+
+fn SheetView.drag_slicer(mut v: SheetView, px: f64, py: f64) {
+    if v.drag is .Days { index, first, .. } {
+        let .Some(own_slicer) = v.slicer(index) else { return }
+        let slicer = own_slicer.view()
+        let .Timeline(own) = slicer.face else { return }
+        let body = v.slicer_body(index,slicer).body
+        let (_,_,at) = v.slicer_reach(index,slicer)
+        let x = std.num.clamp(px-v.drawing_frame_at(index).x-body.x,0.0,body.w-1.0)
+        let last = std.num.min(((x+at)/sheet_layout.TILE_WIDTH).to_u64(),own.tiles().len().saturating_sub(1))
+        v.drag = .Days { index, first, last }
+    }
+    if v.drag is .SlicerBar { index, from, x, y } {
+        let .Some(own_slicer) = v.slicer(index) else { return }
+        let slicer = own_slicer.view()
+        let (content,shown,_) = v.slicer_reach(index,slicer)
+        let way = std.num.max(shown-std.num.max(shown*shown/content,12.0),1.0)
+        let _ = v.scroll_slicer(index,from+(if slicer.is_timeline() { px-x } else { py-y })/way*(content-shown))
+    }
+}
+
+priv fn SheetView.scroll_slicer(mut v: SheetView, i: u64, to: f64) -> bool {
+    let .Some(own_slicer) = v.slicer(i) else { return false }
+    let slicer = own_slicer.view()
+    let (content,shown,at) = v.slicer_reach(i,slicer)
+    let new = std.num.clamp(to,0.0,std.num.max(content-shown,0.0))
+    let name = slicer.name.clone()
+    v.slicers.scrolls.insert(name,new)
+    std.f64.abs(new-at) > 0.01
+}
+
+/// Scrolls the slicer below the pointer. At its end the sheet scrolls on.
+fn SheetView.wheel_slicer(mut v: SheetView, dx: f32, dy: f32) -> bool {
+    let (px,py) = v.paper_at(v.pointer.0,v.pointer.1)
+    let .Some(i) = v.drawing_at(px,py) else { return false }
+    let .Some(own_slicer) = v.slicer(i) else { return false }
+    let slicer = own_slicer.view()
+    let (_,_,at) = v.slicer_reach(i,slicer)
+    let by = if slicer.is_timeline() && std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }
+    v.scroll_slicer(i,at+by.to_f64()/v.unit())
+}
+
+/// Paints what can be clicked in the slicers of a pane.
+fn slicer_faces(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane) {
+    let u = g.unit()
+    for i in 0..g.page().drawings.len() {
+        let .Some(own_slicer) = g.slicer(i) else { continue }
+        let slicer = own_slicer.view()
+        if slicer.cache_part == "" || (g.drag is .Drawing { .. } && g.drawing == .Some(i)) { continue }
+        let r = g.drawing_frame_at(i)
+        let x = (r.x-pane.left)*u
+        let y = (r.y-pane.top)*u
+        if x > pane.w.to_f64() || y > pane.h.to_f64() || x+r.w*u < 0.0 || y+r.h*u < 0.0 { continue }
+        let colors = sheet_layout.slicer_colors(slicer.style,g.book().theme)
+        let places = g.slicer_body(i,slicer)
+        if places.clear is .Some(c) && !slicer.is_timeline() && g.can_slice(slicer) {
+            let on = g.slicers.several == slicer.name
+            let at = ui.Rect.new((x+(c.x-20.0)*u).to_f32(),(y+(c.y-1.0)*u).to_f32(),(16.0*u).to_f32(),(16.0*u).to_f32())
+            place_at(mut v,"several-$i",at) { mut v =>
+                v.row("box",ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, align: .Center, justify: .Center }) { mut v => symbol(mut v,"icon","list-checks",(13.0*u).to_f32(),paper_ink(if on { colors.accent } else { colors.faint })) }
+            }
+            v.decorative()
+        }
+        let body = places.body
+        let top = if slicer.is_timeline() { body.y-sheet_layout.SLICER_SUMMARY } else { body.y }
+        let at = ui.Rect.new((x+(body.x-1.0)*u).to_f32(),(y+(top-1.0)*u).to_f32(),((body.w+2.0)*u).to_f32(),((body.y+body.h-top+2.0)*u).to_f32())
+        place_at(mut v,"slicer-$i",at) { mut v =>
+            let ground = v.style(ui.Style { bg: .Some(paper_ink(colors.ground)), clip_children: true })
+            v.stack("body",ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: ground }) { mut v =>
+                if slicer.face is .Buttons(own) { slicer_buttons(g,mut v,i,slicer,own,colors) }
+                if slicer.face is .Timeline(own) { slicer_tiles(g,mut v,i,slicer,own,colors) }
+            }
+            v.decorative()
+        }
+    }
+}
+
+/// Text in the middle of the height of a box, cut at its right edge.
+priv fn cut_text(mut v: ui.View<Msg>, text: str, at: ui.Rect, size: f32, ink: ui.Color) {
+    let font = ui.Font.sized(size,0)
+    let shown = text.clone()
+    if v.measure_text(shown,font) > at.w {
+        let end = shown.len()
+        while end > 0 {
+            end -= 1
+            while end > 0 && !shown.is_char_boundary(end) { end -= 1 }
+            if v.measure_text("${text[..end]}…",font) <= at.w { break }
+        }
+        shown = "${text[..end]}…"
+    }
+    let _ = v.paint_text(shown,ui.PaintText { at: ui.Rect.new(at.x,at.y+(at.h-size*1.3)/2.0,at.w,size*1.3), color: ink, font })
+}
+
+priv fn slicer_buttons(g: SheetView, mut v: ui.View<Msg>, i: u64, slicer: sheet_model.Slicer, own: sheet_model.SlicerButtons, colors: sheet_layout.SlicerColors) {
+    let u = g.unit()
+    let body = g.slicer_body(i,slicer).body
+    let (content,shown,scroll) = g.slicer_reach(i,slicer)
+    let long = content > shown+0.5
+    let (columns,wide) = SheetView.slicer_columns(own,body,long)
+    let first = (scroll/row_step(own)).to_u64()*columns
+    let last = std.num.min((std.f64.ceil((scroll+shown)/row_step(own))).to_u64()*columns,own.items.len())
+    for k in first..last {
+        let item = own.items[k]
+        let x = ((k%columns).to_f64()*(wide+sheet_layout.SLICER_GAP)+1.0)*u
+        let y = ((k/columns).to_f64()*row_step(own)-scroll+1.0)*u
+        let look = if item.chosen { colors.chosen } else { colors.other }
+        let at = ui.Rect.new(x.to_f32(),y.to_f32(),(wide*u).to_f32(),(own.row_height*u).to_f32())
+        let fill = paper_ink(look.fill)
+        let _ = v.paint_rect(ui.PaintRect { at, fill: if item.empty && item.chosen { ui.Color.mix_srgb(paper_ink(colors.ground),fill,0.6) } else { fill }, border_w: 1.0, border_color: paper_ink(colors.edge) })
+        let inner = (5.0*u).to_f32()
+        cut_text(mut v,item.text,ui.Rect.new(at.x+inner,at.y,at.w-2.0*inner,at.h),(sheet_layout.SLICER_TEXT*u).to_f32(),paper_ink(if item.empty { colors.faint } else { look.text }))
+    }
+    if long {
+        let length = std.num.max(shown*shown/content,12.0)
+        let at = scroll/(content-shown)*(shown-length)+1.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(((body.w-SLICER_BAR+1.0)*u).to_f32(),(at*u).to_f32(),(SLICER_BAR*u).to_f32(),(length*u).to_f32()), radius: (SLICER_BAR/2.0*u).to_f32(), fill: paper_ink(colors.faint) })
+    }
+}
+
+priv fn slicer_tiles(g: SheetView, mut v: ui.View<Msg>, i: u64, slicer: sheet_model.Slicer, own: sheet_model.Timeline, colors: sheet_layout.SlicerColors) {
+    let u = g.unit()
+    let body = g.slicer_body(i,slicer).body
+    let (content,shown,scroll) = g.slicer_reach(i,slicer)
+    let tiles = own.tiles()
+    let held: Option<(u64,u64)> = if g.drag is .Days { index, first, last } && index == i { .Some((std.num.min(first,last),std.num.max(first,last))) } else { .None }
+    let ink = paper_ink(colors.text)
+    let now = own.clone()
+    if held is .Some(h) && h.1 < tiles.len() { now.chosen = .Some(sheet_model.DaySpan { first: tiles[h.0].days.first, last: tiles[h.1].days.last }) }
+    let small = (sheet_layout.SLICER_SMALL_TEXT*u).to_f32()
+    let line = (sheet_layout.SLICER_SUMMARY*u).to_f32()
+    cut_text(mut v,now.words(),ui.Rect.new(u.to_f32(),u.to_f32(),(std.num.max(body.w-LEVEL_WIDTH,0.0)*u).to_f32(),line),(sheet_layout.SLICER_TEXT*u).to_f32(),ink)
+    let level = own.level.name().upper()
+    let level_wide = v.measure_text(level,ui.Font.sized(small,0))
+    let right = ((body.w+1.0)*u).to_f32()
+    let arrow = if g.read_only { 0.0 } else { 13.0*u.to_f32() }
+    cut_text(mut v,level,ui.Rect.new(right-arrow-level_wide,u.to_f32(),level_wide+1.0,line),small,ink)
+    if arrow > 0.0 { cut_text(mut v,"▾",ui.Rect.new(right-arrow+3.0*u.to_f32(),u.to_f32(),arrow,line),small,ink) }
+    let base = 1.0+sheet_layout.SLICER_SUMMARY
+    let first = (scroll/sheet_layout.TILE_WIDTH).to_u64()
+    let last = std.num.min(std.f64.ceil((scroll+shown)/sheet_layout.TILE_WIDTH).to_u64(),tiles.len())
+    for k in first..last {
+        let x = k.to_f64()*sheet_layout.TILE_WIDTH-scroll+1.0
+        let above = tiles[k].above.clone()
+        // The year stays in sight while its first month leaves.
+        if above.is_none() && k == first { for back in 0..k { if tiles[k-1-back].above is .Some(name) { above = .Some(name.clone()); break } } }
+        if above is .Some(name) {
+            cut_text(mut v,name,ui.Rect.new(((if k == first { 1.0 } else { x })*u).to_f32(),(base*u).to_f32(),(sheet_layout.TILE_WIDTH*2.0*u).to_f32(),(sheet_layout.SLICER_LABEL*u).to_f32()),small,ink)
+        }
+        cut_text(mut v,tiles[k].text,ui.Rect.new((x*u).to_f32(),((base+sheet_layout.SLICER_LABEL)*u).to_f32(),(sheet_layout.TILE_WIDTH*u).to_f32(),(sheet_layout.SLICER_LABEL*u).to_f32()),small,ink)
+        let on = if held is .Some(h) { k >= h.0 && k <= h.1 } else { own.is_chosen(tiles[k]) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new((x*u).to_f32(),((base+2.0*sheet_layout.SLICER_LABEL+1.0)*u).to_f32(),((sheet_layout.TILE_WIDTH-1.0)*u).to_f32(),(sheet_layout.TILE_HEIGHT*u).to_f32()), fill: paper_ink(if on { colors.accent } else { colors.edge }) })
+    }
+    if content > shown+0.5 {
+        let length = std.num.max(shown*shown/content,12.0)
+        let at = scroll/(content-shown)*(shown-length)+1.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new((at*u).to_f32(),((base+body.h-SLICER_BAR)*u).to_f32(),(length*u).to_f32(),(SLICER_BAR*u).to_f32()), radius: (SLICER_BAR/2.0*u).to_f32(), fill: paper_ink(colors.faint) })
+    }
+}
+
+priv fn change_slicer(name: str) -> SheetOp { sheet_op("change_slicer").text("slicer",name) }
+
+priv fn slicer_choice(label: str, checked: bool, op: SheetOp) -> MenuItem { MenuItem { label: label.clone(), checked, msg: .Sheet(.Edit([op.clone().done()])) } }
+
+fn level_items(slicer: sheet_model.Slicer) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    let .Timeline(own) = slicer.face else { return items }
+    let levels: [(str,sheet_model.TimelineLevel); 4] = [("Years",.Years),("Quarters",.Quarters),("Months",.Months),("Days",.Days)]
+    for l in levels { items.push(slicer_choice(l.0,own.level == l.1,change_slicer(slicer.name).text("level",l.1.name()))) }
+    items
+}
+
+/// The rows of a slicer in the menu of a drawing.
+fn SheetView.slicer_items(v: SheetView) -> Vec<MenuItem> {
+    let .Some(i) = v.drawing else { return [] }
+    let .Some(own_slicer) = v.slicer(i) else { return [] }
+    let slicer = own_slicer.view()
+    [
+        MenuItem { disabled: !v.can_slice(slicer) || !slicer.is_filtering(), ..slicer_choice("Clear filter",false,slice_op(slicer.name).flag("clear",true)) },
+        slicer_choice("Show caption",slicer.shows_caption,change_slicer(slicer.name).flag("show_caption",!slicer.shows_caption)),
+    ]
+}
+
+/// The settings in the card of the chosen slicer.
+fn slicer_settings(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    let .Some(i) = g.drawing else { return }
+    let .Some(own_slicer) = g.slicer(i) else { return }
+    let slicer = own_slicer.view()
+    card_field(mut v,p,"title","No caption",g.chart.title,.Title)
+    if slicer.face is .Buttons(own) {
+        card_choice(mut v,p,s,"sheet-slicer-columns","Columns") {
+            let items: Vec<MenuItem> = []
+            for n in 1..9 { items.push(slicer_choice("$n",own.columns.to_u64() == n,change_slicer(slicer.name).number("columns",n.to_f64()))) }
+            items
+        }
+    }
+    action_icon(mut v,p,"sheet-slicer-style","chevron-down","Style",.Quiet,.Popup(.Close),true)
+    opens_popup(mut v) { at => Popup { key: "sheet-slicer-style", at, card: .SheetSlicer, width: SLICER_STYLES_WIDE } }
+    if slicer.targets is .Pivots(_) && slicer.obstacle.is_none() {
+        card_choice(mut v,p,s,"sheet-slicer-pivots","Filters") { g.shared_items(slicer) }
+    }
+}
+
+const SLICER_STYLES_WIDE: f32 = 230.0
+const SLICER_STYLES_HIGH: f32 = 70.0
+
+/// The styles of Excel in their colours: light ones above dark ones.
+fn slicer_styles(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(i) = g.drawing else { return }
+    let .Some(own_slicer) = g.slicer(i) else { return }
+    let slicer = own_slicer.view()
+    let own = (slicer.style.clone() ?? "SlicerStyleLight1").replace("Time","")
+    v.col("styles",ui.Box { pad: ui.Insets.xy(10.0,8.0), gap: 8.0 }) { mut v =>
+        for tone in ["Light","Dark"] {
+            v.row(tone,ui.Box { gap: 7.0 }) { mut v =>
+                for n in 1..7 {
+                    let short = "SlicerStyle$tone$n"
+                    let style = if slicer.is_timeline() { "Time$short" } else { short.clone() }
+                    let ink = paper_ink(sheet_layout.slicer_colors(.Some(style.clone()),g.book().theme).chosen.fill)
+                    let on = own == short
+                    let look = v.style(ui.Style { bg: .Some(ink), hover_bg: .Some(ink), radius: 4.0, border: .Some(if on { p.accent } else { p.edge }), border_w: if on { 2.0 } else { 1.0 }, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+                    v.button_box("style-$n","$tone $n",.Fixed { pt: 26.0 },.Fixed { pt: 20.0 },look,.Sheet(.Edit([change_slicer(slicer.name).text("style",style).done()])))
+                }
+            }
+        }
+    }
+}
+
+/// Every pivot table that could share the slicer, with those that do ticked.
+fn SheetView.shared_items(v: SheetView, slicer: sheet_model.Slicer) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    let .Pivots(own) = slicer.targets else { return items }
+    let book = v.book()
+    let names: Vec<str> = []
+    for one in own { names.push("${one.sheet}!${one.name}") }
+    let first: Option<u32> = .None
+    for sheet in book.sheets { for pivot in sheet.pivots { if first.is_none() && names.contains("${sheet.name}!${pivot.name}") { first = .Some(pivot.cache) } } }
+    let .Some(cache) = first else { return items }
+    for sheet in book.sheets { for pivot in sheet.pivots {
+        let this = "${sheet.name}!${pivot.name}"
+        let on = names.contains(this)
+        let mine = book.pivot_caches[pivot.cache.to_u64()]
+        let fits = pivot.why_fixed(mine).is_none() && (pivot.cache == cache || (!mine.source.is_outside() && mine.source == book.pivot_caches[cache.to_u64()].source))
+        if (!on && !fits) || items.len() == MAX_LISTED { continue }
+        let wish = names.filter({ n => n != this })
+        if !on { wish.push(this) }
+        items.push(MenuItem { disabled: on && names.len() == 1, group: if items.is_empty() { .Some("Pivot tables it filters") } else { .None },
+            ..slicer_choice("${pivot.name} on ${sheet.name}",on,change_slicer(slicer.name).raw("pivots",std.json.encode<Vec<str>>(wish))) })
+    } }
+    items
+}
+
+/// The row that adds a slicer for the column of the table that the selected cell is in.
+fn SheetView.table_slicer(v: SheetView) -> Option<MenuItem> {
+    let at = v.picked.at
+    for table in v.page().tables {
+        if !table.area.contains(at.row,at.col) || table.header_rows == 0 { continue }
+        let .Some(column) = table.columns.get_cloned((at.col-table.area.left).to_u64()) else { return .None }
+        return .Some(MenuItem { label: "Add slicer for $column", msg: .Sheet(.AddSlicer(sheet_op("add_slicer").text("table",table.name).text("field",column).done())) })
+    }
+    .None
+}
+
+/// Adds a slicer and chooses it.
+fn State.add_slicer(mut s: State, op: str) {
+    if s.sheet_commit() && s.sheet_change(op) && !s.sheet.page().drawings.is_empty() { s.sheet.pick_drawing(s.sheet.page().drawings.len()-1) }
+}
+
+test "clicks on a slicer choose one, add one or choose up to one" {
+    let all: Vec<bool> = [true,true,true,true]
+    let one: Vec<bool> = [false,true,false,false]
+    assert after_click(all,.None,2,.Only) == .Some([2])
+    assert after_click(one,.None,1,.Only) == .None
+    assert after_click(one,.None,3,.Toggle) == .Some([1,3])
+    assert after_click(all,.None,0,.Toggle) == .Some([1,2,3])
+    assert after_click(one,.None,1,.Toggle) == .Some([])
+    assert after_click(one,.Some(1),3,.Through) == .Some([1,2,3])
+    assert after_click(one,.Some(3),0,.Through) == .Some([])
+    assert after_click(one,.Some(9),0,.Through) == .Some([0])
+}

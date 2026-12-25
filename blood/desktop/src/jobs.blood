@@ -4,6 +4,7 @@
 namespace desktop
 
 enum Work {
+    Sheet { stamp: u64, file: SheetBytes },
     Export { stamp: u64, doc: Document },
     Inspect { stamp: u64, path: str, bytes: Vec<u8> },
     Generate { stamp: u64, source: str, dark: bool, state: protocol.genui.UiStateSnapshot, event: Option<protocol.genui.UiEvent> },
@@ -14,6 +15,7 @@ enum Work {
 enum WorkerInput { Job(Work), Page(OfficeRequest) }
 
 enum Completion {
+    Sheet { stamp: u64, result: Result<OpenedSheet,FileError> },
     Page { stamp: u64, result: Result<OfficeRaster,FileError> },
     Exported { stamp: u64, result: Result<Document,FileError> },
     Document { stamp: u64, result: Result<Document,FileError> },
@@ -32,6 +34,11 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                     finish_page(move request,workbooks.Clock { seconds })
                 }
                 .Job(job) => match move job {
+                    .Sheet { stamp, file } => {
+                        let now = std.sys.Clock.wall().ns
+                        let clock = workbooks.Clock { seconds: now.div_floor(1_000_000_000), seed: std.num.max(now,0).to_u64() }
+                        Completion.Sheet { stamp, result: try open_sheet(move file,clock) }
+                    }
                     .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                     .Inspect { stamp, path, bytes } => {
                         let result = try inspect_asset(path,move bytes)
@@ -50,6 +57,7 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
 
 fn State.accept_job(mut s: State, move job: Completion) {
     match move job {
+        .Sheet { stamp, result } => s.sheet_opened(stamp,move result)
         .Page { stamp, result } => s.preview.receive_page(stamp,move result)
         .Document { stamp, result } => {
             if stamp != s.browser.stamp { return }
@@ -94,6 +102,7 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
         let .Job(task) = match move e { .Full { item } | .Closed { item } => move item } else { continue }
         match move task {
             .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
+            .Sheet { stamp, .. } => s.sheet_refused(stamp,"A previous file is still opening. Try again.")
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
             .Generate { .. } => { s.widget.busy = false; s.widget.error = "The renderer is busy. Try again in a moment." }
         }

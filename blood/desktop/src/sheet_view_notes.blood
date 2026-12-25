@@ -1,0 +1,127 @@
+/// Notes, links and protection: what a cell or a sheet has beside its values, and the dialogs that change it.
+namespace desktop
+
+fn SheetView.note_at(v: SheetView, at: Spot) -> Option<view sheet_model.Comment> {
+    let list = v.page().comments
+    for i in 0..list.len() { if list[i].row == at.row && list[i].col == at.col { return .Some(list[i]) } }
+    .None
+}
+
+/// Opens a question with a field that starts with `text`.
+fn State.ask_sheet(mut s: State, what: SheetAsk, text: str) {
+    s.sheet.ask = what
+    s.sheet.answer.set(text)
+    s.sheet.answer.select_all()
+    s.sheet.refocus = false
+}
+
+/// The answer to the open question. Escape and Cancel give no.
+fn State.answer_sheet(mut s: State, yes: bool) {
+    let what = std.mem.replace(mut s.sheet.ask,.None)
+    let text = s.sheet.answer.value.trim()
+    if !yes {
+        if what == .Restricted { s.sheet.refused.clear(); s.sheet.notice = "" }
+        s.sheet.save.then = .None
+        return
+    }
+    let at = s.sheet.picked.at
+    let place = s.sheet.place(sheet_model.Area.cell(at.row,at.col))
+    match what {
+        .Note => { let _ = s.sheet_change(sheet_op("note").text("range",place).raw("text",if text == "" { "null" } else { quoted(text) }).done()) }
+        .Link => { let _ = s.sheet_change(sheet_op("link").text("range",place).raw("address",if text == "" { "null" } else { quoted(link_address(text)) }).done()) }
+        .Protect => {
+            let op = sheet_op("protect_sheet").text("sheet",s.sheet.page().name)
+            s.lock_change(if text == "" { op.done() } else { op.text("password",text).done() })
+        }
+        .Unprotect => {
+            let op = sheet_op("unprotect_sheet").text("sheet",s.sheet.page().name)
+            s.lock_change(if text == "" { op.done() } else { op.text("password",text).done() })
+        }
+        .KeepMacros => { s.sheet.save.keeps_macros = .Some(true); s.save_sheet() }
+        .Leave => if s.sheet.save.old { s.save_sheet() } else { let next = std.mem.replace(mut s.sheet.save.then,.None); s.retry_sheet(); s.sheet.save.then = move next }
+        .Restricted => {
+            s.sheet.override_lock = true
+            s.sheet.save.person = true
+            s.sheet.file[0].permit(workbooks.Permission { restrictions: .Override })
+            let ops = std.mem.take(mut s.sheet.refused)
+            s.sheet.notice = ""
+            let _ = s.sheet_changes(ops)
+        }
+        _ => {}
+    }
+}
+
+/// Only a person in this window locks or unlocks a sheet, so the whole request says that they did.
+priv fn State.lock_change(mut s: State, op: str) {
+    s.sheet.file[0].permit(workbooks.Permission { restrictions: .Override })
+    s.sheet.save.person = true
+    let _ = s.sheet_changes([op.clone()])
+    if !s.sheet.override_lock { s.sheet.file[0].permit(workbooks.Permission {}) }
+}
+
+/// What a person types as a link. A web address can come without its start.
+fn link_address(text: str) -> str {
+    if text.starts_with("#") || text.contains("://") || text.starts_with("mailto:") { return text.clone() }
+    if sheet_model.Area.parse(text[after_mark(text)..]).is_some() { return "#$text" }
+    if text.contains("@") && !text.contains(" ") { return "mailto:$text" }
+    if text.contains(".") && !text.contains(" ") { return "https://$text" }
+    "#$text"
+}
+
+/// The text of a note beside the selected cell.
+fn note_box(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
+    if g.drawing.is_some() || !(g.entry is .None) || !(g.drag is .None) { return }
+    let .Some(note) = g.note_at(g.picked.at) else { return }
+    if note.text == "" && note.talk.is_empty() { return }
+    let r = g.in_grid(g.paper(g.active_area()))
+    if r.x+r.w < g.side() || r.y < HEADING-1.0 || r.x > g.size.w || r.y > g.size.h { return }
+    let wide: f32 = 220.0
+    let left = if r.x+r.w+8.0+wide < g.size.w { r.x+r.w+8.0 } else { std.num.max(r.x-wide-8.0,0.0) }
+    v.col("note-place",ui.Box { h: .Fill, pad: ui.Insets { left, top: std.num.min(r.y,std.num.max(g.size.h-120.0,0.0)) } }) { mut v =>
+        let panel = floating(mut v,p,8.0)
+        let p = p.on(p.popup)
+        v.col("note",ui.Box { w: .Fixed { pt: wide }, h: .Hug, max_h: 240.0, style: panel, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            if note.author != "" { caption(mut v,"author",note.author,p.dim,12.0,1,true) }
+            if note.talk.is_empty() { paragraph(mut v,"text",shorten(note.text,1200),p.text,13.0) }
+            for i in 0..std.num.min(note.talk.len(),8) {
+                caption(mut v,"who-$i",note.talk[i].author,p.dim,12.0,1,true)
+                paragraph(mut v,"said-$i",shorten(note.talk[i].text,600),p.text,13.0)
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// Where the cells begin in a place such as Notes!A1.
+fn after_mark(place: str) -> u64 { if (try place.rfind("!")) is .Ok(i) { i+1 } else { 0 } }
+
+/// The question that waits for an answer.
+fn sheet_question(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    if g.ask == .None || s.screen != .Preview { return }
+    let (title,words,hint,yes) = match g.ask {
+        .Note => ("Note for ${sheet_model.Area.cell(g.picked.at.row,g.picked.at.col)}","","What should people know about this cell?","Save note")
+        .Link => ("Link","A web address, or a place in this workbook such as Notes!A1. Leave it empty to remove the link.","https://example.com","Save link")
+        .Protect => ("Protect ${g.page().name}","Its cells can't be changed until someone unprotects the sheet. A password is optional.","Password","Protect sheet")
+        .Unprotect => ("Unprotect ${g.page().name}","Leave the password empty if there is none or you don't know it.","Password","Unprotect sheet")
+        .Restricted => ("This sheet is protected","${g.notice} Do you want to change it anyway? The protection itself stays in the file.","","Change anyway")
+        .KeepMacros => ("Keep the macros?","This file has macros. Should the new file keep them? They run only when you start one or turn them on.","","Keep macros (.xlsm)")
+        .Leave => ("Save your changes before leaving?","","","Save changes")
+        .None => ("","","","")
+    }
+    dialog(mut v,p,"sheet-question",title,420.0,|| Msg.Sheet(.Answer(false))) { mut v, p =>
+        if words != "" { paragraph(mut v,"words",words,p.dim,13.0) }
+        if hint != "" {
+            let spec = field_style(mut v,p,g.answer.value == "")
+            v.text_field("answer",hint,g.answer,spec) { move change => .Sheet(.AnswerText(move change)) }
+            v.on_key(.Enter,ui.Mods {},.Sheet(.Answer(true)))
+        }
+        v.row("buttons",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.space()
+            action(mut v,p,"no",if g.ask == .Leave { "Keep editing" } else { "Cancel" },.Quiet,.Sheet(.Answer(false)))
+            if g.ask == .KeepMacros { action(mut v,p,"other","Leave out macros (.xlsx)",.Soft,.Sheet(.Do(.LeaveMacros))) }
+            if g.ask == .Leave { action(mut v,p,"other","Discard",.Danger,.Sheet(.Do(.Discard))) }
+            action(mut v,p,"yes",yes,.Primary,.Sheet(.Answer(true)))
+        }
+    }
+}

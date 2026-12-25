@@ -50,7 +50,8 @@ priv fn State.list_folder(mut s: State, path: str, quiet: bool) {
     let id = "desktop-file-${s.serial}"
     s.browser.asked.insert(folder.clone(),true)
     s.pending.insert(id.clone(),Pending { method: "fs/list", value: folder, thread: if quiet { "quiet" } else { "" }, stamp: s.serial })
-    s.effects.push(.File { id, path: "/cowork/fs/list?path=$encoded" })
+    let hidden = if s.pages.options.hidden_files { "&includeHidden=true" } else { "" }
+    s.effects.push(.File { id, path: "/cowork/fs/list?path=$encoded$hidden" })
 }
 
 priv fn State.can_read_files(mut s: State, quiet: bool) -> bool {
@@ -147,6 +148,11 @@ fn State.reread_files(mut s: State) {
     if s.browser.folder == "" || !s.files_open { return }
     s.list_folder("",true)
     for path in s.browser.open.keys_cloned() { s.list_folder(path,true) }
+}
+
+/// Lists the tree again with or without hidden files, now or when it shows next.
+fn State.forget_files(mut s: State) {
+    if s.files_open { s.reread_files() } else { s.browser.folder = "" }
 }
 
 enum FileAction { Fold(str), Rename(str), RenameDone, RenameCancel, More }

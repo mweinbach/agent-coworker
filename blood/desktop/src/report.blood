@@ -93,7 +93,7 @@ fn picture_in(v: std.json.Value) -> Picture {
 }
 
 fn card_style(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(p.panel), radius: 12.0, border: .Some(p.edge), border_w: 1.0 })
+    v.style(ui.Style { bg: .Some(p.bg), radius: 12.0, border: .Some(p.edge), border_w: 1.0 })
 }
 
 /// A square in the colour of a state, with its icon.
@@ -113,7 +113,7 @@ fn report_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: 
     match report {
         .Card { title, subtitle, note, hue: h } => {
             let style = card_style(mut v,p)
-            let q = p.on(p.panel)
+            let q = p.on(p.bg)
             v.col("card",ui.Box { style }) { mut v =>
                 if title != "" || subtitle != "" {
                     v.row("head",ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>

@@ -440,8 +440,8 @@ fn disclosure_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, wi
 
 fn accordion_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
     if n.children.is_empty() { return }
-    let q = p.on(p.panel)
-    v.col("accordion",ui.Box { style: v.style(ui.Style { bg: .Some(p.panel), radius: 12.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>
+    let q = p.on(p.bg)
+    v.col("accordion",ui.Box { style: v.style(ui.Style { bg: .Some(p.bg), radius: 12.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>
         for i in 0..n.children.len() {
             if i > 0 { hairline(mut v,"line-$i",q) }
             v.col_ix(i,ui.Box {}) { mut v => node_view(s,mut v,q,b,n.children[i],Room { width }) }
@@ -547,7 +547,7 @@ fn date_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f
     v.col("date",ui.Box { gap: 4.0 }) { mut v =>
         over_label(mut v,p,n,width)
         if n.flag("inline",n.tag == "Calendar") {
-            v.col("card",ui.Box { w: .Fixed { pt: std.num.min(width,248.0) }, style: card_style(mut v,p) }) { mut v => calendar(s,mut v,p.on(p.panel),b,n,std.num.min(width,248.0)) }
+            v.col("card",ui.Box { w: .Fixed { pt: std.num.min(width,248.0) }, style: card_style(mut v,p) }) { mut v => calendar(s,mut v,p.on(p.bg),b,n,std.num.min(width,248.0)) }
             return
         }
         let shown = if value is .Some(day) { let (y,m,d) = civil(day); "${MONTHS[(m-1).to_u64()][0..3]} $d, $y" } else if n.word("placeholder") == "" { "Pick a date…" } else { n.word("placeholder") }
@@ -631,7 +631,7 @@ priv fn calendar(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, widt
                     })
                     v.row_ix(i,ui.Box { w: .Fixed { pt: cell }, h: .Fixed { pt: 28.0 }, style, align: .Center, justify: .Center }) { mut v =>
                         if !off { v.on_click(b.does(pick,loose.text(iso(year,month,day)))) }
-                        caption(mut v,"day","$day",if on { p.panel } else if off { p.faint } else if now { p.accent } else { p.text },13.0,if on || now { ui.FACE_SEMIBOLD } else { 0 },false)
+                        caption(mut v,"day","$day",if on { p.bg } else if off { p.faint } else if now { p.accent } else { p.text },13.0,if on || now { ui.FACE_SEMIBOLD } else { 0 },false)
                     }
                     v.describe((if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }) | (if off { ui.DISABLED } else { 0u8 }),"")
                 }

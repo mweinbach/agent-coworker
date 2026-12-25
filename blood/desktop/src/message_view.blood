@@ -27,11 +27,11 @@ priv fn user_text(s: State, mut v: ui.View<Msg>, p: Paint, text: str, width: f32
     let widest: f32 = 0.0
     for text in text.lines() {
         let spans = sent_spans(text,names)
-        widest = std.num.max(widest,natural_width(mut v,spans,t))
+        widest = std.num.max(widest,broken_width(mut v,spans,t,width-1.0))
         lines.push(move spans)
     }
-    v.col("message",ui.Box { w: .Fixed { pt: std.num.min(width,widest+1.0) } }) { mut v =>
-        for i in 0..lines.len() { v.col_ix(i,ui.Box { min_h: t.height }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],t,std.num.min(width,widest+1.0)) } } }
+    v.col("message",ui.Box { w: .Fixed { pt: widest+1.0 } }) { mut v =>
+        for i in 0..lines.len() { v.col_ix(i,ui.Box { min_h: t.height }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],t,widest+1.0) } } }
     }
 }
 

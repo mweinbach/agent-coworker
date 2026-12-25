@@ -80,7 +80,7 @@ priv fn label(mut v: ui.View<Msg>, key: str, p: Paint, words: str) {
 
 fn handoff_card(mut v: ui.View<Msg>, p: Paint, h: Handoff, width: f32, open: Msg) {
     let style = card_style(mut v,p)
-    let q = p.on(p.panel)
+    let q = p.on(p.bg)
     let full = h.options.is_some() && !h.rows.is_empty()
     for r in h.rows { if r.name == "" { full = false } }
     v.col("handoff",ui.Box { style, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
@@ -242,7 +242,7 @@ priv fn files_card(mut v: ui.View<Msg>, p: Paint, key: str, title: str, files: V
         caption(mut v,"heading",title,p.text,17.0,ui.FACE_SEMIBOLD,true)
         v.describe_heading()
         let style = card_style(mut v,p)
-        let q = p.on(p.panel)
+        let q = p.on(p.bg)
         v.col("card",ui.Box { style, pad: ui.Insets.all(4.0) }) { mut v =>
             for i in 0..files.len() {
                 if i > 0 { hairline(mut v,"line-$i",q) }

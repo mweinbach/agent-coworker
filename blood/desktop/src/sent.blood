@@ -166,9 +166,9 @@ fn sent_files(s: State, mut v: ui.View<Msg>, p: Paint, names: Vec<str>, paths: V
 /// A file with its picture, name and kind, and what the caller puts at its end, which is `end` wide.
 @inline
 fn file_card(s: State, mut v: ui.View<Msg>, p: Paint, key: str, width: f32, end: f32, name: str, path: str, tail: |mut ui.View<Msg>| -> ()) {
-    let style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.rim), border_w: 1.0, radius: 10.0 })
+    let style = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.rim), border_w: 1.0, radius: 10.0 })
     v.row(key,ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 7.0, right: 6.0 }, style }) { mut v =>
-        file_tile(s,mut v,p.on(p.panel),name,path)
+        file_tile(s,mut v,p.on(p.bg),name,path)
         v.col("text",ui.Box { gap: 2.0 }) { mut v =>
             caption(mut v,"name",cut_name(mut v,name,width-58.0-end),p.text,13.0,2,true)
             caption(mut v,"kind",file_kind(name),p.dim,13.0,0,true)

@@ -26,7 +26,7 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
     let extras = s.extras()
     v.col("composer",ui.Box { max_w: own, style: card, pad: ui.Insets { left: 1.0, right: 1.0, top: 8.0, bottom: 8.0 } }) { mut v =>
         if extras > 0 { above += attached(s,mut v,ground,own) }
-        above += draft_lines(s,mut v,ground,landing,compact,first,ready,!found.is_empty())
+        above += draft_lines(s,mut v,ground,landing,own-2.0,first,ready,!found.is_empty())
         let send: str = if s.running != "" { "Send follow-up steer" } else { "Send message" }
         v.row("actions",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 4.0, pad: ui.Insets { left: 6.0, right: 8.0 } }) { mut v =>
             if first { glyph(mut v,ground,"attach","folder-plus","Choose a folder to attach files",false,.ChooseFolder) }
@@ -35,11 +35,13 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
             v.row("hint",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => if hint != "" && own >= 440.0 { caption(mut v,"words",hint,ground.dim,13.0,0,true) } }
             let locked = s.running != "" || s.waiting || s.starting || s.loading || offline
             let right = v.width()-(pane-own)/2.0
-            model_trigger(s,mut v,ground,locked,compact,above,right)
+            // What is left of the row for the name of the model, beside the clip and the send button.
+            let room = own-(if s.running != "" { 168.0 } else { 132.0 })-(if offline { 80.0 } else { 0.0 })
+            if !s.efforts().is_empty() { room -= v.measure_text(effort_words(s.effort()).0,font(13.0,0))+16.0 }
+            model_trigger(s,mut v,ground,locked,room,above,right)
             if !s.efforts().is_empty() { effort_trigger(s,mut v,ground,locked,above,right) }
             if offline {
-                if compact { glyph(mut v,ground,"reconnect","refresh-ccw","Reconnect",false,.Reconnect) }
-                else { quiet(mut v,ground,"reconnect","Reconnect",.Reconnect) }
+                quiet(mut v,ground,"reconnect","Reconnect",.Reconnect)
             }
             if s.usage.stopped() { quiet(mut v,ground,"limits","Limits",.Settings(.Usage)) }
             if s.running != "" { round(mut v,ground,"stop","square","Stop",false,.Interrupt,true) }
@@ -94,9 +96,9 @@ priv fn attached(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) -> f32 {
 
 priv fn extra_card(mut v: ui.View<Msg>, p: Paint, key: str, width: f32, what: (str,str,str), move remove: Msg) {
     let (picture,name,kind) = what
-    let style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.rim), border_w: 1.0, radius: 10.0 })
+    let style = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.rim), border_w: 1.0, radius: 10.0 })
     v.row(key,ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 7.0, right: 6.0 }, style }) { mut v =>
-        tile(mut v,p.on(p.panel),"tile",picture)
+        tile(mut v,p.on(p.bg),"tile",picture)
         v.col("text",ui.Box { gap: 2.0 }) { mut v =>
             caption(mut v,"name",name,p.text,13.0,2,true)
             caption(mut v,"kind",kind,p.dim,13.0,0,true)
@@ -114,7 +116,7 @@ priv fn remove_button(mut v: ui.View<Msg>, p: Paint, name: str, move msg: Msg) {
 }
 
 /// The field for one line of the message, with the other lines around it. Returns their height.
-priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, compact: bool, first: bool, ready: bool, picking: bool) -> f32 {
+priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, width: f32, first: bool, ready: bool, picking: bool) -> f32 {
     let before = std.text.count(s.previous_lines,"\n")
     let after = std.text.count(s.following_lines,"\n")
     let total = before+1+after
@@ -122,7 +124,7 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, comp
     let end = std.num.min(total,from+DRAFT_LINES)
     let least: u64 = if landing { 2 } else { 1 }
     let tall = std.num.max(end-from,least).to_f32()*DRAFT_LINE+14.0+if total > DRAFT_LINES { 24.0 } else { 0.0 }
-    let side: f32 = if landing { 19.0 } else { 14.0 }
+    let side: f32 = 19.0
     let inset = ui.Insets.xy(side,0.0)
     v.spacer("top",.Fill,.Fixed { pt: 6.0 })
     if total > DRAFT_LINES {
@@ -143,7 +145,9 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, comp
         bg: .Some(p.input), color: .Some(if s.draft.value == "" { p.faint } else { p.text }), border_w: 0.0,
         caret_ink: .Some(p.accent), font: font(15.0,0), pad: inset,
     })
-    v.text_field("draft",s.draft_hint(landing,compact || first),s.draft,ui.FieldSpec { h: .Fixed { pt: DRAFT_LINE }, style: ink, font: .Some(font(15.0,0)) },Msg.Draft)
+    let hint = s.draft_hint(landing,first)
+    if v.measure_text(hint,font(15.0,0)) > width-2.0*side-4.0 { hint = s.draft_hint(landing,true) }
+    v.text_field("draft",hint,s.draft,ui.FieldSpec { h: .Fixed { pt: DRAFT_LINE }, style: ink, font: .Some(font(15.0,0)) },Msg.Draft)
     v.on_key(.Enter,ui.Mods { shift: true },.InsertLine)
     // The field itself would turn the line breaks of the clipboard into spaces.
     v.on_key(.Char { ch: 'v' },ui.Mods { cmd: true },.PasteLines)
@@ -191,10 +195,10 @@ priv fn other_line(mut v: ui.View<Msg>, p: Paint, n: u64, text: str, inset: ui.I
     if text == "" { v.decorative() }
 }
 
-priv fn State.draft_hint(s: State, landing: bool, compact: bool) -> str {
+priv fn State.draft_hint(s: State, landing: bool, short: bool) -> str {
     if s.active != "" && s.ready_once && s.link is .Starting { return "Keep writing while reconnecting…" }
     if s.active != "" && s.link is .Offline { return "Send a message to reconnect…" }
-    if compact { return if landing { "Ask anything…" } else { "Reply…" } }
+    if short { return if landing { "Ask anything…" } else { "Reply…" } }
     if landing { "Ask anything, @ for skills or / for commands" } else { "Reply, @ for skills or / for commands" }
 }
 
@@ -209,14 +213,14 @@ priv fn trigger_style(mut v: ui.View<Msg>, p: Paint, open: bool, off: bool) -> u
     })
 }
 
-priv fn model_trigger(s: State, mut v: ui.View<Msg>, p: Paint, off: bool, compact: bool, above: f32, right: f32) {
+priv fn model_trigger(s: State, mut v: ui.View<Msg>, p: Paint, off: bool, room: f32, above: f32, right: f32) {
     let name = s.model_label()
     let open = s.popup.key == "composer-model"
     let ink = if off || name == "" { p.dim } else { p.text }
     let style = trigger_style(mut v,p,open,off)
-    v.row("model",ui.Box { w: .Hug, max_w: if compact { 128.0 } else { 212.0 }, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0,0.0), style }) { mut v =>
+    v.row("model",ui.Box { w: .Hug, max_w: std.num.clamp(room,72.0,212.0), h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0,0.0), style }) { mut v =>
         if !off { v.on_click(.Popup(.Close)) }
-        caption(mut v,"name",if name == "" { "Select model" } else { shorten(name,if compact { 13 } else { 28 }) },ink,13.0,0,false)
+        caption(mut v,"name",if name == "" { "Select model" } else { fitted(mut v,name,font(13.0,0),std.num.clamp(room,72.0,212.0)-28.0) },ink,13.0,0,false)
         symbol(mut v,"chevron","chevron-down",12.0,p.dim)
     }
     v.describe(if off { ui.DISABLED } else if open { ui.EXPANDED } else { 0u8 },"")
@@ -233,6 +237,15 @@ priv fn effort_trigger(s: State, mut v: ui.View<Msg>, p: Paint, off: bool, above
     }
     v.describe(if off { ui.DISABLED } else if open { ui.EXPANDED } else { 0u8 },"")
     if !off { opens_popup(mut v) { at => Popup { key: "composer-effort", at: over_card(at,above,right), card: .Effort, width: EFFORT_WIDTH, right: true } } }
+}
+
+/// As much of a name as fits into `room`.
+priv fn fitted(mut v: ui.View<Msg>, name: str, face: ui.Font, room: f32) -> str {
+    let name = shorten(name,120)
+    if v.measure_text(name,face) <= room { return name }
+    let to = name.len()
+    while to > 0 && v.measure_text("${name[..to].trim()}…",face) > room { to = name.floor_char_boundary(to-1) }
+    "${name[..to].trim()}…"
 }
 
 /// A word that is a button.

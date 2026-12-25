@@ -84,6 +84,7 @@ struct State {
     word: WordView = WordView {},
     pdf: PdfView = PdfView {},
     shots_of_text: TextShots = TextShots {},
+    opening: Opening = Opening {},
     reading: Option<ReadMessage> = .None,
     copy_request: Option<str> = .None,
     saving: Option<SaveRequest> = .None,
@@ -207,7 +208,7 @@ enum Effect {
 }
 
 enum Msg {
-    Word(WordAction), Pdf(PdfAction), Reading(TextAction), Picture(PictureAction),
+    Word(WordAction), Pdf(PdfAction), Reading(TextAction), Picture(PictureAction), StopOpening,
     Window(WindowAction),
     Popup(PopupAction), Chrome(ChromeAction), Rail(RailAction), File(FileAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
@@ -296,6 +297,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Pdf(action) => s.pdf_action(move action)
         .Reading(action) => s.text_action(move action)
         .Picture(action) => s.picture_action(action)
+        .StopOpening => s.stop_opening()
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
         .Chrome(action) => s.chrome_action(move action)
         .Window(action) => s.window_action(move action)

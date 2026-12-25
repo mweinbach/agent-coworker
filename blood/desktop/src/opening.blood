@@ -1,0 +1,45 @@
+/// The notice that a large file is still opening, with a way to stop that. As Rust's `views/preview/opening.rs`.
+namespace desktop
+
+/// Most files are open before anyone would read a notice.
+priv const QUIET_MS: u64 = 400
+
+/// The file that opens. `since` is when that was first seen, in thousandths of a second.
+struct Opening { name: str = "", stamp: u64 = 0, since: u64 = 0, is_shown: bool = false, is_here: bool = false }
+
+/// Looks whether the notice has to come, change or go. True if so.
+fn State.opening_turn(mut s: State, now: u64) -> bool {
+    let was_shown = s.opening.is_shown
+    if !s.browser.busy { s.opening.is_shown = false; s.opening.stamp = 0; return was_shown }
+    if s.opening.stamp != s.browser.stamp { s.opening.stamp = s.browser.stamp; s.opening.since = now; s.opening.is_shown = false; return was_shown }
+    // The server gives a file in one piece. After that the worker reads it.
+    let is_here = !s.pending.keys_cloned().any(|id| s.pending.get_view(id) is .Some(q) && q.method == "fs/preview")
+    let is_changed = is_here != s.opening.is_here
+    s.opening.is_here = is_here
+    s.opening.is_shown = now.saturating_sub(s.opening.since) >= QUIET_MS
+    s.opening.is_shown != was_shown || (was_shown && is_changed)
+}
+
+/// Forgets the file. What still comes of it is about an old number.
+fn State.stop_opening(mut s: State) {
+    if s.pdf.opening is .Some(file) { s.pdf.jobs.push(PdfJob { doc: file.id, ask: .Close }) }
+    s.pdf.opening = .None
+    s.serial += 1
+    s.browser.stamp = s.serial
+    s.browser.busy = false
+    s.opening = Opening {}
+    s.stop_reloading()
+}
+
+fn opening_card(o: Opening, mut v: ui.View<Msg>, p: Paint) {
+    let frame = floating(mut v,p)
+    let q = p.on(p.popup)
+    v.row("opening",ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+        symbol(mut v,"icon","info",16.0,hue(q,.Info))
+        v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+            paragraph(mut v,"title","Opening ${shorten(o.name,120)}",q.text,14.0,1)
+            paragraph(mut v,"about",if o.is_here { "Almost done" } else { "This can take a moment" },q.dim,13.0)
+        }
+        action(mut v,q,"cancel","Cancel",.Soft,.StopOpening)
+    }
+}

@@ -220,6 +220,7 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
 
 priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
     let dirty = s.tick(now)
+    if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
     s.feed.settle()
     let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }

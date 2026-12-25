@@ -238,9 +238,10 @@ fn seconds_of(stamp: str) -> u64 {
 /// The notices, newest at the bottom.
 fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let plain = s.shows_toasts() && (s.error != "" || s.info != "")
-    if s.chrome.toasts.is_empty() && !plain { return }
+    if s.chrome.toasts.is_empty() && !plain && !s.opening.is_shown { return }
     v.col("toasts",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
         for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p) }
+        if s.opening.is_shown { opening_card(s.opening,mut v,p) }
         if plain { message_card(s,mut v,p) }
     }
 }

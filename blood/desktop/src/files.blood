@@ -86,6 +86,7 @@ fn State.fetch_file(mut s: State, full: str) {
     s.pending.insert(id.clone(),Pending { method: "fs/preview", value: full.clone(), stamp: s.serial })
     s.effects.push(.File { id, path: "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_READ}" })
     s.browser.stamp = s.serial
+    s.opening.name = std.path.file_name(full) ?? ""
     s.browser.busy = true
 }
 

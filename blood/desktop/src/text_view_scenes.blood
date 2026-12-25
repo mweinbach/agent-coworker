@@ -11,6 +11,7 @@ text-context
 text-binary
 picture-fit
 picture-zoomed
+opening-file
 """
 
 priv const SAMPLE_PICTURE: str = """
@@ -101,7 +102,7 @@ fn State.text_scene(mut s: State, name: str) -> bool {
     let (file,body): (str,str) = match name {
         "text-markdown" | "text-find" => ("Launch notes.md",sample_notes())
         "text-tables" => ("Suppliers.md",sample_tables())
-        "text-source" | "text-context" => ("src/words.rs",sample_source())
+        "text-source" | "text-context" | "opening-file" => ("src/words.rs",sample_source())
         "text-plain" => ("Notes.txt","Call the landlord about the keys.\n\nThe painter comes on Tuesday at nine. Leave the back door open, put the furniture in the middle of the room and cover it with the sheets from the cellar.\n\n\tone\ttwo\tthree\n")
         "text-binary" => ("archive.bin","PK\u{0}\u{1}")
         _ => ("Hours.svg",SAMPLE_PICTURE)
@@ -114,6 +115,7 @@ fn State.text_scene(mut s: State, name: str) -> bool {
             s.act(.Reading(.All))
             s.popup = Popup { key: "context text", at: ui.Rect.new(420.0,260.0,0.0,0.0), items: text_context(s.preview.text,0.0,0.0) }
         }
+        "opening-file" => s.opening = Opening { name: "Budget 2026.xlsx", is_shown: true }
         _ => {}
     }
     true

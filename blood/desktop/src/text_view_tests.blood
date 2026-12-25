@@ -205,3 +205,18 @@ test "a picture fits its pane, zooms around the pointer and stays in reach" {
         assert s.preview.picture_share() == 0.5 && s.preview.look.x == 0.0
     }
 }
+
+test "a slow file says so after a moment, and stopping it drops what still comes" {
+    let s = fixture("scene")
+    s.link = .Open
+    s.open_file("Slow.md")
+    assert !s.opening_turn(1000) && !s.opening_turn(1300) && s.opening_turn(1400)
+    assert s.opening.is_shown && s.opening.name == "Slow.md"
+    let stamp = s.browser.stamp
+    s.act(.StopOpening)
+    assert !s.browser.busy && !s.opening.is_shown
+    s.accept_job(.Document { stamp, result: try document(std.path.join(s.root,"Slow.md"),std.bytes.of_str("late")) })
+    assert s.preview.path == ""
+    s.open_file("Other.md")
+    assert s.browser.busy && s.error == ""
+}

@@ -21,10 +21,30 @@ fn Paint.small(p: Paint, ink: ui.Color) -> Type { Type { size: 14.0, height: 21.
 
 fn Type.font(t: Type) -> ui.Font { ui.Font { line_height: t.height, trim_line_height: false, ..ui.Font.sized(t.size,t.face) } }
 
-/// A paragraph in one style.
+/// A paragraph in one style. macOS draws wrapped text with the pitch of the font, whatever the line height says, so the
+/// box must not measure with it. Where the width is known, [[set_text]] has the right pitch.
 fn passage(mut v: ui.View<Msg>, key: str, text: str, t: Type) {
-    let style = v.style(ui.Style { color: .Some(t.ink), font: t.font() })
-    v.text_box(key,text,.Fill,.Hug,style)
+    v.col(key,ui.Box { min_h: t.height, justify: .Center }) { mut v =>
+        v.text_box("text",text,.Fill,.Hug,v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(t.size,t.face) }))
+    }
+}
+
+/// More lines than this are one text, which draws faster.
+priv const SET_LINES: u64 = 240
+
+/// A paragraph in one style, `width` wide, line by line.
+fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
+    if text.len() > 24576 { passage(mut v,key,text,t); return }
+    let spans: Vec<Span> = [Span { text: text.clone() }]
+    let lines = set_lines(mut v,spans,t,width)
+    if lines.len() > SET_LINES { passage(mut v,key,text,t); return }
+    let style = v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(t.size,t.face), text_trim: .Cap, skip_text_measure: true })
+    v.col(key,ui.Box {}) { mut v =>
+        for i in 0..lines.len() {
+            let words = if lines[i].is_empty() { " " } else { text[lines[i][0].from..lines[i][lines[i].len()-1].to].clone() }
+            v.text_box("$i",words,.Fill,.Fixed { pt: t.height },style)
+        }
+    }
 }
 
 /// What a press on a link does.
@@ -109,7 +129,7 @@ priv fn fitting(mut v: ui.View<Msg>, text: str, from: u64, to: u64, font: ui.Fon
 fn flow(mut v: ui.View<Msg>, p: Paint, key: str, spans: Vec<Span>, t: Type, width: f32) {
     if spans.len() == 1 && spans[0].link == "" && !spans[0].code && !spans[0].math && !spans[0].strike {
         let s = spans[0]
-        passage(mut v,key,s.text,Type { face: if s.bold { ui.FACE_SEMIBOLD } else if s.italic { FACE_ITALIC } else { t.face }, ink: if s.tint == .None { t.ink } else { p.tinted(s.tint) }, ..t })
+        set_text(mut v,key,s.text,Type { face: if s.bold { ui.FACE_SEMIBOLD } else if s.italic { FACE_ITALIC } else { t.face }, ink: if s.tint == .None { t.ink } else { p.tinted(s.tint) }, ..t },width)
         return
     }
     let lines = set_lines(mut v,spans,t,width)
@@ -171,7 +191,7 @@ fn prose(s: State, mut v: ui.View<Msg>, p: Paint, blocks: Vec<Block>, from: u64,
 }
 
 fn prose_block(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: Prose, t: Type) {
-    let indent = if b.kind is .Heading { 0.0 } else { std.num.min(b.level,8).to_f32()*22.0 }
+    let indent = if b.kind is .Heading { 0.0 } else { std.num.min(b.level,8).to_f32()*26.0 }
     let room = std.num.max(40.0,how.width-indent-if b.quoted { 14.5 } else { 0.0 })
     let t = if b.quoted { Type { ink: p.dim, ..t } } else { t }
     if b.quoted {
@@ -183,7 +203,7 @@ fn prose_block(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: 
     }
     if b.mark == "" && !(b.kind is .Check) && indent == 0.0 { block_body(s,mut v,p,b,at,how,t); return }
     v.row("item",ui.Box {}) { mut v =>
-        v.row("mark",ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: t.height }, align: .Center, justify: .End, pad: ui.Insets { right: 8.0 } }) { mut v =>
+        v.row("mark",ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: t.height }, align: .Center, justify: .End, pad: ui.Insets { right: 10.0 } }) { mut v =>
             if b.kind is .Check { check_mark(mut v,p,b.done) }
             else if b.mark == "•" { v.rect("dot",ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(p.dim), corners: .Circle }) }) }
             else if b.mark != "" { caption(mut v,"number",b.mark,p.dim,t.size,0,false) }
@@ -339,6 +359,13 @@ fn fit_columns(mut wide: Vec<f32>, room: f32) {
 }
 
 /// A quiet button that says for a moment that it copied.
+/// How wide spans are in one line.
+fn natural_width(mut v: ui.View<Msg>, spans: Vec<Span>, t: Type) -> f32 {
+    let sum: f32 = 0.0
+    for s in spans { sum += v.measure_text(s.text,s.font(t)) }
+    sum
+}
+
 fn copy_chip(mut v: ui.View<Msg>, p: Paint, key: str, label: str, copied: bool, move msg: Msg) {
     let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0 })
     v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(7.0,0.0) }) { mut v =>

@@ -1,0 +1,425 @@
+/// The activity of a turn between its messages, as `crates/cowork-desktop/src/views/chat/activity.rs` draws it: one
+/// quiet line for neighbouring thoughts and steps ("Read 8 files, ran a command, 1 failed"), which opens to a card with
+/// a cell for each. A step opens in place to its command, change or data.
+namespace desktop
+
+/// The size of these lines.
+fn Paint.trace(p: Paint, ink: ui.Color) -> Type { Type { height: 22.0, ink } }
+
+/// The words of one line: what was done, to what, how it went and how many lines changed.
+struct TraceLine { verb: str, object: str = "", after: str = "", status: str = "", added: u64 = 0, removed: u64 = 0 }
+
+/// The start of a text that fits in `room`.
+fn clip_line(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    let short = shorten(text,600)
+    if v.measure_text(short,font) <= room { return short }
+    let lo: u64 = 0
+    let hi = short.len()
+    while lo < hi {
+        let mid = lo+(hi-lo+1)/2
+        if v.measure_text("${short[..short.floor_char_boundary(mid)]}…",font) <= room { lo = mid } else { hi = mid-1 }
+    }
+    "${short[..short.floor_char_boundary(lo)]}…"
+}
+
+/// Only the longest text gives way when the line runs out of room.
+priv fn trace_words(mut v: ui.View<Msg>, p: Paint, line: TraceLine, room: f32) {
+    let font = p.trace(p.dim).font()
+    let rest: Vec<(str,str,ui.Color)> = []
+    if line.after != "" { rest.push(("meta",line.after.clone(),p.dim)) }
+    if line.status != "" { rest.push(("status",line.status.clone(),p.danger)) }
+    if line.added > 0 { rest.push(("added","+${line.added}",p.green)) }
+    if line.removed > 0 { rest.push(("removed","−${line.removed}",p.danger)) }
+    let left = room
+    for (_,word,_) in rest { left -= v.measure_text(word,font)+7.0 }
+    if line.object == "" { words(mut v,"verb",clip_line(mut v,line.verb,font,left),p.dim) }
+    else {
+        words(mut v,"verb",line.verb,p.dim)
+        words(mut v,"object",clip_line(mut v,line.object,font,std.num.max(40.0,left-v.measure_text(line.verb,font)-7.0)),p.text)
+    }
+    for (key,word,ink) in rest { words(mut v,key,word,ink) }
+}
+
+priv fn words(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) { caption(mut v,key,text,ink,15.0,0,false) }
+
+/// The three dots of a turn that works. Each goes round a small circle, a little behind the one before it.
+fn working_dots(mut v: ui.View<Msg>, p: Paint) {
+    v.canvas_static("dots",ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+        for i in 0..3 {
+            let x = 4.6+5.4*i.to_f32()
+            let from = -0.68*i.to_f32()
+            c.arc(ui.canvas.Pt.new(x,10.0),1.7,from,from+0.02,ui.canvas.StrokeStyle { width: 3.8, ink: ui.Color.mix_srgb(p.bg,p.accent,0.85), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 5.1 } })
+        }
+    }
+}
+
+/// Before the first step or word of an answer.
+fn working_row(mut v: ui.View<Msg>, p: Paint) {
+    v.row("working",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        working_dots(mut v,p)
+        words(mut v,"word","Working",p.dim)
+    }
+}
+
+/// The group that starts in row `head`, `width` wide.
+fn turn_activity(s: State, mut v: ui.View<Msg>, p: Paint, head: u64, width: f32) {
+    let row = s.feed.rows[head]
+    let g = row.group
+    if g.count == 0 { return }
+    let live = s.running != "" && s.feed.last() is .Some(last) && last == g.last
+    let open = s.feed.is_open(head)
+    let line = group_line(s,head,live)
+    let can_retry = !live && !(g.retry is .None) && s.can_retry_tool()
+    let room = width-(if live { 30.0 } else { 0.0 })-21.0-if can_retry { 86.0 } else { 0.0 }
+    v.row("head",ui.Box { align: .Center, h: .Fixed { pt: 26.0 }, gap: 10.0 }) { mut v =>
+        if live { working_dots(mut v,p) }
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0 })
+        v.row("line",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0, style }) { mut v =>
+            v.on_click(.Chat(.Group(head)))
+            trace_words(mut v,p,line,room)
+            symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
+        }
+        if can_retry && g.retry is .Some(at) {
+            v.space()
+            let key = RowKey { index: at, gen: s.generation, turn: s.feed.rows[at].turn.clone(), item: s.feed.rows[at].item.clone() }
+            small_button(mut v,p,"retry","rotate-ccw","Retry",.RetryTool(move key))
+        }
+    }
+    if !open { return }
+    spacer(mut v,"gap",8.0)
+    v.row("body",ui.Box {}) { mut v =>
+        if live { v.spacer("slot",.Fixed { pt: 30.0 },.Fixed { pt: 1.0 }) }
+        let wide = if live { width-30.0 } else { width }
+        let style = v.style(ui.Style { radius: 12.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })
+        v.col("card",ui.Box { style }) { mut v =>
+            for i in head..std.num.min(s.feed.rows.len(),g.last+1) {
+                let r = s.feed.rows[i]
+                if r.head != head || r.hidden { continue }
+                if i > head { hairline(mut v,"rule-$i",p) }
+                v.col_ix(i,ui.Box {}) { mut v => if r.step is .Some(step) { step_cell(s,mut v,p,r,step,i,wide) } else { thought(s,mut v,p,r,i,wide,g.count == 1) } }
+            }
+            if live {
+                hairline(mut v,"rule-live",p)
+                v.row("now",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+                    v.canvas_static("wheel",ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                        c.arc(ui.canvas.Pt.new(7.0,7.0),5.5,0.0,4.4,ui.canvas.StrokeStyle { width: 1.6, ink: p.dim, caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.0 } })
+                    }
+                    let (phrase,time) = s.feed.doing(head)
+                    words(mut v,"phrase",if time == "" { "$phrase…" } else { "$phrase… $time" },p.dim)
+                }
+            }
+        }
+    }
+}
+
+/// What a running group does now, and for how long.
+priv fn Feed.doing(f: Feed, head: u64) -> (str,str) {
+    let i = f.rows[head].group.last+1
+    while i > head {
+        i -= 1
+        if f.rows[i].step is .Some(step) && f.rows[i].head == head && step.state is .Running | .Waiting { return (step.phrase(),f.since(f.rows[i].began)) }
+    }
+    ("Thinking","")
+}
+
+priv fn Feed.since(f: Feed, began: u64) -> str { if began == 0 || f.now <= began { "" } else { short_time((f.now-began)*1000) } }
+
+priv fn group_line(s: State, head: u64, live: bool) -> TraceLine {
+    let g = s.feed.rows[head].group
+    if live {
+        let (phrase,time) = s.feed.doing(head)
+        return TraceLine { verb: move phrase, after: if time == "" { s.feed.since(s.feed.turn_began) } else { move time }, added: g.added, removed: g.removed }
+    }
+    if g.tools == 0 {
+        for i in head..std.num.min(s.feed.rows.len(),g.last+1) {
+            if s.feed.rows[i].head != head { continue }
+            let text = thought_line(s.feed.rows[i])
+            if text != "" { return TraceLine { verb: move text } }
+        }
+        return TraceLine { verb: "Thought" }
+    }
+    if g.tools == 1 && s.feed.rows[g.only].step is .Some(step) { return step_line(step) }
+    TraceLine { verb: g.sentence.clone(), added: g.added, removed: g.removed }
+}
+
+priv fn step_line(step: Step) -> TraceLine {
+    TraceLine {
+        verb: step.verb(), object: step.object.clone(), added: step.added, removed: step.removed,
+        status: match step.state { .Failed => "Failed", .Denied => "Denied", .Waiting => "Review", _ => "" },
+    }
+}
+
+/// The first line of a thought, without its marks.
+priv fn thought_line(row: Row) -> str {
+    let text = first_line(shorten(row.text.trim(),1200)).clone()
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) == '#' { from += 1 }
+    text[from..].trim().replace("**","").replace("__","")
+}
+
+priv fn cell_head(mut v: ui.View<Msg>, p: Paint, move msg: Msg, open: bool, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) })
+    v.row("head",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 7.0, style, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        body(mut v)
+        v.space()
+        symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
+    }
+}
+
+priv fn thought(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, at: u64, width: f32, alone: bool) {
+    let plain = alone || !row.finalized || row.text.len() <= 400
+    let open = plain || row.fold.open(false)
+    if !plain {
+        cell_head(mut v,p,.Chat(.Step(at)),open) { mut v =>
+            words(mut v,"line",if open { "Thinking" } else { clip_line(mut v,thought_line(row),p.trace(p.dim).font(),width-52.0) },p.dim)
+        }
+        if !open { return }
+    }
+    v.col("text",ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top: if plain { 8.0 } else { 2.0 }, bottom: if plain { 8.0 } else { 12.0 } } }) { mut v =>
+        let key = RowKey { index: at, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
+        let settled = std.num.min(row.blocks.len(),MAX_BLOCKS)
+        if settled == 0 && row.tail.is_empty() { passage(mut v,"empty",if row.text.trim() == "" { "Thinking" } else { shorten(row.text,8192) },p.trace(p.dim)); return }
+        prose(s,mut v,p,row.blocks,0,settled,Prose { width: width-24.0, key: key.clone() },p.trace(p.dim))
+        if !row.tail.is_empty() && settled < MAX_BLOCKS { prose(s,mut v,p,row.tail,0,row.tail.len(),Prose { width: width-24.0, key: move key, first: settled, live: true },p.trace(p.dim)) }
+    }
+}
+
+priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step, at: u64, width: f32) {
+    let open = row.fold.open(row.starts_open())
+    cell_head(mut v,p,.Chat(.Step(at)),open) { mut v => trace_words(mut v,p,step_line(step),width-52.0) }
+    if !open { return }
+    let .Some(d) = step.detail else { return }
+    let key = RowKey { index: at, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
+    let wide = width-24.0
+    let mono = Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.text }
+    v.col("detail",ui.Box { gap: 10.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 2.0, bottom: 12.0 } }) { mut v =>
+        if step.error != "" {
+            v.row("error",ui.Box { gap: 8.0 }) { mut v =>
+                v.col("icon",ui.Box { w: .Hug, pad: ui.Insets { top: 3.0 } }) { mut v => symbol(mut v,"alert","triangle-alert",14.0,p.danger) }
+                set_text(mut v,"words",step.error,p.trace(p.danger),wide-22.0)
+            }
+        }
+        if d.command != "" { command_block(mut v,p,d.command,wide) }
+        if d.output != "" { v.scroll("output",ui.Box { max_h: 420.0 }) { mut v => set_text(mut v,"text",d.output,Type { ink: p.dim, ..mono },wide) } }
+        if d.meta != "" { passage(mut v,"meta",d.meta,Type { size: 12.5, height: 18.0, ink: p.dim }) }
+        if d.path != "" { set_text(mut v,"path",d.path,p.trace(p.text),wide) }
+        if d.code_text != "" { code_panel(s,mut v,p,"code",d,key,wide) }
+        if !d.facts.is_empty() {
+            v.col("facts",ui.Box { gap: 6.0 }) { mut v =>
+                for i in 0..d.facts.len() {
+                    let (label,value) = d.facts[i]
+                    v.row_ix(i,ui.Box { gap: 12.0 }) { mut v =>
+                        let style = v.style(ui.Style { color: .Some(p.dim), font: p.trace(p.dim).font() })
+                        v.text_box("label",label,.Fixed { pt: 104.0 },.Hug,style)
+                        set_text(mut v,"value",value,Type { height: 22.0, ..mono },wide-116.0)
+                    }
+                }
+            }
+        }
+        if !step.pictures.is_empty() { trace_pictures(s,mut v,p,step.pictures,wide) }
+        if step.cut { line(mut v,"Output truncated",p.warning,12.5) }
+        if !d.patch.is_empty() { change_view(mut v,p,d,step.split,at,wide) }
+        if step.raw { code_panel(s,mut v,p,"raw",d,key,wide) }
+        else { v.row("json",ui.Box { h: .Fixed { pt: 24.0 } }) { mut v => quiet_button(mut v,p,"show","Show raw JSON",.Chat(.Raw(at))) } }
+    }
+}
+
+/// A small button without a face, flush with the text above it.
+fn quiet_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.dim), hover_color: .Some(p.text), font: ui.Font.sized(12.5,1), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(6.0,0.0) })
+    v.button_box(key,label,.Hug,.Fixed { pt: 24.0 },style,move msg)
+}
+
+/// A soft button of 26 points, with an icon when `icon` names one.
+fn small_button(mut v: ui.View<Msg>, p: Paint, key: str, icon: str, label: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.edge_strong), pressed_bg: .Some(p.pressed), radius: 6.0 })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        if icon != "" { symbol(mut v,"icon",icon,12.0,p.text) }
+        caption(mut v,"label",label,p.text,12.5,1,false)
+    }
+}
+
+fn command_block(mut v: ui.View<Msg>, p: Paint, command: str, width: f32) {
+    let style = v.style(ui.Style { radius: 10.0, border: .Some(p.edge), border_w: 1.0 })
+    v.row("command",ui.Box { style, gap: 8.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+        let mono = Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.text }
+        let mark = v.style(ui.Style { color: .Some(p.dim), font: mono.font() })
+        v.text_box("prompt","$$",.Hug,.Hug,mark)
+        let lines = shell_lines(shorten(command,8192))
+        v.col("lines",ui.Box {}) { mut v =>
+            for i in 0..std.num.min(lines.len(),200) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !lines[i].is_empty() { flow(mut v,p,"line",lines[i],mono,width-46.0) } } }
+        }
+    }
+}
+
+/// The words of a shell command: what runs, its arguments, variables and comments.
+priv fn shell_lines(command: str) -> Vec<Vec<Span>> {
+    let lines: Vec<Vec<Span>> = []
+    let first = true
+    let quote: u8 = 0
+    for text in command.lines() {
+        let row: Vec<Span> = []
+        let at: u64 = 0
+        while at < text.len() {
+            let from = at
+            let b = text.byte(at)
+            if quote == 0 && b == ' ' { while at < text.len() && text.byte(at) == ' ' { at += 1 }; row.push(Span { text: text[from..at].clone(), code: true }); continue }
+            if quote == 0 && b == '#' { row.push(Span { text: text[from..].clone(), code: true, tint: .Comment }); break }
+            if quote == 0 && (b == '|' || b == '&' || b == ';' || b == '(' || b == ')') {
+                while at < text.len() && (text.byte(at) == b) { at += 1 }
+                row.push(Span { text: text[from..at].clone(), code: true })
+                first = true
+                continue
+            }
+            let quoted = quote != 0
+            while at < text.len() {
+                let c = text.byte(at)
+                if quote != 0 { if c == quote { quote = 0 } }
+                else if c == '"' || c == '\'' { quote = c; quoted = true }
+                else if c == ' ' || c == '|' || c == '&' || c == ';' || c == ')' { break }
+                at += 1
+            }
+            let word = text[from..at].clone()
+            let named = first && !quoted && word.contains("=")
+            let tint: Tint = if named || word.starts_with("$$") { .Type } else if first { .Call } else if !quoted && word.starts_with("-") { .None } else { .String }
+            row.push(Span { text: move word, code: true, tint })
+            if !named { first = false }
+        }
+        lines.push(move row)
+        if quote == 0 { first = !text.ends_with("\\") }
+    }
+    lines
+}
+
+/// The source or the data of a call, under a bar with its name and buttons.
+priv fn code_panel(s: State, mut v: ui.View<Msg>, p: Paint, key: str, d: Detail, row: RowKey, width: f32) {
+    let raw = key == "raw"
+    let style = v.style(ui.Style { radius: 10.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })
+    let mono = Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.text }
+    v.col(key,ui.Box { style }) { mut v =>
+        v.row("bar",ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
+            caption(mut v,"label",if raw { "Raw payload" } else { d.code_label },p.dim,12.5,0,true)
+            if raw { quiet_button(mut v,p,"hide","Hide raw JSON",.Chat(.Raw(row.index))) }
+            copy_chip(mut v,p,"copy",if raw { "Copy JSON" } else { "Copy code" },s.chat.copied == copy_name(row,.Some(if raw { 1 } else { 0 })),.Chat(.CopyStep { key: row.clone(), raw }))
+        }
+        hairline(mut v,"line",p)
+        v.scroll("scroll",ui.Box { max_h: if raw { 340.0 } else { 280.0 } }) { mut v =>
+            v.col("text",ui.Box { pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+                if raw { set_text(mut v,"code",d.raw,mono,width-26.0); return }
+                for i in 0..std.num.min(d.code.len(),TINTED_LINES) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !d.code[i].is_empty() { flow(mut v,p,"line",d.code[i],mono,width-26.0) } } }
+            }
+        }
+    }
+}
+
+/// A change to files, in one column or with the old text beside the new.
+priv fn change_view(mut v: ui.View<Msg>, p: Paint, d: Detail, split: bool, at: u64, width: f32) {
+    v.col("change",ui.Box { gap: 6.0 }) { mut v =>
+        v.row("bar",ui.Box { align: .Center, gap: 6.0, h: .Fixed { pt: 28.0 } }) { mut v =>
+            words(mut v,"files","${d.files} ${if d.files == 1 { "file changed" } else { "files changed" }}",p.dim)
+            v.space()
+            if split { quiet_button(mut v,p,"unified","Unified",.Chat(.Split(at,false))) } else { small_button(mut v,p,"unified","","Unified",.Chat(.Split(at,false))) }
+            if split { small_button(mut v,p,"split","","Split",.Chat(.Split(at,true))) } else { quiet_button(mut v,p,"split","Split",.Chat(.Split(at,true))) }
+        }
+        let style = v.style(ui.Style { radius: 10.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })
+        let mono = Type { size: 12.5, height: 19.0, face: ui.FACE_MONO, ink: p.text }
+        v.scroll("lines",ui.Box { max_h: 320.0, style }) { mut v =>
+            if split { split_lines(mut v,p,d.patch,mono,width-2.0); spacer(mut v,"end",3.0); return }
+            for i in 0..d.patch.len() { patch_row(mut v,p,i,d.patch[i],mono,width-2.0) }
+            spacer(mut v,"end",3.0)
+        }
+    }
+}
+
+priv fn patch_ink(p: Paint, kind: PatchKind) -> ui.Color { match kind { .Added => p.green, .Removed => p.danger, _ => p.dim } }
+
+priv fn patch_wash(p: Paint, kind: PatchKind) -> ui.Color {
+    match kind { .Added | .Removed => p.tint(patch_ink(p,kind),if p.dark { 0.16 } else { 0.12 }), .Hunk => p.soft, _ => ui.Color.clear() }
+}
+
+priv fn patch_row(mut v: ui.View<Msg>, p: Paint, i: u64, l: PatchLine, t: Type, width: f32) {
+    if l.kind == .File {
+        v.row_ix(i,ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 7.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v => symbol(mut v,"icon","file-code",13.0,p.dim); caption(mut v,"path",l.text,p.text,13.0,1,true) }
+        return
+    }
+    v.row_ix(i,ui.Box { style: fill(mut v,patch_wash(p,l.kind)), min_h: t.height, pad: ui.Insets { right: 8.0 } }) { mut v =>
+        if l.kind == .Hunk { v.col("text",ui.Box { pad: ui.Insets.xy(12.0,2.0) }) { mut v => passage(mut v,"line",l.text,Type { ink: p.dim, size: 12.0, ..t }) }; return }
+        line_number(mut v,p,"old",l.old,t)
+        line_number(mut v,p,"new",l.new,t)
+        sign(mut v,p,l.kind,t)
+        set_text(mut v,"line",l.text,t,width-102.0)
+    }
+}
+
+priv fn line_number(mut v: ui.View<Msg>, p: Paint, key: str, n: u64, t: Type) {
+    let style = v.style(ui.Style { color: .Some(p.faint), font: Type { size: 11.5, ..t }.font(), text_align: .Some(.Right) })
+    v.text_box(key,if n == 0 { " " } else { "$n" },.Fixed { pt: 36.0 },.Hug,style)
+}
+
+priv fn sign(mut v: ui.View<Msg>, p: Paint, kind: PatchKind, t: Type) {
+    let style = v.style(ui.Style { color: .Some(patch_ink(p,kind)), font: t.font(), text_align: .Some(.Center) })
+    v.text_box("sign",match kind { .Added => "+", .Removed => "−", _ => " " },.Fixed { pt: 22.0 },.Hug,style)
+}
+
+/// Removed lines at the left, beside the added lines that took their place.
+priv fn split_lines(mut v: ui.View<Msg>, p: Paint, lines: Vec<PatchLine>, t: Type, width: f32) {
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].kind is .File | .Hunk { patch_row(mut v,p,i,lines[i],t,width); i += 1; continue }
+        let old = i
+        while i < lines.len() && lines[i].kind == .Removed { i += 1 }
+        let new = i
+        while i < lines.len() && lines[i].kind == .Added { i += 1 }
+        let end = i
+        if old == end {
+            v.row_ix(i,ui.Box { min_h: t.height }) { mut v => half(mut v,p,"left",lines[i],true,t,width*0.5); half(mut v,p,"right",lines[i],false,t,width*0.5) }
+            i += 1
+            continue
+        }
+        for j in 0..std.num.max(new-old,end-new) {
+            v.row_ix(old+j,ui.Box { min_h: t.height }) { mut v =>
+                if old+j < new { half(mut v,p,"left",lines[old+j],true,t,width*0.5) } else { v.rect("left",ui.Box { h: .Fill, style: fill(mut v,p.soft) }) }
+                if new+j < end { half(mut v,p,"right",lines[new+j],false,t,width*0.5) } else { v.rect("right",ui.Box { h: .Fill, style: fill(mut v,p.soft) }) }
+            }
+        }
+    }
+}
+
+priv fn half(mut v: ui.View<Msg>, p: Paint, key: str, l: PatchLine, left: bool, t: Type, width: f32) {
+    v.row(key,ui.Box { h: .Fill, style: fill(mut v,patch_wash(p,l.kind)), pad: ui.Insets { right: 6.0 } }) { mut v =>
+        line_number(mut v,p,"number",if left { l.old } else { l.new },t)
+        sign(mut v,p,l.kind,t)
+        set_text(mut v,"line",l.text,t,width-64.0)
+    }
+}
+
+/// The pictures that a step read or found, at most 420 by 280.
+priv fn trace_pictures(s: State, mut v: ui.View<Msg>, p: Paint, pictures: Vec<Picture>, width: f32) {
+    gallery(s,mut v,p,pictures,std.num.min(420.0,width))
+}
+
+/// What a press in a group does.
+fn State.fold(mut s: State, at: u64, group: bool) {
+    if at >= s.feed.rows.len() { return }
+    if group {
+        let usual = s.feed.rows[at].group.failed || s.trace
+        s.feed.rows[at].group_fold.flip(usual)
+    } else {
+        let usual = s.feed.rows[at].step.is_some() && s.feed.rows[at].starts_open()
+        s.feed.rows[at].fold.flip(usual)
+    }
+    s.feed.prepare(s.feed.rows[at].head)
+    s.feed.version += 1
+}
+
+fn State.change_step(mut s: State, at: u64, raw: bool, split: bool) {
+    if at >= s.feed.rows.len() { return }
+    if s.feed.rows[at].step is .Some(step) {
+        let next = step.clone()
+        if raw { next.raw = !next.raw } else { next.split = split }
+        s.feed.rows[at].step = .Some(move next)
+        s.feed.version += 1
+    }
+}

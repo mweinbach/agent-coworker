@@ -5,6 +5,14 @@ const CHAT_SCENES: str = """
 prose
 prose-streaming
 charts
+chat-demo
+trace-collapsed
+trace-expanded
+trace-step
+trace-image
+trace-edit
+trace-live
+chat-failed
 """
 
 fn State.chat_scene(mut s: State, name: str) -> bool {
@@ -27,6 +35,12 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
             if name == "comparison" { s.act(.Chat(.Compare { key: RowKey { index: 1, gen: s.generation, turn: "a", item: "m" }, part: 0 })) }
         }
         "charts" => s.sample_chat("Release review","Chart kinds","Show me every kind of chart.",CHART_KINDS)
+        "chat-demo" | "trace-collapsed" | "trace-expanded" | "trace-step" | "trace-image" | "trace-edit" | "trace-live" => s.trace_scene(name)
+        "chat-failed" => {
+            s.sample_chat("","Broken build","Fix `cargo build` and\nsay what was wrong in `main.rs`.","I looked at the build.")
+            s.feed.record("a","p",.Checklist,"Plan","✓  Read the log\n›  Fix the import\n○  Build again\n","",true)
+            s.feed.record("a","e",.Failure,"Error","The model stopped answering. The provider returned status 529 with the text \"overloaded\" three times in a row, and the request was not sent again because the turn had already changed files in the project. Try again in a minute, or choose another model for this chat. See https://example.com/status for the current state.","overloaded",true)
+        }
         _ => return false
     }
     true

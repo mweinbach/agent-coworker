@@ -15,6 +15,10 @@ enum ChatAction {
     CopySeen(str),
     Chart(str,ChartEdit),
     Compare { key: RowKey, part: u64 }, EndCompare, Differences,
+    /// Opens or closes a group of steps, a step, and the data of one.
+    Group(u64), Step(u64), Raw(u64), Split(u64,bool),
+    CopyStep { key: RowKey, raw: bool },
+    RetryTurn(u64),
 }
 
 fn State.chat_action(mut s: State, move action: ChatAction) {
@@ -22,6 +26,15 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .CopySeen(name) => if s.chat.copied == name { s.chat.copied = "" }
         .Chart(key,edit) => s.chat.edit_chart(key,edit)
         .Compare { key, part } => s.open_comparison(key,part)
+        .Group(at) => s.fold(at,true)
+        .Step(at) => s.fold(at,false)
+        .Raw(at) => s.change_step(at,true,false)
+        .Split(at,on) => s.change_step(at,false,on)
+        .CopyStep { key, raw } => if s.same_row(key) && s.feed.rows[key.index].step is .Some(step) && step.detail is .Some(d) {
+            s.copy_request = .Some(if raw { d.raw.clone() } else { d.code_text.clone() })
+            s.chat.copied = copy_name(key,.Some(if raw { 1 } else { 0 }))
+        }
+        .RetryTurn(at) => s.retry_turn_at(at)
         .EndCompare => s.chat.comparison = .None
         .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }
     }
@@ -35,19 +48,20 @@ fn conversation(s: State, mut v: ui.View<Msg>, p: Paint, room: f32) {
     if s.feed.skipped { line(mut v,"The transcript reached its display limit.",p.dim,13.0) }
     v.list("transcript",ui.Box { h: .Fill, max_w: 768.0 },at) { mut v =>
         for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
-            v.col_ix(i,ui.Box { pad: ui.Insets.xy(0.0,8.0) }) { mut v =>
-                let row = s.feed.rows[i]
+            let row = s.feed.rows[i]
+            // A row that another one draws, or that nobody sees, takes no room.
+            if row.hidden && row.head == i && row.group.count == 0 || row.is_step() && (row.head != i || row.group.count == 0) { v.col_ix(i,ui.Box { h: .Fixed { pt: 0.0 } }) { mut _v => }; continue }
+            v.col_ix(i,ui.Box { pad: ui.Insets.xy(0.0,7.0) }) { mut v =>
+                if row.is_step() { turn_activity(s,mut v,p,i,width); return }
                 let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
-                message(s,row,i,mut v,p,Prose { width, key: move key },s.trace)
-                if row.retryable && s.can_retry_tool() {
-                    let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
-                    action(mut v,p,"retry-tool","Ask to retry",.Soft,.RetryTool(move key))
-                }
+                message(s,row,i,mut v,p,Prose { width, key: move key })
             }
+            // The whole message is what the pointer is over, so that its buttons show. The wheel stops at the first handler.
+            v.on_input(transcript_event)
         }
     }
     v.on_input(transcript_event)
-    if s.running != "" { line(mut v,"Working…",p.accent,13.0) }
+    if s.waits_for_words() { v.col("wait",ui.Box { max_w: 768.0 }) { mut v => working_row(mut v,p) } }
     if !s.feed.follow {
         v.row("follow",ui.Box { max_w: 768.0 }) { mut v =>
             if at.first != 0 { action(mut v,p,"earlier","Earlier messages",.Soft,.More) }
@@ -64,39 +78,32 @@ priv fn transcript_event(move e: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
-fn message(s: State, row: Row, ix: u64, mut v: ui.View<Msg>, p: Paint, how: Prose, trace: bool) {
-    let key = how.key
-    if row.role is .User { user_bubble(row,key,mut v,p,s.chat.copied); return }
-    if row.role is .Tool | .Reason {
-        action_icon(mut v,p,"details",if row.open != trace { "chevron-down" } else { "chevron-right" },row.label,.Muted,.Expand(ix))
-        if row.open == trace { return }
-        if row.details != "" { paragraph(mut v,"details",row.details,p.dim,13.0,2) }
-    } else if row.role is .Checklist | .Failure { line(mut v,row.label,p.accent,14.0,1) }
-    if row.blocks.is_empty() && row.tail.is_empty() {
-        passage(mut v,"body",shorten(row.text,8192),if row.role is .Failure { Type { ink: p.danger, ..p.body() } } else { p.body() })
-        view_actions(row,key,mut v,p)
-        return
+/// Whether a turn runs and nothing on the page shows it.
+priv fn State.waits_for_words(s: State) -> bool {
+    if s.running == "" { return false }
+    let .Some(i) = s.feed.last() else { return true }
+    !(s.feed.rows[i].is_step() || (s.feed.rows[i].role is .Agent && !s.feed.rows[i].finalized))
+}
+
+priv fn message(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, how: Prose) {
+    match row.role {
+        .User => { user_bubble(s,row,mut v,p,how); return }
+        .Failure => { failure_card(s,row,at,mut v,p,how.key,how.width); return }
+        .Checklist => { plan_card(row,mut v,p,how.width); return }
+        .Note => { note_row(row,mut v,p); return }
+        _ => {}
     }
-    let shown = std.num.min(row.blocks.len(),MAX_BLOCKS)
-    prose(s,mut v,p,row.blocks,0,shown,how,p.body())
-    if row.blocks.len() <= MAX_BLOCKS && !row.tail.is_empty() {
-        if shown > 0 { spacer(mut v,"gap-tail",10.0) }
-        prose(s,mut v,p,row.tail,0,std.num.min(row.tail.len(),MAX_BLOCKS),Prose { width: how.width, key: how.key.clone(), first: shown, live: true },p.body())
+    if row.blocks.is_empty() && row.tail.is_empty() { set_text(mut v,"body",shorten(row.text,8192),p.body(),how.width) }
+    else {
+        let shown = std.num.min(row.blocks.len(),MAX_BLOCKS)
+        prose(s,mut v,p,row.blocks,0,shown,how,p.body())
+        if row.blocks.len() <= MAX_BLOCKS && !row.tail.is_empty() {
+            if shown > 0 { spacer(mut v,"gap-tail",10.0) }
+            prose(s,mut v,p,row.tail,0,std.num.min(row.tail.len(),MAX_BLOCKS),Prose { width: how.width, key: how.key.clone(), first: shown, live: true },p.body())
+        }
     }
-    view_actions(row,key,mut v,p)
+    below_reply(s,row,at,mut v,p,how.key)
 }
 
 /// A reply with more blocks than this offers the rest in the reader, so that one row never slows down the list.
-priv const MAX_BLOCKS: u64 = 160
-
-/// What the user wrote, at the right and as wide as its text.
-priv fn user_bubble(row: Row, key: RowKey, mut v: ui.View<Msg>, p: Paint, copied: str) {
-    v.col("person",ui.Box { align: .End, gap: 4.0 }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(p.soft), radius: 16.0 })
-        v.col("bubble",ui.Box { w: .Hug, max_w: 580.0, style, pad: ui.Insets.xy(14.0,9.0) }) { mut v =>
-            let text = v.style(ui.Style { color: .Some(p.text), font: p.body().font() })
-            v.text_box("message",shorten(row.text,8192),.Hug,.Hug,text)
-        }
-        copy_chip(mut v,p,"copy","Copy",copied == copy_name(key,.None),.CopyText(key.clone()))
-    }
-}
+const MAX_BLOCKS: u64 = 160

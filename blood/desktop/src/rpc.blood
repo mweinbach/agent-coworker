@@ -349,7 +349,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             s.model = row.model.clone()
             s.provider = row.provider.clone()
             s.rename.set(row.title)
-            s.feed = Feed {}
+            s.feed = s.new_feed()
             s.start_token = ""
             s.screen = .Chat
             if p.method == "thread/start" {
@@ -370,7 +370,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 return
             }
             s.usage_snapshot(v,p.value)
-            let next = Feed {}
+            let next = s.new_feed()
             s.running = next.load(t,get(v,"coworkSnapshot"))
             s.feed = move next
             let seq = loose.count_at(v,"journalTailSeq") ?? loose.count_at(t,"lastEventSeq") ?? 0

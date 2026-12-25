@@ -1,0 +1,76 @@
+/// A long turn with every kind of step, as the scene `chat-demo` of the Rust desktop shows it.
+namespace desktop
+
+fn State.trace_scene(mut s: State, name: str) {
+    s.feed = s.new_feed()
+    s.title = "Rune UI parity audit"
+    for line in TRACE_STEPS.lines() { s.feed.item("a",std.json.Value.parse(line) ?? .Null,true) }
+    if name == "trace-live" {
+        s.running = "a"
+        s.feed.tick(1700000033,"a")
+        s.feed.record("a","m5",.Agent,"Cowork","Handing the shell and settings views to subagents.","",true)
+        for line in LIVE_STEPS.lines() { s.feed.item("a",std.json.Value.parse(line) ?? .Null,false) }
+        for i in 0..s.feed.rows.len() { if s.feed.rows[i].step is .Some(step) && step.state is .Running { s.feed.rows[i].began = 1700000000 } }
+        s.feed.now = 1700000033
+        s.toggle_row("tool-agent-live-0",true)
+        return
+    }
+    s.feed.record("a","m6",.Agent,"Cowork",TRACE_ANSWER,"",true)
+    if !(name is "chat-demo" | "trace-expanded" | "trace-step") { s.toggle_row("reason-spec",true) }
+    match name {
+        "trace-expanded" => s.toggle_row("tool-plan",false)
+        "trace-step" => { s.toggle_row("tool-ls",false); s.toggle_row("tool-plan",false) }
+        "trace-image" => { s.toggle_row("tool-read-img",true); s.toggle_row("tool-read-img",false) }
+        "trace-edit" => { s.toggle_row("reason-1",true); s.toggle_row("tool-write-mod",true); s.toggle_row("tool-diff-1",false) }
+        _ => {}
+    }
+}
+
+priv fn State.toggle_row(mut s: State, item: str, group: bool) {
+    for i in 0..s.feed.rows.len() { if s.feed.rows[i].item == item { s.act(.Chat(if group { .Group(i) } else { .Step(i) })); return } }
+}
+
+priv const TRACE_ANSWER: str = r#"### Theme Summary
+
+Updated primary controls to use warm semantic accent tokens:
+
+- `bg_contrast` now uses `tok.cta_bg` across light, dark, and high-contrast
+- `bg_icon_button_contrast` uses `tok.send_bg` for composer send
+
+```rust
+kit.c.bg_contrast = tok.cta_bg;
+```
+
+Review the pending command approval below to run tests."#
+
+priv const LIVE_STEPS: str = r#"{"id":"tool-agent-live-0","type":"toolCall","toolName":"spawn_agent","state":"running","args":{"agentId":"sub-shell-1","title":"Migrate shell views to primitives","prompt":"You are migrating one area of a Rust desktop app."},"result":{"agentId":"sub-shell-1"}}
+{"id":"tool-agent-live-1","type":"toolCall","toolName":"spawn_agent","state":"running","args":{"agentId":"sub-settings-1","prompt":"You are migrating one area of a Rust desktop app (Rune + rune_kit) onto a new base primitive library so the UI reads like the Claude desktop app."},"result":{"agentId":"sub-settings-1"}}"#
+
+priv const TRACE_STEPS: str = r##"{"id": "q", "type": "userMessage", "content": [{"type": "text", "text": "Review `theme.rs` and verify the patch diff."}]}
+{"id": "reason-spec", "type": "reasoning", "text": "I'm going to read the spec first."}
+{"id": "tool-read-spec", "type": "toolCall", "toolName": "read_file", "state": "completed", "args": {"path": "/tmp/cowork-demo/scratchpad/spec.md"}, "result": {"lines": 120}}
+{"id": "tool-ls", "type": "toolCall", "toolName": "bash", "state": "completed", "args": {"command": "ls -R /tmp/cowork-demo/scratchpad | head -50; wc -l crates/cowork-desktop/src/theme.rs crates/cowork-desktop/src/lib.rs"}, "result": {"stdout": "before\nref\nspec.md\n\n/tmp/cowork-demo/scratchpad/before:\nchat-demo.png\ndefault.png\nsettings.png\n\n/tmp/cowork-demo/scratchpad/ref:\n1-landing-sidebar.webp\n2-environment-popover.png\n3-account-menu.png\n  1342 crates/cowork-desktop/src/theme.rs\n  2243 crates/cowork-desktop/src/lib.rs", "exitCode": 0}}
+{"id": "reason-plan", "type": "reasoning", "text": "This is a large task, so I want a plan first. I need to read the reference images, the docs, `base.rs`, `theme.rs`, the settings primitives, the sidebar, the kit shell module, and the kit button components. I'll start with the reference images."}
+{"id": "tool-plan", "type": "toolCall", "toolName": "todo_write", "state": "failed", "args": {"todos": [{"content": "Read the reference images", "status": "in_progress"}, {"content": "Write views/base/trace.rs", "status": "pending"}, {"content": "Snapshot light and dark", "status": "pending"}]}, "error": "The plan checklist is not available in this session."}
+{"id": "tool-read-ref-1", "type": "toolCall", "toolName": "read_file", "state": "completed", "args": {"path": "/tmp/cowork-demo/scratchpad/ref/1-landing-sidebar.webp"}, "result": {"lines": 120}}
+{"id": "tool-read-ref-2", "type": "toolCall", "toolName": "read_file", "state": "completed", "args": {"path": "/tmp/cowork-demo/scratchpad/ref/2-environment-popover.png"}, "result": {"lines": 120}}
+{"id": "tool-read-ref-3", "type": "toolCall", "toolName": "read_file", "state": "completed", "args": {"path": "/tmp/cowork-demo/scratchpad/ref/3-account-menu.png"}, "result": {"lines": 120}}
+{"id": "tool-read-ref-4", "type": "toolCall", "toolName": "read_file", "state": "completed", "args": {"path": "/tmp/cowork-demo/scratchpad/ref/4-settings-dialog.webp"}, "result": {"lines": 120}}
+{"id": "m1", "type": "agentMessage", "text": "Now the before snapshots."}
+{"id": "tool-read-1", "type": "toolCall", "toolName": "read_file", "state": "completed", "args": {"path": "crates/cowork-desktop/src/theme.rs"}, "result": {"lines": 341}}
+{"id": "tool-build", "type": "toolCall", "toolName": "bash", "state": "completed", "args": {"command": "cargo build -p cowork-desktop --bin cowork-desktop"}, "result": {"stdout": "Finished `dev` profile in 41.2s", "exitCode": 0}}
+{"id": "tool-snap-1", "type": "toolCall", "toolName": "bash", "state": "completed", "args": {"command": "./target/debug/cowork-desktop --scene chat-demo --snap before/chat-demo.png"}, "result": {"stdout": "", "exitCode": 0}}
+{"id": "tool-snap-2", "type": "toolCall", "toolName": "bash", "state": "completed", "args": {"command": "./target/debug/cowork-desktop --scene settings --snap before/settings.png"}, "result": {"stdout": "", "exitCode": 0}}
+{"id": "tool-read-doc", "type": "toolCall", "toolName": "read_file", "state": "completed", "args": {"path": "/tmp/cowork-demo/scratchpad/../agent_docs/desktop-ui.md"}, "result": {"lines": 120}}
+{"id": "m2", "type": "agentMessage", "text": "And the default window."}
+{"id": "tool-read-img", "type": "toolCall", "toolName": "read_file", "state": "completed", "args": {"path": "/tmp/cowork-demo/scratchpad/before/default.png"}, "result": {"images": [{"data": "iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwYtgXj9WN4QvYWASLGyqB3gqEoCBAQMDBgYDAwYGDAwYGAwMGBgwMBgYMDBgYMDAYGDAwICBAQODgQEDAwYGAwMGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgOrAAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMGBgMDBgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYDAwYGDAwICBwcCAgQEDAwYGAwMGBgwMBgYMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDAZWAQwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDFwvs+NkfgrJRWAAAAABJRU5ErkJggg==", "mimeType": "image/png"}]}}
+{"id": "m3", "type": "agentMessage", "text": "Now the token literals."}
+{"id": "reason-1", "type": "reasoning", "text": "**Evaluating the patch** The submit button still uses the older cool accent, while the surrounding composer tokens are warm.\n\n**Inspecting contrast** I'm checking the light and dark token pairs before deciding whether the CTA change is purely semantic, and whether the high-contrast palette needs its own pair or can reuse the dark one. The send button and the CTA share the same ink, so one token pair covers both."}
+{"id": "tool-diff-1", "type": "toolCall", "toolName": "apply_patch", "state": "completed", "args": {"path": "crates/cowork-desktop/src/theme.rs"}, "diff": "--- a/crates/cowork-desktop/src/theme.rs\n+++ b/crates/cowork-desktop/src/theme.rs\n@@ -282,3 +282,4 @@\n     kit.c.bg_accent = tok.accent;\n-    kit.c.bg_contrast = tok.accent;\n+    kit.c.bg_contrast = tok.cta_bg;\n+    kit.c.bg_icon_button_contrast = tok.send_bg;\n     kit.c.submit_fg = tok.send_on;\n"}
+{"id": "tool-test-theme", "type": "toolCall", "toolName": "bash", "state": "completed", "args": {"command": "cargo test -p cowork-desktop theme::"}, "result": {"stdout": "test result: ok. 14 passed; 0 failed", "exitCode": 0}}
+{"id": "m4", "type": "agentMessage", "text": "Now writing the base module. First `mod.rs`."}
+{"id": "tool-write-mod", "type": "toolCall", "toolName": "write_file", "state": "completed", "args": {"path": "crates/cowork-desktop/src/views/base/mod.rs", "content": "//! Base primitives.\n\npub mod surfaces;\npub mod trace;\n"}}
+{"id": "tool-write-surfaces", "type": "toolCall", "toolName": "write_file", "state": "completed", "args": {"path": "crates/cowork-desktop/src/views/base/surfaces.rs", "content": "pub fn surface_1() {}\npub fn surface_2() {}\npub fn surface_3() {}\npub fn surface_4() {}\npub fn surface_5() {}\npub fn surface_6() {}\npub fn surface_7() {}\npub fn surface_8() {}\npub fn surface_9() {}\npub fn surface_10() {}\npub fn surface_11() {}\npub fn surface_12() {}\npub fn surface_13() {}\npub fn surface_14() {}\npub fn surface_15() {}\npub fn surface_16() {}\npub fn surface_17() {}\npub fn surface_18() {}\npub fn surface_19() {}\npub fn surface_20() {}\npub fn surface_21() {}\npub fn surface_22() {}\npub fn surface_23() {}\npub fn surface_24() {}\n"}}
+{"id": "tool-check", "type": "toolCall", "toolName": "bash", "state": "completed", "args": {"command": "cargo check -p cowork-desktop --all-targets"}, "result": {"stdout": "Finished `dev` profile in 9.8s", "exitCode": 0}}
+{"id": "tool-edit-lib", "type": "toolCall", "toolName": "edit_file", "state": "completed", "args": {"path": "crates/cowork-desktop/src/lib.rs", "old_string": "pub mod views;\n", "new_string": "pub mod views;\npub use views::base;\n"}}
+{"id": "tool-agent-1", "type": "toolCall", "toolName": "spawn_agent", "state": "completed", "args": {"agentId": "sub-rev-1", "name": "reviewer", "title": "Inspect contrast tokens", "prompt": "Verify WCAG AA contrast for the CTA and send tokens in light, dark and high-contrast."}, "result": {"agentId": "sub-rev-1", "summary": "Tokens look consistent."}}"##

@@ -1,0 +1,756 @@
+/// What a tool call says about itself, as `crates/cowork-desktop/src/views/chat/model.rs` words it. The line of a
+/// step is read when it arrives. What it shows when opened is read when somebody opens it.
+namespace desktop
+
+@derive(Copy, Eq)
+enum StepKind { Read, Edit, Create, Command, Search, WebSearch, Fetch, Plan, Subagent, WaitAgent, Other }
+
+@derive(Copy, Eq)
+enum StepState { Waiting, Running, Done, Failed, Denied }
+
+struct Step {
+    tool: str, kind: StepKind = .Other, state: StepState = .Done,
+    /// What the step works on: a file, a command, a question.
+    object: str = "",
+    /// What a sentence may call it: "Edited theme.rs".
+    name: str = "",
+    added: u64 = 0, removed: u64 = 0,
+    error: str = "",
+    /// The server kept only a part of the output.
+    cut: bool = false,
+    /// The subagent that it started or waited for.
+    agent: str = "",
+    /// The patch that came beside the arguments.
+    change: str = "",
+    pictures: Vec<Picture> = [],
+    raw: bool = false,
+    /// The width of a patch in two columns, when chosen.
+    split: bool = false,
+    detail: Option<Detail> = .None,
+}
+
+/// What an opened step shows.
+struct Detail {
+    command: str = "",
+    code: Vec<Vec<Span>> = [], code_label: str = "", code_text: str = "",
+    output: str = "", meta: str = "", path: str = "",
+    facts: Vec<(str,str)> = [],
+    patch: Vec<PatchLine> = [], files: u64 = 0,
+    raw: str = "",
+}
+
+@derive(Eq)
+struct PatchLine { kind: PatchKind, text: str, old: u64 = 0, new: u64 = 0 }
+
+@derive(Copy, Eq)
+enum PatchKind { File, Hunk, Same, Added, Removed }
+
+/// The first of these members that holds words.
+fn pick(v: std.json.Value, keys: [str]) -> str {
+    for key in keys {
+        let text = string(v,key).trim()
+        if !text.is_empty() { return text.clone() }
+    }
+    ""
+}
+
+priv fn lower(name: str) -> str from {} { std.text.ascii_lower_str(name) }
+
+fn step_kind(tool: str) -> StepKind {
+    let name = lower(tool)
+    match name {
+        "read" | "read_file" | "readfile" | "view" | "view_file" => return .Read
+        "edit" | "edit_file" | "editfile" | "multiedit" | "multi_edit" | "str_replace" | "str_replace_editor" | "apply_patch" | "applypatch" | "filechange" | "file_change" => return .Edit
+        "write" | "write_file" | "writefile" | "create" | "create_file" | "createfile" => return .Create
+        "bash" | "commandexecution" | "command_execution" | "shell" | "exec" | "exec_command" | "run_command" => return .Command
+        "websearch" | "web_search" | "nativewebsearch" => return .WebSearch
+        "webfetch" | "web_fetch" | "fetch" | "nativeurlcontext" => return .Fetch
+        "grep" | "glob" | "find" | "nativefilesearch" => return .Search
+        "todowrite" | "todo_write" | "update_plan" | "updateplan" => return .Plan
+        "spawnagent" | "spawn_agent" => return .Subagent
+        "waitforagent" | "wait_for_agent" => return .WaitAgent
+        "toolsearch" | "tool_search" | "codemode" | "code_mode" => return .Other
+        _ => {}
+    }
+    if shows_html(tool) || name.starts_with("native") || name.contains("mcp") { return .Other }
+    if name.contains("todo") || name.contains("plan") { return .Plan }
+    if name.contains("agent") { return if name.contains("wait") { .WaitAgent } else { .Subagent } }
+    if name.contains("bash") || name.contains("shell") || name.contains("command") { return .Command }
+    if name.contains("websearch") || name.contains("web_search") { return .WebSearch }
+    if name.contains("grep") || name.contains("glob") || name.contains("search") { return .Search }
+    if name.contains("patch") || name.contains("edit") { return .Edit }
+    if name.contains("write") || name.contains("create") { return .Create }
+    if name.contains("read") { return .Read }
+    .Other
+}
+
+fn shows_html(tool: str) -> bool { protocol.html_render.is_html_render_tool_name(tool) || protocol.html_render.is_html_preview_tool_name(tool) }
+
+fn code_mode(tool: str) -> bool { lower(tool) is "codemode" | "code_mode" }
+
+/// "web_search" and "webSearch" read "Web search" and "Web Search".
+fn tool_title(tool: str) -> str {
+    match lower(tool) {
+        "nativewebsearch" | "websearch" | "web_search" => return "Web Search"
+        "nativeurlcontext" => return "URL Context"
+        "nativefilesearch" => return "File Search"
+        "nativegooglemaps" => return "Google Maps"
+        "nativemcpservertool" => return "MCP Tool"
+        "webfetch" | "web_fetch" => return "Web Fetch"
+        "bash" | "commandexecution" | "command_execution" => return "Run command"
+        "read" | "read_file" | "readfile" => return "Read file"
+        "write" | "write_file" | "writefile" => return "Write file"
+        "edit" | "edit_file" | "editfile" => return "Edit file"
+        "todowrite" | "todo_write" => return "Plan checklist"
+        "spawnagent" | "spawn_agent" => return "Subagent"
+        "waitforagent" | "wait_for_agent" => return "Wait for subagent"
+        _ => {}
+    }
+    if protocol.html_render.is_html_render_tool_name(tool) { return "Render HTML" }
+    if protocol.html_render.is_html_preview_tool_name(tool) { return "Preview HTML" }
+    let from: u64 = if tool.starts_with("tool:") || tool.starts_with("tool.") || tool.starts_with("tool_") { 5 } else { 0 }
+    let words = ""
+    let small = false
+    for c in tool[from..].chars() {
+        let upper = c >= 'A' && c <= 'Z'
+        if c == '_' || c == '-' { words.push(" "); small = false; continue }
+        if upper && small { words.push(" ") }
+        std.text.push_char(mut words,c)
+        small = c >= 'a' && c <= 'z'
+    }
+    let title = capital(words.trim())
+    if title == "" { "Tool" } else { title }
+}
+
+fn capital(text: str) -> str {
+    if text.is_empty() || text.byte(0) > 127 { return text.clone() }
+    let start: str = text[..1].clone()
+    let name = std.text.ascii_upper_str(start)
+    name.push(text[1..])
+    name
+}
+
+fn base_name(path: str) -> str from {} {
+    let end = path.len()
+    while end > 0 && (path.byte(end-1) == '/' || path.byte(end-1) == '\\') { end -= 1 }
+    let from = end
+    while from > 0 && path.byte(from-1) != '/' && path.byte(from-1) != '\\' { from -= 1 }
+    path[from..end].clone()
+}
+
+fn first_line(text: str) -> str from {} {
+    let body = text.trim()
+    body[..body.find("\n") ?? body.len()].trim()
+}
+
+fn step_path(input: std.json.Value) -> str { pick(input,["file_path","path","filePath"]) }
+
+priv fn queries(input: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    let .List { items } = get(input,"queries") else { return found }
+    for i in 0..std.num.min(items.len(),64) { if items[i].as_str() is .Some(q) && !q.trim().is_empty() { found.push(q.trim()) } }
+    found
+}
+
+priv fn few(words: Vec<str>) -> str {
+    let shown: Vec<str> = []
+    for i in 0..std.num.min(2,words.len()) { shown.push(shorten(words[i],80)) }
+    if words.len() > 2 { shown.push("+${words.len()-2} more") }
+    std.text.join(shown,"; ")
+}
+
+/// The command that a call runs. A shell that only carries another command is left out.
+fn command_in(input: std.json.Value) -> str {
+    for key in ["command","cmd","script"] {
+        match get(input,key) {
+            .Str { value } => {
+                let text = value.trim()
+                let words = shell_words(text)
+                return if carries(words) { words[2].clone() } else { text.clone() }
+            }
+            .List { items } => {
+                let words: Vec<str> = []
+                for i in 0..std.num.min(items.len(),4096) { let .Some(word) = items[i].as_str() else { return "" }; words.push(move word) }
+                return if carries(words) { words[2].clone() } else { std.text.join(words," ") }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+priv fn carries(words: Vec<str>) -> bool {
+    words.len() == 3 && base_name(words[0]) is "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" && words[1] is "-c" | "-lc"
+}
+
+/// The words of `bash -lc "…"`, or nothing for another line and one with an open quote.
+priv fn shell_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start = line[..line.find(" ") ?? 0]
+    if !(base_name(start) is "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish") { return words }
+    let word = ""
+    let inside = false
+    // Which quote is open: none, ' or ".
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let b = line.byte(at)
+        let size: u64 = 1
+        while at+size < line.len() && !line.is_char_boundary(at+size) { size += 1 }
+        let next: u8 = if at+1 < line.len() { line.byte(at+1) } else { 0 }
+        if quote != 0 && b == quote { quote = 0; at += 1; continue }
+        if b == '\\' && quote != '\'' {
+            if next == 0 { return [] }
+            at += 1
+            if next == '\n' { at += 1; continue }
+            if quote == '"' && !(next == '"' || next == '\\' || next == '$' || next == '`') { word.push("\\") }
+            let to = at+1
+            while to < line.len() && !line.is_char_boundary(to) { to += 1 }
+            word.push(line[at..to])
+            inside = true
+            at = to
+            continue
+        }
+        if quote == 0 && (b == '\'' || b == '"') { quote = b; inside = true; at += 1; continue }
+        if quote == 0 && (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            if inside { words.push(std.mem.take(mut word)); inside = false }
+            at += 1
+            continue
+        }
+        word.push(line[at..at+size])
+        inside = true
+        at += size
+    }
+    if quote != 0 { return [] }
+    if inside { words.push(move word) }
+    words
+}
+
+priv fn script_in(input: std.json.Value) -> str { pick(input,["code","source"]) }
+
+priv fn step_object(kind: StepKind, tool: str, input: std.json.Value) -> str {
+    match kind {
+        .Read | .Edit | .Create => base_name(step_path(input))
+        .Command => {
+            let about = first_line(pick(input,["description"]))
+            if about != "" { return about }
+            let line = first_line(command_in(input))
+            if line != "" { line } else if script_in(input) != "" { "Code Mode script" } else { "a command" }
+        }
+        .WebSearch => { let many = queries(input); if many.is_empty() { pick(input,["query","q"]) } else { few(many) } }
+        .Fetch => {
+            let url = pick(input,["url"])
+            if url != "" { return url }
+            let .List { items } = get(input,"urls") else { return "" }
+            if items.len() == 0 { return "" }
+            let first = items[0].as_str() ?? ""
+            if items.len() > 1 { "$first +${items.len()-1} more" } else { first }
+        }
+        .Plan => ""
+        _ => first_line(subject(tool,input))
+    }
+}
+
+/// What a tool without a kind of its own works on.
+priv fn subject(tool: str, input: std.json.Value) -> str {
+    match lower(tool) {
+        "nativefilesearch" => return "Searching files"
+        "nativegooglemaps" => { let many = queries(input); return if many.is_empty() { "Searching Google Maps" } else { "Searching Maps: ${few(many)}" } }
+        "nativemcpservertool" => {
+            let name = pick(input,["name","toolName"])
+            let server = pick(input,["server_name","serverName"])
+            return "${if name == "" { "tool" } else { name }} on ${if server == "" { "MCP server" } else { server }}"
+        }
+        "grep" | "glob" | "find" => return pick(input,["pattern","query"])
+        "spawnagent" | "spawn_agent" => return pick(input,["nickname","title","role","agent","task","prompt"])
+        "waitforagent" | "wait_for_agent" => return pick(input,["agentId","id","target"])
+        _ => {}
+    }
+    if shows_html(tool) { return pick(input,["title","path"]) }
+    pick(input,["path","file_path","url","query","command","question"])
+}
+
+fn Step.verb(s: Step) -> str {
+    let done = s.state == .Done
+    match s.kind {
+        .Read => if done { "Read" } else { "Reading" }
+        .Edit => if done { "Edited" } else { "Editing" }
+        .Create => if done { "Created" } else { "Creating" }
+        .Command => match s.state { .Denied => "Attempted", .Done | .Failed => "Ran", _ => "Running" }
+        .Search => if done { "Searched" } else { "Searching" }
+        .WebSearch => if done { "Searched the web" } else { "Searching the web" }
+        .Fetch => if done { "Fetched" } else { "Fetching" }
+        .Plan => if done { "Updated plan" } else { "Updating plan" }
+        .Subagent => if done { "Ran subagent" } else { "Running subagent" }
+        .WaitAgent => if done { "Waited for subagent" } else { "Waiting for subagent" }
+        .Other => tool_title(s.tool)
+    }
+}
+
+/// What a group says while the step runs.
+fn Step.phrase(s: Step) -> str {
+    match s.kind {
+        .Read => "Reading file", .Edit => "Editing file", .Create => "Creating file", .Command => "Running command",
+        .Search => "Searching", .WebSearch => "Searching the web", .Fetch => "Fetching page", .Plan => "Updating plan",
+        .Subagent => "Running subagent", .WaitAgent => "Waiting for subagent", .Other => "Running ${tool_title(s.tool)}",
+    }
+}
+
+/// What the steps of a group did, one clause for each kind, in the order they came: "Read 8 files, ran a command, 1
+/// failed". The first clause names its object when it stands for one step.
+struct Tally { kinds: Vec<(StepKind,u64,bool)> = [], name: str = "", failed: u64 = 0, denied: u64 = 0 }
+
+fn Tally.add(mut t: Tally, step: Step) {
+    if step.kind == .Command && step.state == .Denied { t.denied += 1; return }
+    if step.state is .Failed | .Denied { t.failed += 1 }
+    let done = step.state == .Done || (step.kind == .Command && step.state == .Failed)
+    for i in 0..t.kinds.len() {
+        let (kind,count,past) = t.kinds[i]
+        if kind == step.kind { t.kinds[i] = (kind,count+1,past || done); return }
+    }
+    if t.kinds.is_empty() { t.name = step.name.clone() }
+    t.kinds.push((step.kind,1,done))
+}
+
+fn Tally.sentence(t: Tally) -> str {
+    let clauses: Vec<str> = []
+    let files = t.kinds.any(|k| { let (kind,_,_) = k; kind == .Search })
+    let ran = t.kinds.any(|k| { let (kind,_,_) = k; kind == .Command })
+    for i in 0..t.kinds.len() {
+        let (kind,count,past) = t.kinds[i]
+        clauses.push(clause(kind,count,past,if i == 0 { t.name } else { "" },files))
+    }
+    if t.failed > 0 { clauses.push("${t.failed} failed") }
+    if t.denied > 0 { clauses.push("${t.denied}${if ran { "" } else if t.denied == 1 { " command" } else { " commands" }} denied") }
+    capital(std.text.join(clauses,", "))
+}
+
+priv fn clause(kind: StepKind, count: u64, past: bool, name: str, files: bool) -> str {
+    match kind {
+        .Search | .WebSearch => {
+            let words = if kind == .Search { if past { "searched files" } else { "searching files" } }
+                else if files { if past { "queried the web" } else { "querying the web" } }
+                else if past { "searched the web" } else { "searching the web" }
+            return if count == 1 { words } else { "$words $count times" }
+        }
+        .Plan => return if past { "updated plan" } else { "updating plan" }
+        _ => {}
+    }
+    let (was,is,one,many) = match kind {
+        .Read => ("read","reading","a file","files"), .Edit => ("edited","editing","a file","files"),
+        .Create => ("created","creating","a file","files"), .Command => ("ran","running","a command","commands"),
+        .Fetch => ("fetched","fetching","a page","pages"), .Subagent => ("ran","running","a subagent","subagents"),
+        .WaitAgent => ("waited for","waiting for","a subagent","subagents"), _ => ("used","using","a tool","tools"),
+    }
+    let verb = if past { was } else { is }
+    if count == 1 { "$verb ${if name == "" { one } else { name }}" } else { "$verb $count $many" }
+}
+
+/// "420ms", "2s", "1m 14s", "1h 3m".
+fn short_time(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    let s = ms/1000
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return if s%60 == 0 { "${s/60}m" } else { "${s/60}m ${s%60}s" } }
+    if s/60%60 == 0 { "${s/3600}h" } else { "${s/3600}h ${s/60%60}m" }
+}
+
+/// Reads a `toolCall` item.
+fn step_in(data: std.json.Value) -> Step {
+    let tool = shorten(pick(data,["tool","toolName","name"]),200)
+    let input = first_of(data,["args","arguments","input"])
+    let output = first_of(data,["result","output"])
+    let kind = step_kind(tool)
+    let state: StepState = match pick(data,["state","status"]) {
+        "pending" | "approval-requested" => .Waiting
+        "running" | "inProgress" | "in_progress" | "input-streaming" | "input-available" => .Running
+        "failed" | "error" | "output-error" => .Failed
+        "declined" | "output-denied" => .Denied
+        _ => .Done
+    }
+    let error = pick(data,["error"])
+    if error == "" { error = pick(get(data,"error"),["message"]) }
+    if error == "" && state == .Failed { error = output.as_str() ?? pick(output,["error"]) }
+    let step = Step {
+        tool: if tool == "" { "tool" } else { tool.clone() }, kind, state, object: shorten(step_object(kind,tool,input),400),
+        error: shorten(plain_error(error),8192),
+        cut: (get(data,"outputTruncated").as_bool() ?? false) || (get(output,"outputTruncated").as_bool() ?? false),
+    }
+    if step.object == "" && kind is .Other | .Subagent {
+        let title = pick(data,["title"])
+        step.object = shorten(if title == "" { pick(output,["title"]) } else { title },400)
+    }
+    step.name = match kind { .Read | .Edit | .Create => step.object.clone(), .Other => tool_title(step.tool), _ => "" }
+    if lower(step.tool).contains("agent") {
+        step.agent = pick(output,["agentId","agent_id","id"])
+        if step.agent == "" { step.agent = pick(input,["agentId","agent_id","id"]) }
+    }
+    let (added,removed) = line_counts(kind,data,input,output)
+    step.added = added
+    step.change = shorten(pick(data,["diff"]),MAX_CHANGE)
+    step.removed = removed
+    step.pictures = pictures_in(output)
+    if step.pictures.is_empty() && kind == .Read && is_picture(step_path(input)) { step.pictures.push(Picture { src: step_path(input), alt: step.object.clone() }) }
+    step
+}
+
+priv fn first_of(v: std.json.Value, keys: [str]) -> std.json.Value {
+    for key in keys {
+        let x = get(v,key)
+        if !x.is_null() { return x }
+    }
+    .Null
+}
+
+priv fn plain_error(text: str) -> str {
+    let body = text.trim()
+    if body.len() > 7 && lower(body[..body.floor_char_boundary(7)].clone()) == "error: " { return body[7..].trim().clone() }
+    body.clone()
+}
+
+fn is_picture(path: str) -> bool {
+    let name = lower(path)
+    for end in [".png",".jpg",".jpeg",".gif",".webp",".bmp",".svg",".avif"] { if name.ends_with(end) { return true } }
+    false
+}
+
+priv fn pictures_in(output: std.json.Value) -> Vec<Picture> {
+    let found: Vec<Picture> = []
+    let .List { items } = get(output,"images") else { return found }
+    for i in 0..std.num.min(items.len(),6) {
+        let data = string(items[i],"data")
+        let mime = pick(items[i],["mimeType","mime_type"])
+        let src = if data != "" { "data:${if mime == "" { "image/png" } else { mime }};base64,$data" } else { pick(items[i],["uri"]) }
+        if src == "" || src.len() > MAX_PICTURE { continue }
+        found.push(Picture { src: move src, alt: "", caption: shorten(pick(items[i],["title","sourceUrl","url"]),400) })
+    }
+    found
+}
+
+/// A picture in a message, as base64. A screenshot is about one megabyte.
+priv const MAX_PICTURE: u64 = 12 * 1024 * 1024
+
+priv fn patch_text(data: std.json.Value, input: std.json.Value, output: std.json.Value) -> str {
+    let text = pick(data,["diff"])
+    if text == "" { text = pick(output,["diff","patch","unifiedDiff"]) }
+    if text == "" { text = pick(input,["patch","diff"]) }
+    text
+}
+
+/// The lines that a step adds and removes, counted without a comparison.
+priv fn line_counts(kind: StepKind, data: std.json.Value, input: std.json.Value, output: std.json.Value) -> (u64,u64) {
+    let patch = patch_text(data,input,output)
+    if patch != "" {
+        let added: u64 = 0
+        let removed: u64 = 0
+        for text in patch.lines() {
+            if text.starts_with("+++") || text.starts_with("---") { continue }
+            if text.starts_with("+") { added += 1 } else if text.starts_with("-") { removed += 1 }
+        }
+        return (added,removed)
+    }
+    if kind == .Create { return (string(input,"content").lines().len(),0) }
+    if kind != .Edit { return (0,0) }
+    let .List { items } = get(input,"edits") else { return change_counts(input) }
+    let added: u64 = 0
+    let removed: u64 = 0
+    for i in 0..items.len() {
+        let (more,less) = change_counts(items[i])
+        added += more
+        removed += less
+    }
+    (added,removed)
+}
+
+priv fn change_counts(v: std.json.Value) -> (u64,u64) {
+    let (old,new) = change_in(v)
+    let (head,tail) = shared_ends(old,new)
+    (new.len()-head-tail,old.len()-head-tail)
+}
+
+priv fn change_in(v: std.json.Value) -> (Vec<str>,Vec<str>) {
+    let old = loose.string_at(v,"old_string") ?? string(v,"oldString")
+    let new = loose.string_at(v,"new_string") ?? string(v,"newString")
+    (old.lines(),new.lines())
+}
+
+/// How many lines two texts share at the start and at the end.
+priv fn shared_ends(old: Vec<str>, new: Vec<str>) -> (u64,u64) {
+    let head: u64 = 0
+    let least = std.num.min(old.len(),new.len())
+    while head < least && old[head] == new[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < least-head && old[old.len()-1-tail] == new[new.len()-1-tail] { tail += 1 }
+    (head,tail)
+}
+
+/// The JSON of a call, without its pictures and with long texts cut until it is at most `RAW_LIMIT` bytes. It stays
+/// whole JSON, so that a step can still be opened.
+fn kept_json(v: std.json.Value) -> str {
+    if v.is_null() { return "" }
+    let whole = v.encode()
+    if whole.len() <= RAW_LIMIT { return whole }
+    for (chars,items) in [(8000u64,4096u64),(2000,4096),(500,1024),(200,64),(120,4)] {
+        let text = lighter(v,chars,items,0).encode()
+        if text.len() <= RAW_LIMIT { return text }
+    }
+    "\"The data is too large to show.\""
+}
+
+priv const RAW_LIMIT: u64 = 100000
+
+priv fn lighter(v: std.json.Value, chars: u64, most: u64, depth: u64) -> std.json.Value {
+    if depth > 64 { return .Null }
+    match v {
+        .Str { value } => {
+            if value.len() <= chars { return v.clone() }
+            let end = value.floor_char_boundary(chars)
+            loose.text("${value[..end]}… [truncated ${value.len()-end} bytes]")
+        }
+        .List { items } => {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..std.num.min(items.len(),most) { kept.push(lighter(items[i],chars,most,depth+1)) }
+            if items.len() > most { kept.push(loose.text("… [truncated ${items.len()-most} items]")) }
+            loose.list(kept)
+        }
+        .Object { keys, values } => {
+            let kept: Vec<(str,std.json.Value)> = []
+            for i in 0..std.num.min(keys.len(),most*4) { kept.push((keys[i].clone(),lighter(values[i],chars,most,depth+1))) }
+            loose.object(kept)
+        }
+        _ => v.clone()
+    }
+}
+
+/// What the step of a row shows when it is open.
+fn detail_in(step: Step, args: str, result: str) -> Detail {
+    let input = std.json.Value.parse(args) ?? .Null
+    let output = std.json.Value.parse(result) ?? .Null
+    let name = lower(step.tool)
+    let d = Detail {}
+    let error = step.error != ""
+    match step.kind {
+        .Command => {
+            d.command = shorten(command_in(input),RAW_LIMIT)
+            if d.command == "" { d.show_code("JavaScript","javascript",script_in(input)) }
+            d.output = shorten(text_output(output),8000)
+            let parts: Vec<str> = []
+            let exit = first_of(output,["exitCode","exit_code"])
+            if !exit.is_null() && !error { parts.push("Exit code ${exit.as_str() ?? exit.encode()}") }
+            let folder = pick(input,["cwd","workdir"])
+            if folder != "" { parts.push("Directory ${middle(folder,64)}") }
+            d.meta = std.text.join(parts," · ")
+        }
+        .Read => d.path = middle(step_path(input),160)
+        .Edit | .Create => {}
+        _ => {
+            if code_mode(step.tool) { d.show_code("JavaScript","javascript",script_in(input)) }
+            else if shows_html(step.tool) { d.show_code("HTML","html",pick(input,["html"])) }
+        }
+    }
+    if !(step.kind is .Command | .Read | .Edit | .Create) { d.call_facts(name,input) }
+    if !error && step.kind != .Command { d.result_facts(name,output,step.state == .Done) }
+    d.read_patch(patch_text(.Null,input,output),step,input)
+    d.raw = pretty(args,result,step.error)
+    d
+}
+
+/// At most this much code is coloured and shown. The copy button has all of it.
+priv const CODE_LIMIT: u64 = 100000
+
+priv fn Detail.show_code(mut d: Detail, label: str, language: str, code: str) {
+    if code == "" { return }
+    d.code_label = label.clone()
+    d.code_text = code.clone()
+    d.code = tinted(code[..code.floor_char_boundary(CODE_LIMIT)],language)
+}
+
+/// The start and the end of a long path.
+fn middle(path: str, most: u64) -> str {
+    if path.len() <= most { return path.clone() }
+    let half = most/2
+    let from = path.len()-half
+    while from < path.len() && !path.is_char_boundary(from) { from += 1 }
+    "${path[..path.floor_char_boundary(half)]}…${path[from..]}"
+}
+
+priv fn text_output(output: std.json.Value) -> str {
+    if output.as_str() is .Some(text) { return text }
+    let out = pick(output,["stdout","output","aggregatedOutput"])
+    let err = pick(output,["stderr"])
+    if out != "" && err != "" { return "$out\n$err" }
+    if out != "" { return out }
+    if err != "" { return err }
+    pick(output,["text","content","result"])
+}
+
+priv fn Detail.fact(mut d: Detail, label: str, value: str) { if value != "" { d.facts.push((label.clone(),shorten(value,8000))) } }
+
+priv fn Detail.call_facts(mut d: Detail, name: str, input: std.json.Value) {
+    match name {
+        "nativegooglemaps" => d.fact("Queries",std.text.join(queries(input),"\n"))
+        "nativemcpservertool" => {
+            let server = pick(input,["server_name","serverName"])
+            let tool = pick(input,["name","toolName"])
+            d.fact("Server",if server == "" { "MCP server" } else { server })
+            d.fact("Tool",if tool == "" { "tool" } else { tool })
+        }
+        "websearch" | "web_search" | "nativewebsearch" => {
+            let many = queries(input)
+            if many.is_empty() { d.fact("Query",pick(input,["query","q"])) } else { d.fact("Queries",std.text.join(many,"\n")) }
+        }
+        "nativeurlcontext" => d.fact("URLs",std.text.join(strings(input,"urls",64),"\n"))
+        "webfetch" | "web_fetch" => d.fact("URL",pick(input,["url"]))
+        "grep" | "glob" | "find" => { d.fact("Pattern",pick(input,["pattern","query"])); d.fact("Path",middle(pick(input,["path","cwd"]),56)) }
+        "todowrite" | "todo_write" | "update_plan" => {
+            let .List { items } = first_of(input,["todos","items","plan"]) else { return }
+            let marks: Vec<str> = []
+            for i in 0..std.num.min(items.len(),100) {
+                let mark = match pick(items[i],["status"]) { "completed" => "✓", "in_progress" => "›", _ => "○" }
+                marks.push("$mark ${pick(items[i],["content","step","text"])}")
+            }
+            d.fact("Plan",std.text.join(marks,"\n"))
+        }
+        "spawnagent" | "spawn_agent" => d.fact("Task",pick(input,["prompt","task","message","instructions"]))
+        _ => {}
+    }
+}
+
+priv fn Detail.result_facts(mut d: Detail, name: str, output: std.json.Value, done: bool) {
+    match name {
+        "nativegooglemaps" => {
+            d.fact("Places",number_at(output,"placeCount"))
+            d.fact("Top places",entries(output,"places",5,"name","Unnamed place","rating"))
+        }
+        "nativeurlcontext" => {
+            d.fact("Results",number_at(output,"resultCount"))
+            d.fact("Retrieval issues",entries(output,"failedUrls",4,"url","URL","status"))
+        }
+        "nativefilesearch" => {
+            d.fact("Retrieved chunks",number_at(output,"retrievalCount"))
+            d.fact("Retrieved context",entries(output,"results",4,"title","Untitled chunk","text"))
+        }
+        "nativemcpservertool" => d.fact("Text result",shorten(pick(output,["text"]),400))
+        "websearch" | "web_search" | "nativewebsearch" => {
+            d.fact("Images",number_at(output,"imageCount"))
+            d.fact("Sources",entries(output,"results",5,"title","Untitled","url"))
+        }
+        _ => {}
+    }
+    if !done || name.starts_with("native") { return }
+    if name == "ask" && pick(output,["answer"]) != "" {
+        let answer = pick(output,["answer"])
+        d.fact("Result",if answer == "[skipped]" { "Skipped" } else { shorten(answer,90) })
+        return
+    }
+    d.fact("Result",shorten(pick(output,["summary","message","status"]),90))
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> str { let n = get(v,key).as_u64() ?? 0; if n > 0 { "$n" } else { "" } }
+
+/// The first entries of a list, one in a line, each with a second word.
+priv fn entries(v: std.json.Value, key: str, most: u64, first: str, missing: str, second: str) -> str {
+    let .List { items } = get(v,key) else { return "" }
+    let lines: Vec<str> = []
+    for i in 0..std.num.min(items.len(),most) {
+        let title = pick(items[i],[first.clone()])
+        let more = get(items[i],second)
+        let rest = shorten(more.as_str() ?? (if more.is_number() { more.encode() } else { "" }),if second == "url" { 2000 } else { 90 })
+        lines.push("${if title == "" { missing } else { title }}${if rest == "" { "" } else { " · $rest" }}")
+    }
+    std.text.join(lines,"\n")
+}
+
+/// The call as JSON on several lines.
+priv fn pretty(args: str, result: str, error: str) -> str {
+    let raw = "{\"input\":${if args == "" { "null" } else { args }},\"output\":${if result == "" { "null" } else { result }}${if error == "" { "" } else { ",\"error\":${loose.text(error).encode()}" }}}"
+    std.json.format_pretty(raw) ?? raw.clone()
+}
+
+priv const MAX_CHANGE: u64 = 262144
+
+/// A patch shows at most this many lines.
+priv const PATCH_LINES: u64 = 2000
+
+priv fn Detail.read_patch(mut d: Detail, patch: str, step: Step, input: std.json.Value) {
+    if step.change != "" { d.parse_patch(step.change); if !d.patch.is_empty() { return } }
+    if patch != "" { d.parse_patch(patch); if !d.patch.is_empty() { return } }
+    if step.kind == .Create {
+        let lines = string(input,"content").lines()
+        if lines.is_empty() { return }
+        d.begin_file(step_path(input))
+        d.patch.push(PatchLine { kind: .Hunk, text: "@@ -0,0 +1,${lines.len()} @@" })
+        for i in 0..std.num.min(lines.len(),PATCH_LINES) { d.patch.push(PatchLine { kind: .Added, text: lines[i].clone(), new: i+1 }) }
+        return
+    }
+    if step.kind != .Edit { return }
+    if get(input,"edits") is .List { items } {
+        for i in 0..items.len() { if d.patch.len() < PATCH_LINES { d.change(step_path(input),items[i],i == 0) } }
+        return
+    }
+    d.change(step_path(input),input,true)
+}
+
+priv fn Detail.begin_file(mut d: Detail, path: str) {
+    d.files += 1
+    d.patch.push(PatchLine { kind: .File, text: if path == "" { "file" } else { middle(path,160) } })
+}
+
+/// Text that took the place of other text, with up to three lines around it.
+priv fn Detail.change(mut d: Detail, path: str, v: std.json.Value, first: bool) {
+    let (old,new) = change_in(v)
+    let (head,tail) = shared_ends(old,new)
+    if head+tail == old.len() && old.len() == new.len() { return }
+    if first || d.files == 0 { d.begin_file(path) }
+    let from = head-std.num.min(3,head)
+    let after = std.num.min(3,tail)
+    d.patch.push(PatchLine { kind: .Hunk, text: "@@ -${from+1},${old.len()-tail+after-from} +${from+1},${new.len()-tail+after-from} @@" })
+    for i in from..head { d.patch.push(PatchLine { kind: .Same, text: old[i].clone(), old: i+1, new: i+1 }) }
+    for i in head..old.len()-tail { if d.patch.len() < PATCH_LINES { d.patch.push(PatchLine { kind: .Removed, text: old[i].clone(), old: i+1 }) } }
+    for i in head..new.len()-tail { if d.patch.len() < PATCH_LINES { d.patch.push(PatchLine { kind: .Added, text: new[i].clone(), new: i+1 }) } }
+    for i in 0..after {
+        let (a,b) = (old.len()-tail+i,new.len()-tail+i)
+        d.patch.push(PatchLine { kind: .Same, text: old[a].clone(), old: a+1, new: b+1 })
+    }
+}
+
+priv fn Detail.parse_patch(mut d: Detail, patch: str) {
+    let old: u64 = 0
+    let new: u64 = 0
+    let open = false
+    for text in patch.lines() {
+        if d.patch.len() >= PATCH_LINES { return }
+        if (text.starts_with("+++ ") && !open) || text.starts_with("*** Update File: ") || text.starts_with("*** Add File: ") || text.starts_with("*** Delete File: ") {
+            let path = text[if text.starts_with("+++ ") { 4 } else { (text.find(": ") ?? 0)+2 }..].trim().clone()
+            if path.starts_with("b/") { path = path[2..].clone() }
+            d.begin_file(path)
+            old = 1
+            new = 1
+            continue
+        }
+        if text.starts_with("diff ") || text.starts_with("index ") || text.starts_with("*** ") || (text.starts_with("--- ") && !open) { open = false; continue }
+        if text.starts_with("@@") {
+            open = true
+            old = hunk_start(text,"-") ?? old
+            new = hunk_start(text,"+") ?? new
+            if d.files == 0 { d.begin_file("") }
+            d.patch.push(PatchLine { kind: .Hunk, text: text.clone() })
+            continue
+        }
+        if d.files == 0 || text.starts_with("\\") { continue }
+        if text.starts_with("--- ") && text.len() > 4 { open = false; continue }
+        let body = if text == "" { "" } else { text[text.floor_char_boundary(1)..].clone() }
+        if text.starts_with("+") { d.patch.push(PatchLine { kind: .Added, text: move body, new }); new += 1 }
+        else if text.starts_with("-") { d.patch.push(PatchLine { kind: .Removed, text: move body, old }); old += 1 }
+        else { d.patch.push(PatchLine { kind: .Same, text: move body, old, new }); old += 1; new += 1 }
+    }
+}
+
+/// The line number after a sign in "@@ -12,3 +14,4 @@".
+priv fn hunk_start(text: str, sign: str) -> Option<u64> {
+    let at = text.find(sign) ?? text.len()
+    if at == text.len() { return .None }
+    let to = at+1
+    while to < text.len() && text.byte(to) >= '0' && text.byte(to) <= '9' { to += 1 }
+    (try std.num.parse_u64(text[at+1..to])).ok()
+}

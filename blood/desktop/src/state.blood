@@ -220,7 +220,7 @@ enum Msg {
     UseModel(u64), SetModel, SettingsSave, Attach, Attached(str), Detach(u64),
     Workspace(str), ChooseFolder, Reconnect, Approve(u64,bool), Reply(u64,str), PickAnswer(u64,u64),
     Theme(bool), Accent(Accent), Contrast, CheckRelease, More, Quit, Dismiss,
-    Expand(u64), Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
+    Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
     Browse(str), ViewFile(str), FilePage(i32), Sheet(u64), ChangeBlock(u64), GridMove(i32,i32), WalkCells(i32,i32), EditEmpty(u64,u64), CommitEdit, SaveCopy, Zoom(i32), CloseFile,
     FileRange(u64), ResetFile, SearchText, EndWidget,
     Generate { row: u64, part: u64 }, WidgetEvent { stamp: u64, key: u64 },
@@ -294,7 +294,6 @@ fn State.act(mut s: State, move msg: Msg) {
         .DiscardPreview => if s.discard_requested { s.discard_requested = false; s.forget_preview() }
         .KeepPreview => s.discard_requested = false
         .ResolveTurn => { s.verifying_exit = false; s.screen = .Chat }
-        .Expand(i) => if i < s.feed.rows.len() { s.feed.rows[i].open = !s.feed.rows[i].open; s.feed.version += 1 }
         .Scroll(delta) => s.feed.pan(delta)
         .Latest => { s.feed.follow = true; s.feed.settle() }
         .ToggleDetails => s.feed.expanded = !s.feed.expanded
@@ -426,7 +425,9 @@ fn State.act(mut s: State, move msg: Msg) {
         .ToggleTools => { s.cancel_attachment_send(); s.tools = !s.tools; s.effects.push(.Remember) }
         .Trace => {
             s.trace = !s.trace
-            for row in mut s.feed.rows { if row.role is .Tool | .Reason { row.open = false } }
+            for row in mut s.feed.rows { row.group_fold = .Usual }
+            s.feed.trace = s.trace
+            s.feed.regroup()
             s.effects.push(.Remember)
         }
         .ExportDiagnostics => s.effects.push(.SaveDiagnostics)
@@ -545,7 +546,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.methods.clear()
     s.work.clear()
     s.path.set(s.root)
-    s.feed = Feed {}
+    s.feed = s.new_feed()
     s.restore_draft()
     s.reconnect = true
     if setup { s.setup_workspace_changed() }
@@ -593,7 +594,7 @@ fn State.select(mut s: State, id: str) {
         s.active = id.clone()
         s.starter_files.clear()
         s.restore_draft()
-        s.feed = Feed {}
+        s.feed = s.new_feed()
         s.widget = Widget {}
     }
     s.generation += 1
@@ -616,6 +617,9 @@ fn State.select(mut s: State, id: str) {
     s.query.set("")
     if id != "" && s.link is .Open { s.load(id) }
 }
+
+/// A feed without rows that shows as much as the one before it.
+fn State.new_feed(s: State) -> Feed { Feed { trace: s.trace, now: s.feed.now } }
 
 fn shorten(s: str, limit: u64) -> str from {} {
     if s.len() <= limit { return s.clone() }

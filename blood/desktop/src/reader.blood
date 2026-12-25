@@ -52,16 +52,6 @@ fn State.copy_reply(mut s: State, k: RowKey, part: Option<u64>) {
     } else if row.text != "" { s.copy_request = .Some(row.text.clone()); s.chat.copied = copy_name(k,part) }
 }
 
-fn view_actions(m: Row, key: RowKey, mut v: ui.View<Msg>, p: Paint) {
-    if !m.finalized || m.text == "" { return }
-    v.row("message-actions",ui.Box { gap: 4.0 }) { mut v =>
-        action_icon(mut v,p,"copy","copy","Copy",.Muted,.CopyText(key.clone()))
-        if m.text.len() > 2048 || m.blocks.len() > 32 || m.details != "" {
-            action(mut v,p,"all","Read in full",.Muted,.InspectText(key.clone()))
-        }
-    }
-}
-
 fn full_reply(s: State, r: ReadMessage, mut v: ui.View<Msg>, p: Paint) {
     if r.figure is .Some(chart) { enlarged_chart(s,chart,mut v,p); return }
     let bg = fill(mut v,p.bg)

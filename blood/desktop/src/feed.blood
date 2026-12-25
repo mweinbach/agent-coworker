@@ -22,6 +22,36 @@ struct Feed {
     skipped: bool = false,
     expanded: bool = false,
     version: u64 = 0,
+    /// Developers see the notes of the server, and every group of steps starts open.
+    trace: bool = false,
+    /// The clock in seconds, the turn that runs, and when it began. 0 when that was before the chat was opened.
+    now: u64 = 0,
+    turn: str = "",
+    turn_began: u64 = 0,
+    /// Rows come from a snapshot, and groups are made at its end.
+    loading: bool = false,
+}
+
+/// Whether something is open: as usual, or as the user left it.
+@derive(Copy, Eq)
+enum Fold { Usual, Open, Shut }
+
+fn Fold.open(f: Fold, usual: bool) -> bool { if f == .Usual { usual } else { f == .Open } }
+
+fn Fold.flip(mut f: Fold, usual: bool) { f = if f.open(usual) { .Shut } else { .Open } }
+
+/// Neighbouring thoughts and steps read as one line. Their first row draws them all, and the others take no room.
+struct Group {
+    /// The last row of the group that shows.
+    last: u64 = 0,
+    count: u64 = 0,
+    tools: u64 = 0,
+    /// The only step, when there is one.
+    only: u64 = 0,
+    sentence: str = "",
+    added: u64 = 0, removed: u64 = 0,
+    failed: bool = false,
+    retry: Option<u64> = .None,
 }
 
 struct Row {
@@ -35,8 +65,16 @@ struct Row {
     blocks: Vec<Block> = [],
     tail: Vec<Block> = [],
     preview_end: u64 = 0,
-    open: bool = false,
     finalized: bool = false,
+    step: Option<Step> = .None,
+    /// The row that draws this one. `group` is what the first row of a group knows about it.
+    head: u64 = 0,
+    group: Group = Group {},
+    group_fold: Fold = .Usual,
+    fold: Fold = .Usual,
+    hidden: bool = false,
+    /// When it arrived live, in seconds of `Feed.now`.
+    began: u64 = 0,
     retryable: bool = false,
     version: u64 = 0,
 }
@@ -57,8 +95,9 @@ fn Feed.index(mut f: Feed, turn: str, item: str, role: Role) -> Option<u64> {
     if f.rows.len() >= MAX_FEED_ROWS || f.total >= MAX_TEXT { f.skipped = true; return .None }
     let n = f.rows.len()
     f.by_item.insert(key,n)
-    f.rows.push(Row { turn: turn.clone(), item: item.clone(), role })
+    f.rows.push(Row { turn: turn.clone(), item: item.clone(), role, head: n, began: if f.loading { 0 } else { f.now } })
     let _ = f.list.push(80.0,false)
+    f.join(n)
     .Some(n)
 }
 
@@ -66,18 +105,20 @@ fn Feed.stream(mut f: Feed, turn: str, item: str, role: Role, delta: str) {
     if delta.is_empty() { return }
     let .Some(i) = f.index(turn,item,role) else { return }
     if f.rows[i].finalized || f.rows[i].role != role { return }
+    let fresh = f.rows[i].text.is_empty()
     let left = std.num.min(MAX_TEXT - f.total,MAX_ROW - f.rows[i].text.len())
     let n = delta.floor_char_boundary(std.num.min(left,delta.len()))
     if n != delta.len() { f.skipped = true }
     if n == 0 { return }
     f.rows[i].text.push(delta[..n])
-    if role is .Agent { f.rows[i].advance() }
+    if role is .Agent | .Reason { f.rows[i].advance() }
     f.total += n
     f.version += 1
     f.rows[i].version = f.version
+    if fresh { f.gather(i) }
 }
 
-fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: str, details: str, done: bool) {
+fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: str, details: str, done: bool, step: Option<Step> = .None) {
     let .Some(i) = f.index(turn,item,role) else { return }
     let row = f.rows[i]
     if row.finalized && !done { return }
@@ -89,16 +130,17 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     let next = Row {
         turn: turn.clone(), item: item.clone(), role, label: shorten(label, 160),
         text: body[..n].clone(), details: details[..m].clone(), finalized: done,
-        version: f.version + 1, open: row.open,
+        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, step: step.clone(),
     }
-    if role is .Agent {
+    if role is .Agent | .Reason {
         if done { next.blocks = rich_text(next.text) }
         else { next.advance() }
     }
     f.total = f.total - row.text.len() - row.details.len() + n + m
     f.version += 1
-    let _ = f.list.resize(i,estimate_height(next))
+    let moved = row.role != role
     f.rows[i] = move next
+    if moved { f.regroup() } else { f.gather(i) }
 }
 
 /// A fresh snapshot cannot be allowed to duplicate speculative deltas. Closing
@@ -106,6 +148,16 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
 /// Older journals omitted prompts from the turn ledger. Their stable snapshot
 /// can fill those holes without duplicating a prompt in newer records.
 fn Feed.load(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value = .Null) -> str {
+    f.loading = true
+    let active = f.load_rows(thread,snapshot)
+    f.loading = false
+    f.turn = active.clone()
+    f.turn_began = 0
+    f.regroup()
+    active
+}
+
+priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value) -> str {
     let inputs: Vec<(str,str)> = []
     if get(snapshot,"feed") is .List { items: history } {
         let start = history.len() - std.num.min(MAX_FEED_ROWS,history.len())
@@ -165,12 +217,8 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
         "agentMessage" => f.record(turn,id,.Agent,"Cowork",string(data,"text"),"",done)
         "reasoning" => f.record(turn,id,.Reason,"Thinking",string(data,"text"),"",done)
         "toolCall" => {
-            let name = string(data,"toolName")
             let status = string(data,"state")
-            let label = if status == "" { name.clone() } else { "$name  ·  $status" }
-            let params = json_summary(data,"args")
-            let output = json_summary(data,"result")
-            f.record(turn,id,.Tool,label,params,output,done)
+            f.record(turn,id,.Tool,string(data,"toolName"),kept_json(get(data,"args")),kept_json(get(data,"result")),done,.Some(step_in(data)))
             if done && (data.get_view("inputDigest").is_some() || data.get_view("retryOf").is_some()) { f.retry_status(turn,id,data,status) }
         }
         "todos" => {
@@ -190,13 +238,6 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
     }
 }
 
-fn json_summary(v: std.json.Value, key: str) -> str {
-    let .Some(x) = v.get_view(key) else { return "" }
-    if x.is_null() { return "" }
-    if x.as_str() is .Some(text) { return shorten(text, 16384) }
-    shorten(x.encode(),16384)
-}
-
 fn Feed.pan(mut f: Feed, amount: f32) {
     if !amount.is_finite() { return }
     f.settle()
@@ -204,12 +245,124 @@ fn Feed.pan(mut f: Feed, amount: f32) {
     f.follow = f.list.offset() + ui.engine.units(f.measured_h) + 64 >= f.list.rows.total()
 }
 
+/// Gives a new row to the group that ends the chat, or lets it start one.
+priv fn Feed.join(mut f: Feed, i: u64) {
+    if !f.rows[i].is_step() { return }
+    let at = i
+    while at > 0 {
+        at -= 1
+        if f.rows[at].is_step() { f.rows[i].head = f.rows[at].head; return }
+        if !f.rows[at].hidden { return }
+    }
+}
+
+fn Row.is_step(row: Row) -> bool { row.role is .Tool | .Reason }
+
+/// Whether an opened step is open before anybody touched it.
+fn Row.starts_open(row: Row) -> bool { if row.step is .Some(step) { step.state is .Failed | .Waiting } else { row.text.len() <= 400 } }
+
+/// Makes all groups again, for a loaded chat or another view of it.
+fn Feed.regroup(mut f: Feed) {
+    let plan: Option<u64> = .None
+    for i in 0..f.rows.len() {
+        f.rows[i].head = i
+        f.rows[i].hidden = f.rows[i].role is .Note && !f.trace
+        if f.rows[i].role is .Checklist { if plan is .Some(old) { f.rows[old].hidden = true }; plan = .Some(i) }
+        f.hide_script(i)
+    }
+    for i in 0..f.rows.len() { f.join(i) }
+    for i in 0..f.rows.len() { if f.rows[i].head == i { f.sum_up(i) } }
+}
+
+/// Settles a row that changed: what it hides, its group, and its height until it is measured.
+priv fn Feed.gather(mut f: Feed, i: u64) {
+    if f.loading { return }
+    if f.rows[i].role is .Note { f.rows[i].hidden = !f.trace }
+    if f.rows[i].role is .Checklist {
+        for j in 0..i { if f.rows[j].role is .Checklist { f.rows[j].hidden = true } }
+    }
+    f.hide_script(i)
+    f.sum_up(f.rows[i].head)
+}
+
+/// A script shows as the calls that it made.
+priv fn Feed.hide_script(mut f: Feed, i: u64) {
+    if f.trace || !(f.rows[i].role is .Tool) { return }
+    let .Some(parent) = protocol.code_mode.parent_item_id(f.rows[i].item) else { return }
+    let turn = f.rows[i].turn.clone()
+    let .Some(at) = f.by_item.get_cloned("${turn.len()}:$turn$parent") else { return }
+    if at >= i { return }
+    if f.rows[at].step is .Some(step) && step.state is .Failed | .Denied { return }
+    f.rows[at].hidden = true
+}
+
+priv fn Feed.sum_up(mut f: Feed, head: u64) {
+    if !f.rows[head].is_step() { let _ = f.list.resize(head,if f.rows[head].hidden { 0.0 } else { estimate_height(f.rows[head]) }); return }
+    let g = Group { last: head }
+    let tally = Tally {}
+    let i = head
+    while i < f.rows.len() && (f.rows[i].head == head || f.rows[i].hidden) {
+        if f.rows[i].head == head && !f.rows[i].hidden {
+            g.last = i
+            g.count += 1
+            if f.rows[i].step is .Some(step) {
+                tally.add(step)
+                g.tools += 1
+                g.only = i
+                g.added += step.added
+                g.removed += step.removed
+                if step.state is .Failed | .Denied { g.failed = true }
+                if f.rows[i].retryable { g.retry = .Some(i) }
+            }
+        }
+        if i > head { let _ = f.list.resize(i,0.0) }
+        i += 1
+    }
+    g.sentence = tally.sentence()
+    f.rows[head].group = move g
+    f.prepare(head)
+    let _ = f.list.resize(head,estimate_height(f.rows[head]))
+}
+
+/// Reads what the open steps of a group show.
+fn Feed.prepare(mut f: Feed, head: u64) {
+    if !f.is_open(head) { return }
+    for i in head..std.num.min(f.rows.len(),f.rows[head].group.last+1) {
+        let usual = f.rows[i].starts_open()
+        if f.rows[i].step is .Some(step) && step.detail.is_none() && f.rows[i].fold.open(usual) {
+            let next = step.clone()
+            next.detail = .Some(detail_in(step,f.rows[i].text,f.rows[i].details))
+            f.rows[i].step = .Some(move next)
+        }
+    }
+}
+
+fn Feed.is_open(f: Feed, head: u64) -> bool { f.rows[head].group_fold.open(f.rows[head].group.failed || f.trace) }
+
+/// The last row that shows. A running turn works in it.
+fn Feed.last(f: Feed) -> Option<u64> {
+    let i = f.rows.len()
+    while i > 0 {
+        i -= 1
+        if !f.rows[i].hidden { return .Some(i) }
+    }
+    .None
+}
+
+/// Moves the clock on, and says whether a time on the screen changed with it.
+fn Feed.tick(mut f: Feed, now: u64, turn: str) -> bool {
+    let changed = now != f.now && turn != ""
+    f.now = now
+    if f.turn != turn { f.turn = turn.clone(); f.turn_began = now }
+    changed
+}
+
 /// The two Fenwick trees in ui.VList use 1/64 point units. Maintain one
 /// estimate per row, update only visible measured heights. A growing last
 /// response cannot pull the reader away from a previous message.
 fn estimate_height(row: Row) -> f32 {
     let lines = std.num.min(96,row.text.len()/72 + row.blocks.len())
-    if row.role is .Tool | .Reason && !row.open { return 56.0 }
+    if row.is_step() { return if row.group.count == 0 { 0.0 } else if row.group_fold.open(row.group.failed) { 48.0+38.0*std.num.min(row.group.count,64).to_f32() } else { 40.0 } }
     60.0 + 21.0 * lines.to_f32()
 }
 
@@ -241,8 +394,8 @@ fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>) -> bool {
     }
     for i in at.first..std.num.min(at.end,f.list.len()) {
         let .Some(rect) = scene.rect_of(key.index(i)) else { continue }
-        if rect.h <= 0.0 || !rect.h.is_finite() || rect.h > 16777216.0 { continue }
-        if f.list.resize(i,std.num.max(rect.h,44.0)) { changed = true }
+        if rect.h < 0.0 || !rect.h.is_finite() || rect.h > 16777216.0 { continue }
+        if f.list.resize(i,rect.h) { changed = true }
     }
     let offset = f.list.offset()
     f.settle()

@@ -81,6 +81,7 @@ struct State {
     browser: Browser = Browser {},
     preview: Document = Document {},
     word: WordView = WordView {},
+    pdf: PdfView = PdfView {},
     reading: Option<ReadMessage> = .None,
     copy_request: Option<str> = .None,
     saving: Option<SaveRequest> = .None,
@@ -193,12 +194,14 @@ enum Effect {
     OpenUrl(str),
     SaveCopy,
     WordSaveAs, WordPicture,
+    WritePdf(PdfWrite),
     /// Shows a file in Finder or its like.
     Reveal(str),
 }
 
 enum Msg {
     Word(WordAction),
+    Pdf(PdfAction),
     Popup(PopupAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
@@ -241,6 +244,11 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         word_update(mut s,move action,mut cmds)
         return
     }
+    if msg is .Pdf(_) {
+        let .Pdf(action) = move msg else { return }
+        pdf_update(mut s,move action,mut cmds)
+        return
+    }
     let compose = msg is .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     s.act(move msg)
     if compose && s.screen == .Chat && s.widget.source == "" {
@@ -268,6 +276,7 @@ fn State.act(mut s: State, move msg: Msg) {
     }
     match move msg {
         .Word(action) => s.word_action(move action)
+        .Pdf(action) => s.pdf_action(move action)
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
         .Project(action) => s.project_action(move action)
         .Setup(action) => s.setup_action(move action)
@@ -326,7 +335,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .CommitEdit => s.commit_edit()
         .UndoFile => s.undo_edit(false)
         .RedoFile => s.undo_edit(true)
-        .SaveCopy => if s.word_open() { s.word_action(.File(.SaveAs)) } else if s.flush_editor() && s.preview.can_save() { s.effects.push(.SaveCopy) }
+        .SaveCopy => if s.pdf_open() { s.save_pdf(false) } else if s.word_open() { s.word_action(.File(.SaveAs)) } else if s.flush_editor() && s.preview.can_save() { s.effects.push(.SaveCopy) }
         .CloseFile => if s.preview.layout.is_some() { s.preview.close_layout() } else { s.act(.Navigate(.Files)) }
         .ResetFile => {
             if s.pending_file_changes() { s.discard_requested = true }
@@ -544,6 +553,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.reading = .None
     s.copy_request = .None
     s.close_word()
+    s.close_pdf()
     s.preview = Document {}
     s.widget = Widget {}
     s.challenge = .None

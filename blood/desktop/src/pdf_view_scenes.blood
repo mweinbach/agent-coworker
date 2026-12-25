@@ -1,0 +1,136 @@
+/// The sample document of the PDF scenes, and a worker for them that answers at once.
+namespace desktop
+
+const PDF_SCENES: str = """
+pdf-preview
+pdf-editing
+pdf-marks
+pdf-find
+pdf-context
+pdf-zoomed
+pdf-leave
+pdf-changed
+"""
+
+struct PdfScene { desk: PdfDesk = PdfDesk {}, did: u64 = 0 }
+
+/// Asks for the sample if this scene is about a PDF.
+fn State.pdf_scene(mut s: State, name: str) -> bool {
+    if !PDF_SCENES.lines().any({ line => line == name }) { return false }
+    s.read_pdf(std.path.join(s.root,"Studio visit.pdf"),std.bytes.of_str(sample_report()))
+    s.screen = .Preview
+    true
+}
+
+/// Measures the pane, answers what is asked, and then goes on with the scene. True if it has to be drawn again.
+fn PdfScene.step(mut p: PdfScene, mut s: State, name: str, w: ui.Scene<Msg>, device: f64, installed: Vec<drawing_fonts.Installed>) -> bool
+    needs { drawing_fonts.FontFiles, std.sys.Clock }
+{
+    let is_moved = s.pdf_measure(w,device)
+    let is_answered = p.answer(mut s,installed)
+    if is_moved || is_answered { return true }
+    if !s.pdf_open() || s.pdf.doc[0].pane.h <= 0.0 { return false }
+    p.did += 1
+    s.pdf_scene_does(name,p.did)
+}
+
+/// Answers all the questions that wait. True if there were any.
+fn PdfScene.answer(mut p: PdfScene, mut s: State, installed: Vec<drawing_fonts.Installed>) -> bool needs { drawing_fonts.FontFiles, std.sys.Clock } {
+    let is_answered = false
+    while s.next_pdf_job() is .Some(job) {
+        let doc = job.doc
+        let answer = provide { pdf_tools.LocalOcr } { p.desk.answer(move job,installed) }
+        s.pdf_answer(doc,move answer)
+        is_answered = true
+    }
+    is_answered
+}
+
+/// Selects these words of the page in view.
+fn PdfDoc.choose(mut d: PdfDoc, words: str) {
+    let found: Option<PdfRange> = .None
+    if d.layer_of(d.here) is .Some(layer) && (try layer.text.find(words)) is .Ok(at) {
+        found = .Some(PdfRange { from: PdfPlace { page: d.here, at: layer.char_at(at) }, to: PdfPlace { page: d.here, at: layer.char_at(at+words.len()) } })
+    }
+    d.range = found
+}
+
+/// The next thing that is done in a scene. False when it is over.
+priv fn State.pdf_scene_does(mut s: State, name: str, step: u64) -> bool {
+    match (name,step) {
+        ("pdf-editing" | "pdf-marks" | "pdf-leave" | "pdf-changed",1) => s.pdf_action(.Edit)
+        ("pdf-editing",2) => s.pdf.doc[0].choose("two rooms, and a crew of two for the day")
+        ("pdf-marks",2) => s.pdf.doc[0].choose("a first cut in five business days")
+        ("pdf-marks",3) => s.pdf_action(.Mark(.Highlight))
+        ("pdf-marks",4) => { s.pdf_action(.Color(2)); s.pdf.doc[0].choose("Both need a deposit") }
+        ("pdf-marks",5) => s.pdf_action(.Mark(.Underline))
+        ("pdf-marks",6) => s.pdf_action(.NoteTool)
+        ("pdf-marks",7) => { let spot = s.pdf.doc[0].spot(0); let k = s.pdf.doc[0].scale; s.pdf_action(.Press { x: (spot.x+470.0*k).to_f32(), y: (spot.y+150.0*k).to_f32(), clicks: 1, extends: false }) }
+        ("pdf-marks",8) => { s.pdf_action(.Release); s.pdf_action(.Comment("Is the deposit refundable?")) }
+        ("pdf-find",1) => { s.pdf_action(.Find(.Open)); s.pdf_action(.Words("room")) }
+        ("pdf-find",2) => s.pdf_action(.Find(.Next))
+        ("pdf-context",1) => {
+            s.pdf.doc[0].choose("Finch Films")
+            s.popup = Popup { key: "context pdf", at: ui.Rect.new(300.0,300.0,0.0,0.0), items: pdf_context(s.pdf.doc[0]) }
+        }
+        ("pdf-zoomed",1) => s.pdf_action(.Pinch { by: 0.7, x: 200.0, y: 200.0 })
+        ("pdf-leave",2) => s.pdf_action(.Rotate)
+        ("pdf-leave",3) => s.pdf_action(.Close)
+        ("pdf-changed",2) => s.pdf_action(.Rotate)
+        ("pdf-changed",3) => { let path = s.preview.path.clone(); s.pdf_changed_on_disk(path,"another") }
+        _ => return false
+    }
+    true
+}
+
+/// Three pages with headings, text, a table, a link to another page and one to the web.
+fn sample_report() -> str {
+    let pages: [str] = [
+        """
+        BT /F2 24 Tf 72 700 Td (Studio visit) Tj /F1 11 Tf 0 -34 Td 16 TL
+        (Finch Films showed us two rooms, and a crew of two for the day. Each room can be held for a week.) Tj T*
+        (They promise a first cut in five business days, and two rounds of revisions.) Tj ET
+        BT /F2 15 Tf 72 606 Td (Rooms) Tj ET
+        0.93 0.95 0.98 rg 72 566 468 24 re f 0 g 0.6 G 0.75 w 72 518 468 72 re S 72 566 m 540 566 l 72 542 m 540 542 l S
+        BT /F2 11 Tf 82 574 Td (Room) Tj 140 0 Td (Day rate) Tj 120 0 Td (Notes) Tj ET
+        BT /F1 11 Tf 82 550 Td (Room A) Tj 140 0 Td ($900) Tj 120 0 Td (Daylight, seats four) Tj ET
+        BT /F1 11 Tf 82 526 Td (Room B) Tj 140 0 Td ($650) Tj 120 0 Td (Quiet, no windows) Tj ET
+        BT /F1 11 Tf 72 488 Td 16 TL (Both need a deposit. We can move the date once without a fee.) Tj T* 0 0.35 0.75 rg (See the schedule on page 3) Tj 0 g ( or ) Tj 0 0.35 0.75 rg (the photos online) Tj ET
+        """,
+        """
+        BT /F2 18 Tf 72 700 Td (What it costs) Tj /F1 11 Tf 0 -30 Td 16 TL
+        (Alder Studio quoted $6,500 and Finch Films $7,200 for the same day of event capture.) Tj T*
+        (The room is part of both prices. An extra round of revisions is not.) Tj ET
+        0.98 0.56 0.33 rg 72 520 260 34 re f 0.62 0.76 0.9 rg 72 470 288 34 re f
+        BT 0 g /F1 11 Tf 82 533 Td (Alder Studio) Tj 0 -50 Td (Finch Films) Tj ET
+        """,
+        """
+        BT /F2 18 Tf 72 700 Td (Schedule) Tj /F1 11 Tf 0 -30 Td 20 TL
+        (Monday: hold the room and send the deposit.) Tj T*
+        (Wednesday: confirm the crew.) Tj T*
+        (Friday: record in Room A, from 9 to 5.) Tj ET
+        """,
+    ]
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R] /Count 3 /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+    ]
+    for i in 0..pages.len {
+        let links = if i > 0 { "" } else {
+            " /Annots [<< /Type /Annot /Subtype /Link /Rect [72 468 208 482] /Border [0 0 0] /Dest [9 0 R /XYZ 0 792 0] >> << /Type /Annot /Subtype /Link /Rect [222 468 306 482] /Border [0 0 0] /A << /S /URI /URI (https://example.com/rooms) >> >>]"
+        }
+        objects.push("<< /Type /Page /Parent 2 0 R /Contents ${6+2*i} 0 R$links >>")
+        objects.push("<< /Length ${pages[i].len()} >>\nstream\n${pages[i]}\nendstream")
+    }
+    let file = "%PDF-1.4\n"
+    let table = "xref\n0 ${objects.len()+1}\n0000000000 65535 f \n"
+    for i in 0..objects.len() {
+        let offset = "${file.len()}"
+        for _ in offset.len()..10 { table.push("0") }
+        table.push("$offset 00000 n \n")
+        file.push("${i+1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    "$file${table}trailer\n<< /Size ${objects.len()+1} /Root 1 0 R >>\nstartxref\n${file.len()}\n%%EOF\n"
+}

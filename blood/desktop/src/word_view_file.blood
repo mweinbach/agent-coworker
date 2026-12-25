@@ -185,6 +185,7 @@ fn State.word_busy(s: State) -> bool { s.word.file.asked.is_some() || s.word.fil
 fn State.show_word(mut s: State, move opened: WordOpened) {
     let WordOpened { session, fonts, file } = move opened
     s.close_word()
+    s.close_pdf()
     s.preview = Document { path: file.path.clone(), kind: .Word }
     s.word.doc.push(WordDoc { session: move session, fonts: move fonts, file: move file, paper: Paper.new() })
     s.screen = .Preview

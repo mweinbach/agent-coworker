@@ -65,7 +65,8 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, show: bool) {
         }
         v.key(.Char { ch: 'o' },shifted,.Attach)
     }
-    if s.screen == .Preview {
+    // A PDF has its own keys, see [[pdf_screen]].
+    if s.screen == .Preview && !s.pdf_open() {
         v.key(.Char { ch: 's' },cmd,.SaveCopy)
         v.key(.Char { ch: 's' },shifted,.SaveCopy)
         v.key(.Char { ch: 'z' },cmd,.UndoFile)
@@ -77,7 +78,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, show: bool) {
     }
     if s.error != "" || s.info != "" { v.key(.Escape,ui.Mods {},.Dismiss) }
     else if s.screen == .Chat && s.showing_files(v.vp().w) { v.key(.Escape,ui.Mods {},.Inspector) }
-    else if s.screen == .Preview { v.key(.Escape,ui.Mods {},.CloseFile) }
+    else if s.screen == .Preview { if !s.pdf_open() { v.key(.Escape,ui.Mods {},.CloseFile) } }
     else if s.screen != .Chat { v.key(.Escape,ui.Mods {},.Navigate(.Chat)) }
     else if s.widget.source != "" { v.key(.Escape,ui.Mods {},.EndWidget) }
 }

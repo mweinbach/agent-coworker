@@ -5,6 +5,8 @@ namespace desktop
 
 const MAX_FILE: u64 = 12 * 1024 * 1024
 const BATCH: u64 = 80
+/// The most that the server gives of a file. What is as long as this may have been cut off.
+priv const MAX_READ: u64 = 15 * 1024 * 1024
 
 struct Entry { path: str, name: str, folder: bool, bytes: u64 }
 
@@ -52,6 +54,7 @@ priv fn State.read_path(mut s: State, path: str, dir: bool) {
     if !dir && s.saving.is_some() { s.error = "Finish saving the copy before opening another file."; return }
     if !dir && full == s.preview.path && s.preview.dirty { s.screen = .Preview; return }
     if !dir && s.word_open() && s.preview.dirty { s.leave_word(.Open(full)); return }
+    if !dir && s.pdf_open() && s.preview.dirty { s.leave_pdf(.Open(full)); return }
     if !dir && s.preview.dirty { s.error = "Save a copy or discard your edits before opening another file."; return }
     let encoded = ""
     std.url.encode_component(mut encoded,full)
@@ -59,7 +62,7 @@ priv fn State.read_path(mut s: State, path: str, dir: bool) {
     s.serial += 1
     let stamp = s.serial
     let id = "desktop-file-$stamp"
-    let uri = if dir { "/cowork/fs/list?path=$encoded" } else { "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_FILE+1}" }
+    let uri = if dir { "/cowork/fs/list?path=$encoded" } else { "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_READ}" }
     s.pending.insert(id.clone(),Pending { method, value: full, stamp })
     s.effects.push(.File { id, path: uri })
     s.browser.self_refresh = false
@@ -110,8 +113,10 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
         s.browser.address.set(s.browser.folder)
         return
     }
-    if body.len() > MAX_FILE { s.error = "This preview exceeds 12 MiB. Attach the file to ask about it."; return }
+    let is_pdf = format(q.value) == .Pdf
+    if body.len() >= MAX_READ || (!is_pdf && body.len() > MAX_FILE) { s.error = "This preview exceeds ${if is_pdf { "15" } else { "12" }} MiB. Attach the file to ask about it."; return }
     s.browser.busy = true
+    if is_pdf { s.read_pdf(q.value,move body); return }
     if is_word_file(q.value) { s.work.push(.Word { stamp: q.stamp, read: WordRead { path: q.value.clone(), bytes: move body }, is_new: true }); return }
     s.work.push(.Inspect { stamp: q.stamp, path: q.value.clone(), bytes: move body })
 }

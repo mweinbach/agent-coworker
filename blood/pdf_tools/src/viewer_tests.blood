@@ -17,6 +17,17 @@ test "the characters of a page are found and lie where they are drawn" {
     assert v.find(0, "missing").is_empty() && v.find(4, "hello").is_empty()
 }
 
+test "text is chosen by places, words and lines" {
+    let v = small_view()?
+    let .Some(layer) = v.layer(0) else { fail tool_core.error("no layer") }
+    let (first, last) = (layer.chars[6].rect, layer.chars[28].rect)
+    assert layer.near(first.x + 1.0, first.y + 4.0) == .Some(6) && layer.near(190.0, first.y + 4.0) == .Some(17) && layer.near(190.0, 95.0) == .Some(28)
+    assert layer.word_at(8) == (6, 14) && layer.line_at(20) == (18, 29) && layer.line_at(3) == (0, 18)
+    let areas = layer.lines(6, 24)
+    assert areas.len() == 2 && areas[0].x == first.x && areas[1].y > areas[0].y && areas[1].x + areas[1].w < last.x
+    assert layer.words(6, 24) == "Darkline MCP\nSecond" && layer.words(0, 99) == layer.text && layer.lines(9, 9).is_empty()
+}
+
 test "changes are undone, repeated and saved" {
     let v = small_view()?
     let before = v.pages()[0]

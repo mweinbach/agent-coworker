@@ -12,9 +12,10 @@ enum Work {
 
 /// A page request is a snapshot of the latest view selection. Ordinary jobs
 /// like export still run even if the user switches views before the next pump.
-enum WorkerInput { Job(Work), Page(OfficeRequest) }
+enum WorkerInput { Job(Work), Page(OfficeRequest), Pdf(PdfJob) }
 
 enum Completion {
+    Pdf { doc: u64, answer: PdfAnswer },
     Word { stamp: u64, is_new: bool, result: WordResult },
     Page { stamp: u64, result: Result<OfficeRaster,FileError> },
     Exported { stamp: u64, result: Result<Document,FileError> },
@@ -22,13 +23,21 @@ enum Completion {
     Generated { stamp: u64, result: Result<Widget,FileError> },
 }
 
-fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, author: str, places: system_fonts.Places) needs { std.sys.Clock, std.sys.Fs } {
+/// The open PDF waits in `desks` between two connections, for the worker of the next one.
+fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, author: str, places: system_fonts.Places, desks: std.sync.Channel<PdfDesk>) needs { std.sys.Clock, std.sys.Fs } {
     let fonts: Option<Vec<drawing_fonts.Installed>> = .None
+    let desk = desks.try_recv().ok() ?? PdfDesk {}
     provide { SafeSvg } {
         let guard = visualization.RunawayGuard.new()
         while true {
-            let .Ok(w) = try work.recv() else { return }
+            let .Ok(w) = try work.recv() else { break }
             let task = match move w {
+                .Pdf(job) => {
+                    if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
+                    let doc = job.doc
+                    let answer = provide { system_fonts.Files, pdf_tools.LocalOcr } { desk.answer(move job,fonts ?? []) }
+                    Completion.Pdf { doc, answer }
+                }
                 .Page(request) => {
                     // Supply the print header's date and time outside the pure renderer.
                     let seconds = std.sys.Clock.wall().ns.div_floor(1_000_000_000)
@@ -52,13 +61,15 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                     }
                 }
             }
-            if results.send(move task).is_err() { return }
+            if results.send(move task).is_err() { break }
         }
     }
+    if desks.try_send(move desk).is_err() { return }
 }
 
 fn State.accept_job(mut s: State, move job: Completion) {
     match move job {
+        .Pdf { doc, answer } => s.pdf_answer(doc,move answer)
         .Word { stamp, is_new, result } => s.word_ready(stamp,is_new,move result)
         .Page { stamp, result } => s.preview.receive_page(stamp,move result)
         .Document { stamp, result } => {
@@ -69,6 +80,7 @@ fn State.accept_job(mut s: State, move job: Completion) {
                     if !s.flush_editor() { return }
                     if s.preview.dirty { s.error = "Save a copy or discard edits before changing files."; return }
                     s.close_word()
+                    s.close_pdf()
                     s.preview = move file
                     s.screen = .Preview
                     s.answer.set("")

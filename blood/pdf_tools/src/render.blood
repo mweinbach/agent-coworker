@@ -166,10 +166,14 @@ fn Book.paint_run(mut d: Book, mut fonts: drawing_text.TextFonts, slot: u64, run
     }
     let (family, emphasis) = stand_in(run.font)
     let style = drawing_text.TextStyle { family, emphasis, size: run.size, color: run.color }
-    let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text: run.text.clone(), style }], drawing_text.ParagraphOptions {})
+    let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text: run.text.clone(), style: style.clone() }], drawing_text.ParagraphOptions {})
     if layout.lines.is_empty() { return }
     let baseline = layout.lines[0].baseline
-    let scale = if layout.lines[0].width > 0.01 && run.advance > 0.0 { run.advance / layout.lines[0].width } else { 1.0 }
+    // A line doesn't count the spaces at its end, and the advance of a run does.
+    let blanks = run.text.len() - run.text.trim_end_view().len()
+    let width = layout.lines[0].width
+    if width > 0.01 && blanks > 0 { width += blanks.to_f64() * (drawing_text.measure(mut fonts, "a a", style) - drawing_text.measure(mut fonts, "aa", style)) }
+    let scale = if width > 0.01 && run.advance > 0.0 { run.advance / width } else { 1.0 }
     let k = std.f64.sqrt(run.matrix.c * run.matrix.c + run.matrix.d * run.matrix.d)
     if k < 1e-5 { return }
     let t = run.matrix
@@ -266,7 +270,7 @@ fn Book.appearances(mut d: Book, page: u64, g: Geometry) -> Scene fails { tool_c
     let scene = Scene { page, geometry: g.clone(), resources: 0 }
     for id in d.annots(page)? {
         let form = d.look_of(id)
-        if form == 0 || d.dim(id, "F") & 35 != 0 { continue }
+        if form == 0 || d.dim(id, "F") & 35 != 0 || d.skips_notes && d.tag(id, "Subtype") == "Text" { continue }
         let made = try d.appearance_of(id, form, g, mut scene)
         if !d.lenient { let _ = made? }
     }
@@ -335,6 +339,7 @@ fn Book.paint_annotations(mut d: Book, page: u64, g: Geometry, mut fonts: drawin
         if slot == 0 { continue }
         let b = g.top.box(d.rect(slot)?)
         let name = d.tag(id, "Subtype")
+        if d.skips_notes && name == "Text" { continue }
         let c = d.annotation_color(id).with_alpha(std.f64.clamp(d.at(id, "CA", 1.0), 0.0, 1.0))
         if name == "Widget" && d.get(id,"MK") != 0 {
             let icon = d.get(d.get(id,"MK"),"I")

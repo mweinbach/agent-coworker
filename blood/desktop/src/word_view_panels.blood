@@ -9,12 +9,13 @@ priv const MAX_CHANGES: u64 = 100
 priv const MAX_PARTS: u64 = 12
 priv const MAX_COMMENTS: u64 = 200
 
-/// Where the view is in the window, to give a part of it the keyboard and to read the size of the pages.
-fn word_root(s: State) -> ui.Id {
+/// Where the view of a file is in the window, to give a part of it the keyboard and to read the size of the pages.
+fn preview_root(s: State) -> ui.Id {
     let main = in_window("shell").child("main")
-    let page = if s.files_open && s.project_folder() && s.word.window >= 1260.0 { main.child("reader-files") } else { main }
-    page.child("word")
+    if s.files_open && s.project_folder() && s.word.window >= 1260.0 { main.child("reader-files") } else { main }
 }
+
+fn word_root(s: State) -> ui.Id { preview_root(s).child("word") }
 
 fn word_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.col("word",ui.Box { h: .Fill }) { mut v =>
@@ -154,7 +155,7 @@ priv fn word_restrictions(d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
 
 /// Words with their buttons in a line below.
 @inline
-priv fn note_box(mut v: ui.View<Msg>, p: Paint, key: str, words: str, controls: |mut ui.View<Msg>| -> ()) {
+fn note_box(mut v: ui.View<Msg>, p: Paint, key: str, words: str, controls: |mut ui.View<Msg>| -> ()) {
     v.col(key,ui.Box { gap: 7.0, pad: ui.Insets.xy(14.0,9.0), style: fill(mut v,p.soft) }) { mut v =>
         let on = p.on(p.soft)
         paragraph(mut v,"words",words,on.text,13.0)
@@ -347,7 +348,7 @@ priv fn word_foot(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
 
 // The pages
 
-priv fn wash_of(kind: MarkKind, p: Paint) -> ui.Color {
+fn wash_of(kind: MarkKind, p: Paint) -> ui.Color {
     // Shares for paper, which is white in every theme. The window blends in linear light, so they are above those in Rust.
     match kind {
         .Selected => ui.Color.from_rgb(accent_hex(p),0.34)
@@ -359,32 +360,36 @@ priv fn wash_of(kind: MarkKind, p: Paint) -> ui.Color {
 
 priv fn accent_hex(p: Paint) -> u32 { match p.shade { .BurntOrange => 0xea8c64, .OchreAmber => 0xde9e35, .KhakiSand => 0xcbb27d } }
 
+/// The white sheet of a page with its shadow, as far as it is in the pane.
+fn paper_sheet(mut v: ui.View<Msg>, spot: PageSpot, pane: ui.Size) {
+    let top = std.num.max(spot.y.to_f32(),-24.0)
+    let bottom = std.num.min((spot.y+spot.h).to_f32(),pane.h+24.0)
+    let left = std.num.max(spot.x.to_f32(),-24.0)
+    let right = std.num.min((spot.x+spot.w).to_f32(),pane.w+24.0)
+    put_at(mut v,"paper-${spot.index}",ui.Rect.new(left,top,right-left,bottom-top)) { mut v =>
+        v.rect("paper",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: 0.18 }) })
+    }
+}
+
 fn word_pages(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
-    let (width,height) = (d.view.width.to_f32(),d.view.height.to_f32())
+    let pane = ui.Size { w: d.view.width.to_f32(), h: d.view.height.to_f32() }
     let ground = v.style(ui.Style { bg: .Some(p.well), clip_children: true })
     v.stack("pages",ui.Box { h: .Fill, style: ground }) { mut v =>
-        let shadow = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: 0.18 })
-        for spot in d.spots {
-            let top = std.num.max(spot.y.to_f32(),-24.0)
-            let bottom = std.num.min((spot.y+spot.h).to_f32(),height+24.0)
-            let left = std.num.max(spot.x.to_f32(),-24.0)
-            let right = std.num.min((spot.x+spot.w).to_f32(),width+24.0)
-            put_at(mut v,"paper-${spot.index}",ui.Rect.new(left,top,right-left,bottom-top)) { mut v => v.rect("paper",ui.Box { h: .Fill, style: shadow }) }
-        }
-        for spot in d.spots { d.paper.strips_of(mut v,spot,d.scale,height) }
+        for spot in d.spots { paper_sheet(mut v,spot,pane) }
+        for spot in d.spots { d.paper.strips_of(mut v,spot,d.scale,pane.h) }
         v.stack("marks",ui.Box { h: .Fill }) { mut v =>
             for mark in d.marks { for spot in d.spots { if spot.index == mark.page {
                 let _ = v.paint_rect(ui.PaintRect { at: on_screen(d,spot,mark.rect), fill: wash_of(mark.kind,p) })
             } } }
         }
         v.stack("caret",ui.Box { h: .Fill }) { mut v => word_caret(s,d,mut v,p) }
-        scroll_thumb(d,mut v,p)
+        scroll_thumb(pane,d.view.top,d.whole_height,mut v,p)
     }
     v.describe(0u8,if d.is_editable { "Document" } else { "Document preview" })
     let is_editable = d.is_editable
     v.on_input() { move e => match e.kind {
         .Down { button, clicks } => match button {
-            .Left => if e.x > e.rect.w-14.0 && d.whole_height > d.view.height { .Send(.Word(.ScrollTo(thumb_target(d,e.y)))) } else { .Send(.Word(.Press { x: e.x, y: e.y, clicks, mods: e.mods })) }
+            .Left => if e.x > e.rect.w-14.0 && d.whole_height > d.view.height { .Send(.Word(.ScrollTo(thumb_target(pane,d.whole_height,e.y)))) } else { .Send(.Word(.Press { x: e.x, y: e.y, clicks, mods: e.mods })) }
             .Right => .Send(.Word(.Point { x: e.x, y: e.y, at: ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0) }))
             _ => .Pass
         }
@@ -450,19 +455,21 @@ priv fn word_caret(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
 
 // The bar at the right edge
 
-priv fn thumb_size(d: WordDoc) -> f32 { std.num.max(28.0,(d.view.height*d.view.height/std.num.max(d.whole_height,1.0)).to_f32()) }
+/// How long the thumb is for pages of this height, in points.
+priv fn thumb_size(pane: ui.Size, whole: f64) -> f32 { std.num.max(28.0,(pane.h.to_f64()*pane.h.to_f64()/std.num.max(whole,1.0)).to_f32()) }
 
-priv fn thumb_target(d: WordDoc, y: f32) -> f32 {
-    let room = d.view.height.to_f32()-thumb_size(d)
+/// Where the pages scroll to for a click at this height.
+fn thumb_target(pane: ui.Size, whole: f64, y: f32) -> f32 {
+    let room = pane.h-thumb_size(pane,whole)
     if room <= 0.0 { return 0.0 }
-    std.num.clamp((y-thumb_size(d)/2.0)/room,0.0,1.0)*(d.whole_height-d.view.height).to_f32()
+    std.num.clamp((y-thumb_size(pane,whole)/2.0)/room,0.0,1.0)*(whole-pane.h.to_f64()).to_f32()
 }
 
-priv fn scroll_thumb(d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
-    if d.whole_height <= d.view.height || d.view.height <= 0.0 { return }
-    let room = d.view.height.to_f32()-thumb_size(d)
-    let top = (d.view.top/(d.whole_height-d.view.height)).to_f32()*room
+fn scroll_thumb(pane: ui.Size, at: f64, whole: f64, mut v: ui.View<Msg>, p: Paint) {
+    if whole <= pane.h.to_f64() || pane.h <= 0.0 { return }
+    let size = thumb_size(pane,whole)
+    let top = (at/(whole-pane.h.to_f64())).to_f32()*(pane.h-size)
     v.stack("thumb",ui.Box { h: .Fill }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(d.view.width.to_f32()-9.0,top+2.0,6.0,thumb_size(d)-4.0), fill: p.on(p.well).edge_strong, radius: 3.0 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(pane.w-9.0,top+2.0,6.0,size-4.0), fill: p.on(p.well).edge_strong, radius: 3.0 })
     }
 }

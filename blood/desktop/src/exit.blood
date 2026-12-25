@@ -18,6 +18,7 @@ fn State.unsaved_work(s: State) -> bool {
 
 fn State.forget_preview(mut s: State) {
     s.close_word()
+    s.close_pdf()
     s.preview = Document {}
     s.edit.set("")
     s.screen = .Files

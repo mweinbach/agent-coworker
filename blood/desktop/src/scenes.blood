@@ -61,7 +61,6 @@ settings-mcp
 settings-connectors
 settings-agents
 vector-preview
-pdf-preview
 workspace-markdown
 commands
 mentions
@@ -119,7 +118,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES,WORD_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,WORD_SCENES,PDF_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -194,6 +193,8 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
     let width = sel.width.to_f32()
     let height = sel.height.to_f32()
     let w = ui.Scene.open<Msg>(4096,width,height)
+    let pdf = PdfScene {}
+    let installed = if s.pdf.opening.is_some() { provide { system_fonts.Files } { installed_fonts() } } else { [] }
     if sel.snap != "" {
         let sh = ui.Window.open(width,height,"Cowork",if s.dark { .Dark } else { .Light },.Headless { scale: .Scale1x })
         if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
@@ -204,6 +205,11 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.feed.measured(w) { w.invalidate() }
             if provide { system_fonts.Files } { s.word_scene_step(w,1.0) } { s.word_upload(mut sh); w.invalidate() }
+            while provide { system_fonts.Files } { pdf.step(mut s,sel.scene,w,1.0,installed) } {
+                let _ = s.pdf_in_window(mut sh,w)
+                w.invalidate()
+                let _ = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
+            }
             let _ = sh.present_offscreen(mut w, kind, true)
         }
         if !sh.screenshot(sel.snap) { std.sys.Stdio.eprintln("Could not write the scene image."); return 3 }
@@ -320,6 +326,7 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
     if s.desktop_page_scene(name) { return s }
     provide { drawing_fonts.FontFiles.Nothing } { if s.word_scene(name,[],ui.Size { w: 1200.0, h: 800.0 }) { return s } }
+    if s.pdf_scene(name) { return s }
     match name {
         "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
             s.import_fixture(name)
@@ -400,7 +407,6 @@ fn fixture(name: str) -> State {
             let data = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"540\" height=\"245\"><rect fill=\"#332e2d\" width=\"540\" height=\"245\" rx=\"18\"/><rect x=\"54\" y=\"32\" width=\"438\" height=\"40\" rx=\"12\" fill=\"#f99054\"/><rect x=\"54\" y=\"100\" width=\"189\" height=\"40\" rx=\"12\" fill=\"#9ec3e6\"/><rect x=\"54\" y=\"168\" width=\"261\" height=\"40\" rx=\"12\" fill=\"#5fbc92\"/></svg>"
             s.work.push(.Inspect { stamp: s.browser.stamp, path: std.path.join(s.root,"Graphic.svg"), bytes: std.bytes.of_str(data) })
         }
-        "pdf-preview" => s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.pdf"),std.bytes.of_str(sample_pdf())) })
         "markdown" | "workspace-markdown" => {
             let content = "# Launch notes\n\nConfirm handoff dates with the design team.\n\n- Review checklist\n- Schedule the walk-through"
             s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.md"),std.bytes.of_str(content)) })
@@ -656,9 +662,10 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             state.feed.settle()
             let w = ui.Scene.open<Msg>(8192,if narrow { 520.0 } else { 1200.0 },if narrow { 680.0 } else { 800.0 })
             let host = ui.FakeShell {}
-            let settled = for _ in 0..15 {
+            let pdf = PdfScene {}
+            let settled = for _ in 0..30 {
                 let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
-                let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) }
+                let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) || pdf.step(mut state,name,w,1.0,[]) }
                 if !state.feed.measured(w) && !is_moved { break true }
                 w.invalidate()
             } else { false }

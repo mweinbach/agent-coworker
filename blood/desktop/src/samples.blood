@@ -79,9 +79,3 @@ fn sample_pdf() -> str {
     "${file}${xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${file.len()}\n%%EOF\n"
 }
 
-test "PDF previews extract a bounded text layer without opening links" {
-    let data = std.bytes.of_str(sample_pdf())
-    let d = document("Notes.pdf",move data)?
-    assert d.kind == .Plain && d.body.contains("Quarterly launch notes") && d.note.contains("PDF")
-    assert (try document("broken.pdf",std.bytes.of_str("%PDF-1.4"))).is_err()
-}

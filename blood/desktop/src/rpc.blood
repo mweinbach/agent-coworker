@@ -471,7 +471,11 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         s.usage_event(method,p)
         return
     }
-    if method == "cowork/workspace/fileChanged" { s.word_changed_on_disk(p); return }
+    if method == "cowork/workspace/fileChanged" {
+        s.word_changed_on_disk(p)
+        s.pdf_changed_on_disk(string(p,"path"),string(get(p,"version"),"fingerprint"))
+        return
+    }
     if string(p,"threadId") != s.active || s.active == "" { return }
     let turn = string(p,"turnId")
     let item = string(p,"itemId")

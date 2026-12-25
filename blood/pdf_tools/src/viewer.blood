@@ -99,6 +99,7 @@ pub fn Viewer.open(move bytes: Vec<u8>, move fonts: drawing_text.TextFonts) -> V
 fn open_view(bytes: [u8]) -> Book fails { tool_core.Error } {
     let d = open_pdf(bytes)?
     d.lenient = true
+    d.skips_notes = true
     // Annotations are known by their numbers, which some files leave out.
     for i in 0..d.pages.len() {
         let page = d.pages[i]
@@ -113,11 +114,14 @@ pub fn Viewer.is_signed(v: Viewer) -> bool { signed_doc(v.book) }
 
 pub fn Viewer.pages(v: Viewer) -> Vec<PageInfo> {
     let out: Vec<PageInfo> = []
-    for page in v.book.pages {
-        let (w, h) = if (try v.book.geometry(page)) is .Ok(g) { (std.f64.clamp(g.w, 1.0, 14400.0), std.f64.clamp(g.h, 1.0, 14400.0)) } else { (612.0f64, 792.0f64) }
-        out.push(PageInfo { width: w, height: h, look: v.look(page) })
-    }
+    for i in 0..v.book.pages.len() { if v.page(i) is .Some(info) { out.push(info) } }
     out
+}
+
+pub fn Viewer.page(v: Viewer, index: u64) -> Option<PageInfo> {
+    let page = v.book.pages.get_cloned(index)?
+    let (w, h) = if (try v.book.geometry(page)) is .Ok(g) { (std.f64.clamp(g.w, 1.0, 14400.0), std.f64.clamp(g.h, 1.0, 14400.0)) } else { (612.0f64, 792.0f64) }
+    .Some(PageInfo { width: w, height: h, look: v.look(page) })
 }
 
 /// Looks begin with the object of a page, and a changed page gets a number above all of these.
@@ -286,6 +290,90 @@ pub fn PageLayer.char_at(p: PageLayer, byte: u64) -> u64 {
         if p.chars[mid].at < byte { lo = mid + 1 } else { hi = mid }
     }
     lo
+}
+
+/// The areas of the characters from one up to another, one for each line and column.
+pub fn PageLayer.lines(p: PageLayer, from: u64, to: u64) -> Vec<drawing.Rect> {
+    let out: Vec<drawing.Rect> = []
+    for i in from..std.num.min(to, p.chars.len()) {
+        let c = p.chars[i].rect
+        if c.w <= 0.0 || c.h <= 0.0 { continue }
+        if !out.is_empty() {
+            let last = out[out.len() - 1]
+            // The next one continues the line when it is beside it, upright or turned.
+            let across = shared(last.y, last.h, c.y, c.h) && std.f64.abs(c.x - last.x - last.w) < c.h * 2.0
+            let down = shared(last.x, last.w, c.x, c.w) && std.f64.abs(c.y - last.y - last.h) < c.w * 0.5 && last.h > last.w && c.h < c.w
+            if across || down { out[out.len() - 1] = joined(last, c); continue }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// Whether two stretches have more than half of the shorter one in common.
+fn shared(a: f64, a_size: f64, b: f64, b_size: f64) -> bool {
+    std.f64.min(a + a_size, b + b_size) - std.f64.max(a, b) > std.f64.min(a_size, b_size) / 2.0
+}
+
+fn joined(a: drawing.Rect, b: drawing.Rect) -> drawing.Rect {
+    let (x, y) = (std.f64.min(a.x, b.x), std.f64.min(a.y, b.y))
+    drawing.Rect.new(x, y, std.f64.max(a.x + a.w, b.x + b.w) - x, std.f64.max(a.y + a.h, b.y + b.h) - y)
+}
+
+/// The character nearest to a place, or none on a page without text.
+pub fn PageLayer.near(p: PageLayer, x: f64, y: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.f64.INFINITY
+    for i in 0..p.chars.len() {
+        let c = p.chars[i].rect
+        if c.w <= 0.0 || c.h <= 0.0 { continue }
+        let dx = std.f64.max(std.f64.max(c.x - x, x - c.x - c.w), 0.0)
+        let dy = std.f64.max(std.f64.max(c.y - y, y - c.y - c.h), 0.0)
+        // A line beside the place comes before a nearer one above or below.
+        let far = dx + dy * 8.0
+        if far < least { least = far; best = .Some(i) }
+    }
+    best
+}
+
+fn PageLayer.kind_at(p: PageLayer, i: u64) -> u64 {
+    let (from, to) = (p.chars[i].at, if i + 1 < p.chars.len() { p.chars[i + 1].at } else { p.text.len() })
+    if from >= to || to > p.text.len() { return 0 }
+    let piece = p.text[from..to]
+    let c = std.text.decode_char(piece, 0).c
+    if std.text.is_whitespace(c) { 0 } else if std.text.is_alphanumeric(c) || piece.starts_with("_") { 1 } else { 2 }
+}
+
+/// The word with this character: the first character and the one after the last.
+pub fn PageLayer.word_at(p: PageLayer, i: u64) -> (u64, u64) {
+    if i >= p.chars.len() { return (i, i) }
+    let kind = p.kind_at(i)
+    let (from, to) = (i, i + 1)
+    while from > 0 && p.kind_at(from - 1) == kind && !p.breaks(from - 1) { from -= 1 }
+    while to < p.chars.len() && p.kind_at(to) == kind && !p.breaks(to - 1) { to += 1 }
+    (from, to)
+}
+
+/// The line with this character.
+pub fn PageLayer.line_at(p: PageLayer, i: u64) -> (u64, u64) {
+    if i >= p.chars.len() { return (i, i) }
+    let (from, to) = (i, i + 1)
+    while from > 0 && !p.breaks(from - 1) { from -= 1 }
+    while to < p.chars.len() && !p.breaks(to - 1) { to += 1 }
+    (from, to)
+}
+
+/// Whether something parts a character from the next one: a new line, or a space that isn't a character of its own.
+fn PageLayer.breaks(p: PageLayer, i: u64) -> bool {
+    if i + 1 >= p.chars.len() { return true }
+    p.text[p.chars[i].at..p.chars[i + 1].at].contains("\n")
+}
+
+/// The text of the characters from one up to another.
+pub fn PageLayer.words(p: PageLayer, from: u64, to: u64) -> str {
+    if from >= to || from >= p.chars.len() { return "" }
+    let end = if to < p.chars.len() { p.chars[to].at } else { p.text.len() }
+    if to < p.chars.len() { p.text[p.chars[from].at..end].trim_end().clone() } else { p.text[p.chars[from].at..end].clone() }
 }
 
 /// Reads the words of a scanned page. They can be found and copied, and the file stays as it is.

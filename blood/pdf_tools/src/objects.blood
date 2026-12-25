@@ -35,9 +35,13 @@ struct Book {
     decoded: u64 = 0,
     /// Whether what can't be read is left out of a page, instead of refusing the page.
     lenient: bool = false,
+    /// Whether the icons of notes are left out, for a window that draws its own.
+    skips_notes: bool = false,
     /// How much of the memory for fonts is used.
     font_bytes: u64 = 0,
     programs: std.BTreeMap<u64, Program> = std.BTreeMap.new<u64, Program>(),
+    /// The fonts that every reader has to know.
+    standard: drawing_fonts.FontBook = drawing_fonts.FontBook.bundled_only(),
 }
 
 fn Book.add(mut d: Book, move obj: Object) -> u64 {

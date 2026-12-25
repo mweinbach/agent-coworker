@@ -158,6 +158,39 @@ test "office PowerPoint open reorder edit reopen preview renders real PNG slides
     }
 }
 
+test "a deck marked as final takes a whole edited file, and one with a password for changes keeps its own" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-edits-final")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"Deck.pptx")
+        let plain = sample_deck()?
+        let whole = "\"changes\":[],\"file\":\"${std.enc.base64_str(plain,.Standard)}\""
+        for sealed in [false,true] {
+            let deck = slide_files.Deck.open(plain.clone())?
+            if sealed {
+                let main = deck.package.text("ppt/presentation.xml")?.replace("</p:presentation>",r#"<p:modifyVerifier algorithmName="SHA-512" hashValue="AA==" saltValue="AA==" spinValue="1"/></p:presentation>"#)
+                deck.package.set("ppt/presentation.xml",std.bytes.of_str(main))
+            } else {
+                let mark = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"><property pid="2" name="_MarkAsFinal"><bool>true</bool></property></Properties>"#
+                deck.package.set("docProps/custom.xml",std.bytes.of_str(mark))
+                let _ = deck.package.relate("","custom-properties",.Part("docProps/custom.xml"))?
+            }
+            let guarded = deck.save()?
+            std.sys.Fs.write(path,guarded)?
+            let opened = open_editor(home,mut peer,path,true)?
+            // Without the choice of the user, the mark is still in the file that comes back.
+            let same = "\"changes\":[],\"file\":\"${std.enc.base64_str(guarded,.Standard)}\""
+            for change in [r#""changes":[{"id":"s0-0","text":"Edited"}]"#,same] { assert editor_save(home,mut peer,opened,change)? is .Failed { error } && error.kind == .WriteError }
+            assert std.sys.Fs.read(path)? == guarded
+            let done = editor_save(home,mut peer,opened,whole)?
+            assert done is .Failed { .. } == sealed
+        }
+    }
+}
+
 test "office presentation preview malformed archives and workspace code produce errors and escaped text fallback" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys } {

@@ -1,0 +1,265 @@
+/// The presentation editor with its desk and projector, without their threads.
+namespace desktop
+
+/// The deck of the scenes, open in the window.
+priv fn open_review(mut stand: SlideStand) -> State needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    let s = fixture("slides-editor")
+    s.link = .Open
+    s.fill_slides_scene("slides-editor",mut stand)
+    s
+}
+
+priv fn new_stand() -> SlideStand { SlideStand.new(drawing_fonts.FontBook.bundled_only()) }
+
+priv fn State.does(mut s: State, mut stand: SlideStand, move a: SlidesAction) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    s.slides_action(move a)
+    s.answer_slides(mut stand)
+}
+
+priv fn slide_ids(d: Slides) -> Vec<str> { [own.id.clone() for own in d.facts.slides] }
+
+test "slides are added, moved, hidden and deleted, and each step can be undone" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        let first = slide_ids(s.slides)
+        assert first.len() == 5 && s.slides.index() == 1 && !s.slides.is_dirty()
+        s.does(mut stand,.NewSlide)
+        assert s.slides.error == "" && s.slides.facts.slides.len() == 6 && s.slides.index() == 2 && s.slides.is_dirty()
+        let .Some(view) = s.slides.view.clone() else { assert false; return }
+        let other = s.slides.facts.layouts.find_index { own => own.0 != view.layout && own.1 != "" } ?? 0
+        let part = s.slides.facts.layouts[other].0.clone()
+        s.does(mut stand,.SetLayout(part.clone()))
+        assert s.slides.error == "" && s.slides.view is .Some(now) && now.layout == part
+        s.does(mut stand,.MoveSlide(true))
+        assert s.slides.index() == 1
+        s.does(mut stand,.HideSlides(true))
+        assert s.slides.facts.slides[1].hidden
+        s.does(mut stand,.DeleteSlides)
+        assert slide_ids(s.slides) == first
+        for _ in 0..5 { s.does(mut stand,.Undo) }
+        assert slide_ids(s.slides) == first && !s.slides.is_dirty()
+        for _ in 0..4 { s.does(mut stand,.Redo) }
+        assert s.slides.facts.slides.len() == 6 && s.slides.facts.slides[1].hidden
+    }
+}
+
+test "a deck with edits waits behind its tab, counts as unsaved and comes back as it was" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        let path = s.slides.file.path.clone()
+        s.does(mut stand,.AddShape("star5"))
+        let count = s.slides.shapes().len()
+        s.park()
+        assert !s.slides.is_open() && s.parked_edits() == path && s.pending_file_changes()
+        assert s.unpark_slides(path)
+        s.answer_slides(mut stand)
+        assert s.slides.is_dirty() && s.slides.shapes().len() == count && s.slides.index() == 1
+        s.does(mut stand,.Undo)
+        assert !s.pending_file_changes() && s.slides.shapes().len() == count-1
+    }
+}
+
+test "a deck that its author marked as final changes only after the user says so" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        s.slides.file.take_guard(slide_files.Guard { is_final: true })
+        s.does(mut stand,.AddText)
+        assert !s.slides.is_dirty() && s.slides.error != ""
+        s.does(mut stand,.File(.SaveAs))
+        assert !s.slides.file.choose_target
+        s.does(mut stand,.File(.EditAnyway))
+        s.does(mut stand,.AddText)
+        assert s.slides.is_dirty() && !s.slides.file.saves_copy()
+        // A signature stays whole in the old file.
+        s.slides.file.take_guard(slide_files.Guard { is_signed: true })
+        assert s.slides.is_guarded() && !s.slides.file.saves_copy()
+        s.does(mut stand,.File(.EditAnyway))
+        s.does(mut stand,.File(.Save))
+        assert s.slides.file.saving is .Some(save) && save.copy && save.path != s.slides.file.path
+    }
+}
+
+test "a show leaves out hidden slides and ends after the last one" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        s.does(mut stand,.Go(2))
+        s.does(mut stand,.HideSlides(true))
+        s.does(mut stand,.Go(1))
+        s.does(mut stand,.Present)
+        assert s.slides.is_showing()
+        let seen: Vec<u64> = [s.slides.index()]
+        for _ in 0..8 {
+            stand.now += 10.0
+            s.answer_slides(mut stand)
+            s.does(mut stand,.Show(.On))
+            if !s.slides.is_showing() { break }
+            if seen[seen.len()-1] != s.slides.index() { seen.push(s.slides.index()) }
+        }
+        assert seen == [1u64,3,4] && !s.slides.is_showing()
+    }
+}
+
+test "a new animation is chosen, and its numbers can be typed and stepped" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        s.does(mut stand,.MotionPanel)
+        s.does(mut stand,.SelectNext(false))
+        s.does(mut stand,.Motion(.Add { effect: "fade", class: .Entrance }))
+        s.does(mut stand,.Motion(.Add { effect: "fly", class: .Entrance }))
+        assert s.slides.animation() == .Some(2)
+        s.does(mut stand,.Show(.End))
+        // Anything that isn't a number leaves it as it was.
+        let tries: Vec<(str,f64)> = [("1,5",1.5),("lots",1.5),("0.75",0.75)]
+        for (text,to) in tries {
+            s.does(mut stand,.Motion(.Edit(.Duration)))
+            let .Some((field,own)) = std.mem.take(mut s.slides.motion.draft) else { assert false; return }
+            own.set(text)
+            s.slides.motion.draft = .Some((field,own))
+            s.does(mut stand,.Motion(.Done))
+            assert s.slides.effect() is .Some(now) && now.pace.duration == to
+        }
+        s.does(mut stand,.Motion(.Shift(true)))
+        assert s.slides.animation() == .Some(1)
+        s.does(mut stand,.Motion(.Remove))
+        assert s.slides.moving() is .Some(m) && m.rows.len() == 1
+    }
+}
+
+test "a transition with its settings goes to all slides, and a sound becomes a part of the deck" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        s.does(mut stand,.MotionPanel)
+        s.does(mut stand,.Motion(.Transition { fields: loose.object([("type",loose.text("push")),("direction",loose.text("from_left"))]), plays: false }))
+        s.does(mut stand,.Motion(.Spread))
+        assert s.slides.error == ""
+        for i in 0..5 {
+            s.does(mut stand,.Go(i))
+            assert s.slides.transition() is .Some(own) && own.name == "push"
+        }
+        s.slides.place_file("Ding.wav",.Media,quiet_sound(1),"","")
+        s.answer_slides(mut stand)
+        assert s.slides.error == "" && s.slides.chosen_media() is .Some(m) && m.file is .Inside(_)
+        s.does(mut stand,.Motion(.AddMark))
+        assert s.slides.chosen_media() is .Some(m) && m.bookmarks.len() == 1 && m.bookmarks[0].name == "Bookmark 1"
+    }
+}
+
+/// The rows of a menu that can be chosen, with those beside them.
+priv fn each_row(rows: Vec<MenuItem>, mut out: Vec<MenuItem>) {
+    for row in rows { if !row.more.is_empty() { each_row(row.more,mut out) } else if !row.disabled { out.push(row.clone()) } }
+}
+
+/// Runs an edit without drawing anything.
+priv fn State.edits(mut s: State, mut stand: SlideStand, move a: SlidesAction) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    s.slides_action(move a)
+    while !s.slides.outbox.is_empty() { for ask in std.mem.take(mut s.slides.outbox) { s.slides.accept(stand.desk.answer(s.slides.deck,ask.clone())) } }
+    s.slides.end_show()
+}
+
+/// Chooses each row on its own, undoes what it did, and names those that the engine refuses.
+priv fn State.try_menu(mut s: State, mut stand: SlideStand, rows: Vec<MenuItem>, mut out: Vec<str>) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    let all: Vec<MenuItem> = []
+    each_row(rows,mut all)
+    let (mark,slide,selected) = (s.slides.facts.mark,s.slides.current.clone(),s.slides.selected.clone())
+    let picked = s.slides.motion.picked
+    for row in all {
+        let .Slides(a) = row.msg else { continue }
+        s.edits(mut stand,a.clone())
+        if s.slides.error != "" { out.push("${row.label}: ${s.slides.error}"); s.slides.error = "" }
+        for _ in 0..4 { if s.slides.facts.mark != mark { s.edits(mut stand,.Undo) } }
+        if s.slides.facts.mark != mark { out.push("${row.label}: undo does not lead back") }
+        s.slides.show_slide(slide)
+        s.slides.selected = selected.clone()
+        s.slides.motion.picked = picked
+    }
+}
+
+test "the engine takes every row of every menu" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        let bad: Vec<str> = []
+        for menu in [s.slides.insert_menu(),s.slides.layout_menu(),s.slides.slide_menu()] { s.try_menu(mut stand,menu,mut bad) }
+        for name in ["rect","ellipse","star5"] { s.does(mut stand,.AddShape(name.clone())) }
+        s.slides.selected = [shape.id.clone() for shape in s.slides.shapes() if shape.placeholder.is_none()]
+        for menu in [s.slides.shape_menu(),s.slides.arrange_menu(),s.slides.font_menu(),s.slides.size_menu(),s.slides.align_menu()] { s.try_menu(mut stand,menu,mut bad) }
+        assert std.text.join(bad,"\n") == ""
+    }
+}
+
+test "the engine takes every row of the menus for animations and transitions" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        s.does(mut stand,.MotionPanel)
+        s.does(mut stand,.SelectNext(false))
+        let bad: Vec<str> = []
+        for menu in [add_menu(),s.slides.transition_menu()] { s.try_menu(mut stand,menu,mut bad) }
+        for (effect,class) in [("fly",slide_motion.Class.Entrance),("grow_shrink",.Emphasis)] {
+            s.does(mut stand,.Motion(.Add { effect: effect.clone(), class }))
+            s.does(mut stand,.Show(.End))
+            for menu in [s.slides.effect_menu(),s.slides.direction_menu(),s.slides.start_menu(),s.slides.repeat_menu(),unit_menu(.None),s.slides.sound_menu(false)] { s.try_menu(mut stand,menu,mut bad) }
+        }
+        s.does(mut stand,.Motion(.Transition { fields: loose.object([("type",loose.text("push"))]), plays: false }))
+        for menu in [s.slides.way_menu(),s.slides.sound_menu(true)] { s.try_menu(mut stand,menu,mut bad) }
+        s.slides.place_file("Ding.wav",.Media,quiet_sound(1),"","")
+        s.answer_slides(mut stand)
+        s.try_menu(mut stand,media_menu(.InSequence),mut bad)
+        assert std.text.join(bad,"\n") == ""
+    }
+}
+
+/// Sends an event of the system: a pointer at a place in points, or a key or character.
+priv fn Pane.event(mut a: Pane, mut s: State, kind: u32, x: f64, y: f64) needs { ui.WindowHost } {
+    let is_pointer = kind != ui.engine.EV_KEY && kind != ui.engine.EV_TEXT
+    let step = if is_pointer { 16.0 } else { 1.0 }
+    let _ = a.sh.route_event_with(ui.engine.HostEvent { kind, mods: 0u32, a: (x*step).to_i32(), b: (y*step).to_i32(), t_ns: 1_000_000 },mut a.w,mut s,draw,on_scene)
+    a.show(s)
+}
+
+test "a shape follows the pointer, a double click types in it, and the panel's numbers take keys" {
+    provide { ui.WindowHost, drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        s.does(mut stand,.AddShape("rect"))
+        let a = Pane.new(s)
+        s.answer_slides(mut stand)
+        a.show(s)
+        let .Some(stage) = a.w.rect_of(s.slides.stage_key()) else { assert false; return }
+        let (ox,oy,z) = s.slides.fit(stage.w.to_f64(),stage.h.to_f64())
+        let id = s.slides.selected[0].clone()
+        let .Some(shape) = shape_of(s.slides.shapes(),id) else { assert false; return }
+        let was = shape.bounds()
+        let (x,y) = (stage.x.to_f64()+ox+(was.x+was.w/2.0)*z,stage.y.to_f64()+oy+(was.y+was.h/2.0)*z)
+        let drag: Vec<(u32,f64)> = [(ui.engine.EV_MOVE,0.0),(ui.engine.EV_DOWN,0.0),(ui.engine.EV_MOVE,20.0),(ui.engine.EV_MOVE,33.0),(ui.engine.EV_UP,33.0)]
+        for (kind,by) in drag { a.event(mut s,kind,x+by,y+by) }
+        s.answer_slides(mut stand)
+        let .Some(now) = shape_of(s.slides.shapes(),id) else { assert false; return }
+        assert s.slides.error == "" && now.bounds().x > was.x+15.0/z && now.bounds().w == was.w
+        for kind in [ui.engine.EV_DOWN,ui.engine.EV_UP,ui.engine.EV_DOWN,ui.engine.EV_UP] { a.event(mut s,kind,x+33.0,y+33.0) }
+        s.answer_slides(mut stand)
+        assert s.slides.typing.is_some()
+        for c in "Hi".chars() { a.event(mut s,ui.engine.EV_TEXT,0.0,c.to_f64()) }
+        a.event(mut s,ui.engine.EV_KEY,27.0,0.0)
+        s.answer_slides(mut stand)
+        assert s.slides.typing.is_none() && s.slides.selected == [id]
+
+        s.does(mut stand,.MotionPanel)
+        s.does(mut stand,.Motion(.Add { effect: "fade", class: .Entrance }))
+        s.slides.end_show()
+        a.show(s)
+        let field = s.slides.key().child("body").child("motion-panel").child("body").child("sections").child("animations").child("list").child("settings").child("line-Duration").child("frame").child("number")
+        assert a.press(mut s,field,0u32).is_some()
+        // The first press selects the whole number, so that typing replaces it.
+        for c in "2.5".chars() { a.event(mut s,ui.engine.EV_TEXT,0.0,c.to_f64()) }
+        a.event(mut s,ui.engine.EV_KEY,13.0,0.0)
+        s.answer_slides(mut stand)
+        assert s.slides.effect() is .Some(own) && own.pace.duration == 2.5
+    }
+}

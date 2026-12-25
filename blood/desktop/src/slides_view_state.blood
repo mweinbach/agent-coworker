@@ -95,7 +95,7 @@ enum SlidesAction {
     ListWheel(f32), DragSlides { from: u64, to: Option<u64>, done: bool },
     NewSlide, NewSlideAs(str), SetLayout(str), SetSize(str), DuplicateSlides, DeleteSlides, HideSlides(bool), MoveSlide(bool), MoveSlides(u64),
     Undo, Redo,
-    MotionPanel, MotionColor(str), Present, Rehearse(SceneMoves),
+    MotionPanel, MotionColor(str), Motion(MotionAction), Present, Rehearse(SceneMoves),
     Show(ShowStep),
     /// A right click on the slide, and one on a slide in the list.
     ShapeMenu(ui.InputEvent), SlideMenu { index: u64, x: f32, y: f32 },
@@ -176,6 +176,7 @@ fn exact(x: f64) -> std.json.Value { std.json.Value.from_f64(if std.f64.is_finit
 fn Slides.finish(mut d: Slides, move again: SlidesAction) -> bool {
     if d.typing.is_some() { d.end_typing() }
     else if d.notes.text != d.notes.before && d.notes.slide != "" { d.keep_notes() }
+    else if d.motion.draft.is_some() { d.keep_number(); if d.waiting == 0 { return true } }
     else { return true }
     let rest = std.mem.take(mut d.later)
     d.later = [move again]
@@ -225,9 +226,10 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
     // A command from a menu needs the words that were typed before it.
     if a is .Run { .. } | .Arrange(_) | .Order(_) | .Group | .Ungroup | .Duplicate | .AddShape(_) | .AddLine(_) | .AddText | .AddTable | .AddChart(_)
         | .Paint { .. } | .TurnRight | .NewSlide | .NewSlideAs(_) | .SetLayout(_) | .SetSize(_) | .CopySlides(_) | .DuplicateSlides | .DeleteSlides | .HideSlides(_) | .MoveSlide(_) | .MoveSlides(_) | .Pick { .. }
-        | .Extend(_) | .Choose(_) | .Go(_) | .Undo | .Redo | .Copy(_) | .PastedPicture(_) | .PastedFiles(_) | .Delete | .Present {
+        | .Extend(_) | .Choose(_) | .Go(_) | .MotionColor(_) | .Rehearse(_) | .MotionPanel | .Undo | .Redo | .Copy(_) | .PastedPicture(_) | .PastedFiles(_) | .Delete | .Present {
         if !d.finish(a.clone()) { return }
     }
+    if a is .Motion(own) && !(own is .Edit(_) | .Type(_) | .Step(_) | .Done | .Cancel | .Volume { done: false, .. }) && !d.finish(a.clone()) { return }
     match move a {
         .Run { ops, then } => d.run(move ops,then)
         .Arrange(op) => d.arrange(move op)
@@ -267,7 +269,7 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
         .DragSlides { from, to, done } => d.drag_slides(from,to,done)
         .NewSlide => d.new_slide(d.same_layout())
         .NewSlideAs(part) => d.new_slide(.Some(part))
-        .SetLayout(part) => d.run([slide_op("set_layout",id,[("layout",loose.text(part))]) for id in d.chosen()])
+        .SetLayout(part) => d.run([slide_op("set_layout",id,[("layout",d.layout_number(part))]) for id in d.chosen()])
         .SetSize(size) => d.run([slide_op("set_slide_size","",[("size",loose.text(size))])])
         .DuplicateSlides => d.duplicate_slides()
         .DeleteSlides => if d.has_slide() { d.run([slide_op("delete_slide","",[("slides",texts(d.chosen()))])]) }
@@ -293,10 +295,15 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
         .Pasted { text, plain, own } => d.paste_text(text,plain,own)
         .PastedPicture(bytes) => d.place_picture("Pasted picture.png",move bytes)
         .PastedFiles(paths) => d.paste_files(paths)
-        .ChoosePicture => d.clip.choose = true
-        .ChooseMedia => d.clip.choose_media = true
-        .MotionPanel => d.motion.open = !d.motion.open
-        .MotionColor(_) => {}
+        .ChoosePicture => d.clip.choose_for = .Some(.Picture)
+        .ChooseMedia => d.clip.choose_for = .Some(.Media)
+        .MotionPanel => {
+            if d.show.kind == .Rehearsal { d.end_show() }
+            d.motion = SlideMotion { open: !d.motion.open, picked: d.motion.picked }
+            d.focus = .Stage
+        }
+        .MotionColor(name) => d.move_things(.Change { fields: field_of("color",name), plays: true })
+        .Motion(own) => d.move_things(move own)
         .Present => d.begin_show()
         .Rehearse(moves) => d.rehearse(moves)
         .Show(step) => d.show.steps.push(step)
@@ -505,10 +512,13 @@ priv fn Slides.same_layout(d: Slides) -> Option<str> {
     if view.slide != d.current || view.layout == "" || d.facts.layouts.is_empty() || d.facts.layouts[0].0 == view.layout { .None } else { .Some(view.layout.clone()) }
 }
 
+/// Names of layouts can repeat, so the engine gets the number of one.
+priv fn Slides.layout_number(d: Slides, part: str) -> std.json.Value { std.json.Value.from_u64((d.facts.layouts.find_index { own => own.0 == part } ?? 0)+1) }
+
 fn Slides.new_slide(mut d: Slides, layout: Option<str>) {
     let op = slide_op("add_slide","",[])
     if !d.facts.slides.is_empty() { add_fields(mut op,[("position",std.json.Value.from_u64(d.index()+2))]) }
-    if layout is .Some(part) { add_fields(mut op,[("layout",loose.text(part))]) }
+    if layout is .Some(part) { add_fields(mut op,[("layout",d.layout_number(part))]) }
     d.run([op],.OpenSlides)
 }
 
@@ -592,7 +602,7 @@ fn Slides.accept(mut d: Slides, move answer: SlideAnswer) {
 
 priv fn Slides.settle(mut d: Slides, move answer: SlideAnswer) {
     match move answer {
-        .Changed { facts, at, then, made, renamed } => {
+        .Changed { facts, at, then, made, renamed, animation } => {
             d.error = ""
             d.file.outcome = ""
             if d.ending { d.ending = false; d.typing = .None }
@@ -614,6 +624,10 @@ priv fn Slides.settle(mut d: Slides, move answer: SlideAnswer) {
                     d.picked = made
                 }
                 .PickSlides => d.picked = made
+                .SelectMedia => { d.selected = made; d.motion.open = true }
+                .PickAnimation => d.motion.picked = animation
+                .PlayAnimation => { d.motion.picked = animation; if animation is .Some(n) { d.rehearse(.Animation(n)) } }
+                .PlayTransition => d.rehearse(.Transition)
             }
             d.keep_others = false
             d.reveal()
@@ -621,10 +635,7 @@ priv fn Slides.settle(mut d: Slides, move answer: SlideAnswer) {
         .Failed { message } => { d.ending = false; d.committing = false; d.later = []; d.file.saving = .None; d.keep_others = false; d.resume = .None; d.error = message }
         .Typing { of, words, is_new } => d.start_typing(of,words,is_new)
         .Copied { text, token, .. } => { d.clip.write = .Some(text); d.clip.token = token }
-        .Loaded { path, bytes, error } => {
-            if error != "" { d.error = "Could not add ${last_name(path)}. $error" }
-            else { d.place_picture(last_name(path),move bytes) }
-        }
+        .Loaded { path, goal, bytes, link, error } => d.place_file(last_name(path),move goal,move bytes,link,error)
         other => d.file_answer(move other)
     }
 }
@@ -750,13 +761,14 @@ priv fn Slides.ask_view(mut d: Slides) {
     let key = "${d.current} ${d.stamp(d.current)} $index $width ${loose.list(moves).encode()}"
     if d.typing is .Some(t) { key.push(" typed ${t.rev}") }
     if look is .Some(of) { key.push(" ${of.shape}") }
+    if d.motion.open { key.push(" motion") }
     if key == d.asked { return }
     d.asked = key
     d.asked_id += 1
     d.drawing = true
     let typed: Option<SlideTyped> = if d.typing is .Some(t) { .Some(t.typed()) } else { .None }
     if d.typing is .Some(_) { let .Some(t) = std.mem.take(mut d.typing) else { return }; t.asked = (t.rev,t.anchor,t.focus); d.typing = .Some(t) }
-    d.post(.Draw { want: DrawWant { id: d.asked_id, slide: d.current.clone(), number: d.facts.first+index, width, prompts: true, moves, typed, look } })
+    d.post(.Draw { want: DrawWant { id: d.asked_id, slide: d.current.clone(), number: d.facts.first+index, width, prompts: true, moves, typed, look, motion: d.motion.open } })
 }
 
 fn Slides.zoom_by(mut d: Slides, step: i32) {

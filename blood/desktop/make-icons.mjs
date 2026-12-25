@@ -33,6 +33,7 @@ const SLIDES = {
   "slides-align-center": "M4 6h16M7 12h10M6 18h12",
   "slides-align-left": "M4 6h16M4 12h10M4 18h13",
   "slides-align-right": "M4 6h16M10 12h10M7 18h13",
+  "slides-down": "M12 5v14M6 13l6 6 6-6",
   "slides-fill": "m11 3-8 8 7 7 8-8-7-7M5 11h12M20 15s-2 2.5-2 4a2 2 0 0 0 4 0c0-1.5-2-4-2-4z",
   "slides-layers": "m12 3 9 5-9 5-9-5 9-5M3 13l9 5 9-5",
   "slides-motion":
@@ -40,7 +41,10 @@ const SLIDES = {
   "slides-outline":
     "M8 4H6a2 2 0 0 0-2 2v2M16 4h2a2 2 0 0 1 2 2v2M8 20H6a2 2 0 0 1-2-2v-2M16 20h2a2 2 0 0 0 2-2v-2M11 4h2M11 20h2M4 11v2M20 11v2",
   "slides-play": "M7 4.5v15l12-7.5z",
+  "slides-stop":
+    "M7.5 6h9A1.5 1.5 0 0 1 18 7.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 16.5v-9A1.5 1.5 0 0 1 7.5 6z",
   "slides-text-color": "m7 15 5-12 5 12M9 11h6M5 20h14",
+  "slides-up": "M12 19V5M6 11l6-6 6 6",
 };
 
 const here = dirname(fileURLToPath(import.meta.url));

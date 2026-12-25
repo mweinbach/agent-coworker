@@ -16,6 +16,11 @@ slides-old
 slides-guarded
 slides-locked
 slides-problem
+slides-motion
+slides-effect
+slides-effects-menu
+slides-sound
+slides-beside
 slides-show
 slides-transitions
 """
@@ -37,6 +42,7 @@ fn State.slides_scene(mut s: State, name: str) -> bool {
     s.decks.made = 1
     s.chrome.tab = .File(s.slides.file.path.clone())
     s.chrome.rail = [.Files,s.chrome.tab.clone()]
+    if name == "slides-beside" { s.screen = .Chat; s.files_open = true }
     if name == "slides-locked" { s.slides.file.locked = true; s.slides.file.password = "plan" }
     if name == "slides-problem" { s.slides.file.problem = "The file is damaged. Its list of slides is missing." }
     true
@@ -86,6 +92,26 @@ fn State.fill_slides_scene(mut s: State, name: str, mut stand: SlideStand) needs
     s.answer_slides(mut stand)
 }
 
+/// A WAV file without a sound in it.
+fn quiet_sound(seconds: u64) -> Vec<u8> {
+    let size = seconds*8000*2
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le((36+size).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(8000)
+    out.push_u32_le(16000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size.to_u32())
+    for _ in 0..size { out.push_byte(0) }
+    out.into_vec()
+}
+
 priv fn Slides.pick_text(mut d: Slides) {
     let n: u64 = 0
     for shape in d.shapes() {
@@ -97,7 +123,21 @@ priv fn Slides.pick_text(mut d: Slides) {
 
 priv fn State.pose_slides(mut s: State, name: str) {
     match name {
-        "slides-select" | "slides-shape-menu" | "slides-guarded" => s.slides.pick_text()
+        "slides-select" | "slides-shape-menu" | "slides-guarded" | "slides-beside" => s.slides.pick_text()
+        "slides-motion" | "slides-effects-menu" => { s.slides.pick_text(); s.slides.act(.MotionPanel) }
+        "slides-effect" => {
+            s.slides.pick_text()
+            let shape = s.slides.selected[0].clone()
+            let ops: Vec<std.json.Value> = []
+            for (effect,kind,start) in [("fly","entrance","on_click"),("grow_shrink","emphasis","with_previous"),("fill_color","emphasis","after_previous"),("fade","exit","on_click")] {
+                ops.push(slide_op("add_animation",s.slides.current,[("shape",loose.text(shape)),("effect",loose.text(effect)),("kind",loose.text(kind)),("start",loose.text(start))]))
+            }
+            add_fields(mut ops[2],[("color",loose.text("accent2"))])
+            ops.push(slide_op("set_transition",s.slides.current,[("type",loose.text("wheel"))]))
+            s.slides.act(.Run { ops, then: .Nothing })
+            s.slides.act(.MotionPanel)
+        }
+        "slides-sound" => s.slides.place_file("Welcome.wav",.Media,quiet_sound(3),"","")
         "slides-type" => { s.slides.pick_text(); let _ = s.slides.type_in_selected() }
         "slides-fill" => s.slides.act(.AddShape("roundRect"))
         "slides-arrange" => {
@@ -136,6 +176,7 @@ priv fn State.finish_slides_pose(mut s: State, name: str) {
         s.slides.file.stale = true
         s.slides.error = "Only pictures can be pasted from files."
     }
+    if name == "slides-effects-menu" { s.popup = Popup { key: "motion-add", at: ui.Rect.new(1028.0,212.0,104.0,26.0), items: add_menu(), chosen: 0, branch: .Some(0) } }
     if name == "slides-fill" { s.popup = Popup { key: "fill", at: ui.Rect.new(703.0,98.0,28.0,26.0), card: .Slides(.Fill), width: 234.0 } }
     if menu is .Some((key,x,y,items)) { s.popup = Popup { key, at: ui.Rect.new(x,y,if key.starts_with("context") { 0.0 } else { 28.0 },if key.starts_with("context") { 0.0 } else { 26.0 }), items } }
 }

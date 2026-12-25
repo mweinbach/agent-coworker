@@ -10,8 +10,8 @@ struct SlidesClip {
     write: Option<str> = .None,
     /// A paste that waits for the clipboard, and whether it is of plain text.
     read: Option<bool> = .None,
-    choose: bool = false,
-    choose_media: bool = false,
+    /// What the user chooses a file for.
+    choose_for: Option<SlideGoal> = .None,
 }
 
 fn Slides.copy_chosen(mut d: Slides, cut: bool) {
@@ -67,9 +67,36 @@ fn is_picture_file(path: str) -> bool {
 fn Slides.paste_files(mut d: Slides, paths: Vec<str>) {
     if !d.has_slide() { d.error = "Add a slide to paste on first."; return }
     let any = false
-    for path in paths { if is_picture_file(path) { any = true; d.ask(.Load { path: path.clone() }) } }
+    for path in paths { if is_picture_file(path) { any = true; d.read_file(path,.Picture) } }
     if !any { d.error = "Only pictures can be pasted from files." }
 }
+
+fn Slides.read_file(mut d: Slides, path: str, goal: SlideGoal) { d.ask(.Load { path: path.clone(), goal: goal.clone(), folder: std.path.parent(d.file.path) ?? "" }) }
+
+/// Uses a file that was read.
+fn Slides.place_file(mut d: Slides, name: str, move goal: SlideGoal, move bytes: Vec<u8>, link: str, error: str) {
+    if error != "" { d.error = "Could not ${if goal is .Picture | .Media { "add" } else { "use" }} $name. $error"; return }
+    match move goal {
+        .Picture => d.place_picture(name,move bytes)
+        .Media => {
+            if !d.has_slide() { return }
+            let op = slide_op("add_media",d.current,[if link == "" { ("path",loose.text(name)) } else { ("link",loose.text(link)) }])
+            d.ask(.Change { ops: [op], files: if link == "" { [(name.clone(),move bytes)] } else { [] }, at: d.place(), tag: "", then: .SelectMedia })
+        }
+        .Sound(op) => {
+            add_fields(mut op,[("sound",loose.text(name))])
+            let then: SlideThen = if loose.string_at(op,"op") is .Some(own) && own == "set_transition" { .PlayTransition } else { .PlayAnimation }
+            d.ask(.Change { ops: [op], files: [(name.clone(),move bytes)], at: d.place(), tag: "", then })
+        }
+        // The name of the file says which they are, such as "talk.de.vtt".
+        .Captions(op) => {
+            add_fields(mut op,[("captions",loose.text(name)),("captions_label",loose.text(file_stem(name)))])
+            d.ask(.Change { ops: [op], files: [(name.clone(),move bytes)], at: d.place(), tag: "", then: .Nothing })
+        }
+    }
+}
+
+priv fn file_stem(name: str) -> str { let at = std.text.rfind(name,".") ?? 0; if at == 0 { name.clone() } else { name[0..at].clone() } }
 
 /// Puts a picture in the middle of the slide. The desk gives it its size.
 fn Slides.place_picture(mut d: Slides, name: str, move bytes: Vec<u8>) {
@@ -101,11 +128,12 @@ fn State.slides_window(mut s: State, mut win: ui.Window) -> bool needs { ui.Wind
         else { s.slides.act(.Pasted { text, plain, own }) }
         changed = true
     }
-    if std.mem.take(mut s.slides.clip.choose) {
+    if std.mem.take(mut s.slides.clip.choose_for) is .Some(goal) {
         changed = true
-        let options = ui.desktop.OpenFileOptions { title: .Some("Add a picture"), can_choose_directories: false, can_choose_files: true, allows_multiple: false, directory: .None }
+        let title = match goal { .Picture => "Add a picture", .Media => "Add a video or sound", .Sound(_) => "Choose a WAV sound", .Captions(_) => "Choose captions (.vtt)" }
+        let options = ui.desktop.OpenFileOptions { title: .Some(title), can_choose_directories: false, can_choose_files: true, allows_multiple: false, directory: .None }
         let .Ok(chosen) = try ui.desktop.open_files(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
-        if chosen is .Some(paths) && !paths.is_empty() { s.slides.act(.PastedFiles(paths)) }
+        if chosen is .Some(paths) && !paths.is_empty() { if goal is .Picture { s.slides.act(.PastedFiles(paths)) } else { s.slides.read_file(paths[0],goal) } }
     }
     if std.mem.take(mut s.slides.file.choose_target) {
         changed = true

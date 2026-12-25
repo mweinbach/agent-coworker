@@ -1,0 +1,195 @@
+/// The menus of the panel with animations, and the words for what they choose.
+namespace desktop
+
+/// Shapes that are offered as something to click on.
+const MAX_TRIGGERS: u64 = 40
+const REPEATS: str = "Once 1
+2 times 2
+3 times 3
+5 times 5
+10 times 10
+Until the next click until_click
+Until the slide ends until_end"
+
+/// The first letter becomes a capital.
+fn titled(name: str) -> str {
+    let words = name.replace("_"," ")
+    if words == "" { return "" }
+    let end = std.text.decode_char(words,0).len
+    "${std.text.ascii_upper_str(words[0..end].clone())}${words[end..]}"
+}
+
+/// A direction by itself. Those of a wheel are its spokes.
+fn direction_words(name: str) -> str {
+    if name == "1" { return "1 spoke" }
+    if is_count(name) { "$name spokes" } else { titled(name) }
+}
+
+priv fn is_count(name: str) -> bool { (std.num.parse_u64(name) ?? 0) > 0 }
+
+fn class_words(class: slide_motion.Class) -> str {
+    match class { .Entrance => "Entrance", .Emphasis => "Emphasis", .Exit => "Exit", .Path => "Movement", .Media => "Playback" }
+}
+
+fn start_words(start: slide_motion.Start) -> str { match start { .Click => "On click", .With => "With previous", .After => "After previous" } }
+
+fn media_start_words(start: slide_motion.MediaStart) -> str { match start { .Automatic => "With the slide", .OnClick => "When clicked", .InSequence => "In click order" } }
+
+fn unit_words(unit: Option<slide_motion.Unit>) -> str { match unit { .None => "All at once", .Some(.Word) => "By word", .Some(.Letter) => "By letter" } }
+
+fn repeat_words(own: slide_motion.Effect) -> str {
+    if own.is_endless() { return if own.until_click { "Until the next click" } else { "Until the slide ends" } }
+    if own.pace.repeat == 1.0 { "Once" } else { "${short_number(own.pace.repeat)} times" }
+}
+
+/// The name of a transition, also of one that only PowerPoint has.
+fn transition_words(own: Option<slide_motion.Transition>) -> str {
+    let .Some(t) = own else { return "None" }
+    if slide_motion.TransitionInfo.of(t.name) is .Some(known) { known.label } else { titled(t.name) }
+}
+
+const NO_SOUND: str = "No sound"
+const STOP_SOUND: str = "Stop the previous sound"
+
+fn sound_words(own: Option<slide_motion.Sound>) -> str {
+    match own { .None => "$NO_SOUND", .Some(.Stop) => "$STOP_SOUND", .Some(.Play { name, .. }) => if name == "" { "Unnamed sound" } else { name.clone() } }
+}
+
+/// What a line of the list does, such as "Exit: Fly from left".
+fn effect_words(own: slide_motion.Effect) -> str {
+    let .Some(known) = own.known() else { return if own.class == .Media { "Play" } else { "${class_words(own.class)}: other effect" } }
+    let out = "${class_words(own.class)}: ${known.kind.label}"
+    if known.direction != "" && !is_count(known.direction) { out.push(" ${known.direction.replace("_"," ")}") }
+    out
+}
+
+fn Slides.shape_name(d: Slides, id: str) -> str { if shape_of(d.shapes(),id) is .Some(s) { s.name.clone() } else { "Shape" } }
+
+/// The effects of a kind that need nothing drawn first.
+priv fn effects_for(class: slide_motion.Class) -> Vec<slide_motion.EffectKind> {
+    [kind.clone() for kind in slide_motion.effect_kinds() if (if class == .Exit { kind.leaves } else { kind.class == class }) && kind.name != "custom_path"]
+}
+
+priv fn motion_item(label: str, own: bool, move action: MotionAction, move group: Option<str> = .None) -> MenuItem {
+    slides_item(label,.Motion(action),MenuItem { checked: own, group, ..plain_item() })
+}
+
+fn field_of(name: str, value: str) -> std.json.Value { loose.object([(name.clone(),loose.text(value))]) }
+
+fn Slides.transition_menu(d: Slides) -> Vec<MenuItem> {
+    let own = if d.transition() is .Some(t) { t.name.clone() } else { "none" }
+    let out: Vec<MenuItem> = []
+    let groups: [(slide_motion.TransitionGroup,str); 3] = [(.Subtle,"Subtle"),(.Exciting,"Exciting"),(.Content,"Moves only the content")]
+    for (group,name) in groups {
+        let title: Option<str> = .Some(name.clone())
+        for info in slide_motion.transitions() {
+            if info.group == group { out.push(motion_item(info.label,info.name == own,.Transition { fields: field_of("type",info.name), plays: info.name != "none" },std.mem.take(mut title))) }
+        }
+    }
+    out
+}
+
+fn Slides.transition_ways(d: Slides) -> Vec<str> {
+    let .Some(own) = d.transition() else { return [] }
+    if slide_motion.TransitionInfo.of(own.name) is .Some(known) { known.directions } else { [] }
+}
+
+fn Slides.way_menu(d: Slides) -> Vec<MenuItem> {
+    let .Some(own) = d.transition() else { return [] }
+    [motion_item(direction_words(way),own.direction == .Some(way.clone()),.Transition { fields: loose.object([("type",loose.text(own.name)),("direction",loose.text(way))]), plays: true }) for way in d.transition_ways()]
+}
+
+fn Slides.sound_menu(d: Slides, transition: bool) -> Vec<MenuItem> {
+    let own: Option<slide_motion.Sound> = if transition { if d.transition() is .Some(t) { t.sound.clone() } else { .None } } else if d.effect() is .Some(e) { e.sound.clone() } else { .None }
+    let out: Vec<MenuItem> = [
+        motion_item(NO_SOUND,own.is_none(),.Sound { transition, word: "none" }),
+        motion_item(STOP_SOUND,own is .Some(.Stop),.Sound { transition, word: slide_motion.STOP.clone() }),
+    ]
+    // The one it has. Choosing it again changes nothing.
+    if own is .Some(.Play { .. }) { out.push(MenuItem { label: sound_words(own), msg: .Popup(.Close), checked: true }) }
+    out.push(motion_item("Choose a WAV file…",false,.ChooseSound { transition },.Some("")))
+    out
+}
+
+/// The kinds of animation, each with its effects.
+fn add_menu() -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    for class in slide_motion.CLASSES {
+        out.push(MenuItem { label: class_words(class), msg: .Popup(.Close), more: [motion_item(kind.label,false,.Add { effect: kind.name.clone(), class }) for kind in effects_for(class)] })
+    }
+    out
+}
+
+fn Slides.effect_menu(d: Slides) -> Vec<MenuItem> {
+    let .Some(own) = d.effect() else { return [] }
+    let name = if own.known() is .Some(known) { known.kind.name } else { "" }
+    let out: Vec<MenuItem> = []
+    for kind in effects_for(own.class) {
+        let fields = loose.object([("effect",loose.text(kind.name)),("kind",loose.text(own.class.name()))])
+        if kind.needs_color && own.color().is_none() { add_fields(mut fields,[("color",loose.text("accent2"))]) }
+        out.push(motion_item(kind.label,kind.name == name,.Change { fields, plays: true }))
+    }
+    out
+}
+
+fn Slides.direction_menu(d: Slides) -> Vec<MenuItem> {
+    let .Some(own) = d.effect() else { return [] }
+    let .Some(known) = own.known() else { return [] }
+    [motion_item(direction_words(way.name),way.name == known.direction,.Change { fields: field_of("direction",way.name), plays: true }) for way in known.kind.directions()]
+}
+
+fn Slides.start_menu(d: Slides) -> Vec<MenuItem> {
+    let .Some(m) = d.moving() else { return [] }
+    let n = d.animation() ?? 0
+    let .Some(first) = m.first(n) else { return [] }
+    let cause = m.cause(m.rows[n-1])
+    let out: Vec<MenuItem> = []
+    for own in slide_motion.STARTS {
+        out.push(motion_item(start_words(own),cause.is_none() && first.start == own,.Change { fields: loose.object([("start",loose.text(own.name())),("trigger",loose.text("none"))]), plays: false }))
+    }
+    let title: Option<str> = .Some("On a click on")
+    let shown: u64 = 0
+    for shape in d.shapes() {
+        if shape.parent.is_some() || shown == MAX_TRIGGERS { continue }
+        shown += 1
+        out.push(motion_item(shape.name,cause is .Some(own) && own.is_click_on(shape.id),.Change { fields: loose.object([("start",loose.text("on_click")),("trigger",loose.text(shape.id))]), plays: false },std.mem.take(mut title)))
+    }
+    for media in m.motion.media {
+        let title: Option<str> = .Some("When ${d.shape_name(media.shape)} gets to")
+        for mark in media.bookmarks {
+            let own = slide_motion.Cause { shape: media.shape.clone(), bookmark: .Some(mark.name.clone()) }
+            let fields = loose.object([("start",loose.text("on_click")),("trigger",loose.text(media.shape)),("bookmark",loose.text(mark.name))])
+            out.push(motion_item(mark.name,cause == .Some(own),.Change { fields, plays: false },std.mem.take(mut title)))
+        }
+    }
+    out
+}
+
+fn Slides.repeat_menu(d: Slides) -> Vec<MenuItem> {
+    let .Some(own) = d.effect() else { return [] }
+    let now = repeat_words(own)
+    let out: Vec<MenuItem> = []
+    for row in REPEATS.lines() {
+        let at = std.text.rfind(row," ") ?? 0
+        let (label,name) = (row[0..at].clone(),row[at+1..].clone())
+        let value = if is_count(name) { std.json.Value.from_u64(std.num.parse_u64(name) ?? 1) } else { loose.text(name) }
+        out.push(motion_item(label,label == now,.Change { fields: loose.object([("repeat",value)]), plays: false }))
+    }
+    out
+}
+
+fn unit_menu(now: Option<slide_motion.Unit>) -> Vec<MenuItem> {
+    let all: [Option<slide_motion.Unit>; 3] = [.None,.Some(.Word),.Some(.Letter)]
+    let out: Vec<MenuItem> = []
+    for unit in all {
+        let name = if unit is .Some(own) { own.name() } else { "whole" }
+        out.push(motion_item(unit_words(unit),unit == now,.Change { fields: field_of("text_by",name), plays: false }))
+    }
+    out
+}
+
+fn media_menu(now: slide_motion.MediaStart) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    for own in slide_motion.MEDIA_STARTS { out.push(motion_item(media_start_words(own),own == now,.Media(field_of("start",own.name())))) }
+    out
+}

@@ -21,20 +21,23 @@ fn slides_view(s: State, mut v: ui.View<Msg>, p: Paint) {
         slides_toolbar(s,mut v,p,width)
         hairline(mut v,"below-toolbar",p)
         slides_notices(d,mut v,p,width < 700.0)
+        let under = d.motion.open && width < 760.0
         v.row("body",ui.Box { h: .Fill }) { mut v =>
             slide_list(s,mut v,p)
             v.rect("list-edge",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
-            let under = d.motion.open && width < 760.0
             v.col("middle",ui.Box { h: .Fill }) { mut v =>
                 slide_stage(d,mut v,p)
                 hairline(mut v,"below-stage",p)
-                if under { motion_panel(s,mut v,p,.Fill,.Fixed { pt: 240.0 }) }
-                else { notes_view(s,mut v,p,width-SLIDE_LIST-1.0-(if d.motion.open { MOTION_WIDTH+1.0 } else { 0.0 })) }
+                notes_view(s,mut v,p,width-SLIDE_LIST-1.0-(if d.motion.open && !under { MOTION_WIDTH+1.0 } else { 0.0 }))
             }
             if d.motion.open && !under {
                 v.rect("panel-edge",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
-                motion_panel(s,mut v,p,.Fixed { pt: MOTION_WIDTH },.Fill)
+                motion_panel(s,mut v,p,MOTION_WIDTH,false)
             }
+        }
+        if under {
+            hairline(mut v,"above-panel",p)
+            motion_panel(s,mut v,p,width,true)
         }
         hairline(mut v,"above-footer",p)
         slides_footer(d,mut v,p,width)
@@ -268,8 +271,7 @@ priv fn slides_notices(d: Slides, mut v: ui.View<Msg>, p: Paint, narrow: bool) {
         }
     }
     if d.is_guarded() {
-        let why = if f.guard.is_empty() { "This presentation is signed. A change breaks its signature." } else { std.text.join(f.guard," ") }
-        slides_question(mut v,p,narrow,"guard",why) { mut v => action(mut v,p,"anyway","Edit anyway",.Soft,.Slides(.File(.EditAnyway))) }
+        slides_question(mut v,p,narrow,"guard",std.text.join(f.guard," ")) { mut v => action(mut v,p,"anyway","Edit anyway",.Soft,.Slides(.File(.EditAnyway))) }
     }
     if f.old is .Some(old) && !old.explained {
         let new = last_name(slides_beside(f.path,1,false))
@@ -590,8 +592,8 @@ priv fn slides_footer(d: Slides, mut v: ui.View<Msg>, p: Paint, width: f32) {
         if words != "" { caption(mut v,"state",shorten(words,if width < 560.0 { 24 } else { 60 }),if dirty { p.accent } else { p.dim },13.0,if dirty { 1 } else { 0 },false) }
         if d.zoom > 1.0 { action(mut v,p,"zoom","${std.f64.round(d.zoom*100.0).to_u64()}%",.Muted,.Slides(.Zoom(0))) }
         action(mut v,p,"save-as","Save As…",.Quiet,.Slides(.File(.SaveAs)))
-        let label = if busy { "Saving…" } else if d.file.old.is_some() { "Save as new file" } else { "Save" }
-        if busy || !dirty && d.file.old.is_none() {
+        let label = if busy { "Saving…" } else if d.file.saves_copy() { "Save as new file" } else { "Save" }
+        if busy || !dirty && !d.file.saves_copy() {
             let style = v.style(ui.Style { bg: .Some(p.tint(p.strong,0.45)), radius: 8.0 })
             v.row("save",ui.Box { w: .Hug, h: .Fixed { pt: TOOL }, style, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
                 caption(mut v,"word",label,ui.Color.over_srgb(p.tint(p.strong,0.45),p.on_strong,0.45),13.0,1,false)

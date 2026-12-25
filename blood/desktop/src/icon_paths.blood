@@ -2075,6 +2075,9 @@ priv const ICON_SLIDES_ALIGN_LEFT: [f32; 18] = [
 priv const ICON_SLIDES_ALIGN_RIGHT: [f32; 18] = [
     4.0, 6.0, 4.0, 6.0, 20.0, 6.0, 10.0, 12.0, 10.0, 12.0, 20.0, 12.0, 7.0, 18.0, 7.0, 18.0, 20.0, 18.0,
 ]
+priv const ICON_SLIDES_DOWN: [f32; 18] = [
+    12.0, 5.0, 12.0, 5.0, 12.0, 19.0, 6.0, 13.0, 6.0, 13.0, 12.0, 19.0, 12.0, 19.0, 12.0, 19.0, 18.0, 13.0,
+]
 priv const ICON_SLIDES_FILL: [f32; 90] = [
     11.0, 3.0, 11.0, 3.0, 3.0, 11.0, 3.0, 11.0, 3.0, 11.0, 10.0, 18.0, 10.0, 18.0, 10.0, 18.0, 18.0, 10.0,
     18.0, 10.0, 18.0, 10.0, 11.0, 3.0, 5.0, 11.0, 5.0, 11.0, 17.0, 11.0, 20.0, 15.0, 20.0, 15.0, 19.48, 15.7,
@@ -2104,9 +2107,18 @@ priv const ICON_SLIDES_OUTLINE: [f32; 120] = [
 priv const ICON_SLIDES_PLAY: [f32; 18] = [
     7.0, 4.5, 7.0, 4.5, 7.0, 19.5, 7.0, 19.5, 7.0, 19.5, 19.0, 12.0, 19.0, 12.0, 19.0, 12.0, 7.0, 4.5,
 ]
+priv const ICON_SLIDES_STOP: [f32; 72] = [
+    7.5, 6.0, 7.5, 6.0, 16.5, 6.0, 16.5, 6.0, 17.12, 6.0, 17.56, 6.44, 17.56, 6.44, 18.0, 6.88, 18.0, 7.5,
+    18.0, 7.5, 18.0, 7.5, 18.0, 16.5, 18.0, 16.5, 18.0, 17.12, 17.56, 17.56, 17.56, 17.56, 17.12, 18.0, 16.5, 18.0,
+    16.5, 18.0, 16.5, 18.0, 7.5, 18.0, 7.5, 18.0, 6.88, 18.0, 6.44, 17.56, 6.44, 17.56, 6.0, 17.12, 6.0, 16.5,
+    6.0, 16.5, 6.0, 16.5, 6.0, 7.5, 6.0, 7.5, 6.0, 6.88, 6.44, 6.44, 6.44, 6.44, 6.88, 6.0, 7.5, 6.0,
+]
 priv const ICON_SLIDES_TEXT_COLOR: [f32; 24] = [
     7.0, 15.0, 7.0, 15.0, 12.0, 3.0, 12.0, 3.0, 12.0, 3.0, 17.0, 15.0, 9.0, 11.0, 9.0, 11.0, 15.0, 11.0,
     5.0, 20.0, 5.0, 20.0, 19.0, 20.0,
+]
+priv const ICON_SLIDES_UP: [f32; 18] = [
+    12.0, 19.0, 12.0, 19.0, 12.0, 5.0, 6.0, 11.0, 6.0, 11.0, 12.0, 5.0, 12.0, 5.0, 12.0, 5.0, 18.0, 11.0,
 ]
 
 /// Draw `name` in a square canvas. A name outside the list draws nothing.
@@ -2362,14 +2374,17 @@ fn trace_icon(name: str, mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
         "slides-align-center" => trace_outline(mut c,ICON_SLIDES_ALIGN_CENTER,size,ink)
         "slides-align-left" => trace_outline(mut c,ICON_SLIDES_ALIGN_LEFT,size,ink)
         "slides-align-right" => trace_outline(mut c,ICON_SLIDES_ALIGN_RIGHT,size,ink)
+        "slides-down" => trace_outline(mut c,ICON_SLIDES_DOWN,size,ink)
         "slides-fill" => trace_outline(mut c,ICON_SLIDES_FILL,size,ink)
         "slides-layers" => trace_outline(mut c,ICON_SLIDES_LAYERS,size,ink)
         "slides-motion" => trace_outline(mut c,ICON_SLIDES_MOTION,size,ink)
         "slides-outline" => trace_outline(mut c,ICON_SLIDES_OUTLINE,size,ink)
         "slides-play" => trace_outline(mut c,ICON_SLIDES_PLAY,size,ink)
+        "slides-stop" => trace_outline(mut c,ICON_SLIDES_STOP,size,ink)
         "slides-text-color" => trace_outline(mut c,ICON_SLIDES_TEXT_COLOR,size,ink)
+        "slides-up" => trace_outline(mut c,ICON_SLIDES_UP,size,ink)
         _ => {}
     }
 }
 
-const ICON_NAMES: str = "activity align-center align-justify align-left align-right archive archive-restore arrow-down arrow-left arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json file-pen file-plus file-search file-spreadsheet file-text file-video flag folder folder-input folder-open folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2 refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock upload user user-round user-round-cog users-round wand-sparkles workflow wrench x zap zoom-in zoom-out side-search side-folder side-folder-plus side-folder-open side-chat side-settings side-plugins side-back side-forward side-refresh side-alert side-sparkles side-popout side-left side-right type-file type-text type-image type-drawing type-pdf type-doc type-sheet type-slides type-code type-json type-markdown type-archive type-audio type-video type-database slides-align-center slides-align-left slides-align-right slides-fill slides-layers slides-motion slides-outline slides-play slides-text-color"
+const ICON_NAMES: str = "activity align-center align-justify align-left align-right archive archive-restore arrow-down arrow-left arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json file-pen file-plus file-search file-spreadsheet file-text file-video flag folder folder-input folder-open folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2 refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock upload user user-round user-round-cog users-round wand-sparkles workflow wrench x zap zoom-in zoom-out side-search side-folder side-folder-plus side-folder-open side-chat side-settings side-plugins side-back side-forward side-refresh side-alert side-sparkles side-popout side-left side-right type-file type-text type-image type-drawing type-pdf type-doc type-sheet type-slides type-code type-json type-markdown type-archive type-audio type-video type-database slides-align-center slides-align-left slides-align-right slides-down slides-fill slides-layers slides-motion slides-outline slides-play slides-stop slides-text-color slides-up"

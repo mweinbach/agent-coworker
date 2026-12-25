@@ -61,7 +61,7 @@ priv fn title_button(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, w: f32) 
     let name = shorten(folder_title(s.root),24)
     let room = f.page-if f.side > 0.0 { 150.0 } else { 270.0 }-if project { 7.0*name.len().to_f32()+20.0 } else { 0.0 }
     let letters = std.num.clamp(room/7.6,6.0,120.0).to_u64()
-    let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+    let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
     v.row("title",ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
         v.on_click(.Popup(.Close))
         if project {

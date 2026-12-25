@@ -10,12 +10,12 @@ priv fn first_fault(view: (State, mut ui.View<Msg>) -> ()) -> str {
 test "the layout check reports a label that hangs from the top, a tinted button, an unknown icon and a control under the window buttons" {
     let hanging = first_fault({ s, mut v =>
         let p = s.paint()
-        let style = v.style(ui.Style { bg: .Some(p.hover), font: ui.Font.sized(13.0,1) })
+        let style = v.style(ui.Style { bg: .Some(p.hover), font: font(13.0,1) })
         v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v => v.button_box("add","Choose folder",.Hug,.Fixed { pt: 30.0 },style,.New) }
     })
     assert hanging.contains("not centred")
     let tinted = first_fault({ _, mut v =>
-        let style = v.style(ui.Style { font: ui.Font.sized(13.0,1), text_trim: .Cap })
+        let style = v.style(ui.Style { font: font(13.0,1), text_trim: .Cap })
         v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v => v.button_box("add","Choose folder",.Hug,.Fixed { pt: 30.0 },style,.New) }
     })
     assert tinted.contains("no background")

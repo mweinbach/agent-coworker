@@ -313,7 +313,7 @@ priv fn rename_entry(s: State, e: Entry, depth: u64, mut v: ui.View<Msg>, p: Pai
         let bg = v.style(ui.Style { bg: .Some(p.hover), radius: 8.0 })
         v.row("edit",ui.Box { h: .Fixed { pt: 28.0 }, style: bg, align: .Center, gap: 6.0, pad: ui.Insets { left: 4.0+16.0*depth.to_f32(), right: 4.0 } }) { mut v =>
             entry_icons(mut v,p,e,false)
-            let style = v.style(ui.Style { bg: .Some(p.input), color: .Some(p.text), caret_ink: .Some(p.accent), font: ui.Font.sized(14.0,0), radius: 6.0, border: .Some(if bad { p.danger } else { p.focus }), border_w: 1.0, pad: ui.Insets.xy(5.0,2.0) })
+            let style = v.style(ui.Style { bg: .Some(p.input), color: .Some(p.text), caret_ink: .Some(p.accent), font: font(14.0,0), radius: 6.0, border: .Some(if bad { p.danger } else { p.focus }), border_w: 1.0, pad: ui.Insets.xy(5.0,2.0) })
             v.field("name","Rename ${e.name}",s.rename.value,ui.FieldSpec { style, h: .Fixed { pt: 24.0 } }) { move value => .Text { input: .Name, value: move value } }
             v.on_key(.Enter,ui.Mods {},.File(.RenameDone))
             v.on_key(.Escape,ui.Mods {},.File(.RenameCancel))

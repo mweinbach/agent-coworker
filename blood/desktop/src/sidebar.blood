@@ -165,7 +165,7 @@ priv fn project_row(s: State, path: str, mut v: ui.View<Msg>, p: Paint) {
     let name = s.folder_label(path)
     v.col("project-$path",ui.Box { gap: 1.0 }) { mut v =>
         v.row("head",ui.Box { h: .Fixed { pt: ROW }, align: .Center, pad: ui.Insets { left: 7.0 } }) { mut v =>
-            let style = v.style(ui.Style { bg: .Some(p.well), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+            let style = v.style(ui.Style { bg: .Some(p.well), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
             v.stack("fold",ui.Box.fixed(24.0,24.0)) { mut v =>
                 v.button_box("action",if shut { "Expand $name" } else { "Collapse $name" },.Fill,.Fill,style,if here || !known.is_empty() { .Chrome(.Fold("folder $path")) } else { .Workspace(path.clone()) })
                 v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -305,7 +305,7 @@ priv fn chat_mark(s: State, c: Chat, mut v: ui.View<Msg>, p: Paint) {
 priv fn rename_row(s: State, c: Chat, mut v: ui.View<Msg>, p: Paint) {
     let frame = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(p.focus), border_w: 1.0 })
     v.row("chat-${c.id}",ui.Box { h: .Fixed { pt: ROW }, style: frame, align: .Center, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(p.text), caret_ink: .Some(p.accent), font: ui.Font.sized(14.0,0), pad: ui.Insets.xy(5.0,4.0) })
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(p.text), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets.xy(5.0,4.0) })
         v.field("name","Chat title",s.rename.value,ui.FieldSpec { style, h: .Fixed { pt: 30.0 } }) { move value => .Text { input: .Title, value: move value } }
         v.on_key(.Enter,ui.Mods {},.Chrome(.RenameDone))
         v.on_key(.Escape,ui.Mods {},.Chrome(.RenameCancel))

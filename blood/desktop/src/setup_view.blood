@@ -51,7 +51,7 @@ priv fn setup_header(s: State, mut v: ui.View<Msg>, p: Paint) {
                 let dot = v.style(ui.Style { bg: .Some(ink), radius: 3.0 })
                 v.stack("step-$i",ui.Box.fixed(width+6.0,28.0)) { mut v =>
                     if i != at && i <= s.setup.reached {
-                        let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+                        let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.0,0), pad: ui.Insets.zero() })
                         v.button_box("go","Step ${i+1}: ${pages[i]}",.Fill,.Fill,hit,.Setup(.Go(i)))
                     }
                     v.col("overlay",ui.Box { h: .Fill, justify: .Center }) { mut v =>
@@ -110,7 +110,7 @@ priv fn setup_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
             if !s.setup.manual && s.setup.step != 2 && s.setup.step != 3 { v.key(.Enter,ui.Mods {},move msg) }
         } else {
             let style = v.style(ui.Style {
-                bg: .Some(p.tint(p.strong,0.45)), color: .Some(p.tint(p.on_strong,0.55)), font: ui.Font.sized(13.0,1), radius: 8.0,
+                bg: .Some(p.tint(p.strong,0.45)), color: .Some(p.tint(p.on_strong,0.55)), font: font(13.0,1), radius: 8.0,
                 text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0)
             })
             v.button_box("next",label,.Hug,.Fixed { pt: CONTROL },style,.Setup(.Next))

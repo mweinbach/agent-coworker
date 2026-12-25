@@ -17,8 +17,7 @@
 /// The chat expands one locally validated report series as labeled bars.
 /// Rust can present a line plot. Blood keeps the exact number and category
 /// together at narrow widths. Unsupported axes remain visible as source.
-/// The interface uses the system font where Rust bundles Inter. Icons are the
-/// same Lucide outlines, drawn as strokes so every platform shows them alike.
+/// Icons are the same Lucide outlines, drawn as strokes so every platform shows them alike.
 /// The title bar is 52 points tall, the macOS unified toolbar height. Rust uses 40.
 /// Durable Task mode is intentionally absent.
 namespace desktop
@@ -129,9 +128,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     let r = ui.app.Runner.open<u64,Msg>()
     defer r.close()
     r.set_quit_policy(.Ask)
-    let fonts = ui.app.FontSet.new()
-    fonts.add(FACE_DISPLAY,display_font())
-    r.set_fonts(move fonts)
+    r.set_fonts(interface_fonts(d.main.home))
     // Guided setup and the empty chat shell run without a worker or listener.
     // Folder selection or starting an isolated chat grants a working directory.
     while !d.main.quit && d.main.choosing_first_project {

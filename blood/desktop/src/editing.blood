@@ -247,7 +247,7 @@ fn pages(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32) {
             let text = d.value(i)
             let style = v.style(ui.Style {
                 bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), radius: 4.0, text_align: .Some(.Left), pad: ui.Insets.xy(6.0,3.0),
-                font: ui.Font.sized((if b.large { 24.0 } else { 15.0 })*scale,if b.bold || b.large { 1 } else { 0 }),
+                font: font((if b.large { 24.0 } else { 15.0 })*scale,if b.bold || b.large { 1 } else { 0 }),
                 color: .Some(if d.edits.contains(i) { p.accent } else { p.text }),
             })
             v.button_box("block-$i",if text == "" { "Blank paragraph" } else { shorten(text,3072) },.Fill,.Hug,style,.ChangeBlock(i))
@@ -282,7 +282,7 @@ fn cells(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32, room: f32) {
     }
     let height = std.num.max(29.0,32.0 * scale)
     let header = v.style(ui.Style {
-        bg: .Some(p.panel), color: .Some(p.dim), font: ui.Font.sized(12.0,1), text_align: .Some(.Center),
+        bg: .Some(p.panel), color: .Some(p.dim), font: font(12.0,1), text_align: .Some(.Center),
         pad: ui.Insets.xy(5.0,0.0), text_trim: .Cap,
     })
     v.row("columns",ui.Box { gap: 1.0 }) { mut v =>
@@ -306,7 +306,7 @@ fn cells(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32, room: f32) {
                     let style = v.style(ui.Style {
                         bg: .Some(if cell == d.picked && cell.is_some() { p.select } else { p.panel }),
                         hover_bg: .Some(p.hover), color: .Some(if changed || formula { p.accent } else { p.text }),
-                        font: ui.Font.sized(13.0*scale,if y == 0 { 1 } else { 0 }),
+                        font: font(13.0*scale,if y == 0 { 1 } else { 0 }),
                         text_align: .Some(.Left), pad: ui.Insets.xy(9.0,0.0), text_trim: .Cap,
                     })
                     let intent: Msg = if cell is .Some(i) { .ChangeBlock(i) } else { .EditEmpty(y,x) }

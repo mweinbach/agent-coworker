@@ -281,7 +281,7 @@ fn small_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, q
     v.stack(key,ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: look }) { mut v =>
         let style = v.style(ui.Style {
             bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.edge_strong), radius: 5.0,
-            font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+            font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
         })
         v.button_box("action",label,.Fill,.Fill,style,move msg)
         v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>

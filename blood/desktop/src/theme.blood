@@ -110,7 +110,7 @@ priv fn washes(dark: bool, accent: Accent, contrast: bool) -> Paint {
 }
 
 fn label_style(mut v: ui.View<Msg>, ink: ui.Color, size: f32, face: u8 = 0) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size,face) })
+    v.style(ui.Style { color: .Some(ink), font: font(size,face) })
 }
 
 fn line(mut v: ui.View<Msg>, label: str, ink: ui.Color, size: f32 = 14.0, face: u8 = 0) {
@@ -179,7 +179,7 @@ fn icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str) { symbol(mut v,key,n
 
 /// Centred on its capitals. Plain labels hang from the top of a taller box.
 fn caption(mut v: ui.View<Msg>, key: str, label: str, ink: ui.Color, size: f32, face: u8, grow: bool) {
-    let style = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size,face), text_trim: .Cap })
+    let style = v.style(ui.Style { color: .Some(ink), font: font(size,face), text_trim: .Cap })
     v.text_box(key,label,if grow { .Fill } else { .Hug },.Fixed { pt: size+7.0 },style)
 }
 
@@ -193,7 +193,7 @@ fn nav(mut v: ui.View<Msg>, p: Paint, key: str, label: str, chosen: bool, move m
     let style = v.style(ui.Style {
         bg: .Some(if chosen { p.select } else { ui.Color.clear() }),
         hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text),
-        font: ui.Font.sized(14.0,0), text_align: .Some(.Left), radius: 8.0,
+        font: font(14.0,0), text_align: .Some(.Left), radius: 8.0,
         pad: ui.Insets.xy(10.0, 0.0), text_trim: .Cap,
     })
     v.button_box(key,label,.Fill,.Fixed { pt: 32.0 },style,move msg)
@@ -231,7 +231,7 @@ priv fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
 priv fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone) -> ui.StyleId {
     let (bg,fg) = tone_colors(p,tone)
     v.style(ui.Style {
-        bg: .Some(bg), color: .Some(fg), font: ui.Font.sized(13.0,1), text_trim: .Cap,
+        bg: .Some(bg), color: .Some(fg), font: font(13.0,1), text_trim: .Cap,
         hover_bg: .Some(if tone == .Primary { p.strong_hover } else if tone is .Soft | .Danger { p.edge_strong } else { p.hover }),
         pressed_bg: .Some(if tone == .Primary { p.strong } else { p.pressed }),
         border: .Some(p.rim), border_w: if tone == .Border { 1.0 } else { 0.0 },
@@ -261,7 +261,7 @@ fn glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: boo
     let style = v.style(ui.Style {
         bg: .Some(if on { p.select } else { ui.Color.clear() }),
         hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0,
-        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
     v.stack(key,ui.Box.fixed(CONTROL,CONTROL)) { mut v =>
         v.button_box("action",label,.Fill,.Fill,style,move msg)
@@ -284,7 +284,7 @@ fn glyph_off(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
 fn field_style(mut v: ui.View<Msg>, p: Paint, empty: bool) -> ui.FieldSpec {
     let style = v.style(ui.Style {
         bg: .Some(p.well), radius: 8.0, color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent),
-        border: .Some(p.rim), border_w: 1.0, pad: ui.Insets.xy(10.0,4.0), font: ui.Font.sized(14.0,0),
+        border: .Some(p.rim), border_w: 1.0, pad: ui.Insets.xy(10.0,4.0), font: font(14.0,0),
     })
     ui.FieldSpec { style }
 }

@@ -135,6 +135,7 @@ priv struct Selection {
     frames: u64 = 4,
     time: bool = false,
     chrome: bool = false,
+    retina: bool = false,
 }
 
 priv fn scene_args(args: [str]) -> Option<Selection> {
@@ -145,6 +146,7 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
         let key = args[i]
         i += 1
         if key == "--chrome" { select.chrome = true; continue }
+        if key == "--retina" { select.retina = true; continue }
         if key is "--headless" | "--settle" { continue }
         if i >= args.len { return .None }
         let value = args[i]
@@ -195,10 +197,12 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
     let height = sel.height.to_f32()
     let w = ui.Scene.open<Msg>(4096,width,height)
     if sel.snap != "" {
-        let sh = ui.Window.open(width,height,"Cowork",if s.dark { .Dark } else { .Light },.Headless { scale: .Scale1x })
+        let sh = ui.Window.open(width,height,"Cowork",if s.dark { .Dark } else { .Light },.Headless { scale: if sel.retina { .Retina2x } else { .Scale1x } })
         if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
         defer sh.close()
         let _ = sh.font(FACE_DISPLAY,display_font(),0)
+        let files = typeface_files(std.path.join(std.path.parent(sel.snap) ?? ".",".fonts"))
+        for i in 0..files.len() { let _ = sh.font(FACE_INTER+i.to_u8(),files[i],0) }
         s.images(mut sh)
         for _ in 0..sel.frames {
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }

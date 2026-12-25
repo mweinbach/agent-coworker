@@ -260,7 +260,7 @@ priv fn finder_field(s: State, mut v: ui.View<Msg>, p: Paint, search: bool, chos
     let hint = if search { "Search chats and projects…" } else if v.vp().w < 720.0 { "Search or run…" } else { "Search chats, projects, commands, or settings…" }
     v.row("query",ui.Box { h: .Fixed { pt: 32.0 }, style: frame, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 5.0 } }) { mut v =>
         symbol(mut v,"icon","side-search",16.0,p.dim)
-        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if s.query.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: ui.Font.sized(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if s.query.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
         v.field("text",hint,s.query.value,ui.FieldSpec { style, h: .Fixed { pt: 30.0 } }) { move value => .Text { input: .Search, value: move value } }
         v.on_key(.Down,ui.Mods {},.StepResult(true))
         v.on_key(.Up,ui.Mods {},.StepResult(false))
@@ -285,7 +285,7 @@ priv fn scopes(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn scope_chip(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) {
     let style = v.style(ui.Style {
         bg: .Some(if on { p.soft } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text),
-        font: ui.Font.sized(13.0,1), text_trim: .Cap, radius: 7.0, pad: ui.Insets.xy(10.0,0.0),
+        font: font(13.0,1), text_trim: .Cap, radius: 7.0, pad: ui.Insets.xy(10.0,0.0),
     })
     v.button_box(key,label,.Hug,.Fixed { pt: 26.0 },style,move msg)
     v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")

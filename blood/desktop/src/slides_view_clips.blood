@@ -20,11 +20,15 @@ fn Slides.copy_chosen(mut d: Slides, cut: bool) {
     if cut { d.act(if d.selected.is_empty() { .DeleteSlides } else { .Delete }) }
 }
 
-fn Slides.paste_text(mut d: Slides, text: str, plain: bool, own: bool) {
+/// What text from the clipboard may become: only text, a table when it has cells, or what was copied here.
+@derive(Copy)
+enum PasteAs { Words, Cells, Own }
+
+fn Slides.paste_text(mut d: Slides, text: str, to: PasteAs) {
     if d.file.locked { d.file.password.push(typed_letters(text).replace("\n","")); return }
     if d.notes.focused { d.notes.type_text(text); return }
     if d.typing is .Some(_) { d.type_text(text); return }
-    if own && !plain { d.ask(.Paste { slide: d.current.clone(), at: d.place() }); return }
+    if to is .Own { d.ask(.Paste { slide: d.current.clone(), at: d.place() }); return }
     let words = typed_letters(text)
     while words.ends_with("\n") { words = words[0..words.len()-1].clone() }
     if words.trim() == "" { return }
@@ -32,7 +36,8 @@ fn Slides.paste_text(mut d: Slides, text: str, plain: bool, own: bool) {
     let n = chars_in(words)
     if n > MAX_PASTED_TEXT { d.error = "This is too much text for one slide."; return }
     let rows = words.split("\n")
-    if !plain && table_rows(rows) is .Some(cells) {
+    let table: Option<Vec<Vec<str>>> = if to is .Cells { table_rows(rows) } else { .None }
+    if table is .Some(cells) {
         let high = std.f64.clamp(cells.len().to_f64()*0.08,0.1,0.8)
         let fields = d.middle(0.7,high)
         fields.push(("rows",loose.list([texts(r) for r in cells])))
@@ -125,7 +130,7 @@ fn State.slides_window(mut s: State, mut win: ui.Window) -> bool needs { ui.Wind
         let picture: Option<Vec<u8>> = if own || plain || text != "" || !files.is_empty() { .None } else { ui.desktop.clipboard_read_png() ?? .None }
         if !files.is_empty() { s.slides.act(.PastedFiles(files)) }
         else if picture is .Some(png) { s.slides.act(.PastedPicture(png)) }
-        else { s.slides.act(.Pasted { text, plain, own }) }
+        else { s.slides.act(.Pasted(text,if plain { .Words } else if own { .Own } else { .Cells })) }
         changed = true
     }
     if std.mem.take(mut s.slides.clip.choose_for) is .Some(goal) {

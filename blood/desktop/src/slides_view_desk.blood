@@ -327,7 +327,7 @@ fn read_chosen(path: str, goal: SlideGoal, folder: str, room: u64) -> (Vec<u8>,s
 fn file_head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path,.Read)?
     let bytes = try std.sys.Fs.read_exact_at(fd,0,HEAD_BYTES)
-    let _ = try std.sys.Fs.close(move fd)
+    std.sys.Fs.close(move fd)?
     match move bytes { .Ok(b) => b, .Err(e) => fail e }
 }
 

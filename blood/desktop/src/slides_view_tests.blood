@@ -156,14 +156,14 @@ priv fn each_row(rows: Vec<MenuItem>, mut out: Vec<MenuItem>) {
 }
 
 /// Runs an edit without drawing anything.
-priv fn State.edits(mut s: State, mut stand: SlideStand, move a: SlidesAction) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+priv fn State.edits(mut s: State, mut stand: SlideStand, move a: SlidesAction) needs { drawing_fonts.FontFiles, std.sys.Fs } {
     s.slides_action(move a)
     while !s.slides.outbox.is_empty() { for ask in std.mem.take(mut s.slides.outbox) { s.slides.accept(stand.desk.answer(s.slides.deck,ask.clone())) } }
     s.slides.end_show()
 }
 
 /// Chooses each row on its own, undoes what it did, and names those that the engine refuses.
-priv fn State.try_menu(mut s: State, mut stand: SlideStand, rows: Vec<MenuItem>, mut out: Vec<str>) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+priv fn State.try_menu(mut s: State, mut stand: SlideStand, rows: Vec<MenuItem>, mut out: Vec<str>) needs { drawing_fonts.FontFiles, std.sys.Fs } {
     let all: Vec<MenuItem> = []
     each_row(rows,mut all)
     let (mark,slide,selected) = (s.slides.facts.mark,s.slides.current.clone(),s.slides.selected.clone())
@@ -212,6 +212,29 @@ test "the engine takes every row of the menus for animations and transitions" {
         s.answer_slides(mut stand)
         s.try_menu(mut stand,media_menu(.InSequence),mut bad)
         assert std.text.join(bad,"\n") == ""
+    }
+}
+
+test "a long deck draws only the thumbnails around those in view" {
+    provide { ui.WindowHost, drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        let ops = [slide_op("duplicate_slide",s.slides.current,[]) for _ in 0..300]
+        s.does(mut stand,.Run { ops, then: .Nothing })
+        assert s.slides.error == "" && s.slides.facts.slides.len() == 305
+        let a = Pane.new(s)
+        s.answer_slides(mut stand)
+        assert s.slides.thumbs.len() < 40
+        a.show(s)
+        s.does(mut stand,.ListWheel(100000.0))
+        a.show(s)
+        s.answer_slides(mut stand)
+        let last = s.slides.facts.slides[304].id.clone()
+        assert s.slides.thumbs.any { t => t.0 == last } && s.slides.thumbs.len() < 60
+        // Hiding a slide draws no more of them.
+        s.does(mut stand,.Choose(304))
+        s.does(mut stand,.HideSlides(true))
+        assert s.slides.facts.slides[304].hidden && s.slides.thumbs.len() < 60
     }
 }
 

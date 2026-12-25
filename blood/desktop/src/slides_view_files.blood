@@ -202,10 +202,12 @@ fn State.slides_result(mut s: State, p: Pending, v: std.json.Value) {
     let ok = get(v,"ok").as_bool() ?? false
     if p.method == OFFICE_SAVE { s.slides_saved(v,ok); return }
     if !s.slides.file.loading || string(v,"path") != "" && string(v,"path") != s.slides.file.path { return }
-    if ok && (try std.enc.base64_decode_vec(std.bytes.of_str(string(v,"file")),.Standard)) is .Ok(bytes) {
-        s.slides.file.version = .Some(get(v,"version"))
-        s.slides.load(bytes.clone())
-        return
+    if ok {
+        if (try std.enc.base64_decode_vec(std.bytes.of_str(string(v,"file")),.Standard)) is .Ok(bytes) {
+            s.slides.file.version = .Some(get(v,"version"))
+            s.slides.load(bytes.clone())
+            return
+        }
     }
     s.slides.file.problem = string(get(v,"error"),"message")
     // It may only need a password, or be of a format that the server doesn't know.
@@ -446,7 +448,7 @@ priv fn State.slides_saved(mut s: State, v: std.json.Value, ok: bool) {
     if std.mem.take(mut s.slides.file.leave) is .Some(leave) { s.follow_leave(leave) }
 }
 
-/// Looks whether another program changed the file, after an agent worked or the window came back.
+/// Looks whether another program changed the file, after an agent worked.
 fn State.look_at_slides(mut s: State) {
     if !s.slides.is_open() || s.slides.file.loading || s.slides.file.saving.is_some() || s.slides.file.version.is_none() || s.link != .Open { return }
     let data = loose.object([("cwd",loose.text(s.root)),("path",loose.text(s.slides.file.path)),("includeFile",loose.flag(true))])

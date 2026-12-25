@@ -430,6 +430,7 @@ priv fn Slides.takes_key(d: Slides, key: ui.KeyIn, m: ui.Mods) -> bool {
     !(key is .Char { .. } | .F { .. } | .Hotkey { .. })
 }
 
+@derive(Copy)
 struct StagePlace { ox: f64, oy: f64, z: f64, w: f32, h: f32 }
 
 priv fn StagePlace.at(c: StagePlace, x: f64, y: f64) -> ui.canvas.Pt { ui.canvas.Pt.new((c.ox+x*c.z).to_f32(),(c.oy+y*c.z).to_f32()) }

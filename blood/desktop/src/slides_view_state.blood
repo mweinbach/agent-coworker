@@ -104,7 +104,7 @@ enum SlidesAction {
     Resume { of: slide_files.WordsOf, anchor: u64, focus: u64 },
     NotesText(str), NotesComposing { text: str, caret: u64 }, NotesKey { key: ui.KeyIn, mods: ui.Mods },
     NotesPress { at: u64, clicks: u32, extend: bool }, NotesDrag(u64), NotesUp, NotesTo { at: u64, extend: bool }, NotesRow(u64), NotesFocus(bool),
-    Copy(bool), CopySlides(bool), Paste(bool), Pasted { text: str, plain: bool, own: bool }, PastedPicture(Vec<u8>), PastedFiles(Vec<str>),
+    Copy(bool), CopySlides(bool), Paste(bool), Pasted(str,PasteAs), PastedPicture(Vec<u8>), PastedFiles(Vec<str>),
     ChoosePicture, ChooseMedia,
     Zoom(i32), DismissError, Escape,
     File(SlidesFileAction),
@@ -292,7 +292,7 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
         .Copy(cut) => d.copy_chosen(cut)
         .CopySlides(cut) => { d.selected = []; d.copy_chosen(cut) }
         .Paste(plain) => d.clip.read = .Some(plain)
-        .Pasted { text, plain, own } => d.paste_text(text,plain,own)
+        .Pasted(text,to) => d.paste_text(text,to)
         .PastedPicture(bytes) => d.place_picture("Pasted picture.png",move bytes)
         .PastedFiles(paths) => d.paste_files(paths)
         .ChoosePicture => d.clip.choose_for = .Some(.Picture)

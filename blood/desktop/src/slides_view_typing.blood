@@ -180,9 +180,9 @@ fn Slides.type_text(mut d: Slides, text: str) {
     if words == "" { return }
     let .Some(t) = std.mem.take(mut d.typing) else {
         // Typing on a selected shape replaces its text. A table has no one text to replace.
-        let shapes = d.shapes()
         if d.selected.len() != 1 { return }
-        if shape_of(shapes,d.selected[0]) is .Some(s) && s.grid.is_some() { return }
+        let has_grid = shape_of(d.shapes(),d.selected[0]) is .Some(s) && s.grid.is_some()
+        if has_grid { return }
         d.resume = .Some((0,0xffff_ffff))
         if !d.type_in_selected() { d.resume = .None; return }
         d.later.push(.Stage(ui.InputEvent { kind: .Text { text: words }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0,0.0,d.stage.0,d.stage.1), mods: ui.Mods {}, time_ns: 0 }))

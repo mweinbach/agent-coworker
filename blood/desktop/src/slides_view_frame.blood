@@ -327,11 +327,11 @@ fn moved(pose: slide_motion.Pose, frame: drawing.Rect, w: f64, h: f64) -> Option
 priv fn SlidePieces.sprite(p: SlidePieces, mut c: Canvas, s: Sprite, own: slide_shows.Player, m: drawing.Transform, opacity: f64) {
     let .Some(to) = moved(own.pose,s.frame,p.width,p.height) else { return }
     let to = to.then(m)
-    let opacity = opacity*own.pose.opacity
-    if !own.pose.is_cut { c.sprite(s,own.outfit,to,opacity); return }
+    let shown = opacity*own.pose.opacity
+    if !own.pose.is_cut { c.sprite(s,own.outfit,to,shown); return }
     let part = c.part(box_of(s.rect,to))
     part.sprite(s,own.outfit,to,1.0)
-    c.reveal(part,own.pose.regions,s.rect,to,opacity)
+    c.reveal(part,own.pose.regions,s.rect,to,shown)
 }
 
 priv fn SlidePieces.layer(p: SlidePieces, mut c: Canvas, s: Sprite, own: slide_shows.LayerPlayer, m: drawing.Transform) {
@@ -361,12 +361,12 @@ fn SlidePieces.actor(p: SlidePieces, mut c: Canvas, i: u64, m: drawing.Transform
     let pose: view slide_motion.Pose = p.poses.actors[i].own.pose
     let .Some(to) = moved(pose,actor.frame,p.width,p.height) else { return }
     let to = to.then(m)
-    let opacity = opacity*pose.opacity
-    if !pose.is_cut && opacity >= 1.0 { p.layers(mut c,i,to); return }
+    let shown = opacity*pose.opacity
+    if !pose.is_cut && shown >= 1.0 { p.layers(mut c,i,to); return }
     let part = c.part(box_of(actor.area,to))
     if part.width == 0 { return }
     p.layers(mut part,i,to)
-    if pose.is_cut { c.reveal(part,pose.regions,actor.area,to,opacity) } else { c.join(part,opacity) }
+    if pose.is_cut { c.reveal(part,pose.regions,actor.area,to,shown) } else { c.join(part,shown) }
 }
 
 /// The slide at the moment that its poses were worked out for, without the pieces before `first`.

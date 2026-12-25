@@ -288,7 +288,7 @@ priv fn playback(s: State, mut v: ui.View<Msg>, p: Paint, m: slide_motion.Media,
         motion_field(d,mut v,p,.FadeOut,"Fade out","Seconds to fade out")
         if !m.bookmarks.is_empty() { paragraph(mut v,"marks","Bookmarks",p.dim,12.0) }
         for mark in m.bookmarks {
-            motion_entry(mut v,p,"mark-${mark.name}",clock_words(mark.at-m.trim.start),mark.name,"Remove ${mark.name}",.RemoveMark(mark.name.clone()))
+            motion_entry(mut v,p,"mark-${mark.name}",clock_words(mark.at-m.trim.start),.RemoveMark(mark.name.clone()),mark.name,"Remove ${mark.name}")
         }
         motion_field(d,mut v,p,.Mark,"Bookmark","Seconds at which the new bookmark is")
         paragraph(mut v,"marks-hint","An animation can start at a bookmark.",p.dim,12.0)
@@ -296,14 +296,14 @@ priv fn playback(s: State, mut v: ui.View<Msg>, p: Paint, m: slide_motion.Media,
         if !m.captions.is_empty() {
             let names: Vec<str> = [if own.label != "" { own.label.clone() } else if own.language != "" { own.language.clone() } else { "Captions" } for own in m.captions]
             paragraph(mut v,"captions","Captions",p.dim,12.0)
-            motion_entry(mut v,p,"captions-list","",std.text.join(names,", "),"Remove captions",.Media(field_of("captions","none")))
+            motion_entry(mut v,p,"captions-list","",.Media(field_of("captions","none")),std.text.join(names,", "),"Remove captions")
         }
         v.row("add-captions",ui.Box { h: .Hug }) { mut v => motion_button(mut v,p,"button","Add captions",true,.Slides(.Motion(.ChooseCaptions))) }
     }
 }
 
 /// A line with something that can be taken away.
-priv fn motion_entry(mut v: ui.View<Msg>, p: Paint, key: str, time: str, name: str, label: str, move action: MotionAction) {
+priv fn motion_entry(mut v: ui.View<Msg>, p: Paint, key: str, time: str, move action: MotionAction, name: str, label: str) {
     v.row(key,ui.Box { h: .Fixed { pt: TOOL }, align: .Center, gap: 8.0 }) { mut v =>
         if time != "" { caption(mut v,"time",time,p.dim,13.0,0,false) }
         caption(mut v,"name",name,p.text,13.0,0,true)

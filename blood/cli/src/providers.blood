@@ -1,0 +1,40 @@
+namespace cli
+
+fn Repl.catalog_read(mut s: Repl, w: client.Worker) needs { Rpc } fails { Error } {
+    let result = s.call(w,"cowork/provider/catalog/read",s.cwd_params())?
+    let .Some(data) = loose.member(result,"event") else { fail error("Invalid provider catalog.") }
+    s.catalog = data
+}
+
+fn Repl.select(mut s: Repl, w: client.Worker, cmd: Line) needs { Rpc } fails { Error } {
+    let provider = s.provider.clone()
+    let model = cmd.arg.trim()
+    if cmd.command == "provider" {
+        if model == "" {
+            line("Current provider: ${field(s.provider)} — usage: /provider <name>")
+            return
+        }
+        let .Some(p) = protocol.ProviderId.parse(std.text.ascii_lower_str(model)) else { fail error("Unknown provider. Use /connect list for providers.") }
+        provider = p.text()
+        if s.catalog.is_null() { s.catalog_read(w)? }
+        model = default_model(s.catalog,p)?
+    } else if model == "" {
+        line("Current model: ${field(s.model)} (${field(s.provider)}) — usage: /model <id>")
+        return
+    }
+    let params = loose.object([("threadId",loose.text(s.thread)),("model",loose.text(model)),("provider",loose.text(provider))])
+    let result = s.call(w,"cowork/session/model/set",params)?
+    let current = part(part(result,"event"),"config")
+    s.provider = loose.text_at(current,"provider") ?? provider
+    s.model = loose.text_at(current,"model") ?? model
+    if cmd.command == "provider" { line("Provider set to ${field(s.provider)} (model: ${field(s.model)})") }
+    else { line("Model set to ${field(s.model)} (${field(s.provider)})") }
+}
+
+fn default_model(catalog: std.json.Value, p: protocol.ProviderId) -> str fails { Error } {
+    let specs = config_core.ProviderSpecs.bundled() catch { _ => fail error("Invalid bundled provider catalog.") }
+    let id = p.text()
+    let name = loose.text_at(part(catalog,"default"),id) ?? specs.of(p).default_model.clone()
+    if name == "" || (id == "lmstudio" && name == "local-model") { fail error("No default model available. Set a model explicitly.") }
+    name
+}

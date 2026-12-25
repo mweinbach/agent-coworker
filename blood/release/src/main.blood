@@ -1,0 +1,114 @@
+/// Offline entry point for cowork-release. Verification and unsigned assembly never look up a signing seed.
+namespace release
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run(args.view_of())
+    }
+}
+
+/// Arguments exclude the program name. Parsing is separate so the verifier cannot fall back to a signing key.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let opts = parse(args) catch {
+        updater.Error { message } => {
+            let help = usage(if args.len == 0 { "" } else { args[0] })
+            std.sys.Stdio.eprintln("error: ${message}\n\n${help}")
+            return 2
+        }
+    }
+    if opts.help { return if (try std.sys.Stdio.write_out("${usage(opts.cmd)}\n")).is_ok() { 0 } else { 1 } }
+    execute(opts) catch {
+        updater.Error { message } => { std.sys.Stdio.eprintln("Error: ${message}"); return 1 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("Error: ${kind.message()} (${path})"); return 1 }
+    }
+    0
+}
+
+priv fn execute(a: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } fails { updater.Error, std.sys.IoError } {
+    match a.cmd {
+        "keygen" => {
+            let key = std.crypto.Secret.ed25519_keygen() catch { std.os.Errno { .. } => fail updater.refused("Ed25519 key generation failed") }
+            defer key.wipe()
+            let pubkey = std.enc.base64_str(key.ed25519_public(), .Standard)
+            let encoded = std.enc.base64_str(key.expose_bytes(), .Standard)
+            defer encoded.zeroize()
+            let json = "{\n  \"publicKey\": \"${pubkey}\",\n  \"secretKey\": \"${encoded}\"\n}\n"
+            defer json.zeroize()
+            std.sys.Stdio.write_out(json)?
+        }
+        "public-key" => {
+            let secret = load_seed()?
+            defer secret.wipe()
+            let key = std.enc.base64_str(secret.ed25519_public(), .Standard)
+            std.sys.Stdio.write_out("${key}\n")?
+        }
+        "pack" => {
+            let src = a.value("--src","")
+            let out = a.value("--out","")
+            let stats = pack(src,out,a.value("--root-prefix",""),a.level)?
+            std.sys.Stdio.eprintln("[cowork-release] packed ${src} -> ${out} (${stats.files} files, ${stats.dirs} dirs, ${stats.symlinks} symlinks, ${stats.bytes} bytes uncompressed)")
+        }
+        "manifest" => build_file(a)?
+        "verify" => verify_file_set(a)?
+        _ => fail updater.refused("Expected a release command")
+    }
+}
+
+priv const SEED_ENV: str = "COWORK_UPDATER_SIGNING_KEY"
+
+/// Keep signing material out of args and diagnostics. The wrapper owns and clears its decoded storage.
+priv fn load_seed() -> std.crypto.Secret<[u8; 32]> needs { std.sys.Env } fails { updater.Error } {
+    let .Some(value) = std.sys.Env.var(SEED_ENV) else { fail updater.refused("${SEED_ENV} is not set") }
+    defer value.zeroize()
+    decode_seed(value)?
+}
+
+fn decode_seed(raw: str) -> std.crypto.Secret<[u8; 32]> fails { updater.Error } {
+    let text = raw.trim()
+    defer text.zeroize()
+    let seed: [u8; 32] = [0; 32]
+    let n = if text.len() == 44 { std.enc.base64_decode_into(text, .Standard, mut seed) ?? 0 } else { 0 }
+    let signing_key = std.crypto.Secret.from_mut(mut seed)
+    if n != 32 {
+        signing_key.wipe()
+        fail updater.refused("${SEED_ENV} must be a base64 32-byte seed")
+    }
+    move signing_key
+}
+
+priv fn build_file(a: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { updater.Error, std.sys.IoError } {
+    let inputs = fragments_in(a.value("--fragments-dir",""))?
+    let settings = Settings {
+        version: a.value("--version",""), tag: a.value("--tag",""), sequence: a.sequence,
+        owner: a.value("--owner",updater.OWNER), repo: a.value("--repo",updater.REPO), notes: a.value("--notes",""),
+    }
+    let result = if a.unsigned {
+        assemble(settings,inputs) { _ => .None }?
+    } else {
+        let seed = load_seed()?
+        defer seed.wipe()
+        assemble(settings,inputs) { payload => .Some(std.enc.base64_str(seed.ed25519_sign_bytes(payload), .Standard)) }?
+    }
+    let out = a.value("--out","")
+    let parent = std.path.parent_in(std.path.host_flavor(), out) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write_atomic(out,result.body)?
+    let how = if a.unsigned { "unsigned" } else { "signed" }
+    std.sys.Stdio.eprintln("[cowork-release] wrote ${out} (${result.count} target(s), ${how})")
+}
+
+priv fn verify_file_set(a: Options) needs { std.sys.Fs, std.sys.Stdio } fails { updater.Error, std.sys.IoError } {
+    let path = a.value("--manifest","")
+    let parent = std.path.parent_in(std.path.host_flavor(),path) ?? "."
+    let dir = a.value("--dir", if parent == "" { "." } else { parent })
+    let prefix = if a.values.get_cloned("--tag") is .Some(tag) {
+        updater.prefix(a.value("--owner",updater.OWNER), a.value("--repo",updater.REPO), tag)?
+    } else { "" }
+    let params = updater.Verification {
+        public_key: a.value("--public-key",""), expected_version: a.values.get_cloned("--version"),
+        expected_prefix: prefix, require_targets: a.required.clone(),
+    }
+    let report = updater.verify(updater.metadata(path)?, dir, params)?
+    std.sys.Stdio.eprintln("[cowork-release] verified ${path} v${report.version} (${report.targets.len()} target(s): ${std.text.join(report.targets,", ")})")
+}

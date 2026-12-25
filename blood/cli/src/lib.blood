@@ -1,0 +1,148 @@
+/// Native CLI for the Cowork JSON-RPC WebSocket server, ported from crates/cowork-cli.
+///
+/// Different from Rust on purpose:
+/// - Share sidecar discovery, launch and transport with the desktop app. No embedded harness
+///   and no sandbox re-exec in this process. Development sessions require an explicit home.
+/// - Never forward an escape sequence from a provider, including SGR. The client decides
+///   when a colour ends. Prompt text also quotes line breaks and bidirectional controls.
+/// - Bound line lengths, session count, scrollback and the terminal history file. Only commands
+///   and interactive messages go into history. Never save /connect or replies to questions.
+/// - The environment and model catalog come from RPC. No account probes during startup.
+namespace cli
+
+@derive(std.Show, std.Eq)
+struct Error { message: str, fatal: bool = false }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+fn fatal(message: str) -> Error { Error { message: message.clone(), fatal: true } }
+
+const MAX_INPUT: u64 = 1024 * 1024
+
+const HELP: str = "Cowork interactive AI coworker CLI\n\nUsage: cowork [OPTIONS] [PROMPT] [COMMAND]\n\nCommands:\n  migrate-agent-config  Migrate legacy .agent configuration into .cowork\n  help                  Print this message\n\nOptions:\n  -d, --dir <DIR>    Workspace directory to open\n  -p, --port <PORT>  Loopback port for the local server (default 0 selects a free port)\n  -c, --cli          Compatibility flag for the interactive CLI\n  -y, --yolo         Disable interactive approvals for local experiments\n      --server PATH  Path to the sibling cowork-server executable\n      --url URL      Attach to ws://127.0.0.1:PORT/ws\n      --home DIR     Isolated home, also settable via COWORK_HOME_OVERRIDE\n  -h, --help         Print help\n  -V, --version      Print version\n\nSupply a quoted prompt for one turn, or no prompt for the REPL.\n"
+
+const MIGRATE_HELP: str = "Migrate legacy .agent configuration directories into .cowork\n\nUsage: cowork migrate-agent-config\n"
+
+const COMMANDS: str = "Available commands:\n  /help                  Show commands\n  /sessions              List threads in this workspace\n  /resume <id>           Load a previous thread and its transcript\n  /new                   Start a new thread\n  /restart               Restart the server and resume\n  /cwd <dir>             Change workspace and restart\n  /provider [name]       Show or switch provider\n  /model [id]            Show or switch model\n  /reasoning <level>     Set reasoning effort (none|minimal|light|low|medium|high|xhigh|max)\n  /verbosity <level>     low, medium, high\n  /reasoning-summary     auto, concise, detailed\n  /code-mode on|off      Toggle Code Mode\n  /tool-search on|off    Toggle deferred tool search\n  /tool-calling          Inspect, set auto/native/harness, or check [refresh]\n  /tools /skills /mcp    List workspace resources\n  /connect [provider]    Show connections or use a provider's sign-in method\n  /clear                 Clear the terminal\n  /clear-hard-cap        Clear this session's hard cap\n  /exit                  End the session\n"
+
+struct Arguments {
+    options: client.Options = client.Options { dir: "." },
+    prompt: Option<str> = .None,
+    help: str = "",
+    migrate: bool = false,
+}
+
+fn parse_args(args: [str]) -> Arguments fails { Error } {
+    let parsed = Arguments {}
+    let literals = false
+    let used = Set.new<str>()
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        if !literals {
+            if arg == "--" { literals = true; continue }
+            if arg == "--help" || arg == "-h" { parsed.help = HELP.clone(); return parsed }
+            if arg == "--version" || arg == "-V" { parsed.help = "cowork 0.1.0\n"; return parsed }
+            if parsed.prompt.is_none() && arg == "help" {
+                if i == args.len || args[i] == "help" { parsed.help = HELP.clone() }
+                else if args[i] == "migrate-agent-config" { parsed.help = MIGRATE_HELP.clone() }
+                else { fail error("Unrecognized help topic.") }
+                return parsed
+            }
+            if parsed.prompt.is_none() && arg == "migrate-agent-config" {
+                if i == args.len { parsed.migrate = true; return parsed }
+                if args[i] == "-h" || args[i] == "--help" { parsed.help = MIGRATE_HELP.clone(); return parsed }
+                fail error("Unexpected argument for migrate-agent-config.")
+            }
+            if arg.starts_with("-") && arg != "-" {
+                let rest = arg[1..].clone()
+                while rest != "" {
+                    let long = rest.starts_with("-")
+                    let split = rest.find("=") ?? rest.len()
+                    let end = if long { split } else { 1 }
+                    if !rest.is_char_boundary(end) { fail error("Unknown option.") }
+                    let flag = match rest[0..end] {
+                        "-dir" | "d" => "--dir"
+                        "-port" | "p" => "--port"
+                        "-server" => "--server"
+                        "-home" => "--home"
+                        "-url" => "--url"
+                        "-cli" | "c" => "--cli"
+                        "-yolo" | "y" => "--yolo"
+                        "h" => { parsed.help = HELP.clone(); return parsed }
+                        "V" => { parsed.help = "cowork 0.1.0\n"; return parsed }
+                        _ => fail error("Unknown option. Run cowork --help.")
+                    }
+                    rest = rest[end..].clone()
+                    if !used.insert(flag.clone()) && flag != "--cli" && flag != "--yolo" { fail error("Duplicate option: $flag.") }
+                    if flag == "--yolo" || flag == "--cli" {
+                        if long && rest != "" { fail error("$flag does not accept a value.") }
+                        if flag == "--yolo" { parsed.options.yolo = true }
+                        continue
+                    }
+                    let missing = error("A value is required for $flag.")
+                    let value = if rest.starts_with("=") { rest[1..].clone() }
+                    else if rest != "" { rest.clone() }
+                    else {
+                        if i == args.len || (args[i].starts_with("-") && args[i] != "-") { fail missing }
+                        i += 1
+                        args[i-1].clone()
+                    }
+                    if value.trim() == "" { fail missing }
+                    match flag {
+                        "--port" => {
+                            let port = std.num.parse_u64(value) catch { _ => fail error("Invalid port. Use 0 to 65535.") }
+                            if port > 65535 { fail error("Invalid port. Use 0 to 65535.") }
+                            parsed.options.port = port.to_u16()
+                        }
+                        "--dir" => parsed.options.dir = value.clone()
+                        "--home" => parsed.options.home = value.clone()
+                        "--server" => parsed.options.server = value.clone()
+                        _ => parsed.options.url = value.clone()
+                    }
+                    break
+                }
+                continue
+            }
+        }
+        if parsed.prompt.is_some() { fail error("Pass a single quoted prompt.") }
+        if arg.len() > MAX_INPUT { fail error("This prompt exceeds 1 MiB.") }
+        parsed.prompt = .Some(arg.clone())
+    }
+    if parsed.options.url != "" && (parsed.options.server != "" || used.contains("--port") || parsed.options.yolo) {
+        fail error("--url attaches to an existing server. Leave out --server, --port and --yolo.")
+    }
+    parsed
+}
+
+struct Line { command: str, arg: str }
+
+fn split_command(text: str) -> (str,str) {
+    let t = text.trim()
+    let pos = t.len()
+    let arg = t.len()
+    for (i,c) in std.text.char_indices(t) {
+        if std.text.is_whitespace(c) {
+            pos = i
+            arg = i + std.text.decode_char(t,i).len
+            break
+        }
+    }
+    let name = t[0..pos].clone()
+    (name,t[arg..].trim())
+}
+
+fn parse_line(input: str) -> Line {
+    let clean = input.trim()
+    if !clean.starts_with("/") { return Line { command: "", arg: clean } }
+    let (name,arg) = split_command(clean[1..])
+    let command = match name {
+        "quit" => "exit"
+        "effort" | "reasoning-effort" => "reasoning"
+        "codemode" => "code-mode"
+        "deferred-tool-search" => "tool-search"
+        _ => name.clone()
+    }
+    if name == "" { return Line { command: "", arg: clean } }
+    Line { command, arg }
+}

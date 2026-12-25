@@ -1,0 +1,148 @@
+/// CLI state shares the Rust format, permissions and home lock. Credentials and turn replies never
+/// reach either of these files. A malformed or newer store stays intact.
+namespace cli
+
+bundle Disk = { std.sys.Fs, std.sys.Clock }
+
+const MAX_STATE: u64 = 2 * 1024 * 1024
+priv const MAX_CWDS: u64 = 4096
+priv const MAX_HISTORY: u64 = 500
+priv const MAX_HISTORY_LINE: u64 = 16_384
+priv const HISTORY_HEADER: str = "#V2\n"
+
+struct Store { root: str, state: str, history: str }
+
+fn Store.at(home: str) -> Store {
+    if home.trim() == "" { return Store { root: "", state: "", history: "" } }
+    let root = config.CoworkPaths.of_home(home).root
+    let folder = config.join(root,"state")
+    Store { root, state: config.join(folder,"cli-state.json"), history: config.join(folder,"repl_history.txt") }
+}
+
+priv fn read_store(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if path == "" || !(std.sys.Fs.exists(path) ?? true) { return "" }
+    config.read_text_bounded(path,MAX_STATE) catch { _ => fail error("Could not read the existing CLI state. Keeping it unchanged.") }
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.trim() == "" || id.len() > 2048 { return false }
+    for c in id.chars() { if c < ' ' || c == 127 { return false } }
+    true
+}
+
+priv fn sessions(raw: str) -> std.BTreeMap<str,str> fails { Error } {
+    let out = std.BTreeMap.new<str,str>()
+    if raw == "" { return out }
+    let invalid = error("Unrecognized CLI session file. Keeping it unchanged.")
+    let v = std.json.Value.parse(raw) catch { _ => fail invalid }
+    if v.len() != 2 || loose.count_at(v,"version") != .Some(1) { fail invalid }
+    let .Some(.Object { keys, values }) = loose.member(v,"lastSessionByCwd") else { fail invalid }
+    if keys.len() > MAX_CWDS { fail invalid }
+    for i in 0..keys.len() {
+        let .Some(id) = values[i].as_str() else { fail invalid }
+        let dir = keys[i].trim()
+        if dir != "" && dir.len() <= 65_536 && valid_id(id) { out.insert(dir,id.trim()) }
+    }
+    out
+}
+
+fn Store.lookup(s: Store, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = sessions(read_store(s.state) ?? return .None) ?? return .None
+    entries.get_cloned(config.canonicalize(dir))
+}
+
+/// Acquire the same short-lived lock as Cowork's settings writer before a read-modify-write.
+priv fn Store.lock(s: Store, path: str) -> config.FileLock needs { Disk } fails { Error } {
+    config.FileLock.acquire(path,config.file_lock_root(s.root),config.FileLockOptions { timeout_ms: 500 }) catch { _ => fail error("CLI state is busy or unavailable.") }
+}
+
+priv fn persist(path: str, data: str) needs { std.sys.Fs } fails { Error } {
+    if data.len() > MAX_STATE { fail error("CLI state file full. Keeping it unchanged.") }
+    config.write_text_atomic(path,data,.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail error("Could not persist CLI state.") }
+}
+
+fn Store.remember(s: Store, dir: str, id: str) needs { Disk } fails { Error } {
+    if s.root == "" || dir.trim() == "" || !valid_id(id) { return }
+    let lock = s.lock(s.state)?
+    defer lock.release()
+    let entries = sessions(read_store(s.state)?)?
+    let key = config.canonicalize(dir)
+    if key.len() > 65_536 || (entries.len() >= MAX_CWDS && entries.get_cloned(key).is_none()) { fail error("CLI session file full.") }
+    if entries.get_cloned(key) == .Some(id.trim()) { return }
+    entries.insert(key,id.trim())
+    let table = std.json.object()
+    for (workspace,thread) in entries.entries_cloned() { table.push(workspace,loose.text(thread)) }
+    let state = loose.object([("version",std.json.Value.from_u64(1)),("lastSessionByCwd",table.finish())])
+    persist(s.state,"${state.encode()}\n")?
+}
+
+struct History { lines: Vec<str> = [] }
+
+/// Reusable interactive history uses rustyline's V2 escaping, with a second filter when reading
+/// older files. Never store migrated credentials, approval answers or an unrecognized escape.
+fn saveable(text: str) -> bool {
+    if text == "" || text.len() > MAX_HISTORY_LINE { return false }
+    let (first,_) = split_command(text)
+    if std.text.lower(first) == "/connect" { return false }
+    for c in text.chars() { if !printable(c) { return false } }
+    true
+}
+
+fn History.add(mut h: History, input: str) -> bool {
+    let text = input.trim()
+    if !saveable(text) || (h.lines.len() > 0 && h.lines[h.lines.len()-1] == text) { return false }
+    if h.lines.len() == MAX_HISTORY { h.lines = h.lines.slice(1,h.lines.len()) }
+    h.lines.push(text.clone())
+    true
+}
+
+fn read_history(raw: str) -> History {
+    let h = History {}
+    let start = if raw.starts_with(HISTORY_HEADER) { HISTORY_HEADER.len() } else { 0 }
+    let at = start
+    let end = raw.len()
+    // Read the last bounded window. Don't split a file made of newlines into millions of strings.
+    let accepted: Vec<str> = []
+    let bytes: u64 = 0
+    while end > at && accepted.len() < MAX_HISTORY {
+        let i = end - 1
+        if raw.byte(i) == '\n' { end = i; continue }
+        while i > at && raw.byte(i-1) != '\n' { i -= 1 }
+        if end - i <= MAX_HISTORY_LINE * 2 {
+            let encoded = raw[i..end].clone()
+            let text = if start == 0 { encoded.clone() } else { encoded.replace("\\\\","\\") }
+            if saveable(text) {
+                if bytes + encoded.len() + 1 > MAX_STATE - HISTORY_HEADER.len() { break }
+                bytes += encoded.len() + 1
+                accepted.push(text)
+            }
+        }
+        end = i
+    }
+    while accepted.len() > 0 { h.lines.push(accepted.pop() ?? break) }
+    h
+}
+
+fn History.to_text(h: History) -> str {
+    let keep: Vec<str> = []
+    let bytes = HISTORY_HEADER.len()
+    for i in 0..h.lines.len() {
+        let escaped = h.lines[h.lines.len()-1-i].replace("\\","\\\\")
+        if bytes + escaped.len() + 1 > MAX_STATE { break }
+        bytes += escaped.len() + 1
+        keep.push(escaped)
+    }
+    let out = HISTORY_HEADER.clone()
+    while keep.len() > 0 { out.push(keep.pop() ?? break); out.push("\n") }
+    out
+}
+
+fn Store.lines(s: Store) -> History needs { std.sys.Fs } { read_history(read_store(s.history) ?? "") }
+
+fn Store.append(s: Store, input: str) needs { Disk } fails { Error } {
+    if s.root == "" || !saveable(input) { return }
+    let lock = s.lock(s.history)?
+    defer lock.release()
+    let recent = read_history(read_store(s.history)?)
+    if recent.add(input) { persist(s.history,recent.to_text())? }
+}

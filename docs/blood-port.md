@@ -35,7 +35,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 7b | `cowork-office`. Done | 258,800 |
 | 7c | `cowork-tools`. Done. Live sessions follow in step 8 | 48,000 |
 | 8 | `cowork-harness`, `cowork-server`. Started. Step 8c adds replay, workspace snapshots and session settings | 183,400 |
-| 9 | `cowork-cli`, `cowork-release` | 7,500 |
+| 9 | `cowork-cli`, `cowork-release`. Standalone binaries and offline update reader | 7,500 |
 | 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest, except the Office editors, which need 7b | 257,100 |
 
 ### 1. Set up CI
@@ -376,7 +376,12 @@ Open question: does system TLS have to land on Windows and Linux before the Bloo
 
 ### 9. CLI and release tools
 
-These are small and depend on everything above.
+Build [the terminal and release commands](../blood/README.md#try-the-blood-cli). The desktop, the interactive CLI and the one-shot path use the same client.
+
+- `client` launches a sibling server or attaches to an explicit loopback address. It owns the handshake, messages, local HTTP access and shutdown. A project cannot pick a program by putting one on the working path. Queues are bounded by count and total bytes.
+- `cli` maintains the current chat and editable terminal input, prints streaming output and replies to questions and decisions. It escapes model output and keeps secret replies out of command history. The CLI uses the WebSocket protocol even when it starts the server.
+- `release` assembles archives, platform fragments and signed update metadata. `updater` verifies that metadata and the selected target before processing an update. Verification uses a caller-supplied public key. The development build has no signing material. Test fixtures used disposable keys and Rust and Blood checked each other's files. No builds were uploaded or published.
+- These executables run alongside the shipping distribution. A delivery test still has to cover packaging, rollback and distribution on the target operating system before cutover.
 
 ### 10. Desktop
 

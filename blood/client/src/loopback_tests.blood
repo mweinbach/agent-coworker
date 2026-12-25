@@ -1,0 +1,76 @@
+namespace client
+
+bundle Network = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+priv fn sideload(mut c: model_http.Caller) -> bool needs { Network } {
+    let .Some(req) = c.head() ?? return false else { return false }
+    if req.header("x-cowork-browser-token") != .Some("test-only") { return false }
+    if req.path == "/cowork/fs/read" {
+        c.answer(200, [], b"file")
+        return true
+    }
+    let .Some(key) = req.header("sec-websocket-key") else { return false }
+    if req.header("sec-websocket-protocol") != .Some(protocol.WEBSOCKET_SUBPROTOCOL) { return false }
+    if !c.upgrade(http.websocket_accept_key(key),true) { return false }
+    let frames = model_http.Messages.new()
+    let .Some(init) = c.next_message(mut frames,4096) else { return false }
+    let .Request { method: "initialize", id: .Number(0), .. } = decode(init) ?? return false else { return false }
+    let reply = answer(.Number(0),loose.object([("protocolVersion",loose.text(protocol.JSONRPC_PROTOCOL_VERSION))]))
+    if !c.frame(http.WS_OPCODE_TEXT,std.bytes.of_str(reply)) { return false }
+    let .Some(ready) = c.next_message(mut frames,4096) else { return false }
+    let .Notification { method: "initialized", .. } = decode(ready) ?? return false else { return false }
+    let .Some(ask) = c.next_message(mut frames,4096) else { return false }
+    let .Request { id: .Number(1), method: "turn/start", .. } = decode(ask) ?? return false else { return false }
+    for frame in [
+        r#"{"method":"item/text/delta","params":{"delta":"안녕"}}"#,
+        r#"{"id":"question","method":"item/tool/requestUserInput","params":{"question":"name?"}}"#,
+        r#"{"id":1,"result":{"started":true}}"#,
+    ] {
+        if !c.frame(http.WS_OPCODE_TEXT,std.bytes.of_str(frame)) { return false }
+    }
+    let .Some(a) = c.next_message(mut frames,4096) else { return false }
+    let .Answer { id: .Text("question"), answer: .Ok(v) } = decode(a) ?? return false else { return false }
+    if loose.text_at(v,"answer") != .Some("reply") { return false }
+    let _ = c.frame(http.WS_OPCODE_TEXT,b"{\"method\":\"turn/completed\"}")
+    let _ = c.next_message(mut frames,4096)
+    true
+}
+
+priv fn mock_live(w: Worker) -> bool needs { std.sys.Clock } {
+    if !(w.wait(5_000) is .Some(.Ready)) { return false }
+    // Leave the socket idle through several read deadlines before sending.
+    std.sys.Clock.sleep(std.time.millis(80))
+    if !w.send(request(.Number(1),"turn/start",loose.object([]))) { return false }
+    let .Some(.Frame(first)) = w.wait(5_000) else { return false }
+    if !first.contains("안녕") { return false }
+    let .Some(.Frame(ask)) = w.wait(5_000) else { return false }
+    let .Request { id, .. } = decode(ask) ?? return false else { return false }
+    if !w.send(answer(id,loose.object([("answer",loose.text("reply"))]))) { return false }
+    let .Some(.Frame(result)) = w.wait(5_000) else { return false }
+    let .Answer { id: .Number(1), .. } = decode(result) ?? return false else { return false }
+    let .Some(.Frame(done)) = w.wait(5_000) else { return false }
+    if !done.contains("turn/completed") { return false }
+    if !w.fetch("f1","/cowork/fs/read?path=foo") { return false }
+    let .Some(.File { id, status, body }) = w.wait(6_000) else { return false }
+    id == "f1" && status == 200 && std.text.from_utf8_lossy(body) == "file"
+}
+
+test "live websocket authentication, handshake, crossed questions, read timeout and HTTP workspace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = model_http.Loopback.open()?
+        defer listener.close()
+        let options = Options { dir: "", url: "ws://127.0.0.1:${listener.port}/ws", token: "test-only" }
+        let w = Worker.with_runtime(Runtime {})
+        defer w.release()
+        scope {
+            let mock = fork { listener.serve { mut c => let _ = sideload(mut c) } }
+            let io = fork { w.run(options) }
+            let worked = mock_live(w)
+            w.stop()
+            io.join_ok()
+            mock.cancel()
+            assert worked
+            assert w.poll() is .Some(.Closed(""))
+        }
+    }
+}

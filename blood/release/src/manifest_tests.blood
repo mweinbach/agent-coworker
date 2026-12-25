@@ -1,0 +1,79 @@
+/// Interop fixture from the pinned Cowork release tool. Test seed 07 repeated 32 times.
+namespace release
+
+const MAC: str = r#"{"platformKey": "darwin-aarch64", "version": "1.4.0", "targets": [{"targetKey": "darwin-aarch64", "fileName": "Cowork 1.4.0.tar.zst", "size": 3, "sha256": "348a629f5ceed032c3e8706ec47d9bfafb00fb4250b018dd965435ca50cb836e"}]}"#
+const WIN: str = r#"{"platformKey": "windows-x86_64", "version": "1.4.0", "targets": [{"targetKey": "windows-x86_64", "fileName": "Win%.tar.zst", "size": 7, "sha256": "340d600392818df2413382dc7d8325c360d83ea49a262d31760348484bbc10b5"}]}"#
+const RUST: str = r#"{
+  "schema": 1,
+  "app": "cowork",
+  "artifact": "desktop",
+  "channel": "stable",
+  "sequence": 1765000000,
+  "release": {
+    "version": "1.4.0",
+    "rollout_percent": 100,
+    "notes": "Fixes",
+    "targets": {
+      "darwin-aarch64": {
+        "url": "https://github.com/mweinbach/agent-coworker/releases/download/v1.4.0/Cowork%201.4.0.tar.zst",
+        "size": 3,
+        "sha256": "348a629f5ceed032c3e8706ec47d9bfafb00fb4250b018dd965435ca50cb836e",
+        "signature": "GDwJy7/aBOn0cXSKMkJKBGKxDdUT5ncWzqtmw6+/pTTh0l6UtsUAd+WKKO9ZJ5ubWf4f/yzLIHylKu2vphc/Aw=="
+      },
+      "windows-x86_64": {
+        "url": "https://github.com/mweinbach/agent-coworker/releases/download/v1.4.0/Win%25.tar.zst",
+        "size": 7,
+        "sha256": "340d600392818df2413382dc7d8325c360d83ea49a262d31760348484bbc10b5",
+        "signature": "qWyRNazlGY+qFKO2TzMMmwWgHIkcfxEchQrZgpTjTgkjeBhblgJIlxc0fiaoZOO5a0q51knDEey+9xJggKJFBw=="
+      }
+    }
+  }
+}
+"#
+
+fn example() -> Settings { Settings { version: "v1.4.0", tag: "v1.4.0", sequence: 1_765_000_000, notes: "  Fixes \n" } }
+
+test "signed fragments give the exact latest.json bytes Rust writes in target order" {
+    let seed: [u8; 32] = [7; 32]
+    let output = assemble(example(), [WIN, MAC]) { message => .Some(std.enc.base64_str(std.crypto.ed25519_sign_bytes(seed, message), .Standard)) }?
+    assert output.count == 2
+    assert output.body == RUST
+    let key = std.enc.base64_str(std.crypto.ed25519_public(seed), .Standard)
+    assert updater.verify_manifest(output.body, key, updater.prefix(updater.OWNER, updater.REPO, "v1.4.0")?)?.targets.len() == 2
+}
+
+test "no seed means no signatures and no acceptance" {
+    let latest = assemble(example(), [MAC]) { _ => .None }?
+    assert !latest.body.contains("signature")
+    let pk = std.enc.base64_str(std.crypto.ed25519_public([7; 32]), .Standard)
+    assert (try updater.verify_manifest(latest.body, pk, "")).is_err()
+}
+
+test "version, duplicates, bad hashes, empty targets and unsafe asset names stop assembly" {
+    let cases: Vec<Vec<str>> = [
+        [MAC, MAC], [MAC, WIN.replace("1.4.0","1.3.0")], [WIN.replace("sha256","sha512")],
+        [WIN.replace("Win%.tar.zst","../win")], [WIN.replace("Win%.tar.zst","dir\\file")], [WIN.replace("Win%.tar.zst","..")],
+        [WIN.replace("Win%.tar.zst","nul.txt")], [r#"{"platformKey":"p","version":"1.4.0","targets":[]}"#],
+        [r#"{"platformKey":"p","version":"1.4.0","version":"1.4.0","targets":[]}"#], [""],
+    ]
+    for files in cases {
+        let bad = try assemble(example(), files) { _ => .None }
+        assert bad.is_err()
+    }
+}
+
+test "fragments are found recursively, filtered by both ends of the name, and sorted" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sub = tmp.join("nested")?
+        std.sys.Fs.create_dir(sub)?
+        let empty: Option<Vec<str>> = try fragments_in(tmp.path())
+        assert empty.is_none()
+        std.sys.write_text(tmp.join("unrelated.json")?, "unrelated")?
+        std.sys.write_text(tmp.join("updater-fragment-foo.json.backup")?, "unrelated")?
+        std.sys.write_text(tmp.join("updater-fragment-win.json")?, WIN)?
+        std.sys.write_text(updater.join(sub,"updater-fragment-mac.json"), MAC)?
+        assert fragments_in(tmp.path())? == [MAC,WIN]
+    }
+}

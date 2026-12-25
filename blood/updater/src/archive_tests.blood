@@ -1,0 +1,74 @@
+/// Archive tests use the checked-out Rust release CLI as the interop reference.
+namespace updater
+
+/// cowork-release pack --src mock.app --root-prefix Cowork.app --level 3
+/// The synthetic app has one 12-byte executable in Contents/MacOS.
+const RUST_PACKED: str = "KLUv/WQADR0FACQFQ293b3JrLmFwcC8AMDc1NTc3NzAAIDV1c3RhcgAwMENvbnRlbnRzMTE1NjVNYWNPUzI1MjdjLWRlc2t0b3AxNDU0MjMAIG1vY2sgdXBkYXRlCh0A/UEFD5cCK6CgewCIo2nyAQXEZTktoMPqDneQW9YH1BxEARMIVN8BVQVRcAYC8QARhwQo8G2YGOQwEjPtJcNNAhAAQAAAeK8BwK0JJAGda8kg"
+
+fn rust_payload() -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(RUST_PACKED, .Standard)? }
+
+test "read a real Cowork bundle from Rust in bounded chunks" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let archive = tmp.join("payload.tar.zst")?
+        let folder = tmp.join("staged")?
+        let bytes = rust_payload()?
+        std.sys.Fs.write(archive, bytes)?
+        let stats = inspect(archive, "Cowork.app")?
+        assert stats == Stats { files: 1, dirs: 3, bytes: 12 }
+        assert unpack(archive, folder, "Cowork.app")? == stats
+        let binary = tmp.join("staged/Cowork.app/Contents/MacOS/cowork-desktop")?
+        assert std.sys.Fs.read_text(binary)? == "mock update\n"
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(binary)?.mode & 0o111 != 0 }
+        assert refused_archive(archive, tmp.join("different")?, "Other.app")
+        assert refused_archive(archive, folder, "Cowork.app")
+        assert std.sys.Fs.read_text(binary)? == "mock update\n"
+        for n in 0..bytes.len() {
+            std.sys.Fs.write(archive, bytes[0..n].to_vec())?
+            let short: Option<Stats> = try inspect(archive, "")
+            assert short.is_none()
+        }
+    }
+}
+
+fn refused_archive(path: str, root: str, prefix: str) -> bool needs { std.sys.Fs } {
+    let got: Option<Stats> = try unpack(path, root, prefix)
+    got.is_none()
+}
+
+fn raw_update(entries: [(tar.Header, str)]) -> Vec<u8> fails { tar.Error } {
+    let bytes: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    for (header, body) in entries { w.write_entry(header, body, mut bytes)? }
+    w.finish(mut bytes)?
+    std.compress.zstd.compress(bytes)
+}
+
+test "hostile entries and links never escape the private folder" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let archive = tmp.join("payload.tar.zst")?
+        let folder = tmp.join("stage")?
+        let victim = tmp.join("victim")?
+        std.sys.write_text(victim, "existing")?
+        let first = (tar.Header.file("x", 1), "x")
+        let cases: Vec<Vec<(tar.Header,str)>> = [
+            [first.clone(), (tar.Header.file("../victim",1),"V")], [first.clone(),(tar.Header.file("/bad",1),"a")],
+            [first.clone(),(tar.Header.file("foo\\bar",1),"a")], [first.clone(),(tar.Header.file("C:/boot",1),"x")],
+            [first.clone(),(tar.Header.file("nUl.txt",1),"x")], [first.clone(),(tar.Header.file("bar:resource",1),"x")],
+            [first.clone(),(tar.Header.file("x",1),"a")], [first.clone(),(tar.Header.file("X",1),"a")], [first.clone(), (tar.Header.file("x/y",1),"a")],
+            [first.clone(),(tar.Header.symlink("link","../victim"),"")], [first.clone(),(tar.Header.symlink("link","/"),"")],
+            [first.clone(),(tar.Header.symlink("link","other"),""),(tar.Header.symlink("other","link"),"")],
+            [first.clone(),(tar.Header.symlink("link","x"),""),(tar.Header.file("link/y",1),"a")],
+            [first.clone(),(tar.Header.symlink("link","missing"),"")], [first.clone(),(tar.Header.hardlink("second","x"),"")],
+        ]
+        for files in cases {
+            std.sys.Fs.write(archive, raw_update(files)?)?
+            assert refused_archive(archive, folder, "")
+            assert !std.sys.Fs.exists(folder)?
+            assert std.sys.Fs.read_text(victim)? == "existing"
+        }
+    }
+}

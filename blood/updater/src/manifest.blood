@@ -1,0 +1,164 @@
+/// The desktop release file shared by the release CLI and the desktop. Signing stays in the CLI.
+namespace updater
+
+pub const OWNER: str = "mweinbach"
+pub const REPO: str = "agent-coworker"
+pub const APP: str = "cowork"
+pub const ARTIFACT: str = "desktop"
+pub const CHANNEL: str = "stable"
+
+/// One full update payload. The file name comes from the URL and can never be a directory.
+pub struct Target {
+    pub url: str,
+    pub file_name: str,
+    pub size: u64,
+    pub sha256: str,
+    pub signature: str = "",
+}
+
+pub struct Manifest {
+    pub sequence: u64,
+    pub version: str,
+    pub notes: Option<str> = .None,
+    pub rollout_percent: u64 = 100,
+    pub required: bool = false,
+    pub targets: std.BTreeMap<str, Target> = std.BTreeMap.new(),
+}
+
+/// Refuse duplicate keys before any lookup, including aliases such as "size" and "\u0073ize".
+pub fn document(raw: str) -> std.json.Doc fails { Error } {
+    if raw.len() > MAX_JSON { fail refused("Update metadata is too large") }
+    let doc = std.json.Doc.parse_with(raw, std.json.ParseOptions { max_depth: 12, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => fail refused("Invalid update JSON")
+    }
+    unique_keys(doc.root())?
+    doc
+}
+
+priv fn unique_keys(node: std.json.DocNode) fails { Error } {
+    if node.is_object() {
+        let seen = std.BTreeMap.new<str, bool>()
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            let key = field.key_str()
+            if seen.contains(key) { fail refused("Duplicate update JSON field") }
+            seen.insert(move key, true)
+            unique_keys(field.value)?
+        }
+    } else if node.is_array() {
+        let list = node.elems()
+        while list.next(node) is .Some(item) { unique_keys(item)? }
+    }
+}
+
+pub fn text_field(node: std.json.DocNode, key: str) -> str fails { Error } {
+    let .Some(field) = node.get(key) else { fail refused("Missing ${key}") }
+    field.as_str() ?? fail refused("Expected a string in ${key}")
+}
+
+pub fn number_field(node: std.json.DocNode, key: str) -> u64 fails { Error } {
+    let .Some(field) = node.get(key) else { fail refused("Missing ${key}") }
+    field.as_u64() ?? fail refused("Expected an unsigned integer in ${key}")
+}
+
+pub fn version_of(raw: str) -> str fails { Error } {
+    let v = raw.trim()
+    let i: u64 = 0
+    while i < v.len() && v.byte(i) == 'v' { i += 1 }
+    let version = v[i..].clone()
+    check_field(version, "version")?
+    version
+}
+
+/// No control characters in signed fields, especially NUL. It is the separator.
+pub fn check_field(s: str, label: str) fails { Error } {
+    if s.is_empty() || s.len() > 255 || s.trim() != s { fail refused("Invalid ${label}") }
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { fail refused("Control character in ${label}") }
+    }
+}
+
+pub fn digest(raw: str) -> str fails { Error } {
+    if raw.len() != 64 { fail refused("Expected a 64-digit SHA-256") }
+    let bytes = std.enc.hex_decode_vec(raw) catch { std.Malformed { .. } => fail refused("Bad SHA-256") }
+    std.enc.hex_str(bytes)
+}
+
+pub fn prefix(owner: str, repo: str, tag: str) -> str fails { Error } {
+    for name in [owner.clone(), repo.clone(), tag.clone()] {
+        check_field(name, "release path")?
+        if name == "." || name == ".." { fail refused("Invalid release path") }
+        for i in 0..name.len() {
+            if !std.text.is_ascii_alnum(name.byte(i)) && !(name.byte(i) is '-' | '.' | '_' | '+' | '~') { fail refused("Invalid release path") }
+        }
+    }
+    "https://github.com/${owner}/${repo}/releases/download/${tag}/"
+}
+
+/// A portable single file name. Apply this to decoded bytes, never to an encoded URL.
+pub fn check_leaf(name: str) fails { Error } {
+    if name.len() > 255 || name.contains("/") { fail refused("Invalid release file name") }
+    let _ = runtime_core.checked_path(name, runtime_core.Host { platform: "win32", arch: "" }) catch {
+        runtime_core.Refused { .. } => fail refused("Unsafe release file name")
+    }
+    for i in 0..name.len() {
+        if name.byte(i) == 127 || (name.byte(i) == 0xc2 && i + 1 < name.len() && name.byte(i+1) <= 0x9f) { fail refused("Control character in file name") }
+    }
+}
+
+pub fn asset_name(name: str) -> str fails { Error } {
+    check_leaf(name)?
+    let result = ""
+    std.enc.push_percent(mut result, name, .Component)
+    result
+}
+
+fn file_name(url: str, expected_prefix: str) -> str fails { Error } {
+    if url.len() > 4096 || url.contains("?") || url.contains("#") || url.contains("\\") { fail refused("Invalid update URL") }
+    if expected_prefix != "" && (!expected_prefix.ends_with("/") || !url.starts_with(expected_prefix)) {
+        fail refused("Target URL is outside the expected release")
+    }
+    let name = if expected_prefix != "" { url[expected_prefix.len()..].clone() } else {
+        let parts = url.split("/")
+        parts[parts.len() - 1].clone()
+    }
+    if name.is_empty() || name.len() > 765 || name.contains("/") { fail refused("Target URL must name a single file") }
+    let decoded = try {
+        let bytes = std.enc.percent_decode_bytes(name)?
+        std.bytes.to_str(bytes)?
+    } catch { std.Malformed { .. } => fail refused("Invalid percent-encoding or UTF-8 in update file name") }
+    if asset_name(decoded)? != name { fail refused("Update file name isn't canonically encoded") }
+    decoded
+}
+
+/// Verify every target before exposing any of them. An empty URL prefix is for the offline release auditor only.
+pub fn verify_manifest(raw: str, public_key: str, expected_prefix: str) -> Manifest fails { Error } {
+    let key = decode_public_key(public_key)?
+    let doc = document(raw)?
+    let root = doc.root()
+    if number_field(root, "schema")? != 1 || text_field(root, "app")? != APP || text_field(root, "artifact")? != ARTIFACT || text_field(root, "channel")? != CHANNEL {
+        fail refused("Expected a schema 1 Cowork desktop manifest on the stable channel")
+    }
+    let .Some(release) = root.get("release") else { fail refused("Missing release") }
+    let .Some(targets) = release.get("targets") else { fail refused("Missing release targets") }
+    if !targets.is_object() || targets.len() == 0 || targets.len() > MAX_TARGETS { fail refused("Invalid target count") }
+    let manifest = Manifest { sequence: number_field(root, "sequence")?, version: text_field(release, "version")? }
+    if release.get("notes") is .Some(notes) && !notes.is_null() { manifest.notes = .Some(text_field(release, "notes")?) }
+    if release.get("rollout_percent").is_some() { manifest.rollout_percent = number_field(release, "rollout_percent")? }
+    if manifest.rollout_percent > 100 { fail refused("Invalid rollout percentage") }
+    if release.get("required") is .Some(required) { manifest.required = required.as_bool() ?? fail refused("Invalid required flag") }
+    let it = targets.fields()
+    while it.next(targets) is .Some(entry) {
+        let name = entry.key_str()
+        let node = entry.value
+        let url = text_field(node, "url")?
+        let target = Target {
+            url: url.clone(), file_name: file_name(url, expected_prefix)?, size: number_field(node, "size")?,
+            sha256: digest(text_field(node, "sha256")?)?, signature: text_field(node, "signature")?,
+        }
+        let bytes = signing_message(manifest.sequence, manifest.version, name, target.size, target.sha256)?
+        check_signature(key, bytes, target.signature)?
+        manifest.targets.insert(move name, move target)
+    }
+    manifest
+}

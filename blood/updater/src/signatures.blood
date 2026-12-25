@@ -1,0 +1,44 @@
+/// Rune's signing domain and ten NUL-terminated fields in byte order.
+namespace updater
+
+pub fn signing_message(sequence: u64, version: str, key: str, size: u64, sha256: str) -> str fails { Error } {
+    check_field(version, "version")?
+    check_field(key, "target key")?
+    if size == 0 || size > MAX_PAYLOAD { fail refused("Invalid target size") }
+    let hash = digest(sha256)?
+    "rune-update-v1\0target\0${APP}\0${ARTIFACT}\0${CHANNEL}\0${sequence}\0${version}\0${key}\0${size}\0sha256:${hash}\0"
+}
+
+pub fn decode_public_key(text: str) -> [u8; 32] fails { Error } {
+    let key: [u8; 32] = [0; 32]
+    let raw = text.trim()
+    if raw.len() != 44 || (std.enc.base64_decode_into(raw, .Standard, mut key) ?? 0) != 32 || std.enc.base64_str(key, .Standard) != raw {
+        fail refused("Expected a base64 Ed25519 public key (32 bytes)")
+    }
+    if small_order(key) { fail refused("Invalid Ed25519 public key") }
+    key
+}
+
+/// Check encoded y without its sign bit, as in runtime_core. The verifier also checks canonical
+/// encodings, the scalar and membership of the public key in the prime-order subgroup.
+priv fn small_order(point: [u8]) -> bool {
+    if point.len != 32 { return true }
+    let y: [u8; 32] = [0; 32]
+    for i in 0..32 { y[i] = point[i] }
+    y[31] &= 0x7f
+    std.enc.hex_str(y) is
+        "0000000000000000000000000000000000000000000000000000000000000000" |
+        "0100000000000000000000000000000000000000000000000000000000000000" |
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f" |
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05" |
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+}
+
+fn check_signature(key: [u8; 32], message: str, raw: str) fails { Error } {
+    let signature: [u8; 64] = [0; 64]
+    if raw.len() != 88 || (std.enc.base64_decode_into(raw, .Standard, mut signature) ?? 0) != 64 ||
+        std.enc.base64_str(signature, .Standard) != raw || small_order(signature[0..32]) {
+        fail refused("Invalid Ed25519 signature")
+    }
+    if !(std.crypto.ed25519_verify_bytes(key, message, signature) is .Valid) { fail refused("Ed25519 signature mismatch") }
+}

@@ -1,0 +1,19 @@
+/// Cowork's native terminal client and one-shot launcher.
+Package {
+    name: "cli"
+    entry: "cli.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config_core" }
+        Dep { name: "loose" }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+    test_deps: [
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

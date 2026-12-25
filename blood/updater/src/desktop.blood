@@ -1,0 +1,196 @@
+/// The offline desktop service. A caller supplies the bytes and the platform. It never discovers identities,
+/// launches a browser or invokes an installer. See Session for an isolated disk-backed exercise.
+namespace updater
+
+pub const RELEASE_NOTES_URL: str = "https://github.com/${OWNER}/${REPO}/releases/latest"
+pub const DEFAULT_FEED_URL: str = "${RELEASE_NOTES_URL}/download/latest.json"
+pub const STARTUP_DELAY_SECONDS: u64 = 10
+pub const POLL_INTERVAL_SECONDS: u64 = 6 * 3600
+
+pub struct Config {
+    pub packaged: bool,
+    pub current_version: str,
+    pub target: str,
+    pub public_key: str = "",
+    pub owner: str = OWNER,
+    pub repo: str = REPO,
+    pub rollout_bucket: u64 = 0,
+    pub floor: Option<Checkpoint> = .None,
+}
+
+/// The caller keeps this across checks in trusted storage. Never reset it when an install is rolled back.
+@derive(Eq, Show)
+pub struct Checkpoint {
+    pub target: str,
+    pub sequence: u64,
+    pub sha256: str,
+    pub version: str,
+}
+
+/// Same status values, progress units and field names as the desktop settings page.
+@derive(Eq, Show)
+pub struct State {
+    pub status: str,
+    pub current_version: str,
+    pub packaged: bool,
+    pub version: Option<str> = .None,
+    pub available_version: Option<str> = .None,
+    pub notes: Option<str> = .None,
+    pub error: Option<str> = .None,
+    pub download_progress: Option<f32> = .None,
+    pub downloaded_bytes: Option<u64> = .None,
+    pub total_bytes: Option<u64> = .None,
+    pub bytes_per_second: Option<u64> = .None,
+}
+
+pub fn version_banner(version: str) -> str { "cowork ${version} (stable)" }
+
+pub fn initial(config: Config) -> State {
+    let base = State { status: "idle", current_version: config.current_version.clone(), packaged: config.packaged }
+    if !config.packaged { return disabled(base,"Updates are only available in packaged builds.") }
+    if config.public_key.trim().is_empty() { return disabled(base,"Auto-updates are unavailable because no signing public key is configured.") }
+    if (try decode_public_key(config.public_key)).is_err() { return disabled(base,"Auto-updates are unavailable because the signing public key is invalid.") }
+    if config.target.is_empty() { return disabled(base,"Updates are unavailable for this install.") }
+    base
+}
+
+priv fn disabled(s: State, why: str) -> State {
+    State { status: "disabled", notes: .Some(why.clone()), ..s.clone() }
+}
+
+pub fn unpublished(config: Config) -> State {
+    disabled(initial(config), "Updates are unavailable for this platform because no update feed is published.")
+}
+
+/// The UI must never see request URLs, OS errors containing private paths, or details of key material.
+pub fn problem(config: Config) -> State {
+    State { status: "error", error: .Some("The local desktop update could not be verified or staged."), ..initial(config) }
+}
+
+pub fn release_notes(raw: Option<str>) -> Option<str> {
+    let .Some(text) = raw else { return .None }
+    let s = text.trim()
+    if s.is_empty() { return .None }
+    let end: u64 = 0
+    let chars = s.chars()
+    for _ in 0..8192 {
+        let .Some(ch) = chars.next() else { break }
+        end += if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+    }
+    .Some(s[0..end].clone())
+}
+
+/// Consume only the result of a successful check. A target or a file name alone is no authority to install.
+pub struct Plan {
+    priv selected: Target,
+    priv mark: Checkpoint,
+    priv view: State,
+}
+
+pub fn Plan.file_name(p: Plan) -> str { p.selected.file_name.clone() }
+
+pub fn Plan.checkpoint(p: Plan) -> Checkpoint { p.mark.clone() }
+
+pub fn Plan.state(p: Plan) -> State { p.view.clone() }
+
+pub struct Check { pub state: State, pub plan: Option<Plan> = .None }
+
+/// No writes. Missing feed/target and a build without trust settings are distinct from a failed verification.
+/// The release key is pinned by the build. A URL is derived from signed version metadata before use.
+/// No URL or path in metadata is ever opened directly.
+pub fn check(config: Config, body: str) -> Check fails { Error } {
+    let base = initial(config)
+    if base.status == "disabled" { return Check { state: move base } }
+    let manifest = verify_manifest(body,config.public_key,"")?
+    let .Some(selected) = manifest.targets.get_cloned(config.target) else { return Check { state: unpublished(config) } }
+    let prefix = prefix(config.owner, config.repo, "v${manifest.version}")?
+    if selected.url != "${prefix}${asset_name(selected.file_name)?}" { fail refused("Unexpected payload location") }
+    let mark = Checkpoint {
+        target: config.target.clone(), sequence: manifest.sequence, sha256: selected.sha256.clone(), version: manifest.version.clone(),
+    }
+    if config.floor is .Some(previous) { monotonic(previous,mark)? }
+    if config.rollout_bucket >= 100 { fail refused("Invalid rollout bucket") }
+    let current = version_of(config.current_version)?
+    let newer = is_newer(manifest.version,current)?
+    if !newer || (!manifest.required && config.rollout_bucket >= manifest.rollout_percent) {
+        return Check { state: State { status: "up-to-date", version: .Some(config.current_version.clone()), ..base.clone() } }
+    }
+    let state = State {
+        status: "available", version: .Some(manifest.version.clone()), available_version: .Some(manifest.version.clone()),
+        notes: release_notes(manifest.notes), ..base.clone()
+    }
+    Check { state: state.clone(), plan: .Some(Plan { selected, mark, view: move state }) }
+}
+
+fn monotonic(previous: Checkpoint, next: Checkpoint) fails { Error } {
+    if previous.target != next.target { fail refused("Sequence record for another platform") }
+    if next.sequence < previous.sequence { fail refused("Update sequence rollback") }
+    if next.sequence == previous.sequence && (next.sha256 != previous.sha256 || next.version != previous.version) {
+        fail refused("Different update at the same sequence")
+    }
+}
+
+pub fn Plan.progress(p: Plan, received: u64, rate: Option<u64>) -> State {
+    let size = p.selected.size
+    let value = std.num.min(received,size)
+    State {
+        status: "downloading", downloaded_bytes: .Some(value), total_bytes: .Some(size), bytes_per_second: rate,
+        download_progress: .Some(100.0 * value.to_f32() / size.to_f32()), ..p.view.clone()
+    }
+}
+
+fn Plan.ready(p: Plan) -> State { State { status: "downloaded", download_progress: .Some(100.0), ..p.view.clone() } }
+
+/// The feed's SemVer policy compares numeric components and prerelease identifiers. Build metadata has no precedence.
+/// Fail closed for invalid versions. No lexical fallback or overflow to a smaller version.
+priv struct Version { core: Vec<u64>, pre: Vec<str> }
+
+priv fn decimal(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn identifiers(text: str, prerelease: bool) -> Vec<str> fails { Error } {
+    let labels = text.split(".")
+    for item in labels {
+        if item.is_empty() || (prerelease && item.len() > 1 && item.starts_with("0") && decimal(item)) { fail refused("Invalid version component") }
+        for i in 0..item.len() {
+            let c = item.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '-' { fail refused("Invalid version character") }
+        }
+    }
+    labels
+}
+
+priv fn parse_version(s: str) -> Version fails { Error } {
+    check_field(s,"version")?
+    let build = s.find("+") ?? s.len()
+    if build < s.len() { let _ = identifiers(s[build+1..].clone(),false)? }
+    let part = s[0..build].clone()
+    let dash = part.find("-") ?? part.len()
+    let core: Vec<u64> = []
+    for digits in part[0..dash].clone().split(".") {
+        if !decimal(digits) || (digits.len() > 1 && digits.starts_with("0")) { fail refused("Invalid version number") }
+        let n = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => fail refused("Version component is too large") }
+        core.push(n)
+    }
+    if core.len() != 3 { fail refused("Expected major.minor.patch") }
+    Version { core, pre: if dash < part.len() { identifiers(part[dash+1..].clone(),true)? } else { [] } }
+}
+
+fn is_newer(offered: str, current: str) -> bool fails { Error } {
+    let a = parse_version(offered)?
+    let b = parse_version(current)?
+    for i in 0..3 { if a.core[i] != b.core[i] { return a.core[i] > b.core[i] } }
+    if a.pre.is_empty() || b.pre.is_empty() { return !b.pre.is_empty() }
+    for i in 0..std.num.min(a.pre.len(),b.pre.len()) {
+        let x = a.pre[i]
+        let y = b.pre[i]
+        if x == y { continue }
+        if decimal(x) != decimal(y) { return decimal(y) }
+        if decimal(x) && x.len() != y.len() { return x.len() > y.len() }
+        return x > y
+    }
+    a.pre.len() > b.pre.len()
+}

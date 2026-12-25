@@ -1,0 +1,107 @@
+/// Provider setup is a server operation. Never echo a submitted credential, include a response
+/// body in a diagnostic, or follow an authorization URL automatically. Use the method the server
+/// offers and ask once per field, outside the line editor and the persistent history.
+namespace cli
+
+fn Repl.connect_provider(mut s: Repl, w: client.Worker, raw: str) needs { Rpc } fails { Error } {
+    let (word,extra) = split_command(raw)
+    let name = std.text.ascii_lower_str(word)
+    if name is "" | "list" | "help" {
+        s.catalog_read(w)?
+        let providers = loose.items_of(part(s.catalog,"connected"))
+        let connected: Vec<str> = []
+        for p in providers { if p.as_str() is .Some(id) { connected.push(field(id)) } }
+        let active = if connected.is_empty() { "(none)" } else { std.text.join(connected,", ") }
+        line("Connected providers: $active")
+        let ids = [p.text() for p in protocol.ALL_PROVIDERS]
+        line("Available: ${std.text.join(ids,", ")}")
+        line("Usage: /connect <provider>")
+        return
+    }
+    let .Some(p) = protocol.ProviderId.parse(name) else { fail error("Unknown provider: ${field(name)}.") }
+    if s.one_shot || extra != "" { fail error("Use /connect <provider> without a credential. Cowork will prompt privately.") }
+    let provider = p.text()
+    let res = s.call(w,"cowork/provider/authMethods/read",s.cwd_params())?
+    let methods = part(part(part(res,"event"),"methods"),provider)
+    let choices = loose.items_of(methods)
+    let .Some(method) = s.auth_selection(choices)? else { return }
+    let id = as_text(method,"id")
+    if id == "" { fail error("Invalid provider method.") }
+    let params = std.json.object()
+    params.push("cwd",loose.text(s.cwd))
+    params.push("provider",loose.text(provider))
+    params.push("methodId",loose.text(id))
+    let result = if as_text(method,"type") == "oauth" {
+        let p = params.finish()
+        let start = s.call(w,"cowork/provider/auth/authorize",p)?
+        let challenge = part(part(start,"event"),"challenge")
+        for key in ["instructions","url","command"] {
+            if loose.text_at(challenge,key) is .Some(text) { line(text) }
+        }
+        if as_text(method,"oauthMode") != "auto" { return }
+        s.call(w,"cowork/provider/auth/callback",p)?
+    } else {
+        let fields = loose.items_of(part(method,"fields"))
+        let rpc = if fields.is_empty() {
+            let .Some(input) = s.ask_private("$provider API key: ")? else { return }
+            if input.trim() == "" { fail error("No API key entered.") }
+            params.push("apiKey",loose.text(input.trim()))
+            "cowork/provider/auth/setApiKey"
+        } else {
+            let .Some(values) = s.config_fields(provider,fields)? else { return }
+            params.push("values",values)
+            "cowork/provider/auth/setConfig"
+        }
+        // The other end may be misconfigured and put submitted values in a fault message.
+        s.call(w,rpc,params.finish()) catch { e => {
+            if e.fatal { fail e }
+            fail error("The server did not save the provider settings.")
+        } }
+    }
+    let event = part(result,"event")
+    if part(event,"ok").as_bool() != .Some(true) { fail error("Provider authorization was not completed.") }
+    s.catalog = .Null
+    line("Provider connection saved for $provider.")
+}
+
+priv fn Repl.auth_selection(mut s: Repl, methods: Vec<std.json.Value>) -> Option<std.json.Value> needs { std.sys.Stdio } fails { Error } {
+    if methods.len() == 0 || methods.len() > 64 { fail error("No supported connection methods for this provider.") }
+    if methods.len() == 1 { return .Some(methods[0].clone()) }
+    for i in 0..methods.len() {
+        let answer = methods[i]
+        let caption = field(as_text(answer,"label"))
+        let id = field(as_text(answer,"id"))
+        line("  ${i+1}. $caption ($id)")
+    }
+    for _ in 0..3 {
+        let .Some(raw) = s.read("Connection method (number or id): ")? else { return .None }
+        let name = raw.trim()
+        if name == "" { return .None }
+        for i in 0..methods.len() {
+            if name == "${i+1}" || as_text(methods[i],"id") == name { return .Some(methods[i].clone()) }
+        }
+        error_line("Choose one of the listed methods.")
+    }
+    .None
+}
+
+priv fn Repl.config_fields(mut s: Repl, provider: str, fields: Vec<std.json.Value>) -> Option<std.json.Value> needs { Terminal } fails { Error } {
+    if fields.len() > 32 { fail error("Too many provider settings.") }
+    let seen = std.BTreeMap.new<str,bool>()
+    let values = std.json.object()
+    for f in fields {
+        let key = as_text(f,"id")
+        if key == "" || key.len() > 256 || seen.get_cloned(key).is_some() { fail error("Invalid provider setting id.") }
+        seen.insert(key.clone(),true)
+        let required = part(f,"required").as_bool() ?? false
+        let secret = as_text(f,"kind") == "password" || (part(f,"secret").as_bool() ?? false)
+        let label = field(loose.text_at(f,"label") ?? key.clone())
+        let indicator = if required { " (required)" } else { "" }
+        let prompt = "$provider $label$indicator: "
+        let maybe = if secret { s.ask_private(prompt)? } else { s.read(prompt)? }
+        let .Some(value) = maybe else { return .None }
+        if value.trim() != "" { values.push(key,loose.text(value.trim())) }
+        else if required { fail error("$label is required.") }
+    }
+    .Some(values.finish())
+}

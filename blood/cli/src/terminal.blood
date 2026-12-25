@@ -1,0 +1,75 @@
+/// A terminal escape may span any number of notifications. Never buffer an unterminated string.
+namespace cli
+
+@derive(Copy)
+priv enum State { Text, Escape, Intermediate, Csi, String, End }
+
+@derive(Copy)
+struct Display { state: State = .Text }
+
+priv fn bidi(c: u32) -> bool {
+    c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+fn printable(c: u32) -> bool { c >= 32 && (c < 127 || c > 159) && !bidi(c) && c != 0x2028 && c != 0x2029 }
+
+fn Display.feed(mut d: Display, text: str) -> str {
+    let safe = ""
+    for c in text.chars() {
+        match d.state {
+            .Text => {}
+            .Escape => {
+                if c == '[' { d.state = .Csi; continue }
+                if c is ']' | 'P' | 'X' | '^' | '_' { d.state = .String; continue }
+                if c >= ' ' && c <= '/' { d.state = .Intermediate; continue }
+                d.state = .Text
+                if c >= '0' && c <= '~' { continue }
+            }
+            .Intermediate => {
+                if c >= ' ' && c <= '/' { continue }
+                d.state = .Text
+                if c >= '0' && c <= '~' { continue }
+            }
+            .Csi => {
+                if c >= ' ' && c <= '?' { continue }
+                d.state = .Text
+                if c >= '@' && c <= '~' { continue }
+            }
+            .String | .End => {
+                if c == 7 || c == 0x9c || (d.state is .End && c == '\\') { d.state = .Text }
+                else { d.state = if c == 27 { .End } else { .String } }
+                continue
+            }
+        }
+        if c == 27 { d.state = .Escape }
+        else if c == 0x9b { d.state = .Csi }
+        else if c is 0x9d | 0x90 | 0x98 | 0x9e | 0x9f { d.state = .String }
+        else if c == '\n' || c == '\t' || printable(c) { safe.push_char(std.text.Char(c)) }
+    }
+    safe
+}
+
+fn sanitize(text: str) -> str { let d = Display {}; d.feed(text) }
+
+/// Display every field of a question and every user-facing error on one physical line.
+/// A line supplied by a tool can't be mistaken for the next prompt.
+fn field(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if printable(c) { out.push_char(std.text.Char(c)) }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 128 { out.push("\\x${std.text.fmt_hex_u64(c.to_u64(),2)}") }
+        else { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(),1)}}") }
+    }
+    out
+}
+
+fn output(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return }
+}
+
+fn line(text: str) needs { std.sys.Stdio } { output("${sanitize(text)}\n") }
+
+fn error_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("error: ${field(text)}") }

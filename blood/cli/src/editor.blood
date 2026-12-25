@@ -1,0 +1,207 @@
+/// Small terminal editor using the portable Tty layer. The transport never touches stdin. Never
+/// draw the prompt from an attachment, authority string, provider name or history entry.
+namespace cli
+
+struct Editor {
+    text: str = "",
+    cursor: u64 = 0,
+    position: u64,
+    saved: str = "",
+    saved_cursor: u64 = 0,
+    escape: str = "",
+    paste: bool = false,
+}
+
+@derive(Copy)
+enum Key { More, Enter, Interrupt, End, Huge }
+
+fn Editor.at(history: History) -> Editor { Editor { position: history.lines.len() } }
+
+priv fn Editor.load(mut ed: Editor, h: History, older: bool) {
+    let last = h.lines.len()
+    if older {
+        if ed.position == 0 { return }
+        if ed.position == last { ed.saved = ed.text.clone(); ed.saved_cursor = ed.cursor }
+        ed.position -= 1
+    } else {
+        if ed.position >= last { return }
+        ed.position += 1
+    }
+    ed.text = if ed.position == last { ed.saved.clone() } else { h.lines[ed.position].clone() }
+    ed.cursor = if ed.position == last { ed.saved_cursor } else { ed.text.len() }
+}
+
+priv fn Editor.left(mut ed: Editor) {
+    if ed.cursor > 0 { ed.cursor = std.text.char_start_before(ed.text,ed.cursor) }
+}
+
+priv fn Editor.right(mut ed: Editor) {
+    if ed.cursor < ed.text.len() { ed.cursor += std.text.decode_char(ed.text,ed.cursor).len }
+}
+
+priv fn Editor.cut(mut ed: Editor, start: u64, end: u64) {
+    let prefix = ed.text[0..start].clone()
+    prefix.push(ed.text[end..])
+    ed.text = prefix
+    ed.cursor = start
+}
+
+priv fn Editor.erase(mut ed: Editor) {
+    if ed.cursor < ed.text.len() { ed.cut(ed.cursor,ed.cursor + std.text.decode_char(ed.text,ed.cursor).len) }
+}
+
+priv fn Editor.key(mut ed: Editor, sequence: str, h: History) {
+    match sequence {
+        "\x1b[A" | "\x1bOA" => ed.load(h,true)
+        "\x1b[B" | "\x1bOB" => ed.load(h,false)
+        "\x1b[C" | "\x1bOC" => ed.right()
+        "\x1b[D" | "\x1bOD" => ed.left()
+        "\x1b[H" | "\x1bOH" | "\x1b[1~" | "\x1b[7~" => ed.cursor = 0
+        "\x1b[F" | "\x1bOF" | "\x1b[4~" | "\x1b[8~" => ed.cursor = ed.text.len()
+        "\x1b[3~" => ed.erase()
+        "\x1b[200~" => ed.paste = true
+        "\x1b[201~" => ed.paste = false
+        _ => {}
+    }
+}
+
+fn Editor.step(mut ed: Editor, scalar: str, h: History) -> Key {
+    if scalar.is_empty() { return .More }
+    let c = std.text.decode_char(scalar,0).c
+    if c == 3 { return .Interrupt }
+    if c == 27 { ed.escape = "\x1b"; return .More }
+    if ed.escape != "" {
+        if c >= 32 && c <= 126 && ed.escape.len() < 24 {
+            ed.escape.push(scalar)
+            if ed.escape.len() == 2 && c is '[' | 'O' { return .More }
+            if c >= 64 || ed.escape.len() == 2 {
+                let sequence = std.mem.take(mut ed.escape)
+                if !ed.paste || sequence == "\x1b[201~" { ed.key(sequence,h) }
+            }
+            return .More
+        }
+        ed.escape = ""
+    }
+    if !ed.paste {
+        match c {
+            1 => { ed.cursor = 0; return .More }
+            2 => { ed.left(); return .More }
+            4 => { if ed.text == "" { return .End }; ed.erase(); return .More }
+            5 => { ed.cursor = ed.text.len(); return .More }
+            6 => { ed.right(); return .More }
+            8 | 127 => { if ed.cursor > 0 { ed.left(); ed.erase() }; return .More }
+            9 => {}
+            10 | 13 => return .Enter
+            11 => { ed.cut(ed.cursor,ed.text.len()); return .More }
+            14 => { ed.load(h,false); return .More }
+            16 => { ed.load(h,true); return .More }
+            21 => { ed.cut(0,ed.cursor); return .More }
+            _ => if !printable(c) { return .More }
+        }
+    }
+    let insert = if c == 9 || (ed.paste && (c == 13 || c == 10)) { " " } else { scalar.clone() }
+    if insert != " " && !printable(c) { return .More }
+    if ed.text.len() > MAX_INPUT - insert.len() { return .Huge }
+    if ed.cursor == ed.text.len() { ed.text.push(insert) }
+    else {
+        let changed = ed.text[0..ed.cursor].clone()
+        changed.push(insert)
+        changed.push(ed.text[ed.cursor..])
+        ed.text = changed
+    }
+    ed.cursor += insert.len()
+    .More
+}
+
+/// Render only a horizontal window. Size and cut the viewport on scalar boundaries. Escape
+/// sequences below are fixed terminal instructions, never forwarded model content.
+fn Editor.render(ed: Editor, columns: u64) -> str {
+    let room = std.num.max(columns,12) - 7
+    let start = ed.cursor
+    let end = start
+    let before: u64 = 0
+    let after: u64 = 0
+    while start > 0 && ed.cursor-start < 4096 {
+        let previous = std.text.char_start_before(ed.text,start)
+        let width = std.text.str_width(ed.text[previous..start])
+        if before + width > room { break }
+        start = previous
+        before += width
+    }
+    while end < ed.text.len() && end - ed.cursor < 4096 {
+        let cp = std.text.decode_char(ed.text,end)
+        let width = std.text.char_width(cp.c)
+        if before + width + after > room { break }
+        after += width
+        end += cp.len
+    }
+    let shift = if after == 0 { "" } else { "\x1b[${after}D" }
+    "\ryou> ${sanitize(ed.text[start..end])}\x1b[K$shift"
+}
+
+priv fn next_scalar() -> str needs { std.sys.Stdio } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 4 {
+        let n = std.sys.Stdio.read_in_max(mut bytes,1) catch { _ => fail fatal("Cannot read from the terminal.") }
+        if n == 0 { return "" }
+        let b = bytes.view_of()[0]
+        let want: u64 = if b < 128 { 1 } else if b < 0xc2 { 0 } else if b < 224 { 2 } else if b < 240 { 3 } else if b < 245 { 4 } else { 0 }
+        if want == 0 { fail error("Invalid UTF-8 input.") }
+        if bytes.len() == want { return bytes.to_str() catch { _ => fail error("Invalid UTF-8 input.") } }
+    }
+    fail error("Invalid keyboard input.")
+}
+
+fn Repl.prompt(mut s: Repl) -> Option<str> needs { Terminal, std.sys.Fs } fails { Error } {
+    if !s.tty || std.os.target() is .Windows { return s.read("you> ")? }
+    let fd = std.sys.Fs.open("/dev/tty",.ReadWrite) catch { _ => return s.read("you> ")? }
+    defer std.sys.Fs.close_quiet(move fd)
+    let mode = std.sys.Tty.raw_mode(fd) catch { _ => return s.read("you> ")? }
+    defer { if (try std.sys.Tty.restore(fd,mode)).is_err() { error_line("Could not restore the terminal.") } }
+    output("\x1b[?2004h")
+    defer output("\x1b[?2004l\r\n")
+    let columns = if (try std.sys.Tty.winsize(fd)) is .Ok(size) { size.cols.to_u64() } else { 80 }
+    let ed = Editor.at(s.history)
+    loop {
+        if !ed.paste { output(ed.render(columns)) }
+        let key = next_scalar()?
+        if key == "" { return .None }
+        match ed.step(key,s.history) {
+            .More => {}
+            .End => return .None
+            .Enter => return .Some(ed.text.clone())
+            .Interrupt => { output("^C"); return .Some("") }
+            .Huge => fail fatal("Input exceeded the 1 MiB limit.")
+        }
+    }
+}
+
+test "interactive editing traverses UTF-8 boundaries and restores draft after visiting history" {
+    let old = History { lines: ["/help","last"] }
+    let e = Editor.at(old)
+    for input in ["a","😀","c","\x1b","[","D","b"] { assert e.step(input,old) is .More }
+    assert e.text == "a😀bc"
+    let _ = e.step("\x7f",old)
+    assert e.text == "a😀c"
+    let _ = e.step("\x10",old)
+    assert e.text == "last"
+    let _ = e.step("\x0e",old)
+    assert e.text == "a😀c"
+    for _ in 0..3 { let _ = e.step("\x7f",old) }
+    assert e.text == "c"
+    assert e.step("\x03",old) is .Interrupt
+    let clean = Editor.at(old)
+    assert clean.step("\x04",old) is .End
+}
+
+test "bracketed paste can't submit an extra command or recall previous secrets" {
+    let h = History { lines: ["other"] }
+    let e = Editor.at(h)
+    for c in "\x1b[200~🌲\n/quit\r\x1b[A\x1b[201~".chars() {
+        let s = ""
+        s.push_char(std.text.Char(c))
+        assert e.step(s,h) is .More
+    }
+    assert e.text == "🌲 /quit " && !e.paste
+    for n in [0u64,1,4,20,80] { assert e.render(n).contains("you> ") }
+}

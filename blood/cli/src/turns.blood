@@ -1,0 +1,56 @@
+namespace cli
+
+/// Use a fresh id per message so a replay after a network interruption can only retrieve its
+/// receipt, never accidentally start an identical-looking turn.
+fn message_key() -> str needs { std.sys.Random } fails { Error } {
+    let bits = std.sys.Random.bytes(16) catch { _ => fail fatal("Could not generate a message id.") }
+    if bits.len() != 16 { fail fatal("Could not generate a message id.") }
+    std.enc.hex_str(bits)
+}
+
+fn Repl.turn_params(s: Repl, text: str) -> std.json.Value needs { std.sys.Random } fails { Error } {
+    loose.object([("threadId",loose.text(s.thread)),("input",loose.text(text)),("clientMessageId",loose.text(message_key()?))])
+}
+
+fn Repl.run_turn(mut s: Repl, w: client.Worker, method: str, params: std.json.Value) needs { Rpc } fails { Error } {
+    s.turn = Stream { active: true }
+    defer { s.turn.newline(); s.turn.active = false }
+    let id = s.begin(w,method,params)?
+    let signals = std.sys.Signals.open([.Int]) catch { _ => fail fatal("Could not listen for Ctrl+C.") }
+    defer { if (try signals.close()).is_err() { error_line("Could not restore the interrupt handler.") } }
+    let started = std.sys.Clock.now()
+    let last = started
+    let interrupted_at: Option<u64> = .None
+    let received = false
+    loop {
+        let now = std.sys.Clock.now()
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(.Int) {
+            if s.turn.cancelled { fail fatal("Interrupted. Closing the session.") }
+            interrupted_at = .Some(now)
+            s.turn.cancelled = true
+            s.turn.newline()
+            line("^C Interrupting turn...")
+            let _ = s.begin(w,"turn/interrupt",s.thread_params())?
+        }
+        if interrupted_at is .Some(when) && now - when > 10_000_000_000 { fail fatal("The server did not confirm the interrupt.") }
+        if !received && now - started > 30_000_000_000 { fail fatal("The server did not acknowledge turn/start.") }
+        if now - last > 600_000_000_000 || now - started > 7_200_000_000_000 { fail fatal("Timed out waiting for the turn to finish.") }
+        let .Some(event) = w.wait(75) else { continue }
+        if s.consume(w,event,id)? is .Some(reply) {
+            let started_turn = part(reply,"turn")
+            let new_id = as_text(started_turn,"id")
+            if s.turn.id != "" && new_id != "" && s.turn.id != new_id { fail fatal("The server reported two different turn ids.") }
+            if new_id != "" { s.turn.id = new_id.clone() }
+            let status = as_text(started_turn,"status")
+            if status is "completed" | "interrupted" | "failed" { s.turn.outcome = status.clone() }
+            received = true
+        }
+        last = std.sys.Clock.now()
+        if received && s.turn.outcome != "" { break }
+    }
+    match s.turn.outcome {
+        "completed" => {}
+        "interrupted" => fail error("[Turn interrupted]")
+        _ => fail error(if s.turn.failure == "" { "Turn failed." } else { "Turn failed: ${s.turn.failure}" })
+    }
+}

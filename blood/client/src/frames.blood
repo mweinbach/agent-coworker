@@ -1,0 +1,23 @@
+namespace client
+
+/// Both Rust and Blood speak the same JSON-RPC-lite protocol. Keep numeric and text ids distinct,
+/// including when the server asks us a question while one of our own requests is pending.
+fn frame_id(id: protocol.FrameId) -> std.json.Value {
+    match id {
+        .Text(s) => loose.text(s)
+        .Number(n) => std.json.Value.from_i64(n)
+    }
+}
+
+pub fn request(id: protocol.FrameId, method: str, params: std.json.Value) -> str {
+    loose.object([("id",frame_id(id)),("method",loose.text(method)),("params",params.clone())]).encode()
+}
+
+pub fn answer(id: protocol.FrameId, result: std.json.Value) -> str {
+    loose.object([("id",frame_id(id)),("result",result.clone())]).encode()
+}
+
+pub fn decode(raw: str) -> protocol.Incoming fails { Error } {
+    if raw.len() > MAX_MESSAGE { fail problem("Server frame too large.") }
+    protocol.read(std.bytes.of_str(raw)) catch { _ => fail problem("Invalid JSON-RPC frame from cowork-server.") }
+}

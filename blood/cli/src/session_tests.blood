@@ -1,0 +1,43 @@
+namespace cli
+
+fn example_repl() -> Repl {
+    Repl { cwd: "/tmp/work", store: Store.at(""), thread: "current", provider: "openai", model: "gpt-5.4" }
+}
+
+test "only matching turn events stream and the terminal outcome is sticky" {
+    provide { std.sys.Stdio.Capture } {
+        let t = Stream { active: true, id: "active" }
+        for (thread, id, data) in [("another","active","drop"),("current","older","ignore"),("current","active","ok")] {
+            let params = loose.object([("threadId",loose.text(thread)),("turnId",loose.text(id)),("delta",loose.text(data))])
+            t.notice("current","item/agentMessage/delta",params)
+        }
+        assert t.written == 2
+        for state in ["interrupted","completed"] {
+            t.notice("current","turn/completed",loose.object([("threadId",loose.text("current")),("turn",loose.object([("id",loose.text("active")),("status",loose.text(state))]))]))
+        }
+        assert t.outcome == "interrupted"
+    }
+}
+
+test "a question from an inactive thread cannot approve an operation or read a line" {
+    provide { std.sys.Host } {
+        let r = example_repl()
+        r.yolo = true
+        r.turn = Stream { active: true, id: "t0" }
+        let id = protocol.FrameId.Text("q")
+        let approval = "item/commandExecution/requestApproval"
+        let other = loose.object([("threadId",loose.text("other"))])
+        assert r.reverse(id,approval,other)? == client.answer(id,loose.object([("decision",loose.text("decline"))]))
+        let ours = loose.object([("threadId",loose.text("current")),("turnId",loose.text("t0"))])
+        assert r.reverse(id,approval,ours)? == client.answer(id,loose.object([("decision",loose.text("accept"))]))
+        r.turn.cancelled = true
+        assert r.reverse(id,approval,ours)? == client.answer(id,loose.object([("decision",loose.text("decline"))]))
+        r.one_shot = true
+        assert r.reverse(id,"item/tool/requestUserInput",loose.object([("question",loose.text("demo"))]))?.contains("[skipped]")
+    }
+}
+
+test "approval text defaults to decline" {
+    for yes in ["Y","Yes"," APPROVE ","accept"] { assert approved(yes) }
+    for no in ["","n","reject","yes\nrun","","[y]"] { assert !approved(no) }
+}

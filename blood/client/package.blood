@@ -1,0 +1,16 @@
+/// Shared local sidecar and JSON-RPC WebSocket transport for both native clients.
+Package {
+    name: "client"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "loose" }
+        Dep { name: "protocol" }
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "wire" }
+    ]
+    test_deps: [Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }]
+}

@@ -1,0 +1,46 @@
+/// Run with COWORK_TEST_SERVER_BINARY set to a locally built server. The child always has a
+/// brand-new workspace and home. The test never starts a turn or reads account settings.
+namespace client
+
+priv fn lifecycle(o: Options) -> str needs { Io } fails { Error } {
+    let w = Worker.with_runtime(Runtime {})
+    defer w.release()
+    scope {
+        let job = fork { w.run(o) }
+        defer job.join_ok()
+        defer w.stop()
+        let .Some(.Ready) = w.wait(30_000) else { fail problem("Missing initial handshake.") }
+        if !w.send(request(.Text("threads"),"thread/list",loose.object([("cwd",loose.text(o.dir))]))) { fail problem("Closed before listing.") }
+        for _ in 0..16 {
+            let .Some(.Frame(raw)) = w.wait(5_000) else { fail problem("Disconnected while listing.") }
+            if decode(raw)? is .Answer { id: .Text("threads"), answer: .Ok(v) } {
+                let .Some(rows) = loose.member(v,"threads") else { fail problem("Missing threads.") }
+                if rows.len() != 0 { fail problem("Expected a new isolated home.") }
+                return "listed"
+            }
+        }
+        fail problem("Missing list response.")
+    }
+}
+
+test "runtime discovery launches and reaps an isolated cowork-server twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The ordinary gate also exercises discovery with a missing binary. For the live
+        // leg use the path of a specific server built by the integration job.
+        let live = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")
+        let binary = live.clone() ?? "/invalid-cowork-test-binary"
+        let no_child = try lifecycle(Options { dir: "", server: binary.clone() })
+        assert no_child.is_err()
+        if live.is_none() { return }
+        let scratch = std.test.TempDir.new()?
+        defer scratch.close_quiet()
+        let dir = scratch.join("project with spaces")?
+        let base = scratch.join("home")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(base)?
+        let o = Options { dir, home: base, server: binary }
+        assert lifecycle(o)? == "listed"
+        // A leaked child would still own the session database lock.
+        assert lifecycle(o)? == "listed"
+    }
+}

@@ -1,0 +1,110 @@
+namespace client
+
+bundle Socket = { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+
+priv fn authenticated(peer: Endpoint) -> Vec<(str,str)> {
+    if peer.token == "" { [] } else { [("X-Cowork-Browser-Token",peer.token.clone())] }
+}
+
+fn Worker.communicate(w: Worker, o: Options, peer: Endpoint) needs { Socket } fails { Error } {
+    let config = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000,
+        client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE },
+    }
+    provide { http.LiteralLookup } {
+        let socket = http.WsConn.connect_with_roots(peer.ws, authenticated(peer), .Some(protocol.WEBSOCKET_SUBPROTOCOL), config, tls.TrustStore.new()) catch { _ => fail problem("Could not open the local Cowork WebSocket.") }
+        defer socket.close(http.WsClose.normal(), 200)
+        if socket.protocol_cloned() != .Some(protocol.WEBSOCKET_SUBPROTOCOL) { fail problem("The server selected an incompatible WebSocket protocol.") }
+        w.handshake(mut socket,o)?
+        if !w.deliver(.Ready) { fail stalled() }
+        w.exchange(mut socket,peer)?
+    }
+}
+
+priv fn stalled() -> Error { problem("Cowork client fell behind the incoming stream. Reconnect and reload the thread.") }
+
+priv fn write_frame(mut socket: http.WsConn, raw: str) needs { Socket } fails { Error } {
+    socket.send_text(raw,http.read_deadline(std.sys.Clock.now(),5_000)) catch { _ => fail problem("Could not send a frame to cowork-server.") }
+}
+
+priv fn Worker.handshake(w: Worker, mut socket: http.WsConn, o: Options) needs { Socket } fails { Error } {
+    let info = loose.object([("name",loose.text(o.name)),("version",loose.text(o.version))])
+    let caps = loose.object([("experimentalApi",loose.flag(false)),("toolRetryLineage",loose.flag(true))])
+    let hello = loose.object([("clientInfo",info),("capabilities",caps)])
+    write_frame(mut socket,request(.Number(0),"initialize",hello))?
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5_000)
+    while !w.stopped() && std.sys.Clock.now() < deadline {
+        let .Some(text) = read_frame(mut socket)? else { continue }
+        let message = decode(text)?
+        match message {
+            .Answer { id: .Number(0), answer: .Ok(v) } => {
+                if loose.text_at(v,"protocolVersion") != .Some(protocol.JSONRPC_PROTOCOL_VERSION) {
+                    fail problem("cowork-server has an incompatible JSON-RPC protocol version.")
+                }
+                write_frame(mut socket, r#"{"method":"initialized"}"#)?
+                return
+            }
+            .Answer { id: .Number(0), answer: .Err(_) } => fail problem("cowork-server refused initialization.")
+            _ => if !w.deliver(.Frame(text)) { fail stalled() }
+        }
+    }
+    fail problem("Timed out initializing cowork-server.")
+}
+
+/// Reads at most one event. No frame is restarted after a partial read or a timeout.
+priv fn read_frame(mut socket: http.WsConn) -> Option<str> needs { Socket } fails { Error } {
+    let next = socket.next_event(http.read_deadline(std.sys.Clock.now(), 15)) catch {
+        http.WsConnError.Transport(.Timeout { .. }) => return .None
+        _ => fail problem("Lost the WebSocket connection to cowork-server.")
+    }
+    match next {
+        .Some(.Message(.Text(raw))) => .Some(raw)
+        .Some(.Ping(_)) | .Some(.Pong(_)) => .None
+        .Some(.Message(.Binary(_))) => fail problem("Expected a text frame from cowork-server.")
+        _ => fail problem("Server closed the connection.")
+    }
+}
+
+priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint) needs { Socket, http.HostLookup } fails { Error } {
+    while !w.stopped() {
+        // A few queued writes per iteration keep deltas readable even under heavy input.
+        for _ in 0..8 {
+            let .Ok(cmd) = w.commands.try_recv() else { break }
+            let _ = w.queued_out.fetch_sub(cmd.size(),.AcqRel)
+            match move cmd {
+                .Frame(text) => write_frame(mut socket,text)?
+                .File { id, path } => {
+                    let (status,body) = get_workspace(peer,path)
+                    if !w.deliver(.File { id, status, body }) { fail stalled() }
+                }
+            }
+        }
+        if read_frame(mut socket)? is .Some(text) {
+            if !w.deliver(.Frame(text)) { fail stalled() }
+        }
+    }
+}
+
+fn file_path(path: str) -> bool {
+    if path.len() > 16_384 { return false }
+    let .Ok(pair) = try path.split_once("?") else { return false }
+    if !(pair.before is "/cowork/fs/list" | "/cowork/fs/read" | "/cowork/fs/preview") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 33 || b > 126 || b == '#' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn get_workspace(peer: Endpoint, path: str) -> (u16,Vec<u8>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, http.HostLookup } {
+    let request = http.ClientRequest.get("${peer.origin}$path").with_timeout(http.ClientTimeout { total_ms: 5_000 })
+    if peer.token != "" {
+        request = request.with_header("X-Cowork-Browser-Token",peer.token) ?? return (0,[])
+    }
+    provide { http.TlsNone } {
+        let response = http.HttpStream.open(request,http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(16 * 1024 * 1024) }) ?? return (0,[])
+        defer response.close()
+        let body = response.read_all_bytes() ?? return (0,[])
+        (response.status(),body)
+    }
+}

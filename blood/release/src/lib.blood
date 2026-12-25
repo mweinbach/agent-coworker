@@ -1,0 +1,8 @@
+/// Offline desktop release tools. No transport, publishing or subprocesses.
+/// Different from Rust on purpose:
+/// - The updater is a separate package. Only this command-line tool can take a signing seed.
+/// - Archives use Blood's streaming tar and Zstandard writers. The format is shared, though the compression
+///   choices and therefore the bytes can differ. No executable, shell, or system archiver is run.
+/// - Reject ambiguous metadata and unsafe names before writing an output. Bound the number and size of fragments.
+/// - Blood's own Ed25519 and SHA-256 primitives have not been audited. Use only disposable test keys in this port.
+namespace release

@@ -1,0 +1,91 @@
+/// Render one turn at a time. A replay or another workspace cannot answer a pending decision.
+namespace cli
+
+struct Stream {
+    active: bool = false,
+    id: str = "",
+    outcome: str = "",
+    cancelled: bool = false,
+    lane: str = "",
+    item: str = "",
+    written: u64 = 0,
+    terminal: Display = Display {},
+    failure: str = "",
+}
+
+fn Stream.matches(t: Stream, p: std.json.Value) -> bool {
+    if t.id == "" { return true }
+    if loose.text_at(p,"turnId") is .Some(id) { return id == t.id }
+    if p.get_view("turn") is .Some(turn) && loose.text_at(turn,"id") is .Some(id) { return id == t.id }
+    true
+}
+
+fn Stream.newline(mut t: Stream) needs { std.sys.Stdio } {
+    if t.lane != "" { output("\n") }
+    t.lane = ""
+    t.terminal = Display {}
+}
+
+priv fn Stream.chunk(mut t: Stream, lane: str, key: str, text: str) needs { std.sys.Stdio } {
+    if text == "" { return }
+    if lane != t.lane || (key != "" && t.item != key) {
+        t.newline()
+        if lane == "reasoning" { output("[thinking] ") }
+        t.lane = lane.clone()
+        if key != t.item { t.item = key.clone(); t.written = 0 }
+    }
+    if lane == "agent" {
+        if text.len() > std.u64.MAX - t.written { return }
+        t.written += text.len()
+    }
+    output(t.terminal.feed(text))
+}
+
+fn Stream.notice(mut t: Stream, thread: str, method: str, p: std.json.Value) needs { std.sys.Stdio } {
+    if !t.active || thread == "" || loose.text_at(p,"threadId") != .Some(thread.clone()) || !t.matches(p) || t.outcome != "" { return }
+    match method {
+        "turn/started" => t.id = as_text(part(p,"turn"),"id")
+        "turn/completed" => {
+            t.newline()
+            t.outcome = loose.text_at(part(p,"turn"),"status") ?? "failed"
+        }
+        "item/agentMessage/delta" | "item/reasoning/delta" => {
+            let lane = if method == "item/reasoning/delta" { "reasoning" } else { "agent" }
+            t.chunk(lane,as_text(p,"itemId"),as_text(p,"delta"))
+        }
+        "item/started" | "item/completed" => {
+            let item = part(p,"item")
+            let key = as_text(item,"id")
+            match as_text(item,"type") {
+                "toolCall" => {
+                    let status = if method == "item/started" { "running" } else { loose.text_at(item,"state") ?? "completed" }
+                    let name = loose.text_at(item,"toolName") ?? loose.text_at(item,"name") ?? "tool"
+                    t.newline()
+                    let note = loose.text_at(item,"errorText") ?? ""
+                    line("[tool] ${field(name)} -> ${field(status)}${if note == "" { "" } else { ": ${field(note)}" }}")
+                }
+                "agentMessage" => {
+                    if method == "item/completed" {
+                        // Completed text is authoritative. Fall back to it if deltas were dropped.
+                        let full = as_text(item,"text")
+                        let n = if key == t.item { t.written } else { 0 }
+                        if n < full.len() && full.is_char_boundary(n) { t.chunk("agent",key,full[n..]) }
+                        t.newline()
+                    }
+                }
+                "error" => t.show_error(as_text(item,"message"))
+                _ => {}
+            }
+        }
+        "error" => t.show_error(loose.text_at(p,"message") ?? as_text(part(p,"error"),"message"))
+        _ => {}
+    }
+}
+
+priv fn Stream.show_error(mut t: Stream, text: str) needs { std.sys.Stdio } {
+    let message = if text == "" { "The turn failed." } else { field(text) }
+    if message == t.failure { return }
+    t.newline()
+    t.failure = message.clone()
+    error_line(message)
+}

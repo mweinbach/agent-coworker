@@ -1,0 +1,138 @@
+/// Shared policy for directory packing, inspection and private extraction. tar checks checksums and
+/// PAX overrides. Validate raw names and the whole link graph here, including framework symlink ladders.
+namespace updater
+
+/// Same entry and byte limits as Rune. A separate aggregate limit covers tar metadata and padding.
+pub const MAX_ENTRIES: u64 = 32_768
+pub const MAX_FILE: u64 = 1024 * 1024 * 1024
+priv const MAX_NAMES: u64 = 16 * 1024 * 1024
+pub const MAX_EXPANDED: u64 = MAX_PAYLOAD + 128 * 1024 * 1024
+
+pub fn archive_options() -> tar.Options {
+    tar.Options {
+        validate_paths: false, max_entry_bytes: MAX_FILE,
+        max_path_bytes: 2048, max_link_bytes: 2048, max_metadata_bytes: 4096, skip_root_entry: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub files: u64 = 0,
+    pub dirs: u64 = 0,
+    pub symlinks: u64 = 0,
+    pub bytes: u64 = 0,
+}
+
+pub struct Index {
+    pub stats: Stats = Stats {},
+    priv root: str,
+    priv names: std.BTreeMap<str, tar.Kind> = std.BTreeMap.new(),
+    priv folded: std.BTreeMap<str, bool> = std.BTreeMap.new(),
+    priv links: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv bytes: u64 = 0,
+    priv overhead: u64 = 1024,
+}
+
+pub fn Index.new(prefix: str) -> Index fails { Error } {
+    if prefix != "" { check_leaf(prefix)? }
+    Index { root: prefix.clone() }
+}
+
+/// Rune packs directories before their contents. Insist on that order so every parent we write
+/// through was itself created exclusively as a directory. The root is the caller's fresh directory.
+pub fn Index.admit(mut index: Index, h: tar.Header) fails { Error } {
+    let path = h.path
+    if path.len() > 2048 || h.link.len() > 2048 || index.stats.files + index.stats.dirs + index.stats.symlinks >= MAX_ENTRIES {
+        fail refused("Too many update entries or overlong path")
+    }
+    if index.root != "" && path != index.root && !path.starts_with("${index.root}/") { fail refused("Entry outside application bundle") }
+    let parts = path.split("/")
+    if parts.len() > 64 { fail refused("Update path is too deep") }
+    for part in parts { check_leaf(part)? }
+    if h.mode & 0o7000 != 0 || h.size > MAX_FILE || h.size > MAX_PAYLOAD - index.stats.bytes { fail refused("Unsafe mode or file size") }
+    if index.bytes + path.len() + h.link.len() > MAX_NAMES { fail refused("Too many archive path bytes") }
+    index.bytes += path.len() + h.link.len()
+    let folded = std.text.lower(path)
+    if index.folded.contains(folded) { fail refused("Duplicate archive path") }
+    index.folded.insert(move folded,true)
+    let parent = std.path.parent_in(.Posix,path) ?? ""
+    if parent != "" && !(index.names.get_cloned(parent) is .Some(.Directory)) {
+        fail refused("Missing parent directory in archive")
+    }
+    index.names.insert(path.clone(), h.kind)
+    match h.kind {
+        .Regular => {
+            index.stats.files += 1
+            index.stats.bytes += h.size
+        }
+        .Directory => {
+            if h.size > 0 { fail refused("Directory with payload") }
+            index.stats.dirs += 1
+        }
+        .Symlink => {
+            if h.size != 0 { fail refused("Link with payload") }
+            let _ = destination(path, h.link, index.root)?
+            index.links.insert(path.clone(), h.link.clone())
+            index.stats.symlinks += 1
+        }
+        _ => fail refused("Hard links, devices and special archive members are unsupported")
+    }
+    index.overhead += 512 + (512 - h.size % 512) % 512
+}
+
+/// A relative link can climb, but only as far as its containing bundle, and only before descent.
+/// A descendant component could itself be a link, so never simplify a/b/../c.
+priv fn destination(path: str, link: str, root: str) -> str fails { Error } {
+    if link.is_empty() || link.starts_with("/") || link.contains("\\") { fail refused("Unsafe update link") }
+    let parts = path.split("/")
+    let _ = parts.pop() catch { NotFound => fail refused("Link without a name") }
+    let descended = false
+    let floor: u64 = if root != "" { 1 } else { 0 }
+    for p in link.split("/") {
+        if p == ".." {
+            if descended || parts.len() <= floor { fail refused("Link escapes the update root") }
+            parts.truncate(parts.len()-1)
+        } else if p != "." {
+            check_leaf(p)?
+            descended = true
+            parts.push(p.clone())
+        }
+        if parts.len() > 64 { fail refused("Link is too deep") }
+    }
+    if parts.len() <= floor { fail refused("Link to update root") }
+    std.text.join(parts, "/")
+}
+
+/// Follow the links in the index, never on disk. A link can only terminate at an existing file or directory.
+/// Bound the total work even when every link in the archive points into the same chain.
+pub fn Index.validate(index: Index) fails { Error } {
+    if index.stats.files == 0 { fail refused("Update archive contains no regular files") }
+    if index.root != "" && !(index.names.get_cloned(index.root) is .Some(.Directory)) { fail refused("Missing bundle directory") }
+    let budget: u64 = 64 * 1024 * 1024
+    for (name, raw) in index.links.entries_cloned() {
+        let target = destination(name, raw, index.root)?
+        for i in 0..40 {
+            if target.len() > 4096 || target.len() > budget || i == 39 { fail refused("Cycle or excessive update link chain") }
+            budget -= target.len()
+            let part = ""
+            let resolved = for component in target.split("/") {
+                if !part.is_empty() { part.push("/") }
+                part.push(component)
+                let .Some(to) = index.links.get_cloned(part) else { continue }
+                target = "${destination(part,to,index.root)?}${target[part.len()..]}"
+                break false
+            } else { true }
+            if resolved {
+                if !index.names.contains(target) { fail refused("Dangling update link") }
+                break
+            }
+        }
+    }
+}
+
+fn Index.write_links(index: Index, dir: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    index.validate()?
+    // No regular file or directory creation can follow an extracted link. A collision at a leaf fails
+    // exclusively even when the filesystem identifies two names that the tar reader considers distinct.
+    for (path, link) in index.links.entries_cloned() { std.sys.Fs.symlink(link, join(dir, path))? }
+}

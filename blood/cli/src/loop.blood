@@ -1,0 +1,106 @@
+namespace cli
+
+enum Action { Next, End, StartOver { dir: str } }
+
+fn shell(argv: Arguments) -> u8 needs { App } {
+    let options = argv.options.clone()
+    options.dir = config.canonicalize(options.dir)
+    if options.home == "" { options.home = std.sys.Env.var("COWORK_HOME_OVERRIDE") ?? "" }
+    if options.dir == "" || !directory(options.dir) { error_line("--dir is not a directory: ${options.dir}"); return 2 }
+    if options.url == "" && options.home.trim() == "" {
+        error_line("Choose an isolated server home with --home DIR or COWORK_HOME_OVERRIDE.")
+        return 2
+    }
+    if options.home != "" { options.home = config.canonicalize(options.home) }
+    let store = Store.at(options.home)
+    let tty = argv.prompt.is_none() && std.sys.Stdio.is_tty(0)
+    let s = Repl {
+        cwd: options.dir.clone(), store, tty, one_shot: argv.prompt.is_some(), yolo: options.yolo,
+        history: if tty { store.lines() } else { History {} },
+    }
+    loop {
+        s.cwd = options.dir.clone()
+        s.disconnected = false
+        s.serial = 0
+        let outcome = s.session(options,argv.prompt) catch { e => { error_line(e.message); return 1 } }
+        match outcome {
+            .StartOver { dir } => options.dir = dir.clone()
+            _ => return 0
+        }
+        if argv.prompt.is_some() { return 0 }
+    }
+}
+
+priv fn directory(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.stat(path) else { return false }
+    meta.kind is .Dir
+}
+
+priv fn Repl.session(mut s: Repl, options: client.Options, once: Option<str>) -> Action needs { App } fails { Error } {
+    let w = client.Worker.new()
+    defer w.release()
+    scope {
+        let job = fork { w.run(options) }
+        defer job.join_ok()
+        defer w.stop()
+        s.connect(w)?
+        if once is .Some(value) { return s.perform(w,parse_line(value),options.url != "")? }
+        loop {
+            let .Some(raw) = s.prompt()? else { line("Goodbye."); return .End }
+            let text = raw.trim()
+            if text == "" { continue }
+            if s.tty && s.history.add(text) {
+                s.store.append(text) catch { e => error_line(e.message) }
+            }
+            let action = s.perform(w,parse_line(text),options.url != "") catch {
+                e => {
+                    if e.fatal { fail e }
+                    error_line(e.message)
+                    continue
+                }
+            }
+            if !(action is .Next) { return action }
+        }
+    }
+}
+
+fn Repl.perform(mut s: Repl, w: client.Worker, cmd: Line, attached: bool) -> Action needs { Rpc, std.sys.Fs, std.sys.Random } fails { Error } {
+    let arg = cmd.arg
+    match cmd.command {
+        "" => if arg != "" { s.run_turn(w,"turn/start",s.turn_params(arg)?)? }
+        "exit" => { line("Goodbye."); return .End }
+        "help" => output(COMMANDS)
+        "clear" => {
+            if s.tty { output("\x1b[2J\x1b[H") }
+            line("Cleared screen.")
+        }
+        "restart" => {
+            line(if attached { "Reconnecting to server..." } else { "Restarting server..." })
+            return .StartOver { dir: s.cwd.clone() }
+        }
+        "cwd" => {
+            if arg == "" { fail error("usage: /cwd <path>") }
+            if attached { fail error("Cannot change an attached server's workspace.") }
+            let path = if std.path.is_abs_in(std.path.host_flavor(),arg) { arg.clone() } else { config.join(s.cwd,arg) }
+            let target = config.canonicalize(path)
+            if !directory(target) { fail error("Not a directory: $arg") }
+            line("cwd set to ${field(target)}, restarting server there...")
+            return .StartOver { dir: target }
+        }
+        "new" | "resume" => {
+            let resume = cmd.command == "resume"
+            if resume && arg.trim() == "" { fail error("usage: /resume <threadId>") }
+            s.adopt(w,if resume { arg.clone() } else { "" })?
+            let action = if resume { "Resumed thread" } else { "Started new thread" }
+            line("$action: ${field(s.thread)} (${field(s.provider)} / ${field(s.model)})")
+            if resume { s.replay(w)? }
+        }
+        "sessions" => s.sessions(w)?
+        "clear-hard-cap" => {
+            let _ = s.call(w,"cowork/session/usageBudget/set",loose.object([("threadId",loose.text(s.thread)),("stopAtUsd",.Null)]))?
+            line("Session hard-stop threshold cleared.")
+        }
+        _ => s.command(w,cmd)?
+    }
+    .Next
+}

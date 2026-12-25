@@ -1,0 +1,77 @@
+/// Deterministic loopback provider for the standalone server. No external service, credential,
+/// real workspace, shell operation or model discovery. Set COWORK_TEST_SERVER_BINARY to the
+/// server that was just built to exercise the full sidecar as well as these transport fixtures.
+namespace cli
+
+priv fn local_answer(text: str) -> str {
+    let chunks = [
+        r#"{"type":"response.created","response":{"id":"respCli"}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_0","type":"message","role":"assistant","status":"in_progress","content":[]}}"#,
+        r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_0","content_index":0,"delta":"\u001b]52;c;" }"#,
+        r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_0","content_index":0,"delta":"blocked\u0007"}"#,
+        r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_0","content_index":0,"delta":"§text"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_0","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"§text"}]}}"#,
+        r#"{"type":"response.completed","response":{"id":"respCli","status":"completed","output":[],"usage":{"input_tokens":13,"output_tokens":7}}}"#,
+    ]
+    let result = ""
+    for raw in chunks {
+        let json = raw.replace("§text",text)
+        let tag = loose.text_at(std.json.Value.parse(json) ?? .Null,"type") ?? ""
+        result.push("event: $tag\ndata: $json\n\n")
+    }
+    result
+}
+
+priv fn respond_locally(mut c: model_http.Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(head) = c.head() ?? .None else { return }
+    if head.method is .Post && head.path.ends_with("/responses") {
+        let .Ok(_) = try c.body(2 * 1024 * 1024) else { return }
+        c.answer(200,[("Content-Type","text/event-stream")],std.bytes.of_str(local_answer("loopback answer")))
+    } else { c.answer(404,[],[]) }
+}
+
+priv fn isolated_env(dir: str, server: str, port: u16) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("PATH","/usr/bin:/bin"),("HOME",dir.clone()),("COWORK_HOME_OVERRIDE",dir.clone()),("COWORK_SERVER_BINARY",server.clone()),
+        ("COWORK_DISABLE_RUNTIME","1"),("COWORK_RUNTIME_ALLOW_NETWORK","0"),("COWORK_MODELS_DEV_REFRESH","0"),("OPENAI_BASE_URL","http://127.0.0.1:$port/v1")])?
+}
+
+test "an isolated server streams a one-shot turn through the CLI and loads persisted history" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let empty = isolated_env("/tmp/test","/test",1234)?
+        assert empty.get("COWORK_RUNTIME_ALLOW_NETWORK") == .Some("0") && empty.get("OPENAI_API_KEY").is_none()
+        let .Some(server) = std.sys.Env.var("COWORK_TEST_SERVER_BINARY") else { return }
+        let scratch = std.test.TempDir.new()?
+        defer scratch.close_quiet()
+        let home = scratch.join("separate home")?
+        let cwd = scratch.join("space")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(cwd)?
+        let mock = model_http.Loopback.open()?
+        defer mock.close()
+        let env = isolated_env(home,server,mock.port)?
+        scope {
+            let service = fork { mock.serve { mut c => respond_locally(mut c) } }
+            defer service.cancel()
+            provide { std.sys.Env.Fixed(env.clone()), std.sys.Stdio.Capture } {
+                let once = run_cli(["--dir",cwd.clone(),"A harmless test turn"])
+                let first = std.sys.Stdio.Capture.stdout_text()?
+                let errors = std.sys.Stdio.Capture.stderr_text()?
+                assert errors == ""
+                assert once == 0
+                assert first.contains("loopback answer")
+                assert !first.contains("\x1b") && !first.contains("blocked")
+                let store = Store.at(home)
+                let .Some(id) = store.lookup(cwd) else { assert false; return }
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.feed_text("/model\n/sessions\n/resume $id\n/new\n/quit\n")
+                assert run_cli(["--dir",cwd.clone()]) == 0
+                let resumed = std.sys.Stdio.Capture.stdout_text()?
+                assert resumed.contains(id) && resumed.contains("loopback answer")
+                assert resumed.contains("Started new thread:") && store.lookup(cwd) != .Some(id)
+                assert !resumed.contains("\x1b") && !resumed.contains("blocked")
+                // Scripted and one-shot inputs have no interactive history.
+                assert store.lines().lines.len() == 0
+            }
+        }
+    }
+}

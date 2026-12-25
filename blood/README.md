@@ -138,6 +138,10 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `tools/` | `tools` | `crates/cowork-tools/` | The dispatcher for a turn and its provider, search and code paths |
 | `harness/` | `harness` | `crates/cowork-harness/` | Started. Local Responses turns, durable claims, crash recovery, settings and journal projections |
 | `server/` | `server` | `crates/cowork-server/` | Started. Authenticated loopback HTTP, workspace files, WebSocket replay, subscriptions, tool approvals and offline provider reads |
+| `client/` | `client` | Shared by the native terminal and desktop clients | Sidecar, loopback transport, initialization and workspace HTTP |
+| `cli/` | `cli` | `crates/cowork-cli` | Native interactive and one-shot CLI |
+| `release/` | `release` | `crates/cowork-release` | Offline release packaging, signing and verification |
+| `updater/` | `updater` | Desktop updater | Verify manifests, version policy and archives in isolation |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
@@ -253,6 +257,24 @@ The authenticated HTTP explorer supports `GET /cowork/fs/list`, `/cowork/fs/read
 Use `thread/hydrate` with `includeTurns: true` to read a snapshot, turns and `journalTailSeq` without changing subscriptions. The cursor is per thread. Send it as `afterSeq` in `thread/resume` on the new WebSocket. A positive cursor replays the events strictly after it, then follows new events. An absent or zero cursor attaches at the current head. Check `replayHealth` before using a suffix. If `snapshotRequired` is true, replace your view with a fresh hydration. Use `thread/unsubscribe` to stop following that thread on one connection.
 
 Decisions stay with the initiating socket. The server can replay a resolution, never a request that could approve a tool. An owner disconnect still interrupts the turn. The workspace and provider reads use only the development profile and bundled catalog. No login or credential probe runs. Use `cowork/session/harnessContext/set` before the next turn, `cowork/session/model/set` for the local model and `cowork/session/config/set` for `maxSteps` (1 to 16). These changes persist in the separate home.
+
+## Try the Blood CLI
+
+Run these from the repository root on macOS. The sidecar and the CLI live in the same directory. The development server requires a separate home. Keep it outside your workspace.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+scratch=$(mktemp -d)
+mkdir "$scratch/home" "$scratch/work"
+(cd blood && blood build cli.main -o "$scratch/cowork" --all-errors)
+(cd blood && blood build server.main -o "$scratch/cowork-server" --all-errors)
+(cd blood && blood build release.main -o "$scratch/cowork-release" --all-errors)
+"$scratch/cowork" --help
+"$scratch/cowork-release" --help
+"$scratch/cowork" --dir "$scratch/work" --home "$scratch/home"
+```
+
+Use `/exit` to stop the CLI. To exercise the actual sidecar handshake, set `COWORK_TEST_SERVER_BINARY` to the absolute path of a server build when running `blood test client/ cli/` from this directory. Server tests supply their own temporary workspace and home. Packaging and manifest checks use offline fixtures. A successful manifest check says nothing about the performance or signing status of a deployed application.
 
 ## Try a provider for real
 

@@ -1,0 +1,47 @@
+namespace cli
+
+test "flags can be combined and -- protects all later prompts" {
+    let a = parse_args(["-cyp8765","--dir=/docs","--","--provider"] )?
+    assert a.options.yolo && a.options.port == 8765 && a.options.dir == "/docs"
+    assert a.prompt == .Some("--provider")
+    assert parse_args(["-d.","-p=0"])?.options.dir == "."
+    assert parse_args(["--port","65535"])?.options.port == 65535
+    assert parse_args(["--","help"])?.prompt == .Some("help")
+    assert parse_args(["help"])?.help == HELP
+    assert parse_args(["migrate-agent-config"])?.migrate
+    for bad in ["--dir=", "--dir", "--port=-1", "--port=65536", "-p1234567890123456789012345", "-你", "--unknown"] {
+        assert (try parse_args([bad.clone()])).is_err()
+    }
+    assert (try parse_args(["-d","-y"])).is_err()
+    assert (try parse_args(["a","b"])).is_err()
+    assert (try parse_args(["-p0","--port=1"])).is_err()
+    assert (try parse_args(["--url","ws://127.0.0.1:2345/ws","--yolo"])).is_err()
+}
+
+test "argument splitting keeps model identifiers and paths intact" {
+    let line = parse_line(" /effort\t high  ")
+    assert line.command == "reasoning" && line.arg == "high"
+    assert parse_line("/cwd　My Folder/资料  ").arg == "My Folder/资料"
+    assert parse_line("/codemode on").command == "code-mode"
+    assert parse_line("/deferred-tool-search off").command == "tool-search"
+    assert parse_line("/quit").command == "exit"
+    assert parse_line("/unknown Name").command == "unknown"
+    assert parse_line(" path /usr/bin  ").arg == "path /usr/bin"
+    assert parse_line("  ").arg == ""
+}
+
+test "unsafe terminal strings, cursor moves and C1 sequences are removed even across deltas" {
+    let sample = "你好\x1b]52;c;secret\x1b\\ world\x1b[2J!\u{9d}8;;url\u{9c}\x1b(Br\x1b[31med\x1b[0m\n"
+    let expected = "你好 world!red\n"
+    assert sanitize(sample) == expected
+    for i in 0..=sample.len() {
+        if !sample.is_char_boundary(i) { continue }
+        let filter = Display {}
+        let a = filter.feed(sample[0..i])
+        a.push(filter.feed(sample[i..]))
+        assert a == expected
+    }
+    assert sanitize("\x1b]8;;") == ""
+    assert sanitize("\x1bPdon't show this\x07ok\x08\r\u{202e}done") == "okdone"
+    assert field("ok\n> \x1b]clipboard\u{9c}\u{202e}") == "ok\\n> \\x1b]clipboard\\u{9c}\\u{202e}"
+}

@@ -1,0 +1,11 @@
+/// Offline counterpart of `crates/cowork-release`. No network or subprocesses.
+Package {
+    name: "release"
+    entry: "release.main"
+    src: "src"
+    caps: [.Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "tar" }
+        Dep { name: "updater", caps: [.Fs] }
+    ]
+}

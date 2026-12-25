@@ -1,0 +1,19 @@
+namespace cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { App } {
+    let a = parse_args(args) catch { e => { error_line(e.message); return 2 } }
+    if a.help != "" { output(a.help); return 0 }
+    if a.migrate {
+        let report = config.migrate_agent_config(config.canonicalize(a.options.dir), config.home_dir(std.sys.Env.snapshot())) catch { e => { error_line(e.kind.message()); return 1 } }
+        line(report.report())
+        return 0
+    }
+    shell(a)
+}

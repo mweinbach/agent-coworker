@@ -1,0 +1,185 @@
+/// The native client shared by cowork and cowork-desktop. Ported from cowork-cli/client.rs
+/// and the sidecar and socket manager in cowork-desktop.
+///
+/// Different from Rust on purpose:
+/// - Launch a separate server or attach to an explicit loopback WebSocket. Never look for a
+///   program in the selected project. The caller decides when and how to reconnect and replay.
+/// - Send and receive have a byte budget as well as a count. Disconnect a stalled reader
+///   instead of losing decisions or allowing an unbounded notifications backlog.
+/// - Keep the child token inside the worker. Caller-visible errors never include a URL,
+///   response body, startup line or HTTP header. Only the fixed filesystem routes get HTTP.
+namespace client
+
+pub struct Options {
+    pub dir: str,
+    pub name: str = "cowork-cli",
+    pub version: str = "0.1.0",
+    /// Absolute path to an installed server. The default is the sibling of this executable.
+    pub server: str = "",
+    /// Attach to an existing loopback server instead of starting one.
+    pub url: str = "",
+    pub token: str = "",
+    /// The parent of .cowork. When absent, use the server's explicit home override.
+    pub home: str = "",
+    pub port: u16 = 0,
+    pub yolo: bool = false,
+}
+
+pub enum Event {
+    /// The subprotocol, initialize answer and initialized notification all succeeded.
+    Ready,
+    /// Includes responses, notifications and requests originating at the server.
+    Frame(str),
+    /// A workspace HTTP reply. A zero status indicates a transport error.
+    File { id: str, status: u16, body: Vec<u8> },
+    /// Last event. The reason is empty if the client chose to disconnect.
+    Closed(str),
+}
+
+enum Command { Frame(str), File { id: str, path: str } }
+
+/// One owner and one run per connection. Start run in a fork, call stop before joining it,
+/// and release once the join returns. A worker doesn't block its UI on socket I/O.
+pub struct Worker {
+    priv runtime: std.sync.Channel<Runtime>,
+    priv commands: std.sync.Channel<Command>,
+    priv events: std.sync.Channel<Event>,
+    priv finished: std.sync.Channel<str>,
+    priv queued_in: std.sync.Atomic<u64>,
+    priv queued_out: std.sync.Atomic<u64>,
+}
+
+const MAX_MESSAGE: u64 = 40 * 1024 * 1024
+priv const QUEUE_BYTES: u64 = 48 * 1024 * 1024
+
+/// Snapshot discovery and the server's small environment outside the worker task. The host's
+/// process environment service cannot be called safely from a fork.
+pub fn Worker.new() -> Worker needs { std.sys.Env } {
+    Worker.with_runtime(Runtime.capture())
+}
+
+fn Worker.with_runtime(info: Runtime) -> Worker {
+    let runtime = std.sync.Channel.new<Runtime>(1)
+    let _ = runtime.try_send(info.clone())
+    Worker {
+        runtime,
+        commands: std.sync.Channel.new(128), events: std.sync.Channel.new(512), finished: std.sync.Channel.new(1),
+        queued_in: std.sync.Atomic.new(0), queued_out: std.sync.Atomic.new(0),
+    }
+}
+
+pub fn Worker.release(move worker: Worker) {
+    let Worker { runtime, commands, events, finished, queued_in, queued_out } = move worker
+    std.sync.Channel.release(move runtime)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move finished)
+    let _ = std.sync.Atomic.into_inner(move queued_in)
+    let _ = std.sync.Atomic.into_inner(move queued_out)
+}
+
+fn Command.size(c: Command) -> u64 {
+    match c {
+        .Frame(text) => text.len()
+        .File { id, path } => id.len() + path.len()
+    }
+}
+
+priv fn Event.size(e: Event) -> u64 {
+    match e {
+        .Frame(text) => text.len()
+        .File { id, body, .. } => id.len() + body.len()
+        _ => 0
+    }
+}
+
+priv fn reserve(bytes: std.sync.Atomic<u64>, n: u64) -> bool {
+    if n > MAX_MESSAGE { return false }
+    if bytes.fetch_add(n,.AcqRel) <= QUEUE_BYTES - n { return true }
+    let _ = bytes.fetch_sub(n,.AcqRel)
+    false
+}
+
+priv fn Worker.queue(w: Worker, move command: Command) -> bool {
+    let n = command.size()
+    if !reserve(w.queued_out, n) { return false }
+    if w.commands.try_send(move command).is_ok() { return true }
+    let _ = w.queued_out.fetch_sub(n,.AcqRel)
+    false
+}
+
+/// Queue a JSON-RPC frame. False means stopped, full or over size. Do not drop a reply silently.
+pub fn Worker.send(w: Worker, text: str) -> bool {
+    if text == "" || text.len() > MAX_MESSAGE { return false }
+    w.queue(.Frame(text.clone()))
+}
+
+pub fn Worker.fetch(w: Worker, id: str, path: str) -> bool {
+    if id == "" || id.len() > 256 || !file_path(path) { return false }
+    w.queue(.File { id: id.clone(), path: path.clone() })
+}
+
+fn Worker.deliver(w: Worker, move event: Event) -> bool {
+    let n = event.size()
+    if !reserve(w.queued_in, n) { return false }
+    if w.events.try_send(move event).is_ok() { return true }
+    let _ = w.queued_in.fetch_sub(n,.AcqRel)
+    false
+}
+
+pub fn Worker.poll(w: Worker) -> Option<Event> { w.take(w.events.try_recv().ok()) }
+
+/// For a foreground client that has no other input until the next frame.
+pub fn Worker.wait(w: Worker, timeout_ms: u64) -> Option<Event> {
+    w.take(w.events.recv_timeout(std.num.min(timeout_ms,60_000) * 1_000_000).ok())
+}
+
+priv fn Worker.take(w: Worker, move item: Option<Event>) -> Option<Event> {
+    if move item is .Some(e) {
+        let _ = w.queued_in.fetch_sub(e.size(),.AcqRel)
+        return .Some(e)
+    }
+    // Only publish the terminal reason after every queued frame has been consumed.
+    if w.events.is_closed() {
+        // A sender might have sent and closed between the empty poll and the close test.
+        if w.events.try_recv() is .Ok(e) {
+            let _ = w.queued_in.fetch_sub(e.size(),.AcqRel)
+            return .Some(e)
+        }
+        if w.finished.try_recv() is .Ok(reason) { return .Some(.Closed(reason)) }
+    }
+    .None
+}
+
+pub fn Worker.stop(w: Worker) { w.commands.close() }
+
+fn Worker.stopped(w: Worker) -> bool { w.commands.is_closed() || std.tasks.scope_cancelled() }
+
+bundle Io = { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+
+/// Runs one session. A new worker is needed after .Closed.
+pub fn Worker.run(w: Worker, options: Options) needs { Io } {
+    let result = try w.session(options)
+    let reason = if w.stopped() { "" } else { match result { .Ok(_) => "Server closed the connection.", .Err(e) => e.message } }
+    w.commands.close()
+    let _ = w.finished.try_send(reason)
+    w.events.close()
+}
+
+@derive(std.Show, std.Eq)
+pub struct Error { pub message: str }
+fn problem(message: str) -> Error { Error { message: message.clone() } }
+
+priv fn Worker.session(w: Worker, o: Options) needs { Io } fails { Error } {
+    if w.stopped() { return }
+    if o.url != "" {
+        let peer = endpoint(o.url, o.token)?
+        w.communicate(o, peer)?
+        return
+    }
+    let .Ok(runtime) = w.runtime.try_recv() else { fail problem("A connection is already running.") }
+    let child = launch(o,runtime)?
+    defer child.close()
+    let peer = w.wait_for_server(mut child)?
+    if !w.stopped() { w.communicate(o, peer)? }
+}

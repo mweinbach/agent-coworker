@@ -1,0 +1,11 @@
+/// Verification, staging and installation in a throwaway desktop tree.
+Package {
+    name: "updater"
+    src: "src"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "runtime_core" }
+        Dep { name: "tar" }
+    ]
+    test_caps: [.Env]
+}

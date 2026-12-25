@@ -1,0 +1,156 @@
+namespace cli
+
+fn Repl.command(mut s: Repl, w: client.Worker, cmd: Line) needs { Rpc, std.sys.Random } fails { Error } {
+    match cmd.command {
+        "model" | "provider" => s.select(w,cmd)?
+        "reasoning" | "reasoning-summary" | "verbosity" | "code-mode" | "tool-search" => {
+            let patch = config_change(s.provider,cmd.command,cmd.arg)?
+            let _ = s.configure(w,patch)?
+            let label = match cmd.command { "reasoning" => "reasoning effort", "reasoning-summary" => "reasoning summary", _ => cmd.command.clone() }
+            let val = std.text.ascii_lower_str(cmd.arg)
+            line("${field(s.provider)} ${field(label)} set to ${field(val)}")
+        }
+        "tool-calling" => s.calling(w,cmd.arg)?
+        "tools" => s.tools(w)?
+        "skills" => s.resources(w,"cowork/skills/list","skills","Skills")?
+        "mcp" => s.resources(w,"cowork/mcp/servers/read","servers","MCP servers")?
+        "connect" => s.connect_provider(w,cmd.arg)?
+        _ => s.custom(w,cmd)?
+    }
+}
+
+priv fn Repl.custom(mut s: Repl, w: client.Worker, cmd: Line) needs { Rpc, std.sys.Random } fails { Error } {
+    let unknown = error("Unknown command: /${field(cmd.command)}. Type /help for commands.")
+    let list = s.call(w,"command/list",s.thread_params()) catch { e => {
+        if e.fatal { fail e }
+        fail unknown
+    } }
+    let commands = part(list,"commands")
+    if commands.len() > 4096 { fail error("Server returned too many commands.") }
+    for def in loose.items_of(commands) {
+        if as_text(def,"name") != cmd.command { continue }
+        let params = loose.object([
+            ("threadId",loose.text(s.thread)), ("name",loose.text(cmd.command)), ("arguments",loose.text(cmd.arg)),
+            ("clientMessageId",loose.text(message_key()?)),
+        ])
+        s.run_turn(w,"command/execute",params)?
+        return
+    }
+    fail unknown
+}
+
+fn Repl.configure(mut s: Repl, w: client.Worker, patch: std.json.Value) -> std.json.Value needs { Rpc } fails { Error } {
+    let params = loose.object([("threadId",loose.text(s.thread)),("config",patch.clone())])
+    s.call(w,"cowork/session/config/set",params)?
+}
+
+fn single(key: str, v: std.json.Value) -> std.json.Value { loose.object([(key.clone(),v.clone())]) }
+
+fn config_change(provider: str, command: str, raw: str) -> std.json.Value fails { Error } {
+    let arg = std.text.ascii_lower_str(raw)
+    let option = match command {
+        "reasoning" => {
+            if !(arg is "none" | "minimal" | "light" | "low" | "medium" | "high" | "xhigh" | "max") && !(provider == "google" && arg == "dynamic") {
+                fail error("usage: /reasoning <none|minimal|light|low|medium|high|xhigh|max>")
+            }
+            match provider {
+                "google" => single("thinkingConfig", if arg == "dynamic" || arg == "none" { loose.object([]) } else { single("thinkingLevel",loose.text(arg)) })
+                "anthropic" => single("effort",loose.text(arg))
+                "openai" | "codex-cli" | "bedrock" | "lmstudio" | "together" | "fireworks" | "firepass" | "opencode-go" | "opencode-zen" | "claude-sdk" | "antigravity-acp" => single("reasoningEffort",loose.text(arg))
+                _ => fail error("reasoning effort is not supported for provider '$provider'")
+            }
+        }
+        "verbosity" | "reasoning-summary" => {
+            if !(provider is "openai" | "codex-cli") { fail error("current provider must be openai or codex-cli; use /provider openai or /provider codex-cli first") }
+            if command == "verbosity" {
+                if !(arg is "low" | "medium" | "high") { fail error("usage: /verbosity <low|medium|high>") }
+                single("textVerbosity",loose.text(arg))
+            } else {
+                if !(arg is "auto" | "concise" | "detailed") { fail error("usage: /reasoning-summary <auto|concise|detailed>") }
+                single("reasoningSummary",loose.text(arg))
+            }
+        }
+        "code-mode" | "tool-search" => {
+            let value = match arg {
+                "on" | "true" | "1" | "enable" | "enabled" => true
+                "off" | "false" | "0" | "disable" | "disabled" => false
+                _ => fail error("usage: /$command <on|off>")
+            }
+            let name = if command == "code-mode" { "codeMode" } else { "deferredToolSearch" }
+            return single("toolCalling",single(name,loose.flag(value)))
+        }
+        _ => fail error("Unknown provider option.")
+    }
+    single("providerOptions",single(provider,option))
+}
+
+priv fn Repl.calling(mut s: Repl, w: client.Worker, arg: str) needs { Rpc } fails { Error } {
+    let (verb,value) = split_command(arg)
+    match verb {
+        "" | "status" => s.tool_state(w)?
+        "strategy" => {
+            if !(value is "auto" | "native" | "harness") { fail error("usage: /tool-calling strategy <auto|native|harness>") }
+            let _ = s.configure(w,single("toolCalling",single("strategy",loose.text(value))))?
+            line("Tool calling strategy set to $value")
+        }
+        "check" => {
+            let params = loose.object([("cwd",loose.text(s.cwd)),("threadId",loose.text(s.thread)),("refresh",loose.flag(value == "refresh" || value == "--refresh"))])
+            let v = s.call(w,"cowork/provider/capabilities/check",params)?
+            let info = part(v,"capabilities")
+            let search = loose.text_at(info,"nativeToolSearch") ?? "harness"
+            let calling = loose.text_at(info,"nativeProgrammaticToolCalling") ?? "harness"
+            let source = loose.text_at(info,"source") ?? "unknown"
+            line("Endpoint capabilities (${field(as_text(v,"provider"))} / ${field(as_text(v,"model"))}): toolSearch=${field(search)}, codeExecution=${field(calling)}, source=${field(source)}")
+            if loose.text_at(info,"detail") is .Some(why) { line(field(why)) }
+        }
+        _ => fail error("usage: /tool-calling [status | strategy <auto|native|harness> | check [refresh]]")
+    }
+}
+
+priv fn Repl.tool_state(mut s: Repl, w: client.Worker) needs { Rpc } fails { Error } {
+    let state = s.call(w,"cowork/session/state/read",s.cwd_params())?
+    for e in loose.items_of(part(state,"events")) {
+        if as_text(e,"type") != "session_config" { continue }
+        let tc = part(part(e,"config"),"toolCalling")
+        let code = part(tc,"codeMode").as_bool() ?? true
+        let search = part(tc,"deferredToolSearch").as_bool() ?? true
+        let strategy = loose.text_at(tc,"strategy") ?? "auto"
+        line("Tool calling: deferredToolSearch=$search, codeMode=$code, strategy=${field(strategy)}")
+        return
+    }
+    line("No session tool overrides.")
+}
+
+/// Same catalog as CANONICAL_BUILTIN_TOOL_IDS, omitting the three retired durable-task routes.
+/// The server's actual offer is policy- and session-dependent.
+priv const BUILTINS: [str;56] = [
+    "bash", "read", "write", "edit", "html_render", "html_preview", "pdf_text", "pdf_render", "pdf_find", "pdf_pages",
+    "pdf_annotations", "pdf_forms", "pdf_content", "pdf_redact", "pdf_document", "pdf_export",
+    "sheet_read", "sheet_edit", "sheet_create", "sheet_render", "sheet_macros", "sheet_edit_macros", "sheet_run_macro",
+    "doc_read", "doc_edit", "doc_create", "doc_render", "slides_read", "slides_edit", "slides_create", "slides_render", "office_to_pdf",
+    "glob", "grep", "webFetch", "webSearch", "AskUserQuestion", "todoWrite", "skill", "memory", "recallMemory", "manageMemory",
+    "readPastConversation", "threadManagement", "toolSearch", "mcpCall", "codeMode", "codeModeWait", "workflow",
+    "spawnAgent", "listAgents", "sendAgentInput", "waitForAgent", "inspectAgent", "resumeAgent", "closeAgent",
+]
+
+priv fn Repl.tools(mut s: Repl, w: client.Worker) needs { Rpc } fails { Error } {
+    match (try s.tool_state(w)) {
+        .Err(e) => if e.fatal { fail e }
+        _ => {}
+    }
+    line("Tools:")
+    // Cowork's binary catalog is informational. Help must never imply a prohibited tool can run.
+    for name in BUILTINS { line("  - $name") }
+}
+
+priv fn Repl.resources(mut s: Repl, w: client.Worker, method: str, key: str, heading: str) needs { Rpc } fails { Error } {
+    let response = s.call(w,method,s.cwd_params())?
+    let event = part(response,"event")
+    let items = loose.items_of(loose.member(event,key) ?? part(response,key))
+    if items.is_empty() {
+        line(if key == "skills" { "No custom skills found in workspace." } else { "No MCP servers configured." })
+        return
+    }
+    line("$heading:")
+    for item in items { line("  - ${field(as_text(item,"name"))}") }
+}

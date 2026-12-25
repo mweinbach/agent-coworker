@@ -1,0 +1,95 @@
+namespace client
+
+/// Numeric loopback only. Never resolve a name while attaching with a browser token.
+struct Endpoint { ws: str, origin: str, token: str }
+
+fn endpoint(url: str, token: str) -> Endpoint fails { Error } {
+    let prefix = "ws://127.0.0.1:"
+    let suffix = "/ws"
+    let invalid = problem("Expected ws://127.0.0.1:PORT/ws.")
+    if !url.starts_with(prefix) || !url.ends_with(suffix) || url.len() <= prefix.len() + suffix.len() { fail invalid }
+    let raw = url[prefix.len()..url.len() - suffix.len()]
+    if raw.len() > 5 { fail invalid }
+    let n = std.num.parse_u64(raw) catch { _ => fail invalid }
+    if n == 0 || n > 65535 || raw != "$n" { fail invalid }
+    if token.len() > 4096 { fail problem("Invalid server access token.") }
+    for i in 0..token.len() {
+        if token.byte(i) < 33 || token.byte(i) > 126 { fail problem("Invalid server access token.") }
+    }
+    Endpoint { ws: url.clone(), origin: "http://127.0.0.1:$n", token: token.clone() }
+}
+
+fn bootstrap(line: str) -> Endpoint fails { Error } {
+    let invalid = problem("Invalid startup message from cowork-server.")
+    if line.len() > 65_536 { fail invalid }
+    let v = std.json.Value.parse(line) catch { _ => fail invalid }
+    if loose.text_at(v,"type") != .Some("server_listening") { fail invalid }
+    let ws = loose.text_at(v,"wsUrl") ?? fail invalid
+    let token = loose.text_at(v,"browserAccessToken") ?? fail invalid
+    endpoint(ws,token)?
+}
+
+struct Runtime { argv0: str = "", env: std.sys.EnvMap = std.sys.EnvMap.empty() }
+
+fn Runtime.capture() -> Runtime needs { std.sys.Env } {
+    let env = std.sys.EnvMap.empty()
+    for k in ["PATH","HOME","TMPDIR","TMP","TEMP","USERPROFILE","SystemRoot","LANG","OPENAI_BASE_URL","COWORK_HOME_OVERRIDE","COWORK_SERVER_BINARY","COWORK_DISABLE_RUNTIME","COWORK_RUNTIME_ALLOW_NETWORK","COWORK_MODELS_DEV_REFRESH"] {
+        if std.sys.Env.var(k) is .Some(value) { env = env.clone().set(k,value) ?? continue }
+    }
+    let program = if std.os.argv0_bytes() is .Some(raw) { raw.to_str() ?? "" } else { "" }
+    Runtime { argv0: program, env }
+}
+
+priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs } fails { Error } {
+    let path = if o.server != "" { o.server.clone() } else { runtime.env.get("COWORK_SERVER_BINARY") ?? "" }
+    if path != "" { return config.canonicalize(path) }
+    let file = if std.os.target() is .Windows { "cowork-server.exe" } else { "cowork-server" }
+    let program = runtime.argv0.clone()
+    let no_binary = problem("Could not locate cowork-server. Set COWORK_SERVER_BINARY to the server executable.")
+    let executable = if program.contains("/") || program.contains("\\") {
+        config.canonicalize(program)
+    } else {
+        let found = ""
+        for dir in std.path.split_paths(runtime.env.get("PATH") ?? "") {
+            if !std.path.is_abs_in(std.path.host_flavor(),dir) { continue }
+            let path = config.join(dir,program)
+            if std.sys.Fs.exists(path) ?? false { found = config.canonicalize(path); break }
+        }
+        if found == "" { fail no_binary }
+        found
+    }
+    let dir = std.path.parent(executable) ?? fail no_binary
+    let sibling = config.join(dir,file)
+    if !(std.sys.Fs.exists(sibling) ?? false) { fail no_binary }
+    sibling
+}
+
+fn launch(o: Options, runtime: Runtime) -> agent_program.Program needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let dir = config.canonicalize(o.dir)
+    let metadata = std.sys.Fs.stat(dir) catch { _ => fail problem("The workspace must be an existing directory.") }
+    if o.dir.trim() == "" || !(metadata.kind is .Dir) { fail problem("The workspace must be an existing directory.") }
+    let base = if o.home.trim() != "" { o.home.clone() } else { runtime.env.get("COWORK_HOME_OVERRIDE") ?? "" }
+    if base.trim() == "" { fail problem("Set COWORK_HOME_OVERRIDE to a separate development home before starting the server.") }
+    let env = runtime.env.clone().unset("COWORK_SERVER_BINARY")
+    env = env.set("COWORK_HOME_OVERRIDE",config.canonicalize(base)) catch { _ => fail problem("Invalid server home.") }
+    let args: Vec<str> = ["--dir", dir.clone(), "--host", "127.0.0.1", "--port", "${o.port}", "--json"]
+    if o.yolo { args.push("--yolo") }
+    let sidecar = agent_program.Launch { name: "cowork-server", command: discover(o,runtime)?, cwd: dir, args, env, most_line: 65_536 }
+    agent_program.Program.start(sidecar) catch { _ => fail problem("Could not start cowork-server. Check COWORK_SERVER_BINARY.") }
+}
+
+fn Worker.wait_for_server(w: Worker, mut child: agent_program.Program) -> Endpoint needs { std.sys.Clock } fails { Error } {
+    let due = http.read_deadline(std.sys.Clock.now(), 20_000)
+    while !w.stopped() && std.sys.Clock.now() < due {
+        match (child.next(20_000_000) catch { _ => fail problem("Could not read the server startup message.") }) {
+            .Line { text } => {
+                if text.len() > 65_536 { fail problem("Server startup message too long.") }
+                let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => continue }
+                if loose.text_at(v,"type") == .Some("server_listening") { return bootstrap(text)? }
+            }
+            .Nothing => {}
+            .End => fail problem("cowork-server exited before listening. Check the workspace and development home.")
+        }
+    }
+    fail problem("Timed out starting cowork-server.")
+}

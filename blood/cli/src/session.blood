@@ -1,0 +1,176 @@
+/// The foreground task owns the session and the only terminal reader. Both interactive commands and
+/// one-shot prompts handle notifications and server calls while a request is in flight.
+namespace cli
+
+bundle Terminal = { std.sys.Stdio, std.sys.Tty }
+bundle Rpc = { Terminal, std.sys.Clock, std.sys.Signals }
+bundle App = { Rpc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+
+struct Repl {
+    cwd: str,
+    store: Store,
+    one_shot: bool = false,
+    tty: bool = false,
+    yolo: bool = false,
+    input: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: MAX_INPUT }),
+    history: History = History {},
+    thread: str = "",
+    provider: str = "",
+    model: str = "",
+    catalog: std.json.Value = .Null,
+    serial: u64 = 0,
+    disconnected: bool = false,
+    turn: Stream = Stream {},
+}
+
+fn Repl.read(mut s: Repl, prompt: str) -> Option<str> needs { std.sys.Stdio } fails { Error } {
+    if s.one_shot { return .None }
+    if s.tty { output(prompt) }
+    s.input.next_line() catch { _ => fail fatal("Could not read a line of UTF-8 input of at most 1 MiB.") }
+}
+
+fn Repl.ask_private(mut s: Repl, prompt: str) -> Option<str> needs { Terminal } fails { Error } {
+    if s.one_shot { return .None }
+    if !s.tty { return s.read(prompt)? }
+    let bytes = std.sys.Tty.prompt_no_echo(prompt, 16_384) catch { _ => fail error("Could not hide terminal input. Cancelled.") }
+    .Some(bytes.to_str() catch { _ => fail error("Invalid input.") })
+}
+
+fn as_text(v: std.json.Value, key: str) -> str { loose.text_at(v,key) ?? "" }
+
+fn part(v: std.json.Value, key: str) -> std.json.Value { loose.member(v,key) ?? .Null }
+
+fn Repl.thread_params(s: Repl) -> std.json.Value { loose.object([("threadId",loose.text(s.thread))]) }
+fn Repl.cwd_params(s: Repl) -> std.json.Value { loose.object([("cwd",loose.text(s.cwd))]) }
+
+fn Repl.begin(mut s: Repl, w: client.Worker, method: str, params: std.json.Value) -> protocol.FrameId fails { Error } {
+    if s.disconnected { fail fatal("Server connection is closed.") }
+    if s.serial >= 9_007_199_254_740_991 { fail fatal("No more request ids in this session.") }
+    s.serial += 1
+    let id = protocol.FrameId.Number(s.serial.to_i64())
+    if !w.send(client.request(id,method,params)) { fail fatal("Server command queue is full or closed.") }
+    id
+}
+
+fn Repl.call(mut s: Repl, w: client.Worker, method: str, params: std.json.Value) -> std.json.Value needs { Rpc } fails { Error } {
+    let id = s.begin(w,method,params)?
+    let budget: u64 = if method == "cowork/provider/auth/callback" { 330_000 } else { 30_000 }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < budget * 1_000_000 {
+        let .Some(event) = w.wait(100) else { continue }
+        if s.consume(w,event,id)? is .Some(reply) { return reply }
+    }
+    fail error("Timed out waiting for $method.")
+}
+
+fn Repl.consume(mut s: Repl, w: client.Worker, event: client.Event, wanted: protocol.FrameId) -> Option<std.json.Value> needs { Terminal } fails { Error } {
+    let raw = match event {
+        .Frame(text) => text.clone()
+        .Closed(reason) => {
+            s.disconnected = true
+            fail fatal(if reason == "" { "Server disconnected." } else { reason.clone() })
+        }
+        _ => return .None
+    }
+    match (client.decode(raw) catch { e => fail fatal(e.message) }) {
+        .Answer { id, answer } => {
+            if id != wanted { return .None }
+            match answer {
+                .Ok(value) => return .Some(value.clone())
+                .Err(e) => fail error("${e.message} (code ${e.code})")
+            }
+        }
+        .Notification { method, params } => if s.turn.active { s.turn.notice(s.thread,method,params ?? .Null) }
+        .Request { id, method, params } => {
+            let reply = s.reverse(id,method,params ?? .Null)?
+            if !w.send(reply) { fail fatal("Could not answer the server's request.") }
+        }
+    }
+    .None
+}
+
+/// A turn can get a server question before its start receipt or after an interrupt.
+fn Repl.reverse(mut s: Repl, id: protocol.FrameId, method: str, p: std.json.Value) -> str needs { Terminal } fails { Error } {
+    let thread = as_text(p,"threadId")
+    let here = s.turn.active && s.turn.outcome == "" && !s.turn.cancelled && thread != "" && thread == s.thread && s.turn.matches(p)
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            let allow = false
+            if here && s.yolo { allow = true }
+            else if here && !s.one_shot {
+                s.turn.newline()
+                let title = loose.text_at(p,"title") ?? if method == "item/fileChange/requestApproval" { "File change requires approval" } else { "Command requires approval" }
+                line("[approval] ${field(title)}:")
+                for key in ["command","reason","detail","cwd","path"] {
+                    if loose.text_at(p,key) is .Some(value) { line("  $key: ${field(value)}") }
+                }
+                let choice = s.read("Approve? [y/N]: ")? ?? ""
+                allow = approved(choice)
+            }
+            client.answer(id,loose.object([("decision",loose.text(if allow { "accept" } else { "decline" }))]))
+        }
+        "item/tool/requestUserInput" => {
+            let response = if here && !s.one_shot { s.questions(p)? } else { skip_question(p) }
+            client.answer(id,response)
+        }
+        _ => protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.METHOD_NOT_FOUND,"Unknown server request."))
+    }
+}
+
+fn approved(text: str) -> bool { std.text.ascii_lower_str(text.trim()) is "y" | "yes" | "accept" | "approve" }
+
+priv const SKIP: str = "[skipped]"
+
+priv fn skip_question(v: std.json.Value) -> std.json.Value {
+    if v.get_view("question").is_some() { loose.object([("answer",loose.text(SKIP))]) } else { loose.object([("answers",loose.object([]))]) }
+}
+
+priv fn Repl.questions(mut s: Repl, p: std.json.Value) -> std.json.Value needs { Terminal } fails { Error } {
+    s.turn.newline()
+    if p.get_view("question").is_some() {
+        return loose.object([("answer",loose.text(s.choose(p)?))])
+    }
+    let group = part(p,"questions")
+    if group.len() > 32 { return skip_question(p) }
+    let labels = std.BTreeMap.new<str,bool>()
+    let answers = std.json.object()
+    for q in loose.items_of(group) {
+        let id = as_text(q,"id")
+        if id == "" || id.len() > 512 || labels.get_cloned(id).is_some() { return skip_question(p) }
+        labels.insert(id.clone(),true)
+        let item = s.choose(q)?
+        answers.push(id,loose.object([("answers",loose.list([loose.text(item)]))]))
+    }
+    loose.object([("answers",answers.finish())])
+}
+
+priv fn Repl.response_text(mut s: Repl, secret: bool) -> str needs { Terminal } fails { Error } {
+    for _ in 0..8 {
+        let answer = if secret { s.ask_private("Answer: ")? } else { s.read("Answer (or /skip): ")? }
+        let .Some(text) = answer else { return SKIP.clone() }
+        let trimmed = text.trim()
+        if trimmed != "" { return trimmed }
+        line("Please enter a non-empty answer or type 'skip'.")
+    }
+    SKIP.clone()
+}
+
+priv fn Repl.choose(mut s: Repl, p: std.json.Value) -> str needs { Terminal } fails { Error } {
+    let question = as_text(p,"question")
+    let choices = part(p,"options")
+    if question.trim() == "" || question.len() > 65_536 || choices.len() > 128 { return SKIP.clone() }
+    line("[question] ${field(question)}")
+    let labels: Vec<str> = []
+    for choice in loose.items_of(choices) {
+        let label = choice.as_str() ?? as_text(choice,"label")
+        if label.len() > 4096 { return SKIP.clone() }
+        labels.push(label.clone())
+        line("  ${labels.len()}. ${field(label)}")
+    }
+    let secret = part(p,"isSecret").as_bool() ?? part(p,"secret").as_bool() ?? false
+    let value = s.response_text(secret)?
+    if value == "" || std.text.ascii_lower_str(value) is "/skip" | "skip" | "[skipped]" { return SKIP.clone() }
+    let selected: Option<u64> = try std.num.parse_u64(value)
+    if selected is .Some(n) && n > 0 && n <= labels.len() { return labels[n-1].clone() }
+    value
+}

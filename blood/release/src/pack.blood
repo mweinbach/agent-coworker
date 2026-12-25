@@ -1,0 +1,120 @@
+/// Deterministic traversal, normalized ustar metadata and one checksummed Zstandard frame.
+namespace release
+
+priv const PIECE: u64 = 128 * 1024
+
+priv struct Archive {
+    tape: tar.Writer = tar.Writer.with_options(updater.archive_options()),
+    encoder: std.compress.zstd.Encoder,
+    index: updater.Index,
+    compressed: Vec<u8> = [],
+    plain: Vec<u8> = [],
+    total: u64 = 0,
+}
+
+pub fn pack(src: str, out: str, root_prefix: str, level: i32) -> updater.Stats needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    if !(std.sys.Fs.lstat(src)?.kind is .Dir) { fail updater.refused("Pack source must be a real directory") }
+    let root = std.sys.Fs.resolve(src)?
+    let parent = std.path.parent_in(std.path.host_flavor(), out) ?? "."
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    let dest = std.sys.Fs.resolve(if parent == "" { "." } else { parent })?
+    if dest == root || std.path.is_under_in(std.path.host_flavor(), dest, root) { fail updater.refused("Archive output must be outside the source") }
+    let file = std.sys.AtomicFile.create(out, 0o644)?
+    let stats = produce(root, root_prefix, level, file) catch {
+        std.sys.IoError { kind, path } => { std.sys.AtomicFile.abort(move file); fail std.sys.io(kind,path) }
+        updater.Error { message } => { std.sys.AtomicFile.abort(move file); fail updater.Error { message } }
+        e => { std.sys.AtomicFile.abort(move file); fail updater.refused("Invalid tar member or link (${std.text.show(e)})") }
+    }
+    std.sys.AtomicFile.commit(move file)?
+    stats
+}
+
+priv fn produce(root: str, prefix: str, level: i32, file: std.sys.AtomicFile) -> updater.Stats
+    needs { std.sys.Fs } fails { updater.Error, std.sys.IoError, tar.Error } {
+    // Blood's built-in zstd has a window knob rather than the libzstd level presets. Keep within Rune's 8 MiB cap.
+    let window: u64 = if level <= 0 { 17 } else { std.num.clamp(14 + level.to_u64(), 17, 23) }
+    let a = Archive {
+        index: updater.Index.new(prefix)?,
+        encoder: std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: window }),
+    }
+    if !prefix.is_empty() { a.entry(tar.Header.dir(prefix), file)? }
+    a.walk(root, prefix, file, 0)?
+    a.index.validate()?
+    a.tape.finish(mut a.plain)?
+    a.encoder.push(a.plain, mut a.compressed)
+    a.encoder.finish(mut a.compressed) catch { _ => fail updater.refused("Cannot finish Zstandard archive") }
+    if a.compressed.len() > updater.MAX_PAYLOAD - a.total { fail updater.refused("Packed archive is too large") }
+    file.write_all(a.compressed)?
+    a.index.stats
+}
+
+priv fn Archive.flush(mut a: Archive, file: std.sys.AtomicFile) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    if a.compressed.len() > updater.MAX_PAYLOAD - a.total { fail updater.refused("Packed archive is too large") }
+    file.write_all(a.compressed)?
+    a.total += a.compressed.len()
+    a.compressed.clear()
+}
+
+priv fn Archive.push(mut a: Archive, file: std.sys.AtomicFile) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    a.encoder.push(a.plain, mut a.compressed)
+    a.plain.clear()
+    if a.compressed.len() >= PIECE { a.flush(file)? }
+}
+
+priv fn Archive.entry(mut a: Archive, header: tar.Header, file: std.sys.AtomicFile) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError, tar.Error } {
+    a.index.admit(header)?
+    a.tape.write_entry(header, "", mut a.plain)?
+    a.push(file)?
+}
+
+priv fn Archive.walk(mut a: Archive, dir: str, base: str, file: std.sys.AtomicFile, depth: u64)
+    needs { std.sys.Fs } fails { updater.Error, std.sys.IoError, tar.Error } {
+    if depth > 64 { fail updater.refused("Too many nested update directories") }
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if !listing.invalid.is_empty() || listing.entries.len() > updater.MAX_ENTRIES { fail updater.refused("Invalid or oversized source directory") }
+    let names: Vec<str> = [e.name.clone() for e in listing.entries]
+    names.sort()
+    for name in names {
+        updater.check_leaf(name)?
+        let path = updater.join(dir, name)
+        let member = if base == "" { name.clone() } else { "${base}/${name}" }
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .Dir => {
+                a.entry(tar.Header.dir(member),file)?
+                a.walk(path,member,file,depth+1)?
+            }
+            .File => a.regular(path, member, file)?
+            .Symlink => a.entry(tar.Header.symlink(member,std.sys.Fs.read_link(path)?),file)?
+            .Other => fail updater.refused("Special file in source directory")
+        }
+    }
+}
+
+/// Do not buffer the archive or even a single full file in memory. Check the size and identity of the
+/// descriptor used for packing. Back-to-back builds of a fixed tree read exactly the same sorted entries.
+priv fn Archive.regular(mut a: Archive, path: str, member: str, file: std.sys.AtomicFile)
+    needs { std.sys.Fs } fails { updater.Error, std.sys.IoError, tar.Error } {
+    let fd = updater.open_regular(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let h = tar.Header.file(member, st.len)
+    if st.mode & 0o111 != 0 { h.mode = 0o755 }
+    a.index.admit(h)?
+    a.tape.begin_entry(h, mut a.plain)?
+    a.push(file)?
+    let at: u64 = 0
+    let b = std.bytes.Bytes.new()
+    while at < st.len {
+        b.clear()
+        let got = std.sys.Fs.read_at(fd, at, std.num.min(PIECE, st.len-at), mut b)?
+        if got == 0 { fail updater.refused("Unexpected end of source file") }
+        let payload = a.tape.pass_data(b)?
+        a.encoder.push(payload, mut a.compressed)
+        if a.compressed.len() >= PIECE { a.flush(file)? }
+        at += got
+    }
+    if st != std.sys.Fs.stat_fd(fd)? { fail updater.refused("Source changed while packing") }
+    a.tape.end_entry(mut a.plain)?
+    a.push(file)?
+}

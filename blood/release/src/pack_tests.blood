@@ -1,0 +1,83 @@
+namespace release
+
+test "packing is deterministic, sorts entries and preserves executable intent" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let src = tmp.join("app")?
+        let out = tmp.join("app.tar.zst")?
+        let unpacked = tmp.join("stage")?
+        std.sys.Fs.make_dir_all(tmp.join("app/Contents/MacOS")?)?
+        std.sys.Fs.make_dir_all(tmp.join("app/Contents/Resources")?)?
+        let main = tmp.join("app/Contents/MacOS/Cowork")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(main), .CreateNew, 0o755)?
+        std.sys.Fs.close_quiet(move fd)
+        let body = "BLOOD\n".repeat(69_001)
+        std.sys.write_text(main, body)?
+        std.sys.write_text(tmp.join("app/Contents/Info.plist")?, "info")?
+        std.sys.write_text(tmp.join("app/Contents/Resources/empty")?, "")?
+        let stats = pack(src, out, "Cowork.app", 19)?
+        assert stats.files == 3 && stats.dirs == 4 && stats.bytes == body.len()+4
+        let packed = std.sys.Fs.read(out)?
+        let _ = pack(src, out, "Cowork.app", 19)?
+        assert packed == std.sys.Fs.read(out)?
+        assert updater.unpack(out, unpacked, "Cowork.app")? == stats
+        let exe = tmp.join("stage/Cowork.app/Contents/MacOS/Cowork")?
+        assert std.sys.Fs.read_text(exe)? == body
+        assert std.sys.Fs.read_text(tmp.join("stage/Cowork.app/Contents/Resources/empty")?)? == ""
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(exe)?.mode & 0o111 != 0 }
+    }
+}
+
+test "refuse source links that leave the tree or cycle, keep an old output on failure" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let src = tmp.join("src")?
+        let out = tmp.join("app.tar.zst")?
+        std.sys.Fs.make_dir_all(tmp.join("src/Framework/Versions/A")?)?
+        std.sys.write_text(tmp.join("src/Framework/Versions/A/bin")?, "file")?
+        std.sys.Fs.symlink("A", tmp.join("src/Framework/Versions/Current")?)?
+        std.sys.Fs.symlink("Versions/Current/bin", tmp.join("src/Framework/bin")?)?
+        let stats = pack(src,out,"App.app",3) catch {
+            updater.Error { message } => { std.sys.Stdio.eprintln(message); fail updater.refused(message) }
+            std.sys.IoError { kind, path } => fail std.sys.io(kind,path)
+        }
+        assert stats.symlinks == 2
+        let root = tmp.join("root")?
+        let unpacked = updater.unpack(out,root,"App.app") catch {
+            updater.Error { message } => { std.sys.Stdio.eprintln(message); fail updater.refused(message) }
+            std.sys.IoError { kind, path } => fail std.sys.io(kind,path)
+        }
+        assert unpacked == stats
+        assert std.sys.Fs.read_text(tmp.join("root/App.app/Framework/bin")?)? == "file"
+        let previous = std.sys.Fs.read(out)?
+        let bad = tmp.join("src/pointer")?
+        for link in ["../outside", "/tmp", "pointer", "Framework/bin/../other", "C:\\drive", "missing"] {
+            std.sys.Fs.symlink(link,bad)?
+            let result: Option<updater.Stats> = try pack(src,out,"App.app",3)
+            assert result.is_none()
+            assert std.sys.Fs.read(out)? == previous
+            std.sys.Fs.remove(bad)?
+        }
+    }
+}
+
+test "refuse non-directories, output under input and invalid root prefixes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let src = tmp.join("src")?
+        let out = tmp.join("out")?
+        let file = tmp.join("src/file")?
+        std.sys.Fs.create_dir(src)?
+        std.sys.write_text(file, "fixture")?
+        for (source, output, root) in [(src.clone(),file.clone(),""),(file.clone(),out.clone(),""),(src.clone(),out.clone(),"nested/path"),(src.clone(),out.clone(),".."),(src.clone(),out.clone(),"nul.txt")] {
+            let result: Option<updater.Stats> = try pack(source,output,root,3)
+            assert result.is_none()
+        }
+        assert std.sys.Fs.read_text(file)? == "fixture"
+        assert !std.sys.Fs.exists(out)?
+    }
+}

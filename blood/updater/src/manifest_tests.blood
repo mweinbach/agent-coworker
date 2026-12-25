@@ -1,0 +1,115 @@
+/// Rust cowork-release manifest, byte for byte. The public key belongs to the same disposable,
+/// repeated-byte fixture used for tests in runtime_fixtures. Neither the seed nor a signing API is needed here.
+namespace updater
+
+const FIXTURE_KEY: str = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="
+const LATEST: str = r#"{
+  "schema": 1,
+  "app": "cowork",
+  "artifact": "desktop",
+  "channel": "stable",
+  "sequence": 1765000000,
+  "release": {
+    "version": "1.4.0",
+    "rollout_percent": 100,
+    "notes": "Fixes",
+    "targets": {
+      "darwin-aarch64": {
+        "url": "https://github.com/mweinbach/agent-coworker/releases/download/v1.4.0/Cowork%201.4.0.tar.zst",
+        "size": 3,
+        "sha256": "348a629f5ceed032c3e8706ec47d9bfafb00fb4250b018dd965435ca50cb836e",
+        "signature": "GDwJy7/aBOn0cXSKMkJKBGKxDdUT5ncWzqtmw6+/pTTh0l6UtsUAd+WKKO9ZJ5ubWf4f/yzLIHylKu2vphc/Aw=="
+      },
+      "windows-x86_64": {
+        "url": "https://github.com/mweinbach/agent-coworker/releases/download/v1.4.0/Win%25.tar.zst",
+        "size": 7,
+        "sha256": "340d600392818df2413382dc7d8325c360d83ea49a262d31760348484bbc10b5",
+        "signature": "qWyRNazlGY+qFKO2TzMMmwWgHIkcfxEchQrZgpTjTgkjeBhblgJIlxc0fiaoZOO5a0q51knDEey+9xJggKJFBw=="
+      }
+    }
+  }
+}"#
+
+fn fixture_prefix() -> str fails { Error } { prefix(OWNER, REPO, "v1.4.0")? }
+
+test "Rune accepts this pair of canonical signatures from Rust" {
+    let m = verify_manifest(LATEST, FIXTURE_KEY, fixture_prefix()?)?
+    assert m.version == "1.4.0" && m.sequence == 1_765_000_000
+    assert m.notes == .Some("Fixes") && m.targets.len() == 2
+    let .Some(mac) = m.targets.get_view("darwin-aarch64") else { assert false; return }
+    assert mac.file_name == "Cowork 1.4.0.tar.zst" && mac.size == 3
+    let .Some(win) = m.targets.get_view("windows-x86_64") else { assert false; return }
+    assert win.file_name == "Win%.tar.zst" && win.size == 7
+}
+
+test "never accept a different identity, version, sequence, target or content" {
+    for (before, after) in [
+        ("cowork\"", "other\""), ("desktop", "cli"), ("stable", "nightly"), ("1765000000", "1765000001"),
+        ("1.4.0", "1.4.1"), ("windows-x86_64", "windows-aarch64"), ("\"size\": 3", "\"size\": 7"),
+        ("348a629f", "448a629f"), ("signature", "unsigned"), ("sha256", "sha512"), ("\"schema\": 1", "\"schema\": 2"),
+    ] {
+        let changed = LATEST.replace(before, after)
+        assert changed != LATEST
+        assert (try verify_manifest(changed, FIXTURE_KEY, "")).is_err()
+    }
+    for bad in ["", "!!!", FIXTURE_KEY[1..].clone(), std.enc.base64_str([0u8; 32], .Standard), std.enc.base64_str([1u8; 32], .Standard)] {
+        assert (try verify_manifest(LATEST, bad, "")).is_err()
+    }
+}
+
+test "refuse malformed paths even when the underlying target signature is correct" {
+    let pinned = fixture_prefix()?
+    for bad in [
+        "", ".", "..", "%2E%2E", "%2F", "%5C", "%00", "%0A", "..%2fx", "..%5Cx", "C%3Adrive", "file%3Astream", "%", "%G5", "x%F0",
+        "sub/x", "sub\\file", "../x", "%78", "x?token", "x#fragment", "x?token=/x", "x#frag/x", "con.txt", "nul", "a%20", "a.",
+    ] {
+        assert (try verify_manifest(LATEST.replace("Win%25.tar.zst",bad), FIXTURE_KEY, pinned)).is_err()
+    }
+    assert (try verify_manifest(LATEST.replace("v1.4.0/", "v1.4.1/"), FIXTURE_KEY, pinned)).is_err()
+    assert (try verify_manifest(LATEST, FIXTURE_KEY, "https://github.com/")).is_err()
+    assert (try verify_manifest(LATEST, FIXTURE_KEY, pinned[0..pinned.len()-1])).is_err()
+    assert (try verify_manifest(LATEST.replace("Win%25.tar.zst", "..%2Fsecret"), FIXTURE_KEY, "")).is_err()
+}
+
+test "ambiguous JSON and invalid signed fields never reach verification" {
+    for bad in [
+        r#"{"size":1,"size":2}"#, r#"{"size":1,"\u0073ize":1}"#, r#"[{"X":1,"X":0}]"#, r#"{"bad":"\ud800"}"#,
+        "${"[".repeat(50)}${"]".repeat(50)}", "x".repeat(MAX_JSON + 1),
+    ] { assert (try document(bad)).is_err() }
+    for i in 0..LATEST.len() { assert (try document(LATEST[0..i])).is_err() }
+    assert (try signing_message(1, "1\0a", "darwin", 9, "0".repeat(64))).is_err()
+    assert (try signing_message(1, "1.4.0", "\0", 9, "0".repeat(64))).is_err()
+}
+
+test "verify every named regular file, expected URL, version and target coverage" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let mac = tmp.join("Cowork 1.4.0.tar.zst")?
+        let win = tmp.join("Win%.tar.zst")?
+        std.sys.write_text(mac, "mac")?
+        std.sys.write_text(win, "windows")?
+        let params = Verification { public_key: FIXTURE_KEY, expected_version: .Some("v1.4.0"), expected_prefix: fixture_prefix()?, require_targets: ["darwin-aarch64"] }
+        let report = verify(LATEST, tmp.path(), params)?
+        assert report.version == "1.4.0" && report.targets == ["darwin-aarch64","windows-x86_64"]
+        params.expected_version = .Some("v1.4.1")
+        assert refused_in(tmp.path(), params)
+        params.expected_version = .None
+        params.require_targets = ["linux-aarch64"]
+        assert refused_in(tmp.path(), params)
+        params.require_targets = []
+        std.sys.write_text(mac, "maX")?
+        assert refused_in(tmp.path(), params)
+        std.sys.write_text(mac, "ma")?
+        assert refused_in(tmp.path(), params)
+        std.sys.Fs.remove(mac)?
+        std.sys.Fs.symlink(win, mac)?
+        assert refused_in(tmp.path(), params)
+    }
+}
+
+
+fn refused_in(dir: str, params: Verification) -> bool needs { std.sys.Fs } {
+    let result: Option<Report> = try verify(LATEST, dir, params)
+    result.is_none()
+}

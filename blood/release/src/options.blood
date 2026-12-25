@@ -1,0 +1,91 @@
+/// The same flags, defaults, value syntax and exit status conventions as the shipping CLI.
+namespace release
+
+const USAGE: str = r#"Desktop self-updater release tooling
+
+Usage: cowork-release <COMMAND>
+
+Commands:
+  keygen      Generate a new Ed25519 signing key pair (prints JSON with base64 keys)
+  public-key  Print the base64 public key for the signing key in COWORK_UPDATER_SIGNING_KEY
+  pack        Pack a directory into a deterministic .tar.zst update payload
+  manifest    Build and sign a schema: 1 latest.json from updater-fragment-*.json files
+  verify      Verify a signed latest.json and the payload files it names
+
+Options:
+  -h, --help  Print help"#
+
+priv fn usage(cmd: str) -> str {
+    let args = match cmd {
+        "keygen" | "public-key" => ""
+        "pack" => " --src <SRC> --out <OUT> [--root-prefix <ROOT_PREFIX>] [--level <LEVEL>]"
+        "manifest" => " --fragments-dir <DIR> --version <VERSION> --tag <TAG> [--owner <OWNER>] [--repo <REPO>] --sequence <SEQUENCE> [--notes <NOTES>] --out <OUT> [--unsigned]"
+        "verify" => " --manifest <MANIFEST> --public-key <PUBLIC_KEY> [--dir <DIR>] [--version <VERSION>] [--tag <TAG>] [--owner <OWNER>] [--repo <REPO>] [--require-targets <TARGETS,...>]"
+        _ => return USAGE
+    }
+    "Usage: cowork-release ${cmd}${args}"
+}
+
+struct Options {
+    cmd: str,
+    help: bool = false,
+    values: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    required: Vec<str> = [],
+    sequence: u64 = 0,
+    level: i32 = 19,
+    unsigned: bool = false,
+}
+
+fn Options.value(a: Options, flag: str, fallback: str) -> str { a.values.get_cloned(flag) ?? fallback.clone() }
+
+priv fn accepts(cmd: str, key: str) -> bool {
+    match cmd {
+        "pack" => key is "--src" | "--out" | "--root-prefix" | "--level"
+        "manifest" => key is "--fragments-dir" | "--version" | "--tag" | "--owner" | "--repo" | "--sequence" | "--notes" | "--out" | "--unsigned"
+        "verify" => key is "--manifest" | "--public-key" | "--dir" | "--version" | "--tag" | "--owner" | "--repo" | "--require-targets"
+        _ => false
+    }
+}
+
+fn parse(args: [str]) -> Options fails { updater.Error } {
+    if args.len == 0 { fail updater.refused("A subcommand is required") }
+    let sub = args[0]
+    let parsed = Options { cmd: sub.clone() }
+    if sub is "-h" | "--help" { parsed.help = true; return parsed }
+    if !(sub is "keygen" | "public-key" | "pack" | "manifest" | "verify") { fail updater.refused("Unrecognized subcommand '${sub}'") }
+    let i: u64 = 1
+    while i < args.len {
+        let flag = args[i]
+        i += 1
+        if flag is "-h" | "--help" { parsed.help = true; return parsed }
+        let end = flag.find("=") ?? flag.len()
+        let key = flag[0..end].clone()
+        if !accepts(sub,key) { fail updater.refused("Unexpected argument '${key}'") }
+        if key == "--unsigned" {
+            if end != flag.len() { fail updater.refused("Unexpected value for flag '--unsigned'") }
+            parsed.unsigned = true
+            continue
+        }
+        let value = if end != flag.len() { flag[end+1..].clone() } else {
+            if i == args.len || (args[i].len() > 1 && args[i].starts_with("-")) { fail updater.refused("A value is required for '${key}'") }
+            i += 1
+            args[i-1].clone()
+        }
+        match key {
+            "--sequence" => parsed.sequence = std.num.parse_u64(value) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail updater.refused("Invalid value for '--sequence'")
+            }
+            "--level" => parsed.level = std.num.parse_i32(value) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail updater.refused("Invalid value for '--level'")
+            }
+            "--require-targets" => for k in value.split(",") { if !k.is_empty() { parsed.required.push(k.clone()) } }
+            _ => ()
+        }
+        parsed.values.insert(move key, move value)
+    }
+    for name in ["--src", "--out", "--fragments-dir", "--version", "--tag", "--sequence", "--manifest", "--public-key"] {
+        if sub == "verify" && name is "--tag" | "--version" { continue }
+        if accepts(sub, name) && !parsed.values.contains(name) { fail updater.refused("Required argument missing: ${name}") }
+    }
+    parsed
+}

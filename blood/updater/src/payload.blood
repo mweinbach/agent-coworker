@@ -1,0 +1,72 @@
+/// A file has to match the signed size and digest. Use the same checks when verifying a release directory
+/// and copying a payload into the private staging area.
+namespace updater
+
+/// Open without following the last path component or blocking on a pipe.
+pub fn open_regular(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail refused("Expected a regular file") }
+    move fd
+}
+
+pub fn verify_file(target: Target, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check_file(target, path, .None)?
+}
+
+/// Copy and hash in one pass. No archive parser ever sees bytes from the caller's open file.
+fn check_file(target: Target, path: str, copy_to: Option<str>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_regular(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if target.size == 0 || target.size > MAX_PAYLOAD || std.sys.Fs.size(fd)? != target.size { fail refused("Payload size mismatch for ${target.file_name}") }
+    let h = std.crypto.Sha256.new()
+    let buffer = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        buffer.clear()
+        let got = std.sys.Fs.read_at(fd, at, 256 * 1024, mut buffer)?
+        if got == 0 { break }
+        if got > target.size - at { fail refused("Payload grew during verification") }
+        h.update(buffer)
+        if copy_to is .Some(to) { write_chunk(to, at, buffer, false)? }
+        at += got
+    }
+    if at != target.size || std.enc.hex_str(h.finish()) != target.sha256 { fail refused("Payload size or SHA-256 mismatch for ${target.file_name}") }
+}
+
+/// Create every leaf exclusively. Only continue a file we created in a fresh private directory.
+fn write_chunk(path: str, at: u64, bytes: [u8], executable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let how: std.sys.OpenHow = if at == 0 { .CreateNew } else { .WriteOnlyNoFollow }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, if executable { 0o755 } else { 0o644 })?
+    defer std.sys.Fs.close_quiet(move file)
+    let done: u64 = 0
+    while done < bytes.len {
+        let n = std.sys.Fs.write_at(file, at + done, bytes[done..bytes.len])?
+        if n == 0 { fail std.sys.io(.Invalid, path) }
+        done += n
+    }
+}
+
+pub struct Verification {
+    pub public_key: str,
+    pub expected_version: Option<str> = .None,
+    pub expected_prefix: str = "",
+    pub require_targets: Vec<str> = [],
+}
+
+pub struct Report { pub version: str, pub targets: Vec<str> }
+
+/// Authenticate the entire feed before opening any local payload. Require the named subset, but check every file.
+pub fn verify(raw: str, dir: str, params: Verification) -> Report needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let m = verify_manifest(raw, params.public_key, params.expected_prefix)?
+    if params.expected_version is .Some(want) && m.version != version_of(want)? { fail refused("Unexpected release version ${m.version}") }
+    for key in params.require_targets {
+        if !m.targets.contains(key) { fail refused("Missing required target ${key}") }
+    }
+    let keys = m.targets.keys_cloned()
+    for key in keys {
+        let .Some(target) = m.targets.get_view(key) else { fail refused("Missing target ${key}") }
+        verify_file(target, join(dir, target.file_name))?
+    }
+    Report { version: m.version.clone(), targets: move keys }
+}

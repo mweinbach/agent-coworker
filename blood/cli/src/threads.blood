@@ -1,0 +1,104 @@
+namespace cli
+
+bundle SessionIo = { Rpc, std.sys.Fs }
+
+fn Repl.connect(mut s: Repl, w: client.Worker) needs { SessionIo } fails { Error } {
+    let due = std.sys.Clock.now() + 32_000_000_000
+    loop {
+        if std.sys.Clock.now() >= due { fail fatal("Timed out connecting to cowork-server.") }
+        match w.wait(500) {
+            .Some(.Ready) => break
+            .Some(.Closed(why)) => fail fatal(if why == "" { "Server closed before initialization." } else { why.clone() })
+            _ => {}
+        }
+    }
+    let resumed = false
+    if s.store.lookup(s.cwd) is .Some(id) {
+        match (try s.adopt(w,id)) {
+            .Ok(_) => resumed = true
+            .Err(e) => {
+                if e.fatal { fail e }
+                error_line("Cannot resume the previous thread. ${e.message}")
+            }
+        }
+    }
+    if !resumed { s.adopt(w,"")? }
+    if !s.one_shot {
+        line("Cowork CLI v0.1.0 — connected (${field(s.provider)} / ${field(s.model)})")
+        line("Workspace: ${field(s.cwd)}")
+        line("Thread: ${field(s.thread)} (type /help for commands, /exit to quit)")
+        if resumed {
+            s.replay(w) catch { e => { if e.fatal { fail e }; error_line(e.message) } }
+        }
+    }
+}
+
+/// Only adopt after a complete descriptor. A failed resume leaves the existing session intact.
+fn Repl.adopt(mut s: Repl, w: client.Worker, id: str) needs { SessionIo } fails { Error } {
+    let method = if id == "" { "thread/start" } else { "thread/resume" }
+    let params = if id == "" { s.cwd_params() } else { loose.object([("threadId",loose.text(id))]) }
+    let response = s.call(w,method,params)?
+    let thread = part(response,"thread")
+    let got = as_text(thread,"id")
+    if got == "" || (id != "" && got != id) { fail fatal("The server returned an invalid thread id.") }
+    let dir = loose.text_at(thread,"cwd") ?? s.cwd.clone()
+    s.cwd = config.canonicalize(dir)
+    s.thread = got
+    s.provider = loose.text_at(thread,"modelProvider") ?? "openai"
+    s.model = as_text(thread,"model")
+    s.catalog = .Null
+    s.store.remember(s.cwd,s.thread) catch { e => error_line(e.message) }
+}
+
+fn Repl.replay(mut s: Repl, w: client.Worker) needs { Rpc } fails { Error } {
+    let details = s.call(w,"thread/read",loose.object([("threadId",loose.text(s.thread)),("includeTurns",loose.flag(true))]))?
+    // Walk the nested arrays by view. An attachment can be large and isn't terminal text.
+    let .Some(thread) = details.get_view("thread") else { return }
+    let .Some(.List { items: turns }) = thread.get_view("turns") else { return }
+    let from = if turns.len() > 100 { turns.len() - 100 } else { 0 }
+    if turns.len() > 0 { line("--- Conversation History (${turns.len()} turn(s)) ---") }
+    let remaining: u64 = 2 * 1024 * 1024
+    for i in from..turns.len() {
+        let .Some(.List { items }) = turns[i].get_view("items") else { continue }
+        for item_i in 0..items.len() {
+            let item = items[item_i]
+            let kind = as_text(item,"type")
+            if kind == "userMessage" {
+                let .Some(.List { items: parts }) = item.get_view("content") else { continue }
+                for j in 0..parts.len() { if loose.text_at(parts[j],"text") is .Some(text) { show_history("you> ",text,mut remaining) } }
+            } else if kind == "agentMessage" { show_history("assistant> ",as_text(item,"text"),mut remaining) }
+            else if kind == "toolCall" { show_history("[tool] ","${field(as_text(item,"toolName"))} -> ${field(as_text(item,"state"))}",mut remaining) }
+            else if kind == "error" { show_history("[error] ",as_text(item,"message"),mut remaining) }
+            if remaining == 0 { line("[history truncated]"); return }
+        }
+    }
+}
+
+priv fn show_history(label: str, text: str, mut left: u64) needs { std.sys.Stdio } {
+    if text == "" || left == 0 { return }
+    let n = std.num.min(left,text.len())
+    line("$label${sanitize(text[0..text.floor_char_boundary(n)])}")
+    left -= n
+}
+
+fn Repl.sessions(mut s: Repl, w: client.Worker) needs { Rpc } fails { Error } {
+    let after: u64 = 0
+    let page: u64 = 100
+    line("Current thread: ${field(s.thread)}")
+    line("Use /new to start a new thread or /resume <id> to open one.")
+    for _ in 0..100 {
+        let result = s.call(w,"thread/list",loose.object([("cwd",loose.text(s.cwd)),("limit",std.json.Value.from_u64(page)),("offset",std.json.Value.from_u64(after))]))?
+        let .Some(.List { items: rows }) = result.get_view("threads") else { fail error("No sessions returned.") }
+        let n = std.num.min(page,rows.len())
+        for i in 0..n {
+            let id = field(as_text(rows[i],"id"))
+            let name = field(as_text(rows[i],"title"))
+            let when = field(as_text(rows[i],"updatedAt"))
+            let marker = if id == s.thread { "*" } else { " " }
+            line(" $marker $id — $name  $when")
+        }
+        after += n
+        if n == 0 || after >= (loose.count_at(result,"total") ?? 0) { return }
+    }
+    line("Showing the first 10,000 threads.")
+}

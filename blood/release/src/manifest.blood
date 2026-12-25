@@ -1,0 +1,116 @@
+/// Build schema 1 latest.json from desktop_rune_release_manifest.ts packaging fragments.
+namespace release
+
+pub struct Settings {
+    pub version: str,
+    pub tag: str,
+    pub sequence: u64,
+    pub owner: str = updater.OWNER,
+    pub repo: str = updater.REPO,
+    pub notes: str = "",
+}
+
+pub struct Output { pub body: str, pub count: u64 }
+
+/// The target map imposes the same order as Rune, regardless of the build jobs' completion order.
+pub fn assemble(settings: Settings, fragments: [str], sign: |str| -> Option<str>) -> Output fails { updater.Error } {
+    let version = updater.version_of(settings.version)?
+    let prefix = updater.prefix(settings.owner, settings.repo, settings.tag.trim())?
+    if fragments.len == 0 || fragments.len > updater.MAX_TARGETS { fail updater.refused("Invalid updater fragment count") }
+    let targets = std.BTreeMap.new<str, updater.Target>()
+    for raw in fragments {
+        let document = updater.document(raw)?
+        let fragment = document.root()
+        let platform = updater.text_field(fragment, "platformKey")?
+        updater.check_field(platform, "platform key")?
+        if updater.version_of(updater.text_field(fragment, "version")?)? != version {
+            fail updater.refused("Fragment ${platform} is for a different version, expected ${version}")
+        }
+        let .Some(items) = fragment.get("targets") else { fail updater.refused("Fragment missing targets") }
+        if !items.is_array() || items.len() > updater.MAX_TARGETS - targets.len() { fail updater.refused("Invalid fragment targets") }
+        let it = items.elems()
+        while it.next(items) is .Some(node) {
+            let key = updater.text_field(node, "targetKey")?
+            let name = updater.text_field(node, "fileName")?
+            let size = updater.number_field(node, "size")?
+            let hash = updater.digest(updater.text_field(node, "sha256")?)?
+            if targets.contains(key) { fail updater.refused("Duplicate update target") }
+            let path = updater.asset_name(name)?
+            let message = updater.signing_message(settings.sequence, version, key, size, hash)?
+            let target = updater.Target {
+                url: "${prefix}${path}", file_name: move name, size, sha256: move hash, signature: sign(message) ?? "",
+            }
+            targets.insert(move key, move target)
+        }
+    }
+    if targets.is_empty() { fail updater.refused("Manifest must contain at least one target") }
+    let notes = settings.notes.trim()
+    if notes.len() > 64 * 1024 { fail updater.refused("Release notes are too long") }
+    let body = write_manifest(settings.sequence, version, notes, targets)?
+    if body.len() > updater.MAX_JSON { fail updater.refused("Release metadata is too large") }
+    Output { body, count: targets.len() }
+}
+
+priv fn write_manifest(sequence: u64, version: str, notes: str, targets: std.BTreeMap<str, updater.Target>) -> str fails { updater.Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema", 1)
+    w.field_str("app", updater.APP)
+    w.field_str("artifact", updater.ARTIFACT)
+    w.field_str("channel", updater.CHANNEL)
+    w.field_u64("sequence", sequence)
+    w.key("release")
+    w.begin_object()
+    w.field_str("version", version)
+    w.field_u64("rollout_percent", 100)
+    if !notes.is_empty() { w.field_str("notes", notes) }
+    w.key("targets")
+    w.begin_object()
+    targets.for_each { key, target =>
+        w.key(key)
+        w.begin_object()
+        w.field_str("url", target.url)
+        w.field_u64("size", target.size)
+        w.field_str("sha256", target.sha256)
+        if !target.signature.is_empty() { w.field_str("signature", target.signature) }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let text = std.json.format_pretty(w.finish()) catch { std.json.Bad { .. } => fail updater.refused("Cannot serialize latest.json") }
+    "${text}\n"
+}
+
+/// Fragments can be nested in one folder per build job. Count all entries and depth, including unrelated files.
+pub fn fragments_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    let paths: Vec<str> = []
+    let remaining: u64 = 65_536
+    find_fragments(dir, 0, mut remaining, mut paths)?
+    if paths.is_empty() { fail updater.refused("No updater-fragment-*.json files found in ${dir}") }
+    paths.sort()
+    let result: Vec<str> = []
+    let bytes: u64 = 0
+    for path in paths {
+        let fragment = updater.metadata(path)?
+        bytes += fragment.len()
+        if bytes > 4 * updater.MAX_JSON { fail updater.refused("Too much updater fragment data") }
+        result.push(move fragment)
+    }
+    result
+}
+
+priv fn find_fragments(dir: str, depth: u64, mut left: u64, mut paths: Vec<str>) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    if depth > 32 { fail updater.refused("Too many nested fragment directories") }
+    if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail updater.refused("Expected a release fragment directory") }
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if !listing.invalid.is_empty() || listing.entries.len() > left { fail updater.refused("Invalid or oversized fragment directory") }
+    left -= listing.entries.len()
+    for e in listing.entries {
+        if e.kind is .Dir { find_fragments(updater.join(dir, e.name), depth+1, mut left, mut paths)? }
+        if e.kind is .File && e.name.starts_with("updater-fragment-") && e.name.ends_with(".json") {
+            if paths.len() >= updater.MAX_TARGETS { fail updater.refused("Too many updater fragments") }
+            paths.push(updater.join(dir, e.name))
+        }
+    }
+}

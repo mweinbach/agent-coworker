@@ -1,0 +1,61 @@
+namespace client
+
+test "startup accepts loopback only, credentials stay out of the URL and diagnostics" {
+    let peer = bootstrap(r#"{"type":"server_listening","wsUrl":"ws://127.0.0.1:2167/ws","browserAccessToken":"fake-token"}"#)?
+    assert peer.origin == "http://127.0.0.1:2167" && peer.token == "fake-token"
+    for bad in ["ws://localhost:80/ws","ws://127.0.0.1:65536/ws","ws://127.0.0.1:0/ws","ws://127.0.0.1:80@external:80/ws",
+        "ws://127.0.0.1:80/ws?x=1","wss://127.0.0.1:55/ws","ws://127.0.0.1:30/else","ws://127.0.0.1:１２/ws"] {
+        assert (try endpoint(bad,"")).is_err()
+    }
+    assert (try endpoint(peer.ws,"fake\r\nheader")).is_err()
+    assert (try bootstrap("{}")).is_err()
+    let line = r#"{"type":"server_listening","wsUrl":"malformed","browserAccessToken":"sensitive"}"#
+    for n in 0..=line.len() {
+        let .Err(e) = try bootstrap(line[0..n]) else { assert false; return }
+        assert !e.message.contains("sensitive")
+    }
+}
+
+test "text and numeric request ids remain distinct, including on reverse calls" {
+    let v = loose.object([("approved",loose.flag(false))])
+    for id in [protocol.FrameId.Text("007"),.Number(7)] {
+        let raw = request(id,"thread/read",v)
+        let .Request { id: found, method, .. } = decode(raw)? else { assert false; return }
+        assert found == id && method == "thread/read"
+        let reply = answer(id,v)
+        let .Answer { id: got, answer: .Ok(result) } = decode(reply)? else { assert false; return }
+        assert got == id && result == v
+        for n in 0..reply.len() { assert (try decode(reply[0..n])).is_err() }
+    }
+    for invalid in [r#"{"method":"x","id":false}"#,r#"{"id":"r","result":null,"error":{}}"#,"[]","not JSON"] {
+        assert (try decode(invalid)).is_err()
+    }
+}
+
+test "consumer cannot fill the queue forever or smuggle a different workspace endpoint" {
+    let worker = Worker.with_runtime(Runtime {})
+    defer worker.release()
+    assert worker.fetch("read","/cowork/fs/read?path=a%2Fb")
+    for bad in ["/cowork/fs/../rpc?path=one","http://else/cowork/fs/read?path=one","/cowork/fs/read?path=x\nHost:","/cowork/fs/read?path=x#frag","/cowork/fs/create-directory?path=one"] {
+        assert !worker.fetch("id",bad)
+    }
+    for i in 1..128 { assert worker.send("$i") }
+    assert !worker.send("full")
+    assert worker.poll().is_none()
+    worker.stop()
+    assert !worker.send("stopped")
+}
+
+test "launch failure signals Closed and releases the worker after joining" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let worker = Worker.with_runtime(Runtime {})
+        defer worker.release()
+        let options = Options { dir: "", url: "ws://bad" }
+        scope {
+            let task = fork { worker.run(options) }
+            task.join_ok()
+        }
+        assert worker.poll() is .Some(.Closed(msg)) && msg.contains("127.0.0.1")
+        assert worker.poll().is_none()
+    }
+}

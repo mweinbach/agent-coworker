@@ -1,0 +1,104 @@
+/// Bounded streaming tar.zst extraction. Never pass member paths to a command or a system archiver.
+namespace updater
+
+priv const STEP: u64 = 64 * 1024
+priv const MAX_WINDOW: u64 = 8 * 1024 * 1024
+
+/// Extract only into a new directory immediately below a trusted parent. No existing path, including
+/// an empty directory or a dangling link, is ever adopted. Partial output is removed on error.
+/// This checks the archive format. Desktop callers use Session.stage to authenticate it first.
+pub fn unpack(file: str, dir: str, prefix: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    errdefer { std.sys.Fs.remove_tree(dir) ?? () }
+    read_archive(file, .Some(dir.clone()), prefix)?
+}
+
+/// Reads and validates the entire archive including link destinations, without creating a file.
+pub fn inspect(file: str, prefix: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    read_archive(file, .None, prefix)?
+}
+
+priv struct Leaf {
+    path: str = "",
+    bytes: Vec<u8> = [],
+    offset: u64 = 0,
+    executable: bool = false,
+}
+
+priv fn Leaf.flush(mut leaf: Leaf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_chunk(leaf.path, leaf.offset, leaf.bytes, leaf.executable)?
+    leaf.offset += leaf.bytes.len()
+    leaf.bytes = []
+}
+
+/// The system's own file creation also rejects aliases. Links are deferred until all writes have
+/// finished and the complete link graph and footer have been checked.
+priv fn begin(dir: str, h: tar.Header) -> Leaf needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = join(dir, h.path)
+    if h.kind is .Directory {
+        std.sys.Fs.create_dir(path)?
+    }
+    if h.kind is .Regular { Leaf { path, executable: h.mode & 0o111 != 0 } } else { Leaf {} }
+}
+
+priv fn read_archive(file: str, dir: Option<str>, prefix: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_regular(file)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd)?
+    if length < 4 || length > MAX_PAYLOAD { fail refused("Invalid archive length") }
+    let zstd = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(MAX_EXPANDED, MAX_WINDOW))
+    let tape = tar.Reader.with_options(archive_options())
+    let index = Index.new(prefix)?
+    let leaf = Leaf {}
+    let packed = std.bytes.Bytes.new()
+    let (at, used) = (0u64, 0u64)
+    let last = false
+    loop {
+        match tape.next() catch { e => fail refused("Invalid update tar (${std.text.show(e)})") } {
+            .Entry { header } => {
+                let entry = header.clone()
+                if entry.kind is .Directory && entry.path.ends_with("/") {
+                    entry.path = entry.path[0..entry.path.len()-1].clone()
+                }
+                index.admit(entry)?
+                if dir is .Some(root) { leaf = begin(root,entry)? }
+            }
+            .Data { at: from, len } => if !leaf.path.is_empty() {
+                leaf.bytes.push_bytes(tape.buffer()[from..from+len])
+                if leaf.bytes.len() >= STEP * 2 { leaf.flush()? }
+            }
+            .EntryEnd => if !leaf.path.is_empty() && (leaf.offset == 0 || !leaf.bytes.is_empty()) { leaf.flush()? }
+            .NeedMore | .End => {
+                if last {
+                    tape.expect_end() catch { _ => fail refused("Incomplete tar or data after its end") }
+                    break
+                }
+                if used == packed.len() {
+                    packed.clear()
+                    used = 0
+                    let got = std.sys.Fs.read_at(fd, at, STEP, mut packed)?
+                    if got > length - at { fail refused("Archive grew during extraction") }
+                    if at == 0 && (got < 4 || !packed.view_of().starts_with(b"\x28\xb5\x2f\xfd")) { fail refused("Expected a Zstandard archive") }
+                    at += got
+                }
+                let result: Vec<u8> = []
+                if packed.is_empty() {
+                    if at != length { fail refused("Archive shortened during extraction") }
+                    let _ = zstd.finish_reuse(mut result) catch { _ => fail refused("Truncated Zstandard frame") }
+                    last = true
+                } else {
+                    let (took, produced) = zstd.push_bounded(packed.view_of()[used..packed.len()], 4 * STEP, mut result) catch {
+                        _ => fail refused("Corrupt or oversized Zstandard frame")
+                    }
+                    if took == 0 && produced == 0 { fail refused("Zstandard decoder stopped early") }
+                    used += took
+                }
+                if zstd.frames() > 1 { fail refused("More than one Zstandard frame in archive") }
+                tape.push(result)
+            }
+        }
+    }
+    if zstd.frames() != 1 { fail refused("Missing Zstandard frame") }
+    if dir is .Some(root) { index.write_links(root)? } else { index.validate()? }
+    index.stats
+}

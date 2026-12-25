@@ -1,0 +1,46 @@
+namespace cli
+
+test "Rust session state is compatible, workspace scoped, and never replaced on a bad read" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.join("home")?
+        let dir = tmp.join("workspace")?
+        let other = tmp.join("other")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(other)?
+        let files = Store.at(home)
+        assert files.lookup(dir).is_none()
+        files.remember(dir,"  t1  ")?
+        files.remember(other,"t2")?
+        files.remember(dir,"new")?
+        assert files.lookup(dir) == .Some("new")
+        assert files.lookup(other) == .Some("t2")
+        let previous = config.read_text_bounded(files.state, MAX_STATE)?
+        assert previous.contains("\"lastSessionByCwd\"")
+        assert previous.contains("\"version\":1")
+        let broken = r#"{"version":2,"lastSessionByCwd":{}}"#
+        config.write_text_atomic(files.state,broken,.Some(config.PRIVATE_FILE_MODE))?
+        assert files.lookup(other).is_none()
+        assert (try files.remember(dir,"overwrite")).is_err()
+        assert config.read_text_bounded(files.state,MAX_STATE)? == broken
+    }
+}
+
+test "history is bounded, private, and excludes credentials and control sequences" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.at(tmp.path())
+        for line in ["/help", "  /CONNECT local secret", "/connect x", "\x1b]hijack", r#"C:\dir\x"#] {
+            store.append(line)?
+        }
+        assert store.lines().lines == ["/help",r#"C:\dir\x"#]
+        let raw = config.read_text_bounded(store.history,MAX_STATE)?
+        assert raw.starts_with("#V2\n") && !raw.contains("secret")
+        let expected: Vec<str> = []
+        let history = History {}
+        for i in 0..560 { let _ = history.add("prompt $i"); if i >= 60 { expected.push("prompt $i") } }
+        assert read_history(history.to_text()).lines == expected
+    }
+}

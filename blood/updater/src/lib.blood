@@ -1,0 +1,30 @@
+/// Desktop updates, from a release feed and payloads supplied by the caller. The caller supplies the trusted
+/// Ed25519 public key out of band. Neither the feed nor an archive can choose a key or an installation path.
+///
+/// Different from Rust on purpose:
+/// - No downloader, subprocess, changes to a running installation or quit callback. A packaged build can check an
+///   offline feed and stage a signed update. Installation and rollback are confined to a fresh temporary tree.
+/// - Only Cowork's full schema 1 SHA-256 targets are accepted. A target signature does NOT cover the URL, release
+///   notes or rollout. Treat notes as plain text. Pin the release directory before resolving an asset locally.
+/// - Limit metadata, paths, counts, the zstd window and expanded tar bytes. Refuse duplicate JSON members,
+///   ambiguous file names and archive aliases. Never trust an executable mode beyond ordinary +x.
+/// - As elsewhere in the Blood port, std.crypto is pre-alpha and unaudited. Do not use this port to deploy updates.
+namespace updater
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+pub fn refused(message: str) -> Error { Error { message: message.clone() } }
+
+/// This upper limit also bounds the work of a signature check on an untrusted feed.
+pub const MAX_JSON: u64 = 512 * 1024
+pub const MAX_TARGETS: u64 = 128
+pub const MAX_PAYLOAD: u64 = 2 * 1024 * 1024 * 1024
+
+pub fn join(dir: str, leaf: str) -> str { std.path.join_in(std.path.host_flavor(), dir, leaf) }
+
+/// Read only a regular, final-component non-link. The directory is supplied by the caller.
+pub fn metadata(path: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_JSON)?
+    bytes.to_str() catch { std.Malformed { .. } => fail refused("Expected UTF-8 in ${path}") }
+}

@@ -73,7 +73,7 @@ test "setup views share native controls in wide and compact layouts without star
         let tree = accessibility_tree(w)
         assert semantic_ids_ok(w) && tree.contains("Review defaults")
         assert tree.contains("Default provider") && tree.contains("MCP servers") && tree.contains("Backups")
-        assert tree.contains("GPT-5.4") && tree.contains("OpenAI")
+        assert tree.contains("Default model")
         assert s.effects.len() == 1
     }
 }
@@ -259,20 +259,25 @@ test "setup controls dispatch their native click messages from compact and wide 
         let s = onboarding_project()
         s.signin_methods(std.json.Value.parse(r#"{"methods":{"anthropic":[{"id":"api_key","label":"API key","type":"api"}]}}"#)?)
         let w = ui.Scene.open<Msg>(4096,width,640.0)
-        let panel = ui.key("setup").child("provider-1")
-        setup_click(mut w,mut s,panel.child("summary").child("expand"),width)
+        let panel = ui.key("setup").child("providers").child("provider-1")
+        setup_click(mut w,mut s,panel.child("summary"),width)
         assert s.setup_models.expanded == "anthropic"
-        setup_click(mut w,mut s,panel.child("signin-0"),width)
+        setup_click(mut w,mut s,panel.child("details").child("signin-0"),width)
         assert s.challenge is .Some(c) && c.provider == "anthropic" && c.method == "api_key"
         assert s.effects.is_empty() && !s.setup_connected()
-        setup_click(mut w,mut s,panel.child("continue").child("cancel"),width)
+        setup_click(mut w,mut s,panel.child("details").child("continue").child("cancel"),width)
         assert s.challenge.is_none() && s.effects.is_empty() && s.setup_connected()
         let d = setup_read()
         let card = ui.key("setup").child("onboarding-defaults-card")
         let menu = card.child("model")
-        setup_click(mut w,mut d,menu.child("onboarding-default-model"),width)
-        assert d.setup_models.picker == .Model
-        setup_click(mut w,mut d,menu.child("options").child("model-1"),width)
+        let host = ui.FakeShell {}
+        w.invalidate()
+        let _ = w.step_with(d,mut host,ui.OutlineText {},draw_setup_fixture)
+        let .Some(r) = w.rect_of(menu.child("onboarding-default-model").child("action")) else { assert false; return }
+        assert r.x+r.w <= width+0.5
+        w.input_with(mut d,.Down { x: r.x+r.w*0.5, y: r.y+r.h*0.5 },draw_setup_fixture,on_scene)
+        assert d.popup.items.len() == 2 && d.popup.items[0].checked
+        d.act(.Popup(.Pick(1)))
         assert !d.setup_defaults_ready() && d.effects.len() == 2
         assert string(startup_patch(d),"model") == "gpt-5.4-mini"
     }

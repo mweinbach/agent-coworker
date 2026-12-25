@@ -111,7 +111,7 @@ test "the welcome and skip dialogs use real pointer controls, ignore clicks unde
         assert rect.w <= 520.0 && rect.h <= 648.0 && rect.x >= 0.0 && rect.y >= 0.0
         assert rect.x+rect.w <= width+0.5 && rect.y+rect.h <= height+0.5
         for key in ["next","back","not-now","keep","not-now","skip"] {
-            let id = footer.child(key)
+            let id = if key is "keep" | "skip" { in_window("setup-skip").child("place").child("card").child("footer").child(key) } else { footer.child(key) }
             let .Some(box) = scene.rect_of(id) else { assert false; return }
             let x = box.x+box.w/2.0
             let y = box.y+box.h/2.0

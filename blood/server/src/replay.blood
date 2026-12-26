@@ -85,6 +85,7 @@ fn signal(sticky: std.sync.Shared<std.sync.Mutex<Clients>>) {
 /// generation again. A gap closes this socket rather than reporting a new cursor as complete.
 fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool
     needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc } {
+    if !flush_files(c,home,mut peer,sticky) { return false }
     let .Some(news) = sticky.with_mutex({ mut clients => clients.news_for(peer) }) else { return true }
     for data in news.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
     peer.heard = news.heard

@@ -250,7 +250,7 @@ fn State.reread_open_files(mut s: State) {
     }
     if s.slides.is_open() { s.look_at_slides() }
     // The editor of workbooks looks at its file by itself.
-    else if !s.sheet.is_open() && s.file_shown() && !s.file_edited() && !s.browser.busy { s.fetch_file(s.preview.path.clone()) }
+    else if !s.sheet.is_open() && s.file_shown() && !s.file_edited() && !s.browser.busy { let _ = s.look_again(s.preview.path.clone()) }
 }
 
 fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, over: bool) {

@@ -228,8 +228,9 @@ fn mobile_poll(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Client
         return .None
     }
     if frame != .Some("") { return frame }
+    mobile_files(home,sticky,bridge,stream)
     let reader = bridge.with_mutex { mut b => b.reader(stream) }
-    let .Some(snapshot) = reader else { return frame }
+    let .Some(snapshot) = reader else { return bridge.with_mutex({ mut b => b.read_stream(stream,now) }) }
     let state = Peer { ready: true, agent_owner: snapshot.peer.agent_owner.clone(), muted: snapshot.peer.muted.clone() }
     let mail = agent_events(home,mut state,sticky)
     if !mail.is_empty() {

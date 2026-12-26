@@ -12,6 +12,8 @@ struct Listener {
     token: str,
     desktop: bool = false,
     version: str = "0.1.0",
+    /// Off for folders that are too large to watch.
+    watches_files: bool = true,
 }
 
 fn tokens(line: str, key: str) -> bool {

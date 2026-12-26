@@ -43,6 +43,18 @@ fn State.chat_named(mut s: State, id: str, title: str) {
     if s.chrome.renaming == "" { s.rename.set(title) }
 }
 
+/// Another window, a phone or an agent chose the model.
+fn State.model_changed(mut s: State, id: str, provider: str, model: str) {
+    if id == "" || provider == "" || provider.len() > 128 || model == "" || model.len() > 256 { return }
+    if s.chat_at(id) is .Some(at) { s.chats[at].provider = provider.clone(); s.chats[at].model = model.clone() }
+    if id != s.active || (provider == s.provider && model == s.model) { return }
+    // The efforts are settings of a provider.
+    if provider != s.provider { let _ = s.picker.efforts.remove(id) }
+    s.provider = provider.clone()
+    s.model = model.clone()
+    s.model_input.set(model)
+}
+
 fn chat_title(c: Chat) -> str { if c.title.trim_view().is_empty() { "Untitled chat" } else { c.title.clone() } }
 
 /// Whether a turn runs in this chat, which must end before the chat can go away.

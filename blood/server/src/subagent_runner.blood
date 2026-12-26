@@ -87,6 +87,7 @@ fn run_agent_job(home: harness.Home, ticket: AgentTicket, sticky: std.sync.Share
         job.record.data.execution_state = .Some(if result.interrupted { .Interrupted } else if result.success { .Completed } else { .Errored })
     }
     let ok = try harness.save_owned_turn(home,job,result,before)
+    tell_all(sticky,turn_backup_news(home,ticket.agent,ok.is_ok() && result.success && !result.interrupted,before))
     if ok.is_err() {
         // A failed save never authorizes a retry of a job with unknown external effects.
         if !ticket.root { job.record.data.execution_state = .Some(.Interrupted) }

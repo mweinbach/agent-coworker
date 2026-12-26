@@ -120,6 +120,7 @@ fn save_user_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Cli
     let report = output.clone()
     report.interrupted = report.interrupted || stopped
     let saved = (try harness.save_owned_turn(home,job,report,before)).is_ok()
+    let news = turn_backup_news(home,thread,saved && report.success && !report.interrupted,before)
     // The answer may be too large to save. Without it the thread still works.
     if !saved { saved = (try harness.save(home,job,harness.Finished { messages: [], text: "", success: false, interrupted: true })).is_ok() }
     sticky.with_mutex { mut clients =>
@@ -128,6 +129,7 @@ fn save_user_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Cli
             let turn = protocol.TurnCompletedTurn { id: job.id.clone(), status: "failed" }
             clients.say(thread,protocol.announce(.TurnCompleted(protocol.TurnCompletedNotice { thread_id: thread.clone(), turn })))
         }
+        clients.tell(news)
         clients.generation += 1
     }
 }

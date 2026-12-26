@@ -380,3 +380,13 @@ test "usage reports and replays never add stale or unscoped child totals" {
     s.usage_snapshot(example_usage_read("one",example_usage("one")))
     assert s.usage.root_chat && s.usage.recent.len() == 1 && !s.usage.stopped()
 }
+
+test "a model or plugin that another client changed shows here at once" {
+    let s = usage_state()
+    s.receive(r#"{"method":"cowork/session/configUpdated","params":{"type":"config_updated","sessionId":"one","config":{"provider":"google","model":"gemini-x","workingDirectory":"/Example"}}}"#)
+    assert s.provider == "google" && s.model == "gemini-x"
+    s.receive(r#"{"method":"cowork/session/configUpdated","params":{"type":"config_updated","sessionId":"two","config":{"provider":"openai","model":"else","workingDirectory":"/Example"}}}"#)
+    assert s.provider == "google" && s.model == "gemini-x"
+    s.receive(r#"{"method":"cowork/control/event","params":{"type":"plugins_catalog","sessionId":"w","catalog":{"plugins":[{"id":"dev","scope":"workspace","name":"Design","description":"Notes","enabled":true}],"availablePlugins":[]}}}"#)
+    assert s.extensions.plugins.len() == 1 && s.error == ""
+}

@@ -8,7 +8,7 @@ priv fn box_asks(mut s: State, words: str) {
 
 priv fn note_open() -> State {
     let s = fixture("scene")
-    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"plan.md"),std.bytes.of_str("# Plan\n\nPaint the <north> wall.")) })
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"plan.md"),std.bytes.of_str("# Plan\n\nPaint the \\<north> wall.")) })
     s.screen = .Preview
     s.active = "a"
     s.running = ""
@@ -38,7 +38,7 @@ test "a request goes to the chat with the file and the words that are selected i
     let sent = s.request_sent("turn/start")
     assert sent.contains("path=\"/Example/Launch notes/plan.md\" kind=\"markdown\"") && sent.contains("<selection>the &lt;north&gt; wall</selection>")
     let shown = sent_parts(sent)
-    assert shown.about == "plan.md" && shown.text == "“the <north> wall”\nMake this \"south\""
+    assert shown.about == "plan.md" && shown.text == "“the <north> wall”\n\nMake this \"south\""
     // The words stay until the server has them, and the draft of the chat isn't touched.
     assert s.waiting && s.ask.field.value != "" && s.screen == .Preview
     s.ask_answered(true)

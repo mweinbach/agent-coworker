@@ -78,7 +78,7 @@ layer Steered(home: Home, job: Job, sink: std.sync.Shared<std.sync.Mutex<Collect
     }
 
     fn show_todos(todos: Vec<protocol.Todo>) {
-        let rows = [std.json.Value.parse(wire.encode<protocol.Todo>(t)) catch { _ => std.json.Value.Null } for t in todos]
+        let rows = [std.json.Value.parse(wire.encode<protocol.Todo>(t)) catch { std.json.Bad { .. } => std.json.Value.Null } for t in todos]
         tool_core.Host.emit("todos",loose.object([("todos",loose.list(rows))]))
     }
 }

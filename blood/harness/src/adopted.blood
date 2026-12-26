@@ -48,8 +48,8 @@ fn message_turns(data: storage.SessionData) -> Vec<protocol.Turn> {
     found.0.turns.clone()
 }
 
-priv fn rust_line(now: str, id: str, role: str, text: str) -> std.json.Value {
-    loose.object([("id",loose.text(id)),("role",loose.text(role)),("createdAt",loose.text(now)),
+priv fn rust_line(now: str, id: str, by_user: bool, text: str) -> std.json.Value {
+    loose.object([("id",loose.text(id)),("role",loose.text(if by_user { "user" } else { "assistant" })),("createdAt",loose.text(now)),
         ("content",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(text))])]))])
 }
 
@@ -59,7 +59,7 @@ priv fn rust_chat(home: Home, state: Option<std.json.Value>) -> str needs { Disk
     let now = config.now_iso()
     let data = storage.SessionData {
         provider: .Openai, model: "local", title: "From Rust", working_directory: home.cwd.clone(), created_at: now.clone(), updated_at: now.clone(),
-        provider_state: state.clone(), messages: [rust_line(now,"m1","user","What is in the box?"),rust_line(now,"m2","assistant","A cat.")],
+        provider_state: state.clone(), messages: [rust_line(now,"m1",true,"What is in the box?"),rust_line(now,"m2",false,"A cat.")],
     }
     let id = fresh_id()?
     if (db.save_session(storage.SessionChange { session_id: id.clone(), event_type: "session.created", data },.Some(0)) catch { _ => fail busy() }).is_none() { fail busy() }

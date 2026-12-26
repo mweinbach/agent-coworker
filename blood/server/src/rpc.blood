@@ -248,6 +248,7 @@ priv fn unread_from(home: harness.Home, peer: Peer, thread: str) -> u64 needs { 
     harness.tail(home,thread) ?? 0
 }
 
+@derive(Copy)
 priv struct Start { before: u64, command: bool = false }
 
 priv fn activate(mut peer: Peer, mut clients: Clients, id: protocol.FrameId, work: harness.Job, how: Start) -> Vec<str> {

@@ -12,7 +12,7 @@ priv layer Asked(yes: bool, move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>
     fn approve_file(path: str, _reason: Option<str>) -> bool { seen.with_mutex({ mut s => s.push(path.clone()) }); yes }
     fn ask(questions: std.json.Value) -> Result<std.json.Value,str> {
         seen.with_mutex({ mut s => s.push(questions.encode()) })
-        if yes { .Ok(std.json.Value.parse(r#"{"answers":{"q1":"Blue","colour":"Blue"},"skipped":false}"#) catch { _ => std.json.Value.Null }) } else { .Err("Nobody is here.") }
+        if yes { .Ok(std.json.Value.parse(r#"{"answers":{"q1":"Blue","colour":"Blue"},"skipped":false}"#) catch { std.json.Bad { .. } => std.json.Value.Null }) } else { .Err("Nobody is here.") }
     }
     fn emit(_kind: str, _data: std.json.Value) {}
     fn stop_after_step() {}
@@ -22,7 +22,7 @@ priv layer Asked(yes: bool, move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>
 priv fn native(ctx: tool_core.Context, yes: bool, method: str, params: str) -> (bool,Vec<str>) needs { std.sys.Fs } {
     let seen = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move seen)
-    let ok = provide { Asked(yes,seen.share()) } { native_approves(ctx,method,std.json.Value.parse(params) catch { _ => std.json.Value.Null }) }
+    let ok = provide { Asked(yes,seen.share()) } { native_approves(ctx,method,std.json.Value.parse(params) catch { std.json.Bad { .. } => std.json.Value.Null }) }
     let asked = seen.with_mutex({ mut s => s.clone() })
     (ok,asked)
 }
@@ -129,8 +129,8 @@ test "answers go back in the form that each program reads" {
     provide { std.sys.Host } { in_folder({ _, ctx =>
         let seen = std.sync.Shared.new_mutex<Vec<str>>([])
         defer std.sync.Shared.release_mutex(move seen)
-        let claude_asks = std.json.Value.parse(r#"{"input":{"questions":[{"question":"Which colour?","header":"Colour","options":[{"label":"Blue","description":"Calm"},{"label":"Red"}]}]}}"#) catch { _ => .Null }
-        let codex_asks = std.json.Value.parse(r#"{"questions":[{"id":"colour","question":"Which colour?"}]}"#) catch { _ => .Null }
+        let claude_asks = std.json.Value.parse(r#"{"input":{"questions":[{"question":"Which colour?","header":"Colour","options":[{"label":"Blue","description":"Calm"},{"label":"Red"}]}]}}"#) catch { std.json.Bad { .. } => .Null }
+        let codex_asks = std.json.Value.parse(r#"{"questions":[{"id":"colour","question":"Which colour?"}]}"#) catch { std.json.Bad { .. } => .Null }
         provide { Asked(true,seen.share()) } {
             assert native_question(ctx,"claude/can_use_tool",claude_asks).encode() == r#"{"answers":{"Which colour?":"Blue"}}"#
             assert native_question(ctx,"item/tool/requestUserInput",codex_asks).encode() == r#"{"answers":{"colour":{"answers":["Blue"]}}}"#

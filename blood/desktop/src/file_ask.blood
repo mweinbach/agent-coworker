@@ -61,6 +61,8 @@ fn State.settle_ask(mut s: State) -> bool {
         return true
     }
     if s.link != .Open || s.waiting || s.starting || s.loading || s.reconnect { return false }
+    // Word does what it was told on its next turn. Typing and the save itself can still be ahead of us.
+    if s.word_open() && !s.word.todo.is_empty() { return false }
     if s.file_edited() || s.is_saving() { return s.save_before_ask() }
     let words = s.ask_message()
     s.ask.waits = false
@@ -196,7 +198,7 @@ fn ask_box(s: State, mut v: ui.View<Msg>, p: Paint) {
             })
             v.text_field("words",if s.running != "" { "Add to what it is doing…" } else { "Ask for a change to this file…" },s.ask.field,ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: ink, font: .Some(font(14.0,0)) }) { move change => .Rail(.Ask(.Type(move change))) }
             if ready { v.on_key(.Enter,ui.Mods {},.Rail(.Ask(.Send))) }
-            round(mut v,q,"send","arrow-up",if s.ask.waits && s.ask.saved { "Saving your changes first" } else { "Send request" },true,.Rail(.Ask(.Send)),ready)
+            round(mut v,q,"send","arrow-up",if s.ask.waits && s.ask.saved { "Saving your changes first" } else { "Send request" },.Rail(.Ask(.Send)),ready)
         }
     }
 }

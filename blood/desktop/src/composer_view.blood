@@ -44,10 +44,10 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
                 quiet(mut v,ground,"reconnect","Reconnect",.Reconnect)
             }
             if s.usage.stopped() { quiet(mut v,ground,"limits","Limits",.Settings(.Usage)) }
-            if s.running != "" { round(mut v,ground,"stop","square","Stop",false,.Interrupt,true) }
-            else if s.upload.request != "" { round(mut v,ground,"cancel-upload","square","Cancel send",false,.Interrupt,true) }
+            if s.running != "" { round(mut v,ground,"stop","square","Stop",.Interrupt,true) }
+            else if s.upload.request != "" { round(mut v,ground,"cancel-upload","square","Cancel send",.Interrupt,true) }
             if s.running != "" && ready && !compact { caption(mut v,"steer","Steer",ground.dim,13.0,1,false) }
-            if s.running == "" && s.upload.request == "" || ready { round(mut v,ground,"submit","arrow-up",send,true,.Send,ready) }
+            if s.running == "" && s.upload.request == "" || ready { round(mut v,ground,"submit","arrow-up",send,.Send,ready) }
         }
     }
     if landing && !found.is_empty() { suggestion_list(s,found,mut v,p) }
@@ -258,8 +258,9 @@ fn quiet(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
 }
 
 /// A round button. The strong one is for sending.
-fn round(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, strong: bool, move msg: Msg, on: bool) {
-    let filled = strong && on
+fn round(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, move msg: Msg, on: bool) {
+    // The one that sends stands out.
+    let filled = on && name == "arrow-up"
     let base = if filled { p.strong } else { p.tint(p.text,0.07) }
     let hover = if filled { p.strong_hover } else { p.tint(p.text,0.13) }
     let style = v.style(ui.Style { bg: .Some(base), hover_bg: .Some(hover), pressed_bg: .Some(base), radius: 14.0, font: font(0.0,0), pad: ui.Insets.zero() })

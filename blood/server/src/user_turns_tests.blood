@@ -10,6 +10,12 @@ priv fn put_live(clients: std.sync.Shared<std.sync.Mutex<Clients>>, job: harness
     clients.with_mutex { mut c => c.live.insert(job.record.session_id.clone(),Active { id: job.id.clone() }) }
 }
 
+/// Lets the other tasks run. False if the test is over.
+priv fn nap(ms: i64) -> bool needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(ms)) catch { std.tasks.Cancelled { .. } => return false }
+    true
+}
+
 test "one socket starts turns in two threads, and neither needs the socket" {
     provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("user-turns")?
@@ -72,10 +78,10 @@ test "tools that ask at the same time get one answer each, and stopping the turn
                     peer.watches[0].question = .Some(open.id.clone())
                     if decide(mut c,peer,open.id,.Ok(loose.text(open.frame))) { 1 } else { 0 }
                 }
-                std.tasks.sleep(std.time.millis(2)) catch { std.tasks.Cancelled { .. } => break }
+                if !nap(2) { break }
             }
             let three = fork { ask_watchers(ticket,clients,"three","frame-three") }
-            std.tasks.sleep(std.time.millis(30)) catch { std.tasks.Cancelled { .. } => {} }
+            let _ = nap(30)
             let stop = protocol.TurnInterruptParams { thread_id: thread.clone(), turn_id: .None, include_subagents: .None }
             assert clients.with_mutex({ mut c => interrupt(mut c,stop) })
             (one.join_ok(),two.join_ok(),three.join_ok())
@@ -152,7 +158,7 @@ test "a person's turn runs on the real harness without any socket" {
                         let workers = fork { agent_workers(home,clients) }
                         let until = std.sys.Clock.now()+20_000_000_000
                         while std.sys.Clock.now() < until && !clients.with_mutex({ mut c => c.live.is_empty() }) {
-                            std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => break }
+                            if !nap(10) { break }
                         }
                         workers.cancel()
                         model.join_ok()

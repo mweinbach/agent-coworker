@@ -139,7 +139,7 @@ fn handoff_card(mut v: ui.View<Msg>, p: Paint, h: Handoff, width: f32, open: Msg
 
 /// The options side by side. In a narrow pane the criterion stands above both values.
 priv fn criteria_table(mut v: ui.View<Msg>, p: Paint, h: Handoff, only: bool, width: f32) {
-    let (left,right) = h.options ?? ("First option","Second option")
+    let (left,right) = h.options.clone() ?? ("First option","Second option")
     let differences: u64 = 0
     for r in h.rows { if r.left != r.right { differences += 1 } }
     let frame = v.style(ui.Style { radius: 12.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })

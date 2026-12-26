@@ -154,7 +154,7 @@ priv fn Bench.rest(mut b: Bench, starts: std.sync.Channel<MacroStart>, news: std
 /// One turn of the app's loop.
 priv fn Bench.turn(mut b: Bench, starts: std.sync.Channel<MacroStart>, news: std.sync.Channel<MacroNews>) needs { std.sys.Clock } {
     provide { drawing_fonts.FontFiles.Nothing } { b.s.hear_macros(news) }
-    for order in std.mem.take(mut b.s.macros.orders) {
+    for order in move std.mem.take(mut b.s.macros.orders) {
         match move order {
             .Begin { from, has_events } => {
                 let inbox = std.sync.Shared.new(std.sync.Channel.unbounded<MacroInput>())

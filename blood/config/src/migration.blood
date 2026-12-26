@@ -258,6 +258,7 @@ priv fn io_text(kind: std.sys.IoKind, path: str) -> str {
     let why = match kind {
         .NotFound => "No such file or directory",
         .Denied => "Permission denied",
+        .NotPermitted => "Operation not permitted",
         .Exists => "File exists",
         .NotDir => "Not a directory",
         .IsDir => "Is a directory",

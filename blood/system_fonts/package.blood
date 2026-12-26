@@ -7,7 +7,7 @@ Package {
     caps: [.Fs]
     deps: [
         Dep { name: "drawing_fonts" }
-        Dep { name: "xml" }
+        Dep { name: "xml", source: .Blood }
     ]
     test_caps: [.Clock, .Env, .Fs, .Stdio]
     test_deps: [

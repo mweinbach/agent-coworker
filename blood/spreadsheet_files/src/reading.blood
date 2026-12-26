@@ -110,7 +110,7 @@ priv fn opens(path: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
         true
     } catch {
         std.sys.IoError { kind, .. } => match kind {
-            .Denied => false
+            .Denied | .NotPermitted => false
             .Other { code } => code != std.os.EROFS
             _ => true
         }

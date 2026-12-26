@@ -4,21 +4,21 @@
 namespace desktop
 
 /// A panel beside the page. It never goes past its place.
-priv const PANE: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.32, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.32, bounce: 0.0 } }
-priv const PANE_CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.30, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.30, bounce: 0.0 } }
+priv const PANE: motion.Token = motion.Token { enter: motion.Spring { duration: 0.32, bounce: 0.0 }, exit: motion.Spring { duration: 0.32, bounce: 0.0 } }
+priv const PANE_CALM: motion.Token = motion.Token { enter: motion.Spring { duration: 0.30, bounce: 0.0 }, exit: motion.Spring { duration: 0.30, bounce: 0.0 } }
 /// A panel over the page of a narrow window.
-priv const DRAWER: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.27, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.0 } }
-priv const DIALOG: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.20, bounce: 0.10 }, exit: ui.motion.Spring { duration: 0.11, bounce: 0.0 } }
-priv const DIALOG_CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.18, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.11, bounce: 0.0 } }
-priv const FOLD: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.22, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.22, bounce: 0.0 } }
-priv const FOLD_CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.18, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.0 } }
+priv const DRAWER: motion.Token = motion.Token { enter: motion.Spring { duration: 0.27, bounce: 0.0 }, exit: motion.Spring { duration: 0.18, bounce: 0.0 } }
+priv const DIALOG: motion.Token = motion.Token { enter: motion.Spring { duration: 0.20, bounce: 0.10 }, exit: motion.Spring { duration: 0.11, bounce: 0.0 } }
+priv const DIALOG_CALM: motion.Token = motion.Token { enter: motion.Spring { duration: 0.18, bounce: 0.0 }, exit: motion.Spring { duration: 0.11, bounce: 0.0 } }
+priv const FOLD: motion.Token = motion.Token { enter: motion.Spring { duration: 0.22, bounce: 0.0 }, exit: motion.Spring { duration: 0.22, bounce: 0.0 } }
+priv const FOLD_CALM: motion.Token = motion.Token { enter: motion.Spring { duration: 0.18, bounce: 0.0 }, exit: motion.Spring { duration: 0.18, bounce: 0.0 } }
 /// What leaves fades in this time.
-priv const LEAVING: ui.motion.Spring = ui.motion.Spring { duration: 0.10, bounce: 0.0 }
+priv const LEAVING: motion.Spring = motion.Spring { duration: 0.10, bounce: 0.0 }
 
 @derive(Copy)
 enum Moves { Pane, Drawer, Menu, Dialog, Fold }
 
-priv fn token(kind: Moves, lively: bool) -> ui.motion.Token {
+priv fn token(kind: Moves, lively: bool) -> motion.Token {
     match kind {
         .Pane => if lively { PANE } else { PANE_CALM }
         .Drawer => DRAWER

@@ -8,7 +8,7 @@ Package {
     deps: [
         Dep { name: "regex", caps: [] }
         Dep { name: "sheet_model" }
-        Dep { name: "xml" }
+        Dep { name: "xml", source: .Blood }
     ]
     test_caps: [.Fs, .Stdio]
     test_deps: [

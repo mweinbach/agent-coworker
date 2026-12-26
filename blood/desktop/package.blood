@@ -14,7 +14,7 @@ Package {
         Dep { name: "sheet_older" }
         Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
         Dep { name: "updater", caps: [.Fs] }
-        Dep { name: "svg" }
+        Dep { name: "svg", source: .Blood }
         Dep { name: "doc_edit" }
         Dep { name: "doc_files" }
         Dep { name: "doc_layout" }
@@ -52,6 +52,7 @@ Package {
         Dep { name: "markdown" }
         Dep { name: "native_shell", allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
         Dep { name: "protocol" }
         Dep { name: "wire" }
         Dep { name: "loose" }

@@ -108,9 +108,9 @@ priv struct MarkText { node: u64, row: u64, at: Option<u64> }
 
 /// Lets a press reach this file. The library names only controls that are under the pointer, and a node that takes
 /// input is one.
-fn takes_marks(mut v: ui.View<Msg>) { v.on_input() { move e => mark_event(move e) } }
+fn takes_marks(mut v: ui.View<Msg>) { v.on_input() { move e => mark_event(e) } }
 
-fn mark_event(move e: ui.InputEvent) -> ui.Reply<Msg> { mark_press(e,false) }
+fn mark_event(e: ui.InputEvent) -> ui.Reply<Msg> { mark_press(e,false) }
 
 /// The same for the lines of the message.
 fn takes_draft_marks(mut v: ui.View<Msg>) { v.on_input() { move e => mark_press(e,true) } }

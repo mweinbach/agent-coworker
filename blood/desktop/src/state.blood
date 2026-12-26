@@ -399,7 +399,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .ConfirmClose => if s.verifying_exit { s.quit = true }
         .KeepOpen => s.verifying_exit = false
         .ResolveTurn => { s.verifying_exit = false; s.screen = .Chat }
-        .Scroll(delta) => s.feed.pan(delta)
+        .Scroll(delta) => { s.chat.rolled = true; s.feed.pan(delta) }
         .Latest => { s.feed.follow = true; s.feed.settle() }
         .ToggleDetails => s.feed.expanded = !s.feed.expanded
         .OpenUrl(url) => if safe_link(url) { if s.screen is .Chat | .Preview { s.open_sheet(.Link(url)) } else { s.effects.push(.OpenUrl(url)) } }

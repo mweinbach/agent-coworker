@@ -72,7 +72,8 @@ fn rich_text(text: str) -> Vec<Block> { read_blocks(text,false) }
 
 /// `open` is for a text whose end is still being written.
 priv fn read_blocks(raw: str, open: bool) -> Vec<Block> {
-    let text = without_marks(raw)
+    let whole = without_marks(raw)
+    let text = if open { mended(whole) } else { move whole }
     let r = Reader {}
     let from: u64 = 0
     for part in display_math(text) {
@@ -334,14 +335,14 @@ priv fn Reader.literal(r: Reader, text: str) -> str {
 }
 
 /// How often the byte at `at` repeats.
-priv fn run_length(text: str, at: u64) -> u64 {
+fn run_length(text: str, at: u64) -> u64 {
     let end = at
     while end < text.len() && text.byte(end) == text.byte(at) { end += 1 }
     end-at
 }
 
 /// The end of the next run of exactly `n` backticks.
-priv fn closing_ticks(text: str, from: u64, n: u64) -> Option<u64> {
+fn closing_ticks(text: str, from: u64, n: u64) -> Option<u64> {
     let at = text.find_from("`",from) ?? text.len()
     while at < text.len() {
         let run = run_length(text,at)
@@ -426,7 +427,7 @@ fn settled_end(text: str, from: u64) -> u64 {
 }
 
 /// Whether a line is nothing but a closing fence.
-priv fn only_marks(line: str, fence: str) -> bool {
+fn only_marks(line: str, fence: str) -> bool {
     for b in std.bytes.of_str(line) { if b != fence.byte(0) { return false } }
     true
 }
@@ -434,10 +435,10 @@ priv fn only_marks(line: str, fence: str) -> bool {
 /// Reads what arrived since the last time. Only the block that is still open is read twice.
 fn Row.advance(mut row: Row) {
     if row.finalized { return }
-    let end = settled_end(row.text,row.preview_end)
+    let end = settled_end(row.text[..row.shown],row.preview_end)
     if end > row.preview_end {
         for b in rich_text(row.text[row.preview_end..end].clone()) { row.blocks.push(b.clone()) }
         row.preview_end = end
     }
-    row.tail = if row.preview_end < row.text.len() { read_blocks(row.text[row.preview_end..].clone(),true) } else { [] }
+    row.tail = if row.preview_end < row.shown { read_blocks(row.text[row.preview_end..row.shown].clone(),true) } else { [] }
 }

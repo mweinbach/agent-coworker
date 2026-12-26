@@ -1,0 +1,75 @@
+namespace desktop
+
+test "half-written Markdown shows no signs" {
+    let cases = [
+        ("It is **very impor","It is **very impor**"),
+        ("It is **very important*","It is **very important**"),
+        ("It is **","It is "),
+        ("Run `cargo te","Run `cargo te`"),
+        ("Run `","Run "),
+        ("a ~~gone","a ~~gone~~"),
+        ("***both","***both***"),
+        ("2 * 3 is snake_case_name","2 * 3 is snake_case_name"),
+        ("**done** and *so","**done** and *so*"),
+        ("See [the docs](https://exa","See the docs"),
+        ("See [the docs]","See the docs"),
+        ("See [the do","See the do"),
+        ("See [the docs](https://a.b) now","See [the docs](https://a.b) now"),
+        ("Look ![a cat](https://exa","Look "),
+        ("Known.\u{e200}cite\u{e202}turn0","Known."),
+        ("Words\n-","Words\n"),
+        ("Words\n==","Words\n"),
+        ("- one\n- **tw","- one\n- **tw**"),
+        ("- one\n2","- one\n"),
+        ("Before\n\n```u","Before\n\n"),
+        ("```js\nlet a = `x\n``","```js\nlet a = `x\n"),
+        ("```js\nlet **a","```js\nlet **a"),
+        ("| a | b |","" ),
+        ("| a | b |\n| --","" ),
+        ("| a | b |\n| -- | -- |\n| **x","| a | b |\n| -- | -- |\n| **x**"),
+        ("**one\n\ntwo","**one\n\ntwo"),
+        ("Montréal **caf\u{e9}","Montréal **caf\u{e9}**"),
+    ]
+    for (text,want) in cases { assert mended(text) == want }
+}
+
+test "every beginning of a text can be mended" {
+    let text = "# Plan\n\nA **bold *and* `code`** [link](https://a.b \"t\") é ~~x~~ \\*\n\n| a | b |\n|---|---|\n| 1 | `2` |\n\n1. one\n2. two\n\n```js\nx\n```\nEnd ![p](q) \u{e200}cite\u{e202}t0\u{e201}."
+    for i in 0..=text.len() {
+        if !text.is_char_boundary(i) { continue }
+        let m = mended(text[..i])
+        assert m.len() <= i+16
+    }
+    assert mended(text) == text
+}
+
+test "words of a running reply come in whole and evenly, and all at once when it ends" {
+    let f = Feed {}
+    let _ = f.pace(1000,true)
+    let text = "Some words arrive in one large piece, and they should not all jump onto the page together at once."
+    f.stream("t","m",.Agent,text)
+    assert f.rows[0].shown == 0
+    let last: u64 = 0
+    let steps: u64 = 0
+    for k in 1..60 {
+        if f.pace(1000+k*16,true) { steps += 1 }
+        let shown = f.rows[0].shown
+        assert shown >= last && shown-last < 40
+        assert shown == text.len() || shown == 0 || text.byte(shown) == ' '
+        last = shown
+    }
+    assert last == text.len() && steps > 5
+    f.stream("t","m",.Agent," Then more")
+    f.record("t","m",.Agent,"Cowork","$text Then more.","",true)
+    assert f.rows[0].finalized && f.rows[0].blocks.len() == 1
+    assert !f.pace(3000,true)
+}
+
+test "with reduced motion words show when they arrive" {
+    let f = Feed {}
+    let _ = f.pace(1000,true)
+    f.stream("t","m",.Agent,"One two")
+    assert f.pace(1016,false) && f.rows[0].shown == 7
+    f.stream("t","m",.Agent," three")
+    assert f.rows[0].shown == 13
+}

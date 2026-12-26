@@ -305,6 +305,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         s.beam(slot.session.scene,mut slot.sh)
         r.restore_slot(i,move slot)
     }
+    if s.pace(std.sys.Clock.now()/1_000_000) { dirty = true }
     let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || s.slides.wants_window() || s.sheet.needs_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }
@@ -325,6 +326,15 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     }
     r.restore_slot(i,move slot)
     dirty
+}
+
+/// What has to happen evenly: words that stream in, and a page that moves.
+priv fn State.pace(mut s: State, ms: u64) -> bool {
+    let _ = s.roll_on(ms)
+    let smooth = !s.pages.options.still
+    let changed = s.feed.pace(ms,smooth)
+    for h in mut s.helper { if h.feed.pace(ms,smooth) { changed = true } }
+    changed
 }
 
 /// What time changes: notices that go away, ages, and the days between messages.

@@ -164,6 +164,7 @@ fn chart_view(s: State, mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, widt
     if hidden == (1u64 << f.series.len())-1 { hidden = 0 }
     let index = std.num.min(look.index ?? count-1,count-1)
     let large = open.is_none()
+    let in_chat = !large && s.reading.is_none()
     v.col("figure",ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0,10.0) }) { mut v =>
         v.row("head",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 3.0 }) { mut v =>
             caption(mut v,"title",f.title,p.text,15.0,ui.FACE_SEMIBOLD,true)
@@ -180,8 +181,8 @@ fn chart_view(s: State, mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, widt
             }
         }
         chart_legend(mut v,p,f,key,index,look.pinned,hidden,width)
-        if kind == .Horizontal { sideways(mut v,p,f,key,look,index,hidden,width,if large { height } else { std.num.clamp(count.to_f32()*30.0,120.0,420.0) }) }
-        else { upright(mut v,p,f,key,look,kind,index,hidden,width,height,large) }
+        if kind == .Horizontal { sideways(mut v,p,f,key,look,index,hidden,width,if large { height } else { std.num.clamp(count.to_f32()*30.0,120.0,420.0) },in_chat) }
+        else { upright(mut v,p,f,key,look,kind,index,hidden,width,height,large,in_chat) }
         let hint = if look.pinned { "Click again to unpin" } else if !large { "" } else if kind == .Horizontal { "Hover or use ↑ ↓  ·  Click to pin" } else { "Hover or use ← →  ·  Click to pin" }
         if hint != "" { v.row("hint",ui.Box { justify: .End }) { mut v => caption(mut v,"words",hint,p.dim,12.0,0,false) } }
     }
@@ -263,7 +264,8 @@ priv fn described(f: Figure, index: u64, hidden: u64) -> str {
 }
 
 /// What the pointer and the arrow keys do in a plot. `along` is the share of the way through the categories.
-priv fn plot_event(e: ui.InputEvent, key: str, count: u64, look: ChartLook, index: u64, across: bool) -> ui.Reply<Msg> {
+priv fn plot_event(e: ui.InputEvent, key: str, count: u64, look: ChartLook, index: u64, across: bool, in_chat: bool) -> ui.Reply<Msg> {
+    if in_chat && e.kind is .Wheel { dy, .. } { return .Send(.Chat(.Roll(dy))) }
     let share = if across { e.y/std.num.max(1.0,e.rect.h) } else { e.x/std.num.max(1.0,e.rect.w) }
     let at = std.num.min(std.num.clamp(share*count.to_f32(),0.0,1000.0).to_u64(),count-1)
     let edit: ChartEdit = match e.kind {
@@ -283,7 +285,7 @@ priv fn plot_event(e: ui.InputEvent, key: str, count: u64, look: ChartLook, inde
     .Send(.Chat(.Chart(key.clone(),move edit)))
 }
 
-priv fn upright(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: ChartLook, kind: ChartKind, index: u64, hidden: u64, width: f32, height: f32, large: bool) {
+priv fn upright(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: ChartLook, kind: ChartKind, index: u64, hidden: u64, width: f32, height: f32, large: bool, in_chat: bool) {
     let (lo,hi) = f.bounds(kind,hidden)
     let count = f.labels.len()
     let w = std.num.max(40.0,width-64.0)
@@ -323,7 +325,7 @@ priv fn upright(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: ChartL
                         }
                     }
                 }
-                v.on_input { move e => plot_event(e,key,count,look,index,false) }
+                v.on_input { move e => plot_event(e,key,count,look,index,false,in_chat) }
                 v.describe(0,described(f,index,hidden))
                 category_labels(mut v,p,f,index,w,if large { 12 } else { 8 })
             }
@@ -443,7 +445,7 @@ priv fn curves(mut v: ui.View<Msg>, p: Paint, f: Figure, look: ChartLook, kind: 
 
 priv fn along(x: f64, lo: f64, hi: f64, w: f32) -> f32 { 4.0+(w-8.0)*((x-lo)/(hi-lo)).to_f32() }
 
-priv fn sideways(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: ChartLook, index: u64, hidden: u64, width: f32, height: f32) {
+priv fn sideways(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: ChartLook, index: u64, hidden: u64, width: f32, height: f32, in_chat: bool) {
     let (lo,hi) = f.bounds(.Bar,hidden)
     let count = f.labels.len()
     let most: f32 = 40.0
@@ -497,7 +499,7 @@ priv fn sideways(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: Chart
                     }
                 }
             }
-            v.on_input { move e => plot_event(e,key,count,look,index,true) }
+            v.on_input { move e => plot_event(e,key,count,look,index,true,in_chat) }
             v.describe(0,described(f,index,hidden))
             v.row("ticks",ui.Box { h: .Fixed { pt: 18.0 }, justify: .SpaceBetween, align: .Center }) { mut v =>
                 for i in 0..5 { caption(mut v,"tick-$i",tick_text(lo+(hi-lo)*i.to_f64()/4.0),p.dim,12.0,0,false) }

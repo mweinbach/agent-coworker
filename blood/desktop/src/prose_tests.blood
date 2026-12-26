@@ -32,9 +32,9 @@ test "equations in lines keep their signs, and prices and code stay as they are"
 
 test "an equation that is still being written shows as code" {
     let row = Row { role: .Agent, turn: "t", item: "i", text: "The mean is $$$$\\frac{a_1}{b" }
-    row.advance()
+    row.show_all()
     assert marked(row.tail[0].spans) == "The mean is [$$$$\\frac{a_1}{b]"
     row.text.push("}$$$$ now")
-    row.advance()
+    row.show_all()
     assert marked(row.tail[0].spans) == "The mean is <\\frac{a_1}{b}> now"
 }

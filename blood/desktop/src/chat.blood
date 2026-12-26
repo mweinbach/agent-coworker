@@ -13,8 +13,8 @@ fn chat(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
         if s.prompt is .Some(d) { decision_card(s,d,mut v,p,std.num.min(768.0,width-2.0*inset)) }
         composer(s,mut v,p,false,width,width-2.0*inset)
     }
-    // Selecting often begins beside the words.
-    takes_marks(mut v)
+    // Beside the messages and over a card the wheel moves the chat too, and selecting often begins there.
+    v.on_input() { move e => s.wheel_event(e) }
 }
 
 fn composer_key(landing: bool) -> ui.Id {

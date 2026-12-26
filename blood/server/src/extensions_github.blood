@@ -1,0 +1,324 @@
+/// Reads skills and plugins from public GitHub repositories. Every file comes from one commit, over plain
+/// HTTPS and without an account. What arrives is untrusted, and nothing in it runs here.
+namespace server
+
+const GITHUB_JSON_BYTES: u64 = 8 * 1024 * 1024
+const GITHUB_MANIFEST_BYTES: u64 = 2 * 1024 * 1024
+const GITHUB_FILES: u64 = 4_000
+const GITHUB_TIMEOUT_MS: u64 = 20_000
+const GITHUB_HEAD: str = "HEAD"
+
+bundle GitIo = { ExtensionIo, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+
+/// Where the user, a marketplace or an earlier installation says that an extension is.
+struct GitSource {
+    kind: protocol.SkillInstallPreviewSourceKind,
+    raw: str,
+    owner: str,
+    repo: str,
+    /// A branch, tag or commit. Without one it's the repository's default branch.
+    version: Option<str> = .None,
+    /// The folder in the repository, or "" for all of it.
+    folder: str = "",
+}
+
+fn GitSource.slug(s: GitSource) -> str { "${s.owner}/${s.repo}" }
+
+/// An address that leads to `folder` of the same repository and version again.
+fn GitSource.address(s: GitSource, folder: str) -> str {
+    if s.version.is_none() { return if folder == "" { "https://github.com/${s.slug()}" } else { "${s.slug()}/$folder" } }
+    let base = "https://github.com/${s.slug()}/tree/${(s.version ?? GITHUB_HEAD).replace("/","%2F")}"
+    if folder == "" { base } else { "$base/$folder" }
+}
+
+fn GitSource.shown(s: GitSource) -> str { if s.folder == "" { s.slug() } else { "${s.slug()}/${s.folder}" } }
+
+fn git_version(raw: str) -> bool {
+    if raw == "" || raw.len() > 256 || raw.contains("..") { return false }
+    for b in std.bytes.of_str(raw) { if b <= 32 || b == 127 || b is '\\' | '?' | '#' | '%' { return false } }
+    !raw.split("/").any({ part => part is "" | "." })
+}
+
+/// A path that stays below its folder on every system.
+fn git_path(raw: str) -> bool {
+    if raw == "" || raw.len() > 1024 { return false }
+    for b in std.bytes.of_str(raw) { if b < 32 || b == 127 || b is '\\' | ':' { return false } }
+    !raw.split("/").any({ part => part is "" | "." | ".." | ".git" })
+}
+
+priv fn bad_github(raw: str) -> protocol.Fault {
+    harness.invalid("“${raw.trim()}” isn't a GitHub repository. Use owner/repo or a link to a repository or folder on github.com.")
+}
+
+priv fn joined(parts: Vec<str>, from: u64) -> str {
+    if from >= parts.len() { "" } else { std.text.join(parts.slice(from,parts.len()),"/") }
+}
+
+/// A link to a file means its folder. One to a plugin's manifest means the plugin.
+priv fn linked_folder(path: str, file: bool) -> str {
+    let parts = [p.clone() for p in path.split("/") if p != ""]
+    let leaf = if file && !parts.is_empty() { parts[parts.len()-1].clone() } else { "plugin.json" }
+    if file && !parts.is_empty() { parts = parts.slice(0,parts.len()-1) }
+    if leaf == "plugin.json" && !parts.is_empty() && parts[parts.len()-1] is ".cowork-plugin" | ".codex-plugin" | ".claude-plugin" {
+        parts = parts.slice(0,parts.len()-1)
+    }
+    joined(parts,0)
+}
+
+/// None for what can only be a folder on this computer.
+fn GitSource.parse(input: str) -> Option<GitSource> fails { protocol.Fault } {
+    let raw = input.trim().clone()
+    if raw == "" || raw.len() > 4096 || raw.starts_with("/") || raw.starts_with(".") || raw.starts_with("~") || raw.contains("\\") { return .None }
+    let web = if raw.starts_with("https://") { raw[8..].clone() } else if raw.starts_with("http://") { raw[7..].clone() } else { "" }
+    let source = if web != "" { web_source(raw,web)? } else {
+        if raw.contains("://") { fail bad_github(raw) }
+        if !raw.contains("/") { return .None }
+        short_source(raw)?
+    }
+    if source.repo.ends_with(".git") { source.repo = source.repo[..(source.repo.len()-4)].clone() }
+    if !marketplace_segment(source.owner) || !marketplace_segment(source.repo) || source.folder != "" && !git_path(source.folder)
+        || source.version is .Some(v) && !git_version(v) { fail bad_github(raw) }
+    .Some(source)
+}
+
+/// `owner/repo/folder#branch`
+priv fn short_source(raw: str) -> GitSource fails { protocol.Fault } {
+    let (path,version): (str,Option<str>) = if (try raw.find("#")) is .Ok(at) { (raw[..at].clone(),.Some(raw[(at+1)..].clone())) } else { (raw.clone(),.None) }
+    let parts = path.split("/")
+    if parts.len() < 2 { fail bad_github(raw) }
+    GitSource { kind: .GithubShorthand, raw: raw.clone(), owner: parts[0].clone(), repo: parts[1].clone(), version, folder: joined(parts,2) }
+}
+
+priv fn web_source(raw: str, rest: str) -> GitSource fails { protocol.Fault } {
+    let clean = rest.clone()
+    for mark in ["?","#"] { if (try clean.find(mark)) is .Ok(at) { clean = clean[..at].clone() } }
+    let all = clean.split("/")
+    let host = std.text.ascii_lower_str(all[0])
+    let parts = [p.clone() for p in all.slice(1,all.len()) if p != ""]
+    if parts.len() < 2 { fail bad_github(raw) }
+    let out = GitSource { kind: .GithubRepo, raw: raw.clone(), owner: parts[0].clone(), repo: parts[1].clone() }
+    match host {
+        "github.com" | "www.github.com" => {
+            if parts.len() == 2 { return out }
+            if parts.len() < 4 || !(parts[2] is "tree" | "blob") { fail bad_github(raw) }
+            let file = parts[2] == "blob"
+            out.kind = if file { .GithubBlob } else { .GithubTree }
+            out.version = .Some(parts[3].replace("%2F","/").replace("%2f","/"))
+            out.folder = linked_folder(joined(parts,4),file)
+        }
+        "raw.githubusercontent.com" => {
+            if parts.len() < 4 { fail bad_github(raw) }
+            out.kind = .GithubRaw
+            out.version = .Some(parts[2].replace("%2F","/").replace("%2f","/"))
+            out.folder = linked_folder(joined(parts,3),true)
+        }
+        "skills.sh" | "www.skills.sh" => {
+            out.kind = .SkillsSh
+            if parts.len() > 2 { out.folder = "skills/${joined(parts,2)}" }
+        }
+        _ => fail bad_github(raw)
+    }
+    out
+}
+
+/// The servers to ask. Only the environment of the server's own process can change them.
+struct GitHub {
+    api: str = "https://api.github.com",
+    files: str = "https://raw.githubusercontent.com",
+    allowed: bool = true,
+    proxies: model_http.ProxySettings = model_http.ProxySettings.none(),
+}
+
+fn GitHub.of(env: std.sys.EnvMap) -> GitHub {
+    let g = GitHub { proxies: model_http.ProxySettings.from_env(env) }
+    let own = false
+    if env.get("COWORK_GITHUB_API_BASE_URL") is .Some(url) && git_base(url) is .Some(base) { g.api = base; own = true }
+    if env.get("COWORK_GITHUB_RAW_BASE_URL") is .Some(url) && git_base(url) is .Some(base) { g.files = base } else { own = false }
+    g.allowed = own || config_core.env_flag(env,"COWORK_RUNTIME_ALLOW_NETWORK") != .Some(false)
+    g
+}
+
+/// Another server in place of GitHub has to be on this computer.
+priv fn git_base(raw: str) -> Option<str> {
+    let text = raw.trim().clone()
+    while text.ends_with("/") { text = text[..(text.len()-1)].clone() }
+    let .Ok(url) = try std.url.parse(text) else { return .None }
+    if runtime_core.is_loopback(url) && url.scheme == "http" { .Some(text) } else { .None }
+}
+
+/// A file name in a URL. GitHub allows any character in one.
+priv fn url_path(path: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(path) {
+        if std.text.is_ascii_alnum(b) || b is '/' | '-' | '_' | '.' | '~' { out.push_byte(b & 127) }
+        else { out.push("%${std.text.ascii_upper_str(std.enc.hex_str([b]))}") }
+    }
+    out
+}
+
+priv fn GitHub.read(g: GitHub, url: str, most: u64, what: str) -> Vec<u8> needs { GitIo } fails { protocol.Fault } {
+    if !g.allowed { fail extension_error("Downloads are turned off for this server, so it can't reach GitHub.") }
+    let headers: Map<str,str> = Map.new()
+    headers.insert("User-Agent","cowork")
+    // The library follows a redirect only on the same server.
+    let ask = model_http.Ask { url: url.clone(), headers, headers_timeout_ms: GITHUB_TIMEOUT_MS, proxies: g.proxies.clone() }
+    let got = model_http.fetch(ask,most) catch { e => fail extension_error("Could not read $what from GitHub: ${e.message}") }
+    if got.is_ok() { return got.body }
+    fail extension_error(match got.status {
+        404 | 422 => "GitHub has no public $what. Check the name, and that the repository isn't private."
+        403 | 429 => "GitHub accepts no more requests from this network for now. Try again in an hour."
+        code => "GitHub answered with status $code for $what. Try again later."
+    })
+}
+
+priv fn GitHub.json(g: GitHub, url: str, what: str) -> std.json.Value needs { GitIo } fails { protocol.Fault } {
+    let body = g.read(url,GITHUB_JSON_BYTES,what)?
+    let text = std.bytes.to_str(body.view_of()) catch { _ => fail extension_error("GitHub sent an unreadable answer for $what.") }
+    std.json.Value.parse(text) catch { _ => fail extension_error("GitHub sent an unreadable answer for $what.") }
+}
+
+/// One text file as it is now in a branch, such as the manifest of a marketplace.
+fn GitHub.text(g: GitHub, slug: str, version: str, path: str) -> str needs { GitIo } fails { protocol.Fault } {
+    if !git_version(version) || !git_path(path) { fail harness.invalid("Invalid GitHub file.") }
+    let body = g.read("${g.files}/$slug/${version.replace("/","%2F")}/${url_path(path)}",GITHUB_MANIFEST_BYTES,"$path in $slug")?
+    std.bytes.to_str(body.view_of()) catch { _ => fail extension_error("$path in $slug isn't UTF-8 text.") }
+}
+
+/// What a request needs from the repository.
+enum GitPart {
+    /// Only what names and describes the extensions.
+    Listing,
+    /// All files of the extensions. With names, only of those skills.
+    Files(Vec<str>),
+}
+
+/// Extensions from GitHub in a private folder of this profile. The caller removes `folder`.
+struct GitCopy {
+    source: GitSource,
+    commit: str,
+    folder: str,
+    /// The folder that `source` names, in `folder`. Its name is that of the skill it may be.
+    root: str,
+    warnings: Vec<str> = [],
+}
+
+/// Where the extensions in a list of files are, each relative to the list and without those in another one.
+priv fn git_roots(paths: Vec<str>, kind: protocol.ImportListKind) -> Vec<str> {
+    let found: Vec<str> = []
+    for path in paths {
+        let parts = path.split("/")
+        let n = parts.len()
+        let depth = if kind is .Plugin {
+            if n < 2 || parts[n-1] != "plugin.json" || !(parts[n-2] is ".cowork-plugin" | ".codex-plugin" | ".claude-plugin") { continue }
+            n-2
+        } else {
+            if parts[n-1] != "SKILL.md" { continue }
+            n-1
+        }
+        if depth > 8 { continue }
+        let root = joined(parts.slice(0,depth),0)
+        if !found.contains(root) { found.push(root) }
+    }
+    [r.clone() for r in found if !found.any({ other => other != r && in_git_root(r,other) })]
+}
+
+priv fn in_git_root(path: str, root: str) -> bool { root == "" || path == root || path.starts_with("$root/") }
+
+priv fn is_git_listing(path: str, roots: Vec<str>, kind: protocol.ImportListKind) -> bool {
+    for root in roots {
+        let head = if root == "" { "" } else { "$root/" }
+        if kind is .Skill && path == "${head}SKILL.md" { return true }
+        if kind is .Plugin && (path == "${head}.cowork-plugin/plugin.json" || path == "${head}.codex-plugin/plugin.json" || path == "${head}.claude-plugin/plugin.json") { return true }
+    }
+    false
+}
+
+priv struct GitTree { commit: str, paths: Vec<str>, bytes: u64, links: u64 }
+
+/// The files below the folder of `s`, at the commit that its version means now.
+priv fn GitHub.tree(g: GitHub, s: GitSource) -> GitTree needs { GitIo } fails { protocol.Fault } {
+    let version = s.version ?? GITHUB_HEAD
+    let what = if s.version is .Some(v) { "${s.slug()} at $v" } else { s.slug() }
+    let found = g.json("${g.api}/repos/${s.slug()}/commits/${url_path(version).replace("/","%2F")}",what)?
+    let commit = ext_string(found,"sha") ?? ""
+    if !git_version(commit) || commit.contains("/") { fail extension_error("GitHub sent an unreadable answer for $what.") }
+    let doc = g.json("${g.api}/repos/${s.slug()}/git/trees/$commit?recursive=1",what)?
+    // A part of the list would install a part of a skill.
+    if loose.member(doc,"truncated") is .Some(v) && v.as_bool() == .Some(true) { fail extension_error("${s.slug()} has too many files to install from.") }
+    let out = GitTree { commit, paths: [], bytes: 0, links: 0 }
+    let head = if s.folder == "" { "" } else { "${s.folder}/" }
+    for item in loose.items_of(loose.member(doc,"tree") ?? .Null) {
+        let path = loose.string_at(item,"path") ?? ""
+        if !path.starts_with(head) || loose.string_at(item,"type") != .Some("blob") { continue }
+        let rel = path[head.len()..].clone()
+        if !git_path(rel) || rel.split("/").any({ part => skip_extension_folder(part) }) { continue }
+        // GitHub sends the target of a symbolic link as if it were the file.
+        if loose.string_at(item,"mode") == .Some("120000") { out.links += 1; continue }
+        out.paths.push(rel)
+    }
+    if out.paths.is_empty() { fail extension_error("GitHub has no files in ${s.shown()}.") }
+    out
+}
+
+/// The folder name of one root; the top of the copy has the name `leaf`.
+priv fn git_root_name(root: str, leaf: str) -> str {
+    if root == "" { return leaf.clone() }
+    let parts = root.split("/")
+    joined(parts,parts.len()-1)
+}
+
+/// Downloads the extensions of one kind that `s` names.
+fn GitHub.fetch_copy(g: GitHub, home: harness.Home, s: GitSource, kind: protocol.ImportListKind, part: GitPart) -> GitCopy
+    needs { GitIo } fails { protocol.Fault } {
+    let tree = g.tree(s)?
+    let roots = git_roots(tree.paths,kind)
+    if roots.is_empty() {
+        fail extension_error(if kind is .Plugin { "There is no plugin in ${s.shown()}." } else { "There is no skill in ${s.shown()}." })
+    }
+    let leaf = if s.folder == "" { s.repo.clone() } else { joined(s.folder.split("/"),s.folder.split("/").len()-1) }
+    let paths: Vec<str> = []
+    match part {
+        .Listing => { for p in tree.paths { if is_git_listing(p,roots,kind) { paths.push(p.clone()) } } }
+        .Files(names) => {
+            // A skill has the name of its folder.
+            let wanted = [r.clone() for r in roots if names.is_empty() || names.contains(git_root_name(r,leaf))]
+            for p in tree.paths { if wanted.any({ r => in_git_root(p,r) }) { paths.push(p.clone()) } }
+            if paths.is_empty() { fail harness.invalid("The selected skill isn't in ${s.shown()}.") }
+        }
+    }
+    if paths.len() > GITHUB_FILES { fail extension_error("${s.shown()} has more than $GITHUB_FILES files. Choose one of its folders.") }
+    let folder = config.join(home.root,"cache/github-${harness.fresh_id()?}")
+    if !config.is_confined_below(home.root,folder) { fail extension_error("Invalid Cowork cache folder.") }
+    let out = GitCopy { source: s.clone(), commit: tree.commit.clone(), folder, root: config.join(folder,leaf) }
+    if tree.links > 0 { out.warnings.push("Left out ${tree.links} symbolic links, which can't be installed.") }
+    errdefer drop_git_copy(out)
+    let failed = std.sync.Mutex.new<Option<protocol.Fault>>(.None)
+    let total = std.sync.Atomic.new<u64>(0)
+    let at = "${g.files}/${s.slug()}/${tree.commit}"
+    let head = if s.folder == "" { "" } else { "${s.folder}/" }
+    std.tasks.par_for(paths) { rel =>
+        if failed.with({ mut f => f.is_some() }) || std.tasks.scope_cancelled() { return }
+        let saved = try {
+            let data = g.read("$at/${url_path("$head$rel")}",MAX_PACKAGE_FILE,"$head$rel in ${s.slug()}")?
+            if total.fetch_add(data.len(),.AcqRel) + data.len() > MAX_PACKAGE_BYTES { fail extension_error("${s.shown()} is larger than 64 MB. Choose one of its folders.") }
+            save_git_file(out.root,rel,data.view_of())?
+        }
+        if saved is .Err(e) { failed.with { mut f => f = .Some(e.clone()) } }
+    }
+    let problem = std.sync.Mutex.into_inner(move failed)
+    if problem is .Some(e) { fail e.clone() }
+    if std.tasks.scope_cancelled() { fail extension_error("The download was stopped.") }
+    out
+}
+
+priv fn save_git_file(root: str, rel: str, data: [u8]) needs { std.sys.Fs } fails { protocol.Fault } {
+    let file = config.join(root,rel)
+    let dir = std.path.parent_in(std.path.host_flavor(),file) catch { _ => fail harness.busy() }
+    if !config.is_inside(root,file) { fail extension_error("Invalid path in the repository.") }
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail extension_error("Could not save the download.") }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file),.CreateNew,config.PRIVATE_FILE_MODE) catch { _ => fail extension_error("Could not save the download.") }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data) catch { _ => fail extension_error("Could not save the download.") }
+}
+
+fn drop_git_copy(copy: GitCopy) needs { std.sys.Fs } { std.sys.Fs.remove_tree(copy.folder) ?? () }

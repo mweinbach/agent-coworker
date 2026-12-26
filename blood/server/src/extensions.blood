@@ -6,6 +6,10 @@ struct Extensions {
     home: harness.Home,
     cfg: config.AgentConfig,
     id: str,
+    /// What this request downloaded from GitHub, in place of a folder in the workspace.
+    copy: Option<GitCopy> = .None,
+    /// Why a marketplace could not be read just now, by its id.
+    problems: std.BTreeMap<str,str> = std.BTreeMap.new(),
 }
 
 fn extension_config(home: harness.Home) -> config.AgentConfig needs { std.sys.Fs, std.sys.Clock } fails { protocol.Fault } {

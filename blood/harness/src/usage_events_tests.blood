@@ -1,0 +1,71 @@
+/// A fake model on loopback. The amounts are the bundled Sonnet prices for its few tokens.
+namespace harness
+
+priv layer Watched(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Delivery {
+    fn publish(method: str, frame: str) -> bool {
+        if method.starts_with("cowork/session/") || frame.contains("reaches its limit") {
+            seen.with_mutex { mut all => all.push(frame.clone()) }
+        }
+        true
+    }
+}
+
+priv struct WatchedTurn { done: Finished, id: str, thread: str, seen: Vec<std.json.Value> }
+
+priv fn budget_turn(warn: Option<f64>, stop: Option<f64>) -> WatchedTurn
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks, tool_files.FileSys, tool_core.Host, sandbox.SandboxSys }
+    fails { protocol.Fault } {
+    let tmp = std.r#test.TempDir.with_prefix("harness-usage") catch { _ => fail busy() }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let server = model_http.Loopback.open() catch { _ => fail busy() }
+    defer model_http.Loopback.close(move server)
+    let url = "http://127.0.0.1:${server.port}/v1"
+    let h = Home { cwd: tmp.path(), root: tmp.path(), provider: .Anthropic, model: "claude-sonnet-4-6", endpoint: .Some(url) }
+    std.sys.Fs.write(config.join(h.cwd,"sample.txt"),b"some text") catch { _ => fail busy() }
+    let p = runtime_input(h)?
+    let _ = route(h,.SessionUsageBudgetSet(protocol.SessionUsageBudgetSetParams {
+        thread_id: p.thread_id.clone(), warn_at_usd: .Some(warn), stop_at_usd: .Some(stop),
+    }))?
+    let job = reserve(h,p)?
+    let kept = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move kept)
+    let (out,_) = provide { Watched(kept) } { watched_step(h,job,[anthropic_response(true),anthropic_response(false)],server) }
+    let frames = kept.with_mutex { mut all => std.mem.take(mut all) }
+    let seen: Vec<std.json.Value> = []
+    for f in frames { seen.push(std.json.Value.parse(f) catch { _ => fail busy() }) }
+    WatchedTurn { done: out?.result.clone(), id: job.id.clone(), thread: p.thread_id.clone(), seen }
+}
+
+priv fn WatchedTurn.methods(t: WatchedTurn) -> Vec<str> { [loose.string_at(f,"method") ?? "" for f in t.seen] }
+
+priv fn WatchedTurn.params(t: WatchedTurn, at: u64) -> std.json.Value { loose.member(t.seen[at],"params") ?? .Null }
+
+test "a turn sends its totals after every model call and warns once, after the totals that reach the limit" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let t = budget_turn(.Some(0.00005),.None)?
+        assert t.done.success
+        assert t.methods() == [
+            "cowork/session/usage","cowork/session/usage","cowork/session/budgetWarning","cowork/session/turnUsage","cowork/session/usage",
+        ]
+        for i in 0..5 { assert loose.string_at(t.params(i),"sessionId") == .Some(t.thread.clone()) }
+        let .Ok(first) = try wire.decode<protocol.SessionUsageNotice>(t.params(0)) else { assert false; return }
+        assert first.usage is .Some(u) && u.total_tokens == 5 && !u.budget_status.warning_triggered
+        let .Ok(warned) = try wire.decode<protocol.SessionBudgetWarningNotice>(t.params(2)) else { assert false; return }
+        assert warned.threshold_usd == .Some(0.00005) && (warned.current_cost_usd ?? 0.0) >= 0.00005 && warned.severity == .Some(.Warning)
+        let .Ok(whole) = try wire.decode<protocol.SessionTurnUsageNotice>(t.params(3)) else { assert false; return }
+        assert whole.turn_id == t.id
+        assert whole.usage is .Some(u) && u.total_tokens == 10 && u.estimated_cost_usd.is_some()
+    }
+}
+
+test "the hard limit stops the turn and the chat says why" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let t = budget_turn(.None,.Some(0.00001))?
+        assert !t.done.success && t.done.usage is .Some(u) && u.total_tokens == 5
+        let names = t.methods()
+        assert names[0] == "cowork/session/usage" && names[1] == "cowork/session/budgetExceeded"
+        assert loose.string_at(t.params(1),"severity") == .Some("error")
+        assert t.seen.any({ f => f.encode().contains("reaches its limit") })
+        assert names[names.len()-2] == "cowork/session/turnUsage" && names[names.len()-1] == "cowork/session/usage"
+    }
+}

@@ -1,0 +1,40 @@
+/// Live usage and budget notices for one running turn. They are snapshots for the open window. The
+/// session row keeps the totals, so the journal does not repeat them.
+namespace harness
+
+/// The totals first, then the limits this charge reached. A client clears its old warning when new
+/// totals arrive, so a warning sent before them would vanish.
+fn usage_notices(thread: str, costs: inference.CostTracker, reached: [inference.BudgetAlert]) -> Vec<protocol.Notice> {
+    let out: Vec<protocol.Notice> = [usage_notice(thread,costs)]
+    for a in reached {
+        let (now,limit,message) = (Option.Some(a.cost_usd),Option.Some(a.limit_usd),a.message())
+        out.push(if a.stops {
+            protocol.Notice.SessionBudgetExceeded(protocol.SessionBudgetExceededNotice {
+                session_id: .Some(thread.clone()), current_cost_usd: now, threshold_usd: limit, message, severity: .Some(.Error),
+            })
+        } else {
+            protocol.Notice.SessionBudgetWarning(protocol.SessionBudgetWarningNotice {
+                session_id: .Some(thread.clone()), current_cost_usd: now, threshold_usd: limit, message, severity: .Some(.Warning),
+            })
+        })
+    }
+    out
+}
+
+/// Only the newest turns travel with an update. The totals still count every turn.
+pub fn usage_notice(thread: str, costs: inference.CostTracker) -> protocol.Notice {
+    .SessionUsage(protocol.SessionUsageNotice {
+        session_id: .Some(thread.clone()), usage: .Some(costs.recent(inference.RECENT_TURNS)),
+    })
+}
+
+/// What this turn used, over all of its model calls. None if it never reached a model.
+fn turn_usage_notice(thread: str, turn: str, costs: inference.CostTracker) -> Option<protocol.Notice> {
+    let rows = costs.recent(1).turns
+    if rows.is_empty() || rows[0].turn_id != turn { return .None }
+    let used = rows[0].usage.clone()
+    used.estimated_cost_usd = rows[0].estimated_cost_usd
+    .Some(.SessionTurnUsage(protocol.SessionTurnUsageNotice {
+        session_id: .Some(thread.clone()), turn_id: turn.clone(), usage: .Some(used),
+    }))
+}

@@ -1,0 +1,213 @@
+/// A small GitHub on loopback, with one repository. No test here reaches the internet.
+namespace server
+
+priv const FIRST: str = "1111111111111111111111111111111111111111"
+priv const SECOND: str = "2222222222222222222222222222222222222222"
+
+priv fn parsed(raw: str) -> str {
+    let .Ok(found) = try GitSource.parse(raw) else { return "refused" }
+    let .Some(s) = found else { return "local" }
+    "${s.slug()} ${s.version ?? "-"} ${if s.folder == "" { "-" } else { s.folder }}"
+}
+
+test "GitHub addresses name one repository, version and folder" {
+    for (raw,want) in [
+        ("acme/tools","acme/tools - -"),
+        ("acme/tools.git","acme/tools - -"),
+        ("acme/tools/skills/one#release/2","acme/tools release/2 skills/one"),
+        (" https://github.com/acme/tools ","acme/tools - -"),
+        ("https://www.github.com/acme/tools.git/","acme/tools - -"),
+        ("https://github.com/acme/tools/tree/main/skills/one?tab=readme#top","acme/tools main skills/one"),
+        ("https://github.com/acme/tools/tree/release%2F2/skills/one","acme/tools release/2 skills/one"),
+        ("https://github.com/acme/tools/blob/main/skills/one/SKILL.md","acme/tools main skills/one"),
+        ("https://github.com/acme/tools/blob/main/plugins/kit/.cowork-plugin/plugin.json","acme/tools main plugins/kit"),
+        ("https://github.com/acme/tools/tree/main/plugins/kit/.claude-plugin","acme/tools main plugins/kit"),
+        ("https://raw.githubusercontent.com/acme/tools/v1/skills/one/SKILL.md","acme/tools v1 skills/one"),
+        ("https://skills.sh/acme/tools/one","acme/tools - skills/one"),
+        ("samples","local"), ("./acme/tools","local"), ("/acme/tools","local"), ("~/acme/tools","local"),
+        ("https://github.com/acme","refused"), ("https://github.com/acme/tools/issues/1","refused"),
+        ("https://github.com.evil.example/acme/tools","refused"), ("https://user@github.com/acme/tools","refused"),
+        ("git://github.com/acme/tools","refused"), ("acme/../tools","refused"), ("acme/tools/../../other","refused"),
+        ("acme/tools#a..b","refused"), ("acme/tools#a b","refused"), ("https://github.com/acme/tools/tree/main/a/%2e%2e/../b","refused"),
+    ] {
+        let got = parsed(raw)
+        assert "$raw: $got" == "$raw: $want"
+    }
+    for raw in ["acme/tools","acme/tools/skills/one","https://github.com/acme/tools/tree/release%2F2/skills/one","https://github.com/acme/tools/tree/v1"] {
+        let .Ok(.Some(s)) = try GitSource.parse(raw) else { assert false; return }
+        assert parsed(s.address(s.folder)) == parsed(raw)
+    }
+}
+
+test "only this computer can stand in for GitHub" {
+    let env = std.sys.EnvMap.empty()
+    env = runtime_core.with(env,"COWORK_RUNTIME_ALLOW_NETWORK","0")
+    assert !GitHub.of(env).allowed && GitHub.of(std.sys.EnvMap.empty()).allowed
+    env = runtime_core.with(env,"COWORK_GITHUB_API_BASE_URL","https://evil.example")
+    env = runtime_core.with(env,"COWORK_GITHUB_RAW_BASE_URL","http://127.0.0.1:9/")
+    assert GitHub.of(env).api == "https://api.github.com" && GitHub.of(env).files == "http://127.0.0.1:9" && !GitHub.of(env).allowed
+}
+
+/// The files of the repository at each of its commits.
+priv fn repository(commit: str) -> Vec<(str,str)> {
+    let word = if commit == FIRST { "First" } else { "Second" }
+    [
+        ("README.md","Hello"),
+        ("skills/one/SKILL.md",sample_skill("one","$word version")),
+        ("skills/one/ref/a file.txt","Notes"),
+        ("skills/two/SKILL.md",sample_skill("two","Another")),
+        ("plugins/kit/.claude-plugin/plugin.json","{\"name\":\"kit\",\"description\":\"$word kit\",\"commands\":[\"x\"]}"),
+        ("plugins/kit/skills/three/SKILL.md",sample_skill("three","In a plugin")),
+        (".agents/plugins/marketplace.json",r#"{"displayName":"Acme store","plugins":[{"name":"kit"}],"skills":[{"name":"one"}]}"#),
+    ]
+}
+
+priv struct FakeGit { asked: Vec<str>, now: str, truncated: bool = false }
+
+priv fn answer_git(mut c: model_http.Caller, state: std.sync.Mutex<FakeGit>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(.Some(req)) = try c.head() else { return }
+    let path = req.path.clone()
+    let (now,cut) = state.with { mut s => s.asked.push(path.clone()); (s.now.clone(),s.truncated) }
+    let json = [("content-type","application/json")]
+    if path is "/repos/acme/tools/commits/HEAD" | "/repos/acme/tools/commits/main" { c.answer(200,json,std.bytes.of_str("{\"sha\":\"$now\"}")); return }
+    for commit in [FIRST,SECOND] {
+        if path.starts_with("/repos/acme/tools/git/trees/$commit") {
+            let rows: Vec<std.json.Value> = [loose.object([("path",loose.text("skills/one/link.md")),("mode",loose.text("120000")),("type",loose.text("blob"))])]
+            for (name,_) in repository(commit) { rows.push(loose.object([("path",loose.text(name)),("mode",loose.text("100644")),("type",loose.text("blob"))])) }
+            c.answer(200,json,std.bytes.of_str(loose.object([("tree",loose.list(rows)),("truncated",loose.flag(cut))]).encode()))
+            return
+        }
+    }
+    for (name,text) in repository(now) {
+        for version in [now.clone(),"main"] {
+            if path == "/acme/tools/$version/${name.replace(" ","%20")}" { c.answer(200,[],std.bytes.of_str(text)); return }
+        }
+    }
+    c.answer(404,[],b"")
+}
+
+priv fn git_reply(home: harness.Home, method: str, params: str, env: std.sys.EnvMap) -> protocol.Reply needs { GitIo } fails { protocol.Fault } {
+    let request = extension_request(method,params)?
+    if github_route(home,request,env)? is .Some(r) { return r }
+    extensions_route(home,request)? ?? fail harness.invalid("Unhandled extension method.")
+}
+
+priv fn cached_copies(home: harness.Home) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(config.join(home.root,"cache")) ?? [] { if e.name.starts_with("github-") { n += 1 } }
+    n
+}
+
+@inline
+priv fn with_fake_git(check: |harness.Home, std.sys.EnvMap, std.sync.Mutex<FakeGit>| -> Result<(),protocol.Fault>) -> Result<(),protocol.Fault>
+    needs { GitIo, std.sys.Env } {
+    let .Ok(tmp) = try std.r#test.TempDir.with_prefix("ext-github") else { return .Err(harness.busy()) }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let .Ok(home) = try test_workspace(tmp.path()) else { return .Err(harness.busy()) }
+    let .Ok(server) = try model_http.Loopback.open() else { return .Err(harness.busy()) }
+    defer model_http.Loopback.close(move server)
+    let base = "http://127.0.0.1:${server.port}"
+    let env = runtime_core.with(std.sys.EnvMap.empty(),"COWORK_GITHUB_API_BASE_URL",base)
+    env = runtime_core.with(env,"COWORK_GITHUB_RAW_BASE_URL",base)
+    let state = std.sync.Mutex.new(FakeGit { asked: [], now: FIRST.clone() })
+    let out = scope {
+        let there = fork { server.serve() { mut c => answer_git(mut c,state) } }
+        let out = check(home,env,state)
+        there.cancel()
+        out
+    }
+    let _ = std.sync.Mutex.into_inner(move state)
+    out
+}
+
+test "a skill installs from GitHub, stays on its branch and updates to the next commit" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost, std.tasks.PoolTasks, model_http.AppleTlsSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let done = with_fake_git { home, env, state => try {
+                let .SkillsInstallPreview(p) = git_reply(home,"skills/install/preview",r#"{"sourceInput":"acme/tools/skills","targetScope":"project"}"#,env)? else { fail harness.busy() }
+                let shown = p.event.preview
+                assert shown.candidates.len() == 2 && shown.candidates[0].name == "one" && shown.candidates[0].relative_root_path == "one"
+                assert shown.source.kind is .GithubShorthand && shown.source.repo == .Some("acme/tools") && shown.source.local_path.is_none()
+                assert shown.warnings.len() == 1
+                // A preview needs no more than what describes the skills.
+                assert !state.with({ mut s => s.asked.any({ a => a.ends_with(".txt") || a.contains("plugin") }) })
+
+                let .SkillsInstall(saved) = git_reply(home,"skills/install",r#"{"sourceInput":"acme/tools/skills","targetScope":"project","selectedSkillNames":["one"],"overwrite":false}"#,env)? else { fail harness.busy() }
+                let row = saved.event.catalog.effective_skills[0]
+                assert saved.event.catalog.installations.len() == 1 && row.description == "First version"
+                let .Some(o) = row.origin else { assert false; return .Err(harness.busy()) }
+                assert o.kind is .Github && o.commit_sha == .Some(FIRST.clone()) && o.ref == .Some("HEAD") && o.subdir == .Some("skills/one")
+                assert extension_file(config.join(row.root_dir,"ref/a file.txt"))
+                assert !state.with({ mut s => s.asked.any({ a => a.contains(FIRST) && a.contains("/two/") && a.contains("ref") }) })
+
+                let id = loose.object([("installationId",loose.text(row.installation_id))]).encode()
+                let .SkillsInstallationCheckUpdate(same) = git_reply(home,"skills/installation/checkUpdate",id,env)? else { fail harness.busy() }
+                assert !same.event.result.can_update
+                state.with { mut s => s.now = SECOND.clone() }
+                let .SkillsInstallationCheckUpdate(newer) = git_reply(home,"skills/installation/checkUpdate",id,env)? else { fail harness.busy() }
+                assert newer.event.result.can_update && newer.event.result.preview.is_some()
+                let .SkillsInstallationUpdate(updated) = git_reply(home,"skills/installation/update",id,env)? else { fail harness.busy() }
+                let now = updated.event.catalog.effective_skills[0]
+                assert now.description == "Second version" && now.installation_id == row.installation_id
+                assert now.origin is .Some(o) && o.commit_sha == .Some(SECOND.clone())
+                assert cached_copies(home) == 0
+            } }
+            assert done.is_ok()
+        }
+    }
+}
+
+test "a marketplace from GitHub lists its plugins, and an installed one checks and updates" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost, std.tasks.PoolTasks, model_http.AppleTlsSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let done = with_fake_git { home, env, state => try {
+                let .MarketplacesAdd(added) = git_reply(home,"marketplaces/add",r#"{"sourceInput":"acme/tools"}"#,env)? else { fail harness.busy() }
+                assert added.event.marketplaces[1].display_name == .Some("Acme store") && added.event.marketplaces[1].fetch_error.is_none()
+                let .MarketplacesDetail(first) = git_reply(home,"marketplaces/detail",r#"{"id":"acme/tools"}"#,env)? else { fail harness.busy() }
+                let offered = first.event.detail.plugins[0]
+                assert !offered.installed && offered.install_source == .Some("https://github.com/acme/tools/tree/main/plugins/kit")
+                let reads = state.with { mut s => [a.clone() for a in s.asked if a.ends_with("marketplace.json") && a.contains("/acme/")].len() }
+                assert reads == 1
+
+                let input = loose.object([("sourceInput",loose.text(offered.install_source ?? "")),("targetScope",loose.text("workspace"))]).encode()
+                let .PluginsInstallPreview(seen) = git_reply(home,"plugins/install/preview",input,env)? else { fail harness.busy() }
+                assert seen.event.preview.source.kind is .GithubTree && seen.event.preview.candidates[0].plugin_id == "kit"
+                let .PluginsInstall(_) = git_reply(home,"plugins/install",input,env)? else { fail harness.busy() }
+                let .MarketplacesDetail(second) = git_reply(home,"marketplaces/detail",r#"{"id":"acme/tools"}"#,env)? else { fail harness.busy() }
+                assert second.event.detail.plugins[0].installed
+
+                let key = r#"{"pluginId":"kit","scope":"workspace"}"#
+                let .PluginsCheckUpdate(same) = git_reply(home,"plugins/checkUpdate",key,env)? else { fail harness.busy() }
+                assert !same.event.result.can_update && same.event.result.latest_source_hash.is_some()
+                state.with { mut s => s.now = SECOND.clone() }
+                let .PluginsCheckUpdate(newer) = git_reply(home,"plugins/checkUpdate",key,env)? else { fail harness.busy() }
+                assert newer.event.result.can_update
+                let .PluginsUpdate(_) = git_reply(home,"plugins/update",key,env)? else { fail harness.busy() }
+                let .PluginsRead(detail) = git_reply(home,"plugins/read",key,env)? else { fail harness.busy() }
+                assert detail.event.plugin is .Some(.Ok(p)) && p.description == "Second kit" && p.skills.len() == 1
+                assert cached_copies(home) == 0
+            } }
+            assert done.is_ok()
+        }
+    }
+}
+
+test "a missing repository, a cut list and a workspace folder with the same name" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost, std.tasks.PoolTasks, model_http.AppleTlsSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let done = with_fake_git { home, env, state => try {
+                let ask = r#"{"sourceInput":"acme/none","targetScope":"project"}"#
+                assert (try git_reply(home,"skills/install/preview",ask,env)) is .Err(e) && e.message.contains("no public acme/none")
+                state.with { mut s => s.truncated = true }
+                assert (try git_reply(home,"skills/install/preview",r#"{"sourceInput":"acme/tools","targetScope":"project"}"#,env)) is .Err(e) && e.message.contains("too many files")
+                let before = state.with { mut s => s.asked.len() }
+                ext_fixture(home.cwd,"acme/none/SKILL.md",sample_skill("none","Local")) catch { _ => fail harness.busy() }
+                let .SkillsInstallPreview(p) = git_reply(home,"skills/install/preview",ask,env)? else { fail harness.busy() }
+                assert p.event.preview.source.kind is .LocalPath && state.with({ mut s => s.asked.len() }) == before
+                let blocked = runtime_core.with(std.sys.EnvMap.empty(),"COWORK_RUNTIME_ALLOW_NETWORK","0")
+                assert (try git_reply(home,"skills/install/preview",r#"{"sourceInput":"acme/tools","targetScope":"project"}"#,blocked)) is .Err(e) && e.message.contains("turned off")
+            } }
+            assert done.is_ok()
+        }
+    }
+}

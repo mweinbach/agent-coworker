@@ -115,6 +115,7 @@ fn ExtensionTree.publish(t: ExtensionTree, base: str, raw: str, overwrite: bool)
 
 fn Extensions.local_source(x: Extensions, raw: str) -> str needs { ExtensionIo } fails { protocol.Fault } {
     let src = raw.trim()
+    if x.copy is .Some(c) { return c.root.clone() }
     if src.starts_with("https://github.com/") { return x.resolve_snapshot(src)? }
     if src == "" || src.len() > 4096 || src.contains("\0") || src.contains("\\") || src.contains("://") || src.contains(":")
         || src.split("/").any({ part => part == ".." }) {

@@ -130,6 +130,38 @@ test "the tray and the menu bar reach the main window" {
     d.system_event(.Dropped { window: 77, paths: ["/x"] },false)
 }
 
+test "closing the window hides it and drops nothing, and the app comes back" {
+    let d = AllWindows { main: fixture("chat-demo") }
+    d.main.draft.set("Not sent yet")
+    d.main.act(.Quit)
+    assert d.main.verifying_exit
+    d.system_event(.Close,false)
+    assert d.main.chrome.hidden && !d.main.quit && !d.main.verifying_exit && !d.main.raise
+    assert d.main.draft_text() == "Not sent yet"
+    d.system_event(.Reopen,false)
+    assert d.main.raise
+    // A small window that hands something to the hidden one shows it. Its own closing doesn't.
+    d.main.raise = false
+    d.unhide()
+    assert d.main.raise
+    d.main.raise = false
+    d.main.chrome.hidden = false
+    d.unhide()
+    assert !d.main.raise
+}
+
+test "a hidden window tells about a question and the end of a turn" {
+    for hidden in [false,true] {
+        let s = State { link: .Open, active: "a", running: "turn", notify: true }
+        s.chrome.hidden = hidden
+        s.receive(r#"{"id":"q","method":"item/tool/requestUserInput","params":{"threadId":"a","turnId":"turn","requestId":"q","question":"Which file?"}}"#)
+        assert s.prompt.is_some() && s.effects.any({ e => e is .Notify }) == hidden
+        s.effects.clear()
+        s.receive(r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"turn","status":"completed"}}}"#)
+        assert s.running == "" && s.effects.any({ e => e is .Notify }) == hidden
+    }
+}
+
 test "the setting of the tray icon is kept" {
     let s = fixture("chat-demo")
     assert s.pages.options.icon_on

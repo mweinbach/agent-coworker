@@ -117,6 +117,7 @@ fn AllWindows.to_main(mut d: AllWindows, i: u64) {
     else if chat == "" { d.main.act(.New) }
     else { d.main.act(.Select(chat.clone())) }
     if d.main.active != chat { d.small[i].error = d.main.error.clone(); return }
+    d.unhide()
     d.small[i].draft.set("")
     d.small[i].previous_lines = ""
     d.small[i].following_lines = ""
@@ -138,6 +139,7 @@ fn AllWindows.update(mut d: AllWindows, id: u64, move msg: Msg, mut cmds: ui.Cmd
     let .Some(i) = d.at(id) else { return }
     if d.small[i].mode == .Utility { d.from_overview(i,move msg); return }
     if for_main(msg) {
+        if !(msg is .Theme(_) | .Accent(_) | .Contrast | .Chrome(_)) { d.unhide() }
         d.main.act(move msg)
         d.small[i].toast(Toast { key: "main", title: "Shown in the main window" })
         return
@@ -147,7 +149,7 @@ fn AllWindows.update(mut d: AllWindows, id: u64, move msg: Msg, mut cmds: ui.Cmd
         .Window(.ToMain) => d.to_main(i)
         .Window(.QuitAll) => d.main.act(.Quit)
         .Window(.Order(what)) => d.small[i].chrome.order = .Some(what)
-        .New => if d.small[i].mode == .Thread { d.main.act(.New) } else { update(mut d.small[i],.New,mut cmds) }
+        .New => if d.small[i].mode == .Thread { d.main.act(.New); d.unhide() } else { update(mut d.small[i],.New,mut cmds) }
         _ => update(mut d.small[i],msg.clone(),mut cmds)
     }
 }
@@ -158,9 +160,11 @@ fn AllWindows.from_overview(mut d: AllWindows, i: u64, move msg: Msg) {
         .Window(.Fresh) => d.main.act(.New)
         .Window(.QuitAll) => { d.main.act(.Quit); return }
         .Window(.Quick) => { let _ = d.small.try_remove(i); d.open(.Quick,""); return }
-        .Window(.ToMain) | .Quit => {}
+        .Quit => { let _ = d.small.try_remove(i); return }
+        .Window(.ToMain) => {}
         _ => return
     }
+    d.unhide()
     let _ = d.small.try_remove(i)
 }
 
@@ -323,7 +327,7 @@ priv fn State.usual_pause(s: State) -> u64 {
 
 /// Declares the windows that are open.
 fn shell(d: AllWindows, mut sh: ui.app.Shell<u64,Msg>) {
-    declare(mut sh,0,d.title_of(0),d.main.mode,d.native.first_size,d.native.shows(0))
+    declare(mut sh,0,d.title_of(0),d.main.mode,d.native.first_size,d.native.shows(0) && !d.main.chrome.hidden)
     sh.on_change { info => .Set(.Seen(info.focused)) }
     for s in d.small { if !s.chrome.unseen { declare(mut sh,s.chrome.window,d.title_of(s.chrome.window),s.mode,.None,d.native.shows(s.chrome.window)) } }
     sh.on_quit(.Quit)

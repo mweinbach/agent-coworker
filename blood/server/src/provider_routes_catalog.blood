@@ -38,7 +38,7 @@ fn profile_catalog(
     // cause the RPC to report failure for an edit that already reached disk.
     if edit is .Some(request) { model_change(paths, request)? }
     let own = if refresh { refreshed_accounts(home, profile, paths, only).connected() } else { ProviderLogins.logins().connected() }
-    let commands = providers.Programs { codex: private_codex(home, profile, paths) }
+    let commands = providers.Programs { codex: codex_of_turns(home, profile, paths) }
     let event = providers.saved_models(source, own, mut aws)
     let connected = own.clone()
     for name in event.connected { if protocol.ProviderId.parse(name) is .Some(p) { let _ = connected.insert(p) } }

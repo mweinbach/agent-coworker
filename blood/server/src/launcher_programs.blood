@@ -52,8 +52,8 @@ priv fn installed_program(roots: Roots, raw: str) -> Option<str> needs { std.sys
     .Some(file)
 }
 
-/// How to run an agent program for Cowork's own home. Claude Code alone owns sign-in in its private
-/// folder. Blood never supplies a credential. The runtime layer sets up Cowork's Codex and Gemini homes.
+/// How to run an agent program for Cowork's own home. Once the server
+/// knows the user's environment, turns run the program as the user instead. Blood never supplies a credential. The runtime layer sets up Cowork's Codex and Gemini homes.
 fn launched_program(id: protocol.ProviderId, command: str, args: Vec<str>, home: str, version: str) -> Option<providers.Programs> needs { std.sys.Fs } {
     // Keep the private directory as the default until the listener binds its own workspace.
     let env: Option<std.sys.EnvMap> = try std.sys.EnvMap.from([

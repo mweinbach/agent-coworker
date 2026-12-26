@@ -295,6 +295,8 @@ fn fixture(name: str) -> State {
         if name == "setup-provider-key" {
             s.signin_methods(std.json.Value.parse(r#"{"methods":{"anthropic":[{"id":"api_key","label":"API key","type":"api"}]}}"#) ?? .Null)
             s.act(.SetupModel(.Expand("anthropic")))
+            // Longer than the field.
+            s.act(.Set(.Type { name: "secret key anthropic api_key", value: "made-up-".repeat(14) }))
         }
         if s.setup.step >= 3 {
             s.setup.step = 3

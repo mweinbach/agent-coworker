@@ -76,6 +76,9 @@ priv fn open_thread(codex: Codex, plan: codex_app_server.Plan, kept: Option<code
     }
     let server = CodexServer.start(codex)?
     let thread = try {
+        if codex.profile == .Own && read_account(mut server, false, agent_program.CALL_MS)? is .Some(a) && bills_a_key(a) {
+            fail inference.CallError { message: "Your own Codex uses an API key. Run `codex login` to use your ChatGPT account, or sign in to Codex in Cowork's settings." }
+        }
         // The user set up their own MCP servers for Codex and not for Cowork.
         let ours = if codex.profile == .Own || plan.bars_servers() { plan.without_servers(server.call("config/read", codex_app_server.settings_for(codex.setup.cwd))?) } else { plan.clone() }
         find_thread(mut server.peer, ours, kept)?

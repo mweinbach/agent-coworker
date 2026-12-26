@@ -18,7 +18,7 @@ fn setup_dialog(s: State, mut v: ui.View<Msg>, page: Paint) {
             v.describe_dialog()
             let cmd = ui.Mods { cmd: true }
             v.key(.Char { ch: 'q' },cmd,.Quit)
-            v.key(.Char { ch: 'w' },cmd,.Quit)
+            v.key(.Char { ch: 'w' },cmd,s.close_message())
             v.key(.Escape,ui.Mods {},.Setup(.Close))
             if s.setup.return_page.is_none() { setup_header(s,mut v,p) }
             v.scroll("step-${s.setup.step}",ui.Box { gap: 16.0, h: .Fill }) { mut v =>

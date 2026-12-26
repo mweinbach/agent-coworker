@@ -20,6 +20,7 @@ pub shareable service ProviderLogins {
     fn begin_edit() -> bool;
     fn end_edit();
     fn remember(has_account: bool);
+    fn remember_own(id: protocol.ProviderId, is_signed_in: bool);
 }
 
 /// Select the architecture before constructing the listener pool. Only the server can
@@ -31,7 +32,7 @@ fn installer_template() -> Option<agent_runtimes.Setup> needs { std.sys.Fs, std.
 pub layer KeptProviderLogins(system: Option<agent_runtimes.Setup>): ProviderLogins needs { std.sys.Clock, std.sys.Process } {
     let current: std.sync.Mutex<Option<PendingProviderLogin>> = std.sync.Mutex.new(.None)
     let busy: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
-    let signed: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let signed: std.sync.Mutex<sign_in.Logins> = std.sync.Mutex.new(sign_in.Logins {})
     let editing: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
     defer finish_pending(move current)
 
@@ -42,13 +43,16 @@ pub layer KeptProviderLogins(system: Option<agent_runtimes.Setup>): ProviderLogi
     fn installer() -> Option<agent_runtimes.Setup> { system.clone() }
     fn claim() -> bool { busy.with { mut locked => !std.mem.replace(mut locked, true) } }
     fn release() { busy.with { mut locked => locked = false } }
-    fn logins() -> sign_in.Logins { sign_in.Logins { has_codex_account: signed.with({ mut yes => yes }) } }
+    fn logins() -> sign_in.Logins { signed.with { mut l => l.clone() } }
     fn pending(owner: str) -> bool {
         current.with { mut one => one is .Some(p) && p.owner == owner }
     }
     fn begin_edit() -> bool { editing.with { mut held => !std.mem.replace(mut held, true) } }
     fn end_edit() { editing.with { mut held => held = false } }
-    fn remember(has_account: bool) { signed.with { mut yes => yes = has_account } }
+    fn remember(has_account: bool) { signed.with { mut l => l.has_codex_account = has_account } }
+    fn remember_own(id: protocol.ProviderId, is_signed_in: bool) {
+        signed.with { mut l => { let _ = if is_signed_in { l.own.insert(id) } else { l.own.remove(id) } } }
+    }
 }
 
 priv fn finish_pending(move current: std.sync.Mutex<Option<PendingProviderLogin>>) needs { std.sys.Clock, std.sys.Process } {
@@ -80,6 +84,19 @@ fn private_codex(home: harness.Home, profile: harness.Profile, paths: config.Cow
     ours.env = private_env
     ours.setup.cwd = paths.root.clone()
     .Some(ours)
+}
+
+/// The same program with the user's own sign-in, if turns would use that.
+priv fn own_codex(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths) -> Option<providers.Codex> needs { std.sys.Fs } {
+    let ours = private_codex(home, profile, paths)?
+    // A folder in the workspace would be somebody else's login. A turn there fails for the same reason.
+    if (try agent_runtimes.own_codex_env(home.user_env, home.cwd)).is_err() { return .None }
+    ours.as_user(home.user_env)
+}
+
+/// What turns with Codex would run, to ask it for its models.
+fn codex_of_turns(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths) -> Option<providers.Codex> needs { std.sys.Fs } {
+    if own_codex(home, profile, paths) is .Some(app) { .Some(app) } else { private_codex(home, profile, paths) }
 }
 
 priv fn codex_unavailable() -> protocol.Fault {
@@ -210,13 +227,19 @@ fn claude_signed_in(home: harness.Home, profile: harness.Profile, paths: config.
     if !provider_can_call(home, profile, .ClaudeSdk) { return false }
     let .Some(program) = profile.programs.claude else { return false }
     if program.home != paths.root || !trusted_program(home, program.command) { return false }
+    let args = program.args.clone()
+    // Without the settings of anybody, or one of them could have a command that runs to get a key.
+    for arg in ["--setting-sources", "", "auth", "status"] { args.push(arg.clone()) }
+    if providers.names_user(home.user_env) {
+        // Turns use the sign-in that the user made in Claude Code itself.
+        let .Ok(env) = try agent_runtimes.claude_env(paths.root, home.user_env, agent_runtimes.ClaudeOptions {}, home.cwd) else { return false }
+        return program_says(program.command, args, entries_of(env), paths.root) is .Some(said) && sign_in.is_claude_signed_in(said)
+    }
     let entries: Vec<str> = ["HOME=${paths.root}", "PATH=/usr/bin:/bin", "DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"]
     if program.env.get("CLAUDE_CONFIG_DIR") is .Some(dir) && !dir.trim().is_empty() {
         if !config.is_confined_below(paths.root, dir) { return false }
         entries.push("CLAUDE_CONFIG_DIR=${dir}")
     }
-    let args = program.args.clone()
-    for arg in ["--setting-sources", "", "auth", "status"] { args.push(arg.clone()) }
     program_says(program.command, args, entries, paths.root) is .Some(said) && sign_in.is_claude_signed_in(said)
 }
 
@@ -226,13 +249,14 @@ fn antigravity_signed_in(home: harness.Home, profile: harness.Profile, paths: co
     if !provider_can_call(home, profile, .AntigravityAcp) { return false }
     let .Some(program) = profile.programs.antigravity else { return false }
     if program.home != paths.root || !trusted_program(home, program.command) { return false }
-    let ours = if home.user_env.get("HOME").is_some() { home.user_env.clone() } else { program.env.clone() }
+    let ours = if providers.names_user(home.user_env) { home.user_env.clone() } else { program.env.clone() }
     let .Ok(env) = try agent_runtimes.antigravity_env(paths.root, ours, .None, paths.root) else { return false }
-    let entries = ["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in env.entries_bytes()]
     let args = program.args.clone()
     args.push("models")
-    program_says(program.command, args, entries, paths.root) is .Some(said) && said.trim() != ""
+    program_says(program.command, args, entries_of(env), paths.root) is .Some(said) && said.trim() != ""
 }
+
+priv fn entries_of(env: std.sys.EnvMap) -> Vec<str> { ["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in env.entries_bytes()] }
 
 /// What a program prints, if it ends well and in time.
 priv fn program_says(program: str, args: Vec<str>, entries: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
@@ -257,8 +281,8 @@ priv fn program_says(program: str, args: Vec<str>, entries: Vec<str>, cwd: str) 
     if exit is .Code { code: 0 } { .Some(std.text.from_utf8_lossy(said)) } else { .None }
 }
 
-/// The general login search also asks the user's own installations. A server profile
-/// can only ask programs the operator supplied, and only about the authorized private home.
+/// Ask only programs that the operator supplied or allowed us to find. Each says whether the user has signed in with it.
+/// The answers stay for catalogs that don't ask again.
 fn refreshed_accounts(
     home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, only: Option<protocol.ProviderId>,
 ) -> sign_in.Logins needs { ProviderEffects } {
@@ -267,10 +291,14 @@ fn refreshed_accounts(
         defer ProviderLogins.release()
         if codex_account(app) is .Some(has_account) { ProviderLogins.remember(has_account) }
     }
-    let logins = ProviderLogins.logins()
-    if (only ?? .ClaudeSdk) == .ClaudeSdk && claude_signed_in(home, profile, paths) { let _ = logins.own.insert(.ClaudeSdk) }
-    if (only ?? .AntigravityAcp) == .AntigravityAcp && antigravity_signed_in(home, profile, paths) { let _ = logins.own.insert(.AntigravityAcp) }
-    logins
+    if (only ?? .CodexCli) == .CodexCli {
+        if own_codex(home, profile, paths) is .Some(app) {
+            if app.is_signed_in(5_000) is .Some(yes) { ProviderLogins.remember_own(.CodexCli, yes) }
+        } else { ProviderLogins.remember_own(.CodexCli, false) }
+    }
+    if (only ?? .ClaudeSdk) == .ClaudeSdk { ProviderLogins.remember_own(.ClaudeSdk, claude_signed_in(home, profile, paths)) }
+    if (only ?? .AntigravityAcp) == .AntigravityAcp { ProviderLogins.remember_own(.AntigravityAcp, antigravity_signed_in(home, profile, paths)) }
+    ProviderLogins.logins()
 }
 
 /// Recheck an existing private login on refresh, including after server restart. Only

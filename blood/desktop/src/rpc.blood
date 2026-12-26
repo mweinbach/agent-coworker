@@ -578,7 +578,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
             if id == "" || (s.running != "" && id != s.running) || s.upload.request != "" { return }
             s.running = ""
             s.shots.age()
-            if s.notify && s.screen != .Chat { s.effects.push(.Notify) }
+            if s.notify && (s.screen != .Chat || s.chrome.hidden) { s.effects.push(.Notify) }
             s.waiting = false
             s.steers_ended("Steer was not applied before the turn ended.")
             s.clear_decisions()

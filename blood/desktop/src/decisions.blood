@@ -154,6 +154,7 @@ fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.V
         s.prompt = .Some(move decision)
         s.answer.set("")
     }
+    if s.notify && s.chrome.hidden { s.effects.push(.Notify) }
     s.screen = .Chat
 }
 

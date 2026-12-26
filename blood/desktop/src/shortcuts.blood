@@ -14,7 +14,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     v.key(.Char { ch: 'o' },cmd,.ChooseFolder)
     v.key(.Char { ch: 'p' },shifted,.Navigate(.Projects))
     v.key(.Char { ch: 'r' },cmd,.Refresh)
-    v.key(.Char { ch: 'w' },cmd,.Quit)
+    v.key(.Char { ch: 'w' },cmd,s.close_message())
     v.key(.Char { ch: 'q' },cmd,.Window(.QuitAll))
     // In the presentation editor this makes text bold.
     if s.mode == .Main && s.has_frame() && !s.showing_slides() { v.key(.Char { ch: 'b' },cmd,if f.narrow { .Drawer } else { .Sidebar }) }

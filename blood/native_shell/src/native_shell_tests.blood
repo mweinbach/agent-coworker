@@ -7,10 +7,11 @@ test "events are read as the C side writes them" {
     assert read_event(b"image\n0\n\x89PNG\n") == .Some(.DroppedImage { window: 0, png: b"\x89PNG\n".to_vec() })
     assert read_event(b"menu\n0\n41") == .Some(.Menu(41))
     assert read_event(b"tray\n0\n2") == .Some(.Tray(2)) && read_event(b"tray\n0\nopen") == .Some(.TrayIcon)
+    assert read_event(b"close\n0\n") == .Some(.Close) && read_event(b"reopen\n0\n") == .Some(.Reopen)
 }
 
 test "a broken event is nothing" {
-    for bad in ["", "hover", "hover\n1", "hover\nx\n1", "menu\n0\n", "menu\n0\n-1", "else\n0\n1"] { assert read_event(bad).is_none() }
+    for bad in ["", "hover", "hover\n1", "hover\nx\n1", "menu\n0\n", "menu\n0\n-1", "else\n0\n1", "close\n2\n"] { assert read_event(bad).is_none() }
 }
 
 test "a path that is not UTF-8 is left out" {

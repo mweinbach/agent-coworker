@@ -7,6 +7,8 @@
 //   image  a PNG that was dropped without a file
 //   menu   the number of the menu item
 //   tray   the number of the row, or "open" for a click on the icon itself
+//   close  the user wants window 0 gone but not the app. Only on macOS
+//   reopen the app was opened again while it showed no window. Only on macOS
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -17,7 +19,7 @@
 #define COWORK_EVENTS 128
 
 enum { COWORK_NORMAL = 0, COWORK_MAXIMIZED = 1, COWORK_FULL = 2, COWORK_AWAY = 3 };
-enum { COWORK_FRONT = 0, COWORK_MINIMIZE = 1, COWORK_ZOOM = 2, COWORK_FULL_SCREEN = 3 };
+enum { COWORK_FRONT = 0, COWORK_MINIMIZE = 1, COWORK_ZOOM = 2, COWORK_FULL_SCREEN = 3, COWORK_CLOSE = 4 };
 enum { COWORK_CLIP_FILES = 0, COWORK_CLIP_PNG = 1 };
 
 // `host` is the handle that `ui` gave, `window` the number that events get. Answers 1 once the window was found.

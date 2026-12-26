@@ -102,6 +102,60 @@ static void take_drops(NSWindow *win) {
     [win registerForDraggedTypes:@[ NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF ]];
 }
 
+// `ui` gives closing a window and quitting the app the same message. An app of macOS lives on without its window, so
+// closing window 0 comes as an event of its own, and what reaches `ui` is only a wish to quit.
+static BOOL should_close(id self, SEL _cmd, NSWindow *win) {
+    (void)self; (void)_cmd;
+    if (!(win.styleMask & NSWindowStyleMaskFullScreen)) {
+        cowork_push(&g_queue, "close", number_of(win), "", 0);
+        return NO;
+    }
+    // Hiding a window that fills the screen would leave its empty space behind, so it gets small first.
+    static BOOL leaving;
+    if (leaving) return NO;
+    leaving = YES;
+    __block id watch = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *note) {
+        leaving = NO;
+        [NSNotificationCenter.defaultCenter removeObserver:watch];
+        watch = nil;
+        cowork_push(&g_queue, "close", number_of(note.object), "", 0);
+    }];
+    [win toggleFullScreen:nil];
+    return NO;
+}
+
+static BOOL (*g_reopen)(id, SEL, NSApplication *, BOOL);
+
+static BOOL should_reopen(id self, SEL _cmd, NSApplication *app, BOOL showing) {
+    if (!showing) cowork_push(&g_queue, "reopen", 0, "", 0);
+    return g_reopen(self, _cmd, app, showing);
+}
+
+// Gives this object a class that answers one message itself.
+static void answer(id object, SEL message, IMP with, const char *name) {
+    Class base = object_getClass(object);
+    Method old = class_getInstanceMethod(base, message);
+    if (!old || !strcmp(class_getName(base), name)) return;
+    Class made = objc_getClass(name);
+    if (!made) {
+        made = objc_allocateClassPair(base, name, 0);
+        if (!made) return;
+        class_addMethod(made, message, with, method_getTypeEncoding(old));
+        objc_registerClassPair(made);
+    }
+    if (class_getSuperclass(made) == base) object_setClass(object, made);
+}
+
+static void keep_app_open(NSWindow *win) {
+    answer(win.delegate, @selector(windowShouldClose:), (IMP)should_close, "CoworkWindowDelegate");
+    SEL reopen = @selector(applicationShouldHandleReopen:hasVisibleWindows:);
+    id app = NSApp.delegate;
+    if (!g_reopen && [app respondsToSelector:reopen]) {
+        g_reopen = (BOOL (*)(id, SEL, NSApplication *, BOOL))[app methodForSelector:reopen];
+        answer(app, reopen, (IMP)should_reopen, "CoworkAppDelegate");
+    }
+}
+
 uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title, size_t title_len) {
     (void)title; (void)title_len;
     if (window >= COWORK_WINDOWS || !NSApp) return 0;
@@ -112,6 +166,7 @@ uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title
             if ([[delegate valueForKey:@"shellHandle"] unsignedLongLongValue] != host) continue;
             g_windows[window] = win;
             take_drops(win);
+            if (window == 0) keep_app_open(win);
             return 1;
         }
     }
@@ -171,6 +226,7 @@ uint64_t cowork_shell_order(uint64_t window, uint64_t what) {
         case COWORK_MINIMIZE: [win performMiniaturize:nil]; break;
         case COWORK_ZOOM: [win performZoom:nil]; break;
         case COWORK_FULL_SCREEN: [win toggleFullScreen:nil]; break;
+        case COWORK_CLOSE: [win performClose:nil]; break;
         default: return 0;
     }
     return 1;

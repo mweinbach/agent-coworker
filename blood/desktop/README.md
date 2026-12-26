@@ -234,6 +234,11 @@ the title bar opens them, and so does F10. F11 fills the screen. The tray icon
 opens a quick chat, a new chat or the window, and quits. Turn it off in **Settings →
 Desktop**.
 
+On macOS closing the main window hides it, and chats go on working. Nothing is lost, so
+it doesn't ask. The Dock icon, the tray icon or a menu item brings it back, and Command Q quits.
+With turn alerts on, a hidden window tells you about questions and finished turns.
+On Windows and Linux closing the main window quits.
+
 On Linux the window needs X11 or XWayland for drops and for its position. Under Wayland it
 only remembers its size. Pasting pictures and files there needs `wl-paste`, and
 the tray icon needs a desktop that shows StatusNotifier icons.

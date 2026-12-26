@@ -21,6 +21,11 @@ pub enum Event {
     Tray(u64),
     /// A click on the tray icon itself.
     TrayIcon,
+    /// The user closed window 0, which still shows. Only macOS says so, because an app lives on there without a window.
+    /// Elsewhere `ui` has the message, and on macOS its message means that the user wants to quit.
+    Close,
+    /// The user opened the app again, for example from the Dock, while it showed no window.
+    Reopen,
 }
 
 @derive(Copy, Eq)
@@ -30,8 +35,9 @@ pub enum WindowState { Normal, Maximized, FullScreen, Away }
 @derive(Copy, Eq)
 pub struct Area { x: i64, y: i64, w: i64, h: i64 }
 
+/// `Close` is the close button of the window, for macOS.
 @derive(Copy, Eq)
-pub enum Order { Front, Minimize, Zoom, FullScreen }
+pub enum Order { Front, Minimize, Zoom, FullScreen, Close }
 
 pub service System {
     /// Finds the window that `ui` opened with this handle and title, and lets files be dropped on it.
@@ -120,7 +126,7 @@ pub layer System.Live: System needs { SystemSys } {
     }
 
     fn order(window: u64, what: Order) -> bool {
-        SystemSys.order(window, match what { .Front => 0, .Minimize => 1, .Zoom => 2, .FullScreen => 3 }) == 1
+        SystemSys.order(window, match what { .Front => 0, .Minimize => 1, .Zoom => 2, .FullScreen => 3, .Close => 4 }) == 1
     }
 
     fn menus(bar: MenuBar) -> bool { SystemSys.menus(bar.encoded()) == 1 }
@@ -175,6 +181,8 @@ fn read_event(bytes: [u8]) -> Option<Event> {
         "image" => .Some(.DroppedImage { window, png: rest.to_vec() })
         "menu" => .Some(.Menu(digits(rest)?))
         "tray" => if rest.eq(b"open") { .Some(.TrayIcon) } else { .Some(.Tray(digits(rest)?)) }
+        "close" => if window == 0 { .Some(.Close) } else { .None }
+        "reopen" => .Some(.Reopen)
         _ => .None
     }
 }

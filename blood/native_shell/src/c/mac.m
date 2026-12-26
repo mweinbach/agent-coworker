@@ -27,24 +27,24 @@ static NSDragOperation offered(id<NSDraggingInfo> info) {
     return takes && (info.draggingSourceOperationMask & NSDragOperationCopy) ? NSDragOperationCopy : NSDragOperationNone;
 }
 
-static NSDragOperation drag_entered(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
-    (void)_cmd;
+static NSDragOperation drag_entered(id self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)self; (void)_cmd;
     NSDragOperation op = offered(info);
-    if (op != NSDragOperationNone) cowork_push(&g_queue, "hover", number_of(self), "1", 1);
+    if (op != NSDragOperationNone) cowork_push(&g_queue, "hover", number_of(info.draggingDestinationWindow), "1", 1);
     return op;
 }
 
-static NSDragOperation drag_updated(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
+static NSDragOperation drag_updated(id self, SEL _cmd, id<NSDraggingInfo> info) {
     (void)self; (void)_cmd;
     return offered(info);
 }
 
-static void drag_exited(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
-    (void)_cmd; (void)info;
-    cowork_push(&g_queue, "hover", number_of(self), "0", 1);
+static void drag_exited(id self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)self; (void)_cmd;
+    cowork_push(&g_queue, "hover", number_of(info.draggingDestinationWindow), "0", 1);
 }
 
-static BOOL drag_prepare(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
+static BOOL drag_prepare(id self, SEL _cmd, id<NSDraggingInfo> info) {
     (void)self; (void)_cmd;
     return offered(info) != NSDragOperationNone;
 }
@@ -60,10 +60,10 @@ static NSData *paths_of(NSArray<NSURL *> *urls) {
     return all;
 }
 
-static BOOL drag_perform(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
-    (void)_cmd;
+static BOOL drag_perform(id self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)self; (void)_cmd;
     @autoreleasepool {
-        uint64_t window = number_of(self);
+        uint64_t window = number_of(info.draggingDestinationWindow);
         cowork_push(&g_queue, "hover", window, "0", 1);
         NSPasteboard *board = info.draggingPasteboard;
         if (has_files(info)) {
@@ -78,27 +78,20 @@ static BOOL drag_perform(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
             cowork_push(&g_queue, "image", window, png.bytes, png.length);
         }
         [NSApp activateIgnoringOtherApps:YES];
-        [self makeKeyWindow];
+        [info.draggingDestinationWindow makeKeyWindow];
         return YES;
     }
 }
 
-// The window itself gets the messages of a drag, so it needs a class that has them. The new class adds no fields.
+// AppKit hands the messages of a drag on to the window's delegate when that has them. The window keeps its own class:
+// AppKit looks up properties of the title bar by class, and aborts at the first layout when the class was swapped.
 static void take_drops(NSWindow *win) {
-    static Class made;
-    Class base = object_getClass(win);
-    if (!made) {
-        made = objc_allocateClassPair(base, "CoworkDropWindow", 0);
-        if (!made) return;
-        class_addMethod(made, @selector(draggingEntered:), (IMP)drag_entered, "Q@:@");
-        class_addMethod(made, @selector(draggingUpdated:), (IMP)drag_updated, "Q@:@");
-        class_addMethod(made, @selector(draggingExited:), (IMP)drag_exited, "v@:@");
-        class_addMethod(made, @selector(prepareForDragOperation:), (IMP)drag_prepare, "B@:@");
-        class_addMethod(made, @selector(performDragOperation:), (IMP)drag_perform, "B@:@");
-        objc_registerClassPair(made);
-    }
-    if (class_getSuperclass(made) != base) return;
-    object_setClass(win, made);
+    Class to = object_getClass(win.delegate);
+    class_addMethod(to, @selector(draggingEntered:), (IMP)drag_entered, "Q@:@");
+    class_addMethod(to, @selector(draggingUpdated:), (IMP)drag_updated, "Q@:@");
+    class_addMethod(to, @selector(draggingExited:), (IMP)drag_exited, "v@:@");
+    class_addMethod(to, @selector(prepareForDragOperation:), (IMP)drag_prepare, "B@:@");
+    class_addMethod(to, @selector(performDragOperation:), (IMP)drag_perform, "B@:@");
     [win registerForDraggedTypes:@[ NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF ]];
 }
 

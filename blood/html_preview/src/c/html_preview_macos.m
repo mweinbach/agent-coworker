@@ -37,13 +37,26 @@ static NSString *buildContentRules(void) {
   return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
 }
 
-/* What the page says can have half a character in it, which NSJSONSerialization refuses. */
+/* What the page says can have half a character in it, which NSJSONSerialization refuses. A lossy
+   conversion to UTF-8 gives nothing at all for such a text, so each half is replaced here. */
 static NSString *cleanText(id value, NSUInteger most) {
   if (![value isKindOfClass:[NSString class]]) return @"";
   NSString *text = value;
-  if (text.length > most) text = [text substringToIndex:most];
-  NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
-  return bytes ? ([[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding] ?: @"") : @"";
+  NSUInteger length = MIN(text.length, most);
+  NSMutableString *clean = [NSMutableString stringWithCapacity:length];
+  for (NSUInteger i = 0; i < length; i++) {
+    unichar unit = [text characterAtIndex:i];
+    if (CFStringIsSurrogateHighCharacter(unit) && i + 1 < length &&
+        CFStringIsSurrogateLowCharacter([text characterAtIndex:i + 1])) {
+      unichar pair[2] = {unit, [text characterAtIndex:++i]};
+      [clean appendString:[NSString stringWithCharacters:pair length:2]];
+      continue;
+    }
+    BOOL half = CFStringIsSurrogateHighCharacter(unit) || CFStringIsSurrogateLowCharacter(unit);
+    unichar one = half ? 0xFFFD : unit;
+    [clean appendString:[NSString stringWithCharacters:&one length:1]];
+  }
+  return clean;
 }
 
 /* Frames get this too: a frame without an address escapes the filter otherwise, as WebRTC isn't a request. */

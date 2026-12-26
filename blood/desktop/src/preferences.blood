@@ -8,6 +8,7 @@ const PREFS_BASENAME: str = "desktop-preferences.json"
 
 fn State.track_project(mut s: State, path: str) {
     if !s.persist_projects || path.len() > 4096 || !std.path.is_abs(path) || path.contains("\u{0}") { return }
+    s.last_project = path.clone()
     if s.projects.contains(path) { return }
     let updated: Vec<str> = [path.clone()]
     for recent in s.projects {
@@ -42,6 +43,7 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
     s.chat_space_id = ""
     let history = strings(data,"projects",MAX_PROJECTS)
     for i in 0..history.len() { s.track_project(history[history.len()-1-i]) }
+    s.last_project = string(data,"lastProject")
     let quick = string(data,"quickSpace")
     if chat_space_id_ok(quick) { s.chat_space_id = quick }
     s.setup.restore(data)
@@ -58,7 +60,7 @@ priv fn State.preference_body(s: State) -> str {
     loose.object([
         ("setup",s.setup.saved()),("frame",s.chrome.saved()),("options",s.pages.options.saved()),("quickSpace",loose.text(s.chat_space_id)),
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
-        ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
+        ("projects",loose.list(paths)), ("lastProject",loose.text(if s.persist_projects && s.projects.contains(s.last_project) { s.last_project.clone() } else { "" })), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
         ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)), ("efforts",s.picker.saved()),
         ("autoStart",loose.flag(s.auto_start)), ("notify",loose.flag(s.notify)),
     ]).encode()
@@ -181,6 +183,9 @@ test "onboarding dismissal and completion survive launch even with an empty hist
         assert restored.choosing_first_project && restored.root == "" && restored.screen == .Chat
         assert restored.setup.status == status
         restored.act(.Navigate(.Settings))
+        // The page with the models asks for a connection.
+        assert restored.effects.len() == 1 && restored.effects[0] is .QuickHome
+        restored.effects.clear()
         restored.act(.Navigate(.Onboarding))
         assert restored.screen == .Onboarding && restored.setup.step == 0 && restored.effects.len() == 1
         restored.act(.Setup(.Next))

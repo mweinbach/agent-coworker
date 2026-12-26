@@ -134,7 +134,9 @@ test "background work without a grant ends at once, and with one it says when th
         let base = runtimes.Setup.of_host(home.root,off)
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(.None) } {
             provide { RuntimeResources(base) } {
-                look_after(home)
+                let closed = home.clone()
+                closed.profile = .Some(harness.Profile {})
+                look_after(closed)
                 assert RuntimeSettings.startup().ready
             }
             provide { ManagedResources(base,off,.None) } { assert RuntimeSettings.startup().ready }

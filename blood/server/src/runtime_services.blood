@@ -68,12 +68,14 @@ fn settled(error: Option<str>) -> protocol.RuntimeStartup {
 }
 
 /// Only a server with something to prepare isn't ready yet.
-priv fn at_start(prepares: bool) -> protocol.RuntimeStartup { protocol.RuntimeStartup { ready: !prepares, error: .None, progress: .Some(.None) } }
+priv fn at_start(search: Option<AgentFinder>) -> std.sync.Mutex<protocol.RuntimeStartup> {
+    std.sync.Mutex.new(protocol.RuntimeStartup { ready: search.is_none(), error: .None, progress: .Some(.None) })
+}
 
 /// For a server that may download. Whatever it finds is for this process only.
 pub layer ManagedResources(base: runtimes.Setup, env: std.sys.EnvMap, search: Option<AgentFinder>): RuntimeSettings {
     let found: std.sync.Mutex<providers.Programs> = std.sync.Mutex.new(providers.Programs {})
-    let start: std.sync.Mutex<protocol.RuntimeStartup> = std.sync.Mutex.new(at_start(search.is_some()))
+    let start: std.sync.Mutex<protocol.RuntimeStartup> = at_start(search)
     let wanted: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
     fn setup() -> runtimes.Setup { base.clone() }
     fn finder() -> Option<AgentFinder> { search.clone() }

@@ -192,7 +192,11 @@ test "setup first chat starters are editable unsent drafts and preserve existing
     assert s.screen == .Onboarding && s.effects.is_empty()
     let choices = landing_hints(s)
     assert choices.len() >= 3
+    let .Some(chosen) = s.setup_models.confirmed.clone() else { assert false; return }
+    s.next_provider = ""
+    s.next_model = ""
     s.act(.Setup(.Starter(0)))
+    assert s.model == chosen.model && s.provider == chosen.provider && s.next_model == chosen.model
     assert s.screen == .Chat && s.draft_text() == choices[0].2 && s.setup.status == .Completed
     assert !s.effects.any(|e| e is .Send(_)) && !s.starting && !s.waiting
     let another = fixture("setup-starters")

@@ -224,7 +224,7 @@ priv fn find_programs(home: harness.Home) needs { ProviderEffects, RuntimeSettin
         if std.tasks.scope_cancelled() { return }
         let .Some(finder) = finder_for(home,id) else { continue }
         // One that fails now is looked for again before its first turn, which says why.
-        let _ = agent_status(home,id,.Status { latest: false },finder) catch { _ => continue }
+        let _ = agent_status(home,id,.Status { latest: false },finder) catch { protocol.Fault { .. } => continue }
     }
 }
 

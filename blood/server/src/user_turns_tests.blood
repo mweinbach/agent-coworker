@@ -11,7 +11,7 @@ priv fn put_live(clients: std.sync.Shared<std.sync.Mutex<Clients>>, job: harness
 }
 
 /// Lets the other tasks run. False if the test is over.
-priv fn nap(ms: i64) -> bool needs { std.tasks.Tasks } {
+fn nap(ms: i64) -> bool needs { std.tasks.Tasks } {
     std.tasks.sleep(std.time.millis(ms)) catch { std.tasks.Cancelled { .. } => return false }
     true
 }

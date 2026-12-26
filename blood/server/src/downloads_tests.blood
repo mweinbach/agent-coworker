@@ -144,7 +144,7 @@ test "background work without a grant ends at once, and with one it says when th
                 assert !RuntimeSettings.startup().ready
                 scope {
                     let care = fork { look_after(home) }
-                    for _ in 0..400 { if RuntimeSettings.startup().ready { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+                    for _ in 0..400 { if RuntimeSettings.startup().ready || !nap(10) { break } }
                     care.cancel()
                 }
                 assert RuntimeSettings.startup().ready && RuntimeSettings.startup().error.is_none()

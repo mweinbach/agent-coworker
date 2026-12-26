@@ -14,6 +14,9 @@ trace-step
 trace-image
 trace-edit
 trace-live
+chat-plan
+chat-plan-open
+chat-plan-long
 chat-failed
 chat-approval
 approval-risky
@@ -107,6 +110,7 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
         }
         "charts" => s.sample_chat("Chart kinds","Show me every kind of chart.",CHART_KINDS)
         "chat-demo" | "trace-collapsed" | "trace-expanded" | "trace-step" | "trace-image" | "trace-edit" | "trace-live" => s.trace_scene(name)
+        "chat-plan" | "chat-plan-open" | "chat-plan-long" => s.plan_scene(name)
         "chat-approval" => { s.trace_scene("chat-demo"); s.receive(DEMO_APPROVAL) }
         "approval-risky" => {
             s.receive(r#"{"id":"r","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"r","itemId":"r","command":"rm -rf build && git clean -fdx\ncargo build --release --workspace --all-features --target aarch64-apple-darwin","cwd":"/Projects/a-long-folder-name-without-any-breaks/another-long-directory/review","reason":"matches_dangerous_pattern","dangerous":true}}"#)

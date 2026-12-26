@@ -309,11 +309,10 @@ fn Row.starts_open(row: Row) -> bool { if row.step is .Some(step) { step.state i
 
 /// Makes all groups again, for a loaded chat or another view of it.
 fn Feed.regroup(mut f: Feed) {
-    let plan: Option<u64> = .None
     for i in 0..f.rows.len() {
         f.rows[i].head = i
-        f.rows[i].hidden = f.rows[i].role is .Note && !f.developer
-        if f.rows[i].role is .Checklist { if plan is .Some(old) { f.rows[old].hidden = true }; plan = .Some(i) }
+        // The plan stands above the composer, see [[plan_bar]].
+        f.rows[i].hidden = f.rows[i].role is .Checklist || (f.rows[i].role is .Note && !f.developer)
         f.hide_script(i)
     }
     for i in 0..f.rows.len() { f.join(i) }
@@ -325,9 +324,7 @@ fn Feed.regroup(mut f: Feed) {
 priv fn Feed.gather(mut f: Feed, i: u64) {
     if f.loading { return }
     if f.rows[i].role is .Note { f.rows[i].hidden = !f.developer }
-    if f.rows[i].role is .Checklist {
-        for j in 0..i { if f.rows[j].role is .Checklist { f.rows[j].hidden = true } }
-    }
+    if f.rows[i].role is .Checklist { f.rows[i].hidden = true }
     f.hide_script(i)
     f.sum_up(f.rows[i].head)
 }

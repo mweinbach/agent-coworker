@@ -271,3 +271,23 @@ test "workspace listing and preview refuse ambiguous controls and keep bounds in
         }
     }
 }
+
+test "a chat without a project runs in its own folder of the home, and nothing else there can be a workspace" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let base = config.canonicalize_physical(tmp.path())
+        let id = "0123456789abcdef0123456789abcdef"
+        let chat = "$base/chats/oneoff-$id"
+        for dir in [chat.clone(),"$chat/inner","$base/chats/other","$base/chats/oneoff-short","$base/.cowork/chats/oneoff-$id","$base/oneoff-$id"] { std.sys.Fs.make_dir_all(dir)? }
+        let args = Args { cwd: chat.clone() }
+        assert launch_roots(args,base) is .Some(roots) && roots.primary.path == chat && roots.projects.len() == 1
+        for dir in [base.clone(),"$base/chats","$chat/inner","$base/chats/other","$base/chats/oneoff-short","$base/.cowork","$base/.cowork/chats/oneoff-$id","$base/oneoff-$id"] {
+            args.cwd = dir.clone()
+            assert launch_roots(args,base).is_none()
+        }
+        std.sys.Fs.symlink("$base/.cowork","$base/chats/oneoff-${"a".repeat(32)}")?
+        args.cwd = "$base/chats/oneoff-${"a".repeat(32)}"
+        assert launch_roots(args,base).is_none()
+    }
+}

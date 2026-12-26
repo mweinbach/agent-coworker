@@ -1,0 +1,101 @@
+/// The plan of the running turn, in a slim card right above the composer. It says which step the turn is at and how many
+/// are done, and opens to all of them. The transcript shows no plan, because the card would stay where the turn first
+/// wrote it. When the turn ends the card goes, and the Context tab keeps the plan.
+namespace desktop
+
+const PLAN_HEAD: f32 = 36.0
+/// The most that the open list takes. A longer one scrolls.
+const PLAN_ROOM: f32 = 232.0
+const PLAN_LINE: f32 = 28.0
+
+/// The steps of the plan that the running turn wrote last, or none.
+fn State.live_plan(s: State) -> Vec<Todo> {
+    if s.running == "" { return [] }
+    let i = s.feed.rows.len()
+    while i > 0 {
+        i -= 1
+        if s.feed.rows[i].role is .Checklist { return if s.feed.rows[i].turn == s.running { s.feed.rows[i].plan() } else { [] } }
+    }
+    []
+}
+
+/// Each line of the row starts with its mark.
+priv fn Row.plan(row: Row) -> Vec<Todo> {
+    let out: Vec<Todo> = []
+    for text in row.text.lines() {
+        if text == "" { continue }
+        let status = if text.starts_with("✓") { "completed" } else if text.starts_with("›") { "in_progress" } else { "pending" }
+        out.push(Todo { status: status.clone(), words: text[text.find("  ") ?? 0..].trim().clone() })
+    }
+    out
+}
+
+/// The step that the turn is at: the one it works on, or else the first that isn't done.
+priv fn plan_step(steps: Vec<Todo>) -> Option<u64> {
+    for i in 0..steps.len() { if steps[i].status == "in_progress" { return .Some(i) } }
+    for i in 0..steps.len() { if steps[i].status != "completed" { return .Some(i) } }
+    .None
+}
+
+fn plan_bar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let steps = s.live_plan()
+    if steps.is_empty() { return }
+    let done = steps.filter({ t => t.status == "completed" }).len()
+    let open = s.chat.plan_open
+    let words: str = if plan_step(steps) is .Some(i) { if open { "Plan" } else { steps[i].words.clone() } } else { "All steps done" }
+    let style = v.style(ui.Style { bg: .Some(p.bg), radius: 12.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })
+    v.col("plan",ui.Box { max_w: 768.0, style }) { mut v =>
+        let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 11.0, font: font(0.0,0), pad: ui.Insets.zero() })
+        v.stack("head",ui.Box { h: .Fixed { pt: PLAN_HEAD } }) { mut v =>
+            v.button_box("toggle","$words, $done of ${steps.len()} steps done",.Fill,.Fill,press,.Chat(.Plan { helper: s.is_helper() }))
+            v.describe(if open { ui.EXPANDED } else { 0u8 },"")
+            v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(13.0,0.0) }) { mut v =>
+                v.decorative()
+                let share = done.to_f32()/steps.len().to_f32()
+                v.canvas_static("ring",ui.Size { w: 16.0, h: 16.0 }) { mut c => ring(mut c,15.0,2.0,p.edge_strong,[(share,if share >= 1.0 { p.green } else { p.accent })]) }
+                caption(mut v,"step",words,p.text,14.0,if open { 1 } else { 0 },true)
+                caption(mut v,"count","$done of ${steps.len()}",p.dim,13.0,0,false)
+                fold_mark(mut v,p,"arrow",open,14.0,p.dim)
+            }
+        }
+        let at = openness(mut v,p,"open",open,.Fold)
+        if at <= 0.0 { return }
+        let tall = std.num.min(PLAN_ROOM,steps.len().to_f32()*PLAN_LINE+8.0)
+        v.scroll("steps",ui.Box { max_h: std.num.max(0.5,(if at < 1.0 { tall } else { PLAN_ROOM })*at), gap: 6.0, pad: ui.Insets { left: 13.0, right: 13.0, top: 2.0, bottom: 11.0 } }) { mut v =>
+            for i in 0..steps.len() {
+                let finished = steps[i].status == "completed"
+                let now = steps[i].status == "in_progress"
+                v.row_ix(i,ui.Box { gap: 9.0 }) { mut v =>
+                    v.col("mark",ui.Box { w: .Fixed { pt: 16.0 }, pad: ui.Insets { left: 1.0, top: 3.0 } }) { mut v =>
+                        symbol(mut v,"icon",if finished { "circle-check" } else if now { "loader-circle" } else { "circle-dashed" },14.0,if finished { p.green } else if now { p.accent } else { p.faint })
+                    }
+                    set_text(mut v,"words",steps[i].words,p.small(if finished { p.dim } else { p.text }),width-53.0)
+                }
+            }
+        }
+    }
+}
+
+/// A turn that looks through a folder, with its plan.
+fn State.plan_scene(mut s: State, name: str) {
+    s.feed = s.new_feed()
+    s.title = "Look through the research"
+    s.running = "a"
+    for line in PLAN_TURN.lines() { s.feed.item("a",std.json.Value.parse(line) ?? .Null,true) }
+    if name == "chat-plan-long" {
+        let rows: Vec<std.json.Value> = []
+        for i in 1..=14 { rows.push(loose.object([("content",loose.text(if i % 5 == 0 { "Compare the numbers in part $i with last year's workbook, and write down every one that differs by more than two percent" } else { "Read part $i" })),("status",loose.text(if i < 5 { "completed" } else if i == 5 { "in_progress" } else { "pending" }))])) }
+        s.feed.item("a",loose.object([("id",loose.text("plan-3")),("type",loose.text("todos")),("todos",loose.list(rows))]),true)
+    }
+    s.feed.item("a",std.json.Value.parse(PLAN_NOW) ?? .Null,false)
+    if name != "chat-plan" { s.act(.Chat(.Plan { helper: false })) }
+}
+
+priv const PLAN_TURN: str = r#"{"id":"q","type":"userMessage","content":[{"type":"text","text":"can you check out everything we got here?"}]}
+{"id":"ls","type":"toolCall","toolName":"bash","state":"completed","args":{"command":"ls -R"},"result":{"stdout":"Research\noutputs","exitCode":0}}
+{"id":"plan-1","type":"todos","todos":[{"content":"Inspect workspace structure, sizes, and metadata","status":"in_progress"},{"content":"Read Research markdown notes","status":"pending"},{"content":"Inspect PDFs and Excel workbook in outputs/","status":"pending"},{"content":"Inspect scripts, data, QA log, and assets in .work/","status":"pending"},{"content":"Summarize everything clearly for the user","status":"pending"}]}
+{"id":"read-1","type":"toolCall","toolName":"read_file","state":"completed","args":{"path":"Research/notes.md"},"result":{"lines":120}}
+{"id":"m1","type":"agentMessage","text":"The folder holds market notes, two reports and a workbook. I'm reading the notes first."}
+{"id":"plan-2","type":"todos","todos":[{"content":"Inspect workspace structure, sizes, and metadata","status":"completed"},{"content":"Read Research markdown notes","status":"in_progress"},{"content":"Inspect PDFs and Excel workbook in outputs/","status":"pending"},{"content":"Inspect scripts, data, QA log, and assets in .work/","status":"pending"},{"content":"Summarize everything clearly for the user","status":"pending"}]}"#
+
+priv const PLAN_NOW: str = r#"{"id":"read-2","type":"toolCall","toolName":"read_file","state":"running","args":{"path":"Research/market.md"}}"#

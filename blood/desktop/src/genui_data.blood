@@ -421,7 +421,7 @@ priv fn legend(mut v: ui.View<Msg>, p: Paint, parts: Vec<Slice>, values: bool, w
 }
 
 /// A ring that starts at the top, in parts of a whole.
-priv fn ring(mut c: ui.canvas.Ctx, size: f32, thick: f32, track: ui.Color, parts: [(f32,ui.Color)]) {
+fn ring(mut c: ui.canvas.Ctx, size: f32, thick: f32, track: ui.Color, parts: [(f32,ui.Color)]) {
     let mid = ui.canvas.Pt.new(size/2.0,size/2.0)
     let r = (size-thick)/2.0
     let turn = 2.0*std.f32.PI

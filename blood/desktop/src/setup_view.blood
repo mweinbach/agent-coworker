@@ -132,7 +132,7 @@ priv fn welcome(mut v: ui.View<Msg>, p: Paint) {
     }
     v.row("privacy",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         symbol(mut v,"approval","circle-check",16.0,p.accent)
-        paragraph(mut v,"hint","Command approvals stay on by default. Cowork always asks before running commands.",p.dim,12.0)
+        paragraph(mut v,"hint","Cowork edits files in your workspace. It asks before it changes anything else or runs a command without protection.",p.dim,12.0)
     }
 }
 

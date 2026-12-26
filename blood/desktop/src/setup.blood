@@ -223,6 +223,12 @@ priv fn State.finish_setup(mut s: State, text: str) {
         s.error = "There is already a draft in this project. Open the chat to continue editing it."
         return
     }
+    // The composer shows what new chats start with, which the user just confirmed.
+    if s.setup_models.confirmed is .Some(d) {
+        s.next_provider = d.provider.clone()
+        s.next_model = d.model.clone()
+        s.for_next_chat()
+    }
     s.end_setup(.Completed)
     if text != "" { s.set_draft(text) }
 }

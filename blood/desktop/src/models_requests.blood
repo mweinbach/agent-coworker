@@ -4,6 +4,8 @@ namespace desktop
 struct ModelsPage {
     /// The provider that shows its account.
     open: str = "",
+    /// The provider that the user picked in the dialog. It comes first in its list.
+    lead: str = "",
     /// The way to sign in that shows, when a provider has several.
     method: str = "",
     runtimes: std.BTreeMap<str,Runtime> = std.BTreeMap.new(),
@@ -72,6 +74,9 @@ fn State.models_action(mut s: State, move a: ModelsAction) {
             s.pages.ask = .Nothing
             // A search could hide the row that opens.
             let _ = s.pages.form.remove("provider search")
+            if s.providers.any(|x| x.id == id && s.awaits_access(x)) { s.review_access(id); return }
+            // So that it opens in view, however long the list is.
+            s.pages.models.lead = id.clone()
             s.open_provider(id)
         }
         .Access(id) => s.review_access(id)
@@ -161,7 +166,7 @@ priv fn State.open_provider(mut s: State, id: str) {
     if id == "lmstudio" && s.pages.models.studio.is_none() && !s.pages.options.no_studio { s.studio_request(STUDIO) }
 }
 
-/// Whether Cowork may not use this provider in this window yet, and the user can change that here.
+/// Whether Cowork may not use this provider yet, and the user can change that here.
 fn State.must_allow(s: State, id: str) -> bool {
     s.mode == .Main && s.server == "" && setup_visible(id) && s.needs_provider_permission(id)
 }
@@ -172,13 +177,18 @@ fn State.awaits_access(s: State, x: Provider) -> bool { s.must_allow(x.id) && !s
 /// Opens the page that says what a provider would do, with that provider open and first in the list.
 fn State.review_access(mut s: State, id: str) {
     s.start_setup(true)
-    if s.screen != .Onboarding || !setup_visible(id) || !s.providers.any(|x| x.id == id) { return }
+    if s.screen == .Onboarding && s.providers.any(|x| x.id == id) { s.show_in_setup(id) }
+}
+
+/// Opens a provider on the setup page and puts it first in the list.
+fn State.show_in_setup(mut s: State, id: str) {
+    if !setup_visible(id) { return }
     s.setup_models.order = [id.clone()]
     s.setup_models.order = s.setup_provider_order()
     s.setup_models.expanded = id.clone()
 }
 
-/// Providers that need the user's leave in this window go through the page that explains what they do.
+/// Providers that need the user's leave go through the page that explains what they do.
 priv fn State.may_use(mut s: State, id: str) -> bool {
     if s.mode == .Main && s.server == "" && s.needs_provider_permission(id) { s.review_access(id); return false }
     true
@@ -233,7 +243,7 @@ priv fn State.models_request(mut s: State, method: str, id: str, a: (str,std.jso
 }
 
 /// Shows the change at once. The answer has the whole catalog, and a failure reads it again.
-priv fn State.turn_models(mut s: State, id: str, names: Vec<str>, on: bool) {
+fn State.turn_models(mut s: State, id: str, names: Vec<str>, on: bool) {
     let list: Vec<std.json.Value> = []
     for n in names { list.push(loose.object([("id",loose.text(n)),("enabled",loose.flag(on))])) }
     if !s.issue("cowork/provider/model/setEnabled",loose.object([("provider",loose.text(id)),("models",loose.list(list))]),"","") { return }

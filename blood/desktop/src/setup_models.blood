@@ -279,8 +279,9 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
             return
         }
         .Model(id,model) => {
-            if !s.setup_usable(id) || !s.choices.any({ m => m.provider == id && m.id == model })
-                || !setup_model_id(model) { return }
+            let off = s.setup_turned_off(id,model)
+            if !s.setup_usable(id) || !setup_model_id(model) || (!off && !s.choices.any({ m => m.provider == id && m.id == model })) { return }
+            if off { s.turn_models(id,[model.clone()],true) }
             body.push("provider",loose.text(id))
             body.push("model",loose.text(model))
             body.push("config",loose.object([("preferredChildModel",loose.text(model)),("preferredChildModelRef",loose.text("$id:$model"))]))
@@ -398,7 +399,7 @@ priv fn setup_key(s: State, mut v: ui.View<Msg>, p: Paint, key: str, row: Provid
     v.col(key,ui.Box { gap: 6.0 }) { mut v =>
         caption(mut v,"words",method.label,p.dim,13.0,0,false)
         v.row("enter",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            secret_field(s,mut v,p,form,"Paste your API key…",std.num.min(360.0,card-32.0-108.0))
+            secret_field(s,mut v,p,form,"Paste your API key…",std.num.min(360.0,card-32.0-122.0))
             press(mut v,p,"save","key","Save key",.Primary,s.pages.text(form).trim() != "",move save)
         }
     }
@@ -418,7 +419,7 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
     let busy = s.checking_providers()
     let state = if !s.setup_online() { "" } else if n > 0 { "$n connected" } else if busy { "Checking…" } else { "None connected" }
     let about = if !s.setup_online() { "Connect to your project server to check providers." }
-        else if s.setup.return_page.is_some() { "Review provider access for this window. Your current chat and workspace defaults stay the same." }
+        else if s.setup.return_page.is_some() { "Review provider access. Your current chat and workspace defaults stay the same." }
         else if n > 0 { "Continue to choose a default model, or connect another provider." }
         else if s.setup_models.grants.providers.is_empty() { "Choose a provider. You'll review its access before Cowork connects." }
         else { "Sign in with an installed client or add an API key." }
@@ -451,7 +452,7 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
                         v.describe(if expanded { ui.EXPANDED } else { 0u8 },"")
                         monogram(mut v,q,"mark",setup_name(row))
                         caption(mut v,"name",setup_name(row),q.text,14.0,0,true)
-                        badge(mut v,q,"state",if !on { "Disabled" } else if row.ready { "Connected" } else { "Not connected" },if on && row.ready { .Good } else { .Plain })
+                        badge(mut v,q,"state",if !on { "Not set up" } else if row.ready { "Connected" } else { "Not connected" },if on && row.ready { .Good } else { .Plain })
                         fold_mark(mut v,p,"chevron",expanded,16.0,q.dim)
                     }
                     if expanded {
@@ -475,11 +476,27 @@ priv fn State.setup_provider_items(s: State, d: SetupDefaults) -> Vec<MenuItem> 
     items
 }
 
-priv fn State.setup_model_items(s: State, d: SetupDefaults) -> Vec<MenuItem> {
+/// Whether a provider has this chat model, but pickers don't show it.
+priv fn State.setup_turned_off(s: State, provider: str, model: str) -> bool {
+    provider != "lmstudio" && setup_model_id(model) && speaks(model)
+        && s.providers.any({ row => row.id == provider && row.offers.any({ m => m.id == model && !m.on }) })
+}
+
+fn State.setup_model_items(s: State, d: SetupDefaults) -> Vec<MenuItem> {
     let items: Vec<MenuItem> = []
     for m in s.choices {
         if m.provider != d.provider || !setup_model_id(m.id) { continue }
         items.push(MenuItem { label: if m.label == "" { m.id.clone() } else { m.label.clone() }, msg: .SetupModel(.Model(m.provider.clone(),m.id.clone())), checked: d.model == m.id })
+    }
+    // What the provider also has. Settings list these as off, and choosing one turns it on.
+    let first = true
+    for row in s.providers {
+        if row.id != d.provider { continue }
+        for m in row.offers {
+            if !s.setup_turned_off(row.id,m.id) { continue }
+            items.push(MenuItem { label: m.name.clone(), msg: .SetupModel(.Model(row.id.clone(),m.id.clone())), checked: d.model == m.id, group: if first { .Some("More from ${setup_name(row)}") } else { .None } })
+            first = false
+        }
     }
     if items.is_empty() { items.push(MenuItem { label: "No enabled models", msg: .Dismiss, disabled: true }) }
     items

@@ -231,7 +231,9 @@ test "a provider is only asked if that makes sense" {
     assert said(bedrock.plan(Situation { cached: .Some(cached.clone()), can_ask: true })) == "2 ready -"
     assert said(bedrock.plan(Situation { cached: .Some(cached.clone()), can_ask: true, refresh: true })) == "ask"
     assert said(plain_provider(.Lmstudio)?.plan(fresh)) == "ask"
-    assert said(plain_provider(.ClaudeSdk)?.plan(Situation { cached: .Some(cached), can_ask: true, refresh: true })) == "bundled - -"
+    let claude = plain_provider(.ClaudeSdk)?
+    assert said(claude.plan(Situation { cached: .Some(cached), can_ask: true, refresh: true })) == "ask"
+    assert said(claude.plan(Situation { refresh: true })) == "bundled - -"
 }
 
 /// What is shown after asking, in few words.
@@ -290,4 +292,31 @@ test "a saved list does not keep what no longer holds" {
     let options = p.discovered(list, catalog).models[0].runtime_options ?? Map.new()
     assert !options.contains("reasoningSupported")
     assert options.contains("reasoningSource")
+}
+
+test "Claude Code's models have their own names, and its words for the newest ones don't repeat them" {
+    let answer = json(r#"{"models": [
+  {"value": "default", "resolvedModel": "claude-opus-9-1", "displayName": "Default (recommended)", "supportedEffortLevels": ["low", "high"]},
+  {"value": "opus", "resolvedModel": "claude-opus-9-1", "displayName": "Opus 9.1", "description": "For hard work", "supportedEffortLevels": ["low", "medium", "high", "max", "ultra"], "supportsThinkingOff": false},
+  {"value": "claude-opus-9-1", "displayName": "Opus 9.1 again"},
+  {"value": "claude-sonnet-9", "resolvedModel": "claude-sonnet-9", "displayName": "Claude Sonnet 9", "description": "", "supportedEffortLevels": ["low", "medium"], "supportsThinkingOff": true},
+  {"value": "claude-haiku-9", "supportsThinkingOff": true}, {"displayName": "Nothing"}
+]}"#)?
+    let found = claude_models(answer)
+    assert ids(found) == ["claude-opus-9-1", "claude-sonnet-9", "claude-haiku-9"]
+    assert [m.display_name.clone() for m in found] == ["Claude Opus 9.1", "Claude Sonnet 9", "claude-haiku-9"]
+    assert found[0].is_default == .Some(true) && found[1].is_default.is_none() && found[0].description == .Some("For hard work")
+    let .Some(opus) = found[0].reasoning else { assert false; return }
+    let .Some(sonnet) = found[1].reasoning else { assert false; return }
+    assert opus.default_effort == .Some("high") && opus.available_efforts == .Some(["low", "medium", "high", "max"])
+    assert sonnet.default_effort == .Some("medium") && sonnet.available_efforts == .Some(["none", "low", "medium"])
+    assert found[2].reasoning.is_none()
+    assert plain_provider(.ClaudeSdk)?.shown(Shown { models: .Some(found) }, config_core.ModelsDevSnapshot.bundled()?).default_model == "claude-opus-9-1"
+    let few = claude_models(json(r#"{"models": [
+  {"value": "default", "resolvedModel": "claude-new-9", "displayName": "Default (recommended)", "description": "New 9 · For most work"},
+  {"value": "opus", "resolvedModel": "claude-opus-9-1", "displayName": "Opus", "description": "Opus 9.1 · For hard work"}
+]}"#)?)
+    assert ["${m.display_name}, ${m.description ?? "-"}" for m in few] == ["Claude Opus 9.1, For hard work", "Claude New 9, -"] && few[1].is_default == .Some(true)
+    assert claude_models(json("{}")?).is_empty()
+    assert ids(claude_models(json(r#"{"models": [{"value": "default", "resolvedModel": "a"}]}"#)?)).is_empty()
 }

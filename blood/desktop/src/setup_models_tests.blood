@@ -567,6 +567,21 @@ test "a new key asks the provider for its models, also while another list is on 
     }
 }
 
+test "lists that the server got by itself come in, and a look at the accounts from before is renewed" {
+    let s = fixture("setup-provider")
+    s.pending.clear()
+    s.effects.clear()
+    let row = loose.object([("id",loose.text("claude-sdk")),("name",loose.text("Claude SDK")),("defaultModel",loose.text("b")),("models",loose.list([loose.object([("id",loose.text("a"))]),loose.object([("id",loose.text("b"))])]))])
+    let event = loose.object([("type",loose.text("provider_catalog")),("all",loose.list([row])),("connected",loose.list([loose.text("claude-sdk")]))])
+    s.provider_state.insert("claude-sdk",(false,"Nobody signed in"))
+    s.event("cowork/control/event",event)
+    assert s.choices.len() == 2 && s.asking("cowork/provider/status/refresh")
+    s.pending.clear()
+    s.provider_state.insert("claude-sdk",(true,""))
+    s.event("cowork/control/event",event)
+    assert !s.asking("cowork/provider/status/refresh") && !s.asking("cowork/provider/catalog/read")
+}
+
 test "Review access opens the chosen provider first, and allowing it looks up its models" {
     let s = fixture("setup-provider")
     s.setup = Setup { status: .Completed, reached: 4 }

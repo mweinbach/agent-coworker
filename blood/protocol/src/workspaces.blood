@@ -142,6 +142,8 @@ pub enum ControlEventNotice {
     PluginsCatalog(PluginsCatalogEvent),
     McpServers(McpServersEvent),
     SkillImprovementStatus(SkillImprovementStatusEvent),
+    /// The server got new lists of models by itself.
+    ProviderCatalog(ProviderCatalogEvent),
     McpServerAuthResult {
         @wire.Json(non_empty) session_id: str,
         @wire.Json(non_empty) name: str,

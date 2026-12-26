@@ -157,7 +157,10 @@ test "the catalog with a list is the same" {
         let w = world()?
         let bad: Vec<str> = []
         for c in interop.cases("model_catalog", "discovered")? {
-            let ours = interop.json_of<protocol.CatalogProvider>(w.provider(c)?.discovered(models_of(c, "models")?, w.catalog))
+            let p = w.provider(c)?
+            // Rust never asks Claude Code for its list, so it has no order for one.
+            if p.spec.id == .ClaudeSdk { continue }
+            let ours = interop.json_of<protocol.CatalogProvider>(p.discovered(models_of(c, "models")?, w.catalog))
             if interop.difference(interop.get(c, "models").encode(), ours, interop.get(c, "entry")) is .Some(d) { bad.push(d) }
         }
         check_none(bad)
@@ -176,6 +179,7 @@ test "the user's models and wishes count the same" {
         let bad: Vec<str> = []
         for c in interop.cases("model_catalog", "choices")? {
             let p = w.provider(c)?
+            if p.spec.id == .ClaudeSdk { continue }
             let custom = wire.decode<config.CustomModelStore>(store_of(p, interop.get(c, "custom")))?
             let wishes = wire.decode<config.ModelPreferences>(store_of(p, interop.get(c, "wishes")))?
             let ours = p.with_user_choices(p.discovered(models_of(c, "models")?, w.catalog), custom, wishes, w.catalog)

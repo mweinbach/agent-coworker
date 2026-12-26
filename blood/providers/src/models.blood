@@ -72,7 +72,7 @@ pub fn saved_models(from: ModelSources, own_logins: Set<protocol.ProviderId>, mu
 /// them into `question.programs`.
 pub fn programs_to_ask(from: ModelSources, question: ModelsQuestion) -> Vec<protocol.ProviderId> needs { std.sys.Clock, std.sys.Fs } {
     let saved = from.saved(question.own_logins)
-    let ids: Vec<protocol.ProviderId> = [.CodexCli, .AntigravityAcp]
+    let ids: Vec<protocol.ProviderId> = [.ClaudeSdk, .CodexCli, .AntigravityAcp]
     ids.filter { id =>
         let o = from.look(saved, id, BedrockLogin.none())
         (question.only ?? id) == id && o.p.plan(o.situation(question.refresh)) is .Ask
@@ -166,6 +166,8 @@ priv fn ModelSources.look(from: ModelSources, saved: SavedModels, id: protocol.P
             is_connected = is_connected || (std.sys.Fs.exists(config.join(from.paths.codex_auth, "auth.json")) ?? false)
             can_ask = is_connected || agent_releases.codex_override(from.env).is_some()
         }
+        // It only lists what the user's own sign-in has. A key is for turns, and goes nowhere here.
+        .ClaudeSdk => can_ask = saved.own_logins.contains(id)
         .AntigravityAcp => {
             is_connected = is_connected || agent_releases.wants_google_cloud(from.env)
             can_ask = is_connected || agent_releases.antigravity_override(from.env).is_some()
@@ -202,6 +204,10 @@ priv fn ModelSources.ask(from: ModelSources, o: Outlook, q: ModelsQuestion, logi
             let .Some(codex) = q.programs.codex else { fail not_installed(o.p.spec) }
             in_time(o.p.spec, q.timeout_ms) { try list_codex(codex) }?
         }
+        .ClaudeSdk => try {
+            let .Some(claude) = q.programs.claude else { fail not_installed(o.p.spec) }
+            in_time(o.p.spec, q.timeout_ms) { try list_claude(claude) }?
+        }
         .AntigravityAcp => try {
             let .Some(how) = q.programs.antigravity else { fail not_installed(o.p.spec) }
             in_time(o.p.spec, q.timeout_ms) { try list_antigravity(how, o.access, from.proxies) }?
@@ -214,7 +220,7 @@ priv fn ModelSources.ask(from: ModelSources, o: Outlook, q: ModelsQuestion, logi
     let (source, ttl): (config.DiscoverySource, i64) = match id {
         // It can change at any moment.
         .Lmstudio => (.LocalHttp, 0)
-        .CodexCli | .AntigravityAcp => (.AppServer, config.DISCOVERY_TTL_MS)
+        .CodexCli | .ClaudeSdk | .AntigravityAcp => (.AppServer, config.DISCOVERY_TTL_MS)
         _ => (.Api, config.DISCOVERY_TTL_MS)
     }
     // It works without saving it too. What was saved has no repeats.

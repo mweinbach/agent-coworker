@@ -79,3 +79,16 @@ test "Antigravity's settings name the provider only if there is a key" {
         }
     }
 }
+
+test "only the question for Claude Code's models leaves its traffic to the user" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("homes")?
+        defer t.close() ?? ()
+        let ours = std.sys.EnvMap.from([("PATH", "/usr/bin"), ("DISABLE_TELEMETRY", "own")])?
+        let turn = claude_env(t.path(), ours, ClaudeOptions {}, "/work")?
+        let lists = claude_env(t.path(), ours, ClaudeOptions { only_lists: true }, "/work")?
+        let quiet = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+        assert turn.get("DISABLE_TELEMETRY") == .Some("1") && turn.get(quiet) == .Some("1")
+        assert lists.get("DISABLE_TELEMETRY") == .Some("own") && lists.get(quiet).is_none() && lists.get("DISABLE_AUTOUPDATER") == .Some("1")
+    }
+}

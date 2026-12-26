@@ -47,7 +47,7 @@ pub fn Provider.discovered(p: Provider, list: Vec<config.CachedModel>, catalog: 
     if usual.is_none() { if p.usual_model() is .Some(own) { if seen.contains(own) { usual = .Some(own) } } }
     match p.spec.id {
         // These come in the order that they should have.
-        .Bedrock | .CodexCli | .AntigravityAcp => {}
+        .Bedrock | .CodexCli | .AntigravityAcp | .ClaudeSdk => {}
         .Google => models.sort_by { a, b => p.compare_gemini((a.id.clone(), a.display_name.clone(), a.description.clone()), (b.id.clone(), b.display_name.clone(), b.description.clone())) }
         _ => models.sort_by { a, b =>
             if usual == .Some(a.id.clone()) { return .Less }
@@ -131,7 +131,7 @@ priv fn set_compaction(mut m: protocol.CatalogModel, how: protocol.ModelCompacti
 priv fn Provider.turn_on_and_off(p: Provider, mut entry: protocol.CatalogProvider, custom: Vec<str>, wishes: Vec<config.ModelPreference>) {
     let picked = config.default_enabled_model_ids(p.models.view_of())
     // These programs only list what the user's plan has.
-    let all_count = p.spec.id is .CodexCli | .AntigravityAcp
+    let all_count = p.spec.id is .CodexCli | .AntigravityAcp | .ClaudeSdk
     let hosts_many = p.spec.transport == .ChatCompletions && p.spec.discovery == .Api
     let on = [m.id.clone() for m in entry.models if all_count || picked.contains(m.id) || custom.contains(m.id) || (hosts_many && is_picked_open_model(m.id))]
     if on.is_empty() { on = [m.id.clone() for m in entry.models] }

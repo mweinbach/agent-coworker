@@ -25,6 +25,9 @@ priv fn model_available(home: Home, provider: protocol.ProviderId, requested: Op
     if (try transport(home,provider)) is .Ok(.Some(_)) || (provider == home.provider && model == home.model) { return true }
     if config_core.supports_custom_models(provider) && home.profile is .Some(profile)
         && profile.paths is .Some(paths) && paths.root == home.root && config.is_custom_model(paths,provider,model) { return true }
+    // The provider listed it for the user's account.
+    if home.profile is .Some(profile) && profile.paths is .Some(paths) && paths.root == home.root
+        && config.find_discovered_model(paths,provider,model).is_some() { return true }
     let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
     let .Some(spec) = specs.get(provider) else { return false }
     if model == spec.default_model { return true }

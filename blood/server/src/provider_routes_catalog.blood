@@ -38,18 +38,21 @@ fn profile_catalog(
     // cause the RPC to report failure for an edit that already reached disk.
     if edit is .Some(request) { model_change(paths, request)? }
     let own = if refresh { refreshed_accounts(home, profile, paths, only).connected() } else { ProviderLogins.logins().connected() }
-    let commands = providers.Programs { codex: codex_of_turns(home, profile, paths) }
+    let commands = programs_of_turns(home, profile, paths)
     let event = providers.saved_models(source, own, mut aws)
     let connected = own.clone()
     for name in event.connected { if protocol.ProviderId.parse(name) is .Some(p) { let _ = connected.insert(p) } }
     if refresh {
         for p in protocol.ALL_PROVIDERS {
             if (only ?? p) != p || !provider_can_call(home, profile, p) { continue }
-            if p == .ClaudeSdk || p == .Lmstudio || p == .AntigravityAcp { continue }
+            if p == .Lmstudio { continue }
             if p == .Bedrock && !static_aws(saved) { continue }
-            if p == .CodexCli && commands.codex.is_none() { continue }
+            let is_program = p is .ClaudeSdk | .CodexCli | .AntigravityAcp
+            if is_program && !has_program(commands, p) { continue }
             let question = providers.ModelsQuestion {
-                refresh: true, only: .Some(p), programs: commands.clone(), own_logins: own.clone(), timeout_ms: 5_000,
+                refresh: true, only: .Some(p), programs: commands.clone(), own_logins: own.clone(),
+                // A program has to start first.
+                timeout_ms: if is_program { 15_000 } else { 5_000 },
             }
             let next = providers.read_models(source, question, mut aws)
             if next.connected.contains(p.text()) { let _ = connected.insert(p) }
@@ -68,6 +71,24 @@ fn profile_catalog(
     model_catalog.prefer_model(mut event, home.provider, home.model)
     event.session_id = .Some(id.clone())
     event
+}
+
+/// Asks the programs which models the user's account has, and gives the whole catalog. None if there is none to ask or it
+/// didn't work. The last lists stay then.
+fn learned_from_programs(home: harness.Home) -> Option<protocol.ProviderCatalogEvent> needs { ProviderEffects } {
+    let .Some(profile) = home.profile else { return .None }
+    let .Some(paths) = profile.paths else { return .None }
+    let .Ok(specs) = try provider_specs() else { return .None }
+    let id = harness.workspace_session_id(home)
+    let asked = false
+    for p in [protocol.ProviderId.ClaudeSdk, protocol.ProviderId.CodexCli, protocol.ProviderId.AntigravityAcp] {
+        if std.tasks.scope_cancelled() { return .None }
+        if !provider_can_call(home, profile, p) || !has_program(profile.programs, p) { continue }
+        if (try profile_catalog(home, profile, paths, specs, id, .Some(p), true, .None)).is_ok() { asked = true }
+    }
+    if !asked { return .None }
+    // A problem is only worth a message to somebody who asked for new lists.
+    (try profile_catalog(home, profile, paths, specs, id, .None, false, .None)).ok()
 }
 
 priv fn static_aws(saved: config.ConnectionStore) -> bool {

@@ -2,7 +2,19 @@
 namespace claude_sdk
 
 /// The first line. Claude Code only asks for permission after it.
-pub fn initialize_line() -> str { control_line("cowork-init", "initialize") }
+pub fn initialize_line() -> str { control_line(FIRST, "initialize") }
+
+priv const FIRST: str = "cowork-init"
+
+/// The answer to [[initialize_line]], which has the models of the user's account. None for any other line.
+pub fn offered(line: str) -> Option<std.json.Value> fails { inference.CallError } {
+    let .Ok(said) = try std.json.Value.parse(line) else { return .None }
+    if loose.text_at(said, "type") != .Some("control_response") { return .None }
+    let reply = loose.value_at(said, "response") ?? .Null
+    if loose.text_at(reply, "request_id") != .Some(FIRST.clone()) { return .None }
+    if loose.text_at(reply, "subtype") != .Some("success") { fail inference.CallError { message: loose.text_at(reply, "error") ?? "${PROGRAM} did not say what it offers." } }
+    .Some(loose.value_at(reply, "response") ?? .Null)
+}
 
 /// Stops the turn. Claude Code saves what it has.
 pub fn interrupt_line() -> str { control_line("cowork-interrupt", "interrupt") }

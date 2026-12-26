@@ -385,6 +385,40 @@ priv fn connected_now(home: harness.Home, id: protocol.ProviderId) -> (bool, boo
     (status.event.providers[id.index()].authorized, list.event.connected.contains(id.text()))
 }
 
+test "the server learns the models of a signed-in program by itself, and a chat may use them" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-learns")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let .Some(p) = home.profile else { assert false; return }
+            home.user_env = std.sys.EnvMap.from([("HOME","/home/fixture"),("USER","fixture"),("PATH","/usr/bin:/bin")])?
+            assert learned_from_programs(home).is_none()
+            let cli = providers.ClaudeCode {
+                command: "/bin/sh", version: "fixture", home: home.root.clone(), cwd: home.cwd.clone(), env: std.sys.EnvMap.empty(),
+                args: ["-c", r#"
+                    [ "$HOME" = /home/fixture ] || exit 3
+                    case "$*" in *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;; esac
+                    IFS= read -r line
+                    echo '{"type":"control_response","response":{"subtype":"success","request_id":"cowork-init","response":{"models":[{"value":"claude-new-1","displayName":"New 1"},{"value":"claude-new-2","displayName":"New 2"}]}}}'
+                "#, "fake-claude"],
+            }
+            home.profile = .Some(harness.Profile { paths: p.paths.clone(), enabled: [.ClaudeSdk], programs: providers.Programs { claude: .Some(cli) } })
+            let .Some(event) = learned_from_programs(home) else { assert false; return }
+            assert event.connected.contains("claude-sdk")
+            let row = event.all[protocol.ProviderId.ClaudeSdk.index()]
+            assert row.id == .ClaudeSdk && [m.display_name.clone() for m in row.models] == ["Claude New 1","Claude New 2"] && row.message.is_none()
+            // The user's plan has them all, so all are on.
+            assert row.models.all({ m => m.enabled != .Some(false) })
+            for (model,known) in [("claude-new-2",true),("claude-nobody-knows",false)] {
+                let .CreationPreflight(r) = harness.preflight(home,protocol.CreationPreflightParams { kind: .Chat, cwd: .None, provider: .Some(.ClaudeSdk), model: .Some(model.clone()) })? else { assert false; return }
+                assert r.checks.any({ c => c.id is .ModelAvailable && c.status is .Ok }) == known
+            }
+        }
+    }
+}
+
 test "the user's own sign-in with Claude Code counts, with their folder and without a key" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {

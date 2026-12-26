@@ -184,3 +184,15 @@ test "attachments" {
     let whole = loose.list(whole_content([ask, next])).encode()
     assert whole.contains("User: See\"},${pdf},${link},{\"type\":\"text\",\"text\":\"${csv}\\n${file}\"},${picture},")
 }
+
+test "only the answer to the first line says what Claude Code offers" {
+    let hello = std.json.Value.parse(initialize_line())?
+    let id = loose.text_at(hello, "request_id") ?? ""
+    let .Some(all) = offered("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{\"models\":[1]}}}")? else { assert false; return }
+    assert loose.items_of(loose.value_at(all, "models") ?? .Null).len() == 1
+    for line in ["", "not json", r#"{"type":"system"}"#, r#"{"type":"control_response","response":{"subtype":"success","request_id":"other"}}"#] { assert offered(line)?.is_none() }
+    let .Err(e) = try offered("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"$id\",\"error\":\"Too old\"}}") else { assert false; return }
+    assert e.message == "Too old"
+    let args = listing_arguments()
+    assert args.contains("--no-session-persistence") && args.contains("--strict-mcp-config") && args.contains(SETTINGS) && !args.contains("--model")
+}

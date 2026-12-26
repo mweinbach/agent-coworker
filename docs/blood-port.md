@@ -248,9 +248,10 @@ Finding models:
 
 - `blood/model_catalog` reads the lists of models that providers have and builds the catalog that the user sees. `providers.read_models` asks all of them side by side and keeps their lists in `cache/models`, which Rust uses too. If a provider fails, its last list is shown.
 - `providers.saved_models` builds the catalog without asking anyone. Call it after changes to custom models, to which models are on, or to preferences.
-- Claude Code has no list, so `claude-sdk` shows the models from our own files. The token of a Claude subscription is refused before anything is sent.
+- Claude Code says which models the user's account has in its answer to `initialize`, before any question. Only the user's own sign-in is asked, never with a key. Without telemetry it lists just the newest models, so for this question alone we leave that to the user's own `DISABLE_TELEMETRY`. The token of a Claude subscription is refused before anything is sent.
 - LM Studio's lists are only read. That loads no model.
-- Nobody has tried it with real accounts yet. The tests for Codex's and Antigravity's lists don't run on Windows.
+- With `--allow-downloads`, the server asks Claude Code, Codex and Antigravity for their models after each start and every four hours, and sends everyone the new catalog as a `provider_catalog` in `cowork/control/event`. We've seen it work with real accounts of all three.
+- The tests for the lists of Claude Code, Codex and Antigravity don't run on Windows.
 
 What the server (step 8) calls for each request:
 

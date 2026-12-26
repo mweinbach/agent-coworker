@@ -409,7 +409,7 @@ priv fn ModelRegistry.discovered_model(
 }
 
 /// Whether the provider's list of models also says which ones reason.
-priv fn lists_reasoning(spec: config_core.ProviderSpec) -> bool { spec.discovery == .Api || spec.id is .AntigravityAcp }
+priv fn lists_reasoning(spec: config_core.ProviderSpec) -> bool { spec.discovery == .Api || spec.id is .AntigravityAcp | .ClaudeSdk }
 
 /// The default options of any model id, known or not.
 pub fn ModelRegistry.option_defaults(

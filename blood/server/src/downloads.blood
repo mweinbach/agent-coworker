@@ -53,7 +53,7 @@ priv fn agent_name(id: protocol.ProviderId) -> str {
     match id { .ClaudeSdk => "Claude Code", .CodexCli => "Codex", _ => "Antigravity" }
 }
 
-priv fn has_program(p: providers.Programs, id: protocol.ProviderId) -> bool {
+fn has_program(p: providers.Programs, id: protocol.ProviderId) -> bool {
     match id {
         .ClaudeSdk => p.claude.is_some()
         .CodexCli => p.codex.is_some()
@@ -201,11 +201,11 @@ priv fn public_status(id: protocol.ProviderId, status: protocol.CodexStatus, act
 }
 
 /// The background work of a server that may download. It ends with its scope.
-fn look_after(home: harness.Home) needs { ProviderEffects, RuntimeSettings, std.os.Libc } {
+fn look_after(home: harness.Home, peers: std.sync.Shared<std.sync.Mutex<Clients>>) needs { ProviderEffects, RuntimeSettings, std.os.Libc } {
     if !(home.profile is .Some(profile) && profile.runtime_updates) { return }
     scope {
         let runtime = fork { prepare_runtime() }
-        let programs = fork { find_programs(home) }
+        let programs = fork { keep_lists(home, peers) }
         let next = std.sys.Clock.now() + CARE_FIRST_NS
         while !std.tasks.scope_cancelled() {
             if std.sys.Clock.now() >= next {
@@ -217,6 +217,15 @@ fn look_after(home: harness.Home) needs { ProviderEffects, RuntimeSettings, std.
         }
         runtime.join_ok()
         programs.join_ok()
+    }
+}
+
+/// Find the programs, and then ask them for their models now and then. Whoever is connected hears of the new lists.
+priv fn keep_lists(home: harness.Home, peers: std.sync.Shared<std.sync.Mutex<Clients>>) needs { ProviderEffects, RuntimeSettings } {
+    find_programs(home)
+    loop {
+        if learned_from_programs(with_found_programs(home)) is .Some(event) { tell_all(peers,[ReplyNews { thread: "", notice: .ControlEvent(.ProviderCatalog(event)) }]) }
+        std.tasks.sleep(std.time.millis((CARE_EVERY_NS / 1_000_000).to_i64())) catch { std.tasks.Cancelled { .. } => return }
     }
 }
 

@@ -132,18 +132,20 @@ test "background work without a grant ends at once, and with one it says when th
         // Nothing here may reach the network.
         let off = std.sys.EnvMap.from([("COWORK_DISABLE_RUNTIME","1"),(config_core.MODELS_DEV_REFRESH_ENV.clone(),"0")])?
         let base = runtimes.Setup.of_host(home.root,off)
+        let peers = std.sync.Shared.new(std.sync.Mutex.new(Clients {}))
+        defer std.sync.Shared.release_mutex(move peers)
         provide { model_http.SystemTls, model_http.KeptConnections, providers.KeptCodexServers, KeptProviderLogins(.None) } {
             provide { RuntimeResources(base) } {
                 let closed = home.clone()
                 closed.profile = .Some(harness.Profile {})
-                look_after(closed)
+                look_after(closed,peers)
                 assert RuntimeSettings.startup().ready
             }
             provide { ManagedResources(base,off,.None) } { assert RuntimeSettings.startup().ready }
             provide { ManagedResources(base,off,.Some(finder)) } {
                 assert !RuntimeSettings.startup().ready
                 scope {
-                    let care = fork { look_after(home) }
+                    let care = fork { look_after(home,peers) }
                     for _ in 0..400 { if RuntimeSettings.startup().ready || !nap(10) { break } }
                     care.cancel()
                 }

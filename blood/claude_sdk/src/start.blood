@@ -37,6 +37,14 @@ pub fn arguments(request: inference.StepRequest, session: Option<str>, prompt_fi
     out
 }
 
+/// How to start it only to hear what it offers, see [[offered]]. It asks no model anything and keeps no session.
+pub fn listing_arguments() -> Vec<str> {
+    [
+        "--print", "--setting-sources", "", "--settings", SETTINGS.clone(), "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
+        "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    ]
+}
+
 /// How much Claude should think, in Claude Code's words.
 fn effort(request: inference.StepRequest) -> Option<str> {
     match asked_effort(request) {

@@ -99,6 +99,24 @@ fn codex_of_turns(home: harness.Home, profile: harness.Profile, paths: config.Co
     if own_codex(home, profile, paths) is .Some(app) { .Some(app) } else { private_codex(home, profile, paths) }
 }
 
+/// The programs as turns run them, to ask them for their models. One with a sign-in of the user's own gets their
+/// environment, so that it finds it.
+fn programs_of_turns(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths) -> providers.Programs needs { std.sys.Fs } {
+    let out = providers.Programs { codex: codex_of_turns(home, profile, paths) }
+    let is_own = providers.names_user(home.user_env)
+    if provider_can_call(home, profile, .ClaudeSdk) && profile.programs.claude is .Some(how) && how.home == paths.root && trusted_program(home, how.command) {
+        let mine = how.clone()
+        if is_own { mine.env = home.user_env.clone() }
+        out.claude = .Some(mine)
+    }
+    if provider_can_call(home, profile, .AntigravityAcp) && profile.programs.antigravity is .Some(how) && how.home == paths.root && trusted_program(home, how.command) {
+        let mine = how.clone()
+        if is_own { mine.env = home.user_env.clone() }
+        out.antigravity = .Some(mine)
+    }
+    out
+}
+
 priv fn codex_unavailable() -> protocol.Fault {
     protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "Enable an installed Codex app server in this profile first.")
 }

@@ -26,8 +26,6 @@ pub fn Provider.plan(p: Provider, s: Situation) -> Plan {
     match p.spec.id {
         // It's on this computer, and its list changes with every download.
         .Lmstudio => return .Ask
-        // Claude Code decides for itself which models it has, and has no list for us.
-        .ClaudeSdk => return .Show { what: Shown {} }
         _ => {}
     }
     if s.can_ask && s.refresh { return .Ask }
@@ -36,7 +34,7 @@ pub fn Provider.plan(p: Provider, s: Situation) -> Plan {
     }
     if !s.can_ask && (s.refresh || !s.is_fresh) {
         let login = match p.spec.id {
-            .CodexCli => "account"
+            .CodexCli | .ClaudeSdk => "account"
             .AntigravityAcp | .Bedrock => "credentials"
             _ => "API key"
         }
@@ -62,7 +60,7 @@ pub fn Provider.after_asking(p: Provider, asked: Result<Vec<config.CachedModel>,
             if p.spec.id == .Bedrock { return Shown { models: .Some([]), state: .Some(.Empty) } }
             let nothing = "${name} model discovery returned no usable models."
             if cached is .Some(c) { if !c.models.is_empty() { return old_list(c, nothing) } }
-            if p.spec.id is .CodexCli | .AntigravityAcp { return Shown { state: .Some(.Unreachable), message: .Some("${nothing} Showing bundled model catalog.") } }
+            if p.spec.id is .CodexCli | .AntigravityAcp | .ClaudeSdk { return Shown { state: .Some(.Unreachable), message: .Some("${nothing} Showing bundled model catalog.") } }
             Shown { models: .Some([]), state: .Some(.Empty), message: .Some(nothing) }
         }
         .Err(why) => {

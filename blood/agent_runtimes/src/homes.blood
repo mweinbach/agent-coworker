@@ -14,6 +14,9 @@ pub struct ClaudeOptions {
     /// never see it.
     pub proxy: Option<ProxyLogin> = .None,
     pub never_thinks: bool = false,
+    /// To ask what it offers. Without the traffic that we otherwise turn off, it only knows its newest models, not all
+    /// that the account has. So here it's the user's own choice.
+    pub only_lists: bool = false,
 }
 
 /// Where Claude Code keeps its settings and sessions if there is an API key, in place of `~/.claude`.
@@ -33,6 +36,11 @@ pub fn claude_env(home: str, ours: std.sys.EnvMap, options: ClaudeOptions, works
     let set: Map<str, str> = Map.new()
     // A subagent in the background could go on after the turn, and nobody would hear from it.
     for name in ["DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] {
+        let is_traffic = name is "DISABLE_TELEMETRY" | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+        if options.only_lists && is_traffic {
+            if ours.get(name) is .Some(own) { set.insert(name.clone(), own.clone()) }
+            continue
+        }
         set.insert(name.clone(), "1")
     }
     // Or it cuts the description of `codeMode`, which has the signatures of our tools, after 4,096 characters.

@@ -155,6 +155,18 @@ fn State.reload_models(mut s: State, id: str) {
     s.ask("cowork/provider/status/refresh",loose.object([]),"")
 }
 
+/// The server asked the programs for their models by itself, which is after it found them. A look at the accounts from
+/// before that says that nobody has signed in.
+fn State.lists_came(mut s: State, event: std.json.Value) {
+    s.models(event)
+    for id in strings(event,"connected",64) {
+        if s.provider_state.get_cloned(id) is .Some((ready,_)) && !ready {
+            if !s.asking("cowork/provider/status/refresh") { s.ask("cowork/provider/status/refresh",loose.object([]),"") }
+            return
+        }
+    }
+}
+
 priv fn State.open_provider(mut s: State, id: str) {
     s.pages.wipe_secrets()
     s.pages.reveal = ""

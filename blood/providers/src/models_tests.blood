@@ -432,6 +432,43 @@ test "asks Antigravity, and signs in with the key if it has to" {
     }
 }
 
+/// Plays Claude Code, which says something else first.
+priv const LISTING_CLAUDE: str = r#"
+printf '%s\n' "$*" >'DIR/started'
+printf '%s|%s\n' "$HOME" "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" >>'DIR/started'
+IFS= read -r line; printf '%s\n' "$line" >'DIR/heard'
+echo '{"type":"system","subtype":"hello"}'
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"cowork-init","response":{"models":[{"value":"default","resolvedModel":"claude-b"},{"value":"claude-a","displayName":"A"},{"value":"best","resolvedModel":"claude-b","displayName":"B"}]}}}'
+cat >>'DIR/heard'
+"#
+
+test "asks Claude Code of somebody who signed in with it, without a question or a key" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        for signed_in in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("models")?
+            defer tmp.close() ?? ()
+            let l = lab(tmp.path())
+            let ask = asking_only(.ClaudeSdk)
+            if signed_in { let _ = ask.own_logins.insert(.ClaudeSdk) }
+            assert programs_to_ask(l.sources("")?, ask).contains(.ClaudeSdk) == signed_in
+            std.sys.Fs.make_dir_all("${tmp.path()}/.cowork")?
+            ask.programs.claude = .Some(ClaudeCode {
+                command: "/bin/sh", args: ["-c", LISTING_CLAUDE.replace("DIR", tmp.path()), "claude"], home: "${tmp.path()}/.cowork", version: "1.2.3", cwd: "${tmp.path()}/project",
+                env: std.sys.EnvMap.from([("HOME", "/home/fixture"), ("USER", "fixture"), ("PATH", "/usr/bin:/bin"), ("ANTHROPIC_API_KEY", "made-up"), ("CLAUDE_CODE_OAUTH_TOKEN", "made-up")])?,
+            })
+            let look = look_of(provide_none(l, [.Some(ask.clone())])[0], .ClaudeSdk)
+            assert (std.sys.Fs.exists("${tmp.path()}/heard") ?? false) == signed_in
+            if !signed_in { continue }
+            assert look == "ready on claude-a,claude-b" || look == "ready on claude-b,claude-a"
+            let started = std.sys.Fs.read_text("${tmp.path()}/started")?
+            assert started.contains("--no-session-persistence") && !started.contains("made-up")
+            let heard = std.sys.Fs.read_text("${tmp.path()}/heard")?
+            assert heard.contains("initialize") && !heard.contains(r#""type":"user""#)
+        }
+    }
+}
+
 test "learns how much Google's models think, and tells the next step" {
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("models")?

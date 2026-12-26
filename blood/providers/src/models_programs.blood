@@ -24,6 +24,25 @@ fn list_codex(codex: Codex) -> Vec<config.CachedModel> needs { std.sys.Clock, st
     all
 }
 
+/// What Claude Code offers with the user's own sign-in, which only it reads. It says so before any question, so no model
+/// is asked anything.
+fn list_claude(how: ClaudeCode) -> Vec<config.CachedModel> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let args = how.args.clone()
+    for a in claude_sdk.listing_arguments() { args.push(a.clone()) }
+    let env = agent_runtimes.claude_env(how.home, how.env, agent_runtimes.ClaudeOptions { only_lists: true }, how.home)?
+    // Nothing in the folder counts, but it isn't a project's either.
+    let program = agent_program.Program.start(agent_program.Launch { name: claude_sdk.PROGRAM.clone(), command: how.command.clone(), args, cwd: how.home.clone(), env })?
+    defer program.close()
+    program.send(claude_sdk.initialize_line())?
+    loop {
+        match program.next(agent_program.PAUSE_NS)? {
+            .Nothing => {}
+            .End => fail program.ended_early()
+            .Line { text } => if claude_sdk.offered(text)? is .Some(answer) { return model_catalog.claude_models(answer) }
+        }
+    }
+}
+
 /// What Antigravity offers in a new session. No model is asked anything, and the session is closed again.
 fn list_antigravity(how: Antigravity, access: Access, proxies: model_http.ProxySettings) -> Vec<config.CachedModel>
     needs {

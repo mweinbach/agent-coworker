@@ -79,6 +79,47 @@ fn says(list: std.json.Value, word: str) -> bool {
     false
 }
 
+/// The models that Claude Code offers, from its answer to `initialize`.
+///
+/// It has a word for the newest of each kind, such as `opus`, and says which model that is now. We keep the model, so a
+/// chat stays with it. `default` is one of the others again.
+pub fn claude_models(answer: std.json.Value) -> Vec<config.CachedModel> {
+    let out: Vec<config.CachedModel> = []
+    let usual: Option<(str, str)> = .None
+    for entry in loose.items_of(loose.value_at(answer, "models") ?? .Null) {
+        let word = (loose.text_at(entry, "value") ?? "").trim()
+        let id = config_core.non_empty(loose.text_at(entry, "resolvedModel") ?? "") ?? word
+        if id == "" { continue }
+        let name = config_core.non_empty(loose.text_at(entry, "displayName") ?? "") ?? id.clone()
+        // Without all its lists, the version is only in here, as in `Opus 5.6 · For complex work`.
+        let about = loose.text_at(entry, "description") ?? ""
+        let mark: Option<u64> = try about.find(" · ")
+        if mark is .Some(at) && (word == "default" || about.starts_with("$name ")) {
+            name = about[..at].clone()
+            about = about[at + " · ".len()..].clone()
+        }
+        if !std.text.ascii_lower_str(name).contains("claude") { name = "Claude $name" }
+        if word == "default" {
+            usual = .Some((id, name))
+            continue
+        }
+        if out.any({ m => m.id == id }) { continue }
+        let words: Vec<str> = []
+        for x in loose.items_of(loose.value_at(entry, "supportedEffortLevels") ?? .Null) { if effort_word(x.as_str()) is .Some(e) { words.push(e) } }
+        if !words.is_empty() && loose.value_at(entry, "supportsThinkingOff") is .Some(.Bool { value: true }) { words.push("none") }
+        out.push(config.CachedModel {
+            id, display_name: name, description: config_core.non_empty(about), supports_image_input: .Some(true),
+            reasoning: best_reasoning(words, .None), runtime_options: .Some(found_through("claude-sdk")),
+        })
+    }
+    if usual is .Some((id, name)) {
+        // Only `default` may say which one it is.
+        if !out.is_empty() && !out.any({ m => m.id == id }) { out.push(config.CachedModel { id: id.clone(), display_name: name.clone(), supports_image_input: .Some(true) }) }
+        for m in mut out { if m.id == id { m.is_default = .Some(true) } }
+    }
+    out
+}
+
 priv struct Choice { id: str, name: Option<str>, description: Option<str> }
 
 /// The models that Antigravity offers in a new session. `hello` is its answer to `initialize` and `session` the one to
@@ -118,13 +159,13 @@ pub fn antigravity_models(hello: std.json.Value, session: std.json.Value) -> Vec
         out.push(config.CachedModel {
             id: c.id.clone(), display_name: c.name.clone() ?? c.id.clone(), description: c.description.clone(), supports_image_input: sees,
             is_default: if is_picked || (picked.is_none() && (in_use == c.id || effort_after(in_use, c.id).is_some())) { .Some(true) } else { .None },
-            reasoning: antigravity_reasoning(own, usual), runtime_options: .Some(found_through("antigravity-acp")),
+            reasoning: best_reasoning(own, usual), runtime_options: .Some(found_through("antigravity-acp")),
         })
     }
     out
 }
 
-priv fn antigravity_reasoning(words: Vec<str>, usual: Option<str>) -> Option<config.CachedReasoning> {
+priv fn best_reasoning(words: Vec<str>, usual: Option<str>) -> Option<config.CachedReasoning> {
     let said = [effort_word(.Some(w.clone())) ?? "" for w in words]
     let all = [e.clone() for e in config_core.REASONING_EFFORTS if said.contains(e)]
     if all.is_empty() { return .None }

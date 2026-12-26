@@ -313,12 +313,12 @@ priv fn AntigravityTurn.prompt(
                     if antigravity_acp.ended_call(params) is .Some(call) { changes.ended(call) }
                 }
                 .Ok(.Some(.Call { id, method, params })) => {
-                    if method == ASKS_PERMISSION {
+                    let asking: Option<Asking> = if method == ASKS_PERMISSION {
                         let known: Option<std.json.Value> = if antigravity_acp.call_id(params) is .Some(call) { updates.about(call) } else { .None }
-                        let _ = waiting.try_send(Asking.Permission { id, question: antigravity_acp.Question.of(params, known) })
-                        questions.push(fork { t.answer_next(waiting, outbox, changes) })
-                    } else if method == antigravity_acp.ASKS_FORM && t.can_ask() {
-                        let _ = waiting.try_send(Asking.Form { id, params })
+                        .Some(.Permission { id: id.clone(), question: antigravity_acp.Question.of(params, known) })
+                    } else if method == antigravity_acp.ASKS_FORM && t.can_ask() { .Some(.Form { id: id.clone(), params }) } else { .None }
+                    if asking is .Some(open) {
+                        let _ = waiting.try_send(open.clone())
                         questions.push(fork { t.answer_next(waiting, outbox, changes) })
                     } else { outbox.refuse(id, -32601, "Unsupported ACP client method: ${method}") }
                 }

@@ -118,8 +118,11 @@ priv fn mobile_journal_case(home: harness.Home, sticky: std.sync.Shared<std.sync
     }))
     let _ = harness.record(home,thread,work.id,frame)?
     signal(sticky)
-    assert read_event(home,sticky,bridge,reader) == frame
-    assert read_event(home,sticky,bridge,reader) == ""
+    // The phone that started the turn reads it like any other.
+    for client in [stream.clone(),reader.clone()] {
+        assert read_event(home,sticky,bridge,client) == frame
+        assert read_event(home,sticky,bridge,client) == ""
+    }
     mobile_decision_case(home,sticky,bridge,stream,work)
     let stale = r#"{"id":10,"method":"turn/interrupt","params":{"threadId":"THREAD","turnId":"TURN"}}"#.replace("THREAD",thread)
     assert mobile_rpc(home,sticky,bridge,"handset",paired(),stale).body.contains(r#""interrupted":false"#)

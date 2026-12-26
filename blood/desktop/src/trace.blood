@@ -181,8 +181,9 @@ priv fn thought(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, at: u64, widt
     v.col("text",ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, top: if plain { 8.0 } else { 2.0 }, bottom: if plain { 8.0 } else { 12.0 } } }) { mut v =>
         let key = RowKey { index: at, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
         let settled = std.num.min(row.blocks.len(),MAX_BLOCKS)
-        if settled == 0 && row.tail.is_empty() { passage(mut v,"empty",if row.text.trim() == "" { "Thinking" } else { shorten(row.text,8192) },p.trace(p.dim)); return }
+        if settled == 0 && row.tail.is_empty() { passage(mut v,"empty",if row.text.trim() == "" || !row.finalized { "Thinking" } else { shorten(row.text,8192) },p.trace(p.dim)); return }
         prose(s,mut v,p,row.blocks,0,settled,Prose { width: width-24.0, key: key.clone() },p.trace(p.dim))
+        if settled > 0 && !row.tail.is_empty() { spacer(mut v,"gap-tail",gap_before(row.tail[0],row.blocks[settled-1])) }
         if !row.tail.is_empty() && settled < MAX_BLOCKS { prose(s,mut v,p,row.tail,0,row.tail.len(),Prose { width: width-24.0, key: move key, first: settled, live: true },p.trace(p.dim)) }
     }
 }

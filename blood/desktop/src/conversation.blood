@@ -22,7 +22,16 @@ struct ChatView {
     sources: Option<RowKey> = .None,
     /// What a helper was asked to do, and whether all of it shows.
     asked: Vec<Block> = [], asked_text: str = "", asked_open: bool = false,
+    /// What scrolls by itself under the pointer, and whether the pointer is over the transcript of a helper.
+    inner: Option<Inner> = .None,
+    over_helper: bool = false,
+    /// The wheel turned the page since the last look at the clock, when that was, and whether it still does.
+    rolled: bool = false, rolled_at: u64 = 0, rolls: bool = false,
 }
+
+/// How far a box is scrolled, and how far it can be.
+@derive(Copy)
+struct Inner { at: f32, most: f32 }
 
 /// What only the conversation does.
 enum ChatAction {
@@ -45,6 +54,8 @@ enum ChatAction {
     /// Stops the turn, with or without its helpers.
     Stop(bool),
     HelperScroll(f32), HelperLatest, Prompt,
+    /// The wheel over something that has its own use for the pointer, in either transcript.
+    Roll(f32),
 }
 
 fn State.chat_action(mut s: State, move action: ChatAction) {
@@ -84,7 +95,8 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .AllSources => s.chat.sources = .None
         .Cited(mark) => if s.popup.card == .Cited { s.popup.key = move mark }
         .Stop(all) => { s.chrome.sheet = .None; s.stop_turn(all) }
-        .HelperScroll(dy) => for h in mut s.helper { h.feed.pan(dy) }
+        .HelperScroll(dy) => { s.chat.rolled = true; for h in mut s.helper { h.feed.pan(dy) } }
+        .Roll(dy) => if s.chat.over_helper { s.chat_action(.HelperScroll(dy)) } else { s.act(.Scroll(dy)) }
         .HelperLatest => for h in mut s.helper { h.feed.follow = true; h.feed.settle() }
         .Prompt => for h in mut s.helper { h.chat.asked_open = !h.chat.asked_open }
         .EndCompare => s.chat.comparison = .None
@@ -97,14 +109,15 @@ fn conversation(s: State, mut v: ui.View<Msg>, p: Paint, room: f32) {
     let width = std.num.min(768.0,room)
     if s.feed.rows.is_empty() && s.running == "" { v.col("empty",ui.Box { h: .Fill, justify: .Center }) { mut v => no_messages(s,mut v,p) }; return }
     transcript(s,mut v,p,width)
-    if s.waits_for_words() { v.col("wait",ui.Box { max_w: 768.0 }) { mut v => working_row(mut v,p) } }
+    if s.waits_for_words() && s.feed.last().is_none() { v.col("wait",ui.Box { max_w: 768.0 }) { mut v => working_row(mut v,p) } }
 }
 
 /// The rows of a feed, with the way back to its end.
 fn transcript(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let at = s.feed.list.shown()
     if s.feed.skipped { line(mut v,"The transcript reached its display limit.",p.dim,13.0) }
-    let helper = s.is_helper()
+    // While nothing else shows that a turn runs, its last message does. A line below the list would move all of it.
+    let waits = s.waits_for_words()
     v.stack("feed",ui.Box { h: .Fill, max_w: 768.0 }) { mut v =>
         v.list("transcript",ui.Box { h: .Fill },at) { mut v =>
             for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
@@ -117,12 +130,13 @@ fn transcript(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
                     if row.is_step() { turn_activity(s,mut v,p,i,width); return }
                     let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
                     message(s,row,i,mut v,p,Prose { width, key: move key, far: s.feed.far_blocks(i) })
+                    if waits && s.feed.last() == .Some(i) { spacer(mut v,"gap-working",14.0); working_row(mut v,p) }
                 }
                 // The whole message is what the pointer is over, so that its buttons show. The wheel stops at the first handler.
-                v.on_input() { move e => transcript_event(move e,helper) }
+                v.on_input() { move e => s.wheel_event(e) }
             }
         }
-        v.on_input() { move e => transcript_event(move e,helper) }
+        v.on_input() { move e => s.wheel_event(e) }
         latest_pill(s,mut v,p)
     }
 }
@@ -136,11 +150,32 @@ priv fn no_messages(s: State, mut v: ui.View<Msg>, p: Paint) {
     empty_state(mut v,p,"none",picture,(title,about)) { mut v => nothing(mut v) }
 }
 
-priv fn transcript_event(move e: ui.InputEvent, helper: bool) -> ui.Reply<Msg> {
-    match e.kind {
-        .Wheel { dy, .. } => .Send(if helper { .Chat(.HelperScroll(dy)) } else { .Scroll(dy) })
-        _ => .Pass
+/// The wheel over the chat. A box that scrolls by itself has it until its end, unless the page is already moving:
+/// then the page keeps it, whatever comes under the pointer.
+fn State.wheel_event(s: State, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let .Wheel { dy, .. } = e.kind else { return .Pass }
+    if !s.chat.rolls && s.chat.inner is .Some(box) && (if dy < 0.0 { box.at > 0.5 } else { box.at < box.most-0.5 }) { return .Pass }
+    .Send(if s.is_helper() { .Chat(.HelperScroll(dy)) } else { .Scroll(dy) })
+}
+
+/// Sees what scrolls under the pointer.
+fn State.look_under(mut s: State, scene: ui.Scene<Msg>) {
+    let (x,y) = (scene.eph.pointer_x,scene.eph.pointer_y)
+    s.chat.inner = if scene.scroll_range(x,y) is .Some(r) { .Some(Inner { at: scene.scroll_of(ui.Id { bits: r.key }), most: r.most }) } else { .None }
+    for h in mut s.helper { h.chat.inner = s.chat.inner; h.chat.rolls = s.chat.rolls }
+    s.chat.over_helper = if s.helper.is_empty() { false } else {
+        s.helper_place(scene) is .Some(r) && x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h
     }
+}
+
+/// How long the page keeps the wheel after its last turn, in milliseconds.
+priv const ROLL_MS: u64 = 180
+
+/// Follows whether the page still moves, for a clock in milliseconds.
+fn State.roll_on(mut s: State, now: u64) -> bool {
+    if std.mem.replace(mut s.chat.rolled,false) { s.chat.rolled_at = now; s.chat.rolls = true }
+    else if s.chat.rolls && now >= s.chat.rolled_at+ROLL_MS { s.chat.rolls = false }
+    s.chat.rolls
 }
 
 /// Whether a turn runs and nothing on the page shows it.
@@ -158,12 +193,12 @@ priv fn message(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, how:
         .Note => { note_row(row,mut v,p); return }
         _ => {}
     }
-    if row.blocks.is_empty() && row.tail.is_empty() { set_text(mut v,"body",shorten(row.text,8192),p.body(),how.width) }
+    if row.blocks.is_empty() && row.tail.is_empty() { if row.finalized { set_text(mut v,"body",shorten(row.text,8192),p.body(),how.width) } }
     else {
         let shown = std.num.min(row.blocks.len(),MAX_BLOCKS)
         prose(s,mut v,p,row.blocks,0,shown,how,p.body())
         if row.blocks.len() <= MAX_BLOCKS && !row.tail.is_empty() {
-            if shown > 0 { spacer(mut v,"gap-tail",10.0) }
+            if shown > 0 { spacer(mut v,"gap-tail",gap_before(row.tail[0],row.blocks[shown-1])) }
             prose(s,mut v,p,row.tail,0,std.num.min(row.tail.len(),MAX_BLOCKS),Prose { width: how.width, key: how.key.clone(), first: shown, live: true },p.body())
         }
     }

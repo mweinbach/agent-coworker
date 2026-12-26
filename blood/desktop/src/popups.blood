@@ -326,7 +326,19 @@ priv fn card_body(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) {
 /// `make` runs only then.
 @inline
 fn opens_popup(mut v: ui.View<Msg>, make: |ui.Rect| -> Popup) {
+    popup_control(mut v,false) { at => make(at) }
+}
+
+/// The same inside a chat, where the wheel moves the messages.
+@inline
+fn opens_popup_in_chat(mut v: ui.View<Msg>, make: |ui.Rect| -> Popup) {
+    popup_control(mut v,true) { at => make(at) }
+}
+
+@inline
+priv fn popup_control(mut v: ui.View<Msg>, in_chat: bool, make: |ui.Rect| -> Popup) {
     v.on_input() { move e =>
+        if in_chat && e.kind is .Wheel { dy, .. } { return .Send(.Chat(.Roll(dy))) }
         let presses = match e.kind {
             .Down { button, .. } => button == .Left
             .Key { key, repeat } => !repeat && (key is .Enter | .Space | .Down)

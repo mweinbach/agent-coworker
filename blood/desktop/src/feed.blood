@@ -8,14 +8,22 @@ const MAX_ROW: u64 = 262144
 const MAX_TEXT: u64 = 8 * 1024 * 1024
 
 
+/// How far beyond the page messages are drawn, so that a turn of the wheel seldom reaches one of unknown height.
+priv const AHEAD: f32 = 320.0
+
 @derive(Copy, Eq)
 enum Role { User, Agent, Reason, Tool, Note, Failure, Checklist }
 
 struct Feed {
     rows: Vec<Row> = [],
     follow: bool = true,
-    list: ui.VList = ui.VList.from(MAX_FEED_ROWS,0,[],[],500.0,128.0),
+    list: ui.VList = ui.VList.from(MAX_FEED_ROWS,0,[],[],500.0,AHEAD),
     measured_h: f32 = 500.0,
+    /// The first row that was drawn at the last measurement.
+    drawn_from: u64 = 0,
+    /// Shows the words of a reply at an even pace, and when it last did, in milliseconds.
+    paced: bool = false,
+    paced_at: u64 = 0,
     /// The width at the last measurement.
     page_w: f32 = 0.0,
     by_item: std.BTreeMap<str, u64> = std.BTreeMap.new(),
@@ -78,6 +86,9 @@ struct Row {
     blocks: Vec<Block> = [],
     tail: Vec<Block> = [],
     preview_end: u64 = 0,
+    /// How much of the text of a running reply shows, when it last grew and when it last showed more, in milliseconds.
+    shown: u64 = 0,
+    came_at: u64 = 0,
     finalized: bool = false,
     step: Option<Step> = .None,
     /// The row that draws this one. `group` is what the first row of a group knows about it.
@@ -133,7 +144,8 @@ fn Feed.stream(mut f: Feed, turn: str, item: str, role: Role, delta: str) {
     if n != delta.len() { f.skipped = true }
     if n == 0 { return }
     f.rows[i].text.push(delta[..n])
-    if role is .Agent | .Reason { f.rows[i].advance() }
+    f.rows[i].came_at = f.paced_at
+    if role is .Agent | .Reason && !f.paced { f.rows[i].show_all() }
     f.total += n
     f.version += 1
     f.rows[i].version = f.version
@@ -156,7 +168,7 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     }
     if role is .Agent | .Reason {
         if done { next.blocks = rich_text(next.text) }
-        else { next.advance() }
+        else { next.show_all() }
     }
     f.total = f.total - row.text.len() - row.details.len() + n + m
     f.version += 1
@@ -271,8 +283,12 @@ fn Feed.pan(mut f: Feed, amount: f32) {
     if !amount.is_finite() { return }
     f.settle()
     if f.follow { f.seen = f.rows.len() }
+    let before = f.list.offset()
     let _ = f.list.scroll_by(amount)
-    f.follow = f.list.offset() + ui.engine.units(f.measured_h) + 64 >= f.list.rows.total()
+    // Even the smallest move up leaves the end, or a slow finger would never get away from it.
+    let at_end = f.list.offset() + ui.engine.units(f.measured_h) + 64 >= f.list.rows.total()
+    if amount < 0.0 { if f.list.offset() < before { f.follow = false } }
+    else { f.follow = at_end }
 }
 
 /// Gives a new row to the group that ends the chat, or lets it start one.
@@ -415,7 +431,15 @@ fn State.measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     for h in mut s.helper {
         if h.feed.measured(scene,rail.child("body").child("helper")) { changed = true }
     }
+    s.look_under(scene)
     changed
+}
+
+/// Where the transcript of a helper is in the window.
+fn State.helper_place(s: State, scene: ui.Scene<Msg>) -> Option<ui.Rect> {
+    let docked = in_window("shell").child("rail")
+    let rail = if scene.rect_of(docked).is_some() { docked } else { in_window("drawers").child("over").child("place").child("rail") }
+    scene.rect_of(rail.child("body").child("helper"))
 }
 
 /// Says whether another drawing is needed, for another width. While a panel slides, the old heights do.
@@ -466,17 +490,25 @@ fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>, place: ui.Id) -> bool {
             sizes.push(f.list.rows.height(i))
             heads.push(false)
         }
-        f.list = ui.VList.from(MAX_FEED_ROWS,0,sizes,heads,f.measured_h,128.0)
+        f.list = ui.VList.from(MAX_FEED_ROWS,0,sizes,heads,f.measured_h,AHEAD)
         let _ = f.list.scroll_to(old)
         changed = true
     }
+    let within = f.list.anchor.within
     for i in at.first..std.num.min(at.end,f.list.len()) {
         let .Some(rect) = scene.rect_of(key.index(i)) else { continue }
         if rect.h < 0.0 || !rect.h.is_finite() || rect.h > 16777216.0 { continue }
-        if f.list.resize(i,rect.h) { changed = true }
+        let guess = f.list.rows.height(i)
+        let top = f.list.anchor.row
+        if f.list.resize(i,rect.h) {
+            changed = true
+            // A message that came in from above grows upwards, so that what was on the screen stays. After a jump nothing did.
+            if i == top && i < f.drawn_from && f.drawn_from < at.end && !f.follow { let _ = f.list.scroll_to(f.list.rows.top(i)+within+f.list.rows.height(i)-guess) }
+        }
         f.rows[i].drawn_h = rect.h
         if f.rows[i].role is .Agent && f.keep_heights(i,rect,is_moving,scene,key.index(i)) { changed = true }
     }
+    f.drawn_from = at.first
     let offset = f.list.offset()
     f.settle()
     changed || offset != f.list.offset()

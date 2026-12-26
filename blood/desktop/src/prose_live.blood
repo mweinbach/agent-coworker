@@ -1,0 +1,181 @@
+/// The end of a reply while it is still being written.
+///
+/// Half-written Markdown would show its signs and then jump when the rest arrives, so it is read as what it will most
+/// likely become. Words come in whole and at an even pace, however the provider cuts them.
+namespace desktop
+
+/// A sign that waits for its other half.
+@derive(Copy)
+priv struct Opener { sign: u8, count: u64, at: u64 }
+
+/// A text without its half-written signs: open ones are closed, and those that can still become anything wait.
+fn mended(text: str) -> str {
+    let end = text.len()
+    let mark = text.rfind("\u{e200}") ?? end
+    if mark < end && (try text.find_from("\u{e201}",mark)).is_err() { end = mark }
+    // The paragraph, item or table that is still open, and the last line.
+    let from: u64 = 0
+    let at: u64 = 0
+    let fence = ""
+    while true {
+        let stop = std.num.min(text.find_from("\n",at) ?? end,end)
+        let last = stop == end
+        let line = text[at..stop].trim_view()
+        if fence != "" {
+            let shuts = line.starts_with(fence) && only_marks(line,fence)
+            if last { return text[..if !line.is_empty() && only_marks(line,fence) { at } else { end }].clone() }
+            if shuts { fence = ""; from = stop+1 }
+        } else if line.starts_with("```") || line.starts_with("~~~") {
+            // Until the line is whole, its language can still change what it is.
+            if last { return text[..at].clone() }
+            fence = line[..run_length(line,0)].clone()
+        } else if line.is_empty() { if !last { from = stop+1 } }
+        else if begins_item(line) { from = at }
+        if last { break }
+        at = stop+1
+    }
+    if can_become_anything(text[at..end].trim_view()) { return text[..at].clone() }
+    let open = text[from..end]
+    if open.starts_with("|") && end-from < 600 && line_ends(open) < 2 { return text[..from].clone() }
+    if open.starts_with("    ") || open.starts_with("\t") || open.contains(r"$$") { return text[..end].clone() }
+    let out = text[..from].clone()
+    out.push(mended_line(open))
+    out
+}
+
+priv fn line_ends(text: str) -> u64 { let n: u64 = 0; for b in std.bytes.of_str(text) { if b == '\n' { n += 1 } }; n }
+
+priv fn begins_item(line: str) -> bool {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") || line.starts_with("#") || line.starts_with(">") { return true }
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' { i += 1 }
+    i > 0 && i+1 < line.len() && (line.byte(i) == '.' || line.byte(i) == ')') && line.byte(i+1) == ' '
+}
+
+/// The start of a line that can turn into a list, a rule, a heading or the line under one.
+priv fn can_become_anything(line: str) -> bool {
+    if line.is_empty() { return false }
+    let digits = line.byte(0) >= '0' && line.byte(0) <= '9'
+    for b in std.bytes.of_str(line) {
+        let ok = if digits { b >= '0' && b <= '9' || b == '.' || b == ')' } else { b is '-' | '=' | '*' | '_' | '+' | '#' | '>' | '`' | '~' | ' ' }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_gap(b: u8) -> bool { b is ' ' | '\n' | '\t' | '\r' }
+priv fn in_word(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 128 }
+
+/// One paragraph with its open signs closed. Of a link that is not whole only the words show.
+priv fn mended_line(text: str) -> str {
+    let open: Vec<Opener> = []
+    let end = text.len()
+    let code: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        let b = text.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '`' {
+            let n = run_length(text,i)
+            if closing_ticks(text,i+n,n) is .Some(next) { i = next; continue }
+            if text[i+n..].trim_view().is_empty() { end = i } else { code = n }
+            break
+        }
+        if b == '[' { open.push(Opener { sign: b, count: 1, at: i }); i += 1; continue }
+        if b == ']' {
+            let k = open.len()
+            while k > 0 && open[k-1].sign != '[' { k -= 1 }
+            if k == 0 { i += 1; continue }
+            if i+1 == end || text.byte(i+1) == '(' {
+                let close = text.find_from(")",i) ?? end
+                if close == end { end = i; break }
+                i = close
+            }
+            // What opened inside the brackets ends there.
+            open.truncate(k-1)
+            i += 1
+            continue
+        }
+        if !(b is '*' | '_' | '~') { i += 1; continue }
+        let n = run_length(text,i)
+        let after = i+n
+        let left = n
+        let shuts = i > 0 && !is_gap(text.byte(i-1)) && !(b == '_' && after < end && in_word(text.byte(after)))
+        while shuts && left > 0 && !open.is_empty() && open[open.len()-1].sign == b && open[open.len()-1].count <= left {
+            left -= open[open.len()-1].count
+            open.truncate(open.len()-1)
+        }
+        if left > 0 {
+            if after == end { end = i+n-left; break }
+            let opens = !is_gap(text.byte(after)) && !(b == '_' && i > 0 && in_word(text.byte(i-1))) && (b != '~' || left == 2)
+            if opens { open.push(Opener { sign: b, count: left, at: i }) }
+        }
+        i = after
+    }
+    // A picture shows when its address is there.
+    for k in 0..open.len() {
+        if open[k].sign == '[' && open[k].at > 0 && text.byte(open[k].at-1) == '!' { end = open[k].at-1; code = 0; open.truncate(k); break }
+    }
+    let out = ""
+    let at: u64 = 0
+    for o in open { if o.sign == '[' && o.at < end { out.push(text[at..o.at]); at = o.at+1 } }
+    if at < end { out.push(text[at..end]) }
+    if code == 0 && open.is_empty() { return out }
+    out = out.trim_end()
+    if code > 0 { out.push("`".repeat(code)) }
+    let k = open.len()
+    while k > 0 {
+        k -= 1
+        if open[k].sign == '[' { continue }
+        out.push((if open[k].sign == '*' { "*" } else if open[k].sign == '_' { "_" } else { "~" }).repeat(open[k].count))
+    }
+    out
+}
+
+/// The words that wait come in over about this time, in milliseconds.
+priv const PACE_MS: u64 = 140
+/// So long an unfinished word can wait for its end.
+priv const WORD_MS: u64 = 200
+
+fn Row.show_all(mut row: Row) {
+    row.shown = row.text.len()
+    row.advance()
+}
+
+/// Whether a word can end before byte `at`.
+priv fn ends_word(text: str, at: u64) -> bool { is_gap(text.byte(at)) || (text.byte(at) >= 128 && text.is_char_boundary(at)) }
+
+/// Shows some more of what has arrived. Says whether it did.
+priv fn Row.show_more(mut row: Row, now: u64, past: u64) -> bool {
+    let size = row.text.len()
+    if row.finalized || !(row.role is .Agent | .Reason) || row.shown >= size { return false }
+    let to = row.shown+std.num.max(past*90/1000+1,(size-row.shown)*past/PACE_MS)
+    while to < size && !ends_word(row.text,to) { to += 1 }
+    if to >= size {
+        to = size
+        // The last word may not be whole yet.
+        if now < row.came_at+WORD_MS {
+            let back = size-1
+            while back > row.shown && !ends_word(row.text,back) { back -= 1 }
+            if back > row.shown { to = back } else if size-row.shown < 48 { return false }
+        }
+    }
+    row.shown = to
+    row.advance()
+    true
+}
+
+/// Lets the words of running replies in at an even pace, for a clock in milliseconds. Says whether more shows now.
+fn Feed.pace(mut f: Feed, now: u64, smooth: bool) -> bool {
+    let past = std.num.clamp(now.saturating_sub(f.paced_at),1,100)
+    f.paced_at = now
+    f.paced = smooth
+    let changed = false
+    for i in f.rows.len()-std.num.min(8,f.rows.len())..f.rows.len() {
+        let grew = if smooth { f.rows[i].show_more(now,past) }
+            else if !f.rows[i].finalized && f.rows[i].role is .Agent | .Reason && f.rows[i].shown < f.rows[i].text.len() { f.rows[i].show_all(); true }
+            else { false }
+        if grew { f.version += 1; f.rows[i].version = f.version; changed = true }
+    }
+    changed
+}

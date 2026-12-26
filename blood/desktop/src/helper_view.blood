@@ -247,8 +247,9 @@ fn helper_tab(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
         }
         if h.feed.last().is_none() { passage(mut v,"none",if h.loading { "Loading activity…" } else { "No activity yet" },p.ui_text(p.dim)); return }
         transcript(h,mut v,p,room)
-        if h.waits_for_words() { working_row(mut v,p) }
+        if h.waits_for_words() && h.feed.last().is_none() { working_row(mut v,p) }
     }
+    v.on_input() { move e => h.wheel_event(e) }
 }
 
 priv const PROMPT_ROOM: f32 = 160.0

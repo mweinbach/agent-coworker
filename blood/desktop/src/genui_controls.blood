@@ -563,7 +563,7 @@ fn date_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f
         v.stack("trigger",ui.Box.fixed(own,32.0)) { mut v =>
             v.button_box("action",if n.word("label") == "" { "Date" } else { n.word("label") },.Fill,.Fill,style,.Popup(.Close))
             v.describe(if open { ui.EXPANDED } else { 0u8 },shown)
-            opens_popup(mut v) { at => Popup { key: key.clone(), at, card: .Date, width: 248.0 } }
+            opens_popup_in_chat(mut v) { at => Popup { key: key.clone(), at, card: .Date, width: 248.0 } }
             v.row("look",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
                 v.decorative()
                 symbol(mut v,"icon","clock",14.0,p.dim)

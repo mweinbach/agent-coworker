@@ -307,6 +307,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
 fn State.look_around(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
     let dirty = s.tick(now)
     if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
+    if s.outside_turn(std.sys.Clock.now()/1_000_000) { dirty = true }
     let running = s.running.clone()
     if s.feed.tick(now,running) { dirty = true }
     if s.feed.date_rows() { dirty = true }

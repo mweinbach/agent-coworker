@@ -10,7 +10,7 @@ struct Opening { name: str = "", stamp: u64 = 0, since: u64 = 0, is_shown: bool 
 /// Looks whether the notice has to come, change or go. True if so.
 fn State.opening_turn(mut s: State, now: u64) -> bool {
     let was_shown = s.opening.is_shown
-    if !s.browser.busy { s.opening.is_shown = false; s.opening.stamp = 0; return was_shown }
+    if !s.browser.busy || s.browser.again != "" { s.opening.is_shown = false; s.opening.stamp = 0; return was_shown }
     if s.opening.stamp != s.browser.stamp { s.opening.stamp = s.browser.stamp; s.opening.since = now; s.opening.is_shown = false; return was_shown }
     // The server gives a file in one piece. After that the worker reads it.
     let is_here = !s.pending.keys_cloned().any(|id| s.pending.get_view(id) is .Some(q) && q.method == "fs/preview")
@@ -27,6 +27,7 @@ fn State.stop_opening(mut s: State) {
     s.serial += 1
     s.browser.stamp = s.serial
     s.browser.busy = false
+    s.browser.again = ""
     s.opening = Opening {}
     s.stop_reloading()
 }

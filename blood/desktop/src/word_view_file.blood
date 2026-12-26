@@ -373,6 +373,7 @@ fn State.read_word(mut s: State, move read: WordRead) {
     s.serial += 1
     s.browser.stamp = s.serial
     s.browser.busy = true
+    s.browser.again = ""
     s.work.push(.Word { stamp: s.serial, read: move read, is_new: true })
 }
 
@@ -455,11 +456,8 @@ priv fn State.word_saved(mut s: State, p: Pending, move reply: protocol.OfficeOp
     if std.mem.take(mut s.word.file.leave) is .Some(next) { s.finish_leaving(next) }
 }
 
-fn State.word_changed_on_disk(mut s: State, hash: str) {
-    if hash == s.word.doc[0].file.hash || s.word_busy() { return }
-    if s.word.doc[0].is_dirty() { s.word.file.is_stale = true; s.word.file.error = "$CHANGED_ON_DISK"; return }
-    s.ask_word(.Compare)
-}
+/// Asks for the file to see whether it is another one now. The answer never replaces edits.
+fn State.look_at_word(mut s: State) { s.ask_word(.Compare) }
 
 /// Takes in a document from the worker.
 fn State.word_ready(mut s: State, stamp: u64, is_new: bool, move result: WordResult) {

@@ -14,7 +14,7 @@ priv fn State.selects(mut s: State, words: str) -> bool needs { drawing_fonts.Fo
     true
 }
 
-priv fn State.has_words(s: State, words: str) -> bool { !s.word.doc[0].session.matches(words).is_empty() }
+fn State.has_words(s: State, words: str) -> bool { !s.word.doc[0].session.matches(words).is_empty() }
 
 /// Where the first of these words is in the pane: the middle of its first letters.
 priv fn State.word_spot(mut s: State, words: str) -> (f32,f32) needs { drawing_fonts.FontFiles } {
@@ -201,16 +201,25 @@ test "in a protected form a click ticks a checkbox and offers the choices of a l
     }
 }
 
+/// The server's answer about the file on disk.
+fn State.word_answer(mut s: State, hash: str) {
+    let p = Pending { method: WORD_OPEN, value: "${s.word.doc[0].id}", stamp: s.generation }
+    s.word_result(p,std.json.Value.parse(wire.encode(saved_as(s.preview.path,hash))) ?? .Null)
+}
+
 test "a file that changed on disk is read again without edits, and only marked with them" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let s = fixture("word")
-        s.word_changed_on_disk(s.word.doc[0].file.hash.clone())
-        assert s.word.file.asked.is_none()
-        s.word_changed_on_disk("sha256:other")
+        s.look_at_word()
         assert s.word.file.asked.is_some() && !s.word.file.is_stale
         let edited = fixture("word-editor")
         edited.word_does(.Type("mine"))
-        edited.word_changed_on_disk("sha256:other")
+        // Our own save is no news, however much was typed since.
+        edited.look_at_word()
+        edited.word_answer(edited.word.doc[0].file.hash.clone())
+        assert !edited.word.file.is_stale && edited.word.file.asked.is_none()
+        edited.look_at_word()
+        edited.word_answer("sha256:other")
         assert edited.word.file.is_stale && edited.has_words("mine") && edited.word.file.asked.is_none()
     }
 }

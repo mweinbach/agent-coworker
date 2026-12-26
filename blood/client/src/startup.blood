@@ -6,13 +6,15 @@ pub struct Startup {
     providers: Vec<protocol.ProviderId> = [],
     programs: Vec<(protocol.ProviderId,str)> = [],
     settings: bool = false,
+    /// The runtime, agent programs of enabled providers and facts about models.
+    downloads: bool = false,
     tools: bool = false,
     memory: Option<str> = .None,
     mcp: bool = false,
 }
 
 pub fn Startup.empty(g: Startup) -> bool {
-    !g.settings && !g.tools && !g.mcp && g.memory.is_none() && g.providers.is_empty() && g.programs.is_empty()
+    !g.settings && !g.downloads && !g.tools && !g.mcp && g.memory.is_none() && g.providers.is_empty() && g.programs.is_empty()
 }
 
 /// Return the first unconsumed index. Leave other options to the application.
@@ -24,9 +26,10 @@ pub fn Startup.read(mut g: Startup, args: [str], index: u64) -> u64 fails { Erro
         inline = .Some(pair.after.clone())
         flag = pair.before.clone()
     }
-    if flag is "--allow-provider-settings" | "--enable-tools" | "--enable-mcp" {
+    if flag is "--allow-provider-settings" | "--allow-downloads" | "--enable-tools" | "--enable-mcp" {
         if inline.is_some() { fail problem("A launch switch cannot have a value.") }
         if flag == "--allow-provider-settings" { g.settings = true }
+        if flag == "--allow-downloads" { g.downloads = true }
         if flag == "--enable-tools" { g.tools = true }
         if flag == "--enable-mcp" { g.mcp = true }
         return index + 1
@@ -77,6 +80,7 @@ fn Startup.append_to(g: Startup, mut args: Vec<str>) fails { Error } {
         args.push("${id.text()}=$path")
     }
     if g.settings { args.push("--allow-provider-settings") }
+    if g.downloads { args.push("--allow-downloads") }
     if g.tools { args.push("--enable-tools") }
     if g.memory is .Some(policy) { args.push("--memory"); args.push(policy.clone()) }
     if g.mcp { args.push("--enable-mcp") }

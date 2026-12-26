@@ -97,7 +97,7 @@ priv fn RunPlan.of(home: Home, j: Job, control: ToolAccess, auth: Access) -> Run
     let id = data.provider
     let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
     let .Some(spec) = specs.get(id) else { fail invalid("Unknown provider.") }
-    let catalog = config_core.ModelsDevSnapshot.bundled() catch { _ => fail busy() }
+    let catalog = known_models(home,specs)?
     let model = checked_model(data.model)?
     let setup = make_setup(home,auth,data,control,spec,model,j.no_tools)?
     let prompt = turn_prompt(home,data,PromptInput {

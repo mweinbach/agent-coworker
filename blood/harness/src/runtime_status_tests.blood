@@ -23,7 +23,7 @@ test "runtime diagnostics read a fresh journal snapshot and include only the pub
         db.write("journal_failure_test", |mut tx: bsqlite.Database| {
             let _ = tx.exec("INSERT INTO thread_journal_failures VALUES ('other-thread',3,4,'2026-12-25T00:00:00Z','fixture-private-detail')")?
         })?
-        let .RuntimeDiagnosticsRead(next) = runtime_diagnostics(home)? else { assert false; return }
+        let next = runtime_diagnostics(home)?
         assert next.diagnostics.journal.untrusted_thread_count == 1
         assert next.diagnostics.journal.failed_write_count == 3 && next.diagnostics.journal.dropped_event_count == 4
         let text = wire.encode<protocol.RuntimeDiagnosticsReadResult>(next)

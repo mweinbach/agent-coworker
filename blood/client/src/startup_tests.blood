@@ -8,7 +8,7 @@ test "startup forwards structured arguments without shell splitting and defaults
     assert values.is_empty()
     let path = if std.os.target() is .Windows { "C:\\Programs\\my client.exe" } else { "/Applications/My CLI/tool=fixture" }
     let flags = ["--provider-program","codex-cli=$path","--enable-provider=codex-cli","--enable-provider","openai",
-        "--enable-provider","openai","--allow-provider-settings","--enable-tools","--enable-mcp"]
+        "--enable-provider","openai","--allow-provider-settings","--allow-downloads","--enable-tools","--enable-mcp"]
     let i = g.read(flags,0)?
     assert i == 2 && !g.valid() && (try g.append_to(mut values)).is_err() && values.is_empty()
     while i < flags.len() {
@@ -19,7 +19,7 @@ test "startup forwards structured arguments without shell splitting and defaults
     assert g.valid()
     g.append_to(mut values)?
     assert values == ["--enable-provider","codex-cli","--enable-provider","openai","--provider-program",
-        "codex-cli=$path","--allow-provider-settings","--enable-tools","--enable-mcp"]
+        "codex-cli=$path","--allow-provider-settings","--allow-downloads","--enable-tools","--enable-mcp"]
 }
 
 test "provider launch rejects empty names, option injection and duplicate executable selections" {

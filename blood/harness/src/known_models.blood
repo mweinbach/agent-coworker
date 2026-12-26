@@ -1,0 +1,14 @@
+/// What models.dev says about the models.
+namespace harness
+
+/// The folders of the home that this server uses, also for a profile without a store.
+pub fn cowork_paths(home: Home) -> config.CoworkPaths { config.CoworkPaths.of_home(std.path.parent(home.root) ?? home.root.clone()) }
+
+/// The catalog that belongs to this Cowork, or the newer one that the server has downloaded. Only a
+/// server that may download looks for that. This itself never uses the network.
+pub fn known_models(home: Home, specs: config_core.ProviderSpecs) -> config_core.ModelsDevSnapshot needs { std.sys.Fs } fails { protocol.Fault } {
+    if home.profile is .Some(profile) && profile.runtime_updates {
+        return config.load_models_dev(cowork_paths(home),specs) catch { _ => fail busy() }
+    }
+    config_core.ModelsDevSnapshot.bundled() catch { _ => fail busy() }
+}

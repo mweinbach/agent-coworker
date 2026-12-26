@@ -1,0 +1,89 @@
+/// The helper is a shell script here. CI tries the real one on macOS, see `smoke.sh`.
+namespace html_preview
+
+priv fn script(text: str, most_line: u64) -> agent_program.Launch {
+    agent_program.Launch { name: "HTML preview", command: "/bin/sh", args: ["-c", text.clone()], cwd: "/", env: std.sys.EnvMap.empty(), most_line }
+}
+
+priv fn page(html: str, timeout_ms: u64) -> Request {
+    Request { html: html.clone(), width: 400, appearance: .None, capture_screenshot: true, measure_widths: [320, 728], timeout_ms }
+}
+
+priv fn why_not(launch: agent_program.Launch, request: Request) -> str needs { std.sys.Process, std.sys.Clock } {
+    let answer = ask(launch, request) catch { Failure { why } => return why }
+    "worked: ${answer.width ?? 0}"
+}
+
+test "the helper gets one request and its answer comes back" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // It answers only if the request has what it should.
+        let answers = r#"IFS= read -r line; case "$line" in *'"captureScreenshot":true'*'"measureWidths":[320,728]'*) ;; *) exit 3;; esac
+            echo noise >&2
+            echo '{"width":400,"contentHeight":900,"capturedHeight":900,"consoleMessages":[{"level":"log","text":"hi"}],"missingImages":["a.png"],"screenshotBase64":"iVBORw==","screenshotWidth":800,"screenshotHeight":1800,"heights":[[320,950],[728,700]]}'"#
+        // Longer than a pipe holds.
+        let long = std.bytes.Bytes.new()
+        for _ in 0..300_000 { long.push_byte('x') }
+        let answer = ask(script(answers, MOST_ANSWER), page(std.text.from_utf8_lossy(long), 5_000))?
+        let got = response_of(answer)?
+        assert got.width == 400 && got.content_height == 900 && got.screenshot_png == [137, 80, 78, 71] && got.screenshot_height == 1800
+        assert got.console_messages[0].text == "hi" && got.missing_images == ["a.png"]
+        assert got.heights.len() == 2 && got.heights[1].width == 728 && got.heights[1].height == 700
+    }
+}
+
+test "a helper that hangs, breaks or says too much is stopped, and what it said stays out of the error" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let q = page("<p>private page</p>", 5_000)
+        assert why_not(script("read -r line; echo '{\"error\":\"unsupported_platform\"}'", MOST_ANSWER), q) == "unsupported_platform"
+        for bad in ["echo \"secret\" >&2; exit 1", "read -r line; echo \"$$line\" | tr -d '}'; exec sleep 30", "read -r line; head -c 200000 /dev/zero | tr '\\\\0' x; exec sleep 30"] {
+            let why = why_not(script(bad, 100_000), q)
+            assert why.starts_with("the preview") && !why.contains("secret") && !why.contains("private")
+        }
+        assert why_not(agent_program.Launch { name: "x", command: "/no/such/program", cwd: "/", env: std.sys.EnvMap.empty() }, q) == "could not start the preview"
+        // It never reads, and a pipe is too small for the request.
+        let start = std.sys.Clock.now()
+        let big = std.bytes.Bytes.new()
+        for _ in 0..300_000 { big.push_byte('x') }
+        assert why_not(script("exec sleep 30", MOST_ANSWER), page(std.text.from_utf8_lossy(big), 0)) == "timed out"
+        assert std.sys.Clock.now() - start < 10_000_000_000
+    }
+}
+
+test "cancelling stops the helper, and only two run at a time" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let busy: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(MOST_AT_ONCE)
+        defer std.sync.Shared.release_mutex(move busy)
+        let start = std.sys.Clock.now()
+        scope {
+            let all = std.tasks.scope_token()
+            let waiting = fork { (try in_turn(busy, script("exit 0", 100), page("x", 60_000))) is .Err(Failure { why: "cancelled" }) }
+            let running = fork { why_not(script("exec sleep 60", 100), page("x", 60_000)) == "cancelled" }
+            std.sys.Clock.sleep(std.time.millis(200))
+            all.cancel()
+            let (first, second) = (waiting.join_ok(), running.join_ok())
+            assert first && second
+        }
+        assert std.sys.Clock.now() - start < 10_000_000_000
+        assert busy.with_mutex { mut n => n == MOST_AT_ONCE }
+        busy.with_mutex { mut n => n = 0 }
+        assert (try in_turn(busy, script("read -r x; echo '{}'", 100), page("x", 5_000))).is_ok()
+        assert busy.with_mutex { mut n => n == 0 }
+    }
+}
+
+test "the helper's environment has no secret, and other systems say that they can't" {
+    let env = std.sys.EnvMap.empty()
+    for (key, value) in [("PATH", "/usr/bin"), ("HOME", "/Users/fake"), ("OPENAI_API_KEY", "fake"), ("COWORK_BROWSER_ACCESS_TOKEN", "fake"), ("DYLD_INSERT_LIBRARIES", "x")] {
+        env = env.clone().set(key, value)?
+    }
+    let clean = helper_env(env)
+    assert clean.len() == 2 && clean.get("HOME") == .Some("/Users/fake")
+    if std.os.target() is .MacOs { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, Offscreen("/bin/false", clean) } {
+        assert html_tools.HtmlPreview.preview(html_tools.PreviewRequest { html: "x", width: 400 }) is .Err("unsupported_platform")
+        assert html_tools.HtmlPreview.measure_heights("x", [400]).is_empty()
+    }
+}

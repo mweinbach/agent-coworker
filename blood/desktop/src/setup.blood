@@ -95,7 +95,7 @@ fn State.setup_can_continue(s: State) -> bool {
 fn State.setup_accepts(s: State, msg: Msg) -> bool {
     if msg is .Popup(_) | .Quit | .KeepOpen | .ConfirmClose | .Dismiss | .Error(_) | .Setup(_) { return true }
     if s.setup.confirm || s.verifying_exit { return false }
-    if s.setup_models.requested.is_some() { return msg is .SetupModel(.CancelRequest) | .SetupModel(.Allow) }
+    if s.setup_models.requested.is_some() { return msg is .SetupModel(.CancelRequest) | .SetupModel(.Allow) | .SetupModel(.PickProgram) }
     match msg {
         .ChooseFolder | .Workspace(_) | .Text { input: .Path, .. } => s.setup.step == 1
         .Reconnect => (s.setup_workspace() || s.setup.return_page.is_some()) && s.link == .Offline

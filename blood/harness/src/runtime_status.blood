@@ -1,4 +1,5 @@
-/// Startup is synchronous and offline. Blood saves journal entries in the same
+/// Startup here is synchronous and offline. A server that prepares the managed runtime in the
+/// background replaces that part. Blood saves journal entries in the same
 /// transaction as the session. There is no write-behind thread or delta send queue.
 namespace harness
 
@@ -12,7 +13,7 @@ priv fn read_health(home: Home) -> storage.JournalTotals needs { Disk } fails { 
     db.journal_totals() catch { _ => fail busy() }
 }
 
-fn runtime_diagnostics(home: Home) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+pub fn runtime_diagnostics(home: Home) -> protocol.RuntimeDiagnosticsReadResult needs { Disk } fails { protocol.Fault } {
     let totals = read_health(home)?
     let journal = protocol.JournalStats {
         untrusted_thread_count: totals.failed_threads, failed_write_count: totals.failed_writes,
@@ -28,5 +29,5 @@ fn runtime_diagnostics(home: Home) -> protocol.Reply needs { Disk } fails { prot
         wait_count: 0, timeout_count: 0, sqlite_lock_error_count: 0, stale_recovery_count: 0, last_wait_ms: 0, max_wait_ms: 0,
     }
     let diagnostics = protocol.RuntimeDiagnostics { startup: local_startup(), send_queue, journal, db_locks }
-    .RuntimeDiagnosticsRead(protocol.RuntimeDiagnosticsReadResult { diagnostics })
+    protocol.RuntimeDiagnosticsReadResult { diagnostics }
 }

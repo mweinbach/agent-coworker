@@ -27,7 +27,7 @@ priv const STUDIO_STATUS: str = "cowork/provider/lmstudio/local/status"
 priv const STUDIO_START: str = "cowork/provider/lmstudio/local/start"
 
 enum SetupModelAction {
-    Expand(str), Request, CancelRequest, Allow, Refresh, Reload, CheckStudio, StartStudio,
+    Expand(str), Request, CancelRequest, Allow, PickProgram, Refresh, Reload, CheckStudio, StartStudio,
     Provider(str), Model(str,str), Mcp(bool), Backups(bool), SignIn(str,str), FinishClientLogin,
 }
 
@@ -53,7 +53,7 @@ priv fn setup_visible(id: str) -> bool {
 priv fn SetupModels.offers(m: SetupModels, id: str, choice: SignIn) -> bool {
     if !m.grants.settings || !m.enabled(id) || id is "claude-sdk" | "lmstudio" { return false }
     if choice.api { return choice.method == "api_key" && choice.fields.is_empty() }
-    id == "codex-cli" && choice.method == "oauth_cli" && m.has_program("codex-cli")
+    id == "codex-cli" && choice.method == "oauth_cli"
 }
 
 priv fn State.setup_online(s: State) -> bool {
@@ -212,7 +212,7 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
     if s.screen != .Onboarding || !s.setup_online() { return }
     if s.setup.step == 2 {
         if s.pending_auth { return }
-        if action is .Request | .CancelRequest | .Allow { s.provider_permission(action); return }
+        if action is .Request | .CancelRequest | .Allow | .PickProgram { s.provider_permission(action); return }
         if s.setup_models.requested.is_some() { return }
         if s.challenge is .Some(c) {
             // CLI sign-in completes in the client. No browser code or subscription

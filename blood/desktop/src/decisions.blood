@@ -6,6 +6,16 @@ fn State.clear_decisions(mut s: State) {
     s.prompt = .None
     s.questions.clear()
     s.answer.set("")
+    s.pages.wipe_answer()
+}
+
+/// The hidden field for a password that the server asks for.
+const SECRET_ANSWER: str = "secret decision answer"
+
+fn Pages.wipe_answer(mut o: Pages) {
+    let _ = o.form.remove(SECRET_ANSWER)
+    if o.typing.name == SECRET_ANSWER { o.typing = Typing {} }
+    if o.reveal == SECRET_ANSWER { o.reveal = "" }
 }
 
 fn State.resolve_decision(mut s: State, key: str) {
@@ -14,6 +24,7 @@ fn State.resolve_decision(mut s: State, key: str) {
             else if (try s.questions.remove(0)) is .Ok(next) { .Some(next.clone()) }
             else { .None }
         s.answer.set("")
+        s.pages.wipe_answer()
         return
     }
     for i in 0..s.questions.len() {
@@ -43,13 +54,13 @@ fn State.decision_error(mut s: State, id: protocol.FrameId, e: protocol.Fault) {
 
 /// Null for a question that cannot be shown as it was meant, so that nobody answers something else.
 priv fn ask_in(v: std.json.Value, at: u64) -> Option<Ask> {
-    // The field shows what is typed, so it must not collect a password.
-    if get(v,"isSecret").as_bool() ?? false { return .None }
-    let ask = Ask { id: string(v,"id"), header: string(v,"header"), question: string(v,"question"), many: get(v,"multiSelect").as_bool() ?? false }
+    let ask = Ask { id: string(v,"id"), header: string(v,"header"), question: string(v,"question"), many: get(v,"multiSelect").as_bool() ?? false,
+        secret: get(v,"isSecret").as_bool() ?? false }
     if ask.id == "" { ask.id = "q$at" }
     if ask.question.len() > 4096 || !reviewable_command(ask.question) || !readable(ask.header) { return .None }
     let raw = get(v,"options")
     if raw.is_null() { return .Some(move ask) }
+    if ask.secret { return .None }
     let .List { items } = raw else { return .None }
     if items.len() > MAX_CHOICES { return .None }
     for i in 0..items.len() {
@@ -68,7 +79,8 @@ priv fn asks_in(p: std.json.Value) -> Option<Vec<Ask>> {
     if items.len() == 0 || items.len() > MAX_CHOICES { return .None }
     for i in 0..items.len() {
         let ask = ask_in(items[i],i)?
-        if out.any({ a => a.id == ask.id }) { return .None }
+        // A password is asked alone, so that no answer to it is kept while another question is open.
+        if ask.secret || out.any({ a => a.id == ask.id }) { return .None }
         out.push(move ask)
     }
     .Some(move out)
@@ -175,11 +187,15 @@ priv fn Ask.answers(a: Ask, typed: str) -> Vec<str> {
     move out
 }
 
-fn State.can_answer(s: State, d: Decision) -> bool { !d.asks[d.step].answers(s.answer.value).is_empty() }
+fn State.can_answer(s: State, d: Decision) -> bool {
+    if d.asks[d.step].secret { return s.pages.text(SECRET_ANSWER) != "" }
+    !d.asks[d.step].answers(s.answer.value).is_empty()
+}
 
 fn State.answer_ask(mut s: State, ticket: u64, move how: AnswerMove) {
     let .Some(d) = s.open_decision(ticket) else { return }
     if d.asks.is_empty() || s.answer.value.len() > 4096 { return }
+    if d.asks[d.step].secret { s.answer_secret(d,how); return }
     d.asks[d.step].typed = s.answer.value.clone()
     let step = d.step
     match how {
@@ -203,6 +219,19 @@ fn State.answer_ask(mut s: State, ticket: u64, move how: AnswerMove) {
     }
     s.answer.set(d.asks[d.step].typed)
     s.prompt = .Some(move d)
+}
+
+priv fn State.answer_secret(mut s: State, d: Decision, how: AnswerMove) {
+    let word = s.pages.text(SECRET_ANSWER)
+    match how {
+        .Send => {
+            if word == "" || word.len() > 4096 { return }
+            s.respond(d,loose.object([("answer",loose.text(word))]))
+        }
+        .Skip => s.respond(d,loose.object([("answer",loose.text(SKIPPED))]))
+        _ => return
+    }
+    s.pages.wipe_answer()
 }
 
 priv fn Decision.reply(d: Decision) -> std.json.Value {
@@ -289,6 +318,38 @@ test "several questions are answered together, with choices, typed words and ski
     s.act(.Answer(d.ticket,.Send))
     let .Send(frame) = s.effects[0] else { assert false; return }
     assert frame.contains(r#"{"answers":{"where":{"answers":["Europe"]},"who":{"answers":["Sales","Legal"]},"note":{"answers":["No"]}}}"#)
-    s.receive(r#"{"id":"secret","method":"item/tool/requestUserInput","params":{"threadId":"thread","requestId":"s","isSecret":true,"question":"Password?"}}"#)
-    assert s.questions.is_empty() && s.effects.len() == 2
+}
+
+priv fn password_ask(id: str) -> str {
+    let p = loose.object([("threadId",loose.text("thread")),("requestId",loose.text(id)),("isSecret",loose.flag(true)),("question",loose.text("Password?"))])
+    loose.object([("id",loose.text(id)),("method",loose.text("item/tool/requestUserInput")),("params",p)]).encode()
+}
+
+test "a password stays in its hidden field, is sent once as typed, and is gone after that" {
+    let s = State { active: "thread", link: .Open }
+    s.receive(password_ask("s"))
+    let .Some(d) = s.prompt.clone() else { assert false; return }
+    assert d.asks[0].secret && !s.can_answer(d)
+    s.act(.Answer(d.ticket,.Send))
+    assert s.effects.is_empty()
+    s.act(.Set(.Type { name: SECRET_ANSWER, value: " open sesame " }))
+    assert s.can_answer(d)
+    s.act(.Answer(d.ticket,.Send))
+    s.act(.Answer(d.ticket,.Send))
+    assert s.effects.len() == 1
+    let .Send(frame) = s.effects[0] else { assert false; return }
+    assert frame.contains(r#"{"answer":" open sesame "}"#)
+    assert s.pages.text(SECRET_ANSWER) == "" && s.answer.value == ""
+    let .Some(sent) = s.prompt.clone() else { assert false; return }
+    assert sent.sent && sent.asks[0].typed == "" && sent.asks[0].picked.is_empty()
+    // Another client or an interruption ends the question while someone types.
+    s.receive(r#"{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":"s"}}"#)
+    s.receive(password_ask("t"))
+    s.act(.Set(.Type { name: SECRET_ANSWER, value: "half" }))
+    s.receive(r#"{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":"t"}}"#)
+    assert s.prompt.is_none() && s.pages.text(SECRET_ANSWER) == ""
+    // Not among other questions, and not with choices.
+    s.receive(r#"{"id":"u","method":"item/tool/requestUserInput","params":{"threadId":"thread","requestId":"u","questions":[{"id":"a","question":"Password?","isSecret":true}]}}"#)
+    s.receive(r#"{"id":"w","method":"item/tool/requestUserInput","params":{"threadId":"thread","requestId":"w","isSecret":true,"question":"Password?","options":["a"]}}"#)
+    assert s.prompt.is_none() && s.effects.len() == 3
 }

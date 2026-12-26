@@ -194,7 +194,7 @@ priv fn mobile_catch_up(home: harness.Home, sticky: std.sync.Shared<std.sync.Mut
                         for frame in batch.frames { if !d.send(frame) { return false } }
                         d.peer.watches[i].after = batch.through
                     }
-                    if question is .Some(prompt) && d.grants.server_requests {
+                    if question is .Some(prompt) && d.grants.server_requests && !is_secret_ask(prompt.id) {
                         if !d.send(prompt.frame) { return false }
                         // The dequeue operation records delivery for this cursor.
                     }

@@ -2,15 +2,19 @@
 /// may perform discovery. A client cannot supply a host or proxy here.
 namespace server
 
+fn model_sources(home: harness.Home, paths: config.CoworkPaths, specs: config_core.ProviderSpecs) -> providers.ModelSources needs { std.sys.Fs } fails { protocol.Fault } {
+    let (registry, known) = provider_catalog_source(home, specs)?
+    providers.ModelSources {
+        paths: paths.clone(), specs: specs.clone(), registry, catalog: known, env: std.sys.EnvMap.empty(),
+        options: Map.new(), proxies: model_http.ProxySettings.none(),
+    }
+}
+
 fn profile_catalog(
     home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, specs: config_core.ProviderSpecs,
     id: str, only: Option<protocol.ProviderId>, refresh: bool, edit: Option<protocol.Request>,
 ) -> protocol.ProviderCatalogEvent needs { ProviderEffects } fails { protocol.Fault } {
-    let (registry, known) = provider_catalog_source(specs)?
-    let source = providers.ModelSources {
-        paths: paths.clone(), specs: specs.clone(), registry, catalog: known, env: std.sys.EnvMap.empty(),
-        options: Map.new(), proxies: model_http.ProxySettings.none(),
-    }
+    let source = model_sources(home, paths, specs)?
     let aws = providers.AwsLogin {}
     defer aws.wipe()
     let saved = private_connections(paths)?

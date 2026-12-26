@@ -11,6 +11,10 @@ priv fn preflight_check(
 }
 
 priv fn can_start(home: Home, provider: protocol.ProviderId) -> bool needs { Disk } {
+    // The server finds or downloads the program when a turn starts. Antigravity also needs a key.
+    if is_program(provider) && enabled(home,provider) && home.profile is .Some(p) && p.runtime_updates {
+        return provider != .AntigravityAcp || ((try connections(home,p)) is .Ok(saved) && saved.api_key(provider).is_some())
+    }
     let .Ok(auth) = try access(home,provider) else { return false }
     defer auth.wipe()
     true
@@ -19,14 +23,14 @@ priv fn can_start(home: Home, provider: protocol.ProviderId) -> bool needs { Dis
 priv fn model_available(home: Home, provider: protocol.ProviderId, requested: Option<str>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
     let .Ok((_,model)) = try selection(home,provider,.Some(provider.text()),requested) else { return false }
     // An explicitly configured loopback service can serve private model ids. A production
-    // provider gets the bundled catalog, without a network request even on a cache miss.
+    // provider gets the known catalog, without a network request even on a cache miss.
     if (try transport(home,provider)) is .Ok(.Some(_)) || (provider == home.provider && model == home.model) { return true }
     if config_core.supports_custom_models(provider) && home.profile is .Some(profile)
         && profile.paths is .Some(paths) && paths.root == home.root && config.is_custom_model(paths,provider,model) { return true }
     let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
     let .Some(spec) = specs.get(provider) else { return false }
     if model == spec.default_model { return true }
-    let dev = config_core.ModelsDevSnapshot.bundled() catch { _ => fail busy() }
+    let dev = known_models(home,specs)?
     dev.model(spec,model).is_some()
 }
 

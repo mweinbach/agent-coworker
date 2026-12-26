@@ -213,8 +213,8 @@ test "setup drops old reads after reconnect, cancellation, a different folder, o
 
 test "setup native authentication only follows the chosen provider and Codex never asks for a code file" {
     let s = onboarding_project()
-    s.setup_models.grants = client.Startup { providers: [.CodexCli,.ClaudeSdk], settings: true,
-        programs: [(.CodexCli,"/fixture/codex"),(.ClaudeSdk,"/fixture/claude")] }
+    // Nobody chose a Codex. The server finds the installed one.
+    s.setup_models.grants = client.Startup { providers: [.CodexCli,.ClaudeSdk], settings: true, programs: [(.ClaudeSdk,"/fixture/claude")] }
     s.providers = [Provider { id: "claude-sdk", name: "Claude Code", ready: false, status: "", model: "" },
         Provider { id: "codex-cli", name: "Codex", ready: false, status: "", model: "" }]
     s.signin_methods(std.json.Value.parse(r#"{"methods":{
@@ -365,7 +365,7 @@ test "setup ignores stale provider sign-in controls, subscription methods and se
     let s = onboarding_project()
     s.providers.push(Provider { id: "claude-sdk", name: "Claude Code", ready: false, status: "", model: "" })
     s.providers.push(Provider { id: "codex-cli", name: "Codex", ready: false, status: "", model: "" })
-    s.setup_models.grants = client.Startup { providers: [.Anthropic,.ClaudeSdk,.CodexCli], settings: true }
+    s.setup_models.grants = client.Startup { providers: [.Anthropic,.ClaudeSdk], settings: true }
     s.signin_methods(std.json.Value.parse(r#"{"methods":{
         "anthropic":[{"id":"api_key","type":"api","label":"API key"},{"id":"tool_key","type":"api","label":"Other"}],
         "codex-cli":[{"id":"oauth_cli","type":"oauth","label":"Installed program"}],

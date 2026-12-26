@@ -32,7 +32,14 @@ priv fn external_request(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home:
         }
         if subagent_route(home,typed,id)? is .Some(frames) { return .Some(frames.clone()) }
     }
-    if provider_route(home,typed,harness.workspace_session_id(home))? is .Some(value) {
+    if managed_agent_route(home,typed)? is .Some(value) { return .Some([protocol.answer(id,value)]) }
+    if typed is .RuntimeDiagnosticsRead(_) {
+        let health = harness.runtime_diagnostics(home)?
+        health.diagnostics.startup = RuntimeSettings.startup()
+        return .Some([protocol.answer(id,.RuntimeDiagnosticsRead(health))])
+    }
+    if provider_route(with_found_programs(home),typed,harness.workspace_session_id(home))? is .Some(value) {
+        if typed is .ProviderCatalogRead(p) && p.refresh == .Some(true) { RuntimeSettings.want_facts() }
         return .Some([protocol.answer(id,value)])
     }
     if mcp_live_route(home,typed)? is .Some(value) { return .Some([protocol.answer(id,value)]) }

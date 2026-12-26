@@ -15,7 +15,20 @@ fn State.read_server(mut s: State) { let _ = s.issue(SERVER_HEALTH,loose.object(
 fn State.server_health(mut s: State, v: std.json.Value) {
     let d = get(v,"diagnostics")
     let (queue,journal,locks) = (get(d,"sendQueue"),get(d,"journal"),get(d,"dbLocks"))
-    s.pages.report.server = "Startup: ${if get(get(d,"startup"),"ready").as_bool() ?? false { "Ready" } else { "Starting / degraded" }} · Queued sends: ${count(queue,"queuedSends")} (dropped deltas: ${count(queue,"droppedDeltas")}, send failures: ${count(queue,"sendFailures")}) · Journal pending: ${count(journal,"pendingThreadCount")} threads (failed writes: ${count(journal,"failedWriteCount")}) · DB waits: ${count(locks,"waitCount")} (max ${count(locks,"maxWaitMs")} ms)"
+    s.pages.report.server = "Startup: ${startup_words(get(d,"startup"))} · Queued sends: ${count(queue,"queuedSends")} (dropped deltas: ${count(queue,"droppedDeltas")}, send failures: ${count(queue,"sendFailures")}) · Journal pending: ${count(journal,"pendingThreadCount")} threads (failed writes: ${count(journal,"failedWriteCount")}) · DB waits: ${count(locks,"waitCount")} (max ${count(locks,"maxWaitMs")} ms)"
+}
+
+priv fn startup_words(v: std.json.Value) -> str {
+    if get(v,"ready").as_bool() ?? false { return "Ready" }
+    if loose.text_at(v,"error") is .Some(why) { return why.clone() }
+    let now = get(v,"progress")
+    let percent = if get(now,"percent").as_f64() is .Some(n) { " (${n.to_u64()}%)" } else { "" }
+    match loose.text_at(now,"phase") ?? "" {
+        "downloading" => "Downloading the runtime$percent"
+        "installing" => "Installing the runtime$percent"
+        "waiting" => "Waiting for another Cowork to install the runtime"
+        _ => "Preparing the runtime"
+    }
 }
 
 priv fn count(v: std.json.Value, key: str) -> u64 { loose.count_at(v,key) ?? 0 }

@@ -1,0 +1,19 @@
+namespace mcp
+
+priv fn let_it_end() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(300)) }
+
+test "a program that ends before we write says why, too" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let p = Pipe.empty()
+        defer Pipe.close(move p)
+        let started = agent_program.Program.start(agent_program.Launch {
+            name: "broken", command: "/bin/sh", args: ["-c", "echo why >&2; exit 1"], cwd: "/", env: std.sys.EnvMap.empty(),
+        })?
+        p.programs.push(move started)
+        // Its output isn't read here, so only the write can find out that it's gone.
+        let_it_end()
+        p.unsent.push_str("{}\n")
+        assert p.look("broken", 1_000_000_000).ended == .Some("MCP server \"broken\" has ended. It said: why")
+    }
+}

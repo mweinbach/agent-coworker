@@ -146,6 +146,9 @@ pub fn Program.last_errors(mut p: Program) -> Option<str> {
     if said == "" { .None } else { .Some(said) }
 }
 
+/// Whether it has closed its output or no longer takes input.
+pub fn Program.has_ended(p: Program) -> bool { p.ended }
+
 /// The error for a program that ended too early.
 pub fn Program.ended_early(mut p: Program) -> inference.CallError {
     let why = if p.last_errors() is .Some(said) { " It said: ${said}" } else { "" }

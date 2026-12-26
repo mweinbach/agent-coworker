@@ -79,7 +79,8 @@ fn Pipe.look(mut p: Pipe, server: str, wait_ns: u64) -> Look needs { Io } {
 priv const MOST_AT_ONCE: u64 = 100
 
 priv fn Pipe.look_at_program(mut p: Pipe, server: str, wait_ns: u64, mut out: Look) needs { Io } fails { inference.CallError } {
-    let sent = p.programs[0].write_some(p.unsent)?
+    // One that ended before we could write is reported below, like any other that ended.
+    let sent = p.programs[0].write_some(p.unsent) catch { e => if p.programs[0].has_ended() { 0 } else { fail e } }
     if sent > 0 {
         let rest = std.bytes.Bytes.new()
         rest.push_bytes(p.unsent.view_of()[sent..])

@@ -170,6 +170,11 @@ priv fn State.fetch_pictures(mut s: State) {
     s.pending.for_each() { _, q => if q.method == PICTURE_METHOD { going += 1 } }
     for src in files {
         let key = picture_key(src)
+        if s.held_bytes(src) is .Some(bytes) {
+            s.shots.put(key,Shot { used: s.shots.clock })
+            s.shots.jobs.push(PictureJob { key: key.clone(), what: .File(move bytes) })
+            continue
+        }
         let .Some(path) = picture_path(s.root,src) else { s.shots.fail(key); continue }
         if s.link != .Open || !s.project_folder() || going >= FILES_AT_ONCE { continue }
         let shot = s.shots.get(key) ?? Shot { used: s.shots.clock }

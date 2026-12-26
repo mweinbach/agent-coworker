@@ -4,6 +4,7 @@ namespace desktop
 fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     let cmd = ui.Mods { cmd: true }
     let shifted = ui.Mods { cmd: true, shift: true }
+    app_menu_keys(s,mut v,f)
     v.key(.Char { ch: 'n' },cmd,.New)
     if s.mode == .Main { v.key(.Char { ch: 'n' },shifted,.Chrome(.QuickWindow)) }
     v.key(.Char { ch: 'k' },cmd,.Navigate(.Palette))

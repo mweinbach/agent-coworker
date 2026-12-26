@@ -18,7 +18,7 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
     if !landing && !found.is_empty() { suggestion_list(s,found,mut v,p) }
     let ground = p.on(p.input)
     let card = v.style(ui.Style {
-        bg: .Some(p.input), radius: 14.0, border_w: 1.0, border: .Some(p.edge),
+        bg: .Some(ground.ground), radius: 14.0, border_w: if s.chrome.drop_over { 2.0 } else { 1.0 }, border: .Some(if s.chrome.drop_over { p.accent } else { p.edge }),
         shadow_alpha: if p.dark { 0.22 } else { 0.08 }, shadow_blur: 10.0, shadow_dy: 3.0,
     })
     // How far the card reaches above the buttons, so that their pop-ups open above all of it.
@@ -56,6 +56,7 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
 }
 
 priv fn State.composer_hint(s: State, first: bool) -> str {
+    if s.chrome.drop_over { return if first { "Drop a folder to open it" } else { "Drop to attach" } }
     if first { return "" }
     if s.link is .Starting { return if s.ready_once { "Reconnecting…" } else { "Connecting…" } }
     if s.link is .Offline { return if s.reconnect { "Reconnecting…" } else { "Workspace offline" } }

@@ -9,6 +9,7 @@ Package {
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "native_shell", allow_ffi: true }
         Dep { name: "cli", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
         Dep { name: "release", caps: [.Env, .Fs, .Random, .Stdio] }
         Dep { name: "delivery", caps: [.Env, .Fs, .Process, .Random, .Stdio] }

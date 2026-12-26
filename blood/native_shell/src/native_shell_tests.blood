@@ -1,0 +1,32 @@
+namespace native_shell
+
+test "events are read as the C side writes them" {
+    assert read_event(b"hover\n3\n1") == .Some(.Hover { window: 3, over: true })
+    assert read_event(b"hover\n0\n0") == .Some(.Hover { window: 0, over: false })
+    assert read_event(b"drop\n12\n/a b/c.png\x00/d\ne") == .Some(.Dropped { window: 12, paths: ["/a b/c.png", "/d\ne"] })
+    assert read_event(b"image\n0\n\x89PNG\n") == .Some(.DroppedImage { window: 0, png: b"\x89PNG\n".to_vec() })
+    assert read_event(b"menu\n0\n41") == .Some(.Menu(41))
+    assert read_event(b"tray\n0\n2") == .Some(.Tray(2)) && read_event(b"tray\n0\nopen") == .Some(.TrayIcon)
+}
+
+test "a broken event is nothing" {
+    for bad in ["", "hover", "hover\n1", "hover\nx\n1", "menu\n0\n", "menu\n0\n-1", "else\n0\n1"] { assert read_event(bad).is_none() }
+}
+
+test "a path that is not UTF-8 is left out" {
+    assert split_paths(b"/a\x00/\xff\x00/b") == ["/a", "/b"]
+    assert split_paths(b"").is_empty()
+}
+
+test "labels can't break the lines that the menus are sent in" {
+    assert encode_rows([.Some((1, "Open\tnow")), .None, .Some((2, "Quit\nCowork"))]) == "1\tOpen now\n\n2\tQuit Cowork\n"
+    let bar = MenuBar { menus: [Menu { name: "App", items: [.About("About Cowork"), .Rule, .Pick { number: 7, label: "Settings…", key: ",", mods: CMD + SHIFT, enabled: false, checked: true }] }] }
+    assert bar.encoded() == "menu\tApp\nabout\tAbout Cowork\nrule\nitem\t7\tSettings…\t,\t3\t3\n"
+}
+
+test "without a desktop everything answers and nothing happens" {
+    provide { System.Nothing } {
+        assert !System.adopt(1, 0, "Cowork") && System.next().is_none() && System.frame(0).is_none() && System.areas().is_empty()
+        assert System.tray(false, []) && !System.tray(true, []) && System.clipboard_files().is_empty()
+    }
+}

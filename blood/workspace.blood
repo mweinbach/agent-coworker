@@ -24,6 +24,7 @@ Workspace {
         "tool_core",
         "tool_catalog",
         "model_http",
+        "native_shell",
         "agent_program",
         "agent_releases",
         "agent_runtimes",

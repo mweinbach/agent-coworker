@@ -450,7 +450,7 @@ The desktop work is organized in this order:
 Blood's `ui` has text editing, accessibility, virtual lists and GPU rendering. In 0.0.19 these pieces are missing or partial:
 
 - Linux has no file dialogs or notifications. `ui.desktop` is a stub there.
-- We found no system tray and no spell checking on any platform.
+- We found no spell checking on any platform. `ui` also has no system tray, no menu bar of its own on macOS, no file drops and no window position. `blood/native_shell` adds those.
 - `ui` doesn't build on Linux when added with `blood pkg add`, because Blood blocks inline assembly in fetched packages. Copying the package into our workspace works.
 
 We build these ourselves or send them upstream.

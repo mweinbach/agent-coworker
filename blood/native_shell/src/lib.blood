@@ -1,0 +1,219 @@
+/// What a desktop app has around its windows and `ui` lacks. [[System]] has it, and [[System.Live]] is the real thing.
+///
+/// The app gives every window that `ui` opened a number with `adopt`, and then asks `next` for what happened, once in
+/// every turn of its event loop. All of it runs on the thread that owns the windows.
+///
+/// What a system can't do says so with `false` or an empty answer, and never fails. On Wayland no program learns where its
+/// windows are and `ui` turns drags away, so `adopt` finds nothing there.
+namespace native_shell
+
+/// Something that the user did outside of what `ui` sees.
+@derive(Eq)
+pub enum Event {
+    /// Files are over a window, or have left it.
+    Hover { window: u64, over: bool },
+    Dropped { window: u64, paths: Vec<str> },
+    /// A picture that another app dragged without a file, as a PNG.
+    DroppedImage { window: u64, png: Vec<u8> },
+    /// An item of the menu bar, by its number.
+    Menu(u64),
+    /// A row of the tray menu, by its number.
+    Tray(u64),
+    /// A click on the tray icon itself.
+    TrayIcon,
+}
+
+@derive(Copy, Eq)
+pub enum WindowState { Normal, Maximized, FullScreen, Away }
+
+/// A place on the screen, in the units of the system, with y going down.
+@derive(Copy, Eq)
+pub struct Area { x: i64, y: i64, w: i64, h: i64 }
+
+@derive(Copy, Eq)
+pub enum Order { Front, Minimize, Zoom, FullScreen }
+
+pub service System {
+    /// Finds the window that `ui` opened with this handle and title, and lets files be dropped on it.
+    fn adopt(host: u64, window: u64, title: str) -> bool
+    fn forget(window: u64)
+    fn next() -> Option<Event>
+    /// Where a window is. Only the area of a normal one is worth going back to.
+    fn frame(window: u64) -> Option<(Area, WindowState)>
+    fn place(window: u64, at: Area, maximized: bool) -> bool
+    /// The usable part of each screen, the main one first.
+    fn areas() -> Vec<Area>
+    fn order(window: u64, what: Order) -> bool
+    /// Sets the menu bar of the system, where there is one. See [[MenuBar]].
+    fn menus(bar: MenuBar) -> bool
+    /// Shows the tray icon with these rows, or takes it away. False while the desktop has no place for one.
+    fn tray(on: bool, rows: Vec<Option<(u64, str)>>) -> bool
+    /// The files on the clipboard. Only for Linux, because `ui.desktop` reads it elsewhere.
+    fn clipboard_files() -> Vec<str>
+    /// A picture that comes without text.
+    fn clipboard_png() -> Option<Vec<u8>>
+    /// Lets another process of this app come to the front.
+    fn yield_front()
+}
+
+pub shareable extern service SystemSys {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn adopt(host: u64, window: u64, title: [u8]) -> u64 = "cowork_shell_adopt"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn forget(window: u64) = "cowork_shell_forget"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn next(mut out: [u8]) -> u64 = "cowork_shell_next"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn frame(window: u64, mut out: [i64]) -> u64 = "cowork_shell_frame"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn place(window: u64, x: i64, y: i64, w: i64, h: i64, maximized: u64) -> u64 = "cowork_shell_place"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn areas(mut out: [i64]) -> u64 = "cowork_shell_areas"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn order(window: u64, what: u64) -> u64 = "cowork_shell_order"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn menus(spec: [u8]) -> u64 = "cowork_shell_menus"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn tray(on: u64, rows: [u8]) -> u64 = "cowork_shell_tray"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn clipboard(kind: u64, mut out: [u8]) -> u64 = "cowork_shell_clipboard"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn yield_front() = "cowork_shell_yield"
+}
+
+/// Longer than any answer that the C side gives.
+const MAX_ANSWER: u64 = 80_000_000
+const NUMBERS: u64 = 64
+
+pub layer System.Live: System needs { SystemSys } {
+    fn adopt(host: u64, window: u64, title: str) -> bool { SystemSys.adopt(host, window, title) == 1 }
+    fn forget(window: u64) { SystemSys.forget(window) }
+
+    fn next() -> Option<Event> {
+        let short = [0u8; 4096]
+        let len = SystemSys.next(mut short)
+        if len == 0 || len > MAX_ANSWER { return .None }
+        if len <= 4096 { return read_event(short[0..len]) }
+        let long = std.bytes.Bytes.zeroed(len)
+        let room: [u8] = long.slice_mut(0, len)
+        if SystemSys.next(mut room) != len { return .None }
+        read_event(room)
+    }
+
+    fn frame(window: u64) -> Option<(Area, WindowState)> {
+        let n = [0i64; 5]
+        if SystemSys.frame(window, mut n) != 1 { return .None }
+        let state: WindowState = match n[4] { 0 => .Normal, 1 => .Maximized, 2 => .FullScreen, _ => .Away }
+        .Some((Area { x: n[0], y: n[1], w: n[2], h: n[3] }, state))
+    }
+
+    fn place(window: u64, at: Area, maximized: bool) -> bool {
+        SystemSys.place(window, at.x, at.y, at.w, at.h, if maximized { 1 } else { 0 }) == 1
+    }
+
+    fn areas() -> Vec<Area> {
+        let n = [0i64; 64]
+        let count = std.num.min(SystemSys.areas(mut n), NUMBERS)
+        let all: Vec<Area> = []
+        for i in 0..count / 4 { all.push(Area { x: n[i * 4], y: n[i * 4 + 1], w: n[i * 4 + 2], h: n[i * 4 + 3] }) }
+        all
+    }
+
+    fn order(window: u64, what: Order) -> bool {
+        SystemSys.order(window, match what { .Front => 0, .Minimize => 1, .Zoom => 2, .FullScreen => 3 }) == 1
+    }
+
+    fn menus(bar: MenuBar) -> bool { SystemSys.menus(bar.encoded()) == 1 }
+
+    fn tray(on: bool, rows: Vec<Option<(u64, str)>>) -> bool { SystemSys.tray(if on { 1 } else { 0 }, encode_rows(rows)) == 1 }
+
+    fn clipboard_files() -> Vec<str> { split_paths(clipboard(0).view_of()) }
+
+    fn clipboard_png() -> Option<Vec<u8>> {
+        let png = clipboard(1)
+        if png.is_empty() { .None } else { .Some(move png) }
+    }
+
+    fn yield_front() { SystemSys.yield_front() }
+}
+
+priv fn clipboard(kind: u64) -> Vec<u8> needs { SystemSys } {
+    let none = [0u8; 1]
+    let len = SystemSys.clipboard(kind, mut none)
+    if len < 2 || len > MAX_ANSWER { return [] }
+    let bytes = std.bytes.Bytes.zeroed(len)
+    let room: [u8] = bytes.slice_mut(0, len)
+    if SystemSys.clipboard(kind, mut room) != len { return [] }
+    bytes.into_vec()
+}
+
+/// A desktop without any of it, for tests and pictures of the app.
+pub layer System.Nothing: System {
+    fn adopt(_host: u64, _window: u64, _title: str) -> bool { false }
+    fn forget(_window: u64) {}
+    fn next() -> Option<Event> { .None }
+    fn frame(_window: u64) -> Option<(Area, WindowState)> { .None }
+    fn place(_window: u64, _at: Area, _maximized: bool) -> bool { false }
+    fn areas() -> Vec<Area> { [] }
+    fn order(_window: u64, _what: Order) -> bool { false }
+    fn menus(_bar: MenuBar) -> bool { false }
+    fn tray(on: bool, _rows: Vec<Option<(u64, str)>>) -> bool { !on }
+    fn clipboard_files() -> Vec<str> { [] }
+    fn clipboard_png() -> Option<Vec<u8>> { .None }
+    fn yield_front() {}
+}
+
+/// Reads an event as `shell.h` describes it: the kind, the window and the rest, with a line break after the first two.
+fn read_event(bytes: [u8]) -> Option<Event> {
+    let first = line_end(bytes, 0)?
+    let second = line_end(bytes, first + 1)?
+    let window = digits(bytes[first + 1..second])?
+    let rest = bytes[second + 1..bytes.len]
+    match std.text.from_utf8_lossy(bytes[0..first]) {
+        "hover" => .Some(.Hover { window, over: rest.eq(b"1") })
+        "drop" => .Some(.Dropped { window, paths: split_paths(rest) })
+        "image" => .Some(.DroppedImage { window, png: rest.to_vec() })
+        "menu" => .Some(.Menu(digits(rest)?))
+        "tray" => if rest.eq(b"open") { .Some(.TrayIcon) } else { .Some(.Tray(digits(rest)?)) }
+        _ => .None
+    }
+}
+
+priv fn line_end(bytes: [u8], from: u64) -> Option<u64> {
+    for i in from..bytes.len { if bytes[i] == '\n' { return .Some(i) } }
+    .None
+}
+
+priv fn digits(bytes: [u8]) -> Option<u64> {
+    if bytes.len == 0 || bytes.len > 18 { return .None }
+    let n: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Paths with NUL bytes between them. A name that isn't UTF-8 is left out, because the app couldn't open it.
+fn split_paths(bytes: [u8]) -> Vec<str> {
+    let all: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..bytes.len + 1 {
+        if i < bytes.len && bytes[i] != 0 { continue }
+        if i > start { if (try std.text.from_utf8_slice(bytes[start..i])) is .Ok(path) { all.push(path) } }
+        start = i + 1
+    }
+    all
+}
+
+fn encode_rows(rows: Vec<Option<(u64, str)>>) -> str {
+    let out = ""
+    for row in rows {
+        if row is .Some((number, label)) { out.push("$number\t${plain(label)}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Text without the marks between the parts of a line.
+fn plain(text: str) -> str { std.text.replace(std.text.replace(text, "\t", " "), "\n", " ") }

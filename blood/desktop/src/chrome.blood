@@ -46,6 +46,12 @@ struct Chrome {
     /// The message of `State.error` or `State.info` that shows, and when it goes away.
     said: str = "",
     said_until: u64 = 0,
+    /// The desktop has no place for the tray icon.
+    no_tray: bool = false,
+    /// What the window itself has to do next, such as getting small.
+    order: Option<native_shell.Order> = .None,
+    /// Files are over the window, so the composer shows that it takes them.
+    drop_over: bool = false,
     /// The number of a small window. The main one is 0.
     window: u64 = 0,
     /// It closed during a turn, and the number of the question that it had then.

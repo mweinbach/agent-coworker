@@ -1,0 +1,19 @@
+/// `native_shell`: what a desktop app has around its windows, which `ui` lacks: files dropped on a window, where a
+/// window is, a system menu bar, a tray icon, and pictures and files on the Linux clipboard.
+Package {
+    name: "native_shell"
+    src: "src"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: ["cowork_shell_*"]
+        macos: Link { c_sources: ["src/c/mac.m"], c_flags: ["-std=c11", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit", "Foundation"] }
+        // Without the headers of XCB or D-Bus it still builds, and leaves out what needs them.
+        linux: Link {
+            c_sources: ["src/c/linux.c", "src/c/linux_tray.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra", "-I/usr/include/dbus-1.0", "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include", "-I/usr/lib/aarch64-linux-gnu/dbus-1.0/include", "-I/usr/lib/dbus-1.0/include"]
+            libs: ["m", "optional=xcb", "optional=dbus-1"]
+        }
+        windows: Link { c_sources: ["src/c/win.c"], c_flags: ["-std=c11", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra"], libs: ["user32", "shell32", "ole32", "gdi32", "uuid"] }
+    }
+}

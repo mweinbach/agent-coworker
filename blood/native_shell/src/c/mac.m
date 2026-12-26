@@ -1,0 +1,375 @@
+// See shell.h. `ui` owns the application object, its delegate and the windows, and pumps the events.
+#import <AppKit/AppKit.h>
+#import <objc/runtime.h>
+#include "mark.h"
+#include "shell.h"
+
+static CoworkQueue g_queue;
+static __weak NSWindow *g_windows[COWORK_WINDOWS];
+
+uint64_t cowork_shell_next(uint8_t *out, size_t cap) { return cowork_take(&g_queue, out, cap); }
+
+static NSWindow *window_at(uint64_t window) { return window < COWORK_WINDOWS ? g_windows[window] : nil; }
+
+static uint64_t number_of(NSWindow *win) {
+    for (uint64_t i = 0; i < COWORK_WINDOWS; i++) if (win && g_windows[i] == win) return i;
+    return COWORK_WINDOWS;
+}
+
+// Files that are dropped. A picture that another app drags without a file comes as a PNG.
+
+static BOOL has_files(id<NSDraggingInfo> info) {
+    return [info.draggingPasteboard canReadObjectForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
+}
+
+static NSDragOperation offered(id<NSDraggingInfo> info) {
+    BOOL takes = has_files(info) || [info.draggingPasteboard availableTypeFromArray:@[ NSPasteboardTypePNG, NSPasteboardTypeTIFF ]] != nil;
+    return takes && (info.draggingSourceOperationMask & NSDragOperationCopy) ? NSDragOperationCopy : NSDragOperationNone;
+}
+
+static NSDragOperation drag_entered(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)_cmd;
+    NSDragOperation op = offered(info);
+    if (op != NSDragOperationNone) cowork_push(&g_queue, "hover", number_of(self), "1", 1);
+    return op;
+}
+
+static NSDragOperation drag_updated(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)self; (void)_cmd;
+    return offered(info);
+}
+
+static void drag_exited(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)_cmd; (void)info;
+    cowork_push(&g_queue, "hover", number_of(self), "0", 1);
+}
+
+static BOOL drag_prepare(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)self; (void)_cmd;
+    return offered(info) != NSDragOperationNone;
+}
+
+static NSData *paths_of(NSArray<NSURL *> *urls) {
+    NSMutableData *all = [NSMutableData data];
+    for (NSURL *url in urls) {
+        const char *path = url.fileURL ? url.filePathURL.path.UTF8String : NULL;
+        if (!path) continue;
+        if (all.length) [all appendBytes:"" length:1];
+        [all appendBytes:path length:strlen(path)];
+    }
+    return all;
+}
+
+static BOOL drag_perform(NSWindow *self, SEL _cmd, id<NSDraggingInfo> info) {
+    (void)_cmd;
+    @autoreleasepool {
+        uint64_t window = number_of(self);
+        cowork_push(&g_queue, "hover", window, "0", 1);
+        NSPasteboard *board = info.draggingPasteboard;
+        if (has_files(info)) {
+            NSData *paths = paths_of([board readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }]);
+            if (!paths.length) return NO;
+            cowork_push(&g_queue, "drop", window, paths.bytes, paths.length);
+        } else {
+            NSData *png = [board dataForType:NSPasteboardTypePNG];
+            NSData *tiff = png ? nil : [board dataForType:NSPasteboardTypeTIFF];
+            if (tiff) png = [[NSBitmapImageRep imageRepWithData:tiff] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            if (!png.length) return NO;
+            cowork_push(&g_queue, "image", window, png.bytes, png.length);
+        }
+        [NSApp activateIgnoringOtherApps:YES];
+        [self makeKeyWindow];
+        return YES;
+    }
+}
+
+// The window itself gets the messages of a drag, so it needs a class that has them. The new class adds no fields.
+static void take_drops(NSWindow *win) {
+    static Class made;
+    Class base = object_getClass(win);
+    if (!made) {
+        made = objc_allocateClassPair(base, "CoworkDropWindow", 0);
+        if (!made) return;
+        class_addMethod(made, @selector(draggingEntered:), (IMP)drag_entered, "Q@:@");
+        class_addMethod(made, @selector(draggingUpdated:), (IMP)drag_updated, "Q@:@");
+        class_addMethod(made, @selector(draggingExited:), (IMP)drag_exited, "v@:@");
+        class_addMethod(made, @selector(prepareForDragOperation:), (IMP)drag_prepare, "B@:@");
+        class_addMethod(made, @selector(performDragOperation:), (IMP)drag_perform, "B@:@");
+        objc_registerClassPair(made);
+    }
+    if (class_getSuperclass(made) != base) return;
+    object_setClass(win, made);
+    [win registerForDraggedTypes:@[ NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF ]];
+}
+
+uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title, size_t title_len) {
+    (void)title; (void)title_len;
+    if (window >= COWORK_WINDOWS || !NSApp) return 0;
+    @autoreleasepool {
+        for (NSWindow *win in NSApp.windows) {
+            id delegate = win.delegate;
+            if (number_of(win) < COWORK_WINDOWS || ![delegate respondsToSelector:@selector(shellHandle)]) continue;
+            if ([[delegate valueForKey:@"shellHandle"] unsignedLongLongValue] != host) continue;
+            g_windows[window] = win;
+            take_drops(win);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void cowork_shell_forget(uint64_t window) { if (window < COWORK_WINDOWS) g_windows[window] = nil; }
+
+// AppKit counts up from the bottom of the main screen.
+static CGFloat ground(void) { return NSScreen.screens.count ? NSMaxY(NSScreen.screens[0].frame) : 0; }
+
+uint64_t cowork_shell_frame(uint64_t window, int64_t *out, size_t cap) {
+    NSWindow *win = window_at(window);
+    if (!win || cap < 5) return 0;
+    NSRect r = win.frame;
+    out[0] = llround(r.origin.x);
+    out[1] = llround(ground() - NSMaxY(r));
+    out[2] = llround(r.size.width);
+    out[3] = llround(r.size.height);
+    out[4] = !win.visible || win.miniaturized ? COWORK_AWAY : (win.styleMask & NSWindowStyleMaskFullScreen) ? COWORK_FULL : COWORK_NORMAL;
+    return 1;
+}
+
+uint64_t cowork_shell_place(uint64_t window, int64_t x, int64_t y, int64_t w, int64_t h, uint64_t maximized) {
+    NSWindow *win = window_at(window);
+    if (!win) return 0;
+    [win setFrame:NSMakeRect((CGFloat)x, ground() - (CGFloat)(y + h), (CGFloat)w, (CGFloat)h) display:NO];
+    if (maximized && !win.zoomed) [win zoom:nil];
+    return 1;
+}
+
+uint64_t cowork_shell_areas(int64_t *out, size_t cap) {
+    size_t n = 0;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        for (NSScreen *screen in NSScreen.screens) {
+            if (n + 4 > cap) break;
+            NSRect r = screen.visibleFrame;
+            out[n++] = llround(r.origin.x);
+            out[n++] = llround(ground() - NSMaxY(r));
+            out[n++] = llround(r.size.width);
+            out[n++] = llround(r.size.height);
+        }
+    }
+    return n;
+}
+
+uint64_t cowork_shell_order(uint64_t window, uint64_t what) {
+    NSWindow *win = window_at(window);
+    if (!win) return 0;
+    switch (what) {
+        case COWORK_FRONT:
+            if (win.miniaturized) [win deminiaturize:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+            [win makeKeyAndOrderFront:nil];
+            break;
+        case COWORK_MINIMIZE: [win performMiniaturize:nil]; break;
+        case COWORK_ZOOM: [win performZoom:nil]; break;
+        case COWORK_FULL_SCREEN: [win toggleFullScreen:nil]; break;
+        default: return 0;
+    }
+    return 1;
+}
+
+// The menu bar. `ui` made the App, Edit, View and Window menus with the items that AppKit itself answers. Ours go in
+// front of those, and File and Help are new.
+
+@interface CoworkMenuTarget : NSObject
+- (void)coworkPick:(NSMenuItem *)item;
+- (void)coworkTray:(NSMenuItem *)item;
+@end
+
+@implementation CoworkMenuTarget
+- (void)coworkPick:(NSMenuItem *)item {
+    char digits[24];
+    int n = snprintf(digits, sizeof digits, "%ld", (long)item.tag);
+    cowork_push(&g_queue, "menu", 0, digits, (size_t)n);
+}
+- (void)coworkTray:(NSMenuItem *)item {
+    char digits[24];
+    int n = snprintf(digits, sizeof digits, "%ld", (long)item.tag);
+    cowork_push(&g_queue, "tray", 0, digits, (size_t)n);
+}
+// Each item says itself whether it is enabled.
+- (BOOL)validateMenuItem:(NSMenuItem *)item { return ![item.representedObject isEqual:@"off"]; }
+@end
+
+static CoworkMenuTarget *g_target;
+
+static CoworkMenuTarget *target(void) {
+    if (!g_target) g_target = [CoworkMenuTarget new];
+    return g_target;
+}
+
+static const NSEventModifierFlags KEY_FLAGS =
+    NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl;
+
+// While a window has the keyboard, the page in it decides what a shortcut does, so the menu only shows the keys.
+@interface CoworkMenu : NSMenu
+@end
+
+@implementation CoworkMenu
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (NSApp.keyWindow && event.type == NSEventTypeKeyDown) {
+        NSString *typed = event.charactersIgnoringModifiers.lowercaseString;
+        for (NSMenuItem *item in self.itemArray) {
+            if (item.action != @selector(coworkPick:) || !item.keyEquivalent.length) continue;
+            if ([item.keyEquivalent isEqualToString:typed] && item.keyEquivalentModifierMask == (event.modifierFlags & KEY_FLAGS)) return NO;
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
+static NSMutableArray<NSMenuItem *> *g_items;
+static NSString *g_shape;
+
+static NSMenu *menu_named(NSString *name) {
+    NSMenu *bar = NSApp.mainMenu;
+    if ([name isEqualToString:@"App"]) return bar.itemArray.firstObject.submenu;
+    for (NSMenuItem *top in bar.itemArray) if ([top.submenu.title isEqualToString:name] && top != bar.itemArray.firstObject) return top.submenu;
+    NSMenu *made = [[CoworkMenu alloc] initWithTitle:name];
+    NSMenuItem *top = [NSMenuItem new];
+    top.title = name;
+    top.submenu = made;
+    if ([name isEqualToString:@"File"] && bar.numberOfItems > 0) [bar insertItem:top atIndex:1]; else [bar addItem:top];
+    if ([name isEqualToString:@"Help"]) NSApp.helpMenu = made;
+    return made;
+}
+
+static void add_services(NSMenu *menu, NSInteger at) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"Services" action:nil keyEquivalent:@""];
+    item.submenu = [[NSMenu alloc] initWithTitle:@"Services"];
+    NSApp.servicesMenu = item.submenu;
+    [menu insertItem:item atIndex:at];
+    [menu insertItem:[NSMenuItem separatorItem] atIndex:at + 1];
+}
+
+uint64_t cowork_shell_menus(const uint8_t *spec, size_t len) {
+    if (!NSApp.mainMenu) return 0;
+    @autoreleasepool {
+        NSString *all = [[NSString alloc] initWithBytes:spec length:len encoding:NSUTF8StringEncoding];
+        if (!all) return 0;
+        // The parts of each line, and the same text without the marks that change while the app runs.
+        NSMutableArray<NSArray<NSString *> *> *lines = [NSMutableArray array];
+        NSMutableString *shape = [NSMutableString string];
+        for (NSString *line in [all componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *parts = [line componentsSeparatedByString:@"\t"];
+            if (!line.length) continue;
+            [lines addObject:parts];
+            [shape appendString:parts.count == 6 ? [[parts subarrayWithRange:NSMakeRange(0, 5)] componentsJoinedByString:@"\t"] : line];
+            [shape appendString:@"\n"];
+        }
+        BOOL first = g_shape == nil;
+        BOOL same = [shape isEqualToString:g_shape ?: @""];
+        if (!same) {
+            for (NSMenuItem *item in g_items) [item.menu removeItem:item];
+            g_items = [NSMutableArray array];
+        }
+        g_shape = [shape copy];
+        NSMenu *menu = nil;
+        NSInteger at = 0;
+        NSUInteger next = 0;
+        for (NSArray<NSString *> *parts in lines) {
+            NSMenuItem *item = nil;
+            if ([parts[0] isEqualToString:@"menu"] && parts.count == 2) {
+                if (same) continue;
+                if (menu && at > 0 && at < menu.numberOfItems) { item = [NSMenuItem separatorItem]; [menu insertItem:item atIndex:at]; [g_items addObject:item]; }
+                menu = menu_named(parts[1]);
+                if (object_getClass(menu) == NSMenu.class) object_setClass(menu, CoworkMenu.class);
+                at = 0;
+                continue;
+            }
+            if ([parts[0] isEqualToString:@"about"]) {
+                if (same) { next++; continue; }
+                item = [[NSMenuItem alloc] initWithTitle:parts.count > 1 ? parts[1] : @"About" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+            } else if ([parts[0] isEqualToString:@"rule"]) {
+                if (same) { next++; continue; }
+                item = [NSMenuItem separatorItem];
+            } else if (parts.count == 6) {
+                NSInteger mods = parts[4].integerValue, flags = parts[5].integerValue;
+                if (same) {
+                    while (next < g_items.count && g_items[next].action != @selector(coworkPick:)) next++;
+                    if (next < g_items.count) item = g_items[next];
+                    next++;
+                } else {
+                    item = [[NSMenuItem alloc] initWithTitle:parts[2] action:@selector(coworkPick:) keyEquivalent:parts[3]];
+                    item.keyEquivalentModifierMask = ((mods & 1) ? NSEventModifierFlagCommand : 0) | ((mods & 2) ? NSEventModifierFlagShift : 0) |
+                        ((mods & 4) ? NSEventModifierFlagOption : 0) | ((mods & 8) ? NSEventModifierFlagControl : 0);
+                    item.target = target();
+                    item.tag = parts[1].integerValue;
+                }
+                item.representedObject = (flags & 1) ? @"off" : nil;
+                item.state = (flags & 2) ? NSControlStateValueOn : NSControlStateValueOff;
+                if (same) continue;
+            } else continue;
+            if (!menu) continue;
+            [menu insertItem:item atIndex:at++];
+            [g_items addObject:item];
+        }
+        if (!same && menu && at > 0 && at < menu.numberOfItems) { NSMenuItem *rule = [NSMenuItem separatorItem]; [menu insertItem:rule atIndex:at]; [g_items addObject:rule]; }
+        if (first) {
+            NSMenu *app = menu_named(@"App");
+            NSInteger hide = [app indexOfItemWithTarget:nil andAction:@selector(hide:)];
+            if (hide >= 0) add_services(app, hide);
+        }
+    }
+    return 1;
+}
+
+static NSStatusItem *g_tray;
+
+static NSImage *tray_picture(void) {
+    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(18, 18)];
+    for (size_t scale = 1; scale <= 2; scale++) {
+        size_t side = 18 * scale;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)side pixelsHigh:(NSInteger)side
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:(NSInteger)side * 4 bitsPerPixel:32];
+        if (!rep) continue;
+        memset(rep.bitmapData, 0, side * side * 4);
+        for (size_t i = 0; i < side * side; i++) rep.bitmapData[i * 4 + 3] = cowork_mark(side, i % side, i / side);
+        rep.size = NSMakeSize(18, 18);
+        [image addRepresentation:rep];
+    }
+    // The menu bar draws it in its own color, for light and dark.
+    image.template = YES;
+    return image;
+}
+
+uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len) {
+    if (!NSApp) return 0;
+    @autoreleasepool {
+        if (!on) {
+            if (g_tray) [NSStatusBar.systemStatusBar removeStatusItem:g_tray];
+            g_tray = nil;
+            return 1;
+        }
+        if (!g_tray) {
+            g_tray = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+            g_tray.button.image = tray_picture();
+            g_tray.button.toolTip = @"Cowork";
+            [g_tray.button setAccessibilityLabel:@"Cowork"];
+        }
+        NSString *all = [[NSString alloc] initWithBytes:rows length:len encoding:NSUTF8StringEncoding];
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Cowork"];
+        for (NSString *line in [all componentsSeparatedByString:@"\n"]) {
+            NSArray<NSString *> *parts = [line componentsSeparatedByString:@"\t"];
+            if (parts.count != 2) { [menu addItem:[NSMenuItem separatorItem]]; continue; }
+            NSMenuItem *item = [menu addItemWithTitle:parts[1] action:@selector(coworkTray:) keyEquivalent:@""];
+            item.target = target();
+            item.tag = parts[0].integerValue;
+        }
+        g_tray.menu = menu;
+    }
+    return g_tray != nil;
+}
+
+// `ui.desktop` reads the clipboard here.
+uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) { (void)kind; (void)out; (void)cap; return 0; }
+
+void cowork_shell_yield(void) {}

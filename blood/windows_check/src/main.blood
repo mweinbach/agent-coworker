@@ -10,7 +10,7 @@ pub fn main() -> u8 {
             provide { std.tasks.PoolTasks } { let _ = cli.run_cli(args.view_of()) }
             let _ = release.run(args.view_of())
             let _ = delivery.run(args.view_of())
-            provide { std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } { let _ = desktop.run_desktop(args.view_of()) }
+            provide { std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live } { let _ = desktop.run_desktop(args.view_of()) }
             let _ = wire.Format.DateTime.describe()
             let _ = protocol.WEBSOCKET_PROTOCOL_VERSION
             let _ = protocol_schema.run_cli(args.view_of())

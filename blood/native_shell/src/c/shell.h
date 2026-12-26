@@ -1,0 +1,80 @@
+// The C side of `native_shell`. Every function runs on the thread that owns the windows.
+//
+// What the user does comes back through `cowork_shell_next`, one event at a time, as text: the kind, a line break, the
+// number of the window, a line break, and then the rest. The kinds are
+//   hover  1 or 0: files are over the window, or left it
+//   drop   paths with NUL bytes between them
+//   image  a PNG that was dropped without a file
+//   menu   the number of the menu item
+//   tray   the number of the row, or "open" for a click on the icon itself
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define COWORK_WINDOWS 64
+#define COWORK_EVENTS 128
+
+enum { COWORK_NORMAL = 0, COWORK_MAXIMIZED = 1, COWORK_FULL = 2, COWORK_AWAY = 3 };
+enum { COWORK_FRONT = 0, COWORK_MINIMIZE = 1, COWORK_ZOOM = 2, COWORK_FULL_SCREEN = 3 };
+enum { COWORK_CLIP_FILES = 0, COWORK_CLIP_PNG = 1 };
+
+// `host` is the handle that `ui` gave, `window` the number that events get. Answers 1 once the window was found.
+uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title, size_t title_len);
+void cowork_shell_forget(uint64_t window);
+// Copies the next event and takes it off the queue. Answers its length, and leaves it there when `cap` is too small.
+uint64_t cowork_shell_next(uint8_t *out, size_t cap);
+// x, y, width, height and state, in the units of the system with y going down. Only the numbers of a normal window are
+// ones to go back to.
+uint64_t cowork_shell_frame(uint64_t window, int64_t *out, size_t cap);
+uint64_t cowork_shell_place(uint64_t window, int64_t x, int64_t y, int64_t w, int64_t h, uint64_t maximized);
+// x, y, width and height of the usable part of each screen, the main one first. Answers how many numbers there are.
+uint64_t cowork_shell_areas(int64_t *out, size_t cap);
+uint64_t cowork_shell_order(uint64_t window, uint64_t what);
+// Lines of "menu TAB name", or "item TAB number TAB label TAB key TAB modifiers TAB flags". See `Menu` in lib.blood.
+uint64_t cowork_shell_menus(const uint8_t *spec, size_t len);
+// Rows are "number TAB label" lines, and an empty line is a rule. Answers 0 while there is no place for an icon.
+uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len);
+// Copies the paths of files, with NUL bytes between them, or a PNG off the clipboard when no text comes with it. Answers the whole length, also when `cap` is too small.
+uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap);
+// Lets another process of this app come to the front.
+void cowork_shell_yield(void);
+
+typedef struct { uint8_t *bytes; size_t len; } CoworkEvent;
+
+typedef struct {
+    CoworkEvent items[COWORK_EVENTS];
+    size_t head, count;
+} CoworkQueue;
+
+// A full queue drops the event: nobody reads it any more.
+static inline void cowork_push(CoworkQueue *q, const char *kind, uint64_t window, const void *rest, size_t len) {
+    char head[48];
+    size_t at = strlen(kind);
+    char digits[24];
+    size_t n = 0;
+    uint64_t left = window;
+    if (q->count == COWORK_EVENTS || at > 16) return;
+    memcpy(head, kind, at);
+    head[at++] = '\n';
+    do { digits[n++] = (char)('0' + left % 10); left /= 10; } while (left);
+    while (n) head[at++] = digits[--n];
+    head[at++] = '\n';
+    uint8_t *own = malloc(at + len + 1);
+    if (!own) return;
+    memcpy(own, head, at);
+    if (len) memcpy(own + at, rest, len);
+    q->items[(q->head + q->count++) % COWORK_EVENTS] = (CoworkEvent){ own, at + len };
+}
+
+static inline uint64_t cowork_take(CoworkQueue *q, uint8_t *out, size_t cap) {
+    if (!q->count) return 0;
+    CoworkEvent e = q->items[q->head];
+    if (e.len > cap) return e.len;
+    memcpy(out, e.bytes, e.len);
+    free(e.bytes);
+    q->head = (q->head + 1) % COWORK_EVENTS;
+    q->count--;
+    return e.len;
+}

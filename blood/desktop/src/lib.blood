@@ -27,11 +27,14 @@
 /// Pictures from the web are never loaded, and Mermaid diagrams stay code.
 /// Icons are the same Lucide outlines, drawn as strokes so every platform shows them alike.
 /// The title bar is 52 points tall, the macOS unified toolbar height. Rust uses 40.
+/// Files that are dropped or pasted from outside the project stay in memory, and nothing is copied into the project.
+/// A picture that is too large for a message gets smaller. Rust turns it down.
+/// Linux and Windows open the menus from a button in the title bar. A second start hands its request to the open app.
 /// Durable Task mode is intentionally absent.
 namespace desktop
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live } {
         let args = std.os.args()
         run_desktop(args.view_of())
     }
@@ -49,7 +52,7 @@ pub fn run_desktop(args: [str]) -> u8 needs { MainThread } {
     run(args)
 }
 
-bundle MainThread = { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
+bundle MainThread = { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
     std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
 
 /// A single event loop owns the window and the state. The socket task only owns
@@ -124,6 +127,14 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         std.sys.Stdio.eprintln("Use absolute workspace and home paths.")
         return 2
     }
+    let claim = claim_home(s.home)
+    if claim is .Taken {
+        release_home(move claim)
+        if hand_over(s.home,Request { mode: s.mode, chat: s.active.clone(), folder: if explicit { folder } else { "" } }) { return 0 }
+        std.sys.Stdio.eprintln("Cowork is already open with this home, but it doesn't answer.")
+        return 1
+    }
+    defer release_home(move claim)
     let letters = std.sys.Fs.read(math_font()) ?? []
     let nonce = std.sys.Random.bytes(16) catch {
         _ => { std.sys.Stdio.eprintln("Could not initialize the runtime identity."); return 2 }
@@ -137,14 +148,16 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
     let d = AllWindows { main: move s }
+    if d.main.mode == .Main { d.native.restore(d.main.home) }
     let r = ui.app.Runner.open<u64,Msg>()
     defer r.close()
+    defer d.leave_system()
     r.set_quit_policy(.Ask)
     r.set_fonts(interface_fonts(d.main.home))
     // Guided setup and the empty chat shell run without a worker or listener.
     // Folder selection or starting an isolated chat grants a working directory.
     while !d.main.quit && d.main.choosing_first_project {
-        r.set_idle_wait_ms(750)
+        r.set_idle_wait_ms(LONGEST_PAUSE)
         if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } { return 0 }
         let actions = std.mem.take(mut d.main.effects)
         for e in move actions {
@@ -274,15 +287,16 @@ priv fn AllWindows.disconnect(mut d: AllWindows) {
 }
 
 /// What every window needs between two turns. Says whether something on the screen changed.
-priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
+priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
     let dirty = d.settle()
+    if d.tend_native(mut r) { dirty = true }
     let now = unix_now()
     if d.main.look_after(0,now,mut r) { dirty = true }
     for s in mut d.small { let id = s.chrome.window; if s.look_after(id,now,mut r) { dirty = true } }
     dirty
 }
 
-priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
+priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
     let dirty = s.look_around(now)
     let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || s.slides.wants_window() || s.sheet.needs_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
@@ -348,7 +362,7 @@ fn State.reveal(mut s: State, path: str) needs { ui.desktop.Host } {
 
 priv fn unix_now() -> u64 needs { std.sys.Clock } { (std.num.max(0,std.time.wall_ns())/1_000_000_000).to_u64() }
 
-priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Fs } {
     let dirty = false
     if s.paste_requested {
         s.paste_requested = false
@@ -356,8 +370,17 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
             if win.clipboard_read() is .Some(body) { s.act(.Set(.Typing(.Insert(body)))) }
             dirty = true
         } else if s.screen == .Chat && s.prompt.is_none() {
-            if win.clipboard_read() is .Some(body) { s.insert_lines(body) }
-            else { s.error = "The clipboard has no text." }
+            let files = copied_files()
+            if !files.is_empty() { let folder = is_folder(files[0]); s.take_files(move files,folder) }
+            else {
+                // On Linux the picture comes first, because some programs also hand out its bytes as text.
+                let png: Option<Vec<u8>> = if std.os.linux() { native_shell.System.clipboard_png() } else { .None }
+                if png.is_none() {
+                    if win.clipboard_read() is .Some(body) { s.insert_lines(body); return true }
+                    if !std.os.linux() { png = ui.desktop.Host.clipboard_read_png() ?? .None }
+                }
+                if png is .Some(bytes) { s.take_picture(bytes.clone()) } else { s.info = "There is nothing on the clipboard to paste." }
+            }
             dirty = true
         }
     }
@@ -367,6 +390,11 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
         dirty = true
     }
     dirty
+}
+
+/// Files that were copied in the file manager.
+priv fn copied_files() -> Vec<str> needs { ui.desktop.Host, native_shell.System } {
+    if std.os.linux() { native_shell.System.clipboard_files() } else { ui.desktop.Host.clipboard_read_files() ?? [] }
 }
 
 /// Does what the reducer asked for outside the window.

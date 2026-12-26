@@ -212,6 +212,32 @@ Open Settings and choose Remote Access. Review the selected project, address and
 
 For a separate, one-session relay choice, pass `--allow-phone-relay NAME=HOST` at launch and confirm the specific service and public hostname in Remote Access. The flag alone does not register a tunnel. See [pair a phone through a relay](../mobile_relay/README.md) for lifetime, network disclosure and the offline test.
 
+## Windows, menus and the tray
+
+Drop files on a chat, or paste them. A picture on the clipboard, such as a
+screenshot, attaches as well. A supported file of the project goes along by its
+path. A folder or another file of the project puts its path into the message.
+Files from elsewhere stay in memory until you send them, and the desktop writes
+no copy into the project. A picture over the limit gets smaller, and source code goes along as text.
+Dropping a folder where you choose a project opens it.
+
+The main window opens where it was, at the same size and maximized if it was.
+`window-state.json` in the home directory keeps this. A window that no screen shows any more
+moves to one that is there.
+
+Each home runs one copy. Starting another brings the first to the front, and
+passes on `--dir`, `--thread`, `--quick-chat` and `--utility`. Use another
+`--home` to run two at a time.
+
+macOS has the menus in its menu bar. On Windows and Linux the first button of
+the title bar opens them, and so does F10. F11 fills the screen. The tray icon
+opens a quick chat, a new chat or the window, and quits. Turn it off in **Settings →
+Desktop**.
+
+On Linux the window needs X11 or XWayland for drops and for its position. Under Wayland it
+only remembers its size. Pasting pictures and files there needs `wl-paste`, and
+the tray icon needs a desktop that shows StatusNotifier icons.
+
 ## Interaction
 
 If a tool fails, **Ask to retry** on that step starts a new model turn.

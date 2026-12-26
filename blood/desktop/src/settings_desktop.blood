@@ -8,7 +8,7 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     setting(mut v,p,"icon",Setting { title: "Show quick chat icon", first: true,
         about: "Keep the compact popup available from the macOS menu bar or Windows/Linux system tray.",
-        meta: "Quick chat icon support is unavailable in this build." }) { mut v => limited_switch(mut v,p,"icon","Show quick chat icon",Flip { on: false, can: false },.Dismiss) }
+        meta: if o.icon_on && s.chrome.no_tray { "This desktop has no system tray. The icon appears once it gets one." } else { "" } }) { mut v => switch(mut v,p,"icon","Show quick chat icon",o.icon_on,.Set(.TrayIcon)) }
     setting(mut v,p,"shortcut-on",Setting { title: "Enable global shortcut", about: "Shortcut: ${chord_label(o.shortcut)}" }) { mut v =>
         switch(mut v,p,"shortcut","Enable quick chat shortcut",o.shortcut_on,.Set(.Shortcut(.Toggle)))
     }

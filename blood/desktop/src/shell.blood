@@ -68,6 +68,7 @@ priv fn workspace_shell(s: State, mut v: ui.View<Msg>, p: Paint) {
     // The buttons keep their place while the sidebar slides below them.
     if s.mode == .Main && s.has_frame() && !f.narrow {
         v.row("corner",ui.Box { w: .Hug, h: .Fixed { pt: BAR }, align: .Center, pad: ui.Insets { left: corner_start() } }) { mut v =>
+            app_menu_button(s,mut v,if now.side > 0.0 { p.on(p.well) } else { p })
             glyph(mut v,if now.side > 0.0 { p.on(p.well) } else { p },"show","side-left",if f.side > 0.0 { "Hide sidebar" } else { "Show sidebar" },false,.Sidebar)
             sidebar_history(s,mut v,if now.side > 0.0 { p.on(p.well) } else { p })
         }

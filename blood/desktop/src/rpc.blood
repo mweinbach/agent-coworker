@@ -507,7 +507,12 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             if fresh != "" { s.reload_models(fresh) }
         }
         "cowork/provider/authMethods/read" => s.signin_methods(get(v,"event"))
-        "cowork/provider/auth/authorize" | "cowork/provider/auth/logout" | "cowork/provider/auth/callback"
+        "cowork/provider/auth/logout" | "cowork/provider/auth/callback" => {
+            let event = get(v,"event")
+            if get(event,"ok").as_bool() == .Some(true) { s.provider_signed(p.value,p.method.ends_with("callback")) }
+            s.auth_result(event,p.value)
+        }
+        "cowork/provider/auth/authorize"
         | "cowork/provider/auth/setApiKey" | "cowork/provider/auth/setConfig" | "cowork/provider/auth/copyApiKey" => s.auth_result(get(v,"event"),p.value)
         "cowork/provider/status/refresh" => s.statuses(get(v,"event"))
         "cowork/session/model/set" => {

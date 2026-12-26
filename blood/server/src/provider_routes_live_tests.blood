@@ -366,7 +366,7 @@ test "the user's own sign-in with Antigravity counts, and a key stays out of the
 }
 
 /// What a refresh says about `id`, and whether the catalog lists it as connected without asking again.
-priv fn connected_now(home: harness.Home, id: protocol.ProviderId) -> (bool, bool) needs { ProviderEffects } fails { protocol.Fault, std.json.Bad } {
+priv fn connected_now(home: harness.Home, id: protocol.ProviderId) -> (bool, bool) needs { ProviderEffects } fails { protocol.Fault } {
     let .ProviderStatusRefresh(status) = setting(home,"status/refresh","{}")? else { return (false,false) }
     let .ProviderCatalogRead(list) = setting(home,"catalog/read","{}")? else { return (false,false) }
     (status.event.providers[id.index()].authorized, list.event.connected.contains(id.text()))

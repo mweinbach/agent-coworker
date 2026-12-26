@@ -5,16 +5,19 @@ namespace server
 
 priv layer BackgroundTurn(home: harness.Home, job: AgentTicket): harness.Delivery, Decisions
     needs { AgentPool,harness.Disk,std.tasks.Tasks } {
-    fn publish(_method: str, frame: str) -> bool {
+    fn publish(method: str, frame: str) -> bool {
         if agent_halted(job) { return false }
+        // Totals and warnings are for open windows. The journal holds only the transcript.
+        if !harness.persistable(method) { return notify_agent_peer(job,frame) }
         if (try harness.record(home,job.agent,job.turn,frame)).is_err() { agent_stop(job); return false }
         // The thread journal carries root traffic to its existing subscribers.
         if job.root { return true }
         notify_agent_peer(job,frame)
     }
 
-    fn notify(_method: str, frame: str) -> bool {
+    fn notify(method: str, frame: str) -> bool {
         if agent_halted(job) { return false }
+        if !harness.persistable(method) { return notify_agent_peer(job,frame) }
         if (try harness.record(home,job.agent,job.turn,frame)).is_err() { agent_stop(job); return false }
         notify_agent_peer(job,frame)
     }

@@ -305,7 +305,7 @@ fn select_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width:
     v.col("select",ui.Box { gap: 4.0 }) { mut v =>
         over_label(mut v,p,n,width)
         if handler == "" { quiet_box(mut v,p,shown,own,"chevron-down"); return }
-        choice_box(mut v,p,s,"${b.key}#${n.id}",name,shown,own) {
+        choice_box_in_chat(mut v,p,s,"${b.key}#${n.id}",name,shown,own) {
             [MenuItem { label: c.label.clone(), detail: c.about.clone(), checked: !now.is_null() && same_value(c.value,now), disabled: c.off, msg: b.does(handler,c.value.clone()) } for c in all]
         }
     }

@@ -164,9 +164,8 @@ priv fn code_frame(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, pi
             if copy != "" && n.flag("copyable",true) { copy_chip(mut v,q,"copy","Copy",s.chat.copied == mark,.Chat(.Live(.Press { block: b.key.clone(), press: Press { copy: copy.clone(), mark: mark.clone() } }))) }
         }
         hairline(mut v,"line",q)
-        let most = n.size("maxHeight",0.0,60.0,640.0)
-        if most > 0.0 { v.scroll("text",ui.Box { max_h: most, pad: ui.Insets.all(12.0) }) { mut v => body(mut v,q) } }
-        else { v.col("text",ui.Box { pad: ui.Insets.all(12.0) }) { mut v => body(mut v,q) } }
+        // All of it shows, also where the model asks for a `maxHeight`: a box with its own wheel would stop the page.
+        v.col("text",ui.Box { pad: ui.Insets.all(12.0) }) { mut v => body(mut v,q) }
     }
 }
 

@@ -145,7 +145,8 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.recall_allowed()
     if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
     s.pages.zone = time_zone()
-    s.prepare_project(folder,explicit)
+    s.prepare_project(if explicit { folder } else { s.launch_folder(folder) },explicit)
+    s.connect_at_launch()
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
     let d = AllWindows { main: move s }

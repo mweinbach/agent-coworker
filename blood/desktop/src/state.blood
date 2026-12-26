@@ -29,6 +29,8 @@ struct State {
     allowed: Allowed = Allowed {},
     auto_start: bool = true,
     choosing_first_project: bool = false,
+    /// The project that was open last, which the next launch opens again.
+    last_project: str = "",
     setup: Setup = Setup {},
     setup_models: SetupModels = SetupModels {},
     one_off: bool = false,

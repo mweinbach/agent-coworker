@@ -27,6 +27,21 @@ fn State.prepare_project(mut s: State, folder: str, explicit: bool) {
     }
 }
 
+/// The project to open at launch. The Finder starts the app in "/", so without a known folder there it is the last one.
+fn State.launch_folder(s: State, here: str) -> str needs { std.sys.Fs } {
+    if s.projects.contains(here) { return here.clone() }
+    let last = if s.projects.contains(s.last_project) { s.last_project.clone() } else if !s.projects.is_empty() { s.projects[0].clone() } else { "" }
+    if last == "" { return "" }
+    let .Ok(info) = try std.sys.Fs.stat(last) else { return "" }
+    if info.kind == .Dir { last } else { "" }
+}
+
+/// Providers don't belong to a project. Someone who has set them up gets them right away, in the private chat folder.
+fn State.connect_at_launch(mut s: State) needs { std.sys.Fs, std.sys.Random } {
+    if !s.choosing_first_project || s.mode != .Main || s.screen == .Onboarding || s.allowed.providers.is_empty() { return }
+    s.open_quick_home()
+}
+
 fn State.open_first_project(mut s: State, folder: str, quick: bool) {
     if !project_path(folder) {
         s.error = "Choose an absolute project folder below the filesystem root."
@@ -51,6 +66,8 @@ fn State.open_first_project(mut s: State, folder: str, quick: bool) {
 /// out of this phase. Opening Settings or editing a draft is purely local.
 fn State.before_worker(mut s: State, msg: Msg) -> bool {
     match msg {
+        .Settings(.Models) => { s.request_quick_chat(false); true }
+        .Navigate(.Settings) if s.settings == .Models => { s.request_quick_chat(false); true }
         .Chrome(_) | .Popup(_) | .OpenUrl(_) | .Workspace(_) | .ChooseFolder | .Quit | .Error(_) | .Dismiss | .ConfirmClose | .KeepOpen
         | .Setup(_) | .SetupModel(_) | .Project(_) | .Sidebar | .Drawer | .New | .QuickSpace
         | .Text { .. } | .Draft(_) | .Compose(_) | .InsertLine | .JumpLine(_) | .JoinLine | .ReadDraft | .ExitReader
@@ -64,7 +81,7 @@ fn State.before_worker(mut s: State, msg: Msg) -> bool {
             s.screen = .Workspace
             false
         }
-        .Navigate(.Models) | .Settings(.Models) => {
+        .Navigate(.Models) => {
             // A catalog belongs to a connection. Opening the model picker is
             // an explicit request for it, but never permission to start a turn.
             s.request_quick_chat(false)
@@ -113,6 +130,7 @@ fn State.request_quick_chat(mut s: State, send: bool) {
 fn State.open_quick_home(mut s: State) needs { std.sys.Fs, std.sys.Random } {
     let models = s.open_models_after_launch
     s.open_models_after_launch = false
+    let settings = s.screen == .Settings
     // Reuse the private workspace across launches without storing the
     // process identity or accepting a path from the preferences file.
     let key = s.chat_space_id.clone()
@@ -133,7 +151,7 @@ fn State.open_quick_home(mut s: State) needs { std.sys.Fs, std.sys.Random } {
     s.change_project(path,true)
     if !s.one_off { s.quick_send = .None; return }
     s.chat_space_id = move key
-    if models { s.screen = .Models }
+    if models { s.screen = .Models } else if settings { s.screen = .Settings }
     if !s.effects.any(|e| e is .Remember) { s.effects.push(.Remember) }
 }
 
@@ -170,5 +188,49 @@ fn State.complete_quick_launch(mut s: State) {
     if s.one_off && s.active == "" && s.screen == .Chat && s.draft_text() == text
         && s.attachments.is_empty() && s.references.is_empty() {
         s.send()
+    }
+}
+
+test "a launch from the Finder opens the last project, and otherwise connects the providers without one" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let one = tmp.join("one")?
+        let two = tmp.join("two")?
+        for dir in [one.clone(),two.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        let s = State { home: tmp.path().clone(), projects: [one.clone(),two.clone()], profile_loaded: true, setup: Setup { status: .Completed } }
+        assert s.launch_folder("/") == one && s.launch_folder(two) == two
+        s.track_project(two)
+        s.store_preferences()
+        let next = State { home: tmp.path().clone() }
+        next.restore_preferences()
+        next.prepare_project(next.launch_folder("/"),false)
+        assert next.root == two && !next.one_off && next.projects == [one.clone(),two.clone()]
+        std.sys.Fs.remove(two)?
+        assert next.launch_folder("/") == ""
+        // Nothing set up: the app waits.
+        let idle = State { home: tmp.path().clone(), setup: Setup { status: .Completed } }
+        idle.prepare_project(idle.launch_folder("/"),false)
+        idle.connect_at_launch()
+        assert idle.choosing_first_project && idle.root == ""
+        idle.allowed.providers.push(.Google)
+        idle.connect_at_launch()
+        assert !idle.choosing_first_project && idle.one_off && idle.reconnect && idle.projects.is_empty() && idle.screen == .Chat
+    }
+}
+
+test "opening the Models settings connects without a project and stays there" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        for msg in [Msg.Navigate(.Settings),.Settings(.Models)] {
+            let s = State { home: tmp.path().clone(), setup: Setup { status: .Completed } }
+            s.prepare_project("",false)
+            s.settings = .Models
+            s.act(msg.clone())
+            assert s.screen == .Settings && s.settings == .Models && s.effects.any(|e| e is .QuickHome)
+            s.open_quick_home()
+            assert s.screen == .Settings && s.one_off && s.reconnect && s.root != ""
+        }
     }
 }

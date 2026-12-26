@@ -386,6 +386,17 @@ fn glyph_popup(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, o
 /// The current choice, which opens the others.
 @inline
 fn choice_box(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, value: str, width: f32, items: || -> Vec<MenuItem>) {
+    choice_control(mut v,p,s,key,label,value,width,false) { items() }
+}
+
+/// The same inside a chat, where the wheel moves the messages.
+@inline
+fn choice_box_in_chat(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, value: str, width: f32, items: || -> Vec<MenuItem>) {
+    choice_control(mut v,p,s,key,label,value,width,true) { items() }
+}
+
+@inline
+priv fn choice_control(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, value: str, width: f32, in_chat: bool, items: || -> Vec<MenuItem>) {
     let open = s.popup.key == key
     let style = v.style(ui.Style {
         bg: .Some(p.soft), hover_bg: .Some(p.tint(p.text,0.12)), pressed_bg: .Some(p.pressed), radius: 8.0,
@@ -394,7 +405,7 @@ fn choice_box(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, val
     v.stack(key,ui.Box.fixed(width,32.0)) { mut v =>
         v.button_box("action",label,.Fill,.Fill,style,.Popup(.Close))
         v.describe(if open { ui.EXPANDED } else { 0u8 },value)
-        opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items(), width: at.w } }
+        popup_control(mut v,in_chat) { at => Popup { key: key.clone(), at, items: items(), width: at.w } }
         v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
             v.decorative()
             caption(mut v,"value",value,p.text,14.0,0,true)

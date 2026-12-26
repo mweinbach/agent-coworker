@@ -210,7 +210,7 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
             }
         }
         if d.command != "" { command_block(s,mut v,p,d.command,wide) }
-        if d.output != "" { v.scroll("output",ui.Box { max_h: 420.0 }) { mut v => set_text(mut v,"text",d.output,Type { ink: p.dim, ..mono },wide) } }
+        if d.output != "" { set_text(mut v,"output",d.output,Type { ink: p.dim, ..mono },wide) }
         if d.meta != "" { passage(mut v,"meta",d.meta,Type { size: 12.5, height: 18.0, ink: p.dim }) }
         if d.path != "" { set_text(mut v,"path",d.path,p.trace(p.text),wide) }
         if d.code_text != "" { code_panel(s,mut v,p,"code",d,key,wide) }
@@ -302,7 +302,8 @@ priv fn shell_lines(command: str) -> Vec<Vec<Span>> {
     lines
 }
 
-/// The source or the data of a call, under a bar with its name and buttons.
+/// The source or the data of a call, under a bar with its name and buttons. Like everything in the chat it is as tall as
+/// what it holds: a box that scrolls by itself would take the wheel from the page.
 priv fn code_panel(s: State, mut v: ui.View<Msg>, p: Paint, key: str, d: Detail, row: RowKey, width: f32) {
     let raw = key == "raw"
     let style = v.style(ui.Style { radius: 10.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })
@@ -314,11 +315,9 @@ priv fn code_panel(s: State, mut v: ui.View<Msg>, p: Paint, key: str, d: Detail,
             copy_chip(mut v,p,"copy",if raw { "Copy JSON" } else { "Copy code" },s.chat.copied == copy_name(row,.Some(if raw { 1 } else { 0 })),.Chat(.CopyStep { key: row.clone(), raw }))
         }
         hairline(mut v,"line",p)
-        v.scroll("scroll",ui.Box { max_h: if raw { 340.0 } else { 280.0 } }) { mut v =>
-            v.col("text",ui.Box { pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
-                if raw { set_text(mut v,"code",d.raw,mono,width-26.0); return }
-                for i in 0..std.num.min(d.code.len(),TINTED_LINES) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !d.code[i].is_empty() { flow(s,mut v,p,"line",d.code[i],mono,width-26.0) } } }
-            }
+        v.col("text",ui.Box { pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+            if raw { set_text(mut v,"code",d.raw,mono,width-26.0); return }
+            for i in 0..std.num.min(d.code.len(),TINTED_LINES) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !d.code[i].is_empty() { flow(s,mut v,p,"line",d.code[i],mono,width-26.0) } } }
         }
     }
 }
@@ -334,7 +333,7 @@ priv fn change_view(mut v: ui.View<Msg>, p: Paint, d: Detail, split: bool, at: u
         }
         let style = v.style(ui.Style { radius: 10.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })
         let mono = Type { size: 12.5, height: 19.0, face: ui.FACE_MONO, ink: p.text }
-        v.scroll("lines",ui.Box { max_h: 320.0, style }) { mut v =>
+        v.col("lines",ui.Box { style }) { mut v =>
             if split { split_lines(mut v,p,d.patch,mono,width-2.0); spacer(mut v,"end",3.0); return }
             for i in 0..d.patch.len() { patch_row(mut v,p,i,d.patch[i],mono,width-2.0) }
             spacer(mut v,"end",3.0)

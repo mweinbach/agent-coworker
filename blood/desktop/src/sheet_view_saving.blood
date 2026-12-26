@@ -376,7 +376,7 @@ fn State.read_sheet(mut s: State, path: str, stamp: u64) needs { std.sys.Fs } {
         SheetBytes { path: path.clone(), bytes, version: after, can_write: spreadsheet_files.can_write(real) }
     } catch {
         std.sys.IoError { kind, .. } => {
-            s.sheet_refused(stamp,if kind is .Denied { "The workspace denied access to this file." } else { "That file is no longer available." })
+            s.sheet_refused(stamp,if kind is .Denied | .NotPermitted { "The workspace denied access to this file." } else { "That file is no longer available." })
             return
         }
     }

@@ -36,8 +36,8 @@ fn tile(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
 }
 
 /// The springs of a switch, as in Rust's two styles of motion.
-const LIVELY: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.18, bounce: 0.12 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.12 } }
-const CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.16, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.16, bounce: 0.0 } }
+const LIVELY: motion.Token = motion.Token { enter: motion.Spring { duration: 0.18, bounce: 0.12 }, exit: motion.Spring { duration: 0.18, bounce: 0.12 } }
+const CALM: motion.Token = motion.Token { enter: motion.Spring { duration: 0.16, bounce: 0.0 }, exit: motion.Spring { duration: 0.16, bounce: 0.0 } }
 
 /// Whether a control is on, and whether it can change now.
 @derive(Copy)

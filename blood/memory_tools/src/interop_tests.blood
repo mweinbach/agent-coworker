@@ -23,7 +23,7 @@ test "the four schemas and the long and Unicode TS slugs are Rust's" {
         let expected = loose.items_of(loose.member(fixtures, "tools") ?? .Null)
         assert defs.len() == 4 && expected.len() == 4
         for i in 0..defs.len() {
-            let d = defs[i]
+            let d = defs[i].clone()
             let ours = loose.object([
                 ("name", loose.text(d.name)), ("description", loose.text(d.description)), ("parameters", d.parameters),
             ])

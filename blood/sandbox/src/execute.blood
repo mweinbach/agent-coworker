@@ -107,7 +107,7 @@ priv const NOT_FOUND: i32 = 127
 priv const STOPPED: i32 = 130
 
 priv fn could_not_start(file: str, e: std.sys.IoError) -> Done {
-    let code = if e.kind is .NotFound { NOT_FOUND } else if e.kind is .Denied { NOT_EXECUTABLE } else { 1 }
+    let code = if e.kind is .NotFound { NOT_FOUND } else if e.kind is .Denied | .NotPermitted { NOT_EXECUTABLE } else { 1 }
     Done { stdout: "", stderr: "Failed to start ${file}: ${std.text.show(e)}", exit_code: code }
 }
 

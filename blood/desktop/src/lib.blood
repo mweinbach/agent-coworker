@@ -236,7 +236,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                     d.main.ask_pdf(inputs)
                     let done = d.finish_jobs(results)
                     if provide { system_fonts.Files } { d.main.hear_macros(news) } { done = true }
-                    for order in std.mem.take(mut d.main.macros.orders) {
+                    for order in move std.mem.take(mut d.main.macros.orders) {
                         match move order {
                             .Begin { from, has_events } => {
                                 let inbox = std.sync.Shared.new(std.sync.Channel.unbounded<MacroInput>())

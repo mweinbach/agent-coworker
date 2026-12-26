@@ -86,7 +86,7 @@ priv fn attached(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) -> f32 {
                         let name = std.path.file_name(path) ?? path.clone()
                         file_card(s,mut v,p,"file-$i",each,34.0,name,path) { mut v => remove_button(mut v,p,name,.Detach(i)) }
                     } else {
-                        let m = s.references[i-s.attachments.len()]
+                        let m = s.references[i-s.attachments.len()].clone()
                         extra_card(mut v,p,"mention-$i",each,if m.kind == "plugin" { ("plug",m.name,"Plugin") } else { ("sparkles",m.name,"Skill") },.Unmention(i-s.attachments.len()))
                     }
                 }

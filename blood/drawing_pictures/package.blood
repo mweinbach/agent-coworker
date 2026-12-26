@@ -11,7 +11,7 @@ Package {
         Dep { name: "drawing_fonts" }
         Dep { name: "drawing_raster" }
         Dep { name: "drawing_text" }
-        Dep { name: "xml" }
+        Dep { name: "xml", source: .Blood }
     ]
     test_caps: [.Fs, .Scheduler]
     test_deps: [

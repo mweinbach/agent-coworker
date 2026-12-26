@@ -122,6 +122,12 @@ priv fn is_meant(expression: str, made: str, wanted: str) -> bool {
     let a = made.split(" ")
     let b = wanted.split(" ")
     if a.len() != 2 || b.len() != 2 { return false }
+    // Blood's `sin` is exact to the last bit or the one beside it, which may round the 15th digit differently.
+    if expression.starts_with("Sin(") && a[0] == "Double" && b[0] == "Double" {
+        let near = std.num.parse_f64(a[1]) catch { std.Malformed { .. } => { return false } }
+        let exact = std.num.parse_f64(b[1]) catch { std.Malformed { .. } => { return false } }
+        return (near - exact).abs() <= 1.1e-15
+    }
     if a[0] == b[0] && !a[1].contains("E-0") { return false }
     if a[0] != b[0] && a[0] != "Byte" && a[0] != "LongLong" { return false }
     let x = std.num.parse_f64(a[1]) catch { std.Malformed { .. } => { return false } }

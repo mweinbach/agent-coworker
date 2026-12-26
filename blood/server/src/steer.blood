@@ -48,7 +48,7 @@ fn receive_steer(mut clients: Clients, thread: str, turn: str) -> Option<harness
     .Some(move message)
 }
 
-priv fn detach_input(move sticky: std.sync.Shared<std.sync.Mutex<Clients>>) {
+fn detach_input(move sticky: std.sync.Shared<std.sync.Mutex<Clients>>) {
     std.sync.Shared.release_mutex(move sticky)
 }
 

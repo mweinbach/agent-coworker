@@ -1,5 +1,5 @@
 /// Nothing here starts a listener or contacts a provider. The harness owns a real temporary
-/// SQLite database. The scripted model uses the worker's bounded event and answer channels.
+/// SQLite database. The scripted model speaks through the same functions as a real turn.
 namespace server
 
 priv fn find_mobile_thread(body: str) -> str fails { protocol.Fault } {
@@ -20,6 +20,14 @@ priv fn read_event(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Cl
     raw[6..raw.len()-2].clone()
 }
 
+/// What a worker does before it calls the model.
+priv fn next_turn() -> (AgentTicket,harness.Job) needs { AgentPool } fails { protocol.Fault } {
+    let ticket = agent_take() ?? fail harness.busy()
+    assert ticket.user && ticket.root
+    let job = prepared_turn(ticket)?
+    (ticket,job)
+}
+
 priv fn watch_mobile(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
     bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, device: str, thread: str, after: u64) -> MobileReply needs { LiveEffects } {
     let input = r#"{"id":"resume","method":"thread/resume","params":{"threadId":"THREAD","afterSeq":INDEX}}"#
@@ -27,11 +35,11 @@ priv fn watch_mobile(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<
 }
 
 priv fn mobile_decision_case(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
-    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, stream: MobileStream, job: MobileClaim) needs { LiveEffects } {
-    let t = job.job.record.session_id
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, stream: MobileStream, job: harness.Job) needs { LiveEffects } {
+    let t = job.record.session_id
     ready_mobile(home,sticky,bridge,"guest",paired())
     let offer_raw = protocol.request(.Text("ask1"),.ItemToolRequestUserInput(protocol.ItemToolRequestUserInputAsk {
-        thread_id: t.clone(), turn_id: .Some(.Some(job.job.id.clone())), request_id: "ask1", item_id: "requestUserInput:ask1",
+        thread_id: t.clone(), turn_id: .Some(.Some(job.id.clone())), request_id: "ask1", item_id: "requestUserInput:ask1",
         question: "Which file?", options: .Some(["a","b"]),
     }))
     let raw = r#"{"id":"ask1","result":{"answer":"a"}}"#
@@ -94,12 +102,11 @@ priv fn mobile_journal_case(home: harness.Home, sticky: std.sync.Shared<std.sync
     assert read_event(home,sticky,bridge,reader).contains("thread/started")
     let request = mobile_submission(thread)
     let admitted = mobile_rpc(home,sticky,bridge,"handset",paired(),request)
-    let .Some(work) = admitted.work else { fail harness.invalid(admitted.body) }
-    assert admitted.status == 200 && admitted.body.contains(work.job.id) && !work.job.replay
-    assert sticky.with_mutex({ mut c => c.live.get_view(thread) is .Some(a) && a.id == work.job.id })
+    let (ticket,work) = next_turn()?
+    assert admitted.status == 200 && admitted.body.contains(work.id) && !work.replay
+    assert sticky.with_mutex({ mut c => c.live.get_view(thread) is .Some(a) && a.id == work.id })
     let earlier = mobile_rpc(home,sticky,bridge,"handset",paired(),request)
-    assert earlier.work.is_none() && earlier.body.contains(work.job.id) && earlier.body.contains("replayed")
-    assert mobile_start(bridge,work)
+    assert agent_take().is_none() && earlier.body.contains(work.id) && earlier.body.contains("replayed")
     for client in [stream.clone(),reader.clone()] {
         assert read_event(home,sticky,bridge,client).contains("turn/started")
         assert read_event(home,sticky,bridge,client).contains("item/started")
@@ -107,19 +114,22 @@ priv fn mobile_journal_case(home: harness.Home, sticky: std.sync.Shared<std.sync
         assert read_event(home,sticky,bridge,client).is_empty()
     }
     let frame = protocol.announce(.ItemAgentMessageDelta(protocol.ItemAgentMessageDeltaNotice {
-        thread_id: thread.clone(), turn_id: work.job.id.clone(), item_id: "msg", delta: "new text",
+        thread_id: thread.clone(), turn_id: work.id.clone(), item_id: "msg", delta: "new text",
     }))
-    let _ = harness.record(home,thread,work.job.id,frame)?
+    let _ = harness.record(home,thread,work.id,frame)?
     signal(sticky)
     assert read_event(home,sticky,bridge,reader) == frame
     assert read_event(home,sticky,bridge,reader) == ""
     mobile_decision_case(home,sticky,bridge,stream,work)
     let stale = r#"{"id":10,"method":"turn/interrupt","params":{"threadId":"THREAD","turnId":"TURN"}}"#.replace("THREAD",thread)
     assert mobile_rpc(home,sticky,bridge,"handset",paired(),stale).body.contains(r#""interrupted":false"#)
-    let exact = stale.replace("TURN",work.job.id)
+    let exact = stale.replace("TURN",work.id)
     assert mobile_rpc(home,sticky,bridge,"handset",paired(),exact).body.contains(r#""interrupted":true"#)
     assert mobile_rpc(home,sticky,bridge,"handset",paired(),exact).body.contains(r#""interrupted":false"#)
-    mobile_abandon(home,sticky,bridge,work)
+    assert turn_halted(ticket,sticky)
+    let stopped = harness.Finished { messages: [], text: "", success: false, interrupted: true }
+    save_user_turn(home,sticky,work,stopped,.None)
+    assert agent_done(home,ticket)?.is_none()
     assert read_event(home,sticky,bridge,stream).contains("turn/completed")
     assert read_event(home,sticky,bridge,stream).is_empty()
     assert read_event(home,sticky,bridge,reader).contains("interrupted")
@@ -127,7 +137,7 @@ priv fn mobile_journal_case(home: harness.Home, sticky: std.sync.Shared<std.sync
     let tail = harness.tail(home,thread)?
     assert tail == 5
     let replay = mobile_rpc(home,sticky,bridge,"handset",paired(),request)
-    assert replay.work.is_none() && replay.body.contains("replayed") && replay.body.contains("interrupted")
+    assert agent_take().is_none() && replay.body.contains("replayed") && replay.body.contains("interrupted")
     assert watch_mobile(home,sticky,bridge,"reader",thread,3).status == 200
     for item in ["new text","turn/completed","thread/started"] { assert read_event(home,sticky,bridge,reader).contains(item) }
     assert read_event(home,sticky,bridge,reader).is_empty()
@@ -149,33 +159,29 @@ test "mobile RPC separates replies from notices, resumes the live journal and le
         let bridge = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
         defer dispose_mobile(move bridge)
         let base = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
-        provide { RuntimeResources(base),model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,KeptProviderLogins(.None) } {
+        provide { RuntimeResources(base),model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,KeptProviderLogins(.None),providers.KeptCodexServers } {
             mobile_journal_case(home,sticky,bridge)?
         }
     }
 }
 
-priv fn fixture_delivery(delivery: std.sync.Shared<Stream>, claim: MobileClaim) -> bool {
-    defer close_delivery(delivery)
-    let thread = claim.job.record.session_id
-    let id = claim.job.id
+/// Stands in for the model: some text, then a question that needs a yes.
+priv fn fixture_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, ticket: AgentTicket) -> bool
+    needs { AgentPool, harness.Disk, std.tasks.Tasks } {
     let prep = protocol.announce(.ItemAgentMessageDelta(protocol.ItemAgentMessageDeltaNotice {
-        thread_id: thread.clone(), turn_id: id.clone(), item_id: "assistant", delta: "first",
+        thread_id: ticket.agent.clone(), turn_id: ticket.turn.clone(), item_id: "assistant", delta: "first",
     }))
+    if !tell_watchers(home,ticket,sticky,"item/agentMessage/delta",prep) { return false }
     let question = protocol.request(.Text("req_test"),.ItemCommandExecutionRequestApproval(protocol.ItemCommandExecutionRequestApprovalAsk {
-        thread_id: thread.clone(), turn_id: .Some(.Some(id.clone())), request_id: "req_test", item_id: "commandExecution:req_test",
+        thread_id: ticket.agent.clone(), turn_id: .Some(.Some(ticket.turn.clone())), request_id: "req_test", item_id: "commandExecution:req_test",
         command: "test prompt, no shell", dangerous: false, reason: "offline", title: .None, detail: .None, category: .None,
     }))
-    delivery.with { d =>
-        if d.frames.send(.Frame(prep.clone())).is_err() { return false }
-        if d.frames.send(.Question { id: "req_test", frame: question.clone() }).is_err() { return false }
-        let .Ok(.Ok(reply)) = d.answers.recv_timeout(5_000_000_000) else { return false }
-        if loose.member(reply,"approved") != .Some(loose.flag(true)) { return false }
-        let result = protocol.announce(.ServerRequestResolved(protocol.ServerRequestResolvedNotice {
-            thread_id: thread.clone(), request_id: "req_test", response: .Some(.Approval { approved: true }),
-        }))
-        d.frames.send(.Frame(result)).is_ok()
-    }
+    let .Ok(reply) = ask_watchers(ticket,sticky,"req_test",question) else { return false }
+    if loose.member(reply,"approved") != .Some(loose.flag(true)) { return false }
+    let result = protocol.announce(.ServerRequestResolved(protocol.ServerRequestResolvedNotice {
+        thread_id: ticket.agent.clone(), request_id: "req_test", response: .Some(.Approval { approved: true }),
+    }))
+    tell_watchers(home,ticket,sticky,"serverRequest/resolved",result)
 }
 
 priv fn acknowledge_fixture(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
@@ -196,7 +202,7 @@ priv fn acknowledge_fixture(home: harness.Home, sticky: std.sync.Shared<std.sync
 
 /// Interrupt before starting the real worker so this test cannot attempt a provider call.
 priv fn mobile_worker_case(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
-    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>) needs { LiveEffects,harness.Runtime,std.sys.Env } fails { protocol.Fault } {
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>) needs { LiveEffects,TurnRuntime,std.sys.Env } fails { protocol.Fault } {
     let phone = "phone"
     ready_mobile(home,sticky,bridge,phone,paired())
     let .Some(s) = mobile_open(bridge,phone,paired()) else { fail harness.busy() }
@@ -205,21 +211,18 @@ priv fn mobile_worker_case(home: harness.Home, sticky: std.sync.Shared<std.sync.
     assert read_event(home,sticky,bridge,s).starts_with(": cowork events")
     assert read_event(home,sticky,bridge,s).contains("thread/started")
     let start = mobile_submission(t)
-    let .Some(work) = mobile_rpc(home,sticky,bridge,phone,paired(),start).work else { fail harness.busy() }
-    assert mobile_start(bridge,work)
-    let delivery = stream_for()
-    defer release_stream(move delivery)
-    let (progress,approved) = scope {
-        let runner = fork { mobile_pump(home,sticky,bridge,work,delivery) }
-        let script = fork { fixture_delivery(delivery,work) }
-        let delivered = acknowledge_fixture(home,sticky,bridge,s)
-        if !delivered { close_delivery(delivery) }
-        (runner.join_ok(),script.join_ok())
+    let _ = mobile_rpc(home,sticky,bridge,phone,paired(),start)
+    let (ticket,work) = next_turn()?
+    let approved = scope {
+        let script = fork { fixture_turn(home,sticky,ticket) }
+        if !acknowledge_fixture(home,sticky,bridge,s) { agent_stop(ticket) }
+        script.join_ok()
     }
-    assert progress && approved
+    assert approved
     let done = harness.Finished { messages: [], text: "first", success: true,
         items: [.AgentMessage { id: "assistant", text: "first", annotations: .None }] }
-    finish_mobile(home,sticky,bridge,work,done)
+    save_user_turn(home,sticky,work,done,.None)
+    assert agent_done(home,ticket)?.is_none()
     assert read_event(home,sticky,bridge,s).contains("serverRequest/resolved")
     let end = read_event(home,sticky,bridge,s)
     assert end.contains("turn/completed") && end.contains(r#""status":"completed""#)
@@ -230,26 +233,27 @@ priv fn mobile_worker_case(home: harness.Home, sticky: std.sync.Shared<std.sync.
     assert !committed.frames.any({ n => n.contains("requestApproval") })
     assert committed.frames[5].contains("turn/completed")
     let again = start.replace("msg-one","msg-two")
-    let .Some(queued) = mobile_rpc(home,sticky,bridge,phone,paired(),again).work else { fail harness.busy() }
+    let _ = mobile_rpc(home,sticky,bridge,phone,paired(),again)
+    let .Some(queued) = agent_take() else { fail harness.busy() }
     mobile_revoke(sticky,bridge,phone)
     assert mobile_poll(home,sticky,bridge,s).is_none()
     assert sticky.with_mutex({ mut c => c.live.get_view(t) is .Some(a) && a.interrupted })
     let .Some(fresh) = mobile_open(bridge,phone,paired()) else { fail harness.busy() }
     ready_mobile(home,sticky,bridge,phone,paired())
     mobile_disconnect(sticky,bridge,s)
-    mobile_run(home,sticky,bridge,queued)
+    run_agent_job(home,queued,sticky)?
+    assert agent_done(home,queued)?.is_none()
     assert sticky.with_mutex({ mut c => c.live.is_empty() })
     assert read_event(home,sticky,bridge,fresh).starts_with(": cowork events")
     assert read_event(home,sticky,bridge,fresh).is_empty()
     let retry = mobile_rpc(home,sticky,bridge,phone,paired(),again)
-    assert retry.body.contains("interrupted") && retry.body.contains("replayed") && retry.work.is_none()
+    assert retry.body.contains("interrupted") && retry.body.contains("replayed") && agent_take().is_none()
+    // The phone goes away while the turn waits for an answer. When it is back, the question is still there.
     let third = again.replace("msg-two","msg-three")
-    let .Some(last) = mobile_rpc(home,sticky,bridge,phone,paired(),third).work else { fail harness.busy() }
-    let blocked = stream_for()
-    defer release_stream(move blocked)
-    let stopped = scope {
-        let pending_turn = fork { mobile_pump(home,sticky,bridge,last,blocked) }
-        let asking = fork { fixture_delivery(blocked,last) }
+    let _ = mobile_rpc(home,sticky,bridge,phone,paired(),third)
+    let (waiting,last) = next_turn()?
+    let answered = scope {
+        let asking = fork { fixture_turn(home,sticky,waiting) }
         let until = std.sys.Clock.now()+3_000_000_000
         let seen = false
         while std.sys.Clock.now() < until && !seen {
@@ -257,34 +261,41 @@ priv fn mobile_worker_case(home: harness.Home, sticky: std.sync.Shared<std.sync.
             if !seen { std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => break } }
         }
         mobile_disconnect(sticky,bridge,fresh)
-        let output = pending_turn.join_ok()
-        close_delivery(blocked)
-        let granted = asking.join_ok()
-        seen && !output && !granted
+        let still = !turn_halted(waiting,sticky)
+        let back = mobile_open(bridge,phone,paired())
+        ready_mobile(home,sticky,bridge,phone,paired())
+        let after = harness.tail(home,t) ?? 0
+        assert watch_mobile(home,sticky,bridge,phone,t,after-1).status == 200
+        let granted = back is .Some(stream) && acknowledge_fixture(home,sticky,bridge,stream)
+        if !granted { agent_stop(waiting) }
+        asking.join_ok() && seen && still && granted
     }
-    assert stopped
-    mobile_abandon(home,sticky,bridge,last)
+    assert answered
+    save_user_turn(home,sticky,last,done,.None)
+    assert agent_done(home,waiting)?.is_none()
     assert sticky.with_mutex({ mut c => c.live.is_empty() })
-    assert harness.since(home,t,0)?.frames.any({ f => f.contains("interrupted") })
     // Drive the real services to their first host check. A different, still-temporary
     // runtime root cannot pass that check, so this branch can never call the provider.
     ready_mobile(home,sticky,bridge,"preflight",paired())
     let .Some(events) = mobile_open(bridge,"preflight",paired()) else { fail harness.busy() }
     let fourth = third.replace("msg-three","msg-four")
-    let .Some(current) = mobile_rpc(home,sticky,bridge,"preflight",paired(),fourth).work else { fail harness.busy() }
+    let _ = mobile_rpc(home,sticky,bridge,"preflight",paired(),fourth)
+    let .Some(current) = agent_take() else { fail harness.busy() }
     let isolated = runtimes.Setup.of_host(config.join(home.root,"different"),std.sys.EnvMap.empty())
-    provide { RuntimeResources(isolated) } { mobile_run(home,sticky,bridge,current) }
+    provide { RuntimeResources(isolated) } { run_agent_job(home,current,sticky)? }
+    assert agent_done(home,current)?.is_none()
     assert read_event(home,sticky,bridge,events).starts_with(": cowork events")
     for kind in ["turn/started","item/started","item/completed"] { assert read_event(home,sticky,bridge,events).contains(kind) }
-    let decline = read_event(home,sticky,bridge,events)
+    let decline = ""
+    for _n in 0..8 { if !decline.contains("turn/completed") { decline = read_event(home,sticky,bridge,events) } }
     assert decline.contains("turn/completed") && decline.contains("failed")
     assert sticky.with_mutex({ mut c => c.live.is_empty() })
     let previous = mobile_rpc(home,sticky,bridge,"preflight",paired(),fourth)
-    assert previous.work.is_none() && previous.body.contains("failed") && previous.body.contains("replayed")
+    assert agent_take().is_none() && previous.body.contains("failed") && previous.body.contains("replayed")
     mobile_close_all(sticky,bridge)
 }
 
-test "mobile worker asks over the event stream, accepts the client answer, stops on revoke and unblocks a disconnected question" {
+test "mobile worker asks over the event stream, accepts the client answer, stops on revoke and keeps the question of a phone that went away" {
     provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,sandbox.SandboxSys,KeptAgents } {
         let temp = std.r#test.TempDir.with_prefix("mobile-worker")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -295,8 +306,8 @@ test "mobile worker asks over the event stream, accepts the client answer, stops
         defer dispose_mobile(move bridge)
         let base = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
         provide { RuntimeResources(base),tool_core.NoHost,sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
-            provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}),KeptProviderLogins(.None) } {
-                provide { harness.DenyNativeTools,agent_program.NoRunningTurn,providers.NoCodexServers,tools.NoWorkflow,
+            provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}),KeptProviderLogins(.None),providers.KeptCodexServers } {
+                provide { tools.NoWorkflow,
                     agent_tools.NoAgents,agent_tools.NoThreads,html_tools.NoPreview,office_tools.NoAccess } {
                     mobile_worker_case(home,sticky,bridge)?
                 }
@@ -386,7 +397,7 @@ test "mobile background agents inherit the authenticated control-frame owner and
         let bridge = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
         defer dispose_mobile(move bridge)
         let settings = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
-        provide { RuntimeResources(settings),model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,KeptProviderLogins(.None) } {
+        provide { RuntimeResources(settings),model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,KeptProviderLogins(.None),providers.KeptCodexServers } {
             mobile_agent_case(home,sticky,bridge)?
         }
     }

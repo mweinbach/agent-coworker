@@ -1,0 +1,57 @@
+namespace harness
+
+test "the first name drops what surrounds the request and keeps names and whole words" {
+    for (said,title) in [
+        ("Could you please research the latest on NVIDIA?","Research the latest on NVIDIA"),
+        ("Can you please explain how NVIDIA GPUs work in one short sentence? No tools.","Explain how NVIDIA GPUs work in one short sentence"),
+        ("Fix `parse_thread_id` in the SDK","Fix parse_thread_id in the SDK"),
+        ("please parse_id again","parse_id again"),
+        ("```\ncode\n```\n\n## Why does   this fail?","Why does this fail"),
+        ("[Attached file saved to: a.txt]\nSum it up","Sum it up"),
+        ("Check that all the model providers handle authentication correctly","Check that all the model providers handle authentication…"),
+        (wish_of("<canvas_request version=\"1\">\n<selection>x</selection>\n<user_request>Can you make &lt;b&gt; bold?</user_request>\n</canvas_request>"),"Make <b> bold"),
+        ("```only code```","New conversation"), ("  ","New conversation"), ("please","please"),
+    ] { assert heuristic_title(said) == title }
+    let long = bounded_title("界".repeat(65))
+    assert std.text.char_count(long) == CHAT_TITLE_CHARS && long.ends_with("…")
+    assert bounded_title("Review ${"界".repeat(65)}") == "Review ${"界".repeat(52)}…"
+}
+
+test "a model's title is one plain line, and never a piece of an answer" {
+    for text in ["Weekly Performance Brief\n\n```python\nimport pandas","Weekly Performance Brief ```python","Weekly Performance Brief\nMore detail"] {
+        assert plain_title(text) == .Some("Weekly Performance Brief")
+    }
+    assert plain_title("## Title: “NVIDIA market update.”") == .Some("NVIDIA market update")
+    assert plain_title("**Fix API retries**") == .Some("Fix API retries")
+    assert plain_title("  \"A    short title.\"  ") == .Some("A short title")
+    for text in ["```python\nimport pandas","> [!STAT]\n> Total orders","[!NOTE] Summary",""] { assert plain_title(text).is_none() }
+}
+
+priv fn title_ask(id: str, text: str) -> protocol.TurnStartParams {
+    protocol.TurnStartParams { thread_id: id.clone(), input: .Text(text.clone()), client_message_id: .None, references: .None, retry: .None, tools: .None }
+}
+
+test "a chat is named once, a better name waits for the end of the turn, and the user's own name stays" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-titles")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let name = Named { title: "Box contents", model: "small" }
+        for typed in [false,true] {
+            let .ThreadStart(t) = route(home,.ThreadStart(protocol.ThreadStartParams {
+                cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+            }))? else { assert false; return }
+            let id = t.thread.id
+            let first = reserve(home,title_ask(id,"Can you look in the box?"))?
+            assert first.record.data.title == "Look in the box" && first.record.data.title_source == .Heuristic
+            assert first.naming() is .Some(n) && n.title == "Look in the box" && n.thread == id
+            assert !save_title(home,id,name)?
+            save(home,first,Finished { messages: [], text: "", success: true })?
+            if typed { let _ = route(home,.SessionTitleSet(protocol.SessionTitleSetParams { thread_id: id.clone(), title: "Mine" }))? }
+            assert save_title(home,id,name)?
+            let next = reserve(home,title_ask(id,"And in the other one?"))?
+            assert next.naming().is_none() && next.record.data.title == if typed { "Mine" } else { "Box contents" }
+            save(home,next,Finished { messages: [], text: "", success: true })?
+        }
+    }
+}

@@ -51,7 +51,7 @@ pub fn tool_calling_target(home: Home, thread: Option<str>) -> (protocol.Provide
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
     let row = require(mut db,home,id)?
-    let .Some(history) = turn_history(row.data) else { fail invalid("Invalid turn history.") }
+    let history = history_of(home,mut db,row)?
     (row.data.provider,row.data.model.clone(),(history.tool_calling ?? default_calling()).strategy)
 }
 

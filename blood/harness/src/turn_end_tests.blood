@@ -52,22 +52,28 @@ test "the user reads what the provider said, without the key in it" {
         let error = r#"{"type":"error","error":{"type":"authentication_error","message":"Your credit is used up for sk-ant-abcdefghijklmnopqrstuvwx"}}"#
         let (completion,_) = fixture_step(h,job,["event: error\ndata: $error\n\n"],server)
         let .Ok(done) = completion else { assert false; return }
-        assert !done.result.success && last_error(done.result) is .Some((said,code)) && code is .ProviderError
-            && said.contains("Your credit is used up") && !said.contains("abcdefghijklmnop")
+        let .Some((said,code)) = last_error(done.result) else { assert false; return }
+        assert !done.result.success
+        assert code == .ProviderError
+        assert said == "Your credit is used up for [REDACTED]"
         save(h,job,done.result)?
         assert summary_text(h,p.thread_id)?.contains("Your credit is used up")
     }
 }
 
+/// What reopening the chat shows.
 priv fn summary_text(h: Home, thread: str) -> str needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
-    std.text.join(since(h,thread,0)?.frames,"\n")
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: h.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let row = require(mut db,h,thread)?
+    wire.encode<Vec<protocol.Turn>>(saved_turns(row.data))
 }
 
 test "a turn that could not begin gives the reason, unless the user stopped it" {
     provide { std.sys.Host, tool_files.FileSys, KeptFrames } {
         let tmp = std.r#test.TempDir.with_prefix("harness-refused")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let h = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "gpt-5.4" }
+        let h = Home { cwd: tmp.path(), root: tmp.path(), provider: .Anthropic, model: "claude-sonnet-4-6", endpoint: .Some("http://127.0.0.1:9/v1") }
         let job = reserve(h,runtime_input(h)?)?
         let why = invalid("Configure an API key for this provider.")
         assert last_error(refused_turn(job,why,false).result) is .Some((said,_)) && said == why.message
@@ -78,6 +84,6 @@ test "a turn that could not begin gives the reason, unless the user stopped it" 
 test "what a turn cost, and the reasons for its end" {
     assert dollars(0.0) == "0.0000" && dollars(1.23456) == "1.2346" && dollars(12.05) == "12.0500"
     assert Stop.of_call(inference.CallError.network("  ")).message == "The provider failed without saying why."
-    assert Stop.of_call(inference.CallError.network("x".repeat(5000))).message.chars().count() == 2001
+    assert std.text.char_count(Stop.of_call(inference.CallError.network(std.text.repeat("x",5000))).message) == 2001
     assert Stop.of_fault(busy()).code == "internal_error" && Stop.of_fault(invalid("a")).code == "validation_failed"
 }

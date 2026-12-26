@@ -24,13 +24,13 @@ priv const MCP_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "
 
 /// The tools that the program gets from us: those the turn may use, except the ones that the programs have
 /// themselves. `webFetch` is not one of those, because ours can't be tricked into reaching the local network.
-/// `allowed` limits them to some names.
-pub fn tools_to_offer(tools: Vec<inference.ToolDefinition>, allowed: Option<Vec<str>>) -> Vec<inference.ToolDefinition> {
+/// `allowed` limits them to some names. With `own_shell` the program gets our `bash` too.
+pub fn tools_to_offer(tools: Vec<inference.ToolDefinition>, allowed: Option<Vec<str>>, own_shell: bool = false) -> Vec<inference.ToolDefinition> {
     let out: Vec<inference.ToolDefinition> = []
     let seen: Set<str> = Set.new()
     for tool in tools {
         let name = tool.name.trim().clone()
-        if name == "" || config_core.one_of(std.text.ascii_lower_str(name), THEIRS) { continue }
+        if name == "" || (config_core.one_of(std.text.ascii_lower_str(name), THEIRS) && !(own_shell && name == "bash")) { continue }
         if allowed is .Some(names) { if !has_name(names, name) { continue } }
         if !seen.insert(name.clone()) { continue }
         out.push(inference.ToolDefinition { name, description: tool.description.clone(), parameters: tool.parameters.clone() })

@@ -211,7 +211,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
             provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
                 provide { KeptProviderLogins(installer_template()) } {
-                    provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow,
+                    provide { providers.KeptCodexServers, tools.NoWorkflow,
                         agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
                         let base = runtimes.Setup.of_host(listen.home.root, runtime_env(env))
                         provide { RuntimeResources(base) } {
@@ -291,7 +291,7 @@ fn listen_for_clients(
     paired_clients(loopback,state,peers,roots,managed,url,listener,move addresses,listener.port,.None)
 }
 
-bundle MobileStartup = { Socket,harness.Runtime,MoveSys,RuntimeSettings,ProviderEffects,AgentPool }
+bundle MobileStartup = { Socket,TurnRuntime,MoveSys,RuntimeSettings,ProviderEffects,AgentPool }
 
 /// The relay handle exists only after the remote attachment succeeds. The ticket describes the
 /// advertised service. Neither the ticket nor any relay packet can choose a local destination.

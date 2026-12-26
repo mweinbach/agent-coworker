@@ -10,7 +10,9 @@ namespace server
 
 /// State required by the transport's worker in addition to its caller's decision and agent
 /// layers. Shared server discovery, HTTP pools and sandbox storage belong to the whole process.
-pub bundle HostEffects = { harness.Runtime, harness.Delivery, harness.SteeringInput, RuntimeSettings }
+/// Codex runs on between the turns of a chat, so the host keeps its programs and each turn takes its own.
+pub bundle TurnRuntime = { harness.Services, providers.CodexPool }
+pub bundle HostEffects = { TurnRuntime, harness.Delivery, harness.SteeringInput, RuntimeSettings }
 
 struct HostGrants {
     provider: protocol.ProviderId,

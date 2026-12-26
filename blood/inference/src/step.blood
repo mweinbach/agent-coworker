@@ -4,6 +4,12 @@ namespace inference
 /// The name of the option that turns every tool off, the provider's own ones too. The harness sets it.
 pub const TOOLS_OFF_OPTION: str = "__coworkToolsDisabled"
 
+/// The name of the option that gives a program Cowork's own `bash` in place of the program's, which no sandbox holds.
+pub const OWN_SHELL_OPTION: str = "__coworkOwnShell"
+
+/// The name of the option that says that somebody can answer a question of the program's.
+pub const CAN_ASK_OPTION: str = "__coworkCanAsk"
+
 pub struct StepRequest {
     pub model: str,
     /// Where to send it, if not to the provider's usual address.
@@ -27,6 +33,14 @@ pub struct StepRequest {
 
 pub fn StepRequest.tools_are_off(r: StepRequest) -> bool {
     r.options.get_view(TOOLS_OFF_OPTION) is .Some(std.json.Value.Bool { value: true })
+}
+
+pub fn StepRequest.uses_own_shell(r: StepRequest) -> bool {
+    r.options.get_view(OWN_SHELL_OPTION) is .Some(std.json.Value.Bool { value: true })
+}
+
+pub fn StepRequest.can_ask(r: StepRequest) -> bool {
+    r.options.get_view(CAN_ASK_OPTION) is .Some(std.json.Value.Bool { value: true })
 }
 
 /// The value of the first of `names` that the options have, even if it's null. Those under the provider's

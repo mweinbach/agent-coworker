@@ -100,7 +100,7 @@ pub fn run_with_hosts(home: harness.Home, j: harness.Job) -> harness.Completion
         TurnHost(sink.share()), TurnBudget(book.share()), KeptHostCosts(book.share()), LocalSampling(home,j,grants.sample)
     } {
         provide {
-            TurnSearch(grants.keys), TurnWorkflow(grants.workflow), OwnedMcp(grants.provider,grants.model)
+            TurnSearch(grants.keys), TurnWorkflow(grants.workflow), OwnedMcp(grants.provider,grants.model), providers.ChatCodex(ctx.session_id,providers.CodexPool.era())
         } {
             if !j.no_tools { access.prompt.push(session_prompt(ctx,j.record.data.todos.view_of())) }
             with_host_runtime<Result<harness.Completion,protocol.Fault>>(base,ctx) { runtime =>

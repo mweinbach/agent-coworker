@@ -1,0 +1,171 @@
+/// A turn that a person started runs on the same scheduler as background turns, not on the socket that asked for it.
+/// Closing the window, losing the network or putting the phone away doesn't stop it, and one socket can have turns in
+/// several threads. Every client that watches the thread reads the turn from the journal, may answer its questions and
+/// may steer or stop it.
+///
+/// Different from Rust on purpose:
+/// - A question waits until somebody answers it or stops the turn. Rust gives up after a while.
+/// - Questions of a subagent belong to the socket that started the turn. When that socket is gone, they are declined.
+namespace server
+
+/// Queues a reserved turn. The caller has put it into [[Clients.live]] already.
+fn begin_user_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, job: harness.Job, owner: str)
+    needs { harness.Disk, tool_files.FileSys, AgentPool } {
+    sticky.with_mutex { mut clients => clients.name(job) }
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    let room = shared.with_mutex { mut q =>
+        if (try q.capacity()).is_err() { return false }
+        q.enqueue_user(job,owner)
+        true
+    }
+    if !room {
+        let full = harness.Finished { messages: [], text: "", success: false, interrupted: true }
+        save_user_turn(home,sticky,job,full,.None)
+    }
+}
+
+fn AgentState.enqueue_user(mut q: AgentState, job: harness.Job, owner: str) {
+    q.prepared.insert(job.id.clone(),job.clone())
+    q.enqueue(job,owner,"",true)
+    let id = job.record.session_id
+    if q.active.remove(id) is .Some(a) { a.user = true; q.active.insert(id.clone(),move a) }
+    let last = q.work.len()-1
+    q.work[last].user = true
+}
+
+/// The prepared turn holds what the ticket doesn't: attached files, retried tools and the choice to go without tools.
+fn prepared_turn(ticket: AgentTicket) -> harness.Job needs { AgentPool } fails { protocol.Fault } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    let job = shared.with_mutex { mut q => q.prepared.remove(ticket.turn) }
+    job ?? fail harness.busy()
+}
+
+fn turn_halted(ticket: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { AgentPool } {
+    if agent_halted(ticket) { return true }
+    if !ticket.user { return false }
+    sticky.with_mutex { mut clients =>
+        let .Some(a) = clients.live.get_view(ticket.agent) else { return true }
+        a.id != ticket.turn || a.interrupted
+    }
+}
+
+priv layer UserTurn(home: harness.Home, job: AgentTicket, move sticky: std.sync.Shared<std.sync.Mutex<Clients>>): harness.Delivery, Decisions
+    needs { AgentPool, harness.Disk, std.tasks.Tasks } {
+    defer detach_input(move sticky)
+
+    fn publish(method: str, frame: str) -> bool { tell_watchers(home,job,sticky,method,frame) }
+    fn notify(method: str, frame: str) -> bool { tell_watchers(home,job,sticky,method,frame) }
+    fn stopped() -> bool { turn_halted(job,sticky) }
+    fn stop_after_step() { agent_stop(job) }
+    fn ask(id: str, frame: str) -> Result<std.json.Value,str> { ask_watchers(job,sticky,id,frame) }
+}
+
+fn tell_watchers(home: harness.Home, job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, method: str, frame: str)
+    -> bool needs { AgentPool, harness.Disk } {
+    if turn_halted(job,sticky) { return false }
+    if harness.persistable(method) {
+        if (try harness.record(home,job.agent,job.turn,frame)).is_err() { agent_stop(job); return false }
+        signal(sticky)
+    } else { sticky.with_mutex { mut clients => clients.say(job.agent,frame) } }
+    true
+}
+
+/// Tools of one turn may ask at the same time. The user sees one question after the other.
+fn ask_watchers(job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, id: str, frame: str)
+    -> Result<std.json.Value,str> needs { AgentPool, std.tasks.Tasks } {
+    if id.is_empty() || id.len() > 320 || frame.len() > 2_097_152 { return .Err("Invalid question.") }
+    let shown = false
+    loop {
+        if turn_halted(job,sticky) { return .Err("Turn interrupted.") }
+        if !shown { shown = sticky.with_mutex { mut clients => offer(mut clients,job.agent,id,frame) } }
+        else if sticky.with_mutex({ mut clients => decision_for(mut clients,job.agent,id) }) is .Some(answer) {
+            return match answer {
+                .Ok(raw) => .Ok(raw)
+                .Err(_) => .Err("Client declined the request.")
+            }
+        }
+        std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => return .Err("Turn interrupted.") }
+    }
+}
+
+fn user_model(home: harness.Home, work: harness.Job, job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
+    -> harness.Completion needs { TurnRuntime, RuntimeSettings, AgentPool } {
+    let owner = agent_owner(job)
+    provide { UserTurn(home.clone(),job.clone(),sticky.share()), LiveInput(sticky.share(),job.agent.clone(),job.turn.clone()) } {
+        provide { Interactive(job.agent.clone(),job.turn.clone()) } {
+            provide { AgentHostsFor(home.clone(),job.agent.clone(),owner.clone()), ThreadHostsFor(home.clone(),job.agent.clone(),owner.clone()) } {
+                run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }
+            }
+        }
+    }
+}
+
+/// Saves the turn once, for whoever still owns it. The journal then tells every watcher.
+fn save_user_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, job: harness.Job, output: harness.Finished,
+    before: Option<harness.TurnBackup>) needs { harness.Disk, tool_files.FileSys } {
+    let thread = job.record.session_id
+    let owned: Option<bool> = sticky.with_mutex { mut clients =>
+        if clients.live.get_view(thread) is .Some(a) && a.id == job.id { .Some(a.interrupted) } else { .None }
+    }
+    let .Some(stopped) = owned else { return }
+    let report = output.clone()
+    report.interrupted = report.interrupted || stopped
+    let saved = (try harness.save_owned_turn(home,job,report,before)).is_ok()
+    // The answer may be too large to save. Without it the thread still works.
+    if !saved { saved = (try harness.save(home,job,harness.Finished { messages: [], text: "", success: false, interrupted: true })).is_ok() }
+    sticky.with_mutex { mut clients =>
+        if clients.live.get_view(thread) is .Some(a) && a.id == job.id { let _ = clients.live.remove(thread) }
+        if !saved {
+            let turn = protocol.TurnCompletedTurn { id: job.id.clone(), status: "failed" }
+            clients.say(thread,protocol.announce(.TurnCompleted(protocol.TurnCompletedNotice { thread_id: thread.clone(), turn })))
+        }
+        clients.generation += 1
+    }
+}
+
+/// Turns that never got a worker before the server went.
+fn leftover_turns(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { harness.Disk, tool_files.FileSys, AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    let jobs = shared.with_mutex { mut q =>
+        let all: Vec<harness.Job> = []
+        for id in q.prepared.keys_cloned() { if q.prepared.remove(id) is .Some(job) { all.push(move job) } }
+        all
+    }
+    for job in jobs { save_user_turn(home,sticky,job,harness.Finished { messages: [], text: "", success: false, interrupted: true },.None) }
+}
+
+/// What the journal doesn't keep, for the clients that are there now, such as progress. Old ones make room.
+struct Said { seq: u64, thread: str, frame: str }
+
+priv const MOST_SAID: u64 = 512
+priv const SAID_BYTES: u64 = 8_388_608
+
+/// `thread` is empty for what every client should hear.
+fn Clients.say(mut c: Clients, thread: str, frame: str) {
+    if frame.len() > SAID_BYTES { return }
+    while !c.said.is_empty() && (c.said.len() >= MOST_SAID || c.said_bytes + frame.len() > SAID_BYTES) {
+        let .Some(old) = c.said.try_remove(0) else { break }
+        c.said_bytes -= old.frame.len()
+    }
+    c.said_last += 1
+    c.said_bytes += frame.len()
+    c.said.push(Said { seq: c.said_last, thread: thread.clone(), frame: frame.clone() })
+    c.generation += 1
+}
+
+struct News { stamp: u64, heard: u64, busy: bool, frames: Vec<str> = [] }
+
+/// `.None` if nothing happened since the peer looked last.
+fn Clients.news_for(c: Clients, peer: Peer) -> Option<News> {
+    if c.generation == peer.seen { return .None }
+    let news = News { stamp: c.generation, heard: c.said_last, busy: peer.watches.any({ w => c.live.contains(w.thread) }) }
+    if c.said_last > peer.heard {
+        for s in c.said {
+            if s.seq > peer.heard && (s.thread == "" || peer.watches.any({ w => w.thread == s.thread })) { news.frames.push(s.frame.clone()) }
+        }
+    }
+    .Some(news)
+}

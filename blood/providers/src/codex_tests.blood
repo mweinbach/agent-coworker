@@ -322,7 +322,7 @@ test "a cancelled turn lets Codex save its work" {
         let d = Desk { path: dir.path().clone() }
         let codex = d.codex("turn() { begin; text Hm; say '{\"id\":\"a\",\"method\":\"item/tool/call\",\"params\":{\"tool\":\"add\",\"arguments\":{\"wait\":1}}}'; }")?
         let began = std.sys.Clock.now()
-        let t = provide { KeptCodexServer } { turn_with(codex, asking([user("Hi")]), [], 1_000) }
+        let t = provide { KeptCodexServers } { provide { ChatCodex("s", CodexPool.era()) } { turn_with(codex, asking([user("Hi")]), [], 1_000) } }
         assert std.sys.Clock.now() - began < 5_000_000_000
         assert t.result is .Err(e) && e.kind is .Aborted
         assert t.heard == ["run add {\"wait\":1}", "stopped"]
@@ -349,7 +349,7 @@ other() {
 }
 turn() { if [ $n = 1 ]; then begin; else answer again; fi; }"#)?
         let first = asking([user("Hi")])
-        provide { KeptCodexServer } {
+        provide { KeptCodexServers } { provide { ChatCodex("s", CodexPool.era()) } {
             let t = turn_with(codex, first, ["one", "two", "three"], 0)
             assert t.error() == ""
             assert t.heard == ["u-one taken", "u-two waits", "u-three taken"]
@@ -361,7 +361,7 @@ turn() { if [ $n = 1 ]; then begin; else answer again; fi; }"#)?
             with_steers.messages.append_cloned([user("one"), user("three")])
             assert turn_with(codex, next_after(with_steers, r, "two"), [], 0).error() == ""
             assert texts_in(d.asked("turn/start")[1]) == ["two"]
-        }
+        } }
     }
 }
 
@@ -384,7 +384,7 @@ test "the next turn goes to the same app server" {
         let d = Desk { path: dir.path().clone() }
         let codex = d.codex("turn() { answer \"turn $$n\"; }")?
         let first = asking([user("Hi")])
-        provide { KeptCodexServer } {
+        provide { KeptCodexServers } { provide { ChatCodex("s", CodexPool.era()) } {
             let one = turn_with(codex, first, [], 0)
             let .Ok(r1) = one.result else { assert one.error() == ""; return }
             let second = next_after(first, r1, "More")
@@ -411,7 +411,7 @@ test "the next turn goes to the same app server" {
             assert d.asked("thread/start").len() == 2
             CodexServers.end_idle()
             assert [line.clone() for line in d.log() if line == "end"].len() == 3
-        }
+        } }
     }
 }
 
@@ -423,11 +423,11 @@ test "an app server that ended while it waited" {
         let d = Desk { path: dir.path().clone() }
         let codex = d.codex("other() { ok '{}'; [ \"$$starts\" != 1 ] || exit 0; }\nturn() { answer yes; }")?
         let first = asking([user("Hi")])
-        provide { KeptCodexServer } {
+        provide { KeptCodexServers } { provide { ChatCodex("s", CodexPool.era()) } {
             let one = turn_with(codex, first, [], 0)
             let .Ok(r) = one.result else { assert one.error() == ""; return }
             assert turn_with(codex, next_after(first, r, "More"), [], 0).error() == ""
-        }
+        } }
         assert d.asked("thread/resume").len() == 1
         assert texts_in(d.asked("turn/start")[1]) == ["More"]
     }
@@ -440,11 +440,11 @@ test "an app server that can't clean up isn't kept" {
         defer dir.close() ?? ()
         let d = Desk { path: dir.path().clone() }
         let codex = d.codex("other() { no 'unknown method'; }\nturn() { answer yes; }")?
-        provide { KeptCodexServer } {
+        provide { KeptCodexServers } { provide { ChatCodex("s", CodexPool.era()) } {
             assert turn_with(codex, asking([user("Hi")]), [], 0).error() == ""
             let log = d.log()
             assert log[log.len() - 1] == "end"
-        }
+        } }
     }
 }
 
@@ -520,5 +520,24 @@ test "how to start Codex" {
 test "Codex has to be installed" {
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         assert error_of(outcome_of(.CodexCli, .None, [])?) == "Codex isn't installed."
+    }
+}
+
+test "only so many app servers wait, and none that started before a new login" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex("turn() { answer yes; }")?
+        provide { KeptCodexServers } {
+            for i in 0u64..5 { provide { ChatCodex("chat $i", CodexPool.era()) } { assert turn_with(codex, asking([user("Hi")]), [], 0).error() == "" } }
+            assert [line.clone() for line in d.log() if line == "end"].len() == 1
+            let before = CodexPool.era()
+            CodexPool.end_all()
+            assert [line.clone() for line in d.log() if line == "end"].len() == 5
+            provide { ChatCodex("late", before) } { assert turn_with(codex, asking([user("Hi")]), [], 0).error() == "" }
+            assert [line.clone() for line in d.log() if line == "end"].len() == 6
+        }
     }
 }

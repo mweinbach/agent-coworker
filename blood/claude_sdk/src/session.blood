@@ -39,6 +39,7 @@ fn fingerprint(request: inference.StepRequest, known: [inference.Message]) -> st
     if effort(request) is .Some(e) { options.insert("reasoningEffort", loose.text(e)) }
     if thinks_never(request) { options.insert("thinkingDisabled", loose.flag(true)) }
     if request.tools_are_off() { options.insert("toolsDisabled", loose.flag(true)) }
+    if request.uses_own_shell() { options.insert("ownShell", loose.flag(true)) }
     inference.RequestContext {
         provider: "claude-sdk", model: request.model.clone(), system_prompt: request.system_prompt.clone(),
         tools: [loose.object([("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", t.parameters.clone())]) for t in offered_tools(request)],

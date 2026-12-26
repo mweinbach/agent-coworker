@@ -217,25 +217,44 @@ fn claude_signed_in(home: harness.Home, profile: harness.Profile, paths: config.
     }
     let args = program.args.clone()
     for arg in ["--setting-sources", "", "auth", "status"] { args.push(arg.clone()) }
+    program_says(program.command, args, entries, paths.root) is .Some(said) && sign_in.is_claude_signed_in(said)
+}
+
+/// Antigravity lists its models only for somebody who has signed in with it. The sign-in is the user's own, in their
+/// own folder, and we neither read it nor hear more than the list.
+fn antigravity_signed_in(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !provider_can_call(home, profile, .AntigravityAcp) { return false }
+    let .Some(program) = profile.programs.antigravity else { return false }
+    if program.home != paths.root || !trusted_program(home, program.command) { return false }
+    let ours = if home.user_env.get("HOME").is_some() { home.user_env.clone() } else { program.env.clone() }
+    let .Ok(env) = try agent_runtimes.antigravity_env(paths.root, ours, .None, paths.root) else { return false }
+    let entries = ["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in env.entries_bytes()]
+    let args = program.args.clone()
+    args.push("models")
+    program_says(program.command, args, entries, paths.root) is .Some(said) && said.trim() != ""
+}
+
+/// What a program prints, if it ends well and in time.
+priv fn program_says(program: str, args: Vec<str>, entries: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
     let cmd = std.sys.Command {
-        program: program.command.clone(), args, cwd: paths.root.clone(), env: .Some(entries), stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000,
+        program: program.clone(), args: args.clone(), cwd: cwd.clone(), env: .Some(entries.clone()), stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000,
     }
     let io = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let until = std.sys.Clock.now() + cmd.timeout_ns
-    let .Ok(child) = try std.sys.spawn_io(cmd, io) else { return false }
-    let status = std.bytes.Bytes.new()
+    let .Ok(child) = try std.sys.spawn_io(cmd, io) else { return .None }
+    let said = std.bytes.Bytes.new()
     loop {
         let now = std.sys.Clock.now()
-        if now >= until { child.abort(); return false }
-        let .Ok(count) = try child.read_stdout_within(mut status, until - now) else { child.abort(); return false }
+        if now >= until { child.abort(); return .None }
+        let .Ok(count) = try child.read_stdout_within(mut said, until - now) else { child.abort(); return .None }
         if count == 0 { break }
-        if status.len() > 16_384 { child.abort(); return false }
+        if said.len() > 16_384 { child.abort(); return .None }
     }
     // A wrapper may close its output and keep running. The deadline covers both phases.
     let now = std.sys.Clock.now()
-    let .Ok(.Some(_)) = try child.wait_within(if now < until { until - now } else { 0 }) else { child.abort(); return false }
-    let .Ok(exit) = try child.wait() else { return false }
-    exit is .Code { code: 0 } && sign_in.is_claude_signed_in(std.text.from_utf8_lossy(status))
+    let .Ok(.Some(_)) = try child.wait_within(if now < until { until - now } else { 0 }) else { child.abort(); return .None }
+    let .Ok(exit) = try child.wait() else { return .None }
+    if exit is .Code { code: 0 } { .Some(std.text.from_utf8_lossy(said)) } else { .None }
 }
 
 /// The general login search also asks the user's own installations. A server profile
@@ -250,6 +269,7 @@ fn refreshed_accounts(
     }
     let logins = ProviderLogins.logins()
     if (only ?? .ClaudeSdk) == .ClaudeSdk && claude_signed_in(home, profile, paths) { let _ = logins.own.insert(.ClaudeSdk) }
+    if (only ?? .AntigravityAcp) == .AntigravityAcp && antigravity_signed_in(home, profile, paths) { let _ = logins.own.insert(.AntigravityAcp) }
     logins
 }
 

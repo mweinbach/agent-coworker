@@ -13,7 +13,7 @@ namespace server
 
 pub bundle ProviderEffects = {
     harness.Disk, tool_files.FileSys, std.tasks.Tasks, model_http.Tls, model_http.Connections, std.sys.Dns,
-    std.sys.Net, std.sys.Poll, ProviderLogins,
+    std.sys.Net, std.sys.Poll, ProviderLogins, providers.CodexPool,
 }
 
 fn provider_route(home: harness.Home, request: protocol.Request, id: str) -> Option<protocol.Reply> needs { ProviderEffects } fails { protocol.Fault } {

@@ -1,0 +1,120 @@
+/// What the user says while a turn runs.
+///
+/// Between two answers of a model the message simply comes next. A program such as Codex runs a whole turn in one step,
+/// so it gets the message in the middle of it. What the program doesn't take waits until its step has ended.
+namespace harness
+
+/// A message whose files are in place.
+priv struct Said { input: PreparedInput, item: protocol.TurnItem }
+
+struct Heard {
+    /// Those that the program took, in this step.
+    taken: Vec<Said> = [],
+    /// Those that the program has, but hasn't said anything about.
+    open: Vec<Said> = [],
+    /// Those that the program didn't take.
+    waiting: Vec<Said> = [],
+    problem: Option<protocol.Fault> = .None,
+}
+
+fn drop_heard(move heard: std.sync.Shared<std.sync.Mutex<Heard>>) needs { std.sys.Fs, tool_files.FileSys } {
+    let left = heard.with_mutex { mut h =>
+        let left = std.mem.replace(mut h.waiting,[])
+        left.append_cloned(h.open)
+        h.open = []
+        left
+    }
+    for s in left { s.input.discard() }
+    std.sync.Shared.release_mutex(move heard)
+}
+
+/// The next message of the user's, bound to this session and turn.
+priv fn next_said(home: Home, job: Job) -> Option<Said> needs { Disk, tool_files.FileSys, SteeringInput } fails { protocol.Fault } {
+    let .Some(s) = SteeringInput.steering() else { return .None }
+    if s.id.is_empty() || s.id.len() > 512 || s.text.len() > 262_144 { fail invalid("Invalid steer request.") }
+    let source = s.payload ?? protocol.TurnSteerParams {
+        thread_id: job.record.session_id.clone(), turn_id: .Some(job.id.clone()), input: .Text(s.text.clone()),
+        references: .None, client_message_id: s.message_id.clone(),
+    }
+    if source.thread_id != job.record.session_id || source.turn_id != .Some(job.id.clone()) || source.client_message_id != s.message_id {
+        fail invalid("The turn does not own this instruction.")
+    }
+    let input = decode_steer(source.input)?.with_references(source.references)?
+    let prepared = prepare_input_at(home,job.record.data,input,s.message_id ?? s.id)?
+    let item = steer_item(source,prepared.user,job.id,s.id)
+    .Some(Said { input: prepared, item })
+}
+
+fn Said.size(s: Said) -> u64 { wire.encode<inference.Message>(s.input.user).len() }
+
+/// Gives Codex what the user says, and shows its plan as the turn's checklist.
+layer Steered(home: Home, job: Job, sink: std.sync.Shared<std.sync.Mutex<Collected>>, heard: std.sync.Shared<std.sync.Mutex<Heard>>): agent_program.RunningTurn
+    needs { Disk, tool_files.FileSys, Delivery, SteeringInput, tool_core.Host } {
+    fn next_message() -> Option<inference.Message> {
+        match (try next_said(home,job)) {
+            .Ok(.Some(said)) => {
+                let message = said.input.user.clone()
+                heard.with_mutex { mut h => h.open.push(said.clone()) }
+                .Some(message)
+            }
+            .Ok(.None) => .None
+            .Err(e) => {
+                heard.with_mutex { mut h => h.problem = .Some(e.clone()) }
+                .None
+            }
+        }
+    }
+
+    fn took(message_id: str, is_taken: bool) {
+        let shown: Option<protocol.TurnItem> = heard.with_mutex { mut h =>
+            let at: Option<u64> = .None
+            for i in 0..h.open.len() { if h.open[i].input.user.id == message_id { at = .Some(i); break } }
+            let .Some(i) = at else { return .None }
+            let .Some(said) = h.open.try_remove(i) else { return .None }
+            let item = said.item.clone()
+            if is_taken { h.taken.push(said); .Some(item) } else { h.waiting.push(said); .None }
+        }
+        if shown is .Some(item) { let _ = show_said(sink,job,item) }
+    }
+
+    fn show_todos(todos: Vec<protocol.Todo>) {
+        let rows = [std.json.Value.parse(wire.encode<protocol.Todo>(t)) catch { _ => std.json.Value.Null } for t in todos]
+        tool_core.Host.emit("todos",loose.object([("todos",loose.list(rows))]))
+    }
+}
+
+/// False if nobody can receive it any more.
+priv fn show_said(sink: std.sync.Shared<std.sync.Mutex<Collected>>, job: Job, item: protocol.TurnItem) -> bool needs { Delivery } {
+    let notices = user_notices(job.record.session_id,job.id,item)
+    sink.with_mutex { mut state =>
+        state.emit(notices)
+        state.remaining != 0
+    }
+}
+
+/// Puts what the program took into the transcript. Its answer comes after that.
+fn add_taken(mut budget: u64, mut messages: Vec<inference.Message>, heard: std.sync.Shared<std.sync.Mutex<Heard>>) fails { protocol.Fault } {
+    let (taken,problem) = heard.with_mutex { mut h => (std.mem.replace(mut h.taken,[]),std.mem.replace(mut h.problem,.None)) }
+    for said in taken {
+        let size = said.size()
+        if size > budget { fail invalid("The input is too large for this turn.") }
+        budget -= size
+        messages.push(said.input.user.clone())
+    }
+    if problem is .Some(e) { fail e.clone() }
+}
+
+/// Adds the next message that the user has sent, and tells whether there was one. Only between two steps.
+fn accept_steering(
+    home: Home, job: Job, mut budget: u64, mut messages: Vec<inference.Message>,
+    sink: std.sync.Shared<std.sync.Mutex<Collected>>, heard: std.sync.Shared<std.sync.Mutex<Heard>>,
+) -> bool needs { Disk, tool_files.FileSys, Delivery, SteeringInput } fails { protocol.Fault } {
+    let waited: Option<Said> = heard.with_mutex { mut h => h.waiting.try_remove(0) }
+    let .Some(said) = (if waited.is_some() { waited } else { next_said(home,job)? }) else { return false }
+    let size = said.size()
+    if size > budget { said.input.discard(); fail invalid("The input is too large for this turn.") }
+    if !show_said(sink,job,said.item) { said.input.discard(); fail invalid("The event channel closed.") }
+    budget -= size
+    messages.push(said.input.user.clone())
+    true
+}

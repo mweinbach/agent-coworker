@@ -1,0 +1,86 @@
+/// Requests from the box under an open file: what they say, when they go out and what happens when they can't.
+namespace desktop
+
+priv fn box_asks(mut s: State, words: str) {
+    s.ask.field.set(words)
+    s.act(.Rail(.Ask(.Send)))
+}
+
+priv fn note_open() -> State {
+    let s = fixture("scene")
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"plan.md"),std.bytes.of_str("# Plan\n\nPaint the <north> wall.")) })
+    s.screen = .Preview
+    s.active = "a"
+    s.running = ""
+    s.tools = true
+    s
+}
+
+/// The text of the last request that went out.
+priv fn State.request_sent(s: State, method: str) -> str {
+    let out = ""
+    for e in s.effects {
+        if e is .Send(frame) {
+            let sent = std.json.Value.parse(frame) ?? .Null
+            if string(sent,"method") != method { continue }
+            for part in loose.items_of(get(get(sent,"params"),"input")) { out = string(part,"text") }
+        }
+    }
+    out
+}
+
+test "a request goes to the chat with the file and the words that are selected in it, and shows as what was asked" {
+    let s = note_open()
+    assert s.can_ask_here()
+    s.preview.text.range = .Some(TextRange { from: TextPlace { part: 1, at: 6 }, to: TextPlace { part: 1, at: 22 } })
+    s.draft.set("something else")
+    box_asks(mut s,"Make this \"south\"")
+    let sent = s.request_sent("turn/start")
+    assert sent.contains("path=\"/Example/Launch notes/plan.md\" kind=\"markdown\"") && sent.contains("<selection>the &lt;north&gt; wall</selection>")
+    let shown = sent_parts(sent)
+    assert shown.about == "plan.md" && shown.text == "“the <north> wall”\nMake this \"south\""
+    // The words stay until the server has them, and the draft of the chat isn't touched.
+    assert s.waiting && s.ask.field.value != "" && s.screen == .Preview
+    s.ask_answered(true)
+    assert s.ask.field.value == "" && s.draft.value == "something else" && s.ask.sent == ""
+}
+
+test "a request that the server refuses can be sent again" {
+    let s = note_open()
+    box_asks(mut s,"Shorten it")
+    box_asks(mut s,"Shorten it")
+    assert s.request_sent("turn/start") != "" && s.ask.sent != ""
+    s.waiting = false
+    assert s.settle_ask() && s.ask.sent == "" && s.ask.field.value == "Shorten it"
+}
+
+test "a request while the assistant works goes into its turn" {
+    let s = note_open()
+    s.running = "t"
+    box_asks(mut s,"And fix the title")
+    assert s.request_sent("turn/steer").contains("And fix the title") && s.ask.field.value == ""
+    assert s.chat.steers.len() == 1 && sent_parts(s.chat.steers[0].text).text == "And fix the title"
+}
+
+test "without a connection the request waits for one, and without a chat it starts one" {
+    let s = note_open()
+    s.active = ""
+    s.link = .Offline
+    box_asks(mut s,"Shorten it")
+    assert s.reconnect && s.ask.waits && s.request_sent("turn/start") == ""
+    s.reconnect = false
+    s.link = .Open
+    assert s.settle_ask() && s.starting && !s.ask.waits
+    let gone = note_open()
+    gone.link = .Offline
+    box_asks(mut gone,"Shorten it")
+    gone.reconnect = false
+    assert gone.settle_ask() && !gone.ask.waits && gone.ask.problem.contains("offline") && gone.ask.field.value == "Shorten it"
+}
+
+test "with tools off nothing goes out" {
+    let s = note_open()
+    s.tools = false
+    box_asks(mut s,"Shorten it")
+    assert s.ask.problem.contains("Tools are off") && !s.waiting && s.request_sent("turn/start") == ""
+}

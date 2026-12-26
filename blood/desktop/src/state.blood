@@ -76,6 +76,8 @@ struct State {
     trace: bool = false,
     tools: bool = true,
     active: str = "",
+    /// The chats with a turn that goes on out of view.
+    away: Vec<str> = [],
     title: str = "New chat",
     chats: Vec<Chat> = [],
     extensions: Registry = Registry {},
@@ -107,6 +109,7 @@ struct State {
     references: Vec<Mention> = [],
     attachments: Vec<str> = [],
     answer: ui.TextField = ui.TextField {},
+    ask: FileAsk = FileAsk {},
     query: ui.TextField = ui.TextField {},
     path: ui.TextField = ui.TextField {},
     rename: ui.TextField = ui.TextField {},
@@ -481,8 +484,8 @@ fn State.act(mut s: State, move msg: Msg) {
             s.effects.push(.Remember)
         }
         .Reconnect => {
-            if s.running != "" || s.waiting || s.prompt.is_some() {
-                s.error = "Finish this turn before reconnecting."
+            if s.running != "" || s.waiting || s.prompt.is_some() || s.works_away() {
+                s.error = if s.works_away() { "Another chat is still working. Let it finish before reconnecting." } else { "Finish this turn before reconnecting." }
             } else { s.reconnect = true }
         }
         .UseModel(i) => {
@@ -553,6 +556,10 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     }
     if s.running != "" || s.waiting || s.starting || s.prompt.is_some() {
         s.error = "Finish this turn before changing projects."
+        return
+    }
+    if s.works_away() && path != s.root {
+        s.error = "Another chat is still working. Let it finish before changing projects."
         return
     }
     let setup = s.screen == .Onboarding
@@ -648,8 +655,13 @@ fn State.restore_draft(mut s: State) {
 fn State.select(mut s: State, id: str) {
     if !s.flush_editor() { return }
     if s.screen is .Chat && s.active == id && id != "" { return }
-    if s.waiting || s.starting || s.prompt.is_some() || s.running != "" {
-        s.error = "Finish, answer or stop this turn before switching chats."
+    // The answer to a new message names its turn, and it has to reach the chat that asked.
+    if s.waiting || s.starting {
+        s.error = "Your message is still being sent. Wait a moment before switching chats."
+        return
+    }
+    if s.running != "" && s.away.len() >= MOST_AWAY {
+        s.error = "Too many chats are working at once. Wait for one of them to finish."
         return
     }
     if id != "" && !s.chats.any({ row => row.id == id }) { return }
@@ -657,12 +669,10 @@ fn State.select(mut s: State, id: str) {
     if s.active != id {
         if !s.remember_draft() { return }
         s.close_helpers()
-        if s.active != "" && s.link is .Open {
-            let old = s.active.clone()
-            s.ask("thread/unsubscribe",thread_params(old),old)
-        }
+        s.leave_chat()
         s.reset_send()
         s.active = id.clone()
+        s.away = [x.clone() for x in s.away if x != id]
         s.starter_files.clear()
         s.restore_draft()
         s.feed = s.new_feed()

@@ -28,25 +28,25 @@ priv fn from_agent(turn: tools.Turn, name: str, args: std.json.Value) -> agent_p
     }
 }
 
-/// Run an agent's dynamic tools under the very same session policy. Native operations need
-/// their own host decision; never translate an SDK permission request into a blanket approval.
-priv layer Bridge(turn: tools.Turn, off: bool): agent_program.HostTools needs { tools.Effects, agent_program.HostTools } {
+/// Run an agent's dynamic tools under the very same session policy. Its own tools are held to that policy too, see
+/// [[native_approves]].
+priv layer Bridge(turn: tools.Turn, ctx: tool_core.Context, off: bool): agent_program.HostTools needs { tools.Effects, std.sys.Fs } {
     fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput {
         if off { return agent_program.ToolOutput.failed("Tools disabled.") }
         from_agent(turn,name,args)
     }
     fn approves(method: str, params: std.json.Value) -> bool {
-        !off && method.len() <= 512 && params.encode().len() <= 2_097_152 && agent_program.HostTools.approves(method,params)
+        !off && method.len() <= 512 && params.encode().len() <= 2_097_152 && native_approves(ctx,method,params)
     }
     fn ask_user(method: str, params: std.json.Value) -> std.json.Value {
         if off || method.len() > 512 || params.encode().len() > 2_097_152 { return loose.object([]) }
-        agent_program.HostTools.ask_user(method,params)
+        native_question(ctx,method,params)
     }
 }
 
 /// Native requests should run with all and only the tools the harness approved. An empty
 /// catalog alone does not switch off built-in web search or the provider's command shell.
-fn attach(turn: tools.Turn, mut request: inference.StepRequest, no_tools: bool) {
+fn attach(turn: tools.Turn, ctx: tool_core.Context, mut request: inference.StepRequest, no_tools: bool) {
     if no_tools {
         request.allowed_tools = .Some([])
         request.options.insert(inference.TOOLS_OFF_OPTION.clone(),loose.flag(true))
@@ -54,6 +54,8 @@ fn attach(turn: tools.Turn, mut request: inference.StepRequest, no_tools: bool) 
     }
     turn.attach(mut request)
     request.allowed_tools = .Some([d.name.clone() for d in request.tools])
+    if ctx.can_ask && ctx.provider == protocol.ProviderId.AntigravityAcp.text() { request.options.insert(inference.CAN_ASK_OPTION.clone(),loose.flag(true)) }
+    if ctx.policy.restricts() { request.options.insert(inference.OWN_SHELL_OPTION.clone(),loose.flag(true)) }
 }
 
 fn make_setup(

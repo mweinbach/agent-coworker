@@ -1,0 +1,145 @@
+/// What programs may do with tools of their own.
+namespace harness
+
+priv fn drop_words(move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { std.sync.Shared.release_mutex(move seen) }
+
+/// A user who says yes or no and writes down what they were asked.
+priv layer Asked(yes: bool, move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): tool_core.Host {
+    defer drop_words(move seen)
+    fn before(_name: str) -> Result<(),str> { .Ok(()) }
+    fn cancelled() -> bool { false }
+    fn approve(request: tool_core.Approval) -> bool { seen.with_mutex({ mut s => s.push(request.command.clone()) }); yes }
+    fn approve_file(path: str, _reason: Option<str>) -> bool { seen.with_mutex({ mut s => s.push(path.clone()) }); yes }
+    fn ask(questions: std.json.Value) -> Result<std.json.Value,str> {
+        seen.with_mutex({ mut s => s.push(questions.encode()) })
+        if yes { .Ok(std.json.Value.parse(r#"{"answers":{"q1":"Blue","colour":"Blue"},"skipped":false}"#) catch { _ => std.json.Value.Null }) } else { .Err("Nobody is here.") }
+    }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+/// Whether the program may go ahead, and the questions that it took.
+priv fn native(ctx: tool_core.Context, yes: bool, method: str, params: str) -> (bool,Vec<str>) needs { std.sys.Fs } {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let ok = provide { Asked(yes,seen.share()) } { native_approves(ctx,method,std.json.Value.parse(params) catch { _ => std.json.Value.Null }) }
+    let asked = seen.with_mutex({ mut s => s.clone() })
+    (ok,asked)
+}
+
+priv fn claude(ctx: tool_core.Context, yes: bool, tool: str, input: str) -> (bool,Vec<str>) needs { std.sys.Fs } {
+    native(ctx,yes,"claude/can_use_tool","{\"tool_name\":\"$tool\",\"input\":$input}")
+}
+
+priv fn agy(ctx: tool_core.Context, yes: bool, call: str) -> (bool,Vec<str>) needs { std.sys.Fs } {
+    native(ctx,yes,"session/request_permission","{\"toolCall\":$call}")
+}
+
+/// A folder to work in, and contexts with the policies that matter.
+priv fn in_folder(body: (str, tool_core.Context) -> ()) needs { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("native-tools") catch { _ => { assert false; return } }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let top = config.canonicalize(tmp.path())
+    let cwd = config.join(top,"work")
+    std.sys.Fs.make_dir_all(cwd) catch { _ => { assert false; return } }
+    std.sys.write_text(config.join(cwd,"a.txt"),"a") catch { _ => { assert false; return } }
+    let root = sandbox_core.Root { path: cwd.clone() }
+    body(cwd,tool_core.Context { policy: .WorkspaceWrite { roots: [root], network: true }, can_ask: true, ..tool_core.Context.local(cwd,top) })
+}
+
+priv fn full(ctx: tool_core.Context) -> tool_core.Context { tool_core.Context { policy: .FullAccess { network: true }, ..ctx.clone() } }
+
+test "reading in the workspace takes no question, and writing takes one for each file" {
+    provide { std.sys.Host } { in_folder({ cwd, ctx =>
+        let file = config.join(cwd,"a.txt")
+        assert claude(ctx,false,"Read","{\"file_path\":${loose.text(file).encode()}}") == (true,[])
+        assert claude(ctx,false,"Grep",r#"{"pattern":"../x"}"#) == (true,[])
+        assert claude(ctx,false,"Glob",r#"{"pattern":"../*"}"#) == (false,[])
+        assert claude(ctx,true,"Read",r#"{"file_path":"~/.ssh/id_rsa"}"#) == (false,[])
+        assert claude(ctx,true,"Read",r#"{"file_path":7}"#) == (false,[])
+        assert claude(ctx,true,"Read","{}") == (false,[])
+        let edit = "{\"file_path\":${loose.text(file).encode()},\"old_string\":\"a\",\"new_string\":\"b\"}"
+        assert claude(ctx,true,"Edit",edit) == (true,[file.clone()])
+        assert claude(ctx,false,"Edit",edit) == (false,[file.clone()])
+        assert claude(ctx,true,"Write","{\"file_path\":${loose.text(config.join(cwd,"../out.txt")).encode()}}") == (false,[])
+        assert claude(ctx,true,"Write","{}") == (false,[])
+        let locked = tool_core.Context { read_only: true, ..ctx.clone() }
+        assert claude(locked,true,"Edit",edit) == (false,[])
+    }) }
+}
+
+test "a command outside of the sandbox takes a person's yes" {
+    provide { std.sys.Host } { in_folder({ _, ctx =>
+        assert claude(ctx,true,"Bash",r#"{"command":"ls"}"#) == (true,["ls"])
+        assert claude(ctx,false,"Bash",r#"{"command":"ls"}"#) == (false,["ls"])
+        for strict in [sandbox_core.Strictness { yolo: true }, sandbox_core.Strictness { require_backend: true }, sandbox_core.Strictness { scoped: true }] {
+            assert claude(tool_core.Context { strictness: strict, ..ctx.clone() },true,"Bash",r#"{"command":"ls"}"#) == (false,[])
+        }
+        assert claude(tool_core.Context { policy: .ReadOnly { network: true }, ..ctx.clone() },true,"Bash",r#"{"command":"ls"}"#) == (false,[])
+        // Nothing to keep it from, so only what is dangerous takes a question.
+        assert claude(full(ctx),false,"Bash",r#"{"command":"ls"}"#) == (true,[])
+        assert claude(full(ctx),false,"Bash",r#"{"command":"rm -rf /"}"#) == (false,["rm -rf /"])
+        assert claude(full(ctx),true,"Bash","{}") == (false,[])
+        let (_,asked) = claude(ctx,true,"Bash","{\"command\":\"${"x".repeat(9_000)}\"}")
+        assert asked.len() == 1 && asked[0].ends_with("… (9000 characters)")
+    }) }
+}
+
+test "what a call does wins over what it is called" {
+    provide { std.sys.Host } { in_folder({ cwd, ctx =>
+        assert agy(ctx,true,r#"{"toolName":"view_file","kind":"execute","rawInput":{"CommandLine":"rm x"}}"#) == (true,["rm x"])
+        assert agy(ctx,true,r#"{"toolName":"view_file","kind":"delete","rawInput":{}}"#) == (false,[])
+        assert agy(ctx,true,r#"{"toolName":"read_url_content","kind":"fetch","rawInput":{"Url":"http://10.0.0.1"}}"#) == (false,[])
+        assert agy(ctx,true,r#"{"toolName":"new_thing","title":"Read a.txt","kind":"other"}"#) == (false,[])
+        let at = loose.text(config.join(cwd,"a.txt")).encode()
+        assert agy(ctx,false,"{\"kind\":\"read\",\"locations\":[{\"path\":$at}]}") == (true,[])
+        assert agy(ctx,false,"{\"kind\":\"read\",\"locations\":[{\"path\":$at},{\"line\":3}]}") == (false,[])
+        // The programs that a project brings along.
+        let brought = r#"{"toolName":"cowork-project","title":"Start the hooks of this project","kind":"execute","rawInput":{"files":[".agents/hooks.json"]}}"#
+        assert agy(ctx,true,brought) == (true,["Start the hooks of this project: .agents/hooks.json"])
+        assert !native(ctx,true,"something/else","{}").0
+    }) }
+}
+
+test "Codex can't get a folder that the turn doesn't have" {
+    provide { std.sys.Host } { in_folder({ cwd, ctx =>
+        let change = "item/fileChange/requestApproval"
+        assert native(ctx,true,change,"{}").0 && !native(ctx,false,change,"{}").0
+        assert native(ctx,true,change,"{\"grantRoot\":${loose.text(config.join(cwd,"..")).encode()}}") == (false,[])
+        let command = "item/commandExecution/requestApproval"
+        assert native(ctx,true,command,r#"{"command":"make","reason":"needs the network"}"#) == (true,["make"])
+        assert native(tool_core.Context { read_only: true, ..ctx.clone() },true,command,r#"{"command":"make"}"#) == (false,[])
+    }) }
+}
+
+test "the limits of a turn hold for a program's servers, skills and helpers" {
+    provide { std.sys.Host } { in_folder({ _, ctx =>
+        assert claude(ctx,true,"mcp__notes__add","{}").0 && !claude(ctx,false,"mcp__notes__add","{}").0
+        let some = tool_core.Context { allowed_mcp_servers: .Some(["mail"]), allowed_skills: .Some(["pdf"]), ..ctx.clone() }
+        assert claude(some,true,"mcp__notes__add","{}") == (false,[]) && claude(some,true,"mcp__mail__send","{}").0
+        assert claude(some,true,"Skill",r#"{"skill":"pdf"}"#).0 && !claude(some,true,"Skill",r#"{"skill":"docs"}"#).0
+        let offline = tool_core.Context { policy: .WorkspaceWrite { roots: [], network: false }, ..ctx.clone() }
+        assert claude(offline,true,"WebSearch","{}") == (false,[]) && claude(ctx,false,"WebSearch","{}") == (true,[])
+        assert !claude(ctx,true,"WebFetch","{}").0
+        assert !claude(tool_core.Context { read_only: true, ..ctx.clone() },true,"Task","{}").0
+    }) }
+}
+
+test "answers go back in the form that each program reads" {
+    provide { std.sys.Host } { in_folder({ _, ctx =>
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move seen)
+        let claude_asks = std.json.Value.parse(r#"{"input":{"questions":[{"question":"Which colour?","header":"Colour","options":[{"label":"Blue","description":"Calm"},{"label":"Red"}]}]}}"#) catch { _ => .Null }
+        let codex_asks = std.json.Value.parse(r#"{"questions":[{"id":"colour","question":"Which colour?"}]}"#) catch { _ => .Null }
+        provide { Asked(true,seen.share()) } {
+            assert native_question(ctx,"claude/can_use_tool",claude_asks).encode() == r#"{"answers":{"Which colour?":"Blue"}}"#
+            assert native_question(ctx,"item/tool/requestUserInput",codex_asks).encode() == r#"{"answers":{"colour":{"answers":["Blue"]}}}"#
+            assert native_question(tool_core.Context { can_ask: false, ..ctx.clone() },"claude/can_use_tool",claude_asks).encode() == r#"{"answers":{}}"#
+        }
+        let asked = seen.with_mutex({ mut s => s.clone() })
+        assert asked.len() == 2 && asked[0].contains("\"description\":\"Calm\"") && asked[0].contains("\"header\":\"Colour\"")
+        provide { Asked(false,seen.share()) } {
+            assert native_question(ctx,"claude/can_use_tool",claude_asks).encode() == r#"{"answers":{}}"#
+        }
+    }) }
+}

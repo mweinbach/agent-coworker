@@ -1,0 +1,89 @@
+/// Chats that keep working while another one shows. The window stays subscribed to them, so it knows when they need
+/// the user or are done. What they wrote is read from the server when the user comes back.
+namespace desktop
+
+const MOST_AWAY: u64 = 16
+
+/// The active chat goes out of view.
+fn State.leave_chat(mut s: State) {
+    if s.active == "" { return }
+    let id = s.active.clone()
+    if s.running != "" {
+        if !s.away.contains(id) { s.away.push(id.clone()) }
+        if s.chat_at(id) is .Some(at) { s.chats[at].busy = true; s.chats[at].attention = s.prompt.is_some() }
+    } else if s.link is .Open { s.ask("thread/unsubscribe",thread_params(id),id) }
+    s.clear_decisions()
+}
+
+/// Whether a chat out of view has a turn that this window started or followed.
+fn State.works_away(s: State) -> bool { !s.away.is_empty() }
+
+priv fn State.end_away(mut s: State, id: str) {
+    s.away = [x.clone() for x in s.away if x != id]
+}
+
+/// Every chat with a question shows a mark. The server asks again when the user opens the chat.
+fn State.away_question(mut s: State, thread: str) -> bool {
+    if thread == s.active || !s.away.contains(thread) { return false }
+    if s.chat_at(thread) is .Some(at) { s.chats[at].attention = true }
+    if s.notify { s.effects.push(.Notify) }
+    true
+}
+
+fn State.away_event(mut s: State, method: str, thread: str) -> bool {
+    if thread == s.active || !s.away.contains(thread) { return false }
+    if method is "serverRequest/resolved" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].attention = false } }
+    if method == "turn/completed" {
+        s.end_away(thread)
+        s.ask("thread/unsubscribe",thread_params(thread),thread)
+        if s.notify { s.effects.push(.Notify) }
+        s.refresh()
+        s.reread_files()
+        s.reread_open_files()
+    }
+    true
+}
+
+test "a chat keeps working while the user reads another one, and asks when they come back" {
+    let s = State { link: .Open, active: "a", running: "turn", chats: [Chat { id: "a", title: "First" },Chat { id: "b", title: "Second" }] }
+    s.act(.Select("b"))
+    assert s.active == "b" && s.running == "" && s.error == "" && s.works_away()
+    assert s.chats[0].busy && !s.busy()
+    assert !s.effects.any({ e => e is .Send(f) && f.contains("thread/unsubscribe") })
+    s.receive(r#"{"id":"q","method":"item/tool/requestUserInput","params":{"threadId":"a","turnId":"turn","requestId":"q","question":"Which file?"}}"#)
+    assert s.prompt.is_none() && s.chats[0].attention
+    assert !s.effects.any({ e => e is .Send(f) && f.contains("error") })
+    s.receive(r#"{"method":"item/agentMessage/delta","params":{"threadId":"a","turnId":"turn","itemId":"m","delta":"words"}}"#)
+    assert s.feed.rows.is_empty()
+    // The chat in view may start a turn of its own.
+    s.running = "other"
+    s.act(.Select("a"))
+    assert s.active == "a" && s.away == ["b"] && s.chats[1].busy
+    s.running = "turn"
+    s.receive(r#"{"id":"q","method":"item/tool/requestUserInput","params":{"threadId":"a","turnId":"turn","requestId":"q","question":"Which file?"}}"#)
+    assert s.prompt.is_some()
+    s.receive(r#"{"method":"turn/completed","params":{"threadId":"b","turn":{"id":"other","status":"completed"}}}"#)
+    assert !s.works_away() && !s.chats[1].busy && s.running == "turn" && s.prompt.is_some()
+    assert s.effects.any({ e => e is .Send(f) && f.contains("thread/unsubscribe") && f.contains(r#""b""#) })
+}
+
+test "a message on its way keeps the chat in view, and closing asks about chats that work elsewhere" {
+    let s = State { link: .Open, active: "a", waiting: true, chats: [Chat { id: "a", title: "First" },Chat { id: "b", title: "Second" }] }
+    s.act(.Select("b"))
+    assert s.active == "a" && s.error != ""
+    s.waiting = false
+    s.running = "turn"
+    s.act(.New)
+    assert s.active == "" && s.away == ["a"] && s.unsaved_work()
+    s.change_chat("a",.Delete,"")
+    assert s.chats.len() == 2 && !s.effects.any({ e => e is .Send(f) && f.contains("delete") })
+    s.closed("")
+    assert !s.works_away()
+}
+
+test "a new chat takes the name that the server finds for it" {
+    let s = State { link: .Open, active: "a", chats: [Chat { id: "a", title: "New thread" },Chat { id: "b", title: "Second" }] }
+    s.receive(r#"{"method":"cowork/session/info","params":{"type":"session_info","sessionId":"a","title":"Box contents"}}"#)
+    s.receive(r#"{"method":"cowork/session/info","params":{"type":"session_info","sessionId":"b","title":"Other"}}"#)
+    assert s.title == "Box contents" && s.chats[0].title == "Box contents" && s.chats[1].title == "Other"
+}

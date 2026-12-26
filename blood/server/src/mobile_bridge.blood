@@ -20,17 +20,11 @@ struct MobileGrants {
 
 struct MobileStream { device: str, token: u64 }
 
-struct MobileClaim {
-    device: str,
-    epoch: u64,
-    owner: str,
-    job: harness.Job,
-}
-
 struct MobileReply {
     status: u16,
     body: str = "",
-    work: Option<MobileClaim> = .None,
+    /// The turn that this request reserved. [[mobile_rpc]] starts it.
+    start: Option<harness.Job> = .None,
 }
 
 struct MobileDevice {
@@ -38,7 +32,8 @@ struct MobileDevice {
     stream: u64 = 0,
     grants: MobileGrants,
     peer: Peer,
-    running: Option<str> = .None,
+    /// The last turn that the device started in each thread, to stop them if it loses its access.
+    turns: std.BTreeMap<str,str> = std.BTreeMap.new(),
     revision: u64 = 0,
     shown: std.BTreeMap<str,bool> = std.BTreeMap.new(),
     requests: std.BTreeMap<str,bool> = std.BTreeMap.new(),
@@ -101,7 +96,6 @@ fn mobile_open(bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, device: st
             d.hello = true
             d.tick = now
             // If the last write didn't reach the old reader, restore a still-live question.
-            d.peer.waiting = .None
             d.shown.clear()
             for w in mut d.peer.watches { w.question = .None }
             d.peer.seen = 0
@@ -112,8 +106,7 @@ fn mobile_open(bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, device: st
 
 struct MobileOwner {
     name: str,
-    active: Option<str>,
-    turn: Option<str>,
+    turns: Vec<(str,str)>,
 }
 
 priv fn MobileBridge.forget(mut b: MobileBridge, device: str, token: Option<u64>) -> Option<MobileOwner> {
@@ -121,15 +114,15 @@ priv fn MobileBridge.forget(mut b: MobileBridge, device: str, token: Option<u64>
     if token is .Some(key) && found.stream != key { return .None }
     let .Some(old) = b.devices.remove(device) else { return .None }
     b.buffered -= old.out.bytes
-    .Some(MobileOwner { name: old.peer.agent_owner.clone(), active: old.peer.active.clone(), turn: old.running.clone() })
+    .Some(MobileOwner { name: old.peer.agent_owner.clone(), turns: old.turns.entries_cloned() })
 }
 
-/// Stop only the exact claim that belonged to the detached owner. The model runner owns
-/// removal and saving. A disconnect cannot remove the reservation from under a worker.
+/// The user took the device's access away, so what it started ends too. The runner owns
+/// removal and saving. A turn that finished before leaves nothing to stop.
 fn stop_mobile(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, old: Option<MobileOwner>) needs { AgentPool } {
     let .Some(owner) = old else { return }
     agent_disconnect(owner.name)
-    if owner.active is .Some(t) && owner.turn is .Some(id) {
+    for (t,id) in owner.turns {
         let request = protocol.TurnInterruptParams { thread_id: t.clone(), turn_id: .Some(id.clone()), include_subagents: .Some(true) }
         let interrupted = sticky.with_mutex { mut c => interrupt(mut c,request) }
         let _ = interrupt_agent_work(request,interrupted)
@@ -138,8 +131,9 @@ fn stop_mobile(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, old: Option<Mob
 
 fn mobile_disconnect(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>,
     stream: MobileStream) needs { AgentPool } {
+    // A phone loses its connection all the time. Its turns go on.
     let old = bridge.with_mutex { mut b => b.forget(stream.device,.Some(stream.token)) }
-    stop_mobile(sticky,old)
+    if old is .Some(owner) { agent_disconnect(owner.name) }
 }
 
 /// Preserve the initialized RPC peer when a paired phone gains access. Discard
@@ -260,13 +254,11 @@ priv fn MobileDevice.route(mut d: MobileDevice, home: harness.Home, device: str,
     for i in start..frames.len() { if !d.send(frames[i]) { break } }
     if std.mem.take(mut d.peer.pending) is .Some(job) {
         let thread = job.record.session_id
-        d.running = .Some(job.id.clone())
+        if d.turns.len() >= MOBILE_THREADS && d.turns.keys_cloned().get_cloned(0) is .Some(first) { let _ = d.turns.remove(first) }
+        d.turns.insert(thread.clone(),job.id.clone())
         d.revision += 1
-        d.peer.active = .Some(thread.clone())
-        // The worker sends the reservation notices directly. Its final commit returns the
-        // active watch to the journal at the sequence containing the completion.
         d.peer.seen = 0
-        reply.work = .Some(MobileClaim { device: device.clone(), epoch: d.epoch, owner: d.peer.agent_owner.clone(), job: move job })
+        reply.start = .Some(move job)
     }
     reply
 }
@@ -362,5 +354,6 @@ fn mobile_rpc(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients
         agent_disconnect(p.owner)
         return unavailable(503,"HTTP JSON-RPC connection closed.")
     }
+    if std.mem.take(mut ack.start) is .Some(job) { begin_user_turn(home,sticky,job,p.owner) }
     move ack
 }

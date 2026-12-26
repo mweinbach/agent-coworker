@@ -34,11 +34,20 @@ fn State.chat_at(s: State, id: str) -> Option<u64> {
     .None
 }
 
+/// The server found a name for a chat. One that the user is typing stays.
+fn State.chat_named(mut s: State, id: str, title: str) {
+    if id == "" || title == "" { return }
+    if s.chat_at(id) is .Some(at) { s.chats[at].title = title.clone() }
+    if id != s.active { return }
+    s.title = title.clone()
+    if s.chrome.renaming == "" { s.rename.set(title) }
+}
+
 fn chat_title(c: Chat) -> str { if c.title.trim_view().is_empty() { "Untitled chat" } else { c.title.clone() } }
 
 /// Whether a turn runs in this chat, which must end before the chat can go away.
 fn State.busy_chat(s: State, id: str) -> bool {
-    id != "" && id == s.active && (s.waiting || s.starting || s.running != "" || s.prompt.is_some())
+    s.away.contains(id) || id != "" && id == s.active && (s.waiting || s.starting || s.running != "" || s.prompt.is_some())
 }
 
 fn State.change_chat(mut s: State, id: str, kind: ChangeKind, value: str) {

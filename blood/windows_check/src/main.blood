@@ -220,7 +220,7 @@ priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, 
     let catalog = config_core.ModelsDevSnapshot.bundled() catch { wire.Invalid { .. } => return, std.json.Bad { .. } => return }
     let request = inference.StepRequest { model: "m", turn_id: "t" }
     provide {
-        NoStream, agent_program.NoHostTools, agent_program.NoRunningTurn, providers.KeptCodexServer, model_http.SystemTls, model_http.KeptConnections,
+        NoStream, agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers, model_http.SystemTls, model_http.KeptConnections,
     } {
         let env = std.sys.Env.snapshot()
         let _ = providers.Access.of(specs.of(.Google), config.ConnectionStore.empty(), Map.new(), env, true)

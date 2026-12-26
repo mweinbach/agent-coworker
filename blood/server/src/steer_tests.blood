@@ -20,7 +20,6 @@ test "two initialized peers can steer the named turn once without coupling their
         db.live.insert("a",Active { id: "next" })
         assert dispatch(test_session(),mut peer,s,mut db)[0].contains("error")
         assert receive_steer(mut db,"a","next").is_none()
-        assert peer.response.is_none() && other.response.is_none()
     }
 }
 

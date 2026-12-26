@@ -1,10 +1,14 @@
 /// Rust keeps a controller per thread. This server has a single bounded scheduler for the
 /// lifetime of the workspace. A job owns its revision, cancel signal and approval route.
 /// Nothing from a model ever supplies a socket owner. Background turns outlive their
-/// parent's model step. Disconnect revokes the socket's decision rights immediately.
+/// parent's model step. Disconnect revokes the socket's decision rights immediately. Turns
+/// that a person started are in `user_turns.blood`.
 namespace server
 
-const AGENT_WORKERS: u64 = 8
+const AGENT_WORKERS: u64 = 20
+/// The other workers stay free for children, which their parents wait for.
+priv const MAX_USER_TURNS: u64 = 8
+priv const MAX_ROOTS: u64 = 4
 priv const MAX_JOBS: u64 = 64
 priv const MAX_PENDING: u64 = 16
 priv const MAX_FRAMES: u64 = 96
@@ -16,6 +20,8 @@ struct AgentTicket {
     turn: str,
     message: str,
     root: bool = false,
+    /// A person started this turn of a root.
+    user: bool = false,
     workspace: Option<str> = .None,
 }
 
@@ -32,6 +38,7 @@ priv struct ActiveAgent {
     parent: str,
     turn: str,
     root: bool = false,
+    user: bool = false,
     stop: bool = false,
     closing: bool = false,
     owner_gone: bool = false,
@@ -56,6 +63,9 @@ struct AgentState {
     active: std.BTreeMap<str,ActiveAgent> = std.BTreeMap.new(),
     work: Vec<AgentTicket> = [],
     running_roots: u64 = 0,
+    running_users: u64 = 0,
+    /// Turns of people which wait for a worker, by turn.
+    prepared: std.BTreeMap<str,harness.Job> = std.BTreeMap.new(),
     events: std.BTreeMap<str,AgentMail> = std.BTreeMap.new(),
     waits: std.BTreeMap<str,Vec<AgentWait>> = std.BTreeMap.new(),
 }
@@ -154,8 +164,8 @@ fn agent_stop(ticket: AgentTicket) needs { AgentPool } {
     }
 }
 
-/// Reject stale turn ids before looking at children. The primary turn can live on
-/// the socket or in the thread scheduler. Neither mode may cancel a later claim.
+/// Reject stale turn ids before looking at children. The primary turn may
+/// be stopped by its entry in the client registry already. Neither may cancel a later claim.
 fn interrupt_agent_work(request: protocol.TurnInterruptParams, primary: bool) -> bool needs { AgentPool } {
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)
@@ -184,9 +194,11 @@ fn agent_take() -> Option<AgentTicket> needs { AgentPool } {
     // Keep lanes for children even if every running background root is waiting for one.
     shared.with_mutex { mut q =>
         for i in 0..q.work.len() {
-            let root = q.work[i].root
-            if root && q.running_roots >= AGENT_WORKERS/2 { continue }
+            let user = q.work[i].user
+            let root = q.work[i].root && !user
+            if (user && q.running_users >= MAX_USER_TURNS) || (root && q.running_roots >= MAX_ROOTS) { continue }
             let .Ok(ticket) = try q.work.remove(i) else { return .None }
+            if user { q.running_users += 1 }
             if root { q.running_roots += 1 }
             return .Some(ticket)
         }
@@ -232,12 +244,12 @@ fn agent_done(home: harness.Home, ticket: AgentTicket) -> Option<AgentTicket> ne
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)
     shared.with_mutex { mut q =>
+        if ticket.user { q.running_users = q.running_users.saturating_sub(1) }
+        else if ticket.root { q.running_roots = q.running_roots.saturating_sub(1) }
+        // The next turn of the same thread may be here already.
         if !(q.active.get_view(ticket.agent) is .Some(current) && current.turn == ticket.turn) { return .None }
         let .Some(a) = q.active.remove(ticket.agent) else { return .None }
-        if ticket.root {
-            if q.running_roots > 0 { q.running_roots -= 1 }
-            return .None
-        }
+        if ticket.root { return .None }
         let status = harness.child_status(home,ticket.parent,ticket.agent)?
         if !a.closing && !std.tasks.scope_cancelled() && !a.pending.is_empty() && !status.busy && status.lifecycle_state == .Active {
             let .Ok(input) = try a.pending.remove(0) else { fail harness.busy() }

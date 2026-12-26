@@ -123,13 +123,78 @@ pub shareable service CodexServers {
     fn end_idle();
 }
 
-/// Keeps one. Provide it once for each session.
-pub layer KeptCodexServer: CodexServers needs { std.sys.Clock, std.sys.Process } {
-    let idle: std.sync.Mutex<Option<CodexServer>> = std.sync.Mutex.new(.None)
-    defer end(move idle)
+/// The app servers of all chats that wait for a next turn. Provide [[KeptCodexServers]] once, and for each turn
+/// [[ChatCodex]] on top of it.
+pub shareable service CodexPool {
+    /// Puts `next` in the place of the one that waits for `chat`, and returns that.
+    fn swap(chat: str, move next: Option<CodexServer>) -> Option<CodexServer>;
+    /// How often [[CodexPool.end_all]] was called. A server from before that has the old login.
+    fn era() -> u64;
+    /// Closes all. See [[CodexServers.end_idle]].
+    fn end_all();
+}
 
+/// How many may wait at once. Each is a program that runs, so the one that has waited longest makes way.
+priv const MOST_IDLE: u64 = 4
+
+priv linear struct IdleCodex { chat: str, server: CodexServer }
+
+pub layer KeptCodexServers: CodexPool needs { std.sys.Clock, std.sys.Process } {
+    let idle: std.sync.Mutex<Vec<IdleCodex>> = std.sync.Mutex.new(Vec.new_linear<IdleCodex>())
+    let ends: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    defer close_pool(move idle)
+
+    fn era() -> u64 { ends.with { mut n => n } }
+
+    fn swap(chat: str, move next: Option<CodexServer>) -> Option<CodexServer> {
+        let (old, extra) = idle.with { mut all =>
+            let old = take_idle(mut all, position(all, chat))
+            let extra = if next.is_some() && all.len() >= MOST_IDLE { take_idle(mut all, .Some(0)) } else { Option.None<CodexServer> }
+            match move next {
+                .Some(server) => all.push(IdleCodex { chat: chat.clone(), server })
+                .None => {}
+            }
+            (old, extra)
+        }
+        close_any(move extra)
+        old
+    }
+
+    fn end_all() {
+        ends.with { mut n => n += 1 }
+        close_idle(idle.with { mut all => std.mem.replace(mut all, Vec.new_linear<IdleCodex>()) })
+    }
+}
+
+priv fn position(all: Vec<IdleCodex>, chat: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].chat == chat { return .Some(i) } }
+    .None
+}
+
+priv fn take_idle(mut all: Vec<IdleCodex>, at: Option<u64>) -> Option<CodexServer> {
+    let .Some(i) = at else { return .None }
+    match all.try_remove(i) {
+        .Some(one) => {
+            let IdleCodex { server, .. } = one
+            .Some(server)
+        }
+        .None => .None
+    }
+}
+
+priv fn close_idle(move all: Vec<IdleCodex>) needs { std.sys.Clock, std.sys.Process } {
+    all.drain_with { move one =>
+        let IdleCodex { server, .. } = one
+        server.close()
+    }
+}
+
+priv fn close_pool(move idle: std.sync.Mutex<Vec<IdleCodex>>) needs { std.sys.Clock, std.sys.Process } { close_idle(std.sync.Mutex.into_inner(move idle)) }
+
+/// The app server of one chat, out of the pool. `since` is the [[CodexPool.era]] when the turn begins.
+pub layer ChatCodex(chat: str, since: u64): CodexServers needs { CodexPool, std.sys.Clock, std.sys.Process } {
     fn take(key: str) -> Option<CodexServer> {
-        match swap(idle, .None) {
+        match CodexPool.swap(chat, .None) {
             .None => .None
             .Some(s) => if s.key == key && s.is_quiet() { .Some(s) } else {
                 s.close()
@@ -138,17 +203,10 @@ pub layer KeptCodexServer: CodexServers needs { std.sys.Clock, std.sys.Process }
         }
     }
 
-    fn give(move s: CodexServer) { close_any(swap(idle, .Some(s))) }
+    fn give(move s: CodexServer) { if CodexPool.era() == since { close_any(CodexPool.swap(chat, .Some(s))) } else { s.close() } }
 
-    fn end_idle() { close_any(swap(idle, .None)) }
+    fn end_idle() { close_any(CodexPool.swap(chat, .None)) }
 }
-
-/// Puts `next` in the place of what is there, and returns that.
-priv fn swap(idle: std.sync.Mutex<Option<CodexServer>>, move next: Option<CodexServer>) -> Option<CodexServer> {
-    idle.with { mut one => std.mem.replace(mut one, move next) }
-}
-
-priv fn end(move idle: std.sync.Mutex<Option<CodexServer>>) needs { std.sys.Clock, std.sys.Process } { close_any(std.sync.Mutex.into_inner(move idle)) }
 
 priv fn close_any(move s: Option<CodexServer>) needs { std.sys.Clock, std.sys.Process } {
     match move s {

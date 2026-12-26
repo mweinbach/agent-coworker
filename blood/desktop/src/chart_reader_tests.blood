@@ -70,8 +70,10 @@ test "Chart action uses the exact fence and row, cannot follow a changed message
     s.act(.InspectChart(move current))
     assert s.reading.is_some()
     // Only a committed chat change should drop the reader.
+    s.waiting = true
     s.act(.Select(""))
     assert s.reading.is_some() && s.error.contains("before switching chats")
+    s.waiting = false
     s.running = ""
     s.link = .Offline
     s.act(.Select(""))

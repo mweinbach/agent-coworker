@@ -88,6 +88,7 @@ fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.V
     let request = string(p,"requestId")
     let thread = string(p,"threadId")
     let turn = string(p,"turnId")
+    if s.away_question(thread) { return }
     if request == "" || request.len() > 1024 || thread != s.active || thread == "" || turn.len() > 1024
         || (turn != "" && s.running != "" && s.running != turn) {
         s.effects.push(.Send(protocol.refuse(.Some(id.clone()),protocol.Fault.new(-32602,"Unexpected decision request."))))

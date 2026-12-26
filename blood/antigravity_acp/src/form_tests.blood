@@ -1,0 +1,46 @@
+namespace antigravity_acp
+
+priv fn parsed(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn said(answers: [(str, str)]) -> std.json.Value {
+    let all = std.json.object()
+    for (id, text) in answers { all.push(id, loose.object([("answers", loose.list([loose.text(text)]))])) }
+    loose.object([("answers", all.finish())])
+}
+
+/// What Antigravity's `ask_question` sends.
+priv const TWO: str = r#"{"sessionId":"s1","mode":"form","message":"2 questions","requestedSchema":{"type":"object","properties":{
+"q1":{"type":"string","title":"Which color?","oneOf":[{"const":"1","title":"Red","description":"Warm"},{"const":"2","title":"Blue"}]},
+"q10":{"type":"array","title":"Which sizes?","items":{"anyOf":[{"const":"1","title":"Small"},{"const":"2","title":"Large, wide"},{"const":"3","title":"Small"}]}},
+"q10_other":{"type":"string","title":"Other"},
+"q1_other":{"type":"string","title":"Other"},
+"q2":{"type":"string","title":"Why?"}},"required":["q2"]}}"#
+
+test "a question of Antigravity's becomes one of Cowork's, and the answer fits its form" {
+    let .Some(f) = Form.of(parsed(TWO)?) else { assert false; return }
+    let list = [q.clone() for q in loose.items_of(loose.value_at(f.questions, "questions") ?? .Null)]
+    assert [loose.string_at(q, "question") ?? "" for q in list] == ["Which color?", "Why?", "Which sizes?"]
+    assert list[0].encode() == r#"{"id":"q1","question":"Which color?","options":[{"label":"Red","description":"Warm"},{"label":"Blue"}]}"#
+    assert list[2].encode() == r#"{"id":"q10","question":"Which sizes?","multiSelect":true,"options":[{"label":"Small"},{"label":"Large, wide"},{"label":"Small (3)"}]}"#
+
+    let all = f.answer(said([("q1", "blue"), ("q2", "Because"), ("q10", "Large, wide\nSmall, huge")]))
+    assert all.encode() == r#"{"action":"accept","content":{"q1":"2","q10":["2","1"],"q10_other":"huge","q2":"Because"}}"#
+    // Words of the user's own.
+    assert f.answer(said([("q1", "Green"), ("q2", "x")])).encode() == r#"{"action":"accept","content":{"q1_other":"Green","q2":"x"}}"#
+    // One that has to be answered isn't.
+    assert f.answer(said([("q1", "Red")])) == not_answered()
+    assert f.answer(loose.object([])) == not_answered()
+}
+
+test "other forms, and those that can't be shown" {
+    let text = r#"{"message":"Deploy where?","requestedSchema":{"properties":{"count":{"type":"integer","title":"How many"},"sure":{"type":"boolean"},"place":{"type":"string","enum":["eu","us"]}}}}"#
+    let .Some(f) = Form.of(parsed(text)?) else { assert false; return }
+    let first = loose.items_of(loose.value_at(f.questions, "questions") ?? .Null)[0]
+    assert loose.string_at(first, "question") == .Some("Deploy where?\n\nHow many")
+    assert f.answer(said([("count", "3"), ("sure", "Yes"), ("place", "us")])).encode() == r#"{"action":"accept","content":{"count":3,"sure":true,"place":"us"}}"#
+    for (id, wrong) in [("count", "3.5"), ("count", "many"), ("place", "moon")] { assert f.answer(said([(id.clone(), wrong.clone())])) == not_answered() }
+    for bad in [
+        r#"{"mode":"url","url":"https://example.com"}"#, r#"{"mode":"form"}"#, r#"{"requestedSchema":{"properties":{}}}"#,
+        r#"{"requestedSchema":{"properties":{"a":{"type":"object"}}}}"#, r#"{"requestedSchema":{"properties":{"a":{"type":"array","items":{"type":"string"}}}}}"#,
+    ] { assert Form.of(parsed(bad)?).is_none() }
+}

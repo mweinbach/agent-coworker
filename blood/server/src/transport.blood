@@ -36,7 +36,7 @@ fn plain(c: model_http.Caller, origin: str, status: u16, body: str) needs { Sock
 }
 
 fn handle(mut c: model_http.Caller, s: Listener, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
-    controls: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, LiveEffects, DesktopDevices } {
+    controls: std.sync.Channel<WorkspaceCommand>) needs { Socket, TurnRuntime, MoveSys, LiveEffects, DesktopDevices } {
     let .Some(req) = c.head() catch { model_http.BadRequest { status, .. } => { plain(c,"",status,""); return } } else { return }
     // The desktop owns the admin secret. Browser grants and device sessions are
     // intentionally insufficient here, even for the matching workspace.
@@ -148,30 +148,12 @@ fn negotiation(req: model_http.Asked) -> Option<Upgrade> {
 }
 
 priv fn conversations(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home,
-    mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { Socket, harness.Runtime, LiveEffects } {
+    mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { Socket, TurnRuntime, LiveEffects } {
     loop {
         let .Some(raw) = next_input(mut c,mut decoder,home,mut peer,sticky) else { break }
         let frames = live_frame(home,mut peer,raw,sticky)
-        for frame in frames {
-            if !send_text(c,frame) {
-                if peer.pending is .Some(j) { abandon(home,j,sticky) }
-                return
-            }
-        }
-        if std.mem.take(mut peer.pending) is .Some(job) {
-            if !execute(mut c,mut decoder,home,job,mut peer,sticky) { return }
-        }
-    }
-}
-
-fn abandon(home: harness.Home, j: harness.Job, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { harness.Disk, std.sys.Stdio } {
-    sticky.with_mutex { mut peers =>
-        let _ = peers.live.remove(j.record.session_id)
-        peers.generation += 1
-    }
-    let empty = harness.Finished { messages: [], text: "", success: false, interrupted: true }
-    signal(sticky)
-    if (try harness.save(home,j,empty)).is_err() {
-        std.sys.Stdio.eprintln("Could not record interruption. The session needs recovery before it can run again.")
+        // The turn is accepted, whether or not the client still gets the reply.
+        if std.mem.take(mut peer.pending) is .Some(job) { begin_user_turn(home,sticky,job,peer.agent_owner) }
+        for frame in frames { if !send_text(c,frame) { return } }
     }
 }

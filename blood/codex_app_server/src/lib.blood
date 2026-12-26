@@ -5,7 +5,7 @@
 /// as a thread in its home. A step of ours is a whole turn there, and Codex asks for our tools and for approvals
 /// while the turn runs.
 ///
-/// The owner of a session's app server is the caller, who provides `providers.KeptCodexServer` for as long as the
+/// The owner of a session's app server is the caller, who provides `providers.ChatCodex` for as long as the
 /// session lasts. A program that nothing owns would outlive its session, or work for another one with its rights.
 /// What the user says during a turn waits in `agent_program.RunningTurn`, and the task that owns the program looks
 /// there each time it looks for a line from Codex.

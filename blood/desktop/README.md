@@ -110,6 +110,21 @@ turn alerts or save a local diagnostics report. These actions leave project file
 The report contains activity counts. It omits provider replies, file paths,
 secrets and message content.
 
+A chat gets its name from its first message. With a provider that uses an API
+key, a small model writes a better one a moment later. Cowork never replaces a
+name that you typed.
+
+You can leave a chat while it works and use another. Its turn goes on, also when
+the window loses the server for a moment, and the chat shows the rest when you
+come back.
+
+### Asking for changes to an open file
+
+Below a file that the assistant can edit is a box. What you type there goes to the
+chat with the file attached, so you can ask for a change while you look at the file,
+and see it there when the turn is done. If the chat is busy, the message joins the
+running turn.
+
 ## Defaults for new chats
 
 Settings → Project defaults reads the effective configuration of the project.

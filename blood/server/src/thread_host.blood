@@ -172,7 +172,7 @@ fn thread_control(home: harness.Home, parent: str, owner: str, action: agent_too
     if action == .Send || ((action is .Create | .Fork) && loose.member(args,"prompt").is_some()) {
         let shared = AgentPool.shared()
         defer std.sync.Shared.release_mutex(move shared)
-        let worker = shared.with_mutex { mut q => q.active.get_view(parent) is .Some(slot) && slot.root }
+        let worker = shared.with_mutex { mut q => q.active.get_view(parent) is .Some(slot) && slot.root && !slot.user }
         if worker { fail harness.invalid("A background turn cannot start another background thread turn.") }
     }
     if action == .Projects {
@@ -236,22 +236,23 @@ fn approved_thread_home(home: harness.Home, id: str) -> harness.Home needs { Age
     adjusted
 }
 
-/// Admit the prompt before announcing the fork. A background root may outlive its
-/// creator. Reopening the fork follows the same journal as a foreground turn.
-fn fork_with_turn(home: harness.Home, request: protocol.ThreadForkParams, prompt: str, owner: str)
+/// Admit the prompt before announcing the fork. Its turn is the user's own.
+fn fork_with_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, request: protocol.ThreadForkParams, prompt: str, owner: str)
     -> protocol.ThreadForkResult needs { harness.Disk, AgentPool, tool_files.FileSys } fails { protocol.Fault } {
     let message = background_prompt(prompt)?
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)
-    shared.with_mutex { mut q =>
-        q.capacity()?
-        let .ThreadFork(forked) = harness.fork_local(home,request)? else { fail harness.busy() }
-        let turn = protocol.TurnStartParams {
-            thread_id: forked.thread.id.clone(), input: .Text(message.clone()), client_message_id: .None,
-            references: .None, retry: .None, tools: .None,
-        }
-        let work = harness.reserve(home,turn)?
-        q.enqueue(work,owner,request.thread_id,true)
-        forked
+    shared.with_mutex { mut q => q.capacity()? }
+    let .ThreadFork(forked) = harness.fork_local(home,request)? else { fail harness.busy() }
+    let turn = protocol.TurnStartParams {
+        thread_id: forked.thread.id.clone(), input: .Text(message), client_message_id: .None,
+        references: .None, retry: .None, tools: .None,
     }
+    let work = harness.reserve(home,turn)?
+    sticky.with_mutex { mut clients =>
+        clients.live.insert(forked.thread.id.clone(),Active { id: work.id.clone() })
+        clients.generation += 1
+    }
+    begin_user_turn(home,sticky,work,owner)
+    forked.clone()
 }

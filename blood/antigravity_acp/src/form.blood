@@ -1,0 +1,194 @@
+/// A form that Antigravity wants filled in, which is how it asks the user something. See `elicitation/create` in the
+/// Agent Client Protocol.
+///
+/// Its tool `ask_question` makes a form in which the question `q1` has choices and `q1_other` takes words of the user's
+/// own. Here that is one question, as people know it from Cowork.
+namespace antigravity_acp
+
+pub const ASKS_FORM: str = "elicitation/create"
+
+/// More than anybody would fill in.
+priv const MOST_FIELDS: u64 = 16
+priv const MOST_CHOICES: u64 = 64
+
+priv enum FieldKind { Words, Number { whole: bool }, One, Many }
+
+priv struct FormField {
+    id: str,
+    kind: FieldKind,
+    /// What the user sees, and what goes back.
+    choices: Vec<(str, std.json.Value)> = [],
+    required: bool = false,
+    /// The field for words that aren't one of the choices.
+    other: Option<str> = .None,
+}
+
+pub struct Form {
+    /// `{"questions": […]}`, for `HostTools.ask_user`.
+    pub questions: std.json.Value,
+    priv fields: Vec<FormField>,
+}
+
+/// None if we can't show it.
+pub fn Form.of(params: std.json.Value) -> Option<Form> {
+    if (loose.string_at(params, "mode") ?? "form") != "form" { return .None }
+    let schema = loose.value_at(params, "requestedSchema")?
+    let .Some(.Object { keys, values }) = loose.value_at(schema, "properties") else { return .None }
+    let needed = [k.as_str() ?? "" for k in loose.items_of(loose.value_at(schema, "required") ?? .Null)]
+    let names: Vec<str> = []
+    for i in 0..keys.len() { names.push(keys[i].clone()) }
+    let fields: Vec<FormField> = []
+    let questions: Vec<(u64, std.json.Value)> = []
+    let message = (loose.string_at(params, "message") ?? "").trim().clone()
+    for i in 0..keys.len() {
+        let id = names[i].clone()
+        if is_other(id, values[i], names) { continue }
+        if fields.len() == MOST_FIELDS { return .None }
+        let field = field_of(id, values[i])?
+        field.required = needed.contains(id)
+        let other = "${id}_other"
+        if (field.kind is .One | .Many) && config_core.one_of(other, names) { field.required = field.required || needed.contains(other); field.other = .Some(other) }
+        let number = question_number(id)
+        let words = first_words([loose.string_at(values[i], "title") ?? "", loose.string_at(values[i], "description") ?? "", message.clone(), id.clone()])
+        // The message of `ask_question` only says how many questions there are.
+        if number.is_none() && fields.is_empty() && message != "" && message != words { words = "${message}\n\n${words}" }
+        let q = std.json.object()
+        q.push("id", loose.text(id))
+        q.push("question", loose.text(words))
+        if field.kind is .Many { q.push("multiSelect", loose.flag(true)) }
+        if !field.choices.is_empty() { q.push("options", loose.list(shown_choices(field, values[i]))) }
+        questions.push((number ?? i, q.finish()))
+        fields.push(field)
+    }
+    if fields.is_empty() { return .None }
+    // The keys come sorted as text, with `q10` before `q2`.
+    questions.sort_by_key { q => q.0 }
+    .Some(Form { questions: loose.object([("questions", loose.list([q.clone() for (_, q) in questions]))]), fields })
+}
+
+/// The answer to the request, from `{"answers": {"<id>": {"answers": ["…"]}}}`.
+pub fn Form.answer(f: Form, said: std.json.Value) -> std.json.Value {
+    let answers = loose.value_at(said, "answers") ?? .Null
+    let content = std.json.object()
+    let count: u64 = 0
+    for field in f.fields {
+        let words = std.text.join([a.as_str() ?? "" for a in loose.items_of(loose.value_at(loose.value_at(answers, field.id) ?? .Null, "answers") ?? .Null)], "\n").trim().clone()
+        let found = if words == "" { [] } else { field.read(words) ?? { return not_answered() } }
+        if found.is_empty() && field.required { return not_answered() }
+        for (key, value) in found { content.push(key, value.clone()); count += 1 }
+    }
+    if count == 0 { return not_answered() }
+    loose.object([("action", loose.text("accept")), ("content", content.finish())])
+}
+
+/// The user doesn't want to answer, or we can't show the question. The turn goes on without it.
+pub fn not_answered() -> std.json.Value { loose.object([("action", loose.text("decline"))]) }
+
+/// The turn ends before there is an answer.
+pub fn form_cancelled() -> std.json.Value { loose.object([("action", loose.text("cancel"))]) }
+
+priv fn question_number(id: str) -> Option<u64> {
+    if !id.starts_with("q") { return .None }
+    let n: Option<u64> = try std.num.parse_u64(id[1..])
+    n
+}
+
+priv fn first_words(all: [str]) -> str {
+    for s in all { if s.trim() != "" { return s.trim().clone() } }
+    ""
+}
+
+priv fn is_other(id: str, v: std.json.Value, keys: [str]) -> bool {
+    id.ends_with("_other") && loose.string_at(v, "type") == .Some("string") && config_core.one_of(id[..id.len() - "_other".len()], keys)
+}
+
+priv fn field_of(id: str, v: std.json.Value) -> Option<FormField> {
+    let sort = loose.string_at(v, "type") ?? "string"
+    match sort {
+        "string" => {
+            let found = choices_in(v)?
+            .Some(FormField { id: id.clone(), kind: if found.is_empty() { .Words } else { .One }, choices: found })
+        }
+        "array" => {
+            let found = choices_in(loose.value_at(v, "items") ?? .Null)?
+            if found.is_empty() { .None } else { .Some(FormField { id: id.clone(), kind: .Many, choices: found }) }
+        }
+        "boolean" => .Some(FormField { id: id.clone(), kind: .One, choices: [("Yes", loose.flag(true)), ("No", loose.flag(false))] })
+        "integer" | "number" => .Some(FormField { id: id.clone(), kind: .Number { whole: sort == "integer" } })
+        _ => .None
+    }
+}
+
+/// Empty if there are none, and None if we don't understand them. Two that look the same get a number.
+priv fn choices_in(v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    let out: Vec<(str, std.json.Value)> = []
+    let seen: Set<str> = Set.new()
+    for entry in entries_of(v) {
+        let value = if entry is .Str { .. } { entry.clone() } else { loose.value_at(entry, "const")? }
+        let raw = value.as_str()?
+        let label = first_words([loose.string_at(entry, "title") ?? "", raw, "\"$raw\""])
+        if !seen.insert(label.clone()) {
+            label = "$label (${out.len() + 1})"
+            if !seen.insert(label.clone()) { return .None }
+        }
+        out.push((label, value))
+    }
+    if out.len() > MOST_CHOICES { .None } else { .Some(out) }
+}
+
+priv fn entries_of(v: std.json.Value) -> Vec<std.json.Value> {
+    for key in ["oneOf", "anyOf", "enum"] { if loose.value_at(v, key) is .Some(list) { return [x.clone() for x in loose.items_of(list)] } }
+    []
+}
+
+priv fn shown_choices(f: FormField, v: std.json.Value) -> Vec<std.json.Value> {
+    let entries = entries_of(if f.kind is .Many { loose.value_at(v, "items") ?? .Null } else { v.clone() })
+    let out: Vec<std.json.Value> = []
+    for i in 0..f.choices.len() {
+        let o = std.json.object()
+        o.push("label", loose.text(f.choices[i].0))
+        if i < entries.len() && loose.string_at(entries[i], "description") is .Some(more) && more.trim() != "" { o.push("description", loose.text(more.trim())) }
+        out.push(o.finish())
+    }
+    out
+}
+
+/// What goes into the form for `words`. None if they don't fit.
+priv fn FormField.read(f: FormField, words: str) -> Option<Vec<(str, std.json.Value)>> {
+    match f.kind {
+        .Words => .Some([(f.id.clone(), loose.text(words))])
+        .Number { whole } => {
+            let n = std.json.Value.parse(words) catch { std.json.Bad { .. } => return .None }
+            let value = n.as_f64()?
+            if whole && value != std.f64.floor(value) { return .None }
+            .Some([(f.id.clone(), n)])
+        }
+        .One => {
+            if f.choice(words) is .Some(value) { return .Some([(f.id.clone(), value)]) }
+            let other = f.other.clone()?
+            .Some([(other, loose.text(words))])
+        }
+        .Many => {
+            let picked: Vec<std.json.Value> = []
+            let rest: Vec<str> = []
+            if f.choice(words) is .Some(value) { picked.push(value) } else {
+                for line in words.split("\n") {
+                    if f.choice(line) is .Some(value) { if !picked.contains(value) { picked.push(value) }; continue }
+                    for part in line.split(",") {
+                        if part.trim() == "" { continue }
+                        if f.choice(part) is .Some(value) { if !picked.contains(value) { picked.push(value) } } else { rest.push(part.trim().clone()) }
+                    }
+                }
+            }
+            let out: Vec<(str, std.json.Value)> = []
+            if !picked.is_empty() { out.push((f.id.clone(), loose.list(picked))) }
+            if !rest.is_empty() { out.push((f.other.clone()?, loose.text(std.text.join(rest, ", ")))) }
+            .Some(out)
+        }
+    }
+}
+
+priv fn FormField.choice(f: FormField, words: str) -> Option<std.json.Value> {
+    for (label, value) in f.choices { if std.text.eq_ignore_ascii_case(label, words.trim()) { return .Some(value.clone()) } }
+    .None
+}

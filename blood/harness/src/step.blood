@@ -2,7 +2,8 @@
 /// A completed step and every tool answer go into the same bounded, replayable transcript.
 namespace harness
 
-pub bundle Runtime = { Disk, tools.Effects, agent_program.HostTools, agent_program.RunningTurn, providers.CodexServers, std.tasks.Tasks, model_http.Tls, model_http.Connections }
+pub bundle Services = { Disk, tools.Effects, std.tasks.Tasks, model_http.Tls, model_http.Connections }
+pub bundle Runtime = { Services, providers.CodexServers }
 
 /// Delivery is scoped to one connection. A disconnect or a blocked writer ends the step.
 pub shareable service Delivery { fn publish(method: str, frame: str) -> bool; }
@@ -37,7 +38,7 @@ fn Collected.keep(mut state: Collected, n: protocol.Notice) {
     }
 }
 
-priv fn Collected.emit(mut state: Collected, notices: [protocol.Notice]) needs { Delivery } {
+fn Collected.emit(mut state: Collected, notices: [protocol.Notice]) needs { Delivery } {
     for n in notices {
         if state.remaining == 0 { break }
         let next = protocol.announce(n)
@@ -66,7 +67,7 @@ fn Stop.of_call(e: inference.CallError) -> Stop {
 
 fn Stop.of_fault(f: protocol.Fault) -> Stop {
     let (said,_) = clip_text(runtime_core.redact_secrets(f.message),2000)
-    Stop { message: said, code: if f.code == protocol.error_codes.INTERNAL_ERROR { "internal_error" } else { "validation_failed" } }
+    Stop { message: said, code: if f.code == protocol.error_codes.INTERNAL_ERROR.to_i64() { "internal_error" } else { "validation_failed" } }
 }
 
 priv fn Stop.of_steps(limit: u64) -> Stop {
@@ -261,6 +262,8 @@ priv fn converse(
     // This also limits what can be appended to a single revision if every tool returns
     // its maximum-sized answer in every round.
     let budget: u64 = 16_777_216
+    let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
+    defer drop_heard(move heard)
     let stop: Option<Stop> = .None
     let full = Stop { message: "This turn is too long to continue. Send another message to go on." }
     for round in 1..(rounds+1) {
@@ -277,13 +280,14 @@ priv fn converse(
             messages: compact.view(messages.view_of()), continuation: state.continuation.clone(), policy: plan.policy,
             system_prompt: prompt.clone(), notes: state.notes.clone() ?? inference.ModelNotes {}, options: options.clone(),
         }
-        attach(turn,mut request,j.no_tools)
+        attach(turn,ctx,mut request,j.no_tools)
         if state.refused_search || state.refused_code {
             request = request.without_refused(inference.RefusedTools { search: state.refused_search, code: state.refused_code })
         }
-        let answer = provide { Events(sink.share()), Bridge(turn,j.no_tools) } {
+        let answer = provide { Events(sink.share()), Bridge(turn,ctx,j.no_tools), Steered(home,j,sink,heard) } {
             try providers.step(spec, request, plan.catalog, model_http.ProxySettings.none(), mut aws, auth.programs)
         }
+        add_taken(mut budget,mut messages,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
         if answer is .Err(e) && compact.overflow(e) && compact.recover(messages.view_of()) && round < rounds {
             state.continuation = .None
             continue
@@ -313,7 +317,7 @@ priv fn converse(
         let more = step.message.provider_meta.extra.get_cloned(inference.GOES_ON_KEY) == .Some(std.json.Value.Bool { value: true })
         if calls.is_empty() && !more && !turn.pending() {
             if round == rounds { success = true; break }
-            let more_input = accept_steering(home,j,mut budget,mut messages,sink) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
+            let more_input = accept_steering(home,j,mut budget,mut messages,sink,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
             if !more_input { success = true; break }
             continue
         }
@@ -333,7 +337,9 @@ priv fn converse(
         if !continuation_only(messages.view_of()) {
             stats.update()?
             if stats.costs.is_over() { stop = .Some(Stop.of_budget(stats.costs.budget_status())); break }
-            if compact.observe(step.usage.prompt_tokens,messages.view_of()) {
+            // Antigravity keeps the conversation itself, and its terms don't allow its sign-in for a call like this.
+            let keeps_own = d.provider is .AntigravityAcp && auth.key.is_none()
+            if !keeps_own && compact.observe(step.usage.prompt_tokens,messages.view_of()) {
                 let through = messages.len()
                 let handoff = inference.StepRequest {
                     model: at.model.clone(), turn_id: j.id.clone(), base_url: auth.url.clone(), api_key: auth.key.clone(),
@@ -351,7 +357,7 @@ priv fn converse(
                 } else { .None }
                 if compact.collect(through,generated) { state.continuation = .None }
             }
-            let _ = accept_steering(home,j,mut budget,mut messages,sink) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
+            let _ = accept_steering(home,j,mut budget,mut messages,sink,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
         }
     }
     if stop is .Some(why) && !tool_core.Host.cancelled() { sink.with_mutex { mut s => s.last_words(why) } }
@@ -372,37 +378,6 @@ priv fn converse(
         messages: fresh, text, success, memory_cursor,
         interrupted: tool_core.Host.cancelled(), usage: .Some(stats.costs.snapshot()), runtime: .Some(state),
     }
-}
-
-/// Consume a steer only between steps. Keep it out of the permission channel, bind
-/// references to this session and remove newly staged files if delivery fails.
-priv fn accept_steering(
-    home: Home, job: Job, mut budget: u64, mut messages: Vec<inference.Message>,
-    sink: std.sync.Shared<std.sync.Mutex<Collected>>,
-) -> bool needs { Disk, tool_files.FileSys, Delivery, SteeringInput } fails { protocol.Fault } {
-    let .Some(s) = SteeringInput.steering() else { return false }
-    if s.id.is_empty() || s.id.len() > 512 || s.text.len() > 262_144 { fail invalid("Invalid steer request.") }
-    let source = s.payload ?? protocol.TurnSteerParams {
-        thread_id: job.record.session_id.clone(), turn_id: .Some(job.id.clone()), input: .Text(s.text.clone()),
-        references: .None, client_message_id: s.message_id.clone(),
-    }
-    if source.thread_id != job.record.session_id || source.turn_id != .Some(job.id.clone()) || source.client_message_id != s.message_id {
-        fail invalid("The turn does not own this instruction.")
-    }
-    let input = decode_steer(source.input)?.with_references(source.references)?
-    let prepared = prepare_input_at(home,job.record.data,input,s.message_id ?? s.id)?
-    let bytes = wire.encode<inference.Message>(prepared.user).len()
-    if bytes > budget { prepared.discard(); fail invalid("The input is too large for this turn.") }
-    let item = steer_item(source,prepared.user,job.id,s.id)
-    let notices = user_notices(source.thread_id,job.id,item)
-    let accepted = sink.with_mutex { mut state =>
-        state.emit(notices.view_of())
-        state.remaining != 0
-    }
-    if !accepted { prepared.discard(); fail invalid("The event channel closed.") }
-    budget -= bytes
-    messages.push(prepared.user.clone())
-    true
 }
 
 /// Close the item the provider announced. For nested calls, echo the attribution on the tool
@@ -430,9 +405,3 @@ priv fn answer_tool(
     reply
 }
 
-/// For embeddings of Cowork without an interactive native host.
-pub layer DenyNativeTools: agent_program.HostTools {
-    fn run(_name: str, _arguments: std.json.Value) -> agent_program.ToolOutput { agent_program.ToolOutput.failed("Program tools disabled") }
-    fn approves(_method: str, _params: std.json.Value) -> bool { false }
-    fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { .Null }
-}

@@ -249,7 +249,7 @@ priv fn fitted(mut v: ui.View<Msg>, whole: str, face: ui.Font, room: f32) -> str
 }
 
 /// A word that is a button.
-priv fn quiet(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
+fn quiet(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
     let style = v.style(ui.Style {
         color: .Some(p.text), font: font(13.0,0), text_trim: .Cap, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed),
         radius: 6.0, pad: ui.Insets.xy(6.0,0.0), bg: .Some(ui.Color.clear()),
@@ -258,7 +258,7 @@ priv fn quiet(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg
 }
 
 /// A round button. The strong one is for sending.
-priv fn round(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, strong: bool, move msg: Msg, on: bool) {
+fn round(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, strong: bool, move msg: Msg, on: bool) {
     let filled = strong && on
     let base = if filled { p.strong } else { p.tint(p.text,0.07) }
     let hover = if filled { p.strong_hover } else { p.tint(p.text,0.13) }
@@ -288,7 +288,7 @@ priv fn composer_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
         let style = v.style(ui.Style { bg: .Some(p.soft), radius: 10.0 })
         v.row("banner-steer",ui.Box { max_w: 768.0, h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,0.0), style }) { mut v =>
             caption(mut v,"state",if m.accepted { "Steering…" } else { "Sending…" },p.accent,13.0,0,false)
-            caption(mut v,"text",one_line(shorten(m.text,300)),p.text,14.0,0,true)
+            caption(mut v,"text",one_line(shorten(sent_parts(m.text).text,300)),p.text,14.0,0,true)
             if s.chat.steers.len() > 1 { badge(mut v,p,"more","+${s.chat.steers.len()-1}") }
         }
         return

@@ -38,6 +38,9 @@ fn provider_settings(
     }
     if edits && !ProviderLogins.begin_edit() { fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "A provider settings change is in progress.") }
     defer { if edits { ProviderLogins.end_edit() } }
+    // Codex reads its login and its connectors only when it starts.
+    let changes_codex = edits || request is .ProviderAuthCallback(_) | .ConnectorsOpenaiNativeSetEnabled(_)
+    defer { if changes_codex { providers.CodexPool.end_all() } }
     if profile.saved.is_some() { fail provider_disabled() }
     provider_store(home, paths, cwd)?
     let specs = provider_specs()?

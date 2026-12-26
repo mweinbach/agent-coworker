@@ -134,6 +134,18 @@ test "Claude's questions get the user's answers" {
     assert q.rule(inference.StepRequest { model: "m", turn_id: "t", allowed_tools: .Some(["read"]) }) is .Refused { .. }
 }
 
+test "with Cowork's shell, Claude Code doesn't have its own" {
+    let bash = inference.ToolDefinition { name: "bash", description: "Runs a command", parameters: loose.object([]) }
+    let r = inference.StepRequest { model: "m", turn_id: "t", tools: [bash], allowed_tools: .Some(["bash", "read"]) }
+    assert offered_tools(r).is_empty() && tools_for(r) is .Some(own) && own.contains("Bash")
+    r.options.insert(inference.OWN_SHELL_OPTION.clone(), loose.flag(true))
+    assert offered_tools(r).len() == 1 && tools_for(r) is .Some(left) && !left.contains("Bash") && left.contains("Read")
+    let input = r#"{"command":"ls"}"#
+    assert asks("Bash", input)?.rule(r) is .Refused { why } && why.contains("mcp__cowork__bash")
+    let ours = Question { id: "q1", body: std.json.Value.parse(r#"{"subtype":"can_use_tool","tool_name":"mcp__cowork__bash","tool_use_id":"c1","input":{"command":"ls"}}"#)? }
+    assert ours.rule(r) is .Ours
+}
+
 test "Claude Code can look for hidden tools" {
     let r = inference.StepRequest { model: "m", turn_id: "t", allowed_tools: .Some(["read", "mcp__a__b"]) }
     assert tools_for(r) == .Some(["Read", "NotebookRead", "LS"])

@@ -103,7 +103,7 @@ priv fn close_launch(move seed: Launch) {
 }
 
 fn serve_all(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
-    roots: Roots, managed: bool) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects, DesktopDevices, AgentPool } {
+    roots: Roots, managed: bool) needs { Socket, TurnRuntime, MoveSys, RuntimeSettings, ProviderEffects, DesktopDevices, AgentPool } {
     let queue = std.sync.Channel.new<WorkspaceCommand>(16)
     defer std.sync.Channel.close_drain(move queue) { move cmd => discard_control(move cmd) }
     scope {
@@ -126,7 +126,7 @@ fn serve_all(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std
 /// The catalog is small and operations are serialized at a single owner. Stop joins before
 /// returning, so there is no interval when both revisions of the same root can run tools.
 priv fn supervise(state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>, roots: Roots,
-    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects } {
+    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, TurnRuntime, MoveSys, RuntimeSettings, ProviderEffects } {
     let launches = std.sync.Channel.new<Launch>(1)
     defer std.sync.Channel.close_drain(move launches) { move seed => close_launch(move seed) }
     let ready = std.sync.Channel.new<str>(1)
@@ -199,7 +199,7 @@ priv fn stop_server(move s: LiveServer) needs { std.tasks.Tasks } {
 }
 
 priv fn run_secondary(move seed: Launch, ready: std.sync.Channel<str>,
-    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects } {
+    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, TurnRuntime, MoveSys, RuntimeSettings, ProviderEffects } {
     let Launch { project, home, stop } = move seed
     defer std.sync.Channel.release(move stop)
     let .Some(token) = fresh_token() else { let _ = ready.try_send(""); return }
@@ -274,7 +274,7 @@ priv fn control(action: str, p: Control, state: Listener, roots: Roots, mut acti
 /// Each listener owns its agents. A receiver, cancellation or workspace shutdown ends
 /// only this pool. Joining it before teardown keeps approvals in their original project.
 priv fn serve_project(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
-    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects, DesktopDevices, AgentPool } {
+    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, TurnRuntime, MoveSys, RuntimeSettings, ProviderEffects, DesktopDevices, AgentPool } {
     scope {
         let jobs = fork { agent_workers(state.home,peers) }
         l.serve_pool { mut c => handle(mut c,state,peers,queue) }

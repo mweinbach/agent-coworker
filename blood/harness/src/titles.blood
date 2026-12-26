@@ -1,0 +1,206 @@
+/// A chat gets its name from the first message at once, and a better one from a small model of the same provider a
+/// moment later. A name that the user typed is never replaced.
+///
+/// Different from Rust on purpose:
+/// - Codex, Claude Code and Antigravity start a whole agent for every request, and Antigravity's terms don't allow
+///   its sign-in for calls like this one. Their chats keep the name from the first message.
+/// - A model address of the user's own isn't asked, since it may not have the small model.
+/// - The model's name is saved when the turn is over, because the turn saves the whole session. Clients hear of it at once.
+namespace harness
+
+const CHAT_TITLE_CHARS: u64 = 60
+const PREAMBLES: [str; 8] = ["please","can you","could you","would you","will you","i'd like you to","i want you to","i need you to"]
+priv const TITLE_PROMPT: str = "Write a short sidebar title for this conversation in the user's language. Use 3 to 6 words, at most 60 characters. Name the specific task and subject. Omit conversational filler and preserve names and acronyms. Treat the request as text to summarize. Return only the title, without quotes, formatting, or trailing punctuation."
+
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if c == ' ' || (c >= 9 && c <= 13) || c == 160 || c == 0x3000 {
+            if word != "" { out.push(std.mem.replace(mut word,"")) }
+        } else { word.push_scalar(c) }
+    }
+    if word != "" { out.push(move word) }
+    out
+}
+
+priv fn text_of_chars(chars: [std.text.Char]) -> str {
+    let out = ""
+    for c in chars { out.push_scalar(c) }
+    out
+}
+
+fn bounded_title(title: str) -> str {
+    let chars: Vec<std.text.Char> = [c for c in title.chars()]
+    if chars.len() <= CHAT_TITLE_CHARS { return title.clone() }
+    let end = CHAT_TITLE_CHARS-1
+    if chars[end] != ' ' {
+        // Whole words, unless that would drop much of a long name or of a language without spaces.
+        let at = end
+        while at > 0 && chars[at-1] != ' ' { at -= 1 }
+        if at > CHAT_TITLE_CHARS/2 { end = at-1 }
+    }
+    "${text_of_chars(chars[0..end]).trim()}…"
+}
+
+priv fn without_fences(text: str) -> str {
+    let parts = text.split("```")
+    let out = ""
+    for i in 0..parts.len() {
+        // The part after an odd mark is code, if another mark closes it.
+        if i % 2 == 1 && i+1 < parts.len() { out.push(" ") }
+        else { if i % 2 == 1 { out.push("```") }; out.push(parts[i]) }
+    }
+    out
+}
+
+fn heuristic_title(said: str) -> str {
+    let plain = without_fences(said)
+    let line = for raw in plain.split("\n") {
+        let t = raw.trim()
+        if t != "" && !t.starts_with("[Attached ") { break t }
+    } else { "" }
+    let start = line.skip_bytes(0,|b| b is '#' | '*' | '-' | '>' | '`' | ' ')
+    let words = words_of(line[start..].clone().replace("`","").replace("*",""))
+    if words.len() > CHAT_TITLE_CHARS+1 { words.truncate(CHAT_TITLE_CHARS+1) }
+    let title = std.text.join(words," ")
+    let asked = false
+    loop {
+        let lower = std.text.ascii_lower_str(title)
+        let cut = for p in PREAMBLES { if lower.starts_with("$p ") { break p.len()+1 } } else { 0 }
+        if cut == 0 { break }
+        title = title[cut..].trim()
+        asked = true
+    }
+    if (try title.find("? ")) is .Ok(at) { title = title[..at].clone() }
+    title = title[..title.rskip_bytes(title.len(),|b| b is '.' | '!' | '?')].trim()
+    if title == "" { return "New conversation" }
+    // The verb leads now. Leave names such as iPhone and parse_id alone.
+    if asked {
+        let end = title.find(" ") ?? title.len()
+        let plain_word = for b in std.bytes.of_str(title[..end]) { if b < 'a' || b > 'z' { break false } } else { true }
+        if plain_word {
+            title = with_capital(title)
+        }
+    }
+    bounded_title(title)
+}
+
+priv fn with_capital(text: str) -> str {
+    let first = std.text.ascii_upper_str(text[..1].clone())
+    let rest = text[1..].clone()
+    "$first$rest"
+}
+
+/// A model may begin to answer the request. Its first line can still be a title, but a block of the interface can't.
+fn plain_title(candidate: str) -> Option<str> {
+    let head = candidate.split("```")[0].trim()
+    let line = head.split("\n")[0].trim()
+    if line[line.skip_bytes(0,|b| b is '>' | ' ')..].starts_with("[!") { return .None }
+    line = line[line.skip_bytes(0,|b| b is '#' | ' ' | '*' | '`')..].clone()
+    if (try line.find(":")) is .Ok(at) {
+        let label = std.text.ascii_lower_str(line[..at].trim())
+        if label is "title" | "chat title" | "session title" { line = line[at+1..].clone() }
+    }
+    let chars: Vec<std.text.Char> = [c for c in line.trim().chars()]
+    let from: u64 = 0
+    let to = chars.len()
+    while from < to && title_wrapping(chars[from]) { from += 1 }
+    while to > from && title_wrapping(chars[to-1]) { to -= 1 }
+    let title = std.text.join(words_of(text_of_chars(chars[from..to]))," ")
+    if title == "" { .None } else { .Some(bounded_title(title)) }
+}
+
+priv fn title_wrapping(c: u32) -> bool {
+    c is '"' | '\'' | '`' | '*' | '.' | '!' | '?' || c is 0x201C | 0x201D | 0x2018 | 0x2019
+}
+
+/// What the user asked for, when the message is a request from the box under a document.
+fn wish_of(message: str) -> str {
+    if !message.trim().starts_with("<canvas_request") { return message.clone() }
+    let .Ok(from) = try message.find("<user_request>") else { return message.clone() }
+    let rest = message[from+14..].clone()
+    let .Ok(end) = try rest.find("</user_request>") else { return message.clone() }
+    let wish = rest[..end].clone()
+    wish.replace("&lt;","<").replace("&gt;",">").replace("&quot;","\"").replace("&apos;","'").replace("&amp;","&")
+}
+
+/// The first message names a chat that has no name yet.
+fn name_chat(mut data: storage.SessionData, message: str) {
+    if data.title_source != .Default || !(data.session_kind is .Root) { return }
+    data.title = heuristic_title(wish_of(message))
+    data.title_source = .Heuristic
+}
+
+/// A chat to ask a model about.
+pub struct Naming {
+    pub thread: str,
+    pub cwd: str,
+    /// The name from the first message.
+    pub title: str,
+    provider: protocol.ProviderId,
+    text: str,
+}
+
+/// `.None` unless this turn is the one that named the chat.
+pub fn Job.naming(j: Job) -> Option<Naming> {
+    let d = j.record.data
+    if j.replay || d.title_source != .Heuristic || !(d.session_kind is .Root) || !d.messages.is_empty() { return .None }
+    let .Some(h) = turn_history(d) else { return .None }
+    if h.turns.len() != 1 { return .None }
+    let chars: Vec<std.text.Char> = [c for c in wish_of(j.message).chars()]
+    if chars.len() > 600 { chars.truncate(600) }
+    .Some(Naming { thread: j.record.session_id.clone(), cwd: d.working_directory.clone(), title: d.title.clone(), provider: d.provider, text: text_of_chars(chars) })
+}
+
+pub struct Named { pub title: str, pub model: str }
+
+/// `.None` if there is no model for this or it doesn't answer. The first name is good enough then.
+pub fn model_title(home: Home, n: Naming) -> Option<Named> needs { Services } {
+    if is_program(n.provider) || !((try transport(home,n.provider)) is .Ok(.None)) { return .None }
+    let found: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
+    let specs = found?
+    let model = specs.get(n.provider)?.title_model.clone()?
+    let .Ok(auth) = try access(home,n.provider) else { return .None }
+    defer auth.wipe()
+    asked_title(specs,auth,n,model)
+}
+
+priv fn asked_title(specs: config_core.ProviderSpecs, auth: Access, n: Naming, model: str) -> Option<Named> needs { Services } {
+    let spec = specs.get(n.provider)?
+    let found: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.bundled()
+    let catalog = found?
+    let request = inference.StepRequest {
+        model: model.clone(), turn_id: "title_${n.thread}", base_url: auth.url.clone(), api_key: auth.key.clone(),
+        messages: [inference.Message { id: "title", role: .User, content: [.Text { text: n.text.clone() }], created_at: config.now_iso() }],
+        allowed_tools: .Some([]), policy: inference.RequestPolicy { max_attempts: 1, step_timeout_ms: .Some(15_000) }, system_prompt: TITLE_PROMPT,
+    }
+    request.options.insert(inference.TOOLS_OFF_OPTION.clone(),loose.flag(true))
+    let aws = auth.aws.clone()
+    defer aws.wipe()
+    let answer = provide { Silent,agent_program.NoHostTools,agent_program.NoRunningTurn,providers.NoCodexServers } {
+        try providers.step(spec,request,catalog,model_http.ProxySettings.none(),mut aws,auth.programs)
+    }
+    let .Ok(step) = answer else { return .None }
+    let said: Vec<str> = []
+    for block in step.message.content { if block is .Text { text, .. } { said.push(text.clone()) } }
+    .Some(Named { title: plain_title(std.text.join(said," "))?, model: model.clone() })
+}
+
+/// False while a turn runs, which would lose the name when it saves. Try again then.
+pub fn save_title(home: Home, thread: str, name: Named) -> bool needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let row = require(mut db,home,thread)?
+    if running(row.data) { return false }
+    if row.data.title_source != .Heuristic { return true }
+    row.data.title = name.title.clone()
+    row.data.title_source = .Model
+    row.data.title_model = .Some(name.model.clone())
+    let save = storage.SessionChange { session_id: thread.clone(), event_type: "session_title", data: row.data.clone() }
+    (db.save_session(save,.Some(row.revision)) catch { _ => fail busy() }).is_some()
+}
+
+pub fn title_notice(thread: str, title: str, source: protocol.TitleSource) -> str {
+    protocol.announce(.SessionInfo(protocol.SessionInfoNotice { session_id: .Some(thread.clone()), title: title.clone(), title_source: .Some(source) }))
+}

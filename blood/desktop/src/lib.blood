@@ -142,6 +142,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.launch = std.enc.hex_str(nonce.view_of())
     s.restore_preferences()
     s.allow_from_options()
+    s.recall_allowed()
     if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
     s.pages.zone = time_zone()
     s.prepare_project(folder,explicit)

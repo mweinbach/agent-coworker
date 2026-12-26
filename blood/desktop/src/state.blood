@@ -26,6 +26,7 @@ struct State {
     previous_exit_unclean: bool = false,
     collector: Marker = .Disabled,
     persist_projects: bool = true,
+    allowed: Allowed = Allowed {},
     auto_start: bool = true,
     choosing_first_project: bool = false,
     setup: Setup = Setup {},

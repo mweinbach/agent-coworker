@@ -122,8 +122,8 @@ priv fn ask_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room: f32
     let ask = d.asks[d.step]
     let count = d.asks.len()
     v.row("head",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 20.0 } }) { mut v =>
-        symbol(mut v,"icon","message-square",14.0,p.dim)
-        caption(mut v,"title",if count > 1 { "Question ${d.step+1} of $count" } else { "Needs input" },p.dim,14.0,1,true)
+        symbol(mut v,"icon",if ask.secret { "lock" } else { "message-square" },14.0,p.dim)
+        caption(mut v,"title",if count > 1 { "Question ${d.step+1} of $count" } else if ask.secret { "Password needed" } else { "Needs input" },p.dim,14.0,1,true)
         position(s,mut v,p)
     }
     if ask.header != "" { set_text(mut v,"header",ask.header,Type { size: 13.0, height: 18.0, ink: p.dim },room) }
@@ -140,13 +140,14 @@ priv fn ask_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room: f32
         bg: .Some(p.soft), radius: 8.0, color: .Some(if s.answer.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent),
         pad: ui.Insets.xy(10.0,4.0), font: font(14.0,0),
     })
-    v.field("answer",if ask.options.is_empty() { "Type your answer…" } else { "Or type a custom answer…" },s.answer.value,ui.FieldSpec { style: look },answer_field)
+    if ask.secret { secret_field(s,mut v,p,SECRET_ANSWER,"Password",room) }
+    else { v.field("answer",if ask.options.is_empty() { "Type your answer…" } else { "Or type a custom answer…" },s.answer.value,ui.FieldSpec { style: look },answer_field) }
     if ready { v.on_key(.Enter,ui.Mods {},.Answer(d.ticket,if last { .Send } else { .Next })) }
     v.row("actions",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         if d.step > 0 { action(mut v,p,"back","Back",.Muted,.Answer(d.ticket,.Back),.Small) }
         v.space()
         action(mut v,p,"skip","Skip",.Soft,.Answer(d.ticket,.Skip),.Small)
-        let word = if last { "Send" } else { "Next" }
+        let word = if ask.secret { "Unlock" } else if last { "Send" } else { "Next" }
         if ready { action(mut v,p,"next",word,.Primary,.Answer(d.ticket,if last { .Send } else { .Next }),.Small) } else { action_off(mut v,p,"next",word) }
     }
 }

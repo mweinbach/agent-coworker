@@ -1,0 +1,275 @@
+/// What a server started with --allow-downloads gets by itself: the managed runtime, the agent
+/// programs and newer facts about models.
+///
+/// Different from Rust on purpose:
+/// - It takes a grant of the process that starts Cowork. No workspace, request or setting has one.
+///   `COWORK_DISABLE_RUNTIME=1`, `COWORK_RUNTIME_ALLOW_NETWORK=0` and `COWORK_MODELS_DEV_REFRESH=0`
+///   still turn off a part of it.
+/// - Programs are only for providers that the supervisor enabled. A program that it selected wins.
+/// - Nothing in an approved workspace can be found as a program, whichever workspace asks.
+/// - What was found or installed runs with Cowork's own home and gets no variable of the user.
+/// - Codex is only ever found, never installed. So it is in Rust.
+/// - After a start we look for programs, but a big download waits for the first turn that needs it
+///   or for a click in the settings.
+namespace server
+
+/// Where to look for agent programs, and how to install them.
+pub struct AgentFinder {
+    setup: agent_runtimes.Setup,
+    /// Only what says where programs are. It is never given to a turn.
+    env: std.sys.EnvMap,
+    /// All approved workspaces. No program from in there runs.
+    off_limits: Vec<str>,
+    version: str,
+}
+
+priv const CARE_FIRST_NS: u64 = 2_000_000_000
+/// models.dev is asked at most once a day, see [[providers.refresh_models_dev]].
+priv const CARE_EVERY_NS: u64 = 4 * 3_600 * 1_000_000_000
+
+/// Call this before the server starts to serve. It captures no login, key or proxy.
+fn agent_finder(roots: Roots, home: str, version: str) -> Option<AgentFinder> needs { std.sys.Env, std.sys.Fs } {
+    let setup: Option<agent_runtimes.Setup> = try agent_runtimes.Setup.of_host(home,std.sys.EnvMap.empty())
+    let setup = setup?
+    let env = std.sys.EnvMap.empty()
+    for name in ["HOME", "USERPROFILE", "PATH", "PNPM_HOME", "LOCALAPPDATA", "APPDATA", "TMPDIR", "TEMP", "TMP", "LANG", "PATHEXT", "SystemRoot"] {
+        if std.sys.Env.var(name) is .Some(value) { env = runtime_core.with(env,name,value) }
+    }
+    let off_limits = [w.path.clone() for w in roots.projects]
+    off_limits.push(roots.primary.path.clone())
+    if roots.container is .Some(dir) { off_limits.push(dir.clone()) }
+    for (alias,_) in roots.aliases { off_limits.push(alias.clone()) }
+    .Some(AgentFinder { setup, env, off_limits, version: version.clone() })
+}
+
+/// The grant is the opt-in that the installer wants. Someone who says no keeps that.
+fn with_downloads(env: std.sys.EnvMap) -> std.sys.EnvMap {
+    if config_core.env_flag(env,"COWORK_RUNTIME_ALLOW_NETWORK") == .Some(false) { return env.clone() }
+    runtime_core.with(env,"COWORK_RUNTIME_ALLOW_NETWORK","1")
+}
+
+priv fn agent_name(id: protocol.ProviderId) -> str {
+    match id { .ClaudeSdk => "Claude Code", .CodexCli => "Codex", _ => "Antigravity" }
+}
+
+priv fn has_program(p: providers.Programs, id: protocol.ProviderId) -> bool {
+    match id {
+        .ClaudeSdk => p.claude.is_some()
+        .CodexCli => p.codex.is_some()
+        .AntigravityAcp => p.antigravity.is_some()
+        _ => false
+    }
+}
+
+/// The finder, if it's up to us to get the program of this provider.
+priv fn finder_for(home: harness.Home, id: protocol.ProviderId) -> Option<AgentFinder> needs { RuntimeSettings } {
+    if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp) { return .None }
+    let .Some(profile) = home.profile else { return .None }
+    if !profile.runtime_updates || !provider_can_call(home,profile,id) || has_program(profile.programs,id) { return .None }
+    RuntimeSettings.finder()
+}
+
+/// Whether a link could make the installer write outside Cowork's home.
+priv fn installs_at_home(root: str, id: protocol.ProviderId) -> bool needs { std.sys.Fs } {
+    let dir = config.join(root,if id is .ClaudeSdk { "claude-sdk" } else { "antigravity-acp" })
+    for name in ["current", "versions", "manifests", ".staging"] {
+        if !config.is_confined_below(root,config.join(dir,name)) { return false }
+    }
+    true
+}
+
+/// Give the profile the programs found so far. This runs nothing and doesn't wait.
+fn with_found_programs(home: harness.Home) -> harness.Home needs { RuntimeSettings, std.sys.Fs } {
+    let out = home.clone()
+    let .Some(profile) = out.profile.clone() else { return out }
+    if !profile.runtime_updates { return out }
+    let found = RuntimeSettings.programs()
+    let more = providers.Programs {}
+    if found.claude is .Some(c) && provider_can_call(home,profile,.ClaudeSdk) && trusted_program(home,c.command) { more.claude = .Some(c.clone()) }
+    if found.codex is .Some(c) && provider_can_call(home,profile,.CodexCli) && trusted_program(home,c.command) { more.codex = .Some(c.clone()) }
+    if found.antigravity is .Some(a) && provider_can_call(home,profile,.AntigravityAcp) && trusted_program(home,a.command) { more.antigravity = .Some(a.clone()) }
+    add_programs(mut profile,more)
+    out.profile = .Some(profile)
+    bind_program_workspace(mut out)
+    out
+}
+
+/// The same for a turn with this provider. This may download the program, so it can take minutes.
+/// The caller's scope can cancel it.
+fn with_agent_program(home: harness.Home, id: protocol.ProviderId) -> harness.Home
+    needs {
+        RuntimeSettings, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } fails { protocol.Fault } {
+    let .Some(finder) = finder_for(home,id) else { return home.clone() }
+    let now = with_found_programs(home)
+    if finder_for(now,id).is_none() { return now }
+    get_program(home,id,finder)?
+    let ready = with_found_programs(home)
+    if finder_for(ready,id).is_some() { fail harness.invalid("${agent_name(id)} can't run from this workspace.") }
+    ready
+}
+
+priv fn get_program(home: harness.Home, id: protocol.ProviderId, finder: AgentFinder)
+    needs {
+        RuntimeSettings, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } fails { protocol.Fault } {
+    if !(id is .CodexCli) && !installs_at_home(home.root,id) { fail provider_failed() }
+    let known = agent_runtimes.KnownVersions.none()
+    let got = try {
+        match id {
+            .ClaudeSdk => agent_runtimes.ready_claude(finder.setup,finder.env,finder.off_limits,mut known)?
+            .CodexCli => agent_runtimes.ready_codex(finder.setup,finder.env,finder.off_limits,mut known)?
+            _ => agent_runtimes.ready_antigravity(finder.setup,finder.env,finder.off_limits,mut known)?
+        }
+    } catch {
+        e => {
+            if e.kind is .Aborted { fail harness.invalid("Turn interrupted.") }
+            // How to install Codex. The others can name addresses and folders.
+            if id is .CodexCli { fail harness.invalid(e.message) }
+            fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR,"Could not download ${agent_name(id)}. Check the connection and try again, or install it on this computer.")
+        }
+    }
+    let .Some(program) = launched_program(id,got.command,got.args,home.root,finder.version) else { fail provider_failed() }
+    RuntimeSettings.add_found(program)
+}
+
+/// Status and updates of a program that is up to us. None if the supervisor selected one, or has
+/// not enabled the provider.
+fn managed_agent_route(home: harness.Home, request: protocol.Request) -> Option<protocol.Reply> needs { ProviderEffects, RuntimeSettings } fails { protocol.Fault } {
+    let (id,cwd,action) = match request {
+        .ProviderRuntimeStatus(p) => (p.provider,p.cwd.clone(),RuntimeAction.Status { latest: p.check_latest ?? false })
+        .ProviderRuntimeUpdate(p) => (p.provider,p.cwd.clone(),RuntimeAction.Update { force: p.force ?? false })
+        .ProviderCodexAppServerStatus(p) => (protocol.ProviderId.CodexCli,p.cwd.clone(),RuntimeAction.Status { latest: false })
+        .ProviderCodexAppServerUpdate(p) => (protocol.ProviderId.CodexCli,p.cwd.clone(),RuntimeAction.Update { force: false })
+        _ => return .None
+    }
+    let .Some(finder) = finder_for(home,id) else { return .None }
+    harness.check_scope(home,cwd)?
+    let status = agent_status(home,id,action,finder)?
+    .Some(match request {
+        .ProviderRuntimeStatus(_) => .ProviderRuntimeStatus(protocol.ProviderStatusResult { provider: id, status })
+        .ProviderRuntimeUpdate(_) => .ProviderRuntimeUpdate(protocol.ProviderStatusResult { provider: id, status })
+        .ProviderCodexAppServerStatus(_) => .ProviderCodexAppServerStatus(protocol.StatusResult { status })
+        _ => .ProviderCodexAppServerUpdate(protocol.StatusResult { status })
+    })
+}
+
+priv fn agent_status(home: harness.Home, id: protocol.ProviderId, action: RuntimeAction, finder: AgentFinder) -> protocol.CodexStatus
+    needs { ProviderEffects, RuntimeSettings } fails { protocol.Fault } {
+    if !(id is .CodexCli) && !installs_at_home(home.root,id) { fail provider_failed() }
+    let known = agent_runtimes.KnownVersions.none()
+    let (setup,env,roots) = (finder.setup.clone(),finder.env.clone(),finder.off_limits.clone())
+    if action is .Update { force } {
+        let done = try {
+            match id {
+                .ClaudeSdk => { let _ = agent_runtimes.update_claude(setup,env,roots,mut known,force)? }
+                .AntigravityAcp => { let _ = agent_runtimes.update_antigravity(setup,env,roots,mut known,force)? }
+                _ => {}
+            }
+        }
+        if done.is_err() { fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR,"The update of ${agent_name(id)} did not complete.") }
+    } else if action is .Status { latest } && latest && id is .AntigravityAcp {
+        if (try agent_runtimes.refresh_antigravity(setup,env)).is_err() {
+            fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR,"Could not check for a newer Antigravity.")
+        }
+    }
+    let status = match id {
+        .ClaudeSdk => agent_runtimes.claude_status(setup,env,roots,mut known)
+        .CodexCli => agent_runtimes.codex_status(setup,env,roots,mut known)
+        _ => agent_runtimes.antigravity_status(setup,env,roots,mut known)
+    }
+    // It's there, so this downloads nothing big. A new version replaces the one from before.
+    if status.available { get_program(home,id,finder)? }
+    public_status(id,status,action)
+}
+
+/// Where a program is, and what it's started with, stay on the server.
+priv fn public_status(id: protocol.ProviderId, status: protocol.CodexStatus, action: RuntimeAction) -> protocol.CodexStatus {
+    let out = status.clone()
+    let version = status.version ?? ""
+    let name = "${agent_name(id)}${if version == "" { "" } else { " " }}$version"
+    out.command = .None
+    out.args = .None
+    out.managed_path = .None
+    // Without a program, Codex's own message says how to install it.
+    if status.available {
+        out.message = if status.source is .System { "Using the $name that is installed on this computer." } else { "Using $name, which Cowork keeps up to date." }
+        if status.source is .System && action is .Update { .. } { out.message = "$name is installed on this computer. Update it there." }
+    } else if !(id is .CodexCli) { out.message = "Cowork downloads $name before its first turn." }
+    out
+}
+
+/// The background work of a server that may download. It ends with its scope.
+fn look_after(home: harness.Home) needs { ProviderEffects, RuntimeSettings, std.os.Libc } {
+    if !(home.profile is .Some(profile) && profile.runtime_updates) { return }
+    scope {
+        let runtime = fork { prepare_runtime() }
+        let programs = fork { find_programs(home) }
+        let next = std.sys.Clock.now() + CARE_FIRST_NS
+        while !std.tasks.scope_cancelled() {
+            if std.sys.Clock.now() >= next {
+                refresh_facts(home)
+                learn_google(home)
+                next = std.sys.Clock.now() + CARE_EVERY_NS
+            } else if RuntimeSettings.take_wanted() { learn_google(home) }
+            std.tasks.sleep(std.time.millis(250)) catch { std.tasks.Cancelled { .. } => break }
+        }
+        runtime.join_ok()
+        programs.join_ok()
+    }
+}
+
+priv fn find_programs(home: harness.Home) needs { ProviderEffects, RuntimeSettings } {
+    for id in [protocol.ProviderId.ClaudeSdk,protocol.ProviderId.CodexCli,protocol.ProviderId.AntigravityAcp] {
+        if std.tasks.scope_cancelled() { return }
+        let .Some(finder) = finder_for(home,id) else { continue }
+        // One that fails now is looked for again before its first turn, which says why.
+        let _ = agent_status(home,id,.Status { latest: false },finder) catch { _ => continue }
+    }
+}
+
+priv layer StartupNews: runtimes.ProgressOutput needs { RuntimeSettings } {
+    fn show(p: runtime_core.Progress) {
+        RuntimeSettings.keep_startup(protocol.RuntimeStartup { ready: false, error: .None, progress: .Some(.Some(protocol.StartupProgress {
+            phase: match p.phase { .Waiting => .Waiting, .Downloading => .Downloading, .Installing => .Installing, .Ready => .Ready },
+            version: p.version.clone(), transferred_bytes: as_float(p.transferred_bytes), total_bytes: as_float(p.total_bytes), percent: as_float(p.percent),
+        })) })
+    }
+}
+
+priv fn as_float(n: Option<u64>) -> Option<f64> { if n is .Some(v) { .Some(v.to_f64()) } else { .None } }
+
+/// Install or check the runtime now, so that the first command doesn't have to wait for it. Each
+/// turn takes its own lease.
+priv fn prepare_runtime() needs { RuntimeIoWithoutHost, RuntimeSettings } {
+    let error: Option<str> = .None
+    let got = provide { StartupNews } { try runtimes.ready(RuntimeSettings.setup()) }
+    match move got {
+        .Ok(lease) => lease.release()
+        .Err(e) => if !(e.kind is .Disabled | .NetworkDisabled | .Stopped) { error = .Some("Cowork could not prepare its runtime. Shell commands use the programs of this computer until it can.") }
+    }
+    RuntimeSettings.keep_startup(settled(error))
+}
+
+/// Download a newer catalog of models if ours is more than a day old.
+priv fn refresh_facts(home: harness.Home) needs { ProviderEffects, RuntimeSettings } {
+    let .Ok(specs) = try provider_specs() else { return }
+    let .Ok(active) = try harness.known_models(home,specs) else { return }
+    // It's saved. The next turn and the next list of models read it from there.
+    let _ = providers.refresh_models_dev(harness.cowork_paths(home),RuntimeSettings.switches(),specs,active,model_http.ProxySettings.none())
+}
+
+/// Ask Google how much its new models think, if the supervisor enabled it and there is a key.
+priv fn learn_google(home: harness.Home) needs { ProviderEffects, RuntimeSettings } {
+    let .Some(profile) = home.profile else { return }
+    let .Some(paths) = profile.paths else { return }
+    if !provider_can_call(home,profile,.Google) || config_core.models_dev_refresh_disabled(RuntimeSettings.switches()) { return }
+    let .Ok(saved) = try private_connections(paths) else { return }
+    if saved.api_key(.Google).is_none() { return }
+    let .Ok(specs) = try provider_specs() else { return }
+    let .Ok(source) = try model_sources(home,paths,specs) else { return }
+    let aws = providers.AwsLogin {}
+    defer aws.wipe()
+    let event = providers.saved_models(source,Set.new(),mut aws)
+    let _ = providers.probe_google_models(source,providers.google_models_to_probe(source,event,false))
+}

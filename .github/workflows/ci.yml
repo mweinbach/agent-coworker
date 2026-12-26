@@ -641,6 +641,10 @@ jobs:
           blood build protocol_schema.main -o "$RUNNER_TEMP/protocol-schema" --dev
           "$RUNNER_TEMP/protocol-schema" --check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json
 
+      - name: WebKit draws a page for html_preview
+        if: matrix.host == 'macos-arm64'
+        run: ./html_preview/smoke.sh
+
       # This doesn't link or run anything. It fails when reachable code can't compile for Windows.
       - name: Compiles for Windows
         if: matrix.host == 'linux-x86_64'

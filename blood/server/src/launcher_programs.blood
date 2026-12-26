@@ -1,5 +1,6 @@
-/// Installed programs are supervisor grants. Never search the project, PATH, provider
-/// settings or runtime releases. Startup checks metadata only and runs no program.
+/// Installed programs are supervisor grants. Never search the project or provider settings.
+/// These checks look at metadata only and run no program. Looking for programs elsewhere on
+/// this computer and downloading them take a grant of their own, see downloads.blood.
 namespace server
 
 /// Capture only the development server's switches before guard_server clears its environment.
@@ -11,6 +12,7 @@ fn launcher_env() -> std.sys.EnvMap needs { std.sys.Env } {
         "COWORK_WEB_DESKTOP_SERVICE", "COWORK_DESKTOP_PARENT_MANAGED", "COWORK_DISABLE_WORKSPACE_FILE_MONITOR",
         "COWORK_DISABLE_RUNTIME", "COWORK_RUNTIME_VERSION", "COWORK_RUNTIME_ARCHIVE_SHA256",
         "COWORK_RUNTIME_FULL_VERIFY", "COWORK_RUNTIME_ALLOW_NETWORK", "COWORK_RUNTIME_ARCHIVE_PATH", "COWORK_RUNTIME_DIR",
+        config_core.MODELS_DEV_REFRESH_ENV, providers.MODELS_DEV_URL_VARIABLE,
         "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
     ] {
         if std.sys.Env.var(name) is .Some(value) { env = runtime_core.with(env, name, value) }
@@ -50,46 +52,58 @@ priv fn installed_program(roots: Roots, raw: str) -> Option<str> needs { std.sys
     .Some(file)
 }
 
-/// Claude Code alone owns sign-in in its private folder. Blood never supplies a credential.
-/// The runtime layer sets up Cowork's Codex and Gemini homes.
+/// How to run an agent program for Cowork's own home. Claude Code alone owns sign-in in its private
+/// folder. Blood never supplies a credential. The runtime layer sets up Cowork's Codex and Gemini homes.
+fn launched_program(id: protocol.ProviderId, command: str, args: Vec<str>, home: str, version: str) -> Option<providers.Programs> needs { std.sys.Fs } {
+    // Keep the private directory as the default until the listener binds its own workspace.
+    let env: Option<std.sys.EnvMap> = try std.sys.EnvMap.from([
+        ("HOME", home.clone()), ("USERPROFILE", home.clone()), ("PATH", "/usr/bin:/bin"),
+    ])
+    let env = env?
+    match id {
+        .ClaudeSdk => {
+            let dir = agent_runtimes.claude_home(home)
+            if !config.is_confined_below(home,dir) { return .None }
+            .Some(providers.Programs { claude: .Some(providers.ClaudeCode {
+                command: command.clone(), args: args.clone(), home: home.clone(), cwd: home.clone(), version: version.clone(),
+                env: runtime_core.with(env,"CLAUDE_CONFIG_DIR",dir),
+            }) })
+        }
+        .CodexCli => {
+            if !config.is_confined_below(home,agent_runtimes.codex_home(home)) { return .None }
+            .Some(providers.Programs { codex: .Some(providers.Codex {
+                command: command.clone(), args: args.clone(), profile: .Cowork,
+                home: home.clone(), version: version.clone(), env, setup: codex_app_server.Setup { cwd: home.clone() },
+            }) })
+        }
+        .AntigravityAcp => {
+            if !config.is_confined_below(home,agent_runtimes.antigravity_home(home)) { return .None }
+            .Some(providers.Programs { antigravity: .Some(providers.Antigravity {
+                command: command.clone(), args: args.clone(), home: home.clone(), cwd: home.clone(), version: version.clone(), env,
+            }) })
+        }
+        _ => .None
+    }
+}
+
+/// Add the programs in `more` that this profile lacks. What the supervisor selected stays.
+fn add_programs(mut profile: harness.Profile, more: providers.Programs) {
+    if profile.programs.claude.is_none() { profile.programs.claude = more.claude.clone() }
+    if profile.programs.codex.is_none() { profile.programs.codex = more.codex.clone() }
+    if profile.programs.antigravity.is_none() { profile.programs.antigravity = more.antigravity.clone() }
+}
+
 fn configure_programs(mut listener: harness.Home, args: Args, roots: Roots, dirs: config.CoworkPaths, version: str) -> bool needs { std.sys.Fs } {
     let profile = harness.Profile {
-        enabled: args.providers.clone(), paths: .Some(dirs.clone()), connectors: args.allow_provider_settings,
+        enabled: args.providers.clone(), paths: .Some(dirs.clone()), connectors: args.allow_provider_settings, runtime_updates: args.allow_downloads,
     }
-    let home = dirs.root
-    // Keep the private directory as the default until the listener binds its own workspace.
-    let env = std.sys.EnvMap.from([
-        ("HOME", home.clone()), ("USERPROFILE", home.clone()), ("PATH", "/usr/bin:/bin"),
-    ]) ?? return false
-    // Construct Programs directly. Programs.ready also searches for programs and can install one.
     for id in args.programs.keys_view() {
         let .Some(path) = args.programs.get_view(id) else { return false }
         let command = installed_program(roots,path) ?? return false
-        match id {
-            .ClaudeSdk => {
-                let dir = agent_runtimes.claude_home(home)
-                if !config.is_confined_below(home,dir) { return false }
-                profile.programs.claude = .Some(providers.ClaudeCode {
-                    command, home: home.clone(), cwd: home.clone(), version: version.clone(),
-                    env: runtime_core.with(env,"CLAUDE_CONFIG_DIR",dir),
-                })
-            }
-            .CodexCli => {
-                if !config.is_confined_below(home,agent_runtimes.codex_home(home)) { return false }
-                profile.programs.codex = .Some(providers.Codex {
-                    command, args: ["app-server", "--listen", "stdio://"], profile: .Cowork,
-                    home: home.clone(), version: version.clone(), env: env.clone(), setup: codex_app_server.Setup { cwd: home.clone() },
-                })
-            }
-            .AntigravityAcp => {
-                if !config.is_confined_below(home,agent_runtimes.antigravity_home(home)) { return false }
-                profile.programs.antigravity = .Some(providers.Antigravity {
-                    command, home: home.clone(), cwd: home.clone(), version: version.clone(), env: env.clone(),
-                })
-            }
-            .Lmstudio => profile.lmstudio_cli = .Some(command)
-            _ => return false
-        }
+        if id is .Lmstudio { profile.lmstudio_cli = .Some(command); continue }
+        let flags: Vec<str> = if id is .CodexCli { ["app-server", "--listen", "stdio://"] } else { [] }
+        let .Some(program) = launched_program(id,command,flags,dirs.root,version) else { return false }
+        add_programs(mut profile,program)
     }
     listener.profile = .Some(profile)
     bind_program_workspace(mut listener)

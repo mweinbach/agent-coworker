@@ -29,11 +29,17 @@ const MAX_PAGES: u64 = 8
 /// File approvals, workspace policy and macro approvals are independent and still apply.
 pub shareable service Access {
     fn password(path: str, purpose: str) -> Option<str>;
+    /// The password for [[TO_OPEN]] didn't open the file, so don't give the same one again without asking.
+    fn wrong_password(path: str);
     fn override_restrictions(source: str, destination: str, action: str, reason: str) -> bool;
 }
 
+/// The purpose of a password that opens a file. A host may keep it for the rest of the turn.
+pub const TO_OPEN: str = "open Office file"
+
 pub layer NoAccess: Access {
     fn password(_path: str, _purpose: str) -> Option<str> { .None }
+    fn wrong_password(_path: str) {}
     fn override_restrictions(_source: str, _destination: str, _action: str, _reason: str) -> bool { false }
 }
 

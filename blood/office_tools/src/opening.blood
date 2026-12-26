@@ -19,12 +19,13 @@ fn family_of(path: str) -> Family fails { tool_core.Error } {
 
 fn opening_password(path: str) -> str needs { Access, tool_core.Host } fails { tool_core.Error } {
     tool_core.check_cancelled()?
-    let answer = Access.password(path, "open Office file")
+    let answer = Access.password(path, TO_OPEN)
     tool_core.check_cancelled()?
     answer ?? fail tool_core.error("The file needs a password from the user. Ask the user to unlock it privately in Cowork.")
 }
 
-fn opening_failed() -> tool_core.Error {
+fn opening_failed(path: str) -> tool_core.Error needs { Access } {
+    Access.wrong_password(path)
     tool_core.error("Cowork could not open this file with the supplied password. Have the user check it privately.")
 }
 
@@ -32,7 +33,7 @@ fn opening_failed() -> tool_core.Error {
 fn BookSource.open_package(mut s: BookSource, progress: office_files.Progress) needs { Access, tool_core.Host } fails { tool_core.Error } {
     let made = office_locks.unlock_package_with_notes(s.bytes, .None, progress) catch { office_locks.Error { .. } => {
         let secret = opening_password(s.path)?
-        office_locks.unlock_package_with_notes(s.bytes, .Some(secret), progress) catch { office_locks.Error { .. } => fail opening_failed() }
+        office_locks.unlock_package_with_notes(s.bytes, .Some(secret), progress) catch { office_locks.Error { .. } => fail opening_failed(s.path) }
     } }
     let office_locks.Unlocked { bytes, notes } = move made
     if office_locks.is_locked_package(bytes) { fail tool_core.error("A locked file within another locked file is not supported.") }
@@ -50,7 +51,7 @@ fn BookSource.unlock_as(mut s: BookSource, family: Family) needs { Access, std.s
         .Word => {
             if doc_older.is_locked(s.bytes) || doc_odt.is_locked(s.bytes) {
                 let password = opening_password(s.path)?
-                let made = documents.unlock(s.bytes, password, progress) catch { documents.Error { .. } => fail opening_failed() }
+                let made = documents.unlock(s.bytes, password, progress) catch { documents.Error { .. } => fail opening_failed(s.path) }
                 s.bytes = move made.bytes
                 s.notes = made.notes
                 s.locked = true
@@ -65,7 +66,7 @@ fn BookSource.unlock_as(mut s: BookSource, family: Family) needs { Access, std.s
                     let password = opening_password(s.path)?
                     let made = provide { drawing_fonts.FontFiles.Nothing } {
                         let fonts = text_fonts()
-                        presentations.unlock(mut fonts, s.bytes, password, date, progress) catch { presentations.Error { .. } => fail opening_failed() }
+                        presentations.unlock(mut fonts, s.bytes, password, date, progress) catch { presentations.Error { .. } => fail opening_failed(s.path) }
                     }
                     s.bytes = move made.bytes
                     s.notes = made.notes
@@ -89,7 +90,7 @@ fn BookSource.unlock_as(mut s: BookSource, family: Family) needs { Access, std.s
                 let password = opening_password(s.path)?
                 let own = provide { drawing_fonts.FontFiles.Nothing } {
                     let fonts = text_fonts()
-                    workbooks.unlock(std.mem.take(mut s.bytes), s.path, password, .Keep, progress, mut fonts) catch { workbooks.Error { .. } => fail opening_failed() }
+                    workbooks.unlock(std.mem.take(mut s.bytes), s.path, password, .Keep, progress, mut fonts) catch { workbooks.Error { .. } => fail opening_failed(s.path) }
                 }
                 s.bytes = move own.bytes
                 s.notes = own.notes

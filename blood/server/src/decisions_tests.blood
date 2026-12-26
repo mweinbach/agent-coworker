@@ -200,3 +200,53 @@ test "a skipped question requests a step boundary and invalid groups never promp
     }
     record.with_mutex { mut state => assert state.asked.len() == 1 && state.dismissed }
 }
+
+priv fn to_open(path: str) -> Option<str> needs { office_tools.Access } { office_tools.Access.password(path, office_tools.TO_OPEN) }
+
+test "a password is asked privately, once per file and turn, and no receipt has it" {
+    let record = std.sync.Shared.new_mutex(Replies { results: [
+        decision_json(r#"{"answer":" fake pass "}"#), decision_json(r#"{"answer":"wrong"}"#), decision_json(r#"{"answer":"[skipped]"}"#),
+        decision_json(r#"{"answer":"again"}"#), decision_json(r#"{"answer":"again"}"#),
+    ] })
+    defer release_replies(move record)
+    provide { Scripted(record.share()), Unlocking("t", "u") } {
+        assert to_open("/work/a.docx") == .Some(" fake pass ") && to_open("/work/a.docx") == .Some(" fake pass ")
+        // A wrong one isn't used again. Someone who doesn't want to answer isn't asked again.
+        assert to_open("/work/b.docx") == .Some("wrong")
+        office_tools.Access.wrong_password("/work/b.docx")
+        assert to_open("/work/b.docx").is_none() && to_open("/work/b.docx").is_none()
+        // Whatever changes the protection is asked each time.
+        assert office_tools.Access.password("/work/a.docx", "VBA project") == .Some("again")
+        assert office_tools.Access.password("/work/a.docx", "VBA project") == .Some("again")
+        assert to_open("/work/c.docx").is_none() && to_open("").is_none()
+    }
+    record.with_mutex { mut state =>
+        assert state.asked.len() == 6 && state.resolved.len() == 6
+        for i in 0..6 {
+            assert state.resolved[i].is_null() && is_secret_ask(loose.string_at(state.asked[i], "id") ?? "")
+            let params = loose.member(state.asked[i], "params") ?? .Null
+            assert loose.member(params, "isSecret") == .Some(loose.flag(true)) && loose.string_at(params, "itemId").is_some()
+        }
+        assert state.asked[0].encode().contains("What is the password to open a.docx?")
+        assert !state.asked[5].encode().contains("again")
+    }
+}
+
+test "going past a file's protection needs an approval of this change" {
+    let record = std.sync.Shared.new_mutex(Replies { results: [
+        decision_json(r#"{"decision":"accept"}"#), decision_json(r#"{"decision":"decline"}"#),
+    ] })
+    defer release_replies(move record)
+    provide { Scripted(record.share()), Unlocking("t", "u") } {
+        assert office_tools.Access.override_restrictions("/work/a.docx", "/work/b.docx", "doc_edit", "The author allows only comments.")
+        assert !office_tools.Access.override_restrictions("/work/a.docx", "/work/a.docx", "doc_edit", "The author allows only comments.")
+        assert !office_tools.Access.override_restrictions("/work/a.docx", "/work/a.docx", "doc_edit", "Nobody answers this one.")
+        assert !office_tools.Access.override_restrictions("/work/a.docx", "", "doc_edit", "No target.")
+    }
+    record.with_mutex { mut state =>
+        assert state.asked.len() == 3
+        let params = loose.member(state.asked[0], "params") ?? .Null
+        assert loose.string_at(params, "command") == .Some("doc_edit /work/b.docx") && loose.flag(true) == (loose.member(params, "dangerous") ?? .Null)
+        assert (loose.string_at(params, "detail") ?? "").contains("only comments") && (loose.string_at(params, "detail") ?? "").contains("/work/a.docx")
+    }
+}

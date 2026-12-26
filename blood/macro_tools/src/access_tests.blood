@@ -1,6 +1,7 @@
 namespace macro_tools
 
 layer ProtectionConsent(secret: Option<str>): office_tools.Access {
+    fn wrong_password(_path: str) {}
     fn password(path: str, reason: str) -> Option<str> {
         assert path.ends_with("book.xlsm") && reason.contains("Module1.Mark")
         secret.clone()
@@ -40,6 +41,7 @@ test "run approval and a password in the workbook grant no authority to change p
 
 /// This layer is used only with the generated workbook and its test-only write lock.
 layer AllowedForOne: office_tools.Access {
+    fn wrong_password(_path: str) {}
     fn password(path: str, purpose: str) -> Option<str> {
         if !path.ends_with("book.xlsm") || purpose != "change workbook in place" { return .None }
         .Some("test")

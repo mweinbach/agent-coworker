@@ -6,6 +6,19 @@ namespace server
 
 pub shareable service RuntimeSettings {
     fn setup() -> runtimes.Setup;
+    /// What the supervisor's grant to download covers. None without one.
+    fn finder() -> Option<AgentFinder>;
+    /// The environment that the supervisor chose, for the switches of the model catalog.
+    fn switches() -> std.sys.EnvMap;
+    /// The agent programs found since the start.
+    fn programs() -> providers.Programs;
+    /// Each program in here replaces the one of its provider.
+    fn add_found(more: providers.Programs);
+    fn startup() -> protocol.RuntimeStartup;
+    fn keep_startup(now: protocol.RuntimeStartup);
+    /// Someone refreshed the model list, so facts that take longer to get are wanted.
+    fn want_facts();
+    fn take_wanted() -> bool;
 }
 
 /// Capture just the startup switches. Neither provider logins, proxy credentials, a project's
@@ -35,6 +48,45 @@ fn runtime_env(env: std.sys.EnvMap) -> std.sys.EnvMap {
 /// The explicit Cowork home is the only place to look for an installed release.
 pub layer RuntimeResources(base: runtimes.Setup): RuntimeSettings {
     fn setup() -> runtimes.Setup { base.clone() }
+    fn finder() -> Option<AgentFinder> { .None }
+    fn switches() -> std.sys.EnvMap { std.sys.EnvMap.empty() }
+    fn programs() -> providers.Programs { providers.Programs {} }
+    fn add_found(_more: providers.Programs) {}
+    fn startup() -> protocol.RuntimeStartup { settled(.None) }
+    fn keep_startup(_now: protocol.RuntimeStartup) {}
+    fn want_facts() {}
+    fn take_wanted() -> bool { false }
+}
+
+priv fn replace_programs(mut all: providers.Programs, more: providers.Programs) {
+    if more.claude.is_some() { all.claude = more.claude.clone() }
+    if more.codex.is_some() { all.codex = more.codex.clone() }
+    if more.antigravity.is_some() { all.antigravity = more.antigravity.clone() }
+}
+
+fn settled(error: Option<str>) -> protocol.RuntimeStartup {
+    protocol.RuntimeStartup { ready: error.is_none(), error: error.clone(), progress: .Some(.None) }
+}
+
+/// Only a server with something to prepare isn't ready yet.
+priv fn at_start(search: Option<AgentFinder>) -> std.sync.Mutex<protocol.RuntimeStartup> {
+    std.sync.Mutex.new(protocol.RuntimeStartup { ready: search.is_none(), error: .None, progress: .Some(.None) })
+}
+
+/// For a server that may download. Whatever it finds is for this process only.
+pub layer ManagedResources(base: runtimes.Setup, env: std.sys.EnvMap, search: Option<AgentFinder>): RuntimeSettings {
+    let found: std.sync.Mutex<providers.Programs> = std.sync.Mutex.new(providers.Programs {})
+    let start: std.sync.Mutex<protocol.RuntimeStartup> = at_start(search)
+    let wanted: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn setup() -> runtimes.Setup { base.clone() }
+    fn finder() -> Option<AgentFinder> { search.clone() }
+    fn switches() -> std.sys.EnvMap { env.clone() }
+    fn programs() -> providers.Programs { found.with { mut p => p.clone() } }
+    fn add_found(more: providers.Programs) { found.with { mut p => replace_programs(mut p,more) } }
+    fn startup() -> protocol.RuntimeStartup { start.with { mut s => s.clone() } }
+    fn keep_startup(now: protocol.RuntimeStartup) { start.with { mut s => s = now.clone() } }
+    fn want_facts() { wanted.with { mut w => w = true } }
+    fn take_wanted() -> bool { wanted.with { mut w => std.mem.replace(mut w,false) } }
 }
 
 priv layer RuntimeProgress: runtimes.ProgressOutput needs { tool_core.Host } {
@@ -117,10 +169,11 @@ pub fn end_host_session(session: str, cwd: str) needs { mcp.Servers, mcp_tools.I
 /// One lease encloses the provider loop, helpers and all their descendants. A missing managed
 /// release with downloads disabled is ordinary on a development server. A broken explicit
 /// installation is an error: do not silently run another program with its name.
-bundle RuntimeIo = {
+bundle RuntimeIoWithoutHost = {
     model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, tool_core.Host,
+    std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks,
 }
+bundle RuntimeIo = { RuntimeIoWithoutHost, tool_core.Host }
 
 fn with_host_runtime<T>(setup: runtimes.Setup, ctx: tool_core.Context, body: (Option<runtime_core.Runtime>) -> T) -> T
     needs { RuntimeIo } fails { protocol.Fault } {

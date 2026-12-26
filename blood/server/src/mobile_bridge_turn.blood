@@ -88,6 +88,11 @@ fn mobile_pump(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Client
             .Err(.Timeout) => {}
             .Ok(.Frame(data)) => if !mobile_publish(home,sticky,bridge,work,data) { return false }
             .Ok(.Question { id, frame }) => {
+                // The phone app has no field that hides what is typed.
+                if is_secret_ask(id) {
+                    if waiting.is_some() || !delivery.with({ d => d.answers.try_send(.Err("Open the file in the desktop app first.")).is_ok() }) { return false }
+                    continue
+                }
                 if waiting.is_some() || id.is_empty() || id.len() > 320 || frame.len() > 2_097_152 { return false }
                 if !sticky.with_mutex({ mut clients => offer(mut clients,thread,id,frame) }) { return false }
                 waiting = .Some(id.clone())

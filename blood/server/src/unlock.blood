@@ -1,0 +1,90 @@
+/// The two questions about an Office file that only a person can answer. A password is never in a journal, a receipt, a
+/// tool's result or an approval, and a phone never gets the question.
+namespace server
+
+/// What the id of every question for a password begins with.
+priv const SECRET_ASK: str = "req_secret_"
+
+fn is_secret_ask(id: str) -> bool { id.starts_with(SECRET_ASK) }
+
+/// What this turn knows about a file: its password, or none if the person didn't want to give it.
+priv struct KnownPassword { path: str, answer: Option<str> }
+
+priv fn drop_passwords(move known: std.sync.Shared<std.sync.Mutex<Vec<KnownPassword>>>) {
+    known.with_mutex { mut all => for k in mut all { k.wipe() } }
+    std.sync.Shared.release_mutex(move known)
+}
+
+priv fn KnownPassword.wipe(mut k: KnownPassword) {
+    if std.mem.replace(mut k.answer, .None) is .Some(text) {
+        let old = move text
+        std.text.zeroize(mut old)
+    }
+}
+
+/// Provide it for one turn, beside [[Interactive]]. A model often opens a file many times in a turn, so the password that
+/// opens one is asked once. It goes away with the turn. Whatever changes the protection is asked each time.
+pub layer Unlocking(thread_id: str, turn_id: str): office_tools.Access needs { Decisions } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let known: std.sync.Shared<std.sync.Mutex<Vec<KnownPassword>>> = std.sync.Shared.new_mutex<Vec<KnownPassword>>([])
+    defer drop_passwords(move known)
+
+    fn password(path: str, purpose: str) -> Option<str> {
+        let keep = purpose == office_tools.TO_OPEN
+        if keep && known.with_mutex({ mut all => all.any({ k => k.path == path }) }) {
+            return known.with_mutex { mut all =>
+                for k in all { if k.path == path { return k.answer.clone() } }
+                .None
+            }
+        }
+        let id = "${SECRET_ASK}${turn_id}_${next.fetch_add(1, .SeqCst)}"
+        let answer = ask_password(PasswordAsk { thread_id: thread_id.clone(), turn_id: turn_id.clone(), id, path: path.clone(), purpose: purpose.clone() })
+        if keep && !Decisions.stopped() { known.with_mutex { mut all => all.push(KnownPassword { path: path.clone(), answer: answer.clone() }) } }
+        answer
+    }
+
+    fn wrong_password(path: str) {
+        known.with_mutex { mut all =>
+            for k in mut all { if k.path == path { k.wipe() } }
+            all = [KnownPassword { path: k.path.clone(), answer: k.answer.clone() } for k in all if k.path != path]
+        }
+    }
+
+    fn override_restrictions(source: str, destination: str, action: str, reason: str) -> bool {
+        if destination.trim_view().is_empty() || reason.trim_view().is_empty() { return false }
+        let id = "req_unlock_${turn_id}_${next.fetch_add(1, .SeqCst)}"
+        let change = if source == destination { "Changes this file: $destination" } else { "Reads: $source\nWrites: $destination" }
+        review(thread_id, turn_id, id, tool_core.Approval {
+            command: "$action $destination", reason: reason.clone(), cwd: "", title: .Some("Go past this file's protection?"),
+            detail: .Some("${reason}\n$change"),
+        }, .Command)
+    }
+}
+
+priv fn password_question(path: str, purpose: str) -> str {
+    let name = office_tools.file_name(path)
+    match purpose {
+        p if p == office_tools.TO_OPEN => "What is the password to open $name?"
+        "VBA project" => "What is the password for the macros in $name?"
+        "change workbook in place" | "change presentation in place" => "What is the password for changing $name?"
+        _ => "Type the file's password for $name to $purpose."
+    }
+}
+
+priv struct PasswordAsk { thread_id: str, turn_id: str, id: str, path: str, purpose: str }
+
+priv fn ask_password(a: PasswordAsk) -> Option<str> needs { Decisions } {
+    if a.path.trim_view().is_empty() || Decisions.stopped() { return .None }
+    let ask = loose.object([
+        ("threadId", loose.text(a.thread_id)), ("turnId", loose.text(a.turn_id)), ("requestId", loose.text(a.id)), ("itemId", loose.text("requestUserInput:${a.id}")),
+        ("header", loose.text("${a.path} is protected. The password goes to Cowork's server and not into the chat or to the model.")),
+        ("question", loose.text(password_question(a.path, a.purpose))), ("isSecret", loose.flag(true)),
+    ])
+    let frame = loose.object([("id", loose.text(a.id)), ("method", loose.text("item/tool/requestUserInput")), ("params", ask)])
+    let reply = Decisions.ask(a.id, frame.encode())
+    let answer: Option<str> = if reply is .Ok(result) && !Decisions.stopped() { read_answer(result, a.id) } else { .None }
+    // Other clients that watch the chat learn that it's over, but not the answer.
+    let notice = protocol.Notice.ServerRequestResolved(protocol.ServerRequestResolvedNotice { thread_id: a.thread_id.clone(), request_id: a.id.clone(), response: .None })
+    if !Decisions.notify(notice.method(), protocol.announce(notice)) || Decisions.stopped() || answer == .Some(SKIPPED) { return .None }
+    answer
+}

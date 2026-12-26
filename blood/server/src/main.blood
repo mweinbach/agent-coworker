@@ -1,7 +1,8 @@
 /// Differences from the shipping Rust binary. The desktop defaults to authenticated loopback.
 /// Require an explicit workspace and development home. A launcher can grant additional roots.
 /// The private mobile TLS service needs an explicit opt-in and uses pinned HTTPS and SSE.
-/// Only a launch grant can register a relay. No automatic credential lookup or runtime download.
+/// Only a launch grant can register a relay. No automatic credential lookup.
+/// Downloads, and a search for agent programs on this computer, need --allow-downloads.
 /// The supervisor gets one JSON event even when it omits --json, as in earlier Blood builds.
 namespace server
 
@@ -15,6 +16,7 @@ struct Args {
     providers: Vec<protocol.ProviderId> = [],
     programs: Map<protocol.ProviderId,str> = Map.new(),
     allow_provider_settings: bool = false,
+    allow_downloads: bool = false,
     local_tools: bool = false,
     memory: harness.MemoryPolicy = .Off,
     enable_mcp: bool = false,
@@ -25,7 +27,7 @@ struct Args {
     relay: Option<mobile_relay.Owner> = .None,
 }
 
-priv const USAGE: str = "usage: cowork-server --dir WORKSPACE [--host 127.0.0.1|0.0.0.0] [--port N] [--json] [--yolo] [--allow-workspace DIR] [--allow-workspace-container DIR] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_EXECUTABLE] [--allow-provider-settings] [--enable-tools] [--memory off|review|auto] [--enable-mcp] [--mobile-h3 [--mobile-h3-host ADDRESS] [--mobile-h3-port N] [--mobile-h3-rotate-tls] [--mobile-relay ORIGIN --mobile-relay-name NAME --mobile-relay-host HOST]]"
+priv const USAGE: str = "usage: cowork-server --dir WORKSPACE [--host 127.0.0.1|0.0.0.0] [--port N] [--json] [--yolo] [--allow-workspace DIR] [--allow-workspace-container DIR] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_EXECUTABLE] [--allow-provider-settings] [--allow-downloads] [--enable-tools] [--memory off|review|auto] [--enable-mcp] [--mobile-h3 [--mobile-h3-host ADDRESS] [--mobile-h3-port N] [--mobile-h3-rotate-tls] [--mobile-relay ORIGIN --mobile-relay-name NAME --mobile-relay-host HOST]]"
 
 /// The supervisor chooses these grants. A request cannot supply a flag or increase permissions.
 fn options(args: [str]) -> Option<Args> {
@@ -68,13 +70,14 @@ fn options(args: [str]) -> Option<Args> {
             }
         }
         let flag = option
-        if flag is "--json" | "--yolo" | "--allow-provider-settings" | "--enable-tools" | "--enable-mcp" | "--mobile-h3" | "--mobile-h3-rotate-tls" {
+        if flag is "--json" | "--yolo" | "--allow-provider-settings" | "--allow-downloads" | "--enable-tools" | "--enable-mcp" | "--mobile-h3" | "--mobile-h3-rotate-tls" {
             if inline.is_some() { return .None }
             if flag == "--yolo" { parsed.yolo = true }
             if flag == "--enable-tools" { parsed.local_tools = true }
             if flag == "--mobile-h3" { parsed.mobile = true }
             if flag == "--mobile-h3-rotate-tls" { parsed.rotate_mobile = true }
             if flag == "--enable-mcp" { parsed.enable_mcp = true }
+            if flag == "--allow-downloads" { parsed.allow_downloads = true }
             if flag == "--allow-provider-settings" { parsed.allow_provider_settings = true }
             continue
         }
@@ -136,6 +139,11 @@ fn options(args: [str]) -> Option<Args> {
 }
 
 pub fn main() -> u8 {
+    // WebKit wants the main thread and none of what follows.
+    provide { std.sys.Host, html_preview.PreviewSys } {
+        let given = std.os.args()
+        if given.len() == 1 && given[0] == html_preview.HELPER { return html_preview.serve() }
+    }
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, MoveSys } {
         let argv = std.os.args()
         run(argv.view_of())
@@ -182,7 +190,11 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
             std.sys.Stdio.eprintln("Select an installed provider program outside the approved workspaces.")
             return 2
         }
+    } else if args.allow_downloads {
+        // No provider and no provider settings. This is for the runtime and the facts about models.
+        home.profile = .Some(harness.Profile { runtime_updates: true })
     }
+    let finder: Option<AgentFinder> = if args.allow_downloads { agent_finder(roots,dirs.root,version) } else { .None }
     dirs.create() ?? return 1
     // Recovery changes session revisions. A second server cannot declare the first one's
     // live work interrupted. SQLite releases this lock even on an abrupt process exit.
@@ -206,14 +218,16 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         reported: config.absolute(args.cwd), desktop: env.get("COWORK_WEB_DESKTOP_SERVICE") == .Some("1"),
         watches_files: !((env.get("COWORK_DISABLE_WORKSPACE_FILE_MONITOR") ?? "").trim() is "1" | "true" | "yes"),
     }
+    let program = std.sys.Process.self_path() ?? ""
     provide { tool_core.NoHost } {
         provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
             provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
                 provide { KeptProviderLogins(installer_template()) } {
                     provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow,
-                        agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                        agent_tools.NoAgents, agent_tools.NoThreads, html_preview.Offscreen(program, html_preview.helper_env(std.sys.Env.snapshot())), office_tools.NoAccess } {
                         let base = runtimes.Setup.of_host(listen.home.root, runtime_env(env))
-                        provide { RuntimeResources(base) } {
+                        if args.allow_downloads { base.env = with_downloads(base.env) }
+                        provide { ManagedResources(base,env,finder) } {
                             provide { KeptAgents } {
                                 return listen_for_clients(server, listen, peers, roots, env.get("COWORK_DESKTOP_PARENT_MANAGED") == .Some("1"),args,url)
                             }

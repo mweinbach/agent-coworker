@@ -69,12 +69,12 @@ fn offline_provider_route(home: harness.Home, request: protocol.Request, id: str
     }
 }
 
-priv fn provider_specs() -> config_core.ProviderSpecs fails { protocol.Fault } {
+fn provider_specs() -> config_core.ProviderSpecs fails { protocol.Fault } {
     config_core.ProviderSpecs.bundled() catch { _ => fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Invalid bundled providers.") }
 }
 
-priv fn provider_catalog_source(specs: config_core.ProviderSpecs) -> (config.ModelRegistry, config_core.ModelsDevSnapshot) fails { protocol.Fault } {
-    let known = config_core.ModelsDevSnapshot.bundled() catch { _ => fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Invalid bundled models.") }
+priv fn provider_catalog_source(home: harness.Home, specs: config_core.ProviderSpecs) -> (config.ModelRegistry, config_core.ModelsDevSnapshot) needs { std.sys.Fs } fails { protocol.Fault } {
+    let known = harness.known_models(home, specs)?
     // The standalone server has no trusted config/models directory. Use the shipped defaults
     // as the curated list and let models.dev supply their names, capabilities and successors.
     let defaults: Vec<config.ModelOverlay> = []
@@ -89,8 +89,8 @@ priv fn provider_catalog_source(specs: config_core.ProviderSpecs) -> (config.Mod
     (registry, known)
 }
 
-priv fn offline_catalog(home: harness.Home, specs: config_core.ProviderSpecs) -> protocol.ProviderCatalogEvent fails { protocol.Fault } {
-    let (registry, known) = provider_catalog_source(specs)?
+priv fn offline_catalog(home: harness.Home, specs: config_core.ProviderSpecs) -> protocol.ProviderCatalogEvent needs { std.sys.Fs } fails { protocol.Fault } {
+    let (registry, known) = provider_catalog_source(home, specs)?
     let all: Vec<protocol.CatalogProvider> = []
     for spec in specs.all() {
         let entry = model_catalog.Provider.of(specs, registry, spec.id).bundled(known)

@@ -173,6 +173,12 @@ pub fn Program.close(move p: Program) needs { std.sys.Process, std.sys.Clock } {
     child.abort()
 }
 
+/// Ends it and everything it started at once, without a word. For one that has nothing to save.
+pub fn Program.stop(move p: Program) needs { std.sys.Process } {
+    let Program { child, .. } = move p
+    child.abort()
+}
+
 priv const SIGTERM: i32 = 15
 
 /// It may have to write its last words before it can end, so we go on reading them. In a cancelled scope we can't, and only

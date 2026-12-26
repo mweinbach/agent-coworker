@@ -113,7 +113,7 @@ fn command_route(home: Home, typed: protocol.Request) -> Option<protocol.Reply> 
         .CommandList(p) => .Some(command_list(home,p.thread_id)?)
         .CommandExecute(_) => fail invalid("Use a WebSocket for slash commands.")
         .CreationPreflight(p) => .Some(preflight(home,p)?)
-        .RuntimeDiagnosticsRead(_) => .Some(runtime_diagnostics(home)?)
+        .RuntimeDiagnosticsRead(_) => .Some(.RuntimeDiagnosticsRead(runtime_diagnostics(home)?))
         _ => .None
     }
 }

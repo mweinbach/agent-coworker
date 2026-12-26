@@ -1,6 +1,7 @@
 /// Provider access is a local launcher decision. No catalog, project file,
 /// stored preference or protocol reply can authorize an account or executable.
-/// The worker restarts only after explicit confirmation in the main window.
+/// The worker restarts only after explicit confirmation in the main window. An agent program
+/// needs no choice: the server looks for an installed one and downloads what it may.
 namespace desktop
 
 priv fn client_name(id: protocol.ProviderId) -> str {
@@ -17,7 +18,7 @@ priv fn account_access(id: protocol.ProviderId) -> bool { !(id is .ClaudeSdk | .
 fn State.needs_provider_permission(s: State, name: str) -> bool {
     let .Some(id) = protocol.ProviderId.parse(name) else { return false }
     let m = s.setup_models
-    !m.enabled(name) || (client_name(id) != "" && !m.has_program(name)) || (account_access(id) && !m.grants.settings)
+    !m.enabled(name) || (account_access(id) && !m.grants.settings)
 }
 
 priv fn State.can_grant_provider(s: State, id: protocol.ProviderId) -> bool {
@@ -37,10 +38,10 @@ fn State.provider_permission(mut s: State, action: SetupModelAction) {
         s.setup_models.requested = .Some(id)
         return
     }
-    if action is .Allow && s.setup_models.requested == .Some(id) {
-        if client_name(id) != "" && !s.setup_models.has_program(id.text()) {
-            if !s.effects.any(|e| e is .ProviderProgram(_)) { s.effects.push(.ProviderProgram(id)) }
-        } else { s.accept_provider_permission(id,"") }
+    if s.setup_models.requested != .Some(id) { return }
+    if action is .Allow { s.accept_provider_permission(id,"") }
+    if action is .PickProgram && client_name(id) != "" && !s.setup_models.has_program(id.text()) {
+        if !s.effects.any(|e| e is .ProviderProgram(_)) { s.effects.push(.ProviderProgram(id)) }
     }
 }
 
@@ -48,17 +49,18 @@ fn State.provider_permission(mut s: State, action: SetupModelAction) {
 /// program against the workspace before it can start a provider.
 fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file: str) {
     if !s.can_grant_provider(id) || s.setup_models.requested != .Some(id) { return }
-    let needs_client = client_name(id) != "" && !s.setup_models.has_program(id.text())
-    if needs_client {
+    let picked = file != ""
+    if picked {
+        if client_name(id) == "" || s.setup_models.has_program(id.text()) { return }
         if file.len() > 4096 || !std.path.is_abs(file) || file.contains("\u{0}") || file.contains("\n") || file.contains("\r") {
             s.error = "Choose the installed program, without command-line arguments."
             return
         }
-    } else if file != "" { return }
+    }
     let launch = s.setup_models.grants.clone()
     if !launch.providers.contains(id) { launch.providers.push(id) }
     if account_access(id) { launch.settings = true }
-    if needs_client { launch.programs.push((id,file.clone())) }
+    if picked { launch.programs.push((id,file.clone())) }
     if !launch.valid() { return }
     s.setup_models.grants = move launch
     s.setup_models.requested = .None
@@ -80,7 +82,7 @@ fn State.choose_provider_program(mut s: State, id: protocol.ProviderId) needs { 
         return
     }
     let .Some(paths) = move chosen else { return }
-    if paths.len() == 1 { s.accept_provider_permission(id,paths[0]) }
+    if paths.len() == 1 && paths[0] != "" { s.accept_provider_permission(id,paths[0]) }
 }
 
 fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
@@ -95,8 +97,9 @@ fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
     if s.setup_models.requested == .Some(id) {
         paragraph(mut v,"request-title","Allow $title for this launch?",p.text,17.0,1)
         let detail = match id {
-            .ClaudeSdk => "Choose the installed Claude Code executable. Claude Code handles sign-in itself. Cowork never asks for your subscription token."
-            .CodexCli | .AntigravityAcp => "Select the installed client you trust. Cowork may launch it to check status, sign in at your request and run your chats."
+            .ClaudeSdk => "Cowork uses the Claude Code installed on this computer, or downloads it from Anthropic before the first message. Claude Code handles sign-in itself. Cowork never asks for your subscription token."
+            .CodexCli => "Cowork uses the Codex installed on this computer. It may launch it to check status, sign in at your request and run your chats."
+            .AntigravityAcp => "Cowork uses the Antigravity installed on this computer, or downloads it from Google before the first message. It may launch it to check status and run your chats."
             .Lmstudio => "Cowork may check the LM Studio server on this computer and use local models for chats."
             _ => "Cowork may use this provider in the projects you open. Models may incur charges when you send a message."
         }
@@ -105,7 +108,8 @@ fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
         if account_access(id) && !s.setup_models.grants.settings {
             paragraph(mut v,"accounts","Also allow this window to manage provider sign-in for the local desktop profile.",p.dim,13.0)
         }
-        action(mut v,p,"confirm",if needs_client { "Allow and choose program…" } else { "Allow for this launch" },.Primary,.SetupModel(.Allow))
+        action(mut v,p,"confirm","Allow for this launch",.Primary,.SetupModel(.Allow))
+        if needs_client { action(mut v,p,"pick","Choose the program myself…",.Soft,.SetupModel(.PickProgram)) }
         action(mut v,p,"cancel","Cancel",.Soft,.SetupModel(.CancelRequest))
         return
     }

@@ -1,0 +1,4 @@
+/// The helper without a server around it.
+namespace html_preview
+
+pub fn main() -> u8 { provide { std.sys.Host, PreviewSys } { serve() } }

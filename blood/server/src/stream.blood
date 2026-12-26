@@ -11,6 +11,8 @@ struct Stream {
     frames: std.sync.Channel<Event>,
     answers: std.sync.Channel<Result<std.json.Value,str>>,
     stop: std.sync.Atomic<bool>,
+    /// Tools that read run side by side, but the client gets one question at a time.
+    asking: std.sync.Mutex<bool>,
 }
 
 fn stream_for() -> std.sync.Shared<Stream> {
@@ -18,12 +20,14 @@ fn stream_for() -> std.sync.Shared<Stream> {
         frames: std.sync.Channel.new<Event>(16),
         answers: std.sync.Channel.new<Result<std.json.Value,str>>(1),
         stop: std.sync.Atomic.new(false),
+        asking: std.sync.Mutex.new<bool>(false),
     })
 }
 
 fn release_stream(move stream: std.sync.Shared<Stream>) {
     std.sync.Shared.release_with(move stream) { move s =>
-        let Stream { frames, answers, .. } = move s
+        let Stream { frames, answers, asking, .. } = move s
+        let _ = std.sync.Mutex.into_inner(move asking)
         std.sync.Channel.release(move frames)
         std.sync.Channel.release(move answers)
     }
@@ -43,10 +47,12 @@ priv layer Publish(move out: std.sync.Shared<Stream>): harness.Delivery, Decisio
     fn stopped() -> bool { std.tasks.scope_cancelled() || out.with({ d => d.stop.load(.Acquire) }) }
     fn ask(id: str, frame: str) -> Result<std.json.Value,str> {
         out.with { d =>
-            if std.tasks.scope_cancelled() || d.stop.load(.Acquire) { return .Err("Turn stopped.") }
-            if d.frames.send(.Question { id: id.clone(), frame: frame.clone() }).is_err() { return .Err("Disconnected.") }
-            let .Ok(answer) = try d.answers.recv() else { return .Err("Turn interrupted.") }
-            answer
+            d.asking.with { mut _ =>
+                if std.tasks.scope_cancelled() || d.stop.load(.Acquire) { return .Err("Turn stopped.") }
+                if d.frames.send(.Question { id: id.clone(), frame: frame.clone() }).is_err() { return .Err("Disconnected.") }
+                let .Ok(answer) = try d.answers.recv() else { return .Err("Turn interrupted.") }
+                answer
+            }
         }
     }
 }
@@ -65,7 +71,7 @@ fn worker(home: harness.Home, work: harness.Job, delivery: std.sync.Shared<Strea
     -> Result<harness.Completion,protocol.Fault> needs { harness.Runtime, RuntimeSettings, AgentPool } {
     defer close_delivery(delivery)
     provide { Publish(delivery.share()) } {
-        provide { Interactive(work.record.session_id.clone(),work.id.clone()) } {
+        provide { Interactive(work.record.session_id.clone(),work.id.clone()), Unlocking(work.record.session_id.clone(),work.id.clone()) } {
             let thread = work.record.session_id
             provide { LiveInput(sticky.share(),thread.clone(),work.id.clone()) } {
                 provide { AgentHostsFor(home.clone(),thread.clone(),owner.clone()), ThreadHostsFor(home.clone(),thread.clone(),owner.clone()) } {

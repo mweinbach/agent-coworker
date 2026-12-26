@@ -50,6 +50,8 @@ struct Chrome {
     no_tray: bool = false,
     /// What the window itself has to do next, such as getting small.
     order: Option<native_shell.Order> = .None,
+    /// The user closed the main window on macOS, and the app goes on without it.
+    hidden: bool = false,
     /// Files are over the window, so the composer shows that it takes them.
     drop_over: bool = false,
     /// The number of a small window. The main one is 0.

@@ -170,7 +170,9 @@ fn AllWindows.tend_native(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> b
         }
     }
     if d.show_tray(now) { dirty = true }
-    if d.main.raise { let _ = native_shell.System.order(0,.Front) }
+    // The question about unsaved work needs its window.
+    if d.main.chrome.hidden && d.main.verifying_exit { d.main.raise = true }
+    if d.main.raise { d.main.chrome.hidden = false; let _ = native_shell.System.order(0,.Front) }
     for s in d.small { if s.raise { let _ = native_shell.System.order(s.chrome.window,.Front) } }
     if std.mem.take(mut d.main.chrome.order) is .Some(what) {
         if !order_window(mut r,0,what) { d.main.info = NO_ORDER }
@@ -245,7 +247,8 @@ fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, fo
             if !(msg is .OpenUrl(_) | .Chrome(.QuickWindow) | .Chrome(.Overview)) { d.main.raise = true }
             d.main.act(move msg)
         }
-        .TrayIcon => d.main.raise = true
+        .TrayIcon | .Reopen => d.main.raise = true
+        .Close => { d.main.verifying_exit = false; d.main.chrome.hidden = true }
         .Tray(row) => match row {
             TRAY_QUICK => d.main.act(.Chrome(.QuickWindow))
             TRAY_NEW => { d.main.raise = true; d.main.act(.New) }
@@ -256,6 +259,12 @@ fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, fo
         }
     }
 }
+
+/// What the shortcut for closing does. On macOS the main window hides, as with its close button, and Command Q quits.
+fn State.close_message(s: State) -> Msg { if std.os.macos() && s.chrome.window == 0 { .Window(.Order(.Close)) } else { .Quit } }
+
+/// Shows the main window for something that another one asked of it.
+fn AllWindows.unhide(mut d: AllWindows) { if d.main.chrome.hidden { d.main.raise = true } }
 
 fn State.hover_files(mut s: State, over: bool) { s.chrome.drop_over = over && (s.takes_drops() || s.choosing_first_project) }
 

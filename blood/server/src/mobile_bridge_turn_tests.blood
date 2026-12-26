@@ -94,6 +94,9 @@ priv fn mobile_journal_case(home: harness.Home, sticky: std.sync.Shared<std.sync
     assert mobile_rpc(home,sticky,bridge,"handset",paired(),title).body.contains("result")
     let list = r#"{"method":"thread/list","id":3,"params":{}}"#
     assert mobile_rpc(home,sticky,bridge,"handset",paired(),list).body.contains(thread)
+    // Every client's list shows the new name.
+    let named = read_event(home,sticky,bridge,stream)
+    assert named.contains("cowork/session/info") && named.contains("Mobile chat")
     assert read_event(home,sticky,bridge,stream) == ""
     ready_mobile(home,sticky,bridge,"reader",paired())
     let .Some(reader) = mobile_open(bridge,"reader",paired()) else { fail harness.busy() }

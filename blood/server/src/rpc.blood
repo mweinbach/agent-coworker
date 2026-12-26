@@ -140,13 +140,17 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             let special = local_route(home,typed,mut peer,clients) catch {
                 e => return [protocol.refuse(.Some(id.clone()),e)]
             }
-            if special is .Some(reply) { return synchronous_frames(mut peer,id,reply) }
+            if special is .Some(reply) {
+                clients.tell(reply_news(home,typed,reply))
+                return synchronous_frames(mut peer,id,reply)
+            }
             let offline = offline_provider_route(home,typed,harness.workspace_session_id(home)) catch {
                 e => return [protocol.refuse(.Some(id.clone()),e)]
             }
             if offline is .Some(value) { return [protocol.answer(id,value)] }
             match (try harness.route(home,typed)) {
                 .Ok(answer) => {
+                    clients.tell(reply_news(home,typed,answer))
                     let out = [if peer.retry_lineage { protocol.answer(id,answer) } else { protocol.answer(id,answer.without_retries()) }]
                     if peer.http { return out }
                     if answer is .ThreadResume(ready) && typed is .ThreadResume(args) {

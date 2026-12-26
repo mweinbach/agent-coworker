@@ -535,6 +535,8 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         if parse_chat(get(p,"thread")) is .Some(row) { s.store_chat(row) }
         return
     }
+    if method == "cowork/session/configUpdated" { let c = get(p,"config"); s.model_changed(string(p,"sessionId"),string(c,"provider"),string(c,"model")); return }
+    if method == "cowork/control/event" { let _ = s.adopt_events(loose.object([("event",p.clone())])); return }
     if method == "cowork/session/info" { s.chat_named(string(p,"sessionId"),shorten(string(p,"title"),320)); return }
     if method is "cowork/session/usage" | "cowork/session/turnUsage" | "cowork/session/budgetWarning" | "cowork/session/budgetExceeded" {
         s.usage_event(method,p)

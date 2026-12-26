@@ -311,7 +311,7 @@ fn State.extension_result(mut s: State, r: Pending, reply: std.json.Value) {
 }
 
 /// Takes every list in an answer, and tells which there were.
-priv fn State.adopt_events(mut s: State, reply: std.json.Value) -> Vec<str> {
+fn State.adopt_events(mut s: State, reply: std.json.Value) -> Vec<str> {
     let came: Vec<str> = []
     let all = loose.items_of(get(reply,"events"))
     all.push(get(reply,"event"))

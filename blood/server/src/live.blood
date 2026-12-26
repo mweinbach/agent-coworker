@@ -24,13 +24,19 @@ priv fn external_request(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home:
         fail harness.invalid("Use a WebSocket to give a fork its first turn.")
     }
     if !peer.http {
-        if subagent_route_for(home,typed,id,peer.agent_owner)? is .Some(frames) { return .Some(frames.clone()) }
+        if subagent_route_for(home,typed,id,peer.agent_owner)? is .Some(frames) {
+            tell_all(sticky,profile_news(home,typed))
+            return .Some(frames.clone())
+        }
     } else {
         // Sticky POST cannot hold a question open or own a deferred WebSocket reply.
         if typed is .SessionAgentWait(_) | .SessionAgentSpawn(_) | .SessionAgentInputSend(_) | .SessionAgentResume(_) {
             fail harness.invalid("Use a WebSocket to run or wait for an agent.")
         }
-        if subagent_route(home,typed,id)? is .Some(frames) { return .Some(frames.clone()) }
+        if subagent_route(home,typed,id)? is .Some(frames) {
+            tell_all(sticky,profile_news(home,typed))
+            return .Some(frames.clone())
+        }
     }
     if managed_agent_route(home,typed)? is .Some(value) { return .Some([protocol.answer(id,value)]) }
     if typed is .RuntimeDiagnosticsRead(_) {
@@ -43,9 +49,13 @@ priv fn external_request(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home:
         return .Some([protocol.answer(id,value)])
     }
     if provide { tool_core.NoHost } { github_route(home,typed,RuntimeSettings.setup().env)? } is .Some(value) {
+        tell_all(sticky,reply_news(home,typed,value))
         return .Some([protocol.answer(id,value)])
     }
-    if mcp_live_route(home,typed)? is .Some(value) { return .Some([protocol.answer(id,value)]) }
+    if mcp_live_route(home,typed)? is .Some(value) {
+        tell_all(sticky,reply_news(home,typed,value))
+        return .Some([protocol.answer(id,value)])
+    }
     .None
 }
 

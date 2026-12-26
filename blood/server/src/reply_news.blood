@@ -1,0 +1,144 @@
+/// What the other clients should hear about a change that one of them asked for: settings and the budget of a chat, its
+/// backups, and the skills, plugins, connectors and agent profiles of the workspace. The one who asked has the answer
+/// already, but hears it too, as in Rust.
+namespace server
+
+/// `thread` is empty for what every client should hear.
+struct ReplyNews { thread: str, notice: protocol.Notice }
+
+/// The change is done, so a problem here must not turn its answer into a failure. Then nobody hears of it.
+fn reply_news(home: harness.Home, req: protocol.Request, reply: protocol.Reply) -> Vec<ReplyNews> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let out: Vec<ReplyNews> = []
+    match reply {
+        .SessionTitleSet(r) => if req is .SessionTitleSet(p) {
+            let notice = protocol.SessionInfoNotice { session_id: .Some(p.thread_id.clone()), title: r.event.title.clone(), title_source: .Some(.Manual) }
+            out.push(ReplyNews { thread: "", notice: .SessionInfo(notice) })
+        }
+        .SessionModelSet(r) => out.push(ReplyNews { thread: r.event.session_id.clone(), notice: .SessionConfigUpdated(r.event.clone()) })
+        .SessionConfigSet(r) => out.push(ReplyNews { thread: r.event.session_id.clone(), notice: .SessionConfig(r.event.clone()) })
+        .SessionUsageBudgetSet(r) => if r.event.session_id is .Some(id) {
+            out.push(ReplyNews { thread: id.clone(), notice: .SessionUsage(r.event.clone()) })
+        }
+        .SessionDefaultsApply(r) => if req is .SessionDefaultsApply(p) && p.thread_id is .Some(id) { out = defaults_news(home,id,p,r.event) }
+        .BackupsWorkspaceCheckpoint(r) => out.push(backup_news(home,backup_target(req),"manual_checkpoint",r.event.backups))
+        .BackupsWorkspaceRestore(r) => out.push(backup_news(home,backup_target(req),"restore",r.event.backups))
+        .BackupsWorkspaceDeleteCheckpoint(r) | .BackupsWorkspaceDeleteEntry(r) => out.push(backup_news(home,backup_target(req),"delete",r.event.backups))
+        .McpServerUpsert(r) | .McpServerDelete(r) | .McpServerSetEnabled(r) => out.push(control_news(.McpServers(r.event.clone())))
+        .McpServerAuthSetApiKey(r) | .McpServerAuthCallback(r) => {
+            out.push(auth_news(home,r.event))
+            if (try Extensions.of(home,.None)) is .Ok(x) { out.push(control_news(.McpServers(x.mcp_snapshot().event))) }
+        }
+        .McpServerAuthAuthorize(r) => if r.event is .McpServerAuthResult(e) { out.push(auth_news(home,e)) }
+        .SkillsImprovementRun(r) | .SkillsImprovementRestore(r) => {
+            out.push(control_news(.SkillImprovementStatus(r.event.clone())))
+            if reply is .SkillsImprovementRestore(_) { out.append_cloned(extension_news(home)) }
+        }
+        .SkillsEnable(_) | .SkillsDisable(_) | .SkillsDelete(_) | .SkillsInstall(_) | .SkillsInstallationEnable(_) | .SkillsInstallationDisable(_)
+        | .SkillsInstallationDelete(_) | .SkillsInstallationUpdate(_) | .SkillsInstallationCopy(_) | .ImportSkill(_)
+        | .PluginsInstall(_) | .PluginsEnable(_) | .PluginsDisable(_) | .PluginsDelete(_) | .PluginsUpdate(_) | .ImportPlugin(_) => out = extension_news(home)
+        _ => {}
+    }
+    out
+}
+
+/// Agent profiles have a route that answers with frames.
+fn profile_news(home: harness.Home, req: protocol.Request) -> Vec<ReplyNews> needs { harness.Disk } {
+    if !(req is .AgentProfilesUpsert(_) | .AgentProfilesDelete(_) | .AgentProfilesCopy(_) | .AgentProfilesWorkspaceAvailabilitySet(_)) { return [] }
+    let read = protocol.Request.AgentProfilesCatalogRead(protocol.LooseCwdParams { cwd: .None })
+    let .Ok(.Some(.AgentProfilesCatalogRead(now))) = try harness.profile_route(home,read) else { return [] }
+    [control_news(.AgentProfilesCatalog { session_id: now.event.session_id.clone(), catalog: now.event.catalog.clone(), cwd: .Some(home.cwd.clone()) })]
+}
+
+priv fn control_news(event: protocol.ControlEventNotice) -> ReplyNews { ReplyNews { thread: "", notice: .ControlEvent(event.clone()) } }
+
+priv fn auth_news(home: harness.Home, e: protocol.McpServerAuthResultEvent) -> ReplyNews {
+    control_news(.McpServerAuthResult {
+        session_id: e.session_id.clone() ?? harness.workspace_session_id(home), name: e.name.clone(), ok: e.ok,
+        mode: e.mode ?? (if e.ok { protocol.McpAuthMode.Oauth } else { .Error }), message: e.message.clone(),
+    })
+}
+
+/// A skill can belong to a plugin and a plugin can bring connectors, so all the lists go out together.
+priv fn extension_news(home: harness.Home) -> Vec<ReplyNews> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let .Ok(x) = try Extensions.of(home,.None) else { return [] }
+    let .Ok(now) = provide { tool_core.NoHost } { try x.plugin_installed_events() } else { return [] }
+    let out: Vec<ReplyNews> = []
+    for e in now.events {
+        match e {
+            .PluginsCatalog(c) => out.push(control_news(.PluginsCatalog(c.clone())))
+            .SkillsCatalog(c) => out.push(control_news(.SkillsCatalog(c.clone())))
+            .SkillsList(c) => out.push(control_news(.SkillsList(c.clone())))
+            .McpServers(c) => out.push(control_news(.McpServers(c.clone())))
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn defaults_news(home: harness.Home, id: str, p: protocol.SessionDefaultsApplyParams, now: protocol.SessionConfigNotice)
+    -> Vec<ReplyNews> needs { harness.Disk, tool_files.FileSys } {
+    let out: Vec<ReplyNews> = []
+    if p.provider is .Some(provider) && p.model is .Some(model) {
+        let config = protocol.SessionConfigUpdatedConfig {
+            provider: provider.text().clone(), model: model.trim().clone(), working_directory: home.cwd.clone(), output_directory: .None, uploads_directory: .None,
+        }
+        out.push(ReplyNews { thread: id.clone(), notice: .SessionConfigUpdated(protocol.SessionConfigUpdatedNotice { session_id: id.clone(), config }) })
+    }
+    if p.enable_mcp is .Some(on) {
+        out.push(ReplyNews { thread: id.clone(), notice: .SessionSettings(protocol.SessionSettingsNotice {
+            session_id: id.clone(), enable_mcp: on, enable_memory: now.config.enable_memory ?? false,
+            memory_require_approval: now.config.memory_require_approval ?? false,
+        }) })
+    }
+    out.push(ReplyNews { thread: id.clone(), notice: .SessionConfig(now.clone()) })
+    if p.config is .Some(c) && c.backups_enabled is .Some(on) && read_backups_of(home) is .Some(all) {
+        out.push(backup_news(home,id,"requested",all,on))
+    }
+    out
+}
+
+priv fn backup_target(req: protocol.Request) -> str {
+    match req {
+        .BackupsWorkspaceCheckpoint(p) | .BackupsWorkspaceDeleteEntry(p) => p.target_session_id.clone()
+        .BackupsWorkspaceRestore(p) => p.target_session_id.clone()
+        .BackupsWorkspaceDeleteCheckpoint(p) => p.target_session_id.clone()
+        _ => ""
+    }
+}
+
+priv fn read_backups_of(home: harness.Home) -> Option<Vec<protocol.WorkspaceBackup>> needs { harness.Disk, tool_files.FileSys } {
+    let .Ok(.BackupsWorkspaceRead(r)) = try harness.route(home,.BackupsWorkspaceRead(protocol.CwdParams { cwd: .None })) else { return .None }
+    .Some(r.event.backups.clone())
+}
+
+/// Without a backup the chat has backups turned off, or gets its first one before the next turn.
+priv fn backup_news(home: harness.Home, id: str, reason: str, all: [protocol.WorkspaceBackup], is_on: bool = false) -> ReplyNews needs { std.sys.Clock } {
+    let state = protocol.SessionBackupState {
+        status: if is_on { .Initializing } else { .Disabled }, session_id: id.clone(), working_directory: home.cwd.clone(), backup_directory: .None,
+        created_at: config.now_iso(), original_snapshot: protocol.SessionOriginalSnapshot { kind: .Pending }, checkpoints: [], failure_reason: .None,
+    }
+    for b in all {
+        if b.target_session_id != id { continue }
+        state = protocol.SessionBackupState {
+            status: b.status, session_id: id.clone(), working_directory: b.working_directory.clone(), backup_directory: b.backup_directory.clone(),
+            created_at: b.created_at.clone(), original_snapshot: protocol.SessionOriginalSnapshot { kind: b.original_snapshot_kind },
+            checkpoints: b.checkpoints.clone(), failure_reason: b.failure_reason.clone(),
+        }
+    }
+    ReplyNews { thread: id.clone(), notice: .SessionBackupState(protocol.SessionBackupStateNotice { session_id: .Some(id.clone()), reason: .Some(reason.clone()), backup: .Some(state) }) }
+}
+
+/// After a turn that made a checkpoint by itself.
+fn turn_backup_news(home: harness.Home, thread: str, turn_ok: bool, before: Option<harness.TurnBackup>) -> Vec<ReplyNews>
+    needs { harness.Disk, tool_files.FileSys } {
+    if !turn_ok || before.is_none() { return [] }
+    let .Some(all) = read_backups_of(home) else { return [] }
+    let is_new = all.any({ b => b.target_session_id == thread && b.checkpoints.len() > 0 && b.checkpoints[b.checkpoints.len()-1].trigger is .Auto })
+    if is_new { [backup_news(home,thread,"auto_checkpoint",all)] } else { [] }
+}
+
+fn Clients.tell(mut c: Clients, news: [ReplyNews]) { for n in news { c.say(n.thread,protocol.announce(n.notice)) } }
+
+fn tell_all(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, news: [ReplyNews]) {
+    if !news.is_empty() { sticky.with_mutex { mut clients => clients.tell(news) } }
+}

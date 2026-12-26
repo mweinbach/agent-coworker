@@ -99,7 +99,7 @@ fn MobileDevice.send(mut d: MobileDevice, frame: str) -> bool {
     let method = loose.string_at(v,"method") ?? ""
     let request = v.get_view("id").is_some()
     if method.is_empty() { return true }
-    let workspace = method == "workspace/listChanged" || method.starts_with("cowork/workspace/")
+    let workspace = method is "workspace/listChanged" | "cowork/control/event" || method.starts_with("cowork/workspace/")
     if workspace && !d.grants.workspace_events { return true }
     if !workspace && !d.grants.conversations { return true }
     if method == "serverRequest/resolved" {

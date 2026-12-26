@@ -36,6 +36,10 @@ fn queue_steer(mut clients: Clients, p: protocol.TurnSteerParams) -> protocol.Tu
     a.bytes += captured.len()
     a.queue.push(harness.Steering { id: key.clone(), message_id: p.client_message_id.clone(), text, payload: .Some(key_input.clone()) })
     clients.live.insert(p.thread_id.clone(),move a)
+    clients.say(p.thread_id,protocol.announce(.SessionSteerAccepted(protocol.SessionSteerAcceptedNotice {
+        session_id: .Some(p.thread_id.clone()), turn_id: result.turn_id.clone(), text: input.text.trim(),
+        client_message_id: p.client_message_id.clone(), steer_request_id: .Some(key.clone()),
+    })))
     result
 }
 

@@ -1,0 +1,102 @@
+namespace server
+
+priv fn say_to(home: harness.Home, mut clients: Clients, method: str, params: str) -> str needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let peer = Peer { initialized: true, ready: true }
+    let frames = dispatch(home,mut peer,"{\"id\":1,\"method\":\"$method\",\"params\":$params}",mut clients)
+    if frames.is_empty() { "" } else { frames[0].clone() }
+}
+
+/// What was said since the last look, as the thread and the notice.
+priv fn heard_now(mut clients: Clients) -> Vec<(str,str,std.json.Value)> {
+    let out: Vec<(str,str,std.json.Value)> = []
+    for s in std.mem.replace(mut clients.said,[]) {
+        let v = std.json.Value.parse(s.frame) catch { std.json.Bad { .. } => continue }
+        out.push((s.thread.clone(),loose.string_at(v,"method") ?? "",loose.member(v,"params") ?? .Null))
+    }
+    out
+}
+
+test "a chat's settings, budget and backups reach everyone who watches it, and a refused change reaches nobody" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("reply-news")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let clients = Clients {}
+        let begun = std.json.Value.parse(say_to(home,mut clients,"thread/start","{}"))?
+        let id = loose.string_at(loose.member(loose.member(begun,"result") ?? .Null,"thread") ?? .Null,"id") ?? ""
+        assert id != "" && heard_now(mut clients).is_empty()
+
+        let _ = say_to(home,mut clients,"cowork/session/model/set","{\"threadId\":\"$id\",\"model\":\"other\"}")
+        let model = heard_now(mut clients)
+        assert model.len() == 1 && model[0].0 == id && model[0].1 == "cowork/session/configUpdated"
+        assert model[0].2.encode().contains("\"model\":\"other\"")
+
+        let _ = say_to(home,mut clients,"cowork/session/usageBudget/set","{\"threadId\":\"$id\",\"stopAtUsd\":3}")
+        let budget = heard_now(mut clients)
+        assert budget.len() == 1 && budget[0].0 == id && budget[0].1 == "cowork/session/usage" && budget[0].2.encode().contains("\"stopAtUsd\":3")
+
+        let _ = say_to(home,mut clients,"cowork/session/title/set","{\"threadId\":\"$id\",\"title\":\"Mine\"}")
+        let title = heard_now(mut clients)
+        assert title.len() == 1 && title[0].0 == "" && title[0].1 == "cowork/session/info" && loose.string_at(title[0].2,"titleSource") == .Some("manual")
+
+        let _ = say_to(home,mut clients,"cowork/session/defaults/apply","{\"threadId\":\"$id\",\"enableMcp\":false,\"config\":{\"backupsEnabled\":true}}")
+        let settings = heard_now(mut clients)
+        assert [s.1.clone() for s in settings] == ["cowork/session/settings","cowork/session/config","cowork/session/backupState"]
+        assert loose.string_at(settings[2].2,"reason") == .Some("requested") && settings[2].2.encode().contains("\"status\":\"initializing\"")
+
+        let target = "{\"targetSessionId\":\"$id\"}"
+        for (method,reason,status) in [("checkpoint","manual_checkpoint","ready"),("restore","restore","ready"),("deleteEntry","delete","disabled")] {
+            let _ = say_to(home,mut clients,"cowork/backups/workspace/$method",target)
+            let state = heard_now(mut clients)
+            assert state.len() == 1 && state[0].0 == id && state[0].1 == "cowork/session/backupState"
+            assert loose.string_at(state[0].2,"sessionId") == .Some(id.clone()) && loose.string_at(state[0].2,"reason") == .Some(reason.clone())
+            assert loose.string_at(loose.member(state[0].2,"backup") ?? .Null,"status") == .Some(status.clone())
+        }
+
+        assert say_to(home,mut clients,"cowork/session/model/set",r#"{"threadId":"nobody","model":"other"}"#).contains("error")
+        assert say_to(home,mut clients,"cowork/skills/catalog/read","{}").contains("result")
+        assert heard_now(mut clients).is_empty()
+    }
+}
+
+test "a changed skill, connector or agent profile reaches every client that may see the workspace" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("control-news")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        ext_fixture(home.cwd,".cowork/skills/one/SKILL.md",sample_skill("one","A skill"))?
+        let clients = Clients {}
+        let _ = say_to(home,mut clients,"cowork/skills/disable",r#"{"skillName":"one"}"#)
+        let skills = heard_now(mut clients)
+        assert skills.all({ s => s.0 == "" && s.1 == "cowork/control/event" })
+        assert [loose.string_at(s.2,"type") ?? "" for s in skills] == ["plugins_catalog","skills_catalog","skills_list","mcp_servers"]
+
+        let _ = say_to(home,mut clients,"cowork/mcp/server/upsert",r#"{"source":"workspace","server":{"name":"docs","transport":{"type":"http","url":"https://example.com/mcp"}}}"#)
+        let servers = heard_now(mut clients)
+        assert servers.len() == 1 && loose.string_at(servers[0].2,"type") == .Some("mcp_servers") && servers[0].2.encode().contains("docs")
+
+        clients.tell(profile_news(home,.AgentProfilesDelete(protocol.AgentProfilesDeleteParams { cwd: .None, scope: .Workspace, id: "gone" })))
+        let profiles = heard_now(mut clients)
+        assert profiles.len() == 1 && loose.string_at(profiles[0].2,"type") == .Some("agent_profiles_catalog")
+
+        let frame = protocol.announce(.ControlEvent(.McpServerAuthResult { session_id: "w", name: "docs", ok: true, mode: .Oauth, message: "" }))
+        for may_see in [false,true] {
+            let phone = MobileDevice { epoch: 1, grants: MobileGrants { conversations: true, workspace_events: may_see }, peer: Peer { ready: true } }
+            assert phone.send(frame) && phone.out.take().is_some() == may_see
+        }
+    }
+}
+
+test "an accepted steer is announced once, also when the client sends it again" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let clients = Clients {}
+        clients.live.insert("a",Active { id: "turn" })
+        let ask = r#"{"threadId":"a","turnId":"turn","input":" Shorter ","clientMessageId":"m1"}"#
+        assert say_to(test_session(),mut clients,"turn/steer",ask).contains("steerRequestId")
+        assert say_to(test_session(),mut clients,"turn/steer",ask).contains("\"replayed\":true")
+        let said = heard_now(mut clients)
+        assert said.len() == 1 && said[0].0 == "a" && said[0].1 == "cowork/session/steerAccepted"
+        assert loose.string_at(said[0].2,"text") == .Some("Shorter") && loose.string_at(said[0].2,"clientMessageId") == .Some("m1")
+        assert loose.string_at(said[0].2,"turnId") == .Some("turn") && loose.string_at(said[0].2,"steerRequestId").is_some()
+    }
+}

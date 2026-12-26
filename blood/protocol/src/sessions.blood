@@ -590,11 +590,32 @@ pub struct SessionBudgetExceededNotice {
 }
 
 /// `cowork/session/backupState`
-@derive(Copy, wire.Json)
+@derive(wire.Json)
 @wire.Json(open)
 pub struct SessionBackupStateNotice {
     @wire.Json(name: "type", always: "session_backup_state") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str> = .None,
+    /// `requested`, `auto_checkpoint`, `manual_checkpoint`, `restore` or `delete`.
+    @wire.Json(optional) pub reason: Option<str> = .None,
+    @wire.Json(optional) pub backup: Option<SessionBackupState> = .None,
 }
+
+/// The backup of one chat.
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionBackupState {
+    pub status: WorkspaceBackupStatus,
+    @wire.Json(non_empty) pub session_id: str,
+    pub working_directory: str,
+    pub backup_directory: Option<str>,
+    pub created_at: str,
+    pub original_snapshot: SessionOriginalSnapshot,
+    pub checkpoints: Vec<BackupCheckpoint>,
+    @wire.Json(optional) pub failure_reason: Option<str>,
+}
+
+@derive(Copy, wire.Json)
+pub struct SessionOriginalSnapshot { pub kind: OriginalSnapshotKind }
 
 /// `cowork/log`
 @derive(wire.Json)

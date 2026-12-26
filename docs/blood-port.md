@@ -42,7 +42,7 @@ The sizes include tests. We counted them on 23 December 2026.
 
 The `Blood` job in `.github/workflows/ci.yml` installs the latest version and runs `blood check` and `blood lint` on macOS arm64, Linux x86-64 and Linux arm64. The `Blood tests` jobs run `blood test` there, in parts.
 
-On Linux x86-64 it also compiles the `windows_check` umbrella entry (which references every first-party Blood package) for Windows with `blood build windows_check.main --emit ir --target x86_64-pc-windows-msvc`. That doesn't link or run anything, but it fails when reachable code can't compile for Windows, so we find out the day we write it.
+On Linux x86-64 it also compiles the `windows_check` umbrella entry (which references the first-party Blood packages), `server.main` and `desktop.main` for Windows, each with `blood build … --emit ir --target x86_64-pc-windows-msvc`. They are separate builds because all at once needs more memory than the runner has. That doesn't link or run anything, but it fails when reachable code can't compile for Windows, so we find out the day we write it.
 
 What we know about the platforms that come later:
 

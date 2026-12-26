@@ -1,20 +1,15 @@
-/// `windows_check`: umbrella entry referencing every first-party Blood package so the Linux CI
-/// `blood build windows_check.main --emit ir --target x86_64-pc-windows-msvc` step checks all of
-/// them (not just `protocol_schema`).
+/// `windows_check`: umbrella entry referencing every first-party Blood package but `server`, `desktop` and what
+/// only those use, so that the Linux CI step `blood build windows_check.main --emit ir --target
+/// x86_64-pc-windows-msvc` checks them. The same step builds `server.main` and `desktop.main`.
 Package {
     name: "windows_check"
     src: "src"
     entry: "windows_check.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
-        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
-        Dep { name: "native_shell", allow_ffi: true }
         Dep { name: "cli", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
         Dep { name: "release", caps: [.Env, .Fs, .Random, .Stdio] }
         Dep { name: "delivery", caps: [.Env, .Fs, .Process, .Random, .Stdio] }
-        Dep { name: "desktop", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
         Dep { name: "agent_tools", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "html_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "mcp_tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }

@@ -153,7 +153,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `release/` | `release` | `crates/cowork-release` | Offline release packaging, signing and verification |
 | `delivery/` | `delivery` | Desktop release packaging | [Stage a preview bundle and check local update and rollback](delivery/README.md) |
 | `updater/` | `updater` | Desktop updater | Verify manifests, version policy and archives in isolation |
-| `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
+| `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package that `server.main` and `desktop.main` don't cover on their own, for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
 The packages for Office are listed in [docs/blood-office.md](../docs/blood-office.md), with who does what. They get a row here when they are done.

@@ -649,7 +649,11 @@ jobs:
       # This doesn't link or run anything. It fails when reachable code can't compile for Windows.
       - name: Compiles for Windows
         if: matrix.host == 'linux-x86_64'
-        run: blood build windows_check.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/windows-ir"
+        # One after the other, because all at once needs more memory than the runner has.
+        run: |
+          blood build windows_check.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/windows-ir"
+          blood build server.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/windows-server-ir"
+          blood build desktop.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/windows-desktop-ir"
 
   # One `blood test` over every package needs more memory than a runner has, so `check.sh` runs a package at a
   # time and the parts run side by side.

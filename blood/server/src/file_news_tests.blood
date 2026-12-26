@@ -1,0 +1,87 @@
+namespace server
+
+priv fn news(path: str) -> protocol.WorkspaceFileChangedNotice { .Deleted { cwd: "/w", path: path.clone() } }
+
+test "a reader gets each notice once, and a slow one is told that it missed some" {
+    let list = FileNews {}
+    list.add([news("/w/a"),news("/w/b")])
+    assert list.since(2) is .Some(none) && none.is_empty()
+    assert list.since(1) is .Some(one) && one.len() == 1 && one[0] is .Deleted { path, .. } && path == "/w/b"
+    for i in 0..MAX_FILE_NEWS { list.add([news("/w/$i")]) }
+    assert list.count == MAX_FILE_NEWS+2 && list.kept.len() == MAX_FILE_NEWS
+    assert list.since(1).is_none()
+    assert list.since(2) is .Some(all) && all.len() == MAX_FILE_NEWS
+}
+
+priv fn rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Writes until the watcher has started and sees it, and lets the last of those pass.
+priv fn sees_files(cwd: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..100 {
+        std.sys.write_text("$cwd/probe","$i") ?? {}
+        rest(50)
+        if sticky.with_mutex({ mut c => c.files.count }) > 0 { rest(300); return true }
+    }
+    false
+}
+
+test "a watched workspace tells about files that are made, changed and deleted, but not about ignored folders" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-news")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cwd = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$cwd/node_modules/deep")?
+        std.sys.Fs.make_dir_all("$cwd/docs")?
+        std.sys.write_text("$cwd/docs/old.md","old")?
+        let home = harness.Home { cwd: cwd.clone(), root: "", provider: .Openai, model: "offline" }
+        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer std.sync.Shared.release_mutex(move sticky)
+        scope {
+            let eye = fork { watch_files(home,sticky) }
+            assert sees_files(cwd,sticky)
+            let seen = sticky.with_mutex({ mut c => c.files.count })
+            std.sys.write_text("$cwd/node_modules/deep/x.js","x") ?? {}
+            std.sys.write_text("$cwd/docs/new.md","new") ?? {}
+            std.sys.Fs.remove("$cwd/docs/old.md") ?? {}
+            let (made,gone,folder,ignored) = (false,false,false,false)
+            for _ in 0..60 {
+                rest(50)
+                let (_,notices) = news_for(home,.Some(seen),sticky)
+                for n in notices {
+                    match n {
+                        .Changed { path, .. } => {
+                            if path == "$cwd/docs/new.md" { made = true }
+                            if path == "$cwd/docs" { folder = true }
+                            if path.contains("node_modules/") { ignored = true }
+                        }
+                        .Deleted { path, .. } => if path == "$cwd/docs/old.md" { gone = true }
+                    }
+                }
+                if made && gone && folder { break }
+            }
+            assert made && gone && folder && !ignored
+            // A folder that comes with files in it asks for another look at everything.
+            std.sys.Fs.make_dir_all("$cwd/node_modules/kit/deep") ?? {}
+            std.sys.write_text("$cwd/node_modules/kit/deep/a.md","a") ?? {}
+            let before = sticky.with_mutex({ mut c => c.files.count })
+            std.sys.Fs.rename("$cwd/node_modules/kit","$cwd/kit") ?? {}
+            let is_told = false
+            for _ in 0..60 {
+                rest(50)
+                let (_,notices) = news_for(home,.Some(before),sticky)
+                for n in notices { if n is .Changed { version, .. } && version.fingerprint.starts_with(RESCAN) { is_told = true } }
+                if is_told { break }
+            }
+            assert is_told
+            eye.cancel()
+        }
+    }
+}
+
+test "very many changes at once become one notice about the workspace" {
+    provide { std.sys.Host } {
+        let many = ["/w/$i" for i in 0..MAX_FILE_NEWS]
+        let told = file_notices("/w",many)
+        assert told.len() == 1 && told[0] is .Changed { path, version, .. } && path == "/w" && version.fingerprint.starts_with(RESCAN)
+    }
+}

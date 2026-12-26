@@ -108,6 +108,12 @@ turn alerts or save a local diagnostics report. These actions leave project file
 The report contains activity counts. It omits provider replies, file paths,
 secrets and message content.
 
+Files and the open document follow changes made outside Cowork, by another
+program or by an agent's command. A document with unsaved changes is only
+compared with the disk. If the file there is another one, the editor says so
+and your changes stay. A file that was moved or deleted stays open with a
+notice. Tabs that don't show are read again when you return to them.
+
 ## Defaults for new chats
 
 Settings → Project defaults reads the effective configuration of the project.

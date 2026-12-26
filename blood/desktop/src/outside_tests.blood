@@ -1,0 +1,179 @@
+namespace desktop
+
+priv fn State.tell(mut s: State, kind: str, path: str, print: str) {
+    let version = if kind == "deleted" { "null" } else { "{\"modifiedAtMs\":5,\"changeTimeMs\":5,\"size\":5,\"fingerprint\":\"$print\"}" }
+    s.receive("{\"method\":\"cowork/workspace/fileChanged\",\"params\":{\"cwd\":\"${s.root}\",\"kind\":\"$kind\",\"path\":\"$path\",\"version\":$version}}")
+}
+
+/// The paths that the server was asked for since the last look.
+priv fn State.reads(mut s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in std.mem.take(mut s.effects) {
+        if e is .File { path, .. } { let plain = ""; let _ = try std.url.decode_component(path,mut plain); out.push(plain) }
+    }
+    out
+}
+
+priv fn State.answer_read(mut s: State, text: str) { let id = "desktop-file-${s.serial}"; s.got_file(id,200,std.bytes.of_str(text)) }
+
+/// What the worker does with a text file.
+priv fn State.finish_reading(mut s: State) {
+    for job in std.mem.take(mut s.work) {
+        if job is .Inspect { stamp, path, bytes } { s.accept_job(.Document { stamp, result: try document(path,bytes.clone()) }) }
+    }
+}
+
+priv fn with_notes(text: str) -> State fails { FileError } {
+    let s = fixture("project-files")
+    s.link = .Open
+    s.reconnect = false
+    s.outside = Outside {}
+    s.file_arrived(document("${s.root}/Notes.md",std.bytes.of_str(text))?)
+    s.effects.clear()
+    s.pending.clear()
+    s
+}
+
+test "a listed folder is read again when something in it changed, and others are left alone" {
+    let s = with_notes("# Notes")?
+    s.tell("changed","${s.root}/New.md","a")
+    s.tell("changed","${s.root}/Design/Logo.svg","b")
+    s.tell("changed","/elsewhere/New.md","c")
+    assert s.reads().is_empty()
+    let _ = s.outside_turn(1000)
+    let asked = s.reads()
+    assert asked.len() == 1 && asked[0].contains("/cowork/fs/list?path=${s.root}")
+    // A change while the answer is on its way needs another look afterwards.
+    s.tell("deleted","${s.root}/New.md","")
+    let _ = s.outside_turn(2000)
+    assert s.reads().is_empty()
+    s.answer_read("[]")
+    let _ = s.outside_turn(3000)
+    assert s.reads().len() == 1
+}
+
+test "an open text file follows the disk without a click, and not more often than a few times a second" {
+    let s = with_notes("# Old")?
+    let path = s.preview.path.clone()
+    s.tell("changed",path,"a")
+    let _ = s.outside_turn(1000)
+    assert s.reads().any({ r => r.contains("/cowork/fs/preview?path=$path") }) && s.browser.busy
+    assert !s.opening_turn(1000) && !s.opening_turn(9000)
+    // The folder was asked for first, so that the file has the last number.
+    s.answer_read("# New")
+    s.finish_reading()
+    assert s.preview.path == path && s.preview.text.read.parts.any({ p => p.text == "New" }) && !s.browser.busy
+    s.tell("changed",path,"b")
+    let _ = s.outside_turn(1100)
+    assert !s.browser.busy
+    let _ = s.outside_turn(1300)
+    assert s.browser.busy
+}
+
+test "a file that is read again gives way to the one that the user opens, and never comes back by itself" {
+    let s = with_notes("# Old")?
+    let path = s.preview.path.clone()
+    s.tell("changed",path,"a")
+    let _ = s.outside_turn(1000)
+    s.act(.ViewFile("${s.root}/Planning.txt"))
+    assert s.error == "" && s.outside.files.contains(path)
+    s.answer_read("Plan")
+    s.finish_reading()
+    assert s.preview.path.ends_with("Planning.txt")
+
+    s.tell("changed",s.preview.path.clone(),"b")
+    let _ = s.outside_turn(2000)
+    assert s.browser.busy
+    s.act(.Rail(.Close(.File(s.preview.path.clone()))))
+    s.answer_read("Plan 2")
+    s.finish_reading()
+    assert !s.chrome.rail.contains(.File("${s.root}/Planning.txt")) && !s.browser.busy
+}
+
+test "a deleted file stays open with a notice, unless it was only saved by way of a new one" {
+    let s = with_notes("# Old")?
+    let path = s.preview.path.clone()
+    s.tell("deleted",path,"")
+    assert !s.outside_turn(1000)
+    s.tell("changed",path,"a")
+    let _ = s.outside_turn(2000)
+    assert s.chrome.toasts.is_empty() && s.browser.busy
+    s.answer_read("# New")
+    s.finish_reading()
+    // The folder around it went away.
+    s.tell("deleted",s.root.clone(),"")
+    assert !s.outside_turn(3000) && s.outside_turn(4000)
+    assert s.chrome.toasts.len() == 1 && s.chrome.toasts[0].title == "Notes.md was moved or deleted" && s.preview.path == path
+}
+
+test "after a lost connection or very many changes, everything that shows is read again" {
+    let s = with_notes("# Old")?
+    s.tell("changed",s.root.clone(),"rescan:900")
+    let _ = s.outside_turn(1000)
+    let asked = s.reads()
+    assert asked.any({ r => r.contains("fs/list") }) && asked.any({ r => r.contains("fs/preview") })
+    s.outside = Outside {}
+    s.ready()
+    assert s.outside.all
+}
+
+test "a Word document with edits is compared, keeps them, and says so only when the file is another one" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.link = .Open
+        s.outside = Outside {}
+        let path = s.preview.path.clone()
+        s.word_action(.Type("Mine. "))
+        let _ = s.word_turn(WORD_NOW)
+        s.tell("changed",path,"a")
+        assert !s.word.file.is_stale
+        let _ = s.outside_turn(1000)
+        assert s.word.file.asked.is_some()
+        s.word_answer(s.word.doc[0].file.hash.clone())
+        assert !s.word.file.is_stale
+        s.tell("changed",path,"b")
+        let _ = s.outside_turn(2000)
+        s.word_answer("sha256:other")
+        assert s.word.file.is_stale && s.preview.dirty && s.has_words("Mine.")
+    }
+}
+
+test "a document in another tab is compared when it shows again" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.link = .Open
+        s.outside = Outside {}
+        let path = s.preview.path.clone()
+        s.word_status()
+        s.file_arrived(document("${s.root}/Notes.md",std.bytes.of_str("# Notes"))?)
+        s.tell("changed",path,"a")
+        let _ = s.outside_turn(1000)
+        assert s.outside.files.contains(path)
+        assert s.unpark(path)
+        let _ = s.outside_turn(2000)
+        assert s.word.file.asked.is_some() && s.preview.dirty && !s.outside.files.contains(path)
+    }
+}
+
+test "a PDF with changes is only marked when its contents are others" {
+    provide { std.sys.Host } {
+        let s = fixture("project-files")
+        s.link = .Open
+        let desk = PdfDesk {}
+        let path = "${s.root}/First.pdf"
+        s.open_bytes(path,std.bytes.of_str(sample_report()))
+        s.work_on_pdfs(mut desk)
+        s.pdf_action(.Rotate)
+        s.work_on_pdfs(mut desk)
+        assert s.preview.dirty
+        s.outside = Outside {}
+        s.tell("changed",path,"a")
+        let _ = s.outside_turn(1000)
+        s.answer_read(sample_report())
+        assert !s.pdf.doc[0].is_stale && !s.browser.busy
+        s.tell("changed",path,"b")
+        let _ = s.outside_turn(2000)
+        s.answer_read("${sample_report()}\n% changed")
+        assert s.pdf.doc[0].is_stale && s.preview.dirty && !s.browser.busy
+    }
+}

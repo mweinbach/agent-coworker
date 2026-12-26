@@ -29,6 +29,8 @@ struct Browser {
     /// The file that is opening.
     stamp: u64 = 0,
     busy: bool = false,
+    /// The open file that is read again because it changed. Nobody waits for it.
+    again: str = "",
 }
 
 fn allowed(root: str, path: str) -> bool {
@@ -43,7 +45,8 @@ fn allowed(root: str, path: str) -> bool {
 /// Reads a folder again, or the project folder for "".
 fn State.browse(mut s: State, path: str) { s.list_folder(path,false) }
 
-priv fn State.list_folder(mut s: State, path: str, quiet: bool) {
+/// `quiet` is for a look that the user did not ask for: it says nothing when it fails.
+fn State.list_folder(mut s: State, path: str, quiet: bool) {
     let folder = if path == "" { s.root.clone() } else { s.full_path(path) }
     if !s.can_read_files(quiet) || s.browser.asked.contains(folder) { return }
     if !allowed(s.root,folder) { s.error = "Choose a path inside this project."; return }
@@ -75,6 +78,7 @@ fn State.open_file(mut s: State, path: str) {
     if s.unpark(full) { return }
     if !s.can_read_files(false) { return }
     if !allowed(s.root,full) { s.error = "Choose a path inside this project."; return }
+    if s.browser.busy && s.browser.again != "" { s.give_way() }
     if s.browser.busy { s.error = "Wait for the previous file to open."; return }
     if is_slides_path(full) { s.error = ""; s.open_slides(full); return }
     s.error = ""
@@ -87,6 +91,7 @@ priv fn most_bytes(path: str) -> u64 { if format(path) == .Pdf || is_word_file(p
 
 fn State.fetch_file(mut s: State, full: str) {
     if s.pending.len() >= 64 || !s.can_read_files(true) || !allowed(s.root,full) { return }
+    s.browser.again = ""
     if is_sheet_path(full) {
         s.serial += 1
         s.browser.stamp = s.serial
@@ -117,6 +122,8 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
     if q.method == "fs/list" { s.got_folder(q,status,move body); return }
     if q.method != "fs/preview" || q.stamp != s.browser.stamp { return }
     s.browser.busy = false
+    if s.is_beside_the_point() { return }
+    if status != 200 && s.browser.again != "" { s.not_read_again(status); return }
     if status != 200 { s.stop_reloading(); s.error = file_problem(status); return }
     let is_pdf = format(q.value) == .Pdf
     let most = most_bytes(q.value)

@@ -1,0 +1,149 @@
+/// Files that change while the project is open: another program, a command of an agent, or another window wrote them. The server
+/// tells which. The tree and the open files follow without a click.
+///
+/// Edits are never replaced. A file with edits is only compared, and its editor says when it really is another one on disk. The
+/// notice itself doesn't say so, as it also comes after our own saves.
+namespace desktop
+
+/// How often the tree and the open file are read again at most, in thousandths of a second.
+priv const OUTSIDE_PAUSE_MS: u64 = 250
+/// Some programs save by deleting the file and writing it anew. It has to be gone for longer than that.
+priv const GONE_MS: u64 = 700
+
+/// `gone_at` is when a file was found to be gone, once that was noticed.
+@derive(Copy)
+struct DiskChange { is_gone: bool = false, gone_at: Option<u64> = .None }
+
+struct Outside {
+    /// Open files that changed. Those of tabs that don't show wait here until they do.
+    files: std.BTreeMap<str,DiskChange> = std.BTreeMap.new(),
+    /// Listed folders with other entries now.
+    folders: std.BTreeMap<str,bool> = std.BTreeMap.new(),
+    /// More changed than was told, so everything that is open or listed has to be read again.
+    all: bool = false,
+    looked: u64 = 0,
+}
+
+/// A notice of the server about one file or folder.
+fn State.file_notice(mut s: State, p: std.json.Value) {
+    let path = string(p,"path")
+    if !allowed(s.root,path) { return }
+    let version = get(p,"version")
+    let is_gone = string(p,"kind") == "deleted"
+    if path == s.root && string(version,"fingerprint").starts_with("rescan:") { s.outside.all = true; return }
+    s.folder_changed(path)
+    if path != s.root { s.folder_changed(std.path.parent(path) ?? "") }
+    if !is_gone && s.shots_of_text.known.contains(path) { s.forget_shot(path); if s.text_open() { s.preview.text.break_anew() } }
+    for open in s.open_files() {
+        let is_inside = is_gone && std.path.is_under_in(std.path.host_flavor(),open,path)
+        if (open != path && !is_inside) || (!is_gone && s.has_version(open,version)) { continue }
+        s.outside.files.insert(open.clone(),DiskChange { is_gone })
+    }
+}
+
+priv fn State.folder_changed(mut s: State, path: str) {
+    if s.browser.folder != "" && (path == s.browser.folder || s.browser.inside.contains(path)) { s.outside.folders.insert(path.clone(),true) }
+}
+
+priv fn State.open_files(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for tab in s.chrome.rail { if tab is .File(path) { out.push(path.clone()) } }
+    let shown = s.open_path()
+    if shown != "" && !out.contains(shown) { out.push(shown) }
+    out
+}
+
+/// Whether the open editor read or wrote just this version. The server names the contents to editors and the file itself in
+/// notices, so that only times and size can be compared.
+priv fn State.has_version(s: State, path: str, version: std.json.Value) -> bool {
+    if path != s.open_path() { return false }
+    let own = if s.slides.is_open() { s.slides.file.version.clone() ?? .Null }
+        else if s.word_open() && s.word.doc[0].file.version is .Some(v) { std.json.Value.parse(wire.encode(v)) ?? .Null }
+        else { std.json.Value.Null }
+    if own is .Null { return false }
+    for name in ["modifiedAtMs","changeTimeMs","size"] {
+        let (a,b) = (get(own,name).as_f64(),get(version,name).as_f64())
+        if a.is_none() || a != b { return false }
+    }
+    true
+}
+
+/// Reads again what changed, a few times a second at most. True if the window has to be drawn again.
+fn State.outside_turn(mut s: State, now: u64) -> bool {
+    if s.link != .Open || s.reconnect || now < s.outside.looked.saturating_add(OUTSIDE_PAUSE_MS) { return false }
+    if !s.outside.all && s.outside.files.is_empty() && s.outside.folders.is_empty() { return false }
+    s.outside.looked = now
+    if std.mem.replace(mut s.outside.all,false) {
+        for path in s.open_files() { s.outside.files.insert(path.clone(),DiskChange {}) }
+        if s.browser.folder != "" {
+            s.outside.folders.insert(s.browser.folder.clone(),true)
+            for path in s.browser.inside.keys_cloned() { s.outside.folders.insert(path.clone(),true) }
+        }
+    }
+    if s.files_open {
+        for path in s.outside.folders.keys_cloned() {
+            // An answer that is on its way can be from before the change.
+            if s.browser.asked.contains(path) || s.pending.len() >= 32 { continue }
+            let _ = s.outside.folders.remove(path)
+            s.list_folder(path,true)
+        }
+    }
+    let tabs = s.open_files()
+    let shown = s.open_path()
+    let is_changed = false
+    for path in s.outside.files.keys_cloned() {
+        if !tabs.contains(path) { let _ = s.outside.files.remove(path); continue }
+        if path != shown { continue }
+        let .Some(change) = s.outside.files.remove(path) else { continue }
+        if change.is_gone {
+            let since = change.gone_at ?? now
+            if now-since < GONE_MS { s.outside.files.insert(path.clone(),DiskChange { is_gone: true, gone_at: .Some(since) }); continue }
+            s.toast(Toast { key: "gone $path", title: "${std.path.file_name(path) ?? path} was moved or deleted", tone: .Warning,
+                about: if s.file_edited() { "Your unsaved changes are still open here." } else { "The last version is still open here." } })
+            is_changed = true
+        } else if !s.look_again(path) { s.outside.files.insert(path.clone(),change) }
+    }
+    is_changed
+}
+
+/// Compares the file that shows with the disk. False if that has to wait.
+fn State.look_again(mut s: State, path: str) -> bool {
+    if s.slides.is_open() {
+        if s.slides.file.loading || s.slides.file.saving.is_some() { return false }
+        s.look_at_slides()
+        return true
+    }
+    // It looks by itself, and saves each change right away.
+    if s.sheet.is_open() { s.sheet.save.checked_ns = 0; return true }
+    if s.word_open() {
+        if s.word_busy() { return false }
+        s.look_at_word()
+        return true
+    }
+    if s.browser.busy || (s.pdf_open() && s.pdf.doc[0].is_saving) { return false }
+    s.fetch_file(path)
+    if s.browser.busy { s.browser.again = path.clone() }
+    s.browser.busy
+}
+
+/// The file that is read again waits, as the user wants to see another one.
+fn State.give_way(mut s: State) {
+    let path = s.browser.again.clone()
+    s.stop_opening()
+    s.outside.files.insert(path,DiskChange {})
+}
+
+/// Whether the user went on to another file or closed this one while it was read again. It must not come back by itself.
+fn State.is_beside_the_point(mut s: State) -> bool {
+    if s.browser.again == "" || s.browser.again == s.open_path() { return false }
+    s.give_way()
+    true
+}
+
+/// The server could not give the file again. What shows stays, and a file that is gone has its own notice.
+fn State.not_read_again(mut s: State, status: u16) {
+    let path = std.mem.replace(mut s.browser.again,"")
+    s.stop_reloading()
+    // It changed again while it was read.
+    if status == 409 { s.outside.files.insert(path,DiskChange {}) }
+}

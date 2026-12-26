@@ -84,6 +84,7 @@ struct State {
     recent: Vec<str> = [],
     feed: Feed = Feed {},
     browser: Browser = Browser {},
+    outside: Outside = Outside {},
     preview: Document = Document {},
     word: WordView = WordView {},
     pdf: PdfView = PdfView {},

@@ -27,6 +27,7 @@ priv struct LiveServer {
 priv struct Launch {
     project: protocol.Workspace,
     home: harness.Home,
+    watches_files: bool,
     stop: std.sync.Channel<()>,
 }
 
@@ -155,7 +156,7 @@ priv fn supervise(state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients
                 bind_program_workspace(mut child)
                 child.launch_path = .None
                 child.sandboxed_writes = input.yolo ?? false
-                let request = Launch { project: entry.clone(), home: child, stop }
+                let request = Launch { project: entry.clone(), home: child, watches_files: state.watches_files, stop }
                 match launches.try_send(move request) {
                     .Ok(()) => {}
                     .Err(.Closed { item } | .Full { item }) => {
@@ -202,7 +203,7 @@ priv fn stop_server(move s: LiveServer) needs { std.tasks.Tasks } {
 
 priv fn run_secondary(move seed: Launch, ready: std.sync.Channel<str>,
     queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects } {
-    let Launch { project, home, stop } = move seed
+    let Launch { project, home, watches_files, stop } = move seed
     defer std.sync.Channel.release(move stop)
     let .Some(token) = fresh_token() else { let _ = ready.try_send(""); return }
     if (try harness.recover(home)).is_err() { let _ = ready.try_send(""); return }
@@ -210,7 +211,7 @@ priv fn run_secondary(move seed: Launch, ready: std.sync.Channel<str>,
     let .Ok(server) = try model_http.Loopback.open() else { let _ = ready.try_send(""); return }
     defer model_http.Loopback.close(move server)
     let info = Listener {
-        home, token: token.clone(), reported: project.path.clone(), port: server.port, since: std.sys.Clock.now(),
+        home, token: token.clone(), reported: project.path.clone(), port: server.port, since: std.sys.Clock.now(), watches_files,
     }
     let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: [project] })
     defer std.sync.Shared.release_mutex(move peers)
@@ -279,7 +280,9 @@ priv fn serve_project(l: model_http.Loopback, state: Listener, peers: std.sync.S
     queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects, DesktopDevices, AgentPool } {
     scope {
         let jobs = fork { agent_workers(state.home,peers) }
+        let eye = fork { if state.watches_files { watch_files(state.home,peers) } }
         l.serve_pool { mut c => handle(mut c,state,peers,queue) }
         jobs.cancel()
+        eye.cancel()
     }
 }

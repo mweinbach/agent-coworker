@@ -262,13 +262,6 @@ priv fn State.finish_leaving_pdf(mut s: State, next: PdfLeave) {
     }
 }
 
-fn State.pdf_changed_on_disk(mut s: State, hash: str) {
-    if hash == s.pdf.doc[0].hash { return }
-    // Another file that is opening goes first.
-    if s.pdf.doc[0].is_dirty() || s.pdf.doc[0].is_saving || s.browser.busy { s.pdf.doc[0].is_stale = true; return }
-    s.finish_leaving_pdf(.Reload)
-}
-
 /// The connection was made anew. The worker still has the document, but what it was asked last may be lost.
 fn State.restart_pdf(mut s: State) {
     s.pdf.asked = 0
@@ -373,6 +366,7 @@ fn State.pdf_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
         let path = opening.path.clone()
         s.pdf.opening = .None
         s.browser.busy = false
+        if s.is_beside_the_point() { return }
         match move answer {
             .Opened { status, hash } => s.show_pdf(path,doc,move status,hash)
             .Unreadable(why) => { s.stop_reloading(); s.error = move why }

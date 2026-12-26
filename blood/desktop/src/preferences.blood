@@ -38,7 +38,6 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
         s.next_model = model
         s.for_next_chat()
     }
-    s.allowed = [id for name in strings(data,"allowedProviders",64) if setup_visible(name) && protocol.ProviderId.parse(name) is .Some(id)]
     s.projects.clear()
     s.chat_space_id = ""
     let history = strings(data,"projects",MAX_PROJECTS)
@@ -61,7 +60,6 @@ priv fn State.preference_body(s: State) -> str {
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
         ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
         ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)), ("efforts",s.picker.saved()),
-        ("allowedProviders",loose.list([loose.text(id.text()) for id in s.allowed])),
         ("autoStart",loose.flag(s.auto_start)), ("notify",loose.flag(s.notify)),
     ]).encode()
 }
@@ -88,6 +86,7 @@ fn State.store_preferences(mut s: State) needs { std.sys.Fs } {
         std.sys.IoError { .. } => { s.error = "Could not save your desktop preferences."; return }
     }
     s.profile_loaded = true
+    s.store_allowed()
 }
 
 /// Unsigned developer builds have neither an install target nor trusted keys.
@@ -294,29 +293,8 @@ test "a provider needs explicit consent once, which the next launch remembers" {
     assert s.setup_models.grants.providers == [.Openai] && s.setup_models.grants.settings
     let restored = State {}
     assert restored.read_preferences(s.preference_body())
-    // Reading the settings allows nothing yet, and a server of the user's own only gets what its launcher says.
-    assert restored.setup_models.grants.empty() && restored.allowed == [.Openai]
-    restored.server = "/Example/server"
-    restored.allow_again()
-    assert restored.setup_models.grants.empty()
-    restored.server = ""
-    restored.allow_again()
-    assert restored.setup_models.grants.providers == [.Openai] && restored.setup_models.grants.settings && restored.setup_models.grants.valid()
-    assert !restored.needs_provider_permission("openai") && restored.needs_provider_permission("anthropic")
-    // Names that setup doesn't offer can't come from it.
-    let edited = State {}
-    assert edited.read_preferences(r#"{"format":"desktop-1","allowedProviders":["bedrock","nobody","claude-sdk",7]}"#)
-    edited.allow_again()
-    assert edited.setup_models.grants.providers == [.ClaudeSdk] && !edited.setup_models.grants.settings
-    // Disconnecting an app takes its permission back. A key can be entered again.
-    edited.allowed.push(.Openai)
-    edited.provider_signed("claude-sdk",false)
-    edited.provider_signed("openai",false)
-    assert edited.allowed == [.Openai]
-    edited.provider_signed("codex-cli",true)
-    assert edited.allowed == [.Openai]
-    edited.provider_signed("claude-sdk",true)
-    assert edited.allowed == [.Openai,.ClaudeSdk]
+    // They have a file of their own.
+    assert restored.setup_models.grants.empty() && s.allowed.providers == [.Openai]
     for flag in ["--enable-provider","programs","allow-provider-settings","grantProvider"] {
         assert !s.preference_body().contains(flag)
     }
@@ -329,7 +307,7 @@ test "Claude Code can be allowed without choosing a program, since the server fi
     s.act(.SetupModel(.Expand("claude-sdk")))
     s.act(.SetupModel(.Request))
     s.act(.SetupModel(.Allow))
-    assert s.reconnect && s.allowed == [.ClaudeSdk] && s.setup_models.grants.valid()
+    assert s.reconnect && s.allowed.providers == [.ClaudeSdk] && s.setup_models.grants.valid()
     assert s.setup_models.grants.providers == [.ClaudeSdk] && s.setup_models.grants.programs.is_empty() && !s.setup_models.grants.settings
     assert !s.needs_provider_permission("claude-sdk")
 }
@@ -359,5 +337,5 @@ test "enabling the installed Claude client selects a program without accessing a
     assert s.setup_models.grants.programs.len() == 1 && s.setup_models.has_program("claude-sdk")
     assert s.setup_models.grants.programs[0].1 == "/Example/Installed clients/claude"
     assert s.reconnect && s.setup_models.grants.providers == [.ClaudeSdk] && !s.setup_models.grants.settings
-    assert !s.preference_body().contains("Installed clients") && s.pending.is_empty() && s.allowed == [.ClaudeSdk]
+    assert !s.preference_body().contains("Installed clients") && s.pending.is_empty() && s.allowed.programs.len() == 1
 }

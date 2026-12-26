@@ -1,10 +1,10 @@
 /// Provider access is a local launcher decision. No catalog, project file or protocol reply can authorize an account
-/// or executable. The user confirms each provider once in the main window, which restarts the worker. The app's own
-/// settings keep which ones, but never the path of a program. An agent program
+/// or executable. The user confirms each provider once in the main window, which restarts the worker. It then stays
+/// allowed until they disconnect it, see allowed.blood. An agent program
 /// needs no choice: the server looks for an installed one and downloads what it may.
 namespace desktop
 
-priv fn client_name(id: protocol.ProviderId) -> str {
+fn client_name(id: protocol.ProviderId) -> str {
     match id {
         .ClaudeSdk => "Claude Code"
         .CodexCli => "Codex CLI"
@@ -13,7 +13,7 @@ priv fn client_name(id: protocol.ProviderId) -> str {
     }
 }
 
-priv fn account_access(id: protocol.ProviderId) -> bool { !(id is .ClaudeSdk | .Lmstudio | .AntigravityAcp) }
+fn account_access(id: protocol.ProviderId) -> bool { !(id is .ClaudeSdk | .Lmstudio | .AntigravityAcp) }
 
 fn State.needs_provider_permission(s: State, name: str) -> bool {
     let .Some(id) = protocol.ProviderId.parse(name) else { return false }
@@ -52,7 +52,7 @@ fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file:
     let picked = file != ""
     if picked {
         if client_name(id) == "" || s.setup_models.has_program(id.text()) { return }
-        if file.len() > 4096 || !std.path.is_abs(file) || file.contains("\u{0}") || file.contains("\n") || file.contains("\r") {
+        if !is_program_path(file) {
             s.error = "Choose the installed program, without command-line arguments."
             return
         }
@@ -64,40 +64,13 @@ fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file:
     if !launch.valid() { return }
     s.setup_models.grants = move launch
     s.remember_provider(id)
+    if picked { s.remember_program(id,file) }
     s.setup_models.requested = .None
     s.setup_models.problem = ""
     s.pages.models.fresh = id.text()
     s.info = "Restarting the project to apply your choice…"
     s.error = ""
     s.reconnect = true
-}
-
-/// Allows what the user allowed in an earlier launch. A custom server only gets what its launcher says.
-fn State.allow_again(mut s: State) {
-    if s.server != "" { return }
-    for id in s.allowed.clone() {
-        if !s.setup_models.grants.providers.contains(id) { s.setup_models.grants.providers.push(id) }
-        if account_access(id) { s.setup_models.grants.settings = true }
-    }
-}
-
-priv fn State.remember_provider(mut s: State, id: protocol.ProviderId) {
-    if s.allowed.contains(id) { return }
-    s.allowed.push(id)
-    s.effects.push(.Remember)
-}
-
-/// Disconnecting an agent program takes the permission back from the next launch on, or its own sign-in would connect it
-/// again. Signing in once more brings it back.
-fn State.provider_signed(mut s: State, name: str, is_in: bool) {
-    let .Some(id) = protocol.ProviderId.parse(name) else { return }
-    if client_name(id) == "" || s.server != "" { return }
-    if is_in {
-        if s.setup_models.enabled(name) { s.remember_provider(id) }
-    } else if s.allowed.contains(id) {
-        s.allowed.retain(|x| x != id)
-        s.effects.push(.Remember)
-    }
 }
 
 fn State.choose_provider_program(mut s: State, id: protocol.ProviderId) needs { ui.desktop.Host } {
@@ -134,7 +107,7 @@ fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
             _ => "Cowork may use this provider in the projects you open. Models may incur charges when you send a message."
         }
         paragraph(mut v,"access",detail,p.dim)
-        paragraph(mut v,"duration","This restarts the workspace server. Cowork remembers your choice. No message will be sent.",p.dim,13.0)
+        paragraph(mut v,"duration","This restarts the workspace server. Your choice stays until you disconnect it. No message will be sent.",p.dim,13.0)
         if account_access(id) && !s.setup_models.grants.settings {
             paragraph(mut v,"accounts","Also allow Cowork to manage provider sign-in for the local desktop profile.",p.dim,13.0)
         }

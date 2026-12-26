@@ -1,0 +1,120 @@
+/// One copy of the app for each home.
+///
+/// The first copy holds a lock on a file as long as it runs, so a crash leaves nothing behind. Another copy that starts writes
+/// down what it was asked to open, lets the first one come to the front, and ends. The first copy looks for such a
+/// request a few times in a second.
+namespace desktop
+
+const LOCK_FILE: str = "instance.lock"
+const ASK_FILE: str = "instance.activate"
+
+enum Claim { Mine(RunMarker), Taken, Unknown }
+
+/// What a second copy was started with.
+@derive(Eq)
+struct Request { mode: Mode = .Main, chat: str = "", folder: str = "" }
+
+/// Takes the lock of this home. A disk that has no locks doesn't keep the app from starting.
+fn claim_home(home: str) -> Claim needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(std.path.join(home,LOCK_FILE),.ReadWriteCreateNoFollow) else { return .Unknown }
+    match try std.sys.Fs.lock(fd,.ExclusiveNonBlocking) {
+        .Ok(_) => {
+            // What an earlier copy didn't get to is old by now.
+            let _ = try std.sys.Fs.remove(std.path.join(home,ASK_FILE))
+            .Mine(RunMarker { handle: move fd })
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind == .WouldBlock { .Taken } else { .Unknown }
+        }
+    }
+}
+
+fn release_home(move claim: Claim) needs { std.sys.Fs } {
+    match move claim {
+        .Mine(marker) => { let RunMarker { handle } = move marker; std.sys.Fs.close_quiet(move handle) }
+        .Taken | .Unknown => {}
+    }
+}
+
+/// Asks the copy that runs to open something. Says whether it did.
+fn hand_over(home: str, ask: Request) -> bool needs { std.sys.Fs, std.sys.Clock, native_shell.System } {
+    let file = std.path.join(home,ASK_FILE)
+    if (try std.sys.Fs.write_atomic(file,std.bytes.of_str(ask.written()).view_of())).is_err() { return false }
+    native_shell.System.yield_front()
+    for _ in 0..60 {
+        std.time.sleep(std.time.millis(50))
+        if !(std.sys.Fs.exists(file) ?? true) { return true }
+    }
+    let _ = try std.sys.Fs.remove(file)
+    false
+}
+
+/// The request of another copy, once.
+fn asked_to_open(home: str) -> Option<Request> needs { std.sys.Fs } {
+    let file = std.path.join(home,ASK_FILE)
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,16384) catch { std.sys.IoError { .. } => return .None }
+    // A request that stays would open its window again and again.
+    if (try std.sys.Fs.remove(file)).is_err() { return .None }
+    .Some(Request.read(std.text.from_utf8_lossy(bytes.view_of())))
+}
+
+priv fn Request.written(a: Request) -> str {
+    let mode = match a.mode { .Main => "main", .Quick => "quick", .Utility => "utility", .Thread => "thread" }
+    loose.object([("open",loose.text(mode)),("chat",loose.text(a.chat)),("folder",loose.text(a.folder))]).encode()
+}
+
+/// A request that makes no sense still brings the window to the front.
+priv fn Request.read(body: str) -> Request {
+    let .Ok(data) = try std.json.Value.parse(body) else { return Request {} }
+    let (chat,folder) = (string(data,"chat"),string(data,"folder"))
+    let mode: Mode = match string(data,"open") {
+        "quick" => .Quick
+        "utility" => .Utility
+        "thread" => if chat != "" && chat.len() <= 1024 { .Thread } else { .Main }
+        _ => .Main
+    }
+    Request { mode, chat: if mode == .Thread { chat } else { "" }, folder: if project_path(folder) { folder } else { "" } }
+}
+
+/// Does what another copy asked for.
+fn AllWindows.answer_ask(mut d: AllWindows, ask: Request) {
+    if ask.folder != "" && ask.folder != d.main.root { d.main.act(.Workspace(ask.folder.clone())) }
+    match ask.mode {
+        .Main => d.main.raise = true
+        _ => d.main.chrome.opening = .Some((ask.mode,ask.chat.clone()))
+    }
+}
+
+test "a second copy finds the home taken, and its request arrives once" {
+    provide { std.sys.Host, native_shell.System.Nothing } {
+        let home = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-instance-${std.sys.Clock.wall().ns}")
+        assert (try std.sys.Fs.make_dir_all(home)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let _ = try std.sys.Fs.write_atomic(std.path.join(home,ASK_FILE),b"old")
+        let first = claim_home(home)
+        assert first is .Mine(_)
+        assert asked_to_open(home).is_none()
+        let second = claim_home(home)
+        assert second is .Taken
+        release_home(move second)
+        let ask = Request { mode: .Thread, chat: "a \"b\"" }
+        let _ = try std.sys.Fs.write_atomic(std.path.join(home,ASK_FILE),std.bytes.of_str(ask.written()).view_of())
+        assert asked_to_open(home) == .Some(ask)
+        assert asked_to_open(home).is_none()
+        release_home(move first)
+        let third = claim_home(home)
+        assert third is .Mine(_)
+        release_home(move third)
+    }
+}
+
+test "a broken request only shows the window" {
+    assert Request.read("") == Request {} && Request.read("[1]") == Request {}
+    assert Request.read(r#"{"open":"thread"}"#) == Request {} && Request.read(r#"{"open":"quick","folder":"../x"}"#) == Request { mode: .Quick }
+    let d = AllWindows { main: fixture("chat-demo") }
+    d.answer_ask(Request {})
+    assert d.main.raise
+    d.answer_ask(Request { mode: .Quick })
+    assert d.main.chrome.opening == .Some((.Quick,""))
+}

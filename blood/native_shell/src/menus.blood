@@ -1,0 +1,45 @@
+/// The menu bar of the system. macOS has one, and an app draws its own elsewhere.
+///
+/// `ui` makes the App, Edit, View and Window menus with the items that macOS itself answers, such as Hide, Copy and
+/// Minimize. The items here go in front of those, and a menu with another name is made.
+namespace native_shell
+
+pub const CMD: u8 = 1
+pub const SHIFT: u8 = 2
+pub const ALT: u8 = 4
+pub const CTRL: u8 = 8
+
+@derive(Eq)
+pub struct MenuBar { menus: Vec<Menu> }
+
+/// `name` is the title, or "App" for the first menu, which has the name of the app.
+@derive(Eq)
+pub struct Menu { name: str, items: Vec<Item> }
+
+@derive(Eq)
+pub enum Item {
+    /// The window about the app that macOS makes itself.
+    About(str),
+    Rule,
+    /// The key is only shown. While a window has the keyboard, the app decides what a shortcut does there.
+    Pick { number: u64, label: str, key: str, mods: u8, enabled: bool, checked: bool },
+}
+
+/// The lines that `cowork_shell_menus` reads.
+fn MenuBar.encoded(b: MenuBar) -> str {
+    let out = ""
+    for menu in b.menus {
+        out.push("menu\t${plain(menu.name)}\n")
+        for item in menu.items {
+            match item {
+                .About(label) => out.push("about\t${plain(label)}\n")
+                .Rule => out.push("rule\n")
+                .Pick { number, label, key, mods, enabled, checked } => {
+                    let flags: u8 = (if enabled { 0u8 } else { 1u8 }) + (if checked { 2u8 } else { 0u8 })
+                    out.push("item\t$number\t${plain(label)}\t${plain(key)}\t$mods\t$flags\n")
+                }
+            }
+        }
+    }
+    out
+}

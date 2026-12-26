@@ -1,0 +1,266 @@
+/// The windows as the system sees them: where they are, what is dropped on them, the menu bar and the tray icon.
+///
+/// [[AllWindows.meet_windows]] runs right after windows open and before anything is drawn, so that a window appears at the
+/// place where it was the last time. [[AllWindows.tend_native]] runs once in every turn of the event loop.
+namespace desktop
+
+const PLACE_FILE: str = "window-state.json"
+/// How long a window has to stay before its place is kept, and how often this looks, in billionths of a second.
+priv const SETTLED: u64 = 300_000_000
+priv const LOOK_EVERY: u64 = 200_000_000
+/// A desktop can get its tray later than the app starts.
+priv const TRAY_AGAIN: u64 = 5_000_000_000
+
+/// The longest that the event loop may sleep, in thousandths of a second. The system can't wake it for what happens here.
+const LONGEST_PAUSE: u64 = 100
+
+struct Native {
+    /// The windows that the system knows by their number, and whether it found them.
+    met: Vec<(u64,bool)> = [],
+    place: Option<WindowPlace> = .None,
+    /// The size to open with. It counts in points, for a desktop that doesn't tell where a window is.
+    first_size: Option<ui.app.Size> = .None,
+    /// Where the window went, and since when it is there.
+    moved: Option<(WindowPlace,u64)> = .None,
+    looked: u64 = 0,
+    menus: Option<native_shell.MenuBar> = .None,
+    tray: Option<bool> = .None,
+    tray_asked: u64 = 0,
+}
+
+/// Where the main window is while it is neither maximized nor full screen, in the units of the system.
+@derive(Copy,Eq)
+struct WindowPlace { at: native_shell.Area, maximized: bool, wide: f32, high: f32 }
+
+/// macOS shows a window only once it has something in it. Elsewhere it waits until it is in its place.
+fn Native.shows(n: Native, window: u64) -> bool {
+    if std.os.macos() { return true }
+    for (id,_) in n.met { if id == window { return true } }
+    false
+}
+
+fn Native.found(n: Native, window: u64) -> bool {
+    for (id,found) in n.met { if id == window { return found } }
+    false
+}
+
+fn AllWindows.open_ids(d: AllWindows) -> Vec<u64> {
+    let ids: Vec<u64> = [0]
+    for s in d.small { if !s.chrome.unseen { ids.push(s.chrome.window) } }
+    ids
+}
+
+/// Makes the system know new windows, and puts the main one where it was. Says whether there were any.
+fn AllWindows.meet_windows(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { native_shell.System } {
+    let kept: Vec<(u64,bool)> = []
+    for (id,found) in std.mem.take(mut d.native.met) {
+        if r.is_open(id) { kept.push((id,found)) } else { native_shell.System.forget(id) }
+    }
+    d.native.met = move kept
+    let any = false
+    for id in d.open_ids() {
+        let known = false
+        for (old,_) in d.native.met { if old == id { known = true } }
+        if known { continue }
+        let .Some(i) = r.find_slot(id) else { continue }
+        let .Some(slot) = r.take_slot(i) else { continue }
+        let host = slot.sh.host_handle()
+        r.restore_slot(i,move slot)
+        let found = host != 0 && native_shell.System.adopt(host,id,d.title_of(id))
+        if found && id == 0 && d.native.place is .Some(place) {
+            let _ = native_shell.System.place(0,fit_on_screen(place.at,native_shell.System.areas()),place.maximized)
+        }
+        d.native.met.push((id,found))
+        any = true
+    }
+    any
+}
+
+/// Keeps a window where it was when enough of it shows to take hold of it. Otherwise it goes to the main screen.
+fn fit_on_screen(at: native_shell.Area, areas: Vec<native_shell.Area>) -> native_shell.Area {
+    if areas.is_empty() { return at }
+    let best = areas[0]
+    let most: i64 = 0
+    for a in areas {
+        let w = std.num.min(at.x+at.w,a.x+a.w)-std.num.max(at.x,a.x)
+        let h = std.num.min(at.y+at.h,a.y+a.h)-std.num.max(at.y,a.y)
+        if w > 0 && h > 0 && w*h > most { most = w*h; best = a }
+    }
+    let (w,h) = (std.num.min(at.w,best.w),std.num.min(at.h,best.h))
+    let shown = std.num.min(at.x+w,best.x+best.w)-std.num.max(at.x,best.x)
+    let low = best.y+best.h-at.y
+    if most > 0 && shown >= std.num.min(200,w) && at.y >= best.y && low >= std.num.min(120,h) { return native_shell.Area { x: at.x, y: at.y, w, h } }
+    let x = std.num.clamp(at.x,best.x,best.x+best.w-w)
+    let y = std.num.clamp(at.y,best.y,best.y+best.h-h)
+    native_shell.Area { x, y, w, h }
+}
+
+fn Native.restore(mut n: Native, home: str) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(home,PLACE_FILE),4096) catch { std.sys.IoError { .. } => return }
+    let .Some(place) = read_place(std.text.from_utf8_lossy(bytes.view_of())) else { return }
+    n.first_size = .Some(ui.app.Size { w: place.wide, h: place.high })
+    n.place = .Some(place)
+}
+
+fn read_place(body: str) -> Option<WindowPlace> {
+    let data = std.json.Value.parse(body) ?? return .None
+    let n: Vec<i64> = []
+    for key in ["x","y","width","height","pointsWide","pointsHigh"] {
+        let value = get(data,key).as_i64() ?? return .None
+        if value < -100_000 || value > 100_000 { return .None }
+        n.push(value)
+    }
+    if n[2] < 200 || n[3] < 150 || n[4] < 200 || n[5] < 150 || n[4] > 16_000 || n[5] > 16_000 { return .None }
+    .Some(WindowPlace { at: native_shell.Area { x: n[0], y: n[1], w: n[2], h: n[3] }, maximized: get(data,"isMaximized").as_bool() ?? false, wide: n[4].to_f32(), high: n[5].to_f32() })
+}
+
+fn WindowPlace.written(p: WindowPlace) -> str {
+    let points = (p.wide.to_i64(),p.high.to_i64())
+    "{\"x\":${p.at.x},\"y\":${p.at.y},\"width\":${p.at.w},\"height\":${p.at.h},\"isMaximized\":${p.maximized},\"pointsWide\":${points.0},\"pointsHigh\":${points.1}}"
+}
+
+/// What the window has now, over what was kept. Only a normal window has a place to go back to.
+fn WindowPlace.after(old: Option<WindowPlace>, at: native_shell.Area, state: native_shell.WindowState, points: ui.app.Size) -> Option<WindowPlace> {
+    match state {
+        .Normal => .Some(WindowPlace { at, maximized: false, wide: points.w, high: points.h })
+        .Maximized => .Some(if old is .Some(p) { WindowPlace { maximized: true, ..p } } else { WindowPlace { at, maximized: true, wide: points.w, high: points.h } })
+        .FullScreen | .Away => old
+    }
+}
+
+/// Keeps the place of the main window once it stays there.
+priv fn AllWindows.keep_place(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>, now: u64) needs { native_shell.System, std.sys.Fs } {
+    if d.main.mode != .Main || d.main.home == "" { return }
+    let .Some(i) = r.find_slot(0) else { return }
+    let .Some(slot) = r.take_slot(i) else { return }
+    let vp = slot.session.scene.slab.v.vp()
+    r.restore_slot(i,move slot)
+    let scale = d.main.chrome.scale_now.to_f32()/1000.0
+    let points = ui.app.Size { w: (vp.w*scale).round(), h: (vp.h*scale).round() }
+    let seen: Option<WindowPlace> = if native_shell.System.frame(0) is .Some((at,state)) { WindowPlace.after(d.native.place,at,state,points) }
+        else if d.native.found(0) { .None }
+        else { WindowPlace.after(.None,native_shell.Area { x: 0, y: 0, w: points.w.to_i64(), h: points.h.to_i64() },.Normal,points) }
+    let .Some(place) = seen else { return }
+    if d.native.place == .Some(place) { d.native.moved = .None; return }
+    if d.native.moved is .Some((last,since)) && last == place {
+        if now-since < SETTLED { return }
+        d.native.place = .Some(place)
+        d.native.moved = .None
+        let _ = try std.sys.Fs.write_atomic(std.path.join(d.main.home,PLACE_FILE),std.bytes.of_str(place.written()).view_of())
+        return
+    }
+    d.native.moved = .Some((place,now))
+}
+
+/// Everything of the system that has a turn of its own. Says whether something on the screen changed.
+fn AllWindows.tend_native(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { native_shell.System, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let dirty = d.hear_system()
+    let now = std.sys.Clock.now()
+    if now-d.native.looked >= LOOK_EVERY {
+        d.native.looked = now
+        d.keep_place(mut r,now)
+        if asked_to_open(d.main.home) is .Some(ask) { d.answer_ask(ask); dirty = true }
+    }
+    if std.os.macos() {
+        let bar = menu_bar(app_menus(d.main,true))
+        let same = if d.native.menus is .Some(old) { old == bar } else { false }
+        if !same {
+            let _ = native_shell.System.menus(bar)
+            d.native.menus = .Some(move bar)
+        }
+    }
+    if d.show_tray(now) { dirty = true }
+    if d.main.raise { let _ = native_shell.System.order(0,.Front) }
+    for s in d.small { if s.raise { let _ = native_shell.System.order(s.chrome.window,.Front) } }
+    if std.mem.take(mut d.main.chrome.order) is .Some(what) {
+        if !order_window(mut r,0,what) { d.main.info = NO_ORDER }
+        dirty = true
+    }
+    for s in mut d.small {
+        if std.mem.take(mut s.chrome.order) is .Some(what) {
+            if !order_window(mut r,s.chrome.window,what) { s.info = NO_ORDER }
+            dirty = true
+        }
+    }
+    dirty
+}
+
+priv const NO_ORDER: str = "Your desktop only does this from its own title bar."
+
+priv fn order_window(mut r: ui.app.Runner<u64,Msg>, id: u64, what: native_shell.Order) -> bool needs { native_shell.System, ui.WindowHost } {
+    if what != .FullScreen { return native_shell.System.order(id,what) }
+    let .Some(i) = r.find_slot(id) else { return false }
+    let .Some(slot) = r.take_slot(i) else { return false }
+    let _ = ui.WindowHost.toggle_fullscreen(slot.sh.host_handle())
+    r.restore_slot(i,move slot)
+    true
+}
+
+/// Rows of the tray menu.
+const TRAY_QUICK: u64 = 1
+const TRAY_NEW: u64 = 2
+const TRAY_SHOW: u64 = 3
+const TRAY_QUIT: u64 = 4
+
+priv fn AllWindows.show_tray(mut d: AllWindows, now: u64) -> bool needs { native_shell.System } {
+    let wanted = d.main.pages.options.icon_on
+    let same = d.native.tray == .Some(wanted)
+    if same && (!d.main.chrome.no_tray || now-d.native.tray_asked < TRAY_AGAIN) { return false }
+    d.native.tray = .Some(wanted)
+    d.native.tray_asked = now
+    let rows: Vec<Option<(u64,str)>> = [.Some((TRAY_QUICK,"Open Quick Chat")),.Some((TRAY_NEW,"New Chat")),.None,.Some((TRAY_SHOW,"Show Cowork")),.None,.Some((TRAY_QUIT,"Quit Cowork"))]
+    let missing = !native_shell.System.tray(wanted,rows) && wanted
+    let changed = missing != d.main.chrome.no_tray
+    d.main.chrome.no_tray = missing
+    changed
+}
+
+/// Takes what the user did outside of the windows' own events.
+priv fn AllWindows.hear_system(mut d: AllWindows) -> bool needs { native_shell.System, std.sys.Fs } {
+    let dirty = false
+    for _ in 0..64 {
+        let .Some(event) = native_shell.System.next() else { break }
+        // Only the worker looks into files, but a folder can open before there is one.
+        let folder = event is .Dropped { paths, .. } && !paths.is_empty() && is_folder(paths[0])
+        d.system_event(move event,folder)
+        dirty = true
+    }
+    dirty
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(stat) { stat.kind == .Dir } else { false } }
+
+fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, folder: bool) {
+    match move event {
+        .Hover { window, over } => {
+            if window == 0 { d.main.hover_files(over) } else if d.at(window) is .Some(i) { d.small[i].hover_files(over) }
+        }
+        .Dropped { window, paths } => {
+            if window == 0 { d.main.take_files(move paths,folder) } else if d.at(window) is .Some(i) { d.small[i].take_files(move paths,folder) }
+        }
+        .DroppedImage { window, png } => {
+            if window == 0 { d.main.take_picture(move png) } else if d.at(window) is .Some(i) { d.small[i].take_picture(move png) }
+        }
+        .Menu(number) => if menu_message(app_menus(d.main,true),number) is .Some(msg) {
+            if !(msg is .OpenUrl(_) | .Chrome(.QuickWindow) | .Chrome(.Overview)) { d.main.raise = true }
+            d.main.act(move msg)
+        }
+        .TrayIcon => d.main.raise = true
+        .Tray(row) => match row {
+            TRAY_QUICK => d.main.act(.Chrome(.QuickWindow))
+            TRAY_NEW => { d.main.raise = true; d.main.act(.New) }
+            TRAY_SHOW => d.main.raise = true
+            // A question about unsaved work shows in the window.
+            TRAY_QUIT => { d.main.act(.Quit); if !d.main.quit { d.main.raise = true } }
+            _ => {}
+        }
+    }
+}
+
+fn State.hover_files(mut s: State, over: bool) { s.chrome.drop_over = over && (s.takes_drops() || s.choosing_first_project) }
+
+/// Closing takes the icon away before the windows go.
+fn AllWindows.leave_system(d: AllWindows) needs { native_shell.System } {
+    let _ = native_shell.System.tray(false,[])
+    for (id,_) in d.native.met { native_shell.System.forget(id) }
+}

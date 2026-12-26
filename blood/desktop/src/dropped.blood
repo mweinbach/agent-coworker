@@ -1,0 +1,247 @@
+/// Files and pictures that come from outside the app: dropped on the window, or pasted from the clipboard.
+///
+/// The worker reads them, so that a slow disk or a large picture never holds up the window. A file of the project that can
+/// be attached goes with the message like one from "Attach files". A folder or another file of the project puts its path into
+/// the message, because the agent can open it there.
+///
+/// Anything else stays in memory until the message goes out, and nothing is written into the project for it. Its place in
+/// [[State.attachments]] is a name that begins with [[HELD]], which no file has. A picture that is too large for a
+/// message, as a screenshot of a sharp screen often is, gets smaller.
+namespace desktop
+
+/// Begins the name of an attachment that is in [[State.held]] and not in the project.
+const HELD: str = "held:/"
+const MAX_ATTACHED: u64 = 8
+/// A picture may be this large before it gets smaller, and any other file this large at all.
+const MAX_DROPPED: u64 = 48 * 1024 * 1024
+/// The longer side of a picture that had to get smaller, in pixels.
+const SENT_SIDE: u32 = 2560
+
+struct Held { place: str, bytes: Vec<u8> }
+
+/// What the worker looks at, and the project that was open then.
+struct Dropped { root: str, paths: Vec<str>, picture: Option<Vec<u8>> = .None }
+
+/// What became of one file.
+enum Taken { Own(str), Inside(str), Held { name: str, bytes: Vec<u8> }, Folder(str), Refused(str) }
+
+fn is_held(place: str) -> bool { place.starts_with(HELD) }
+
+/// The name that an attachment has in the message, or nothing when it may not go.
+fn attached_name(root: str, place: str) -> Option<str> {
+    if !is_held(place) { return attachment_name(root,place) }
+    let name = std.path.file_name(place) ?? return .None
+    attachment_name("/","/$name")
+}
+
+fn State.held_bytes(s: State, place: str) -> Option<Vec<u8>> {
+    if !is_held(place) { return .None }
+    for h in s.held { if h.place == place { return .Some(h.bytes.clone()) } }
+    .None
+}
+
+/// Whether a drop could go into the chat now.
+fn State.takes_drops(s: State) -> bool { s.screen == .Chat && s.prompt.is_none() && !s.chrome.sheet.is_open() && s.mode != .Utility && !s.chat_missing().is_some() }
+
+/// Files that the user dropped or pasted. `folder` says that the first one is a folder.
+fn State.take_files(mut s: State, move paths: Vec<str>, folder: bool) {
+    s.chrome.drop_over = false
+    if paths.is_empty() { return }
+    let choosing = s.choosing_first_project || s.root == "" || s.screen is .Projects | .Workspace | .Onboarding
+    if choosing {
+        if folder && s.mode == .Main { s.act(.Workspace(paths[0].clone())) }
+        else { s.info = "Open a project first. Drop its folder here to do that." }
+        return
+    }
+    if !s.takes_drops() { s.info = "Go back to a chat to attach files."; return }
+    if paths.len() > MAX_ATTACHED { s.info = "Only the first eight files were taken."; paths.truncate(MAX_ATTACHED) }
+    s.look_at(Dropped { root: s.root.clone(), paths: move paths })
+}
+
+/// A picture without a file.
+fn State.take_picture(mut s: State, move png: Vec<u8>) {
+    s.chrome.drop_over = false
+    if s.choosing_first_project || s.root == "" { s.info = "Open a project first, and then paste the picture."; return }
+    if !s.takes_drops() { return }
+    if png.len() > MAX_DROPPED { s.error = "This picture is too large."; return }
+    s.look_at(Dropped { root: s.root.clone(), paths: [], picture: .Some(move png) })
+}
+
+priv fn State.look_at(mut s: State, move what: Dropped) {
+    s.serial += 1
+    s.dropped_on = s.draft_key()
+    s.work.push(.Take { stamp: s.serial, what: move what })
+}
+
+/// The worker has looked at the files.
+fn State.took(mut s: State, move all: Vec<Taken>) {
+    if s.dropped_on != s.draft_key() { s.info = "The files were not attached, because another chat was opened."; return }
+    let words: Vec<str> = []
+    let problem = ""
+    for one in move all {
+        match move one {
+            .Own(path) => s.act(.Attached(path))
+            .Inside(path) => words.push("`$path`")
+            .Held { name, bytes } => s.hold(name,move bytes)
+            .Folder(name) => problem = "$name is outside of this project. Open it from Projects to work in it."
+            .Refused(why) => problem = move why
+        }
+    }
+    if !words.is_empty() {
+        let before = s.draft.value[..std.num.min(s.draft.selection.start(),s.draft.value.len())]
+        let gap = if before == "" || before.ends_with(" ") || before.ends_with("\n") { "" } else { " " }
+        s.insert_lines("$gap${std.text.join(words," ")} ")
+    }
+    if problem != "" { s.error = move problem }
+}
+
+priv fn State.hold(mut s: State, name: str, move bytes: Vec<u8>) {
+    if s.attachments.len() >= MAX_ATTACHED { s.error = "Attach at most eight files."; return }
+    let taken: Vec<str> = []
+    for place in s.attachments { taken.push(std.path.file_name(place) ?? "") }
+    s.drop_unused()
+    s.serial += 1
+    let place = "$HELD${s.serial}/${free_name(name,taken)}"
+    s.held.push(Held { place: place.clone(), bytes: move bytes })
+    s.attachment_selection_changed()
+    s.attachments.push(move place)
+}
+
+/// Forgets files that no draft and no message on its way has.
+priv fn State.drop_unused(mut s: State) {
+    let used: Vec<str> = []
+    for place in s.attachments { used.push(place.clone()) }
+    for place in s.sending_files { used.push(place.clone()) }
+    for (_,draft) in s.drafts.entries_cloned() { for place in draft.files { used.push(place.clone()) } }
+    let kept: Vec<Held> = []
+    let held = std.mem.take(mut s.held)
+    for h in move held { if used.contains(h.place) { kept.push(move h) } }
+    s.held = move kept
+}
+
+/// Takes over the files of attachments that another window had.
+fn State.adopt_held(mut s: State, from: State) {
+    for h in from.held {
+        let known = false
+        for mine in s.held { if mine.place == h.place { known = true } }
+        if !known && from.attachments.contains(h.place) { s.held.push(h.clone()) }
+    }
+}
+
+/// `name`, or with a number before its ending when it is taken.
+fn free_name(name: str, taken: Vec<str>) -> str {
+    if !taken.contains(name) { return name.clone() }
+    let ending = std.path.extension(name) ?? ""
+    let stem = if ending == "" { name.clone() } else { name[..name.len()-ending.len()-1].clone() }
+    for n in 2..100 {
+        let next = if ending == "" { "$stem $n" } else { "$stem $n.$ending" }
+        if !taken.contains(next) { return next }
+    }
+    name.clone()
+}
+
+/// Looks at what was dropped. This runs on the worker.
+fn read_dropped(move what: Dropped) -> Vec<Taken> needs { std.sys.Fs } {
+    let all: Vec<Taken> = []
+    if what.picture is .Some(png) { all.push(fit_file("Pasted image.png",png.view_of())) }
+    for path in what.paths { all.push(read_one(what.root,path)) }
+    all
+}
+
+priv fn read_one(root: str, path: str) -> Taken needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? "This file"
+    let shown = shorten(name,80)
+    let .Ok(stat) = try std.sys.Fs.stat(path) else { return .Refused("$shown could not be read.") }
+    let inside = path != root && allowed(root,path) && !path.contains("`")
+    if stat.kind == .Dir { return if inside { .Inside(place_in(root,path)) } else { .Folder(shown) } }
+    if stat.kind != .File { return .Refused("$shown is not a file.") }
+    if stat.len == 0 { return .Refused("$shown is empty.") }
+    if stat.len > MAX_DROPPED { return if inside { .Inside(place_in(root,path)) } else { .Refused("$shown is too large to attach.") } }
+    let .Ok(read) = try std.sys.Fs.read_regular_bounded(path,MAX_DROPPED) else { return .Refused("$shown could not be read.") }
+    if inside {
+        if attachment_name(root,path).is_some() && attachment_type(name,read.view_of()).is_some() { return .Own(path.clone()) }
+        if !opens_as_picture(read.view_of()) { return .Inside(place_in(root,path)) }
+    }
+    fit_file(name,read.view_of())
+}
+
+priv fn place_in(root: str, path: str) -> str { std.text.replace(std.path.relative(root,path),"\\","/") }
+
+priv fn opens_as_picture(bytes: [u8]) -> bool { (try image.inspect(bytes,image.Caps { max_pixels: 400_000_000, max_chunks: 4096 })).is_ok() }
+
+/// A file from outside in the form that a message takes.
+fn fit_file(name: str, bytes: [u8]) -> Taken {
+    let shown = shorten(name,80)
+    let plain = tidy_name(name)
+    if (try image.inspect(bytes,image.Caps { max_pixels: 400_000_000, max_chunks: 4096 })) is .Ok(header) {
+        // The ending has to fit, and some programs write a wrong one.
+        let ending = match header.format { .Png => "png", .Gif => "gif", .Webp => "webp", _ => "jpg" }
+        let right = file_extension(plain) == ending || (ending == "jpg" && file_extension(plain) == "jpeg")
+        let fitting = if right { plain.clone() } else { with_ending(plain,ending) }
+        if attachment_type(fitting,bytes).is_some() { return .Held { name: fitting, bytes: bytes.to_vec() } }
+        let .Some((ending,small)) = smaller(bytes) else { return .Refused("$shown is a picture that can't be read.") }
+        return .Held { name: with_ending(plain,ending), bytes: move small }
+    }
+    if bytes.len > client.ATTACHMENT_BYTES { return .Refused("$shown is larger than 1.5 MB. Copy it into the project and mention it instead.") }
+    if attachment_type(plain,bytes).is_some() { return .Held { name: plain, bytes: bytes.to_vec() } }
+    // Source code and settings are text, whatever they are called.
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(text) && !text.contains("\u{0}") && file_extension(plain) != "pdf" { return .Held { name: "$plain.txt", bytes: bytes.to_vec() } }
+    .Refused("$shown can't be attached. Use a picture, a PDF, an Office document or text.")
+}
+
+/// A name that the message takes: one line, no brackets, and not hidden.
+priv fn tidy_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let bad = c < 32 || (c >= 127 && c <= 159) || c is 0x2028 | 0x2029 || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if bad || c is ':' | '[' | ']' | '/' | '\\' { out.push(" ") } else { out.push_char(c) }
+    }
+    while out.starts_with(".") || out.starts_with(" ") { out = out[1..].clone() }
+    while out.ends_with(".") || out.ends_with(" ") { out = out[..out.len()-1].clone() }
+    if out.len() > 120 {
+        let ending = std.path.extension(out) ?? ""
+        out = if ending == "" || ending.len() > 8 { out[..out.floor_char_boundary(120)].trim() } else { "${out[..out.floor_char_boundary(110)].trim()}.$ending" }
+    }
+    if out == "" { "File" } else { out }
+}
+
+priv fn with_ending(name: str, ending: str) -> str {
+    let old = std.path.extension(name) ?? ""
+    let stem = if old == "" || old.len() > 8 { name.clone() } else { name[..name.len()-old.len()-1].clone() }
+    "$stem.$ending"
+}
+
+/// The picture at a size that fits, with the ending of its new format. Text stays sharp in a PNG, so that is tried first.
+priv fn smaller(bytes: [u8]) -> Option<(str,Vec<u8>)> {
+    let whole = image.decode(bytes,image.Caps { max_pixels: 120_000_000, max_chunks: 65536 }) ?? return .None
+    let side = SENT_SIDE
+    while side >= 640 {
+        let small = shrunk(whole,side)?
+        if (try image.png_encode(small)) is .Ok(png) { if png.len() <= client.ATTACHMENT_BYTES { return .Some(("png",move png)) } }
+        flatten(mut small)
+        for quality in [88u32,75] {
+            if (try image.jpeg_encode(small,quality)) is .Ok(jpeg) { if jpeg.len() <= client.ATTACHMENT_BYTES { return .Some(("jpg",move jpeg)) } }
+        }
+        side = side*3/4
+    }
+    .None
+}
+
+priv fn shrunk(whole: image.Image, side: u32) -> Option<image.Image> {
+    let most = std.num.max(whole.w,whole.h)
+    if most == 0 { return .None }
+    if most <= side { return .Some(whole.clone()) }
+    let w = std.num.max(1,whole.w.to_u64()*side.to_u64()/most.to_u64()).to_u32()
+    let h = std.num.max(1,whole.h.to_u64()*side.to_u64()/most.to_u64()).to_u32()
+    (try image.resize(whole,w,h)).ok()
+}
+
+/// A JPEG has no transparency, so what is clear becomes white.
+priv fn flatten(mut pic: image.Image) {
+    for i in 0..pic.pixels.len()/4 {
+        let a = pic.pixels[i*4+3].to_u32()
+        if a == 255 { continue }
+        for c in 0..3 { pic.pixels[i*4+c] = ((pic.pixels[i*4+c].to_u32()*a+255*(255-a)+127)/255).to_u8() }
+        pic.pixels[i*4+3] = 255
+    }
+}

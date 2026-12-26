@@ -50,6 +50,7 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "markdown" }
+        Dep { name: "native_shell", allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "protocol" }
         Dep { name: "wire" }

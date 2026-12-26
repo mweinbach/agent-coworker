@@ -10,12 +10,13 @@ namespace desktop
 
 const SPAN: u64 = 1099511627776
 
-enum WindowAction { ToMain, Open(str), Fresh, Quick, QuitAll }
+enum WindowAction { ToMain, Open(str), Fresh, Quick, QuitAll, Order(native_shell.Order) }
 
 struct AllWindows {
     main: State,
     small: Vec<State> = [],
     made: u64 = 0,
+    native: Native = Native {},
 }
 
 fn AllWindows.at(d: AllWindows, id: u64) -> Option<u64> {
@@ -43,7 +44,7 @@ fn AllWindows.open(mut d: AllWindows, mode: Mode, chat: str) {
     }
     if mode != .Utility && (d.main.root == "" || d.main.link != .Open) {
         if mode == .Quick && d.main.choosing_first_project { d.main.chrome.then_quick = true; d.main.act(.QuickSpace) }
-        else { d.main.error = "Connect to a project before opening another window." }
+        else { d.main.error = "Connect to a project before opening another window."; d.main.raise = true }
         return
     }
     d.made += 1
@@ -97,11 +98,15 @@ priv fn AllWindows.keep_draft(mut d: AllWindows, i: u64) {
     if same && !m.has_draft_content() && m.attachments.is_empty() && m.references.is_empty() {
         d.main.set_draft(s.draft_text())
         d.main.attachments = s.attachments.clone()
+        d.main.adopt_held(s)
         d.main.references = s.references.clone()
         return
     }
     let key = s.draft_key()
-    if !same && !m.drafts.contains(key) { d.main.drafts.insert(key,Draft { text: s.draft_text(), files: s.attachments.clone(), mentions: s.references.clone() }) }
+    if !same && !m.drafts.contains(key) {
+        d.main.adopt_held(s)
+        d.main.drafts.insert(key,Draft { text: s.draft_text(), files: s.attachments.clone(), mentions: s.references.clone() })
+    }
 }
 
 /// Shows the chat of a small window in the main one. The small one closes, which brings the main one to the front.
@@ -141,6 +146,7 @@ fn AllWindows.update(mut d: AllWindows, id: u64, move msg: Msg, mut cmds: ui.Cmd
         .Quit => d.close(i)
         .Window(.ToMain) => d.to_main(i)
         .Window(.QuitAll) => d.main.act(.Quit)
+        .Window(.Order(what)) => d.small[i].chrome.order = .Some(what)
         .New => if d.small[i].mode == .Thread { d.main.act(.New) } else { update(mut d.small[i],.New,mut cmds) }
         _ => update(mut d.small[i],msg.clone(),mut cmds)
     }
@@ -161,12 +167,13 @@ fn AllWindows.from_overview(mut d: AllWindows, i: u64, move msg: Msg) {
 /// The same buttons when the app was started as one of the small windows and there is no other.
 fn State.window_action(mut s: State, move action: WindowAction) {
     if action is .QuitAll { s.act(.Quit); return }
+    if action is .Order(what) { s.chrome.order = .Some(what); return }
     s.mode = if action is .Quick { .Quick } else { .Main }
     s.side = s.mode == .Main
     match move action {
         .Open(id) => s.act(.Select(id))
         .Fresh | .Quick => s.act(.New)
-        .ToMain | .QuitAll => {}
+        .ToMain | .QuitAll | .Order(_) => {}
     }
 }
 
@@ -295,7 +302,7 @@ fn AllWindows.finish_jobs(mut d: AllWindows, replies: std.sync.Channel<Completio
 
 /// How long the loop may sleep, in thousandths of a second.
 fn AllWindows.pause(d: AllWindows) -> u64 {
-    let least = d.main.pause()
+    let least = std.num.min(LONGEST_PAUSE,d.main.pause())
     for s in d.small { if s.mode != .Utility { least = std.num.min(least,s.pause()) } }
     least
 }
@@ -316,26 +323,32 @@ priv fn State.usual_pause(s: State) -> u64 {
 
 /// Declares the windows that are open.
 fn shell(d: AllWindows, mut sh: ui.app.Shell<u64,Msg>) {
+    declare(mut sh,0,d.title_of(0),d.main.mode,d.native.first_size,d.native.shows(0))
+    sh.on_change { info => .Set(.Seen(info.focused)) }
+    for s in d.small { if !s.chrome.unseen { declare(mut sh,s.chrome.window,d.title_of(s.chrome.window),s.mode,.None,d.native.shows(s.chrome.window)) } }
+    sh.on_quit(.Quit)
+}
+
+/// The title that the system shows for a window.
+fn AllWindows.title_of(d: AllWindows, id: u64) -> str {
+    if id != 0 { return if d.at(id) is .Some(i) { window_name(d.small[i]) } else { "" } }
     let name = window_name(d.main)
     if d.main.remote.host != "" && d.main.link is .Open { name.push("   ·   Remote Access on") }
-    declare(mut sh,0,name,d.main.mode)
-    sh.on_change { info => .Set(.Seen(info.focused)) }
-    for s in d.small { if !s.chrome.unseen { declare(mut sh,s.chrome.window,window_name(s),s.mode) } }
-    sh.on_quit(.Quit)
+    name
 }
 
 priv fn window_name(s: State) -> str {
     match s.mode { .Main | .Utility => "Cowork", .Quick => "Quick Chat", .Thread => if s.active == "" { "Chat unavailable" } else { shorten(s.page_title(),120) } }
 }
 
-priv fn declare(mut sh: ui.app.Shell<u64,Msg>, id: u64, name: str, mode: Mode) {
-    let size = match mode {
+priv fn declare(mut sh: ui.app.Shell<u64,Msg>, id: u64, name: str, mode: Mode, last: Option<ui.app.Size>, visible: bool) {
+    let size = last ?? match mode {
         .Quick => ui.app.Size { w: 740.0, h: 490.0 }
         .Thread => ui.app.Size { w: 896.0, h: 708.0 }
         .Utility => ui.app.Size { w: 514.0, h: 578.0 }
         .Main => ui.app.Size { w: 1200.0, h: 800.0 }
     }
-    sh.window_with(id,name,ui.app.WindowSpec { kind: .Standard { initial_size: size, toolbar: .Unified {}, close: .Ask }, capacity: 8192 })
+    sh.window_with(id,name,ui.app.WindowSpec { kind: .Standard { initial_size: size, toolbar: .Unified {}, close: .Ask, visible }, capacity: 8192 })
     sh.on_close(.Quit)
 }
 
@@ -346,7 +359,7 @@ fn draw_window(id: u64, d: AllWindows, mut v: ui.View<Msg>) {
 }
 
 /// One turn of the event loop. It is `ui.app.Runner.next`, which does not say which window a message came from.
-fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.WindowHost, drawing_fonts.FontFiles } {
+fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.WindowHost, native_shell.System, drawing_fonts.FontFiles } {
     if r.should_exit() { return false }
     let clean = false
     defer { if !clean { r.abort_turn() } }
@@ -354,6 +367,11 @@ fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.Win
     r.sh.clear()
     shell(d,mut r.sh)
     r.reconcile_windows()
+    if d.meet_windows(mut r) {
+        r.sh.clear()
+        shell(d,mut r.sh)
+        r.reconcile_windows()
+    }
     let pump = r.begin_pre_shell()
     loop {
         match move pump {

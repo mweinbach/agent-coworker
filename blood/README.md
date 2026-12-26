@@ -146,6 +146,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | [`mobile_relay_fixture/`](mobile_relay_fixture/README.md) | `mobile_relay_fixture` | Local integration test only | Disposable loopback issuer, bridge and phone. No server dependency on the fixture |
 | `server/` | `server` | `crates/cowork-server/` | Harness, approved tool and provider programs, browser RPC, workspaces and paired-device events |
 | `client/` | `client` | Shared by the native terminal and desktop clients | Sidecar, loopback transport, initialization and workspace HTTP |
+| `native_shell/` | `native_shell` | `crates/cowork-desktop/` | Files dropped on a window, where a window is, the menu bar of macOS, the tray icon, and files and pictures on the Linux clipboard. `ui` has none of these. AppKit on macOS, Win32 on Windows, XCB and D-Bus on Linux, where both are optional |
 | `desktop/` | `desktop` | `crates/cowork-desktop/` | [Native Blood desktop preview and scene runner](desktop/README.md) |
 | `cli/` | `cli` | `crates/cowork-cli` | Native interactive and one-shot CLI |
 | `release/` | `release` | `crates/cowork-release` | Offline release packaging, signing and verification |

@@ -1,0 +1,161 @@
+/// Files that come from outside, and what the system tells the windows.
+namespace desktop
+
+priv fn area(x: i64, y: i64, w: i64, h: i64) -> native_shell.Area { native_shell.Area { x, y, w, h } }
+
+/// A picture that doesn't get small by itself, because no two pixels are alike.
+priv fn noise(w: u32, h: u32) -> image.Image {
+    let pixels = std.bytes.Bytes.zeroed(w.to_u64()*h.to_u64()*4).into_vec()
+    let seed: u32 = 7
+    for i in 0..pixels.len() {
+        seed = (seed ^ (seed << 13)) & 0xffff_ffff
+        seed = seed ^ (seed >> 17)
+        seed = (seed ^ (seed << 5)) & 0xffff_ffff
+        pixels[i] = if i%4 == 3 { 255u8 } else { (seed & 63).to_u8() }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn kept(t: Taken) -> (str,Vec<u8>) { if t is .Held { name, bytes } { (name.clone(),bytes.clone()) } else { ("",[]) } }
+
+test "a file from outside gets a name and a form that a message takes" {
+    let small = image.png_encode(noise(8,8)) ?? []
+    assert kept(fit_file("shot.png",small.view_of())).0 == "shot.png"
+    // The ending was wrong.
+    assert kept(fit_file("shot.txt",small.view_of())).0 == "shot.png"
+    assert kept(fit_file("notes.md",b"# Hi")).0 == "notes.md"
+    assert kept(fit_file("main.rs",b"fn main() {}")).0 == "main.rs.txt"
+    assert kept(fit_file(".env[1]:x",b"A=1")).0 == "env 1  x.txt"
+    assert fit_file("tool",b"\x7fELF\x00\x01\xff") is .Refused(_)
+    assert fit_file("fake.png",b"\x89PNG\x00\xff") is .Refused(_)
+    assert free_name("a.png",["a.png","a 2.png"]) == "a 3.png"
+}
+
+test "a picture that is too large for a message gets smaller" {
+    let large = image.png_encode(noise(1500,900)) ?? []
+    assert large.len() > client.ATTACHMENT_BYTES
+    let (name,bytes) = kept(fit_file("Screen.png",large.view_of()))
+    assert !bytes.is_empty() && bytes.len() <= client.ATTACHMENT_BYTES
+    assert attachment_type(name,bytes.view_of()).is_some()
+    assert (if (try image.inspect(bytes.view_of(),image.Caps { max_pixels: 400_000_000, max_chunks: 4096 })) is .Ok(header) { header.w >= 640 } else { false })
+}
+
+test "dropped files of the project stay files, folders become paths, and others are kept in memory" {
+    provide { std.sys.Host } {
+        let base = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-drop-${std.sys.Clock.wall().ns}")
+        let root = std.path.join(base,"project")
+        assert (try std.sys.Fs.make_dir_all(std.path.join(root,"docs"))).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        for (name,body) in [("project/a.md","# A"),("project/run.sh","echo"),("b.txt","outside"),("empty.txt","")] {
+            assert (try std.sys.Fs.write_atomic(std.path.join(base,name),std.bytes.of_str(body).view_of())).is_ok()
+        }
+        let paths: Vec<str> = []
+        for name in ["project/a.md","project/docs","b.txt","empty.txt","gone.txt"] { paths.push(std.path.join(base,name)) }
+        let all = read_dropped(Dropped { root: root.clone(), paths: move paths })
+        assert all.len() == 5
+        assert all[0] is .Own(_) && all[3] is .Refused(_) && all[4] is .Refused(_)
+        assert if all[1] is .Inside(path) { path == "docs" } else { false }
+        assert kept(all[2]) == ("b.txt",b"outside".to_vec())
+        assert read_dropped(Dropped { root: std.path.join(root,"docs"), paths: [root.clone()] })[0] is .Folder(_)
+    }
+}
+
+test "what was dropped goes to the chat it was dropped on" {
+    let s = fixture("chat-demo")
+    s.insert_lines("Look at")
+    s.take_files(["/x/b.txt"],false)
+    assert s.work.len() == 1 && s.work[0] is .Take { .. }
+    s.took([.Held { name: "b.txt", bytes: b"one".to_vec() },.Held { name: "b.txt", bytes: b"two".to_vec() },.Inside("docs")])
+    assert s.attachments.len() == 2 && s.held.len() == 2
+    assert attached_name(s.root,s.attachments[0]) == .Some("b.txt") && attached_name(s.root,s.attachments[1]) == .Some("b 2.txt")
+    assert s.held_bytes(s.attachments[1]) == .Some(b"two".to_vec())
+    assert s.draft.value == "Look at `docs` "
+    // The bytes go when no message needs them.
+    s.attachments = []
+    s.took([.Held { name: "c.txt", bytes: b"three".to_vec() }])
+    assert s.held.len() == 1
+    s.dropped_on = "another"
+    s.took([.Held { name: "d.txt", bytes: b"four".to_vec() }])
+    assert s.held.len() == 1 && s.info != ""
+}
+
+test "a folder opens as a project where one is chosen" {
+    let s = fixture("chat-demo")
+    s.choosing_first_project = true
+    s.take_files(["/x/b.txt"],false)
+    assert s.work.is_empty() && s.info != ""
+    s.hover_files(true)
+    assert s.chrome.drop_over
+    s.take_files(["/x"],true)
+    assert !s.chrome.drop_over && s.root == "/x"
+}
+
+test "a window comes back where it can be reached" {
+    let screens: Vec<native_shell.Area> = [area(0,25,1440,875),area(1440,0,1920,1080)]
+    // Where it was, also when a part of it is outside.
+    assert fit_on_screen(area(1500,100,1200,800),screens) == area(1500,100,1200,800)
+    assert fit_on_screen(area(-700,100,1200,700),screens) == area(-700,100,1200,700)
+    // The second screen is gone.
+    assert fit_on_screen(area(1500,100,1200,800),[screens[0]]) == area(240,100,1200,800)
+    // The title bar is above the screen, and the window is too large.
+    assert fit_on_screen(area(100,-300,2000,1500),[screens[0]]) == area(0,25,1440,875)
+    assert fit_on_screen(area(1,2,3,4),[]) == area(1,2,3,4)
+}
+
+test "the kept place is the one of the normal window" {
+    let points = ui.app.Size { w: 1000.0, h: 700.0 }
+    let .Some(normal) = WindowPlace.after(.None,area(10,20,2000,1400),.Normal,points) else { assert false; return }
+    let .Some(large) = WindowPlace.after(.Some(normal),area(0,0,2880,1800),.Maximized,points) else { assert false; return }
+    assert large.maximized && large.at == normal.at
+    assert WindowPlace.after(.Some(large),area(0,0,2880,1800),.FullScreen,points) == .Some(large)
+    assert WindowPlace.after(.Some(large),area(0,0,1,1),.Away,points) == .Some(large)
+    assert read_place(large.written()) == .Some(large)
+    for broken in ["","[]","{}",r#"{"x":0,"y":0,"width":1,"height":1,"pointsWide":1,"pointsHigh":1}"#] { assert read_place(broken).is_none() }
+}
+
+test "the tray and the menu bar reach the main window" {
+    let d = AllWindows { main: fixture("chat-demo") }
+    d.system_event(.TrayIcon,false)
+    assert d.main.raise
+    d.main.raise = false
+    d.system_event(.Tray(TRAY_QUICK),false)
+    assert d.main.chrome.opening is .Some((.Quick,_)) && !d.main.raise
+    d.system_event(.Menu(2),false)
+    assert d.main.raise
+    d.system_event(.Tray(TRAY_QUIT),false)
+    assert d.main.quit
+    // Numbers that nothing has.
+    d.system_event(.Tray(99),false)
+    d.system_event(.Menu(99),false)
+    d.system_event(.Dropped { window: 77, paths: ["/x"] },false)
+}
+
+test "the setting of the tray icon is kept" {
+    let s = fixture("chat-demo")
+    assert s.pages.options.icon_on
+    s.act(.Set(.TrayIcon))
+    assert !s.pages.options.icon_on && s.effects.len() == 1 && s.effects[0] is .Remember
+}
+
+test "sending a pasted file hands its bytes to the server, and frees them after the next" {
+    let s = State { root: "/Project", active: "alpha", link: .Open, launch: "offline", generation: 3 }
+    s.set_draft("What is this?")
+    s.dropped_on = s.draft_key()
+    s.took([.Held { name: "b.txt", bytes: b"outside".to_vec() }])
+    s.act(.Send)
+    assert s.effects.len() == 1 && s.waiting && s.error == ""
+    let .Send(frame) = s.effects[0] else { assert false; return }
+    let rpc = std.json.Value.parse(frame)?
+    let .Some(.List { items }) = get(rpc,"params").get_view("input") else { assert false; return }
+    assert items.len() == 2 && string(items[1],"filename") == "b.txt"
+    assert string(items[1],"contentBase64") == std.enc.base64_str(b"outside",.Standard) && !frame.contains(HELD)
+    s.receive(client.answer(.Text(string(rpc,"id")),loose.object([("turn",loose.object([("id",loose.text("t")),("status",loose.text("inProgress"))]))])))
+    assert s.attachments.is_empty()
+    assert s.feed.rows[0].text.contains("[Attached: b.txt]")
+    // A turn that fails gives them back, so they stay until something else is on its way.
+    s.took([.Held { name: "c.txt", bytes: b"next".to_vec() }])
+    assert s.held.len() == 2 && s.held_bytes(s.attachments[0]) == .Some(b"next".to_vec())
+    s.sending_files = s.attachments.clone()
+    s.took([.Held { name: "d.txt", bytes: b"last".to_vec() }])
+    assert s.held.len() == 2 && s.held[0].bytes == b"next".to_vec()
+}

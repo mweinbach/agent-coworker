@@ -10,6 +10,7 @@ enum Work {
     TextPicture { place: str, bytes: Vec<u8> },
     Generate { stamp: u64, run: LiveRun },
     Pictures { stamp: u64, jobs: Vec<PictureJob> },
+    Take { stamp: u64, what: Dropped },
 }
 
 enum WorkerInput { Job(Work), Pdf(PdfJob) }
@@ -22,10 +23,11 @@ enum Completion {
     Generated { stamp: u64, result: Result<Rendered,FileError> },
     Pictures { stamp: u64, drawn: Vec<Drawn> },
     TextPicture { place: str, shown: Option<ShownPicture> },
+    Taken { stamp: u64, all: Vec<Taken> },
 }
 
 fn Completion.stamp(c: Completion) -> u64 {
-    match c { .Sheet { stamp, .. } | .Word { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } | .Pictures { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } => 0 }
+    match c { .Sheet { stamp, .. } | .Word { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } | .Pictures { stamp, .. } | .Taken { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } => 0 }
 }
 
 /// `letters` is a font for equations. The open PDF waits in `desks` between two connections, for the worker of the next one.
@@ -74,6 +76,7 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                     Completion.Generated { stamp, result }
                 }
                 .Pictures { stamp, jobs } => Completion.Pictures { stamp, drawn: draw_pictures(move jobs,mut kit) }
+                .Take { stamp, what } => Completion.Taken { stamp, all: read_dropped(move what) }
             }
         }
         if results.send(move task).is_err() { break }
@@ -98,6 +101,7 @@ fn State.accept_job(mut s: State, move job: Completion) {
         }
         .Generated { stamp, result } => s.got_live(stamp,move result)
         .Pictures { drawn, .. } => s.shots.receive(move drawn)
+        .Taken { all, .. } => s.took(move all)
     }
 }
 
@@ -110,6 +114,7 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
     }
     if s.work.is_empty() { return }
     let queued = std.mem.take(mut s.work)
+    let waiting: Vec<Work> = []
     // Work entries can own MiB of untrusted document bytes. Move the bounded
     // queue to the worker instead of cloning each file on the event thread.
     for task in move queued {
@@ -125,8 +130,10 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
                 s.live.put_back(stamp,move run)
             }
             .Pictures { jobs, .. } => { s.shots.busy = false; s.shots.jobs = move jobs }
+            .Take { stamp, what } => waiting.push(.Take { stamp, what: move what })
         }
     }
+    s.work = move waiting
 }
 
 /// CPU images live on the worker. Only the host thread may upload or drop a

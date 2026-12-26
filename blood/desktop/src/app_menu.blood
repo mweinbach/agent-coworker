@@ -1,0 +1,171 @@
+/// The menus of the app. macOS has them in its menu bar, and elsewhere a button at the start of the title bar opens them.
+///
+/// macOS and `ui` add the usual items of the Edit and Window menus themselves. The keys are only shown here, and
+/// [[shell_keys]] says what they do, because some of them mean something else in a document.
+namespace desktop
+
+struct AppMenu { name: str, rows: Vec<Option<MenuRow>> }
+
+/// `keys` has the signs of macOS, the letter last.
+struct MenuRow { label: str, msg: Msg, keys: str = "", on: bool = false, can: bool = true }
+
+const PROJECT_PAGE: str = "https://github.com/mweinbach/agent-coworker"
+
+fn app_menus(s: State, mac: bool) -> Vec<AppMenu> {
+    let open = s.has_frame()
+    let updates = MenuRow { label: "Check for Updates…", msg: .Settings(.Updates) }
+    let settings = MenuRow { label: if mac { "Settings…" } else { "Settings" }, msg: .Navigate(.Settings), keys: "⌘," }
+    let file: Vec<Option<MenuRow>> = [
+        .Some(MenuRow { label: "New Chat", msg: .New, keys: "⌘N" }),
+        .Some(MenuRow { label: "Open Quick Chat", msg: .Chrome(.QuickWindow), keys: "⌘⇧N" }),
+        .Some(MenuRow { label: "Open Project…", msg: .ChooseFolder, keys: "⌘O" }),
+        .None,
+        .Some(MenuRow { label: "Attach Files…", msg: .Attach, keys: "⌘⇧O", can: s.screen == .Chat && !s.choosing_first_project }),
+        .Some(MenuRow { label: "Skills", msg: .Settings(.Tools), keys: "⌘⇧K" }),
+        .Some(MenuRow { label: "Command Palette", msg: .Navigate(.Palette), keys: "⌘K", can: open }),
+    ]
+    let view: Vec<Option<MenuRow>> = [
+        .Some(MenuRow { label: "Toggle Sidebar", msg: .Sidebar, keys: "⌘B", on: s.side, can: open }),
+        .None,
+        .Some(MenuRow { label: "Actual Size", msg: .Chrome(.Scale(0)), keys: "⌘0", can: s.chrome.scale != 1000 }),
+        .Some(MenuRow { label: "Zoom In", msg: .Chrome(.Scale(1)), keys: "⌘=", can: s.chrome.scale < MAX_SCALE }),
+        .Some(MenuRow { label: "Zoom Out", msg: .Chrome(.Scale(-1)), keys: "⌘-", can: s.chrome.scale > MIN_SCALE }),
+    ]
+    let page = MenuRow { label: "Cowork on GitHub", msg: .OpenUrl(PROJECT_PAGE) }
+    if mac {
+        return [
+            AppMenu { name: "App", rows: [.Some(move updates),.None,.Some(move settings)] },
+            AppMenu { name: "File", rows: move file },
+            AppMenu { name: "View", rows: move view },
+            AppMenu { name: "Window", rows: [.Some(MenuRow { label: "Overview", msg: .Chrome(.Overview) })] },
+            AppMenu { name: "Help", rows: [.Some(move page)] },
+        ]
+    }
+    file.push(.None)
+    file.push(.Some(move settings))
+    file.push(.None)
+    file.push(.Some(MenuRow { label: "Quit", msg: .Quit, keys: "⌘Q" }))
+    view.push(.None)
+    view.push(.Some(MenuRow { label: "Full Screen", msg: .Window(.Order(.FullScreen)), keys: "F11" }))
+    [
+        AppMenu { name: "File", rows: move file },
+        AppMenu { name: "View", rows: move view },
+        AppMenu { name: "Window", rows: [
+            .Some(MenuRow { label: "Minimize", msg: .Window(.Order(.Minimize)) }),
+            .Some(MenuRow { label: "Maximize", msg: .Window(.Order(.Zoom)) }),
+            .None,
+            .Some(MenuRow { label: "Overview", msg: .Chrome(.Overview) }),
+        ] },
+        AppMenu { name: "Help", rows: [.Some(move updates),.Some(move page)] },
+    ]
+}
+
+/// The menus for the menu bar of macOS. An item's number is its place among all of them.
+fn menu_bar(menus: Vec<AppMenu>) -> native_shell.MenuBar {
+    let out: Vec<native_shell.Menu> = []
+    let number: u64 = 0
+    for menu in menus {
+        let items: Vec<native_shell.Item> = []
+        if menu.name == "App" { items.push(.About("About Cowork")) }
+        for row in menu.rows {
+            if row is .Some(r) {
+                let (key,mods) = key_marks(r.keys)
+                items.push(.Pick { number, label: r.label.clone(), key, mods, enabled: r.can, checked: r.on })
+                number += 1
+            } else { items.push(.Rule) }
+        }
+        out.push(native_shell.Menu { name: menu.name.clone(), items: move items })
+    }
+    native_shell.MenuBar { menus: move out }
+}
+
+/// What the item with this number does, unless it is pale now.
+fn menu_message(menus: Vec<AppMenu>, number: u64) -> Option<Msg> {
+    let at: u64 = 0
+    for menu in menus {
+        for row in menu.rows {
+            if row is .Some(r) {
+                if at == number { return if r.can { .Some(r.msg.clone()) } else { .None } }
+                at += 1
+            }
+        }
+    }
+    .None
+}
+
+priv fn key_marks(keys: str) -> (str,u8) {
+    let mods: u8 = 0
+    let key = keys.clone()
+    for (sign,bit) in [("⌘",native_shell.CMD),("⇧",native_shell.SHIFT),("⌥",native_shell.ALT),("⌃",native_shell.CTRL)] {
+        if key.contains(sign) { mods += bit; key = std.text.replace(key,sign,"") }
+    }
+    (std.text.ascii_lower_str(key),mods)
+}
+
+const APP_MENU: str = "app-menu"
+
+/// Whether the window has the button. The menu bar of macOS makes it needless there.
+fn has_menu_button() -> bool { !std.os.macos() }
+
+/// How many buttons stand at the start of the title bar.
+fn corner_buttons() -> f32 { if has_menu_button() { 4.0 } else { 3.0 } }
+
+fn app_menu_button(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if !has_menu_button() { return }
+    glyph_popup(mut v,p,APP_MENU,"align-justify","Menu",s.popup.key == APP_MENU) { at => app_popup(s,at) }
+}
+
+priv fn app_popup(s: State, at: ui.Rect) -> Popup {
+    let items: Vec<MenuItem> = []
+    for menu in app_menus(s,false) {
+        let more: Vec<MenuItem> = []
+        let fresh = false
+        for row in menu.rows {
+            let .Some(r) = row else { fresh = true; continue }
+            more.push(MenuItem { label: r.label.clone(), msg: r.msg.clone(), keys: chord(r.keys), checked: r.on, disabled: !r.can, group: if fresh { .Some("") } else { .None } })
+            fresh = false
+        }
+        items.push(MenuItem { label: menu.name.clone(), msg: .Dismiss, more: move more })
+    }
+    Popup { key: APP_MENU, at, items: move items, width: 170.0 }
+}
+
+/// F10 opens the menus, as it does in most programs, and F11 fills the screen.
+fn app_menu_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
+    if !has_menu_button() { return }
+    v.key(.F { n: 11 },ui.Mods {},.Window(.Order(.FullScreen)))
+    if s.mode == .Main && s.has_frame() {
+        let at = ui.Rect { x: if f.narrow { 4.0 } else { corner_start() }, y: (BAR-CONTROL)/2.0, w: CONTROL, h: CONTROL }
+        v.key(.F { n: 10 },ui.Mods {},.Popup(.Open(app_popup(s,at))))
+    }
+}
+
+test "each item of the menu bar finds its message, and rules have no number" {
+    let s = fixture("chat-demo")
+    let menus = app_menus(s,true)
+    let bar = menu_bar(menus)
+    let seen: u64 = 0
+    for menu in bar.menus {
+        for item in menu.items {
+            if item is .Pick { number, enabled, .. } {
+                assert number == seen
+                assert menu_message(menus,number).is_some() == enabled
+                seen += 1
+            }
+        }
+    }
+    assert seen == 14 && menu_message(menus,seen).is_none()
+    assert menu_message(menus,2) is .Some(.New)
+    assert bar.menus[1].items[1] == .Pick { number: 3, label: "Open Quick Chat", key: "n", mods: native_shell.CMD+native_shell.SHIFT, enabled: true, checked: false }
+}
+
+test "the menu button opens every menu, and a choice in one does what it says" {
+    let s = fixture("chat-demo")
+    s.act(.Popup(.Open(app_popup(s,ui.Rect.zero()))))
+    assert s.popup.items.len() == 4 && s.popup.items[1].label == "View" && s.popup.items[1].more[0].checked
+    let was = s.side
+    assert s.popup_action(.Pick(1)).is_none() && s.popup.branch == .Some(1)
+    let .Some(msg) = s.popup_action(.PickTwig(0)) else { assert false; return }
+    s.act(move msg)
+    assert s.side != was && !s.popup.is_open()
+}

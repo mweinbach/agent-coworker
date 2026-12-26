@@ -23,8 +23,9 @@ fn topbar(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, now: Shown) {
     let w = v.vp().w
     let small = w < 420.0
     let chat = !(s.screen is .Projects | .Workspace)
-    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: if f.narrow { controls_gap(0.0) + 4.0 } else { std.num.max(6.0,corner_start()+3.0*CONTROL+4.0-now.side) }, right: 12.0 } }) { mut v =>
+    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: if f.narrow { controls_gap(0.0) + 4.0 } else { std.num.max(6.0,corner_start()+corner_buttons()*CONTROL+4.0-now.side) }, right: 12.0 } }) { mut v =>
         if f.narrow {
+            app_menu_button(s,mut v,p)
             glyph(mut v,p,"sidebar","side-left","Toggle navigation drawer",s.drawer,.Drawer)
             if !small { sidebar_history(s,mut v,p) }
         }

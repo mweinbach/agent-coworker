@@ -149,9 +149,15 @@ fn State.read_attachment(mut s: State) {
     if index == s.sending_files.len() { s.start_turn(); return }
     let file = s.sending_files[index]
     if s.link != .Open || s.reconnect || s.upload.scope != s.draft_key() || s.attachments != s.sending_files
-        || attachment_name(s.root,file).is_none() || s.pending.len() >= 64 || s.effects.len() >= 128 {
+        || attached_name(s.root,file).is_none() || s.pending.len() >= 64 || s.effects.len() >= 128 {
         s.waiting = false
         s.error = "Could not prepare these attachments. Check your project and try again."
+        return
+    }
+    if s.held_bytes(file) is .Some(bytes) {
+        s.upload.request = file.clone()
+        s.waiting = true
+        s.attachment_read(Pending { method: "fs/attachment", thread: s.active.clone(), stamp: s.generation },200,bytes.view_of())
         return
     }
     s.serial += 1
@@ -183,7 +189,7 @@ fn State.attachment_read(mut s: State, p: Pending, status: u16, body: [u8]) {
         return
     }
     let file = s.sending_files[s.upload.parts.len()]
-    let .Some(name) = attachment_name(s.root,file) else { s.error = "Choose a file from this project."; return }
+    let .Some(name) = attached_name(s.root,file) else { s.error = "Choose a file from this project."; return }
     let .Some(mime) = attachment_type(name,body) else {
         s.error = "Check the file format and size. Use a supported image, PDF, Office document or text file."
         return
@@ -223,7 +229,7 @@ priv fn staged_copy(path: str, name: str) -> bool {
 fn State.attachment_uploaded(mut s: State, p: Pending, event: std.json.Value) {
     if !s.take_attachment_request(p) { return }
     let file = s.sending_files[s.upload.parts.len()]
-    let .Some(name) = attachment_name(s.root,file) else { s.error = "Choose a file from this project."; return }
+    let .Some(name) = attached_name(s.root,file) else { s.error = "Choose a file from this project."; return }
     let path = string(event,"path")
     let dir = std.path.join(s.root,"uploads")
     // An upload result authorizes only its freshly published workspace copy.

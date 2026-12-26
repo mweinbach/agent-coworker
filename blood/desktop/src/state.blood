@@ -107,6 +107,9 @@ struct State {
     paste_requested: bool = false,
     references: Vec<Mention> = [],
     attachments: Vec<str> = [],
+    /// Attachments that are not files of the project, and the draft that dropped files go to.
+    held: Vec<Held> = [],
+    dropped_on: str = "",
     answer: ui.TextField = ui.TextField {},
     query: ui.TextField = ui.TextField {},
     path: ui.TextField = ui.TextField {},

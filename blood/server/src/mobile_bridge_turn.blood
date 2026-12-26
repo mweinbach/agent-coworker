@@ -157,10 +157,7 @@ fn mobile_run(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients
         }
         (run.join_ok(),!alive || std.tasks.scope_cancelled())
     }
-    let report = match done {
-        .Ok(value) => value.result.clone()
-        .Err(_) => harness.Finished { messages: [], text: "", success: false }
-    }
+    let report = done.result.clone()
     report.interrupted = report.interrupted || stopped
     finish_mobile(home,sticky,bridge,work,report,before)
 }

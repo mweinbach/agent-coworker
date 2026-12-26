@@ -22,7 +22,7 @@ fn Extensions.mcp_legacy(x: Extensions) -> protocol.McpListResult needs { std.sy
 
 fn extension_mcp_setup(home: harness.Home) -> mcp.Setup needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
     let cfg = extension_config(home)?
-    mcp.Setup { dirs: cfg.dirs.clone(), env: std.sys.EnvMap.empty(), version: "0.1.0", trusts_workspace: cfg.trust_workspace_mcp }
+    mcp.Setup { dirs: cfg.dirs.clone(), env: shell_env(cfg.dirs.user.root,home.cwd,home.user_env), version: "0.1.0", trusts_workspace: cfg.trust_workspace_mcp }
 }
 
 priv fn mcp_target(p: protocol.McpServerValidateParams) -> mcp_core.Wanted {

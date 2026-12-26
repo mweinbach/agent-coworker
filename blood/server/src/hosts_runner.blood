@@ -27,7 +27,7 @@ priv layer LocalSampling(home: harness.Home, job: harness.Job, allowed: bool): S
     }
 }
 
-priv fn host_grants(home: harness.Home, j: harness.Job, ctx: tool_core.Context) -> HostGrants {
+priv fn host_grants(home: harness.Home, j: harness.Job, ctx: tool_core.Context) -> HostGrants needs { harness.Disk } {
     let provider = j.record.data.provider
     let model = j.record.data.model
     let settings = workflow_tools.Settings {
@@ -40,10 +40,7 @@ priv fn host_grants(home: harness.Home, j: harness.Job, ctx: tool_core.Context) 
         grants.sample = profile.enabled.contains(provider) && ctx.can_ask && ctx.is_root && !ctx.strictness.scoped &&
             ctx.targets.is_empty() && mcp_tools.access_enabled(ctx) &&
             harness.sampling_enabled(home,provider)
-        if ctx.policy.allows_network() && has_tool(ctx,"webSearch") && profile.paths.is_none() &&
-            profile.saved is .Some(saved) && saved.tool_api_keys is .Some(keys) {
-            grants.keys = keys.clone()
-        }
+        if ctx.policy.allows_network() && has_tool(ctx,"webSearch") { grants.keys = harness.tool_keys(home) }
     }
     grants
 }
@@ -77,7 +74,7 @@ priv fn access_for_turn(home: harness.Home, j: harness.Job, base: runtimes.Setup
         access.servers = .None
     }
     access.runtime = .None
-    let (prepared, clients) = prepare_host(ctx,access.servers,base.env)
+    let (prepared, clients) = prepare_host(ctx,access.servers,home.user_env)
     access.ctx = prepared
     access.servers = clients
     if !access.features.mcp { access.servers = .None }

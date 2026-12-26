@@ -1,7 +1,8 @@
 /// Server-owned shell and runtime setup. Differences from Rust are intentional.
 /// A workspace cannot change runtime sources or request an installation. Only the process
-/// that starts Cowork may enable downloads. Shells start with an isolated home and system
-/// programs, even after approval. An unavailable optional runtime leaves that PATH intact.
+/// that starts Cowork may enable downloads. Shells start with the user's own environment, but
+/// without what may be a login going by its name, even after approval. Rust passes those on to
+/// commands without a sandbox. An unavailable optional runtime leaves the user's PATH intact.
 namespace server
 
 pub shareable service RuntimeSettings {
@@ -42,24 +43,32 @@ priv layer RuntimeProgress: runtimes.ProgressOutput needs { tool_core.Host } {
     }
 }
 
-/// Separate the installation source from the environment given to the command. Home and
-/// workspace paths always come from the resolved grants. No argument can replace PATH.
+/// What a command starts with: the user's own environment, so that it finds the same programs and settings as in a
+/// terminal. `home` stands in for a missing home folder. A sandbox lets less of it through.
 fn shell_env(home: str, cwd: str, env: std.sys.EnvMap) -> std.sys.EnvMap {
-    let out = std.sys.EnvMap.empty()
+    let out = runtime_core.user_env(env).unset("OLDPWD")
     if std.os.target() is .Windows {
-        for key in ["SystemRoot","WINDIR","COMSPEC","PATHEXT"] {
-            if env.get(key) is .Some(value) { out = runtime_core.with(out,key,value) }
-        }
         let root = out.get("SystemRoot") ?? "C:\\Windows"
-        out = runtime_core.with(out,"PATH","${root}\\System32;${root}")
-        out = runtime_core.with(out,"USERPROFILE",home)
+        out = or_else(out,"PATH","${root}\\System32;${root}")
+        out = or_else(out,"USERPROFILE",home)
+        out = or_else(out,"HOME",out.get("USERPROFILE") ?? home)
     } else {
-        out = runtime_core.with(out,"PATH","/usr/bin:/bin:/usr/sbin:/sbin")
-        out = runtime_core.with(out,"SHELL","/bin/sh")
+        out = or_else(out,"PATH","/usr/bin:/bin:/usr/sbin:/sbin")
+        // An app that was opened from the Dock doesn't get what the user's shell adds to the path.
+        if std.os.target() is .MacOs {
+            let paths = runtime_core.split_paths(out.get("PATH") ?? "",std.os.target())
+            for dir in ["/opt/homebrew/bin","/usr/local/bin"] { if !paths.any({ p => p == dir }) { paths.push(dir.clone()) } }
+            out = runtime_core.with(out,"PATH",std.text.join(paths,":"))
+        }
+        out = or_else(out,"SHELL","/bin/sh")
+        out = or_else(out,"HOME",home)
     }
-    out = runtime_core.with(out,"HOME",home)
     out = runtime_core.with(out,"PWD",cwd)
-    runtime_core.with(out,"LANG","en_US.UTF-8")
+    or_else(out,"LANG","en_US.UTF-8")
+}
+
+priv fn or_else(env: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap {
+    if (env.get(name) ?? "").trim_view().is_empty() { runtime_core.with(env,name,value) } else { env.clone() }
 }
 
 fn has_tool(ctx: tool_core.Context, name: str) -> bool {

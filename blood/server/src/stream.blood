@@ -62,14 +62,14 @@ fn close_delivery(s: std.sync.Shared<Stream>) {
 /// interruption and control traffic. Cancel only the inner turn scope.
 fn worker(home: harness.Home, work: harness.Job, delivery: std.sync.Shared<Stream>,
     sticky: std.sync.Shared<std.sync.Mutex<Clients>>, owner: str)
-    -> Result<harness.Completion,protocol.Fault> needs { harness.Runtime, RuntimeSettings, AgentPool } {
+    -> harness.Completion needs { harness.Runtime, RuntimeSettings, AgentPool } {
     defer close_delivery(delivery)
     provide { Publish(delivery.share()) } {
         provide { Interactive(work.record.session_id.clone(),work.id.clone()) } {
             let thread = work.record.session_id
             provide { LiveInput(sticky.share(),thread.clone(),work.id.clone()) } {
                 provide { AgentHostsFor(home.clone(),thread.clone(),owner.clone()), ThreadHostsFor(home.clone(),thread.clone(),owner.clone()) } {
-                    try run_with_hosts(home,work)
+                    run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }
                 }
             }
         }
@@ -165,10 +165,7 @@ fn execute(mut c: model_http.Caller, mut decoder: model_http.Messages, home: har
     }
     peer.active = .None
     peer.waiting = .None
-    let report = match done {
-        .Ok(output) => output.result.clone()
-        .Err(_) => harness.Finished { messages: [], text: "", success: false }
-    }
+    let report = done.result.clone()
     report.interrupted = report.interrupted || cancelled
     let stored = try harness.save_owned_turn(home,work,report,before)
     signal(sticky)

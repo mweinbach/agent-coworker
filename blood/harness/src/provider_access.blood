@@ -80,6 +80,14 @@ priv fn connections(home: Home, p: Profile) -> config.ConnectionStore needs { Di
     p.saved.clone() ?? config.ConnectionStore.empty()
 }
 
+/// The keys of the web search services, read again for every turn like the providers' own. A store that can't be read
+/// only takes away the search.
+pub fn tool_keys(home: Home) -> config.ToolApiKeys needs { Disk } {
+    let .Some(p) = home.profile else { return config.ToolApiKeys {} }
+    let .Ok(saved) = try connections(home,p) else { return config.ToolApiKeys {} }
+    saved.tool_api_keys.clone() ?? config.ToolApiKeys {}
+}
+
 /// Not printable or serializable. Never put this object into VM state, notices or history.
 struct Access {
     url: Option<str> = .None,

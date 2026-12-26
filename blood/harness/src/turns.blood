@@ -30,7 +30,7 @@ struct TurnHistory {
     @wire.Json(name: "harnessReceipts", max_items: 1024) receipts: Vec<Receipt>,
     @wire.Json(name: "harnessRuntime", optional) runtime: Option<ProviderState> = .None,
     @wire.Json(name: "harnessToolCalling", optional) tool_calling: Option<protocol.ToolCallingConfig> = .None,
-    @wire.Json(name: "harnessMaxSteps", optional, min: 1, max: 16) max_steps: Option<u64> = .None,
+    @wire.Json(name: "harnessMaxSteps", optional, min: 1, max: 1000) max_steps: Option<u64> = .None,
     /// What was in the folder when the thread started.
     @wire.Json(name: "harnessWorkspaceMap", optional) workspace_map: Option<str> = .None,
 }

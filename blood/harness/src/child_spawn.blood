@@ -116,7 +116,7 @@ fn child_data(home: Home, parent: storage.SessionRecord, p: protocol.SessionAgen
     }
     child_context(mut state,current,mode,p)?
     if turn_history(current) is .Some(history) && turn_history(state) is .Some(child) {
-        child.max_steps = history.max_steps
+        child.max_steps = .Some(std.num.min(history.max_steps ?? DEFAULT_STEPS,CHILD_STEPS))
         child.store(mut state)?
     }
     state

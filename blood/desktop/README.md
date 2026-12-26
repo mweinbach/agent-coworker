@@ -52,9 +52,11 @@ state and models. One process has one main window and any number of small ones:
 quick chat, a single chat and the overview. They share the main window's server.
 Switching projects restarts it. Keep each profile isolated while comparing different builds.
 
-Pass `--memory review` to let a model use memory and present proposed writes
-for approval. Only `--memory auto` permits automatic writes. Memory defaults
-to off, even with tools enabled.
+The app starts its server with tools and MCP servers allowed, and with memory
+on `auto`. The switches in Settings decide: Tools for all chats, Enable MCP
+tools for each folder, and Memory in chats. Pass `--memory review` to approve
+each write first, or `--memory off`. Commands still ask before they leave
+the sandbox. Provider access is never on by itself.
 
 ## Choosing a project
 

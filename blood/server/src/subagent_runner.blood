@@ -27,16 +27,16 @@ priv layer BackgroundTurn(home: harness.Home, job: AgentTicket): harness.Deliver
 /// Bind control to this session and this owner. A child gets no host authority even if a
 /// model bypasses the catalog and a tool tries to invoke either service directly.
 priv fn background_model(home: harness.Home, work: harness.Job, job: AgentTicket)
-    -> Result<harness.Completion,protocol.Fault> needs { harness.Runtime, RuntimeSettings, AgentPool } {
+    -> harness.Completion needs { harness.Runtime, RuntimeSettings, AgentPool } {
     provide { BackgroundTurn(home.clone(),job.clone()), harness.NoSteering } {
         provide { Interactive(job.agent.clone(),job.turn.clone()) } {
             if job.root {
                 provide { AgentHostsFor(home.clone(),job.agent.clone(),agent_owner(job)), ThreadHostsFor(home.clone(),job.agent.clone(),agent_owner(job)) } {
-                    try run_with_hosts(home,work)
+                    run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }
                 }
             } else {
                 provide { agent_tools.NoAgents, agent_tools.NoThreads } {
-                    try run_with_hosts(home,work)
+                    run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }
                 }
             }
         }
@@ -60,10 +60,7 @@ priv fn perform_agent_job(home: harness.Home, job: harness.Job, ticket: AgentTic
         }
         task.join_ok()
     }
-    let done = match result {
-        .Ok(c) => c.result.clone()
-        .Err(_) => failed.clone()
-    }
+    let done = result.result.clone()
     done.interrupted = done.interrupted || agent_halted(ticket)
     done
 }

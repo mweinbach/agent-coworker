@@ -83,8 +83,9 @@ pub fn Options.attached(o: Options, line: str) -> Options fails { Error } {
 struct Runtime { argv0: str = "", env: std.sys.EnvMap = std.sys.EnvMap.empty() }
 
 fn Runtime.capture() -> Runtime needs { std.sys.Env } {
-    let env = std.sys.EnvMap.empty()
-    for k in ["PATH","HOME","TMPDIR","TMP","TEMP","USERPROFILE","SystemRoot","LANG","OPENAI_BASE_URL","COWORK_HOME_OVERRIDE","COWORK_SERVER_BINARY","COWORK_DISABLE_RUNTIME","COWORK_RUNTIME_ALLOW_NETWORK","COWORK_MODELS_DEV_REFRESH"] {
+    // The agent's commands need the user's own environment, and the server hands it on to them.
+    let env = runtime_core.user_env(std.sys.Env.snapshot())
+    for k in ["COWORK_HOME_OVERRIDE","COWORK_SERVER_BINARY","COWORK_DISABLE_RUNTIME","COWORK_RUNTIME_ALLOW_NETWORK","COWORK_MODELS_DEV_REFRESH"] {
         if std.sys.Env.var(k) is .Some(value) { env = env.clone().set(k,value) ?? continue }
     }
     let program = if std.os.argv0_bytes() is .Some(raw) { raw.to_str() ?? "" } else { "" }

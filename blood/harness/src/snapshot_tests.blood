@@ -13,7 +13,7 @@ test "workspace control events describe the offline runner, share one id and ref
     assert first.session_id == workspace_session_id(home) && first.session_id.starts_with("jsonrpc-control:")
     assert first.config.working_directory == "/work" && first.config.provider == "openai" && first.config.model == "local"
     assert !second.enable_mcp && !second.enable_memory && second.memory_require_approval
-    assert third.config.yolo == .Some(false) && third.config.max_steps == .Some(16)
+    assert third.config.yolo == .Some(false) && third.config.max_steps == .Some(100)
     let .Some(tools) = third.config.tool_calling else { assert false; return }
     assert !tools.code_mode && !tools.deferred_tool_search
     let other = home.clone()

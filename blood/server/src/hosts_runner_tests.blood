@@ -89,6 +89,15 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
         role.policy = .ReadOnly { network: true }
         let grants = host_grants(trusted,enabled,role)
         assert grants.keys.exa == .Some("fixture-only") && grants.sample
+        // A key that the user saved in the settings counts from the next turn on.
+        let paths = config.CoworkPaths.of_home(root)
+        paths.create()?
+        let real = trusted.clone()
+        real.root = paths.root.clone()
+        real.profile = .Some(harness.Profile { enabled: [.Openai], paths: .Some(paths.clone()) })
+        assert host_grants(real,enabled,role).keys.exa.is_none()
+        let _ = config.save_tool_api_keys(paths,config.ToolApiKeys { exa: .Some("saved-key") })?
+        assert host_grants(real,enabled,role).keys.exa == .Some("saved-key")
         role.allowed_tools = .Some(["read"])
         role.strictness.scoped = true
         let narrowed = host_grants(trusted,enabled,role)

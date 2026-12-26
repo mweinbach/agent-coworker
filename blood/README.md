@@ -264,13 +264,13 @@ The authenticated HTTP explorer supports `GET /cowork/fs/list`, `/cowork/fs/read
 
 ### Process permissions
 
-The default allows local file tools and questions. `--enable-tools` adds the full local catalog, including the sandboxed command and program hosts and the thread and agent tools. A child role can narrow those capabilities. `tools: "none"` applies to the whole turn. `--enable-mcp` separately enables the saved MCP settings, subject to workspace trust and the session policy. The server filters the inherited environment before starting tools. A workspace can list and edit settings without turning a server on for a model.
+The default allows local file tools and questions. `--enable-tools` adds the full local catalog, including the sandboxed command and program hosts and the thread and agent tools. A child role can narrow those capabilities. `tools: "none"` applies to the whole turn. `--enable-mcp` separately enables the saved MCP settings, subject to workspace trust and the session policy. Commands and local MCP servers start with the user's own environment, without `COWORK_*` and every variable that may be a login going by its name, such as `GITHUB_TOKEN`. A sandbox takes away more of it. The logins in the user's home folder and in Cowork's stay hidden. A workspace can list and edit settings without turning a server on for a model.
 
 Offline catalog and status queries work with a new home. `--allow-provider-settings` opens the private development settings store. `--enable-provider NAME` opts a specific provider into use. A connection by itself cannot activate a provider. These are startup choices. Leave them off for a fixture run. Sign in to Claude Code through its own application. Do not submit a Claude subscription token to Cowork.
 
 The CLI and desktop supervisor set `COWORK_DESKTOP_PARENT_MANAGED=1` and hold the stdin pipe open. EOF ends that listener scope and joins the workspace workers. A manually started server remains available until you stop the process.
 
-Model memory starts off. When launching a server, CLI or desktop with its own server, choose one of these settings.
+Model memory starts off, except in the desktop app, which starts its server with `--enable-tools --enable-mcp --memory auto`. When launching a server, CLI or desktop with its own server, choose one of these settings.
 
 | Launch option | Behavior |
 | --- | --- |

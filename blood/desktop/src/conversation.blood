@@ -20,6 +20,8 @@ struct ChatView {
     orbs: bool = false,
     /// The reply whose sources show beside the chat. Without one the tab has those of the whole chat.
     sources: Option<RowKey> = .None,
+    /// The plan above the composer shows all its steps.
+    plan_open: bool = false,
     /// What a helper was asked to do, and whether all of it shows.
     asked: Vec<Block> = [], asked_text: str = "", asked_open: bool = false,
 }
@@ -34,6 +36,8 @@ enum ChatAction {
     Group(u64), Step(u64), Raw(u64), Split(u64,bool),
     CopyStep { key: RowKey, raw: bool },
     RetryTurn(u64),
+    /// Opens or closes the plan of the chat, or that of its helper.
+    Plan { helper: bool },
     Focus, EditLine(u64),
     Suggest(bool), PickSuggestion(u64), TakeSuggestion, HideSuggestions,
     Resend, DropUnsent,
@@ -86,6 +90,7 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .Stop(all) => { s.chrome.sheet = .None; s.stop_turn(all) }
         .HelperScroll(dy) => for h in mut s.helper { h.feed.pan(dy) }
         .HelperLatest => for h in mut s.helper { h.feed.follow = true; h.feed.settle() }
+        .Plan { helper } => if helper { for h in mut s.helper { h.chat.plan_open = !h.chat.plan_open } } else { s.chat.plan_open = !s.chat.plan_open }
         .Prompt => for h in mut s.helper { h.chat.asked_open = !h.chat.asked_open }
         .EndCompare => s.chat.comparison = .None
         .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }
@@ -154,7 +159,8 @@ priv fn message(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, how:
     match row.role {
         .User => { user_bubble(s,row,mut v,p,how); return }
         .Failure => { failure_card(s,row,at,mut v,p,how.key,how.width); return }
-        .Checklist => { plan_card(row,mut v,p,how.width); return }
+        // It never shows here.
+        .Checklist => return
         .Note => { note_row(row,mut v,p); return }
         _ => {}
     }

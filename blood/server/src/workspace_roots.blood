@@ -38,10 +38,18 @@ priv fn overlaps(path: str, root: str) -> bool needs { std.sys.Fs } {
     config.is_inside(root,path) || config.is_inside(path,root)
 }
 
+/// Where the desktop keeps a chat without a project: `chats/oneoff-<32 hex digits>` in the home, next to the private data in `.cowork`.
+priv fn is_chat_folder(path: str, base: str) -> bool {
+    if (try std.path.parent(path)) != .Ok(config.join(base,"chats")) { return false }
+    let name = std.path.file_name(path) ?? return false
+    let id = name.strip_prefix("oneoff-") ?? return false
+    id.len() == 32 && std.bytes.of_str(id).all(|c| c >= 48 && c <= 57 || c >= 97 && c <= 102)
+}
+
 fn launch_roots(args: Args, base: str) -> Option<Roots> needs { std.sys.Fs } {
     if base == "/" || base.is_empty() { return .None }
     let .Some(cwd) = folder(args.cwd) else { return .None }
-    if overlaps(cwd,base) { return .None }
+    if overlaps(cwd,base) && !is_chat_folder(cwd,base) { return .None }
     let primary = project(cwd)
     let projects: Vec<protocol.Workspace> = [primary.clone()]
     let aliases: Vec<(str,str)> = []

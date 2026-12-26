@@ -44,7 +44,7 @@ fn SetupModels.has_program(m: SetupModels, provider: str) -> bool {
     m.grants.programs.any({ entry => entry.0.text() == provider })
 }
 
-priv fn setup_visible(id: str) -> bool {
+fn setup_visible(id: str) -> bool {
     !(id is "bedrock" | "baseten") && protocol.ProviderId.parse(id) is .Some(p) && p.text() == id
 }
 

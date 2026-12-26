@@ -8,6 +8,7 @@ const PREFS_BASENAME: str = "desktop-preferences.json"
 
 fn State.track_project(mut s: State, path: str) {
     if !s.persist_projects || path.len() > 4096 || !std.path.is_abs(path) || path.contains("\u{0}") { return }
+    s.last_project = path.clone()
     if s.projects.contains(path) { return }
     let updated: Vec<str> = [path.clone()]
     for recent in s.projects {
@@ -42,6 +43,7 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
     s.chat_space_id = ""
     let history = strings(data,"projects",MAX_PROJECTS)
     for i in 0..history.len() { s.track_project(history[history.len()-1-i]) }
+    s.last_project = string(data,"lastProject")
     let quick = string(data,"quickSpace")
     if chat_space_id_ok(quick) { s.chat_space_id = quick }
     s.setup.restore(data)
@@ -58,7 +60,7 @@ priv fn State.preference_body(s: State) -> str {
     loose.object([
         ("setup",s.setup.saved()),("frame",s.chrome.saved()),("options",s.pages.options.saved()),("quickSpace",loose.text(s.chat_space_id)),
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
-        ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
+        ("projects",loose.list(paths)), ("lastProject",loose.text(if s.persist_projects && s.projects.contains(s.last_project) { s.last_project.clone() } else { "" })), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
         ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)), ("efforts",s.picker.saved()),
         ("autoStart",loose.flag(s.auto_start)), ("notify",loose.flag(s.notify)),
     ]).encode()
@@ -86,6 +88,7 @@ fn State.store_preferences(mut s: State) needs { std.sys.Fs } {
         std.sys.IoError { .. } => { s.error = "Could not save your desktop preferences."; return }
     }
     s.profile_loaded = true
+    s.store_allowed()
 }
 
 /// Unsigned developer builds have neither an install target nor trusted keys.
@@ -180,6 +183,9 @@ test "onboarding dismissal and completion survive launch even with an empty hist
         assert restored.choosing_first_project && restored.root == "" && restored.screen == .Chat
         assert restored.setup.status == status
         restored.act(.Navigate(.Settings))
+        // The page with the models asks for a connection.
+        assert restored.effects.len() == 1 && restored.effects[0] is .QuickHome
+        restored.effects.clear()
         restored.act(.Navigate(.Onboarding))
         assert restored.screen == .Onboarding && restored.setup.step == 0 && restored.effects.len() == 1
         restored.act(.Setup(.Next))
@@ -268,7 +274,7 @@ test "quick chat creation uses the preview profile only and never becomes a rece
     }
 }
 
-test "desktop startup without switches allows explicit, window-scoped provider consent only" {
+test "a provider needs explicit consent once, which the next launch remembers" {
     let s = fixture("setup-provider")
     s.setup_models.grants = client.Startup {}
     s.act(.SetupModel(.Allow))
@@ -287,12 +293,13 @@ test "desktop startup without switches allows explicit, window-scoped provider c
     s.act(.SetupModel(.Allow))
     assert s.reconnect && s.setup_models.grants.settings && s.setup_models.grants.providers == [.Openai]
     assert !s.setup_models.grants.mcp && !s.setup_models.grants.tools && s.setup_models.grants.programs.is_empty()
-    assert s.effects.is_empty() && s.challenge.is_none() && !s.setup_connected() && s.setup_models.grants.valid()
+    assert s.effects.len() == 1 && s.effects[0] is .Remember && s.challenge.is_none() && !s.setup_connected() && s.setup_models.grants.valid()
     s.closed("")
     assert s.setup_models.grants.providers == [.Openai] && s.setup_models.grants.settings
     let restored = State {}
     assert restored.read_preferences(s.preference_body())
-    assert restored.setup_models.grants.empty()
+    // They have a file of their own.
+    assert restored.setup_models.grants.empty() && s.allowed.providers == [.Openai]
     for flag in ["--enable-provider","programs","allow-provider-settings","grantProvider"] {
         assert !s.preference_body().contains(flag)
     }
@@ -305,7 +312,7 @@ test "Claude Code can be allowed without choosing a program, since the server fi
     s.act(.SetupModel(.Expand("claude-sdk")))
     s.act(.SetupModel(.Request))
     s.act(.SetupModel(.Allow))
-    assert s.reconnect && s.effects.is_empty() && s.setup_models.grants.valid()
+    assert s.reconnect && s.allowed.providers == [.ClaudeSdk] && s.setup_models.grants.valid()
     assert s.setup_models.grants.providers == [.ClaudeSdk] && s.setup_models.grants.programs.is_empty() && !s.setup_models.grants.settings
     assert !s.needs_provider_permission("claude-sdk")
 }
@@ -335,5 +342,5 @@ test "enabling the installed Claude client selects a program without accessing a
     assert s.setup_models.grants.programs.len() == 1 && s.setup_models.has_program("claude-sdk")
     assert s.setup_models.grants.programs[0].1 == "/Example/Installed clients/claude"
     assert s.reconnect && s.setup_models.grants.providers == [.ClaudeSdk] && !s.setup_models.grants.settings
-    assert !s.preference_body().contains("Installed clients") && s.pending.is_empty() && s.effects.is_empty()
+    assert !s.preference_body().contains("Installed clients") && s.pending.is_empty() && s.allowed.programs.len() == 1
 }

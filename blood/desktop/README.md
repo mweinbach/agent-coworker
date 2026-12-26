@@ -263,6 +263,10 @@ resolved attempt. The button requires tools and a server that advertised
   composer. Pick a folder with **Add project folder…** or open **Chats** to
   return to quick conversations. Open the palette for File commands, recent
   projects and chat actions.
+* Text selects as in any Mac app, in the message box, other fields, the chat,
+  cards, dialogs and settings: drag, click twice for a word or three times for a
+  paragraph, and copy with **⌘C**. Shift and a click make a selection in the
+  chat longer, and a drag to the edge scrolls.
 * While a turn works through a plan, a slim bar above the message box names the
   current step and counts the finished ones. Click it to see them all. It goes when
   the turn ends. The **Context** tab keeps the plan.

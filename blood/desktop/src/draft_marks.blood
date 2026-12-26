@@ -1,0 +1,195 @@
+/// Selecting in the message. Its native field holds one line, so a selection over several lines has its other end in
+/// `State.across`, counted in bytes from the start of the message, and this file moves, colours and removes it.
+namespace desktop
+
+/// The first line of the message that shows, and the one after the last.
+fn draft_window(before: u64, total: u64) -> (u64,u64) {
+    let from = if total <= DRAFT_LINES { 0 } else { std.num.min(before-std.num.min(before,DRAFT_LINES/2),total-DRAFT_LINES) }
+    (from,std.num.min(total,from+DRAFT_LINES))
+}
+
+/// The selected bytes of the message, when they are not only in the line of the field.
+fn State.draft_marks(s: State) -> Option<(u64,u64)> {
+    let (a,b) = if s.marks.held && s.marks.writing && s.marks.based { s.marks.range }
+        else if s.across is .Some(a) { (a,s.previous_lines.len()+s.draft.selection.caret) }
+        else { return .None }
+    if a == b { .None } else { .Some((std.num.min(a,b),std.num.max(a,b))) }
+}
+
+/// Colours the selected part of a line of the message, behind its words. `at` is where the line begins.
+fn draft_mark(s: State, mut v: ui.View<Msg>, p: Paint, at: u64, line: str, left: f32) {
+    let .Some((from,to)) = s.draft_marks() else { return }
+    if to <= at || from > at+line.len() { return }
+    let face = font(15.0,0)
+    let words = shorten(line,400)
+    let a = words.floor_char_boundary(std.num.min(words.len(),from-std.num.min(from,at)))
+    let b = words.floor_char_boundary(std.num.min(words.len(),to-at))
+    let x = v.measure_text(words[..a],face)
+    // The end of a line is selected too, which an empty line shows.
+    let more: f32 = if to > at+line.len() { 5.0 } else { 0.0 }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left+x,2.0,v.measure_text(words[..b],face)-x+more,DRAFT_LINE-4.0), fill: p.marked })
+}
+
+priv fn draft_field(w: ui.Scene<Msg>) -> Option<ui.Id> {
+    for landing in [false,true] { let id = composer_key(landing); if w.rect_of(id).is_some() { return .Some(id) } }
+    .None
+}
+
+/// Shift and a click select from where the caret was.
+fn State.base_draft(mut s: State) {
+    let at = s.across ?? s.previous_lines.len()+s.draft.selection.anchor
+    s.marks.base = (at,at)
+    s.marks.based = true
+    s.marks.range = (at,at)
+    s.marks.moved = true
+}
+
+/// Reads which letter of the message is under the pointer. Says whether that is known, because a line outside the field
+/// has to be measured by the next drawing.
+fn State.follow_draft(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    let .Some(id) = draft_field(w) else { s.marks.held = false; s.marks.writing = false; return false }
+    let r = w.rect_of(id) ?? return false
+    let (x,y) = s.marks.now
+    let body = s.draft_text()
+    let start = s.previous_lines.len()
+    let before = std.text.count(s.previous_lines,"\n")
+    let total = std.text.count(body,"\n")+1
+    let (from,end) = draft_window(before,total)
+    let row = before.to_f32()+std.f32.floor((y-r.y)/DRAFT_LINE)
+    if !s.marks.moved && s.marks.based { return true }
+    let hit = if row >= total.to_f32() { body.len() } else {
+        let n = std.num.clamp(std.num.max(row,0.0).to_u64(),from,end-1)
+        if n == before {
+            if w.eph.focus != id { s.marks.again = true; return false }
+            let _ = ui.engine.place_field_hit(mut w,id,x,.None)
+            start+(if w.eph.caret is .Some(c) { c.at.to_u64() } else { 0 })
+        } else {
+            let ask = (n,x-r.x-DRAFT_SIDE)
+            if s.marks.asked != .Some(ask) { s.marks.asked = .Some(ask); s.marks.answer = .None; return false }
+            let .Some(k) = s.marks.answer else { return false }
+            k
+        }
+    }
+    if hit > body.len() { return true }
+    let line = if (try std.text.rfind(body[..hit],"\n")) is .Ok(k) { k+1 } else { 0 }
+    let stop = std.text.find_from(body,"\n",hit) ?? body.len()
+    let (a,b) = unit_range(body[line..stop],hit-line,s.marks.unit)
+    if !s.marks.based { s.marks.based = true; s.marks.base = (line+a,line+b) }
+    s.marks.range = mark_ends(s.marks.base,(line+a,line+b))
+    // The part in the field. The field shows no selection that it wasn't told of.
+    let last = start+s.draft.value.len()
+    let from_here = std.num.clamp(s.marks.range.0,start,last)-start
+    let to_here = std.num.clamp(s.marks.range.1,start,last)-start
+    s.draft.select(from_here,to_here)
+    if w.eph.focus == id { select_in(mut w,id,from_here,to_here) }
+    true
+}
+
+/// Measures the line that [[State.follow_draft]] asked about, while the window is drawn.
+fn State.answer_draft(mut s: State, mut w: ui.Scene<Msg>) {
+    let .Some((n,x)) = s.marks.asked else { return }
+    if s.marks.answer.is_some() { return }
+    s.marks.again = true
+    let body = s.draft_text()
+    let at: u64 = 0
+    for _ in 0..n { at = (std.text.find_from(body,"\n",at) catch { NotFound => return })+1 }
+    let line = body[at..std.text.find_from(body,"\n",at) ?? body.len()].clone()
+    let k = letter_at(mut w.draft,shorten(line,400),font(15.0,0),x)
+    if !w.draft.has_pending_measure() { s.marks.answer = .Some(at+line.floor_char_boundary(std.num.min(k,line.len()))) }
+}
+
+/// The button is up: the line under the pointer gets the caret.
+fn State.finish_draft(mut s: State) {
+    let (anchor,head) = s.marks.range
+    s.marks.held = false
+    s.marks.writing = false
+    let body = s.draft_text()
+    s.select_draft(body,anchor,head)
+}
+
+/// Selects in the message from `anchor` to `head`, where the caret goes.
+fn State.select_draft(mut s: State, body: str, anchor: u64, head: u64) {
+    if anchor > body.len() || head > body.len() { return }
+    s.position_line(body,head)
+    let start = s.previous_lines.len()
+    let end = start+s.draft.value.len()
+    if anchor < start { s.across = .Some(anchor); s.draft.select(0,head-start) }
+    else if anchor > end { s.across = .Some(anchor); s.draft.select(end-start,head-start) }
+    else { s.draft.select(anchor-start,head-start) }
+}
+
+/// Shift with an arrow up or down.
+fn State.reach_line(mut s: State, down: bool) {
+    let body = s.draft_text()
+    let start = s.previous_lines.len()
+    let anchor = s.across ?? start+s.draft.selection.anchor
+    let caret = s.draft.selection.caret
+    let column = s.draft.value[..caret].char_count()
+    let head = if down {
+        if s.following_lines == "" { body.len() } else { start+s.draft.value.len()+1 }
+    } else if start == 0 { 0 } else {
+        if (try std.text.rfind(body[..start-1],"\n")) is .Ok(k) { k+1 } else { 0 }
+    }
+    if (down && s.following_lines != "") || (!down && start > 0) {
+        let stop = std.text.find_from(body,"\n",head) ?? body.len()
+        for _ in 0..column { if head < stop { head = ahead(body,head) } }
+    }
+    s.select_draft(body,anchor,head)
+}
+
+fn State.take_draft_marks(mut s: State) {
+    let .Some((a,b)) = s.draft_marks() else { return }
+    s.copy_request = .Some(s.draft_text()[a..b].clone())
+    s.marks.quiet = true
+}
+
+/// Removes the selection over several lines. Says whether there was one.
+fn State.remove_draft_marks(mut s: State) -> bool {
+    let .Some((a,b)) = s.draft_marks() else { return false }
+    let body = s.draft_text()
+    let left = body[..a].clone()
+    left.push(body[b..])
+    s.position_line(left,a)
+    true
+}
+
+/// The field changed its own part of a selection over several lines. The rest of it goes as well.
+fn State.drop_across(mut s: State, anchor: u64, was: u64) {
+    let start = s.previous_lines.len()
+    let caret = s.draft.selection.caret
+    let body = if anchor < start { s.previous_lines[..anchor].clone() } else { s.previous_lines.clone() }
+    let at = body.len()+caret
+    body.push(s.draft.value)
+    body.push(if anchor > start+was { s.following_lines[std.num.min(anchor-start-was,s.following_lines.len())..] } else { s.following_lines })
+    s.position_line(body,at)
+}
+
+/// The arrow keys move the caret inside the field, which only the scene knows.
+fn State.heed_draft(mut s: State, w: ui.Scene<Msg>) {
+    let id = w.eph.focus
+    if id.is_none() || (id != composer_key(true) && id != composer_key(false)) || w.eph.preedit.is_some() { return }
+    let .Some(f) = ui.engine.current_field(w,id) else { return }
+    // Before the field shows what the app set, what the scene says is old.
+    if f.selection.anchor != s.draft.selection.anchor || f.selection.caret != s.draft.selection.caret || field_words(w,id) != s.draft.value { return }
+    let .Some(c) = w.eph.caret else { return }
+    if c.field != id { return }
+    let (a,b) = if w.eph.selection is .Some(k) && k.field == id { (k.anchor.to_u64(),k.head.to_u64()) } else { (c.at.to_u64(),c.at.to_u64()) }
+    if a == s.draft.selection.anchor && b == s.draft.selection.caret { return }
+    s.across = .None
+    s.draft.select(a,b)
+    s.marks.again = true
+}
+
+/// The keys of the field while a selection goes over several lines.
+fn draft_mark_keys(s: State, mut v: ui.View<Msg>) {
+    if s.has_draft_lines() {
+        v.on_key(.Char { ch: 'a' },ui.Mods { cmd: true },.Marks(.Whole))
+        v.on_key(.Up,ui.Mods { shift: true },.Marks(.Reach(false)))
+        v.on_key(.Down,ui.Mods { shift: true },.Marks(.Reach(true)))
+    }
+    if s.across.is_none() { return }
+    v.on_key(.Char { ch: 'c' },ui.Mods { cmd: true },.Marks(.Take))
+    v.on_key(.Char { ch: 'x' },ui.Mods { cmd: true },.Marks(.Cut))
+    v.on_key(.Backspace,ui.Mods {},.Marks(.Remove))
+    v.on_key(.Delete,ui.Mods {},.Marks(.Remove))
+}

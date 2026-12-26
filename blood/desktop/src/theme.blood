@@ -142,7 +142,7 @@ fn paragraph(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, size: f32 
 fn lines_of(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, size: f32, pitch: f32, wide: f32) {
     if body.len() > 4000 { paragraph(mut v,key,body,ink,size); return }
     let lines = wrapped_lines(mut v,body,font(size,0),wide,200)
-    v.col(key,ui.Box {}) { mut v => for i in 0..lines.len() { v.row_at("line",i,ui.Box { h: .Fixed { pt: pitch }, align: .Center }) { mut v => caption(mut v,"words",if lines[i] == "" { " " } else { lines[i].clone() },ink,size,0,true) } } }
+    v.col(key,ui.Box { min_w: ONE_PARAGRAPH_BARE }) { mut v => for i in 0..lines.len() { v.row_at("line",i,ui.Box { h: .Fixed { pt: pitch }, align: .Center }) { mut v => caption(mut v,"words",if lines[i] == "" { " " } else { lines[i].clone() },ink,size,0,true) } } }
 }
 
 fn fill(mut v: ui.View<Msg>, bg: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(bg) }) }

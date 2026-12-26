@@ -1,0 +1,125 @@
+namespace desktop
+
+priv fn reading_window(mut s: State) -> ChatWindow needs { std.sys.Clock } {
+    let d = ChatWindow { w: ui.Scene.open<Msg>(8192,1200.0,800.0), host: ui.FakeShell {} }
+    d.w.prefer(.Reduced)
+    for _ in 0..3 { d.show(mut s) }
+    d
+}
+
+priv fn transcript_key() -> ui.Id { in_window("shell").child("main").child("chat").child("feed").child("transcript") }
+
+/// Turns the wheel over a point, and draws what follows.
+priv fn ChatWindow.wheel(mut d: ChatWindow, mut s: State, x: f32, y: f32, dy: f32) needs { std.sys.Clock } {
+    d.w.input_with(mut s,.Move { x, y },draw,on_scene)
+    let _ = s.measured(d.w)
+    d.w.input_with(mut s,.Wheel { x, y, dy },draw,on_scene)
+    d.show(mut s)
+}
+
+priv fn long_chat() -> State {
+    let s = State { active: "a", screen: .Chat, link: .Open }
+    s.feed = s.new_feed()
+    for i in 0..40 { s.feed.record("old","row-$i",.Agent,"Cowork","Message $i","",true) }
+    s
+}
+
+test "the wheel moves the chat over a chart and beside the messages" {
+    provide { std.sys.Clock.Live } {
+        let s = chart_chat()
+        for i in 0..40 { s.feed.record("later","row-$i",.Agent,"Cowork","Message $i","",true) }
+        s.feed.settle()
+        let d = reading_window(mut s)
+        s.act(.Scroll(-100000.0))
+        d.show(mut s)
+        d.show(mut s)
+        let plot = transcript_key().index(0).index(2).child("figure").child("plot-area").child("graph").child("right").child("plot")
+        let .Some(r) = d.w.rect_of(plot) else { assert false; return }
+        assert s.feed.list.offset() == 0
+        d.wheel(mut s,r.x+r.w*0.5,r.y+r.h*0.5,60.0)
+        let first = s.feed.list.offset()
+        assert first == ui.engine.units(60.0)
+        let .Some(page) = d.w.rect_of(in_window("shell").child("main").child("chat")) else { assert false; return }
+        d.wheel(mut s,page.x+page.w-6.0,page.y+200.0,60.0)
+        assert s.feed.list.offset() == first+ui.engine.units(60.0)
+    }
+}
+
+test "a box that scrolls inside the chat takes the wheel until its end, and a moving page keeps it" {
+    provide { std.sys.Clock.Live } {
+        let s = long_chat()
+        let output = std.text.join(["line $i" for i in 0..200],"\\n")
+        let call = "{\"id\":\"c\",\"type\":\"toolCall\",\"toolName\":\"bash\",\"state\":\"error\",\"error\":\"It failed\",\"args\":{\"command\":\"ls\"},\"result\":{\"stdout\":\"$output\"}}"
+        s.feed.item("run",std.json.Value.parse(call)?,true)
+        for i in 0..3 { s.feed.record("late","row-$i",.Agent,"Cowork","Message $i","",true) }
+        let d = reading_window(mut s)
+        let box = transcript_key().index(40).child("body").child("card").index(40).child("detail").child("output")
+        let .Some(r) = d.w.rect_of(box) else { assert false; return }
+        let (x,y) = (r.x+60.0,r.y+r.h*0.5)
+        let page = s.feed.list.offset()
+        assert r.h > 300.0 && d.w.scroll_of(box) == 0.0
+        d.wheel(mut s,x,y,50.0)
+        assert d.w.scroll_of(box) == 50.0 && s.feed.list.offset() == page
+        // At its start the page goes on.
+        d.wheel(mut s,x,y,-50.0)
+        assert d.w.scroll_of(box) == 0.0 && s.feed.list.offset() == page
+        d.wheel(mut s,x,y,-50.0)
+        assert s.feed.list.offset() < page
+        // The page moves, so a box that comes under the pointer doesn't stop it.
+        let moved = s.feed.list.offset()
+        let _ = s.roll_on(1000)
+        d.wheel(mut s,x,y,20.0)
+        assert s.feed.list.offset() > moved && d.w.scroll_of(box) == 0.0
+        let _ = s.roll_on(1010)
+        let _ = s.roll_on(2000)
+        let rest = s.feed.list.offset()
+        d.wheel(mut s,x,y,20.0)
+        assert d.w.scroll_of(box) == 20.0 && s.feed.list.offset() == rest
+    }
+}
+
+test "the smallest turn of the wheel leaves the end of the chat, and the end takes it back" {
+    provide { std.sys.Clock.Live } {
+        let s = long_chat()
+        let _d = reading_window(mut s)
+        assert s.feed.follow
+        let end = s.feed.list.offset()
+        for _ in 0..8 { s.act(.Scroll(-0.5)); s.feed.settle() }
+        assert !s.feed.follow && s.feed.list.offset() == end-ui.engine.units(4.0)
+        s.act(.Scroll(1.0))
+        s.feed.settle()
+        assert !s.feed.follow
+        s.act(.Scroll(3.0))
+        assert s.feed.follow
+    }
+}
+
+test "messages that were never drawn come in from above without moving what is on the screen" {
+    provide { std.sys.Clock.Live } {
+        let s = State { active: "a", screen: .Chat }
+        s.feed = s.new_feed()
+        for i in 0..12 {
+            let size: u64 = if i%2 == 0 { 40 } else { 2 }
+            let text = std.text.join(["- Point $k of $i" for k in 0..size],"\n")
+            s.feed.record("a","m$i",.Agent,"Cowork",text,"",true)
+        }
+        let d = reading_window(mut s)
+        let stayed: u64 = 0
+        for _ in 0..30 {
+            // The first message that shows is where the wheel took it, whatever came in above.
+            let shown = s.feed.list.shown()
+            let mark = shown.anchor
+            let before = d.w.rect_of(transcript_key().index(mark))
+            let at = s.feed.list.offset()
+            s.act(.Scroll(-260.0))
+            let by = ui.engine.points(at-s.feed.list.offset())
+            if by <= 0.0 { break }
+            for _ in 0..3 { d.show(mut s) }
+            if before is .Some(old) && d.w.rect_of(transcript_key().index(mark)) is .Some(now) && s.feed.list.offset() > 0 {
+                assert std.f32.abs(now.y-old.y-by) < 1.0
+                stayed += 1
+            }
+        }
+        assert stayed > 5
+    }
+}

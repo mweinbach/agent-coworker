@@ -39,7 +39,7 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
     let lines = set_lines(mut v,spans,[],t,width)
     if lines.len() > SET_LINES { passage(mut v,key,text,t); return }
     let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face), text_trim: .Cap, skip_text_measure: true })
-    v.col(key,ui.Box {}) { mut v =>
+    v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
         for i in 0..lines.len() {
             let words = if lines[i].is_empty() { " " } else { text[lines[i][0].from..lines[i][lines[i].len()-1].to].clone() }
             v.text_box("$i",words,.Fill,.Fixed { pt: t.height },style)
@@ -50,12 +50,15 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
 /// What a press on a link does.
 fn link_action(link: str) -> Msg { if link.starts_with("https://") { .OpenUrl(link.clone()) } else { .ViewFile(link.clone()) } }
 
+/// The number of a source is this small.
+const CITED_SIZE: f32 = 11.5
+
 /// The part of span `span` between two places, in a line.
 @derive(Copy)
 priv struct Piece { span: u64, from: u64, to: u64, width: f32, is_drawn: bool = false }
 
 priv fn Span.font(s: Span, t: Type) -> ui.Font {
-    if s.link.starts_with(CITED) { return font(11.5,1) }
+    if s.link.starts_with(CITED) { return font(CITED_SIZE,1) }
     if s.code || s.math { return font(t.size*0.9,ui.FACE_MONO) }
     if s.mention { return font(t.size,1) }
     if s.italic && !s.bold { return font(t.size,FACE_ITALIC) }
@@ -152,7 +155,7 @@ fn flow(s: State, mut v: ui.View<Msg>, p: Paint, key: str, spans: Vec<Span>, t: 
     }
     let drawn = s.drawn_math(spans)
     let lines = set_lines(mut v,spans,drawn,t,width)
-    v.col(key,ui.Box {}) { mut v =>
+    v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
         for i in 0..lines.len() {
             v.row_ix(i,ui.Box { h: .Fixed { pt: line_height(lines[i],drawn,t) }, align: .Center }) { mut v =>
                 for j in 0..lines[i].len() {
@@ -171,7 +174,7 @@ priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: T
     if s.link.starts_with(CITED) {
         let style = v.style(ui.Style { bg: .Some(p.popup), hover_bg: .Some(ui.Color.over_srgb(p.popup,p.text,0.08)), border: .Some(p.edge), border_w: 1.0, radius: 5.0, color: .Some(p.dim), font: s.font(t), text_trim: .Cap, text_align: .Some(.Center), pad: ui.Insets.zero() })
         v.button_box(key,text,.Fixed { pt: run.width },.Fixed { pt: 18.0 },style,.Popup(.Close))
-        opens_popup(mut v) { at => Popup { key: if helper { "$HELPER_CALL${s.link}" } else { s.link.clone() }, at, card: .Cited, width: CITED_WIDTH } }
+        opens_popup_in_chat(mut v) { at => Popup { key: if helper { "$HELPER_CALL${s.link}" } else { s.link.clone() }, at, card: .Cited, width: CITED_WIDTH } }
         return
     }
     let chip = (s.code || s.math || s.mention) && t.face != ui.FACE_MONO

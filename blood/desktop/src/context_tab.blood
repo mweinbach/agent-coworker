@@ -145,6 +145,7 @@ fn part(mut v: ui.View<Msg>, p: Paint, key: str, name: str, title: str, mut firs
         }
         body(mut v)
     }
+    takes_marks(mut v)
 }
 
 fn context_tab(s: State, mut v: ui.View<Msg>, p: Paint) {

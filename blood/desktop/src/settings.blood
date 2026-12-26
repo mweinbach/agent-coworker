@@ -35,6 +35,7 @@ priv fn settings_body(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
                     page_body(s,mut v,p)
                 }
             }
+            takes_marks(mut v)
         }
     }
 }

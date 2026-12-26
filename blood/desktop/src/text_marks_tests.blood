@@ -1,0 +1,166 @@
+/// Selecting with the mouse, with the steps that the window's loop takes.
+namespace desktop
+
+priv struct MarkRig { s: State, w: ui.Scene<Msg>, sh: ui.FakeShell, ns: u64 = 0, presses: u64 = 0 }
+
+priv fn mark_rig(move s: State) -> MarkRig { MarkRig { s, w: ui.Scene.open<Msg>(8192,1180.0,800.0), sh: ui.FakeShell {} } }
+
+priv fn MarkRig.settle(mut r: MarkRig) {
+    for _ in 0..8 {
+        ui.prepare_headless_measure(mut r.w)
+        let ctx = ui.step_begin(mut r.w,mut r.sh)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0 {
+            ui.swap_draw_target(mut r.w)
+            draw(r.s,mut r.w.draft)
+            r.s.show_marks(mut r.w)
+            ui.swap_draw_target(mut r.w)
+            ui.step_end_draw(mut r.w,ctx.kind)
+        }
+        let _ = ui.step_finish(mut r.w,mut r.sh,ui.OutlineText {},ctx)
+        if r.s.keep_marks(r.w) { r.w.invalidate() }
+        if !r.s.follow_mouse(mut r.w) { return }
+    }
+}
+
+priv fn State.keep_marks(mut s: State, w: ui.Scene<Msg>) -> bool { s.feed.measured(w,in_window("shell").child("main").child("chat")) }
+
+priv fn MarkRig.input(mut r: MarkRig, events: Vec<ui.Input>) {
+    r.w.input_with(mut r.s,.Tick { now_ns: r.ns },draw,on_scene)
+    r.ns += 50_000_000
+    for ev in events {
+        if ev is .Down { .. } { r.presses += 1 }
+        r.w.input_serial_with(mut r.s,ev,r.presses,draw,on_scene)
+    }
+    r.w.invalidate()
+    r.settle()
+}
+
+priv fn MarkRig.drag(mut r: MarkRig, from: (f32,f32), to: (f32,f32)) {
+    r.ns += 2_000_000_000
+    r.input([.Move { x: from.0, y: from.1 },.Down { x: from.0, y: from.1 }])
+    r.input([.Move { x: (from.0+to.0)/2.0, y: (from.1+to.1)/2.0 }])
+    r.input([.Move { x: to.0, y: to.1 }])
+    r.input([.Up { x: to.0, y: to.1 }])
+}
+
+priv fn MarkRig.rect(r: MarkRig, id: ui.Id) -> ui.Rect { r.w.rect_of(id) ?? ui.Rect.zero() }
+
+/// The place of the first text that has these words, and the number of coloured places.
+priv fn MarkRig.find(r: MarkRig, words: str) -> (ui.Rect,u64) {
+    let d = r.w.slab.v.decl
+    for k in 0..d.len() {
+        let from = d.text_at[k].to_u64()
+        if (std.text.from_utf8_slice(d.bytes.view_of()[from..from+d.text_len[k].to_u64()]) ?? "").contains(words) { return (r.w.slab.shown.presented[k],d.paints.len()) }
+    }
+    (ui.Rect.zero(),d.paints.len())
+}
+
+test "the mouse selects in the message, over its lines too, and typing replaces that" {
+    let s = fixture("chat-demo")
+    s.set_draft("first line here\nsecond words\nthird one")
+    let r = mark_rig(move s)
+    r.settle()
+    let field = r.rect(composer_key(false))
+    assert field.w > 100.0
+    let left = field.x+DRAFT_SIDE
+    let y = field.y+11.0
+    // In the line that the field holds.
+    r.drag((left-3.0,y),(field.x+field.w-10.0,y))
+    assert r.s.across.is_none()
+    assert r.s.draft.selection.start() == 0 && r.s.draft.selection.end() == "third one".len()
+    // From the middle of the first line to the start of the last one.
+    r.drag((field.x+field.w-10.0,y-46.0),(left-3.0,y))
+    assert r.s.draft_marks() == .Some(("first line here".len(),"first line here\nsecond words\n".len()))
+    assert r.s.previous_lines == "first line here\nsecond words\n"
+    r.input([.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }])
+    assert r.s.copy_request == .Some("\nsecond words\n")
+    r.input([.Commit { text: "X" }])
+    assert r.s.draft_text() == "first line hereXthird one"
+    // Upwards, then removed.
+    r.s.set_draft("aaa\nbbb\nccc")
+    r.settle()
+    let field = r.rect(composer_key(false))
+    r.drag((field.x+field.w-10.0,field.y+11.0),(left-3.0,field.y+11.0-23.0))
+    assert r.s.draft_marks() == .Some((4,11)) && r.s.draft.value == "bbb"
+    r.input([.Key { key: .Backspace, mods: ui.Mods {} }])
+    assert r.s.draft_text() == "aaa\n"
+    // Two clicks select a word, a third the line, also when a press is over before the app looks.
+    r.s.set_draft("some words here")
+    r.settle()
+    let field = r.rect(composer_key(false))
+    let at = (left+60.0,field.y+11.0)
+    for _ in 0..2 { r.input([.Down { x: at.0, y: at.1 },.Up { x: at.0, y: at.1 }]) }
+    let k = r.s.draft.selection
+    assert r.s.draft.value[k.start()..k.end()] is "some" | "words" | "here"
+    r.input([.Down { x: at.0, y: at.1 },.Up { x: at.0, y: at.1 }])
+    assert r.s.draft.selection.start() == 0 && r.s.draft.selection.end() == 15
+}
+
+test "the mouse selects words of the chat, which are copied and coloured" {
+    let s = State { ready_once: true, active: "a" }
+    s.feed.record("t","q",.User,"You","A question here","",true)
+    s.feed.record("t","r",.Agent,"Cowork","Alpha beta gamma\n\nSecond paragraph\n\nRead [the notes](https://example.com/notes) first\n\n- one thing\n- two things","",true)
+    s.feed.settle()
+    let r = mark_rig(move s)
+    r.settle()
+    let (one,plain) = r.find("Alpha")
+    let (two,_) = r.find("Second")
+    assert one.w > 10.0 && two.y > one.y
+    r.drag((one.x-2.0,one.y+one.h/2.0),(two.x+two.w+40.0,two.y+two.h/2.0))
+    assert r.s.marks.on
+    assert r.s.marked_words(r.w).trim() == "Alpha beta gamma\n\nSecond paragraph"
+    assert r.find("Alpha").1 >= plain+2
+    r.input([.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }])
+    assert r.s.copy_request is .Some(text) && text.trim() == "Alpha beta gamma\n\nSecond paragraph"
+    // A link is part of the words around it, and buttons are not.
+    let (last,_) = r.find("Read")
+    r.drag((last.x-2.0,last.y+last.h/2.0),(last.x+last.w+300.0,last.y+last.h/2.0))
+    assert r.s.marked_words(r.w).trim() == "Read the notes first"
+    // A click lets go of it.
+    r.input([.Down { x: two.x+4.0, y: two.y+5.0 },.Up { x: two.x+4.0, y: two.y+5.0 }])
+    assert !r.s.marks.on && r.s.marked_words(r.w) == ""
+    // Two clicks select a word, three the paragraph, and shift with a click goes on from there.
+    let at = (one.x+8.0,one.y+one.h/2.0)
+    for _ in 0..2 { r.input([.Down { x: at.0, y: at.1 },.Up { x: at.0, y: at.1 }]) }
+    assert r.s.marked_words(r.w) == "Alpha"
+    r.input([.Down { x: at.0, y: at.1 },.Up { x: at.0, y: at.1 }])
+    assert r.s.marked_words(r.w).trim() == "Alpha beta gamma"
+    let end = (two.x+two.w+40.0,two.y+two.h/2.0)
+    r.s.act(.Marks(.Press { x: end.0, y: end.1, clicks: 1, extend: true, writing: false }))
+    r.w.invalidate()
+    r.settle()
+    assert r.s.marked_words(r.w).trim() == "Alpha beta gamma\n\nSecond paragraph"
+    assert r.s.draft_text() == ""
+}
+
+test "the mouse selects in an ordinary field and in the words of a settings page" {
+    let r = mark_rig(fixture("history"))
+    r.settle()
+    let field = ui.Id.none()
+    for i in 0..r.w.slab.v.decl.len() { let id = r.w.slab.v.decl.id[i]; if ui.engine.field_flags(r.w.slab.v.decl,i).1 && field_words(r.w,id) == "project" { field = id } }
+    let at = r.rect(field)
+    assert at.w > 50.0
+    r.drag((at.x+at.w-6.0,at.y+at.h/2.0),(at.x+1.0,at.y+at.h/2.0))
+    assert r.w.eph.selection is .Some(k) && k.field == field && k.head == 0 && k.anchor.to_u64() == "project".len()
+    r.input([.Commit { text: "notes" }])
+    assert r.s.query.value == "notes"
+    let r = mark_rig(fixture("settings-general"))
+    r.settle()
+    let about = section_about(r.s.settings_page())
+    let (text,plain) = r.find(about)
+    assert text.w > 50.0
+    r.drag((text.x+1.0,text.y+text.h/2.0),(text.x+text.w+20.0,text.y+text.h/2.0))
+    assert r.s.marked_words(r.w).trim() == about
+    assert r.find(about).1 > plain
+}
+
+test "a tall reply keeps its words while parts of it are not drawn" {
+    let ids: Vec<ui.Id> = []
+    for i in 0..5 { ids.push(ui.key("a").index(i)) }
+    let one = MarkedRow { row: 0, texts: [(ids[1],"b","\n\n"),(ids[2],"c","\n")] }
+    one.merge([(ids[2],"c","\n\n"),(ids[3],"d","\n")])
+    one.merge([(ids[0],"a","\n\n"),(ids[1],"b","\n")])
+    let words = ""
+    for (_,w,j) in one.texts { words.push(j); words.push(w) }
+    assert words == "\n\na\nb\nc\nd"
+}

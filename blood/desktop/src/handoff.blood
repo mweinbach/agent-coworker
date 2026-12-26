@@ -233,6 +233,7 @@ fn comparison_page(s: State, mut v: ui.View<Msg>, p: Paint, c: Comparison, room:
             if h.artifact is .Some(file) { files_card(mut v,p,"artifact","Deliverable",[file.clone()],true) }
             if !h.sources.is_empty() { files_card(mut v,p,"sources","Sources",h.sources,false) }
         }
+        takes_marks(mut v)
     }
     v.key(.Escape,ui.Mods {},.Chat(.EndCompare))
 }

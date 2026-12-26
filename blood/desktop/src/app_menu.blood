@@ -127,7 +127,7 @@ priv fn app_popup(s: State, at: ui.Rect) -> Popup {
         }
         items.push(MenuItem { label: menu.name.clone(), msg: .Dismiss, more: move more })
     }
-    Popup { key: APP_MENU, at, items: move items, width: 170.0 }
+    Popup { key: APP_MENU, at, items: move items }
 }
 
 /// F10 opens the menus, as it does in most programs, and F11 fills the screen.

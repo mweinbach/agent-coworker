@@ -246,7 +246,9 @@ priv fn branch_panel(o: Popup, row: u64, menu: ui.Rect, vp: ui.Size, mut v: ui.V
     let tall = 2.0*MENU_PAD+2.0
     for item in rows { tall += item.height() }
     tall = std.num.min(tall,vp.h-2.0*POPUP_EDGE)
-    let wide = std.num.min(MENU_WIDTH,vp.w-2.0*POPUP_EDGE)
+    // A long shortcut, such as Ctrl+Shift+N, needs room beside the name.
+    let long = rows.any { r => r.keys.len() > 8 }
+    let wide = std.num.min(if long { MENU_WIDTH+40.0 } else { MENU_WIDTH },vp.w-2.0*POPUP_EDGE)
     let right = menu.x+menu.w+4.0
     let x = if right+wide+POPUP_EDGE <= vp.w { right } else { std.num.max(POPUP_EDGE,menu.x-wide-4.0) }
     v.col("beside",ui.Box { h: .Fill, pad: ui.Insets { left: x, top: std.num.max(POPUP_EDGE,std.num.min(y,vp.h-POPUP_EDGE-tall)) } }) { mut v =>

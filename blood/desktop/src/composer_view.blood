@@ -16,7 +16,7 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
     composer_banner(s,mut v,p)
     let found = if first { let none: Vec<Suggestion> = []; none } else { s.suggestions() }
     if !landing && !found.is_empty() { suggestion_list(s,found,mut v,p) }
-    let ground = p.on(if s.chrome.drop_over { p.tint(p.accent,0.06) } else { p.input })
+    let ground = p.on(p.input)
     let card = v.style(ui.Style {
         bg: .Some(ground.ground), radius: 14.0, border_w: if s.chrome.drop_over { 2.0 } else { 1.0 }, border: .Some(if s.chrome.drop_over { p.accent } else { p.edge }),
         shadow_alpha: if p.dark { 0.22 } else { 0.08 }, shadow_blur: 10.0, shadow_dy: 3.0,

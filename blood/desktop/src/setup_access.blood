@@ -1,6 +1,6 @@
-/// Provider access is a local launcher decision. No catalog, project file,
-/// stored preference or protocol reply can authorize an account or executable.
-/// The worker restarts only after explicit confirmation in the main window. An agent program
+/// Provider access is a local launcher decision. No catalog, project file or protocol reply can authorize an account
+/// or executable. The user confirms each provider once in the main window, which restarts the worker. The app's own
+/// settings keep which ones, but never the path of a program. An agent program
 /// needs no choice: the server looks for an installed one and downloads what it may.
 namespace desktop
 
@@ -45,7 +45,7 @@ fn State.provider_permission(mut s: State, action: SetupModelAction) {
     }
 }
 
-/// Session-only, like a launcher switch. The server rechecks the installed
+/// Like a launcher switch, that later launches get too. The server rechecks the installed
 /// program against the workspace before it can start a provider.
 fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file: str) {
     if !s.can_grant_provider(id) || s.setup_models.requested != .Some(id) { return }
@@ -63,11 +63,40 @@ fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file:
     if picked { launch.programs.push((id,file.clone())) }
     if !launch.valid() { return }
     s.setup_models.grants = move launch
+    s.remember_provider(id)
     s.setup_models.requested = .None
     s.setup_models.problem = ""
     s.info = "Restarting the project to apply your choice…"
     s.error = ""
     s.reconnect = true
+}
+
+/// Allows what the user allowed in an earlier launch. A custom server only gets what its launcher says.
+fn State.allow_again(mut s: State) {
+    if s.server != "" { return }
+    for id in s.allowed.clone() {
+        if !s.setup_models.grants.providers.contains(id) { s.setup_models.grants.providers.push(id) }
+        if account_access(id) { s.setup_models.grants.settings = true }
+    }
+}
+
+priv fn State.remember_provider(mut s: State, id: protocol.ProviderId) {
+    if s.allowed.contains(id) { return }
+    s.allowed.push(id)
+    s.effects.push(.Remember)
+}
+
+/// Disconnecting an agent program takes the permission back from the next launch on, or its own sign-in would connect it
+/// again. Signing in once more brings it back.
+fn State.provider_signed(mut s: State, name: str, is_in: bool) {
+    let .Some(id) = protocol.ProviderId.parse(name) else { return }
+    if client_name(id) == "" || s.server != "" { return }
+    if is_in {
+        if s.setup_models.enabled(name) { s.remember_provider(id) }
+    } else if s.allowed.contains(id) {
+        s.allowed.retain(|x| x != id)
+        s.effects.push(.Remember)
+    }
 }
 
 fn State.choose_provider_program(mut s: State, id: protocol.ProviderId) needs { ui.desktop.Host } {
@@ -95,7 +124,7 @@ fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
         return
     }
     if s.setup_models.requested == .Some(id) {
-        paragraph(mut v,"request-title","Allow $title for this launch?",p.text,17.0,1)
+        paragraph(mut v,"request-title","Allow $title?",p.text,17.0,1)
         let detail = match id {
             .ClaudeSdk => "Cowork uses the Claude Code installed on this computer, or downloads it from Anthropic before the first message. Claude Code handles sign-in itself. Cowork never asks for your subscription token."
             .CodexCli => "Cowork uses the Codex installed on this computer. It may launch it to check status, sign in at your request and run your chats."
@@ -104,15 +133,15 @@ fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
             _ => "Cowork may use this provider in the projects you open. Models may incur charges when you send a message."
         }
         paragraph(mut v,"access",detail,p.dim)
-        paragraph(mut v,"duration","This restarts the workspace server and applies to this window until you quit. No message will be sent.",p.dim,13.0)
+        paragraph(mut v,"duration","This restarts the workspace server. Cowork remembers your choice. No message will be sent.",p.dim,13.0)
         if account_access(id) && !s.setup_models.grants.settings {
-            paragraph(mut v,"accounts","Also allow this window to manage provider sign-in for the local desktop profile.",p.dim,13.0)
+            paragraph(mut v,"accounts","Also allow Cowork to manage provider sign-in for the local desktop profile.",p.dim,13.0)
         }
-        action(mut v,p,"confirm","Allow for this launch",.Primary,.SetupModel(.Allow))
+        action(mut v,p,"confirm","Allow",.Primary,.SetupModel(.Allow))
         if needs_client { action(mut v,p,"pick","Choose the program myself…",.Soft,.SetupModel(.PickProgram)) }
         action(mut v,p,"cancel","Cancel",.Soft,.SetupModel(.CancelRequest))
         return
     }
-    paragraph(mut v,"access-info","Review how Cowork can use $title in this window.",p.dim,13.0)
+    paragraph(mut v,"access-info","Review how Cowork can use $title.",p.dim,13.0)
     action(mut v,p,"review","Review access",.Primary,.SetupModel(.Request))
 }

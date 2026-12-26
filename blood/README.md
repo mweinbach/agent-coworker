@@ -134,6 +134,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `mcp_tools/` | `mcp_tools` | `crates/cowork-tools/` | Tool discovery, policy, consent and per-turn routing over the existing MCP client |
 | `program_tools/` | `program_tools` | `crates/cowork-tools/` | Code mode, waiting, tool lookup, deferred calls and VM suspension |
 | `interactive_tools/` | `interactive_tools` | `crates/cowork-tools/` | Questions, todos, skills, discovery and prompts |
+| `html_preview/` | `html_preview` | `crates/cowork-server/` | Draws a page out of sight with macOS's WebKit, in a process of its own |
 | `html_tools/` | `html_tools` | `crates/cowork-tools/` | HTML artifacts and the preview service |
 | `agent_tools/` | `agent_tools` | `crates/cowork-tools/` | Session calls, subagents, threads and checked Git worktrees |
 | `workflow_tools/` | `workflow_tools` | `crates/cowork-tools/` | Workflow programs, child scheduling, replay, limits and costs |
@@ -286,7 +287,19 @@ The workspace selects the storage format. The launcher controls the grant and re
 
 The desktop listener starts on loopback. Only an explicit `--host 0.0.0.0` binds all IPv4 interfaces. Startup still reports loopback URLs to the local client. Use `hostHints` to choose an address. This requires a browser access token and an eligible Origin. Sticky HTTP RPC and phone administration remain local. A workspace sidecar always uses loopback. The listener provides plain HTTP, so use the wildcard only on a network you control.
 
-An installed provider program needs both `--enable-provider NAME` and `--provider-program NAME=/absolute/path/to/program`. Use the provider id from the catalog. Programs must be outside the launched workspaces. The server does no program discovery in a repository and captures only its startup settings. Claude Code uses its own CLI sign-in. There is no Cowork field for a Claude subscription token.
+An installed provider program needs both `--enable-provider NAME` and `--provider-program NAME=/absolute/path/to/program`. Use the provider id from the catalog. Programs must be outside the launched workspaces. The server never looks for a program in a repository. Claude Code uses its own CLI sign-in. There is no Cowork field for a Claude subscription token.
+
+### Allow downloads
+
+`--allow-downloads` lets the server look after three things by itself. The desktop app always passes it to its own server.
+
+| What | When |
+| --- | --- |
+| The managed runtime | Installed or checked in the background after the start. `cowork/runtime/diagnostics/read` has the progress. |
+| Programs of enabled providers | Claude Code and Antigravity that are installed on this computer are used, or else downloaded before the first turn that needs them. Codex is only found, never installed. A `--provider-program` wins. |
+| Facts about models | models.dev is asked at most once a day, and Google about the thinking levels of its new models if you enabled Google and saved a key. |
+
+No program inside an approved workspace is ever used. `COWORK_DISABLE_RUNTIME=1`, `COWORK_RUNTIME_ALLOW_NETWORK=0` and `COWORK_MODELS_DEV_REFRESH=0` turn off a part of this. The provider settings show each program's version and can update it.
 
 ### Pair a phone
 
@@ -308,7 +321,7 @@ The journal replays the resolution of a decision. A second client can answer onl
 
 ## Try the Blood desktop
 
-Build [the native application](desktop/README.md#build-and-launch) and its sibling server. A Blood CLI or desktop which starts its own server can pass the same `--enable-provider`, `--provider-program` and `--allow-provider-settings` options. `--enable-tools` opts into the full tool catalog. `--enable-mcp` permits the configured MCP servers. Each launch starts without those grants. A CLI attached to somebody else's process has no launch flags. Device access has its own control on the desktop settings page.
+Build [the native application](desktop/README.md#build-and-launch) and its sibling server. A Blood CLI or desktop which starts its own server can pass the same `--enable-provider`, `--provider-program`, `--allow-provider-settings` and `--allow-downloads` options. `--enable-tools` opts into the full tool catalog. `--enable-mcp` permits the configured MCP servers. Each launch starts without those grants. A CLI attached to somebody else's process has no launch flags. Device access has its own control on the desktop settings page.
 
 The [packaging check](delivery/README.md#try-a-macos-build) includes the CLI in the same local installation and tries an update and rollback in a fresh directory. This preview does not change the shipping launcher.
 

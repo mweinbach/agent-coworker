@@ -110,6 +110,7 @@ fn serve_all(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std
     scope {
         let manager = fork { supervise(state, peers, roots, queue) }
         let serving = fork { serve_project(l,state,peers,queue) }
+        let care = fork { look_after(state.home) }
         if managed {
             loop {
                 // Drop each chunk. stdin is only a lifetime pipe and never carries requests.
@@ -119,6 +120,7 @@ fn serve_all(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std
             std.tasks.scope_token().cancel()
         }
         serving.join_ok()
+        care.cancel()
         queue.close()
         manager.join_ok()
     }

@@ -298,16 +298,28 @@ test "desktop startup without switches allows explicit, window-scoped provider c
     }
 }
 
+test "Claude Code can be allowed without choosing a program, since the server finds or downloads it" {
+    let s = fixture("setup-provider")
+    s.setup_models.grants = client.Startup {}
+    s.providers.push(Provider { id: "claude-sdk", name: "Claude Code", status: "", ready: false, model: "" })
+    s.act(.SetupModel(.Expand("claude-sdk")))
+    s.act(.SetupModel(.Request))
+    s.act(.SetupModel(.Allow))
+    assert s.reconnect && s.effects.is_empty() && s.setup_models.grants.valid()
+    assert s.setup_models.grants.providers == [.ClaudeSdk] && s.setup_models.grants.programs.is_empty() && !s.setup_models.grants.settings
+    assert !s.needs_provider_permission("claude-sdk")
+}
+
 test "enabling the installed Claude client selects a program without accessing any sign-in" {
     let s = fixture("setup-provider")
     s.setup_models.grants = client.Startup {}
     s.providers.push(Provider { id: "claude-sdk", name: "Claude Code", status: "", ready: false, model: "" })
     s.act(.SetupModel(.Expand("claude-sdk")))
-    s.act(.SetupModel(.Allow))
+    s.act(.SetupModel(.PickProgram))
     assert s.effects.is_empty()
     s.act(.SetupModel(.Request))
-    s.act(.SetupModel(.Allow))
-    s.act(.SetupModel(.Allow))
+    s.act(.SetupModel(.PickProgram))
+    s.act(.SetupModel(.PickProgram))
     assert s.effects.len() == 1 && s.effects[0] is .ProviderProgram(.ClaudeSdk)
     assert s.setup_models.grants.empty() && s.pending.is_empty() && !s.reconnect
     s.effects.clear()

@@ -32,6 +32,7 @@ fn AgentState.enqueue_user(mut q: AgentState, job: harness.Job, owner: str) {
     if q.active.remove(id) is .Some(a) { a.user = true; q.active.insert(id.clone(),move a) }
     let last = q.work.len()-1
     q.work[last].user = true
+    q.work[last].phone = is_phone(owner)
 }
 
 /// The prepared turn holds what the ticket doesn't: attached files, retried tools and the choice to go without tools.
@@ -72,10 +73,16 @@ fn tell_watchers(home: harness.Home, job: AgentTicket, sticky: std.sync.Shared<s
     true
 }
 
+/// The phone app has no field that hides what is typed.
+const NOT_ON_PHONES: str = "Open the file in the desktop app first."
+
+fn is_phone(owner: str) -> bool { owner.starts_with("mobile:") }
+
 /// Tools of one turn may ask at the same time. The user sees one question after the other.
 fn ask_watchers(job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, id: str, frame: str)
     -> Result<std.json.Value,str> needs { AgentPool, std.tasks.Tasks } {
     if id.is_empty() || id.len() > 320 || frame.len() > 2_097_152 { return .Err("Invalid question.") }
+    if job.phone && is_secret_ask(id) { return .Err(NOT_ON_PHONES) }
     let shown = false
     loop {
         if turn_halted(job,sticky) { return .Err("Turn interrupted.") }
@@ -94,7 +101,7 @@ fn user_model(home: harness.Home, work: harness.Job, job: AgentTicket, sticky: s
     -> harness.Completion needs { TurnRuntime, RuntimeSettings, AgentPool } {
     let owner = agent_owner(job)
     provide { UserTurn(home.clone(),job.clone(),sticky.share()), LiveInput(sticky.share(),job.agent.clone(),job.turn.clone()) } {
-        provide { Interactive(job.agent.clone(),job.turn.clone()) } {
+        provide { Interactive(job.agent.clone(),job.turn.clone()), Unlocking(job.agent.clone(),job.turn.clone()) } {
             provide { AgentHostsFor(home.clone(),job.agent.clone(),owner.clone()), ThreadHostsFor(home.clone(),job.agent.clone(),owner.clone()) } {
                 run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }
             }

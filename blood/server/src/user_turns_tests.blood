@@ -89,6 +89,10 @@ test "tools that ask at the same time get one answer each, and stopping the turn
         assert one is .Ok(a) && a == loose.text("frame-one")
         assert two is .Ok(b) && b == loose.text("frame-two")
         assert three.is_err()
+        // A phone can't hide a password, so a turn from there gets an answer at once.
+        let mine = ticket.clone()
+        mine.phone = true
+        assert is_phone("mobile:1:handset") && ask_watchers(mine,clients,"req_secret_turn_0","frame") == .Err(NOT_ON_PHONES)
         assert !tell_watchers(home,ticket,clients,"item/agentMessage/delta","late")
     }
 }

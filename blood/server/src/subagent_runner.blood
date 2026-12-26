@@ -32,7 +32,7 @@ priv layer BackgroundTurn(home: harness.Home, job: AgentTicket): harness.Deliver
 priv fn background_model(home: harness.Home, work: harness.Job, job: AgentTicket)
     -> harness.Completion needs { TurnRuntime, RuntimeSettings, AgentPool } {
     provide { BackgroundTurn(home.clone(),job.clone()), harness.NoSteering } {
-        provide { Interactive(job.agent.clone(),job.turn.clone()) } {
+        provide { Interactive(job.agent.clone(),job.turn.clone()), Unlocking(job.agent.clone(),job.turn.clone()) } {
             if job.root {
                 provide { AgentHostsFor(home.clone(),job.agent.clone(),agent_owner(job)), ThreadHostsFor(home.clone(),job.agent.clone(),agent_owner(job)) } {
                     run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }

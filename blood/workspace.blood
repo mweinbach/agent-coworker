@@ -95,6 +95,7 @@ Workspace {
         "program_tools",
         "agent_tools",
         "html_tools",
+        "html_preview",
         "shell_tools",
         "tool_files",
         "interactive_tools",

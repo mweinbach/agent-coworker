@@ -16,6 +16,12 @@ fn AgentState.place_question(mut q: AgentState, work: AgentTicket, id: str, raw:
     true
 }
 
+/// Whether another question of this turn is open.
+priv fn AgentState.is_asking(q: AgentState, work: AgentTicket) -> bool {
+    let .Some(a) = q.active.get_view(work.agent) else { return false }
+    a.turn == work.turn && !a.stop && !a.owner_gone && a.owner != "" && a.question.is_some()
+}
+
 fn AgentState.take_answer(mut q: AgentState, work: AgentTicket, key: str, expired: bool) -> Option<Result<std.json.Value,str>> {
     let denied = Result<std.json.Value,str>.Err("Agent decision expired or interrupted.")
     let .Some(a) = q.active.get_view(work.agent) else { return .Some(denied) }
@@ -33,7 +39,12 @@ fn AgentState.take_answer(mut q: AgentState, work: AgentTicket, key: str, expire
 fn ask_agent(work: AgentTicket, key: str, frame: str) -> Result<std.json.Value,str> needs { AgentPool,std.sys.Clock,std.tasks.Tasks } {
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)
-    if !shared.with_mutex({ mut q => q.place_question(work,key,frame) }) { return .Err("No decision owner for this background turn.") }
+    if is_secret_ask(key) && is_phone(agent_owner(work)) { return .Err(NOT_ON_PHONES) }
+    // Tools that read run side by side, but the client gets one question at a time.
+    while !shared.with_mutex({ mut q => q.place_question(work,key,frame) }) {
+        if std.tasks.scope_cancelled() || !shared.with_mutex({ mut q => q.is_asking(work) }) { return .Err("No decision owner for this background turn.") }
+        std.tasks.sleep(std.time.millis(20)) catch { _ => return .Err("Interrupted.") }
+    }
     let until = agent_clock()+DECISION_MS
     loop {
         let expired = std.tasks.scope_cancelled() || agent_clock() >= until

@@ -1,0 +1,156 @@
+/// Programs that only print a version, in disposable homes. No real installer, login or address.
+namespace server
+
+/// A home whose supervisor allowed downloads, and a folder outside of its workspace for programs.
+priv fn finding_home(root: str, enabled: Vec<protocol.ProviderId>) -> (harness.Home,AgentFinder) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, agent_releases.Refused } {
+    let home = settings_home(root)?
+    let base = config.canonicalize(root)
+    let bin = config.join(base,"bin")
+    std.sys.Fs.create_dir(bin)?
+    let profile = home.profile ?? harness.Profile {}
+    profile.enabled = enabled.clone()
+    profile.runtime_updates = true
+    home.profile = .Some(profile)
+    let target = agent_releases.Target.parse("linux","x64",false)?
+    let setup = agent_runtimes.Setup { home: home.root.clone(), target, proxies: model_http.ProxySettings.none() }
+    let env = std.sys.EnvMap.from([("HOME",base.clone()),("PATH","$bin:/usr/bin:/bin")])?
+    (home.clone(),AgentFinder { setup, env, off_limits: [home.cwd.clone()], version: "fixture" })
+}
+
+priv fn put_program(path: str, prints: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path,"#!/bin/sh\nprintf '%s\\n' '$prints'\n")?
+    assert config.set_mode(path,0o700)
+}
+
+priv fn managed_route(home: harness.Home, method: str, json: str) -> Option<protocol.Reply> needs { ProviderEffects, RuntimeSettings } fails { protocol.Fault } {
+    let body = std.json.Value.parse(json) catch { _ => fail harness.invalid("Bad fixture.") }
+    managed_agent_route(home,protocol.Request.of("cowork/provider/${method}",.Some(body))?)?
+}
+
+test "a server that may download uses the programs on this computer, and no request learns where they are" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("downloads-find")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (home,finder) = finding_home(tmp.path(),[.CodexCli,.ClaudeSdk])?
+        let bin = config.join(config.canonicalize(tmp.path()),"bin")
+        put_program("$bin/codex","codex-cli 0.150.0")?
+        put_program("$bin/claude","${agent_releases.CLAUDE_VERSION} (Claude Code)")?
+        let base = runtimes.Setup.of_host(home.root,std.sys.EnvMap.empty())
+        provide { model_http.SystemTls, model_http.KeptConnections, providers.KeptCodexServers, KeptProviderLogins(.None), ManagedResources(base,std.sys.EnvMap.empty(),.Some(finder)) } {
+            assert with_found_programs(home).profile is .Some(p) && p.programs.codex.is_none()
+            let ready = with_agent_program(home,.CodexCli)?
+            assert ready.profile is .Some(p) && p.programs.claude.is_none() && p.programs.codex is .Some(c)
+                && c.command == "$bin/codex" && c.setup.cwd == home.cwd && c.home == home.root && c.profile == .Cowork
+                && c.env.get("PATH") == .Some("/usr/bin:/bin") && c.args == ["app-server","--listen","stdio://"]
+            // The next one doesn't have to look, and gets its own workspace.
+            let side = home.clone()
+            side.cwd = config.join(home.root,"side")
+            assert with_found_programs(side).profile is .Some(p) && p.programs.codex is .Some(c) && c.setup.cwd == side.cwd
+            for id in ["codex-cli","claude-sdk"] {
+                let .Some(.ProviderRuntimeStatus(row)) = managed_route(home,"runtime/status","{\"provider\":\"$id\"}")? else { assert false; return }
+                assert row.status.available && row.status.source is .System && row.status.version.is_some()
+                let .Some(.ProviderRuntimeUpdate(same)) = managed_route(home,"runtime/update","{\"provider\":\"$id\",\"force\":true}")? else { assert false; return }
+                assert same.status.available && same.status.message.contains("Update it there")
+                for text in [wire.encode<protocol.ProviderStatusResult>(row),wire.encode<protocol.ProviderStatusResult>(same)] {
+                    assert !text.contains(bin) && !text.contains(home.root)
+                }
+            }
+            assert with_found_programs(home).profile is .Some(p) && p.programs.claude is .Some(c) && c.env.get("CLAUDE_CONFIG_DIR") == .Some(agent_runtimes.claude_home(home.root))
+            // A provider that nobody enabled, a program that the supervisor chose, and a server without the grant.
+            assert managed_route(home,"runtime/status",r#"{"provider":"antigravity-acp"}"#)?.is_none()
+            assert managed_route(ready,"runtime/status",r#"{"provider":"codex-cli"}"#)?.is_none()
+            let strict = home.clone()
+            let .Some(profile) = strict.profile else { assert false; return }
+            profile.runtime_updates = false
+            strict.profile = .Some(profile)
+            assert with_agent_program(strict,.CodexCli)?.profile is .Some(p) && p.programs.codex.is_none()
+            assert (try managed_route(home,"runtime/status",r#"{"provider":"codex-cli","cwd":"/elsewhere"}"#)).is_err()
+        }
+    }
+}
+
+test "no program in an approved workspace is found, even through a link" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("downloads-planted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (home,finder) = finding_home(tmp.path(),[.CodexCli])?
+        let base = config.canonicalize(tmp.path())
+        put_program("${home.cwd}/codex","codex-cli 9.0.0")?
+        std.sys.Fs.symlink("${home.cwd}/codex","$base/bin/codex")?
+        finder.env = runtime_core.with(finder.env,"PATH","${home.cwd}:$base/bin")
+        let setup = runtimes.Setup.of_host(home.root,std.sys.EnvMap.empty())
+        provide { model_http.SystemTls, model_http.KeptConnections, providers.KeptCodexServers, KeptProviderLogins(.None), ManagedResources(setup,std.sys.EnvMap.empty(),.Some(finder)) } {
+            // This computer may have a Codex of its own.
+            match try with_agent_program(home,.CodexCli) {
+                .Ok(h) => assert h.profile is .Some(p) && p.programs.codex is .Some(c) && !c.command.starts_with(base)
+                .Err(e) => assert e.message.contains("Install it with") && !e.message.contains(base)
+            }
+        }
+    }
+}
+
+test "a downloaded catalog is used only by a server that may download" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("downloads-facts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = settings_home(tmp.path())?
+        let profile = home.profile.clone() ?? harness.Profile {}
+        let paths = harness.cowork_paths(home)
+        assert profile.paths is .Some(store) && store == paths
+        let specs = config_core.ProviderSpecs.bundled()?
+        let newer = config_core.ModelsDevSnapshot.bundled()?
+        newer.fetched_at = .Some("2099-01-01T00:00:00Z")
+        newer.etag = .Some("\"fixture\"")
+        config.write_models_dev_cache(paths,newer)?
+        assert harness.known_models(home,specs)?.etag != newer.etag
+        profile.runtime_updates = true
+        home.profile = .Some(profile)
+        assert harness.known_models(home,specs)?.etag == newer.etag
+        // Without any provider there is no store, but the facts are the same.
+        home.profile = .Some(harness.Profile { runtime_updates: true })
+        assert harness.known_models(home,specs)?.etag == newer.etag
+    }
+}
+
+test "the grant to download is a flag of its own, and the switches still win" {
+    let .Some(plain) = options(["--dir","/work"]) else { assert false; return }
+    let .Some(open) = options(["--dir","/work","--allow-downloads"]) else { assert false; return }
+    assert !plain.allow_downloads && open.allow_downloads && open.providers.is_empty() && !open.allow_provider_settings
+    assert options(["--dir","/work","--allow-downloads=yes"]).is_none()
+    let name = "COWORK_RUNTIME_ALLOW_NETWORK"
+    assert with_downloads(std.sys.EnvMap.empty()).get(name) == .Some("1")
+    assert with_downloads(runtime_core.with(std.sys.EnvMap.empty(),name,"off")).get(name) == .Some("off")
+}
+
+test "background work without a grant ends at once, and with one it says when the runtime is ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("downloads-care")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (home,finder) = finding_home(tmp.path(),[])?
+        // Nothing here may reach the network.
+        let off = std.sys.EnvMap.from([("COWORK_DISABLE_RUNTIME","1"),(config_core.MODELS_DEV_REFRESH_ENV.clone(),"0")])?
+        let base = runtimes.Setup.of_host(home.root,off)
+        provide { model_http.SystemTls, model_http.KeptConnections, providers.KeptCodexServers, KeptProviderLogins(.None) } {
+            provide { RuntimeResources(base) } {
+                let closed = home.clone()
+                closed.profile = .Some(harness.Profile {})
+                look_after(closed)
+                assert RuntimeSettings.startup().ready
+            }
+            provide { ManagedResources(base,off,.None) } { assert RuntimeSettings.startup().ready }
+            provide { ManagedResources(base,off,.Some(finder)) } {
+                assert !RuntimeSettings.startup().ready
+                scope {
+                    let care = fork { look_after(home) }
+                    for _ in 0..400 { if RuntimeSettings.startup().ready { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+                    care.cancel()
+                }
+                assert RuntimeSettings.startup().ready && RuntimeSettings.startup().error.is_none()
+                RuntimeSettings.want_facts()
+                assert RuntimeSettings.take_wanted() && !RuntimeSettings.take_wanted()
+            }
+        }
+    }
+}

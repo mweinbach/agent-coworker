@@ -27,7 +27,8 @@ priv struct UserChoice {
 }
 
 /// Validate the whole group before emitting the first prompt. The current RPC has no
-/// private input control, so never project a secret question onto a plain text field.
+/// private input control, so never project a secret question onto a plain text field. A model can't ask for a secret at
+/// all: only [[Unlocking]] can, in Cowork's own words.
 priv fn ask_user(thread_id: str, turn_id: str, next: std.sync.Atomic<u64>, request: std.json.Value)
     -> Result<std.json.Value, str> needs { Decisions } {
     if Decisions.stopped() { return .Err(tool_core.ABORTED) }

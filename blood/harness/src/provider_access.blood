@@ -72,7 +72,7 @@ fn transport(home: Home, id: protocol.ProviderId) -> Option<str> fails { protoco
     .None
 }
 
-priv fn connections(home: Home, p: Profile) -> config.ConnectionStore needs { Disk } fails { protocol.Fault } {
+fn connections(home: Home, p: Profile) -> config.ConnectionStore needs { Disk } fails { protocol.Fault } {
     if p.paths is .Some(paths) {
         if paths.root != home.root || p.saved.is_some() { fail invalid("The provider store must belong to this profile.") }
         return config.read_connections(paths) catch { _ => fail invalid("The profile's provider connections are unavailable.") }

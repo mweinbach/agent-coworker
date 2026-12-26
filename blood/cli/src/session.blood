@@ -149,6 +149,8 @@ priv fn Repl.response_text(mut s: Repl, secret: bool) -> str needs { Terminal } 
     for _ in 0..8 {
         let answer = if secret { s.ask_private("Answer: ")? } else { s.read("Answer (or /skip): ")? }
         let .Some(text) = answer else { return SKIP.clone() }
+        // Spaces can be part of a password.
+        if secret && text != "" { return text.clone() }
         let trimmed = text.trim()
         if trimmed != "" { return trimmed }
         line("Please enter a non-empty answer or type 'skip'.")
@@ -175,6 +177,7 @@ priv fn Repl.choose(mut s: Repl, p: std.json.Value) -> str needs { Terminal } fa
     }
     let secret = part(p,"isSecret").as_bool() ?? part(p,"secret").as_bool() ?? false
     let value = s.response_text(secret)?
+    if secret && labels.is_empty() { return if value == "/skip" { SKIP.clone() } else { value } }
     if value == "" || std.text.ascii_lower_str(value) is "/skip" | "skip" | "[skipped]" { return SKIP.clone() }
     let selected: Option<u64> = try std.num.parse_u64(value)
     if selected is .Some(n) && n > 0 && n <= labels.len() { return labels[n-1].clone() }

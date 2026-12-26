@@ -19,8 +19,7 @@ fn input_caps(home: Home, data: storage.SessionData) -> InputCaps needs { std.sy
     let images = data.provider is .Google | .Openai | .Anthropic | .CodexCli | .ClaudeSdk | .AntigravityAcp
     // Never consult the ambient environment, logins or the network during reservation.
     let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
-    let catalog: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.bundled()
-    if specs is .Some(specs) && catalog is .Some(catalog) {
+    if specs is .Some(specs) && (try known_models(home,specs)) is .Ok(catalog) {
         if catalog.model(specs.of(data.provider), data.model) is .Some(known) {
             images = known.takes_input("image")
             accepts_pdf = known.takes_input("pdf")

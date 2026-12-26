@@ -22,6 +22,8 @@ struct AgentTicket {
     root: bool = false,
     /// A person started this turn of a root.
     user: bool = false,
+    /// It was started on a phone.
+    phone: bool = false,
     workspace: Option<str> = .None,
 }
 

@@ -1,0 +1,184 @@
+/// The two ends of the preview helper: [[serve]] is the process with WebKit, and [[Offscreen]] starts one for each page.
+///
+/// Differences from Rust, on purpose:
+/// - The page gets no network at all. Pages are self-contained, and Rust's list of private addresses can't see through a
+///   name that resolves to one of them.
+/// - A page that hangs or is cancelled takes its helper down at once.
+/// - What the helper says on stderr, or an answer we can't read, never gets into an error.
+namespace html_preview
+
+/// The one argument that makes the server's program a helper.
+pub const HELPER: str = "__html-preview"
+
+pub shareable extern service PreviewSys {
+    @target(os: "macos")
+    priv fn run(input: i32, output: i32) -> i32 = "cowork_html_preview_run";
+}
+
+/// Reads one line with a request, writes one line with the answer, and returns the exit code. AppKit wants the main thread,
+/// so call it first thing in `main`.
+pub fn serve() -> u8 needs { PreviewSys, std.sys.Stdio } {
+    if !(std.os.target() is .MacOs) {
+        std.sys.Stdio.write_out("{\"error\":\"unsupported_platform\"}\n") ?? return 1
+        return 0
+    }
+    if PreviewSys.run(0, 1) == 0 { 0 } else { 1 }
+}
+
+/// How many pages WebKit draws at a time.
+priv const MOST_AT_ONCE: u64 = 2
+
+/// A little less than `html_tools` waits, so that the helper can say itself that it took too long.
+priv const PREVIEW_MS: u64 = 7_500
+priv const MEASURE_MS: u64 = 5_500
+
+/// The helper stops by itself before this. If it hangs, we stop it.
+priv const GRACE_MS: u64 = 1_500
+
+/// The longest answer, with the screenshot in base64.
+priv const MOST_ANSWER: u64 = 32 * 1024 * 1024
+
+@derive(wire.Json)
+struct Request {
+    html: str,
+    width: u64,
+    @wire.Json(optional) appearance: Option<str>,
+    capture_screenshot: bool,
+    measure_widths: Vec<u64>,
+    timeout_ms: u64,
+}
+
+@derive(wire.Json)
+struct Message { level: str, text: str }
+
+@derive(wire.Json)
+struct Answer {
+    @wire.Json(optional) error: Option<str>,
+    @wire.Json(optional) width: Option<u64>,
+    @wire.Json(optional) content_height: Option<u64>,
+    @wire.Json(optional) captured_height: Option<u64>,
+    @wire.Json(optional) console_messages: Option<Vec<Message>>,
+    @wire.Json(optional) missing_images: Option<Vec<str>>,
+    @wire.Json(optional) screenshot_base64: Option<str>,
+    @wire.Json(optional) screenshot_width: Option<u64>,
+    @wire.Json(optional) screenshot_height: Option<u64>,
+    @wire.Json(optional) heights: Option<Vec<protocol.html_render.MeasuredHeight>>,
+}
+
+/// What a helper needs from the environment, and nothing else: no key, token or setting of Cowork's.
+pub fn helper_env(env: std.sys.EnvMap) -> std.sys.EnvMap {
+    let clean = std.sys.EnvMap.empty()
+    for name in [
+        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "XPC_FLAGS", "XPC_SERVICE_NAME", "__CF_USER_TEXT_ENCODING",
+    ] {
+        if env.get(name) is .Some(value) { clean = clean.clone().set(name, value) ?? continue }
+    }
+    clean
+}
+
+/// `program` is the server's own executable, and `env` comes from [[helper_env]]. Provide one for the whole server, as it
+/// counts the helpers.
+pub layer Offscreen(program: str, env: std.sys.EnvMap): html_tools.HtmlPreview needs { std.sys.Process, std.sys.Clock } {
+    let busy: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer let_go(move busy)
+
+    fn preview(q: html_tools.PreviewRequest) -> Result<html_tools.PreviewResponse, str> { drawn(busy, launch_of(program, env), q) }
+
+    fn measure_heights(html: str, widths: Vec<u32>) -> Vec<protocol.html_render.MeasuredHeight> { measured(busy, launch_of(program, env), html, widths) }
+}
+
+priv fn let_go(move busy: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move busy) }
+
+fn drawn(busy: std.sync.Shared<std.sync.Mutex<u64>>, launch: agent_program.Launch, q: html_tools.PreviewRequest) -> Result<html_tools.PreviewResponse, str>
+    needs { std.sys.Process, std.sys.Clock } {
+    if !(std.os.target() is .MacOs) { return .Err("unsupported_platform") }
+    let request = Request {
+        html: q.html.clone(), width: q.width.to_u64(), appearance: q.appearance.clone(), capture_screenshot: true,
+        measure_widths: [w.to_u64() for w in q.measure_widths], timeout_ms: PREVIEW_MS,
+    }
+    let answer = in_turn(busy, launch, request) catch { Failure { why } => return .Err(why) }
+    .Ok(response_of(answer) catch { Failure { why } => return .Err(why) })
+}
+
+/// A page that can't be measured is still published, with the height that the model guessed.
+fn measured(busy: std.sync.Shared<std.sync.Mutex<u64>>, launch: agent_program.Launch, html: str, widths: Vec<u32>) -> Vec<protocol.html_render.MeasuredHeight>
+    needs { std.sys.Process, std.sys.Clock } {
+    if !(std.os.target() is .MacOs) || widths.is_empty() { return [] }
+    let request = Request {
+        html: html.clone(), width: protocol.html_render.HTML_RENDER_COLUMN_WIDTH.to_u64(), appearance: .None, capture_screenshot: false,
+        measure_widths: [w.to_u64() for w in widths], timeout_ms: MEASURE_MS,
+    }
+    let answer = in_turn(busy, launch, request) catch { Failure { .. } => return [] }
+    answer.heights ?? []
+}
+
+struct Failure { why: str }
+
+fn failure(why: str) -> Failure { Failure { why: why.clone() } }
+
+/// Reading and writing fail in a cancelled scope too.
+priv fn lost(why: str) -> Failure { failure(if std.tasks.scope_cancelled() { "cancelled" } else { why }) }
+
+priv fn launch_of(program: str, env: std.sys.EnvMap) -> agent_program.Launch {
+    agent_program.Launch { name: "HTML preview", command: program.clone(), args: [HELPER.clone()], cwd: "/", env: env.clone(), most_line: MOST_ANSWER }
+}
+
+/// Waits until fewer than [[MOST_AT_ONCE]] helpers run.
+fn in_turn(busy: std.sync.Shared<std.sync.Mutex<u64>>, launch: agent_program.Launch, request: Request) -> Answer
+    needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    loop {
+        if std.tasks.scope_cancelled() { fail failure("cancelled") }
+        let ours = busy.with_mutex { mut n =>
+            if n < MOST_AT_ONCE { n += 1; true } else { false }
+        }
+        if ours { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    defer busy.with_mutex { mut n => n -= 1 }
+    ask(launch, request)?
+}
+
+/// Starts a helper, asks it and stops it, whatever it does.
+fn ask(launch: agent_program.Launch, request: Request) -> Answer needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let line = std.bytes.of_str("${wire.encode<Request>(request)}\n").clone()
+    let until = std.sys.Clock.now() + (request.timeout_ms + GRACE_MS) * 1_000_000
+    let helper = agent_program.Program.start(launch) catch { _ => fail failure("could not start the preview") }
+    defer agent_program.Program.stop(move helper)
+    let sent: u64 = 0
+    loop {
+        if std.tasks.scope_cancelled() { fail failure("cancelled") }
+        if std.sys.Clock.now() >= until { fail failure("timed out") }
+        // It reads the whole request before it writes anything.
+        if sent < line.len() {
+            let n = helper.write_some(line[sent..]) catch { _ => fail lost("the preview ended too early") }
+            sent += n
+            if n > 0 { continue }
+        }
+        match (helper.next(agent_program.PAUSE_NS) catch { _ => fail lost("the preview's answer was not usable") }) {
+            .Line { text } => {
+                let answer = wire.parse<Answer>(text) catch { _ => fail failure("the preview's answer was not usable") }
+                if answer.error is .Some(why) { fail failure(why) }
+                return answer
+            }
+            .Nothing => {}
+            .End => fail lost("the preview ended too early")
+        }
+    }
+}
+
+fn response_of(a: Answer) -> html_tools.PreviewResponse fails { Failure } {
+    let png = std.enc.base64_decode_vec(std.bytes.of_str(a.screenshot_base64 ?? ""), .Standard) catch { _ => fail failure("the preview's answer was not usable") }
+    html_tools.PreviewResponse {
+        width: size(a.width, 1), content_height: size(a.content_height, 1), captured_height: size(a.captured_height, 0),
+        console_messages: [html_tools.ConsoleMessage { level: m.level.clone(), text: m.text.clone() } for m in a.console_messages ?? []],
+        missing_images: (a.missing_images ?? []).clone(), screenshot_png: png, screenshot_width: size(a.screenshot_width, 0),
+        screenshot_height: size(a.screenshot_height, 0),
+        heights: (a.heights ?? []).clone(),
+    }
+}
+
+/// WebKit's own sizes are far below the limit.
+priv fn size(n: Option<u64>, least: u32) -> u32 {
+    let most: u64 = 100_000
+    std.num.max(std.num.min(n ?? 0, most).to_u32(), least)
+}

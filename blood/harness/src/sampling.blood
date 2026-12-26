@@ -39,8 +39,7 @@ pub fn sample(home: Home, j: Job, request: mcp_tools.Sample) -> Result<mcp_tools
     let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
     let .Some(specs) = specs else { return .Err("Missing provider specifications.") }
     let .Some(spec) = specs.get(id) else { return .Err("Unknown provider.") }
-    let catalog: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.bundled()
-    let .Some(catalog) = catalog else { return .Err("Missing model catalog.") }
+    let .Ok(catalog) = try known_models(home,specs) else { return .Err("Missing model catalog.") }
     let result = provide { Silent, agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers } {
         try providers.step(spec, ask, catalog, model_http.ProxySettings.none(), mut providers.AwsLogin {}, providers.Programs {})
     }

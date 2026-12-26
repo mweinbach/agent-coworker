@@ -1,0 +1,26 @@
+/// `html_preview`: draws a page out of sight and tells what it looks like, ported from
+/// `crates/cowork-server/src/html_preview.rs` and `native/html_preview_macos.m`.
+///
+/// WebKit runs in a process of its own, which is the server's own program started with [[html_preview.HELPER]].
+/// `main` is that process alone, so that CI can try it without a server. Only macOS has a WebKit for it.
+Package {
+    name: "html_preview"
+    entry: "html_preview.main"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "html_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Env]
+    ffi: Ffi {
+        symbols: ["cowork_html_preview_run"]
+        macos: Link {
+            c_sources: ["src/c/html_preview_macos.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            frameworks: ["AppKit", "CoreGraphics", "Foundation", "WebKit"]
+        }
+    }
+}

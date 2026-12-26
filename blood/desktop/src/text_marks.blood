@@ -329,7 +329,7 @@ priv fn State.press_page(mut s: State, w: ui.Scene<Msg>, control: ui.Id, at: (f3
     s.marks.offset = (at.0-shown.presented[near.node].x,at.1-shown.presented[near.node].y)
 }
 
-priv fn visible_at(w: ui.Scene<Msg>, i: u64, at: (f32,f32)) -> bool {
+fn visible_at(w: ui.Scene<Msg>, i: u64, at: (f32,f32)) -> bool {
     let r = w.slab.shown.presented[i]
     let c = w.slab.shown.clip[i]
     let (x,y) = at

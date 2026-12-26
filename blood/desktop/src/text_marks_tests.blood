@@ -6,7 +6,7 @@ priv struct MarkRig { s: State, w: ui.Scene<Msg>, sh: ui.FakeShell, ns: u64 = 0,
 priv fn mark_rig(move s: State) -> MarkRig { MarkRig { s, w: ui.Scene.open<Msg>(8192,1180.0,800.0), sh: ui.FakeShell {} } }
 
 priv fn MarkRig.settle(mut r: MarkRig) {
-    for _ in 0..8 {
+    for _ in 0..24 {
         ui.prepare_headless_measure(mut r.w)
         let ctx = ui.step_begin(mut r.w,mut r.sh)
         if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0 {
@@ -17,8 +17,10 @@ priv fn MarkRig.settle(mut r: MarkRig) {
             ui.step_end_draw(mut r.w,ctx.kind)
         }
         let _ = ui.step_finish(mut r.w,mut r.sh,ui.OutlineText {},ctx)
-        if r.s.keep_marks(r.w) { r.w.invalidate() }
-        if !r.s.follow_mouse(mut r.w) { return }
+        // Rows are measured as they are drawn, so a long chat takes a few drawings to come to rest.
+        let moves = r.s.keep_marks(r.w)
+        if moves { r.w.invalidate() }
+        if !r.s.follow_mouse(mut r.w) && !moves { return }
     }
 }
 
@@ -163,4 +165,31 @@ test "a tall reply keeps its words while parts of it are not drawn" {
     let words = ""
     for (_,w,j) in one.texts { words.push(j); words.push(w) }
     assert words == "\n\na\nb\nc\nd"
+}
+
+test "the mouse selects words among the steps of a long chat, and the names of steps stay buttons" {
+    let s = fixture("chat-demo")
+    s.feed.settle()
+    let r = mark_rig(move s)
+    r.settle()
+    let at = first_words(r.w)
+    assert at.w > 60.0
+    r.settle()
+    assert first_words(r.w).y == at.y
+    r.drag((at.x+1.0,at.y+at.h/2.0),(at.x+at.w-1.0,at.y+at.h/2.0))
+    assert r.s.marked_words(r.w).len() > 8
+    // A drag over the name of a step selects nothing.
+    r.s.unmark()
+    let d = r.w.slab.v.decl
+    let name = ui.Rect.zero()
+    for k in 0..d.len() {
+        let q = r.w.slab.shown.presented[k]
+        if d.kind[k] is .Button && q.x >= at.x-20.0 && q.w > 60.0 && visible_at(r.w,k,(q.x+q.w/2.0,q.y+q.h/2.0)) { name = q; break }
+    }
+    assert name.w > 60.0
+    r.w.invalidate()
+    r.settle()
+    r.input([.Move { x: name.x+2.0, y: name.y+name.h/2.0 },.Down { x: name.x+2.0, y: name.y+name.h/2.0 }])
+    r.input([.Move { x: name.x+50.0, y: name.y+name.h/2.0 }])
+    assert r.s.marked_words(r.w) == ""
 }

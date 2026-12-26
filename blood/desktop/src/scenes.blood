@@ -700,13 +700,17 @@ priv fn verify_first_window() -> bool needs { MainThread } {
         && d.main.effects[0] is .Remember && d.main.effects[1] is .Remember && d.main.effects[2] is .Folder
 }
 
-/// Where the first long text of the chat is.
-priv fn first_words(w: ui.Scene<Msg>) -> ui.Rect {
+/// Where the first long text of the chat is that shows and is not the name of a control.
+fn first_words(w: ui.Scene<Msg>) -> ui.Rect {
     let .Some(list) = w.slab.shown.find(in_window("shell").child("main").child("chat").child("feed").child("transcript")) else { return ui.Rect.zero() }
     let d = w.slab.v.decl
-    for k in list..d.end[list].to_u64() {
+    let k = list+1
+    while k < d.end[list].to_u64() {
+        if d.msg[k].is_some() || d.kind[k] is .Button { k = d.end[k].to_u64(); continue }
         let q = w.slab.shown.presented[k]
-        if d.kind[k] is .Text && d.text_len[k] > 12 && q.w > 60.0 && q.y > 60.0 { return q }
+        let y = q.y+q.h/2.0
+        if d.kind[k] is .Text && d.text_len[k] > 12 && q.w > 60.0 && visible_at(w,k,(q.x+1.0,y)) && w.pick(.Control,q.x+1.0,y) is .Some(p) && w.slab.shown.find(ui.Id { bits: p.target.owner.key }) is .Some(top) && d.msg[top].is_none() { return q }
+        k += 1
     }
     ui.Rect.zero()
 }

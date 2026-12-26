@@ -709,7 +709,10 @@ fn first_words(w: ui.Scene<Msg>) -> ui.Rect {
         if d.msg[k].is_some() || d.kind[k] is .Button { k = d.end[k].to_u64(); continue }
         let q = w.slab.shown.presented[k]
         let y = q.y+q.h/2.0
-        if d.kind[k] is .Text && d.text_len[k] > 12 && q.w > 60.0 && visible_at(w,k,(q.x+1.0,y)) && w.pick(.Control,q.x+1.0,y) is .Some(p) && w.slab.shown.find(ui.Id { bits: p.target.owner.key }) is .Some(top) && d.msg[top].is_none() { return q }
+        if d.kind[k] is .Text && d.text_len[k] > 12 && q.w > 60.0 && visible_at(w,k,(q.x+1.0,y)) {
+            let top: Option<u64> = if w.pick(.Control,q.x+1.0,y) is .Some(p) { w.slab.shown.find(ui.Id { bits: p.target.owner.key }) } else { .None }
+            if (top ?? d.len()) < d.len() { if d.msg[top ?? 0].is_none() { return q } }
+        }
         k += 1
     }
     ui.Rect.zero()

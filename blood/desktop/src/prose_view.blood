@@ -50,12 +50,15 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
 /// What a press on a link does.
 fn link_action(link: str) -> Msg { if link.starts_with("https://") { .OpenUrl(link.clone()) } else { .ViewFile(link.clone()) } }
 
+/// The number of a source is this small.
+const CITED_SIZE: f32 = 11.5
+
 /// The part of span `span` between two places, in a line.
 @derive(Copy)
 priv struct Piece { span: u64, from: u64, to: u64, width: f32, is_drawn: bool = false }
 
 priv fn Span.font(s: Span, t: Type) -> ui.Font {
-    if s.link.starts_with(CITED) { return font(11.5,1) }
+    if s.link.starts_with(CITED) { return font(CITED_SIZE,1) }
     if s.code || s.math { return font(t.size*0.9,ui.FACE_MONO) }
     if s.mention { return font(t.size,1) }
     if s.italic && !s.bold { return font(t.size,FACE_ITALIC) }

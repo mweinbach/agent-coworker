@@ -99,7 +99,7 @@ test "the mouse selects in the message, over its lines too, and typing replaces 
 test "the mouse selects words of the chat, which are copied and coloured" {
     let s = State { ready_once: true, active: "a" }
     s.feed.record("t","q",.User,"You","A question here","",true)
-    s.feed.record("t","r",.Agent,"Cowork","Alpha beta gamma\n\nSecond paragraph\n\n- one thing\n- two things","",true)
+    s.feed.record("t","r",.Agent,"Cowork","Alpha beta gamma\n\nSecond paragraph\n\nRead [the notes](https://example.com/notes) first\n\n- one thing\n- two things","",true)
     s.feed.settle()
     let r = mark_rig(move s)
     r.settle()
@@ -112,6 +112,10 @@ test "the mouse selects words of the chat, which are copied and coloured" {
     assert r.find("Alpha").1 >= plain+2
     r.input([.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }])
     assert r.s.copy_request is .Some(text) && text.trim() == "Alpha beta gamma\n\nSecond paragraph"
+    // A link is part of the words around it, and buttons are not.
+    let (last,_) = r.find("Read")
+    r.drag((last.x-2.0,last.y+last.h/2.0),(last.x+last.w+300.0,last.y+last.h/2.0))
+    assert r.s.marked_words(r.w).trim() == "Read the notes first"
     // A click lets go of it.
     r.input([.Down { x: two.x+4.0, y: two.y+5.0 },.Up { x: two.x+4.0, y: two.y+5.0 }])
     assert !r.s.marks.on && r.s.marked_words(r.w) == ""
@@ -122,7 +126,9 @@ test "the mouse selects words of the chat, which are copied and coloured" {
     r.input([.Down { x: at.0, y: at.1 },.Up { x: at.0, y: at.1 }])
     assert r.s.marked_words(r.w).trim() == "Alpha beta gamma"
     let end = (two.x+two.w+40.0,two.y+two.h/2.0)
-    r.input([.Down { x: end.0, y: end.1, mods: ui.Mods { shift: true } },.Up { x: end.0, y: end.1 }])
+    r.s.act(.Marks(.Press { x: end.0, y: end.1, clicks: 1, extend: true, writing: false }))
+    r.w.invalidate()
+    r.settle()
     assert r.s.marked_words(r.w).trim() == "Alpha beta gamma\n\nSecond paragraph"
     assert r.s.draft_text() == ""
 }

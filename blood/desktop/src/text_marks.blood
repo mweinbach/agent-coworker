@@ -19,6 +19,7 @@ priv const PULL_EDGE: f32 = 28.0
 @derive(Copy, Eq)
 enum MarkUnit { Letter, Word, Whole }
 
+@derive(Copy)
 enum MarkAction {
     /// The button goes down outside a field. `writing` says that this is in the message.
     Press { x: f32, y: f32, clicks: u64, extend: bool, writing: bool },
@@ -128,8 +129,8 @@ fn mark_keys(s: State, mut v: ui.View<Msg>) {
     if !s.marks.scope.is_none() { v.key(.Char { ch: 'a' },ui.Mods { cmd: true },.Marks(.All)) }
 }
 
-fn State.marks_action(mut s: State, move action: MarkAction) {
-    match move action {
+fn State.marks_action(mut s: State, action: MarkAction) {
+    match action {
         .Press { x, y, clicks, extend, writing } => s.marks.pressed = .Some(MarkPress { x, y, clicks, extend, writing })
         .Copy => s.marks.copying = true
         .All => s.marks.all = true
@@ -321,7 +322,7 @@ priv fn State.press_page(mut s: State, w: ui.Scene<Msg>, control: ui.Id, at: (f3
     }
     let area = scope ?? deep
     if scope.is_none() && word.is_none() { return }
-    let texts = mark_texts(d,w.slab.v.msgs,w.slab.shown,area)
+    let texts = mark_texts(d,w.slab.shown,area)
     let .Some(near) = nearest(w.slab.shown,texts,at) else { return }
     s.marks.scope = shown.id[area]
     s.marks.start = shown.id[near.node]
@@ -347,7 +348,7 @@ priv fn find_from(shown: ui.engine.Shown, id: ui.Id, mut hint: u64) -> Option<u6
 }
 
 /// The texts below `area`, in reading order. The names of buttons are not among them, but links are.
-priv fn mark_texts(d: ui.engine.Decl, msgs: Vec<Msg>, shown: ui.engine.Shown, area: u64) -> Vec<MarkText> {
+priv fn mark_texts(d: ui.engine.Decl, shown: ui.engine.Shown, area: u64) -> Vec<MarkText> {
     let out: Vec<MarkText> = []
     let end = d.end[area].to_u64()
     let hidden: Vec<u64> = []
@@ -367,8 +368,9 @@ priv fn mark_texts(d: ui.engine.Decl, msgs: Vec<Msg>, shown: ui.engine.Shown, ar
         }
         while h < hidden.len() && hidden[h] < i { h += 1 }
         let is_hidden = h < hidden.len() && hidden[h] == i
-        if d.msg[i] is .Some(m) {
-            if d.kind[i] is .Button && d.text_len[i] > 0 && msgs[m.to_u64()] is .OpenUrl(_) | .ViewFile(_) { out.push(MarkText { node: i, row, at: find_from(shown,d.id[i],mut hint) }) }
+        if d.msg[i].is_some() {
+            // A button in a paragraph is a link, or the number of a source, which is no part of the words.
+            if d.kind[i] is .Button && d.text_len[i] > 0 && paragraph_of(d,i,area) != i && d.font[i].effective_pt() != CITED_SIZE { out.push(MarkText { node: i, row, at: find_from(shown,d.id[i],mut hint) }) }
             i = d.end[i].to_u64()
             continue
         }
@@ -465,7 +467,7 @@ fn State.show_marks(mut s: State, mut w: ui.Scene<Msg>) {
     let area: Option<u64> = .None
     for i in 0..w.draft.decl.len() { if w.draft.decl.id[i] == s.marks.scope { area = .Some(i); break } }
     let .Some(area) = area else { s.unmark(); return }
-    let texts = mark_texts(w.draft.decl,w.draft.msgs,w.slab.shown,area)
+    let texts = mark_texts(w.draft.decl,w.slab.shown,area)
     if s.marks.held || s.marks.extend.is_some() || s.marks.all { s.read_marks(mut w,texts,area) }
     if s.marks.on { s.colour_marks(mut w,texts,area) }
 }
@@ -678,7 +680,7 @@ fn State.marked_words(s: State, w: ui.Scene<Msg>) -> str {
     if !s.marks.on { return "" }
     let d = w.slab.v.decl
     let .Some(area) = w.slab.shown.find(s.marks.scope) else { return "" }
-    let texts = mark_texts(d,w.slab.v.msgs,w.slab.shown,area)
+    let texts = mark_texts(d,w.slab.shown,area)
     let out = ""
     if !(d.kind[area] is .List { .. }) {
         let .Some((from,to)) = s.marks.span(d,texts) else { return "" }

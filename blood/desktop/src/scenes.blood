@@ -700,6 +700,45 @@ priv fn verify_first_window() -> bool needs { MainThread } {
         && d.main.effects[0] is .Remember && d.main.effects[1] is .Remember && d.main.effects[2] is .Folder
 }
 
+/// Where the first long text of the chat is.
+priv fn first_words(w: ui.Scene<Msg>) -> ui.Rect {
+    let .Some(list) = w.slab.shown.find(in_window("shell").child("main").child("chat").child("feed").child("transcript")) else { return ui.Rect.zero() }
+    let d = w.slab.v.decl
+    for k in list..d.end[list].to_u64() {
+        let q = w.slab.shown.presented[k]
+        if d.kind[k] is .Text && d.text_len[k] > 12 && q.w > 60.0 && q.y > 60.0 { return q }
+    }
+    ui.Rect.zero()
+}
+
+/// Drags over the first words of the chat, through the loop that the app runs.
+priv fn verify_marks(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.WindowHost, native_shell.System } {
+    let at = ui.Rect.zero()
+    for step in 0..6 {
+        let .Some(i) = r.find_slot(0) else { return false }
+        let .Some(slot) = r.take_slot(i) else { return false }
+        if step == 0 { at = first_words(slot.session.scene) }
+        let y = at.y+at.h/2.0
+        match step {
+            0 => { slot.session.scene.input_with(mut d.main,.Move { x: at.x+1.0, y },draw,on_scene); slot.session.scene.input_with(mut d.main,.Down { x: at.x+1.0, y },draw,on_scene) }
+            1 => slot.session.scene.input_with(mut d.main,.Move { x: at.x+30.0, y },draw,on_scene)
+            2 => slot.session.scene.input_with(mut d.main,.Move { x: at.x+at.w-1.0, y },draw,on_scene)
+            3 => slot.session.scene.input_with(mut d.main,.Up { x: at.x+at.w-1.0, y },draw,on_scene)
+            _ => {}
+        }
+        let _ = d.main.follow_mouse(mut slot.session.scene)
+        slot.session.scene.invalidate()
+        r.restore_slot(i,move slot)
+        if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } { return false }
+    }
+    let .Some(i) = r.find_slot(0) else { return false }
+    let .Some(slot) = r.take_slot(i) else { return false }
+    let words = d.main.marked_words(slot.session.scene)
+    r.restore_slot(i,move slot)
+    d.main.unmark()
+    at.w > 0.0 && words.len() > 8
+}
+
 /// Verify the native runner's shell reconciliation path without creating a
 /// normal window or a file picker. Use the same window spec, ids, keyboard
 /// router and UI handlers as run(). No server or desktop account is loaded.
@@ -718,6 +757,7 @@ fn verify_window() -> u8 needs { MainThread } {
         std.sys.Stdio.eprintln("The native runner could not open its offscreen host.")
         return 1
     }
+    if !verify_marks(mut r,mut d) { std.sys.Stdio.eprintln("The mouse did not select words of the chat."); return 1 }
     let .Some(i) = r.find_slot(0) else { return 1 }
     let .Some(slot) = r.take_slot(i) else { return 1 }
     let names = accessibility_tree(slot.session.scene)

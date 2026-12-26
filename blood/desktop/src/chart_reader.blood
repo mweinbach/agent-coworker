@@ -34,7 +34,7 @@ fn enlarged_chart(s: State, f: Figure, mut v: ui.View<Msg>, p: Paint) {
         }
     }
     v.key(.Escape,ui.Mods {},.ExitReader)
-    v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.CopyCurrent)
+    if !s.marks.on { v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.CopyCurrent) }
 }
 
 /// The numbers of the chart as a table.

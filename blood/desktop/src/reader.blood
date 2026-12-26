@@ -68,8 +68,9 @@ fn full_reply(s: State, r: ReadMessage, mut v: ui.View<Msg>, p: Paint) {
             }
         }
     }
+    takes_marks(mut v)
     v.key(.Escape,ui.Mods {},.ExitReader)
-    v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.CopyCurrent)
+    if !s.marks.on { v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.CopyCurrent) }
 }
 
 /// Reject invisible command modifiers, terminal escapes and misleading line

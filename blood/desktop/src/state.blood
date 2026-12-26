@@ -106,6 +106,9 @@ struct State {
     draft: ui.TextField = ui.TextField {},
     previous_lines: str = "",
     following_lines: str = "",
+    /// The far end of a selection over several lines, in bytes of the whole message.
+    across: Option<u64> = .None,
+    marks: Marks = Marks {},
     paste_requested: bool = false,
     references: Vec<Mention> = [],
     attachments: Vec<str> = [],
@@ -251,7 +254,7 @@ enum Msg {
     Word(WordAction), Pdf(PdfAction), Reading(TextAction), Picture(PictureAction), StopOpening,
     Window(WindowAction),
     Popup(PopupAction), Chrome(ChromeAction), Rail(RailAction), File(FileAction),
-    Chat(ChatAction), Model(ModelAction),
+    Chat(ChatAction), Model(ModelAction), Marks(MarkAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
@@ -313,7 +316,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
         return
     }
     let copied = s.chat.copied.clone()
-    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
+    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     let looks = msg is .Chat(.Look(.Open(_,_),_))
     let (renaming,sheet) = (s.chrome.renaming.clone(),s.sheet_field())
     s.act(move msg)
@@ -329,6 +332,8 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
 }
 
 fn State.act(mut s: State, move msg: Msg) {
+    // Selecting changes nothing else, so nothing closes for it.
+    if msg is .Marks(_) { let .Marks(action) = move msg else { return }; s.marks_action(move action); return }
     // Text goes to the fields of a popup too, and the model pop-up closes itself.
     if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. } | .Model(_) | .Rail(.Breakdown)) && !(msg is .Word(a) && a.keeps_popup()) { s.popup = Popup {} }
     if s.chrome.sheet.is_open() && !s.sheet_keeps(msg) { s.chrome.sheet = .None }
@@ -345,6 +350,7 @@ fn State.act(mut s: State, move msg: Msg) {
     }
     if s.for_helper(msg) { s.helper_act(move msg); return }
     match move msg {
+        .Marks(_) => {}
         .Set(action) => s.setting_action(move action)
         .Word(action) => s.word_action(move action)
         .Pdf(action) => s.pdf_action(move action)
@@ -446,7 +452,10 @@ fn State.act(mut s: State, move msg: Msg) {
         .JoinLine => s.join_line()
         .Draft(change) => {
             if change.text.len() > 262144 { s.error = "Keep your message under 256 KiB."; return }
+            let (across,was) = (s.across,s.draft.value.len())
+            s.across = .None
             let _ = s.draft.apply_change(change)
+            if across is .Some(anchor) && !(change.operation is .Select | .Undo | .Redo) { s.drop_across(anchor,was) }
             s.chat.suggested = 0
             s.chat.send_next = false
             if s.message_length() > MAX_DRAFT_BYTES {

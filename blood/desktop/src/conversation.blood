@@ -139,7 +139,7 @@ priv fn no_messages(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn transcript_event(move e: ui.InputEvent, helper: bool) -> ui.Reply<Msg> {
     match e.kind {
         .Wheel { dy, .. } => .Send(if helper { .Chat(.HelperScroll(dy)) } else { .Scroll(dy) })
-        _ => .Pass
+        _ => mark_event(move e)
     }
 }
 

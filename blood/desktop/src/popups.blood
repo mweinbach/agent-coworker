@@ -409,6 +409,7 @@ fn dialog(mut v: ui.View<Msg>, p: Paint, key: str, title: str, width: f32, close
                 }
                 body(mut v,inner)
             }
+            takes_marks(mut v)
         }
     }
 }

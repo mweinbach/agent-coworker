@@ -36,7 +36,7 @@ const MAX_FIELD: u64 = 262144
 struct Layout { lines: Vec<(u64,u64)>, xs: Vec<f32> }
 
 /// Breaks `text` into lines of `width`, at spaces where it can.
-priv fn measured_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> Layout {
+fn measured_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> Layout {
     let lines: Vec<(u64,u64)> = []
     let xs: Vec<f32> = Vec.with_capacity(text.len()+1)
     let start: u64 = 0
@@ -101,7 +101,7 @@ priv fn Layout.place(l: Layout, text: str, row: u64, x: f32) -> u64 {
     }
 }
 
-priv fn ahead(text: str, at: u64) -> u64 {
+fn ahead(text: str, at: u64) -> u64 {
     if at >= text.len() { return text.len() }
     let i = at+1
     while i < text.len() && !text.is_char_boundary(i) { i += 1 }

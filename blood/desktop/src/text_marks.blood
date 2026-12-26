@@ -1,0 +1,786 @@
+/// Selecting text with the mouse, everywhere outside the editors.
+///
+/// The UI library shows a selection only in its own fields, and only the keyboard makes one there. This file watches
+/// where the button goes down and where the pointer is, between two turns of the event loop, and does the rest: it
+/// selects in a field, over the lines of the message (draft_marks.blood), and over the words of a page.
+///
+/// Places in a page are kept as the id of a text and a byte in it, so that a selection stays with its words while the
+/// page scrolls or grows.
+namespace desktop
+
+/// A column with this least width holds the lines of one paragraph. Copied, they are one line again.
+const ONE_PARAGRAPH: f32 = 1.0
+/// The same for lines that lost the space at their end.
+const ONE_PARAGRAPH_BARE: f32 = 2.0
+priv const TWICE_NS: u64 = 500_000_000
+priv const PULL_EDGE: f32 = 28.0
+
+/// What one more step of the mouse selects: letters, words after a double click, or a paragraph after a third click.
+@derive(Copy, Eq)
+enum MarkUnit { Letter, Word, Whole }
+
+enum MarkAction {
+    /// The button goes down outside a field. `writing` says that this is in the message.
+    Press { x: f32, y: f32, clicks: u64, extend: bool, writing: bool },
+    Copy, All,
+    /// The selection in the message, when it goes over several lines.
+    Cut, Take, Remove, Whole, Reach(bool),
+}
+
+/// A place in the words of a page. `row` is the row of a list, which can be out of sight, and otherwise 0.
+@derive(Copy)
+struct MarkSpot { row: u64 = 0, id: ui.Id = ui.Id.none(), at: u64 = 0 }
+
+priv fn empty_mark() -> (u64,u64) { (0,0) }
+
+priv fn no_spots() -> (MarkSpot,MarkSpot) { (MarkSpot {},MarkSpot {}) }
+
+/// The words of a row of a list, kept because the row may be gone when they are copied.
+struct MarkedRow { row: u64, texts: Vec<(ui.Id,str,str)> }
+
+/// The mouse button that is down, and the words of the page that are selected.
+struct Marks {
+    /// Tells this press from the one before.
+    serial: u64 = 0,
+    held: bool = false,
+    /// The button is up, and the last place still has to be read.
+    ending: bool = false,
+    moved: bool = false,
+    /// A press that a node reported, until the scene is at hand.
+    pressed: Option<MarkPress> = .None,
+    /// The press belongs to the node that reported it, not to a field.
+    sent: bool = false,
+    /// What had the keyboard after the press.
+    seat: ui.Id = ui.Id.none(),
+    unit: MarkUnit = .Letter,
+    clicks: u64 = 0,
+    down: (f32,f32) = origin(),
+    now: (f32,f32) = origin(),
+    /// When a field was pressed. In a page, whether a selection is made longer, so that its start stays.
+    down_ns: u64 = 0,
+    /// The field that the press is in, and what it selected there.
+    field: ui.Id = ui.Id.none(),
+    base: (u64,u64) = empty_mark(),
+    /// The press is in the message.
+    writing: bool = false,
+    based: bool = false,
+    range: (u64,u64) = empty_mark(),
+    /// A place in a line of the message that is not in the field, for the next drawing to measure, and its byte.
+    asked: Option<(u64,f32)> = .None,
+    answer: Option<u64> = .None,
+    /// The part of the page that the selection stays in: a list, a page that scrolls, or a card.
+    scope: ui.Id = ui.Id.none(),
+    /// The word that the press is on, or that is next to it, and how far from its corner.
+    start: ui.Id = ui.Id.none(),
+    offset: (f32,f32) = origin(),
+    /// The first press selects from `low` to `high`, and the pointer moves `head`.
+    low: MarkSpot = MarkSpot {},
+    high: MarkSpot = MarkSpot {},
+    head: (MarkSpot,MarkSpot) = no_spots(),
+    on: bool = false,
+    extend: Option<(f32,f32)> = .None,
+    /// Copied words that need no notice.
+    quiet: bool = false,
+    copying: bool = false,
+    all: bool = false,
+    /// Draw once more, because a text had no place yet.
+    again: bool = false,
+    beam: bool = false,
+    /// Where the coloured words were. They are coloured again when a later frame has them elsewhere.
+    used: Vec<MarkPlace> = [],
+    rows: Vec<MarkedRow> = [],
+}
+
+@derive(Copy)
+struct MarkPlace { id: ui.Id, over: ui.Id, at: ui.Rect }
+
+@derive(Copy)
+struct MarkPress { x: f32, y: f32, clicks: u64, extend: bool, writing: bool }
+
+/// Stands in for the serial of a press while none is down. The library clears it after a press, so a tap that begins and
+/// ends between two turns still shows.
+priv const NO_PRESS: u64 = 0xffff_ffff_ffff_ffff
+
+/// Words that can be selected: their node in the tree, and where the last frame had them.
+@derive(Copy)
+priv struct MarkText { node: u64, row: u64, at: Option<u64> }
+
+/// Lets a press reach this file. The library names only controls that are under the pointer, and a node that takes
+/// input is one.
+fn takes_marks(mut v: ui.View<Msg>) { v.on_input() { move e => mark_event(move e) } }
+
+fn mark_event(move e: ui.InputEvent) -> ui.Reply<Msg> { mark_press(e,false) }
+
+/// The same for the lines of the message.
+fn takes_draft_marks(mut v: ui.View<Msg>) { v.on_input() { move e => mark_press(e,true) } }
+
+priv fn mark_press(e: ui.InputEvent, writing: bool) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, clicks } => if button == .Left { return .Send(.Marks(.Press { x: e.rect.x+e.x, y: e.rect.y+e.y, clicks: clicks.to_u64(), extend: e.mods.shift, writing })) }
+        _ => {}
+    }
+    .Pass
+}
+
+/// The keys of a selection in a page. A field that is typed in has its own.
+fn mark_keys(s: State, mut v: ui.View<Msg>) {
+    if s.marks.on { v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.Marks(.Copy)) }
+    if !s.marks.scope.is_none() { v.key(.Char { ch: 'a' },ui.Mods { cmd: true },.Marks(.All)) }
+}
+
+fn State.marks_action(mut s: State, move action: MarkAction) {
+    match move action {
+        .Press { x, y, clicks, extend, writing } => s.marks.pressed = .Some(MarkPress { x, y, clicks, extend, writing })
+        .Copy => s.marks.copying = true
+        .All => s.marks.all = true
+        .Cut => { s.take_draft_marks(); let _ = s.remove_draft_marks() }
+        .Take => s.take_draft_marks()
+        .Remove => { let _ = s.remove_draft_marks() }
+        .Whole => { let body = s.draft_text(); s.select_draft(body,0,body.len()) }
+        .Reach(down) => s.reach_line(down)
+    }
+}
+
+fn State.unmark(mut s: State) {
+    s.marks.on = false
+    s.marks.scope = ui.Id.none()
+    s.marks.start = ui.Id.none()
+    s.marks.rows.clear()
+    s.marks.used.clear()
+}
+
+/// Follows the mouse. Runs once in each turn of the event loop, and says whether to draw again.
+fn State.follow_mouse(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    let dirty = std.mem.replace(mut s.marks.again,false)
+    let at = (w.eph.pointer_x,w.eph.pointer_y)
+    let serial = w.eph.grip_serial
+    if s.marks.ending { s.marks.ending = false; s.marks.held = false }
+    if s.marks.pressed is .Some(p) {
+        s.marks.pressed = .None
+        s.marks.serial = 0
+        s.press_ground(w,p)
+        dirty = true
+    } else if serial != s.marks.serial && serial != NO_PRESS && (serial != 0 || s.marks.serial == NO_PRESS) {
+        // A serial of 0 is the end of the press that was followed, or else a press that is over already.
+        let id = if serial != 0 { w.eph.press } else { w.eph.focus }
+        if s.press_field(mut w,id,at,serial) { dirty = true }
+    }
+    if s.marks.held {
+        let down = if s.marks.sent { w.eph.input_grip.is_some() } else { serial != 0 && serial != NO_PRESS }
+        if at != s.marks.now { dirty = true }
+        s.marks.now = at
+        let (dx,dy) = (at.0-s.marks.down.0,at.1-s.marks.down.1)
+        // A hand is never quite still.
+        if dx*dx+dy*dy > 6.0 { s.marks.moved = true }
+        if s.marks.writing {
+            dirty = true
+            if s.follow_draft(mut w) { if !down { s.finish_draft() } } else { s.marks.again = true }
+        } else {
+            if !s.marks.field.is_none() && s.marks.moved { s.drag_field(mut w) }
+            if !down {
+                s.marks.ending = true
+                dirty = true
+                // At the end of the chat, new words are followed again.
+                if s.marks.on && s.marks.moved { if s.marks_helper() { s.helper[0].feed.pan(0.0) } else { s.feed.pan(0.0) } }
+            }
+            else if s.marks.moved && s.pull_page(mut w) { dirty = true }
+        }
+    } else { s.heed_draft(w) }
+    if s.marks.on && s.marks.has_shifted(w.slab.shown) { dirty = true }
+    if w.eph.grip_serial == 0 { w.eph.grip_serial = NO_PRESS }
+    s.marks.serial = w.eph.grip_serial
+    if s.marks.extend.is_some() || s.marks.all { dirty = true }
+    if s.marks.copying {
+        s.marks.copying = false
+        let text = s.marked_words(w)
+        if text != "" { s.copy_request = .Some(text); s.marks.quiet = true }
+    }
+    if dirty { w.invalidate() }
+    dirty
+}
+
+priv fn Marks.has_shifted(m: Marks, shown: ui.engine.Shown) -> bool {
+    for u in m.used {
+        let (.Some(a),.Some(b)) = (shown.find(u.id),shown.find(u.over)) else { continue }
+        let (r,o) = (shown.presented[a],shown.presented[b])
+        if std.f32.abs(r.x-o.x-u.at.x)+std.f32.abs(r.y-o.y-u.at.y)+std.f32.abs(r.w-u.at.w)+std.f32.abs(r.h-u.at.h) > 0.5 { return true }
+    }
+    false
+}
+
+/// A press outside the fields: on the words of a page, or on a line of the message.
+priv fn State.press_ground(mut s: State, w: ui.Scene<Msg>, p: MarkPress) {
+    let at = (p.x,p.y)
+    let clicks = if p.clicks == 0 { 1 } else { (p.clicks-1) % 3+1 }
+    let unit: MarkUnit = match clicks { 1 => .Letter, 2 => .Word, _ => .Whole }
+    if !p.writing && p.extend && !s.marks.start.is_none() {
+        s.marks.held = true
+        s.marks.sent = true
+        s.marks.moved = true
+        s.marks.field = ui.Id.none()
+        s.marks.now = at
+        s.marks.down = at
+        s.marks.down_ns = 1
+        s.marks.extend = .Some(at)
+        return
+    }
+    s.marks = Marks { held: true, sent: true, clicks, unit, down: at, now: at, writing: p.writing, beam: s.marks.beam, seat: w.eph.focus }
+    if p.writing { if p.extend { s.base_draft() } }
+    else if w.pick(.Control,p.x,p.y) is .Some(k) { s.press_page(w,ui.Id { bits: k.target.owner.key },at) }
+}
+
+/// A press that the library gave to one of its own fields. Says whether it did.
+priv fn State.press_field(mut s: State, mut w: ui.Scene<Msg>, id: ui.Id, at: (f32,f32), serial: u64) -> bool {
+    if id.is_none() { return false }
+    // The words of the page take a press through their own node.
+    let had = s.marks.on
+    let .Some(f) = ui.engine.current_field(w,id) else {
+        // Without a serial this can also be a window that lost the keyboard, which keeps the selection.
+        if serial == 0 && id == s.marks.seat { return false }
+        s.unmark()
+        return had
+    }
+    let .Some(r) = w.rect_of(id) else { return false }
+    if at.0 < r.x || at.1 < r.y || at.0 > r.x+r.w || at.1 > r.y+r.h { return false }
+    let ns = w.now_ns
+    let m = std.mem.replace(mut s.marks,Marks {})
+    let (dx,dy) = (at.0-m.down.0,at.1-m.down.1)
+    let again = m.clicks > 0 && ns-std.num.min(ns,m.down_ns) < TWICE_NS && dx*dx+dy*dy < 16.0
+    let clicks = if again { m.clicks % 3+1 } else { 1 }
+    s.marks = Marks { held: true, clicks, down: at, now: at, down_ns: ns, beam: m.beam, unit: match clicks { 1 => .Letter, 2 => .Word, _ => .Whole } }
+    if id == composer_key(true) || id == composer_key(false) { s.marks.writing = true; return true }
+    if !(f.kind is .SingleLine) || f.read_only { s.marks.held = false; return true }
+    s.marks.field = id
+    let caret = if w.eph.caret is .Some(c) && c.field == id { c.at.to_u64() } else { 0 }
+    s.marks.base = unit_range(field_words(w,id),caret,s.marks.unit)
+    if clicks > 1 { let _ = w.eph.select(id,s.marks.base.0.to_u32(),s.marks.base.1.to_u32()) }
+    true
+}
+
+fn field_words(w: ui.Scene<Msg>, id: ui.Id) -> str {
+    let (from,len) = ui.engine.current_span(w,id) ?? (0,0)
+    std.text.from_utf8_slice(w.slab.v.decl.bytes.view_of()[from.to_u64()..from.to_u64()+len.to_u64()]) ?? ""
+}
+
+/// What a click at `at` selects.
+fn unit_range(text: str, at: u64, unit: MarkUnit) -> (u64,u64) {
+    match unit { .Letter => (at,at), .Word => ui.edit_run(std.bytes.of_str(text).view_of(),0,text.len(),at), .Whole => (0,text.len()) }
+}
+
+/// The ends of a selection that began with `base` and goes to `to`.
+fn mark_ends(base: (u64,u64), to: (u64,u64)) -> (u64,u64) {
+    if to.0 < base.0 { (base.1,to.0) } else { (base.0,std.num.max(to.1,base.1)) }
+}
+
+/// Selects in a field up to the pointer. The library knows which letter is there.
+priv fn State.drag_field(mut s: State, mut w: ui.Scene<Msg>) {
+    let id = s.marks.field
+    if w.eph.focus != id || ui.engine.current_field(w,id).is_none() { s.marks.field = ui.Id.none(); return }
+    let _ = ui.engine.place_field_hit(mut w,id,s.marks.now.0,.None)
+    let .Some(caret) = w.eph.caret else { return }
+    let (anchor,head) = mark_ends(s.marks.base,unit_range(field_words(w,id),caret.at.to_u64(),s.marks.unit))
+    select_in(mut w,id,anchor,head)
+}
+
+fn select_in(mut w: ui.Scene<Msg>, id: ui.Id, anchor: u64, head: u64) {
+    if anchor == head { let _ = w.eph.caret_to(id,head.to_u32()) } else { let _ = w.eph.select(id,anchor.to_u32(),head.to_u32()) }
+}
+
+/// Finds the words at the press, and the part of the page that they are in.
+priv fn State.press_page(mut s: State, w: ui.Scene<Msg>, control: ui.Id, at: (f32,f32)) {
+    let d = w.slab.v.decl
+    let shown = w.slab.shown
+    let .Some(top) = shown.find(control) else { return }
+    if top >= d.len() || d.msg[top].is_some() || ui.engine.field_flags(d,top).1 { return }
+    // The innermost node that is under the pointer.
+    let deep = top
+    let word: Option<u64> = .None
+    for i in top..d.end[top].to_u64() {
+        if !visible_at(w,i,at) { continue }
+        if d.kind[i] is .Row { .. } | .Col { .. } | .Stack | .Grid { .. } | .Scroll | .List { .. } { deep = i }
+        else if d.kind[i] is .Text && d.text_len[i] > 0 { word = .Some(i) }
+    }
+    if word is .Some(i) { deep = d.parent[i].to_u64() }
+    let i = deep
+    let scope: Option<u64> = .None
+    loop {
+        if d.kind[i] is .Scroll | .List { .. } { scope = .Some(i); break }
+        if i == top && i > 0 { scope = .Some(i) }
+        if i == 0 || d.parent[i] == ui.NO_NODE { break }
+        i = d.parent[i].to_u64()
+    }
+    // Beside a chat, a press goes to the words next to it, and to nothing below them.
+    if scope == .Some(top) && !(d.kind[top] is .Scroll | .List { .. }) {
+        for i in top..d.end[top].to_u64() {
+            if !(d.kind[i] is .List { .. }) { continue }
+            let r = shown.presented[i]
+            if at.1 < r.y || at.1 > r.y+r.h { return }
+            scope = .Some(i)
+            break
+        }
+    }
+    let area = scope ?? deep
+    if scope.is_none() && word.is_none() { return }
+    let texts = mark_texts(d,w.slab.v.msgs,w.slab.shown,area)
+    let .Some(near) = nearest(w.slab.shown,texts,at) else { return }
+    s.marks.scope = shown.id[area]
+    s.marks.start = shown.id[near.node]
+    s.marks.offset = (at.0-shown.presented[near.node].x,at.1-shown.presented[near.node].y)
+}
+
+priv fn visible_at(w: ui.Scene<Msg>, i: u64, at: (f32,f32)) -> bool {
+    let r = w.slab.shown.presented[i]
+    let c = w.slab.shown.clip[i]
+    let (x,y) = at
+    if x < r.x || y < r.y || x >= r.x+r.w || y >= r.y+r.h || w.slab.shown.alpha[i] <= 0.02 { return false }
+    ui.engine.is_no_clip(c) || (x >= c.x && y >= c.y && x < c.x+c.w && y < c.y+c.h)
+}
+
+/// Finds a node of the last frame. Both trees have nearly the same order, so the search goes on after the last hit.
+priv fn find_from(shown: ui.engine.Shown, id: ui.Id, mut hint: u64) -> Option<u64> {
+    let n = shown.id.len()
+    for k in 0..n {
+        let i = if hint+k < n { hint+k } else { (hint+k) % n }
+        if shown.id[i] == id { hint = i+1; return .Some(i) }
+    }
+    .None
+}
+
+/// The texts below `area`, in reading order. The names of buttons are not among them, but links are.
+priv fn mark_texts(d: ui.engine.Decl, msgs: Vec<Msg>, shown: ui.engine.Shown, area: u64) -> Vec<MarkText> {
+    let out: Vec<MarkText> = []
+    let end = d.end[area].to_u64()
+    let hidden: Vec<u64> = []
+    for m in d.marks { if m.decorative && m.node.to_u64() > area && m.node.to_u64() < end { hidden.push(m.node.to_u64()) } }
+    let list = d.kind[area] is .List { .. }
+    let hint = area
+    let row: u64 = if d.kind[area] is .List { at } { d.lists[at.to_u64()].first } else { 0 }
+    let row_end: u64 = 0
+    let first = true
+    let h: u64 = 0
+    let i = area+1
+    while i < end {
+        if list && i >= row_end {
+            if !first { row += 1 }
+            first = false
+            row_end = d.end[i].to_u64()
+        }
+        while h < hidden.len() && hidden[h] < i { h += 1 }
+        let is_hidden = h < hidden.len() && hidden[h] == i
+        if d.msg[i] is .Some(m) {
+            if d.kind[i] is .Button && d.text_len[i] > 0 && msgs[m.to_u64()] is .OpenUrl(_) | .ViewFile(_) { out.push(MarkText { node: i, row, at: find_from(shown,d.id[i],mut hint) }) }
+            i = d.end[i].to_u64()
+            continue
+        }
+        if is_hidden || ui.engine.field_flags(d,i).1 { i = d.end[i].to_u64(); continue }
+        if d.kind[i] is .Text && d.text_len[i] > 0 { out.push(MarkText { node: i, row, at: find_from(shown,d.id[i],mut hint) }) }
+        i += 1
+    }
+    out
+}
+
+priv fn mark_words(d: ui.engine.Decl, i: u64) -> str {
+    let from = d.text_at[i].to_u64()
+    std.text.from_utf8_slice(d.bytes.view_of()[from..from+d.text_len[i].to_u64()]) ?? ""
+}
+
+/// The text nearest to a place: first by line, then along the line.
+priv fn nearest(shown: ui.engine.Shown, texts: Vec<MarkText>, at: (f32,f32)) -> Option<MarkText> {
+    let best: Option<MarkText> = .None
+    let far: (f32,f32) = (1.0e9,1.0e9)
+    for t in texts {
+        let .Some(k) = t.at else { continue }
+        let r = shown.presented[k]
+        if r.w <= 0.0 || r.h <= 0.0 || shown.alpha[k] <= 0.02 { continue }
+        let dy = std.num.max(0.0,std.num.max(r.y-at.1,at.1-r.y-r.h))
+        let dx = std.num.max(0.0,std.num.max(r.x-at.0,at.0-r.x-r.w))
+        if dy < far.0 || (dy == far.0 && dx < far.1) { far = (dy,dx); best = .Some(t) }
+    }
+    best
+}
+
+/// The lines of a text in its box, and how high each is. Wrapped text breaks as the library breaks it.
+priv struct MarkLines { lines: Vec<(u64,u64)>, pitch: f32, left: f32, top: f32, room: f32, align: ui.TextAlign, face: ui.Font }
+
+priv fn mark_lines(mut v: ui.View<Msg>, i: u64, r: ui.Rect, text: str) -> MarkLines {
+    let pad = v.decl.pad_of(i)
+    let face = v.decl.font[i]
+    let align = v.decl.style_of(i).text_align ?? face.align
+    let room = std.num.max(1.0,r.w-pad.left-pad.right)
+    let one = !text.contains("\n") && r.h < face.effective_pt()*2.2+pad.top+pad.bottom
+    let lines: Vec<(u64,u64)> = if one { [(0,text.len())] } else { measured_lines(mut v,text,face,room+0.5).lines }
+    let tall = r.h-pad.top-pad.bottom
+    MarkLines { pitch: tall/lines.len().to_f32(), lines, left: pad.left, top: pad.top, room, align, face }
+}
+
+priv fn MarkLines.shift(l: MarkLines, wide: f32) -> f32 {
+    l.left+match l.align { .Center => std.num.max(0.0,l.room-wide)/2.0, .Right => std.num.max(0.0,l.room-wide), _ => 0.0 }
+}
+
+/// The byte of a text that is nearest to a place in its box. Measures a line by halves.
+priv fn MarkLines.place(l: MarkLines, mut v: ui.View<Msg>, text: str, x: f32, y: f32) -> u64 {
+    if y < 0.0 { return 0 }
+    let n = l.lines.len()
+    if y > l.top+l.pitch*n.to_f32() { return text.len() }
+    let k = std.num.min(n-1,std.num.max(0.0,(y-l.top)/std.num.max(l.pitch,1.0)).to_u64())
+    let (from,to) = l.lines[k]
+    let wide = v.measure_text(text[from..to],l.face)
+    from+letter_at(mut v,text[from..to],l.face,x-l.shift(wide))
+}
+
+/// The byte of `line` whose left edge is nearest to `x`.
+fn letter_at(mut v: ui.View<Msg>, line: str, face: ui.Font, x: f32) -> u64 {
+    if x <= 0.0 { return 0 }
+    let lo: u64 = 0
+    let hi = line.len()
+    if v.measure_text(line,face) <= x { return hi }
+    // `lo` is left of the pointer and `hi` is right of it.
+    while true {
+        let mid = line.floor_char_boundary(lo+(hi-lo)/2)
+        if mid <= lo { mid = ahead(line,lo) }
+        if mid >= hi { break }
+        if v.measure_text(line[..mid],face) <= x { lo = mid } else { hi = mid }
+    }
+    let (a,b) = (v.measure_text(line[..lo],face),v.measure_text(line[..hi],face))
+    if x-a < b-x { lo } else { hi }
+}
+
+/// The paragraph that a line belongs to: the innermost column of lines around it, or the text itself.
+priv fn paragraph_of(d: ui.engine.Decl, i: u64, area: u64) -> u64 {
+    let k = d.parent[i].to_u64()
+    for _ in 0..4 {
+        if k <= area { return i }
+        if d.min_w[k] == ONE_PARAGRAPH || d.min_w[k] == ONE_PARAGRAPH_BARE { return k }
+        k = d.parent[k].to_u64()
+    }
+    i
+}
+
+/// Reads where the pointer is, and colours what is selected. Runs after the window is drawn into `w.draft`, with the
+/// places of the frame before.
+fn State.show_marks(mut s: State, mut w: ui.Scene<Msg>) {
+    if w.draft.is_probe { return }
+    if s.marks.held && s.marks.writing { s.answer_draft(mut w); return }
+    if s.marks.scope.is_none() { return }
+    let area: Option<u64> = .None
+    for i in 0..w.draft.decl.len() { if w.draft.decl.id[i] == s.marks.scope { area = .Some(i); break } }
+    let .Some(area) = area else { s.unmark(); return }
+    let texts = mark_texts(w.draft.decl,w.draft.msgs,w.slab.shown,area)
+    if s.marks.held || s.marks.extend.is_some() || s.marks.all { s.read_marks(mut w,texts,area) }
+    if s.marks.on { s.colour_marks(mut w,texts,area) }
+}
+
+/// Moves the ends of the selection to the press and the pointer.
+priv fn State.read_marks(mut s: State, mut w: ui.Scene<Msg>, texts: Vec<MarkText>, area: u64) {
+    if s.marks.all {
+        s.marks.all = false
+        s.marks.held = false
+        s.marks.on = !texts.is_empty()
+        s.marks.low = MarkSpot {}
+        s.marks.high = MarkSpot {}
+        let end = MarkSpot { row: std.u64.MAX }
+        s.marks.head = (end,end)
+        return
+    }
+    if s.marks.clicks == 1 && !s.marks.moved { return }
+    // The press is found again each time, because its row can have moved, until a selection is extended.
+    if s.marks.extend.is_none() && s.marks.down_ns == 0 || s.marks.low.id.is_none() {
+        for t in texts {
+            if w.draft.decl.id[t.node] != s.marks.start || t.at.is_none() { continue }
+            let (a,b) = spot_range(mut w,t,texts,area,s.marks.offset,s.marks.unit)
+            s.marks.low = a
+            s.marks.high = b
+            break
+        }
+        if s.marks.low.id.is_none() { return }
+    }
+    let to = s.marks.extend ?? s.marks.now
+    let .Some(near) = nearest(w.slab.shown,texts,to) else { return }
+    let r = w.slab.shown.presented[near.at ?? 0]
+    s.marks.head = spot_range(mut w,near,texts,area,(to.0-r.x,to.1-r.y),s.marks.unit)
+    let (a,b) = s.marks.head
+    s.marks.on = s.marks.unit != .Letter || a.id != s.marks.low.id || a.at != s.marks.low.at || b.at != s.marks.high.at
+    if !w.draft.has_pending_measure() { s.marks.extend = .None } else { s.marks.again = true }
+}
+
+/// What a press with this unit selects at a place in a text.
+priv fn spot_range(mut w: ui.Scene<Msg>, t: MarkText, texts: Vec<MarkText>, area: u64, at: (f32,f32), unit: MarkUnit) -> (MarkSpot,MarkSpot) {
+    if unit == .Whole {
+        let d = w.draft.decl
+        let whole = paragraph_of(d,t.node,area)
+        let first = t
+        let last = t
+        let seen = false
+        for o in texts { if paragraph_of(d,o.node,area) == whole { if !seen { first = o; seen = true }; last = o } }
+        return (MarkSpot { row: first.row, id: d.id[first.node], at: 0 },MarkSpot { row: last.row, id: d.id[last.node], at: d.text_len[last.node].to_u64() })
+    }
+    let id = w.draft.decl.id[t.node]
+    let words = mark_words(w.draft.decl,t.node).clone()
+    let r = w.slab.shown.presented[t.at ?? 0]
+    let l = mark_lines(mut w.draft,t.node,r,words)
+    let k = l.place(mut w.draft,words,at.0,at.1)
+    let (a,b) = unit_range(words,k,unit)
+    (MarkSpot { row: t.row, id, at: a },MarkSpot { row: t.row, id, at: b })
+}
+
+/// Where a spot is among the texts that are drawn: its number and byte. Before all of them it is 0, and after them the end.
+priv fn Marks.place_of(m: Marks, d: ui.engine.Decl, texts: Vec<MarkText>, spot: MarkSpot) -> Option<(u64,u64)> {
+    if texts.is_empty() { return .None }
+    if spot.row < texts[0].row || (spot.row == 0 && spot.id.is_none()) { return .Some((0,0)) }
+    if spot.row > texts[texts.len()-1].row { return .Some((texts.len(),0)) }
+    for k in 0..texts.len() { if d.id[texts[k].node] == spot.id { return .Some((k,std.num.min(spot.at,d.text_len[texts[k].node].to_u64()))) } }
+    // A tall reply draws only what is near the page. The rest of its words is known from before.
+    for one in m.rows {
+        if one.row != spot.row { continue }
+        let own = one.at(spot.id) ?? return .None
+        let last: u64 = 0
+        for k in 0..texts.len() {
+            if texts[k].row != spot.row { continue }
+            if (one.at(d.id[texts[k].node]) ?? 0) > own { return .Some((k,0)) }
+            last = k+1
+        }
+        return .Some((last,0))
+    }
+    .None
+}
+
+priv fn MarkedRow.at(r: MarkedRow, id: ui.Id) -> Option<u64> {
+    for i in 0..r.texts.len() { if r.texts[i].0 == id { return .Some(i) } }
+    .None
+}
+
+/// Puts the words that are drawn now among those that were drawn before.
+fn MarkedRow.merge(mut r: MarkedRow, fresh: Vec<(ui.Id,str,str)>) {
+    let first: u64 = 0
+    let at = r.texts.len()
+    for i in 0..fresh.len() { if r.at(fresh[i].0) is .Some(k) { first = i; at = k; break } }
+    let old = std.mem.take(mut r.texts)
+    let kept: Vec<ui.Id> = []
+    for f in fresh { kept.push(f.0) }
+    for i in 0..at { r.texts.push(old[i].clone()) }
+    for i in 0..fresh.len() {
+        // The first word that is drawn doesn't know what stands before it.
+        if i == 0 && first == 0 && at < old.len() { r.texts.push((fresh[0].0,fresh[0].1.clone(),old[at].2.clone())) }
+        else { r.texts.push(fresh[i].clone()) }
+    }
+    let n = at
+    for i in at..old.len() { if kept.contains(old[i].0) { n = i+1 } }
+    for i in n..old.len() { r.texts.push(old[i].clone()) }
+}
+
+/// The first and the last place of the selection among `texts`.
+priv fn Marks.span(m: Marks, d: ui.engine.Decl, texts: Vec<MarkText>) -> Option<((u64,u64),(u64,u64))> {
+    let low = m.place_of(d,texts,m.low)?
+    let high = m.place_of(d,texts,m.high)?
+    let a = m.place_of(d,texts,m.head.0)?
+    let b = m.place_of(d,texts,m.head.1)?
+    .Some((if comes_first(a,low) { a } else { low },if comes_first(b,high) { high } else { b }))
+}
+
+priv fn comes_first(a: (u64,u64), b: (u64,u64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+/// Puts the colour of a selection behind the words, and keeps the words of the rows that are seen.
+priv fn State.colour_marks(mut s: State, mut w: ui.Scene<Msg>, texts: Vec<MarkText>, area: u64) {
+    let .Some((from,to)) = s.marks.span(w.draft.decl,texts) else {
+        // The words are gone, for example because a reply was written anew.
+        if !texts.is_empty() { s.unmark() }
+        return
+    }
+    let fill = s.paint().marked
+    let made: Vec<ui.engine.PaintAt> = []
+    let used: Vec<MarkPlace> = []
+    for k in from.0..std.num.min(texts.len(),to.0+1) {
+        let i = texts[k].node
+        let len = w.draft.decl.text_len[i].to_u64()
+        let a = if k == from.0 { from.1 } else { 0 }
+        let b = if k == to.0 { std.num.min(to.1,len) } else { len }
+        if a >= b { continue }
+        let group = w.draft.decl.parent[i]
+        let (id,over) = (w.draft.decl.id[i],w.draft.decl.id[group.to_u64()])
+        let (.Some(own),.Some(outer)) = (texts[k].at,w.slab.shown.find(over)) else { s.marks.again = true; continue }
+        let words = mark_words(w.draft.decl,i).clone()
+        let r = w.slab.shown.presented[own]
+        let o = w.slab.shown.presented[outer]
+        let l = mark_lines(mut w.draft,i,r,words)
+        used.push(MarkPlace { id, over, at: ui.Rect.new(r.x-o.x,r.y-o.y,r.w,r.h) })
+        for n in 0..l.lines.len() {
+            let (x0,x1) = l.lines[n]
+            let (c,e) = (std.num.max(a,x0),std.num.min(b,x1))
+            if c >= e { continue }
+            let left = l.shift(w.draft.measure_text(words[x0..x1],l.face))
+            let x = left+w.draft.measure_text(words[x0..c],l.face)
+            let wide = w.draft.measure_text(words[x0..e],l.face)-w.draft.measure_text(words[x0..c],l.face)
+            let at = ui.Rect.new(r.x-o.x+x,r.y-o.y+l.top+l.pitch*n.to_f32(),wide,l.pitch)
+            made.push(ui.engine.PaintAt { node: group, mark: ui.PaintRect { at, fill } })
+        }
+    }
+    s.marks.used = move used
+    s.keep_rows(w.draft.decl,w.slab.shown,texts,area)
+    if made.is_empty() { return }
+    // The paints of a window are in the order of their nodes.
+    let all = std.mem.take(mut w.draft.decl.paints)
+    for m in made { all.push(m) }
+    let least = made[0].node.to_u64()
+    for m in made { least = std.num.min(least,m.node.to_u64()) }
+    let sorted: Vec<ui.engine.PaintAt> = []
+    all.sort_by { a, b => if a.node < b.node { .Less } else if a.node > b.node { .Greater } else { .Equal } }
+    for m in all { sorted.push(m) }
+    w.draft.decl.paints = move sorted
+    w.draft.memo_edit(least)
+}
+
+/// What stands between two texts when they are copied.
+priv fn between(d: ui.engine.Decl, shown: ui.engine.Shown, a: u64, b: u64, area: u64) -> str {
+    let (.Some(i),.Some(j)) = (shown.find(d.id[a]),shown.find(d.id[b])) else { return "\n" }
+    let (p,q) = (shown.presented[i],shown.presented[j])
+    let gap = q.y-p.y-p.h
+    let one = paragraph_of(d,a,area) == paragraph_of(d,b,area)
+    if gap < -std.num.min(p.h,q.h)/2.0 { return if one { "" } else if q.x-p.x-p.w > 10.0 { "\t" } else { " " } }
+    if one {
+        let words = mark_words(d,a)
+        // A line that ends without a space, well before the edge, ended with a line break.
+        if words.ends_with(" ") || d.font[a].effective_pt() <= 0.0 { return "" }
+        let wide = shown.presented[shown.find(d.id[paragraph_of(d,a,area)]) ?? i].w
+        if laid_width(d,a) <= wide*0.8 { return "\n" }
+        return if d.min_w[paragraph_of(d,a,area)] == ONE_PARAGRAPH_BARE { " " } else { "" }
+    }
+    // Empty lines of code have no text of their own.
+    if d.font[a].face == ui.FACE_MONO && d.font[b].face == ui.FACE_MONO { return "\n".repeat(1+std.num.max(0.0,gap/std.num.max(q.h,1.0)+0.3).to_u64()) }
+    if gap >= 9.0 { "\n\n" } else { "\n" }
+}
+
+/// About how wide a line is, for telling a full line from a short one.
+priv fn laid_width(d: ui.engine.Decl, i: u64) -> f32 { mark_words(d,i).char_count().to_f32()*d.font[i].effective_pt()*0.5 }
+
+priv fn State.keep_rows(mut s: State, d: ui.engine.Decl, shown: ui.engine.Shown, texts: Vec<MarkText>, area: u64) {
+    if !(d.kind[area] is .List { .. }) { return }
+    let k: u64 = 0
+    while k < texts.len() {
+        let row = texts[k].row
+        let own: Vec<(ui.Id,str,str)> = []
+        while k < texts.len() && texts[k].row == row {
+            let i = texts[k].node
+            own.push((d.id[i],mark_words(d,i),if own.is_empty() { "\n\n" } else { between(d,shown,texts[k-1].node,i,area) }))
+            k += 1
+        }
+        let found = false
+        let part = {
+            let feed: view Feed = if s.marks_helper() { s.helper[0].feed } else { s.feed }
+            row < feed.rows.len() && feed.far_blocks(row).any({ h => h > 0.0 })
+        }
+        for one in mut s.marks.rows { if one.row == row { if part { one.merge(own) } else { one.texts = own.clone() }; found = true; break } }
+        if !found { s.marks.rows.push(MarkedRow { row, texts: move own }) }
+    }
+}
+
+/// The selected words, as they are read.
+fn State.marked_words(s: State, w: ui.Scene<Msg>) -> str {
+    if !s.marks.on { return "" }
+    let d = w.slab.v.decl
+    let .Some(area) = w.slab.shown.find(s.marks.scope) else { return "" }
+    let texts = mark_texts(d,w.slab.v.msgs,w.slab.shown,area)
+    let out = ""
+    if !(d.kind[area] is .List { .. }) {
+        let .Some((from,to)) = s.marks.span(d,texts) else { return "" }
+        for k in from.0..std.num.min(texts.len(),to.0+1) {
+            let words = mark_words(d,texts[k].node)
+            let a = if k == from.0 { std.num.min(from.1,words.len()) } else { 0 }
+            let b = if k == to.0 { std.num.min(to.1,words.len()) } else { words.len() }
+            if k > from.0 { out.push(between(d,w.slab.shown,texts[k-1].node,texts[k].node,area)) }
+            out.push(words[a..std.num.max(a,b)])
+        }
+        return trimmed_marks(out)
+    }
+    // The ends of the selection, wherever they are in the chat.
+    let feed: view Feed = if s.marks_helper() { s.helper[0].feed } else { s.feed }
+    let first = if s.spot_before(s.marks.head.0,s.marks.low) { s.marks.head.0 } else { s.marks.low }
+    let last = if s.spot_before(s.marks.head.1,s.marks.high) { s.marks.high } else { s.marks.head.1 }
+    for row in first.row..std.num.min(last.row,feed.rows.len()-std.num.min(feed.rows.len(),1))+1 {
+        let kept: Option<u64> = .None
+        for k in 0..s.marks.rows.len() { if s.marks.rows[k].row == row { kept = .Some(k) } }
+        let .Some(k) = kept else {
+            // Never seen: a jump to the end went past it.
+            if row < feed.rows.len() && !feed.rows[row].hidden && !feed.rows[row].is_step() && feed.rows[row].text != "" { out.push("\n\n"); out.push(feed.rows[row].text) }
+            continue
+        }
+        let on = row > first.row || first.id.is_none()
+        for (id,words,join) in s.marks.rows[k].texts {
+            let a: u64 = 0
+            let fresh = false
+            if !on { if id != first.id { continue }; on = true; fresh = true; a = std.num.min(first.at,words.len()) }
+            let ends = row == last.row && id == last.id
+            let b = if ends { std.num.min(last.at,words.len()) } else { words.len() }
+            if !fresh { out.push(join) }
+            out.push(words[a..std.num.max(a,b)])
+            if ends { return trimmed_marks(out) }
+        }
+    }
+    trimmed_marks(out)
+}
+
+priv fn trimmed_marks(text: str) -> str {
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) == '\n' { from += 1 }
+    text[from..].clone()
+}
+
+/// The only lists with words are the chats: that of the page, and that of a helper beside it.
+priv fn State.marks_helper(s: State) -> bool {
+    !s.helper.is_empty() && s.marks.scope != in_window("shell").child("main").child("chat").child("feed").child("transcript")
+}
+
+/// Whether one place of a chat is before another.
+priv fn State.spot_before(s: State, a: MarkSpot, b: MarkSpot) -> bool {
+    if a.row != b.row { return a.row < b.row }
+    if a.id == b.id { return a.at < b.at }
+    for one in s.marks.rows { if one.row == a.row { for (id,_,_) in one.texts { if id == a.id { return true }; if id == b.id { return false } } } }
+    false
+}
+
+/// Scrolls while the pointer is held at the edge of what scrolls.
+priv fn State.pull_page(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    if s.marks.scope.is_none() || !s.marks.on { return false }
+    let .Some(i) = w.slab.shown.find(s.marks.scope) else { return false }
+    let kind = w.slab.shown.kind[i]
+    if !(kind is .Scroll | .List { .. }) { return false }
+    let r = w.slab.shown.presented[i]
+    let y = s.marks.now.1
+    let over = if y < r.y+PULL_EDGE { y-r.y-PULL_EDGE } else if y > r.y+r.h-PULL_EDGE { y-r.y-r.h+PULL_EDGE } else { 0.0 }
+    // Words that are written meanwhile must not pull the page away.
+    if kind is .List { .. } {
+        for h in mut s.helper { h.feed.follow = false }
+        s.feed.follow = false
+    }
+    if over == 0.0 { return false }
+    let step = std.num.clamp(over*0.5,-30.0,30.0)
+    if kind is .List { .. } {
+        if s.marks_helper() { s.helper[0].feed.pan(step) } else { s.feed.pan(step) }
+        s.marks.again = true
+        return true
+    }
+    let (x,back) = (w.eph.pointer_x,w.eph.pointer_y)
+    let need = ui.on_pan(mut w,std.num.clamp(x,r.x+1.0,r.right()-1.0),std.num.clamp(y,r.y+1.0,r.bottom()-1.0),-step)
+    w.eph.pointer_x = x
+    w.eph.pointer_y = back
+    if !(need is .Idle) { s.marks.again = true }
+    true
+}
+
+/// Whether the loop must go on without an event, because a held pointer scrolls the page.
+fn Marks.waits(m: Marks) -> bool { m.again || m.ending || m.pressed.is_some() }
+
+/// The pointer is a beam over words that can be selected.
+fn State.beam(mut s: State, w: ui.Scene<Msg>, mut win: ui.Window) needs { ui.WindowHost } {
+    let at = (w.eph.pointer_x,w.eph.pointer_y)
+    let on = s.marks.held && (s.marks.on || !s.marks.field.is_none() || s.marks.writing)
+    if !on && !w.eph.hover.is_none() && w.slab.shown.find(w.eph.hover) is .Some(top) && top < w.slab.v.decl.len() {
+        let d = w.slab.v.decl
+        if ui.engine.field_flags(d,top).1 { on = true }
+        else if d.msg[top].is_none() {
+            for i in top..d.end[top].to_u64() { if d.kind[i] is .Text && d.msg[i].is_none() && d.text_len[i] > 0 && visible_at(w,i,at) { on = true; break } }
+        }
+    }
+    if on == s.marks.beam { return }
+    s.marks.beam = on
+    let _ = win.set_cursor(if on { .Text } else { .Default })
+}

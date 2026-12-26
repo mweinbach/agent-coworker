@@ -19,6 +19,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         sheet_question(s,mut v,p)
         sheet_macro_layer(s,mut v,p)
         opening_notice(s,mut v,p)
+        mark_keys(s,mut v)
     }
 }
 

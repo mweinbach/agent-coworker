@@ -39,7 +39,7 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
     let lines = set_lines(mut v,spans,[],t,width)
     if lines.len() > SET_LINES { passage(mut v,key,text,t); return }
     let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face), text_trim: .Cap, skip_text_measure: true })
-    v.col(key,ui.Box {}) { mut v =>
+    v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
         for i in 0..lines.len() {
             let words = if lines[i].is_empty() { " " } else { text[lines[i][0].from..lines[i][lines[i].len()-1].to].clone() }
             v.text_box("$i",words,.Fill,.Fixed { pt: t.height },style)
@@ -152,7 +152,7 @@ fn flow(s: State, mut v: ui.View<Msg>, p: Paint, key: str, spans: Vec<Span>, t: 
     }
     let drawn = s.drawn_math(spans)
     let lines = set_lines(mut v,spans,drawn,t,width)
-    v.col(key,ui.Box {}) { mut v =>
+    v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
         for i in 0..lines.len() {
             v.row_ix(i,ui.Box { h: .Fixed { pt: line_height(lines[i],drawn,t) }, align: .Center }) { mut v =>
                 for j in 0..lines[i].len() {

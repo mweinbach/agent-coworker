@@ -8,6 +8,7 @@ fn decision_card(s: State, d: Decision, mut v: ui.View<Msg>, page: Paint, width:
     v.col("decision",ui.Box { max_w: 768.0, style, gap: 10.0, pad: ui.Insets.xy(16.0,13.0) }) { mut v =>
         if !d.asks.is_empty() { ask_body(s,d,mut v,p,room) } else { approval_body(s,d,mut v,p,room) }
     }
+    takes_marks(mut v)
 }
 
 /// The title, the word in the badge, and its colour.

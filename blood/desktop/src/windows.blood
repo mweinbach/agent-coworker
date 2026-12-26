@@ -319,10 +319,16 @@ priv fn State.pause(s: State) -> u64 {
 priv fn State.usual_pause(s: State) -> u64 {
     if s.slides.show.kind != .Off { if s.slides.show.drawing { 2 } else { 12 } }
     else if s.slides_owed() { 5 }
+    else if s.marks.waits() { 8 }
     else if s.pdf.is_busy() || s.text_is_busy() { 8 }
     else if !(s.sheet.drag is .None) { 16 }
     else if s.sheet.opening.is_some() || s.word.has_work || s.word_busy() || s.browser.busy || s.live.waits() || (!s.helper.is_empty() && s.helper[0].live.waits()) || s.shots.waits() { 24 }
     else if s.link is .Offline { 750 } else if s.running != "" || s.waiting || (!s.helper.is_empty() && s.helper[0].running != "") { 16 } else { 70 }
+}
+
+priv fn AllWindows.show_marks(mut d: AllWindows, id: u64, mut w: ui.Scene<Msg>) {
+    if id == 0 { d.main.show_marks(mut w); return }
+    for s in mut d.small { if s.chrome.window == id { s.show_marks(mut w) } }
 }
 
 /// Declares the windows that are open.
@@ -409,6 +415,7 @@ fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.Win
                 let id = r.slot_id(slot)
                 if r.take_slot(slot) is .Some(lent) {
                     draw_window(id,d,mut lent.session.scene.draft)
+                    d.show_marks(id,mut lent.session.scene)
                     r.restore_slot(slot,move lent)
                 }
                 pump = r.after_draw()

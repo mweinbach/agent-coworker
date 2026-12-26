@@ -3,6 +3,7 @@ namespace desktop
 
 const DRAFT_LINE: f32 = 23.0
 const DRAFT_LINES: u64 = 8
+const DRAFT_SIDE: f32 = 19.0
 
 /// `pane` is the width of the conversation and `width` is what the composer may take.
 fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, width: f32) {
@@ -121,11 +122,10 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, widt
     let before = std.text.count(s.previous_lines,"\n")
     let after = std.text.count(s.following_lines,"\n")
     let total = before+1+after
-    let from = if total <= DRAFT_LINES { 0 } else { std.num.min(before-std.num.min(before,DRAFT_LINES/2),total-DRAFT_LINES) }
-    let end = std.num.min(total,from+DRAFT_LINES)
+    let (from,end) = draft_window(before,total)
     let least: u64 = if landing { 2 } else { 1 }
     let tall = std.num.max(end-from,least).to_f32()*DRAFT_LINE+14.0+if total > DRAFT_LINES { 24.0 } else { 0.0 }
-    let side: f32 = 19.0
+    let side = DRAFT_SIDE
     let inset = ui.Insets.xy(side,0.0)
     v.spacer("top",.Fill,.Fixed { pt: 6.0 })
     if total > DRAFT_LINES {
@@ -138,7 +138,7 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, widt
         let at = line_start(s.previous_lines,from)
         for n in from..before {
             let stop = std.text.find_from(s.previous_lines,"\n",at) ?? s.previous_lines.len()
-            other_line(mut v,p,n,s.previous_lines[at..stop],inset)
+            other_line(s,mut v,p,n,at,s.previous_lines[at..stop],inset)
             at = stop+1
         }
     }
@@ -150,6 +150,7 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, widt
     if v.measure_text(hint,font(15.0,0)) > width-2.0*side-4.0 { hint = s.draft_hint(landing,true) }
     v.text_field("draft",hint,s.draft,ui.FieldSpec { h: .Fixed { pt: DRAFT_LINE }, style: ink, font: .Some(font(15.0,0)) },Msg.Draft)
     v.on_key(.Enter,ui.Mods { shift: true },.InsertLine)
+    draft_mark_keys(s,mut v)
     // The field itself would turn the line breaks of the clipboard into spaces.
     v.on_key(.Char { ch: 'v' },ui.Mods { cmd: true },.PasteLines)
     v.on_key(.Char { ch: 'v' },ui.Mods { cmd: true, shift: true },.PasteLines)
@@ -166,15 +167,16 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, widt
         }
         if ready { v.on_key(.Enter,ui.Mods {},.Send) }
     }
-    if s.previous_lines != "" && s.draft.selection.start() == 0 && s.draft.selection.end() == 0 { v.on_key(.Backspace,ui.Mods {},.JoinLine) }
+    if s.across.is_none() && s.previous_lines != "" && s.draft.selection.start() == 0 && s.draft.selection.end() == 0 { v.on_key(.Backspace,ui.Mods {},.JoinLine) }
     let at: u64 = 1
     for n in before+1..end {
         let stop = std.text.find_from(s.following_lines,"\n",at) ?? s.following_lines.len()
-        other_line(mut v,p,n,s.following_lines[at..stop],inset)
+        other_line(s,mut v,p,n,s.previous_lines.len()+s.draft.value.len()+at,s.following_lines[at..stop],inset)
         at = stop+1
     }
     for k in end-from..std.num.max(end-from,least) {
-        v.row("empty-$k",ui.Box { h: .Fixed { pt: DRAFT_LINE }, pad: inset }) { mut v => v.on_click(.Chat(.Focus)) }
+        v.row("empty-$k",ui.Box { h: .Fixed { pt: DRAFT_LINE }, pad: inset }) { mut _v => }
+        takes_draft_marks(mut v)
         v.decorative()
     }
     v.spacer("under",.Fill,.Fixed { pt: 8.0 })
@@ -187,12 +189,13 @@ priv fn line_start(text: str, n: u64) -> u64 {
     at
 }
 
-/// A line that is not in the field now. A click edits it.
-priv fn other_line(mut v: ui.View<Msg>, p: Paint, n: u64, text: str, inset: ui.Insets) {
+/// A line that is not in the field now. It begins at byte `at` of the message, and a click edits it.
+priv fn other_line(s: State, mut v: ui.View<Msg>, p: Paint, n: u64, at: u64, text: str, inset: ui.Insets) {
     v.row("line-$n",ui.Box { h: .Fixed { pt: DRAFT_LINE }, align: .Center, pad: inset }) { mut v =>
-        v.on_click(.Chat(.EditLine(n)))
+        draft_mark(s,mut v,p,at,text,inset.left)
         caption(mut v,"text",shorten(text,400),p.text,15.0,0,true)
     }
+    takes_draft_marks(mut v)
     if text == "" { v.decorative() }
 }
 

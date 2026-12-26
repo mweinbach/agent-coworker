@@ -161,7 +161,7 @@ struct SheetView {
 }
 
 /// A field's default can't be a tuple.
-priv fn origin() -> (f32,f32) { (0.0,0.0) }
+fn origin() -> (f32,f32) { (0.0,0.0) }
 
 fn SheetView.is_open(v: SheetView) -> bool { !v.file.is_empty() }
 

@@ -37,6 +37,7 @@ fn setup_dialog(s: State, mut v: ui.View<Msg>, page: Paint) {
             }
             setup_footer(s,mut v,p)
         }
+        takes_marks(mut v)
     }
 }
 

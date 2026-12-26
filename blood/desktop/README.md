@@ -259,6 +259,9 @@ resolved attempt. The button requires tools and a server that advertised
   composer. Pick a folder with **Add project folder…** or open **Chats** to
   return to quick conversations. Open the palette for File commands, recent
   projects and chat actions.
+* While a turn works through a plan, a slim bar above the message box names the
+  current step and counts the finished ones. Click it to see them all. It goes when
+  the turn ends. The **Context** tab keeps the plan.
 * The sidebar lists pinned chats, projects, their sections and chats, and those that
   need an answer. Drag its edge to make it 210 to 420 points wide. Narrow windows open
   it as a drawer. The palette and the search lie over the window and take the arrow keys and Enter.

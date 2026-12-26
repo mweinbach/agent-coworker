@@ -1,0 +1,43 @@
+namespace desktop
+
+test "the plan of a running turn stands above the composer and not in the transcript" {
+    let s = fixture("chat-plan")
+    let steps = s.live_plan()
+    assert steps.len() == 5 && steps[0].status == "completed" && steps[1].status == "in_progress" && steps[4].status == "pending"
+    for row in s.feed.rows { assert !(row.role is .Checklist) || row.hidden }
+    // The plan no longer parts the steps before it from those after it.
+    assert s.feed.rows[3].head == 1 && s.feed.rows[1].group.count == 2
+    s.feed.regroup()
+    for row in s.feed.rows { assert !(row.role is .Checklist) || row.hidden }
+    assert s.feed.rows[3].head == 1
+}
+
+test "the plan goes with its turn and does not come back with the next one" {
+    let s = fixture("chat-plan")
+    s.running = ""
+    assert s.live_plan().is_empty()
+    s.running = "b"
+    assert s.live_plan().is_empty()
+    s.running = "a"
+    assert s.live_plan().len() == 5
+}
+
+priv fn todo(status: str) -> Todo { Todo { status: status.clone(), words: "x" } }
+
+test "the plan names the step it is at" {
+    assert plan_step([todo("completed"),todo("pending"),todo("in_progress")]) == .Some(2)
+    assert plan_step([todo("completed"),todo("pending")]) == .Some(1)
+    assert plan_step([todo("completed")]).is_none()
+}
+
+test "a press opens the plan to all its steps, and the next one closes it" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("chat-plan")
+        let d = ChatWindow.new(mut s)
+        assert d.says("Read Research markdown notes") && !d.says("Summarize everything")
+        assert d.press(mut s,"Read Research markdown notes, 1 of 5 steps done")
+        assert s.chat.plan_open && d.says("Summarize everything")
+        assert d.press(mut s,"Plan, 1 of 5 steps done")
+        assert !s.chat.plan_open
+    }
+}

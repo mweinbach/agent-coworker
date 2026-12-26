@@ -9,6 +9,7 @@ fn chat(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let inset: f32 = if width < 520.0 { 12.0 } else { 24.0 }
     v.col("chat",ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets { left: inset, right: inset, bottom: 10.0 } }) { mut v =>
         conversation(s,mut v,p,width-2.0*inset)
+        plan_bar(s,mut v,p,std.num.min(768.0,width-2.0*inset))
         if s.prompt is .Some(d) { decision_card(s,d,mut v,p,std.num.min(768.0,width-2.0*inset)) }
         composer(s,mut v,p,false,width,width-2.0*inset)
     }

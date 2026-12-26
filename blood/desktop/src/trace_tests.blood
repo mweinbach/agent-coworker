@@ -58,6 +58,15 @@ test "a failed step opens its group, and a press closes it again" {
     assert s.feed.rows[at].step is .Some(step) && step.detail is .Some(d) && d.command.starts_with("ls -R") && d.output.starts_with("before")
 }
 
+test "a step that its turn ended without says stopped, and only the active turn runs" {
+    let f = Feed {}
+    let step = r#"{"type":"toolCall","toolName":"bash","state":"running","args":{"command":"sleep 9"}"#
+    let thread = std.json.Value.parse("{\"turns\":[{\"id\":\"cut\",\"status\":\"interrupted\",\"items\":[$step,\"id\":\"a\"}]},{\"id\":\"now\",\"status\":\"inProgress\",\"items\":[$step,\"id\":\"b\"}]}]}") ?? .Null
+    assert f.load(thread) == "now" && f.rows.len() == 2
+    assert f.rows[0].step is .Some(cut) && cut.state == .Stopped && cut.verb() == "Stopped"
+    assert f.rows[1].step is .Some(now) && now.state == .Running
+}
+
 test "an error can send its question again once" {
     let s = State { active: "thread", link: .Open }
     s.feed.record("a","q",.User,"You","Fix it","",true)

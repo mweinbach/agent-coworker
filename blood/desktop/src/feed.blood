@@ -172,12 +172,25 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
 fn Feed.load(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value = .Null) -> str {
     f.loading = true
     let active = f.load_rows(thread,snapshot)
+    f.stop_steps(active)
     f.stamp(snapshot)
     f.loading = false
     f.turn = active.clone()
     f.turn_began = 0
     f.regroup()
     active
+}
+
+/// Nothing runs any more outside the active turn, though a turn that was cut off never said so of its steps.
+priv fn Feed.stop_steps(mut f: Feed, active: str) {
+    for i in 0..f.rows.len() {
+        if f.rows[i].turn == active { continue }
+        if f.rows[i].step is .Some(step) && step.state is .Running | .Waiting {
+            let ended = step.clone()
+            ended.state = .Stopped
+            f.rows[i].step = .Some(move ended)
+        }
+    }
 }
 
 priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value) -> str {

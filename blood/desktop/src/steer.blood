@@ -14,23 +14,30 @@ fn State.steer(mut s: State) {
     if !s.can_steer() { return }
     if !s.references.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
     let text = s.draft_text()
+    let refs = s.references.clone()
+    if !s.steer_with(text,refs) { return }
+    s.references.clear()
+    s.set_draft("")
+}
+
+fn State.steer_with(mut s: State, text: str, refs: Vec<Mention>) -> bool {
+    if s.running == "" || s.active == "" || s.link != .Open || s.usage.stopped() || s.chat.steers.len() >= 64 { return false }
     let tag = "desktop-${s.launch}-steer-${s.serial + 1}"
     let o = std.json.object()
     o.push("threadId",loose.text(s.active))
     o.push("turnId",loose.text(s.running))
     o.push("clientMessageId",loose.text(tag))
-    o.push("input",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(with_mentions(text,s.references)))])]))
-    if !s.references.is_empty() {
-        let refs: Vec<std.json.Value> = []
-        for m in s.references { refs.push(loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))])) }
-        o.push("references",loose.list(refs))
+    o.push("input",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(with_mentions(text,refs)))])]))
+    if !refs.is_empty() {
+        let named: Vec<std.json.Value> = []
+        for m in refs { named.push(loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))])) }
+        o.push("references",loose.list(named))
     }
     let thread = s.active.clone()
-    if !s.issue("turn/steer",o.finish(),thread,tag) { return }
-    s.chat.steers.push(Steer { tag, turn: s.running.clone(), text, refs: s.references.clone() })
+    if !s.issue("turn/steer",o.finish(),thread,tag) { return false }
+    s.chat.steers.push(Steer { tag, turn: s.running.clone(), text: text.clone(), refs: refs.clone() })
     s.chat.unsent = .None
-    s.references.clear()
-    s.set_draft("")
+    true
 }
 
 fn State.steer_accepted(mut s: State, tag: str) {

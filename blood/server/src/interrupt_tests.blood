@@ -1,0 +1,28 @@
+namespace server
+
+priv fn test_session() -> harness.Home {
+    harness.Home { cwd: "", root: "", provider: .Openai, model: "offline" }
+}
+
+test "interrupt is targeted, immediate and idempotent across initialized peers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
+        let registry = Clients {}
+        let home = test_session()
+        let peer = Peer { initialized: true, ready: true }
+        let start = r#"{"id":1,"method":"turn/interrupt","params":{"threadId":"thread"}}"#
+        let stale = r#"{"id":2,"method":"turn/interrupt","params":{"threadId":"thread","turnId":"previous"}}"#
+        let exact = r#"{"id":3,"method":"turn/interrupt","params":{"threadId":"thread","turnId":"this"}}"#
+        assert dispatch(home,mut peer,start,mut registry)[0].contains(r#""interrupted":false"#)
+        registry.live.insert("thread",Active { id: "this" })
+        registry.live.insert("other",Active { id: "that" })
+        assert dispatch(home,mut peer,stale,mut registry)[0].contains(r#""interrupted":false"#)
+        assert dispatch(home,mut peer,exact,mut registry)[0].contains(r#""interrupted":true"#)
+        assert dispatch(home,mut peer,exact,mut registry)[0].contains(r#""interrupted":false"#)
+        assert registry.live.get_cloned("other") is .Some(o) && !o.interrupted
+        registry.live.insert("thread",Active { id: "next" })
+        assert dispatch(home,mut peer,exact,mut registry)[0].contains(r#""interrupted":false"#)
+        assert dispatch(home,mut peer,start,mut registry)[0].contains(r#""interrupted":true"#)
+        let .Some(before) = registry.live.get_cloned("thread") else { assert false; return }
+        assert before.id == "next" && before.interrupted
+    }
+}

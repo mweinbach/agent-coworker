@@ -1,0 +1,295 @@
+/// What Claude Code, Antigravity and Codex may do with tools of their own.
+///
+/// Those tools run as the user, outside of Cowork's sandbox. So each request is held to the paths, the network and the
+/// policy of the turn before anybody is asked, and again after the answer, when a folder can have become a link.
+///
+/// Different from Rust on purpose:
+/// - What Cowork's own tools do without asking needs no question here either: reading, searching, the todo list. Writing
+///   asks as it does there.
+/// - Rust reads shell commands and allows those with `--yolo` that it understands. No reader of a shell's language can
+///   replace a sandbox. So Claude Code gets Cowork's `bash` in place of its own when the policy restricts commands. A
+///   command that can only run outside of the sandbox needs a person's answer, and is refused with `--yolo`.
+/// - Codex may not add a writable folder that the turn doesn't have.
+namespace harness
+
+@derive(Copy,Eq)
+priv enum NativeKind { Read, Search, Write, Shell, ShellControl, WebSearch, Mcp, Subagent, Skill, AskUser, Session }
+
+@derive(Copy)
+priv enum NativeAnswer { Allowed, Ask }
+
+priv struct NativeCall { name: str, kind: NativeKind, input: std.json.Value, paths: Vec<str> = [], title: str = "" }
+
+priv const FILE_KEYS: [str; 18] = [
+    "file_path","filePath","notebook_path","notebookPath","path","Path","TargetFile","AbsolutePath","DirectoryPath","SearchDirectory","SearchPath",
+    "directory","dir","dir_path","directory_path","search_path","target","file",
+]
+priv const COMMAND_KEYS: [str; 5] = ["command","CommandLine","cmd","script","Input"]
+priv const MAX_SHOWN: u64 = 4_000
+
+fn native_approves(ctx: tool_core.Context, method: str, params: std.json.Value) -> bool needs { tool_core.Host, std.sys.Fs } {
+    if tool_core.Host.cancelled() || tool_core.Host.before("native tool").is_err() { return false }
+    match (try native_review(ctx,method,params,true)) {
+        .Err(_) | .Ok(false) => return false
+        .Ok(true) => {}
+    }
+    // The question can have taken hours.
+    !tool_core.Host.cancelled() && (try native_review(ctx,method,params,false)) == .Ok(true)
+}
+
+/// True if it may go ahead. With `asks` the user has been asked, if that is needed.
+priv fn native_review(ctx: tool_core.Context, method: str, params: std.json.Value, asks: bool) -> bool needs { tool_core.Host, std.sys.Fs } fails { tool_core.Error } {
+    match method {
+        "item/commandExecution/requestApproval" => codex_command(ctx,params,asks)?
+        "item/fileChange/requestApproval" => codex_change(ctx,params,asks)?
+        "claude/can_use_tool" => native_call(ctx,claude_call(params)?,asks)?
+        "session/request_permission" => native_call(ctx,acp_call(params)?,asks)?
+        _ => fail tool_core.error("Unknown approval request.")
+    }
+}
+
+/// Whether nothing may be done outside of the sandbox, whoever says yes.
+priv fn is_held(ctx: tool_core.Context) -> bool { ctx.read_only || !ctx.targets.is_empty() || ctx.policy.is_final(ctx.strictness) || (ctx.strictness.require_backend && ctx.policy.restricts()) }
+
+priv fn first_word(v: std.json.Value, keys: [str]) -> str {
+    for k in keys { if loose.string_at(v,k) is .Some(s) && s.trim() != "" { return s.clone() } }
+    ""
+}
+
+/// One line for the question. Nothing is left out without saying so.
+priv fn shown_words(text: str) -> str {
+    let count = std.text.char_count(text)
+    if count <= MAX_SHOWN { return text.trim().clone() }
+    "${text[..text.floor_char_boundary(MAX_SHOWN)]}… ($count characters)"
+}
+
+priv fn agree(ctx: tool_core.Context, asks: bool, command: str, category: Option<str>, detail: str) -> bool needs { tool_core.Host } {
+    if !asks || ctx.strictness.yolo { return true }
+    tool_core.Host.approve(tool_core.Approval { command: shown_words(command), reason: "requires_manual_review", category: category.clone(), detail: .Some(detail.clone()), cwd: ctx.cwd.clone() })
+}
+
+priv fn codex_command(ctx: tool_core.Context, params: std.json.Value, asks: bool) -> bool needs { tool_core.Host } fails { tool_core.Error } {
+    if is_held(ctx) { fail tool_core.error("This turn's commands can't leave the sandbox.") }
+    let command = loose.string_at(params,"command") ?? ""
+    if command == "" {
+        let words: Vec<str> = []
+        for v in loose.items_of(loose.value_at(params,"command") ?? .Null) { if v.as_str() is .Some(w) { words.push(w) } }
+        command = std.text.join(words," ")
+    }
+    let reason = loose.string_at(params,"reason") ?? ""
+    agree(ctx,asks,if command == "" { "Codex command" } else { command },.None,if reason == "" { "Codex wants to run this outside of its sandbox." } else { shown_words(reason) })
+}
+
+priv fn codex_change(ctx: tool_core.Context, params: std.json.Value, asks: bool) -> bool needs { tool_core.Host, std.sys.Fs } fails { tool_core.Error } {
+    if ctx.read_only || ctx.policy is .ReadOnly { .. } { fail tool_core.error("This session is running in read-only mode.") }
+    let root = loose.string_at(params,"grantRoot") ?? ""
+    let place = tool_files.write_path(ctx,if root == "" { ctx.cwd } else { root })?
+    agree(ctx,asks,"apply_patch $place",.Some("filesystem"),"Modify files in $place")
+}
+
+priv fn claude_call(params: std.json.Value) -> NativeCall fails { tool_core.Error } {
+    let name = first_word(params,["tool_name","toolName","name"]).trim().clone()
+    let input = loose.value_at(params,"input") ?? loose.object([])
+    let paths: Vec<str> = []
+    for key in ["blocked_path","blockedPath"] { if loose.string_at(params,key) is .Some(p) && p != "" { paths.push(p.clone()) } }
+    let .Some(kind) = kind_of(name,"") else { fail tool_core.error("Cowork doesn't know the tool '$name'.") }
+    NativeCall { name, kind, input, paths }
+}
+
+priv fn acp_call(params: std.json.Value) -> NativeCall fails { tool_core.Error } {
+    let call = loose.value_at(params,"toolCall") ?? loose.object([])
+    let sort = first_word(call,["kind"])
+    let title = first_word(call,["title"])
+    let name = first_word(call,["toolName","tool_name","name"])
+    if name == "" { name = first_word(params,["toolName","tool_name","name"]) }
+    let input = loose.value_at(call,"rawInput") ?? loose.value_at(call,"input") ?? loose.value_at(call,"arguments") ?? loose.object([])
+    let paths: Vec<str> = []
+    for place in loose.items_of(loose.value_at(call,"locations") ?? .Null) {
+        let path = place.as_str() ?? first_word(place,["path","uri"])
+        if path == "" { fail tool_core.error("A location has no path.") }
+        paths.push(if path.starts_with("file://") { path[7..].clone() } else { path })
+    }
+    let known = kind_of(name,sort)
+    // A title is for people and can say anything, so it only counts when it can't make the call look harmless.
+    let .Some(kind) = known else { fail tool_core.error("Cowork doesn't know the tool '${if name == "" { title } else { name }}'.") }
+    NativeCall { name: if name == "" { sort } else { name }, kind, input, paths, title }
+}
+
+/// The kind that the protocol gives wins over a name that sounds harmless.
+priv fn kind_of(name: str, sort: str) -> Option<NativeKind> {
+    let n = std.text.ascii_lower_str(name.trim())
+    let k = std.text.ascii_lower_str(sort.trim())
+    match k {
+        "execute" => return .Some(if n == "command_status" { .ShellControl } else { .Shell })
+        "edit" | "delete" | "move" => return .Some(.Write)
+        "fetch" => return if n is "websearch" | "web_search" | "search_web" { .Some(.WebSearch) } else { .None }
+        _ => {}
+    }
+    if n.starts_with("mcp_") { return .Some(.Mcp) }
+    match n {
+        "bash" | "shell" | "exec" | "execute" | "run_cmd" | "run_command" | "terminal" | "send_command_input" => .Some(.Shell)
+        "bashoutput" | "killbash" | "killshell" | "taskoutput" | "taskstop" | "command_status" => .Some(.ShellControl)
+        "read" | "notebookread" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" => .Some(.Read)
+        "ls" | "glob" | "grep" | "list_dir" | "find_by_name" | "list_files" | "grep_search" | "search_files" => .Some(.Search)
+        "write" | "edit" | "multiedit" | "notebookedit" | "write_file" | "write_to_file" | "create_file" | "edit_file" | "replace_file_content"
+        | "multi_replace_file_content" => .Some(.Write)
+        "websearch" | "web_search" | "search_web" => .Some(.WebSearch)
+        "askuserquestion" | "ask_user" => .Some(.AskUser)
+        "skill" => .Some(.Skill)
+        "task" | "agent" | "spawnagent" | "invoke_subagent" => .Some(.Subagent)
+        "todowrite" | "todoread" | "todo_write" | "enterplanmode" | "exitplanmode" | "taskcreate" | "taskget" | "tasklist" | "taskupdate" | "toolsearch" => .Some(.Session)
+        _ => match k { "read" => .Some(.Read), "search" => .Some(.Search), _ => .None }
+    }
+}
+
+priv fn NativeCall.named(c: NativeCall, what: str) -> str { if what == "" { c.name.clone() } else { "${c.name} $what" } }
+
+/// Every path in the call. A field that has none as text is refused, since the tool would read it in its own way.
+priv fn NativeCall.files(c: NativeCall) -> Vec<str> fails { tool_core.Error } {
+    let out = c.paths.clone()
+    for key in FILE_KEYS {
+        let .Some(v) = loose.value_at(c.input,key) else { continue }
+        let .Some(path) = v.as_str() else { fail tool_core.error("$key must be text.") }
+        if path != "" { out.push(path) }
+    }
+    for key in ["paths","files"] { for v in loose.items_of(loose.value_at(c.input,key) ?? .Null) {
+        let .Some(path) = v.as_str() else { fail tool_core.error("$key must have text.") }
+        out.push(path)
+    } }
+    for path in out { if path.starts_with("~") { fail tool_core.error("Write the whole path instead of ~.") } }
+    out
+}
+
+/// Cowork's own search leaves logins out. This one would read them.
+priv fn no_secrets_below(ctx: tool_core.Context, root: str) needs { std.sys.Fs } fails { tool_core.Error } {
+    let flavor = std.path.host_flavor()
+    let base = config.LexicalPath.parse(root,flavor)
+    for hidden in tool_files.hidden_roots(ctx) {
+        if config.LexicalPath.parse(hidden,flavor).is_inside_any_case(base) && (try std.sys.Fs.lstat(hidden)).is_ok() {
+            fail tool_core.error("$root has sign-ins in it that a search would read. Search a folder below it.")
+        }
+    }
+}
+
+priv fn leaves_folder(pattern: str) -> bool {
+    pattern.starts_with("/") || pattern.starts_with("~") || pattern.contains("..") || pattern.contains(":") || pattern.contains("\\") || pattern.contains("{/") || pattern.contains(",/")
+}
+
+priv fn native_call(ctx: tool_core.Context, c: NativeCall, asks: bool) -> bool needs { tool_core.Host, std.sys.Fs } fails { tool_core.Error } {
+    if !c.input.is_object() { fail tool_core.error("The input of '${c.name}' must be an object.") }
+    match c.kind {
+        .Session => true
+        .AskUser => ctx.can_ask
+        .WebSearch => ctx.policy.allows_network()
+        .Skill => {
+            let name = first_word(c.input,["skill","name"])
+            if ctx.allowed_skills is .Some(names) { agent_program.has_name(names,name) } else { true }
+        }
+        .Read => {
+            let files = c.files()?
+            if files.is_empty() { fail tool_core.error("Which file?") }
+            for path in files { let _ = tool_files.read_path(ctx,path)? }
+            true
+        }
+        .Search => {
+            let files = c.files()?
+            if files.is_empty() { files.push(ctx.cwd.clone()) }
+            for path in files { no_secrets_below(ctx,tool_files.read_path(ctx,path)?)? }
+            let is_grep = std.text.ascii_lower_str(c.name).starts_with("grep")
+            for key in ["pattern","Pattern","glob","include","Includes","file_pattern"] {
+                if is_grep && std.text.ascii_lower_str(key) == "pattern" { continue }
+                if loose.string_at(c.input,key) is .Some(p) && leaves_folder(p) { fail tool_core.error("A pattern can't leave the folder. Give the folder as the path.") }
+            }
+            true
+        }
+        .Write => {
+            let files = c.files()?
+            if files.is_empty() { fail tool_core.error("Which file?") }
+            let places: Vec<str> = []
+            for path in files { let place = tool_files.write_path(ctx,path)?; if !places.contains(place) { places.push(place) } }
+            if !asks || ctx.strictness.yolo { return true }
+            for place in places { if !tool_core.Host.approve_file(place,.Some(c.name.clone())) { return false } }
+            true
+        }
+        .Subagent => {
+            // What it does with its tools is asked for as well.
+            if is_held(ctx) { fail tool_core.error("A helper of the program can't be held to this turn's limits.") }
+            true
+        }
+        .Mcp => {
+            if is_held(ctx) || !ctx.policy.allows_network() { fail tool_core.error("A tool of the program's own servers can't be held to this turn's limits.") }
+            if ctx.allowed_mcp_servers is .Some(servers) {
+                let parts = c.name.split("__")
+                if parts.len() < 3 || !agent_program.has_name(servers,parts[1]) { fail tool_core.error("That server isn't allowed in this turn.") }
+            }
+            agree(ctx,asks,c.named(c.input.encode()),.Some("network"),"Use a tool of an MCP server that the program knows")
+        }
+        .ShellControl => !is_held(ctx)
+        .Shell => native_shell(ctx,c,asks)?
+    }
+}
+
+priv fn native_shell(ctx: tool_core.Context, c: NativeCall, asks: bool) -> bool needs { tool_core.Host, std.sys.Fs } fails { tool_core.Error } {
+    if is_held(ctx) { fail tool_core.error("This turn's commands have to stay in Cowork's sandbox.") }
+    let command = first_word(c.input,COMMAND_KEYS)
+    let dir = first_word(c.input,["cwd","Cwd","workdir"])
+    if dir != "" { let _ = tool_files.read_path(ctx,dir)? }
+    if command == "" {
+        // Something that only its title describes, such as the programs that a project brings along.
+        let files = [v.as_str() ?? "" for v in loose.items_of(loose.value_at(c.input,"files") ?? .Null)]
+        if c.title == "" { fail tool_core.error("Which command?") }
+        command = if files.is_empty() { c.title.clone() } else { "${c.title}: ${std.text.join(files,", ")}" }
+        return agree(ctx,asks,command,.None,"It runs outside of Cowork's sandbox.")
+    }
+    if !ctx.policy.restricts() && !shell_tools.matches_ts_approval_patterns(command,std.os.target()) && !(sandbox_core.classify(command,.None,std.os.target()).risk is .Dangerous) { return true }
+    agree(ctx,asks,command,.None,"It runs outside of Cowork's sandbox.")
+}
+
+/// The user's answers in the form that the program expects. Nothing in it means that there was no answer.
+fn native_question(ctx: tool_core.Context, method: str, params: std.json.Value) -> std.json.Value needs { tool_core.Host } {
+    let none = loose.object([("answers",loose.object([]))])
+    if !ctx.can_ask || tool_core.Host.cancelled() { return none }
+    let is_claude = method == "claude/can_use_tool"
+    let asked = loose.items_of(loose.value_at(if is_claude { loose.value_at(params,"input") ?? .Null } else { params },"questions") ?? .Null)
+    if asked.is_empty() || asked.len() > 16 { return none }
+    let answers = std.json.object()
+    let k: u64 = 0
+    // The host takes up to four at a time.
+    while k < asked.len() {
+        let group: Vec<std.json.Value> = []
+        let ids: Vec<(str,str)> = []
+        for i in k..std.num.min(k+4,asked.len()) {
+            let q = asked[i]
+            let words = loose.string_at(q,"question") ?? ""
+            if words.trim() == "" { return none }
+            let id = if is_claude { "q${i+1}" } else { loose.string_at(q,"id") ?? "q${i+1}" }
+            ids.push((id.clone(),if is_claude { words.clone() } else { id.clone() }))
+            let several = loose.value_at(q,"multiSelect") is .Some(on) && on.as_bool() == .Some(true)
+            let o = std.json.object()
+            o.push("id",loose.text(id))
+            o.push("question",loose.text(if several { "$words (You can name several.)" } else { words }))
+            if loose.string_at(q,"header") is .Some(h) { o.push("header",loose.text(h)) }
+            if loose.value_at(q,"isSecret") is .Some(on) && on.as_bool() == .Some(true) { return none }
+            let choices: Vec<std.json.Value> = []
+            for c in loose.items_of(loose.value_at(q,"options") ?? .Null) {
+                let label = loose.string_at(c,"label") ?? ""
+                if label.trim() == "" { continue }
+                let choice = std.json.object()
+                choice.push("label",loose.text(label))
+                if loose.string_at(c,"description") is .Some(d) { choice.push("description",loose.text(d)) }
+                choices.push(choice.finish())
+            }
+            if !choices.is_empty() { o.push("options",loose.list(choices)) }
+            group.push(o.finish())
+        }
+        let .Ok(reply) = tool_core.Host.ask(loose.object([("questions",loose.list(group))])) else { return none }
+        if loose.value_at(reply,"skipped") is .Some(on) && on.as_bool() == .Some(true) { return none }
+        let said = loose.value_at(reply,"answers") ?? .Null
+        for (id,name) in ids {
+            let .Some(answer) = loose.string_at(said,id) else { return none }
+            answers.push(name,if is_claude { loose.text(answer) } else { loose.object([("answers",loose.list([loose.text(answer)]))]) })
+        }
+        k += 4
+    }
+    loose.object([("answers",answers.finish())])
+}

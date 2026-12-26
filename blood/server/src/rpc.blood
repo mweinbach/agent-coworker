@@ -6,9 +6,10 @@ struct Peer {
     watches: Vec<Cursor> = [],
     seen: u64 = 0,
     pending: Option<harness.Job> = .None,
-    active: Option<str> = .None,
-    waiting: Option<str> = .None,
-    response: Option<Result<std.json.Value,protocol.Fault>> = .None,
+    /// The last of [[Clients.said]] that this peer got or was too late for.
+    heard: u64 = 0,
+    /// One of its threads has a running turn.
+    busy: bool = false,
     initialized: bool = false,
     ready: bool = false,
     muted: Vec<str> = [],
@@ -101,6 +102,7 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             let typed = client_request(method,params) catch { e => return [protocol.refuse(.Some(id.clone()), e)] }
             if init {
                 let reply = accept(mut peer,id,typed) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
+                peer.heard = clients.said_last
                 return [reply]
             }
             if typed is .Ping(_) { return [protocol.answer(id,.Ping(Map.new<str,std.json.Value>()))] }
@@ -119,18 +121,15 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
                     return [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.INVALID_REQUEST,
                         "turn/start retry requires the toolRetryLineage client capability."))]
                 }
-                if peer.active is .Some(t) && (t != p.thread_id || p.client_message_id.is_none()) {
-                    return [protocol.refuse(.Some(id.clone()),harness.invalid("This socket already has an active turn."))]
-                }
+                let before = unread_from(home,peer,p.thread_id)
                 let work = harness.reserve(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
-                return activate(mut peer,mut clients,id,work,false)
+                return activate(mut peer,mut clients,id,work,Start { before })
             }
             if typed is .CommandExecute(p) {
-                if peer.http || peer.active.is_some() {
-                    return [protocol.refuse(.Some(id.clone()),harness.invalid("Use an idle WebSocket for slash commands."))]
-                }
+                if peer.http { return [protocol.refuse(.Some(id.clone()),harness.invalid("Use a WebSocket for slash commands."))] }
+                let before = unread_from(home,peer,p.thread_id)
                 let work = harness.reserve_command(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
-                return activate(mut peer,mut clients,id,work,true)
+                return activate(mut peer,mut clients,id,work,Start { before, command: true })
             }
             if typed is .ThreadUnsubscribe(p) {
                 return detach(mut peer,id,p.thread_id,clients)
@@ -166,14 +165,7 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             }
         }
         .Answer { id, answer } => {
-            if id is .Text(key) && !decide(mut clients,peer,key,answer) {
-                // An owner may have a private, non-turn request (for example a child).
-                // A second answer to a turn prompt must never take this fallback.
-                if peer.active.is_none() && peer.waiting == .Some(key.clone()) && peer.response.is_none() {
-                    peer.waiting = .None
-                    peer.response = .Some(answer)
-                }
-            }
+            if id is .Text(key) { let _ = decide(mut clients,peer,key,answer) }
             []
         }
     }
@@ -187,6 +179,11 @@ struct Clients {
     workspaces: Vec<protocol.Workspace> = [],
     live: std.BTreeMap<str,Active> = std.BTreeMap.new(),
     peers: std.BTreeMap<str, Peer> = std.BTreeMap.new(),
+    /// New chats that a model may name, see [[title_worker]].
+    titles: Vec<harness.Naming> = [],
+    said: Vec<Said> = [],
+    said_last: u64 = 0,
+    said_bytes: u64 = 0,
 }
 
 fn post(home: harness.Home, mut clients: Clients, id: str, raw: str) -> Option<str> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
@@ -248,14 +245,23 @@ priv fn synchronous_frames(mut peer: Peer, id: protocol.FrameId, value: protocol
     result
 }
 
-priv fn activate(mut peer: Peer, mut clients: Clients, id: protocol.FrameId, work: harness.Job, command: bool) -> Vec<str> {
+/// Where a peer that doesn't watch the thread yet begins to read, so that it gets all of the new turn and nothing before.
+priv fn unread_from(home: harness.Home, peer: Peer, thread: str) -> u64 needs { harness.Disk } {
+    if peer.watches.any({ w => w.thread == thread }) { return 0 }
+    harness.tail(home,thread) ?? 0
+}
+
+@derive(Copy)
+priv struct Start { before: u64, command: bool = false }
+
+priv fn activate(mut peer: Peer, mut clients: Clients, id: protocol.FrameId, work: harness.Job, how: Start) -> Vec<str> {
     let thread = work.record.session_id
-    let result = protocol.answer(id,if command { harness.command_reply(work) } else { work.reply(peer.retry_lineage) })
+    let result = protocol.answer(id,if how.command { harness.command_reply(work) } else { work.reply(peer.retry_lineage) })
     if !work.replay {
         // Publish the id before acknowledging it, even to a different peer.
         clients.live.insert(thread.clone(),Active { id: work.id.clone() })
         clients.generation += 1
-        if !peer.watches.any({ w => w.thread == thread }) { peer.watches.push(Cursor { thread: thread.clone(), after: 0 }) }
+        if !peer.watches.any({ w => w.thread == thread }) { follow(mut peer,thread,how.before) }
         peer.pending = .Some(work.clone())
     }
     [result]

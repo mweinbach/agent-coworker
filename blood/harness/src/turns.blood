@@ -30,7 +30,7 @@ struct TurnHistory {
     @wire.Json(name: "harnessReceipts", max_items: 1024) receipts: Vec<Receipt>,
     @wire.Json(name: "harnessRuntime", optional) runtime: Option<ProviderState> = .None,
     @wire.Json(name: "harnessToolCalling", optional) tool_calling: Option<protocol.ToolCallingConfig> = .None,
-    @wire.Json(name: "harnessMaxSteps", optional, min: 1, max: 16) max_steps: Option<u64> = .None,
+    @wire.Json(name: "harnessMaxSteps", optional, min: 1, max: 1000) max_steps: Option<u64> = .None,
     /// What was in the folder when the thread started.
     @wire.Json(name: "harnessWorkspaceMap", optional) workspace_map: Option<str> = .None,
 }
@@ -85,7 +85,7 @@ priv fn TurnHistory.status(h: TurnHistory, id: str) -> str fails { protocol.Faul
 }
 
 fn saved_turns(data: storage.SessionData) -> Vec<protocol.Turn> {
-    let .Some(h) = turn_history(data) else { return [] }
+    let .Some(h) = turn_history(data) else { return message_turns(data) }
     h.turns.clone()
 }
 
@@ -97,7 +97,7 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
     let row = require(mut db,home,p.thread_id)?
-    let .Some(history) = turn_history(row.data) else { fail invalid("Only intact sessions created by the Blood harness can run here.") }
+    let history = history_of(home,mut db,row)?
     let key = p.client_message_id
     let disabled = p.tools is .Some(.Nothing)
     let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(wire.encode<protocol.TurnStartParams>(p))))
@@ -144,6 +144,7 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
     let prepared = prepare_input_at(home,row.data,input,id)?
     let initial = mark_retry(user_item(p,prepared.user,id),targets.view_of())
     history.note_workspace(home)
+    name_chat(mut state,message)
     history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [initial.clone()] })
     history.store(mut state) catch { e => { prepared.discard(); fail e } }
     let claim = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.started",

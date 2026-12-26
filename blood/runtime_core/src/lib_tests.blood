@@ -131,3 +131,13 @@ test "secrets in text" {
     for (text, expected) in cases { assert redact_secrets(text) == expected }
     assert redact_env(env_of([("Z", "1"), ("MY_AUTH", "x"), ("A", "https://u:p@h/")], .Linux)?) == [("A", "https://u:[REDACTED]@h/"), ("MY_AUTH", "[REDACTED]"), ("Z", "1")]
 }
+
+test "commands get the user's environment without logins and Cowork's own settings" {
+    let ours = std.sys.EnvMap.from([
+        ("PATH", "/a:/b"), ("EDITOR", "vim"), ("MAX_TOKENIZER_SIZE", "9"), ("SSH_AUTH_SOCK", "/agent"),
+        ("GITHUB_TOKEN", "x"), ("OPENAI_API_KEY", "x"), ("AWS_PROFILE", "work"), ("COWORK_BROWSER_ACCESS_TOKEN", "x"), ("COWORK_VERSION", "1"),
+    ])?
+    let out = user_env(ours)
+    for name in ["PATH", "EDITOR", "MAX_TOKENIZER_SIZE", "SSH_AUTH_SOCK"] { assert out.get(name) == ours.get(name) }
+    for name in ["GITHUB_TOKEN", "OPENAI_API_KEY", "AWS_PROFILE", "COWORK_BROWSER_ACCESS_TOKEN", "COWORK_VERSION"] { assert out.get(name).is_none() }
+}

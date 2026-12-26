@@ -534,7 +534,7 @@ fn setup_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
             choice_box(mut v,q,s,"onboarding-default-model","Default model",model,width) { => s.setup_model_items(d) }
         }
         let mcp = m.grants.mcp
-        setup_row(mut v,q,"mcp","MCP servers",if mcp { "Allow external tool servers configured for this workspace." } else { "Start Cowork with --enable-mcp to allow external tool servers." },false) { mut v =>
+        setup_row(mut v,q,"mcp","MCP servers",if mcp { "Allow external tool servers configured for this workspace." } else { "The server you chose decides about external tool servers." },false) { mut v =>
             if mcp { switch(mut v,q,"toggle","MCP servers",d.mcp,.SetupModel(.Mcp(!d.mcp))) } else { badge(mut v,q,"state","Off") }
         }
         setup_row(mut v,q,"backups","Backups","Opt-in recovery snapshots before workspace edits.",false) { mut v =>

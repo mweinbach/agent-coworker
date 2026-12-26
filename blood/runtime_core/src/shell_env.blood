@@ -95,6 +95,18 @@ priv fn with_runtime(ours: std.sys.EnvMap, r: Runtime, os: std.os.Os) -> std.sys
     env
 }
 
+/// What commands may get of the user's own environment, before a sandbox takes away more of it. Cowork's own settings, and
+/// all that may be a login going by its name, stay out. The SSH agent is only a socket, and `git push` needs it.
+pub fn user_env(ours: std.sys.EnvMap) -> std.sys.EnvMap {
+    let out = ours.clone()
+    for e in ours.entries_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        let upper = std.text.upper(name)
+        if upper.starts_with("COWORK_") || (is_secret_name(name) && upper != "SSH_AUTH_SOCK") { out = out.unset(name) }
+    }
+    out
+}
+
 /// `env` with one more variable. One that can't exist is left out.
 pub fn with(env: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap { env.clone().set(name, value) catch { std.Malformed { .. } => env.clone() } }
 

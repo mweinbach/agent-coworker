@@ -1,17 +1,19 @@
 namespace server
 
-test "shell and installer environments start empty and have separate authorities" {
+test "commands get the user's environment without logins, and the installer gets only its own settings" {
     provide { std.sys.Host } {
         let dirty = std.sys.EnvMap.from([
-            ("PATH","/workspace/bin"), ("HOME","/outside"), ("NODE_OPTIONS","--require=/project/untrusted"),
-            ("TEST_TOKEN","ignored"), ("COWORK_RUNTIME_ALLOW_NETWORK","1"), ("COWORK_RUNTIME_DIR","relative"),
+            ("PATH","/workspace/bin"), ("HOME","/outside"), ("NODE_OPTIONS","--max-old-space-size=4096"), ("EDITOR","vim"),
+            ("OLDPWD","/elsewhere"), ("OPENAI_API_KEY","ignored"), ("SSH_AUTH_SOCK","/agent"), ("TEST_TOKEN","ignored"), ("COWORK_RUNTIME_ALLOW_NETWORK","1"), ("COWORK_RUNTIME_DIR","relative"),
             ("COWORK_RUNTIME_BASE_URL","https://invalid.test/"), ("COWORK_RUNTIME_VERSION","2026-01-01"),
         ])?
         let ctx = tool_core.Context.local("/fixture/work","/fixture/home")
         let env = shell_env(ctx.home,ctx.cwd,dirty)
-        assert env.get("HOME") == .Some(ctx.home.clone()) && env.get("PWD") == .Some(ctx.cwd.clone())
-        assert env.get("PATH") != dirty.get("PATH")
-        for name in ["TEST_TOKEN","COWORK_RUNTIME_ALLOW_NETWORK","NODE_OPTIONS","COWORK_RUNTIME_DIR"] { assert env.get(name).is_none() }
+        assert env.get("PWD") == .Some(ctx.cwd.clone()) && (env.get("PATH") ?? "").starts_with("/workspace/bin")
+        for name in ["HOME","NODE_OPTIONS","EDITOR","SSH_AUTH_SOCK"] { assert env.get(name) == dirty.get(name) }
+        for name in ["TEST_TOKEN","OPENAI_API_KEY","OLDPWD","COWORK_RUNTIME_ALLOW_NETWORK","COWORK_RUNTIME_DIR"] { assert env.get(name).is_none() }
+        let bare = shell_env(ctx.home,ctx.cwd,std.sys.EnvMap.empty())
+        assert bare.get("HOME") == .Some(ctx.home.clone()) && (bare.get("PATH") ?? "") != "" && bare.get("LANG").is_some()
         let base = runtimes.Setup.of_host(ctx.cowork_home,runtime_env(dirty))
         let offline = runtime_setup(base,ctx)
         assert offline.env.get("COWORK_RUNTIME_VERSION") == .Some("2026-01-01")

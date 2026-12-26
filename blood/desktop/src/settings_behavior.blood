@@ -11,14 +11,15 @@ enum BehaviorAction { Mcp, Yolo, Tools, Search, Code, Strategy(str), Check, More
 /// The name of a folder for people.
 fn folder_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
 
-/// The server learns only at its start whether it may use tools, configured MCP servers and saved memory. The choices made
-/// here say so for each start on this computer.
+/// The server learns only at its start whether it may use tools, configured MCP servers and saved memory. The app allows
+/// them, and the switches for tools, for a folder's MCP servers and for memory are what decides. One that is given at the
+/// start of the app still wins for memory.
 fn State.allow_from_options(mut s: State) {
     let o = s.pages.options
     let g = s.setup_models.grants
-    if o.tools { g.tools = true }
-    if o.mcp { g.mcp = true }
-    if o.memory != "" && g.memory.is_none() { g.memory = .Some(o.memory.clone()) }
+    g.tools = g.tools || s.tools
+    g.mcp = true
+    if g.memory.is_none() { g.memory = .Some(o.memory.clone()) }
     s.setup_models.grants = move g
 }
 
@@ -34,16 +35,12 @@ fn State.behavior_action(mut s: State, move action: BehaviorAction) {
         .Mcp => {
             let on = !(s.defaults.mcp && s.has_mcp())
             if !s.save_defaults(loose.object([("enableMcp",loose.flag(on))])) { return }
-            s.pages.options.mcp = on
-            s.effects.push(.Remember)
             if on && !s.has_mcp() { s.allow_from_options(); s.restart_after() }
         }
         .Yolo => { s.pages.options.yolo = !s.pages.options.yolo; s.effects.push(.Remember); s.act(.Reconnect) }
         .Tools => {
             let on = !(s.tools && s.has_tools())
             if s.tools != on { s.act(.ToggleTools) }
-            s.pages.options.tools = on
-            s.effects.push(.Remember)
             if on && !s.has_tools() { s.allow_from_options(); s.restart_after() }
         }
         .Search => { let on = s.defaults.tool_calls("deferredToolSearch"); let _ = s.save_tool_calls("deferredToolSearch",loose.flag(!on)) }
@@ -210,7 +207,12 @@ test "tools and MCP servers start again with the permission, and keep it" {
     let next = State {}
     next.pages.options = Options.read(s.pages.options.saved(),true)
     next.allow_from_options()
-    assert next.setup_models.grants.tools && !next.setup_models.grants.mcp
+    // A new installation can work right away.
+    assert next.setup_models.grants.tools && next.setup_models.grants.mcp && next.setup_models.grants.memory == .Some("auto")
+    let without = State { tools: false }
+    without.setup_models.grants.memory = .Some("off")
+    without.allow_from_options()
+    assert !without.setup_models.grants.tools && without.setup_models.grants.memory == .Some("off")
     // The server hears of the change before it goes.
     let m = State { link: .Open, root: "/Example" }
     m.act(.Set(.Behavior(.Mcp)))

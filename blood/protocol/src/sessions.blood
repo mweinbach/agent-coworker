@@ -374,6 +374,9 @@ pub struct SessionTitleSetResult {
 pub struct SessionInfoNotice {
     @wire.Json(name: "type", always: "session_info") pub kind: () = (),
     pub title: str,
+    /// The chat. Notices have it, and the answer to `cowork/session/title/set` doesn't.
+    @wire.Json(optional) pub session_id: Option<str> = .None,
+    @wire.Json(optional) pub title_source: Option<TitleSource> = .None,
 }
 
 /// `cowork/session/state/read`

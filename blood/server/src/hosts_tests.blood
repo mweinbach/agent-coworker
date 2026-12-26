@@ -51,7 +51,7 @@ priv fn request_host_tool(id: str, name: str, raw: str) -> tool_catalog.Call {
     tool_catalog.Call { id: id.clone(), name: name.clone(), args: host_value(raw) }
 }
 
-priv fn program_host_case(dir: str) -> bool needs { harness.Runtime, harness.Delivery, Sampling } fails { tool_core.Error } {
+priv fn program_host_case(dir: str) -> bool needs { TurnRuntime, harness.Delivery, Sampling } fails { tool_core.Error } {
     let raw = tool_core.Context.local(dir,dir)
     raw.can_ask = true
     raw.enable_memory = false
@@ -119,7 +119,7 @@ test "the turn host observes nested TODO calls without enabling a missing shell 
         provide { HostFrames(frames.share()), sandbox.SandboxSys, SampleFixture } {
             provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
                 provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
-                    provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
                         let tested = try program_host_case(config.canonicalize(tmp.path()))
                         if tested is .Err(e) { std.r#test.fail_msg(e.message) }
                         assert tested.is_ok()
@@ -218,7 +218,7 @@ test "the session host reuses its persisted MCP pipe, skipping disallowed and un
 }
 
 priv fn check_host_shell(ctx: tool_core.Context, lease: Option<runtime_core.Runtime>) -> bool
-    needs { harness.Runtime } fails { tool_core.Error } {
+    needs { TurnRuntime } fails { tool_core.Error } {
     let setup = tools.Setup {
         ctx: ctx.clone(), endpoint: inference.Endpoint { provider: .Openai, url: "", model: "fixture" },
         settings: protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Harness },
@@ -262,7 +262,7 @@ test "shell review ignores argument overrides and an enforcing backend receives 
         defer release_replies(move replies)
         provide { Scripted(replies.share()), Interactive("t","u"), sandbox.KeptSandboxState(ctx.env) } {
             provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
-                provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
                     let reply = with_host_runtime<Result<bool,tool_core.Error>>(setup,ctx) { lease =>
                         defer sandbox.end_commands(ctx.session_id)
                         try check_host_shell(ctx,lease)

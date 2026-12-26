@@ -14,7 +14,7 @@ pub fn read_connectors(codex: Codex, session_id: str, refresh: bool) -> protocol
 }
 
 /// Turns a connector on or off, and returns all of them. An app server that was started before doesn't know of it, so
-/// end those with [[CodexServers.end_idle]].
+/// end those with [[CodexPool.end_all]].
 pub fn set_connector(codex: Codex, session_id: str, connector_id: str, enabled: bool) -> protocol.OpenaiNativeConnectorsEvent
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
     let change = codex_app_server.turn_connector(connector_id, enabled)?

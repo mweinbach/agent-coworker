@@ -130,7 +130,6 @@ fn MobileDevice.next(mut d: MobileDevice, now: u64) -> Option<str> {
             if d.shown.len() >= 128 || key.is_empty() || key.len() > 320 { d.out.end(); return .None }
             d.shown.insert(key.clone(),true)
             if loose.member(value,"params") is .Some(p) && loose.string_at(p,"threadId") is .Some(thread) {
-                if d.peer.active == .Some(thread.clone()) { d.peer.waiting = .Some(key.clone()) }
                 for w in mut d.peer.watches {
                     if w.thread == thread { w.question = .Some(key.clone()) }
                 }
@@ -164,7 +163,7 @@ priv fn MobileBridge.reader(b: MobileBridge, stream: MobileStream) -> Option<Mob
     // A journal read takes a snapshot of the subscriptions. It never needs this device's
     // open office editors, response bodies or turn state.
     let view = Peer {
-        seen: d.peer.seen, watches: d.peer.watches.clone(), active: d.peer.active.clone(), ready: true,
+        seen: d.peer.seen, watches: d.peer.watches.clone(), heard: d.peer.heard, ready: true,
         muted: d.peer.muted.clone(), agent_owner: d.peer.agent_owner.clone(), retry_lineage: d.peer.retry_lineage,
     }
     .Some(MobileRead { peer: view, revision: d.revision })
@@ -176,11 +175,16 @@ priv fn MobileBridge.reader(b: MobileBridge, stream: MobileStream) -> Option<Mob
 priv fn mobile_catch_up(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
     bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, stream: MobileStream, cursor: MobileRead) needs { harness.Disk } {
     let view = cursor.peer
-    let stamp = sticky.with_mutex { mut registry => registry.generation }
-    if stamp == view.seen { return }
+    let .Some(news) = sticky.with_mutex({ mut registry => registry.news_for(view) }) else { return }
+    bridge.with_mutex { mut b =>
+        let _ = b.change(stream.device) { mut d =>
+            if d.stream != stream.token || d.out.closed || d.peer.heard != view.heard { return }
+            for frame in news.frames { if !d.send(frame) { return } }
+            d.peer.heard = news.heard
+        }
+    }
     for channel in view.watches {
-        let page: Option<harness.Page> = .None
-        if view.active != .Some(channel.thread.clone()) { page = try harness.since(home,channel.thread,channel.after) }
+        let page: Option<harness.Page> = try harness.since(home,channel.thread,channel.after)
         let question = sticky.with_mutex { mut registry => pending(registry,channel.thread,channel.question) }
         let accepted = bridge.with_mutex { mut b =>
             b.change(stream.device) { mut d =>
@@ -188,12 +192,10 @@ priv fn mobile_catch_up(home: harness.Home, sticky: std.sync.Shared<std.sync.Mut
                 for i in 0..d.peer.watches.len() {
                     if d.peer.watches[i].thread != channel.thread { continue }
                     if d.peer.watches[i].after != channel.after || d.peer.watches[i].question != channel.question { return false }
-                    if view.active != .Some(channel.thread.clone()) {
-                        let .Some(batch) = page else { d.out.end(); return false }
-                        if batch.health.snapshot_required { d.out.end(); return false }
-                        for frame in batch.frames { if !d.send(frame) { return false } }
-                        d.peer.watches[i].after = batch.through
-                    }
+                    let .Some(batch) = page else { d.out.end(); return false }
+                    if batch.health.snapshot_required { d.out.end(); return false }
+                    for frame in batch.frames { if !d.send(frame) { return false } }
+                    d.peer.watches[i].after = batch.through
                     if question is .Some(prompt) && d.grants.server_requests && !is_secret_ask(prompt.id) {
                         if !d.send(prompt.frame) { return false }
                         // The dequeue operation records delivery for this cursor.
@@ -208,7 +210,7 @@ priv fn mobile_catch_up(home: harness.Home, sticky: std.sync.Shared<std.sync.Mut
     bridge.with_mutex { mut b =>
         let _ = b.change(stream.device) { mut d =>
             if d.stream == stream.token && d.revision == cursor.revision {
-                d.peer.seen = stamp
+                d.peer.seen = news.stamp
             }
         }
     }

@@ -4,11 +4,12 @@ namespace antigravity_acp
 /// The version of the protocol.
 priv const PROTOCOL: u64 = 1
 
-/// For `initialize`. `version` is Cowork's.
-pub fn hello(version: str) -> std.json.Value {
+/// For `initialize`. `version` is Cowork's. With `can_ask` it asks the user with a [[Form]], and otherwise in its answer.
+pub fn hello(version: str, can_ask: bool = false) -> std.json.Value {
     let us = loose.object([("name", loose.text("agent-coworker")), ("version", loose.text(version))])
     // We offer it no files and no terminal, so it uses its own tools and asks for permission.
-    loose.object([("protocolVersion", std.json.Value.from_u64(PROTOCOL)), ("clientInfo", us), ("clientCapabilities", loose.object([]))])
+    let can = if can_ask { loose.object([("elicitation", loose.object([("form", loose.object([]))]))]) } else { loose.object([]) }
+    loose.object([("protocolVersion", std.json.Value.from_u64(PROTOCOL)), ("clientInfo", us), ("clientCapabilities", can)])
 }
 
 /// What the program can do, from its answer to [[hello]]. What it doesn't mention it can't.
@@ -20,6 +21,8 @@ pub struct Abilities {
     /// Use tools of a server that speaks HTTP.
     pub takes_servers: bool,
     pub takes: Takes,
+    /// Take instructions of ours after its own. Without that they go into the first message.
+    pub takes_prompt: bool = false,
     /// The ways to sign in.
     pub logins: Vec<str>,
 }
@@ -41,6 +44,7 @@ pub fn Abilities.of(answer: std.json.Value) -> Abilities fails { inference.CallE
             images: at(can, ["promptCapabilities", "image"]) == .Some(loose.flag(true)), audio: at(can, ["promptCapabilities", "audio"]) == .Some(loose.flag(true)),
             files: at(can, ["promptCapabilities", "embeddedContext"]) == .Some(loose.flag(true)),
         },
+        takes_prompt: at(can, ["_meta", "antigravity", "systemPrompt", "append"]) == .Some(loose.flag(true)),
         logins: [loose.text_at(m, "id") ?? "" for m in loose.items_of(loose.value_at(answer, "authMethods") ?? .Null)],
     }
 }
@@ -51,12 +55,16 @@ pub fn login_params(a: Abilities, has_key: bool) -> Option<std.json.Value> {
     if config_core.one_of(way, a.logins) { .Some(loose.object([("methodId", loose.text(way))])) } else { .None }
 }
 
-/// For `session/new`, or for `session/resume` with the session to go on with.
-pub fn session_params(resumes: Option<str>, cwd: str, servers: std.json.Value) -> std.json.Value {
+/// For `session/new`, or for `session/resume` with the session to go on with. `prompt` are our
+/// instructions, for one that takes them.
+pub fn session_params(resumes: Option<str>, cwd: str, servers: std.json.Value, prompt: str = "") -> std.json.Value {
     let o = std.json.object()
     if resumes is .Some(session) { o.push("sessionId", loose.text(session)) }
     o.push("cwd", loose.text(cwd))
     o.push("mcpServers", servers)
+    if prompt.trim() != "" {
+        o.push("_meta", loose.object([("antigravity", loose.object([("systemPrompt", loose.object([("append", loose.text(prompt.trim()))]))]))]))
+    }
     o.finish()
 }
 

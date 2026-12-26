@@ -33,10 +33,10 @@ fn set_model(home: Home, mut db: storage.SessionDb, p: protocol.SessionModelSetP
     .SessionModelSet(protocol.SessionModelSetResult { event })
 }
 
-/// Clients can reduce the step limit, but cannot raise the runner's ceiling.
+/// Threads from before the limit was saved have the default.
 fn max_steps(data: storage.SessionData) -> u64 fails { protocol.Fault } {
     let .Some(history) = turn_history(data) else { fail invalid("Invalid turn history.") }
-    history.max_steps ?? 16
+    history.max_steps ?? DEFAULT_STEPS
 }
 
 /// A capability read may run during a turn. Read the model and strategy from one scoped
@@ -51,7 +51,7 @@ pub fn tool_calling_target(home: Home, thread: Option<str>) -> (protocol.Provide
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
     let row = require(mut db,home,id)?
-    let .Some(history) = turn_history(row.data) else { fail invalid("Invalid turn history.") }
+    let history = history_of(home,mut db,row)?
     (row.data.provider,row.data.model.clone(),(history.tool_calling ?? default_calling()).strategy)
 }
 
@@ -120,7 +120,7 @@ fn set_config(home: Home, mut db: storage.SessionDb, p: protocol.SessionConfigSe
     }
     if p.config.contains("maxSteps") {
         let steps = patch.max_steps ?? 0
-        if steps == 0 || steps > 16 { fail invalid("maxSteps must be an integer from 1 to 16.") }
+        if steps == 0 || steps > MOST_STEPS { fail invalid("maxSteps must be an integer from 1 to $MOST_STEPS.") }
         history.max_steps = .Some(steps)
     }
     if p.config.get_view("providerOptions") is .Some(raw) {

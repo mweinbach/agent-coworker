@@ -80,12 +80,14 @@ pub fn run_with_runtime(ctx: tool_core.Context, name: str, args: std.json.Value,
 }
 
 /// The model's file tools and sandbox protect the same roots. The sandbox also follows the
-/// user's overrides and the real targets of links inside credential folders.
+/// user's overrides and the real targets of links inside credential folders. Cowork's home may be another one than the
+/// user's, and commands get the user's, so the logins in both are hidden.
 priv fn protected_paths(ctx: tool_core.Context) -> Vec<str> needs { std.sys.Fs } {
     let hide = tool_files.hidden_roots(ctx)
-    let env = runtime_core.with(ctx.env, "HOME", ctx.home)
-    for path in sandbox.credential_paths(env, ctx.cwd, ctx.project) {
-        if !hide.contains(path) { hide.push(path.clone()) }
+    for env in [ctx.env.clone(), runtime_core.with(ctx.env, "HOME", ctx.home)] {
+        for path in sandbox.credential_paths(env, ctx.cwd, ctx.project) {
+            if !hide.contains(path) { hide.push(path.clone()) }
+        }
     }
     hide
 }

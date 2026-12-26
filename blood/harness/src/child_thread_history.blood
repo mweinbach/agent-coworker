@@ -2,7 +2,7 @@
 /// provider continuation, private prompts or tool outputs without includeOutputs.
 namespace harness
 
-priv fn clip_text(raw: str, limit: u64) -> (str,bool) {
+fn clip_text(raw: str, limit: u64) -> (str,bool) {
     if raw.len() <= limit { return (raw.clone(),false) }
     let count: u64 = 0
     let bytes: u64 = 0

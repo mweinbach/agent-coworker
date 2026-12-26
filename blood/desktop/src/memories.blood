@@ -57,7 +57,7 @@ priv fn State.improvement(mut s: State, what: str, more: [(str,std.json.Value)])
 
 /// Whether chats use saved memory: "off", "review" to ask before something is saved, or "auto".
 fn State.memory_use(s: State) -> str {
-    if s.pages.options.memory != "" && s.server == "" { return s.pages.options.memory.clone() }
+    if s.server == "" { return s.setup_models.grants.memory.clone() ?? s.pages.options.memory.clone() }
     if !s.defaults.flag("enableMemory",false) { "off" } else if s.defaults.flag("memoryRequireApproval",true) { "review" } else { "auto" }
 }
 
@@ -260,6 +260,8 @@ test "a fact is made once, an edit keeps its id, and a failed save keeps the dia
 
 test "files that chats could not read turn saved memory on, and the server starts again after the change" {
     let s = State { link: .Open, root: "/Work" }
+    assert s.memory_use() == "auto"
+    s.pages.options.memory = "off"
     s.act(.Set(.Memory(.Files)))
     assert s.pages.options.memory == "auto" && s.defaults.restart && !s.reconnect
     s.defaults_result(Pending { method: FOLDER_SET },.Null)

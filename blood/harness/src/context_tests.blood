@@ -191,9 +191,9 @@ test "local session preferences survive model changes, turn claims, and receipt 
         let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
         defer storage.SessionDb.close(move db)
         let original = require(mut db,home,p.thread_id)?
-        assert max_steps(original.data)? == 16
+        assert max_steps(original.data)? == 100
         for patch in ["{}",r#"{"maxSteps":null}"#,r#"{"maxSteps":false}"#,r#"{"maxSteps":"3"}"#,
-            r#"{"maxSteps":2.5}"#,r#"{"maxSteps":0}"#,r#"{"maxSteps":-1}"#,r#"{"maxSteps":17}"#,r#"{"maxSteps":3,"yolo":true}"#] {
+            r#"{"maxSteps":2.5}"#,r#"{"maxSteps":0}"#,r#"{"maxSteps":-1}"#,r#"{"maxSteps":1001}"#,r#"{"maxSteps":3,"yolo":true}"#] {
             let bad = session_patch(p.thread_id,patch)?
             assert (try set_config(home,mut db,bad)).is_err()
         }

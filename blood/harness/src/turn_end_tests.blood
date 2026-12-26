@@ -1,0 +1,88 @@
+/// How a turn that didn't end with the model's own answer says so. The provider is the scripted one of
+/// `provider_loop_tests.blood`.
+namespace harness
+
+priv fn last_error(done: Finished) -> Option<(str,protocol.TurnItemErrorCode)> {
+    if done.items.is_empty() { return .None }
+    let .Error { message, code, .. } = done.items[done.items.len()-1] else { return .None }
+    .Some((message.clone(),code))
+}
+
+priv fn scripted_home(dir: str, server: model_http.Loopback) -> Home {
+    Home { cwd: dir.clone(), root: dir.clone(), provider: .Anthropic, model: "claude-sonnet-4-6", endpoint: .Some("http://127.0.0.1:${server.port}/v1") }
+}
+
+test "the last step still gets its tool answers, and the turn says that it reached the limit" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-steps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let h = scripted_home(tmp.path(),server)
+        h.max_steps = 1
+        std.sys.Fs.write(config.join(h.cwd,"sample.txt"),b"proof from workspace read")?
+        let p = runtime_input(h)?
+        let job = reserve(h,p)?
+        let (completion,_) = fixture_step(h,job,[anthropic_response(true)],server)
+        let .Ok(done) = completion else { assert false; return }
+        assert done.result.success && done.result.messages.len() == 3 && done.result.messages[2].role is .Tool
+        assert last_error(done.result) is .Some((said,code)) && code is .ValidationFailed
+            && said == "Stopped after reaching the limit of 1 step for one turn, so the work may be unfinished. Send another message to continue."
+        save(h,job,done.result)?
+        // Another message goes on after them.
+        p.client_message_id = .Some("go-on")
+        p.input = .Text("continue")
+        let next = reserve(h,p)?
+        let (later,asked) = fixture_step(h,next,[anthropic_response(false)],server)
+        let .Ok(again) = later else { assert false; return }
+        assert again.result.success && last_error(again.result).is_none() && asked.contains("proof from workspace read")
+        save(h,next,again.result)?
+    }
+}
+
+test "the user reads what the provider said, without the key in it" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-provider-error")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let h = scripted_home(tmp.path(),server)
+        let p = runtime_input(h)?
+        let job = reserve(h,p)?
+        let error = r#"{"type":"error","error":{"type":"authentication_error","message":"Your credit is used up for sk-ant-abcdefghijklmnopqrstuvwx"}}"#
+        let (completion,_) = fixture_step(h,job,["event: error\ndata: $error\n\n"],server)
+        let .Ok(done) = completion else { assert false; return }
+        let .Some((said,code)) = last_error(done.result) else { assert false; return }
+        assert !done.result.success
+        assert code == .ProviderError
+        assert said == "Your credit is used up for [REDACTED]"
+        save(h,job,done.result)?
+        assert summary_text(h,p.thread_id)?.contains("Your credit is used up")
+    }
+}
+
+/// What reopening the chat shows.
+priv fn summary_text(h: Home, thread: str) -> str needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: h.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let row = require(mut db,h,thread)?
+    wire.encode<Vec<protocol.Turn>>(saved_turns(row.data))
+}
+
+test "a turn that could not begin gives the reason, unless the user stopped it" {
+    provide { std.sys.Host, tool_files.FileSys, KeptFrames } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-refused")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = Home { cwd: tmp.path(), root: tmp.path(), provider: .Anthropic, model: "claude-sonnet-4-6", endpoint: .Some("http://127.0.0.1:9/v1") }
+        let job = reserve(h,runtime_input(h)?)?
+        let why = invalid("Configure an API key for this provider.")
+        assert last_error(refused_turn(job,why,false).result) is .Some((said,_)) && said == why.message
+        assert refused_turn(job,why,true).result.items.is_empty()
+    }
+}
+
+test "the reasons for the end of a turn" {
+    assert Stop.of_call(inference.CallError.network("  ")).message == "The provider failed without saying why."
+    assert std.text.char_count(Stop.of_call(inference.CallError.network(std.text.repeat("x",5000))).message) == 2001
+    assert Stop.of_fault(busy()).code == "internal_error" && Stop.of_fault(invalid("a")).code == "validation_failed"
+}

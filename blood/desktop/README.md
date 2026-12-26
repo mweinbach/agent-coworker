@@ -52,9 +52,11 @@ state and models. One process has one main window and any number of small ones:
 quick chat, a single chat and the overview. They share the main window's server.
 Switching projects restarts it. Keep each profile isolated while comparing different builds.
 
-Pass `--memory review` to let a model use memory and present proposed writes
-for approval. Only `--memory auto` permits automatic writes. Memory defaults
-to off, even with tools enabled.
+The app starts its server with tools and MCP servers allowed, and with memory
+on `auto`. The switches in Settings decide: Tools for all chats, Enable MCP
+tools for each folder, and Memory in chats. Pass `--memory review` to approve
+each write first, or `--memory off`. Commands still ask before they leave
+the sandbox. Provider access is never on by itself.
 
 ## Choosing a project
 
@@ -113,6 +115,21 @@ program or by an agent's command. A document with unsaved changes is only
 compared with the disk. If the file there is another one, the editor says so
 and your changes stay. A file that was moved or deleted stays open with a
 notice. Tabs that don't show are read again when you return to them.
+
+A chat gets its name from its first message. With a provider that uses an API
+key, a small model writes a better one a moment later. Cowork never replaces a
+name that you typed.
+
+You can leave a chat while it works and use another. Its turn goes on, also when
+the window loses the server for a moment, and the chat shows the rest when you
+come back.
+
+### Asking for changes to an open file
+
+Below a file that the assistant can edit is a box. What you type there goes to the
+chat with the file attached, so you can ask for a change while you look at the file,
+and see it there when the turn is done. If the chat is busy, the message joins the
+running turn.
 
 ## Defaults for new chats
 

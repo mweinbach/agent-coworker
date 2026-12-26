@@ -86,8 +86,8 @@ test "the most specific project instructions win, and links and hidden folders a
         assert long.starts_with("... (truncated") && long.ends_with("é") && long.len() < 33_000
 
         let hidden = tool_core.Context.local(config.join(top,".ssh"),top)
-        std.sys.write_text(config.join(top,".ssh/AGENTS.md"),"private")?
-        assert !project_instructions(hidden).contains("private")
+        std.sys.write_text(config.join(top,".ssh/AGENTS.md"),"hidden words")?
+        assert !project_instructions(hidden).contains("hidden words")
     }
 }
 

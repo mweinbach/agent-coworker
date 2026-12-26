@@ -15,15 +15,15 @@ fn fork_selection(raw: str, current: protocol.ProviderId) -> (protocol.ProviderI
 
 /// Convert the retained, visible part of a Rust transcript when it predates harnessTurns.
 /// No upstream cursors, encrypted state, tool authorizations or model usage are inherited.
-priv fn plain_history(messages: Vec<std.json.Value>, fallback: str) -> (TurnHistory,Vec<std.json.Value>) fails { protocol.Fault } {
+fn plain_history(messages: Vec<std.json.Value>, fallback: str) -> (TurnHistory,Vec<std.json.Value>) fails { protocol.Fault } {
     let normalized: Vec<std.json.Value> = []
     let h = TurnHistory { turns: [], receipts: [] }
     let bytes: u64 = 0
-    if messages.len() > 4096 { fail invalid("This conversation is too long to copy.") }
+    if messages.len() > 4096 { fail invalid("This conversation is too long to take over.") }
     for i in 0..messages.len() {
         let m = messages[i]
         bytes += m.encode().len()
-        if bytes > 8_388_608 { fail invalid("This conversation is too large to copy.") }
+        if bytes > 8_388_608 { fail invalid("This conversation is too large to take over.") }
         // The runner expects canonical messages. Retain a provider-independent copy
         // of older Rust/TypeScript rows in the fork and leave the original unchanged.
         let .Some(message) = inference.stored_message(m,i,.Some(fallback.clone())) else {
@@ -40,7 +40,7 @@ priv fn plain_history(messages: Vec<std.json.Value>, fallback: str) -> (TurnHist
         if text.is_empty() { continue }
         let id = "message-${i+1}"
         if message.role is .User || h.turns.is_empty() {
-            if h.turns.len() >= 1024 { fail invalid("Too many turns to copy.") }
+            if h.turns.len() >= 1024 { fail invalid("Too many turns to take over.") }
             h.turns.push(protocol.Turn { id: "turn-${i+1}", status: "completed", items: [] })
         }
         let item: protocol.TurnItem = if message.role is .User {

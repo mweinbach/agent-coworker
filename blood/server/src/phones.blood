@@ -66,7 +66,7 @@ fn host_devices(mut c: model_http.Caller, req: model_http.Asked, l: Listener) ne
 }
 
 bundle PhoneIo = { std.sys.Net, std.sys.Clock, std.sys.Poll }
-bundle MobileEffects = { harness.Runtime, Socket, LiveEffects }
+bundle MobileEffects = { TurnRuntime, Socket, LiveEffects }
 
 priv fn mobile_tls.Connection.send_reply(mut c: mobile_tls.Connection, reply: mobile_pair.Reply) needs { PhoneIo } {
     let _ = c.answer(reply.status, if reply.plain { PHONE_TEXT } else { PHONE_MIME },reply.body)
@@ -166,11 +166,7 @@ priv fn serve_mobile(
     }
     if private_call(home,device,req.body) is .Some(reply) { c.send_reply(reply); return }
     let result = mobile_rpc(home,peers,bridge,device.device_id,grants_for(device),req.body)
-    let sent = c.answer(result.status,PHONE_MIME,result.body)
-    if result.work is .Some(work) {
-        if !sent || std.tasks.scope_cancelled() { mobile_abandon(home,peers,bridge,work); return }
-        mobile_run(home,peers,bridge,work)
-    }
+    let _ = c.answer(result.status,PHONE_MIME,result.body)
 }
 
 priv fn release_mobile_peers(move peers: std.sync.Shared<std.sync.Mutex<Clients>>) { std.sync.Shared.release_mutex(move peers) }

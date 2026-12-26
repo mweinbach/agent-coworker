@@ -69,7 +69,7 @@ priv fn RailTab.picture(t: RailTab) -> (str,Hue) {
     match t { .Files => ("side-folder",.Plain), .Context => ("side-right",.Plain), .Sources => ("globe",.Plain), .Agent { .. } => ("bot",.Plain), .File(path) => file_icon(path) }
 }
 
-enum RailAction { Show(RailTab), Close(RailTab), Width(f32), Maximize, Restore, Over(bool), Breakdown, Agent(str), Run(str) }
+enum RailAction { Show(RailTab), Close(RailTab), Width(f32), Maximize, Restore, Over(bool), Breakdown, Agent(str), Run(str), Ask(AskAction) }
 
 fn State.rail_action(mut s: State, move action: RailAction) {
     match move action {
@@ -82,6 +82,7 @@ fn State.rail_action(mut s: State, move action: RailAction) {
         .Breakdown => s.chrome.breakdown = !s.chrome.breakdown
         .Agent(id) => s.show_helper(id)
         .Run(id) => s.open_sheet(.Run(id))
+        .Ask(what) => s.ask_action(move what)
     }
 }
 
@@ -349,6 +350,7 @@ fn file_pane(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         hairline(mut v,"under-bar",q)
         if s.slides.is_open() { slides_view(s,mut v,p) } else if s.sheet.is_open() { sheet_view(s,mut v,p) } else { document_view(s,mut v,p) }
+        if s.can_ask_here() { ask_box(s,mut v,q) }
     }
 }
 

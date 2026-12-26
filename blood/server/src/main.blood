@@ -160,6 +160,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         return 2
     }
     let env = launcher_env()
+    let user_env = runtime_core.user_env(std.sys.Env.snapshot())
     sandbox.guard_server()
     let .Some(raw_base) = env.get("COWORK_HOME_OVERRIDE") else {
         std.sys.Stdio.eprintln("Set COWORK_HOME_OVERRIDE to a separate development home.")
@@ -183,6 +184,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let spelling = config.absolute(args.cwd)
     if spelling != workspace { home.launch_path = .Some(spelling.clone()) }
     home.local_tools = args.local_tools
+    home.user_env = user_env
     home.memory = args.memory
     home.enable_mcp = args.enable_mcp
     if args.allow_provider_settings || !args.providers.is_empty() {
@@ -223,7 +225,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
             provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
                 provide { KeptProviderLogins(installer_template()) } {
-                    provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow,
+                    provide { providers.KeptCodexServers, tools.NoWorkflow,
                         agent_tools.NoAgents, agent_tools.NoThreads, html_preview.Offscreen(program, html_preview.helper_env(std.sys.Env.snapshot())), office_tools.NoAccess } {
                         let base = runtimes.Setup.of_host(listen.home.root, runtime_env(env))
                         if args.allow_downloads { base.env = with_downloads(base.env) }
@@ -304,7 +306,7 @@ fn listen_for_clients(
     paired_clients(loopback,state,peers,roots,managed,url,listener,move addresses,listener.port,.None)
 }
 
-bundle MobileStartup = { Socket,harness.Runtime,MoveSys,RuntimeSettings,ProviderEffects,AgentPool }
+bundle MobileStartup = { Socket,TurnRuntime,MoveSys,RuntimeSettings,ProviderEffects,AgentPool }
 
 /// The relay handle exists only after the remote attachment succeeds. The ticket describes the
 /// advertised service. Neither the ticket nor any relay packet can choose a local destination.

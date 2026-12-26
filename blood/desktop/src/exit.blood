@@ -21,7 +21,7 @@ fn State.parked_edits(s: State) -> str {
 fn State.unsaved_work(s: State) -> bool {
     s.pending_file_changes() || s.has_draft_content() || !s.attachments.is_empty()
         || !s.references.is_empty() || !s.drafts.is_empty()
-        || s.prompt.is_some() || s.waiting || s.running != "" || s.starting
+        || s.prompt.is_some() || s.waiting || s.running != "" || s.starting || s.works_away()
 }
 
 fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -31,7 +31,9 @@ fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
             paragraph(mut v,"local",if s.sheet.is_open() { "$name has changes that aren't saved yet." } else { "$name has unsaved edits. The original file is unchanged." },q.dim)
         }
         if s.running != "" || s.waiting || s.prompt.is_some() {
-            paragraph(mut v,"turn","A turn is still active. Closing this window disconnects from it. Check the transcript before retrying.",q.dim)
+            paragraph(mut v,"turn","A turn is still active. Closing Cowork stops it.",q.dim)
+        } else if s.works_away() {
+            paragraph(mut v,"away",if s.away.len() == 1 { "Another chat is still working. Closing Cowork stops it." } else { "Other chats are still working. Closing Cowork stops them." },q.dim)
         }
         if s.has_draft_content() || !s.drafts.is_empty() || !s.attachments.is_empty() || !s.references.is_empty() {
             paragraph(mut v,"draft","Closing this window will discard unsent drafts and attachments.",q.dim)

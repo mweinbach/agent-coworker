@@ -82,6 +82,7 @@ fn State.closed(mut s: State, reason: str) {
     s.chrome.changes.clear()
     s.chrome.remembering = ""
     s.running = ""
+    s.away.clear()
     s.waiting = false
     s.loading = false
     s.answer.set("")
@@ -130,18 +131,24 @@ fn State.send(mut s: State) {
         s.error = "Choose up to eight files from this workspace."
         return
     }
+    s.screen = .Chat
+    let (text,files,refs) = (s.draft_text(),s.attachments.clone(),s.references.clone())
+    s.send_out(text,files,refs)
+}
+
+/// Starts a turn with this message, in a new chat if none is open.
+fn State.send_out(mut s: State, text: str, files: Vec<str>, refs: Vec<Mention>) {
     s.error = ""
     s.info = ""
-    s.screen = .Chat
     // A transport retry must reuse the prepared parts and any upload receipts.
-    if s.upload.scope != s.draft_key() || s.sending_files != s.attachments {
+    if s.upload.scope != s.draft_key() || s.sending_files != files {
         s.upload = Attachments { scope: s.draft_key() }
     }
     s.sending_tools = s.tools
-    s.sending_text = s.draft_text()
-    if !s.attachments.is_empty() { s.upload.inline_limit = inline_allowance(s.sending_text) }
-    s.sending_files = s.attachments.clone()
-    s.sent_refs = if s.tools { s.references.clone() } else { [] }
+    s.sending_text = text.clone()
+    if !files.is_empty() { s.upload.inline_limit = inline_allowance(s.sending_text) }
+    s.sending_files = files.clone()
+    s.sent_refs = if s.tools { refs.clone() } else { [] }
     if s.active == "" {
         let o = std.json.object()
         if s.root != "" { o.push("cwd",loose.text(s.root)) }
@@ -458,6 +465,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 s.attachments.clear()
                 s.references.clear()
             }
+            s.ask_answered(true)
             let token = s.retry_id.clone()
             s.retry_id = ""
             s.retry_payload = ""
@@ -527,6 +535,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         if parse_chat(get(p,"thread")) is .Some(row) { s.store_chat(row) }
         return
     }
+    if method == "cowork/session/info" { s.chat_named(string(p,"sessionId"),shorten(string(p,"title"),320)); return }
     if method is "cowork/session/usage" | "cowork/session/turnUsage" | "cowork/session/budgetWarning" | "cowork/session/budgetExceeded" {
         s.usage_event(method,p)
         return
@@ -536,7 +545,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
     let thread = string(p,"threadId")
     if method is "turn/started" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].busy = method == "turn/started" } }
     if s.helper_event(method,p) { return }
-    if thread != s.active || thread == "" { return }
+    if s.away_event(method,thread) || thread != s.active || thread == "" { return }
     let turn = string(p,"turnId")
     let item = string(p,"itemId")
     match method {

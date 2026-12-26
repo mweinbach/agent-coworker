@@ -254,3 +254,24 @@ test "typing into a long document lays out little and stays quick" {
         assert each < 250
     }
 }
+
+test "a request about a document with changes goes out once they are saved" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.active = "a"
+        s.running = ""
+        s.tools = true
+        let path = s.preview.path.clone()
+        s.word_does(.Type("By hand"))
+        s.ask.field.set("Now the table")
+        s.act(.Rail(.Ask(.Send)))
+        // The save is on its way to Word, and a look in between changes nothing.
+        assert s.ask.waits && !s.settle_ask() && s.ask.problem == ""
+        let _ = s.word_turn(WORD_NOW)
+        assert s.word.file.saving.is_some() && s.ask.waits && !s.waiting
+        assert !s.settle_ask() && !s.waiting
+        s.answer_save(saved_as(path,"sha256:new"))
+        assert s.settle_ask() && s.waiting && !s.ask.waits
+        assert s.last_request().contains("Now the table") && s.last_request().contains("kind=\\\"document\\\"")
+    }
+}

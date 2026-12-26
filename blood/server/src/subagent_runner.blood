@@ -1,6 +1,6 @@
 /// Both agent turns and turns started by the thread tools use the normal provider/tool
 /// runner. There is no nested socket reader. An ownerless background job can never obtain
-/// approval. A close or interrupt cancels just this inner turn, not the worker pool.
+/// approval. A person's own turn asks everyone who watches it, see `user_turns.blood`. A close or interrupt cancels just this inner turn, not the worker pool.
 namespace server
 
 priv layer BackgroundTurn(home: harness.Home, job: AgentTicket): harness.Delivery, Decisions
@@ -30,60 +30,59 @@ priv layer BackgroundTurn(home: harness.Home, job: AgentTicket): harness.Deliver
 /// Bind control to this session and this owner. A child gets no host authority even if a
 /// model bypasses the catalog and a tool tries to invoke either service directly.
 priv fn background_model(home: harness.Home, work: harness.Job, job: AgentTicket)
-    -> Result<harness.Completion,protocol.Fault> needs { harness.Runtime, RuntimeSettings, AgentPool } {
+    -> harness.Completion needs { TurnRuntime, RuntimeSettings, AgentPool } {
     provide { BackgroundTurn(home.clone(),job.clone()), harness.NoSteering } {
         provide { Interactive(job.agent.clone(),job.turn.clone()), Unlocking(job.agent.clone(),job.turn.clone()) } {
             if job.root {
                 provide { AgentHostsFor(home.clone(),job.agent.clone(),agent_owner(job)), ThreadHostsFor(home.clone(),job.agent.clone(),agent_owner(job)) } {
-                    try run_with_hosts(home,work)
+                    run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }
                 }
             } else {
                 provide { agent_tools.NoAgents, agent_tools.NoThreads } {
-                    try run_with_hosts(home,work)
+                    run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }
                 }
             }
         }
     }
 }
 
-priv fn perform_agent_job(home: harness.Home, job: harness.Job, ticket: AgentTicket)
-    -> harness.Finished needs { harness.Runtime, RuntimeSettings, AgentPool } {
+priv fn perform_agent_job(home: harness.Home, job: harness.Job, ticket: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
+    -> harness.Finished needs { TurnRuntime, RuntimeSettings, AgentPool } {
     let failed = harness.Finished { messages: [], text: "", success: false }
-    if agent_halted(ticket) { failed.interrupted = true; return failed }
+    if turn_halted(ticket,sticky) { failed.interrupted = true; return failed }
     let result = scope {
         let ready = std.sync.Atomic.new<bool>(false)
         let task = fork {
-            let run = background_model(home,job,ticket)
+            let run = if ticket.user { user_model(home,job,ticket,sticky) } else { background_model(home,job,ticket) }
             ready.store(true,.Release)
             run
         }
         while !ready.load(.Acquire) {
-            if agent_halted(ticket) { std.tasks.scope_token().cancel(); break }
+            if turn_halted(ticket,sticky) { std.tasks.scope_token().cancel(); break }
             std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => break }
         }
         task.join_ok()
     }
-    let done = match result {
-        .Ok(c) => c.result.clone()
-        .Err(_) => failed.clone()
-    }
-    done.interrupted = done.interrupted || agent_halted(ticket)
+    let done = result.result.clone()
+    done.interrupted = done.interrupted || turn_halted(ticket,sticky)
     done
 }
 
 fn run_agent_job(home: harness.Home, ticket: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
-    needs { harness.Runtime, RuntimeSettings, AgentPool } fails { protocol.Fault } {
-    let job = if ticket.root { harness.load_thread_job(home,ticket.agent,ticket.turn,ticket.message)? }
+    needs { TurnRuntime, RuntimeSettings, AgentPool } fails { protocol.Fault } {
+    let job = if ticket.user { prepared_turn(ticket)? }
+        else if ticket.root { harness.load_thread_job(home,ticket.agent,ticket.turn,ticket.message)? }
         else { harness.load_child_job(home,harness.ChildClaim { parent: ticket.parent.clone(), agent: ticket.agent.clone(), turn: ticket.turn.clone(), message: ticket.message.clone() })? }
     let id = job.record.session_id.clone()
     let start = protocol.TurnStartedNotice { thread_id: id.clone(), turn: protocol.Turn { id: job.id.clone(), status: "inProgress", items: [] } }
     if !ticket.root { let _ = notify_agent_peer(ticket,protocol.announce(.TurnStarted(start))) }
     signal(sticky)
     let before: Option<harness.TurnBackup> = if ticket.root { harness.begin_turn_backup(home,job) } else { .None }
-    let result = perform_agent_job(home,job,ticket)
+    let result = perform_agent_job(home,job,ticket,sticky)
     // The ticket outlives an individual model call. Release managed leases on every
     // exit, including a cancelled or failed one, before any follow-up can acquire them.
     end_host_session(ticket.agent,home.cwd)
+    if ticket.user { save_user_turn(home,sticky,job,result,before); return }
     if !ticket.root {
         job.record.data.execution_state = .Some(if result.interrupted { .Interrupted } else if result.success { .Completed } else { .Errored })
     }
@@ -102,14 +101,14 @@ fn run_agent_job(home: harness.Home, ticket: AgentTicket, sticky: std.sync.Share
 }
 
 priv fn agent_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
-    needs { harness.Runtime, RuntimeSettings, AgentPool } {
+    needs { TurnRuntime, RuntimeSettings, AgentPool } {
     let current: Option<AgentTicket> = .None
     let pause: i64 = 10
     while !std.tasks.scope_cancelled() {
         if current.is_none() { current = agent_take() }
         let .Some(ticket) = current else {
             std.tasks.sleep(std.time.millis(pause)) catch { std.tasks.Cancelled { .. } => break }
-            pause = std.num.min(100,pause * 2)
+            pause = std.num.min(40,pause * 2)
             continue
         }
         pause = 10
@@ -134,12 +133,14 @@ priv fn agent_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<
 }
 
 fn agent_workers(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
-    needs { harness.Runtime, RuntimeSettings, AgentPool } {
+    needs { TurnRuntime, RuntimeSettings, AgentPool } {
     scope {
         let handles = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for _n in 0..AGENT_WORKERS {
             handles.push(fork { agent_worker(home,sticky) })
         }
+        handles.push(fork { title_worker(home,sticky) })
         handles.drain_with { move t => t.join_ok() }
     }
+    leftover_turns(home,sticky)
 }

@@ -122,7 +122,7 @@ priv fn ready_mobile(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<
     assert hello.body.contains(r#""subprotocol":"cowork.jsonrpc.v1""#)
     assert hello.body.contains(r#""toolRetryLineage":true"#) && !hello.body.contains("websocket")
     let ack = mobile_rpc(home,sticky,bridge,device,grants,MOBILE_READY)
-    assert ack.status == 202 && ack.body == "" && ack.work.is_none()
+    assert ack.status == 202 && ack.body == "" && ack.start.is_none()
 }
 
 priv fn mobile_handshake_case(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
@@ -192,7 +192,7 @@ test "mobile handshake matches native capabilities and optional JSON-RPC version
         let bridge = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
         defer dispose_mobile(move bridge)
         let base = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
-        provide { RuntimeResources(base),model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,KeptProviderLogins(.None) } {
+        provide { RuntimeResources(base),model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,KeptProviderLogins(.None),providers.KeptCodexServers } {
             mobile_handshake_case(home,sticky,bridge)
         }
     }

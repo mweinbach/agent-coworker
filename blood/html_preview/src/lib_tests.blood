@@ -51,6 +51,8 @@ test "a helper that hangs, breaks or says too much is stopped, and what it said 
     }
 }
 
+priv fn let_them_start() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(200)) }
+
 test "cancelling stops the helper, and only two run at a time" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -61,7 +63,7 @@ test "cancelling stops the helper, and only two run at a time" {
             let all = std.tasks.scope_token()
             let waiting = fork { (try in_turn(busy, script("exit 0", 100), page("x", 60_000))) is .Err(Failure { why: "cancelled" }) }
             let running = fork { why_not(script("exec sleep 60", 100), page("x", 60_000)) == "cancelled" }
-            std.sys.Clock.sleep(std.time.millis(200))
+            let_them_start()
             all.cancel()
             let (first, second) = (waiting.join_ok(), running.join_ok())
             assert first && second

@@ -38,8 +38,9 @@ priv fn is_allowed(allowed: Option<Vec<str>>, tool: str) -> bool {
 /// The tools of its own that Claude Code may use at all. None is all of them.
 fn tools_for(request: inference.StepRequest) -> Option<Vec<str>> {
     if request.tools_are_off() { return .Some([]) }
-    if request.allowed_tools is .None { return .None }
-    let out = [t.clone() for t in NATIVE_TOOLS if is_allowed(request.allowed_tools, t)]
+    let own_shell = request.uses_own_shell()
+    if request.allowed_tools is .None && !own_shell { return .None }
+    let out = [t.clone() for t in NATIVE_TOOLS if is_allowed(request.allowed_tools, t) && !(own_shell && t == "Bash")]
     // Without it, Claude Code hides nothing.
     if !request.hidden_tools().is_empty() { out.push(SEARCH.clone()) }
     .Some(out)
@@ -50,7 +51,7 @@ priv const SEARCH: str = "ToolSearch"
 
 /// The tools of Cowork's that Claude Code gets.
 pub fn offered_tools(request: inference.StepRequest) -> Vec<inference.ToolDefinition> {
-    if request.tools_are_off() { [] } else { agent_program.tools_to_offer(request.tools, request.allowed_tools) }
+    if request.tools_are_off() { [] } else { agent_program.tools_to_offer(request.tools, request.allowed_tools, request.uses_own_shell()) }
 }
 
 /// Something that Claude Code asks us in the middle of a turn, and waits for.
@@ -108,6 +109,8 @@ pub fn Question.rule(q: Question, request: inference.StepRequest) -> Rule {
         return .Refused {
             why: "Native tool '${tool}' is disabled because provider-native HTTP clients cannot enforce Cowork's DNS-pinned SSRF protection; use Cowork's bridged webFetch tool instead.",
         }
+    } else if request.uses_own_shell() && cowork_name(tool) == .Some("bash") {
+        return .Refused { why: "Use mcp__cowork__bash for commands. It runs them in the sandbox that this session asks for." }
     } else if !is_allowed(request.allowed_tools, tool) {
         return .Refused { why: "Tool '${tool}' is not allowed by this session's tool policy." }
     } else if cowork_name(tool) == .Some("AskUserQuestion") {

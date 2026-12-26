@@ -1,6 +1,6 @@
 /// Signing in with ChatGPT and out again. Codex does it, always in Cowork's own folder, so the user's own Codex stays as it
 /// is. Codex reads its login only when it starts: after each of these, end the servers that wait for a turn with
-/// [[CodexServers.end_idle]], for every session. Then ask [[read_logins]] again, with `since` from now.
+/// [[CodexPool.end_all]]. Then ask [[read_logins]] again, with `since` from now.
 namespace providers
 
 /// A login that has begun. The user has to open its page, and Codex waits for them until this is finished or closed. Two at

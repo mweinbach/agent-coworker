@@ -26,6 +26,7 @@ Package {
         Dep { name: "runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "sandbox_core" }
+        Dep { name: "shell_tools", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "sign_in", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "tar" }

@@ -1,0 +1,178 @@
+namespace server
+
+priv fn person_says(home: harness.Home, thread: str, text: str) -> harness.Job needs { harness.Disk, tool_files.FileSys } fails { protocol.Fault } {
+    harness.reserve(home,protocol.TurnStartParams {
+        thread_id: thread.clone(), input: .Text(text.clone()), client_message_id: .None, references: .None, retry: .None, tools: .None,
+    })?
+}
+
+priv fn put_live(clients: std.sync.Shared<std.sync.Mutex<Clients>>, job: harness.Job) {
+    clients.with_mutex { mut c => c.live.insert(job.record.session_id.clone(),Active { id: job.id.clone() }) }
+}
+
+/// Lets the other tasks run. False if the test is over.
+fn nap(ms: i64) -> bool needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(ms)) catch { std.tasks.Cancelled { .. } => return false }
+    true
+}
+
+test "one socket starts turns in two threads, and neither needs the socket" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("user-turns")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let clients = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move clients)
+        let peer = Peer { initialized: true, ready: true, agent_owner: "socket" }
+        let threads = [parent_for_agents(home)?,parent_for_agents(home)?]
+        for thread in threads {
+            let raw = r#"{"id":1,"method":"turn/start","params":{"threadId":"THREAD","input":"hello"}}"#.replace("THREAD",thread)
+            let reply = clients.with_mutex { mut c => dispatch(home,mut peer,raw,mut c) }
+            assert reply.len() == 1 && reply[0].contains("result")
+            let .Some(job) = std.mem.take(mut peer.pending) else { assert false; return }
+            begin_user_turn(home,clients,job,peer.agent_owner)
+            let again = clients.with_mutex { mut c => dispatch(home,mut peer,raw,mut c) }
+            assert again[0].contains("error") && peer.pending.is_none()
+        }
+        agent_disconnect(peer.agent_owner)
+        for thread in threads {
+            let .Some(ticket) = agent_take() else { assert false; return }
+            assert ticket.user && ticket.agent == thread && !turn_halted(ticket,clients)
+            let job = prepared_turn(ticket)?
+            save_user_turn(home,clients,job,harness.Finished { messages: [], text: "Hi.", success: true },.None)
+            assert agent_done(home,ticket)?.is_none()
+            // Both the prompt and the answer are read from the journal, by the same socket or by the next one.
+            let .Some(cursor) = peer.watches.find({ w => w.thread == thread }) else { assert false; return }
+            let news = harness.since(home,thread,cursor.after)?
+            assert news.frames[0].contains("turn/started") && news.frames[news.frames.len()-1].contains("turn/completed")
+            assert !news.frames.any({ f => f.contains("thread/started") })
+        }
+        assert clients.with_mutex({ mut c => c.live.is_empty() })
+    }
+}
+
+test "tools that ask at the same time get one answer each, and stopping the turn ends the wait" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("user-asks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let clients = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move clients)
+        let job = person_says(home,parent_for_agents(home)?,"ask me")?
+        put_live(clients,job)
+        begin_user_turn(home,clients,job,"")
+        let .Some(ticket) = agent_take() else { assert false; return }
+        let thread = ticket.agent
+        let (one,two,three) = scope {
+            let one = fork { ask_watchers(ticket,clients,"one","frame-one") }
+            let two = fork { ask_watchers(ticket,clients,"two","frame-two") }
+            let answered: u64 = 0
+            let until = std.sys.Clock.now()+5_000_000_000
+            while answered < 2 && std.sys.Clock.now() < until {
+                answered += clients.with_mutex { mut c =>
+                    let .Some(open) = pending(c,thread,.None) else { return 0 }
+                    let peer = Peer { ready: true }
+                    follow(mut peer,thread,0)
+                    peer.watches[0].question = .Some(open.id.clone())
+                    if decide(mut c,peer,open.id,.Ok(loose.text(open.frame))) { 1 } else { 0 }
+                }
+                if !nap(2) { break }
+            }
+            let three = fork { ask_watchers(ticket,clients,"three","frame-three") }
+            let _ = nap(30)
+            let stop = protocol.TurnInterruptParams { thread_id: thread.clone(), turn_id: .None, include_subagents: .None }
+            assert clients.with_mutex({ mut c => interrupt(mut c,stop) })
+            (one.join_ok(),two.join_ok(),three.join_ok())
+        }
+        assert one is .Ok(a) && a == loose.text("frame-one")
+        assert two is .Ok(b) && b == loose.text("frame-two")
+        assert three.is_err()
+        // A phone can't hide a password, so a turn from there gets an answer at once.
+        let mine = ticket.clone()
+        mine.phone = true
+        assert is_phone("mobile:1:handset") && ask_watchers(mine,clients,"req_secret_turn_0","frame") == .Err(NOT_ON_PHONES)
+        assert !tell_watchers(home,ticket,clients,"item/agentMessage/delta","late")
+    }
+}
+
+test "what the journal doesn't keep goes once to those who watch, and old news makes room" {
+    let clients = Clients {}
+    clients.say("a","before")
+    let peer = Peer { ready: true, heard: clients.said_last, seen: clients.generation }
+    follow(mut peer,"a",0)
+    assert clients.news_for(peer).is_none()
+    clients.live.insert("a",Active { id: "turn" })
+    clients.say("a","progress")
+    clients.say("b","elsewhere")
+    clients.say("","everyone")
+    let .Some(news) = clients.news_for(peer) else { assert false; return }
+    assert news.frames == ["progress","everyone"] && news.busy
+    peer.heard = news.heard
+    peer.seen = news.stamp
+    assert clients.news_for(peer).is_none()
+    for i in 0..2000 { clients.say("a","n$i") }
+    let .Some(late) = clients.news_for(peer) else { assert false; return }
+    assert late.frames.len() < 2000 && late.frames[late.frames.len()-1] == "n1999"
+    assert clients.said_bytes < 10_000
+}
+
+test "a queue full of people's turns leaves workers for subagents" {
+    provide { std.tasks.PoolTasks,KeptAgents } {
+        let shared = AgentPool.shared()
+        defer std.sync.Shared.release_mutex(move shared)
+        shared.with_mutex { mut q =>
+            for i in 0..30 { q.work.push(AgentTicket { parent: "", agent: "u$i", turn: "t", message: "", root: true, user: true }) }
+            for i in 0..30 { q.work.push(AgentTicket { parent: "", agent: "r$i", turn: "t", message: "", root: true }) }
+            for i in 0..30 { q.work.push(AgentTicket { parent: "p", agent: "c$i", turn: "t", message: "" }) }
+        }
+        let (people,roots,children) = (0u64,0u64,0u64)
+        for _n in 0..AGENT_WORKERS {
+            let .Some(t) = agent_take() else { break }
+            if t.user { people += 1 } else if t.root { roots += 1 } else { children += 1 }
+        }
+        assert people == 8 && roots == 4 && children == 8
+    }
+}
+
+test "a person's turn runs on the real harness without any socket" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("user-runs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let thread = parent_for_agents(home)?
+        let listener = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move listener)
+        let port = listener.port
+        home.endpoint = .Some("http://127.0.0.1:${port}/v1")
+        let clients = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move clients)
+        let job = person_says(home,thread,"keep going")?
+        put_live(clients,job)
+        begin_user_turn(home,clients,job,"")
+        let settings = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
+        let asked = provide { RuntimeResources(settings),tool_core.NoHost, sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
+            provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}) } {
+                provide { providers.KeptCodexServers, tools.NoWorkflow,
+                    agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    scope {
+                        let model = fork { serve_model_fixture(listener) }
+                        let workers = fork { agent_workers(home,clients) }
+                        let until = std.sys.Clock.now()+20_000_000_000
+                        while std.sys.Clock.now() < until && !clients.with_mutex({ mut c => c.live.is_empty() }) {
+                            if !nap(10) { break }
+                        }
+                        workers.cancel()
+                        model.join_ok()
+                    }
+                }
+            }
+        }
+        assert asked is .Some(body) && body.contains("keep going")
+        let all = harness.since(home,thread,0)?
+        assert all.frames.any({ f => f.contains("Offline result") })
+        assert all.frames[all.frames.len()-1].contains(r#""status":"completed""#)
+    }
+}

@@ -606,7 +606,8 @@ jobs:
   blood:
     name: Blood (${{ matrix.host }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    # Compiling everything for Windows takes most of this.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:

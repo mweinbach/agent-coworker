@@ -194,8 +194,16 @@ Codex, Claude Code and Antigravity are programs that we start:
 - `providers.Programs.ready` does that for a provider and gives the `Programs` that `step` takes. A download can take long, so call it before `step`.
 - Each of these programs runs a whole turn as one step. Set `RequestPolicy.step_timeout_ms` to `.None` for them, as Rust does, or a long turn ends after 5 minutes.
 - They run Cowork's tools and ask for permission through `agent_program.HostTools`. Provide `agent_program.NoHostTools` where there are none.
+- `harness/src/native_approval.blood` answers their permission requests with the policy that Cowork's own tools have. Where the policy restricts commands, Claude Code gets Cowork's `bash` in place of its own.
 - Antigravity is ported. We ran a step with the real `agy` 1.6.3 against a made-up Gemini server: it used one of Cowork's tools, asked for permission, and went on with the session in the next step.
 - `agy` on its own writes files in the project without asking, and a project's settings can switch off more of its questions. So we give it a hook that makes it ask before every tool, also in its subagents. We saw the real `agy` stop for a command and for a file. Reading inside the project gets a yes without asking the user. On Windows nobody has run the hook yet.
+- `agy` runs unmodified, and Cowork only talks to it over the Agent Client Protocol. We read [Google's terms](https://antigravity.google/terms/) on 2026-12-25, and these rules come from them:
+  - Without an API key, `agy` uses the sign-in that the user made in Antigravity itself. We never read, copy or pass on its tokens, and only ask `agy models` whether somebody is signed in.
+  - That sign-in isn't used for calls without tools, such as chat titles or a summary of a long chat.
+  - Each permission is for one call. We never pass `--dangerously-skip-permissions`.
+  - We don't pass `--disable-telemetry` with the user's own sign-in. The user's setting in Antigravity counts.
+  - Cowork's instructions go into `_meta.antigravity.systemPrompt.append` if `agy` says that it takes them. The session then goes on after they or the tools have changed. If a session is gone, the new one gets the earlier conversation as text. The terms don't mention that.
+- When somebody can answer, `agy` asks its questions with a form (`elicitation/create`), and the user gets Cowork's own question card. Nobody has tried the form or the instructions with the real `agy` yet.
 - A project can bring its own hooks, MCP servers and plugins for `agy`, which start as soon as the session does and without asking. We found no way to switch them off. So a step asks through `HostTools.approves` before it starts `agy` in such a project. A caller that has already asked sets `trusts_project`.
 - `agy` writes an error from Google's API as if it were the answer. The step ends with an error instead.
 - Pictures, PDFs and other attachments go to Antigravity and Claude Code as far as each takes them. For the rest the model gets a note, so it can say that it didn't see the file.
@@ -205,7 +213,7 @@ Codex, Claude Code and Antigravity are programs that we start:
 - For the Claude SDK, only pass a key that the user saved for it. `ANTHROPIC_API_KEY` in our environment would be billed in place of the subscription, and `CLAUDE_CODE_OAUTH_TOKEN` ends the step with an error.
 - Cowork runs the Claude Code that the user installed if it's at least the release that Cowork would download.
 - Codex is ported. We ran turns with the real Codex 0.180.0 and a made-up model: an answer, one of Cowork's tools, a message during the turn, stopping, and going on with the thread. Nobody has tried it with a real login yet.
-- Codex's app server stays for the next turn. Provide `providers.KeptCodexServer` once for each session, and call `CodexServers.end_idle()` when the login or the settings change. `agent_program.RunningTurn` gives Codex what the user says during a turn.
+- Codex's app server stays for the next turn. Provide `providers.KeptCodexServers` once and `providers.ChatCodex` for each turn, and call `CodexPool.end_all()` when the login or the settings change. `agent_program.RunningTurn` gives Codex what the user says during a turn.
 - Codex can only read until the caller puts the user's rights into `programs.codex.setup.rights`.
 - On macOS, Claude Code 2.1.330 and Antigravity 1.6.3 were really downloaded, checked, installed and asked for their version. On Windows and Linux this only compiles.
 
@@ -259,7 +267,7 @@ What the server (step 8) calls for each request:
 
 Keep one `AwsLogin` for the whole program. `from` is a `providers.ModelSources`.
 
-After a login or logout, call `CodexServers.end_idle()` for every session, then `read_logins` with `since` set to now.
+After a login or logout, call `CodexPool.end_all()`, then `read_logins` with `since` set to now.
 
 Claude Code has completed two live turns with the user's own sign-in, one of them with a tool that it had to search for. Still to do: a live turn with each of the others.
 
@@ -361,13 +369,13 @@ The 61 built-in entries include separate thread operations and both memory confi
 
 - `storage` saves each turn claim and its start notice in one SQLite transaction. Completion and crash recovery save the final status and notice together. Streamed item changes and resolved decisions go into the per-thread journal before delivery. A retry uses the stored receipt and adds no duplicate notices.
 - `harness` reads the thread, its projected feed, journal tail and replay health. `thread/hydrate` can project only the turns affected after a cursor. The snapshot comes from committed history. `thread/resume` accepts a cursor for replay. If the cursor is ahead of the tail, or the journal cannot supply a contiguous suffix, reload a snapshot. The development build bounds each replay at 16 MiB. For a thread from the earlier build with no journal, the stored turns are still readable.
-- `server` keeps an independent cursor per socket and thread. Starting or resuming a thread follows it. Unsubscribing and muting affect only that socket. A reconnect can receive a decision receipt even if the cursor has passed that event. A pending question or approval stays on its original socket. HTTP has no live subscriptions. An owner disconnect interrupts the turn as in 8b.
+- `server` keeps an independent cursor per socket and thread. Starting or resuming a thread follows it. Unsubscribing and muting affect only that socket. A reconnect can receive a decision receipt even if the cursor has passed that event. A turn isn't tied to a socket: it goes on after a disconnect, and every client that follows the thread is offered its pending question. HTTP has no live subscriptions.
 - `cowork/workspace/bootstrap`, `cowork/session/state/read`, the offline provider catalog, authentication methods and status routes work without a profile, SDK process or network probe. Session harness context, a loopback OpenAI model and `maxSteps` persist and affect subsequent runs. Changing them mid-turn fails. Credentials stay outside this server. The [development instructions](../blood/README.md#try-the-local-server) cover local verification.
 
 **8d. Run the rest of the session on the same store.** The protocol already has the wire types. Keep the turn owner, the workspace and the client that answers a decision separate.
 
 - The harness reserves all typed user inputs and client message ids once. The journal and the saved turn use the same prompt item. Replay shows it even after a crash. The model history holds accepted media. Uploads, mentions, references and saved prompts are limited to the owning workspace. The harness also manages usage limits, defaults, child roles, memory, exports, imports, local forks and agent profiles.
-- The server creates a tool host and cost ledger for each job. Agent turns run in a bounded pool per listener. A pending decision may also be answered by a client that has subscribed and received it. The first valid decision wins. A socket that disconnects cannot answer approvals for background work.
+- The server creates a tool host and cost ledger for each job. All turns run in one bounded pool per listener, up to eight of them started by people, with workers kept free for subagents. A pending decision may also be answered by a client that has subscribed and received it. The first valid decision wins. A socket that disconnects cannot answer approvals for background work.
 - A socket owns its subscriptions, Office edits, request ids and agent notices. The listener owns the workspace grants. Runtime, provider and MCP calls run outside the live turn registry lock. No project can enable a provider, choose an arbitrary address for a stored key, enable a runtime download or trust its own MCP servers.
 - Authenticated control routes cover workspace files and Office, skills, plugins, marketplaces, MCP, sign-in, provider settings and additional workspaces named by the launcher. A second workspace has its own loopback listener and browser token. Cold startup claims the development home once, recovers orphaned jobs and reopens the journal.
 - `server/src/downloads.blood` gets the managed runtime, the agent programs and newer facts about models, if the launcher passes `--allow-downloads`. Prices of sampling by MCP servers and the workflow's check of model names still go by the bundled catalog.

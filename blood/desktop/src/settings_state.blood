@@ -144,10 +144,8 @@ struct Options {
     channels: Vec<Channel> = [],
     /// Days after which archived chats are deleted. 0 keeps them.
     delete_after: u64 = 0,
-    /// What the server may do once it starts: use tools, MCP servers and saved memory, and skip every approval.
-    tools: bool = false,
-    mcp: bool = false,
-    memory: str = "",
+    /// How chats use saved memory, and whether the server skips every approval.
+    memory: str = "auto",
     yolo: bool = false,
     /// Folders keep their own settings. Otherwise `shared` goes to each folder that opens.
     per_folder: bool = false,
@@ -180,7 +178,7 @@ fn Options.saved(o: Options) -> std.json.Value {
         ("hiddenFiles",loose.flag(o.hidden_files)), ("developer",loose.flag(o.developer)),
         ("iconOn",loose.flag(o.icon_on)), ("shortcutOn",loose.flag(o.shortcut_on)), ("shortcut",loose.text(o.shortcut)),
         ("deleteArchivedAfter",number(o.delete_after)), ("telemetry",loose.list(on)), ("flags",flags.finish()),
-        ("allowTools",loose.flag(o.tools)), ("allowMcp",loose.flag(o.mcp)), ("memory",loose.text(o.memory)), ("yolo",loose.flag(o.yolo)),
+        ("memory",loose.text(o.memory)), ("yolo",loose.flag(o.yolo)),
         ("perFolder",loose.flag(o.per_folder)), ("shared",if o.shared.encode().len() > 32768 { .Null } else { o.shared.clone() }),
         ("noStudio",loose.flag(o.no_studio)), ("hiddenModels",loose.list(texts(o.hidden_models))),
     ])
@@ -197,8 +195,6 @@ fn Options.read(v: std.json.Value, dark: bool) -> Options {
     o.icon_on = get(v,"iconOn").as_bool() ?? true
     o.shortcut_on = get(v,"shortcutOn").as_bool() ?? false
     o.delete_after = std.num.min(loose.count_at(v,"deleteArchivedAfter") ?? 0,3650)
-    o.tools = get(v,"allowTools").as_bool() ?? false
-    o.mcp = get(v,"allowMcp").as_bool() ?? false
     if string(v,"memory") is "off" | "review" | "auto" { o.memory = string(v,"memory") }
     o.yolo = get(v,"yolo").as_bool() ?? false
     o.per_folder = get(v,"perFolder").as_bool() ?? false

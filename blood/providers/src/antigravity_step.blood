@@ -155,12 +155,14 @@ fn AntigravityTurn.launch(t: AntigravityTurn, broker: Option<agent_program.KeyBr
 /// The caller's arguments, and ours unless they are there already.
 priv fn AntigravityTurn.launch_args(t: AntigravityTurn, has_server: bool) -> Vec<str> needs { std.sys.Fs } fails { inference.CallError } {
     let args = t.how.args.clone()
-    let add: Vec<Vec<str>> = [["acp"], ["--disable-telemetry"]]
+    let add: Vec<Vec<str>> = [["acp"]]
     if t.key.is_none() && !t.uses_cloud {
-        // With the user's own login it uses their folder. What they have customized there isn't for Cowork.
+        // With the user's own login it uses their folder. What they have customized there isn't for Cowork. Whether it
+        // sends usage data stays their choice, because Google's terms ask for that with some models.
         add.push(["--include-default-customizations=false"])
-    } else if !args.contains("--gemini-dir") && !args.contains("--gemini_dir") {
-        add.push(["--gemini-dir", agent_runtimes.prepare_gemini_dir(t.how.home, t.key.is_some())?])
+    } else {
+        add.push(["--disable-telemetry"])
+        if !args.contains("--gemini-dir") && !args.contains("--gemini_dir") { add.push(["--gemini-dir", agent_runtimes.prepare_gemini_dir(t.how.home, t.key.is_some())?]) }
     }
     // Without it, it takes no servers from us.
     if has_server { add.push(["--process-per-session"]) }
@@ -181,6 +183,7 @@ priv struct AntigravitySession {
     id: str,
     model: str,
     takes: antigravity_acp.Takes,
+    takes_prompt: bool,
     /// Where it goes on, if it isn't new.
     from: Option<antigravity_acp.ResumePoint>,
 }
@@ -194,7 +197,7 @@ priv fn AntigravityTurn.converse(
     let all = t.request.messages
     let blocks = if session.from is .Some(p) {
         antigravity_acp.new_messages(all[p.first_new..], session.takes)
-    } else { antigravity_acp.whole_prompt(t.system_prompt(), all, session.takes) }
+    } else { antigravity_acp.whole_prompt(if session.takes_prompt { "" } else { t.system_prompt() }, all, session.takes) }
     if blocks.is_empty() { fail inference.CallError { message: "Antigravity ACP runtime requires a user message." } }
 
     let updates = antigravity_acp.Updates.new(t.request.turn_id, session.id)
@@ -207,7 +210,7 @@ priv fn AntigravityTurn.converse(
     let before: Option<f64> = if session.from is .Some(p) { p.cost } else { .None }
     let (cost, session_cost) = antigravity_acp.turn_cost(usage.estimated_cost_usd, before)
     usage.estimated_cost_usd = cost
-    let continuation = antigravity_acp.continuation_after(t.request, t.tools, session.id, message, session_cost)
+    let continuation = antigravity_acp.continuation_after(t.request, t.tools, session.id, message, session_cost, session.takes_prompt)
     let shares: Vec<inference.ModelShare> = if session.model == t.request.model { [] } else { [inference.ModelShare { model: session.model.clone(), usage: usage.clone() }] }
     inference.StepResult { message, usage, shares, continuation }
 }
@@ -215,17 +218,18 @@ priv fn AntigravityTurn.converse(
 /// Signs in if need be, and begins the session or goes on with the last one.
 priv fn AntigravityTurn.open_session(t: AntigravityTurn, mut peer: agent_program.Peer, servers: std.json.Value) -> AntigravitySession
     needs { std.sys.Clock } fails { inference.CallError } {
-    let can = antigravity_acp.Abilities.of(peer.call("initialize", antigravity_acp.hello(t.how.version), agent_program.CALL_MS)?)?
+    let can = antigravity_acp.Abilities.of(peer.call("initialize", antigravity_acp.hello(t.how.version, t.can_ask()), agent_program.CALL_MS)?)?
     if !t.tools.is_empty() && !can.takes_servers {
         fail inference.CallError { message: "Antigravity ACP runtime does not support HTTP MCP servers required to bridge Cowork harness tools." }
     }
-    let from: Option<antigravity_acp.ResumePoint> = if can.resumes { antigravity_acp.resume_point(t.request, t.tools) } else { .None }
+    let prompt = if can.takes_prompt { t.system_prompt() } else { "" }
+    let from: Option<antigravity_acp.ResumePoint> = if can.resumes { antigravity_acp.resume_point(t.request, t.tools, can.takes_prompt) } else { .None }
     if from is .Some(p) {
-        let resumed = try peer.call("session/resume", antigravity_acp.session_params(.Some(p.session.clone()), t.cwd, servers), agent_program.CALL_MS)
+        let resumed = try peer.call("session/resume", antigravity_acp.session_params(.Some(p.session.clone()), t.cwd, servers, prompt), agent_program.CALL_MS)
         // It may have forgotten the session. Then all goes into a new one.
         if resumed is .Ok(answer) { return t.set_up(mut peer, p.session, answer, can, from)? }
     }
-    let new = antigravity_acp.session_params(.None, t.cwd, servers)
+    let new = antigravity_acp.session_params(.None, t.cwd, servers, prompt)
     let answer = peer.call("session/new", new, agent_program.CALL_MS) catch {
         e => {
             let has_way = t.key.is_some() || t.uses_cloud
@@ -264,7 +268,7 @@ priv fn AntigravityTurn.set_up(
     if choices.choose_mode(id)? is .Some(change) {
         peer.call(change.method, change.params, agent_program.CALL_MS) catch { e => fail about(e, "Antigravity can't be made to ask for permission: ${e.message}") }
     }
-    AntigravitySession { id: id.clone(), model, takes: can.takes, from: from.clone() }
+    AntigravitySession { id: id.clone(), model, takes: can.takes, takes_prompt: can.takes_prompt, from: from.clone() }
 }
 
 /// `e` with another message, unless that is about something else.
@@ -296,7 +300,7 @@ priv fn AntigravityTurn.prompt(
     defer std.sync.Channel.release(move waiting)
     scope {
         // Each returns the id of its question if the turn ended first.
-        let questions = Vec.new_linear<std.tasks.Task<Option<std.json.Value>, std.tasks.NoError>>()
+        let questions = Vec.new_linear<std.tasks.Task<Option<Unanswered>, std.tasks.NoError>>()
         let answer: Result<std.json.Value, inference.CallError> = loop {
             match (try peer.next(outbox)) {
                 .Err(e) => break .Err(e)
@@ -309,9 +313,12 @@ priv fn AntigravityTurn.prompt(
                     if antigravity_acp.ended_call(params) is .Some(call) { changes.ended(call) }
                 }
                 .Ok(.Some(.Call { id, method, params })) => {
-                    if method == ASKS_PERMISSION {
+                    let asking: Option<Asking> = if method == ASKS_PERMISSION {
                         let known: Option<std.json.Value> = if antigravity_acp.call_id(params) is .Some(call) { updates.about(call) } else { .None }
-                        let _ = waiting.try_send(Asking { id, question: antigravity_acp.Question.of(params, known) })
+                        .Some(.Permission { id: id.clone(), question: antigravity_acp.Question.of(params, known) })
+                    } else if method == antigravity_acp.ASKS_FORM && t.can_ask() { .Some(.Form { id: id.clone(), params }) } else { .None }
+                    if asking is .Some(open) {
+                        let _ = waiting.try_send(open.clone())
                         questions.push(fork { t.answer_next(waiting, outbox, changes) })
                     } else { outbox.refuse(id, -32601, "Unsupported ACP client method: ${method}") }
                 }
@@ -320,23 +327,43 @@ priv fn AntigravityTurn.prompt(
         // It has to know that the turn is over before it hears that nobody answered.
         if answer is .Err(_) { outbox.tell("session/cancel", antigravity_acp.cancel_params(session)) }
         std.tasks.scope_token().cancel()
-        questions.drain_with { move q => if q.join_ok() is .Some(id) { outbox.answer(id, antigravity_acp.no_answer()) } }
+        questions.drain_with { move q => if q.join_ok() is .Some(open) { outbox.answer(open.id, open.answer) } }
         peer.say_last(outbox)
         changes.all_ended()
         answer?
     }
 }
 
-priv struct Asking { id: std.json.Value, question: antigravity_acp.Question }
+priv enum Asking {
+    Permission { id: std.json.Value, question: antigravity_acp.Question },
+    Form { id: std.json.Value, params: std.json.Value },
+}
 
-/// Answers one of `waiting`. Returns its id if the turn ends first.
+/// A question that the turn left behind, and what Antigravity hears about it.
+priv struct Unanswered { id: std.json.Value, answer: std.json.Value }
+
+/// Whether Antigravity may ask the user something.
+fn AntigravityTurn.can_ask(t: AntigravityTurn) -> bool { t.request.can_ask() && !t.request.tools_are_off() }
+
+/// Answers one of `waiting`. Returns it if the turn ends first.
 priv fn AntigravityTurn.answer_next(
     t: AntigravityTurn, waiting: std.sync.Channel<Asking>, outbox: agent_program.Outbox, changes: agent_program.FileChanges,
-) -> Option<std.json.Value> needs { agent_program.HostTools, std.sys.Fs, std.tasks.Tasks } {
-    let .Ok(Asking { id, question }) = waiting.try_recv() else { return .None }
-    let yes = t.approves(question, changes)
-    if std.tasks.scope_cancelled() { return .Some(id) }
-    outbox.answer(id, antigravity_acp.permission(question.params, yes))
+) -> Option<Unanswered> needs { agent_program.HostTools, std.sys.Fs, std.tasks.Tasks } {
+    let .Ok(next) = waiting.try_recv() else { return .None }
+    match next {
+        .Permission { id, question } => {
+            let yes = t.approves(question, changes)
+            if std.tasks.scope_cancelled() { return .Some(Unanswered { id, answer: antigravity_acp.no_answer() }) }
+            outbox.answer(id, antigravity_acp.permission(question.params, yes))
+        }
+        .Form { id, params } => {
+            let answer = if antigravity_acp.Form.of(params) is .Some(form) {
+                form.answer(agent_program.HostTools.ask_user(antigravity_acp.ASKS_FORM, form.questions))
+            } else { antigravity_acp.not_answered() }
+            if std.tasks.scope_cancelled() { return .Some(Unanswered { id, answer: antigravity_acp.form_cancelled() }) }
+            outbox.answer(id, answer)
+        }
+    }
     .None
 }
 

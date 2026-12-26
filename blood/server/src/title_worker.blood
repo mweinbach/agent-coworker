@@ -1,0 +1,41 @@
+/// Names new chats beside their first turn. See `harness/src/titles.blood`.
+namespace server
+
+const MOST_TITLES: u64 = 32
+
+priv struct Waiting { work: harness.Naming, name: harness.Named }
+
+/// The first turn of a chat gave it a name. Everybody's list shows it, and a model may find a better one.
+fn Clients.name(mut c: Clients, job: harness.Job) {
+    let .Some(work) = job.naming() else { return }
+    c.say("",harness.title_notice(work.thread,work.title,.Heuristic))
+    if c.titles.len() < MOST_TITLES { c.titles.push(work.clone()) }
+}
+
+/// One small request at a time, so that it never takes a worker from a turn.
+fn title_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { TurnRuntime } {
+    let waiting: Vec<Waiting> = []
+    while !std.tasks.scope_cancelled() {
+        let next: Option<harness.Naming> = sticky.with_mutex { mut c => c.titles.try_remove(0) }
+        if next is .Some(work) {
+            if harness.model_title(home,work) is .Some(name) {
+                sticky.with_mutex { mut c => c.say("",harness.title_notice(work.thread,name.title,.Model)) }
+                waiting.push(Waiting { work: work.clone(), name: name.clone() })
+            }
+        }
+        waiting = [Waiting { work: w.work.clone(), name: w.name.clone() } for w in waiting if !is_at_rest(home,sticky,w)]
+        std.tasks.sleep(std.time.millis(if next.is_some() { 5 } else { 60 })) catch { std.tasks.Cancelled { .. } => break }
+    }
+}
+
+/// A turn saves the whole session, so the name waits for its end.
+priv fn is_at_rest(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, w: Waiting) -> bool needs { harness.Disk } {
+    if sticky.with_mutex({ mut c => c.live.contains(w.work.thread) }) { return false }
+    let at = home.clone()
+    at.cwd = w.work.cwd.clone()
+    match try harness.save_title(at,w.work.thread,w.name) {
+        .Ok(done) => done
+        // The chat is gone.
+        .Err(_) => true
+    }
+}

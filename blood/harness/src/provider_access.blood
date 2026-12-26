@@ -80,6 +80,14 @@ fn connections(home: Home, p: Profile) -> config.ConnectionStore needs { Disk } 
     p.saved.clone() ?? config.ConnectionStore.empty()
 }
 
+/// The keys of the web search services, read again for every turn like the providers' own. A store that can't be read
+/// only takes away the search.
+pub fn tool_keys(home: Home) -> config.ToolApiKeys needs { Disk } {
+    let .Some(p) = home.profile else { return config.ToolApiKeys {} }
+    let .Ok(saved) = try connections(home,p) else { return config.ToolApiKeys {} }
+    saved.tool_api_keys.clone() ?? config.ToolApiKeys {}
+}
+
 /// Not printable or serializable. Never put this object into VM state, notices or history.
 struct Access {
     url: Option<str> = .None,
@@ -146,8 +154,10 @@ fn access(home: Home, id: protocol.ProviderId) -> Access needs { Disk } fails { 
     if key is .Some(k) { sign_in.check_key(k) catch { _ => fail invalid("Invalid API key. For a subscription use the Claude Code sign-in.") } }
     if id == .AntigravityAcp {
         let .Some(how) = p.programs.antigravity else { fail invalid("Select an installed Antigravity command to use this provider.") }
-        if key.is_none() { fail invalid("Configure a provider API key for Antigravity.") }
-        return Access { key, programs: providers.Programs { antigravity: .Some(how.clone()) } }
+        let mine = how.clone()
+        // Without a key it is the user's own sign-in with Antigravity, which only Antigravity itself can find and read.
+        if key.is_none() && home.user_env.get("HOME").is_some() { mine.env = home.user_env.clone() }
+        return Access { key, programs: providers.Programs { antigravity: .Some(mine) } }
     }
     if key.is_none() { fail invalid("Configure an API key for this provider.") }
     Access { key }

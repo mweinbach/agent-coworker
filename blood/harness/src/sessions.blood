@@ -75,7 +75,7 @@ priv fn start(home: Home, mut db: storage.SessionDb, p: protocol.ThreadStartPara
         uploads_directory: .Some(config.join(home.cwd,"uploads")),
         working_directory: home.cwd.clone(), created_at: now.clone(), updated_at: now.clone(), enable_mcp: home.enable_mcp }
     let .Some(history) = turn_history(data) else { fail busy() }
-    if home.max_steps == 0 || home.max_steps > 16 { fail invalid("Invalid default step limit.") }
+    if home.max_steps == 0 || home.max_steps > MOST_STEPS { fail invalid("Invalid default step limit.") }
     history.max_steps = .Some(home.max_steps)
     history.tool_calling = home.tool_calling
     if home.provider_options is .Some(options) {

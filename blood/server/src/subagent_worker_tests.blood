@@ -2,11 +2,11 @@ namespace server
 
 /// A test-only loopback provider. Limit both the HTTP request and the response. No external
 /// model, home discovery, proxy or login participates in this test.
-priv fn serve_agent_fixture(socket: model_http.Loopback) -> bool needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
-    let .Some(caller) = socket.next() else { return false }
+fn serve_model_fixture(socket: model_http.Loopback) -> Option<str> needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    let .Some(caller) = socket.next() else { return .None }
     defer model_http.Caller.close(move caller)
-    let .Ok(.Some(_)) = try caller.head() else { return false }
-    let .Ok(payload) = try caller.body(1_048_576) else { return false }
+    let .Ok(.Some(_)) = try caller.head() else { return .None }
+    let .Ok(payload) = try caller.body(1_048_576) else { return .None }
     let body = std.text.from_utf8_lossy(payload)
     let page = ""
     for event in [
@@ -17,10 +17,15 @@ priv fn serve_agent_fixture(socket: model_http.Loopback) -> bool needs { std.sys
         r#"{"type":"response.completed","response":{"id":"agent_local","status":"completed","usage":{"input_tokens":8,"output_tokens":3}}}"#,
     ] { page.push("data: $event\n\n") }
     caller.answer(200,[("content-type","text/event-stream")],page)
+    .Some(body)
+}
+
+priv fn serve_agent_fixture(socket: model_http.Loopback) -> bool needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    let .Some(body) = serve_model_fixture(socket) else { return false }
     body.contains("check the file") && body.contains("Role: explorer") && !body.contains("spawnAgent") && !body.contains("threadManagement")
 }
 
-priv fn close_agent_clients(move sockets: std.sync.Shared<std.sync.Mutex<Clients>>) { std.sync.Shared.release_mutex(move sockets) }
+fn close_agent_clients(move sockets: std.sync.Shared<std.sync.Mutex<Clients>>) { std.sync.Shared.release_mutex(move sockets) }
 
 test "background worker runs a child on the real harness and a loopback-only provider, persists its answer and releases the slot" {
     provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
@@ -48,7 +53,7 @@ test "background worker runs a child on the real harness and a loopback-only pro
         let settings = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
         let valid = provide { RuntimeResources(settings),tool_core.NoHost, sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
             provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}) } {
-                provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow,
+                provide { providers.KeptCodexServers, tools.NoWorkflow,
                     agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
                     scope {
                         let sample = fork {

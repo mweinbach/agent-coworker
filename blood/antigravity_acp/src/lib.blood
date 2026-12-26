@@ -4,11 +4,15 @@
 /// - [[hello]], [[session_params]] and [[prompt_params]] are what we ask, and [[Abilities]] is what it can do.
 /// - [[Choices]] are the model, the thinking level and the mode of a session.
 /// - [[Updates]] reads what happens during the turn.
-/// - [[Question]] is something it wants permission for.
+/// - [[Question]] is something it wants permission for, and [[Form]] something it asks the user.
 /// - [[resume_point]] and [[continuation_after]] go on from one turn to the next.
 ///
 /// Different from Rust on purpose:
 /// - A program with another version of the protocol is refused.
+/// - Its questions to the user come as a form, if somebody is there to answer. Rust doesn't offer that, so Antigravity
+///   asks in its answer.
+/// - Our instructions go where Antigravity has a place for them, if it has one, and not into a message of the user's.
+///   Then a session also goes on after they or our tools have changed, instead of getting the conversation again.
 /// - We only use what the program says it can do: going on with a session, tools over HTTP, pictures, recordings and
 ///   files. For an attachment that it can't take, the prompt says what is missing, and where it is if we know.
 /// - A permission request that names only the call gets the rest from what was said about the call before.

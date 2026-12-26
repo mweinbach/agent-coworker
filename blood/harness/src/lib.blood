@@ -27,6 +27,13 @@
 ///   the model or convert a committed turn into an execution failure.
 namespace harness
 
+/// The most steps of one turn, unless the user chose another number.
+pub const DEFAULT_STEPS: u64 = 100
+/// The most that a user can choose.
+const MOST_STEPS: u64 = 1000
+/// A subagent has one job, so it gets fewer.
+const CHILD_STEPS: u64 = 60
+
 pub struct Home {
     pub cwd: str,
     pub root: str,
@@ -38,12 +45,14 @@ pub struct Home {
     pub profile: Option<Profile> = .None,
     pub provider_options: Option<protocol.ProviderOptions> = .None,
     pub tool_calling: Option<protocol.ToolCallingConfig> = .None,
-    pub max_steps: u64 = 16,
+    pub max_steps: u64 = DEFAULT_STEPS,
     pub workspace_settings: Option<protocol.SessionConfig> = .None,
     pub enable_mcp: bool = false,
     /// A process grant. Workspace files and model requests cannot opt themselves in.
     pub local_tools: bool = false,
     pub memory: MemoryPolicy = .Off,
+    /// The user's own environment for commands and local MCP servers, without logins. See [[runtime_core.user_env]].
+    pub user_env: std.sys.EnvMap = std.sys.EnvMap.empty(),
     /// The exact spelling supplied at startup, for a supervisor using /tmp on macOS.
     pub launch_path: Option<str> = .None,
 }

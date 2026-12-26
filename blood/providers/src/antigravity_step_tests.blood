@@ -65,7 +65,11 @@ priv layer Host(move asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): agent_pr
         call.contains("fine")
     }
 
-    fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { .Null }
+    fn ask_user(method: str, params: std.json.Value) -> std.json.Value {
+        asked.with_mutex { mut all => all.push("${method} ${params.encode()}") }
+        if params.encode().contains("slow") { std.tasks.sleep(std.time.seconds(60)) ?? () }
+        loose.object([("answers", loose.object([("q1", loose.object([("answers", loose.list([loose.text("Blue")]))]))]))])
+    }
 }
 
 priv struct Turned {
@@ -182,7 +186,7 @@ test "a turn with Antigravity" {
         ]
         assert s.heard("session/prompt") == ["{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"System instructions:\\nBe kind.\"},{\"type\":\"text\",\"text\":\"Hello\"}]}"]
         let rules = std.path.join(dir, "home/auth/antigravity-acp/rules")
-        assert s.note("args") == "acp --disable-telemetry --include-default-customizations=false --add-dir ${rules}\n"
+        assert s.note("args") == "acp --include-default-customizations=false --add-dir ${rules}\n"
         assert std.sys.Fs.read_text(std.path.join(rules, ".agents/hooks.json"))? == r#"{"cowork":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"cat ask.json"}]}]}}"#
         assert std.sys.Fs.read_text(std.path.join(rules, ".agents/ask.json"))? == r#"{"decision":"force_ask"}"#
         assert !s.note("env").contains("GEMINI")
@@ -210,6 +214,52 @@ test "a turn with Antigravity" {
         assert fresh.error() == "" && fresh.heard("session/new").len() == 1
         assert fresh.heard("session/prompt")[0].contains("User: Hello\\n\\nAssistant: Done\\n\\nLatest user message:")
         assert fresh.result is .Ok(x) && x.usage.estimated_cost_usd == .Some(0.75)
+    }
+}
+
+test "Antigravity asks the user, and takes our instructions" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let turn = r#"
+form() { say "{\"jsonrpc\":\"2.0\",\"id\":\"$1\",\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s1\",\"mode\":\"form\",\"message\":\"1 question\",\"requestedSchema\":{\"properties\":{\"q1\":{\"type\":\"string\",\"title\":\"$2\",\"oneOf\":[{\"const\":\"1\",\"title\":\"Red\"},{\"const\":\"2\",\"title\":\"Blue\"}]}}}}}"; }
+form f1 'Which color?'; hear
+form f2 'A slow one?'; sleep 0.2
+id=$prompt; ok '{"stopReason":"end_turn"}'; hear
+"#
+        let play = Play { turn, hello: HELLO.replace("\"mcpCapabilities\"", "\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":true}}},\"mcpCapabilities\"") }
+        let tmp = std.r#test.TempDir.with_prefix("agy")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let request = asks("Hello")
+        request.system_prompt = "Be kind."
+        request.options.insert(inference.CAN_ASK_OPTION.clone(), loose.flag(true))
+        let s = act(dir, play, request)?
+        assert s.error() == ""
+        assert s.heard("initialize")[0].contains("\"clientCapabilities\":{\"elicitation\":{\"form\":{}}}")
+        assert s.asked[0].starts_with("elicitation/create {\"questions\":[{\"id\":\"q1\",\"question\":\"Which color?\"")
+        let all = s.note("heard")
+        assert all.contains("{\"jsonrpc\":\"2.0\",\"id\":\"f1\",\"result\":{\"action\":\"accept\",\"content\":{\"q1\":\"2\"}}}")
+        assert all.contains("{\"jsonrpc\":\"2.0\",\"id\":\"f2\",\"result\":{\"action\":\"cancel\"}}")
+        assert s.heard("session/new")[0].ends_with("\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":\"Be kind.\"}}}}")
+        assert s.heard("session/prompt") == ["{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"Hello\"}]}"]
+
+        // It goes on with the session after our instructions have changed.
+        let .Ok(r) = s.result else { assert false; return }
+        request.messages = [said("m1", .User, "Hello"), r.message.for_replay() ?? r.message.clone(), said("m2", .User, "More")]
+        request.continuation = r.continuation.clone()
+        request.system_prompt = "Be brief."
+        std.sys.write_text(std.path.join(dir, "heard"), "")?
+        play.turn = "text Yes; ok '{\"stopReason\":\"end_turn\"}'"
+        let next = act(dir, play, request)?
+        assert next.error() == "" && next.heard("session/new").is_empty()
+        assert next.heard("session/resume")[0].contains("\"append\":\"Be brief.\"")
+        assert next.heard("session/prompt") == ["{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"More\"}]}"]
+
+        // Nobody is there to answer.
+        let _ = request.options.shift_remove(inference.CAN_ASK_OPTION)
+        let alone = act(dir, Play { turn: "form() { :; }; text Hi; ok '{\"stopReason\":\"end_turn\"}'" }, request)?
+        let greetings = alone.heard("initialize")
+        assert greetings.pop()?.contains("\"clientCapabilities\":{}")
     }
 }
 

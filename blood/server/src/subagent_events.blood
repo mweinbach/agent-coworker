@@ -39,6 +39,7 @@ fn AgentState.take_answer(mut q: AgentState, work: AgentTicket, key: str, expire
 fn ask_agent(work: AgentTicket, key: str, frame: str) -> Result<std.json.Value,str> needs { AgentPool,std.sys.Clock,std.tasks.Tasks } {
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)
+    if is_secret_ask(key) && is_phone(agent_owner(work)) { return .Err(NOT_ON_PHONES) }
     // Tools that read run side by side, but the client gets one question at a time.
     while !shared.with_mutex({ mut q => q.place_question(work,key,frame) }) {
         if std.tasks.scope_cancelled() || !shared.with_mutex({ mut q => q.is_asking(work) }) { return .Err("No decision owner for this background turn.") }

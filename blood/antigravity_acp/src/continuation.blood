@@ -20,13 +20,14 @@ pub fn effort(options: Map<str, std.json.Value>) -> Option<str> {
 }
 
 /// What the session was made from. `tools` are those of Cowork's that Antigravity gets, and `messages` those it has.
-priv fn fingerprint(r: inference.StepRequest, tools: Vec<inference.ToolDefinition>, messages: [inference.Message]) -> str {
+/// With `takes_prompt` the session gets our instructions and tools anew each time, so it can go on after they change.
+priv fn fingerprint(r: inference.StepRequest, tools: Vec<inference.ToolDefinition>, messages: [inference.Message], takes_prompt: bool) -> str {
     let options: Map<str, std.json.Value> = Map.new()
     if effort(r.options) is .Some(e) { if e != "none" { options.insert("reasoningEffort", loose.text(e)) } }
     if r.tools_are_off() { options.insert("toolsDisabled", loose.flag(true)) }
     inference.RequestContext {
-        provider: API, model: r.model.clone(), system_prompt: r.system_prompt.clone(),
-        tools: [loose.object([("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", t.parameters.clone())]) for t in tools],
+        provider: API, model: r.model.clone(), system_prompt: if takes_prompt { "" } else { r.system_prompt.clone() },
+        tools: if takes_prompt { [] } else { [loose.object([("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", t.parameters.clone())]) for t in tools] },
         allowed_tools: r.allowed_tools.clone(), messages: [m.clone() for m in messages], options,
     }.fingerprint()
 }
@@ -41,11 +42,11 @@ pub struct ResumePoint {
 }
 
 /// None if there is no session that was made from the same.
-pub fn resume_point(r: inference.StepRequest, tools: Vec<inference.ToolDefinition>) -> Option<ResumePoint> {
+pub fn resume_point(r: inference.StepRequest, tools: Vec<inference.ToolDefinition>, takes_prompt: bool = false) -> Option<ResumePoint> {
     let .Some(c) = r.continuation else { return .None }
     let .AntigravityAcp { session_id, session_cost_usd, .. } = c else { return .None }
     for first_new in inference.unknown_from(r.messages) {
-        if first_new == r.messages.len() || !c.usable(.AntigravityAcp, r.model, fingerprint(r, tools, r.messages[0..first_new])) { continue }
+        if first_new == r.messages.len() || !c.usable(.AntigravityAcp, r.model, fingerprint(r, tools, r.messages[0..first_new], takes_prompt)) { continue }
         return .Some(ResumePoint { session: session_id.clone(), first_new, cost: session_cost_usd.filter { x => is_amount(x) } })
     }
     .None
@@ -54,12 +55,13 @@ pub fn resume_point(r: inference.StepRequest, tools: Vec<inference.ToolDefinitio
 /// What to keep for the next turn. `cost` is that of the whole session.
 pub fn continuation_after(
     r: inference.StepRequest, tools: Vec<inference.ToolDefinition>, session: str, message: inference.Message, cost: Option<f64>,
+    takes_prompt: bool = false,
 ) -> Option<inference.Continuation> {
     // Antigravity forgets a prompt that it refused, so the session no longer has what we have.
     if message.stop_reason is .Some(.Error) { return .None }
     let all = r.messages.clone()
     all.push(message.for_replay() ?? message.clone())
     .Some(.AntigravityAcp {
-        model: r.model.clone(), session_id: session.clone(), updated_at: message.created_at.clone(), request_fingerprint: .Some(fingerprint(r, tools, all)), session_cost_usd: cost,
+        model: r.model.clone(), session_id: session.clone(), updated_at: message.created_at.clone(), request_fingerprint: .Some(fingerprint(r, tools, all, takes_prompt)), session_cost_usd: cost,
     })
 }

@@ -70,7 +70,7 @@ fn live_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sha
     -> Vec<str> needs { LiveEffects } {
     if peer.ready && !peer.http && (try protocol.read(std.bytes.of_str(raw))) is .Ok(.Request { id,method: "thread/fork",params }) &&
         (try client_request("thread/fork",params)) is .Ok(.ThreadFork(p)) && p.prompt is .Some(prompt) {
-        let reply = fork_with_turn(home,p,prompt,peer.agent_owner) catch { error =>
+        let reply = fork_with_turn(home,sticky,p,prompt,peer.agent_owner) catch { error =>
             return [protocol.refuse(.Some(id.clone()),error)]
         }
         follow(mut peer,reply.thread.id,reply.thread.last_event_seq)

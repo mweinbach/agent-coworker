@@ -36,13 +36,10 @@ priv fn settle(mut clients: Clients, thread: str, key: str, result: Result<std.j
     true
 }
 
-/// No search across the global prompt list: outside the submitting socket we consider only
+/// No search across the global prompt list: we consider only
 /// request ids that have actually been displayed to this peer, in still-attached threads.
 fn decide(mut clients: Clients, peer: Peer, key: str, result: Result<std.json.Value,protocol.Fault>) -> bool {
     if !peer.ready || peer.http { return false }
-    if peer.active is .Some(thread) && peer.waiting == .Some(key.clone()) {
-        return settle(mut clients,thread,key,result)
-    }
     for channel in peer.watches {
         if channel.question == .Some(key.clone()) && settle(mut clients,channel.thread,key,result) { return true }
     }

@@ -57,8 +57,7 @@ fn attach(home: harness.Home, mut peer: Peer, id: protocol.FrameId, result: prot
     let frames: Vec<str> = [protocol.answer(id,.ThreadResume(result.clone()))]
     // Without a known cursor, reattach at the current head. A loaded chat already owns its
     // visible history. Explicit cursors request only the suffix missing after that point.
-    let resume_at = p.after_seq ?? thread.last_event_seq
-    let after = if peer.active == .Some(thread.id.clone()) { thread.last_event_seq } else { resume_at }
+    let after = p.after_seq ?? thread.last_event_seq
     // The suffix already carries its own resolutions. Only restore older receipts, including
     // on a cursorless resume. An approval is never offered for a second decision.
     if thread.last_event_seq > 0 && !suppressed(peer,"serverRequest/resolved") {
@@ -87,11 +86,12 @@ fn signal(sticky: std.sync.Shared<std.sync.Mutex<Clients>>) {
 fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool
     needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc } {
     if !flush_files(c,home,mut peer,sticky) { return false }
-    let stamp = sticky.with_mutex { mut clients => clients.generation }
-    if stamp == peer.seen { return true }
+    let .Some(news) = sticky.with_mutex({ mut clients => clients.news_for(peer) }) else { return true }
+    for data in news.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
+    peer.heard = news.heard
+    peer.busy = news.busy
     for i in 0..peer.watches.len() {
         let channel = peer.watches[i].clone()
-        if peer.active == .Some(channel.thread.clone()) { continue }
         let .Ok(page) = try harness.since(home,channel.thread,channel.after) else { return false }
         if page.health.snapshot_required { return false }
         for data in page.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
@@ -102,30 +102,17 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
             peer.watches[i].question = .Some(prompt.id.clone())
         }
     }
-    peer.seen = stamp
+    peer.seen = news.stamp
     true
 }
 
-fn forward(c: model_http.Caller, home: harness.Home, thread: str, turn: str, frame: str, peer: Peer,
-    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc } {
-    let .Ok(envelope) = try std.json.Value.parse(frame) else { return false }
-    let .Some(method) = loose.string_at(envelope,"method") else { return false }
-    if harness.persistable(method) {
-        if (try harness.record(home,thread,turn,frame)).is_err() { return false }
-        signal(sticky)
-    }
-    if !peer.watches.any({ w => w.thread == thread }) { return true }
-    let .Some(visible) = visible_frame(peer,method,envelope,frame) else { return true }
-    send_text(c,visible)
-}
-
 fn next_input(mut c: model_http.Caller, mut state: model_http.Messages, home: harness.Home, mut peer: Peer,
-    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Option<str> needs { Socket, harness.Runtime, LiveEffects } {
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Option<str> needs { Socket, TurnRuntime, LiveEffects } {
     if peer.watches.is_empty() && peer.agent_owner.is_empty() { return c.next_message(mut state,2_097_152) }
     loop {
         if std.tasks.scope_cancelled() || !flush_agents(c,home,mut peer,sticky) || !flush_live(c,home,mut peer,sticky) { return .None }
         match c.poll_message(mut state,2_097_152) {
-            .Idle => std.sys.Clock.sleep(std.time.millis(40))
+            .Idle => std.sys.Clock.sleep(std.time.millis(if peer.busy { 10 } else { 40 }))
             .Closed => return .None
             .Control => {}
             .Text(raw) => return .Some(raw)

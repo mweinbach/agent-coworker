@@ -260,7 +260,7 @@ test "shell review ignores argument overrides and an enforcing backend receives 
         let (ctx,_) = prepare_host(raw,.None,marked)
         let replies = std.sync.Shared.new_mutex(Replies { results: [loose.flag(false)] })
         defer release_replies(move replies)
-        provide { Scripted(replies.share()), Interactive("t","u"), sandbox.KeptSandboxState(ctx.env) } {
+        provide { Scripted(replies.share()), Interactive("t","u",.None), sandbox.KeptSandboxState(ctx.env) } {
             provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
                 provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
                     let reply = with_host_runtime<Result<bool,tool_core.Error>>(setup,ctx) { lease =>

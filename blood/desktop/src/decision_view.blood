@@ -10,9 +10,15 @@ fn decision_card(s: State, d: Decision, mut v: ui.View<Msg>, page: Paint, width:
     }
 }
 
+test "a question about a file says whether the file is in the project" {
+    let d = Decision { id: .Number(1), request: "r", ticket: 1, thread: "t", command: "apply_patch /work/app/a.md", file: true }
+    assert d.words("/work/app").1 == "Approval needed"
+    for root in ["/work/ap","/other",""] { assert d.words(root).1 == "Outside workspace" }
+}
+
 /// The title, the word in the badge, and its colour.
-priv fn Decision.words(d: Decision) -> (str,str,Hue) {
-    if d.file { return ("Allow file access","Outside workspace",.Warning) }
+priv fn Decision.words(d: Decision, root: str) -> (str,str,Hue) {
+    if d.file { return ("Allow file access",if d.in_project(root) { "Approval needed" } else { "Outside workspace" },.Warning) }
     if d.sandboxed() { return ("Re-run outside sandbox?","Full access",.Bad) }
     if d.heading != "" && d.detail != "" { return (d.heading.clone(),if d.risky() { "High risk" } else { "Approval needed" },if d.risky() { .Bad } else { .Warning }) }
     if d.risky() { return ("Run potentially dangerous command?","High risk",.Bad) }
@@ -23,6 +29,13 @@ priv fn Decision.words(d: Decision) -> (str,str,Hue) {
         "high" | "critical" => ("Run command","High risk",.Bad)
         _ => (reason_words(d.risk),"Approval needed",.Warning)
     }
+}
+
+/// Whether the file of a request is in the open project. Such a question comes only if the user's settings want one.
+priv fn Decision.in_project(d: Decision, root: str) -> bool {
+    let path = if d.command.starts_with("apply_patch ") { d.command[12..].clone() } else { d.command.clone() }
+    if root == "" || path.contains("..") || !path.starts_with(root) { return false }
+    root.ends_with("/") || root.ends_with(r"\") || path[root.len()..].starts_with("/") || path[root.len()..].starts_with(r"\")
 }
 
 priv fn Decision.sandboxed(d: Decision) -> bool { std.text.ascii_lower_str(d.risk).contains("sandbox") || std.text.ascii_lower_str(d.reason).contains("sandbox") }
@@ -55,7 +68,7 @@ priv fn position(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 priv fn approval_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room: f32) {
-    let (title,risk,h) = d.words()
+    let (title,risk,h) = d.words(s.root)
     v.row("head",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 20.0 } }) { mut v =>
         symbol(mut v,"icon","shield-alert",14.0,hue(p,h))
         let bold = font(14.0,1)

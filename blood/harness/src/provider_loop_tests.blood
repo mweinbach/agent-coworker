@@ -151,6 +151,28 @@ priv fn chat_response() -> str {
     "data: ${t}\n\ndata: ${u}\n\ndata: [DONE]\n\n"
 }
 
+priv fn chat_tool_call() -> str {
+    let t = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c_2","type":"function","function":{"name":"read","arguments":"{\"path\":\"sample.txt\"}"}}]}}]}"#
+    let u = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":6,"completion_tokens":2,"total_tokens":8}}"#
+    "data: ${t}\n\ndata: ${u}\n\ndata: [DONE]\n\n"
+}
+
+test "a model behind Chat Completions gets the results of its tools" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-chat-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let h = Home { cwd: tmp.path(), root: tmp.path(), provider: .Lmstudio, model: "local", endpoint: .Some("http://127.0.0.1:${server.port}/v1") }
+        std.sys.Fs.write(config.join(h.cwd,"sample.txt"),b"proof from workspace read")?
+        let job = reserve(h,runtime_input(h)?)?
+        let (completion,posted) = fixture_step(h,job,[chat_tool_call(),chat_response()],server)
+        let .Ok(done) = completion else { assert false; return }
+        assert done.result.success && done.result.text == "Local"
+        assert posted.contains("proof from workspace read") && posted.contains("tool_call_id")
+    }
+}
+
 test "Anthropic tools receive native results and model switching keeps compatible history for chat completions" {
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-loop-tools")?

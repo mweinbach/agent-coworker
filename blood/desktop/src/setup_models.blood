@@ -44,7 +44,7 @@ fn SetupModels.has_program(m: SetupModels, provider: str) -> bool {
     m.grants.programs.any({ entry => entry.0.text() == provider })
 }
 
-priv fn setup_visible(id: str) -> bool {
+fn setup_visible(id: str) -> bool {
     !(id is "bedrock" | "baseten") && protocol.ProviderId.parse(id) is .Some(p) && p.text() == id
 }
 
@@ -303,7 +303,7 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
     s.setup_request(FOLDER_SET,body.finish())
 }
 
-priv fn State.setup_provider_order(s: State) -> Vec<str> {
+fn State.setup_provider_order(s: State) -> Vec<str> {
     // Keep the active panel in place during a status refresh.
     let order = s.setup_models.order.clone()
     for connected in [true,false] {

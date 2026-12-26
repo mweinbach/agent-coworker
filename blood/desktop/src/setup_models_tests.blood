@@ -549,3 +549,66 @@ test "opening provider access from Models preserves the project, current convers
         assert s.effects.is_empty() && s.setup_models.grants.empty() && !s.reconnect
     }
 }
+
+priv fn live_reads(s: State) -> u64 {
+    s.effects.count(|e| e is .Send(f) && f.contains("cowork/provider/catalog/read") && f.contains(r#""refresh":true"#))
+}
+
+test "a new key asks the provider for its models, also while another list is on its way" {
+    for busy in [false,true] {
+        let s = fixture("setup-provider")
+        if busy { s.ask("cowork/provider/catalog/read",loose.object([]),"") }
+        s.auth_result(loose.object([("provider",loose.text("google")),("methodId",loose.text("api_key")),("ok",loose.flag(true))]),"google")
+        if busy {
+            assert live_reads(s) == 0
+            s.pending.clear()
+            s.result(Pending { method: "cowork/provider/catalog/read" },loose.object([]))
+        }
+        assert live_reads(s) == 1 && s.pages.models.fresh == ""
+    }
+}
+
+test "Review access opens the chosen provider first, and allowing it looks up its models" {
+    let s = fixture("setup-provider")
+    s.setup = Setup { status: .Completed, reached: 4 }
+    s.setup_models.grants = client.Startup {}
+    s.screen = .Settings
+    s.act(.Set(.Models(.Access("openai"))))
+    assert s.screen == .Onboarding && s.setup_models.expanded == "openai" && s.setup_provider_order()[0] == "openai"
+    s.pending.clear()
+    s.effects.clear()
+    s.act(.SetupModel(.Request))
+    s.act(.SetupModel(.Allow))
+    assert s.reconnect && s.setup_models.enabled("openai") && s.pages.models.fresh == "openai"
+    s.reconnect = false
+    s.study_models()
+    assert live_reads(s) == 1 && s.pages.models.fresh == ""
+    s.pending.clear()
+    s.effects.clear()
+    s.study_models()
+    assert live_reads(s) == 0
+}
+
+test "a message to a provider that isn't allowed in this window leads to its access page" {
+    let s = fixture("setup-provider")
+    s.setup = Setup { status: .Completed, reached: 4 }
+    s.setup_models.grants = client.Startup {}
+    s.screen = .Chat
+    s.active = ""
+    s.provider = "openai"
+    s.set_draft("Keep this")
+    s.starting = true
+    s.failed(Pending { method: "thread/start", stamp: s.generation },"This provider isn't enabled by the server profile.")
+    assert s.screen == .Onboarding && s.setup_models.expanded == "openai" && !s.starting
+    assert s.error.contains("in this window") && s.draft_text() == "Keep this"
+    s.act(.Setup(.Close))
+    assert s.screen == .Chat && s.draft_text() == "Keep this"
+}
+
+test "Configure shows a provider that a search had hidden" {
+    let s = fixture("setup-provider")
+    s.screen = .Settings
+    s.pages.form.insert("provider search","zzz")
+    s.act(.Set(.Models(.Show("openai"))))
+    assert s.pages.text("provider search") == "" && s.pages.models.open == "openai"
+}

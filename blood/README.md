@@ -258,7 +258,11 @@ COWORK_HOME_OVERRIDE="$scratch/home" "$scratch/cowork-server" --dir "$scratch/wo
 
 The first line contains the listening URLs and a fresh browser token. Keep this line private. Use the token in `X-Cowork-Browser-Token` and a separate `x-cowork-client-id` for each HTTP client. Use the WebSocket for `turn/start`. To run a text turn, set `OPENAI_BASE_URL` before starting the process to a test Responses endpoint of the form `http://127.0.0.1:PORT/v1`. The server sends a fixed test value and never looks up an account.
 
-The server keeps one socket per client. Start a turn on a WebSocket. One socket can have turns in several threads. A turn goes on when the socket closes, and resuming its thread on a new one shows the rest. Answer `item/commandExecution/requestApproval` with the exact string id and `{"approved":true}` or `{"approved":false}` in the RPC result. Answer `item/tool/requestUserInput` with `{"answer":"..."}`. Approval covers just that operation. Pass `--yolo` only in a disposable workspace where the model can write and edit without confirmation. Use `tools: "none"` on a turn to suppress all tools, including questions.
+The server keeps one socket per client. Start a turn on a WebSocket. One socket can have turns in several threads. A turn goes on when the socket closes, and resuming its thread on a new one shows the rest. Answer `item/commandExecution/requestApproval` with the exact string id and `{"approved":true}` or `{"approved":false}` in the RPC result. Answer `item/tool/requestUserInput` with `{"answer":"..."}`. Approval covers just that operation.
+
+The model's file tools change files in the project folder without asking, except what is in a `.git` or `.cowork` folder. Everything outside asks. To be asked about every file, set `"requireFileChangeApproval": true` in `providerOptions` of `config/config.json` in the Cowork home. A project's own settings can't change this. Commands follow the sandbox instead.
+
+Pass `--yolo` only in a disposable workspace where the model can write and edit without confirmation. Use `tools: "none"` on a turn to suppress all tools, including questions.
 
 The server watches each workspace and sends `cowork/workspace/fileChanged` to every ready client when a file changes, whoever wrote it. A notice about the workspace folder whose version fingerprint starts with `rescan:` means that more changed than it tells, so read everything again. `.git`, `node_modules` and Cowork's own folders are left out. Set `COWORK_DISABLE_WORKSPACE_FILE_MONITOR=1` to turn it off.
 

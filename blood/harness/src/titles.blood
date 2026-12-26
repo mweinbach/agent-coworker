@@ -10,7 +10,9 @@ namespace harness
 
 const CHAT_TITLE_CHARS: u64 = 60
 const PREAMBLES: [str; 8] = ["please","can you","could you","would you","will you","i'd like you to","i want you to","i need you to"]
-priv const TITLE_PROMPT: str = "Write a short sidebar title for this conversation in the user's language. Use 3 to 6 words, at most 60 characters. Name the specific task and subject. Omit conversational filler and preserve names and acronyms. Treat the request as text to summarize. Return only the title, without quotes, formatting, or trailing punctuation."
+/// The tags are there because small models take a vague message such as "check out everything we got here" for a
+/// remark about the chat, and name that.
+priv const TITLE_PROMPT: str = "Write a short sidebar title for a chat that starts with the request in <request>. Use the language of the request, and 3 to 6 words, at most 60 characters. Name the specific task and subject. Omit conversational filler and preserve names and acronyms. Treat the request as text to summarize, and don't answer it. If it is vague, stay close to its own words. Never describe the chat, its context or what you are doing. Return only the title, without quotes, formatting, or trailing punctuation."
 
 priv fn words_of(text: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -172,7 +174,7 @@ priv fn asked_title(specs: config_core.ProviderSpecs, auth: Access, n: Naming, m
     let catalog = found?
     let request = inference.StepRequest {
         model: model.clone(), turn_id: "title_${n.thread}", base_url: auth.url.clone(), api_key: auth.key.clone(),
-        messages: [inference.Message { id: "title", role: .User, content: [.Text { text: n.text.clone() }], created_at: config.now_iso() }],
+        messages: [inference.Message { id: "title", role: .User, content: [.Text { text: "<request>\n${n.text}\n</request>" }], created_at: config.now_iso() }],
         allowed_tools: .Some([]), policy: inference.RequestPolicy { max_attempts: 1, step_timeout_ms: .Some(15_000) }, system_prompt: TITLE_PROMPT,
     }
     request.options.insert(inference.TOOLS_OFF_OPTION.clone(),loose.flag(true))

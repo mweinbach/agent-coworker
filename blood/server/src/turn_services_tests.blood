@@ -82,7 +82,7 @@ test "one session does not claim sampling or browser capabilities without matchi
     ctx.can_ask = true
     ctx.provider = "openai"
     ctx.model = "local-model"
-    provide { Scripted(replies.share()), Interactive("t","u"), TurnBudget(budget.share()), SampleFixture, std.tasks.PoolTasks } {
+    provide { Scripted(replies.share()), Interactive("t","u",.None), TurnBudget(budget.share()), SampleFixture, std.tasks.PoolTasks } {
         provide { OwnedMcp(.Openai,"local-model"), mcp_tools.ForCall(ctx) } {
             assert mcp.Host.features().sampling && !mcp.Host.features().elicit_url
             assert loose.string_at(mcp.Host.elicit("fixture",form),"action") == .Some("decline")

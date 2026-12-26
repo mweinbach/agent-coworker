@@ -240,6 +240,10 @@ the tray icon needs a desktop that shows StatusNotifier icons.
 
 ## Interaction
 
+The assistant edits files in the open project without asking. It asks before it changes
+anything outside, and before it runs a command without the sandbox. See
+[the setting that asks about every file](../README.md#try-the-local-server).
+
 If a tool fails, **Ask to retry** on that step starts a new model turn.
 Cowork checks whether the step still makes sense and can ask for permission
 again. This sends the failed step's ID. It leaves your draft and queued

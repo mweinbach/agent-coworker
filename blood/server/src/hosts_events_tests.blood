@@ -81,7 +81,7 @@ test "nested host services forward questions and reject secrets before opening a
     defer release_host_events(move events)
     let replies = std.sync.Shared.new_mutex(Replies { results: [loose.text("yes")] })
     defer release_replies(move replies)
-    provide { HostFrames(frames.share()), Scripted(replies.share()), Interactive("t","u") } {
+    provide { HostFrames(frames.share()), Scripted(replies.share()), Interactive("t","u",.None) } {
         provide { TurnHost(events.share()) } {
             assert tool_core.Host.before("read").is_ok()
             for secret in ["true","null","1"] {

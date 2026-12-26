@@ -75,17 +75,9 @@ fn provider_specs() -> config_core.ProviderSpecs fails { protocol.Fault } {
 
 priv fn provider_catalog_source(home: harness.Home, specs: config_core.ProviderSpecs) -> (config.ModelRegistry, config_core.ModelsDevSnapshot) needs { std.sys.Fs } fails { protocol.Fault } {
     let known = harness.known_models(home, specs)?
-    // The standalone server has no trusted config/models directory. Use the shipped defaults
-    // as the curated list and let models.dev supply their names, capabilities and successors.
-    let defaults: Vec<config.ModelOverlay> = []
-    for spec in specs.all() {
-        if spec.discovery == .Local { continue }
-        defaults.push(config.ModelOverlay {
-            id: spec.default_model.clone(), provider: spec.id, is_default: .Some(true), display_name: .None, knowledge_cutoff: .None,
-            supports_image_input: .None, prompt_template: .None, provider_options_defaults: .None, supported_reasoning_efforts: .None, models_dev_id: .None,
-        })
-    }
-    let registry = config.ModelRegistry.of_overlays(defaults, specs, known)
+    // The standalone server has no config/models folder. The models we picked come with the build, and models.dev
+    // supplies their names, capabilities and successors.
+    let registry = config.ModelRegistry.bundled(specs, known) catch { _ => fail harness.busy() }
     (registry, known)
 }
 

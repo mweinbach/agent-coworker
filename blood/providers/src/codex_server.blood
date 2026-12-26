@@ -50,6 +50,21 @@ fn Codex.for_cowork(c: Codex) -> Codex {
     out
 }
 
+/// The same program in the user's own Codex folder, with `user_env`, their environment. None if somebody signed in through
+/// Cowork, because that account goes first, or if there is no user in it.
+pub fn Codex.as_user(c: Codex, user_env: std.sys.EnvMap) -> Option<Codex> needs { std.sys.Fs } {
+    if !names_user(user_env) || (std.sys.Fs.exists(config.join(agent_runtimes.codex_home(c.home), "auth.json")) ?? true) { return .None }
+    let out = c.clone()
+    out.profile = .Own
+    out.env = user_env.clone()
+    .Some(out)
+}
+
+/// Whether a program with this environment finds the user's own folder, and so the sign-in in it.
+pub fn names_user(env: std.sys.EnvMap) -> bool {
+    config_core.non_empty(env.get("HOME") ?? "").is_some() || config_core.non_empty(env.get("USERPROFILE") ?? "").is_some()
+}
+
 /// An app server that runs.
 pub linear struct CodexServer {
     priv peer: agent_program.Peer,

@@ -8,7 +8,7 @@ struct Typing {
     name: str = "",
     at: u64 = 0,
     from: u64 = 0,
-    /// The first line that shows. It follows the caret until the wheel moves it.
+    /// The first line that shows, or the first dot of a hidden text. It follows the caret until the wheel moves it.
     top: u64 = 0,
     follow: bool = true,
     /// The mouse button is down, so moving it selects.
@@ -22,7 +22,7 @@ struct Typing {
 enum TypingAction {
     Focus(str), Blur(str),
     Place { name: str, at: u64, extend: bool },
-    Press { name: str, at: u64, extend: bool }, Release,
+    Press { name: str, at: u64, extend: bool, top: u64 }, Release,
     Insert(str),
     /// Removes from the caret to this place, or the selection.
     Remove(u64),
@@ -168,12 +168,15 @@ struct Area { rows: u64 = 4, width: f32, secret: bool = false }
 /// Draws the field `name` of the forms in [[Pages]]. `label` is its accessible name.
 fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hint: str, a: Area) {
     let value = s.pages.text(name)
-    let shown = if a.secret { "•".repeat(std.num.min(value.char_count(),256)) } else { value.clone() }
     let t = s.pages.typing
     let on = t.name == name
-    // A dot takes three bytes, so the places of a hidden text are counted in characters.
-    let places = if on && a.secret { Typing { name: t.name.clone(), at: 3*value[..t.at].char_count(), from: 3*value[..t.from].char_count() } } else { Typing { name: name.clone(), at: if on { t.at } else { 0 }, from: if on { t.from } else { 0 } } }
     let face = font(14.0,0)
+    // Of a hidden text only the dots that fit are drawn, from number `left` on.
+    let fit = if a.secret { dots_in(a.width-22.0,v.measure_text("•",face)) } else { 0 }
+    let left = if a.secret && on { first_dot(t.top,value[..t.at].char_count(),fit) } else { 0 }
+    let shown = if a.secret { "•".repeat(std.num.min(value.char_count()-left,fit)) } else { value.clone() }
+    // A dot takes three bytes, so the places of a hidden text are counted in characters.
+    let places = if on && a.secret { Typing { name: t.name.clone(), at: dot_place(value,t.at,left,fit), from: dot_place(value,t.from,left,fit) } } else { Typing { name: name.clone(), at: if on { t.at } else { 0 }, from: if on { t.from } else { 0 } } }
     let l = measured_lines(mut v,shown,face,if a.secret { 1.0e6 } else { a.width-22.0 })
     let row = l.line_of(places.at)
     let most = l.lines.len()-std.num.min(l.lines.len(),a.rows)
@@ -192,11 +195,11 @@ fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hin
                     if button != .Left { return .Pass }
                     if clicks > 2 { return .Send(typed(.All)) }
                     let at = area_place(l,shown,e.x,e.y,top)
-                    .Send(typed(.Press { name: name.clone(), at: real_place(value,at,a.secret), extend: e.mods.shift }))
+                    .Send(typed(.Press { name: name.clone(), at: real_place(value,at,left,a.secret), extend: e.mods.shift, top: if a.secret { left } else { top } }))
                 }
                 .Move => {
                     if !on || !t.drag { return .Pass }
-                    .Send(typed(.Place { name: name.clone(), at: real_place(value,area_place(l,shown,e.x,e.y,top),a.secret), extend: true }))
+                    .Send(typed(.Place { name: name.clone(), at: real_place(value,area_place(l,shown,e.x,e.y,top),left,a.secret), extend: true }))
                 }
                 .Up { .. } | .Cancel => .Send(typed(.Release))
                 .Wheel { dy, .. } => {
@@ -211,7 +214,9 @@ fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hin
                 _ => .Pass
             }
         }
-        v.col("lines",ui.Box { h: .Fill, pad: ui.Insets.xy(10.0,if a.secret { 6.0 } else { 8.0 }) }) { mut v =>
+        // The frame clips only what is inside it, and the words lie over it.
+        let inside = v.style(ui.Style { radius: 8.0, clip_children: true })
+        v.col("lines",ui.Box { h: .Fill, style: inside, pad: ui.Insets.xy(10.0,if a.secret { 6.0 } else { 8.0 }) }) { mut v =>
             v.decorative()
             if value == "" && !on { area_line(mut v,p,0,hint,p.faint) }
             for i in top..std.num.min(l.lines.len(),top+a.rows) {
@@ -253,11 +258,23 @@ priv fn area_place(l: Layout, text: str, x: f32, y: f32, top: u64) -> u64 {
     l.place(text,std.num.min(row,l.lines.len()-1),x-10.0)
 }
 
-/// Turns a place among the dots of a hidden text into one in the text.
-priv fn real_place(value: str, at: u64, secret: bool) -> u64 {
+/// How many dots of `dot` wide fit in `room`.
+priv fn dots_in(room: f32, dot: f32) -> u64 { if dot <= 0.0 { 1 } else { std.num.max(1.0,room/dot).to_u64() } }
+
+/// The first dot that shows, so that the caret behind `at` characters is among the `fit` dots. It stays at `top` if it can.
+priv fn first_dot(top: u64, at: u64, fit: u64) -> u64 { std.num.clamp(top,at-std.num.min(at,fit),at) }
+
+/// Where the byte `at` of a hidden text is among the dots that show.
+priv fn dot_place(value: str, at: u64, left: u64, fit: u64) -> u64 {
+    let n = value[..at].char_count()
+    3*std.num.min(n-std.num.min(n,left),fit)
+}
+
+/// Turns a place among the dots of a hidden text that show into one in the text.
+priv fn real_place(value: str, at: u64, left: u64, secret: bool) -> u64 {
     if !secret { return at }
     let i: u64 = 0
-    for _ in 0..at/3 { i = ahead(value,i) }
+    for _ in 0..left+at/3 { i = ahead(value,i) }
     i
 }
 
@@ -289,8 +306,9 @@ fn State.typing_action(mut s: State, move action: TypingAction) {
             s.pages.typing.follow = true
             s.pages.typing.letters = false
         }
-        .Press { name: field, at, extend } => {
+        .Press { name: field, at, extend, top } => {
             s.typing_action(.Place { name: field, at, extend })
+            s.pages.typing.top = top
             s.pages.typing.drag = true
         }
         .Release => s.pages.typing.drag = false
@@ -341,4 +359,21 @@ fn State.type_over(mut s: State, to: u64, words: str) {
     s.pages.typing.from = at
     s.pages.typing.follow = true
     s.pages.typing.letters = letters
+}
+
+test "a long hidden text scrolls with the caret" {
+    assert dots_in(100.0,10.0) == 10 && dots_in(3.0,10.0) == 1
+    assert first_dot(0,4,10) == 0
+    assert first_dot(0,108,10) == 98
+    assert first_dot(98,103,10) == 98
+    assert first_dot(98,40,10) == 40
+    let key = "é".repeat(300)
+    assert dot_place(key,600,290,10) == 30
+    assert dot_place(key,0,290,10) == 0
+    assert real_place(key,30,290,true) == 600
+    assert real_place(key,3,290,true) == 582
+    let s = fixture("dark")
+    s.act(.Set(.Type { name: "secret key", value: key.clone() }))
+    s.typing_action(.Press { name: "secret key", at: 582, extend: false, top: 290 })
+    assert s.pages.typing.at == 582 && s.pages.typing.top == 290 && s.pages.typing.drag
 }

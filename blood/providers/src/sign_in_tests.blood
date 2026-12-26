@@ -462,6 +462,13 @@ test "a turn with the user's own Codex" {
             let config = loose.member(d.asked(method)[0], "config") ?? .Null
             assert (loose.member(config, "mcp_servers") ?? .Null).encode() == "{\"mine\":{\"enabled\":false}}"
         }
+        // Their own API key would be billed, so no turn begins with it.
+        let billed = d.codex("turn() { answer yes; }\nother() {\n  case $$line in\n    *account/read*) ok '{\"account\":{\"type\":\"apiKey\"}}' ;;\n    *) ok '{}' ;;\n  esac\n}")?
+        let begun = d.asked("thread/start").len()
+        assert turn_with(billed, first, [], 0).error() == ""
+        billed.profile = .Own
+        assert turn_with(billed, first, [], 0).error().starts_with("Your own Codex uses an API key.")
+        assert d.asked("thread/start").len() == begun + 1
         // If we can't find out which servers there are, there is no turn.
         let broken = d.codex("turn() { answer yes; }\nother() { no 'bad config'; }")?
         broken.profile = .Own

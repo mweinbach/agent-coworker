@@ -123,12 +123,15 @@ fn access(home: Home, id: protocol.ProviderId) -> Access needs { Disk } fails { 
     }
     if id is .ClaudeSdk {
         let .Some(how) = p.programs.claude else { fail invalid("Select an installed Claude Code to use this provider.") }
-        return Access { programs: providers.Programs { claude: .Some(how.clone()) } }
+        let mine = how.clone()
+        // The user signed in with Claude Code itself, which only it can find and read.
+        if providers.names_user(home.user_env) { mine.env = home.user_env.clone() }
+        return Access { programs: providers.Programs { claude: .Some(mine) } }
     }
     if id is .CodexCli {
         let .Some(how) = p.programs.codex else { fail invalid("Select an installed Codex command to use this provider.") }
         if how.profile != .Cowork { fail invalid("This server uses only its own Codex profile.") }
-        return Access { programs: providers.Programs { codex: .Some(how.clone()) } }
+        return Access { programs: providers.Programs { codex: .Some(how.as_user(home.user_env) ?? how.clone()) } }
     }
     // Fetch after opt-in and after loopback handling. Do it afresh for every new turn so an
     // update or disconnection takes effect without restarting the server.
@@ -156,7 +159,7 @@ fn access(home: Home, id: protocol.ProviderId) -> Access needs { Disk } fails { 
         let .Some(how) = p.programs.antigravity else { fail invalid("Select an installed Antigravity command to use this provider.") }
         let mine = how.clone()
         // Without a key it is the user's own sign-in with Antigravity, which only Antigravity itself can find and read.
-        if key.is_none() && home.user_env.get("HOME").is_some() { mine.env = home.user_env.clone() }
+        if key.is_none() && providers.names_user(home.user_env) { mine.env = home.user_env.clone() }
         return Access { key, programs: providers.Programs { antigravity: .Some(mine) } }
     }
     if key.is_none() { fail invalid("Configure an API key for this provider.") }

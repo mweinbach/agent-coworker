@@ -100,11 +100,7 @@ pub fn read_logins(
 /// None if it wasn't done in time.
 priv fn LoginQuestion.answer(q: LoginQuestion) -> Option<bool> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     match q.program {
-        .AppServer { codex } => match (try account_within(codex, LOGIN_CHECK_MS)) {
-            // Only a ChatGPT account of the user's own counts. Theirs could be a key too, which would be billed.
-            .Ok(account) => .Some(if account is .Some(a) { q.whose == .CoworkCodex || a.kind == "chatgpt" } else { false })
-            .Err(e) => if e.kind is .TimedOut | .Aborted || inference.is_cancelled() { .None } else { .Some(false) }
-        }
+        .AppServer { codex } => codex.is_signed_in(LOGIN_CHECK_MS)
         .Command { command } => {
             let printed = printed_in_time(command) ?? { return .None }
             let .Some(said) = printed else { return .Some(false) }
@@ -112,6 +108,17 @@ priv fn LoginQuestion.answer(q: LoginQuestion) -> Option<bool> needs { std.sys.C
         }
     }
 }
+
+/// Asks Codex whether somebody is signed in to its folder. None if it wasn't done in `ms`.
+pub fn Codex.is_signed_in(codex: Codex, ms: u64) -> Option<bool> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    match (try account_within(codex, ms)) {
+        .Ok(account) => .Some(if account is .Some(a) { codex.profile == .Cowork || !bills_a_key(a) } else { false })
+        .Err(e) => if e.kind is .TimedOut | .Aborted || inference.is_cancelled() { .None } else { .Some(false) }
+    }
+}
+
+/// Only a ChatGPT account of the user's own counts. Theirs could be a key too, which would be billed.
+fn bills_a_key(a: sign_in.Account) -> bool { a.kind != "chatgpt" }
 
 /// It wasn't done in time, or we no longer want to know.
 @derive(Copy)

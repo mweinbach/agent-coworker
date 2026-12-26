@@ -7,7 +7,8 @@
 ///   still turn off a part of it.
 /// - Programs are only for providers that the supervisor enabled. A program that it selected wins.
 /// - Nothing in an approved workspace can be found as a program, whichever workspace asks.
-/// - What was found or installed runs with Cowork's own home and gets no variable of the user.
+/// - What was found or installed runs with Cowork's own home. Without a key or a sign-in of Cowork's, a turn runs it as
+///   the user, whose own sign-in with that program then counts. No key of the user's environment goes along.
 /// - Codex is only ever found, never installed. So it is in Rust.
 /// - After a start we look for programs, but a big download waits for the first turn that needs it
 ///   or for a click in the settings.

@@ -365,6 +365,71 @@ test "the user's own sign-in with Antigravity counts, and a key stays out of the
     }
 }
 
+/// What a refresh says about `id`, and whether the catalog lists it as connected without asking again.
+priv fn connected_now(home: harness.Home, id: protocol.ProviderId) -> (bool, bool) needs { ProviderEffects } fails { protocol.Fault, std.json.Bad } {
+    let .ProviderStatusRefresh(status) = setting(home,"status/refresh","{}")? else { return (false,false) }
+    let .ProviderCatalogRead(list) = setting(home,"catalog/read","{}")? else { return (false,false) }
+    (status.event.providers[id.index()].authorized, list.event.connected.contains(id.text()))
+}
+
+test "the user's own sign-in with Claude Code counts, with their folder and without a key" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-own-claude")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let .Some(p) = home.profile else { assert false; return }
+            home.user_env = std.sys.EnvMap.from([("HOME","/home/fixture"),("USER","fixture"),("PATH","/usr/bin:/bin"),("ANTHROPIC_API_KEY","made-up")])?
+            for (says, signed_in) in [("true",true),("false",false)] {
+                let cli = providers.ClaudeCode {
+                    command: "/bin/sh", version: "fixture", home: home.root.clone(), cwd: home.cwd.clone(),
+                    // What Cowork starts it with. The user's own comes before it.
+                    env: std.sys.EnvMap.from([("HOME",home.root.clone()),("CLAUDE_CONFIG_DIR",agent_runtimes.claude_home(home.root))])?,
+                    args: ["-c", "[ \"$$HOME\" = /home/fixture ] && [ \"$$USER\" = fixture ] && [ -z \"$$CLAUDE_CONFIG_DIR$$ANTHROPIC_API_KEY\" ] || exit 3; echo '{\"loggedIn\":$says,\"authMethod\":\"claude.ai\"}'", "fake-claude"],
+                }
+                home.profile = .Some(harness.Profile {
+                    paths: p.paths.clone(), enabled: [.ClaudeSdk], programs: providers.Programs { claude: .Some(cli) },
+                })
+                assert connected_now(home,.ClaudeSdk)? == (signed_in,signed_in)
+            }
+        }
+    }
+}
+
+test "the user's own ChatGPT sign-in with Codex counts until somebody signs in through Cowork" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-own-codex")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let .Some(p) = home.profile else { assert false; return }
+            home.user_env = std.sys.EnvMap.from([("HOME","/home/fixture"),("PATH","/usr/bin:/bin"),("OPENAI_API_KEY","made-up")])?
+            for (kind, signed_in) in [("chatgpt",true),("apiKey",false)] {
+                let script = "[ \"$$HOME\" = /home/fixture ] && [ -z \"$$CODEX_HOME$$OPENAI_API_KEY\" ] || exit 3\n"
+                script.push(ACCOUNT_SERVER.replace("[ \"$$CODEX_HOME\" = \"$$PWD/auth/codex-cli\" ] || exit 53","").replace("\"account\":{\"type\":\"chatgpt\"","\"account\":{\"type\":\"$kind\""))
+                let codex = providers.Codex {
+                    command: "/bin/sh", args: ["-c",script], version: "fixture", home: home.root.clone(), env: std.sys.EnvMap.empty(),
+                    setup: codex_app_server.Setup { cwd: home.cwd.clone() },
+                }
+                home.profile = .Some(harness.Profile {
+                    paths: p.paths.clone(), enabled: [.CodexCli], programs: providers.Programs { codex: .Some(codex) },
+                })
+                assert connected_now(home,.CodexCli)? == (signed_in,signed_in)
+            }
+            let codex = providers.Codex {
+                command: "/bin/sh", args: [], version: "fixture", home: home.root.clone(), env: std.sys.EnvMap.empty(), setup: codex_app_server.Setup { cwd: home.cwd.clone() },
+            }
+            assert codex.as_user(home.user_env) is .Some(own) && own.profile == .Own && own.env.get("HOME") == .Some("/home/fixture")
+            assert codex.as_user(std.sys.EnvMap.empty()).is_none()
+            config.ensure_private_dir(agent_runtimes.codex_home(home.root))?
+            std.sys.write_text(config.join(agent_runtimes.codex_home(home.root),"auth.json"),"{}")?
+            assert codex.as_user(home.user_env).is_none()
+        }
+    }
+}
+
 test "the settings boundary rejects broken, oversized or linked private stores without rewriting them" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {

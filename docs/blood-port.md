@@ -240,6 +240,7 @@ Signing in:
 - `providers.read_logins` asks the user's own Codex, Claude Code and Antigravity whether somebody is signed in, all at once and for at most 8 seconds. It never reads their token files. Keep one `KnownLogins` behind a lock for the whole program.
 - Signing in to ChatGPT and out again only changes Cowork's own Codex folder, `~/.cowork/auth/codex-cli`. If nobody signed in there, a turn uses the user's own Codex, without their MCP servers, hooks, plugins and notification program.
 - `PkceOAuthManager` from `oauth.rs` isn't ported. It only runs with hidden `COWORK_OAUTH_…` variables, and no provider needs it.
+- The local server does the same. It asks the installed Claude Code and Codex with the user's own `HOME`, and remembers what they said for the lists of models. The user's own Codex only counts with a ChatGPT account, and a turn doesn't start if it uses an API key.
 - After disconnecting Codex, a user who is signed in to their own Codex still shows as connected through that.
 - With empty homes, the real Codex 0.180.0, Claude Code 2.1.357 and Antigravity 1.6.3 all said that nobody is signed in, and Codex gave its real login page. Nobody has finished a login yet.
 

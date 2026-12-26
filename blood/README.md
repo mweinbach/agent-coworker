@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `color`, `html`, `http`, `image`, `regex`, `schedule`, `svg`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, `prompts/embed.sh`, `drawing_fonts/embed.sh` and `desktop/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `color`, `html`, `http`, `image`, `regex`, `schedule`, `svg`, `tar`, `tls`, `verify`, `walk`, `watch`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, `prompts/embed.sh`, `drawing_fonts/embed.sh` and `desktop/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -257,6 +257,8 @@ COWORK_HOME_OVERRIDE="$scratch/home" "$scratch/cowork-server" --dir "$scratch/wo
 The first line contains the listening URLs and a fresh browser token. Keep this line private. Use the token in `X-Cowork-Browser-Token` and a separate `x-cowork-client-id` for each HTTP client. Use the WebSocket for `turn/start`. To run a text turn, set `OPENAI_BASE_URL` before starting the process to a test Responses endpoint of the form `http://127.0.0.1:PORT/v1`. The server sends a fixed test value and never looks up an account.
 
 The server keeps one socket per client. Start a turn on a WebSocket. Keep the socket open while it streams. Answer `item/commandExecution/requestApproval` with the exact string id and `{"approved":true}` or `{"approved":false}` in the RPC result. Answer `item/tool/requestUserInput` with `{"answer":"..."}`. Approval covers just that operation. Pass `--yolo` only in a disposable workspace where the model can write and edit without confirmation. Use `tools: "none"` on a turn to suppress all tools, including questions.
+
+The server watches each workspace and sends `cowork/workspace/fileChanged` to every ready client when a file changes, whoever wrote it. A notice about the workspace folder whose version fingerprint starts with `rescan:` means that more changed than it tells, so read everything again. `.git`, `node_modules` and Cowork's own folders are left out. Set `COWORK_DISABLE_WORKSPACE_FILE_MONITOR=1` to turn it off.
 
 To stop a turn, send `turn/interrupt` with the `threadId` and `turnId` you received. The response says whether this request stopped a running turn. Read `turn/completed` on the original socket for the final status. Disconnect also interrupts the turn. After a restart, retry its original `turn/start` with the same `clientMessageId` and arguments to read the receipt without repeating the operation. This works even with the mock provider offline.
 

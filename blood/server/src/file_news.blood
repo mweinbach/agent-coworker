@@ -1,0 +1,131 @@
+/// Tells every open connection which files of the workspace changed, whoever wrote them: the user in another program,
+/// an agent's command, or a save in another window. As Rust's `workspace_file_monitor.rs`.
+///
+/// One watcher per workspace writes to a short list, and each connection reads it at its own pace. Someone who falls behind,
+/// or a change of very many files at once, gets one notice about the workspace folder whose fingerprint starts with "rescan:".
+namespace server
+
+/// Changes that are told one by one, and how many of them stay for slow readers.
+const MAX_FILE_NEWS: u64 = 128
+const RESCAN: str = "rescan:"
+priv const WATCH_SLICE_MS: u64 = 250
+/// Changes this close together count as one. Many programs save by writing a second file and renaming it.
+priv const WATCH_WINDOW_MS: u64 = 50
+
+struct FileNews {
+    /// How many notices there were so far. `kept` has the last ones.
+    count: u64 = 0,
+    kept: Vec<protocol.WorkspaceFileChangedNotice> = [],
+}
+
+fn FileNews.add(mut n: FileNews, notices: Vec<protocol.WorkspaceFileChangedNotice>) {
+    for notice in notices { n.kept.push(notice.clone()) }
+    n.count += notices.len()
+    if n.kept.len() > MAX_FILE_NEWS { n.kept = n.kept.slice(n.kept.len()-MAX_FILE_NEWS,n.kept.len()) }
+}
+
+/// What came after the first `seen` notices, or none if some of that is gone.
+fn FileNews.since(n: FileNews, seen: u64) -> Option<Vec<protocol.WorkspaceFileChangedNotice>> {
+    let fresh = n.count.saturating_sub(seen)
+    if fresh > n.kept.len() { return .None }
+    .Some(n.kept.slice(n.kept.len()-fresh,n.kept.len()))
+}
+
+/// Asks to look at everything again.
+fn rescan_notice(cwd: str, count: u64) -> protocol.WorkspaceFileChangedNotice {
+    .Changed { cwd: cwd.clone(), path: cwd.clone(), version: protocol.FileVersion { modified_at_ms: 0.0, change_time_ms: 0.0, size: 0, fingerprint: "$RESCAN$count" } }
+}
+
+/// What the path is now. The tools never follow links, so there is nothing to say about them.
+priv fn file_notice(cwd: str, path: str) -> Option<protocol.WorkspaceFileChangedNotice> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { kind, .. } =>
+        return if kind is .NotFound { .Some(.Deleted { cwd: cwd.clone(), path: path.clone() }) } else { .None }
+    }
+    if !(st.kind is .File | .Dir) { return .None }
+    .Some(.Changed { cwd: cwd.clone(), path: path.clone(), version: protocol.FileVersion.from_stat(st) })
+}
+
+/// The notices for changed paths, and for the folders that they are in.
+fn file_notices(cwd: str, paths: Vec<str>) -> Vec<protocol.WorkspaceFileChangedNotice> needs { std.sys.Fs } {
+    if paths.len() > MAX_FILE_NEWS/2 { return [rescan_notice(cwd,paths.len())] }
+    let told: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    let all = paths.clone()
+    for path in paths { if path != cwd { all.push(std.path.parent(path) ?? cwd.clone()) } }
+    let out: Vec<protocol.WorkspaceFileChangedNotice> = []
+    for path in all {
+        if told.contains(path) || (path != cwd && !std.path.is_under_in(std.path.host_flavor(),path,cwd)) { continue }
+        told.insert(path.clone(),true)
+        if file_notice(cwd,path) is .Some(notice) { out.push(notice.clone()) }
+    }
+    out
+}
+
+/// Whether a folder came with whatever is in it, such as by a move or `git checkout`. Its files have no events of their own.
+priv fn has_new_folder(events: Vec<watch.Event>) -> bool needs { std.sys.Fs } {
+    for e in events {
+        if !(e.kind is .Create) { continue }
+        let st = std.sys.Fs.lstat(e.path) catch { std.sys.IoError { .. } => continue }
+        if st.kind is .Dir { return true }
+    }
+    false
+}
+
+/// Runs as long as the workspace is served. Without a watcher, such as for a folder on some network disks, the rest still works.
+fn watch_files(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ignored: Vec<str> = [".git","node_modules","/.cowork","/.cowork-trash"]
+    let eye = watch.Watch.open(watch.Config { ignore: ignored, coalesce_ms: WATCH_WINDOW_MS, gitignore: false }) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not watch the files of the workspace."); return }
+    }
+    defer watch.Watch.close(move eye)
+    if eye.attach(home.cwd).is_none() { std.sys.Stdio.eprintln("Could not watch the files of the workspace."); return }
+    while !std.tasks.scope_cancelled() {
+        let events: Vec<watch.Event> = []
+        let lost: Vec<watch.Overflow> = []
+        let _ = eye.next_batch(mut events,WATCH_SLICE_MS) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Stopped watching the files of the workspace."); return }
+        }
+        let is_lost = eye.take_overflow(mut lost) > 0
+        if events.is_empty() && !is_lost { continue }
+        let notices: Vec<protocol.WorkspaceFileChangedNotice> = if is_lost { [rescan_notice(home.cwd,events.len())] } else { file_notices(home.cwd,[e.path.clone() for e in events]) }
+        if !is_lost && has_new_folder(events) { notices.push(rescan_notice(home.cwd,events.len())) }
+        if !notices.is_empty() { sticky.with_mutex { mut clients => clients.files.add(notices) } }
+    }
+}
+
+/// The notices that a peer has not had, and its new place in the list. A new peer starts at the end.
+fn news_for(home: harness.Home, seen: Option<u64>, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> (u64,Vec<protocol.WorkspaceFileChangedNotice>) {
+    sticky.with_mutex { mut clients =>
+        let count = clients.files.count
+        let at = seen ?? count
+        if at == count { return (count,[]) }
+        (count,clients.files.since(at) ?? [rescan_notice(home.cwd,count)])
+    }
+}
+
+fn flush_files(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { Socket } {
+    if !peer.ready { return true }
+    let (count,notices) = news_for(home,peer.files,sticky)
+    peer.files = .Some(count)
+    if suppressed(peer,"cowork/workspace/fileChanged") { return true }
+    for notice in notices { if !send_text(c,protocol.announce(.WorkspaceFileChanged(notice.clone()))) { return false } }
+    true
+}
+
+/// The same for a phone, if it may see the workspace.
+fn mobile_files(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, stream: MobileStream) {
+    let place: Option<Option<u64>> = bridge.with_mutex { mut b =>
+        let .Some(d) = b.devices.get_view(stream.device) else { return .None }
+        if d.stream != stream.token || !d.peer.ready || !d.grants.workspace_events { return .None }
+        .Some(d.peer.files)
+    }
+    let .Some(seen) = place else { return }
+    let (count,notices) = news_for(home,seen,sticky)
+    if seen == .Some(count) { return }
+    bridge.with_mutex { mut b =>
+        let _ = b.change(stream.device) { mut d =>
+            if d.stream != stream.token || d.peer.files != seen { return }
+            d.peer.files = .Some(count)
+            for notice in notices { if !d.send(protocol.announce(.WorkspaceFileChanged(notice.clone()))) { return } }
+        }
+    }
+}

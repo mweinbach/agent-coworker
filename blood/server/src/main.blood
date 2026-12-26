@@ -204,6 +204,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let listen = Listener {
         home, port: server.port, token: token.clone(), since: std.sys.Clock.now(), version,
         reported: config.absolute(args.cwd), desktop: env.get("COWORK_WEB_DESKTOP_SERVICE") == .Some("1"),
+        watches_files: !((env.get("COWORK_DISABLE_WORKSPACE_FILE_MONITOR") ?? "").trim() is "1" | "true" | "yes"),
     }
     provide { tool_core.NoHost } {
         provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {

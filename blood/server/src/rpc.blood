@@ -17,6 +17,8 @@ struct Peer {
     office: OfficeState = OfficeState {},
     agent_owner: str = "",
     http: bool = false,
+    /// How many of the [[FileNews]] it had.
+    files: Option<u64> = .None,
 }
 
 fn accept(mut peer: Peer, id: protocol.FrameId, request: protocol.Request) -> str fails { protocol.Fault } {
@@ -181,6 +183,7 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
 /// a client-chosen HTTP id. Refuse a new id if every slot is in use.
 struct Clients {
     generation: u64 = 0,
+    files: FileNews = FileNews {},
     workspaces: Vec<protocol.Workspace> = [],
     live: std.BTreeMap<str,Active> = std.BTreeMap.new(),
     peers: std.BTreeMap<str, Peer> = std.BTreeMap.new(),

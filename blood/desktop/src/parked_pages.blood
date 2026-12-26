@@ -71,28 +71,6 @@ fn State.rename_pages(mut s: State, old: str, new: str) {
     if s.pdf.parked.remove(old) is .Some(d) { d.path = new.clone(); s.pdf.parked.insert(new.clone(),move d) }
 }
 
-/// Another program or an agent wrote a file of the workspace.
-fn State.changed_on_disk(mut s: State, path: str, hash: str) {
-    if path == "" || hash == "" { return }
-    if s.word_open() && s.word.doc[0].file.path == path { s.word_changed_on_disk(hash); return }
-    if s.pdf_open() && s.pdf.doc[0].path == path { s.pdf_changed_on_disk(hash); return }
-    let is_dirty = s.chrome.parked.get_view(path) is .Some(d) && d.dirty
-    if s.word.parked.remove(path) is .Some(d) {
-        let is_same = d.doc.file.hash == hash
-        if !is_same { d.file.is_stale = true; d.file.error = "$CHANGED_ON_DISK" }
-        s.word.parked.insert(path.clone(),move d)
-        if is_same || is_dirty { return }
-    } else if s.pdf.parked.remove(path) is .Some(d) {
-        let is_same = d.hash == hash
-        if !is_same { d.is_stale = true }
-        s.pdf.parked.insert(path.clone(),move d)
-        if is_same || is_dirty { return }
-    } else { return }
-    // It is read again when its tab shows.
-    let _ = s.chrome.parked.remove(path)
-    s.forget_pages(path)
-}
-
 /// Whether the file that was read again is the one that shows. Edits stay when it is another one by now.
 fn State.shows_same_pages(mut s: State, path: str, bytes: [u8]) -> bool {
     if s.word_open() && s.word.doc[0].file.path == path && !s.word.file.is_reloading {
@@ -103,7 +81,7 @@ fn State.shows_same_pages(mut s: State, path: str, bytes: [u8]) -> bool {
         return true
     }
     if s.pdf_open() && s.pdf.doc[0].path == path && !s.pdf.doc[0].is_reloading {
-        if sha_name(bytes) == s.pdf.doc[0].hash { return true }
+        if sha_name(bytes) == s.pdf.doc[0].hash { s.pdf.doc[0].is_stale = false; return true }
         s.pdf.doc[0].is_stale = s.pdf.doc[0].is_dirty()
         return s.pdf.doc[0].is_stale
     }

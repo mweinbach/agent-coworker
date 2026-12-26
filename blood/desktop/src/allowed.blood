@@ -1,0 +1,179 @@
+/// The providers that the user allowed, kept until they disconnect them. They have a file of their own, so that an older
+/// copy of the app that writes its settings can't lose them.
+namespace desktop
+
+const ALLOWED_BASENAME: str = "allowed-providers.json"
+
+struct Allowed {
+    providers: Vec<protocol.ProviderId> = [],
+    /// The programs that the user picked. For the others the server looks itself.
+    programs: Vec<(protocol.ProviderId,str)> = [],
+    changed: bool = false,
+}
+
+fn Allowed.read(body: str) -> Allowed {
+    let out = Allowed {}
+    let .Ok(data) = try std.json.Value.parse(body) else { return out }
+    for name in strings(data,"providers",64) {
+        if setup_visible(name) && protocol.ProviderId.parse(name) is .Some(id) && !out.providers.contains(id) { out.providers.push(id) }
+    }
+    for id in out.providers.clone() {
+        let path = string(get(data,"programs"),id.text())
+        if client_name(id) != "" && is_program_path(path) { out.programs.push((id,path)) }
+    }
+    out
+}
+
+fn Allowed.body(a: Allowed) -> str {
+    let programs = std.json.object()
+    for (id,path) in a.programs { programs.push(id.text(),loose.text(path)) }
+    loose.object([("providers",loose.list([loose.text(id.text()) for id in a.providers])),("programs",programs.finish())]).encode()
+}
+
+fn is_program_path(path: str) -> bool {
+    path.len() <= 4096 && std.path.is_abs(path) && !path.contains("\u{0}") && !path.contains("\n") && !path.contains("\r")
+}
+
+/// The providers that have a saved key or credentials. The user connected them, so they stay allowed.
+priv fn saved_connections(body: str) -> Vec<protocol.ProviderId> {
+    let out: Vec<protocol.ProviderId> = []
+    let .Ok(data) = try std.json.Value.parse(body) else { return out }
+    let .Object { keys, values } = get(data,"services") else { return out }
+    for i in 0..std.num.min(64,std.num.min(keys.len(),values.len())) {
+        if string(values[i],"mode") is "api_key" | "credentials" && setup_visible(keys[i]) && protocol.ProviderId.parse(keys[i]) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+/// Allows what the user allowed before. A custom server only gets what its launcher says.
+fn State.recall_allowed(mut s: State) needs { std.sys.Fs } {
+    if s.home == "" || s.server != "" { return }
+    s.allowed = Allowed.read(small_file(std.path.join(s.home,ALLOWED_BASENAME)))
+    for id in saved_connections(small_file(std.path.join(s.home,".cowork/auth/connections.json"))) { s.remember_provider(id) }
+    s.allow_again()
+    // The server doesn't start with a program that is gone. It then looks for another one.
+    s.setup_models.grants.programs.retain(|p| std.sys.Fs.exists(p.1) ?? false)
+}
+
+priv fn small_file(path: str) -> str needs { std.sys.Fs } {
+    let body: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,2097152)?
+        std.text.from_utf8_slice(bytes.view_of())?.clone()
+    }
+    body ?? ""
+}
+
+fn State.allow_again(mut s: State) {
+    for id in s.allowed.providers.clone() {
+        if !s.setup_models.grants.providers.contains(id) { s.setup_models.grants.providers.push(id) }
+        if account_access(id) { s.setup_models.grants.settings = true }
+    }
+    for (id,path) in s.allowed.programs.clone() {
+        if !s.setup_models.has_program(id.text()) { s.setup_models.grants.programs.push((id,path.clone())) }
+    }
+}
+
+fn State.remember_provider(mut s: State, id: protocol.ProviderId) {
+    if s.allowed.providers.contains(id) { return }
+    s.allowed.providers.push(id)
+    s.keep_allowed()
+}
+
+fn State.remember_program(mut s: State, id: protocol.ProviderId, path: str) {
+    s.allowed.programs.retain(|p| p.0 != id)
+    s.allowed.programs.push((id,path.clone()))
+    s.keep_allowed()
+}
+
+priv fn State.keep_allowed(mut s: State) {
+    s.allowed.changed = true
+    s.effects.push(.Remember)
+}
+
+fn State.store_allowed(mut s: State) needs { std.sys.Fs } {
+    if !s.allowed.changed { return }
+    let body = s.allowed.body()
+    std.sys.Fs.write_atomic(std.path.join(s.home,ALLOWED_BASENAME),std.bytes.of_str(body).view_of()) catch {
+        std.sys.IoError { .. } => { s.error = "Could not save which providers you allowed."; return }
+    }
+    s.allowed.changed = false
+}
+
+/// The user connected or disconnected a provider. An agent program has a sign-in of its own, which would connect it again,
+/// so disconnecting it also takes it from the server.
+fn State.provider_signed(mut s: State, name: str, is_in: bool) {
+    let .Some(id) = protocol.ProviderId.parse(name) else { return }
+    if s.server != "" { return }
+    if is_in {
+        if s.setup_models.enabled(name) { s.remember_provider(id) }
+        return
+    }
+    if s.allowed.providers.contains(id) {
+        s.allowed.providers.retain(|x| x != id)
+        s.allowed.programs.retain(|p| p.0 != id)
+        s.keep_allowed()
+    }
+    if client_name(id) != "" && s.setup_models.enabled(name) {
+        s.setup_models.grants.providers.retain(|x| x != id)
+        s.setup_models.grants.programs.retain(|p| p.0 != id)
+        // A turn that runs may finish. The next start of the server is without it.
+        if s.running == "" && !s.waiting && !s.starting { s.reconnect = true }
+    }
+}
+
+test "what the user allowed comes back in the next launch, also a saved key and a picked program" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let tool = std.path.join(home,"claude")
+        std.sys.write_text(tool,"")?
+        let first = State { home: home.clone() }
+        first.recall_allowed()
+        assert first.setup_models.grants.empty() && first.effects.is_empty()
+        first.remember_provider(.ClaudeSdk)
+        first.remember_program(.ClaudeSdk,tool)
+        first.remember_provider(.CodexCli)
+        first.store_preferences()
+        std.sys.Fs.make_dir_all(std.path.join(home,".cowork/auth"))?
+        std.sys.write_text(std.path.join(home,".cowork/auth/connections.json"),r#"{"version":1,"services":{"google":{"mode":"api_key","apiKey":"made-up"},"openai":{"mode":"oauth_pending"},"nobody":{"mode":"api_key"}}}"#)?
+        // An older copy that knows nothing of this writes its own settings.
+        std.sys.Fs.remove(std.path.join(home,PREFS_BASENAME))?
+        let next = State { home: home.clone() }
+        next.recall_allowed()
+        let g = next.setup_models.grants.clone()
+        assert g.providers == [.ClaudeSdk,.CodexCli,.Google] && g.settings && g.valid() && g.programs.len() == 1 && g.programs[0].1 == tool
+        next.store_preferences()
+        assert !std.sys.Fs.read_text(std.path.join(home,ALLOWED_BASENAME))?.contains("made-up")
+        // Without the program the server looks for one.
+        std.sys.Fs.remove(tool)?
+        let gone = State { home: home.clone() }
+        gone.recall_allowed()
+        assert gone.setup_models.grants.providers == [.ClaudeSdk,.CodexCli,.Google] && gone.setup_models.grants.programs.is_empty()
+        // Until the user disconnects it.
+        gone.provider_signed("claude-sdk",false)
+        assert gone.reconnect && gone.needs_provider_permission("claude-sdk") && !gone.needs_provider_permission("codex-cli")
+        gone.store_preferences()
+        let last = State { home: home.clone() }
+        last.recall_allowed()
+        assert last.setup_models.grants.providers == [.CodexCli,.Google]
+        let own = State { home, server: "/Example/server" }
+        own.recall_allowed()
+        assert own.setup_models.grants.empty()
+    }
+}
+
+test "a broken or edited list allows nothing that setup doesn't offer" {
+    for body in ["","not JSON","[]"] { assert Allowed.read(body).providers.is_empty() }
+    let a = Allowed.read(r#"{"providers":["bedrock","nobody","claude-sdk","claude-sdk",7],"programs":{"claude-sdk":"relative","codex-cli":"/x"}}"#)
+    assert a.providers == [.ClaudeSdk] && a.programs.is_empty()
+    let s = State { link: .Open }
+    s.setup_models.grants = client.Startup { providers: [.Google], settings: true }
+    // A key that is entered again after disconnecting.
+    s.provider_signed("google",true)
+    s.provider_signed("google",false)
+    assert s.allowed.providers.is_empty() && !s.reconnect && s.setup_models.enabled("google")
+    s.provider_signed("google",true)
+    s.provider_signed("anthropic",true)
+    assert s.allowed.providers == [.Google]
+}

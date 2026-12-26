@@ -21,8 +21,8 @@ fn Differences.finish(d: Differences) needs { std.sys.Stdio } {
 /// The functions of Rust, without those whose results are never the same.
 const RUST_FUNCTIONS: u64 = 305
 
-/// Functions whose last digits come from logarithms and the like, which are not the same on every computer.
-const ROUGH: [str; 4] = ["ACOT(", "BINOM.DIST(", "PDURATION(", "POISSON.DIST("]
+/// Functions whose last digits come from logarithms, sines and the like, which are not the same on every computer.
+const ROUGH: [str; 5] = ["ACOT(", "BINOM.DIST(", "PDURATION(", "POISSON.DIST(", "SIN("]
 
 /// Where Rust is wrong, see "Different from Rust on purpose".
 const WRONG_IN_RUST: [str; 13] = [

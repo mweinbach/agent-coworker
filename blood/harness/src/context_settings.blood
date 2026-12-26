@@ -83,7 +83,7 @@ fn options_for(data: storage.SessionData) -> Map<str,std.json.Value> fails { pro
 fn tuned_options(
     d: storage.SessionData, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot,
 ) -> Map<str,std.json.Value> fails { protocol.Fault } {
-    let registry = config.ModelRegistry.of_overlays([],specs,catalog)
+    let registry = config.ModelRegistry.bundled(specs,catalog) catch { _ => fail busy() }
     let defaults = if registry.get(d.provider,d.model) is .Some(m) {
         m.provider_options_defaults.clone()
     } else {

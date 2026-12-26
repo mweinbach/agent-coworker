@@ -156,6 +156,19 @@ test "an edit returns the saved catalog on the same workspace and survives anoth
     }
 }
 
+test "a provider offers every model that comes with Cowork, before anybody asks it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-picked")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let .ProviderCatalogRead(read) = setting(settings_home(tmp.path())?,"catalog/read","{}")? else { assert false; return }
+            for o in config.ModelOverlays.bundled()? {
+                assert in_catalog(read.event,o.provider,o.id) is .Some(m) && m.enabled != .Some(false)
+            }
+        }
+    }
+}
+
 test "hostile model IDs and oversized batches fail atomically" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {

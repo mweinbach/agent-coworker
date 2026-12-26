@@ -97,8 +97,15 @@ fn State.refresh(mut s: State) {
 
 fn State.study_models(mut s: State) {
     if s.link != .Open { return }
-    s.ask("cowork/provider/catalog/read",loose.object([]),"")
     s.ask("cowork/provider/authMethods/read",loose.object([]),"")
+    let fresh = std.mem.take(mut s.pages.models.fresh)
+    if fresh != "" {
+        // The restart closed the provider that the user just allowed. The key or sign-in comes next.
+        if s.screen == .Onboarding && s.setup.step == 2 && s.setup_models.expanded == "" { s.show_in_setup(fresh) }
+        s.reload_models(fresh)
+        return
+    }
+    s.ask("cowork/provider/catalog/read",loose.object([]),"")
     s.ask("cowork/provider/status/refresh",loose.object([]),"")
 }
 
@@ -342,6 +349,19 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         if p.value == FIRST_TURN { s.starting = false; s.start_turn() }
         return
     }
+    if p.method is "thread/start" | "turn/start" && s.must_allow(s.provider) {
+        // The message stays in the box while the user allows the provider.
+        let name = s.provider_title(s.provider)
+        s.waiting = false
+        s.running = ""
+        s.retry_id = ""
+        s.retry_payload = ""
+        if p.value == TOOL_RETRY { s.retry_turn = ToolRetry {} }
+        let id = s.provider.clone()
+        s.review_access(id)
+        s.error = if s.screen == .Onboarding { "Allow $name first, then send your message again." } else { shorten(message,500) }
+        return
+    }
     if p.method == "turn/start" && p.value == TOOL_RETRY {
         if p.stamp != s.generation { return }
         s.waiting = false
@@ -485,7 +505,12 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
         }
         "turn/steer" => s.steer_accepted(p.value)
         "turn/interrupt" => if get(v,"interrupted").as_bool() == .Some(false) { s.info = "That turn has already ended." }
-        "cowork/provider/catalog/read" => s.models(get(v,"event"))
+        "cowork/provider/catalog/read" => {
+            s.models(get(v,"event"))
+            // The provider came while this was on its way.
+            let fresh = std.mem.take(mut s.pages.models.fresh)
+            if fresh != "" { s.reload_models(fresh) }
+        }
         "cowork/provider/authMethods/read" => s.signin_methods(get(v,"event"))
         "cowork/provider/auth/logout" | "cowork/provider/auth/callback" | "cowork/provider/auth/setApiKey" | "cowork/provider/auth/setConfig"
         | "cowork/provider/auth/copyApiKey" => {

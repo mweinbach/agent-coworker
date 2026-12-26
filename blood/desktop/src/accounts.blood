@@ -164,6 +164,7 @@ fn State.auth_result(mut s: State, v: std.json.Value, provider: str) {
         s.challenge = .None
         s.pages.wipe_secrets()
         s.info = "Account settings updated."
+        s.pages.models.fresh = provider.clone()
         s.study_models()
     } else { s.error = "Sign-in could not be completed. Review the provider setup and try again." }
 }

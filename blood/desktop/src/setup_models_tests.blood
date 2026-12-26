@@ -137,13 +137,12 @@ test "setup host-authorized MCP changes send no other settings and reconnect pre
     assert s.setup_models.ticket != "" && s.setup_models.root == s.root
 }
 
-test "setup only submits exact enabled provider and model pairs and does not retarget an open chat" {
+test "setup only submits exact known provider and model pairs and does not retarget an open chat" {
     let s = setup_read()
     s.active = "existing"
     s.provider = "local"
     s.model = "active-model"
     s.next_model = "manual-override"
-    s.act(.SetupModel(.Model("openai","disabled")))
     s.act(.SetupModel(.Model("openai","other")))
     s.act(.SetupModel(.Model("openai","GPT-5.4 mini")))
     s.act(.SetupModel(.Model("openai","gpt-5.4-mini\n")))
@@ -278,7 +277,7 @@ test "setup controls dispatch their native click messages from compact and wide 
         let .Some(r) = w.rect_of(menu.child("onboarding-default-model").child("action")) else { assert false; return }
         assert r.x+r.w <= width+0.5
         w.input_with(mut d,.Down { x: r.x+r.w*0.5, y: r.y+r.h*0.5 },draw_setup_fixture,on_scene)
-        assert d.popup.items.len() == 2 && d.popup.items[0].checked
+        assert d.popup.items.len() == 3 && d.popup.items[0].checked && d.popup.items[2].group.is_some()
         d.act(.Popup(.Pick(1)))
         assert !d.setup_defaults_ready() && d.effects.len() == 2
         assert string(startup_patch(d),"model") == "gpt-5.4-mini"
@@ -548,4 +547,92 @@ test "opening provider access from Models preserves the project, current convers
         assert s.active == "keep-current" && s.draft_text() == "Don’t discard this draft"
         assert s.effects.is_empty() && s.setup_models.grants.empty() && !s.reconnect
     }
+}
+
+priv fn live_reads(s: State) -> u64 {
+    s.effects.count(|e| e is .Send(f) && f.contains("cowork/provider/catalog/read") && f.contains(r#""refresh":true"#))
+}
+
+test "a new key asks the provider for its models, also while another list is on its way" {
+    for busy in [false,true] {
+        let s = fixture("setup-provider")
+        if busy { s.ask("cowork/provider/catalog/read",loose.object([]),"") }
+        s.auth_result(loose.object([("provider",loose.text("google")),("methodId",loose.text("api_key")),("ok",loose.flag(true))]),"google")
+        if busy {
+            assert live_reads(s) == 0
+            s.pending.clear()
+            s.result(Pending { method: "cowork/provider/catalog/read" },loose.object([]))
+        }
+        assert live_reads(s) == 1 && s.pages.models.fresh == ""
+    }
+}
+
+test "Review access opens the chosen provider first, and allowing it looks up its models" {
+    let s = fixture("setup-provider")
+    s.setup = Setup { status: .Completed, reached: 4 }
+    s.setup_models.grants = client.Startup {}
+    s.screen = .Settings
+    s.act(.Set(.Models(.Access("openai"))))
+    assert s.screen == .Onboarding && s.setup_models.expanded == "openai" && s.setup_provider_order()[0] == "openai"
+    s.pending.clear()
+    s.effects.clear()
+    s.act(.SetupModel(.Request))
+    s.act(.SetupModel(.Allow))
+    assert s.reconnect && s.setup_models.enabled("openai") && s.pages.models.fresh == "openai"
+    s.reconnect = false
+    s.reset_setup_models()
+    s.study_models()
+    assert s.setup_models.expanded == "openai"
+    assert live_reads(s) == 1 && s.pages.models.fresh == ""
+    s.pending.clear()
+    s.effects.clear()
+    s.study_models()
+    assert live_reads(s) == 0
+}
+
+test "a message to a provider that isn't allowed leads to its access page" {
+    let s = fixture("setup-provider")
+    s.setup = Setup { status: .Completed, reached: 4 }
+    s.setup_models.grants = client.Startup {}
+    s.screen = .Chat
+    s.active = ""
+    s.provider = "openai"
+    s.set_draft("Keep this")
+    s.starting = true
+    s.failed(Pending { method: "thread/start", stamp: s.generation },"This provider isn't enabled by the server profile.")
+    assert s.screen == .Onboarding && s.setup_models.expanded == "openai" && !s.starting
+    assert s.error.contains("Allow ") && s.draft_text() == "Keep this"
+    s.act(.Setup(.Close))
+    assert s.screen == .Chat && s.draft_text() == "Keep this"
+}
+
+test "the default can be a model that the provider has and pickers leave out" {
+    let s = fixture("setup-defaults")
+    let .Some(d) = s.setup_models.confirmed else { assert false; return }
+    let shown = s.setup_model_items(d).len()
+    for p in mut s.providers { if p.id == d.provider {
+        p.offers.push(Offer { id: "gpt-early", name: "GPT Early", on: false })
+        p.offers.push(Offer { id: "text-embedding-9", name: "Embedding", on: false })
+    } }
+    let items = s.setup_model_items(d)
+    assert items.len() == shown+1 && items[shown].label == "GPT Early" && items[shown].group.is_some()
+    s.act(.SetupModel(.Model(d.provider.clone(),"gpt-early")))
+    let sent: Vec<str> = [f.clone() for e in s.effects if e is .Send(f)]
+    assert sent.len() == 2 && sent[0].contains("model/setEnabled") && sent[1].contains("gpt-early") && sent[1].contains("cowork/session/defaults/apply")
+    assert s.choices.any(|m| m.id == "gpt-early")
+}
+
+test "Configure shows a provider that a search had hidden" {
+    let s = fixture("setup-provider")
+    s.screen = .Settings
+    s.setup_models.grants = client.Startup { settings: true }
+    s.pages.form.insert("provider search","zzz")
+    s.act(.Set(.Models(.Show("anthropic"))))
+    assert s.pages.text("provider search") == "" && s.screen == .Onboarding && s.setup_models.expanded == "anthropic"
+    s.act(.Setup(.Close))
+    s.setup_models.grants.providers.push(.Anthropic)
+    s.act(.Set(.Models(.Show("anthropic"))))
+    assert s.screen == .Settings && s.pages.models.open == "anthropic"
+    let order = [s.providers[i].id.clone() for i in provider_order(s) if !s.connected(s.providers[i])]
+    assert order[0] == "anthropic" && s.providers.len() == provider_order(s).len()
 }

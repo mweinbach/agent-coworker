@@ -9,8 +9,29 @@ pub shareable service Decisions {
     fn stop_after_step();
 }
 
+/// The folder whose files a turn may change without a question. None if the user's own settings have
+/// `requireFileChangeApproval`, or can't be read. A workspace can't change that setting.
+fn free_folder(home: harness.Home) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = extension_config(home) catch { protocol.Fault { .. } => return .None }
+    match cfg.provider_options.get_cloned("requireFileChangeApproval") {
+        .None | .Some(.Bool { value: false }) => .Some(config.canonicalize(home.cwd))
+        _ => .None
+    }
+}
+
+/// Whether `path`, which has no links left in it, is a file of the project. What Git and Cowork keep there isn't.
+priv fn is_project_file(folder: Option<str>, path: str) -> bool {
+    let .Some(root) = folder else { return false }
+    let flavor = std.path.host_flavor()
+    let (base,place) = (config.LexicalPath.parse(root,flavor),config.LexicalPath.parse(path,flavor))
+    if base.root == "" { return false }
+    let .Some(names) = place.names_below(base) else { return false }
+    !names.is_empty() && !names.any(|n| std.text.ascii_lower_str(n) is ".git" | ".cowork")
+}
+
 /// One counter per turn, including requests made by tools running on other workers.
-pub layer Interactive(thread_id: str, turn_id: str): tool_core.Host needs { Decisions } {
+/// Files in `folder` change without a question.
+pub layer Interactive(thread_id: str, turn_id: str, folder: Option<str>): tool_core.Host needs { Decisions } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
     fn before(_name: str) -> Result<(), str> {
@@ -27,6 +48,7 @@ pub layer Interactive(thread_id: str, turn_id: str): tool_core.Host needs { Deci
 
     fn approve_file(path: str, reason: Option<str>) -> bool {
         if path.trim_view().is_empty() { return false }
+        if is_project_file(folder, path) { return !Decisions.stopped() }
         let id = "req_file_${turn_id}_${next.fetch_add(1, .SeqCst)}"
         review(thread_id, turn_id, id, tool_core.Approval {
             command: "apply_patch $path", reason: (reason ?? "").trim(), cwd: "",

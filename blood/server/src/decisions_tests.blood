@@ -61,7 +61,7 @@ test "file approvals identify the exact file and never persist a session approva
         decision_json(r#"{"decision":"acceptForSession"}"#), loose.flag(false),
     ] })
     defer release_replies(move record)
-    provide { Scripted(record.share()), Interactive("t", "u") } {
+    provide { Scripted(record.share()), Interactive("t", "u", .None) } {
         assert tool_core.Host.approve_file("/a", .Some(" write "))
         assert !tool_core.Host.approve_file("/a", .None)
     }
@@ -80,10 +80,51 @@ test "file approvals identify the exact file and never persist a session approva
     }
 }
 
+/// Whether changing `path` asks, in a project at `/work/app`. A question gets no answer here, so it refuses.
+priv fn file_asks(path: str) -> bool {
+    let record = std.sync.Shared.new_mutex(Replies {})
+    defer release_replies(move record)
+    let allowed = provide { Scripted(record.share()), Interactive("t", "u", .Some("/work/app")) } { tool_core.Host.approve_file(path, .None) }
+    let asked = record.with_mutex { mut state => state.asked.len() == 1 }
+    assert allowed != asked
+    asked
+}
+
+test "project files change without a question and everything else asks" {
+    assert !file_asks("/work/app/notes.md") && !file_asks("/work/app/src/new/main.rs")
+    for path in ["/work/app", "/work/application/a", "/work/app/../other/a", "/etc/hosts", "notes.md",
+        "/work/app/.git/config", "/work/app/deps/.Git/hooks/x", "/work/app/.cowork/config.json"] { assert file_asks(path) }
+    let record = std.sync.Shared.new_mutex(Replies { stopped: true })
+    defer release_replies(move record)
+    provide { Scripted(record.share()), Interactive("t", "u", .Some("/work/app")) } {
+        assert !tool_core.Host.approve_file("/work/app/notes.md", .None)
+    }
+}
+
+test "only the user's own settings decide whether project files need a question" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-file-questions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        assert free_folder(home) == .Some(config.canonicalize(home.cwd))
+        let on = r#"{"providerOptions":{"requireFileChangeApproval":true}}"#
+        let own = config.join(home.root,"config")
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.Fs.write(config.join(own,"config.json"),std.bytes.of_str(on))?
+        assert free_folder(home).is_none()
+        let theirs = config.join(home.cwd,".cowork")
+        std.sys.Fs.make_dir_all(theirs)?
+        std.sys.Fs.write(config.join(theirs,"config.json"),std.bytes.of_str(on.replace("true","false")))?
+        assert free_folder(home).is_none()
+        std.sys.Fs.write(config.join(own,"config.json"),std.bytes.of_str("{"))?
+        assert free_folder(home).is_none()
+    }
+}
+
 test "command prompts carry the review reason and optional fields without the host directory" {
     let record = std.sync.Shared.new_mutex(Replies { results: [decision_json(r#"{"approved":true}"#)] })
     defer release_replies(move record)
-    provide { Scripted(record.share()), Interactive("t", "u") } {
+    provide { Scripted(record.share()), Interactive("t", "u", .None) } {
         let request = tool_core.Approval {
             command: "build", cwd: "/project", reason: "sandbox_denied",
             category: .Some("network"), title: .Some("Project build"), detail: .Some(" "),
@@ -123,7 +164,7 @@ test "interruption and loss of the client during approval deny even an affirmati
     ] {
         let record = std.sync.Shared.new_mutex(r.clone())
         defer release_replies(move record)
-        provide { Scripted(record.share()), Interactive("t", "u") } {
+        provide { Scripted(record.share()), Interactive("t", "u", .None) } {
             assert !tool_core.Host.approve_file("/a", .None)
             assert tool_core.Host.cancelled() == (r.stopped || r.interrupt)
         }
@@ -147,7 +188,7 @@ test "structured questions round trip one by one and retain their original keys"
         decision_json(r#"{"answer":"one"}"#), decision_json(r#"{"answers":{"scope":{"answers":["all"]}}}"#),
     ] })
     defer release_replies(move record)
-    provide { Scripted(record.share()), Interactive("t", "u") } {
+    provide { Scripted(record.share()), Interactive("t", "u", .None) } {
         let request = decision_json(r#"{"questions":[{"id":"count","question":"How many?","options":[{"label":"one","description":"Single"},{"label":"two"}]},{"id":"scope","question":"Where?"}]}"#)
         let .Ok(answer) = tool_core.Host.ask(request) else { assert false; return }
         assert loose.same(answer, decision_json(r#"{"answers":{"count":"one","scope":"all"},"skipped":false}"#))
@@ -176,7 +217,7 @@ test "a malformed or interrupted answer cannot answer a different question" {
     ] {
         let record = std.sync.Shared.new_mutex(r.clone())
         defer release_replies(move record)
-        provide { Scripted(record.share()), Interactive("t", "u") } {
+        provide { Scripted(record.share()), Interactive("t", "u", .None) } {
             assert tool_core.Host.ask(request).is_err()
         }
         record.with_mutex { mut state =>
@@ -189,7 +230,7 @@ test "a malformed or interrupted answer cannot answer a different question" {
 test "a skipped question requests a step boundary and invalid groups never prompt" {
     let record = std.sync.Shared.new_mutex(Replies { results: [decision_json(r#"{"skipped":true}"#)] })
     defer release_replies(move record)
-    provide { Scripted(record.share()), Interactive("t", "u") } {
+    provide { Scripted(record.share()), Interactive("t", "u", .None) } {
         for raw in [
             r#"{"questions":[]}"#, r#"{"questions":[{"id":"a","question":"A?"},{"id":"a","question":"B?"}]}"#,
             r#"{"questions":[{"id":"a","question":"A?"},{"id":"b","question":"B?","isSecret":true}]}"#,

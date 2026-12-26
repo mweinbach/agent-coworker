@@ -6,7 +6,8 @@ namespace desktop
 enum StepKind { Read, Edit, Create, Command, Search, WebSearch, Fetch, Plan, Subagent, WaitAgent, Other }
 
 @derive(Copy, Eq)
-enum StepState { Waiting, Running, Done, Failed, Denied }
+/// `Stopped` is a step that its turn ended without: the user stopped it or the app closed.
+enum StepState { Waiting, Running, Done, Failed, Denied, Stopped }
 
 struct Step {
     tool: str, kind: StepKind = .Other, state: StepState = .Done,
@@ -271,6 +272,7 @@ priv fn subject(tool: str, input: std.json.Value) -> str {
 }
 
 fn Step.verb(s: Step) -> str {
+    if s.state == .Stopped { return "Stopped" }
     let done = s.state == .Done
     match s.kind {
         .Read => if done { "Read" } else { "Reading" }
@@ -298,10 +300,11 @@ fn Step.phrase(s: Step) -> str {
 
 /// What the steps of a group did, one clause for each kind, in the order they came: "Read 8 files, ran a command, 1
 /// failed". The first clause names its object when it stands for one step.
-struct Tally { kinds: Vec<(StepKind,u64,bool)> = [], name: str = "", failed: u64 = 0, denied: u64 = 0 }
+struct Tally { kinds: Vec<(StepKind,u64,bool)> = [], name: str = "", failed: u64 = 0, denied: u64 = 0, stopped: u64 = 0 }
 
 fn Tally.add(mut t: Tally, step: Step) {
     if step.kind == .Command && step.state == .Denied { t.denied += 1; return }
+    if step.state == .Stopped { t.stopped += 1; return }
     if step.state is .Failed | .Denied { t.failed += 1 }
     let done = step.state == .Done || (step.kind == .Command && step.state == .Failed)
     for i in 0..t.kinds.len() {
@@ -322,6 +325,7 @@ fn Tally.sentence(t: Tally) -> str {
     }
     if t.failed > 0 { clauses.push("${t.failed} failed") }
     if t.denied > 0 { clauses.push("${t.denied}${if ran { "" } else if t.denied == 1 { " command" } else { " commands" }} denied") }
+    if t.stopped > 0 { clauses.push("${t.stopped} stopped") }
     capital(std.text.join(clauses,", "))
 }
 

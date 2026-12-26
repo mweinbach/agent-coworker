@@ -107,7 +107,7 @@ fn calls_for(answer: inference.Message, provider: protocol.ProviderId, mut used:
     let calls: Vec<Pending> = []
     for block in answer.content {
         let .ToolCall { id, name, arguments, partial_json, provider_meta } = block else { continue }
-        if calls.len() >= 256 || partial_json.is_some() || id.trim().is_empty() || id.len() > 512 || used.contains(id)
+        if calls.len() >= 256 || is_cut_off(arguments,partial_json) || id.trim().is_empty() || id.len() > 512 || used.contains(id)
             || name.trim().is_empty() || name.len() > 512 {
             fail invalid("Incomplete, invalid or repeated tool call.")
         }
@@ -122,6 +122,15 @@ fn calls_for(answer: inference.Message, provider: protocol.ProviderId, mut used:
         })
     }
     calls
+}
+
+/// Some readers always keep the text of the arguments, so its presence says nothing. They also mend JSON that is almost
+/// right. Only text that no argument could be read from is a call that broke off.
+priv fn is_cut_off(arguments: Map<str,std.json.Value>, text: Option<str>) -> bool {
+    let .Some(raw) = text else { return false }
+    if raw.trim() == "" || !arguments.is_empty() { return false }
+    let whole = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return true }
+    !whole.is_object()
 }
 
 fn execute_call(turn: tools.Turn, pending: Pending, no_tools: bool) -> tool_catalog.Reply needs { tools.Effects } fails { protocol.Fault } {

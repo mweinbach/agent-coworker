@@ -67,6 +67,7 @@ fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file:
     if picked { s.remember_program(id,file) }
     s.setup_models.requested = .None
     s.setup_models.problem = ""
+    s.pages.models.fresh = id.text()
     s.info = "Restarting the project to apply your choice…"
     s.error = ""
     s.reconnect = true

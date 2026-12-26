@@ -8,14 +8,15 @@ fn models_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.providers.any(|x| !s.connected(x)) { press(mut v,p,"new","plus","New provider",.Primary,true,.Set(.Ask(.NewProvider))) }
 }
 
-/// Connected ones first, then the order of the provider list.
-priv fn provider_order(s: State) -> Vec<u64> {
+/// Connected ones first, then the one that was picked in the dialog, then the order of the provider list.
+fn provider_order(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
     for wanted in [true,false] {
+        for i in 0..s.providers.len() { if s.providers[i].id == s.pages.models.lead && s.connected(s.providers[i]) == wanted { out.push(i) } }
         for known in protocol.ALL_PROVIDERS {
-            for i in 0..s.providers.len() { if s.providers[i].id == known.text() && s.connected(s.providers[i]) == wanted { out.push(i) } }
+            for i in 0..s.providers.len() { if s.providers[i].id == known.text() && known.text() != s.pages.models.lead && s.connected(s.providers[i]) == wanted { out.push(i) } }
         }
-        for i in 0..s.providers.len() { if protocol.ProviderId.parse(s.providers[i].id).is_none() && s.connected(s.providers[i]) == wanted { out.push(i) } }
+        for i in 0..s.providers.len() { if protocol.ProviderId.parse(s.providers[i].id).is_none() && s.providers[i].id != s.pages.models.lead && s.connected(s.providers[i]) == wanted { out.push(i) } }
     }
     out
 }
@@ -73,7 +74,8 @@ priv fn provider_rows(s: State, mut v: ui.View<Msg>, p: Paint, list: [u64]) {
     }
 }
 
-priv fn provider_badge(x: Provider) -> (str,Hue) {
+priv fn provider_badge(s: State, x: Provider) -> (str,Hue) {
+    if s.awaits_access(x) { return ("Not allowed yet",.Plain) }
     if x.unreachable { return ("Unreachable",.Warning) }
     if x.client_login() { return ("Signed in",.Good) }
     if x.ready { return ("Connected",.Good) }
@@ -82,6 +84,7 @@ priv fn provider_badge(x: Provider) -> (str,Hue) {
 }
 
 priv fn provider_about(s: State, x: Provider) -> str {
+    if s.awaits_access(x) { return "Allow it first, then connect" }
     if x.unreachable { return if x.message == "" { "Provider is currently unreachable." } else { x.message.clone() } }
     if x.status != "" { return x.status.clone() }
     if x.account.keys.get_cloned("api_key") is .Some(mask) { return "Saved key: $mask" }
@@ -120,7 +123,7 @@ fn fold_row(mut v: ui.View<Msg>, p: Paint, key: str, name: str, words: (str,str)
 priv fn provider_card(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     let open = s.pages.models.open == x.id
     v.col("provider ${x.id}",ui.Box {}) { mut v =>
-        fold_row(mut v,p,"head",x.title(),(x.title(),provider_about(s,x)),provider_badge(x),open,.Set(.Models(.Open(x.id.clone()))))
+        fold_row(mut v,p,"head",x.title(),(x.title(),provider_about(s,x)),provider_badge(s,x),open,.Set(.Models(.Open(x.id.clone()))))
         let at = openness(mut v,p,"open",open,.Fold)
         if at <= 0.0 { return }
         hairline(mut v,"edge",p)
@@ -141,11 +144,12 @@ fn beside(mut v: ui.View<Msg>, key: str, needs: f32, body: |mut ui.View<Msg>| ->
 
 priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     let can = s.link == .Open && !s.pending_auth
-    if !s.connected(x) && s.needs_provider_permission(x.id) && s.mode == .Main && s.server == "" {
+    if s.awaits_access(x) {
         v.row("grant",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            page_note(mut v,"about","Cowork may not use ${x.title()} in this window yet. Review what it would do and allow it first.",p.dim)
-            press(mut v,p,"review","","Review access",.Primary,true,.Setup(.Providers))
+            page_note(mut v,"about","Cowork may not use ${x.title()} yet. Review what it would do and allow it first.",p.dim)
+            press(mut v,p,"review","","Review access",.Primary,true,.Set(.Models(.Access(x.id.clone()))))
         }
+        return
     }
     let app = client_app(x.id)
     let managed = x.client_login()

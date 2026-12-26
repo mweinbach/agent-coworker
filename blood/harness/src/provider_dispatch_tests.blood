@@ -11,6 +11,14 @@ test "a tool call validated in one batch cannot execute twice or upgrade its acc
     assert (try calls_for(row,.Openai,mut key)).is_err()
     row.content = [.ToolCall { id: "c", name: "write", partial_json: .Some("{") }]
     assert (try calls_for(row,.Openai,mut key)).is_err()
+    // Chat Completions and Bedrock keep the text next to the arguments.
+    let given: Map<str,std.json.Value> = Map.new()
+    given.insert("path",loose.text("a.txt"))
+    row.content = [
+        .ToolCall { id: "kept", name: "read", arguments: given, partial_json: .Some(r#"{"path":"a.txt"}"#) },
+        .ToolCall { id: "none", name: "listAgents", partial_json: .Some("{}") },
+    ]
+    assert calls_for(row,.Together,mut key)?.len() == 2
     row.content = [.ToolCall { id: "c", name: "read", provider_meta: inference.ProviderMeta {
         extra: config_core.object_of(std.json.Value.parse(r#"{"openaiCaller":{"type":"code_interpreter"}}"#)?) ?? Map.new(),
     } }]

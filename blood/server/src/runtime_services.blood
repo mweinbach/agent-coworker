@@ -28,6 +28,7 @@ fn runtime_env(env: std.sys.EnvMap) -> std.sys.EnvMap {
     for name in [
         "COWORK_DISABLE_RUNTIME", "COWORK_RUNTIME_VERSION", "COWORK_RUNTIME_ARCHIVE_SHA256",
         "COWORK_RUNTIME_FULL_VERIFY", "COWORK_RUNTIME_ALLOW_NETWORK",
+        "COWORK_GITHUB_API_BASE_URL", "COWORK_GITHUB_RAW_BASE_URL",
     ] {
         if env.get(name) is .Some(value) { clean = runtime_core.with(clean,name,value) }
     }

@@ -20,13 +20,7 @@ fn skill_route(home: harness.Home, req: protocol.Request) -> Option<protocol.Rep
         .SkillsInstallationDisable(p) => .Some(.SkillsInstallationDisable(Extensions.of(home,p.cwd)?.by_id(p.installation_id,.Disable)?))
         .SkillsInstallationDelete(p) => .Some(.SkillsInstallationDelete(Extensions.of(home,p.cwd)?.by_id(p.installation_id,.Delete)?))
         .ImportList(p) => .Some(.ImportList(Extensions.of(home,p.cwd)?.import_list(p.source,p.kind)?))
-        .SkillsInstallPreview(p) => {
-            let x = Extensions.of(home,p.cwd)?
-            let event = protocol.SkillInstallPreviewEvent {
-                session_id: .Some(x.id.clone()), preview: x.skill_preview(p.source_input,p.target_scope)?, from_user_preview_request: .Some(true),
-            }
-            .Some(.SkillsInstallPreview(protocol.SkillsInstallPreviewResult { event }))
-        }
+        .SkillsInstallPreview(p) => .Some(.SkillsInstallPreview(Extensions.of(home,p.cwd)?.skill_preview_result(p)?))
         .SkillsInstall(p) => .Some(.SkillsInstall(Extensions.of(home,p.cwd)?.install_skills(p)?))
         .SkillsInstallationCopy(p) => .Some(.SkillsInstallationCopy(Extensions.of(home,p.cwd)?.copy_skill(p)?))
         .SkillsInstallationCheckUpdate(p) => .Some(.SkillsInstallationCheckUpdate(Extensions.of(home,p.cwd)?.check_skill(p.installation_id)?))

@@ -42,6 +42,9 @@ priv fn external_request(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home:
         if typed is .ProviderCatalogRead(p) && p.refresh == .Some(true) { RuntimeSettings.want_facts() }
         return .Some([protocol.answer(id,value)])
     }
+    if provide { tool_core.NoHost } { github_route(home,typed,RuntimeSettings.setup().env)? } is .Some(value) {
+        return .Some([protocol.answer(id,value)])
+    }
     if mcp_live_route(home,typed)? is .Some(value) { return .Some([protocol.answer(id,value)]) }
     .None
 }

@@ -32,13 +32,19 @@ priv fn on_wire(server: model_http.Loopback, bodies: Vec<str>) -> str needs { st
 
 priv fn fixture_step(home: Home, j: Job, body: Vec<str>, server: model_http.Loopback) -> (Result<Completion,protocol.Fault>,str)
     needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks, tool_files.FileSys, tool_core.Host, sandbox.SandboxSys } {
+    provide { KeptFrames } { watched_step(home,j,body,server) }
+}
+
+/// The caller sees every notice of the turn.
+priv fn watched_step(home: Home, j: Job, body: Vec<str>, server: model_http.Loopback) -> (Result<Completion,protocol.Fault>,str)
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks, tool_files.FileSys, tool_core.Host, sandbox.SandboxSys, Delivery } {
     let full = tool_core.Context.local(home.cwd,home.root)
     let out = scope {
         let serve = fork { on_wire(server,body) }
         let answer = provide { sandbox.KeptSandboxState(full.env) } {
             provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
                 provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
-                    provide { agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers, KeptFrames } {
+                    provide { agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers } {
                         try run(home,j)
                     }
                 }

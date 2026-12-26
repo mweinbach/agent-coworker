@@ -26,7 +26,7 @@ struct MarketKey {
     added: Option<str> = .None,
 }
 
-priv fn marketplace_segment(s: str) -> bool {
+fn marketplace_segment(s: str) -> bool {
     if s == "" || s.len() > 120 || s is "." | ".." { return false }
     for b in std.bytes.of_str(s) {
         if !std.text.is_ascii_alnum(b) && !(b is '-' | '_' | '.') { return false }
@@ -57,7 +57,7 @@ priv fn market_slug(raw: str) -> Option<str> {
     .Some("${parts[0]}/$repo")
 }
 
-priv fn MarketKey.from_repo(input: str) -> MarketKey fails { protocol.Fault } {
+fn MarketKey.from_repo(input: str) -> MarketKey fails { protocol.Fault } {
     let repo = market_slug(input) ?? fail harness.invalid("Enter an owner/repository name or GitHub repository URL.")
     MarketKey { owner: repo.split("/")[0].clone(), id: std.text.ascii_lower_str(repo), repo }
 }
@@ -148,6 +148,10 @@ fn Extensions.marketplace_detail(x: Extensions, id: str) -> protocol.Marketplace
 /// Registry values only select a confined relative manifest in that snapshot. The
 /// manifest and its item paths are untrusted even when this is the default source.
 fn Extensions.market_snapshot(x: Extensions, key: MarketKey) -> Option<std.json.Value> needs { ExtensionIo } {
+    config_core.either(x.bundled_market(key),x.saved_market(key))
+}
+
+fn Extensions.bundled_market(x: Extensions, key: MarketKey) -> Option<std.json.Value> needs { ExtensionIo } {
     let base = x.cfg.dirs.built_in
     let root = config.join(config.join(base,"marketplaces"),key.id)
     if !config.is_confined_below(base,root) { return .None }
@@ -182,7 +186,7 @@ fn Extensions.market_detail(x: Extensions, key: MarketKey) -> protocol.Marketpla
     let result = protocol.MarketplaceDetail { source: info, plugins: [], skills: [], connectors: [] }
     let saved = x.market_snapshot(key)
     if saved.is_none() && !builtin {
-        result.source.fetch_error = .Some("No marketplace snapshot is available in this profile.")
+        result.source.fetch_error = .Some(x.problems.get_cloned(key.id) ?? "This marketplace hasn't been read from GitHub yet.")
         return result
     }
     // The shipped workspace plugin is a known entry. The built-in office skills can
@@ -297,7 +301,7 @@ fn Extensions.resolve_snapshot(x: Extensions, url: str) -> str needs { Extension
     for src in x.market_keys()? {
         let prefix = "${src.url()}/tree/${src.version}/"
         if !url.starts_with(prefix) { continue }
-        let .Some(manifest) = x.market_snapshot(src) else { continue }
+        let .Some(manifest) = x.bundled_market(src) else { continue }
         let root = config.join(config.join(x.cfg.dirs.built_in,"marketplaces"),src.id)
         for group in ["plugins","skills"] {
             for item in market_array(manifest,group) {

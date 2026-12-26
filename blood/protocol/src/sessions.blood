@@ -542,6 +542,7 @@ pub struct SessionDeletedEvent {
 @wire.Json(open)
 pub struct SessionSteerAcceptedNotice {
     @wire.Json(name: "type", always: "steer_accepted") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str> = .None,
     @wire.Json(non_empty) pub turn_id: str,
     pub text: str,
     @wire.Json(optional, non_empty) pub client_message_id: Option<str>,
@@ -553,15 +554,24 @@ pub struct SessionSteerAcceptedNotice {
 @wire.Json(open)
 pub struct SessionTurnUsageNotice {
     @wire.Json(name: "type", always: "turn_usage") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str> = .None,
     @wire.Json(non_empty) pub turn_id: str,
+    @wire.Json(optional) pub usage: Option<TurnUsage> = .None,
 }
+
+@derive(Copy, Eq, wire.Json)
+pub enum AlertSeverity { Info, Warning, Error }
 
 /// `cowork/session/budgetWarning`
 @derive(wire.Json)
 @wire.Json(open)
 pub struct SessionBudgetWarningNotice {
     @wire.Json(name: "type", always: "budget_warning") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str> = .None,
+    @wire.Json(optional) pub current_cost_usd: Option<f64> = .None,
+    @wire.Json(optional) pub threshold_usd: Option<f64> = .None,
     pub message: str,
+    @wire.Json(optional) pub severity: Option<AlertSeverity> = .None,
 }
 
 /// `cowork/session/budgetExceeded`
@@ -569,7 +579,11 @@ pub struct SessionBudgetWarningNotice {
 @wire.Json(open)
 pub struct SessionBudgetExceededNotice {
     @wire.Json(name: "type", always: "budget_exceeded") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str> = .None,
+    @wire.Json(optional) pub current_cost_usd: Option<f64> = .None,
+    @wire.Json(optional) pub threshold_usd: Option<f64> = .None,
     pub message: str,
+    @wire.Json(optional) pub severity: Option<AlertSeverity> = .None,
 }
 
 /// `cowork/session/backupState`

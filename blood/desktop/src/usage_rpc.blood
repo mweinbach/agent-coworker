@@ -81,6 +81,9 @@ fn State.usage_snapshot(mut s: State, response: std.json.Value, revision: str = 
             configured: false, warn_at_usd: .None, stop_at_usd: .None,
             warning_triggered: false, stop_triggered: false, current_cost_usd: .None,
         })
+    } else if s.usage.newer_than(v) {
+        // A read during a turn returns the totals saved before it. The live ones on screen are right.
+        return
     } else if !s.accept_usage(v) { s.usage.unavailable(); return }
     if snapshot.get_view("lastTurnUsage") is .Some(last) && last.get_view("usage") is .Some(turn) {
         s.usage.last = usage_numbers(turn,.Turn)
@@ -90,6 +93,14 @@ fn State.usage_snapshot(mut s: State, response: std.json.Value, revision: str = 
 
 fn UsageBook.unavailable(mut u: UsageBook) {
     u.notice = "The server couldn’t provide a valid usage snapshot. Refresh to try again."
+}
+
+/// Whether the totals on screen are later than `v`, which is then no fault of the server.
+priv fn UsageBook.newer_than(u: UsageBook, v: std.json.Value) -> bool {
+    let (.Some(shown),.Some(raw)) = (u.updated,loose.text_at(v,"updatedAt")) else { return false }
+    if raw.len() > 64 { return false }
+    let .Ok(t) = try std.time.parse_rfc3339(raw) else { return false }
+    shown.ns > t.ns
 }
 
 fn State.accept_usage(mut s: State, v: std.json.Value) -> bool {
@@ -138,7 +149,7 @@ fn State.usage_event(mut s: State, method: str, p: std.json.Value) {
         }
         "cowork/session/usage" => {
             let .Some(v) = p.get_view("usage") else { s.usage.unavailable(); return }
-            if !s.accept_usage(v) { s.usage.unavailable() }
+            if !s.usage.newer_than(v) && !s.accept_usage(v) { s.usage.unavailable() }
         }
         "cowork/session/budgetWarning" | "cowork/session/budgetExceeded" => {
             if method == "cowork/session/budgetExceeded" { s.usage.exceeded = true }

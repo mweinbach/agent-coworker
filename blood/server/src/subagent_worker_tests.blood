@@ -77,6 +77,8 @@ test "background worker runs a child on the real harness and a loopback-only pro
         let frames = agent_events(home,mut peer,sticky)
         assert frames.any({ raw => raw.contains("agentStatus") && raw.contains("completed") })
         assert frames.any({ raw => raw.contains("turn/completed") })
+        // Its usage reaches the window as well, though the journal has no place for it.
+        assert frames.any({ raw => raw.contains("cowork/session/turnUsage") && raw.contains(ticket.agent) })
         assert agent_events(home,mut peer,sticky).is_empty()
     }
 }

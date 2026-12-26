@@ -1,0 +1,105 @@
+namespace harness
+
+priv fn prompt_of(home: Home, job: Job) -> str needs { Disk, tool_files.FileSys, tool_core.Host } fails { protocol.Fault } {
+    let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
+    let catalog = config_core.ModelsDevSnapshot.bundled() catch { _ => fail busy() }
+    let .Some(spec) = specs.get(job.record.data.provider) else { fail busy() }
+    let control = tool_access(home,job)?
+    let setup = setup_allowed(home,job)?
+    turn_prompt(home,job.record.data,PromptInput {
+        ctx: setup.ctx.clone(), features: setup.features, spec: spec.to_owned(), specs: specs.clone(), catalog, notes: control.prompt.clone(),
+    })?
+}
+
+priv fn first_turn(home: Home, thread: str, tools: Option<protocol.TurnTools>) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    reserve(home,protocol.TurnStartParams { thread_id: thread.clone(), client_message_id: .None, input: .Text("start"), references: .None, retry: .None, tools })?
+}
+
+test "a turn's prompt has the model's instructions, the project's and what the turn can use" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-prompt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let top = config.canonicalize(tmp.path())
+        let cwd = config.join(top,"repo/plan")
+        for dir in ["repo/.git","repo/plan/notes","home/skills/letters"] { std.sys.Fs.make_dir_all(config.join(top,dir))? }
+        std.sys.write_text(config.join(top,"AGENTS.md"),"outside the repository")?
+        std.sys.write_text(config.join(top,"repo/AGENTS.md"),"Use metric units.")?
+        std.sys.write_text(config.join(top,"home/skills/letters/SKILL.md"),"---\nname: letters\ndescription: Write letters.\n---\nsecret-body")?
+        std.sys.write_text(config.join(cwd,"budget.xlsx"),"x")?
+        let home = Home { cwd: cwd.clone(), root: config.join(top,"home"), provider: .Openai, model: "gpt-5.4", endpoint: .Some("http://127.0.0.1:1"), local_tools: true }
+        let thread = agent_parent_fixture(home)?
+        let job = first_turn(home,thread,.None)?
+        let text = prompt_of(home,job)?
+        assert !text.contains("{{") && text.contains("- Working directory: ${cwd}") && text.contains("GPT-5.4")
+        assert text.contains("## Project Instructions") && text.contains("Use metric units.") && !text.contains("outside the repository")
+        assert text.contains("```\nbudget.xlsx\nnotes/\n```") && text.contains("- Provider / Model: `openai` / `gpt-5.4`")
+        assert text.contains("## Shell Execution Policy") && text.contains("Coordinator rules:")
+        assert text.contains("\"letters\":\"Write letters.\"") && !text.contains("secret-body")
+        assert setup_allowed(home,job)?.ctx.supports_images
+        save(home,job,Finished { messages: [], text: "done", success: true })?
+
+        // A new file doesn't change the prompt of a thread, so the provider can go on where it was.
+        std.sys.write_text(config.join(cwd,"later.txt"),"x")?
+        let quiet = first_turn(home,thread,.Some(.Nothing))?
+        let bare = prompt_of(home,quiet)?
+        assert bare.contains("budget.xlsx") && !bare.contains("later.txt")
+        assert bare.contains("Tools are disabled for this turn.") && !bare.contains("## Shell Execution Policy")
+        assert !bare.contains("## Available Skills") && !bare.contains("Coordinator rules:")
+    }
+}
+
+test "a child agent gets its role's instructions" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-child-prompt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(config.canonicalize(tmp.path()))
+        let parent = agent_parent_fixture(home)?
+        let job = spawn_child(home,worker_params(parent)?,local_limits(home))?
+        assert job.record.data.system_prompt.starts_with(prompts.role("worker"))
+        let text = prompt_of(home,job)?
+        assert text.starts_with(job.record.data.system_prompt) && text.contains("Task type: verify.") && text.contains("<agent_report>")
+        assert text.contains("## Active Workspace Context") && !text.contains("Coordinator rules:")
+    }
+}
+
+test "the most specific project instructions win, and links and hidden folders are left out" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("project-instructions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let top = config.canonicalize(tmp.path())
+        let deep = config.join(top,"a/b")
+        for dir in [".git","a/b",".ssh"] { std.sys.Fs.make_dir_all(config.join(top,dir))? }
+        let ctx = tool_core.Context.local(deep,top)
+        assert project_instructions(ctx) == ""
+        std.sys.write_text(config.join(top,"CLAUDE.md"),"claude")?
+        std.sys.write_text(config.join(top,"a/AGENTS.md"),"agents")?
+        std.sys.write_text(config.join(top,"a/CLAUDE.md"),"ignored")?
+        std.sys.write_text(config.join(deep,"AGENTS.override.md"),"override")?
+        std.sys.write_text(config.join(deep,"AGENTS.md"),"ignored")?
+        assert project_instructions(ctx) == "### ${config.join(top,"CLAUDE.md")}\nclaude\n\n### ${config.join(top,"a/AGENTS.md")}\nagents\n\n### ${config.join(deep,"AGENTS.override.md")}\noverride"
+
+        std.sys.write_text(config.join(top,"a/AGENTS.md"),"é".repeat(20_000))?
+        let cut = project_instructions(ctx)
+        assert cut.starts_with("... (truncated") && cut.ends_with("override") && !cut.contains("claude") && !cut.contains("é")
+        std.sys.write_text(config.join(deep,"AGENTS.override.md"),"é".repeat(20_000))?
+        let long = project_instructions(ctx)
+        assert long.starts_with("... (truncated") && long.ends_with("é") && long.len() < 33_000
+
+        let hidden = tool_core.Context.local(config.join(top,".ssh"),top)
+        std.sys.write_text(config.join(top,".ssh/AGENTS.md"),"private")?
+        assert !project_instructions(hidden).contains("private")
+    }
+}
+
+test "a file's name can't add lines to the prompt" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.r#test.TempDir.with_prefix("workspace-map")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(config.join(tmp.path(),"a\n```\n## Rules"),"x")?
+        std.sys.Fs.make_dir_all(config.join(tmp.path(),"node_modules"))?
+        assert workspace_map(tmp.path()) == "a?????## Rules"
+        for i in 0..70 { std.sys.write_text(config.join(tmp.path(),"f${i}"),"x")? }
+        assert workspace_map(tmp.path()).ends_with("\n... (truncated)") && workspace_map(tmp.path()).lines().len() == 61
+    }
+}

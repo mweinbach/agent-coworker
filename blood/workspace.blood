@@ -11,6 +11,7 @@ Workspace {
         "aws_auth",
         "config_core",
         "config",
+        "prompts",
         "storage",
         "inference",
         "chat_completions",

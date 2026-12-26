@@ -1,0 +1,97 @@
+/// The instructions for starting child agents.
+namespace prompts
+
+struct Role { id: str, about: str, mode: str, access: str }
+
+const ROLES: [Role; 5] = [
+    Role { id: "default", about: "General child agent for bounded collaborative work.", mode: "collaborative", access: "Can write." },
+    Role { id: "explorer", about: "Read-only discovery and synthesis for focused knowledge work.", mode: "collaborative", access: "Read-only." },
+    Role { id: "research", about: "Web and docs research with sourced summaries.", mode: "collaborative", access: "Read-only." },
+    Role { id: "worker", about: "Execution-focused knowledge work with bounded ownership.", mode: "collaborative", access: "Can write." },
+    Role { id: "reviewer", about: "Read-only validation and review of assigned work.", mode: "delegate", access: "Read-only." },
+]
+
+priv const INTRODUCTION: str = "Launch a collaborative child agent for a well-scoped task. It returns a handle to use with the other agent tools. Read the full result with waitForAgent and includeFinalMessage or includeReport, or with inspectAgent.
+
+When to use:
+- **Parallelization**: Independent work that can proceed concurrently.
+- **Context isolation**: Large codebase reads, heavy research, or deep analysis that would bloat the parent context.
+- **Verification**: Focused review, testing, or validation after implementation.
+
+Orchestration rules:
+- Provide detailed, self-contained prompts with the exact files, ownership, and expected output.
+- Prefer `contextMode: \"brief\"` with a concise `briefing` for most delegated tasks. Use `contextMode: \"full\"` only when the child needs the transcript.
+- `contextMode: \"none\"` includes no parent conversation, files, history, or assumptions. Use it only when the child message is fully self-contained.
+- `targetPaths` limit the child's file tools and withhold `bash` from it. Set only paths that the child may read or change, and leave them out when the child needs `bash`.
+- Child-agent results are not visible to the user unless you summarize them.
+- Child agents cannot start more child agents. Coordinate all parallel work from here.
+- Don't use child agents for vague or open-ended delegation.
+
+Coordinator rules:
+- Use multiple child agents in parallel when research tasks are independent.
+- After launching child agents, report only what was launched. Don't predict their results.
+- After research completes, turn the findings into a concrete follow-up prompt yourself.
+- Continue with the same child when the next task has high context overlap.
+- Start a fresh child when the next task is narrow and the previous child carried broad context.
+- After non-trivial implementation, have an independent read-only reviewer validate it.
+- Prefer one child that can write per file area at a time to avoid edit collisions."
+
+fn agents_section(agents: Option<Agents>, open: str, close: str) -> str {
+    let .Some(a) = agents else { return "Child agents are not available in this session. Do the work yourself." }
+    "${open}${a.instructions()}${close}"
+}
+
+priv fn Agents.instructions(a: Agents) -> str {
+    let out = INTRODUCTION.clone()
+    out.push("\n\nAvailable child-agent roles:")
+    for r in ROLES { out.push("\n- **${r.id}**: ${r.about} Default mode: ${r.mode}. ${r.access} Cannot ask the user or start child agents.") }
+    if !a.profiles.is_empty() {
+        out.push("\n\nAvailable specialized profiles, for `profileRef`. A profile wins over `role`:")
+        for p in a.profiles { out.push("\n${p.line()}") }
+    }
+    out.push("\n\nModels for `model`, all from ${a.provider}:")
+    for m in a.models {
+        let marks: Vec<str> = []
+        if m.id == a.model { marks.push("active session model") }
+        if m.is_default { marks.push("provider default") }
+        let mark = if marks.is_empty() { "" } else { " [${std.text.join(marks, "; ")}]" }
+        out.push("\n- **${m.name}** (`${m.id}`)${mark}: ${good_for(m.id)}.")
+    }
+    out.push("\n- If you omit `model`, the child uses `${a.model}` unless its profile names another one. A child can't switch to another provider.")
+    out
+}
+
+priv fn Profile.line(p: Profile) -> str {
+    let out = "- **${one_line(p.name)}** (`${p.reference}`): ${if p.description.trim() == "" { "No description." } else { one_line(p.description) }} Base role: `${p.base_role}`."
+    if p.model is .Some(m) { out.push(" Default model: `$m`.") }
+    if p.effort is .Some(e) { out.push(" Default reasoning: `$e`.") }
+    out
+}
+
+/// The first family in a model's id decides. Small models come before the lines they belong to.
+fn good_for(id: str) -> str {
+    let name = std.text.ascii_lower_str(id)
+    for (parts, about) in FAMILIES {
+        for part in parts.split("|") { if name.contains(part) { return about.clone() } }
+    }
+    "general-purpose work on this provider"
+}
+
+priv const FAMILIES: [(str, str); 16] = [
+    ("-free|big-pickle", "free-tier experimentation, rough first passes, and non-critical exploratory work"),
+    ("opus|fable", "top-tier long-running coding, deep analysis, and high-stakes agent work"),
+    ("sonnet", "everyday coding and analysis when you want strong quality without the latency or cost of the largest model"),
+    ("haiku", "fast lightweight summarization, extraction, and smaller read-only or routing tasks"),
+    ("gemini-3-flash|gemini-3.1-flash|gemini-3.5-flash|gemini-3.8-flash", "lower-latency multimodal tasks, quick synthesis, and lighter coding or retrieval work"),
+    ("gemini", "complex multimodal reasoning, long-context research, and harder coding tasks"),
+    ("nano|spark|luna|gpt-5-mini|codex-mini|nova", "fast lower-cost general work, smaller coding tasks, and lightweight verification passes"),
+    ("gpt-5.2-pro|gpt-5.4-pro|gpt-5.5-pro|deepseek-v4-pro", "highest-accuracy deep analysis and difficult tasks where latency matters less"),
+    ("terra", "strong general-purpose coding and reasoning with a balanced quality-latency tradeoff"),
+    ("gpt-5|codex|grok|minimax-m3", "frontier coding, agentic workflows, and the hardest reasoning-heavy tasks"),
+    ("glm", "agentic coding, tool use, and Chinese-English general work with strong reasoning support"),
+    ("kimi", "coding, math, and general reasoning when you want a strong all-around open model"),
+    ("qwen", "advanced reasoning, coding, and agentic tasks that benefit from a larger Qwen model"),
+    ("minimax", "general reasoning, coding, and multimodal tasks with a balanced high-capability profile"),
+    ("mimo", "open-source multimodal reasoning and coding with the MiMo model family"),
+    ("nemotron|deepseek", "strong open-model reasoning and coding tasks when you want a capable non-closed model option"),
+]

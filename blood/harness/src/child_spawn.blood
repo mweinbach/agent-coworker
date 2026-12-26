@@ -1,6 +1,5 @@
 /// The parent is always a root thread in this server's project. Task mode is intentionally
-/// absent. Rust loads role prompts from a bundled directory. Blood keeps the small essentials
-/// here and stores the resolved prompt and tool grants with the child. An explicit model may
+/// absent. The resolved prompt and tool grants are stored with the child. An explicit model may
 /// select another model on the parent's provider, never silently switch to another account.
 namespace harness
 
@@ -44,10 +43,7 @@ priv fn context_selection(p: protocol.SessionAgentSpawnParams, preference: proto
 }
 
 priv fn child_prompt(role: protocol.AgentRole, selected: Option<protocol.AgentSnapshotProfile>, suffix: Option<str>, task: Option<str>) -> str fails { protocol.Fault } {
-    let built_in = role_profile(role)
-    let body = built_in.description.clone()
-    if selected is .Some(p) && !p.prompt.trim().is_empty() { body = p.prompt.trim() }
-    let prompt = "You are a focused child agent working on behalf of a parent session. Stay within your assigned scope. Do not delegate.\nRole: ${built_in.display_name}. $body"
+    let prompt = prompts.role(role_name(role), if selected is .Some(p) { p.prompt.clone() } else { "" })
     if task is .Some(t) { prompt.push("\nTask type: $t.") }
     if suffix is .Some(extra) && extra.trim() != "" {
         if extra.len() > 160_000 { fail invalid("Agent instructions are too long.") }

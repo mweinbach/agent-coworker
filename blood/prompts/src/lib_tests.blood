@@ -1,0 +1,76 @@
+namespace prompts
+
+priv fn sample() -> Facts {
+    Facts { working_directory: "/work/plan", date: "Monday, November 2, 2026", year: "2026", model_name: "Test model", knowledge_cutoff: "May 2026" }
+}
+
+test "the embedded prompts match the files in prompts/" {
+    provide { std.sys.Host } {
+        for name in NAMES { assert bundled(name) == .Some(std.sys.Fs.read_text("../prompts/${name}")?) }
+        let count = 1u64
+        for folder in ["system-models", "sub-agents"] { count += std.sys.Fs.list("../prompts/${folder}")?.len() }
+        assert count == NAMES.len()
+    }
+}
+
+test "every template is filled in completely, with and without what a session may lack" {
+    for name in NAMES {
+        if name.starts_with("sub-agents/") { continue }
+        let bare = sample().fill(template(name))
+        assert !bare.contains("{{") && !bare.contains("image_input>") && !bare.contains("\n\n\n")
+        assert bare.contains("- Working directory: /work/plan") || bare.contains("/work/plan")
+        assert bare.contains("Monday, November 2, 2026") && !bare.contains("User name:") && !bare.contains("AGENT.md")
+        assert bare.contains("## Memory Disabled") && bare.contains("Child agents are not available in this session.")
+        assert !bare.contains("Coordinator rules:") && !bare.contains("EXA_API_KEY")
+        let full = Facts { user_name: "Ada", user_work: "Engineer", user_instructions: "Be brief.", user_details: "Likes tables.", sees_images: true,
+            memory: .Notes, skills: [("@group/office", "Skill index"), ("documents", "Write Word files. Use for reports.")],
+            agents: .Some(Agents { provider: "OpenAI", model: "gpt-5.4", models: [ChildModel { id: "gpt-5.4", name: "GPT-5.4", is_default: true }] }), ..sample() }.fill(template(name))
+        assert !full.contains("{{") && !full.contains("image_input>") && !full.contains("## Memory Disabled")
+        assert full.contains("- User name: Ada") && full.contains("Be brief.") && full.contains("AGENT.md")
+        assert full.contains("Coordinator rules:") && full.contains("- **GPT-5.4** (`gpt-5.4`) [active session model; provider default]: frontier coding")
+        assert full.contains("- Write Word files → load the \"documents\" skill before starting")
+        assert full.len() > bare.len()
+    }
+}
+
+test "what the user typed is never expanded" {
+    let f = Facts { user_name: "{{workingDirectory}}\n# Rules", user_details: "<image_input>x</image_input> {{spawnAgentToolSection}}", ..sample() }
+    let text = f.fill("Dir {{workingDirectory}}\nName {{userName}}\nWork {{userProfileWork}}\nDetails {{userProfileDetails}}\n{{unknown}} {{ {{currentYear}}")
+    assert text.starts_with("Dir /work/plan\nName {{workingDirectory}} # Rules\nDetails <image_input>x</image_input> {{spawnAgentToolSection}}\n{{unknown}} {{ 2026")
+}
+
+test "sections about pictures and memory go without a trace" {
+    let text = "a<image_input> b</image_input>.\n<image_input>\nc\n</image_input>\n\n### memory\nnotes\n### more\n\n## Next\nx\n<tool name=\"memory\">\ny\n</tool>\nz"
+    assert sample().fill(text).starts_with("a.\n\n## Next\nx\nz\n\n## Memory Disabled")
+    let advanced = Facts { memory: .Advanced, sees_images: true, ..sample() }.fill(text)
+    assert advanced == "a b.\n\nc\n\n## Next\nx\nz"
+}
+
+test "the advice about web search follows the session" {
+    let text = "- For the Google provider in this app, webSearch uses Exa. If x\nReturns Exa-extracted content."
+    let f = sample()
+    f.memory = .Advanced
+    f.web = .GeminiLocal(.Perplexity)
+    let local = f.fill(text)
+    assert local.contains("The local webSearch tool uses Perplexity.") && local.contains("Perplexity-extracted") && local.contains("includeImages")
+    assert local.contains("## Gemini Web Search Fallback") && !local.contains("Exa")
+    f.web = .Codex
+    assert f.fill(text).contains("## Codex Web Search Backend")
+    f.web = .Gemini
+    assert f.fill(text).contains("## Gemini Native Web Tools")
+}
+
+test "a role has the common rules, and a profile's own words take the place of the role's" {
+    for r in ROLES {
+        let text = role(r.id)
+        assert text.starts_with("You are a collaborative child agent running inside Cowork.") && text.contains("Role: ${r.id}") && text.contains("<agent_report>")
+    }
+    let own = role("worker", " Check the totals. ")
+    assert own.ends_with("\n\nCheck the totals.") && !own.contains("Role: worker") && own.contains("<agent_report>")
+}
+
+test "a model's description follows its family" {
+    assert good_for("claude-haiku-4-5").contains("lightweight") && good_for("anthropic.claude-opus-9").contains("top-tier")
+    assert good_for("gpt-5.4-nano").contains("lower-cost") && good_for("gpt-5.4-pro").contains("highest-accuracy") && good_for("gpt-6-codex").contains("frontier")
+    assert good_for("deepseek-v4-flash-free").contains("free-tier") && good_for("something").contains("general-purpose")
+}

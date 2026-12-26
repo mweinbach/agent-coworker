@@ -91,11 +91,22 @@ pub fn ModelOverlays.read(models_root: str) -> ModelOverlays needs { std.sys.Fs 
             }
         }
     }
-    out.items.sort_by { a, b =>
+    sort_overlays(mut out.items)
+    out
+}
+
+priv fn sort_overlays(mut items: Vec<ModelOverlay>) {
+    items.sort_by { a, b =>
         let by_provider = a.provider.text().cmp(b.provider.text())
         if by_provider is .Equal { a.id.cmp(b.id) } else { by_provider }
     }
-    out
+}
+
+/// The files that come with this build.
+pub fn ModelOverlays.bundled() -> Vec<ModelOverlay> fails { wire.Invalid, std.json.Bad } {
+    let items = wire.parse<Vec<ModelOverlay>>(config_core.MODELS_JSON)?
+    sort_overlays(mut items)
+    items
 }
 
 /// Follows links, so a provider's folder may be one.
@@ -269,6 +280,11 @@ pub fn ModelRegistry.load(built_in_dir: str, specs: config_core.ProviderSpecs, c
 } {
     let files = ModelOverlays.read(join(join(built_in_dir, "config"), "models"))
     ModelRegistry.of_overlays(files.items, specs, catalog)
+}
+
+/// The registry that a program without a `config` folder uses.
+pub fn ModelRegistry.bundled(specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot) -> ModelRegistry fails { wire.Invalid, std.json.Bad } {
+    ModelRegistry.of_overlays(ModelOverlays.bundled()?, specs, catalog)
 }
 
 pub fn ModelRegistry.of_overlays(items: Vec<ModelOverlay>, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot) -> ModelRegistry {

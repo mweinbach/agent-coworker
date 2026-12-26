@@ -1,0 +1,197 @@
+/// The system prompts that come with Cowork, and filling in what a session decides.
+///
+/// Different from Rust on purpose:
+/// - A name or a profile the user typed is never searched for more placeholders or sections.
+/// - A session without child agents gets one sentence instead of the instructions for `spawnAgent`.
+/// - A child stays on the provider of its parent, so nothing here offers models of another one.
+/// - What a model is good for follows from its family, so a new model gets a description too.
+/// - The advice about web search names only the place where a key can be saved. The server reads no keys from its environment.
+namespace prompts
+
+/// Which notes the session can keep.
+@derive(Copy, Eq)
+pub enum Memory { Off, Notes, Advanced }
+
+/// Who searches the web for the model.
+@derive(Copy, Eq)
+pub enum WebSearch {
+    /// Cowork's own tool, which calls this service.
+    Local(config_core.WebSearchBackend),
+    Codex,
+    Gemini,
+    /// Gemini with Cowork's own tool.
+    GeminiLocal(config_core.WebSearchBackend),
+}
+
+/// What `spawnAgent` can do in this session.
+pub struct Agents {
+    /// The provider's name for people.
+    pub provider: str,
+    pub model: str,
+    pub models: Vec<ChildModel> = [],
+    pub profiles: Vec<Profile> = [],
+}
+
+pub struct ChildModel { pub id: str, pub name: str, pub is_default: bool = false }
+
+/// An agent profile the user made.
+pub struct Profile { pub reference: str, pub name: str, pub description: str, pub base_role: str, pub model: Option<str> = .None, pub effort: Option<str> = .None }
+
+/// What a template leaves open. A line about an empty value goes away.
+pub struct Facts {
+    pub working_directory: str,
+    /// Such as `Monday, November 2, 2026`.
+    pub date: str,
+    pub year: str,
+    pub model_name: str,
+    pub knowledge_cutoff: str = "Unknown",
+    pub user_name: str = "",
+    pub user_work: str = "",
+    pub user_instructions: str = "",
+    pub user_details: str = "",
+    /// Names and descriptions, sorted by name.
+    pub skills: Vec<(str, str)> = [],
+    pub sees_images: bool = false,
+    pub memory: Memory = .Off,
+    pub web: WebSearch = .Local(.Exa),
+    pub agents: Option<Agents> = .None,
+}
+
+/// The template a model's entry names, or the usual one.
+pub fn template(name: str) -> str { bundled(name) ?? bundled("system.md") ?? "" }
+
+/// The instructions of a child agent. A profile's own prompt takes the place of the role's.
+pub fn role(name: str, own: str = "") -> str {
+    let base = (bundled("sub-agents/base.md") ?? "").trim().replace("running inside Codex", "running inside Cowork")
+    let body = if own.trim() != "" { own.trim() } else { (bundled("sub-agents/${name}.md") ?? "Role: $name").trim() }
+    "$base\n\n$body"
+}
+
+pub fn Facts.fill(f: Facts, template: str) -> str {
+    let values = f.values()
+    let text = template.trim()
+    for (name, value) in values {
+        if value.trim() == "" { text = without_lines(text, "{{${name}}}") }
+    }
+    text = if f.sees_images { text.replace("<image_input>", "").replace("</image_input>", "") } else {
+        without_gaps(without_spans(text, "<image_input>", "</image_input>"))
+    }
+    if f.memory != .Notes { text = without_memory(text) }
+    text = f.web.explain(text)
+    if f.memory == .Off { text.push("\n\n## Memory Disabled\n\nPersistent memory is disabled for this session. Don't look for stored notes or promise to remember something.") }
+    substitute(text, values)
+}
+
+priv fn Facts.values(f: Facts) -> Vec<(str, str)> {
+    let roles = std.text.join(["- `${r.id}`: ${r.about}" for r in ROLES], "\n")
+    let names = std.text.join(["\"${name}\"" for (name, _) in f.skills], ", ")
+    [
+        ("workingDirectory", f.working_directory.clone()), ("currentDate", f.date.clone()), ("currentYear", f.year.clone()),
+        ("modelName", f.model_name.clone()), ("knowledgeCutoff", f.knowledge_cutoff.clone()), ("userName", one_line(f.user_name)),
+        ("userProfileWork", one_line(f.user_work)), ("userProfileInstructions", f.user_instructions.trim()), ("userProfileDetails", f.user_details.trim()),
+        ("availableSubagentTypes", if f.agents.is_some() { roles } else { "- None in this session." }),
+        ("defaultDiscoveryRole", "explorer"), ("defaultImplementationRole", "worker"), ("defaultVerificationRole", "reviewer"),
+        ("skillNames", if names == "" { "none" } else { names }), ("skillExamples", skill_example(f.skills)),
+        ("spawnAgentMarkdownSection", agents_section(f.agents, "### spawnAgent\n", "")),
+        ("spawnAgentToolSection", agents_section(f.agents, "<tool name=\"spawnAgent\">\n", "\n</tool>")),
+        ("spawnAgentXmlSection", agents_section(f.agents, "<spawnAgent>\n", "\n</spawnAgent>")),
+    ]
+}
+
+priv fn one_line(text: str) -> str { std.text.join([l.trim() for l in text.lines() if l.trim() != ""], " ") }
+
+/// The whole index is elsewhere in the prompt, so one example will do.
+priv fn skill_example(skills: Vec<(str, str)>) -> str {
+    if skills.is_empty() { return "- No skills are available in this session. Go on without the `skill` tool instead of guessing a name or path." }
+    for (name, about) in skills {
+        if name.starts_with("@") { continue }
+        let first = one_line(about).split(".")[0].clone()
+        return "- ${if first == "" { name } else { first }} → load the \"${name}\" skill before starting"
+    }
+    "- Load the relevant skill index first, then load its matching skill."
+}
+
+/// Goes through the text once, so a value with a placeholder in it stays as it is.
+priv fn substitute(text: str, values: Vec<(str, str)>) -> str {
+    let out = ""
+    let at = 0u64
+    while (try text.find_from("{{", at)) is .Ok(start) {
+        let .Ok(end) = try text.find_from("}}", start) else { break }
+        let name = text[start+2..end]
+        out.push(text[at..start])
+        let known = for (key, value) in values {
+            if key == name { out.push(value); break true }
+        } else { false }
+        if known { at = end + 2 } else { out.push("{{"); at = start + 2 }
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+priv fn without_lines(text: str, part: str) -> str {
+    if !text.contains(part) { return text.clone() }
+    std.text.join([l.clone() for l in text.split("\n") if !l.contains(part)], "\n")
+}
+
+priv fn without_spans(text: str, open: str, close: str) -> str {
+    let out = ""
+    let at = 0u64
+    while (try text.find_from(open, at)) is .Ok(start) {
+        let .Ok(end) = try text.find_from(close, start) else { break }
+        out.push(text[at..start])
+        at = end + close.len()
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// At most one empty line in a row.
+priv fn without_gaps(text: str) -> str {
+    let out = text.clone()
+    while out.contains("\n\n\n") { out = out.replace("\n\n\n", "\n\n") }
+    out
+}
+
+/// The section about the `memory` tool, in each of the three forms that the templates use.
+priv fn without_memory(text: str) -> str {
+    let out = without_spans(without_spans(text, "\n<tool name=\"memory\">", "</tool>"), "\n<memory>", "</memory>")
+    if (try out.find("\n### memory\n")) is .Ok(start) {
+        let end = out.len()
+        for heading in ["\n## ", "\n# "] {
+            if (try out.find_from(heading, start + 1)) is .Ok(next) { end = std.num.min(end, next) }
+        }
+        out = "${out[0..start]}\n${out[end..out.len()]}"
+    }
+    without_gaps(out).trim()
+}
+
+priv fn service_name(backend: config_core.WebSearchBackend) -> str {
+    match backend {
+        .Parallel => "Parallel"
+        .Perplexity => "Perplexity"
+        .Exa | .Native => "Exa"
+    }
+}
+
+/// Templates name one search service and one place for its key. Neither may be right.
+priv fn WebSearch.explain(w: WebSearch, text: str) -> str {
+    let backend = match w {
+        .Local(b) | .GeminiLocal(b) => b
+        .Codex | .Gemini => config_core.WebSearchBackend.Exa
+    }
+    let name = service_name(backend)
+    let advice = "- The local webSearch tool uses ${name}. If its API key is missing, ask the user to save one in Providers > Tool Providers."
+    if backend == .Perplexity { advice.push(" It can also search for pictures with `searchType: \"image\"`, or with `includeImages: true` alongside a web query.") }
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        lines.push(if line.contains("For the Google provider in this app, webSearch ") { advice.clone() } else { line.clone() })
+    }
+    let out = std.text.join(lines, "\n").replace("Exa-extracted content", "${name}-extracted content")
+    match w {
+        .Local(_) => {}
+        .Codex => out.push("\n\n## Codex Web Search Backend\n\nCodex owns web search and page fetching in this session.\n\n- Use Codex-native web search and fetch for current information and for reading pages.\n- Don't call Cowork's local webSearch or webFetch tools. They are for other providers.")
+        .Gemini => out.push("\n\n## Gemini Native Web Tools\n\nThis session uses Google Search and URL Context from the provider.\n\n- Use Gemini's built-in web search instead of the local `webSearch` tool.\n- Use Gemini's built-in URL Context instead of the local `webFetch` for reading ordinary pages.\n- Prefer the provider's own citations when they are available. Don't add a \"Sources:\" section to make up for them.\n- Use local file tools only when the task needs content saved in the workspace.")
+        .GeminiLocal(_) => out.push("\n\n## Gemini Web Search Fallback\n\nThis session searches the web with Cowork's local webSearch tool and ${name}.\n\n- Use the local webSearch tool instead of Gemini's built-in Google Search.\n- Use the local webFetch when you need a whole page or have to download a file.\n- Don't assume that the provider's citations or URL Context are available.")
+    }
+    out
+}

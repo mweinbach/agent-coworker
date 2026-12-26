@@ -92,22 +92,17 @@ struct RunPlan {
     policy: inference.RequestPolicy,
 }
 
-priv fn RunPlan.of(home: Home, j: Job, control: ToolAccess, auth: Access) -> RunPlan needs { Disk } fails { protocol.Fault } {
+priv fn RunPlan.of(home: Home, j: Job, control: ToolAccess, auth: Access) -> RunPlan needs { Disk, tool_files.FileSys, tool_core.Host } fails { protocol.Fault } {
     let data = j.record.data
     let id = data.provider
     let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
     let .Some(spec) = specs.get(id) else { fail invalid("Unknown provider.") }
     let catalog = config_core.ModelsDevSnapshot.bundled() catch { _ => fail busy() }
     let model = checked_model(data.model)?
-    let setup = make_setup(auth,data,control,spec,model,j.no_tools)?
-    let prompt = system_prompt(data)?
-    for note in [j.host_prompt.clone(), control.prompt.clone()] {
-        if note != "" {
-            if prompt.len() + note.len() > 16_777_214 { fail invalid("The system prompt is too large.") }
-            prompt.push("\n\n")
-            prompt.push(note)
-        }
-    }
+    let setup = make_setup(home,auth,data,control,spec,model,j.no_tools)?
+    let prompt = turn_prompt(home,data,PromptInput {
+        ctx: setup.ctx.clone(), features: setup.features, spec: spec.to_owned(), specs: specs.clone(), catalog: catalog.clone(), notes: control.prompt.clone(),
+    })?
     let policy = inference.RequestPolicy {
         max_attempts: if auth.url.is_some() || is_program(id) { 1 } else { 3 },
         step_timeout_ms: if is_program(id) { .None } else { .Some(300_000) },

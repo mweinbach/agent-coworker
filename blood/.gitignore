@@ -4,6 +4,7 @@ bin/
 pkg/
 vendor/
 config_core/src/bundled.blood
+prompts/src/bundled.blood
 desktop/src/inter.blood
 *.o
 *.a

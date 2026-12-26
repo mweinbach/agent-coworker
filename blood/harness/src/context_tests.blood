@@ -51,11 +51,9 @@ test "harness context replies retain explicit null, normalized fields and the co
         assert loose.member(ctx,"acceptanceCriteria") == .Some(loose.list([loose.text("Review")]))
         assert loose.member(ctx,"constraints") == .Some(loose.list([loose.text("offline")]))
         assert loose.member(ctx,"metadata") == .Some(loose.object([("updatedAt",loose.text("user text"))]))
-        let base = system_prompt(before.data)?
-        assert !base.contains("Active Harness Context")
-        let prompt = system_prompt(row.data)?
+        assert context_section(before.data) == ""
+        let prompt = context_section(row.data)
         assert prompt.contains("Active Harness Context") && prompt.contains(ctx.encode())
-        assert prompt.starts_with(base)
     }
 }
 
@@ -78,7 +76,7 @@ test "a running turn keeps its context and revision, and replacement affects onl
         assert (try set_context(home,mut db,replacement)).is_err()
         let current = require(mut db,home,p.thread_id)?
         assert current.revision == active.record.revision && current.data.harness_context == active.record.data.harness_context
-        assert system_prompt(active.record.data)?.contains("Prepare report")
+        assert context_section(active.record.data).contains("Prepare report")
         save(home,active,Finished { messages: [], text: "done", success: true })?
         let _ = set_context(home,mut db,replacement)?
         let reloaded = reserve(home,p)?
@@ -86,7 +84,7 @@ test "a running turn keeps its context and revision, and replacement affects onl
         let next = p.clone()
         next.client_message_id = .Some("two")
         let work = reserve(home,next)?
-        let prompt = system_prompt(work.record.data)?
+        let prompt = context_section(work.record.data)
         assert prompt.contains("New objective") && !prompt.contains("Prepare report") && !prompt.contains("taskId")
         assert work.record.data.messages.is_empty()
         save(home,work,Finished { messages: [], text: "done", success: true })?

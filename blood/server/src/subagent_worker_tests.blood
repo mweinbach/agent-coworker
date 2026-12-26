@@ -17,7 +17,7 @@ priv fn serve_agent_fixture(socket: model_http.Loopback) -> bool needs { std.sys
         r#"{"type":"response.completed","response":{"id":"agent_local","status":"completed","usage":{"input_tokens":8,"output_tokens":3}}}"#,
     ] { page.push("data: $event\n\n") }
     caller.answer(200,[("content-type","text/event-stream")],page)
-    body.contains("check the file") && body.contains("Role: Explorer") && !body.contains("spawnAgent") && !body.contains("threadManagement")
+    body.contains("check the file") && body.contains("Role: explorer") && !body.contains("spawnAgent") && !body.contains("threadManagement")
 }
 
 priv fn close_agent_clients(move sockets: std.sync.Shared<std.sync.Mutex<Clients>>) { std.sync.Shared.release_mutex(move sockets) }

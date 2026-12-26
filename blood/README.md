@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `color`, `html`, `http`, `image`, `regex`, `schedule`, `svg`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, `drawing_fonts/embed.sh` and `desktop/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `color`, `html`, `http`, `image`, `regex`, `schedule`, `svg`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, `prompts/embed.sh`, `drawing_fonts/embed.sh` and `desktop/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -28,7 +28,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 
 Tests run one package at a time, because a single `blood test` over all of them needs more than 40 GB of memory. `./check.sh test --shard 2/5` runs the second of five parts. CI runs the parts side by side.
 
-`.blood/` is the compiler's local store. `vendor/`, `pkg/` and `config_core/src/bundled.blood` come from `update.sh`. Git ignores all four. The compiler also creates `package.lock` for the PDF dependency. Run `blood pkg lock` after a change of compiler or PDF package.
+`.blood/` is the compiler's local store. `vendor/`, `pkg/`, `config_core/src/bundled.blood` and `prompts/src/bundled.blood` come from `update.sh`. Git ignores all five. The compiler also creates `package.lock` for the PDF dependency. Run `blood pkg lock` after a change of compiler or PDF package.
 
 ## Packages
 
@@ -43,6 +43,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `aws_auth/` | `aws_auth` | `crates/cowork-providers/src/bedrock/auth.rs` | Done (pure SigV4 + credential state machine; `caps: []`) |
 | `config_core/` | `config_core` | Pure slice of `crates/cowork-config` | Done (`caps: []`). Provider specs, models.dev catalog, JSON/time helpers, and bundled JSON snapshots |
 | `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, model overlays, file locks, JSON stores, models.dev disk cache, and `.agent` → `.cowork` migration |
+| `prompts/` | `prompts` | `prompts/`, template code in `crates/cowork-harness/src/system_prompt.rs` | Done (`caps: []`). The system prompts and agent roles that come with Cowork, filled in for a session. `harness/src/prompt.blood` adds the project's instructions, the folders, the skills and the task |
 | `storage/` | `storage` | `crates/cowork-storage` | Done, except for tasks. Chats, snapshots, sections and journals in `sessions.db`, and memories in `memory.sqlite` |
 | `inference/` | `inference` | `crates/cowork-inference` | Done (`caps: [.Clock, .Random]`). Messages, stream events, partial JSON, prices, session costs, turn projector, continuations, retries, and which of its own tools a server gets asked for |
 | `loose/` | `loose` | New | Done (`caps: []`). Reads JSON whose shape isn't certain, for the providers' formats |
@@ -347,7 +348,7 @@ COWORK_LIVE_HOME=$(mktemp -d) blood run live_turn.main -- claude-sdk claude-opus
 
 ## Change the built-in settings, providers or models.dev catalog
 
-Blood can't embed files, so `config_core/embed.sh` writes `config/defaults.json`, `config/providers.json` and `config/models-dev.json` from the repository root into `config_core/src/bundled.blood`. Run it after you change one of them or run `bun run models:sync`. A test fails if you forget:
+Blood can't embed files, so `config_core/embed.sh` writes `config/defaults.json`, `config/providers.json`, `config/models-dev.json` and the files in `config/models` from the repository root into `config_core/src/bundled.blood`. `prompts/embed.sh` does the same with `prompts/`. Run them after you change one of these files or run `bun run models:sync`. A test fails if you forget:
 
 ```sh
 config_core/embed.sh

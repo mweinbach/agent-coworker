@@ -1,6 +1,6 @@
 namespace server
 
-test "main and scoped agents see only permitted checklist and enabled skill hints" {
+test "only the main agent sees the checklist, and only if it can change it" {
     provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let temp = std.r#test.TempDir.with_prefix("isolated-host-state")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -9,26 +9,16 @@ test "main and scoped agents see only permitted checklist and enabled skill hint
         let home = config.join(dir,"private")
         let ctx = tool_core.Context.local(cwd,home)
         ctx.allowed_tools = .Some(["skill","todoWrite"])
-        ctx.allowed_skills = .Some(["visible"])
-        for folder in ["workspace/.cowork","private/.cowork/skills/visible","private/.cowork/skills/hidden"] {
-            std.sys.Fs.make_dir_all(config.join(dir,folder))?
-        }
-        for name in ["visible","hidden"] {
-            std.sys.write_text(config.join(ctx.cowork_home,"skills/${name}/SKILL.md"),"---\nname: $name\ndescription: ${name}-description\n---\nsecret-body")?
-        }
+        std.sys.Fs.make_dir_all(cwd)?
         let todos = [host_value(r#"{"content":"one thing","activeForm":"doing one","status":"in_progress"}"#)]
         let prompt = session_prompt(ctx,todos)
-        assert prompt.contains("one thing") && prompt.contains("visible-description")
-        assert !prompt.contains("hidden-description") && !prompt.contains("secret-body")
+        assert prompt.contains("one thing")
         ctx.targets = ["subfolder"]
         assert session_prompt(ctx,todos) == ""
         ctx.targets = []
         ctx.allowed_tools = .Some([])
         assert session_prompt(ctx,todos) == ""
         ctx.allowed_tools = .Some(["skill"])
-        let only = session_prompt(ctx,todos)
-        assert only.contains("visible-description") && !only.contains("one thing")
-        ctx.allowed_skills = .Some([])
         assert session_prompt(ctx,todos) == ""
         ctx.allowed_tools = .Some(["todoWrite"])
         ctx.is_root = false

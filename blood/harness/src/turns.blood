@@ -11,7 +11,6 @@ pub struct Job {
     pub current_status: str,
     pub no_tools: bool,
     retry_targets: Vec<RetryTarget> = [],
-    pub host_prompt: str = "",
     pub user: Option<inference.Message> = .None,
     pub references: Vec<protocol.TurnReference> = [],
 }
@@ -32,6 +31,12 @@ struct TurnHistory {
     @wire.Json(name: "harnessRuntime", optional) runtime: Option<ProviderState> = .None,
     @wire.Json(name: "harnessToolCalling", optional) tool_calling: Option<protocol.ToolCallingConfig> = .None,
     @wire.Json(name: "harnessMaxSteps", optional, min: 1, max: 16) max_steps: Option<u64> = .None,
+    /// What was in the folder when the thread started.
+    @wire.Json(name: "harnessWorkspaceMap", optional) workspace_map: Option<str> = .None,
+}
+
+fn TurnHistory.note_workspace(mut h: TurnHistory, home: Home) needs { std.sys.Fs } {
+    if h.workspace_map.is_none() { h.workspace_map = .Some(workspace_map(home.cwd)) }
 }
 
 fn initial_state() -> std.json.Value { loose.object([("harnessTurns",loose.list([])),("harnessReceipts",loose.list([]))]) }
@@ -138,6 +143,7 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
     defer config.FileLock.release(move gate)
     let prepared = prepare_input_at(home,row.data,input,id)?
     let initial = mark_retry(user_item(p,prepared.user,id),targets.view_of())
+    history.note_workspace(home)
     history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [initial.clone()] })
     history.store(mut state) catch { e => { prepared.discard(); fail e } }
     let claim = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.started",

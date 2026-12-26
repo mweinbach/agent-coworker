@@ -134,7 +134,7 @@ What works differently from Rust, on purpose:
 - A database has to look damaged twice, 200 ms apart, before Blood moves it aside.
 - The write lock has no heartbeat. Rust writes one, but neither build uses it to decide that an owner is gone.
 
-`blood/config_core` (`caps: []`) holds the pure provider specs, models.dev catalog, JSON/time helpers, and generated `bundled.blood` snapshot (written by `blood/config_core/embed.sh`), so `blood/inference` (`caps: [.Clock, .Random]`) and pure provider codecs don't pull in `.Fs`, `.Stdio`, or `bsqlite`. `blood/config` holds paths, settings, model overlays, file locks, JSON stores, the models.dev disk cache, and the move from `.agent` to `.cowork`. `blood/storage` uses its locks and file helpers.
+`blood/config_core` (`caps: []`) holds the pure provider specs, models.dev catalog, JSON/time helpers, and generated `bundled.blood` snapshot (written by `blood/config_core/embed.sh`), so `blood/inference` (`caps: [.Clock, .Random]`) and pure provider codecs don't pull in `.Fs`, `.Stdio`, or `bsqlite`. `blood/config` holds paths, settings, model overlays, file locks, JSON stores, the models.dev disk cache, and the move from `.agent` to `.cowork`. `blood/storage` uses its locks and file helpers. `blood/prompts` (`caps: []`) holds the system prompts from `prompts/` and fills them in. `blood/harness` puts a turn's prompt together in `prompt.blood`.
 
 It has no globals. Provider specs, the models.dev catalog, the model registry and the environment are values that the server loads once and passes in. `blood/config/src/lib.blood` lists what else works differently from Rust.
 

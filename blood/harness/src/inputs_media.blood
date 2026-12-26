@@ -13,7 +13,7 @@ namespace harness
 @derive(Copy)
 struct InputCaps { images: bool, google: bool, native_pdf: bool = false }
 
-priv fn input_caps(home: Home, data: storage.SessionData) -> InputCaps needs { std.sys.Fs } {
+fn input_caps(home: Home, data: storage.SessionData) -> InputCaps needs { std.sys.Fs } {
     let google = data.provider is .Google
     let accepts_pdf = false
     let images = data.provider is .Google | .Openai | .Anthropic | .CodexCli | .ClaudeSdk | .AntigravityAcp

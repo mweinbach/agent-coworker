@@ -1,0 +1,11 @@
+/// `prompts`: the system prompts from `prompts/`, and filling in what they leave open.
+Package {
+    name: "prompts"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "config_core" }
+        Dep { name: "protocol" }
+    ]
+    test_caps: [.Env, .Fs]
+}

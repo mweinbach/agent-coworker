@@ -279,3 +279,13 @@ test "LM Studio's default is what the configured server listed for the saved key
         assert f.registry.default_model(f.specs, .Lmstudio, f.paths, f.env, other).id == "other"
     }
 }
+
+test "the model files in this build are the ones in config/models" {
+    provide { std.sys.Host } {
+        let files = ModelOverlays.read("../config/models")
+        assert files.items == ModelOverlays.bundled()?
+        let registry = ModelRegistry.bundled(config_core.ProviderSpecs.bundled()?, config_core.ModelsDevSnapshot.bundled()?)?
+        let .Some(opus) = registry.get(.Anthropic, "claude-opus-4-8") else { assert false; return }
+        assert opus.prompt_template == "system-models/claude-opus-4-8.md"
+    }
+}

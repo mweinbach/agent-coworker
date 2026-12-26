@@ -57,8 +57,8 @@ fn attach(turn: tools.Turn, mut request: inference.StepRequest, no_tools: bool) 
 }
 
 fn make_setup(
-    auth: Access, data: storage.SessionData, control: ToolAccess, spec: config_core.ProviderSpec, model: str, no_tools: bool,
-) -> tools.Setup needs { std.sys.Clock } fails { protocol.Fault } {
+    home: Home, auth: Access, data: storage.SessionData, control: ToolAccess, spec: config_core.ProviderSpec, model: str, no_tools: bool,
+) -> tools.Setup needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
     let .Some(h) = turn_history(data) else { fail invalid("Invalid turn history.") }
     let settings = h.tool_calling ?? protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto }
     if no_tools { settings = protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto } }
@@ -69,6 +69,7 @@ fn make_setup(
     let ctx = control.ctx.clone()
     ctx.model = model.clone()
     ctx.provider = spec.id.text().clone()
+    ctx.supports_images = input_caps(home,data).images
     ctx.provider_options = config_core.object_value(options_for(data)?)
     let features = control.features
     if no_tools {
@@ -89,7 +90,7 @@ pub fn setup_allowed(home: Home, j: Job) -> tools.Setup needs { Disk } fails { p
     defer auth.wipe()
     let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
     let .Some(spec) = specs.get(d.provider) else { fail invalid("No model transport for this provider.") }
-    make_setup(auth,d,tool_access(home,j)?,spec,d.model,j.no_tools)?
+    make_setup(home,auth,d,tool_access(home,j)?,spec,d.model,j.no_tools)?
 }
 
 /// Validate a whole batch before its first side effect. Repeated call ids are ambiguous in

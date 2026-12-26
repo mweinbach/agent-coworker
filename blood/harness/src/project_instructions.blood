@@ -1,0 +1,102 @@
+/// The instructions a project keeps for agents in `AGENTS.md` and similar files, and a list of what is in its folder.
+///
+/// Different from Rust on purpose:
+/// - One file that is too large or not UTF-8 is named in the prompt. Rust leaves out the second kind without a word.
+/// - The list of files is taken once, when a thread starts. A list that changes with every new file would change the
+///   system prompt, and then neither the provider's prompt cache nor a running Codex or Claude Code session can go on.
+/// - Control characters in the name of a file can't add lines to the prompt.
+namespace harness
+
+/// Within one folder the first one that exists wins.
+priv const INSTRUCTION_FILES: [str; 3] = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]
+priv const INSTRUCTION_BYTES: u64 = 32_768
+priv const INSTRUCTION_FILE_BYTES: u64 = 1_048_576
+priv const MAX_FOLDERS: u64 = 256
+priv const MAP_ENTRIES: u64 = 60
+
+/// From the root of the repository down to `cwd`. Only `cwd` outside a repository.
+priv fn instruction_folders(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let below: Vec<str> = []
+    let at = cwd.clone()
+    for _step in 0..MAX_FOLDERS {
+        below.push(at.clone())
+        if (try std.sys.Fs.lstat(config.join(at, ".git"))).is_ok() {
+            below.reverse()
+            return below
+        }
+        let .Ok(up) = try std.path.parent(at) else { break }
+        if up == at || up.is_empty() { break }
+        at = move up
+    }
+    [cwd.clone()]
+}
+
+/// The block for one folder. Links are never followed, so a project can't pull in a file from elsewhere.
+priv fn instructions_in(dir: str, hidden: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if hidden.any({ root => config.is_inside(root, dir) }) { return .None }
+    for name in INSTRUCTION_FILES {
+        let path = config.join(dir, name)
+        let .Ok(found) = try std.sys.Fs.lstat(path) else { continue }
+        if !(found.kind is .File) { continue }
+        let .Ok(text) = try config.read_text_bounded(path, INSTRUCTION_FILE_BYTES) else {
+            return .Some("### ${path}\n(This file could not be read. It may be larger than 1 MiB or not be UTF-8 text.)")
+        }
+        return if text.trim() == "" { .None } else { .Some("### ${path}\n${text.trim()}") }
+    }
+    .None
+}
+
+/// Cuts at the end of a character.
+priv fn prefix(text: str, bytes: u64) -> str {
+    if text.len() <= bytes { return text.clone() }
+    let end = bytes
+    while end > 0 && text.byte(end) & 192 == 128 { end -= 1 }
+    text[0..end].clone()
+}
+
+/// The files that apply to `ctx.cwd`, from general to specific. The most specific ones stay if there are too many.
+fn project_instructions(ctx: tool_core.Context) -> str needs { std.sys.Fs } {
+    let folders = instruction_folders(ctx.cwd)
+    let hidden = tool_files.hidden_roots(ctx)
+    let kept: Vec<str> = []
+    let left = INSTRUCTION_BYTES
+    let cut = false
+    let at = folders.len()
+    while at > 0 {
+        at -= 1
+        let .Some(block) = instructions_in(folders[at], hidden) else { continue }
+        if block.len() + 2 > left {
+            cut = true
+            if kept.is_empty() { kept.push(prefix(block, left)) }
+            break
+        }
+        left -= block.len() + 2
+        kept.push(block)
+    }
+    if kept.is_empty() { return "" }
+    if cut { kept.push("... (truncated: kept the most specific project instructions within the byte limit)") }
+    kept.reverse()
+    std.text.join(kept, "\n\n")
+}
+
+priv fn printable(name: str) -> str {
+    let out = ""
+    for c in name.chars() { if c < ' ' || c == '\u{7f}' || c == '`' { out.push("?") } else { out.push_char(c) } }
+    out
+}
+
+/// What is directly in the folder, sorted. Folders end with a slash.
+fn workspace_map(cwd: str) -> str needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(cwd) else { return "" }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name is ".git" | "node_modules" | ".cowork" { continue }
+        names.push("${printable(e.name)}${if e.kind is .Dir { "/" } else { "" }}")
+    }
+    names.sort()
+    if names.len() > MAP_ENTRIES {
+        names.truncate(MAP_ENTRIES)
+        names.push("... (truncated)")
+    }
+    std.text.join(names, "\n")
+}

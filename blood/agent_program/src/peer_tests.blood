@@ -137,6 +137,35 @@ echo '{"id":2,"error":{"code":-32000,"message":"busy","data":{"type":"overloaded
     }
 }
 
+test "the last message of a program that no longer reads isn't lost" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let p = Peer.start(sh("exec 0<&-; echo '{\"method\":\"ready\"}'; echo '{\"method\":\"error\"}'")?, false)?
+        defer p.close()
+        let outbox = Outbox.new(false)
+        defer outbox.close()
+        // It has closed its input by the time it says this.
+        let first: Option<Message> = .None
+        for _ in 0..200 {
+            first = p.next(outbox)?
+            if first.is_some() { break }
+        }
+        assert first is .Some(.Notice { method, .. }) && method == "ready"
+        outbox.answer(loose.text("q1"), loose.object([]))
+        let last: Option<Message> = .None
+        let end = ""
+        for _ in 0..200 {
+            match try p.next(outbox) {
+                .Ok(.Some(m)) => last = .Some(m)
+                .Ok(.None) => {}
+                .Err(e) => { end = e.message.clone(); break }
+            }
+        }
+        assert last is .Some(.Notice { method, .. }) && method == "error"
+        assert end.contains("ended before it was done")
+    }
+}
+
 test "a call that gets no answer" {
     if no_shell() { return }
     provide { std.sys.Host } {

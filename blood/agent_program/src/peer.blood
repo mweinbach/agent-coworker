@@ -69,11 +69,14 @@ pub fn Peer.call(mut p: Peer, method: str, params: std.json.Value, timeout_ms: u
     }
 }
 
-/// Sends what is in `outbox`, and then waits up to [[PAUSE_NS]] for a message. Fails once the program has ended.
+/// Sends what is in `outbox`, and then waits up to [[PAUSE_NS]] for a message. Fails once the program has ended, but gives
+/// its last messages first: they may say why it ended.
 pub fn Peer.next(mut p: Peer, outbox: Outbox) -> Option<Message> fails { inference.CallError } {
-    p.flush(outbox)?
+    let sent = try p.flush(outbox)
     if !p.kept.is_empty() { return .Some(p.kept.remove(0) catch { NotFound {} => return .None }) }
-    p.read(PAUSE_NS)?
+    let message = p.read(PAUSE_NS)?
+    if message.is_none() && sent is .Err(e) { fail e }
+    message
 }
 
 /// Sends what is in `outbox`.

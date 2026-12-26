@@ -24,6 +24,8 @@ pub linear struct Program {
     priv errors: std.bytes.Bytes,
     /// It has closed its output.
     priv ended: bool,
+    /// It no longer reads. What it said before can still be read, and then it counts as ended.
+    priv deaf: bool = false,
 }
 
 /// How long [[Program.next]] waits for the program before it looks whether there is something else to do.
@@ -103,7 +105,7 @@ pub fn Program.next(mut p: Program, wait_ns: u64) -> Said fails { inference.Call
                 if !p.got.is_empty() { p.got.push_byte('\n') }
             }
             .Ok(_) => {}
-            .Err(e) => if e.kind is .TimedOut { return .Nothing } else { fail p.failure(e) }
+            .Err(e) => if e.kind is .TimedOut { return if p.deaf { .End } else { .Nothing } } else { fail p.failure(e) }
         }
     }
 }
@@ -141,13 +143,13 @@ priv fn Program.hear_errors(mut p: Program, wait_ns: u64) {
 
 /// The last it said about errors, for a message to the user.
 pub fn Program.last_errors(mut p: Program) -> Option<str> {
-    p.hear_errors(if p.ended { LAST_WORDS_NS } else { 0 })
+    p.hear_errors(if p.has_ended() { LAST_WORDS_NS } else { 0 })
     let said = std.text.from_utf8_lossy(p.errors).trim()
     if said == "" { .None } else { .Some(said) }
 }
 
 /// Whether it has closed its output or no longer takes input.
-pub fn Program.has_ended(p: Program) -> bool { p.ended }
+pub fn Program.has_ended(p: Program) -> bool { p.ended || p.deaf }
 
 /// The error for a program that ended too early.
 pub fn Program.ended_early(mut p: Program) -> inference.CallError {
@@ -158,7 +160,7 @@ pub fn Program.ended_early(mut p: Program) -> inference.CallError {
 priv fn Program.failure(mut p: Program, e: std.sys.IoError) -> inference.CallError {
     if e.kind.is_interrupted() { return inference.CallError.aborted() }
     if e.kind is .BrokenPipe {
-        p.ended = true
+        p.deaf = true
         return p.ended_early()
     }
     protocol_error("Lost ${p.name}: ${std.text.show(e)}")

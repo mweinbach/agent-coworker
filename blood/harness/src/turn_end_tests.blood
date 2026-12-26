@@ -81,8 +81,7 @@ test "a turn that could not begin gives the reason, unless the user stopped it" 
     }
 }
 
-test "what a turn cost, and the reasons for its end" {
-    assert dollars(0.0) == "0.0000" && dollars(1.23456) == "1.2346" && dollars(12.05) == "12.0500"
+test "the reasons for the end of a turn" {
     assert Stop.of_call(inference.CallError.network("  ")).message == "The provider failed without saying why."
     assert std.text.char_count(Stop.of_call(inference.CallError.network(std.text.repeat("x",5000))).message) == 2001
     assert Stop.of_fault(busy()).code == "internal_error" && Stop.of_fault(invalid("a")).code == "validation_failed"

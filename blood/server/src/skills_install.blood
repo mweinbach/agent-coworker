@@ -46,12 +46,19 @@ priv fn skill_candidate(root: str, dir: str, target: protocol.SkillInstallScope,
     cand
 }
 
+fn Extensions.skill_preview_result(x: Extensions, p: protocol.SkillsInstallPreviewParams) -> protocol.SkillsInstallPreviewResult
+    needs { ExtensionIo } fails { protocol.Fault } {
+    protocol.SkillsInstallPreviewResult { event: protocol.SkillInstallPreviewEvent {
+        session_id: .Some(x.id.clone()), preview: x.skill_preview(p.source_input,p.target_scope)?, from_user_preview_request: .Some(true),
+    } }
+}
+
 fn Extensions.skill_preview(x: Extensions, raw: str, target: protocol.SkillInstallScope) -> protocol.SkillInstallPreview needs { ExtensionIo } fails { protocol.Fault } {
     let root = x.local_source(raw)?
-    let source = protocol.SkillInstallPreviewSource {
+    let source = if x.copy is .Some(c) { c.preview_source() } else { protocol.SkillInstallPreviewSource {
         kind: .LocalPath, raw: raw.clone(), display_source: root.clone(), url: .None, repo: .None, ref: .None,
         subdir: .None, ref_path: .None, local_path: .Some(root.clone()), requested_skill_name: .None,
-    }
+    } }
     let rows = x.installations()?
     let candidates: Vec<protocol.SkillInstallPreviewCandidate> = []
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
@@ -61,7 +68,7 @@ fn Extensions.skill_preview(x: Extensions, raw: str, target: protocol.SkillInsta
         candidates.push(move c)
     }
     if candidates.is_empty() { fail extension_error("No SKILL.md files were found in this source.") }
-    protocol.SkillInstallPreview { source, target_scope: target, candidates, warnings: [] }
+    protocol.SkillInstallPreview { source, target_scope: target, candidates, warnings: if x.copy is .Some(c) { c.warnings.clone() } else { [] } }
 }
 
 priv fn writable_source(root: str, name: str, target: protocol.SkillInstallScope) -> ExtensionTree
@@ -89,10 +96,11 @@ priv fn Extensions.install_one_skill(x: Extensions, root: str, name: str, target
     if extension_dir(dir) && (!overwrite || !extension_file(config.join(dir,"SKILL.md"))) { fail extension_error("A folder already exists at the target.") }
     let id = if old is .Some(m) { m.installation_id.clone() } else { harness.fresh_id()? }
     let at = config.now_iso()
-    let origin = protocol.SkillOrigin {
+    let origin = if x.copy is .Some(c) && remember { c.origin(if root == c.root { "" } else { root[(c.root.len()+1)..].clone() },tree.digest()) }
+    else { protocol.SkillOrigin {
         kind: if remember { .Local } else { .Manual }, url: .None, repo: .None, ref: .None, subdir: .None,
         source_path: if remember { .Some(root.clone()) } else { .None }, source_hash: .Some(tree.digest()),
-    }
+    } }
     let m = protocol.SkillManifest {
         installation_id: id, installed_at: if old is .Some(m) { m.installed_at.clone() } else { at.clone() }, updated_at: at, origin: .Some(origin),
     }
@@ -106,7 +114,7 @@ fn Extensions.install_skills(x: Extensions, p: protocol.SkillsInstallParams) -> 
     let preview = x.skill_preview(p.source_input,p.target_scope)?
     let wanted: std.BTreeSet<str> = std.BTreeSet.new()
     let candidates: Vec<(str,str)> = []
-    let .Some(root) = preview.source.local_path else { fail extension_error("Expected a local skill folder.") }
+    let root = x.local_source(p.source_input)?
     if p.selected_skill_names is .Some(names) {
         for name in names {
             if !interactive_tools.is_valid_skill_slug(name) || !wanted.insert(name.clone()) { fail harness.invalid("Invalid or repeated skill selection.") }
@@ -154,15 +162,33 @@ fn Extensions.copy_skill(x: Extensions, p: protocol.SkillsInstallationCopyParams
     x.skills_catalog()?
 }
 
+/// What an update reads: the copy that this request made from GitHub, or a folder in the workspace.
+priv fn Extensions.update_input(x: Extensions, row: protocol.SkillInstallation) -> Option<str> {
+    if x.copy is .Some(c) { return .Some(c.source.raw.clone()) }
+    let .Some(o) = row.origin else { return .None }
+    if o.kind is .Local { o.source_path.clone() } else { .None }
+}
+
+/// The folder of one skill. An installation that Rust made from a whole repository doesn't say where in it the skill is.
+priv fn Extensions.skill_source(x: Extensions, path: str, name: str) -> str needs { ExtensionIo } fails { protocol.Fault } {
+    let root = x.local_source(path)?
+    if x.copy.is_none() || extension_file(config.join(root,"SKILL.md")) { return root }
+    for dir in extension_candidates(root,[root.clone()],.Skill)? {
+        let (_,leaf) = extension_parts(dir)?
+        if leaf == name { return dir.clone() }
+    }
+    fail extension_error("The source no longer has the skill $name.")
+}
+
 fn Extensions.check_skill(x: Extensions, id: str) -> protocol.SkillsInstallationCheckUpdateResult needs { ExtensionIo } fails { protocol.Fault } {
     let row = x.one_installation(id)?
     let result = protocol.SkillInstallationUpdateCheckResult {
-        installation_id: id.clone(), can_update: false, reason: .Some("No local update source is recorded."), preview: .None,
+        installation_id: id.clone(), can_update: false, reason: .Some("No update source is recorded."), preview: .None,
         installed_source_hash: row.installed_source_hash.clone(), latest_source_hash: .None,
     }
-    if row.writable && row.origin is .Some(o) && o.kind is .Local && o.source_path is .Some(path) && row.installed_source_hash is .Some(old) {
+    if row.writable && x.update_input(row) is .Some(path) && row.installed_source_hash is .Some(old) {
         // Treat a saved path as client input, including one saved by the Rust build.
-        let root = x.local_source(path)?
+        let root = x.skill_source(path,row.name)?
         let target: protocol.SkillInstallScope = if row.scope is .Project { .Project } else { .Global }
         let tree = writable_source(root,row.name,target)?
         result.latest_source_hash = .Some(tree.digest())
@@ -180,10 +206,9 @@ fn Extensions.update_skill(x: Extensions, id: str) -> protocol.SkillsCatalogResu
     defer config.FileLock.release(move lock)
     let row = x.one_installation(id)?
     if !row.writable || !row.enabled || !(row.scope is .Project | .Global) { fail extension_error("Only an active, writable installation can be updated.") }
-    let .Some(o) = row.origin else { fail extension_error("No origin was recorded.") }
-    let .Some(path) = o.source_path else { fail extension_error("No update source was recorded.") }
+    let .Some(path) = x.update_input(row) else { fail extension_error("No update source was recorded.") }
     let target: protocol.SkillInstallScope = if row.scope is .Project { .Project } else { .Global }
-    if !(o.kind is .Local) || row.root_dir != config.join(x.skill_destination(target),extension_leaf(row.name)?) { fail extension_error("No trusted local update source.") }
-    x.install_one_skill(x.local_source(path)?,row.name,target,true,true)?
+    if row.root_dir != config.join(x.skill_destination(target),extension_leaf(row.name)?) { fail extension_error("Only an active, writable installation can be updated.") }
+    x.install_one_skill(x.skill_source(path,row.name)?,row.name,target,true,true)?
     x.skills_catalog()?
 }

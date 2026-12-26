@@ -1,0 +1,179 @@
+/// The requests that may need GitHub. They run before the turn registry is locked, so a slow download holds up
+/// nobody else. A folder of this workspace or a bundled marketplace needs no network and goes on to [[skill_route]].
+namespace server
+
+/// How long the saved manifest of a marketplace counts as new.
+priv const MARKET_FRESH_MS: i64 = 300_000
+
+fn github_route(home: harness.Home, req: protocol.Request, env: std.sys.EnvMap) -> Option<protocol.Reply> needs { GitIo } fails { protocol.Fault } {
+    match req {
+        .SkillsInstallPreview(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let .Some(s) = x.remote_source(p.source_input)? else { return .None }
+            x.with_copy(GitHub.of(env),s,.Skill,.Listing) { x => try { protocol.Reply.SkillsInstallPreview(x.skill_preview_result(p)?) } }?
+        }
+        .SkillsInstall(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let .Some(s) = x.remote_source(p.source_input)? else { return .None }
+            x.with_copy(GitHub.of(env),s,.Skill,.Files(p.selected_skill_names.clone() ?? [])) { x => try { protocol.Reply.SkillsInstall(x.install_skills(p)?) } }?
+        }
+        .SkillsInstallationCheckUpdate(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let row = x.one_installation(p.installation_id)?
+            let .Some(s) = skill_git_source(row)? else { return .None }
+            x.with_copy(GitHub.of(env),s,.Skill,.Files([row.name.clone()])) { x => try { protocol.Reply.SkillsInstallationCheckUpdate(x.check_skill(p.installation_id)?) } }?
+        }
+        .SkillsInstallationUpdate(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let row = x.one_installation(p.installation_id)?
+            let .Some(s) = skill_git_source(row)? else { return .None }
+            x.with_copy(GitHub.of(env),s,.Skill,.Files([row.name.clone()])) { x => try { protocol.Reply.SkillsInstallationUpdate(x.update_skill(p.installation_id)?) } }?
+        }
+        .PluginsInstallPreview(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let .Some(s) = x.remote_source(p.source_input)? else { return .None }
+            x.with_copy(GitHub.of(env),s,.Plugin,.Listing) { x => try { protocol.Reply.PluginsInstallPreview(x.plugin_preview_result(p)?) } }?
+        }
+        .PluginsInstall(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let .Some(s) = x.remote_source(p.source_input)? else { return .None }
+            x.with_copy(GitHub.of(env),s,.Plugin,.Files([])) { x => try { protocol.Reply.PluginsInstall(x.plugin_install(p)?) } }?
+        }
+        .PluginsCheckUpdate(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let .Some(s) = x.plugin_git_source(p)? else { return .None }
+            x.with_copy(GitHub.of(env),s,.Plugin,.Files([])) { x => try { protocol.Reply.PluginsCheckUpdate(x.plugin_check(p)?) } }?
+        }
+        .PluginsUpdate(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let .Some(s) = x.plugin_git_source(p)? else { return .None }
+            x.with_copy(GitHub.of(env),s,.Plugin,.Files([])) { x => try { protocol.Reply.PluginsUpdate(x.plugin_update(p)?) } }?
+        }
+        .MarketplacesRead(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            x.refresh_markets(GitHub.of(env),"",false)?
+            .Some(.MarketplacesRead(x.marketplace_list()?))
+        }
+        .MarketplacesDetail(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            x.refresh_markets(GitHub.of(env),p.id,false)?
+            .Some(.MarketplacesDetail(x.marketplace_detail(p.id)?))
+        }
+        .MarketplacesAdd(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let _ = x.change_marketplace(p.source_input,true)?
+            x.refresh_markets(GitHub.of(env),MarketKey.from_repo(p.source_input)?.id,true)?
+            .Some(.MarketplacesAdd(x.marketplace_list()?))
+        }
+        _ => .None
+    }
+}
+
+/// A folder of the workspace wins over a repository with the same name.
+priv fn Extensions.remote_source(x: Extensions, input: str) -> Option<GitSource> needs { ExtensionIo } fails { protocol.Fault } {
+    let raw = input.trim()
+    let web = raw.contains("://")
+    if !web && extension_dir(std.path.normalize_in(std.path.host_flavor(),config.resolve_lexically(x.home.cwd,raw,std.path.host_flavor()))) { return .None }
+    if web && (try x.resolve_snapshot(raw)).is_ok() { return .None }
+    GitSource.parse(raw)?
+}
+
+priv fn Extensions.with_copy(
+    x: Extensions, g: GitHub, s: GitSource, kind: protocol.ImportListKind, part: GitPart, body: |Extensions| -> Result<protocol.Reply,protocol.Fault>,
+) -> Option<protocol.Reply> needs { GitIo } fails { protocol.Fault } {
+    let copy = g.fetch_copy(x.home,s,kind,part)?
+    defer drop_git_copy(copy)
+    let with = Extensions { home: x.home.clone(), cfg: x.cfg.clone(), id: x.id.clone(), copy: .Some(copy.clone()) }
+    .Some(body(with)?)
+}
+
+/// An installation record can come from a workspace that someone else made. It may name a public repository and
+/// nothing on this computer. An older Rust build kept the commit as the version, and the version in the URL.
+priv fn origin_git_source(kind: str, url: Option<str>, repo: Option<str>, version: Option<str>, folder: Option<str>, commit: Option<str>)
+    -> Option<GitSource> fails { protocol.Fault } {
+    if !(kind is "github" | "skills.sh") { return .None }
+    let base = GitSource.parse(repo ?? url ?? "")? ?? return .None
+    base.kind = if kind == "skills.sh" { .SkillsSh } else { .GithubRepo }
+    base.folder = folder.clone() ?? ""
+    base.version = if version == .Some(GITHUB_HEAD) { .None } else { version }
+    if commit.is_none() && base.version is .Some(v) && v.len() == 40 && url is .Some(link) && (try GitSource.parse(link)) is .Ok(.Some(old)) {
+        base.version = old.version.clone()
+    }
+    if base.folder != "" && !git_path(base.folder) || base.version is .Some(v) && !git_version(v) { fail extension_error("The installation has an invalid source.") }
+    base.raw = base.address(base.folder)
+    .Some(base)
+}
+
+priv fn skill_git_source(row: protocol.SkillInstallation) -> Option<GitSource> fails { protocol.Fault } {
+    let .Some(o) = row.origin else { return .None }
+    if !row.writable { return .None }
+    let kind = match o.kind { .Github => "github", .SkillsSh => "skills.sh", _ => "" }
+    origin_git_source(kind,o.url,o.repo,o.ref,o.subdir,o.commit_sha)?
+}
+
+priv fn Extensions.plugin_git_source(x: Extensions, p: protocol.PluginsReadParams) -> Option<GitSource> needs { ExtensionIo } fails { protocol.Fault } {
+    let .Some(found) = x.named_plugin(p.plugin_id,p.scope) else { return .None }
+    let .Some(record) = plugin_receipt(found.root) else { return .None }
+    let o = loose.member(record,"source") ?? .Null
+    origin_git_source(ext_string(o,"kind") ?? "",ext_string(o,"url"),ext_string(o,"repo"),ext_string(o,"ref"),ext_string(o,"subdir"),ext_string(o,"commitSha"))?
+}
+
+/// The origin that both servers write into an installation. `folder` is where the extension is in the copy.
+fn GitCopy.origin(c: GitCopy, folder: str, hash: str) -> protocol.SkillOrigin {
+    let s = c.source
+    let whole = if folder == "." || folder == "" { s.folder.clone() } else if s.folder == "" { folder.clone() } else { "${s.folder}/$folder" }
+    protocol.SkillOrigin {
+        kind: if s.kind is .SkillsSh { .SkillsSh } else { .Github }, url: .Some(s.address(whole)), repo: .Some(s.slug()),
+        ref: .Some(s.version.clone() ?? GITHUB_HEAD.clone()), subdir: if whole == "" { .None } else { .Some(whole) },
+        source_path: .None, source_hash: .Some(hash.clone()), commit_sha: .Some(c.commit.clone()),
+    }
+}
+
+/// The part of a preview that says where the extensions come from. The folder of the copy is nobody's business.
+fn GitCopy.preview_source(c: GitCopy) -> protocol.SkillInstallPreviewSource {
+    let s = c.source
+    protocol.SkillInstallPreviewSource {
+        kind: s.kind, raw: s.raw.clone(), display_source: s.shown(), url: .Some(s.address(s.folder)), repo: .Some(s.slug()),
+        ref: .Some(s.version.clone() ?? GITHUB_HEAD.clone()), subdir: if s.folder == "" { .None } else { .Some(s.folder.clone()) },
+        ref_path: .None, local_path: .None, requested_skill_name: .None,
+    }
+}
+
+priv fn Extensions.market_file(x: Extensions, key: MarketKey) -> str { config.join(x.home.root,"cache/marketplaces/${key.id}.json") }
+
+/// The manifest that this profile saved from GitHub, if it is of the version and path that the registry has now.
+fn Extensions.saved_market(x: Extensions, key: MarketKey) -> Option<std.json.Value> needs { ExtensionIo } {
+    let file = x.market_file(key)
+    let .Ok(doc) = try extension_json(x.home.root,file) else { return .None }
+    if ext_string(doc,"ref") != .Some(key.version.clone()) || ext_string(doc,"path") != .Some(key.file.clone()) { return .None }
+    loose.member(doc,"manifest")
+}
+
+/// Reads the manifests again that are old. `only` is the id of one marketplace, or "" for all.
+priv fn Extensions.refresh_markets(mut x: Extensions, g: GitHub, only: str, now: bool) needs { GitIo } fails { protocol.Fault } {
+    let wanted = std.text.ascii_lower_str(only.trim())
+    let offline = ""
+    for key in x.market_keys()? {
+        if wanted != "" && key.id != wanted || x.bundled_market(key).is_some() { continue }
+        let file = x.market_file(key)
+        if !now && x.saved_market(key).is_some() && (try std.sys.Fs.lstat(file)) is .Ok(s)
+            && std.sys.Clock.wall().ns - s.modified.ns < MARKET_FRESH_MS * 1_000_000 { continue }
+        if offline != "" { x.problems.insert(key.id.clone(),offline.clone()); continue }
+        let start = std.sys.Clock.now()
+        let got = try {
+            let text = g.text(key.repo,key.version,key.file)?
+            let manifest = std.json.Value.parse(text) catch { _ => fail extension_error("The marketplace manifest of ${key.repo} isn't valid JSON.") }
+            if !manifest.is_object() { fail extension_error("The marketplace manifest of ${key.repo} isn't a JSON object.") }
+            let body = loose.object([("ref",loose.text(key.version)),("path",loose.text(key.file)),("manifest",manifest)]).encode()
+            if !config.is_confined_below(x.home.root,file) { fail extension_error("Invalid Cowork cache folder.") }
+            let dir = std.path.parent_in(std.path.host_flavor(),file) catch { _ => fail harness.busy() }
+            std.sys.Fs.make_dir_all(dir) catch { _ => fail extension_error("Could not save the marketplace.") }
+            config.write_text_atomic(file,body,.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail extension_error("Could not save the marketplace.") }
+        }
+        if got is .Err(e) {
+            x.problems.insert(key.id.clone(),e.message.clone())
+            // Without a network every marketplace would wait as long as this one did.
+            if std.sys.Clock.now() - start > 5_000_000_000 { offline = e.message.clone() }
+        }
+    }
+}

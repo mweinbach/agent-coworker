@@ -93,8 +93,8 @@ priv fn installed_plugin(p: mcp_files.Plugin, skills: Vec<protocol.PluginSkill>,
     if entry.mcp_path.is_none() && config.is_confined_below(p.root,config.join(p.root,p.mcp_file)) && extension_file(config.join(p.root,p.mcp_file)) {
         entry.mcp_path = .Some(config.join(p.root,p.mcp_file))
     }
-    if (try extension_json(p.root,config.join(p.root,".cowork-plugin/install.json"))) is .Ok(install) {
-        entry.install_source = ext_string(install,"installSource")
+    if plugin_receipt(p.root) is .Some(install) {
+        entry.install_source = config_core.either(ext_string(install,"installSource"),ext_string(loose.member(install,"source") ?? .Null,"url"))
         if ext_string(install,"sourceHash") is .Some(hash) && wire.Format.Sha256Uri.holds(hash) { entry.installed_source_hash = .Some(hash.clone()) }
     }
     let apps = ext_string(m,"apps") ?? ".app.json"

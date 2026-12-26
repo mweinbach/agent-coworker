@@ -76,15 +76,8 @@ priv fn Stop.of_steps(limit: u64) -> Stop {
 }
 
 priv fn Stop.of_budget(b: protocol.BudgetStatus) -> Stop {
-    Stop { message: "Session cost budget exceeded ($$${dollars(b.current_cost_usd ?? 0.0)} >= $$${dollars(b.stop_at_usd ?? 0.0)} stopAtUsd)." }
-}
-
-/// Four decimals, because a step often costs less than a cent.
-fn dollars(usd: f64) -> str {
-    let units = std.f64.round(std.num.max(usd,0.0) * 10_000.0).to_u64()
-    let rest = "${units % 10_000}"
-    while rest.len() < 4 { rest = "0$rest" }
-    "${units / 10_000}.$rest"
+    let (cost,limit) = (inference.format_cost(b.current_cost_usd ?? 0.0),inference.format_cost(b.stop_at_usd ?? 0.0))
+    Stop { message: "This chat has cost ${cost}, which reaches its limit of ${limit}. Raise the limit to go on." }
 }
 
 /// A turn that could not begin, or that broke off, says so in the conversation.
@@ -109,6 +102,10 @@ priv fn report_tool(sink: std.sync.Shared<std.sync.Mutex<Collected>>, event: inf
         s.observe(event)
         s.remaining > 0
     }
+}
+
+priv fn tell(sink: std.sync.Shared<std.sync.Mutex<Collected>>, notices: Vec<protocol.Notice>) needs { Delivery } {
+    sink.with_mutex { mut s => s.emit(notices) }
 }
 
 priv fn dispose(move sink: std.sync.Shared<std.sync.Mutex<Collected>>) { std.sync.Shared.release_mutex(move sink) }
@@ -197,19 +194,25 @@ priv struct Ledger {
     host: f64 = 0.0,
 }
 
-priv fn Ledger.accept(mut book: Ledger, j: Job, plan: RunPlan, answer: inference.StepResult) needs { std.sys.Clock, HostCosts } {
+priv fn Ledger.accept(
+    mut book: Ledger, j: Job, plan: RunPlan, answer: inference.StepResult, sink: std.sync.Shared<std.sync.Mutex<Collected>>,
+) needs { std.sys.Clock, HostCosts, Delivery } {
     let provider = plan.setup.endpoint.provider
-    let _ = book.costs.record(inference.Step {
+    let reached = book.costs.record(inference.Step {
         turn_id: j.id.clone(), provider, model: plan.setup.endpoint.model.clone(), usage: answer.usage.clone(), by_model: answer.shares.clone(),
     }) { name => plan.prices.of(provider,name,plan.specs,plan.catalog) }
     HostCosts.snapshot(book.costs.snapshot())
+    tell(sink,usage_notices(j.record.session_id,book.costs,reached))
 }
 
-priv fn Ledger.update(mut book: Ledger) needs { std.sys.Clock, HostCosts } fails { protocol.Fault } {
+priv fn Ledger.update(
+    mut book: Ledger, j: Job, sink: std.sync.Shared<std.sync.Mutex<Collected>>,
+) needs { std.sys.Clock, HostCosts, Delivery } fails { protocol.Fault } {
     let paid = HostCosts.charged()
     if paid <= book.host { return }
-    let _ = book.costs.record_other(paid-book.host) catch { _ => fail busy() }
+    let reached = book.costs.record_other(paid-book.host) catch { _ => fail busy() }
     book.host = paid
+    tell(sink,usage_notices(j.record.session_id,book.costs,reached))
 }
 
 priv fn ProviderState.learn(mut state: ProviderState, answer: inference.StepResult) {
@@ -267,7 +270,7 @@ priv fn converse(
     let stop: Option<Stop> = .None
     let full = Stop { message: "This turn is too long to continue. Send another message to go on." }
     for round in 1..(rounds+1) {
-        stats.update()?
+        stats.update(j,sink)?
         if tool_core.Host.cancelled() { break }
         if stats.costs.is_over() { stop = .Some(Stop.of_budget(stats.costs.budget_status())); break }
         if !compact.fit(messages.view_of(),prompt.len()) {
@@ -294,7 +297,7 @@ priv fn converse(
         }
         if answer is .Err(e) { stop = .Some(Stop.of_call(e)); break }
         let .Ok(step) = answer else { break }
-        stats.accept(j,plan,step)
+        stats.accept(j,plan,step,sink)
         sink.with_mutex { mut state =>
             let events = state.project.end_step()
             state.emit(events)
@@ -335,7 +338,7 @@ priv fn converse(
         // The answers of the last step are in the transcript, so another message goes on from here.
         if round == rounds { success = true; stop = .Some(Stop.of_steps(rounds)); break }
         if !continuation_only(messages.view_of()) {
-            stats.update()?
+            stats.update(j,sink)?
             if stats.costs.is_over() { stop = .Some(Stop.of_budget(stats.costs.budget_status())); break }
             // Antigravity keeps the conversation itself, and its terms don't allow its sign-in for a call like this.
             let keeps_own = d.provider is .AntigravityAcp && auth.key.is_none()
@@ -352,7 +355,7 @@ priv fn converse(
                     try providers.step(spec,handoff,plan.catalog,model_http.ProxySettings.none(),mut aws,auth.programs)
                 }
                 let generated: Option<inference.Message> = if summary is .Ok(s) {
-                    stats.accept(j,plan,s)
+                    stats.accept(j,plan,s,sink)
                     .Some(s.message.clone())
                 } else { .None }
                 if compact.collect(through,generated) { state.continuation = .None }
@@ -361,7 +364,10 @@ priv fn converse(
         }
     }
     if stop is .Some(why) && !tool_core.Host.cancelled() { sink.with_mutex { mut s => s.last_words(why) } }
-    stats.update()?
+    stats.update(j,sink)?
+    if turn_usage_notice(j.record.session_id,j.id,stats.costs) is .Some(used) {
+        tell(sink,[used,usage_notice(j.record.session_id,stats.costs)])
+    }
     let fresh = [messages[i].clone() for i in prior..messages.len()]
     let memory_cursor: Option<u64> = .None
     if compact.active() || !success { state.continuation = .None }

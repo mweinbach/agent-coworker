@@ -138,6 +138,17 @@ test "usage refresh never replaces feed rows, transcript cursor or a newer live 
     assert s.can_edit_budget() && !s.usage.stopped() && s.usage.notice == ""
 }
 
+test "a budget warning during a turn keeps the live totals when the saved ones are older" {
+    let s = usage_state()
+    let live = adjust_usage(example_usage("one"),"updatedAt",loose.text("2030-01-02T03:04:05Z"))
+    receive_usage(mut s,"one",live)
+    s.receive(r#"{"method":"cowork/session/budgetWarning","params":{"type":"budget_warning","sessionId":"one","message":"Close"}}"#)
+    assert s.usage.warned
+    let ask = usage_request(s)?
+    usage_reply(mut s,string(ask,"id"),example_usage_read("one",example_usage("one")))
+    assert s.usage.notice == "" && s.usage.warned && s.usage.reading == "" && s.can_edit_budget()
+}
+
 test "usage action and pending replies cannot follow a switch, same-id reopen or project change" {
     let s = usage_state(true)
     s.chats = [Chat { id: "one", title: "Plan" },Chat { id: "two", title: "Invoice" }]

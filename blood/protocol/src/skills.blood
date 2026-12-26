@@ -186,6 +186,8 @@ pub struct SkillOrigin {
     @wire.Json(optional) pub subdir: Option<str>,
     @wire.Json(optional) pub source_path: Option<str>,
     @wire.Json(optional) pub source_hash: Option<str>,
+    /// The commit that the files came from. An update looks at `ref` again.
+    @wire.Json(optional) pub commit_sha: Option<str> = .None,
 }
 
 @derive(Copy, Eq, wire.Json)

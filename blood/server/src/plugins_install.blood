@@ -53,12 +53,22 @@ fn Extensions.plugin_preview(x: Extensions, input: str, target: protocol.Install
         candidates.push(move c)
     }
     if candidates.is_empty() { fail extension_error("No valid plugin manifest was found in the source.") }
-    protocol.PluginInstallPreview {
+    let preview = protocol.PluginInstallPreview {
         source: protocol.PluginInstallPreviewSource {
             kind: .LocalPath, raw: input.clone(), display_source: root.clone(), url: .None, repo: .None, ref: .None,
             subdir: .None, ref_path: .None, local_path: .Some(root),
         }, target_scope: target, candidates, warnings,
     }
+    if x.copy is .Some(c) {
+        let s = c.preview_source()
+        for w in c.warnings { preview.warnings.push(w.clone()) }
+        preview.source = protocol.PluginInstallPreviewSource {
+            kind: match s.kind {
+                .GithubTree => .GithubTree, .GithubBlob => .GithubBlob, .GithubRaw => .GithubRaw, .GithubShorthand => .GithubShorthand, _ => .GithubRepo,
+            }, raw: s.raw, display_source: s.display_source, url: s.url, repo: s.repo, ref: s.ref, subdir: s.subdir, ref_path: .None, local_path: .None,
+        }
+    }
+    preview
 }
 
 priv fn sanitize_manifest(original: std.json.Value, source: PluginInput) -> std.json.Value fails { protocol.Fault } {
@@ -80,6 +90,36 @@ priv fn sanitize_manifest(original: std.json.Value, source: PluginInput) -> std.
     value
 }
 
+/// The files as they are installed. An update check compares the same ones.
+priv fn plugin_tree(item: PluginInput) -> ExtensionTree needs { ExtensionIo } fails { protocol.Fault } {
+    let tree = ExtensionTree.load(item.root)?
+    let raw = std.json.Value.parse(tree.text(item.manifest)?) catch { _ => fail extension_error("Plugin manifest has changed.") }
+    let sanitized = sanitize_manifest(raw,item)?
+    if item.conversion {
+        let _ = tree.files.remove(item.manifest)
+        tree.put_text(".cowork-plugin/plugin.json",sanitized.encode())
+    }
+    tree
+}
+
+/// What the installation wrote about itself, next to the manifest.
+fn plugin_receipt(root: str) -> Option<std.json.Value> needs { ExtensionIo } {
+    for folder in [".cowork-plugin",".codex-plugin"] {
+        if (try extension_json(root,config.join(root,"$folder/install.json"))) is .Ok(record) { return .Some(record.clone()) }
+    }
+    .None
+}
+
+/// The plugin in a source. A repository can have more than one.
+priv fn Extensions.plugin_source(x: Extensions, path: str, id: str) -> PluginInput needs { ExtensionIo } fails { protocol.Fault } {
+    let root = x.local_source(path)?
+    if x.copy.is_none() || extension_manifest(root).is_some() { return PluginInput.read(root)? }
+    for dir in extension_candidates(root,[root.clone()],.Plugin)? {
+        if (try PluginInput.read(dir)) is .Ok(item) && item.id == id { return item.clone() }
+    }
+    fail extension_error("The source no longer has the plugin $id.")
+}
+
 priv fn Extensions.install_plugin(x: Extensions, item: PluginInput, target: protocol.InstallScope, conversion: bool, remember: bool, overwrite: bool)
     needs { ExtensionIo } fails { protocol.Fault } {
     let base = x.plugin_root(target)
@@ -91,21 +131,26 @@ priv fn Extensions.install_plugin(x: Extensions, item: PluginInput, target: prot
         let .Some(found) = x.named_plugin(id,.Some(target)) else { fail extension_error("A folder with this name already exists.") }
         if !overwrite || found.root != path { fail extension_error("This plugin is already installed.") }
     }
-    let tree = ExtensionTree.load(item.root)?
-    let text = tree.text(item.manifest)?
-    let raw = std.json.Value.parse(text) catch { _ => fail extension_error("Plugin manifest has changed.") }
-    let sanitized = sanitize_manifest(raw,item)?
+    let tree = plugin_tree(item)?
     let manifest_dir = if conversion { ".cowork-plugin" } else { item.manifest.split("/")[0].clone() }
-    if conversion {
-        let _ = tree.files.remove(item.manifest)
-        tree.put_text(config.join(manifest_dir,"plugin.json"),sanitized.encode())
-    }
     let hash = tree.digest()
     // The install record is generated here. A package cannot choose a trusted update path.
-    let record = loose.object([
+    let fields: Vec<(str,std.json.Value)> = [
         ("version",std.json.Value.from_u64(1)), ("pluginId",loose.text(id)), ("installedAt",loose.text(config.now_iso())),
-        ("sourceHash",loose.text(hash)), ("installSource",if remember { loose.text(item.root) } else { .Null }),
-    ])
+        ("sourceHash",loose.text(hash)), ("installSource",if remember && x.copy.is_none() { loose.text(item.root) } else { .Null }),
+    ]
+    if x.copy is .Some(c) && remember {
+        let origin = c.origin(if item.root == c.root { "" } else { item.root[(c.root.len()+1)..].clone() },hash)
+        let address = origin.url.clone() ?? ""
+        fields.push(("source",std.json.Value.parse(wire.encode<protocol.SkillOrigin>(origin)) catch { _ => fail harness.busy() }))
+        for market in x.market_keys()? {
+            if address.starts_with("${market.url()}/tree/${market.version.replace("/","%2F")}/") {
+                fields.push(("marketplace",loose.object([("name",loose.text(market.id))])))
+                break
+            }
+        }
+    }
+    let record = loose.object(fields)
     tree.put_text(config.join(manifest_dir,"install.json"),record.encode())
     tree.publish(base,id,overwrite)?
 }
@@ -115,7 +160,7 @@ fn Extensions.plugin_install(x: Extensions, p: protocol.PluginsInstallPreviewPar
     let lock = extension_lock(x.home)?
     defer config.FileLock.release(move lock)
     let preview = x.plugin_preview(p.source_input,p.target_scope)?
-    let .Some(root) = preview.source.local_path else { fail harness.invalid("Missing plugin source.") }
+    let root = x.local_source(p.source_input)?
     let .Some(candidate) = preview.candidates.get_cloned(0) else { fail harness.invalid("No plugin selected.") }
     if preview.candidates.len() != 1 { fail extension_error("Choose one of the plugin roots shown in the preview.") }
     let path = if candidate.relative_root_path == "." { root } else { config.join(root,candidate.relative_root_path) }
@@ -148,22 +193,21 @@ fn Extensions.plugin_check(x: Extensions, p: protocol.PluginsReadParams) -> prot
     needs { ExtensionIo } fails { protocol.Fault } {
     let .Some(found) = x.named_plugin(p.plugin_id,p.scope) else { fail harness.invalid("Plugin was not found.") }
     let result = protocol.PluginUpdateCheckResult {
-        plugin_id: found.id.clone(), scope: .Some(found.scope), can_update: false, reason: .Some("No local installation source is recorded."),
+        plugin_id: found.id.clone(), scope: .Some(found.scope), can_update: false, reason: .Some("No installation source is recorded."),
         preview: .None, installed_source_hash: .None, latest_source_hash: .None,
     }
-    let receipt = config.join(found.root,".cowork-plugin/install.json")
-    let metadata = extension_json(found.root,receipt) catch { protocol.Fault { .. } => .Null }
-    if ext_string(metadata,"installSource") is .Some(path) && ext_string(metadata,"sourceHash") is .Some(current)
+    let metadata = plugin_receipt(found.root) ?? .Null
+    let from: Option<str> = if x.copy is .Some(c) { .Some(c.source.raw.clone()) } else { ext_string(metadata,"installSource") }
+    if from is .Some(path) && ext_string(metadata,"sourceHash") is .Some(current)
         && wire.Format.Sha256Uri.holds(current) {
-        let src = x.local_source(path)?
-        let input = PluginInput.read(src)?
+        let input = x.plugin_source(path,found.id)?
         if input.id != found.id { fail extension_error("The plugin at the previous source has a different identity.") }
-        let tree = ExtensionTree.load(src)?
+        let tree = plugin_tree(input)?
         result.installed_source_hash = .Some(current.clone())
         result.latest_source_hash = .Some(tree.digest())
         result.can_update = result.latest_source_hash != result.installed_source_hash
         result.reason = if result.can_update { .None } else { .Some("The plugin is already up to date.") }
-        result.preview = .Some(x.plugin_preview(src,found.scope)?)
+        result.preview = .Some(x.plugin_preview(path,found.scope)?)
     }
     protocol.PluginsCheckUpdateResult { event: protocol.PluginUpdateCheckEvent { session_id: .Some(x.id.clone()), result } }
 }
@@ -175,8 +219,7 @@ fn Extensions.plugin_update(x: Extensions, p: protocol.PluginsReadParams) -> pro
     let .Some(found) = x.named_plugin(p.plugin_id,p.scope) else { fail harness.invalid("Plugin was not found.") }
     let result = x.plugin_check(p)?.event.result
     let .Some(preview) = result.preview else { fail extension_error(result.reason ?? "No update is available.") }
-    let .Some(local) = preview.source.local_path else { fail extension_error("Expected a local update source.") }
-    let item = PluginInput.read(x.local_source(local)?)?
+    let item = x.plugin_source(preview.source.local_path ?? preview.source.raw,found.id)?
     if item.id != found.id || found.root != config.join(x.plugin_root(found.scope),extension_leaf(found.id)?) { fail extension_error("Plugin installation identity mismatch.") }
     x.install_plugin(item,found.scope,item.conversion,true,true)?
     x.plugin_installed_events()?

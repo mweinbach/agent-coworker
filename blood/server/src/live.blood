@@ -35,6 +35,9 @@ priv fn external_request(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home:
     if provider_route(home,typed,harness.workspace_session_id(home))? is .Some(value) {
         return .Some([protocol.answer(id,value)])
     }
+    if provide { tool_core.NoHost } { github_route(home,typed,RuntimeSettings.setup().env)? } is .Some(value) {
+        return .Some([protocol.answer(id,value)])
+    }
     if mcp_live_route(home,typed)? is .Some(value) { return .Some([protocol.answer(id,value)]) }
     .None
 }

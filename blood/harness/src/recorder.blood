@@ -17,10 +17,12 @@ pub linear struct Recorder {
     priv root: str,
     priv held: Vec<Held>,
     priv saved_at: u64,
+    /// How long the last save took. While many chats write, each writes less often.
+    priv took: u64,
 }
 
 pub fn Recorder.new(home: Home) -> Recorder {
-    Recorder { db: .None, root: home.root.clone(), held: [], saved_at: 0 }
+    Recorder { db: .None, root: home.root.clone(), held: [], saved_at: 0, took: 0 }
 }
 
 pub fn Recorder.close(move r: Recorder) needs { Disk } {
@@ -47,7 +49,7 @@ pub fn Recorder.record(mut r: Recorder, thread: str, turn: str, data: str) needs
 /// Saves the words that waited long enough. Call it often while the turn runs, or the last ones stay unseen. Says whether
 /// there was something to save.
 pub fn Recorder.settle(mut r: Recorder) -> bool needs { Disk } fails { protocol.Fault } {
-    if r.held.is_empty() || std.sys.Clock.now() < r.saved_at + GATHER_MS*1_000_000 { return false }
+    if r.held.is_empty() || std.sys.Clock.now() < r.saved_at + std.num.max(GATHER_MS*1_000_000,2*r.took) { return false }
     r.flush()?
     true
 }
@@ -57,9 +59,11 @@ pub fn Recorder.flush(mut r: Recorder) needs { Disk } fails { protocol.Fault } {
     if r.held.is_empty() { return }
     let events: Vec<storage.JournalEvent> = []
     for h in std.mem.take(mut r.held) { events.push(h.whole()) }
+    let began = std.sys.Clock.now()
     let db = take_store(mut r.db,r.root)?
     let numbers: Option<Vec<Option<u64>>> = try db.append_journal(events)
     r.saved_at = std.sys.Clock.now()
+    r.took = r.saved_at.saturating_sub(began)
     match numbers {
         .Some(all) => {
             keep_store(mut r.db,move db)

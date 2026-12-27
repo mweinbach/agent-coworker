@@ -52,25 +52,27 @@ fn turn_halted(ticket: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clien
     }
 }
 
-priv layer UserTurn(job: AgentTicket, move sticky: std.sync.Shared<std.sync.Mutex<Clients>>): harness.Delivery, Decisions
-    needs { AgentPool, TurnNotes, std.tasks.Tasks } {
+priv layer UserTurn(job: AgentTicket, move sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
+    move notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>): harness.Delivery, Decisions
+    needs { AgentPool, harness.Disk, std.tasks.Tasks } {
     defer detach_input(move sticky)
+    defer drop_notes(move notes)
 
-    fn publish(method: str, frame: str) -> bool { tell_watchers(job,sticky,method,frame) }
-    fn notify(method: str, frame: str) -> bool { tell_watchers(job,sticky,method,frame) }
+    fn publish(method: str, frame: str) -> bool { tell_watchers(job,sticky,notes,method,frame) }
+    fn notify(method: str, frame: str) -> bool { tell_watchers(job,sticky,notes,method,frame) }
     fn stopped() -> bool { turn_halted(job,sticky) }
     fn stop_after_step() { agent_stop(job) }
     fn ask(id: str, frame: str) -> Result<std.json.Value,str> {
-        let _ = TurnNotes.settle(true)
+        finish_notes(notes)
         ask_watchers(job,sticky,id,frame)
     }
 }
 
-fn tell_watchers(job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, method: str, frame: str)
-    -> bool needs { AgentPool, TurnNotes } {
+fn tell_watchers(job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>,
+    method: str, frame: str) -> bool needs { AgentPool, harness.Disk } {
     if turn_halted(job,sticky) { return false }
     if harness.persistable(method) {
-        if !TurnNotes.record(job,frame) { agent_stop(job); return false }
+        if !take_note(notes,job,frame) { agent_stop(job); return false }
         signal(sticky)
     } else { sticky.with_mutex { mut clients => clients.say(job.agent,frame) } }
     true
@@ -100,10 +102,10 @@ fn ask_watchers(job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients
     }
 }
 
-fn user_model(home: harness.Home, work: harness.Job, job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
-    -> harness.Completion needs { TurnRuntime, RuntimeSettings, AgentPool, TurnNotes } {
+fn user_model(home: harness.Home, work: harness.Job, job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
+    notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>) -> harness.Completion needs { TurnRuntime, RuntimeSettings, AgentPool } {
     let owner = agent_owner(job)
-    provide { UserTurn(job.clone(),sticky.share()), LiveInput(sticky.share(),job.agent.clone(),job.turn.clone()) } {
+    provide { UserTurn(job.clone(),sticky.share(),notes.share()), LiveInput(sticky.share(),job.agent.clone(),job.turn.clone()) } {
         provide { Interactive(job.agent.clone(),job.turn.clone(),free_folder(home)), Unlocking(job.agent.clone(),job.turn.clone()) } {
             provide { AgentHostsFor(home.clone(),job.agent.clone(),owner.clone()), ThreadHostsFor(home.clone(),job.agent.clone(),owner.clone()) } {
                 run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }

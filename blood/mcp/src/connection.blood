@@ -90,7 +90,7 @@ fn Connection.ask(c: Connection, r: Request) -> std.json.Value needs { Host, Io 
             loop {
                 let .Some(q) = c.hub.with { mut h => h.next_question(id, r.who.session) } else { break }
                 let _ = questions.try_send(q)
-                hands.push(fork { c.reply_next(questions, id) })
+                hands.push(fork { if questions.try_recv() is .Ok(one) { c.reply_to(one.0, one.1, id) } })
             }
             // Over HTTP the answer comes in a task of its own, which wakes us.
             let is_direct = if c.web is .Some(web) { !web.is_sse } else { false }
@@ -194,13 +194,6 @@ fn Connection.ask_last(c: Connection, method: str, params: std.json.Value) needs
 priv fn Connection.send_unsent(c: Connection) needs { Io } {
     let notes = c.hub.with { mut h => std.mem.replace(mut h.unsent, []) }
     for n in notes { c.post_note(n, 2_000) ?? () }
-}
-
-/// Answers the question that waits longest. A function of its own, because blood 0.0.25 refused this in the task's body
-/// ("moved slot") once more services stood behind [[Host]].
-priv fn Connection.reply_next(c: Connection, questions: std.sync.Channel<(Asked, bool)>, id: u64) needs { Host, Io } {
-    let .Ok((asked, is_alone)) = questions.try_recv() else { return }
-    c.reply_to(asked, is_alone, id)
 }
 
 /// Answers a question of the server's for request `id`.

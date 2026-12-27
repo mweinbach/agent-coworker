@@ -93,7 +93,9 @@ test "tools that ask at the same time get one answer each, and stopping the turn
         let mine = ticket.clone()
         mine.phone = true
         assert is_phone("mobile:1:handset") && ask_watchers(mine,clients,"req_secret_turn_0","frame") == .Err(NOT_ON_PHONES)
-        provide { KeptNotes(home) } { assert !tell_watchers(ticket,clients,"item/agentMessage/delta","late") }
+        let notes = open_notes(home)
+        defer drop_notes(move notes)
+        assert !tell_watchers(ticket,clients,notes,"item/agentMessage/delta","late")
     }
 }
 
@@ -174,5 +176,29 @@ test "a person's turn runs on the real harness without any socket" {
         let all = harness.since(home,thread,0)?
         assert all.frames.any({ f => f.contains("Offline result") })
         assert all.frames[all.frames.len()-1].contains(r#""status":"completed""#)
+    }
+}
+
+priv fn queue_bare(id: str) needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q => q.work.push(AgentTicket { parent: "", agent: id.clone(), turn: id.clone(), message: "" }) }
+}
+
+test "the first idle workers take the jobs, and the others help when there are more" {
+    provide { std.sys.Host, KeptAgents } {
+        assert agent_take(0).is_none() && agent_take(1).is_none() && agent_take(2).is_none() && agent_take(7).is_none()
+        assert idle_pause(0) < idle_pause(7)
+        queue_bare("a")
+        assert agent_take(7).is_none() && agent_take(1).is_none()
+        assert agent_take(0) is .Some(t) && t.agent == "a"
+        // The first one is busy.
+        queue_bare("b")
+        assert agent_take(2).is_none() && agent_take(1) is .Some(t) && t.agent == "b"
+        // Two jobs at once don't wait for one worker after the other.
+        queue_bare("c")
+        queue_bare("d")
+        assert agent_take(7) is .Some(t) && t.agent == "c"
+        assert agent_take(2) is .Some(t) && t.agent == "d"
     }
 }

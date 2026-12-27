@@ -116,8 +116,11 @@ fn parse_entry(slug: str, scope: str, raw: str, modified: std.time.Timestamp) ->
 fn render_memory_index(entries: Vec<AdvancedMemoryEntry>) -> str {
     let lines: Vec<str> = ["# Memory Index", ""]
     for e in entries {
-        let line = "- **${e.name}** (`${e.slug}` [${e.memory_type}]): ${e.description}"
+        let line = "- **${e.name}** (`${e.slug}` [${e.memory_type}]): ${one_line(e.description)}"
         lines.push(line)
     }
     std.text.join(lines, "\n")
 }
+
+/// The index has a line for each memory, also if somebody typed several.
+priv fn one_line(text: str) -> str { std.text.join([l.trim() for l in text.lines() if l.trim() != ""], " ") }

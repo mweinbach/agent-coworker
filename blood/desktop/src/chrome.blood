@@ -68,6 +68,8 @@ struct Chrome {
     write_first: Option<u64> = .Some(0),
     /// Chats that were deleted since the small windows last looked.
     gone: Vec<str> = [],
+    /// Words about lost or repaired work. They stay until someone closes them.
+    stays: str = "",
 }
 
 enum ChromeAction {
@@ -150,9 +152,9 @@ fn State.tick(mut s: State, now: u64) -> bool {
     if words != s.chrome.said {
         s.chrome.said = move words
         s.chrome.said_until = now+12
-    } else if words != "" && now >= s.chrome.said_until && s.link == .Open && s.shows_toasts() {
+    } else if words != "" && words != s.chrome.stays && now >= s.chrome.said_until && s.link == .Open && s.shows_toasts() {
         s.error = ""
-        s.info = ""
+        if s.info != s.chrome.stays { s.info = "" }
         s.chrome.said = ""
         return true
     }

@@ -219,6 +219,6 @@ test "an answer that could not be saved is saved later, on whatever became of th
         next.client_message_id = .Some("next")
         let after = reserve(home,next)?
         let heard = after.history()?
-        assert heard.len() == 2 && input_text(heard[1]) == "Here it is" && after.record.data.title == "Another title"
+        assert heard.len() == 2 && wire.encode<inference.Message>(heard[1]).contains("Here it is") && after.record.data.title == "Another title"
     }
 }

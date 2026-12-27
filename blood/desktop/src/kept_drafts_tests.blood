@@ -95,3 +95,21 @@ test "a message from before a project was chosen joins the one that the project 
         assert s.root == "/Launch" && s.draft_text() == "Old\n\nNew"
     }
 }
+
+test "news about repaired chats stays until someone closes it" {
+    let s = State { screen: .Chat, link: .Open }
+    s.event("error",loose.object([("code",loose.text("chats_repaired")),("message",loose.text("2 chats could be saved."))]))
+    let _ = s.tick(100)
+    let _ = s.tick(500)
+    assert s.info == "2 chats could be saved."
+    s.error = "Something else"
+    let _ = s.tick(501)
+    let _ = s.tick(900)
+    assert s.error == "" && s.info == "2 chats could be saved."
+    s.act(.Dismiss)
+    let _ = s.tick(901)
+    s.info = "Saved"
+    let _ = s.tick(902)
+    let _ = s.tick(990)
+    assert s.info == ""
+}

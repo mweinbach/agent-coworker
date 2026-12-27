@@ -255,7 +255,7 @@ priv fn converse(
     let compact = replay.compaction
     if !is_program(at.provider) && at.provider != .Google { compact.threshold = home.compaction_threshold }
     let options = tuned_options(d,plan.specs,plan.catalog)?
-    let seen = std.BTreeSet.new<str>()
+    let used = call_ids(messages.view_of())
     let text = ""
     let success = false
     let rounds = max_steps(d)?
@@ -304,6 +304,7 @@ priv fn converse(
         }
         if sink.with_mutex({ mut s => s.remaining == 0 }) { stop = .Some(full.clone()); break }
         state.learn(step)
+        let came = own_ids(mut step.message,mut used)
         if step.message.for_replay() is .Some(row) {
             let size = wire.encode<inference.Message>(row).len()
             if size > budget { stop = .Some(full.clone()); break }
@@ -313,8 +314,8 @@ priv fn converse(
         for block in step.message.content { if block is .Text { text: fragment, .. } { text.push(fragment) } }
         if step.message.stop_reason is .Some(.Error) { stop = .Some(Stop { message: "The model refused to answer, or its answer broke off.", code: "provider_error" }) }
         if step.message.stop_reason is .Some(.Error) | .Some(.Aborted) { break }
-        let .Ok(calls) = try calls_for(step.message,at.provider,mut seen) else {
-            stop = .Some(Stop { message: "The model returned incomplete or repeated tool calls.", code: "provider_error" })
+        let .Ok(calls) = try calls_for(step.message,at.provider,came.view_of()) else {
+            stop = .Some(Stop { message: "The model asked for tools in a way that could not be read.", code: "provider_error" })
             break
         }
         let more = step.message.provider_meta.extra.get_cloned(inference.GOES_ON_KEY) == .Some(std.json.Value.Bool { value: true })
@@ -398,8 +399,8 @@ priv fn answer_tool(
         .Ok(output) => output.parts()
         .Err(_) => [.Text { text: reason.clone() }]
     }
-    let reply = message("${j.id}-${round}-${answer.id}",.Tool,.ToolResult {
-        tool_call_id: answer.id.clone(), tool_name: .Some(answer.name.clone()), content, is_error: bad, provider_meta: pending.meta.clone(),
+    let reply = message("${j.id}-${round}-${pending.kept_id}",.Tool,.ToolResult {
+        tool_call_id: pending.kept_id.clone(), tool_name: .Some(answer.name.clone()), content, is_error: bad, provider_meta: pending.meta.clone(),
     })
     let shown = match answer.answer {
         .Ok(output) => if output.contains_media() { loose.object([("hasMedia",loose.flag(true))]) } else { output.value() }

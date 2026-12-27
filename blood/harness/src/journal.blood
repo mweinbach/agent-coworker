@@ -71,25 +71,31 @@ priv fn decode_entry(e: storage.JournalEvent, id: str) -> Option<protocol.Notice
 /// A stale cursor or missing row needs an authoritative read. Avoid loading the unbounded
 /// journal into one row set. Never return a prefix as if it were a complete replay.
 fn window(mut db: storage.SessionDb, id: str, after: u64, end: u64, mut log: protocol.TurnLog, record_frames: bool) -> Page needs { std.sys.Fs } fails { protocol.Fault } {
-    let health = replay_health(mut db,id,after,end)?
-    let page = Page { through: end, health }
-    if !health.trusted { return page }
+    let page = Page { through: end, health: replay_health(mut db,id,after,end)? }
+    if page.health.trusted { follow_on(mut db,id,after,end,mut log,record_frames,mut page)? }
+    page
+}
+
+/// The entries after `after`, one by one. A gap or an entry that can't be read makes `page` unusable.
+priv fn follow_on(mut db: storage.SessionDb, id: str, after: u64, end: u64, mut log: protocol.TurnLog, record_frames: bool, mut page: Page)
+    needs { std.sys.Fs } fails { protocol.Fault } {
     let offset = after
     let bytes: u64 = 0
     while offset < end {
         let batch = db.journal(id,offset,.Some(std.num.min(end-offset,8))) catch { _ => fail busy() }
         if batch.is_empty() { broken(mut page); break }
         for row in batch {
-            if row.seq != offset + 1 { broken(mut page); return page }
-            let .Some(notice) = decode_entry(row.event,id) else { broken(mut page); return page }
+            if row.seq != offset + 1 { broken(mut page); return }
+            // The Rust app also keeps who runs a turn and what it cost. None of that belongs to the conversation.
+            if row.event.thread_id == id && !persistable(row.event.event_type) { offset = row.seq; continue }
+            let .Some(notice) = decode_entry(row.event,id) else { broken(mut page); return }
             let raw = protocol.announce(notice)
             bytes += raw.len()
-            if bytes > 16_777_216 { broken(mut page); return page }
+            if bytes > 16_777_216 { broken(mut page); return }
             offset = row.seq
             if record_frames { page.frames.push(raw) } else { log.add(notice) }
         }
     }
-    page
 }
 
 /// A disconnected worker can lose its final transcript after publishing a tool result.
@@ -117,6 +123,7 @@ fn published_replacements(mut db: storage.SessionDb, thread: str, turn: str) -> 
 /// The first journaled turn need not be the first turn of the session. Older local
 /// claims have only committed history. Preserve that prefix on a full read, never on a delta.
 fn with_prefix(data: storage.SessionData, move suffix: Vec<protocol.Turn>) -> Vec<protocol.Turn> {
+    if !has_turns(data) { return with_older(data,move suffix) }
     let saved = saved_turns(data)
     if suffix.is_empty() { return saved }
     if saved.is_empty() || saved[0].id == suffix[0].id { return move suffix }
@@ -163,6 +170,27 @@ pub fn since(home: Home, id: str, after: u64) -> Page needs { Disk } fails { pro
     let tail = db.journal_tail(id) catch { _ => fail busy() }
     let log = protocol.TurnLog.new()
     window(mut db,id,after,tail,mut log,true)?
+}
+
+/// What came after `after`, for a reader that has everything up to there. None if the chat is gone. An event that could
+/// not be saved long ago makes a full replay incomplete, but takes nothing from what this reader gets now.
+pub fn live(home: Home, id: str, after: u64) -> Option<Page> needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    // A long chat is too much to load for every piece of an answer.
+    let there = db.read(|mut tx: bsqlite.Database| -> bool {
+        tx.query_params("SELECT 1 FROM sessions WHERE session_id=?1",[bsqlite.OwnedVal.text(id)])?.len() != 0
+    }) catch { _ => fail busy() }
+    if !there { return .None }
+    let tail = db.journal_tail(id) catch { _ => fail busy() }
+    let health = protocol.ReplayHealth {
+        trusted: true, snapshot_required: false, reason: .Ok, tail_seq: tail, failed_write_count: 0, dropped_event_count: 0,
+    }
+    let page = Page { through: tail, health }
+    if after > tail { broken(mut page); return .Some(page) }
+    let log = protocol.TurnLog.new()
+    follow_on(mut db,id,after,tail,mut log,true,mut page)?
+    .Some(page)
 }
 
 /// A resolved request is also a receipt. The UI may already have a history cursor but

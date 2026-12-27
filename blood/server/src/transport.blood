@@ -4,6 +4,9 @@ namespace server
 
 bundle Socket = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
 
+/// Room for the largest upload, 100 MiB, in base64.
+const MOST_POST: u64 = 140 * 1024 * 1024
+
 struct Listener {
     home: harness.Home,
     reported: str,
@@ -75,7 +78,7 @@ fn handle(mut c: model_http.Caller, s: Listener, sticky: std.sync.Shared<std.syn
         if !(req.method is .Post) { plain(c,origin,405,"Method not allowed."); return }
         let client = (one(req,"x-cowork-client-id") ?? "").trim()
         if client == "" || client.len() > 256 { plain(c,origin,400,"Missing or invalid x-cowork-client-id header."); return }
-        let body = c.body(2_097_152) catch { model_http.BadRequest { status, .. } => { plain(c,origin,status,""); return } }
+        let body = c.body(MOST_POST) catch { model_http.BadRequest { status, .. } => { plain(c,origin,status,""); return } }
         let .Some(raw) = http_frame(body) else { plain(c,origin,400,"Invalid JSON-RPC body."); return }
         let .Some(response) = live_post(s.home,sticky,client,raw) else {
             answer(c,origin,429,"")

@@ -78,3 +78,34 @@ test "a reconnect and a pull share one exclusive journal boundary before and aft
         assert clean.replay_health is .Some(h) && h.snapshot_required
     }
 }
+
+test "an event that was lost long ago keeps neither the server from starting nor new events from a reader" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let temp = std.r#test.TempDir.with_prefix("cowork-lost-event")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = journal_home(temp.path())
+        let .ThreadStart(created) = route(home,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+        }))? else { assert false; return }
+        let id = created.thread.id.clone()
+        {
+            let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
+            defer storage.SessionDb.close(move db)
+            db.write("test",|mut tx: bsqlite.Database| -> () {
+                let _ = tx.exec_params("INSERT INTO thread_journal_failures VALUES (?1,1,1,'2026-12-24T00:00:00Z','database is locked')",[bsqlite.OwnedVal.text(id)])?
+            })?
+        }
+        check(home)?
+        let job = reserve(home,protocol.TurnStartParams {
+            thread_id: id.clone(), client_message_id: .Some("one"), input: .Text("offline"), references: .None, retry: .None, tools: .None,
+        })?
+        assert !since(home,id,0)?.health.trusted
+        let .Some(page) = live(home,id,0)? else { assert false; return }
+        assert page.health.trusted && page.frames.len() == 3 && page.frames[0].contains("turn/started")
+        assert live(home,id,page.through)? is .Some(rest) && rest.frames.is_empty() && !rest.health.snapshot_required
+        assert live(home,id,page.through + 1)? is .Some(ahead) && ahead.health.snapshot_required
+        save(home,job,Finished { messages: [], text: "", success: true })?
+        let _ = route(home,.SessionDelete(protocol.SessionDeleteParams { target_session_id: id.clone(), cwd: .None, if_archived_at: .None }))?
+        assert live(home,id,0)?.is_none()
+    }
+}

@@ -173,7 +173,8 @@ fn metrics(mut v: ui.View<Msg>, p: Paint, items: Vec<Datum>, width: f32) {
                     let m = items[i]
                     v.col_ix(i,ui.Box { h: .Fill, gap: 3.0, style, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
                         if m.label != "" { passage(mut v,"metric",m.label,Type { size: 13.0, height: 18.0, face: ui.FACE_MEDIUM, ink: q.dim }) }
-                        passage(mut v,"number",m.display,if m.display.len() > 14 { Type { size: 17.0, height: 23.0, face: ui.FACE_SEMIBOLD, ink: q.text } } else { Type { size: 24.0, height: 30.0, face: ui.FACE_SEMIBOLD, ink: q.text } })
+                        let own = (width-8.0*(std.num.min(items.len(),(r+1)*fit)-r*fit-1).to_f32())/(std.num.min(items.len(),(r+1)*fit)-r*fit).to_f32()-32.0
+                        passage(mut v,"number",m.display,stat_type(mut v,m.display,q.text,own))
                         if m.hint != "" { passage(mut v,"hint",m.hint,Type { size: 12.0, height: 16.0, ink: q.dim }) }
                     }
                 }

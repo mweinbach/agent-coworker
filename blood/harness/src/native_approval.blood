@@ -83,7 +83,9 @@ priv fn codex_command(ctx: tool_core.Context, params: std.json.Value, asks: bool
 priv fn codex_change(ctx: tool_core.Context, params: std.json.Value, asks: bool) -> bool needs { tool_core.Host, std.sys.Fs } fails { tool_core.Error } {
     if ctx.read_only || ctx.policy is .ReadOnly { .. } { fail tool_core.error("This session is running in read-only mode.") }
     let root = loose.string_at(params,"grantRoot") ?? ""
-    let place = tool_files.write_path(ctx,if root == "" { ctx.cwd } else { root })?
+    let own = ctx.clone()
+    own.asks_outside = false
+    let place = tool_files.write_path(own,if root == "" { ctx.cwd } else { root })?
     agree(ctx,asks,"apply_patch $place",.Some("filesystem"),"Modify files in $place")
 }
 
@@ -209,6 +211,8 @@ priv fn native_call(ctx: tool_core.Context, c: NativeCall, asks: bool) -> bool n
             for path in files { let place = tool_files.write_path(ctx,path)?; if !places.contains(place) { places.push(place) } }
             if !asks || ctx.strictness.yolo { return true }
             for place in places { if !tool_core.Host.approve_file(place,.Some(c.name.clone())) { return false } }
+            // The answer is for these places. One that leads elsewhere by now has no answer.
+            for path in files { if !places.contains(tool_files.write_path(ctx,path)?) { return false } }
             true
         }
         .Subagent => {

@@ -84,7 +84,7 @@ priv fn access_for_turn(home: harness.Home, j: harness.Job, base: runtimes.Setup
 
 pub fn run_with_hosts(launched: harness.Home, j: harness.Job) -> harness.Completion
     needs { HostEffects } fails { protocol.Fault } {
-    let home = with_agent_program(launched,j.record.data.provider)?
+    let home = with_agent_program(with_sandbox(launched)?,j.record.data.provider)?
     let base = RuntimeSettings.setup()
     let access = access_for_turn(home,j,base)?
     let ctx = access.ctx

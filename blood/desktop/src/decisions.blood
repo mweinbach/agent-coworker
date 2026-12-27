@@ -117,7 +117,8 @@ fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.V
     let decision = Decision { id: id.clone(), ticket: s.serial, request, thread, turn }
     match method {
         "item/commandExecution/requestApproval" => {
-            let file = string(p,"category") == "filesystem"
+            // A command that the sandbox kept from a file has the same category, but the question is about the command.
+            let file = string(p,"category") == "filesystem" && !string(p,"reason").contains("sandbox")
             let path = string(p,"path")
             let command = if file && path != "" { path } else { string(p,"command") }
             // Keep the command, working directory and descriptive fields separate.

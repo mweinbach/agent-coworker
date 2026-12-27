@@ -636,7 +636,10 @@ test "files that take over one after the other are one step when they join" {
     assert d.s.undo()? && d.shown() == "xThree"
     assert d.s.undo()? && d.shown() == "Three"
     assert d.s.undo()? && d.shown() == "One"
-    assert d.s.redo()? && d.shown() == "Three" && !d.s.is_edited()
+    // Only the last one is what the file says.
+    assert d.s.redo()? && d.shown() == "Three" && d.s.is_edited()
+    assert d.s.redo()? && d.shown() == "xThree" && d.s.is_edited()
+    assert d.s.redo()? && d.shown() == "Four" && !d.s.is_edited()
 }
 
 test "paragraphs after a list go on with its numbers" {

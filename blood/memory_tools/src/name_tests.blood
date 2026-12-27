@@ -14,6 +14,8 @@ test "memory slugs and folder keys match TypeScript" {
         assert slugify_memory_name(" A..b__c--d.md ") == "a..b__c-d"
         assert slugify_memory_name("x.md\u{0085}") == "x.md"
         assert slugify_memory_name("日本語") == "memory"
+        assert slug_for_name("日本語").starts_with("memory-") && slug_for_name("日本語").len() == 19
+        assert slug_for_name("MEMORY.md") == "memory" && slug_for_name("--") == "memory" && slug_for_name("My Note") == "my-note"
         assert listed_slug("foo.md.md") == .Some("foo.md")
         assert listed_slug("MEMORY.MD") == .None
         assert listed_slug("🚀") == .None

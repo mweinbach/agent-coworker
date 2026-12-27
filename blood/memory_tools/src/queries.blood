@@ -5,7 +5,7 @@ namespace memory_tools
 priv fn lookup(entries: Vec<AdvancedMemoryEntry>, target: str) -> Option<AdvancedMemoryEntry> {
     let exact = target.trim()
     for e in entries { if e.slug == target || e.slug == exact { return .Some(e.clone()) } }
-    let normalized = slugify_memory_name(target)
+    let normalized = slug_for_name(target)
     for e in entries { if e.slug == normalized { return .Some(e.clone()) } }
     let lower = std.text.lower(exact)
     for e in entries {
@@ -156,7 +156,7 @@ fn manage(ctx: tool_core.Context, store: AdvancedMemoryStore, args: std.json.Val
     let .Some(saved) = store.write_entry(how, scope, .None, target, patch)? else {
         return .Json(loose.object([
             ("ok", loose.flag(false)), ("action", loose.text(action)), ("folder", loose.text(folder)),
-            ("slug", loose.text(slugify_memory_name(target))), ("reason", loose.text("not_found")),
+            ("slug", loose.text(slug_for_name(target))), ("reason", loose.text("not_found")),
         ]))
     }
     .Json(loose.object([

@@ -244,7 +244,7 @@ fn word_update(mut s: State, move a: WordAction, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// The part of the window that typing goes to.
-priv fn State.word_target(s: State) -> ui.Id {
+fn State.word_target(s: State) -> ui.Id {
     let view = word_root(s)
     match s.word.doc[0].focus {
         .Pages => view.child("body").child("pages")

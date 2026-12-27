@@ -83,11 +83,24 @@ priv fn State.put_pdf(s: State, w: PdfWrite) needs { std.sys.Fs } fails { FileEr
         let now = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail FileError { message: "$PDF_CONFLICT" } }
         if sha_name(now.view_of()) != w.hash { fail FileError { message: "$PDF_CONFLICT" } }
     }
+    write_whole(path,w.bytes.view_of()) catch { FileError { .. } => fail failed }
+}
+
+/// Writes a file of the project at once, so that it is never half there.
+fn put_whole(root: str, path: str, bytes: [u8]) needs { std.sys.Fs } fails { FileError } {
+    let real = std.path.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let base = std.path.resolve(root) catch { std.sys.IoError { .. } => root.clone() }
+    if !allowed(base,real) && !allowed(root,real) { fail FileError { message: "This file is outside of the project." } }
+    write_whole(real,bytes)?
+}
+
+priv fn write_whole(path: str, bytes: [u8]) needs { std.sys.Fs } fails { FileError } {
+    let failed = FileError { message: "Could not write this file. Your changes are still here." }
     // The new file is as private as the old one.
     let mode: u32 = if (try std.sys.Fs.lstat(path)) is .Ok(old) && old.mode != 0 { old.mode.to_u32() & 0o777 } else { 0o600 }
     try {
         let file = std.sys.AtomicFile.create(path,mode)?
-        if (try file.write_all(w.bytes.view_of())).is_err() { file.abort(); fail failed }
+        if (try file.write_all(bytes)).is_err() { file.abort(); fail failed }
         file.commit_durable(.Stable)?
     } catch { std.sys.IoError { .. } => fail failed, e => fail e }
 }

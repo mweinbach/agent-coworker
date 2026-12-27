@@ -1,0 +1,677 @@
+/// Editing plain text, code and Markdown. What is typed stays here until it is saved, also behind the preview and in a tab that
+/// doesn't show. A file keeps its encoding and its line ends.
+///
+/// When somebody else changes the file, the text follows as one step that can be undone. Edits are never replaced: then a note
+/// asks which version to keep.
+namespace desktop
+
+/// Longer files are only shown.
+const EDIT_BYTES: u64 = 2*1024*1024
+/// Longer text has no colours, since they take time with each key.
+priv const TINT_BYTES: u64 = 256*1024
+priv const TEXT_CONFLICT: str = "This file changed on disk since it was opened. Reload to see the other version, or overwrite it with yours."
+priv const NO_LETTER: str = "This file has an old encoding that can’t hold some of these characters. Save it as UTF-8 to keep them."
+
+@derive(Copy,Eq)
+enum TextCoding { Utf8, Utf8Mark, Utf16Le, Utf16Be, Western }
+
+@derive(Copy,Eq)
+enum LineEnd { Lf, Crlf, Cr }
+
+/// What a file holds, with plain line ends, and all that it takes to write it the same way.
+struct TextSource { text: str, hash: str, coding: TextCoding = .Utf8, ends: LineEnd = .Lf, is_mixed: bool = false }
+
+@derive(Copy,Eq)
+enum TextLeave { Close }
+
+struct EditFind { words: str = "", with: str = "", hits: Vec<u64> = [] }
+
+/// A text that is being edited.
+struct TextEdit {
+    pane: EditPane = EditPane {},
+    /// The text on the disk, and the hash of its bytes.
+    kept: str = "",
+    hash: str = "",
+    coding: TextCoding = .Utf8,
+    ends: LineEnd = .Lf,
+    is_mixed: bool = false,
+    /// The preview shows this text.
+    previewed: str = "",
+    /// The editor shows, not the preview.
+    is_shown: bool = false,
+    is_saving: bool = false, was_saved: bool = false,
+    /// Another version is on the disk.
+    is_stale: bool = false,
+    is_reloading: bool = false,
+    /// The letters don't fit into the encoding.
+    needs_utf8: bool = false,
+    error: str = "",
+    leave: Option<TextLeave> = .None,
+    find: Option<EditFind> = .None,
+    /// What waits for the window.
+    wants_focus: bool = false, wants_paste: bool = false,
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 },
+}
+
+/// A changed text on its way to the disk.
+struct TextWrite { path: str, hash: str, bytes: Vec<u8>, text: str, coding: TextCoding, overwrites: bool }
+
+enum TextEdits {
+    /// Goes to the editor, or back to the preview.
+    Toggle, Pane(PaneDo), Pasted(str),
+    Save { overwrites: bool }, SaveUtf8, Reload, Stay, Leave { saves: bool }, Dismiss,
+    Find(PdfFindStep), Words(str), With(str), Replace, ReplaceAll, Refocus,
+}
+
+/// Whether a message only follows the pointer or the keyboard, so that an open menu stays.
+fn TextEdits.keeps_popup(a: TextEdits) -> bool { a is .Pane(.Up | .Move { .. } | .Focus(_)) | .Refocus }
+
+fn TextEdit.is_dirty(e: TextEdit) -> bool { e.pane.text != e.kept }
+
+// Reading and writing
+
+/// What can be edited, or nothing for a file that is too long, isn't text, or can't be written back just as it was.
+fn text_source(bytes: [u8]) -> Option<TextSource> {
+    if bytes.len > EDIT_BYTES { return .None }
+    let raw = text_of(bytes)?? return .None
+    let coding: TextCoding = if bytes.len >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe { .Utf16Le }
+        else if bytes.len >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff { .Utf16Be }
+        else if bytes.len >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { .Utf8Mark }
+        else if (try std.text.from_utf8_slice(bytes)).is_ok() { .Utf8 } else { .Western }
+    let .Ok(again) = try coding.bytes(raw) else { return .None }
+    if again.view_of() != bytes { return .None }
+    let (pairs,singles,returns): (u64,u64,u64) = (0,0,0)
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        i += 1
+        if b == '\n' { singles += 1 }
+        if b == '\r' { if i < raw.len() && raw.byte(i) == '\n' { pairs += 1; i += 1 } else { returns += 1 } }
+    }
+    let ends: LineEnd = if pairs >= singles && pairs >= returns && pairs > 0 { .Crlf } else if returns > singles { .Cr } else { .Lf }
+    let kinds = (if pairs > 0 { 1u64 } else { 0u64 })+(if singles > 0 { 1u64 } else { 0u64 })+(if returns > 0 { 1u64 } else { 0u64 })
+    .Some(TextSource { text: to_field(raw), hash: sha_name(bytes), coding, ends, is_mixed: kinds > 1 })
+}
+
+priv fn TextCoding.bytes(c: TextCoding, text: str) -> Vec<u8> fails { code_pages.Lost } {
+    match c {
+        .Utf8 => std.bytes.of_str(text)
+        .Utf8Mark => std.bytes.of_str("\u{feff}$text")
+        .Utf16Le => { let out: Vec<u8> = [0xff,0xfe]; out.append_move(code_pages.encode(text,.Utf16Le)?); out }
+        .Utf16Be => { let out: Vec<u8> = [0xfe,0xff]; out.append_move(code_pages.encode(text,.Utf16Be)?); out }
+        .Western => code_pages.encode(text,.Windows1252)?
+    }
+}
+
+priv fn TextCoding.name(c: TextCoding) -> str { match c { .Utf8 => "UTF-8", .Utf8Mark => "UTF-8 with mark", .Utf16Le | .Utf16Be => "UTF-16", .Western => "Windows-1252" } }
+
+priv fn LineEnd.name(e: LineEnd) -> str { match e { .Lf => "LF", .Crlf => "CRLF", .Cr => "CR" } }
+
+priv fn LineEnd.put(e: LineEnd, text: str) -> str { match e { .Lf => text.clone(), .Crlf => text.replace("\n","\r\n"), .Cr => text.replace("\n","\r") } }
+
+/// What Tab puts in, by the lines that a text has already.
+priv fn indents_of(path: str, text: str) -> str {
+    if (std.path.file_name(path) ?? "").lower() is "makefile" | "gnumakefile" { return "\t" }
+    if file_extension(path) == "go" { return "\t" }
+    let (tabs,twos,fours): (u64,u64,u64) = (0,0,0)
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < text.len() && seen < 2000 {
+        let n: u64 = 0
+        if text.byte(at) == '\t' { tabs += 1 } else {
+            while at+n < text.len() && text.byte(at+n) == ' ' { n += 1 }
+            if n == 2 { twos += 1 } else if n == 4 { fours += 1 }
+        }
+        at = line_around(text,at).1+1
+        seen += 1
+    }
+    if tabs > twos+fours { return "\t" }
+    if twos > 0 { return "  " }
+    if fours > 0 { return "    " }
+    if file_extension(path) is "md" | "markdown" | "json" | "yaml" | "yml" | "js" | "jsx" | "ts" | "tsx" | "css" | "html" | "xml" | "rb" { "  " } else { "    " }
+}
+
+/// The colours of a text while it is edited.
+priv fn tints_of(path: str, text: str) -> Vec<TextBit> {
+    if text.len() > TINT_BYTES { return [] }
+    if format(path) is .Markdown { return color_markdown(text) }
+    if code_family(path) is .Some(family) { color_code(text,family) } else { [] }
+}
+
+/// The signs of Markdown with their colours. It goes line by line, so it takes time in proportion to the text.
+fn color_markdown(text: str) -> Vec<TextBit> {
+    let out: Vec<TextBit> = []
+    let at: u64 = 0
+    // What the fence of a block of code looks like, and where its lines began.
+    let fence = ""
+    let (began,family): (u64,CodeFamily) = (0,.Any)
+    while at < text.len() {
+        let end = line_around(text,at).1
+        let from = at
+        while from < end && text.byte(from) is ' ' | '\t' { from += 1 }
+        let line = text[from..end].clone()
+        at = end+1
+        let marks = if line.starts_with("```") { "```" } else if line.starts_with("~~~") { "~~~" } else { "" }
+        if fence != "" {
+            if marks != fence { if at >= text.len() { color_block(text,began,text.len(),family,mut out) }; continue }
+            color_block(text,began,from,family,mut out)
+            fence = ""
+            tint(mut out,from,end,.Mark)
+            continue
+        }
+        if marks != "" {
+            fence = marks
+            began = std.num.min(at,text.len())
+            family = family_of(std.text.ascii_lower_str(line[3..].trim()))
+            tint(mut out,from,end,.Mark)
+            continue
+        }
+        if from == end { continue }
+        let b = line.byte(0)
+        if b == '#' {
+            let n: u64 = 0
+            while n < line.len() && line.byte(n) == '#' { n += 1 }
+            if n <= 6 && (n == line.len() || line.byte(n) == ' ') { tint(mut out,from,end,.Keyword); continue }
+        }
+        if b is '-' | '*' | '_' && line.len() >= 3 && line.replace(" ","").replace(line[0..1],"") == "" { tint(mut out,from,end,.Mark); continue }
+        let rest = from
+        if b == '>' { tint(mut out,from,from+1,.Mark); rest = from+1 }
+        else if b is '-' | '*' | '+' && line.len() > 1 && line.byte(1) == ' ' { tint(mut out,from,from+1,.Mark); rest = from+2 }
+        else if b >= '0' && b <= '9' {
+            let n: u64 = 0
+            while n < line.len() && line.byte(n) >= '0' && line.byte(n) <= '9' { n += 1 }
+            if n+1 < line.len() && line.byte(n) is '.' | ')' && line.byte(n+1) == ' ' { tint(mut out,from,from+n+1,.Mark); rest = from+n+2 }
+        }
+        color_words(text,rest,end,mut out)
+    }
+    out
+}
+
+priv fn tint(mut out: Vec<TextBit>, from: u64, to: u64, ink: TextInk) { if to > from { out.push(TextBit { from, to, ink }) } }
+
+priv fn color_block(text: str, from: u64, to: u64, family: CodeFamily, mut out: Vec<TextBit>) {
+    if to <= from { return }
+    for bit in color_code(text[from..to],family) { out.push(TextBit { from: from+bit.from, to: from+bit.to, ..bit }) }
+}
+
+/// Where a mark is in a line from a byte on, or the end of the line.
+priv fn mark_from(text: str, mark: str, at: u64, to: u64) -> u64 {
+    let k = at
+    while k+mark.len() <= to {
+        let n: u64 = 0
+        while n < mark.len() && text.byte(k+n) == mark.byte(n) { n += 1 }
+        if n == mark.len() { return k }
+        k += 1
+    }
+    to
+}
+
+/// Code, links and strong words within a line.
+priv fn color_words(text: str, from: u64, to: u64, mut out: Vec<TextBit>) {
+    let i = from
+    while i < to {
+        let b = text.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '`' {
+            let n: u64 = 1
+            while i+n < to && text.byte(i+n) == '`' { n += 1 }
+            let end = mark_from(text,text[i..i+n].clone(),i+n,to)
+            if end < to { tint(mut out,i,end+n,.Quoted); i = end+n } else { i += n }
+            continue
+        }
+        if b == '[' {
+            let close = mark_from(text,"](",i+1,to)
+            let end = mark_from(text,")",close,to)
+            if end < to { tint(mut out,i,close+1,.Link); tint(mut out,close+1,end+1,.Dim); i = end+1; continue }
+        }
+        if b is '*' | '_' && i+2 < to && text.byte(i+1) == b {
+            let end = mark_from(text,text[i..i+2].clone(),i+2,to)
+            if end < to { tint(mut out,i,end+2,.Type); i = end+2 } else { i += 2 }
+            continue
+        }
+        i += 1
+    }
+}
+
+// The editor of the open file
+
+/// Whether the open file is text that can be edited.
+fn State.can_edit_text(s: State) -> bool { s.preview.kind is .Plain | .Markdown && !s.word_shows() && (s.preview.source.is_some() || !s.preview.editing.is_empty()) }
+
+/// Whether the editor shows, not the preview.
+fn State.edit_open(s: State) -> bool { s.preview.path != "" && !s.word_shows() && !s.preview.editing.is_empty() && s.preview.editing[0].is_shown }
+
+fn State.saves_text(s: State) -> bool { !s.preview.editing.is_empty() && s.preview.editing[0].is_saving }
+
+/// The key of the text in the editor.
+fn State.edit_key(s: State) -> ui.Id { preview_root(s).child("text-edit").child("text").child("words") }
+
+/// Goes from the preview to the editor, at the same place.
+fn State.start_edit(mut s: State) {
+    if !s.can_edit_text() || s.edit_open() { return }
+    if s.preview.editing.is_empty() {
+        let .Some(source) = std.mem.replace(mut s.preview.source,.None) else { return }
+        let e = TextEdit { kept: source.text.clone(), previewed: source.text.clone(), hash: source.hash.clone(), coding: source.coding, ends: source.ends, is_mixed: source.is_mixed }
+        e.pane.set(source.text)
+        e.pane.indents = indents_of(s.preview.path,source.text)
+        e.pane.tints = tints_of(s.preview.path,source.text)
+        s.preview.editing.push(move e)
+    }
+    let at = s.preview.text.source_place(s.preview.editing[0].pane.text)
+    let is_moved = at is .Some(_) && s.preview.text.top > 0.0
+    s.preview.editing[0].is_shown = true
+    s.preview.editing[0].wants_focus = true
+    // The place that was chosen in the preview, or the first line in sight.
+    if s.preview.text.read.is_code && s.preview.text.range is .Some(r) { s.preview.editing[0].pane.select(r.from.at,r.to.at) }
+    else if is_moved && at is .Some(place) { s.preview.editing[0].pane.select(place,place) }
+    if is_moved && at is .Some(place) {
+        s.preview.editing[0].pane.count_rows()
+        let room = s.preview.editing[0].pane.room.clone()
+        let row = s.preview.editing[0].pane.row_with(room,place).1
+        s.preview.editing[0].pane.top = row.to_f32()
+    }
+    s.preview.text.press = .None
+    s.preview.text.todo.clear()
+}
+
+/// Shows the preview of the text as it is now, also when it isn't saved.
+fn State.stop_edit(mut s: State) {
+    if !s.edit_open() { return }
+    s.preview.editing[0].is_shown = false
+    s.preview.editing[0].leave = .None
+    s.preview.editing[0].pane.held = false
+    let first = s.preview.editing[0].pane.first_byte()
+    let text = s.preview.editing[0].pane.text.clone()
+    if s.preview.editing[0].previewed != text { s.preview_text(text) }
+    let place: Option<TextPlace> = if first == 0 { .Some(TextPlace { part: 0, at: 0 }) } else { s.preview.text.place_of_source(text,first) }
+    if place is .Some(found) { s.preview.text.top = 0.0; s.preview.text.anchor = .Some(TextAnchor { place: found, into: 0.0 }); s.preview.text.is_drawn = false }
+}
+
+priv fn State.preview_text(mut s: State, text: str) {
+    let next = TextPane.new(s.preview.path,text)
+    next.keep_place(s.preview.text)
+    s.preview.text = move next
+    s.preview.editing[0].previewed = text.clone()
+}
+
+/// The first byte in sight.
+priv fn EditPane.first_byte(p: EditPane) -> u64 {
+    let rows = p.rows_in(p.room,p.top.to_u64(),1)
+    if rows.is_empty() { 0 } else { rows[0].0 }
+}
+
+// The same place in the preview and in the editor. Code is the same text in both. The parts of a Markdown document don't know
+// where they come from, so their first words are looked for, near where they should be.
+
+priv const PLACE_WORDS: u64 = 24
+
+/// The start of a line of Markdown without its signs, up to the next sign.
+priv fn plain_start(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) is ' ' | '\t' | '#' | '>' | '-' | '+' | '*' | '|' | '_' | '`' | '[' | '!' | '"' | '(' { i += 1 }
+    if i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' {
+        let k = i
+        while k < line.len() && line.byte(k) >= '0' && line.byte(k) <= '9' { k += 1 }
+        if k+1 < line.len() && line.byte(k) is '.' | ')' && line.byte(k+1) == ' ' { i = k+2 }
+    }
+    let end = i
+    while end < line.len() && end-i < PLACE_WORDS && !(line.byte(end) is '*' | '_' | '`' | '[' | ']' | '|' | '<' | '&' | '\\') { end = next_char(line,end) }
+    line[i..end].trim()
+}
+
+priv fn TextPane.source_place(t: TextPane, text: str) -> Option<u64> {
+    let anchor = t.top_place()?? return .None
+    let part = anchor.place.part
+    if part >= t.read.parts.len() { return .None }
+    if !t.read.is_markdown { return .Some(text.floor_char_boundary(std.num.min(anchor.place.at,text.len()))) }
+    // About as far down as the part is in the list of parts.
+    let about = text.len()*part/std.num.max(t.read.parts.len(),1)
+    for i in part..std.num.min(part+6,t.read.parts.len()) {
+        let words = plain_start(t.read.parts[i].text.split("\n")[0])
+        if words.len() < 3 { continue }
+        let best: Option<u64> = .None
+        let at: u64 = 0
+        while (try text.find_from(words,at)).ok() is .Some(found) {
+            if best is .Some(old) && (old.to_i64()-about.to_i64()).abs() <= (found.to_i64()-about.to_i64()).abs() { break }
+            best = .Some(found)
+            at = found+words.len()
+        }
+        if best is .Some(found) { return .Some(line_around(text,found).0) }
+    }
+    .None
+}
+
+priv fn TextPane.place_of_source(t: TextPane, text: str, first: u64) -> Option<TextPlace> {
+    if t.read.parts.is_empty() { return .None }
+    if !t.read.is_markdown { return .Some(TextPlace { part: 0, at: std.num.min(first,t.read.parts[0].text.len()) }) }
+    let about = (t.read.parts.len()*first/std.num.max(text.len(),1)).to_i64()
+    let line = line_around(text,first)
+    for _ in 0..12 {
+        let words = plain_start(text[line.0..line.1].clone())
+        if words.len() >= 3 {
+            let best: Option<u64> = .None
+            for i in 0..t.read.parts.len() {
+                if !t.read.parts[i].text.contains(words) { continue }
+                if best is .Some(old) && (old.to_i64()-about).abs() <= (i.to_i64()-about).abs() { break }
+                best = .Some(i)
+            }
+            if best is .Some(part) { return .Some(TextPlace { part, at: 0 }) }
+        }
+        if line.1 >= text.len() { break }
+        line = line_around(text,line.1+1)
+    }
+    .None
+}
+
+// What a person does
+
+fn State.edit_action(mut s: State, move a: TextEdits) {
+    if a is .Toggle { if s.edit_open() { s.stop_edit() } else { s.start_edit() }; return }
+    if s.preview.editing.is_empty() { return }
+    match move a {
+        .Toggle | .Refocus => {}
+        .Pane(what) => s.edit_pane_action(move what)
+        .Pasted(text) => {
+            let room = s.preview.editing[0].pane.room.clone()
+            // Files with this byte count as binary, so the next look would refuse the file.
+            let clean = if text.contains("\u{0}") { text.replace("\u{0}","") } else { text }
+            if s.preview.editing[0].pane.text.len()+clean.len() > EDIT_BYTES { s.error = "The file would get too long to edit here."; return }
+            s.edit_text { mut p => let _ = p.act(.Type { text: clean.clone(), room: room.clone() }) }
+        }
+        .Save { overwrites } => { if overwrites { s.preview.editing[0].wants_focus = true }; s.save_text(overwrites) }
+        .SaveUtf8 => { s.preview.editing[0].coding = .Utf8; s.save_text(s.preview.editing[0].is_stale) }
+        .Reload => {
+            s.fetch_file(s.preview.path.clone())
+            s.preview.editing[0].is_reloading = s.browser.busy
+            s.preview.editing[0].wants_focus = true
+            if !s.browser.busy { s.preview.editing[0].error = "Reconnect to the workspace to read this file again." }
+        }
+        .Stay => { s.preview.editing[0].leave = .None; s.preview.editing[0].wants_focus = true }
+        // With a changed file on disk the question was whether to overwrite it.
+        .Leave { saves } => if saves { s.save_text(s.preview.editing[0].is_stale) } else { s.preview.editing.clear(); s.preview.dirty = false; s.forget_preview() }
+        .Dismiss => { s.preview.editing[0].error = ""; s.preview.editing[0].needs_utf8 = false }
+        .Find(step) => s.find_in_edit(step)
+        .Words(words) => s.look_for(shorten(words,1024),true)
+        .With(words) => if std.mem.replace(mut s.preview.editing[0].find,.None) is .Some(find) { find.with = shorten(words,4096); s.preview.editing[0].find = .Some(move find) }
+        .Replace => s.replace_one()
+        .ReplaceAll => s.replace_all()
+    }
+}
+
+/// Changes the text, and brings along what follows from it.
+priv fn State.edit_text(mut s: State, body: |mut EditPane| -> ()) {
+    let before = s.preview.editing[0].pane.text.clone()
+    body(mut s.preview.editing[0].pane)
+    if s.preview.editing[0].pane.text != before { s.text_changed() }
+}
+
+priv fn State.text_changed(mut s: State) {
+    s.preview.editing[0].pane.tints = tints_of(s.preview.path,s.preview.editing[0].pane.text)
+    s.preview.editing[0].was_saved = false
+    s.preview.editing[0].needs_utf8 = false
+    s.text_status()
+    if s.preview.editing[0].find is .Some(find) { let words = find.words.clone(); s.look_for(words,false) }
+}
+
+priv fn State.text_status(mut s: State) {
+    s.preview.dirty = s.preview.editing[0].is_dirty() || s.preview.editing[0].is_saving
+    if !s.preview.editing[0].is_dirty() { s.preview.editing[0].leave = .None }
+}
+
+priv fn State.edit_pane_action(mut s: State, move what: PaneDo) {
+    if !s.edit_open() { return }
+    match what {
+        .Zoom(closer) => { s.act(.Zoom(if closer { 5 } else { -5 })); return }
+        .Paste { room } => { s.preview.editing[0].pane.room = room.clone(); s.preview.editing[0].wants_paste = true; return }
+        .Menu { x, y, at } => {
+            let p = s.preview.editing[0].pane.clone_places()
+            if at < p.0 || at > p.1 || p.0 == p.1 { s.preview.editing[0].pane.select(at,at) }
+            s.popup = Popup { key: "context edit", at: ui.Rect.new(x,y,0.0,0.0), items: edit_menu(s.preview.editing[0]) }
+            return
+        }
+        .Type { text, .. } => if s.preview.editing[0].pane.text.len()+text.len() > EDIT_BYTES { s.error = "The file would get too long to edit here."; return }
+        _ => {}
+    }
+    let is_menu = what is .Copy | .Cut | .Undo(_)
+    // Only these can change the text. All others would compare it for nothing.
+    if what is .Key { .. } | .Type { .. } | .Cut | .Undo(_) {
+        let out = ""
+        s.edit_text { mut p => out = p.act(what.clone()) }
+        if out != "" { s.copy_request = .Some(out); s.marks.quiet = true }
+    } else {
+        let out = s.preview.editing[0].pane.act(move what)
+        if out != "" { s.copy_request = .Some(out); s.marks.quiet = true }
+    }
+    if is_menu && s.preview.editing[0].pane.away { s.preview.editing[0].wants_focus = true }
+}
+
+priv fn EditPane.clone_places(p: EditPane) -> (u64,u64) { (p.from(),p.to()) }
+
+priv fn edit_menu(e: TextEdit) -> Vec<MenuItem> {
+    let none = e.pane.from() == e.pane.to()
+    let room = e.pane.room.clone()
+    [
+        MenuItem { label: "Cut", icon: "scissors", keys: chord("⌘X"), disabled: none, msg: .Edit(.Pane(.Cut)) },
+        MenuItem { label: "Copy", icon: "copy", keys: chord("⌘C"), disabled: none, msg: .Edit(.Pane(.Copy)) },
+        MenuItem { label: "Paste", icon: "clipboard-paste", keys: chord("⌘V"), msg: .Edit(.Pane(.Paste { room })) },
+        MenuItem { label: "Select all", icon: "text-wrap", keys: chord("⌘A"), msg: .Edit(.Pane(.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true }, room: e.pane.room.clone() })) },
+        MenuItem { label: "Find in document", icon: "search", keys: chord("⌘F"), group: .Some(""), msg: .Edit(.Find(.Open)) },
+    ]
+}
+
+// Finding and replacing
+
+/// Finds words without regard to the case of plain letters. `goes` brings the first one from the caret on into sight.
+priv fn State.look_for(mut s: State, words: str, goes: bool) {
+    let old = std.mem.replace(mut s.preview.editing[0].find,.None) ?? EditFind {}
+    let find = EditFind { words: words.clone(), with: old.with.clone() }
+    let low = std.text.ascii_lower_str(words)
+    if low != "" {
+        let text = std.text.ascii_lower_str(s.preview.editing[0].pane.text.clone())
+        let at: u64 = 0
+        while find.hits.len() < TEXT_HITS {
+            let .Some(from) = (try text.find_from(low,at)).ok() else { break }
+            find.hits.push(from)
+            at = from+low.len()
+        }
+    }
+    s.preview.editing[0].find = .Some(move find)
+    if goes { s.go_to_hit(s.preview.editing[0].pane.from(),true) }
+}
+
+/// Selects the first hit from a byte on, or the last one before it. They go around.
+priv fn State.go_to_hit(mut s: State, at: u64, forward: bool) {
+    let .Some(find) = s.preview.editing[0].find else { return }
+    let n = find.hits.len()
+    if n == 0 { return }
+    let i = first_mark(find.hits,at)
+    let hit = find.hits[if forward { i % n } else { (i+n-1) % n }]
+    let size = find.words.len()
+    s.preview.editing[0].pane.select(hit,hit+size)
+    s.preview.editing[0].pane.reveal()
+}
+
+/// The hit that is selected.
+fn TextEdit.chosen(e: TextEdit) -> Option<u64> {
+    let .Some(find) = e.find else { return .None }
+    let i = first_mark(find.hits,e.pane.from())
+    if i < find.hits.len() && find.hits[i] == e.pane.from() && e.pane.to() == e.pane.from()+find.words.len() { .Some(i) } else { .None }
+}
+
+fn TextEdit.count(e: TextEdit) -> str {
+    let .Some(find) = e.find else { return "" }
+    let n = find.hits.len()
+    if find.words == "" { return "" }
+    let all = "$n${if n >= TEXT_HITS { "+" } else { "" }}"
+    if e.chosen() is .Some(i) { "${i+1} / $all" } else { "0 / $all" }
+}
+
+priv fn State.find_in_edit(mut s: State, step: PdfFindStep) {
+    if step == .Close || (step == .Toggle && s.preview.editing[0].find.is_some()) { s.preview.editing[0].find = .None; s.preview.editing[0].wants_focus = true; return }
+    match step {
+        .Open | .Toggle => {
+            // What is selected is most likely what is looked for.
+            let chosen = s.preview.editing[0].pane.selected()
+            if chosen != "" && chosen.len() <= 200 && !chosen.contains("\n") { s.look_for(chosen,false) }
+            else if s.preview.editing[0].find.is_none() { s.preview.editing[0].find = .Some(EditFind {}) }
+        }
+        .Next => s.go_to_hit(s.preview.editing[0].pane.to(),true)
+        .Previous => s.go_to_hit(s.preview.editing[0].pane.from(),false)
+        .Close => {}
+    }
+}
+
+priv fn State.replace_one(mut s: State) {
+    let .Some(find) = s.preview.editing[0].find else { return }
+    let with = find.with.clone()
+    if s.preview.editing[0].chosen().is_some() { s.edit_text { mut p => p.insert(with) } }
+    s.go_to_hit(s.preview.editing[0].pane.to(),true)
+}
+
+priv fn State.replace_all(mut s: State) {
+    let .Some(find) = s.preview.editing[0].find else { return }
+    if find.hits.is_empty() { return }
+    let text: view str = s.preview.editing[0].pane.text
+    let out = ""
+    let from: u64 = 0
+    for hit in find.hits { out.push(text[from..hit]); out.push(find.with); from = hit+find.words.len() }
+    out.push(text[from..])
+    let n = find.hits.len()
+    if out.len() > EDIT_BYTES { s.error = "The file would get too long to edit here."; return }
+    s.edit_text { mut p => p.take_in(out) }
+    s.info = if n == 1 { "Replaced 1 match." } else { "Replaced $n matches." }
+}
+
+// The disk
+
+/// Sends the text to the disk. The answer comes in [[State.write_text]].
+priv fn State.save_text(mut s: State, overwrites: bool) {
+    if s.preview.editing[0].is_saving { return }
+    let coding = s.preview.editing[0].coding
+    let text = s.preview.editing[0].pane.text.clone()
+    let bytes = coding.bytes(s.preview.editing[0].ends.put(text)) catch {
+        code_pages.Lost { .. } => { s.preview.editing[0].needs_utf8 = true; s.preview.editing[0].leave = .None; s.preview.editing[0].error = "$NO_LETTER"; return }
+    }
+    s.preview.editing[0].needs_utf8 = false
+    s.preview.editing[0].error = ""
+    s.preview.editing[0].is_saving = true
+    s.text_status()
+    s.effects.push(.WriteText(TextWrite { path: s.preview.path.clone(), hash: s.preview.editing[0].hash.clone(), bytes: move bytes, text, coding, overwrites }))
+}
+
+/// Writes the changed text, unless another program changed the file meanwhile.
+fn State.write_text(mut s: State, w: TextWrite) needs { std.sys.Fs } {
+    if s.preview.path != w.path || s.preview.editing.is_empty() { return }
+    let done = try put_text(s.root,w)
+    s.preview.editing[0].is_saving = false
+    match move done {
+        .Ok(_) => {
+            // The version that is just being read is the one before this.
+            if s.browser.busy && s.browser.again == w.path { s.give_way() }
+            s.preview.editing[0].hash = sha_name(w.bytes.view_of())
+            s.preview.editing[0].kept = w.text.clone()
+            s.preview.editing[0].is_stale = false
+            s.preview.editing[0].is_reloading = false
+            s.preview.editing[0].is_mixed = false
+            s.preview.editing[0].was_saved = true
+            let leaves = s.preview.editing[0].leave.is_some() && !s.preview.editing[0].is_dirty()
+            s.text_status()
+            if leaves { s.forget_preview() }
+        }
+        .Err(FileError { message }) => {
+            s.preview.editing[0].is_stale = message == "$TEXT_CONFLICT"
+            s.preview.editing[0].error = if message == "$TEXT_CONFLICT" { "" } else { message }
+            s.preview.editing[0].leave = .None
+            s.text_status()
+        }
+    }
+}
+
+priv fn put_text(root: str, w: TextWrite) -> () needs { std.sys.Fs } fails { FileError } {
+    let old = try std.sys.Fs.read(w.path)
+    if old is .Ok(now) {
+        // Without a change the file keeps its time.
+        if now.view_of() == w.bytes.view_of() { return }
+        if !w.overwrites && sha_name(now.view_of()) != w.hash { fail FileError { message: "$TEXT_CONFLICT" } }
+        if (try std.sys.Fs.lstat(std.path.resolve(w.path) ?? w.path.clone())) is .Ok(info) && info.mode != 0 && info.mode.to_u32() & 0o200 == 0 { fail FileError { message: "This file is read-only. Your changes are still here." } }
+    }
+    // A file that is gone is written again.
+    put_whole(root,w.path,w.bytes.view_of())?
+}
+
+/// The assistant or another program changed the file, and here is the new version. True if the editor took it.
+fn State.text_arrived(mut s: State, mut d: Document) -> bool {
+    if s.preview.editing.is_empty() { return false }
+    let reloads = std.mem.replace(mut s.preview.editing[0].is_reloading,false)
+    let .Some(source) = std.mem.replace(mut d.source,.None) else {
+        // It isn't text any more, or it got too long.
+        if s.preview.dirty { s.preview.editing[0].is_stale = true; return true }
+        s.preview.editing.clear()
+        return false
+    }
+    if s.preview.editing[0].is_saving { return true }
+    let is_same = source.hash == s.preview.editing[0].hash
+    if is_same && !reloads { s.preview.editing[0].is_stale = false; return true }
+    if s.preview.editing[0].is_dirty() && !reloads && source.text != s.preview.editing[0].pane.text { s.preview.editing[0].is_stale = true; return true }
+    let run = if reloads { "" } else { s.running.clone() }
+    s.preview.editing[0].pane.take_in(source.text,run)
+    s.preview.editing[0].kept = source.text.clone()
+    s.preview.editing[0].hash = source.hash.clone()
+    s.preview.editing[0].coding = source.coding
+    s.preview.editing[0].ends = source.ends
+    s.preview.editing[0].is_mixed = source.is_mixed
+    s.preview.editing[0].is_stale = false
+    s.preview.editing[0].error = ""
+    s.text_changed()
+    if !s.preview.editing[0].is_shown {
+        d.text.keep_place(s.preview.text)
+        s.preview.text = std.mem.replace(mut d.text,TextPane {})
+        s.preview.editing[0].previewed = source.text.clone()
+    }
+    true
+}
+
+/// Asks before a file with changes is closed.
+fn State.leave_text(mut s: State) {
+    if s.preview.editing.is_empty() { s.forget_preview(); return }
+    if !s.preview.editing[0].is_shown { s.start_edit() }
+    s.preview.editing[0].leave = .Some(.Close)
+    s.file_opened()
+}
+
+/// Takes in what the user did. The keyboard goes to the field that opened, or back to the text.
+fn edit_update(mut s: State, move a: TextEdits, mut cmds: ui.Cmds<Msg>) {
+    if a is .Refocus {
+        if !s.edit_open() || s.popup.is_open() { return }
+        if s.preview.editing[0].find.is_some() { cmds.focus(preview_root(s).child("text-edit").child("find-bar").child("box").child("words")) }
+        return
+    }
+    let opens = a is .Find(.Open | .Toggle)
+    s.act(.Edit(move a))
+    if opens { cmds.after(std.time.millis(15),.Edit(.Refocus)) }
+}
+
+/// What the assistant is told about the place in the editor.
+fn TextEdit.place(e: TextEdit) -> AskPlace {
+    let first = line_at(e.pane.text,e.pane.from())+1
+    let words = e.pane.selected()
+    let end = if words.ends_with("\n") { e.pane.to()-1 } else { e.pane.to() }
+    let last = line_at(e.pane.text,std.num.max(end,e.pane.from()))+1
+    AskPlace { at: if last > first { "Lines $first to $last" } else { "Line $first" }, words }
+}
+
+/// The line and column of the caret, or how much is selected.
+fn TextEdit.position(e: TextEdit) -> str {
+    let n = std.text.char_count(e.pane.selected())
+    if n > 0 { return if n == 1 { "1 character selected" } else { "$n characters selected" } }
+    let line = line_around(e.pane.text,e.pane.caret)
+    "Line ${line_at(e.pane.text,e.pane.caret)+1}, column ${std.text.char_count(e.pane.text[line.0..e.pane.caret])+1}"
+}
+
+/// How the file is written, where that isn't the usual way.
+fn TextEdit.manner(e: TextEdit) -> str {
+    let out: Vec<str> = []
+    if e.coding != .Utf8 { out.push(e.coding.name()) }
+    if e.is_mixed { out.push("Mixed line ends, saved as ${e.ends.name()}") } else if e.ends != .Lf { out.push(e.ends.name()) }
+    std.text.join(out," · ")
+}

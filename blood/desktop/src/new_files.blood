@@ -57,7 +57,7 @@ fn State.finish_making(mut s: State) {
 fn State.stop_making(mut s: State) { s.browser.making = .None; s.browser.rename_error = "" }
 
 /// A name with a number if the plain one is taken.
-priv fn Browser.free_name(b: Browser, folder: str, name: str) -> str {
+fn Browser.free_name(b: Browser, folder: str, name: str) -> str {
     if name == "" { return "" }
     let there: Vec<str> = []
     if folder == b.folder { for e in b.items { there.push(e.name.lower()) } } else if b.inside.get_view(folder) is .Some(inner) { for e in inner { there.push(e.name.lower()) } }

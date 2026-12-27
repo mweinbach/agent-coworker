@@ -31,6 +31,8 @@ struct Browser {
     making: Option<Making> = .None,
     /// A new file, which opens to be edited.
     edits: str = "",
+    /// The new Word document waits for the keyboard.
+    types: bool = false,
     rename_error: str = "",
     /// The file that is opening.
     stamp: u64 = 0,
@@ -97,7 +99,8 @@ priv fn most_bytes(path: str) -> u64 { if format(path) == .Pdf || is_word_file(p
 
 /// Shortens text that is too long to show, but not within a letter.
 priv fn shorten_body(mut body: Vec<u8>) {
-    body.truncate(2*TEXT_BYTES+65_536)
+    // It has to stay too long for the editor, which would write back only this part.
+    body.truncate(EDIT_BYTES+65_536)
     // The other bytes of a letter in UTF-8, and then its first.
     while !body.is_empty() && body[body.len()-1] >= 0x80 && body[body.len()-1] < 0xc0 { let _ = body.pop() ?? 0 }
     if !body.is_empty() && body[body.len()-1] >= 0xc0 { let _ = body.pop() ?? 0 }

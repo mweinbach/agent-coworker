@@ -1,0 +1,45 @@
+namespace desktop
+
+priv fn State.made(mut s: State, kind: NewKind, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    s.act(.File(.Create("",kind)))
+    s.rename.set(name)
+    s.effects.clear()
+    s.act(.File(.MakeDone))
+    for e in std.mem.take(mut s.effects) { if e is .MakeEntry { path, is_folder } { s.make_entry(path,is_folder) } }
+    s.browser.busy = false
+    s.browser.again = ""
+}
+
+test "a new file, folder or Office file is made in its folder, and never replaces anything" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-new-")?
+        defer { let _ = try dir.close() }
+        let s = fixture("project-files")
+        s.link = .Open
+        s.reconnect = false
+        s.root = std.path.resolve(dir.path())?
+        s.browser = Browser { folder: s.root.clone() }
+        s.made(.File,"Notes.md")
+        assert s.browser.making.is_none() && s.browser.edits == "${s.root}/Notes.md" && std.sys.Fs.read("${s.root}/Notes.md")?.is_empty()
+        std.sys.write_text("${s.root}/Notes.md","mine")?
+        s.made(.File,"Notes.md")
+        assert s.browser.rename_error == "Something here already has that name." && s.browser.making.is_some() && std.sys.Fs.read_text("${s.root}/Notes.md")? == "mine"
+        s.act(.File(.MakeCancel))
+        assert s.browser.making.is_none() && s.browser.rename_error == ""
+        s.made(.Folder,"")
+        assert std.sys.Fs.list("${s.root}/New folder")?.is_empty()
+        s.made(.File,"a/b")
+        assert s.browser.rename_error != ""
+        s.made(.File,"b.pdf")
+        assert s.browser.rename_error != "" && !std.sys.Fs.exists("${s.root}/b.pdf")?
+        s.made(.Document,"Letter")
+        s.made(.Workbook,"Costs.xlsx")
+        s.made(.Deck,"Talk")
+        for name in ["Letter.docx","Costs.xlsx","Talk.pptx"] { assert std.sys.Fs.read("${s.root}/$name")?.len() > 1000 }
+    }
+}
+
+test "names that are taken get a number" {
+    let b = Browser { folder: "/p", items: [Entry { path: "/p/Document.docx", name: "Document.docx", folder: false, bytes: 1 },Entry { path: "/p/New folder", name: "New folder", folder: true, bytes: 0 },Entry { path: "/p/new folder 2", name: "new folder 2", folder: true, bytes: 0 }] }
+    assert b.free_name("/p","Document.docx") == "Document 2.docx" && b.free_name("/p","New folder") == "New folder 3" && b.free_name("/p","Workbook.xlsx") == "Workbook.xlsx"
+}

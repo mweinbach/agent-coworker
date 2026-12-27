@@ -23,11 +23,13 @@ fn State.draft_text(s: State) -> str {
 }
 
 /// Store a complete UTF-8 message with the active line in the native field.
-/// Prefix and suffix include their terminating and starting newline respectively.
+/// Prefix and suffix include their terminating and starting newline respectively, unless the line wraps there.
 fn State.position_line(mut s: State, body: str, caret: u64) {
     if caret > body.len() || body.len() > MAX_DRAFT_BYTES { return }
-    let start = if (try std.text.rfind(body[..caret],"\n")) is .Ok(k) { k+1 } else { 0 }
-    let end = std.text.find_from(body,"\n",caret) ?? body.len()
+    let starts = s.broken_draft(body)
+    let row = draft_row(starts,caret)
+    let start = starts[row]
+    let end = draft_end(body,starts,row)
     s.previous_lines = body[..start].clone()
     s.following_lines = body[end..].clone()
     s.across = .None
@@ -35,19 +37,29 @@ fn State.position_line(mut s: State, body: str, caret: u64) {
     s.draft.select(caret-start,caret-start)
 }
 
+/// Without the control characters, which the field would drop from the line that it holds.
 priv fn normalized_message(raw: str) -> str {
-    std.text.replace(std.text.replace(raw,"\r\n","\n"),"\r","\n")
+    let clean = std.text.replace(std.text.replace(raw,"\r\n","\n"),"\r","\n")
+    let odd = for c in clean.chars() { if is_control(c) { break true } } else { false }
+    if !odd { return move clean }
+    let out: str = ""
+    for c in clean.chars() { if c is 0x85 | 0x2028 | 0x2029 { out.push("\n") } else if !is_control(c) { out.push_char(c) } }
+    out
 }
+
+priv fn is_control(c: u32) -> bool { (c < 32 && c != '\n' && c != '\t') || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029 }
 
 fn State.set_draft(mut s: State, body: str) {
     if body.len() > MAX_DRAFT_BYTES { s.error = "Drafts can contain up to 256 KiB."; return }
     let clean = normalized_message(body)
+    s.forget_steps()
     s.position_line(clean,clean.len())
 }
 
 fn State.insert_lines(mut s: State, clipboard: str) {
     if s.screen != .Chat || clipboard == "" { return }
     if clipboard.len() > MAX_DRAFT_BYTES { s.error = "Clipboard text exceeds the draft limit."; return }
+    s.keep_step(.Other,0)
     let _ = s.remove_draft_marks()
     let before = s.draft.selection.start()
     let after = s.draft.selection.end()
@@ -66,29 +78,24 @@ fn State.insert_lines(mut s: State, clipboard: str) {
 }
 
 fn State.step_line(mut s: State, down: bool) {
-    if down && s.following_lines != "" {
-        let cursor = s.previous_lines.len()+s.draft.value.len()+1
-        let message = s.draft_text()
-        s.position_line(message,cursor)
-    } else if !down && s.previous_lines != "" {
-        let cursor = s.previous_lines.len()-1
-        let message = s.draft_text()
-        s.position_line(message,cursor)
-    }
+    let body = s.draft_text()
+    let to = s.line_away(body,s.previous_lines.len()+s.draft.selection.caret,down)
+    s.position_line(body,to)
 }
 
 /// Makes a line the one that the field edits.
 fn State.edit_line(mut s: State, at: u64) {
     let body = s.draft_text()
-    let start: u64 = 0
-    for _ in 0..at { start = (std.text.find_from(body,"\n",start) catch { NotFound => return })+1 }
-    let end = std.text.find_from(body,"\n",start) ?? body.len()
-    s.position_line(body,end)
+    let starts = s.broken_draft(body)
+    if at >= starts.len() { return }
+    let end = draft_end(body,starts,at)
+    s.position_line(body,if runs_on(body,starts,at) { body.prev_grapheme(end) } else { end })
 }
 
 fn State.join_line(mut s: State) {
     if s.previous_lines == "" { return }
-    let at = s.previous_lines.len()-1
+    s.keep_step(.Other,0)
+    let at = s.previous_lines.prev_grapheme(s.previous_lines.len())
     let full = s.previous_lines[..at].clone()
     full.push(s.draft.value)
     full.push(s.following_lines)

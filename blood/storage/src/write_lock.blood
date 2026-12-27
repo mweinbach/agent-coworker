@@ -3,10 +3,16 @@ namespace storage
 @derive(Copy)
 pub struct WriteLockOptions {
     pub acquire_timeout_ms: u64 = 30_000,
+    /// The pause between tries, once it takes longer than [[BRIEF_MS]].
     pub retry_ms: u64 = 50,
     /// How old a lock directory with no readable owner must be before it counts as abandoned.
     pub stale_ms: u64 = 30_000,
 }
+
+/// Another writer usually needs a few milliseconds. Whoever slept much longer than that found the lock taken again and again
+/// while several chats were writing.
+priv const BRIEF_MS: u64 = 1_000
+priv const BRIEF_RETRY_MS: u64 = 3
 
 /// `owner.json`, shared with the Rust build.
 @derive(wire.Json)
@@ -55,7 +61,9 @@ pub fn WriteLock.acquire(root_dir: str, operation: str, options: WriteLockOption
             fail Error.LockTimeout { operation: operation.clone(), waited_ms: waited, details: blocking_owner(dir) }
         }
         let remaining = options.acquire_timeout_ms - waited
-        let pause = std.num.min(std.num.clamp(options.retry_ms, 1, 60_000), std.num.max(remaining, 1))
+        let step = std.num.clamp(options.retry_ms, 1, 60_000)
+        if waited < BRIEF_MS { step = std.num.min(step, BRIEF_RETRY_MS) }
+        let pause = std.num.min(step, std.num.max(remaining, 1))
         std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
     }
 }

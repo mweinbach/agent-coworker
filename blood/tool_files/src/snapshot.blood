@@ -56,7 +56,8 @@ priv fn captured(ctx: tool_core.Context, input: str, limit: u64, how: Access) ->
         return Snapshot { path, requested, version, anchor_dir, access: how, exists: false, bytes: .None, truncated: false, size: 0 }
     }
     // An additional write root alone must never expose the old contents through a tool answer.
-    if how == .Write && limit > 0 && read_path(ctx, requested)? != path { fail changed(path) }
+    // The user decides about a change outside, and a command could read the file as well.
+    if how == .Write && limit > 0 && !how.can_ask(ctx) && read_path(ctx, requested)? != path { fail changed(path) }
     let fd = open_regular(path)?
     defer std.sys.Fs.close_quiet(move fd)
     if stat_open(fd)? != previous || authorized(ctx, requested, how)? != path { fail changed(path) }

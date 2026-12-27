@@ -207,7 +207,7 @@ const TRAY_SHOW: u64 = 3
 const TRAY_QUIT: u64 = 4
 
 priv fn AllWindows.show_tray(mut d: AllWindows, now: u64) -> bool needs { native_shell.System } {
-    let wanted = d.main.pages.options.icon_on
+    let wanted = d.main.pages.options.icon_on && d.main.flag("menuBar")
     let same = d.native.tray == .Some(wanted)
     if same && (!d.main.chrome.no_tray || now-d.native.tray_asked < TRAY_AGAIN) { return false }
     d.native.tray = .Some(wanted)

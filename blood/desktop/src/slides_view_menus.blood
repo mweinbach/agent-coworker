@@ -6,7 +6,7 @@ namespace desktop
 enum SlidesCard { Fill, Line, Text, Motion }
 
 /// The keys of a menu row, as this system writes them.
-fn chord(keys: str) -> str { if std.os.macos() { keys.clone() } else { keys.replace("⌘","Ctrl+").replace("⇧","Shift+") } }
+fn chord(keys: str) -> str { if std.os.macos() { keys.clone() } else { keys.replace("⌘","Ctrl+").replace("⇧","Shift+").replace("⌥","Alt+") } }
 
 fn slides_item(label: str, move action: SlidesAction, move more: MenuItem = plain_item()) -> MenuItem { MenuItem { label: label.clone(), msg: .Slides(action), ..more } }
 

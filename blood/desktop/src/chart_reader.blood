@@ -44,12 +44,12 @@ priv fn figure_table(s: State, mut v: ui.View<Msg>, p: Paint, f: Figure, width: 
     for one in f.series { cells[0].push([Span { text: one.name.clone() }]); columns.push(.Right) }
     for i in 0..f.labels.len() {
         let row: Vec<Vec<Span>> = [[Span { text: f.labels[i].clone() }]]
-        for one in f.series { row.push([Span { text: "${exact_text(one.values[i])} ${f.unit}".trim_end() }]) }
+        for one in f.series { row.push([Span { text: "${grouped_text(one.values[i])} ${f.unit}".trim_end() }]) }
         cells.push(move row)
     }
     if f.target is .Some(goal) {
         let row: Vec<Vec<Span>> = [[Span { text: "Target" }]]
-        for _ in f.series { row.push([Span { text: "${exact_text(goal)} ${f.unit}".trim_end() }]) }
+        for _ in f.series { row.push([Span { text: "${grouped_text(goal)} ${f.unit}".trim_end() }]) }
         cells.push(move row)
     }
     v.row("numbers",ui.Box { w: .Fixed { pt: width } }) { mut v => table(s,mut v,p,Block { kind: .Table, body: "", cells: move cells, columns: move columns },width,p.body()) }

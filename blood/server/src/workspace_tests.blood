@@ -272,6 +272,19 @@ test "workspace listing and preview refuse ambiguous controls and keep bounds in
     }
 }
 
+test "a folder with too many entries shows its folders and its first files" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-many")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        for i in 0..MOST_ENTRIES+10 { std.sys.write_text("${home.cwd}/${10_000+i}.txt","")? }
+        std.sys.Fs.create_dir("${home.cwd}/zoo")?
+        let shown = wire.parse<Vec<WorkspaceEntry>>(std.bytes.to_str(get_file(home,"list","path=.")?.body)?)?
+        assert shown.len() == MOST_ENTRIES && shown[0].name == "zoo" && shown[1].name == "10000.txt"
+    }
+}
+
 test "a chat without a project runs in its own folder of the home, and nothing else there can be a workspace" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.new()?

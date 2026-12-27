@@ -31,6 +31,13 @@ priv fn PdfTry.press(mut t: PdfTry, x: f64, y: f64, clicks: u32) needs { std.sys
     t.does(.Release)
 }
 
+/// Presses the first mark of the first page.
+priv fn PdfTry.press_mark(mut t: PdfTry) needs { std.sys.Clock } {
+    let .Some(layer) = t.s.pdf.doc[0].layer_of(0) else { assert false; return }
+    let at = layer.notes[0].areas[0]
+    t.press(at.x+at.w/2.0,at.y+at.h/2.0,1)
+}
+
 test "a PDF turns pages, fits and zooms, and stays inside its pages" {
     provide { std.sys.Host } {
         let t = opened_pdf()
@@ -119,20 +126,72 @@ priv fn mark_and_save(root: str) needs { std.sys.Clock, std.sys.Fs } fails { std
     assert !t.s.preview.dirty && t.s.pdf.doc[0].error == ""
 }
 
+test "the typed text of a note is kept when it is left or saved, and follows undo" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        t.does(.Edit)
+        t.s.pdf.doc[0].choose("two rooms")
+        t.does(.Mark(.Highlight))
+        t.press_mark()
+        assert t.s.pdf.doc[0].picked.is_some()
+        t.does(.Comment("First"))
+        assert t.s.preview.dirty
+        t.does(.Escape)
+        t.press_mark()
+        assert t.s.pdf.doc[0].picked is .Some(p) && p.text == "First" && p.was == "First"
+        t.does(.Comment("Second"))
+        t.does(.ApplyComment)
+        t.does(.Undo)
+        assert t.s.pdf.doc[0].picked is .Some(p) && p.text == "First"
+        t.does(.Comment("Typed last"))
+        t.does(.Save { overwrites: false })
+        let again = PdfTry { s: fixture("scene") }
+        for e in t.s.effects { if e is .WritePdf(w) { again.s.read_pdf("${t.s.root}/Again.pdf",w.bytes.clone()) } }
+        again.work()
+        let _ = again.s.pdf.doc[0].place_in(ui.Size { w: 660.0, h: 700.0 },1.0)
+        again.work()
+        again.press_mark()
+        assert again.s.pdf.doc[0].picked is .Some(p) && p.text == "Typed last"
+    }
+}
+
+/// What the window does with a wish for the keyboard: it waits for more, or moves it.
+priv fn PdfTry.moves_focus(mut t: PdfTry) -> bool {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    pdf_update(mut t.s,.Refocus,mut cmds)
+    let is_moved = false
+    while cmds.pop() is .Some(e) { if e is .Focus { .. } { is_moved = true } }
+    is_moved
+}
+
+test "the keyboard goes to the text of a new note once it is there" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        t.does(.Edit)
+        t.does(.NoteTool)
+        let spot = t.s.pdf.doc[0].spot(0)
+        t.s.pdf_action(.Press { x: spot.x.to_f32()+40.0, y: spot.y.to_f32()+40.0, clicks: 1, extends: false })
+        assert t.s.pdf.doc[0].new_note.is_some() && !t.moves_focus()
+        t.work()
+        // The field is drawn first.
+        assert t.s.pdf.doc[0].picked.is_some() && !t.moves_focus() && t.moves_focus()
+    }
+}
+
 /// Does what the app does with the packed file.
 priv fn PdfTry.write(mut t: PdfTry) needs { std.sys.Clock, std.sys.Fs } {
     for e in std.mem.take(mut t.s.effects) { if e is .WritePdf(w) { t.s.write_pdf(w) } }
     t.work()
 }
 
-test "a long scan opens, and other files stop at their own size" {
+test "a long scan opens, other files stop at their own size, and long text shows its beginning" {
     let s = fixture("chat")
-    for (name,size,opens) in [("Scan.pdf",40u64,true),("Report.docx",40,true),("Scan.pdf",101,false),("notes.txt",13,false)] {
+    for (name,size,opens) in [("Scan.pdf",40u64,true),("Report.docx",40,true),("Scan.pdf",101,false),("photo.png",13,false),("notes.txt",13,true)] {
         s.error = ""
         s.work.clear()
         s.fetch_file(std.path.join(s.root,name))
         let .File { id, path } = s.effects[s.effects.len()-1] else { assert false; return }
-        assert path.contains("maxBytes=${if name == "notes.txt" { MAX_FILE+1 } else { client.FILE_BYTES+1 }}")
+        assert path.contains("maxBytes=${if name is "photo.png" | "notes.txt" { MAX_FILE+1 } else { client.FILE_BYTES+1 }}")
         s.got_file(id.clone(),200,std.bytes.of_str(std.text.repeat("a",size*1024*1024)))
         assert (s.error == "") == opens
     }

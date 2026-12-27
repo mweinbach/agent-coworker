@@ -24,25 +24,63 @@ fn Type.font(t: Type) -> ui.Font { ui.Font { line_height: t.height, trim_line_he
 /// A paragraph in one style. macOS draws wrapped text with the pitch of the font, whatever the line height says, so the
 /// box must not measure with it. Where the width is known, [[set_text]] has the right pitch.
 fn passage(mut v: ui.View<Msg>, key: str, text: str, t: Type) {
+    if text.len() > 2048 { long_text(mut v,key,text,t,360.0); return }
     v.col(key,ui.Box { min_h: t.height, justify: .Center }) { mut v =>
         v.text_box("text",text,.Fill,.Hug,v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face) }))
     }
 }
 
-/// More lines than this are one text, which draws faster.
+/// More lines than this are texts of many lines each, which draw faster.
 priv const SET_LINES: u64 = 240
+/// On Linux `ui` draws at most 64 lines of one wrapped text, and nothing of the rest.
+priv const TEXT_LINES: u64 = 48
+
+/// The parts of a long text, each short enough to be one wrapped text of `width`. They break where a line ends when they can.
+fn text_parts(text: str, size: f32, width: f32) -> Vec<str> {
+    // Characters are narrower than this, and words that go to the next line leave room at the end of theirs.
+    let fit = std.num.max(4,(width/(size*0.8)).to_u64())
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n",at) catch { NotFound => text.len() }
+        let need = 1+(end-at)/fit
+        if used+need <= TEXT_LINES { used += need; at = end+1; continue }
+        if at > from { out.push(text[from..at-1].clone()); from = at; used = 0; continue }
+        // One line that is longer than a part.
+        let cut = text.floor_char_boundary(at+(TEXT_LINES-1)*fit)
+        if (try std.text.rfind(text[at..cut]," ")) is .Ok(space) && space > 0 { cut = at+space+1 }
+        out.push(text[at..cut].clone())
+        from = cut
+        at = cut
+    }
+    if from < text.len() { out.push(text[from..].clone()) }
+    out
+}
+
+/// A text of many lines.
+priv fn long_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
+    let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face) })
+    let parts = text_parts(text,t.size,width)
+    v.col(key,ui.Box {}) { mut v => for i in 0..parts.len() { v.text_box("$i",if parts[i] == "" { " " } else { parts[i].clone() },.Fill,.Hug,style) } }
+}
 
 /// A paragraph in one style, `width` wide, line by line.
 fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
-    if text.len() > 24576 { passage(mut v,key,text,t); return }
+    if text.len() > 24576 { long_text(mut v,key,text,t,width); return }
     let spans: Vec<Span> = [Span { text: text.clone() }]
     let lines = set_lines(mut v,spans,[],t,width)
-    if lines.len() > SET_LINES { passage(mut v,key,text,t); return }
+    if lines.len() > SET_LINES { long_text(mut v,key,text,t,width); return }
     let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face), text_trim: .Cap, skip_text_measure: true })
     v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
         for i in 0..lines.len() {
             let words = if lines[i].is_empty() { " " } else { text[lines[i][0].from..lines[i][lines[i].len()-1].to].clone() }
-            v.text_box("$i",words,.Fill,.Fixed { pt: t.height },style)
+            // The space at the end of a line hangs over its edge. In a box without room for it, `ui` cuts the last word on Linux.
+            let end = words.len()
+            while end > 0 && words.byte(end-1) == ' ' { end -= 1 }
+            let wide = std.num.max(if lines[i].is_empty() { 0.0 } else { lines[i][0].width },width+(words.len()-end).to_f32()*t.size*0.7)
+            v.text_box("$i",words,if wide > width { .Fixed { pt: wide } } else { .Fill },.Fixed { pt: t.height },style)
         }
     }
 }
@@ -123,6 +161,12 @@ priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>
         }
     }
     if !row.is_empty() || lines.is_empty() { lines.push(move row) }
+    // Together, words can be a little wider than one by one, and the end of the line would be cut off.
+    if !std.os.macos() {
+        for line in mut lines { for run in mut line { if !run.is_drawn && !spans[run.span].link.starts_with(CITED) {
+            run.width = std.num.max(run.width,v.measure_text(spans[run.span].text[run.from..run.to],spans[run.span].font(t)))
+        } } }
+    }
     lines
 }
 
@@ -144,6 +188,25 @@ priv fn fitting(mut v: ui.View<Msg>, text: str, from: u64, to: u64, font: ui.Fon
         if v.measure_text(text[from..mid],font) <= room { lo = mid } else { hi = mid-1 }
     }
     std.num.max(least,text.floor_char_boundary(lo))
+}
+
+/// Where the lines of a text start and end, without the space after a line.
+fn line_ranges(mut v: ui.View<Msg>, text: str, t: Type, width: f32) -> Vec<(u64,u64)> {
+    let out: Vec<(u64,u64)> = []
+    for line in set_lines(mut v,[Span { text: text.clone() }],[],t,width) {
+        if line.is_empty() { continue }
+        let end = line[line.len()-1].to
+        while end > line[0].from+1 && text.byte(end-1) == ' ' { end -= 1 }
+        out.push((line[0].from,end))
+    }
+    out
+}
+
+/// Lines that stand in the middle. `ui` puts only the first line of a wrapped text there on Linux.
+fn centred_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
+    let lines = line_ranges(mut v,text,t,width)
+    let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face), text_trim: .Cap, text_align: .Some(.Center) })
+    v.col(key,ui.Box { w: .Fixed { pt: width }, min_w: ONE_PARAGRAPH_BARE }) { mut v => for i in 0..lines.len() { v.text_box("$i",text[lines[i].0..lines[i].1],.Fill,.Fixed { pt: t.height },style) } }
 }
 
 /// Text in one or more styles, `width` wide.
@@ -187,8 +250,9 @@ priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: T
     let h = ui.Sizing.Fixed { pt: if chip { t.size+4.0 } else { t.height } }
     if s.link != "" { v.button_box(key,text,w,h,style,link_action(s.link)); return }
     if chip || s.strike {
-        v.stack(key,ui.Box { w, h }) { mut v =>
-            if chip { v.rect("chip",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if s.mention { p.tint(p.accent,0.18) } else { p.code }), radius: 4.0 }) }) }
+        // The colour belongs to the box, so that the mark of a selection is drawn over it.
+        let back = v.style(ui.Style { bg: .Some(if !chip { ui.Color.clear() } else if s.mention { p.tint(p.accent,0.18) } else { p.code }), radius: 4.0 })
+        v.stack(key,ui.Box { w, h, style: back }) { mut v =>
             let plain = v.style(ui.Style { color: .Some(ink), font: s.font(t), text_trim: .Cap, skip_text_measure: true })
             v.text_box("text",text,.Fill,.Fill,plain)
             if s.strike { v.col("line",ui.Box { h: .Fill, justify: .Center }) { mut v => v.rect("ink",ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v,ink) }) } }
@@ -291,8 +355,8 @@ priv fn source_frame(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64,
         hairline(mut v,"line",p)
         v.col("text",ui.Box { pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
             let mono = Type { size: 12.5, height: 19.0, face: ui.FACE_MONO, ink: q.text }
-            if b.kind is .Diff { patch(mut v,q,b.body,mono); return }
-            if b.lines.is_empty() { passage(mut v,"code",b.body,mono); return }
+            if b.kind is .Diff { patch(mut v,q,b.body,mono,how.width-26.0); return }
+            if b.lines.is_empty() { set_text(mut v,"code",b.body,mono,how.width-26.0); return }
             for i in 0..b.lines.len() {
                 v.col_ix(i,ui.Box { min_h: mono.height }) { mut v => if !b.lines[i].is_empty() { flow(s,mut v,q,"line",b.lines[i],mono,how.width-26.0) } }
             }
@@ -301,18 +365,20 @@ priv fn source_frame(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64,
 }
 
 /// The lines of a patch, washed in the colour of what they do.
-fn patch(mut v: ui.View<Msg>, p: Paint, body: str, t: Type) {
+fn patch(mut v: ui.View<Msg>, p: Paint, body: str, t: Type, width: f32) {
     let lines = body.splitn("\n",TINTED_LINES+1)
     for i in 0..std.num.min(lines.len(),TINTED_LINES) {
         let text = lines[i]
         let ink = if text.starts_with("+") { p.green } else if text.starts_with("-") { p.danger } else { p.dim }
-        let whole = text.starts_with("+++") || text.starts_with("---") || text.starts_with("@@")
+        // A removed line can start with dashes too. The names of the files stand one below the other.
+        let old = text.starts_with("--- ") && i+1 < lines.len() && lines[i+1].starts_with("+++ ")
+        let whole = old || text.starts_with("@@") || text.starts_with("+++ ") && i > 0 && lines[i-1].starts_with("--- ")
         let bg = if whole || ink == p.dim { ui.Color.clear() } else { p.tint(ink,if p.dark { 0.14 } else { 0.12 }) }
         v.col_ix(i,ui.Box { style: fill(mut v,bg), min_h: t.height, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
-            passage(mut v,"line",text,Type { ink: if whole { p.dim } else if ink == p.dim { p.text } else { ui.Color.mix_srgb(p.text,ink,0.45) }, ..t })
+            set_text(mut v,"line",text,Type { ink: if whole { p.dim } else if ink == p.dim { p.text } else { ui.Color.mix_srgb(p.text,ink,0.45) }, ..t },width-8.0)
         }
     }
-    if lines.len() > TINTED_LINES { passage(mut v,"rest",lines[TINTED_LINES],t) }
+    if lines.len() > TINTED_LINES { long_text(mut v,"rest",lines[TINTED_LINES],t,width) }
 }
 
 priv const CELL_PAD: f32 = 10.0
@@ -326,20 +392,25 @@ fn table(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, width: f32, t: Type)
     let rows = std.num.min(b.cells.len(),TABLE_ROWS)
     let small = Type { size: 14.0, height: 21.0, ..t }
     let wide: Vec<f32> = []
+    let least: Vec<f32> = []
     for c in 0..count {
         let most: f32 = 32.0
+        let word: f32 = 0.0
         for i in 0..rows {
             if c >= b.cells[i].len() { continue }
             let w: f32 = 1.0
             for span in b.cells[i][c] {
                 if span.math && s.shots.equation(span.text,MathLook { display: false, dark: s.dark }) is .Some(shot) { w += shot.width*small.size/MATH_SIZE; continue }
-                w += v.measure_text(shorten(span.text,400),Span { text: "", bold: span.bold || i == 0, code: span.code || span.math, italic: span.italic }.font(small))
+                let face = Span { text: "", bold: span.bold || i == 0, code: span.code || span.math, italic: span.italic }.font(small)
+                w += v.measure_text(shorten(span.text,400),face)
+                word = std.num.max(word,longest_word(mut v,span.text,face))
             }
             most = std.num.max(most,w)
         }
         wide.push(most+2.0*CELL_PAD)
+        least.push(std.num.min(most,word+1.0)+2.0*CELL_PAD)
     }
-    fit_columns(mut wide,width-2.0)
+    if !fit_words(mut wide,least,width-2.0) { table_records(s,mut v,p,b,rows,small,width); return }
     let frame = v.style(ui.Style { radius: 8.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })
     let head = fill(mut v,p.soft)
     let line = fill(mut v,p.hairline)
@@ -360,6 +431,62 @@ fn table(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, width: f32, t: Type)
         }
     }
     if b.cells.len() > rows { passage(mut v,"rest","${b.cells.len()-rows} more rows",p.small(p.dim)) }
+}
+
+/// A table with more columns than fit: each row stands as a list, with the names of the columns at the left.
+priv fn table_records(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, rows: u64, t: Type, width: f32) {
+    let heads = b.cells[0].clone()
+    let side: f32 = 0.0
+    for head in heads { side = std.num.max(side,natural_width(mut v,head,Type { face: ui.FACE_MEDIUM, ..t })+2.0) }
+    side = std.num.min(side,width*0.4)
+    v.col("records",ui.Box { style: v.style(ui.Style { radius: 8.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>
+        for i in 1..rows {
+            if i > 1 { hairline(mut v,"line-$i",p) }
+            v.col_ix(i,ui.Box { gap: 4.0, pad: ui.Insets.xy(CELL_PAD,8.0) }) { mut v =>
+                for c in 0..b.cells[i].len() {
+                    if b.cells[i][c].is_empty() { continue }
+                    v.row_ix(c,ui.Box { gap: 12.0 }) { mut v =>
+                        v.col("name",ui.Box { w: .Fixed { pt: side } }) { mut v => if c < heads.len() { flow(s,mut v,p,"text",heads[c],Type { face: ui.FACE_MEDIUM, ink: p.dim, ..t },side) } }
+                        v.col("value",ui.Box {}) { mut v => flow(s,mut v,p,"text",b.cells[i][c],t,width-side-12.0-2.0*CELL_PAD-2.0) }
+                    }
+                }
+            }
+        }
+    }
+    if b.cells.len() > rows { passage(mut v,"rest","${b.cells.len()-rows} more rows",p.small(p.dim)) }
+}
+
+/// How wide the longest word is that should stay in one piece.
+fn longest_word(mut v: ui.View<Msg>, text: str, font: ui.Font) -> f32 {
+    let most: f32 = 0.0
+    for word in shorten(text,400).split(" ") { most = std.num.max(most,v.measure_text(word,font)) }
+    std.num.min(most,150.0)
+}
+
+/// Makes the widest columns narrower until all fit in `room`, and none narrower than its `least`. False when that can't be.
+fn fit_words(mut wide: Vec<f32>, least: Vec<f32>, room: f32) -> bool {
+    let sum: f32 = 0.0
+    let floor: f32 = 0.0
+    for i in 0..wide.len() { sum += wide[i]; floor += std.num.min(least[i],wide[i]) }
+    if sum <= room+0.5 { return true }
+    if floor > room { return false }
+    let lo: f32 = 0.0
+    let hi = sum
+    for _ in 0..24 {
+        let cap = (lo+hi)/2.0
+        let total: f32 = 0.0
+        for i in 0..wide.len() { total += std.num.min(wide[i],std.num.max(least[i],cap)) }
+        if total <= room { lo = cap } else { hi = cap }
+    }
+    for i in 0..wide.len() { wide[i] = std.num.min(wide[i],std.num.max(least[i],lo)) }
+    true
+}
+
+/// The size at which `text` fits in `room`, from `most` down to `least`.
+fn fitting_size(mut v: ui.View<Msg>, text: str, face: u8, most: f32, least: f32, room: f32) -> Option<f32> {
+    let size = most
+    while size >= least { if v.measure_text(text,font(size,face)) <= room { return .Some(size) }; size -= 1.0 }
+    .None
 }
 
 fn cell_text(s: State, mut v: ui.View<Msg>, p: Paint, spans: Vec<Span>, side: markdown.Alignment, t: Type, width: f32) {

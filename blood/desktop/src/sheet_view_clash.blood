@@ -34,10 +34,18 @@ fn State.settle_clash(mut s: State, move opened: OpenedSheet) needs { drawing_fo
     let ops = s.sheet.save.waiting.clone()
     let now = s.sheet.file[0].version()
     let is_back = s.sheet.save.base is .Some(base) && s.sheet.file[0].restore(base,mut s.sheet.fonts[0])
-    let fits = is_back && !s.sheet.macros.holds() && ops.all({ op => is_same_around(op,s.sheet.book(),opened.file.book()) })
+    let is_there = is_back && ops.all({ op => is_same_around(op,s.sheet.book(),opened.file.book(),true) })
+    if !is_there {
+        // On top of theirs the change could end up in cells that now belong to something else.
+        let _ = s.sheet.file[0].restore(now,mut s.sheet.fonts[0])
+        s.sheet.save.whole = true
+        s.sheet.notice = "Someone else changed this part of the sheet. Overwrite puts the workbook in its place as you see it here, and Reload shows theirs."
+        return
+    }
+    let fits = !s.sheet.macros.holds() && ops.all({ op => is_same_around(op,s.sheet.book(),opened.file.book(),false) })
     if !fits && !wins {
         let _ = s.sheet.file[0].restore(now,mut s.sheet.fonts[0])
-        s.sheet.notice = "Someone else changed the same part of this sheet. Overwrite puts your change on top of theirs, and Reload shows theirs."
+        s.sheet.notice = "Someone else changed the same cells. Overwrite puts your change on top of theirs, and Reload shows theirs."
         return
     }
     // The other version may have no place for the change, such as a sheet that is gone.
@@ -55,7 +63,7 @@ fn State.settle_clash(mut s: State, move opened: OpenedSheet) needs { drawing_fo
     }
     let _ = opened.file.restore(before,mut opened.fonts)
     // Undo takes back this change first, and then theirs.
-    if is_back { s.sheet.undo_to_base() }
+    s.sheet.undo_to_base()
     let leaving = s.sheet.save.leaving
     let entry = s.sheet.entry
     let pointed = s.sheet.pointed
@@ -79,7 +87,8 @@ priv fn SheetView.undo_to_base(mut v: SheetView) {
 }
 
 /// Whether the cells that an operation changes are where they were, and say what they did when the person changed them.
-priv fn is_same_around(op: str, old: sheet_model.Workbook, new: sheet_model.Workbook) -> bool {
+/// `others` leaves out what these cells say themselves.
+priv fn is_same_around(op: str, old: sheet_model.Workbook, new: sheet_model.Workbook, others: bool) -> bool {
     let whole = std.json.Value.parse(op) catch { std.json.Bad { .. } => return false }
     if !(string(whole,"op") is "set" | "format" | "clear" | "note" | "link") { return false }
     let places: Vec<str> = []
@@ -89,7 +98,7 @@ priv fn is_same_around(op: str, old: sheet_model.Workbook, new: sheet_model.Work
     let budget = MAX_COMPARED
     for place in places {
         let (.Some((a,area)),.Some((b,_))) = (find_place(old,place),find_place(new,place)) else { return false }
-        if !is_same_area(old,a,new,b,area,mut budget) { return false }
+        if !is_same_area(old,a,new,b,area,others,mut budget) { return false }
     }
     true
 }
@@ -104,7 +113,7 @@ priv fn find_place(book: sheet_model.Workbook, place: str) -> Option<(u64,sheet_
 }
 
 /// Compares the rows of the cells, which show whether rows or columns moved, and the titles over them.
-priv fn is_same_area(old: sheet_model.Workbook, a: u64, new: sheet_model.Workbook, b: u64, area: sheet_model.Area, mut budget: u64) -> bool {
+priv fn is_same_area(old: sheet_model.Workbook, a: u64, new: sheet_model.Workbook, b: u64, area: sheet_model.Area, others: bool, mut budget: u64) -> bool {
     let formats = sheet_model.FormatCache.new()
     let (one,two) = (last_cell(old,a),last_cell(new,b))
     let wide = std.num.max(one.col,two.col)
@@ -114,7 +123,10 @@ priv fn is_same_area(old: sheet_model.Workbook, a: u64, new: sheet_model.Workboo
     for row in rows {
         if budget < wide.to_u64()+1 { return false }
         budget -= wide.to_u64()+1
-        for col in 0..wide+1 { if typed_at(old,a,row,col,mut formats) != typed_at(new,b,row,col,mut formats) { return false } }
+        for col in 0..wide+1 {
+            if others && row >= area.top && row <= area.bottom && col >= area.left && col <= area.right { continue }
+            if typed_at(old,a,row,col,mut formats) != typed_at(new,b,row,col,mut formats) { return false }
+        }
     }
     true
 }

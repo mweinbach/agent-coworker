@@ -132,6 +132,8 @@ fn State.show_sample_sheet(mut s: State, installed: [drawing_fonts.Installed]) -
     let again = sheet_fonts(installed)
     let .Ok(file) = try open_sheet_file("/Example/Launch notes/Budget.xlsx",bytes,SAMPLE_CLOCK,mut again) else { return false }
     s.show_workbook("/Example/Launch notes/Budget.xlsx",move file,move again,SAMPLE_CLOCK)
+    s.sheet.undo.clear()
+    s.sheet.save = SheetSave { version: s.sheet.save.version.clone(), ..SheetSave {} }
     s.effects.clear()
     true
 }

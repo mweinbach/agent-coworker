@@ -27,7 +27,7 @@ test "a step that failed says what was tried, and changed nothing" {
     t.add(step)
     assert t.sentence() == "Tried to create outside.txt, 1 failed"
     t.add(step_from(write.replace("output-error","completed")))
-    assert t.sentence() == "Created 2 files, 1 failed"
+    assert t.sentence() == "Created outside.txt, 1 failed"
     assert files_line(1,false) == "Change to 1 file" && files_line(1,true) == "1 file changed" && files_line(3,true) == "3 files changed"
 }
 

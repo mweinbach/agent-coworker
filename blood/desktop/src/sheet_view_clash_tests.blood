@@ -88,7 +88,8 @@ test "a change that crosses one of an agent elsewhere goes on top of it without 
 }
 
 test "a change of the same cell, or of cells that moved, waits for the person" {
-    for op in [r#"{"op":"set","range":"Budget!B2","value":77}"#,r#"{"op":"insert_rows","sheet":"Budget","at":2,"count":1}"#] {
+    // After rows moved, only the whole workbook can go over theirs: the change would land in another row.
+    for (op,moves) in [(r#"{"op":"set","range":"Budget!B2","value":77}"#,false),(r#"{"op":"insert_rows","sheet":"Budget","at":2,"count":1}"#,true)] {
         let s = budget()
         let theirs = s.by_agent(op,"a")?
         let again = s.by_agent(op,"a")?
@@ -100,7 +101,7 @@ test "a change of the same cell, or of cells that moved, waits for the person" {
         s.act(.Sheet(.Do(.Retry)))
         assert s.sheet.save.reading != 0
         s.arrives(move again)
-        assert s.sheet.notice == "" && s.says("B2") == mine && s.sheet.save.busy
+        assert s.sheet.notice == "" && s.says("B2") == mine && s.sheet.save.busy && s.sheet.save.sent_whole == moves
     }
 }
 

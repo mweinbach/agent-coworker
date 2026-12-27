@@ -290,10 +290,10 @@ test "a request about a document with changes goes out once they are saved" {
 test "a request about a word says in which paragraph it is" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let s = fixture("word-editor")
-        assert s.selects("Finch")
+        assert s.selects("Choose Finch")
         let place = s.ask_place()
-        assert place.words == "Finch" && place.at == "Page 1" && place.around.contains("Choose Finch Films")
-        assert s.ask_message().contains("<paragraph>") && place.label() == "Page 1, 5 characters selected"
+        assert place.words == "Choose Finch" && place.at == "Page 1" && place.around.contains("Choose Finch Films")
+        assert s.ask_message().contains("<paragraph>") && place.label() == "Page 1, 12 characters selected"
     }
 }
 

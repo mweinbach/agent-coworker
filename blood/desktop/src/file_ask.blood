@@ -151,7 +151,10 @@ fn State.ask_place(s: State) -> AskPlace {
         out.words = d.session.selected_text()
         if d.is_editable || out.words != "" {
             if d.caret is .Some(caret) { out.at = "Page ${caret.page+1}" }
-            if !out.words.contains("\n") { out.around = d.session.paragraph().replace(doc_files.OBJECT,"") }
+            if !out.words.contains("\n") {
+                out.around = "${d.session.paragraph()}"
+                out.around = out.around.replace(doc_files.OBJECT,"")
+            }
         }
     } else if s.pdf_open() {
         let d: view PdfDoc = s.pdf.doc[0]

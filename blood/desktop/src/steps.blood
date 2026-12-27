@@ -626,7 +626,7 @@ priv fn without_ids(line: str) -> str {
     while (try rest.find("[")) is .Ok(at) {
         let is_id = rest.len() >= at+10 && rest.byte(at+9) == ']' && std.bytes.of_str(rest)[at+1..at+9].all({ b => (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') })
         let end = if is_id { at+10 } else { at+1 }
-        out.push(if is_id { rest[..at].trim_end() } else { rest[..end] })
+        if is_id { out.push(rest[..at].trim_end()) } else { out.push(rest[..end]) }
         rest = rest[end..].clone()
     }
     out.push(rest)

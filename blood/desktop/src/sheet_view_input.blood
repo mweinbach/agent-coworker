@@ -60,6 +60,9 @@ enum SheetDo {
     Note, DeleteNote, Link, Protect, Unprotect, Duplicate, DeleteDrawing, ChartLook, ChartDone, ChartReset, LeaveMacros, Discard,
 }
 
+/// What only follows the pointer or ends a press.
+fn SheetAction.only_follows(a: SheetAction) -> bool { a is .Move { .. } | .Up | .Cancel }
+
 /// What an event on the grid means. The keys only arrive here until the formula bar has the focus back.
 fn sheet_input(move e: ui.InputEvent, busy: bool) -> ui.Reply<Msg> {
     match move e.kind {
@@ -104,7 +107,7 @@ fn sheet_key(key: ui.KeyIn, mods: ui.Mods, entry: CellTyping) -> ui.Reply<Msg> {
 /// Does something in the editor from its window, and gives the focus to where typing goes on.
 fn State.sheet_update(mut s: State, move action: SheetAction, mut cmds: ui.Cmds<Msg>) needs { drawing_fonts.FontFiles } {
     let now = action is .FocusNow
-    if !(action is .Focused(_) | .FocusNow) { s.popup = Popup {} }
+    if !(action is .Focused(_) | .FocusNow) && !action.only_follows() { s.popup = Popup {} }
     s.sheet_action(move action)
     if !s.sheet.focus_on.is_empty() {
         // A field that only now appears can't take the focus before it is drawn.

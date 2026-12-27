@@ -13,7 +13,7 @@ fn edited(
 /// What a file holds, as the fixture has it.
 fn content_words(bytes: [u8], name: str) -> str {
     if !is_text_name(extension_of(name)) {
-        return hash_of(to_text(bytes.to_vec(), name, NOON, going()) catch { Error { message } => return message })
+        return hash_of(sheet_parts.workbook_text((open_as_rust(bytes.to_vec(), name) catch { Error { message } => return message }).book))
     }
     let text = std.bytes.to_str(bytes) catch {
         std.Malformed { .. } => {

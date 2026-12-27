@@ -73,8 +73,15 @@ fn SlideNotes.move_to(mut n: SlideNotes, at: u64, extend: bool) {
     n.follows = true
 }
 
+/// The keys held down with `key` in a text. Outside macOS, Control goes by words with these keys, as Option does on a Mac.
+fn text_mods(key: ui.KeyIn, m: ui.Mods, mac: bool = std.os.macos()) -> ui.Mods {
+    if mac || !(key is .Left | .Right | .Backspace | .Delete) || !(m.cmd || m.ctrl) { return m }
+    ui.Mods { shift: m.shift, opt: true }
+}
+
 /// Keys in the notes. Going up and down needs the lines, so the view does that.
-fn Slides.notes_key(mut d: Slides, key: ui.KeyIn, m: ui.Mods) {
+fn Slides.notes_key(mut d: Slides, key: ui.KeyIn, held: ui.Mods) {
+    let m = text_mods(key,held)
     let far = m.cmd || m.ctrl
     let (from,to) = d.notes.span()
     let at = d.notes.focus
@@ -101,12 +108,18 @@ fn Slides.notes_key(mut d: Slides, key: ui.KeyIn, m: ui.Mods) {
         .Right => d.notes.move_to(if far { para_end } else if m.opt { word_end(text,at) } else if from < to && !m.shift { to } else { char_after(text,at) },m.shift)
         .Up if far => d.notes.move_to(0,m.shift)
         .Down if far => d.notes.move_to(text.len(),m.shift)
-        .Home => d.notes.move_to(para,m.shift)
-        .End => d.notes.move_to(para_end,m.shift)
+        .Home => d.notes.move_to(if far { 0 } else { para },m.shift)
+        .End => d.notes.move_to(if far { text.len() } else { para_end },m.shift)
         .Backspace => if from < to { d.notes.put(from,to,"") } else if at > 0 { d.notes.put(if far { para } else if m.opt { word_start(text,at) } else { char_before(text,at) },at,"") }
         .Delete => if from < to { d.notes.put(from,to,"") } else if at < text.len() { d.notes.put(at,if m.opt { word_end(text,at) } else { char_after(text,at) },"") }
         _ => {}
     }
+}
+
+/// The letters that mean something in the notes with Command or Ctrl.
+priv fn notes_letter(key: ui.KeyIn) -> bool {
+    let own: Vec<u32> = ['z','y','v','a','c','x']
+    own.any { ch => is_char(key,ch) }
 }
 
 fn Slides.notes_press(mut d: Slides, at: u64, clicks: u32, extend: bool) {
@@ -244,7 +257,8 @@ fn notes_view(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
                     return .Send(.Slides(.NotesTo { at: to, extend: e.mods.shift }))
                 }
                 if key is .Tab { return .Pass }
-                if key is .Char { .. } && !(e.mods.cmd || e.mods.ctrl) { return .Pass }
+                // The window has the other letters with Command or Ctrl, such as S to save.
+                if key is .Char { .. } && !((e.mods.cmd || e.mods.ctrl) && notes_letter(key)) { return .Pass }
                 .Send(.Slides(.NotesKey { key, mods: e.mods }))
             }
             _ => .Pass

@@ -129,18 +129,22 @@ fn word_back(text: str, at: u64) -> u64 {
 /// What a key does. `.Pass` leaves it to the window.
 priv fn area_key(key: ui.KeyIn, m: ui.Mods, text: str, l: Layout, t: Typing, one_line: bool) -> ui.Reply<Msg> {
     let cmd = m.cmd || m.ctrl
+    // On a Mac, Option goes by words and Command to the end of the line. Elsewhere Control goes by words.
+    // A hidden text doesn't show where its words are.
+    let whole = cmd && (one_line || std.os.macos())
+    let word = m.opt || cmd
     let row = l.line_of(t.at)
     let (start,end) = l.lines[row]
     let x = l.xs[t.at]
     let to: u64 = match key {
-        .Left => if cmd { start } else if m.opt { word_back(text,t.at) } else if t.at != t.from && !m.shift { std.num.min(t.at,t.from) } else { back(text,t.at) }
-        .Right => if cmd { end } else if m.opt { word_ahead(text,t.at) } else if t.at != t.from && !m.shift { std.num.max(t.at,t.from) } else { ahead(text,t.at) }
+        .Left => if whole { start } else if word { word_back(text,t.at) } else if t.at != t.from && !m.shift { std.num.min(t.at,t.from) } else { back(text,t.at) }
+        .Right => if whole { end } else if word { word_ahead(text,t.at) } else if t.at != t.from && !m.shift { std.num.max(t.at,t.from) } else { ahead(text,t.at) }
         .Up => if cmd || row == 0 { 0 } else { l.place(text,row-1,x) }
         .Down => if cmd || row+1 >= l.lines.len() { text.len() } else { l.place(text,row+1,x) }
         .Home => start
         .End => end
-        .Backspace => return .Send(typed(.Remove(if cmd { start } else if m.opt { word_back(text,t.at) } else { back(text,t.at) })))
-        .Delete => return .Send(typed(.Remove(if cmd { end } else if m.opt { word_ahead(text,t.at) } else { ahead(text,t.at) })))
+        .Backspace => return .Send(typed(.Remove(if whole { start } else if word { word_back(text,t.at) } else { back(text,t.at) })))
+        .Delete => return .Send(typed(.Remove(if whole { end } else if word { word_ahead(text,t.at) } else { ahead(text,t.at) })))
         .Enter => return if one_line || cmd { .Pass } else { .Send(typed(.Insert("\n"))) }
         .Space => return .Send(typed(.Insert(" ")))
         .Char { ch } => {

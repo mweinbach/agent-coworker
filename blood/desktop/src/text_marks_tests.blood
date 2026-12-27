@@ -201,8 +201,8 @@ test "a long line of the message wraps in its box, and the mouse selects over th
     r.settle()
     let body = "Please read the whole report and write down what stands out to you, ".repeat(5)
     r.s.act(.Compose(body.clone()))
-    r.settle()
-    r.settle()
+    // The letters are measured by one drawing, and the lines follow in the next turn.
+    for _ in 0..4 { r.w.invalidate(); r.settle() }
     let starts = r.s.draft_starts(body)
     assert starts.len() > 2 && r.s.draft_text() == body && r.s.following_lines == ""
     assert !r.s.previous_lines.ends_with("\n") && r.s.previous_lines.len() == starts[starts.len()-1]
@@ -237,7 +237,7 @@ test "the keyboard stays with the composer when the first message moves it" {
 
 test "a chat that works goes to the top of the list, below the pinned ones, and a lost message returns to its box" {
     let s = fixture("chat-demo")
-    s.chats = [Chat { id: "p", pinned: true },Chat { id: "a" },Chat { id: "b" }]
+    s.chats = [Chat { id: "p", title: "p", pinned: true },Chat { id: "a", title: "a" },Chat { id: "b", title: "b" }]
     s.active = "a"
     s.running = ""
     s.waiting = false

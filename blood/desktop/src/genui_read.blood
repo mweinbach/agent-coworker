@@ -35,11 +35,28 @@ struct Change { text: str, side: ChangeSide }
 enum ChangeSide { Both, Old, New }
 
 priv const GRID_ROWS: u64 = 200
+/// A table reads this many rows, for its filter, its pages and its CSV. It shows [[GRID_ROWS]] at once.
+priv const ALL_ROWS: u64 = 5000
 priv const GRID_COLUMNS: u64 = 24
 /// Longer texts are compared as a whole.
 priv const COMPARED_WORDS: u64 = 320
 
 struct TreeReader { known: Vec<str> = [], next: u64 = 0, jobs: Vec<PictureJob> = [], drawings: Vec<Block> = [], graphics: Vec<str> = [] }
+
+/// An attribute of JSX has no escapes, so `code="\\frac"` arrives with two backslashes. Where every command has them, one goes.
+fn single_backslashes(tex: str) -> str {
+    let doubled = false
+    let at: u64 = 0
+    while at < tex.len() {
+        if tex.byte(at) != '\\' { at += 1; continue }
+        let from = at
+        while at < tex.len() && tex.byte(at) == '\\' { at += 1 }
+        let command = at < tex.len() && (tex.byte(at) >= 'a' && tex.byte(at) <= 'z' || tex.byte(at) >= 'A' && tex.byte(at) <= 'Z')
+        if (at-from)%2 == 1 { return tex.clone() }
+        if command { doubled = true }
+    }
+    if doubled { tex.replace("\\\\","\\") } else { tex.clone() }
+}
 
 /// A string, a number or a truth value as text.
 fn plain_text(v: std.json.Value) -> str {
@@ -233,10 +250,15 @@ priv fn TreeReader.element(mut r: TreeReader, from: protocol.genui.UiNode) -> No
     match n.tag {
         "Markdown" => { let text = n.first(["content","body","value"]); r.note(mut n,if text == "" { n.text() } else { text }) }
         "Card" => r.note(mut n,n.word("body"))
-        "Callout" => { let text = n.first(["body","message","text"]); r.note(mut n,if text == "" && n.children.is_empty() { n.text() } else { text }) }
+        "Callout" => { let text = n.first(["body","message","text"]); 
+            // Words in bold or in code keep their look.
+            if text == "" && n.children.is_empty() && n.spans.any({ x => x.bold || x.italic || x.code || x.strike || x.link != "" }) { n.note = [Block { kind: .Text, body: n.text(), spans: n.spans.clone() }] }
+            else { r.note(mut n,if text == "" && n.children.is_empty() { n.text() } else { text }) }
+        }
         "Math" => {
             let tex = n.first(["code","formula","value","latex"])
             if tex == "" { tex = n.text() }
+            tex = single_backslashes(tex)
             if tex.trim_view().is_empty() { n.fault = "This formula is empty."; return n }
             n.note = [if n.flag("block",true) { Block { kind: .Math, body: tex.trim() } } else { Block { kind: .Text, body: tex.clone(), spans: [Span { text: tex.trim(), math: true }] } }]
             r.drawings.push(n.note[0].clone())
@@ -313,7 +335,15 @@ priv fn number_in(text: str) -> (Option<f64>,str) {
     let unit = clean[end..].trim()
     if unit.len() > 12 { return (.None,"") }
     let x = std.num.parse_f64(clean[..end]) ?? return (.None,"")
-    if x.is_finite() { (.Some(x),unit) } else { (.None,"") }
+    if !x.is_finite() { return (.None,"") }
+    // "900 ms" comes before "1.2 s", and "$900K" before "$1.2M".
+    let (scale,base): (f64,str) = match unit {
+        "k" | "K" => (1e3,""), "M" => (1e6,""), "B" if !clean.contains(" ") => (1e9,""), "T" => (1e12,"")
+        "KB" | "kB" => (1e3,"B"), "MB" => (1e6,"B"), "GB" => (1e9,"B"), "TB" => (1e12,"B")
+        "µs" | "us" => (1e-6,"s"), "ms" => (1e-3,"s")
+        _ => return (.Some(x),unit)
+    }
+    (.Some(x*scale),base)
 }
 
 priv fn cell_words(v: std.json.Value) -> str {
@@ -360,7 +390,7 @@ priv fn read_grid(mut n: Node) {
             width: if width > 0.0 { std.num.clamp(width,48.0,480.0).to_f32() } else { 0.0 }, least: if least > 0.0 { std.num.clamp(least,48.0,480.0).to_f32() } else { 0.0 },
         })
     }
-    let from = n.items(if n.has("rows") { "rows" } else { "data" },GRID_ROWS)
+    let from = n.items(if n.has("rows") { "rows" } else { "data" },ALL_ROWS)
     if heads.is_empty() && !from.is_empty() && from[0] is .Object { keys, .. } {
         for i in 0..keys.len() { if !keys[i].starts_with("_") && heads.len() < GRID_COLUMNS { heads.push(GridHead { key: keys[i].clone(), label: keys[i].clone(), sorts }) } }
     }

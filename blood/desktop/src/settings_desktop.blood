@@ -8,23 +8,9 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     setting(mut v,p,"icon",Setting { title: "Show quick chat icon", first: true,
         about: "Keep the compact popup available from the macOS menu bar or Windows/Linux system tray.",
-        meta: if o.icon_on && s.chrome.no_tray { "This desktop has no system tray. The icon appears once it gets one." } else { "" } }) { mut v => switch(mut v,p,"icon","Show quick chat icon",o.icon_on,.Set(.TrayIcon)) }
-    setting(mut v,p,"shortcut-on",Setting { title: "Enable global shortcut", about: "Shortcut: ${chord_label(o.shortcut)}" }) { mut v =>
-        switch(mut v,p,"shortcut","Enable quick chat shortcut",o.shortcut_on,.Set(.Shortcut(.Toggle)))
-    }
-    hairline(mut v,"record-line",p)
-    v.col("record",ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0,16.0) }) { mut v =>
-        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
-            page_text(mut v,"title","Change shortcut",p.text)
-            page_text(mut v,"about","Global accelerator registered for summoning the Quick Chat window.",p.dim)
-        }
-        v.row("box",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            shortcut_box(s,mut v,p,if v.vp().w < 560.0 { 180.0 } else { 260.0 })
-            press(mut v,p,"usual","","Use default",.Soft,o.shortcut != USUAL_CHORD,.Set(.Shortcut(.Usual)))
-            press(mut v,p,"clear","","Clear",.Quiet,o.shortcut != "",.Set(.Shortcut(.Clear)))
-        }
-        page_text(mut v,"help","Click the recorder and press a modifier combination. Press Escape to cancel or Backspace to clear.",p.dim)
-        if s.pages.shortcut.problem != "" { notice(mut v,p,"problem",.Bad,s.pages.shortcut.problem) { mut v => nothing(mut v) } }
+        meta: if !s.flag("menuBar") { "Menu bar / tray is off in Experiments, so no icon shows." } else if o.icon_on && s.chrome.no_tray { "This desktop has no system tray. The icon appears once it gets one." } else { "" } }) { mut v => switch(mut v,p,"icon","Show quick chat icon",o.icon_on,.Set(.TrayIcon)) }
+    if has_global_shortcuts() { shortcut_part(s,mut v,p) } else {
+        setting(mut v,p,"no-shortcut",Setting { title: "Global shortcut", about: "Cowork can't set one on Linux. In your desktop's keyboard settings, add a shortcut that runs this command.", meta: "cowork-desktop --quick-chat" }) { mut v => nothing(mut v) }
     }
 
     section_header(mut v,p,"look","Appearance & motion","Customize window appearance, accent palette, contrast, and motion across desktop surfaces.",28.0) { mut v => nothing(mut v) }
@@ -41,8 +27,8 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     setting(mut v,p,"side",Setting { title: "Show sidebar", about: "The same as ${if std.os.macos() { "⌘ B" } else { "Ctrl+B" }}." }) { mut v => switch(mut v,p,"side","Show sidebar",s.side,.Sidebar) }
 
     section_header(mut v,p,"optional","Optional features","",28.0) { mut v => nothing(mut v) }
-    let busy = s.preview.dirty
-    setting(mut v,p,"canvas",Setting { title: "Canvas", about: "Edit documents alongside your conversation.", first: true,
+    let busy = s.pending_file_changes()
+    setting(mut v,p,"canvas",Setting { title: "Canvas", about: "Edit documents alongside your conversation. Without it, they open in the whole window.", first: true,
         meta: if busy { "Save or discard your Canvas changes before turning it off." } else { "" } }) { mut v =>
         limited_switch(mut v,p,"canvas","Canvas",Flip { on: s.flag("canvas"), can: !busy },.Set(.Flag("canvas")))
     }
@@ -62,6 +48,27 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     section_header(mut v,p,"alerts","Notifications","An alert when a turn finishes while another screen is open. It leaves out the message, the project and the title.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"notify",Setting { title: "Turn alerts", first: true }) { mut v => switch(mut v,p,"notify","Turn alerts",s.notify,.Notifications) }
     if s.notify { setting(mut v,p,"test",Setting { title: "Try it" }) { mut v => press(mut v,p,"test","","Send a test",.Soft,true,.TestNotification) } }
+}
+
+priv fn shortcut_part(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let o = s.pages.options
+    setting(mut v,p,"shortcut-on",Setting { title: "Enable global shortcut", about: "Shortcut: ${chord_label(o.shortcut)}" }) { mut v =>
+        switch(mut v,p,"shortcut","Enable quick chat shortcut",o.shortcut_on,.Set(.Shortcut(.Toggle)))
+    }
+    hairline(mut v,"record-line",p)
+    v.col("record",ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0,16.0) }) { mut v =>
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            page_text(mut v,"title","Change shortcut",p.text)
+            page_text(mut v,"about","Global accelerator registered for summoning the Quick Chat window.",p.dim)
+        }
+        v.row("box",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            shortcut_box(s,mut v,p,if v.vp().w < 560.0 { 180.0 } else { 260.0 })
+            press(mut v,p,"usual","","Use default",.Soft,o.shortcut != USUAL_CHORD,.Set(.Shortcut(.Usual)))
+            press(mut v,p,"clear","","Clear",.Quiet,o.shortcut != "",.Set(.Shortcut(.Clear)))
+        }
+        page_text(mut v,"help","Click the recorder and press a modifier combination. Press Escape to cancel or Backspace to clear.",p.dim)
+        if s.pages.shortcut.problem != "" { notice(mut v,p,"problem",.Bad,s.pages.shortcut.problem) { mut v => nothing(mut v) } }
+    }
 }
 
 /// The colours as dots, and their names.
@@ -114,9 +121,9 @@ fn State.desktop_page_scene(mut s: State, name: str) -> bool {
         _ => .Desktop
     }
     match name {
-        "settings-desktop-shortcut" => { s.pages.shortcut = Recorder { on: true, problem: "Add ⌘, ⌃ or ⌥ to the shortcut." }; s.pages.options.shortcut_on = true }
+        "settings-desktop-shortcut" => { s.pages.shortcut = Recorder { on: true, problem: NO_MODIFIER }; s.pages.options.shortcut_on = true }
         "settings-privacy-traces" => { s.pages.options.channels = [.Traces,.Crashes]; s.act(ask_for_payloads()) }
-        "settings-experiments" => s.pages.options.flags.insert("workflows",true)
+        "settings-experiments" => s.pages.options.flags.insert("workflows",false)
         "settings-list" => s.pages.list_open = true
         _ => {}
     }

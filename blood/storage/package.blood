@@ -11,5 +11,5 @@ Package {
         Dep { name: "protocol" }
         Dep { name: "wire" }
     ]
-    test_caps: [.Env]
+    test_caps: [.Net, .Tty, .Scheduler, .Env]
 }

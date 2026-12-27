@@ -9,6 +9,11 @@
     "icon": "./assets/icon.png",
     "assetBundlePatterns": ["**/*"],
     "ios": {
+      "icon": {
+        "light": "./assets/icon.png",
+        "dark": "./assets/icon-dark.png",
+        "tinted": "./assets/icon-tinted.png"
+      },
       "supportsTablet": true,
       "bundleIdentifier": "co.weinbach.cowork.mobile",
       "infoPlist": {
@@ -37,7 +42,8 @@
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#171d13"
+        "monochromeImage": "./assets/adaptive-icon-mono.png",
+        "backgroundColor": "#d39261"
       },
       "permissions": ["android.permission.CAMERA"]
     },
@@ -53,7 +59,7 @@
         "expo-splash-screen",
         {
           "backgroundColor": "#171d13",
-          "image": "./assets/icon.png",
+          "image": "./assets/splash-icon.png",
           "resizeMode": "contain"
         }
       ]

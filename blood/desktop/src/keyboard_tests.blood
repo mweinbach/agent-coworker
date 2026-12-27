@@ -135,7 +135,7 @@ test "every field has a name for a screen reader" {
         for name in ["default","settings-desktop","slides-motion","sheet-editor"] {
             let s = fixture(name)
             let a = Walk.new(mut s)
-            for m in a.w.slab.v.decl.marks { if m.field_label is .Some((_,n)) { assert n > 0u32 } }
+            assert !a.w.slab.v.decl.marks.any({ m => if m.field_label is .Some((_,n)) { n == 0u32 } else { false } })
         }
     }
 }

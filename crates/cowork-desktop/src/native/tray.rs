@@ -54,28 +54,40 @@ fn desired_quick_chat_accelerator(enabled: bool, accelerator: &str) -> Option<St
     (enabled && !accelerator.is_empty()).then(|| accelerator.to_string())
 }
 
+/// The logo of the app in one color, as straight RGBA: a desk from above with somebody on either side.
+/// The straight edges fall on whole pixels, or the gaps blur at these sizes (18x18 on macOS, 16x16 elsewhere).
 fn build_tray_bitmap_rgba(size: usize) -> Vec<u8> {
-    // Simple high-contrast geometric glyph so tray backends have valid straight-RGBA pixels
-    // (18x18 template mask on macOS, 16x16 on Linux/Windows) without runtime asset deps.
-    let mut rgba = vec![0u8; size * size * 4];
-    let margin = 2usize.min(size / 4);
-    let max_coord = size.saturating_sub(1 + margin);
-    let inner_min = size / 3;
-    let inner_max = size.saturating_sub(1 + inner_min);
-    for y in 0..size {
-        for x in 0..size {
-            let in_outer = (margin..=max_coord).contains(&x) && (margin..=max_coord).contains(&y);
-            let border =
-                in_outer && (x == margin || x == max_coord || y == margin || y == max_coord);
-            let inner =
-                (inner_min..=inner_max).contains(&x) && (inner_min..=inner_max).contains(&y);
-            if border || inner {
-                let idx = (y * size + x) * 4;
-                rgba[idx] = 240;
-                rgba[idx + 1] = 240;
-                rgba[idx + 2] = 245;
-                rgba[idx + 3] = 255;
-            }
+    const STEPS: usize = 4;
+    let gap = if size < 27 { 1 } else { (size + 9) / 18 };
+    let mut thick = (size + 4) / 9 * 2;
+    thick += (size - thick) % 2;
+    let (side, edge) = (size as f32, gap as f32);
+    let top = ((size - thick) / 2) as f32;
+    let low = top + thick as f32;
+    let radius = (side - 2.0 * edge) / 4.0;
+    let covers = |x: f32, y: f32| {
+        let desk = (edge..=side - edge).contains(&x) && (top..=low).contains(&y);
+        let half = if y <= top - edge {
+            Some((x - edge - radius, y - top + edge))
+        } else if y >= low + edge {
+            Some((x - side + edge + radius, y - low - edge))
+        } else {
+            None
+        };
+        desk || half.is_some_and(|(dx, dy)| dx * dx + dy * dy <= radius * radius)
+    };
+
+    let mut rgba = Vec::with_capacity(size * size * 4);
+    for py in 0..size {
+        for px in 0..size {
+            let hits = (0..STEPS * STEPS)
+                .filter(|i| {
+                    let part = |at: usize| (at as f32 + 0.5) / STEPS as f32;
+                    covers(px as f32 + part(i % STEPS), py as f32 + part(i / STEPS))
+                })
+                .count();
+            let alpha = (hits * 255 / (STEPS * STEPS)) as u8;
+            rgba.extend_from_slice(&[240, 240, 245, alpha]);
         }
     }
     rgba

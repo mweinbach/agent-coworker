@@ -18,6 +18,7 @@ fn restore_step(guard: str, from: str, to: str) needs { std.sys.Fs } fails { pro
     std.sys.Fs.rename(config.join(guard,from),config.join(guard,to)) catch { _ => fail invalid("Could not record how far the restore is.") }
 }
 
+@derive(Copy)
 priv enum RestoreEnd { Back, Forward, Tidy }
 
 /// How to end it. Nothing for a folder that isn't from here, or whose names somebody has used again.
@@ -68,13 +69,14 @@ fn finish_restores(cwd: str) -> str needs { ManagementFiles } fails { protocol.F
 /// The same at launch. Without the lock, or when something is in the way, the project stays as it is.
 pub fn finish_cut_off_restores(home: Home) -> str needs { Disk, tool_files.FileSys } {
     provide { tool_core.NoHost } {
+        // A folder that can't have backups has no restore either. Most others have none, and need no lock.
+        let .Ok((_,locks)) = try backup_locations(home) else { return "" }
+        let .Ok(names) = try managed_names(home.cwd,home.cwd,MAX_BACKUP_ITEMS+16) else { return "" }
+        if !names.any({ n => backup_recovery(n) }) { return "" }
         try {
-            let (_,locks) = backup_locations(home)?
-            // Most projects have none, and need no lock.
-            if !managed_names(home.cwd,home.cwd,MAX_BACKUP_ITEMS+16)?.any({ n => backup_recovery(n) }) { return "" }
             let lock = config.FileLock.acquire(home.cwd,locks,config.FileLockOptions {}) catch { _ => fail busy() }
             defer config.FileLock.release(move lock)
             finish_restores(home.cwd)?
-        } catch { protocol.Fault { .. } => "" }
+        } catch { protocol.Fault { message, .. } => "Restoring a backup of ${home.cwd} was cut off, and could not be finished: $message" }
     }
 }

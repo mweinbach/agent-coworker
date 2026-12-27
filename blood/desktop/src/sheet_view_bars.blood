@@ -41,8 +41,9 @@ priv fn tool_gap(mut v: ui.View<Msg>, key: str) { v.spacer(key,.Fixed { pt: 8.0 
 /// A button for a colour, with the one of the cell below its icon.
 priv fn color_tool(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, now: Option<ui.Color>, card: Card, usable: bool) {
     v.stack("$key-place",ui.Box.fixed(SHEET_TOOL,SHEET_TOOL)) { mut v =>
-        sheet_tool(mut v,p,key,name,label,ToolLook { on: s.popup.key == key, usable },.Popup(.Close))
-        if usable { opens_popup(mut v) { at => Popup { key: key.clone(), at, card, width: SWATCHES_WIDE } } }
+        sheet_tool_with(mut v,p,key,name,label,ToolLook { on: s.popup.key == key, usable },.Popup(.Close)) { mut v =>
+            opens_popup(mut v) { at => Popup { key: key.clone(), at, card, width: SWATCHES_WIDE } }
+        }
         if now is .Some(ink) {
             v.col("mark",ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
                 v.decorative()

@@ -143,8 +143,14 @@ fn tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, word
     opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } }
 }
 
-/// A square tool. Without a message, it waits for [[opens_popup]].
+/// A square tool.
 fn tool_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg) {
+    tool_glyph_with(mut v,p,key,name,label,on,move msg) { mut _ => () }
+}
+
+/// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.
+@inline
+priv fn tool_glyph_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg, extra: |mut ui.View<Msg>| -> ()) {
     let style = v.style(ui.Style {
         bg: .Some(if on { p.select } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0,
         font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
@@ -152,6 +158,7 @@ fn tool_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on
     v.stack(key,ui.Box.fixed(28.0,TOOL)) { mut v =>
         v.button_box("action",label,.Fill,.Fill,style,move msg)
         v.describe(if on { ui.SELECTED } else { 0u8 },"")
+        extra(mut v)
         v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
             symbol(mut v,"icon",name,16.0,p.text)
@@ -170,10 +177,11 @@ priv fn tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on:
     if ready { tool_glyph(mut v,p,key,name,label,on,move msg) } else { tool_off(mut v,p,key,name) }
 }
 
-/// A square tool for [[opens_popup]]. Returns whether it is ready for that.
-priv fn tool_opens(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, ready: bool) -> bool {
-    tool(mut v,p,key,name,label,s.popup.key == key,ready,.Popup(.Close))
-    ready
+/// A square tool that opens a popup.
+@inline
+fn tool_opens(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, ready: bool, make: |ui.Rect| -> Popup) {
+    if !ready { tool_off(mut v,p,key,name); return }
+    tool_glyph_with(mut v,p,key,name,label,s.popup.key == key,.Popup(.Close)) { mut v => opens_popup(mut v) { at => make(at) } }
 }
 
 priv fn swatch_popup(key: str, at: ui.Rect, card: SlidesCard) -> Popup { Popup { key: key.clone(), at, card: .Slides(card), width: 234.0 } }
@@ -201,8 +209,8 @@ priv fn slides_toolbar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
             tool(mut v,p,"bold","bold","Bold",words && d.is_on("bold"),words,.Slides(.Toggle("bold")))
             tool(mut v,p,"italic","italic","Italic",words && d.is_on("italic"),words,.Slides(.Toggle("italic")))
             tool(mut v,p,"underline","underline","Underline",words && d.is_on("underline"),words,.Slides(.Toggle("underline")))
-            if tool_opens(mut v,p,s,"text-color","slides-text-color","Text color",words) { opens_popup(mut v) { at => swatch_popup("text-color",at,.Text) } }
-            if tool_opens(mut v,p,s,"align",d.align_icon(),"Paragraph",words) { opens_popup(mut v) { at => Popup { key: "align", at, items: d.align_menu() } } }
+            tool_opens(mut v,p,s,"text-color","slides-text-color","Text color",words) { at => swatch_popup("text-color",at,.Text) }
+            tool_opens(mut v,p,s,"align",d.align_icon(),"Paragraph",words) { at => Popup { key: "align", at, items: d.align_menu() } }
             if short < 3 { tool_rule(mut v,p,"rule-3"); shape_tools(s,mut v,p,if short == 1 { 2 } else { 3 }) }
             if short == 0 { v.space(); show_tools(d,mut v,p) }
         }
@@ -219,14 +227,14 @@ priv fn slides_toolbar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
 priv fn shape_tools(s: State, mut v: ui.View<Msg>, p: Paint, count: u64) {
     let d: view Slides = s.slides
     let shapes = !d.selected.is_empty()
-    if tool_opens(mut v,p,s,"fill","slides-fill",if shapes { "Fill" } else { "Slide background" },d.has_slide()) { opens_popup(mut v) { at => swatch_popup("fill",at,.Fill) } }
-    if tool_opens(mut v,p,s,"line","slides-outline","Outline",shapes) { opens_popup(mut v) { at => swatch_popup("line",at,.Line) } }
+    tool_opens(mut v,p,s,"fill","slides-fill",if shapes { "Fill" } else { "Slide background" },d.has_slide()) { at => swatch_popup("fill",at,.Fill) }
+    tool_opens(mut v,p,s,"line","slides-outline","Outline",shapes) { at => swatch_popup("line",at,.Line) }
     if count > 2 { arrange_tool(s,mut v,p) }
 }
 
 priv fn arrange_tool(s: State, mut v: ui.View<Msg>, p: Paint) {
     let d: view Slides = s.slides
-    if tool_opens(mut v,p,s,"arrange","slides-layers","Arrange",!d.selected.is_empty()) { opens_popup(mut v) { at => Popup { key: "arrange", at, items: d.arrange_menu() } } }
+    tool_opens(mut v,p,s,"arrange","slides-layers","Arrange",!d.selected.is_empty()) { at => Popup { key: "arrange", at, items: d.arrange_menu() } }
 }
 
 priv fn show_tools(d: Slides, mut v: ui.View<Msg>, p: Paint) {

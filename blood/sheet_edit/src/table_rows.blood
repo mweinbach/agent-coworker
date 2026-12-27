@@ -167,6 +167,34 @@ fn Editor.fill_rows(mut e: Editor, sheet: u64, table: TableFile, new: sheet_mode
     }
 }
 
+/// Rows that were inserted between those of a table get the formulas of its columns, as in Excel: the one that the table names
+/// for a column, or else the one that the rows above and below them share.
+fn Editor.fill_inserted(mut e: Editor, sheet: u64, first: u32, count: u32) fails { Error } {
+    let inside: Vec<TableFile> = []
+    for table in e.tables(sheet)? {
+        let data = table.data() ?? continue
+        if data.top <= first && first + count <= data.bottom { inside.push(table.clone()) }
+    }
+    for table in inside {
+        let formulas = e.formulas_of_columns(table)?
+        let top = table.area.top + table.header_rows
+        let below = first + count
+        for col in table.area.left..=table.area.right {
+            if e.formula_area_at(sheet, below, col)?.is_some() { continue }
+            let .Formula(own) = e.content_of(sheet, below, col, .Formula)? else { continue }
+            let known = sheet_formulas.from_file(formulas.get_cloned((col - table.area.left).to_u64()) ?? "")
+            let is_shared = if !known.is_empty() { sheet_formulas.copy_shift(known, below.to_i64() - top.to_i64(), 0) == own } else {
+                first > top && e.formula_area_at(sheet, first - 1, col)?.is_none() && match e.content_of(sheet, first - 1, col, .Formula)? {
+                    .Formula(above) => sheet_formulas.copy_shift(above, count.to_i64() + 1, 0) == own
+                    _ => false
+                }
+            }
+            if !is_shared { continue }
+            for row in first..below { e.set_cell(sheet, row, col, .Formula(sheet_formulas.copy_shift(own, row.to_i64() - below.to_i64(), 0)))? }
+        }
+    }
+}
+
 // What covers a table
 
 /// The rows of a table with data, before and after it got more of them. What covers all of them grows too.

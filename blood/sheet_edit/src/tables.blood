@@ -260,7 +260,7 @@ fn Editor.change_table(mut e: Editor, op: TableChange) -> str fails { Error } {
         table = e.find_table(op.name)?.1
     }
     if op.filter_button is .Some(shows) { e.show_table_filter(sheet, table, shows)? }
-    if op.totals is .Some(shows) { e.show_totals(sheet, table, shows)? }
+    if op.totals is .Some(shows) { e.show_totals(sheet, table, shows, if op.column_totals.is_some() { .Label } else { .LabelAndLast })? }
     if op.column_totals is .Some(columns) {
         let wanted: Vec<(str, Total)> = []
         for own in columns { wanted.push((own.column.clone(), read_total(own.total))) }
@@ -366,7 +366,15 @@ fn Editor.show_header(mut e: Editor, sheet: u64, table: TableFile, shows: bool) 
 
 // Totals
 
-fn Editor.show_totals(mut e: Editor, sheet: u64, table: TableFile, shows: bool) fails { Error } {
+/// What a new row of totals starts with.
+@derive(Copy, Eq)
+enum FirstTotals {
+    /// Only the word in the first column, as the caller says which columns get a total.
+    Label
+    LabelAndLast
+}
+
+fn Editor.show_totals(mut e: Editor, sheet: u64, table: TableFile, shows: bool, first: FirstTotals) fails { Error } {
     if (table.totals_rows > 0) == shows { return }
     let area = table.area
     if !shows {
@@ -407,10 +415,13 @@ fn Editor.show_totals(mut e: Editor, sheet: u64, table: TableFile, shows: bool) 
         // Excel starts with a total of the last column.
         wanted.clear()
         wanted.push((table.columns[0].clone(), .Label("Total")))
-        if table.columns.len() > 1 {
+        if table.columns.len() > 1 && first == .LabelAndLast {
             let value = e.content_of(sheet, area.bottom, area.right, .Value)?
             let is_number = false
             if value is .Value(own) { if own is .Number(_) { is_number = true } }
+            // The sum of dates means nothing.
+            let style = e.style_of(sheet, area.bottom, area.right)?
+            if e.has_dates(style) { is_number = false }
             wanted.push((table.columns[table.columns.len() - 1].clone(), read_total(if is_number { "sum" } else { "count" })))
         }
     }
@@ -467,6 +478,9 @@ fn write_total(mut x: office_files.Xml, place: u64, label: Option<str>, function
     x.set_text(item, text)
     x.insert_ordered(column, item, ["calculatedColumnFormula", "totalsRowFormula", "xmlColumnPr"])
 }
+
+/// Whether a style shows numbers as dates or times.
+fn Editor.has_dates(e: Editor, style: u32) -> bool { sheet_model.NumberFormat.parse(e.book.style(style).number_format).is_date() }
 
 // Columns
 
@@ -525,6 +539,8 @@ fn Editor.add_table_column(mut e: Editor, op: NewTableColumn) -> str fails { Err
     let model = if col > old.left { col - 1 } else { col + 1 }
     for row in old.top..=old.bottom {
         let style = e.style_of(sheet, row, model)?
+        // Next to dates, the results of a formula would look like dates of 1901.
+        if row >= old.top + table.header_rows && e.has_dates(style) { style = e.with_format(style, "General")? }
         if style != 0 { e.set_style(sheet, row, col, style)? }
     }
     let text = ""

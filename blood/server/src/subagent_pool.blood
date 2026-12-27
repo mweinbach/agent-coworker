@@ -1,7 +1,8 @@
 /// Rust keeps a controller per thread. This server has a single bounded scheduler for the
 /// lifetime of the workspace. A job owns its revision, cancel signal and approval route.
 /// Nothing from a model ever supplies a socket owner. Background turns outlive their
-/// parent's model step. Disconnect revokes the socket's decision rights immediately. Turns
+/// parent's model step. Disconnect revokes the socket's decision rights immediately. The next
+/// window that watches the chat takes its agents over. Turns
 /// that a person started are in `user_turns.blood`.
 namespace server
 
@@ -13,6 +14,8 @@ priv const MAX_JOBS: u64 = 64
 priv const MAX_PENDING: u64 = 16
 priv const MAX_FRAMES: u64 = 96
 priv const OWNER_BYTES: u64 = 4_194_304
+/// How much more room there is for what a client can't read again, such as the state of an agent.
+priv const SPARE_ROOM: u64 = 4
 
 struct AgentTicket {
     parent: str,
@@ -31,8 +34,17 @@ priv struct PendingInput { message: str, owner: str }
 
 priv struct AgentQuestion {
     id: str,
-    frame: Option<str>,
+    frame: str,
+    /// The owner has it. A new owner gets it again.
+    sent: bool = false,
     answer: Option<Result<std.json.Value,str>> = .None,
+}
+
+/// The question as it is for a client that hasn't seen it. One with an answer stays as it is.
+fn unsent(q: AgentQuestion) -> AgentQuestion {
+    let next = q.clone()
+    next.sent = q.answer.is_some()
+    next
 }
 
 priv struct ActiveAgent {
@@ -99,7 +111,9 @@ fn AgentState.capacity(q: AgentState) fails { protocol.Fault } {
 /// the transcript in the work list. No provider or decision holds this mutex.
 fn AgentState.enqueue(mut q: AgentState, work: harness.Job, owner: str, parent: str, root: bool) {
     let id = work.record.session_id.clone()
-    q.active.insert(id.clone(),ActiveAgent { owner: owner.clone(), parent: parent.clone(), turn: work.id.clone(), root })
+    // Started for a window that went. The next one may take it over like its parent.
+    let owner_gone = owner == "" && q.active.get_view(parent) is .Some(p) && p.owner_gone
+    q.active.insert(id.clone(),ActiveAgent { owner: owner.clone(), parent: parent.clone(), turn: work.id.clone(), root, owner_gone })
     q.work.push(AgentTicket { parent: parent.clone(), agent: id, turn: work.id.clone(), message: work.message.clone(),
         root, workspace: .Some(work.record.data.working_directory.clone()) })
 }
@@ -243,11 +257,53 @@ fn agent_owner(ticket: AgentTicket) -> str needs { AgentPool } {
     }
 }
 
-fn AgentState.tell(mut q: AgentState, peer: str, frame: str) -> bool {
+/// Who has the running turn of `agent` now, or `first` if it has none.
+fn owner_now(agent: str, first: str) -> str needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q => if q.active.get_view(agent) is .Some(a) { a.owner.clone() } else { first.clone() } }
+}
+
+/// `peer` takes over what belonged to a window that went, for the chats in `watched`. It gets their open questions.
+fn AgentState.adopt(mut q: AgentState, peer: str, watched: [str]) {
+    if peer.is_empty() || watched.is_empty() { return }
+    for key in q.active.keys_cloned() {
+        let .Some(a) = q.active.get_view(key) else { continue }
+        if !a.owner_gone || a.owner != "" || !watched.any({ w => w == (if a.root { key } else { a.parent }) }) { continue }
+        if is_phone(peer) && a.question is .Some(open) && is_secret_ask(open.id) { continue }
+        let .Some(mine) = q.active.remove(key) else { continue }
+        mine.owner = peer.clone()
+        mine.owner_gone = false
+        for p in mut mine.pending { if p.owner == "" { p.owner = peer.clone() } }
+        q.active.insert(key.clone(),move mine)
+    }
+}
+
+/// The user opened `thread` again, and a client forgets the questions of a chat that it leaves.
+fn AgentState.ask_again(mut q: AgentState, peer: str, thread: str) {
+    if peer.is_empty() { return }
+    for key in q.active.keys_cloned() {
+        let .Some(a) = q.active.get_view(key) else { continue }
+        if a.owner != peer || a.question.is_none() || (if a.root { key } else { a.parent }) != thread { continue }
+        let .Some(mine) = q.active.remove(key) else { continue }
+        if mine.question is .Some(open) { mine.question = .Some(unsent(open)) }
+        q.active.insert(key.clone(),move mine)
+    }
+}
+
+fn ask_agents_again(peer: str, thread: str) needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q => q.ask_again(peer,thread) }
+}
+
+/// A client that reads too slowly misses pieces of a transcript, which it can read again. An agent never stops for that.
+fn AgentState.tell(mut q: AgentState, peer: str, frame: str, piece: bool = false) -> bool {
     if peer.is_empty() { return true }
     if !q.events.contains(peer) && q.events.len() >= 128 { return false }
     let mail = q.events.remove(peer) ?? AgentMail {}
-    let room = mail.frames.len() < MAX_FRAMES && frame.len() <= OWNER_BYTES - mail.used
+    let more: u64 = if piece { 1 } else { SPARE_ROOM }
+    let room = mail.frames.len() < MAX_FRAMES*more && frame.len() <= (OWNER_BYTES*more).saturating_sub(mail.used)
     if room {
         mail.used += frame.len()
         mail.frames.push(frame.clone())
@@ -256,14 +312,16 @@ fn AgentState.tell(mut q: AgentState, peer: str, frame: str) -> bool {
     room
 }
 
-fn notify_agent_peer(ticket: AgentTicket, data: str) -> bool needs { AgentPool } {
+/// False when the turn isn't the agent's any more. `piece` is whether it is a part of the transcript.
+fn notify_agent_peer(ticket: AgentTicket, data: str, piece: bool = false) -> bool needs { AgentPool } {
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)
     shared.with_mutex { mut q =>
         let .Some(a) = q.active.get_view(ticket.agent) else { return false }
         if a.turn != ticket.turn { return false }
         let recipient = a.owner.clone()
-        q.tell(recipient,data)
+        let _ = q.tell(recipient,data,piece)
+        true
     }
 }
 
@@ -293,6 +351,10 @@ fn agent_done(home: harness.Home, ticket: AgentTicket) -> Option<AgentTicket> ne
             a.question = .None
             q.active.insert(ticket.agent.clone(),move a)
             return .Some(AgentTicket { agent: ticket.agent.clone(), parent: ticket.parent.clone(), turn: job.id.clone(), message: job.message.clone(), workspace: ticket.workspace.clone() })
+        }
+        // Whoever closed it, such as a workflow that was stopped, may not have waited for the end.
+        if a.closing && !status.busy {
+            status = harness.set_child_closed(home,protocol.ThreadIdAgentIdParams { thread_id: ticket.parent.clone(), agent_id: ticket.agent.clone() },true)?
         }
         let _ = q.tell(a.owner,status_frame(ticket.parent,status))
         .None

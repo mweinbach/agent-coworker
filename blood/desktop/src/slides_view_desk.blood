@@ -58,8 +58,8 @@ enum SlideAsk {
     Draw { want: DrawWant },
     Thumb { slide: str, number: u64, width: u64 },
     Save { name: str },
-    /// The file as another program left it.
-    Renew { bytes: Vec<u8> },
+    /// The file as another program or an agent left it. Changes of the same `turn` undo together.
+    Renew { bytes: Vec<u8>, at: DeckPlace, turn: str },
     /// The user wants to edit what its author marked as final or protected.
     Unguard,
     /// Takes a slide apart for a show.
@@ -122,7 +122,8 @@ enum SlideAnswer {
 /// A state of the deck that can come back.
 struct Moment { version: office_files.PackageVersion, mark: u64, stamps: std.BTreeMap<str,u64> }
 
-struct DeckStep { moment: Moment, at: DeckPlace, tag: str }
+/// A step to another version of the file has the deck that `moment` is of. Without one it is of the deck of the step after it.
+struct DeckStep { moment: Moment, at: DeckPlace, tag: str, deck: Option<slide_files.Deck> = .None }
 
 struct OpenDeck {
     ed: slide_edit.Editor,
@@ -203,10 +204,55 @@ fn OpenDeck.keep(mut d: OpenDeck, at: DeckPlace, tag: str) {
         if last.tag == tag && last.at == at { return }
     }
     d.undo.push(d.at_moment(at,tag))
-    while d.undo.len() > MAX_STEPS || (d.undo.len() > 1 && d.ed.deck.package.cost_since(d.undo[0].moment.version) > MAX_HISTORY) {
+    d.trim()
+}
+
+/// Forgets the oldest steps when there are too many of them, or when they take too much memory.
+fn OpenDeck.trim(mut d: OpenDeck) {
+    while d.undo.len() > MAX_STEPS || (d.undo.len() > 1 && d.history_size() > MAX_HISTORY) {
         d.undo.drop_front(1)
-        d.ed.deck.package.forget_before(d.undo[0].moment.version)
+        let oldest = d.undo[0].moment.version
+        d.forget_before(oldest)
     }
+}
+
+/// The oldest step is of the first other deck, or of the open one when there is none.
+priv fn OpenDeck.forget_before(mut d: OpenDeck, oldest: office_files.PackageVersion) {
+    for i in 0..d.undo.len() {
+        if d.undo[i].deck.is_none() { continue }
+        let .Some(own) = std.mem.take(mut d.undo[i].deck) else { return }
+        own.package.forget_before(oldest)
+        d.undo[i].deck = .Some(move own)
+        return
+    }
+    d.ed.deck.package.forget_before(oldest)
+}
+
+/// Roughly the bytes that undo takes. Other versions of the file are there as a whole, in the file and as the trees of its parts.
+fn OpenDeck.history_size(d: OpenDeck) -> u64 {
+    let sum: u64 = 0
+    let first: Option<office_files.PackageVersion> = .None
+    for step in d.undo {
+        if step.deck is .Some(own) { sum += own.package.size_at_most()*4; first = .None }
+        else if first.is_none() { first = .Some(step.moment.version) }
+    }
+    if first is .Some(version) { sum += d.ed.deck.package.cost_since(version) }
+    sum
+}
+
+/// Goes to the state of a step, and gives the way back. False when it is gone.
+fn OpenDeck.go(mut d: OpenDeck, move step: DeckStep) -> Option<DeckStep> {
+    let back = d.at_moment(step.at,"")
+    let DeckStep { moment, deck, .. } = move step
+    let is_other = deck.is_some()
+    if move deck is .Some(own) { back.deck = .Some(d.ed.swap_deck(move own)) }
+    if !d.ed.restore(moment.version) {
+        if is_other { let .Some(own) = std.mem.take(mut back.deck) else { return .None }; let _ = d.ed.swap_deck(move own) }
+        return .None
+    }
+    if is_other { d.hidden.clear() }
+    d.now = move moment
+    .Some(move back)
 }
 
 fn OpenDeck.is_hidden(mut d: OpenDeck, id: str, part: str) -> bool {
@@ -406,12 +452,11 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
         .Step { back, at } => {
             o.untype()
             let .Some(step) = (if back { o.undo.try_pop() } else { o.redo.try_pop() }) else { return .Changed { facts: o.facts(), at: .None, then: .Nothing, made: [] } }
-            let other = o.at_moment(step.at,"")
-            if !o.ed.restore(step.moment.version) { fail office_files.Error { message: "This can't be undone anymore." } }
-            if back { o.redo.push(other) } else { o.undo.push(other) }
-            o.now = step.moment
+            let place = step.at.clone()
+            let .Some(other) = o.go(move step) else { fail office_files.Error { message: "This can't be undone anymore." } }
+            if back { o.redo.push(move other) } else { o.undo.push(move other) }
             let _ = at
-            .Changed { facts: o.facts(), at: .Some(step.at), then: .Nothing, made: [] }
+            .Changed { facts: o.facts(), at: .Some(place), then: .Nothing, made: [] }
         }
         .Begin { slide, of, at, is_new } => {
             let _ = at
@@ -499,19 +544,24 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
             let _ = o.ed.restore(before)
             .Saved { bytes: match move bytes { .Ok(b) => b, .Err(e) => fail e }, mark: o.now.mark, name }
         }
-        .Renew { bytes } => {
+        .Renew { bytes, at, turn } => {
+            o.untype()
             let opened = presentations.open_with_fonts(mut o.ed.drawer.fonts,bytes,d.today) catch { presentations.Error { message, .. } => fail office_files.Error { message } }
-            // Undo can't lead from one package into another, so the steps before are gone.
             let presentations.Opened { deck, .. } = opened
-            o.ed.deck = deck
             d.count += 1
-            o.ed.deck.package.origin = d.count
-            o.undo = []
+            deck.package.origin = d.count
+            let tag = if turn == "" { "" } else { "disk $turn" }
+            // An agent saves many times while it works. One undo takes all of that back.
+            let is_same_turn = tag != "" && !o.undo.is_empty() && o.undo[o.undo.len()-1].tag == tag
+            let step = o.at_moment(at,tag)
+            let old = o.ed.swap_deck(move deck)
+            if !is_same_turn { step.deck = .Some(move old); o.undo.push(move step) }
             o.redo = []
             o.base = .None
             o.hidden.clear()
             o.now = Moment { version: o.ed.version(), mark: d.count, stamps: std.BTreeMap.new() }
             o.settle(mut d.count,[])?
+            o.trim()
             .Renewed { facts: o.facts(), guard: o.ed.deck.guard() }
         }
         .Unguard => {

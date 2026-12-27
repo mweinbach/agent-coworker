@@ -74,7 +74,7 @@ test "the user reads what the provider said, without the key in it" {
         let .Some((said,code)) = last_error(done.result) else { assert false; return }
         assert !done.result.success
         assert code == .ProviderError
-        assert said == "Your credit is used up for [REDACTED]"
+        assert said.starts_with("Anthropic didn't accept your key.") && said.ends_with("Anthropic said: Your credit is used up for [REDACTED]")
         save(h,job,done.result)?
         assert summary_text(h,p.thread_id)?.contains("Your credit is used up")
     }
@@ -101,7 +101,10 @@ test "a turn that could not begin gives the reason, unless the user stopped it" 
 }
 
 test "the reasons for the end of a turn" {
-    assert Stop.of_call(inference.CallError.network("  ")).message == "The provider failed without saying why."
-    assert std.text.char_count(Stop.of_call(inference.CallError.network(std.text.repeat("x",5000))).message) == 2001
+    provide { std.sys.Host } {
+        let spec = config_core.ProviderSpecs.bundled()?.of(.Openai).to_owned()
+        assert Stop.of_call(inference.CallError.network("  "),spec,"m").message == "The provider failed without saying why."
+        assert std.text.char_count(Stop.of_call(inference.CallError.network(std.text.repeat("x",5000)),spec,"m").message) == 2001
+    }
     assert Stop.of_fault(busy()).code == "internal_error" && Stop.of_fault(invalid("a")).code == "validation_failed"
 }

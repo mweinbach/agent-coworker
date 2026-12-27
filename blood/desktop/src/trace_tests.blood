@@ -20,7 +20,6 @@ test "neighbouring steps are one group with a sentence, and messages divide them
 }
 
 test "a step that failed says what was tried, and changed nothing" {
-    let s = State {}
     let write = r#"{"id":"w","type":"toolCall","toolName":"write","state":"output-error","args":{"path":"/tmp/outside.txt","content":"a\nb\n"},"error":"Not allowed"}"#
     let step = step_from(write)
     assert step.verb() == "Tried to create" && step.object == "outside.txt" && step.added == 0

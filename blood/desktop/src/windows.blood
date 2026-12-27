@@ -388,7 +388,10 @@ fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.Win
         shell(d,mut r.sh)
         r.reconcile_windows()
     }
+    // `ui` can present a frame in each of these calls. The pages in the chat have to move in the same moment.
+    let holds = d.hold_pages()
     let pump = r.begin_pre_shell()
+    d.let_pages_go(mut r,holds)
     loop {
         match move pump {
             .Done => {
@@ -400,16 +403,17 @@ fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.Win
                         r.sh.clear()
                         shell(d,mut r.sh)
                         r.reconcile_windows()
+                        holds = d.hold_pages()
                         pump = r.begin_pre_shell()
+                        d.let_pages_go(mut r,holds)
                         continue
                     }
                     r.wake_now()
                 }
                 if r.take_shell_then_step() {
-                    let hosts = d.has_pages()
-                    if hosts { native_shell.System.hold_pages(true) }
+                    holds = d.hold_pages()
                     pump = r.begin_step()
-                    if hosts { d.tend_pages(mut r); native_shell.System.hold_pages(false) }
+                    d.let_pages_go(mut r,holds)
                     if !(pump is .Done) { continue }
                 }
                 if r.check_quit_after_step() { clean = true; return false }
@@ -427,22 +431,24 @@ fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.Win
                     d.show_marks(id,mut lent.session.scene)
                     r.restore_slot(slot,move lent)
                 }
-                // The pages in the chat move in the same moment as the chat.
-                let hosts = d.has_pages()
-                if hosts { native_shell.System.hold_pages(true) }
+                holds = d.hold_pages()
                 pump = r.after_draw()
-                if hosts { d.tend_pages(mut r); native_shell.System.hold_pages(false) }
+                d.let_pages_go(mut r,holds)
             }
             .On { slot, msg } => {
                 let id = if slot is .Some(i) { r.slot_id(i) } else { 0 }
                 let sink = r.begin_on_any(slot)
                 d.update(id,move msg,mut sink)
+                holds = d.hold_pages()
                 pump = r.end_on_any(slot,move sink)
+                d.let_pages_go(mut r,holds)
             }
             .ShellChange { slot, info } => {
                 r.sh.begin_change_probe(r.slot_id(slot),info)
                 shell(d,mut r.sh)
+                holds = d.hold_pages()
                 pump = r.finish_shell_change(slot,info)
+                d.let_pages_go(mut r,holds)
             }
         }
     }

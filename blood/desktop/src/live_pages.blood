@@ -195,7 +195,7 @@ fn LivePages.retry(mut l: LivePages, id: str) {
 }
 
 /// Whether a window has pages, or web views that could have to go.
-fn AllWindows.has_pages(d: AllWindows) -> bool {
+priv fn AllWindows.has_pages(d: AllWindows) -> bool {
     if d.main.has_pages() { return true }
     for s in d.small { if s.has_pages() { return true } }
     false
@@ -208,8 +208,20 @@ priv fn State.has_pages(s: State) -> bool {
     false
 }
 
+/// Keeps what is presented from now on off the screen until [[AllWindows.let_pages_go]]. Says whether it has to.
+fn AllWindows.hold_pages(d: AllWindows) -> bool needs { native_shell.System } {
+    let holds = d.has_pages()
+    if holds { native_shell.System.hold_pages(true) }
+    holds
+}
+
+/// Moves the pages to where the presented frame has them, and shows both at once.
+fn AllWindows.let_pages_go(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>, holds: bool) needs { native_shell.System } {
+    if holds { d.tend_pages(mut r); native_shell.System.hold_pages(false) }
+}
+
 /// Moves the web views of all windows to where the frame just drawn has them.
-fn AllWindows.tend_pages(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) needs { native_shell.System } {
+priv fn AllWindows.tend_pages(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) needs { native_shell.System } {
     if d.main.tend_pages(mut r) { d.native.pages_changed = true }
     for s in mut d.small { if s.tend_pages(mut r) { d.native.pages_changed = true } }
 }

@@ -1,0 +1,116 @@
+/// What new chats start with when accounts come and go, and what a refused key looks like.
+namespace desktop
+
+priv const TWO_ACCOUNTS: str = r#"{"all":[
+    {"id":"openai","name":"OpenAI","defaultModel":"a","models":[{"id":"a","displayName":"A"}]},
+    {"id":"google","name":"Google","defaultModel":"g","models":[{"id":"g","displayName":"Gemini"}]}],"connected":["openai","google"],"default":{}}"#
+
+priv fn two_accounts() -> State {
+    let s = State { link: .Open, root: "/Example", next_provider: "openai", next_model: "a", settings: .Models, screen: .Settings }
+    s.setup_models.grants = client.Startup { providers: [.Openai,.Google], settings: true }
+    s.defaults.loaded = true
+    s.models(std.json.Value.parse(TWO_ACCOUNTS) ?? .Null)
+    s
+}
+
+priv fn accounts_are(mut s: State, openai: bool, google: bool) {
+    s.statuses(std.json.Value.parse("{\"providers\":[{\"provider\":\"openai\",\"authorized\":$openai},{\"provider\":\"google\",\"authorized\":$google}]}") ?? .Null)
+    s.settle_default()
+}
+
+test "new chats leave a provider that was disconnected, and take the next one that comes" {
+    let s = two_accounts()
+    s.defaults.config = std.json.Value.parse(r#"{"childModelRoutingMode":"cross-provider-allowlist","allowedChildModelRefs":["openai:a","google:g"],"preferredChildModelRef":"openai:a"}"#)?
+    accounts_are(mut s,true,true)
+    assert s.default_model() == ("openai","a")
+    s.act(.Set(.Models(.Disconnect("openai"))))
+    assert s.pending_auth
+    s.receive(r#"{"id":"desktop-1","result":{"event":{"type":"provider_auth_result","provider":"openai","methodId":"logout","ok":true,"message":"Disconnected OpenAI."}}}"#)
+    assert !s.pending_auth && s.provider_named("openai") is .Some(p) && !s.connected(p)
+    accounts_are(mut s,false,true)
+    assert s.default_model() == ("google","g") && s.info.contains("Gemini")
+    assert strings(s.defaults.config,"allowedChildModelRefs",9) == ["google:g"] && s.defaults.text("preferredChildModelRef") == "google:g"
+
+    // Nobody is left.
+    s.defaults.saving = 0
+    s.default_may_change("google",false)
+    accounts_are(mut s,false,false)
+    assert s.next_model == "" && s.pages.models.unsettled
+    s.default_may_change("openai",true)
+    accounts_are(mut s,true,false)
+    assert s.default_model() == ("openai","a") && !s.pages.models.unsettled
+}
+
+test "a choice stays while its provider is connected, or is a program that may still start" {
+    let s = two_accounts()
+    s.default_may_change("google",true)
+    accounts_are(mut s,true,true)
+    assert s.default_model() == ("openai","a") && !s.pages.models.unsettled
+    s.next_provider = "claude-sdk"
+    s.next_model = "claude"
+    s.setup_models.grants.providers.push(.ClaudeSdk)
+    s.default_may_change("google",true)
+    accounts_are(mut s,true,true)
+    assert s.default_model() == ("claude-sdk","claude")
+    // Setup asks for the default itself.
+    s.setup_models.grants.providers = [.Google]
+    s.screen = .Onboarding
+    s.default_may_change("google",true)
+    accounts_are(mut s,false,true)
+    assert s.next_model == "claude"
+    s.screen = .Chat
+    s.settle_default()
+    assert s.default_model() == ("google","g")
+}
+
+test "a refused key shows until the provider answers again, and the server's reason is shown" {
+    let s = two_accounts()
+    let refused = r#"{"all":[{"id":"openai","name":"OpenAI","defaultModel":"a","state":"unreachable","message":"OpenAI did not accept this API key. Check it and save it again.","models":[{"id":"a"}]}],"connected":["openai"]}"#
+    s.models(std.json.Value.parse(refused)?)
+    assert s.provider_named("openai") is .Some(p) && p.refused()
+    s.models(std.json.Value.parse(TWO_ACCOUNTS)?)
+    assert s.provider_named("openai") is .Some(q) && q.refused()
+    s.models(std.json.Value.parse(TWO_ACCOUNTS.replace("\"defaultModel\":\"a\"","\"defaultModel\":\"a\",\"state\":\"ready\""))?)
+    assert s.provider_named("openai") is .Some(r) && !r.refused()
+
+    s.pending_auth = s.issue("cowork/provider/auth/setApiKey",.Null,"","openai")
+    s.receive(r#"{"id":"desktop-1","result":{"event":{"type":"provider_auth_result","provider":"openai","methodId":"api_key","ok":false,"message":"This is the token of a Claude subscription."}}}"#)
+    assert s.error == "This is the token of a Claude subscription." && !s.pending_auth
+    s.pending_auth = s.issue("cowork/provider/auth/logout",.Null,"","openai")
+    s.receive(r#"{"id":"desktop-2","error":{"code":-32600,"message":"A provider sign-in is in progress."}}"#)
+    assert s.error == "Couldn’t disconnect OpenAI. A provider sign-in is in progress." && !s.pending_auth
+}
+
+test "settings longer than 64 KiB come back" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = State { home: tmp.path().clone(), next_provider: "openai", next_model: "a" }
+        for i in 0..20 { s.track_project("/${std.text.join(["deep" for _ in 0..800],"/")}/$i") }
+        s.store_preferences()
+        assert std.sys.Fs.read_text(std.path.join(tmp.path(),PREFS_BASENAME))?.len() > 65536
+        let next = State { home: tmp.path().clone() }
+        next.restore_preferences()
+        assert next.next_model == "a" && next.info == ""
+    }
+}
+
+test "Bedrock can be allowed from Settings, the guide leaves it out, and Baseten is gone" {
+    let s = State { link: .Open, root: "/Example", settings: .Models, screen: .Settings }
+    s.models(std.json.Value.parse(r#"{"all":[{"id":"openai","name":"OpenAI","models":[]},{"id":"bedrock","name":"Amazon Bedrock","models":[]},{"id":"baseten","name":"Baseten","models":[]}],"connected":[],"default":{}}"#)?)
+    assert [x.id.clone() for x in s.providers] == ["openai","bedrock"]
+    let .Some(aws) = s.provider_named("bedrock") else { assert false; return }
+    assert s.awaits_access(aws)
+    s.review_access("bedrock")
+    assert s.screen == .Onboarding && s.setup_models.expanded == "bedrock" && s.setup_provider_order() == ["bedrock","openai"]
+    // The question itself, not another button that leads to it.
+    assert s.setup_models.requested == .Some(.Bedrock)
+    s.act(.SetupModel(.Allow))
+    assert s.setup_models.enabled("bedrock") && s.allowed.providers == [.Bedrock]
+
+    let new = State { link: .Open, screen: .Onboarding, providers: s.providers.clone() }
+    assert new.setup_provider_order() == ["openai"]
+    // One with a key can still be disconnected.
+    s.models(std.json.Value.parse(r#"{"all":[{"id":"baseten","name":"Baseten","models":[]}],"connected":["baseten"],"default":{}}"#)?)
+    assert s.providers.len() == 1
+}

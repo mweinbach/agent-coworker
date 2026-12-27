@@ -484,12 +484,13 @@ priv fn WordDoc.step(mut d: WordDoc, move a: WordAction, clip: Option<doc_sessio
     .None
 }
 
-priv fn command(m: ui.Mods) -> bool { if std.os.macos() { m.cmd } else { m.ctrl } }
+/// Whether the key for commands is held: Command on a Mac, Ctrl elsewhere, which `ui` reports as `cmd` too.
+fn command(m: ui.Mods) -> bool { m.cmd || (m.ctrl && !std.os.macos()) }
 
 /// Left and Right go by the direction of the paragraph, as the words in it do.
 priv fn page_motion(key: ui.KeyIn, m: ui.Mods, right_to_left: bool, screen: f64) -> Option<doc_session.Motion> {
     let mac = std.os.macos()
-    let by_word = if mac { m.opt } else { m.ctrl }
+    let by_word = if mac { m.opt } else { command(m) }
     let far = mac && m.cmd
     let (back,forward): (doc_session.Side,doc_session.Side) = if right_to_left { (.Forward,.Back) } else { (.Back,.Forward) }
     .Some(match key {
@@ -533,7 +534,7 @@ priv fn WordDoc.key(mut d: WordDoc, key: ui.KeyIn, m: ui.Mods) -> WordWish needs
         if key is .Space { d.view.top += if m.shift { 0.0-d.view.height*0.85 } else { d.view.height*0.85 }; d.reveals = false }
         return .None
     }
-    let by_word = if std.os.macos() { m.opt } else { m.ctrl }
+    let by_word = if std.os.macos() { m.opt } else { command(m) }
     match key {
         .Space => d.session.insert(" ")?
         .Enter => if chord { d.session.insert_page_break()? } else if m.shift { d.session.line_break()? } else { d.session.enter_key()? }

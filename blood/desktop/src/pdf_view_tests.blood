@@ -184,14 +184,14 @@ priv fn PdfTry.write(mut t: PdfTry) needs { std.sys.Clock, std.sys.Fs } {
     t.work()
 }
 
-test "a long scan opens, and other files stop at their own size" {
+test "a long scan opens, other files stop at their own size, and long text shows its beginning" {
     let s = fixture("chat")
-    for (name,size,opens) in [("Scan.pdf",40u64,true),("Report.docx",40,true),("Scan.pdf",101,false),("notes.txt",13,false)] {
+    for (name,size,opens) in [("Scan.pdf",40u64,true),("Report.docx",40,true),("Scan.pdf",101,false),("photo.png",13,false),("notes.txt",13,true)] {
         s.error = ""
         s.work.clear()
         s.fetch_file(std.path.join(s.root,name))
         let .File { id, path } = s.effects[s.effects.len()-1] else { assert false; return }
-        assert path.contains("maxBytes=${if name == "notes.txt" { MAX_FILE+1 } else { client.FILE_BYTES+1 }}")
+        assert path.contains("maxBytes=${if name is "photo.png" | "notes.txt" { MAX_FILE+1 } else { client.FILE_BYTES+1 }}")
         s.got_file(id.clone(),200,std.bytes.of_str(std.text.repeat("a",size*1024*1024)))
         assert (s.error == "") == opens
     }

@@ -37,7 +37,7 @@ static void variant(DBusMessageIter *to, int type, const void *value) {
 
 static void variant_text(DBusMessageIter *to, const char *text) { variant(to, DBUS_TYPE_STRING, &text); }
 
-// Sizes for a normal and a sharp panel, in the orange of the app's icon, which shows on light and dark panels.
+// Sizes for a normal and a sharp panel, in the caramel of the app's icon, which shows on light and dark panels.
 static void variant_picture(DBusMessageIter *to) {
     static const int sides[] = { 22, 44 };
     DBusMessageIter in, list;
@@ -49,7 +49,7 @@ static void variant_picture(DBusMessageIter *to) {
         for (int i = 0; i < side * side; i++) {
             unsigned char *px = argb + i * 4;
             px[0] = cowork_mark((size_t)side, (size_t)(i % side), (size_t)(i / side));
-            px[1] = 0xE2; px[2] = 0x92; px[3] = 0x5C;
+            px[1] = 0xD3; px[2] = 0x92; px[3] = 0x61;
         }
         const unsigned char *bytes = argb;
         DBusMessageIter one, data;

@@ -14,12 +14,12 @@ pub fn check_scope(h: Home, requested: Option<str>) fails { protocol.Fault } {
     if requested is .Some(path) && path != h.cwd && h.launch_path != .Some(path.clone()) { fail invalid("This server belongs to another workspace.") }
 }
 
-/// Prove the store works before publishing the port.
+/// Prove the store works before publishing the port. An event of some chat that could not be saved, maybe long ago, only
+/// means that this chat has no full replay.
 pub fn check(home: Home) needs { Disk } fails { protocol.Fault } {
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
-    let totals = db.journal_totals() catch { _ => fail busy() }
-    if totals.failed_threads != 0 { fail busy() }
+    let _ = db.journal_totals() catch { _ => fail busy() }
 }
 
 /// A chat that the user owns. What changes a thread takes only these.

@@ -109,6 +109,14 @@ pub fn Reader.since(mut r: Reader, home: Home, id: str, after: u64) -> Page need
     page?
 }
 
+/// As [[news_after]], on the store that this reader keeps.
+pub fn Reader.live(mut r: Reader, id: str, after: u64) -> Option<Page> needs { Disk } fails { protocol.Fault } {
+    let db = take_store(mut r.db,r.root)?
+    let page = try news_after(mut db,id,after)
+    if page.is_ok() { keep_store(mut r.db,move db) } else { storage.SessionDb.close(move db) }
+    page?
+}
+
 fn open_store(root: str) -> storage.SessionDb needs { Disk } fails { protocol.Fault } {
     storage.SessionDb.open(storage.OpenOptions { root_dir: root.clone() }) catch { _ => fail busy() }
 }

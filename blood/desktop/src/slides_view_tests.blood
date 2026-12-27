@@ -238,11 +238,20 @@ test "a long deck draws only the thumbnails around those in view" {
     }
 }
 
+/// Presses the right button and lets it go, as a hand does: the pointer moves a little in between.
+fn Pane.right_click(mut a: Pane, mut s: State, x: f64, y: f64) needs { ui.WindowHost } {
+    let right = 1u32 << ui.engine.BUTTON_SHIFT
+    a.event(mut s,ui.engine.EV_MOVE,x,y)
+    a.event(mut s,ui.engine.EV_DOWN,x,y,right)
+    a.event(mut s,ui.engine.EV_MOVE,x+1.0,y+1.0)
+    a.event(mut s,ui.engine.EV_UP,x+1.0,y+1.0,right)
+}
+
 /// Sends an event of the system: a pointer at a place in points, or a key or character.
-priv fn Pane.event(mut a: Pane, mut s: State, kind: u32, x: f64, y: f64) needs { ui.WindowHost } {
+fn Pane.event(mut a: Pane, mut s: State, kind: u32, x: f64, y: f64, mods: u32 = 0u32) needs { ui.WindowHost } {
     let is_pointer = kind != ui.engine.EV_KEY && kind != ui.engine.EV_TEXT
     let step = if is_pointer { 16.0 } else { 1.0 }
-    let _ = a.sh.route_event_with(ui.engine.HostEvent { kind, mods: 0u32, a: (x*step).to_i32(), b: (y*step).to_i32(), t_ns: 1_000_000 },mut a.w,mut s,draw,on_scene)
+    let _ = a.sh.route_event_with(ui.engine.HostEvent { kind, mods, a: (x*step).to_i32(), b: (y*step).to_i32(), t_ns: 1_000_000 },mut a.w,mut s,draw,on_scene)
     a.show(s)
 }
 
@@ -285,4 +294,75 @@ test "a shape follows the pointer, a double click types in it, and the panel's n
         s.answer_slides(mut stand)
         assert s.slides.effect() is .Some(own) && own.pace.duration == 2.5
     }
+}
+
+test "the menu of a right click on the slide stays open when the button is let go" {
+    provide { ui.WindowHost, drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        let a = Pane.new(s)
+        s.answer_slides(mut stand)
+        a.show(s)
+        let .Some(stage) = a.w.rect_of(s.slides.stage_key()) else { assert false; return }
+        a.right_click(mut s,(stage.x+stage.w/2.0).to_f64(),(stage.y+stage.h/2.0).to_f64())
+        assert s.popup.is_open() && !s.popup.items.is_empty()
+        // A click beside it closes it.
+        let (x,y) = ((stage.x+4.0).to_f64(),(stage.y+4.0).to_f64())
+        for kind in [ui.engine.EV_MOVE,ui.engine.EV_DOWN,ui.engine.EV_UP] { a.event(mut s,kind,x,y) }
+        assert !s.popup.is_open()
+    }
+}
+
+test "Command S saves while the notes have the focus" {
+    provide { ui.WindowHost, drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        let a = Pane.new(s)
+        s.answer_slides(mut stand)
+        a.show(s)
+        let .Some(notes) = a.w.rect_of(s.slides.key().child("body").child("middle").child("notes")) else { assert false; return }
+        let (x,y) = ((notes.x+20.0).to_f64(),(notes.y+10.0).to_f64())
+        for kind in [ui.engine.EV_MOVE,ui.engine.EV_DOWN,ui.engine.EV_UP] { a.event(mut s,kind,x,y) }
+        assert s.slides.notes.focused
+        a.event(mut s,ui.engine.EV_TEXT,0.0,33.0)
+        assert s.slides.notes.text.contains("!") && s.slides.file.saving.is_none()
+        a.event(mut s,ui.engine.EV_KEY,115.0,0.0,1u32)
+        assert s.slides.file.saving.is_some() || s.slides.file.ready.is_some() || !s.slides.is_dirty()
+        assert s.slides.notes.text == s.slides.notes.before
+    }
+}
+
+/// Draws a slide with bold and italic words, as the deck with this number. Its fonts are numbered in the order of `styles`.
+priv fn SlideDesk.review(mut d: SlideDesk, deck: u64, styles: [drawing_fonts.Emphasis]) -> Vec<u8> needs { drawing_fonts.FontFiles, std.sys.Fs } fails { office_files.Error } {
+    let book = d.book.clone()
+    for style in styles { let _ = book.face("Arial",style) }
+    let ed = review_deck(move book)?
+    let words = std.json.Value.parse(r#"{"op":"add_shape","slide":1,"x":60,"y":60,"width":400,"height":80,"text":"Leaning words","italic":true}"#) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let _ = ed.edit(loose.list([words]),slide_edit.Files.new())?
+    let .Opened { facts, .. } = d.take(deck,move ed,[],false) else { return [] }
+    let answer = d.answer(deck,.Thumb { slide: facts.slides[0].id.clone(), number: 1, width: 320 })
+    if answer is .Thumb { picture: .Some(p), .. } { p.rgba.clone() } else { [] }
+}
+
+test "a second deck shows its own letters when its fonts come in another order" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs } {
+        let (bold,italic) = (drawing_fonts.Emphasis { bold: true, italic: false },drawing_fonts.Emphasis { bold: false, italic: true })
+        let alone = new_stand().desk
+        let wanted = alone.review(1,[bold,italic])?
+        let shared = new_stand().desk
+        assert !wanted.is_empty() && shared.review(1,[italic,bold])? == wanted
+        assert shared.review(2,[bold,italic])? == wanted
+        // The same goes for a deck that is opened again under its number.
+        assert shared.review(2,[italic,bold])? == wanted
+    }
+}
+
+test "Control goes by words in a text outside macOS, and Command to the end of the line on a Mac" {
+    let held = ui.Mods { cmd: true, shift: true }
+    for key in [ui.KeyIn.Left,ui.KeyIn.Right,ui.KeyIn.Backspace,ui.KeyIn.Delete] {
+        let (other,mac) = (text_mods(key,held,false),text_mods(key,held,true))
+        assert other.opt && other.shift && !other.cmd && !other.ctrl
+        assert mac.cmd && mac.shift && !mac.opt
+    }
+    assert text_mods(.Home,held,false).cmd && !text_mods(.Left,ui.Mods {},false).opt
 }

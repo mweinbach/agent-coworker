@@ -188,7 +188,7 @@ fn State.setup_model_reply(mut s: State, r: Pending, reply: std.json.Value) {
     // Match Rune on entry. An explicit reload after a refusal must be read-only.
     if !initial || !s.setup_connected() || s.setup_usable(current.provider) { return }
     for row in s.providers {
-        if !row.ready || !s.setup_models.enabled(row.id) { continue }
+        if !s.setup_usable(row.id) { continue }
         if s.setup_first_choice(row.id) is .Some(model) {
             let id = row.id.clone()
             s.setup_model_action(.Model(move id,move model))

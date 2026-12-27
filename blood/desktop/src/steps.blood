@@ -593,7 +593,7 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
             d.meta = std.text.join(parts," · ")
         }
         .Read => d.path = middle(step_path(input),160)
-        .Edit | .Create => if is_office_tool(name) { d.fact("Changes",office_report(text_output(output))) }
+        .Edit | .Create => if is_office_tool(name) && step.state == .Done { d.fact("Changes",if name.starts_with("slides_") { slide_changes(input) } else { office_report(text_output(output)) }) }
         _ => {
             if code_mode(step.tool) { d.show_code("JavaScript","javascript",script_in(input)) }
             else if shows_html(step.tool) { d.show_code("HTML","html",pick(input,["html"])) }
@@ -617,6 +617,19 @@ priv fn office_report(text: str) -> str {
         out.push(without_ids(line))
     }
     std.text.join(out,"\n").trim()
+}
+
+/// The answer about slides is data, so what was asked for says it better: "Set text, slide 2: Hello".
+priv fn slide_changes(input: std.json.Value) -> str {
+    let lines: Vec<str> = []
+    for op in loose.items_of(get(input,"operations")) {
+        let line = capital(string(op,"op").replace("_"," "))
+        if get(op,"slide").as_u64() is .Some(slide) { line.push(", slide $slide") }
+        let text = if string(op,"find") != "" { "“${string(op,"find")}” is now “${string(op,"replace")}”" } else { pick(op,["text","title","name"]) }
+        if text != "" { line.push(": ${shorten(text,200)}") }
+        lines.push(line)
+    }
+    std.text.join(lines,"\n")
 }
 
 /// Leaves out names such as `[1FAB5A12]`.
@@ -671,7 +684,12 @@ priv fn text_output(output: std.json.Value) -> str {
     if out != "" && err != "" { return "$out\n$err" }
     if out != "" { return out }
     if err != "" { return err }
-    pick(output,["text","content","result"])
+    let whole = pick(output,["text","content","result"])
+    if whole != "" { return whole }
+    // Tools that can also answer with pictures send parts.
+    let parts: Vec<str> = []
+    for part in loose.items_of(get(output,"parts")) { if string(part,"type") == "text" { parts.push(string(part,"text")) } }
+    std.text.join(parts,"\n")
 }
 
 priv fn Detail.fact(mut d: Detail, label: str, value: str) { if value != "" { d.facts.push((label.clone(),shorten(value,8000))) } }

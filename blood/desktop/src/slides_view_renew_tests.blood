@@ -17,7 +17,7 @@ priv fn State.carry_out(mut s: State, mut stand: SlideStand, move a: SlidesActio
 }
 
 /// The deck in hand as a file, after an operation of an agent.
-priv fn by_agent_deck(mut stand: SlideStand, deck: u64, op: str) -> Vec<u8> needs { drawing_fonts.FontFiles, std.sys.Fs } fails { office_files.Error, presentations.Error } {
+priv fn by_agent_deck(mut stand: SlideStand, deck: u64, op: str) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { office_files.Error, presentations.Error } {
     let .Some(o) = stand.desk.decks.remove(deck) else { return [] }
     let bytes = o.ed.deck.save()?
     let _ = o.ed.restore(o.now.version)

@@ -65,6 +65,8 @@ struct State {
     popup: Popup = Popup {},
     chrome: Chrome = Chrome {},
     files_open: bool = false,
+    /// The server has to start again for a setting, once no chat works.
+    restart_due: bool = false,
     show_archived: bool = false,
     error: str = "",
     info: str = "",
@@ -74,6 +76,8 @@ struct State {
     verifying_exit: bool = false,
     reconnect: bool = false,
     ready_once: bool = false,
+    /// Why the last connection ended.
+    closed_why: str = "",
     tool_lineage: bool = false,
     retry_turn: ToolRetry = ToolRetry {},
     trace: bool = false,
@@ -322,14 +326,15 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
         return
     }
     let copied = s.chat.copied.clone()
-    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
+    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish) | .New
     let looks = msg is .Chat(.Look(.Open(_,_),_))
-    let (renaming,sheet) = (s.chrome.renaming.clone(),s.sheet_field())
+    let (renaming,entry,sheet) = (s.chrome.renaming.clone(),s.browser.renaming.clone(),s.sheet_field())
     s.act(move msg)
     if s.chat.copied != copied && s.chat.copied != "" { cmds.after(std.time.millis(1600),.Chat(.CopySeen(s.chat.copied.clone()))) }
     // The arrow keys would go to the composer.
     if looks { cmds.focus(in_window("picture-preview").child("place").child("stage")); return }
     if s.chrome.renaming != "" && s.chrome.renaming != renaming { cmds.focus(s.rename_field()); return }
+    if s.browser.renaming != "" && s.browser.renaming != entry { cmds.focus(s.rename_entry_field()); return }
     if s.sheet_field() != sheet && !s.sheet_field().is_none() { cmds.focus(s.sheet_field()); return }
     if compose && s.screen == .Chat {
         cmds.focus(composer_key(s.active == "" && s.feed.rows.is_empty()))
@@ -406,7 +411,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Latest => { s.feed.follow = true; s.feed.settle() }
         .ToggleDetails => s.feed.expanded = !s.feed.expanded
         .OpenUrl(url) => if safe_link(url) { if s.screen is .Chat | .Preview { s.open_sheet(.Link(url)) } else { s.effects.push(.OpenUrl(url)) } }
-        .Sidebar => s.side = !s.side
+        .Sidebar => { s.side = !s.side; if s.mode == .Main { s.effects.push(.Remember) } }
         .Drawer => s.drawer = !s.drawer
         .StepResult(forward) => s.step_hit(forward)
         .ChooseResult(position) => s.take_hit(position)

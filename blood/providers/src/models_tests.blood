@@ -193,13 +193,13 @@ test "a provider that fails keeps its last list and says why" {
                 assert look.contains(why) && !look.contains("made-up")
                 if why == "" {
                     assert look.contains("OpenAI model discovery returned no usable models.")
-                    assert look.starts_with(if is_first { "empty on" } else { "unreachable on gpt-5.4,gpt-5.4-mini" })
+                    assert look.starts_with(if is_first { "unreachable on many" } else { "unreachable on gpt-5.4,gpt-5.4-mini" })
                 } else {
                     assert look.starts_with(if is_first { "unreachable on many OpenAI model discovery failed: " } else { "unreachable on gpt-5.4,gpt-5.4-mini OpenAI model discovery failed: " })
                     assert look.contains(if is_first { "Showing bundled model catalog." } else { "Using cached model catalog from 20" })
                 }
-                // What was saved is still there, and nothing is if there never was a list.
-                assert look_of(events[1], .Openai).starts_with(if !is_first { "- on gpt-5.4,gpt-5.4-mini" } else if why == "" { "- on" } else { "- on many" })
+                // What was saved is still there, and our own list is if there never was one.
+                assert look_of(events[1], .Openai).starts_with(if !is_first { "- on gpt-5.4,gpt-5.4-mini" } else { "- on many" })
             }
         }
         // Nobody is there.
@@ -233,7 +233,7 @@ test "a slow provider doesn't hold up the others, and only the wanted one is ask
 
         let (after, requests) = served([("/google", json_answer(r#"{"models":[]}"#))]) { server => reads(l, server, [.Some(asking_only(.Google))]) }?
         assert asked_for(requests) == ["/google/v1beta/models?pageSize=1000"]
-        assert look_of(after[0], .Google).starts_with("empty on") && look_of(after[0], .Openai) == "- on gpt-5.4,gpt-5.4-mini"
+        assert look_of(after[0], .Google).starts_with("unreachable on") && look_of(after[0], .Openai) == "- on gpt-5.4,gpt-5.4-mini"
     }
 }
 

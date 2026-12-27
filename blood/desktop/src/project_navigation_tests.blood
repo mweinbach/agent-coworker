@@ -21,7 +21,8 @@ test "project sidebar shows all recent folders, disambiguates repeat names and k
     s.act(.Chrome(.Fold("Projects")))
     w.invalidate()
     let _ = w.step_with(s,mut host,font,draw)
-    assert !accessibility_tree(w).contains("Planning") && s.effects.is_empty()
+    // What is folded stays so after a restart, so it is saved.
+    assert !accessibility_tree(w).contains("Planning") && s.effects.len() == 1 && s.effects[0] is .Remember
 }
 
 test "recent project removal needs confirmation and changes only that shortcut" {
@@ -202,4 +203,46 @@ test "copying the current folder leaves the browser and the project selection al
     let no_folder = State { root: "/Example/Chats", one_off: true }
     no_folder.act(.Project(.CopyFolder))
     assert no_folder.copy_request.is_none() && no_folder.effects.is_empty()
+}
+
+test "a renamed folder takes its open files, folders and attachments along" {
+    let s = State { root: "/Example", link: .Open }
+    for name in ["Docs/One.md","Docs/Two.md","Docs2/Three.md"] {
+        s.file_arrived(Document { path: "/Example/$name", kind: .Markdown, dirty: name == "Docs/One.md" })
+        s.act(.Attached("/Example/$name"))
+    }
+    s.browser.folder = "/Example"
+    s.browser.open.insert("/Example/Docs",true)
+    s.browser.open.insert("/Example/Docs/Deep",true)
+    s.file_renamed("/Example/Docs","/Example/Papers")
+    let files: Vec<str> = []
+    for tab in s.chrome.rail { if tab is .File(path) { files.push(path.clone()) } }
+    assert files == ["/Example/Papers/One.md","/Example/Papers/Two.md","/Example/Docs2/Three.md"]
+    assert s.attachments == files
+    assert s.chrome.parked.get_view("/Example/Papers/One.md") is .Some(d) && d.dirty && d.path == "/Example/Papers/One.md"
+    assert s.preview.path == "/Example/Docs2/Three.md"
+    assert s.browser.open.contains("/Example/Papers") && s.browser.open.contains("/Example/Papers/Deep") && !s.browser.open.contains("/Example/Docs")
+}
+
+test "a new name never replaces a file, even one that differs only in case" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rename-") ?? return
+        let root = std.sys.Fs.resolve(dir.path()) ?? "/"
+        let (small,big) = (std.path.join(root,"note.txt"),std.path.join(root,"Note.txt"))
+        assert (try std.sys.write_text(small,"small")).is_ok()
+        let s = State { root: root.clone(), link: .Open }
+        s.rename_file(small,"Note.txt")
+        assert s.error == "" && (std.sys.Fs.read_text(big) ?? "") == "small"
+        assert (try std.sys.write_text(std.path.join(root,"other.txt"),"other")).is_ok()
+        s.rename_file(big,"other.txt")
+        assert s.error == "Something here already has that name." && (std.sys.Fs.read_text(std.path.join(root,"other.txt")) ?? "") == "other"
+        // On a disk that knows "note.txt" and "Note.txt" as two files, both stay.
+        assert (try std.sys.write_text(small,"second")).is_ok()
+        if (std.sys.Fs.read_text(big) ?? "") == "small" {
+            s.error = ""
+            s.rename_file(small,"Note.txt")
+            assert s.error != "" && (std.sys.Fs.read_text(big) ?? "") == "small"
+        }
+        let _ = try std.r#test.TempDir.close(move dir)
+    }
 }

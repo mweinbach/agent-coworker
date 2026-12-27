@@ -112,6 +112,7 @@ test "subscriptions never enter settings, even as another service's key, a field
             let .ProviderAuthMethodsRead(methods) = setting(home,"authMethods/read","{}")? else { assert false; return }
             let .Some(all) = methods.event.methods.get_view("claude-sdk") else { assert false; return }
             assert all.len() == 1 && all[0].kind == .Oauth && all[0].fields.is_none()
+            assert [m.id.clone() for m in methods.event.methods.get_cloned("bedrock") ?? []] == ["aws_keys","api_key"]
         }
     }
 }
@@ -122,6 +123,42 @@ priv fn in_catalog(event: protocol.ProviderCatalogEvent, p: protocol.ProviderId,
         for m in row.models { if m.id == id { return .Some(m.clone()) } }
     }
     .None
+}
+
+test "a refused key stays refused after a restart, until there is another key or the provider takes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-refused")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            for step in ["taken","another key"] {
+                let _ = setting(home,"auth/setApiKey",r#"{"provider":"openai","methodId":"api_key","apiKey":"fake-one"}"#)?
+                let .ProviderCatalogRead(before) = setting(home,"catalog/read","{}")? else { assert false; return }
+                for row in before.event.all {
+                    if row.id != .Openai { continue }
+                    assert row.message.is_none()
+                    let answer = row.clone()
+                    answer.message = .Some(refused_key("OpenAI"))
+                    remember_answer(paths,.Openai,"fake-one",answer)
+                }
+                // Another Home is what a new server has.
+                let restarted = harness.Home { root: home.root.clone(), cwd: home.cwd.clone(), provider: .Openai, model: "gpt-5.4", profile: home.profile.clone() }
+                let .ProviderCatalogRead(after) = setting(restarted,"catalog/read","{}")? else { assert false; return }
+                for row in after.event.all {
+                    assert (row.message is .Some(why) && why.contains("did not accept")) == (row.id == .Openai)
+                    if row.id != .Openai { continue }
+                    let answer = row.clone()
+                    answer.state = .Some(.Ready)
+                    answer.message = .None
+                    if step == "taken" { remember_answer(paths,.Openai,"fake-one",answer) }
+                    else { let _ = setting(home,"auth/setApiKey",r#"{"provider":"openai","methodId":"api_key","apiKey":"fake-two"}"#)? }
+                }
+                let .ProviderCatalogRead(last) = setting(home,"catalog/read","{}")? else { assert false; return }
+                for row in last.event.all { assert row.message.is_none() }
+            }
+        }
+    }
 }
 
 test "an edit returns the saved catalog on the same workspace and survives another Home" {
@@ -167,6 +204,17 @@ test "a provider offers every model that comes with Cowork, before anybody asks 
             }
         }
     }
+}
+
+test "a refused key says so, in our own words" {
+    let raw = "OpenAI model discovery failed: openai model list failed: HTTP 401. Showing bundled model catalog."
+    assert refresh_problem(.Openai,"OpenAI",raw).contains("did not accept this API key")
+    assert refresh_problem(.Google,"Google","google model list failed: HTTP 400").contains("did not accept this API key")
+    assert refresh_problem(.Openai,"OpenAI","openai model list failed: HTTP 400").contains("(HTTP 400)")
+    assert refresh_problem(.Openai,"OpenAI","openai model list failed: HTTP 403").contains("does not let this API key read")
+    assert refresh_problem(.Openai,"OpenAI","openai model list failed: HTTP 503. secret").ends_with("(HTTP 503). Showing available models.")
+    assert refresh_problem(.Openai,"OpenAI","OpenAI model discovery returned no usable models. Showing bundled model catalog.").contains("listed no models that work here")
+    assert refresh_problem(.Openai,"OpenAI","connection to secret.example failed") == "Could not refresh the model list. Showing available models."
 }
 
 test "hostile model IDs and oversized batches fail atomically" {
@@ -500,10 +548,16 @@ test "the settings boundary rejects broken, oversized or linked private stores w
             std.sys.Fs.remove(custom)?
             let cache = config.discovery_cache_path(paths,.Openai,.None)
             config.ensure_private_dir(config.join(paths.root,"cache/models"))?
-            std.sys.write_text(cache, "{\"models\":[${std.text.join(objects,",")}]}")?
-            assert (try setting(h,"catalog/read","{}")).is_err()
-            assert (try setting(h,"customModel/add",insert)).is_err()
-            assert !(std.sys.Fs.exists(custom) ?? false)
+            // A list of models is only a copy. A damaged one goes away instead of stopping every provider.
+            for body in ["{\"half", r#"{"models":[],"models":[]}"#, "x".repeat(4_194_305)] {
+                std.sys.write_text(cache, body)?
+                let _ = setting(h,"catalog/read","{}")?
+                assert !(std.sys.Fs.exists(cache) ?? false)
+            }
+            let many = ["{\"id\":\"many-$i\",\"displayName\":\"Many $i\"}" for i in 0..600]
+            std.sys.write_text(cache, "{\"version\":1,\"provider\":\"openai\",\"source\":\"api\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"models\":[${std.text.join(many,",")}]}")?
+            let .ProviderCatalogRead(long) = setting(h,"catalog/read","{}")? else { assert false; return }
+            assert in_catalog(long.event,.Openai,"many-599").is_some() && std.sys.Fs.exists(cache)?
             std.sys.Fs.remove(cache)?
             let weird = r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","services":{"openai":{"service":"openai","apiKey":"sk-ant-\u006fat01-fixture","mode":"api_key","updatedAt":"2026-01-01T00:00:00Z"}}}"#
             std.sys.write_text(paths.connections_file, weird)?
@@ -607,11 +661,14 @@ test "LM Studio status can use just the startup port and sends no saved key" {
             assert config.read_connections(paths)?.api_key(.Lmstudio) == .Some("fixture-lm-key")
             scope {
                 let worker = fork { studio_fixture(listener, marker) }
+                // A server that just started asks by itself, so the first chat has models to pick.
+                let own = learned_from_programs(home)
                 let status = try setting(home, "lmstudio/local/status","{}")
                 let start = try setting(home, "lmstudio/local/start","{}")
                 let live = try setting(home, "catalog/read",r#"{"provider":"lmstudio","refresh":true}"#)
                 let info = try setting(home, "status/refresh","{}")
                 worker.cancel()
+                assert own is .Some(first) && first.connected.contains("lmstudio") && in_catalog(first,.Lmstudio,"demo-model").is_some()
                 let .Ok(.ProviderLmstudioLocalStatus(row)) = status else { assert false; return }
                 assert row.status.base_url == base && row.status.running
                 let .Ok(.ProviderLmstudioLocalStart(answer)) = start else { assert false; return }

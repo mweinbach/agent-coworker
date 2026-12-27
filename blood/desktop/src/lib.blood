@@ -205,6 +205,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let projector = fork { show_worker(show_asks,show_frames) }
         while !d.main.quit && d.main.reconnect {
             d.main.reconnect = false
+            d.main.restart_due = false
             d.main.restart_pdf()
             d.main.link = .Starting
             let worker = client.Worker.new()
@@ -215,7 +216,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             startup.downloads = true
             let options = client.Options {
                 dir: d.main.root.clone(), name: "cowork-desktop", home: d.main.home.clone(),
-                server: d.main.server.clone(), mobile_host: phone.clone(), startup, yolo: d.main.pages.options.yolo,
+                server: d.main.server.clone(), mobile_host: phone.clone(), startup, yolo: d.main.pages.options.yolo, workflows: d.main.flag("workflows"),
                 relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
             }
             let inputs = std.sync.Channel.new<WorkerInput>(2)
@@ -306,6 +307,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     let dirty = s.look_around(now)
     if r.find_slot(id) is .Some(i) && r.take_slot(i) is .Some(slot) {
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
+        if s.start_writing(mut slot.session.scene) { dirty = true }
         s.beam(slot.session.scene,mut slot.sh)
         r.restore_slot(i,move slot)
     }
@@ -321,7 +323,10 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     if s.sheet.next_focus(slot.session.scene) is .Some(key) { slot.session.scene.input_with(mut s,.Focus { id: key },draw,on_scene); dirty = true }
     if s.chrome.scale != s.chrome.scale_now {
         s.chrome.scale_now = s.chrome.scale
+        // Outside of macOS the window grows and shrinks along with what is in it, so it gets its size back.
+        let before = native_shell.System.frame(id)
         let _ = slot.sh.set_ui_scale(s.chrome.scale.to_u64())
+        if !std.os.macos() && before is .Some((at,state)) && state == .Normal { let _ = native_shell.System.place(id,at,false) }
         dirty = true
     }
     if s.chrome.still != s.pages.options.still {
@@ -330,6 +335,19 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     }
     r.restore_slot(i,move slot)
     dirty
+}
+
+/// Puts the cursor in the message box of a window that just opened, so that one can type at once.
+fn State.start_writing(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    let .Some(tries) = s.chrome.write_first else { return false }
+    if s.screen != .Chat || s.prompt.is_some() || s.popup.is_open() || s.chrome.sheet.is_open() { return false }
+    let key = composer_key(s.active == "" && s.feed.rows.is_empty())
+    if w.rect_of(key).is_none() { return false }
+    // Who is in another field already stays there.
+    if !w.focused().is_none() || tries > 8 { s.chrome.write_first = .None; return false }
+    s.chrome.write_first = .Some(tries+1)
+    w.input_with(mut s,.Focus { id: key },draw,on_scene)
+    true
 }
 
 /// What has to happen evenly: words that stream in, and a page that moves.
@@ -346,6 +364,7 @@ fn State.look_around(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
     let dirty = s.tick(now)
     if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
     if s.settle_ask() { dirty = true }
+    if s.restart_if_due() { dirty = true }
     if s.outside_turn(std.sys.Clock.now()/1_000_000) { dirty = true }
     let running = s.running.clone()
     if s.feed.tick(now,running) { dirty = true }
@@ -373,12 +392,12 @@ fn State.keep_window(mut s: State, mut win: ui.Window, scene: ui.Scene<Msg>) -> 
     dirty
 }
 
-priv fn State.launch_link(mut s: State, url: str) needs { ui.desktop.Host } {
-    if !safe_link(url) || (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the link." }
+priv fn State.launch_link(mut s: State, url: str) needs { std.sys.Process, ui.desktop.Host } {
+    if !safe_link(url) || !open_address(url) { s.error = "Could not open the link." }
 }
 
-fn State.reveal(mut s: State, path: str) needs { ui.desktop.Host } {
-    if (try ui.desktop.reveal_file(path)).is_err() { s.error = "Could not show this file." }
+fn State.reveal(mut s: State, path: str) needs { std.sys.Process, ui.desktop.Host } {
+    if !show_in_folder(path) { s.error = "Could not show this file." }
 }
 
 priv fn unix_now() -> u64 needs { std.sys.Clock } { (std.num.max(0,std.time.wall_ns())/1_000_000_000).to_u64() }
@@ -443,7 +462,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }
             .Notify => {
                 if s.notify {
-                    if (try ui.desktop.notify(ui.desktop.Notification { title: "Cowork", body: "A conversation needs your attention." })).is_err() { s.error = "Notifications are unavailable. Check desktop permissions."; dirty = true }
+                    if !post_alert("A conversation needs your attention.") { s.error = "Notifications are unavailable. Check desktop permissions."; dirty = true }
                 }
             }
             .SaveDiagnostics => { s.export_diagnostics(); dirty = true }
@@ -452,7 +471,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .Page(id) => ok = worker.page(id)
             // The address comes from the worker. It is on this computer, so [[safe_link]] would refuse it.
-            .ShowPage(url) => { if (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the page." }; dirty = true }
+            .ShowPage(url) => { if !open_address(url) { s.error = "Could not open the page." }; dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
             .ReadLook => { s.act(.Set(.SystemLook(system_is_dark()))); dirty = true }
             .ReadZone => { s.act(.Set(.Zone(time_zone()))); dirty = true }
@@ -478,7 +497,7 @@ enum Pickup { Workspace, Files, Starters }
 fn State.choose(mut s: State, purpose: Pickup) needs { ui.desktop.Host } {
     let project = purpose is .Workspace
     let opts = ui.desktop.OpenFileOptions {
-        title: .Some(if project { "Choose a project" } else if purpose is .Starters { "Choose files for suggestions" } else { "Attach workspace files" })
+        title: .Some(if project { "Choose a project" } else if purpose is .Starters { "Choose files for suggestions" } else { "Attach files" })
         can_choose_directories: project, can_choose_files: !project, allows_multiple: !project,
         directory: if s.root == "" { .None } else { .Some(s.root.clone()) }
     }
@@ -491,8 +510,7 @@ fn State.choose(mut s: State, purpose: Pickup) needs { ui.desktop.Host } {
     }
     let .Some(paths) = move chosen else { return }
     if purpose is .Starters { s.act(.StarterFiles(move paths)); return }
-    for i in 0..std.num.min(8,paths.len()) {
-        if project { s.act(.Workspace(paths[i].clone())); return }
-        s.act(.Attached(paths[i].clone()))
-    }
+    if paths.is_empty() { return }
+    // The same as when they are dropped on the window, so files from outside of the project can go along too.
+    if project { s.act(.Workspace(paths[0].clone())) } else { s.take_files(move paths,false) }
 }

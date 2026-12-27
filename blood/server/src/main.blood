@@ -184,6 +184,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let spelling = config.absolute(args.cwd)
     if spelling != workspace { home.launch_path = .Some(spelling.clone()) }
     home.local_tools = args.local_tools
+    home.workflows = config.env_flag(env, "COWORK_ENABLE_WORKFLOWS") ?? true
     home.user_env = user_env
     home.memory = args.memory
     home.enable_mcp = args.enable_mcp

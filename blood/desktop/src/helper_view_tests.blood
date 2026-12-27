@@ -54,6 +54,13 @@ test "a step opens the helper that it started, whose rows and buttons work besid
         s.act(.Popup(.Close))
         // News goes to the thread that it is about.
         let news = std.json.Value.parse(r#"{"threadId":"sub-shell-1","turnId":"h","itemId":"b","delta":"All moved."}"#) ?? .Null
+        // What comes before the server follows the thread comes again with that answer.
+        s.event("item/agentMessage/delta",news)
+        assert s.helper[0].feed.rows.len() == 3
+        assert s.answer("thread/resume",.Null)
+        let chats = s.chats.len()
+        s.receive(r#"{"method":"thread/started","params":{"thread":{"id":"sub-shell-1","title":"Look"}}}"#)
+        assert s.chats.len() == chats
         s.event("item/agentMessage/delta",news)
         assert s.helper[0].feed.rows[3].text == "All moved." && s.feed.rows.len() == rows
         s.act(.Rail(.Close(s.chrome.tab.clone())))

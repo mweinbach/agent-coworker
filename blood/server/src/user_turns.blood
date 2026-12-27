@@ -5,7 +5,8 @@
 ///
 /// Different from Rust on purpose:
 /// - A question waits until somebody answers it or stops the turn. Rust gives up after a while.
-/// - Questions of a subagent belong to the socket that started the turn. When that socket is gone, they are declined.
+/// - Questions of a subagent belong to the window that started the turn. When that is gone, the next window that watches
+///   the chat gets them.
 namespace server
 
 /// Queues a reserved turn. The caller has put it into [[Clients.live]] already.

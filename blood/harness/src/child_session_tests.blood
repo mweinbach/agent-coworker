@@ -52,6 +52,11 @@ test "reserve and finish real child turns, enforce parent ownership and disallow
         assert inspected.report_required && inspected.report_found && inspected.report_block_count == 1
         assert !inspected.agent.busy && inspected.agent.execution_state == .Completed
         assert inspected.parsed_report is .Some(report) && report.summary == "Tests passed"
+        // Its transcript opens like a chat, and nothing else of a chat works on it.
+        let .ThreadRead(seen) = route(home,.ThreadRead(protocol.ThreadReadParams { thread_id: id.clone(), include_turns: .Some(true) }))? else { fail busy() }
+        assert seen.thread.id == id && seen.thread.turns is .Some(turns) && turns.len() == 1
+        assert since(home,id,0)?.through == tail(home,id)?
+        assert (try route(home,.ThreadUnreadSet(protocol.ThreadUnreadSetParams { thread_id: id.clone(), unread: true }))).is_err()
         assert set_child_closed(home,ids,true)?.lifecycle_state == .Closed
         assert agent_list(home,parent)?.agents.is_empty()
         assert (try send_child(home,more)).is_err()

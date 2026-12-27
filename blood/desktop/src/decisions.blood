@@ -9,6 +9,12 @@ fn State.clear_decisions(mut s: State) {
     s.pages.wipe_answer()
 }
 
+/// A turn of the chat ended. Its subagents can go on, and what they ask names no turn of the chat.
+fn State.end_turn_decisions(mut s: State) {
+    s.questions = [q.clone() for q in s.questions if q.turn == ""]
+    if s.prompt is .Some(d) && d.turn != "" { s.resolve_decision(d.request) }
+}
+
 /// The hidden field for a password that the server asks for.
 const SECRET_ANSWER: str = "secret decision answer"
 

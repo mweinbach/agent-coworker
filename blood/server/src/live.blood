@@ -87,6 +87,8 @@ fn live_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sha
         return [protocol.answer(id,.ThreadFork(reply))]
     }
     if control_frames(sticky,home,peer,raw) is .Some(frames) { return frames.clone() }
+    if raw.contains("thread/resume") && (try protocol.read(std.bytes.of_str(raw))) is .Ok(.Request { method: "thread/resume",params: .Some(p),.. }) &&
+        loose.string_at(p,"threadId") is .Some(thread) { ask_agents_again(peer.agent_owner,thread) }
     serve_frame(home, mut peer, raw,sticky)
 }
 

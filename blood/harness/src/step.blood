@@ -166,6 +166,7 @@ pub fn run_with_access(home: Home, j: Job, control: ToolAccess) -> Completion ne
     let auth = access(home,data.provider)?
     defer auth.wipe()
     let plan = RunPlan.of(home,j,control,auth)?
+    limit_codex(home,plan.setup.ctx,mut auth.programs)
     if !j.no_tools && plan.setup.known.needs_check(plan.setup.endpoint,plan.setup.settings,plan.setup.now_ms) {
         let facts = providers.check_endpoint(plan.setup.endpoint,auth.key,model_http.ProxySettings.none())
         plan.setup.known.learn_check(plan.setup.endpoint,facts)

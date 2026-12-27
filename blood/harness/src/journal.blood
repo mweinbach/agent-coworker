@@ -134,7 +134,7 @@ fn with_prefix(data: storage.SessionData, move suffix: Vec<protocol.Turn>) -> Ve
 
 fn read_thread(mut db: storage.SessionDb, home: Home, id: str, include: Option<bool>, cursor: Option<u64>, hydrate: bool)
     -> protocol.Reply needs { std.sys.Fs } fails { protocol.Fault } {
-    let row = require(mut db,home,id)?
+    let row = readable(mut db,home,id)?
     let t = summary(mut db,row)?
     let tail = t.last_event_seq
     let after = cursor ?? 0
@@ -159,7 +159,7 @@ fn read_thread(mut db: storage.SessionDb, home: Home, id: str, include: Option<b
 pub fn since(home: Home, id: str, after: u64) -> Page needs { Disk } fails { protocol.Fault } {
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
-    let _ = require(mut db,home,id)?
+    let _ = readable(mut db,home,id)?
     let tail = db.journal_tail(id) catch { _ => fail busy() }
     let log = protocol.TurnLog.new()
     window(mut db,id,after,tail,mut log,true)?
@@ -170,7 +170,7 @@ pub fn since(home: Home, id: str, after: u64) -> Page needs { Disk } fails { pro
 pub fn receipts(home: Home, id: str, cursor: u64) -> Vec<str> needs { Disk } fails { protocol.Fault } {
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
-    let _ = require(mut db,home,id)?
+    let _ = readable(mut db,home,id)?
     let cutoff = config.iso_millis(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 300_000_000_000 })
     let positions = db.recent_receipts(id,cutoff,cursor) catch { _ => fail busy() }
     let frames: Vec<str> = []
@@ -210,6 +210,6 @@ pub fn record(home: Home, thread: str, turn: str, data: str) -> u64 needs { Disk
 pub fn tail(home: Home, thread: str) -> u64 needs { Disk } fails { protocol.Fault } {
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
-    let _ = require(mut db,home,thread)?
+    let _ = readable(mut db,home,thread)?
     db.journal_tail(thread) catch { _ => fail busy() }
 }

@@ -66,6 +66,7 @@ fn State.ask_helper(mut s: State) {
     let params = loose.object([("threadId",loose.text(id)),("includeTurns",loose.flag(true))])
     let sent = s.issue("thread/read",params,"","$HELPER_CALL$id")
     s.helper[0].loading = sent
+    s.helper[0].followed = false
 }
 
 /// The step that started a helper, in the chat or in the helper that shows now.
@@ -97,7 +98,7 @@ fn is_helper_call(p: Pending) -> bool { p.method is "thread/read" | "thread/resu
 /// Takes the answer of the server, or none when it refused.
 fn State.helper_reply(mut s: State, p: Pending, v: std.json.Value, why: str) {
     if s.helper.is_empty() || p.value[HELPER_CALL.len()..] != s.helper[0].active { return }
-    if p.method == "thread/resume" { return }
+    if p.method == "thread/resume" { s.helper[0].followed = true; return }
     let id = s.helper[0].active.clone()
     s.helper[0].loading = false
     if why != "" { s.helper[0].error = shorten(why,300); return }
@@ -129,11 +130,13 @@ priv fn State.skip_prompt(mut h: State) {
 /// Takes news about the helper's thread. Says whether it was that.
 fn State.helper_event(mut s: State, method: str, p: std.json.Value) -> bool {
     if s.helper.is_empty() || string(p,"threadId") != s.helper[0].active { return false }
+    // Until the server follows the transcript, the news is in what it reads or in what it sends next.
+    if !s.helper[0].followed { return true }
     let (turn,item) = (string(p,"turnId"),string(p,"itemId"))
     for h in mut s.helper {
         match method {
             "turn/started" => h.running = shorten(string(get(p,"turn"),"id"),1024)
-            "turn/completed" => h.running = ""
+            "turn/completed" => { h.running = ""; h.feed.end_turn() }
             "item/started" | "item/completed" => { h.feed.item(turn,get(p,"item"),method == "item/completed"); h.skip_prompt() }
             "item/agentMessage/delta" => h.feed.stream(turn,item,.Agent,string(p,"delta"))
             "item/reasoning/delta" => h.feed.stream(turn,item,.Reason,string(p,"delta"))

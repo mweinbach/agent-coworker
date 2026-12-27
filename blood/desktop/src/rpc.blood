@@ -564,7 +564,8 @@ fn State.store_chat(mut s: State, chat: Chat) {
 
 fn State.event(mut s: State, method: str, p: std.json.Value) {
     if method == "thread/started" {
-        if parse_chat(get(p,"thread")) is .Some(row) { s.store_chat(row) }
+        // The transcript of a helper is no chat of its own.
+        if parse_chat(get(p,"thread")) is .Some(row) && !s.helper.any({ h => h.active == row.id }) { s.store_chat(row) }
         return
     }
     if method == "cowork/session/configUpdated" { let c = get(p,"config"); s.model_changed(string(p,"sessionId"),string(c,"provider"),string(c,"model")); return }
@@ -593,7 +594,9 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
             if s.notify && (s.screen != .Chat || s.chrome.hidden) { s.effects.push(.Notify) }
             s.waiting = false
             s.steers_ended("Steer was not applied before the turn ended.")
-            s.clear_decisions()
+            s.end_turn_decisions()
+            s.end_runs()
+            s.feed.end_turn()
             let status = string(result,"status")
             if status == "failed" { s.error = "Turn failed. You can edit and try again." }
             if status == "interrupted" { s.info = "Stopped." }

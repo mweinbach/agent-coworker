@@ -200,6 +200,9 @@ fn Feed.load(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value = .Nu
     active
 }
 
+/// The turn ended while the chat was open.
+fn Feed.end_turn(mut f: Feed) { f.stop_steps("") }
+
 /// Nothing runs any more outside the active turn, though a turn that was cut off never said so of its steps.
 priv fn Feed.stop_steps(mut f: Feed, active: str) {
     for i in 0..f.rows.len() {
@@ -208,6 +211,7 @@ priv fn Feed.stop_steps(mut f: Feed, active: str) {
             let ended = step.clone()
             ended.state = .Stopped
             f.rows[i].step = .Some(move ended)
+            f.gather(i)
         }
     }
 }

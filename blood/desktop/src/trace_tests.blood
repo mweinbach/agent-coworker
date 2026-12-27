@@ -13,10 +13,33 @@ test "neighbouring steps are one group with a sentence, and messages divide them
     let lines: Vec<str> = []
     for i in 0..f.rows.len() { if f.rows[i].is_step() && f.rows[i].head == i { lines.push(f.rows[i].group.sentence.clone()) } }
     assert lines.len() == 5
-    assert lines[0] == "Read 5 files, ran a command, updating plan, 1 failed"
+    assert lines[0] == "Read 5 files, ran a command, tried to update plan, 1 failed"
     assert lines[1] == "Read 2 files, ran 3 commands"
     assert lines[3] == "Edited theme.rs, ran a command"
     assert lines[4] == "Created 2 files, ran a command, edited a file, ran a subagent"
+}
+
+test "a step that failed says what was tried, and changed nothing" {
+    let s = State {}
+    let write = r#"{"id":"w","type":"toolCall","toolName":"write","state":"output-error","args":{"path":"/tmp/outside.txt","content":"a\nb\n"},"error":"Not allowed"}"#
+    let step = step_from(write)
+    assert step.verb() == "Tried to create" && step.object == "outside.txt" && step.added == 0
+    let t = Tally {}
+    t.add(step)
+    assert t.sentence() == "Tried to create outside.txt, 1 failed"
+    t.add(step_from(write.replace("output-error","completed")))
+    assert t.sentence() == "Created 2 files, 1 failed"
+    assert files_line(1,false) == "Change to 1 file" && files_line(1,true) == "1 file changed" && files_line(3,true) == "3 files changed"
+}
+
+test "a question reads as one, asked once or several at a time" {
+    let one = step_from(r#"{"type":"toolCall","toolName":"AskUserQuestion","state":"input-available","args":{"question":"Which region?","options":["Europe"]}}"#)
+    assert one.phrase() == "Waiting for your answer" && one.verb() == "Asking" && one.object == "Which region?"
+    let two = step_from(r#"{"type":"toolCall","toolName":"ask_user_question","state":"completed","args":{"questions":[{"question":"Where?"},{"question":"When?"}]}}"#)
+    assert two.verb() == "Asked" && two.object == "Where? +1 more"
+    let t = Tally {}
+    t.add(two)
+    assert t.sentence() == "Asked a question"
 }
 
 test "steps count the lines of patches, new files and replaced text" {

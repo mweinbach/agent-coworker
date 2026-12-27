@@ -229,7 +229,7 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
         }
         if !step.pictures.is_empty() { trace_pictures(s,mut v,p,step.pictures,wide) }
         if step.cut { line(mut v,"Output truncated",p.warning,12.5) }
-        if !d.patch.is_empty() { change_view(mut v,p,d,step.split,s.row_number(at),wide) }
+        if !d.patch.is_empty() { change_view(mut v,p,d,step.state == .Done,step.split,s.row_number(at),wide) }
         if step.raw { code_panel(s,mut v,p,"raw",d,key,wide) }
         else { v.row("json",ui.Box { h: .Fixed { pt: 24.0 } }) { mut v => quiet_button(mut v,p,"show","Show raw JSON",.Chat(.Raw(s.row_number(at)))) } }
     }
@@ -326,11 +326,17 @@ priv fn code_panel(s: State, mut v: ui.View<Msg>, p: Paint, key: str, d: Detail,
     }
 }
 
+/// Only a step that worked has changed the files.
+fn files_line(count: u64, made: bool) -> str {
+    let files = if count == 1 { "1 file" } else { "$count files" }
+    if made { "$files changed" } else { "Change to $files" }
+}
+
 /// A change to files, in one column or with the old text beside the new.
-priv fn change_view(mut v: ui.View<Msg>, p: Paint, d: Detail, split: bool, at: u64, width: f32) {
+priv fn change_view(mut v: ui.View<Msg>, p: Paint, d: Detail, made: bool, split: bool, at: u64, width: f32) {
     v.col("change",ui.Box { gap: 6.0 }) { mut v =>
         v.row("bar",ui.Box { align: .Center, gap: 6.0, h: .Fixed { pt: 28.0 } }) { mut v =>
-            words(mut v,"files","${d.files} ${if d.files == 1 { "file changed" } else { "files changed" }}",p.dim)
+            words(mut v,"files",files_line(d.files,made),p.dim)
             v.space()
             if split { quiet_button(mut v,p,"unified","Unified",.Chat(.Split(at,false))) } else { small_button(mut v,p,"unified","","Unified",.Chat(.Split(at,false))) }
             if split { small_button(mut v,p,"split","","Split",.Chat(.Split(at,true))) } else { quiet_button(mut v,p,"split","Split",.Chat(.Split(at,true))) }

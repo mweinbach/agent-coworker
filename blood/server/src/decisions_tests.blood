@@ -291,3 +291,21 @@ test "going past a file's protection needs an approval of this change" {
         assert (loose.string_at(params, "detail") ?? "").contains("only comments") && (loose.string_at(params, "detail") ?? "").contains("/work/a.docx")
     }
 }
+
+test "a turn takes the sandbox from the user's settings, and a folder can't change it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-user-sandbox")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        assert !home.sandbox.network && with_sandbox(home)?.sandbox == config.Sandbox {}
+        for dir in [home.root.clone(),config.join(home.cwd,".cowork")] { std.sys.Fs.make_dir_all(config.join(dir,"config"))? }
+        std.sys.write_text(config.join(home.root,"config/config.json"),r#"{"sandbox":{"mode":"read-only","network":false}}"#)?
+        std.sys.write_text(config.join(home.cwd,".cowork/config.json"),r#"{"sandbox":{"mode":"danger-full-access","network":true}}"#)?
+        assert with_sandbox(home)?.sandbox == config.Sandbox { mode: .ReadOnly, network: false }
+        home.user_env = runtime_core.with(home.user_env,"AGENT_SANDBOX","workspace-write")
+        assert with_sandbox(home)?.sandbox == config.Sandbox { mode: .WorkspaceWrite, network: false }
+        // Settings that can't be read give no rights.
+        std.sys.write_text(config.join(home.root,"config/config.json"),"{")?
+        assert (try with_sandbox(home)).is_err()
+    }
+}

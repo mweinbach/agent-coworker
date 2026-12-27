@@ -19,9 +19,24 @@ fn extension_config(home: harness.Home) -> config.AgentConfig needs { std.sys.Fs
     }
     let specs = config_core.ProviderSpecs.bundled() catch { _ => fail harness.busy() }
     let options = config.LoadOptions {
-        cwd: home.cwd.clone(), home: base, built_in_dir: config.join(home.root, "bundled"), env: std.sys.EnvMap.empty(),
+        cwd: home.cwd.clone(), home: base, built_in_dir: config.join(home.root, "bundled"), env: sandbox_env(home),
     }
     config.load_config(options, specs, config.ModelRegistry.of_models([])) catch { _ => fail harness.invalid("Could not read workspace settings.") }
+}
+
+/// Of the user's environment only the variable about the sandbox counts. The others belong to other programs.
+priv fn sandbox_env(home: harness.Home) -> std.sys.EnvMap {
+    let none = std.sys.EnvMap.empty()
+    if home.user_env.get("AGENT_SANDBOX") is .Some(mode) { runtime_core.with(none,"AGENT_SANDBOX",mode) } else { none }
+}
+
+/// The same home with what the user's settings say about commands now. A folder's own settings can't change that.
+fn with_sandbox(home: harness.Home) -> harness.Home needs { std.sys.Fs, std.sys.Clock } fails { protocol.Fault } {
+    // Another folder than Cowork's own has no settings, so it keeps the strict ones.
+    if (try std.path.file_name_in(std.path.host_flavor(),home.root)) != .Ok(".cowork") { return home.clone() }
+    let out = home.clone()
+    out.sandbox = extension_config(home)?.sandbox
+    out
 }
 
 fn Extensions.of(home: harness.Home, cwd: Option<str>) -> Extensions needs { harness.Disk } fails { protocol.Fault } {

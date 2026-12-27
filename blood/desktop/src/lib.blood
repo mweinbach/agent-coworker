@@ -389,7 +389,7 @@ fn State.keep_window(mut s: State, mut win: ui.Window, scene: ui.Scene<Msg>) -> 
     s.images(mut win)
     s.remote.update_image(mut win)
     if s.measured(scene) { dirty = true }
-    if s.slides_window(mut win) { dirty = true }
+    if s.slides_window(mut win,scene.slab.v.vp()) { dirty = true }
     if s.showing_slides() && s.slides.measured(scene) { dirty = true }
     dirty
 }

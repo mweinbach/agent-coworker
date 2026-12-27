@@ -119,7 +119,9 @@ fn move_filter_in(mut x: office_files.Xml, root: office_files.NodeId, shift: Sli
 
 fn Editor.change_rows(mut e: Editor, op: RowChange, delete: bool) -> str fails { Error } {
     let sheet = e.sheet_for(op.sheet)?
-    e.change_structure(sheet, op.at, op.count, sheet_formulas.Shift { at: 0, count: 0, delete })?
+    let said = e.change_structure(sheet, op.at, op.count, sheet_formulas.Shift { at: 0, count: 0, delete })?
+    if !delete { e.fill_inserted(sheet, op.at - 1, op.count ?? 1)? }
+    said
 }
 
 fn Editor.change_columns(mut e: Editor, op: ColumnChange, delete: bool) -> str fails { Error } {

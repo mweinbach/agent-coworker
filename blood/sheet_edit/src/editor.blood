@@ -234,6 +234,18 @@ pub fn Editor.new(move file: sheet_files.XlsxFile, move book: sheet_model.Workbo
     e
 }
 
+/// The same when the caller calculated formulas that have no value in the file, such as those that a script wrote. The file gets
+/// the values of these cells, and that is no change that can be undone.
+pub fn Editor.new_with_values(
+    move file: sheet_files.XlsxFile, move book: sheet_model.Workbook, calculated: [sheet_formulas.Key],
+) -> Editor fails { Error } {
+    let e = Editor.new(file, book)?
+    if calculated.len == 0 { return e }
+    for key in calculated { e.store_value(key)? }
+    let Editor { file: filled, book: same, .. } = e
+    Editor.new(filled, same)?
+}
+
 fn Editor.add_state(mut e: Editor) {
     e.states.push(SheetState { id: e.next_id })
     e.next_id += 1

@@ -351,6 +351,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         s.loading = false
         s.usage.unavailable()
     }
+    if p.method == "thread/resume" { s.feed.follow() }
     if p.method == "turn/steer" { s.steer_failed(p.value,message); return }
     if p.method == "thread/start" {
         s.starting = false
@@ -485,6 +486,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             s.ask("thread/resume",data,p.thread)
         }
         "thread/resume" => {
+            s.feed.follow()
             let health = get(v,"replayHealth")
             if get(health,"snapshotRequired").as_bool() == .Some(true) {
                 if s.watch > 0 { s.error = "Chat changed during replay. Refresh to retry."; return }
@@ -605,7 +607,10 @@ priv fn State.raise_chat(mut s: State, at: u64) {
 
 fn State.event(mut s: State, method: str, p: std.json.Value) {
     if method == "thread/started" {
-        if parse_chat(get(p,"thread")) is .Some(row) { s.store_chat(row) }
+        // The transcript of a helper is no chat of its own.
+        let .Some(row) = parse_chat(get(p,"thread")) else { return }
+        for i in 0..s.helper.len() { if s.helper[i].active == row.id { return } }
+        s.store_chat(row)
         return
     }
     if method == "cowork/session/configUpdated" { let c = get(p,"config"); s.model_changed(string(p,"sessionId"),string(c,"provider"),string(c,"model")); return }
@@ -634,7 +639,9 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
             if s.notify && (s.screen != .Chat || s.chrome.hidden) { s.effects.push(.Notify) }
             s.waiting = false
             s.steers_ended("Steer was not applied before the turn ended.")
-            s.clear_decisions()
+            s.end_turn_decisions()
+            s.end_runs()
+            s.feed.end_turn()
             let status = string(result,"status")
             // An error in the chat says more, and has a button to try again.
             if status == "failed" && !s.feed.rows.any({ row => row.turn == id && row.role is .Failure }) { s.error = "Turn failed. You can edit and try again." }

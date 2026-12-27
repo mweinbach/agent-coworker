@@ -343,7 +343,7 @@ fn chat_menu(s: State, c: Chat) -> Vec<MenuItem> {
     let id = c.id.clone()
     let sections: Vec<MenuItem> = [MenuItem { label: "No section", msg: .Chrome(.Change(id.clone(),.Section,"")), checked: c.section == "" }]
     for g in s.chrome.sections { sections.push(MenuItem { label: g.name.clone(), msg: .Chrome(.Change(id.clone(),.Section,g.id.clone())), checked: g.id == c.section }) }
-    sections.push(MenuItem { label: "New section...", icon: "folder-plus", msg: .Chrome(.AskSection(id.clone())), group: .Some("") })
+    sections.push(MenuItem { label: "New section…", icon: "folder-plus", msg: .Chrome(.AskSection(id.clone())), group: .Some("") })
     let blank = c.preview == "" && !(id == s.active && !s.feed.rows.is_empty())
     [
         MenuItem { label: "Open in new window", msg: .Chrome(.OpenWindow(id.clone())) },

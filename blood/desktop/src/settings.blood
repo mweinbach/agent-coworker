@@ -46,6 +46,7 @@ fn page_intro(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.col("intro",ui.Box { gap: 8.0, pad: ui.Insets { bottom: 24.0 } }) { mut v =>
         page_text(mut v,"about",section_about(s.settings_page()),p.dim)
         if compact && has_actions(s) { v.row("actions",ui.Box { gap: 8.0, align: .Center }) { mut v => page_actions(s,mut v,p) } }
+        if s.error != "" || s.info != "" || (s.root != "" && s.link != .Open) { spacer(mut v,"above-banner",4.0) }
         banner(s,mut v,p)
     }
 }

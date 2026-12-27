@@ -44,9 +44,9 @@ fn tone_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, picture: str
 /// A button of any width. Without a message it is off.
 priv fn press_button(mut v: ui.View<Msg>, p: Paint, key: str, face: (str,str), tone: Tone, w: ui.Sizing, h: f32, msg: Option<Msg>) {
     let (label,picture) = face
-    let (bg,ink) = tone_colors(p,tone)
     let live = msg.is_some()
-    let style = if live { tone_style(mut v,p,tone,if h < 28.0 { .Small } else { .Regular }) } else { v.style(ui.Style { bg: .Some(bg), radius: if h < 28.0 { 7.0 } else { 8.0 }, opacity: 0.45 }) }
+    let (bg,ink) = if live { tone_colors(p,tone) } else { off_colors(p,tone) }
+    let style = if live { tone_style(mut v,p,tone,if h < 28.0 { .Small } else { .Regular }) } else { v.style(ui.Style { bg: .Some(bg), radius: if h < 28.0 { 7.0 } else { 8.0 } }) }
     v.row(key,ui.Box { w, h: .Fixed { pt: h }, style, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.xy(if h < 28.0 { 10.0 } else { 12.0 },0.0) }) { mut v =>
         if msg is .Some(m) { v.on_click(m.clone()) }
         if picture != "" { symbol(mut v,"icon",picture,14.0,ink) }
@@ -554,7 +554,7 @@ fn date_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f
         }
         let shown = if value is .Some(day) { let (y,m,d) = civil(day); "${MONTHS[(m-1).to_u64()][0..3]} $d, $y" } else if n.word("placeholder") == "" { "Pick a date…" } else { n.word("placeholder") }
         let own = std.num.min(width,188.0)
-        if n.flag("disabled") { quiet_box(mut v,p,shown,own,"clock"); return }
+        if n.flag("disabled") { quiet_box(mut v,p,shown,own,"calendar"); return }
         let key = "${b.key}#${n.id}"
         let open = s.popup.key == key
         let style = v.style(ui.Style {
@@ -566,7 +566,7 @@ fn date_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f
             opens_popup_in_chat(mut v) { at => Popup { key: key.clone(), at, card: .Date, width: 248.0 } }
             v.row("look",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
                 v.decorative()
-                symbol(mut v,"icon","clock",14.0,p.dim)
+                symbol(mut v,"icon","calendar",14.0,p.dim)
                 caption(mut v,"value",shown,if value.is_none() { p.faint } else { p.text },14.0,0,true)
                 symbol(mut v,"arrow","chevron-down",14.0,p.dim)
             }

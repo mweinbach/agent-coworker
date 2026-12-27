@@ -57,18 +57,18 @@ fn State.rail_toggle(s: State, f: Frame) -> Msg {
 priv fn title_button(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, now: Shown, w: f32) {
     let title = s.page_title()
     let open = s.popup.card == .Details
-    let project = s.project_folder() && w >= COMPACT
+    let project = s.project_folder() && w >= COMPACT && now.page >= 520.0
     let name = shorten(folder_title(s.root),24)
-    let room = now.page-if f.side > 0.0 { 150.0 } else { 270.0 }-if project { 7.0*name.len().to_f32()+20.0 } else { 0.0 }
-    let letters = std.num.clamp(room/7.6,6.0,120.0).to_u64()
-    let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+    let room = now.page-56.0-if f.side > 0.0 { 0.0 } else { 130.0 }-if now.rail > 0.0 { 0.0 } else { 34.0 }-if s.busy() { 114.0 } else { 0.0 }-if project { v.measure_text(name,font(14.0,0))+20.0 } else { 0.0 }
+    let shown = fitted(mut v,title,font(14.0,1),std.num.max(room,46.0))
+    let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { p.ground }), hover_bg: .Some(if open { p.pressed } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
     v.row("title",ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
         v.on_click(.Popup(.Close))
         if project {
             caption(mut v,"project",name,p.dim,14.0,0,false)
             caption(mut v,"slash","/",p.faint,14.0,0,false)
         }
-        caption(mut v,"name",shorten(title,letters),if s.usage.stopped() { p.danger } else { p.text },14.0,1,false)
+        caption(mut v,"name",shown,if s.usage.stopped() { p.danger } else { p.text },14.0,1,false)
         symbol(mut v,"arrow","chevron-down",12.0,p.faint)
     }
     v.describe(if open { ui.EXPANDED } else { 0u8 },"")
@@ -156,7 +156,7 @@ fn details_card(s: State, mut v: ui.View<Msg>, p: Paint) {
 fn connection_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.root == "" || s.link == .Open || s.server_failed() { return }
     let waits = s.link == .Starting
-    let (title,about) = if waits { ("Connecting to workspace server...","Establishing WebSocket JSON-RPC session.") }
+    let (title,about) = if waits { ("Connecting to the workspace server…","This usually takes a moment.") }
         else { ("Workspace connection lost","Restart the workspace server to restore live updates.") }
     let bg = v.style(ui.Style { bg: .Some(p.tint(if waits { p.info } else { p.danger },0.10)) })
     v.row("connection",ui.Box { style: bg, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0,8.0) }) { mut v =>
@@ -179,12 +179,12 @@ fn server_card(s: State, mut v: ui.View<Msg>, p: Paint) {
         v.col("card",ui.Box { max_w: 520.0, style: frame, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
             v.row("head",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 symbol(mut v,"icon","circle-alert",18.0,p.danger)
-                caption(mut v,"title",if s.one_off { "Workspace server unavailable" } else { "${folder_title(s.root)} server unavailable" },p.text,15.0,1,true)
+                caption(mut v,"title",if s.one_off { "Cowork couldn't start here" } else { "Cowork couldn't start in ${folder_title(s.root)}" },p.text,15.0,1,true)
             }
-            paragraph(mut v,"why",if s.error == "" { "Workspace server is not responding." } else { s.error.clone() },p.dim,14.0)
+            paragraph(mut v,"why",if s.error == "" { "Cowork's server isn't answering." } else { s.error.clone() },p.dim,14.0)
             v.row("answers",ui.Box { gap: 8.0 }) { mut v =>
-                action(mut v,p,"retry","Retry server start",.Primary,.Reconnect)
-                if v.vp().w >= 560.0 { action(mut v,p,"export","Export diagnostics",.Soft,.ExportDiagnostics) }
+                action(mut v,p,"retry","Try again",.Primary,.Reconnect)
+                if v.vp().w >= 560.0 { action(mut v,p,"export","Export diagnostics",.Border,.ExportDiagnostics) }
                 action(mut v,p,"settings","Open Settings",.Quiet,.Navigate(.Settings))
             }
         }

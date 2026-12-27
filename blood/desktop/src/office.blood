@@ -67,5 +67,7 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.pdf_open() { pdf_screen(s,mut v,p); return }
     if s.text_open() { text_screen(s,mut v,p); return }
     if s.preview.kind is .Picture { picture_screen(s,mut v,p); return }
-    v.col("preview",ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v => paragraph(mut v,"note","Binary file preview is not supported inline. Use Open in default app.",p.dim,15.0) }
+    v.col("preview",ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+        empty_within(mut v,p,"none","file",("No preview for this kind of file","Open it in the app that you use for it."),280.0) { mut v => action(mut v,p,"open","Open in default app",.Soft,.Chrome(.OpenOutside(s.open_path()))) }
+    }
 }

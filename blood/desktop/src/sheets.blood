@@ -68,12 +68,12 @@ fn State.palette_hits(s: State) -> Vec<Hit> {
     let c = if std.os.macos() { "⌘" } else { "Ctrl+" }
     let actions: Vec<Hit> = [
         Hit { group: "Actions", icon: "plus", title: "New chat", about: "Start a fresh conversation in the active workspace", msg: .New },
-        Hit { group: "Actions", icon: "side-popout", title: "Open Quick Chat", about: "Launch compact floating Quick Chat", msg: .Chrome(.QuickWindow) },
+        Hit { group: "Actions", icon: "side-popout", title: "Open quick chat", about: "A small floating chat window", msg: .Chrome(.QuickWindow) },
         Hit { group: "Actions", icon: "side-sparkles", title: "Open overview window", about: "A small window with the project and recent conversations", msg: .Chrome(.Overview) },
-        Hit { group: "Actions", icon: "zoom-in", title: "Zoom In", about: "Increase interface scale ($c=)", msg: .Chrome(.Scale(1)) },
-        Hit { group: "Actions", icon: "zoom-out", title: "Zoom Out", about: "Decrease interface scale ($c-)", msg: .Chrome(.Scale(-1)) },
-        Hit { group: "Actions", icon: "side-refresh", title: "Actual Size", about: "Reset interface zoom scale to 100% (${c}0)", msg: .Chrome(.Scale(0)) },
-        Hit { group: "Actions", icon: "side-folder-plus", title: "Add project folder...", about: "Choose a workspace directory from disk", msg: .ChooseFolder },
+        Hit { group: "Actions", icon: "zoom-in", title: "Zoom in", about: "Increase interface scale ($c=)", msg: .Chrome(.Scale(1)) },
+        Hit { group: "Actions", icon: "zoom-out", title: "Zoom out", about: "Decrease interface scale ($c-)", msg: .Chrome(.Scale(-1)) },
+        Hit { group: "Actions", icon: "side-refresh", title: "Actual size", about: "Reset interface zoom scale to 100% (${c}0)", msg: .Chrome(.Scale(0)) },
+        Hit { group: "Actions", icon: "side-folder-plus", title: "Add project folder…", about: "Choose a workspace directory from disk", msg: .ChooseFolder },
         Hit { group: "Actions", icon: "side-folder", title: "Toggle left sidebar", about: "Show or collapse workspace and thread navigation", msg: .Sidebar },
         Hit { group: "Actions", icon: "type-text", title: "Toggle context inspector", about: "Show or hide usage, subagents, workflows, and files", msg: .Inspector },
         Hit { group: "Actions", icon: "side-sparkles", title: if s.dark { "Switch to Light theme" } else { "Switch to Dark theme" }, about: "Toggle appearance mode", msg: .Theme(!s.dark) },
@@ -250,7 +250,7 @@ priv fn finder(s: State, mut v: ui.View<Msg>, p: Paint) {
                 }
                 hairline(mut v,"above-foot",q)
                 v.row("foot",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 12.0, pad: ui.Insets { left: 16.0, right: if search { 8.0 } else { 16.0 } } }) { mut v =>
-                    caption(mut v,"keys",if !search { "↑↓ navigate · Enter run" } else if wide < 460.0 { "↑↓ navigate · Enter open" } else { "↑↓ navigate · Enter open · ⌘1-9 quick jump · Esc close" },q.faint,12.0,0,true)
+                    caption(mut v,"keys",if !search { "↑↓ navigate · Enter run" } else if wide < 460.0 { "↑↓ navigate · Enter open" } else { chord("↑↓ navigate · Enter open · ⌘1-9 quick jump · Esc close") },q.faint,12.0,0,true)
                     if search { action(mut v,q,"close","Close",.Quiet,.Chrome(.CloseSheet)) } else { badge(mut v,q,"escape","Esc close") }
                 }
             }
@@ -295,7 +295,7 @@ priv fn scope_chip(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool
 }
 
 priv fn hit_row(mut v: ui.View<Msg>, p: Paint, i: u64, hit: Hit, chosen: bool, keys: str) {
-    let style = v.style(ui.Style { bg: .Some(if chosen { p.select } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    let style = v.style(ui.Style { bg: .Some(if chosen { p.select } else { p.ground }), hover_bg: .Some(if chosen { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0 })
     v.row("hit-$i",ui.Box { h: .Fixed { pt: if hit.about == "" { ROW } else { 44.0 } }, style, align: .Center, gap: 11.0, pad: ui.Insets.xy(11.0,0.0) }) { mut v =>
         v.on_click(.ChooseResult(i))
         symbol(mut v,"icon",hit.icon,16.0,p.text)

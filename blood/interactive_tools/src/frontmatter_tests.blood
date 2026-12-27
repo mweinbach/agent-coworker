@@ -59,3 +59,9 @@ test "metadata and triggers as in the catalog" {
         assert (try parse_skill_frontmatter(bad)) is .Err(_)
     }
 }
+
+test "allowed tools may be a list" {
+    let skill = parse_document("print", "SKILL.md", "---\nname: print\ndescription: Prints\nallowed-tools:\n  - Read\n  - Bash(git *)\n---\nBody.\n", .Project, true)?
+    assert skill.allowed_tools == .Some("Read, Bash(git *)")
+    assert (try parse_document("print", "SKILL.md", "---\nname: print\ndescription: Prints\nallowed-tools: [{a: 1}]\n---\nBody.\n", .Project, true)).is_err()
+}

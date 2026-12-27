@@ -22,6 +22,27 @@ pub fn check(home: Home) needs { Disk } fails { protocol.Fault } {
     let _ = db.journal_totals() catch { _ => fail busy() }
 }
 
+/// [[check]] at the start of a server, which is when a damaged store is found and repaired. Says what that did.
+pub fn check_first(home: Home) -> str needs { Disk } fails { protocol.Fault } {
+    let news = {
+        let db = open_store(home.root)?
+        defer storage.SessionDb.close(move db)
+        if db.repaired is .Some(r) { repair_news(r) } else { "" }
+    }
+    check(home)?
+    news
+}
+
+priv fn repair_news(r: storage.Repair) -> str {
+    let kept = match r.chats {
+        0 => "None of your saved chats could be read, so the list starts empty."
+        1 => "One chat could be saved, others may be missing."
+        n => "$n chats could be saved, others may be missing."
+    }
+    let file = r.backup[(r.backup.find("sessions.db") ?? 0)..]
+    "The file with your chats was damaged. $kept The damaged file stays beside it as $file."
+}
+
 /// A chat that the user owns. What changes a thread takes only these.
 fn require(mut db: storage.SessionDb, home: Home, id: str) -> storage.SessionRecord needs { std.sys.Fs } fails { protocol.Fault } {
     let row = readable(mut db,home,id)?

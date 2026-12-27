@@ -24,12 +24,12 @@ pub linear struct SessionDb {
     /// Journal failures that couldn't be saved yet, by thread.
     priv unsaved_failures: Map<str, JournalFailure>,
     pub path: str,
-    /// Where a damaged database was moved, if opening found one.
-    pub quarantined: Option<str>,
+    /// What opening did about a damaged database, if it found one.
+    pub repaired: Option<Repair>,
 }
 
 /// Opens the database under the write lock, creating or migrating it as needed. A damaged file is
-/// kept as `<path>.corrupt.<time>.<id>.bak` and replaced with an empty one.
+/// kept as `<path>.corrupt.<time>.<id>.bak` and replaced with one that has all that could still be read.
 pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
@@ -45,16 +45,18 @@ pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
     let lock = WriteLock.acquire(options.root_dir, "bootstrap_session_db", options.lock)?
     defer WriteLock.release(move lock)
 
-    let quarantined: Option<str> = .None
+    let repaired: Option<Repair> = .None
     // Only quarantine when opening/migrating the writer sees file damage (not a reader-only error).
     // It has to look damaged twice, in case another process was changing it the first time.
     let key = std.crypto.SipKey.random()?
+    // A repair that was killed in its last step.
+    if !(std.sys.Fs.exists(path) ?? true) && (std.sys.Fs.exists("${path}.rescued") ?? false) { std.sys.Fs.rename("${path}.rescued", path)? }
     let writer = open_and_migrate_writer(path, old, key, options.busy_timeout_ms) catch {
         bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Truncated => {
             std.sys.Clock.sleep(std.time.millis(200))
             open_and_migrate_writer(path, old, key, options.busy_timeout_ms) catch {
                 bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Truncated => {
-                    quarantined = .Some(quarantine(path)?)
+                    repaired = .Some(repair(path, old, key, options.busy_timeout_ms)?)
                     open_and_migrate_writer(path, old, key, options.busy_timeout_ms)?
                 }
                 _ => ?,
@@ -79,7 +81,7 @@ pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
         lock: options.lock,
         unsaved_failures: Map.new(),
         path: path.clone(),
-        quarantined,
+        repaired,
     }
 }
 
@@ -205,6 +207,21 @@ fn open_when_free(path: str, writable: bool, key: std.crypto.SipKey, timeout_ms:
         }
         std.sys.Clock.sleep(std.time.millis(10))
     }
+}
+
+/// Replaces a damaged database. The new one is complete before the old one moves, so a program killed in between loses nothing.
+priv fn repair(path: str, sessions_dir: str, key: std.crypto.SipKey, busy_timeout_ms: u64) -> Repair needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { std.os.Errno, std.sys.IoError } {
+    let (draft, ready) = ("${path}.rescue", "${path}.rescued")
+    for left in [draft.clone(), ready.clone()] { for suffix in ["", "-wal", "-shm", "-journal"] { let _ = config.removed("${left}${suffix}") } }
+    let chats: Option<Option<u64>> = try salvage(path, draft, sessions_dir, key, busy_timeout_ms)
+    let saved: Option<u64> = if chats is .Some(.Some(n)) && !(std.sys.Fs.exists("${draft}-wal") ?? true) { .Some(n) } else { .None }
+    if saved.is_some() { std.sys.Fs.rename(draft, ready)? }
+    let backup = quarantine(path)?
+    if saved.is_some() { std.sys.Fs.rename(ready, path)? }
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = config.removed("${draft}${suffix}") }
+    Repair { backup, chats: saved ?? 0 }
 }
 
 /// Moves the database and its sidecars aside. If one can't be moved this fails, so old WAL frames

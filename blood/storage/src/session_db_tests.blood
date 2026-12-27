@@ -29,7 +29,7 @@ test "data survives closing and reopening, and the lock is released" {
 
         let again = SessionDb.open(OpenOptions { root_dir: root })?
         defer SessionDb.close(move again)
-        assert again.quarantined is .None
+        assert again.repaired is .None
         assert count(mut again, "SELECT count(*) FROM sessions")? == 1
     }
 }
@@ -59,10 +59,12 @@ test "a damaged database is kept beside the new one" {
         std.sys.write_text("${path}-wal", "old frames")?
         let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
         defer SessionDb.close(move db)
-        let .Some(backup) = db.quarantined.clone() else {
+        let .Some(done) = db.repaired.clone() else {
             assert false
             return
         }
+        let backup = done.backup
+        assert done.chats == 0
         assert std.sys.Fs.read_text(backup)? == junk
         assert std.sys.Fs.read_text("${backup}-wal")? == "old frames"
         assert count(mut db, "SELECT count(*) FROM schema_migrations")? == STEPS.len.to_i64() + 1

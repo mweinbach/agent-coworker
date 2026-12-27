@@ -12,9 +12,13 @@ fn Clients.name(mut c: Clients, job: harness.Job) {
     if c.titles.len() < MOST_TITLES { c.titles.push(work.clone()) }
 }
 
+/// How often to try again to save what a full disk refused.
+priv const LATE_EVERY_NS: u64 = 3_000_000_000
+
 /// One small request at a time, so that it never takes a worker from a turn.
 fn title_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { TurnRuntime } {
     let waiting: Vec<Waiting> = []
+    let tried = std.sys.Clock.now()
     while !std.tasks.scope_cancelled() {
         let next: Option<harness.Naming> = sticky.with_mutex { mut c => c.titles.try_remove(0) }
         if next is .Some(work) {
@@ -24,6 +28,10 @@ fn title_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clien
             }
         }
         waiting = [Waiting { work: w.work.clone(), name: w.name.clone() } for w in waiting if !is_at_rest(home,sticky,w)]
+        if std.sys.Clock.now() > tried + LATE_EVERY_NS {
+            sticky.with_mutex { mut c => c.save_late(.None) }
+            tried = std.sys.Clock.now()
+        }
         std.tasks.sleep(std.time.millis(if next.is_some() { 5 } else { 60 })) catch { std.tasks.Cancelled { .. } => break }
     }
 }

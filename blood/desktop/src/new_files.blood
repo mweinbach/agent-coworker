@@ -125,7 +125,10 @@ priv fn put_entry(root: str, folder: str, name: str, is_folder: bool, now: str) 
     let file = std.sys.Fs.open(path,.CreateNew) catch { std.sys.IoError { .. } => fail failed }
     let done = try std.sys.Fs.write_all(file,bytes.view_of())
     std.sys.Fs.close_quiet(move file)
-    if done.is_err() { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} }; fail failed }
+    if done.is_err() {
+        if (try std.sys.Fs.remove(path)).is_err() { fail FileError { message: "The file could not be finished. An empty one may be left in the folder." } }
+        fail failed
+    }
 }
 
 /// The key of the field with the name.

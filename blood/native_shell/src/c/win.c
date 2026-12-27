@@ -239,9 +239,9 @@ static HICON tray_icon(void) {
     HBITMAP mask = CreateBitmap(side, side, 1, 1, NULL);
     HICON icon = NULL;
     if (color && mask && px) {
-        // The orange of the app's icon shows on a light and on a dark taskbar.
+        // The caramel of the app's icon shows on a light and on a dark taskbar.
         for (int i = 0; i < side * side; i++) {
-            px[i * 4] = 0x5C; px[i * 4 + 1] = 0x92; px[i * 4 + 2] = 0xE2;
+            px[i * 4] = 0x61; px[i * 4 + 1] = 0x92; px[i * 4 + 2] = 0xD3;
             px[i * 4 + 3] = cowork_mark((size_t)side, (size_t)(i % side), (size_t)(i / side));
         }
         ICONINFO made = { .fIcon = TRUE, .hbmMask = mask, .hbmColor = color };

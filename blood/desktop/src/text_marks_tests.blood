@@ -211,3 +211,33 @@ test "a button that is held for a moment is still clicked" {
     r.input([.Up { x, y }])
     assert r.s.screen == .Settings
 }
+
+test "words typed right after the palette or a question opens go to its field" {
+    let r = mark_rig(fixture("chat-demo"))
+    r.settle()
+    r.input([.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }])
+    assert r.s.chrome.sheet is .Palette
+    for _ in 0..4 { r.input([]) }
+    r.input([.Commit { text: "desk" }])
+    assert r.s.query.value == "desk"
+}
+
+test "a window that opens and a new chat take the words typed right away" {
+    let r = mark_rig(fixture("chat-demo"))
+    r.settle()
+    assert r.s.start_writing(mut r.w)
+    r.input([.Commit { text: "hello" }])
+    assert r.s.draft.value == "hello" && !r.s.start_writing(mut r.w) && r.s.chrome.write_first.is_none()
+    r.input([.Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } }])
+    assert r.s.active == ""
+    for _ in 0..4 { r.input([]) }
+    r.input([.Commit { text: "fresh" }])
+    assert r.s.draft.value == "fresh"
+}
+
+test "a question keeps the cursor out of the message box" {
+    let r = mark_rig(fixture("chat-demo"))
+    r.settle()
+    r.input([.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }])
+    assert !r.s.start_writing(mut r.w) && r.s.chrome.write_first.is_some()
+}

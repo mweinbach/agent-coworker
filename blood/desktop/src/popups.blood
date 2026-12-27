@@ -187,7 +187,8 @@ fn rising(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId {
 fn Paint.veil(p: Paint) -> ui.Color { p.scrim.with_alpha(p.scrim.a*std.num.clamp(p.shown,0.0,1.0)) }
 
 /// The style of what a card stands in: the card gets solid on its way.
-fn coming(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId { if p.shown >= 1.0 { ui.StyleId.none() } else { v.style(ui.Style { opacity: std.num.clamp(p.shown,0.0,1.0) }) } }
+/// It is never quite clear, because the library gives no focus to a field that cannot be seen, and forgets that it was asked.
+fn coming(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId { if p.shown >= 1.0 { ui.StyleId.none() } else { v.style(ui.Style { opacity: std.num.clamp(p.shown,0.01,1.0) }) } }
 
 /// Covers the window, so that nothing behind takes the click that closes what is open.
 fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
@@ -280,7 +281,7 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
             caption(mut v,"label",m.label,ink,14.0,0,true)
             if m.detail != "" { caption(mut v,"detail",m.detail,p.dim,12.0,0,true) }
         }
-        if m.keys != "" { caption(mut v,"keys",m.keys,p.faint,12.0,0,false) }
+        if m.keys != "" { caption(mut v,"keys",chord(m.keys),p.faint,12.0,0,false) }
         if m.checked { symbol(mut v,"check","check",16.0,p.text) }
         if m.leads || !m.more.is_empty() { symbol(mut v,"more","chevron-right",14.0,p.dim) }
     }
@@ -435,4 +436,9 @@ fn dialog(mut v: ui.View<Msg>, p: Paint, key: str, title: str, width: f32, close
             takes_marks(mut v)
         }
     }
+}
+
+test "menus write the keys the way the system does" {
+    assert chord("⌘⇧V") == if std.os.macos() { "⌘⇧V" } else { "Ctrl+Shift+V" }
+    assert chord(chord("⌥⌘F")) == chord("⌥⌘F") && chord("R") == "R"
 }

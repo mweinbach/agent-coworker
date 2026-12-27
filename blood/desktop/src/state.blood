@@ -65,6 +65,8 @@ struct State {
     popup: Popup = Popup {},
     chrome: Chrome = Chrome {},
     files_open: bool = false,
+    /// The server has to start again for a setting, once no chat works.
+    restart_due: bool = false,
     show_archived: bool = false,
     error: str = "",
     info: str = "",
@@ -74,6 +76,8 @@ struct State {
     verifying_exit: bool = false,
     reconnect: bool = false,
     ready_once: bool = false,
+    /// Why the last connection ended.
+    closed_why: str = "",
     tool_lineage: bool = false,
     retry_turn: ToolRetry = ToolRetry {},
     trace: bool = false,
@@ -322,7 +326,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
         return
     }
     let copied = s.chat.copied.clone()
-    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
+    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish) | .New
     let looks = msg is .Chat(.Look(.Open(_,_),_))
     let (renaming,entry,sheet) = (s.chrome.renaming.clone(),s.browser.renaming.clone(),s.sheet_field())
     let makes = msg is .File(.Create(_,_))
@@ -409,7 +413,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Latest => { s.feed.follow = true; s.feed.settle() }
         .ToggleDetails => s.feed.expanded = !s.feed.expanded
         .OpenUrl(url) => if safe_link(url) { if s.screen is .Chat | .Preview { s.open_sheet(.Link(url)) } else { s.effects.push(.OpenUrl(url)) } }
-        .Sidebar => s.side = !s.side
+        .Sidebar => { s.side = !s.side; if s.mode == .Main { s.effects.push(.Remember) } }
         .Drawer => s.drawer = !s.drawer
         .StepResult(forward) => s.step_hit(forward)
         .ChooseResult(position) => s.take_hit(position)

@@ -38,3 +38,20 @@ test "an equation that is still being written shows as code" {
     row.show_all()
     assert marked(row.tail[0].spans) == "The mean is <\\frac{a_1}{b}> now"
 }
+
+test "a long text is drawn in parts that a computer can draw" {
+    let code = "let value = compute(1)\n".repeat(900)
+    let parts = text_parts(code,12.5,480.0)
+    assert parts.len() > 1 && parts.all({ x => x.lines().len() <= 48 })
+    assert std.text.join(parts,"\n") == code
+    let one = text_parts("word ".repeat(9000),14.0,480.0)
+    assert one.len() > 1 && std.text.join(one,"") == "word ".repeat(9000) && one.all({ x => x.len() <= 48*42 })
+    assert text_parts("é".repeat(9000),14.0,100.0).len() > 9 && text_parts("\n\n",14.0,100.0).len() <= 1 && text_parts("",14.0,100.0).is_empty()
+}
+
+test "columns keep whole words, or give up" {
+    let wide: Vec<f32> = [300.0,80.0,60.0]
+    assert fit_words(mut wide,[90.0,80.0,60.0],300.0) && wide[1] == 80.0 && wide[2] == 60.0 && wide[0] > 150.0 && wide[0] <= 160.0
+    let many: Vec<f32> = [90.0,90.0,90.0]
+    assert !fit_words(mut many,[80.0,80.0,80.0],200.0)
+}

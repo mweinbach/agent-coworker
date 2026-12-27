@@ -184,7 +184,7 @@ fn resolve_target(dir: str, raw: str, names: Vec<str>) -> (str, str) needs { std
         }
         if picked.is_some() { break }
     }
-    let slug = slugify_memory_name(raw)
+    let slug = slug_for_name(raw)
     let (key, leaf) = picked ?? (slug.clone(), "${slug}.md")
     if std.text.eq_ignore_ascii_case(key, "memory") || std.text.eq_ignore_ascii_case(leaf, MEMORY_INDEX_FILE) {
         fail tool_core.error("MEMORY.md is reserved for the generated index. Choose a different name or slug.")

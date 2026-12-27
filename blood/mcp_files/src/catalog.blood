@@ -202,6 +202,13 @@ pub fn servers_to_start(dirs: config.ConfigDirs, trusts_workspace: bool) -> ToSt
         if !e.is_enabled() { continue }
         if e.is_from_workspace() {
             if !trusts_workspace {
+                // A project that isn't trusted can't take the user's own server away either.
+                for i in 0..c.merged.shadowed.len() {
+                    let other = c.merged.shadowed[c.merged.shadowed.len() - 1 - i]
+                    if other.server.name != e.server.name || other.is_from_workspace() || other.source is .Plugin { continue }
+                    if other.is_enabled() { taken.push(other.clone()) }
+                    break
+                }
                 out.notes.push("[MCP] Not auto-starting workspace ${kind_word(e.server.transport)} server \"${e.server.name}\" because trustWorkspaceMcp is false.")
                 continue
             }

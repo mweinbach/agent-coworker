@@ -354,6 +354,7 @@ fn mobile_rpc(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients
         agent_disconnect(p.owner)
         return unavailable(503,"HTTP JSON-RPC connection closed.")
     }
+    if p.ready { freshen_mcp(home,data) }
     if std.mem.take(mut ack.start) is .Some(job) { begin_user_turn(home,sticky,job,p.owner) }
     move ack
 }

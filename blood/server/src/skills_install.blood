@@ -93,6 +93,18 @@ priv fn Extensions.install_one_skill(x: Extensions, root: str, name: str, target
         let raw = interactive_tools.read_confined_text_file(dir,original)?
         wire.parse<protocol.SkillManifest>(raw)?
     }
+    // A copy that is switched off is this skill too. If it stayed, there would be two, and neither could be switched any more.
+    let (folder,_) = extension_parts(base)?
+    let off = config.join(config.join(folder,"disabled-skills"),extension_leaf(name)?)
+    let was_off = extension_dir(off) && extension_file(config.join(off,"SKILL.md"))
+    if was_off {
+        if !overwrite { fail extension_error("This skill is installed and switched off.") }
+        if config.is_inside(root,off) || config.is_inside(off,root) { fail extension_error("Cannot install a skill over its own source.") }
+        if old.is_none() { old = try {
+            let raw = interactive_tools.read_confined_text_file(off,config.join(off,".cowork-skill.json"))?
+            wire.parse<protocol.SkillManifest>(raw)?
+        } }
+    }
     if extension_dir(dir) && (!overwrite || !extension_file(config.join(dir,"SKILL.md"))) { fail extension_error("A folder already exists at the target.") }
     let id = if old is .Some(m) { m.installation_id.clone() } else { harness.fresh_id()? }
     let at = config.now_iso()
@@ -106,6 +118,7 @@ priv fn Extensions.install_one_skill(x: Extensions, root: str, name: str, target
     }
     tree.put_text(".cowork-skill.json",wire.encode<protocol.SkillManifest>(m))
     tree.publish(base,name,overwrite)?
+    if was_off { remove_installation(off)? }
 }
 
 fn Extensions.install_skills(x: Extensions, p: protocol.SkillsInstallParams) -> protocol.SkillsCatalogResult needs { ExtensionIo } fails { protocol.Fault } {

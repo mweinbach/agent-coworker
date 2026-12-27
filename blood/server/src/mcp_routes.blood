@@ -9,6 +9,12 @@ priv fn mcp_scope(source: Option<protocol.InstallScope>) -> protocol.McpServerSo
 fn Extensions.mcp_snapshot(x: Extensions) -> protocol.McpServersResult needs { std.sys.Clock, std.sys.Fs } {
     let event = mcp_files.servers_event(x.cfg.dirs)
     event.session_id = .Some(x.id.clone())
+    let waiting = [s.name.clone() for s in event.servers if !s.inherited && s.enabled == .Some(true)]
+    if !x.cfg.trust_workspace_mcp && !waiting.is_empty() {
+        let all = event.warnings.clone() ?? []
+        all.push("Connectors of this workspace do not start (${std.text.join(waiting,", ")}), because anyone who can change its files could run programs with them. Add them for all workspaces instead, or set \"trustWorkspaceMcp\": true in ${config.join(x.cfg.dirs.user.config,"config.json")}.")
+        event.warnings = .Some(all)
+    }
     protocol.McpServersResult { event }
 }
 
@@ -52,6 +58,7 @@ fn mcp_live_route(home: harness.Home, req: protocol.Request) -> Option<protocol.
             let event = provide { mcp.NoHost } {
                 mcp.check_server(setup, mcp_target(p), session) catch { e => fail extension_error(e.message) }
             }
+            if event.ok { mcp.retry_server(p.name) }
             .Some(.McpServerValidate(protocol.McpServerValidateResult { event }))
         }
         .McpServerAuthAuthorize(p) => {
@@ -76,5 +83,29 @@ fn mcp_live_route(home: harness.Home, req: protocol.Request) -> Option<protocol.
             .Some(.McpServerAuthCallback(protocol.McpAuthResult { event }))
         }
         _ => .None
+    }
+}
+
+/// After a request that changes servers or ends a chat: programs that nobody wants any more end now, not with the next
+/// message, and a server that was just changed isn't still taken for broken. If the request was refused this only costs a
+/// new connection.
+fn freshen_mcp(home: harness.Home, raw: str) needs { McpLive } {
+    let .Ok(.Request { method, params, .. }) = try protocol.read(std.bytes.of_str(raw)) else { return }
+    if !(method.starts_with("cowork/mcp/server/") || method.starts_with("cowork/plugins/") || method is "cowork/import/plugin" | "cowork/session/delete" | "thread/archived/set") { return }
+    let .Ok(req) = try client_request(method,params) else { return }
+    match req {
+        .McpServerUpsert(p) => {
+            mcp.forget_server(p.server.name)
+            if p.previous_name is .Some(old) { mcp.forget_server(old) }
+        }
+        .McpServerDelete(p) => mcp.forget_server(p.name)
+        .McpServerSetEnabled(p) => mcp.forget_server(p.name)
+        .McpServerAuthSetApiKey(p) => mcp.forget_server(p.name)
+        .PluginsEnable(_) | .PluginsDisable(_) | .PluginsDelete(_) | .PluginsInstall(_) | .PluginsUpdate(_) | .ImportPlugin(_) => {
+            if (try extension_mcp_setup(home)) is .Ok(setup) { mcp.end_unwanted(setup) }
+        }
+        .SessionDelete(p) => mcp.close_session(p.target_session_id,home.cwd)
+        .ThreadArchivedSet(p) => if p.archived { mcp.close_session(p.thread_id,home.cwd) }
+        _ => {}
     }
 }

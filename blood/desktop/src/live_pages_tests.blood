@@ -73,7 +73,7 @@ test "a page that shows asks for its address once, and again after the connectio
     provide { native_shell.System.Nothing } {
         let s = page_chat(true,300)
         s.effects.clear()
-        let at = ui.engine.SurfacePlacement { slot_id: page_slot(PAGE_ID), rect: ui.Rect.new(10.0,20.0,700.0,300.0), radii: ui.CornerRadii.all(0.0), clip: ui.Rect.zero(), visible: true, overlay: false }
+        let at = ui.engine.SurfacePlacement { slot_id: page_slot(PAGE_ID), rect: ui.Rect.new(10.0,20.0,700.0,300.0), radii: ui.CornerRadii { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 }, clip: ui.Rect.zero(), visible: true, overlay: false }
         for _ in 0..3 { let _ = s.place_pages(0,[at]) }
         assert s.effects.len() == 1 && s.effects[0] is .Page(id) && id == PAGE_ID
         s.closed("")
@@ -110,7 +110,7 @@ test "where no window can hold a page, a card opens it in the browser" {
 }
 
 test "a page goes where the chat has it, and only what the chat shows of it" {
-    let at = ui.engine.SurfacePlacement { slot_id: 1, rect: ui.Rect.new(10.0,-50.0,700.0,900.0), radii: ui.CornerRadii.all(0.0), clip: ui.Rect.new(0.0,60.0,800.0,500.0), visible: true, overlay: false }
+    let at = ui.engine.SurfacePlacement { slot_id: 1, rect: ui.Rect.new(10.0,-50.0,700.0,900.0), radii: ui.CornerRadii { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 }, clip: ui.Rect.new(0.0,60.0,800.0,500.0), visible: true, overlay: false }
     assert place_of(at,1.5) == .Some(native_shell.PagePlace { x: 10.0, y: -50.0, w: 700.0, h: 900.0, clip_x: 0.0, clip_y: 60.0, clip_w: 800.0, clip_h: 500.0, scale: 1.5 })
     at.visible = false
     assert place_of(at,1.0).is_none()
@@ -127,5 +127,5 @@ test "pages get the colours of the chat, and a link in one asks before it opens"
     }
     let s = State {}
     s.page_news(1,.Link("https://example.com/a"))
-    assert s.effects.is_empty() && s.chrome.sheet is .Some(.Link(url)) && url == "https://example.com/a"
+    assert s.effects.is_empty() && s.chrome.sheet is .Link(url) && url == "https://example.com/a"
 }

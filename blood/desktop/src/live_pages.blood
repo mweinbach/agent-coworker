@@ -76,12 +76,12 @@ priv fn LivePages.hear(mut l: LivePages, slot: u64, news: native_shell.PageNews,
 
 /// Puts the web views of one transcript where it drew their places, and makes those that are missing. Gives back the
 /// pages whose address it needs, and whether something has to be drawn again.
-fn LivePages.tend(mut l: LivePages, f: Feed, window: u64, placed: [ui.engine.SurfacePlacement], scale: f32, online: bool, p: Paint) -> (Vec<str>,bool) needs { native_shell.System } {
+fn LivePages.tend(mut l: LivePages, live: [str], window: u64, placed: [ui.engine.SurfacePlacement], scale: f32, online: bool, p: Paint) -> (Vec<str>,bool) needs { native_shell.System } {
     let asks: Vec<str> = []
     let again = false
     l.turns += 1
-    if !f.live.is_empty() || !l.all.is_empty() { l.dress(window,p) }
-    for id in f.live {
+    if !live.is_empty() || !l.all.is_empty() { l.dress(window,p) }
+    for id in live {
         let slot = page_slot(id)
         let place: Option<ui.engine.SurfacePlacement> = .None
         for one in placed { if one.slot_id == slot { place = .Some(one); break } }
@@ -175,7 +175,7 @@ fn State.got_page(mut s: State, id: str, url: str) {
 
 /// What happened in a web view of this window.
 fn State.page_news(mut s: State, slot: u64, news: native_shell.PageNews) {
-    if news is .Link(url) { s.act(.OpenUrl(url)); return }
+    if news is .Link(url) { s.act(.OpenUrl(url.clone())); return }
     let now = s.feed.paced_at.to_f64()/1000.0
     s.live_pages.hear(slot,news,now)
     for h in mut s.helper { h.live_pages.hear(slot,news,now) }
@@ -232,9 +232,10 @@ fn State.place_pages(mut s: State, window: u64, placed: [ui.engine.SurfacePlacem
     let scale = s.chrome.scale_now.to_f32()/1000.0
     let online = s.link is .Open
     let p = s.paint()
-    let (asks,again) = s.live_pages.tend(s.feed,window,placed,scale,online,p)
+    let (asks,again) = s.live_pages.tend(s.feed.live,window,placed,scale,online,p)
     for h in mut s.helper {
-        let (more,also) = h.live_pages.tend(h.feed,window,placed,scale,online,p)
+        let live = h.feed.live.clone()
+        let (more,also) = h.live_pages.tend(live,window,placed,scale,online,p)
         for id in more { asks.push(id.clone()) }
         again = again || also
     }

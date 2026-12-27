@@ -439,6 +439,17 @@ Keep these differences in mind:
   0.2 to 0.6 ms. With that included, opening and switching chats, typing, scrolling and
   the inspector took Blood 0.1 to 0.9 ms longer than Rust in that mode.
 
+### Pages in the chat
+
+What the agent makes with `html_render`, such as a page or a 3D scene, shows
+live in the chat on macOS, right below the step that made it. It's as tall as
+all of its content, so it never scrolls by itself: the wheel over it moves the
+chat, and only a sideways gesture goes to the page. A page can't reach the
+local network, and a link in it asks before it opens. On Linux and Windows a
+card opens the page in the browser.
+
+`native_shell/smoke.sh` tries the web view in a real window on a Mac.
+
 ### Reading a chart
 
 Choose **Enlarge visualization** as soon as the chart in a report has arrived.

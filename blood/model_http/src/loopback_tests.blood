@@ -140,3 +140,21 @@ test "a caller that hangs up" {
         }
     }
 }
+
+test "quiet callers of a pool don't keep others waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = Loopback.open()?
+        defer l.close()
+        let quiet = Vec.new_linear<std.os.Fd>()
+        defer quiet.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        scope {
+            let server = fork { l.serve_pool { mut c => echo_one(mut c) } }
+            // Each of these holds a handler, as an open WebSocket does.
+            for _ in 0..40 { if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port), .None)) is .Ok(fd) { quiet.push(fd) } }
+            let answers: Vec<str> = []
+            for _ in 0..3 { answers.push(heard_after(l.port, ["GET /still HTTP/1.1\r\nHost: h\r\n\r\n"]) ?? "") }
+            server.cancel()
+            assert quiet.len() == 40 && answers.all({ a => a != "" && body_of(a) == "/still|-|-|" })
+        }
+    }
+}

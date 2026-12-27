@@ -63,3 +63,10 @@ test "a sidecar memory grant is explicit and cannot be widened by an argument th
         assert (try other.read(value.view_of(),0)).is_err() && other.empty()
     }
 }
+
+test "a server that can't start says why, and only that" {
+    assert exit_reason("Reading.\nThis development home is already in use.\n\n") == "cowork-server could not start: This development home is already in use."
+    assert exit_reason(" \n") == "cowork-server exited before listening. Check the workspace and development home."
+    assert exit_reason("\x1b[2Jgone\x07") == "cowork-server could not start: [2Jgone"
+    assert exit_reason(std.text.repeat("é",2_000)).len() < 500
+}

@@ -80,10 +80,7 @@ fn handle(mut c: model_http.Caller, s: Listener, sticky: std.sync.Shared<std.syn
         if client == "" || client.len() > 256 { plain(c,origin,400,"Missing or invalid x-cowork-client-id header."); return }
         let body = c.body(MOST_POST) catch { model_http.BadRequest { status, .. } => { plain(c,origin,status,""); return } }
         let .Some(raw) = http_frame(body) else { plain(c,origin,400,"Invalid JSON-RPC body."); return }
-        let .Some(response) = live_post(s.home,sticky,client,raw) else {
-            answer(c,origin,429,"")
-            return
-        }
+        let response = live_post(s.home,sticky,client,raw)
         answer(c,origin,if response == "" { 202 } else { 200 },response)
         return
     }

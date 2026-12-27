@@ -234,6 +234,8 @@ fn State.show_turn(mut s: State, asks: std.sync.Channel<ShowAsk>, frames: std.sy
         s.slides.take_frame(move frame)
         changed = true
     }
+    // Someone who tries a transition in the editor wants to see it as it is.
+    s.slides.show.player.is_still = s.is_still() && s.slides.show.kind == .Full
     if s.slides.play(std.sys.Clock.now().to_f64()/1_000_000_000.0) { changed = true }
     let left: Vec<ShowAsk> = []
     let queued = std.mem.take(mut s.slides.show.outbox)

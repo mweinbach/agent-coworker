@@ -30,6 +30,8 @@ struct Chrome {
     scale_now: i32 = 1000,
     /// The window was told to move less.
     still: bool = false,
+    /// The window was told which theme it has: it draws the ring around what has the keyboard, and its frame.
+    themed: Option<bool> = .None,
     /// Seconds since 1970, for ages. The event loop keeps it.
     now: u64 = 0,
     /// The tabs of the right column, the one that shows, and its widths. A file gets its own.

@@ -64,10 +64,10 @@ fn wash(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb,alpha) }
 
 /// The colours that the user chose.
 fn State.paint(s: State) -> Paint {
-    let p = washes(s.dark,s.accent,s.contrast)
+    let p = washes(s.dark,s.accent,s.is_stark())
     p.lively = s.pages.options.lively
     // A small window has no sidebar to stand out from: its page is dark and its bar light.
-    if s.mode is .Quick | .Thread { let page = if s.dark || s.contrast { p.well } else { color(0xf5f4f1) }; p.well = p.bg; p.bg = page }
+    if s.mode is .Quick | .Thread { let page = if s.dark || s.is_stark() { p.well } else { color(0xf5f4f1) }; p.well = p.bg; p.bg = page }
     p.on(p.bg)
 }
 
@@ -108,14 +108,14 @@ priv fn washes(dark: bool, accent: Accent, contrast: bool) -> Paint {
             shared.bg = color(0x111112); shared.well = color(0x0c0c0d); shared.panel = color(0x111112)
             shared.popup = color(0x161618); shared.input = color(0x18181b); shared.rim = color(0x5a5a5e)
             shared.edge = wash(0xffffff,0.28); shared.hairline = wash(0xffffff,0.20); shared.edge_strong = wash(0xffffff,0.45)
-            shared.select = wash(0xf5f4ef,0.16)
+            shared.select = wash(0xf5f4ef,0.16); shared.dim = color(0xd2d0c8); shared.faint = color(0xc6c4bc)
         }
         return shared
     }
     let base: u32 = 0x1f1e1d
     Paint {
         bg: color(0xffffff), well: color(0xefeeeb), panel: color(0xfaf9f7), rim: color(0xd9d8d5),
-        text: color(base), dim: color(0x66655f), faint: color(0x686762), hover: wash(base,0.05), select: wash(base,if contrast { 0.14 } else { 0.08 }),
+        text: color(base), dim: color(if contrast { 0x484741 } else { 0x66655f }), faint: color(if contrast { 0x4c4b46 } else { 0x686762 }), hover: wash(base,0.05), select: wash(base,if contrast { 0.14 } else { 0.08 }),
         green: color(0x17703a), danger: color(0xb03434), warning: color(0x8a5a00), info: color(0x005cc0),
         input: color(0xffffff), popup: color(0xffffff), soft: wash(base,0.06), pressed: wash(base,0.09),
         hairline: wash(base,if contrast { 0.24 } else { 0.08 }), edge: wash(0x1f1f1c,if contrast { 0.34 } else { 0.12 }),

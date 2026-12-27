@@ -75,7 +75,7 @@ priv fn side_link(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str
         let ink = if muted { p.dim } else { p.text }
         symbol(mut v,"icon",name,18.0,ink)
         caption(mut v,"label",label,ink,14.0,0,true)
-        if key == "new" { caption(mut v,"shortcut",if std.os.macos() { "⌘N" } else { "Ctrl N" },p.faint,13.0,0,false) }
+        if key == "new" { caption(mut v,"shortcut",if std.os.macos() { "⌘N" } else { "Ctrl+N" },p.faint,13.0,0,false) }
     }
 }
 

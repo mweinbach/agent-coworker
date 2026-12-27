@@ -187,7 +187,7 @@ fn State.helper_act(mut s: State, move msg: Msg) {
 
 /// The helper looks like the chat.
 fn State.lend_look(mut s: State) {
-    let (dark,accent,contrast,link) = (s.dark,s.accent,s.contrast,s.link)
+    let (dark,accent,contrast,link) = (s.dark,s.accent,s.is_stark(),s.link)
     let hosts = s.live_pages.hosts
     for h in mut s.helper {
         h.dark = dark

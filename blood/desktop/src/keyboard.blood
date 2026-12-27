@@ -1,0 +1,515 @@
+/// Getting around without a mouse.
+///
+/// The library steps with Tab through what is on screen, but it stops at the edge of a list that scrolls, it also stops at
+/// what only takes the wheel or a selection, and it draws a ring only around a control that asks for one. So the window binds
+/// Tab itself. [[State.tend_keys]] looks for the next control in the last frame, scrolls to it and gives it the keyboard, and
+/// [[show_focus]] draws the ring.
+///
+/// - Tab and Shift+Tab go through the controls, F6 and Shift+F6 through the parts of the window.
+/// - Page Up and Page Down scroll the page that the keyboard is in.
+/// - When a menu or a card closes, the keyboard goes back to where it was.
+namespace desktop
+
+struct Keyboard {
+    /// How many controls, or parts of the window, to go on or back.
+    steps: i64 = 0,
+    parts: i64 = 0,
+    pages: i64 = 0,
+    /// The control that gets the keyboard as soon as it can be seen.
+    aim: ui.Id = ui.Id.none(),
+    tries: u64 = 0,
+    /// The control with the ring.
+    shown: ui.Id = ui.Id.none(),
+    ringed: bool = false,
+    /// The control before it, and when it lost the keyboard.
+    last: ui.Id = ui.Id.none(),
+    left_at: u64 = 0,
+    /// The ring goes inside the control, because what lies around it would cut it off.
+    tight: bool = false,
+    /// A row that the arrow keys chose, to scroll to.
+    look: ui.Id = ui.Id.none(),
+    looks: u64 = 0,
+    /// Where the keyboard was among the controls, for when its control goes away.
+    seat: u64 = 0,
+    /// What is open over the window, from the bottom up, and what had the keyboard below it.
+    layers: Vec<KeyLayer> = [],
+}
+
+@derive(Copy)
+struct KeyLayer { id: ui.Id, below: ui.Id }
+
+@derive(Copy,Eq)
+enum KeyAction { Step(i64), Part(i64), Page(i64) }
+
+/// A control that Tab stops at.
+@derive(Copy)
+struct KeyStop { node: u64, part: ui.Id }
+
+/// How near to the edge of a list a control may come before the list moves.
+priv const KEY_MARGIN: f32 = 10.0
+/// Grids and pages that one writes on show where one is by themselves.
+priv const RING_HEIGHT: f32 = 260.0
+/// How far the ring reaches out of its control.
+priv const RING_ROOM: f32 = 4.0
+
+fn State.keys_action(mut s: State, action: KeyAction) {
+    match action {
+        .Step(by) => {
+            // The rows of a menu are one control.
+            if s.popup.is_open() && s.popup.card == .None { s.popup.step(by > 0); s.see_menu_row(); return }
+            s.keys.steps += by
+        }
+        .Part(by) => s.keys.parts += by
+        .Page(by) => s.keys.pages += by
+    }
+}
+
+/// Keeps a row in view that the arrow keys chose.
+fn State.see_row(mut s: State, id: ui.Id) { s.keys.look = id; s.keys.looks = 0 }
+
+fn State.see_menu_row(mut s: State) {
+    if !s.popup.is_open() || s.popup.card != .None { return }
+    let (place,row) = if s.popup.branch.is_some() { ("beside",s.popup.twig) } else { ("place",s.popup.chosen) }
+    s.see_row(in_window("popup").child(place).child("panel").child("rows").child("row-$row"))
+}
+
+/// The keys of the window. They belong to a layer of their own above everything, because a card that covers the window
+/// silences the keys below it. Without one the layer is a part of the page, because a screen reader misses what a list has
+/// scrolled away while there is any overlay.
+fn window_keys(s: State, mut v: ui.View<Msg>) {
+    let overlay = v.decl.has_overlay
+    v.stack("keys",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { overlay }) }) { mut v =>
+        let back = ui.Mods { shift: true }
+        v.key(.Tab,ui.Mods {},.Keys(.Step(1)))
+        v.key(.Tab,back,.Keys(.Step(-1)))
+        v.key(.F { n: 6 },ui.Mods {},.Keys(.Part(1)))
+        v.key(.F { n: 6 },back,.Keys(.Part(-1)))
+        if s.popup.is_open() || s.chrome.sheet.is_open() { page_keys(mut v) }
+        mark_keys(s,mut v)
+    }
+}
+
+/// Behind the keys of the pages, which have their own Page Up.
+fn page_keys(mut v: ui.View<Msg>) {
+    v.key(.PageUp,ui.Mods {},.Keys(.Page(-1)))
+    v.key(.PageDown,ui.Mods {},.Keys(.Page(1)))
+}
+
+/// Draws the ring around the control that has the keyboard, and shows it when it is one that waits for the pointer.
+fn show_focus(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let id = s.keys.shown
+    if v.is_probe || id.is_none() { return }
+    let .Some(node) = v.decl.find(id) else { return }
+    let i = node.to_u64()
+    let writes = for f in v.fields { if f.id == id { break true } } else { false }
+    let frame = if writes { field_frame(v.decl,i) } else { Option<u64>.None }
+    if frame is .Some(k) && s.keys.ringed {
+        restyle(mut v,k,ui.Style { border: .Some(p.focus), border_w: 2.0, ..v.decl.styles[v.decl.style[k].to_u64()] })
+    } else if s.keys.ringed {
+        let look = v.decl.styles[v.decl.style[i].to_u64()]
+        let radius: f32 = if writes { std.num.max(look.radius,5.0) } else { look.radius }
+        restyle(mut v,i,if s.keys.tight { ui.Style { border: .Some(p.text), border_w: 2.0, radius, ..look } } else { ui.Style { focus_for: id, radius, ..look } })
+    }
+    // Enter means this control now, and not what the card does with it otherwise.
+    if v.decl.msg[i] is .Some(msg) && !writes && !takes_input(v.decl,i) {
+        v.decl.keys.push(ui.engine.KeyBind { key: .Enter, mods: ui.Mods {}, msg, id: id.child("on_key").index(ui.KeyIn.Enter.hash()).index((ui.Mods {}).hash()), scope: id, owner: id })
+        v.decl.has_routes = true
+    }
+    let at = i
+    loop {
+        let look = v.decl.styles[v.decl.style[at].to_u64()]
+        if look.hover_opacity is .Some(seen) && seen > look.opacity { restyle(mut v,at,ui.Style { opacity: seen, ..look }) }
+        let up = v.decl.parent[at]
+        if up == ui.NO_NODE { break }
+        at = up.to_u64()
+    }
+}
+
+/// The box with a border that a field sits in with its icon, which shows better than the field that one writes there.
+priv fn field_frame(d: ui.engine.Decl, node: u64) -> Option<u64> {
+    let up = node
+    for _ in 0..3 {
+        if d.styles[d.style[up].to_u64()].border_w > 0.0 { return .Some(up) }
+        let next = d.parent[up]
+        if next == ui.NO_NODE || !(d.kind[next.to_u64()] is .Row { .. } | .Stack) { return .None }
+        up = next.to_u64()
+    }
+    .None
+}
+
+priv fn restyle(mut v: ui.View<Msg>, node: u64, style: ui.Style) {
+    let slot = v.decl.intern_style(ui.engine.NO_SLOT,style)
+    v.decl.style[node] = slot
+}
+
+priv fn takes_input(d: ui.engine.Decl, node: u64) -> bool {
+    for m in d.marks { if m.input_handler && m.node.to_u64() == node { return true } }
+    false
+}
+
+/// Whether a mark says that this only paints.
+priv fn is_ornament(d: ui.engine.Decl, node: u64) -> bool {
+    for m in d.marks { if m.decorative && m.node.to_u64() == node { return true } }
+    false
+}
+
+priv fn overlaps(a: ui.Rect, b: ui.Rect) -> bool { a.x < b.x+b.w && b.x < a.x+a.w && a.y < b.y+b.h && b.y < a.y+a.h }
+
+/// Whether a part of it is inside what cuts it off, if anything does.
+priv fn shows(at: ui.Rect, clip: ui.Rect) -> bool { ui.engine.is_no_clip(clip) || overlaps(at,clip) }
+
+/// The node of what covers the window and takes its clicks, if anything does.
+priv fn cover_of(w: ui.Scene<Msg>) -> Option<u64> {
+    let d = w.slab.v.decl
+    let vp = w.vp()
+    let found: Option<u64> = .None
+    for i in 0..d.len() {
+        let look = d.styles[d.style[i].to_u64()]
+        if !(look.overlay && look.blocks_input) || i >= w.slab.shown.alpha.len() || !(w.slab.shown.alpha[i] > 0.0) { continue }
+        let at = w.slab.shown.presented[i]
+        if at.w >= vp.w*0.9 && at.h >= vp.h*0.8 { found = .Some(i) }
+    }
+    found
+}
+
+/// The controls of the topmost layer in the order of the page, also those that a list has scrolled away.
+fn key_stops(w: ui.Scene<Msg>) -> Vec<KeyStop> {
+    let d = w.slab.v.decl
+    let shown = w.slab.shown
+    let out: Vec<KeyStop> = []
+    let corner: Vec<KeyStop> = []
+    let first = cover_of(w) ?? 0
+    let shell = in_window("shell")
+    let window = ui.Rect.new(0.0,0.0,w.vp().w,w.vp().h)
+    // What F6 also stops at: the message box and the cells of a sheet, which take their keys through the formula bar.
+    let writers = [composer_key(true),composer_key(false),editor_key(true).child("formula").child("text"),editor_key(false).child("formula").child("text")]
+    // What the marks say about each node, so that a page with many of both is walked once.
+    let marks: Vec<u8> = Vec.filled(d.len(),0u8)
+    for m in d.marks {
+        let i = m.node.to_u64()
+        if i >= marks.len() { continue }
+        if m.decorative { marks[i] |= MARK_ORNAMENT }
+        if (m.flags & ui.DISABLED) != 0u8 { marks[i] |= MARK_OFF }
+        if m.input_handler { marks[i] |= MARK_INPUT }
+    }
+    let i = first
+    while i < d.len() && i < shown.presented.len() {
+        if (marks[i] & (MARK_ORNAMENT | MARK_OFF)) != 0u8 { i = std.num.max(d.end[i].to_u64(),i+1); continue }
+        let here = i
+        i += 1
+        let presses = d.kind[here] is .Button || d.msg[here] is .Some(_)
+        let input = !presses && (marks[here] & MARK_INPUT) != 0u8 && d.kind[here] is .Button | .Stack | .Col { .. } | .Row { .. } && is_editor(d,here)
+        if !presses && !input || d.id[here] == grid_key(true) || d.id[here] == grid_key(false) { continue }
+        let at = shown.presented[here]
+        if !(at.w > 0.0 && at.h > 0.0) { continue }
+        let part = ui.Id.none()
+        let in_corner = false
+        let waits = false
+        let reachable = shows(at,shown.clip[here]) && overlaps(at,window)
+        let up = here
+        loop {
+            let look = d.styles[d.style[up].to_u64()]
+            if look.hover_opacity is .Some(seen) && seen > look.opacity { waits = true }
+            if up != here && !reachable && d.kind[up] is .Scroll | .List { .. } {
+                let view = shown.presented[up]
+                // It is above or below what the list shows.
+                if at.x < view.x+view.w && view.x < at.x+at.w && shows(view,shown.clip[up]) { reachable = true }
+            }
+            let next = d.parent[up]
+            if next == ui.NO_NODE { break }
+            let parent = next.to_u64()
+            // The rows of a long list belong to its editor, which takes the arrow keys.
+            if input && d.kind[parent] is .List { .. } { reachable = false; waits = false; break }
+            if d.id[parent] == shell { part = d.id[up] }
+            if d.id[up] == in_window("corner") { in_corner = true }
+            up = parent
+        }
+        if !reachable || !(shown.alpha[here] > 0.0) && !waits { continue }
+        // The page of a document is a part of its own too, because Tab may be a letter there.
+        if writers.any({ id => id == d.id[here] }) || input && at.h >= RING_HEIGHT { part = d.id[here] }
+        let stop = KeyStop { node: here, part }
+        // The buttons beside the window controls are drawn last, but they are the first ones that one sees.
+        if in_corner { corner.push(stop) } else { out.push(stop) }
+    }
+    if corner.is_empty() { return out }
+    for stop in out { corner.push(stop) }
+    corner
+}
+
+priv const MARK_ORNAMENT: u8 = 1
+priv const MARK_OFF: u8 = 2
+priv const MARK_INPUT: u8 = 4
+
+/// Among what takes input without being a button, Tab stops only at what has a value: the grid, a page that one writes on.
+priv fn is_editor(d: ui.engine.Decl, node: u64) -> bool {
+    for m in d.marks { if m.node.to_u64() == node && m.value_len > 0u32 && m.field_label is .None { return true } }
+    false
+}
+
+/// Does what the last keys asked for. True when the window has to be drawn again.
+fn State.tend_keys(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    let dirty = s.tend_layers(w)
+    if s.keys.steps != 0 || s.keys.parts != 0 {
+        let steps = std.mem.replace(mut s.keys.steps,0)
+        let parts = std.mem.replace(mut s.keys.parts,0)
+        let stops = key_stops(w)
+        if !stops.is_empty() {
+            let to = next_stop(w.slab.v.decl,stops,if s.keys.aim.is_none() { w.focused() } else { s.keys.aim },s.keys.seat,steps,parts)
+            s.keys.aim = w.slab.v.decl.id[stops[to].node]
+            s.keys.tries = 0
+            s.keys.seat = to
+        }
+    }
+    if !s.keys.aim.is_none() {
+        let aim = s.keys.aim
+        dirty = true
+        let moved = s.scroll_to(mut w,aim)
+        s.keys.tries += 1
+        if aim != s.keys.shown { s.keys.leave(w.now_ns) }
+        s.keys.shown = aim
+        s.keys.ringed = has_ring(w,aim)
+        s.keys.tight = is_tight(w,aim)
+        if !moved && w.control(aim).is_some() {
+            w.input_with(mut s,.Focus { id: aim },draw,on_scene)
+            s.keys.aim = ui.Id.none()
+        } else if s.keys.tries > 8 { s.keys.aim = ui.Id.none() }
+    } else {
+        let now = if w.focus_visible() { w.focused() } else { ui.Id.none() }
+        // A field that comes and goes in the page, such as the one for a new name, gives the keyboard back.
+        if now.is_none() && !s.keys.shown.is_none() && !s.keys.last.is_none() && w.rect_of(s.keys.shown).is_none() && w.rect_of(s.keys.last).is_some() {
+            s.keys.aim = s.keys.last
+            s.keys.tries = 0
+            w.invalidate()
+            return true
+        }
+        let ringed = has_ring(w,now)
+        let tight = is_tight(w,now)
+        if now != s.keys.shown || ringed != s.keys.ringed || tight != s.keys.tight {
+            if now != s.keys.shown { s.keys.leave(w.now_ns) }
+            s.keys.shown = now
+            s.keys.ringed = ringed
+            s.keys.tight = tight
+            dirty = true
+        }
+    }
+    if !s.keys.look.is_none() {
+        // A list that just got its rows has no place for them yet.
+        let look = s.keys.look
+        let known = w.rect_of(look).is_some()
+        if s.scroll_to(mut w,look) { dirty = true }
+        s.keys.looks += 1
+        if known || s.keys.looks > 3 { s.keys.look = ui.Id.none() } else { dirty = true }
+    }
+    if s.keys.pages != 0 {
+        let by = std.mem.replace(mut s.keys.pages,0)
+        if s.turn_pages(mut w,by) { dirty = true }
+    }
+    if dirty { w.invalidate() }
+    dirty
+}
+
+/// The keyboard goes back to where it was when what lay over the window is gone.
+priv fn State.tend_layers(mut s: State, w: ui.Scene<Msg>) -> bool {
+    let top = if cover_of(w) is .Some(i) { w.slab.v.decl.id[i] } else { ui.Id.none() }
+    let known = if s.keys.layers.is_empty() { ui.Id.none() } else { s.keys.layers[s.keys.layers.len()-1].id }
+    if top == known { return false }
+    let depth = for i in 0..s.keys.layers.len() { if s.keys.layers[i].id == top { break i+1 } } else { 0 }
+    if depth == 0 && !top.is_none() {
+        // A card with a field may have taken the keyboard before it can be seen.
+        let taken = s.keys.shown.is_none() || is_inside(w.slab.v.decl,s.keys.shown,top)
+        let below = if !taken { s.keys.shown } else if w.now_ns < s.keys.left_at+1_000_000_000 { s.keys.last } else { ui.Id.none() }
+        s.keys.layers.push(KeyLayer { id: top, below })
+        s.keys.seat = 0
+        // A question starts on the answer that changes nothing.
+        if below.is_none() || is_inside(w.slab.v.decl,w.focused(),top) { return false }
+        let .Some(no) = refusal_in(w.slab.v.decl,top) else { return false }
+        s.keys.aim = no
+        s.keys.tries = 0
+        return true
+    }
+    let (gone,below) = (s.keys.layers[depth].id,s.keys.layers[depth].below)
+    s.keys.layers.truncate(depth)
+    // Something else may have taken it meanwhile, such as the message box.
+    let has_moved = !w.focused().is_none() && w.control(w.focused()).is_some() && !is_inside(w.slab.v.decl,w.focused(),gone)
+    if below.is_none() || has_moved || w.rect_of(below).is_none() { return false }
+    s.keys.aim = below
+    s.keys.tries = 0
+    true
+}
+
+/// The Cancel of a question that lies over the window.
+priv fn refusal_in(d: ui.engine.Decl, outer: ui.Id) -> Option<ui.Id> {
+    let .Some(top) = d.find(outer) else { return .None }
+    for i in top.to_u64()..d.end[top.to_u64()].to_u64() {
+        let up = d.parent[i]
+        if up != ui.NO_NODE && d.msg[i] is .Some(_) && d.id[i] == d.id[up.to_u64()].child("cancel") { return .Some(d.id[i]) }
+    }
+    .None
+}
+
+priv fn Keyboard.leave(mut k: Keyboard, now: u64) {
+    if k.shown.is_none() {
+        // The keyboard was nowhere in between, so what had it before that has nothing to do with this.
+        if now > k.left_at+1_000_000_000 { k.last = ui.Id.none() }
+        return
+    }
+    k.last = k.shown
+    k.left_at = now
+}
+
+/// Whether the node lies in `outer`, which may still be fading away.
+priv fn is_inside(d: ui.engine.Decl, id: ui.Id, outer: ui.Id) -> bool {
+    let (.Some(node),.Some(top)) = (d.find(id),d.find(outer)) else { return false }
+    node >= top && node.to_u64() < d.end[top.to_u64()].to_u64()
+}
+
+priv fn has_ring(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    if id.is_none() || is_composer(id) { return false }
+    let .Some(at) = w.rect_of(id) else { return false }
+    at.h < RING_HEIGHT || is_for_reading(w.slab.v.decl,id)
+}
+
+/// Whether it is a page that one can only read and scroll.
+priv fn is_for_reading(d: ui.engine.Decl, id: ui.Id) -> bool {
+    let .Some(node) = d.find(id) else { return false }
+    for m in d.marks { if m.node == node && m.field_label is .None && (m.flags & ui.READ_ONLY) != 0u8 { return true } }
+    false
+}
+
+/// Whether something would cut off a ring around the control.
+priv fn is_tight(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let .Some(node) = w.slab.v.decl.find(id) else { return false }
+    let i = node.to_u64()
+    if i >= w.slab.shown.clip.len() { return false }
+    let at = w.slab.shown.presented[i]
+    let clip = w.slab.shown.clip[i]
+    let window = ui.Rect.new(0.0,0.0,w.vp().w,w.vp().h)
+    at.h >= RING_HEIGHT || !holds(window,at) || !ui.engine.is_no_clip(clip) && !holds(clip,at)
+}
+
+/// Whether a ring around `at` fits into `outer`.
+priv fn holds(outer: ui.Rect, at: ui.Rect) -> bool {
+    at.x-RING_ROOM >= outer.x && at.y-RING_ROOM >= outer.y && at.x+at.w+RING_ROOM <= outer.x+outer.w && at.y+at.h+RING_ROOM <= outer.y+outer.h
+}
+
+/// The stop that is `steps` controls or `parts` parts of the window away. From nowhere it starts at `seat`, or at the first or last one.
+fn next_stop(d: ui.engine.Decl, stops: Vec<KeyStop>, from: ui.Id, seat: u64, steps: i64, parts: i64) -> u64 {
+    let n = stops.len().to_i64()
+    let here: Option<i64> = for i in 0..stops.len() { if d.id[stops[i].node] == from { break .Some(i.to_i64()) } } else { .None }
+    if parts != 0 {
+        let at = here ?? 0
+        let on = parts > 0
+        for _ in 0..std.i64.abs(parts) {
+            let part = stops[at.to_u64()].part
+            let to = at
+            for _ in 0..n {
+                to = (to+(if on { 1 } else { n-1 }))%n
+                // The buttons of the message box are a Tab away.
+                if stops[to.to_u64()].part != part && !(on && is_composer(part) && is_later(stops,to.to_u64())) { break }
+            }
+            at = to
+            // Backwards one gets to the end of a part, and wants its beginning.
+            if !on { while at > 0 && stops[(at-1).to_u64()].part == stops[at.to_u64()].part { at -= 1 } }
+            if !on && at > 0 && is_composer(stops[(at-1).to_u64()].part) && stops[(at-1).to_u64()].part != part { at -= 1 }
+        }
+        return at.to_u64()
+    }
+    let start = here ?? if seat > 0 && seat.to_i64() < n { if steps > 0 { seat.to_i64()-1 } else { seat.to_i64() } } else if steps > 0 { -1 } else { 0 }
+    (((start+steps)%n+n)%n).to_u64()
+}
+
+priv fn is_composer(id: ui.Id) -> bool { id == composer_key(true) || id == composer_key(false) }
+
+/// Whether an earlier stop belongs to the same part.
+priv fn is_later(stops: Vec<KeyStop>, at: u64) -> bool {
+    for i in 0..at { if stops[i].part == stops[at].part { return true } }
+    false
+}
+
+/// Scrolls the lists around `id` until all of it shows. True when one moved.
+priv fn State.scroll_to(mut s: State, mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let .Some(node) = w.slab.v.decl.find(id) else { return false }
+    let i = node.to_u64()
+    if i >= w.slab.shown.presented.len() { return false }
+    let at = w.slab.shown.presented[i]
+    let (top,low) = (at.y,at.y+at.h)
+    let moved = false
+    let up = w.slab.v.decl.parent[i]
+    while up != ui.NO_NODE {
+        let k = up.to_u64()
+        up = w.slab.v.decl.parent[k]
+        let is_list = w.slab.v.decl.kind[k] is .List { .. }
+        if !is_list && !(w.slab.v.decl.kind[k] is .Scroll) { continue }
+        let view = w.slab.shown.presented[k]
+        let edge = std.num.min(KEY_MARGIN,std.num.max(0.0,(view.h-(low-top))*0.5))
+        let by: f32 = if low-top > view.h || top < view.y+edge { if low-top > view.h && top <= view.y && low >= view.y+view.h { 0.0 } else { top-view.y-edge } }
+            else if low > view.y+view.h-edge { low-view.y-view.h+edge } else { 0.0 }
+        if std.f32.abs(by) < 0.5 { continue }
+        let went = s.scroll_node(mut w,w.slab.v.decl.id[k],is_list,by)
+        if went != 0.0 { moved = true; top -= went; low -= went }
+    }
+    moved
+}
+
+/// The messages of the chat or of the helper beside it. Other long lists have an editor that moves them.
+priv fn is_chat_list(id: ui.Id) -> bool {
+    let hosts = [in_window("shell").child("main").child("chat"),in_window("shell").child("rail").child("body").child("helper"),in_window("drawers").child("over").child("place").child("rail").child("body").child("helper")]
+    hosts.any { host => id == host.child("feed").child("transcript") }
+}
+
+/// Moves one list by `by`, and says how far it got.
+priv fn State.scroll_node(mut s: State, mut w: ui.Scene<Msg>, id: ui.Id, is_list: bool, by: f32) -> f32 {
+    if is_list {
+        // The messages of a chat keep their own place.
+        if !is_chat_list(id) { return 0.0 }
+        s.chat.rolled = true
+        if id == in_window("shell").child("main").child("chat").child("feed").child("transcript") { s.feed.pan(by) } else { for h in mut s.helper { h.feed.pan(by) } }
+        return by
+    }
+    let most: f32 = for r in w.routing.displayed.scrolls { if r.key == id.bits { break r.most } } else { 0.0 }
+    let was = w.scroll_of(id)
+    let _ = w.eph.scroll_by(id,by,most,w.now_ns)
+    w.scroll_of(id)-was
+}
+
+/// Page Up and Page Down: the list around the keyboard, else the largest one that can move.
+priv fn State.turn_pages(mut s: State, mut w: ui.Scene<Msg>, by: i64) -> bool {
+    let d = w.slab.v.decl
+    let shown = w.slab.shown
+    let best: Option<u64> = .None
+    if d.find(w.focused()) is .Some(node) {
+        let up = d.parent[node.to_u64()]
+        while up != ui.NO_NODE { let k = up.to_u64(); if can_turn(w,k) { best = .Some(k); break }; up = d.parent[k] }
+    }
+    if best.is_none() {
+        let size: f32 = 0.0
+        for k in (cover_of(w) ?? 0)..d.len() {
+            if !can_turn(w,k) { continue }
+            let at = shown.presented[k]
+            if at.w*at.h > size { size = at.w*at.h; best = .Some(k) }
+        }
+    }
+    let .Some(k) = best else { return false }
+    let far = std.num.max(40.0,shown.presented[k].h-48.0)*by.to_f32()
+    s.scroll_node(mut w,d.id[k],d.kind[k] is .List { .. },far) != 0.0
+}
+
+priv fn can_turn(w: ui.Scene<Msg>, node: u64) -> bool {
+    let d = w.slab.v.decl
+    if d.kind[node] is .List { .. } { return is_chat_list(d.id[node]) }
+    if !(d.kind[node] is .Scroll) || !shows(w.slab.shown.presented[node],w.slab.shown.clip[node]) { return false }
+    for r in w.routing.displayed.scrolls { if r.key == d.id[node].bits { return r.most > 0.5 } }
+    false
+}
+
+/// Gives the field that was just drawn its name for a screen reader. The library takes the hint as the name, and an empty
+/// field that shows no hint, or an example, would have none.
+fn name_field(mut v: ui.View<Msg>, name: str) {
+    let at = v.decl.bytes.len().to_u32()
+    v.decl.bytes.push_str(name)
+    let k = v.decl.marks.len()
+    while k > 0 {
+        k -= 1
+        if v.decl.marks[k].field_label is .Some(_) { v.decl.marks[k].field_label = .Some((at,name.len().to_u32())); return }
+    }
+}

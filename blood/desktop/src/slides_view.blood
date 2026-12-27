@@ -419,6 +419,7 @@ priv fn slide_stage(d: Slides, mut v: ui.View<Msg>, p: Paint) {
             // Without a drag, a move only matters when it changes the cursor.
             .Move if d.gesture.is_none() && d.pointer == d.pointer_for(e) => .Take
             .Move | .Down { .. } | .Up { .. } | .Cancel | .Leave | .Wheel { .. } | .Text { .. } | .Composing { .. } => .Send(.Slides(.Stage(e)))
+            .Key { key: .F { n: 10 }, .. } if e.mods.shift && d.typing.is_none() => .Send(.Slides(.KeyMenu { x: e.rect.x+e.rect.w*0.4, y: e.rect.y+e.rect.h*0.3 }))
             .Key { key, .. } => if d.takes_key(key,e.mods) { .Send(.Slides(.Stage(e))) } else { .Pass }
             _ => .Pass
         }

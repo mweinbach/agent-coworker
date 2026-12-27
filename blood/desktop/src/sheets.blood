@@ -49,6 +49,7 @@ fn State.step_hit(mut s: State, down: bool) {
     if !s.chrome.sheet.lists() { return }
     let n = s.hits().len()
     if down { if s.highlighted+1 < n { s.highlighted += 1 } } else if s.highlighted > 0 { s.highlighted -= 1 }
+    s.see_row(in_window("sheet").child("place").child("card").child("hits").child("hit-${s.highlighted}"))
 }
 
 fn State.take_hit(mut s: State, at: u64) {
@@ -241,7 +242,7 @@ priv fn finder(s: State, mut v: ui.View<Msg>, p: Paint) {
                             group = hit.group.clone()
                             v.col("group-$group",ui.Box { h: .Fixed { pt: 30.0 }, justify: .End, pad: ui.Insets { left: 10.0, bottom: 5.0 } }) { mut v => caption(mut v,"name",group,q.dim,13.0,1,true) }
                         }
-                        let keys = if search && i < 9 { if std.os.macos() { "⌘${i+1}" } else { "Ctrl ${i+1}" } } else if !search && i == chosen { "↵" } else { "" }
+                        let keys = if search && i < 9 { if std.os.macos() { "⌘${i+1}" } else { "Ctrl+${i+1}" } } else if !search && i == chosen { "↵" } else { "" }
                         hit_row(mut v,q,i,hit,i == chosen,keys)
                     }
                     if hits.is_empty() {

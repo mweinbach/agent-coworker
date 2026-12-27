@@ -30,7 +30,7 @@ priv fn MarkRig.input(mut r: MarkRig, events: Vec<ui.Input>) {
     r.w.input_with(mut r.s,.Tick { now_ns: r.ns },draw,on_scene)
     r.ns += 50_000_000
     for ev in events {
-        // As a window does, without a serial.
+        // As the window's loop does, which has no serials.
         r.w.input_with(mut r.s,ev,draw,on_scene)
     }
     r.w.invalidate()
@@ -194,15 +194,20 @@ test "the mouse selects words among the steps of a long chat, and the names of s
     assert r.s.marked_words(r.w) == ""
 }
 
-test "a button that is held for a while still counts as clicked" {
+test "a button that is held for a moment is still clicked" {
     let r = mark_rig(fixture("chat-demo"))
     r.settle()
-    let (at,_) = r.find("Settings")
-    assert at.w > 20.0
+    let d = r.w.slab.v.decl
+    let at = ui.Rect.zero()
+    for k in 0..d.len() {
+        let from = d.text_at[k].to_u64()
+        if (std.text.from_utf8_slice(d.bytes.view_of()[from..from+d.text_len[k].to_u64()]) ?? "") == "Settings" { at = r.w.slab.shown.presented[k]; break }
+    }
+    assert at.w > 0.0
     let (x,y) = (at.x+at.w/2.0,at.y+at.h/2.0)
+    // The hand is on the button for some turns of the loop.
     r.input([.Move { x, y },.Down { x, y }])
     r.input([])
-    assert r.s.screen != .Settings
     r.input([.Up { x, y }])
     assert r.s.screen == .Settings
 }

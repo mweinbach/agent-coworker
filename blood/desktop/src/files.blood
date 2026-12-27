@@ -8,6 +8,8 @@ const MAX_FILE: u64 = 12 * 1024 * 1024
 /// The folders inside one another that the tree goes down, and the rows it draws before "Show more".
 const TREE_DEPTH: u64 = 12
 const TREE_ROWS: u64 = 300
+/// The server lists this many entries of a folder at most.
+const TREE_ENTRIES: u64 = 4096
 
 struct Entry { path: str, name: str, folder: bool, bytes: u64 }
 
@@ -89,6 +91,14 @@ fn State.open_file(mut s: State, path: str) {
 /// Pages are laid out and drawn as they come into view, so these files can be long. The engines take as much.
 priv fn most_bytes(path: str) -> u64 { if format(path) == .Pdf || is_word_file(path) { client.FILE_BYTES } else { MAX_FILE } }
 
+/// Shortens text that is too long to show, but not within a letter.
+priv fn shorten_body(mut body: Vec<u8>) {
+    body.truncate(2*TEXT_BYTES+65_536)
+    // The other bytes of a letter in UTF-8, and then its first.
+    while !body.is_empty() && body[body.len()-1] >= 0x80 && body[body.len()-1] < 0xc0 { let _ = body.pop() ?? 0 }
+    if !body.is_empty() && body[body.len()-1] >= 0xc0 { let _ = body.pop() ?? 0 }
+}
+
 fn State.fetch_file(mut s: State, full: str) {
     if s.pending.len() >= 64 || !s.can_read_files(true) || !allowed(s.root,full) { return }
     s.browser.again = ""
@@ -128,9 +138,13 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
     let is_pdf = format(q.value) == .Pdf
     let most = most_bytes(q.value)
     if body.len() > most {
-        s.stop_reloading()
-        s.error = "This preview exceeds ${most/(1024*1024)} MiB. Attach the file to ask about it."
-        return
+        // A preview of text shows only its beginning, so that is enough.
+        if !(format(q.value) is .Plain | .Markdown) || is_word_file(q.value) {
+            s.stop_reloading()
+            s.error = "This file is larger than ${most/(1024*1024)} MiB, so it can't show here. Open it in its default app."
+            return
+        }
+        shorten_body(mut body)
     }
     if s.shows_same_pages(q.value,body.view_of()) { return }
     s.browser.busy = true
@@ -143,6 +157,7 @@ priv fn file_problem(status: u16) -> str {
     match status {
         403 => "The workspace denied access to this file."
         404 => "That file is no longer available."
+        400 => "A file with this name can't show here. Open it in its default app."
         409 => "The file changed. Refresh the folder and try again."
         _ => "Could not open the project file (HTTP $status)."
     }
@@ -156,14 +171,15 @@ priv fn State.got_folder(mut s: State, q: Pending, status: u16, move body: Vec<u
         // A folder that is gone closes. Its parent no longer lists it after the next look.
         let _ = s.browser.open.remove(q.value)
         let _ = s.browser.inside.remove(q.value)
-        if !quiet { s.error = file_problem(status) }
+        if !quiet { s.error = if status is 404 | 403 { file_problem(status) } else { "Could not list this folder (HTTP $status)." } }
         return
     }
     if body.len() > 2097152 { s.error = "Folder listing exceeds 2 MiB."; return }
     let .Ok(data) = try std.json.Value.parse_bytes(body.view_of()) else { s.error = "Malformed folder listing."; return }
     let .List { items } = data else { s.error = "Invalid folder listing."; return }
+    if items.len() >= TREE_ENTRIES && !quiet { s.info = "This folder is very large. Its first $TREE_ENTRIES entries show." }
     let entries: Vec<Entry> = []
-    for i in 0..std.num.min(4096,items.len()) {
+    for i in 0..std.num.min(TREE_ENTRIES,items.len()) {
         let name = string(items[i],"name")
         if name == "" || name == "." || name == ".." || name.len() > 512 { continue }
         let path = string(items[i],"path")
@@ -191,7 +207,7 @@ fn State.forget_files(mut s: State) {
     if s.files_open { s.reread_files() } else { s.browser.folder = "" }
 }
 
-enum FileAction { Fold(str), Rename(str), RenameDone, RenameCancel, More }
+enum FileAction { Fold(str), Rename(str), RenameDone, RenameCancel, More, Attach(str) }
 
 fn State.file_action(mut s: State, move action: FileAction) {
     match move action {
@@ -215,6 +231,7 @@ fn State.file_action(mut s: State, move action: FileAction) {
             if name != old && allowed(s.root,path) && path != s.root { s.effects.push(.RenameFile(path,name)) }
         }
         .More => s.browser.most += TREE_ROWS
+        .Attach(path) => s.take_files([path],false)
     }
 }
 
@@ -225,24 +242,57 @@ fn name_problem(name: str) -> str {
     ""
 }
 
-/// A file or folder has a new name on the disk.
+/// A file or folder has a new name on the disk. The open files, the open folders and the attachments below it go along.
 fn State.file_renamed(mut s: State, old: str, new: str) {
+    let open = s.open_files()
+    for path in s.chrome.parked.keys_cloned() { if !open.contains(path) { open.push(path.clone()) } }
+    for path in open { if moved_path(path,old,new) is .Some(to) { s.open_file_renamed(path,to) } }
+    for path in s.browser.open.keys_cloned() {
+        let .Some(to) = moved_path(path,old,new) else { continue }
+        let _ = s.browser.open.remove(path)
+        s.browser.open.insert(to,true)
+    }
+    for path in s.browser.inside.keys_cloned() {
+        let .Some(to) = moved_path(path,old,new) else { continue }
+        let _ = s.browser.inside.remove(path)
+        s.list_folder(to,true)
+    }
+    for path in mut s.attachments { if moved_path(path,old,new) is .Some(to) { path = to } }
+    s.list_folder(std.path.parent(old) ?? "",true)
+}
+
+priv fn State.open_file_renamed(mut s: State, old: str, new: str) {
     if s.preview.path == old { s.preview.path = new.clone() }
     if s.slides.file.path == old { s.slides.file.path = new.clone() }
     s.move_file_tab(old,new)
     s.rename_pages(old,new)
-    let _ = s.browser.open.remove(old)
-    s.list_folder(std.path.parent(old) ?? "",true)
+}
+
+/// Where a path is now that `old` is called `new`, or nothing if it isn't that entry or below it.
+priv fn moved_path(path: str, old: str, new: str) -> Option<str> {
+    if path == old { return .Some(new.clone()) }
+    if !std.path.is_under_in(std.path.host_flavor(),path,old) { return .None }
+    .Some("$new${path[old.len()..]}")
 }
 
 /// Does what changes the disk or shows the file elsewhere. Only paths below the project get here.
 fn State.rename_file(mut s: State, path: str, name: str) needs { std.sys.Fs } {
     let to = std.path.join(std.path.parent(path) ?? "",name)
     if !allowed(s.root,path) || !allowed(s.root,to) || path == s.root { return }
-    // Some disks treat "a" and "A" as one name, and changing only that is fine.
-    if to.lower() != path.lower() && (std.sys.Fs.exists(to) ?? true) { s.error = "Something here already has that name."; return }
+    if s.is_saving() { s.error = "Finish saving before renaming."; return }
+    if (try std.sys.Fs.lstat(to)) is .Ok(there) {
+        // Some disks treat "a" and "A" as one name, and changing only that is fine. On others it is another file.
+        let same = to.lower() == path.lower() && ((try std.sys.Fs.lstat(path)) is .Ok(own)) && own.file_id().is_some() && own.file_id() == there.file_id()
+        if !same { s.error = "Something here already has that name."; return }
+    }
     if (try std.sys.Fs.rename(path,to)).is_err() { s.error = "Could not rename it."; return }
     s.file_renamed(path,to)
+}
+
+/// The key of the field with the new name.
+fn State.rename_entry_field(s: State) -> ui.Id {
+    let rail = if s.chrome.rail_over { in_window("drawers").child("over").child("place").child("rail") } else { in_window("shell").child("rail") }
+    rail.child("body").child("tree").child("entry ${s.browser.renaming}").child("edit").child("name")
 }
 
 fn State.trash_file(mut s: State, path: str) needs { std.sys.Process } {
@@ -398,7 +448,7 @@ priv fn entry_menu(s: State, e: Entry, open: bool) -> Vec<MenuItem> {
         MenuItem { label: "Rename", icon: "pencil", msg: .File(.Rename(path.clone())) },
     ]
     if !e.folder {
-        if attachment_name(s.root,path).is_some() && !s.attachments.contains(path) { items.push(MenuItem { label: "Attach to chat", icon: "paperclip", msg: .Attached(path.clone()) }) }
+        if attachment_name(s.root,path).is_some() && !s.attachments.contains(path) { items.push(MenuItem { label: "Attach to chat", icon: "paperclip", msg: .File(.Attach(path.clone())) }) }
         items.push(MenuItem { label: "Open in default app", icon: "external-link", msg: .Chrome(.OpenOutside(path.clone())) })
     }
     items.push(MenuItem { label: reveal_label(), icon: "folder-open", msg: .Chrome(.Reveal(path.clone())), group: .Some("") })
@@ -482,7 +532,7 @@ fn starters_from_project(s: State, mut v: ui.View<Msg>, p: Paint) {
         if shown == 0 { line(mut v,"From this project",p.dim,13.0,1) }
         v.row_ix(i,ui.Box { gap: 8.0, align: .Center, max_w: 692.0 }) { mut v =>
             nav(mut v,p,"file",shorten(e.name,52),false,.ViewFile(e.path.clone()))
-            action(mut v,p,"add","Attach",.Soft,.Attached(e.path.clone()))
+            action(mut v,p,"add","Attach",.Soft,.File(.Attach(e.path.clone())))
         }
         shown += 1
         if shown == 3 { break }

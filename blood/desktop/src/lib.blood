@@ -497,7 +497,7 @@ enum Pickup { Workspace, Files, Starters }
 fn State.choose(mut s: State, purpose: Pickup) needs { ui.desktop.Host } {
     let project = purpose is .Workspace
     let opts = ui.desktop.OpenFileOptions {
-        title: .Some(if project { "Choose a project" } else if purpose is .Starters { "Choose files for suggestions" } else { "Attach workspace files" })
+        title: .Some(if project { "Choose a project" } else if purpose is .Starters { "Choose files for suggestions" } else { "Attach files" })
         can_choose_directories: project, can_choose_files: !project, allows_multiple: !project,
         directory: if s.root == "" { .None } else { .Some(s.root.clone()) }
     }
@@ -510,8 +510,7 @@ fn State.choose(mut s: State, purpose: Pickup) needs { ui.desktop.Host } {
     }
     let .Some(paths) = move chosen else { return }
     if purpose is .Starters { s.act(.StarterFiles(move paths)); return }
-    for i in 0..std.num.min(8,paths.len()) {
-        if project { s.act(.Workspace(paths[i].clone())); return }
-        s.act(.Attached(paths[i].clone()))
-    }
+    if paths.is_empty() { return }
+    // The same as when they are dropped on the window, so files from outside of the project can go along too.
+    if project { s.act(.Workspace(paths[0].clone())) } else { s.take_files(move paths,false) }
 }

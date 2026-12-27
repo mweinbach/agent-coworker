@@ -345,7 +345,7 @@ fn file_pane(s: State, mut v: ui.View<Msg>, p: Paint) {
             if s.file_edited() && !s.slides.is_open() && !s.sheet.is_open() { badge(mut v,q,"edited","Edited",.Accent) }
             if s.word_open() { word_edit_button(s,mut v,q) }
             match std.text.ascii_lower_str(std.path.extension(path) ?? "") { "pdf" => badge(mut v,q,"kind","PDF"), "md" | "markdown" => badge(mut v,q,"kind","MD"), _ => {} }
-            if attachment_name(s.root,path).is_some() && !s.attachments.contains(path) { glyph(mut v,q,"attach","paperclip","Attach to chat",false,.Attached(path.clone())) }
+            if attachment_name(s.root,path).is_some() && !s.attachments.contains(path) { glyph(mut v,q,"attach","paperclip","Attach to chat",false,.File(.Attach(path.clone()))) }
             if full && !s.flag("canvas") { glyph(mut v,q,"size","arrow-left","Back to chat",false,.Rail(.Restore)) }
             else if full { glyph(mut v,q,"size","minimize-2","Restore split view",false,.Rail(.Restore)) }
             else if !s.frame(v.vp().w).file_fills { glyph(mut v,q,"size","maximize-2","Maximize preview",false,.Rail(.Maximize)) }

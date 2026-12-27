@@ -43,7 +43,7 @@ fn edit_by(
 
     let to_text = is_text_name(extension_of(output))
     if ops.len == 0 && own.is_new && !to_text { return EditedFile { bytes: own.bytes, report: sheet_edit.EditReport {}, notes: own.notes } }
-    let opened = open_package_by(open_package(own.bytes)?, "book.xlsx", clock, progress) { mut file => read(mut file) }?
+    let opened = filled(open_package_by(open_package(own.bytes)?, "book.xlsx", clock, progress) { mut file => read(mut file) }?, clock)
     let OpenBook { book, file, calculated, .. } = opened
     let .Some(own_file) = file else { fail error(NO_WORKBOOK) }
     book.path = known_path(output)
@@ -96,7 +96,7 @@ fn read_older(
     let found = look_at(bytes, file_name, progress)?
     if found.kind == .Xlsx { return .None }
     let new = found.converted(.Drop, progress)?
-    .Some(open_found(mut found, new, file_name, clock, progress)?.book)
+    .Some(filled(open_found(mut found, new, file_name, clock, progress)?, clock).book)
 }
 
 fn as_text(

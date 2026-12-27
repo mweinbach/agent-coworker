@@ -147,7 +147,7 @@ pub fn open(move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_
     let found = look_at(bytes, file_name, progress)?
     if found.kind == .Csv { return open_text(found.bytes, file_name, progress)? }
     let new = found.converted(.Keep, progress)?
-    open_found(mut found, new, file_name, clock, progress)?
+    filled(open_found(mut found, new, file_name, clock, progress)?, clock)
 }
 
 /// Like [[open]], for a workbook that is going to be seen or saved: the columns of a text file get the room that their first
@@ -177,7 +177,7 @@ fn open_by(
         return own
     }
     let new = found.converted_with_fonts(.Keep, progress, mut fonts)?
-    open_found_by(mut found, new, file_name, clock, progress) { mut file => read(mut file) }?
+    filled(open_found_by(mut found, new, file_name, clock, progress) { mut file => read(mut file) }?, clock)
 }
 
 fn open_text(bytes: [u8], file_name: str, progress: office_files.Progress) -> OpenBook fails { Error } {
@@ -198,7 +198,7 @@ fn after_folder(name: str) -> str { name[folder_length(name)..name.len()].clone(
 /// The whole path when a name has its folder, which is what `CELL("filename")` tells.
 fn known_path(name: str) -> Option<str> { if folder_length(name) > 0 { .Some(name.clone()) } else { .None } }
 
-/// Opens an .xlsx, or what became of an older file.
+/// Opens an .xlsx, or what became of an older file. Its cells have the values of the file, see [[filled]].
 fn open_found(
     mut found: Found, move new: Option<sheet_older.Converted>, file_name: str, clock: Clock, progress: office_files.Progress,
 ) -> OpenBook fails { Error } {
@@ -233,8 +233,13 @@ fn open_package_by(
         .Err(why) => fail plain(why.message)
     }
     book.path = known_path(file_name)
-    let calculated = calculate_missing(mut book, clock)
-    OpenBook { book, file: .Some(file), name: after_folder(file_name), calculated }
+    OpenBook { book, file: .Some(file), name: after_folder(file_name) }
+}
+
+/// The workbook after [[calculate_missing]].
+fn filled(move own: OpenBook, clock: Clock) -> OpenBook {
+    own.calculated = calculate_missing(mut own.book, clock)
+    own
 }
 
 /// Scripts write formulas without their values, and those would look like empty cells. Excel calculates them when it opens such a

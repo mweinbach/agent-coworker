@@ -542,7 +542,9 @@ test "opening provider access from Models preserves the project, current convers
         assert s.setup_models.requested == .Some(.Openai)
         s.act(.Setup(.Close))
         assert s.screen == .Onboarding && s.setup_models.requested.is_none()
-        s.act(.Setup(.Close))
+        // Done leaves the question and the page at once.
+        s.act(.SetupModel(.Request))
+        s.act(.Setup(.Finish))
         assert s.setup.status == .Completed && s.screen == page && s.setup.return_page.is_none()
         assert s.active == "keep-current" && s.draft_text() == "Don’t discard this draft"
         assert s.effects.is_empty() && s.setup_models.grants.empty() && !s.reconnect

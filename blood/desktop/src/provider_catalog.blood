@@ -79,6 +79,8 @@ fn State.models(mut s: State, event: std.json.Value) {
         if string(value,"state") == "" && provider.configured {
             for old in previous { if old.id == id && old.refused() { provider.message = old.message.clone(); provider.unreachable = old.unreachable } }
         }
+        // A refused key next to a banner that says all is well would confuse.
+        if provider.refused() && s.info == "Account settings updated." { s.info = "" }
         if s.provider_state.get_cloned(id) is .Some((ready,status)) {
             provider.ready = ready
             if status != "" { provider.status = status }

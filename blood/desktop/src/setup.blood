@@ -126,8 +126,11 @@ fn State.setup_action(mut s: State, move action: SetupAction) {
     s.pages.wipe_secrets()
     let step = s.setup.step
     if s.setup_models.requested.is_some() {
-        if action is .Close | .Back { s.setup_models.requested = .None }
-        return
+        if !(action is .Close | .Back | .Finish) { return }
+        let leaves = s.setup.return_page.is_some() && (s.setup_models.direct || action is .Finish)
+        s.setup_models.requested = .None
+        s.setup_models.direct = false
+        if !leaves { return }
     }
     if s.setup.return_page is .Some(page) {
         if action is .Close | .Back | .Finish {

@@ -5,6 +5,8 @@ namespace desktop
 struct SetupModels {
     grants: client.Startup = client.Startup {},
     requested: Option<protocol.ProviderId> = .None,
+    /// The question came straight from Settings or a chat, so leaving it leaves the page.
+    direct: bool = false,
     studio: StudioSetup = .Unchecked,
     expanded: str = "",
     order: Vec<str> = [],

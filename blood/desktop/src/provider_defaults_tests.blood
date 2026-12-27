@@ -103,7 +103,8 @@ test "Bedrock can be allowed from Settings, the guide leaves it out, and Baseten
     assert s.awaits_access(aws)
     s.review_access("bedrock")
     assert s.screen == .Onboarding && s.setup_models.expanded == "bedrock" && s.setup_provider_order() == ["bedrock","openai"]
-    s.act(.SetupModel(.Request))
+    // The question itself, not another button that leads to it.
+    assert s.setup_models.requested == .Some(.Bedrock)
     s.act(.SetupModel(.Allow))
     assert s.setup_models.enabled("bedrock") && s.allowed.providers == [.Bedrock]
 

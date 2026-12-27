@@ -62,9 +62,19 @@ fn profile_catalog(
                     for row in next.all { if row.id == p { event.all[i] = row.clone() } }
                     // A backend's failure might contain a header, response body or account name.
                     if event.all[i].message is .Some(why) { event.all[i].message = .Some(refresh_problem(p, specs.of(p).display_name, why)) }
+                    if saved.api_key(p) is .Some(key) { remember_answer(paths, p, key, event.all[i]) }
                 }
             }
         }
+    }
+    // A refused key stays refused after the server restarts, until there is another key or the provider takes it.
+    for i in 0..event.all.len() {
+        let row = event.all[i].id
+        if event.all[i].message.is_some() || saved.api_key(row) is .None { continue }
+        let key = saved.api_key(row) ?? ""
+        if config.read_discovery_cache(paths, row, refusal_scope(key)).is_none() { continue }
+        event.all[i].state = .Some(.Unreachable)
+        event.all[i].message = .Some(refused_key(specs.of(row).display_name))
     }
     event.connected = [p.text() for p in protocol.ALL_PROVIDERS if connected.contains(p)]
     for item in event.all { event.default.insert(item.id.text(), item.default_model.clone()) }
@@ -73,7 +83,7 @@ fn profile_catalog(
     event
 }
 
-/// Asks the programs which models the user's account has, and gives the whole catalog. None if there is none to ask or it
+/// Asks LM Studio which models it has now and the programs which ones the user's account has, and gives the whole catalog. None if there is none to ask or it
 /// didn't work. The last lists stay then.
 fn learned_from_programs(home: harness.Home) -> Option<protocol.ProviderCatalogEvent> needs { ProviderEffects } {
     let .Some(profile) = home.profile else { return .None }
@@ -81,6 +91,9 @@ fn learned_from_programs(home: harness.Home) -> Option<protocol.ProviderCatalogE
     let .Ok(specs) = try provider_specs() else { return .None }
     let id = harness.workspace_session_id(home)
     let asked = false
+    if harness.enabled(home, .Lmstudio) && (try profile_catalog(home, profile, paths, specs, id, .Some(.Lmstudio), true, .None)) is .Ok(event) {
+        asked = event.connected.contains("lmstudio")
+    }
     for p in [protocol.ProviderId.ClaudeSdk, protocol.ProviderId.CodexCli, protocol.ProviderId.AntigravityAcp] {
         if std.tasks.scope_cancelled() { return .None }
         if !provider_can_call(home, profile, p) || !has_program(profile.programs, p) { continue }
@@ -89,6 +102,21 @@ fn learned_from_programs(home: harness.Home) -> Option<protocol.ProviderCatalogE
     if !asked { return .None }
     // A problem is only worth a message to somebody who asked for new lists.
     (try profile_catalog(home, profile, paths, specs, id, .None, false, .None)).ok()
+}
+
+priv fn refused_key(name: str) -> str { "$name did not accept this API key. Check it and save it again." }
+
+/// The empty list with this scope says that the provider refused the key. It goes away with the provider's other lists.
+fn refusal_scope(key: str) -> Option<str> { .Some("refused:$key") }
+
+/// Only an answer of the provider counts. Without a connection the last one stays.
+fn remember_answer(paths: config.CoworkPaths, p: protocol.ProviderId, key: str, row: protocol.CatalogProvider) needs { std.sys.Clock, std.sys.Fs } {
+    let scope = refusal_scope(key)
+    if row.message is .Some(why) && why.contains("did not accept this API key") {
+        let saved: Option<config.DiscoveryCache> = try config.write_discovery_cache(paths, p, scope, config.Discovered { source: .Static, models: [] }, 0)
+        // Without this file the key only looks fine again after a restart.
+        let _ = saved
+    } else if row.state == .Some(.Ready) { let _ = config.removed(config.discovery_cache_path(paths, p, scope)) }
 }
 
 /// Why a provider gave no new list, in our own words. Only the status of its answer is taken from `why`.
@@ -102,7 +130,7 @@ fn refresh_problem(p: protocol.ProviderId, name: str, why: str) -> str {
         status = status * 10 + (c - 48).to_u64()
     }
     // Google says 400 for a key that doesn't exist.
-    if status == 401 || (status == 400 && p == .Google) { return "$name did not accept this API key. Check it and save it again." }
+    if status == 401 || (status == 400 && p == .Google) { return refused_key(name) }
     if status == 403 { return "$name does not let this API key read its model list. Showing available models." }
     "$name could not list its models (HTTP $status). Showing available models."
 }

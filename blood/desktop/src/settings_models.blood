@@ -74,8 +74,11 @@ priv fn provider_rows(s: State, mut v: ui.View<Msg>, p: Paint, list: [u64]) {
     }
 }
 
+/// A server that somebody else started decides itself which providers it has.
+priv fn State.left_out(s: State, x: Provider) -> bool { s.server != "" && !s.connected(x) && x.message.starts_with("Offline server") }
+
 priv fn provider_badge(s: State, x: Provider) -> (str,Hue) {
-    if s.awaits_access(x) { return ("Not allowed yet",.Plain) }
+    if s.awaits_access(x) || s.left_out(x) { return ("Not allowed yet",.Plain) }
     if x.refused() { return ("Check key",.Warning) }
     if x.unreachable { return ("Unreachable",.Warning) }
     if x.client_login() { return ("Signed in",.Good) }
@@ -86,6 +89,7 @@ priv fn provider_badge(s: State, x: Provider) -> (str,Hue) {
 
 priv fn provider_about(s: State, x: Provider) -> str {
     if s.awaits_access(x) { return "Allow it first, then connect" }
+    if s.left_out(x) { return "The selected server was started without it" }
     if x.refused() { return x.message.clone() }
     if x.unreachable { return if x.message == "" { "Provider is currently unreachable." } else { x.message.clone() } }
     if x.status != "" { return x.status.clone() }
@@ -151,6 +155,10 @@ priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
             page_note(mut v,"about","Cowork may not use ${x.title()} yet. Review what it would do and allow it first.",p.dim)
             press(mut v,p,"review","","Review access",.Primary,true,.Set(.Models(.Access(x.id.clone()))))
         }
+        return
+    }
+    if s.left_out(x) {
+        page_note(mut v,"about","Cowork uses a server that was started elsewhere. Enable ${x.title()} where that server starts, or use Cowork’s built-in server.",p.dim)
         return
     }
     let app = client_app(x.id)

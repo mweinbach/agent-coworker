@@ -217,7 +217,7 @@ fn check_catalog_file(paths: config.CoworkPaths, provider: protocol.ProviderId, 
 }
 
 priv fn usable_list(file: str) -> bool needs { std.sys.Fs } {
-    let text = config.read_text_bounded(file, 4_194_304) catch { _ => return false }
-    let value = std.json.Value.parse(text) catch { _ => return false }
+    let text = config.read_text_bounded(file, 4_194_304) catch { std.sys.IoError { .. } => return false }
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
     (try check_store_size(value, 0, LIST_SIZE)).is_ok()
 }

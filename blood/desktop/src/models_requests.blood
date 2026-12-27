@@ -190,10 +190,13 @@ fn State.must_allow(s: State, id: str) -> bool {
 /// The same, for a provider that has no account or key yet either.
 fn State.awaits_access(s: State, x: Provider) -> bool { s.must_allow(x.id) && !s.connected(x) }
 
-/// Opens the page that says what a provider would do, with that provider open and first in the list.
+/// Opens the page that says what a provider would do. Behind it, the provider is open and first in the list.
 fn State.review_access(mut s: State, id: str) {
     s.start_setup(true)
-    if s.screen == .Onboarding && s.providers.any(|x| x.id == id) { s.show_in_setup(id) }
+    if s.screen != .Onboarding || !s.providers.any(|x| x.id == id) { return }
+    s.show_in_setup(id)
+    s.provider_permission(.Request)
+    s.setup_models.direct = s.setup_models.requested.is_some()
 }
 
 /// Opens a provider on the setup page and puts it first in the list.

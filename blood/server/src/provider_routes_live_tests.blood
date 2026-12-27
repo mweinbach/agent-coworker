@@ -125,6 +125,42 @@ priv fn in_catalog(event: protocol.ProviderCatalogEvent, p: protocol.ProviderId,
     .None
 }
 
+test "a refused key stays refused after a restart, until there is another key or the provider takes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-refused")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            for step in ["taken","another key"] {
+                let _ = setting(home,"auth/setApiKey",r#"{"provider":"openai","methodId":"api_key","apiKey":"fake-one"}"#)?
+                let .ProviderCatalogRead(before) = setting(home,"catalog/read","{}")? else { assert false; return }
+                for row in before.event.all {
+                    if row.id != .Openai { continue }
+                    assert row.message.is_none()
+                    let answer = row.clone()
+                    answer.message = .Some(refused_key("OpenAI"))
+                    remember_answer(paths,.Openai,"fake-one",answer)
+                }
+                // Another Home is what a new server has.
+                let restarted = harness.Home { root: home.root.clone(), cwd: home.cwd.clone(), provider: .Openai, model: "gpt-5.4", profile: home.profile.clone() }
+                let .ProviderCatalogRead(after) = setting(restarted,"catalog/read","{}")? else { assert false; return }
+                for row in after.event.all {
+                    assert (row.message is .Some(why) && why.contains("did not accept")) == (row.id == .Openai)
+                    if row.id != .Openai { continue }
+                    let answer = row.clone()
+                    answer.state = .Some(.Ready)
+                    answer.message = .None
+                    if step == "taken" { remember_answer(paths,.Openai,"fake-one",answer) }
+                    else { let _ = setting(home,"auth/setApiKey",r#"{"provider":"openai","methodId":"api_key","apiKey":"fake-two"}"#)? }
+                }
+                let .ProviderCatalogRead(last) = setting(home,"catalog/read","{}")? else { assert false; return }
+                for row in last.event.all { assert row.message.is_none() }
+            }
+        }
+    }
+}
+
 test "an edit returns the saved catalog on the same workspace and survives another Home" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
         provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()), providers.KeptCodexServers } {
@@ -625,11 +661,14 @@ test "LM Studio status can use just the startup port and sends no saved key" {
             assert config.read_connections(paths)?.api_key(.Lmstudio) == .Some("fixture-lm-key")
             scope {
                 let worker = fork { studio_fixture(listener, marker) }
+                // A server that just started asks by itself, so the first chat has models to pick.
+                let own = learned_from_programs(home)
                 let status = try setting(home, "lmstudio/local/status","{}")
                 let start = try setting(home, "lmstudio/local/start","{}")
                 let live = try setting(home, "catalog/read",r#"{"provider":"lmstudio","refresh":true}"#)
                 let info = try setting(home, "status/refresh","{}")
                 worker.cancel()
+                assert own is .Some(first) && first.connected.contains("lmstudio") && in_catalog(first,.Lmstudio,"demo-model").is_some()
                 let .Ok(.ProviderLmstudioLocalStatus(row)) = status else { assert false; return }
                 assert row.status.base_url == base && row.status.running
                 let .Ok(.ProviderLmstudioLocalStart(answer)) = start else { assert false; return }

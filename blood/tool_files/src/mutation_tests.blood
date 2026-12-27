@@ -2,7 +2,7 @@ namespace tool_files
 
 /// Runs in the same turn as the tool. There is no process global state to reset between cases.
 @derive(Copy, Eq)
-enum During { Ask, MoveParent, AnotherWriter, Stop, Locked, LockAtEnd, SpillLocked, SpillMidway }
+enum During { Ask, MoveParent, AnotherWriter, Stop, Locked, LockAtEnd, SpillLocked, SpillMidway, Stopped }
 
 layer Hook(when: During, path: str): tool_core.Host needs { std.sys.Fs } {
     fn before(name: str) -> Result<(), str> {
@@ -13,7 +13,7 @@ layer Hook(when: During, path: str): tool_core.Host needs { std.sys.Fs } {
         if when == .LockAtEnd && staged_beside(path) { return .Err("locked at publication") }
         .Ok(())
     }
-    fn cancelled() -> bool { when == .Stop && staged_beside(path) }
+    fn cancelled() -> bool { when == .Stopped || (when == .Stop && staged_beside(path)) }
     fn approve(_request: tool_core.Approval) -> bool { false }
     fn approve_file(target: str, _reason: Option<str>) -> bool {
         if when == .MoveParent {

@@ -208,6 +208,8 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         _ => { std.sys.Stdio.eprintln("Could not lock the development home."); return 1 }
     }
     defer config.FileLock.release(move owner)
+    // Without them the agent still works, only without the skills that come with it.
+    install_builtin_files(home.root) catch { e => std.sys.Stdio.eprintln("Could not save the built-in skills: ${e.kind.message()}") }
     harness.check(home) ?? return 1
     harness.recover(home) ?? return 1
     harness.recover_children(home) ?? return 1

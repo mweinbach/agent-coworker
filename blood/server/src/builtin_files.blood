@@ -1,0 +1,14 @@
+/// Skills and workflows that come with the program. The rest of the server reads them as files, as it
+/// does the user's own, so they go in `bundled` in the Cowork home, which belongs to the program.
+namespace server
+
+/// Writes what is missing or from another version. The caller owns the home.
+fn install_builtin_files(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = config.join(root, "bundled")
+    for name in builtin_files.NAMES {
+        let .Some(text) = builtin_files.bundled(name) else { continue }
+        let path = config.join(dir, name)
+        let now = try { config.read_text_bounded(path, 1_000_000)? } catch { _ => "" }
+        if now != text { config.write_text_atomic(path, text, .None)? }
+    }
+}

@@ -55,3 +55,38 @@ test "a chat is named once, a better name waits for the end of the turn, and the
         }
     }
 }
+
+/// Another writer of the same chat, as the title worker is.
+priv fn touch_chat(home: Home, id: str, times: u64) needs { Disk } {
+    for _ in 0..times {
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => return }
+        defer storage.SessionDb.close(move db)
+        let row = require(mut db,home,id) catch { _ => return }
+        if running(row.data) { return }
+        let save = storage.SessionChange { session_id: id.clone(), event_type: "session_title", data: row.data.clone() }
+        let _ = db.save_session(save,.Some(row.revision)) catch { _ => return }
+    }
+}
+
+test "a message sent while the chat gets its better name isn't refused" {
+    provide { std.sys.Host, tool_files.FileSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-title-race")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let .ThreadStart(t) = route(home,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+        }))? else { assert false; return }
+        let id = t.thread.id
+        // Fewer saves than tries, so only a message that is never sent again can fail.
+        for round in 0..12 {
+            let job = scope {
+                let other = fork { touch_chat(home,id,CLAIM_TRIES-1) }
+                let job = try reserve(home,title_ask(id,"Message ${round}"))
+                other.join_ok()
+                job
+            }
+            let .Ok(next) = job else { assert false; return }
+            save(home,next,Finished { messages: [], text: "", success: true })?
+        }
+    }
+}

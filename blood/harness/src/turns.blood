@@ -89,8 +89,19 @@ fn saved_turns(data: storage.SessionData) -> Vec<protocol.Turn> {
     h.turns.clone()
 }
 
+/// How often [[reserve]] starts over when another writer saved the chat first.
+priv const CLAIM_TRIES: u64 = 8
+
 /// A job includes its revision. Neither the language model nor a client can set it.
+/// The model's title for a new chat is saved right after its first turn, so a message sent quickly can meet that
+/// save between reading the chat and claiming the turn. The message then goes to the chat as it is now.
 pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    for _ in 0..CLAIM_TRIES { if try_reserve(home,p)? is .Some(job) { return job } }
+    fail busy()
+}
+
+/// None if the chat changed before the claim. Nothing was saved then.
+priv fn try_reserve(home: Home, p: protocol.TurnStartParams) -> Option<Job> needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
     if p.retry.is_some() && p.tools is .Some(.Nothing) { fail invalid("Turn retries require tools.") }
     let input = decode_input(p.input)?.with_references(p.references)?
     let message = input.text.clone()
@@ -107,7 +118,7 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
             if receipt.client_id != k { continue }
             if receipt.hash != digest { fail protocol.Fault.new(-32600,"Message id already used for a different request") }
             let old = receipt.turn_id.clone()
-            return Job { current_status: history.status(old)?, record: row, id: old, message, replay: true, no_tools: disabled }
+            return .Some(Job { current_status: history.status(old)?, record: row, id: old, message, replay: true, no_tools: disabled })
         }
     }
     // A matching receipt wins even after a replacement succeeds or the server restarts.
@@ -149,10 +160,10 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
     history.store(mut state) catch { e => { prepared.discard(); fail e } }
     let claim = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.started",
         journal: begin_entries(row.session_id,id,config.now_iso(),initial) catch { e => { prepared.discard(); fail e } }, data: state }
-    let .Some(revision) = (db.save_session(claim,.Some(row.revision)) catch { _ => {
-        prepared.discard()
-        fail busy()
-    } }) else {
+    let .Some(revision) = (db.save_session(claim,.Some(row.revision)) catch {
+        storage.Error.Conflict { .. } => { prepared.discard(); return .None }
+        _ => { prepared.discard(); fail busy() }
+    }) else {
         prepared.discard()
         fail busy()
     }
@@ -160,8 +171,8 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
     let message = input_text(user)
     let loaded = require(mut db, home, p.thread_id)?
     if loaded.revision != revision { fail busy() }
-    Job { record: loaded, id, current_status: "inProgress", message, replay: false, no_tools: disabled, user: .Some(user),
-        references: input.references.clone(), retry_targets: move targets }
+    .Some(Job { record: loaded, id, current_status: "inProgress", message, replay: false, no_tools: disabled, user: .Some(user),
+        references: input.references.clone(), retry_targets: move targets })
 }
 
 pub fn Job.prompt_frames(j: Job) -> Vec<protocol.Notice> {

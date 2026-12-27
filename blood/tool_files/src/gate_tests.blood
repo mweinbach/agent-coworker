@@ -48,7 +48,10 @@ test "first the name, then the real path, in every policy even yolo" {
                 assert e.message.contains("protected credential")
                 assert (try write_path(ctx, path)).is_err()
             }
-            assert read_path(ctx, config.join(ctx.cowork_home, "skills"))? == config.join(ctx.cowork_home, "skills")
+            for rel in ["skills", "bundled/skills/pdfs/SKILL.md"] {
+                assert read_path(ctx, config.join(ctx.cowork_home, rel))? == config.join(ctx.cowork_home, rel)
+                assert (try write_path(ctx, config.join(ctx.cowork_home, rel))).is_err()
+            }
             assert read_path(ctx, ".cowork/config.json")? == config.join(ctx.cwd, ".cowork/config.json")
         }
         if !(std.os.target() is .Windows) {

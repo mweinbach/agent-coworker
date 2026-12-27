@@ -52,7 +52,7 @@ test "definitions, instructions and what settings says have a single source" {
                     let hidden = turn.plan.behind.contains(t.name)
                     assert contains(defs, t.name) == !hidden
                     assert !hidden || c.permits(turn.plan, .Program, t.name) || c.permits(turn.plan, .Search, t.name)
-                    assert c.permits(turn.plan, .Model, t.name) == !hidden
+                    assert c.permits(turn.plan, .Model, t.name)
                     if hidden && our_code { assert !c.permits(turn.plan, .Search, t.name) }
                     if hidden && our_search { assert !c.permits(turn.plan, .Program, t.name) }
                 }

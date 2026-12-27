@@ -1,0 +1,18 @@
+namespace builtin_files
+
+priv fn count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        if std.sys.Fs.stat(path)?.kind is .Dir { n += count(path)? } else { n += 1 }
+    }
+    n
+}
+
+test "the embedded files match skills/ and workflows/" {
+    provide { std.sys.Host } {
+        for name in NAMES { assert bundled(name) == .Some(std.sys.Fs.read_text("../${name}")?) }
+        assert count("../skills")? + count("../workflows")? == NAMES.len()
+    }
+}

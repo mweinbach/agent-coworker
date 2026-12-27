@@ -85,6 +85,9 @@ test "checked path handling and plain text refusals take priority over mutation 
                 assert (try invoke(ctx, "write", args)).is_err()
                 assert std.sys.Fs.lstat(link)?.kind == .Symlink
             }
+            std.sys.Fs.symlink("real.txt", config.join(ctx.cwd, "alias"))?
+            let .Err(e) = try invoke(ctx, "write", loose.object([("filePath", loose.text("alias")), ("content", loose.text("x"))])) else { assert false; return }
+            assert e.message.contains("a symbolic link to '$source'. Change that file instead.")
         }
         ctx.read_only = true
         assert (try output(ctx, "edit", r#"{"filePath":"real.txt","oldString":"old","newString":"new"}"#)).is_err()

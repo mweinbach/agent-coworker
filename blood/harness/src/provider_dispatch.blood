@@ -62,7 +62,7 @@ fn make_setup(
     home: Home, auth: Access, data: storage.SessionData, control: ToolAccess, spec: config_core.ProviderSpec, model: str, no_tools: bool,
 ) -> tools.Setup needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
     let .Some(h) = turn_history(data) else { fail invalid("Invalid turn history.") }
-    let settings = h.tool_calling ?? protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto }
+    let settings = h.tool_calling ?? default_calling()
     if no_tools { settings = protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto } }
     let target = inference.Endpoint.of(spec,auth.url,model)
     let state = remembered(data,target)?
@@ -133,13 +133,20 @@ priv fn is_cut_off(arguments: Map<str,std.json.Value>, text: Option<str>) -> boo
     !whole.is_object()
 }
 
-fn execute_call(turn: tools.Turn, pending: Pending, no_tools: bool) -> tool_catalog.Reply needs { tools.Effects } fails { protocol.Fault } {
-    let call = pending.call
-    if no_tools || pending.nested {
+fn execute_calls(turn: tools.Turn, pending: [Pending], no_tools: bool) -> Vec<tool_catalog.Reply> needs { tools.Effects } fails { protocol.Fault } {
+    let first = pending[0]
+    if no_tools || first.nested {
+        let call = first.call
         let answer: Result<tool_core.Output,tool_core.Error> = if no_tools { Result.Err(tool_core.error("Tools are disabled for this turn.")) } else { turn.provider_call(call) }
-        return tool_catalog.Reply { id: call.id.clone(), name: call.name.clone(), answer }
+        return [tool_catalog.Reply { id: call.id.clone(), name: call.name.clone(), answer }]
     }
-    let replies = turn.replies([call.clone()])
-    if replies.len() != 1 { fail busy() }
-    replies[0].clone()
+    let calls: Vec<tool_catalog.Call> = []
+    for p in pending {
+        if p.nested { break }
+        calls.push(p.call.clone())
+    }
+    if calls.len() > 1 { calls = calls.slice(0,turn.together(calls)) }
+    let replies = turn.replies(calls)
+    if replies.len() != calls.len() { fail busy() }
+    replies
 }

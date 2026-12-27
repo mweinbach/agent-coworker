@@ -75,7 +75,7 @@ priv fn plugins_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !x.warnings.is_empty() { spacer(mut v,"above-warnings",8.0); notice(mut v,p,"warnings",.Warning,std.text.join(x.warnings,"\n")) { mut v => nothing(mut v) } }
     let q = s.pages.text("plugin search")
     if x.plugins.is_empty() {
-        if x.loaded { empty_state(mut v,p,"none","wrench",("No plugins installed","Install a plugin from a GitHub repository, URL, or local path.")) { mut v => press(mut v,p,"add","plus","Install plugin",.Primary,open,add.clone()) } }
+        if x.loaded { empty_state(mut v,p,"none","wrench",("No plugins installed","Install a plugin from a GitHub repository, a URL or a folder inside this workspace.")) { mut v => press(mut v,p,"add","plus","Install plugin",.Primary,open,add.clone()) } }
         else if x.loading { page_text(mut v,"reading","Loading plugins…",p.dim) }
     } else {
         let found: Vec<u64> = []
@@ -216,12 +216,13 @@ priv fn markets_section(s: State, mut v: ui.View<Msg>, p: Paint) {
         if i > 0 { hairline(mut v,"market-line-$i",p) }
         let facts: Vec<str> = []
         if m.repo != "" { facts.push(m.repo.clone()) }
+        if m.built_in { facts.push("Built into Cowork") }
         if m.plugins is .Some(n) { facts.push(counted(n,"plugin")) }
         if m.skills is .Some(n) { facts.push(counted(n,"skill")) }
         v.col("market ${m.id}",ui.Box {}) { mut v =>
-            item_row(mut v,p,"row",(m.name.clone(),std.text.join(facts," · ")),[],buttons_width(mut v,["Browse","Remove"])) { mut v =>
+            item_row(mut v,p,"row",(m.name.clone(),std.text.join(facts," · ")),[],buttons_width(mut v,if m.built_in { ["Browse"] } else { ["Browse","Remove"] })) { mut v =>
                 press(mut v,p,"browse","","Browse",.Soft,open,.Set(.Tool(.Browse(m.id.clone()))),.Small)
-                press(mut v,p,"remove","","Remove",.Danger,open,ask_first("Remove marketplace","Remove marketplace \"${m.name}\"? Already installed items stay intact.","Remove",true,.Set(.Tool(.DropMarket(m.id.clone())))),.Small)
+                if !m.built_in { press(mut v,p,"remove","","Remove",.Danger,open,ask_first("Remove marketplace","Remove marketplace \"${m.name}\"? Already installed items stay intact.","Remove",true,.Set(.Tool(.DropMarket(m.id.clone())))),.Small) }
             }
             if m.problem != "" { v.row("fault",ui.Box { pad: ui.Insets { left: 52.0, right: 8.0, bottom: 10.0 } }) { mut v => page_text(mut v,"words",m.problem,p.danger) } }
         }
@@ -320,7 +321,7 @@ fn install_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
     let title = if i.plugin { "Install plugin" } else { "Install skill" }
     dialog(mut v,p,"install",title,536.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
         let width = dialog_width(v,536.0)
-        page_text(mut v,"about","Enter a GitHub repository, URL or local directory. Review the contents before installing.",p.dim)
+        page_text(mut v,"about","Enter a GitHub repository, a URL or a folder inside this workspace. Review the contents before installing.",p.dim)
         segments(mut v,p,"place",if width < 400.0 { ["Library","Workspace"] } else { ["Library (all projects)","Workspace only"] },if i.folder { 1 } else { 0 }) { at => .Set(.Tool(.Folder(at == 1))) }
         text_area(s,mut v,p,"install source","Source","owner/repo or https://github.com/owner/repo",Area { rows: 2, width })
         if i.busy && !i.found { page_text(mut v,"busy","Loading preview…",p.dim) }

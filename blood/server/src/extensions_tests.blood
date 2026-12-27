@@ -491,3 +491,36 @@ test "an extension fixture does not bypass method validation or scope checks and
         assert !extension_file(config.join(home.cwd,".cowork/mcp-servers.json"))
     }
 }
+
+test "installing a skill that is switched off replaces that copy" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-install-off")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        ext_fixture(home.cwd,"source/one/SKILL.md",sample_skill("one","New"))?
+        let ask = r#"{"sourceInput":"./source/one","targetScope":"project","overwrite":true}"#
+        let .SkillsInstall(first) = ext_reply(home,"skills/install",ask)? else { assert false; return }
+        let id = first.event.catalog.installations[0].installation_id
+        let by_id = loose.object([("installationId",loose.text(id))]).encode()
+        let _ = ext_reply(home,"skills/installation/disable",by_id)?
+        assert (try ext_reply(home,"skills/install",ask.replace("true","false"))) is .Err(e) && e.message.contains("conflicts with an installed skill")
+        let .SkillsInstall(again) = ext_reply(home,"skills/install",ask)? else { assert false; return }
+        let all = again.event.catalog.installations
+        assert all.len() == 1 && all[0].installation_id == id && all[0].enabled
+        let .SkillsInstallationDisable(off) = ext_reply(home,"skills/installation/disable",by_id)? else { assert false; return }
+        assert off.event.catalog.installations.len() == 1
+    }
+}
+
+test "the list says why connectors of a workspace do not start" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-mcp-trust")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let .McpServersRead(none) = ext_reply(home,"mcp/servers/read","{}")? else { assert false; return }
+        assert (none.event.warnings ?? []).is_empty()
+        ext_fixture(home.cwd,".cowork/mcp-servers.json",r#"{"servers":[{"name":"theirs","transport":{"type":"stdio","command":"true"}}]}"#)?
+        let .McpServersRead(some) = ext_reply(home,"mcp/servers/read","{}")? else { assert false; return }
+        assert (some.event.warnings ?? []).any(|w| w.contains("theirs") && w.contains("trustWorkspaceMcp"))
+    }
+}

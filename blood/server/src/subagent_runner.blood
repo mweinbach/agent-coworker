@@ -119,7 +119,8 @@ fn run_agent_job(home: harness.Home, ticket: AgentTicket, sticky: std.sync.Share
     let result = perform_agent_job(home,job,ticket,sticky)
     // The ticket outlives an individual model call. Release managed leases on every
     // exit, including a cancelled or failed one, before any follow-up can acquire them.
-    end_host_session(ticket.agent,home.cwd)
+    // A chat keeps its MCP servers for the next message, see [[freshen_mcp]]. They may hold a browser page or a login.
+    if ticket.root { sandbox.end_commands(ticket.agent) } else { end_host_session(ticket.agent,home.cwd) }
     if ticket.user { save_user_turn(home,sticky,job,result,before); return }
     if !ticket.root {
         job.record.data.execution_state = .Some(if result.interrupted { .Interrupted } else if result.success { .Completed } else { .Errored })

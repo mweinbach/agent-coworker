@@ -101,6 +101,23 @@ priv fn read_triggers(doc: yaml.Doc, root: yaml.NodeId) -> Option<Vec<str>> fail
     .Some(out)
 }
 
+/// Claude Code also takes a list here, and many of its skills have one.
+priv fn read_allowed(doc: yaml.Doc, root: yaml.NodeId) -> Option<str> fails { tool_core.Error } {
+    let .Some(node) = yaml_field(doc, root, "allowed-tools") else { return .None }
+    if !(doc.kind(node) is .Seq) { return yaml_string(doc, root, "allowed-tools")? }
+    let out: Vec<str> = []
+    let room = MAX_SKILL_TEXT
+    let next = doc.first_child(node)
+    while next is .Some(child) {
+        let raw = doc.as_str(doc.resolve(child) ?? child) ?? fail tool_core.error("Each entry of 'allowed-tools' must be text.")
+        if raw.len() + 2 > room { fail tool_core.error("Skill metadata exceeds 1 MiB.") }
+        room -= raw.len() + 2
+        if trimmed(.Some(raw)) is .Some(t) { out.push(t) }
+        next = doc.next_child(node, child)
+    }
+    .Some(std.text.join(out, ", "))
+}
+
 @derive(Copy)
 priv struct Budget { nodes: u64 = 16_384, bytes: u64 = MAX_SKILL_TEXT }
 
@@ -174,7 +191,7 @@ pub fn parse_skill_frontmatter(raw: str) -> ParsedSkillFrontmatter fails { tool_
     ParsedSkillFrontmatter {
         name: yaml_string(doc, root, "name")?, description: yaml_string(doc, root, "description")?,
         license: yaml_string(doc, root, "license")?, compatibility: yaml_string(doc, root, "compatibility")?,
-        metadata: metadata_of(doc, root)?, triggers: read_triggers(doc, root)?, allowed_tools: yaml_string(doc, root, "allowed-tools")?,
+        metadata: metadata_of(doc, root)?, triggers: read_triggers(doc, root)?, allowed_tools: read_allowed(doc, root)?,
     }
 }
 

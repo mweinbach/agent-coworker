@@ -183,6 +183,19 @@ test "setup replaces an unavailable saved provider with the connected providerâ€
     assert s.effects.len() == 4 && string(startup_patch(s),"provider") == "openai"
 }
 
+test "setup starts with a provider that works, not with the one whose key was refused" {
+    let s = onboarding_project()
+    for p in mut s.providers {
+        p.ready = true
+        if p.id == "openai" { p.message = "OpenAI did not accept this API key. Check it and save it again." }
+    }
+    s.setup.step = 3
+    s.setup_load_defaults()
+    s.receive(client.answer(.Text("desktop-1"),setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(true,false))))
+    let body = startup_patch(s)
+    assert string(body,"provider") == "anthropic" && string(body,"model") == "other"
+}
+
 test "setup drops old reads after reconnect, cancellation, a different folder, or a return to the provider step" {
     let s = onboarding_project()
     s.setup.step = 3
@@ -542,7 +555,9 @@ test "opening provider access from Models preserves the project, current convers
         assert s.setup_models.requested == .Some(.Openai)
         s.act(.Setup(.Close))
         assert s.screen == .Onboarding && s.setup_models.requested.is_none()
-        s.act(.Setup(.Close))
+        // Done leaves the question and the page at once.
+        s.act(.SetupModel(.Request))
+        s.act(.Setup(.Finish))
         assert s.setup.status == .Completed && s.screen == page && s.setup.return_page.is_none()
         assert s.active == "keep-current" && s.draft_text() == "Donâ€™t discard this draft"
         assert s.effects.is_empty() && s.setup_models.grants.empty() && !s.reconnect

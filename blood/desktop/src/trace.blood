@@ -229,7 +229,7 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
         }
         if !step.pictures.is_empty() { trace_pictures(s,mut v,p,step.pictures,wide) }
         if step.cut { line(mut v,"Output truncated",p.warning,12.5) }
-        if !d.patch.is_empty() { change_view(mut v,p,d,step.split,s.row_number(at),wide) }
+        if !d.patch.is_empty() { change_view(mut v,p,d,step.state == .Done,step.split,s.row_number(at),wide) }
         if step.raw { code_panel(s,mut v,p,"raw",d,key,wide) }
         else { v.row("json",ui.Box { h: .Fixed { pt: 24.0 } }) { mut v => quiet_button(mut v,p,"show","Show raw JSON",.Chat(.Raw(s.row_number(at)))) } }
     }
@@ -257,9 +257,11 @@ fn command_block(s: State, mut v: ui.View<Msg>, p: Paint, command: str, width: f
         let mono = Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.text }
         let mark = v.style(ui.Style { color: .Some(p.dim), font: mono.font() })
         v.text_box("prompt","$$",.Hug,.Hug,mark)
-        let lines = shell_lines(shorten(command,8192))
+        // A script that is too long to colour shows plain.
+        let lines = if command.len() > 8192 { [] } else { shell_lines(command) }
+        if lines.is_empty() || lines.len() > 200 { set_text(mut v,"lines",command,mono,width-46.0); return }
         v.col("lines",ui.Box {}) { mut v =>
-            for i in 0..std.num.min(lines.len(),200) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],mono,width-46.0) } } }
+            for i in 0..lines.len() { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],mono,width-46.0) } } }
         }
     }
 }
@@ -317,17 +319,24 @@ priv fn code_panel(s: State, mut v: ui.View<Msg>, p: Paint, key: str, d: Detail,
         }
         hairline(mut v,"line",p)
         v.col("text",ui.Box { pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
-            if raw { set_text(mut v,"code",d.raw,mono,width-26.0); return }
-            for i in 0..std.num.min(d.code.len(),TINTED_LINES) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !d.code[i].is_empty() { flow(s,mut v,p,"line",d.code[i],mono,width-26.0) } } }
+            // Code that is too long to colour shows plain.
+            if raw || d.code.is_empty() { set_text(mut v,"code",if raw { d.raw } else { d.code_text },mono,width-26.0); return }
+            for i in 0..d.code.len() { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !d.code[i].is_empty() { flow(s,mut v,p,"line",d.code[i],mono,width-26.0) } } }
         }
     }
 }
 
+/// Only a step that worked has changed the files.
+fn files_line(count: u64, made: bool) -> str {
+    let files = if count == 1 { "1 file" } else { "$count files" }
+    if made { "$files changed" } else { "Change to $files" }
+}
+
 /// A change to files, in one column or with the old text beside the new.
-priv fn change_view(mut v: ui.View<Msg>, p: Paint, d: Detail, split: bool, at: u64, width: f32) {
+priv fn change_view(mut v: ui.View<Msg>, p: Paint, d: Detail, made: bool, split: bool, at: u64, width: f32) {
     v.col("change",ui.Box { gap: 6.0 }) { mut v =>
         v.row("bar",ui.Box { align: .Center, gap: 6.0, h: .Fixed { pt: 28.0 } }) { mut v =>
-            words(mut v,"files","${d.files} ${if d.files == 1 { "file changed" } else { "files changed" }}",p.dim)
+            words(mut v,"files",files_line(d.files,made),p.dim)
             v.space()
             if split { quiet_button(mut v,p,"unified","Unified",.Chat(.Split(at,false))) } else { small_button(mut v,p,"unified","","Unified",.Chat(.Split(at,false))) }
             if split { small_button(mut v,p,"split","","Split",.Chat(.Split(at,true))) } else { quiet_button(mut v,p,"split","Split",.Chat(.Split(at,true))) }
@@ -339,6 +348,7 @@ priv fn change_view(mut v: ui.View<Msg>, p: Paint, d: Detail, split: bool, at: u
             for i in 0..d.patch.len() { patch_row(mut v,p,i,d.patch[i],mono,width-2.0) }
             spacer(mut v,"end",3.0)
         }
+        if d.patch.len() >= PATCH_LINES { words(mut v,"rest","Only the first $PATCH_LINES lines show here.",p.dim) }
     }
 }
 

@@ -7,7 +7,11 @@ const FIND_HEIGHT: f32 = 40.0
 const MODEL_LIST: f32 = 308.0
 const MODEL_ROW: f32 = 32.0
 
-fn models_height(s: State) -> f32 { FIND_HEIGHT+MODEL_LIST+2.0+if s.efforts().is_empty() { 40.0 } else { effort_height() } }
+fn models_height(s: State) -> f32 {
+    // Only a few words and a button.
+    if !s.providers.any({ x => x.ready }) { return 124.0 }
+    FIND_HEIGHT+MODEL_LIST+2.0+if s.efforts().is_empty() { 40.0 } else { effort_height() }
+}
 
 fn effort_height() -> f32 { 116.0 }
 

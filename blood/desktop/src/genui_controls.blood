@@ -363,7 +363,8 @@ fn chips_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
                             v.on_click(b.does(handler,next))
                         }
                         if many && on[i] { symbol(mut v,"tick","check",12.0,ink) }
-                        caption(mut v,"label",c.label,words,13.0,if on[i] { 1 } else { 0 },false)
+                        let free = wide[i]-22.0-if many && on[i] { 17.0 } else { 0.0 }-if c.count == "" { 0.0 } else { 5.0+v.measure_text(c.count,font(12.0,0)) }
+                        v.row("words",ui.Box { w: .Fixed { pt: std.num.min(free,v.measure_text(c.label,font(13.0,1))+1.0) } }) { mut v => caption(mut v,"label",c.label,words,13.0,if on[i] { 1 } else { 0 },true) }
                         if c.count != "" { caption(mut v,"count",c.count,if on[i] { ink } else { p.dim },12.0,0,false) }
                     }
                     v.describe((if on[i] { ui.CHECKED } else { 0u8 }) | (if off { ui.DISABLED } else { 0u8 }),"")

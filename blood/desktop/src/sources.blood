@@ -192,7 +192,11 @@ fn without_marks(text: str) -> str {
     while true {
         let start = text.find_from("\u{e200}cite",from) ?? text.len()
         let end = if start < text.len() { text.find_from("\u{e201}",start) ?? text.len() } else { text.len() }
-        if end == text.len() { out.push(text[from..]); return out }
+        // What comes after the start of a mark is still being written.
+        if end == text.len() {
+            if start < text.len() { out.push(text[from..start].trim_end()) } else { out.push(text[from..]) }
+            return out
+        }
         out.push(text[from..start].trim_end())
         from = end+3
     }

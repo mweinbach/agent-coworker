@@ -199,9 +199,10 @@ test "structured questions round trip one by one and retain their original keys"
         let q = loose.member(state.asked[0], "params") ?? .Null
         assert loose.string_at(q, "question") == .Some("How many?")
         assert loose.member(q, "options") == .Some(decision_json(r#"["one","two"]"#))
+        assert loose.member(q, "optionDescriptions") == .Some(decision_json(r#"["Single",""]"#))
         assert q.get_view("questions").is_none()
         let second = loose.member(state.asked[1], "params") ?? .Null
-        assert loose.string_at(second, "question") == .Some("Where?") && second.get_view("options").is_none()
+        assert loose.string_at(second, "question") == .Some("Where?") && second.get_view("options").is_none() && second.get_view("optionDescriptions").is_none()
         assert loose.same(state.resolved[0], decision_json(r#"{"kind":"ask","answer":"one"}"#))
         assert loose.same(state.resolved[1], decision_json(r#"{"kind":"ask","answer":"all"}"#))
     }
@@ -250,7 +251,7 @@ test "a password is asked privately, once per file and turn, and no receipt has 
         decision_json(r#"{"answer":"again"}"#), decision_json(r#"{"answer":"again"}"#),
     ] })
     defer release_replies(move record)
-    provide { Scripted(record.share()), Unlocking("t", "u") } {
+    provide { Scripted(record.share()), Unlocking("t", "u", .None) } {
         assert to_open("/work/a.docx") == .Some(" fake pass ") && to_open("/work/a.docx") == .Some(" fake pass ")
         // A wrong one isn't used again. Someone who doesn't want to answer isn't asked again.
         assert to_open("/work/b.docx") == .Some("wrong")
@@ -278,7 +279,7 @@ test "going past a file's protection needs an approval of this change" {
         decision_json(r#"{"decision":"accept"}"#), decision_json(r#"{"decision":"decline"}"#),
     ] })
     defer release_replies(move record)
-    provide { Scripted(record.share()), Unlocking("t", "u") } {
+    provide { Scripted(record.share()), Unlocking("t", "u", .None) } {
         assert office_tools.Access.override_restrictions("/work/a.docx", "/work/b.docx", "doc_edit", "The author allows only comments.")
         assert !office_tools.Access.override_restrictions("/work/a.docx", "/work/a.docx", "doc_edit", "The author allows only comments.")
         assert !office_tools.Access.override_restrictions("/work/a.docx", "/work/a.docx", "doc_edit", "Nobody answers this one.")

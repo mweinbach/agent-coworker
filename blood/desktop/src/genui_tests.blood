@@ -157,6 +157,13 @@ test "a table is sorted by its numbers, filtered and cut into pages" {
         let found = view_of(table.replace("QUERY","88"))
         assert found.grid is .Some(one) && one.total == 1 && one.rows[0].index == 3
         assert view_of("<Table rows={[]} />").fault != ""
+        let money = view_of(r#"<Table sortKey="v" sortDir="desc" columns={["v","t"]} rows={[["$900K","1.2 s"], ["$15M","900 ms"], ["$1.2M","40 µs"]]} />"#)
+        assert money.grid is .Some(m) && m.rows[0].cells[0].text == "$15M" && m.rows[2].cells[0].text == "$900K"
+        let times = view_of(r#"<Table sortKey="t" columns={["t"]} rows={[["1.2 s"], ["900 ms"], ["40 µs"]]} />"#)
+        assert times.grid is .Some(t) && t.rows[0].cells[0].text == "40 µs" && t.rows[2].cells[0].text == "1.2 s"
+        // A long table says what it leaves out.
+        let long = view_of("<Table copyCsv columns={[\"n\"]} rows={Array.from({ length: 260 }, (_, i) => [i])} />")
+        assert long.grid is .Some(l) && l.total == 260 && l.rows.len() == 200 && l.pages == 2 && l.csv.ends_with("\n259")
     }
 }
 
@@ -212,4 +219,15 @@ test "a code holds short texts in a small square and long ones in a larger one" 
         last = side
     }
     assert last == QR_SIZE && qr_pixels("",1).is_none() && qr_pixels("q".repeat(719),1).is_none()
+}
+
+test "words in a warning keep their look, and a formula with doubled backslashes is read" {
+    provide { std.sys.Clock.Live } {
+        let n = view_of("<Callout>Has <strong>bold</strong> and <code>code</code></Callout>")
+        assert n.note.len() == 1 && n.note[0].spans.any({ x => x.bold && x.text == "bold" }) && n.note[0].spans.any({ x => x.code })
+        assert single_backslashes(r"\\int_0^1 \\frac{1}{3}") == r"\int_0^1 \frac{1}{3}"
+        assert single_backslashes(r"\begin{matrix} a \\ b \end{matrix}") == r"\begin{matrix} a \\ b \end{matrix}"
+        assert grouped_text(1200000.0) == "1,200,000" && grouped_text(-12345.5) == "-12,345.5" && grouped_text(1234.0) == "1234"
+        assert tick_text(1.5e9) == "1.5B" && tick_text(0.0004) == "0.0004" && tick_text(2500.0) == "2.5k"
+    }
 }

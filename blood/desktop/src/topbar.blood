@@ -170,7 +170,7 @@ fn connection_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 /// The server of this folder never answered.
-fn State.server_failed(s: State) -> bool { s.root != "" && s.link == .Offline && !s.ready_once && !s.reconnect && s.error != "" }
+fn State.server_failed(s: State) -> bool { s.root != "" && s.link == .Offline && !s.ready_once && !s.reconnect && s.closed_why != "" }
 
 /// Stands in for the chat when the server never started.
 fn server_card(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -181,7 +181,7 @@ fn server_card(s: State, mut v: ui.View<Msg>, p: Paint) {
                 symbol(mut v,"icon","circle-alert",18.0,p.danger)
                 caption(mut v,"title",if s.one_off { "Cowork couldn't start here" } else { "Cowork couldn't start in ${folder_title(s.root)}" },p.text,15.0,1,true)
             }
-            paragraph(mut v,"why",if s.error == "" { "Cowork's server isn't answering." } else { s.error.clone() },p.dim,14.0)
+            paragraph(mut v,"why",s.closed_why,p.dim,14.0)
             v.row("answers",ui.Box { gap: 8.0 }) { mut v =>
                 action(mut v,p,"retry","Try again",.Primary,.Reconnect)
                 if v.vp().w >= 560.0 { action(mut v,p,"export","Export diagnostics",.Border,.ExportDiagnostics) }
@@ -189,4 +189,14 @@ fn server_card(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
         }
     }
+}
+
+test "what went wrong with the server is not mixed up with other problems, and stays after Escape" {
+    let s = State { root: "/Example", active: "" }
+    s.closed("Could not start it.")
+    assert s.server_failed() && !s.shows_toasts()
+    s.error = "Something else."
+    assert s.server_failed() && s.shows_toasts() && s.closed_why == "Could not start it."
+    s.act(.Dismiss)
+    assert s.server_failed()
 }

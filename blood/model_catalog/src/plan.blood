@@ -29,7 +29,9 @@ pub fn Provider.plan(p: Provider, s: Situation) -> Plan {
         _ => {}
     }
     if s.can_ask && s.refresh { return .Ask }
-    let .Some(cached) = s.cached else {
+    // An older version saved the empty list of a provider that had nothing we could use.
+    let saved: Option<config.DiscoveryCache> = if p.knows_when_empty() || s.cached is .Some(c) && !c.models.is_empty() { s.cached.clone() } else { .None }
+    let .Some(cached) = saved else {
         return .Show { what: Shown { state: if p.spec.id == .Bedrock && s.can_ask { .Some(.Ready) } else { .None } } }
     }
     if !s.can_ask && (s.refresh || !s.is_fresh) {
@@ -60,8 +62,8 @@ pub fn Provider.after_asking(p: Provider, asked: Result<Vec<config.CachedModel>,
             if p.spec.id == .Bedrock { return Shown { models: .Some([]), state: .Some(.Empty) } }
             let nothing = "${name} model discovery returned no usable models."
             if cached is .Some(c) { if !c.models.is_empty() { return old_list(c, nothing) } }
-            if p.spec.id is .CodexCli | .AntigravityAcp | .ClaudeSdk { return Shown { state: .Some(.Unreachable), message: .Some("${nothing} Showing bundled model catalog.") } }
-            Shown { models: .Some([]), state: .Some(.Empty), message: .Some(nothing) }
+            // An empty menu would leave the user with nothing to pick.
+            Shown { state: .Some(.Unreachable), message: .Some("${nothing} Showing bundled model catalog.") }
         }
         .Err(why) => {
             let failed = "${name} model discovery failed: ${why}${if why.ends_with(".") { "" } else { "." }}"
@@ -72,9 +74,12 @@ pub fn Provider.after_asking(p: Provider, asked: Result<Vec<config.CachedModel>,
     }
 }
 
+/// Whether an empty list is the truth: nothing is on this computer, or the AWS account has none.
+priv fn Provider.knows_when_empty(p: Provider) -> bool { p.spec.id is .Lmstudio | .Bedrock }
+
 /// The provider as the plan says.
 pub fn Provider.shown(p: Provider, what: Shown, catalog: config_core.ModelsDevSnapshot) -> protocol.CatalogProvider {
-    let out = if what.models is .Some(list) { p.discovered(list, catalog) } else { p.bundled(catalog) }
+    let out = if what.models is .Some(list) && (p.knows_when_empty() || !list.is_empty()) { p.discovered(list, catalog) } else { p.bundled(catalog) }
     out.state = what.state
     out.message = what.message.clone()
     out

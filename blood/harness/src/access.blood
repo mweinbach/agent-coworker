@@ -35,7 +35,7 @@ pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { prot
         }
         .Some(move allowed)
     }
-    ctx.workflows_enabled = home.local_tools && !j.no_tools
+    ctx.workflows_enabled = home.local_tools && home.workflows && !j.no_tools
     apply_child_rules(j,mut ctx)?
     let features = tool_catalog.Features {
         threads: home.local_tools && ctx.is_root && !j.no_tools,

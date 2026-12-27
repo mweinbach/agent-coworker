@@ -68,6 +68,8 @@ pub struct Session {
     page: u64,
     /// Formatting for the next typed text.
     pending: Option<doc_edit.TextFormat>,
+    /// Gives text that replaces a selection the look of what is before it, as Rust does. Only the tests that compare with Rust want that.
+    is_like_rust: bool = false,
     undo: Vec<Past>,
     redo: Vec<Past>,
     burst: Option<Burst>,

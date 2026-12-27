@@ -236,7 +236,7 @@ priv fn draft_box(draft: WordDraft, mut v: ui.View<Msg>, p: Paint) {
         let spec = field_style(mut v,p,draft.text == "")
         v.field("text",if is_reply { "Reply" } else { "New comment" },draft.text,spec) { move value => .Word(.Field { field: .Comment, value: move value }) }
         v.on_key(.Escape,ui.Mods {},.Word(.Comment(.Drop)))
-        v.on_key(.Enter,if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } },.Word(.Comment(.Put)))
+        v.on_key(.Enter,ui.Mods { cmd: true },.Word(.Comment(.Put)))
         v.row("actions",ui.Box { gap: 6.0, h: .Fixed { pt: CONTROL } }) { mut v =>
             action(mut v,p,"put",if is_reply { "Reply" } else { "Comment" },if draft.text.trim() == "" { .Soft } else { .Primary },.Word(.Comment(.Put)))
             action(mut v,p,"drop","Cancel",.Quiet,.Word(.Comment(.Drop)))
@@ -398,7 +398,7 @@ fn word_pages(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
 
 /// Whether the document wants a key. All others are commands of the window.
 priv fn takes_key(key: ui.KeyIn, m: ui.Mods, is_editable: bool) -> bool {
-    let chord = if std.os.macos() { m.cmd } else { m.ctrl }
+    let chord = command(m)
     match key {
         .Char { ch } => {
             if !chord { return false }
@@ -463,4 +463,12 @@ fn scroll_thumb(pane: ui.Size, at: f64, whole: f64, mut v: ui.View<Msg>, p: Pain
     v.stack("thumb",ui.Box { h: .Fill }) { mut v =>
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(pane.w-9.0,top+2.0,6.0,size-4.0), fill: p.on(p.well).edge_strong, radius: 3.0 })
     }
+}
+
+test "the document takes the shortcuts of an editor as the window reports them" {
+    // `ui` reports Ctrl as `cmd` on Linux and Windows.
+    let cmd = ui.Mods { cmd: true }
+    for ch in "biuxvzyks".chars() { assert takes_key(.Char { ch },cmd,true) && !takes_key(.Char { ch },cmd,false) && !takes_key(.Char { ch },ui.Mods {},true) }
+    for ch in "acfg".chars() { assert takes_key(.Char { ch },cmd,false) }
+    assert command(cmd) && command(ui.Mods { ctrl: true }) != std.os.macos()
 }

@@ -89,6 +89,7 @@ fn State.closed(mut s: State, reason: str) {
     s.loading = false
     s.answer.set("")
     s.error = if reason != "" { shorten(reason,320) } else { "Workspace disconnected." }
+    s.closed_why = s.error.clone()
     if s.retry_turn.receipt != "" { s.info = "Retry status unknown. Reconnect and check the transcript before asking again." }
     if s.retry_id != "" { s.info = "Send status unknown. Reconnect to check your chat before retrying." }
 }
@@ -383,7 +384,8 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     }
     if p.method.starts_with("cowork/provider/auth/") {
         s.pending_auth = false
-        s.error = "The provider could not complete that sign-in request. Check the server’s authentication settings."
+        let task = if p.method.ends_with("/logout") { "disconnect ${s.provider_title(p.value)}" } else { "connect ${s.provider_title(p.value)}" }
+        s.error = "Couldn’t $task. ${shorten(message,300)}"
         return
     }
     if p.method.starts_with("cowork/provider/") && !(s.screen is .Models | .Settings | .Onboarding) { return }
@@ -517,11 +519,15 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
         "cowork/provider/auth/logout" | "cowork/provider/auth/callback" | "cowork/provider/auth/setApiKey" | "cowork/provider/auth/setConfig"
         | "cowork/provider/auth/copyApiKey" => {
             let event = get(v,"event")
-            if get(event,"ok").as_bool() == .Some(true) { s.provider_signed(p.value,!p.method.ends_with("logout")) }
+            if get(event,"ok").as_bool() == .Some(true) {
+                let is_in = !p.method.ends_with("logout")
+                s.provider_signed(p.value,is_in)
+                s.default_may_change(p.value,is_in)
+            }
             s.auth_result(event,p.value)
         }
         "cowork/provider/auth/authorize" => s.auth_result(get(v,"event"),p.value)
-        "cowork/provider/status/refresh" => s.statuses(get(v,"event"))
+        "cowork/provider/status/refresh" => { s.statuses(get(v,"event")); s.settle_default() }
         "cowork/session/model/set" => {
             let cfg = get(get(v,"event"),"config")
             let confirmed = string(cfg,"provider")

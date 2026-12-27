@@ -176,6 +176,8 @@ struct Chat {
     archived: bool = false,
     unread: bool = false,
     attention: bool = false,
+    /// This window has an open question of it. The server's list doesn't count what a subagent asks.
+    asked: bool = false,
     /// The section it is in, or nothing.
     section: str = "",
     /// Seconds since 1970.

@@ -13,7 +13,8 @@ pub fn bubblewrap(program: str, plan: Plan, command: Command, cwd: str) -> Wrapp
     mount_in(mut args, plan, .None)
     for p in plan.partial {
         push_all(mut args, ["--tmpfs", p.path.clone()])
-        for path in p.shown { mount(mut args, "--ro-bind-try", path) }
+        for path in p.shown { mount(mut args, if plan.everywhere { "--bind-try" } else { "--ro-bind-try" }, path) }
+        for (path, to) in p.links { push_all(mut args, ["--symlink", to.clone(), path.clone()]) }
         // The empty folder covers what we mounted in there.
         mount_in(mut args, plan, .Some(p.path.clone()))
     }

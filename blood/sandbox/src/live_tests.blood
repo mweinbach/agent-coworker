@@ -139,31 +139,40 @@ test "chats of other projects can't be read, not even what comes to be there lat
         for file in ["sessions.db", "sessions.db-shm", "sessions.db.old", "sessions/a.json", "memories/m.md", "logs/l"] { std.sys.write_text("${own}/${file}", "secret")? }
         std.sys.write_text("${own}/skills/a/SKILL.md", "skill")?
         std.sys.write_text("${own}/chats/one/note", "note")?
+        std.sys.Fs.make_dir_all("${own}/chats/.cowork")?
+        std.sys.write_text("${own}/chats/.cowork/memory.sqlite", "secret")?
+        // A command with full access could have left these.
+        std.sys.Fs.symlink("sessions.db", "${own}/leak")?
+        std.sys.Fs.symlink(own, "${own}/around")?
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
-            let looks = "cd ../home/.cowork && cat skills/a/SKILL.md sessions.db* sessions/* memories/* logs/*; mv sessions.db x; cat x"
+            let looks = "cd ../home/.cowork && cat leak around/sessions.db around/leak chats/.cowork/*; cat skills/a/SKILL.md sessions.db* sessions/* memories/* logs/*; mv sessions.db x; cat x"
             let everywhere = w.scope()
             everywhere.settings.mode = .DangerFullAccess
             let of_home = w.scope()
             of_home.project = .Some(w.home.clone())
             let looking = w.scope()
             looking.settings.mode = .ReadOnly
-            for scope in [w.scope(), everywhere, of_home, looking] {
+            for scope in [w.scope(), everywhere.clone(), of_home, looking] {
                 let r = w.sh(scope, looks)?
                 assert "${r.stdout} ${r.unsandboxed}" == "skill false"
             }
             // The database gets a file for its latest changes while a command runs.
-            let late = w.request(w.scope(), "echo go >go; while [ ! -e went ]; do sleep 0.05; done; cat ../home/.cowork/sessions.db-wal; echo end")?
-            let out = scope {
-                let server = fork {
-                    wait_until_there("${w.ws}/go")
-                    std.sys.write_text("${own}/sessions.db-wal", "secret") ?? ()
-                    std.sys.write_text("${w.ws}/went", "") ?? ()
+            for s in [w.scope(), everywhere] {
+                for left in ["go", "went"] { std.sys.Fs.remove("${w.ws}/${left}") ?? () }
+                std.sys.Fs.remove("${own}/sessions.db-wal") ?? ()
+                let late = w.request(s, "echo go >go; while [ ! -e went ]; do sleep 0.05; done; cat ../home/.cowork/sessions.db-wal; echo end")?
+                let out = scope {
+                    let server = fork {
+                        wait_until_there("${w.ws}/go")
+                        std.sys.write_text("${own}/sessions.db-wal", "secret") ?? ()
+                        std.sys.write_text("${w.ws}/went", "") ?? ()
+                    }
+                    let done = run(late, false)
+                    server.join_ok()
+                    done
                 }
-                let done = run(late, false)
-                server.join_ok()
-                done
+                assert out.stdout == "end\n" && std.sys.Fs.exists("${own}/sessions.db-wal")?
             }
-            assert out.stdout == "end\n" && std.sys.Fs.exists("${own}/sessions.db-wal")?
             // A quick chat works in a folder in there.
             let quick = w.scope()
             quick.cwd = "${own}/chats/one"

@@ -249,12 +249,8 @@ fn State.file_arrived(mut s: State, move d: Document) {
 
 /// A turn can have written to the open files. Those without edits are read again.
 fn State.reread_open_files(mut s: State) {
-    for path in s.chrome.parked.keys_cloned() {
-        if s.chrome.parked.get_view(path) is .Some(d) && !d.dirty && d.sheet.is_none() { let _ = s.chrome.parked.remove(path); s.forget_pages(path) }
-    }
-    for path in s.decks.parked.keys_cloned() {
-        if s.decks.parked.get_view(path) is .Some(d) && !d.is_dirty() && d.waiting == 0 { s.drop_slides(path) }
-    }
+    // Those of other tabs are compared once they show. They keep what undo can bring back.
+    for path in s.chrome.parked.keys_cloned() { s.outside.files.insert(path.clone(),DiskChange {}) }
     if s.slides.is_open() { s.look_at_slides() }
     // The editor of workbooks looks at its file by itself.
     else if !s.sheet.is_open() && s.file_shown() && !s.file_edited() && !s.browser.busy { let _ = s.look_again(s.preview.path.clone()) }
@@ -302,7 +298,7 @@ priv fn tab_pill(s: State, tab: RailTab, i: u64, room: f32, mut v: ui.View<Msg>,
         symbol(mut v,"icon",name,13.0,if h == .Plain { if on { p.text } else { p.dim } } else { hue(p,h) })
         if letters >= 4 { caption(mut v,"label",shorten(label,letters),if on { p.text } else { p.dim },13.0,1,false) }
         if on { small_glyph(mut v,p,"close","x","Close $label",false,.Rail(.Close(tab.clone()))) }
-        else if tab is .File(path) && (s.chrome.parked.get_view(path) is .Some(d) && d.dirty || s.decks.parked.get_view(path) is .Some(d) && d.is_dirty()) { dot(mut v,p,"edited",.Accent) }
+        else if tab is .File(path) && (path == s.open_path() && s.file_edited() || s.chrome.parked.get_view(path) is .Some(d) && d.dirty || s.decks.parked.get_view(path) is .Some(d) && d.is_dirty()) { dot(mut v,p,"edited",.Accent) }
     }
 }
 

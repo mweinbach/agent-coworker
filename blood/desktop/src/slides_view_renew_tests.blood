@@ -1,0 +1,111 @@
+/// A presentation that an agent changes while a person has it open.
+namespace desktop
+
+priv fn open_deck(mut stand: SlideStand) -> State needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    let s = fixture("slides-editor")
+    s.link = .Open
+    s.fill_slides_scene("slides-editor",mut stand)
+    s.slides.file.version = .Some(std.json.Value.parse("{\"fingerprint\":\"start\"}") ?? .Null)
+    s
+}
+
+priv fn new_desk() -> SlideStand { SlideStand.new(drawing_fonts.FontBook.bundled_only()) }
+
+priv fn State.carry_out(mut s: State, mut stand: SlideStand, move a: SlidesAction) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    s.slides_action(move a)
+    s.answer_slides(mut stand)
+}
+
+/// The deck in hand as a file, after an operation of an agent.
+priv fn by_agent_deck(mut stand: SlideStand, deck: u64, op: str) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { office_files.Error, presentations.Error } {
+    let .Some(o) = stand.desk.decks.remove(deck) else { return [] }
+    let bytes = o.ed.deck.save()?
+    let _ = o.ed.restore(o.now.version)
+    stand.desk.decks.insert(deck,move o)
+    if op == "" { return bytes }
+    let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+    let opened = presentations.open_with_fonts(mut drawer.fonts,bytes,"")?
+    let ed = slide_edit.Editor.new(move opened.deck,move drawer)
+    let ops = std.json.Value.parse("[$op]") ?? .Null
+    let _ = ed.edit(ops,slide_edit.Files.new())?
+    ed.deck.save()?
+}
+
+/// The server's answer to a look at the file.
+priv fn State.looked(mut s: State, mut stand: SlideStand, bytes: Vec<u8>, print: str) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    let v = loose.object([("ok",loose.flag(true)),("path",loose.text(s.slides.file.path)),("version",loose.object([("fingerprint",loose.text(print))])),("file",loose.text(std.enc.base64_str(bytes,.Standard)))])
+    s.slides_result(Pending { method: OFFICE_OPEN, value: "slides-look" },v)
+    s.answer_slides(mut stand)
+}
+
+priv fn SlidesFile.print(f: SlidesFile) -> str { if f.version is .Some(v) { string(v,"fingerprint") } else { "" } }
+
+test "what an agent did to an open deck is one step of undo for each turn, on top of the person's own" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_desk()
+        let s = open_deck(mut stand)
+        s.carry_out(mut stand,.NewSlide)
+        assert s.slides.facts.slides.len() == 6
+        s.slides.file.saved = s.slides.facts.mark
+        let drop = "{\"op\":\"delete_slide\",\"slide\":${quoted(s.slides.facts.slides[0].id)}}"
+        s.outside.turn = "turn-1"
+        let first = by_agent_deck(mut stand,s.slides.deck,drop)?
+        s.looked(mut stand,first,"a")
+        assert s.slides.error == "" && s.slides.facts.slides.len() == 5 && !s.slides.is_dirty() && s.slides.file.print() == "a"
+        drop = "{\"op\":\"delete_slide\",\"slide\":${quoted(s.slides.facts.slides[0].id)}}"
+        let second = by_agent_deck(mut stand,s.slides.deck,drop)?
+        s.looked(mut stand,second,"b")
+        assert s.slides.facts.slides.len() == 4 && s.slides.facts.can_undo && !s.slides.facts.can_redo
+        s.carry_out(mut stand,.Undo)
+        assert s.slides.error == "" && s.slides.facts.slides.len() == 6 && s.slides.is_dirty()
+        s.carry_out(mut stand,.Undo)
+        assert s.slides.facts.slides.len() == 5 && !s.slides.facts.can_undo
+        s.carry_out(mut stand,.Redo)
+        s.carry_out(mut stand,.Redo)
+        assert s.slides.facts.slides.len() == 4 && !s.slides.is_dirty() && !s.slides.facts.can_redo
+        // Edits go on in the version of the agent, and lead back over it.
+        s.carry_out(mut stand,.NewSlide)
+        assert s.slides.error == "" && s.slides.facts.slides.len() == 5
+        for _ in 0..3 { s.carry_out(mut stand,.Undo) }
+        assert s.slides.facts.slides.len() == 5 && !s.slides.facts.can_undo && s.slides.view is .Some(_)
+    }
+}
+
+test "a deck with edits keeps them until the person reloads, and undo brings them back even then" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_desk()
+        let s = open_deck(mut stand)
+        let theirs = by_agent_deck(mut stand,s.slides.deck,"")?
+        s.carry_out(mut stand,.NewSlide)
+        s.looked(mut stand,theirs,"a")
+        assert s.slides.file.newer && s.slides.is_dirty() && s.slides.file.print() == "start"
+        s.carry_out(mut stand,.File(.Reload))
+        assert s.slides.file.leave == .Some(.Reload)
+        s.carry_out(mut stand,.File(.Discard))
+        s.looked(mut stand,theirs,"a")
+        assert !s.slides.is_dirty() && !s.slides.file.newer && s.slides.facts.slides.len() == 5 && s.slides.file.print() == "a"
+        s.carry_out(mut stand,.Undo)
+        assert s.slides.facts.slides.len() == 6 && s.slides.is_dirty()
+    }
+}
+
+test "a deck is written over the version of an agent only when the person says so" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_desk()
+        let s = open_deck(mut stand)
+        let theirs = by_agent_deck(mut stand,s.slides.deck,"")?
+        s.carry_out(mut stand,.NewSlide)
+        s.carry_out(mut stand,.File(.Overwrite))
+        s.looked(mut stand,theirs,"a")
+        assert s.slides.file.saving.is_some() && s.slides.file.print() == "a" && s.slides.facts.slides.len() == 6
+    }
+}
+
+test "a new version that can't be opened is never written over without a question" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_desk()
+        let s = open_deck(mut stand)
+        s.looked(mut stand,std.bytes.of_str("not a deck"),"a")
+        assert s.slides.error != "" && s.slides.file.newer && s.slides.file.print() == "start" && s.slides.facts.slides.len() == 5
+    }
+}

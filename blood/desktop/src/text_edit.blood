@@ -391,7 +391,7 @@ fn State.edit_action(mut s: State, move a: TextEdits) {
         .Leave { saves } => if saves { s.save_text(s.preview.editing[0].is_stale) } else { s.preview.editing.clear(); s.preview.dirty = false; s.forget_preview() }
         .Dismiss => { s.preview.editing[0].error = ""; s.preview.editing[0].needs_utf8 = false }
         .Find(step) => s.find_in_edit(step)
-        .Words(words) => s.look_for(shorten(words,1024),true)
+        .Words(words) => s.find_words(shorten(words,1024),true)
         .With(words) => if std.mem.replace(mut s.preview.editing[0].find,.None) is .Some(find) { find.with = shorten(words,4096); s.preview.editing[0].find = .Some(move find) }
         .Replace => s.replace_one()
         .ReplaceAll => s.replace_all()
@@ -410,7 +410,7 @@ priv fn State.text_changed(mut s: State) {
     s.preview.editing[0].was_saved = false
     s.preview.editing[0].needs_utf8 = false
     s.text_status()
-    if s.preview.editing[0].find is .Some(find) { let words = find.words.clone(); s.look_for(words,false) }
+    if s.preview.editing[0].find is .Some(find) { let words = find.words.clone(); s.find_words(words,false) }
 }
 
 priv fn State.text_status(mut s: State) {
@@ -462,7 +462,7 @@ priv fn edit_menu(e: TextEdit) -> Vec<MenuItem> {
 // Finding and replacing
 
 /// Finds words without regard to the case of plain letters. `goes` brings the first one from the caret on into sight.
-priv fn State.look_for(mut s: State, words: str, goes: bool) {
+priv fn State.find_words(mut s: State, words: str, goes: bool) {
     let old = std.mem.replace(mut s.preview.editing[0].find,.None) ?? EditFind {}
     let find = EditFind { words: words.clone(), with: old.with.clone() }
     let low = std.text.ascii_lower_str(words)
@@ -512,7 +512,7 @@ priv fn State.find_in_edit(mut s: State, step: PdfFindStep) {
         .Open | .Toggle => {
             // What is selected is most likely what is looked for.
             let chosen = s.preview.editing[0].pane.selected()
-            if chosen != "" && chosen.len() <= 200 && !chosen.contains("\n") { s.look_for(chosen,false) }
+            if chosen != "" && chosen.len() <= 200 && !chosen.contains("\n") { s.find_words(chosen,false) }
             else if s.preview.editing[0].find.is_none() { s.preview.editing[0].find = .Some(EditFind {}) }
         }
         .Next => s.go_to_hit(s.preview.editing[0].pane.to(),true)
@@ -613,7 +613,7 @@ fn State.text_arrived(mut s: State, mut d: Document) -> bool {
     let is_same = source.hash == s.preview.editing[0].hash
     if is_same && !reloads { s.preview.editing[0].is_stale = false; return true }
     if s.preview.editing[0].is_dirty() && !reloads && source.text != s.preview.editing[0].pane.text { s.preview.editing[0].is_stale = true; return true }
-    let run = if reloads { "" } else { s.running.clone() }
+    let run = if reloads { "" } else { s.outside.turn.clone() }
     s.preview.editing[0].pane.take_in(source.text,run)
     s.preview.editing[0].kept = source.text.clone()
     s.preview.editing[0].hash = source.hash.clone()
@@ -657,7 +657,9 @@ fn TextEdit.place(e: TextEdit) -> AskPlace {
     let words = e.pane.selected()
     let end = if words.ends_with("\n") { e.pane.to()-1 } else { e.pane.to() }
     let last = line_at(e.pane.text,std.num.max(end,e.pane.from()))+1
-    AskPlace { at: if last > first { "Lines $first to $last" } else { "Line $first" }, words }
+    let from = line_around(e.pane.text,e.pane.from()).0
+    let to = line_around(e.pane.text,std.num.max(end,e.pane.from())).1
+    AskPlace { at: if last > first { "Lines $first to $last" } else { "Line $first" }, words, around: if to-from <= MAX_ASK_AROUND { "${e.pane.text[from..to]}" } else { "" } }
 }
 
 /// The line and column of the caret, or how much is selected.

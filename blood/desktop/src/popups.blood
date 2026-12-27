@@ -202,6 +202,7 @@ fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
 fn Msg.only_follows(msg: Msg) -> bool {
     match msg {
         .Sheet(a) => a.only_follows()
+        .Edit(a) => a.keeps_popup()
         .Slides(.Stage(e)) => e.kind is .Up { .. } | .Move | .Leave | .Cancel
         .Reading(.Release) | .Pdf(.Release) | .Picture(.Release) => true
         _ => false

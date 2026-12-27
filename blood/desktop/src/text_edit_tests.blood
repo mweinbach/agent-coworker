@@ -16,7 +16,7 @@ priv fn State.edit(mut s: State, what: PaneDo) { s.act(.Edit(.Pane(what.clone())
 priv fn State.type_in(mut s: State, words: str) { for c in words.chars() { let one = ""; std.text.push_char(mut one,std.text.Char(c)); s.edit(.Type { text: one, room: PaneRoom {} }) } }
 priv fn State.press_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) { s.edit(.Key { key, mods, room: PaneRoom {} }) }
 priv fn State.words(s: State) -> str { s.preview.editing[0].pane.text.clone() }
-priv fn State.arrives(mut s: State, body: str) { s.accept_job(.Document { stamp: s.browser.stamp, result: try document(s.preview.path,std.bytes.of_str(body)) }) }
+priv fn State.disk_has(mut s: State, body: str) { s.accept_job(.Document { stamp: s.browser.stamp, result: try document(s.preview.path,std.bytes.of_str(body)) }) }
 
 /// What the window does with the disk.
 priv fn State.settle_disk(mut s: State) needs { std.sys.Fs } {
@@ -135,9 +135,9 @@ test "changes of the assistant arrive as one step to undo, and never replace edi
     let s = written("Notes.md","One\nTwo\nThree\n")
     s.act(.Edit(.Toggle))
     s.preview.editing[0].pane.select(8,8)
-    s.running = "turn-1"
-    s.arrives("Zero\nOne\nTwo\nThree\n")
-    s.arrives("Zero\nOne\nTwo\nThree\nFour\n")
+    s.outside.turn = "turn-1"
+    s.disk_has("Zero\nOne\nTwo\nThree\n")
+    s.disk_has("Zero\nOne\nTwo\nThree\nFour\n")
     let e: view TextEdit = s.preview.editing[0]
     assert e.pane.text == "Zero\nOne\nTwo\nThree\nFour\n" && !s.preview.dirty && e.pane.caret == 13 && e.pane.undo.len() == 1
     s.act(.UndoFile)
@@ -145,11 +145,11 @@ test "changes of the assistant arrive as one step to undo, and never replace edi
     s.act(.RedoFile)
     assert !s.preview.dirty
     s.type_in("my ")
-    s.arrives("Other\n")
+    s.disk_has("Other\n")
     assert s.words().contains("my Three") && s.preview.editing[0].is_stale && s.preview.dirty
     // Reloading can be undone too.
     s.act(.Edit(.Reload))
-    s.arrives("Other\n")
+    s.disk_has("Other\n")
     assert s.words() == "Other\n" && !s.preview.editing[0].is_stale && !s.preview.dirty
     s.act(.UndoFile)
     assert s.words().contains("my Three")

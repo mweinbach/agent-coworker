@@ -13,7 +13,7 @@ const WORD_SAVE: str = "cowork/workspace/office/save"
 priv const MAX_WORD_FILE: u64 = 28 * 1024 * 1024
 /// How many names are tried before saving gives up.
 priv const MAX_NAMES: u64 = 100
-const CHANGED_ON_DISK: str = "Another program changed this file. Your unsaved changes are still here."
+const CHANGED_ON_DISK: str = "This file changed on disk. Your unsaved changes are still here."
 
 enum WordFileStep {
     Edit
@@ -31,6 +31,8 @@ enum WordFileStep {
     Leave { saves: bool }
     Stay
     Reload
+    /// Writes the file over the version that another program made of it.
+    Overwrite
     /// Opens a file that has a password.
     Unlock
     /// Takes off what the author restricted, with the password for that.
@@ -65,7 +67,7 @@ enum WordLeave { Done, Close, Reload }
 
 /// Why the workspace was asked for the file.
 @derive(Copy,Eq)
-enum WordAsk { Edit, Compare }
+enum WordAsk { Edit, Compare, Overwrite }
 
 @derive(Copy,Eq)
 struct WordSaving {
@@ -86,6 +88,8 @@ struct WordFiles {
     is_stale: bool = false
     /// The file is being read again to replace this one, with its edits.
     is_reloading: bool = false
+    /// The file has to be saved over the version that was just asked for.
+    overwrites: bool = false
     locked: Option<WordLocked> = .None
 }
 
@@ -225,7 +229,9 @@ priv fn State.renew_word(mut s: State, move opened: WordOpened) {
     let WordOpened { session, file, .. } = move opened
     if s.word.doc.is_empty() { return }
     let is_first = s.word.doc[0].file.version.is_none()
-    s.word.doc[0].session.renew(move session)
+    let turn = s.outside.turn.clone()
+    s.word.doc[0].session.renew(move session,turn != "" && s.word.doc[0].renewed_in == turn)
+    s.word.doc[0].renewed_in = turn
     let explained = s.word.doc[0].file.is_explained
     s.word.doc[0].file = move file
     s.word.doc[0].file.is_explained = explained
@@ -263,6 +269,7 @@ fn State.word_file(mut s: State, move step: WordFileStep) needs { drawing_fonts.
         .Done => s.leave_word(.Done)
         .Close => s.leave_word(.Close)
         .Reload => s.leave_word(.Reload)
+        .Overwrite => { s.word.file.error = ""; s.ask_word(.Overwrite) }
         .Save => s.save_word()
         .SaveAs => if !s.word_busy() { s.effects.push(.WordSaveAs) }
         .SaveTo(path) => {
@@ -331,7 +338,7 @@ priv fn State.reopen_word(mut s: State) {
     if !s.browser.busy { s.word.file.error = "Reconnect to the workspace to read this file again." }
 }
 
-priv fn State.save_word(mut s: State) needs { drawing_fonts.FontFiles } {
+fn State.save_word(mut s: State) needs { drawing_fonts.FontFiles } {
     if s.word_busy() { return }
     if s.word.doc[0].file.copy.is_some() {
         if s.word.doc[0].file.has_macros { s.word.doc[0].file.is_asking = true; return }
@@ -416,6 +423,13 @@ priv fn State.word_read(mut s: State, p: Pending, move reply: protocol.OfficeOpe
     }
     s.word.file.asked = .None
     let version = done.version()
+    if why == .Overwrite {
+        s.word.doc[0].file.hash = version.fingerprint.clone()
+        s.word.doc[0].file.version = .Some(version)
+        s.word.file.is_stale = false
+        s.word.file.overwrites = true
+        return
+    }
     if version.fingerprint == s.word.doc[0].file.hash {
         s.word.doc[0].file.version = .Some(version)
         if why == .Edit { s.word.begin_editing() }
@@ -485,7 +499,7 @@ fn State.word_ready(mut s: State, stamp: u64, is_new: bool, move result: WordRes
                 if s.word_open() && s.word.doc[0].file.path == locked.path {
                     s.word.file.is_reloading = false
                     s.word.file.is_stale = true
-                    s.word.file.error = "Another program changed this file. It has a password now."
+                    s.word.file.error = "This file changed on disk. It has a password now."
                     return
                 }
                 if s.is_saving() { s.error = "Finish saving before opening another file."; return }
@@ -502,8 +516,8 @@ fn State.word_ready(mut s: State, stamp: u64, is_new: bool, move result: WordRes
     if s.word.doc[0].is_dirty() { s.word.file.is_stale = true; s.word.file.error = "$CHANGED_ON_DISK"; return }
     match move result {
         .Opened(opened) => { s.renew_word(move opened); if begins { s.word.begin_editing() } }
-        .Locked(_) => { s.word.file.is_stale = true; s.word.file.error = "Another program changed this file. It has a password now." }
-        .Failed(message) => { s.word.file.is_stale = true; s.word.file.error = "Another program changed this file. $message" }
+        .Locked(_) => { s.word.file.is_stale = true; s.word.file.error = "This file changed on disk. It has a password now." }
+        .Failed(message) => { s.word.file.is_stale = true; s.word.file.error = "This file changed on disk. $message" }
     }
 }
 

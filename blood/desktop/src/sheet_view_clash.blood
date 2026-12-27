@@ -1,0 +1,142 @@
+/// Two changes of a workbook at the same time: someone else wrote the file, mostly an agent, while a change from here was on its way.
+///
+/// The change goes on top of the new version when the cells around it say the same there. Otherwise the person decides.
+namespace desktop
+
+/// How many cells are compared at most before the person is asked.
+priv const MAX_COMPARED: u64 = 100_000
+
+/// The server didn't save because the file is another one now, which has to be read first.
+fn State.sheet_clash(mut s: State) {
+    // Only operations can go on top of another version. A step back is the whole file.
+    let is_whole = s.sheet.save.whole || s.sheet.save.sent_whole && s.sheet.save.sent.is_empty()
+    s.save_failed("Someone else changed this file at the same moment. Open it to save your change too.")
+    s.sheet.save.whole = is_whole
+    s.sheet.save.clash = true
+    s.sheet.save.wins = false
+    s.sheet.save.stale = true
+    if s.sheet.path == s.preview.path { s.sheet.notice = "" }
+}
+
+/// Goes on with the version of someone else once it is read.
+fn State.settle_clash(mut s: State, move opened: OpenedSheet) needs { drawing_fonts.FontFiles } {
+    let wins = std.mem.replace(mut s.sheet.save.wins,false)
+    s.sheet.save.reading = 0
+    if s.sheet.save.whole {
+        if !wins { s.sheet.notice = "Someone else changed this file. Overwrite puts the workbook in its place as you see it here, and Reload shows theirs."; return }
+        s.sheet.save.took(opened.version)
+        s.sheet.save.stuck = false
+        s.sheet.save.clash = false
+        s.sheet.notice = ""
+        s.start_save()
+        return
+    }
+    let ops = s.sheet.save.waiting.clone()
+    let now = s.sheet.file[0].version()
+    let is_back = s.sheet.save.base is .Some(base) && s.sheet.file[0].restore(base,mut s.sheet.fonts[0])
+    let is_there = is_back && ops.all({ op => is_same_around(op,s.sheet.book(),opened.file.book(),true) })
+    if !is_there {
+        // On top of theirs the change could end up in cells that now belong to something else.
+        let _ = s.sheet.file[0].restore(now,mut s.sheet.fonts[0])
+        s.sheet.save.whole = true
+        s.sheet.notice = "Someone else changed this part of the sheet. Overwrite puts the workbook in its place as you see it here, and Reload shows theirs."
+        return
+    }
+    let fits = !s.sheet.macros.holds() && ops.all({ op => is_same_around(op,s.sheet.book(),opened.file.book(),false) })
+    if !fits && !wins {
+        let _ = s.sheet.file[0].restore(now,mut s.sheet.fonts[0])
+        s.sheet.notice = "Someone else changed the same cells. Overwrite puts your change on top of theirs, and Reload shows theirs."
+        return
+    }
+    // The other version may have no place for the change, such as a sheet that is gone.
+    let before = opened.file.version()
+    let clock = s.sheet.clock
+    let tried = try sheet_edit.parse_ops(std.json.Value.parse("[${std.text.join(ops,",")}]") ?? .Null)
+    let refusal = match tried {
+        .Err(e) => e.message
+        .Ok(parsed) => match try opened.file.edit(parsed,clock,office_files.Progress.new(),mut opened.fonts) { .Ok(_) => "", .Err(e) => e.message }
+    }
+    if refusal != "" {
+        let _ = s.sheet.file[0].restore(now,mut s.sheet.fonts[0])
+        s.sheet.notice = shorten("Your change can't go into the new version of this file. ${for_person(refusal)}",400)
+        return
+    }
+    let _ = opened.file.restore(before,mut opened.fonts)
+    // Undo takes back this change first, and then theirs.
+    s.sheet.undo_to_base()
+    let leaving = s.sheet.save.leaving
+    let entry = s.sheet.entry
+    let pointed = s.sheet.pointed
+    let field = std.mem.replace(mut s.sheet.field,ui.TextField {})
+    s.sheet.save = SheetSave { version: s.sheet.save.version.clone(), person: s.sheet.save.person, ..SheetSave {} }
+    s.take_workbook(move opened)
+    s.sheet.save.leaving = leaving
+    let _ = s.make_change(ops,.Person)
+    if !(entry is .None) { s.sheet.entry = entry; s.sheet.pointed = pointed; s.sheet.field = move field }
+}
+
+/// Leaves out the steps of changes that weren't saved.
+priv fn SheetView.undo_to_base(mut v: SheetView) {
+    let .Some(base) = v.save.base else { return }
+    let i = v.undo.len()
+    while i > 0 {
+        i -= 1
+        if v.undo[i].version == base { v.undo.truncate(i); return }
+        if !v.undo[i].file.is_empty() { return }
+    }
+}
+
+/// Whether the cells that an operation changes are where they were, and say what they did when the person changed them.
+/// `others` leaves out what these cells say themselves.
+priv fn is_same_around(op: str, old: sheet_model.Workbook, new: sheet_model.Workbook, others: bool) -> bool {
+    let whole = std.json.Value.parse(op) catch { std.json.Bad { .. } => return false }
+    if !(string(whole,"op") is "set" | "format" | "clear" | "note" | "link") { return false }
+    let places: Vec<str> = []
+    if string(whole,"range") != "" { places.push(string(whole,"range")) }
+    if get(whole,"cells") is .Object { keys, .. } { for i in 0..keys.len() { places.push(keys[i].clone()) } }
+    if places.is_empty() { return false }
+    let budget = MAX_COMPARED
+    for place in places {
+        let (.Some((a,area)),.Some((b,_))) = (find_place(old,place),find_place(new,place)) else { return false }
+        if !is_same_area(old,a,new,b,area,others,mut budget) { return false }
+    }
+    true
+}
+
+/// The sheet and the cells of a place such as `Budget!B2`.
+priv fn find_place(book: sheet_model.Workbook, place: str) -> Option<(u64,sheet_model.Area)> {
+    for i in 0..book.sheets.len() {
+        let start = "${sheet_formulas.quote_sheet(book.sheets[i].name)}!"
+        if place.starts_with(start) { return .Some((i,sheet_model.Area.parse(place[start.len()..])?)) }
+    }
+    .None
+}
+
+/// Compares the rows of the cells, which show whether rows or columns moved, and the titles over them.
+priv fn is_same_area(old: sheet_model.Workbook, a: u64, new: sheet_model.Workbook, b: u64, area: sheet_model.Area, others: bool, mut budget: u64) -> bool {
+    let formats = sheet_model.FormatCache.new()
+    let (one,two) = (last_cell(old,a),last_cell(new,b))
+    let wide = std.num.max(one.col,two.col)
+    let bottom = std.num.min(area.bottom,std.num.max(one.row,two.row))
+    let rows: Vec<u32> = [0]
+    for row in area.top..bottom+1 { if row != 0 { rows.push(row) }; if rows.len() > budget { return false } }
+    for row in rows {
+        if budget < wide.to_u64()+1 { return false }
+        budget -= wide.to_u64()+1
+        for col in 0..wide+1 {
+            if others && row >= area.top && row <= area.bottom && col >= area.left && col <= area.right { continue }
+            if typed_at(old,a,row,col,mut formats) != typed_at(new,b,row,col,mut formats) { return false }
+        }
+    }
+    true
+}
+
+priv fn last_cell(book: sheet_model.Workbook, sheet: u64) -> CellSpot {
+    let .Some(used) = book.sheets[sheet].used_area() else { return CellSpot {} }
+    CellSpot { row: used.bottom, col: used.right }
+}
+
+priv fn typed_at(book: sheet_model.Workbook, sheet: u64, row: u32, col: u32, mut formats: sheet_model.FormatCache) -> str {
+    let .Some(cell) = book.sheets[sheet].cell(row,col) else { return "" }
+    book.input(book.sheets[sheet],cell,mut formats)
+}

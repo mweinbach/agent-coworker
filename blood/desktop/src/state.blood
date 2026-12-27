@@ -357,7 +357,7 @@ fn State.act(mut s: State, move msg: Msg) {
     // Selecting changes nothing else, so nothing closes for it.
     if msg is .Marks(_) { let .Marks(action) = move msg else { return }; s.marks_action(action); return }
     // Text goes to the fields of a popup too, and the model pop-up closes itself.
-    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. } | .Model(_) | .Rail(.Breakdown)) && !(msg is .Word(a) && a.keeps_popup()) && !(msg is .Edit(a) && a.keeps_popup()) && !msg.only_follows() { s.popup = Popup {} }
+    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. } | .Model(_) | .Rail(.Breakdown)) && !(msg is .Word(a) && a.keeps_popup()) && !msg.only_follows() { s.popup = Popup {} }
     if s.chrome.sheet.is_open() && !s.sheet_keeps(msg) { s.chrome.sheet = .None }
     if s.backups.writing() && msg is .Workspace(_) | .QuickSpace | .Reconnect | .Send | .Retry | .RetryTool(_) | .SaveCopy {
         s.error = "Wait for the backup operation to finish first."

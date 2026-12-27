@@ -115,6 +115,8 @@ struct WordDoc {
     /// Whether the user opened or closed the comments and changes. Without a choice they show if there are any.
     notes_choice: Option<bool> = .None
     came_with_changes: bool = false
+    /// The turn of the agent that last wrote the file while it was open.
+    renewed_in: str = ""
     active_comment: str = ""
     table_size: TableSize = TableSize {}
     composing: str = ""
@@ -303,6 +305,7 @@ fn State.word_turn(mut s: State, now: str) -> bool needs { drawing_fonts.FontFil
         did = true
     }
     if s.word.doc.is_empty() { return did }
+    if std.mem.replace(mut s.word.file.overwrites,false) { s.save_word(); did = true }
     let (pane,device) = (s.word.pane,s.word.device)
     let is_moved = s.word.doc[0].place(pane,device)
     if did || is_moved || s.word.doc[0].read_at.is_none() { s.word.doc[0].settle(); s.word_status(); return true }

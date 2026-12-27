@@ -45,12 +45,7 @@ priv fn ask_user(thread_id: str, turn_id: str, next: std.sync.Atomic<u64>, reque
     for q in group.questions {
         if Decisions.stopped() { return .Err(tool_core.ABORTED) }
         let id = "req_ask_${turn_id}_${next.fetch_add(1, .SeqCst)}"
-        let options: Option<Vec<str>> = if q.options is .Some(items) { .Some([item.label.clone() for item in items]) } else { .None }
-        let prompt = protocol.Ask.ItemToolRequestUserInput(protocol.ItemToolRequestUserInputAsk {
-            thread_id: thread_id.clone(), turn_id: .Some(.Some(turn_id.clone())),
-            request_id: id.clone(), item_id: "requestUserInput:$id", question: q.question.clone(), options,
-        })
-        let reply = Decisions.ask(id, protocol.request(.Text(id.clone()), prompt))
+        let reply = Decisions.ask(id, question_frame(thread_id, turn_id, id, q))
         let answer: Option<str> = if reply is .Ok(result) && !Decisions.stopped() { read_answer(result, q.id) } else { .None }
         let sent = resolve_prompt(thread_id, id, .Ask { answer: answer.clone() ?? SKIPPED })
         if !sent || Decisions.stopped() { return .Err(tool_core.ABORTED) }
@@ -59,6 +54,22 @@ priv fn ask_user(thread_id: str, turn_id: str, next: std.sync.Atomic<u64>, reque
         answers.push(q.id, loose.text(text))
     }
     .Ok(loose.object([("answers", answers.finish()), ("skipped", loose.flag(skipped))]))
+}
+
+/// `options` holds the labels alone, as every client reads it. What they mean goes beside them, in the same order, when
+/// the model said so.
+priv fn question_frame(thread_id: str, turn_id: str, id: str, q: UserQuestion) -> str {
+    let params: Vec<(str,std.json.Value)> = [
+        ("threadId", loose.text(thread_id)), ("turnId", loose.text(turn_id)), ("requestId", loose.text(id)),
+        ("itemId", loose.text("requestUserInput:$id")), ("question", loose.text(q.question)),
+    ]
+    if q.options is .Some(items) {
+        params.push(("options", loose.list([loose.text(item.label) for item in items])))
+        if items.any({ item => item.description.is_some() }) {
+            params.push(("optionDescriptions", loose.list([loose.text(item.description ?? "") for item in items])))
+        }
+    }
+    loose.object([("id", loose.text(id)), ("method", loose.text("item/tool/requestUserInput")), ("params", loose.object(params))]).encode()
 }
 
 /// Accept the single-question forms used by the clients. A structured reply must have

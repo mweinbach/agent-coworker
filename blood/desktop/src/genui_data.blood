@@ -13,7 +13,7 @@ fn changes_view(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
     let t = q.plain_text(q.text)
     let room = width-24.0
     if !n.note.is_empty() {
-        v.col("diff",ui.Box { style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }), pad: ui.Insets.all(8.0) }) { mut v => patch(mut v,q,n.note[0].body,Type { size: 12.5, height: 19.0, face: ui.FACE_MONO, ink: q.text }) }
+        v.col("diff",ui.Box { style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }), pad: ui.Insets.all(8.0) }) { mut v => patch(mut v,q,n.note[0].body,Type { size: 12.5, height: 19.0, face: ui.FACE_MONO, ink: q.text },width-16.0) }
         return
     }
     // The runs of each line, with how wide they are.
@@ -56,15 +56,43 @@ fn changes_view(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
     }
 }
 
-/// Makes columns fill `room`. Those of a fixed width keep it.
-priv fn spread(mut wide: Vec<f32>, heads: Vec<GridHead>, room: f32) {
+/// Makes columns fill `room`. Those of a fixed width keep it. False when there are too many for it.
+priv fn spread(mut wide: Vec<f32>, least: Vec<f32>, heads: Vec<GridHead>, room: f32) -> bool {
     let sum: f32 = 0.0
     for w in wide { sum += w }
-    if sum > room { fit_columns(mut wide,room); return }
+    if sum > room { return fit_words(mut wide,least,room) }
     let loose_sum: f32 = 0.0
     for i in 0..wide.len() { if heads[i].width == 0.0 { loose_sum += wide[i] } }
-    if loose_sum <= 0.0 { return }
+    if loose_sum <= 0.0 { return true }
     for i in 0..wide.len() { if heads[i].width == 0.0 { wide[i] += (room-sum)*wide[i]/loose_sum } }
+    true
+}
+
+/// A name of a column that sorts. `free` is the room for it.
+priv fn grid_head(mut v: ui.View<Msg>, p: Paint, n: Node, h: GridHead, free: f32) {
+    let sorted = n.word("sortKey")
+    let on = sorted != "" && (h.key == sorted || h.label == sorted)
+    let own = std.num.min(free-if on { 15.0 } else { 0.0 },v.measure_text(h.label,font(13.0,ui.FACE_SEMIBOLD))+1.0)
+    v.row("words",ui.Box { w: .Fixed { pt: own } }) { mut v => caption(mut v,"label",h.label,if on { p.text } else { p.dim },13.0,ui.FACE_SEMIBOLD,true) }
+    if on { symbol(mut v,"order",if std.text.ascii_lower_str(n.word("sortDir")) == "desc" { "chevron-down" } else { "chevron-up" },11.0,p.accent) }
+}
+
+priv fn cell_view(s: State, mut v: ui.View<Msg>, p: Paint, q: Paint, cell: GridCell, t: Type, side: markdown.Alignment, width: f32) {
+    if cell.badge { badge(mut v,q,"badge",cell.text,cell.tone); return }
+    let look = Type { size: if cell.mono { t.size*0.92 } else { t.size }, height: t.height, face: if cell.mono { ui.FACE_MONO } else if cell.tone == .Plain { 0 } else { ui.FACE_MEDIUM }, ink: cell.tone.ink(p,q.text) }
+    if side is .Left | .None { set_text(mut v,"text",cell.text,look,width) } else { cell_text(s,mut v,q,[Span { text: cell.text.clone() }],side,look,width) }
+}
+
+/// The cells of a row below each other, with the names of their columns.
+priv fn grid_record(s: State, mut v: ui.View<Msg>, p: Paint, q: Paint, g: Grid, row: GridRow, t: Type, side: f32, width: f32) {
+    v.col("record",ui.Box { gap: 4.0, pad: ui.Insets.xy(12.0,8.0) }) { mut v =>
+        for c in 0..row.cells.len() {
+            v.row_ix(c,ui.Box { gap: 12.0 }) { mut v =>
+                v.col("name",ui.Box { w: .Fixed { pt: side } }) { mut v => set_text(mut v,"text",g.heads[c].label,Type { size: 13.0, height: t.height, face: ui.FACE_MEDIUM, ink: q.dim },side) }
+                v.row("value",ui.Box {}) { mut v => cell_view(s,mut v,p,q,row.cells[c],t,.Left,width-side-38.0) }
+            }
+        }
+    }
 }
 
 fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
@@ -74,8 +102,16 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
     let py: f32 = if compact { 5.0 } else { 8.0 }
     let t: Type = if compact { p.ui_text(p.text) } else { p.plain_text(p.text) }
     let wide: Vec<f32> = []
+    let least: Vec<f32> = []
     for c in 0..g.heads.len() {
         let h = g.heads[c]
+        let word = v.measure_text(h.label,font(13.0,ui.FACE_SEMIBOLD))+if h.sorts { 15.0 } else { 0.0 }
+        for row in g.rows {
+            let cell = row.cells[c]
+            let face = font(if cell.badge { 12.0 } else { t.size },if cell.mono { ui.FACE_MONO } else { 0 })
+            word = std.num.max(word,if cell.badge { v.measure_text(cell.text,face)+14.0 } else { longest_word(mut v,cell.text,face)+1.0 })
+        }
+        least.push(std.num.min(word,180.0)+2.0*px)
         if h.width > 0.0 { wide.push(h.width); continue }
         let most = v.measure_text(h.label,font(13.0,ui.FACE_SEMIBOLD))+if h.sorts { 15.0 } else { 0.0 }
         for row in g.rows {
@@ -84,12 +120,12 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
         }
         wide.push(std.num.max(h.least,std.num.min(most,420.0)+2.0*px))
     }
-    spread(mut wide,g.heads,width-2.0)
+    let columns = spread(mut wide,least,g.heads,width-2.0)
+    let side: f32 = 0.0
+    if !columns { for h in g.heads { side = std.num.max(side,std.num.min(width*0.4,v.measure_text(h.label,font(13.0,ui.FACE_MEDIUM))+2.0)) } }
     let q = p.on(p.bg)
     let sorter = n.handler("onSort")
     let click = n.handler("onRowClick")
-    let sorted = n.word("sortKey")
-    let down = std.text.ascii_lower_str(n.word("sortDir")) == "desc"
     let mark = "${b.key}#${n.id}"
     let hint = n.first(["searchPlaceholder","placeholder"])
     if hint == "" { hint = "Filter rows…" }
@@ -102,22 +138,30 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
             }
         }
         v.col("frame",ui.Box { style: v.style(ui.Style { bg: .Some(p.bg), radius: 8.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>
-            v.row("head",ui.Box { style: fill(mut v,q.soft) }) { mut v =>
+            if !columns {
+                // What sorts is still there.
+                let live = [h.clone() for h in g.heads if h.sorts && sorter != ""]
+                let rows = wrap_rows([v.measure_text(h.label,font(13.0,ui.FACE_SEMIBOLD))+32.0 for h in live],width-10.0,0.0)
+                if !live.is_empty() { v.col("sorts",ui.Box { style: fill(mut v,q.soft), pad: ui.Insets.xy(4.0,2.0) }) { mut v =>
+                    for r in 0..rows.len() { v.row_ix(r,ui.Box {}) { mut v => for i in rows[r].0..rows[r].1 {
+                        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(q.hover), radius: 6.0 })
+                        v.row_ix(i,ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, style, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v => v.on_click(b.does(sorter,loose.text(live[i].key))); grid_head(mut v,q,n,live[i],width-30.0) }
+                        v.describe(0u8,"")
+                    } } }
+                } }
+            } else { v.row("head",ui.Box { style: fill(mut v,q.soft) }) { mut v =>
                 for c in 0..g.heads.len() {
                     let h = g.heads[c]
-                    let on = sorted != "" && (h.key == sorted || h.label == sorted)
+                    let on = n.word("sortKey") != "" && (h.key == n.word("sortKey") || h.label == n.word("sortKey"))
                     let live = h.sorts && sorter != ""
                     let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if live { .Some(q.hover) } else { .None } })
                     v.row_ix(c,ui.Box { w: .Fixed { pt: wide[c] }, h: .Fixed { pt: 20.0+2.0*py }, style, align: .Center, gap: 4.0, justify: match h.side { .Right => .End, .Center => .Center, _ => .Start }, pad: ui.Insets.xy(px,0.0) }) { mut v =>
                         if live { v.on_click(b.does(sorter,loose.text(h.key))) }
-                        let free = wide[c]-2.0*px-if on { 15.0 } else { 0.0 }
-                        let own = std.num.min(free,v.measure_text(h.label,font(13.0,ui.FACE_SEMIBOLD))+1.0)
-                        v.row("words",ui.Box { w: .Fixed { pt: own } }) { mut v => caption(mut v,"label",h.label,if on { q.text } else { q.dim },13.0,ui.FACE_SEMIBOLD,true) }
-                        if on { symbol(mut v,"order",if down { "chevron-down" } else { "chevron-up" },11.0,p.accent) }
+                        grid_head(mut v,q,n,h,wide[c]-2.0*px)
                     }
                     if live { v.describe(if on { ui.SELECTED } else { 0u8 },"") }
                 }
-            }
+            } }
             if g.rows.is_empty() {
                 hairline(mut v,"line",q)
                 let words = if b.text(n).trim_view().is_empty() { if n.word("empty") == "" { "No rows" } else { n.word("empty") } } else { "No matching rows" }
@@ -129,12 +173,11 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
                 hairline(mut v,"line-$r",q)
                 v.row("row-$r",ui.Box { style: v.style(ui.Style { bg: .Some(bg), hover_bg: if click == "" { .None } else { .Some(ui.Color.over_srgb(bg,p.text,0.05)) } }), align: .Center }) { mut v =>
                     if click != "" { v.on_click(b.does(click,number(row.index))) }
+                    if !columns { grid_record(s,mut v,p,q,g,row,t,side,width-2.0); return }
                     for c in 0..row.cells.len() {
                         let cell = row.cells[c]
                         v.row_ix(c,ui.Box { w: .Fixed { pt: wide[c] }, justify: match cell.side { .Right => .End, .Center => .Center, _ => .Start }, pad: ui.Insets.xy(px,py) }) { mut v =>
-                            if cell.badge { badge(mut v,q,"badge",cell.text,cell.tone); return }
-                            let look = Type { size: if cell.mono { t.size*0.92 } else { t.size }, height: t.height, face: if cell.mono { ui.FACE_MONO } else if cell.tone == .Plain { 0 } else { ui.FACE_MEDIUM }, ink: cell.tone.ink(p,q.text) }
-                            if cell.side is .Left | .None { set_text(mut v,"text",cell.text,look,wide[c]-2.0*px) } else { cell_text(s,mut v,q,[Span { text: cell.text.clone() }],cell.side,look,wide[c]-2.0*px) }
+                            cell_view(s,mut v,p,q,cell,t,cell.side,wide[c]-2.0*px)
                         }
                     }
                 }
@@ -143,6 +186,8 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
             if g.pages < 2 { return }
             hairline(mut v,"foot-line",q)
             let turn = n.handler("onPage")
+            // A long table that didn't ask for pages can't turn them.
+            if turn == "" { v.row("rest",ui.Box { pad: ui.Insets.xy(12.0,8.0) }) { mut v => caption(mut v,"count","${g.total-g.from-g.rows.len()} more rows",q.dim,13.0,0,false) }; return }
             v.row("foot",ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
                 caption(mut v,"count","${g.from+1}–${g.from+g.rows.len()} of ${g.total}",q.dim,12.0,0,true)
                 tone_button(mut v,q,"before","Prev","",.Quiet,if g.page == 0 || turn == "" { .None } else { .Some(b.does(turn,number(g.page-1))) })
@@ -237,14 +282,18 @@ fn timeline_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
                     if !last { v.rect("line",ui.Box { w: .Fixed { pt: 1.5 }, h: .Fill, min_h: 14.0, style: fill(mut v,p.edge) }) }
                 }
                 v.col("words",ui.Box { gap: 3.0, pad: ui.Insets { bottom: if last { 0.0 } else { 12.0 } } }) { mut v =>
+                    // A long date goes below the title.
+                    let long = v.measure_text(when,font(12.0,0))+8.0
+                    let below = when != "" && long+v.measure_text(title,font(14.0,1))+if word == "" { 0.0 } else { v.measure_text(word,font(12.0,1))+27.0 } > width-26.0 && long > width*0.25
                     v.row("head",ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        let side = (if when == "" { 0.0 } else { v.measure_text(when,font(12.0,0))+7.0 })+if word == "" { 0.0 } else { v.measure_text(word,font(12.0,1))+21.0 }
+                        let side = (if when == "" || below { 0.0 } else { long+6.0 })+if word == "" { 0.0 } else { v.measure_text(word,font(12.0,1))+27.0 }
                         let own = std.num.min(std.num.max(60.0,width-26.0-side),v.measure_text(title,font(14.0,1))+1.0)
                         v.col("title",ui.Box { w: .Fixed { pt: own } }) { mut v => set_text(mut v,"text",title,Type { face: ui.FACE_MEDIUM, ..p.plain_text(p.text) },own) }
                         if word != "" { badge(mut v,p,"badge",word,if entry_word(item,["badgeTone"]) == "" { h } else { tone_named(entry_word(item,["badgeTone"])) }) }
                         v.space()
-                        if when != "" { caption(mut v,"when",when,p.faint,12.0,0,false) }
+                        if when != "" && !below { caption(mut v,"when",when,p.faint,12.0,0,false) }
                     }
+                    if below { set_text(mut v,"when",when,p.caption_text(p.faint),width-26.0) }
                     if about != "" { set_text(mut v,"about",about,p.ui_text(p.dim),width-26.0) }
                 }
             }
@@ -441,12 +490,16 @@ fn gauge_view(mut v: ui.View<Msg>, p: Paint, n: Node) {
     let thick = n.size("thickness",std.num.clamp(size*0.1,4.0,12.0),2.5,size*0.3)
     let h = tone_named(n.word("tone"))
     let words = if n.word("valueText") == "" { "${std.f32.round(share*100.0).to_i64()}%" } else { n.word("valueText") }
+    let fit = fitting_size(mut v,words,ui.FACE_SEMIBOLD,std.num.clamp(size*0.22,11.0,22.0),9.0,(size-2.0*thick)*0.92)
+    let shows = n.flag("showValue",true) && size >= 44.0
     v.col("gauge",ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
         v.stack("ring",ui.Box.fixed(size,size)) { mut v =>
             v.canvas_static("arc",ui.Size { w: size, h: size }) { mut c => ring(mut c,size,thick,p.soft,[(share,h.ink(p,p.accent))]) }
             v.describe(0u8,words)
-            if n.flag("showValue",true) && size >= 44.0 { v.row("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => caption(mut v,"value",words,p.text,std.num.clamp(size*0.22,11.0,22.0),ui.FACE_SEMIBOLD,false) } }
+            if shows && fit is .Some(fits) { v.row("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => caption(mut v,"value",words,p.text,fits,ui.FACE_SEMIBOLD,false) } }
         }
+        // Words that are too long for the ring stand below it.
+        if shows && fit.is_none() { caption(mut v,"value",words,p.text,13.0,ui.FACE_SEMIBOLD,false) }
         if n.word("label") != "" { caption(mut v,"label",n.word("label"),p.dim,12.0,0,false) }
     }
 }
@@ -459,6 +512,9 @@ fn donut_view(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
     let size = n.size("size",120.0,64.0,220.0)
     let thick = n.size("thickness",std.num.clamp(size*0.16,10.0,24.0),6.0,size*0.42)
     let (middle,below) = (n.first(["centerValue","valueText"]),n.word("centerLabel"))
+    let hole = size-2.0*thick
+    let (big,small) = (fitting_size(mut v,middle,ui.FACE_SEMIBOLD,std.num.clamp(size*0.16,12.0,22.0),9.0,hole*0.9),fitting_size(mut v,below,0,12.0,9.0,hole*0.82))
+    let within = hole >= 44.0 && big.is_some() && small.is_some()
     let named = n.flag("showLegend",true) && parts.any({ x => x.label != "" })
     let beside = width-size-16.0 >= 140.0
     let shares = [((x.value/std.num.max(sum,0.0001)).to_f32(),x.ink) for x in parts if x.value > 0.0]
@@ -471,9 +527,9 @@ fn donut_view(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
                     v.stack("ring",ui.Box.fixed(size,size)) { mut v =>
                         v.canvas_static("arc",ui.Size { w: size, h: size }) { mut c => ring(mut c,size,thick,p.soft,shares) }
                         v.describe(0u8,if n.word("label") == "" { "Donut chart" } else { n.word("label") })
-                        if size-2.0*thick >= 44.0 { v.col("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                            if middle != "" { caption(mut v,"value",middle,p.text,std.num.clamp(size*0.16,12.0,22.0),ui.FACE_SEMIBOLD,false) }
-                            if below != "" { caption(mut v,"label",below,p.dim,12.0,0,false) }
+                        if within { v.col("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            if middle != "" { caption(mut v,"value",middle,p.text,big ?? 12.0,ui.FACE_SEMIBOLD,false) }
+                            if below != "" { caption(mut v,"label",below,p.dim,small ?? 12.0,0,false) }
                         } }
                     }
                 }
@@ -485,14 +541,34 @@ fn donut_view(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
                             v.row_ix(i,ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: 8.0 }) { mut v =>
                                 v.rect("mark",ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: v.style(ui.Style { bg: .Some(x.ink), radius: 3.0 }) })
                                 caption(mut v,"label",x.label,p.text,13.0,0,true)
-                                if n.flag("showValue",true) { caption(mut v,"value",if x.words == "" { "${exact_text(x.value)} (${std.f64.round(x.value/std.num.max(sum,0.0001)*100.0).to_i64()}%)" } else { x.words.clone() },p.dim,13.0,0,false) }
+                                if n.flag("showValue",true) { caption(mut v,"value",if x.words == "" { "${grouped_text(x.value)} (${std.f64.round(x.value/std.num.max(sum,0.0001)*100.0).to_i64()}%)" } else { x.words.clone() },p.dim,13.0,0,false) }
                             }
                         }
                     }
                 }
             }
         }
+        if !within && (middle != "" || below != "") { v.col("middle",ui.Box { gap: 1.0 }) { mut v =>
+            if middle != "" { set_text(mut v,"value",middle,Type { face: ui.FACE_SEMIBOLD, ..p.plain_text(p.text) },width) }
+            if below != "" { set_text(mut v,"label",below,p.caption_text(p.dim),width) }
+        } }
     }
+}
+
+/// A number with commas between the thousands.
+fn grouped_text(x: f64) -> str {
+    let text = exact_text(x)
+    let from: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let end = from
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    if end-from < 5 || text.contains("e") { return text }
+    let out = text[..from].clone()
+    for i in from..end {
+        if i > from && (end-i)%3 == 0 { out.push(",") }
+        out.push(text[i..i+1])
+    }
+    out.push(text[end..])
+    out
 }
 
 /// A chart without axes, in the height of a line or two.

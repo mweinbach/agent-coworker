@@ -118,7 +118,7 @@ fn programs_of_turns(home: harness.Home, profile: harness.Profile, paths: config
 }
 
 priv fn codex_unavailable() -> protocol.Fault {
-    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "Enable an installed Codex app server in this profile first.")
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "Codex could not start. Install or update the Codex CLI on this computer, then try again.")
 }
 
 fn authorize(

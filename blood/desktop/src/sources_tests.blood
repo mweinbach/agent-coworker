@@ -39,7 +39,7 @@ test "hidden links of Google share one line, and other pages keep their own" {
 
 test "marks without an end and made-up marks do no harm" {
     assert without_marks("a \u{e200}cite\u{e202}turn0\u{e201} b") == "a b"
-    assert without_marks("a \u{e200}cite\u{e202}turn0") == "a \u{e200}cite\u{e202}turn0"
+    assert without_marks("a \u{e200}cite\u{e202}turn0") == "a"
     let s = fixture("sources")
     for mark in ["","cowork-cite:","cowork-cite:9:9","cowork-cite:x:0","cowork-cite:4","cowork-cite:99999999999999999999:0"] { assert s.cited(mark).is_none() }
     assert server_title("google_drive-api") == "Google Drive API" && server_title("LinearApp") == "LinearApp" && server_title("__") == "MCP"

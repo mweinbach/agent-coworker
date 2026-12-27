@@ -28,7 +28,21 @@ priv fn State.has_tools(s: State) -> bool { s.server != "" || s.setup_models.gra
 fn State.has_mcp(s: State) -> bool { s.server != "" || s.setup_models.grants.mcp }
 
 /// Starts the server again, after the changes that are on their way.
-fn State.restart_after(mut s: State) { if s.defaults.saving > 0 { s.defaults.restart = true } else { s.act(.Reconnect) } }
+fn State.restart_after(mut s: State) { if s.defaults.saving > 0 { s.defaults.restart = true } else { s.restart_when_quiet() } }
+
+/// Whether a chat works, or waits for an answer.
+priv fn State.at_work(s: State) -> bool { s.running != "" || s.waiting || s.starting || s.prompt.is_some() || s.works_away() }
+
+/// A chat that works now keeps its server until it is done. The page says so meanwhile.
+fn State.restart_when_quiet(mut s: State) { if s.at_work() { s.restart_due = true } else { s.reconnect = true } }
+
+/// Starts the server again for a change that had to wait. Says whether it did.
+fn State.restart_if_due(mut s: State) -> bool {
+    if !s.restart_due || s.at_work() { return false }
+    s.restart_due = false
+    s.reconnect = true
+    true
+}
 
 fn State.behavior_action(mut s: State, move action: BehaviorAction) {
     match move action {
@@ -37,7 +51,7 @@ fn State.behavior_action(mut s: State, move action: BehaviorAction) {
             if !s.save_defaults(loose.object([("enableMcp",loose.flag(on))])) { return }
             if on && !s.has_mcp() { s.allow_from_options(); s.restart_after() }
         }
-        .Yolo => { s.pages.options.yolo = !s.pages.options.yolo; s.effects.push(.Remember); s.act(.Reconnect) }
+        .Yolo => { s.pages.options.yolo = !s.pages.options.yolo; s.effects.push(.Remember); s.restart_after() }
         .Tools => {
             let on = !(s.tools && s.has_tools())
             if s.tools != on { s.act(.ToggleTools) }
@@ -58,6 +72,8 @@ priv fn State.save_tool_calls(mut s: State, key: str, move value: std.json.Value
 
 /// Forgets the open folder and goes to the one before it, or to a chat without a folder.
 priv fn State.remove_folder(mut s: State) {
+    if s.at_work() { s.error = "A chat is still working here. Let it finish before removing this folder."; return }
+    s.error = ""
     let gone = s.root.clone()
     let next = ""
     let kept: Vec<str> = []
@@ -219,4 +235,26 @@ test "tools and MCP servers start again with the permission, and keep it" {
     assert !m.reconnect && m.defaults.saving == 1
     m.defaults_result(Pending { method: FOLDER_SET },.Null)
     assert m.reconnect && m.setup_models.grants.mcp
+}
+
+test "a change that needs a new server waits for the chat that works, and then happens" {
+    let s = State { link: .Open, root: "/Example", running: "turn" }
+    s.pages.options.yolo = true
+    s.act(.Set(.Behavior(.Yolo)))
+    assert !s.pages.options.yolo && !s.reconnect && s.restart_due && s.error == ""
+    assert !s.restart_if_due()
+    s.running = ""
+    s.away = ["other"]
+    assert !s.restart_if_due()
+    s.away.clear()
+    assert s.restart_if_due() && s.reconnect && !s.restart_if_due()
+}
+
+test "a folder leaves the list only when no chat works in it" {
+    let s = State { link: .Open, root: "/Example", projects: ["/Example"], running: "turn", error: "An older problem" }
+    s.act(.Set(.Behavior(.Remove)))
+    assert s.projects == ["/Example"] && s.error.contains("still working")
+    s.running = ""
+    s.act(.Set(.Behavior(.Remove)))
+    assert s.projects.is_empty() && s.error == ""
 }

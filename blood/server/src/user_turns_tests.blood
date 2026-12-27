@@ -99,6 +99,40 @@ test "tools that ask at the same time get one answer each, and stopping the turn
     }
 }
 
+priv fn reply_to(home: harness.Home, clients: std.sync.Shared<std.sync.Mutex<Clients>>, method: str, thread: str) -> str
+    needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let given = if thread.is_empty() { "" } else { r#""threadId":"ID""#.replace("ID",thread) }
+    let raw = r#"{"id":1,"method":"METHOD","params":{GIVEN}}"#.replace("METHOD",method).replace("GIVEN",given)
+    let peer = Peer { initialized: true, ready: true }
+    let frames = clients.with_mutex { mut c => dispatch(home,mut peer,raw,mut c) }
+    std.text.join(frames,"")
+}
+
+test "a list of chats shows which run and which wait for the user" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("user-waits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let clients = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move clients)
+        let quiet = parent_for_agents(home)?
+        let job = person_says(home,parent_for_agents(home)?,"ask me")?
+        put_live(clients,job)
+        let busy = job.record.session_id
+        let listed = reply_to(home,clients,"thread/list","")
+        assert listed.contains(busy) && !listed.contains(r#""hasPendingAsk":true"#)
+        assert clients.with_mutex { mut c => offer(mut c,busy,"q",r#"{"method":"item/tool/requestUserInput"}"#) }
+        assert reply_to(home,clients,"thread/list","").contains(r#""hasPendingAsk":true"#)
+        assert reply_to(home,clients,"thread/read",busy).contains(r#""hasPendingAsk":true"#)
+        assert !reply_to(home,clients,"thread/read",quiet).contains(r#""hasPendingAsk":true"#)
+        clients.with_mutex { mut c => c.live.insert(busy.clone(),Active { id: job.id.clone() }) }
+        assert clients.with_mutex { mut c => offer(mut c,busy,"a",r#"{"method":"item/fileChange/requestApproval"}"#) }
+        let waiting = reply_to(home,clients,"thread/list","")
+        assert waiting.contains(r#""hasPendingApproval":true"#) && !waiting.contains(r#""hasPendingAsk":true"#)
+    }
+}
+
 test "what the journal doesn't keep goes once to those who watch, and old news makes room" {
     let clients = Clients {}
     clients.say("a","before")

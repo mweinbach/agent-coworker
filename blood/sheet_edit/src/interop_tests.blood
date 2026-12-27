@@ -519,7 +519,20 @@ fn different_lists_in(folder: str, names: [str]) -> Vec<str> needs { std.sys.Fs 
 
 /// Whether a call does something in another way than Rust on purpose, see `lib.blood`.
 fn Editor.is_otherwise(mut e: Editor, ops: std.json.Value) -> bool fails { Error } {
-    e.sorted_otherwise(ops)? || e.copied_otherwise(ops)? || e.copies_letters(ops)?
+    e.sorted_otherwise(ops)? || e.copied_otherwise(ops)? || e.copies_letters(ops)? || e.changes_tables_otherwise(ops)?
+}
+
+/// Whether a call inserts rows in a table, whose formulas go on there, or says which columns of a new row of totals have one.
+fn Editor.changes_tables_otherwise(mut e: Editor, ops: std.json.Value) -> bool fails { Error } {
+    for i in 0..ops.len() {
+        let op = ops.at_view(i) ?? return false
+        if word_in(op, "op") == "change_table" && op.get_view("column_totals").is_some() { return true }
+        if word_in(op, "op") != "insert_rows" { continue }
+        let sheet = e.find_sheet(word_in(op, "sheet")) catch { Error { .. } => continue }
+        let at = (if op.get_view("at") is .Some(own) { own.as_u64() ?? 0 } else { 0 })
+        for table in e.tables(sheet)? { if table.data() is .Some(area) && at > area.top.to_u64() && at <= area.bottom.to_u64() { return true } }
+    }
+    false
 }
 
 /// Whether a call copies cells whose texts have looks of their own.

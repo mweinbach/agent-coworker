@@ -149,7 +149,8 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             }
             if offline is .Some(value) { return [protocol.answer(id,value)] }
             match (try harness.route(home,typed)) {
-                .Ok(answer) => {
+                .Ok(stored) => {
+                    let answer = with_live_state(clients,stored)
                     clients.tell(reply_news(home,typed,answer))
                     let out = [if peer.retry_lineage { protocol.answer(id,answer) } else { protocol.answer(id,answer.without_retries()) }]
                     if peer.http { return out }

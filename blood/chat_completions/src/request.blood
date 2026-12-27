@@ -102,20 +102,33 @@ priv fn messages_json(quirks: Quirks, request: inference.StepRequest, url: str) 
     // A `tool` message can't have pictures. They follow in a message of the user, after all the results,
     // because nothing may come between a call and its result.
     let pictures: Vec<std.json.Value> = []
+    // Calls still without a result.
+    let open: Vec<str> = []
     for m in request.messages {
-        if !(m.role is .Tool) { push_pictures(mut out, mut pictures) }
+        if !(m.role is .Tool) {
+            push_missing(mut out, mut open)
+            push_pictures(mut out, mut pictures)
+        }
         match m.role {
             .System | .Developer => {
                 let all = joined_text(m.content)
                 if all.trim() != "" { out.push(said("system", loose.text(all))) }
             }
             .User => out.push(said("user", user_content(m.content)))
-            .Assistant => out.push(assistant_json(quirks, request.model, m, needs_reasoning))
+            .Assistant => {
+                out.push(assistant_json(quirks, request.model, m, needs_reasoning))
+                for b in m.content { if b is .ToolCall { id, .. } { open.push(inference.ToolCallId.parse(id).call.clone()) } }
+            }
             .Tool => for b in m.content {
-                if b is .ToolResult { tool_call_id, content, .. } { out.push(result_json(tool_call_id, content, mut pictures)) }
+                if b is .ToolResult { tool_call_id, content, .. } {
+                    let answered = inference.ToolCallId.parse(tool_call_id).call
+                    open = [id.clone() for id in open if id != answered]
+                    out.push(result_json(tool_call_id, content, mut pictures))
+                }
             }
         }
     }
+    push_missing(mut out, mut open)
     push_pictures(mut out, mut pictures)
     out
 }
@@ -163,6 +176,14 @@ priv fn push_pictures(mut out: Vec<std.json.Value>, mut pictures: Vec<std.json.V
     let parts: Vec<std.json.Value> = [text_part("Attached image(s) from tool result:")]
     for p in std.mem.take(mut pictures) { parts.push(p.clone()) }
     out.push(said("user", loose.list(parts)))
+}
+
+/// A turn that was stopped, or a server that was, leaves calls without a result. Every provider refuses such a
+/// conversation, also years later, so say that there is none.
+priv fn push_missing(mut out: Vec<std.json.Value>, mut open: Vec<str>) {
+    for id in std.mem.take(mut open) {
+        out.push(loose.object([("role", loose.text("tool")), ("tool_call_id", loose.text(id)), ("content", loose.text("No result provided"))]))
+    }
 }
 
 priv fn result_json(id: str, content: [inference.ToolResultPart], mut pictures: Vec<std.json.Value>) -> std.json.Value {

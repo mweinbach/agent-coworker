@@ -137,12 +137,12 @@ fn OpenFile.start(mut f: OpenFile, progress: office_files.Progress) fails { Erro
     if f.shown[0].own.file is .Some(file) {
         sheet_edit.check_editable(file) catch { sheet_edit.Error { message } => fail error(message) }
         let .Some(shown) = f.shown.try_pop() else { return }
-        let OpenBook { book, file: known, left_out, .. } = shown.own
+        let OpenBook { book, file: known, left_out, calculated, .. } = shown.own
         // The editor has the new workbook, and not the file that it comes from.
         book.kind = .Xlsx
         if left_out is .Some(notes) { book.notes = book.notes.slice(notes.len(), book.notes.len()) }
         let .Some(own_file) = known else { return }
-        f.editor.push(sheet_edit.Editor.new(own_file, book) catch { sheet_edit.Error { message } => fail error(message) })
+        f.editor.push(editor_of(own_file, book, calculated)?)
         f.pass_permission()
     } else {
         f.text.push(sheet_edit.TextFile.open(f.shown[0].bytes, f.name, progress) catch { sheet_edit.Error { message } => fail error(message) })

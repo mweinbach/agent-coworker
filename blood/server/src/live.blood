@@ -70,10 +70,13 @@ fn live_post(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>
     -> Option<str> needs { LiveEffects } {
     let current = sticky.with_mutex { mut peers => peers.peers.get_cloned(client) }
     if current is .Some(peer) && control_frames(sticky,home,peer,raw) is .Some(frames) {
+        freshen_mcp(home,raw)
         if frames.is_empty() { return .Some("") }
         return .Some(frames[0].clone())
     }
-    sticky.with_mutex { mut peers => post(home,mut peers,client,raw) }
+    let reply = sticky.with_mutex { mut peers => post(home,mut peers,client,raw) }
+    if current.is_some() { freshen_mcp(home,raw) }
+    reply
 }
 
 fn live_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
@@ -86,10 +89,11 @@ fn live_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sha
         follow(mut peer,reply.thread.id,reply.thread.last_event_seq)
         return [protocol.answer(id,.ThreadFork(reply))]
     }
-    if control_frames(sticky,home,peer,raw) is .Some(frames) { return frames.clone() }
     if raw.contains("thread/resume") && (try protocol.read(std.bytes.of_str(raw))) is .Ok(.Request { method: "thread/resume",params: .Some(p),.. }) &&
         loose.string_at(p,"threadId") is .Some(thread) { ask_agents_again(peer.agent_owner,thread) }
-    serve_frame(home, mut peer, raw,sticky)
+    let frames = control_frames(sticky,home,peer,raw) ?? serve_frame(home, mut peer, raw,sticky)
+    if peer.ready { freshen_mcp(home,raw) }
+    frames
 }
 
 fn flush_agents(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)

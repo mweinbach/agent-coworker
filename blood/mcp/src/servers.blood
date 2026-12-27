@@ -24,7 +24,8 @@ pub shareable service Servers {
 }
 
 pub enum Claim {
-    Yours { id: u64 },
+    /// `again` if it has failed before. Then one try is enough.
+    Yours { id: u64, again: bool },
     /// Someone else is connecting.
     Wait,
     /// It didn't work a moment ago.
@@ -38,6 +39,8 @@ pub enum Which {
     /// In all workspaces.
     Server { server: str },
     Key { key: str },
+    /// Only what is known of a failure, so that the next turn tries again. Ends no connection.
+    Failure { server: str },
     /// Those of the workspace that have none of these keys.
     Except { workspace: str, keys: Vec<str> },
 }
@@ -50,10 +53,21 @@ struct Slot {
     server: str,
     failed: Option<str> = .None,
     failed_ns: u64 = 0,
+    begun_ns: u64 = 0,
+    /// How often it failed in a row.
+    fails: u64 = 0,
 }
 
-/// When to try again to reach a server that failed.
+/// When to try again to reach a server that failed. The turn waits for that, so the pause grows with each failure, and is
+/// long for a server that takes long to fail.
 priv const RETRY_NS: u64 = 30_000_000_000
+priv const MOST_RETRY_NS: u64 = 1_800_000_000_000
+
+fn Slot.pause(s: Slot) -> u64 {
+    let pause = RETRY_NS
+    for _ in 1..std.num.clamp(s.fails, 1, 8) { pause *= 2 }
+    std.num.min(std.num.max(pause, (s.failed_ns - s.begun_ns) * 30), MOST_RETRY_NS)
+}
 
 linear struct Kept {
     open: Vec<Open>,
@@ -71,6 +85,7 @@ fn Which.has(w: Which, s: Slot) -> bool {
         .Workspace { workspace } => s.workspace == workspace
         .Server { server } => s.server == server
         .Key { key } => s.key == key
+        .Failure { server } => s.server == server && s.failed.is_some()
         .Except { workspace, keys } => s.workspace == workspace && !keys.contains(s.key)
     }
 }
@@ -127,16 +142,18 @@ pub layer KeptServers: Servers needs { Io } {
         let now = std.sys.Clock.now()
         kept.with { mut k =>
             for i in 0..k.open.len() { if k.open[i].slot.key == key { return .Wait } }
+            let fails: u64 = 0
             for s in k.others {
                 if s.key != key { continue }
                 let .Some(why) = s.failed else { return .Wait }
-                if now < s.failed_ns + RETRY_NS { return .Failed { why: why.clone() } }
+                if now < s.failed_ns + s.pause() { return .Failed { why: why.clone() } }
+                fails = s.fails
             }
             k.others = [s.clone() for s in k.others if s.key != key]
             let id = k.next_id
             k.next_id += 1
-            k.others.push(Slot { id, key: key.clone(), workspace: workspace.clone(), server: server.clone() })
-            .Yours { id }
+            k.others.push(Slot { id, key: key.clone(), workspace: workspace.clone(), server: server.clone(), begun_ns: now, fails })
+            .Yours { id, again: fails > 0 }
         }
     }
 
@@ -158,6 +175,7 @@ pub layer KeptServers: Servers needs { Io } {
                 if why is .None { let _ = k.others.try_remove(i) } else {
                     k.others[i].failed = why.clone()
                     k.others[i].failed_ns = now
+                    k.others[i].fails += 1
                 }
                 return
             }
@@ -336,9 +354,19 @@ pub fn known_icons(working: str) -> Map<str, Vec<mcp_core.Icon>> needs { Servers
     out
 }
 
-/// Ends the server's connections in all workspaces, so that the next turn makes new ones. For when the user signed in.
-/// A change of the config or a key needs nothing.
+/// Ends the server's connections in all workspaces, so that the next turn makes new ones. For when the user signed in, or
+/// changed, switched off or removed the server: its program should not run until the next turn finds that out.
 pub fn forget_server(name: str) needs { Servers } { Servers.forget(.Server { server: name.trim() }) }
+
+/// The next turn tries the server again, even if it failed a moment ago.
+pub fn retry_server(name: str) needs { Servers } { Servers.forget(.Failure { server: name.trim() }) }
+
+/// Ends the connections of the workspace to servers that its config no longer has.
+pub fn end_unwanted(setup: Setup) needs { Servers, std.sys.Fs } {
+    let workspace = config.canonicalize(setup.dirs.working)
+    let keys = [key_of(workspace, s) for s in mcp_files.servers_to_start(setup.dirs, setup.trusts_workspace).servers]
+    Servers.forget(.Except { workspace, keys })
+}
 
 /// For the end of a session. The last one of a workspace ends its servers.
 pub fn close_session(session: str, working: str) needs { Servers, Io } {
@@ -375,8 +403,8 @@ priv fn connect(setup: Setup, workspace: str, s: mcp_files.Server) -> std.sync.S
         match Servers.claim(key, workspace, s.entry.server.name) {
             .Wait => std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => fail .Cancelled }
             .Failed { why } => fail .Lost { why }
-            .Yours { id } => {
-                match (try open_shared(setup, s, std.num.min(s.entry.server.retries ?? 3, 5))) {
+            .Yours { id, again } => {
+                match (try open_shared(setup, s, if again { 0 } else { std.num.min(s.entry.server.retries ?? 3, 5) })) {
                     .Ok(c) => {
                         Servers.opened(id, c)
                         return c
@@ -398,7 +426,8 @@ priv fn open_shared(setup: Setup, s: mcp_files.Server, retries: u64) -> std.sync
             .Ok(c) => return std.sync.Shared.new(move c)
             .Err(e) => {
                 tries += 1
-                if tries > retries || !e.may_pass() { fail e }
+                // One that said nothing for a minute has had its time. Rust waits up to four times.
+                if tries > retries || !e.may_pass() || e is .TimedOut { .. } { fail e }
                 std.tasks.sleep(std.time.millis(1_000 * std.num.min(tries, 3).to_i64())) catch { std.tasks.Cancelled { .. } => fail .Cancelled }
             }
         }

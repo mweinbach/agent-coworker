@@ -198,6 +198,13 @@ test "servers of a project only start if the user trusts it" {
         // The user can still ask for it.
         assert find_server(dirs, mcp_core.Wanted { name: "project" })?.saved.api_key.is_some()
 
+        // A project can't take a server of the user away by using its name.
+        put_server(dirs, .Workspace, http_server("mine"), .None)?
+        let kept = servers_to_start(dirs, false).servers
+        assert [s.entry.server.name.clone() for s in kept] == ["mine"] && key_id_of(kept[0]) == "user"
+        put_server(dirs, .Workspace, http_server("off"), .None)?
+        assert servers_to_start(dirs, false).servers.len() == 1
+
         let done = try set_api_key(dirs, mcp_core.Wanted { name: "mine" }, "k\r\nX: y")
         assert (if done is .Err(e) { e.message.clone() } else { "" }) == "API key must not have control characters."
     }

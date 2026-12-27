@@ -106,7 +106,7 @@ fn user_model(home: harness.Home, work: harness.Job, job: AgentTicket, sticky: s
     notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>) -> harness.Completion needs { TurnRuntime, RuntimeSettings, AgentPool } {
     let owner = agent_owner(job)
     provide { UserTurn(job.clone(),sticky.share(),notes.share()), LiveInput(sticky.share(),job.agent.clone(),job.turn.clone()) } {
-        provide { Interactive(job.agent.clone(),job.turn.clone(),free_folder(home)), Unlocking(job.agent.clone(),job.turn.clone()) } {
+        provide { Interactive(job.agent.clone(),job.turn.clone(),free_folder(home)), Unlocking(job.agent.clone(),job.turn.clone(),font_places()) } {
             provide { AgentHostsFor(home.clone(),job.agent.clone(),owner.clone()), ThreadHostsFor(home.clone(),job.agent.clone(),owner.clone()) } {
                 run_with_hosts(home,work) catch { fault => harness.refused_turn(work,fault,Decisions.stopped()) }
             }

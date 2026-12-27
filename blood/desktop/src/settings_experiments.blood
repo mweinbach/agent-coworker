@@ -9,7 +9,7 @@ priv fn experiments() -> Vec<Flag> {
         Flag { id: "workspacePicker", title: "Workspace picker", about: "Expose the workspace selector control across header and sidebar surfaces.", usual: true },
         Flag { id: "workspaceLifecycle", title: "Workspace lifecycle actions", about: "Enable stop, restart, and server process controls for local workspaces.", usual: true },
         Flag { id: "openAiNativeConnectors", title: "OpenAI native connectors", about: "Enable the OpenAI Native Connectors settings view and Codex apps tooling.", usual: false, restart: true },
-        Flag { id: "workflows", title: "Workflows", about: "Enable multi-step workflow execution and run inspection.", usual: false, restart: true },
+        Flag { id: "workflows", title: "Workflows", about: "Enable multi-step workflow execution and run inspection.", usual: true, restart: true },
     ]
 }
 
@@ -24,7 +24,7 @@ fn State.flag(s: State, id: str) -> bool { s.pages.options.flags.get_cloned(id) 
 
 fn State.flip_flag(mut s: State, id: str) {
     let on = !s.flag(id)
-    if !on && ((id == "canvas" && s.preview.dirty) || (id == "remoteAccess" && s.remote.host != "")) { return }
+    if !on && ((id == "canvas" && s.pending_file_changes()) || (id == "remoteAccess" && s.remote.host != "")) { return }
     let known = id is "canvas" | "remoteAccess" || experiments().any(|f| f.id == id)
     if known && on == usual_flag(id) { let _ = s.pages.options.flags.remove(id) } else { s.pages.options.flags.insert(id.clone(),on) }
     if id == "canvas" && !on { s.files_open = false }
@@ -64,4 +64,19 @@ test "a flag keeps only what differs from its default, and hides the page that n
     assert s.pages.options.flags.is_empty() && s.settings == .Models
     s.act(.Set(.Flag("somethingNew")))
     assert Options.read(s.pages.options.saved(),true).flags.get_cloned("somethingNew") == .Some(true)
+}
+
+test "without Canvas a file opens in the whole window, and closing that leaves the chat" {
+    let s = State { root: "/Example" }
+    s.preview = Document { path: "/Example/a.md" }
+    s.file_opened()
+    assert s.screen == .Chat && s.files_open
+    s.act(.Set(.Flag("canvas")))
+    assert !s.files_open
+    s.file_opened()
+    assert s.screen == .Preview && !s.files_open
+    s.act(.Rail(.Restore))
+    assert s.screen == .Chat && !s.files_open
+    s.act(.Inspector)
+    assert s.files_open && s.chrome.tab == .Files
 }

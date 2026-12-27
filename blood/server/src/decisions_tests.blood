@@ -199,9 +199,10 @@ test "structured questions round trip one by one and retain their original keys"
         let q = loose.member(state.asked[0], "params") ?? .Null
         assert loose.string_at(q, "question") == .Some("How many?")
         assert loose.member(q, "options") == .Some(decision_json(r#"["one","two"]"#))
+        assert loose.member(q, "optionDescriptions") == .Some(decision_json(r#"["Single",""]"#))
         assert q.get_view("questions").is_none()
         let second = loose.member(state.asked[1], "params") ?? .Null
-        assert loose.string_at(second, "question") == .Some("Where?") && second.get_view("options").is_none()
+        assert loose.string_at(second, "question") == .Some("Where?") && second.get_view("options").is_none() && second.get_view("optionDescriptions").is_none()
         assert loose.same(state.resolved[0], decision_json(r#"{"kind":"ask","answer":"one"}"#))
         assert loose.same(state.resolved[1], decision_json(r#"{"kind":"ask","answer":"all"}"#))
     }

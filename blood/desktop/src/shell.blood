@@ -101,8 +101,9 @@ priv fn drawers(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame) {
     }
 }
 
+fn State.has_banner(s: State) -> bool { s.error != "" || s.info != "" || s.root != "" && !(s.link is .Open) }
+
 fn banner(s: State, mut v: ui.View<Msg>, p: Paint) {
-    if s.error == "" && s.info == "" && (s.root == "" || s.link is .Open) { return }
     let text = if s.error != "" { shorten(s.error,260) } else if s.info != "" { shorten(s.info,260) }
         else if s.link is .Starting { "Connecting to Cowork…" } else { "Workspace offline" }
     let style = v.style(ui.Style { bg: .Some(p.panel), radius: if s.screen is .Settings | .Models { 8.0 } else { 0.0 } })

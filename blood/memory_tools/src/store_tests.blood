@@ -144,7 +144,7 @@ test "duplicates, reserved names and malformed folders do not damage the index o
         let dir = s.resolve_scope_dir("workspace", .None)?
         let index = config.join(dir, "MEMORY.md")
         let before = std.sys.Fs.read_text(index)?
-        for slug in ["MEMORY", "Memory.md", "  ", "⚽", "---"] {
+        for slug in ["MEMORY", "Memory.md", "  ", "---"] {
             assert (try create_sample(s, slug, "no")).is_err()
             assert (try s.delete_entry("workspace", .None, slug)).is_err()
         }
@@ -163,5 +163,26 @@ test "duplicates, reserved names and malformed folders do not damage the index o
             r#"{"action":"delete"}"#,
         ] { assert (try run(ctx, "manageMemory", parsed(request))).is_err() }
         assert std.sys.Fs.read_text(index)? == before
+    }
+}
+
+test "names in every script get a file of their own, and none takes the place of another" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = AdvancedMemoryStore.for_context(fixture_context(tmp.path())?)
+        let dir = s.resolve_scope_dir("workspace", .None)?
+        for name in ["好み", "名前", "Tea Prefs", "tea prefs!", "旅行 2025", "仕事 2025"] {
+            let slug = s.free_slug(dir, name)?
+            let _ = s.upsert_entry("workspace", .None, slug, AdvancedMemoryInput { name: name.clone(), description: "First\n\n  second", memory_type: "project", body: name.clone() })?
+        }
+        let entries = s.list_entries_in_dir(dir, "workspace")?
+        assert entries.len() == 6
+        for e in entries { assert e.body == e.name }
+        // The same name again is the same memory.
+        assert note_at(s, dir, s.free_slug(dir, "好み")?)?.body == "好み" && s.free_slug(dir, " tea PREFS ")? == "tea-prefs"
+        let index = std.sys.Fs.read_text(config.join(dir, "MEMORY.md"))?
+        assert index.split("First second").len() == 7
+        assert s.delete_entry("workspace", .None, slug_for_name("好み"))?
     }
 }

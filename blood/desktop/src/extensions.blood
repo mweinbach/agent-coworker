@@ -41,7 +41,7 @@ struct Extension {
 /// Something that a marketplace offers.
 struct Listing { name: str, description: str, market: str, source: str }
 
-struct Market { id: str, name: str, repo: str, plugins: Option<u64>, skills: Option<u64>, problem: str = "" }
+struct Market { id: str, name: str, repo: str, plugins: Option<u64>, skills: Option<u64>, problem: str = "", built_in: bool = false }
 
 /// The dialog about one plugin or skill.
 struct ToolDetail {
@@ -412,7 +412,7 @@ fn Registry.read_markets(mut x: Registry, event: std.json.Value) {
         if id == "" || x.markets.len() >= 512 { continue }
         let repo = shorten(string(m,"repo"),200)
         let name = title_of(m)
-        x.markets.push(Market { id, name: if name == "" { repo.clone() } else { name }, repo, plugins: loose.count_at(m,"pluginCount"), skills: loose.count_at(m,"skillCount"), problem: shorten(string(m,"fetchError"),400) })
+        x.markets.push(Market { id, name: if name == "" { repo.clone() } else { name }, repo, plugins: loose.count_at(m,"pluginCount"), skills: loose.count_at(m,"skillCount"), problem: shorten(string(m,"fetchError"),400), built_in: get(m,"builtIn").as_bool() == .Some(true) })
     }
 }
 

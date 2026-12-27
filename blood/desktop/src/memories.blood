@@ -151,6 +151,10 @@ priv fn State.save_memory(mut s: State) {
     let fields: Vec<(str,std.json.Value)> = []
     if d.file {
         if d.old != "" { fields.push(("slug",loose.text(d.old))) }
+        else if s.pages.memory.files.view_of().any(|f| f.name.trim().lower() == name.lower()) {
+            s.pages.memory.fault = "A memory with this name exists already."
+            return
+        }
         fields.push(("name",loose.text(name)))
         fields.push(("description",loose.text(s.pages.text("memory about").trim())))
         fields.push(("type",loose.text(d.kind)))
@@ -266,4 +270,14 @@ test "files that chats could not read turn saved memory on, and the server start
     assert s.pages.options.memory == "auto" && s.defaults.restart && !s.reconnect
     s.defaults_result(Pending { method: FOLDER_SET },.Null)
     assert s.reconnect && s.setup_models.grants.memory == .Some("auto")
+}
+
+test "a new memory file does not take the place of one with the same name" {
+    let s = State { link: .Open, root: "/Work" }
+    s.pages.memory.files.push(MemoryFile { slug: "tea", name: "Tea", about: "", kind: "user", text: "", updated: "" })
+    s.act(.Set(.Memory(.New { file: true })))
+    s.pages.reset_text("memory name"," tea ")
+    s.pages.reset_text("memory text","New")
+    s.act(.Set(.Memory(.Save)))
+    assert s.effects.is_empty() && s.pages.memory.fault.contains("exists already")
 }

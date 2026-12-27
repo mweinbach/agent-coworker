@@ -47,7 +47,7 @@ fn backup_idle(mut db: storage.SessionDb, cwd: str, owner: str = "") needs { std
             WHERE s.working_directory=?1 AND (?2='' OR s.session_id<>?2) AND
               json_type(st.provider_state_json,'$.harnessTurns') IS NOT NULL AND
               (json_type(st.provider_state_json,'$.harnessTurns')<>'array'
-               OR json_array_length(st.provider_state_json,'$.harnessTurns')>1024
+               OR json_array_length(st.provider_state_json,'$.harnessTurns')>16384
                OR (json_array_length(st.provider_state_json,'$.harnessTurns')>0
                    AND coalesce(json_extract(st.provider_state_json,'$.harnessTurns[#-1].status'),'') NOT IN ('completed','failed','interrupted')))
             LIMIT 1

@@ -152,8 +152,10 @@ fn negotiation(req: model_http.Asked) -> Option<Upgrade> {
 
 priv fn conversations(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home,
     mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { Socket, TurnRuntime, LiveEffects } {
+    let store = harness.Reader.new(home)
+    defer harness.Reader.close(move store)
     loop {
-        let .Some(raw) = next_input(mut c,mut decoder,home,mut peer,sticky) else { break }
+        let .Some(raw) = next_input(mut c,mut decoder,home,mut peer,sticky,mut store) else { break }
         let frames = live_frame(home,mut peer,raw,sticky)
         // The turn is accepted, whether or not the client still gets the reply.
         if std.mem.take(mut peer.pending) is .Some(job) { begin_user_turn(home,sticky,job,peer.agent_owner) }

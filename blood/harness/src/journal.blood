@@ -157,9 +157,14 @@ fn read_thread(mut db: storage.SessionDb, home: Home, id: str, include: Option<b
 /// Return a read-only cursor for WebSocket handoff. A missing session or wrong workspace
 /// is an error even if another connection already subscribes to this id.
 pub fn since(home: Home, id: str, after: u64) -> Page needs { Disk } fails { protocol.Fault } {
-    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    let db = open_store(home.root)?
     defer storage.SessionDb.close(move db)
-    let _ = readable(mut db,home,id)?
+    suffix(mut db,home,id,after)?
+}
+
+/// A long chat is read again for every few words of a reply, so nothing here may load its transcript.
+fn suffix(mut db: storage.SessionDb, home: Home, id: str, after: u64) -> Page needs { std.sys.Fs } fails { protocol.Fault } {
+    require_place(mut db,home,id)?
     let tail = db.journal_tail(id) catch { _ => fail busy() }
     let log = protocol.TurnLog.new()
     window(mut db,id,after,tail,mut log,true)?
@@ -170,7 +175,7 @@ pub fn since(home: Home, id: str, after: u64) -> Page needs { Disk } fails { pro
 pub fn receipts(home: Home, id: str, cursor: u64) -> Vec<str> needs { Disk } fails { protocol.Fault } {
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
-    let _ = readable(mut db,home,id)?
+    require_place(mut db,home,id)?
     let cutoff = config.iso_millis(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 300_000_000_000 })
     let positions = db.recent_receipts(id,cutoff,cursor) catch { _ => fail busy() }
     let frames: Vec<str> = []
@@ -194,13 +199,18 @@ pub fn persistable(method: str) -> bool {
     method == "serverRequest/resolved"
 }
 
-pub fn record(home: Home, thread: str, turn: str, data: str) -> u64 needs { Disk } fails { protocol.Fault } {
+fn notice_entry(thread: str, turn: str, data: str) -> storage.JournalEvent needs { std.sys.Clock } fails { protocol.Fault } {
     let v = std.json.Value.parse(data) catch { _ => fail busy() }
     let .Some(method) = loose.string_at(v,"method") else { fail busy() }
     if !persistable(method) { fail invalid("This notification is not a turn journal entry.") }
     let .Some(payload) = loose.member(v,"params") else { fail busy() }
-    let event = entry(thread,turn,method,payload,config.now_iso())
-    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    entry(thread,turn,method,payload,config.now_iso())
+}
+
+/// Saves a single notice. A running turn has a [[Recorder]].
+pub fn record(home: Home, thread: str, turn: str, data: str) -> u64 needs { Disk } fails { protocol.Fault } {
+    let event = notice_entry(thread,turn,data)?
+    let db = open_store(home.root)?
     defer storage.SessionDb.close(move db)
     let seqs = db.append_journal([event]) catch { _ => fail busy() }
     if seqs.len() != 1 { fail busy() }
@@ -210,6 +220,6 @@ pub fn record(home: Home, thread: str, turn: str, data: str) -> u64 needs { Disk
 pub fn tail(home: Home, thread: str) -> u64 needs { Disk } fails { protocol.Fault } {
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
-    let _ = readable(mut db,home,thread)?
+    require_place(mut db,home,thread)?
     db.journal_tail(thread) catch { _ => fail busy() }
 }

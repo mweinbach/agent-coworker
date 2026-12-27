@@ -126,6 +126,21 @@ pub fn slugify_memory_name(raw: str) -> str {
     slugify_clean(raw[start..end])
 }
 
+/// The slug for a new entry. The TS slug keeps only ASCII letters and digits, so every name in Japanese, Greek or Arabic
+/// becomes `memory`, which is taken by the index. Those get one of their own.
+pub fn slug_for_name(raw: str) -> str {
+    let slug = slugify_memory_name(raw)
+    let name = raw.trim()
+    if slug != "memory" || name.is_empty() { return slug }
+    let has_other = false
+    for b in std.bytes.of_str(name) {
+        if letter_or_digit(b) { return slug }
+        has_other = has_other || b >= 128
+    }
+    if !has_other { return slug }
+    "memory-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(name)))[0..12]}"
+}
+
 priv fn slugify_clean(raw: str) -> str {
     // ECMAScript lowercase maps the Kelvin sign to k and I-with-dot to i followed by a
     // combining dot. Every other non-ASCII result maps to the same dash.

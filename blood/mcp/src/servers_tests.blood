@@ -129,6 +129,11 @@ test "servers that don't work" {
         assert load_tools(setup, "s1")?.errors == l.errors && count_in(log_of(base, "broken"), "x") == 1
         forget_server("broken")
         assert load_tools(setup, "s1")?.errors.len() == 1 && count_in(log_of(base, "broken"), "x") == 2
+        // A check that went well asks for a new try, and leaves the servers that run alone.
+        retry_server("one")
+        retry_server("broken")
+        assert load_tools(setup, "s1")?.errors.len() == 1 && count_in(log_of(base, "broken"), "x") == 3
+        assert count_in(log_of(base, "one"), "start") == 1
         broken.required = .Some(true)
         add_server(setup, broken)?
         let said = try load_tools(setup, "s1")
@@ -158,5 +163,40 @@ test "the check in the settings" {
         let slow = check_within(setup, mcp_core.Wanted { name: "mute" }, "s1", 1_000)?
         assert !slow.ok && slow.message == "Timed out after 1s while validating MCP server." && slow.mode is .Error
         assert (try check_server(setup, mcp_core.Wanted { name: "none" }, "s1")) is .Err(_)
+    }
+}
+
+test "a server that keeps failing, or takes long to, is asked less and less often" {
+    let s = Slot { id: 0, key: "", workspace: "", server: "", begun_ns: 5, failed_ns: 5 }
+    let pauses: Vec<u64> = []
+    for n in [1u64, 2, 3, 6, 100] {
+        s.fails = n
+        pauses.push(s.pause() / 1_000_000_000)
+    }
+    assert pauses == [30, 60, 120, 960, 1800]
+    s.fails = 1
+    s.failed_ns = 20_000_000_005
+    assert s.pause() / 1_000_000_000 == 600
+}
+
+test "a server that is switched off ends at once" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost, KeptServers } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        let one = script_server(base, "one", "legacy")?
+        add_server(setup, one)?
+        add_server(setup, script_server(base, "two", "legacy")?)?
+        assert load_tools(setup, "s1")?.tools.len() == 6
+        add_server(setup, protocol.McpServerInput { enabled: .Some(false), ..one.clone() })?
+        end_unwanted(setup)
+        let left: u64 = 0
+        Servers.all_of(config.canonicalize(setup.dirs.working)).drain_with { move c =>
+            left += 1
+            let_go(move c)
+        }
+        assert left == 1
     }
 }

@@ -163,6 +163,13 @@ priv fn State.save_server(mut s: State) {
     match server_config(s.pages,d) {
         .Err(reason) => s.pages.servers.fault = move reason
         .Ok(config) => {
+            // The server would replace the other one, and give this one its saved key.
+            let name = s.pages.text("server name").trim()
+            let place = if d.folder { "workspace" } else { "user" }
+            if name != d.old && s.pages.servers.list.view_of().any(|c| c.name == name && c.source == place) {
+                s.pages.servers.fault = "A connector with this name exists already."
+                return
+            }
             let fields: Vec<(str,std.json.Value)> = [("source",loose.text(if d.folder { "workspace" } else { "user" })),("server",move config)]
             if d.old != "" && d.old != s.pages.text("server name").trim() { fields.push(("previousName",loose.text(d.old))) }
             s.pages.servers.fault = ""
@@ -425,4 +432,20 @@ test "editing a connector keeps what the form does not show and sends no list fi
     assert s.pages.ask is .Server && s.pages.servers.fault.contains("read-only")
     s.act(.Set(.Ask(.Nothing)))
     assert s.pages.text("secret server headers") == ""
+}
+
+test "a new connector does not take the place of one with the same name" {
+    let s = State { link: .Open, root: "/Work" }
+    s.pages.servers.adopt(std.json.Value.parse(r#"{"servers":[{"name":"docs","source":"user","inherited":true,"authMode":"none","authMessage":"","enabled":true,
+        "transport":{"type":"http","url":"https://docs.example/mcp"}}],"files":[]}"#)?)
+    s.act(.Set(.Server(.Edit(0))))
+    s.act(.Set(.Server(.Save)))
+    assert s.effects.len() == 1
+    let new = State { link: .Open, root: "/Work" }
+    new.pages.servers.list = s.pages.servers.list.clone()
+    new.act(.Set(.Server(.New)))
+    new.pages.reset_text("server name","docs")
+    new.pages.reset_text("server url","https://other.example/mcp")
+    new.act(.Set(.Server(.Save)))
+    assert new.effects.is_empty() && new.pages.servers.fault != ""
 }

@@ -179,7 +179,7 @@ pub fn set_child_closed(home: Home, ids: protocol.ThreadIdAgentIdParams, close: 
 }
 
 /// An unacknowledged tool may already have run. Like root recovery, never replay its prompt.
-pub fn recover_children(home: Home) needs { Disk } fails { protocol.Fault } {
+pub fn recover_children(home: Home) -> u64 needs { Disk } fails { protocol.Fault } {
     let db = agent_db(home)?
     defer storage.SessionDb.close(move db)
     // One pool holds at most 64 live claims. Scan owners rather than loading every root
@@ -209,14 +209,18 @@ pub fn recover_children(home: Home) needs { Disk } fails { protocol.Fault } {
         }
         ids
     }) catch { _ => fail busy() }
-    if claims.len() > 1024 { fail invalid("Too many unowned child sessions to recover in one workspace.") }
+    let failed: u64 = 0
     for (parent,id) in claims {
-        let row = child_by_id(home,mut db,parent,id)?
-        let .Some(history) = turn_history(row.data) else { continue }
-        if history.active() {
-            let state = row.data.clone()
-            state.execution_state = .Some(.Interrupted)
-            finish(mut db,row,move state,move history,"interrupted")?
-        }
+        if (try close_child(home,mut db,parent,id)).is_err() { failed += 1 }
     }
+    failed
+}
+
+priv fn close_child(home: Home, mut db: storage.SessionDb, parent: str, id: str) needs { Disk } fails { protocol.Fault } {
+    let row = child_by_id(home,mut db,parent,id)?
+    let .Some(history) = turn_history(row.data) else { return }
+    if !history.active() { return }
+    let state = row.data.clone()
+    state.execution_state = .Some(.Interrupted)
+    finish(mut db,row,move state,move history,"interrupted")?
 }

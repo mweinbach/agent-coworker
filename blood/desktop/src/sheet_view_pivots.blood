@@ -726,8 +726,7 @@ priv fn pivot_fields(s: State, mut v: ui.View<Msg>, p: Paint) {
         caption(mut v,"title",pivot.name,p.text,14.0,1,true)
         if !g.read_only {
             if pivot.why_only_excel(cache).is_none() { glyph(mut v,p,"refresh","rotate-cw","Refresh",false,.Sheet(.Pivot(.Refresh))) }
-            glyph(mut v,p,"more","ellipsis","More",s.popup.key == "sheet-pivot-more",.Popup(.Close))
-            opens_popup(mut v) { at => Popup { key: "sheet-pivot-more", at, items: more_items(g,at), width: PIVOT_MENU, right: true } }
+            glyph_popup(mut v,p,"more","ellipsis","More",s.popup.key == "sheet-pivot-more") { at => Popup { key: "sheet-pivot-more", at, items: more_items(g,at), width: PIVOT_MENU, right: true } }
         }
         glyph(mut v,p,"close","x","Hide",false,.Sheet(.Pivot(.Hide)))
     }
@@ -750,8 +749,7 @@ priv fn pivot_list(s: State, mut v: ui.View<Msg>, p: Paint, pivot: sheet_model.P
             caption(mut v,"name",list.name(),p.text,14.0,1,true)
             if usable {
                 let key = "sheet-pivot-add-${list.key()}"
-                glyph(mut v,p,"add","plus","Add to ${list.key()}",s.popup.key == key,.Popup(.Close))
-                opens_popup(mut v) { at => Popup { key: key.clone(), at, items: add_items(g,list), width: PIVOT_MENU, right: true } }
+                glyph_popup(mut v,p,"add","plus","Add to ${list.key()}",s.popup.key == key) { at => Popup { key: key.clone(), at, items: add_items(g,list), width: PIVOT_MENU, right: true } }
             }
         }
         let names = pivot_names(pivot,cache,list)

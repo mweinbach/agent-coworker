@@ -29,6 +29,7 @@ pub fn report_text(report: sheet_edit.EditReport, notes: [str]) -> str {
         }
     }
     for note in report.notes { out.push("\nNote: $note") }
-    for note in notes { out.push("\nNote: $note") }
+    // What the editor says can be in both lists.
+    for note in notes { if !report.notes.contains(note) { out.push("\nNote: $note") } }
     out
 }

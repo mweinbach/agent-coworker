@@ -205,6 +205,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let projector = fork { show_worker(show_asks,show_frames) }
         while !d.main.quit && d.main.reconnect {
             d.main.reconnect = false
+            d.main.restart_due = false
             d.main.restart_pdf()
             d.main.link = .Starting
             let worker = client.Worker.new()
@@ -215,7 +216,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             startup.downloads = true
             let options = client.Options {
                 dir: d.main.root.clone(), name: "cowork-desktop", home: d.main.home.clone(),
-                server: d.main.server.clone(), mobile_host: phone.clone(), startup, yolo: d.main.pages.options.yolo,
+                server: d.main.server.clone(), mobile_host: phone.clone(), startup, yolo: d.main.pages.options.yolo, workflows: d.main.flag("workflows"),
                 relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
             }
             let inputs = std.sync.Channel.new<WorkerInput>(2)
@@ -321,7 +322,10 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     if s.sheet.next_focus(slot.session.scene) is .Some(key) { slot.session.scene.input_with(mut s,.Focus { id: key },draw,on_scene); dirty = true }
     if s.chrome.scale != s.chrome.scale_now {
         s.chrome.scale_now = s.chrome.scale
+        // Outside of macOS the window grows and shrinks along with what is in it, so it gets its size back.
+        let before = if std.os.macos() { .None } else { native_shell.System.frame(id) }
         let _ = slot.sh.set_ui_scale(s.chrome.scale.to_u64())
+        if before is .Some((at,state)) && state == .Normal { let _ = native_shell.System.place(id,at,false) }
         dirty = true
     }
     if s.chrome.still != s.pages.options.still {
@@ -346,6 +350,7 @@ fn State.look_around(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
     let dirty = s.tick(now)
     if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
     if s.settle_ask() { dirty = true }
+    if s.restart_if_due() { dirty = true }
     if s.outside_turn(std.sys.Clock.now()/1_000_000) { dirty = true }
     let running = s.running.clone()
     if s.feed.tick(now,running) { dirty = true }

@@ -280,7 +280,7 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
             caption(mut v,"label",m.label,ink,14.0,0,true)
             if m.detail != "" { caption(mut v,"detail",m.detail,p.dim,12.0,0,true) }
         }
-        if m.keys != "" { caption(mut v,"keys",m.keys,p.faint,12.0,0,false) }
+        if m.keys != "" { caption(mut v,"keys",chord(m.keys),p.faint,12.0,0,false) }
         if m.checked { symbol(mut v,"check","check",16.0,p.text) }
         if m.leads || !m.more.is_empty() { symbol(mut v,"more","chevron-right",14.0,p.dim) }
     }
@@ -435,4 +435,9 @@ fn dialog(mut v: ui.View<Msg>, p: Paint, key: str, title: str, width: f32, close
             takes_marks(mut v)
         }
     }
+}
+
+test "menus write the keys the way the system does" {
+    assert chord("⌘⇧V") == if std.os.macos() { "⌘⇧V" } else { "Ctrl+Shift+V" }
+    assert chord(chord("⌥⌘F")) == chord("⌥⌘F") && chord("R") == "R"
 }

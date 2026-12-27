@@ -164,6 +164,7 @@ fn State.chrome_action(mut s: State, move action: ChromeAction) {
         .AsksOnly => s.chrome.asks_only = !s.chrome.asks_only
         .Fold(name) => {
             if s.chrome.folded.contains(name) { let _ = s.chrome.folded.remove(name) } else { s.chrome.folded.insert(name.clone(),true) }
+            s.effects.push(.Remember)
         }
         .Rename(id) => if s.chat_at(id) is .Some(at) {
             s.chrome.renaming = id.clone()

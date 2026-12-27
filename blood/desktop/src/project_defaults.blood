@@ -130,7 +130,7 @@ fn State.defaults_result(mut s: State, r: Pending, reply: std.json.Value) {
     if r.method == FOLDER_SET {
         s.defaults.saving -= std.num.min(s.defaults.saving,1)
         if s.defaults.saving > 0 { return }
-        if s.defaults.restart { s.defaults.restart = false; s.act(.Reconnect); return }
+        if s.defaults.restart { s.defaults.restart = false; s.restart_when_quiet(); return }
         s.read_defaults()
         return
     }
@@ -162,6 +162,7 @@ fn State.fill_forms(mut s: State) {
 /// Why the settings of the folder cannot be changed now, above a page that needs them.
 fn defaults_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
     let d = s.defaults
+    if s.restart_due { notice(mut v,p,"restart-due",.Warning,"A chat is still working with the settings it started with. The server restarts with your changes when it finishes.") { mut v => nothing(mut v) }; spacer(mut v,"below-due",20.0) }
     if d.problem != "" { notice(mut v,p,"defaults-problem",.Bad,d.problem) { mut v => press(mut v,p,"again","","Retry",.Soft,s.link == .Open,.Set(.ReadDefaults)) }; spacer(mut v,"below-problem",20.0) }
 }
 

@@ -65,6 +65,8 @@ struct State {
     popup: Popup = Popup {},
     chrome: Chrome = Chrome {},
     files_open: bool = false,
+    /// The server has to start again for a setting, once no chat works.
+    restart_due: bool = false,
     show_archived: bool = false,
     error: str = "",
     info: str = "",
@@ -406,7 +408,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Latest => { s.feed.follow = true; s.feed.settle() }
         .ToggleDetails => s.feed.expanded = !s.feed.expanded
         .OpenUrl(url) => if safe_link(url) { if s.screen is .Chat | .Preview { s.open_sheet(.Link(url)) } else { s.effects.push(.OpenUrl(url)) } }
-        .Sidebar => s.side = !s.side
+        .Sidebar => { s.side = !s.side; if s.mode == .Main { s.effects.push(.Remember) } }
         .Drawer => s.drawer = !s.drawer
         .StepResult(forward) => s.step_hit(forward)
         .ChooseResult(position) => s.take_hit(position)

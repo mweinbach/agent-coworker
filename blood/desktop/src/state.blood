@@ -326,7 +326,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
         return
     }
     let copied = s.chat.copied.clone()
-    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
+    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish) | .New
     let looks = msg is .Chat(.Look(.Open(_,_),_))
     let (renaming,sheet) = (s.chrome.renaming.clone(),s.sheet_field())
     s.act(move msg)

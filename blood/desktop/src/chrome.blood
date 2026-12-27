@@ -64,6 +64,8 @@ struct Chrome {
     /// A small window to open, and quick chat to open once the server is there.
     opening: Option<(Mode,str)> = .None,
     then_quick: bool = false,
+    /// The message box still has to take the cursor, once it is there. The number counts the tries.
+    write_first: Option<u64> = .Some(0),
     /// Chats that were deleted since the small windows last looked.
     gone: Vec<str> = [],
 }

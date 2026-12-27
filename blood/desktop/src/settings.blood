@@ -28,7 +28,14 @@ priv fn settings_body(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
             v.space()
             if !compact { page_actions(s,mut v,p) }
         }
-        v.scroll("content",ui.Box { h: .Fill }) { mut v =>
+        // Above the page, so that it is seen from further down too, and the page stays where it is.
+        if s.has_banner() {
+            v.row("news",ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 4.0, bottom: 8.0 } }) { mut v =>
+                v.col("column",ui.Box { max_w: 1040.0 }) { mut v => banner(s,mut v,p) }
+            }
+        }
+        // A name for each page, so that each starts at its top.
+        v.scroll("content-${section_title(page)}",ui.Box { h: .Fill }) { mut v =>
             v.row("middle",ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 16.0, bottom: 28.0 } }) { mut v =>
                 v.col("column",ui.Box { max_w: 1040.0 }) { mut v =>
                     page_intro(s,mut v,p)
@@ -46,7 +53,6 @@ fn page_intro(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.col("intro",ui.Box { gap: 8.0, pad: ui.Insets { bottom: 24.0 } }) { mut v =>
         page_text(mut v,"about",section_about(s.settings_page()),p.dim)
         if compact && has_actions(s) { v.row("actions",ui.Box { gap: 8.0, align: .Center }) { mut v => page_actions(s,mut v,p) } }
-        banner(s,mut v,p)
     }
 }
 

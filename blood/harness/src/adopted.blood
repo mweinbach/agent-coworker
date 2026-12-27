@@ -4,7 +4,7 @@
 namespace harness
 
 /// Whether Blood wrote a list of turns. One that doesn't decode is damaged, and must not be replaced.
-priv fn has_turns(data: storage.SessionData) -> bool {
+fn has_turns(data: storage.SessionData) -> bool {
     data.provider_state is .Some(v) && loose.member(v,"harnessTurns").is_some()
 }
 
@@ -14,31 +14,48 @@ fn history_of(home: Home, mut db: storage.SessionDb, row: storage.SessionRecord)
     if has_turns(row.data) { fail invalid("This chat's saved history is damaged.") }
     if (row.data.execution_state ?? .Completed).needs_owner() { fail invalid("Another program still has a turn in this chat.") }
     let (history,_) = plain_history(row.data.messages,row.data.updated_at)?
-    if journaled_turns(mut db,row.session_id)? is .Some(turns) { history.turns = turns }
+    if journaled_turns(mut db,row)? is .Some(turns) { history.turns = turns }
     history.max_steps = .Some(home.max_steps)
     history.tool_calling = home.tool_calling
     history
 }
 
 /// `.None` if the journal is damaged, empty or too long for the list of turns.
-priv fn journaled_turns(mut db: storage.SessionDb, id: str) -> Option<Vec<protocol.Turn>> needs { std.sys.Fs } fails { protocol.Fault } {
+priv fn journaled_turns(mut db: storage.SessionDb, row: storage.SessionRecord) -> Option<Vec<protocol.Turn>> needs { std.sys.Fs } fails { protocol.Fault } {
+    let id = row.session_id
     let tail = db.journal_tail(id) catch { _ => fail busy() }
     if tail == 0 { return .None }
     let log = protocol.TurnLog.new()
     if !window(mut db,id,0,tail,mut log,false)?.health.trusted { return .None }
-    let turns = log.turns()
-    // The first turns may be from before the journal, and one has to leave room for more.
+    let turns = with_older(row.data,log.turns())
+    // One has to leave room for more.
     if turns.is_empty() || turns.len() > 1000 { return .None }
     let seen = std.BTreeSet.new<str>()
     let bytes: u64 = 0
-    for t in mut turns {
+    for t in turns {
         if !seen.insert(t.id.clone()) { return .None }
-        // The program that ran it is gone.
-        if !(t.status is "completed" | "failed" | "interrupted") { t.status = "interrupted" }
         bytes += wire.encode<protocol.Turn>(t).len()
         if bytes > 8_388_608 { return .None }
     }
     .Some(turns)
+}
+
+/// The turns from the journal. The first ones may be from before there was one: those come from the messages, one for
+/// each message of the user.
+fn with_older(data: storage.SessionData, move journal: Vec<protocol.Turn>) -> Vec<protocol.Turn> {
+    let older = message_turns(data)
+    if journal.is_empty() { return older }
+    let asked: u64 = 0
+    // The program that ran it is gone, unless the chat says otherwise.
+    let is_over = !(data.execution_state ?? .Completed).needs_owner()
+    for t in journal { asked += t.items.filter({ i => i is .UserMessage }).len() }
+    for t in mut journal {
+        if is_over && !(t.status is "completed" | "failed" | "interrupted") { t.status = "interrupted" }
+    }
+    if asked >= older.len() { return move journal }
+    let all = older.slice(0,older.len()-asked)
+    for t in journal { all.push(t.clone()) }
+    all
 }
 
 /// What a chat without a list of turns shows when the journal can't.
@@ -90,6 +107,58 @@ test "a chat made by the Rust app opens, takes another turn and keeps its messag
             let _ = route(home,.SessionModelSet(protocol.SessionModelSetParams { thread_id: rust_chat(home,state)?, provider: .None, model: "local" }))?
         }
     }
+}
+
+test "a chat made by the Rust app shows its tool calls and how its turns ended" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-adopted-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let id = rust_chat(home,.None)?
+        // As in a journal that the Rust server wrote, the cost and the owner of a turn included.
+        let lines = [
+            ("thread/started",r#"{"thread":{"id":"ID"}}"#),
+            ("internal/turnOwner",r#"{"ownerPid":11796}"#),
+            ("turn/started",r#"{"threadId":"ID","turn":{"id":"t1","status":"inProgress","items":[]}}"#),
+            ("item/completed",r#"{"threadId":"ID","turnId":"t1","item":{"type":"userMessage","id":"u1","content":[{"type":"text","text":"Look"}]}}"#),
+            ("item/completed",r#"{"threadId":"ID","turnId":"t1","item":{"type":"toolCall","id":"c1","toolName":"bash","state":"output-available","result":{"stdout":"in the box"}}}"#),
+            ("cowork/session/turnUsage",r#"{"type":"turn_usage","sessionId":"ID","turnId":"t1"}"#),
+            ("turn/completed",r#"{"threadId":"ID","turn":{"id":"t1","status":"failed"}}"#),
+            ("turn/started",r#"{"threadId":"ID","turn":{"id":"t2","status":"inProgress","items":[]}}"#),
+        ]
+        {
+            let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
+            defer storage.SessionDb.close(move db)
+            for (method,raw) in lines {
+                let _ = db.append_journal([entry(id,if raw.contains("t2") { "t2" } else { "t1" },method,std.json.Value.parse(raw.replace("ID",id))?,config.now_iso())])?
+            }
+        }
+        let read = protocol.ThreadReadParams { thread_id: id.clone(), include_turns: .Some(true) }
+        let .ThreadRead(shown) = route(home,.ThreadRead(read.clone()))? else { assert false; return }
+        assert shown.replay_health is .Some(h) && h.trusted
+        assert shown.thread.turns is .Some(ts) && ts.len() == 2 && ts[0].status == "failed" && ts[0].items.len() == 2 && ts[1].status == "interrupted"
+        let job = reserve(home,protocol.TurnStartParams {
+            thread_id: id.clone(), input: .Text("Go on"), client_message_id: .None, references: .None, retry: .None, tools: .None,
+        })?
+        save(home,job,Finished { messages: [], text: "Done.", success: true })?
+        let .ThreadRead(after) = route(home,.ThreadRead(read))? else { assert false; return }
+        assert after.thread.turns is .Some(ts) && ts.len() == 3 && wire.encode<protocol.Turn>(ts[0]).contains("in the box")
+        let page = since(home,id,0)?
+        assert page.health.trusted && !std.text.join(page.frames,"").contains("ownerPid")
+    }
+}
+
+test "turns from before the journal come from the messages" {
+    let now = "2026-12-27T00:00:00.000Z"
+    let data = storage.SessionData {
+        provider: .Openai, model: "local", title: "Old", working_directory: "/w", created_at: now.clone(), updated_at: now.clone(),
+        messages: [
+            rust_line(now,"m1",true,"One"), rust_line(now,"m2",false,"First."), rust_line(now,"m3",true,"Two"), rust_line(now,"m4",false,"Second."),
+        ],
+    }
+    let said = protocol.TurnItem.UserMessage { id: "u", content: [], client_message_id: .None, steer_request_id: .None, annotations: .None }
+    let turns = with_older(data,[protocol.Turn { id: "t2", status: "completed", items: [said] }])
+    assert turns.len() == 2 && turns[1].id == "t2" && wire.encode<protocol.Turn>(turns[0]).contains("First.")
 }
 
 test "a damaged list of turns is never replaced by one made from the messages" {

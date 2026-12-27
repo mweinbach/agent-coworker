@@ -208,12 +208,21 @@ priv fn starter_picker(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
     }
 }
 
+/// The height below the composer while the user writes, which is that of the cards that were there.
+fn State.starters_room(s: State, compact: bool) -> f32 {
+    let row: f32 = if compact { 40.0 } else { 60.0 }
+    let gap: f32 = if compact { 8.0 } else { 10.0 }
+    2.0*row+gap+if has_project(s) { 30.0+gap } else { 0.0 }
+}
+
 priv fn starters(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: f32) {
     let row_h: f32 = if compact { 40.0 } else { 60.0 }
     let gap: f32 = if compact { 8.0 } else { 10.0 }
     if s.has_draft_content() || !s.attachments.is_empty() || !s.references.is_empty() {
-        let reserved = 2.0*row_h+gap + if has_project(s) { 30.0+gap } else { 0.0 }
-        spacer(mut v,"suggestions-gap",reserved)
+        let found = s.suggestions().len()
+        let room = s.starters_room(compact)
+        let between: f32 = if compact { 12.0 } else { 18.0 }
+        spacer(mut v,"suggestions-gap",if found == 0 { room } else { std.num.max(0.0,room-between-suggestions_height(found,room-between)) })
         return
     }
     let hints = landing_hints(s)

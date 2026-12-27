@@ -134,7 +134,7 @@ fn State.toast(mut s: State, move t: Toast) {
     s.chrome.toasts.push(move t)
 }
 
-priv fn State.close_toast(mut s: State, key: str) {
+fn State.close_toast(mut s: State, key: str) {
     for i in 0..s.chrome.toasts.len() { if s.chrome.toasts[i].key == key { let _ = s.chrome.toasts.try_remove(i); return } }
 }
 
@@ -250,7 +250,7 @@ fn State.foot_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let foot: f32 = 0.0
     if scene.rect_of(shell) is .Some(all) {
         // The question goes last: in a low window it may leave too little room above itself.
-        for name in ["composer","plan","decision"] {
+        for name in ["composer","banner-usage","banner-steer","banner-unsent","plan","decision"] {
             if scene.rect_of(chat.child(name)) is .Some(r) && all.y+all.h-r.y <= 0.7*all.h { foot = std.num.max(foot,all.y+all.h-r.y) }
         }
     }

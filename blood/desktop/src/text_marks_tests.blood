@@ -20,7 +20,8 @@ priv fn MarkRig.settle(mut r: MarkRig) {
         // Rows are measured as they are drawn, so a long chat takes a few drawings to come to rest.
         let moves = r.s.keep_marks(r.w)
         if moves { r.w.invalidate() }
-        if !r.s.follow_mouse(mut r.w) && !moves { return }
+        let follows = r.s.follow_mouse(mut r.w)
+        if !r.s.tend_draft(mut r.w) && !follows && !moves { return }
     }
 }
 
@@ -192,4 +193,75 @@ test "the mouse selects words among the steps of a long chat, and the names of s
     r.input([.Move { x: name.x+2.0, y: name.y+name.h/2.0 },.Down { x: name.x+2.0, y: name.y+name.h/2.0 }])
     r.input([.Move { x: name.x+50.0, y: name.y+name.h/2.0 }])
     assert r.s.marked_words(r.w) == ""
+}
+
+test "a long line of the message wraps in its box, and the mouse selects over the lines that show" {
+    let s = fixture("chat-demo")
+    let r = mark_rig(move s)
+    r.settle()
+    let body = "Please read the whole report and write down what stands out to you, ".repeat(5)
+    r.s.act(.Compose(body.clone()))
+    r.settle()
+    r.settle()
+    let starts = r.s.draft_starts(body)
+    assert starts.len() > 2 && r.s.draft_text() == body && r.s.following_lines == ""
+    assert !r.s.previous_lines.ends_with("\n") && r.s.previous_lines.len() == starts[starts.len()-1]
+    let field = r.rect(composer_key(false))
+    let left = field.x+DRAFT_SIDE
+    let y = field.y+11.0
+    // From the start of the line above to the start of the last one.
+    r.drag((left-3.0,y-DRAFT_LINE),(left-3.0,y))
+    assert r.s.draft_marks() == .Some((starts[starts.len()-2],starts[starts.len()-1]))
+    r.input([.Key { key: .Backspace, mods: ui.Mods {} }])
+    assert r.s.draft_text().len() == body.len()-(starts[starts.len()-1]-starts[starts.len()-2])
+    r.s.undo_draft(false)
+    assert r.s.draft_text() == body
+}
+
+test "the keyboard stays with the composer when the first message moves it" {
+    let s = fixture("default")
+    s.act(.New)
+    let r = mark_rig(move s)
+    r.settle()
+    let field = r.rect(composer_key(true))
+    r.drag((field.x+20.0,field.y+11.0),(field.x+20.0,field.y+11.0))
+    assert r.w.focused() == composer_key(true)
+    r.s.active = "new"
+    r.s.feed.record("t","u",.User,"","Hello","",true)
+    r.w.invalidate()
+    r.settle()
+    r.w.invalidate()
+    r.settle()
+    assert r.w.focused() == composer_key(false)
+}
+
+test "a chat that works goes to the top of the list, below the pinned ones, and a lost message returns to its box" {
+    let s = fixture("chat-demo")
+    s.chats = [Chat { id: "p", pinned: true },Chat { id: "a" },Chat { id: "b" }]
+    s.active = "a"
+    s.running = ""
+    s.waiting = false
+    s.set_draft("")
+    s.event("turn/started",loose.object([("threadId",loose.text("b")),("turn",loose.object([("id",loose.text("t"))]))]))
+    assert [c.id.clone() for c in s.chats] == ["p","b","a"] && s.chats[1].busy
+    s.event("thread/started",loose.object([("thread",loose.object([("id",loose.text("new"))]))]))
+    assert [c.id.clone() for c in s.chats] == ["p","new","b","a"]
+    s.act(.Compose("A later idea"))
+    s.chat.unsent = .Some(Unsent { text: "Lost", refs: [], reason: "" })
+    s.act(.Select("b"))
+    assert s.active == "b" && s.draft_text() == ""
+    s.act(.Select("a"))
+    assert s.draft_text() == "Lost\n\nA later idea" && s.chat.unsent.is_none()
+}
+
+test "the caret and the letters of a field are in the same place" {
+    let s = fixture("chat-demo")
+    let r = mark_rig(move s)
+    r.settle()
+    r.s.act(.Compose("iiii WWWW iiii"))
+    r.settle()
+    let field = r.rect(composer_key(false))
+    let x = field.x+DRAFT_SIDE+r.w.draft.measure_text("iiii WW",font(15.0,0))
+    r.drag((x+1.0,field.y+11.0),(x+1.0,field.y+11.0))
+    assert r.s.draft.selection.caret == 7
 }

@@ -215,6 +215,8 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     defer config.FileLock.release(move owner)
     storage.sweep_locks(home.root)
     let news = harness.check_first(home) catch { _ => { std.sys.Stdio.eprintln(harness.trouble(home) ?? "Could not open the saved chats in ${home.root}."); return 1 } }
+    let restored = harness.finish_cut_off_restores(home)
+    if restored != "" { news = if news == "" { move restored } else { "$news\n$restored" } }
     if news != "" { std.sys.Stdio.eprintln(news) }
     let unclosed = harness.recover(home) catch { _ => { std.sys.Stdio.eprintln(harness.trouble(home) ?? "Could not read the saved chats."); return 1 } }
     unclosed += harness.recover_children(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved agents."); return 1 } }

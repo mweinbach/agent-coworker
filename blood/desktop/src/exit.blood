@@ -19,8 +19,7 @@ fn State.parked_edits(s: State) -> str {
 }
 
 fn State.unsaved_work(s: State) -> bool {
-    s.pending_file_changes() || s.has_draft_content() || !s.attachments.is_empty()
-        || !s.references.is_empty() || !s.drafts.is_empty()
+    s.pending_file_changes() || s.loses_drafts()
         || s.prompt.is_some() || s.waiting || s.running != "" || s.starting || s.works_away()
 }
 
@@ -35,8 +34,8 @@ fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
         } else if s.works_away() {
             paragraph(mut v,"away",if s.away.len() == 1 { "Another chat is still working. Closing Cowork stops it." } else { "Other chats are still working. Closing Cowork stops them." },q.dim)
         }
-        if s.has_draft_content() || !s.drafts.is_empty() || !s.attachments.is_empty() || !s.references.is_empty() {
-            paragraph(mut v,"draft","Closing this window will discard unsent drafts and attachments.",q.dim)
+        if s.loses_drafts() {
+            paragraph(mut v,"draft",if s.keeps_drafts() { "Pasted or dropped files that you haven't sent will be lost. Unsent text is kept." } else { "Closing this window will discard unsent drafts and attachments." },q.dim)
         }
         if s.error != "" { paragraph(mut v,"problem",s.error,q.danger) }
         if s.info != "" { paragraph(mut v,"result",s.info,q.accent) }

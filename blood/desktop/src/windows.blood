@@ -299,6 +299,7 @@ fn AllWindows.settle(mut d: AllWindows) -> bool {
         if d.small[i].prompt is .Some(q) && q.ticket != d.small[i].chrome.asked { d.small[i].chrome.unseen = false; dirty = true }
         i += 1
     }
+    for id in d.main.chrome.gone.clone() { d.main.forget_draft(id) }
     d.main.chrome.gone.clear()
     dirty
 }

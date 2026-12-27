@@ -197,3 +197,28 @@ test "words that were on the way when a turn stopped stay in the conversation" {
         assert heard.len() == 2 && heard[1].role is .Assistant && wire.encode<inference.Message>(heard[1]).contains("Partial")
     }
 }
+
+test "an answer that could not be saved is saved later, on whatever became of the chat" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-late")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let p = request(home)?
+        let job = reserve(home,p)?
+        let asked = broken_message(job.id,0,.User,"save the file")
+        let answer = broken_message(job.id,1,.Assistant,"Here it is")
+        let done = Finished { messages: [asked,answer], text: "Here it is", success: true, interrupted: false,
+            items: [protocol.TurnItem.AgentMessage { id: "a", text: "Here it is", annotations: .None }] }
+        // Something else changed the chat in the meantime, so the turn can't be saved as it began.
+        let renamed = job.record.data.clone()
+        renamed.title = "Another title"
+        replace_record(home,job,renamed)?
+        assert (try save(home,job,done)).is_err()
+        assert save_late(home,job,done) && save_late(home,job,done)
+        let next = p.clone()
+        next.client_message_id = .Some("next")
+        let after = reserve(home,next)?
+        let heard = after.history()?
+        assert heard.len() == 2 && input_text(heard[1]) == "Here it is" && after.record.data.title == "Another title"
+    }
+}

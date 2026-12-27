@@ -149,6 +149,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.pages.zone = time_zone()
     s.prepare_project(if explicit { folder } else { s.launch_folder(folder) },explicit)
     s.connect_at_launch()
+    s.recall_drafts()
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
     s.live_pages.hosts = native_shell.System.hosts_pages()
@@ -163,7 +164,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     // Folder selection or starting an isolated chat grants a working directory.
     while !d.main.quit && d.main.choosing_first_project {
         r.set_idle_wait_ms(LONGEST_PAUSE)
-        if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } { return 0 }
+        if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } { let _ = d.keep_drafts(0,true); return 0 }
         let actions = std.mem.take(mut d.main.effects)
         for e in move actions {
             if d.main.quit && !(e is .Remember) { continue }
@@ -185,6 +186,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         }
         if provide { drawing_fonts.FontFiles.Nothing } { d.look_after(mut r) } { r.invalidate_all() }
     }
+    if d.main.quit { let _ = d.keep_drafts(0,true) }
     if d.main.root.is_empty() { return 0 }
     d.main.reconnect = true
     let slide_asks = std.sync.Channel.new<SlideTask>(32)
@@ -264,6 +266,8 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                     if dirty { r.invalidate_all() }
                 }
                 lines.drain_with({ move l => end_macros(move l) })
+                // Stopping can take a while, and someone may lose patience with it.
+                if d.main.quit { let _ = d.keep_drafts(0,true) }
                 worker.stop()
                 inputs.close()
                 results.close()
@@ -298,6 +302,7 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
     if d.tend_native(mut r) { dirty = true }
     if std.mem.take(mut d.native.pages_changed) { dirty = true }
     let now = unix_now()
+    if d.keep_drafts(now,false) { dirty = true }
     if d.main.look_after(0,now,mut r) { dirty = true }
     for s in mut d.small { let id = s.chrome.window; if s.look_after(id,now,mut r) { dirty = true } }
     dirty

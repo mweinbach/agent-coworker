@@ -1,0 +1,97 @@
+namespace desktop
+
+priv fn relaunched(home: str) -> State needs { std.sys.Fs } {
+    let s = State { home: home.clone(), root: "/Launch", screen: .Chat }
+    s.recall_drafts()
+    s
+}
+
+test "messages that weren't sent are there after a crash, each in its own chat and window" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let d = AllWindows { main: relaunched(home) }
+        d.main.chats = [Chat { id: "a", title: "A" },Chat { id: "b", title: "B" }]
+        d.main.set_draft("For a new chat\nsecond line")
+        d.main.select("a")
+        d.main.set_draft("For a")
+        d.main.attachments = ["notes.md","held:/picture.png"]
+        d.main.references = [Mention { kind: "skill", name: "slides" }]
+        let small = State { mode: .Thread, root: "/Launch", active: "b", screen: .Chat }
+        small.set_draft("For b, in a window of its own")
+        d.small.push(move small)
+        assert !d.keep_drafts(1,false) && !d.main.kept.failed
+        let file = std.path.join(home,DRAFTS_BASENAME)
+        assert !std.sys.Fs.read_text(file)?.contains("held:/")
+        // Only the owner may read it.
+        if !std.os.windows() { assert std.sys.Fs.stat(file)?.mode % 512 == 384 }
+
+        let next = relaunched(home)
+        assert next.draft_text() == "For a new chat\nsecond line" && next.attachments.is_empty()
+        next.chats = [Chat { id: "a", title: "A" },Chat { id: "b", title: "B" }]
+        next.select("a")
+        assert next.draft_text() == "For a" && next.attachments == ["notes.md"] && next.references.len() == 1
+        next.select("b")
+        assert next.draft_text() == "For b, in a window of its own"
+        next.set_draft("")
+        next.forget_draft("a")
+        next.select("")
+        next.set_draft("")
+        let empty = AllWindows { main: move next }
+        let _ = empty.keep_drafts(1,false)
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+test "closing asks only about messages that it would lose" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let d = AllWindows { main: relaunched(tmp.path()) }
+        d.main.set_draft("Kept")
+        assert !d.main.unsaved_work()
+        d.main.attachments = ["held:/picture.png"]
+        assert d.main.unsaved_work()
+        d.main.attachments.clear()
+        let _ = d.keep_drafts(1,false)
+        // No memory of projects, no messages on the disk.
+        d.main.act(.KeepProjects)
+        assert d.main.unsaved_work()
+        let _ = d.keep_drafts(1,false)
+        assert std.sys.Fs.exists(std.path.join(tmp.path(),DRAFTS_BASENAME))?
+        let _ = d.keep_drafts(2,false)
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(),DRAFTS_BASENAME))?
+    }
+}
+
+test "a home that can't be written says so once and closing asks again" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let d = AllWindows { main: State { home: tmp.join("gone")?, root: "/Launch", screen: .Chat } }
+        d.main.set_draft("Not kept")
+        assert d.keep_drafts(1,false) && d.main.error != "" && d.main.unsaved_work()
+        d.main.error = ""
+        assert !d.keep_drafts(2,false) && d.main.error == ""
+        std.sys.Fs.make_dir_all(d.main.home)?
+        assert !d.keep_drafts(3,false) && !d.main.unsaved_work()
+    }
+}
+
+test "a message from before a project was chosen joins the one that the project had" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let d = AllWindows { main: relaunched(tmp.path()) }
+        d.main.set_draft("Old")
+        let _ = d.keep_drafts(1,true)
+        let s = State { home: tmp.path().clone(), setup: Setup { status: .Completed }, screen: .Chat }
+        s.prepare_project("",false)
+        s.recall_drafts()
+        assert s.draft_text() == ""
+        s.set_draft("New")
+        s.act(.Workspace("/Launch"))
+        assert s.root == "/Launch" && s.draft_text() == "Old\n\nNew"
+    }
+}

@@ -60,6 +60,7 @@ fn State.open_first_project(mut s: State, folder: str, quick: bool) {
     s.error = ""
     s.info = ""
     s.reconnect = true
+    if !quick { s.meet_draft() }
 }
 
 /// The shell can be used before a workspace exists. Keep all server operations

@@ -76,6 +76,24 @@ test "the words of a closed window wait in the drafts of its chat" {
     assert d.main.draft_text() == "In the second chat"
 }
 
+test "the words of a closed window come after those that the chat has" {
+    let d = two_chats()
+    d.main.act(.Select("b"))
+    d.main.set_draft("Written here")
+    d.main.attachments = ["notes.md"]
+    d.open(.Thread,"b")
+    d.small[0].set_draft("Written there")
+    d.small[0].attachments = ["notes.md","plan.md"]
+    d.close(0)
+    assert d.main.draft_text() == "Written here\n\nWritten there" && d.main.attachments == ["notes.md","plan.md"]
+    d.open(.Thread,"b")
+    d.small[0].set_draft("And there")
+    d.main.act(.Select("a"))
+    d.close(0)
+    d.main.act(.Select("b"))
+    assert d.main.draft_text() == "Written here\n\nWritten there\n\nAnd there"
+}
+
 test "a deleted chat leaves its window without one" {
     let d = two_chats()
     d.open(.Thread,"b")

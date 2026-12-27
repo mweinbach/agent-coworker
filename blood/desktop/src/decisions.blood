@@ -63,9 +63,14 @@ priv fn ask_in(v: std.json.Value, at: u64) -> Option<Ask> {
     if ask.secret { return .None }
     let .List { items } = raw else { return .None }
     if items.len() > MAX_CHOICES { return .None }
+    let about: Vec<str> = []
+    if v.get_view("optionDescriptions") is .Some(.List { items: more }) { for i in 0..more.len() { about.push(more[i].as_str() ?? "") } }
     for i in 0..items.len() {
         let label = items[i].as_str() ?? string(items[i],"label")
+        // The server sends the labels alone and what they mean beside them, since other clients read plain labels. A
+        // meaning that can't be shown is left out: the label still says what is picked.
         let detail = string(items[i],"description")
+        if detail == "" && i < about.len() && readable(about[i]) { detail = about[i].clone() }
         if label.len() > 512 || !reviewable_command(label) || !readable(detail) || ask.options.any({ o => o.0 == label }) { return .None }
         ask.options.push((label,detail))
     }
@@ -296,6 +301,15 @@ test "question and choice input cannot silently truncate or change the displayed
         assert s.prompt.is_none()
     }
     assert s.effects.len() == 3
+}
+
+test "a question shows what its choices mean when the server sends that beside the labels" {
+    let s = State { active: "thread", link: .Open }
+    s.receive(r#"{"id":"r","method":"item/tool/requestUserInput","params":{"threadId":"thread","requestId":"r","question":"Which region?",
+        "options":["Europe","Asia","Africa"],"optionDescriptions":["Least traffic","hid\u202eden"]}}"#)
+    let .Some(d) = s.prompt.clone() else { assert false; return }
+    let options = d.asks[0].options
+    assert options[0].0 == "Europe" && options[0].1 == "Least traffic" && options[1].1 == "" && options[2].1 == ""
 }
 
 test "several questions are answered together, with choices, typed words and skips" {

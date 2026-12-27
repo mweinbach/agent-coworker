@@ -929,7 +929,7 @@ function __sanitizeValue(val, depth) {
   if (t !== "object") return null;
   if (__isArray(val)) {
     const arr = [];
-    const n = Math.min(val.length, 256);
+    const n = Math.min(val.length, 1024);
     for (let i = 0; i < n; i++) arr.push(__sanitizeValue(val[i], depth + 1));
     return arr;
   }

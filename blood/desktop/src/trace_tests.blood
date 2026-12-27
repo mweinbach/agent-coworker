@@ -13,10 +13,32 @@ test "neighbouring steps are one group with a sentence, and messages divide them
     let lines: Vec<str> = []
     for i in 0..f.rows.len() { if f.rows[i].is_step() && f.rows[i].head == i { lines.push(f.rows[i].group.sentence.clone()) } }
     assert lines.len() == 5
-    assert lines[0] == "Read 5 files, ran a command, updating plan, 1 failed"
+    assert lines[0] == "Read 5 files, ran a command, tried to update plan, 1 failed"
     assert lines[1] == "Read 2 files, ran 3 commands"
     assert lines[3] == "Edited theme.rs, ran a command"
     assert lines[4] == "Created 2 files, ran a command, edited a file, ran a subagent"
+}
+
+test "a step that failed says what was tried, and changed nothing" {
+    let write = r#"{"id":"w","type":"toolCall","toolName":"write","state":"output-error","args":{"path":"/tmp/outside.txt","content":"a\nb\n"},"error":"Not allowed"}"#
+    let step = step_from(write)
+    assert step.verb() == "Tried to create" && step.object == "outside.txt" && step.added == 0
+    let t = Tally {}
+    t.add(step)
+    assert t.sentence() == "Tried to create outside.txt, 1 failed"
+    t.add(step_from(write.replace("output-error","completed")))
+    assert t.sentence() == "Created 2 files, 1 failed"
+    assert files_line(1,false) == "Change to 1 file" && files_line(1,true) == "1 file changed" && files_line(3,true) == "3 files changed"
+}
+
+test "a question reads as one, asked once or several at a time" {
+    let one = step_from(r#"{"type":"toolCall","toolName":"AskUserQuestion","state":"input-available","args":{"question":"Which region?","options":["Europe"]}}"#)
+    assert one.phrase() == "Waiting for your answer" && one.verb() == "Asking" && one.object == "Which region?"
+    let two = step_from(r#"{"type":"toolCall","toolName":"ask_user_question","state":"completed","args":{"questions":[{"question":"Where?"},{"question":"When?"}]}}"#)
+    assert two.verb() == "Asked" && two.object == "Where? +1 more"
+    let t = Tally {}
+    t.add(two)
+    assert t.sentence() == "Asked a question"
 }
 
 test "steps count the lines of patches, new files and replaced text" {
@@ -29,6 +51,32 @@ test "steps count the lines of patches, new files and replaced text" {
     let edit = r#"{"path":"b.rs","old_string":"one\ntwo\nthree","new_string":"one\n2\nthree\nfour"}"#
     let step = step_from("{\"type\":\"toolCall\",\"toolName\":\"edit_file\",\"state\":\"completed\",\"args\":$edit}")
     assert step.added > 0 && !detail_in(step,edit,"").patch.is_empty()
+}
+
+test "a removed line that starts like the name of a file is still a line" {
+    let step = step_from(r#"{"type":"toolCall","toolName":"apply_patch","state":"completed","args":{"path":"q.sql"},"diff":"--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,3 @@\n--- all orders\n+-- open orders\n++++ b\n-select 1\n same\n--- a/r.sql\n+++ b/r.sql\n@@ -4 +4 @@\n-old\n+new\n"}"#)
+    assert step.added == 3 && step.removed == 3
+    let d = detail_in(step,r#"{"path":"q.sql"}"#,"")
+    assert d.files == 2 && d.patch.len() == 11
+    assert d.patch[2].kind == .Removed && d.patch[2].text == "-- all orders" && d.patch[2].old == 1
+    assert d.patch[4].kind == .Added && d.patch[4].text == "+++ b" && d.patch[4].new == 2
+    assert d.patch[7].kind == .File && d.patch[7].text == "r.sql" && d.patch[9].old == 4
+    // Counts that are wrong lose no lines.
+    let loose_patch = step_from(r#"{"type":"toolCall","toolName":"apply_patch","state":"completed","args":{},"diff":"--- a/a\n+++ b/a\n@@ -1,1 +1,1 @@\n-one\n-two\n+three\n+four\n@@ -9,9 +9,9 @@\n-x\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-y\n+z\n"}"#)
+    assert loose_patch.added == 3 && loose_patch.removed == 4 && detail_in(loose_patch,"","").files == 2
+}
+
+test "a long page of code and a long output show, not an empty frame" {
+    let html = "<p>One line of a page</p>\n".repeat(400)
+    let args = loose.object([("html",loose.text(html))]).encode()
+    let step = step_from("{\"type\":\"toolCall\",\"toolName\":\"html_render\",\"state\":\"completed\",\"args\":$args}")
+    let d = detail_in(step,args,"")
+    // It is too long to colour, so it shows as it is.
+    assert d.code.is_empty() && d.code_text == html.trim()
+    let out = "warming up\n".repeat(2000)
+    let cut = ends_of("${out}the reason\n",8000)
+    assert cut.starts_with("warming up\n") && cut.ends_with("\nthe reason\n") && cut.contains("lines are left out here") && cut.len() < 8200
+    assert ends_of("é".repeat(9000),8000).contains("part of the output is left out") && ends_of("short",8000) == "short"
 }
 
 test "hostile step data stays small and never traps" {

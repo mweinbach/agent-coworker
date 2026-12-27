@@ -38,6 +38,7 @@ fn AllWindows.open(mut d: AllWindows, mode: Mode, chat: str) {
         if s.mode == mode && (mode != .Thread || s.active == chat) {
             if !s.chrome.unseen { d.main.info = if mode == .Quick { "Quick Chat is already open." } else { "This is already open in its own window." } }
             s.chrome.unseen = false
+            s.chrome.write_first = .Some(0)
             s.raise = true
             return
         }
@@ -91,23 +92,32 @@ fn AllWindows.close(mut d: AllWindows, i: u64) {
     let _ = d.small.try_remove(i)
 }
 
+/// The words of a window that closes come after those that its chat already has, so none are lost.
 priv fn AllWindows.keep_draft(mut d: AllWindows, i: u64) {
     let s = d.small[i].clone()
     if !s.has_draft_content() && s.attachments.is_empty() && s.references.is_empty() { return }
+    let from = Draft { text: s.draft_text(), files: s.attachments.clone(), mentions: s.references.clone() }
     let m = d.main
-    let same = m.root == s.root && m.active == s.active
-    if same && !m.has_draft_content() && m.attachments.is_empty() && m.references.is_empty() {
-        d.main.set_draft(s.draft_text())
-        d.main.attachments = s.attachments.clone()
+    if m.root == s.root && m.active == s.active {
+        let all = drafts_joined(Draft { text: m.draft_text(), files: m.attachments.clone(), mentions: m.references.clone() },from)
+        d.main.set_draft(all.text)
         d.main.adopt_held(s)
-        d.main.references = s.references.clone()
+        d.main.attachments = all.files.clone()
+        d.main.references = all.mentions.clone()
         return
     }
     let key = s.draft_key()
-    if !same && !m.drafts.contains(key) {
-        d.main.adopt_held(s)
-        d.main.drafts.insert(key,Draft { text: s.draft_text(), files: s.attachments.clone(), mentions: s.references.clone() })
-    }
+    let all = if m.drafts.get_cloned(key) is .Some(old) { drafts_joined(old,from) } else { from }
+    d.main.adopt_held(s)
+    d.main.drafts.insert(key,move all)
+}
+
+priv fn drafts_joined(first: Draft, then: Draft) -> Draft {
+    let all = first.clone()
+    if then.text.trim_view() != "" && then.text != first.text { all.text = if first.text.trim_view() == "" { then.text.clone() } else { "${first.text}\n\n${then.text}" } }
+    for f in then.files { if !all.files.contains(f) { all.files.push(f.clone()) } }
+    for m in then.mentions { if !all.mentions.contains(m) { all.mentions.push(m.clone()) } }
+    all
 }
 
 /// Shows the chat of a small window in the main one. The small one closes, which brings the main one to the front.

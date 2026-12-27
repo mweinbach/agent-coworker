@@ -38,6 +38,8 @@ pub struct Home {
     pub cwd: str,
     pub root: str,
     pub sandboxed_writes: bool = false,
+    /// What the user's own settings say about commands. The server reads them for each turn. Without them there is no network.
+    pub sandbox: config.Sandbox = config.Sandbox { network: false },
     pub compaction_threshold: Option<u64> = .None,
     pub endpoint: Option<str> = .None,
     pub model: str,

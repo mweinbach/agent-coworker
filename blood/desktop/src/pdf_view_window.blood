@@ -2,7 +2,7 @@
 namespace desktop
 
 /// A changed PDF on its way to the disk.
-struct PdfWrite { doc: u64, path: str, hash: str, bytes: Vec<u8>, edits: u64, overwrites: bool }
+struct PdfWrite { doc: u64, path: str, hash: str, bytes: Vec<u8>, overwrites: bool }
 
 /// Reads how large the pane for the pages is. True if it changed.
 fn State.pdf_measure(mut s: State, w: ui.Scene<Msg>, device: f64) -> bool {
@@ -59,7 +59,7 @@ fn State.write_pdf(mut s: State, w: PdfWrite) needs { std.sys.Fs } {
             s.pdf.doc[0].error = ""
             // Later changes aren't in the file.
             s.pdf.doc[0].changing += 1
-            s.pdf.jobs.push(PdfJob { doc: w.doc, ask: .Saved(w.edits) })
+            s.pdf.jobs.push(PdfJob { doc: w.doc, ask: .Saved })
             s.info = "Saved."
         }
         .Err(FileError { message }) => {
@@ -71,7 +71,7 @@ fn State.write_pdf(mut s: State, w: PdfWrite) needs { std.sys.Fs } {
     s.pdf_status()
 }
 
-const PDF_CONFLICT: str = "This PDF changed on disk since it was opened. Reload to see external edits, or save again to overwrite."
+const PDF_CONFLICT: str = "This PDF changed on disk since it was opened. Reload to see those changes, or overwrite them with yours."
 
 priv fn State.put_pdf(s: State, w: PdfWrite) needs { std.sys.Fs } fails { FileError } {
     let failed = FileError { message: "Could not write this PDF. Your changes are still here." }

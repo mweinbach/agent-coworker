@@ -27,5 +27,6 @@ Package {
         Dep { name: "interop", caps: [.Clock, .Fs, .Random] }
         Dep { name: "office_fixtures", caps: [.Fs] }
         Dep { name: "sheet_files" }
+        Dep { name: "system_fonts", caps: [.Fs] }
     ]
 }

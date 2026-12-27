@@ -105,6 +105,13 @@ priv fn Access.outside(how: Access, ctx: tool_core.Context, path: str) -> tool_c
     tool_core.error("Write to '$path' is blocked: outside writable workspace roots.")
 }
 
+/// Whether the user is asked about a path that no folder of the turn covers. A child agent's own paths and a read-only
+/// session are limits that nobody can lift by answering a question.
+fn Access.can_ask(how: Access, ctx: tool_core.Context) -> bool {
+    how == .Write && ctx.asks_outside && ctx.is_root && !ctx.read_only && ctx.targets.is_empty() && !ctx.strictness.scoped &&
+        ctx.policy is .WorkspaceWrite { .. } | .FullAccess { .. }
+}
+
 priv fn Access.check_names(how: Access, ctx: tool_core.Context, path: str, roots: [str], hidden: [str]) fails { tool_core.Error } {
     let flavor = std.path.host_flavor()
     if path.contains(".cowork-stage-") && config.LexicalPath.parse(path, flavor).names.any({ n => n.starts_with(".cowork-stage-") && n.ends_with(".tmp") }) {
@@ -117,7 +124,7 @@ priv fn Access.check_names(how: Access, ctx: tool_core.Context, path: str, roots
     match config.lexical_verdict(path, roots, flavor) {
         .Inside => {}
         .Special { kind } => fail tool_core.error("Access to ${special_name(kind)} outside the allowed roots is blocked: $path")
-        .Outside => fail how.outside(ctx, path)
+        .Outside => if !how.can_ask(ctx) { fail how.outside(ctx, path) }
     }
 }
 
@@ -226,7 +233,8 @@ pub fn read_path(ctx: tool_core.Context, path: str) -> str needs { std.sys.Fs } 
     authorized(ctx, lexical_path(ctx, path)?, .Read)?
 }
 
-/// For a write. The result is suitable for display. Publish through [[publish]] or [[create]].
+/// For a write. The result is suitable for display. Publish through [[publish]] or [[create]], which ask the user.
+/// With `asks_outside` it can be anywhere, so nothing may change there without `Host.approve_file`.
 pub fn write_path(ctx: tool_core.Context, path: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
     authorized(ctx, lexical_path(ctx, path)?, .Write)?
 }

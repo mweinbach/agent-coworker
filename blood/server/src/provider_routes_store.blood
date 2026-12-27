@@ -6,6 +6,13 @@ priv const MAX_NEW_MODELS: u64 = 256
 priv const MAX_SAVED_MODELS: u64 = 512
 priv const MAX_KEY_BYTES: u64 = 16_384
 
+@derive(Copy)
+priv struct StoreSize { depth: u64, keys: u64, items: u64 }
+
+priv const STORE_SIZE: StoreSize = StoreSize { depth: 6, keys: 64, items: MAX_SAVED_MODELS }
+/// A provider may have more models than anybody saves settings for, and `config` keeps up to 100 options of each.
+priv const LIST_SIZE: StoreSize = StoreSize { depth: 10, keys: 128, items: 8_192 }
+
 fn provider_failed() -> protocol.Fault {
     protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Could not read or update the private provider settings.")
 }
@@ -35,7 +42,7 @@ fn provider_store(home: harness.Home, paths: config.CoworkPaths, cwd: Option<str
         let text = config.read_text_bounded(path, 2_097_152) catch { _ => fail provider_failed() }
         if (try sign_in.check_key(text)).is_err() { fail provider_failed() }
         let value = std.json.Value.parse(text) catch { _ => fail provider_failed() }
-        check_store_size(value, 0)?
+        check_store_size(value, 0, STORE_SIZE)?
     }
 }
 
@@ -48,21 +55,21 @@ priv fn store_file(root: str, path: str, most: u64) -> bool needs { std.sys.Fs }
 
 /// Do this before the Rust-compatible stores decode objects to string-keyed maps. In
 /// particular a file full of repeated ids must not reach the catalog's quadratic merge.
-priv fn check_store_size(value: std.json.Value, depth: u64) fails { protocol.Fault } {
-    if depth > 6 { fail provider_failed() }
+priv fn check_store_size(value: std.json.Value, depth: u64, most: StoreSize) fails { protocol.Fault } {
+    if depth > most.depth { fail provider_failed() }
     match value {
         .Object { keys, values } => {
-            if keys.len() > 64 { fail provider_failed() }
+            if keys.len() > most.keys { fail provider_failed() }
             let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
             for i in 0..keys.len() {
                 if keys[i].len() > 128 || seen.contains(keys[i]) { fail provider_failed() }
                 seen.insert(keys[i].clone(), true)
-                check_store_size(values[i], depth + 1)?
+                check_store_size(values[i], depth + 1, most)?
             }
         }
         .List { items } => {
-            if items.len() > MAX_SAVED_MODELS { fail provider_failed() }
-            for i in 0..items.len() { check_store_size(items[i], depth + 1)? }
+            if items.len() > most.items { fail provider_failed() }
+            for i in 0..items.len() { check_store_size(items[i], depth + 1, most)? }
         }
         .Str { value: s } => if forbidden_key(s) { fail provider_failed() }
         _ => {}
@@ -200,10 +207,17 @@ fn provider_params(method: str, params: Option<std.json.Value>) fails { protocol
 
 /// A discovery cache is another editable file. Bound it before its string maps or the
 /// preference merge see it, including when no request to the provider is planned.
+/// It is only a copy of what the provider says, so one that is damaged goes away. Otherwise it would stop the
+/// models of every provider until somebody found and deleted it.
 fn check_catalog_file(paths: config.CoworkPaths, provider: protocol.ProviderId, scope: Option<str>) needs { std.sys.Fs } fails { protocol.Fault } {
     let file = config.discovery_cache_path(paths, provider, scope)
-    if !store_file(paths.root, file, 4_194_304)? { return }
-    let text = config.read_text_bounded(file, 4_194_304) catch { _ => fail provider_failed() }
-    let value = std.json.Value.parse(text) catch { _ => fail provider_failed() }
-    check_store_size(value, 0)?
+    if !store_file(paths.root, file, std.u64.MAX)? { return }
+    if usable_list(file) { return }
+    if !config.removed(file) { fail provider_failed() }
+}
+
+priv fn usable_list(file: str) -> bool needs { std.sys.Fs } {
+    let text = config.read_text_bounded(file, 4_194_304) catch { std.sys.IoError { .. } => return false }
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    (try check_store_size(value, 0, LIST_SIZE)).is_ok()
 }

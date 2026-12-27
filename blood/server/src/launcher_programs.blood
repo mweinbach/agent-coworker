@@ -14,6 +14,8 @@ fn launcher_env() -> std.sys.EnvMap needs { std.sys.Env } {
         "COWORK_RUNTIME_FULL_VERIFY", "COWORK_RUNTIME_ALLOW_NETWORK", "COWORK_RUNTIME_ARCHIVE_PATH", "COWORK_RUNTIME_DIR",
         config_core.MODELS_DEV_REFRESH_ENV, providers.MODELS_DEV_URL_VARIABLE,
         "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
+        // Where this person's fonts are.
+        "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "FONTCONFIG_FILE", "FONTCONFIG_PATH",
     ] {
         if std.sys.Env.var(name) is .Some(value) { env = runtime_core.with(env, name, value) }
     }

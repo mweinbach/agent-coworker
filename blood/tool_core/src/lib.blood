@@ -27,6 +27,8 @@ pub struct Context {
     pub targets: Vec<str> = [],
     pub read_roots: Vec<str> = [],
     pub read_only: bool = false,
+    /// The file tools may ask the user for a place outside the writable folders. Without it they refuse.
+    pub asks_outside: bool = false,
     pub project: Option<str> = .None,
     pub output: str = "",
     pub uploads: str = "",

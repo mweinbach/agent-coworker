@@ -5,7 +5,7 @@ namespace desktop
 /// The sidebar keeps this many folders, in the order the user gave them.
 const MAX_PROJECTS: u64 = 64
 const PREFS_BASENAME: str = "desktop-preferences.json"
-/// More than the longest profile, 64 folders and the models of every subagent need. A file over it would lose all settings.
+/// More than 64 long folder names, 512 folded ones and the settings that folders share can take.
 const MAX_PREFS: u64 = 4194304
 
 fn State.track_project(mut s: State, path: str) {
@@ -50,6 +50,7 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
     if chat_space_id_ok(quick) { s.chat_space_id = quick }
     s.setup.restore(data)
     s.chrome.restore(get(data,"frame"))
+    if s.mode == .Main { s.side = get(data,"sidebar").as_bool() ?? true }
     s.profile_loaded = true
     true
 }
@@ -60,7 +61,7 @@ priv fn State.preference_body(s: State) -> str {
         for i in 0..std.num.min(MAX_PROJECTS,s.projects.len()) { paths.push(loose.text(s.projects[i])) }
     }
     loose.object([
-        ("setup",s.setup.saved()),("frame",s.chrome.saved()),("options",s.pages.options.saved()),("quickSpace",loose.text(s.chat_space_id)),
+        ("setup",s.setup.saved()),("frame",s.chrome.saved()),("sidebar",loose.flag(s.side)),("options",s.pages.options.saved()),("quickSpace",loose.text(s.chat_space_id)),
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
         ("projects",loose.list(paths)), ("lastProject",loose.text(if s.persist_projects && s.projects.contains(s.last_project) { s.last_project.clone() } else { "" })), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
         ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)), ("efforts",s.picker.saved()),
@@ -77,7 +78,7 @@ fn State.restore_preferences(mut s: State) needs { std.sys.Fs } {
     }
     if loaded is .Some(body) {
         if !s.read_preferences(body) { s.info = "Some local settings could not be read. Using defaults." }
-    }
+    } else if std.sys.Fs.exists(file) ?? false { s.info = "Your local settings could not be read. Using defaults." }
 }
 
 fn State.store_preferences(mut s: State) needs { std.sys.Fs } {
@@ -345,4 +346,19 @@ test "enabling the installed Claude client selects a program without accessing a
     assert s.setup_models.grants.programs[0].1 == "/Example/Installed clients/claude"
     assert s.reconnect && s.setup_models.grants.providers == [.ClaudeSdk] && !s.setup_models.grants.settings
     assert !s.preference_body().contains("Installed clients") && s.pending.is_empty() && s.allowed.programs.len() == 1
+}
+
+test "a hidden sidebar and folded folders are still so after a relaunch, however many there are" {
+    let s = State { root: "/Example" }
+    s.act(.Sidebar)
+    for i in 0..300 { s.act(.Chrome(.Fold("folder /Example/${"long ".repeat(60)}$i"))) }
+    assert s.effects.len() == 301 && s.effects.all(|e| e is .Remember)
+    let body = s.preference_body()
+    assert body.len() > 65536
+    let next = State {}
+    assert next.read_preferences(body)
+    assert !next.side && next.chrome.folded.len() == 300
+    // A small window has no sidebar, and says nothing about the one of the main window.
+    let small = State { mode: .Quick, side: false }
+    assert small.read_preferences(State {}.preference_body()) && !small.side
 }

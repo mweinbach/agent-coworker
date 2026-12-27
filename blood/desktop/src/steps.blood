@@ -447,8 +447,10 @@ priv fn line_counts(kind: StepKind, data: std.json.Value, input: std.json.Value,
     if patch != "" {
         let added: u64 = 0
         let removed: u64 = 0
+        let hunk = HunkRoom {}
         for text in patch.lines() {
-            if text.starts_with("+++") || text.starts_with("---") { continue }
+            if hunk.header(text) { continue }
+            hunk.take(text)
             if text.starts_with("+") { added += 1 } else if text.starts_with("-") { removed += 1 }
         }
         return (added,removed)
@@ -537,7 +539,7 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
         .Command => {
             d.command = shorten(command_in(input),RAW_LIMIT)
             if d.command == "" { d.show_code("JavaScript","javascript",script_in(input)) }
-            d.output = shorten(text_output(output),8000)
+            d.output = ends_of(text_output(output),8000)
             let parts: Vec<str> = []
             let exit = first_of(output,["exitCode","exit_code"])
             if !exit.is_null() && !error { parts.push("Exit code ${exit.as_str() ?? exit.encode()}") }
@@ -559,14 +561,23 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
     d
 }
 
-/// At most this much code is coloured and shown. The copy button has all of it.
-priv const CODE_LIMIT: u64 = 100000
+/// A long output without its middle: what went wrong is mostly in the last lines.
+priv fn ends_of(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let head = text.floor_char_boundary(most/2)
+    let tail = text.len()-most/2
+    while !text.is_char_boundary(tail) { tail += 1 }
+    if (try std.text.rfind(text[..head],"\n")) is .Ok(at) { head = at }
+    if (try text[tail..].find("\n")) is .Ok(at) { tail += at+1 }
+    let left = text[head..tail].lines().len()
+    "${text[..head]}\n… ${if left < 2 { "part of the output is" } else { "$left lines are" }} left out here, the raw JSON has more …\n${text[tail..]}"
+}
 
 priv fn Detail.show_code(mut d: Detail, label: str, language: str, code: str) {
     if code == "" { return }
     d.code_label = label.clone()
     d.code_text = code.clone()
-    d.code = tinted(code[..code.floor_char_boundary(CODE_LIMIT)],language)
+    d.code = tinted(code,language)
 }
 
 /// The start and the end of a long path.
@@ -674,7 +685,7 @@ priv fn pretty(args: str, result: str, error: str) -> str {
 priv const MAX_CHANGE: u64 = 262144
 
 /// A patch shows at most this many lines.
-priv const PATCH_LINES: u64 = 2000
+const PATCH_LINES: u64 = 2000
 
 priv fn Detail.read_patch(mut d: Detail, patch: str, step: Step, input: std.json.Value) {
     if step.change != "" { d.parse_patch(step.change); if !d.patch.is_empty() { return } }
@@ -721,10 +732,19 @@ priv fn Detail.change(mut d: Detail, path: str, v: std.json.Value, first: bool) 
 priv fn Detail.parse_patch(mut d: Detail, patch: str) {
     let old: u64 = 0
     let new: u64 = 0
-    let open = false
+    let hunk = HunkRoom {}
     for text in patch.lines() {
         if d.patch.len() >= PATCH_LINES { return }
-        if (text.starts_with("+++ ") && !open) || text.starts_with("*** Update File: ") || text.starts_with("*** Add File: ") || text.starts_with("*** Delete File: ") {
+        if !hunk.header(text) {
+            hunk.take(text)
+            if d.files == 0 || text.starts_with("\\") { continue }
+            let body = if text == "" { "" } else { text[text.floor_char_boundary(1)..].clone() }
+            if text.starts_with("+") { d.patch.push(PatchLine { kind: .Added, text: move body, new }); new += 1 }
+            else if text.starts_with("-") { d.patch.push(PatchLine { kind: .Removed, text: move body, old }); old += 1 }
+            else { d.patch.push(PatchLine { kind: .Same, text: move body, old, new }); old += 1; new += 1 }
+            continue
+        }
+        if text.starts_with("+++ ") || text.starts_with("*** Update File: ") || text.starts_with("*** Add File: ") || text.starts_with("*** Delete File: ") {
             let path = text[if text.starts_with("+++ ") { 4 } else { (text.find(": ") ?? 0)+2 }..].trim().clone()
             if path.starts_with("b/") { path = path[2..].clone() }
             d.begin_file(path)
@@ -732,22 +752,50 @@ priv fn Detail.parse_patch(mut d: Detail, patch: str) {
             new = 1
             continue
         }
-        if text.starts_with("diff ") || text.starts_with("index ") || text.starts_with("*** ") || (text.starts_with("--- ") && !open) { open = false; continue }
-        if text.starts_with("@@") {
-            open = true
-            old = hunk_start(text,"-") ?? old
-            new = hunk_start(text,"+") ?? new
-            if d.files == 0 { d.begin_file("") }
-            d.patch.push(PatchLine { kind: .Hunk, text: text.clone() })
-            continue
-        }
-        if d.files == 0 || text.starts_with("\\") { continue }
-        if text.starts_with("--- ") && text.len() > 4 { open = false; continue }
-        let body = if text == "" { "" } else { text[text.floor_char_boundary(1)..].clone() }
-        if text.starts_with("+") { d.patch.push(PatchLine { kind: .Added, text: move body, new }); new += 1 }
-        else if text.starts_with("-") { d.patch.push(PatchLine { kind: .Removed, text: move body, old }); old += 1 }
-        else { d.patch.push(PatchLine { kind: .Same, text: move body, old, new }); old += 1; new += 1 }
+        if !text.starts_with("@@") { continue }
+        old = hunk_start(text,"-") ?? old
+        new = hunk_start(text,"+") ?? new
+        if d.files == 0 { d.begin_file("") }
+        d.patch.push(PatchLine { kind: .Hunk, text: text.clone() })
     }
+}
+
+/// How many lines the hunk being read still has. Only that tells a removed line that starts with "-- ", like a comment
+/// in SQL, from the "--- " above the next file.
+@derive(Copy)
+priv struct HunkRoom { old: u64 = 0, new: u64 = 0, counted: bool = false, open: bool = false }
+
+/// Whether a line is about the patch and not a line of a file.
+priv fn HunkRoom.header(mut h: HunkRoom, text: str) -> bool {
+    // The counts of a patch that a model wrote can be wrong, so what can't be a line of a file still ends the hunk.
+    if h.counted && h.old+h.new > 0 && (text == "" || text.starts_with(" ") || text.starts_with("+") || text.starts_with("-") || text.starts_with("\\")) { return false }
+    if text.starts_with("@@") {
+        let (old,new) = (hunk_size(text,"-"),hunk_size(text,"+"))
+        h.counted = old.is_some() && new.is_some()
+        h.old = old ?? 0
+        h.new = new ?? 0
+        h.open = true
+        return true
+    }
+    let names = text.starts_with("diff ") || text.starts_with("index ") || text.starts_with("*** ") || text.starts_with("--- ") || text.starts_with("+++ ")
+    // Without counts, a "+++ " in a hunk is an added line, and a "--- " starts the next file.
+    if names && !(h.open && !h.counted && text.starts_with("+++ ")) { h = HunkRoom {}; return true }
+    false
+}
+
+priv fn HunkRoom.take(mut h: HunkRoom, text: str) {
+    if text.starts_with("\\") { return }
+    if !text.starts_with("+") { h.old = h.old.saturating_sub(1) }
+    if !text.starts_with("-") { h.new = h.new.saturating_sub(1) }
+}
+
+/// The number of lines after a sign in "@@ -12,3 +14 @@".
+priv fn hunk_size(text: str, sign: str) -> Option<u64> {
+    let _ = hunk_start(text,sign)?
+    let at = (text.find(sign) ?? 0)+1
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    if at >= text.len() || text.byte(at) != ',' { return .Some(1) }
+    hunk_start(text[at..],",")
 }
 
 /// The line number after a sign in "@@ -12,3 +14,4 @@".

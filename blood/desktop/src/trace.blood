@@ -257,9 +257,11 @@ fn command_block(s: State, mut v: ui.View<Msg>, p: Paint, command: str, width: f
         let mono = Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.text }
         let mark = v.style(ui.Style { color: .Some(p.dim), font: mono.font() })
         v.text_box("prompt","$$",.Hug,.Hug,mark)
-        let lines = shell_lines(shorten(command,8192))
+        // A script that is too long to colour shows plain.
+        let lines = if command.len() > 8192 { [] } else { shell_lines(command) }
+        if lines.is_empty() || lines.len() > 200 { set_text(mut v,"lines",command,mono,width-46.0); return }
         v.col("lines",ui.Box {}) { mut v =>
-            for i in 0..std.num.min(lines.len(),200) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],mono,width-46.0) } } }
+            for i in 0..lines.len() { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !lines[i].is_empty() { flow(s,mut v,p,"line",lines[i],mono,width-46.0) } } }
         }
     }
 }
@@ -317,8 +319,9 @@ priv fn code_panel(s: State, mut v: ui.View<Msg>, p: Paint, key: str, d: Detail,
         }
         hairline(mut v,"line",p)
         v.col("text",ui.Box { pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
-            if raw { set_text(mut v,"code",d.raw,mono,width-26.0); return }
-            for i in 0..std.num.min(d.code.len(),TINTED_LINES) { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !d.code[i].is_empty() { flow(s,mut v,p,"line",d.code[i],mono,width-26.0) } } }
+            // Code that is too long to colour shows plain.
+            if raw || d.code.is_empty() { set_text(mut v,"code",if raw { d.raw } else { d.code_text },mono,width-26.0); return }
+            for i in 0..d.code.len() { v.col_ix(i,ui.Box { min_h: 19.0 }) { mut v => if !d.code[i].is_empty() { flow(s,mut v,p,"line",d.code[i],mono,width-26.0) } } }
         }
     }
 }
@@ -339,6 +342,7 @@ priv fn change_view(mut v: ui.View<Msg>, p: Paint, d: Detail, split: bool, at: u
             for i in 0..d.patch.len() { patch_row(mut v,p,i,d.patch[i],mono,width-2.0) }
             spacer(mut v,"end",3.0)
         }
+        if d.patch.len() >= PATCH_LINES { words(mut v,"rest","Only the first $PATCH_LINES lines show here.",p.dim) }
     }
 }
 

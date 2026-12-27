@@ -56,24 +56,25 @@ test "a chat is named once, a better name waits for the end of the turn, and the
     }
 }
 
-test "a chat that gets its name at the same moment still takes the next message" {
-    provide { std.sys.Host, tool_files.FileSys, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("cowork-titles")?
+test "a message sent while the chat gets a new name is not lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-name-race")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
-        let .ThreadStart(t) = route(home,.ThreadStart(protocol.ThreadStartParams {
-            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
-        }))? else { assert false; return }
-        let id = t.thread.id
-        for round in 0..6 {
-            let job = scope {
-                let names = fork { for i in 0..4 { let _ = try route(home,.SessionTitleSet(protocol.SessionTitleSetParams { thread_id: id.clone(), title: "Name $round $i" })) } }
-                let got = try reserve(home,title_ask(id,"Next"))
-                let _ = names.join_ok()
-                got
+        for _ in 0..4 {
+            let .ThreadStart(t) = route(home,.ThreadStart(protocol.ThreadStartParams {
+                cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+            }))? else { assert false; return }
+            let id = t.thread.id
+            let started = scope {
+                let naming = fork {
+                    for i in 0..5 { let _ = try route(home,.SessionTitleSet(protocol.SessionTitleSetParams { thread_id: id.clone(), title: "Name $i" })) }
+                }
+                let job = try reserve(home,title_ask(id,"Go on"))
+                naming.join()
+                job
             }
-            assert job.is_ok()
-            save(home,job?,Finished { messages: [], text: "", success: true })?
+            assert started is .Ok(job) && !job.replay
         }
     }
 }

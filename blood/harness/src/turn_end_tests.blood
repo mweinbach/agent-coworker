@@ -40,6 +40,25 @@ test "the last step still gets its tool answers, and the turn says that it reach
     }
 }
 
+test "a model that numbers its calls anew in each step can go on" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-same-id")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let h = scripted_home(tmp.path(),server)
+        std.sys.Fs.write(config.join(h.cwd,"sample.txt"),b"proof from workspace read")?
+        let job = reserve(h,runtime_input(h)?)?
+        let (completion,_) = fixture_step(h,job,[anthropic_response(true),anthropic_response(true),anthropic_response(false)],server)
+        let .Ok(done) = completion else { assert false; return }
+        assert done.result.success && last_error(done.result).is_none()
+        let answered: Vec<str> = []
+        for m in done.result.messages { for b in m.content { if b is .ToolResult { tool_call_id, is_error: false, .. } { answered.push(tool_call_id.clone()) } } }
+        assert answered == ["c_1","c_1_2"]
+        save(h,job,done.result)?
+    }
+}
+
 test "the user reads what the provider said, without the key in it" {
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-provider-error")?

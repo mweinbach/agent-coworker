@@ -116,7 +116,7 @@ fn fragment(html: str, from: Option<std.url.Url>) -> str {
         } else { clean.push(html[open..at]) }
     }
     for choice in choices {
-        if choice.start is .Some(from) { return clean[from..choice.end ?? clean.len()].clone() }
+        if choice.start is .Some(start) { return clean[start..choice.end ?? clean.len()].clone() }
     }
     clean
 }

@@ -3,6 +3,9 @@
 /// short dispatch lock. No writer waits for another socket to drain.
 namespace server
 
+/// As the protocol says. Files come in base64 inside a message.
+const MOST_MESSAGE: u64 = 40 * 1024 * 1024
+
 struct Cursor { thread: str, after: u64, question: Option<str> = .None }
 
 fn suppressed(peer: Peer, method: str) -> bool { peer.muted.any({ name => name == method }) }
@@ -90,9 +93,17 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
     for data in news.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
     peer.heard = news.heard
     peer.busy = news.busy
-    for i in 0..peer.watches.len() {
+    let i: u64 = 0
+    while i < peer.watches.len() {
         let channel = peer.watches[i].clone()
-        let .Ok(page) = try store.since(home,channel.thread,channel.after) else { return false }
+        let .Ok(found) = try store.live(channel.thread,channel.after) else { return false }
+        let .Some(page) = found else {
+            // Somebody deleted this chat. The others on this connection go on.
+            if (try peer.watches.remove(i)).is_err() { return false }
+            if !suppressed(peer,"thread/closed") &&
+                !send_text(c,protocol.announce(.ThreadClosed(protocol.ThreadIdParams { thread_id: channel.thread.clone() }))) { return false }
+            continue
+        }
         if page.health.snapshot_required { return false }
         for data in page.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
         peer.watches[i].after = page.through
@@ -101,6 +112,7 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
             if !send_text(c,prompt.frame) { return false }
             peer.watches[i].question = .Some(prompt.id.clone())
         }
+        i += 1
     }
     peer.seen = news.stamp
     true
@@ -108,11 +120,11 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
 
 fn next_input(mut c: model_http.Caller, mut state: model_http.Messages, home: harness.Home, mut peer: Peer,
     sticky: std.sync.Shared<std.sync.Mutex<Clients>>, mut store: harness.Reader) -> Option<str> needs { Socket, TurnRuntime, LiveEffects } {
-    if peer.watches.is_empty() && peer.agent_owner.is_empty() { return c.next_message(mut state,2_097_152) }
+    if peer.watches.is_empty() && peer.agent_owner.is_empty() { return c.next_message(mut state,MOST_MESSAGE) }
     loop {
         if std.tasks.scope_cancelled() || !flush_agents(c,home,mut peer,sticky) || !flush_live(c,home,mut peer,sticky,mut store) { return .None }
-        match c.poll_message(mut state,2_097_152) {
-            .Idle => std.sys.Clock.sleep(std.time.millis(if peer.busy { 10 } else { 40 }))
+        match c.poll_message(mut state,MOST_MESSAGE) {
+            .Idle => { let _ = c.wait_input(std.sys.Clock.now() + (if peer.busy { 10_000_000 } else { 40_000_000 })) }
             .Closed => return .None
             .Control => {}
             .Text(raw) => return .Some(raw)

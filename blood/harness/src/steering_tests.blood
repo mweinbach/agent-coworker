@@ -1,0 +1,30 @@
+/// What the user sends while a turn runs.
+namespace harness
+
+priv layer Queued(waiting: std.sync.Shared<std.sync.Mutex<Vec<Steering>>>): SteeringInput {
+    fn steering() -> Option<Steering> { waiting.with_mutex { mut all => all.try_remove(0) } }
+}
+
+test "all that the user sent during a step goes into the next one" {
+    provide { std.sys.Host, tool_files.FileSys, KeptFrames } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-steering")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let job = reserve(h,runtime_input(h)?)?
+        let waiting = std.sync.Shared.new_mutex<Vec<Steering>>([
+            Steering { id: "one", message_id: .None, text: "Use blue." }, Steering { id: "two", message_id: .None, text: "No, green." },
+        ])
+        defer std.sync.Shared.release_mutex(move waiting)
+        let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
+        defer std.sync.Shared.release_mutex(move heard)
+        let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(job.record.session_id,job.id) })
+        defer dispose(move sink)
+        let budget: u64 = 1_000_000
+        let messages: Vec<inference.Message> = []
+        provide { Queued(waiting) } {
+            assert accept_steering(h,job,mut budget,mut messages,sink,heard)?
+            assert messages.len() == 2 && messages[0].role is .User && messages[1].role is .User
+            assert !accept_steering(h,job,mut budget,mut messages,sink,heard)? && messages.len() == 2
+        }
+    }
+}

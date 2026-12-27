@@ -18,3 +18,21 @@ test "only the providers with this format have quirks" {
     for id in protocol.ALL_PROVIDERS { if Quirks.of(id) is .Some(_) { speak.push(id) } }
     assert speak.len() == 9
 }
+
+priv fn row(role: inference.Role, content: Vec<inference.ContentBlock>) -> inference.Message {
+    inference.Message { id: "m", role, created_at: "2026-12-02T00:00:01Z", content: content.clone() }
+}
+
+test "a call without a result gets one before the conversation goes on" {
+    let request = inference.StepRequest { model: "m", turn_id: "t1", messages: [
+        row(.User,[.Text { text: "Go" }]),
+        row(.Assistant,[.ToolCall { id: "a", name: "bash" }, .ToolCall { id: "b|item", name: "read" }]),
+        row(.Tool,[.ToolResult { tool_call_id: "a", content: [.Text { text: "done" }] }]),
+        row(.User,[.Text { text: "Go on" }]),
+        row(.Assistant,[.ToolCall { id: "c", name: "read" }]),
+    ] }
+    let .Some(quirks) = Quirks.of(.Lmstudio) else { assert false; return }
+    let sent = loose.items_of(loose.value_at(body(quirks,request,""),"messages") ?? .Null)
+    let seen: Vec<str> = ["${loose.string_at(m,"role") ?? ""} ${loose.string_at(m,"tool_call_id") ?? ""} ${loose.string_at(m,"content") ?? ""}" for m in sent]
+    assert seen == ["user  Go","assistant  ","tool a done","tool b No result provided","user  Go on","assistant  ","tool c No result provided"]
+}

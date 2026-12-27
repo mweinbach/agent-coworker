@@ -48,7 +48,7 @@ priv fn captured(ctx: tool_core.Context, input: str, limit: u64, how: Access) ->
     let path = authorized(ctx, requested, how)?
     if how == .Write && (try std.sys.Fs.lstat(requested)) is .Ok(st) && st.kind is .Symlink {
         // Projects often have links such as CLAUDE.md to AGENTS.md, so say which file to change.
-        if path != requested && std.sys.Fs.exists(path) {
+        if path != requested && (try std.sys.Fs.lstat(path)).is_ok() {
             fail tool_core.error("'$requested' is a symbolic link to '$path'. Change that file instead.")
         }
         fail link_error(requested)

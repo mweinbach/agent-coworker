@@ -32,6 +32,8 @@ pub shareable service Access {
     /// The password for [[TO_OPEN]] didn't open the file, so don't give the same one again without asking.
     fn wrong_password(path: str);
     fn override_restrictions(source: str, destination: str, action: str, reason: str) -> bool;
+    /// Where the fonts of this computer are, so that pages and PDFs look like those in the apps. None for the bundled ones.
+    fn font_places() -> Option<system_fonts.Places>;
 }
 
 /// The purpose of a password that opens a file. A host may keep it for the rest of the turn.
@@ -41,6 +43,7 @@ pub layer NoAccess: Access {
     fn password(_path: str, _purpose: str) -> Option<str> { .None }
     fn wrong_password(_path: str) {}
     fn override_restrictions(_source: str, _destination: str, _action: str, _reason: str) -> bool { false }
+    fn font_places() -> Option<system_fonts.Places> { .None }
 }
 
 pub fn file_name(path: str) -> str { office_files.file_of(path).to_owned() }

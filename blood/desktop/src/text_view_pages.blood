@@ -211,8 +211,8 @@ fn text_context(t: TextPane, x: f32, y: f32) -> Vec<MenuItem> {
 
 /// The commands of the window for the text, whatever has the keyboard. Alone in the window, it takes its own keys too.
 priv fn text_keys(t: TextPane, mut v: ui.View<Msg>, is_alone: bool) {
-    let cmd = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
-    let shifted = if std.os.macos() { ui.Mods { cmd: true, shift: true } } else { ui.Mods { ctrl: true, shift: true } }
+    let cmd = ui.Mods { cmd: true }
+    let shifted = ui.Mods { cmd: true, shift: true }
     v.key(.Char { ch: 'f' },cmd,.Reading(.Find(.Open)))
     if t.find.is_some() { v.key(.Char { ch: 'g' },cmd,.Reading(.Find(.Next))); v.key(.Char { ch: 'g' },shifted,.Reading(.Find(.Previous))) }
     if t.find.is_some() || t.range.is_some() { v.key(.Escape,ui.Mods {},.Reading(.Escape)) }
@@ -225,7 +225,7 @@ priv fn text_keys(t: TextPane, mut v: ui.View<Msg>, is_alone: bool) {
 
 /// What a key does in the text. All others are commands of the window.
 priv fn text_key(t: TextPane, key: ui.KeyIn, m: ui.Mods) -> Option<Msg> {
-    if if std.os.macos() { m.cmd } else { m.ctrl } {
+    if command(m) {
         let .Char { ch } = key else { return .None }
         return match if ch >= 'A' && ch <= 'Z' { ch+32u32 } else { ch } {
             'c' => if t.range.is_some() { .Some(.Reading(.Copy)) } else { .None }

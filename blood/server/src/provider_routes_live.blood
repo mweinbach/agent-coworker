@@ -36,7 +36,7 @@ fn provider_settings(
         .ProviderModelSetCompaction(_) | .ProviderModelResetEnabled(_) => true
         _ => false
     }
-    if edits && !ProviderLogins.begin_edit() { fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "A provider settings change is in progress.") }
+    if edits && !wait_to_edit() { fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "A provider settings change is in progress.") }
     defer { if edits { ProviderLogins.end_edit() } }
     // Codex reads its login and its connectors only when it starts.
     let changes_codex = edits || request is .ProviderAuthCallback(_) | .ConnectorsOpenaiNativeSetEnabled(_)
@@ -55,6 +55,9 @@ fn provider_settings(
             methods.insert(protocol.ProviderId.ClaudeSdk.text(), [protocol.AuthMethod {
                 id: "oauth_client", kind: .Oauth, label: "Use your sign-in in Claude Code", oauth_mode: .Some(.Auto), fields: .None,
             }])
+            // A chat only takes keys that this profile saved, never the AWS sign-in of the computer.
+            let aws = methods.get_cloned("bedrock") ?? []
+            methods.insert("bedrock",aws.filter { m => m.id is "aws_keys" | "api_key" })
             .Some(.ProviderAuthMethodsRead(protocol.ProviderAuthMethodsReadResult {
                 event: protocol.ProviderAuthMethodsEvent { session_id: .Some(id.clone()), methods },
             }))
@@ -104,4 +107,13 @@ fn provider_settings(
         .ProviderCapabilitiesCheck(p) => .Some(.ProviderCapabilitiesCheck(profile_capabilities(home, profile, paths, p)?))
         _ => runtime_request(home, profile, request)?
     }
+}
+
+/// Two windows or the phone can change settings at the same time. The second one waits a little.
+priv fn wait_to_edit() -> bool needs { ProviderLogins, std.tasks.Tasks } {
+    for _ in 0..200 {
+        if ProviderLogins.begin_edit() { return true }
+        std.tasks.sleep(std.time.millis(25)) catch { std.tasks.Cancelled { .. } => return false }
+    }
+    false
 }

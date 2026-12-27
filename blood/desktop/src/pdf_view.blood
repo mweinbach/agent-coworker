@@ -103,7 +103,7 @@ struct PdfFind {
 }
 
 /// A chosen note or mark, with the text as it is being written.
-struct PdfPicked { page: u64, id: str, text: str }
+struct PdfPicked { page: u64, id: str, text: str, was: str }
 
 /// A press with the left button that isn't over. `grain` is 1 for characters, 2 for words, 3 for lines.
 @derive(Copy)
@@ -148,6 +148,8 @@ struct PdfDoc {
     picked: Option<PdfPicked> = .None
     /// A note was put on this page, which had these before. It gets chosen when it is there.
     new_note: Option<(u64,Vec<str>)> = .None
+    /// The new note was just chosen, and the field for its text isn't in the window yet.
+    is_note_fresh: bool = false
     /// Changes on the way to the worker.
     changing: u64 = 0
     is_scanning: bool = false
@@ -185,7 +187,10 @@ fn State.pdf_waits(s: State) -> bool { s.pdf_open() || !s.pdf.unused.is_empty() 
 /// Whether an answer is on its way.
 fn PdfView.is_busy(w: PdfView) -> bool { w.asked > 0 || !w.jobs.is_empty() || (!w.doc.is_empty() && w.doc[0].find is .Some(f) && f.next.is_some()) }
 
-fn PdfDoc.is_dirty(d: PdfDoc) -> bool { d.status.is_changed || d.changing > 0 }
+fn PdfDoc.is_dirty(d: PdfDoc) -> bool { d.status.is_changed || d.changing > 0 || d.has_typed() }
+
+/// Whether the text of the chosen note was typed and isn't in the document yet.
+priv fn PdfDoc.has_typed(d: PdfDoc) -> bool { d.picked is .Some(p) && p.text != p.was }
 
 // Opening and closing
 
@@ -377,9 +382,9 @@ fn State.pdf_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
     if !s.pdf_open() || s.pdf.doc[0].id != doc { s.parked_answer(doc,move answer); return }
     match move answer {
         .Copied(text) => if text != "" { s.copy_request = .Some(move text) }
-        .Packed { bytes, edits } => {
+        .Packed { bytes } => {
             let d: view PdfDoc = s.pdf.doc[0]
-            s.effects.push(.WritePdf(PdfWrite { doc, path: d.path.clone(), hash: d.hash.clone(), bytes: move bytes, edits, overwrites: d.is_conflict }))
+            s.effects.push(.WritePdf(PdfWrite { doc, path: d.path.clone(), hash: d.hash.clone(), bytes: move bytes, overwrites: d.is_conflict }))
         }
         other => s.pdf.doc[0].take(move other)
     }
@@ -422,6 +427,7 @@ priv fn PdfDoc.take(mut d: PdfDoc, move answer: PdfAnswer) {
             if d.layers.len() >= PDF_LAYERS { d.drop_layers() }
             d.layers.insert(look,layer ?? pdf_tools.PageLayer { look, text: "", chars: [], links: [], notes: [], is_scan: false })
             d.choose_new_note()
+            d.follow_note()
             if d.reveals { d.reveal_hit() }
         }
         .Found { run, matches, next } => d.found(run,move matches,next)
@@ -680,12 +686,31 @@ fn State.save_pdf(mut s: State, overwrites: bool) {
     s.pdf.doc[0].is_saving = true
     s.pdf.doc[0].is_conflict = overwrites
     s.pdf.doc[0].error = ""
-    s.pdf.jobs.push(PdfJob { doc: s.pdf.doc[0].id, ask: .Pack })
+    let id = s.pdf.doc[0].id
+    for ask in s.pdf.doc[0].keep_comment() { s.pdf.jobs.push(PdfJob { doc: id, ask: ask.clone() }) }
+    s.pdf.jobs.push(PdfJob { doc: id, ask: .Pack })
     s.pdf_status()
 }
 
-/// Does an action, and gives what the worker has to do for it.
+/// Does an action, and gives what the worker has to do for it. A typed comment goes into the document before anything that
+/// could lose it.
 priv fn PdfDoc.step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
+    let ends = a is .ApplyComment | .CloseNote | .Escape | .Press { .. } | .Mark(_) | .Rotate | .RemovePage | .Undo | .Redo
+    let asks = if ends { d.keep_comment() } else { [] }
+    asks.append_move(d.take_step(move a))
+    asks
+}
+
+/// Puts the typed text of the chosen note into the document.
+priv fn PdfDoc.keep_comment(mut d: PdfDoc) -> Vec<PdfAsk> {
+    if !d.has_typed() { return [] }
+    let .Some(p) = std.mem.take(mut d.picked) else { return [] }
+    let ask: PdfAsk = .Edit(.Comment { id: p.id.clone(), text: p.text.clone() })
+    d.picked = .Some(PdfPicked { page: p.page, id: p.id.clone(), text: p.text.clone(), was: p.text.clone() })
+    d.change(move ask)
+}
+
+priv fn PdfDoc.take_step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
     let (middle_x,middle_y) = (d.pane.w/2.0,d.pane.h/2.0)
     if !(a is .Hover(_) | .Scroll { .. } | .Drag { .. }) { d.problem = "" }
     match move a {
@@ -720,12 +745,7 @@ priv fn PdfDoc.step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
         .Scan => { if d.is_scanning { return [] }; d.is_scanning = true; return [.Scan { page: d.here }] }
         .Undo => if d.status.can_undo || d.changing > 0 { return d.change(.Undo) }
         .Redo => if d.status.can_redo { return d.change(.Redo) }
-        .Comment(text) => if std.mem.take(mut d.picked) is .Some(p) { d.picked = .Some(PdfPicked { page: p.page, id: p.id.clone(), text: shorten(text,16384) }) }
-        .ApplyComment => {
-            let .Some(picked) = d.picked else { return [] }
-            if d.note(picked) is .Some(note) && note.text == picked.text { return [] }
-            return d.change(.Edit(.Comment { id: picked.id.clone(), text: picked.text.clone() }))
-        }
+        .Comment(text) => if std.mem.take(mut d.picked) is .Some(p) { d.picked = .Some(PdfPicked { page: p.page, id: p.id.clone(), text: shorten(text,16384), was: p.was.clone() }) }
         .EraseNote => {
             let .Some(picked) = std.mem.take(mut d.picked) else { return [] }
             return d.change(.Edit(.Erase { id: picked.id.clone() }))
@@ -740,7 +760,7 @@ priv fn PdfDoc.step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
             else { d.range = .None }
         }
         .Stay => d.leave = .None
-        .Close | .Reload | .Leave { .. } | .Save { .. } | .Release | .CloseProblem | .Refocus => {}
+        .ApplyComment | .Close | .Reload | .Leave { .. } | .Save { .. } | .Release | .CloseProblem | .Refocus => {}
     }
     []
 }
@@ -771,16 +791,35 @@ fn PdfDoc.note(d: PdfDoc, picked: PdfPicked) -> Option<pdf_tools.PageNote> {
     .None
 }
 
+/// Undoing can change the text of the chosen note, or take the note away. What was typed since stays.
+priv fn PdfDoc.follow_note(mut d: PdfDoc) {
+    if d.changing > 0 { return }
+    let .Some(p) = d.picked else { return }
+    let .Some(layer) = d.layer_of(p.page) else { return }
+    if layer.look != d.status.pages[p.page].look { return }
+    let .Some(note) = d.note(p) else { d.picked = .None; return }
+    if note.text == p.was { return }
+    d.picked = .Some(PdfPicked { page: p.page, id: p.id.clone(), text: if p.text == p.was { note.text.clone() } else { p.text.clone() }, was: note.text.clone() })
+}
+
 priv fn PdfDoc.choose_new_note(mut d: PdfDoc) {
     let .Some((page,before)) = d.new_note else { return }
     let .Some(layer) = d.layer_of(page) else { return }
     if layer.look != d.status.pages[page].look { return }
     for note in layer.notes {
         if note.kind != "Text" || before.contains(note.id) { continue }
-        d.picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone() })
+        d.picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone(), was: note.text.clone() })
         d.new_note = .None
+        d.is_note_fresh = true
         return
     }
+}
+
+/// Whether the page hasn't been read again since a note was put on it.
+priv fn PdfDoc.awaits_note(d: PdfDoc) -> bool {
+    let .Some((page,_)) = d.new_note else { return false }
+    if d.changing > 0 || page >= d.status.pages.len() { return d.changing > 0 }
+    if d.layer_of(page) is .Some(layer) { layer.look != d.status.pages[page].look } else { true }
 }
 
 /// Where the pin of a note is in the pane. It stays on its page and doesn't grow with it.
@@ -810,7 +849,7 @@ priv fn PdfDoc.press_at(mut d: PdfDoc, x: f32, y: f32, clicks: u32, extends: boo
             if note.kind != "Text" { continue }
             let at = d.pin(spot,note)
             if x < at.x || y < at.y || x > at.x+at.w || y > at.y+at.h { continue }
-            d.picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone() })
+            d.picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone(), was: note.text.clone() })
             return []
         }
     }
@@ -878,7 +917,7 @@ priv fn PdfDoc.release(mut d: PdfDoc) -> Option<str> {
     let picked: Option<PdfPicked> = .None
     if d.layer_of(page) is .Some(layer) {
         for note in layer.notes {
-            if note.kind != "Text" && note.areas.any({ r => px >= r.x && py >= r.y && px <= r.x+r.w && py <= r.y+r.h }) { picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone() }) }
+            if note.kind != "Text" && note.areas.any({ r => px >= r.x && py >= r.y && px <= r.x+r.w && py <= r.y+r.h }) { picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone(), was: note.text.clone() }) }
         }
     }
     d.picked = move picked
@@ -1010,7 +1049,8 @@ fn PdfDoc.place_in(mut d: PdfDoc, pane: ui.Size, device: f64) -> bool {
 fn pdf_update(mut s: State, move a: PdfAction, mut cmds: ui.Cmds<Msg>) {
     if a is .Refocus {
         if s.pdf.doc.is_empty() || s.popup.is_open() { return }
-        if s.pdf.doc[0].new_note.is_some() && s.pdf.is_busy() { cmds.after(std.time.millis(40),.Pdf(.Refocus)); return }
+        if s.pdf.doc[0].awaits_note() { cmds.after(std.time.millis(40),.Pdf(.Refocus)); return }
+        if s.pdf.doc[0].is_note_fresh { s.pdf.doc[0].is_note_fresh = false; cmds.after(std.time.millis(15),.Pdf(.Refocus)); return }
         cmds.focus(s.pdf_target())
         return
     }

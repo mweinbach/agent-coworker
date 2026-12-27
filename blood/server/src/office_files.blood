@@ -25,6 +25,24 @@ struct OfficeState {
     owner: str = "",
     documents: std.BTreeMap<str, OpenCanvas> = std.BTreeMap.new(),
     changed: Option<protocol.WorkspaceFileChangedNotice> = .None,
+    /// Whole files that this client's editors wrote here, as path and fingerprint, newest last.
+    own: Vec<(str, str)> = [],
+}
+
+priv const MAX_OWN: u64 = 32
+
+fn OfficeState.keep_own(mut state: OfficeState, path: str, version: protocol.FileVersion) {
+    let kept = [(p.clone(), f.clone()) for (p, f) in state.own if p != path]
+    if kept.len() >= MAX_OWN { kept = kept.slice(kept.len() + 1 - MAX_OWN, kept.len()) }
+    kept.push((path.clone(), version.fingerprint.clone()))
+    state.own = kept
+}
+
+/// Whether the file at this path is still the one that this client's editor wrote. A copy of a file with a password for
+/// changes keeps that password, and the person who made the copy goes on writing it.
+fn OfficeState.is_own(state: OfficeState, path: str, version: protocol.FileVersion) -> bool {
+    for (p, f) in state.own { if p == path { return f == version.fingerprint } }
+    false
 }
 
 fn OfficeState.wrote(mut state: OfficeState, ctx: tool_core.Context, path: str, version: protocol.FileVersion) needs { OfficeIo } {

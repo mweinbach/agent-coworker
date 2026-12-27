@@ -222,6 +222,8 @@ fn look_after(home: harness.Home, peers: std.sync.Shared<std.sync.Mutex<Clients>
 
 /// Find the programs, and then ask them for their models now and then. Whoever is connected hears of the new lists.
 priv fn keep_lists(home: harness.Home, peers: std.sync.Shared<std.sync.Mutex<Clients>>) needs { ProviderEffects, RuntimeSettings } {
+    // LM Studio needs no search, so its models needn't wait for one.
+    if learned_from_programs(home) is .Some(event) { tell_all(peers,[ReplyNews { thread: "", notice: .ControlEvent(.ProviderCatalog(event)) }]) }
     find_programs(home)
     loop {
         if learned_from_programs(with_found_programs(home)) is .Some(event) { tell_all(peers,[ReplyNews { thread: "", notice: .ControlEvent(.ProviderCatalog(event)) }]) }

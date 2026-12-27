@@ -59,6 +59,8 @@ priv enum EditorAction {
     Edit
     /// Putting a whole edited deck or Word file in place of this one.
     Replace
+    /// The same for a file that this editor wrote itself, which may keep the password of the one it came from.
+    Rewrite
 }
 
 /// Changes to blocks and raw copies skip the engine's check of what the author allows, so a restricted file refuses them.
@@ -82,7 +84,7 @@ priv fn inspect_package(bytes: [u8], kind: protocol.OfficeKind, action: EditorAc
     if guard.is_signed { fail bad_office(RESTRICTED_OFFICE) }
     // The editor asks the person before it takes the mark of a final deck out, and what it sends is checked as an edit.
     // A deck with a password for changes stays as it is, and the changes go into a copy.
-    if guard.password.is_some() && !(action is .Read) || guard.is_final && action is .Edit { fail office_problem(.WriteError,RESTRICTED_OFFICE) }
+    if guard.password.is_some() && !(action is .Read | .Rewrite) || guard.is_final && action is .Edit { fail office_problem(.WriteError,RESTRICTED_OFFICE) }
     opened.slides.len()
 }
 
@@ -217,7 +219,7 @@ priv fn save_archive(
             if !target && kind == .Slides && (presentations.is_old(read.data) || presentations.new_extension(office_ext(original)).is_some()) {
                 fail office_problem(.UnsupportedFormat,"Save changes to an old presentation as a new .pptx file.")
             }
-            let _ = inspect_package(read.data,kind,if p.file.is_some() { .Replace } else { .Edit })?
+            let _ = inspect_package(read.data,kind,if p.file.is_none() { .Edit } else if state.is_own(path,read.version) { .Rewrite } else { .Replace })?
         }
         if p.file is .Some(file) {
             receive_archive(file,kind,path)?
@@ -235,6 +237,7 @@ priv fn save_archive(
     }
     // Decode and budget the new snapshot before publishing a single byte.
     let version = office_publish(ctx,source,path,made)?
+    if p.file.is_some() { state.keep_own(path,version) }
     state.wrote(ctx,path,version)
     protocol.OfficeOpenDone.from_content(path,version,content,.None)
 }

@@ -21,7 +21,8 @@ test "project sidebar shows all recent folders, disambiguates repeat names and k
     s.act(.Chrome(.Fold("Projects")))
     w.invalidate()
     let _ = w.step_with(s,mut host,font,draw)
-    assert !accessibility_tree(w).contains("Planning") && s.effects.is_empty()
+    // What is folded stays so after a restart, so it is saved.
+    assert !accessibility_tree(w).contains("Planning") && s.effects.len() == 1 && s.effects[0] is .Remember
 }
 
 test "recent project removal needs confirmation and changes only that shortcut" {

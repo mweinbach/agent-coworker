@@ -206,3 +206,13 @@ test "a button that is held for a while still counts as clicked" {
     r.input([.Up { x, y }])
     assert r.s.screen == .Settings
 }
+
+test "words typed right after the palette or a question opens go to its field" {
+    let r = mark_rig(fixture("chat-demo"))
+    r.settle()
+    r.input([.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }])
+    assert r.s.chrome.sheet is .Palette
+    for _ in 0..4 { r.input([]) }
+    r.input([.Commit { text: "desk" }])
+    assert r.s.query.value == "desk"
+}

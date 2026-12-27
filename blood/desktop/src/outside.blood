@@ -45,7 +45,7 @@ priv fn State.folder_changed(mut s: State, path: str) {
     if s.browser.folder != "" && (path == s.browser.folder || s.browser.inside.contains(path)) { s.outside.folders.insert(path.clone(),true) }
 }
 
-priv fn State.open_files(s: State) -> Vec<str> {
+fn State.open_files(s: State) -> Vec<str> {
     let out: Vec<str> = []
     for tab in s.chrome.rail { if tab is .File(path) { out.push(path.clone()) } }
     let shown = s.open_path()

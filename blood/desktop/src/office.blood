@@ -35,13 +35,26 @@ fn document(path: str, move bytes: Vec<u8>) -> Document fails { FileError } {
     match d.kind {
         .Picture => return picture_document(path,bytes.view_of())?
         .Markdown | .Plain => {
-            let source = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => { d.kind = .Unknown; "" } }
-            if source.contains("\u{0}") { d.kind = .Unknown }
-            if d.kind != .Unknown { d.text = TextPane.new(path,source) }
+            if text_of(bytes.view_of()) is .Some(source) { d.text = TextPane.new(path,source) } else { d.kind = .Unknown }
         }
         .Unknown | .Pdf | .Word => {}
     }
     d
+}
+
+/// The text of a file, or nothing if it isn't text. Programs on Windows also write UTF-16, which begins with a mark, and the
+/// older Western encoding, which has no control characters.
+fn text_of(bytes: [u8]) -> Option<str> {
+    if bytes.len >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff)) {
+        let text = code_pages.decode(bytes[2..],if bytes[0] == 0xff { .Utf16Le } else { .Utf16Be })
+        return if text.contains("\u{0}") { .None } else { .Some(text) }
+    }
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(text) {
+        if text.contains("\u{0}") { return .None }
+        return .Some(if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text })
+    }
+    for b in bytes { if b < 32 && !(b is '\t' | '\n' | '\r' | 0x0c | 0x1b) { return .None } }
+    .Some(code_pages.decode(bytes,.Windows1252))
 }
 
 fn file_extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension(path) ?? "") }

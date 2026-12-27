@@ -159,7 +159,7 @@ fn installed_script_fonts() -> Vec<(u8,str)> needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Whether lines can break beside a letter without a space, as in Chinese and Japanese. Korean has spaces.
-priv fn is_wide(c: u32) -> bool { c >= 0x2e80 && (c < 0x3130 || (c >= 0x3190 && c < 0xac00) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xfe30 && c < 0xfe50) || (c >= 0xff00 && c < 0xfff0) || c >= 0x1f000) }
+fn is_wide(c: u32) -> bool { c >= 0x2e80 && (c < 0x3130 || (c >= 0x3190 && c < 0xac00) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xfe30 && c < 0xfe50) || (c >= 0xff00 && c < 0xfff0) || c >= 0x1f000) }
 
 fn is_hangul(c: u32) -> bool { script_of(c) == HANGUL }
 

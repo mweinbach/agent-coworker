@@ -172,12 +172,12 @@ test "mobile RPC separates replies from notices, resumes the live journal and le
 }
 
 /// Stands in for the model: some text, then a question that needs a yes.
-priv fn fixture_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, ticket: AgentTicket) -> bool
-    needs { AgentPool, harness.Disk, std.tasks.Tasks } {
+priv fn fixture_turn(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, ticket: AgentTicket) -> bool
+    needs { AgentPool, TurnNotes, std.tasks.Tasks } {
     let prep = protocol.announce(.ItemAgentMessageDelta(protocol.ItemAgentMessageDeltaNotice {
         thread_id: ticket.agent.clone(), turn_id: ticket.turn.clone(), item_id: "assistant", delta: "first",
     }))
-    if !tell_watchers(home,ticket,sticky,"item/agentMessage/delta",prep) { return false }
+    if !tell_watchers(ticket,sticky,"item/agentMessage/delta",prep) { return false }
     let question = protocol.request(.Text("req_test"),.ItemCommandExecutionRequestApproval(protocol.ItemCommandExecutionRequestApprovalAsk {
         thread_id: ticket.agent.clone(), turn_id: .Some(.Some(ticket.turn.clone())), request_id: "req_test", item_id: "commandExecution:req_test",
         command: "test prompt, no shell", dangerous: false, reason: "offline", title: .None, detail: .None, category: .None,
@@ -187,7 +187,7 @@ priv fn fixture_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<
     let result = protocol.announce(.ServerRequestResolved(protocol.ServerRequestResolvedNotice {
         thread_id: ticket.agent.clone(), request_id: "req_test", response: .Some(.Approval { approved: true }),
     }))
-    tell_watchers(home,ticket,sticky,"serverRequest/resolved",result)
+    tell_watchers(ticket,sticky,"serverRequest/resolved",result)
 }
 
 priv fn acknowledge_fixture(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
@@ -220,7 +220,7 @@ priv fn mobile_worker_case(home: harness.Home, sticky: std.sync.Shared<std.sync.
     let _ = mobile_rpc(home,sticky,bridge,phone,paired(),start)
     let (ticket,work) = next_turn()?
     let approved = scope {
-        let script = fork { fixture_turn(home,sticky,ticket) }
+        let script = fork { provide { KeptNotes(home) } { fixture_turn(sticky,ticket) } }
         if !acknowledge_fixture(home,sticky,bridge,s) { agent_stop(ticket) }
         script.join_ok()
     }
@@ -259,7 +259,7 @@ priv fn mobile_worker_case(home: harness.Home, sticky: std.sync.Shared<std.sync.
     let _ = mobile_rpc(home,sticky,bridge,phone,paired(),third)
     let (waiting,last) = next_turn()?
     let answered = scope {
-        let asking = fork { fixture_turn(home,sticky,waiting) }
+        let asking = fork { provide { KeptNotes(home) } { fixture_turn(sticky,waiting) } }
         let until = std.sys.Clock.now()+3_000_000_000
         let seen = false
         while std.sys.Clock.now() < until && !seen {

@@ -93,7 +93,7 @@ test "tools that ask at the same time get one answer each, and stopping the turn
         let mine = ticket.clone()
         mine.phone = true
         assert is_phone("mobile:1:handset") && ask_watchers(mine,clients,"req_secret_turn_0","frame") == .Err(NOT_ON_PHONES)
-        assert !tell_watchers(home,ticket,clients,"item/agentMessage/delta","late")
+        provide { KeptNotes(home) } { assert !tell_watchers(ticket,clients,"item/agentMessage/delta","late") }
     }
 }
 

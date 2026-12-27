@@ -83,8 +83,8 @@ fn signal(sticky: std.sync.Shared<std.sync.Mutex<Clients>>) {
 /// A client reconnecting between the database commit and this signal reads the new tail in its
 /// resume. Its first live read will exclude that sequence. A commit after that read advances the
 /// generation again. A gap closes this socket rather than reporting a new cursor as complete.
-fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool
-    needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc } {
+fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
+    mut store: harness.Reader) -> bool needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc } {
     if !flush_files(c,home,mut peer,sticky) { return false }
     let .Some(news) = sticky.with_mutex({ mut clients => clients.news_for(peer) }) else { return true }
     for data in news.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
@@ -92,7 +92,7 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
     peer.busy = news.busy
     for i in 0..peer.watches.len() {
         let channel = peer.watches[i].clone()
-        let .Ok(page) = try harness.since(home,channel.thread,channel.after) else { return false }
+        let .Ok(page) = try store.since(home,channel.thread,channel.after) else { return false }
         if page.health.snapshot_required { return false }
         for data in page.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
         peer.watches[i].after = page.through
@@ -107,10 +107,10 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
 }
 
 fn next_input(mut c: model_http.Caller, mut state: model_http.Messages, home: harness.Home, mut peer: Peer,
-    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Option<str> needs { Socket, TurnRuntime, LiveEffects } {
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>, mut store: harness.Reader) -> Option<str> needs { Socket, TurnRuntime, LiveEffects } {
     if peer.watches.is_empty() && peer.agent_owner.is_empty() { return c.next_message(mut state,2_097_152) }
     loop {
-        if std.tasks.scope_cancelled() || !flush_agents(c,home,mut peer,sticky) || !flush_live(c,home,mut peer,sticky) { return .None }
+        if std.tasks.scope_cancelled() || !flush_agents(c,home,mut peer,sticky) || !flush_live(c,home,mut peer,sticky,mut store) { return .None }
         match c.poll_message(mut state,2_097_152) {
             .Idle => std.sys.Clock.sleep(std.time.millis(if peer.busy { 10 } else { 40 }))
             .Closed => return .None

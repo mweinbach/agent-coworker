@@ -85,7 +85,7 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
 }
 
 /// What a press on a link does.
-fn link_action(link: str) -> Msg { if link.starts_with("https://") { .OpenUrl(link.clone()) } else { .ViewFile(link.clone()) } }
+fn link_action(link: str) -> Msg { if safe_link(link) { .OpenUrl(link.clone()) } else { .ViewFile(link.clone()) } }
 
 /// The number of a source is this small.
 const CITED_SIZE: f32 = 11.5

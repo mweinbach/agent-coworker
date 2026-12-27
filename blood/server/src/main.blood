@@ -186,6 +186,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     home.local_tools = args.local_tools
     home.workflows = config.env_flag(env, "COWORK_ENABLE_WORKFLOWS") ?? true
     home.user_env = user_env
+    home.search_keys = search_keys(env)
     home.memory = args.memory
     home.enable_mcp = args.enable_mcp
     if args.allow_provider_settings || !args.providers.is_empty() {

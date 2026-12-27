@@ -172,3 +172,17 @@ test "a reply much taller than the page draws only what is near it, and scrollin
         assert row.drawn_w < 700.0 && row.heights.len() == 120 && !d.says("Part 59 of the reply.")
     }
 }
+
+/// What the finished step of one tool says.
+priv fn done_line(tool: str, args: str) -> str {
+    let t = Tally {}
+    t.add(step_from("{\"type\":\"toolCall\",\"toolName\":\"$tool\",\"state\":\"completed\",\"args\":$args}"))
+    t.sentence()
+}
+
+test "the steps of the Office tools name their files" {
+    assert done_line("doc_edit",r#"{"file":"out/Heat pumps.docx","in_place":true}"#) == "Edited Heat pumps.docx"
+    assert done_line("slides_create",r#"{"output":"Plan.pptx","slides":[]}"#) == "Created Plan.pptx"
+    assert done_line("office_to_pdf",r#"{"file":"Plan.pptx","output":"Plan.pdf"}"#) == "Created Plan.pdf"
+    assert done_line("pdf_render",r#"{"file":"Plan.pdf"}"#) == "Read Plan.pdf"
+}

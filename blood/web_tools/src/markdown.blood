@@ -51,7 +51,9 @@ priv fn past_tag(s: str, start: u64) -> u64 {
     s.len()
 }
 
-fn fragment(html: str) -> str {
+/// The part of a page to read. Its links lead to whole addresses, seen from `from`, so that the model can follow and cite them.
+fn fragment(html: str, from: Option<std.url.Url>) -> str {
+    let base = from.clone()
     let lower = std.text.ascii_lower_str(html)
     let clean = ""
     let at: u64 = 0
@@ -85,6 +87,13 @@ fn fragment(html: str) -> str {
             at = past_tag(html, found + 2 + name.len())
             continue
         }
+        // It says where the links of the page start, and is in the head.
+        if !closing && name == "base" && base is .Some(own) && omit is "" | "head" {
+            if attribute(html[end..at], "href") is .Some((start, stop)) {
+                if (try own.resolve(plain_address(html[end+start..end+stop]))) is .Ok(new) { base = .Some(new) }
+            }
+            continue
+        }
         if !omit.is_empty() {
             if name == omit {
                 if closing { depth -= 1 } else { depth += 1 }
@@ -101,12 +110,63 @@ fn fragment(html: str) -> str {
         // external assets. Embedded images would waste its byte budget.
         if name is "img" | "object" | "embed" | "link" { continue }
         for choice in mut choices { choice.notice(name, closing, clean.len()) }
-        clean.push(html[open..at])
+        if !closing && name == "a" && base is .Some(own) && attribute(html[end..at], "href") is .Some((start, stop)) &&
+            whole_address(own, html[end+start..end+stop]) is .Some(to) {
+            clean.push("<a href=\"$to\">")
+        } else { clean.push(html[open..at]) }
     }
     for choice in choices {
         if choice.start is .Some(from) { return clean[from..choice.end ?? clean.len()].clone() }
     }
     clean
+}
+
+/// Where the value of an attribute is in what follows the name of a tag, without its quotes.
+priv fn attribute(tag: str, name: str) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    while at < tag.len() {
+        while at < tag.len() && (std.text.is_ascii_space(tag.byte(at)) || tag.byte(at) is '/' | '=' | '>') { at += 1 }
+        let start = at
+        while at < tag.len() && !std.text.is_ascii_space(tag.byte(at)) && !(tag.byte(at) is '/' | '=' | '>') { at += 1 }
+        let found = std.text.eq_ignore_ascii_case(tag[start..at], name)
+        while at < tag.len() && std.text.is_ascii_space(tag.byte(at)) { at += 1 }
+        if at >= tag.len() || tag.byte(at) != '=' { continue }
+        at += 1
+        while at < tag.len() && std.text.is_ascii_space(tag.byte(at)) { at += 1 }
+        if at >= tag.len() { break }
+        let from = at
+        let quote = tag.byte(at)
+        if quote is '\'' | '"' {
+            from += 1
+            at = std.text.find_byte_in(tag, from, tag.len(), quote)
+        } else { while at < tag.len() && !std.text.is_ascii_space(tag.byte(at)) && tag.byte(at) != '>' { at += 1 } }
+        if found { return .Some((from, at)) }
+        if at < tag.len() { at += 1 }
+    }
+    .None
+}
+
+priv fn plain_address(raw: str) -> str { raw.trim().replace("&amp;", "&").replace("&#38;", "&") }
+
+/// None for what needs no change: a place on the same page, and what isn't a web address.
+priv fn whole_address(base: std.url.Url, raw: str) -> Option<str> {
+    let address = plain_address(raw)
+    if address == "" || address.starts_with("#") { return .None }
+    let .Ok(url) = try base.resolve(address) else { return .None }
+    if !(url.scheme is "http" | "https") { return .None }
+    .Some(url.text.replace("&", "&amp;").replace("\"", "%22"))
+}
+
+/// The title of a page, which is what names it as a source.
+fn title_of(html: str) -> str {
+    let lower = std.text.ascii_lower_str(html)
+    let .Ok(open) = try lower.find_from("<title", 0) else { return "" }
+    let start = past_tag(html, open + 6)
+    let .Ok(end) = try lower.find_from("</title", start) else { return "" }
+    if end - start > 2000 { return "" }
+    let shown = html[start..end].clone().replace("<", "&lt;")
+    let words = office_html.read("<p>$shown</p>").text()
+    std.text.join([w.clone() for w in words.split_whitespace()], " ")
 }
 
 priv fn span_text(mut line: str, s: office_html.Span, in_code: bool) {
@@ -142,12 +202,24 @@ priv fn paragraph_text(p: office_html.Paragraph, limit: u64) -> str {
     line.trim_end()
 }
 
+/// The paragraphs of a cell in one line, with their links.
+priv fn cell_text(cell: office_html.Cell, limit: u64) -> str {
+    let line = ""
+    for block in cell.blocks {
+        let .Paragraph(p) = block else { continue }
+        if !line.is_empty() { line.push(" ") }
+        for piece in p.inlines { if piece is .Text(span) { span_text(mut line, span, false) } }
+        if line.len() > limit { break }
+    }
+    if line.trim().is_empty() { cell.text().trim() } else { line.trim() }
+}
+
 priv fn table_text(mut md: str, table: office_html.Table, limit: u64) {
     for i in 0..table.rows.len() {
         if md.len() > limit { return }
         md.push("|")
         for cell in table.rows[i] {
-            md.push(" ${cell.text().trim().replace("\\n", " ").replace("|", "\\|")} |")
+            md.push(" ${cell_text(cell, limit).replace("\n", " ").replace("|", "\\|")} |")
             if md.len() > limit { return }
         }
         md.push("\n")
@@ -159,8 +231,11 @@ priv fn table_text(mut md: str, table: office_html.Table, limit: u64) {
     }
 }
 
-fn markdown(source: str, max_chars: u64) -> str {
-    let rich = office_html.read(fragment(source))
+fn markdown(source: str, max_chars: u64) -> str { page_text(source, .None, max_chars) }
+
+/// `from` is the address of the page, for its links.
+fn page_text(source: str, from: Option<std.url.Url>, max_chars: u64) -> str {
+    let rich = office_html.read(fragment(source, from))
     // Any more is certain to be truncated, even if every character takes four bytes.
     let limit = 4 * max_chars
     let out = ""

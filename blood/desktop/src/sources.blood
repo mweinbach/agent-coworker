@@ -152,7 +152,7 @@ fn Sources.add_page(mut out: Sources, page: Source, mut seen: std.BTreeMap<str,b
 priv fn Sources.add_links(mut out: Sources, spans: Vec<Span>, mut seen: std.BTreeMap<str,bool>) {
     for i in 0..spans.len() {
         let url = spans[i].link
-        if !url.starts_with("https://") || seen.contains(url) { continue }
+        if !safe_link(url) || seen.contains(url) { continue }
         // A link can change its style on the way.
         let title = ""
         for j in i..spans.len() { if spans[j].link != url { break }; title.push(spans[j].text) }
@@ -271,7 +271,7 @@ priv fn class_row(mut v: ui.View<Msg>, p: Paint, key: str, look: (str,Hue), titl
 
 priv fn page_row(mut v: ui.View<Msg>, p: Paint, i: u64, page: Source) {
     if i > 0 { hairline(mut v,"above-page-$i",p) }
-    let opens = page.urls[0].starts_with("https://")
+    let opens = safe_link(page.urls[0])
     let wash = if opens { p.hover } else { p.ground }
     let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(wash), pressed_bg: .Some(if opens { p.pressed } else { p.ground }), radius: 8.0 })
     let below = page.host != "" && page.host != page.title
@@ -283,7 +283,7 @@ priv fn page_row(mut v: ui.View<Msg>, p: Paint, i: u64, page: Source) {
             if below { caption(mut v,"host",page.host,p.dim,13.0,0,true) }
         }
         if page.urls.len() == 1 { symbol(mut v,"open","external-link",12.0,p.faint) }
-        else { for j in 0..page.urls.len() { if page.urls[j].starts_with("https://") {
+        else { for j in 0..page.urls.len() { if safe_link(page.urls[j]) {
             let chip = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.pressed), radius: 6.0, color: .Some(p.dim), font: font(12.5,0), text_trim: .Cap, pad: ui.Insets.zero() })
             v.button_box("link-$j","${j+1}",.Fixed { pt: 20.0 },.Fixed { pt: 20.0 },chip,.OpenUrl(page.urls[j].clone()))
             v.describe(0u8,"link ${j+1} of ${page.urls.len()}")
@@ -342,7 +342,7 @@ priv fn cited_page(s: State, mut v: ui.View<Msg>, p: Paint, whose: str, mark: st
             }
             small_glyph(mut v,p,"close","x","Close",false,.Popup(.Close))
         }
-        let opens = page.urls[0].starts_with("https://")
+        let opens = safe_link(page.urls[0])
         let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(if opens { p.pressed } else { p.soft }), radius: 8.0 })
         let q = p.on(p.soft)
         v.col("page",ui.Box { h: .Fixed { pt: 102.0 }, style, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>

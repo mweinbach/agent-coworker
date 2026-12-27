@@ -55,3 +55,19 @@ test "columns keep whole words, or give up" {
     let many: Vec<f32> = [90.0,90.0,90.0]
     assert !fit_words(mut many,[80.0,80.0,80.0],200.0)
 }
+
+/// The addresses of the links in the first block.
+priv fn addresses(text: str) -> str {
+    let out: Vec<str> = []
+    for s in rich_text(text)[0].spans { if s.link != "" { out.push("${s.text}=${s.link}") } }
+    std.text.join(out,"|")
+}
+
+test "links to files open in the ways that models write them" {
+    assert addresses("I made [the report](Heat pump report.docx) and [data](out/Sales%20data.xlsx).") == "the report=Heat pump report.docx|data=out/Sales data.xlsx"
+    assert addresses("[a](Report (2).docx) [b](</w/My plan.md>) [c](/w/My plan.md) [d](file:///w/a.pdf) [e](src/a.rs#L12) [f](src/a.rs:12:3)")
+        == "a=Report (2).docx|b=/w/My plan.md|c=/w/My plan.md|d=/w/a.pdf|e=src/a.rs|f=src/a.rs"
+    assert addresses("See `Heat pump report.docx`, `open report.docx`, `out/plan.xlsx` and `[x](a b.docx)`") == "Heat pump report.docx=Heat pump report.docx|out/plan.xlsx=out/plan.xlsx"
+    assert addresses("[a](http://example.com/@me) [b](../secret file.docx) [c](javascript:alert(1)) [d](note this)") == "a=http://example.com/@me"
+    assert rich_text("```\n[x](a b.docx)\n```")[0].body == "[x](a b.docx)"
+}

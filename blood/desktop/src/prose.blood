@@ -72,7 +72,7 @@ fn rich_text(text: str) -> Vec<Block> { read_blocks(text,false) }
 
 /// `open` is for a text whose end is still being written.
 priv fn read_blocks(raw: str, open: bool) -> Vec<Block> {
-    let whole = without_marks(raw)
+    let whole = with_spaced_links(without_marks(raw))
     let text = if open { mended(whole) } else { move whole }
     let r = Reader {}
     let from: u64 = 0
@@ -138,7 +138,7 @@ priv fn Reader.start(mut r: Reader, doc: markdown.Document, tag: markdown.Tag) {
         .Strikethrough => r.strike += 1
         .Link(target) => {
             let address = r.literal(doc.text_of(target.address).to_owned())
-            if safe_link(address) || project_attachment(address) { r.link = address }
+            r.link = if safe_link(address) { address } else { linked_file(address) }
         }
         .Image(target) => {
             let address = r.literal(doc.text_of(target.address).to_owned())
@@ -245,20 +245,16 @@ priv fn Reader.close(mut r: Reader) {
 fn code_path(code: str) -> str {
     let token = code.trim_view()
     if token.is_empty() || token.len() > 260 || token.starts_with("-") || token.contains("://") { return "" }
+    if is_spaced_file(token.to_owned()) && project_attachment(token.to_owned()) { return token.to_owned() }
     for b in std.bytes.of_str(token) { if b <= 32 { return "" } }
-    let path = token.to_owned()
     // A line and a column can follow.
-    for _ in 0..2 {
-        let .Ok(parts) = try path.rsplit_once(":") else { break }
-        if !all_digits(parts.after) { break }
-        path = parts.before.clone()
-    }
+    let path = without_line(token.to_owned())
     if path.starts_with("./") { path = path[2..].clone() }
     let known = file_extension(path) is "rs" | "ts" | "tsx" | "js" | "jsx" | "json" | "toml" | "md" | "mdx" | "py" | "go" | "css" | "html" | "yml" | "yaml" | "sh" | "sql" | "blood"
-    if (known || path.contains("/")) && project_attachment(path) { path } else { "" }
+    if (known || is_office_file(path) || path.contains("/")) && project_attachment(path) { path } else { "" }
 }
 
-priv fn all_digits(text: str) -> bool {
+fn all_digits(text: str) -> bool {
     for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }
     !text.is_empty()
 }

@@ -16,10 +16,16 @@ fn launcher_env() -> std.sys.EnvMap needs { std.sys.Env } {
         "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
         // Where this person's fonts are.
         "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "FONTCONFIG_FILE", "FONTCONFIG_PATH",
+        "EXA_API_KEY", "PARALLEL_API_KEY", "PERPLEXITY_API_KEY",
     ] {
         if std.sys.Env.var(name) is .Some(value) { env = runtime_core.with(env, name, value) }
     }
     env
+}
+
+/// The keys of the search services that the user set in the environment. Commands never get them.
+fn search_keys(env: std.sys.EnvMap) -> config.ToolApiKeys {
+    config.ToolApiKeys { exa: env.get("EXA_API_KEY"), parallel: env.get("PARALLEL_API_KEY"), perplexity: env.get("PERPLEXITY_API_KEY") }
 }
 
 /// --provider-program NAME=/absolute/path takes one file, never arguments or shell text.

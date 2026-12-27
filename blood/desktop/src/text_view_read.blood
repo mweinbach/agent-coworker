@@ -2,7 +2,7 @@
 namespace desktop
 
 /// Rust shows this much of a file, and this many lines of code.
-priv const TEXT_BYTES: u64 = 512 * 1024
+const TEXT_BYTES: u64 = 512 * 1024
 priv const CODE_LINES: u64 = 10_000
 /// How far a list goes in, and a quote.
 const LIST_STEP: f32 = 32.0
@@ -54,11 +54,15 @@ struct TextRead {
     is_short: bool = false, is_cut: bool = false,
 }
 
-fn read_text(path: str, source: str) -> TextRead {
-    let end = source.floor_char_boundary(std.num.min(source.len(),TEXT_BYTES))
-    let is_cut = end < source.len()
+fn read_text(path: str, whole: str) -> TextRead {
+    let first = whole.floor_char_boundary(std.num.min(whole.len(),TEXT_BYTES))
+    let is_cut = first < whole.len()
+    // Files from Windows end a line with two bytes.
+    let source: str = whole[..first].clone()
+    if source.contains("\r") { source = source.replace("\r\n","\n").replace("\r","\n") }
+    let end = source.len()
     if format(path) is .Markdown {
-        let read = read_markdown(source[..end].clone())
+        let read = read_markdown(source)
         read.is_cut = is_cut
         return read
     }

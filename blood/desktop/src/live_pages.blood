@@ -1,0 +1,292 @@
+/// The pages that `html_render` made, live in the chat below the steps that made them.
+///
+/// On macOS a web view lies over the place that the chat leaves for it. The place is as tall as the whole page, so the
+/// page never scrolls by itself and the wheel over it moves the chat. Other systems have a card that opens the page in
+/// the browser. [[AllWindows.tend_pages]] keeps the web views where the chat drew their places.
+namespace desktop
+
+/// Pages that went out of sight stay as they are, with what the user did in them, until there are more than this.
+priv const KEPT_PAGES: u64 = 6
+priv const ABOVE_PAGE: f32 = 8.0
+
+struct LivePage {
+    id: str, slot: u32,
+    /// Where the web view loads it from. It has a key in it, so it never shows.
+    url: str = "",
+    asked: bool = false,
+    /// How tall the page says it is.
+    height: Option<f32> = .None,
+    follow: protocol.html_render.HeightFollower = protocol.html_render.HeightFollower.new(),
+    /// It has a web view, which has loaded it, and can be seen.
+    open: bool = false, loaded: bool = false, shows: bool = false,
+    broken: bool = false,
+    /// When it was last on the screen, in turns of [[LivePages]].
+    seen: u64 = 0,
+}
+
+struct LivePages {
+    /// Windows can hold web views here.
+    hosts: bool = false,
+    all: Vec<LivePage> = [],
+    turns: u64 = 0,
+    /// The page to open in the browser once its address is there.
+    to_browser: str = "",
+    /// The colours that the web views have, with what they were made from.
+    look: str = "", theme: str = "", background: str = "",
+}
+
+/// The number that a page has in the window.
+fn page_slot(id: str) -> u32 {
+    let n: u64 = 14695981039346656037
+    for b in std.bytes.of_str(id) { n = std.u64.wrapping_mul(n^b.to_u64(),1099511628211) }
+    ((n>>32)^(n&4294967295)).to_u32()
+}
+
+priv fn LivePages.at(l: LivePages, id: str) -> Option<u64> {
+    for i in 0..l.all.len() { if l.all[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn LivePages.enter(mut l: LivePages, id: str) -> u64 {
+    if l.at(id) is .Some(i) { return i }
+    l.all.push(LivePage { id: id.clone(), slot: page_slot(id) })
+    l.all.len()-1
+}
+
+/// The server is gone, and the keys with it. What a web view has loaded stays.
+fn LivePages.disconnect(mut l: LivePages) {
+    for p in mut l.all { p.url = ""; p.asked = false }
+    l.to_browser = ""
+}
+
+/// The window is gone, and the web views with it.
+priv fn LivePages.lose_window(mut l: LivePages) { for p in mut l.all { p.open = false; p.loaded = false; p.shows = false } }
+
+priv fn LivePages.hear(mut l: LivePages, slot: u64, news: native_shell.PageNews, now: f64) {
+    for p in mut l.all {
+        if p.slot.to_u64() != slot || !p.open { continue }
+        match news {
+            .Loaded => p.loaded = true
+            .Failed => p.broken = true
+            .Tall(h) => { p.height = .Some(p.follow.record(h,now)); p.loaded = true }
+            .Link(_) => {}
+        }
+    }
+}
+
+/// Puts the web views of one transcript where it drew their places, and makes those that are missing. Gives back the
+/// pages whose address it needs, and whether something has to be drawn again.
+fn LivePages.tend(mut l: LivePages, f: Feed, window: u64, placed: [ui.engine.SurfacePlacement], scale: f32, online: bool, p: Paint) -> (Vec<str>,bool) needs { native_shell.System } {
+    let asks: Vec<str> = []
+    let again = false
+    l.turns += 1
+    if !f.live.is_empty() || !l.all.is_empty() { l.dress(window,p) }
+    for id in f.live {
+        let slot = page_slot(id)
+        let place: Option<ui.engine.SurfacePlacement> = .None
+        for one in placed { if one.slot_id == slot { place = .Some(one); break } }
+        let .Some(at) = place else { continue }
+        let i = l.enter(id)
+        l.all[i].seen = l.turns
+        if l.all[i].broken { continue }
+        if !l.all[i].open {
+            if l.all[i].url == "" {
+                if !l.all[i].asked && online { l.all[i].asked = true; asks.push(id.clone()) }
+                continue
+            }
+            let url = "${l.all[i].url}#${protocol.html_render.THEME_FRAGMENT_KEY}="
+            std.enc.push_percent(mut url,l.theme,.Component)
+            url.push("&${protocol.html_render.CONTAIN_SCROLL_FRAGMENT_KEY}")
+            l.all[i].loaded = false
+            l.all[i].open = native_shell.System.open_page(window,slot.to_u64(),native_shell.WebPage { url, theme: l.theme.clone(), background: l.background.clone() })
+            if !l.all[i].open { l.all[i].broken = true; again = true; continue }
+        }
+        native_shell.System.place_page(window,slot.to_u64(),place_of(at,scale))
+        l.all[i].shows = true
+    }
+    let kept: u64 = 0
+    for one in mut l.all {
+        if !one.open { continue }
+        if one.broken { native_shell.System.close_page(window,one.slot.to_u64()); one.open = false; one.loaded = false; one.shows = false; again = true; continue }
+        if one.seen == l.turns { continue }
+        if one.shows { native_shell.System.place_page(window,one.slot.to_u64(),.None); one.shows = false }
+        kept += 1
+    }
+    while kept > KEPT_PAGES {
+        kept -= 1
+        let oldest: Option<u64> = .None
+        for i in 0..l.all.len() {
+            if !l.all[i].open || l.all[i].shows { continue }
+            if oldest is .Some(j) && l.all[j].seen <= l.all[i].seen { continue }
+            oldest = .Some(i)
+        }
+        let .Some(i) = oldest else { break }
+        native_shell.System.close_page(window,l.all[i].slot.to_u64())
+        l.all[i].open = false
+        l.all[i].loaded = false
+    }
+    (asks,again)
+}
+
+/// Where the web view goes. Without a clip of its own a place shows whole.
+fn place_of(at: ui.engine.SurfacePlacement, scale: f32) -> Option<native_shell.PagePlace> {
+    if !at.visible { return .None }
+    let clip = if at.clip == ui.Rect.zero() { at.rect } else { at.clip }
+    .Some(native_shell.PagePlace { x: at.rect.x, y: at.rect.y, w: at.rect.w, h: at.rect.h, clip_x: clip.x, clip_y: clip.y, clip_w: clip.w, clip_h: clip.h, scale })
+}
+
+/// Gives the web views the colours of the chat, when those changed.
+priv fn LivePages.dress(mut l: LivePages, window: u64, p: Paint) needs { native_shell.System } {
+    let look = "${p.dark} ${p.shade.id()} ${p.contrast} ${hex(p.bg)}"
+    if l.look == look { return }
+    l.look = move look
+    l.theme = p.page_theme()
+    l.background = hex(p.bg)
+    for one in l.all { if one.open { native_shell.System.dress_page(window,one.slot.to_u64(),l.theme,l.background) } }
+}
+
+/// The names that pages know the colours by, see `HTML_RENDER_THEME_GUIDE`.
+fn Paint.page_theme(p: Paint) -> str {
+    let share: f32 = if p.dark { 0.16 } else { 0.10 }
+    let colors: [(str,ui.Color); 29] = [
+        ("background",p.bg),("foreground",p.text),("muted",p.soft),("muted-foreground",p.dim),("card",p.panel),("card-foreground",p.text),
+        ("popover",p.popup),("popover-foreground",p.text),("secondary",p.input),("secondary-foreground",p.text),("border",p.edge),("ring",p.focus),
+        ("primary",p.send),("primary-foreground",p.on_strong),("accent",p.accent),("accent-foreground",if p.dark { p.bg } else { p.on_strong }),("accent-surface",p.accent_soft),
+        ("destructive",p.danger),("destructive-foreground",if p.dark { p.bg } else { p.on_strong }),("destructive-surface",p.tint(p.danger,share)),
+        ("warning",p.warning),("warning-foreground",if p.dark { p.bg } else { p.on_strong }),("warning-surface",p.tint(p.warning,share)),
+        ("success",p.green),("success-foreground",p.green),("info",p.info),("info-foreground",p.info),("code-background",p.code),("code-foreground",p.text),
+    ]
+    let names: Vec<(str,std.json.Value)> = []
+    for (name,ink) in colors { names.push(("--$name",loose.text(hex(ink)))) }
+    let charts: [str; 6] = if p.dark { [hex(p.accent),"#2dd4bf","#fbbf24","#c084fc","#fb7185","#a3e635"] } else { [hex(p.accent),"#0d9488","#d97706","#9333ea","#e11d48","#65a30d"] }
+    for i in 0..6 { names.push(("--chart-${i+1}",loose.text(charts[i]))) }
+    names.push(("--radius",loose.text("10px")))
+    names.push(("--font-sans",loose.text(protocol.html_render.HTML_RENDER_DEFAULT_SANS)))
+    names.push(("--font-mono",loose.text(protocol.html_render.HTML_RENDER_DEFAULT_MONO)))
+    loose.object([("appearance",loose.text(if p.dark { "dark" } else { "light" })),("variables",loose.object(names))]).encode()
+}
+
+/// Takes the address of a page that this window may have asked for.
+fn State.got_page(mut s: State, id: str, url: str) {
+    if s.live_pages.at(id) is .Some(i) { s.live_pages.all[i].url = url.clone() }
+    for h in mut s.helper { if h.live_pages.at(id) is .Some(i) { h.live_pages.all[i].url = url.clone() } }
+    if s.live_pages.to_browser == id { s.live_pages.to_browser = ""; s.effects.push(.ShowPage(url.clone())) }
+}
+
+/// What happened in a web view of this window.
+fn State.page_news(mut s: State, slot: u64, news: native_shell.PageNews) {
+    if news is .Link(url) { s.act(.OpenUrl(url)); return }
+    let now = s.feed.paced_at.to_f64()/1000.0
+    s.live_pages.hear(slot,news,now)
+    for h in mut s.helper { h.live_pages.hear(slot,news,now) }
+}
+
+fn State.show_page(mut s: State, id: str) {
+    if s.link != .Open { s.info = "Reconnect to open this page."; return }
+    s.live_pages.to_browser = id.clone()
+    s.effects.push(.Page(id.clone()))
+}
+
+fn LivePages.retry(mut l: LivePages, id: str) {
+    let .Some(i) = l.at(id) else { return }
+    l.all[i].broken = false
+    l.all[i].asked = false
+    l.all[i].url = ""
+}
+
+/// Whether a window has pages, or web views that could have to go.
+fn AllWindows.has_pages(d: AllWindows) -> bool {
+    if d.main.has_pages() { return true }
+    for s in d.small { if s.has_pages() { return true } }
+    false
+}
+
+priv fn State.has_pages(s: State) -> bool {
+    if !s.live_pages.hosts { return false }
+    if !s.feed.live.is_empty() || !s.live_pages.all.is_empty() { return true }
+    for h in s.helper { if !h.feed.live.is_empty() || !h.live_pages.all.is_empty() { return true } }
+    false
+}
+
+/// Moves the web views of all windows to where the frame just drawn has them.
+fn AllWindows.tend_pages(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) needs { native_shell.System } {
+    if d.main.tend_pages(mut r) { d.native.pages_changed = true }
+    for s in mut d.small { if s.tend_pages(mut r) { d.native.pages_changed = true } }
+}
+
+priv fn State.tend_pages(mut s: State, mut r: ui.app.Runner<u64,Msg>) -> bool needs { native_shell.System } {
+    if !s.has_pages() { return false }
+    let id = s.chrome.window
+    let slot = r.find_slot(id)
+    if slot is .Some(i) && r.take_slot(i) is .Some(lent) {
+        let placed = lent.session.scene.surfaces().to_vec()
+        r.restore_slot(i,move lent)
+        return s.place_pages(id,placed)
+    }
+    s.live_pages.lose_window()
+    for h in mut s.helper { h.live_pages.lose_window() }
+    false
+}
+
+fn State.place_pages(mut s: State, window: u64, placed: [ui.engine.SurfacePlacement]) -> bool needs { native_shell.System } {
+    let scale = s.chrome.scale_now.to_f32()/1000.0
+    let online = s.link is .Open
+    let p = s.paint()
+    let (asks,again) = s.live_pages.tend(s.feed,window,placed,scale,online,p)
+    for h in mut s.helper {
+        let (more,also) = h.live_pages.tend(h.feed,window,placed,scale,online,p)
+        for id in more { asks.push(id.clone()) }
+        again = again || also
+    }
+    for id in asks { s.effects.push(.Page(id.clone())) }
+    again
+}
+
+/// How tall the page is in a chat `width` wide: as the server measured it, until the page itself knows better.
+priv fn State.page_height(s: State, page: protocol.html_render.HtmlRenderRef, width: f32) -> f32 {
+    let height: Option<f32> = if s.live_pages.at(page.attachment_id) is .Some(i) { s.live_pages.all[i].height } else { .None }
+    protocol.html_render.frame_height(page,width,height)
+}
+
+/// The room of a page that nobody drew yet.
+fn likely_page_height(page: protocol.html_render.HtmlRenderRef) -> f32 { ABOVE_PAGE+protocol.html_render.frame_height(page,768.0,.None) }
+
+/// A page as part of the chat, `width` wide.
+fn live_page(s: State, mut v: ui.View<Msg>, p: Paint, page: protocol.html_render.HtmlRenderRef, width: f32) {
+    let id = page.attachment_id
+    let slot = page_slot(id)
+    let (loaded,broken) = if s.live_pages.at(id) is .Some(i) { (s.live_pages.all[i].loaded,s.live_pages.all[i].broken) } else { (false,false) }
+    v.col("page-$slot",ui.Box { pad: ui.Insets { top: ABOVE_PAGE } }) { mut v =>
+        if !s.live_pages.hosts {
+            page_card(mut v,p,page,"Interactive pages open in your browser on this system.") { mut v => action(mut v,p,"open","Open in browser",.Soft,.Chat(.ShowPage(id.clone())),.Small) }
+            return
+        }
+        if broken {
+            page_card(mut v,p,page,"This page stopped working.") { mut v =>
+                action(mut v,p,"again","Try again",.Soft,.Chat(.RetryPage(id.clone())),.Small)
+                action(mut v,p,"open","Open in browser",.Quiet,.Chat(.ShowPage(id.clone())),.Small)
+            }
+            return
+        }
+        let high = s.page_height(page,width)
+        v.stack("place",ui.Box { h: .Fixed { pt: high } }) { mut v =>
+            if !loaded {
+                let style = v.style(ui.Style { bg: .Some(p.soft), radius: 10.0 })
+                v.row("wait",ui.Box { h: .Fill, style, justify: .Center, gap: 8.0, pad: ui.Insets { top: std.num.min(high/2.0-10.0,120.0), left: 16.0, right: 16.0 } }) { mut v => caption(mut v,"name",if page.title == "" { "Loading the page" } else { page.title },p.dim,14.0,0,false) }
+            }
+            v.surface("web",slot,.Fill,.Fixed { pt: high })
+        }
+    }
+}
+
+priv fn page_card(mut v: ui.View<Msg>, p: Paint, page: protocol.html_render.HtmlRenderRef, note: str, buttons: |mut ui.View<Msg>| -> ()) {
+    let frame = surface(mut v,p,p.bg)
+    v.row("card",ui.Box { style: frame, align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0,10.0) }) { mut v =>
+        symbol(mut v,"icon","globe",18.0,p.dim)
+        v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+            caption(mut v,"name",if page.title == "" { "Page" } else { page.title },p.text,14.0,1,true)
+            caption(mut v,"note",note,p.dim,13.0,0,true)
+        }
+        buttons(mut v)
+    }
+}

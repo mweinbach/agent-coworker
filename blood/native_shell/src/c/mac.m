@@ -1,6 +1,7 @@
 // See shell.h. `ui` owns the application object, its delegate and the windows, and pumps the events.
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
+#include "mac.h"
 #include "mark.h"
 #include "shell.h"
 
@@ -10,6 +11,10 @@ static __weak NSWindow *g_windows[COWORK_WINDOWS];
 uint64_t cowork_shell_next(uint8_t *out, size_t cap) { return cowork_take(&g_queue, out, cap); }
 
 static NSWindow *window_at(uint64_t window) { return window < COWORK_WINDOWS ? g_windows[window] : nil; }
+
+NSWindow *cowork_window_at(uint64_t window) { return window_at(window); }
+
+void cowork_shell_tell(const char *kind, uint64_t window, const void *rest, size_t len) { cowork_push(&g_queue, kind, window, rest, len); }
 
 static uint64_t number_of(NSWindow *win) {
     for (uint64_t i = 0; i < COWORK_WINDOWS; i++) if (win && g_windows[i] == win) return i;
@@ -166,7 +171,10 @@ uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title
     return 0;
 }
 
-void cowork_shell_forget(uint64_t window) { if (window < COWORK_WINDOWS) g_windows[window] = nil; }
+void cowork_shell_forget(uint64_t window) {
+    cowork_pages_forget(window);
+    if (window < COWORK_WINDOWS) g_windows[window] = nil;
+}
 
 // AppKit counts up from the bottom of the main screen.
 static CGFloat ground(void) { return NSScreen.screens.count ? NSMaxY(NSScreen.screens[0].frame) : 0; }
@@ -258,13 +266,14 @@ static CoworkMenuTarget *target(void) {
 static const NSEventModifierFlags KEY_FLAGS =
     NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl;
 
-// While a window has the keyboard, the page in it decides what a shortcut does, so the menu only shows the keys.
+// While a window has the keyboard, `ui` decides what a shortcut does, so the menu only shows the keys. A web page in the
+// window knows none of them, so then the menu does it.
 @interface CoworkMenu : NSMenu
 @end
 
 @implementation CoworkMenu
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
-    if (NSApp.keyWindow && event.type == NSEventTypeKeyDown) {
+    if (NSApp.keyWindow && !cowork_page_has_keys(NSApp.keyWindow) && event.type == NSEventTypeKeyDown) {
         NSString *typed = event.charactersIgnoringModifiers.lowercaseString;
         for (NSMenuItem *item in self.itemArray) {
             if (item.action != @selector(coworkPick:) || !item.keyEquivalent.length) continue;

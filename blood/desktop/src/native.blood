@@ -26,6 +26,8 @@ struct Native {
     menus: Option<native_shell.MenuBar> = .None,
     tray: Option<bool> = .None,
     tray_asked: u64 = 0,
+    /// The chat has to be drawn again for a page in it.
+    pages_changed: bool = false,
 }
 
 /// Where the main window is while it is neither maximized nor full screen, in the units of the system.
@@ -248,6 +250,9 @@ fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, fo
             d.main.act(move msg)
         }
         .TrayIcon | .Reopen => d.main.raise = true
+        .Page { window, slot, news } => {
+            if window == 0 { d.main.page_news(slot,news) } else if d.at(window) is .Some(i) { d.small[i].page_news(slot,news) }
+        }
         .Close => { d.main.verifying_exit = false; d.main.chrome.hidden = true }
         .Tray(row) => match row {
             TRAY_QUICK => d.main.act(.Chrome(.QuickWindow))

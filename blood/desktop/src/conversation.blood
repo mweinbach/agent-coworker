@@ -60,6 +60,8 @@ enum ChatAction {
     HelperScroll(f32), HelperLatest, Prompt,
     /// The wheel over something that has its own use for the pointer, in either transcript.
     Roll(f32),
+    /// A page in the chat: opens it in the browser, or loads it again.
+    ShowPage(str), RetryPage(str),
 }
 
 fn State.chat_action(mut s: State, move action: ChatAction) {
@@ -103,6 +105,8 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .Roll(dy) => if s.chat.over_helper { s.chat_action(.HelperScroll(dy)) } else { s.act(.Scroll(dy)) }
         .HelperLatest => for h in mut s.helper { h.feed.follow = true; h.feed.settle() }
         .Plan { helper } => if helper { for h in mut s.helper { h.chat.plan_open = !h.chat.plan_open } } else { s.chat.plan_open = !s.chat.plan_open }
+        .ShowPage(id) => s.show_page(id)
+        .RetryPage(id) => { s.live_pages.retry(id); for h in mut s.helper { h.live_pages.retry(id) } }
         .Prompt => for h in mut s.helper { h.chat.asked_open = !h.chat.asked_open }
         .EndCompare => s.chat.comparison = .None
         .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }

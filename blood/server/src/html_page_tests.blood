@@ -1,0 +1,60 @@
+namespace server
+
+priv const PAGE: str = "hr-0123456789abcdef0123456789abcdef-html"
+priv const OTHER: str = "hr-fedcba9876543210fedcba9876543210-html"
+priv const KEY: str = "test-only-opaque-token"
+
+priv fn page_request(id: str, query: str) -> model_http.Asked {
+    model_http.Asked { method: .Get, path: "/cowork/html-render/$id", query: .Some(query.clone()), headers: [("host","127.0.0.1:2222"),("sec-fetch-site","cross-site")] }
+}
+
+priv fn page_gate(req: model_http.Asked) -> u16 {
+    match (try gate(req,2222,KEY)) { .Err(e) => e.status, .Ok(_) => 200 }
+}
+
+test "the key of a page opens that page and nothing else" {
+    let key = config.html_render_token(KEY,PAGE)
+    assert page_gate(page_request(PAGE,"renderToken=$key")) == 200
+    assert page_gate(page_request(PAGE,"renderToken=$key&cowork-fullscreen=1")) == 200
+    assert page_gate(page_request(PAGE,"coworkBrowserToken=$KEY")) == 200
+    assert page_gate(page_request(OTHER,"renderToken=$key")) == 401
+    assert page_gate(page_request("../$PAGE","renderToken=$key")) == 401
+    assert page_gate(page_request(PAGE,"")) == 401 && page_gate(page_request(PAGE,"renderToken=$KEY")) == 401
+    assert page_gate(page_request(PAGE,"renderToken=$key&renderToken=$key")) == 400
+    let post = page_request(PAGE,"renderToken=$key")
+    post.method = .Post
+    assert page_gate(post) == 401
+    for path in ["/rpc","/ws","/cowork/fs/read","/cowork/health"] {
+        let other = page_request(PAGE,"renderToken=$key")
+        other.path = path.clone()
+        assert page_gate(other) == 401
+    }
+    let elsewhere = page_request(PAGE,"renderToken=$key")
+    elsewhere.headers = [("host","evil.example")]
+    assert page_gate(elsewhere) == 403
+    // Without a token there is no key either.
+    assert !opens_page(page_request(PAGE,""),"",.Some(config.html_render_token("",PAGE)))
+}
+
+test "a stored page comes in a sandbox, and its full screen copy hears Escape" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-html-page")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let home = harness.Home { cwd: root.clone(), root: config.join(root,"home/.cowork"), provider: .Openai, model: "local" }
+        let ctx = workspace_context(home)
+        let _ = tool_files.put_private(ctx,.HtmlRenders,config.join(home.root,"html-renders/${PAGE}.html"),.None,std.bytes.of_str("<h1>Cube</h1>"))?
+        let .Some(reply) = html_page(home,page_request(PAGE,"renderToken=x")) else { assert false; return }
+        assert reply.status == 200 && reply.body == std.bytes.of_str("<h1>Cube</h1>")
+        assert reply.headers.any({ h => h.0 == "Content-Security-Policy" && h.1.starts_with("sandbox allow-scripts") && !h.1.contains("allow-same-origin") })
+        assert !reply.headers.any({ h => h.0.starts_with("Access-Control") })
+        let .Some(full) = html_page(home,page_request(PAGE,"renderToken=x&cowork-fullscreen=1")) else { assert false; return }
+        assert std.bytes.to_str(full.body)?.starts_with("<h1>Cube</h1><script>")
+        assert html_page(home,page_request(OTHER,"")) is .Some(gone) && gone.status == 404
+        assert html_page(home,page_request("nope","")) is .Some(bad) && bad.status == 400
+        let elsewhere = page_request(PAGE,"")
+        elsewhere.path = "/ws"
+        assert html_page(home,elsewhere).is_none()
+    }
+}

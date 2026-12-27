@@ -1,0 +1,131 @@
+namespace desktop
+
+priv const PAGE_ID: str = "hr-0123456789abcdef0123456789abcdef-html"
+
+priv fn page_step(item: str, args: str, height: u64) -> std.json.Value {
+    std.json.Value.parse("{\"id\":\"$item\",\"type\":\"toolCall\",\"toolName\":\"html_render\",\"state\":\"completed\",$args\"result\":{\"htmlRender\":{\"attachmentId\":\"$PAGE_ID\",\"title\":\"Orbit of Mars\",\"height\":$height}}}") ?? .Null
+}
+
+/// A chat with a page between its messages, at the start of it.
+priv fn page_chat(hosts: bool, height: u64) -> State {
+    let s = State { active: "a", screen: .Chat, link: .Open }
+    s.live_pages.hosts = hosts
+    s.feed = s.new_feed()
+    s.feed.record("run","q",.User,"You","Show me the orbit.","",true)
+    s.feed.item("run",page_step("call","\"args\":{\"html\":\"<p>x</p>\"},",height),true)
+    s.feed.item("run",page_step("html-1","",height),true)
+    for i in 0..30 { s.feed.record("late","row-$i",.Agent,"Cowork","Message $i","",true) }
+    s.follow_none()
+    s
+}
+
+priv fn State.follow_none(mut s: State) { s.act(.Scroll(-100000.0)) }
+
+test "the step that reports a page a second time stays hidden, however the chat came in" {
+    let s = page_chat(true,900)
+    assert s.feed.rows[1].live.is_some() && !s.feed.rows[1].hidden && s.feed.rows[2].hidden
+    assert s.feed.rows[1].group.count == 1 && s.feed.rows[1].group.live == [1] && s.feed.live == [PAGE_ID]
+    assert estimate_height(s.feed.rows[1]) > 900.0
+    s.feed.regroup()
+    assert !s.feed.rows[1].hidden && s.feed.rows[2].hidden && s.feed.rows[1].group.live == [1]
+    let other = State {}
+    let turn = loose.object([("id",loose.text("run")),("status",loose.text("completed")),("items",loose.list([page_step("html-1","",900),page_step("call","\"args\":{\"html\":\"<p>x</p>\"},",900)]))])
+    let _ = other.feed.load(loose.object([("turns",loose.list([turn]))]))
+    assert other.feed.rows[0].hidden && !other.feed.rows[1].hidden && other.feed.rows[0].group.count == 1
+}
+
+test "a page takes its full height in the chat, and the wheel over it moves the chat" {
+    provide { std.sys.Clock.Live } {
+        let s = page_chat(true,1400)
+        let d = ChatWindow { w: ui.Scene.open<Msg>(8192,1200.0,800.0), host: ui.FakeShell {} }
+        d.w.prefer(.Reduced)
+        for _ in 0..3 { d.show(mut s) }
+        s.follow_none()
+        for _ in 0..3 { d.show(mut s) }
+        let placed = d.w.surfaces().to_vec()
+        assert placed.len() == 1 && placed[0].slot_id == page_slot(PAGE_ID) && placed[0].visible && !placed[0].overlay
+        assert placed[0].rect.h == 1400.0 && placed[0].rect.w > 600.0
+        // What lies outside of the transcript is cut off.
+        assert placed[0].clip.h > 0.0 && placed[0].clip.y+placed[0].clip.h < 800.0
+        assert d.says("Orbit of Mars")
+        let (x,y) = (placed[0].rect.x+200.0,placed[0].clip.y+200.0)
+        for dy in [60.0f32,300.0,-100.0] {
+            let was = s.feed.list.offset()
+            d.w.input_with(mut s,.Move { x,y },draw,on_scene)
+            let _ = s.measured(d.w)
+            assert d.w.scroll_range(x,y).is_none()
+            d.w.input_with(mut s,.Wheel { x,y,dy },draw,on_scene)
+            d.show(mut s)
+            assert s.feed.list.offset() == was+ui.engine.units(dy)
+            let now = d.w.surfaces().to_vec()
+            assert now.len() == 1 && std.f32.abs(placed[0].rect.y-now[0].rect.y-ui.engine.points(s.feed.list.offset())) < 0.1
+        }
+        // It says itself how tall it is, and the chat makes room for it.
+        provide { native_shell.System.Nothing } { let _ = s.place_pages(0,d.w.surfaces().to_vec()) }
+        s.live_pages.all[0].open = true
+        s.page_news(page_slot(PAGE_ID).to_u64(),.Tall(2100.0))
+        d.show(mut s)
+        assert d.w.surfaces()[0].rect.h == 2100.0 && !d.says("Orbit of Mars")
+    }
+}
+
+test "a page that shows asks for its address once, and again after the connection was lost" {
+    provide { native_shell.System.Nothing } {
+        let s = page_chat(true,300)
+        s.effects.clear()
+        let at = ui.engine.SurfacePlacement { slot_id: page_slot(PAGE_ID), rect: ui.Rect.new(10.0,20.0,700.0,300.0), radii: ui.CornerRadii.all(0.0), clip: ui.Rect.zero(), visible: true, overlay: false }
+        for _ in 0..3 { let _ = s.place_pages(0,[at]) }
+        assert s.effects.len() == 1 && s.effects[0] is .Page(id) && id == PAGE_ID
+        s.closed("")
+        s.link = .Open
+        s.effects.clear()
+        let _ = s.place_pages(0,[at])
+        assert s.effects.len() == 1
+        s.got_page(PAGE_ID,"http://127.0.0.1:1/cowork/html-render/$PAGE_ID?renderToken=k")
+        // Nothing here can show it, which a card says, and another try starts from the beginning.
+        assert s.place_pages(0,[at]) && s.live_pages.all[0].broken
+        s.act(.Chat(.RetryPage(PAGE_ID)))
+        s.effects.clear()
+        let _ = s.place_pages(0,[at])
+        assert !s.live_pages.all[0].broken && s.effects.len() == 1
+    }
+}
+
+test "where no window can hold a page, a card opens it in the browser" {
+    provide { std.sys.Clock.Live } {
+        let s = page_chat(false,900)
+        let d = ChatWindow.new(mut s)
+        s.follow_none()
+        for _ in 0..3 { d.show(mut s) }
+        assert d.w.surfaces().is_empty() && d.says("Orbit of Mars")
+        s.effects.clear()
+        assert d.press(mut s,"Open in browser")
+        assert s.effects.len() == 1 && s.effects[0] is .Page(_)
+        s.effects.clear()
+        s.got_page(PAGE_ID,"http://127.0.0.1:1/x")
+        assert s.effects.len() == 1 && s.effects[0] is .ShowPage(url) && url == "http://127.0.0.1:1/x"
+        s.got_page(PAGE_ID,"http://127.0.0.1:1/x")
+        assert s.effects.len() == 1
+    }
+}
+
+test "a page goes where the chat has it, and only what the chat shows of it" {
+    let at = ui.engine.SurfacePlacement { slot_id: 1, rect: ui.Rect.new(10.0,-50.0,700.0,900.0), radii: ui.CornerRadii.all(0.0), clip: ui.Rect.new(0.0,60.0,800.0,500.0), visible: true, overlay: false }
+    assert place_of(at,1.5) == .Some(native_shell.PagePlace { x: 10.0, y: -50.0, w: 700.0, h: 900.0, clip_x: 0.0, clip_y: 60.0, clip_w: 800.0, clip_h: 500.0, scale: 1.5 })
+    at.visible = false
+    assert place_of(at,1.0).is_none()
+}
+
+test "pages get the colours of the chat, and a link in one asks before it opens" {
+    for dark in [true,false] {
+        let s = State { dark }
+        let theme = std.json.Value.parse(s.paint().page_theme())?
+        assert string(theme,"appearance") == if dark { "dark" } else { "light" }
+        let names = get(theme,"variables")
+        assert string(names,"--background") == if dark { "#262624" } else { "#ffffff" }
+        for name in ["--foreground","--muted-foreground","--border","--accent-surface","--chart-6","--font-mono","--radius"] { assert string(names,name) != "" }
+    }
+    let s = State {}
+    s.page_news(1,.Link("https://example.com/a"))
+    assert s.effects.is_empty() && s.chrome.sheet is .Some(.Link(url)) && url == "https://example.com/a"
+}

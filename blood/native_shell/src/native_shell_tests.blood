@@ -10,6 +10,14 @@ test "events are read as the C side writes them" {
     assert read_event(b"close\n0\n") == .Some(.Close) && read_event(b"reopen\n0\n") == .Some(.Reopen)
 }
 
+test "what happens to a page is read with its number" {
+    assert read_event(b"page\n2\n4000000000\nloaded\n") == .Some(.Page { window: 2, slot: 4000000000, news: .Loaded })
+    assert read_event(b"page\n0\n7\nsize\n1240") == .Some(.Page { window: 0, slot: 7, news: .Tall(1240.0) })
+    assert read_event(b"page\n0\n7\nlink\nhttps://example.com/a") == .Some(.Page { window: 0, slot: 7, news: .Link("https://example.com/a") })
+    assert read_event(b"page\n0\n7\nfailed\n") == .Some(.Page { window: 0, slot: 7, news: .Failed })
+    for bad in ["page\n0\n7", "page\n0\nx\nloaded\n", "page\n0\n7\nsize\n-3", "page\n0\n7\nsize\nNaN", "page\n0\n7\nelse\n"] { assert read_event(bad).is_none() }
+}
+
 test "a broken event is nothing" {
     for bad in ["", "hover", "hover\n1", "hover\nx\n1", "menu\n0\n", "menu\n0\n-1", "else\n0\n1", "close\n2\n"] { assert read_event(bad).is_none() }
 }
@@ -28,6 +36,7 @@ test "labels can't break the lines that the menus are sent in" {
 test "without a desktop everything answers and nothing happens" {
     provide { System.Nothing } {
         assert !System.adopt(1, 0, "Cowork") && System.next().is_none() && System.frame(0).is_none() && System.areas().is_empty()
+        assert !System.hosts_pages() && !System.open_page(0, 1, WebPage { url: "", theme: "", background: "" })
         assert System.tray(false, []) && !System.tray(true, []) && System.clipboard_files().is_empty()
     }
 }

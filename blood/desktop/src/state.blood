@@ -98,6 +98,7 @@ struct State {
     reading: Option<ReadMessage> = .None,
     copy_request: Option<str> = .None,
     chat: ChatView = ChatView {},
+    live_pages: LivePages = LivePages {},
     /// The transcript of a helper beside the chat: one or none.
     helper: Vec<State> = [],
     shots: Shots = Shots {},
@@ -246,6 +247,8 @@ enum Effect {
     Remember,
     CheckRelease,
     OpenUrl(str),
+    /// Asks for the address of a page that the server stored, and opens one in the browser.
+    Page(str), ShowPage(str),
     ReadLook, ReadZone, SaveReport, OpenLogs,
     WordSaveAs, WordPicture,
     WritePdf(PdfWrite),

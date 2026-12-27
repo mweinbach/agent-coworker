@@ -305,7 +305,7 @@ fn State.take_prompt(mut s: State, prompt: str, sends: bool) {
     s.set_draft(if typed.trim_view().is_empty() { prompt.clone() } else { "${typed.trim_end()}\n\n$prompt" })
 }
 
-priv fn hex(c: ui.Color) -> str {
+fn hex(c: ui.Color) -> str {
     let out = "#"
     for part in [c.r,c.g,c.b] { out.push(std.enc.hex_str([ui.linear_to_srgb_u8(part)])) }
     out

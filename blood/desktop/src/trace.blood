@@ -85,6 +85,7 @@ fn turn_activity(s: State, mut v: ui.View<Msg>, p: Paint, head: u64, width: f32)
             small_button(mut v,p,"retry","rotate-ccw","Retry",.RetryTool(move key))
         }
     }
+    for i in g.live { if s.feed.rows[i].live is .Some(page) { live_page(s,mut v,p,page,width) } }
     let at = openness(mut v,p,"open",open,.Fold)
     if at <= 0.0 { return }
     spacer(mut v,"gap",8.0*at)

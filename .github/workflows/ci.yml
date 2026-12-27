@@ -695,6 +695,10 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/setup-linux-sandbox
 
+      - name: Show a page in a real window
+        if: runner.os == 'macOS' && matrix.part == '1/5'
+        run: native_shell/smoke.sh
+
       - name: Test
         run: ./check.sh test --shard ${{ matrix.part }} --slowest 5
         env:

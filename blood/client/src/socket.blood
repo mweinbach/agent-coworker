@@ -77,6 +77,10 @@ priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint) need
                     let result = peer.manage(action) ?? DeviceReply.Failed
                     if !w.devices.try_send(move result).is_ok() { fail stalled() }
                 }
+                .Page(id) => {
+                    let url = page_url(peer,id)
+                    if !w.deliver(.Page { id, url }) { fail stalled() }
+                }
                 .File { id, path } => {
                     let (status,body) = get_workspace(peer,path)
                     if !w.deliver(.File { id, status, body }) { fail stalled() }
@@ -144,6 +148,12 @@ priv fn Mobile.request(m: Mobile, move raw: http.ClientRequest) -> Option<std.js
     }
 }
 
+fn page_url(peer: Endpoint, id: str) -> str {
+    let url = "${peer.origin}${protocol.html_render.HTML_RENDER_ROUTE_PREFIX}$id"
+    if peer.token != "" { url.push("?${protocol.html_render.HTML_RENDER_TOKEN_PARAM}=${config.html_render_token(peer.token,id)}") }
+    url
+}
+
 fn file_path(path: str) -> bool {
     if path.len() > 16_384 { return false }
     let .Ok(pair) = try path.split_once("?") else { return false }
@@ -203,4 +213,12 @@ test "a binary workspace selection requires a browser grant even on loopback" {
         let (code,data) = get_workspace(local,path)
         assert code == 403 && data.is_empty()
     }
+}
+
+test "a page gets a URL with its own key and without the token" {
+    let peer = endpoint("ws://127.0.0.1:4100/ws","a-private-browser-token")?
+    let id = "hr-0123456789abcdef0123456789abcdef-html"
+    let url = page_url(peer,id)
+    assert url == "http://127.0.0.1:4100/cowork/html-render/$id?renderToken=${config.html_render_token("a-private-browser-token",id)}"
+    assert !url.contains("private") && url != page_url(peer,"hr-fedcba9876543210fedcba9876543210-html")
 }

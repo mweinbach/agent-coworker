@@ -27,7 +27,7 @@ fn one(req: model_http.Asked, key: str) -> Option<str> {
     value
 }
 
-priv fn token_matches(expected: str, sent: str) -> bool {
+fn token_matches(expected: str, sent: str) -> bool {
     if expected.len() != sent.len() || expected.is_empty() { return false }
     let x: u8 = 0
     for i in 0..expected.len() { x |= expected.byte(i) ^ sent.byte(i) }
@@ -84,6 +84,8 @@ fn preflight_headers(origin: str) -> Vec<(str,str)> {
 priv struct BrowserQuery {
     sent: Option<str> = .None,
     legacy: bool = false,
+    /// The key of one stored page. See `opens_page`.
+    page: Option<str> = .None,
 }
 
 /// The WS client adds its token to an existing URL. Decode each key once and reject
@@ -99,11 +101,16 @@ priv fn browser_query(raw: str) -> Option<BrowserQuery> {
         let key = pair[0..at].clone().replace("+"," ")
         let name = ""
         std.url.decode_component(key, mut name) catch { std.Malformed { .. } => return .None }
-        if !(name is "coworkBrowserToken" | "protocol") { continue }
+        if !(name is "coworkBrowserToken" | "protocol" | "renderToken") { continue }
         if at == pair.len() { return .None }
         let value = ""
         std.url.decode_component(pair[at+1..].clone().replace("+"," "), mut value) catch { std.Malformed { .. } => return .None }
         if name == "protocol" { out.legacy = out.legacy || value.trim() != ""; continue }
+        if name == "renderToken" {
+            if out.page.is_some() { return .None }
+            out.page = .Some(move value)
+            continue
+        }
         if out.sent.is_some() || value.is_empty() { return .None }
         out.sent = .Some(move value)
     }
@@ -130,7 +137,7 @@ fn gate_bound(req: model_http.Asked, port: u16, token: str, addresses: [std.sys.
     let sent = if req.headers.any({ h => h.0 == "x-cowork-browser-token" }) {
         one(req,"x-cowork-browser-token") ?? ""
     } else { query.sent ?? "" }
-    if !token_matches(token,sent) {
+    if !token_matches(token,sent) && !opens_page(req,token,query.page) {
         let browser = origin != "" || req.headers.any({ h => h.0 == "sec-fetch-site" && std.text.ascii_lower_str(h.1) == "cross-site" })
         fail AccessDenied { status: 401, reason: if browser { "Unauthorized browser access" } else { "Unauthorized server access" } }
     }

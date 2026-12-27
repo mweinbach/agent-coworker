@@ -1,0 +1,46 @@
+/// The pages that `html_render` stored, for a frame in the chat. A frame can't send a header, so its URL carries a key
+/// that opens this one page and nothing else. The page runs in a sandbox with an origin of its own.
+namespace server
+
+/// The page that a GET asks for, or `.None` for any other request.
+priv fn page_id(req: model_http.Asked) -> Option<str> {
+    let prefix = protocol.html_render.HTML_RENDER_ROUTE_PREFIX
+    if !(req.method is .Get) || !req.path.starts_with(prefix) { return .None }
+    .Some(req.path[prefix.len()..].clone())
+}
+
+/// Whether the request has the key of the page that it asks for.
+fn opens_page(req: model_http.Asked, token: str, sent: Option<str>) -> bool {
+    if page_id(req) is .Some(id) && sent is .Some(key) && token != "" && protocol.html_render.is_valid_attachment_id(id) {
+        return token_matches(config.html_render_token(token,id),key)
+    }
+    false
+}
+
+/// The answer to a request for a page, or `.None` for any other request.
+fn html_page(home: harness.Home, req: model_http.Asked) -> Option<WorkspaceReply> needs { WorkspaceIo } {
+    let id = page_id(req)?
+    if !protocol.html_render.is_valid_attachment_id(id) { return .Some(no_page(400,"Invalid HTML render ID")) }
+    let .Some(body) = html_tools.read_html_render_file(workspace_context(home),id) else { return .Some(no_page(404,"HTML render not found")) }
+    let fullscreen = protocol.html_render.HTML_RENDER_FULLSCREEN_PARAM
+    if (req.query ?? "").split("&").any({ q => q == fullscreen || q.starts_with("$fullscreen=") }) {
+        body.push_bytes(std.bytes.of_str(protocol.html_render.escape_script_tag()))
+    }
+    .Some(WorkspaceReply { status: 200, headers: page_headers(), body })
+}
+
+priv fn no_page(status: u16, words: str) -> WorkspaceReply {
+    let headers = cors_headers("")
+    headers.push(("Content-Type","text/plain; charset=utf-8"))
+    WorkspaceReply { status, headers, body: std.bytes.of_str(words) }
+}
+
+/// No CORS headers: only the frame itself reads the page.
+fn page_headers() -> Vec<(str,str)> {
+    [
+        ("Content-Type","text/html; charset=utf-8"),
+        ("Content-Security-Policy","sandbox allow-scripts allow-forms allow-popups allow-downloads; frame-ancestors 'self'"),
+        ("Cross-Origin-Resource-Policy","same-origin"), ("X-Content-Type-Options","nosniff"),
+        ("Referrer-Policy","no-referrer"), ("Cache-Control","private, max-age=3600"),
+    ]
+}

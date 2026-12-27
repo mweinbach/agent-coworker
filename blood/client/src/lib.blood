@@ -10,6 +10,7 @@
 ///   Older peers stay readable. Never infer support from a synthetic message.
 /// - Keep the child token inside the worker. Caller-visible errors never include a URL,
 ///   response body, startup line or HTTP header. Only fixed file and device routes get HTTP.
+///   `.Page` gives a URL with a key for one stored page, from which nobody can get the token.
 namespace client
 
 pub struct Options {
@@ -39,11 +40,14 @@ pub enum Event {
     Frame(str),
     /// A workspace HTTP reply. A zero status indicates a transport error.
     File { id: str, status: u16, body: Vec<u8> },
+    /// Where a frame can load a page that `html_render` stored. The URL has the key of that one page, so don't show
+    /// or store it.
+    Page { id: str, url: str },
     /// Last event. The reason is empty if the client chose to disconnect.
     Closed(str),
 }
 
-enum Command { Frame(str), File { id: str, path: str }, Devices(DeviceAction) }
+enum Command { Frame(str), File { id: str, path: str }, Page(str), Devices(DeviceAction) }
 
 /// A closed set of native desktop operations. No caller supplies a URL, method or header.
 pub enum DeviceAction {
@@ -107,6 +111,7 @@ fn Command.size(c: Command) -> u64 {
     match c {
         .Frame(text) => text.len()
         .File { id, path } => id.len() + path.len()
+        .Page(id) => id.len()
         .Devices(.Set { id, .. }) | .Devices(.Forget(id)) => id.len()
         .Devices(_) => 0
     }
@@ -116,6 +121,7 @@ priv fn Event.size(e: Event) -> u64 {
     match e {
         .Frame(text) => text.len()
         .File { id, body, .. } => id.len() + body.len()
+        .Page { id, url } => id.len() + url.len()
         _ => 0
     }
 }
@@ -144,6 +150,11 @@ pub fn Worker.send(w: Worker, text: str) -> bool {
 pub fn Worker.fetch(w: Worker, id: str, path: str) -> bool {
     if id == "" || id.len() > 256 || !file_path(path) { return false }
     w.queue(.File { id: id.clone(), path: path.clone() })
+}
+
+/// Asks for the URL of a stored page. It comes as `.Page`, and is of use until the connection closes.
+pub fn Worker.page(w: Worker, id: str) -> bool {
+    protocol.html_render.is_valid_attachment_id(id) && w.queue(.Page(id.clone()))
 }
 
 /// Keep private control replies separate from the RPC feed, attachments and workspace files.

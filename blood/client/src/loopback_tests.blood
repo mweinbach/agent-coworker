@@ -71,6 +71,10 @@ priv fn mock_live(w: Worker) -> bool needs { std.sys.Clock } {
     let .Answer { id: .Number(1), .. } = decode(result) ?? return false else { return false }
     let .Some(.Frame(done)) = w.wait(5_000) else { return false }
     if !done.contains("turn/completed") { return false }
+    let page = "hr-0123456789abcdef0123456789abcdef-html"
+    if w.page("../secret") || !w.page(page) { return false }
+    let .Some(.Page { id: shown, url }) = w.wait(5_000) else { return false }
+    if shown != page || !url.contains("/cowork/html-render/$page?renderToken=") || url.contains("test-only") { return false }
     if !w.fetch("f1","/cowork/fs/read?path=foo") { return false }
     let .Some(.File { id, status, body }) = w.wait(6_000) else { return false }
     if !w.fetch("large","/cowork/fs/preview?path=large") { return false }

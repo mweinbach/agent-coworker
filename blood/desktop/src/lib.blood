@@ -24,6 +24,8 @@
 /// Usage and the list of tools are in Settings, and also behind /usage and /tools.
 /// A table in a view sorts sizes, times and other amounts of the same unit by what they are worth.
 /// Notices lie above the composer. Rust lays them over its buttons in a narrow window.
+/// Pages that `html_render` made show in the chat at their full height, on macOS. Elsewhere they open in the browser.
+/// Rust also shows them on Windows, and has a larger view of a page.
 /// Pictures from the web are never loaded, and Mermaid diagrams stay code.
 /// Icons are the same Lucide outlines, drawn as strokes so every platform shows them alike.
 /// The title bar is 52 points tall, the macOS unified toolbar height. Rust uses 40.
@@ -149,6 +151,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.connect_at_launch()
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
+    s.live_pages.hosts = native_shell.System.hosts_pages()
     let d = AllWindows { main: move s }
     if d.main.mode == .Main { d.native.restore(d.main.home) }
     let r = ui.app.Runner.open<u64,Msg>()
@@ -292,6 +295,7 @@ priv fn AllWindows.disconnect(mut d: AllWindows) {
 priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
     let dirty = d.settle()
     if d.tend_native(mut r) { dirty = true }
+    if std.mem.take(mut d.native.pages_changed) { dirty = true }
     let now = unix_now()
     if d.main.look_after(0,now,mut r) { dirty = true }
     for s in mut d.small { let id = s.chrome.window; if s.look_after(id,now,mut r) { dirty = true } }
@@ -446,6 +450,9 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             // The settings of a small window are those of the main one.
             .Remember => if s.chrome.window == 0 { s.store_preferences(); dirty = true }
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
+            .Page(id) => ok = worker.page(id)
+            // The address comes from the worker. It is on this computer, so [[safe_link]] would refuse it.
+            .ShowPage(url) => { if (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the page." }; dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
             .ReadLook => { s.act(.Set(.SystemLook(system_is_dark()))); dirty = true }
             .ReadZone => { s.act(.Set(.Zone(time_zone()))); dirty = true }

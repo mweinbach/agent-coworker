@@ -73,6 +73,7 @@ priv fn State.copy_looks(mut s: State, m: State) {
     s.contrast = m.contrast
     s.notify = m.notify
     s.chrome.scale = m.chrome.scale
+    s.live_pages.hosts = m.live_pages.hosts
 }
 
 /// Closes a small window. What is written in it goes to the main one.
@@ -242,6 +243,10 @@ fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.
                 let n = window_of(id) ?? 0
                 if n == 0 { d.main.got_file(id,status,move body) } else if d.at(n) is .Some(i) { d.small[i].got_file(id,status,move body) }
             }
+            .Page { id, url } => {
+                d.main.got_page(id,url)
+                for s in mut d.small { s.got_page(id,url) }
+            }
         }
         if std.sys.Clock.now() - began > 4_000_000 { break }
     }
@@ -401,7 +406,10 @@ fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.Win
                     r.wake_now()
                 }
                 if r.take_shell_then_step() {
+                    let hosts = d.has_pages()
+                    if hosts { native_shell.System.hold_pages(true) }
                     pump = r.begin_step()
+                    if hosts { d.tend_pages(mut r); native_shell.System.hold_pages(false) }
                     if !(pump is .Done) { continue }
                 }
                 if r.check_quit_after_step() { clean = true; return false }
@@ -419,7 +427,11 @@ fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.Win
                     d.show_marks(id,mut lent.session.scene)
                     r.restore_slot(slot,move lent)
                 }
+                // The pages in the chat move in the same moment as the chat.
+                let hosts = d.has_pages()
+                if hosts { native_shell.System.hold_pages(true) }
                 pump = r.after_draw()
+                if hosts { d.tend_pages(mut r); native_shell.System.hold_pages(false) }
             }
             .On { slot, msg } => {
                 let id = if slot is .Some(i) { r.slot_id(i) } else { 0 }

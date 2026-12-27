@@ -47,6 +47,8 @@ struct Feed {
     dated: u64 = 0,
     today: i64 = 0,
     quarter: u64 = 0,
+    /// The pages in the chat, by the names that the server has for them.
+    live: Vec<str> = [],
     /// How many rows there were when the reader left the end.
     seen: u64 = 0,
 }
@@ -71,6 +73,9 @@ struct Group {
     added: u64 = 0, removed: u64 = 0,
     failed: bool = false,
     retry: Option<u64> = .None,
+    /// The rows with a page, and about how much room those take.
+    live: Vec<u64> = [],
+    tall: f32 = 0.0,
 }
 
 struct Row {
@@ -91,6 +96,8 @@ struct Row {
     came_at: u64 = 0,
     finalized: bool = false,
     step: Option<Step> = .None,
+    /// The page that the step made.
+    live: Option<protocol.html_render.HtmlRenderRef> = .None,
     /// The row that draws this one. `group` is what the first row of a group knows about it.
     head: u64 = 0,
     group: Group = Group {},
@@ -164,7 +171,7 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     let next = Row {
         turn: turn.clone(), item: item.clone(), role, label: shorten(label, 160),
         text: body[..n].clone(), details: details[..m].clone(), finalized: done,
-        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), drawn_h: row.drawn_h,
+        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), live: row.live.clone(), drawn_h: row.drawn_h,
     }
     if role is .Agent | .Reason {
         if done { next.blocks = rich_text(next.text) }
@@ -271,6 +278,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
         "toolCall" => {
             let status = string(data,"state")
             f.record(turn,id,.Tool,string(data,"toolName"),kept_json(get(data,"args")),kept_json(get(data,"result")),done,.Some(step_in(data)))
+            f.keep_page(turn,id,data)
             if done { f.cite(turn,id,data) }
             if done && (data.get_view("inputDigest").is_some() || data.get_view("retryOf").is_some()) { f.retry_status(turn,id,data,status) }
         }
@@ -328,6 +336,7 @@ fn Feed.regroup(mut f: Feed) {
         f.rows[i].hidden = f.rows[i].role is .Checklist || (f.rows[i].role is .Note && !f.developer)
         f.hide_script(i)
     }
+    for i in 0..f.rows.len() { let _ = f.hide_copy(i) }
     for i in 0..f.rows.len() { f.join(i) }
     for i in 0..f.rows.len() { if f.rows[i].head == i { f.sum_up(i) } }
     for i in 0..f.rows.len() { if !f.is_note(i) { f.count_sources(i) } }
@@ -339,6 +348,7 @@ priv fn Feed.gather(mut f: Feed, i: u64) {
     if f.rows[i].role is .Note { f.rows[i].hidden = !f.developer }
     if f.rows[i].role is .Checklist { f.rows[i].hidden = true }
     f.hide_script(i)
+    if f.hide_copy(i) is .Some(copy) && f.rows[copy].head != f.rows[i].head { f.sum_up(f.rows[copy].head) }
     f.sum_up(f.rows[i].head)
 }
 
@@ -351,6 +361,30 @@ priv fn Feed.hide_script(mut f: Feed, i: u64) {
     if at >= i { return }
     if f.rows[at].step is .Some(step) && step.state is .Failed | .Denied { return }
     f.rows[at].hidden = true
+}
+
+/// Shows the page that a step made.
+priv fn Feed.keep_page(mut f: Feed, turn: str, item: str, data: std.json.Value) {
+    let .Some(page) = protocol.html_render.extract_html_render_ref(string(data,"toolName"),.Some(get(data,"result"))) else { return }
+    let .Some(i) = f.by_item.get_cloned("${turn.len()}:$turn$item") else { return }
+    if !f.live.contains(page.attachment_id) { f.live.push(page.attachment_id.clone()) }
+    f.rows[i].live = .Some(move page)
+    f.gather(i)
+}
+
+/// The server reports a page a second time, in a step without the words of the agent. Gives back the row that it hid.
+priv fn Feed.hide_copy(mut f: Feed, i: u64) -> Option<u64> {
+    let .Some(page) = f.rows[i].live else { return .None }
+    let id = page.attachment_id.clone()
+    for j in 0..f.rows.len() {
+        if j == i || !(f.rows[j].live is .Some(other) && other.attachment_id == id) { continue }
+        let copy = if f.rows[i].text == "" { i } else { j }
+        // Of two alike, the first stays.
+        if f.rows[copy].text != "" || (f.rows[i].text == "" && f.rows[j].text == "") { copy = std.num.max(i,j) }
+        f.rows[copy].hidden = true
+        return .Some(copy)
+    }
+    .None
 }
 
 priv fn Feed.sum_up(mut f: Feed, head: u64) {
@@ -370,6 +404,7 @@ priv fn Feed.sum_up(mut f: Feed, head: u64) {
                 g.removed += step.removed
                 if step.state is .Failed | .Denied { g.failed = true }
                 if f.rows[i].retryable { g.retry = .Some(i) }
+                if f.rows[i].live is .Some(page) { g.live.push(i); g.tall += likely_page_height(page) }
             }
         }
         if i > head { let _ = f.list.resize(i,0.0) }
@@ -419,7 +454,7 @@ fn Feed.tick(mut f: Feed, now: u64, turn: str) -> bool {
 /// response cannot pull the reader away from a previous message.
 fn estimate_height(row: Row) -> f32 {
     let lines = std.num.min(96,row.text.len()/72 + row.blocks.len())
-    if row.is_step() { return if row.group.count == 0 { 0.0 } else if row.group_fold.open(row.group.failed) { 48.0+38.0*std.num.min(row.group.count,64).to_f32() } else { 40.0 } }
+    if row.is_step() { return if row.group.count == 0 { 0.0 } else { row.group.tall+if row.group_fold.open(row.group.failed) { 48.0+38.0*std.num.min(row.group.count,64).to_f32() } else { 40.0 } } }
     60.0 + 21.0 * lines.to_f32()
 }
 

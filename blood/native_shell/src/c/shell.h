@@ -9,6 +9,8 @@
 //   tray   the number of the row, or "open" for a click on the icon itself
 //   close  the user wants window 0 gone but not the app. Only on macOS
 //   reopen the app was opened again while it showed no window. Only on macOS
+//   page   the number of the page, a line break, and what happened to it: "loaded", "failed", "size" with its height in
+//          points, or "link" with the address that was clicked, each with a line break before what follows
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -42,6 +44,18 @@ uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len);
 uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap);
 // Lets another process of this app come to the front.
 void cowork_shell_yield(void);
+
+// Pages of the server inside a window, above what `ui` draws. Answers 1 where there are any, which is macOS.
+uint64_t cowork_shell_pages_live(void);
+// Everything until the call with 0 reaches the screen at once, so that a page moves together with what is around it.
+void cowork_shell_pages_hold(uint64_t on);
+// Loads a page, which stays out of sight until it has a place. `slot` is a number of the caller's.
+uint64_t cowork_shell_page_open(uint64_t window, uint64_t slot, const uint8_t *url, size_t url_len, const uint8_t *theme, size_t theme_len, const uint8_t *background, size_t background_len);
+void cowork_shell_page_theme(uint64_t window, uint64_t slot, const uint8_t *theme, size_t theme_len, const uint8_t *background, size_t background_len);
+// x, y, width and height of the page and of what may show of it, with y going down, and the size of a point. A page of
+// which nothing may show is hidden, and stops drawing.
+void cowork_shell_page_place(uint64_t window, uint64_t slot, const double *at, size_t len);
+void cowork_shell_page_close(uint64_t window, uint64_t slot);
 
 typedef struct { uint8_t *bytes; size_t len; } CoworkEvent;
 

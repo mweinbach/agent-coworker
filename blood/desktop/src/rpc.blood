@@ -45,6 +45,8 @@ fn State.ready(mut s: State) {
 fn State.closed(mut s: State, reason: str) {
     s.reset_setup_models()
     s.link = .Offline
+    s.live_pages.disconnect()
+    for h in mut s.helper { h.live_pages.disconnect() }
     if reason != "" { s.chat.send_next = false }
     s.steers_ended("The connection was lost before the model took it.")
     s.quick_send = .None

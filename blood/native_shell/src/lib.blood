@@ -26,7 +26,27 @@ pub enum Event {
     Close,
     /// The user opened the app again, for example from the Dock, while it showed no window.
     Reopen,
+    /// Something happened to a page inside a window, by the number that it was opened with.
+    Page { window: u64, slot: u64, news: PageNews },
 }
+
+@derive(Eq)
+pub enum PageNews {
+    Loaded,
+    /// It can't show, or stopped working.
+    Failed,
+    /// How tall all of it is, in points.
+    Tall(f32),
+    /// The user clicked a link in it, or a picture from the web. The page itself never leaves its place.
+    Link(str),
+}
+
+/// A page for [[System.open_page]]. The theme is JSON with `appearance` and `variables`, and the background a CSS colour.
+pub struct WebPage { url: str, theme: str, background: str }
+
+/// Where a page is in its window and what may show of it, in points of `scale`, with y going down.
+@derive(Copy, Eq)
+pub struct PagePlace { x: f32, y: f32, w: f32, h: f32, clip_x: f32, clip_y: f32, clip_w: f32, clip_h: f32, scale: f32 = 1.0 }
 
 @derive(Copy, Eq)
 pub enum WindowState { Normal, Maximized, FullScreen, Away }
@@ -60,6 +80,17 @@ pub service System {
     fn clipboard_png() -> Option<Vec<u8>>
     /// Lets another process of this app come to the front.
     fn yield_front()
+    /// Whether pages can show inside a window. Only macOS can so far.
+    fn hosts_pages() -> bool
+    /// Until it is called with `false`, what `ui` draws and where the pages go waits, to reach the screen at once.
+    fn hold_pages(on: bool)
+    /// Loads a page of this app's server, out of sight until it has a place. `slot` is a number of the caller's.
+    /// The page is always as tall as its place, so the wheel over it goes to what is around it.
+    fn open_page(window: u64, slot: u64, page: WebPage) -> bool
+    fn dress_page(window: u64, slot: u64, theme: str, background: str)
+    /// Without a place the page hides and stops drawing.
+    fn place_page(window: u64, slot: u64, at: Option<PagePlace>)
+    fn close_page(window: u64, slot: u64)
 }
 
 pub shareable extern service SystemSys {
@@ -85,6 +116,18 @@ pub shareable extern service SystemSys {
     fn clipboard(kind: u64, mut out: [u8]) -> u64 = "cowork_shell_clipboard"
     @target(os = "macos", os = "linux", os = "windows")
     fn yield_front() = "cowork_shell_yield"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn pages_live() -> u64 = "cowork_shell_pages_live"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn pages_hold(on: u64) = "cowork_shell_pages_hold"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn page_open(window: u64, slot: u64, url: [u8], theme: [u8], background: [u8]) -> u64 = "cowork_shell_page_open"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn page_theme(window: u64, slot: u64, theme: [u8], background: [u8]) = "cowork_shell_page_theme"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn page_place(window: u64, slot: u64, at: [f64]) = "cowork_shell_page_place"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn page_close(window: u64, slot: u64) = "cowork_shell_page_close"
 }
 
 /// Longer than any answer that the C side gives.
@@ -141,6 +184,19 @@ pub layer System.Live: System needs { SystemSys } {
     }
 
     fn yield_front() { SystemSys.yield_front() }
+
+    fn hosts_pages() -> bool { SystemSys.pages_live() == 1 }
+    fn hold_pages(on: bool) { SystemSys.pages_hold(if on { 1 } else { 0 }) }
+    fn open_page(window: u64, slot: u64, page: WebPage) -> bool { SystemSys.page_open(window, slot, page.url, page.theme, page.background) == 1 }
+    fn dress_page(window: u64, slot: u64, theme: str, background: str) { SystemSys.page_theme(window, slot, theme, background) }
+
+    fn place_page(window: u64, slot: u64, at: Option<PagePlace>) {
+        let p = at ?? PagePlace { x: 0.0, y: 0.0, w: 0.0, h: 0.0, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0 }
+        let n = [p.x.to_f64(), p.y.to_f64(), p.w.to_f64(), p.h.to_f64(), p.clip_x.to_f64(), p.clip_y.to_f64(), p.clip_w.to_f64(), p.clip_h.to_f64(), p.scale.to_f64()]
+        SystemSys.page_place(window, slot, n)
+    }
+
+    fn close_page(window: u64, slot: u64) { SystemSys.page_close(window, slot) }
 }
 
 priv fn clipboard(kind: u64) -> Vec<u8> needs { SystemSys } {
@@ -167,6 +223,12 @@ pub layer System.Nothing: System {
     fn clipboard_files() -> Vec<str> { [] }
     fn clipboard_png() -> Option<Vec<u8>> { .None }
     fn yield_front() {}
+    fn hosts_pages() -> bool { false }
+    fn hold_pages(_on: bool) {}
+    fn open_page(_window: u64, _slot: u64, _page: WebPage) -> bool { false }
+    fn dress_page(_window: u64, _slot: u64, _theme: str, _background: str) {}
+    fn place_page(_window: u64, _slot: u64, _at: Option<PagePlace>) {}
+    fn close_page(_window: u64, _slot: u64) {}
 }
 
 /// Reads an event as `shell.h` describes it: the kind, the window and the rest, with a line break after the first two.
@@ -183,8 +245,25 @@ fn read_event(bytes: [u8]) -> Option<Event> {
         "tray" => if rest.eq(b"open") { .Some(.TrayIcon) } else { .Some(.Tray(digits(rest)?)) }
         "close" => if window == 0 { .Some(.Close) } else { .None }
         "reopen" => .Some(.Reopen)
+        "page" => read_page_news(window, rest)
         _ => .None
     }
+}
+
+/// The number of the page, what happened, and the rest, with line breaks between them.
+priv fn read_page_news(window: u64, bytes: [u8]) -> Option<Event> {
+    let first = line_end(bytes, 0)?
+    let second = line_end(bytes, first + 1)?
+    let slot = digits(bytes[0..first])?
+    let rest = bytes[second + 1..bytes.len]
+    let news: PageNews = match std.text.from_utf8_lossy(bytes[first + 1..second]) {
+        "loaded" => .Loaded
+        "failed" => .Failed
+        "size" => .Tall(digits(rest)?.to_f32())
+        "link" => .Link((try std.text.from_utf8_slice(rest)).ok()?)
+        _ => return .None
+    }
+    .Some(.Page { window, slot, news })
 }
 
 priv fn line_end(bytes: [u8], from: u64) -> Option<u64> {

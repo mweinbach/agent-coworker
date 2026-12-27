@@ -55,6 +55,7 @@ fn handle(mut c: model_http.Caller, s: Listener, sticky: std.sync.Shared<std.syn
     }
     if req.method is .Options { c.answer(204,preflight_headers(origin),[]); return }
     if req.path.starts_with("/cowork/fs/") { workspace(mut c,req,s.home,origin); return }
+    if html_page(s.home,req) is .Some(reply) { c.answer(reply.status,reply.headers,reply.body); return }
     if req.path == "/cowork/health" && req.method is .Get {
         let healthy = (try harness.check(s.home)).is_ok()
         let active = sticky.with_mutex({ mut peers => peers.live.len() })

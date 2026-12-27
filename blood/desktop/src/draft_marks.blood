@@ -31,10 +31,10 @@ fn draft_mark(s: State, mut v: ui.View<Msg>, at: u64, line: str, left: f32) {
     let end = v.measure_text(words[..b],face)
     if has_rtl(words) {
         // The first letter that is selected can be on the right.
-        let (at,places) = turned_places(mut v,words,face)
+        let (letters,places) = turned_places(mut v,words,face)
         let any = false
-        for k in 0..at.len() {
-            if at[k] < a || at[k] > b { continue }
+        for k in 0..letters.len() {
+            if letters[k] < a || letters[k] > b { continue }
             x = if any { std.num.min(x,places[k]) } else { places[k] }
             end = if any { std.num.max(end,places[k]) } else { places[k] }
             any = true

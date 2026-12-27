@@ -260,7 +260,6 @@ priv fn right_to_left(mut v: ui.View<Msg>, lines: Vec<Vec<Piece>>, spans: Vec<Sp
     for s in spans { starts.push(sum); sum += s.text.len() }
     let b = drawing_shaping.bidi(body,drawing_shaping.base_level(body))
     let out: Vec<Turned> = []
-    let right = false
     for line in lines {
         if line.is_empty() { out.push(Turned { pieces: [], lefts: [] }); continue }
         let first = starts[line[0].span]+line[0].from

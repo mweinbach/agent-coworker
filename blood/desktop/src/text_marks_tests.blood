@@ -287,8 +287,7 @@ test "a button that is held for a moment is still clicked" {
 test "words from right to left and without spaces are copied as they are read" {
     let hebrew = "שלום עולם, זה טקסט עם מילה מודגשת ו-English words באמצע. עוד קצת טקסט כדי שהשורה תישבר לשתי שורות לפחות ונראה איך זה נראה כאן. עוד קצת טקסט כדי שהשורה סוף."
     let chinese = "English first 中文混合在一起的一个很长的段落没有空格，所以要看看它会不会把整个中文部分推到下一行去而留下一个很短的第一行。中文混合在一起的一个很长的段落没有空格终。"
-    for rtl in [true,false] {
-        let text = if rtl { hebrew.clone() } else { chinese.clone() }
+    for (rtl,text) in [(true,hebrew),(false,chinese)] {
         let s = State { ready_once: true, active: "a" }
         s.feed.record("t","q",.User,"You","A question here","",true)
         s.feed.record("t","r",.Agent,"Cowork",text.replace("מודגשת","**מודגשת**").replace("所以","**所以**"),"",true)

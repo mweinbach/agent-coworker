@@ -40,8 +40,7 @@ fn State.position_line(mut s: State, body: str, caret: u64) {
 /// Without the control characters, which the field would drop from the line that it holds.
 priv fn normalized_message(raw: str) -> str {
     let clean = std.text.replace(std.text.replace(raw,"\r\n","\n"),"\r","\n")
-    let odd = false
-    for c in clean.chars() { if is_control(c) { odd = true; break } }
+    let odd = for c in clean.chars() { if is_control(c) { break true } } else { false }
     if !odd { return move clean }
     let out: str = ""
     for c in clean.chars() { if c is 0x85 | 0x2028 | 0x2029 { out.push("\n") } else if !is_control(c) { out.push_char(c) } }

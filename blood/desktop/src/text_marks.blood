@@ -141,8 +141,8 @@ fn State.marks_action(mut s: State, action: MarkAction) {
         .Remove => { let _ = s.remove_draft_marks() }
         .Whole => { let body = s.draft_text(); s.select_draft(body,0,body.len()) }
         .Reach(down) => s.reach_line(down)
-        .Step { right, extend, word } => s.step_draft(right,extend,word)
-        .Erase { right, word } => s.erase_draft(right,word)
+        .Step { right, extend, word } => s.step_draft(CaretStep { right, word },extend)
+        .Erase { right, word } => s.erase_draft(CaretStep { right, word })
     }
 }
 

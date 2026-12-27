@@ -559,7 +559,7 @@ fn State.store_chat(mut s: State, chat: Chat) {
     for i in 0..s.chats.len() {
         if s.chats[i].id == chat.id { s.chats[i] = chat.clone(); return }
     }
-    if s.chat_range.start == 0 && s.chats.len() < HISTORY_PAGE { let at = s.first_loose(); let _ = try s.chats.insert(at,chat.clone()) }
+    if s.chat_range.start == 0 && s.chats.len() < HISTORY_PAGE { let at = s.first_loose(); s.chats.insert(at,chat.clone()) ?? return }
 }
 
 /// Where the newest chat goes: below the pinned ones, as the server lists them.
@@ -574,7 +574,7 @@ priv fn State.raise_chat(mut s: State, at: u64) {
     let to = s.first_loose()
     if to >= at { return }
     let .Some(chat) = s.chats.try_remove(at) else { return }
-    let _ = try s.chats.insert(to,move chat)
+    s.chats.insert(to,move chat) ?? return
 }
 
 fn State.event(mut s: State, method: str, p: std.json.Value) {

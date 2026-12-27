@@ -218,10 +218,14 @@ fn State.line_away(mut s: State, body: str, at: u64, down: bool) -> u64 {
     to
 }
 
+/// A step of the caret over a letter or a word.
+@derive(Copy)
+struct CaretStep { right: bool, word: bool }
+
 /// Where one step from `at` leads.
-priv fn caret_step(body: str, at: u64, right: bool, word: bool) -> u64 {
-    if right { if at >= body.len() { at } else if word { word_ahead(body,at) } else { body.next_grapheme(at) } }
-    else if at == 0 { 0 } else if word { word_back(body,at) } else { body.prev_grapheme(at) }
+priv fn caret_step(body: str, at: u64, by: CaretStep) -> u64 {
+    if by.right { if at >= body.len() { at } else if by.word { word_ahead(body,at) } else { body.next_grapheme(at) } }
+    else if at == 0 { 0 } else if by.word { word_back(body,at) } else { body.prev_grapheme(at) }
 }
 
 priv fn State.draft_caret(s: State) -> (u64,u64) {
@@ -230,19 +234,19 @@ priv fn State.draft_caret(s: State) -> (u64,u64) {
 }
 
 /// The caret goes left or right, also into another line.
-fn State.step_draft(mut s: State, right: bool, extend: bool, word: bool) {
+fn State.step_draft(mut s: State, by: CaretStep, extend: bool) {
     let body = s.draft_text()
     let (anchor,head) = s.draft_caret()
-    if extend { let to = caret_step(body,head,right,word); s.select_draft(body,anchor,to); return }
-    let to = if anchor != head { if right { std.num.max(anchor,head) } else { std.num.min(anchor,head) } } else { caret_step(body,head,right,word) }
+    if extend { let to = caret_step(body,head,by); s.select_draft(body,anchor,to); return }
+    let to = if anchor != head { if by.right { std.num.max(anchor,head) } else { std.num.min(anchor,head) } } else { caret_step(body,head,by) }
     s.position_line(body,to)
 }
 
 /// Removes what one step goes over.
-fn State.erase_draft(mut s: State, right: bool, word: bool) {
+fn State.erase_draft(mut s: State, by: CaretStep) {
     let body = s.draft_text()
     let (_,head) = s.draft_caret()
-    let to = caret_step(body,head,right,word)
+    let to = caret_step(body,head,by)
     if to == head { return }
     s.keep_step(.Other,0)
     let (a,b) = (std.num.min(to,head),std.num.max(to,head))

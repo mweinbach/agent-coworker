@@ -133,7 +133,7 @@ priv fn stage_bytes(t: Target, fd: std.os.Fd, bytes: [u8], how: Change) needs {
             if stat_open(source)? != original { fail changed(t.path) }
         } else {
             fill(fd, bytes)?
-            std.sys.set_file_mode(fd, config.PRIVATE_FILE_MODE)?
+            if how == .Private { std.sys.set_file_mode(fd, config.PRIVATE_FILE_MODE)? }
         }
         std.sys.Fs.sync(fd, .Stable)?
     } catch {
@@ -152,13 +152,15 @@ fn staged(t: Target, bytes: [u8], how: Change, ready: || -> Result<(), tool_core
     FileSys, std.sys.Fs, tool_core.Host
 } fails { tool_core.Error } {
     if bytes.len > MAX_BUFFER { fail tool_core.error("File contents exceed the $MAX_BUFFER-byte size limit.") }
-    let dir = directory(parent(t.path)?, true)?
+    let own = how == .Private
+    let dir = directory(parent(t.path)?, .Some(if own { config.PRIVATE_DIR_MODE } else { SHARED_DIR_MODE }))?
     defer std.sys.Fs.close_quiet(move dir)
     let name = leaf_name(t.path)?
     t.recheck(dir, name)?
     let (pid, nonce) = std.sys.Fs.temp_seed(name)
     let tmp = ".cowork-stage-$pid-$nonce.tmp"
-    let fd = temp_file(dir, tmp)?
+    // A changed file gets its old mode back once it's written.
+    let fd = temp_file(dir, tmp, if own || t.previous.is_some() { config.PRIVATE_FILE_MODE } else { SHARED_FILE_MODE })?
     defer std.sys.Fs.close_quiet(move fd)
     let id = stat_open(fd)?.file_id()
     defer discard(dir, tmp, id, 0)

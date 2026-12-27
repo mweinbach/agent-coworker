@@ -143,3 +143,15 @@ test "answers go back in the form that each program reads" {
         }
     }) }
 }
+
+test "a program's own write outside the project asks about the real place" {
+    provide { std.sys.Host } { in_folder({ cwd, plain =>
+        let ctx = tool_core.Context { asks_outside: true, ..plain.clone() }
+        let out = std.path.normalize_in(std.path.host_flavor(),config.join(cwd,"../out.txt"))
+        let call = "{\"file_path\":${loose.text(out).encode()}}"
+        assert claude(ctx,true,"Write",call) == (true,[out.clone()])
+        assert claude(ctx,false,"Write",call) == (false,[out.clone()])
+        // Codex asks for a whole folder, which one answer can't give.
+        assert native(ctx,true,"item/fileChange/requestApproval","{\"grantRoot\":${loose.text(config.join(cwd,"..")).encode()}}") == (false,[])
+    }) }
+}

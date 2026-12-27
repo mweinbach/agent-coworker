@@ -58,7 +58,7 @@ priv fn allowed_in_turn(ctx: tool_core.Context, have: Features, provider: protoc
     }
     match name {
         "bash" => !scoped
-        "edit" | "write" => !ctx.read_only
+        "edit" | "write" => !ctx.read_only && !(ctx.policy is .ReadOnly { .. })
         "webSearch" => has_search(provider, ctx.provider_options)
         "AskUserQuestion" => ctx.is_root && ctx.can_ask
         "memory" => !scoped && ctx.enable_memory && !ctx.advanced_memory

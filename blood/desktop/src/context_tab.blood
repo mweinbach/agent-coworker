@@ -96,6 +96,16 @@ priv fn State.keep_run(mut s: State, v: std.json.Value) {
     s.chrome.facts.runs.push(move next)
 }
 
+/// Runs end with the turn that they are in. One that was stopped sends no last word.
+fn State.end_runs(mut s: State) {
+    if s.chrome.facts.chat != s.active { return }
+    for run in mut s.chrome.facts.runs {
+        if run.state != "running" { continue }
+        run.state = "cancelled"
+        for step in mut run.steps { if step.state is "running" | "queued" | "pending" { step.state = "cancelled" } }
+    }
+}
+
 /// Remembers the plan when a turn writes one. A turn's plan replaces the one before.
 fn State.learn_plan(mut s: State, item: std.json.Value) {
     if string(item,"type") != "todos" { return }

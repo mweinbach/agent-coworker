@@ -286,3 +286,29 @@ test "a request about a document with changes goes out once they are saved" {
         assert s.last_request().contains("Now the table") && s.last_request().contains("kind=\\\"document\\\"")
     }
 }
+
+test "a request about a word says in which paragraph it is" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        assert s.selects("Finch")
+        let place = s.ask_place()
+        assert place.words == "Finch" && place.at == "Page 1" && place.around.contains("Choose Finch Films")
+        assert s.ask_message().contains("<paragraph>") && place.label() == "Page 1, 5 characters selected"
+    }
+}
+
+test "a document that changed on disk can be written over with what the user has" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.word_does(.Type("mine"))
+        s.look_at_word()
+        s.word_answer("sha256:other")
+        assert s.word.file.is_stale && s.word.file.saving.is_none()
+        s.word_does(.File(.Overwrite))
+        assert s.word.file.asked.is_some()
+        s.word_answer("sha256:other")
+        let _ = s.word_turn(WORD_NOW)
+        assert !s.word.file.is_stale && s.word.file.saving.is_some() && s.has_words("mine")
+        assert s.last_request().contains("sha256:other")
+    }
+}

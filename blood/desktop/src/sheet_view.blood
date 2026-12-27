@@ -43,8 +43,15 @@ enum SheetDrag {
     SlicerBar { index: u64, from: f64, x: f64, y: f64 },
 }
 
-@derive(Copy)
-struct SheetStep { version: workbooks.FileVersion, sheet: u64, picked: Picked }
+struct SheetStep {
+    version: workbooks.FileVersion, sheet: u64, picked: Picked,
+    /// The workbook that `version` is of, when the step leads to another version of the file. Otherwise it is that of the step after it.
+    file: Vec<workbooks.OpenFile> = [],
+    /// Roughly the memory that `file` takes.
+    bytes: u64 = 0,
+    /// The turn of the agent that changed the file.
+    turn: str = "",
+}
 
 /// A piece of the sheet as an image. `at` counts pieces from the corner of the sheet.
 @derive(Copy)
@@ -203,7 +210,9 @@ fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, m
     v.save.old = file.needs_new_name()
     v.file.push(move file)
     v.fonts.push(move fonts)
+    let is_same_file = again && !old.save.old && !old.read_only && !v.save.old && !v.read_only
     s.sheet = move v
+    if is_same_file { s.keep_file_before(std.mem.take(mut old.file),std.mem.take(mut old.undo),old.save.version,old.sheet,old.picked) }
     if !again {
         s.preview = Document { path: path.clone() }
         s.query.set("")
@@ -333,6 +342,7 @@ fn State.sheet_changes(mut s: State, ops: Vec<str>) -> bool needs { drawing_font
 
 fn State.make_change(mut s: State, ops: Vec<str>, by: ChangeBy) -> bool needs { drawing_fonts.FontFiles } {
     let step = SheetStep { version: s.sheet.file[0].version(), sheet: s.sheet.sheet, picked: s.sheet.picked }
+    let before = step.version
     let done = try s.sheet.apply(ops)
     if done is .Err(e) {
         if e.message.contains("restrictions can be overridden") && !s.sheet.override_lock {
@@ -351,6 +361,7 @@ fn State.make_change(mut s: State, ops: Vec<str>, by: ChangeBy) -> bool needs { 
     if s.sheet.entry is .None { s.sheet.read_field() }
     // The person let the macro run, which can lock and unlock sheets as they could.
     if by != .Person && ops.any({ op => op.contains("protect_sheet\"") }) { s.sheet.save.person = true }
+    if s.sheet.save.is_done() { s.sheet.save.base = .Some(before) }
     s.save_sheet_ops(ops)
     if by == .Person { s.sheet.tell_edit(ops) }
     if ops.any({ op => op.starts_with("{\"op\":\"change_macros\"") }) { s.code_changed() }
@@ -367,15 +378,34 @@ fn SheetView.apply(mut v: SheetView, ops: Vec<str>) needs { drawing_fonts.FontFi
     }
 }
 
+/// After someone else changed the file, undo leads back to the workbook as it was here. What an agent does in one turn is one step.
+priv fn State.keep_file_before(mut s: State, move file: Vec<workbooks.OpenFile>, move undo: Vec<SheetStep>, of: std.json.Value, sheet: u64, picked: Picked) {
+    s.sheet.undo = move undo
+    s.sheet.save.renewed = true
+    let turn = s.outside.turn.clone()
+    let n = s.sheet.undo.len()
+    if turn != "" && n > 0 && !s.sheet.undo[n-1].file.is_empty() && s.sheet.undo[n-1].turn == turn { return }
+    let version = file[0].version()
+    // Cells take many times the space that they have in the packed file.
+    let bytes = (get(of,"size").as_u64() ?? 0).saturating_mul(16)
+    s.sheet.undo.push(SheetStep { version, sheet, picked, file, bytes, turn })
+    s.sheet.trim_history()
+}
+
 priv fn SheetView.trim_history(mut v: SheetView) {
-    let all = v.undo.len()
-    let from = all.saturating_sub(MAX_SHEET_STEPS)
-    if from > 0 { v.file[0].forget_before(v.undo[from].version) }
-    while from+1 < all && v.file[0].history_bytes() > MAX_SHEET_HISTORY {
-        from += 1
-        v.file[0].forget_before(v.undo[from].version)
+    while v.undo.len() > MAX_SHEET_STEPS || (v.undo.len() > 1 && v.history_size() > MAX_SHEET_HISTORY) {
+        v.undo.drop_front(1)
+        let oldest = v.undo[0].version
+        // It is of the first workbook that a step keeps, or of the open one.
+        let at = v.undo.find_index { step => !step.file.is_empty() }
+        if at is .Some(i) { v.undo[i].file[0].forget_before(oldest) } else { v.file[0].forget_before(oldest) }
     }
-    if from > 0 { v.undo = v.undo.slice(from,all) }
+}
+
+priv fn SheetView.history_size(v: SheetView) -> u64 {
+    let sum = v.file[0].history_bytes()
+    for step in v.undo { sum += step.bytes }
+    sum
 }
 
 /// Goes one step back or forward.
@@ -383,9 +413,15 @@ fn State.sheet_step(mut s: State, forward: bool) needs { drawing_fonts.FontFiles
     if !s.sheet.is_open() || s.sheet.read_only { return }
     if s.sheet.macros.holds() { s.sheet.macros.held.push(.Step(forward)); return }
     let step = if forward { s.sheet.redo.pop() ?? return } else { s.sheet.undo.pop() ?? return }
-    let back = SheetStep { version: s.sheet.file[0].version(), sheet: s.sheet.sheet, picked: s.sheet.picked }
+    let back = SheetStep { version: s.sheet.file[0].version(), sheet: s.sheet.sheet, picked: s.sheet.picked, bytes: step.bytes }
+    let is_other = !step.file.is_empty()
+    if is_other { back.file = s.sheet.swap_file(std.mem.take(mut step.file)) }
     let moved = s.sheet.file[0].restore(step.version,mut s.sheet.fonts[0])
-    if !moved { s.sheet.notice = "This step can't be undone anymore."; return }
+    if !moved {
+        if is_other { let _ = s.sheet.swap_file(std.mem.take(mut back.file)) }
+        s.sheet.notice = "This step can't be undone anymore."
+        return
+    }
     if forward { s.sheet.undo.push(move back) } else { s.sheet.redo.push(move back) }
     s.sheet.sheet = step.sheet
     s.sheet.picked = step.picked
@@ -395,4 +431,12 @@ fn State.sheet_step(mut s: State, forward: bool) needs { drawing_fonts.FontFiles
     s.sheet.macros.known = .None
     s.code_changed()
     s.save_sheet_whole()
+}
+
+priv fn SheetView.swap_file(mut v: SheetView, move file: Vec<workbooks.OpenFile>) -> Vec<workbooks.OpenFile> {
+    v.canvas.clear()
+    v.drawing = .None
+    let old = std.mem.replace(mut v.file,move file)
+    v.file[0].permit(if v.override_lock { workbooks.Permission { restrictions: .Override } } else { workbooks.Permission {} })
+    old
 }

@@ -144,7 +144,8 @@ fn first_line(text: str) -> str from {} {
     body[..body.find("\n") ?? body.len()].trim()
 }
 
-fn step_path(input: std.json.Value) -> str { pick(input,["file_path","path","filePath"]) }
+/// Tools for Office files name the file they read, and a new one that they write.
+fn step_path(input: std.json.Value) -> str { pick(input,["file_path","path","filePath","output","file"]) }
 
 priv fn queries(input: std.json.Value) -> Vec<str> {
     let found: Vec<str> = []
@@ -299,17 +300,20 @@ fn Step.phrase(s: Step) -> str {
 }
 
 /// What the steps of a group did, one clause for each kind, in the order they came: "Read 8 files, ran a command, 1
-/// failed". The first clause names its object when it stands for one step.
-struct Tally { kinds: Vec<(StepKind,u64,bool)> = [], name: str = "", failed: u64 = 0, denied: u64 = 0, stopped: u64 = 0 }
+/// failed". The first clause names its object when it stands for one step, or for many with the same file, which count once.
+struct Tally { kinds: Vec<(StepKind,u64,bool)> = [], name: str = "", files: Vec<(StepKind,str)> = [], failed: u64 = 0, denied: u64 = 0, stopped: u64 = 0 }
 
 fn Tally.add(mut t: Tally, step: Step) {
     if step.kind == .Command && step.state == .Denied { t.denied += 1; return }
     if step.state == .Stopped { t.stopped += 1; return }
     if step.state is .Failed | .Denied { t.failed += 1 }
     let done = step.state == .Done || (step.kind == .Command && step.state == .Failed)
+    let is_file = step.kind is .Read | .Edit | .Create && step.name != ""
+    let more: u64 = if is_file && t.files.any({ own => own.0 == step.kind && own.1 == step.name }) { 0 } else { 1 }
+    if is_file && more == 1 { t.files.push((step.kind,step.name.clone())) }
     for i in 0..t.kinds.len() {
         let (kind,count,past) = t.kinds[i]
-        if kind == step.kind { t.kinds[i] = (kind,count+1,past || done); return }
+        if kind == step.kind { t.kinds[i] = (kind,count+more,past || done); return }
     }
     if t.kinds.is_empty() { t.name = step.name.clone() }
     t.kinds.push((step.kind,1,done))
@@ -546,7 +550,7 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
             d.meta = std.text.join(parts," · ")
         }
         .Read => d.path = middle(step_path(input),160)
-        .Edit | .Create => {}
+        .Edit | .Create => if is_office_tool(name) { d.fact("Changes",office_report(text_output(output))) }
         _ => {
             if code_mode(step.tool) { d.show_code("JavaScript","javascript",script_in(input)) }
             else if shows_html(step.tool) { d.show_code("HTML","html",pick(input,["html"])) }
@@ -557,6 +561,33 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
     d.read_patch(patch_text(.Null,input,output),step,input)
     d.raw = pretty(args,result,step.error)
     d
+}
+
+priv fn is_office_tool(name: str) -> bool { ["doc_","sheet_","slides_"].any({ start => name.starts_with(start) }) }
+
+/// What a tool for Office files says that it changed, without what is only for the agent: the warning before it, the path, and
+/// the numbers of paragraphs.
+priv fn office_report(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with("Untrusted document content:") || line.starts_with("Saved ") || (out.is_empty() && line.trim() == "") { continue }
+        out.push(without_ids(line))
+    }
+    std.text.join(out,"\n").trim()
+}
+
+/// Leaves out names such as `[1FAB5A12]`.
+priv fn without_ids(line: str) -> str {
+    let out = ""
+    let rest = line.clone()
+    while (try rest.find("[")) is .Ok(at) {
+        let is_id = rest.len() >= at+10 && rest.byte(at+9) == ']' && std.bytes.of_str(rest)[at+1..at+9].all({ b => (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') })
+        let end = if is_id { at+10 } else { at+1 }
+        out.push(if is_id { rest[..at].trim_end() } else { rest[..end] })
+        rest = rest[end..].clone()
+    }
+    out.push(rest)
+    out
 }
 
 /// At most this much code is coloured and shown. The copy button has all of it.

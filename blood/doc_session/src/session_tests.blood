@@ -623,6 +623,22 @@ test "a newer file takes over and can be undone" {
     assert e.s.paragraph() == "Two" && e.s.focus.offset == 2
 }
 
+test "files that take over one after the other are one step when they join" {
+    let d = desk("One")?
+    for text in ["Two", "Three"] {
+        let Desk { s: new, .. } = desk(text)?
+        d.s.renew(move new, true)
+    }
+    assert d.shown() == "Three" && !d.s.is_edited()
+    d.s.insert("x")?
+    let Desk { s: last, .. } = desk("Four")?
+    d.s.renew(move last, true)
+    assert d.s.undo()? && d.shown() == "xThree"
+    assert d.s.undo()? && d.shown() == "Three"
+    assert d.s.undo()? && d.shown() == "One"
+    assert d.s.redo()? && d.shown() == "Three" && !d.s.is_edited()
+}
+
 test "paragraphs after a list go on with its numbers" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let d = desk_of(document_with("${para("One")}${para("Two")}${para("Three")}${para("Four")}", [])?)?

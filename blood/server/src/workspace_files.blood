@@ -60,12 +60,13 @@ struct WorkspaceEntry {
     modified_at_ms: Option<i64>,
 }
 
+const MOST_ENTRIES: u64 = 4096
+
 fn directory_entries(ctx: tool_core.Context, path: str, hidden: bool) -> Vec<WorkspaceEntry> needs { WorkspaceIo } fails { WorkspaceError } {
     let dir = pin_directory(path)?
     defer std.os.DirFd.close_quiet(move dir)
     let entries: Vec<WorkspaceEntry> = []
-    let budget: u64 = 1_048_576
-    let visible = tool_files.list(ctx, path, 4096) catch {
+    let visible = tool_files.list(ctx, path, 100_000) catch {
         tool_core.Error { .. } => fail WorkspaceError { status: 400, message: "Could not list directory" }
     }
     for entry in visible {
@@ -76,9 +77,6 @@ fn directory_entries(ctx: tool_core.Context, path: str, hidden: bool) -> Vec<Wor
         let st = std.sys.stat_meta(raw)
         if st.kind != entry.kind || (st.kind == .File && st.nlink != 1) { continue }
         let child = config.join(path, name)
-        let budgeted = child.len() + name.len()
-        if budgeted > budget { fail WorkspaceError { status: 413, message: "Directory listing too large" } }
-        budget -= budgeted
         entries.push(WorkspaceEntry {
             name: name.clone(), path: move child, is_directory: st.kind == .Dir, is_hidden,
             size_bytes: if st.kind == .File { .Some(st.len) } else { .None },
@@ -89,6 +87,13 @@ fn directory_entries(ctx: tool_core.Context, path: str, hidden: bool) -> Vec<Wor
         if a.is_directory != b.is_directory { return if a.is_directory { .Less } else { .Greater } }
         let by_name = std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
         if by_name is .Equal { a.name.cmp(b.name) } else { by_name }
+    }
+    // A very large folder shows its beginning.
+    let budget: u64 = 1_048_576
+    for i in 0..entries.len() {
+        let size = entries[i].path.len()+entries[i].name.len()
+        if i == MOST_ENTRIES || size > budget { entries.truncate(i); break }
+        budget -= size
     }
     entries
 }

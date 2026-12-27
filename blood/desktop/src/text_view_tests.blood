@@ -221,3 +221,23 @@ test "a slow file says so after a moment, and stopping it drops what still comes
     s.open_file("Other.md")
     assert s.browser.busy && s.error == ""
 }
+
+test "text from Windows shows in its encoding and without marks at the ends of lines" {
+    assert text_of([0xff,0xfe,0x48,0,0xe9,0]) == .Some("Hé") && text_of([0xfe,0xff,0,0x48,0,0xe9]) == .Some("Hé")
+    assert text_of(b"caf\xe9\n") == .Some("café\n") && text_of(b"\xef\xbb\xbfplain") == .Some("plain")
+    assert text_of([0x7f,0x45,0x4c,0x46,2,1,0xff]).is_none() && text_of([0x61,0,0x62]).is_none()
+    for name in ["notes.txt","main.py"] { assert read_text(name,"one\r\ntwo\rthree").parts[0].text == "one\ntwo\nthree" }
+}
+
+test "a file that is too long shows its beginning" {
+    let s = State { root: "/Example", link: .Open }
+    s.open_file("/Example/big.log")
+    let id = s.pending.keys_cloned()[0].clone()
+    let body = std.bytes.Bytes.new()
+    while body.len() <= MAX_FILE { body.push_str("a line of the log with é in it\n") }
+    s.got_file(id,200,std.bytes.Bytes.into_vec(move body))
+    assert s.error == "" && s.work.len() == 1
+    let .Some(.Inspect { bytes, .. }) = (try s.work.pop()).ok() else { assert false; return }
+    let d = document("/Example/big.log",move bytes) ?? Document {}
+    assert d.kind == .Plain && d.text.read.is_cut && d.text.read.parts[0].text.starts_with("a line of the log with é")
+}

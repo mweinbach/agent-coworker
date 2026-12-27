@@ -26,6 +26,50 @@ fn pending(clients: Clients, thread: str, previous: Option<str>) -> Option<Offer
     .Some(prompt)
 }
 
+/// Whether a chat waits for the user: with a question, or for an approval.
+priv fn waits(clients: Clients, thread: str) -> (bool,bool) {
+    let .Some(prompt) = pending(clients,thread,.None) else { return (false,false) }
+    let is_approval = prompt.frame.contains("requestApproval")
+    (!is_approval,is_approval)
+}
+
+/// The store knows neither what runs now nor what waits for the user. Lists show both.
+fn with_live_state(clients: Clients, reply: protocol.Reply) -> protocol.Reply {
+    match reply {
+        .ThreadList(page) => {
+            let out = page.clone()
+            for i in 0..out.threads.len() {
+                let t = out.threads[i].clone()
+                if !clients.live.contains(t.id) { continue }
+                let (ask,approval) = waits(clients,t.id)
+                t.has_pending_ask = .Some(ask)
+                t.has_pending_approval = .Some(approval)
+                t.status = protocol.ThreadStatus { kind: "active" }
+                out.threads[i] = t
+            }
+            .ThreadList(out)
+        }
+        .ThreadRead(r) => .ThreadRead(read_live(clients,r))
+        .ThreadHydrate(r) => .ThreadHydrate(read_live(clients,r))
+        .ThreadResume(r) => {
+            let out = r.clone()
+            let (ask,approval) = waits(clients,out.thread.id)
+            out.thread.has_pending_ask = .Some(ask)
+            out.thread.has_pending_approval = .Some(approval)
+            .ThreadResume(out)
+        }
+        _ => reply.clone()
+    }
+}
+
+priv fn read_live(clients: Clients, r: protocol.ThreadReadResult) -> protocol.ThreadReadResult {
+    let out = r.clone()
+    let (ask,approval) = waits(clients,out.thread.id)
+    out.thread.has_pending_ask = .Some(ask)
+    out.thread.has_pending_approval = .Some(approval)
+    out
+}
+
 priv fn settle(mut clients: Clients, thread: str, key: str, result: Result<std.json.Value,protocol.Fault>) -> bool {
     let .Some(a) = clients.live.get_cloned(thread) else { return false }
     let .Some(prompt) = a.decision else { return false }

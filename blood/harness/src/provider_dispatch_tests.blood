@@ -1,30 +1,57 @@
 namespace harness
 
-test "a tool call validated in one batch cannot execute twice or upgrade its access by argument" {
-    let key = std.BTreeSet.new<str>()
+priv fn called(content: Vec<inference.ContentBlock>) -> inference.Message {
+    inference.Message { id: "id", role: .Assistant, created_at: "2026-12-02T00:00:01Z", content: content.clone() }
+}
+
+test "arguments cannot upgrade the access of a call, and a call that broke off does not run" {
+    let used = std.BTreeSet.new<str>()
     let args: Map<str,std.json.Value> = Map.new()
     args.insert("openaiCaller",loose.object([("type",loose.text("programmatic"))]))
-    let block = inference.ContentBlock.ToolCall { id: "b", name: "read", arguments: args }
-    let row = inference.Message { id: "id", role: .Assistant, created_at: "2026-12-02T00:00:01Z", content: [block.clone()] }
-    let first = calls_for(row,.Openai,mut key)?
-    assert first.len() == 1 && !first[0].nested
-    assert (try calls_for(row,.Openai,mut key)).is_err()
-    row.content = [.ToolCall { id: "c", name: "write", partial_json: .Some("{") }]
-    assert (try calls_for(row,.Openai,mut key)).is_err()
+    let row = called([.ToolCall { id: "b", name: "read", arguments: args }])
+    let first = calls_for(row,.Openai,own_ids(mut row,mut used))?
+    assert first.len() == 1 && !first[0].nested && !first[0].broken
+    row = called([.ToolCall { id: "c", name: "write", partial_json: .Some("{") }])
+    assert calls_for(row,.Openai,own_ids(mut row,mut used))?[0].broken
+    // Half a command is a different command.
+    let command: Map<str,std.json.Value> = Map.new()
+    command.insert("command",loose.text("rm -r build"))
+    row = called([.ToolCall { id: "half", name: "bash", arguments: command.clone(), partial_json: .Some(r#"{"command":"rm -r build"#) }])
+    assert calls_for(row,.Together,own_ids(mut row,mut used))?[0].broken
+    row = called([.ToolCall { id: "mended", name: "bash", arguments: command, partial_json: .Some(r#"{"command":"rm -r build""#) }])
+    assert !calls_for(row,.Together,own_ids(mut row,mut used))?[0].broken
     // Chat Completions and Bedrock keep the text next to the arguments.
     let given: Map<str,std.json.Value> = Map.new()
     given.insert("path",loose.text("a.txt"))
-    row.content = [
+    row = called([
         .ToolCall { id: "kept", name: "read", arguments: given, partial_json: .Some(r#"{"path":"a.txt"}"#) },
         .ToolCall { id: "none", name: "listAgents", partial_json: .Some("{}") },
-    ]
-    assert calls_for(row,.Together,mut key)?.len() == 2
-    row.content = [.ToolCall { id: "c", name: "read", provider_meta: inference.ProviderMeta {
+    ])
+    let whole = calls_for(row,.Together,own_ids(mut row,mut used))?
+    assert whole.len() == 2 && !whole[0].broken && !whole[1].broken
+    row = called([.ToolCall { id: "d", name: "read", provider_meta: inference.ProviderMeta {
         extra: config_core.object_of(std.json.Value.parse(r#"{"openaiCaller":{"type":"code_interpreter"}}"#)?) ?? Map.new(),
-    } }]
-    let offered = calls_for(row,.Openai,mut key)?
+    } }])
+    let offered = calls_for(row,.Openai,own_ids(mut row,mut used))?
     assert offered.len() == 1 && offered[0].nested
     assert !from_provider(row.content[0],.Together)
+    row = called([.ToolCall { id: "e", name: " " }])
+    assert (try calls_for(row,.Openai,own_ids(mut row,mut used))).is_err()
+}
+
+test "a call id that comes again gets one of its own in the transcript, and the UI keeps the one it knows" {
+    let used = call_ids([called([.ToolCall { id: "call_0", name: "read" }])])
+    let row = called([
+        .Text { text: "Again" }, .ToolCall { id: "call_0", name: "read" }, .ToolCall { id: "call_0", name: "glob" },
+        .ToolCall { id: "", name: "grep" }, .ToolCall { id: "x|item", name: "bash" },
+    ])
+    let calls = calls_for(row,.Lmstudio,own_ids(mut row,mut used))?
+    assert [c.kept_id.clone() for c in calls] == ["call_0_2","call_0_3","call_1","x|item"]
+    assert [c.call.id.clone() for c in calls] == ["call_0","call_0","","x|item"]
+    assert row.content[1] is .ToolCall { id: "call_0_2", name: "read", .. }
+    let next = called([.ToolCall { id: "x|item", name: "read" }])
+    let _ = own_ids(mut next,mut used)
+    assert next.content[0] is .ToolCall { id: "x_2", .. }
 }
 
 test "the selected provider, endpoint, model, options, tool switch and turn history decide on the next plan" {

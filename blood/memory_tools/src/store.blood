@@ -74,6 +74,23 @@ pub fn AdvancedMemoryStore.upsert_entry(
     saved
 }
 
+/// A slug for a new entry called `name` that doesn't take the place of one with another name. `Q&A` and `Q A` have the
+/// same slug, and so have `旅行 2025` and `仕事 2025`.
+pub fn AdvancedMemoryStore.free_slug(store: AdvancedMemoryStore, dir: str, name: str) -> str needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { tool_core.Error } {
+    let base = slug_for_name(name)
+    let taken: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for e in store.list_entries_in_dir(dir, "workspace")? { taken.insert(e.slug.clone(), e.name.clone()) }
+    let slug = base.clone()
+    let n: u64 = 2
+    while taken.get_cloned(slug) is .Some(other) && std.text.lower(other.trim()) != std.text.lower(name.trim()) {
+        slug = "$base-$n"
+        n += 1
+    }
+    slug
+}
+
 fn AdvancedMemoryStore.write_entry(
     store: AdvancedMemoryStore, how: WriteMode, scope: str, folder: Option<str>, requested: str, patch: EntryPatch,
 ) -> Option<AdvancedMemoryEntry> needs {

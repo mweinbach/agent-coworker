@@ -100,8 +100,9 @@ struct MarkPlace { id: ui.Id, over: ui.Id, at: ui.Rect }
 @derive(Copy)
 struct MarkPress { x: f32, y: f32, clicks: u64, extend: bool, writing: bool }
 
-/// Stands in for the serial of a press while none is down. The library clears it after a press, so a tap that begins and
-/// ends between two turns still shows.
+/// Stands in for the serial of a press while none is down. A press of the window has the serial 0, and the library also sets
+/// that after a press, so a tap that begins and ends between two turns still shows. While a button is down the serial has to
+/// stay as it is: the library ignores the end of a press with another one, and then nothing is clicked.
 priv const NO_PRESS: u64 = 0xffff_ffff_ffff_ffff
 
 /// Words that can be selected: their node in the tree, and where the last frame had them.
@@ -159,6 +160,7 @@ fn State.follow_mouse(mut s: State, mut w: ui.Scene<Msg>) -> bool {
     let dirty = std.mem.replace(mut s.marks.again,false)
     let at = (w.eph.pointer_x,w.eph.pointer_y)
     let serial = w.eph.grip_serial
+    let is_down = w.eph.grip.is_some() || !w.eph.press.is_none()
     if s.marks.ending { s.marks.ending = false; s.marks.held = false }
     if s.marks.pressed is .Some(p) {
         s.marks.pressed = .None
@@ -166,12 +168,12 @@ fn State.follow_mouse(mut s: State, mut w: ui.Scene<Msg>) -> bool {
         s.press_ground(w,p)
         dirty = true
     } else if serial != s.marks.serial && serial != NO_PRESS && (serial != 0 || s.marks.serial == NO_PRESS) {
-        // A serial of 0 is the end of the press that was followed, or else a press that is over already.
-        let id = if serial != 0 { w.eph.press } else { w.eph.focus }
-        if s.press_field(mut w,id,at,serial) { dirty = true }
+        // Without a button that is down, this is a press that is over already.
+        let id = if is_down { w.eph.press } else { w.eph.focus }
+        if s.press_field(mut w,id,at,is_down) { dirty = true }
     }
     if s.marks.held {
-        let down = if s.marks.sent { w.eph.input_grip.is_some() } else { serial != 0 && serial != NO_PRESS }
+        let down = if s.marks.sent { w.eph.input_grip.is_some() } else { is_down }
         if at != s.marks.now { dirty = true }
         s.marks.now = at
         let (dx,dy) = (at.0-s.marks.down.0,at.1-s.marks.down.1)
@@ -192,7 +194,7 @@ fn State.follow_mouse(mut s: State, mut w: ui.Scene<Msg>) -> bool {
         }
     } else { s.heed_draft(w) }
     if s.marks.on && s.marks.has_shifted(w.slab.shown) { dirty = true }
-    if w.eph.grip_serial == 0 { w.eph.grip_serial = NO_PRESS }
+    if w.eph.grip_serial == 0 && !is_down { w.eph.grip_serial = NO_PRESS }
     s.marks.serial = w.eph.grip_serial
     if s.marks.extend.is_some() || s.marks.all { dirty = true }
     if s.marks.copying {
@@ -235,13 +237,13 @@ priv fn State.press_ground(mut s: State, w: ui.Scene<Msg>, p: MarkPress) {
 }
 
 /// A press that the library gave to one of its own fields. Says whether it did.
-priv fn State.press_field(mut s: State, mut w: ui.Scene<Msg>, id: ui.Id, at: (f32,f32), serial: u64) -> bool {
+priv fn State.press_field(mut s: State, mut w: ui.Scene<Msg>, id: ui.Id, at: (f32,f32), is_down: bool) -> bool {
     if id.is_none() { return false }
     // The words of the page take a press through their own node.
     let had = s.marks.on
     let .Some(f) = ui.engine.current_field(w,id) else {
-        // Without a serial this can also be a window that lost the keyboard, which keeps the selection.
-        if serial == 0 && id == s.marks.seat { return false }
+        // Without a press this can also be a window that lost the keyboard, which keeps the selection.
+        if !is_down && id == s.marks.seat { return false }
         s.unmark()
         return had
     }

@@ -1,0 +1,394 @@
+/// Breaks the message into the lines that show, and takes changes to it back.
+///
+/// The native field holds one line that shows. A long line of the message goes on below it, so `State.previous_lines`
+/// may end without a line break. That is the only sign of a wrapped line: the text of the message never changes.
+namespace desktop
+
+/// A message as it was, and its caret.
+struct DraftStep { body: str, caret: u64 }
+
+@derive(Eq, Copy)
+enum DraftEdit { Other, Typing, Spacing, Erasing }
+
+/// What is known about the lines of the message.
+struct DraftWrap {
+    /// The room of a line. Until a window has shown the composer it is 0, and nothing wraps.
+    width: f32 = 0.0,
+    /// How wide letters are, and those that nobody measured yet.
+    widths: Map<u32,f32> = Map.new(),
+    wanted: Vec<u32> = [],
+    /// The last text that was broken, and where its lines begin.
+    text: str = "",
+    starts: Vec<u64> = [],
+    /// The lines may no longer be right, because the width or the letters changed.
+    stale: bool = false,
+    /// Going up and down keeps to this place in the line, as long as the caret is where that left it.
+    column: Option<(u64,f32)> = .None,
+    before: Vec<DraftStep> = [],
+    after: Vec<DraftStep> = [],
+    last: DraftEdit = .Other,
+    last_ns: u64 = 0,
+}
+
+const DRAFT_STEPS: u64 = 100
+/// The caret and a space at the end of a line need some room too.
+const DRAFT_SLACK: f32 = 8.0
+/// What a letter takes until it is measured.
+const LETTER_GUESS: f32 = 8.0
+
+/// Marks and joiners that belong to the letter before them.
+priv fn joins(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36f) || c == 0x200d || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0x20d0 && c <= 0x20ff)
+}
+
+/// Scripts that are written without spaces break between any two letters.
+priv fn stands_alone(c: u32) -> bool { (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef) }
+
+priv fn DraftWrap.letter(w: DraftWrap, c: u32) -> f32 { if joins(c) { 0.0 } else { w.widths.lookup(c) ?? LETTER_GUESS } }
+
+/// Where the lines of a text begin, and the letters that have no width yet.
+priv fn DraftWrap.break_text(w: DraftWrap, body: str) -> (Vec<u64>,Vec<u32>) {
+    let starts: Vec<u64> = [0]
+    let wanted: Vec<u32> = []
+    // The widths of plain letters, without a look-up for each.
+    let plain: Vec<f32> = Vec.with_capacity(128)
+    if w.width > 0.0 { for c in 0..128 { plain.push(w.widths.lookup(c.to_u32()) ?? -1.0) } }
+    let start: u64 = 0
+    // The last place where the line can break, and how much of it is before that.
+    let gap: u64 = 0
+    let gap_x: f32 = 0.0
+    let x: f32 = 0.0
+    let joined = false
+    let i: u64 = 0
+    while i < body.len() {
+        let d = std.text.decode_char(body,i)
+        let next = i+d.len
+        let c: u32 = d.c
+        if c == '\n' {
+            starts.push(next)
+            start = next
+            gap = next
+            x = 0.0
+            joined = false
+        } else if w.width > 0.0 {
+            let glued = joined || joins(c)
+            let known = if glued { 0.0 } else if c < 128 { plain[c.to_u64()] } else { w.widths.lookup(c) ?? -1.0 }
+            if known < 0.0 {
+                if wanted.len() < 512 && !wanted.contains(c) { wanted.push(c) }
+                known = LETTER_GUESS
+            }
+            let alone = stands_alone(c)
+            if alone && !glued && i > start { gap = i; gap_x = x }
+            if x+known > w.width && i > start && c != ' ' && !glued {
+                let cut = if gap > start { gap } else { i }
+                x = if cut == i { 0.0 } else { x-gap_x }
+                starts.push(cut)
+                start = cut
+                gap = cut
+            }
+            x += known
+            if c == ' ' || c == '\t' || c == '-' || alone { gap = next; gap_x = x }
+            joined = c == 0x200d
+        }
+        i = next
+    }
+    (starts,wanted)
+}
+
+/// Where the lines of the message begin.
+fn State.draft_starts(s: State, body: str) -> Vec<u64> {
+    if !s.wrap.starts.is_empty() && s.wrap.text == body { return s.wrap.starts.clone() }
+    s.wrap.break_text(body).0
+}
+
+/// The same, and keeps it for the next question.
+fn State.broken_draft(mut s: State, body: str) -> Vec<u64> {
+    if s.wrap.starts.is_empty() || s.wrap.text != body {
+        let (starts,wanted) = s.wrap.break_text(body)
+        s.wrap.starts = move starts
+        s.wrap.wanted = move wanted
+        s.wrap.text = body.clone()
+    }
+    s.wrap.starts.clone()
+}
+
+/// The line that has byte `at`.
+fn draft_row(starts: Vec<u64>, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = starts.len()
+    while high-low > 1 {
+        let mid = (low+high)/2
+        if starts[mid] <= at { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// Whether the line goes on below without a line break.
+fn runs_on(body: str, starts: Vec<u64>, row: u64) -> bool { row+1 < starts.len() && body.byte(starts[row+1]-1) != '\n' }
+
+/// The end of a line, before its line break.
+fn draft_end(body: str, starts: Vec<u64>, row: u64) -> u64 {
+    if row+1 >= starts.len() { return body.len() }
+    if runs_on(body,starts,row) { starts[row+1] } else { starts[row+1]-1 }
+}
+
+/// Puts the right part of the message into the field again. Says whether that changed something.
+fn State.rewrap(mut s: State) -> bool {
+    let body = s.draft_text()
+    let starts = s.broken_draft(body)
+    let from = s.previous_lines.len()
+    let to = from+s.draft.value.len()
+    let row = draft_row(starts,from)
+    if starts[row] == from && draft_end(body,starts,row) == to { return false }
+    let head = from+s.draft.selection.caret
+    let anchor = s.across ?? from+s.draft.selection.anchor
+    if anchor == head { s.position_line(body,head) } else { s.select_draft(body,anchor,head) }
+    true
+}
+
+/// Keeps the message fitted to its box, and the keyboard in it. Runs in each turn of the loop, and says whether to draw again.
+fn State.tend_draft(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    let fits = s.fit_draft(w)
+    let moves = s.follow_box(mut w)
+    if fits { w.invalidate() }
+    fits || moves
+}
+
+priv fn State.fit_draft(mut s: State, w: ui.Scene<Msg>) -> bool {
+    if draft_field(w) is .Some(id) && w.rect_of(id) is .Some(r) {
+        let room = std.num.max(40.0,r.w-2.0*DRAFT_SIDE-DRAFT_SLACK)
+        if std.f32.abs(room-s.wrap.width) > 0.5 { s.wrap.width = room; s.wrap.stale = true }
+    }
+    // An input method is still writing into the field.
+    if !s.wrap.stale || w.eph.preedit.is_some() || (s.marks.held && s.marks.writing) { return false }
+    s.wrap.stale = false
+    s.wrap.starts.clear()
+    s.rewrap()
+}
+
+/// Measures new letters, while the window is drawn.
+fn State.measure_letters(mut s: State, mut w: ui.Scene<Msg>) {
+    if s.wrap.wanted.is_empty() { return }
+    let face = font(15.0,0)
+    let rest: Vec<u32> = []
+    for c in std.mem.take(mut s.wrap.wanted) {
+        // Eight of them, because one letter is measured with the edges of its box.
+        let wide = w.draft.measure_text(std.text.from_scalar(if c == '\t' { ' ' } else { c }).repeat(8),face)/8.0
+        if w.draft.has_pending_measure() { rest.push(c) } else { s.wrap.widths.insert(c,wide) }
+    }
+    s.wrap.wanted = move rest
+    s.wrap.stale = true
+    s.marks.again = true
+}
+
+/// How far from the left a place in a line is.
+priv fn State.place_x(s: State, body: str, from: u64, to: u64) -> f32 {
+    let x: f32 = 0.0
+    let i = from
+    while i < to { let d = std.text.decode_char(body,i); x += s.wrap.letter(d.c); i += d.len }
+    x
+}
+
+/// The place in a line that is nearest to `x`.
+priv fn State.nearest(s: State, body: str, starts: Vec<u64>, row: u64, x: f32) -> u64 {
+    let end = draft_end(body,starts,row)
+    let i = starts[row]
+    let at: f32 = 0.0
+    while i < end {
+        let next = std.num.min(body.next_grapheme(i),end)
+        let wide = s.place_x(body,i,next)
+        // The end of a line that runs on is the start of the one below.
+        if at+wide/2.0 >= x || (next == end && runs_on(body,starts,row)) { return i }
+        at += wide
+        i = next
+    }
+    end
+}
+
+/// Where the caret goes from `at` when it goes up or down.
+fn State.line_away(mut s: State, body: str, at: u64, down: bool) -> u64 {
+    let starts = s.broken_draft(body)
+    let own = s.previous_lines.len()
+    // The caret can stand at the end of a line that runs on, which is a place of the next line too.
+    let row = if at >= own && at <= own+s.draft.value.len() { draft_row(starts,own) } else { draft_row(starts,at) }
+    let x = if s.wrap.column is .Some((k,x)) && k == at { x } else { s.place_x(body,starts[row],at) }
+    let to = if down { if row+1 < starts.len() { s.nearest(body,starts,row+1,x) } else { body.len() } }
+        else if row > 0 { s.nearest(body,starts,row-1,x) } else { 0 }
+    s.wrap.column = .Some((to,x))
+    to
+}
+
+/// A step of the caret over a letter or a word.
+@derive(Copy)
+struct CaretStep { right: bool, word: bool }
+
+/// Where one step from `at` leads.
+priv fn caret_step(body: str, at: u64, by: CaretStep) -> u64 {
+    if by.right { if at >= body.len() { at } else if by.word { word_ahead(body,at) } else { body.next_grapheme(at) } }
+    else if at == 0 { 0 } else if by.word { word_back(body,at) } else { body.prev_grapheme(at) }
+}
+
+priv fn State.draft_caret(s: State) -> (u64,u64) {
+    let from = s.previous_lines.len()
+    (s.across ?? from+s.draft.selection.anchor,from+s.draft.selection.caret)
+}
+
+/// The caret goes left or right, also into another line.
+fn State.step_draft(mut s: State, by: CaretStep, extend: bool) {
+    let body = s.draft_text()
+    let (anchor,head) = s.draft_caret()
+    if extend { let to = caret_step(body,head,by); s.select_draft(body,anchor,to); return }
+    let to = if anchor != head { if by.right { std.num.max(anchor,head) } else { std.num.min(anchor,head) } } else { caret_step(body,head,by) }
+    s.position_line(body,to)
+}
+
+/// Removes what one step goes over.
+fn State.erase_draft(mut s: State, by: CaretStep) {
+    let body = s.draft_text()
+    let (_,head) = s.draft_caret()
+    let to = caret_step(body,head,by)
+    if to == head { return }
+    s.keep_step(.Other,0)
+    let (a,b) = (std.num.min(to,head),std.num.max(to,head))
+    let left = body[..a].clone()
+    left.push(body[b..])
+    s.position_line(left,a)
+}
+
+/// Remembers the message before a change to it. The letters of a word are one step, with the space before it.
+fn State.keep_step(mut s: State, kind: DraftEdit, ns: u64) {
+    let follows = (kind == .Typing && s.wrap.last is .Typing | .Spacing || kind == .Erasing && s.wrap.last == .Erasing) && ns >= s.wrap.last_ns && ns-s.wrap.last_ns < 750_000_000
+    s.wrap.last = kind
+    s.wrap.last_ns = ns
+    s.wrap.after.clear()
+    if follows { return }
+    let step = s.this_step()
+    if s.wrap.before.len() > 0 && s.wrap.before[s.wrap.before.len()-1].body == step.body { return }
+    // Long texts keep fewer steps.
+    let most = std.num.clamp(4_000_000/(step.body.len()+1),4,DRAFT_STEPS)
+    while s.wrap.before.len() >= most { let _ = s.wrap.before.try_remove(0) }
+    s.wrap.before.push(move step)
+}
+
+priv fn State.this_step(s: State) -> DraftStep { DraftStep { body: s.draft_text(), caret: s.draft_caret().1 } }
+
+fn State.undo_draft(mut s: State, redo: bool) {
+    let now = s.this_step()
+    let last = if redo { try s.wrap.after.pop() } else { try s.wrap.before.pop() }
+    let .Ok(found) = last else { return }
+    if redo { s.wrap.before.push(move now) } else { s.wrap.after.push(move now) }
+    s.wrap.last = .Other
+    s.position_line(found.body,found.caret)
+}
+
+/// Another message is in the box now, so there is nothing to take back.
+fn State.forget_steps(mut s: State) {
+    s.wrap.before.clear()
+    s.wrap.after.clear()
+    s.wrap.last = .Other
+}
+
+/// The keys that cross the ends of the line in the field.
+fn draft_edge_keys(s: State, mut v: ui.View<Msg>) {
+    let far = s.across.is_some()
+    let k = s.draft.selection
+    let first = s.previous_lines != "" && k.caret == 0
+    let last = s.following_lines != "" && k.caret == s.draft.value.len()
+    for right in [false,true] {
+        let edge = if right { last } else { first }
+        let key: ui.KeyIn = if right { .Right } else { .Left }
+        if far || (edge && k.empty()) { v.on_key(key,ui.Mods {},.Marks(.Step { right, extend: false, word: false })) }
+        if far || edge {
+            v.on_key(key,ui.Mods { shift: true },.Marks(.Step { right, extend: true, word: false }))
+            v.on_key(key,ui.Mods { shift: true, ..word_mods() },.Marks(.Step { right, extend: true, word: true }))
+        }
+        if far || !edge || !k.empty() { continue }
+        v.on_key(key,word_mods(),.Marks(.Step { right, extend: false, word: true }))
+        let gone: ui.KeyIn = if right { .Delete } else { .Backspace }
+        v.on_key(gone,ui.Mods {},.Marks(.Erase { right, word: false }))
+        v.on_key(gone,word_mods(),.Marks(.Erase { right, word: true }))
+    }
+}
+
+/// What goes by words: Option on a Mac and Control elsewhere.
+priv fn word_mods() -> ui.Mods { if std.os.macos() { ui.Mods { opt: true } } else { ui.Mods { cmd: true } } }
+
+priv fn even_letters() -> State {
+    let s = State { active: "alpha" }
+    for c in 32..127 { s.wrap.widths.insert(c.to_u32(),10.0) }
+    s.wrap.width = 100.0
+    s
+}
+
+test "a long line wraps at words, and the text of the message stays as it was" {
+    let s = even_letters()
+    let body = "one two three four\nfive abcdefghijklmnopq"
+    s.set_draft(body)
+    assert s.draft_starts(body) == [0,8,19,24,34]
+    assert s.draft_text() == body && s.draft.value == "klmnopq"
+    // Up and down keep the column, also over a shorter line.
+    s.act(.JumpLine(false))
+    assert s.draft.value == "abcdefghij" && s.draft.selection.caret == 7
+    s.act(.JumpLine(false))
+    assert s.draft.value == "five " && s.draft.selection.caret == 4
+    s.act(.JumpLine(false))
+    assert s.draft.value == "three four" && s.draft.selection.caret == 7
+    s.act(.JumpLine(true))
+    s.act(.JumpLine(true))
+    assert s.draft.value == "abcdefghij" && s.draft.selection.caret == 7
+    assert s.draft_text() == body
+}
+
+test "typing moves words to the next line and back, and undo takes the message back" {
+    let s = even_letters()
+    s.set_draft("aaaa bbbb")
+    s.act(.Draft(letters_typed(s,"c")))
+    assert s.draft_text() == "aaaa bbbbc" && s.previous_lines == ""
+    s.act(.Draft(letters_typed(s,"d")))
+    assert s.previous_lines == "aaaa " && s.draft.value == "bbbbcd" && s.draft.selection.caret == 6
+    s.act(.Draft(letters_typed(s," ")))
+    s.insert_lines("\nnew")
+    assert s.draft_text() == "aaaa bbbbcd \nnew"
+    s.undo_draft(false)
+    assert s.draft_text() == "aaaa bbbbcd "
+    s.undo_draft(false)
+    assert s.draft_text() == "aaaa bbbbcd"
+    s.undo_draft(false)
+    assert s.draft_text() == "aaaa bbbb" && s.previous_lines == ""
+    for _ in 0..3 { s.undo_draft(true) }
+    assert s.draft_text() == "aaaa bbbbcd \nnew"
+    s.undo_draft(true)
+    assert s.draft_text() == "aaaa bbbbcd \nnew"
+}
+
+test "the arrow keys and deleting go over the ends of a line" {
+    let s = even_letters()
+    s.set_draft("aaaa bbbbbbb\nc")
+    assert s.draft.value == "c"
+    s.act(.Marks(.Step { right: false, extend: false, word: false }))
+    s.act(.Marks(.Step { right: false, extend: false, word: false }))
+    assert s.draft.value == "bbbbbbb" && s.draft.selection.caret == 7
+    s.act(.Marks(.Erase { right: true, word: false }))
+    assert s.draft_text() == "aaaa bbbbbbbc"
+    s.position_line("aaaa bbbbbbbc",5)
+    assert s.draft.value == "bbbbbbbc" && s.draft.selection.caret == 0
+    s.act(.Marks(.Erase { right: false, word: false }))
+    assert s.draft_text() == "aaaabbbbbbbc"
+    s.set_draft("aaaa bbbbbbb")
+    s.position_line("aaaa bbbbbbb",5)
+    s.act(.Marks(.Step { right: false, extend: true, word: true }))
+    assert s.draft_marks() == .Some((0,5)) || s.draft.selected() == "aaaa "
+}
+
+test "scripts without spaces break anywhere, and an emoji stays whole" {
+    let s = even_letters()
+    for c in "日本語".chars() { let n: u32 = c; s.wrap.widths.insert(n,30.0) }
+    let body = "日本語日本語"
+    assert s.draft_starts(body) == [0,9]
+    let family = "aaaaaaaaaa👩‍👩‍👧"
+    assert s.draft_starts(family) == [0,10]
+}
+
+priv fn letters_typed(s: State, text: str) -> ui.FieldChange {
+    ui.FieldChange { operation: .Type, text: text.clone(), selection: s.draft.selection, basis: .None, time_ns: 1 }
+}

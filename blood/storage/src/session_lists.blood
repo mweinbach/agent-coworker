@@ -141,6 +141,23 @@ pub fn SessionDb.working_directories(mut db: SessionDb) -> Vec<str> needs { std.
     out
 }
 
+/// Where a session belongs.
+pub struct SessionPlace { pub folder: str, pub project: Option<str>, pub is_child: bool }
+
+pub fn SessionDb.place(mut db: SessionDb, session_id: str) -> Option<SessionPlace> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Option<SessionPlace> {
+        let rows = tx.query_params(
+            """
+            SELECT s.working_directory, s.parent_session_id, m.project_path
+            FROM sessions s LEFT JOIN thread_metadata m ON m.thread_id = s.session_id WHERE s.session_id = ?1
+            """,
+            [text(session_id)],
+        )?
+        let .Some(folder) = text_at(rows, 0, 0) else { return .None }
+        .Some(SessionPlace { folder, project: text_at(rows, 0, 2), is_child: text_at(rows, 0, 1).is_some() })
+    })?
+}
+
 pub fn SessionDb.working_directory(mut db: SessionDb, session_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     db.read(|mut tx: bsqlite.Database| -> Option<str> {
         text_at(tx.query_params("SELECT working_directory FROM sessions WHERE session_id = ?1", [text(session_id)])?, 0, 0)

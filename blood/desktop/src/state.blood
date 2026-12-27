@@ -324,12 +324,13 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
     let copied = s.chat.copied.clone()
     let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     let looks = msg is .Chat(.Look(.Open(_,_),_))
-    let (renaming,sheet) = (s.chrome.renaming.clone(),s.sheet_field())
+    let (renaming,entry,sheet) = (s.chrome.renaming.clone(),s.browser.renaming.clone(),s.sheet_field())
     s.act(move msg)
     if s.chat.copied != copied && s.chat.copied != "" { cmds.after(std.time.millis(1600),.Chat(.CopySeen(s.chat.copied.clone()))) }
     // The arrow keys would go to the composer.
     if looks { cmds.focus(in_window("picture-preview").child("place").child("stage")); return }
     if s.chrome.renaming != "" && s.chrome.renaming != renaming { cmds.focus(s.rename_field()); return }
+    if s.browser.renaming != "" && s.browser.renaming != entry { cmds.focus(s.rename_entry_field()); return }
     if s.sheet_field() != sheet && !s.sheet_field().is_none() { cmds.focus(s.sheet_field()); return }
     if compose && s.screen == .Chat {
         cmds.focus(composer_key(s.active == "" && s.feed.rows.is_empty()))

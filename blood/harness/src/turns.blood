@@ -24,10 +24,14 @@ priv struct Receipt {
     @wire.Json(non_empty) turn_id: str,
 }
 
+/// As in [[TurnHistory]] and `backup_claim.blood`.
+priv const MAX_TURNS: u64 = 16_384
+priv const TOO_LONG: str = "This chat is too long to go on. Start a new one."
+
 @derive(wire.Json)
 struct TurnHistory {
-    @wire.Json(name: "harnessTurns", max_items: 1024) turns: Vec<protocol.Turn>,
-    @wire.Json(name: "harnessReceipts", max_items: 1024) receipts: Vec<Receipt>,
+    @wire.Json(name: "harnessTurns", max_items: 16384) turns: Vec<protocol.Turn>,
+    @wire.Json(name: "harnessReceipts", max_items: 16384) receipts: Vec<Receipt>,
     @wire.Json(name: "harnessRuntime", optional) runtime: Option<ProviderState> = .None,
     @wire.Json(name: "harnessToolCalling", optional) tool_calling: Option<protocol.ToolCallingConfig> = .None,
     @wire.Json(name: "harnessMaxSteps", optional, min: 1, max: 1000) max_steps: Option<u64> = .None,
@@ -130,18 +134,17 @@ priv fn claim_turn(home: Home, p: protocol.TurnStartParams) -> Option<Job> needs
     // The replayable transcript can outgrow a request. Let prepare_history compact it,
     // while bounding both the serialized receipt list and the canonical transcript.
     if row.data.messages.len() >= MAX_HISTORY_MESSAGES || wire.encode<TurnHistory>(history).len() > 16_777_216 {
-        fail invalid("The thread is full.")
+        fail invalid(TOO_LONG)
     }
     let left: u64 = 128 * 1024 * 1024
     for v in row.data.messages {
         let bytes = v.encode().len()
-        if bytes > left { fail invalid("The thread is full.") }
+        if bytes > left { fail invalid(TOO_LONG) }
         left -= bytes
     }
     let state = row.data.clone()
-    if history.turns.len() >= 1024 || history.active() {
-        fail invalid("The thread is full or already has a turn in progress.")
-    }
+    if history.active() { fail invalid("This chat already has a turn in progress.") }
+    if history.turns.len() >= MAX_TURNS { fail invalid(TOO_LONG) }
     let id = fresh_id()?
     if key is .Some(k) { history.receipts.push(Receipt { client_id: k.clone(), hash: digest, turn_id: id.clone() }) }
     // Close the check-to-claim race with restore. Once the durable claim is

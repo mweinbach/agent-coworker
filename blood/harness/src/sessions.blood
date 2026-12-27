@@ -22,12 +22,27 @@ pub fn check(home: Home) needs { Disk } fails { protocol.Fault } {
     let _ = db.journal_totals() catch { _ => fail busy() }
 }
 
+/// A chat that the user owns. What changes a thread takes only these.
 fn require(mut db: storage.SessionDb, home: Home, id: str) -> storage.SessionRecord needs { std.sys.Fs } fails { protocol.Fault } {
+    let row = readable(mut db,home,id)?
+    if row.data.parent_session_id.is_some() { fail no_session() }
+    row
+}
+
+/// A chat or the transcript of one of its subagents.
+fn readable(mut db: storage.SessionDb, home: Home, id: str) -> storage.SessionRecord needs { std.sys.Fs } fails { protocol.Fault } {
     let result = db.session(id) catch { _ => fail busy() }
     let .Some(row) = result else { fail no_session() }
     if (db.metadata(id) catch { _ => fail busy() }) is .Some(m) && m.project_path is .Some(dir) && dir != home.cwd { fail no_session() }
-    if row.data.working_directory != home.cwd || row.data.parent_session_id.is_some() { fail no_session() }
+    if row.data.working_directory != home.cwd { fail no_session() }
     row
+}
+
+/// The checks of [[readable]] without reading the conversation.
+fn require_place(mut db: storage.SessionDb, home: Home, id: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    let .Some(place) = (db.place(id) catch { _ => fail busy() }) else { fail no_session() }
+    if place.project is .Some(dir) && dir != home.cwd { fail no_session() }
+    if place.folder != home.cwd { fail no_session() }
 }
 
 fn summary(mut db: storage.SessionDb, row: storage.SessionRecord) -> protocol.Thread needs { std.sys.Fs } fails { protocol.Fault } {
@@ -121,7 +136,7 @@ pub fn route(home: Home, request: protocol.Request) -> protocol.Reply needs { Di
         .ThreadRead(p) => read_thread(mut db,home,p.thread_id,p.include_turns,.None,false)?
         .ThreadHydrate(p) => read_thread(mut db,home,p.thread_id,p.include_turns,p.after_seq,true)?
         .ThreadResume(p) => {
-            let row = require(mut db,home,p.thread_id)?
+            let row = readable(mut db,home,p.thread_id)?
             let thread = summary(mut db,row)?
             let health = replay_health(mut db,p.thread_id,p.after_seq ?? 0,thread.last_event_seq)?
             .ThreadResume(protocol.ThreadResumeResult { thread, replay_health: .Some(health) })

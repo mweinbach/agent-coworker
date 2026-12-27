@@ -73,3 +73,18 @@ test "with reduced motion words show when they arrive" {
     f.stream("t","m",.Agent," three")
     assert f.rows[0].shown == 13
 }
+
+test "a message that was read half written goes on once the server follows the chat, and says nothing twice" {
+    let f = Feed {}
+    let half = r#"{"turns":[{"id":"t","status":"inProgress","items":[{"id":"m","type":"agentMessage","text":"One two"}]}]}"#
+    assert f.load(std.json.Value.parse(half)?) == "t"
+    f.stream("t","m",.Agent," three")
+    f.stream("t","n",.Agent,"New")
+    assert f.rows.len() == 1 && f.rows[0].text == "One two" && f.rows[0].finalized
+    f.follow()
+    f.stream("t","m",.Agent," three")
+    assert f.rows[0].text == "One two three" && !f.rows[0].finalized
+    f.record("t","m",.Agent,"Cowork","One two three.","",true)
+    f.stream("t","m",.Agent," late")
+    assert f.rows[0].text == "One two three." && f.rows[0].finalized
+}

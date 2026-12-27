@@ -64,6 +64,8 @@ struct AgentState {
     managed: std.BTreeMap<str,str> = std.BTreeMap.new(),
     active: std.BTreeMap<str,ActiveAgent> = std.BTreeMap.new(),
     work: Vec<AgentTicket> = [],
+    /// Workers without a job, by number.
+    idle: std.BTreeMap<u64,bool> = std.BTreeMap.new(),
     running_roots: u64 = 0,
     running_users: u64 = 0,
     /// Turns of people which wait for a worker, by turn.
@@ -190,11 +192,22 @@ fn interrupt_agent_work(request: protocol.TurnInterruptParams, primary: bool) ->
     }
 }
 
-fn agent_take() -> Option<AgentTicket> needs { AgentPool } {
+/// How many workers with a lower number have nothing to do.
+fn AgentState.idle_before(q: AgentState, worker: u64) -> u64 {
+    let n: u64 = 0
+    for other in q.idle.keys_cloned() { if other < worker { n += 1 } }
+    n
+}
+
+/// The next job, for the worker with this number. The first idle ones take the jobs, because each worker that ever ran a
+/// long chat keeps the memory for it: one chat used to grow twenty of them.
+fn agent_take(worker: u64 = 0) -> Option<AgentTicket> needs { AgentPool } {
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)
     // Keep lanes for children even if every running background root is waiting for one.
     shared.with_mutex { mut q =>
+        q.idle.insert(worker,true)
+        if q.idle_before(worker) >= q.work.len() { return .None }
         for i in 0..q.work.len() {
             let user = q.work[i].user
             let root = q.work[i].root && !user
@@ -202,9 +215,23 @@ fn agent_take() -> Option<AgentTicket> needs { AgentPool } {
             let .Ok(ticket) = try q.work.remove(i) else { return .None }
             if user { q.running_users += 1 }
             if root { q.running_roots += 1 }
+            let _ = q.idle.remove(worker)
             return .Some(ticket)
         }
         .None
+    }
+}
+
+/// How long an idle worker may sleep, in milliseconds. The first two look often, and the others get their turn while those
+/// are busy.
+fn idle_pause(worker: u64) -> u64 needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    match shared.with_mutex({ mut q => q.idle_before(worker) }) {
+        0 | 1 => 40
+        2 => 80
+        3 => 160
+        _ => 400
     }
 }
 

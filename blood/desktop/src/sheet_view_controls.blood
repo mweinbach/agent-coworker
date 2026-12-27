@@ -13,6 +13,12 @@ struct ToolLook { on: bool = false, usable: bool = true }
 
 /// A square button with an icon. One that is `on` keeps the wash of a pressed one.
 fn sheet_tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, press: ToolLook, move msg: Msg) {
+    sheet_tool_with(mut v,p,key,name,label,press,move msg) { mut v => () }
+}
+
+/// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.
+@inline
+fn sheet_tool_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, press: ToolLook, move msg: Msg, extra: |mut ui.View<Msg>| -> ()) {
     if !press.usable {
         v.row(key,ui.Box { w: .Fixed { pt: SHEET_TOOL }, h: .Fixed { pt: SHEET_TOOL }, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
@@ -23,6 +29,7 @@ fn sheet_tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, pr
     let style = v.style(ui.Style { bg: .Some(if press.on { p.select } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, font: font(0.0,0), pad: ui.Insets.zero() })
     v.stack(key,ui.Box.fixed(SHEET_TOOL,SHEET_TOOL)) { mut v =>
         v.button_box("action",label,.Fill,.Fill,style,move msg)
+        extra(mut v)
         v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
             symbol(mut v,"icon",name,18.0,p.text)
@@ -33,8 +40,9 @@ fn sheet_tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, pr
 /// A square button that opens a menu below it.
 @inline
 fn sheet_tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, usable: bool, items: || -> Vec<MenuItem>) {
-    sheet_tool(mut v,p,key,name,label,ToolLook { on: s.popup.key == key, usable },.Popup(.Close))
-    if usable { opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } } }
+    sheet_tool_with(mut v,p,key,name,label,ToolLook { on: s.popup.key == key, usable },.Popup(.Close)) { mut v =>
+        opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } }
+    }
 }
 
 /// A quiet button with a word and an arrow, which opens a menu below it.

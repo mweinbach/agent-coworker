@@ -44,13 +44,13 @@ fn edit_by(
     let to_text = is_text_name(extension_of(output))
     if ops.len == 0 && own.is_new && !to_text { return EditedFile { bytes: own.bytes, report: sheet_edit.EditReport {}, notes: own.notes } }
     let opened = open_package_by(open_package(own.bytes)?, "book.xlsx", clock, progress) { mut file => read(mut file) }?
-    let OpenBook { book, file, .. } = opened
+    let OpenBook { book, file, calculated, .. } = opened
     let .Some(own_file) = file else { fail error(NO_WORKBOOK) }
     book.path = known_path(output)
     if ops.len == 0 && to_text { return as_text(book, sheet, output, sheet_edit.EditReport {}, own.notes)? }
     if ops.len > 0 && is_same_name(source, output) { check_write_lock(book.write_lock, permission)? }
     let moment = clock.moment(book.date1904)
-    let editor = sheet_edit.Editor.new(own_file, book) catch { sheet_edit.Error { message } => fail error(message) }
+    let editor = editor_of(own_file, book, calculated)?
     editor.set_restraint(permission.restrictions)
     give_books(mut editor, ops, clock, progress)?
     let report = editor.edit_with_fonts(ops, moment, mut fonts) catch { sheet_edit.Error { message } => fail error(message) }

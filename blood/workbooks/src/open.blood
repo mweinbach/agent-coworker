@@ -29,6 +29,8 @@ pub struct OpenBook {
     pub name: str
     /// What the new workbook of an older file leaves out. None when the file is as it was.
     pub left_out: Option<Vec<str>> = .None
+    /// The cells that got a value when the file was opened, because it has only their formulas.
+    calculated: Vec<sheet_formulas.Key> = []
 }
 
 impl sheet_layout.PictureFiles for OpenBook {
@@ -231,7 +233,42 @@ fn open_package_by(
         .Err(why) => fail plain(why.message)
     }
     book.path = known_path(file_name)
-    OpenBook { book, file: .Some(file), name: after_folder(file_name) }
+    let calculated = calculate_missing(mut book, clock)
+    OpenBook { book, file: .Some(file), name: after_folder(file_name), calculated }
+}
+
+/// Scripts write formulas without their values, and those would look like empty cells. Excel calculates them when it opens such a
+/// file, and so does this. A file that has all values keeps them. Gives the cells that have another value now.
+fn calculate_missing(mut book: sheet_model.Workbook, clock: Clock) -> Vec<sheet_formulas.Key> {
+    if count_missing(book) == 0 { return [] }
+    let moment = clock.moment(book.date1904)
+    let formulas = sheet_formulas.Formulas.new()
+    let changed = sheet_formulas.recalculate(mut book, [], moment, mut formulas).changed
+    let left = count_missing(book)
+    if left > 0 {
+        let what = if left == 1 { "1 formula has no value in the file and was" } else { "$left formulas have no value in the file and were" }
+        book.notes.push("$what not calculated here, so ${if left == 1 { "its cell looks" } else { "their cells look" }} empty until Excel opens the file.")
+    }
+    changed
+}
+
+/// How many formulas have no value.
+fn count_missing(book: sheet_model.Workbook) -> u64 {
+    let count: u64 = 0
+    for sheet in book.sheets {
+        for block in sheet.rows.blocks() {
+            if block.formula_count() == 0 { continue }
+            for at in 0..block.len() {
+                for cell in block.row(at).cells { if cell.is_empty() && cell.has_formula() { count += 1 } }
+            }
+        }
+    }
+    count
+}
+
+/// An editor for a file that was opened here.
+fn editor_of(move file: sheet_files.XlsxFile, move book: sheet_model.Workbook, calculated: [sheet_formulas.Key]) -> sheet_edit.Editor fails { Error } {
+    sheet_edit.Editor.new_with_values(file, book, calculated) catch { sheet_edit.Error { message } => fail error(message) }
 }
 
 /// Reads a workbook of any format, for those who only want its content.

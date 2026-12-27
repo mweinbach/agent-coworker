@@ -18,7 +18,7 @@ test "a question about a file says whether the file is in the project" {
 }
 
 /// The title, the word in the badge, and its colour.
-priv fn Decision.words(d: Decision, root: str) -> (str,str,Hue) {
+fn Decision.words(d: Decision, root: str) -> (str,str,Hue) {
     if d.file { return ("Allow file access",if d.in_project(root) { "Approval needed" } else { "Outside workspace" },.Warning) }
     if d.sandboxed() { return ("Re-run outside sandbox?","Full access",.Bad) }
     if d.heading != "" && d.detail != "" { return (d.heading.clone(),if d.risky() { "High risk" } else { "Approval needed" },if d.risky() { .Bad } else { .Warning }) }
@@ -32,9 +32,14 @@ priv fn Decision.words(d: Decision, root: str) -> (str,str,Hue) {
     }
 }
 
+/// The command, or the path of a file. The server puts the name of its own tool before a path.
+fn Decision.subject(d: Decision) -> str {
+    if d.file && d.command.starts_with("apply_patch ") { d.command[12..].clone() } else { d.command.clone() }
+}
+
 /// Whether the file of a request is in the open project. Such a question comes only if the user's settings want one.
 priv fn Decision.in_project(d: Decision, root: str) -> bool {
-    let path = if d.command.starts_with("apply_patch ") { d.command[12..].clone() } else { d.command.clone() }
+    let path = d.subject()
     if root == "" || path.contains("..") || !path.starts_with(root) { return false }
     root.ends_with("/") || root.ends_with(r"\") || path[root.len()..].starts_with("/") || path[root.len()..].starts_with(r"\")
 }
@@ -86,14 +91,14 @@ priv fn approval_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room
             set_text(mut v,"path",d.folder,Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.dim },room-22.0)
         }
     }
-    let command = d.command.clone()
-    preview(mut v,p,"command",command,room,!d.file && d.detail == "")
+    preview(mut v,p,"command",d.subject(),room,!d.file && d.detail == "")
     let explained = d.heading != "" && d.detail != ""
     if d.detail != "" {
         if d.detail.contains("\n") { preview(mut v,p,"detail",d.detail,room,false) }
         else { set_text(mut v,"detail",d.detail,p.small(p.dim),room) }
     }
-    let why = if explained { "" } else { reason_words(d.reason) }
+    // For a file the reason can be just the name of the tool, which says nothing new.
+    let why = if explained || (d.file && !d.reason.contains(" ")) { "" } else { reason_words(d.reason) }
     if d.sent { receipt(mut v,p); return }
     let sandboxed = d.sandboxed()
     let (no,yes) = if sandboxed { ("Keep blocked","Run with full access") } else { ("Deny","Approve") }

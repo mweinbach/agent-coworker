@@ -143,42 +143,10 @@ fn Book.widget(mut d: Book, field_id: u64, a: std.json.Value, show: str) -> u64 
     d.set(id, "Parent", field_id)
     d.put_int(id, "F", if flag(a, "hidden", false) { 2 } else { 4 })
     if show != "" { d.put_name(id, "CoworkOn", show) }
+    let turn = d.geometry(page)?.turn
+    if turn != 0 { let mk = d.child(id, "MK")?; d.put_int(mk, "R", turn.to_u64()) }
     d.push(field_id, "Kids", id)?
     id
-}
-
-fn Book.update_widget(mut d: Book, f: u64, id: u64, look: std.json.Value) fails { tool_core.Error } {
-    let b = d.rect(d.get(id, "Rect"))?
-    let (w,h) = (b.w(), b.h())
-    check_size(w, h)?
-    let subtype = d.field_kind(f)?
-    let value = d.value(d.inherited(f, "V")?)
-    if value.len() > 32768 { fail tool_core.error("This value is too long for a form.") }
-    let ink = color(look, "color", drawing.BLACK)?
-    let fill = color(look, "fill", drawing.WHITE)?
-    let base = "q ${pdf_color(fill)} rg 0 0 ${decimal(w)} ${decimal(h)} re f 0 G 0.8 w 0.5 0.5 ${decimal(w-1.0)} ${decimal(h-1.0)} re S Q\n"
-    if subtype == "check" || subtype == "radio" {
-        let on = d.on_state(id)
-        d.set(id, "CoworkOn", 0)
-        let off = d.appearance(w, h, base)
-        let side = std.f64.min(w,h)
-        let size = decimal(side - 1.0)
-        let shown = d.appearance(w, h, "${base}q ${pdf_color(ink)} RG 1.5 w 1 1 m $size $size l $size 1 m 1 $size l S Q\n")
-        let normal = d.dict()
-        d.set(normal, on, shown)
-        d.set(normal, "Off", off)
-        d.normal(id, normal)
-        d.put_name(id, "AS", if value == on { on } else { "Off" })
-    } else if subtype != "signature" {
-        let size = std.f64.clamp(scalar(look, "font_size", 0.62 * h), 4.0, std.f64.min(h * 0.85, 72.0))
-        let caption = if subtype == "button" { d.text(f, "TU") }
-            else if d.dim(f, "Ff") & 8192 != 0 { "*".repeat(value.char_count()) } else { value }
-        let form = d.caption(w, h, caption, size, ink)?
-        let code = std.bytes.of_str(base)
-        code.append_copy(d.objects[form].bytes)
-        d.objects[form].bytes = move code
-        d.normal(id, form)
-    }
 }
 
 fn Book.field_value(mut d: Book, id: u64, widgets: [u64], value: std.json.Value) fails { tool_core.Error } {
@@ -266,7 +234,7 @@ fn Book.add_field(mut d: Book, args: std.json.Value, scripts: std.json.Value, fi
     if args_present(args, "image") && kind != "button" { fail tool_core.error("Set image on a push button.") }
     d.put_name(id, "FT", ft)
     d.put_int(id, "Ff", bits)
-    d.put_text(id, "DA", "/Helv 11 Tf 0 g")
+    d.put_text(id, "DA", "/Helv 0 Tf 0 g")
     if args_present(args, "default") { d.put_text(id, "DV", string(args, "default")) }
     d.push(form, "Fields", id)?
     let slots: Vec<u64> = []
@@ -276,7 +244,7 @@ fn Book.add_field(mut d: Book, args: std.json.Value, scripts: std.json.Value, fi
     if kind == "checkbox" { d.field_value(id, slots, loose.flag(flag(args, "checked", false)))? }
     d.field_style(id, args)?
     if args_present(args, "value") { d.field_value(id, slots, field(args, "value"))? }
-    for w in slots { d.update_widget(id, w, field(args, "look"))? }
+    for w in slots { d.dress_widget(id, w, field(args, "look"), true)?; d.update_widget(id, w)? }
     if kind == "button" && args_present(args,"image") {
         let icon = d.button_icon(args,files)?
         for w in slots { d.button_face(w,icon)? }
@@ -295,7 +263,7 @@ fn Book.fill(mut d: Book, a: std.json.Value, f: FormIndex) -> std.json.Value fai
         let slot = f.named(keys[n])?
         let widgets = f.widgets.get_cloned(slot) ?? []
         d.field_value(slot, widgets, values[n])?
-        for widget in widgets { d.update_widget(slot, widget, .Null)? }
+        for widget in widgets { d.update_widget(slot, widget)? }
     }
     loose.object([("filled", jn(keys.len()))])
 }
@@ -374,7 +342,12 @@ fn Book.patch_field(mut d: Book, f: FormIndex, a: std.json.Value, scripts: std.j
     d.field_style(id, a)?
     for item in widgets {
         if args_present(a, "hidden") { d.put_int(item, "F", if flag(a, "hidden", false) { 2 } else { 4 }) }
-        d.update_widget(id, item, field(a, "look"))?
+        if args_present(a, "look") {
+            d.dress_widget(id, item, field(a, "look"), false)?
+            // A changed color is only seen on buttons that are drawn again.
+            if one_of(d.field_kind(id)?, ["check", "radio"]) { d.put_name(item, "CoworkOn", d.on_state(item)); d.set(item, "AP", 0) }
+        }
+        d.update_widget(id, item)?
         if edit_icon { d.button_face(item,icon)? }
         else if d.field_kind(id)? == "button" {
             let prior = d.get(d.get(item, "MK"), "I")
@@ -404,7 +377,8 @@ fn Book.add_widget(mut d: Book, name: str, a: std.json.Value, f: FormIndex) -> s
     }
     if d.field_kind(slot)? == "radio" { fail tool_core.error("Add all radio widgets as radio_options.") }
     let widget = d.widget(slot, a, "")?
-    d.update_widget(slot, widget, field(a, "look"))?
+    d.dress_widget(slot, widget, field(a, "look"), true)?
+    d.update_widget(slot, widget)?
     let result = changed(d.field_result(slot, "added")?, "widget", jt(d.id(widget)))
     changed(result, "page", jn(d.page(a)?+1))
 }

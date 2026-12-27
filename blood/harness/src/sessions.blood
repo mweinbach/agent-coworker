@@ -14,12 +14,12 @@ pub fn check_scope(h: Home, requested: Option<str>) fails { protocol.Fault } {
     if requested is .Some(path) && path != h.cwd && h.launch_path != .Some(path.clone()) { fail invalid("This server belongs to another workspace.") }
 }
 
-/// Prove the store works before publishing the port.
+/// Prove the store works before publishing the port. An event of some chat that could not be saved, maybe long ago, only
+/// means that this chat has no full replay.
 pub fn check(home: Home) needs { Disk } fails { protocol.Fault } {
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
-    let totals = db.journal_totals() catch { _ => fail busy() }
-    if totals.failed_threads != 0 { fail busy() }
+    let _ = db.journal_totals() catch { _ => fail busy() }
 }
 
 fn require(mut db: storage.SessionDb, home: Home, id: str) -> storage.SessionRecord needs { std.sys.Fs } fails { protocol.Fault } {
@@ -28,6 +28,13 @@ fn require(mut db: storage.SessionDb, home: Home, id: str) -> storage.SessionRec
     if (db.metadata(id) catch { _ => fail busy() }) is .Some(m) && m.project_path is .Some(dir) && dir != home.cwd { fail no_session() }
     if row.data.working_directory != home.cwd || row.data.parent_session_id.is_some() { fail no_session() }
     row
+}
+
+/// The checks of [[require]] without reading the conversation.
+fn require_place(mut db: storage.SessionDb, home: Home, id: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    let .Some(place) = (db.place(id) catch { _ => fail busy() }) else { fail no_session() }
+    if place.project is .Some(dir) && dir != home.cwd { fail no_session() }
+    if place.folder != home.cwd || place.is_child { fail no_session() }
 }
 
 fn summary(mut db: storage.SessionDb, row: storage.SessionRecord) -> protocol.Thread needs { std.sys.Fs } fails { protocol.Fault } {

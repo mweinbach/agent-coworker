@@ -93,7 +93,43 @@ test "tools that ask at the same time get one answer each, and stopping the turn
         let mine = ticket.clone()
         mine.phone = true
         assert is_phone("mobile:1:handset") && ask_watchers(mine,clients,"req_secret_turn_0","frame") == .Err(NOT_ON_PHONES)
-        assert !tell_watchers(home,ticket,clients,"item/agentMessage/delta","late")
+        let notes = open_notes(home)
+        defer drop_notes(move notes)
+        assert !tell_watchers(ticket,clients,notes,"item/agentMessage/delta","late")
+    }
+}
+
+priv fn reply_to(home: harness.Home, clients: std.sync.Shared<std.sync.Mutex<Clients>>, method: str, thread: str) -> str
+    needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let given = if thread.is_empty() { "" } else { r#""threadId":"ID""#.replace("ID",thread) }
+    let raw = r#"{"id":1,"method":"METHOD","params":{GIVEN}}"#.replace("METHOD",method).replace("GIVEN",given)
+    let peer = Peer { initialized: true, ready: true }
+    let frames = clients.with_mutex { mut c => dispatch(home,mut peer,raw,mut c) }
+    std.text.join(frames,"")
+}
+
+test "a list of chats shows which run and which wait for the user" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("user-waits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let clients = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move clients)
+        let quiet = parent_for_agents(home)?
+        let job = person_says(home,parent_for_agents(home)?,"ask me")?
+        put_live(clients,job)
+        let busy = job.record.session_id
+        let listed = reply_to(home,clients,"thread/list","")
+        assert listed.contains(busy) && !listed.contains(r#""hasPendingAsk":true"#)
+        assert clients.with_mutex { mut c => offer(mut c,busy,"q",r#"{"method":"item/tool/requestUserInput"}"#) }
+        assert reply_to(home,clients,"thread/list","").contains(r#""hasPendingAsk":true"#)
+        assert reply_to(home,clients,"thread/read",busy).contains(r#""hasPendingAsk":true"#)
+        assert !reply_to(home,clients,"thread/read",quiet).contains(r#""hasPendingAsk":true"#)
+        clients.with_mutex { mut c => c.live.insert(busy.clone(),Active { id: job.id.clone() }) }
+        assert clients.with_mutex { mut c => offer(mut c,busy,"a",r#"{"method":"item/fileChange/requestApproval"}"#) }
+        let waiting = reply_to(home,clients,"thread/list","")
+        assert waiting.contains(r#""hasPendingApproval":true"#) && !waiting.contains(r#""hasPendingAsk":true"#)
     }
 }
 
@@ -174,5 +210,29 @@ test "a person's turn runs on the real harness without any socket" {
         let all = harness.since(home,thread,0)?
         assert all.frames.any({ f => f.contains("Offline result") })
         assert all.frames[all.frames.len()-1].contains(r#""status":"completed""#)
+    }
+}
+
+priv fn queue_bare(id: str) needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q => q.work.push(AgentTicket { parent: "", agent: id.clone(), turn: id.clone(), message: "" }) }
+}
+
+test "the first idle workers take the jobs, and the others help when there are more" {
+    provide { std.sys.Host, KeptAgents } {
+        assert agent_take(0).is_none() && agent_take(1).is_none() && agent_take(2).is_none() && agent_take(7).is_none()
+        assert idle_pause(0) < idle_pause(7)
+        queue_bare("a")
+        assert agent_take(7).is_none() && agent_take(1).is_none()
+        assert agent_take(0) is .Some(t) && t.agent == "a"
+        // The first one is busy.
+        queue_bare("b")
+        assert agent_take(2).is_none() && agent_take(1) is .Some(t) && t.agent == "b"
+        // Two jobs at once don't wait for one worker after the other.
+        queue_bare("c")
+        queue_bare("d")
+        assert agent_take(7) is .Some(t) && t.agent == "c"
+        assert agent_take(2) is .Some(t) && t.agent == "d"
     }
 }

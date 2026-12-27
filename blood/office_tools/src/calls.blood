@@ -2,47 +2,63 @@
 namespace office_tools
 
 /// No rendering backend, editor or PDF exporter can open a path. The operation-specific loaders
-/// pass along only bytes obtained from tool_files. The bundled font book includes embedded faces.
+/// pass along only bytes obtained from tool_files. Only font files are read beside them, where the host says that they are.
 pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core.Output
 needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } fails { tool_core.Error } {
     tool_core.check_shape(args)?
     tool_core.check_cancelled()?
     no_privileges(args)?
-    provide { drawing_fonts.FontFiles.Nothing, std.tasks.Tasks.Deterministic } {
-        let fonts = text_fonts()
-        match name {
-            "doc_create" => create_word(ctx, args, mut fonts)?
-            "sheet_create" => write_sheet(ctx, args, true, mut fonts)?
-            "sheet_edit" => write_sheet(ctx, args, false, mut fonts)?
-            "slides_create" => create_slides(ctx, args, mut fonts)?
-            "doc_edit" | "slides_edit" => {
-                let file = tool_core.required(args, "file")?
-                let output = output_of(args)?
-                if name == "doc_edit" {
-                    documents.check_edit_names(file, output) catch { documents.Error { message, .. } => fail tool_core.error(message) }
-                } else {
-                    presentations.check_edit_names(file, output) catch { presentations.Error { message, .. } => fail tool_core.error(message) }
-                }
-                let own = source_file(ctx, file, name, output)?
-                if name == "doc_edit" {
-                    own.unlock_as(.Word)?
-                    edit_word(ctx, own, args, mut fonts)?
-                } else {
-                    if own.in_place { presentations.check_in_place(own.bytes, own.path) catch { presentations.Error { message, .. } => fail tool_core.error(message) } }
-                    own.unlock_as(.Slides)?
-                    edit_slides(ctx, own, args, mut fonts)?
-                }
+    // What shows pages does it with the fonts that the apps on this computer use.
+    let places: Option<system_fonts.Places> = if name is "office_to_pdf" | "doc_read" | "doc_render" | "sheet_render" | "slides_render" { Access.font_places() } else { .None }
+    provide { std.tasks.Tasks.Deterministic } {
+        if places is .Some(own) {
+            provide { system_fonts.Files } {
+                let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.new(system_fonts.list(own)))
+                run_with(ctx, name, args, mut fonts)?
             }
-            "office_to_pdf" => to_pdf(ctx, args, mut fonts)?
-            "doc_read" | "doc_render" | "sheet_read" | "sheet_render" | "slides_read" | "slides_render" => {
-                let file = tool_core.required(args, "file")?
-                let own = source_file(ctx, file, "", .None)?
-                let family: Family = match name { "doc_read" | "doc_render" => .Word, "sheet_read" | "sheet_render" => .Book, _ => .Slides }
-                own.unlock_as(family)?
-                read_or_draw(ctx, name, args, own, mut fonts)?
+        } else {
+            provide { drawing_fonts.FontFiles.Nothing } {
+                let fonts = text_fonts()
+                run_with(ctx, name, args, mut fonts)?
             }
-            _ => fail tool_core.error("There is no Office tool named '$name'.")
         }
+    }
+}
+
+fn run_with(ctx: tool_core.Context, name: str, args: std.json.Value, mut fonts: drawing_text.TextFonts) -> tool_core.Output
+needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access, std.tasks.Tasks, drawing_fonts.FontFiles } fails { tool_core.Error } {
+    match name {
+        "doc_create" => create_word(ctx, args, mut fonts)?
+        "sheet_create" => write_sheet(ctx, args, true, mut fonts)?
+        "sheet_edit" => write_sheet(ctx, args, false, mut fonts)?
+        "slides_create" => create_slides(ctx, args, mut fonts)?
+        "doc_edit" | "slides_edit" => {
+            let file = tool_core.required(args, "file")?
+            let output = output_of(args)?
+            if name == "doc_edit" {
+                documents.check_edit_names(file, output) catch { documents.Error { message, .. } => fail tool_core.error(message) }
+            } else {
+                presentations.check_edit_names(file, output) catch { presentations.Error { message, .. } => fail tool_core.error(message) }
+            }
+            let own = source_file(ctx, file, name, output)?
+            if name == "doc_edit" {
+                own.unlock_as(.Word)?
+                edit_word(ctx, own, args, mut fonts)?
+            } else {
+                if own.in_place { presentations.check_in_place(own.bytes, own.path) catch { presentations.Error { message, .. } => fail tool_core.error(message) } }
+                own.unlock_as(.Slides)?
+                edit_slides(ctx, own, args, mut fonts)?
+            }
+        }
+        "office_to_pdf" => to_pdf(ctx, args, mut fonts)?
+        "doc_read" | "doc_render" | "sheet_read" | "sheet_render" | "slides_read" | "slides_render" => {
+            let file = tool_core.required(args, "file")?
+            let own = source_file(ctx, file, "", .None)?
+            let family: Family = match name { "doc_read" | "doc_render" => .Word, "sheet_read" | "sheet_render" => .Book, _ => .Slides }
+            own.unlock_as(family)?
+            read_or_draw(ctx, name, args, own, mut fonts)?
+        }
+        _ => fail tool_core.error("There is no Office tool named '$name'.")
     }
 }
 

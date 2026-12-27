@@ -13,12 +13,22 @@ priv fn quirks_in(v: std.json.Value) -> Quirks fails { NotFound } {
     Quirks.of(provider) ?? { fail NotFound {} }
 }
 
+/// Rust sends a call without a result as it is, and every provider refuses that. See `push_missing`.
+priv fn without_stand_ins(sent: std.json.Value) -> std.json.Value {
+    let fields = config_core.object_of(sent) ?? { return sent.clone() }
+    let messages = fields.get_cloned("messages") ?? { return sent.clone() }
+    let kept = [m.clone() for m in loose.items_of(messages) if loose.string_at(m, "content") != .Some("No result provided")]
+    fields.insert("messages", loose.list(kept))
+    config_core.object_value(fields)
+}
+
 test "requests" {
     provide { std.sys.Host } {
         for c in cases("requests")? {
             let input = interop.get(c, "input")
             let request = interop.request_in(interop.str_in(c, "model"), input)?
-            check_same("${interop.str_in(c, "provider")} ${request.model} ${input.encode()}", body(quirks_in(c)?, request, interop.str_in(c, "url")), interop.get(c, "body"))
+            let sent = without_stand_ins(body(quirks_in(c)?, request, interop.str_in(c, "url")))
+            check_same("${interop.str_in(c, "provider")} ${request.model} ${input.encode()}", sent, interop.get(c, "body"))
         }
     }
 }

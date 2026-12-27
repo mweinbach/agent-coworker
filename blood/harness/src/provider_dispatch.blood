@@ -95,54 +95,98 @@ pub fn setup_allowed(home: Home, j: Job) -> tools.Setup needs { Disk } fails { p
     make_setup(home,auth,d,tool_access(home,j)?,spec,d.model,j.no_tools)?
 }
 
-/// Validate a whole batch before its first side effect. Repeated call ids are ambiguous in
-/// every codec. An incomplete argument object must not be run as an empty one.
+/// One call of a step. `call` has the id the provider gave it, which the UI knows it by.
 struct Pending {
     call: tool_catalog.Call,
+    /// The id in the transcript, see [[own_ids]].
+    kept_id: str,
     nested: bool,
+    /// Its arguments broke off. The model hears so, and nothing runs.
+    broken: bool = false,
     meta: inference.ProviderMeta,
 }
 
-fn calls_for(answer: inference.Message, provider: protocol.ProviderId, mut used: std.BTreeSet<str>) -> Vec<Pending> fails { protocol.Fault } {
+/// The ids of the calls in earlier messages.
+fn call_ids(messages: [inference.Message]) -> std.BTreeSet<str> {
+    let used = std.BTreeSet.new<str>()
+    for m in messages { for b in m.content { if b is .ToolCall { id, .. } { let _ = used.insert(id.clone()) } } }
+    used
+}
+
+/// Some models number their calls anew in each answer, or leave the id out. A result must belong to one call, and
+/// some providers refuse a conversation where an id comes twice. So a call whose id was used before gets a new one
+/// in the transcript. Gives the ids as they came.
+fn own_ids(mut answer: inference.Message, mut used: std.BTreeSet<str>) -> Vec<str> {
+    let came: Vec<str> = []
+    for i in 0..answer.content.len() {
+        let .ToolCall { id, name, arguments, partial_json, provider_meta } = answer.content[i].clone() else { continue }
+        came.push(id.clone())
+        let fresh = id.clone()
+        if id.trim().is_empty() || id.len() > 512 { fresh = "call_1" }
+        let base = inference.ToolCallId.parse(fresh).call
+        let n: u64 = 2
+        while !used.insert(fresh.clone()) {
+            fresh = "${base}_${n}"
+            n += 1
+        }
+        if fresh != id { answer.content[i] = .ToolCall { id: fresh, name, arguments, partial_json, provider_meta } }
+    }
+    came
+}
+
+/// Checks a whole batch before its first side effect. `came` is what [[own_ids]] gave for this answer.
+fn calls_for(answer: inference.Message, provider: protocol.ProviderId, came: [str]) -> Vec<Pending> fails { protocol.Fault } {
     let calls: Vec<Pending> = []
     for block in answer.content {
         let .ToolCall { id, name, arguments, partial_json, provider_meta } = block else { continue }
-        if calls.len() >= 256 || is_cut_off(arguments,partial_json) || id.trim().is_empty() || id.len() > 512 || used.contains(id)
-            || name.trim().is_empty() || name.len() > 512 {
-            fail invalid("Incomplete, invalid or repeated tool call.")
+        if calls.len() >= 256 || calls.len() >= came.len() || name.trim().is_empty() || name.len() > 512 {
+            fail invalid("Invalid tool call.")
         }
-        used.insert(id.clone())
         let meta = inference.ProviderMeta {}
         for k in ["openaiCaller", "anthropicCaller"] {
             if provider_meta.extra.get_view(k) is .Some(value) { meta.extra.insert(k.clone(),value.to_owned()) }
         }
         calls.push(Pending {
-            call: tool_catalog.Call { id: id.clone(), name: name.clone(), args: config_core.object_value(arguments) },
-            nested: from_provider(block,provider), meta,
+            call: tool_catalog.Call { id: came[calls.len()].clone(), name: name.clone(), args: config_core.object_value(arguments) },
+            kept_id: id.clone(), nested: from_provider(block,provider), broken: is_cut_off(arguments,partial_json), meta,
         })
     }
     calls
 }
 
 /// Some readers always keep the text of the arguments, so its presence says nothing. They also mend JSON that is almost
-/// right. Only text that no argument could be read from is a call that broke off.
+/// right. A call broke off if no argument could be read from it, or if it ends within a text: half a command must not run.
 priv fn is_cut_off(arguments: Map<str,std.json.Value>, text: Option<str>) -> bool {
     let .Some(raw) = text else { return false }
-    if raw.trim() == "" || !arguments.is_empty() { return false }
-    let whole = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return true }
-    !whole.is_object()
+    if raw.trim() == "" { return false }
+    let whole = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return arguments.is_empty() || ends_in_text(raw) }
+    arguments.is_empty() && !whole.is_object()
 }
 
+priv fn ends_in_text(raw: str) -> bool {
+    let open = false
+    let escaped = false
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if escaped { escaped = false } else if open && c == '\\' { escaped = true } else if c == '"' { open = !open }
+    }
+    open
+}
+
+/// Answers the first call, and the ones after it that run at the same time.
 fn execute_calls(turn: tools.Turn, pending: [Pending], no_tools: bool) -> Vec<tool_catalog.Reply> needs { tools.Effects } fails { protocol.Fault } {
-    let first = pending[0]
-    if no_tools || first.nested {
-        let call = first.call
+    let call = pending[0].call
+    if pending[0].broken {
+        let why = tool_core.error("The arguments of this call were not a complete JSON object, so it did not run. Send the call again.")
+        return [tool_catalog.Reply { id: call.id.clone(), name: call.name.clone(), answer: Result.Err(why) }]
+    }
+    if no_tools || pending[0].nested {
         let answer: Result<tool_core.Output,tool_core.Error> = if no_tools { Result.Err(tool_core.error("Tools are disabled for this turn.")) } else { turn.provider_call(call) }
         return [tool_catalog.Reply { id: call.id.clone(), name: call.name.clone(), answer }]
     }
     let calls: Vec<tool_catalog.Call> = []
     for p in pending {
-        if p.nested { break }
+        if p.nested || p.broken { break }
         calls.push(p.call.clone())
     }
     if calls.len() > 1 { calls = calls.slice(0,turn.together(calls)) }

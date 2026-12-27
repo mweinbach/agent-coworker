@@ -88,9 +88,9 @@ priv fn pdf_notices(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
         }
     }
     if d.is_stale || d.error != "" {
-        note_box(mut v,p,"stale",if d.error != "" { d.error.clone() } else { "This PDF changed on disk. Reload to see external edits, or save to overwrite." }) { mut v =>
+        note_box(mut v,p,"stale",if d.error != "" { d.error.clone() } else if d.is_dirty() { "$PDF_CONFLICT" } else { "This PDF changed on disk. Reload to see those changes." }) { mut v =>
             if d.is_stale || d.is_conflict { action(mut v,p,"reload","Reload",.Soft,.Pdf(.Reload)) }
-            if d.is_conflict { action(mut v,p,"overwrite","Overwrite",.Primary,.Pdf(.Save { overwrites: true })) }
+            if (d.is_stale || d.is_conflict) && d.is_dirty() { action(mut v,p,"overwrite","Overwrite",.Primary,.Pdf(.Save { overwrites: true })) }
         }
     }
     if d.problem != "" {
@@ -225,8 +225,8 @@ priv fn pdf_pins(d: PdfDoc, spot: PageSpot, mut v: ui.View<Msg>, p: Paint) {
 
 /// The commands of the window for the PDF, whatever has the keyboard. Alone in the window, the PDF takes its own keys too.
 priv fn pdf_keys(d: PdfDoc, mut v: ui.View<Msg>, is_alone: bool) {
-    let cmd = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
-    let shifted = if std.os.macos() { ui.Mods { cmd: true, shift: true } } else { ui.Mods { ctrl: true, shift: true } }
+    let cmd = ui.Mods { cmd: true }
+    let shifted = ui.Mods { cmd: true, shift: true }
     for letter in "sfgzy".chars() { if pdf_key(d,.Char { ch: letter },cmd) is .Some(a) { v.key(.Char { ch: letter },cmd,.Pdf(a)) } }
     for letter in "gz".chars() { if pdf_key(d,.Char { ch: letter },shifted) is .Some(a) { v.key(.Char { ch: letter },shifted,.Pdf(a)) } }
     if d.has_open() { v.key(.Escape,ui.Mods {},.Pdf(.Escape)) }
@@ -240,7 +240,7 @@ priv fn pdf_keys(d: PdfDoc, mut v: ui.View<Msg>, is_alone: bool) {
 /// What a key does in the pages. All others are commands of the window.
 priv fn pdf_key(d: PdfDoc, key: ui.KeyIn, m: ui.Mods) -> Option<PdfAction> {
     let screen = std.num.max(d.pane.h-48.0,40.0)
-    if if std.os.macos() { m.cmd } else { m.ctrl } {
+    if command(m) {
         let .Char { ch } = key else { return .None }
         return match if ch >= 'A' && ch <= 'Z' { ch+32u32 } else { ch } {
             's' => .Some(.Save { overwrites: false })
@@ -276,4 +276,11 @@ fn State.pdf_target(s: State) -> ui.Id {
     if s.pdf.doc[0].find.is_some() { return root.child("find-bar").child("box").child("words") }
     if s.pdf.doc[0].picked.is_some() { return root.child("note-bar").child("box").child("text") }
     root.child("pages")
+}
+
+test "the pages take the shortcuts of the window as it reports them" {
+    let cmd = ui.Mods { cmd: true }
+    let d = PdfDoc { id: 1, path: "", hash: "", status: PdfStatus {} }
+    assert pdf_key(d,.Char { ch: 's' },cmd) is .Some(.Save { .. }) && pdf_key(d,.Char { ch: 'f' },cmd) is .Some(.Find(.Open))
+    assert pdf_key(d,.Char { ch: 'z' },ui.Mods { cmd: true, shift: true }) is .Some(.Redo) && pdf_key(d,.Char { ch: 's' },ui.Mods {}).is_none()
 }

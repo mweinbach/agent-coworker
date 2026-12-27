@@ -181,3 +181,30 @@ test "even an absent file remembers the approved parent's identity" {
         assert !std.sys.Fs.exists(name)? && !staged_beside(name)
     }
 }
+
+test "a file outside changes only with an answer, and new files and folders are as open as the user's own" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-ask-outside")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ctx = local(config.canonicalize(tmp.path()))?
+        ctx.asks_outside = true
+        let path = config.join(ctx.home, "old.txt")
+        std.sys.write_text(path, "before")?
+        provide { tool_core.NoHost } {
+            assert (try publish(ctx, snapshot(ctx, path, 100)?, b"after", "edit")).is_err()
+            assert (try create(ctx, config.join(ctx.home, "a/new.txt"), b"x", "write")).is_err()
+        }
+        assert std.sys.Fs.read_text(path)? == "before" && !std.sys.Fs.exists(config.join(ctx.home, "a"))?
+        // What the user's own programs make here.
+        std.sys.Fs.make_dir_all(config.join(ctx.cwd, "usual"))?
+        let usual = std.sys.Fs.lstat(config.join(ctx.cwd, "usual"))?.mode & 0o777
+        provide { Hook(.Ask, path) } {
+            publish(ctx, snapshot(ctx, path, 100)?, b"after", "edit")?
+            let _ = create(ctx, config.join(ctx.home, "a/new.txt"), b"x", "write")?
+        }
+        assert std.sys.Fs.read_text(path)? == "after"
+        assert std.sys.Fs.lstat(config.join(ctx.home, "a/new.txt"))?.mode & 0o777 == usual & 0o666
+        assert std.sys.Fs.lstat(config.join(ctx.home, "a"))?.mode & 0o777 == usual
+    }
+}

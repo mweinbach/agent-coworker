@@ -53,8 +53,8 @@ priv fn scratch_child(at: std.os.Fd, name: str) -> (std.os.Fd, Option<std.sys.Fi
     if old is .Some(st) && st.kind == .Symlink {
         fail .Link("Refusing to use symlinked scratchpad directory: $name")
     }
-    if old.is_none() { make_folder(at, name) catch { tool_core.Error { .. } => fail .Io } }
-    let child = child_dir(at, name, false) catch { tool_core.Error { .. } => fail .Io }
+    if old.is_none() { make_folder(at, name, config.PRIVATE_DIR_MODE) catch { tool_core.Error { .. } => fail .Io } }
+    let child = child_dir(at, name, .None) catch { tool_core.Error { .. } => fail .Io }
     errdefer std.sys.Fs.close_quiet(move child)
     let meta = stat_open(child) catch { tool_core.Error { .. } => fail .Io }
     if meta.kind != .Dir { fail .Io }
@@ -69,7 +69,7 @@ priv fn write_spill(ctx: tool_core.Context, target: str, body: str) -> str needs
     let work = config.canonicalize(ctx.cwd)
     if std.os.target() is .Windows { fail .Io }
     may_change()?
-    let root = directory(work, false) catch { tool_core.Error { .. } => fail .Io }
+    let root = directory(work, .None) catch { tool_core.Error { .. } => fail .Io }
     defer std.sys.Fs.close_quiet(move root)
     let (cowork, ours) = scratch_child(root, ".cowork")?
     defer std.sys.Fs.close_quiet(move cowork)

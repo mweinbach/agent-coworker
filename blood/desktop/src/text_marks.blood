@@ -26,6 +26,8 @@ enum MarkAction {
     Copy, All,
     /// The selection in the message, when it goes over several lines.
     Cut, Take, Remove, Whole, Reach(bool),
+    /// The caret of the message goes over the end of its line, or what is there goes.
+    Step { right: bool, extend: bool, word: bool }, Erase { right: bool, word: bool },
 }
 
 /// A place in the words of a page. `row` is the row of a list, which can be out of sight, and otherwise 0.
@@ -140,6 +142,8 @@ fn State.marks_action(mut s: State, action: MarkAction) {
         .Remove => { let _ = s.remove_draft_marks() }
         .Whole => { let body = s.draft_text(); s.select_draft(body,0,body.len()) }
         .Reach(down) => s.reach_line(down)
+        .Step { right, extend, word } => s.step_draft(CaretStep { right, word },extend)
+        .Erase { right, word } => s.erase_draft(CaretStep { right, word })
     }
 }
 
@@ -262,7 +266,11 @@ priv fn State.press_field(mut s: State, mut w: ui.Scene<Msg>, id: ui.Id, at: (f3
 
 fn field_words(w: ui.Scene<Msg>, id: ui.Id) -> str {
     let (from,len) = ui.engine.current_span(w,id) ?? (0,0)
-    std.text.from_utf8_slice(w.slab.v.decl.bytes.view_of()[from.to_u64()..from.to_u64()+len.to_u64()]) ?? ""
+    // The span is of the page that is being made, when there is one, and that page has its own letters.
+    let (a,b) = (from.to_u64(),from.to_u64()+len.to_u64())
+    let bytes = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    if b > bytes.len() { return "" }
+    std.text.from_utf8_slice(bytes[a..b]) ?? ""
 }
 
 /// What a click at `at` selects.
@@ -464,6 +472,8 @@ priv fn paragraph_of(d: ui.engine.Decl, i: u64, area: u64) -> u64 {
 /// places of the frame before.
 fn State.show_marks(mut s: State, mut w: ui.Scene<Msg>) {
     if w.draft.is_probe { return }
+    s.measure_letters(mut w)
+    s.place_letters(mut w)
     if s.marks.held && s.marks.writing { s.answer_draft(mut w); return }
     if s.marks.scope.is_none() { return }
     let area: Option<u64> = .None

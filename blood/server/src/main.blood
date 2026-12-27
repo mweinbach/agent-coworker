@@ -187,6 +187,8 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     home.workflows = config.env_flag(env, "COWORK_ENABLE_WORKFLOWS") ?? true
     home.user_env = user_env
     home.memory = args.memory
+    let compact_at = std.num.parse_u64((env.get("COWORK_COMPACTION_THRESHOLD_TOKENS") ?? "").trim()) ?? 0
+    if compact_at >= 8192 { home.compaction_threshold = .Some(compact_at) }
     home.enable_mcp = args.enable_mcp
     if args.allow_provider_settings || !args.providers.is_empty() {
         if !configure_programs(mut home,args,roots,dirs,version) {
@@ -210,9 +212,10 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     defer config.FileLock.release(move owner)
     // Without them the agent still works, only without the skills that come with it.
     install_builtin_files(home.root) catch { e => std.sys.Stdio.eprintln("Could not save the built-in skills: ${e.kind.message()}") }
-    harness.check(home) ?? return 1
-    harness.recover(home) ?? return 1
-    harness.recover_children(home) ?? return 1
+    harness.check(home) catch { _ => { std.sys.Stdio.eprintln("Could not open the saved chats in ${home.root}."); return 1 } }
+    let unclosed = harness.recover(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved chats."); return 1 } }
+    unclosed += harness.recover_children(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved agents."); return 1 } }
+    if unclosed != 0 { std.sys.Stdio.eprintln("Could not close the last turn of ${unclosed} saved chats.") }
     let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: roots.projects.clone() })
     defer std.sync.Shared.release_mutex(move peers)
     let server = model_http.Loopback.open_on(args.host,args.port) ?? return 1

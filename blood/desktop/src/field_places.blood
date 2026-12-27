@@ -1,0 +1,54 @@
+/// Tells the fields where their letters are. Without this the UI library spreads the letters of a field evenly, so the
+/// caret stands beside its letter and a click lands on another one.
+namespace desktop
+
+/// The letters of a field when it was last measured: where each begins, and how far from the left.
+struct FieldPlaces { id: ui.Id, text: str, pt: f32, face: u8, at: Vec<u64>, x: Vec<f32> }
+
+/// Longer texts keep the even places, because every start of them would be measured.
+const MOST_PLACED: u64 = 2000
+
+/// These are written from right to left, where the starts of a text say nothing about places.
+priv fn runs_left(text: str) -> bool {
+    for c in text.chars() { if (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff) { return true } }
+    false
+}
+
+/// Measures the letters of the fields that show. Runs after the window is drawn into `w.draft`.
+fn State.place_letters(mut s: State, mut w: ui.Scene<Msg>) {
+    let kept: Vec<FieldPlaces> = []
+    let old = std.mem.take(mut s.places)
+    for i in 0..w.draft.fields.len() {
+        let f = w.draft.fields[i]
+        if f.stop_count > 0 || f.value_len == 0 || f.value_len.to_u64() > MOST_PLACED || !(f.kind is .SingleLine) { continue }
+        let node = f.node.to_u64()
+        let from = w.draft.decl.text_at[node].to_u64()
+        let text = std.text.from_utf8_slice(w.draft.decl.bytes.view_of()[from..from+f.value_len.to_u64()]) ?? ""
+        if text == "" || runs_left(text) { continue }
+        let face = w.draft.decl.font[node]
+        let p = FieldPlaces { id: f.id, text: text.clone(), pt: face.effective_pt(), face: face.face, at: [0], x: [0.0] }
+        // Letters before a change are where they were, but the one next to it can move.
+        for o in old {
+            if o.id != f.id || o.pt != p.pt || o.face != p.face { continue }
+            for k in 1..o.at.len() {
+                let more = o.at[k] < o.text.len() && k+1 < o.at.len() && o.at[k+1] <= text.len() && text.is_char_boundary(o.at[k+1]) && text[..o.at[k+1]] == o.text[..o.at[k+1]]
+                if !more && o.text != text { break }
+                p.at.push(o.at[k])
+                p.x.push(o.x[k])
+            }
+        }
+        let whole = true
+        while p.at[p.at.len()-1] < text.len() {
+            let to = text.next_grapheme(p.at[p.at.len()-1])
+            p.x.push(w.draft.measure_text(text[..to],face))
+            p.at.push(to)
+            if w.draft.has_pending_measure() { whole = false; break }
+        }
+        if !whole { s.marks.again = true; continue }
+        w.draft.fields[i].first_stop = w.draft.field_stops.len().to_u32()
+        w.draft.fields[i].stop_count = p.at.len().to_u32()
+        for k in 0..p.at.len() { w.draft.field_stops.push(ui.authority.GlyphStop { byte: p.at[k], x: p.x[k] }) }
+        kept.push(move p)
+    }
+    s.places = move kept
+}

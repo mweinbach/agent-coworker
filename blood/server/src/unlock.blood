@@ -22,12 +22,22 @@ priv fn KnownPassword.wipe(mut k: KnownPassword) {
     }
 }
 
+/// Where the fonts of the person at this computer are. None if the server wasn't told whose computer it is.
+fn font_places() -> Option<system_fonts.Places> needs { RuntimeSettings } {
+    let env = RuntimeSettings.switches()
+    let system: system_fonts.System = match std.os.target() { .MacOs => .Mac, .Windows => .Windows, _ => .Linux }
+    let places = system_fonts.Places.from_env(system) { name => env.get(if name == "SYSTEMROOT" { "SystemRoot" } else { name.to_owned() }) }
+    if places.home.is_none() { .None } else { .Some(places) }
+}
+
 /// Provide it for one turn, beside [[Interactive]]. A model often opens a file many times in a turn, so the password that
 /// opens one is asked once. It goes away with the turn. Whatever changes the protection is asked each time.
-pub layer Unlocking(thread_id: str, turn_id: str): office_tools.Access needs { Decisions } {
+pub layer Unlocking(thread_id: str, turn_id: str, fonts: Option<system_fonts.Places>): office_tools.Access needs { Decisions } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let known: std.sync.Shared<std.sync.Mutex<Vec<KnownPassword>>> = std.sync.Shared.new_mutex<Vec<KnownPassword>>([])
     defer drop_passwords(move known)
+
+    fn font_places() -> Option<system_fonts.Places> { fonts.clone() }
 
     fn password(path: str, purpose: str) -> Option<str> {
         let keep = purpose == office_tools.TO_OPEN

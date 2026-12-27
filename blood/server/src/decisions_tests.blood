@@ -250,7 +250,7 @@ test "a password is asked privately, once per file and turn, and no receipt has 
         decision_json(r#"{"answer":"again"}"#), decision_json(r#"{"answer":"again"}"#),
     ] })
     defer release_replies(move record)
-    provide { Scripted(record.share()), Unlocking("t", "u") } {
+    provide { Scripted(record.share()), Unlocking("t", "u", .None) } {
         assert to_open("/work/a.docx") == .Some(" fake pass ") && to_open("/work/a.docx") == .Some(" fake pass ")
         // A wrong one isn't used again. Someone who doesn't want to answer isn't asked again.
         assert to_open("/work/b.docx") == .Some("wrong")
@@ -278,7 +278,7 @@ test "going past a file's protection needs an approval of this change" {
         decision_json(r#"{"decision":"accept"}"#), decision_json(r#"{"decision":"decline"}"#),
     ] })
     defer release_replies(move record)
-    provide { Scripted(record.share()), Unlocking("t", "u") } {
+    provide { Scripted(record.share()), Unlocking("t", "u", .None) } {
         assert office_tools.Access.override_restrictions("/work/a.docx", "/work/b.docx", "doc_edit", "The author allows only comments.")
         assert !office_tools.Access.override_restrictions("/work/a.docx", "/work/a.docx", "doc_edit", "The author allows only comments.")
         assert !office_tools.Access.override_restrictions("/work/a.docx", "/work/a.docx", "doc_edit", "Nobody answers this one.")

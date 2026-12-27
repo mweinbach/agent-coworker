@@ -31,6 +31,13 @@ priv fn PdfTry.press(mut t: PdfTry, x: f64, y: f64, clicks: u32) needs { std.sys
     t.does(.Release)
 }
 
+/// Presses the first mark of the first page.
+priv fn PdfTry.press_mark(mut t: PdfTry) needs { std.sys.Clock } {
+    let .Some(layer) = t.s.pdf.doc[0].layer_of(0) else { assert false; return }
+    let at = layer.notes[0].areas[0]
+    t.press(at.x+at.w/2.0,at.y+at.h/2.0,1)
+}
+
 test "a PDF turns pages, fits and zooms, and stays inside its pages" {
     provide { std.sys.Host } {
         let t = opened_pdf()
@@ -117,6 +124,35 @@ priv fn mark_and_save(root: str) needs { std.sys.Clock, std.sys.Fs } fails { std
     t.does(.Save { overwrites: true })
     t.write()
     assert !t.s.preview.dirty && t.s.pdf.doc[0].error == ""
+}
+
+test "the typed text of a note is kept when it is left or saved, and follows undo" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        t.does(.Edit)
+        t.s.pdf.doc[0].choose("two rooms")
+        t.does(.Mark(.Highlight))
+        t.press_mark()
+        assert t.s.pdf.doc[0].picked.is_some()
+        t.does(.Comment("First"))
+        assert t.s.preview.dirty
+        t.does(.Escape)
+        t.press_mark()
+        assert t.s.pdf.doc[0].picked is .Some(p) && p.text == "First" && p.was == "First"
+        t.does(.Comment("Second"))
+        t.does(.ApplyComment)
+        t.does(.Undo)
+        assert t.s.pdf.doc[0].picked is .Some(p) && p.text == "First"
+        t.does(.Comment("Typed last"))
+        t.does(.Save { overwrites: false })
+        let again = PdfTry { s: fixture("scene") }
+        for e in t.s.effects { if e is .WritePdf(w) { again.s.read_pdf("${t.s.root}/Again.pdf",w.bytes.clone()) } }
+        again.work()
+        let _ = again.s.pdf.doc[0].place_in(ui.Size { w: 660.0, h: 700.0 },1.0)
+        again.work()
+        again.press_mark()
+        assert again.s.pdf.doc[0].picked is .Some(p) && p.text == "Typed last"
+    }
 }
 
 /// Does what the app does with the packed file.

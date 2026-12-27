@@ -1,0 +1,351 @@
+/// How annotations and form fields look. Other programs show these drawings as they are, and most show nothing or only a
+/// part of a mark that brings none. Marks are drawn in the coordinates of their page, fields in those of their own box.
+namespace pdf_tools
+
+/// The font, size and color that a text box or field says in its /DA. A size of 0 lets the text choose.
+struct TextLook { size: f64 = 0.0, ink: drawing.Color = drawing.BLACK }
+
+fn read_text_look(code: str) -> TextLook {
+    let look = TextLook {}
+    let words = [w.clone() for w in code.replace("\n"," ").replace("\r"," ").split(" ") if !w.is_empty()]
+    let n: Vec<f64> = []
+    for w in words {
+        match w {
+            "Tf" => if n.len() > 0 { look.size = std.f64.clamp(n[n.len() - 1], 0.0, 300.0) }
+            "g" => if n.len() > 0 { let v = n[n.len() - 1]; look.ink = rgb(v, v, v) }
+            "rg" => if n.len() > 2 { let i = n.len() - 3; look.ink = rgb(n[i], n[i + 1], n[i + 2]) }
+            _ => { let v = std.num.parse_f64(w) catch { _ => continue }; n.push(v) }
+        }
+    }
+    look
+}
+
+fn TextLook.code(t: TextLook) -> str { "/Helv ${decimal(t.size)} Tf ${pdf_color(t.ink)} rg" }
+
+/// A color as PDF writes it: one number is a gray, three are RGB, four are CMYK, and none is no color.
+fn Book.color_at(d: Book, id: u64, key: str) -> Option<drawing.Color> {
+    let n = [d.number(v, 0.0) for v in d.items(id, key)]
+    match n.len() {
+        1 => .Some(rgb(n[0], n[0], n[0]))
+        3 => .Some(rgb(n[0], n[1], n[2]))
+        4 => .Some(rgb((1.0 - n[0]) * (1.0 - n[3]), (1.0 - n[1]) * (1.0 - n[3]), (1.0 - n[2]) * (1.0 - n[3])))
+        _ => .None
+    }
+}
+
+/// Text in Helvetica, broken into lines. The lines start at the top left, with y counting down.
+struct SetText { lines: Vec<(f64, f64, str)>, height: f64, width: f64 }
+
+fn set_text(text: str, size: f64, wide: Option<f64>, align: u64) -> SetText fails { tool_core.Error } {
+    if text.len() > 32768 { fail tool_core.error(TOO_BIG) }
+    let out = SetText { lines: [], height: 0.0, width: 0.0 }
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let step = size * 1.15
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for part in text.replace("\r\n","\n").replace("\r","\n").replace("\t","    ").split("\n") {
+            let run = drawing_text.TextRun { text: part.clone(), style: drawing_text.TextStyle { size, kerning: false } }
+            let made = drawing_text.layout_paragraph(mut fonts, [run], drawing_text.ParagraphOptions { width: wide })
+            if made.lines.is_empty() { out.height += step; continue }
+            for l in made.lines {
+                let free = if wide is .Some(w) { std.f64.max(w - l.width, 0.0) } else { 0.0 }
+                let x = if align == 1 { free / 2.0 } else if align == 2 { free } else { 0.0 }
+                let shown = part[l.start..l.end].trim_end().clone()
+                if !shown.is_empty() { out.lines.push((x, out.height + size * 0.9, move shown)) }
+                out.width = std.f64.max(out.width, l.width)
+                out.height += step
+            }
+        }
+    }
+    out
+}
+
+/// The text at a place, through a matrix from coordinates that count down.
+fn SetText.code(t: SetText, x: f64, y: f64, size: f64, ink: drawing.Color, to: Matrix) -> str fails { tool_core.Error } {
+    let out = "${pdf_color(ink)} rg\n"
+    for (dx, dy, words) in t.lines {
+        let m = Matrix { d: -1.0, e: x + dx, f: y + dy }.then(to)?
+        let place = m.code().replace("cm\n", "Tm")
+        out.push("BT /F1 ${decimal(size)} Tf $place ${win_text(words)?} Tj ET\n")
+    }
+    out
+}
+
+fn Book.helvetica(mut d: Book, form: u64) fails { tool_core.Error } {
+    let resources = d.child(form, "Resources")?
+    let fonts = d.child(resources, "Font")?
+    let f = d.link()
+    d.put_name(f, "Type", "Font")
+    d.put_name(f, "Subtype", "Type1")
+    d.put_name(f, "BaseFont", "Helvetica")
+    d.put_name(f, "Encoding", "WinAnsiEncoding")
+    d.set(fonts, "F1", f)
+}
+
+// Marks
+
+const TEXT_PAD: f64 = 3.0
+
+/// True when these arguments change what a mark looks like.
+fn changes_look(a: std.json.Value, is_box: bool) -> bool {
+    for key in ["color", "fill_color", "fill", "opacity", "width", "dash", "font_size", "align", "border_color", "start_end", "end_end"] {
+        if args_present(a, key) { return true }
+    }
+    is_box && args_present(a, "text")
+}
+
+fn at_code(x: f64, y: f64) -> str { "${decimal(x)} ${decimal(y)} " }
+
+/// A place given along a direction from `p`, and across it.
+@derive(Copy)
+struct Aim { x: f64, y: f64, ux: f64, uy: f64 }
+
+fn Aim.at(a: Aim, along: f64, across: f64) -> (f64, f64) { (a.x + a.ux * along - a.uy * across, a.y + a.uy * along + a.ux * across) }
+
+fn path_code(points: [(f64, f64)]) -> str {
+    let out = ""
+    for i in 0..points.len() { out.push("${decimal(points[i].0)} ${decimal(points[i].1)} ${if i == 0 { "m" } else { "l" }} ") }
+    out
+}
+
+fn oval_code(b: Box) -> str {
+    let (x, y, rx, ry) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0, b.w() / 2.0, b.h() / 2.0)
+    let (kx, ky) = (rx * 0.5522847, ry * 0.5522847)
+    "${at_code(x + rx, y)}m ${at_code(x + rx, y + ky)}${at_code(x + kx, y + ry)}${at_code(x, y + ry)}c ${at_code(x - kx, y + ry)}${at_code(x - rx, y + ky)}${at_code(x - rx, y)}c ${at_code(x - rx, y - ky)}${at_code(x - kx, y - ry)}${at_code(x, y - ry)}c ${at_code(x + kx, y - ry)}${at_code(x + rx, y - ky)}${at_code(x + rx, y)}c h "
+}
+
+fn Book.points_of(d: Book, slot: u64) -> Vec<(f64, f64)> {
+    let n = [d.number(v, 0.0) for v in d.objects[slot].values]
+    [(n[2 * i], n[2 * i + 1]) for i in 0..n.len() / 2]
+}
+
+/// The end of a line at `p`, which comes from `q`.
+fn ending_code(name: str, p: (f64, f64), q: (f64, f64), size: f64) -> str {
+    let (dx, dy) = (p.0 - q.0, p.1 - q.1)
+    let far = std.f64.sqrt(dx * dx + dy * dy)
+    if far < 0.01 { return "" }
+    let m = Aim { x: p.0, y: p.1, ux: dx / far, uy: dy / far }
+    let half = size * 0.4
+    match name {
+        "ClosedArrow" => "${path_code([m.at(0.0 - size, half), m.at(0.0, 0.0), m.at(0.0 - size, 0.0 - half)])}h B\n"
+        "OpenArrow" => "${path_code([m.at(0.0 - size, half), m.at(0.0, 0.0), m.at(0.0 - size, 0.0 - half)])}S\n"
+        "Square" => "${path_code([m.at(0.0 - half, half), m.at(half, half), m.at(half, 0.0 - half), m.at(0.0 - half, 0.0 - half)])}h B\n"
+        "Diamond" => "${path_code([m.at(0.0 - half, 0.0), m.at(0.0, half), m.at(half, 0.0), m.at(0.0, 0.0 - half)])}h B\n"
+        "Circle" => "${oval_code(Box { x0: p.0 - half, y0: p.1 - half, x1: p.0 + half, y1: p.1 + half })}B\n"
+        "Butt" => "${path_code([m.at(0.0, half), m.at(0.0, 0.0 - half)])}S\n"
+        "Slash" => "${path_code([m.at(half * 0.5, half), m.at(0.0 - half * 0.5, 0.0 - half)])}S\n"
+        _ => ""
+    }
+}
+
+fn line_ending(word: str) -> str fails { tool_core.Error } {
+    match std.text.lower(word) {
+        "none" | "" => "None", "open_arrow" => "OpenArrow", "closed_arrow" => "ClosedArrow", "square" => "Square", "circle" => "Circle",
+        "diamond" => "Diamond", "butt" => "Butt", "slash" => "Slash",
+        _ => fail tool_core.error("Unknown line ending '$word'."),
+    }
+}
+
+/// Draws a mark from what it says about itself. Marks on text and notes are left to the program that shows them. A line or
+/// freehand mark gets a box that holds all of it, and a text box grows down when its text needs that.
+fn Book.draw_mark(mut d: Book, id: u64, g: Geometry) fails { tool_core.Error } {
+    let kind = d.tag(id, "Subtype")
+    if !one_of(kind, ["Square", "Circle", "Line", "Ink", "Polygon", "PolyLine", "Caret", "FreeText"]) { return }
+    let style = d.get(id, "BS")
+    let width = std.f64.clamp(d.at(style, "W", 1.0), 0.0, 100.0)
+    let box = d.rect(d.get(id, "Rect"))?
+    let code = "q /GS gs 1 J 1 j ${decimal(width)} w "
+    if d.tag(style, "S") == "D" {
+        code.push("[")
+        for v in d.items(style, "D") { code.push("${decimal(std.f64.max(d.number(v, 0.0), 0.0))} ") }
+        code.push("] 0 d ")
+    }
+    if kind == "FreeText" {
+        let look = read_text_look(d.text(id, "DA"))
+        let size = if look.size > 0.0 { look.size } else { 12.0 }
+        let view = g.top.box(box)
+        let edge = d.color_at(id, "CoworkBorder")
+        let pad = TEXT_PAD + if edge.is_some() { width } else { 0.0 }
+        let text = set_text(d.text(id, "Contents"), size, .Some(std.f64.max(view.w() - 2.0 * pad, size)), d.dim(id, "Q"))?
+        let need = std.f64.min(view.y0 + text.height + 2.0 * pad, std.f64.max(g.h, view.y1))
+        if need > view.y1 { view = Box { x0: view.x0, y0: view.y0, x1: view.x1, y1: need } }
+        box = g.pdf.box(view)
+        if d.color_at(id, "C") is .Some(c) { code.push("${pdf_color(c)} rg ${rect_code(box, 0.0)}f ") }
+        if edge is .Some(c) && width > 0.0 { code.push("${pdf_color(c)} RG ${rect_code(box, width / 2.0)}S ") }
+        code.push(text.code(view.x0 + pad, view.y0 + pad, size, look.ink, g.pdf)?)
+    } else {
+        let ink = d.annotation_color(id)
+        let fill = d.color_at(id, "IC")
+        code.push("${pdf_color(ink)} RG ${pdf_color(fill ?? ink)} rg\n")
+        let paint = if fill.is_some() { if width > 0.0 { "B" } else { "f" } } else { "S" }
+        match kind {
+            "Square" => code.push("${rect_code(box, width / 2.0)}$paint\n")
+            "Circle" => { let r = width / 2.0; code.push("${oval_code(Box { x0: box.x0 + r, y0: box.y0 + r, x1: box.x1 - r, y1: box.y1 - r })}$paint\n") }
+            "Caret" => {
+                let v = g.top.box(box)
+                let tip = [g.pdf.xy(v.x0, v.y1), g.pdf.xy((v.x0 + v.x1) / 2.0, v.y0), g.pdf.xy(v.x1, v.y1)]
+                code.push("${path_code(tip)}h f\n")
+            }
+            _ => {
+                let strokes: Vec<Vec<(f64, f64)>> = if kind == "Ink" { [d.points_of(s) for s in d.items(id, "InkList").to_vec()] }
+                    else { [d.points_of(d.get(id, if kind == "Line" { "L" } else { "Vertices" }))] }
+                let bounds: Option<Box> = .None
+                for s in strokes {
+                    if s.len() < 2 { continue }
+                    code.push(path_code(s))
+                    code.push(match kind { "Polygon" => "h $paint\n", _ => "S\n" })
+                    for (x, y) in s { let dot = Box { x0: x, y0: y, x1: x, y1: y }; bounds = .Some(if bounds is .Some(b) { b.join(dot) } else { dot }) }
+                }
+                let .Some(b) = bounds else { return }
+                let pad = width / 2.0 + 1.0
+                let ends = [d.name_of(e) for e in d.items(id, "LE").to_vec()]
+                if kind != "Polygon" && kind != "Ink" && ends.len() == 2 && strokes[0].len() > 1 {
+                    let (s, n) = (strokes[0].clone(), strokes[0].len())
+                    let head = 6.0 + 3.0 * width
+                    if ends[0] != "None" || ends[1] != "None" { pad += head }
+                    code.push("[] 0 d ${ending_code(ends[0], s[0], s[1], head)}${ending_code(ends[1], s[n - 1], s[n - 2], head)}")
+                }
+                box = Box { x0: b.x0 - pad, y0: b.y0 - pad, x1: b.x1 + pad, y1: b.y1 + pad }
+            }
+        }
+    }
+    code.push("Q\n")
+    d.put_numbers(id, "Rect", box.rect())
+    let form = d.appearance(box.w(), box.h(), code)
+    d.put_numbers(form, "BBox", box.rect())
+    let resources = d.child(form, "Resources")?
+    let states = d.child(resources, "ExtGState")?
+    let state = d.dict()
+    let shown = std.f64.clamp(d.at(id, "CA", 1.0), 0.0, 1.0)
+    d.put_num(state, "CA", shown)
+    d.put_num(state, "ca", shown)
+    d.set(states, "GS", state)
+    if kind == "FreeText" { d.helvetica(form)? }
+    d.normal(id, form)
+}
+
+fn rect_code(b: Box, inset: f64) -> str {
+    "${decimal(b.x0 + inset)} ${decimal(b.y0 + inset)} ${decimal(std.f64.max(b.w() - 2.0 * inset, 0.0))} ${decimal(std.f64.max(b.h() - 2.0 * inset, 0.0))} re "
+}
+
+/// Puts another text into a mark. Its formatted text would go on showing the old words, and so would its drawing.
+fn Book.say(mut d: Book, id: u64, g: Geometry, text: str) fails { tool_core.Error } {
+    d.put_text(id, "Contents", text)
+    d.set(id, "RC", 0)
+    if d.tag(id, "Subtype") == "FreeText" { d.draw_mark(id, g)? }
+}
+
+// Fields
+
+/// How a field that this program adds looks, or what an edit changes about it.
+fn Book.dress_widget(mut d: Book, f: u64, id: u64, look: std.json.Value, is_new: bool) fails { tool_core.Error } {
+    if is_new || args_present(look, "fill") {
+        let mk = d.child(id, "MK")?
+        d.put_numbers(mk, "BG", colors(color(look, "fill", drawing.WHITE)?))
+        if is_new {
+            d.put_numbers(mk, "BC", colors(drawing.BLACK))
+            let border = d.child(id, "BS")?
+            d.put_num(border, "W", 0.8)
+        }
+    }
+    if args_present(look, "color") || args_present(look, "font_size") {
+        let had = read_text_look(d.widget_text(f, id, "DA")?)
+        d.put_text(id, "DA", TextLook { size: if args_present(look, "font_size") { std.f64.clamp(scalar(look, "font_size", 0.0), 4.0, 72.0) } else { had.size }, ink: color(look, "color", had.ink)? }.code())
+    }
+}
+
+/// What a widget says itself, or its field, or the whole form.
+fn Book.widget_text(d: Book, f: u64, id: u64, key: str) -> str fails { tool_core.Error } {
+    if d.get(id, key) != 0 { return d.text(id, key) }
+    let own = d.value(d.inherited(f, key)?)
+    if own.is_empty() { d.text(d.form(), key) } else { own }
+}
+
+/// Draws a field with its value, in the colors, size and direction that it names.
+fn Book.update_widget(mut d: Book, f: u64, id: u64) fails { tool_core.Error } {
+    let b = d.rect(d.get(id, "Rect"))?
+    check_size(b.w(), b.h())?
+    let subtype = d.field_kind(f)?
+    let value = d.value(d.inherited(f, "V")?)
+    if value.len() > 32768 { fail tool_core.error("This value is too long for a form.") }
+    if subtype == "signature" { return }
+    let mk = d.get(id, "MK")
+    let turn = (d.dim(mk, "R") / 90 % 4) * 90
+    let (w, h) = if turn % 180 == 90 { (b.h(), b.w()) } else { (b.w(), b.h()) }
+    let whole = Box { x0: 0.0, y0: 0.0, x1: w, y1: h }
+    let look = read_text_look(d.widget_text(f, id, "DA")?)
+    let edge = d.color_at(mk, "BC")
+    let line = if edge.is_none() { 0.0 } else { std.f64.clamp(d.at(d.get(id, "BS"), "W", 1.0), 0.0, std.f64.min(w, h) / 4.0) }
+    let is_round = subtype == "radio"
+    let base = "q "
+    if d.color_at(mk, "BG") is .Some(c) { base.push("${pdf_color(c)} rg ${if is_round { oval_code(whole) } else { rect_code(whole, 0.0) }}f ") }
+    if edge is .Some(c) && line > 0.0 {
+        let inner = Box { x0: line / 2.0, y0: line / 2.0, x1: w - line / 2.0, y1: h - line / 2.0 }
+        base.push("${pdf_color(c)} RG ${decimal(line)} w ${if is_round { oval_code(inner) } else { rect_code(inner, 0.0) }}S ")
+    }
+    base.push("Q\n")
+    if subtype == "check" || subtype == "radio" {
+        let on = d.on_state(id)
+        d.set(id, "CoworkOn", 0)
+        // Buttons keep the drawings that their author gave them.
+        let had = d.get(d.get(d.get(id, "AP"), "N"), on)
+        if d.objects[had].kind != .Stream {
+            let off = d.appearance(w, h, base)
+            let side = std.f64.min(w, h)
+            let mark = if is_round {
+                let r = side * 0.22
+                "${pdf_color(look.ink)} rg ${oval_code(Box { x0: w / 2.0 - r, y0: h / 2.0 - r, x1: w / 2.0 + r, y1: h / 2.0 + r })}f"
+            } else {
+                let (x, y) = ((w - side) / 2.0, (h - side) / 2.0)
+                "${pdf_color(look.ink)} RG ${decimal(side * 0.1)} w ${path_code([(x + side * 0.22, y + side * 0.5), (x + side * 0.42, y + side * 0.28), (x + side * 0.78, y + side * 0.74)])}S"
+            }
+            let shown = d.appearance(w, h, "${base}q $mark Q\n")
+            d.turn_look(off, turn)
+            d.turn_look(shown, turn)
+            let normal = d.dict()
+            d.set(normal, on, shown)
+            d.set(normal, "Off", off)
+            d.normal(id, normal)
+        }
+        d.put_name(id, "AS", if value == on { on } else { "Off" })
+        return
+    }
+    let bits = d.number(d.inherited(f, "Ff")?, 0.0).to_i64()
+    let is_long = subtype == "text (multiline)"
+    let caption = if subtype == "button" { let own = d.text(mk, "CA"); if own.is_empty() { d.text(f, "TU") } else { own } }
+        else if bits & 8192 != 0 { "*".repeat(value.char_count()) } else { value }
+    let align = if subtype == "button" { 1u64 } else {
+        let q = d.get(id, "Q")
+        if q != 0 { d.dim(id, "Q") } else { let own = d.inherited(f, "Q")?; std.f64.clamp(d.number(if own != 0 { own } else { d.get(d.form(), "Q") }, 0.0), 0.0, 2.0).to_u64() }
+    }
+    let pad = 2.0 + line
+    let room = std.f64.max(w - 2.0 * pad, 4.0)
+    let size = look.size
+    if size <= 0.0 {
+        size = std.f64.clamp(0.62 * h, 4.0, if is_long { 12.0 } else { 72.0 })
+        for _ in 0..20 {
+            let tried = set_text(caption, size, if is_long { .Some(room) } else { .None }, 0)?
+            if size <= 4.0 || if is_long { tried.height <= h - 2.0 * pad } else { tried.width <= room } { break }
+            size = std.f64.max(if is_long { size * 0.9 } else { std.f64.min(size * room / tried.width, size * 0.98) }, 4.0)
+        }
+    }
+    // One line stays one, also when it is wider than its field.
+    let text = set_text(if is_long { caption } else { caption.replace("\r"," ").replace("\n"," ") }, size, .Some(if is_long { room } else { 100000.0 }), if is_long { align } else { 0 })?
+    let free = std.f64.max(room - text.width, 0.0)
+    let x = pad + if is_long || align == 0 { 0.0 } else if align == 1 { free / 2.0 } else { free }
+    let y = if is_long { pad } else { (h - size * 1.15) / 2.0 }
+    let words = text.code(x, y, size, look.ink, Matrix { d: -1.0, f: h })?
+    let form = d.appearance(w, h, "$base/Tx BMC q ${rect_code(whole, line)}W n\n${words}Q EMC\n")
+    d.helvetica(form)?
+    d.turn_look(form, turn)
+    d.normal(id, form)
+}
+
+/// Turns the drawing of a field against the clock, for a page that is shown turned.
+fn Book.turn_look(mut d: Book, form: u64, turn: u64) {
+    match turn {
+        90 => d.put_numbers(form, "Matrix", [0.0, 1.0, -1.0, 0.0, 0.0, 0.0])
+        180 => d.put_numbers(form, "Matrix", [-1.0, 0.0, 0.0, -1.0, 0.0, 0.0])
+        270 => d.put_numbers(form, "Matrix", [0.0, -1.0, 1.0, 0.0, 0.0, 0.0])
+        _ => {}
+    }
+}

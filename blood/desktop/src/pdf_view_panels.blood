@@ -88,9 +88,9 @@ priv fn pdf_notices(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
         }
     }
     if d.is_stale || d.error != "" {
-        note_box(mut v,p,"stale",if d.error != "" { d.error.clone() } else { "This PDF changed on disk. Reload to see external edits, or save to overwrite." }) { mut v =>
+        note_box(mut v,p,"stale",if d.error != "" { d.error.clone() } else if d.is_dirty() { "$PDF_CONFLICT" } else { "This PDF changed on disk. Reload to see those changes." }) { mut v =>
             if d.is_stale || d.is_conflict { action(mut v,p,"reload","Reload",.Soft,.Pdf(.Reload)) }
-            if d.is_conflict { action(mut v,p,"overwrite","Overwrite",.Primary,.Pdf(.Save { overwrites: true })) }
+            if (d.is_stale || d.is_conflict) && d.is_dirty() { action(mut v,p,"overwrite","Overwrite",.Primary,.Pdf(.Save { overwrites: true })) }
         }
     }
     if d.problem != "" {

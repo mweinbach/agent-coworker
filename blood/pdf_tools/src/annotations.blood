@@ -77,12 +77,28 @@ fn pdf_hex(c: drawing.Color) -> str {
 }
 
 fn Book.mark_style(mut d: Book, id: u64, v: std.json.Value) fails { tool_core.Error } {
+    let is_box = d.tag(id, "Subtype") == "FreeText"
+    let fill_key = if args_present(v, "fill_color") { "fill_color" } else { "fill" }
     let ink = color(v, "color", if d.tag(id, "Subtype") == "Highlight" { drawing.Color.rgb(255, 220, 51) } else { drawing.Color.rgb(216, 38, 25) })?
-    if d.get(id, "C") == 0 || args_present(v, "color") { d.put_numbers(id, "C", colors(ink)) }
-    if args_present(v, "fill_color") || args_present(v, "fill") {
-        let fill = color(v, if args_present(v, "fill_color") { "fill_color" } else { "fill" }, drawing.WHITE)?
-        d.put_numbers(id, "IC", colors(fill))
+    if is_box {
+        // The color of a text box is that of its background. Its text has its own.
+        let had = read_text_look(d.text(id, "DA"))
+        if args_present(v, "color") { had.ink = ink }
+        if args_present(v, "font_size") || had.size <= 0.0 { had.size = std.f64.clamp(scalar(v, "font_size", 12.0), 4.0, 144.0) }
+        if d.get(id, "DA") == 0 || args_present(v, "color") || args_present(v, "font_size") { d.put_text(id, "DA", had.code()) }
+        if args_present(v, "border_color") { d.put_numbers(id, "CoworkBorder", colors(color(v, "border_color", drawing.BLACK)?)) }
+        if args_present(v, "align") {
+            d.put_int(id, "Q", match string(v, "align") { "left" => 0, "center" | "centre" => 1, "right" => 2, _ => fail tool_core.error("Give align left, center or right.") })
+        }
+    } else if d.get(id, "C") == 0 || args_present(v, "color") { d.put_numbers(id, "C", colors(ink)) }
+    if args_present(v, fill_key) { d.put_numbers(id, if is_box { "C" } else { "IC" }, colors(color(v, fill_key, drawing.WHITE)?)) }
+    if one_of(d.tag(id, "Subtype"), ["Line", "PolyLine"]) && (args_present(v, "start_end") || args_present(v, "end_end")) {
+        let had = [d.name_of(e) for e in d.items(id, "LE").to_vec()]
+        let first = d.name(if args_present(v, "start_end") { line_ending(string(v, "start_end"))? } else if had.len() == 2 { had[0].clone() } else { "None" })
+        let last = d.name(if args_present(v, "end_end") { line_ending(string(v, "end_end"))? } else if had.len() == 2 { had[1].clone() } else { "None" })
+        d.put_list(id, "LE", [first, last])
     }
+    if args_present(v, "text") { d.set(id, "RC", 0) }
     if args_present(v, "opacity") { d.put_num(id, "CA", std.f64.clamp(scalar(v, "opacity", 1.0), 0.0, 1.0)) }
     for (arg, key) in [("text", "Contents"), ("author", "T"), ("subject", "Subj"), ("date", "M")] {
         if args_present(v, arg) { d.put_text(id, key, string(v, arg)) }
@@ -201,12 +217,7 @@ fn Book.mark(mut d: Book, a: std.json.Value) -> (u64, u64) fails { tool_core.Err
         d.put_list(id, "LE", [a0, a1])
     }
     d.mark_style(id, a)?
-    if kind == "text_box" {
-        let size = std.f64.clamp(scalar(a, "font_size", 12.0), 4.0, 144.0)
-        d.put_text(id, "DA", "/Helv ${decimal(size)} Tf 0 g")
-        let ap = d.caption(r.w(), r.h(), string(a, "text"), size, rgb(0.0, 0.0, 0.0))?
-        d.normal(id, ap)
-    }
+    d.draw_mark(id, g)?
     (i, id)
 }
 
@@ -402,7 +413,10 @@ fn Book.revise_mark(mut d: Book, op: str, a: std.json.Value) -> std.json.Value f
     let page = d.pages[p]
     let g = d.geometry(page)?
     if op == "edit_link" { d.set_target(id, a)? }
-    if op == "restyle" { d.mark_style(id, a)? }
+    if op == "restyle" {
+        d.mark_style(id, a)?
+        if changes_look(a, d.tag(id, "Subtype") == "FreeText") { d.draw_mark(id, g)? }
+    }
     if op == "move" || args_present(a, "rect") {
         if d.get(id, "QuadPoints") != 0 { fail tool_core.error("Text marks stay with their text.") }
         let before = g.top.box(d.rect(d.get(id, "Rect"))?)
@@ -414,6 +428,8 @@ fn Book.revise_mark(mut d: Book, op: str, a: std.json.Value) -> std.json.Value f
             fail tool_core.error("Moving a polyline, line or freehand mark needs its points moved too.")
         }
         d.put_numbers(id, "Rect", g.pdf.box(r).rect())
+        // A drawing only stretches along with its box, which is wrong for text and lines.
+        if std.f64.abs(r.w() - before.w()) + std.f64.abs(r.h() - before.h()) > 0.01 { d.draw_mark(id, g)? }
     }
     loose.object([("page", jn(p + 1)), ("id", jt(d.id(id)))])
 }

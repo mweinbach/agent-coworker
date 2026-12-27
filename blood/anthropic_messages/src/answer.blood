@@ -329,7 +329,12 @@ priv fn AnswerReader.settle_doubtful(mut r: AnswerReader, mut out: Vec<inference
         let b = r.blocks[i].clone()
         if !(b.state is .Doubtful) { continue }
         if r.stop == .Some(.Length) { fail inference.CallError.network("Anthropic stream ended with incomplete tool call arguments.") }
-        r.blocks[i].content = .Some(finished_call(b, inference.partial_object(b.text), mut out))
+        let call = finished_call(b, inference.partial_object(b.text), mut out)
+        // The text goes along, so that whoever runs the call can tell half a command from a whole one.
+        if call is .ToolCall { id, name, arguments, provider_meta, .. } {
+            call = .ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone(), partial_json: .Some(b.text.clone()), provider_meta: provider_meta.clone() }
+        }
+        r.blocks[i].content = .Some(move call)
         r.blocks[i].state = .Done
     }
 }

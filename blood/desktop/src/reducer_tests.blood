@@ -137,3 +137,16 @@ test "the active draft survives a full per-project cache when navigating away" {
     s.act(.Workspace("/Other"))
     assert s.root == "/Launch" && s.draft.value == "A local note"
 }
+
+test "a command that the sandbox stopped asks about the command, and a file asks about its path" {
+    let s = State { active: "thread", link: .Open, root: "/work/app" }
+    let ask = r#"{"id":"ID","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"ID","command":"COMMAND","reason":"REASON","category":"filesystem","dangerous":true}}"#
+    s.receive(ask.replace("ID","one").replace("COMMAND","echo x > /etc/y").replace("REASON","sandbox_denied_escalation"))
+    let .Some(shell) = s.prompt.clone() else { assert false; return }
+    assert !shell.file && shell.words(s.root).0 == "Re-run outside sandbox?" && shell.words(s.root).1 == "Full access"
+    assert shell.subject() == "echo x > /etc/y"
+    s.resolve_decision("one")
+    s.receive(ask.replace("ID","two").replace("COMMAND","apply_patch /etc/y").replace("REASON","write"))
+    let .Some(file) = s.prompt.clone() else { assert false; return }
+    assert file.file && file.words(s.root) == ("Allow file access","Outside workspace",.Warning) && file.subject() == "/etc/y"
+}

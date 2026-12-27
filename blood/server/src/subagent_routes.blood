@@ -84,7 +84,7 @@ fn subagent_route_for(home: harness.Home, typed: protocol.Request, id: protocol.
     if typed is .SessionAgentWait(p) { return .Some(defer_wait(home,owner,id,p)?) }
     if !(typed is .SessionAgentSpawn(_) | .SessionAgentList(_) | .SessionAgentInputSend(_) |
         .SessionAgentInspect(_) | .SessionAgentClose(_) | .SessionAgentResume(_)) { return .None }
-    let result = agent_ops(home,typed,owner,harness.local_limits(home))?
+    let result = agent_ops(home,typed,owner,harness.local_limits(with_sandbox(home)?))?
     let frames: Vec<str> = [protocol.answer(id,result.response)]
     for event in result.updates { frames.push(protocol.announce(event)) }
     .Some(frames)

@@ -174,10 +174,12 @@ test "mobile RPC separates replies from notices, resumes the live journal and le
 /// Stands in for the model: some text, then a question that needs a yes.
 priv fn fixture_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, ticket: AgentTicket) -> bool
     needs { AgentPool, harness.Disk, std.tasks.Tasks } {
+    let notes = open_notes(home)
+    defer drop_notes(move notes)
     let prep = protocol.announce(.ItemAgentMessageDelta(protocol.ItemAgentMessageDeltaNotice {
         thread_id: ticket.agent.clone(), turn_id: ticket.turn.clone(), item_id: "assistant", delta: "first",
     }))
-    if !tell_watchers(home,ticket,sticky,"item/agentMessage/delta",prep) { return false }
+    if !tell_watchers(ticket,sticky,notes,"item/agentMessage/delta",prep) { return false }
     let question = protocol.request(.Text("req_test"),.ItemCommandExecutionRequestApproval(protocol.ItemCommandExecutionRequestApprovalAsk {
         thread_id: ticket.agent.clone(), turn_id: .Some(.Some(ticket.turn.clone())), request_id: "req_test", item_id: "commandExecution:req_test",
         command: "test prompt, no shell", dangerous: false, reason: "offline", title: .None, detail: .None, category: .None,
@@ -187,7 +189,7 @@ priv fn fixture_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<
     let result = protocol.announce(.ServerRequestResolved(protocol.ServerRequestResolvedNotice {
         thread_id: ticket.agent.clone(), request_id: "req_test", response: .Some(.Approval { approved: true }),
     }))
-    tell_watchers(home,ticket,sticky,"serverRequest/resolved",result)
+    tell_watchers(ticket,sticky,notes,"serverRequest/resolved",result)
 }
 
 priv fn acknowledge_fixture(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,

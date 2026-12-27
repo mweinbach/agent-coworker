@@ -11,7 +11,7 @@ priv fn prompt_of(home: Home, job: Job) -> str needs { Disk, tool_files.FileSys,
     })?
 }
 
-priv fn first_turn(home: Home, thread: str, tools: Option<protocol.TurnTools>) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+fn first_turn(home: Home, thread: str, tools: Option<protocol.TurnTools>) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
     reserve(home,protocol.TurnStartParams { thread_id: thread.clone(), client_message_id: .None, input: .Text("start"), references: .None, retry: .None, tools })?
 }
 

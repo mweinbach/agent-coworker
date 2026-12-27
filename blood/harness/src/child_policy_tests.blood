@@ -48,3 +48,32 @@ test "child roles and workspace limits can only narrow the turn's grants" {
         assert (try apply_child_rules(job,mut ctx)).is_err()
     }
 }
+
+test "a turn follows the user's sandbox settings, and its child agents never get more" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-policy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(config.canonicalize(tmp.path()))
+        home.local_tools = true
+        check(home)?
+        let parent = agent_parent_fixture(home)?
+        let job = first_turn(home,parent,.None)?
+        // Nobody read the settings.
+        assert !tool_access(home,job)?.ctx.policy.allows_network()
+        home.sandbox = config.Sandbox {}
+        let usual = tool_access(home,job)?.ctx
+        assert usual.policy is .WorkspaceWrite { .. } && usual.policy.allows_network() && usual.asks_outside && !usual.strictness.yolo
+        home.sandbox = config.Sandbox { mode: .ReadOnly, require_backend: true }
+        let locked = tool_access(home,job)?.ctx
+        assert locked.policy == .ReadOnly { network: true } && locked.strictness.require_backend
+        assert (try tool_files.write_path(locked,config.join(home.cwd,"a"))).is_err()
+        home.sandbox = config.Sandbox { network: false }
+        home.sandboxed_writes = true
+        assert tool_access(home,job)?.ctx.policy == .FullAccess { network: false }
+        home.sandbox = config.Sandbox {}
+        assert tool_access(home,job)?.ctx.policy == .FullAccess { network: true }
+        let child = spawn_child(home,worker_params(parent)?,local_limits(home))?
+        let ctx = tool_access(home,child)?.ctx
+        assert ctx.policy is .WorkspaceWrite { .. } && ctx.policy.allows_network() && !ctx.strictness.yolo && !ctx.asks_outside
+    }
+}

@@ -28,7 +28,7 @@ fn queue_steer(mut clients: Clients, p: protocol.TurnSteerParams) -> protocol.Tu
         }
     }
     // Scope receipts to the running turn. Bound both the number and total size of queued inputs.
-    if a.queue.len() >= 1024 || text.len() > 262_144 || captured.len() > 2_097_152 || a.bytes > 2_097_152 - captured.len() {
+    if a.queue.len() >= 1024 || text.len() > 262_144 || captured.len() > MOST_MESSAGE || a.bytes > MOST_MESSAGE - captured.len() {
         fail harness.invalid("There is no room for another instruction in this turn.")
     }
     let key = harness.fresh_id()?

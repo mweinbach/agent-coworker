@@ -520,6 +520,13 @@ Debug.Print d.Range(\"A1\").Formula; d.Range(\"A1\").Value; t.TotalsRowRange.Int
     }
 }
 
+test "a macro sees the formulas that rows inserted in a table get" {
+    provide { std.sys.Host } {
+        let code = "Worksheets(\"Other\").Rows(5).Insert\nDebug.Print Worksheets(\"Other\").Range(\"E5\").Formula & \" \" & Worksheets(\"Other\").Range(\"E6\").Formula"
+        assert wrong_prints([(code, "=C5*D5 =C6*D6")])? == ""
+    }
+}
+
 test "a statement about lists that is not possible changes nothing" {
     provide { std.sys.Host } {
         let subtotals = "d.Range(\"A1:F10\").Sort d.Range(\"A1\"), Header:=xlYes: d.Range(\"H2:H4\").FormulaArray = \"=C2:C4\": Set r = d.Range(\"A10\")

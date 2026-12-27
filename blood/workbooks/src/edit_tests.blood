@@ -385,3 +385,41 @@ test "whoever changes the data of a pivot table hears that it has the old one" {
     assert cleared.notes == ["The pivot table \"PivotTable1\" still has the data from before the change, and so has the file. refresh_pivot takes over what the cells have now."]
     assert change("a.xlsx", cleared.bytes, "a.xlsx", r#"{"op":"refresh_pivot","forget":true}"#)?.notes == []
 }
+
+/// A workbook as scripts write it: A1 is 4, and the formulas have no values.
+fn scripted(formulas: str) -> Vec<u8> fails { office_files.Error } {
+    let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    let links = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let kind = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+    zip_of([
+        ("[Content_Types].xml", "$TYPES_HEAD<Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"$kind.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"$kind.worksheet+xml\"/></Types>"),
+        ("_rels/.rels", "$RELS_HEAD<Relationship Id=\"rId1\" Type=\"$DOCUMENT_RELATION\" Target=\"xl/workbook.xml\"/></Relationships>"),
+        ("xl/workbook.xml", "<workbook xmlns=\"$main\" xmlns:r=\"$links\"><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+        ("xl/_rels/workbook.xml.rels", "$RELS_HEAD<Relationship Id=\"rId1\" Type=\"$links/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+        ("xl/worksheets/sheet1.xml", "<worksheet xmlns=\"$main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>4</v></c>$formulas</row></sheetData></worksheet>"),
+    ])?
+}
+
+test "formulas without values are calculated when a file is opened" {
+    let bytes = scripted("<c r=\"B1\"><f>A1*2</f></c><c r=\"C1\"><f>B1+1</f><v></v></c>")?
+    let own = open(bytes.clone(), "a.xlsx", NOON, going())?
+    let rows = own.book.sheets[0].rows
+    assert rows.value_at(0, 1) == .Number(8.0) && rows.value_at(0, 2) == .Number(9.0) && own.book.notes == []
+    assert change_text_of(bytes)? == "4,8,9\n"
+    // A change elsewhere saves them, so that other programs see them too.
+    let saved = change("a.xlsx", bytes, "a.xlsx", r#"{"op":"set","range":"S!A3","value":1}"#)?
+    let again = read(saved.bytes.clone(), "a.xlsx", NOON, going())?
+    assert again.sheets[0].rows.value_at(0, 2) == .Number(9.0)
+    // The file above has no styles, and nothing else is wrong.
+    assert excel_problems(saved.bytes) == ["There are no styles"]
+}
+
+fn change_text_of(bytes: [u8]) -> str fails { Error, std.Malformed } {
+    std.text.from_utf8(change("a.xlsx", bytes, "a.csv", "")?.bytes)?
+}
+
+test "values that a file has stay, also empty texts" {
+    let bytes = scripted("<c r=\"B1\"><f>A1*2</f><v>7</v></c><c r=\"C1\" t=\"str\"><f>\"\"</f><v></v></c>")?
+    let own = open(bytes, "a.xlsx", NOON, going())?
+    assert own.book.sheets[0].rows.value_at(0, 1) == .Number(7.0) && own.calculated.is_empty() && own.book.notes == []
+}

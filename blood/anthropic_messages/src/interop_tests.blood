@@ -59,13 +59,28 @@ test "what a server refused" {
     }
 }
 
+/// Rust doesn't say that a call's arguments weren't quite JSON, and runs half a command.
+priv fn without_call_text(end: std.json.Value) -> std.json.Value {
+    let fields = config_core.object_of(end) ?? { return end.clone() }
+    let message = config_core.object_of(fields.get_cloned("message") ?? .Null) ?? { return end.clone() }
+    let content: Vec<std.json.Value> = []
+    for block in loose.items_of(message.get_cloned("content") ?? .Null) {
+        let parts = config_core.object_of(block) ?? { content.push(block.clone()); continue }
+        let _ = parts.shift_remove("partial_json")
+        content.push(config_core.object_value(parts))
+    }
+    message.insert("content", loose.list(content))
+    fields.insert("message", config_core.object_value(message))
+    config_core.object_value(fields)
+}
+
 test "streams are the same" {
     provide { std.sys.Host } {
         for c in cases("streams")? {
             let frames = interop.get(c, "frames")
             let (events, end) = interop.read_stream(mut AnswerReader.new("m", .Some("high")), frames, "Malformed Anthropic SSE event: ")
             check_same(frames.encode(), events, interop.get(c, "events"))
-            check_same(frames.encode(), end, interop.get(c, "end"))
+            check_same(frames.encode(), without_call_text(end), interop.get(c, "end"))
         }
     }
 }

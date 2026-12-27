@@ -23,8 +23,8 @@ fn State.draft_marks(s: State) -> Option<(u64,u64)> {
 fn draft_mark(s: State, mut v: ui.View<Msg>, at: u64, line: str, left: f32) {
     let .Some((from,to)) = s.draft_marks() else { return }
     if to <= at || from > at+line.len() { return }
-    let face = font(15.0,0)
     let words = shorten(line,400)
+    let face = font(15.0,face_for(words,0))
     let a = words.floor_char_boundary(std.num.min(words.len(),from-std.num.min(from,at)))
     let b = words.floor_char_boundary(std.num.min(words.len(),to-at))
     let x = v.measure_text(words[..a],face)
@@ -102,7 +102,7 @@ fn State.answer_draft(mut s: State, mut w: ui.Scene<Msg>) {
     if n >= starts.len() { return }
     let at = starts[n]
     let line = body[at..draft_end(body,starts,n)].clone()
-    let k = letter_at(mut w.draft,shorten(line,400),font(15.0,0),x)
+    let k = letter_at(mut w.draft,shorten(line,400),font(15.0,face_for(shorten(line,400),0)),x)
     if !w.draft.has_pending_measure() { s.marks.answer = .Some(at+line.floor_char_boundary(std.num.min(k,line.len()))) }
 }
 

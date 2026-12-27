@@ -437,7 +437,9 @@ priv fn MarkLines.place(l: MarkLines, mut v: ui.View<Msg>, text: str, x: f32, y:
     let k = std.num.min(n-1,std.num.max(0.0,(y-l.top)/std.num.max(l.pitch,1.0)).to_u64())
     let (from,to) = l.lines[k]
     let wide = v.measure_text(text[from..to],l.face)
-    from+letter_at(mut v,text[from..to],l.face,x-l.shift(wide))
+    // Words that run from right to left begin at the right.
+    let along = x-l.shift(wide)
+    from+letter_at(mut v,text[from..to],l.face,if starts_right(text[from..to]) { wide-along } else { along })
 }
 
 /// The byte of `line` whose left edge is nearest to `x`.
@@ -621,9 +623,10 @@ priv fn State.colour_marks(mut s: State, mut w: ui.Scene<Msg>, texts: Vec<MarkTe
             let (x0,x1) = l.lines[n]
             let (c,e) = (std.num.max(a,x0),std.num.min(b,x1))
             if c >= e { continue }
-            let left = l.shift(w.draft.measure_text(words[x0..x1],l.face))
-            let x = left+w.draft.measure_text(words[x0..c],l.face)
-            let wide = w.draft.measure_text(words[x0..e],l.face)-w.draft.measure_text(words[x0..c],l.face)
+            let whole = w.draft.measure_text(words[x0..x1],l.face)
+            let before = w.draft.measure_text(words[x0..c],l.face)
+            let wide = w.draft.measure_text(words[x0..e],l.face)-before
+            let x = l.shift(whole)+if starts_right(words[x0..x1]) { whole-before-wide } else { before }
             let at = ui.Rect.new(r.x-o.x+x,r.y-o.y+l.top+l.pitch*n.to_f32(),wide,l.pitch)
             made.push(ui.engine.PaintAt { node: group, mark: ui.PaintRect { at, fill } })
         }

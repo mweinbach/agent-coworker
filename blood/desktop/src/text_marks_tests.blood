@@ -1,7 +1,7 @@
 /// Selecting with the mouse, with the steps that the window's loop takes.
 namespace desktop
 
-priv struct MarkRig { s: State, w: ui.Scene<Msg>, sh: ui.FakeShell, ns: u64 = 0, presses: u64 = 0 }
+priv struct MarkRig { s: State, w: ui.Scene<Msg>, sh: ui.FakeShell, ns: u64 = 0 }
 
 priv fn mark_rig(move s: State) -> MarkRig { MarkRig { s, w: ui.Scene.open<Msg>(8192,1180.0,800.0), sh: ui.FakeShell {} } }
 
@@ -30,8 +30,8 @@ priv fn MarkRig.input(mut r: MarkRig, events: Vec<ui.Input>) {
     r.w.input_with(mut r.s,.Tick { now_ns: r.ns },draw,on_scene)
     r.ns += 50_000_000
     for ev in events {
-        if ev is .Down { .. } { r.presses += 1 }
-        r.w.input_serial_with(mut r.s,ev,r.presses,draw,on_scene)
+        // As a window does, without a serial.
+        r.w.input_with(mut r.s,ev,draw,on_scene)
     }
     r.w.invalidate()
     r.settle()
@@ -192,4 +192,17 @@ test "the mouse selects words among the steps of a long chat, and the names of s
     r.input([.Move { x: name.x+2.0, y: name.y+name.h/2.0 },.Down { x: name.x+2.0, y: name.y+name.h/2.0 }])
     r.input([.Move { x: name.x+50.0, y: name.y+name.h/2.0 }])
     assert r.s.marked_words(r.w) == ""
+}
+
+test "a button that is held for a while still counts as clicked" {
+    let r = mark_rig(fixture("chat-demo"))
+    r.settle()
+    let (at,_) = r.find("Settings")
+    assert at.w > 20.0
+    let (x,y) = (at.x+at.w/2.0,at.y+at.h/2.0)
+    r.input([.Move { x, y },.Down { x, y }])
+    r.input([])
+    assert r.s.screen != .Settings
+    r.input([.Up { x, y }])
+    assert r.s.screen == .Settings
 }

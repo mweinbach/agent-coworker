@@ -76,6 +76,8 @@ struct State {
     verifying_exit: bool = false,
     reconnect: bool = false,
     ready_once: bool = false,
+    /// Why the last connection ended.
+    closed_why: str = "",
     tool_lineage: bool = false,
     retry_turn: ToolRetry = ToolRetry {},
     trace: bool = false,

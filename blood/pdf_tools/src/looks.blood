@@ -3,6 +3,7 @@
 namespace pdf_tools
 
 /// The font, size and color that a text box or field says in its /DA. A size of 0 lets the text choose.
+@derive(Copy)
 struct TextLook { size: f64 = 0.0, ink: drawing.Color = drawing.BLACK }
 
 fn read_text_look(code: str) -> TextLook {
@@ -14,7 +15,7 @@ fn read_text_look(code: str) -> TextLook {
             "Tf" => if n.len() > 0 { look.size = std.f64.clamp(n[n.len() - 1], 0.0, 300.0) }
             "g" => if n.len() > 0 { let v = n[n.len() - 1]; look.ink = rgb(v, v, v) }
             "rg" => if n.len() > 2 { let i = n.len() - 3; look.ink = rgb(n[i], n[i + 1], n[i + 2]) }
-            _ => { let v = std.num.parse_f64(w) catch { _ => continue }; n.push(v) }
+            _ => { let v = std.num.parse_f64(w) catch { std.Malformed { .. } => continue }; if std.f64.abs(v) < 1000000.0 { n.push(v) } }
         }
     }
     look

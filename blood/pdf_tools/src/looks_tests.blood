@@ -1,7 +1,7 @@
 /// What other programs are given to show for marks and fields.
 namespace pdf_tools
 
-priv fn Book.first_mark(d: Book) -> u64 fails { tool_core.Error } { d.items(d.pages[0], "Annots")[0] }
+priv fn Book.first_mark(d: Book) -> u64 { d.items(d.pages[0], "Annots")[0] }
 
 /// The drawing instructions of a mark or field, for one state of a button.
 priv fn Book.look_code(mut d: Book, id: u64, state: str) -> str fails { tool_core.Error } {
@@ -22,7 +22,7 @@ test "a text box wraps, breaks its lines, keeps its colors and grows with its te
         let d = open_pdf(sample_pdf("Page")?)?
         let _ = d.annotations("add", example_args(r##"{"marks":[{"page":1,"kind":"text_box","rect":[10,10,90,24],"text":"One two three four five six\nseven","color":"#ff0000","fill_color":"#ffff00","border_color":"#0000ff","font_size":10,"align":"center"}]}"##))?
         let back = open_pdf(d.write()?)?
-        let id = back.first_mark()?
+        let id = back.first_mark()
         let code = back.look_code(id, "")?
         assert code.contains("1 0 0 rg") && code.contains("1 1 0 rg") && code.contains("0 0 1 RG")
         let lines = code.split(" Tj")

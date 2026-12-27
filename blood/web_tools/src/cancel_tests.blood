@@ -51,3 +51,26 @@ priv fn respond_slow(mut c: model_http.Caller) needs { std.sys.Net, std.sys.Poll
     }
     c.gone()
 }
+
+/// Like the server's turns, which also stop when the scope around them ends.
+priv layer StoppedWithScope: tool_core.Host needs { tool_core.Host } {
+    fn cancelled() -> bool { std.tasks.scope_cancelled() }
+    ..
+}
+
+test "the end of a request's own scope isn't a stop" {
+    provide { TestHost, Session(config.ToolApiKeys {}) } {
+        let server = model_http.Loopback.open()?
+        defer server.close()
+        scope {
+            let listener = fork { server.serve { mut c => fixture(mut c) } }
+            let (page, blocked) = provide { std.sys.Dns.Memory, StoppedWithScope, ToFixture } {
+                std.sys.DnsTable.set("docs.example.test", ["8.8.8.8"])
+                (try ask_page(online(), "http://docs.example.test:${server.port}/main"), try ask_page(online(), "http://127.0.0.1:${server.port}/main"))
+            }
+            listener.cancel()
+            assert page is .Ok(text) && text.contains("Requested content")
+            assert blocked is .Err(e) && !e.message.contains("aborted")
+        }
+    }
+}

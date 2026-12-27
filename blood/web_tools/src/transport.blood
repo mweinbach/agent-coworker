@@ -34,7 +34,7 @@ struct Received { content: Content, bytes: Vec<u8> = [] }
 /// The parent scope already cancels all HTTP polling. Bridge hosts which signal Stop through
 /// Host.cancelled alone as well, including a wait for the first byte. No task survives the hop.
 fn request(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>) -> Received needs { Network, std.sys.Fs } fails { tool_core.Error } {
-    scope {
+    let answer = scope {
         let both = std.tasks.scope_token()
         let work = fork { exchange(ctx, url, post, both)? }
         let watcher = fork {
@@ -44,9 +44,11 @@ fn request(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>) -> Rece
         }
         let result = work.join()
         watcher.join_ok()
-        if tool_core.Host.cancelled() { fail tool_core.error(if post.is_some() { "webSearch aborted." } else { "webFetch aborted." }) }
-        result?
+        result
     }
+    // Only out here. A host can count this scope's own end, which stops the watcher, as Stop.
+    interrupted(if post.is_some() { "webSearch" } else { "webFetch" })?
+    answer?
 }
 
 priv fn exchange(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, both: std.tasks.CancelToken) -> Received needs { Network, std.sys.Fs } fails { tool_core.Error } {

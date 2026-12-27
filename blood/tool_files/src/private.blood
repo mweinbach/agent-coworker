@@ -90,7 +90,7 @@ priv fn erase_checked(ctx: tool_core.Context, root: PrivateRoot, path: str, vers
     std.sys.Fs, FileSys, tool_core.Host
 } fails { tool_core.Error } {
     let real = root.checked(ctx, path)?
-    let folder = directory(parent(real)?, false)?
+    let folder = directory(parent(real)?, .None)?
     defer std.sys.Fs.close_quiet(move folder)
     let name = leaf_name(real)?
     let target = Target { path: real.clone(), previous: .Some(version) }

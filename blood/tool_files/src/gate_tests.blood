@@ -146,3 +146,31 @@ test "an encompassing folder still cannot disclose server state or a protected s
         assert (try read_path(ctx, "x/../.Cowork/auth/key")).is_err()
     }
 }
+
+test "a turn that can ask may name a file outside, but no login, link, .git or Cowork state" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-outside")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = local(config.canonicalize(tmp.path()))?
+        let ctx = tool_core.Context { asks_outside: true, ..base.clone() }
+        let place = config.join(ctx.home, "Desktop/notes.txt")
+        assert (try write_path(base, place)).is_err()
+        assert write_path(ctx, place)? == place && write_path(ctx, "../home/Desktop/notes.txt")? == place
+        // Reading is not part of the question.
+        assert (try read_path(ctx, place)).is_err()
+        for bad in [".ssh/id", ".cowork/skills/x", ".cowork/auth/x", "repo/.git/hooks/x"] {
+            assert (try write_path(ctx, config.join(ctx.home, bad))).is_err()
+        }
+        assert (try write_path(ctx, "/net/fake/share")).is_err()
+        for held in [
+            tool_core.Context { is_root: false, ..ctx.clone() }, tool_core.Context { read_only: true, ..ctx.clone() },
+            tool_core.Context { targets: ["src"], ..ctx.clone() }, tool_core.Context { policy: .ReadOnly { network: true }, ..ctx.clone() },
+            tool_core.Context { strictness: sandbox_core.Strictness { scoped: true }, ..ctx.clone() },
+        ] { assert (try write_path(held, place)).is_err() }
+        // The question names the real place.
+        std.sys.Fs.make_dir_all(config.join(ctx.home, "real"))?
+        std.sys.Fs.symlink(config.join(ctx.home, "real"), config.join(ctx.cwd, "alias"))?
+        assert write_path(ctx, "alias/x")? == config.join(ctx.home, "real/x")
+    }
+}

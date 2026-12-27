@@ -98,7 +98,7 @@ fn is_helper_call(p: Pending) -> bool { p.method is "thread/read" | "thread/resu
 /// Takes the answer of the server, or none when it refused.
 fn State.helper_reply(mut s: State, p: Pending, v: std.json.Value, why: str) {
     if s.helper.is_empty() || p.value[HELPER_CALL.len()..] != s.helper[0].active { return }
-    if p.method == "thread/resume" { s.helper[0].followed = true; return }
+    if p.method == "thread/resume" { s.helper[0].followed = true; s.helper[0].feed.follow(); return }
     let id = s.helper[0].active.clone()
     s.helper[0].loading = false
     if why != "" { s.helper[0].error = shorten(why,300); return }

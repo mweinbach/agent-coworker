@@ -63,6 +63,10 @@ test "a step opens the helper that it started, whose rows and buttons work besid
         assert s.chats.len() == chats
         s.event("item/agentMessage/delta",news)
         assert s.helper[0].feed.rows[3].text == "All moved." && s.feed.rows.len() == rows
+        // A message that was half written when it was read goes on.
+        s.event("item/agentMessage/delta",std.json.Value.parse(r#"{"threadId":"sub-shell-1","turnId":"h","itemId":"a","delta":"\n\nThat is all."}"#) ?? .Null)
+        let open = s.helper[0].feed.rows[2].clone()
+        assert !open.finalized && open.text.ends_with("```\n\nThat is all.") && open.blocks.len()+open.tail.len() == 2
         s.act(.Rail(.Close(s.chrome.tab.clone())))
         assert s.helper.is_empty() && !s.chrome.rail.any({ t => t is .Agent { .. } })
         assert s.sent("thread/unsubscribe") != ""

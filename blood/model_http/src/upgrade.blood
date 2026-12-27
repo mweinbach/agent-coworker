@@ -68,6 +68,12 @@ pub fn Caller.poll_message(mut c: Caller, mut state: Messages, limit: u64) -> Ne
     .Control
 }
 
+/// Waits until something arrives, but not past `until`. Between two calls of [[Caller.poll_message]] when the
+/// connection's owner has more to do. Tells whether something did.
+pub fn Caller.wait_input(c: Caller, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    (try wait_for(c.fd.borrow(), READABLE, .Some(until))).is_ok()
+}
+
 /// Wait for a complete message when there is no other work on this connection.
 pub fn Caller.next_message(mut c: Caller, mut state: Messages, limit: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let until = std.sys.Clock.now() + BODY_NS

@@ -104,17 +104,21 @@ fn add_taken(mut budget: u64, mut messages: Vec<inference.Message>, heard: std.s
     if problem is .Some(e) { fail e.clone() }
 }
 
-/// Adds the next message that the user has sent, and tells whether there was one. Only between two steps.
+/// Adds all that the user has sent, and tells whether there was anything. Only between two steps. The model then
+/// answers it together, as it would if the user had waited.
 fn accept_steering(
     home: Home, job: Job, mut budget: u64, mut messages: Vec<inference.Message>,
     sink: std.sync.Shared<std.sync.Mutex<Collected>>, heard: std.sync.Shared<std.sync.Mutex<Heard>>,
 ) -> bool needs { Disk, tool_files.FileSys, Delivery, SteeringInput } fails { protocol.Fault } {
-    let waited: Option<Said> = heard.with_mutex { mut h => h.waiting.try_remove(0) }
-    let .Some(said) = (if waited.is_some() { waited } else { next_said(home,job)? }) else { return false }
-    let size = said.size()
-    if size > budget { said.input.discard(); fail invalid("The input is too large for this turn.") }
-    if !show_said(sink,job,said.item) { said.input.discard(); fail invalid("The event channel closed.") }
-    budget -= size
-    messages.push(said.input.user.clone())
-    true
+    let any = false
+    loop {
+        let waited: Option<Said> = heard.with_mutex { mut h => h.waiting.try_remove(0) }
+        let .Some(said) = (if waited.is_some() { waited } else { next_said(home,job)? }) else { return any }
+        let size = said.size()
+        if size > budget { said.input.discard(); fail invalid("The input is too large for this turn.") }
+        if !show_said(sink,job,said.item) { said.input.discard(); fail invalid("The event channel closed.") }
+        budget -= size
+        messages.push(said.input.user.clone())
+        any = true
+    }
 }

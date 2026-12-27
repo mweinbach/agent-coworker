@@ -2,16 +2,22 @@ namespace harness
 
 /// Run once under the server's exclusive home lock, before accepting requests. A claim
 /// can outlive a tool's side effects. Close it without calling a provider or a tool.
-pub fn recover(home: Home) needs { Disk } fails { protocol.Fault } {
+/// Gives the number of chats that could not be closed. They must not keep the others from opening.
+pub fn recover(home: Home) -> u64 needs { Disk } fails { protocol.Fault } {
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
     let roots = db.root_threads(.Some(home.cwd.clone())) catch { _ => fail busy() }
+    let failed: u64 = 0
     for thread in roots.threads {
         // A chat can move between projects without changing its working directory.
         if thread.working_directory != home.cwd || thread.project_path != home.cwd { continue }
-        let row = require(mut db, home, thread.session.session_id)?
-        let .Some(history) = turn_history(row.data) else { continue }
-        if !history.active() { continue }
-        finish(mut db, row, row.data.clone(), move history, "interrupted")?
+        if (try close_claim(mut db,home,thread.session.session_id)).is_err() { failed += 1 }
     }
+    failed
+}
+
+priv fn close_claim(mut db: storage.SessionDb, home: Home, id: str) needs { Disk } fails { protocol.Fault } {
+    let row = require(mut db, home, id)?
+    let .Some(history) = turn_history(row.data) else { return }
+    if history.active() { finish(mut db, row, row.data.clone(), move history, "interrupted")? }
 }

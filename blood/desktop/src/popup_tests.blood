@@ -132,3 +132,38 @@ test "a switch moves to its new place, and is there at once when motion is reduc
     d.show(s)
     assert d.w.rect_of(knob) is .Some(end) && end.x == off.x+16.0
 }
+
+/// Buttons with only an icon, each with a menu.
+priv fn icon_view(s: State, mut v: ui.View<Msg>) {
+    let p = s.paint()
+    v.stack("window",ui.Box.fill()) { mut v =>
+        v.col("page",ui.Box { h: .Fill, pad: ui.Insets.all(20.0), gap: 40.0 }) { mut v =>
+            sheet_tool_menu(mut v,p,s,"chart","chart-column","Chart",true) { [MenuItem { label: "Column", msg: .New }] }
+            glyph_popup(mut v,p,"more","ellipsis","More",s.popup.key == "more") { at => Popup { key: "more", at, items: [MenuItem { label: "Refresh", msg: .New }] } }
+            small_glyph_with(mut v,p,"file","ellipsis","File actions",false,.Popup(.Close)) { mut v =>
+                opens_popup(mut v) { at => Popup { key: "file", at, items: [MenuItem { label: "Rename", msg: .New }] } }
+            }
+            tool_opens(mut v,p,s,"fill","paint-bucket","Fill",true) { at => Popup { key: "fill", at, card: .Slides(.Fill), width: 234.0 } }
+        }
+        popup_layer(s,mut v,p)
+    }
+}
+
+test "buttons with only an icon open their menus with a click, and a second click closes them" {
+    let s = fixture("default")
+    for key in ["chart","more","file","fill"] {
+        let w = ui.Scene.open<Msg>(512,600.0,600.0)
+        let host = ui.FakeShell {}
+        let _ = w.step_with(s,mut host,ui.OutlineText {},icon_view)
+        let .Some(r) = w.rect_of(in_window("page").child(key)) else { assert false; return }
+        for open in [true,false] {
+            let (x,y) = (r.x+r.w/2.0,r.y+r.h/2.0)
+            w.input_with(mut s,.Move { x,y },icon_view,on_scene)
+            w.input_with(mut s,.Down { x,y },icon_view,on_scene)
+            w.input_with(mut s,.Up { x,y },icon_view,on_scene)
+            assert s.popup.is_open() == open && (!open || s.popup.key == key)
+            w.invalidate()
+            let _ = w.step_with(s,mut host,ui.OutlineText {},icon_view)
+        }
+    }
+}

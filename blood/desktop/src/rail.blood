@@ -267,7 +267,7 @@ fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, over: bo
             }
             hairline(mut v,"under-tabs",q)
             match s.chrome.tab {
-                .Files => file_tree(s,mut v,q)
+                .Files => { tree_head(s,mut v,q); file_tree(s,mut v,q) }
                 .Context => context_tab(s,mut v,q)
                 .Sources => sources_tab(s,mut v,q)
                 .Agent { .. } => helper_tab(s,mut v,q,width)
@@ -306,6 +306,7 @@ priv fn tab_menu(s: State) -> Vec<MenuItem> {
         MenuItem { label: "Context", icon: "side-right", msg: .Rail(.Show(.Context)), checked: open.contains(.Context) },
     ]
     if s.sources().count() > 0 || open.contains(.Sources) { items.push(MenuItem { label: "Sources & Plugins", icon: "globe", msg: .Rail(.Show(.Sources)), checked: open.contains(.Sources) }) }
+    items.append_move(new_items("",.Some("Make")))
     let first = true
     for tab in open {
         if tab is .File(path) {

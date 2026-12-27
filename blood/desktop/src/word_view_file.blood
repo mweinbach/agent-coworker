@@ -473,6 +473,7 @@ fn State.word_ready(mut s: State, stamp: u64, is_new: bool, move result: WordRes
                 }
                 if s.is_saving() { s.error = "Finish saving before opening another file."; return }
                 s.show_word(move opened)
+                if s.browser.edits != "" && std.mem.take(mut s.browser.edits) == s.word.doc[0].file.path { s.act(.Word(.File(.Edit))) }
             }
             .Locked(locked) => {
                 if s.word_open() && s.word.doc[0].file.path == locked.path {

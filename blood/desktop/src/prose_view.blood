@@ -279,9 +279,8 @@ priv fn right_to_left(mut v: ui.View<Msg>, lines: Vec<Vec<Piece>>, spans: Vec<Sp
                 while to < run.to && levels[starts[run.span]+to-first] == own { to += 1 }
                 // Signs on their own would be drawn from left to right.
                 if !whole && own & 1 == 1 && !has_rtl(spans[run.span].text[at..to]) { to = std.num.min(to,spans[run.span].text.next_grapheme(at)) }
-                // The space at the end of a line hangs over it, on either side.
-                let is_last = run.span == line[line.len()-1].span && run.to == line[line.len()-1].to
-                if !whole && level & 1 == 1 && is_last && to == run.to && to-at > 1 && spans[run.span].text.byte(to-1) == ' ' { to -= 1 }
+                // The space after such words stands alone: macOS puts it on their right side, and at the end of a line it hangs over.
+                if !whole && (own | level) & 1 == 1 && to-at > 1 && spans[run.span].text.byte(to-1) == ' ' { to -= 1 }
                 let one = Piece { from: at, to, ..run }
                 if at != run.from || to != run.to { one.width = v.measure_text(spans[run.span].text[at..to],spans[run.span].font(t)) }
                 pieces.push(one)

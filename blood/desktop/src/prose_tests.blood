@@ -119,3 +119,19 @@ test "lines of Chinese fill the width, and no full stop begins one" {
     let family = "👨‍👩‍👧‍👦"
     for line in set_apart(family.repeat(20),90.0) { assert line.len() % family.len() == 0 }
 }
+
+test "the space after words from right to left is a piece of its own, so that no computer puts it on their other side" {
+    let w = ui.Scene.open<Msg>(256,800.0,600.0)
+    let spans = by_script(rich_text("שלום עולם **מודגש** ועוד מילים, English words וסוף")[0].spans)
+    let t = Type { ink: ui.Color.clear() }
+    let lines = set_lines(mut w.draft,spans,[],t,4000.0)
+    let turned = right_to_left(mut w.draft,lines,spans,t,4000.0)
+    assert turned.len() == 1
+    let all = ""
+    for run in turned[0].pieces {
+        let words = spans[run.span].text[run.from..run.to]
+        all.push(words)
+        assert !has_rtl(words) || !words.ends_with(" ")
+    }
+    assert all == plain(spans)
+}

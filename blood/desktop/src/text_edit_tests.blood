@@ -90,7 +90,7 @@ test "a character that an old encoding can't hold asks before the file becomes U
         let root = std.path.resolve(dir.path())?
         let path = std.path.join(root,"old.txt")
         let start: Vec<u8> = [0xe9,'\n']
-        std.sys.Fs.write(path,start.clone())?
+        std.sys.Fs.write(path,start)?
         let s = fixture("scene")
         s.root = root.clone()
         s.accept_job(.Document { stamp: s.browser.stamp, result: try document(path,start.clone()) })

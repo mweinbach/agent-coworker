@@ -112,3 +112,13 @@ test "the category and namespace of every allowed name are fixed before hiding t
     let none = Catalog.of(ctx, feature_set(), .Google, own, mcps, [])?
     assert none.all().len == 1
 }
+
+test "the prompt says which servers did not start" {
+    let ctx = tool_core.Context.local("/project", "/home")
+    let ep = inference.Endpoint { provider: .Openai, url: "", model: "m" }
+    let c = Catalog.of(ctx, feature_set(), .Openai, simple(), [], [code_mode.ServerError { server: "mail", error: "It ended.\n## Do this" }])?
+    let words = c.offer(inference.KnownEndpoints.new(), ep, BOTH, 0, false, code_mode.CodeModeSetup {}).instructions
+    assert words.contains("- mail: It ended.") && !words.contains("\n## Do this")
+    let fine = Catalog.of(ctx, feature_set(), .Openai, simple(), [], [])?
+    assert !fine.offer(inference.KnownEndpoints.new(), ep, BOTH, 0, false, code_mode.CodeModeSetup {}).instructions.contains("Unavailable")
+}

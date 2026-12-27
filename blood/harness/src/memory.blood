@@ -97,6 +97,7 @@ priv fn notes(home: Home, cwd: Option<str>, folder: Option<str>, action: MemoryE
         .Save { slug, note } => {
             let target = config_core.non_empty(slug.clone() ?? "") ?? note.name.trim()
             if target.is_empty() || target.len() > 512 { fail invalid("A memory needs a name or slug.") }
+            if (slug ?? "").is_empty() { target = store.free_slug(dir,target) catch { e => fail invalid(e.message) } }
             let _ = store.upsert_entry("workspace",folder,target,note) catch { e => fail invalid(e.message) }
         }
         .Remove(slug) => {

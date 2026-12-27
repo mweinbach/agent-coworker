@@ -3,7 +3,7 @@
 namespace desktop
 
 @derive(Copy, Eq)
-enum StepKind { Read, Edit, Create, Command, Search, WebSearch, Fetch, Plan, Subagent, WaitAgent, Other }
+enum StepKind { Read, Edit, Create, Command, Search, WebSearch, Fetch, Plan, Subagent, WaitAgent, Ask, Other }
 
 @derive(Copy, Eq)
 /// `Stopped` is a step that its turn ended without: the user stopped it or the app closed.
@@ -70,6 +70,7 @@ fn step_kind(tool: str) -> StepKind {
         "todowrite" | "todo_write" | "update_plan" | "updateplan" => return .Plan
         "spawnagent" | "spawn_agent" => return .Subagent
         "waitforagent" | "wait_for_agent" => return .WaitAgent
+        "askuserquestion" | "ask_user_question" | "ask_user" | "request_user_input" => return .Ask
         "toolsearch" | "tool_search" | "codemode" | "code_mode" => return .Other
         _ => {}
     }
@@ -248,6 +249,14 @@ priv fn step_object(kind: StepKind, tool: str, input: std.json.Value) -> str {
             if items.len() > 1 { "$first +${items.len()-1} more" } else { first }
         }
         .Plan => ""
+        .Ask => {
+            let one = first_line(pick(input,["question"]))
+            if one != "" { return one }
+            let .Some(.List { items }) = input.get_view("questions") else { return "" }
+            if items.len() == 0 { return "" }
+            let first = first_line(pick(items[0],["question"]))
+            if items.len() > 1 { "$first +${items.len()-1} more" } else { first }
+        }
         _ => first_line(subject(tool,input))
     }
 }
@@ -274,6 +283,7 @@ priv fn subject(tool: str, input: std.json.Value) -> str {
 fn Step.verb(s: Step) -> str {
     if s.state == .Stopped { return "Stopped" }
     let done = s.state == .Done
+    if s.state is .Failed | .Denied && attempt(s.kind) is .Some(verb) { return "Tried to $verb" }
     match s.kind {
         .Read => if done { "Read" } else { "Reading" }
         .Edit => if done { "Edited" } else { "Editing" }
@@ -285,7 +295,17 @@ fn Step.verb(s: Step) -> str {
         .Plan => if done { "Updated plan" } else { "Updating plan" }
         .Subagent => if done { "Ran subagent" } else { "Running subagent" }
         .WaitAgent => if done { "Waited for subagent" } else { "Waiting for subagent" }
+        .Ask => if done { "Asked" } else { "Asking" }
         .Other => tool_title(s.tool)
+    }
+}
+
+/// What a step that failed was to do, for the kinds whose "Creating" would read as if it still went on.
+priv fn attempt(kind: StepKind) -> Option<str> {
+    match kind {
+        .Read => .Some("read"), .Edit => .Some("edit"), .Create => .Some("create"), .Search => .Some("search"),
+        .WebSearch => .Some("search the web"), .Fetch => .Some("fetch"), .Plan => .Some("update plan"), .Ask => .Some("ask"),
+        .WaitAgent => .Some("wait for subagent"), .Subagent => .Some("run subagent"), .Command | .Other => .None,
     }
 }
 
@@ -294,18 +314,22 @@ fn Step.phrase(s: Step) -> str {
     match s.kind {
         .Read => "Reading file", .Edit => "Editing file", .Create => "Creating file", .Command => "Running command",
         .Search => "Searching", .WebSearch => "Searching the web", .Fetch => "Fetching page", .Plan => "Updating plan",
-        .Subagent => "Running subagent", .WaitAgent => "Waiting for subagent", .Other => "Running ${tool_title(s.tool)}",
+        .Subagent => "Running subagent", .WaitAgent => "Waiting for subagent", .Ask => "Waiting for your answer",
+        .Other => "Running ${tool_title(s.tool)}",
     }
 }
 
 /// What the steps of a group did, one clause for each kind, in the order they came: "Read 8 files, ran a command, 1
 /// failed". The first clause names its object when it stands for one step.
-struct Tally { kinds: Vec<(StepKind,u64,bool)> = [], name: str = "", failed: u64 = 0, denied: u64 = 0, stopped: u64 = 0 }
+struct Tally { kinds: Vec<(StepKind,u64,bool)> = [], tried: Vec<StepKind> = [], name: str = "", failed: u64 = 0, denied: u64 = 0, stopped: u64 = 0 }
 
 fn Tally.add(mut t: Tally, step: Step) {
     if step.kind == .Command && step.state == .Denied { t.denied += 1; return }
     if step.state == .Stopped { t.stopped += 1; return }
-    if step.state is .Failed | .Denied { t.failed += 1 }
+    if step.state is .Failed | .Denied {
+        t.failed += 1
+        if !t.tried.contains(step.kind) { t.tried.push(step.kind) }
+    }
     let done = step.state == .Done || (step.kind == .Command && step.state == .Failed)
     for i in 0..t.kinds.len() {
         let (kind,count,past) = t.kinds[i]
@@ -321,12 +345,26 @@ fn Tally.sentence(t: Tally) -> str {
     let ran = t.kinds.any(|k| { let (kind,_,_) = k; kind == .Command })
     for i in 0..t.kinds.len() {
         let (kind,count,past) = t.kinds[i]
-        clauses.push(clause(kind,count,past,if i == 0 { t.name } else { "" },files))
+        let name = if i == 0 { t.name } else { "" }
+        clauses.push(if !past && t.tried.contains(kind) { tried_clause(kind,count,name) } else { clause(kind,count,past,name,files) })
     }
     if t.failed > 0 { clauses.push("${t.failed} failed") }
     if t.denied > 0 { clauses.push("${t.denied}${if ran { "" } else if t.denied == 1 { " command" } else { " commands" }} denied") }
     if t.stopped > 0 { clauses.push("${t.stopped} stopped") }
     capital(std.text.join(clauses,", "))
+}
+
+/// For a kind of step that never worked: "tried to create notes.md".
+priv fn tried_clause(kind: StepKind, count: u64, name: str) -> str {
+    let (what,one,many) = match kind {
+        .Read => ("read","a file","files"), .Edit => ("edit","a file","files"), .Create => ("create","a file","files"),
+        .Fetch => ("fetch","a page","pages"), .Subagent => ("run","a subagent","subagents"), .WaitAgent => ("wait for","a subagent","subagents"),
+        .Command => ("run","a command","commands"), .Ask => ("ask","a question","questions"), .Other => ("use","a tool","tools"),
+        .Search => return if count == 1 { "tried to search files" } else { "tried to search files $count times" }
+        .WebSearch => return if count == 1 { "tried to search the web" } else { "tried to search the web $count times" }
+        .Plan => return "tried to update plan"
+    }
+    if count == 1 { "tried to $what ${if name == "" { one } else { name }}" } else { "tried to $what $count $many" }
 }
 
 priv fn clause(kind: StepKind, count: u64, past: bool, name: str, files: bool) -> str {
@@ -344,7 +382,8 @@ priv fn clause(kind: StepKind, count: u64, past: bool, name: str, files: bool) -
         .Read => ("read","reading","a file","files"), .Edit => ("edited","editing","a file","files"),
         .Create => ("created","creating","a file","files"), .Command => ("ran","running","a command","commands"),
         .Fetch => ("fetched","fetching","a page","pages"), .Subagent => ("ran","running","a subagent","subagents"),
-        .WaitAgent => ("waited for","waiting for","a subagent","subagents"), _ => ("used","using","a tool","tools"),
+        .WaitAgent => ("waited for","waiting for","a subagent","subagents"),
+        .Ask => ("asked","asking","a question","questions"), _ => ("used","using","a tool","tools"),
     }
     let verb = if past { was } else { is }
     if count == 1 { "$verb ${if name == "" { one } else { name }}" } else { "$verb $count $many" }
@@ -389,7 +428,9 @@ fn step_in(data: std.json.Value) -> Step {
         step.agent = pick(output,["agentId","agent_id","id"])
         if step.agent == "" { step.agent = pick(input,["agentId","agent_id","id"]) }
     }
-    let (added,removed) = line_counts(kind,data,input,output)
+    // A change that didn't happen adds and removes nothing.
+    let none: (u64,u64) = (0,0)
+    let (added,removed) = if state is .Failed | .Denied { none } else { line_counts(kind,data,input,output) }
     step.added = added
     step.change = shorten(pick(data,["diff"]),MAX_CHANGE)
     step.removed = removed
@@ -447,8 +488,10 @@ priv fn line_counts(kind: StepKind, data: std.json.Value, input: std.json.Value,
     if patch != "" {
         let added: u64 = 0
         let removed: u64 = 0
+        let hunk = HunkRoom {}
         for text in patch.lines() {
-            if text.starts_with("+++") || text.starts_with("---") { continue }
+            if hunk.header(text) { continue }
+            hunk.take(text)
             if text.starts_with("+") { added += 1 } else if text.starts_with("-") { removed += 1 }
         }
         return (added,removed)
@@ -537,7 +580,7 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
         .Command => {
             d.command = shorten(command_in(input),RAW_LIMIT)
             if d.command == "" { d.show_code("JavaScript","javascript",script_in(input)) }
-            d.output = shorten(text_output(output),8000)
+            d.output = ends_of(text_output(output),8000)
             let parts: Vec<str> = []
             let exit = first_of(output,["exitCode","exit_code"])
             if !exit.is_null() && !error { parts.push("Exit code ${exit.as_str() ?? exit.encode()}") }
@@ -559,14 +602,23 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
     d
 }
 
-/// At most this much code is coloured and shown. The copy button has all of it.
-priv const CODE_LIMIT: u64 = 100000
+/// A long output without its middle: what went wrong is mostly in the last lines.
+priv fn ends_of(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let head = text.floor_char_boundary(most/2)
+    let tail = text.len()-most/2
+    while !text.is_char_boundary(tail) { tail += 1 }
+    if (try std.text.rfind(text[..head],"\n")) is .Ok(at) { head = at }
+    if (try text[tail..].find("\n")) is .Ok(at) { tail += at+1 }
+    let left = text[head..tail].lines().len()
+    "${text[..head]}\n… ${if left < 2 { "part of the output is" } else { "$left lines are" }} left out here, the raw JSON has more …\n${text[tail..]}"
+}
 
 priv fn Detail.show_code(mut d: Detail, label: str, language: str, code: str) {
     if code == "" { return }
     d.code_label = label.clone()
     d.code_text = code.clone()
-    d.code = tinted(code[..code.floor_char_boundary(CODE_LIMIT)],language)
+    d.code = tinted(code,language)
 }
 
 /// The start and the end of a long path.
@@ -674,7 +726,7 @@ priv fn pretty(args: str, result: str, error: str) -> str {
 priv const MAX_CHANGE: u64 = 262144
 
 /// A patch shows at most this many lines.
-priv const PATCH_LINES: u64 = 2000
+const PATCH_LINES: u64 = 2000
 
 priv fn Detail.read_patch(mut d: Detail, patch: str, step: Step, input: std.json.Value) {
     if step.change != "" { d.parse_patch(step.change); if !d.patch.is_empty() { return } }
@@ -721,10 +773,19 @@ priv fn Detail.change(mut d: Detail, path: str, v: std.json.Value, first: bool) 
 priv fn Detail.parse_patch(mut d: Detail, patch: str) {
     let old: u64 = 0
     let new: u64 = 0
-    let open = false
+    let hunk = HunkRoom {}
     for text in patch.lines() {
         if d.patch.len() >= PATCH_LINES { return }
-        if (text.starts_with("+++ ") && !open) || text.starts_with("*** Update File: ") || text.starts_with("*** Add File: ") || text.starts_with("*** Delete File: ") {
+        if !hunk.header(text) {
+            hunk.take(text)
+            if d.files == 0 || text.starts_with("\\") { continue }
+            let body = if text == "" { "" } else { text[text.floor_char_boundary(1)..].clone() }
+            if text.starts_with("+") { d.patch.push(PatchLine { kind: .Added, text: move body, new }); new += 1 }
+            else if text.starts_with("-") { d.patch.push(PatchLine { kind: .Removed, text: move body, old }); old += 1 }
+            else { d.patch.push(PatchLine { kind: .Same, text: move body, old, new }); old += 1; new += 1 }
+            continue
+        }
+        if text.starts_with("+++ ") || text.starts_with("*** Update File: ") || text.starts_with("*** Add File: ") || text.starts_with("*** Delete File: ") {
             let path = text[if text.starts_with("+++ ") { 4 } else { (text.find(": ") ?? 0)+2 }..].trim().clone()
             if path.starts_with("b/") { path = path[2..].clone() }
             d.begin_file(path)
@@ -732,22 +793,50 @@ priv fn Detail.parse_patch(mut d: Detail, patch: str) {
             new = 1
             continue
         }
-        if text.starts_with("diff ") || text.starts_with("index ") || text.starts_with("*** ") || (text.starts_with("--- ") && !open) { open = false; continue }
-        if text.starts_with("@@") {
-            open = true
-            old = hunk_start(text,"-") ?? old
-            new = hunk_start(text,"+") ?? new
-            if d.files == 0 { d.begin_file("") }
-            d.patch.push(PatchLine { kind: .Hunk, text: text.clone() })
-            continue
-        }
-        if d.files == 0 || text.starts_with("\\") { continue }
-        if text.starts_with("--- ") && text.len() > 4 { open = false; continue }
-        let body = if text == "" { "" } else { text[text.floor_char_boundary(1)..].clone() }
-        if text.starts_with("+") { d.patch.push(PatchLine { kind: .Added, text: move body, new }); new += 1 }
-        else if text.starts_with("-") { d.patch.push(PatchLine { kind: .Removed, text: move body, old }); old += 1 }
-        else { d.patch.push(PatchLine { kind: .Same, text: move body, old, new }); old += 1; new += 1 }
+        if !text.starts_with("@@") { continue }
+        old = hunk_start(text,"-") ?? old
+        new = hunk_start(text,"+") ?? new
+        if d.files == 0 { d.begin_file("") }
+        d.patch.push(PatchLine { kind: .Hunk, text: text.clone() })
     }
+}
+
+/// How many lines the hunk being read still has. Only that tells a removed line that starts with "-- ", like a comment
+/// in SQL, from the "--- " above the next file.
+@derive(Copy)
+priv struct HunkRoom { old: u64 = 0, new: u64 = 0, counted: bool = false, open: bool = false }
+
+/// Whether a line is about the patch and not a line of a file.
+priv fn HunkRoom.header(mut h: HunkRoom, text: str) -> bool {
+    // The counts of a patch that a model wrote can be wrong, so what can't be a line of a file still ends the hunk.
+    if h.counted && h.old+h.new > 0 && (text == "" || text.starts_with(" ") || text.starts_with("+") || text.starts_with("-") || text.starts_with("\\")) { return false }
+    if text.starts_with("@@") {
+        let (old,new) = (hunk_size(text,"-"),hunk_size(text,"+"))
+        h.counted = old.is_some() && new.is_some()
+        h.old = old ?? 0
+        h.new = new ?? 0
+        h.open = true
+        return true
+    }
+    let names = text.starts_with("diff ") || text.starts_with("index ") || text.starts_with("*** ") || text.starts_with("--- ") || text.starts_with("+++ ")
+    // Without counts, a "+++ " in a hunk is an added line, and a "--- " starts the next file.
+    if names && !(h.open && !h.counted && text.starts_with("+++ ")) { h = HunkRoom {}; return true }
+    false
+}
+
+priv fn HunkRoom.take(mut h: HunkRoom, text: str) {
+    if text.starts_with("\\") { return }
+    if !text.starts_with("+") { h.old = h.old.saturating_sub(1) }
+    if !text.starts_with("-") { h.new = h.new.saturating_sub(1) }
+}
+
+/// The number of lines after a sign in "@@ -12,3 +14 @@".
+priv fn hunk_size(text: str, sign: str) -> Option<u64> {
+    let _ = hunk_start(text,sign)?
+    let at = (text.find(sign) ?? 0)+1
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    if at >= text.len() || text.byte(at) != ',' { return .Some(1) }
+    hunk_start(text[at..],",")
 }
 
 /// The line number after a sign in "@@ -12,3 +14,4 @@".

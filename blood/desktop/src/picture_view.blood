@@ -94,7 +94,7 @@ fn picture_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
             _ => .Pass
         } }
         if s.screen == .Preview {
-            let cmd = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+            let cmd = ui.Mods { cmd: true }
             v.key(.Char { ch: '=' },cmd,.Picture(.Step(true)))
             v.key(.Char { ch: '-' },cmd,.Picture(.Step(false)))
             v.key(.Char { ch: '0' },cmd,.Picture(.Fit))

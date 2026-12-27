@@ -162,6 +162,9 @@ fn access(home: Home, id: protocol.ProviderId) -> Access needs { Disk } fails { 
         if key.is_none() && providers.names_user(home.user_env) { mine.env = home.user_env.clone() }
         return Access { key, programs: providers.Programs { antigravity: .Some(mine) } }
     }
-    if key.is_none() { fail invalid("Configure an API key for this provider.") }
+    if key.is_none() {
+        let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
+        fail invalid("${specs.of(id).display_name} is not connected. Add its API key in Settings under Models, or choose another model.")
+    }
     Access { key }
 }

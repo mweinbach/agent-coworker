@@ -77,6 +77,8 @@ pub struct Viewer {
     undone: Vec<Vec<PdfEdit>>
     /// How many changes the saved file has, or none when undoing left it behind.
     saved: Option<u64>
+    /// The same for the bytes that [[Viewer.file]] gave last, which may still be on their way to the disk.
+    packed: Option<u64>
     fonts: drawing_text.TextFonts
     raster: drawing_raster.Raster
     looks: std.BTreeMap<u64, u64>
@@ -90,7 +92,7 @@ pub struct Viewer {
 pub fn Viewer.open(move bytes: Vec<u8>, move fonts: drawing_text.TextFonts) -> Viewer fails { tool_core.Error } {
     let book = open_view(bytes)?
     Viewer {
-        book, source: move bytes, edits: [], undone: [], saved: .Some(0), fonts: move fonts, raster: drawing_raster.Raster.new(),
+        book, source: move bytes, edits: [], undone: [], saved: .Some(0), packed: .None, fonts: move fonts, raster: drawing_raster.Raster.new(),
         looks: std.BTreeMap.new<u64, u64>(), next_look: 1, sheets: [],
         layers: std.BTreeMap.new<u64, PageLayer>(), scans: std.BTreeMap.new<u64, Vec<Word>>(),
     }
@@ -397,6 +399,7 @@ pub fn Viewer.edit(mut v: Viewer, move step: Vec<PdfEdit>) fails { tool_core.Err
     v.apply_step(step)?
     v.undone.clear()
     if v.saved is .Some(n) && n > v.edits.len() { v.saved = .None }
+    if v.packed is .Some(n) && n > v.edits.len() { v.packed = .None }
     v.edits.push(move step)
 }
 
@@ -428,7 +431,8 @@ fn Viewer.apply(mut v: Viewer, e: PdfEdit) fails { tool_core.Error } {
             }
             .Comment { id, text } => {
                 let (page, slot) = v.book.known_annot(loose.object([("id", jt(id))]), false)?
-                v.book.put_text(slot, "Contents", text)
+                let g = v.book.geometry(v.book.pages[page])?
+                v.book.say(slot, g, text)?
                 v.changed(v.book.pages[page])
             }
             .Erase { id } => {
@@ -475,14 +479,13 @@ pub fn Viewer.redo(mut v: Viewer) fails { tool_core.Error } {
 }
 
 /// The file with the changes, which was read again to be sure of it. Call [[Viewer.is_saved]] when it is written.
-pub fn Viewer.file(v: Viewer) -> Vec<u8> fails { tool_core.Error } {
+pub fn Viewer.file(mut v: Viewer) -> Vec<u8> fails { tool_core.Error } {
     let bytes = v.book.write()?
     let again = open_pdf(bytes)?
     if again.pages.len() != v.book.pages.len() { fail tool_core.error("The changed PDF could not be read again. Nothing was saved.") }
+    v.packed = .Some(v.edits.len())
     bytes
 }
 
-pub fn Viewer.edit_count(v: Viewer) -> u64 { v.edits.len() }
-
-/// The first so many changes are in the file now.
-pub fn Viewer.is_saved(mut v: Viewer, edits: u64) { v.saved = .Some(edits) }
+/// What [[Viewer.file]] gave last is on the disk now. Changes that were undone and replaced meanwhile lead away from it.
+pub fn Viewer.is_saved(mut v: Viewer) { v.saved = v.packed }

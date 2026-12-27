@@ -166,7 +166,10 @@ fn State.auth_result(mut s: State, v: std.json.Value, provider: str) {
         s.info = "Account settings updated."
         s.pages.models.fresh = provider.clone()
         s.study_models()
-    } else { s.error = "Sign-in could not be completed. Review the provider setup and try again." }
+    } else {
+        let why = shorten(string(v,"message"),500)
+        s.error = if why == "" { "Sign-in could not be completed. Review the provider setup and try again." } else { why }
+    }
 }
 
 fn sign_in_panel(s: State, provider: Provider, mut v: ui.View<Msg>, p: Paint) {

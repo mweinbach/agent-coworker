@@ -148,6 +148,7 @@ fn State.defaults_result(mut s: State, r: Pending, reply: std.json.Value) {
         }
     }
     s.fill_forms()
+    s.settle_default()
 }
 
 /// Puts what the server has in the fields that nobody has changed.

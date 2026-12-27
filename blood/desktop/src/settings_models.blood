@@ -76,6 +76,7 @@ priv fn provider_rows(s: State, mut v: ui.View<Msg>, p: Paint, list: [u64]) {
 
 priv fn provider_badge(s: State, x: Provider) -> (str,Hue) {
     if s.awaits_access(x) { return ("Not allowed yet",.Plain) }
+    if x.refused() { return ("Check key",.Warning) }
     if x.unreachable { return ("Unreachable",.Warning) }
     if x.client_login() { return ("Signed in",.Good) }
     if x.ready { return ("Connected",.Good) }
@@ -85,6 +86,7 @@ priv fn provider_badge(s: State, x: Provider) -> (str,Hue) {
 
 priv fn provider_about(s: State, x: Provider) -> str {
     if s.awaits_access(x) { return "Allow it first, then connect" }
+    if x.refused() { return x.message.clone() }
     if x.unreachable { return if x.message == "" { "Provider is currently unreachable." } else { x.message.clone() } }
     if x.status != "" { return x.status.clone() }
     if x.account.keys.get_cloned("api_key") is .Some(mask) { return "Saved key: $mask" }
@@ -168,10 +170,11 @@ priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     }
     if app != "" { runtime_body(s,mut v,p,x,managed) }
     if x.id != "lmstudio" { enabled_models(s,mut v,p,x) }
-    if !managed && s.connected(x) && x.id != "lmstudio" {
+    // On another server its launcher decides about the programs.
+    if s.connected(x) && x.id != "lmstudio" && (!managed || s.server == "") {
         hairline(mut v,"leave-line",p)
         v.row("leave",ui.Box { justify: .End }) { mut v =>
-            press(mut v,p,"out","","Disconnect provider",.Danger,can,ask_first("Disconnect provider?","Removes the stored credentials for ${x.id}, along with its saved models and any workspace defaults that use it. Existing chats keep their history.","Disconnect",true,.Set(.Models(.Disconnect(x.id.clone())))),.Small)
+            press(mut v,p,"out","","Disconnect provider",.Danger,can,ask_first("Disconnect provider?",if managed { "Cowork stops using $app. You stay signed in to $app itself. New chats switch to another connected provider." } else { "Removes the saved credentials and model choices for ${x.title()}. New chats switch to another connected provider. Existing chats keep their history." },"Disconnect",true,.Set(.Models(.Disconnect(x.id.clone())))),.Small)
         }
     }
 }

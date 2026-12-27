@@ -34,6 +34,9 @@ struct Account {
 fn Provider.title(p: Provider) -> str { if p.name.trim() == "" { p.id.clone() } else { p.name.clone() } }
 fn Provider.client_login(p: Provider) -> bool { p.ready && p.account.method == "oauth_client" }
 
+/// The provider answered that the saved key is wrong.
+fn Provider.refused(p: Provider) -> bool { p.message.contains("did not accept this API key") }
+
 /// Whether the provider can answer in a chat now.
 fn State.connected(s: State, p: Provider) -> bool {
     if p.id == "lmstudio" && s.pages.options.no_studio { return false }
@@ -65,13 +68,17 @@ fn State.models(mut s: State, event: std.json.Value) {
     let previous = std.mem.take(mut s.providers)
     for value in items.view_of() {
         let id = string(value,"id")
-        if id == "" || id.len() > 256 || s.providers.len() >= 64 { continue }
+        if id == "" || id.len() > 256 || s.providers.len() >= 64 || (is_retired(id) && !connected.contains(id)) { continue }
         let provider = Provider {
             id: id.clone(), name: shorten(string(value,"name"),100), model: shorten(string(value,"defaultModel"),256),
             status: shorten(string(value,"message"),200), ready: connected.contains(id), configured: connected.contains(id),
             message: shorten(string(value,"message"),400), unreachable: string(value,"state") == "unreachable",
         }
         for old in previous { if old.id == id && old.account.known { provider.account = old.account.clone(); provider.ready = old.ready } }
+        // Reading the saved lists says nothing about the key. Only asking the provider again does.
+        if string(value,"state") == "" && provider.configured {
+            for old in previous { if old.id == id && old.refused() { provider.message = old.message.clone(); provider.unreachable = old.unreachable } }
+        }
         if s.provider_state.get_cloned(id) is .Some((ready,status)) {
             provider.ready = ready
             if status != "" { provider.status = status }

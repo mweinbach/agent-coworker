@@ -139,6 +139,7 @@ fn State.setup_action(mut s: State, move action: SetupAction) {
             s.info = ""
             s.error = ""
             s.screen = page
+            s.settle_default()
         }
         return
     }
@@ -210,6 +211,7 @@ priv fn State.end_setup(mut s: State, status: SetupStatus) {
     s.error = ""
     s.info = ""
     s.effects.push(.Remember)
+    s.settle_default()
 }
 
 priv fn State.finish_setup(mut s: State, text: str) {

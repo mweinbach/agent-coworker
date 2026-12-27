@@ -12,6 +12,10 @@ struct ModelsPage {
     studio: Option<StudioReport> = .None,
     /// A provider that was just allowed or connected. The next look at the models asks it for its own list.
     fresh: str = "",
+    /// An account came or went, so the provider of new chats may be one that can't answer. See [[State.settle_default]].
+    unsettled: bool = false,
+    /// The one that came last.
+    newest: str = "",
 }
 
 /// The program that Cowork runs for a provider.
@@ -180,7 +184,7 @@ priv fn State.open_provider(mut s: State, id: str) {
 
 /// Whether Cowork may not use this provider yet, and the user can change that here.
 fn State.must_allow(s: State, id: str) -> bool {
-    s.mode == .Main && s.server == "" && setup_visible(id) && s.needs_provider_permission(id)
+    s.mode == .Main && s.server == "" && may_allow(id) && s.needs_provider_permission(id)
 }
 
 /// The same, for a provider that has no account or key yet either.
@@ -194,7 +198,7 @@ fn State.review_access(mut s: State, id: str) {
 
 /// Opens a provider on the setup page and puts it first in the list.
 fn State.show_in_setup(mut s: State, id: str) {
-    if !setup_visible(id) { return }
+    if !may_allow(id) { return }
     s.setup_models.order = [id.clone()]
     s.setup_models.order = s.setup_provider_order()
     s.setup_models.expanded = id.clone()
@@ -276,6 +280,54 @@ fn State.use_default(mut s: State, provider: str, model: str) {
     s.next_model = model.clone()
     s.for_next_chat()
     s.effects.push(.Remember)
+}
+
+/// After a provider was connected or disconnected.
+fn State.default_may_change(mut s: State, id: str, is_in: bool) {
+    s.pages.models.unsettled = true
+    if is_in { s.pages.models.newest = id.clone(); return }
+    if s.pages.models.newest == id { s.pages.models.newest = "" }
+    // The next look at the accounts confirms it.
+    s.provider_state.insert(id.clone(),(false,""))
+    for p in mut s.providers { if p.id == id { p.ready = false; p.configured = false; p.unreachable = false; p.message = ""; p.status = ""; p.account = Account {} } }
+}
+
+/// Whether new chats may stay with this provider. A program or LM Studio may just not be ready yet.
+priv fn State.default_stays(s: State, id: str) -> bool {
+    if s.provider_named(id) is .Some(p) { if s.connected(p) { return true } }
+    (client_app(id) != "" || (id == "lmstudio" && !s.pages.options.no_studio)) && s.setup_models.enabled(id)
+}
+
+/// New chats would fail with a provider that isn't connected, so they get one that is. Setup asks for the default itself.
+fn State.settle_default(mut s: State) {
+    if !s.pages.models.unsettled || s.screen == .Onboarding || s.link != .Open || s.reconnect || s.pending_auth || s.providers.is_empty() || s.root == "" { return }
+    if !s.defaults.loaded || s.defaults.saving > 0 { s.read_defaults(); return }
+    let (now,_) = s.default_model()
+    if s.default_stays(now) { s.pages.models.unsettled = false; return }
+    let ids: Vec<str> = [s.pages.models.newest.clone()]
+    for i in provider_order(s) { ids.push(s.providers[i].id.clone()) }
+    for id in ids {
+        let .Some(p) = s.provider_named(id) else { continue }
+        if !s.connected(p) || p.refused() || s.model_options(id).is_empty() { continue }
+        s.pages.models.unsettled = false
+        s.models_action(.UseProvider(id.clone()))
+        if s.defaults.text("childModelRoutingMode") == "cross-provider-allowlist" { s.forget_children(now) }
+        let (_,model) = s.default_model()
+        s.info = "New chats now use ${s.model_title(id,model)}."
+        return
+    }
+    // Nobody is left. The next one that is connected becomes the default.
+    if s.next_provider == now && s.next_model != "" { s.act(.InheritModel) }
+}
+
+/// Subagents can't use the models of a provider that is gone.
+priv fn State.forget_children(mut s: State, provider: str) {
+    let all = strings(s.defaults.config,"allowedChildModelRefs",512)
+    let left = [x.clone() for x in all if !x.starts_with("$provider:")]
+    if left.len() == all.len() { return }
+    if left.is_empty() { let (id,model) = s.default_model(); left.push("$id:$model") }
+    let preferred = s.defaults.text("preferredChildModelRef")
+    let _ = s.save_config([("allowedChildModelRefs",loose.list(texts(left))),("preferredChildModelRef",loose.text(if left.contains(preferred) { preferred } else { left[0].clone() }))])
 }
 
 priv fn State.allow_child(mut s: State, id: str) {

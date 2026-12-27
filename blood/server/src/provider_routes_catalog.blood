@@ -61,7 +61,7 @@ fn profile_catalog(
                 if event.all[i].id == p {
                     for row in next.all { if row.id == p { event.all[i] = row.clone() } }
                     // A backend's failure might contain a header, response body or account name.
-                    if event.all[i].message.is_some() { event.all[i].message = .Some("Could not refresh the model list. Showing available models.") }
+                    if event.all[i].message is .Some(why) { event.all[i].message = .Some(refresh_problem(p, specs.of(p).display_name, why)) }
                 }
             }
         }
@@ -89,6 +89,22 @@ fn learned_from_programs(home: harness.Home) -> Option<protocol.ProviderCatalogE
     if !asked { return .None }
     // A problem is only worth a message to somebody who asked for new lists.
     (try profile_catalog(home, profile, paths, specs, id, .None, false, .None)).ok()
+}
+
+/// Why a provider gave no new list, in our own words. Only the status of its answer is taken from `why`.
+fn refresh_problem(p: protocol.ProviderId, name: str, why: str) -> str {
+    let mark = "${p.text()} model list failed: HTTP "
+    if why.contains("returned no usable models") { return "$name answered, but listed no models that work here. Showing the ones we know." }
+    let at = why.find(mark) catch { NotFound { .. } => return "Could not refresh the model list. Showing available models." }
+    let status: u64 = 0
+    for c in why[at + mark.len()..].chars() {
+        if c < 48 || c > 57 || status > 999 { break }
+        status = status * 10 + (c - 48).to_u64()
+    }
+    // Google says 400 for a key that doesn't exist.
+    if status == 401 || (status == 400 && p == .Google) { return "$name did not accept this API key. Check it and save it again." }
+    if status == 403 { return "$name does not let this API key read its model list. Showing available models." }
+    "$name could not list its models (HTTP $status). Showing available models."
 }
 
 priv fn static_aws(saved: config.ConnectionStore) -> bool {

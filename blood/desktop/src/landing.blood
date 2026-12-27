@@ -125,23 +125,32 @@ fn landing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     }
 }
 
+/// The logo: a desk from above, with the person on one side and the agent on the other.
+/// `scripts/make_app_icons.py` draws the icon of the app from the same shapes.
+priv fn logo(mut v: ui.View<Msg>, p: Paint) {
+    let desk = v.style(ui.Style { bg: .Some(p.text), radius: 2.0 })
+    v.col("cowork",ui.Box { w: .Fixed { pt: 32.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+        v.decorative()
+        half_circle(mut v,"person",p.text,true)
+        v.rect("desk",ui.Box { h: .Fixed { pt: 8.0 }, style: desk })
+        v.row("far",ui.Box { h: .Fixed { pt: 8.0 }, justify: .End }) { mut v => half_circle(mut v,"agent",p.accent,false) }
+    }
+}
+
+/// A circle that shows only its upper or its lower half.
+priv fn half_circle(mut v: ui.View<Msg>, key: str, ink: ui.Color, upper: bool) {
+    let cut = v.style(ui.Style { clip_children: true })
+    let round = v.style(ui.Style { bg: .Some(ink), corners: .Circle })
+    v.col(key,ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 8.0 }, justify: if upper { .Start } else { .End }, style: cut }) { mut v =>
+        v.rect("circle",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: round })
+    }
+}
+
 priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: f32) {
     v.col("hello",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
         v.row("intro",ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
             if !compact {
-                // Cowork's folder-and-prompt mark, matching the Rune greeting.
-                let ink = p.accent
-                v.stack("cowork",ui.Box.fixed(34.0,34.0)) { mut v =>
-                    v.decorative()
-                    v.col("back",ui.Box { h: .Fill, pad: ui.Insets { left: 3.0, right: 3.0, top: 8.5, bottom: 5.5 } }) { mut v => v.rect("tint",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.tint(ink,0.12)), radius: 2.0 }) }) }
-                    symbol(mut v,"folder","folder",34.0,ink)
-                    v.canvas_static("prompt",ui.Size { w: 34.0, h: 34.0 }) { mut c =>
-                        let stroke = ui.canvas.StrokeStyle { ink, width: 2.4, caps: ui.CAP_ROUND }
-                        c.line(ui.canvas.Pt.new(11.0,15.0),ui.canvas.Pt.new(14.5,18.5),stroke)
-                        c.line(ui.canvas.Pt.new(14.5,18.5),ui.canvas.Pt.new(11.0,22.0),stroke)
-                        c.line(ui.canvas.Pt.new(18.5,22.0),ui.canvas.Pt.new(23.5,22.0),stroke)
-                    }
-                }
+                logo(mut v,p)
             }
             let size: f32 = if width < 272.0 { 18.0 } else if width < 328.0 { 21.0 } else if compact { 24.0 } else { 32.0 }
             line(mut v,"What should we work on?",p.text,size,FACE_DISPLAY)

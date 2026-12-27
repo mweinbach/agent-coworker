@@ -42,7 +42,8 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
     v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
         for i in 0..lines.len() {
             let words = if lines[i].is_empty() { " " } else { text[lines[i][0].from..lines[i][lines[i].len()-1].to].clone() }
-            v.text_box("$i",words,.Fill,.Fixed { pt: t.height },style)
+            let wide = if lines[i].is_empty() { 0.0 } else { lines[i][0].width }
+            v.text_box("$i",words,if wide > width { .Fixed { pt: wide } } else { .Fill },.Fixed { pt: t.height },style)
         }
     }
 }
@@ -123,6 +124,12 @@ priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>
         }
     }
     if !row.is_empty() || lines.is_empty() { lines.push(move row) }
+    // Together, words can be a little wider than one by one, and the end of the line would be cut off.
+    if !std.os.macos() {
+        for line in mut lines { for run in mut line { if !run.is_drawn && !spans[run.span].link.starts_with(CITED) {
+            run.width = std.num.max(run.width,v.measure_text(spans[run.span].text[run.from..run.to],spans[run.span].font(t)))
+        } } }
+    }
     lines
 }
 
@@ -187,8 +194,9 @@ priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: T
     let h = ui.Sizing.Fixed { pt: if chip { t.size+4.0 } else { t.height } }
     if s.link != "" { v.button_box(key,text,w,h,style,link_action(s.link)); return }
     if chip || s.strike {
-        v.stack(key,ui.Box { w, h }) { mut v =>
-            if chip { v.rect("chip",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if s.mention { p.tint(p.accent,0.18) } else { p.code }), radius: 4.0 }) }) }
+        // The colour belongs to the box, so that the mark of a selection is drawn over it.
+        let back = v.style(ui.Style { bg: .Some(if !chip { ui.Color.clear() } else if s.mention { p.tint(p.accent,0.18) } else { p.code }), radius: 4.0 })
+        v.stack(key,ui.Box { w, h, style: back }) { mut v =>
             let plain = v.style(ui.Style { color: .Some(ink), font: s.font(t), text_trim: .Cap, skip_text_measure: true })
             v.text_box("text",text,.Fill,.Fill,plain)
             if s.strike { v.col("line",ui.Box { h: .Fill, justify: .Center }) { mut v => v.rect("ink",ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v,ink) }) } }

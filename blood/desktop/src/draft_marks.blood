@@ -2,6 +2,9 @@
 /// `State.across`, counted in bytes from the start of the message, and this file moves, colours and removes it.
 namespace desktop
 
+/// The colour of a selection in a field, which the UI library sets for the line that the field holds.
+const FIELD_MARK: ui.Color = ui.Color.srgb(88,132,255,0.32)
+
 /// The first line of the message that shows, and the one after the last.
 fn draft_window(before: u64, total: u64) -> (u64,u64) {
     let from = if total <= DRAFT_LINES { 0 } else { std.num.min(before-std.num.min(before,DRAFT_LINES/2),total-DRAFT_LINES) }
@@ -17,7 +20,7 @@ fn State.draft_marks(s: State) -> Option<(u64,u64)> {
 }
 
 /// Colours the selected part of a line of the message, behind its words. `at` is where the line begins.
-fn draft_mark(s: State, mut v: ui.View<Msg>, p: Paint, at: u64, line: str, left: f32) {
+fn draft_mark(s: State, mut v: ui.View<Msg>, at: u64, line: str, left: f32) {
     let .Some((from,to)) = s.draft_marks() else { return }
     if to <= at || from > at+line.len() { return }
     let face = font(15.0,0)
@@ -27,10 +30,10 @@ fn draft_mark(s: State, mut v: ui.View<Msg>, p: Paint, at: u64, line: str, left:
     let x = v.measure_text(words[..a],face)
     // The end of a line is selected too, which an empty line shows.
     let more: f32 = if to > at+line.len() { 5.0 } else { 0.0 }
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left+x,2.0,v.measure_text(words[..b],face)-x+more,DRAFT_LINE-4.0), fill: p.marked })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left+x,2.0,v.measure_text(words[..b],face)-x+more,DRAFT_LINE-4.0), fill: FIELD_MARK })
 }
 
-priv fn draft_field(w: ui.Scene<Msg>) -> Option<ui.Id> {
+fn draft_field(w: ui.Scene<Msg>) -> Option<ui.Id> {
     for landing in [false,true] { let id = composer_key(landing); if w.rect_of(id).is_some() { return .Some(id) } }
     .None
 }
@@ -52,8 +55,9 @@ fn State.follow_draft(mut s: State, mut w: ui.Scene<Msg>) -> bool {
     let (x,y) = s.marks.now
     let body = s.draft_text()
     let start = s.previous_lines.len()
-    let before = std.text.count(s.previous_lines,"\n")
-    let total = std.text.count(body,"\n")+1
+    let starts = s.broken_draft(body)
+    let before = draft_row(starts,start)
+    let total = starts.len()
     let (from,end) = draft_window(before,total)
     let row = before.to_f32()+std.f32.floor((y-r.y)/DRAFT_LINE)
     if !s.marks.moved && s.marks.based { return true }
@@ -71,6 +75,9 @@ fn State.follow_draft(mut s: State, mut w: ui.Scene<Msg>) -> bool {
         }
     }
     if hit > body.len() { return true }
+    // A click behind a line that runs on stays in it.
+    let shown = std.num.clamp(std.num.max(row,0.0).to_u64(),from,end-1)
+    if !s.marks.moved && hit > starts[shown] && runs_on(body,starts,shown) && hit == starts[shown+1] { hit = body.prev_grapheme(hit) }
     let line = if (try std.text.rfind(body[..hit],"\n")) is .Ok(k) { k+1 } else { 0 }
     let stop = std.text.find_from(body,"\n",hit) ?? body.len()
     let (a,b) = unit_range(body[line..stop],hit-line,s.marks.unit)
@@ -91,9 +98,10 @@ fn State.answer_draft(mut s: State, mut w: ui.Scene<Msg>) {
     if s.marks.answer.is_some() { return }
     s.marks.again = true
     let body = s.draft_text()
-    let at: u64 = 0
-    for _ in 0..n { at = (std.text.find_from(body,"\n",at) catch { NotFound => return })+1 }
-    let line = body[at..std.text.find_from(body,"\n",at) ?? body.len()].clone()
+    let starts = s.broken_draft(body)
+    if n >= starts.len() { return }
+    let at = starts[n]
+    let line = body[at..draft_end(body,starts,n)].clone()
     let k = letter_at(mut w.draft,shorten(line,400),font(15.0,0),x)
     if !w.draft.has_pending_measure() { s.marks.answer = .Some(at+line.floor_char_boundary(std.num.min(k,line.len()))) }
 }
@@ -123,17 +131,7 @@ fn State.reach_line(mut s: State, down: bool) {
     let body = s.draft_text()
     let start = s.previous_lines.len()
     let anchor = s.across ?? start+s.draft.selection.anchor
-    let caret = s.draft.selection.caret
-    let column = s.draft.value[..caret].char_count()
-    let head = if down {
-        if s.following_lines == "" { body.len() } else { start+s.draft.value.len()+1 }
-    } else if start == 0 { 0 } else {
-        if (try std.text.rfind(body[..start-1],"\n")) is .Ok(k) { k+1 } else { 0 }
-    }
-    if (down && s.following_lines != "") || (!down && start > 0) {
-        let stop = std.text.find_from(body,"\n",head) ?? body.len()
-        for _ in 0..column { if head < stop { head = ahead(body,head) } }
-    }
+    let head = s.line_away(body,start+s.draft.selection.caret,down)
     s.select_draft(body,anchor,head)
 }
 
@@ -146,6 +144,7 @@ fn State.take_draft_marks(mut s: State) {
 /// Removes the selection over several lines. Says whether there was one.
 fn State.remove_draft_marks(mut s: State) -> bool {
     let .Some((a,b)) = s.draft_marks() else { return false }
+    s.keep_step(.Other,0)
     let body = s.draft_text()
     let left = body[..a].clone()
     left.push(body[b..])

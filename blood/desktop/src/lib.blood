@@ -306,6 +306,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     let dirty = s.look_around(now)
     if r.find_slot(id) is .Some(i) && r.take_slot(i) is .Some(slot) {
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
+        if s.tend_draft(mut slot.session.scene) { dirty = true }
         s.beam(slot.session.scene,mut slot.sh)
         r.restore_slot(i,move slot)
     }

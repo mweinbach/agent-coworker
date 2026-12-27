@@ -51,6 +51,7 @@ fn State.project_action(mut s: State, move action: ProjectAction) {
                 if recent != path { kept.push(recent.clone()) }
             }
             s.projects = move kept
+            s.prune_known()
             s.project_nav.removing = ""
             s.effects.push(.Remember)
         }
@@ -71,23 +72,28 @@ fn State.remember_spot(mut s: State, page: Page, chat: str) {
 
 priv fn State.step_page(mut s: State, forward: bool) {
     let here = Spot { page: s.screen, chat: s.active.clone() }
-    let path = if forward { s.project_nav.forward } else { s.project_nav.back }
-    if path.is_empty() { return }
-    let to = path[path.len()-1].clone()
-    let gone = to.chat != "" && s.chat_at(to.chat).is_none()
-    if !gone {
+    let path = if forward { s.project_nav.forward.clone() } else { s.project_nav.back.clone() }
+    // Chats that were deleted meanwhile are no place to go.
+    while !path.is_empty() {
+        let to = path[path.len()-1]
+        if (to.chat == "" || s.chat_at(to.chat).is_some()) && to != here { break }
+        path.truncate(path.len()-1)
+    }
+    let to = if path.is_empty() { here.clone() } else { path[path.len()-1].clone() }
+    if to != here {
         s.project_nav.replay = true
         if to.chat != s.active { s.select(to.chat) }
         if s.active == to.chat { s.act(.Navigate(to.page)) }
         s.project_nav.replay = false
         if s.screen != to.page || s.active != to.chat { return }
+        path.truncate(path.len()-1)
     }
     if forward {
-        s.project_nav.forward.truncate(s.project_nav.forward.len()-1)
-        if !gone { s.project_nav.back.push(move here) }
+        s.project_nav.forward = move path
+        if to != here { s.project_nav.back.push(move here) }
     } else {
-        s.project_nav.back.truncate(s.project_nav.back.len()-1)
-        if !gone { s.project_nav.forward.push(move here) }
+        s.project_nav.back = move path
+        if to != here { s.project_nav.forward.push(move here) }
     }
 }
 

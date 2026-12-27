@@ -121,6 +121,14 @@ test "logins can't be read, moved or replaced" {
     }
 }
 
+/// For 5 seconds at most.
+priv fn wait_until_there(file: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        if std.sys.Fs.exists(file) ?? false { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 test "chats of other projects can't be read, not even what comes to be there later" {
     provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
@@ -147,7 +155,7 @@ test "chats of other projects can't be read, not even what comes to be there lat
             let late = w.request(w.scope(), "echo go >go; while [ ! -e went ]; do sleep 0.05; done; cat ../home/.cowork/sessions.db-wal; echo end")?
             let out = scope {
                 let server = fork {
-                    while !(std.sys.Fs.exists("${w.ws}/go") ?? true) { std.sys.Clock.sleep(std.time.millis(20)) }
+                    wait_until_there("${w.ws}/go")
                     std.sys.write_text("${own}/sessions.db-wal", "secret") ?? ()
                     std.sys.write_text("${w.ws}/went", "") ?? ()
                 }

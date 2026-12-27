@@ -428,8 +428,9 @@ priv fn tree_row(s: State, e: Entry, depth: u64, open: bool, mut v: ui.View<Msg>
         if s.attachments.contains(e.path) { symbol(mut v,"attached","paperclip",13.0,p.accent) }
         if !e.folder { caption(mut v,"size",file_size(e.bytes),p.faint,13.0,0,false) }
         let menu = "file-menu ${e.path}"
-        small_glyph(mut v,p,"menu","ellipsis","File actions",s.popup.key != menu,.Popup(.Close))
-        opens_popup(mut v) { at => Popup { key: menu.clone(), at, items: entry_menu(s,e,open), right: true } }
+        small_glyph_with(mut v,p,"menu","ellipsis","File actions",s.popup.key != menu,.Popup(.Close)) { mut v =>
+            opens_popup(mut v) { at => Popup { key: menu.clone(), at, items: entry_menu(s,e,open), right: true } }
+        }
     }
     on_context(mut v,"file ${e.path}") { entry_menu(s,e,open) }
 }

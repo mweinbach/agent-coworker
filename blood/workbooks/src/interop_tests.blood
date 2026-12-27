@@ -124,11 +124,19 @@ fn converted_as_rust(found: Found, keeps_macros: bool) -> sheet_older.Converted 
     match made { .Ok(own) => own, .Err(why) => fail if found.kind == .Xls { xls_error(why.message, found.bytes) } else { plain(why.message) } }
 }
 
+/// Like [[open]], but formulas without a value in the file stay empty, as in Rust.
+fn open_unfilled(bytes: Vec<u8>, name: str) -> OpenBook fails { Error } {
+    let progress = office_files.Progress.new()
+    let found = look_at(bytes.clone(), name, progress)?
+    let new = found.converted(.Keep, progress)?
+    open_found(mut found, new, name, NOON, progress)?
+}
+
 /// Like [[open]] and [[read]], with everything that Rust takes over.
 fn open_as_rust(bytes: Vec<u8>, name: str) -> OpenBook fails { Error } {
     let progress = office_files.Progress.new()
     let found = look_at(bytes.clone(), name, progress)?
-    if !is_old_kind(found.kind) { return open(bytes.clone(), name, NOON, progress)? }
+    if !is_old_kind(found.kind) { return if found.kind == .Csv { open(bytes.clone(), name, NOON, progress)? } else { open_unfilled(bytes, name)? } }
     found.bytes = bytes.clone()
     let made = converted_as_rust(found, true)?
     open_found(mut found, .Some(made), name, NOON, progress)?
@@ -139,7 +147,7 @@ fn saved_as_rust(bytes: Vec<u8>, name: str) -> Saved fails { Error } {
     let found = look_at(bytes.clone(), name, office_files.Progress.new())?
     found.bytes = bytes.clone()
     let made = converted_as_rust(found, false)?
-    let saved = text_file(open(made.bytes, "book.xlsx", NOON, office_files.Progress.new())?.book, .None, "out.csv")?
+    let saved = text_file(open_unfilled(made.bytes, "book.xlsx")?.book, .None, "out.csv")?
     let notes = made.notes
     for note in saved.notes { notes.push(note.clone()) }
     Saved { bytes: saved.bytes, notes }
@@ -396,7 +404,7 @@ test "pages of older files are drawn as in Rust" {
                 continue
             }
             let file = with_own_font(new.bytes)?
-            let own = open(file, "a.xlsx", NOON, office_files.Progress.new()) catch {
+            let own = open_unfilled(file, "a.xlsx") catch {
                 Error { message } => {
                     if !is_same_message(message, said(all.at(i)?.at(1)?)) { report.push("${files[i].name}: $message\n") }
                     continue

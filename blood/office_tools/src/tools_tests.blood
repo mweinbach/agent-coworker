@@ -243,3 +243,9 @@ test "pivots refresh atomically and drawing sources go through checked reads" {
         assert book.text("xl/externalLinks/_rels/externalLink1.xml.rels")?.contains("my%20costs.xlsx")
     }
 }
+
+test "a note of the editor is in a report once" {
+    let report = sheet_edit.EditReport { notes: ["old data"] }
+    let text = report_text(report, ["old data", "macros"])
+    assert text.split("Note: old data").len() == 2 && text.contains("Note: macros")
+}

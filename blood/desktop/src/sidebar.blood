@@ -299,8 +299,9 @@ priv fn chat_row(s: State, c: Chat, first: bool, mut v: ui.View<Msg>, p: Paint) 
         caption(mut v,"label",chat_title(c),p.text,14.0,0,true)
         v.stack("end",ui.Box.fixed(20.0,20.0)) { mut v =>
             if !open { chat_mark(s,c,mut v,p) }
-            small_glyph(mut v,p,"menu","ellipsis","Chat actions",!open,.Popup(.Close))
-            opens_popup(mut v) { at => Popup { key: menu.clone(), at, items: chat_menu(s,c) } }
+            small_glyph_with(mut v,p,"menu","ellipsis","Chat actions",!open,.Popup(.Close)) { mut v =>
+                opens_popup(mut v) { at => Popup { key: menu.clone(), at, items: chat_menu(s,c) } }
+            }
         }
     }
     on_context(mut v,"chat ${c.id}") { chat_menu(s,c) }

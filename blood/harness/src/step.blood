@@ -418,7 +418,8 @@ priv fn tool_message(
         .Ok(output) => if output.contains_media() { loose.object([("hasMedia",loose.flag(true))]) } else { output.value() }
         .Err(_) => loose.object([("error",loose.text(reason))])
     }
-    if !report_tool(sink,.ToolResult { key: answer.id.clone(), name: answer.name.clone(), result: shown, is_error: bad }) {
+    // Nobody listens to a turn that the user stopped, but the model still has to learn what the tool did.
+    if !report_tool(sink,.ToolResult { key: answer.id.clone(), name: answer.name.clone(), result: shown, is_error: bad }) && !tool_core.Host.cancelled() {
         fail invalid("The event channel closed.")
     }
     reply

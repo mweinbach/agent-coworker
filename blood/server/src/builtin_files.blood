@@ -8,7 +8,8 @@ fn install_builtin_files(root: str) needs { std.sys.Fs } fails { std.sys.IoError
     for name in builtin_files.NAMES {
         let .Some(text) = builtin_files.bundled(name) else { continue }
         let path = config.join(dir, name)
-        let now = try { config.read_text_bounded(path, 1_000_000)? } catch { _ => "" }
-        if now != text { config.write_text_atomic(path, text, .None)? }
+        // A file that is missing or can't be read is written again.
+        let now: Option<str> = try config.read_text_bounded(path, 1_000_000)
+        if (now ?? "") != text { config.write_text_atomic(path, text, .None)? }
     }
 }

@@ -306,9 +306,8 @@ fn fill_box(mut ops: Vec<drawing.Op>, r: Box, c: drawing.Color) {
 }
 
 fn Book.annotation_color(d: Book, id: u64) -> drawing.Color {
-    let c = d.items(id, "C")
-    if c.len == 3 { rgb(d.number(c[0], 0.0), d.number(c[1], 0.0), d.number(c[2], 0.0)) }
-    else { drawing.Color.rgb(255, 213, 78) }
+    if d.tag(id, "Subtype") == "FreeText" { return read_text_look(d.text(id, "DA")).ink }
+    d.color_at(id, "C") ?? drawing.Color.rgb(255, 213, 78)
 }
 
 /// The lines of text that a mark covers, or all of its box when it doesn't say.

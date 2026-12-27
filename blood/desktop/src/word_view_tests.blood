@@ -163,6 +163,17 @@ test "an older file stays as it is: its changes go to a new name, and to the nex
     }
 }
 
+test "a taken name for a copy says nothing about the open file" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.word_does(.Type("Mine"))
+        s.pack_word(std.path.join(s.root,"Other.docx"),0)
+        assert s.last_request().contains("Other.docx")
+        s.answer_save(.Failed { error: protocol.OfficeOpenError { kind: .Conflict, message: "A file already exists at that path." } })
+        assert !s.word.file.is_stale && s.word.file.error.contains("another name") && s.preview.dirty
+    }
+}
+
 test "restrictions of the author hold until the user says otherwise" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let s = fixture("word-protected")

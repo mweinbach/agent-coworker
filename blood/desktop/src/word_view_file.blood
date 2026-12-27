@@ -68,7 +68,11 @@ enum WordLeave { Done, Close, Reload }
 enum WordAsk { Edit, Compare }
 
 @derive(Copy,Eq)
-struct WordSaving { stamp: u64, revision: u64, number: u64 }
+struct WordSaving {
+    stamp: u64, revision: u64, number: u64
+    /// The changes go into a new file, not into the open one.
+    is_new: bool = false
+}
 
 /// A file that needs its password first.
 struct WordLocked { path: str, bytes: Vec<u8>, is_wrong: bool = false }
@@ -366,7 +370,7 @@ fn State.pack_word(mut s: State, target: str, number: u64) needs { drawing_fonts
     let revision = s.word.doc[0].session.revision()
     if !s.issue(WORD_SAVE,loose.object(params),"","${s.word.doc[0].id}") { s.word.file.leave = .None; return }
     s.word.file.error = ""
-    s.word.file.saving = .Some(WordSaving { stamp: s.serial, revision, number })
+    s.word.file.saving = .Some(WordSaving { stamp: s.serial, revision, number, is_new: target != "" })
 }
 
 fn State.read_word(mut s: State, move read: WordRead) {
@@ -431,8 +435,10 @@ priv fn State.word_saved(mut s: State, p: Pending, move reply: protocol.OfficeOp
         .Failed { error } => {
             // The name next to an old file is taken, so its changes go under the next one.
             if error.kind == .Conflict && saving.number > 0 && saving.number < MAX_NAMES { s.word.retry = .Some(saving.number+1); return }
-            if error.kind == .Conflict && s.word.doc[0].file.copy.is_none() { s.word.file.is_stale = true }
-            s.word_failed(p,error.message)
+            // Only a save in place says something about the open file. A taken name does not.
+            let is_taken = error.kind == .Conflict && saving.is_new
+            if error.kind == .Conflict && !is_taken { s.word.file.is_stale = true }
+            s.word_failed(p,if is_taken { "There is already a file with this name. Choose another name for the copy." } else { error.message })
             return
         }
     }

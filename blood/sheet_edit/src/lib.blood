@@ -118,6 +118,8 @@
 /// - Slicers count to the 2,000 drawings that a sheet can have.
 /// - A slicer goes away with the field that it filters, and the report says so. Rust leaves one that filters nothing.
 /// - A refresh that finds a text or an error in a column that is grouped by dates or steps is refused, with that value.
+/// - Rows inserted in a table get the formulas of its columns, and a new column next to dates doesn't show its results as dates.
+///   When the call says which columns get totals, no other column gets one. Rust leaves the cells empty and adds a sum of the last column.
 /// - [[Editor.tidy]] frees the texts and formulas that a long session leaves behind.
 namespace sheet_edit
 

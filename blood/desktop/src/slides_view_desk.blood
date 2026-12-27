@@ -137,7 +137,12 @@ struct OpenDeck {
 
 struct SlideDesk {
     book: drawing_fonts.FontBook,
+    /// Knows fonts and pictures by the numbers that they have in one deck, see [[SlideDesk.ready]].
     raster: drawing_raster.Raster,
+    /// The deck in hand.
+    showing: u64 = 0,
+    /// What `raster` drew last: the deck, and the round of its pictures.
+    drew: Option<(u64,u64)> = .None,
     decks: std.BTreeMap<u64,OpenDeck> = std.BTreeMap.new(),
     /// Counts states of decks, and decks.
     count: u64 = 1,
@@ -276,6 +281,7 @@ fn OpenDeck.write(mut d: OpenDeck, slide: str, typed: SlideTyped) needs { drawin
 }
 
 fn SlideDesk.answer(mut d: SlideDesk, deck: u64, move ask: SlideAsk) -> SlideAnswer needs { drawing_fonts.FontFiles, std.sys.Fs } {
+    d.showing = deck
     match move ask {
         .Open { name, bytes, password } => return d.open_file(deck,name,bytes,password)
         .Load { path, goal, folder } => {
@@ -357,6 +363,7 @@ fn refused(e: presentations.Error) -> SlideAnswer { .Refused { message: e.messag
 /// Starts with a deck.
 fn SlideDesk.take(mut d: SlideDesk, number: u64, move ed: slide_edit.Editor, move notes: Vec<str>, is_old: bool) -> SlideAnswer {
     d.count += 1
+    d.drew = .None
     ed.deck.package.origin = d.count
     let version = ed.version()
     let o = OpenDeck { ed, now: Moment { version, mark: d.count, stamps: std.BTreeMap.new() }, hidden: std.BTreeMap.new() }
@@ -520,11 +527,20 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
     }
 }
 
+/// Starts over with the raster when it knows the letters and pictures of another deck, which have the same numbers.
+fn SlideDesk.ready(mut d: SlideDesk, drawer: slide_layout.Drawer) {
+    let now = (d.showing,drawer.picture_round())
+    if d.drew is .Some(last) && last == now { return }
+    d.raster = drawing_raster.Raster.new()
+    d.drew = .Some(now)
+}
+
 fn SlideDesk.paint(mut d: SlideDesk, mut drawer: slide_layout.Drawer, page: drawing.Page, width: u64) -> Option<drawing.Picture> needs { drawing_fonts.FontFiles } {
     drawer.fonts.read_pictures(page.ops)
     let scale = width.to_f64()/std.f64.max(page.width,1.0)
     let tall = std.f64.ceil(page.height*scale).to_u64()
     let options = drawing_raster.Options { scale, max_side: std.num.min(std.num.max(width,tall),4096) }
+    d.ready(drawer)
     .Some(d.raster.draw(page,drawer.pictures,drawer.fonts,options) catch { drawing_raster.Error { .. } => return .None })
 }
 

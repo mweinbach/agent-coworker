@@ -262,7 +262,8 @@ priv fn SlideTyping.step_line(mut t: SlideTyping, up: bool) {
     }
 }
 
-fn Slides.typing_key(mut d: Slides, key: ui.KeyIn, m: ui.Mods) {
+fn Slides.typing_key(mut d: Slides, key: ui.KeyIn, held: ui.Mods) {
+    let m = text_mods(key,held)
     let .Some(t) = std.mem.take(mut d.typing) else { return }
     let far = m.cmd || m.ctrl
     let (from,to) = t.span()
@@ -305,8 +306,8 @@ fn Slides.typing_key(mut d: Slides, key: ui.KeyIn, m: ui.Mods) {
             .Right => t.focus = if far { para_end } else if m.opt { word_end(t.text,t.focus) } else if from < to && !m.shift { to } else { char_after(t.text,t.focus) }
             .Up => if far { t.focus = 0 } else { t.goal = goal; t.step_line(true) }
             .Down => if far { t.focus = t.text.len() } else { t.goal = goal; t.step_line(false) }
-            .Home => t.focus = para
-            .End => t.focus = para_end
+            .Home => t.focus = if far { 0 } else { para }
+            .End => t.focus = if far { t.text.len() } else { para_end }
             _ => moved = false
         }
         if moved { if !m.shift { t.anchor = t.focus }; t.letters = false; let _ = old; d.typing = .Some(t); return }

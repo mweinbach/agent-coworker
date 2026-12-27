@@ -155,6 +155,29 @@ test "the typed text of a note is kept when it is left or saved, and follows und
     }
 }
 
+/// What the window does with a wish for the keyboard: it waits for more, or moves it.
+priv fn PdfTry.moves_focus(mut t: PdfTry) -> bool {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    pdf_update(mut t.s,.Refocus,mut cmds)
+    let is_moved = false
+    while cmds.pop() is .Some(e) { if e is .Focus { .. } { is_moved = true } }
+    is_moved
+}
+
+test "the keyboard goes to the text of a new note once it is there" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        t.does(.Edit)
+        t.does(.NoteTool)
+        let spot = t.s.pdf.doc[0].spot(0)
+        t.s.pdf_action(.Press { x: spot.x.to_f32()+40.0, y: spot.y.to_f32()+40.0, clicks: 1, extends: false })
+        assert t.s.pdf.doc[0].new_note.is_some() && !t.moves_focus()
+        t.work()
+        // The field is drawn first.
+        assert t.s.pdf.doc[0].picked.is_some() && !t.moves_focus() && t.moves_focus()
+    }
+}
+
 /// Does what the app does with the packed file.
 priv fn PdfTry.write(mut t: PdfTry) needs { std.sys.Clock, std.sys.Fs } {
     for e in std.mem.take(mut t.s.effects) { if e is .WritePdf(w) { t.s.write_pdf(w) } }

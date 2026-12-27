@@ -148,6 +148,8 @@ struct PdfDoc {
     picked: Option<PdfPicked> = .None
     /// A note was put on this page, which had these before. It gets chosen when it is there.
     new_note: Option<(u64,Vec<str>)> = .None
+    /// The new note was just chosen, and the field for its text isn't in the window yet.
+    is_note_fresh: bool = false
     /// Changes on the way to the worker.
     changing: u64 = 0
     is_scanning: bool = false
@@ -808,8 +810,16 @@ priv fn PdfDoc.choose_new_note(mut d: PdfDoc) {
         if note.kind != "Text" || before.contains(note.id) { continue }
         d.picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone(), was: note.text.clone() })
         d.new_note = .None
+        d.is_note_fresh = true
         return
     }
+}
+
+/// Whether the page hasn't been read again since a note was put on it.
+priv fn PdfDoc.awaits_note(d: PdfDoc) -> bool {
+    let .Some((page,_)) = d.new_note else { return false }
+    if d.changing > 0 || page >= d.status.pages.len() { return d.changing > 0 }
+    if d.layer_of(page) is .Some(layer) { layer.look != d.status.pages[page].look } else { true }
 }
 
 /// Where the pin of a note is in the pane. It stays on its page and doesn't grow with it.
@@ -1039,7 +1049,8 @@ fn PdfDoc.place_in(mut d: PdfDoc, pane: ui.Size, device: f64) -> bool {
 fn pdf_update(mut s: State, move a: PdfAction, mut cmds: ui.Cmds<Msg>) {
     if a is .Refocus {
         if s.pdf.doc.is_empty() || s.popup.is_open() { return }
-        if s.pdf.doc[0].new_note.is_some() && s.pdf.is_busy() { cmds.after(std.time.millis(40),.Pdf(.Refocus)); return }
+        if s.pdf.doc[0].awaits_note() { cmds.after(std.time.millis(40),.Pdf(.Refocus)); return }
+        if s.pdf.doc[0].is_note_fresh { s.pdf.doc[0].is_note_fresh = false; cmds.after(std.time.millis(15),.Pdf(.Refocus)); return }
         cmds.focus(s.pdf_target())
         return
     }

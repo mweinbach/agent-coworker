@@ -9,13 +9,16 @@ priv struct Draft { plan: sandbox_core.Plan, settled: Vec<str> }
 
 /// `hide` are paths that the command may neither read nor write. `held` gets those that need a `let_go` afterwards, even
 /// if this fails.
-priv fn prepare(policy: sandbox_core.Policy, hide: [str], mut held: Vec<str>) -> sandbox_core.Plan
+priv fn prepare(policy: sandbox_core.Policy, hide: [str], own_folders: [str], mut held: Vec<str>) -> sandbox_core.Plan
     needs { SandboxState, std.sys.Fs } fails { Unsafe } {
     let d = Draft { plan: sandbox_core.Plan { network: policy.allows_network(), everywhere: policy is .FullAccess { .. } }, settled: [] }
     add_roots(mut d, policy, mut held)?
     add_temp(mut d, policy)
     for w in d.plan.writable.clone() { if !w.is_file { protect_in(mut d, w, mut held) } }
     hide_paths(mut d, hide, mut held)
+    let homes: Vec<str> = []
+    for f in own_folders { add_once(mut homes, config.canonicalize(f)) }
+    for home in homes { hide_chats(mut d, home) }
     pin(mut d)
     d.plan
 }
@@ -119,6 +122,31 @@ priv fn hide_paths(mut d: Draft, hide: [str], mut held: Vec<str>) needs { Sandbo
         if link == path { continue }
         d.settled.push(link.clone())
         d.plan.hidden.push(sandbox_core.Hidden { path: link, kind: .Missing })
+    }
+}
+
+/// SQLite makes and removes files next to its own at any time, and an empty one of ours could be the one it then uses. So on
+/// Linux the command gets a copy of the folder without them, instead of something in their place.
+priv fn hide_chats(mut d: Draft, home: str) needs { std.sys.Fs } {
+    if !is_folder(home) { return }
+    let names = [e.name.clone() for e in std.sys.Fs.list(home) ?? []]
+    // With full access the command may make new files in there, which a copy would lose.
+    if is_linux() && !d.plan.everywhere {
+        let shown = [config.join(home, n) for n in names if !is_of_chats(n)]
+        d.plan.partial.push(sandbox_core.Partial { path: home.clone(), shown })
+        return
+    }
+    let all: Vec<str> = [n.clone() for n in OF_CHATS]
+    for n in names { if is_of_chats(n) { add_once(mut all, n) } }
+    for n in all {
+        let path = config.join(home, n)
+        let kind: sandbox_core.HiddenKind = match kind_of(path) {
+            .None => .Missing,
+            .Some(.Dir) => .Folder,
+            .Some(_) => .File,
+        }
+        d.plan.hidden.push(sandbox_core.Hidden { path: path.clone(), kind })
+        d.settled.push(path.clone())
     }
 }
 

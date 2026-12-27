@@ -10,27 +10,45 @@ priv const HAND_OVER_FILTER: str = r#"exec 3<&0 0</dev/null; exec "$@""#
 pub fn bubblewrap(program: str, plan: Plan, command: Command, cwd: str) -> Wrapped {
     let args: Vec<str> = ["-c", HAND_OVER_FILTER, "sh", program.clone(), "--new-session", "--die-with-parent", "--cap-drop", "ALL", "--seccomp", "3"]
     push_all(mut args, [if plan.everywhere { "--bind" } else { "--ro-bind" }, "/", "/", "--dev", "/dev"])
-    // Something that is mounted can't be moved or replaced.
-    let binds: Vec<str> = []
-    for w in plan.writable { binds.push(w.path.clone()) }
-    let must = binds.clone()
-    for p in plan.pinned { if !binds.contains(p) { binds.push(p.clone()) } }
-    binds.sort_by { a, b => outer_first(a, b) }
-    for path in binds { mount(mut args, if must.contains(path) { "--bind" } else { "--bind-try" }, path) }
-    let kept: Vec<str> = []
-    let firm: Vec<str> = []
-    for r in plan.read_only {
-        if !kept.contains(r.path) { kept.push(r.path.clone()) }
-        if !r.may_vanish { firm.push(r.path.clone()) }
+    mount_in(mut args, plan, .None)
+    for p in plan.partial {
+        push_all(mut args, ["--tmpfs", p.path.clone()])
+        for path in p.shown { mount(mut args, "--ro-bind-try", path) }
+        // The empty folder covers what we mounted in there.
+        mount_in(mut args, plan, .Some(p.path.clone()))
     }
-    kept.sort_by { a, b => outer_first(a, b) }
-    for path in kept { mount(mut args, if firm.contains(path) { "--ro-bind" } else { "--ro-bind-try" }, path) }
     hide(mut args, plan.hidden)
+    // Only now, as `bwrap` makes places for the others in it.
+    for p in plan.partial { push_all(mut args, ["--remount-ro", p.path.clone()]) }
     push_all(mut args, ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--proc", "/proc"])
     if !plan.network { args.push("--unshare-net") }
     push_all(mut args, ["--chdir", cwd.clone(), "--", command.file.clone()])
     push_all(mut args, command.args)
     Wrapped { file: "/bin/sh", args, input: filter_bytes(socket_filter(plan.network)) }
+}
+
+/// Opens what the command may write to, and closes the rest again. With `folder` only what's inside it.
+priv fn mount_in(mut args: Vec<str>, plan: Plan, folder: Option<str>) {
+    // Something that is mounted can't be moved or replaced.
+    let binds: Vec<str> = []
+    for w in plan.writable { if concerns(w.path, folder) { binds.push(w.path.clone()) } }
+    let must = binds.clone()
+    for p in plan.pinned { if concerns(p, folder) && !binds.contains(p) { binds.push(p.clone()) } }
+    binds.sort_by { a, b => outer_first(a, b) }
+    for path in binds { mount(mut args, if must.contains(path) { "--bind" } else { "--bind-try" }, path) }
+    let kept: Vec<str> = []
+    let firm: Vec<str> = []
+    for r in plan.read_only {
+        if !concerns(r.path, folder) { continue }
+        if !kept.contains(r.path) { kept.push(r.path.clone()) }
+        if !r.may_vanish { firm.push(r.path.clone()) }
+    }
+    kept.sort_by { a, b => outer_first(a, b) }
+    for path in kept { mount(mut args, if firm.contains(path) { "--ro-bind" } else { "--ro-bind-try" }, path) }
+}
+
+priv fn concerns(path: str, folder: Option<str>) -> bool {
+    if folder is .Some(f) { path != f && is_at_or_in(path, f) } else { true }
 }
 
 priv fn mount(mut args: Vec<str>, how: str, path: str) { push_all(mut args, [how.clone(), path.clone(), path.clone()]) }

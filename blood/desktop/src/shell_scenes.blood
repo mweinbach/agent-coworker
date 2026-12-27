@@ -47,6 +47,7 @@ fn State.shell_scene(mut s: State, name: str) -> bool {
         "link-question" => s.open_sheet(.Link("https://example.com/guides/launch-checklist?from=plan"))
         "delete-chat" => s.act(.Chrome(.AskDelete("brief")))
         "new-section" => s.act(.Chrome(.AskSection("brief")))
+        "open-program" => s.open_sheet(.Program("/Example/Launch notes/setup.command"))
         "trash-file" => s.act(.Chrome(.AskTrash("/Example/Launch notes/Budget.xlsx")))
         "rail-context" | "helper-details" => {
             s.act(.Rail(.Show(.Context)))

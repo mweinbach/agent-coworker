@@ -13,6 +13,8 @@ pub struct Request {
     pub extra_env: Vec<(str, str)> = [],
     /// What it may neither read nor write, such as [[credential_paths]].
     pub hide: Vec<str> = [],
+    /// Cowork's own folders. The command can't see the chats and memories in them, which are of all projects.
+    pub own_folders: Vec<str> = [],
     /// Commands of the same chat share this. [[end_commands]] ends what they left running.
     pub chat: str = "",
     /// 0 is no limit.
@@ -87,7 +89,7 @@ priv fn run_sandboxed(r: Request, backend: sandbox_core.Backend) -> Outcome
     needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let mark = "cowork.run.${std.enc.hex_str(std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return refused("Refusing to run: no random numbers.", .None) })}"
     let held: Vec<str> = []
-    let ready = try prepare(r.policy, r.hide, mut held)
+    let ready = try prepare(r.policy, r.hide, r.own_folders, mut held)
     let out = match ready {
         .Err(Unsafe { message }) => Outcome { stdout: "", stderr: "Refusing to run: ${message}", exit_code: 1, trouble: .Some(.NoSandbox), sandbox: "none" }
         .Ok(plan) => {

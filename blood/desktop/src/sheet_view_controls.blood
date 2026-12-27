@@ -13,7 +13,7 @@ struct ToolLook { on: bool = false, usable: bool = true }
 
 /// A square button with an icon. One that is `on` keeps the wash of a pressed one.
 fn sheet_tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, press: ToolLook, move msg: Msg) {
-    sheet_tool_with(mut v,p,key,name,label,press,move msg) { mut v => () }
+    sheet_tool_with(mut v,p,key,name,label,press,move msg) { mut _ => () }
 }
 
 /// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.

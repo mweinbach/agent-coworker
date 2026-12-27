@@ -145,7 +145,7 @@ fn tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, word
 
 /// A square tool.
 fn tool_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg) {
-    tool_glyph_with(mut v,p,key,name,label,on,move msg) { mut v => () }
+    tool_glyph_with(mut v,p,key,name,label,on,move msg) { mut _ => () }
 }
 
 /// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.

@@ -302,7 +302,7 @@ priv fn toast_card(t: Toast, mut v: ui.View<Msg>, p: Paint) {
 
 /// A 20 point button. A quiet one only shows while the pointer is in the row around it.
 fn small_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, quiet: bool, move msg: Msg) {
-    small_glyph_with(mut v,p,key,name,label,quiet,move msg) { mut v => () }
+    small_glyph_with(mut v,p,key,name,label,quiet,move msg) { mut _ => () }
 }
 
 /// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.

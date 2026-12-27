@@ -93,13 +93,18 @@ fn State.take_suggestion(mut s: State) {
     }
 }
 
-fn suggestion_list(s: State, found: Vec<Suggestion>, mut v: ui.View<Msg>, p: Paint) {
+/// How tall the list is when it may take `most`.
+fn suggestions_height(count: u64, most: f32) -> f32 { std.num.min(most,count.to_f32()*33.0+13.0) }
+
+/// `width` and `most` are what the list may take.
+fn suggestion_list(s: State, found: Vec<Suggestion>, mut v: ui.View<Msg>, p: Paint, width: f32, most: f32) {
     let frame = v.style(ui.Style { bg: .Some(p.popup), border: .Some(p.edge), border_w: 1.0, radius: 12.0, clip_children: true })
     let inner = p.on(p.popup)
     let chosen = std.num.min(s.chat.suggested,found.len()-1)
-    v.scroll("suggestions",ui.Box { max_w: 768.0, max_h: 224.0, gap: 1.0, pad: ui.Insets.all(6.0), style: frame }) { mut v =>
+    v.scroll("suggestions",ui.Box { max_w: width, max_h: most, gap: 1.0, pad: ui.Insets.all(6.0), style: frame }) { mut v =>
         // The list follows the arrow keys: the rows before the chosen one scroll away.
-        let from = if chosen < 6 { 0 } else { chosen-5 }
+        let fits = std.num.max(1,((most-12.0)/33.0).to_u64())
+        let from = if chosen < fits { 0 } else { chosen+1-fits }
         for i in from..found.len() {
             let one = found[i]
             let style = v.style(ui.Style { bg: .Some(if i == chosen { inner.pressed } else { ui.Color.clear() }), hover_bg: .Some(inner.hover), pressed_bg: .Some(inner.pressed), radius: 8.0 })

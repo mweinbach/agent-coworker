@@ -29,23 +29,27 @@ fn pinned_entry(dir: std.os.Fd, name: str) -> Option<std.sys.Stat> needs { FileS
     .Some(std.sys.stat_meta(data))
 }
 
-fn make_folder(dir: std.os.Fd, name: str) needs { std.sys.Fs, FileSys } fails { tool_core.Error } {
+/// What the user's own programs would give a new file or folder. The umask takes away the rest.
+const SHARED_FILE_MODE: u32 = 0o666
+const SHARED_DIR_MODE: u32 = 0o777
+
+fn make_folder(dir: std.os.Fd, name: str, mode: u32) needs { std.sys.Fs, FileSys } fails { tool_core.Error } {
     if std.os.target() is .Windows { fail unsupported() }
     provide { std.mem.Arena } {
         let (at, c) = (raw(dir)?, leaf(name)?)
-        let _ = FileSys.mkdir_at(at, c, config.PRIVATE_DIR_MODE) catch {
+        let _ = FileSys.mkdir_at(at, c, mode) catch {
             e => fail tool_core.error("Failed to create folder '$name': ${e.message()}")
         }
     }
 }
 
-priv fn child_dir(dir: std.os.Fd, name: str, create_missing: bool) -> std.os.Fd from {} needs {
+priv fn child_dir(dir: std.os.Fd, name: str, make: Option<u32>) -> std.os.Fd from {} needs {
     FileSys, std.sys.Fs
 } fails { tool_core.Error } {
     if std.os.target() is .Windows { fail unsupported() }
     let at = raw(dir)?
     let flags = std.os.O_CLOEXEC | std.os.o_directory() | std.os.o_nofollow() | std.os.O_NONBLOCK
-    if create_missing && pinned_entry(dir, name)?.is_none() { make_folder(dir, name)? }
+    if make is .Some(mode) && pinned_entry(dir, name)?.is_none() { make_folder(dir, name, mode)? }
     provide { std.mem.Arena } {
         let c = leaf(name)?
         let handle = FileSys.open_at(at, c, flags, 0) catch {
@@ -58,8 +62,8 @@ priv fn child_dir(dir: std.os.Fd, name: str, create_missing: bool) -> std.os.Fd 
 fn unsupported() -> tool_core.Error { tool_core.error("This platform has no safe file publication backend.") }
 
 /// Walks the absolute, already resolved path. No call follows a parent link, even while creating
-/// directories. Keep only one ancestor handle at a time. Recheck its name before every side effect.
-fn directory(path: str, make: bool) -> std.os.Fd from {} needs {
+/// directories, which get the mode `make`. Keep only one ancestor handle at a time. Recheck its name before every side effect.
+fn directory(path: str, make: Option<u32>) -> std.os.Fd from {} needs {
     FileSys, std.sys.Fs, tool_core.Host
 } fails { tool_core.Error } {
     if std.os.target() is .Windows { fail unsupported() }
@@ -83,14 +87,14 @@ fn directory(path: str, make: bool) -> std.os.Fd from {} needs {
     move dir
 }
 
-fn temp_file(dir: std.os.Fd, name: str) -> std.os.Fd from {} needs {
+fn temp_file(dir: std.os.Fd, name: str, mode: u32) -> std.os.Fd from {} needs {
     std.sys.Fs, FileSys
 } fails { tool_core.Error } {
     if std.os.target() is .Windows { fail unsupported() }
     let flags = std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_CREAT | std.os.O_EXCL | std.os.O_RDWR
     provide { std.mem.Arena } {
         let (at, c) = (raw(dir)?, leaf(name)?)
-        let n = FileSys.open_at(at, c, flags, config.PRIVATE_FILE_MODE) catch {
+        let n = FileSys.open_at(at, c, flags, mode) catch {
             e => fail tool_core.error("Failed to create staging file: ${e.message()}")
         }
         std.os.from_raw(n)

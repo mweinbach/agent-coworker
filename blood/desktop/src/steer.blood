@@ -35,6 +35,9 @@ fn State.steer_with(mut s: State, text: str, refs: Vec<Mention>) -> bool {
     }
     let thread = s.active.clone()
     if !s.issue("turn/steer",o.finish(),thread,tag) { return false }
+    // The message shows at the end of the chat.
+    s.feed.follow = true
+    s.feed.settle()
     s.chat.steers.push(Steer { tag, turn: s.running.clone(), text: text.clone(), refs: refs.clone() })
     s.chat.unsent = .None
     true
@@ -68,6 +71,15 @@ priv fn State.keep_unsent(mut s: State, m: Steer, reason: str) {
         return
     }
     s.chat.unsent = .Some(Unsent { text: m.text.clone(), refs: m.refs.clone(), reason: shorten(reason,300) })
+}
+
+/// A message that did not arrive goes back into the box, before the user leaves the chat.
+fn State.save_unsent(mut s: State) {
+    let .Some(lost) = std.mem.take(mut s.chat.unsent) else { return }
+    let text = lost.text.clone()
+    if s.has_draft_content() { text.push("\n\n"); text.push(s.draft_text()) }
+    if text.len() <= MAX_DRAFT_BYTES { s.set_draft(text) }
+    for r in lost.refs { if !s.references.contains(r) && s.references.len() < 8 { s.references.push(r.clone()) } }
 }
 
 /// Sends the message as it was. What the user writes now stays in the composer.

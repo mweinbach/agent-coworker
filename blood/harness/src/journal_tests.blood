@@ -100,12 +100,14 @@ test "an event that was lost long ago keeps neither the server from starting nor
             thread_id: id.clone(), client_message_id: .Some("one"), input: .Text("offline"), references: .None, retry: .None, tools: .None,
         })?
         assert !since(home,id,0)?.health.trusted
-        let .Some(page) = live(home,id,0)? else { assert false; return }
+        let reader = Reader.new(home)
+        defer Reader.close(move reader)
+        let .Some(page) = reader.live(id,0)? else { assert false; return }
         assert page.health.trusted && page.frames.len() == 3 && page.frames[0].contains("turn/started")
-        assert live(home,id,page.through)? is .Some(rest) && rest.frames.is_empty() && !rest.health.snapshot_required
-        assert live(home,id,page.through + 1)? is .Some(ahead) && ahead.health.snapshot_required
+        assert reader.live(id,page.through)? is .Some(rest) && rest.frames.is_empty() && !rest.health.snapshot_required
+        assert reader.live(id,page.through + 1)? is .Some(ahead) && ahead.health.snapshot_required
         save(home,job,Finished { messages: [], text: "", success: true })?
         let _ = route(home,.SessionDelete(protocol.SessionDeleteParams { target_session_id: id.clone(), cwd: .None, if_archived_at: .None }))?
-        assert live(home,id,0)?.is_none()
+        assert reader.live(id,0)?.is_none()
     }
 }

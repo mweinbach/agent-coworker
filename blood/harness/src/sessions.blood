@@ -30,6 +30,13 @@ fn require(mut db: storage.SessionDb, home: Home, id: str) -> storage.SessionRec
     row
 }
 
+/// The checks of [[require]] without reading the conversation.
+fn require_place(mut db: storage.SessionDb, home: Home, id: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    let .Some(place) = (db.place(id) catch { _ => fail busy() }) else { fail no_session() }
+    if place.project is .Some(dir) && dir != home.cwd { fail no_session() }
+    if place.folder != home.cwd || place.is_child { fail no_session() }
+}
+
 fn summary(mut db: storage.SessionDb, row: storage.SessionRecord) -> protocol.Thread needs { std.sys.Fs } fails { protocol.Fault } {
     let m = db.metadata(row.session_id) catch { _ => fail busy() }
     let flags = m ?? storage.ThreadMetadata { thread_id: row.session_id.clone() }

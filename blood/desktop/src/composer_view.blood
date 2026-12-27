@@ -16,7 +16,7 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
         && (s.running == "" || s.can_steer()) && (first || !(s.link is .Starting))
     composer_banner(s,mut v,p)
     let found = if first { let none: Vec<Suggestion> = []; none } else { s.suggestions() }
-    if !landing && !found.is_empty() { suggestion_list(s,found,mut v,p) }
+    if !landing && !found.is_empty() { suggestion_list(s,found,mut v,p,own,224.0) }
     let ground = p.on(p.input)
     let card = v.style(ui.Style {
         bg: .Some(ground.ground), radius: 14.0, border_w: if s.chrome.drop_over { 2.0 } else { 1.0 }, border: .Some(if s.chrome.drop_over { p.accent } else { p.edge }),
@@ -51,7 +51,9 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
             if s.running == "" && s.upload.request == "" || ready { round(mut v,ground,"submit","arrow-up",send,.Send,ready) }
         }
     }
-    if landing && !found.is_empty() { suggestion_list(s,found,mut v,p) }
+    // As in `landing`, so that the list takes the room of the cards and nothing moves.
+    let small = s.mode == .Quick || pane < 540.0
+    if landing && !found.is_empty() { suggestion_list(s,found,mut v,p,own,if first { 224.0 } else { s.starters_room(small)-(if small { 12.0 } else { 18.0 }) }) }
     if ready { v.key(.Enter,ui.Mods { cmd: true },.Send) }
     if s.running != "" || s.upload.request != "" { v.key(.Escape,ui.Mods {},.Interrupt) }
 }
@@ -119,9 +121,10 @@ priv fn remove_button(mut v: ui.View<Msg>, p: Paint, name: str, move msg: Msg) {
 
 /// The field for one line of the message, with the other lines around it. Returns their height.
 priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, width: f32, first: bool, ready: bool, picking: bool) -> f32 {
-    let before = std.text.count(s.previous_lines,"\n")
-    let after = std.text.count(s.following_lines,"\n")
-    let total = before+1+after
+    let body = s.draft_text()
+    let starts = s.draft_starts(body)
+    let before = draft_row(starts,s.previous_lines.len())
+    let total = starts.len()
     let (from,end) = draft_window(before,total)
     let least: u64 = if landing { 2 } else { 1 }
     let tall = std.num.max(end-from,least).to_f32()*DRAFT_LINE+14.0+if total > DRAFT_LINES { 24.0 } else { 0.0 }
@@ -134,20 +137,15 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, widt
             quiet(mut v,p,"review","Read all",.ReadDraft)
         }
     }
-    if from < before {
-        let at = line_start(s.previous_lines,from)
-        for n in from..before {
-            let stop = std.text.find_from(s.previous_lines,"\n",at) ?? s.previous_lines.len()
-            other_line(s,mut v,p,n,at,s.previous_lines[at..stop],inset)
-            at = stop+1
-        }
-    }
+    for n in from..before { other_line(s,mut v,p,n,starts[n],body[starts[n]..draft_end(body,starts,n)],inset) }
     let ink = v.style(ui.Style {
         bg: .Some(p.input), color: .Some(if s.draft.value == "" { p.faint } else { p.text }), border_w: 0.0,
         caret_ink: .Some(p.accent), font: font(15.0,0), pad: inset,
     })
     let hint = s.draft_hint(landing,first)
     if v.measure_text(hint,font(15.0,0)) > width-2.0*side-4.0 { hint = s.draft_hint(landing,true) }
+    // An empty line of a longer message is no empty message.
+    if s.has_draft_lines() { hint = "" }
     v.text_field("draft",hint,s.draft,ui.FieldSpec { h: .Fixed { pt: DRAFT_LINE }, style: ink, font: .Some(font(15.0,0)) },Msg.Draft)
     v.on_key(.Enter,ui.Mods { shift: true },.InsertLine)
     draft_mark_keys(s,mut v)
@@ -167,13 +165,9 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, widt
         }
         if ready { v.on_key(.Enter,ui.Mods {},.Send) }
     }
-    if s.across.is_none() && s.previous_lines != "" && s.draft.selection.start() == 0 && s.draft.selection.end() == 0 { v.on_key(.Backspace,ui.Mods {},.JoinLine) }
-    let at: u64 = 1
-    for n in before+1..end {
-        let stop = std.text.find_from(s.following_lines,"\n",at) ?? s.following_lines.len()
-        other_line(s,mut v,p,n,s.previous_lines.len()+s.draft.value.len()+at,s.following_lines[at..stop],inset)
-        at = stop+1
-    }
+    draft_edge_keys(s,mut v)
+    // Until the field has its new part of the message, it still shows what is now in the lines below.
+    for n in before+1..end { if starts[n] >= s.previous_lines.len()+s.draft.value.len() { other_line(s,mut v,p,n,starts[n],body[starts[n]..draft_end(body,starts,n)],inset) } }
     for k in end-from..std.num.max(end-from,least) {
         v.row("empty-$k",ui.Box { h: .Fixed { pt: DRAFT_LINE }, pad: inset }) { mut _v => }
         takes_draft_marks(mut v)
@@ -183,16 +177,10 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, widt
     tall
 }
 
-priv fn line_start(text: str, n: u64) -> u64 {
-    let at: u64 = 0
-    for _ in 0..n { at = (std.text.find_from(text,"\n",at) ?? text.len()-1)+1 }
-    at
-}
-
 /// A line that is not in the field now. It begins at byte `at` of the message, and a click edits it.
 priv fn other_line(s: State, mut v: ui.View<Msg>, p: Paint, n: u64, at: u64, text: str, inset: ui.Insets) {
     v.row("line-$n",ui.Box { h: .Fixed { pt: DRAFT_LINE }, align: .Center, pad: inset }) { mut v =>
-        draft_mark(s,mut v,p,at,text,inset.left)
+        draft_mark(s,mut v,at,text,inset.left)
         caption(mut v,"text",shorten(text,400),p.text,15.0,0,true)
     }
     takes_draft_marks(mut v)

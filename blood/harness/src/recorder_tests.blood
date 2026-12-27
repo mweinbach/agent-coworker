@@ -1,0 +1,66 @@
+namespace harness
+
+priv fn told(thread: str, turn: str, item: str, delta: str) -> str {
+    protocol.announce(.ItemAgentMessageDelta(protocol.ItemAgentMessageDeltaNotice {
+        thread_id: thread.clone(), turn_id: turn.clone(), item_id: item.clone(), delta: delta.clone(),
+    }))
+}
+
+test "words close together become one entry, in order with everything else, and a kept reader sees them" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let temp = std.r#test.TempDir.with_prefix("cowork-recorder")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = Home { cwd: temp.path(), root: temp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let .ThreadStart(created) = route(home,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+        }))? else { assert false; return }
+        let id = created.thread.id.clone()
+        let job = reserve(home,protocol.TurnStartParams {
+            thread_id: id.clone(), client_message_id: .Some("one"), input: .Text("offline"),
+            references: .None, retry: .None, tools: .None,
+        })?
+        let reader = Reader.new(home)
+        defer Reader.close(move reader)
+        let start = reader.since(home,id,0)?.through
+        let notes = Recorder.new(home)
+        defer Recorder.close(move notes)
+
+        // The first words don't wait. Those right after them do, until something else is said.
+        notes.record(id,job.id,told(id,job.id,"a","one "))?
+        assert reader.since(home,id,start)?.frames == [told(id,job.id,"a","one ")]
+        // Far in the future, so that a slow machine can't save them early.
+        notes.saved_at = std.sys.Clock.now() + 60_000_000_000
+        notes.record(id,job.id,told(id,job.id,"a","two "))?
+        notes.record(id,job.id,told(id,job.id,"a","\"three\"\n"))?
+        notes.record(id,job.id,told(id,job.id,"b","other"))?
+        assert !notes.settle()?
+        assert reader.since(home,id,start)?.frames.len() == 1
+        let resolved = protocol.announce(.ServerRequestResolved(protocol.ServerRequestResolvedNotice {
+            thread_id: id.clone(), request_id: "approval", response: .Some(.Approval { approved: false }),
+        }))
+        notes.record(id,job.id,resolved)?
+        assert reader.since(home,id,start+1)?.frames == [
+            told(id,job.id,"a","two \"three\"\n"), told(id,job.id,"b","other"), resolved,
+        ]
+
+        // After a pause the last words are saved without a new notice.
+        notes.saved_at = std.sys.Clock.now() + 60_000_000_000
+        notes.record(id,job.id,told(id,job.id,"a","end"))?
+        notes.saved_at = 0
+        assert notes.settle()? && !notes.settle()?
+        assert reader.since(home,id,start+4)?.frames == [told(id,job.id,"a","end")]
+
+        // Many words don't wait for the clock.
+        notes.saved_at = std.sys.Clock.now() + 60_000_000_000
+        let much = "x".repeat(GATHER_BYTES)
+        notes.record(id,job.id,told(id,job.id,"a",much))?
+        assert reader.since(home,id,start+5)?.frames.len() == 1
+
+        assert (try notes.record(id,job.id,"{\"method\":\"cowork/other\",\"params\":{}}")).is_err()
+        let foreign = home.clone()
+        foreign.cwd = "/elsewhere"
+        assert (try reader.since(foreign,id,0)).is_err() && (try reader.since(home,"missing",0)).is_err()
+        // A refusal doesn't break the reader.
+        assert reader.since(home,id,start)?.frames.len() == 6
+    }
+}

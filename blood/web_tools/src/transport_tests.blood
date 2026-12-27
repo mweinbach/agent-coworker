@@ -1,6 +1,6 @@
 namespace web_tools
 
-priv layer ToFixture: std.sys.Net needs { std.sys.Net } {
+layer ToFixture: std.sys.Net needs { std.sys.Net } {
     fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         assert addr.ip().text() is "8.8.8.8" | "127.0.0.1"
         std.sys.Net.connect_start(std.sys.SocketAddr.localhost(addr.port()))?

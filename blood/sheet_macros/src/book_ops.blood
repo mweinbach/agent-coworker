@@ -365,6 +365,10 @@ fn Book.can_shift_here(b: Book, index: u64, shift: sheet_formulas.Shift) -> bool
         let rest = if below > table.totals_rows.to_u64() { below - table.totals_rows.to_u64() } else { 0 }
         let is_kept = at >= below || end <= table.area.top.to_u64() || (at > first && end <= rest)
         if !is_kept { return false }
+        // The file gives new rows the formulas of the table.
+        if !shift.delete && at > first && at < rest && sheet.rows.get(shift.at) is .Some(row) {
+            for cell in row.cells_in(table.area.left, table.area.right) { if cell.has_formula() { return false } }
+        }
     }
     true
 }

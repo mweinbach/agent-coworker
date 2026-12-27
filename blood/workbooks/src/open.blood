@@ -29,6 +29,8 @@ pub struct OpenBook {
     pub name: str
     /// What the new workbook of an older file leaves out. None when the file is as it was.
     pub left_out: Option<Vec<str>> = .None
+    /// The cells that got a value when the file was opened, because it has only their formulas.
+    calculated: Vec<sheet_formulas.Key> = []
 }
 
 impl sheet_layout.PictureFiles for OpenBook {
@@ -145,7 +147,7 @@ pub fn open(move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_
     let found = look_at(bytes, file_name, progress)?
     if found.kind == .Csv { return open_text(found.bytes, file_name, progress)? }
     let new = found.converted(.Keep, progress)?
-    open_found(mut found, new, file_name, clock, progress)?
+    filled(open_found(mut found, new, file_name, clock, progress)?, clock)
 }
 
 /// Like [[open]], for a workbook that is going to be seen or saved: the columns of a text file get the room that their first
@@ -175,7 +177,7 @@ fn open_by(
         return own
     }
     let new = found.converted_with_fonts(.Keep, progress, mut fonts)?
-    open_found_by(mut found, new, file_name, clock, progress) { mut file => read(mut file) }?
+    filled(open_found_by(mut found, new, file_name, clock, progress) { mut file => read(mut file) }?, clock)
 }
 
 fn open_text(bytes: [u8], file_name: str, progress: office_files.Progress) -> OpenBook fails { Error } {
@@ -196,7 +198,7 @@ fn after_folder(name: str) -> str { name[folder_length(name)..name.len()].clone(
 /// The whole path when a name has its folder, which is what `CELL("filename")` tells.
 fn known_path(name: str) -> Option<str> { if folder_length(name) > 0 { .Some(name.clone()) } else { .None } }
 
-/// Opens an .xlsx, or what became of an older file.
+/// Opens an .xlsx, or what became of an older file. Its cells have the values of the file, see [[filled]].
 fn open_found(
     mut found: Found, move new: Option<sheet_older.Converted>, file_name: str, clock: Clock, progress: office_files.Progress,
 ) -> OpenBook fails { Error } {
@@ -232,6 +234,46 @@ fn open_package_by(
     }
     book.path = known_path(file_name)
     OpenBook { book, file: .Some(file), name: after_folder(file_name) }
+}
+
+/// The workbook after [[calculate_missing]].
+fn filled(move own: OpenBook, clock: Clock) -> OpenBook {
+    own.calculated = calculate_missing(mut own.book, clock)
+    own
+}
+
+/// Scripts write formulas without their values, and those would look like empty cells. Excel calculates them when it opens such a
+/// file, and so does this. A file that has all values keeps them. Gives the cells that have another value now.
+fn calculate_missing(mut book: sheet_model.Workbook, clock: Clock) -> Vec<sheet_formulas.Key> {
+    if count_missing(book) == 0 { return [] }
+    let moment = clock.moment(book.date1904)
+    let formulas = sheet_formulas.Formulas.new()
+    let changed = sheet_formulas.recalculate(mut book, [], moment, mut formulas).changed
+    let left = count_missing(book)
+    if left > 0 {
+        let what = if left == 1 { "1 formula has no value in the file and was" } else { "$left formulas have no value in the file and were" }
+        book.notes.push("$what not calculated here, so ${if left == 1 { "its cell looks" } else { "their cells look" }} empty until Excel opens the file.")
+    }
+    changed
+}
+
+/// How many formulas have no value.
+fn count_missing(book: sheet_model.Workbook) -> u64 {
+    let count: u64 = 0
+    for sheet in book.sheets {
+        for block in sheet.rows.blocks() {
+            if block.formula_count() == 0 { continue }
+            for at in 0..block.len() {
+                for cell in block.row(at).cells { if cell.is_empty() && cell.has_formula() { count += 1 } }
+            }
+        }
+    }
+    count
+}
+
+/// An editor for a file that was opened here.
+fn editor_of(move file: sheet_files.XlsxFile, move book: sheet_model.Workbook, calculated: [sheet_formulas.Key]) -> sheet_edit.Editor fails { Error } {
+    sheet_edit.Editor.new_with_values(file, book, calculated) catch { sheet_edit.Error { message } => fail error(message) }
 }
 
 /// Reads a workbook of any format, for those who only want its content.

@@ -199,6 +199,16 @@ fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
     v.decorative()
 }
 
+/// What only follows the pointer or ends a press. The press may have just opened a menu, so the menu stays.
+fn Msg.only_follows(msg: Msg) -> bool {
+    match msg {
+        .Sheet(a) => a.only_follows()
+        .Slides(.Stage(e)) => e.kind is .Up { .. } | .Move | .Leave | .Cancel
+        .Reading(.Release) | .Pdf(.Release) | .Picture(.Release) => true
+        _ => false
+    }
+}
+
 /// Draws what is open. The window calls it last.
 fn popup_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !s.popup.is_open() { return }

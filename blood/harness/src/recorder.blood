@@ -1,0 +1,134 @@
+/// Saving and reading a running turn. A model sends a few words at a time, up to some hundred times in a second, so
+/// opening the store for each of them takes longer than the model does.
+///
+/// A [[Recorder]] keeps the store open for one turn. Words that arrive close together become one journal entry. What
+/// follows them is only saved after them, so the order stays. A [[Reader]] keeps the store open for one connection.
+namespace harness
+
+/// How long words may wait for more words, in milliseconds. A reader sees no difference.
+const GATHER_MS: u64 = 40
+priv const GATHER_BYTES: u64 = 32_768
+
+/// An entry that waits. `text` is what the notice adds to an item, and `key` says which item.
+priv struct Held { event: storage.JournalEvent, key: str = "", text: str = "" }
+
+pub linear struct Recorder {
+    priv db: Option<storage.SessionDb>,
+    priv root: str,
+    priv held: Vec<Held>,
+    priv saved_at: u64,
+    /// How long the last save took. While many chats write, each writes less often.
+    priv took: u64,
+}
+
+pub fn Recorder.new(home: Home) -> Recorder {
+    Recorder { db: .None, root: home.root.clone(), held: [], saved_at: 0, took: 0 }
+}
+
+pub fn Recorder.close(move r: Recorder) needs { Disk } {
+    let Recorder { db, .. } = move r
+    close_store(move db)
+}
+
+/// Takes a notice of the turn. Everything but words is saved when this returns.
+pub fn Recorder.record(mut r: Recorder, thread: str, turn: str, data: str) needs { Disk } fails { protocol.Fault } {
+    let event = notice_entry(thread,turn,data)?
+    let key = words_key(event)
+    if key == "" {
+        r.held.push(Held { event })
+        r.flush()?
+        return
+    }
+    let text = loose.string_at(event.payload,"delta") ?? ""
+    let last = r.held.len()
+    if last > 0 && r.held[last-1].key == key { r.held[last-1].text.push(text) }
+    else { r.held.push(Held { event, key, text }) }
+    if r.held[r.held.len()-1].text.len() >= GATHER_BYTES { r.flush()? } else { let _ = r.settle()? }
+}
+
+/// Saves the words that waited long enough. Call it often while the turn runs, or the last ones stay unseen. Says whether
+/// there was something to save.
+pub fn Recorder.settle(mut r: Recorder) -> bool needs { Disk } fails { protocol.Fault } {
+    if r.held.is_empty() || std.sys.Clock.now() < r.saved_at + std.num.max(GATHER_MS*1_000_000,2*r.took) { return false }
+    r.flush()?
+    true
+}
+
+/// Saves everything that waits.
+pub fn Recorder.flush(mut r: Recorder) needs { Disk } fails { protocol.Fault } {
+    if r.held.is_empty() { return }
+    let events: Vec<storage.JournalEvent> = []
+    for h in std.mem.take(mut r.held) { events.push(h.whole()) }
+    let began = std.sys.Clock.now()
+    let db = take_store(mut r.db,r.root)?
+    let numbers: Option<Vec<Option<u64>>> = try db.append_journal(events)
+    r.saved_at = std.sys.Clock.now()
+    r.took = r.saved_at.saturating_sub(began)
+    match numbers {
+        .Some(all) => {
+            keep_store(mut r.db,move db)
+            if all.len() != events.len() || all.any({ n => n.is_none() }) { fail busy() }
+        }
+        .None => { storage.SessionDb.close(move db); fail busy() }
+    }
+}
+
+priv fn Held.whole(h: Held) -> storage.JournalEvent {
+    let event = h.event.clone()
+    if h.key == "" { return event }
+    let .Object { keys, values } = h.event.payload else { return event }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i],if keys[i] == "delta" { loose.text(h.text) } else { values[i].clone() }) }
+    event.payload = out.finish()
+    event
+}
+
+/// What the words belong to, or "" for any other notice.
+priv fn words_key(event: storage.JournalEvent) -> str {
+    if !(event.event_type is "item/agentMessage/delta" | "item/reasoning/delta") { return "" }
+    let item = loose.string_at(event.payload,"itemId") ?? ""
+    let mode = loose.string_at(event.payload,"mode") ?? ""
+    let turn = event.turn_id.clone() ?? ""
+    "${event.event_type}\0${event.thread_id}\0$turn\0$item\0$mode"
+}
+
+pub linear struct Reader { priv db: Option<storage.SessionDb>, priv root: str }
+
+pub fn Reader.new(home: Home) -> Reader { Reader { db: .None, root: home.root.clone() } }
+
+pub fn Reader.close(move r: Reader) needs { Disk } {
+    let Reader { db, .. } = move r
+    close_store(move db)
+}
+
+/// As [[since]], on the store that this reader keeps.
+pub fn Reader.since(mut r: Reader, home: Home, id: str, after: u64) -> Page needs { Disk } fails { protocol.Fault } {
+    let db = take_store(mut r.db,r.root)?
+    let page = try suffix(mut db,home,id,after)
+    if page.is_ok() { keep_store(mut r.db,move db) } else { storage.SessionDb.close(move db) }
+    page?
+}
+
+fn open_store(root: str) -> storage.SessionDb needs { Disk } fails { protocol.Fault } {
+    storage.SessionDb.open(storage.OpenOptions { root_dir: root.clone() }) catch { _ => fail busy() }
+}
+
+priv fn take_store(mut slot: Option<storage.SessionDb>, root: str) -> storage.SessionDb needs { Disk } fails { protocol.Fault } {
+    match move std.mem.replace(mut slot,.None) {
+        .Some(db) => move db
+        .None => open_store(root)?
+    }
+}
+
+/// On Windows an open store shuts everybody else out, so there it closes after each use.
+priv fn keep_store(mut slot: Option<storage.SessionDb>, move db: storage.SessionDb) needs { Disk } {
+    if std.os.target() is .Windows { storage.SessionDb.close(move db); return }
+    close_store(move std.mem.replace(mut slot,.Some(move db)))
+}
+
+priv fn close_store(move db: Option<storage.SessionDb>) needs { Disk } {
+    match move db {
+        .Some(open) => storage.SessionDb.close(move open)
+        .None => {}
+    }
+}

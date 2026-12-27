@@ -17,6 +17,27 @@ fn chat(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     v.on_input() { move e => s.wheel_event(e) }
 }
 
+/// The composer that the next drawing shows.
+fn State.composer_box(s: State) -> ui.Id { composer_key(s.feed.rows.is_empty() && s.active == "" && s.prompt.is_none() && !s.loading) }
+
+/// The first message of a chat moves the composer from the middle of the page to its end. The keyboard goes with it.
+fn State.follow_box(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    let now = w.eph.focus
+    let was = s.seat
+    let is_box = now == composer_key(true) || now == composer_key(false)
+    s.seat = if is_box { now } else { ui.Id.none() }
+    if s.screen != .Chat { return false }
+    let next = s.composer_box()
+    let left = if is_box { now } else if now.is_none() { was } else { ui.Id.none() }
+    if left.is_none() || left == next { return false }
+    if w.rect_of(next).is_none() { s.seat = left; return false }
+    s.seat = next
+    let _ = w.eph.focus_to(next)
+    let _ = w.eph.caret_to(next,s.draft.selection.caret.to_u32())
+    w.invalidate()
+    true
+}
+
 fn composer_key(landing: bool) -> ui.Id {
     let chat = in_window("shell").child("main").child("chat")
     let host = if landing { chat.child("home") } else { chat }

@@ -195,7 +195,7 @@ priv fn editor_key(in_rail: bool) -> ui.Id {
     let shell = in_window("shell")
     (if in_rail { shell.child("rail").child("body") } else { shell.child("main") }).child("file").child("sheet")
 }
-priv fn grid_key(in_rail: bool) -> ui.Id { editor_key(in_rail).child("middle").child("cells").child("grid") }
+fn grid_key(in_rail: bool) -> ui.Id { editor_key(in_rail).child("middle").child("cells").child("grid") }
 
 /// The key of the field in `focus_on`.
 fn SheetView.focus_key(v: SheetView) -> ui.Id {

@@ -85,6 +85,7 @@ fn no_canvas() -> Canvas { Canvas { width: 0, height: 0, rgba: [] } }
 priv fn SlideDesk.canvas(mut d: SlideDesk, mut drawer: slide_layout.Drawer, page: drawing.Page, scale: f64) -> Canvas needs { drawing_fonts.FontFiles } {
     if page.ops.is_empty() && page.background.a == 0 { return no_canvas() }
     drawer.fonts.read_pictures(page.ops)
+    d.ready(drawer)
     Canvas.of(d.raster.draw(page,drawer.pictures,drawer.fonts,drawing_raster.Options { scale, max_side: MAX_SCENE_SIDE }) catch { drawing_raster.Error { .. } => return no_canvas() })
 }
 

@@ -309,7 +309,8 @@ fn EditPane.reveal(mut p: EditPane) {
     if column+1.0 > p.left+p.room.cols { p.left = std.num.max(column+5.0-p.room.cols,0.0) }
 }
 
-priv fn EditPane.key(mut p: EditPane, key: ui.KeyIn, mods: ui.Mods) {
+priv fn EditPane.key(mut p: EditPane, key: ui.KeyIn, held: ui.Mods) {
+    let mods = text_mods(key,held)
     let command = mods.cmd || mods.ctrl
     let chosen = p.anchor != p.caret
     let line = line_around(p.text,p.caret)

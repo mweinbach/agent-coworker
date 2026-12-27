@@ -136,7 +136,7 @@ fn State.toast(mut s: State, move t: Toast) {
     s.chrome.toasts.push(move t)
 }
 
-priv fn State.close_toast(mut s: State, key: str) {
+fn State.close_toast(mut s: State, key: str) {
     for i in 0..s.chrome.toasts.len() { if s.chrome.toasts[i].key == key { let _ = s.chrome.toasts.try_remove(i); return } }
 }
 
@@ -254,7 +254,7 @@ fn State.foot_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     if scene.rect_of(shell) is .Some(all) {
         if scene.rect_of(shell.child("main").child("file").child("ask")) is .Some(r) { foot = all.y+all.h-r.y }
         // The question goes last: in a low window it may leave too little room above itself.
-        for name in ["composer","plan","decision"] {
+        for name in ["composer","banner-usage","banner-steer","banner-unsent","plan","decision"] {
             if scene.rect_of(chat.child(name)) is .Some(r) && all.y+all.h-r.y <= 0.7*all.h { foot = std.num.max(foot,all.y+all.h-r.y) }
         }
     }
@@ -309,6 +309,12 @@ priv fn toast_card(t: Toast, mut v: ui.View<Msg>, p: Paint, wide: f32) {
 
 /// A 20 point button. A quiet one only shows while the pointer is in the row around it.
 fn small_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, quiet: bool, move msg: Msg) {
+    small_glyph_with(mut v,p,key,name,label,quiet,move msg) { mut _ => () }
+}
+
+/// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.
+@inline
+fn small_glyph_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, quiet: bool, move msg: Msg, extra: |mut ui.View<Msg>| -> ()) {
     let look = v.style(ui.Style { opacity: if quiet { 0.0 } else { 1.0 }, hover_opacity: if quiet { .Some(1.0) } else { .None }, inherit_hover: quiet })
     v.stack(key,ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: look }) { mut v =>
         let style = v.style(ui.Style {
@@ -316,6 +322,7 @@ fn small_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, q
             font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
         })
         v.button_box("action",label,.Fill,.Fill,style,move msg)
+        extra(mut v)
         v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
             symbol(mut v,"icon",name,14.0,p.dim)

@@ -388,3 +388,30 @@ test "a formula that is sorted out of its table names it" {
     assert e.failure(r#"{"op":"sort","range":"B3:D4","across":true,"by":[{"row":3,"descending":true}]}"#) == ""
     assert e.stale()? == ""
 }
+
+test "rows inserted in a table get the formulas of its columns" {
+    let e = costs()?
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":3,"count":2},{"op":"set","range":"Budget!B3:C3","value":10}"#)?
+    assert e.formula(0, "D3") == "B3*C3" && e.formula(0, "D4") == "B4*C4" && e.shown(0, "D3") == "100"
+    assert e.row("Budget", "A4:C4") == "||"
+    // Beside or below the data, rows stay empty.
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":7}"#)?
+    assert e.row("Budget", "A7:D7") == "|||"
+    e.check()?
+}
+
+test "columns and totals next to dates" {
+    let e = budget()?
+    assert e.failure(r#"{"op":"set","range":"Notes!A10","values":[["Who","Pay","Day"],["Ann",5,"2027-03-01"],["Bob",6,"2027-04-01"]]},{"op":"format","range":"Notes!C11:C12","number_format":"yyyy-mm-dd"},{"op":"add_table","range":"Notes!A10:C12","name":"People"}"#) == ""
+    assert e.failure(r#"{"op":"add_table_column","name":"People","header":"Twice"},{"op":"set","range":"Notes!D11:D12","value":"=B11*2"}"#) == ""
+    assert e.row("Notes", "D11:D12") == "10|12"
+    let style = (e.book.sheets[1].rows.cell(10, 3) ?? sheet_model.Cell.at(0)).style
+    assert !e.has_dates(style)
+    assert e.failure(r#"{"op":"delete_table_column","name":"People","column":"Twice"}"#) == ""
+    let start = e.version()
+    assert e.failure(r#"{"op":"change_table","name":"People","totals":true,"column_totals":{"Pay":"sum"}}"#) == ""
+    assert e.row("Notes", "A13:C13") == "Total|11|"
+    // Without a wish the last column gets one, and dates are counted.
+    assert e.restore(start) && e.failure(r#"{"op":"change_table","name":"People","totals":true}"#) == ""
+    assert e.formula(1, "C13").starts_with("SUBTOTAL(103,")
+}

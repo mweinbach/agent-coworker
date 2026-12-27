@@ -114,6 +114,10 @@ struct State {
     draft: ui.TextField = ui.TextField {},
     previous_lines: str = "",
     following_lines: str = "",
+    wrap: DraftWrap = DraftWrap {},
+    places: Vec<FieldPlaces> = [],
+    /// The composer that had the keyboard.
+    seat: ui.Id = ui.Id.none(),
     /// The far end of a selection over several lines, in bytes of the whole message.
     across: Option<u64> = .None,
     marks: Marks = Marks {},
@@ -326,7 +330,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
         return
     }
     let copied = s.chat.copied.clone()
-    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish) | .New
+    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .New | .Select(_) | .Send | .Navigate(.Chat) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     let looks = msg is .Chat(.Look(.Open(_,_),_))
     let (renaming,entry,sheet) = (s.chrome.renaming.clone(),s.browser.renaming.clone(),s.sheet_field())
     s.act(move msg)
@@ -337,7 +341,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
     if s.browser.renaming != "" && s.browser.renaming != entry { cmds.focus(s.rename_entry_field()); return }
     if s.sheet_field() != sheet && !s.sheet_field().is_none() { cmds.focus(s.sheet_field()); return }
     if compose && s.screen == .Chat {
-        cmds.focus(composer_key(s.active == "" && s.feed.rows.is_empty()))
+        cmds.focus(s.composer_box())
     }
     if s.slides.focus == .Stage { s.slides.focus = .Stay; cmds.focus(s.slides.stage_key()) }
 }
@@ -346,7 +350,7 @@ fn State.act(mut s: State, move msg: Msg) {
     // Selecting changes nothing else, so nothing closes for it.
     if msg is .Marks(_) { let .Marks(action) = move msg else { return }; s.marks_action(action); return }
     // Text goes to the fields of a popup too, and the model pop-up closes itself.
-    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. } | .Model(_) | .Rail(.Breakdown)) && !(msg is .Word(a) && a.keeps_popup()) { s.popup = Popup {} }
+    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. } | .Model(_) | .Rail(.Breakdown)) && !(msg is .Word(a) && a.keeps_popup()) && !msg.only_follows() { s.popup = Popup {} }
     if s.chrome.sheet.is_open() && !s.sheet_keeps(msg) { s.chrome.sheet = .None }
     if s.backups.writing() && msg is .Workspace(_) | .QuickSpace | .Reconnect | .Send | .Retry | .RetryTool(_) | .SaveCopy {
         s.error = "Wait for the backup operation to finish first."
@@ -463,16 +467,19 @@ fn State.act(mut s: State, move msg: Msg) {
         .JoinLine => s.join_line()
         .Draft(change) => {
             if change.text.len() > 262144 { s.error = "Keep your message under 256 KiB."; return }
+            if change.operation is .Undo | .Redo { s.undo_draft(change.operation is .Redo); return }
             let (across,was) = (s.across,s.draft.value.len())
+            if !(change.operation is .Select) { s.keep_step(match change.operation { .Type => if change.text.starts_with(" ") { .Spacing } else { .Typing }, .Backspace | .ForwardDelete => .Erasing, _ => .Other },change.time_ns) }
             s.across = .None
             let _ = s.draft.apply_change(change)
-            if across is .Some(anchor) && !(change.operation is .Select | .Undo | .Redo) { s.drop_across(anchor,was) }
+            if across is .Some(anchor) && !(change.operation is .Select) { s.drop_across(anchor,was) }
             s.chat.suggested = 0
             s.chat.send_next = false
             if s.message_length() > MAX_DRAFT_BYTES {
                 s.error = "Drafts can contain up to 256 KiB."
                 s.draft.set(shorten(s.draft.value,MAX_DRAFT_BYTES - s.previous_lines.len() - s.following_lines.len()))
             }
+            let _ = s.rewrap()
             if !s.has_draft_lines() && s.draft.value == "@" && s.extensions.skills.is_empty() && s.tools { s.read_extensions() }
         }
         .Text { input, value } => {
@@ -680,7 +687,18 @@ fn State.restore_draft(mut s: State) {
 
 fn State.select(mut s: State, id: str) {
     if !s.flush_editor() { return }
-    if s.screen is .Chat && s.active == id && id != "" { return }
+    if s.active == id && id != "" {
+        if s.screen is .Chat { return }
+        // Back from another page, with everything as it was.
+        if s.link is .Open && !s.loading && !s.feed.rows.is_empty() {
+            s.remember_spot(.Chat,id)
+            s.reading = .None
+            s.error = ""
+            s.query.set("")
+            s.screen = .Chat
+            return
+        }
+    }
     // The answer to a new message names its turn, and it has to reach the chat that asked.
     if s.waiting || s.starting {
         s.error = "Your message is still being sent. Wait a moment before switching chats."
@@ -693,6 +711,7 @@ fn State.select(mut s: State, id: str) {
     if id != "" && !s.chats.any({ row => row.id == id }) { return }
     s.remember_spot(.Chat,id)
     if s.active != id {
+        s.save_unsent()
         if !s.remember_draft() { return }
         s.close_helpers()
         s.leave_chat()
@@ -723,7 +742,10 @@ fn State.select(mut s: State, id: str) {
     }
     s.rename.set(s.title)
     s.screen = .Chat
+    // What they say is about the chat before.
     s.error = ""
+    s.info = ""
+    s.close_toast("stopped")
     s.query.set("")
     if id != "" && s.link is .Open { s.load(id) }
 }

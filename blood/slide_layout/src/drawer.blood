@@ -74,6 +74,10 @@ pub fn Drawer.new(move fonts: drawing_text.TextFonts) -> Drawer {
 /// forgotten at the start of a drawing, and pages from before need to be drawn again to be shown.
 pub fn Drawer.has_pictures_of(d: Drawer, slide: DrawnSlide) -> bool { slide.age == d.age }
 
+/// Changes when the pictures are forgotten, after which their numbers stand for others. A [[drawing_raster.Raster]] that drew
+/// with the ones from before can't be used any more.
+pub fn Drawer.picture_round(d: Drawer) -> u64 { d.age }
+
 /// Forgets all pictures, such as when another deck is opened.
 pub fn Drawer.forget_pictures(mut d: Drawer) {
     d.pictures = drawing.Pictures.new()

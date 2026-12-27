@@ -212,3 +212,19 @@ test "a file that was read while someone types doesn't replace the workbook" {
     s.act(.Rail(.Show(.File(BUDGET_PATH))))
     assert s.sheet.id == id && s.cell_text("B2").contains("1,750") && s.chrome.rail.len() == tabs
 }
+
+test "the menu of a right click on a cell stays open when the button is let go, and a click beside it closes it" {
+    provide { ui.WindowHost } {
+        let s = fixture("default")
+        provide { drawing_fonts.FontFiles.Nothing } { assert s.show_sample_sheet([]) }
+        s.screen = .Preview
+        let a = Pane.new(s)
+        let .Some(grid) = a.w.rect_of(grid_key(s.sheet.in_rail)) else { assert false; return }
+        s.sheet.size = ui.Size { w: grid.w, h: grid.h }
+        let (x,y) = ((grid.x+80.0).to_f64(),(grid.y+50.0).to_f64())
+        a.right_click(mut s,x,y)
+        assert s.popup.key == "sheet-cell-menu" && s.popup.items.any { i => i.label.starts_with("Insert") }
+        for kind in [ui.engine.EV_MOVE,ui.engine.EV_DOWN,ui.engine.EV_UP] { a.event(mut s,kind,(grid.x+grid.w-20.0).to_f64(),(grid.y+grid.h-20.0).to_f64()) }
+        assert !s.popup.is_open()
+    }
+}

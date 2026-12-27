@@ -112,10 +112,10 @@ fn Slides.place_picture(mut d: Slides, name: str, move bytes: Vec<u8>) {
 }
 
 /// What needs the window: textures, the clipboard, the cursor and dialogs. Returns whether something changed.
-fn State.slides_window(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui.desktop.Host } {
+fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost, ui.desktop.Host } {
     if !s.slides.wants_window() { return false }
     let changed = s.slides.textures(mut win)
-    if std.mem.take(mut s.slides.show.screen) is .Some(on) && on != fills_screen(win) { ui.engine.Backend.fullscreen(mut win) }
+    if std.mem.take(mut s.slides.show.screen) is .Some(on) && on != fills_screen(win,view) { ui.engine.Backend.fullscreen(mut win) }
     let scale = win.ui_scale().to_f64()
     if scale != s.slides.scale && scale > 0.0 { s.slides.scale = scale; changed = true }
     win.set_cursor(s.slides.pointer)
@@ -205,10 +205,12 @@ fn State.slides_owed(s: State) -> bool {
 }
 
 /// Whether the window has the whole screen, which the user may have chosen.
-priv fn fills_screen(win: ui.Window) -> bool needs { ui.WindowHost } {
+priv fn fills_screen(win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost } {
     let .Some(display) = win.window_display() else { return false }
     let size = win.pixel_size()
     let r = display.frame_rect()
+    // Linux doesn't tell the pixels of a window, so there the size of what is drawn counts.
+    if size.w == 0 { let scale = win.ui_scale(); return view.w*scale >= r.w-2.0 && view.h*scale >= r.h-2.0 }
     // Below a notch there is no window.
     let notch = std.simd.f32x4.to_array(display.safe_insets)[1]
     size.w.to_f32() >= r.w*display.scale-2.0 && size.h.to_f32() >= (r.h-notch)*display.scale-2.0

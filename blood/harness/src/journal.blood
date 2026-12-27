@@ -179,14 +179,7 @@ fn suffix(mut db: storage.SessionDb, home: Home, id: str, after: u64) -> Page ne
 
 /// What came after `after`, for a reader that has everything up to there. None if the chat is gone. An event that could
 /// not be saved long ago makes a full replay incomplete, but takes nothing from what this reader gets now.
-pub fn live(home: Home, id: str, after: u64) -> Option<Page> needs { Disk } fails { protocol.Fault } {
-    let db = open_store(home.root)?
-    defer storage.SessionDb.close(move db)
-    live_from(mut db,id,after)?
-}
-
-/// As [[live]], on a store that is open already.
-fn live_from(mut db: storage.SessionDb, id: str, after: u64) -> Option<Page> needs { Disk } fails { protocol.Fault } {
+fn news_after(mut db: storage.SessionDb, id: str, after: u64) -> Option<Page> needs { std.sys.Fs } fails { protocol.Fault } {
     // A long chat is too much to load for every piece of an answer.
     let there = db.read(|mut tx: bsqlite.Database| -> bool {
         tx.query_params("SELECT 1 FROM sessions WHERE session_id=?1",[bsqlite.OwnedVal.text(id)])?.len() != 0

@@ -52,7 +52,7 @@ pub fn list(ctx: tool_core.Context, path: str, limit: u64) -> Vec<std.sys.DirEnt
 } fails { tool_core.Error } {
     let dir = read_path(ctx, path)?
     if dir != path { fail link_error(path) }
-    let folder = directory(dir, false)?
+    let folder = directory(dir, .None)?
     defer std.sys.Fs.close_quiet(move folder)
     let before = stat_open(folder)?
     let hidden = hidden_roots(ctx)

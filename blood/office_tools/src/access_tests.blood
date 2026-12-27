@@ -3,6 +3,7 @@
 namespace office_tools
 
 layer Decided(answer: str, action: str, target: str): Access {
+    fn font_places() -> Option<system_fonts.Places> { .None }
     fn password(_path: str, _purpose: str) -> Option<str> { .Some(answer.clone()) }
     fn wrong_password(_path: str) {}
     fn override_restrictions(_source: str, destination: str, tool: str, why: str) -> bool {

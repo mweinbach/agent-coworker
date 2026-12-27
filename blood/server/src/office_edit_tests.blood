@@ -12,6 +12,15 @@ priv fn sample_word(words: str, locked: bool) -> Vec<u8> fails { office_files.Er
     office_files.build_package(parts)?
 }
 
+/// A file with a password for changes.
+priv fn guarded_word(words: str) -> Vec<u8> fails { office_files.Error } {
+    office_files.build_package([
+        ("word/document.xml","<w:document xmlns:w=\"$WORD_NS\"><w:body><w:p><w:r><w:t>$words</w:t></w:r></w:p></w:body></w:document>"),
+        ("word/settings.xml","<w:settings xmlns:w=\"$WORD_NS\"><w:writeProtection w:algorithmName=\"SHA-256\" w:spinCount=\"1000\" w:hashValue=\"iajGPyszVgyIf8zO0bTNetMhtTGIuqIZBulhdiZDwpo=\" w:saltValue=\"AAECAwQFBgcICQoLDA0ODw==\"/></w:settings>"),
+        ("word/_rels/document.xml.rels",r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#),
+    ])?
+}
+
 priv fn sample_deck() -> Vec<u8> fails { office_files.Error } {
     let slide = r#"<p:sld xmlns:p="ppt" xmlns:a="drawing"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr name="Title"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="250000" y="200000"/><a:ext cx="5500000" cy="1000000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>First</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
     office_files.build_package([
@@ -123,6 +132,28 @@ test "office Word author restrictions, bad byte ranges, mixed forms and escaped 
         // The Word editor asked the person at the screen, and sends the whole file.
         assert editor_save(home,mut peer,protected_open,whole)? is .Ok(_)
         assert std.sys.Fs.read(path)? == original
+    }
+}
+
+test "a copy that keeps the author's password for changes can be saved again by the editor that made it" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-edits-copy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let first = guarded_word("Theirs")?
+        std.sys.Fs.write(config.join(home.cwd,"Plan.docx"),first)?
+        let open = open_editor(home,mut peer,"Plan.docx",true)?
+        let mine = "\"changes\":[],\"file\":\"${std.enc.base64_str(guarded_word("Mine")?,.Standard)}\""
+        assert editor_save(home,mut peer,open,mine)? is .Failed { .. }
+        let .Ok(copy) = editor_save(home,mut peer,open,"$mine,\"saveAs\":\"Plan copy.docx\"")? else { assert false; return }
+        let next = "\"changes\":[],\"file\":\"${std.enc.base64_str(guarded_word("Again")?,.Standard)}\""
+        // Somebody else at this server didn't make the copy.
+        assert editor_save(home,mut OfficeState {},copy,next)? is .Failed { .. }
+        let .Ok(again) = editor_save(home,mut peer,copy,next)? else { assert false; return }
+        assert editor_save(home,mut peer,again,mine)? is .Ok(_)
+        assert std.sys.Fs.read(config.join(home.cwd,"Plan.docx"))? == first
     }
 }
 

@@ -33,8 +33,8 @@ enum PdfAsk {
     /// Reads the words of a scanned page.
     Scan { page: u64 }
     Pack
-    /// So many changes are in the file on disk now.
-    Saved(u64)
+    /// The packed file is on the disk now.
+    Saved
     /// How the document is now, after answers were lost with the connection.
     Look
     Close
@@ -63,7 +63,7 @@ enum PdfAnswer {
     Refused(str)
     Copied(str)
     Scanned { words: u64, problem: str, status: PdfStatus }
-    Packed { bytes: Vec<u8>, edits: u64 }
+    Packed { bytes: Vec<u8> }
     NotPacked(str)
     Done
 }
@@ -156,11 +156,11 @@ priv fn pdf_tools.Viewer.reply(mut v: pdf_tools.Viewer, move ask: PdfAsk) -> Pdf
         .Pack => {
             let made = try v.file()
             match move made {
-                .Ok(bytes) => .Packed { bytes: move bytes, edits: v.edit_count() }
+                .Ok(bytes) => .Packed { bytes: move bytes }
                 .Err(why) => .NotPacked(shorten(why.message,300))
             }
         }
-        .Saved(edits) => { v.is_saved(edits); .Changed(status_of(v)) }
+        .Saved => { v.is_saved(); .Changed(status_of(v)) }
         .Look => .Changed(status_of(v))
     }
 }

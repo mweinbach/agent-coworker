@@ -211,6 +211,27 @@ test "pasted lines become paragraphs" {
     }
 }
 
+test "typing over a selection keeps the look of its first character" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("one *two* three\n\n**four** five")?
+        d.s.select(d.s.matches("two")[0])
+        d.s.insert("2")?
+        assert d.shown() == "one 2 three\n\nfour five" && d.s.look().italic
+        d.s.insert("nd")?
+        assert d.shown() == "one 2nd three\n\nfour five" && d.s.look().italic
+        assert d.at() == (0, 7)
+        assert d.s.undo()? && d.shown().contains("two")
+        // From one paragraph into the next, and with a letter of more than one byte.
+        d.s.select(d.s.matches("two")[0])
+        d.s.insert("é")?
+        d.go(.Character(.Back))
+        d.s.anchor = d.s.focus.clone()
+        d.extend(.Document(.Forward))
+        d.s.insert("End")?
+        assert d.shown() == "one End" && d.s.look().italic
+    }
+}
+
 test "matches are selected and replaced" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let d = desk("A cat, a Cat.\n\nConcat")?

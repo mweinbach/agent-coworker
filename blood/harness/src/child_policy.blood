@@ -31,8 +31,10 @@ pub struct ChildLimits {
     pub read_only: bool = false,
 }
 
-pub fn local_limits(home: Home) -> ChildLimits {
-    ChildLimits { policy: tool_core.Context.local(home.cwd,home.root).policy.clone() }
+/// For an agent that the user starts, without a parent's turn.
+pub fn local_limits(home: Home) -> ChildLimits needs { std.sys.Fs } {
+    let scope = turn_scope(home)
+    ChildLimits { policy: scope.policy(), strictness: scope.strictness() }
 }
 
 fn child_scope(home: Home, parent: storage.SessionData, requested: Option<Vec<str>>, limits: ChildLimits, role: protocol.AgentRole)
@@ -99,6 +101,7 @@ pub fn apply_child_rules(job: Job, mut ctx: tool_core.Context) needs { std.sys.F
     ctx.is_root = false
     ctx.read_only = read_only
     ctx.can_ask = false
+    ctx.asks_outside = false
     ctx.workflows_enabled = false
     ctx.enable_memory = false
     ctx.advanced_memory = false

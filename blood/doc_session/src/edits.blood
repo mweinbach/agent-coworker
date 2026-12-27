@@ -60,9 +60,56 @@ fn Session.remove_selection(mut s: Session) fails { Error } {
     s.anchor = from.clone()
 }
 
+/// Puts text in place of the selection in the formatting of its first character, as Word does. False if that character has none
+/// to give, because it is in a link or no text, or if the selection is of cells.
+priv fn Session.put_alike(mut s: Session, text: str) -> bool fails { Error } {
+    let Selected { from, to, .. } = s.range()
+    let first = s.at_of(from.block)?
+    let last = s.at_of(to.block)?
+    if first != last && s.doc.editor.between(first, last) is .None { return false }
+    let head = s.first_letter(first, from.offset)
+    if head == 0 || first == last && from.offset + head > to.offset { return false }
+    let place = s.doc.editor.typing_place(first, from.offset + head)
+    if place.start < place.end { return false }
+    // Text looks like the one before it, so the new text goes behind that character, which leaves last.
+    let start = from.offset + head
+    s.focus = Spot { block: from.block.clone(), offset: start }
+    s.anchor = s.focus.clone()
+    s.put(text)?
+    let end = s.focus.offset
+    if first == last {
+        let at = s.at_of(from.block)?
+        s.delete_part(at, doc_edit.Stretch { start: end, end: to.offset + end - start })?
+    } else {
+        let (top, bottom) = (s.at_of(from.block)?, s.at_of(to.block)?)
+        s.doc.editor.delete_across(top, end, bottom, to.offset) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
+    }
+    let at = s.at_of(from.block)?
+    s.delete_part(at, doc_edit.Stretch { start: from.offset, end: start })?
+    s.focus.offset = end - head
+    s.anchor = s.focus.clone()
+    true
+}
+
+/// The length of the character at an offset, or 0 where there is no plain text.
+priv fn Session.first_letter(s: Session, at: doc_files.At, offset: u64) -> u64 {
+    let p = s.doc.editor.para(at)
+    for piece in p.pieces {
+        if !(piece.kind is .Text) || offset < piece.start || offset >= piece.end { continue }
+        if p.link_of(piece) is .Some(_) { return 0 }
+        let next = offset + 1
+        while next < piece.end && !p.text.is_char_boundary(next) { next += 1 }
+        return next - offset
+    }
+    0
+}
+
 /// Puts text in place of the selection.
 fn Session.put_over(mut s: Session, text: str) fails { Error } {
     let Selected { from, to, .. } = s.range()
+    if !s.is_like_rust && !s.is_tracking() && s.has_selection() {
+        if s.put_alike(text)? { return }
+    }
     if !s.is_tracking() || from.block != to.block || from.offset == to.offset {
         s.remove_selection()?
         s.put(text)?

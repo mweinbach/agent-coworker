@@ -107,7 +107,10 @@ fn State.helper_action(mut s: State, move a: HelperAction) {
     }
 }
 
-priv fn State.helper_limit(s: State) -> u64 { std.num.clamp(loose.count_at(s.defaults.config,"workflowMaxConcurrentAgents") ?? 12,1,16) }
+/// What the server uses when nothing is set, `config.DEFAULT_WORKFLOW_AGENTS`.
+const USUAL_HELPERS: u64 = 4
+
+priv fn State.helper_limit(s: State) -> u64 { std.num.clamp(loose.count_at(s.defaults.config,"workflowMaxConcurrentAgents") ?? USUAL_HELPERS,1,16) }
 
 priv fn takes_effort(model: str) -> bool { !(model.starts_with("nvidia:") || model.starts_with("minimax:") || model.starts_with("baseten:")) }
 

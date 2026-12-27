@@ -38,6 +38,8 @@ pub struct Home {
     pub cwd: str,
     pub root: str,
     pub sandboxed_writes: bool = false,
+    /// What the user's own settings say about commands. The server reads them for each turn. Without them there is no network.
+    pub sandbox: config.Sandbox = config.Sandbox { network: false },
     pub compaction_threshold: Option<u64> = .None,
     pub endpoint: Option<str> = .None,
     pub model: str,
@@ -50,6 +52,8 @@ pub struct Home {
     pub enable_mcp: bool = false,
     /// A process grant. Workspace files and model requests cannot opt themselves in.
     pub local_tools: bool = false,
+    /// Whether a chat with tools can run workflows. `COWORK_ENABLE_WORKFLOWS` says so.
+    pub workflows: bool = true,
     pub memory: MemoryPolicy = .Off,
     /// The user's own environment for commands and local MCP servers, without logins. See [[runtime_core.user_env]].
     pub user_env: std.sys.EnvMap = std.sys.EnvMap.empty(),

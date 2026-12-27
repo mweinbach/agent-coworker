@@ -21,8 +21,13 @@ pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { prot
     ctx.provider = j.record.data.provider.text().clone()
     ctx.model = j.record.data.model.clone()
     ctx.read_roots = [home.cwd.clone()]
-    ctx.strictness.yolo = home.sandboxed_writes
+    let scope = turn_scope(home)
+    scope.output = .Some(ctx.output.clone())
+    scope.uploads = .Some(ctx.uploads.clone())
+    ctx.policy = scope.policy()
+    ctx.strictness = scope.strictness()
     ctx.can_ask = !j.no_tools
+    ctx.asks_outside = !j.no_tools
     with_memory(home,j.no_tools,mut ctx)?
     ctx.allowed_tools = if j.no_tools { .Some([]) } else if home.local_tools { .None } else {
         let allowed: Vec<str> = ["read","write","edit","grep","glob","AskUserQuestion"]
@@ -35,7 +40,7 @@ pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { prot
         }
         .Some(move allowed)
     }
-    ctx.workflows_enabled = home.local_tools && !j.no_tools
+    ctx.workflows_enabled = home.local_tools && home.workflows && !j.no_tools
     apply_child_rules(j,mut ctx)?
     let features = tool_catalog.Features {
         threads: home.local_tools && ctx.is_root && !j.no_tools,
@@ -44,6 +49,11 @@ pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { prot
             (ctx.is_root || (ctx.allowed_mcp_servers is .Some(ids) && !ids.is_empty())),
     }
     ToolAccess { ctx, features, threshold: output_limit(home) }
+}
+
+/// What the user's settings let a turn's commands do.
+fn turn_scope(home: Home) -> sandbox.Scope {
+    sandbox.Scope { cwd: home.cwd.clone(), settings: home.sandbox, yolo: home.sandboxed_writes }
 }
 
 /// What the folder's settings say. Settings that cannot be read leave the usual limit.

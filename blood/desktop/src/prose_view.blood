@@ -77,7 +77,10 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
     v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
         for i in 0..lines.len() {
             let words = if lines[i].is_empty() { " " } else { text[lines[i][0].from..lines[i][lines[i].len()-1].to].clone() }
-            let wide = if lines[i].is_empty() { 0.0 } else { lines[i][0].width }
+            // The space at the end of a line hangs over its edge. In a box without room for it, `ui` cuts the last word on Linux.
+            let end = words.len()
+            while end > 0 && words.byte(end-1) == ' ' { end -= 1 }
+            let wide = std.num.max(if lines[i].is_empty() { 0.0 } else { lines[i][0].width },width+(words.len()-end).to_f32()*t.size*0.7)
             v.text_box("$i",words,if wide > width { .Fixed { pt: wide } } else { .Fill },.Fixed { pt: t.height },style)
         }
     }

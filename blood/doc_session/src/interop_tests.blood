@@ -405,6 +405,8 @@ fn compared(name: str) -> str
     for seed in 0..3 {
         let wanted = office_fixtures.text("$INTEROP$name-$seed.txt")?
         let p = Play.new(office_fixtures.bytes("$INTEROP$name.docx")?)?
+        // Typing over a selection keeps its look here, see the test of that.
+        p.d.s.is_like_rust = true
         p.picture = office_fixtures.bytes("${INTEROP}picture.png")?
         p.state()
         let lines = wanted.lines()

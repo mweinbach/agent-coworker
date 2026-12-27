@@ -199,7 +199,7 @@ fn natural(mut v: ui.View<Msg>, p: Paint, s: State, n: Node) -> Option<f32> {
         "Kbd" => { let sum: f32 = 0.0; for key in n.keys() { sum += key_width(mut v,key)+3.0 }; sum }
         "Avatar" => n.avatar_size()
         "AvatarGroup" => n.people_width()
-        "Gauge" => std.num.max(n.size("size",72.0,28.0,180.0),v.measure_text(n.word("label"),font(12.0,0))+2.0)
+        "Gauge" => std.num.max(n.size("size",72.0,28.0,180.0),std.num.max(v.measure_text(n.word("label"),font(12.0,0)),v.measure_text(n.word("valueText"),font(13.0,ui.FACE_SEMIBOLD)))+2.0)
         "Sparkline" => if n.has("width") { n.size("width",96.0,24.0,768.0) } else { return .None }
         "Button" => button_width(mut v,n)
         "Checkbox" => if n.word("description") == "" { 26.0+v.measure_text(n.option_label("Option"),font(14.0,0)) } else { return .None }
@@ -542,10 +542,16 @@ priv fn stat_view(mut v: ui.View<Msg>, p: Paint, n: Node, room: Room) {
                 if picture != "" { symbol(mut v,"icon",picture,16.0,h.ink(p,q.dim)) }
             }
         }
-        set_text(mut v,"value",number,if number.len() > 14 { Type { size: 17.0, height: 24.0, face: ui.FACE_MEDIUM, ink } } else { Type { size: 24.0, height: 30.0, face: ui.FACE_SEMIBOLD, ink } },width)
+        set_text(mut v,"value",number,stat_type(mut v,number,ink,width),width)
         if hint != "" { set_text(mut v,"hint",hint,q.caption_text(if h is .Plain | .Accent { q.dim } else { hue(p,h) }),width) }
         if !points.is_empty() { spacer(mut v,"room",1.0); sparkline(mut v,q,points,"area",h.ink(p,p.accent),width,26.0,.None) }
     }
+}
+
+/// The largest type that keeps the number of a card in one line.
+fn stat_type(mut v: ui.View<Msg>, number: str, ink: ui.Color, width: f32) -> Type {
+    let size = fitting_size(mut v,number,ui.FACE_SEMIBOLD,24.0,14.0,width-1.0) ?? 17.0
+    Type { size, height: std.f32.round(size*1.25), face: ui.FACE_SEMIBOLD, ink }
 }
 
 priv fn callout_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
@@ -570,8 +576,8 @@ priv fn empty_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, wi
     let about = n.first(["subtitle","description","message"])
     v.col("empty",ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0,24.0) }) { mut v =>
         symbol(mut v,"icon",named_icon(n.word("icon")) ?? "sparkles",24.0,p.faint)
-        caption(mut v,"title",if title == "" { "Nothing here yet" } else { title },p.text,15.0,1,false)
-        if about != "" { v.row("words",ui.Box { max_w: 420.0 }) { mut v => cell_text(s,mut v,p,[Span { text: about }],.Center,p.ui_text(p.dim),std.num.min(420.0,width-32.0)) } }
+        centred_text(mut v,"title",if title == "" { "Nothing here yet" } else { title },Type { size: 15.0, height: 20.0, face: 1, ink: p.text },width-32.0)
+        if about != "" { centred_text(mut v,"words",about,p.ui_text(p.dim),std.num.min(420.0,width-32.0)) }
         if !n.children.is_empty() { v.row("actions",ui.Box { justify: .Center, gap: 8.0 }) { mut v =>
             for i in 0..n.children.len() {
                 let own = std.num.min(width-32.0,natural(mut v,p,s,n.children[i]) ?? width-32.0)

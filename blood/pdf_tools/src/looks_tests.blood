@@ -1,0 +1,70 @@
+/// What other programs are given to show for marks and fields.
+namespace pdf_tools
+
+priv fn Book.first_mark(d: Book) -> u64 { d.items(d.pages[0], "Annots")[0] }
+
+/// The drawing instructions of a mark or field, for one state of a button.
+priv fn Book.look_code(mut d: Book, id: u64, state: str) -> str fails { tool_core.Error } {
+    let normal = d.get(d.get(id, "AP"), "N")
+    if state != "" { normal = d.get(normal, state) }
+    std.text.from_utf8_lossy(d.unpack(normal)?)
+}
+
+priv fn Book.only_widget(d: Book, name: str) -> u64 fails { tool_core.Error } {
+    let index = d.form_index()?
+    let id = index.named(name)?
+    let .Some(widgets) = index.widgets.get_cloned(id) else { return id }
+    widgets[0]
+}
+
+test "a text box wraps, breaks its lines, keeps its colors and grows with its text" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Page")?)?
+        let _ = d.annotations("add", example_args(r##"{"marks":[{"page":1,"kind":"text_box","rect":[10,10,90,24],"text":"One two three four five six\nseven","color":"#ff0000","fill_color":"#ffff00","border_color":"#0000ff","font_size":10,"align":"center"}]}"##))?
+        let back = open_pdf(d.write()?)?
+        let id = back.first_mark()
+        let code = back.look_code(id, "")?
+        assert code.contains("1 0 0 rg") && code.contains("1 1 0 rg") && code.contains("0 0 1 RG")
+        let lines = code.split(" Tj")
+        assert lines.len() > 3 && code.contains("${win_text("seven")?} Tj")
+        assert back.rect(back.get(id, "Rect"))?.h() > 20.0
+        // Other words replace the drawn ones too.
+        let g = back.geometry(back.pages[0])?
+        back.put_text(id, "RC", "<p>One two</p>")
+        back.say(id, g, "Changed")?
+        assert back.look_code(id, "")?.contains("${win_text("Changed")?} Tj") && back.get(id, "RC") == 0
+    }
+}
+
+test "arrows, lines and freehand marks bring a drawing that holds all of them" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Page")?)?
+        let _ = d.annotations("add", example_args(r#"{"marks":[{"page":1,"kind":"arrow","from":[20,20],"to":[80,20],"color":"red","width":2},{"page":1,"kind":"ink","strokes":[[[10,50],[30,60],[50,50]]]},{"page":1,"kind":"square","rect":[10,70,40,90]},{"page":1,"kind":"circle","rect":[50,70,90,90],"opacity":0.5}]}"#))?
+        let back = open_pdf(d.write()?)?
+        let marks = back.items(back.pages[0], "Annots").to_vec()
+        assert marks.len() == 4
+        for id in marks { assert back.look_code(id, "")?.contains(" m ") || back.look_code(id, "")?.contains(" re ") }
+        // The head is wider than the line, which is flat.
+        assert back.rect(back.get(marks[0], "Rect"))?.h() > 8.0
+        let _ = back.annotations("restyle", example_args("{\"id\":\"${back.id(marks[0])}\",\"color\":\"#00ff00\"}"))?
+        assert back.look_code(marks[0], "")?.contains("0 1 0 RG")
+    }
+}
+
+test "filling a form leaves the look of its fields alone" {
+    let d = open_pdf(sample_pdf("Form")?)?
+    let files = Inputs {}
+    let _ = d.forms("add", example_args(r#"{"field":{"name":"note","kind":"text","page":1,"rect":[10,10,95,35]}}"#), files)?
+    let _ = d.forms("add", example_args(r#"{"field":{"name":"paid","page":1,"kind":"checkbox","rect":[10,55,35,80]}}"#), files)?
+    let text = d.only_widget("note")?
+    let mk = d.child(text, "MK")?
+    d.put_numbers(mk, "BG", [0.2, 0.4, 1.0])
+    d.put_numbers(mk, "BC", [0.6])
+    d.put_text(text, "DA", "0 0 1 rg /Helv 9 Tf")
+    let box = d.only_widget("paid")?
+    let drawn = d.look_code(box, "Yes")?
+    let _ = d.forms("fill", example_args(r#"{"values":{"note":"Hello","paid":true}}"#), files)?
+    let code = d.look_code(text, "")?
+    assert code.contains("0.2 0.4 1 rg") && code.contains("0.6 0.6 0.6 RG") && code.contains("0 0 1 rg") && code.contains("/F1 9 Tf") && code.contains("${win_text("Hello")?} Tj")
+    assert d.tag(box, "AS") == "Yes" && d.look_code(box, "Yes")? == drawn
+}

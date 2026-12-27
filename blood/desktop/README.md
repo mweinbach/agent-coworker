@@ -243,7 +243,8 @@ On Windows and Linux closing the main window quits.
 
 On Linux the window needs X11 or XWayland for drops and for its position. Under Wayland it
 only remembers its size. Pasting pictures and files there needs `wl-paste`, and
-the tray icon needs a desktop that shows StatusNotifier icons.
+the tray icon needs a desktop that shows StatusNotifier icons. Links and folders open
+with `xdg-open`, and turn alerts need `notify-send`.
 
 ## Interaction
 

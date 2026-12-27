@@ -352,6 +352,25 @@ priv fn run_quietly(program: str, args: [str]) -> bool needs { std.sys.Process }
     out.status is .Code { code: 0 }
 }
 
+/// Opens an address in the browser. The ui package only does this on macOS and Windows.
+fn open_address(url: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
+    if std.os.target() == .Linux { run_quietly("xdg-open",[url.clone()]) } else { (try ui.desktop.open_url(url)).is_ok() }
+}
+
+/// Shows a file in the file manager. Linux has no common way to select it, so there its folder opens.
+fn show_in_folder(path: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
+    if std.os.target() == .Linux { run_quietly("xdg-open",[std.path.parent(path) ?? path.clone()]) } else { (try ui.desktop.reveal_file(path)).is_ok() }
+}
+
+fn open_folder(path: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
+    if std.os.target() == .Linux { run_quietly("xdg-open",[path.clone()]) } else { (try ui.desktop.reveal_file(path)).is_ok() }
+}
+
+fn post_alert(words: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
+    if std.os.target() == .Linux { return run_quietly("notify-send",["--app-name=Cowork","Cowork",words.clone()]) }
+    (try ui.desktop.notify(ui.desktop.Notification { title: "Cowork", body: words.clone() })).is_ok()
+}
+
 /// The tree of the project folder.
 fn file_tree(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.scroll("tree",ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 12.0 } }) { mut v =>

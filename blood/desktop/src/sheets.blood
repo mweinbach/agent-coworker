@@ -253,7 +253,7 @@ priv fn finder(s: State, mut v: ui.View<Msg>, p: Paint) {
                 }
                 hairline(mut v,"above-foot",q)
                 v.row("foot",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 12.0, pad: ui.Insets { left: 16.0, right: if search { 8.0 } else { 16.0 } } }) { mut v =>
-                    caption(mut v,"keys",if !search { "↑↓ navigate · Enter run" } else if wide < 460.0 { "↑↓ navigate · Enter open" } else { "↑↓ navigate · Enter open · ⌘1-9 quick jump · Esc close" },q.faint,12.0,0,true)
+                    caption(mut v,"keys",if !search { "↑↓ navigate · Enter run" } else if wide < 460.0 { "↑↓ navigate · Enter open" } else { "↑↓ navigate · Enter open · ${chord("⌘")}1-9 quick jump · Esc close" },q.faint,12.0,0,true)
                     if search { action(mut v,q,"close","Close",.Quiet,.Chrome(.CloseSheet)) } else { badge(mut v,q,"escape","Esc close") }
                 }
             }

@@ -64,6 +64,8 @@ struct Chrome {
     /// A small window to open, and quick chat to open once the server is there.
     opening: Option<(Mode,str)> = .None,
     then_quick: bool = false,
+    /// The message box still has to take the cursor, once it is there. The number counts the tries.
+    write_first: Option<u64> = .Some(0),
     /// Chats that were deleted since the small windows last looked.
     gone: Vec<str> = [],
 }
@@ -164,6 +166,7 @@ fn State.chrome_action(mut s: State, move action: ChromeAction) {
         .AsksOnly => s.chrome.asks_only = !s.chrome.asks_only
         .Fold(name) => {
             if s.chrome.folded.contains(name) { let _ = s.chrome.folded.remove(name) } else { s.chrome.folded.insert(name.clone(),true) }
+            s.effects.push(.Remember)
         }
         .Rename(id) => if s.chat_at(id) is .Some(at) {
             s.chrome.renaming = id.clone()
@@ -272,8 +275,8 @@ fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 /// Whether messages float at the bottom. Settings shows them on its page, and questions in their card.
-priv fn State.shows_toasts(s: State) -> bool {
-    !(s.screen is .Settings | .Models | .Onboarding) && !s.verifying_exit && !s.server_failed()
+fn State.shows_toasts(s: State) -> bool {
+    !(s.screen is .Settings | .Models | .Onboarding) && !s.verifying_exit && !(s.server_failed() && s.error == s.closed_why)
 }
 
 priv fn message_card(s: State, mut v: ui.View<Msg>, p: Paint) {

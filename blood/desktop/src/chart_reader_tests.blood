@@ -185,3 +185,37 @@ test "Named chart reader scenes open the actual validated report and a scrollabl
         }
     }
 }
+
+test "hiding the last series of a chart shows all, and then each can be hidden again" {
+    let config = r#"{"type":"chart","title":"Orders","kind":"bar","labels":["a","b"],"series":[{"name":"Web","values":[1,2]},{"name":"Phone","values":[3,4]}]}"#
+    let s = fixture("chat-demo")
+    s.feed = Feed {}
+    s.feed.record("run","answer",.Agent,"Cowork","```ui\n$config\n```\n","",true)
+    let w = ui.Scene.open<Msg>(4096,900.0,720.0)
+    let host = ui.FakeShell {}
+    for (press,web,phone) in [("Hide Web","Show Web","Hide Phone"),("Hide Phone","Hide Web","Hide Phone"),("Hide Web","Show Web","Hide Phone")] {
+        let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+        assert press_named(mut w,mut s,press)
+        let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+        let tree = accessibility_tree(w)
+        assert tree.contains(web) && tree.contains(phone)
+    }
+    assert sideways_height(4,420.0) == 120.0 && sideways_height(10,420.0) == 300.0 && sideways_height(60,420.0) == 1080.0
+}
+
+/// Clicks the button with this name where it was drawn.
+priv fn press_named(mut w: ui.Scene<Msg>, mut s: State, name: str) -> bool {
+    let at: Option<ui.Rect> = .None
+    let d = w.slab.v.decl
+    for i in 0..d.len() {
+        if !(d.kind[i] is ui.engine.Kind.Button) { continue }
+        let from = d.text_at[i].to_u64()
+        if (std.text.from_utf8_slice(d.bytes.view_of()[from..from+d.text_len[i].to_u64()]) ?? "") == name { at = .Some(w.slab.shown.presented[i]) }
+    }
+    let .Some(rect) = at else { return false }
+    let (x,y) = (rect.x+rect.w*0.5,rect.y+rect.h*0.5)
+    w.input_with(mut s,.Move { x,y },draw,on_scene)
+    w.input_with(mut s,.Down { x,y },draw,on_scene)
+    w.input_with(mut s,.Up { x,y },draw,on_scene)
+    true
+}

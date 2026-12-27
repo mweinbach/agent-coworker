@@ -36,7 +36,7 @@
 namespace desktop
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live, native_shell.Photos.Live } {
         let args = std.os.args()
         run_desktop(args.view_of())
     }
@@ -54,7 +54,7 @@ pub fn run_desktop(args: [str]) -> u8 needs { MainThread } {
     run(args)
 }
 
-bundle MainThread = { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
+bundle MainThread = { ui.WindowHost, ui.desktop.Host, native_shell.System, native_shell.Photos, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
     std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
 
 /// A single event loop owns the window and the state. The socket task only owns

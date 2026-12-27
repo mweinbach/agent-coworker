@@ -9,6 +9,7 @@ Package {
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "js_vm", caps: [.Clock, .Fs] }
         Dep { name: "loose" }
+        Dep { name: "model_pictures" }
         Dep { name: "protocol" }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "wire" }

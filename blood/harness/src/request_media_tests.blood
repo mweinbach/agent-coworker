@@ -1,0 +1,54 @@
+/// What a request has of earlier pictures and files.
+namespace harness
+
+priv fn shot(data: str) -> inference.MediaSource { .Base64 { mime_type: "image/png", data: data.clone() } }
+
+priv fn row(id: str, role: inference.Role, content: Vec<inference.ContentBlock>) -> inference.Message { inference.Message { id: id.clone(), role, created_at: "2026-01-01T00:00:00Z", content: content.clone() } }
+
+priv fn chat() -> Vec<inference.Message> {
+    [
+        row("1", .User, [.Text { text: "look" }, .Media { kind: .Image, source: shot("aaaa") }, .Media { kind: .Document, source: .Base64 { mime_type: "application/pdf", data: "bbbb" } }]),
+        row("2", .Tool, [.ToolResult { tool_call_id: "c", content: [.Text { text: "Image file" }, .Media { kind: .Image, source: shot("cccc") }], is_error: false }]),
+        row("3", .User, [.Text { text: "and this" }, .Media { kind: .Image, source: shot("dddd") }]),
+    ]
+}
+
+/// The data that is left, in order.
+priv fn left(rows: Vec<inference.Message>) -> str {
+    let out = ""
+    for r in rows {
+        for b in r.content {
+            if b is .Media { source: .Base64 { data, .. }, .. } { out.push(data[..1]) }
+            if b is .ToolResult { content, .. } { for p in content { if p is .Media { source: .Base64 { data, .. }, .. } { out.push(data[..1]) } } }
+        }
+    }
+    out
+}
+
+test "a model gets only what it takes" {
+    let rows = chat()
+    fit_media(mut rows, InputCaps { images: true, google: true })
+    assert rows == chat()
+    fit_media(mut rows, InputCaps { images: true, google: false })
+    assert left(rows) == "acd"
+    assert rows[0].content.len() == 3 && rows[0].content[2] is .Text { text, .. } && text.contains("document")
+    fit_media(mut rows, InputCaps { images: false, google: false })
+    assert left(rows) == "" && rows[1].content[0] is .ToolResult { content, .. } && content.len() == 2 && content[1] is .Text { .. }
+}
+
+test "the oldest go first when there are too many, and what the last message brought stays" {
+    let all = InputCaps { images: true, google: true }
+    for (room, items, want) in [(16u64, 9u64, "abcd"), (15, 9, "d"), (12, 9, "d"), (100, 3, "d"), (2, 9, "d")] {
+        let rows = chat()
+        fit_media(mut rows, all, room, items)
+        assert left(rows) == want
+    }
+    // Half of the room is free, so the next messages don't change the beginning again.
+    let rows = chat()
+    fit_media(mut rows, all, 11, 9)
+    let more = chat()
+    more.push(row("4", .User, [.Text { text: "x" }, .Media { kind: .Image, source: shot("eeee") }]))
+    fit_media(mut more, all, 11, 9)
+    assert left(rows) == "cd" || left(rows) == "d"
+    assert more[0] == rows[0]
+}

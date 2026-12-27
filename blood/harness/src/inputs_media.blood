@@ -3,7 +3,8 @@
 /// text-only provider work with the file via its ordinary, approved tools.
 ///
 /// As in Rust, send a path in place of oversized uploaded audio. Unlike Rust,
-/// validate every payload before the first publication. Keep the wire note and
+/// do so for every kind of media, because the message is still worth sending,
+/// and validate every payload before the first publication. Keep the wire note and
 /// MIME type canonical even when a client supplies a data URL or an extension.
 /// Rust limits PDF blocks to Google. The Responses and Messages APIs also carry
 /// PDFs natively. Let them see the attached document when supported, even on a
@@ -45,6 +46,8 @@ priv fn by_suffix(filename: str) -> Option<(inference.MediaKind, str)> {
         "jpg" | "jpeg" => .Some((.Image, "image/jpeg"))
         "gif" => .Some((.Image, "image/gif"))
         "webp" => .Some((.Image, "image/webp"))
+        "bmp" => .Some((.Image, "image/bmp"))
+        "tif" | "tiff" => .Some((.Image, "image/tiff"))
         "pdf" => .Some((.Document, "application/pdf"))
         "mp3" => .Some((.Audio, "audio/mpeg"))
         "wav" => .Some((.Audio, "audio/wav"))
@@ -64,7 +67,8 @@ priv fn by_suffix(filename: str) -> Option<(inference.MediaKind, str)> {
 fn InputCaps.classify(caps: InputCaps, mime_type: str, filename: str) -> Option<(inference.MediaKind, str)> {
     let mime = std.text.ascii_lower_str(mime_type.trim())
     if mime.starts_with("image/") && !caps.images { return .None }
-    if mime is "image/png" | "image/jpeg" | "image/gif" | "image/webp" { return .Some((.Image,mime)) }
+    // Whether the picture can be read shows only later. An SVG is text to the model.
+    if mime.starts_with("image/") && !mime.starts_with("image/svg") { return .Some((.Image,mime)) }
     if mime == "application/pdf" { return if caps.google || caps.native_pdf { .Some((.Document,mime)) } else { .None } }
     if mime.starts_with("audio/") { return if caps.google { .Some((.Audio,mime)) } else { .None } }
     if mime.starts_with("video/") { return if caps.google { .Some((.Video,mime)) } else { .None } }
@@ -105,10 +109,11 @@ priv struct PreparedFile {
     inline: bool,
     bytes: Vec<u8>,
     media: Option<(inference.MediaKind,str)>,
-    audio_note: bool,
+    /// What the model receives when that isn't the file itself, as for a photo that had to get smaller.
+    sent: Vec<u8> = [],
+    /// Audio or video that is too large to go along.
+    too_large: Option<inference.MediaKind> = .None,
 }
-
-fn too_much_media() -> protocol.Fault { invalid("Uploaded multimedia attachments too large to send to the model (max 25MB combined)") }
 
 /// Validate the entire batch before any mutation. At most 25 MiB of uploaded media
 /// and 25 MiB of inline bytes are retained. A saved path-only upload costs no bytes.
@@ -135,21 +140,31 @@ priv fn plan_files(ctx: tool_core.Context, input: TurnInput, caps: InputCaps) ->
                 uploaded_bytes(ctx, raw, kind, media_left)?
             }
         }
-        let audio_note = !inline && size > MAX_INLINE && (std.text.ascii_lower_str(mime).starts_with("audio/") || media is .Some((.Audio,_)))
-        if audio_note { media = .None }
-        if media.is_some() {
-            if size > media_left { fail too_much_media() }
-            media_left -= size
+        // Models take only some kinds of pictures. The whole file stays in the project either way.
+        let sent: Vec<u8> = []
+        if media is .Some((.Image,kind)) && !bytes.is_empty() && !(caps.google && kind is "image/heic" | "image/heif") {
+            media = .None
+            if model_pictures.fit(bytes,model_pictures.MAX_BYTES) is .Some(good) {
+                media = .Some((.Image,good.mime.clone()))
+                sent = move good.bytes
+            }
         }
-        files.push(PreparedFile { path, size, bytes, mime, media, inline, audio_note })
+        let weight = if sent.is_empty() { size } else { sent.len() }
+        let too_large: Option<inference.MediaKind> = .None
+        if media is .Some((kind,_)) && weight > media_left {
+            if kind is .Audio | .Video { too_large = .Some(kind) }
+            media = .None
+        }
+        if media.is_some() { media_left -= weight }
+        files.push(PreparedFile { path, size, bytes, mime, media, inline, sent, too_large })
     }
     files
 }
 
 priv fn PreparedFile.note(file: PreparedFile, guidance: bool) -> str {
     let (path, mime, count) = (file.path.clone(), file.mime.clone(), file.size)
-    if file.audio_note {
-        return "[System: The user uploaded an audio file which has been saved to ${path}. It is larger than the 25MB model attachment limit, so it is not attached as audio content. Do not call read on this uploaded audio path because read will not return audio bytes. Use a dedicated transcription workflow or local audio tooling if transcription is needed, and write any large requested output file in the workspace.]"
+    if file.too_large is .Some(kind) {
+        return "[System: The user uploaded ${if kind is .Audio { "an audio" } else { "a video" }} file which has been saved to ${path}. It is larger than the 25MB model attachment limit, so it is not attached as ${kind.text()} content. Do not call read on this uploaded ${kind.text()} path because read will not return ${kind.text()} bytes. Use a dedicated transcription workflow or local tools if transcription is needed, and write any large requested output file in the workspace.]"
     }
     if file.media is .Some((kind,canonical)) {
         if guidance && !(kind is .Image) {
@@ -201,11 +216,12 @@ fn materialize(ctx: tool_core.Context, input: TurnInput, caps: InputCaps, id: st
         }
         if file.media is .Some((kind,mime)) {
             if show_guidance && !included && !(kind is .Image) { notes.push(LARGE_OUTPUT.clone()); included = true }
-            content.push(.Media { kind, source: .Base64 { mime_type: mime.clone(), data: std.enc.base64_str(file.bytes, .Standard) } })
+            content.push(.Media { kind, source: .Base64 { mime_type: mime.clone(), data: std.enc.base64_str(if file.sent.is_empty() { file.bytes.view_of() } else { file.sent.view_of() }, .Standard) } })
         }
         files_for_ui.push(file_hint(input.files[files_for_ui.len()],file))
         notes.push(file.note(show_guidance))
         file.bytes.clear()
+        file.sent.clear()
     }
     let text = input.text.clone()
     if text != "" && !notes.is_empty() { text.push("\n\n") }

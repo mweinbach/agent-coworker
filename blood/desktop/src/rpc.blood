@@ -216,7 +216,7 @@ fn State.retry(mut s: State) {
             let n = s.feed.rows.len()
             for i in 0..n {
                 let row = s.feed.rows[n-i-1]
-                if row.role is .User { s.set_draft(row.text); break }
+                if row.role is .User { s.set_draft(sent_parts(row.text).text); break }
             }
         }
     }
@@ -378,7 +378,9 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         s.retry_id = ""
         s.retry_payload = ""
         if !s.sending_files.is_empty() {
-            s.error = "Could not send the attachments. Your draft is still here. Check the files and retry."
+            // The answer can repeat what was sent.
+            let why = if message.contains("base64") { "Check the files and retry." } else { shorten(message,300) }
+            s.error = "Could not send the attachments. Your draft is still here. $why"
             return
         }
     }

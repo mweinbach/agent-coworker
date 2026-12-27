@@ -132,6 +132,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `office_tools/` | `office_tools` | `crates/cowork-tools/` | Built-in Word, Excel, PowerPoint, OpenDocument, previews and export |
 | `macro_tools/` | `macro_tools` | `crates/cowork-tools/` | Workbook VBA inspection, editing, forms and approved execution |
 | `mcp_tools/` | `mcp_tools` | `crates/cowork-tools/` | Tool discovery, policy, consent and per-turn routing over the existing MCP client |
+| `model_pictures/` | `model_pictures` | none | Pictures in a type and size every provider takes: turned upright, shrunk, GIF, BMP and TIFF as PNG |
 | `program_tools/` | `program_tools` | `crates/cowork-tools/` | Code mode, waiting, tool lookup, deferred calls and VM suspension |
 | `interactive_tools/` | `interactive_tools` | `crates/cowork-tools/` | Questions, todos, skills, discovery and prompts |
 | `html_preview/` | `html_preview` | `crates/cowork-server/` | Draws a page out of sight with macOS's WebKit, in a process of its own |

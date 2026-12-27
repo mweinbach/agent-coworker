@@ -1,7 +1,7 @@
 namespace file_tools
 
 const READ_BYTES: u64 = 64 * 1024
-priv const INLINE_LIMIT: u64 = 25 * 1024 * 1024
+priv const INLINE_LIMIT: u64 = 50 * 1024 * 1024
 
 priv fn media_type(ext: str) -> str {
     match ext {
@@ -9,6 +9,8 @@ priv fn media_type(ext: str) -> str {
         "jpg" | "jpeg" => "image/jpeg"
         "webp" => "image/webp"
         "gif" => "image/gif"
+        "bmp" => "image/bmp"
+        "tif" | "tiff" => "image/tiff"
         "mp3" => "audio/mpeg"
         "wav" => "audio/wav"
         "ogg" => "audio/ogg"
@@ -41,9 +43,12 @@ needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error
     if !mime.starts_with("image/") || !ctx.supports_images {
         return .Text("Cannot read $name as text ($mime). This file is binary media (image, audio, or video). The read tool does not return audio or video bytes because large tool results can exceed provider response limits. If the file was attached to the turn, use the already-attached media content; otherwise use a dedicated transcription or extraction workflow and write large output to a workspace file.")
     }
-    if size > INLINE_LIMIT { fail tool_core.error("File too large to send inline (max 25MB)") }
+    if size > INLINE_LIMIT { fail tool_core.error("File too large to send inline (max 50MB)") }
     let bytes = tool_files.read_bytes(ctx, path, INLINE_LIMIT)?
-    .Content([.Text { text: "Image file: $name" }, tool_core.image(mime, std.enc.base64_str(bytes, .Standard))])
+    let .Some(picture) = model_pictures.fit(bytes, model_pictures.MAX_BYTES) else {
+        return .Text("Cannot read $name: it is damaged, or not a picture of a kind that can be read ($size bytes).")
+    }
+    .Content([.Text { text: "Image file: $name" }, tool_core.image(picture.mime, std.enc.base64_str(picture.bytes, .Standard))])
 }
 
 priv fn directory_hint(name: str, file: str) -> str {

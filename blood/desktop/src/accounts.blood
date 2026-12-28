@@ -34,7 +34,7 @@ fn State.signin_methods(mut s: State, event: std.json.Value) {
                     }
                     let title = shorten(string(x,"label"),80)
                     form.push(FormItem {
-                        required: get(x,"required").as_bool() ?? true, label: if title == "" { name.clone() } else { title }, id: name,
+                        required: get(x,"required").as_bool() ?? false, label: if title == "" { name.clone() } else { title }, id: name,
                         secret: get(x,"secret").as_bool() ?? (string(x,"kind") == "password"), hint: shorten(string(x,"placeholder"),120),
                     })
                 } else { true }

@@ -209,6 +209,20 @@ fn State.start_turn(mut s: State) {
     if !s.sent_refs.is_empty() { body.push("references",get(args,"references")) }
     if !s.sending_tools { body.push("tools",loose.text("none")) }
     let thread = s.active.clone()
+    if s.command_to_send() is .Some(call) {
+        let run = std.json.object()
+        run.push("threadId",loose.text(thread))
+        run.push("name",loose.text(call.name))
+        if call.arguments != "" { run.push("arguments",loose.text(call.arguments)) }
+        run.push("clientMessageId",loose.text(s.retry_id))
+        s.waiting = s.issue("command/execute",run.finish(),thread,"")
+        // The answer is that of a turn, and so is everything after it.
+        if s.waiting && s.pending.remove("desktop-${s.serial}") is .Some(sent) {
+            sent.method = "turn/start"
+            s.pending.insert("desktop-${s.serial}",move sent)
+        }
+        return
+    }
     s.waiting = s.issue("turn/start",body.finish(),thread,"")
 }
 
@@ -323,6 +337,7 @@ fn State.take_frame(mut s: State, move frame: protocol.Incoming) {
 priv fn file_reason(message: str) -> str { if message.contains("base64") { "Check the files and try again." } else { shorten(message,300) } }
 
 fn State.failed(mut s: State, p: Pending, message: str) {
+    if p.method == COMMANDS { return }
     if p.method == PATCH_METHOD { s.sheet_unanswered(p.value,message); return }
     if is_slides_rpc(p) { s.slides_failed(p,message); return }
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,.Null); return }
@@ -419,6 +434,7 @@ priv fn State.chat_unreadable(mut s: State) {
 
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if p.method == PATCH_METHOD { s.sheet_saved(p,v); return }
+    if p.method == COMMANDS { s.extensions.commands = .Some(commands_in(v)); return }
     if is_slides_rpc(p) { s.slides_result(p,v); return }
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
     if is_chat_change(p) { s.chat_change_reply(p,.None); return }

@@ -526,7 +526,8 @@ fn State.act(mut s: State, move msg: Msg) {
                 s.draft.set(shorten(s.draft.value,MAX_DRAFT_BYTES - s.previous_lines.len() - s.following_lines.len()))
             }
             let _ = s.rewrap()
-            if !s.has_draft_lines() && s.draft.value == "@" && s.extensions.skills.is_empty() && s.tools { s.read_extensions() }
+            if !s.has_draft_lines() && s.draft.value is "@" | "/" && s.extensions.skills.is_empty() && s.tools { s.read_extensions() }
+            if !s.has_draft_lines() && s.draft.value == "/" { s.read_commands() }
         }
         .Text { input, value } => {
             let value = if input == .Path { value.clone() } else { shorten(value,4096) }

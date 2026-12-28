@@ -270,3 +270,15 @@ fn Extensions.restore_improvement(x: Extensions, name: str) -> protocol.SkillImp
     config.write_text_atomic(x.improvement_state_path(),out.encode(),.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail extension_error("Could not retire the backup record.") }
     x.improvement_status()?
 }
+
+/// The skills that are switched on. A folder that can't be read has none, and the other commands still work.
+fn skill_commands(home: harness.Home) -> Vec<harness.SkillCommand> needs { harness.Disk, tool_files.FileSys } {
+    let .Ok(cfg) = try extension_config(home) else { return [] }
+    let found = provide { tool_core.NoHost } { try interactive_tools.discover_skills_for_config(cfg) }
+    let .Ok(all) = found else { return [] }
+    let out: Vec<harness.SkillCommand> = []
+    for key in all.keys_cloned() {
+        if all.get_view(key) is .Some(s) && s.enabled { out.push(harness.SkillCommand { name: s.name.clone(), description: s.description.clone() }) }
+    }
+    out
+}

@@ -163,7 +163,9 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let held = hold_signals()
     defer release_signals(move held)
     let env = launcher_env()
-    let user_env = runtime_core.user_env(std.sys.Env.snapshot())
+    let inherited = std.sys.Env.snapshot()
+    let user_env = runtime_core.user_env(inherited)
+    let aws = computer_aws(inherited, user_env)
     sandbox.guard_server()
     let .Some(raw_base) = env.get("COWORK_HOME_OVERRIDE") else {
         std.sys.Stdio.eprintln("Set COWORK_HOME_OVERRIDE to a separate development home.")
@@ -214,7 +216,12 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         // No provider and no provider settings. This is for the runtime and the facts about models.
         home.profile = .Some(harness.Profile { runtime_updates: true })
     }
-    let finder: Option<AgentFinder> = if args.allow_downloads { agent_finder(roots,dirs.root,version) } else { .None }
+    if home.profile is .Some(known) {
+        let profile = known.clone()
+        profile.aws = move aws
+        home.profile = .Some(move profile)
+    }
+    let finder: Option<AgentFinder> = if args.allow_downloads { agent_finder(roots,dirs.root,version,home.user_env) } else { .None }
     dirs.create() catch {
         _ => {
             std.sys.Stdio.eprintln(harness.trouble(home) ?? "Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you.")
@@ -262,7 +269,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
                 provide { KeptProviderLogins(installer_template()) } {
                     provide { providers.KeptCodexServers, tools.NoWorkflow,
                         agent_tools.NoAgents, agent_tools.NoThreads, html_preview.Offscreen(program, html_preview.helper_env(std.sys.Env.snapshot())), office_tools.NoAccess } {
-                        let base = runtimes.Setup.of_host(listen.home.root, runtime_env(env))
+                        let base = runtimes.Setup.of_host(listen.home.root, with_proxies(runtime_env(env),listen.home.user_env))
                         if args.allow_downloads { base.env = with_downloads(base.env) }
                         provide { ManagedResources(base,env,finder) } {
                             provide { KeptAgents } {

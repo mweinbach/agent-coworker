@@ -158,6 +158,7 @@ priv fn try_until_done<T: std.Portable>(
                 if is_cancelled() { fail CallError.aborted() }
                 if gate.open || n >= policy.max_attempts || !e.can_retry() { fail e }
                 let wait = retry_delay_ms(policy, n, asked_delay_ms(e, policy.max_retry_delay_ms)?, random_unit())
+                StreamOutput.send(.Retrying { why: e.clone(), wait_ms: wait })
                 std.tasks.sleep(std.time.millis(std.num.min(wait, MAX_SLEEP_MS).to_i64())) catch { std.tasks.Cancelled { .. } => fail CallError.aborted() }
             }
         }
@@ -171,16 +172,15 @@ pub fn is_cancelled() -> bool needs { std.tasks.Tasks } {
 }
 
 /// How long the provider asked us to wait, from `retry-after-ms` or `retry-after`, which has seconds or a
-/// date. Fails if that is longer than `most`.
+/// date. Fails with `e` itself if that is longer than `most`.
 fn asked_delay_ms(e: CallError, most: u64) -> Option<u64> needs { std.sys.Clock } fails { CallError } {
-    let .Some(ms) = asked_ms(e.headers) else { return .None }
-    if most > 0 && ms > most {
-        fail CallError { message: "Server requested ${seconds_up(ms)}s retry delay (max: ${seconds_up(most)}s). ${e.message}" }
-    }
+    let .Some(ms) = e.asked_ms() else { return .None }
+    if most > 0 && ms > most { fail e.clone() }
     .Some(ms)
 }
 
-priv fn seconds_up(ms: u64) -> u64 { ms / 1_000 + if ms % 1_000 > 0 { 1 } else { 0 } }
+/// How long the provider asked to be left alone, if it did.
+pub fn CallError.asked_ms(e: CallError) -> Option<u64> needs { std.sys.Clock } { asked_ms(e.headers) }
 
 priv fn asked_ms(headers: Map<str, str>) -> Option<u64> needs { std.sys.Clock } {
     if amount(headers.get_cloned("retry-after-ms") ?? "") is .Some(ms) { return .Some(whole_ms(ms)) }

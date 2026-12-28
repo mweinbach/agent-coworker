@@ -23,14 +23,26 @@ fn State.draft_marks(s: State) -> Option<(u64,u64)> {
 fn draft_mark(s: State, mut v: ui.View<Msg>, at: u64, line: str, left: f32) {
     let .Some((from,to)) = s.draft_marks() else { return }
     if to <= at || from > at+line.len() { return }
-    let face = font(15.0,0)
     let words = shorten(line,400)
+    let face = font(15.0,face_for(words,0))
     let a = words.floor_char_boundary(std.num.min(words.len(),from-std.num.min(from,at)))
     let b = words.floor_char_boundary(std.num.min(words.len(),to-at))
     let x = v.measure_text(words[..a],face)
+    let end = v.measure_text(words[..b],face)
+    if has_rtl(words) {
+        // The first letter that is selected can be on the right.
+        let (letters,places) = turned_places(mut v,words,face)
+        let any = false
+        for k in 0..letters.len() {
+            if letters[k] < a || letters[k] > b { continue }
+            x = if any { std.num.min(x,places[k]) } else { places[k] }
+            end = if any { std.num.max(end,places[k]) } else { places[k] }
+            any = true
+        }
+    }
     // The end of a line is selected too, which an empty line shows.
     let more: f32 = if to > at+line.len() { 5.0 } else { 0.0 }
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left+x,2.0,v.measure_text(words[..b],face)-x+more,DRAFT_LINE-4.0), fill: FIELD_MARK })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left+x,2.0,end-x+more,DRAFT_LINE-4.0), fill: FIELD_MARK })
 }
 
 fn draft_field(w: ui.Scene<Msg>) -> Option<ui.Id> {
@@ -102,7 +114,9 @@ fn State.answer_draft(mut s: State, mut w: ui.Scene<Msg>) {
     if n >= starts.len() { return }
     let at = starts[n]
     let line = body[at..draft_end(body,starts,n)].clone()
-    let k = letter_at(mut w.draft,shorten(line,400),font(15.0,0),x)
+    let words = shorten(line,400)
+    let face = font(15.0,face_for(words,0))
+    let k = if has_rtl(words) { nearest_place(turned_places(mut w.draft,words,face),x) } else { letter_at(mut w.draft,words,face,x) }
     if !w.draft.has_pending_measure() { s.marks.answer = .Some(at+line.floor_char_boundary(std.num.min(k,line.len()))) }
 }
 

@@ -59,10 +59,9 @@ priv fn Collected.last_words(mut state: Collected, stop: Stop) needs { Delivery 
 /// Why a turn ended without the model's own last answer.
 struct Stop { message: str, code: str = "validation_failed" }
 
-/// What the provider said, without anything that looks like a key.
-fn Stop.of_call(e: inference.CallError) -> Stop {
-    let (said,_) = clip_text(runtime_core.redact_secrets(e.message.trim()),2000)
-    Stop { message: if said == "" { "The provider failed without saying why." } else { said }, code: "provider_error" }
+/// What went wrong at the provider and what to do about it, without anything that looks like a key.
+fn Stop.of_call(e: inference.CallError, spec: config_core.ProviderSpec, model: str) -> Stop needs { std.sys.Clock } {
+    Stop { message: provider_problem(e,spec,model,e.asked_ms()), code: "provider_error" }
 }
 
 fn Stop.of_fault(f: protocol.Fault) -> Stop {
@@ -110,11 +109,16 @@ priv fn tell(sink: std.sync.Shared<std.sync.Mutex<Collected>>, notices: Vec<prot
 
 priv fn dispose(move sink: std.sync.Shared<std.sync.Mutex<Collected>>) { std.sync.Shared.release_mutex(move sink) }
 
-priv layer Events(move saved: std.sync.Shared<std.sync.Mutex<Collected>>): inference.StreamOutput needs { Delivery } {
+priv layer Events(move saved: std.sync.Shared<std.sync.Mutex<Collected>>, move provider: str): inference.StreamOutput needs { Delivery } {
     defer dispose(move saved)
     fn send(event: inference.StreamEvent) {
         saved.with_mutex { mut s =>
             if s.remaining == 0 { return }
+            if event is .Retrying { why, wait_ms } {
+                let notices = s.project.note(retry_line(why,provider,wait_ms))
+                s.emit(notices)
+                return
+            }
             s.observe(event)
         }
     }
@@ -292,7 +296,8 @@ priv fn converse(
         if state.refused_search || state.refused_code {
             request = request.without_refused(inference.RefusedTools { search: state.refused_search, code: state.refused_code })
         }
-        let answer = provide { Events(sink.share()), Bridge(turn,ctx,j.no_tools), Steered(home,j,sink,heard) } {
+        let provider = spec.display_name.clone()
+        let answer = provide { Events(sink.share(),move provider), Bridge(turn,ctx,j.no_tools), Steered(home,j,sink,heard) } {
             try providers.step(spec, request, plan.catalog, model_http.ProxySettings.none(), mut aws, auth.programs)
         }
         add_taken(mut budget,mut messages,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
@@ -300,7 +305,7 @@ priv fn converse(
             state.continuation = .None
             continue
         }
-        if answer is .Err(e) { stop = .Some(Stop.of_call(e)); break }
+        if answer is .Err(e) { stop = .Some(Stop.of_call(e,spec,at.model)); break }
         let .Ok(step) = answer else { break }
         stats.accept(j,plan,step,sink)
         sink.with_mutex { mut state =>

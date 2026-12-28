@@ -166,7 +166,10 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         std.sys.Stdio.eprintln("Set COWORK_HOME_OVERRIDE to a separate development home.")
         return 2
     }
-    if raw_base.trim().is_empty() || !std.path.is_abs(raw_base) { return 2 }
+    if raw_base.trim().is_empty() || !std.path.is_abs(raw_base) {
+        std.sys.Stdio.eprintln("The data folder must be a full path, but COWORK_HOME_OVERRIDE is \"$raw_base\".")
+        return 2
+    }
     let base = config.canonicalize_physical(raw_base)
     let .Some(roots) = launch_roots(args, base) else {
         std.sys.Stdio.eprintln("Use existing workspace folders and a separate development home.")
@@ -174,11 +177,19 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     }
     let token = env.get("COWORK_BROWSER_ACCESS_TOKEN") ?? ""
     token = token.trim()
-    if token == "" { token = fresh_token() ?? return 1 }
+    if token == "" {
+        token = fresh_token() ?? {
+            std.sys.Stdio.eprintln("This computer has no random numbers for an access token.")
+            return 1
+        }
+    }
     if !valid_token(token) { std.sys.Stdio.eprintln("Invalid browser access token."); return 2 }
     let workspace = roots.primary.path
     let dirs = config.CoworkPaths.of_home(base)
-    if config.canonicalize(dirs.root) != dirs.root { return 2 }
+    if config.canonicalize(dirs.root) != dirs.root {
+        std.sys.Stdio.eprintln("The data folder ${dirs.root} is a link to another place. Put a real folder there.")
+        return 2
+    }
     let version = env.get("COWORK_VERSION") ?? "0.1.0"
     let home = harness.Home { endpoint: local_endpoint(env.get("OPENAI_BASE_URL")), sandboxed_writes: args.yolo, root: dirs.root.clone(), cwd: workspace.clone(), provider: .Openai, model: "gpt-5.4" }
     let spelling = config.absolute(args.cwd)
@@ -200,14 +211,19 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         home.profile = .Some(harness.Profile { runtime_updates: true })
     }
     let finder: Option<AgentFinder> = if args.allow_downloads { agent_finder(roots,dirs.root,version) } else { .None }
-    dirs.create() ?? return 1
+    dirs.create() catch {
+        _ => {
+            std.sys.Stdio.eprintln("Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you.")
+            return 1
+        }
+    }
     // Recovery changes session revisions. A second server cannot declare the first one's
     // live work interrupted. SQLite releases this lock even on an abrupt process exit.
     // A supervisor can launch the replacement immediately after closing stdin. Allow
     // the old socket pool to drain, still requiring exclusive ownership before recovery.
     let owner = config.FileLock.acquire(home.root,config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 750 }) catch {
-        config.Error.LockTimeout { .. } => { std.sys.Stdio.eprintln("This development home is already in use."); return 1 }
-        _ => { std.sys.Stdio.eprintln("Could not lock the development home."); return 1 }
+        config.Error.LockTimeout { .. } => { std.sys.Stdio.eprintln("Another Cowork is already open with the same data. Close it, then try again."); return 1 }
+        _ => { std.sys.Stdio.eprintln("Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you."); return 1 }
     }
     defer config.FileLock.release(move owner)
     // Without them the agent still works, only without the skills that come with it.
@@ -218,7 +234,12 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     if unclosed != 0 { std.sys.Stdio.eprintln("Could not close the last turn of ${unclosed} saved chats.") }
     let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: roots.projects.clone() })
     defer std.sync.Shared.release_mutex(move peers)
-    let server = model_http.Loopback.open_on(args.host,args.port) ?? return 1
+    let server = model_http.Loopback.open_on(args.host,args.port) catch {
+        e => {
+            std.sys.Stdio.eprintln(if args.port == 0 { e.message } else { "Port ${args.port} can't be opened. Another program may use it. ${e.message}" })
+            return 1
+        }
+    }
     defer model_http.Loopback.close(move server)
     let url = "ws://127.0.0.1:${server.port}/ws"
     let listen = Listener {

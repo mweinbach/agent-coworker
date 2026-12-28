@@ -284,6 +284,29 @@ test "a button that is held for a moment is still clicked" {
     assert r.s.screen == .Settings
 }
 
+test "words from right to left and without spaces are copied as they are read" {
+    let hebrew = "שלום עולם, זה טקסט עם מילה מודגשת ו-English words באמצע. עוד קצת טקסט כדי שהשורה תישבר לשתי שורות לפחות ונראה איך זה נראה כאן. עוד קצת טקסט כדי שהשורה סוף."
+    let chinese = "English first 中文混合在一起的一个很长的段落没有空格，所以要看看它会不会把整个中文部分推到下一行去而留下一个很短的第一行。中文混合在一起的一个很长的段落没有空格终。"
+    for (rtl,text) in [(true,hebrew),(false,chinese)] {
+        let s = State { ready_once: true, active: "a" }
+        s.feed.record("t","q",.User,"You","A question here","",true)
+        s.feed.record("t","r",.Agent,"Cowork",text.replace("מודגשת","**מודגשת**").replace("所以","**所以**"),"",true)
+        s.feed.settle()
+        let r = mark_rig(move s)
+        r.settle()
+        let (first,_) = r.find(if rtl { "שלום" } else { "English" })
+        let (last,_) = r.find(if rtl { "סוף" } else { "终" })
+        assert last.y > first.y+10.0
+        // A text from right to left begins at the right side of its box.
+        let (left,right) = ((first.x-6.0,first.y+10.0),(first.x+first.w+6.0,first.y+10.0))
+        let end = if rtl { (last.x-6.0,last.y+10.0) } else { (last.x+last.w+6.0,last.y+10.0) }
+        r.drag(if rtl { right } else { left },end)
+        r.input([.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }])
+        let copied = r.s.copy_request.clone() ?? "nothing"
+        assert copied == text
+    }
+}
+
 test "words typed right after the palette or a question opens go to its field" {
     let r = mark_rig(fixture("chat-demo"))
     r.settle()

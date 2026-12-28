@@ -105,16 +105,18 @@ fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
             .CodexCli => "Cowork uses the Codex installed on this computer. It may launch it to check status, sign in at your request and run your chats."
             .AntigravityAcp => "Cowork uses the Antigravity installed on this computer, or downloads it from Google before the first message. It may launch it to check status and run your chats."
             .Lmstudio => "Cowork may check the LM Studio server on this computer and use local models for chats."
-            _ => "Cowork may use this provider in the projects you open. Models may incur charges when you send a message."
+            _ => "Cowork can use it in the projects you open. The provider may charge you for the messages you send."
         }
         paragraph(mut v,"access",detail,p.dim)
-        paragraph(mut v,"duration","This restarts the workspace server. Your choice stays until you disconnect it. No message will be sent.",p.dim,13.0)
+        paragraph(mut v,"duration","The workspace server restarts now. No message is sent. You can disconnect it again in Settings.",p.dim,13.0)
         if account_access(id) && !s.setup_models.grants.settings {
-            paragraph(mut v,"accounts","Also allow Cowork to manage provider sign-in for the local desktop profile.",p.dim,13.0)
+            paragraph(mut v,"accounts","This also lets Cowork handle signing in to providers on this computer.",p.dim,13.0)
         }
-        action(mut v,p,"confirm","Allow",.Primary,.SetupModel(.Allow))
-        if needs_client { action(mut v,p,"pick","Choose the program myself…",.Soft,.SetupModel(.PickProgram)) }
-        action(mut v,p,"cancel","Cancel",.Soft,.SetupModel(.CancelRequest))
+        v.row("choices",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            action(mut v,p,"confirm","Allow",.Primary,.SetupModel(.Allow))
+            if needs_client { action(mut v,p,"pick","Choose the program myself…",.Soft,.SetupModel(.PickProgram)) }
+            action(mut v,p,"cancel","Cancel",.Quiet,.SetupModel(.CancelRequest))
+        }
         return
     }
     paragraph(mut v,"access-info","Review how Cowork can use $title.",p.dim,13.0)

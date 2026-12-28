@@ -95,11 +95,14 @@ priv fn import_choices(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
                 import_check(mut v,p,row,can,j)
                 badge(mut v,p,"from",if row.imported { "Imported" } else { import_name(row.source) })
             }
-            page_text(mut v,"details",row.details,p.dim)
-            if row.warning != "" && !row.imported { page_text(mut v,"warning",row.warning,p.dim) }
+            // Below the title, not below the box.
+            v.col("more",ui.Box { gap: 2.0, pad: ui.Insets { left: 30.0 } }) { mut v =>
+                paragraph(mut v,"details",row.details,p.dim,13.0)
+                if row.warning != "" && !row.imported { paragraph(mut v,"warning",row.warning,p.warning,13.0) }
+            }
             if row.selected && !row.matched {
-                v.row("target",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    caption(mut v,"name","Destination workspace",p.dim,14.0,0,true)
+                v.row("target",ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 30.0 } }) { mut v =>
+                    caption(mut v,"name","Destination workspace",p.dim,13.0,0,true)
                     let here = s.workspace_label()
                     choice_box(mut v,p,s,"import-target-$j","Destination workspace",if row.fallback { here.clone() } else { "Choose workspace…" },std.num.min(210.0,width/2.0)) {
                         [MenuItem { label: here.clone(), detail: s.root.clone(), msg: .ConversationImport(.Destination(j)), checked: row.fallback, disabled: !can }]
@@ -114,7 +117,7 @@ priv fn import_choices(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
 /// The box of a chat, with its title and the folder it came from.
 priv fn import_check(mut v: ui.View<Msg>, p: Paint, row: ImportRow, can: bool, j: u64) {
     let on = can && !row.imported
-    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0, hover_bg: if on { .Some(p.hover) } else { .None }, opacity: if row.imported { 0.4 } else { 1.0 } })
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0, hover_bg: if on { .Some(p.hover) } else { .None }, opacity: if row.imported { 0.6 } else { 1.0 } })
     v.row("check",ui.Box { w: .Fill, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0,4.0) }) { mut v =>
         if on { v.on_click(.ConversationImport(.Toggle(j))); v.describe(if row.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"") }
         tick(mut v,p,row.selected)

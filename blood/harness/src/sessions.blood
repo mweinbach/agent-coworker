@@ -162,14 +162,12 @@ pub fn route(home: Home, request: protocol.Request) -> protocol.Reply needs { Di
         }
         .SessionTitleSet(p) => {
             let row = require(mut db, home, p.thread_id)?
-            if running(row.data) { fail invalid("Finish the current turn before renaming this session.") }
-            if p.title.trim() == "" { fail invalid("A title is required.") }
-            row.data.title = p.title.trim()
-            row.data.title_source = .Manual
-            row.data.updated_at = config.now_iso()
-            let save = storage.SessionChange { session_id: p.thread_id.clone(), event_type: "session_title", data: row.data.clone() }
-            if (db.save_session(save, .Some(row.revision)) catch { _ => fail busy() }).is_none() { fail busy() }
-            .SessionTitleSet(protocol.SessionTitleSetResult { event: protocol.SessionInfoNotice { title: row.data.title.clone() } })
+            let title = std.text.join(words_of(p.title)," ")
+            if title == "" { fail invalid("A title is required.") }
+            if title.len() > 4096 { fail invalid("This title is too long.") }
+            let name = storage.SessionTitle { title, source: .Manual }
+            if !(db.rename_session(row.session_id,name) catch { _ => fail busy() }) { fail busy() }
+            .SessionTitleSet(protocol.SessionTitleSetResult { event: protocol.SessionInfoNotice { title: name.title.clone() } })
         }
         _ => fail protocol.Fault.new(protocol.error_codes.METHOD_NOT_FOUND, "This method is not implemented by the Blood server yet.")
     }

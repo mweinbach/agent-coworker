@@ -85,7 +85,7 @@ pub struct SavedSession { pub revision: u64, pub data: SessionData }
 /// Saves a session and returns its new revision, or none if it or its parent was deleted.
 ///
 /// With `expected_revision` it fails with `Conflict` if another writer saved in between. Use 0 for a
-/// session that must be new.
+/// session that must be new. Such a save keeps the name that the session has, see [[SessionDb.rename_session]].
 pub fn SessionDb.save_session(mut db: SessionDb, change: SessionChange, expected_revision: Option<u64>) -> Option<u64> needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
@@ -93,6 +93,37 @@ pub fn SessionDb.save_session(mut db: SessionDb, change: SessionChange, expected
         if was_deleted(mut tx, change.session_id, change.data.parent_session_id)? { return .None }
         .Some(save_change(mut tx, change, change.data, expected_revision)?)
     })?
+}
+
+/// A chat's name, where it comes from, and the model that found it.
+pub struct SessionTitle { pub title: str, pub source: protocol.TitleSource, pub model: Option<str> = .None }
+
+/// Names a session and returns whether it did. With `instead_of` it only replaces a name of that kind.
+///
+/// The name isn't part of what a revision counts. A turn that is under way can still save, and its save keeps this name.
+pub fn SessionDb.rename_session(
+    mut db: SessionDb, session_id: str, name: SessionTitle, instead_of: Option<protocol.TitleSource> = .None,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    db.write("persist_session_mutation", |mut tx: bsqlite.Database| -> bool {
+        let old = tx.query_params("SELECT title_source FROM sessions WHERE session_id = ?1", [text(session_id)])?
+        if old.is_empty() { return false }
+        let source = word_in<protocol.TitleSource>(old, 0, "title_source") ?? .Default
+        if instead_of is .Some(wanted) && source != wanted { return false }
+        let _ = tx.exec_params(
+            "UPDATE sessions SET title = ?2, title_source = ?3, title_model = ?4 WHERE session_id = ?1",
+            [text(session_id), text(name.title), text(word_of<protocol.TitleSource>(name.source)), maybe_text(name.model)],
+        )?
+        true
+    })?
+}
+
+/// The name that a save must keep. The first name of a chat comes with a save.
+priv fn stored_title(mut tx: bsqlite.Database, session_id: str) -> Option<SessionTitle> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT title, title_source, title_model FROM sessions WHERE session_id = ?1", [text(session_id)])?
+    if rows.is_empty() { return .None }
+    let source = word_in<protocol.TitleSource>(rows, 0, "title_source") ?? .Default
+    if source == .Default { return .None }
+    .Some(SessionTitle { title: text_in(rows, 0, "title") ?? "", source, model: text_in(rows, 0, "title_model") })
 }
 
 /// Saves a session after `adjust` has compared it with the stored one, in the same transaction. Use it
@@ -159,7 +190,15 @@ priv fn save_change(
         fail Error.Conflict { message: "Session ${id} changed in another writer. Reload the thread and retry." }
     }
     let revision = current + 1
-    write_session(mut tx, id, data, revision)?
+    let kept: Option<SessionTitle> = .None
+    if expected_revision is .Some(n) && n > 0 { kept = stored_title(mut tx, id)? }
+    if kept is .Some(name) {
+        let named = data.clone()
+        named.title = name.title.clone()
+        named.title_source = name.source
+        named.title_model = name.model.clone()
+        write_session(mut tx, id, named, revision)?
+    } else { write_session(mut tx, id, data, revision)? }
     add_event(mut tx, id, revision, change.event_ts ?? data.updated_at, change.direction, change.event_type,
         change.payload ?? std.json.object().finish())?
     if !change.journal.is_empty() {

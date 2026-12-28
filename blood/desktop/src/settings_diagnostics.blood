@@ -57,13 +57,13 @@ fn diagnostics_page(s: State, mut v: ui.View<Msg>, p: Paint) {
             page_text(mut v,"title","Bundle actions",p.text)
             page_text(mut v,"about","Export a redacted diagnostics report excluding prompts, completions, file contents, and credentials.",p.dim)
         }
-        let buttons: Vec<(str,str,Tone,bool,Msg)> = [("archive-restore","Create Diagnostics Bundle",.Primary,true,.Set(.MakeReport)),("save","Save a copy…",.Soft,true,.ExportDiagnostics),("folder","Open Logs Folder",.Soft,true,.Set(.OpenLogs))]
-        if r.path != "" { buttons.push(("","Reveal Bundle",.Soft,true,.Set(.ShowReport))) }
+        let buttons: Vec<(str,str,Tone,bool,Msg)> = [("archive-restore","Create diagnostics bundle",.Primary,true,.Set(.MakeReport)),("save","Save a copy…",.Soft,true,.ExportDiagnostics),("folder","Open logs folder",.Soft,true,.Set(.OpenLogs))]
+        if r.path != "" { buttons.push(("","Reveal bundle",.Soft,true,.Set(.ShowReport))) }
         buttons.push(("refresh-ccw","Refresh diagnostics",.Soft,open,.Set(.ReadServer)))
-        buttons.push(("","Copy Diagnostic Summary",.Soft,true,.Set(.CopySummary)))
+        buttons.push(("","Copy diagnostic summary",.Soft,true,.Set(.CopySummary)))
         button_flow(mut v,p,"buttons",buttons,page_width(v))
     }
-    setting(mut v,p,"last",Setting { title: "Last bundle", about: if r.path == "" { "No bundle recorded in this session. Use Create Diagnostics Bundle above." } else { r.path.clone() }, meta: r.note.clone() }) { mut v => nothing(mut v) }
+    setting(mut v,p,"last",Setting { title: "Last bundle", about: if r.path == "" { "No bundle recorded in this session. Create one above." } else { r.path.clone() }, meta: r.note.clone() }) { mut v => nothing(mut v) }
     setting(mut v,p,"server",Setting { title: "Server runtime telemetry", about: if r.server == "" { NO_HEALTH } else { r.server.clone() } }) { mut v =>
         badge(mut v,p,"loaded",if r.server == "" { "Not loaded" } else { "Loaded" },if r.server == "" { .Plain } else { .Good })
     }

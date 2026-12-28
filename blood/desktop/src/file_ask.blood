@@ -24,7 +24,8 @@ struct FileAsk {
 enum AskAction { Type(ui.FieldChange), Send }
 
 /// What the user points at: a place, the words there, and the paragraph that they are in, as the same words can be in many.
-struct AskPlace { at: str = "", words: str = "", around: str = "" }
+/// `shown` is `at` without the numbers that only the assistant needs.
+struct AskPlace { at: str = "", words: str = "", shown: str = "", around: str = "" }
 
 priv const MAX_ASK_AROUND: u64 = 2_000
 
@@ -141,9 +142,12 @@ fn State.ask_place(s: State) -> AskPlace {
         let d: view Slides = s.slides
         if !d.has_slide() { return out }
         out.at = "Slide ${d.index()+1}"
-        let names: Vec<str> = []
-        if d.view is .Some(shown) { for shape in shown.shapes { if d.selected.contains(shape.id) { names.push("${if shape.name == "" { shape.kind } else { shape.name }} (id ${shape.id})") } } }
-        if !names.is_empty() { out.at.push(", ${std.text.join(names,", ")}") }
+        out.shown = out.at.clone()
+        if d.view is .Some(shown) { for shape in shown.shapes { if d.selected.contains(shape.id) {
+            let name = if shape.name == "" { shape.kind.clone() } else { shape.name.clone() }
+            out.at.push(", $name (id ${shape.id})")
+            out.shown.push(", $name")
+        } } }
         return out
     }
     if s.sheet.is_open() {
@@ -184,7 +188,7 @@ fn State.ask_place(s: State) -> AskPlace {
 }
 
 fn AskPlace.label(a: AskPlace) -> str {
-    if a.words == "" { return a.at.clone() }
+    if a.words == "" { return if a.shown == "" { a.at.clone() } else { a.shown.clone() } }
     let words = std.text.char_count(a.words)
     let chosen = if words == 1 { "1 character selected" } else { "$words characters selected" }
     if a.at == "" { chosen } else { "${a.at}, $chosen" }

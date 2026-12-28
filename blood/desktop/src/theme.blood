@@ -230,7 +230,7 @@ fn divider(mut v: ui.View<Msg>, p: Paint) {
 fn nav(mut v: ui.View<Msg>, p: Paint, key: str, label: str, chosen: bool, move msg: Msg) {
     let style = v.style(ui.Style {
         bg: .Some(if chosen { p.select } else { ui.Color.clear() }),
-        hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text),
+        hover_bg: .Some(if chosen { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), color: .Some(p.text),
         font: font(14.0,0), text_align: .Some(.Left), radius: 8.0,
         pad: ui.Insets.xy(10.0, 0.0), text_trim: .Cap,
     })
@@ -241,7 +241,7 @@ fn nav(mut v: ui.View<Msg>, p: Paint, key: str, label: str, chosen: bool, move m
 fn nav_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chosen: bool, move msg: Msg, after: str = "") {
     let style = v.style(ui.Style {
         bg: .Some(if chosen { p.select } else { ui.Color.clear() }),
-        hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0,
+        hover_bg: .Some(if chosen { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0,
     })
     v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         v.on_click(move msg)
@@ -264,6 +264,11 @@ fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
         .Border => (p.bg,p.text)
         .Soft => (p.soft,p.text)
     }
+}
+
+/// The same while the button does nothing. Its words stay readable on every surface.
+fn off_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
+    (if tone is .Primary | .Danger | .Soft { p.soft } else { tone_colors(p,tone).0 },p.tint(p.faint,0.7))
 }
 
 @derive(Copy,Eq)
@@ -293,8 +298,8 @@ fn action(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, move 
 
 /// The same button while it does nothing.
 fn action_off(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone = .Primary) {
-    let (bg,fg) = tone_colors(p,tone)
-    let style = v.style(ui.Style { bg: .Some(bg), radius: 8.0, opacity: 0.45 })
+    let (bg,fg) = off_colors(p,tone)
+    let style = v.style(ui.Style { bg: .Some(bg), radius: 8.0 })
     v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v => caption(mut v,"label",label,fg,14.0,1,false) }
     v.describe(ui.DISABLED,"")
 }
@@ -316,7 +321,7 @@ fn action_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, t
 fn glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg) {
     let style = v.style(ui.Style {
         bg: .Some(if on { p.select } else { ui.Color.clear() }),
-        hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0,
+        hover_bg: .Some(if on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0,
         font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
     v.stack(key,ui.Box.fixed(CONTROL,CONTROL)) { mut v =>

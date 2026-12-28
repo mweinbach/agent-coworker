@@ -486,7 +486,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .SaveReport => { s.save_report(); dirty = true }
             .OpenLogs => { s.open_logs(); dirty = true }
             .Reveal(path) => { s.reveal(path); dirty = true }
-            .OpenFile(path) => { s.open_outside(path); dirty = true }
+            .OpenFile(path,sure) => { s.open_outside(path,sure); dirty = true }
             .Trash(path) => { s.trash_file(path); dirty = true }
             .RenameFile(path,name) => { s.rename_file(path,name); dirty = true }
         }

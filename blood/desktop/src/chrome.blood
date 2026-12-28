@@ -84,7 +84,7 @@ enum ChromeAction {
     AsksOnly, Fold(str),
     Fork(str), Rename(str), RenameDone, RenameCancel,
     Change(str,ChangeKind,str), Remember(str),
-    Elsewhere(str,str), MoveProject(str,bool), Reveal(str), OpenOutside(str), AskTrash(str),
+    Elsewhere(str,str), MoveProject(str,bool), Reveal(str), OpenOutside(str), RunOutside(str), AskTrash(str),
     CloseToast(str), Undo(str),
     CloseSheet, Scope(Option<str>), FollowLink, AskDelete(str), AskSection(str), MakeSection, DropSection(str), ToTrash(str),
     Scale(i32), Command(str), OpenWindow(str), QuickWindow, Overview,
@@ -195,7 +195,8 @@ fn State.chrome_action(mut s: State, move action: ChromeAction) {
         .Elsewhere(path,id) => s.open_known(path,id)
         .MoveProject(path,down) => s.move_project(path,down)
         .Reveal(path) => s.effects.push(.Reveal(path))
-        .OpenOutside(path) => if allowed(s.root,path) { s.effects.push(.OpenFile(path)) }
+        .OpenOutside(path) => if allowed(s.root,path) { s.effects.push(.OpenFile(path,false)) }
+        .RunOutside(path) => { s.chrome.sheet = .None; if allowed(s.root,path) { s.effects.push(.OpenFile(path,true)) } }
         .AskTrash(path) => if allowed(s.root,path) && path != s.root { s.open_sheet(.Trash(path)) }
         .CloseToast(key) => s.close_toast(key)
         .CloseSheet => { s.chrome.sheet = .None; s.query.set("") }

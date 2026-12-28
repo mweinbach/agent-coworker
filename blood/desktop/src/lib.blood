@@ -512,7 +512,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }
             .Notify(chat) => {
                 if s.notify {
-                    if !post_alert(chat) { s.error = "Notifications are unavailable. Check desktop permissions."; dirty = true }
+                    if !post_alert(chat,mut s.chrome.alerts) { s.error = "Notifications are unavailable. Check desktop permissions."; dirty = true }
                 }
             }
             .SaveDiagnostics => { s.export_diagnostics(); dirty = true }

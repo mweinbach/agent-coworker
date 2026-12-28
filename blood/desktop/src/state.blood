@@ -105,6 +105,8 @@ struct State {
     live_pages: LivePages = LivePages {},
     /// The transcript of a helper beside the chat: one or none.
     helper: Vec<State> = [],
+    /// The server follows the thread of this helper, so its news belongs to what is read.
+    followed: bool = false,
     shots: Shots = Shots {},
     picker: Picker = Picker {},
     texture: ui.ImageId = ui.ImageId.none(),
@@ -182,6 +184,8 @@ struct Chat {
     archived: bool = false,
     unread: bool = false,
     attention: bool = false,
+    /// This window has an open question of it. The server's list doesn't count what a subagent asks.
+    asked: bool = false,
     /// The section it is in, or nothing.
     section: str = "",
     /// Seconds since 1970.

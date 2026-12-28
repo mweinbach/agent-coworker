@@ -11,6 +11,7 @@ enum Work {
     Generate { stamp: u64, run: LiveRun },
     Pictures { stamp: u64, jobs: Vec<PictureJob> },
     Take { stamp: u64, what: Dropped },
+    CopyIn(CopyIn),
 }
 
 enum WorkerInput { Job(Work), Pdf(PdfJob) }
@@ -24,14 +25,16 @@ enum Completion {
     Pictures { stamp: u64, drawn: Vec<Drawn> },
     TextPicture { place: str, shown: Option<ShownPicture> },
     Taken { stamp: u64, all: Vec<Taken> },
+    /// And what went wrong.
+    CopiedIn(CopyIn,str),
 }
 
 fn Completion.stamp(c: Completion) -> u64 {
-    match c { .Sheet { stamp, .. } | .Word { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } | .Pictures { stamp, .. } | .Taken { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } => 0 }
+    match c { .Sheet { stamp, .. } | .Word { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } | .Pictures { stamp, .. } | .Taken { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } | .CopiedIn(_,_) => 0 }
 }
 
 /// `letters` is a font for equations. The open PDF waits in `desks` between two connections, for the worker of the next one.
-fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, author: str, places: system_fonts.Places, desks: std.sync.Channel<PdfDesk>, move letters: Vec<u8>, progress: std.sync.Shared<office_files.Progress>) needs { std.sys.Clock, std.sys.Fs } {
+fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, author: str, places: system_fonts.Places, desks: std.sync.Channel<PdfDesk>, move letters: Vec<u8>, progress: std.sync.Shared<office_files.Progress>) needs { std.sys.Clock, std.sys.Fs, native_shell.Photos } {
     let fonts: Option<Vec<drawing_fonts.Installed>> = .None
     let desk = desks.try_recv().ok() ?? PdfDesk {}
     let guard = visualization.RunawayGuard.new()
@@ -77,6 +80,7 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                 }
                 .Pictures { stamp, jobs } => Completion.Pictures { stamp, drawn: draw_pictures(move jobs,mut kit) }
                 .Take { stamp, what } => Completion.Taken { stamp, all: read_dropped(move what) }
+                .CopyIn(what) => { let problem = copy_in(what); Completion.CopiedIn(move what,problem) }
             }
         }
         if results.send(move task).is_err() { break }
@@ -102,6 +106,7 @@ fn State.accept_job(mut s: State, move job: Completion) {
         .Generated { stamp, result } => s.got_live(stamp,move result)
         .Pictures { drawn, .. } => s.shots.receive(move drawn)
         .Taken { all, .. } => s.took(move all)
+        .CopiedIn(what,problem) => s.attachment_copied(what,problem)
     }
 }
 
@@ -131,6 +136,7 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
             }
             .Pictures { jobs, .. } => { s.shots.busy = false; s.shots.jobs = move jobs }
             .Take { stamp, what } => waiting.push(.Take { stamp, what: move what })
+            .CopyIn(what) => waiting.push(.CopyIn(move what))
         }
     }
     s.work = move waiting

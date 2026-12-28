@@ -70,6 +70,9 @@ test "the Rust catalog and recorded tool calls, including the exact bytes left o
     }
 }
 
+/// A PNG with one red pixel.
+priv const PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+
 test "read_directory_glob_hint is executable and the image guard depends on this turn's model" {
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
         let tmp = std.r#test.TempDir.with_prefix("file-parts")?
@@ -89,10 +92,13 @@ test "read_directory_glob_hint is executable and the image guard depends on this
         assert hidden is .Text(_)
         assert (hidden.text() ?? "").starts_with("Cannot read a.PNG as text (image/png). This file is binary media")
         ctx.supports_images = true
+        // A provider would refuse this chat from now on if it got these bytes as a picture.
+        assert (invoke(ctx, "read", one)?.text() ?? "").starts_with("Cannot read a.PNG: it is damaged")
+        std.sys.Fs.write(file, std.enc.base64_decode_vec(PIXEL, .Standard)?)?
         let shown = invoke(ctx, "read", one)?
         let parts = shown.parts()
         assert parts.len() == 2 && parts[0] == .Text { text: "Image file: a.PNG" }
-        assert parts[1] == tool_core.image("image/png", "AP8B")
+        assert parts[1] == tool_core.image("image/png", PIXEL)
         for (name, mime) in [("clip.mp3", "audio/mpeg"), ("song.flac", "audio/flac"), ("movie.mkv", "video/x-matroska")] {
             std.sys.write_text(config.join(ctx.cwd, name), "not really media")?
             let ans = invoke(ctx, "read", loose.object([("filePath", loose.text(name))]))?

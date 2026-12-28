@@ -93,6 +93,26 @@ pub service System {
     fn close_page(window: u64, slot: u64)
 }
 
+/// Reads the photos of phones, which come in kinds that only the system knows.
+pub shareable service Photos {
+    /// The photo as a JPEG that stands upright and is at most 2560 pixels long, or nothing where the system can't read it.
+    fn as_jpeg(bytes: [u8]) -> Option<Vec<u8>>
+}
+
+pub layer Photos.Live: Photos needs { SystemSys } {
+    fn as_jpeg(bytes: [u8]) -> Option<Vec<u8>> {
+        let room = std.bytes.Bytes.zeroed(12 * 1024 * 1024).into_vec()
+        let len = SystemSys.photo(bytes, mut room)
+        if len == 0 || len > room.len() { return .None }
+        room.truncate(len)
+        .Some(move room)
+    }
+}
+
+pub layer Photos.Nothing: Photos {
+    fn as_jpeg(_bytes: [u8]) -> Option<Vec<u8>> { .None }
+}
+
 pub shareable extern service SystemSys {
     @target(os = "macos", os = "linux", os = "windows")
     fn adopt(host: u64, window: u64, title: [u8]) -> u64 = "cowork_shell_adopt"
@@ -114,6 +134,8 @@ pub shareable extern service SystemSys {
     fn tray(on: u64, rows: [u8]) -> u64 = "cowork_shell_tray"
     @target(os = "macos", os = "linux", os = "windows")
     fn clipboard(kind: u64, mut out: [u8]) -> u64 = "cowork_shell_clipboard"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn photo(bytes: [u8], mut out: [u8]) -> u64 = "cowork_shell_photo"
     @target(os = "macos", os = "linux", os = "windows")
     fn yield_front() = "cowork_shell_yield"
     @target(os = "macos", os = "linux", os = "windows")

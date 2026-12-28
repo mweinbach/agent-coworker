@@ -11,7 +11,7 @@ struct Making { folder: str, kind: NewKind }
 fn NewKind.icon(k: NewKind) -> str { match k { .Folder => "folder-plus", .File => "file-plus", .Document => "type-doc", .Workbook => "type-sheet", .Deck => "type-slides" } }
 
 /// The name that an entry gets when none is typed. A plain file has none.
-fn NewKind.usual_name(k: NewKind) -> str { match k { .Folder => "New folder", .File => "", .Document => "Document.docx", .Workbook => "Workbook.xlsx", .Deck => "Presentation.pptx" } }
+fn NewKind.usual_name(k: NewKind) -> str { match k { .Folder => "New folder", .File => "", .Document => "Document.docx", .Workbook => "Spreadsheet.xlsx", .Deck => "Presentation.pptx" } }
 
 priv fn NewKind.ending(k: NewKind) -> str { match k { .Document => ".docx", .Workbook => ".xlsx", .Deck => ".pptx", _ => "" } }
 
@@ -38,6 +38,7 @@ fn State.begin_making(mut s: State, folder: str, kind: NewKind) {
     // The row stands in the folder, so that has to be open.
     if full != s.root && !s.browser.open.contains(full) { s.browser.open.insert(full.clone(),true); s.list_folder(full,false) }
     s.browser.making = .Some(Making { folder: full, kind })
+    s.browser.names = .Some(0)
 }
 
 fn State.finish_making(mut s: State) {
@@ -54,7 +55,7 @@ fn State.finish_making(mut s: State) {
     s.effects.push(.MakeEntry { path: std.path.join(folder,name), is_folder: kind == .Folder })
 }
 
-fn State.stop_making(mut s: State) { s.browser.making = .None; s.browser.rename_error = "" }
+fn State.stop_making(mut s: State) { s.browser.making = .None; s.browser.names = .None; s.browser.rename_error = "" }
 
 /// A name with a number if the plain one is taken.
 fn Browser.free_name(b: Browser, folder: str, name: str) -> str {
@@ -90,8 +91,12 @@ fn new_bytes(name: str, now: str) -> Vec<u8> fails { FileError } {
         }
         "xlsx" => sheet_files.blank_xlsx(["Sheet1"]) catch { _ => fail FileError { message: "Could not make a spreadsheet." } }
         "pptx" => {
-            let deck = slide_files.blank(slide_files.DESIGNS[0],stem,now) catch { _ => fail FileError { message: "Could not make a presentation." } }
-            deck.save() catch { _ => fail FileError { message: "Could not make a presentation." } }
+            let empty = slide_files.blank(slide_files.DESIGNS[0],stem,now) catch { _ => fail FileError { message: "Could not make a presentation." } }
+            // A title slide waits to be filled in, as in other apps for slides.
+            let ed = slide_edit.Editor.new(move empty,slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())))
+            let first = loose.object([("op",loose.text("add_slide")),("layout",std.json.Value.from_u64(1))])
+            let _ = provide { drawing_fonts.FontFiles.Nothing } { ed.edit(loose.list([first]),slide_edit.Files.new()) catch { _ => fail FileError { message: "Could not make a presentation." } } }
+            ed.deck.save() catch { _ => fail FileError { message: "Could not make a presentation." } }
         }
         _ => []
     }
@@ -135,6 +140,18 @@ priv fn put_entry(root: str, folder: str, name: str, is_folder: bool, now: str) 
 fn State.making_field(s: State) -> ui.Id {
     let is_first = s.browser.making is .Some(making) && making.folder == s.browser.folder
     s.files_key().child(if is_first { "files-new" } else { "tree" }).child("making").child("edit").child("name")
+}
+
+/// Puts the cursor in the name of a new entry. When the panel opens along with it, the field is only there a moment later.
+fn State.start_naming(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    let .Some(tries) = s.browser.names else { return false }
+    // The row only shows once the files are listed. After that, a frame that is still being built can lose the focus again.
+    if s.browser.folder == "" { return false }
+    let key = s.making_field()
+    if w.focused() == key || tries > 30 { s.browser.names = .None; return false }
+    s.browser.names = .Some(tries+1)
+    if w.rect_of(key).is_some() { w.input_with(mut s,.Focus { id: key },draw,on_scene) }
+    true
 }
 
 /// The row with the name of a new entry.

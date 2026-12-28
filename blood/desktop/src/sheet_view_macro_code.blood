@@ -479,7 +479,7 @@ fn State.send_copy(mut s: State) {
     let name = macro_copy_name(s.sheet.file_name(),c.number)
     if s.send_macro_copy(name,first_macro()) { s.sheet.macros.coder.sent = true; return }
     s.sheet.macros.coder.wanted = false
-    s.sheet.macros.coder.error = "This file's workspace is not open."
+    s.sheet.macros.coder.error = "This file's project is not open."
 }
 
 /// Takes the answer of the server, and opens the copy.

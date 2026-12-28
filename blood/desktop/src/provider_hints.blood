@@ -1,0 +1,102 @@
+/// What a person needs to know to connect their first model: what each provider wants from them, and where its keys are made.
+namespace desktop
+
+/// One line under the name of a provider. Empty for one that is new to the desktop.
+fn provider_needs(id: str) -> str {
+    match id {
+        "openai" | "anthropic" | "google" | "together" | "fireworks" | "nvidia" | "minimax" | "opencode-zen" => "With an API key"
+        "firepass" | "opencode-go" => "With the API key of your subscription"
+        "bedrock" => "With your AWS access keys or an API key"
+        "codex-cli" => "With the Codex app and your ChatGPT account"
+        "claude-sdk" => "With Claude Code and its own sign-in"
+        "antigravity-acp" => "With Antigravity and its own sign-in"
+        "lmstudio" => "Runs models on this computer, without an account"
+        _ => ""
+    }
+}
+
+/// The page of a provider where keys are made. Checked in December 2026.
+fn key_page(id: str) -> str {
+    match id {
+        "openai" => "https://platform.openai.com/api-keys"
+        "anthropic" => "https://platform.claude.com/settings/keys"
+        "google" => "https://aistudio.google.com/app/apikey"
+        "together" => "https://api.together.ai/settings/projects/~current/api-keys"
+        "fireworks" | "firepass" => "https://app.fireworks.ai/settings/users/api-keys"
+        "nvidia" => "https://build.nvidia.com/settings/api-keys"
+        "minimax" => "https://platform.minimax.io/user-center/basic-information/interface-key"
+        "opencode-zen" | "opencode-go" => "https://opencode.ai/auth"
+        _ => ""
+    }
+}
+
+fn key_link(mut v: ui.View<Msg>, p: Paint, id: str) {
+    let url = key_page(id)
+    if url != "" { action_icon(mut v,p,"get-key","external-link","Get an API key",.Quiet,.OpenUrl(url)) }
+}
+
+/// Providers that a new person has probably heard of or already pays for.
+fn is_well_known(id: str) -> bool { id is "openai" | "anthropic" | "google" | "codex-cli" | "claude-sdk" | "antigravity-acp" | "lmstudio" }
+
+/// The server calls a chat without a name of its own "New thread". People see only chats.
+fn shown_title(sent: str) -> str { if sent == "New thread" { "New chat" } else { sent.clone() } }
+
+/// A status that only repeats the mark at the right.
+fn says_nothing(status: str) -> bool { status.lower() is "not connected" | "not connected." | "connected" | "connected." }
+
+fn allow_first(name: str) -> str { "Allow $name first, then send your message again. It is still in the box." }
+
+/// A message needs a model. Without one, this opens the list to choose from, before a chat is made, and the message stays in the box.
+fn State.asks_for_model(mut s: State, early: bool = false) -> bool {
+    if s.mode != .Main || s.server != "" || (s.providers.is_empty() && !early) { return false }
+    let id = s.provider.clone()
+    let known = s.providers.any(|x| x.id == id)
+    let any = !s.setup_models.grants.providers.is_empty()
+    if any && !(known && s.must_allow(id)) { return false }
+    if any && s.active == "" {
+        // The default may still name a provider that nobody chose. One that is connected takes its place.
+        for x in s.providers {
+            if !x.ready || x.refused() || !s.setup_models.enabled(x.id) { continue }
+            let models = s.model_options(x.id)
+            if models.is_empty() { continue }
+            s.provider = x.id.clone()
+            s.model = if models.any(|m| m.0 == x.model) { x.model.clone() } else { models[0].0.clone() }
+            s.pages.models.unsettled = true
+            return false
+        }
+    }
+    if any { s.review_access(id) } else { s.start_setup(true) }
+    if s.screen != .Onboarding { return true }
+    s.info = if any { allow_first(s.provider_title(id)) } else { "Connect a model to send your message. It is still in the box." }
+    true
+}
+
+test "a message without any model opens the list of providers and stays in the box" {
+    let s = fixture("default")
+    s.server = ""
+    s.setup_models.grants = client.Startup {}
+    assert !s.providers.is_empty()
+    s.set_draft("Write a packing list.")
+    s.act(.Send)
+    assert s.screen == .Onboarding && s.setup.step == 2 && s.setup_models.requested.is_none() && s.setup_models.expanded == ""
+    assert s.error == "" && s.info.starts_with("Connect a model") && !s.starting && s.active == ""
+    s.act(.Setup(.Close))
+    assert s.screen == .Chat && s.draft_text() == "Write a packing list."
+}
+
+test "a new chat uses the provider that is connected, not a default that nobody allowed" {
+    let s = fixture("default")
+    s.setup_models.grants = client.Startup { providers: [.Anthropic], settings: true }
+    for x in mut s.providers { x.ready = x.id == "anthropic" }
+    assert s.provider == "openai" && !s.asks_for_model()
+    assert s.provider == "anthropic" && s.model == "claude-sonnet-4" && s.screen == .Chat
+}
+
+test "pages for keys are safe links, and only that of the open provider opens during setup" {
+    for id in protocol.ALL_PROVIDERS { let url = key_page(id.text()); assert url == "" || safe_link(url); assert provider_needs(id.text()) != "" || is_retired(id.text()) }
+    let s = State { screen: .Onboarding, setup: Setup { step: 2 } }
+    s.setup_models.expanded = "openai"
+    assert s.setup_accepts(.OpenUrl(key_page("openai"))) && !s.setup_accepts(.OpenUrl(key_page("google")))
+    s.setup_models.expanded = "bedrock"
+    assert !s.setup_accepts(.OpenUrl(""))
+}

@@ -410,7 +410,7 @@ fn State.send_slides(mut s: State) {
         s.slides.file.failed = "This file is larger than 28 MB, which is too large to save here. Remove or shrink some pictures."
         return
     }
-    if s.link != .Open { s.slides.file.failed = "Reconnect to the workspace first."; return }
+    if s.link != .Open { s.slides.file.failed = "Reconnect to the project first."; return }
     let nothing = loose.object([("fingerprint",loose.text("none")),("size",std.json.Value.from_u64(0)),("modifiedAtMs",std.json.Value.from_u64(0)),("changeTimeMs",std.json.Value.from_u64(0))])
     let data = loose.object([
         ("cwd",loose.text(s.root)),("path",loose.text(s.slides.file.path)),("expectedFileVersion",s.slides.file.version.clone() ?? nothing),

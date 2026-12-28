@@ -154,7 +154,7 @@ fn topics(s: State) -> Vec<(str,Vec<(Section,str)>)> {
     if !s.release.packaged { advanced = [(.Experiments,"flask-conical"),(.Diagnostics,"activity")] }
     [
         ("Models & tools",[(.Models,"bot"),(.Agents,"users-round"),(.Tools,"wrench")]),
-        ("Workspace",workspace),
+        ("Project",workspace),
         ("History & data",[(.Backups,"archive-restore"),(.Chats,"history"),(.Usage,"chart-column")]),
         ("App",[(.Privacy,"shield-check"),(.Desktop,"monitor"),(.Updates,"refresh-ccw")]),
         ("Advanced",advanced),

@@ -14,12 +14,12 @@ fn decision_card(s: State, d: Decision, mut v: ui.View<Msg>, page: Paint, width:
 test "a question about a file says whether the file is in the project" {
     let d = Decision { id: .Number(1), request: "r", ticket: 1, thread: "t", command: "apply_patch /work/app/a.md", file: true }
     assert d.words("/work/app").1 == "Approval needed"
-    for root in ["/work/ap","/other",""] { assert d.words(root).1 == "Outside workspace" }
+    for root in ["/work/ap","/other",""] { assert d.words(root).1 == "Outside project" }
 }
 
 /// The title, the word in the badge, and its colour.
 fn Decision.words(d: Decision, root: str) -> (str,str,Hue) {
-    if d.file { return ("Allow file access",if d.in_project(root) { "Approval needed" } else { "Outside workspace" },.Warning) }
+    if d.file { return ("Allow file access",if d.in_project(root) { "Approval needed" } else { "Outside project" },.Warning) }
     if d.sandboxed() { return ("Re-run outside sandbox?","Full access",.Bad) }
     if d.heading != "" && d.detail != "" { return (d.heading.clone(),if d.risky() { "High risk" } else { "Approval needed" },if d.risky() { .Bad } else { .Warning }) }
     if d.risky() { return ("Run potentially dangerous command?","High risk",.Bad) }
@@ -159,7 +159,7 @@ priv fn ask_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room: f32
         bg: .Some(p.soft), radius: 8.0, color: .Some(if s.answer.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent),
         pad: ui.Insets.xy(10.0,4.0), font: font(14.0,0),
     })
-    if ask.secret { secret_field(s,mut v,p,SECRET_ANSWER,"Password",room) }
+    if ask.secret { secret_field(s,mut v,p,SECRET_ANSWER,"Password",room,if ready { .Some(.Answer(d.ticket,if last { .Send } else { .Next })) } else { .None }) }
     else { v.field("answer",if ask.options.is_empty() { "Type your answer…" } else { "Or type a custom answer…" },s.answer.value,ui.FieldSpec { style: look },answer_field) }
     if ready { v.on_key(.Enter,ui.Mods {},.Answer(d.ticket,if last { .Send } else { .Next })) }
     v.row("actions",ui.Box { align: .Center, gap: 8.0 }) { mut v =>

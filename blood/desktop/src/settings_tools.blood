@@ -24,7 +24,7 @@ fn tools_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     tabs(s,mut v,p,"tools-tabs",names,at) { i => .Set(.Type { name: "tools tab", value: names[i].clone() }) }
     spacer(mut v,"below-tabs",28.0)
     connection_notice(s,mut v,p)
-    if s.root == "" { empty_state(mut v,p,"no-folder","wrench",("No workspace selected","Select or add a workspace to manage its tools.")) { mut v => nothing(mut v) }; return }
+    if s.root == "" { empty_state(mut v,p,"no-folder","wrench",("No project selected","Select or add a project to manage its tools.")) { mut v => nothing(mut v) }; return }
     if names[at] is "Plugins" | "Skills" && s.extensions.problem != "" {
         notice(mut v,p,"problem",.Bad,s.extensions.problem) { mut v => press(mut v,p,"again","","Retry",.Soft,s.link == .Open,.Set(.Tool(.Refresh))) }
         spacer(mut v,"below-problem",20.0)
@@ -75,7 +75,7 @@ priv fn plugins_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !x.warnings.is_empty() { spacer(mut v,"above-warnings",8.0); notice(mut v,p,"warnings",.Warning,std.text.join(x.warnings,"\n")) { mut v => nothing(mut v) } }
     let q = s.pages.text("plugin search")
     if x.plugins.is_empty() {
-        if x.loaded { empty_state(mut v,p,"none","wrench",("No plugins installed","Install a plugin from a GitHub repository, a URL or a folder inside this workspace.")) { mut v => press(mut v,p,"add","plus","Install plugin",.Primary,open,add.clone()) } }
+        if x.loaded { empty_state(mut v,p,"none","wrench",("No plugins installed","Install a plugin from a GitHub repository, a URL or a folder inside this project.")) { mut v => press(mut v,p,"add","plus","Install plugin",.Primary,open,add.clone()) } }
         else if x.loading { page_text(mut v,"reading","Loading plugins…",p.dim) }
     } else {
         let found: Vec<u64> = []
@@ -118,7 +118,7 @@ priv fn offers(s: State, mut v: ui.View<Msg>, p: Paint, plugin: bool, list: Vec<
     if found.is_empty() { return }
     let key = if plugin { "plugin offers" } else { "skill offers" }
     section_header(mut v,p,key,if plugin { "Available plugins" } else { "Available skills" },
-        if plugin { "Marketplace plugins ready to install into your library or active workspace." } else { "Marketplace skills ready to install globally or per project." },28.0) { mut v => nothing(mut v) }
+        if plugin { "Marketplace plugins ready to install into your library or active project." } else { "Marketplace skills ready to install globally or per project." },28.0) { mut v => nothing(mut v) }
     for k in s.pages.rows_from(key,found.len())..s.pages.rows_to(key,found.len()) {
         let o = list[found[k]]
         if k > 0 { hairline(mut v,"$key-line-$k",p) }
@@ -133,7 +133,7 @@ priv fn offers(s: State, mut v: ui.View<Msg>, p: Paint, plugin: bool, list: Vec<
 
 /// The name of the place where a skill is installed.
 priv fn skill_place(scope: str) -> str {
-    match scope { "project" | "workspace" => "Workspace", "global" => "Cowork Library", "user" => "User", "built-in" => "Built-in", _ => "Other" }
+    match scope { "project" | "workspace" => "Project", "global" => "Cowork Library", "user" => "User", "built-in" => "Built-in", _ => "Other" }
 }
 
 priv fn Extension.removable(e: Extension) -> bool { e.writable && e.owner == "" && e.scope != "built-in" }
@@ -321,8 +321,8 @@ fn install_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
     let title = if i.plugin { "Install plugin" } else { "Install skill" }
     dialog(mut v,p,"install",title,536.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
         let width = dialog_width(v,536.0)
-        page_text(mut v,"about","Enter a GitHub repository, a URL or a folder inside this workspace. Review the contents before installing.",p.dim)
-        segments(mut v,p,"place",if width < 400.0 { ["Library","Workspace"] } else { ["Library (all projects)","Workspace only"] },if i.folder { 1 } else { 0 }) { at => .Set(.Tool(.Folder(at == 1))) }
+        page_text(mut v,"about","Enter a GitHub repository, a URL or a folder inside this project. Review the contents before installing.",p.dim)
+        segments(mut v,p,"place",if width < 400.0 { ["Library","Project"] } else { ["Library (all projects)","Project only"] },if i.folder { 1 } else { 0 }) { at => .Set(.Tool(.Folder(at == 1))) }
         text_area(s,mut v,p,"install source","Source","owner/repo or https://github.com/owner/repo",Area { rows: 2, width })
         if i.busy && !i.found { page_text(mut v,"busy","Loading preview…",p.dim) }
         else if i.problem != "" { notice(mut v,p,"problem",.Bad,i.problem) { mut v => nothing(mut v) } }
@@ -416,7 +416,7 @@ fn bring_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                     v.row("copy",ui.Box { gap: 8.0 }) { mut v =>
                         let can = s.link == .Open && !b.copying && x.path != ""
                         press(mut v,p,"library","",if x.in_library { "In library" } else { "Import to library" },.Soft,can && !x.in_library,.Set(.Tool(.Copy { at: k, folder: false })),.Small)
-                        press(mut v,p,"folder","",if x.in_folder { "In workspace" } else { "Import to workspace" },.Soft,can && !x.in_folder,.Set(.Tool(.Copy { at: k, folder: true })),.Small)
+                        press(mut v,p,"folder","",if x.in_folder { "In project" } else { "Import to project" },.Soft,can && !x.in_folder,.Set(.Tool(.Copy { at: k, folder: true })),.Small)
                     }
                 }
             }
@@ -481,7 +481,7 @@ priv fn search_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
                 badge(mut v,p,"state",if mask == "" { "Not configured" } else { "Configured ($mask)" },if mask == "" { .Plain } else { .Good })
             }
             v.row("enter",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                secret_field(s,mut v,p,form,if mask == "" { "Paste $name API key…" } else { "Enter replacement API key…" },field_width(v,280.0,90.0))
+                secret_field(s,mut v,p,form,if mask == "" { "Paste $name API key…" } else { "Enter replacement API key…" },field_width(v,280.0,90.0),if s.link == .Open && !s.pending_auth { .Some(.Set(.Models(.SaveKey("google",id.clone())))) } else { .None })
                 press(mut v,p,"save","","Save key",.Soft,s.link == .Open && !s.pending_auth && s.pages.text(form).trim() != "",.Set(.Models(.SaveKey("google",id.clone()))))
             }
         }

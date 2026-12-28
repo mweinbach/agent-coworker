@@ -35,11 +35,32 @@ test "a new file, folder or Office file is made in its folder, and never replace
         s.made(.Document,"Letter")
         s.made(.Workbook,"Costs.xlsx")
         s.made(.Deck,"Talk")
+        assert slide_files.Deck.open(std.sys.Fs.read("${s.root}/Talk.pptx")?)?.slides().len() == 1
         for name in ["Letter.docx","Costs.xlsx","Talk.pptx"] { assert std.sys.Fs.read("${s.root}/$name")?.len() > 1000 }
     }
 }
 
 test "names that are taken get a number" {
     let b = Browser { folder: "/p", items: [Entry { path: "/p/Document.docx", name: "Document.docx", folder: false, bytes: 1 },Entry { path: "/p/New folder", name: "New folder", folder: true, bytes: 0 },Entry { path: "/p/new folder 2", name: "new folder 2", folder: true, bytes: 0 }] }
-    assert b.free_name("/p","Document.docx") == "Document 2.docx" && b.free_name("/p","New folder") == "New folder 3" && b.free_name("/p","Workbook.xlsx") == "Workbook.xlsx"
+    assert b.free_name("/p","Document.docx") == "Document 2.docx" && b.free_name("/p","New folder") == "New folder 3" && b.free_name("/p","Spreadsheet.xlsx") == "Spreadsheet.xlsx"
+}
+
+test "the name gets the keyboard, also when the panel opens along with it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("default")
+        s.screen = .Chat
+        s.files_open = false
+        let scene = ui.Scene.open<Msg>(4096,1200.0,800.0)
+        defer scene.close()
+        let host = ui.FakeShell {}
+        let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+        s.act(.File(.Create("",.Deck)))
+        assert s.browser.making.is_some() && !s.start_naming(mut scene)
+        s.browser.folder = s.root.clone()
+        assert s.start_naming(mut scene) && scene.focused() != s.making_field()
+        scene.invalidate()
+        let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+        assert s.start_naming(mut scene) && scene.focused() == s.making_field()
+        assert !s.start_naming(mut scene)
+    }
 }

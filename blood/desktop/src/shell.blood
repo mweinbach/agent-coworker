@@ -106,7 +106,7 @@ fn State.has_banner(s: State) -> bool { s.error != "" || s.info != "" || s.root 
 
 fn banner(s: State, mut v: ui.View<Msg>, p: Paint) {
     let text = if s.error != "" { shorten(s.error,260) } else if s.info != "" { shorten(s.info,260) }
-        else if s.link is .Starting { "Connecting to Cowork…" } else { "Workspace offline" }
+        else if s.link is .Starting { "Connecting to Cowork…" } else { "Project offline" }
     if s.screen is .Settings | .Models {
         let h: Hue = if s.error != "" { .Bad } else if s.info == "" && s.link is .Offline { .Warning } else { .Plain }
         notice(mut v,p,"banner",h,text) { mut v =>
@@ -183,9 +183,7 @@ fn projects(s: State, mut v: ui.View<Msg>, p: Paint) {
         if !s.persist_projects { line(mut v,"Recent projects are off.",p.dim,13.0) }
         spacer(mut v,"manual",4.0)
         line(mut v,"Open by path",p.text,16.0,1)
-        field(mut v,p,"path","Absolute folder path",s.path,.Path)
-        v.on_key(.Enter,ui.Mods {},.Workspace(s.path.value.clone()))
-        action(mut v,p,"open","Open project",.Soft,.Workspace(s.path.value.clone()))
+        folder_entry(s,mut v,p,"Open project")
     }
 }
 

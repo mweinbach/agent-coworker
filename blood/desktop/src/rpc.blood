@@ -5,7 +5,7 @@ namespace desktop
 fn thread_params(id: str) -> std.json.Value { loose.object([("threadId",loose.text(id))]) }
 
 fn State.issue(mut s: State, method: str, data: std.json.Value, thread: str, value: str) -> bool {
-    if s.link != .Open { s.error = "Reconnect to the workspace first."; return false }
+    if s.link != .Open { s.error = "Reconnect to the project first."; return false }
     if s.pending.len() >= 64 || s.effects.len() >= 128 { s.error = "Too many requests. Try again in a moment."; return false }
     s.serial += 1
     let id = "desktop-${s.serial}"
@@ -63,7 +63,7 @@ fn State.closed(mut s: State, reason: str) {
     s.pages.servers = ServersPage {}
     s.pages.archive = Archive {}
     s.pages.memory.saving = false
-    if s.backups.writing() { s.info = "Backup change interrupted. Check the workspace and refresh before trying again." }
+    if s.backups.writing() { s.info = "Backup change interrupted. Check the project and refresh before trying again." }
     s.backups = BackupPanel {}
     s.methods.clear()
     s.providers.clear()
@@ -80,7 +80,7 @@ fn State.closed(mut s: State, reason: str) {
     s.chat_range.seeking = .None
     s.chrome.whole.round += 1
     s.chrome.whole.reading = false
-    s.effects.clear()
+    s.drop_effects()
     s.starting = false
     s.clear_decisions()
     s.chrome.changes.clear()
@@ -90,10 +90,22 @@ fn State.closed(mut s: State, reason: str) {
     s.waiting = false
     s.loading = false
     s.answer.set("")
-    s.error = if reason != "" { shorten(reason,320) } else { "Workspace disconnected." }
+    s.error = if reason != "" { shorten(reason,320) } else { "Project disconnected." }
     s.closed_why = s.error.clone()
     if s.retry_turn.receipt != "" { s.info = "Retry status unknown. Reconnect and check the transcript before asking again." }
     if s.retry_id != "" { s.info = "Send status unknown. Reconnect to check your chat before retrying." }
+}
+
+/// Forgets what waited for the lost connection. What the desktop saves for itself still has to be written: a project that
+/// was just added changes the connection in the same moment, and was missing after a restart.
+priv fn State.drop_effects(mut s: State) {
+    let remember = false
+    let chats = false
+    for e in std.mem.take(mut s.effects) {
+        if e is .Remember { remember = true } else if e is .KeepChats { chats = true }
+    }
+    if remember { s.effects.push(.Remember) }
+    if chats { s.effects.push(.KeepChats) }
 }
 
 fn State.refresh(mut s: State) {
@@ -140,9 +152,10 @@ fn State.send(mut s: State) {
     if s.link != .Open || s.waiting || s.starting || s.loading || s.prompt.is_some() || s.running != "" || s.reconnect { return }
     if s.message_length() > MAX_DRAFT_BYTES { s.error = "Keep your message under 256 KiB."; return }
     if s.attachments.len() > 8 || s.attachments.any({ file => attached_name(s.root,file).is_none() }) {
-        s.error = "Choose up to eight files from this workspace."
+        s.error = "Choose up to eight files from this project."
         return
     }
+    if s.asks_for_model() { return }
     if s.saves_open_file() { return }
     s.screen = .Chat
     let (text,files,refs) = (s.draft_text(),s.attachments.clone(),s.references.clone())
@@ -376,9 +389,11 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         s.retry_id = ""
         s.retry_payload = ""
         if p.value == TOOL_RETRY { s.retry_turn = ToolRetry {} }
+        // Nobody chose this provider when none is set up yet.
+        if s.asks_for_model() { return }
         let id = s.provider.clone()
         s.review_access(id)
-        s.error = if s.screen == .Onboarding { "Allow $name first, then send your message again." } else { shorten(message,500) }
+        if s.screen == .Onboarding { s.info = allow_first(name) } else { s.error = shorten(message,500) }
         return
     }
     if p.method == "turn/start" && p.value == TOOL_RETRY {
@@ -576,7 +591,7 @@ fn parse_chat(v: std.json.Value) -> Option<Chat> {
     let id = string(v,"id")
     if id.is_empty() || id.len() > 1024 { return .None }
     .Some(Chat {
-        id, title: shorten(loose.text_at(v,"title") ?? "", 320), preview: shorten(string(v,"preview"), 512),
+        id, title: shown_title(shorten(loose.text_at(v,"title") ?? "", 320)), preview: shorten(string(v,"preview"), 512),
         model: shorten(string(v,"model"),200), provider: shorten(string(v,"modelProvider"),128),
         pinned: get(v,"pinned").as_bool() ?? false, archived: get(v,"archived").as_bool() ?? false,
         unread: get(v,"unread").as_bool() ?? false,
@@ -619,7 +634,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
     }
     if method == "cowork/session/configUpdated" { let c = get(p,"config"); s.model_changed(string(p,"sessionId"),string(c,"provider"),string(c,"model")); return }
     if method == "cowork/control/event" { let _ = s.adopt_events(loose.object([("event",p.clone())])); return }
-    if method == "cowork/session/info" { s.chat_named(string(p,"sessionId"),shorten(string(p,"title"),320)); return }
+    if method == "cowork/session/info" { s.chat_named(string(p,"sessionId"),shown_title(shorten(string(p,"title"),320))); return }
     if method is "cowork/session/usage" | "cowork/session/turnUsage" | "cowork/session/budgetWarning" | "cowork/session/budgetExceeded" {
         s.usage_event(method,p)
         return

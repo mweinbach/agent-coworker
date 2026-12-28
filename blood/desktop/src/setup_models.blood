@@ -258,6 +258,8 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
                 } else {
                     if s.setup_models.order.is_empty() { s.setup_models.order = s.setup_provider_order() }
                     s.setup_models.expanded = id.clone()
+                    // The one question comes right away. Without leave there is nothing else to see here.
+                    if s.needs_provider_permission(id) { s.provider_permission(.Request) }
                 }
                 s.disconnect_for = ""
             }
@@ -315,16 +317,19 @@ fn State.setup_provider_order(s: State) -> Vec<str> {
     // Keep the active panel in place during a status refresh.
     let order = s.setup_models.order.clone()
     for connected in [true,false] {
-        for row in s.providers {
-            if !s.setup_lists(row.id) || order.contains(row.id) { continue }
-            if (row.ready && s.setup_models.enabled(row.id)) == connected { order.push(row.id.clone()) }
+        // What most people have comes before the rest.
+        for known in [true,false] {
+            for row in s.providers {
+                if !s.setup_lists(row.id) || order.contains(row.id) || is_well_known(row.id) != known { continue }
+                if (row.ready && s.setup_models.enabled(row.id)) == connected { order.push(row.id.clone()) }
+            }
         }
     }
     order
 }
 
 priv fn setup_name(row: Provider) -> str {
-    if row.name.is_empty() { row.id.clone() } else { row.name.clone() }
+    if row.id == "claude-sdk" { "Claude Code" } else if row.name.is_empty() { row.id.clone() } else { row.name.clone() }
 }
 
 priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
@@ -333,7 +338,7 @@ priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: 
         return
     }
     if row.refused() { paragraph(mut v,"status",row.message,p.danger,13.0) }
-    else if row.status != "" { paragraph(mut v,"status",row.status,p.dim,13.0) }
+    else if row.status != "" && !says_nothing(row.status) { paragraph(mut v,"status",row.status,p.dim,13.0) }
     if row.id == "lmstudio" {
         let detail = match s.setup_models.studio {
             .Unchecked if row.ready => "LM Studio is running. Check again after loading a model."
@@ -408,9 +413,13 @@ priv fn setup_key(s: State, mut v: ui.View<Msg>, p: Paint, key: str, row: Provid
     let small = v.vp().w < 560.0
     let card = std.num.min(520.0,v.vp().w-(if small { 24.0 } else { 48.0 }))-(if small { 32.0 } else { 48.0 })
     v.col(key,ui.Box { gap: 6.0 }) { mut v =>
-        caption(mut v,"words",method.label,p.dim,13.0,0,false)
+        v.row("title",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            caption(mut v,"words",method.label,p.dim,13.0,0,false)
+            v.space()
+            key_link(mut v,p,row.id)
+        }
         v.row("enter",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            secret_field(s,mut v,p,form,"Paste your API key…",std.num.min(360.0,card-32.0-122.0))
+            secret_field(s,mut v,p,form,"Paste your API key…",std.num.min(360.0,card-32.0-122.0),.Some(save.clone()))
             press(mut v,p,"save","key","Save key",.Primary,s.pages.text(form).trim() != "",move save)
         }
     }
@@ -430,13 +439,14 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
     let busy = s.checking_providers()
     let state = if !s.setup_online() { "" } else if n > 0 { "$n connected" } else if busy { "Checking…" } else { "None connected" }
     let about = if !s.setup_online() { "Connect to your project server to check providers." }
-        else if s.setup.return_page.is_some() { "Review provider access. Your current chat and workspace defaults stay the same." }
-        else if n > 0 { "Continue to choose a default model, or connect another provider." }
-        else if s.setup_models.grants.providers.is_empty() { "Choose a provider. You'll review its access before Cowork connects." }
-        else { "Sign in with an installed client or add an API key." }
-    setup_title(mut v,p,"Connect a provider",about,state,n > 0)
+        else if s.setup.return_page.is_some() { "Your chats and project settings stay as they are." }
+        else if n > 0 { "Continue to choose your model, or connect another provider." }
+        else if s.setup_models.grants.providers.is_empty() { "Choose where your models come from. One is enough, and you can add more later." }
+        else { "Choose where your models come from. One is enough, and you can add more later." }
+    let asks = s.setup_online() && s.setup_models.requested.is_some()
+    if !asks { setup_title(mut v,p,"Connect a model",about,state,n > 0) }
     if !s.setup_online() { return }
-    if s.setup_models.requested.is_some() {
+    if asks {
         for row in s.providers {
             if row.id == s.setup_models.expanded { provider_access(s,row,mut v,p); return }
         }
@@ -462,8 +472,11 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
                         v.on_click(.SetupModel(.Expand(id.clone())))
                         v.describe(if expanded { ui.EXPANDED } else { 0u8 },"")
                         monogram(mut v,q,"mark",setup_name(row))
-                        caption(mut v,"name",setup_name(row),q.text,14.0,0,true)
-                        badge(mut v,q,"state",if !on { "Not set up" } else if row.refused() { "Check key" } else if row.ready { "Connected" } else { "Not connected" },if !on || !row.ready { .Plain } else if row.refused() { .Warning } else { .Good })
+                        v.col("words",ui.Box { gap: 1.0 }) { mut v =>
+                            caption(mut v,"name",setup_name(row),q.text,14.0,0,true)
+                            if provider_needs(id) != "" { caption(mut v,"needs",provider_needs(id),q.dim,12.5,0,true) }
+                        }
+                        if on || row.ready { badge(mut v,q,"state",if !on { "Not allowed" } else if row.refused() { "Check key" } else if row.ready { "Connected" } else { "Not connected" },if !on || !row.ready { .Plain } else if row.refused() { .Warning } else { .Good }) }
                         fold_mark(mut v,p,"chevron",expanded,16.0,q.dim)
                     }
                     if expanded {
@@ -526,7 +539,7 @@ priv fn setup_row(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: st
 
 fn setup_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
     let m = s.setup_models
-    setup_title(mut v,p,"Review defaults","Defaults for ${shorten(folder_title(s.root),72)}. You can always change these later in Settings.")
+    setup_title(mut v,p,"Check the defaults","For ${shorten(folder_title(s.root),72)}. You can change these later in Settings.")
     if !s.setup_online() { paragraph(mut v,"offline","Reconnect to review your project defaults.",p.dim); return }
     if m.problem != "" {
         paragraph(mut v,"problem",m.problem,p.danger)
@@ -562,10 +575,10 @@ fn setup_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
             choice_box(mut v,q,s,"onboarding-default-model","Default model",model,width) { => s.setup_model_items(d) }
         }
         let mcp = m.grants.mcp
-        setup_row(mut v,q,"mcp","MCP servers",if mcp { "Allow external tool servers configured for this workspace." } else { "The server you chose decides about external tool servers." },false) { mut v =>
-            if mcp { switch(mut v,q,"toggle","MCP servers",d.mcp,.SetupModel(.Mcp(!d.mcp))) } else { badge(mut v,q,"state","Off") }
+        setup_row(mut v,q,"mcp","Connected tools",if mcp { "Let Cowork use the outside tools (MCP servers) that you add." } else { "The server you chose decides about outside tools." },false) { mut v =>
+            if mcp { switch(mut v,q,"toggle","Connected tools",d.mcp,.SetupModel(.Mcp(!d.mcp))) } else { badge(mut v,q,"state","Off") }
         }
-        setup_row(mut v,q,"backups","Backups","Opt-in recovery snapshots before workspace edits.",false) { mut v =>
+        setup_row(mut v,q,"backups","Backups","Save a copy of the project before Cowork changes it, so that you can go back.",false) { mut v =>
             switch(mut v,q,"toggle","Backups",d.backups,.SetupModel(.Backups(!d.backups)))
         }
     }

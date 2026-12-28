@@ -23,6 +23,8 @@ struct Native {
     /// Where the window went, and since when it is there.
     moved: Option<(WindowPlace,u64)> = .None,
     looked: u64 = 0,
+    /// The window that has the keyboard, if it is one of ours.
+    keys: Option<u64> = .None,
     menus: Option<native_shell.MenuBar> = .None,
     tray: Option<bool> = .None,
     tray_asked: u64 = 0,
@@ -155,12 +157,13 @@ priv fn AllWindows.keep_place(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>, 
 }
 
 /// Everything of the system that has a turn of its own. Says whether something on the screen changed.
-fn AllWindows.tend_native(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { native_shell.System, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+fn AllWindows.tend_native(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { native_shell.System, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
     let dirty = d.hear_system()
     let now = std.sys.Clock.now()
     if now-d.native.looked >= LOOK_EVERY {
         d.native.looked = now
         d.keep_place(mut r,now)
+        if clicked_alert() is .Some(chat) { d.follow_alert(chat); dirty = true }
         if asked_to_open(d.main.home) is .Some(ask) { d.answer_ask(ask); dirty = true }
     }
     if std.os.macos() {
@@ -219,8 +222,16 @@ priv fn AllWindows.show_tray(mut d: AllWindows, now: u64) -> bool needs { native
     changed
 }
 
+/// Does what a menu of the system or an alert asks for. The window takes no part in these, so the field that gets the
+/// keyboard waits for the next turn.
+priv fn State.act_outside(mut s: State, move msg: Msg) needs { drawing_fonts.FontFiles } {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s,move msg,mut cmds)
+    while cmds.pop() is .Some(effect) { if effect is .Focus { key } { s.chrome.write_in = .Some((key,0)) } }
+}
+
 /// Takes what the user did outside of the windows' own events.
-priv fn AllWindows.hear_system(mut d: AllWindows) -> bool needs { native_shell.System, std.sys.Fs } {
+priv fn AllWindows.hear_system(mut d: AllWindows) -> bool needs { native_shell.System, std.sys.Fs, drawing_fonts.FontFiles } {
     let dirty = false
     for _ in 0..64 {
         let .Some(event) = native_shell.System.next() else { break }
@@ -232,9 +243,27 @@ priv fn AllWindows.hear_system(mut d: AllWindows) -> bool needs { native_shell.S
     dirty
 }
 
+/// Notes which window has the keyboard. While one moves on to another of ours, none has it for a moment.
+fn AllWindows.saw(mut d: AllWindows, id: u64, focused: bool) {
+    if focused { d.native.keys = .Some(id) } else if d.native.keys == .Some(id) { d.native.keys = .None } else { return }
+    let front = d.native.keys.is_some()
+    d.main.chrome.front = front
+    for s in mut d.small { s.chrome.front = front }
+}
+
+/// Whether the user can see what happens in this window.
+fn State.is_seen(s: State) -> bool { s.chrome.front && !s.chrome.hidden }
+
+/// Shows the chat of an alert, in the window that it already has or in the main one.
+fn AllWindows.follow_alert(mut d: AllWindows, chat: str) needs { drawing_fonts.FontFiles } {
+    for s in mut d.small { if chat != "" && s.active == chat && !s.chrome.unseen { s.raise = true; return } }
+    d.main.raise = true
+    if chat != "" && (d.main.active != chat || d.main.screen != .Chat) && d.main.chat_at(chat).is_some() { d.main.act_outside(.Select(chat.clone())) }
+}
+
 fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(stat) { stat.kind == .Dir } else { false } }
 
-fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, folder: bool) {
+fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, folder: bool) needs { drawing_fonts.FontFiles } {
     match move event {
         .Hover { window, over } => {
             if window == 0 { d.main.hover_files(over) } else if d.at(window) is .Some(i) { d.small[i].hover_files(over) }
@@ -247,7 +276,7 @@ fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, fo
         }
         .Menu(number) => if menu_message(app_menus(d.main,true),number) is .Some(msg) {
             if !(msg is .OpenUrl(_) | .Chrome(.QuickWindow) | .Chrome(.Overview)) { d.main.raise = true }
-            d.main.act(move msg)
+            d.main.act_outside(move msg)
         }
         .TrayIcon | .Reopen => d.main.raise = true
         .Page { window, slot, news } => {
@@ -256,7 +285,7 @@ fn AllWindows.system_event(mut d: AllWindows, move event: native_shell.Event, fo
         .Close => { d.main.verifying_exit = false; d.main.chrome.hidden = true }
         .Tray(row) => match row {
             TRAY_QUICK => d.main.act(.Chrome(.QuickWindow))
-            TRAY_NEW => { d.main.raise = true; d.main.act(.New) }
+            TRAY_NEW => { d.main.raise = true; d.main.act_outside(.New) }
             TRAY_SHOW => d.main.raise = true
             // A question about unsaved work shows in the window.
             TRAY_QUIT => { d.main.act(.Quit); if !d.main.quit { d.main.raise = true } }

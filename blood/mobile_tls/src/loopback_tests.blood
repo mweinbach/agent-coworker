@@ -397,3 +397,26 @@ test "a multi-record fixed upload is preserved and returning from an SSE route f
         assert replies[1].ends_with("\r\n\r\n7\r\n: end\n\n\r\n0\r\n\r\n")
     }
 }
+
+test "connections that say nothing leave room for a phone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("mobile-tls-silent")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = Listener.open(temp.path(), 0)?
+        defer l.close()
+        let trust = certificate(private_store(temp.path())?)?
+        let silent = Vec.new_linear<std.os.Fd>()
+        defer silent.drain_with { move s => std.sys.Net.close_quiet(move s) }
+        for _ in 0..40 { silent.push_linear(std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port), .None)?) }
+        let begin = std.sys.Clock.now()
+        let result = scope {
+            let worker = fork { l.serve { mut c, req => route(mut c, req) } }
+            let client = try round_trip(l.port, trust.view_of(), ["GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"])
+            std.tasks.scope_token().cancel()
+            worker.join_ok()
+            client
+        }
+        assert result?.ends_with("0\r\n\r\n")
+        assert std.sys.Clock.now() - begin < 5 * SECOND
+    }
+}

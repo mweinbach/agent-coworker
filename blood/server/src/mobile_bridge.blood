@@ -45,6 +45,8 @@ struct MobileDevice {
 struct MobileBridge {
     next: u64 = 1,
     devices: std.BTreeMap<str,MobileDevice> = std.BTreeMap.new(),
+    /// The turns of each device from its earlier connections. A phone that is away can still lose its access.
+    left: std.BTreeMap<str,std.BTreeMap<str,str>> = std.BTreeMap.new(),
     closing: bool = false,
     buffered: u64 = 0,
 }
@@ -78,14 +80,24 @@ priv fn MobileBridge.connect(mut b: MobileBridge, device: str, grants: MobileGra
     if b.devices.len() >= MOBILE_DEVICES { return false }
     let epoch = b.next
     b.next += 1
-    let peer = Peer { selected: true, agent_owner: "mobile:$epoch:$device" }
+    let peer = Peer { selected: true, phone: true, agent_owner: "mobile:$epoch:$device" }
     b.devices.insert(device.clone(),MobileDevice { epoch, grants, peer })
     true
 }
 
+/// A device whose queue overflowed starts over with a new handshake. With no stream open, nothing else would ever let
+/// go of the old one, and the phone could not connect until the server restarts.
+priv fn drop_overflowed(bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, device: str) needs { AgentPool } {
+    let old = bridge.with_mutex { mut b =>
+        if b.devices.get_view(device) is .Some(d) && d.out.closed { b.leave(device,d.stream) } else { Option<MobileOwner>.None }
+    }
+    if old is .Some(owner) { agent_disconnect(owner.name) }
+}
+
 /// Make the newest stream the only consumer. A late close carries its original token.
 fn mobile_open(bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, device: str, grants: MobileGrants)
-    -> Option<MobileStream> needs { std.sys.Clock } {
+    -> Option<MobileStream> needs { std.sys.Clock, AgentPool } {
+    drop_overflowed(bridge,device)
     let now = std.sys.Clock.now()
     bridge.with_mutex { mut b =>
         if !b.connect(device,grants) { return .None }
@@ -109,19 +121,43 @@ struct MobileOwner {
     turns: Vec<(str,str)>,
 }
 
-priv fn MobileBridge.forget(mut b: MobileBridge, device: str, token: Option<u64>) -> Option<MobileOwner> {
+priv fn note_turn(mut turns: std.BTreeMap<str,str>, thread: str, id: str) {
+    if !turns.contains(thread) && turns.len() >= MOBILE_THREADS && turns.keys_cloned().get_cloned(0) is .Some(first) { let _ = turns.remove(first) }
+    turns.insert(thread.clone(),id.clone())
+}
+
+/// The connection is over and the device may come back. Its turns go on.
+fn MobileBridge.leave(mut b: MobileBridge, device: str, token: u64) -> Option<MobileOwner> {
     let .Some(found) = b.devices.get_view(device) else { return .None }
-    if token is .Some(key) && found.stream != key { return .None }
+    if found.stream != token { return .None }
     let .Some(old) = b.devices.remove(device) else { return .None }
     b.buffered -= old.out.bytes
-    .Some(MobileOwner { name: old.peer.agent_owner.clone(), turns: old.turns.entries_cloned() })
+    let turns = b.left.remove(device) ?? std.BTreeMap.new<str,str>()
+    for (thread,id) in old.turns.entries_cloned() { note_turn(mut turns,thread,id) }
+    if !turns.is_empty() {
+        if b.left.len() >= MOBILE_DEVICES && b.left.keys_cloned().get_cloned(0) is .Some(first) { let _ = b.left.remove(first) }
+        b.left.insert(device.clone(),move turns)
+    }
+    .Some(MobileOwner { name: old.peer.agent_owner.clone(), turns: [] })
+}
+
+/// The device loses its access, with everything it started on this or an earlier connection.
+fn MobileBridge.forget(mut b: MobileBridge, device: str) -> Option<MobileOwner> {
+    let turns: Vec<(str,str)> = []
+    if b.left.remove(device) is .Some(before) { turns = before.entries_cloned() }
+    let .Some(old) = b.devices.remove(device) else {
+        return if turns.is_empty() { .None } else { .Some(MobileOwner { name: "", turns }) }
+    }
+    b.buffered -= old.out.bytes
+    turns.append_cloned(old.turns.entries_cloned())
+    .Some(MobileOwner { name: old.peer.agent_owner.clone(), turns })
 }
 
 /// The user took the device's access away, so what it started ends too. The runner owns
 /// removal and saving. A turn that finished before leaves nothing to stop.
 fn stop_mobile(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, old: Option<MobileOwner>) needs { AgentPool } {
     let .Some(owner) = old else { return }
-    agent_disconnect(owner.name)
+    if !owner.name.is_empty() { agent_disconnect(owner.name) }
     for (t,id) in owner.turns {
         let request = protocol.TurnInterruptParams { thread_id: t.clone(), turn_id: .Some(id.clone()), include_subagents: .Some(true) }
         let interrupted = sticky.with_mutex { mut c => interrupt(mut c,request) }
@@ -132,7 +168,7 @@ fn stop_mobile(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, old: Option<Mob
 fn mobile_disconnect(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>,
     stream: MobileStream) needs { AgentPool } {
     // A phone loses its connection all the time. Its turns go on.
-    let old = bridge.with_mutex { mut b => b.forget(stream.device,.Some(stream.token)) }
+    let old = bridge.with_mutex { mut b => b.leave(stream.device,stream.token) }
     if old is .Some(owner) { agent_disconnect(owner.name) }
 }
 
@@ -142,15 +178,19 @@ fn MobileBridge.apply_grants(mut b: MobileBridge, id: str, next: MobileGrants) -
     let .Some(d) = b.devices.get_view(id) else { return .None }
     let old = d.grants
     if (old.server_requests && !next.server_requests) || (old.conversations && !next.conversations)
-        || (old.workspace_events && !next.workspace_events) { return b.forget(id,.None) }
-    let _ = b.change(id) { mut entry => entry.grants = next }
+        || (old.workspace_events && !next.workspace_events) { return b.forget(id) }
+    let _ = b.change(id) { mut entry =>
+        entry.grants = next
+        // A question may be waiting that the phone was not allowed to see until now.
+        entry.peer.seen = 0
+    }
     .None
 }
 
 /// Invoke on removal or a change in stream permissions before serving the new grants.
 fn mobile_revoke(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>,
     device: str) needs { AgentPool } {
-    let old = bridge.with_mutex { mut b => b.forget(device,.None) }
+    let old = bridge.with_mutex { mut b => b.forget(device) }
     stop_mobile(sticky,old)
 }
 
@@ -160,9 +200,9 @@ fn mobile_close_all(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, bridge: st
     let owners = bridge.with_mutex { mut b =>
         b.closing = b.closing || shutdown
         let closed: Vec<MobileOwner> = []
-        for id in b.devices.keys_cloned() {
-            if b.forget(id,.None) is .Some(old) { closed.push(old.clone()) }
-        }
+        let ids = b.devices.keys_cloned()
+        ids.append_cloned(b.left.keys_cloned())
+        for id in ids { if b.forget(id) is .Some(old) { closed.push(old.clone()) } }
         closed
     }
     for owner in owners { stop_mobile(sticky,.Some(owner.clone())) }
@@ -254,8 +294,7 @@ priv fn MobileDevice.route(mut d: MobileDevice, home: harness.Home, device: str,
     for i in start..frames.len() { if !d.send(frames[i]) { break } }
     if std.mem.take(mut d.peer.pending) is .Some(job) {
         let thread = job.record.session_id
-        if d.turns.len() >= MOBILE_THREADS && d.turns.keys_cloned().get_cloned(0) is .Some(first) { let _ = d.turns.remove(first) }
-        d.turns.insert(thread.clone(),job.id.clone())
+        note_turn(mut d.turns,thread,job.id)
         d.revision += 1
         d.peer.seen = 0
         reply.start = .Some(move job)
@@ -295,7 +334,7 @@ fn mobile_rpc(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients
             if params is .Some(v) && (try tool_core.check_shape(v)).is_err() { return unavailable(400,"Invalid RPC parameters.") }
             if method.len() > 256 || (id is .Text(s) && s.len() > 512) { return unavailable(400,"Invalid method or id.") }
             key = wire.encode<protocol.FrameId>(id)
-            wait = method == "cowork/session/agent/wait"
+            wait = method is "cowork/session/agent/wait" | "cowork/memory/advanced/generate" | "cowork/memory/advanced/folder/generate"
         }
         .Answer { id, answer } => {
             if data.len() > 2_097_152 { return unavailable(413,"Decision too large.") }
@@ -311,6 +350,7 @@ fn mobile_rpc(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients
             }
         }
     }
+    drop_overflowed(bridge,device)
     let .Some(p) = bridge.with_mutex({ mut b => b.admit(device,grants,key) }) else {
         return unavailable(503,"Mobile connection unavailable.")
     }

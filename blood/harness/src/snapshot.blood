@@ -108,7 +108,8 @@ priv const MAX_PROJECTION_ITEMS: u64 = 65_536
 
 /// Only the UI items are replayed here. Model history supplies the missing user prompts.
 /// It can also contain provider reasoning, raw tool results or media that should stay private.
-fn snapshot(row: storage.SessionRecord, tail: u64) -> Option<protocol.CoworkSnapshot> {
+/// The record of a running turn holds only its prompt. `live` is that turn as the journal has it.
+fn snapshot(row: storage.SessionRecord, tail: u64, live: Option<protocol.Turn> = .None) -> Option<protocol.CoworkSnapshot> {
     if row.data.messages.len() + row.data.todos.len() > MAX_PROJECTION_ITEMS { return .None }
     let .Some(raw) = row.data.provider_state else { return .None }
     let size = raw.encode().len()
@@ -122,6 +123,9 @@ fn snapshot(row: storage.SessionRecord, tail: u64) -> Option<protocol.CoworkSnap
         if size > MAX_PROJECTION_BYTES { return .None }
     }
     let .Some(history) = turn_history(row.data) else { return .None }
+    if live is .Some(now) && !now.items.is_empty() {
+        for t in mut history.turns { if t.id == now.id { t.items = now.items.clone() } }
+    }
     let count = row.data.messages.len() + row.data.todos.len()
     for t in history.turns {
         count += t.items.len()

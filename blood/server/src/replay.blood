@@ -53,6 +53,13 @@ priv fn replay_frame(peer: Peer, frame: str) -> Option<str> {
     visible_frame(peer,method,value,frame)
 }
 
+/// Half of what fits in a phone's queue.
+priv fn fits_phone(frames: [str]) -> bool {
+    let bytes: u64 = 0
+    for frame in frames { bytes += frame.len() }
+    frames.len() <= MOBILE_FRAMES/2 && bytes <= MOBILE_BYTES/2
+}
+
 fn attach(home: harness.Home, mut peer: Peer, id: protocol.FrameId, result: protocol.ThreadResumeResult,
     p: protocol.ThreadResumeParams) -> Vec<str> needs { harness.Disk } {
     peer.seen = 0
@@ -70,6 +77,12 @@ fn attach(home: harness.Home, mut peer: Peer, id: protocol.FrameId, result: prot
     }
     if after > 0 && after < thread.last_event_seq && result.replay_health is .Some(h) && h.trusted {
         let page = harness.since(home,p.thread_id,after) catch { fault => return [protocol.refuse(.Some(id.clone()),fault)] }
+        // A phone that was away for long would lose its connection over the replay, come back and ask for the same again.
+        // It reads the whole chat next in any case.
+        if peer.phone && !fits_phone(page.frames) {
+            page.frames.clear()
+            page.health.snapshot_required = true
+        }
         let attached = protocol.ThreadResumeResult { thread: thread.clone(), replay_health: .Some(page.health) }
         frames[0] = protocol.answer(id,.ThreadResume(attached))
         for data in page.frames { if replay_frame(peer,data) is .Some(frame) { frames.push(frame.clone()) } }
@@ -90,6 +103,9 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
     mut store: harness.Reader) -> bool needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc } {
     if !flush_files(c,home,mut peer,sticky) { return false }
     let .Some(news) = sticky.with_mutex({ mut clients => clients.news_for(peer) }) else { return true }
+    if !peer.agent_owner.is_empty() {
+        for late in sticky.with_mutex({ mut clients => clients.answers_for(peer.agent_owner) }) { if !send_text(c,late) { return false } }
+    }
     for data in news.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
     peer.heard = news.heard
     peer.busy = news.busy

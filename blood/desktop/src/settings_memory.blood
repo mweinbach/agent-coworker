@@ -44,6 +44,8 @@ priv fn model_choice(s: State, mut v: ui.View<Msg>, p: Paint, name: (str,str), u
         let items: Vec<MenuItem> = [MenuItem { label: usual.clone(), msg: choose(""), checked: value == "", group: .Some("Automatic") }]
         let last = ""
         for m in s.choices {
+            // Its terms only allow chats with Antigravity itself.
+            if m.provider == "antigravity-acp" { continue }
             let id = "${m.provider}:${m.id}"
             let group: Option<str> = if m.provider != last { .Some(s.provider_title(m.provider)) } else { .None }
             last = m.provider.clone()
@@ -66,7 +68,7 @@ priv fn memory_part(s: State, mut v: ui.View<Msg>, p: Paint, files: bool) {
         limited_switch(mut v,p,"switch","Advanced memory",Flip { on: files, can: open },.Set(.Memory(.Files)))
     }
     if !files { return }
-    setting(mut v,p,"model",Setting { title: "Memory generation model", about: "Model used to summarize turns into memory files.", wide: 240.0 }) { mut v =>
+    setting(mut v,p,"model",Setting { title: "Memory generation model", about: "Model that decides what to remember after each turn. The default is a small model of the chat's own provider.", wide: 240.0 }) { mut v =>
         model_choice(s,mut v,p,("memory-model","Memory generation model"),"Default (economical)",s.defaults.text("memoryGenerationModel")) { id => .Set(.Memory(.Model(id.clone()))) }
     }
 }
@@ -198,11 +200,13 @@ priv fn memory_row(s: State, mut v: ui.View<Msg>, p: Paint, key: str, row: Memor
 priv fn files_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     let m = s.pages.memory
     let open = s.link == .Open
-    section_header(mut v,p,"files-head","Memory files","Indexed memory files maintained automatically as you work, or added manually.",28.0) { mut v =>
+    let auto = s.memory_use() == "auto"
+    section_header(mut v,p,"files-head","Memory files",if auto { "Indexed memory files maintained automatically as you work, or added manually." } else { "Indexed memory files that chats can recall." },28.0) { mut v =>
+        press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,open && !s.asking("cowork/memory/advanced/list"),.Set(.Memory(.Read)),.Small)
         press(mut v,p,"add","plus","Add memory",.Soft,open,.Set(.Memory(.New { file: true })),.Small)
     }
     if m.files.is_empty() {
-        if m.files_read { empty_state(mut v,p,"none","bot",("No memories yet","They are written automatically as you work, or add one yourself.")) { mut v => nothing(mut v) } }
+        if m.files_read { empty_state(mut v,p,"none","bot",("No memories yet",if auto { "They are written automatically as you work, or add one yourself." } else { "Add one yourself, or ask Cowork to remember something in a chat." })) { mut v => nothing(mut v) } }
         return
     }
     let found: Vec<u64> = []
@@ -268,7 +272,7 @@ fn memory_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             if d.file {
                 labelled(mut v,p,"name","Name") { mut v => form_field(s,mut v,p,"memory name","Project release convention",0.0) }
                 labelled(mut v,p,"kind","Type") { mut v => select_box(s,mut v,p,"memory-kind","Memory record type",[("note","note"),("user","user"),("feedback","feedback"),("project","project"),("reference","reference")],d.kind,180.0) { id => .Set(.Memory(.Kind(id.clone()))) } }
-                labelled(mut v,p,"about","Description") { mut v => form_field(s,mut v,p,"memory about","Short index summary for recall",0.0) }
+                labelled(mut v,p,"about","Description") { mut v => form_field(s,mut v,p,"memory about","Short summary for recall. Leave blank to use the content.",0.0) }
                 labelled(mut v,p,"text","Content") { mut v => text_area(s,mut v,p,"memory text","Content","Details Cowork should recall",Area { rows: 5, width }) }
                 return
             }

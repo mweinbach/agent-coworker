@@ -384,9 +384,20 @@ fn open_folder(path: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
     if std.os.target() == .Linux { run_quietly("xdg-open",[path.clone()]) } else { (try ui.desktop.reveal_file(path)).is_ok() }
 }
 
-fn post_alert(words: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
-    if std.os.target() == .Linux { return run_quietly("notify-send",["--app-name=Cowork","Cowork",words.clone()]) }
-    (try ui.desktop.notify(ui.desktop.Notification { title: "Cowork", body: words.clone() })).is_ok()
+/// What an alert is called for the system, before the chat that it is about.
+priv const ALERT: str = "chat:"
+
+/// Says that a chat needs the user. A newer alert of the same chat takes the place of the old one.
+fn post_alert(chat: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
+    let words = "A conversation needs your attention."
+    if std.os.target() == .Linux { return run_quietly("notify-send",["--app-name=Cowork","Cowork",words]) }
+    (try ui.desktop.notify(ui.desktop.Notification { title: "Cowork", body: words, identifier: .Some("$ALERT$chat") })).is_ok()
+}
+
+/// The chat of an alert that the user clicked, which is "" for the one that Settings sends.
+fn clicked_alert() -> Option<str> needs { ui.desktop.Host } {
+    let .Some(name) = ui.desktop.poll_notification_click() ?? .None else { return .None }
+    if name.starts_with(ALERT) { .Some(name[ALERT.len()..name.len()].clone()) } else { .None }
 }
 
 /// The tree of the project folder.

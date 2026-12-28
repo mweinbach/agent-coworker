@@ -1,7 +1,7 @@
 /// Unlike Rust, neither memory store consults a process home or a login. "user" is the
 /// private server root. The legacy workspace database stays in the workspace's .cowork.
-/// Manual generation extracts explicit user-authored reminders locally. No unstated
-/// preference is inferred or sent to a provider. No empty backfill advances a cursor.
+/// Generation here saves only what the user asked to remember in so many words. The server
+/// asks a model instead where it can wait for one, see [[generate_memories]].
 namespace harness
 
 fn memory_store(home: Home) -> storage.MemoryStore needs { std.sys.Fs } fails { protocol.Fault } {
@@ -69,7 +69,10 @@ priv fn removed_memory(home: Home, p: protocol.MemoryDeleteParams) -> protocol.M
     reply
 }
 
-priv enum MemoryEdit {
+/// The folder that holds the notes of this project alone.
+pub fn memory_folder(home: Home) -> str needs { std.sys.Fs } { advanced_memory_store(home).workspace_folder_key() }
+
+enum MemoryEdit {
     Read,
     Save { slug: Option<str>, note: memory_tools.AdvancedMemoryInput },
     Remove(str),
@@ -85,7 +88,7 @@ priv fn wire_note(note: memory_tools.AdvancedMemoryEntry) -> protocol.AdvancedMe
 
 /// Use the checked directory and entry operations (including lock and index refresh)
 /// of the same store the model sees. Only the harness can select a folder explicitly.
-priv fn notes(home: Home, cwd: Option<str>, folder: Option<str>, action: MemoryEdit)
+fn notes(home: Home, cwd: Option<str>, folder: Option<str>, action: MemoryEdit)
     -> protocol.AdvancedMemoryListResult needs { Disk, tool_files.FileSys, tool_core.Host } fails { protocol.Fault } {
     check_scope(home,cwd)?
     let store = advanced_memory_store(home)
@@ -98,7 +101,9 @@ priv fn notes(home: Home, cwd: Option<str>, folder: Option<str>, action: MemoryE
             let target = config_core.non_empty(slug.clone() ?? "") ?? note.name.trim()
             if target.is_empty() || target.len() > 512 { fail invalid("A memory needs a name or slug.") }
             if (slug ?? "").is_empty() { target = store.free_slug(dir,target) catch { e => fail invalid(e.message) } }
-            let _ = store.upsert_entry("workspace",folder,target,note) catch { e => fail invalid(e.message) }
+            let had = store.list_entries_in_dir(dir,"workspace") catch { e => fail invalid(e.message) }
+            let old: Option<memory_tools.AdvancedMemoryEntry> = for e in had { if e.slug == target { break .Some(e.clone()) } } else { .None }
+            let _ = store.upsert_entry("workspace",folder,target,in_step(note,old)) catch { e => fail invalid(e.message) }
         }
         .Remove(slug) => {
             if slug.len() > 512 || slug.trim().is_empty() { fail invalid("A valid slug is required.") }
@@ -138,6 +143,16 @@ priv fn notes(home: Home, cwd: Option<str>, folder: Option<str>, action: MemoryE
     protocol.AdvancedMemoryListResult { event: protocol.AdvancedMemoryListEvent {
         session_id: .Some(workspace_session_id(home)), folder: label, folders, memories, global_entries: .Some(shared),
     } }
+}
+
+/// Later chats see the name and the description. Where those are only the beginning of the text, they change along with it.
+priv fn in_step(note: memory_tools.AdvancedMemoryInput, old: Option<memory_tools.AdvancedMemoryEntry>) -> memory_tools.AdvancedMemoryInput {
+    let out = note.clone()
+    if note.description.trim() == "" { out.description = note_about(note.body) }
+    let .Some(before) = old else { return out }
+    if note.description.trim() == note_about(before.body) { out.description = note_about(note.body) }
+    if note.name.trim() == note_name(before.body) { out.name = note_name(note.body) }
+    out
 }
 
 priv fn note_input(slug: Option<str>, name: str, description: str, kind: Option<str>, body: str) -> MemoryEdit {

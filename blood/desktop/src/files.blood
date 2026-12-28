@@ -384,20 +384,33 @@ fn open_folder(path: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
     if std.os.target() == .Linux { run_quietly("xdg-open",[path.clone()]) } else { (try ui.desktop.reveal_file(path)).is_ok() }
 }
 
-/// What an alert is called for the system, before the chat that it is about.
+/// What an alert is called for the system, before the time and the chat that it is about.
 priv const ALERT: str = "chat:"
 
-/// Says that a chat needs the user. A newer alert of the same chat takes the place of the old one.
-fn post_alert(chat: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
-    let words = "A conversation needs your attention."
-    if std.os.target() == .Linux { return run_quietly("notify-send",["--app-name=Cowork","Cowork",words]) }
-    (try ui.desktop.notify(ui.desktop.Notification { title: "Cowork", body: words, identifier: .Some("$ALERT$chat") })).is_ok()
+priv const ALERT_WORDS: str = "A conversation needs your attention."
+
+/// Says that a chat needs the user. A newer alert of the same chat takes the place of the old one, which `posted` knows.
+fn post_alert(chat: str, mut posted: Map<str,str>) -> bool needs { std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    if std.os.target() == .Linux { return run_quietly("notify-send",["--app-name=Cowork","Cowork",ALERT_WORDS]) }
+    send_alert(chat,mut posted)
+}
+
+/// Each alert has a name of its own. While Cowork is in front, macOS only lists one that has the name of an alert that
+/// it still lists, and doesn't show it.
+fn send_alert(chat: str, mut posted: Map<str,str>) -> bool needs { std.sys.Clock, ui.desktop.Host } {
+    if posted.remove(chat) is .Some(old) { let _ = try ui.desktop.dismiss_notification(old) }
+    let name = "$ALERT${std.sys.Clock.wall().ns}:$chat"
+    if (try ui.desktop.notify(ui.desktop.Notification { title: "Cowork", body: ALERT_WORDS, identifier: .Some(name.clone()) })).is_err() { return false }
+    posted.insert(chat.clone(),name)
+    true
 }
 
 /// The chat of an alert that the user clicked, which is "" for the one that Settings sends.
 fn clicked_alert() -> Option<str> needs { ui.desktop.Host } {
     let .Some(name) = ui.desktop.poll_notification_click() ?? .None else { return .None }
-    if name.starts_with(ALERT) { .Some(name[ALERT.len()..name.len()].clone()) } else { .None }
+    if !name.starts_with(ALERT) { return .None }
+    let after = name.find_from(":",ALERT.len()) catch { NotFound {} => return .None }
+    .Some(name[after+1..name.len()].clone())
 }
 
 /// The tree of the project folder.

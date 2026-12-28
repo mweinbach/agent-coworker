@@ -12,6 +12,9 @@ struct Document {
     image: Option<image.Image> = .None,
     image_id: ui.ImageId = ui.ImageId.none(),
     text: TextPane = TextPane {},
+    /// What can be edited, until that begins, and then the edits. There is one at most, also while the preview shows.
+    source: Option<TextSource> = .None,
+    editing: Vec<TextEdit> = [],
     look: PictureLook = PictureLook {},
     width: u32 = 0, height: u32 = 0,
     /// The workbook of a tab that was put aside. The one that shows is in [[State.sheet]].
@@ -32,6 +35,7 @@ fn format(path: str) -> Format {
 fn document(path: str, move bytes: Vec<u8>) -> Document fails { FileError } {
     if bytes.len() > MAX_FILE || path == "" { fail FileError { message: "Preview too large or file name missing." } }
     let d = Document { path: path.clone(), kind: format(path) }
+    if d.kind is .Markdown | .Plain { d.source = text_source(bytes.view_of()) }
     match d.kind {
         .Picture => return picture_document(path,bytes.view_of())?
         .Markdown | .Plain => {
@@ -65,6 +69,7 @@ fn State.flush_editor(mut s: State) -> bool { !s.sheet.is_open() || s.commit_typ
 fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.word_shows() { word_screen(s,mut v,p); return }
     if s.pdf_open() { pdf_screen(s,mut v,p); return }
+    if s.edit_open() { edit_screen(s,mut v,p); return }
     if s.text_open() { text_screen(s,mut v,p); return }
     if s.preview.kind is .Picture { picture_screen(s,mut v,p); return }
     v.col("preview",ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>

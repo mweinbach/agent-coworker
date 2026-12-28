@@ -218,3 +218,12 @@ test "the language of code stays in the file" {
         assert "$name ${code_language(odd.package.trees[odd.main], odd.body()) ?? "-"}" == "$name -"
     }
 }
+
+test "web addresses that stand in Markdown as they are become links" {
+    assert looks_of("See https://x.y/a_b?c=1&d=2. Then") == "See |(https://x.y/a_b?c=1&d=2):https://x.y/a_b?c=1&d=2|. Then"
+    assert looks_of("(http://x.y/w_(z)) and **https://q.r/**!") == "(|(http://x.y/w_(z)):http://x.y/w_(z)|) and |b(https://q.r/):https://q.r/|!"
+    // In code, inside of a link, inside of a word, and with nothing after it, an address stays as it is.
+    assert looks_of("`https://x.y` [https://a.b](https://c.d) shttps://x.y https:// é://") == "c:https://x.y| |(https://c.d):https://a.b| shttps://x.y https:// é://"
+    let d = open_file(create(NewDocument { markdown: .Some("One[^1]\n\n[^1]: Site, https://x.y/news, 2026.") }, sample_options(false))?.bytes)?
+    assert notes_in(d, "footnotes") == "Site, https://x.y/news, 2026."
+}

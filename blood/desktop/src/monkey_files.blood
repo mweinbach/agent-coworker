@@ -31,7 +31,7 @@ fn State.monkey_edit(mut s: State, name: str, body: str) needs { std.sys.Fs } {
     s.link = .Open
     s.reconnect = false
     s.outside = Outside {}
-    let path = std.path.join(s.root,name)
+    let path = host_path.join(s.root,name)
     let .Ok(_) = try std.sys.Fs.make_dir_all(s.root) else { return }
     let .Ok(_) = try std.sys.Fs.write(path,std.bytes.of_str(body)) else { return }
     s.accept_job(.Document { stamp: s.browser.stamp, result: try document(path,std.bytes.of_str(body)) })

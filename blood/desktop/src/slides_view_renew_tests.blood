@@ -109,3 +109,28 @@ test "a new version that can't be opened is never written over without a questio
         assert s.slides.error != "" && s.slides.file.newer && s.slides.file.print() == "start" && s.slides.facts.slides.len() == 5
     }
 }
+
+test "a choice to overwrite that never reached the file doesn't write over a later version" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_desk()
+        let s = open_deck(mut stand)
+        s.slides.file.version = .Some(loose.object([("fingerprint",loose.text("a"))]))
+        s.carry_out(mut stand,.NewSlide)
+        assert s.slides.is_dirty()
+        let link = s.link
+        s.link = .Offline
+        s.slides_file_action(.Overwrite)
+        assert s.slides.file.look == .Compare && s.slides.file.failed != ""
+        s.link = .Open
+        s.slides_file_action(.Overwrite)
+        assert s.slides.file.look == .Overwrite
+        s.slides_failed(Pending { method: OFFICE_OPEN, value: "slides-look" },"Busy.")
+        assert s.slides.file.look == .Compare && s.slides.file.failed == "Busy."
+        s.slides_file_action(.Overwrite)
+        s.slides_offline()
+        s.link = link
+        let theirs = by_agent_deck(mut stand,s.slides.deck,"")?
+        s.looked(mut stand,theirs,"b")
+        assert s.slides.file.newer && s.slides.file.saving.is_none() && s.slides.file.print() == "a"
+    }
+}

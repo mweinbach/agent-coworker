@@ -127,9 +127,14 @@ fn save_user_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Cli
     if saved { learn_from_turn(home,sticky,job,report) }
     // The answer may be too large to save. Without it the thread still works.
     if !saved { saved = (try harness.save(home,job,harness.Finished { messages: [], text: "", success: false, interrupted: true })).is_ok() }
+    let why = if saved { "" } else { harness.trouble(home) ?? "The end of this turn could not be saved." }
     sticky.with_mutex { mut clients =>
         if clients.live.get_view(thread) is .Some(a) && a.id == job.id { let _ = clients.live.remove(thread) }
         if !saved {
+            if clients.unsaved.len() < MOST_UNSAVED { clients.unsaved.push(Unsaved { home: home.clone(), job: job.clone(), output: report.clone() }) }
+            let item = protocol.TurnItem.Error { id: "unsaved:${job.id}", message: why, code: .InternalError, source: .Session,
+                data: .None, client_message_id: .None, steer_request_id: .None }
+            clients.say(thread,protocol.announce(.ItemCompleted(protocol.ItemStartedNotice { thread_id: thread.clone(), turn_id: .Some(job.id.clone()), item })))
             let turn = protocol.TurnCompletedTurn { id: job.id.clone(), status: "failed" }
             clients.say(thread,protocol.announce(.TurnCompleted(protocol.TurnCompletedNotice { thread_id: thread.clone(), turn })))
         }
@@ -144,6 +149,22 @@ fn learn_from_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Cl
     if job.learning(home) is .Some(work) { sticky.with_mutex { mut clients => clients.learn(work) } }
 }
 
+/// The end of a turn that could not be saved, such as on a full disk. Without it the chat takes no further message.
+struct Unsaved { home: harness.Home, job: harness.Job, output: harness.Finished }
+
+priv const MOST_UNSAVED: u64 = 64
+
+/// Tries again to save the ends of turns: those of one chat, before it gets a new message, or all.
+fn Clients.save_late(mut c: Clients, thread: Option<str>) needs { harness.Disk } {
+    if c.unsaved.is_empty() { return }
+    let left: Vec<Unsaved> = []
+    for u in std.mem.take(mut c.unsaved) {
+        if thread is .Some(id) && id != u.job.record.session_id { left.push(u.clone()); continue }
+        if harness.save_late(u.home,u.job,u.output) { c.generation += 1 } else { left.push(u.clone()) }
+    }
+    c.unsaved = move left
+}
+
 /// Turns that never got a worker before the server went.
 fn leftover_turns(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { harness.Disk, tool_files.FileSys, AgentPool } {
     let shared = AgentPool.shared()
@@ -154,6 +175,7 @@ fn leftover_turns(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Cli
         all
     }
     for job in jobs { save_user_turn(home,sticky,job,harness.Finished { messages: [], text: "", success: false, interrupted: true },.None) }
+    sticky.with_mutex { mut c => c.save_late(.None) }
 }
 
 /// What the journal doesn't keep, for the clients that are there now, such as progress. Old ones make room.

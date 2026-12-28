@@ -314,3 +314,39 @@ test "a blocked mobile queue cannot hold up a replacement device or free its out
         mobile_close_all(sticky,b)
     }
 }
+
+test "a device that went away still loses the turns it started, and one that is let in sees what waits" {
+    let b = MobileBridge {}
+    let grants = paired()
+    assert b.admit("phone",grants,"a").is_some()
+    let _ = b.change("phone") { mut d => d.turns.insert("chat","first"); d.stream = 7 }
+    assert b.leave("phone",6).is_none()
+    let .Some(gone) = b.leave("phone",7) else { assert false; return }
+    assert gone.turns.is_empty() && b.devices.is_empty()
+    assert b.admit("phone",grants,"b").is_some()
+    let _ = b.change("phone") { mut d => d.turns.insert("other","second"); d.peer.seen = 4 }
+    let more = MobileGrants { conversations: true, server_requests: true, workspace_events: true }
+    assert b.apply_grants("phone",more).is_none()
+    assert b.devices.get_view("phone") is .Some(d) && d.peer.seen == 0
+    let .Some(owner) = b.forget("phone") else { assert false; return }
+    assert owner.turns.len() == 2 && owner.turns.any({ t => t.1 == "first" }) && owner.turns.any({ t => t.1 == "second" })
+    assert b.forget("phone").is_none() && b.left.is_empty()
+}
+
+test "a device that overflows with no stream open can start over" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+        let bridge = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
+        defer dispose_mobile(move bridge)
+        let grants = paired()
+        bridge.with_mutex { mut b =>
+            assert b.admit("phone",grants,"a").is_some()
+            let _ = b.change("phone") { mut d =>
+                d.peer.ready = true
+                for _i in 0..=MOBILE_FRAMES { let _ = d.send(r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"i","status":"completed"}}}"#) }
+                assert d.out.closed
+            }
+        }
+        assert mobile_open(bridge,"phone",grants).is_some()
+        assert bridge.with_mutex({ mut b => b.devices.get_view("phone") is .Some(d) && !d.out.closed })
+    }
+}

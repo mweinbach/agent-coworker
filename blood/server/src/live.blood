@@ -20,9 +20,6 @@ priv fn external_request(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home:
         let stopped = interrupt_agent_work(p,root)
         return .Some([protocol.answer(id,.TurnInterrupt(protocol.TurnInterruptResult { interrupted: .Some(stopped) }))])
     }
-    if peer.http && typed is .ThreadFork(args) && args.prompt.is_some() {
-        fail harness.invalid("Use a WebSocket to give a fork its first turn.")
-    }
     if !peer.http {
         if subagent_route_for(home,typed,id,peer.agent_owner)? is .Some(frames) {
             tell_all(sticky,profile_news(home,typed))
@@ -68,23 +65,39 @@ fn control_frames(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home: harnes
 }
 
 fn live_post(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, client: str, raw: str)
-    -> Option<str> needs { LiveEffects } {
+    -> str needs { LiveEffects } {
     let current = sticky.with_mutex { mut peers => peers.peers.get_cloned(client) }
-    if current is .Some(peer) && control_frames(sticky,home,peer,raw) is .Some(frames) {
-        freshen_mcp(home,raw)
-        if frames.is_empty() { return .Some("") }
-        return .Some(frames[0].clone())
+    if current is .Some(peer) {
+        if fork_request(peer,raw) is .Some((id,p)) {
+            let reply = fork_with_turn(home,sticky,p,p.prompt ?? "","") catch { error => return protocol.refuse(.Some(id.clone()),error) }
+            return protocol.answer(id,.ThreadFork(reply))
+        }
+        if control_frames(sticky,home,peer,raw) is .Some(frames) {
+            freshen_mcp(home,raw)
+            return frames.get_cloned(0) ?? ""
+        }
     }
     let reply = sticky.with_mutex { mut peers => post(home,mut peers,client,raw) }
+    // Nobody has to stay connected for a turn. The client reads it from the thread, or any socket follows it.
+    if reply.job is .Some(job) { begin_user_turn(home,sticky,job,"") }
     if current.is_some() { freshen_mcp(home,raw) }
-    reply
+    reply.text
+}
+
+/// A fork that comes with the first message of the new chat.
+priv fn fork_request(peer: Peer, raw: str) -> Option<(protocol.FrameId,protocol.ThreadForkParams)> {
+    if !peer.ready { return .None }
+    let .Ok(.Request { id, method, params }) = try protocol.read(std.bytes.of_str(raw)) else { return .None }
+    if method != "thread/fork" { return .None }
+    let .Ok(.ThreadFork(p)) = try client_request(method,params) else { return .None }
+    if p.prompt.is_none() { return .None }
+    .Some((id.clone(),p.clone()))
 }
 
 fn live_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
     -> Vec<str> needs { LiveEffects } {
-    if peer.ready && !peer.http && (try protocol.read(std.bytes.of_str(raw))) is .Ok(.Request { id,method: "thread/fork",params }) &&
-        (try client_request("thread/fork",params)) is .Ok(.ThreadFork(p)) && p.prompt is .Some(prompt) {
-        let reply = fork_with_turn(home,sticky,p,prompt,peer.agent_owner) catch { error =>
+    if fork_request(peer,raw) is .Some((id,p)) {
+        let reply = fork_with_turn(home,sticky,p,p.prompt ?? "",peer.agent_owner) catch { error =>
             return [protocol.refuse(.Some(id.clone()),error)]
         }
         follow(mut peer,reply.thread.id,reply.thread.last_event_seq)

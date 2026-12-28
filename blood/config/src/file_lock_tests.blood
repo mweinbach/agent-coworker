@@ -38,3 +38,20 @@ test "lock files have Rust's names" {
     assert lock_path("/No-Such-Dir/Target", "/locks")
         == "/locks/41d1524ba40f22cf82a40da61f3ab7eaa9c38cc7c82c580b2d721d39a41da8d1.sqlite"
 }
+
+test "a damaged lock file is emptied, and still keeps others out" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = canonicalize(tmp.path())
+        let root = file_lock_root(dir)
+        assert can_lock_file("${dir}/a.json", root)
+        for bad in ["{\"a\": 1, \"b", "\u{0}\u{0}\u{0}\u{0}", "zz".repeat(3000)] {
+            std.sys.write_text(lock_path("${dir}/a.json", root), bad)?
+            let held = FileLock.acquire("${dir}/a.json", root, QUICK)?
+            let other = can_lock_file("${dir}/a.json", root)
+            FileLock.release(move held)
+            assert !other && can_lock_file("${dir}/a.json", root)
+        }
+    }
+}

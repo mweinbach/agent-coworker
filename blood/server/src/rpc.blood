@@ -18,6 +18,10 @@ struct Peer {
     office: OfficeState = OfficeState {},
     agent_owner: str = "",
     http: bool = false,
+    /// Its notices wait in a [[MobileQueue]], which has room for a limited number.
+    phone: bool = false,
+    /// The last of [[Clients.posts]] from this HTTP client.
+    used: u64 = 0,
     /// How many of the [[FileNews]] it had.
     files: Option<u64> = .None,
 }
@@ -81,6 +85,10 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             if method == "initialized" && peer.initialized {
                 let v = params ?? loose.object([])
                 if (try wire.decode<protocol.NoParams>(v)).is_ok() { peer.ready = true }
+                if peer.ready && !peer.http && clients.greeting != "" {
+                    let news = protocol.ErrorNotice { message: std.mem.take(mut clients.greeting), code: .Some("chats_repaired"), source: .Some("session"), data: .None }
+                    return [protocol.announce(.Error(news))]
+                }
             }
             []
         }
@@ -107,7 +115,6 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             }
             if typed is .Ping(_) { return [protocol.answer(id,.Ping(Map.new<str,std.json.Value>()))] }
             if typed is .TurnSteer(p) {
-                if peer.http { return [protocol.refuse(.Some(id.clone()), harness.invalid("Use a WebSocket for active turns."))] }
                 let answer = queue_steer(mut clients,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
                 return [protocol.answer(id,.TurnSteer(answer))]
             }
@@ -116,19 +123,18 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
                 return [protocol.answer(id,.TurnInterrupt(protocol.TurnInterruptResult { interrupted: .Some(stopped) }))]
             }
             if typed is .TurnStart(p) {
-                if peer.http { return [protocol.refuse(.Some(id.clone()), harness.invalid("Use a WebSocket for turns."))] }
                 if p.retry.is_some() && !peer.retry_lineage {
                     return [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.INVALID_REQUEST,
                         "turn/start retry requires the toolRetryLineage client capability."))]
                 }
+                clients.save_late(.Some(p.thread_id.clone()))
                 let before = unread_from(home,peer,p.thread_id)
-                let work = harness.reserve(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
+                let work = harness.reserve(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),harness.explained(home,e))] }
                 return activate(mut peer,mut clients,id,work,Start { before })
             }
             if typed is .CommandExecute(p) {
-                if peer.http { return [protocol.refuse(.Some(id.clone()),harness.invalid("Use a WebSocket for slash commands."))] }
                 let before = unread_from(home,peer,p.thread_id)
-                let work = harness.reserve_command(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
+                let work = harness.reserve_command(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),harness.explained(home,e))] }
                 return activate(mut peer,mut clients,id,work,Start { before, command: true })
             }
             if typed is .ThreadUnsubscribe(p) {
@@ -138,14 +144,14 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
                 return [protocol.refuse(.Some(id.clone()),harness.invalid("End the running turn before deleting this thread."))]
             }
             let special = local_route(home,typed,mut peer,clients) catch {
-                e => return [protocol.refuse(.Some(id.clone()),e)]
+                e => return [protocol.refuse(.Some(id.clone()),harness.explained(home,e))]
             }
             if special is .Some(reply) {
                 clients.tell(reply_news(home,typed,reply))
                 return synchronous_frames(mut peer,id,reply)
             }
             let offline = offline_provider_route(home,typed,harness.workspace_session_id(home)) catch {
-                e => return [protocol.refuse(.Some(id.clone()),e)]
+                e => return [protocol.refuse(.Some(id.clone()),harness.explained(home,e))]
             }
             if offline is .Some(value) { return [protocol.answer(id,value)] }
             match (try harness.route(home,typed)) {
@@ -166,24 +172,29 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
                     }
                     out
                 }
-                .Err(e) => [protocol.refuse(.Some(id.clone()),e)]
+                .Err(e) => [protocol.refuse(.Some(id.clone()),harness.explained(home,e))]
             }
         }
         .Answer { id, answer } => {
-            if id is .Text(key) { let _ = decide(mut clients,peer,key,answer) }
-            []
+            if id is .Text(key) && decide(mut clients,peer,key,answer) { return [] }
+            // An agent that answers the wrong question would otherwise wait forever. Over HTTP an answer gets no reply.
+            if !peer.ready || peer.http || is_phone(peer.agent_owner) { return [] }
+            [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.INVALID_REQUEST,"Nothing waits for this answer. Somebody answered it already, or its turn ended."))]
         }
     }
 }
 
 /// Stickiness is local to this process. A socket owns its Peer on the stack and never uses
-/// a client-chosen HTTP id. Refuse a new id if every slot is in use.
+/// a client-chosen HTTP id. A script may well make up a new id for each run, so a new one takes
+/// the slot of the client that was silent for the longest time.
 struct Clients {
     generation: u64 = 0,
     files: FileNews = FileNews {},
     workspaces: Vec<protocol.Workspace> = [],
     live: std.BTreeMap<str,Active> = std.BTreeMap.new(),
     peers: std.BTreeMap<str, Peer> = std.BTreeMap.new(),
+    /// Counts the messages over HTTP, see [[Peer.used]].
+    posts: u64 = 0,
     /// New chats that a model may name, see [[title_worker]].
     titles: Vec<harness.Naming> = [],
     /// Chats that a model may learn from, see [[memory_worker]].
@@ -192,16 +203,40 @@ struct Clients {
     said: Vec<Said> = [],
     said_last: u64 = 0,
     said_bytes: u64 = 0,
+    /// Ends of turns that could not be saved yet.
+    unsaved: Vec<Unsaved> = [],
+    /// What the first client should know about the start of the server.
+    greeting: str = "",
+    /// See [[newer]].
+    tails: Vec<Tail> = [],
 }
 
-fn post(home: harness.Home, mut clients: Clients, id: str, raw: str) -> Option<str> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
-    let old = clients.peers.get_cloned(id)
-    if old.is_none() && clients.peers.len() >= 128 { return .None }
-    let peer = old ?? Peer { http: true }
+/// How many HTTP clients are remembered at once.
+const MOST_HTTP_CLIENTS: u64 = 256
+
+/// The reply to one HTTP client, and the turn that it asked for.
+struct Posted { text: str = "", job: Option<harness.Job> = .None }
+
+fn post(home: harness.Home, mut clients: Clients, id: str, raw: str) -> Posted needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let peer = clients.peers.get_cloned(id) ?? Peer { http: true }
     let frames = dispatch(home, mut peer, raw, mut clients)
-    if peer.initialized { clients.peers.insert(id.clone(), move peer) }
-    if frames.is_empty() { return .Some("") }
-    .Some(frames[0].clone())
+    let job = std.mem.take(mut peer.pending)
+    if peer.initialized {
+        clients.posts += 1
+        peer.used = clients.posts
+        if !clients.peers.contains(id) && clients.peers.len() >= MOST_HTTP_CLIENTS { forget_oldest(mut clients) }
+        clients.peers.insert(id.clone(), move peer)
+    }
+    Posted { text: frames.get_cloned(0) ?? "", job }
+}
+
+priv fn forget_oldest(mut clients: Clients) {
+    let oldest: Option<(str,u64)> = .None
+    clients.peers.for_each { id, peer =>
+        if oldest is .Some((_,used)) && used <= peer.used { return }
+        oldest = .Some((id.clone(),peer.used))
+    }
+    if oldest is .Some((id,_)) { let _ = clients.peers.remove(id) }
 }
 
 /// A delayed interrupt for an older id can never stop the next turn on the same thread.
@@ -239,7 +274,7 @@ fn serve_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sh
 /// any method-specific notice on this socket. HTTP returns exactly the response object.
 fn local_route(home: harness.Home, typed: protocol.Request, mut peer: Peer, clients: Clients) -> Option<protocol.Reply>
     needs { harness.Disk, tool_files.FileSys, std.os.Libc } fails { protocol.Fault } {
-    if workspace_route(home,typed,clients)? is .Some(v) { return .Some(v.clone()) }
+    if workspace_route(home,typed,clients,peer.phone)? is .Some(v) { return .Some(v.clone()) }
     if office_route(home,typed,mut peer.office)? is .Some(v) { return .Some(v.clone()) }
     if extensions_route(home,typed)? is .Some(v) { return .Some(v.clone()) }
     .None
@@ -269,7 +304,8 @@ priv fn activate(mut peer: Peer, mut clients: Clients, id: protocol.FrameId, wor
         // Publish the id before acknowledging it, even to a different peer.
         clients.live.insert(thread.clone(),Active { id: work.id.clone() })
         clients.generation += 1
-        if !peer.watches.any({ w => w.thread == thread }) { follow(mut peer,thread,how.before) }
+        // Nothing can be sent to an HTTP client by itself. It reads the turn from the thread.
+        if !peer.http && !peer.watches.any({ w => w.thread == thread }) { follow(mut peer,thread,how.before) }
         peer.pending = .Some(work.clone())
     }
     [result]

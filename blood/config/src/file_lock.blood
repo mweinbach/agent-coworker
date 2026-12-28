@@ -55,10 +55,20 @@ priv fn lock_one(path: str, started: u64, options: FileLockOptions) -> bsqlite.D
     if !(st.kind is .File) {
         fail Error.LockFailed { path: path.clone(), message: "lock file is a link or not a regular file" }
     }
+    let emptied = false
     loop {
         match move (try open_locked(path)) {
             .Ok(db) => return move db,
             .Err(e) => {
+                // It holds nothing but the lock. One that a crash or a bad disk damaged must not keep Cowork from starting.
+                // Nobody can have the lock on it, and emptying the same file keeps it so for everyone who tries now.
+                if !emptied && (e is .InvalidHeader | .Corrupt | .Truncated | .Unsupported) {
+                    emptied = true
+                    let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+                    let done = try std.sys.Fs.truncate(fd,0)
+                    std.sys.Fs.close_quiet(move fd)
+                    if done is .Ok(_) { continue }
+                }
                 if !(e is .Busy) { fail Error.LockFailed { path: path.clone(), message: std.text.show(e) } }
                 let waited = (std.sys.Clock.now() - started) / 1_000_000
                 if waited >= options.timeout_ms { fail Error.LockTimeout { path: path.clone(), waited_ms: waited } }

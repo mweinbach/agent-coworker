@@ -63,3 +63,10 @@ test "a sidecar memory grant is explicit and cannot be widened by an argument th
         assert (try other.read(value.view_of(),0)).is_err() && other.empty()
     }
 }
+
+test "a server that can't start says why, and only that" {
+    let said = did_not_start("It stopped.",.Some("Reading.\nThis development home is already in use.\n\n"))
+    assert said.message == "It stopped. It said: This development home is already in use."
+    assert did_not_start("It stopped.",.Some(" \n")).message.starts_with("It stopped. Check that the folder")
+    assert did_not_start("It stopped.",.Some(std.text.repeat("é",2_000))).message.len() < 500
+}

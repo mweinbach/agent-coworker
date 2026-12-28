@@ -17,6 +17,12 @@ fn provider_failed() -> protocol.Fault {
     protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Could not read or update the private provider settings.")
 }
 
+/// The file stays as it is, since someone may still read the keys in it.
+fn provider_damaged(path: str) -> protocol.Fault {
+    let what = if path.ends_with("connections.json") { "your sign-ins and API keys" } else { "your model settings" }
+    protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "The file with $what is damaged: ${path}. Repair it, or move it somewhere else to start with a new one.")
+}
+
 fn provider_disabled() -> protocol.Fault {
     protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "This provider is disabled in the server profile.")
 }
@@ -40,8 +46,8 @@ fn provider_store(home: harness.Home, paths: config.CoworkPaths, cwd: Option<str
     ] {
         if !store_file(paths.root, path, 2_097_152)? { continue }
         let text = config.read_text_bounded(path, 2_097_152) catch { _ => fail provider_failed() }
-        if (try sign_in.check_key(text)).is_err() { fail provider_failed() }
-        let value = std.json.Value.parse(text) catch { _ => fail provider_failed() }
+        if (try sign_in.check_key(text)).is_err() { fail if (try std.json.Value.parse(text)).is_err() { provider_damaged(path) } else { provider_failed() } }
+        let value = std.json.Value.parse(text) catch { _ => fail provider_damaged(path) }
         check_store_size(value, 0, STORE_SIZE)?
     }
 }

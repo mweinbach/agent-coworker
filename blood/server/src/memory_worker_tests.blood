@@ -19,11 +19,18 @@ test "a chat waits once to be learned from, a person's request goes first, and a
     assert c.answers.len() == MOST_MEMORY_WORK
 }
 
+priv fn has_note(home: harness.Home) -> bool needs { harness.Disk, tool_files.FileSys } {
+    (try harness.manage(home,.MemoryAdvancedList(protocol.CwdParams { cwd: .None }))) is .Ok(.Some(.MemoryAdvancedList(all))) && !all.event.memories.is_empty()
+}
+
 test "a model learns from a finished turn, and again when the person asks, without holding up the socket" {
     provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
         let tmp = std.r#test.TempDir.with_prefix("memory-runs")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = agent_home(tmp.path())
+        // The settings are refused inside the workspace.
+        home.cwd = config.join(tmp.path(),"work")
+        std.sys.Fs.make_dir_all(home.cwd)?
         home.memory = .Automatic
         harness.check(home)?
         let thread = parent_for_agents(home)?
@@ -54,6 +61,8 @@ test "a model learns from a finished turn, and again when the person asks, witho
                         let workers = fork { agent_workers(home,clients) }
                         let until = std.sys.Clock.now()+20_000_000_000
                         while std.sys.Clock.now() < until && !clients.with_mutex({ mut c => c.live.is_empty() }) { if !nap(10) { break } }
+                        // Asked too early, the person's request would do the turn's work as well.
+                        while std.sys.Clock.now() < until && !has_note(home) { if !nap(10) { break } }
                         waited = !((try ask_for_memory(clients,peer,.Text("make"),request)) is .Ok(now) && now.is_empty())
                         while std.sys.Clock.now() < until && late.is_empty() {
                             late = clients.with_mutex { mut c => c.answers_for("window") }

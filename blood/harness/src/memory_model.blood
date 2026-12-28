@@ -24,11 +24,11 @@ pub fn Job.learning(j: Job, home: Home) -> Option<Learning> needs { Disk } {
     .Some(Learning { thread: j.record.session_id.clone(), cwd: at.cwd.clone() })
 }
 
-/// Never fails the chat. What it couldn't read this time comes with the next turn.
-pub fn learn(home: Home, work: Learning) needs { Services } {
+/// Never fails the chat. False if something is left, which comes with the next turn.
+pub fn learn(home: Home, work: Learning) -> bool needs { Services } {
     let at = home.clone()
     at.cwd = work.cwd.clone()
-    let _ = try learn_from(at,work.thread)
+    (try learn_from(at,work.thread)).is_ok()
 }
 
 priv fn learn_from(home: Home, thread: str) needs { Services } fails { protocol.Fault } {

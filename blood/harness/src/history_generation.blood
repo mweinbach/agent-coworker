@@ -174,7 +174,7 @@ priv fn store_found(home: Home, folder: Option<str>, note: str, known: [KnownNot
     if !save_advanced_note(home,folder,said) { fail unsaved_memory() }
     let .Some(gone) = old else { return }
     if !gone.ours || gone.text == said { return }
-    let _ = try advanced_memory_store(home).delete_entry("workspace",folder,gone.slug)
+    let _ = advanced_memory_store(home).delete_entry("workspace",folder,gone.slug) catch { _ => fail unsaved_memory() }
 }
 
 priv fn unsaved_memory() -> protocol.Fault { invalid("Could not save the generated memory. The unsaved portion will be retried.") }

@@ -56,6 +56,8 @@ pub enum ErrorKind {
     Disabled,
     /// There is none, and we may not download one.
     NetworkDisabled,
+    /// There is none, and getting one didn't work, as without an internet connection or with a full disk. Not when the user chose one.
+    Unavailable,
     /// The scope was cancelled.
     Stopped,
     Failed,

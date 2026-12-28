@@ -56,6 +56,22 @@ test "columns keep whole words, or give up" {
     assert !fit_words(mut many,[80.0,80.0,80.0],200.0)
 }
 
+/// The addresses of the links in the first block.
+priv fn addresses(text: str) -> str {
+    let out: Vec<str> = []
+    for s in rich_text(text)[0].spans { if s.link != "" { out.push("${s.text}=${s.link}") } }
+    std.text.join(out,"|")
+}
+
+test "links to files open in the ways that models write them" {
+    assert addresses("I made [the report](Heat pump report.docx) and [data](out/Sales%20data.xlsx).") == "the report=Heat pump report.docx|data=out/Sales data.xlsx"
+    assert addresses("[a](Report (2).docx) [b](</w/My plan.md>) [c](/w/My plan.md) [d](file:///w/a.pdf) [e](src/a.rs#L12) [f](src/a.rs:12:3)")
+        == "a=Report (2).docx|b=/w/My plan.md|c=/w/My plan.md|d=/w/a.pdf|e=src/a.rs|f=src/a.rs"
+    assert addresses("See `Heat pump report.docx`, `open report.docx`, `out/plan.xlsx` and `[x](a b.docx)`") == "Heat pump report.docx=Heat pump report.docx|out/plan.xlsx=out/plan.xlsx"
+    assert addresses("[a](http://example.com/@me) [b](../secret file.docx) [c](javascript:alert(1)) [d](note this)") == "a=http://example.com/@me"
+    assert rich_text("```\n[x](a b.docx)\n```")[0].body == "[x](a b.docx)"
+}
+
 test "equations between single signs and round brackets are read, and prices are not" {
     let cases = [
         (r"So \(x^2\) and $E = mc^2$, with $n$.",r"So <x^2> and <E = mc^2>, with <n>."),
@@ -75,7 +91,8 @@ priv fn links(text: str) -> Vec<str> { [s.text.clone() for s in rich_text(text)[
 
 test "a web address in a text is a link, without the signs around it" {
     assert links("See https://a.example/x_y_z. Then (https://b.example/w_(c)), 见https://c.example/d，好") == ["https://a.example/x_y_z","https://b.example/w_(c)","https://c.example/d"]
-    assert links("`https://a.example` http://b.example https://name@c.example").is_empty()
+    assert links("`https://a.example` xhttp://b.example https://name@c.example http:// http").is_empty()
+    assert links("http://b.example, https://a.example and http://c.example/d.") == ["http://b.example","https://a.example","http://c.example/d"]
     assert links("https://medium.com/@name/post") == ["https://medium.com/@name/post"]
     let cell = rich_text("| a |\n| --- |\n| https://a.example |")[0].cells[1][0].clone()
     assert cell.len() == 1 && cell[0].link == "https://a.example"

@@ -115,9 +115,10 @@ test "a download that isn't right" {
             // What the user gets if the server has `pages` for this version.
             let bad = release_of(version, "00".repeat(32), setup)?
             let (wrong, _) = with_server({ _ => bad.clone() }, { base => found(with_var(setup, "COWORK_RUNTIME_BASE_URL", base)) })?
-            assert wrong.starts_with("ErrorKind.Failed: Downloaded runtime archive SHA-256 mismatch for ")
+            assert wrong.starts_with("ErrorKind.Unavailable: Downloaded runtime archive SHA-256 mismatch for ")
             let (missing, _) = with_server({ _ => [] }, { base => found(with_var(setup, "COWORK_RUNTIME_BASE_URL", base)) })?
-            assert missing.contains("the server answered with status 404")
+            assert missing.starts_with("ErrorKind.Unavailable: ") && missing.contains("the server answered with status 404")
+            assert setup.failed_just_now()
             let good = release_of(version, "", setup)?
             let moved: Vec<Page> = [Page { path: good[0].path.clone(), to: "/files/a" }, good[1].clone(), Page { path: "/files/a", body: good[0].body.clone() }]
             let away: Vec<Page> = [Page { path: good[0].path.clone(), to: "file:///etc/hosts" }, good[1].clone()]
@@ -133,7 +134,7 @@ test "a download that isn't right" {
             })?
             assert exact.starts_with("ErrorKind.Failed: Downloaded")
             let (there, asked) = with_server({ _ => moved.clone() }, { base => found(with_var(setup, "COWORK_RUNTIME_BASE_URL", base)) })?
-            assert (there, asked.len()) == ("${version} leased", 3)
+            assert (there, asked.len()) == ("${version} leased", 3) && !setup.failed_just_now()
             assert !names_in(setup.root()).contains(".download-0")
         }
     }

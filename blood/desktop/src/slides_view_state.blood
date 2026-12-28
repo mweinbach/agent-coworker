@@ -99,6 +99,8 @@ enum SlidesAction {
     Show(ShowStep),
     /// A right click on the slide, and one on a slide in the list.
     ShapeMenu(ui.InputEvent), SlideMenu { index: u64, x: f32, y: f32 },
+    /// The menu of what is picked, for a keyboard.
+    KeyMenu { x: f32, y: f32 },
     Stage(ui.InputEvent),
     /// Goes on typing after an edit.
     Resume { of: slide_files.WordsOf, anchor: u64, focus: u64 },
@@ -308,6 +310,7 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
         .Rehearse(moves) => d.rehearse(moves)
         .Show(step) => d.show.steps.push(step)
         .ShapeMenu(e) => d.stage_event(move e)
+        .KeyMenu { .. } => {}
         .SlideMenu { index, .. } => { if !(index < d.facts.slides.len() && d.is_picked(d.facts.slides[index].id)) { d.go_to(index); d.picked = [] }; d.selected = [] }
         .Zoom(step) => d.zoom_by(step)
         .DismissError => d.error = ""

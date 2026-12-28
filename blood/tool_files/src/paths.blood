@@ -45,7 +45,9 @@ pub fn hidden_roots(ctx: tool_core.Context) -> Vec<str> needs { std.sys.Fs } {
     config.root_spellings(paths)
 }
 
-pub fn home_read_roots(home: str) -> Vec<str> { [config.join(home, "skills"), config.join(home, "plugins")] }
+pub fn home_read_roots(home: str) -> Vec<str> {
+    [config.join(home, "skills"), config.join(home, "plugins"), config.join(home, "bundled/skills")]
+}
 
 fn scratchpad(ctx: tool_core.Context) -> str { config.join(ctx.cwd, SCRATCH) }
 

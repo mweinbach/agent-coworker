@@ -217,9 +217,7 @@ priv fn inner_style(outer: Span, n: Node) -> Span {
 fn Node.address(n: Node) -> str {
     let url = n.first(["href","url"])
     if safe_link(url) { return url }
-    let path = n.first(["path","href"])
-    while path.starts_with("./") { path = path[2..].clone() }
-    if project_attachment(path) { path } else { "" }
+    linked_file(n.first(["path","href"]))
 }
 
 priv fn inner_words(from: Vec<protocol.genui.UiNode>, style: Span, mut out: Vec<Span>) {

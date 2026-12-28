@@ -125,6 +125,7 @@ struct State {
     /// The far end of a selection over several lines, in bytes of the whole message.
     across: Option<u64> = .None,
     marks: Marks = Marks {},
+    keys: Keyboard = Keyboard {},
     paste_requested: bool = false,
     references: Vec<Mention> = [],
     attachments: Vec<str> = [],
@@ -266,7 +267,7 @@ enum Effect {
     OpenUrl(str),
     /// Asks for the address of a page that the server stored, and opens one in the browser.
     Page(str), ShowPage(str),
-    ReadLook, ReadZone, SaveReport, OpenLogs,
+    ReadLook, ReadEase, ReadZone, SaveReport, OpenLogs,
     WordSaveAs, WordPicture,
     WritePdf(PdfWrite), WriteText(TextWrite),
     Reveal(str), OpenFile(str,bool), Trash(str), RenameFile(str,str), MakeEntry { path: str, is_folder: bool },
@@ -277,7 +278,7 @@ enum Msg {
     Word(WordAction), Pdf(PdfAction), Reading(TextAction), Edit(TextEdits), Picture(PictureAction), StopOpening,
     Window(WindowAction),
     Popup(PopupAction), Chrome(ChromeAction), Rail(RailAction), File(FileAction),
-    Chat(ChatAction), Model(ModelAction), Marks(MarkAction),
+    Chat(ChatAction), Model(ModelAction), Marks(MarkAction), Keys(KeyAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
@@ -308,9 +309,12 @@ enum Msg {
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_fonts.FontFiles } {
+    // A key that only moves the keyboard closes nothing.
+    if msg is .Keys(action) { s.keys_action(action); return }
     if msg is .Popup(_) {
         let .Popup(action) = move msg else { return }
         let .Some(picked) = s.popup_action(move action) else {
+            s.see_menu_row()
             if s.popup.card == .Models { s.act(.Model(.Open)); cmds.focus(model_find_key()) }
             return
         }
@@ -385,7 +389,7 @@ fn State.act(mut s: State, move msg: Msg) {
     }
     if s.for_helper(msg) { s.helper_act(move msg); return }
     match move msg {
-        .Marks(_) => {}
+        .Marks(_) | .Keys(_) => {}
         .Set(action) => s.setting_action(move action)
         .Word(action) => s.word_action(move action)
         .Pdf(action) => s.pdf_action(move action)

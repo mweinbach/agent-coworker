@@ -57,6 +57,8 @@ pub struct Home {
     pub memory: MemoryPolicy = .Off,
     /// The user's own environment for commands and local MCP servers, without logins. See [[runtime_core.user_env]].
     pub user_env: std.sys.EnvMap = std.sys.EnvMap.empty(),
+    /// The search keys in the environment of the server, which count where the user has saved none in the settings.
+    pub search_keys: config.ToolApiKeys = config.ToolApiKeys {},
     /// The exact spelling supplied at startup, for a supervisor using /tmp on macOS.
     pub launch_path: Option<str> = .None,
 }

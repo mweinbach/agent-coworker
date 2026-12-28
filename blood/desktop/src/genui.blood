@@ -94,7 +94,7 @@ fn State.ask_live(mut s: State) {
             s.live.keep(key,source,!open)
         }
     }
-    let look = (s.dark,s.accent,s.contrast)
+    let look = (s.dark,s.accent,s.is_stark())
     for i in 0..s.live.blocks.len() {
         if s.live.blocks[i].used != s.live.clock { continue }
         if s.live.blocks[i].look != .Some(look) { s.live.blocks[i].stale = true }
@@ -167,7 +167,7 @@ priv fn State.run_live(mut s: State) {
         state: s.live.blocks[i].state.clone(), events: std.mem.take(mut s.live.blocks[i].events), known,
     }
     s.live.blocks[i].stale = false
-    s.live.blocks[i].look = .Some((s.dark,s.accent,s.contrast))
+    s.live.blocks[i].look = .Some((s.dark,s.accent,s.is_stark()))
     s.live.blocks[i].stamp = s.serial
     s.work.push(.Generate { stamp: s.serial, run })
 }

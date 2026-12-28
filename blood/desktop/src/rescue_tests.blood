@@ -69,6 +69,18 @@ test "text that wasn't saved is offered after a crash, and saving it is still up
         assert next.preview.editing[0].pane.text == "One and a half!\nTwo\n" && next.preview.dirty && !next.preview.editing[0].is_stale
         // It is still on the disk, until it is saved.
         assert copies_in(home) == 2
+        // More words, and it dies again.
+        next.types_words(" Later.")
+        next.passes(3500)
+        next.passes(6000)
+        assert copies_in(home) == 2 && rescued_notes(home)[0].body.ends_with(".3.copy")
+        let third = launched(home,"third-run","One\nTwo\n")
+        third.recall_rescue()
+        third.act(.Rescue(.Restore))
+        third.passes(2000)
+        third.passes(3000)
+        assert third.error == "" && third.preview.editing[0].pane.text == next.preview.editing[0].pane.text && third.preview.editing[0].pane.text.contains("Later.")
+        next.act(.UndoFile)
         next.act(.UndoFile)
         assert next.preview.editing[0].pane.text == "One\nTwo\n"
         next.passes(4000)
@@ -184,6 +196,9 @@ test "a damaged copy is never opened, a half written one goes away, and foreign 
         next.act(.Rescue(.Restore))
         next.passes(1000)
         assert next.error.contains("damaged") && !next.file_edited() && next.rescue.offers.len() == 1
+        // Once the document is gone, there is nothing to offer.
+        std.sys.Fs.remove(body)?
+        assert rescued_notes(home).is_empty() && copies_in(home) == 1
     }
 }
 

@@ -37,8 +37,10 @@ struct RescueCopy {
     not_before: u64 = 0,
     /// When a document of another thread was asked for its copy.
     asked: Option<u64> = .None,
-    /// Counts the documents that were written.
+    /// Counts the documents that were written, so that a new one never has the name of the one before.
     number: u64 = 0,
+    /// It came from the disk and the file has just what is in it.
+    is_restored: bool = false,
 }
 
 /// A copy that is being put into the open file.
@@ -235,7 +237,7 @@ priv fn State.look_after_copy(mut s: State, mut c: RescueCopy, f: Unsaved, ms: u
     }
     if c.seen != .Some(f.mark) { c.seen = .Some(f.mark); c.changed_at = ms }
     // A restored copy is the one that the disk has already.
-    if c.is_written && c.copied.is_none() && c.number == 0 { c.copied = .Some(f.mark) }
+    if c.is_restored { c.is_restored = false; c.copied = .Some(f.mark) }
     if c.asked is .Some(began) {
         if s.copy_in_hand(f) is .Some((bytes,state)) {
             c.asked = .None
@@ -478,7 +480,7 @@ priv fn State.rescued(mut s: State, note: RescueNote) {
             if old.is_written { s.rescue.todo.push(.Forget(old.note.clone())) }
             break
         }
-        s.rescue.copies.push(RescueCopy { key: f.key.clone(), note: note.clone(), is_written: true })
+        s.rescue.copies.push(RescueCopy { key: f.key.clone(), note: note.clone(), is_written: true, number: note.number(), is_restored: true })
         return
     }
     // The file has them already.

@@ -34,6 +34,13 @@ struct RescueNote {
     sha: str = "",
 }
 
+/// Which document of its slot the note leads to.
+fn RescueNote.number(n: RescueNote) -> u64 {
+    let parts = n.body.split(".")
+    if parts.len() < 3 { return 0 }
+    std.num.parse_u64(parts[parts.len()-2]) ?? 0
+}
+
 enum RescueTask {
     /// Writes a copy, and drops the one before.
     Keep { note: RescueNote, bytes: Vec<u8>, old: str },
@@ -86,7 +93,10 @@ fn rescued_notes(home: str) -> Vec<RescueNote> needs { std.sys.Fs } {
     for name in names {
         let slot = name.strip_suffix(".json") ?? continue
         let read: Option<str> = try { std.text.from_utf8_slice(std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder,name),MAX_NOTE)?.view_of())? }
-        if move read is .Some(body) && rescue_note(slot,body) is .Some(note) { out.push(note) }
+        if move read is .Some(body) && rescue_note(slot,body) is .Some(note) {
+            // Without its document there is nothing to give back.
+            if names.contains(note.body) { out.push(note) } else { let _ = try std.sys.Fs.remove(std.path.join(folder,name)) }
+        }
     }
     // A document without a note is the rest of a copy that was just being written or dropped.
     for name in names {
@@ -114,7 +124,7 @@ fn RescueTask.run(move t: RescueTask, home: str) -> Option<RescueNews> needs { s
             }
             // The copy that the note still leads to stays when the new one can't be written.
             let extra = if done.is_ok() { old } else { note.body.clone() }
-            if extra != "" { let _ = try std.sys.Fs.remove(std.path.join(folder,extra)) }
+            if extra != "" && (extra != note.body || done.is_err()) { let _ = try std.sys.Fs.remove(std.path.join(folder,extra)) }
             .Some(.Kept { slot: note.slot.clone(), ok: done.is_ok() })
         }
         .Move(note) => {

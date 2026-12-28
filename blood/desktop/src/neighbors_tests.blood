@@ -16,10 +16,10 @@ priv fn arrive(mut d: AllWindows, root: str) {
     let _ = d.tend_neighbors(1)
     assert d.near.orders.any({ o => o is .Open(path) && path == root })
     d.near.orders.clear()
-    d.opened(root,"ws://127.0.0.1:5/ws","t","")
+    d.opened(Joint { root: root.clone(), url: "ws://127.0.0.1:5/ws", token: "t" },"")
     assert d.near.starts.len() == 1 && d.near.starts[0].root == root
     d.near.starts.clear()
-    d.joined(root,true,false,1)
+    d.joined(Joined { root: root.clone(), lineage: true },1)
     let _ = d.tend_neighbors(1)
     assert d.main.root == root && d.main.link is .Open
 }
@@ -125,7 +125,7 @@ test "a project that can't open says why and leaves the others alone" {
     d.main.act(.Workspace(PLANS))
     let _ = d.tend_neighbors(1)
     d.near.orders.clear()
-    d.opened(PLANS,"","","This folder shares files with Notes.")
+    d.opened(Joint { root: PLANS, url: "", token: "" },"This folder shares files with Notes.")
     assert d.main.link is .Offline && d.main.error.contains("shares files") && !d.main.reconnect && d.main.chrome.others_work
     // Trying again asks once more, and doesn't start the server again under the agent.
     d.main.act(.Reconnect)
@@ -171,7 +171,7 @@ test "an answer that came while another chat was open counts as unread, unless a
     assert d.main.chats[0].unread && !d.main.chats[1].unread
     let seen = at_work_in_notes()
     seen.main.act(.Select("b"))
-    seen.small.push(State { mode: .Pop, root: NOTES, active: "a", link: .Open })
+    seen.small.push(State { mode: .Thread, root: NOTES, active: "a", link: .Open })
     seen.receive_from(NOTES,r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"turn","status":"completed"}}}"#)
     assert !seen.main.chats[0].unread
 }

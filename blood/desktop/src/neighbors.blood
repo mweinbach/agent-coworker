@@ -135,8 +135,9 @@ fn AllWindows.forget_neighbors(mut d: AllWindows) {
 }
 
 /// A connection is ready. Only the first one of a server is its `host`.
-fn AllWindows.joined(mut d: AllWindows, root: str, lineage: bool, host: bool, now: u64) {
-    if !d.near.has(root) { d.near.joined.push(Joined { root: root.clone(), lineage, host }) }
+fn AllWindows.joined(mut d: AllWindows, j: Joined, now: u64) {
+    let (root,lineage,host) = (j.root.clone(),j.lineage,j.host)
+    if !d.near.has(root) { d.near.joined.push(j.clone()) }
     if d.near.asked == root { d.near.asked = "" }
     if host && d.main.root == root { d.lead_ready(lineage,now) }
     for s in mut d.small {
@@ -175,8 +176,9 @@ fn AllWindows.parted(mut d: AllWindows, root: str, reason: str, now: u64) {
 }
 
 /// What the server said about a project that it should open too.
-fn AllWindows.opened(mut d: AllWindows, path: str, url: str, token: str, error: str) {
-    if url != "" { d.near.starts.push(Joint { root: path.clone(), url: url.clone(), token: token.clone() }); return }
+fn AllWindows.opened(mut d: AllWindows, j: Joint, error: str) {
+    if j.url != "" { d.near.starts.push(j.clone()); return }
+    let path = j.root.clone()
     if d.near.asked == path { d.near.asked = "" }
     if d.main.root != path || !d.main.chrome.joining { return }
     d.main.chrome.joining = false

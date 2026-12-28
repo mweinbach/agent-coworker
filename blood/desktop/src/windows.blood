@@ -245,14 +245,14 @@ fn AllWindows.hear(mut d: AllWindows, worker: client.Worker, root: str, host: bo
         if !(e is .Frame(_)) { dirty = true }
         match move e {
             .Ready(lineage) => {
-                d.joined(root,lineage,host,std.sys.Clock.now()/1_000_000)
+                d.joined(Joined { root: root.clone(), lineage, host },std.sys.Clock.now()/1_000_000)
                 if !host { continue }
                 d.main.tell_damage()
                 d.main.remote.opened()
                 if d.main.chrome.then_quick { d.main.chrome.then_quick = false; d.open(.Quick,"") }
             }
             .Frame(frame) => if d.receive_from(root,frame) { dirty = true }
-            .Opened { path, url, token, error } => d.opened(path,url,token,error)
+            .Opened { path, url, token, error } => d.opened(Joint { root: path, url, token },error)
             .Closed(reason) => {
                 if !host { d.parted(root,reason,std.sys.Clock.now()/1_000_000); continue }
                 d.main.remote.disconnect()
@@ -294,7 +294,7 @@ fn AllWindows.run_local(mut d: AllWindows, host: client.Worker) -> bool needs { 
     for s in mut d.small { if !d.near.has(s.root) && s.run_effects(host,false) { dirty = true } }
     for o in std.mem.take(mut d.near.orders) {
         let sent = match o { .Open(path) => host.open(path), .Shut(path) => host.shut(path) }
-        if !sent && o is .Open(path) { d.opened(path,"","","Cowork's server is busy. Try again in a moment.") }
+        if !sent && o is .Open(path) { d.opened(Joint { root: path.clone(), url: "", token: "" },"Cowork's server is busy. Try again in a moment.") }
     }
     dirty
 }

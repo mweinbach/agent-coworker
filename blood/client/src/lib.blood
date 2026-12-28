@@ -242,7 +242,7 @@ priv fn Worker.session(w: Worker, o: Options) needs { Io } fails { Error } {
     if w.stopped() { return }
     w.communicate(o, peer) { say =>
         // When the server is gone, the socket tells it.
-        if say is .Some(line) { let _ = try child.send(line) }
+        if say is .Some(line) { let _ = (try child.send(line)).is_ok() }
         if (try child.next(0)) is .Ok(.Line { text }) { .Some(text) } else { .None }
     }?
 }

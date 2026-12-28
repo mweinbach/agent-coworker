@@ -43,7 +43,7 @@ fn hear_owner(state: Listener, queue: std.sync.Channel<WorkspaceCommand>) needs 
         for line in whole_lines(mut got) {
             let .Some(order) = read_order(line) else { continue }
             let (status,said) = carry_out(state,order,queue)
-            (try std.sys.Stdio.write_out("${order_answer(order,status,said)}\n")).is_ok()
+            let _ = (try std.sys.Stdio.write_out("${order_answer(order,status,said)}\n")).is_ok()
         }
     }
 }

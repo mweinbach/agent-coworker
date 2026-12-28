@@ -78,11 +78,13 @@ priv fn neighbor(o: Options, other: str) -> str needs { Io } fails { Error } {
 
 test "a server opens a second project for the program that started it, once, and closes it" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let .Some(binary) = std.sys.Env.var("COWORK_TEST_SERVER_BINARY") else { return }
+        let live = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")
         let scratch = std.test.TempDir.new()?
         defer scratch.close_quiet()
         let top = config.canonicalize(scratch.path())
         for dir in ["$top/one/inner","$top/two","$top/home"] { std.sys.Fs.make_dir_all(dir)? }
-        assert neighbor(Options { dir: "$top/one", name: "cowork-desktop", home: "$top/home", server: binary },"$top/two")? == "shut"
+        let o = Options { dir: "$top/one", name: "cowork-desktop", home: "$top/home", server: live.clone() ?? "/invalid-cowork-test-binary" }
+        let said = try neighbor(o,"$top/two")
+        assert if live.is_some() { said is .Ok("shut") } else { said.is_err() }
     }
 }

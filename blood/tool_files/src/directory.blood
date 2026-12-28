@@ -12,13 +12,70 @@ fn leaf_name(path: str) -> str fails { tool_core.Error } {
 
 /// All callers hold an open parent, and the only names passed to *at are one ordinary component.
 fn leaf(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { tool_core.Error } {
-    if s is "" | "." | ".." || s.contains("/") { fail tool_core.error("Invalid file name.") }
-    std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail tool_core.error("Invalid file name.") }
+    let name = one_name(s)?
+    std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail tool_core.error("Invalid file name.") }
 }
 
-fn pinned_entry(dir: std.os.Fd, name: str) -> Option<std.sys.Stat> needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
-    if std.os.target() is .Windows { fail unsupported() }
-    let at = raw(dir)?
+/// On Windows `:` names a stream inside a file, a space or dot at the end is dropped, and `nul.txt` can be a device.
+fn one_name(s: str) -> str fails { tool_core.Error } {
+    let odd = std.os.target() is .Windows && (s.contains("\\") || !host_path.windows_allows(s))
+    if s is "" | "." | ".." || s.contains("/") || s.contains("\0") || odd { fail tool_core.error("Invalid file name.") }
+    s.clone()
+}
+
+/// An open folder. It stays the same folder whatever happens to its name.
+linear struct Folder { fd: Option<std.os.Fd>, dir: Option<Box<std.sys.WinWatchDir>> }
+
+fn Folder.close(move folder: Folder) needs { std.sys.Fs } {
+    let Folder { fd, dir } = move folder
+    match move fd { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+    match move dir {
+        .Some(held) => {
+            let dir = move held
+            std.sys.pal_watch_win_close_dir(std.Box.take(mut dir))
+        }
+        .None => {}
+    }
+}
+
+/// On Windows a new folder takes the access list of the one above it.
+fn Folder.keep_private(folder: Folder) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if folder.fd is .Some(fd) { std.sys.set_file_mode(fd, config.PRIVATE_DIR_MODE)? }
+}
+
+fn Folder.name(folder: Folder) -> str needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    let lost = tool_core.error("Could not verify the opened folder's real path.")
+    if folder.fd is .Some(fd) { return real_name(fd)? }
+    if folder.dir is .Some(dir) {
+        let units = std.sys.pal_watch_win_final_path(std.Box.view(dir)) ?? fail lost
+        return config.from_final_path(std.sys.utf16_to_utf8(units) catch { std.sys.Utf16Invalid => fail lost })
+    }
+    fail lost
+}
+
+fn Folder.stat(folder: Folder) -> std.sys.Stat needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    if folder.fd is .Some(fd) { return stat_open(fd)? }
+    let name = folder.name()?
+    std.sys.Fs.lstat(name) catch { e => fail io("stat", name, e.kind) }
+}
+
+priv fn Folder.raw(folder: Folder) -> i32 needs { std.sys.Fs } fails { tool_core.Error } {
+    if folder.fd is .Some(fd) { raw(fd)? } else { fail tool_core.error("A native file descriptor is required.") }
+}
+
+/// Windows calls take whole names here. While a folder is open, Windows refuses to rename any folder above it.
+fn Folder.child(folder: Folder, name: str) -> str needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    config.join(folder.name()?, one_name(name)?)
+}
+
+fn pinned_entry(dir: Folder, name: str) -> Option<std.sys.Stat> needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    if std.os.target() is .Windows {
+        let path = dir.child(name)?
+        return .Some(std.sys.Fs.lstat(path) catch {
+            e => if e.kind is .NotFound { return .None } else { fail tool_core.error("Could not check '$name': ${e.kind.message()}") }
+        })
+    }
+    let at = dir.raw()?
     let data = std.sys.zero_stat()
     provide { std.mem.Arena } {
         let c = leaf(name)?
@@ -33,67 +90,84 @@ fn pinned_entry(dir: std.os.Fd, name: str) -> Option<std.sys.Stat> needs { FileS
 const SHARED_FILE_MODE: u32 = 0o666
 const SHARED_DIR_MODE: u32 = 0o777
 
-fn make_folder(dir: std.os.Fd, name: str, mode: u32) needs { std.sys.Fs, FileSys } fails { tool_core.Error } {
-    if std.os.target() is .Windows { fail unsupported() }
+fn make_folder(dir: Folder, name: str, mode: u32) needs { std.sys.Fs, FileSys } fails { tool_core.Error } {
+    if std.os.target() is .Windows {
+        let path = dir.child(name)?
+        std.sys.Fs.create_dir_mode(path, mode) catch {
+            e => fail tool_core.error("Failed to create folder '$name': ${e.kind.message()}")
+        }
+        return
+    }
     provide { std.mem.Arena } {
-        let (at, c) = (raw(dir)?, leaf(name)?)
+        let (at, c) = (dir.raw()?, leaf(name)?)
         let _ = FileSys.mkdir_at(at, c, mode) catch {
             e => fail tool_core.error("Failed to create folder '$name': ${e.message()}")
         }
     }
 }
 
-priv fn child_dir(dir: std.os.Fd, name: str, make: Option<u32>) -> std.os.Fd from {} needs {
+priv fn child_dir(dir: Folder, name: str, make: Option<u32>) -> Folder needs {
     FileSys, std.sys.Fs
 } fails { tool_core.Error } {
-    if std.os.target() is .Windows { fail unsupported() }
-    let at = raw(dir)?
-    let flags = std.os.O_CLOEXEC | std.os.o_directory() | std.os.o_nofollow() | std.os.O_NONBLOCK
     if make is .Some(mode) && pinned_entry(dir, name)?.is_none() { make_folder(dir, name, mode)? }
+    if std.os.target() is .Windows { return top_folder(dir.child(name)?)? }
+    let at = dir.raw()?
+    let flags = std.os.O_CLOEXEC | std.os.o_directory() | std.os.o_nofollow() | std.os.O_NONBLOCK
     provide { std.mem.Arena } {
         let c = leaf(name)?
         let handle = FileSys.open_at(at, c, flags, 0) catch {
             e => fail tool_core.error("Could not pin folder '$name': ${e.message()}")
         }
-        std.os.from_raw(handle)
+        Folder { dir: .None, fd: .Some(std.os.from_raw(handle)) }
     }
 }
 
-fn unsupported() -> tool_core.Error { tool_core.error("This platform has no safe file publication backend.") }
+/// Opens a folder by its whole name. On Windows this can go through a link. The caller compares the name after.
+priv fn top_folder(path: str) -> Folder needs { std.sys.Fs } fails { tool_core.Error } {
+    if std.os.target() is .Windows {
+        let dir = std.sys.pal_watch_win_open_dir(path) ?? fail tool_core.error("Could not open folder '$path'.")
+        return Folder { fd: .None, dir: .Some(Box.new(move dir)) }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail io("open", path, e.kind) }
+    Folder { dir: .None, fd: .Some(move fd) }
+}
 
 /// Walks the absolute, already resolved path. No call follows a parent link, even while creating
 /// directories, which get the mode `make`. Keep only one ancestor handle at a time. Recheck its name before every side effect.
-fn directory(path: str, make: Option<u32>) -> std.os.Fd from {} needs {
+fn directory(path: str, make: Option<u32>) -> Folder needs {
     FileSys, std.sys.Fs, tool_core.Host
 } fails { tool_core.Error } {
-    if std.os.target() is .Windows { fail unsupported() }
-    if path.len() > MAX_PATH || !path.starts_with("/") || config.absolute(path) != path { fail changed(path) }
-    let dir = std.sys.Fs.open("/", .ReadNonBlockNoFollow) catch { e => fail io("open", "/", e.kind) }
-    let here = "/"
-    for name in path.split("/") {
-        if name.is_empty() { continue }
+    if path.len() > MAX_PATH || !host_path.is_abs(path) || config.absolute(path) != path { fail changed(path) }
+    let here = host_path.root(path)
+    let dir = top_folder(here)?
+    for name in host_path.names(path) {
         let next = try {
             tool_core.check_cancelled()?
-            if real_name(dir)? != here { fail changed(path) }
+            if dir.name()? != here { fail changed(path) }
             child_dir(dir, name, make)?
         }
-        std.sys.Fs.close_quiet(move dir)
+        Folder.close(move dir)
         let .Ok(opened) = move next else { fail changed(path) }
         dir = move opened
         here = config.join(here, name)
     }
-    errdefer std.sys.Fs.close_quiet(move dir)
-    if real_name(dir)? != path { fail changed(path) }
+    errdefer Folder.close(move dir)
+    if dir.name()? != path { fail changed(path) }
     move dir
 }
 
-fn temp_file(dir: std.os.Fd, name: str, mode: u32) -> std.os.Fd from {} needs {
+fn temp_file(dir: Folder, name: str, mode: u32) -> std.os.Fd from {} needs {
     std.sys.Fs, FileSys
 } fails { tool_core.Error } {
-    if std.os.target() is .Windows { fail unsupported() }
+    if std.os.target() is .Windows {
+        let path = dir.child(name)?
+        return std.sys.Fs.open(path, .ReadWriteCreateNew) catch {
+            e => fail tool_core.error("Failed to create staging file: ${e.kind.message()}")
+        }
+    }
     let flags = std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_CREAT | std.os.O_EXCL | std.os.O_RDWR
     provide { std.mem.Arena } {
-        let (at, c) = (raw(dir)?, leaf(name)?)
+        let (at, c) = (dir.raw()?, leaf(name)?)
         let n = FileSys.open_at(at, c, flags, mode) catch {
             e => fail tool_core.error("Failed to create staging file: ${e.message()}")
         }
@@ -101,21 +175,35 @@ fn temp_file(dir: std.os.Fd, name: str, mode: u32) -> std.os.Fd from {} needs {
     }
 }
 
-/// Do not unlink a file someone else put in place of ours.
-fn discard(dir: std.os.Fd, name: str, own: Option<std.sys.FileId>, how: i32) needs { FileSys, std.sys.Fs } {
-    if std.os.target() is .Windows || own.is_none() { return }
-    let .Ok(.Some(current)) = try pinned_entry(dir, name) else { return }
-    if current.file_id() != own { return }
+/// `how` is AT_REMOVEDIR for an empty folder, which Windows and Linux both refuse when it isn't empty.
+fn erase(dir: Folder, name: str, how: i32) needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    if std.os.target() is .Windows {
+        let path = dir.child(name)?
+        std.sys.Fs.remove(path) catch { e => fail tool_core.error("Failed to remove '$name': ${e.kind.message()}") }
+        return
+    }
     provide { std.mem.Arena } {
-        let .Ok(raw_name) = try leaf(name) else { return }
-        if (try raw(dir)) is .Ok(at) { let _ = FileSys.unlink_at(at, raw_name, how) }
+        if FileSys.unlink_at(dir.raw()?, leaf(name)?, how) != 0 { fail tool_core.error("Failed to remove '$name'.") }
     }
 }
 
+/// Do not unlink a file someone else put in place of ours.
+fn discard(dir: Folder, name: str, own: Option<std.sys.FileId>, how: i32) needs { FileSys, std.sys.Fs } {
+    if own.is_none() { return }
+    let .Ok(.Some(current)) = try pinned_entry(dir, name) else { return }
+    if current.file_id() == own { let _ = (try erase(dir, name, how)).is_ok() }
+}
+
 /// With no old file we require a *new* name. A rename alone would lose a file that appeared after approval.
-fn put_name(dir: std.os.Fd, stage: str, name: str, replacing: bool) needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
-    if std.os.target() is .Windows { fail unsupported() }
-    let at = raw(dir)?
+fn put_name(dir: Folder, stage: str, name: str, replacing: bool) needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    if std.os.target() is .Windows {
+        let (from, to) = (dir.child(stage)?, dir.child(name)?)
+        if replacing { windows_replace(from, to)? } else if !move_to_new_name(from, to)? {
+            fail tool_core.error("Failed to publish '$name': there is a file with that name now.")
+        }
+        return
+    }
+    let at = dir.raw()?
     provide { std.mem.Arena } {
         let from = leaf(stage)?
         let to = leaf(name)?

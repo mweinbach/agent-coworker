@@ -31,7 +31,6 @@ test "the two HTML definitions match Cowork's Rust catalog" {
 }
 
 test "session markers and published pages reject links, traversal, oversize data and collisions" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let t = std.r#test.TempDir.with_prefix("cowork-render-store")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -64,6 +63,7 @@ test "session markers and published pages reject links, traversal, oversize data
         assert read_html_render_file(ctx, id).is_none()
         std.sys.Fs.remove(doc)?
         std.sys.write_text(second, "untouched")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(second, doc)?
         assert read_html_render_file(ctx, id).is_none()
         delete_session_html_renders(ctx, [ctx.session_id.clone()])
@@ -72,13 +72,13 @@ test "session markers and published pages reject links, traversal, oversize data
 }
 
 test "linked session index refuses publication and undoes its private page" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let t = std.r#test.TempDir.with_prefix("cowork-render-index")?
         defer std.r#test.TempDir.close_quiet(move t)
         let ctx = fake_turn(t.path())?
         let store = html_renders_dir(ctx)
         std.sys.Fs.make_dir_all(store)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(ctx.cwd, std.path.join(store, "sessions"))?
         let id = new_id()?
         assert (try publish(ctx, id, "page")).is_err()
@@ -105,7 +105,6 @@ test "inline HTML only, unavailable preview and invalid arguments" {
 }
 
 test "render, persist, read by ID and delete by session, as in Rust" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.tasks.PoolTasks, tool_core.NoHost, tool_files.FileSys, NoPreview } {
         let t = std.r#test.TempDir.with_prefix("cowork-html")?
         defer std.r#test.TempDir.close_quiet(move t)

@@ -33,7 +33,7 @@ test "spawning narrows the parent's sandbox for built-in roles and explicit scop
             assert loose.string_at(info, "mode") == .Some("workspace-write")
             assert info.get_view("online") is .Some(.Bool { value: false })
             assert info.get_view("scoped") is .Some(.Bool { value: true }) && info.get_view("backend") is .Some(.Bool { value: true })
-            assert loose.member(info, "roots") == .Some(loose.list([loose.text("${dir_ws}/src")]))
+            assert loose.member(info, "roots") == .Some(loose.list([loose.text(config.join(dir_ws, "src"))]))
         }
         ctx.policy = .ReadOnly { network: true }
         let result = child(ctx, .Spawn, input)?

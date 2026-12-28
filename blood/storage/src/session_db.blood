@@ -13,6 +13,8 @@ pub struct OpenOptions {
 
 /// An open `sessions.db`: one connection that writes and (on POSIX) one that only sees committed
 /// data. On Windows, `bsqlite` holds an exclusive lock on the writer until close, so reads share it.
+/// There the write lock too is held from open to close. Whoever took it to open the file would otherwise wait for the
+/// one that has it open, while that one waits for the lock to write.
 pub linear struct SessionDb {
     priv writer: bsqlite.Database,
     priv reader: Option<bsqlite.Database>,
@@ -21,6 +23,8 @@ pub linear struct SessionDb {
     priv busy_timeout_ms: u64,
     priv key: std.crypto.SipKey,
     priv lock: WriteLockOptions,
+    /// On Windows.
+    priv held: Option<WriteLock>,
     /// Journal failures that couldn't be saved yet, by thread.
     priv unsaved_failures: Map<str, JournalFailure>,
     pub path: str,
@@ -43,7 +47,7 @@ pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
         if !parent.is_empty() { config.ensure_private_dir(parent)? }
     }
     let lock = WriteLock.acquire(options.root_dir, "bootstrap_session_db", options.lock)?
-    defer WriteLock.release(move lock)
+    errdefer WriteLock.release(move lock)
 
     let repaired: Option<Repair> = .None
     // Only quarantine when opening/migrating the writer sees file damage (not a reader-only error).
@@ -71,6 +75,10 @@ pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
         let r = open_reader(path, key, options.busy_timeout_ms)?
         .Some(move r)
     }
+    let held: Option<WriteLock> = if std.os.target() is .Windows { .Some(move lock) } else {
+        WriteLock.release(move lock)
+        .None
+    }
     SessionDb {
         writer: move writer,
         reader: move reader,
@@ -79,6 +87,7 @@ pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
         busy_timeout_ms: options.busy_timeout_ms,
         key,
         lock: options.lock,
+        held: move held,
         unsaved_failures: Map.new(),
         path: path.clone(),
         repaired,
@@ -87,8 +96,8 @@ pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
 
 /// Closes the database and moves what's in the `-wal` file into it, as SQLite does. If another process
 /// is using the database, that waits for a later close without blocking on `busy_timeout`.
-pub fn SessionDb.close(move db: SessionDb) needs { std.sys.Fs } {
-    let SessionDb { writer, reader, .. } = move db
+pub fn SessionDb.close(move db: SessionDb) needs { std.sys.Clock, std.sys.Fs } {
+    let SessionDb { writer, reader, held, .. } = move db
     match move reader {
         .Some(r) => bsqlite.Database.close(move r),
         .None => {}
@@ -96,6 +105,14 @@ pub fn SessionDb.close(move db: SessionDb) needs { std.sys.Fs } {
     let _ = try_exec_pragma(mut writer, "PRAGMA busy_timeout=0")
     let _ = checkpointed(mut writer)
     bsqlite.Database.close(move writer)
+    release_held(move held)
+}
+
+priv fn release_held(move held: Option<WriteLock>) needs { std.sys.Clock, std.sys.Fs } {
+    match move held {
+        .Some(lock) => WriteLock.release(move lock)
+        .None => {}
+    }
 }
 
 priv fn try_exec_pragma(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } {
@@ -119,8 +136,8 @@ pub fn SessionDb.write<T>(
 ) -> T needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
     Error, bsqlite.Error, std.os.Errno, std.sys.IoError, E
 } {
-    let lock = WriteLock.acquire(db.root_dir, operation, db.lock)?
-    defer WriteLock.release(move lock)
+    let lock: Option<WriteLock> = if db.held.is_some() { .None } else { .Some(WriteLock.acquire(db.root_dir, operation, db.lock)?) }
+    defer release_held(move lock)
     db.writer.set_clock_wall_ns(std.sys.Clock.wall().ns)
     errdefer {
         if db.writer.is_poisoned() {

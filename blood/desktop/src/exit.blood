@@ -26,7 +26,7 @@ fn State.unsaved_work(s: State) -> bool {
 fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
     dialog(mut v,p,"close","Close Cowork?",440.0,{ => .KeepOpen }) { mut v, q =>
         if s.pending_file_changes() {
-            let name = std.path.file_name(if s.file_edited() { s.open_path() } else { s.parked_edits() }) ?? "This document"
+            let name = host_path.file_name(if s.file_edited() { s.open_path() } else { s.parked_edits() }) ?? "This document"
             paragraph(mut v,"local",if s.sheet.is_open() { "$name has changes that aren't saved yet." } else { "$name has unsaved edits. The original file is unchanged." },q.dim)
         }
         if s.running != "" || s.waiting || s.prompt.is_some() {

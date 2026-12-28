@@ -130,7 +130,7 @@ priv fn get_program(home: harness.Home, id: protocol.ProviderId, finder: AgentFi
             fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR,"Could not download ${agent_name(id)}. Check the connection and try again, or install it on this computer.")
         }
     }
-    let .Some(program) = launched_program(id,got.command,got.args,home.root,finder.version) else { fail provider_failed() }
+    let .Some(program) = launched_program(id,got.command,got.args,home.root,finder.version,home.user_env) else { fail provider_failed() }
     RuntimeSettings.add_found(program)
 }
 

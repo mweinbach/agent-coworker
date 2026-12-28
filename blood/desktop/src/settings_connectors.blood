@@ -110,14 +110,14 @@ priv fn connector_body(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, can: boo
                 }
             }
             v.row("code",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                form_field(s,mut v,p,"secret connector code","Paste OAuth callback URL or code...",std.num.min(280.0,room-90.0))
+                form_field(s,mut v,p,"secret connector code","Paste OAuth callback URL or code...",std.num.min(280.0,room-90.0),if can && s.pages.text("secret connector code").trim() != "" { .Some(.Set(.Server(.SendCode(i)))) } else { .None })
                 press(mut v,p,"send","","Continue",.Soft,can && s.pages.text("secret connector code").trim() != "",.Set(.Server(.SendCode(i))),.Small)
             }
         }
         if c.auth == "api_key" || c.mode == "api_key" {
             let form = "secret connector $key"
             v.row("key",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                secret_field(s,mut v,p,form,"Paste API key...",std.num.min(292.0,room-90.0))
+                secret_field(s,mut v,p,form,"Paste API key...",std.num.min(292.0,room-90.0),if can { .Some(.Set(.Server(.SaveKey(i)))) } else { .None })
                 press(mut v,p,"save","","Save key",.Soft,can && s.pages.text(form).trim() != "",.Set(.Server(.SaveKey(i))),.Small)
             }
         }
@@ -134,7 +134,7 @@ fn server_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
         dialog_scroll(mut v,"form",520.0,10.0) { mut v =>
             page_text(mut v,"about","Configure a remote MCP endpoint or a local command-line connector.",p.dim)
             if !old {
-                labelled(mut v,p,"scope","Scope") { mut v => segments(mut v,p,"parts",[if narrow { "User" } else { "User (all workspaces)" },"Workspace"],if d.folder { 1 } else { 0 }) { i => .Set(.Server(.Place(i == 1))) } }
+                labelled(mut v,p,"scope","Scope") { mut v => segments(mut v,p,"parts",[if narrow { "User" } else { "User (all projects)" },"Project"],if d.folder { 1 } else { 0 }) { i => .Set(.Server(.Place(i == 1))) } }
             }
             labelled(mut v,p,"transport","Transport") { mut v =>
                 segments(mut v,p,"parts",if narrow { ["HTTP","SSE","Local"] } else { ["Remote (HTTP)","Legacy SSE","Local (stdio)"] },match d.kind { "http" => 0, "sse" => 1, _ => 2 }) { i => .Set(.Server(.Kind(match i { 0 => "http", 1 => "sse", _ => "stdio" }))) }
@@ -217,7 +217,7 @@ fn apps_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     for k in s.pages.rows_from("apps",found.len())..s.pages.rows_to("apps",found.len()) {
         let x = a.list[found[k]]
         if k > 0 { hairline(mut v,"line-$k",p) }
-        let marks: Vec<(str,Hue)> = if x.folder { [("Workspace",.Plain)] } else { [] }
+        let marks: Vec<(str,Hue)> = if x.folder { [("Project",.Plain)] } else { [] }
         marks.push(if x.reachable { ("Connected",.Good) } else { ("Directory",.Plain) })
         let link = safe_link(x.url)
         item_row(mut v,p,"app ${x.id}",(x.name.clone(),if x.about == "" { x.id.clone() } else { "${x.id}\n${x.about}" }),marks,44.0+if link { buttons_width(mut v,["Manage in ChatGPT"]) } else { 0.0 }) { mut v =>

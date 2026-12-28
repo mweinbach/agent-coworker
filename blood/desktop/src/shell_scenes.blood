@@ -62,7 +62,7 @@ fn State.shell_scene(mut s: State, name: str) -> bool {
         "rail-sources" => { s.act(.Rail(.Show(.Sources))); s.chrome.rail_over = true }
         "notices" => {
             s.toast(Toast { key: "archived brief", title: "Archived “Quarterly project brief”", undo: "brief" })
-            s.toast(Toast { key: "change slides", title: "Couldn’t rename “Slides for design review”", about: "The workspace server isn’t running. Restart it and try again.", tone: .Bad })
+            s.toast(Toast { key: "change slides", title: "Couldn’t rename “Slides for design review”", about: "The project server isn’t running. Restart it and try again.", tone: .Bad })
         }
         "server-failed" => { s.link = .Offline; s.ready_once = false; s.active = ""; s.feed = Feed {}; s.error = "The server closed before it was ready."; s.closed_why = s.error.clone() }
         "chat-gone" => { s.side = false; s.mode = .Thread; s.active = ""; s.feed = Feed {} }

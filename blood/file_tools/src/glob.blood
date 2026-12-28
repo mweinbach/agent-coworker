@@ -42,7 +42,7 @@ needs { std.sys.Fs, tool_core.Host, tool_files.FileSys } fails { tool_core.Error
             tool_core.check_cancelled()?
             let next = p.step(dir.states, entry.name)
             if next.is_empty() { continue }
-            let path = std.path.join(dir.path, entry.name)
+            let path = host_path.join(dir.path, entry.name)
             let relative = child_path(dir.relative, entry.name)
             if entry.kind is .Dir && p.descends(next) {
                 let child = Folder { path, relative, states: next }

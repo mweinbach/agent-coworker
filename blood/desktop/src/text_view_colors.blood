@@ -15,7 +15,7 @@ enum CodeFamily { Any, Script, Rust, Python, Ruby, Shell, Sql, Lua, Lisp, Data, 
 
 /// The family of the file at `path`, or nothing for a file that is no code.
 fn code_family(path: str) -> Option<CodeFamily> {
-    let name = std.path.file_name(path) ?? ""
+    let name = host_path.file_name(path) ?? ""
     match name.lower() {
         "makefile" | "gnumakefile" | "dockerfile" | "containerfile" => return .Some(.Shell)
         "cmakelists.txt" => return .Some(.Shell)

@@ -62,7 +62,7 @@ test "clearing goes back to the setting below" {
         // The user's config gets the consent, and the workspace's old refusal goes.
         assert t.project_text()? == r#"{"enableMcp":false}"#
         let user_file = join(t.paths().config, "config.json")
-        assert std.sys.Fs.lstat(user_file)?.mode & 0o777 == 0o600
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(user_file)?.mode & 0o777 == 0o600 }
         let c = t.load()?
         assert c.tool_output_limit == .Chars { count: 50_000 } && c.memory_generation_model is .None
         assert c.skill_improvement_model == .Some("b") && c.observability.enabled
@@ -102,6 +102,7 @@ test "a patch is refused before anything is written if the workspace config is b
         let t = test_home(tmp)?
         let elsewhere = tmp.join("elsewhere")?
         std.sys.Fs.make_dir_all(elsewhere)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(elsewhere, join(t.workspace, ".cowork"))?
         let patch = ConfigPatch { set: ConfigChanges { model: .Some("m"), observability_enabled: .Some(true) } }
         let refused = try {

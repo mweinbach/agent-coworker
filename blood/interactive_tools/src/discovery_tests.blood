@@ -27,7 +27,6 @@ priv fn load_in(ctx: tool_core.Context, name: str) -> tool_core.Output
 priv fn folder_of(ctx: tool_core.Context, name: str) -> str { config.join(ctx.cwd, ".cowork/skills/${name}") }
 
 test "the most local installation wins, metadata stays out of the body and indexes are lazy" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("discover")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -66,7 +65,6 @@ test "the most local installation wins, metadata stays out of the body and index
 }
 
 test "group and plugin indexes cannot list hidden siblings" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("catalog")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -99,7 +97,6 @@ test "group and plugin indexes cannot list hidden siblings" {
 }
 
 test "all reads, even after discovery, remain anchored to the original installation" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("swap")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -113,6 +110,7 @@ test "all reads, even after discovery, remain anchored to the original installat
         assert render_skill_body_for_model(item)?.contains("safe")
         let doc = config.join(inside, "SKILL.md")
         std.sys.Fs.remove(doc)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(config.join(outside,"SKILL.md"),doc)?
         assert (try render_skill_body_for_model(item)) is .Err(_)
         assert catalog_for(ctx)?.is_empty()
@@ -136,7 +134,6 @@ test "all reads, even after discovery, remain anchored to the original installat
 }
 
 test "installed plugin scope, explicit skills folders and per-skill switches" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("plugins")?
         defer std.r#test.TempDir.close_quiet(move tmp)

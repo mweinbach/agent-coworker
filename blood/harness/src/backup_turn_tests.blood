@@ -290,7 +290,7 @@ test "Automatic backups decline protected leaves, interruption markers and neste
             let id = managed_start(home)?
             backup_policy(home,true)?
             let file = config.join(home.cwd,path)
-            let parent = std.path.parent(file) catch { NotFound => fail busy() }
+            let parent = std.path.parent_in(std.path.host_flavor(),file) catch { NotFound => fail busy() }
             std.sys.Fs.make_dir_all(parent)?
             std.sys.write_text(file,"synthetic private fixture")?
             let job = reserve(home,backup_turn_input(id,"blocked"))?

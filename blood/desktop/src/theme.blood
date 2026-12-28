@@ -175,6 +175,12 @@ fn display_font() -> str {
 /// Room for the macOS window controls, which sit on top of the content.
 fn window_controls() -> f32 { if std.os.macos() { 80.0 } else { 0.0 } }
 
+/// Room for the buttons Windows draws at the top right, over the content.
+fn window_buttons() -> f32 { if std.os.target() is .Windows { 138.0 } else { 0.0 } }
+
+/// The right inset of a bar that ends at the edge of the window, `usual` where nothing sits on top of it.
+fn right_gap(usual: f32) -> f32 { if window_buttons() > 0.0 { window_buttons()+6.0 } else { usual } }
+
 /// The inset that clears those controls inside a parent that starts at `edge`.
 fn controls_gap(edge: f32) -> f32 {
     if window_controls() > 0.0 { std.num.max(0.0,window_controls()+8.0-edge) } else { 0.0 }

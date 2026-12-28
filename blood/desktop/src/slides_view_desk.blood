@@ -371,8 +371,8 @@ fn read_chosen(path: str, goal: SlideGoal, folder: str, room: u64) -> (Vec<u8>,s
     }
     if found.is_none() { fail FileError { message: "PowerPoint can't play this kind of file. Use MP4, MOV, M4A, MP3, or WAV." } }
     if fits { return (bytes,"") }
-    let link = std.path.relative(folder,path)
-    if link == "" || link.starts_with("/") { fail FileError { message: "It is too large to go inside the presentation. Move it to the folder of this presentation and add it again. The presentation then links to it." } }
+    let link = host_path.relative_link(folder,path)
+    if link == "" || link.starts_with("/") || host_path.is_abs(link) { fail FileError { message: "It is too large to go inside the presentation. Move it to the folder of this presentation and add it again. The presentation then links to it." } }
     ([],link)
 }
 

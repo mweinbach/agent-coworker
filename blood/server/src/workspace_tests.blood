@@ -20,7 +20,6 @@ priv fn mkdir_request(home: harness.Home, json: str) -> WorkspaceReply needs { W
 }
 
 test "workspace explorer lists folders first and serves a bounded text read and binary preview" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-explorer")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -38,7 +37,7 @@ test "workspace explorer lists folders first and serves a bounded text read and 
         assert files.status == 200
         let shown = wire.parse<Vec<WorkspaceEntry>>(std.bytes.to_str(files.body)?)?
         assert shown.len() == 2 && shown[0].is_directory && shown[0].name == "nested-dir"
-        assert shown[1].name == "hello +.txt" && shown[1].path == "${home.cwd}/hello +.txt"
+        assert shown[1].name == "hello +.txt" && shown[1].path == config.join(home.cwd,"hello +.txt")
         assert shown[1].size_bytes == .Some(18) && shown[1].modified_at_ms.is_some()
         let all = get_file(home, "list","path=.&includeHidden=true")?
         assert wire.parse<Vec<WorkspaceEntry>>(std.bytes.to_str(all.body)?)?.len() == 3
@@ -66,7 +65,6 @@ test "workspace explorer lists folders first and serves a bounded text read and 
 }
 
 test "workspace refuses traversal, sibling prefixes, bad encoding and multi-component directory names" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-paths")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -111,7 +109,6 @@ test "workspace files keep names that end in a space or have a backslash" {
 }
 
 test "workspace links confer neither access nor metadata and cannot redirect mkdir" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -119,6 +116,7 @@ test "workspace links confer neither access nor metadata and cannot redirect mkd
         let other = config.join(config.canonicalize(tmp.path()), "other")
         std.sys.Fs.create_dir(other)?
         std.sys.write_text("$other/note","outside")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(other,"${home.cwd}/alias")?
         std.sys.Fs.symlink("$other/note","${home.cwd}/link")?
         std.sys.Fs.symlink("$other/missing","${home.cwd}/dangling")?
@@ -151,7 +149,6 @@ priv fn mutate_entry(home: harness.Home, action: str, form: str) -> WorkspaceRep
 }
 
 test "workspace explorer moves single entries without overwriting and keeps trash in the pinned project" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-move")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -181,13 +178,13 @@ test "workspace explorer moves single entries without overwriting and keeps tras
 }
 
 test "workspace trash creation refuses an external alias without moving a source" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, MoveSys, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-trash")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
         let outside = config.join(config.canonicalize(tmp.path()),"sibling")
         std.sys.Fs.create_dir(outside)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(outside,"${home.cwd}/.cowork-trash")?
         std.sys.write_text("${home.cwd}/only","keep")?
         assert (try mutate_entry(home,"trash",r#"{"path":"only"}"#)).is_err()
@@ -237,7 +234,6 @@ test "workspace descriptors preserve desktop ids and reject unknown switches wit
 }
 
 test "workspace grants reject home overlap, links, duplicates and arbitrary siblings" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("cowork-launch-grants")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -250,6 +246,7 @@ test "workspace grants reject home overlap, links, duplicates and arbitrary sibl
         for folder in [dev.clone(),current.clone(),neighbor.clone(),pool.clone(),second.clone(),config.join(second,"inside"),config.join(pool,".hidden")] {
             std.sys.Fs.create_dir(folder)?
         }
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(neighbor,"$pool/escape")?
         std.sys.Fs.symlink(second,"$pool/alias")?
         let args = Args { cwd: current.clone() }
@@ -277,7 +274,6 @@ test "workspace grants reject home overlap, links, duplicates and arbitrary sibl
 }
 
 test "workspace listing and preview refuse ambiguous controls and keep bounds independent of key spelling" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-query")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -294,7 +290,6 @@ test "workspace listing and preview refuse ambiguous controls and keep bounds in
 }
 
 test "a folder with too many entries shows its folders and its first files" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-many")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -312,7 +307,7 @@ test "a chat without a project runs in its own folder of the home, and nothing e
         defer tmp.close_quiet()
         let base = config.canonicalize_physical(tmp.path())
         let id = "0123456789abcdef0123456789abcdef"
-        let chat = "$base/chats/oneoff-$id"
+        let chat = config.join(config.join(base,"chats"),"oneoff-$id")
         for dir in [chat.clone(),"$chat/inner","$base/chats/other","$base/chats/oneoff-short","$base/.cowork/chats/oneoff-$id","$base/oneoff-$id"] { std.sys.Fs.make_dir_all(dir)? }
         let args = Args { cwd: chat.clone() }
         assert launch_roots(args,base) is .Some(roots) && roots.primary.path == chat && roots.projects.len() == 1
@@ -320,6 +315,7 @@ test "a chat without a project runs in its own folder of the home, and nothing e
             args.cwd = dir.clone()
             assert launch_roots(args,base).is_none()
         }
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("$base/.cowork","$base/chats/oneoff-${"a".repeat(32)}")?
         args.cwd = "$base/chats/oneoff-${"a".repeat(32)}"
         assert launch_roots(args,base).is_none()

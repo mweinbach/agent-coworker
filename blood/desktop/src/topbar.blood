@@ -23,7 +23,7 @@ fn topbar(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, now: Shown) {
     let w = v.vp().w
     let small = w < 420.0
     let chat = !(s.screen is .Projects | .Workspace)
-    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: if f.narrow { controls_gap(0.0) + 4.0 } else { std.num.max(6.0,corner_start()+corner_buttons()*CONTROL+4.0-now.side) }, right: 12.0 } }) { mut v =>
+    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: if f.narrow { controls_gap(0.0) + 4.0 } else { std.num.max(6.0,corner_start()+corner_buttons()*CONTROL+4.0-now.side) }, right: if now.rail > 0.0 { 12.0 } else { right_gap(12.0) } } }) { mut v =>
         if f.narrow {
             app_menu_button(s,mut v,p)
             glyph(mut v,p,"sidebar","side-left","Toggle navigation drawer",s.drawer,.Drawer)
@@ -59,7 +59,7 @@ priv fn title_button(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, now: Sho
     let open = s.popup.card == .Details
     let project = s.project_folder() && w >= COMPACT && now.page >= 520.0
     let name = shorten(folder_title(s.root),24)
-    let room = now.page-56.0-if f.side > 0.0 { 0.0 } else { 130.0 }-if now.rail > 0.0 { 0.0 } else { 34.0 }-if s.busy() { 114.0 } else { 0.0 }-if project { v.measure_text(name,font(14.0,0))+20.0 } else { 0.0 }
+    let room = now.page-56.0-if f.side > 0.0 { 0.0 } else { 130.0 }-if now.rail > 0.0 { 0.0 } else { 34.0+window_buttons() }-if s.busy() { 114.0 } else { 0.0 }-if project { v.measure_text(name,font(14.0,0))+20.0 } else { 0.0 }
     let shown = fitted(mut v,title,font(14.0,1),std.num.max(room,46.0))
     let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { p.ground }), hover_bg: .Some(if open { p.pressed } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
     v.row("title",ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
@@ -156,9 +156,10 @@ fn details_card(s: State, mut v: ui.View<Msg>, p: Paint) {
 fn connection_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.root == "" || s.link == .Open || s.server_failed() { return }
     let waits = s.link == .Starting
-    let (title,about) = if waits { ("Connecting to the workspace server…","This usually takes a moment.") }
-        else if s.comes_back() { ("Workspace connection lost","Reconnecting by itself. You can keep writing.") }
-        else { ("Workspace connection lost","Restart the workspace server to restore live updates.") }
+    let (title,about) = if waits { ("Connecting to the project server…","This usually takes a moment.") }
+        else if s.folder_gone() { ("“${shorten(folder_title(s.root),60)}” is not where it was","Put the folder back and Cowork opens it, or remove the project in the sidebar.") }
+        else if s.comes_back() { ("Project connection lost","Reconnecting by itself. You can keep writing.") }
+        else { ("Project connection lost","Restart it to keep working here.") }
     let bg = v.style(ui.Style { bg: .Some(p.tint(if waits { p.info } else { p.danger },0.10)) })
     v.row("connection",ui.Box { style: bg, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0,8.0) }) { mut v =>
         if waits { ui.kit.spinner(mut v,"spinner",14.0,p.info) } else { symbol(mut v,"icon","circle-alert",16.0,p.danger) }
@@ -166,9 +167,12 @@ fn connection_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
             caption(mut v,"title",title,p.text,14.0,1,true)
             if v.vp().w >= 560.0 { caption(mut v,"about",about,p.dim,13.0,0,true) }
         }
-        if !waits { action(mut v,p,"restart",if s.comes_back() { "Reconnect now" } else { "Restart server" },.Soft,.Reconnect,.Small) }
+        if !waits { action(mut v,p,"restart",if s.folder_gone() { "Look again" } else if s.comes_back() { "Reconnect now" } else { "Restart server" },.Soft,.Reconnect,.Small) }
     }
 }
+
+/// The connection failed because the folder was moved, renamed or deleted.
+fn State.folder_gone(s: State) -> bool { s.link == .Offline && !s.one_off && s.closed_why.starts_with(client.FOLDER_GONE) }
 
 /// The server of this folder never answered.
 fn State.server_failed(s: State) -> bool { s.root != "" && s.link == .Offline && !s.ready_once && !s.reconnect && s.closed_why != "" }
@@ -200,4 +204,12 @@ test "what went wrong with the server is not mixed up with other problems, and s
     assert s.server_failed() && s.shows_toasts() && s.closed_why == "Could not start it."
     s.act(.Dismiss)
     assert s.server_failed()
+}
+
+test "a project whose folder was moved says so, not that its connection was lost" {
+    let s = State { root: "/work/bakery", active: "", ready_once: true }
+    s.closed(client.FOLDER_GONE)
+    assert s.folder_gone() && !s.shows_toasts() && !s.server_failed()
+    s.closed("The connection ended.")
+    assert !s.folder_gone() && s.shows_toasts()
 }

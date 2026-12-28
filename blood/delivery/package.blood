@@ -6,6 +6,7 @@ Package {
     src: "src"
     caps: [.Env, .Fs, .Process, .Random, .Stdio]
     deps: [
+        Dep { name: "host_path" }
         Dep { name: "release", caps: [.Env, .Fs, .Random, .Stdio] }
         Dep { name: "updater", caps: [.Fs] }
     ]

@@ -173,7 +173,7 @@ priv fn start_studio(
     if now >= deadline { return false }
     let cmd = std.sys.Command {
         program: program.clone(), args: ["server","start","--port",port], cwd: home.root.clone(),
-        env: .Some(["HOME=${home.root}", "PATH=/usr/bin:/bin"]), stdout: .Null, stderr: .Null,
+        env: .Some(entries_of(private_env(home.root,home.user_env))), stdout: .Null, stderr: .Null,
         timeout_ns: std.num.min(deadline - now, 10_000_000_000),
     }
     let .Ok(ran) = try std.sys.run_bytes(cmd, 4096) else { return false }

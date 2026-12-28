@@ -100,7 +100,7 @@ fn fit_on_screen(at: native_shell.Area, areas: Vec<native_shell.Area>) -> native
 }
 
 fn Native.restore(mut n: Native, home: str) needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(home,PLACE_FILE),4096) catch { std.sys.IoError { .. } => return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(host_path.join(home,PLACE_FILE),4096) catch { std.sys.IoError { .. } => return }
     let .Some(place) = read_place(std.text.from_utf8_lossy(bytes.view_of())) else { return }
     n.first_size = .Some(ui.app.Size { w: place.wide, h: place.high })
     n.place = .Some(place)
@@ -150,19 +150,59 @@ priv fn AllWindows.keep_place(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>, 
         if now-since < SETTLED { return }
         d.native.place = .Some(place)
         d.native.moved = .None
-        let _ = try std.sys.Fs.write_atomic(std.path.join(d.main.home,PLACE_FILE),std.bytes.of_str(place.written()).view_of())
+        let _ = (try std.sys.Fs.write_atomic(host_path.join(d.main.home,PLACE_FILE),std.bytes.of_str(place.written()).view_of())).is_ok()
         return
     }
     d.native.moved = .Some((place,now))
 }
 
+/// How much of the top of a window Windows drags it with, and the size of the steps that [[clickable_top]] takes.
+priv const DRAGS: f32 = 36.0
+priv const STEP_X: f32 = 4.0
+priv const STEP_Y: f32 = 6.0
+
+/// The parts of the top edge that do something when they are clicked.
+fn clickable_top(w: ui.Scene<Msg>) -> Vec<native_shell.Spot> {
+    let spots: Vec<native_shell.Spot> = []
+    let wide = w.vp().w
+    let y: f32 = 0.0
+    while y < DRAGS {
+        let from: f32 = -1.0
+        let x: f32 = 0.0
+        while x < wide+STEP_X {
+            let takes = x < wide && w.pick(.Control,x+STEP_X/2.0,y+STEP_Y/2.0).is_some()
+            if takes && from < 0.0 { from = x }
+            if !takes && from >= 0.0 {
+                spots.push(native_shell.Spot { x: from, y, w: x-from, h: STEP_Y })
+                from = -1.0
+            }
+            x += STEP_X
+        }
+        y += STEP_Y
+    }
+    spots
+}
+
+/// Keeps the buttons at the top of every window from dragging it.
+priv fn AllWindows.free_the_top(d: AllWindows, mut r: ui.app.Runner<u64,Msg>) needs { native_shell.System } {
+    if !std.os.windows() { return }
+    for id in d.open_ids() {
+        let .Some(i) = r.find_slot(id) else { continue }
+        let .Some(slot) = r.take_slot(i) else { continue }
+        let (wide,spots) = (slot.session.scene.vp().w,clickable_top(slot.session.scene))
+        r.restore_slot(i,move slot)
+        native_shell.System.clickable(id,wide,spots)
+    }
+}
+
 /// Everything of the system that has a turn of its own. Says whether something on the screen changed.
-fn AllWindows.tend_native(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { native_shell.System, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
+fn AllWindows.tend_native(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { native_shell.System, ui.WindowHost, ui_desktop.Host, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
     let dirty = d.hear_system()
     let now = std.sys.Clock.now()
     if now-d.native.looked >= LOOK_EVERY {
         d.native.looked = now
         d.keep_place(mut r,now)
+        d.free_the_top(mut r)
         if clicked_alert() is .Some(chat) { d.follow_alert(chat); dirty = true }
         if asked_to_open(d.main.home) is .Some(ask) { d.answer_ask(ask); dirty = true }
     }

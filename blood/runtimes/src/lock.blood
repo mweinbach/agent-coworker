@@ -105,10 +105,9 @@ priv fn look_at_barrier(path: str) -> Barrier needs { std.sys.Fs, std.sys.Clock,
     if newest is .Some(n) && now - n > LONGEST_NS { .Abandoned } else { .InUse }
 }
 
-/// Whether `pid` is a process that runs, and not this one. Windows doesn't tell us, so there it may be.
+/// Whether `pid` is a process that runs, and not this one.
 priv fn is_other_process(pid: u64) -> bool needs { std.sys.Process } {
     if pid == 0 || pid > 2_147_483_647 || pid == std.sys.Process.pid().to_u64() { return false }
-    if std.os.target() is .Windows { return true }
     match (try std.sys.Process.kill(pid, 0)) {
         .Ok(_) => true
         .Err(e) => e.code != std.os.ESRCH

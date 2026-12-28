@@ -98,13 +98,13 @@ test "50 MiB single-line streaming, including an exact deep window and split UTF
 }
 
 test "checked paths and walks reject links outside roots even in unhidden and explicit folders" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
         let tmp = std.r#test.TempDir.with_prefix("file-scopes")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ctx = workspace(tmp.path())?
         let target = config.join(ctx.home, "private.txt")
         std.sys.write_text(target, "outside-only marker")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(target, config.join(ctx.cwd, "link.txt"))?
         std.sys.Fs.symlink(ctx.home, config.join(ctx.cwd, "elsewhere"))?
         std.sys.Fs.symlink(".", config.join(ctx.cwd, "cycle"))?

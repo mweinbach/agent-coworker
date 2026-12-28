@@ -60,7 +60,11 @@ fn Ignores.new(root: str, file_glob: str, windows: bool) -> Ignores fails { tool
     filters
 }
 
-priv fn directory_prefix(dir: str) -> str { if dir.ends_with("/") { dir.clone() } else { "$dir/" } }
+/// The search compares paths with `/`, on Windows too.
+priv fn directory_prefix(dir: str) -> str {
+    let slashed = if std.os.target() is .Windows { dir.replace("\\", "/") } else { dir.clone() }
+    if slashed.ends_with("/") { slashed } else { "$slashed/" }
+}
 
 priv fn hidden_floor(name: str) -> bool {
     match std.text.ascii_lower_str(name) { ".git" | ".ssh" | ".aws" | ".gnupg" | ".kube" | ".azure" => true, _ => false }
@@ -93,7 +97,7 @@ fn Ignores.search(i: Ignores, path: str, name: str, dir: bool, git_at: u64) -> b
 fn Ignores.read(mut rules: Ignores, ctx: tool_core.Context, base: str, leaf: str, rank: u8, timer: Deadline)
 needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { tool_core.Error, Stop } {
     timer.check()?
-    let path = if rank == 1 { leaf.clone() } else { std.path.join(base, leaf) }
+    let path = if rank == 1 { leaf.clone() } else { host_path.join(base, leaf) }
     let .Ok(real) = try tool_files.read_path(ctx, path) else { return }
     if real != path { return }
     let .Ok(meta) = try tool_files.info(ctx, real) else { return }
@@ -121,7 +125,7 @@ needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { 
 fn Ignores.add(mut rules: Ignores, ctx: tool_core.Context, dir: str, parent_repo: u64, timer: Deadline) -> u64
 needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { tool_core.Error, Stop } {
     let repo = parent_repo
-    let git = std.path.join(dir, ".git")
+    let git = host_path.join(dir, ".git")
     if (try tool_files.info(ctx, git)) is .Ok(stat) && (stat.kind is .Dir | .File) {
         repo = rules.rules.len()
         if stat.kind is .Dir { rules.read(ctx, dir, ".git/info/exclude", 2, timer)? }
@@ -140,7 +144,7 @@ needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { 
     let path = root.clone()
     loop {
         timer.check()?
-        let .Ok(base) = try std.path.parent(path) else { break }
+        let .Ok(base) = try host_path.parent(path) else { break }
         if base == path || (try tool_files.read_path(ctx, base)) != .Ok(base.clone()) { break }
         ancestors.push(base.clone())
         path = base
@@ -148,7 +152,7 @@ needs { std.sys.Fs, tool_core.Host, tool_files.FileSys, std.sys.Clock } fails { 
     // The XDG default may be in a read root, for example in a checkout with a disposable
     // test home. It has lower priority than every in-tree source. No git config includes.
     if !ctx.home.is_empty() {
-        rules.read(ctx, root, std.path.join(ctx.home, ".config/git/ignore"), 1, timer)?
+        rules.read(ctx, root, host_path.join(ctx.home, ".config/git/ignore"), 1, timer)?
     }
     let repo = std.u64.MAX
     while !ancestors.is_empty() {

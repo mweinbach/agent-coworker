@@ -56,7 +56,7 @@ test "a right click opens the menu of a chat, a project and a section at the poi
         let list = in_window("shell").child("side").child("pane").child("sidebar").child("navigation")
         let project = list.child("project-${s.root}")
         let rows = project.child("tree").child("chats")
-        for (id,label) in [(rows.child("chat-research"),"Generate memory from conversation"),(project.child("head").child("open"),"Workspace settings"),(rows.child("section plan").child("head"),"Delete section")] {
+        for (id,label) in [(rows.child("chat-research"),"Generate memory from conversation"),(project.child("head").child("open"),"Project settings"),(rows.child("section plan").child("head"),"Delete section")] {
             let .Some(r) = a.press(mut s,id,RIGHT) else { return }
             assert s.active == "thread" && s.popup.key.starts_with("context ")
             assert s.popup.items.any({ it => it.label == label })
@@ -173,7 +173,7 @@ test "a notice lies above the composer, and at the bottom where there is none be
         for name in ["reconnecting","default"] {
             let s = fixture(name)
             if name == "default" { s.act(.New) }
-            s.error = "The workspace server disconnected."
+            s.error = "The project server disconnected."
             let a = Pane.new(s)
             if s.measured(a.w) { a.show(s) }
             let .Some(note) = a.w.rect_of(in_window("toasts").child("message")) else { assert false; return }

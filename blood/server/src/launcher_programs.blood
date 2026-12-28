@@ -47,7 +47,7 @@ fn select_program(mut args: Args, value: str) -> bool {
     let .Some(id) = protocol.ProviderId.parse(pair.before) else { return false }
     if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp | .Lmstudio) || args.programs.contains(id) { return false }
     let path = pair.after
-    if path.len() > 4096 || path.contains("\0") || !std.path.is_abs(path) { return false }
+    if path.len() > 4096 || path.contains("\0") || !host_path.is_abs(path) { return false }
     args.programs.insert(id,path.clone())
     true
 }
@@ -57,7 +57,7 @@ fn select_program(mut args: Args, value: str) -> bool {
 priv fn installed_program(roots: Roots, raw: str) -> Option<str> needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
     let spelling = config.absolute(raw)
-    let parent = std.path.parent(raw) ?? return .None
+    let parent = host_path.parent(raw) ?? return .None
     let .Ok(real) = try std.sys.Fs.resolve(raw) else { return .None }
     let file = config.canonicalize(real)
     let .Ok(st) = try std.sys.Fs.lstat(file) else { return .None }
@@ -72,14 +72,25 @@ priv fn installed_program(roots: Roots, raw: str) -> Option<str> needs { std.sys
     .Some(file)
 }
 
+/// What an agent program starts with that must not see the user's own settings. On Windows a program without
+/// `SystemRoot` can't even open a connection. `ours` is the user's environment.
+fn private_env(home: str, ours: std.sys.EnvMap) -> std.sys.EnvMap {
+    let out = std.sys.EnvMap.empty()
+    if std.os.target() is .Windows {
+        for name in ["WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"] { if ours.get(name) is .Some(value) { out = runtime_core.with(out,name,value) } }
+        let system = ours.get("SystemRoot") ?? "C:\\Windows"
+        out = runtime_core.with(out,"SystemRoot",system)
+        out = runtime_core.with(out,"PATH","${system}\\System32;${system}")
+    } else { out = runtime_core.with(out,"PATH","/usr/bin:/bin") }
+    out = runtime_core.with(out,"HOME",home)
+    runtime_core.with(out,"USERPROFILE",home)
+}
+
 /// How to run an agent program for Cowork's own home. Once the server
 /// knows the user's environment, turns run the program as the user instead. Blood never supplies a credential. The runtime layer sets up Cowork's Codex and Gemini homes.
-fn launched_program(id: protocol.ProviderId, command: str, args: Vec<str>, home: str, version: str) -> Option<providers.Programs> needs { std.sys.Fs } {
+fn launched_program(id: protocol.ProviderId, command: str, args: Vec<str>, home: str, version: str, ours: std.sys.EnvMap) -> Option<providers.Programs> needs { std.sys.Fs } {
     // Keep the private directory as the default until the listener binds its own workspace.
-    let env: Option<std.sys.EnvMap> = try std.sys.EnvMap.from([
-        ("HOME", home.clone()), ("USERPROFILE", home.clone()), ("PATH", "/usr/bin:/bin"),
-    ])
-    let env = env?
+    let env = private_env(home,ours)
     match id {
         .ClaudeSdk => {
             let dir = agent_runtimes.claude_home(home)
@@ -122,7 +133,7 @@ fn configure_programs(mut listener: harness.Home, args: Args, roots: Roots, dirs
         let command = installed_program(roots,path) ?? return false
         if id is .Lmstudio { profile.lmstudio_cli = .Some(command); continue }
         let flags: Vec<str> = if id is .CodexCli { ["app-server", "--listen", "stdio://"] } else { [] }
-        let .Some(program) = launched_program(id,command,flags,dirs.root,version) else { return false }
+        let .Some(program) = launched_program(id,command,flags,dirs.root,version,listener.user_env) else { return false }
         add_programs(mut profile,program)
     }
     listener.profile = .Some(profile)

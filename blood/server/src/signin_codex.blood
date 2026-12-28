@@ -78,10 +78,7 @@ fn private_codex(home: harness.Home, profile: harness.Profile, paths: config.Cow
     if how.home != paths.root || !trusted_program(home, how.command) { return .None }
     let ours = how.clone()
     ours.profile = .Cowork
-    let .Ok(private_env) = try std.sys.EnvMap.from([
-        ("HOME", paths.root.clone()), ("USERPROFILE", paths.root.clone()), ("PATH", "/usr/bin:/bin"),
-    ]) else { return .None }
-    ours.env = private_env
+    ours.env = private_env(paths.root,home.user_env)
     ours.setup.cwd = paths.root.clone()
     .Some(ours)
 }
@@ -253,7 +250,9 @@ fn claude_signed_in(home: harness.Home, profile: harness.Profile, paths: config.
         let .Ok(env) = try agent_runtimes.claude_env(paths.root, home.user_env, agent_runtimes.ClaudeOptions {}, home.cwd) else { return false }
         return program_says(program.command, args, entries_of(env), paths.root) is .Some(said) && sign_in.is_claude_signed_in(said)
     }
-    let entries: Vec<str> = ["HOME=${paths.root}", "PATH=/usr/bin:/bin", "DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"]
+    let entries = entries_of(private_env(paths.root, home.user_env))
+    entries.push("DISABLE_AUTOUPDATER=1")
+    entries.push("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
     if program.env.get("CLAUDE_CONFIG_DIR") is .Some(dir) && !dir.trim().is_empty() {
         if !config.is_confined_below(paths.root, dir) { return false }
         entries.push("CLAUDE_CONFIG_DIR=${dir}")
@@ -274,7 +273,7 @@ fn antigravity_signed_in(home: harness.Home, profile: harness.Profile, paths: co
     program_says(program.command, args, entries_of(env), paths.root) is .Some(said) && said.trim() != ""
 }
 
-priv fn entries_of(env: std.sys.EnvMap) -> Vec<str> { ["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in env.entries_bytes()] }
+fn entries_of(env: std.sys.EnvMap) -> Vec<str> { ["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in env.entries_bytes()] }
 
 /// What a program prints, if it ends well and in time.
 priv fn program_says(program: str, args: Vec<str>, entries: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {

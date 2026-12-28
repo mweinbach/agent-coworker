@@ -23,14 +23,21 @@ fn entry_name(raw: str) -> str fails { WorkspaceError } {
     if name is "" | "." | ".." || name.len() > 255 || name.contains("/") || name.contains("\\") || name.contains("\0") {
         fail WorkspaceError { status: 400, message: "Invalid file or directory name" }
     }
+    if std.os.target() is .Windows && !host_path.windows_allows(name) {
+        fail WorkspaceError { status: 400, message: "Windows doesn't allow this name" }
+    }
     name
 }
 
 /// False only when another entry already owns the destination name.
-priv fn claim_name(src: std.os.DirFd, leaf: str, dst: std.os.DirFd, name: str) -> bool needs { WorkspaceIo } fails { WorkspaceError } {
-    if std.os.target() is .Windows { fail outside() }
+priv fn claim_name(src: std.os.DirFd, from_folder: str, leaf: str, dst: std.os.DirFd, to_folder: str, name: str) -> bool needs { WorkspaceIo } fails { WorkspaceError } {
     // The old name can be one that nobody could choose here, such as one with a space at its end.
     if leaf is "" | "." | ".." || leaf.contains("/") || leaf.contains("\0") || entry_name(name)? != name { fail bad_path() }
+    if std.os.target() is .Windows {
+        return tool_files.move_to_new_name(config.join(from_folder,leaf),config.join(to_folder,name)) catch {
+            e => fail WorkspaceError { status: 409, message: e.message.clone() }
+        }
+    }
     provide { std.mem.Arena } {
         let from = std.ffi.CStr.from_str(leaf) catch { std.Malformed { .. } => fail bad_path() }
         let to = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail bad_path() }
@@ -60,8 +67,8 @@ fn move_entry(ctx: tool_core.Context, raw: str, rename: Option<str>) needs { Wor
     let path = workspace_path(ctx,raw)?
     if path == ctx.cwd { fail WorkspaceError { status: 400, message: "Cannot rename or trash a workspace root" } }
     write_location(ctx,path)?
-    let base = std.path.parent(path) ?? fail bad_path()
-    let name = std.path.file_name(path) ?? fail bad_path()
+    let base = host_path.parent(path) ?? fail bad_path()
+    let name = host_path.file_name(path) ?? fail bad_path()
     let parent = pin_directory(base)?
     defer std.os.DirFd.close_quiet(move parent)
     let original = parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
@@ -72,7 +79,7 @@ fn move_entry(ctx: tool_core.Context, raw: str, rename: Option<str>) needs { Wor
     if rename is .Some(wanted) {
         let new_name = entry_name(wanted)?
         write_location(ctx,config.join(base,new_name))?
-        if !claim_name(parent,name,parent,new_name)? {
+        if !claim_name(parent,base,name,parent,base,new_name)? {
             fail WorkspaceError { status: 409, message: "An entry with that name already exists" }
         }
         return
@@ -92,7 +99,7 @@ fn move_entry(ctx: tool_core.Context, raw: str, rename: Option<str>) needs { Wor
     let suffix = name[0..name.floor_char_boundary(std.num.min(name.len(),216))].trim().replace("\\","_")
     for n in 0..64 {
         let label = if n == 0 { "$stamp-$suffix" } else { "$stamp-$suffix-$n" }
-        if claim_name(parent,name,dir,label)? { return }
+        if claim_name(parent,base,name,dir,trash,label)? { return }
     }
     fail changed()
 }

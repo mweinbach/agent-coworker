@@ -1,6 +1,6 @@
-/// Generate local memory only after a successful, authorized turn. This package never
-/// consults provider credentials or opens a model connection. An explicit extractor can
-/// consume the same bounded user-only batches through [[memory_batches]].
+/// Generate local memory only after a successful, authorized turn. Nothing here asks a
+/// model. With advanced memory one does, see `memory_model.blood`, and this is what is left
+/// when the chat has none that may be asked.
 ///
 /// Different from Rust on purpose
 /// - Reject writes for read-only contexts, approval-gated stores, disabled or missing
@@ -106,6 +106,10 @@ priv fn save_legacy_note(home: Home, body: str) -> bool needs { Disk } {
     saved.is_some()
 }
 
+fn note_name(body: str) -> str { bounded_title(one_line(body)) }
+
+fn note_about(body: str) -> str { first_chars(one_line(body),NOTE_CHARS).trim() }
+
 fn save_advanced_note(home: Home, folder: Option<str>, body: str) -> bool needs { Disk, tool_files.FileSys, tool_core.Host } {
     let store = advanced_memory_store(home)
     let .Ok(dir) = try store.resolve_scope_dir("workspace",folder) else { return false }
@@ -117,8 +121,9 @@ fn save_advanced_note(home: Home, folder: Option<str>, body: str) -> bool needs 
     }
     let title = first_chars(body,TITLE_CHARS)
     let .Some(slug) = memory_identity("${memory_tools.slugify_memory_name(title)}-${memory_digest(body)}",occupied) else { return false }
+    // Later chats see the name and the description, and only look up the rest when they need it.
     let fields = memory_tools.AdvancedMemoryInput {
-        name: title, description: "Auto-extracted conversation preference", memory_type: "feedback", body: body.clone(),
+        name: note_name(body), description: note_about(body), memory_type: "feedback", body: body.clone(),
     }
     (try store.upsert_entry("workspace",folder,slug,fields)).is_ok()
 }

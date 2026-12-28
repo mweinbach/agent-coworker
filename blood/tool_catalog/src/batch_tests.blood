@@ -17,5 +17,10 @@ test "overlapping reads have answers in their original positions even around a w
             assert answers[i].answer == .Ok(tool_core.Output.Text("${i}"))
         }
         assert batch([]).is_empty()
+        // Four reads at most, and a write stands alone.
+        assert together(calls) == 4
+        assert together(calls[5..21]) == 2
+        assert together(calls[7..21]) == 1
+        assert together([]) == 0
     }
 }

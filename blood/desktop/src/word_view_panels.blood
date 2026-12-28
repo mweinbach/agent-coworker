@@ -377,8 +377,9 @@ fn word_pages(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
         v.stack("caret",ui.Box { h: .Fill }) { mut v => word_caret(s,d,mut v,p) }
         scroll_thumb(pane,d.view.top,d.whole_height,mut v,p)
     }
-    v.describe(0u8,if d.is_editable { "Document" } else { "Document preview" })
+    v.describe(if d.is_editable { 0u8 } else { ui.READ_ONLY },if d.is_editable { "Document" } else { "Document preview" })
     let is_editable = d.is_editable
+    let caret = d.caret_box()
     v.on_input() { move e => match e.kind {
         .Down { button, clicks } => match button {
             .Left => if e.x > e.rect.w-14.0 && d.whole_height > d.view.height { .Send(.Word(.ScrollTo(thumb_target(pane,d.whole_height,e.y)))) } else { .Send(.Word(.Press { x: e.x, y: e.y, clicks, mods: e.mods })) }
@@ -390,6 +391,10 @@ fn word_pages(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
         .Wheel { dx, dy, .. } => .Send(.Word(.Scroll { dx, dy }))
         .Text { text } => if is_editable { .Send(.Word(.Type(text.clone()))) } else { .Pass }
         .Composing { text, .. } => if is_editable { .Send(.Word(.Compose(text.clone()))) } else { .Pass }
+        .Key { key: .F { n: 10 }, .. } if e.mods.shift => {
+            let at = caret ?? ui.Rect.new(e.rect.w*0.4,e.rect.h*0.3,1.0,1.0)
+            .Send(.Word(.Point { x: at.x, y: at.y+at.h*0.5, at: ui.Rect.new(e.rect.x+at.x,e.rect.y+at.y+at.h,0.0,0.0) }))
+        }
         .Key { key, .. } => if key is .Escape { if d.has_open() { .Send(.Word(.Key { key, mods: e.mods })) } else { .Pass } } else if takes_key(key,e.mods,is_editable) { .Send(.Word(.Key { key, mods: e.mods })) } else { .Pass }
         .Focus => .Send(.Word(.Focus(true)))
         .Blur => .Send(.Word(.Focus(false)))

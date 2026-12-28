@@ -337,13 +337,17 @@ priv fn converse(
         }
         if tool_core.Host.cancelled() { break }
         if stats.costs.is_over() { stop = .Some(Stop.of_budget(stats.costs.budget_status())); break }
-        for call in calls {
+        let answered: u64 = 0
+        while answered < calls.len() && stop.is_none() {
             if tool_core.Host.cancelled() { break }
-            let reply = answer_tool(j,round,call,turn,sink) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
-            let size = wire.encode<inference.Message>(reply).len()
-            if size > budget { stop = .Some(full.clone()); break }
-            budget -= size
-            messages.push(reply)
+            let replies = answer_tools(j,round,calls[answered..calls.len()],turn,sink) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
+            answered += replies.len()
+            for reply in replies {
+                let size = wire.encode<inference.Message>(reply).len()
+                if size > budget { stop = .Some(full.clone()); break }
+                budget -= size
+                messages.push(reply.clone())
+            }
         }
         if stop.is_some() || tool_core.Host.cancelled() { break }
         // The answers of the last step are in the transcript, so another message goes on from here.
@@ -400,12 +404,20 @@ priv fn converse(
     }
 }
 
+/// Answers the first call, and the ones after it that run at the same time.
+priv fn answer_tools(
+    j: Job, round: u64, pending: [Pending], turn: tools.Turn, sink: std.sync.Shared<std.sync.Mutex<Collected>>,
+) -> Vec<inference.Message> needs { Runtime, Delivery } fails { protocol.Fault } {
+    let out: Vec<inference.Message> = []
+    for answer in execute_calls(turn,pending,j.no_tools)? { out.push(tool_message(j,round,pending[out.len()],answer,sink)?) }
+    out
+}
+
 /// Close the item the provider announced. For nested calls, echo the attribution on the tool
 /// result so the next request can route it to the correct program.
-priv fn answer_tool(
-    j: Job, round: u64, pending: Pending, turn: tools.Turn, sink: std.sync.Shared<std.sync.Mutex<Collected>>,
+priv fn tool_message(
+    j: Job, round: u64, pending: Pending, answer: tool_catalog.Reply, sink: std.sync.Shared<std.sync.Mutex<Collected>>,
 ) -> inference.Message needs { Runtime, Delivery } fails { protocol.Fault } {
-    let answer = execute_call(turn,pending,j.no_tools)?
     let bad = answer.answer.is_err()
     let reason = if answer.answer is .Err(e) { e.message.clone() } else { "" }
     let content: Vec<inference.ToolResultPart> = match answer.answer {
@@ -419,7 +431,8 @@ priv fn answer_tool(
         .Ok(output) => if output.contains_media() { loose.object([("hasMedia",loose.flag(true))]) } else { output.value() }
         .Err(_) => loose.object([("error",loose.text(reason))])
     }
-    if !report_tool(sink,.ToolResult { key: answer.id.clone(), name: answer.name.clone(), result: shown, is_error: bad }) {
+    // Nobody listens to a turn that the user stopped, but the model still has to learn what the tool did.
+    if !report_tool(sink,.ToolResult { key: answer.id.clone(), name: answer.name.clone(), result: shown, is_error: bad }) && !tool_core.Host.cancelled() {
         fail invalid("The event channel closed.")
     }
     reply

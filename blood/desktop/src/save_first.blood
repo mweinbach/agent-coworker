@@ -31,6 +31,7 @@ priv fn State.can_save_quietly(s: State) -> bool {
     if s.slides.is_open() { return !s.slides.file.stale && !s.slides.file.newer && s.slides.file.leave.is_none() }
     if s.word_open() { return !s.word.file.is_stale && s.word.file.leave.is_none() }
     if s.pdf_open() { return !s.pdf.doc[0].is_stale && s.pdf.doc[0].leave.is_none() }
+    if !s.preview.editing.is_empty() { return !s.preview.editing[0].is_stale && s.preview.editing[0].leave.is_none() }
     true
 }
 

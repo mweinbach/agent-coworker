@@ -35,6 +35,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
         if !s.pdf_open() { v.key(.Char { ch: 's' },cmd,s.save_message()) }
         v.key(.Char { ch: 's' },shifted,.SaveCopy)
     }
+    if s.file_shown() && s.can_edit_text() { v.key(.Char { ch: 'e' },cmd,.Edit(.Toggle)) }
     if s.word_open() && s.file_shown() { v.key(.Char { ch: 'f' },cmd,.Word(.Find(.Open))) }
     if s.file_shown() && !s.word_shows() && !s.pdf_open() && !s.text_open() {
         v.key(.Char { ch: 'z' },cmd,.UndoFile)
@@ -62,7 +63,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     else if f.narrow && s.chrome.rail_over { v.key(.Escape,ui.Mods {},.Rail(.Over(false))) }
     else if s.error != "" || s.info != "" { v.key(.Escape,ui.Mods {},.Dismiss) }
     else if s.showing_slides() { v.key(.Escape,ui.Mods {},.Slides(.File(.Escape))) }
-    else if s.file_shown() && ((s.pdf_open() && s.pdf.doc[0].has_open()) || (s.text_open() && s.preview.text.has_open())) {}
+    else if s.file_shown() && ((s.pdf_open() && s.pdf.doc[0].has_open()) || (s.text_open() && s.preview.text.has_open()) || (s.edit_open() && s.preview.editing[0].find.is_some())) {}
     else if s.screen == .Preview { v.key(.Escape,ui.Mods {},.Rail(.Restore)) }
     else if s.screen != .Chat { v.key(.Escape,ui.Mods {},.Navigate(.Chat)) }
 }

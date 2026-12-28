@@ -163,3 +163,25 @@ test "memory stores reject linked workspace folders, SQLite sidecars and Markdow
         assert !std.sys.Fs.exists(config.join(hidden,"build.md"))?
     }
 }
+
+test "the summary of a note that is only its text changes with it, and one that a person wrote stays" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-summary")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let p = protocol.MemoryAdvancedUpsertParams { cwd: .None, slug: .None, name: "Units", description: " ", kind: .None, body: "Metric,\n\nplease." }
+        let .MemoryAdvancedUpsert(made) = managed(home,.MemoryAdvancedUpsert(p.clone()))? else { assert false; return }
+        assert made.event.memories[0].description == "Metric, please." && made.event.memories[0].name == "Units"
+        p.slug = .Some(made.event.memories[0].slug.clone())
+        p.description = made.event.memories[0].description.clone()
+        p.body = "Imperial"
+        let .MemoryAdvancedUpsert(edited) = managed(home,.MemoryAdvancedUpsert(p.clone()))? else { assert false; return }
+        assert edited.event.memories.len() == 1 && edited.event.memories[0].description == "Imperial"
+        p.description = "What I measure in"
+        p.body = "Both"
+        let .MemoryAdvancedUpsert(own) = managed(home,.MemoryAdvancedUpsert(p.clone()))? else { assert false; return }
+        p.body = "Neither"
+        let .MemoryAdvancedUpsert(kept) = managed(home,.MemoryAdvancedUpsert(p))? else { assert false; return }
+        assert own.event.memories[0].description == "What I measure in" && kept.event.memories[0].description == "What I measure in"
+    }
+}

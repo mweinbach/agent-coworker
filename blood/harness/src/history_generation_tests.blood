@@ -104,8 +104,9 @@ test "Decoder or extractor failure leaves a retryable suffix, and a legitimate N
             stored_line("user",b),stored_line("tool","bad web page"),
         ])
         let done = provide { FirstBatchOnly } { extract_memory_history(h,row.data,.None,0)? }
-        assert done == 2
-        assert (provide { NoNewNotes } { extract_memory_history(h,row.data,.None,done)? }) == 4
+        assert done.through == 2 && done.problem == "offline fixture failure"
+        let rest = provide { NoNewNotes } { extract_memory_history(h,row.data,.None,done.through)? }
+        assert rest.through == 4 && rest.problem == ""
         let store = advanced_memory_store(h)
         let folder = store.resolve_scope_dir("workspace",.None)?
         let notes = provide { tool_core.NoHost } { store.list_entries_in_dir(folder,"workspace")? }
@@ -113,4 +114,96 @@ test "Decoder or extractor failure leaves a retryable suffix, and a legitimate N
         assert notes.any { n => n.body == a }
         assert notes.any { n => n.body == "User prefers the native file format." }
     }
+}
+
+test "a model's reply is one note without its wrapping, and an explained NONE is still none" {
+    for reply in ["NONE.","\"none\"","**NONE**","NONE\n\nThe user only asked a question.","That was a one-off request.\nNONE","  \n "] {
+        assert checked_note(.Some(reply.clone()))?.is_none()
+    }
+    assert checked_note(.Some("- The user prefers\n  tabs.\n"))? == .Some("The user prefers tabs.")
+    assert checked_note(.Some("界".repeat(700)))? == .Some("界".repeat(600))
+    let known = [KnownNote { text: "one" },KnownNote { text: "two", ours: true }]
+    let (said,old) = replacing("REPLACE 2: Prefers three: always.",known)
+    assert said == "Prefers three: always." && old is .Some(k) && k.text == "two"
+    let (beyond,none) = replacing("replace 9: Prefers four.",known)
+    assert beyond == "Prefers four." && none.is_none()
+    let (plain,same) = replacing("Replace tabs with spaces: always.",known)
+    assert plain == "Replace tabs with spaces: always." && same.is_none()
+}
+
+/// Answers by what the user said, and only if it has been told about the earlier notes.
+priv layer Thoughtful: MemoryExtractor {
+    fn extract(prompt: str) -> Result<Option<str>,str> {
+        if prompt.contains("[user] I like tabs") { return .Ok(.Some("The user prefers tabs.")) }
+        if prompt.contains("[user] Spaces from now on") {
+            for i in 1..9 { if prompt.contains("\n$i. The user prefers tabs.") { return .Ok(.Some("REPLACE $i: The user prefers spaces.")) } }
+            return .Err("The earlier note is missing.")
+        }
+        if prompt.contains("[user] my key") { return .Ok(.Some("The user's key is sk-ant-${"a1B2".repeat(10)}.")) }
+        .Err("Nothing answers.")
+    }
+}
+
+test "a model sees what is remembered already, replaces its own outdated note, and leaves an edited one alone" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        for edited in [false,true] {
+            let tmp = std.r#test.TempDir.with_prefix("history-correction")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let h = input_home(tmp.path())
+            std.sys.Fs.make_dir_all(h.cwd)?
+            std.sys.Fs.make_dir_all(h.root)?
+            let store = advanced_memory_store(h)
+            let dir = store.resolve_scope_dir("workspace",.None)?
+            let row = generation_row(h,[stored_line("user","I like tabs"),stored_line("assistant","Fine.")])
+            assert (provide { Thoughtful } { extract_memory_history(h,row.data,.None,0)? }).through == 2
+            let first = provide { tool_core.NoHost } { store.list_entries_in_dir(dir,"workspace")? }
+            assert first.len() == 1 && first[0].description == "The user prefers tabs." && first[0].name == first[0].description
+            // A later chat reads the note itself, not only that there is one.
+            let ctx = resolved_ctx(h)
+            ctx.advanced_memory = true
+            assert turn_memory_prompt(ctx).contains("The user prefers tabs.")
+            if edited {
+                let mine = memory_tools.AdvancedMemoryInput { name: "Mine", description: "Mine", memory_type: "", body: "The user prefers tabs. Always." }
+                let _ = provide { tool_core.NoHost } { store.upsert_entry("workspace",.None,first[0].slug,mine)? }
+            }
+            row.data.messages.push(stored_line("user","Spaces from now on"))
+            row.data.messages.push(stored_line("assistant","Fine."))
+            assert (provide { Thoughtful } { extract_memory_history(h,row.data,.None,2)? }).through == 4
+            let later = provide { tool_core.NoHost } { store.list_entries_in_dir(dir,"workspace")? }
+            assert later.len() == if edited { 2 } else { 1 }
+            assert later.any({ n => n.body == "The user prefers spaces." }) && later.any({ n => n.body == "The user prefers tabs. Always." }) == edited
+            row.data.messages = [stored_line("user","my key"),stored_line("assistant","Fine.")]
+            assert (provide { Thoughtful } { extract_memory_history(h,row.data,.None,0)? }).through == 2
+            // What the user asked for in so many words doesn't wait for a model.
+            row.data.messages = [stored_line("user","Remember: the office is closed on Fridays"),stored_line("assistant","Fine.")]
+            let failed = provide { Thoughtful } { extract_memory_history(h,row.data,.None,0)? }
+            assert failed.through == 0 && failed.problem == "Nothing answers."
+            let last = provide { tool_core.NoHost } { store.list_entries_in_dir(dir,"workspace")? }
+            assert last.len() == later.len()+1 && last.any({ n => n.body == "Remember: the office is closed on Fridays" })
+        }
+    }
+}
+
+test "the memory model is the chosen one, or a small one of the chat's provider, and never Antigravity" {
+    let h = input_home("/work")
+    let config = wire.parse<protocol.SessionConfig>("{}")?
+    let d = fixture_data(h.cwd)
+    d.provider = .Anthropic
+    d.model = "claude-opus-4-8"
+    h.provider = .Anthropic
+    h.endpoint = .Some("http://127.0.0.1:9/v1")
+    let own = memory_models(h,d)?
+    assert own.len() == 1 && own[0].model == "claude-opus-4-8"
+    h.endpoint = .None
+    h.profile = .Some(Profile { enabled: [.Anthropic,.AntigravityAcp] })
+    let usual = memory_models(h,d)?
+    assert usual.len() == 2 && usual[0].model == "claude-haiku-4-5" && usual[1].model == "claude-opus-4-8"
+    config.memory_generation_model = .Some("openai:gpt-5-mini")
+    h.workspace_settings = .Some(config.clone())
+    let chosen = memory_models(h,d)?
+    assert chosen.len() == 1 && chosen[0].provider == .Openai && chosen[0].model == "gpt-5-mini"
+    config.memory_generation_model = .None
+    h.workspace_settings = .Some(config)
+    d.provider = .AntigravityAcp
+    assert memory_models(h,d)?.is_empty()
 }

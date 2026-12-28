@@ -8,7 +8,7 @@ out="$(mktemp -d)"
 server=
 trap '[ -z "$server" ] || kill "$server" 2>/dev/null; rm -rf "$out"' EXIT
 clang -std=c11 -fobjc-arc -Wall -Wextra -Werror src/c/mac.m src/c/pages_mac.m smoke/pages.m \
-  -framework AppKit -framework CoreGraphics -framework Foundation -framework ImageIO -framework QuartzCore -framework WebKit -o "$out/pages"
+  -framework AppKit -framework CoreGraphics -framework Foundation -framework ImageIO -framework QuartzCore -framework UserNotifications -framework WebKit -o "$out/pages"
 python3 smoke/server.py >"$out/port" &
 server=$!
 for _ in $(seq 50); do [ -s "$out/port" ] && break; sleep 0.1; done

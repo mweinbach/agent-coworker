@@ -172,7 +172,7 @@ fn run_agent_job(home: harness.Home, ticket: AgentTicket, sticky: std.sync.Share
         // A failed save never authorizes a retry of a job with unknown external effects.
         if !ticket.root { job.record.data.execution_state = .Some(.Interrupted) }
         harness.save(home,job,harness.Finished { messages: [], text: "", success: false, interrupted: true })?
-    }
+    } else { learn_from_turn(home,sticky,job,result) }
     let status = if result.interrupted { "interrupted" } else if result.success { "completed" } else { "failed" }
     let turn = protocol.TurnCompletedTurn { id: ticket.turn.clone(), status }
     if !ticket.root {
@@ -221,6 +221,7 @@ fn agent_workers(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clie
             handles.push(fork { agent_worker(n,home,sticky) })
         }
         handles.push(fork { title_worker(home,sticky) })
+        handles.push(fork { memory_worker(home,sticky) })
         handles.drain_with { move t => t.join_ok() }
     }
     leftover_turns(home,sticky)

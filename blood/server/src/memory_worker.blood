@@ -1,0 +1,96 @@
+/// Asks a model what to remember, beside the next turn. See `harness/src/memory_model.blood`.
+///
+/// It can take a minute, so nobody's socket waits for it. A person who asked for it gets the answer to that request
+/// when it is there.
+namespace server
+
+const MOST_MEMORY_WORK: u64 = 32
+/// For a client that can't get its answer later.
+priv const MEMORY_PATIENCE_NS: u64 = 120_000_000_000
+
+/// A person asked for it, for a whole chat.
+struct MemoryAsk { to: str, id: protocol.FrameId, request: protocol.Request }
+
+enum MemoryWork { Turn(harness.Learning), Asked(MemoryAsk) }
+
+/// An answer that one client still has to get.
+struct LateAnswer { to: str, frame: str }
+
+/// A turn ended well. A chat waits in line only once.
+fn Clients.learn(mut c: Clients, work: harness.Learning) {
+    if c.memory.len() >= MOST_MEMORY_WORK || c.memory.any({ w => w is .Turn(t) && t.thread == work.thread }) { return }
+    c.memory.push(.Turn(work.clone()))
+}
+
+/// Somebody is waiting for what they asked for.
+fn Clients.next_memory(mut c: Clients) -> Option<MemoryWork> {
+    for i in 0..c.memory.len() { if c.memory[i] is .Asked(_) { return c.memory.try_remove(i) } }
+    c.memory.try_remove(0)
+}
+
+/// A client that has gone never fetches its answer. Old ones make room.
+fn Clients.answer_late(mut c: Clients, to: str, frame: str) {
+    if c.answers.len() >= MOST_MEMORY_WORK { let _ = c.answers.try_remove(0) }
+    c.answers.push(LateAnswer { to: to.clone(), frame: frame.clone() })
+    c.generation += 1
+}
+
+fn Clients.answers_for(mut c: Clients, to: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if to == "" { return out }
+    let i: u64 = 0
+    while i < c.answers.len() {
+        if c.answers[i].to != to { i += 1; continue }
+        out.push(c.answers[i].frame.clone())
+        let _ = c.answers.try_remove(i)
+    }
+    out
+}
+
+fn memory_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { TurnRuntime } {
+    while !std.tasks.scope_cancelled() {
+        let next = sticky.with_mutex { mut c => c.next_memory() }
+        let idle = next.is_none()
+        match next {
+            .Some(.Turn(work)) => { let _ = harness.learn(home,work) }
+            .Some(.Asked(ask)) => {
+                let frame = match (try made_memory(home,ask.request)) {
+                    .Ok(reply) => protocol.answer(ask.id,reply)
+                    .Err(e) => protocol.refuse(.Some(ask.id.clone()),e)
+                }
+                sticky.with_mutex { mut c => c.answer_late(ask.to,frame) }
+            }
+            .None => {}
+        }
+        std.tasks.sleep(std.time.millis(if idle { 60 } else { 5 })) catch { std.tasks.Cancelled { .. } => break }
+    }
+}
+
+priv fn made_memory(home: harness.Home, request: protocol.Request) -> protocol.Reply needs { harness.Services } fails { protocol.Fault } {
+    match request {
+        .MemoryAdvancedGenerate(p) => .MemoryAdvancedGenerate(harness.generate_memories(home,p.cwd,.None,p.thread_id)?)
+        .MemoryAdvancedFolderGenerate(p) => .MemoryAdvancedFolderGenerate(harness.generate_memories(home,p.cwd,.Some(p.folder.clone()),p.thread_id)?)
+        _ => fail harness.busy()
+    }
+}
+
+/// No frames for a socket, which gets its answer later. Other clients wait here.
+fn ask_for_memory(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, peer: Peer, id: protocol.FrameId, request: protocol.Request)
+    -> Vec<str> needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { protocol.Fault } {
+    let waits = peer.http || peer.agent_owner == ""
+    let to = if waits { fresh_token() ?? fail harness.busy() } else { peer.agent_owner.clone() }
+    let taken = sticky.with_mutex { mut c =>
+        if c.memory.len() >= MOST_MEMORY_WORK { return false }
+        c.memory.push(.Asked(MemoryAsk { to: to.clone(), id: id.clone(), request: request.clone() }))
+        true
+    }
+    if !taken { fail harness.busy() }
+    if !waits { return [] }
+    let until = std.sys.Clock.now()+MEMORY_PATIENCE_NS
+    while std.sys.Clock.now() < until {
+        let found = sticky.with_mutex { mut c => c.answers_for(to) }
+        if !found.is_empty() { return found }
+        std.tasks.sleep(std.time.millis(20)) catch { std.tasks.Cancelled { .. } => break }
+    }
+    fail harness.invalid("This is taking a while. Look at the saved memories again later.")
+}

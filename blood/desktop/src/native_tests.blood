@@ -115,40 +115,52 @@ test "the kept place is the one of the normal window" {
 }
 
 test "the tray and the menu bar reach the main window" {
-    let d = AllWindows { main: fixture("chat-demo") }
-    d.system_event(.TrayIcon,false)
-    assert d.main.raise
-    d.main.raise = false
-    d.system_event(.Tray(TRAY_QUICK),false)
-    assert d.main.chrome.opening is .Some((.Quick,_)) && !d.main.raise
-    d.system_event(.Menu(2),false)
-    assert d.main.raise
-    d.system_event(.Tray(TRAY_QUIT),false)
-    assert d.main.quit
-    // Numbers that nothing has.
-    d.system_event(.Tray(99),false)
-    d.system_event(.Menu(99),false)
-    d.system_event(.Dropped { window: 77, paths: ["/x"] },false)
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = AllWindows { main: fixture("chat-demo") }
+        d.system_event(.TrayIcon,false)
+        assert d.main.raise
+        d.main.raise = false
+        d.system_event(.Tray(TRAY_QUICK),false)
+        assert d.main.chrome.opening is .Some((.Quick,_)) && !d.main.raise
+        d.system_event(.Menu(2),false)
+        assert d.main.raise
+        d.system_event(.Tray(TRAY_QUIT),false)
+        assert d.main.quit
+        // The palette from the menu takes the keyboard, like the one from its shortcut.
+        d.main.quit = false
+        let menus = app_menus(d.main,true)
+        let palette: u64 = 0
+        while palette < 64 && !(menu_message(menus,palette) is .Some(.Navigate(.Palette))) { palette += 1 }
+        assert palette < 64
+        d.system_event(.Menu(palette),false)
+        assert d.main.chrome.write_in == .Some((d.main.sheet_field(),0)) && !d.main.sheet_field().is_none()
+        // Numbers that nothing has.
+        d.system_event(.Tray(99),false)
+        d.system_event(.Menu(99),false)
+        d.system_event(.Dropped { window: 77, paths: ["/x"] },false)
+    }
 }
 
 test "closing the window hides it and drops nothing, and the app comes back" {
-    let d = AllWindows { main: fixture("chat-demo") }
-    d.main.draft.set("Not sent yet")
-    d.main.act(.Quit)
-    assert d.main.verifying_exit
-    d.system_event(.Close,false)
-    assert d.main.chrome.hidden && !d.main.quit && !d.main.verifying_exit && !d.main.raise
-    assert d.main.draft_text() == "Not sent yet"
-    d.system_event(.Reopen,false)
-    assert d.main.raise
-    // A small window that hands something to the hidden one shows it. Its own closing doesn't.
-    d.main.raise = false
-    d.unhide()
-    assert d.main.raise
-    d.main.raise = false
-    d.main.chrome.hidden = false
-    d.unhide()
-    assert !d.main.raise
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = AllWindows { main: fixture("chat-demo") }
+        d.main.draft.set("Not sent yet")
+        d.main.act(.Quit)
+        assert d.main.verifying_exit
+        d.system_event(.Close,false)
+        assert d.main.chrome.hidden && !d.main.quit && !d.main.verifying_exit && !d.main.raise
+        assert d.main.draft_text() == "Not sent yet"
+        d.system_event(.Reopen,false)
+        assert d.main.raise
+        // A small window that hands something to the hidden one shows it. Its own closing doesn't.
+        d.main.raise = false
+        d.unhide()
+        assert d.main.raise
+        d.main.raise = false
+        d.main.chrome.hidden = false
+        d.unhide()
+        assert !d.main.raise
+    }
 }
 
 test "a hidden window tells about a question and the end of a turn" {
@@ -156,10 +168,57 @@ test "a hidden window tells about a question and the end of a turn" {
         let s = State { link: .Open, active: "a", running: "turn", notify: true }
         s.chrome.hidden = hidden
         s.receive(r#"{"id":"q","method":"item/tool/requestUserInput","params":{"threadId":"a","turnId":"turn","requestId":"q","question":"Which file?"}}"#)
-        assert s.prompt.is_some() && s.effects.any({ e => e is .Notify }) == hidden
+        assert s.prompt.is_some() && s.effects.any({ e => e is .Notify(_) }) == hidden
         s.effects.clear()
         s.receive(r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"turn","status":"completed"}}}"#)
-        assert s.running == "" && s.effects.any({ e => e is .Notify }) == hidden
+        assert s.running == "" && s.effects.any({ e => e is .Notify(_) }) == hidden
+    }
+}
+
+test "a chat tells about its turn while the user is in another app, and its alert leads back to it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = AllWindows { main: State { link: .Open, active: "a", running: "turn", notify: true, chats: [Chat { id: "a", title: "First" },Chat { id: "b", title: "Second" }] } }
+        let end = r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"turn","status":"completed"}}}"#
+        d.saw(0,true)
+        // From one of our windows to another.
+        d.small.push(State { mode: .Quick })
+        d.small[0].chrome.window = 1
+        d.saw(1,true)
+        d.saw(0,false)
+        assert d.main.is_seen() && d.small[0].is_seen()
+        d.saw(1,false)
+        assert !d.main.is_seen() && !d.small[0].is_seen()
+        d.main.receive(end)
+        assert d.main.effects.any({ e => e is .Notify(chat) && chat == "a" })
+        d.saw(0,true)
+        assert d.main.is_seen()
+        d.main.act(.Select("b"))
+        d.follow_alert("a")
+        assert d.main.raise && d.main.active == "a"
+        // One that is gone only brings the app to the front, and a chat with a window of its own shows there.
+        d.follow_alert("gone")
+        assert d.main.active == "a"
+        d.main.raise = false
+        d.small[0].active = "b"
+        d.follow_alert("b")
+        assert d.small[0].raise && !d.main.raise && d.main.active == "a"
+    }
+}
+
+test "every alert of a chat has a new name, and takes the last one away" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let posted: Map<str,str> = Map.new()
+        let names: Vec<str> = []
+        for chat in ["a:1","b","a:1",""] {
+            assert send_alert(chat,mut posted)
+            names.push(posted.get_cloned(chat) ?? "")
+        }
+        assert names[0] != names[2] && ui.desktop.MemoryDesktopCtrl.notifications().len() == 3
+        assert ui.desktop.MemoryDesktopCtrl.dismissed_notifications() == [names[0].clone()]
+        for name in names { ui.desktop.MemoryDesktopCtrl.push_notification_click(name) }
+        ui.desktop.MemoryDesktopCtrl.push_notification_click("something else")
+        for chat in ["a:1","b","a:1",""] { assert clicked_alert() == .Some(chat.clone()) }
+        assert clicked_alert() is .None
     }
 }
 

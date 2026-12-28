@@ -361,6 +361,18 @@ test "typing moves words to the next line and back, and undo takes the message b
     assert s.draft_text() == "aaaa bbbbcd \nnew"
 }
 
+test "writing over a selection is a step of its own" {
+    let s = even_letters()
+    for c in ["o","n","e"] { s.act(.Draft(letters_typed(s,c))) }
+    s.select_draft("one",0,3)
+    for c in ["t","w","o"] { s.act(.Draft(letters_typed(s,c))) }
+    assert s.draft_text() == "two"
+    s.undo_draft(false)
+    assert s.draft_text() == "one"
+    s.undo_draft(false)
+    assert s.draft_text() == ""
+}
+
 test "the arrow keys and deleting go over the ends of a line" {
     let s = even_letters()
     s.set_draft("aaaa bbbbbbb\nc")

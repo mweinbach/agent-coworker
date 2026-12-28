@@ -94,6 +94,10 @@ pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
     std.sync.Mutex.into_inner(move server).close()
 }
 
+/// One phone holds one of these for as long as it listens for events. Anyone on the network can hold others for some
+/// seconds without saying a word, so there are more than phones need.
+priv const ACCEPTORS: u64 = 64
+
 /// Fixed acceptors bound simultaneous handshakes, request buffers and long-lived event streams.
 /// The caller cancels its surrounding scope to wake the listening socket and all pending I/O.
 /// Keep long-lived handlers cancellation-aware too. Each handler gets one decoded request
@@ -102,7 +106,7 @@ pub fn Listener.serve(l: Listener, each: |mut Connection, Request| -> ())
     needs { Socket, std.sys.Random, std.tasks.Tasks } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..16 {
+        for _ in 0..ACCEPTORS {
             tasks.push(fork {
                 while l.next() is .Some(hs) {
                     if negotiate(move hs, deadline(HANDSHAKE_NS)) is .Some(stream) {

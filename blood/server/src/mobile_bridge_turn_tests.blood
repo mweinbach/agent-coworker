@@ -147,6 +147,12 @@ priv fn mobile_journal_case(home: harness.Home, sticky: std.sync.Shared<std.sync
     assert watch_mobile(home,sticky,bridge,"reader",thread,3).status == 200
     for item in ["new text","turn/completed","thread/started"] { assert read_event(home,sticky,bridge,reader).contains(item) }
     assert read_event(home,sticky,bridge,reader).is_empty()
+    // More than the phone's queue takes. It is told to read the chat instead, and keeps its connection.
+    for n in 0..=MOBILE_FRAMES/2 { let _ = harness.record(home,thread,work.id,frame.replace("msg","msg-$n"))? }
+    let far = watch_mobile(home,sticky,bridge,"reader",thread,tail)
+    assert far.status == 200 && far.body.contains(r#""snapshotRequired":true"#)
+    assert read_event(home,sticky,bridge,reader).contains("thread/started")
+    assert read_event(home,sticky,bridge,reader).is_empty()
     let leave = r#"{"id":"close","method":"thread/unsubscribe","params":{"threadId":"THREAD"}}"#.replace("THREAD",thread)
     assert mobile_rpc(home,sticky,bridge,"reader",paired(),leave).body.contains("unsubscribed")
     assert read_event(home,sticky,bridge,reader).contains("thread/closed")

@@ -72,28 +72,46 @@ priv fn mobile_tls.Connection.send_reply(mut c: mobile_tls.Connection, reply: mo
     let _ = c.answer(reply.status, if reply.plain { PHONE_TEXT } else { PHONE_MIME },reply.body)
 }
 
-priv fn private_call(
+/// What a phone may change is judged from what the server finds on disk, never from the request.
+fn phone_scope(home: harness.Home, method: str, params: std.json.Value) -> mobile_pair.Scope needs { ExtensionIo } {
+    let scope = mobile_pair.Scope { root: home.root.clone(), cwd: home.cwd.clone() }
+    if method.starts_with("cowork/memory/advanced/") { scope.memory_folder = .Some(harness.memory_folder(home)) }
+    if method is "cowork/skills/installation/checkUpdate" | "cowork/skills/installation/update" {
+        let asked = (loose.string_at(params,"installationId") ?? "").trim()
+        // An id that two skills share, or a skill of the user's own, leaves the phone without one.
+        let found = try { Extensions.of(home,.None)?.one_installation(asked)? }
+        if found is .Ok(row) && row.scope is .Project && (row.plugin is .None || row.plugin is .Some(p) && p.scope is .Workspace) {
+            scope.project_skill = .Some(mobile_pair.Installation { id: asked, dir: row.root_dir.clone() })
+        }
+    }
+    scope
+}
+
+fn private_call(
     home: harness.Home, before: mobile_pair.Device, raw: str,
-) -> Option<mobile_pair.Reply> needs { std.sys.Fs } {
+) -> Option<mobile_pair.Reply> needs { ExtensionIo } {
     let .Some(frame) = http_frame(std.bytes.of_str(raw)) else {
         return .Some(mobile_pair.Reply { status: 400, body: "Malformed request.", plain: true })
     }
-    let scope = mobile_pair.Scope { root: home.root.clone(), cwd: home.cwd.clone() }
     let envelope = try protocol.read(std.bytes.of_str(frame))
     let .Ok(input) = envelope else {
         return .Some(mobile_pair.Reply { status: 400, body: "Malformed request.", plain: true })
     }
     match input {
         .Request { id, method, params } => {
-            let .Some(denied) = mobile_pair.check_in(before.permissions,method,params ?? loose.object([]),scope) else { return .None }
+            let asked = params ?? loose.object([])
+            let .Some(denied) = mobile_pair.check_in(before.permissions,method,asked,phone_scope(home,method,asked)) else { return .None }
             let key = match id {
                 .Text(t) => loose.text(t)
                 .Number(n) => std.json.Value.from_i64(n)
             }
             .Some(denied.for_request(key))
         }
-        .Notification { method, params } => mobile_pair.check_in(before.permissions,method,params ?? loose.object([]),scope)
-        .Answer { .. } => mobile_pair.check_in(before.permissions,"",loose.object([]),scope)
+        .Notification { method, params } => {
+            let asked = params ?? loose.object([])
+            mobile_pair.check_in(before.permissions,method,asked,phone_scope(home,method,asked))
+        }
+        .Answer { .. } => mobile_pair.check(before.permissions,"",loose.object([]))
     }
 }
 

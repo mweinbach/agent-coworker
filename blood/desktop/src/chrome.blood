@@ -71,6 +71,8 @@ struct Chrome {
     no_tray: bool = false,
     /// What the window itself has to do next, such as getting small.
     order: Option<native_shell.Order> = .None,
+    /// The user is in this app. When another one is in front, the end of a turn is worth an alert.
+    front: bool = true,
     /// The user closed the main window on macOS, and the app goes on without it.
     hidden: bool = false,
     /// Files are over the window, so the composer shows that it takes them.
@@ -87,6 +89,8 @@ struct Chrome {
     then_quick: bool = false,
     /// The message box still has to take the cursor, once it is there. The number counts the tries.
     write_first: Option<u64> = .Some(0),
+    /// The field that a menu of the system asked for, with the number of tries.
+    write_in: Option<(ui.Id,u64)> = .None,
     /// Chats that were deleted since the small windows last looked.
     gone: Vec<str> = [],
     /// Words about lost or repaired work. They stay until someone closes them.

@@ -50,7 +50,7 @@ fn State.away_question(mut s: State, thread: str, request: str, turn: str) -> bo
     if thread == s.active || !(s.away.contains(thread) || s.chat_at(thread).is_some()) { return false }
     s.note_away_ask(thread,request,turn)
     s.mark_away(thread)
-    if s.notify { s.effects.push(.Notify) }
+    if s.notify { s.effects.push(.Notify(thread.clone())) }
     true
 }
 
@@ -65,7 +65,7 @@ fn State.away_event(mut s: State, method: str, thread: str, p: std.json.Value) -
     if method == "turn/completed" {
         s.end_away(thread)
         s.ask("thread/unsubscribe",thread_params(thread),thread)
-        if s.notify { s.effects.push(.Notify) }
+        if s.notify { s.effects.push(.Notify(thread.clone())) }
         s.refresh()
         s.reread_files()
         s.reread_open_files()

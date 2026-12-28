@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: blood-dev-release
+  group: blood-dev-release-${{ inputs.publish }}
   cancel-in-progress: false
 
 jobs:
@@ -145,8 +145,8 @@ jobs:
             Linux) cli="$OUT/made/Cowork.AppDir/usr/bin/cowork" server="$OUT/made/Cowork.AppDir/usr/bin/cowork-server" ;;
             Windows) cli="$OUT/made/Cowork Blood/cowork.exe" server="$OUT/made/Cowork Blood/cowork-server.exe" ;;
           esac
-          "$cli" --version | tee /dev/stderr | grep -F "$VERSION"
-          "$server" --version | tee /dev/stderr | grep -F "$VERSION"
+          "$cli" --version | grep -F "$VERSION"
+          "$server" --version | grep -F "$VERSION"
 
       - name: Keep the package
         uses: actions/upload-artifact@v4
@@ -182,7 +182,7 @@ jobs:
           cd "$RUNNER_TEMP/app"
           tar -xf app.tar
           for program in MacOS/Cowork MacOS/cowork-server Helpers/cowork; do
-            otool -L "Cowork Blood.app/Contents/$program" | tail -n +2 | tee /dev/stderr |
+            otool -L "Cowork Blood.app/Contents/$program" | tail -n +2 |
               awk '$1 !~ "^(/usr/lib/|/System/Library/)" { print "Not on every Mac: " $1; bad = 1 } END { exit bad }'
           done
 
@@ -211,8 +211,8 @@ jobs:
           set -euo pipefail
           hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/image" "$RUNNER_TEMP"/upload/*.dmg
           app="$RUNNER_TEMP/image/Cowork Blood.app"
-          "$app/Contents/Helpers/cowork" --version | tee /dev/stderr | grep -F "$VERSION"
-          "$app/Contents/MacOS/cowork-server" --version | tee /dev/stderr | grep -F "$VERSION"
+          "$app/Contents/Helpers/cowork" --version | grep -F "$VERSION"
+          "$app/Contents/MacOS/cowork-server" --version | grep -F "$VERSION"
           "$app/Contents/MacOS/Cowork" --verify-window
           mkdir "$RUNNER_TEMP/shots"
           # As from the Dock, with its own server. The screen of the runner shows whether it got through the start.

@@ -218,7 +218,7 @@ fn helpers_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let a = s.pages.agents
     let open = s.link == .Open
     let limit = s.helper_limit()
-    section_header(mut v,p,"limits","Multi-agent limits","Applies to every workflow run in this workspace.",0.0) { mut v => nothing(mut v) }
+    section_header(mut v,p,"limits","Multi-agent limits","Applies to every workflow run in this project.",0.0) { mut v => nothing(mut v) }
     setting(mut v,p,"limit",Setting { title: "Concurrent workflow agents", first: true, wide: 260.0, about: "How many child agents one workflow run may have in flight (1–16). Lower this for local models to avoid exhausting request pools." }) { mut v =>
         v.row("controls",ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
             glyph_if(mut v,p,open && limit > 1,"less","minus","One fewer",.Set(.Agents(.Limit(limit-std.num.min(limit,1)))))
@@ -230,15 +230,15 @@ fn helpers_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     spacer(mut v,"above-scope",20.0)
     let q = s.pages.text("agent search")
     v.row("scope",ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-        segments(mut v,p,"which",["Global","Workspace"],if a.folder { 1 } else { 0 }) { i => .Set(.Agents(.Folder(i == 1))) }
+        segments(mut v,p,"which",["Global","Project"],if a.folder { 1 } else { 0 }) { i => .Set(.Agents(.Folder(i == 1))) }
         v.col("search",ui.Box { w: .Fill, max_w: 240.0 }) { mut v =>
             search_text(mut v,p,"box","Search subagents…",q) { move value => .Set(.Type { name: "agent search", value: move value }) }
         }
     }
     spacer(mut v,"below-scope",8.0)
-    page_text(mut v,"which-about",if a.folder { "Workspace subagents only apply to the selected workspace. One-off chats always use global subagents." } else { "Global subagents are available in every workspace and chat." },p.dim)
-    let place = if s.root == "" { "this workspace" } else { folder_name(s.root) }
-    if a.folder && s.root != "" { setting(mut v,p,"place",Setting { title: "Profile workspace: $place", about: s.root.clone(), first: true }) { mut v => nothing(mut v) } }
+    page_text(mut v,"which-about",if a.folder { "Project subagents only apply to the selected project. One-off chats always use global subagents." } else { "Global subagents are available in every project and chat." },p.dim)
+    let place = if s.root == "" { "this project" } else { folder_name(s.root) }
+    if a.folder && s.root != "" { setting(mut v,p,"place",Setting { title: "Profile project: $place", about: s.root.clone(), first: true }) { mut v => nothing(mut v) } }
     if a.problem != "" || !a.warnings.is_empty() { spacer(mut v,"above-notice",12.0) }
     if a.problem != "" && !(s.pages.ask is .Helper) { notice(mut v,p,"problem",.Bad,a.problem) { mut v => press(mut v,p,"again","","Retry",.Soft,open,.Set(.Agents(.Read))) } }
     if !a.warnings.is_empty() { notice(mut v,p,"warnings",.Warning,"Agent profile warnings:\n${std.text.join(a.warnings,"\n")}") { mut v => nothing(mut v) } }
@@ -264,14 +264,14 @@ priv fn helper_row(s: State, mut v: ui.View<Msg>, p: Paint, h: SavedHelper, i: u
     if h.built_in { marks.push(("Built-in",.Plain)) }
     if h.fixed() { marks.push(("Locked",.Plain)) }
     if !h.enabled { marks.push(("Off",.Plain)) }
-    if h.off_here { marks.push(("Disabled in workspace",.Warning)) }
+    if h.off_here { marks.push(("Disabled in project",.Warning)) }
     if h.shadowed { marks.push(("Shadowed",.Plain)) }
     marks.push((role_name(h.role),.Plain))
     if h.model != "" { marks.push((h.model.clone(),.Good)) }
     let about = if h.about.trim() == "" { "${role_name(h.role)} template · ${counted(h.tools.len(),"tool")} allowed" } else { h.about.clone() }
     let open = s.link == .Open
     item_row(mut v,p,h.key(),(h.name.clone(),about),marks,if h.fixed() { 200.0 } else { 330.0 }) { mut v =>
-        if !h.folder && !h.fixed() { limited_switch(mut v,p,"here","Enable ${h.name} in workspace",Flip { on: !h.off_here, can: open },.Set(.Agents(.Here(h.id.clone(),h.off_here)))) }
+        if !h.folder && !h.fixed() { limited_switch(mut v,p,"here","Enable ${h.name} in project",Flip { on: !h.off_here, can: open },.Set(.Agents(.Here(h.id.clone(),h.off_here)))) }
         if !h.fixed() { press(mut v,p,"edit","","Edit",.Soft,open,.Set(.Agents(.Edit(i))),.Small) }
         press(mut v,p,"copy","copy",if h.folder { "Copy global" } else { "Copy local" },.Quiet,open,.Set(.Agents(.Copy(i))),.Small)
         press(mut v,p,"delete","trash-2","Delete",.Quiet,open && !h.fixed() && !h.built_in,
@@ -291,8 +291,8 @@ fn helper_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             v.row("kind",ui.Box { gap: 12.0, align: .End }) { mut v =>
                 v.col("scope",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
                     field_name(mut v,p,"name","Scope")
-                    if old { v.row("fixed",ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => badge(mut v,p,"word",if h.folder { "Workspace" } else { "Global" }) } }
-                    else { select_box(s,mut v,p,"agent-scope","Subagent profile scope",[("global","Global"),("workspace","Workspace")],if h.folder { "workspace" } else { "global" },if narrow { 120.0 } else { 150.0 }) { id => .Set(.Agents(.Scope(id == "workspace"))) } }
+                    if old { v.row("fixed",ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => badge(mut v,p,"word",if h.folder { "Project" } else { "Global" }) } }
+                    else { select_box(s,mut v,p,"agent-scope","Subagent profile scope",[("global","Global"),("workspace","Project")],if h.folder { "workspace" } else { "global" },if narrow { 120.0 } else { 150.0 }) { id => .Set(.Agents(.Scope(id == "workspace"))) } }
                 }
                 v.col("role",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
                     field_name(mut v,p,"name","Template")

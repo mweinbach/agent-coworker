@@ -31,7 +31,7 @@ priv fn State.can_grant_provider(s: State, id: protocol.ProviderId) -> bool {
 }
 
 fn State.provider_permission(mut s: State, action: SetupModelAction) {
-    if action is .CancelRequest { s.setup_models.requested = .None; s.setup_models.direct = false; return }
+    if action is .CancelRequest { s.setup_models.requested = .None; s.setup_models.direct = false; s.setup_models.expanded = ""; return }
     let .Some(id) = protocol.ProviderId.parse(s.setup_models.expanded) else { return }
     if !s.can_grant_provider(id) { return }
     if action is .Request && s.setup_models.requested.is_none() {
@@ -69,7 +69,7 @@ fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file:
     s.setup_models.direct = false
     s.setup_models.problem = ""
     s.pages.models.fresh = id.text()
-    s.info = if s.at_work() { "Your choice applies once the agents that work now are done." } else { "Restarting the project to apply your choice…" }
+    s.info = if s.at_work() { "Your choice applies once the agents that work now are done." } else { "Connecting…" }
     s.error = ""
     s.restart_when_quiet()
 }
@@ -99,18 +99,17 @@ fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
         return
     }
     if s.setup_models.requested == .Some(id) {
-        paragraph(mut v,"request-title","Allow $title?",p.text,17.0,1)
         let detail = match id {
             .ClaudeSdk => "Cowork uses the Claude Code installed on this computer, or downloads it from Anthropic before the first message. Claude Code handles sign-in itself. Cowork never asks for your subscription token."
             .CodexCli => "Cowork uses the Codex installed on this computer. It may launch it to check status, sign in at your request and run your chats."
             .AntigravityAcp => "Cowork uses the Antigravity installed on this computer, or downloads it from Google before the first message. It may launch it to check status and run your chats."
             .Lmstudio => "Cowork may check the LM Studio server on this computer and use local models for chats."
-            _ => "Cowork can use it in the projects you open. The provider may charge you for the messages you send."
+            _ => "Cowork can then use its models in your projects. The provider may charge you for the messages you send."
         }
-        paragraph(mut v,"access",detail,p.dim)
-        paragraph(mut v,"duration","The workspace server restarts now. No message is sent. You can disconnect it again in Settings.",p.dim,13.0)
+        setup_title(mut v,p,"Allow $title?",detail)
+        paragraph(mut v,"duration",if account_access(id) && installed == "" { "Next, you add your key. Nothing is sent before you write a message, and you can disconnect it again in Settings." } else { "Nothing is sent before you write a message, and you can disconnect it again in Settings." },p.dim,13.0)
         if account_access(id) && !s.setup_models.grants.settings {
-            paragraph(mut v,"accounts","This also lets Cowork handle signing in to providers on this computer.",p.dim,13.0)
+            paragraph(mut v,"accounts","This also lets Cowork keep the keys and sign-ins of your providers on this computer.",p.dim,13.0)
         }
         v.row("choices",ui.Box { gap: 6.0, align: .Center }) { mut v =>
             action(mut v,p,"confirm","Allow",.Primary,.SetupModel(.Allow))
@@ -119,6 +118,6 @@ fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
         }
         return
     }
-    paragraph(mut v,"access-info","Review how Cowork can use $title.",p.dim,13.0)
-    action(mut v,p,"review","Review access",.Primary,.SetupModel(.Request))
+    paragraph(mut v,"access-info","Cowork needs your permission before it uses $title.",p.dim,13.0)
+    action(mut v,p,"review","Continue",.Primary,.SetupModel(.Request))
 }

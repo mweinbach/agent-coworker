@@ -268,6 +268,7 @@ fn fixture(name: str) -> State {
         ])),
         ("connected",loose.list([loose.text("openai")]))
     ]))
+    s.setup_models.grants = client.Startup { providers: [.Openai], settings: true }
     if name is "onboarding" | "first-launch" | "guided-setup" | "setup-project" | "setup-dismiss" | "home-no-project" {
         let welcome = State { dark: name != "light" }
         welcome.prepare_project("",false)
@@ -390,7 +391,7 @@ fn fixture(name: str) -> State {
         }
         "quit-draft" => { s.draft.set("This is still a draft"); s.act(.Quit) }
         "diagnostics" => { s.screen = .Settings; s.settings = .Diagnostics }
-        "reconnecting" => { s.link = .Offline; s.error = "The workspace server disconnected." }
+        "reconnecting" => { s.link = .Offline; s.error = "The project server disconnected." }
         "vector-preview" => {
             let data = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"540\" height=\"245\"><rect fill=\"#332e2d\" width=\"540\" height=\"245\" rx=\"18\"/><rect x=\"54\" y=\"32\" width=\"438\" height=\"40\" rx=\"12\" fill=\"#f99054\"/><rect x=\"54\" y=\"100\" width=\"189\" height=\"40\" rx=\"12\" fill=\"#9ec3e6\"/><rect x=\"54\" y=\"168\" width=\"261\" height=\"40\" rx=\"12\" fill=\"#5fbc92\"/></svg>"
             s.work.push(.Inspect { stamp: s.browser.stamp, path: host_path.join(s.root,"Graphic.svg"), bytes: std.bytes.of_str(data) })

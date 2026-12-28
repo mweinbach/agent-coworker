@@ -53,7 +53,7 @@ priv fn channel(s: State, mut v: ui.View<Msg>, p: Paint, c: Channel, move row: S
 }
 
 fn ask_for_payloads() -> Msg {
-    ask_first("Enable full-payload AI traces?","Full-payload traces include prompt text, tool inputs and outputs, shell commands, log lines, and workspace file paths when AI trace metadata is enabled. Leave this off unless actively debugging.",
+    ask_first("Enable full-payload AI traces?","Full-payload traces include prompt text, tool inputs and outputs, shell commands, log lines, and project file paths when AI trace metadata is enabled. Leave this off unless actively debugging.",
         "Enable full payloads",true,.Set(.Telemetry(.Payloads)))
 }
 

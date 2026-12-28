@@ -108,10 +108,11 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     if s.server == "" { s.server = std.sys.Env.var("COWORK_SERVER_BINARY") ?? "" }
     s.setup_models.grants = move startup
     if s.home == "" { s.home = std.sys.Env.var("COWORK_HOME_OVERRIDE") ?? "" }
+    s.user_home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
     if s.home == "" {
         // The Blood preview gets a dedicated development profile. It never
         // migrates, opens or adopts a shipping client's default home.
-        let user = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+        let user = s.user_home.clone()
         if !host_path.is_abs(user) {
             std.sys.Stdio.eprintln("Supply a dedicated development directory with --home.")
             return 2
@@ -174,6 +175,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             if d.main.quit && !(e is .Remember) { continue }
             match move e {
                 .Folder => if d.main.choosing_first_project { d.main.choose(.Workspace) }
+                .OpenTyped { path, make } => if d.main.choosing_first_project { d.main.open_typed(path,make,d.main.user_home.clone()) }
                 .QuickHome => if d.main.choosing_first_project { d.main.open_quick_home() }
                 .Remember => { d.main.store_preferences(); d.main.store_known() }
                 .SaveDiagnostics => d.main.export_diagnostics()
@@ -347,6 +349,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
         if s.tend_draft(mut slot.session.scene) { dirty = true }
         if s.start_writing(mut slot.session.scene) { dirty = true }
+        if s.start_naming(mut slot.session.scene) { dirty = true }
         if s.write_there(mut slot.session.scene) { dirty = true }
         if s.tend_keys(mut slot.session.scene) { dirty = true }
         if s.follow_choice(mut slot.session.scene) { dirty = true }
@@ -551,6 +554,7 @@ fn State.run_effects(mut s: State, worker: client.Worker, live: bool) -> bool ne
             .OpenFile(path,sure) => { s.open_outside(path,sure); dirty = true }
             .Trash(path) => { s.trash_file(path); dirty = true }
             .MakeEntry { path, is_folder } => { s.make_entry(path,is_folder); dirty = true }
+            .OpenTyped { path, make } => { s.open_typed(path,make,s.user_home.clone()); dirty = true }
             .RenameFile(path,name) => { s.rename_file(path,name); dirty = true }
         }
         if !ok {
@@ -571,13 +575,13 @@ fn State.choose(mut s: State, purpose: Pickup) needs { ui_desktop.Host } {
     let opts = ui_desktop.OpenFileOptions {
         title: .Some(if project { "Choose a project" } else if purpose is .Starters { "Choose files for suggestions" } else { "Attach files" })
         can_choose_directories: project, can_choose_files: !project, allows_multiple: !project,
-        directory: if s.root == "" { .None } else { .Some(s.root.clone()) }
+        directory: if s.root == "" || s.one_off { .None } else { .Some(s.root.clone()) }
     }
     let .Ok(chosen) = try ui_desktop.open_files(opts) else {
             if s.screen == .Onboarding { s.setup.manual = true }
             else if project { s.screen = .Workspace }
             else { s.act(.Rail(.Show(.Files))) }
-            s.info = "File dialogs are unavailable here. Enter the path instead."
+            s.info = "No window to choose a folder opens here. Type its path instead."
             return
     }
     let .Some(paths) = move chosen else { return }

@@ -169,8 +169,8 @@ priv fn typed(move a: TypingAction) -> Msg { .Set(.Typing(move a)) }
 @derive(Copy)
 struct Area { rows: u64 = 4, width: f32, secret: bool = false }
 
-/// Draws the field `name` of the forms in [[Pages]]. `label` is its accessible name.
-fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hint: str, a: Area) {
+/// Draws the field `name` of the forms in [[Pages]]. `label` is its accessible name, and `enter` what the Enter key sends in a field of one line.
+fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hint: str, a: Area, move enter: Option<Msg> = .None) {
     let value = s.pages.text(name)
     let t = s.pages.typing
     let on = t.name == name
@@ -212,6 +212,7 @@ fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hin
                     if step == top { .Pass } else { .Send(typed(.Wheel(step))) }
                 }
                 .Key { key, .. } => {
+                    if key is .Enter && enter is .Some(msg) { return .Send(msg.clone()) }
                     if a.secret { secret_key(key,e.mods,value,t) } else { area_key(key,e.mods,value,l,places,false) }
                 }
                 .Text { text } => .Send(typed(.Insert(move text)))

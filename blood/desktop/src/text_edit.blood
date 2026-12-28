@@ -384,7 +384,7 @@ fn State.edit_action(mut s: State, move a: TextEdits) {
             s.fetch_file(s.preview.path.clone())
             s.preview.editing[0].is_reloading = s.browser.busy
             s.preview.editing[0].wants_focus = true
-            if !s.browser.busy { s.preview.editing[0].error = "Reconnect to the workspace to read this file again." }
+            if !s.browser.busy { s.preview.editing[0].error = "Reconnect to the project to read this file again." }
         }
         .Stay => { s.preview.editing[0].leave = .None; s.preview.editing[0].wants_focus = true }
         // With a changed file on disk the question was whether to overwrite it.

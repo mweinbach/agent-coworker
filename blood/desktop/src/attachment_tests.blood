@@ -137,7 +137,7 @@ test "attachment failures, cancellation and stale completions cannot publish tur
     let old = s.upload.request.clone()
     s.closed("Stopped.")
     s.act(.Workspace("/Other"))
-    s.got_file(old,200,std.bytes.of_str("wrong workspace"))
+    s.got_file(old,200,std.bytes.of_str("wrong project"))
     s.act(.Retry)
     assert s.root == "/Other" && s.draft_text() == "" && s.attachments.is_empty()
     assert !s.effects.any({ e => e is .Send(_) | .File { .. } })

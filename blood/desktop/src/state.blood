@@ -142,6 +142,10 @@ struct State {
     save_first: SaveFirst = SaveFirst {},
     query: ui.TextField = ui.TextField {},
     path: ui.TextField = ui.TextField {},
+    /// The typed folder that was not there, until something else is typed.
+    missing_folder: str = "",
+    /// The own folder of the person, for `~`.
+    user_home: str = "",
     rename: ui.TextField = ui.TextField {},
     model_input: ui.TextField = ui.TextField {},
     next_provider: str = "",
@@ -277,6 +281,7 @@ enum Effect {
     WordSaveAs, WordPicture,
     WritePdf(PdfWrite), WriteText(TextWrite),
     Reveal(str), OpenFile(str,bool), Trash(str), RenameFile(str,str), MakeEntry { path: str, is_folder: bool },
+    OpenTyped { path: str, make: bool },
 }
 
 /// Whether this only concerns the disk, so that a lost connection must not lose it.
@@ -315,7 +320,7 @@ enum Msg {
     Navigate(Page), Settings(Section), Select(str), Refresh, HistoryPage(bool), Compose(str), Send, Interrupt,
     Rename, Pin(bool), Archive(bool), Fork, Retry, Trace, ToggleTools, ToggleArchived,
     UseModel(u64), SetModel, SettingsSave, Attach, Attached(str), Detach(u64),
-    Workspace(str), ChooseFolder, Reconnect, Approve(u64,bool), Answer(u64,AnswerMove),
+    Workspace(str), OpenTyped(bool), ChooseFolder, Reconnect, Approve(u64,bool), Answer(u64,AnswerMove),
     Theme(bool), Accent(Accent), Contrast, CheckRelease, Quit, Dismiss,
     Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
     Sheet(SheetAction),
@@ -373,7 +378,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
     if looks { cmds.focus(in_window("picture-preview").child("place").child("stage")); return }
     if s.chrome.renaming != "" && s.chrome.renaming != renaming { cmds.focus(s.rename_field()); return }
     if s.browser.renaming != "" && s.browser.renaming != entry { cmds.focus(s.rename_entry_field()); return }
-    if makes && s.browser.making.is_some() { cmds.focus(s.making_field()); return }
+    if makes && s.browser.making.is_some() { return }
     if s.sheet_field() != sheet && !s.sheet_field().is_none() { cmds.focus(s.sheet_field()); return }
     if compose && s.screen == .Chat {
         cmds.focus(s.composer_box())
@@ -553,6 +558,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .ToggleArchived => s.show_archived = !s.show_archived
         .ChooseFolder => if !s.effects.any(|e| e is .Folder) { s.effects.push(.Folder) }
         .Workspace(path) => s.change_project(path,false)
+        .OpenTyped(make) => s.effects.push(.OpenTyped { path: s.path.value.clone(), make })
         .InheritModel => {
             s.next_model = ""
             s.next_provider = ""
@@ -604,7 +610,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Attached(path) => {
             if attachment_name(s.root,path).is_none() { s.error = "Choose a file in this project with a short, single-line name."; return }
             if s.attachments.len() >= 8 {
-                s.error = "Attach at most eight workspace files."
+                s.error = "Attach at most eight project files."
                 return
             }
             if !s.attachments.contains(path) {
@@ -628,7 +634,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     if !s.flush_editor() { return }
     if s.pending_file_changes() { s.error = "Save a copy or discard your local file edits first."; return }
     if !project_path(path) {
-        s.error = "Choose an absolute project folder below the filesystem root."
+        s.error = "That can’t be a project. Choose a folder inside your disk."
         return
     }
     let beside = s.opens_beside(path)
@@ -706,7 +712,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.pending_auth = false
     s.methods.clear()
     s.work.clear()
-    s.path.set(s.root)
+    s.path.set(if quick { "" } else { s.root.clone() })
     s.feed = s.new_feed()
     s.restore_draft()
     if beside { s.join_project() } else { s.reconnect = true }

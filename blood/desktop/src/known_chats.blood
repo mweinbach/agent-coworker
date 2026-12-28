@@ -130,7 +130,7 @@ priv fn read_known_row(v: std.json.Value) -> Option<Chat> {
     let id = string(v,"id")
     if id == "" || id.len() > 1024 { return .None }
     .Some(Chat {
-        id, title: shorten(string(v,"title"),320), preview: shorten(string(v,"preview"),512), model: shorten(string(v,"model"),200),
+        id, title: shown_title(shorten(string(v,"title"),320)), preview: shorten(string(v,"preview"),512), model: shorten(string(v,"model"),200),
         provider: shorten(string(v,"provider"),128), updated: loose.count_at(v,"updated") ?? 0, pinned: get(v,"pinned").as_bool() ?? false,
         archived: get(v,"archived").as_bool() ?? false, unread: get(v,"unread").as_bool() ?? false,
     })

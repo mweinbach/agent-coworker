@@ -1,5 +1,8 @@
 namespace client
 
+/// Why a project can't be opened when its folder is not where it was. The desktop tells it apart from a lost connection.
+pub const FOLDER_GONE: str = "This folder is not there. It may have been moved or deleted."
+
 /// Numeric loopback only. Never resolve a name while attaching with a browser token.
 struct Endpoint { ws: str, origin: str, token: str, mobile: Option<Mobile> = .None }
 
@@ -123,8 +126,8 @@ priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs, std.sy
 
 fn launch(o: Options, runtime: Runtime) -> agent_program.Program needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let dir = config.canonicalize(o.dir)
-    let metadata = std.sys.Fs.stat(dir) catch { _ => fail problem("The workspace must be an existing directory.") }
-    if o.dir.trim() == "" || !(metadata.kind is .Dir) { fail problem("The workspace must be an existing directory.") }
+    let metadata = std.sys.Fs.stat(dir) catch { _ => fail problem(FOLDER_GONE) }
+    if o.dir.trim() == "" || !(metadata.kind is .Dir) { fail problem(FOLDER_GONE) }
     let base = if o.home.trim() != "" { o.home.clone() } else { runtime.env.get("COWORK_HOME_OVERRIDE") ?? "" }
     if base.trim() == "" { fail problem("Set COWORK_HOME_OVERRIDE to a separate development home before starting the server.") }
     let env = runtime.env.clone().unset("COWORK_SERVER_BINARY")

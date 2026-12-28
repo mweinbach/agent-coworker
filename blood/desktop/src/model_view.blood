@@ -9,7 +9,7 @@ const MODEL_ROW: f32 = 32.0
 
 fn models_height(s: State) -> f32 {
     // Only a few words and a button.
-    if !s.providers.any({ x => x.ready }) { return 124.0 }
+    if !s.providers.any({ x => x.ready }) { return 146.0 }
     FIND_HEIGHT+MODEL_LIST+2.0+if s.efforts().is_empty() { 40.0 } else { effort_height() }
 }
 
@@ -21,9 +21,13 @@ fn models_card(s: State, mut v: ui.View<Msg>, p: Paint) {
     let width = std.num.min(MODELS_WIDTH,v.vp().w-2.0*POPUP_EDGE)
     if !s.providers.any({ x => x.ready }) {
         v.col("none",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
-            line(mut v,"No configured models",p.text,14.0,1)
-            paragraph(mut v,"about","Connect a provider in Settings to choose a model.",p.dim)
-            v.row("open",ui.Box { justify: .End }) { mut v => action(mut v,p,"settings","Open Settings",.Primary,.Settings(.Models)) }
+            line(mut v,"No model yet",p.text,14.0,1)
+            paragraph(mut v,"about","Connect one to chat. An API key, an app such as Codex or Claude Code, or a model on this computer will do.",p.dim)
+            v.row("open",ui.Box { justify: .End }) { mut v =>
+                // The list needs a running server.
+                let ready = s.mode == .Main && s.link == .Open && s.root != ""
+                action(mut v,p,"settings","Connect a model",.Primary,if ready { .Setup(.Providers) } else { .Settings(.Models) })
+            }
         }
         return
     }

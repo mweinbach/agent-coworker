@@ -220,7 +220,7 @@ fn project_menu(s: State, path: str, here: bool) -> Vec<MenuItem> {
         MenuItem { label: "Copy path", msg: .Project(.CopyPath(path.clone())) },
     ]
     if here {
-        items.push(MenuItem { label: "Workspace settings", msg: .Settings(.Defaults), group: .Some("") })
+        items.push(MenuItem { label: "Project settings", msg: .Settings(.Defaults), group: .Some("") })
         items.push(MenuItem { label: "Show archived chats", msg: .ToggleArchived, checked: s.show_archived })
     }
     let at: u64 = s.projects.len()
@@ -229,7 +229,7 @@ fn project_menu(s: State, path: str, here: bool) -> Vec<MenuItem> {
         items.push(MenuItem { label: "Move up", msg: .Chrome(.MoveProject(path.clone(),false)), disabled: at == 0, group: .Some("") })
         items.push(MenuItem { label: "Move down", msg: .Chrome(.MoveProject(path.clone(),true)), disabled: at+1 == s.projects.len() })
     }
-    if !here { items.push(MenuItem { label: "Remove from sidebar", msg: .Project(.Remove(path.clone())), danger: true, group: .Some("") }) }
+    if s.can_remove(path) { items.push(MenuItem { label: "Remove from sidebar", msg: .Project(.Remove(path.clone())), danger: true, group: .Some("") }) }
     items
 }
 

@@ -36,7 +36,7 @@
 namespace desktop
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live, native_shell.Photos.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui_desktop.DesktopSys, ui_desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live, native_shell.Photos.Live } {
         let args = std.os.args()
         run_desktop(args.view_of())
     }
@@ -54,7 +54,7 @@ pub fn run_desktop(args: [str]) -> u8 needs { MainThread } {
     run(args)
 }
 
-bundle MainThread = { ui.WindowHost, ui.desktop.Host, native_shell.System, native_shell.Photos, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
+bundle MainThread = { ui.WindowHost, ui_desktop.Host, native_shell.System, native_shell.Photos, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
     std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
 
 /// A single event loop owns the window and the state. The socket task only owns
@@ -112,11 +112,11 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         // The Blood preview gets a dedicated development profile. It never
         // migrates, opens or adopts a shipping client's default home.
         let user = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
-        if !std.path.is_abs(user) {
+        if !host_path.is_abs(user) {
             std.sys.Stdio.eprintln("Supply a dedicated development directory with --home.")
             return 2
         }
-        s.home = std.path.join(user,".cowork-blood-desktop")
+        s.home = host_path.join(user,".cowork-blood-desktop")
         if !(std.sys.Fs.exists(s.home) ?? false) {
             std.sys.Fs.create_dir_mode(s.home,448) catch {
                 _ => { std.sys.Stdio.eprintln("Could not create an isolated home. Set --home explicitly."); return 2 }
@@ -125,7 +125,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     let explicit = s.root != ""
     let folder = std.path.resolve(if explicit { s.root.clone() } else { "." }) ?? ""
-    if (explicit && !project_path(folder)) || !std.path.is_abs(s.home) {
+    if (explicit && !project_path(folder)) || !host_path.is_abs(s.home) {
         std.sys.Stdio.eprintln("Use absolute workspace and home paths.")
         return 2
     }
@@ -303,7 +303,7 @@ priv fn AllWindows.disconnect(mut d: AllWindows) {
 }
 
 /// What every window needs between two turns. Says whether something on the screen changed.
-priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
+priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
     let dirty = d.settle()
     if d.tend_native(mut r) { dirty = true }
     if std.mem.take(mut d.native.pages_changed) { dirty = true }
@@ -314,12 +314,13 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
     dirty
 }
 
-priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
+priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
     let dirty = s.look_around(now)
     if r.find_slot(id) is .Some(i) && r.take_slot(i) is .Some(slot) {
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
         if s.tend_draft(mut slot.session.scene) { dirty = true }
         if s.start_writing(mut slot.session.scene) { dirty = true }
+        if s.write_there(mut slot.session.scene) { dirty = true }
         if s.tend_keys(mut slot.session.scene) { dirty = true }
         if s.follow_choice(mut slot.session.scene) { dirty = true }
         if s.tend_rename(mut slot.session.scene) { dirty = true }
@@ -371,6 +372,15 @@ fn State.start_writing(mut s: State, mut w: ui.Scene<Msg>) -> bool {
     true
 }
 
+/// Gives the keyboard to the field that something outside of the window asked for, once the field is there.
+fn State.write_there(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    let .Some((key,tries)) = s.chrome.write_in else { return false }
+    if tries > 8 || w.focused() == key { s.chrome.write_in = .None; return false }
+    s.chrome.write_in = .Some((key,tries+1))
+    if w.rect_of(key).is_some() { w.input_with(mut s,.Focus { id: key },draw,on_scene) }
+    true
+}
+
 /// What has to happen evenly: words that stream in, and a page that moves.
 priv fn State.pace(mut s: State, ms: u64) -> bool {
     let _ = s.roll_on(ms)
@@ -402,7 +412,7 @@ fn State.look_around(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
 }
 
 /// Pictures for the window, and the sizes of what it drew.
-fn State.keep_window(mut s: State, mut win: ui.Window, scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+fn State.keep_window(mut s: State, mut win: ui.Window, scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost, ui_desktop.Host, std.sys.Fs, std.sys.Clock } {
     let dirty = s.word_in_window(mut win,scene)
     if s.pdf_in_window(mut win,scene) { dirty = true }
     if s.text_in_window(mut win,scene) { dirty = true }
@@ -414,17 +424,17 @@ fn State.keep_window(mut s: State, mut win: ui.Window, scene: ui.Scene<Msg>) -> 
     dirty
 }
 
-priv fn State.launch_link(mut s: State, url: str) needs { std.sys.Process, ui.desktop.Host } {
+priv fn State.launch_link(mut s: State, url: str) needs { std.sys.Process, ui_desktop.Host } {
     if !safe_link(url) || !open_address(url) { s.error = "Could not open the link." }
 }
 
-fn State.reveal(mut s: State, path: str) needs { std.sys.Process, ui.desktop.Host } {
+fn State.reveal(mut s: State, path: str) needs { std.sys.Process, ui_desktop.Host } {
     if !show_in_folder(path) { s.error = "Could not show this file." }
 }
 
 priv fn unix_now() -> u64 needs { std.sys.Clock } { (std.num.max(0,std.time.wall_ns())/1_000_000_000).to_u64() }
 
-priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Fs } {
+priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui_desktop.Host, native_shell.System, std.sys.Fs } {
     let dirty = false
     if s.edit_open() && std.mem.replace(mut s.preview.editing[0].wants_paste,false) {
         if win.clipboard_read() is .Some(body) { s.act(.Edit(.Pasted(body))) } else { s.info = "There is no text on the clipboard to paste." }
@@ -444,7 +454,7 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
                 let png: Option<Vec<u8>> = if std.os.linux() { native_shell.System.clipboard_png() } else { .None }
                 if png.is_none() {
                     if win.clipboard_read() is .Some(body) { s.insert_lines(body); return true }
-                    if !std.os.linux() { png = ui.desktop.Host.clipboard_read_png() ?? .None }
+                    if !std.os.linux() { png = ui_desktop.Host.clipboard_read_png() ?? .None }
                 }
                 if png is .Some(bytes) { s.take_picture(bytes.clone()) } else { s.info = "There is nothing on the clipboard to paste." }
             }
@@ -461,12 +471,12 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
 }
 
 /// Files that were copied in the file manager.
-priv fn copied_files() -> Vec<str> needs { ui.desktop.Host, native_shell.System } {
-    if std.os.linux() { native_shell.System.clipboard_files() } else { ui.desktop.Host.clipboard_read_files() ?? [] }
+priv fn copied_files() -> Vec<str> needs { ui_desktop.Host, native_shell.System } {
+    if std.os.linux() { native_shell.System.clipboard_files() } else { ui_desktop.Host.clipboard_read_files() ?? [] }
 }
 
 /// Does what the reducer asked for outside the window.
-fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui_desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     if s.effects.is_empty() { return false }
     let dirty = false
     let actions = std.mem.take(mut s.effects)
@@ -490,9 +500,9 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .WritePdf(file) => { s.write_pdf(file); dirty = true }
             .ProviderProgram(provider) => { s.choose_provider_program(provider); dirty = true }
             .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }
-            .Notify => {
+            .Notify(chat) => {
                 if s.notify {
-                    if !post_alert("A conversation needs your attention.") { s.error = "Notifications are unavailable. Check desktop permissions."; dirty = true }
+                    if !post_alert(chat,mut s.chrome.alerts) { s.error = "Notifications are unavailable. Check desktop permissions."; dirty = true }
                 }
             }
             .SaveDiagnostics => { s.export_diagnostics(); dirty = true }
@@ -528,14 +538,14 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
 @derive(Copy)
 enum Pickup { Workspace, Files, Starters }
 
-fn State.choose(mut s: State, purpose: Pickup) needs { ui.desktop.Host } {
+fn State.choose(mut s: State, purpose: Pickup) needs { ui_desktop.Host } {
     let project = purpose is .Workspace
-    let opts = ui.desktop.OpenFileOptions {
+    let opts = ui_desktop.OpenFileOptions {
         title: .Some(if project { "Choose a project" } else if purpose is .Starters { "Choose files for suggestions" } else { "Attach files" })
         can_choose_directories: project, can_choose_files: !project, allows_multiple: !project,
         directory: if s.root == "" { .None } else { .Some(s.root.clone()) }
     }
-    let .Ok(chosen) = try ui.desktop.open_files(opts) else {
+    let .Ok(chosen) = try ui_desktop.open_files(opts) else {
             if s.screen == .Onboarding { s.setup.manual = true }
             else if project { s.screen = .Workspace }
             else { s.act(.Rail(.Show(.Files))) }

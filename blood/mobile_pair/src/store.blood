@@ -180,7 +180,7 @@ priv fn Store.check_dir(store: Store) needs { std.sys.Fs } fails { Error } {
     let root = std.sys.Fs.lstat(store.root) catch { std.sys.IoError { .. } => fail Error.Store }
     if !(root.kind is .Dir) || root.file_id() != .Some(store.root_id) { fail Error.Store }
     let dir = std.sys.Fs.lstat(store.dir) catch { std.sys.IoError { .. } => fail Error.Store }
-    if !(dir.kind is .Dir) || dir.file_id() != .Some(store.dir_id) || dir.mode & 0o077 != 0 { fail Error.Store }
+    if !(dir.kind is .Dir) || dir.file_id() != .Some(store.dir_id) || (!(std.os.target() is .Windows) && dir.mode & 0o077 != 0) { fail Error.Store }
 }
 
 fn Store.read(store: Store) -> Records needs { std.sys.Fs, std.sys.Clock } fails { Error } {

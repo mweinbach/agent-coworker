@@ -36,7 +36,7 @@ priv const REVIEW_DECK: str = r#"{"theme":"clean","title":"Third quarter review"
 fn State.slides_scene(mut s: State, name: str) -> bool {
     if !SLIDES_SCENES.lines().contains(name) { return false }
     s.screen = .Preview
-    s.slides.file.path = std.path.join(s.root,if name == "slides-old" { "Quarterly review.ppt" } else { "Quarterly review.pptx" })
+    s.slides.file.path = host_path.join(s.root,if name == "slides-old" { "Quarterly review.ppt" } else { "Quarterly review.pptx" })
     s.slides.file.loading = false
     s.slides.deck = 1
     s.decks.made = 1

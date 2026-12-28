@@ -118,7 +118,7 @@ fn add_files(folder: str, depth: u64, mut seen: std.BTreeSet<str>, mut files: Ve
     if !seen.insert(real) { return }
     for entry in names_in(folder) {
         if files.len() >= MAX_FILES { return }
-        let path = std.path.join(folder, entry.name)
+        let path = host_path.join(folder, entry.name)
         match entry.kind {
             .File => if is_font_name(entry.name) && !seen.contains(path) { files.push(path) }
             .Dir => add_files(path, depth + 1, mut seen, mut files)

@@ -103,6 +103,9 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
     mut store: harness.Reader) -> bool needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc } {
     if !flush_files(c,home,mut peer,sticky) { return false }
     let .Some(news) = sticky.with_mutex({ mut clients => clients.news_for(peer) }) else { return true }
+    if !peer.agent_owner.is_empty() {
+        for late in sticky.with_mutex({ mut clients => clients.answers_for(peer.agent_owner) }) { if !send_text(c,late) { return false } }
+    }
     for data in news.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
     peer.heard = news.heard
     peer.busy = news.busy

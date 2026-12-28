@@ -9,7 +9,7 @@ struct Endpoint { about: str = "", ticket: str = "", busy: bool = false, said: s
 enum BehaviorAction { Mcp, Yolo, Tools, Search, Code, Strategy(str), Check, More, PerFolder, ShareAll, Remove }
 
 /// The name of a folder for people.
-fn folder_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+fn folder_name(path: str) -> str { host_path.file_name(path) ?? path.clone() }
 
 /// The server learns only at its start whether it may use tools, configured MCP servers and saved memory. The app allows
 /// them, and the switches for tools, for a folder's MCP servers and for memory are what decides. One that is given at the

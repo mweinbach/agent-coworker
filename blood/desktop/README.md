@@ -20,7 +20,7 @@ blood lint desktop/
 ```
 
 The workspace registers `desktop` alongside `client` and `updater`. Public
-platform dependencies include `pdf`, `ui`, `ui.app`, `ui.desktop`, `ui.tokens`. The generated graphics renderer also
+platform dependencies include `pdf`, `ui`, `ui.app`, `ui_desktop`, `ui.tokens`. The generated graphics renderer also
 uses the upstream `svg` package, which depends on `color` and `xml`. They
 come from the same package checkout and require no runtime plugin. Keep the UI
 host and callback permissions local to the direct dependencies in the manifest.

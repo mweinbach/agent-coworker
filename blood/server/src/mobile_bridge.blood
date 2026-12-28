@@ -334,7 +334,7 @@ fn mobile_rpc(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients
             if params is .Some(v) && (try tool_core.check_shape(v)).is_err() { return unavailable(400,"Invalid RPC parameters.") }
             if method.len() > 256 || (id is .Text(s) && s.len() > 512) { return unavailable(400,"Invalid method or id.") }
             key = wire.encode<protocol.FrameId>(id)
-            wait = method == "cowork/session/agent/wait"
+            wait = method is "cowork/session/agent/wait" | "cowork/memory/advanced/generate" | "cowork/memory/advanced/folder/generate"
         }
         .Answer { id, answer } => {
             if data.len() > 2_097_152 { return unavailable(413,"Decision too large.") }

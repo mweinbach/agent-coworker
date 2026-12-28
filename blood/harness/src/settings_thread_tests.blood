@@ -97,10 +97,10 @@ test "invalid settings stores, aliases and oversized files fail closed without r
             assert (try apply_json(h,r#"{"provider":"openai","model":"new"}"#)).is_err()
             assert config.read_text_bounded(path,SETTINGS_BYTES+1)? == raw
         }
-        if std.os.target() is .Windows { return }
         std.sys.Fs.remove(path)?
         let decoy = config.join(tmp.path(),"private-file")
         std.sys.write_text(decoy,r#"{"provider":"openai","model":"outside"}"#)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(decoy,path)?
         assert (try workspace_home(h)).is_err()
         assert (try apply_json(h,r#"{"provider":"openai","model":"new"}"#)).is_err()

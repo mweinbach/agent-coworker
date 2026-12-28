@@ -21,8 +21,8 @@ struct PdfScene { desk: PdfDesk = PdfDesk {}, did: u64 = 0 }
 /// Asks for the sample if this scene is about a PDF.
 fn State.pdf_scene(mut s: State, name: str) -> bool {
     if !PDF_SCENES.lines().any({ line => line == name }) { return false }
-    if name.starts_with("pdf-form") { s.read_pdf(std.path.join(s.root,"Workshop registration.pdf"),std.bytes.of_str(sample_pdf_form())) }
-    else { s.read_pdf(std.path.join(s.root,"Studio visit.pdf"),std.bytes.of_str(sample_report())) }
+    if name.starts_with("pdf-form") { s.read_pdf(host_path.join(s.root,"Workshop registration.pdf"),std.bytes.of_str(sample_pdf_form())) }
+    else { s.read_pdf(host_path.join(s.root,"Studio visit.pdf"),std.bytes.of_str(sample_report())) }
     s.screen = .Preview
     true
 }

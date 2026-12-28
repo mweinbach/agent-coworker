@@ -142,8 +142,8 @@ priv fn stage_bytes(t: Target, fd: std.os.Fd, bytes: [u8], how: Change) needs {
     }
 }
 
-fn Target.recheck(t: Target, dir: std.os.Fd, name: str) needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
-    if real_name(dir)? != parent(t.path)? || pinned_entry(dir, name)? != t.previous { fail changed(t.path) }
+fn Target.recheck(t: Target, dir: Folder, name: str) needs { FileSys, std.sys.Fs } fails { tool_core.Error } {
+    if dir.name()? != parent(t.path)? || pinned_entry(dir, name)? != t.previous { fail changed(t.path) }
 }
 
 /// The parent directory stays open through the rename. The last callback is the last approval,
@@ -154,22 +154,27 @@ fn staged(t: Target, bytes: [u8], how: Change, ready: || -> Result<(), tool_core
     if bytes.len > MAX_BUFFER { fail tool_core.error("File contents exceed the $MAX_BUFFER-byte size limit.") }
     let own = how == .Private
     let dir = directory(parent(t.path)?, .Some(if own { config.PRIVATE_DIR_MODE } else { SHARED_DIR_MODE }))?
-    defer std.sys.Fs.close_quiet(move dir)
+    defer Folder.close(move dir)
     let name = leaf_name(t.path)?
     t.recheck(dir, name)?
     let (pid, nonce) = std.sys.Fs.temp_seed(name)
     let tmp = ".cowork-stage-$pid-$nonce.tmp"
     // A changed file gets its old mode back once it's written.
     let fd = temp_file(dir, tmp, if own || t.previous.is_some() { config.PRIVATE_FILE_MODE } else { SHARED_FILE_MODE })?
-    defer std.sys.Fs.close_quiet(move fd)
-    let id = stat_open(fd)?.file_id()
+    let made = try stat_open(fd)
+    let staged = try {
+        stage_bytes(t, fd, bytes, how)?
+        stat_open(fd)?
+    }
+    // ReplaceFileW wants the stage for itself. Its number, times and size below prove that it's still ours.
+    std.sys.Fs.close_quiet(move fd)
+    let id = made?.file_id()
     defer discard(dir, tmp, id, 0)
-    stage_bytes(t, fd, bytes, how)?
-    let completed = stat_open(fd)?
+    let completed = staged?
     regular(completed, tmp)?
     if ready() is .Err(e) { fail e }
     t.recheck(dir, name)?
-    if id.is_none() || stat_open(fd)? != completed || pinned_entry(dir, tmp)? != .Some(completed) { fail changed(tmp) }
+    if id.is_none() || pinned_entry(dir, tmp)? != .Some(completed) { fail changed(tmp) }
     tool_core.check_cancelled()?
     put_name(dir, tmp, name, t.previous.is_some())?
 }

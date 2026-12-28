@@ -1,6 +1,7 @@
 // See shell.h. `ui` owns the application object, its delegate and the windows, and pumps the events.
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
+#import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
 #include "mac.h"
 #include "mark.h"
@@ -155,6 +156,53 @@ static void keep_app_open(NSWindow *win) {
     }
 }
 
+// macOS shows no alert of the app that is in front unless its delegate says so, and `ui.desktop` has one that doesn't.
+// The user may be on another screen of the app, and the alert that Settings sends as a test always comes in front.
+static void show_alert(id self, SEL _cmd, UNUserNotificationCenter *center, UNNotification *alert, void (^then)(UNNotificationPresentationOptions)) {
+    (void)self; (void)_cmd; (void)center; (void)alert;
+    then(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+}
+
+static void show_alerts_in_front(void) {
+    Class delegate = objc_getClass("BloodDesktopNotifDelegate");
+    if (delegate) class_addMethod(delegate, @selector(userNotificationCenter:willPresentNotification:withCompletionHandler:), (IMP)show_alert, "v@:@@@?");
+}
+
+// When a file dialog or one of our windows goes away, AppKit leaves the app with no window that takes keys until the
+// user clicks one. The window that had them before gets them back, or else the one in front. A file dialog also takes
+// over whether that window is light or dark.
+static __weak NSWindow *g_writing;
+
+static BOOL can_write(NSWindow *win) { return number_of(win) < COWORK_WINDOWS && win.visible && !win.miniaturized; }
+
+static void give_keys_back(NSWindow *gone, int tries) {
+    if (!NSApp.active || NSApp.modalWindow || NSApp.keyWindow.visible) return;
+    if (gone.visible) {
+        if (tries > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ give_keys_back(gone, tries - 1); });
+        return;
+    }
+    NSWindow *next = can_write(g_writing) ? g_writing : nil;
+    for (NSWindow *win in NSApp.orderedWindows) if (!next && can_write(win)) next = win;
+    [next makeKeyAndOrderFront:nil];
+}
+
+static void follow_keys(void) {
+    static BOOL following;
+    if (following) return;
+    following = YES;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        NSWindow *win = note.object;
+        if (number_of(win) < COWORK_WINDOWS) g_writing = win;
+        else if ([win isKindOfClass:NSSavePanel.class]) win.appearance = g_writing.appearance;
+    }];
+    [center addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        NSWindow *win = note.object;
+        if (number_of(win) < COWORK_WINDOWS || [win isKindOfClass:NSSavePanel.class]) dispatch_async(dispatch_get_main_queue(), ^{ give_keys_back(win, 20); });
+    }];
+    if (number_of(NSApp.keyWindow) < COWORK_WINDOWS) g_writing = NSApp.keyWindow;
+}
+
 uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title, size_t title_len) {
     (void)title; (void)title_len;
     if (window >= COWORK_WINDOWS || !NSApp) return 0;
@@ -165,7 +213,7 @@ uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title
             if ([[delegate valueForKey:@"shellHandle"] unsignedLongLongValue] != host) continue;
             g_windows[window] = win;
             take_drops(win);
-            if (window == 0) keep_app_open(win);
+            if (window == 0) { keep_app_open(win); show_alerts_in_front(); follow_keys(); }
             return 1;
         }
     }
@@ -191,6 +239,8 @@ uint64_t cowork_shell_frame(uint64_t window, int64_t *out, size_t cap) {
     out[4] = !win.visible || win.miniaturized ? COWORK_AWAY : (win.styleMask & NSWindowStyleMaskFullScreen) ? COWORK_FULL : COWORK_NORMAL;
     return 1;
 }
+
+void cowork_shell_clickable(uint64_t window, double wide, const double *at, size_t len) { (void)window; (void)wide; (void)at; (void)len; }
 
 uint64_t cowork_shell_place(uint64_t window, int64_t x, int64_t y, int64_t w, int64_t h, uint64_t maximized) {
     NSWindow *win = window_at(window);

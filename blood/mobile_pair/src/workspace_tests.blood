@@ -65,6 +65,7 @@ test "global, absent or ambiguous destinations are desktop only; workspace desti
         assert decision(s, "cowork/agentProfiles/catalog/read", "{}")? == "allow"
         assert decision(s, "cowork/agentProfiles/copy", r#"{"copy":{"targetScope":"global"}}"#)? == "userAgentProfileConfigReadOnly"
         assert decision(s, "cowork/memory/delete", r#"{"scope":"workspace","scope":"user"}"#)? == "bad"
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(s.root, config.join(s.cwd, ".cowork"))?
         for (method, why) in denied { assert decision(s, method, workspace_only)? == why }
         assert decision(s, "cowork/mcp/server/delete", "{}")? == "userMcpConfigReadOnly"

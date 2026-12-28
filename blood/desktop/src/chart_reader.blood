@@ -23,7 +23,7 @@ fn enlarged_chart(s: State, f: Figure, mut v: ui.View<Msg>, p: Paint) {
     let bg = fill(mut v,p.bg)
     let width = std.num.clamp(v.vp().w-40.0,240.0,1152.0)
     v.col("figure-reader",ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 20.0 }, style: bg, gap: 10.0 }) { mut v =>
-        v.row("toolbar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 6.0, pad: ui.Insets { left: controls_gap(20.0) } }) { mut v =>
+        v.row("toolbar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 6.0, pad: ui.Insets { left: controls_gap(20.0), right: std.num.max(0.0,right_gap(20.0)-20.0) } }) { mut v =>
             action_icon(mut v,p,"back","arrow-left","Back",.Soft,.ExitReader)
             v.space()
             action(mut v,p,"copy","Copy chart data",.Soft,.CopyCurrent)

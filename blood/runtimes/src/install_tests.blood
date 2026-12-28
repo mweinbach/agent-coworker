@@ -78,6 +78,7 @@ test "a runtime that somebody changed isn't used, and the next install repairs i
         let _ = config.set_mode(config.join(dir, "node_modules/a"), 0o755)
         std.sys.Fs.remove(config.join(dir, "node_modules/a/index.js"))?
         assert said(try check_installed(dir, setup, false)).ends_with("Missing expected file in runtime tree: node_modules/a/index.js")
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("/etc/hosts", config.join(dir, "node_modules/a/index.js"))?
         assert said(try check_installed(dir, setup, false)).ends_with("node_modules/a/index.js isn't of the kind that was signed")
         assert tried(a, setup) == "2026-01-02"
@@ -99,7 +100,9 @@ test "an archive that isn't as it was signed leaves nothing" {
         defer std.r#test.TempDir.close_quiet(move t)
         let setup = setup_in(config.canonicalize(t.path()), [])?
         let asset = setup.host.asset()?
-        let good = runtime_fixtures.signed(runtime_fixtures.files(), "2026-01-02", asset)
+        // Windows refuses any archive with links before it looks further.
+        let windows = std.os.target() is .Windows
+        let good = runtime_fixtures.signed(runtime_fixtures.files().filter({ f => !windows || !f.is_link }), "2026-01-02", asset)
         let file = config.join(t.path(), "bad")
         let cases: Vec<(str, Vec<u8>)> = []
         let more = good.clone()
@@ -116,8 +119,10 @@ test "an archive that isn't as it was signed leaves nothing" {
         cases.push(("A digest or size mismatch", runtime_fixtures.zip(changed)))
         cases.push(("A digest or size mismatch", runtime_fixtures.tar_zst(changed)?))
         let outside: Vec<runtime_fixtures.Made> = [if f.is_link { runtime_fixtures.link(f.path, "../../../../out") } else { f.clone() } for f in good]
-        cases.push(("dependencies/python/bin/python3", runtime_fixtures.zip(outside)))
-        cases.push(("LinkRejected", runtime_fixtures.tar_zst(outside)?))
+        if !windows {
+            cases.push(("dependencies/python/bin/python3", runtime_fixtures.zip(outside)))
+            cases.push(("LinkRejected", runtime_fixtures.tar_zst(outside)?))
+        }
         cases.push(("The archive has no runtime-integrity.sig", runtime_fixtures.zip(good.filter({ f => !f.path.ends_with(".sig") }))))
         cases.push(("The archive has no pack.json", runtime_fixtures.zip([])))
         cases.push(("Unrecognized runtime archive format", std.bytes.of_str("not an archive")))

@@ -39,7 +39,6 @@ fn staged_beside(path: str) -> bool needs { std.sys.Fs } {
 
 /// Rust file_mutation_revalidation and mutation.rs. No write or stage via a moved parent, even in scope.
 test "approval is bound to both endpoints, before touching a parent or staging" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("tools-swap")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -51,14 +50,16 @@ test "approval is bound to both endpoints, before touching a parent or staging" 
         std.sys.Fs.make_dir_all(folder)?
         std.sys.write_text(out, "outside original")?
         std.sys.write_text(path, "inside original")?
-        provide { Hook(.MoveParent, ctx.home) } {
-            let state = snapshot(ctx, "sub/target.txt", 1024)?
-            let .Err(e) = try publish(ctx, state, b"redirected", "write") else { fail tool_core.error("allowed a link") }
-            assert e.message.contains("blocked") || e.message.contains("changed during")
+        if !(std.os.target() is .Windows) {
+            provide { Hook(.MoveParent, ctx.home) } {
+                let state = snapshot(ctx, "sub/target.txt", 1024)?
+                let .Err(e) = try publish(ctx, state, b"redirected", "write") else { fail tool_core.error("allowed a link") }
+                assert e.message.contains("blocked") || e.message.contains("changed during")
+            }
+            assert std.sys.Fs.lstat(folder)?.kind == .Symlink
+            assert std.sys.Fs.read_text(out)? == "outside original"
+            assert std.sys.Fs.read_text("$folder.saved/target.txt")? == "inside original"
         }
-        assert std.sys.Fs.lstat(folder)?.kind == .Symlink
-        assert std.sys.Fs.read_text(out)? == "outside original"
-        assert std.sys.Fs.read_text("$folder.saved/target.txt")? == "inside original"
         assert !staged_beside(out)
         let new = config.join(ctx.cwd, "fresh/folder/file")
         provide { tool_core.NoHost } {
@@ -81,7 +82,6 @@ test "approval is bound to both endpoints, before touching a parent or staging" 
 
 /// Rust mutation_task_lock, mutation_non_regular_and_cancel. Throw away only our staging file.
 test "stop, task lock, and an identical-length edit while awaiting approval both keep the other contents" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("tools-stop")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -103,7 +103,6 @@ test "stop, task lock, and an identical-length edit while awaiting approval both
 }
 
 test "memory publication is relative to a typed private root and compares each version" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("tools-private")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -121,11 +120,12 @@ test "memory publication is relative to a typed private root and compares each v
         put_private(ctx, memories, path, .Some(first), b"two")?
         assert (try remove_private(ctx, memories, path, first)).is_err()
         let changed = std.sys.Fs.lstat(path)?
-        assert changed.mode & 0o777 == 0o600
+        if !(std.os.target() is .Windows) { assert changed.mode & 0o777 == 0o600 }
         remove_private(ctx, memories, path, changed)?
         let up = parent(path)?
         remove_empty_private_dir(ctx, memories, up, std.sys.Fs.lstat(up)?)?
         assert !std.sys.Fs.exists(up)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(ctx.cwd, up)?
         assert (try put_private(ctx, memories, path, .None, b"bad")).is_err()
         assert (try read_private(ctx, memories, path, 4)).is_err()
@@ -141,7 +141,6 @@ priv layer StopWhileWaiting(since: u64): tool_core.Host needs { tool_core.Host, 
 /// Like Rust write_cancelled_while_waiting_for_file_lock. Use an actual held Rust-compatible
 /// SQLite transaction and a timer in place of the test thread's stop signal.
 test "a stopped turn leaves the held file lock alone and wakes within a poll interval" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("tools-wait")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -165,7 +164,6 @@ test "a stopped turn leaves the held file lock alone and wakes within a poll int
 }
 
 test "even an absent file remembers the approved parent's identity" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("tools-rebind")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -183,7 +181,6 @@ test "even an absent file remembers the approved parent's identity" {
 }
 
 test "a file outside changes only with an answer, and new files and folders are as open as the user's own" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("tools-ask-outside")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -198,6 +195,7 @@ test "a file outside changes only with an answer, and new files and folders are 
         assert std.sys.Fs.read_text(path)? == "before" && !std.sys.Fs.exists(config.join(ctx.home, "a"))?
         // What the user's own programs make here.
         std.sys.Fs.make_dir_all(config.join(ctx.cwd, "usual"))?
+        if std.os.target() is .Windows { return }
         let usual = std.sys.Fs.lstat(config.join(ctx.cwd, "usual"))?.mode & 0o777
         provide { Hook(.Ask, path) } {
             publish(ctx, snapshot(ctx, path, 100)?, b"after", "edit")?

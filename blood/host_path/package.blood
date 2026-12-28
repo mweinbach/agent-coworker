@@ -1,0 +1,9 @@
+/// `host_path`: the names of files and folders on this computer, with `\` and drive letters on Windows.
+///
+/// `std.path.join` and its neighbours always mean POSIX names, on Windows too. Use those only for names that
+/// have `/` everywhere, such as in archives and on GitHub. `check.sh lint` looks for the rest.
+Package {
+    name: "host_path"
+    src: "src"
+    caps: []
+}

@@ -6,7 +6,8 @@ pub fn list_names(dir: str, limit: u64) -> Vec<str> needs {
     std.sys.Fs, FileSys, tool_core.Host
 } fails { tool_core.Error } {
     tool_core.check_cancelled()?
-    if dir.len() > MAX_PATH || dir.contains("\0") || !std.path.is_abs(dir) { fail tool_core.error("Invalid folder path.") }
+    if dir.len() > MAX_PATH || dir.contains("\0") || !host_path.is_abs(dir) { fail tool_core.error("Invalid folder path.") }
+    if std.os.target() is .Windows { return names_of(dir, limit)? }
     let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) catch { e => fail io("list", dir, e.kind) }
     defer std.sys.Fs.close_quiet(move fd)
     let st = stat_open(fd)?
@@ -46,6 +47,18 @@ pub fn list_names(dir: str, limit: u64) -> Vec<str> needs {
     names
 }
 
+/// For Windows, where the listing comes at once.
+priv fn names_of(dir: str, limit: u64) -> Vec<str> needs { std.sys.Fs, FileSys, tool_core.Host } fails { tool_core.Error } {
+    let folder = directory(dir, .None)?
+    defer Folder.close(move folder)
+    let st = folder.stat()?
+    let entries = std.sys.Fs.list(dir) catch { e => fail io("list", dir, e.kind) }
+    tool_core.check_cancelled()?
+    if entries.len() > std.num.min(limit, 100_000) { fail tool_core.error("Too many entries in '$dir'.") }
+    if folder.name()? != dir || folder.stat()? != st { fail changed(dir) }
+    entries.map { e => e.name.clone() }
+}
+
 /// Visible, regular children of a canonical [[read_path]], without following links.
 pub fn list(ctx: tool_core.Context, path: str, limit: u64) -> Vec<std.sys.DirEntry> needs {
     std.sys.Fs, FileSys, tool_core.Host
@@ -53,8 +66,8 @@ pub fn list(ctx: tool_core.Context, path: str, limit: u64) -> Vec<std.sys.DirEnt
     let dir = read_path(ctx, path)?
     if dir != path { fail link_error(path) }
     let folder = directory(dir, .None)?
-    defer std.sys.Fs.close_quiet(move folder)
-    let before = stat_open(folder)?
+    defer Folder.close(move folder)
+    let before = folder.stat()?
     let hidden = hidden_roots(ctx)
     let entries: Vec<std.sys.DirEntry> = []
     for name in list_names(dir, limit)? {
@@ -67,6 +80,6 @@ pub fn list(ctx: tool_core.Context, path: str, limit: u64) -> Vec<std.sys.DirEnt
         if !(meta.kind == .Dir || (meta.kind == .File && meta.nlink == 1)) { continue }
         entries.push(std.sys.DirEntry { name: name.clone(), kind: meta.kind })
     }
-    if read_path(ctx, dir)? != dir || real_name(folder)? != dir || stat_open(folder)? != before { fail changed(dir) }
+    if read_path(ctx, dir)? != dir || folder.name()? != dir || folder.stat()? != before { fail changed(dir) }
     entries
 }

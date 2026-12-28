@@ -24,7 +24,7 @@ priv fn BackupImage.stage(im: BackupImage, root: str) needs { std.sys.Fs } fails
     for file in im.files {
         let dest = config.join(root,file.path)
         managed_path(root,dest)?
-        let parent = std.path.parent(dest) catch { NotFound => fail invalid("Invalid archive entry.") }
+        let parent = host_path.parent(dest) catch { NotFound => fail invalid("Invalid archive entry.") }
         if parent != root && !directories.contains(parent) { fail invalid("Missing archive parent directory.") }
         if file.kind == .Directory {
             empty_restore_dir(root,dest)?

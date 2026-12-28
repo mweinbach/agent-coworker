@@ -3,8 +3,8 @@ namespace server
 /// The HTTP client has one root. A tool's extra grants (skills, uploads) never expand it.
 /// Reject link aliases even when their target is currently inside the workspace.
 fn workspace_path(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
-    if raw.len() > 4096 || raw.trim().is_empty() || raw.contains("\0") || (std.os.target() is .Windows && raw.contains("\\")) { fail bad_path() }
-    let parts = raw.split("/")
+    if raw.len() > 4096 || raw.trim().is_empty() || raw.contains("\0") { fail bad_path() }
+    let parts = path_parts(raw)
     if parts.len() > 256 { fail bad_path() }
     if parts.any({ part => part == ".." }) { fail outside() }
     let full = tool_files.lexical_path(ctx, raw) catch { tool_core.Error { .. } => fail bad_path() }
@@ -19,13 +19,18 @@ fn workspace_path(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } 
     path
 }
 
+/// Elsewhere a `\` is an ordinary character in a name. The routes that make something refuse it.
+fn foreign_slash(raw: str) -> bool { !(std.os.target() is .Windows) && raw.contains("\\") }
+
+fn path_parts(raw: str) -> Vec<str> {
+    if std.os.target() is .Windows { raw.replace("\\","/").split("/") } else { raw.split("/") }
+}
+
 /// Resolve each component from an already-open directory. The final mkdir and each metadata
 /// query take a single child name, so swapping an ancestor for a link cannot redirect them.
 priv fn pin_directory(path: str) -> std.os.DirFd from {} needs { std.os.Libc, std.sys.Fs } fails { WorkspaceError } {
-    if std.os.target() is .Windows { fail outside() }
-    let dir = std.os.DirFd.open_dir_nofollow("/") catch { std.os.Errno { .. } => fail outside() }
-    for part in path.split("/") {
-        if part.is_empty() { continue }
+    let dir = std.os.DirFd.open_dir_nofollow(host_path.root(path)) catch { std.os.Errno { .. } => fail outside() }
+    for part in host_path.names(path) {
         let next = try dir.open_dir_at_nofollow(part)
         std.os.DirFd.close_quiet(move dir)
         let .Ok(child) = move next else { fail outside() }

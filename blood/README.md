@@ -286,7 +286,7 @@ Model memory starts off, except in the desktop app, which starts its server with
 | --- | --- |
 | `--memory off` (default) | Omit notes from prompts, tools and automatic writes. |
 | `--memory review` | Include workspace notes and require approval for model writes. Automatic extraction stays off. |
-| `--memory auto` | Allow memory writes and the bounded preference extractor for eligible turns. |
+| `--memory auto` | Allow memory writes and learn from turns. With advanced memory on, a model reads what the user said after each turn and saves at most one note per batch. It is the one chosen in the settings, or a small one of the chat's provider. Antigravity is never asked. Otherwise only lines such as "Remember: ..." are saved. |
 
 The workspace selects the storage format. The launcher controls the grant and review policy. `--enable-tools` alone cannot enable memory. The session settings report the host grant even when an individual turn disables tools.
 

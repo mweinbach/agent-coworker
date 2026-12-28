@@ -554,3 +554,5 @@ uint64_t cowork_shell_menus(const uint8_t *spec, size_t len) { (void)spec; (void
 void cowork_shell_yield(void) {}
 
 uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap) { (void)bytes; (void)len; (void)out; (void)cap; return 0; }
+
+void cowork_shell_clickable(uint64_t window, double wide, const double *at, size_t len) { (void)window; (void)wide; (void)at; (void)len; }

@@ -18,6 +18,12 @@ fn ExtensionTree.load(root: str) -> ExtensionTree needs { ExtensionIo } fails { 
     tree
 }
 
+/// The name of `path` in the files of an extension at `root`, with `/` on every system.
+fn extension_key(root: str, path: str) -> str {
+    let below = path[(root.len()+1)..].clone()
+    if std.os.target() is .Windows { below.replace("\\","/") } else { below }
+}
+
 priv fn ExtensionTree.collect(mut tree: ExtensionTree, root: str, rel: str, depth: u64) needs { ExtensionIo } fails { protocol.Fault } {
     if depth > 32 || rel.len() > 2048 { fail extension_error("Extension folder nesting limit exceeded.") }
     let folder = if rel == "" { root.clone() } else { config.join(root,rel) }
@@ -70,7 +76,7 @@ priv fn write_entry(dir: std.os.DirFd, path: str, data: [u8], depth: u64) needs 
     if depth > 32 { fail publish_error() }
     if (try path.find("/")) is .Ok(i) {
         let name = extension_leaf(path[..i])?
-        if !dir.access_bytes(std.bytes.of_str(name),0) { dir.mkdir_at_bytes(std.bytes.of_str(name), config.PRIVATE_DIR_MODE) catch { _ => fail publish_error() } }
+        if !has_entry(dir,name) { dir.mkdir_at_bytes(std.bytes.of_str(name), config.PRIVATE_DIR_MODE) catch { _ => fail publish_error() } }
         let child = dir.open_dir_at_nofollow(name) catch { _ => fail publish_error() }
         defer std.os.DirFd.close_quiet(move child)
         return write_entry(child,path[(i+1)..],data,depth+1)?
@@ -83,6 +89,13 @@ priv fn write_entry(dir: std.os.DirFd, path: str, data: [u8], depth: u64) needs 
     std.sys.Fs.sync(fd,.Stable) catch { _ => fail publish_error() }
 }
 
+/// Closes the folder again, which Windows would not rename while it is open.
+priv fn ExtensionTree.fill(t: ExtensionTree, dir: std.os.DirFd, stage: str) needs { ExtensionIo } fails { protocol.Fault } {
+    let child = dir.open_dir_at_nofollow(stage) catch { _ => fail publish_error() }
+    defer std.os.DirFd.close_quiet(move child)
+    for (path,data) in t.files.entries_cloned() { write_entry(child,path,data.view_of(),0)? }
+}
+
 /// The previous installation stays intact if any read, copy, validation or rename fails.
 fn ExtensionTree.publish(t: ExtensionTree, base: str, raw: str, overwrite: bool) needs { ExtensionIo } fails { protocol.Fault } {
     let name = extension_leaf(raw)?
@@ -93,21 +106,19 @@ fn ExtensionTree.publish(t: ExtensionTree, base: str, raw: str, overwrite: bool)
     let backup = ".backup-$id"
     dir.mkdir_at_bytes(std.bytes.of_str(stage), config.PRIVATE_DIR_MODE) catch { _ => fail publish_error() }
     errdefer { let _ = try dir.remove_tree_at_bytes(std.bytes.of_str(stage)) }
-    let child = dir.open_dir_at_nofollow(stage) catch { _ => fail publish_error() }
-    defer std.os.DirFd.close_quiet(move child)
-    for (path,data) in t.files.entries_cloned() { write_entry(child,path,data.view_of(),0)? }
-    let exists = dir.access_bytes(std.bytes.of_str(name),0)
+    t.fill(dir,stage)?
+    let exists = has_entry(dir,name)
     if exists {
         let final_path = config.join(base,name)
         if !overwrite || !extension_dir(final_path) || !config.is_confined_below(base,final_path) { fail extension_error("The installation already exists.") }
-        dir.rename_at_bytes(std.bytes.of_str(name),dir,std.bytes.of_str(backup)) catch { _ => fail publish_error() }
+        if !renamed_entry(dir,base,name,backup) { fail publish_error() }
     }
-    dir.rename_at_bytes(std.bytes.of_str(stage),dir,std.bytes.of_str(name)) catch { _ => {
-        if exists {
-            dir.rename_at_bytes(std.bytes.of_str(backup),dir,std.bytes.of_str(name)) catch { _ => fail extension_error("Could not restore the previous extension. The original has been preserved at ${config.join(base,backup)}.") }
+    if !renamed_entry(dir,base,stage,name) {
+        if exists && !renamed_entry(dir,base,backup,name) {
+            fail extension_error("Could not restore the previous extension. The original has been preserved at ${config.join(base,backup)}.")
         }
         fail publish_error()
-    } }
+    }
     if exists {
         dir.remove_tree_at_bytes(std.bytes.of_str(backup)) catch { _ => fail extension_error("The extension is installed but the previous folder could not be retired.") }
     }
@@ -117,11 +128,14 @@ fn Extensions.local_source(x: Extensions, raw: str) -> str needs { ExtensionIo }
     let src = raw.trim()
     if x.copy is .Some(c) { return c.root.clone() }
     if src.starts_with("https://github.com/") { return x.resolve_snapshot(src)? }
-    if src == "" || src.len() > 4096 || src.contains("\0") || src.contains("\\") || src.contains("://") || src.contains(":")
-        || src.split("/").any({ part => part == ".." }) {
+    let windows = std.os.target() is .Windows
+    let plain = if windows { src.replace("\\","/") } else { src.clone() }
+    let below = if windows && host_path.is_abs(plain) { plain[2..].clone() } else { plain.clone() }
+    if src == "" || src.len() > 4096 || below.contains("\0") || below.contains("\\") || below.contains(":")
+        || below.split("/").any({ part => part == ".." }) {
         fail harness.invalid("Choose an extension folder in this workspace.")
     }
-    let full = std.path.normalize_in(std.path.host_flavor(),config.resolve_lexically(x.home.cwd,src,std.path.host_flavor()))
+    let full = std.path.normalize_in(std.path.host_flavor(),config.resolve_lexically(x.home.cwd,plain,std.path.host_flavor()))
     if !config.is_confined_below(x.home.cwd,full) || config.is_inside(x.home.root,full) || full == x.home.cwd || !extension_dir(full) {
         fail harness.invalid("The extension source must be a directory inside this workspace.")
     }

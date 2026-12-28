@@ -16,6 +16,8 @@
 ///   lets them share `/tmp`. They still can, but `TMPDIR` points to their own. uv keeps its packages there too.
 /// - The logins of more programs are hidden: the keychain's files, Git, GitHub, npm, Docker and others. So is the real file
 ///   if one in `~/.ssh` is a link.
+/// - Cowork's saved chats, memories and logs are hidden, see [[Request.own_folders]]. They are of all projects, and a command with
+///   the network could send them away. On Linux a command also doesn't see what comes to be in Cowork's folder while it runs.
 /// - On macOS a command that is stopped takes along what it started, even what left its process group.
 /// - On macOS a command can only use terminals that it opened itself. In Rust it can ask for a password in another window.
 ///

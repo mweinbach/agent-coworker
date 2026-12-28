@@ -52,6 +52,7 @@ Workspace {
         "system_fonts",
         "drawing_shaping",
         "drawing_raster",
+        "model_pictures",
         "drawing_pdf",
         "sheet_model",
         "sheet_formulas",

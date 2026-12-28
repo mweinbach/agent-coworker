@@ -7,7 +7,7 @@ Package {
     deps: []
     ffi: Ffi {
         symbols: ["cowork_shell_*"]
-        macos: Link { c_sources: ["src/c/mac.m", "src/c/pages_mac.m"], c_flags: ["-std=c11", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit", "Foundation", "QuartzCore", "WebKit"] }
+        macos: Link { c_sources: ["src/c/mac.m", "src/c/pages_mac.m"], c_flags: ["-std=c11", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit", "CoreGraphics", "Foundation", "ImageIO", "QuartzCore", "WebKit"] }
         // Without the headers of XCB or D-Bus it still builds, and leaves out what needs them.
         linux: Link {
             c_sources: ["src/c/linux.c", "src/c/linux_tray.c", "src/c/pages_none.c"]

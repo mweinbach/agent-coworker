@@ -145,7 +145,7 @@ priv fn snapshot_pane(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
             }) { mut v => nothing(mut v) }
         }
         let buttons: Vec<(str,str,Tone,bool,Msg)> = []
-        if point && row.status == .Ready { buttons.push(("","Inspect delta",.Soft,free,.Backup(.Inspect(stamp)))) }
+        if point && row.status == .Ready { buttons.push(("","Show changes",.Soft,free,.Backup(.Inspect(stamp)))) }
         if row.can_review(.Restore) { buttons.push(("refresh-ccw",if point { "Restore checkpoint" } else { "Restore backup" },.Soft,free,.Backup(.Review(stamp,.Restore)))) }
         if row.can_review(.DeleteCheckpoint) { buttons.push(("trash-2","Delete snapshot",.Soft,free,.Backup(.Review(stamp,.DeleteCheckpoint)))) }
         if row.can_review(.DeleteEntry) { buttons.push(("trash-2","Delete backup",.Soft,free,.Backup(.Review(stamp,.DeleteEntry)))) }

@@ -49,6 +49,7 @@ fn secret_field(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, 
 fn select_box(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, options: [(str,str)], value: str, width: f32, make: |str| -> Msg) {
     let shown = value.clone()
     for (id,name) in options { if id == value { shown = name.clone() } }
+    if shown == "" { shown = "Choose…" }
     choice_box(mut v,p,s,key,label,shown,width) {
         let items: Vec<MenuItem> = []
         for (id,name) in options { items.push(MenuItem { label: name.clone(), msg: make(id), checked: id == value }) }

@@ -22,7 +22,7 @@ fn World.request(w: World, scope: Scope, script: str) -> Request needs { std.sys
     let env = std.sys.Env.snapshot().set("HOME", w.home)?.unset(config.HOME_OVERRIDE_ENV)
     Request {
         command: sandbox_core.Command { file: "/bin/sh", args: ["-c", script.clone()] }, policy: scope.policy(), how: scope.strictness(), cwd: w.ws.clone(),
-        hide: credential_paths(env, w.ws, .None), env, timeout_ns: 30_000_000_000,
+        hide: credential_paths(env, w.ws, .None), own_folders: ["${w.home}/.cowork"], env, timeout_ns: 30_000_000_000,
     }
 }
 

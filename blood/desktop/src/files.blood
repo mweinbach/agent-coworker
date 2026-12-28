@@ -324,14 +324,40 @@ fn State.trash_file(mut s: State, path: str) needs { std.sys.Process } {
     s.toast(Toast { key: "trash", title: "Moved to Trash", about: std.path.file_name(path) ?? "" })
 }
 
-fn State.open_outside(mut s: State, path: str) needs { std.sys.Process } {
+/// The agent may have written the file, so one that could run asks first, unless the user is `sure`.
+fn State.open_outside(mut s: State, path: str, sure: bool) needs { std.sys.Fs, std.sys.Process } {
     if !allowed(s.root,path) { return }
+    if !sure && may_run(path) { s.open_sheet(.Program(path.clone())); return }
     let ok = match std.os.target() {
         .MacOs => run_quietly("/usr/bin/open",["--",path.clone()])
         .Windows => run_quietly("explorer.exe",[path.clone()])
         _ => run_quietly("xdg-open",[path.clone()])
     }
     if !ok { s.error = "Could not open this file in another app." }
+}
+
+/// Whether opening `path` could run it. A link counts as what it leads to.
+priv fn may_run(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    if runs_by_name(path) || runs_by_name(real) { return true }
+    // macOS runs any file with this right that no app claims by its name.
+    let .Ok(there) = try std.sys.Fs.stat(real) else { return false }
+    there.kind is .File && there.mode & 0o111 != 0 && file_icon(real).0 is "type-file" | "type-code"
+}
+
+/// By its ending, on any system. Windows leaves out dots and spaces at the end of a name.
+priv fn runs_by_name(path: str) -> bool {
+    let name: str = (std.path.file_name(path) ?? "").clone()
+    while name.ends_with(".") || name.ends_with(" ") { name = name[0..name.len()-1].clone() }
+    match std.text.ascii_lower_str(std.path.extension(name) ?? "") {
+        "app" | "command" | "tool" | "terminal" | "workflow" | "action" | "scpt" | "scptd" | "applescript" | "osascript" | "pkg" | "mpkg" | "dmg" | "prefpane" | "mobileconfig"
+        | "webloc" | "inetloc" | "fileloc" | "shortcut" | "exe" | "com" | "bat" | "cmd" | "msi" | "msix" | "msixbundle" | "appx" | "appxbundle" | "appinstaller" | "msp" | "mst"
+        | "scr" | "pif" | "cpl" | "dll" | "ps1" | "psm1" | "ps1xml" | "psc1" | "vbs" | "vbe" | "vb" | "js" | "jse" | "ws" | "wsf" | "wsh" | "wsc" | "sct" | "hta" | "chm" | "hlp"
+        | "lnk" | "url" | "reg" | "inf" | "gadget" | "msc" | "diagcab" | "settingcontent-ms" | "library-ms" | "search-ms" | "xll" | "wll" | "jar" | "jnlp" | "desktop"
+        | "appimage" | "run" | "bin" | "deb" | "rpm" | "flatpakref" | "flatpak" | "snap" | "sh" | "bash" | "zsh" | "fish" | "csh" | "ksh" | "py" | "pyw" | "pyc" | "pyz" | "pyzw"
+        | "rb" | "pl" | "php" | "iso" | "img" | "vhd" | "vhdx" => true
+        _ => false
+    }
 }
 
 priv fn run_quietly(program: str, args: [str]) -> bool needs { std.sys.Process } {

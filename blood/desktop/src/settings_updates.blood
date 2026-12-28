@@ -16,7 +16,7 @@ priv fn release_word(state: updater.State) -> (str,Hue) {
         "downloaded" => ("Ready to install",.Good)
         "installing" => ("Installing",.Plain)
         "up-to-date" | "not-available" => ("Up to date",.Good)
-        "disabled" => (if state.packaged { "Unavailable" } else { "Not available in dev mode" },.Plain)
+        "disabled" => (if state.packaged { "Unavailable" } else { "Updates off" },.Plain)
         "unavailable" => ("Unavailable",.Plain)
         "error" => ("Error",.Bad)
         _ => ("Idle",.Plain)
@@ -28,7 +28,7 @@ fn updates_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let off = state.status is "disabled" | "unavailable"
     let above: f32 = 0.0
     if state.error is .Some(problem) { notice(mut v,p,"problem",.Bad,shorten(problem,260)) { mut v => nothing(mut v) }; above = 28.0 }
-    section_header(mut v,p,"updates","Application updates","App version status and restart-based installer controls.",above) { mut v => nothing(mut v) }
+    section_header(mut v,p,"updates","Application updates","The version you have, and whether a newer one is out.",above) { mut v => nothing(mut v) }
     let (word,h) = release_word(state)
     let version = if state.current_version.starts_with("development") { "Cowork Desktop" } else { "Cowork Desktop v${state.current_version}" }
     setting(mut v,p,"version",Setting { title: version, about: if state.packaged { "Packaged desktop build" } else { "Development build" }, first: true }) { mut v => badge(mut v,p,"state",word,h) }

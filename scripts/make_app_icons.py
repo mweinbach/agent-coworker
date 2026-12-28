@@ -119,6 +119,7 @@ def svg(look: Look) -> str:
     ground = f'  <rect width="{m.side}" height="{m.side}" rx="232" fill="{look.ground}"/>\n' if look.ground else ""
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {m.side} {m.side}">\n'
+        "  <title>Cowork</title>\n"
         f"{ground}"
         f'  <path d="M{m.left} {m.top}a{r} {r} 0 0 1 {2 * r} 0z" fill="{look.person}"/>\n'
         f'  <rect x="{m.left}" y="{m.bar[0]}" width="{width}" height="{m.bar[1] - m.bar[0]}" rx="{m.corner}"'

@@ -67,13 +67,13 @@ priv fn pairing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let a = s.remote
     section_header(mut v,p,"header","Pairing QR","Scan this QR code from Cowork Mobile or copy the pairing key manually.",0.0) { mut v => nothing(mut v) }
     if a.host == "" {
-        empty_state(mut v,p,"none","qr-code",("Enable remote access to generate a pairing QR","Once the bridge is running, scan the QR code from Cowork Mobile.")) { mut v => nothing(mut v) }
+        empty_within(mut v,p,"none","qr-code",("Enable remote access to generate a pairing QR","Once the bridge is running, scan the QR code from Cowork Mobile."),width-48.0) { mut v => nothing(mut v) }
         return
     }
     if !a.showing || a.image.is_none() {
         let words = if a.host == "127.0.0.1" { "Only apps on this computer can reach it. For a phone, stop access and enter this computer's private address." }
             else { "Show it when your phone is ready. New phones start with all permissions off." }
-        empty_state(mut v,p,"hidden","qr-code",("The pairing QR is hidden",words)) { mut v => press(mut v,p,"reveal","eye","Show QR code",.Primary,a.port != 0 && !a.busy,.Remote(.Reveal)) }
+        empty_within(mut v,p,"hidden","qr-code",("The pairing QR is hidden",words),width-48.0) { mut v => press(mut v,p,"reveal","eye","Show QR code",.Primary,a.port != 0 && !a.busy,.Remote(.Reveal)) }
         return
     }
     v.col("code",ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.xy(0.0,24.0) }) { mut v =>
@@ -86,7 +86,7 @@ priv fn pairing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
             press(mut v,p,"copy","copy",if a.copied { "Pairing key copied" } else { "Copy pairing key" },.Soft,a.code.is_some(),.Remote(.Copy))
             press(mut v,p,"hide","eye-off","Hide",.Soft,true,.Remote(.Hide))
         }
-        page_text(mut v,"note","Works once, for ten minutes after access was enabled. Keep it private.",p.dim,true)
+        middle_text(mut v,"note","Works once, for ten minutes after access was enabled. Keep it private.",p.dim,width-32.0)
     }
 }
 
@@ -97,13 +97,13 @@ priv fn trusted_phones(s: State, mut v: ui.View<Msg>, p: Paint) {
     section_header(mut v,p,"header","Trusted devices","Trust is scoped to this workspace. Revoked phones lose access immediately.",0.0) { mut v => nothing(mut v) }
     if a.host != "" {
         v.row("all",ui.Box { gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
-            press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,free,.Remote(.Refresh))
+            press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,free,.Remote(.Refresh),.Small)
             if n > 0 { press(mut v,p,"forget-all","trash-2","Forget all devices",.Danger,free,.Remote(.ForgetAll),.Small) }
         }
     }
     if n == 0 {
         if a.busy || a.request.is_some() { spacer(mut v,"above",12.0); page_text(mut v,"reading","Checking device access…",p.dim); return }
-        empty_state(mut v,p,"none","smartphone",("No trusted device yet","Scan the pairing QR to connect your first mobile device.")) { mut v => nothing(mut v) }
+        empty_within(mut v,p,"none","smartphone",("No trusted device yet","Scan the pairing QR to connect your first mobile device."),260.0) { mut v => nothing(mut v) }
         return
     }
     for i in s.pages.rows_from("phones",n)..s.pages.rows_to("phones",n) {

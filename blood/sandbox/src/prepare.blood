@@ -9,13 +9,16 @@ priv struct Draft { plan: sandbox_core.Plan, settled: Vec<str> }
 
 /// `hide` are paths that the command may neither read nor write. `held` gets those that need a `let_go` afterwards, even
 /// if this fails.
-priv fn prepare(policy: sandbox_core.Policy, hide: [str], mut held: Vec<str>) -> sandbox_core.Plan
+priv fn prepare(policy: sandbox_core.Policy, hide: [str], own_folders: [str], mut held: Vec<str>) -> sandbox_core.Plan
     needs { SandboxState, std.sys.Fs } fails { Unsafe } {
     let d = Draft { plan: sandbox_core.Plan { network: policy.allows_network(), everywhere: policy is .FullAccess { .. } }, settled: [] }
     add_roots(mut d, policy, mut held)?
     add_temp(mut d, policy)
     for w in d.plan.writable.clone() { if !w.is_file { protect_in(mut d, w, mut held) } }
     hide_paths(mut d, hide, mut held)
+    let homes: Vec<str> = []
+    for f in own_folders { add_once(mut homes, config.canonicalize(f)) }
+    for home in homes { hide_chats(mut d, home) }
     pin(mut d)
     d.plan
 }
@@ -120,6 +123,46 @@ priv fn hide_paths(mut d: Draft, hide: [str], mut held: Vec<str>) needs { Sandbo
         d.settled.push(link.clone())
         d.plan.hidden.push(sandbox_core.Hidden { path: link, kind: .Missing })
     }
+}
+
+/// Hides what `home` has of all chats, and the memories that the quick chats share.
+///
+/// SQLite makes and removes files next to its own at any time, and an empty one of ours could be the one it then uses. So on
+/// Linux the command gets a view of the folder without them, instead of something in their place. It can't make anything
+/// right in that folder, not even with full access.
+priv fn hide_chats(mut d: Draft, home: str) needs { std.sys.Fs } {
+    if !is_folder(home) { return }
+    let quick = config.canonicalize(config.join(home, "chats"))
+    if is_linux() {
+        show_part(mut d, home, { name => !is_of_chats(name) })
+        if is_folder(quick) { show_part(mut d, quick, { name => name != ".cowork" }) }
+        return
+    }
+    let all = [config.join(home, n) for n in OF_CHATS]
+    for e in std.sys.Fs.list(home) ?? [] { if is_of_chats(e.name) { add_once(mut all, config.join(home, e.name)) } }
+    all.push(config.join(quick, ".cowork"))
+    for path in all {
+        let kind: sandbox_core.HiddenKind = match kind_of(path) {
+            .None => .Missing,
+            .Some(.Dir) => .Folder,
+            .Some(_) => .File,
+        }
+        d.plan.hidden.push(sandbox_core.Hidden { path: path.clone(), kind })
+        d.settled.push(path.clone())
+    }
+}
+
+/// Leaves of `folder` only the entries that `keeps` names.
+priv fn show_part(mut d: Draft, folder: str, keeps: fn(str) -> bool) needs { std.sys.Fs } {
+    let part = sandbox_core.Partial { path: folder.clone() }
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !keeps(e.name) { continue }
+        let path = config.join(folder, e.name)
+        if e.kind is .Symlink {
+            if (try std.sys.Fs.read_link(path)) is .Ok(to) { part.links.push((path, to)) }
+        } else { part.shown.push(path) }
+    }
+    d.plan.partial.push(part)
 }
 
 /// Folders that must stay where they are: the workspace itself, and all above something that is protected. A command that

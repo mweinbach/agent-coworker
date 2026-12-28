@@ -11,9 +11,12 @@ on:
 permissions:
   contents: read
 
+# Work on main lands faster than a run takes. A run there always finishes, and of the pushes that come in the
+# meantime only the newest waits for it. On any other branch a newer run takes the place of the older one.
+# The macOS jobs are in ci-macos.yml, so that the few macOS machines never hold up the results of the others.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-run-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # Keep debuginfo trimmed to line tables (matching root Cargo.toml, which also
@@ -464,56 +467,6 @@ jobs:
           test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
           test/rust-server.extensions-and-office.integration.test.ts
 
-  macos-smoke:
-    name: macOS ARM64 smoke
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-bun
-
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          cache-scope: macos-smoke
-
-      # Include `cowork-storage` so `serde_json/unbounded_depth` stays unified with the
-      # `cargo build --workspace` step below instead of recompiling `serde_json` and dependents.
-      - name: Rust sandbox, runtime, QuickJS VM, storage, and desktop tests (macOS)
-        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4
-
-      - name: Prebuild Rust server and CLI binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --workspace --bin cowork-server --bin cowork
-          echo "COWORK_TEST_SERVER_BINARY=$GITHUB_WORKSPACE/target/debug/cowork-server" >> "$GITHUB_ENV"
-          echo "COWORK_TEST_CLI_BINARY=$GITHUB_WORKSPACE/target/debug/cowork" >> "$GITHUB_ENV"
-
-      - name: macOS runtime and resource smoke
-        run: >
-          bun run test --
-          test/cli-entrypoint.test.ts
-          test/build-desktop-resources.test.ts
-
-      - name: Mobile Swift transport and release permissions
-        run: >
-          bun run test --
-          test/mobile.native-transport-lifecycle.test.ts
-          test/mobile.native-permissions.test.ts
-
-      - name: Cross-platform task and server regressions
-        run: >
-          bun run test --
-          test/workspace-path.test.ts
-          test/rust-server.http-and-rpc.integration.test.ts
-          test/rust-server.mobile-h3.integration.test.ts
-          test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
-          test/rust-server.extensions-and-office.integration.test.ts
-
   remote-mcp-smoke:
     name: Remote MCP smoke
     if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
@@ -616,8 +569,6 @@ jobs:
             runner: ubuntu-24.04
           - host: linux-arm64
             runner: ubuntu-24.04-arm
-          - host: macos-arm64
-            runner: macos-15
     defaults:
       run:
         shell: bash
@@ -642,10 +593,6 @@ jobs:
           blood build protocol_schema.main -o "$RUNNER_TEMP/protocol-schema" --dev
           "$RUNNER_TEMP/protocol-schema" --check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json
 
-      - name: WebKit draws a page for html_preview
-        if: matrix.host == 'macos-arm64'
-        run: ./html_preview/smoke.sh
-
       # This doesn't link or run anything. It fails when reachable code can't compile for Windows.
       - name: Compiles for Windows
         if: matrix.host == 'linux-x86_64'
@@ -660,24 +607,17 @@ jobs:
   blood-test:
     name: Blood tests (${{ matrix.host }}, ${{ matrix.part }})
     runs-on: ${{ matrix.runner }}
-    # Compiling the server and harness tests needs far more memory than the macOS runner has, so it takes about
-    # three times as long there.
-    timeout-minutes: ${{ matrix.minutes }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        host: [linux-x86_64, linux-arm64, macos-arm64]
+        host: [linux-x86_64, linux-arm64]
         part: [1/5, 2/5, 3/5, 4/5, 5/5]
         include:
           - host: linux-x86_64
             runner: ubuntu-24.04
-            minutes: 30
           - host: linux-arm64
             runner: ubuntu-24.04-arm
-            minutes: 30
-          - host: macos-arm64
-            runner: macos-15
-            minutes: 90
     defaults:
       run:
         shell: bash
@@ -692,12 +632,16 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Set up the Linux sandbox
-        if: runner.os == 'Linux'
         uses: ./.github/actions/setup-linux-sandbox
 
-      - name: Show a page in a real window
-        if: runner.os == 'macOS' && matrix.part == '1/5'
-        run: native_shell/smoke.sh
+      # Compiling the server's tests needs about all the memory of the runner. Without this, the system sometimes
+      # kills the compiler or the whole runner.
+      - name: Add swap space
+        run: |
+          sudo fallocate -l 12G /swap-blood
+          sudo chmod 600 /swap-blood
+          sudo mkswap /swap-blood
+          sudo swapon /swap-blood
 
       - name: Test
         run: ./check.sh test --shard ${{ matrix.part }} --slowest 5

@@ -251,9 +251,22 @@ priv layer StartupNews: runtimes.ProgressOutput needs { RuntimeSettings } {
 
 priv fn as_float(n: Option<u64>) -> Option<f64> { if n is .Some(v) { .Some(v.to_f64()) } else { .None } }
 
-/// Install or check the runtime now, so that the first command doesn't have to wait for it. Each
-/// turn takes its own lease.
+/// The wait before the runtime is tried again. It doubles up to the longest one.
+priv const AGAIN_FIRST_MS: i64 = 30_000
+priv const AGAIN_MOST_MS: i64 = 1_800_000
+
+/// Install or check the runtime now, so that the first command doesn't have to wait for it, and again
+/// later if that fails, for example without a network. Each turn takes its own lease.
 priv fn prepare_runtime() needs { RuntimeIoWithoutHost, RuntimeSettings } {
+    loop (wait: i64 = AGAIN_FIRST_MS) {
+        if try_runtime() { return }
+        std.tasks.sleep(std.time.millis(wait)) catch { std.tasks.Cancelled { .. } => return }
+        continue(std.num.min(wait*2,AGAIN_MOST_MS))
+    }
+}
+
+/// Whether there is nothing left to try.
+priv fn try_runtime() -> bool needs { RuntimeIoWithoutHost, RuntimeSettings } {
     let error: Option<str> = .None
     let got = provide { StartupNews } { try runtimes.ready(RuntimeSettings.setup()) }
     match move got {
@@ -261,6 +274,7 @@ priv fn prepare_runtime() needs { RuntimeIoWithoutHost, RuntimeSettings } {
         .Err(e) => if !(e.kind is .Disabled | .NetworkDisabled | .Stopped) { error = .Some("Cowork could not prepare its runtime. Shell commands use the programs of this computer until it can.") }
     }
     RuntimeSettings.keep_startup(settled(error))
+    error.is_none()
 }
 
 /// Download a newer catalog of models if ours is more than a day old.

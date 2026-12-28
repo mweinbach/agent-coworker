@@ -1,0 +1,246 @@
+/// The text editor as a user meets it: typing, undo, finding, saving, and files that change outside.
+namespace desktop
+
+priv fn written(path: str, body: str) -> State {
+    let s = fixture("scene")
+    s.link = .Open
+    s.reconnect = false
+    s.outside = Outside {}
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,path),std.bytes.of_str(body)) })
+    s.effects.clear()
+    s.pending.clear()
+    s
+}
+
+priv fn State.edit(mut s: State, what: PaneDo) { s.act(.Edit(.Pane(what.clone()))) }
+priv fn State.type_in(mut s: State, words: str) { for c in words.chars() { let one = ""; std.text.push_char(mut one,std.text.Char(c)); s.edit(.Type { text: one, room: PaneRoom {} }) } }
+priv fn State.press_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) { s.edit(.Key { key, mods, room: PaneRoom {} }) }
+priv fn State.words(s: State) -> str { s.preview.editing[0].pane.text.clone() }
+priv fn State.disk_has(mut s: State, body: str) { s.accept_job(.Document { stamp: s.browser.stamp, result: try document(s.preview.path,std.bytes.of_str(body)) }) }
+
+/// What the window does with the disk.
+priv fn State.settle_disk(mut s: State) needs { std.sys.Fs } {
+    let waiting = std.mem.take(mut s.effects)
+    for e in move waiting { if move e is .WriteText(w) { s.write_text(w) } }
+}
+
+test "typing is one step, and undo and redo bring back text and caret" {
+    let s = written("Notes.md","One\nTwo\n")
+    assert s.can_edit_text() && !s.edit_open() && s.text_open()
+    s.act(.Edit(.Toggle))
+    assert s.edit_open() && !s.text_open() && !s.preview.dirty
+    s.preview.editing[0].pane.select(3,3)
+    s.type_in("ly")
+    assert s.words() == "Onely\nTwo\n" && s.preview.dirty && s.file_edited()
+    assert s.preview.editing[0].pane.undo.len() == 1
+    s.press_key(.Enter,ui.Mods {})
+    s.press_key(.Backspace,ui.Mods {})
+    s.act(.UndoFile)
+    s.act(.UndoFile)
+    s.act(.UndoFile)
+    assert s.words() == "One\nTwo\n" && !s.preview.dirty && s.preview.editing[0].pane.caret == 3
+    s.act(.RedoFile)
+    assert s.words() == "Onely\nTwo\n" && s.preview.editing[0].pane.caret == 5
+}
+
+test "the preview shows what isn't saved, and the edits wait behind it" {
+    let s = written("Notes.md","# Title\n\nText\n")
+    s.act(.Edit(.Toggle))
+    s.preview.editing[0].pane.select(7,7)
+    s.type_in("!")
+    s.act(.Edit(.Toggle))
+    assert s.text_open() && s.preview.dirty && s.preview.text.read.parts[0].text == "Title!"
+    s.act(.Edit(.Toggle))
+    assert s.words() == "# Title!\n\nText\n"
+}
+
+test "saving writes the encoding and line ends that a file had" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-edit-")?
+        defer { let _ = try dir.close() }
+        let root = std.path.resolve(dir.path())?
+        for (name,start) in [("plain.txt",std.bytes.of_str("a\nb\n")),("windows.txt",std.bytes.of_str("a\r\nb\r\n")),("mark.txt",std.bytes.of_str("\u{feff}a\nb\n")),
+            ("wide.txt",[0xffu8,0xfe,'a',0,'\n',0,'b',0,'\n',0]),("old.txt",['a',0xe9,'\n','b','\n'])] {
+            let path = std.path.join(root,name)
+            std.sys.Fs.write(path,start.clone())?
+            let s = fixture("scene")
+            s.root = root.clone()
+            s.accept_job(.Document { stamp: s.browser.stamp, result: try document(path,start.clone()) })
+            s.act(.Edit(.Toggle))
+            let end = s.words().len()
+            s.preview.editing[0].pane.select(end,end)
+            s.type_in("c")
+            s.press_key(.Enter,ui.Mods {})
+            s.act(s.save_message())
+            assert s.is_saving()
+            s.settle_disk()
+            assert !s.is_saving() && !s.preview.dirty && s.preview.editing[0].was_saved
+            let more: Vec<u8> = if name == "windows.txt" { ['c','\r','\n'] } else if name == "wide.txt" { ['c',0,'\n',0] } else { ['c','\n'] }
+            let wanted = start.clone()
+            wanted.append_move(move more)
+            assert std.sys.Fs.read(path)? == wanted
+        }
+    }
+}
+
+test "a character that an old encoding can't hold asks before the file becomes UTF-8" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-edit-")?
+        defer { let _ = try dir.close() }
+        let root = std.path.resolve(dir.path())?
+        let path = std.path.join(root,"old.txt")
+        let start: Vec<u8> = [0xe9,'\n']
+        std.sys.Fs.write(path,start)?
+        let s = fixture("scene")
+        s.root = root.clone()
+        s.accept_job(.Document { stamp: s.browser.stamp, result: try document(path,start.clone()) })
+        s.act(.Edit(.Toggle))
+        s.type_in("ж")
+        s.act(.Edit(.Save { overwrites: false }))
+        assert s.effects.is_empty() && s.preview.editing[0].needs_utf8 && s.preview.dirty
+        s.act(.Edit(.SaveUtf8))
+        s.settle_disk()
+        assert std.sys.Fs.read(path)? == std.bytes.of_str("жé\n") && !s.preview.dirty
+    }
+}
+
+test "a file that changed meanwhile is only overwritten on demand, and one that is gone is written again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cowork-edit-")?
+        defer { let _ = try dir.close() }
+        let root = std.path.resolve(dir.path())?
+        let path = std.path.join(root,"a.txt")
+        std.sys.write_text(path,"one")?
+        let s = fixture("scene")
+        s.root = root.clone()
+        s.accept_job(.Document { stamp: s.browser.stamp, result: try document(path,std.bytes.of_str("one")) })
+        s.act(.Edit(.Toggle))
+        s.type_in("my ")
+        std.sys.write_text(path,"theirs")?
+        s.act(.Edit(.Save { overwrites: false }))
+        s.settle_disk()
+        assert s.preview.editing[0].is_stale && s.preview.dirty && std.sys.Fs.read_text(path)? == "theirs"
+        s.act(.Edit(.Save { overwrites: true }))
+        s.settle_disk()
+        assert !s.preview.editing[0].is_stale && !s.preview.dirty && std.sys.Fs.read_text(path)? == "my one"
+        s.type_in("x")
+        std.sys.Fs.remove(path)?
+        s.act(.Edit(.Save { overwrites: false }))
+        s.settle_disk()
+        assert !s.preview.dirty && std.sys.Fs.read_text(path)? == "my xone"
+    }
+}
+
+test "changes of the assistant arrive as one step to undo, and never replace edits" {
+    let s = written("Notes.md","One\nTwo\nThree\n")
+    s.act(.Edit(.Toggle))
+    s.preview.editing[0].pane.select(8,8)
+    s.outside.turn = "turn-1"
+    s.disk_has("Zero\nOne\nTwo\nThree\n")
+    s.disk_has("Zero\nOne\nTwo\nThree\nFour\n")
+    let e: view TextEdit = s.preview.editing[0]
+    assert e.pane.text == "Zero\nOne\nTwo\nThree\nFour\n" && !s.preview.dirty && e.pane.caret == 13 && e.pane.undo.len() == 1
+    s.act(.UndoFile)
+    assert s.words() == "One\nTwo\nThree\n" && s.preview.dirty
+    s.act(.RedoFile)
+    assert !s.preview.dirty
+    s.type_in("my ")
+    s.disk_has("Other\n")
+    assert s.words().contains("my Three") && s.preview.editing[0].is_stale && s.preview.dirty
+    // Reloading can be undone too.
+    s.act(.Edit(.Reload))
+    s.disk_has("Other\n")
+    assert s.words() == "Other\n" && !s.preview.editing[0].is_stale && !s.preview.dirty
+    s.act(.UndoFile)
+    assert s.words().contains("my Three")
+}
+
+test "find and replace" {
+    let s = written("a.txt","Cat, cat and cats.\nA dog.\n")
+    s.act(.Edit(.Toggle))
+    s.act(.Edit(.Find(.Open)))
+    s.act(.Edit(.Words("cat")))
+    assert s.preview.editing[0].count() == "1 / 3" && s.preview.editing[0].pane.selected() == "Cat"
+    s.act(.Edit(.Find(.Next)))
+    assert s.preview.editing[0].count() == "2 / 3"
+    s.act(.Edit(.With("cow")))
+    s.act(.Edit(.Replace))
+    assert s.words() == "Cat, cow and cats.\nA dog.\n" && s.preview.editing[0].pane.selected() == "cat"
+    s.act(.Edit(.ReplaceAll))
+    assert s.words() == "cow, cow and cows.\nA dog.\n" && s.preview.editing[0].count() == "0 / 0"
+    s.act(.UndoFile)
+    assert s.words() == "Cat, cow and cats.\nA dog.\n"
+    s.act(.Edit(.Find(.Close)))
+    assert s.preview.editing[0].find.is_none() && s.preview.editing[0].wants_focus
+}
+
+test "closing a file with edits asks first, and they wait in a tab that doesn't show" {
+    let s = written("a.txt","One")
+    let path = s.preview.path.clone()
+    s.act(.Edit(.Toggle))
+    s.type_in("x")
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document("${s.root}/b.txt",std.bytes.of_str("Two")) })
+    assert s.preview.path != path && s.pending_file_changes() && s.parked_edits() == path
+    s.act(.ViewFile(path.clone()))
+    assert s.edit_open() && s.words() == "xOne"
+    s.act(.Rail(.Close(.File(path.clone()))))
+    assert s.preview.path == path && s.preview.editing[0].leave.is_some()
+    s.act(.Edit(.Leave { saves: false }))
+    assert s.preview.path != path && !s.pending_file_changes()
+}
+
+test "only text that can be written back as it was can be edited" {
+    let long = std.bytes.of_str("a").clone()
+    while long.len() <= EDIT_BYTES { let more = long.clone(); long.append_move(move more) }
+    assert text_source(long.view_of()).is_none()
+    assert text_source([0u8,1,2]).is_none()
+    // Half a letter in UTF-16.
+    assert text_source([0xffu8,0xfe,0x00,0xd8,'a',0]).is_none()
+    let .Some(mixed) = text_source(std.bytes.of_str("a\r\nb\nc\r\n").view_of()) else { assert false; return }
+    assert mixed.text == "a\nb\nc\n" && mixed.ends == .Crlf && mixed.is_mixed
+}
+
+priv fn EditPane.has_right_rows(p: EditPane) -> bool {
+    p.rows.is_ready && p.rows_in(p.room,300,20) == p.room.rows_of(p.text,300,20) && p.row_with(p.room,p.caret) == p.room.row_at(p.text,p.caret) && p.row_count(p.room) == p.room.count(p.text)
+}
+
+test "long texts keep their rows without reading them again" {
+    let text = ""
+    for i in 0..500 { text.push("line $i with some words\n") }
+    let p = EditPane {}
+    p.set(text)
+    p.room = PaneRoom { rows: 10.0, wrap: 12.0 }
+    p.select(2000,2000)
+    p.reveal()
+    assert p.has_right_rows()
+    for k in 0..5 {
+        let at = p.text.len()*(k+1)/7
+        p.select(at,at+40)
+        let _ = p.act(.Type { text: "a\nbb ccc dddddd", room: p.room.clone() })
+        assert p.has_right_rows()
+        let _ = p.act(.Undo(false))
+        assert p.has_right_rows()
+    }
+    p.take_in(p.text.replace("line 9","other"))
+    assert p.has_right_rows()
+}
+
+test "tabs reach the next stop, and lines move in and out" {
+    let room = PaneRoom {}
+    assert room.place_of("a\tb",0,2) == 4.0 && room.place_of("\t\tb",0,2) == 8.0 && room.byte_near("a\tb",(0,3),3.0,std.Map.new()) == 2
+    let s = written("main.go","a\nb\n")
+    s.act(.Edit(.Toggle))
+    s.preview.editing[0].pane.select(0,3)
+    s.press_key(.Tab,ui.Mods {})
+    assert s.words() == "\ta\n\tb\n"
+    s.press_key(.Tab,ui.Mods { shift: true })
+    assert s.words() == "a\nb\n"
+}
+
+test "the signs of Markdown have colours" {
+    let text = "# Head\n- a `b` **c** [d](e)\n```rust\nlet a = 1;\n```\n"
+    let bits = color_markdown(text)
+    let last: u64 = 0
+    for bit in bits { assert bit.from >= last && bit.to > bit.from; last = bit.to }
+    for (ink,words) in [(TextInk.Keyword,"# Head"),(TextInk.Quoted,"`b`"),(TextInk.Type,"**c**"),(TextInk.Link,"[d]"),(TextInk.Keyword,"let")] { assert bits.any({ b => b.ink == ink && text[b.from..b.to] == words }) }
+}

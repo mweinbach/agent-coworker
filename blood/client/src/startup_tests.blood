@@ -65,8 +65,8 @@ test "a sidecar memory grant is explicit and cannot be widened by an argument th
 }
 
 test "a server that can't start says why, and only that" {
-    assert exit_reason("Reading.\nThis development home is already in use.\n\n") == "Cowork's server could not start: This development home is already in use."
-    assert exit_reason(" \n") == "Cowork's server stopped as it was starting. Check that the folder still exists, then try again."
-    assert exit_reason("\x1b[2Jgone\x07") == "Cowork's server could not start: [2Jgone"
-    assert exit_reason(std.text.repeat("é",2_000)).len() < 500
+    let said = did_not_start("It stopped.",.Some("Reading.\nThis development home is already in use.\n\n"))
+    assert said.message == "It stopped. It said: This development home is already in use."
+    assert did_not_start("It stopped.",.Some(" \n")).message.starts_with("It stopped. Check that the folder")
+    assert did_not_start("It stopped.",.Some(std.text.repeat("é",2_000))).message.len() < 500
 }

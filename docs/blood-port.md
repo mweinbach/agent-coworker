@@ -40,7 +40,7 @@ The sizes include tests. We counted them on 23 December 2026.
 
 ### 1. Set up CI
 
-The `Blood` job in `.github/workflows/ci.yml` installs the latest version and runs `blood check` and `blood lint` on macOS arm64, Linux x86-64 and Linux arm64. The `Blood tests` jobs run `blood test` there, in parts.
+The `Blood` job in `.github/workflows/ci.yml` installs the latest version and runs `blood check` and `blood lint` on Linux x86-64 and Linux arm64. The `Blood tests` jobs run `blood test` there, in parts. `.github/workflows/ci-macos.yml` does the same on macOS arm64. On `main` a run of either always finishes, and only the newest push waits for it. On a branch without a pull request, both start only by hand.
 
 On Linux x86-64 it also compiles the `windows_check` umbrella entry (which references the first-party Blood packages), `server.main` and `desktop.main` for Windows, each with `blood build … --emit ir --target x86_64-pc-windows-msvc`. They are separate builds because all at once needs more memory than the runner has. That doesn't link or run anything, but it fails when reachable code can't compile for Windows, so we find out the day we write it.
 
@@ -372,6 +372,8 @@ The 61 built-in entries include separate thread operations and both memory confi
 
 - `storage` saves each turn claim and its start notice in one SQLite transaction. Completion and crash recovery save the final status and notice together. Streamed item changes and resolved decisions go into the per-thread journal before delivery. A retry uses the stored receipt and adds no duplicate notices.
 - `harness` reads the thread, its projected feed, journal tail and replay health. `thread/hydrate` can project only the turns affected after a cursor. The snapshot comes from committed history. `thread/resume` accepts a cursor for replay. If the cursor is ahead of the tail, or the journal cannot supply a contiguous suffix, reload a snapshot. The development build bounds each replay at 16 MiB. For a thread from the earlier build with no journal, the stored turns are still readable.
+- `harness/src/provider_problem.blood` turns a failed model request into what happened and what to do about it, followed by the provider's own words. Rust shows those words alone. A `log` item says why a request waits for its next try, and the desktop shows it beside the working dots.
+- The desktop starts its server again after a lost connection, up to ten times with longer waits. A server that can't start prints one plain line on stderr, and `client` hands it to the user.
 - `server` keeps an independent cursor per socket and thread. Starting or resuming a thread follows it. Unsubscribing and muting affect only that socket. A reconnect can receive a decision receipt even if the cursor has passed that event. A turn isn't tied to a socket: it goes on after a disconnect, and every client that follows the thread is offered its pending question. HTTP has no live subscriptions.
 - `cowork/workspace/bootstrap`, `cowork/session/state/read`, the offline provider catalog, authentication methods and status routes work without a profile, SDK process or network probe. Session harness context, a loopback OpenAI model and `maxSteps` persist and affect subsequent runs. Changing them mid-turn fails. Credentials stay outside this server. The [development instructions](../blood/README.md#try-the-local-server) cover local verification.
 

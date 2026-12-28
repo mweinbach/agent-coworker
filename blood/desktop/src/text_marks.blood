@@ -437,7 +437,9 @@ priv fn MarkLines.place(l: MarkLines, mut v: ui.View<Msg>, text: str, x: f32, y:
     let k = std.num.min(n-1,std.num.max(0.0,(y-l.top)/std.num.max(l.pitch,1.0)).to_u64())
     let (from,to) = l.lines[k]
     let wide = v.measure_text(text[from..to],l.face)
-    from+letter_at(mut v,text[from..to],l.face,x-l.shift(wide))
+    // Words that run from right to left begin at the right.
+    let along = x-l.shift(wide)
+    from+letter_at(mut v,text[from..to],l.face,if starts_right(text[from..to]) { wide-along } else { along })
 }
 
 /// The byte of `line` whose left edge is nearest to `x`.
@@ -621,9 +623,10 @@ priv fn State.colour_marks(mut s: State, mut w: ui.Scene<Msg>, texts: Vec<MarkTe
             let (x0,x1) = l.lines[n]
             let (c,e) = (std.num.max(a,x0),std.num.min(b,x1))
             if c >= e { continue }
-            let left = l.shift(w.draft.measure_text(words[x0..x1],l.face))
-            let x = left+w.draft.measure_text(words[x0..c],l.face)
-            let wide = w.draft.measure_text(words[x0..e],l.face)-w.draft.measure_text(words[x0..c],l.face)
+            let whole = w.draft.measure_text(words[x0..x1],l.face)
+            let before = w.draft.measure_text(words[x0..c],l.face)
+            let wide = w.draft.measure_text(words[x0..e],l.face)-before
+            let x = l.shift(whole)+if starts_right(words[x0..x1]) { whole-before-wide } else { before }
             let at = ui.Rect.new(r.x-o.x+x,r.y-o.y+l.top+l.pitch*n.to_f32(),wide,l.pitch)
             made.push(ui.engine.PaintAt { node: group, mark: ui.PaintRect { at, fill } })
         }
@@ -654,8 +657,10 @@ priv fn between(d: ui.engine.Decl, shown: ui.engine.Shown, a: u64, b: u64, area:
         let words = mark_words(d,a)
         // A line that ends without a space, well before the edge, ended with a line break.
         if words.ends_with(" ") || d.font[a].effective_pt() <= 0.0 { return "" }
-        let wide = shown.presented[shown.find(d.id[paragraph_of(d,a,area)]) ?? i].w
-        if laid_width(d,a) <= wide*0.8 { return "\n" }
+        let whole = shown.presented[shown.find(d.id[paragraph_of(d,a,area)]) ?? i]
+        // The box of a line in one style is as wide as the paragraph. Otherwise it ends where its last piece does.
+        let used = if p.w >= whole.w-1.0 { laid_width(d,a) } else if starts_right(words) { whole.x+whole.w-p.x } else { p.x+p.w-whole.x }
+        if used <= whole.w*0.8 { return "\n" }
         return if d.min_w[paragraph_of(d,a,area)] == ONE_PARAGRAPH_BARE { " " } else { "" }
     }
     // Empty lines of code have no text of their own.
@@ -664,7 +669,11 @@ priv fn between(d: ui.engine.Decl, shown: ui.engine.Shown, a: u64, b: u64, area:
 }
 
 /// About how wide a line is, for telling a full line from a short one.
-priv fn laid_width(d: ui.engine.Decl, i: u64) -> f32 { mark_words(d,i).char_count().to_f32()*d.font[i].effective_pt()*0.5 }
+priv fn laid_width(d: ui.engine.Decl, i: u64) -> f32 {
+    let sum: f32 = 0.0
+    for c in mark_words(d,i).chars() { sum += if is_wide(c) || is_hangul(c) { 1.0 } else { 0.5 } }
+    sum*d.font[i].effective_pt()
+}
 
 priv fn State.keep_rows(mut s: State, d: ui.engine.Decl, shown: ui.engine.Shown, texts: Vec<MarkText>, area: u64) {
     if !(d.kind[area] is .List { .. }) { return }

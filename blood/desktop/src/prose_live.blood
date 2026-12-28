@@ -37,7 +37,7 @@ fn mended(text: str) -> str {
     if can_become_anything(text[at..end].trim_view()) { return text[..at].clone() }
     let open = text[from..end]
     if open.starts_with("|") && end-from < 600 && line_ends(open) < 2 { return text[..from].clone() }
-    if open.starts_with("    ") || open.starts_with("\t") || open.contains(r"$$") { return text[..end].clone() }
+    if open.starts_with("    ") || open.starts_with("\t") || open.contains(r"$$") || open.contains("\\(") { return text[..end].clone() }
     let out = text[..from].clone()
     out.push(mended_line(open))
     out
@@ -63,7 +63,7 @@ priv fn can_become_anything(line: str) -> bool {
     true
 }
 
-priv fn is_gap(b: u8) -> bool { b is ' ' | '\n' | '\t' | '\r' }
+fn is_gap(b: u8) -> bool { b is ' ' | '\n' | '\t' | '\r' }
 priv fn in_word(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 128 }
 
 /// One paragraph with its open signs closed. Of a link that is not whole only the words show.

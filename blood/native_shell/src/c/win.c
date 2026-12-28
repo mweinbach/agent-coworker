@@ -239,9 +239,9 @@ static HICON tray_icon(void) {
     HBITMAP mask = CreateBitmap(side, side, 1, 1, NULL);
     HICON icon = NULL;
     if (color && mask && px) {
-        // The orange of the app's icon shows on a light and on a dark taskbar.
+        // The caramel of the app's icon shows on a light and on a dark taskbar.
         for (int i = 0; i < side * side; i++) {
-            px[i * 4] = 0x5C; px[i * 4 + 1] = 0x92; px[i * 4 + 2] = 0xE2;
+            px[i * 4] = 0x61; px[i * 4 + 1] = 0x92; px[i * 4 + 2] = 0xD3;
             px[i * 4 + 3] = cowork_mark((size_t)side, (size_t)(i % side), (size_t)(i / side));
         }
         ICONINFO made = { .fIcon = TRUE, .hbmMask = mask, .hbmColor = color };
@@ -339,3 +339,5 @@ uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len) {
 uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) { (void)kind; (void)out; (void)cap; return 0; }
 
 void cowork_shell_yield(void) { AllowSetForegroundWindow(ASFW_ANY); }
+
+uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap) { (void)bytes; (void)len; (void)out; (void)cap; return 0; }

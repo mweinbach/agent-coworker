@@ -48,6 +48,7 @@ fn State.listed(mut s: State, p: Pending, answer: std.json.Value) {
         let .Some(row) = parse_chat(items[j]) else { continue }
         if !seen.contains(row.id) {
             seen.insert(row.id.clone(),true)
+            if s.chat_at(row.id) is .Some(at) && s.chats[at].asked { row.attention = true; row.asked = true }
             rows.push(move row)
         }
     }

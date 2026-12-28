@@ -23,13 +23,11 @@ macro_rules! stroke_icon {
     };
 }
 
-/// A folder and prompt, echoing the desktop app icon at small sizes.
+/// The logo in one color: a desk from above, with the person on one side and the agent on the other.
+/// `scripts/make_app_icons.py` draws the app icon from the same shapes.
 pub static COWORK: Icon = lucide(
-    "cowork-folder-prompt",
-    r#"<path fill="currentColor" opacity=".12" d="M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/>
-    <g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round">
-    <path d="M2 6a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.4.6l.8.8a2 2 0 0 0 1.4.6H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/>
-    <path d="m7.5 10.5 2.5 2.5-2.5 2.5M13 15.5h3.5"/></g>"#,
+    "cowork-logo",
+    r#"<g fill="currentColor"><path d="M2 8.5a5 5 0 0 1 10 0Z"/><rect x="2" y="9.75" width="20" height="4.5" rx="1.1"/><path d="M12 15.5a5 5 0 0 0 10 0Z"/></g>"#,
 );
 
 pub static PAPERCLIP: Icon = stroke_icon!(

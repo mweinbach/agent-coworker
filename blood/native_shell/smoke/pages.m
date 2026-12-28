@@ -119,6 +119,14 @@ int main(int argc, char **argv) {
         cowork_shell_forget(1);
         check(win.contentView.subviews.count == 1, @"a window that goes takes its pages along");
     }
+    @autoreleasepool {
+        NSData *photo = argc > 2 ? [NSData dataWithContentsOfFile:@(argv[2])] : nil;
+        NSMutableData *room = [NSMutableData dataWithLength:1 << 20];
+        uint64_t len = cowork_shell_photo(photo.bytes, photo.length, room.mutableBytes, room.length);
+        NSBitmapImageRep *made = [NSBitmapImageRep imageRepWithData:[room subdataWithRange:NSMakeRange(0, len)]];
+        check(len > 100 && memcmp(room.bytes, "\xff\xd8", 2) == 0 && made.pixelsWide == 64 && made.pixelsHigh == 48, @"a photo of a phone becomes a JPEG");
+        check(cowork_shell_photo((const uint8_t *)"nothing", 7, room.mutableBytes, room.length) == 0, @"what isn't a photo stays out");
+    }
     if (g_failed) printf("%d failed\n", g_failed); else printf("All of it works.\n");
     return g_failed ? 1 : 0;
 }

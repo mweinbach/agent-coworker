@@ -61,7 +61,7 @@ priv fn History.add(mut h: History, m: inference.Message) {
         let piece = match b {
             .Text { text, .. } => text.trim().clone()
             .ToolResult { tool_name, content, is_error, .. } => {
-                let parts = loose.list([json_of(p) for p in content])
+                let parts = loose.list([json_of(p) for p in inference.result_words(content)])
                 "[tool_result ${tool_name ?? "tool"} (error=${is_error})]: ${parts.encode()}"
             }
             .Media { kind, source, .. } => {

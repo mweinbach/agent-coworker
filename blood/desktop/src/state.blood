@@ -279,7 +279,7 @@ enum Effect {
 fn Effect.is_local(e: Effect) -> bool {
     match e {
         .Remember | .KeepChats | .WritePdf(_) | .WriteText(_) | .MakeEntry { .. } | .Trash(_) | .RenameFile(_,_) | .Reveal(_) | .OpenFile(_,_) => true
-        .SaveDiagnostics | .SaveReport | .OpenLogs | .OpenUrl(_) | .ReadLook | .ReadZone => true
+        .SaveDiagnostics | .SaveReport | .OpenLogs | .OpenUrl(_) | .ReadLook | .ReadEase | .ReadZone => true
         _ => false
     }
 }

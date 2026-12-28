@@ -80,13 +80,14 @@ fn State.closed(mut s: State, reason: str) {
     s.chat_range.seeking = .None
     s.chrome.whole.round += 1
     s.chrome.whole.reading = false
-    s.drop_effects()
+    for e in move std.mem.take(mut s.effects) { if e.is_local() { s.effects.push(move e) } }
     s.starting = false
     s.clear_decisions()
     s.chrome.changes.clear()
     s.chrome.remembering = ""
     s.running = ""
     s.away.clear()
+    s.away_asks.clear()
     s.waiting = false
     s.loading = false
     s.answer.set("")
@@ -94,18 +95,6 @@ fn State.closed(mut s: State, reason: str) {
     s.closed_why = s.error.clone()
     if s.retry_turn.receipt != "" { s.info = "Retry status unknown. Reconnect and check the transcript before asking again." }
     if s.retry_id != "" { s.info = "Send status unknown. Reconnect to check your chat before retrying." }
-}
-
-/// Forgets what waited for the lost connection. What the desktop saves for itself still has to be written: a project that
-/// was just added changes the connection in the same moment, and was missing after a restart.
-priv fn State.drop_effects(mut s: State) {
-    let remember = false
-    let chats = false
-    for e in std.mem.take(mut s.effects) {
-        if e is .Remember { remember = true } else if e is .KeepChats { chats = true }
-    }
-    if remember { s.effects.push(.Remember) }
-    if chats { s.effects.push(.KeepChats) }
 }
 
 fn State.refresh(mut s: State) {
@@ -640,12 +629,13 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         return
     }
     if method == "cowork/workspace/fileChanged" { s.file_notice(p); return }
+    if method == "error" && string(p,"code") == "chats_repaired" { s.info = string(p,"message"); s.chrome.stays = s.info.clone(); return }
     if method == "cowork/log" { s.hear_log(string(p,"line")); return }
     if s.work_notice(method,p) { return }
     let thread = string(p,"threadId")
     if method is "turn/started" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].busy = method == "turn/started"; if s.chats[at].busy { s.raise_chat(at) } } }
     if s.helper_event(method,p) { return }
-    if s.away_event(method,thread) || thread != s.active || thread == "" { return }
+    if s.away_event(method,thread,p) || thread != s.active || thread == "" { return }
     let turn = string(p,"turnId")
     let item = string(p,"itemId")
     match method {

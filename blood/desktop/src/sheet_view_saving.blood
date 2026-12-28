@@ -406,6 +406,7 @@ const TOO_LARGE_SHEET: str = "This workbook is over 100 MB, which is too large t
 fn State.sheet_refused(mut s: State, stamp: u64, message: str) {
     if s.sheet.save.reading == stamp {
         s.sheet.save.reading = 0
+        s.sheet.save.wins = false
         s.sheet.notice = "This file could not be loaded. $message"
     } else if s.browser.stamp == stamp && s.browser.busy { s.browser.busy = false; s.error = message.clone() }
 }

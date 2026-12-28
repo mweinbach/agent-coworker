@@ -31,7 +31,7 @@ fn State.has_mcp(s: State) -> bool { s.server != "" || s.setup_models.grants.mcp
 fn State.restart_after(mut s: State) { if s.defaults.saving > 0 { s.defaults.restart = true } else { s.restart_when_quiet() } }
 
 /// Whether a chat works, or waits for an answer.
-priv fn State.at_work(s: State) -> bool { s.running != "" || s.waiting || s.starting || s.prompt.is_some() || s.works_away() }
+fn State.at_work(s: State) -> bool { s.running != "" || s.waiting || s.starting || s.prompt.is_some() || s.works_away() }
 
 /// A chat that works now keeps its server until it is done. The page says so meanwhile.
 fn State.restart_when_quiet(mut s: State) { if s.at_work() { s.restart_due = true } else { s.reconnect = true } }

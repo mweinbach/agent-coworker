@@ -42,7 +42,7 @@ priv fn check_rust_database(mut db: SessionDb, ids: Vec<str>) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
     let sessions = ids.len().to_i64()
-    assert db.quarantined is .None
+    assert db.repaired is .None
     for id in ids { check_full(mut db, id)? }
     // The turns Rust left open are closed, and with them the questions they were waiting for.
     assert db.recover(.None)?.turns == ids.len()

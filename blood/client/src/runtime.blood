@@ -121,7 +121,7 @@ priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs } fails
         if found == "" { fail no_binary }
         found
     }
-    let dir = std.path.parent(executable) ?? fail no_binary
+    let dir = host_path.parent(executable) ?? fail no_binary
     let sibling = config.join(dir,file)
     if !(std.sys.Fs.exists(sibling) ?? false) { fail no_binary }
     sibling

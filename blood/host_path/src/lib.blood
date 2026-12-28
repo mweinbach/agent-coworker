@@ -1,0 +1,75 @@
+namespace host_path
+
+pub fn is_abs(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+/// `name` may have several parts, with `/` between them. On Windows they get `\\`, so that paths compare equal.
+pub fn join(dir: str, name: str) -> str {
+    if std.os.target() is .Windows { return std.path.join_in(.Windows, dir, name.replace("/", "\\")) }
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}
+
+pub fn parent(path: str) -> str fails { NotFound } { std.path.parent_in(std.path.host_flavor(), path)? }
+
+pub fn file_name(path: str) -> str fails { NotFound } { std.path.file_name_in(std.path.host_flavor(), path)? }
+
+/// Without the dot, like `std.path.extension`.
+pub fn extension(path: str) -> str fails { NotFound } { std.path.extension(file_name(path)?)? }
+
+/// Folds `.`, `..` and doubled separators, without looking at links.
+pub fn normalize(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
+
+pub fn relative(base: str, path: str) -> str { std.path.relative_in(std.path.host_flavor(), base, path) }
+
+/// `path` below `base` with `/` between the names, as Markdown links and people's messages have it.
+pub fn relative_link(base: str, path: str) -> str { with_slashes(relative(base, path)) }
+
+fn with_slashes(path: str) -> str { if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() } }
+
+/// Whether two paths name one entry, looking only at the text. Windows ignores case.
+pub fn same(a: str, b: str) -> bool {
+    if std.os.target() is .Windows { std.text.lower(normalize(a)) == std.text.lower(normalize(b)) } else { a == b }
+}
+
+/// `/`, `C:\` or `\\server\share\`. Empty for a relative path.
+pub fn root(path: str) -> str {
+    if !is_abs(path) { return "" }
+    let at = path.clone()
+    while (try parent(at)) is .Ok(up) {
+        if up == at || up.is_empty() { break }
+        at = up
+    }
+    at
+}
+
+/// The names of an absolute, normalized path below its [[root]].
+pub fn names(path: str) -> Vec<str> {
+    let flavor = std.path.host_flavor()
+    let out: Vec<str> = []
+    let from = root(path).len()
+    for i in from..path.len() + 1 {
+        if i < path.len() && !std.path.is_sep_in(flavor, path.byte(i)) { continue }
+        if i > from { out.push(path[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+/// Whether Windows takes `name` as an ordinary file name. It keeps CON, NUL and a few more for devices.
+pub fn windows_allows(name: str) -> bool {
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || (c < 128 && "<>:\"|?*".contains(std.text.from_scalar(c.to_u32()))) { return false }
+    }
+    let stem = std.text.ascii_lower_str(name.split(".")[0].trim_end())
+    if stem is "con" | "prn" | "aux" | "nul" | "conin$$" | "conout$$" { return false }
+    if !stem.starts_with("com") && !stem.starts_with("lpt") { return true }
+    // COM1 to COM9, also with superscript digits.
+    let port = stem[3..].clone()
+    !(port.len() == 1 && port.byte(0) >= '0' && port.byte(0) <= '9' || port is "¹" | "²" | "³")
+}
+
+test "Windows keeps some names for devices" {
+    for name in ["notes.md", "console", "com.txt", "com10", "nul-values.csv", "a b"] { assert windows_allows(name) }
+    for name in ["con", "NUL.txt", "com1", "lpt¹", "a:b", "what?", "end.", "end ", ""] { assert !windows_allows(name) }
+}

@@ -576,7 +576,7 @@ fn SheetView.table_here(v: SheetView) -> Option<str> {
 fn State.ask_about_cells(mut s: State) needs { drawing_fonts.FontFiles } {
     let v = s.sheet
     let area = v.area()
-    let context = "In \"${std.path.relative(s.root,v.path)}\", look at ${v.place(area)}:\n"
+    let context = "In \"${host_path.relative_link(s.root,v.path)}\", look at ${v.place(area)}:\n"
     if v.cells_text(area) is .Some(text) {
         if text.len() > MAX_ASKED { context.push(text[..text.floor_char_boundary(MAX_ASKED)]); context.push("\n[The rest of the selection is left out.]") }
         else { context.push(text) }

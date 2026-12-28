@@ -6,6 +6,7 @@ test "a command writes in the workspace and to temporary files, and nowhere else
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(w.outside, "${w.ws}/escape")?
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
             let ok = w.sh(w.scope(), "echo ok >src/a.txt && t=$$(mktemp) && echo x >\"$$t\" && cat src/a.txt \"$$t\"")?
@@ -89,6 +90,7 @@ test "folders in /tmp that lead to a workspace stay, too" {
             // Something outside the sandbox did it, during the same turn.
             let again = w.request(scope, "echo x >z")?
             std.sys.Fs.remove_tree(scope.cwd)?
+            if std.os.target() is .Windows { return }
             std.sys.Fs.symlink(w.outside, scope.cwd)?
             let no = run(again, false)
             assert no.trouble == .Some(.NoSandbox) && no.stderr.contains("is not where it was") && names_in(w.outside)? == ""
@@ -263,6 +265,7 @@ test "linked and shared Git folders are protected, too" {
         let w = World.new()?
         defer w.clean_up()
         for dir in ["store/link/hooks", "store/own/hooks", "store/shared/hooks", "a", "b"] { std.sys.Fs.make_dir_all("${w.ws}/${dir}")? }
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("../store/link", "${w.ws}/a/.git")?
         std.sys.write_text("${w.ws}/b/.git", "gitdir: ../store/own\n")?
         std.sys.write_text("${w.ws}/store/own/commondir", "../shared\n")?

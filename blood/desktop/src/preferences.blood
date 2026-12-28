@@ -9,7 +9,7 @@ const PREFS_BASENAME: str = "desktop-preferences.json"
 const MAX_PREFS: u64 = 4194304
 
 fn State.track_project(mut s: State, path: str) {
-    if !s.persist_projects || path.len() > 4096 || !std.path.is_abs(path) || path.contains("\u{0}") { return }
+    if !s.persist_projects || path.len() > 4096 || !host_path.is_abs(path) || path.contains("\u{0}") { return }
     s.last_project = path.clone()
     if s.projects.contains(path) { return }
     let updated: Vec<str> = [path.clone()]
@@ -71,7 +71,7 @@ priv fn State.preference_body(s: State) -> str {
 
 fn State.restore_preferences(mut s: State) needs { std.sys.Fs } {
     if s.home == "" { return }
-    let file = std.path.join(s.home,PREFS_BASENAME)
+    let file = host_path.join(s.home,PREFS_BASENAME)
     let loaded: Option<str> = try {
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,MAX_PREFS)?
         std.text.from_utf8_slice(bytes.view_of())?
@@ -85,7 +85,7 @@ fn State.store_preferences(mut s: State) needs { std.sys.Fs } {
     if s.home == "" { s.info = "Choose a desktop home to keep these settings."; return }
     let .Ok(stat) = try std.sys.Fs.lstat(s.home) else { s.error = "Your desktop home is not available."; return }
     if stat.kind != .Dir { s.error = "Choose a local directory for desktop settings."; return }
-    let file = std.path.join(s.home,PREFS_BASENAME)
+    let file = host_path.join(s.home,PREFS_BASENAME)
     let body = s.preference_body()
     std.sys.Fs.write_atomic(file,std.bytes.of_str(body).view_of()) catch {
         std.sys.IoError { .. } => { s.error = "Could not save your desktop preferences."; return }
@@ -106,14 +106,14 @@ fn installed_build() -> updater.Config needs { std.sys.Fs, std.sys.Process } {
     config
 }
 
-fn State.review_release(mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
+fn State.review_release(mut s: State) needs { ui_desktop.Host, std.sys.Fs } {
     let initial = updater.initial(s.release)
     if initial.status == "disabled" { s.release_result = .Some(move initial); return }
-    let opts = ui.desktop.OpenFileOptions {
+    let opts = ui_desktop.OpenFileOptions {
         title: .Some("Choose a signed update manifest"), can_choose_directories: false,
         can_choose_files: true, allows_multiple: false,
     }
-    let .Ok(chosen) = try ui.desktop.open_files(opts) else { s.error = "Could not open the update picker."; return }
+    let .Ok(chosen) = try ui_desktop.open_files(opts) else { s.error = "Could not open the update picker."; return }
     let .Some(files) = move chosen else { return }
     if files.len() != 1 { return }
     let found: Option<updater.State> = try {
@@ -241,7 +241,7 @@ test "quick chat creation uses the preview profile only and never becomes a rece
         s.act(.Setup(.Close))
         s.act(.Setup(.Skip))
         s.store_preferences()
-        assert !std.sys.Fs.exists(std.path.join(data,"chats"))?
+        assert !std.sys.Fs.exists(host_path.join(data,"chats"))?
         s.effects.clear()
         s.act(.Compose("A small draft"))
         s.act(.Send)
@@ -250,7 +250,7 @@ test "quick chat creation uses the preview profile only and never becomes a rece
         s.effects.clear()
         s.open_quick_home()
         assert s.one_off && chat_space_id_ok(s.chat_space_id) && s.chat_space_id != nonce
-        assert s.root == std.path.join(std.path.join(data,"chats"),"oneoff-${s.chat_space_id}")
+        assert s.root == host_path.join(host_path.join(data,"chats"),"oneoff-${s.chat_space_id}")
         assert !s.preference_body().contains(nonce)
         s.store_preferences()
         assert s.projects.is_empty() && !s.preference_body().contains("oneoff-")

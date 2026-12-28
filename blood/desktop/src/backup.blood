@@ -108,7 +108,7 @@ fn State.read_backups(mut s: State) {
     if !s.backup_page() || s.backups.writing() { return }
     s.backups = BackupPanel { root: s.root.clone() }
     if s.link != .Open || s.reconnect { return }
-    if !std.path.is_abs(s.root) || !backup_text(s.root,4096) {
+    if !host_path.is_abs(s.root) || !backup_text(s.root,4096) {
         s.backups.problem = "Choose a project with a readable absolute path."
         return
     }

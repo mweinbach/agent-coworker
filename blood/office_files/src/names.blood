@@ -29,9 +29,12 @@ pub fn folder_of(path: str) -> view str {
     match std.bytes.rfind_byte(path, '/') { .Some(at) => path[..at + 1], .None => path[..0] }
 }
 
-/// The last name in a path.
+/// The last name in a path: one in a package, or one of a file on this computer.
 pub fn file_of(path: str) -> view str {
-    match std.bytes.rfind_byte(path, '/') { .Some(at) => path[at + 1..], .None => path[..] }
+    let at = path.len()
+    let windows = std.os.target() is .Windows
+    while at > 0 && path.byte(at - 1) != '/' && !(windows && path.byte(at - 1) == '\\') { at -= 1 }
+    path[at..]
 }
 
 /// What follows the last dot of the file's name, or nothing.

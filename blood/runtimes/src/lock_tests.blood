@@ -26,19 +26,20 @@ test "the lock for installs, and the folder that older versions look at" {
         let t = std.r#test.TempDir.with_prefix("runtimes")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = config.canonicalize(t.path())
-        let taken = "Cowork runtime bootstrap lock timed out at ${root}/.bootstrap.lock"
+        let taken = "Cowork runtime bootstrap lock timed out at ${config.join(root, ".bootstrap.lock")}"
         let now = config_core.iso_millis(std.sys.Clock.wall())
         assert locked(root) == "ours owner.json"
         assert names_in(root) == ".bootstrap-v2.lock"
-        // Process 1 always runs. 99999999 never does.
-        blocked_by(root, "{\"pid\":1,\"startedAt\":\"${now}\"}")?
+        // This process always runs: 1, or 4 on Windows. 99999999 never does.
+        let system: u64 = if std.os.target() is .Windows { 4 } else { 1 }
+        blocked_by(root, "{\"pid\":${system},\"startedAt\":\"${now}\"}")?
         assert locked(root) == taken
         blocked_by(root, "{\"pid\":99999999,\"startedAt\":\"${now}\"}")?
         assert locked(root) == "ours owner.json"
-        blocked_by(root, "{\"pid\":1,\"startedAt\":\"2020-01-01T00:00:00Z\"}")?
+        blocked_by(root, "{\"pid\":${system},\"startedAt\":\"2020-01-01T00:00:00Z\"}")?
         assert locked(root) == "ours owner.json"
         // It was written by someone who had the lock that we have now.
-        blocked_by(root, "{\"protocol\":\"cowork-runtime-flock-v1\",\"pid\":1,\"startedAt\":\"${now}\"}")?
+        blocked_by(root, "{\"protocol\":\"cowork-runtime-flock-v1\",\"pid\":${system},\"startedAt\":\"${now}\"}")?
         assert locked(root) == "ours owner.json"
         // The owner is still writing.
         blocked_by(root, "{")?
@@ -51,6 +52,7 @@ test "the lock for installs, and the folder that older versions look at" {
         config.write_text_atomic(config.join(root, ".bootstrap.lock"), "", .None)?
         assert locked(root) == "ours owner.json"
         if !no_scripts() {
+            if std.os.target() is .Windows { return }
             std.sys.Fs.symlink(t.path(), config.join(root, ".bootstrap.lock"))?
             assert locked(root).contains("(symlink)")
         }
@@ -63,7 +65,7 @@ test "only one has the lock" {
         defer std.r#test.TempDir.close_quiet(move t)
         let root = config.canonicalize(t.path())
         let lock = InstallLock.take(root, "2026-01-02", 0)?
-        assert locked(root) == "Cowork runtime bootstrap lock timed out at ${root}/.bootstrap-v2.lock"
+        assert locked(root) == "Cowork runtime bootstrap lock timed out at ${config.join(root, ".bootstrap-v2.lock")}"
         lock.release()
         assert locked(root) == "ours owner.json"
     }

@@ -25,7 +25,7 @@ fn edit_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
             let is_code = s.preview.text.read.is_code
             let size = 13.0*s.preview.zoom.to_f32()/100.0
             let look = PaneLook {
-                label: "Text of ${std.path.file_name(s.preview.path) ?? "the file"}", w: std.num.max(e.size.w,1.0), h: std.num.max(e.size.h,1.0),
+                label: "Text of ${host_path.file_name(s.preview.path) ?? "the file"}", w: std.num.max(e.size.w,1.0), h: std.num.max(e.size.h,1.0),
                 size, row: std.f32.round(size*1.6), ink: p.text, is_code, is_tinted: true, wraps: !is_code, has_bar: true, pad: 18.0,
                 marks: if e.find is .Some(find) { find.hits.clone() } else { [] }, mark_size: if e.find is .Some(find) { find.words.len() } else { 0 }, chosen: e.chosen(),
             }

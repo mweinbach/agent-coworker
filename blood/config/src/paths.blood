@@ -12,7 +12,9 @@ pub fn host_platform() -> str { config_core.host_platform() }
 /// Whether file names on `os` normally ignore case.
 fn ignores_case(os: std.os.Os) -> bool { os is .MacOs | .Windows }
 
+/// `name` may have several parts, with `/` between them. On Windows they get `\\`, so that paths compare equal.
 pub fn join(dir: str, name: str) -> str {
+    if std.os.target() is .Windows { return std.path.join_in(.Windows, dir, name.replace("/", "\\")) }
     std.path.join_in(std.path.host_flavor(), dir, name)
 }
 
@@ -58,6 +60,7 @@ priv fn physical_parts(path: str) -> str needs { std.sys.Fs } {
     at
 }
 
+/// `/`, `C:\` or `\\server\share\`, for an absolute path.
 priv fn root_of(path: str) -> str {
     let at = path.clone()
     while parent(at) is .Some(up) { at = up }
@@ -96,21 +99,44 @@ priv fn resolve_existing(path: str) -> str needs { std.sys.Fs } {
 
 /// Spells the folders of a real path the way macOS stores them, as Rust's `canonicalize` does.
 /// Without it `/users/me` and `/Users/me` would be two workspaces. A file's own name keeps the case
-/// it was given.
+/// it was given. Windows also has short names, such as `RUNNER~1`, which the name of an open file never has.
 priv fn stored_spelling(real: str) -> str needs { std.sys.Fs } {
-    if !(std.os.target() is .MacOs) { return real.clone() }
+    if !(std.os.target() is .MacOs | .Windows) { return real.clone() }
     let tail: Vec<str> = []
     let at = real.clone()
     loop {
-        if std.sys.pal_watch_darwin_canonical(at) is .Some(stored) {
+        if stored_folder(at) is .Some(stored) {
             while tail.len() > 0 { stored = join(stored, tail.pop() ?? "") }
             return stored
         }
-        let name = try { std.path.file_name(at)? } catch { NotFound => return real.clone() }
+        let name = try { std.path.file_name_in(std.path.host_flavor(), at)? } catch { NotFound => return real.clone() }
         let .Some(up) = parent(at) else { return real.clone() }
         tail.push(name)
         at = up
     }
+}
+
+/// None when `path` isn't a folder that exists.
+priv fn stored_folder(path: str) -> Option<str> needs { std.sys.Fs } {
+    if std.os.target() is .MacOs { return std.sys.pal_watch_darwin_canonical(path) }
+    let .Some(dir) = std.sys.pal_watch_win_open_dir(path) else { return .None }
+    let units = std.sys.pal_watch_win_final_path(dir)
+    std.sys.pal_watch_win_close_dir(move dir)
+    let .Some(wide) = units else { return .None }
+    let .Ok(raw) = try std.sys.utf16_to_utf8(wide) else { return .None }
+    .Some(from_final_path(raw))
+}
+
+/// The usual form of a name from `GetFinalPathNameByHandleW`. A long path loses its prefix too, since
+/// Blood puts it back for each call.
+pub fn from_final_path(raw: str) -> str {
+    if plain_windows_path(raw) is .Some(plain) { return plain }
+    if raw.len() <= WINDOWS_MAX_PLAIN_PATH + 4 { return raw.clone() }
+    let cut = if raw.starts_with(r"\\?\UNC\") { r"\\".concat(raw[8..]) } else if raw.starts_with(r"\\?\") { raw[4..].clone() } else { return raw.clone() }
+    // Only the length may be the reason that there is no plain form.
+    let short = root_of(cut)
+    for part in parts_of(cut[short.len()..]) { if !host_path.windows_allows(part) { return raw.clone() } }
+    cut
 }
 
 priv fn starts_at(path: str, dir: str, os: std.os.Os) -> bool {
@@ -253,7 +279,7 @@ pub fn plain_windows_path(raw: str) -> Option<str> {
     if rest.ends_with(r"\") { rest = rest[0..rest.len() - 1].clone() }
     if rest.is_empty() { return .Some(plain) }
     for name in rest.split(r"\") {
-        if !is_plain_windows_name(name) { return .None }
+        if !host_path.windows_allows(name) { return .None }
     }
     .Some(plain)
 }
@@ -262,20 +288,6 @@ fn is_drive(s: str) -> bool {
     if s.len() < 2 || s.byte(1) != ':' { return false }
     let c = std.text.ascii_lower(s.byte(0))
     c >= 'a' && c <= 'z'
-}
-
-priv fn is_plain_windows_name(name: str) -> bool {
-    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return false }
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if c < 32 || (c < 128 && "<>:\"|?*".contains(std.text.from_scalar(c.to_u32()))) { return false }
-    }
-    let stem = std.text.ascii_lower_str(name.split(".")[0].trim_end())
-    if one_of(stem, ["con", "prn", "aux", "nul", "conin$", "conout$"]) { return false }
-    if !stem.starts_with("com") && !stem.starts_with("lpt") { return true }
-    // COM1 to COM9, also with superscript digits.
-    let port = stem[3..].clone()
-    !(port.len() == 1 && port.byte(0) >= '0' && port.byte(0) <= '9' || one_of(port, ["¹", "²", "³"]))
 }
 
 /// The user's home folder: `COWORK_HOME_OVERRIDE` if set, then `HOME` (`USERPROFILE` on Windows).

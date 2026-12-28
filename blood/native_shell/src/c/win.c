@@ -24,6 +24,12 @@ static HWND g_windows[COWORK_WINDOWS];
 static DropTarget g_targets[COWORK_WINDOWS];
 static UINT g_png;
 
+#define MAX_SPOTS 256
+// Where the top edge of a window takes clicks, in points of a picture that is `wide` points wide, and what answered the
+// messages of the window before.
+typedef struct { double wide; size_t count; double at[MAX_SPOTS][4]; WNDPROC before; } Edge;
+static Edge g_edges[COWORK_WINDOWS];
+
 uint64_t cowork_shell_next(uint8_t *out, size_t cap) { return cowork_take(&g_queue, out, cap); }
 
 static HWND window_at(uint64_t window) {
@@ -119,6 +125,41 @@ static HRESULT STDMETHODCALLTYPE target_drop(IDropTarget *self, IDataObject *dat
 
 static IDropTargetVtbl g_target_calls = { target_query, target_add, target_release, target_enter, target_over, target_leave, target_drop };
 
+// One pixel as 0xAARRGGBB in a picture of `side` by `side`.
+typedef uint32_t (*Paint)(int side, int x, int y);
+
+static HICON drawn_icon(int side, Paint paint) {
+    BITMAPINFO info = { .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = side, .biHeight = -side, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB } };
+    uint32_t *px = NULL;
+    HBITMAP color = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    HBITMAP mask = CreateBitmap(side, side, 1, 1, NULL);
+    HICON icon = NULL;
+    if (color && mask && px) {
+        for (int i = 0; i < side * side; i++) px[i] = paint(side, i % side, i / side);
+        ICONINFO made = { .fIcon = TRUE, .hbmMask = mask, .hbmColor = color };
+        icon = CreateIconIndirect(&made);
+    }
+    if (color) DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    return icon;
+}
+
+// The caramel of the app's icon shows on a light and on a dark taskbar.
+static uint32_t tray_pixel(int side, int x, int y) {
+    return (uint32_t)cowork_mark((size_t)side, (size_t)x, (size_t)y) << 24 | 0xD39261;
+}
+
+static uint32_t app_pixel(int side, int x, int y) { return cowork_app_icon((size_t)side, (size_t)x, (size_t)y); }
+
+// The taskbar and Alt+Tab show the icon of the window.
+static void give_icon(HWND win) {
+    static HICON large, small_one;
+    if (!large) large = drawn_icon(GetSystemMetrics(SM_CXICON) * 2, app_pixel);
+    if (!small_one) small_one = drawn_icon(GetSystemMetrics(SM_CXSMICON), app_pixel);
+    SendMessageW(win, WM_SETICON, ICON_BIG, (LPARAM)large);
+    SendMessageW(win, WM_SETICON, ICON_SMALL, (LPARAM)small_one);
+}
+
 typedef struct { const wchar_t *title; HWND found; } Search;
 
 static BOOL CALLBACK look(HWND win, LPARAM param) {
@@ -133,6 +174,32 @@ static BOOL CALLBACK look(HWND win, LPARAM param) {
     return FALSE;
 }
 
+// `ui` drags the window with all of its top edge, so the buttons that the app draws there would never hear a click.
+static LRESULT CALLBACK edge_messages(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
+    Edge *e = NULL;
+    for (int i = 0; i < COWORK_WINDOWS; i++) if (g_windows[i] == win) e = &g_edges[i];
+    if (!e || !e->before) return DefWindowProcW(win, msg, wp, lp);
+    LRESULT hit = CallWindowProcW(e->before, win, msg, wp, lp);
+    if (msg != WM_NCHITTEST || hit != HTCAPTION || e->wide <= 0) return hit;
+    POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
+    RECT r;
+    if (!ScreenToClient(win, &p) || !GetClientRect(win, &r) || r.right <= 0) return hit;
+    double x = p.x * e->wide / r.right, y = p.y * e->wide / r.right;
+    for (size_t i = 0; i < e->count; i++) {
+        const double *at = e->at[i];
+        if (x >= at[0] && x < at[0] + at[2] && y >= at[1] && y < at[1] + at[3]) return HTCLIENT;
+    }
+    return hit;
+}
+
+void cowork_shell_clickable(uint64_t window, double wide, const double *at, size_t len) {
+    if (!window_at(window)) return;
+    Edge *e = &g_edges[window];
+    e->wide = wide;
+    e->count = len / 4 < MAX_SPOTS ? len / 4 : MAX_SPOTS;
+    if (e->count) memcpy(e->at, at, e->count * sizeof e->at[0]);
+}
+
 uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title, size_t title_len) {
     (void)host;
     if (window >= COWORK_WINDOWS) return 0;
@@ -143,7 +210,11 @@ uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title
     Search s = { wide, NULL };
     EnumThreadWindows(GetCurrentThreadId(), look, (LPARAM)&s);
     if (!s.found) return 0;
+    g_edges[window].count = 0;
+    g_edges[window].before = (WNDPROC)GetWindowLongPtrW(s.found, GWLP_WNDPROC);
     g_windows[window] = s.found;
+    SetWindowLongPtrW(s.found, GWLP_WNDPROC, (LONG_PTR)edge_messages);
+    give_icon(s.found);
     static bool ole;
     if (!ole) { ole = SUCCEEDED(OleInitialize(NULL)); g_png = RegisterClipboardFormatW(L"PNG"); }
     DropTarget *t = &g_targets[window];
@@ -156,7 +227,11 @@ uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title
 
 void cowork_shell_forget(uint64_t window) {
     if (window >= COWORK_WINDOWS || !g_windows[window]) return;
-    if (IsWindow(g_windows[window])) RevokeDragDrop(g_windows[window]);
+    HWND win = g_windows[window];
+    if (IsWindow(win)) {
+        RevokeDragDrop(win);
+        if ((WNDPROC)GetWindowLongPtrW(win, GWLP_WNDPROC) == edge_messages) SetWindowLongPtrW(win, GWLP_WNDPROC, (LONG_PTR)g_edges[window].before);
+    }
     g_windows[window] = NULL;
 }
 
@@ -232,24 +307,7 @@ static int g_count;
 
 static HICON tray_icon(void) {
     int side = GetSystemMetrics(SM_CXSMICON);
-    if (side < 16 || side > 128) side = 16;
-    BITMAPINFO info = { .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = side, .biHeight = -side, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB } };
-    uint8_t *px = NULL;
-    HBITMAP color = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, (void **)&px, NULL, 0);
-    HBITMAP mask = CreateBitmap(side, side, 1, 1, NULL);
-    HICON icon = NULL;
-    if (color && mask && px) {
-        // The caramel of the app's icon shows on a light and on a dark taskbar.
-        for (int i = 0; i < side * side; i++) {
-            px[i * 4] = 0x61; px[i * 4 + 1] = 0x92; px[i * 4 + 2] = 0xD3;
-            px[i * 4 + 3] = cowork_mark((size_t)side, (size_t)(i % side), (size_t)(i / side));
-        }
-        ICONINFO made = { .fIcon = TRUE, .hbmMask = mask, .hbmColor = color };
-        icon = CreateIconIndirect(&made);
-    }
-    if (color) DeleteObject(color);
-    if (mask) DeleteObject(mask);
-    return icon;
+    return drawn_icon(side < 16 || side > 128 ? 16 : side, tray_pixel);
 }
 
 static NOTIFYICONDATAW tray_data(void) {

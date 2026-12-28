@@ -20,6 +20,8 @@ test "a question about a file says whether the file is in the project" {
 /// The title, the word in the badge, and its colour.
 fn Decision.words(d: Decision, root: str) -> (str,str,Hue) {
     if d.file { return ("Allow file access",if d.in_project(root) { "Approval needed" } else { "Outside workspace" },.Warning) }
+    // Nothing ran yet: this computer has no sandbox.
+    if d.detail.contains("commands run unsandboxed") { return ("Run without a sandbox?","Full access",.Bad) }
     if d.sandboxed() { return ("Re-run outside sandbox?","Full access",.Bad) }
     if d.heading != "" && d.detail != "" { return (d.heading.clone(),if d.risky() { "High risk" } else { "Approval needed" },if d.risky() { .Bad } else { .Warning }) }
     if d.risky() { return ("Run potentially dangerous command?","High risk",.Bad) }

@@ -86,6 +86,7 @@ test "Markdown memories are imported once" {
         put("${root}/secret.md", "Secret")?
         put("${root}/ws/docs/target.txt", "Linked.")?
         std.sys.Fs.write("${dir}/memory/bytes.md", [104u8, 105u8, 255u8])?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${root}/ws/docs/target.txt", "${dir}/memory/linked.md")?
         std.sys.Fs.symlink("${root}/secret.md", "${dir}/memory/secret.md")?
         std.sys.Fs.symlink("${root}/ws/docs/gone.md", "${dir}/memory/dangling.md")?
@@ -114,6 +115,7 @@ test "an import that fails saves nothing and is tried again" {
         assert ids(store.list(.Some(.Workspace))?) == "notes"
 
         // A link to itself can't be followed either.
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${root}/home/.cowork/memory", "${root}/home/.cowork/memory")?
         let circle: Option<Vec<Memory>> = try store.list(.Some(.User))
         assert circle is .None
@@ -155,6 +157,7 @@ test "links never lead a workspace to other memories" {
         let _ = store.save(.User, .Some("mine"), "Private", true)?
 
         std.sys.Fs.make_dir_all("${root}/evil")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${root}/home/.cowork", "${root}/evil/.cowork")?
         let evil = MemoryStore { workspace_db: "${root}/evil/.cowork/memory.sqlite", user_db: store.user_db.clone() }
         let by_folder: Option<Vec<Memory>> = try evil.list(.Some(.Workspace))

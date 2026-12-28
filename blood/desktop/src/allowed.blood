@@ -23,8 +23,8 @@ fn Allowed.body(a: Allowed) -> str {
 /// Allows what the user allowed before. A custom server only gets what its launcher says.
 fn State.recall_allowed(mut s: State) needs { std.sys.Fs } {
     if s.home == "" || s.server != "" { return }
-    s.allowed = Allowed.read(client.small_file(std.path.join(s.home,client.ALLOWED_BASENAME)))
-    for id in client.saved_connections(client.small_file(std.path.join(s.home,".cowork/auth/connections.json"))) { s.remember_provider(id) }
+    s.allowed = Allowed.read(client.small_file(host_path.join(s.home,client.ALLOWED_BASENAME)))
+    for id in client.saved_connections(client.small_file(host_path.join(s.home,".cowork/auth/connections.json"))) { s.remember_provider(id) }
     s.allow_again()
     // The server doesn't start with a program that is gone. It then looks for another one.
     s.setup_models.grants.programs.retain(|p| std.sys.Fs.exists(p.1) ?? false)
@@ -60,7 +60,7 @@ priv fn State.keep_allowed(mut s: State) {
 fn State.store_allowed(mut s: State) needs { std.sys.Fs } {
     if !s.allowed.changed { return }
     let body = s.allowed.body()
-    std.sys.Fs.write_atomic(std.path.join(s.home,client.ALLOWED_BASENAME),std.bytes.of_str(body).view_of()) catch {
+    std.sys.Fs.write_atomic(host_path.join(s.home,client.ALLOWED_BASENAME),std.bytes.of_str(body).view_of()) catch {
         std.sys.IoError { .. } => { s.error = "Could not save which providers you allowed."; return }
     }
     s.allowed.changed = false
@@ -93,7 +93,7 @@ test "what the user allowed comes back in the next launch, also a saved key and 
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let home = tmp.path().clone()
-        let tool = std.path.join(home,"claude")
+        let tool = host_path.join(home,"claude")
         std.sys.write_text(tool,"")?
         let first = State { home: home.clone() }
         first.recall_allowed()
@@ -102,16 +102,16 @@ test "what the user allowed comes back in the next launch, also a saved key and 
         first.remember_program(.ClaudeSdk,tool)
         first.remember_provider(.CodexCli)
         first.store_preferences()
-        std.sys.Fs.make_dir_all(std.path.join(home,".cowork/auth"))?
-        std.sys.write_text(std.path.join(home,".cowork/auth/connections.json"),r#"{"version":1,"services":{"google":{"mode":"api_key","apiKey":"made-up"},"openai":{"mode":"oauth_pending"},"nobody":{"mode":"api_key"}}}"#)?
+        std.sys.Fs.make_dir_all(host_path.join(home,".cowork/auth"))?
+        std.sys.write_text(host_path.join(home,".cowork/auth/connections.json"),r#"{"version":1,"services":{"google":{"mode":"api_key","apiKey":"made-up"},"openai":{"mode":"oauth_pending"},"nobody":{"mode":"api_key"}}}"#)?
         // An older copy that knows nothing of this writes its own settings.
-        std.sys.Fs.remove(std.path.join(home,PREFS_BASENAME))?
+        std.sys.Fs.remove(host_path.join(home,PREFS_BASENAME))?
         let next = State { home: home.clone() }
         next.recall_allowed()
         let g = next.setup_models.grants.clone()
         assert g.providers == [.ClaudeSdk,.CodexCli,.Google] && g.settings && g.valid() && g.programs.len() == 1 && g.programs[0].1 == tool
         next.store_preferences()
-        assert !std.sys.Fs.read_text(std.path.join(home,client.ALLOWED_BASENAME))?.contains("made-up")
+        assert !std.sys.Fs.read_text(host_path.join(home,client.ALLOWED_BASENAME))?.contains("made-up")
         // Without the program the server looks for one.
         std.sys.Fs.remove(tool)?
         let gone = State { home: home.clone() }

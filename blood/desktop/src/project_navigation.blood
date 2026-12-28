@@ -97,14 +97,14 @@ priv fn State.step_page(mut s: State, forward: bool) {
     }
 }
 
-fn folder_title(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+fn folder_title(path: str) -> str { host_path.file_name(path) ?? path.clone() }
 
 /// An active project can be missing from history when the user disabled recents.
 fn State.folder_label(s: State, path: str) -> str {
     let name = folder_title(path)
     if (s.project_folder() && path != s.root && folder_title(s.root) == name)
         || s.projects.any({ other => other != path && folder_title(other) == name }) {
-        let parent = std.path.parent(path) ?? ""
+        let parent = host_path.parent(path) ?? ""
         return "${shorten(name,16)}  ·  ${shorten(folder_title(parent),13)}"
     }
     shorten(name,31)

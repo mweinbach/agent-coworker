@@ -7,6 +7,7 @@ Package {
     entry: "windows_check.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
+        Dep { name: "host_path" }
         Dep { name: "cli", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
         Dep { name: "release", caps: [.Env, .Fs, .Random, .Stdio] }
         Dep { name: "delivery", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }

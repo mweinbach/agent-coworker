@@ -112,6 +112,7 @@ test "no user link, dangling device file or lock can redirect the private store"
             assert (try Store.open(bad)).is_err()
         }
         let alias = config.join(tmp.path(), "alias")
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(outside, alias)?
         assert (try Store.open(alias)).is_err()
         std.sys.Fs.symlink(outside, dir)?

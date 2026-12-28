@@ -228,7 +228,7 @@ priv fn AllWindows.shows_chat(d: AllWindows, id: str) -> bool {
 priv fn State.shows_chat(s: State, id: str) -> bool { s.active == id || (!s.helper.is_empty() && s.helper[0].active == id) }
 
 /// Runs what the windows asked for, and gives them what the server and the document worker have.
-fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui_desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
     let dirty = false
     let began = std.sys.Clock.now()
     for _ in 0..48 {
@@ -482,9 +482,9 @@ fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.Win
 /// The bar of a small window, right of the window buttons. `room` is the width that its parts share.
 priv fn small_bar(mut v: ui.View<Msg>, q: Paint, body: |mut ui.View<Msg>, Paint, f32| -> ()) {
     let left = std.num.max(window_controls(),0.0)+12.0
-    let room = std.num.max(0.0,v.width()-left-8.0)
+    let room = std.num.max(0.0,v.width()-left-right_gap(8.0))
     let bg = fill(mut v,q.ground)
-    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, style: bg, align: .Center, gap: if room < 150.0 { 2.0 } else if room < 200.0 { 4.0 } else { 8.0 }, pad: ui.Insets { left, right: 8.0 } }) { mut v => body(mut v,q,room) }
+    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, style: bg, align: .Center, gap: if room < 150.0 { 2.0 } else if room < 200.0 { 4.0 } else { 8.0 }, pad: ui.Insets { left, right: right_gap(8.0) } }) { mut v => body(mut v,q,room) }
     hairline(mut v,"under-bar",q)
 }
 

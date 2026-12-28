@@ -68,7 +68,7 @@ pub fn install(request: Request) -> Installation needs { std.sys.Fs, std.sys.Ran
 
 fn assemble(request: Request) -> Installation needs { std.sys.Fs, std.sys.Random, BundleSignature } fails { updater.Error, std.sys.IoError } {
     let dest = request.destination
-    if !std.path.is_abs(dest) { fail updater.refused("Provide an absolute path to a NEW scratch directory") }
+    if !host_path.is_abs(dest) { fail updater.refused("Provide an absolute path to a NEW scratch directory") }
     let p = platform(request.platform)?
     check_version(request.version)?
     if !(std.sys.Fs.lstat(request.binaries)?.kind is .Dir) { fail updater.refused("Expected a real binary directory") }

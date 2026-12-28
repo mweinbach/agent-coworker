@@ -37,7 +37,7 @@ fn State.file_notice(mut s: State, p: std.json.Value) {
     let is_gone = string(p,"kind") == "deleted"
     if path == s.root && string(version,"fingerprint").starts_with("rescan:") { s.outside.all = true; return }
     s.folder_changed(path)
-    if path != s.root { s.folder_changed(std.path.parent(path) ?? "") }
+    if path != s.root { s.folder_changed(host_path.parent(path) ?? "") }
     if !is_gone && s.shots_of_text.known.contains(path) { s.forget_shot(path); if s.text_open() { s.preview.text.break_anew() } }
     for open in s.open_files() {
         let is_inside = is_gone && std.path.is_under_in(std.path.host_flavor(),open,path)
@@ -105,7 +105,7 @@ fn State.outside_turn(mut s: State, now: u64) -> bool {
         if change.is_gone {
             let since = change.gone_at ?? now
             if now-since < GONE_MS { s.outside.files.insert(path.clone(),DiskChange { is_gone: true, gone_at: .Some(since) }); continue }
-            s.toast(Toast { key: "gone $path", title: "${std.path.file_name(path) ?? path} was moved or deleted", tone: .Warning,
+            s.toast(Toast { key: "gone $path", title: "${host_path.file_name(path) ?? path} was moved or deleted", tone: .Warning,
                 about: if s.file_edited() { "Your unsaved changes are still open here." } else { "The last version is still open here." } })
             is_changed = true
         } else if !s.look_again(path) { s.outside.files.insert(path.clone(),change) }

@@ -62,7 +62,7 @@ test "Remote Access draws a bounded offline QR that a native decoder reads as th
 }
 
 test "Remote Access drops an unused or hidden invitation on navigation, timeout and disconnect" {
-    provide { std.sys.Host, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, ui_desktop.Host.Memory } {
         let w = client.Worker.new()
         defer w.release()
         let s = State { link: .Open, screen: .Settings, settings: .Access }
@@ -83,7 +83,7 @@ test "Remote Access drops an unused or hidden invitation on navigation, timeout 
 }
 
 test "Remote Access inactive control cannot redirect an old invitation or authorize a stale change" {
-    provide { std.sys.Host, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, ui_desktop.Host.Memory } {
         let w = client.Worker.new()
         defer w.release()
         assert !w.manage(.Forget(""))

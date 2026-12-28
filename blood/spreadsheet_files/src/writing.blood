@@ -116,7 +116,7 @@ fn replace_file(path: str, data: [u8], source: std.sys.Stat) -> protocol.FileVer
     let tmp = write_beside(path, data, mode)?
     errdefer { let _ = config.removed(tmp) }
     if !is_in_place(path) { fail changed() }
-    if !FileTraits.keep(path, tmp) { return write_into(path, data, source, tmp)? }
+    if (std.os.target() is .Windows && source.nlink > 1) || !FileTraits.keep(path, tmp) { return write_into(path, data, source, tmp)? }
     let made = std.sys.Fs.lstat(tmp) catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
     check_writable(path)?
     // Last, so that as little time as possible is left for someone else.

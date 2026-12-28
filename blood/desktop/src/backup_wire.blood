@@ -66,7 +66,7 @@ fn backup_history(data: std.json.Value, root: str, nonce: str) -> Option<BackupH
     if !within_backup_limits(data) { return .None }
     let .Ok(reply) = try wire.decode<protocol.WorkspaceBackupsResult>(data) else { return .None }
     let event = reply.event
-    if event.workspace_path != root || !backup_text(root,4096) || !std.path.is_abs(root) { return .None }
+    if event.workspace_path != root || !backup_text(root,4096) || !host_path.is_abs(root) { return .None }
     if event.session_id is .Some(owner) && !backup_text(owner,512) { return .None }
     // The live launch nonce comes from std.sys.Random. No random service is
     // required in the pure reducer or synthetic scene renderer.

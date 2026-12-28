@@ -38,6 +38,7 @@ test "conversation source discovery uses only the explicit sandbox and rejects a
         let .ConversationImportSourcesList(list) = managed(home,.ConversationImportSourcesList(p.clone()))? else { assert false; return }
         assert list.sources[0].conversation_count == .Some(1)
         let alias = config.join(home.cwd,"other.jsonl")
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(path,alias)?
         assert (try managed(home,.ConversationImportSourcesList(p))).is_err()
     }

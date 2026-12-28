@@ -25,6 +25,8 @@ priv fn sees_files(cwd: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -
     false
 }
 
+fn with_slashes(path: str) -> str { if std.os.target() is .Windows { path.replace("\\","/") } else { path.clone() } }
+
 test "a watched workspace tells about files that are made, changed and deleted, but not about ignored folders" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-news")?
@@ -43,6 +45,7 @@ test "a watched workspace tells about files that are made, changed and deleted, 
             std.sys.write_text("$cwd/node_modules/deep/x.js","x") ?? {}
             std.sys.write_text("$cwd/docs/new.md","new") ?? {}
             std.sys.Fs.remove("$cwd/docs/old.md") ?? {}
+            let at = with_slashes(cwd)
             let (made,gone,folder,ignored) = (false,false,false,false)
             for _ in 0..60 {
                 rest(50)
@@ -50,11 +53,11 @@ test "a watched workspace tells about files that are made, changed and deleted, 
                 for n in notices {
                     match n {
                         .Changed { path, .. } => {
-                            if path == "$cwd/docs/new.md" { made = true }
-                            if path == "$cwd/docs" { folder = true }
-                            if path.contains("node_modules/") { ignored = true }
+                            if with_slashes(path) == "$at/docs/new.md" { made = true }
+                            if with_slashes(path) == "$at/docs" { folder = true }
+                            if with_slashes(path).contains("node_modules/") { ignored = true }
                         }
-                        .Deleted { path, .. } => if path == "$cwd/docs/old.md" { gone = true }
+                        .Deleted { path, .. } => if with_slashes(path) == "$at/docs/old.md" { gone = true }
                     }
                 }
                 if made && gone && folder { break }

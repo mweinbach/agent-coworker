@@ -2,7 +2,7 @@
 namespace harness
 
 /// The folders of the home that this server uses, also for a profile without a store.
-pub fn cowork_paths(home: Home) -> config.CoworkPaths { config.CoworkPaths.of_home(std.path.parent(home.root) ?? home.root.clone()) }
+pub fn cowork_paths(home: Home) -> config.CoworkPaths { config.CoworkPaths.of_home(host_path.parent(home.root) ?? home.root.clone()) }
 
 /// The catalog that belongs to this Cowork, or the newer one that the server has downloaded. Only a
 /// server that may download looks for that. This itself never uses the network.

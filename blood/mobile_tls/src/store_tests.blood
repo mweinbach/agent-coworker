@@ -21,10 +21,10 @@ test "listener remembers the private port, falls back on collision and isolates 
         let other = Listener.open(home.join("separate")?, 0)?
         defer other.close()
         assert other.pins.identity_pub != pins.identity_pub
-        assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700 }
         for file in [KEY_FILE, CERT_FILE, PORT_FILE, ".listener.lock"] {
             let st = std.sys.Fs.lstat(std.path.join(dir, file))?
-            assert st.kind is .File && st.mode & 0o777 == 0o600 && st.nlink == 1
+            assert st.kind is .File && (std.os.target() is .Windows || st.mode & 0o777 == 0o600) && st.nlink == 1
         }
     }
 }

@@ -149,7 +149,7 @@ pub fn discover(root: str, key: str) -> Programs needs { std.sys.Fs } fails { up
     let real_server = std.sys.Fs.resolve(server)?
     for program in [gui,cli.clone()] {
         let executable = std.sys.Fs.resolve(program)?
-        let dir = std.path.parent(executable) ?? fail updater.refused("Missing installed program directory")
+        let dir = host_path.parent(executable) ?? fail updater.refused("Missing installed program directory")
         if std.sys.Fs.resolve(updater.join(dir,"cowork-server${ext}"))? != real_server {
             fail updater.refused("No bundled server beside ${program}")
         }

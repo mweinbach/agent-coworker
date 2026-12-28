@@ -240,6 +240,8 @@ uint64_t cowork_shell_frame(uint64_t window, int64_t *out, size_t cap) {
     return 1;
 }
 
+void cowork_shell_clickable(uint64_t window, double wide, const double *at, size_t len) { (void)window; (void)wide; (void)at; (void)len; }
+
 uint64_t cowork_shell_place(uint64_t window, int64_t x, int64_t y, int64_t w, int64_t h, uint64_t maximized) {
     NSWindow *win = window_at(window);
     if (!win) return 0;

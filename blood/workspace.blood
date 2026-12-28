@@ -1,6 +1,7 @@
 Workspace {
     members: [
         "wire",
+        "host_path",
         "loose",
         "interop",
         "protocol",

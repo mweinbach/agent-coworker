@@ -175,7 +175,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         std.sys.Stdio.eprintln("Set COWORK_HOME_OVERRIDE to a separate development home.")
         return 2
     }
-    if raw_base.trim().is_empty() || !std.path.is_abs(raw_base) {
+    if raw_base.trim().is_empty() || !host_path.is_abs(raw_base) {
         std.sys.Stdio.eprintln("The data folder must be a full path, but COWORK_HOME_OVERRIDE is \"$raw_base\".")
         return 2
     }

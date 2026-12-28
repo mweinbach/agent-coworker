@@ -178,7 +178,9 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     }
     let base = config.canonicalize_physical(raw_base)
     let .Some(roots) = launch_roots(args, base) else {
-        std.sys.Stdio.eprintln("Use existing workspace folders and a separate development home.")
+        std.sys.Stdio.eprintln(if config.is_inside(config.canonicalize(args.cwd),base) {
+            "Cowork keeps its own data in this folder, so it can't work here. Go to a project folder, or name one with --dir."
+        } else { "Use existing workspace folders and a separate development home." })
         return 2
     }
     let token = env.get("COWORK_BROWSER_ACCESS_TOKEN") ?? ""

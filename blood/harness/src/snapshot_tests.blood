@@ -64,8 +64,14 @@ test "snapshot projects final tool items in order once, between the user prompt 
     let body = wire.encode<protocol.CoworkSnapshot>(s)
     assert !body.contains("private provider payload") && !body.contains("harnessTurns")
     let _ = wire.parse<protocol.CoworkSnapshot>(body)?
-    row.data.provider_state = .Some(.Null)
+    row.data.provider_state = .Some(loose.object([("harnessTurns",loose.text("damaged"))]))
     assert snapshot(row,7).is_none()
+    // A chat of the Rust app has no turns of this harness, but costs to show.
+    for state in [Option<std.json.Value>.None,.Some(loose.object([("responseId",loose.text("r"))]))] {
+        row.data.provider_state = state.clone()
+        let .Some(s) = snapshot(row,7) else { assert false; return }
+        assert s.session_id == row.session_id && s.message_count == 3 && s.feed.len() == 2
+    }
 }
 
 test "new turns use saved user items once while older turns retain the conversation fallback" {

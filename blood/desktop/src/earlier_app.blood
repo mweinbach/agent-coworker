@@ -94,7 +94,13 @@ fn State.bring_earlier(mut s: State) needs { std.sys.Fs, std.sys.Random } {
         if !s.persist_projects || s.projects.contains(path) || s.projects.len() >= MAX_PROJECTS { continue }
         if (try std.sys.Fs.stat(path)) is .Ok(info) && info.kind is .Dir { s.projects.push(path.clone()); s.earlier.projects += 1 }
     }
-    if s.setup.status == .Pending { for look in LOOKS { if look.id() == theme { s.act(.Set(.Theme(look))) } } }
+    // Not through `act`, which takes nothing but the guide itself before the first chat.
+    for look in LOOKS {
+        if s.setup.status != .Pending || look.id() != theme { continue }
+        s.pages.options.look = look
+        s.apply_look()
+        if look == .System { s.effects.push(.ReadLook) }
+    }
     if s.choosing_first_project { s.open_quick_home() } else { s.reconnect = true }
     s.effects.push(.Remember)
 }

@@ -109,7 +109,7 @@ priv const MAX_PROJECTION_ITEMS: u64 = 65_536
 /// It can also contain provider reasoning, raw tool results or media that should stay private.
 fn snapshot(row: storage.SessionRecord, tail: u64) -> Option<protocol.CoworkSnapshot> {
     if row.data.messages.len() + row.data.todos.len() > MAX_PROJECTION_ITEMS { return .None }
-    let .Some(raw) = row.data.provider_state else { return .None }
+    let raw = row.data.provider_state ?? .Null
     let size = raw.encode().len()
     if size > MAX_PROJECTION_BYTES { return .None }
     for message in row.data.messages {
@@ -120,7 +120,9 @@ fn snapshot(row: storage.SessionRecord, tail: u64) -> Option<protocol.CoworkSnap
         size += todo.encode().len()
         if size > MAX_PROJECTION_BYTES { return .None }
     }
-    let .Some(history) = turn_history(row.data) else { return .None }
+    // A chat of the Rust app has its conversation and its costs, but no turns of this harness before its next one.
+    let known: Option<TurnHistory> = if has_turns(row.data) { turn_history(row.data) } else { .Some(TurnHistory { turns: [], receipts: [] }) }
+    let .Some(history) = known else { return .None }
     let count = row.data.messages.len() + row.data.todos.len()
     for t in history.turns {
         count += t.items.len()

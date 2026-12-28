@@ -14,7 +14,6 @@ priv fn install_office(plugin: str, name: str, repo: str, bootstrap: Option<str>
 }
 
 test "old names, marketplace provenance and an explicit override of a shipped plugin" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("office-skills")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -52,7 +51,6 @@ test "old names, marketplace provenance and an explicit override of a shipped pl
 }
 
 test "our global and plugin runtime installs yield only to a usable built-in" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("old-office")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -81,7 +79,6 @@ test "our global and plugin runtime installs yield only to a usable built-in" {
 }
 
 test "do not replace a user's skill, marketplace fork or workspace installation" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("other-office")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -102,7 +99,6 @@ test "do not replace a user's skill, marketplace fork or workspace installation"
 }
 
 test "bundled workflow and memory depend on the turn, durable tasks stay out" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("builtin")?
         defer std.r#test.TempDir.close_quiet(move tmp)

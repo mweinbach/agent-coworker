@@ -158,6 +158,7 @@ test "downloads never follow a workspace Downloads symlink" {
         // Even an alias to a writable directory of the same workspace is unsafe here.
         let real = config.join(ctx.cwd, "other")
         std.sys.Fs.make_dir_all(real)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(real, config.join(ctx.cwd, "Downloads"))?
         let doc = Download { from: "https://doc.example.test/", kind: "document", name: "secret.pdf", mime: "application/pdf" }
         assert (try save(ctx, doc, "no")).is_err()

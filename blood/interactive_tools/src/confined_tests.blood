@@ -15,7 +15,6 @@ fn install(root: str, name: str, body: str) -> str needs { std.sys.Fs } fails { 
 }
 
 test "confined UTF-8 files enforce the same size cap as Rust" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("confined")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -37,7 +36,6 @@ test "confined UTF-8 files enforce the same size cap as Rust" {
 }
 
 test "the project has no route to an external instruction, a global directory link still works" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("confined")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -47,6 +45,7 @@ test "the project has no route to an external instruction, a global directory li
         let skills = config.join(root,"ws/skills")
         std.sys.Fs.make_dir_all(skills)?
         let alias = config.join(skills, "linked")
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(external,alias)?
         assert confine_skill_dir(skills, alias).is_none()
         assert (try read_skill_md_confined(alias, .Project)) is .Err(_)
@@ -72,7 +71,6 @@ test "the project has no route to an external instruction, a global directory li
 }
 
 test "inline and local icons from interactive.rs" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("icons")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -103,7 +101,6 @@ test "inline and local icons from interactive.rs" {
 }
 
 test "agent manifests prefer openai.yaml, skip bad files and links, keep only their own icons" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("agents")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -114,6 +111,7 @@ test "agent manifests prefer openai.yaml, skip bad files and links, keep only th
         let preferred = config.join(agents,"openai.yaml")
         put(external, "openai.yaml", "interface:\n  display_name: outside")?
         put(external, "icon.png", "elsewhere")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(external, agents)?
         assert read_skill_agent_interface_metadata(root).is_none()
         std.sys.Fs.remove(agents)?

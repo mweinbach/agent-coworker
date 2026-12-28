@@ -61,7 +61,7 @@ fn text_of(bytes: [u8]) -> Option<str> {
     .Some(code_pages.decode(bytes,.Windows1252))
 }
 
-fn file_extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension(path) ?? "") }
+fn file_extension(path: str) -> str { std.text.ascii_lower_str(host_path.extension(path) ?? "") }
 
 /// Puts what is being typed into the file. False if it is refused, and then it stays.
 fn State.flush_editor(mut s: State) -> bool { !s.sheet.is_open() || s.commit_typed() }

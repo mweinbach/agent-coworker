@@ -42,7 +42,7 @@ struct Browser {
 }
 
 fn allowed(root: str, path: str) -> bool {
-    if root == "" || !std.path.is_abs(root) || !std.path.is_abs(path) ||
+    if root == "" || !host_path.is_abs(root) || !host_path.is_abs(path) ||
         path.len() > 4096 || path.contains("\u{0}") { return false }
     let host = std.path.host_flavor()
     let clean = std.path.normalize_in(host,path)
@@ -75,7 +75,7 @@ fn State.can_read_files(mut s: State, quiet: bool) -> bool {
     false
 }
 
-priv fn State.full_path(s: State, path: str) -> str { if std.path.is_abs(path) { path.clone() } else { std.path.join(s.root,path) } }
+priv fn State.full_path(s: State, path: str) -> str { if host_path.is_abs(path) { path.clone() } else { host_path.join(s.root,path) } }
 
 fn State.open_file(mut s: State, path: str) {
     let full = s.full_path(path)
@@ -123,7 +123,7 @@ fn State.fetch_file(mut s: State, full: str) {
     s.pending.insert(id.clone(),Pending { method: "fs/preview", value: full.clone(), stamp: s.serial })
     s.effects.push(.File { id, path: "/cowork/fs/preview?path=$encoded&maxBytes=${most_bytes(full)+1}" })
     s.browser.stamp = s.serial
-    s.opening.name = std.path.file_name(full) ?? ""
+    s.opening.name = host_path.file_name(full) ?? ""
     s.browser.busy = true
 }
 
@@ -190,7 +190,7 @@ priv fn State.got_folder(mut s: State, q: Pending, status: u16, move body: Vec<u
         let name = string(items[i],"name")
         if name == "" || name == "." || name == ".." || name.len() > 512 { continue }
         let path = string(items[i],"path")
-        if path != std.path.join(q.value,name) || !allowed(s.root,path) || (std.path.file_name(path) ?? "") != name { continue }
+        if path != host_path.join(q.value,name) || !allowed(s.root,path) || (host_path.file_name(path) ?? "") != name { continue }
         entries.push(Entry { path, name, folder: get(items[i],"isDirectory").as_bool() ?? false, bytes: loose.count_at(items[i],"sizeBytes") ?? 0 })
     }
     if q.value == s.root { s.browser.folder = q.value.clone(); s.browser.items = move entries }
@@ -228,13 +228,13 @@ fn State.file_action(mut s: State, move action: FileAction) {
         .MakeCancel => s.stop_making()
         .Rename(path) => {
             s.browser.making = .None
-            s.rename.set(std.path.file_name(path) ?? "")
+            s.rename.set(host_path.file_name(path) ?? "")
             s.browser.rename_error = ""
             s.browser.renaming = move path
         }
         .RenameCancel => { s.browser.renaming = ""; s.browser.rename_error = "" }
         .RenameDone => {
-            let old = std.path.file_name(s.browser.renaming) ?? ""
+            let old = host_path.file_name(s.browser.renaming) ?? ""
             let name = s.rename.value.trim()
             s.browser.rename_error = name_problem(name)
             if s.browser.rename_error != "" { return }
@@ -250,6 +250,7 @@ fn name_problem(name: str) -> str {
     if name == "" { return "Entry name cannot be empty." }
     if name == "." || name == ".." || name.len() > 255 { return "Invalid entry name." }
     if name.contains("/") || name.contains("\\") || name.contains("\u{0}") { return "Name cannot contain path separators." }
+    if std.os.target() is .Windows && !host_path.windows_allows(name) { return "Windows doesn't allow this name." }
     ""
 }
 
@@ -269,7 +270,7 @@ fn State.file_renamed(mut s: State, old: str, new: str) {
         s.list_folder(to,true)
     }
     for path in mut s.attachments { if moved_path(path,old,new) is .Some(to) { path = to } }
-    s.list_folder(std.path.parent(old) ?? "",true)
+    s.list_folder(host_path.parent(old) ?? "",true)
 }
 
 priv fn State.open_file_renamed(mut s: State, old: str, new: str) {
@@ -288,7 +289,7 @@ priv fn moved_path(path: str, old: str, new: str) -> Option<str> {
 
 /// Does what changes the disk or shows the file elsewhere. Only paths below the project get here.
 fn State.rename_file(mut s: State, path: str, name: str) needs { std.sys.Fs } {
-    let to = std.path.join(std.path.parent(path) ?? "",name)
+    let to = host_path.join(host_path.parent(path) ?? "",name)
     if !allowed(s.root,path) || !allowed(s.root,to) || path == s.root { return }
     if s.is_saving() { s.error = "Finish saving before renaming."; return }
     if (try std.sys.Fs.lstat(to)) is .Ok(there) {
@@ -315,13 +316,13 @@ fn State.trash_file(mut s: State, path: str) needs { std.sys.Process } {
     if !allowed(s.root,path) || path == s.root { return }
     let ok = match std.os.target() {
         .MacOs => run_quietly("/usr/bin/trash",[path.clone()])
-        .Windows => false
+        .Windows => in_powershell("Add-Type -AssemblyName Microsoft.VisualBasic; $$p = ${powershell_text(path)}; if (Test-Path -LiteralPath $$p -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($$p,'OnlyErrorDialogs','SendToRecycleBin') } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($$p,'OnlyErrorDialogs','SendToRecycleBin') }")
         _ => run_quietly("gio",["trash","--",path.clone()])
     }
     if !ok { s.error = "Could not move it to the trash."; return }
     s.drop_file_tab(path)
-    s.list_folder(std.path.parent(path) ?? "",true)
-    s.toast(Toast { key: "trash", title: "Moved to Trash", about: std.path.file_name(path) ?? "" })
+    s.list_folder(host_path.parent(path) ?? "",true)
+    s.toast(Toast { key: "trash", title: "Moved to Trash", about: host_path.file_name(path) ?? "" })
 }
 
 /// The agent may have written the file, so one that could run asks first, unless the user is `sure`.
@@ -330,10 +331,28 @@ fn State.open_outside(mut s: State, path: str, sure: bool) needs { std.sys.Fs, s
     if !sure && may_run(path) { s.open_sheet(.Program(path.clone())); return }
     let ok = match std.os.target() {
         .MacOs => run_quietly("/usr/bin/open",["--",path.clone()])
-        .Windows => run_quietly("explorer.exe",[path.clone()])
+        // explorer.exe always says that it failed.
+        .Windows => in_powershell("Invoke-Item -LiteralPath ${powershell_text(path)}")
         _ => run_quietly("xdg-open",[path.clone()])
     }
     if !ok { s.error = "Could not open this file in another app." }
+}
+
+/// A text in quotes, in which nothing means anything to PowerShell.
+priv fn powershell_text(text: str) -> str {
+    // It takes the curly ones for quotes, too.
+    let out = text.clone()
+    for quote in ["'","\u{2018}","\u{2019}","\u{201a}","\u{201b}"] { out = out.replace(quote,"${quote}${quote}") }
+    "'${out}'"
+}
+
+/// Whether all of `script` worked.
+priv fn in_powershell(script: str) -> bool needs { std.sys.Process } {
+    run_quietly("powershell.exe",["-NoLogo","-NoProfile","-NonInteractive","-Command","$$ErrorActionPreference='Stop'; ${script}"])
+}
+
+test "a path is only a text in PowerShell" {
+    assert powershell_text("C:\\It's; $$(x) \u{2019}\u{201b}.txt") == "'C:\\It''s; $$(x) \u{2019}\u{2019}\u{201b}\u{201b}.txt'"
 }
 
 /// Whether opening `path` could run it. A link counts as what it leads to.
@@ -347,9 +366,9 @@ priv fn may_run(path: str) -> bool needs { std.sys.Fs } {
 
 /// By its ending, on any system. Windows leaves out dots and spaces at the end of a name.
 priv fn runs_by_name(path: str) -> bool {
-    let name: str = (std.path.file_name(path) ?? "").clone()
+    let name: str = (host_path.file_name(path) ?? "").clone()
     while name.ends_with(".") || name.ends_with(" ") { name = name[0..name.len()-1].clone() }
-    match std.text.ascii_lower_str(std.path.extension(name) ?? "") {
+    match std.text.ascii_lower_str(host_path.extension(name) ?? "") {
         "app" | "command" | "tool" | "terminal" | "workflow" | "action" | "scpt" | "scptd" | "applescript" | "osascript" | "pkg" | "mpkg" | "dmg" | "prefpane" | "mobileconfig"
         | "webloc" | "inetloc" | "fileloc" | "shortcut" | "exe" | "com" | "bat" | "cmd" | "msi" | "msix" | "msixbundle" | "appx" | "appxbundle" | "appinstaller" | "msp" | "mst"
         | "scr" | "pif" | "cpl" | "dll" | "ps1" | "psm1" | "ps1xml" | "psc1" | "vbs" | "vbe" | "vb" | "js" | "jse" | "ws" | "wsf" | "wsh" | "wsc" | "sct" | "hta" | "chm" | "hlp"
@@ -369,17 +388,17 @@ priv fn run_quietly(program: str, args: [str]) -> bool needs { std.sys.Process }
 }
 
 /// Opens an address in the browser. The ui package only does this on macOS and Windows.
-fn open_address(url: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
-    if std.os.target() == .Linux { run_quietly("xdg-open",[url.clone()]) } else { (try ui.desktop.open_url(url)).is_ok() }
+fn open_address(url: str) -> bool needs { std.sys.Process, ui_desktop.Host } {
+    if std.os.target() == .Linux { run_quietly("xdg-open",[url.clone()]) } else { (try ui_desktop.open_url(url)).is_ok() }
 }
 
 /// Shows a file in the file manager. Linux has no common way to select it, so there its folder opens.
-fn show_in_folder(path: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
-    if std.os.target() == .Linux { run_quietly("xdg-open",[std.path.parent(path) ?? path.clone()]) } else { (try ui.desktop.reveal_file(path)).is_ok() }
+fn show_in_folder(path: str) -> bool needs { std.sys.Process, ui_desktop.Host } {
+    if std.os.target() == .Linux { run_quietly("xdg-open",[host_path.parent(path) ?? path.clone()]) } else { (try ui_desktop.reveal_file(path)).is_ok() }
 }
 
-fn open_folder(path: str) -> bool needs { std.sys.Process, ui.desktop.Host } {
-    if std.os.target() == .Linux { run_quietly("xdg-open",[path.clone()]) } else { (try ui.desktop.reveal_file(path)).is_ok() }
+fn open_folder(path: str) -> bool needs { std.sys.Process, ui_desktop.Host } {
+    if std.os.target() == .Linux { run_quietly("xdg-open",[path.clone()]) } else { (try ui_desktop.reveal_file(path)).is_ok() }
 }
 
 /// What an alert is called for the system, before the time and the chat that it is about.
@@ -388,24 +407,24 @@ priv const ALERT: str = "chat:"
 priv const ALERT_WORDS: str = "A conversation needs your attention."
 
 /// Says that a chat needs the user. A newer alert of the same chat takes the place of the old one, which `posted` knows.
-fn post_alert(chat: str, mut posted: Map<str,str>) -> bool needs { std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+fn post_alert(chat: str, mut posted: Map<str,str>) -> bool needs { std.sys.Process, std.sys.Clock, ui_desktop.Host } {
     if std.os.target() == .Linux { return run_quietly("notify-send",["--app-name=Cowork","Cowork",ALERT_WORDS]) }
     send_alert(chat,mut posted)
 }
 
 /// Each alert has a name of its own. While Cowork is in front, macOS only lists one that has the name of an alert that
 /// it still lists, and doesn't show it.
-fn send_alert(chat: str, mut posted: Map<str,str>) -> bool needs { std.sys.Clock, ui.desktop.Host } {
-    if posted.remove(chat) is .Some(old) { let _ = try ui.desktop.dismiss_notification(old) }
+fn send_alert(chat: str, mut posted: Map<str,str>) -> bool needs { std.sys.Clock, ui_desktop.Host } {
+    if posted.remove(chat) is .Some(old) { let _ = try ui_desktop.dismiss_notification(old) }
     let name = "$ALERT${std.sys.Clock.wall().ns}:$chat"
-    if (try ui.desktop.notify(ui.desktop.Notification { title: "Cowork", body: ALERT_WORDS, identifier: .Some(name.clone()) })).is_err() { return false }
+    if (try ui_desktop.notify(ui_desktop.Notification { title: "Cowork", body: ALERT_WORDS, identifier: .Some(name.clone()) })).is_err() { return false }
     posted.insert(chat.clone(),name)
     true
 }
 
 /// The chat of an alert that the user clicked, which is "" for the one that Settings sends.
-fn clicked_alert() -> Option<str> needs { ui.desktop.Host } {
-    let .Some(name) = ui.desktop.poll_notification_click() ?? .None else { return .None }
+fn clicked_alert() -> Option<str> needs { ui_desktop.Host } {
+    let .Some(name) = ui_desktop.poll_notification_click() ?? .None else { return .None }
     if !name.starts_with(ALERT) { return .None }
     let after = name.find_from(":",ALERT.len()) catch { NotFound {} => return .None }
     .Some(name[after+1..name.len()].clone())
@@ -560,7 +579,7 @@ fn file_size(n: u64) -> str {
 
 /// The picture of a file and its colour, by its name.
 fn file_icon(path: str) -> (str,Hue) {
-    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+    match std.text.ascii_lower_str(host_path.extension(path) ?? "") {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "heic" | "heif" | "avif" => ("type-image",.Accent)
         "svg" | "ai" | "eps" | "fig" => ("type-drawing",.Accent)
         "pdf" => ("type-pdf",.Bad)

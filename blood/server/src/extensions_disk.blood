@@ -13,13 +13,23 @@ fn extension_leaf(raw: str) -> str fails { protocol.Fault } {
 
 priv fn ext_unsafe() -> protocol.Fault { extension_error("Extension directory changed or is linked.") }
 
+/// `access` always says no on Windows.
+fn has_entry(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+    (try dir.fstatat(name,std.os.AT_SYMLINK_NOFOLLOW)).is_ok()
+}
+
+/// Gives an entry of the folder `dir`, which is at `base`, a new name there.
+fn renamed_entry(dir: std.os.DirFd, base: str, from: str, to: str) -> bool needs { ExtensionIo } {
+    if std.os.target() is .Windows { return (try tool_files.move_to_new_name(config.join(base,from),config.join(base,to))) is .Ok(moved) && moved }
+    (try dir.rename_at_bytes(std.bytes.of_str(from),dir,std.bytes.of_str(to))).is_ok()
+}
+
 fn extension_folder(path: str, create: bool) -> std.os.DirFd from {} needs { std.os.Libc, std.sys.Fs } fails { protocol.Fault } {
-    if std.os.target() is .Windows || path.len() > 4096 || !path.starts_with("/") || config.absolute(path) != path { fail ext_unsafe() }
-    let dir = std.os.DirFd.open_dir_nofollow("/") catch { _ => fail ext_unsafe() }
-    for part in path.split("/") {
-        if part.is_empty() { continue }
+    if path.len() > 4096 || !host_path.is_abs(path) || config.absolute(path) != path { fail ext_unsafe() }
+    let dir = std.os.DirFd.open_dir_nofollow(host_path.root(path)) catch { _ => fail ext_unsafe() }
+    for part in host_path.names(path) {
         let next = try {
-            if create && !dir.access_bytes(std.bytes.of_str(part),0) {
+            if create && !has_entry(dir,part) {
                 dir.mkdir_at_bytes(std.bytes.of_str(part), config.PRIVATE_DIR_MODE)?
             }
             dir.open_dir_at_nofollow(part)?
@@ -55,7 +65,12 @@ fn move_installation(root: str, into: str) needs { ExtensionIo } fails { protoco
     defer std.os.DirFd.close_quiet(move dir)
     let target = extension_folder(into,true)?
     defer std.os.DirFd.close_quiet(move target)
-    if !extension_dir(root) || target.access_bytes(std.bytes.of_str(leaf), 0) { fail extension_error("The destination already exists or the source changed.") }
+    if !extension_dir(root) || has_entry(target,leaf) { fail extension_error("The destination already exists or the source changed.") }
+    if std.os.target() is .Windows {
+        let moved = tool_files.move_to_new_name(root,config.join(into,leaf)) catch { _ => fail extension_error("Could not move the installation.") }
+        if !moved { fail extension_error("The destination already exists or the source changed.") }
+        return
+    }
     dir.rename_at_bytes(std.bytes.of_str(leaf),target,std.bytes.of_str(leaf)) catch { _ => fail extension_error("Could not move the installation.") }
 }
 

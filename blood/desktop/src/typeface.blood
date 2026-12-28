@@ -26,7 +26,7 @@ fn typeface_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 fn keep_file(mut paths: Vec<str>, dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } {
-    let path = std.path.join(dir,name)
+    let path = host_path.join(dir,name)
     let held = try std.sys.Fs.read_regular_bounded_nofollow(path,bytes.len())
     let same = if held is .Ok(found) { found.view_of() == bytes } else { false }
     if !same && (try std.sys.Fs.write_atomic(path,bytes)).is_err() { return }
@@ -37,7 +37,7 @@ fn keep_file(mut paths: Vec<str>, dir: str, name: str, bytes: [u8]) needs { std.
 fn interface_fonts(home: str) -> ui.app.FontSet needs { std.sys.Fs } {
     let fonts = ui.app.FontSet.new()
     fonts.add(FACE_DISPLAY,display_font())
-    let files = typeface_files(std.path.join(home,"fonts"))
+    let files = typeface_files(host_path.join(home,"fonts"))
     for i in 0..files.len() { fonts.add(FACE_INTER+i.to_u8(),files[i]) }
     fonts
 }

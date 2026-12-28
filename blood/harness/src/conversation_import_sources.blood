@@ -69,8 +69,9 @@ priv fn default_roots(home: Home, kind: protocol.ConversationSource) -> Vec<str>
 /// Apply the same rule during traversal and to a rollout path obtained from a
 /// database. Selecting a parent must never grant access to a private child.
 fn import_candidate(root: str, path: str) -> bool {
-    if path.len() > 4096 || path.contains("\0") || path.contains("\\") || !path.starts_with("${root}/") { return false }
-    let parts = path[root.len()+1..path.len()].clone().split("/")
+    if path.len() > 4096 || path.contains("\0") || !std.path.is_under_in(std.path.host_flavor(),path,root) { return false }
+    let parts = host_path.names(path)
+    parts = parts.slice(host_path.names(root).len(),parts.len())
     if parts.is_empty() || parts.len() > 48 { return false }
     for part in parts {
         if !managed_leaf(part) { return false }
@@ -199,7 +200,7 @@ fn scan_conversations(home: Home, p: ImportSelection) -> ConversationScan needs 
         if s.path is .Some(path) { scan_one(home,mut scan,s.source,path,p.archived)? }
         else {
             for path in default_roots(home,s.source) {
-                if !p.archived && path.ends_with("/archived_sessions") { continue }
+                if !p.archived && (try host_path.file_name(path)) is .Ok(name) && name == "archived_sessions" { continue }
                 scan_one(home,mut scan,s.source,path,p.archived)?
             }
         }

@@ -24,15 +24,24 @@ struct Attachments {
 }
 
 fn attachment_name(root: str, path: str) -> Option<str> {
-    if !allowed(root,path) || path == root || path.contains("\\") || path.contains("://") { return .None }
-    let .Ok(name) = try std.path.file_name(path) else { return .None }
+    if !allowed(root,path) || path == root || (path.contains("\\") && !(std.os.target() is .Windows)) || path.contains("://") { return .None }
+    let .Ok(name) = try host_path.file_name(path) else { return .None }
+    if has_plain_line(path) { attachable(name) } else { .None }
+}
+
+fn attachable(name: str) -> Option<str> {
     if name.len() > 180 || name.trim() != name || name.starts_with(".") || name.ends_with(".")
-        || name.contains(":") || name.contains("[") || name.contains("]") { return .None }
+        || name.contains(":") || name.contains("[") || name.contains("]") || !has_plain_line(name) { return .None }
+    .Some(name.clone())
+}
+
+/// Whether nothing in a path hides, turns or breaks its line.
+priv fn has_plain_line(path: str) -> bool {
     for c in path.chars() {
         if c < 32 || (c >= 127 && c <= 159) || c is 0x2028 | 0x2029 || (c >= 0x202a && c <= 0x202e)
-            || (c >= 0x2066 && c <= 0x2069) { return .None }
+            || (c >= 0x2066 && c <= 0x2069) { return false }
     }
-    .Some(name)
+    true
 }
 
 /// The HTTP route always returns opaque octets. Do not accept a MIME string,
@@ -217,7 +226,7 @@ fn State.attachment_read(mut s: State, p: Pending, status: u16, body: [u8]) {
 /// The session publisher always creates a new UUID-prefixed basename. A
 /// pre-existing sibling under uploads/ is not an acceptable receipt.
 priv fn staged_copy(path: str, name: str) -> bool {
-    let base = std.path.file_name(path) ?? return false
+    let base = host_path.file_name(path) ?? return false
     if base.len() != 37 + name.len() || !base.ends_with("-$name") { return false }
     for i in 0..36 {
         let b = base.byte(i)
@@ -232,11 +241,11 @@ fn State.attachment_uploaded(mut s: State, p: Pending, event: std.json.Value) {
     let file = s.sending_files[s.upload.parts.len()]
     let .Some(name) = attached_name(s.root,file) else { s.error = "Choose a file from this project."; return }
     let path = string(event,"path")
-    let dir = std.path.join(s.root,"uploads")
+    let dir = host_path.join(s.root,"uploads")
     // An upload result authorizes only its freshly published workspace copy.
     // Never fetch the path supplied in an event.
     if string(event,"type") != "file_uploaded" || string(event,"filename") != name
-        || !allowed(s.root,path) || (std.path.parent(path) ?? "") != dir
+        || !allowed(s.root,path) || (host_path.parent(path) ?? "") != dir
         || !staged_copy(path,name) {
         s.error = "The project could not confirm the staged attachment. Try again."
         return
@@ -251,7 +260,7 @@ fn attachment_note(text: str, files: [str]) -> str {
     let body = text.clone()
     for file in files {
         if !body.is_empty() { body.push("\n") }
-        let name = std.path.file_name(file) ?? "File"
+        let name = host_path.file_name(file) ?? "File"
         body.push("[Attached: $name]")
     }
     move body

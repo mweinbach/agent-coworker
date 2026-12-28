@@ -47,7 +47,7 @@ test "model preferences: compaction and on or off don't touch each other" {
         set_model_compaction(paths, .Google, pro, .Auto)?
         assert read_model_preferences(paths)?.providers.get("google")?[0].enabled == .None
         assert saved_compaction(paths.root, .Google, pro) == .Auto
-        assert std.sys.Fs.lstat(model_preferences_path(paths.root))?.mode & 0o777 == 0o600
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(model_preferences_path(paths.root))?.mode & 0o777 == 0o600 }
 
         set_models_enabled(paths, .Google, [protocol.ModelToggle { id: pro.clone(), enabled: false }])?
         let both = read_model_preferences(paths)?

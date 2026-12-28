@@ -41,7 +41,7 @@ priv fn names_joined(first: Vec<str>, rest: Vec<str>) -> Vec<str> {
 
 /// The name of a file that the server saved. It puts a random id before a name that may be there already.
 priv fn saved_name(path: str) -> str {
-    let name = std.path.file_name(std.text.replace(path,"\\","/")) ?? "File"
+    let name = host_path.file_name(std.text.replace(path,"\\","/")) ?? "File"
     if name.len() > 37 && staged_copy("/$name",name[37..].clone()) { name[37..].clone() } else { name }
 }
 
@@ -227,7 +227,7 @@ priv fn cut_name(mut v: ui.View<Msg>, whole: str, room: f32) -> str {
     let face = font(13.0,2)
     let name = shorten(whole,120)
     if v.measure_text(name,face) <= room { return name }
-    let ext = std.path.extension(name) ?? ""
+    let ext = host_path.extension(name) ?? ""
     if ext == "" || ext.len() > 8 { return name }
     let to = name.len()-ext.len()-1
     while to > 0 && v.measure_text("${name[..to]}….$ext",face) > room { to = name.floor_char_boundary(to-1) }
@@ -256,7 +256,7 @@ priv fn file_tile(s: State, mut v: ui.View<Msg>, p: Paint, name: str, path: str)
 }
 
 fn file_kind(name: str) -> str {
-    let ext = std.text.ascii_lower_str(std.path.extension(name) ?? "")
+    let ext = std.text.ascii_lower_str(host_path.extension(name) ?? "")
     if ext == "csv" { return "CSV spreadsheet" }
     match file_icon(name).0 {
         "type-image" | "type-drawing" => "Image attachment"

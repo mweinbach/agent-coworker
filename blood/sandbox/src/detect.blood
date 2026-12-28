@@ -22,7 +22,7 @@ priv fn find_backend(env: std.sys.EnvMap) -> sandbox_core.Backend needs { std.sy
             .Missing { warning: "bubblewrap (bwrap) is installed but unusable here (unprivileged user namespaces are likely disabled by kernel.apparmor_restrict_unprivileged_userns or similar) — commands run unsandboxed." }
         }
         // Microsoft's sandbox is a Rust crate, so it needs a small program of its own that we don't have yet.
-        .Windows => .Missing { warning: "Windows ProcessContainer (MXC/PSEC) sandbox is unavailable — commands run unsandboxed." }
+        .Windows => .Missing { warning: "Cowork has no sandbox for Windows yet — commands run unsandboxed." }
         _ => .Missing { warning: "No OS sandbox backend for platform \"${config.host_platform()}\" — commands run unsandboxed." }
     }
 }

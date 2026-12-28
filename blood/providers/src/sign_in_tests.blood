@@ -419,6 +419,7 @@ test "whom we don't ask" {
 
         // A repository can't bring its own login, not even behind a link.
         std.sys.Fs.make_dir_all("${p.d.path}/work/in")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${p.d.path}/work/in", "${p.d.path}/link")?
         for name in ["work/in", "link"] {
             let theirs = env.clone()
@@ -624,6 +625,7 @@ test "disconnecting a provider" {
         // This one leads elsewhere, and what is there isn't ours to change.
         std.sys.Fs.remove("${works[1]}/.cowork/config.json")?
         std.sys.write_text("${dir.path()}/else.json", mine)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${dir.path()}/else.json", "${works[1]}/.cowork/config.json")?
         // And this one can't be read.
         std.sys.write_text("${works[2]}/.cowork/config.json", "{")?

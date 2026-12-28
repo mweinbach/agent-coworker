@@ -4,6 +4,7 @@ Package {
     src: "src"
     caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler, .Process]
     deps: [
+        Dep { name: "host_path" }
         Dep { name: "agent_tools", caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler, .Process], allow_ffi: true }
         Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }

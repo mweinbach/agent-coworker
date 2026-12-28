@@ -240,7 +240,7 @@ priv fn claude_line(mut chat: ImportChat, record: std.json.Value) fails { protoc
 
 fn parse_rollout(source: protocol.ConversationSource, path: str, raw: str, seed: Option<ImportIndexRow>)
     -> Option<ImportChat> fails { protocol.Fault } {
-    let name = std.path.file_name(path) catch { NotFound => fail invalid("Missing transcript file name.") }
+    let name = host_path.file_name(path) catch { NotFound => fail invalid("Missing transcript file name.") }
     if !name.ends_with(".jsonl") { return .None }
     let is_claude = source == .ClaudeCode
     let fallback = if is_claude { name[0..name.len()-6].clone() } else { name.clone() }

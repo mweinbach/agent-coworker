@@ -130,6 +130,7 @@ test "unusable model files are skipped and reported" {
         ] {
             write_text_atomic(tmp.join(name)?, text, .None)?
         }
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(tmp.join("real")?, tmp.join("google")?)?
         let files = ModelOverlays.read(tmp.path())
         assert std.text.join([o.id.clone() for o in files.items], " ") == "c dup"

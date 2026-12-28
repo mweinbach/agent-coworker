@@ -20,7 +20,8 @@
 /// - [[PrivateRoot]] is for internally named artifacts only. Callers own their separate authorization.
 ///   Spill files also use private staging and atomic publication. Deprecated tasks are omitted.
 ///
-/// Platform limits: macOS and Linux. Linux needs /proc/self/fd. These call installed system libraries
-/// directly from Blood. Windows builds but refuses operations that require verified handle names,
-/// descriptor-relative publication, or exact ACL transfer. No permission-dropping or in-place fallback.
+/// Linux needs /proc/self/fd. These call installed system libraries directly from Blood. No permission-dropping
+/// or in-place fallback. Windows differs in two ways (windows.blood): a replacement goes through ReplaceFileW, which
+/// keeps the old file's access list and streams, and that call and MoveFileExW take whole names. We ask the open
+/// folder for its name right before.
 namespace tool_files

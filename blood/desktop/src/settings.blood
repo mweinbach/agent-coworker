@@ -21,7 +21,7 @@ priv fn settings_body(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
     let page = s.settings_page()
     v.col("page",ui.Box { h: .Fill }) { mut v =>
         v.row("title-bar",ui.Box { h: .Fixed { pt: BAR }, gap: 8.0, align: .Center,
-            pad: ui.Insets { left: if compact { 12.0+controls_gap(12.0) } else { 12.0 }, right: 12.0 } }) { mut v =>
+            pad: ui.Insets { left: if compact { 12.0+controls_gap(12.0) } else { 12.0 }, right: right_gap(12.0) } }) { mut v =>
             if compact { glyph(mut v,p,"list","panel-left","Show settings list",false,.Set(.List(true))) }
             caption(mut v,"title",section_title(page),p.text,15.0,1,true)
             v.describe_heading()

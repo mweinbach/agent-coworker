@@ -5,6 +5,7 @@ Package {
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "host_path" }
         Dep { name: "model_pictures" }
         Dep { name: "pdf", source: .Blood }
         Dep { name: "pdf_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
@@ -51,7 +52,7 @@ Package {
         Dep { name: "client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
-        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui_desktop", allow_ffi: true }
         Dep { name: "markdown" }
         Dep { name: "native_shell", allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
@@ -60,4 +61,6 @@ Package {
         Dep { name: "wire" }
         Dep { name: "loose" }
     ]
+    // Without it Windows opens a console window beside the app.
+    ffi: Ffi { windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }
 }

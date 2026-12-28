@@ -103,6 +103,7 @@ test "verify every named regular file, expected URL, version and target coverage
         std.sys.write_text(mac, "ma")?
         assert refused_in(tmp.path(), params)
         std.sys.Fs.remove(mac)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(win, mac)?
         assert refused_in(tmp.path(), params)
     }

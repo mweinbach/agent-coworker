@@ -1,7 +1,10 @@
 /* Schannel's native descriptors for windows_tls.blood. No sockets or retained buffer pointers. */
 #define WIN32_LEAN_AND_MEAN
 #define SECURITY_WIN32
+/* Without this, schannel.h leaves SCH_CREDENTIALS out. That needs UNICODE_STRING of subauth.h. */
+#define SCHANNEL_USE_BLACKLISTS
 #include <windows.h>
+#include <subauth.h>
 #include <security.h>
 #include <schannel.h>
 #include <stdint.h>

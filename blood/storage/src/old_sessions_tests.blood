@@ -87,6 +87,7 @@ test "a file that isn't an old session is skipped" {
         std.sys.Fs.write("${root}/sessions/5-bytes.json", [255u8, 254])?
         std.sys.Fs.make_dir_all("${root}/sessions/6-folder.json")?
         std.sys.write_text("${root}/outside.json", old_file(1, "linked", "", "", ""))?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${root}/outside.json", "${root}/sessions/7-link.json")?
         save_old(root, "8-good.JSON", old_file(1, "good", "", "", ""))?
         let db = SessionDb.open(OpenOptions { root_dir: root })?

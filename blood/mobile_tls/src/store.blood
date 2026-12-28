@@ -6,17 +6,21 @@ priv const CERT_FILE: str = "tls-cert.pem"
 priv const KEY_FILE: str = "tls-key.pem"
 priv const PORT_FILE: str = "listener.json"
 
+/// Whether someone other than the owner may do one of `bits`. Windows has access lists instead: what we make in the user's
+/// profile is for that user, the system and its administrators.
+fn is_open_to_others(st: std.sys.Stat, bits: u16) -> bool { !(std.os.target() is .Windows) && st.mode & bits != 0 }
+
 fn private_store(root: str) -> str needs { std.sys.Fs } fails { Error } {
     let os = std.path.OsPath.from_str(root)
     if !os.is_absolute() || root.contains("\0") || os.file_name().is_none() ||
        std.path.normalize_in(std.path.host_flavor(), root) != root { fail .InvalidHome }
-    let dir = std.path.join(root, "mobile-pairing")
+    let dir = host_path.join(root, "mobile-pairing")
     try {
         for path in [root.clone(), dir.clone()] {
             std.sys.Fs.create_dir_mode(path, 0o700) catch { e => if !(e.kind is .Exists) { fail e } }
             let st = std.sys.Fs.lstat(path)?
-            if !(st.kind is .Dir) || (st.mode & 0o022) != 0 { fail Error.InvalidHome }
-            if path == dir && st.mode & 0o077 != 0 { fail Error.InvalidHome }
+            if !(st.kind is .Dir) || is_open_to_others(st, 0o022) { fail Error.InvalidHome }
+            if path == dir && is_open_to_others(st, 0o077) { fail Error.InvalidHome }
         }
     } catch { std.sys.IoError { .. } => fail .Storage, e => fail e }
     dir
@@ -25,11 +29,11 @@ fn private_store(root: str) -> str needs { std.sys.Fs } fails { Error } {
 /// Serialize the PEM pair and selected port across concurrent starts. The kernel releases this
 /// lock on close or crash. Never remove the file from underneath another initializer.
 fn lock_store(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
-    let path = std.path.OsPath.from_str(std.path.join(dir, ".listener.lock"))
+    let path = std.path.OsPath.from_str(host_path.join(dir, ".listener.lock"))
     let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 0o600) catch { _ => fail .Storage }
     errdefer std.sys.Fs.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail .Storage }
-    if !(stat.kind is .File) || stat.nlink != 1 || stat.mode & 0o077 != 0 { fail .Storage }
+    if !(stat.kind is .File) || stat.nlink != 1 || is_open_to_others(stat, 0o077) { fail .Storage }
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Storage }
     move fd
 }
@@ -37,20 +41,20 @@ fn lock_store(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
 /// A missing file can be initialized. Links, pipes, shared inodes and insecure permissions
 /// are errors even during explicit rotation and port selection.
 fn saved(dir: str, name: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
-    let path = std.path.join(dir, name)
+    let path = host_path.join(dir, name)
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
         e => if e.kind is .NotFound { return std.bytes.Bytes.new() } else { fail .Storage }
     }
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .Storage }
-    if !(st.kind is .File) || st.nlink != 1 || st.mode & 0o077 != 0 { fail .Storage }
+    if !(st.kind is .File) || st.nlink != 1 || is_open_to_others(st, 0o077) { fail .Storage }
     std.sys.Fs.read_regular_bounded_fd(fd, limit) catch { _ => fail .Storage }
 }
 
 /// A key never has even a temporary world-readable name. Don't convert its PEM to text.
 fn store(dir: str, name: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
     let (pid, nonce) = std.sys.Fs.temp_seed(name)
-    let tmp = std.path.join(dir, ".${name}.${pid}.${nonce}.tmp")
+    let tmp = host_path.join(dir, ".${name}.${pid}.${nonce}.tmp")
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600) catch { _ => fail .Storage }
     errdefer { let _ = try std.sys.Fs.remove(tmp) }
     let wrote = try {
@@ -62,7 +66,7 @@ fn store(dir: str, name: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
         fail .Storage
     }
     std.sys.Fs.close(move fd) catch { _ => fail .Storage }
-    std.sys.Fs.rename(tmp, std.path.join(dir, name)) catch { _ => fail .Storage }
+    std.sys.Fs.rename(tmp, host_path.join(dir, name)) catch { _ => fail .Storage }
 }
 
 @derive(std.Json, Copy)

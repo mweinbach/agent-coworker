@@ -18,7 +18,7 @@ test "agent and thread services are real turn-bound hosts and read only local ro
             assert agent_tools.AgentControl.call(agent).is_err()
             assert agent_tools.ThreadControl.call(second,.Read,fields).is_err()
             let summary = host_op(caller,.Projects,loose.object([]))
-            assert summary.encode().contains(home.cwd) && !summary.encode().contains("auth")
+            assert summary.encode().contains(loose.text(home.cwd).encode()) && !summary.encode().contains("auth")
             assert !host_op(caller,.Read,fields).is_null()
             assert host_op(caller,.Read,loose.object([("threadId",loose.text(second)), ("cursor",loose.text("%%%%"))])).is_null()
             assert host_op(caller,.Create,loose.object([("cwd",loose.text("/another")),("prompt",loose.text("text"))])).is_null()

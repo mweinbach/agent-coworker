@@ -241,9 +241,11 @@ test "composer enters known slash commands locally and reconnects only a selecte
 }
 
 test "New chat keeps a pending landing draft, while folder changes isolate text and attachments" {
+    // The folders of the sample are ones of a Mac.
+    if std.os.windows() { return }
     let s = fixture("default")
     let root = s.root.clone()
-    let note = std.path.join(root,"notes.md")
+    let note = host_path.join(root,"notes.md")
     s.act(.Compose("Keep the heading\n\nSecond line"))
     s.act(.Attached(note.clone()))
     s.act(.New)

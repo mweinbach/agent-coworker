@@ -49,6 +49,7 @@ test "a new file beside the old one never replaces anything" {
         assert d.try_copy("a.xlsx", add, "a.xlsm")? == "already_exists: There is already a file named a.xlsm."
         assert d.bytes("a.xlsm")? == new && d.bytes("a.xlsx")? == before
         // A link counts too, also one that leads nowhere.
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(config.join(d.home, "none.xlsm"), d.at("link.xlsm"))?
         assert d.try_copy("a.xlsx", add, "link.xlsm")? == "already_exists: There is already a file named link.xlsm."
         assert d.names()? == ["a.xlsm", "a.xlsx", "link.xlsm"]

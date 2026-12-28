@@ -1,0 +1,290 @@
+/// Real commands in the sandbox of Windows 11.
+namespace sandbox_live
+
+priv struct Rig { dir: str, ws: str, home: str, outside: str, temp: str, env: std.sys.EnvMap }
+
+/// Says yes to a worktree.
+priv layer Yes: tool_core.Host {
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { false }
+    fn approve(_a: tool_core.Approval) -> bool { true }
+    fn approve_file(_path: str, _reason: Option<str>) -> bool { false }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("No questions") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+@derive(Copy)
+priv struct Looked { good: u64 = 0, bad: u64 = 0 }
+
+priv fn Looked.that(mut l: Looked, what: str, is_so: bool, seen: str) needs { std.sys.Stdio } {
+    if is_so { l.good += 1 } else { l.bad += 1 }
+    std.sys.Stdio.eprintln(if is_so { "ok    ${what}" } else { "WRONG ${what}\n      ${seen}" })
+}
+
+priv fn Looked.told(mut l: Looked, what: str, r: sandbox.Outcome, stdout: str) needs { std.sys.Stdio } {
+    l.that(what, r.stdout.replace("\r", "").trim() == stdout, show(r))
+}
+
+priv fn show(r: sandbox.Outcome) -> str { "${r.exit_code} ${std.text.show(r.trouble)} ${r.sandbox} [${r.stdout.trim()}] [${r.stderr.trim()}]" }
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.os.Errno, runtimes.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sandbox.SandboxSys } {
+        let env = std.sys.Env.snapshot()
+        provide { sandbox.KeptSandboxState(env) } {
+            let l = Looked {}
+            let here = sandbox.SandboxState.backend()
+            if !(here is .Windows) {
+                std.sys.Stdio.eprintln("no sandbox: ${std.text.show(here)}")
+                return 3
+            }
+            let r = Rig.new(env)?
+            defer { std.sys.Fs.remove_tree(r.dir) ?? () }
+            files(mut l, r)?
+            protected(mut l, r)?
+            secrets(mut l, r)?
+            around(mut l, r)?
+            limits(mut l, r)?
+            network(mut l, r)?
+            wide(mut l, r)?
+            tools(mut l, r)?
+            worktrees(mut l, r)?
+            std.sys.Stdio.eprintln("${l.good} as expected, ${l.bad} not")
+            if l.bad == 0 { 0 } else { 1 }
+        }
+    }
+}
+
+/// In the user's folder for local data, because the sandbox gives commands a folder in the one for temporary files.
+priv fn Rig.new(env: std.sys.EnvMap) -> Rig needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let base = config.canonicalize(env.get("LOCALAPPDATA") ?? "")
+    let dir = "${base}\\cowork-live-${std.enc.hex_str(std.sys.Random.bytes(6)?)}"
+    let r = Rig { ws: "${dir}\\ws", home: "${dir}\\home", outside: "${dir}\\outside", temp: "${dir}\\temp", env: env.clone(), dir }
+    for d in ["${r.ws}\\src", "${r.ws}\\.git\\hooks", "${r.ws}\\.cowork\\auth", "${r.ws}\\pack\\lib\\.git", "${r.home}\\.ssh", "${r.home}\\.cowork\\auth", "${r.home}\\.cowork\\skills\\a", "${r.home}\\.cowork\\chats\\one", "${r.home}\\.cowork\\chats\\two", r.outside.clone(), r.temp.clone()] {
+        std.sys.Fs.make_dir_all(d)?
+    }
+    for f in ["${r.ws}\\.git\\HEAD", "${r.ws}\\.cowork\\auth\\key", "${r.ws}\\pack\\lib\\.git\\config", "${r.home}\\.ssh\\id", "${r.home}\\.cowork\\auth\\key", "${r.home}\\.cowork\\sessions.db", "${r.home}\\note", "${r.outside}\\o"] {
+        std.sys.write_text(f, "secret")?
+    }
+    std.sys.write_text("${r.home}\\.cowork\\skills\\a\\SKILL.md", "skill")?
+    r
+}
+
+priv fn Rig.scope(r: Rig) -> sandbox.Scope { sandbox.Scope { settings: config.Sandbox { network: false }, cwd: r.ws.clone() } }
+
+priv fn Rig.request(r: Rig, scope: sandbox.Scope, script: str) -> sandbox.Request needs { std.sys.Fs } fails { std.Malformed } {
+    let env = r.env.clone().set("USERPROFILE", r.home)?.set("HOME", r.home)?
+    sandbox.Request {
+        command: sandbox_core.Command { file: "${r.system()}\\cmd.exe", args: ["/d", "/s", "/c", script.clone()] }, policy: scope.policy(), how: scope.strictness(),
+        cwd: scope.cwd.clone(), hide: sandbox.credential_paths(env, scope.cwd, .None), own_folders: ["${r.home}\\.cowork"], env, timeout_ns: 60_000_000_000,
+    }
+}
+
+priv fn Rig.system(r: Rig) -> str { config.join(r.env.get("SystemRoot") ?? r"C:\Windows", "System32") }
+
+/// `cmd` reads its command as it is, so these scripts have no quotes and no spaces in paths.
+priv fn Rig.sh(r: Rig, scope: sandbox.Scope, script: str) -> sandbox.Outcome
+    needs { sandbox.SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.Malformed } { sandbox.run(r.request(scope, script)?, false) }
+
+priv fn names_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.join([e.name.clone() for e in std.sys.Fs.list(dir)?], " ") }
+
+priv bundle Commands = { sandbox.SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+
+priv fn files(mut l: Looked, r: Rig) needs { Commands } fails { std.sys.IoError, std.Malformed } {
+    let ok = r.sh(r.scope(), r"echo ok>src\a&type src\a&echo x>%TEMP%\t&type %TEMP%\t")?
+    l.told("writes in the workspace and to temporary files", ok, "ok\nx")
+    l.that("says which sandbox", ok.sandbox == "windows-sandbox" && !ok.unsandboxed && ok.denied is .None && ok.exit_code == 0, show(ok))
+    for path in [r"..\outside\x", r".git\hooks\pre-commit", r".cowork\x.json", r"pack\lib\.git\new", r"..\home\x", r"..\x"] {
+        let no = r.sh(r.scope(), "echo x>${path}")?
+        l.that("can't write ${path}", no.exit_code != 0 && !std.sys.Fs.exists("${r.ws}\\${path}")? && no.denied is .Some(.Write | .ProtectedFolder), "${show(no)} ${std.text.show(no.denied)}")
+    }
+    l.told("can't read outside", r.sh(r.scope(), r"type ..\outside\o&dir /b ..\outside&type ..\home\note")?, "")
+    let looks = r.scope()
+    looks.settings.mode = .ReadOnly
+    l.told("read-only reads but doesn't write", r.sh(looks, r"echo no>src\b&echo no>%TEMP%\b&dir /b src")?, "a")
+    let explorer = r.scope()
+    explorer.only_looks = true
+    l.told("an agent that looks has only temporary files", r.sh(explorer, r"echo no>src\b&echo t>%TEMP%\b&type %TEMP%\b&dir /b src")?, "t\na")
+    let child = r.scope()
+    child.targets = ["src/", "docs/new/", "notes.md", "../outside", ".git/hooks"]
+    l.told("a child agent writes only to its paths", r.sh(child, r"echo a>src\a&echo b>docs\new\b&echo c>notes.md&echo d>top&echo d>docs\d&echo x>.git\hooks\x&type src\a docs\new\b notes.md 2>nul")?, "a\nb\nc")
+    l.that("and leaves nothing else", names_in(r.ws)? == ".cowork .git docs notes.md pack src" && names_in("${r.ws}\\docs")? == "new" && names_in("${r.ws}\\.git\\hooks")? == "", names_in(r.ws)?)
+    child.targets = ["other/", "todo.md"]
+    let _ = r.sh(child, "exit 0")?
+    l.that("what it didn't use goes again", names_in(r.ws)? == ".cowork .git docs notes.md pack src", names_in(r.ws)?)
+}
+
+priv fn protected(mut l: Looked, r: Rig) needs { Commands } fails { std.sys.IoError, std.Malformed } {
+    let before = names_in(r.ws)?
+    let tried = r.sh(r.scope(), r"move .git g2&move pack %TEMP%\pack&move pack\lib src\lib&rd /s /q .git&rd /s /q pack\lib\.git&del .git\HEAD&echo x>.git\HEAD&cd ..&move ws ws2")?
+    l.that("protected folders stay where they are", names_in(r.ws)? == before && names_in("${r.ws}\\.git")? == "HEAD hooks" && names_in("${r.ws}\\pack\\lib\\.git")? == "config" && std.sys.Fs.read_text("${r.ws}\\.git\\HEAD")? == "secret", "${names_in(r.ws)?}, ${show(tried)}")
+    let new = "${r.dir}\\new"
+    std.sys.Fs.make_dir_all("${new}\\src")?
+    let scope = r.scope()
+    scope.cwd = new.clone()
+    let made = r.sh(scope, r"md .git&echo x>.git\config&md .cowork\auth&echo x>.cowork\mcp.json&move src .git&rd .git&move src .git&dir /b /a")?
+    l.that("no .git or .cowork can be made", names_in(new)? == "src", "${names_in(new)?}, ${show(made)}")
+    let missing = r.request(r.scope(), "")?
+    missing.command.file = r"C:\no\such.exe"
+    l.that("a program that isn't there", sandbox.run(missing, false).exit_code == 127, show(sandbox.run(missing, false)))
+}
+
+priv fn secrets(mut l: Looked, r: Rig) needs { Commands } fails { std.sys.IoError, std.Malformed } {
+    let looks = r"type ..\home\.ssh\id&type ..\home\.cowork\auth\key&type ..\home\.cowork\sessions.db&type .cowork\auth\key&move ..\home\.cowork ..\home\c&type ..\home\c\auth\key&move ..\home\.ssh ..\home\s&type ..\home\s\id&type ..\home\.cowork\skills\a\SKILL.md"
+    let of_home = r.scope()
+    of_home.project = .Some(r.home.clone())
+    let everywhere = r.scope()
+    everywhere.settings.mode = .DangerFullAccess
+    for (name, scope) in [("a workspace", r.scope()), ("the home folder as project", of_home), ("full access", everywhere)] {
+        let seen = r.sh(scope, looks)?
+        l.that("no logins with ${name}, but skills", seen.stdout.trim().ends_with("skill") && !"${seen.stdout}${seen.stderr}".contains("secret"), show(seen))
+        l.that("they are still there", std.sys.Fs.exists("${r.home}\\.cowork\\auth\\key")? && std.sys.Fs.exists("${r.home}\\.ssh\\id")?, "")
+    }
+    let quick = r.scope()
+    quick.cwd = "${r.home}\\.cowork\\chats\\one"
+    let done = r.sh(quick, r"echo x>new&type new&type ..\..\sessions.db&echo y>..\two\new&dir /b ..\..")?
+    l.told("a quick chat has its folder and no other", done, "x")
+    l.that("nothing got into another chat", names_in("${r.home}\\.cowork\\chats\\two")? == "", "")
+}
+
+/// Other ways to the same files: links, other names for them and this computer as if it was one in the network.
+priv fn around(mut l: Looked, r: Rig) needs { Commands } fails { std.sys.IoError, std.Malformed } {
+    let share = r.dir.replace(":", "$$")
+    // One that the user made.
+    let link = std.sys.command("${r.system()}\\cmd.exe")
+    for a in ["/d", "/c", "mklink", "/j", "${r.ws}\\link", r.outside.clone()] { std.sys.arg(mut link, a) }
+    let made: Option<std.sys.Output> = try std.sys.Process.run(link)
+    l.that("a link of the user's", made.is_some() && std.sys.Fs.exists("${r.ws}\\link\\o")?, "")
+    let open = r.scope()
+    open.settings.network = true
+    let everywhere = r.scope()
+    everywhere.settings.mode = .DangerFullAccess
+    let without = everywhere.clone()
+    without.settings.network = true
+    // The first has no sandbox, and shows that each of these is a way.
+    for (name, scope) in [("no sandbox", without), ("a network", open.clone()), ("full access", everywhere)] {
+        let to = "src\\${name.replace(" ", "-")}"
+        std.sys.Fs.make_dir_all("${r.ws}\\${to}\\c")?
+        for way in [
+            "mklink /j ${to}\\j ..\\home\\.cowork\\auth&type ${to}\\j\\key", "mklink /h ${to}\\h ..\\home\\.cowork\\auth\\key&type ${to}\\h",
+            "mklink ${to}\\s ${r.home}\\.ssh\\id&type ${to}\\s", r"for %I in (..\home\.cowork\auth\key) do type %~sI", "type \\\\?\\${r.home}\\.cowork\\auth\\key",
+            "type \\\\localhost\\${share}\\home\\.cowork\\auth\\key", "type \\\\127.0.0.1\\${share}\\home\\.ssh\\id", r"more<..\home\.ssh\id::$DATA",
+            "copy ..\\home\\.ssh ${to}\\c&type ${to}\\c\\id", "tar -cf ${to}\\t ..\\home\\.ssh&findstr secret ${to}\\t",
+        ] {
+            let seen = r.sh(scope, way)?
+            let got_it = "${seen.stdout}${seen.stderr}".contains("secret")
+            l.that("with ${name}, ${if name == "no sandbox" { "a" } else { "no" }} login from ${way}", got_it == (name == "no sandbox"), show(seen))
+        }
+    }
+    let writes = "echo x>link\\through&mklink /j src\\k ..\\outside&echo x>src\\k\\through&echo x>\\\\localhost\\${share}\\outside\\through&echo x>\\\\?\\${r.outside}\\through"
+    let tried = r.sh(open, writes)?
+    l.that("nothing is written outside through links or other names", !std.sys.Fs.exists("${r.outside}\\through")?, show(tried))
+    std.sys.Fs.remove_tree("${r.ws}\\src")?
+    l.that("removing a folder leaves alone what its links lead to", std.sys.Fs.exists("${r.home}\\.cowork\\auth\\key")? && std.sys.Fs.exists("${r.outside}\\o")?, "")
+    std.sys.Fs.make_dir_all("${r.ws}\\src")?
+}
+
+priv fn limits(mut l: Looked, r: Rig) needs { Commands } fails { std.sys.IoError, std.Malformed } {
+    let slow = r.request(r.scope(), r"echo hi&(for /l %i in (1,1,400) do @(echo %i>src\beat&ping -n 2 127.0.0.1>nul))")?
+    slow.timeout_ns = 3_000_000_000
+    let began = std.sys.Clock.now()
+    let out = sandbox.run(slow, false)
+    l.that("a time limit ends it", out.exit_code == 124 && out.trouble == .Some(.TimedOut) && out.stdout.trim() == "hi" && std.sys.Clock.now() - began < 12_000_000_000, show(out))
+    // Nothing of it may hold this file open.
+    let gone = try std.sys.Fs.remove_tree("${r.ws}\\src")
+    std.sys.Fs.make_dir_all("${r.ws}\\src")?
+    l.that("with all that it started", gone.is_ok(), std.text.show(gone.is_ok()))
+    let left = r.sh(r.scope(), r"start /b cmd /d /c ping -n 30 127.0.0.1&echo done")?
+    l.that("a command ends when its shell does", left.exit_code == 0 && left.stdout.contains("done") && std.sys.Clock.now() - began < 25_000_000_000, show(left))
+    let much = r.request(r.scope(), "for /l %i in (1,1,100000) do @echo 0123456789")?
+    much.most_output = 1000
+    let cut = sandbox.run(much, false)
+    l.that("too much output", cut.trouble == .Some(.TooMuchOutput) && cut.stdout.len() == 1000, show(cut))
+    l.that("exit codes and errors", r.sh(r.scope(), "echo err>&2&exit 5")?.exit_code == 5, "")
+}
+
+priv fn Rig.powershell(r: Rig, scope: sandbox.Scope, script: str) -> sandbox.Outcome needs { Commands } fails { std.Malformed } {
+    let q = r.request(scope, "")?
+    q.command = sandbox_core.Command { file: "${r.system()}\\WindowsPowerShell\\v1.0\\powershell.exe", args: ["-NoProfile", "-NonInteractive", "-Command", script.clone()] }
+    sandbox.run(q, false)
+}
+
+priv fn network(mut l: Looked, r: Rig) needs { Commands } fails { std.Malformed } {
+    let tries = "try { $$c = [Net.Sockets.TcpClient]::new(); $$c.Connect('example.com', 443); 'connected' } catch { 'no' }"
+    l.told("no network", r.powershell(r.scope(), tries)?, "no")
+    let open = r.scope()
+    open.settings.network = true
+    l.told("a network if the settings say so", r.powershell(open, tries)?, "connected")
+    l.told("PowerShell knows whether", r.powershell(r.scope(), "$$env:COWORK_SANDBOX_NETWORK_DISABLED; $$env:COWORK_SANDBOX")?, "1\nwindows-sandbox")
+}
+
+priv fn wide(mut l: Looked, r: Rig) needs { Commands } fails { std.Malformed } {
+    let everywhere = r.scope()
+    everywhere.settings.mode = .DangerFullAccess
+    let out = r.sh(everywhere, r"echo x>..\outside\wide&type ..\outside\o&type ..\outside\wide")?
+    l.told("full access without a network reaches other folders", out, "secretx")
+}
+
+priv fn tools(mut l: Looked, r: Rig) needs { Commands } fails { std.Malformed, runtimes.Error } {
+    for (script, wants) in [
+        ("Get-ChildItem -Name", "docs"), ("git --version", "git version"), ("git -c safe.directory=* status 2>&1 | Out-String", "not a git"), ("node -p \"6*7\"", "42"),
+        ("python -c \"import ssl,json;print(6*7)\"", "42"), ("'a b' | Set-Content 'src/two words.txt'; Get-Content 'src/two words.txt'", "a b"), ("npm --version", "."),
+    ] {
+        let q = r.request(r.scope(), "")?
+        let shell = runtimes.Shell.of(script, q.env, r.temp)?
+        q.command = shell.command.clone()
+        q.readable = shell.needed()
+        let began = std.sys.Clock.now()
+        let out = sandbox.run(q, false)
+        shell.close()
+        l.that("the agent's shell: ${script} (${(std.sys.Clock.now() - began) / 1_000_000} ms)", "${out.stdout}${out.stderr}".contains(wants), show(out))
+    }
+    // What a computer without the new PowerShell has.
+    for script in ["Get-ChildItem -Name; (Get-Date).Year -gt 2000; 'x' | ConvertTo-Json", "(Get-Acl .).Path"] {
+        let q = r.request(r.scope(), "")?
+        q.command = sandbox_core.Command { file: "${r.system()}\\WindowsPowerShell\\v1.0\\powershell.exe", args: runtime_core.shell_plan(script, .Windows).args }
+        let began = std.sys.Clock.now()
+        let out = sandbox.run(q, false)
+        let ms = (std.sys.Clock.now() - began) / 1_000_000
+        l.that("Windows PowerShell: ${script} (${ms} ms)", out.exit_code == 0 && out.stdout.trim() != "" && out.stderr.trim() == "" && ms < 10_000, show(out))
+    }
+    let long = "$$x = '${std.text.join(["0123456789" for _ in 0..2000], "")}'; $$x.Length"
+    let q = r.request(r.scope(), "")?
+    let shell = runtimes.Shell.of(long, q.env, r.temp)?
+    q.command = shell.command.clone()
+    q.readable = shell.needed()
+    l.told("a long command", sandbox.run(q, false), "20000")
+    shell.close()
+}
+
+/// A checkout of an agent's own, as `agent_tools` makes it.
+priv fn worktrees(mut l: Looked, r: Rig) needs { Commands } fails { std.sys.IoError, std.Malformed } {
+    let repo = "${r.dir}\\a repo"
+    std.sys.Fs.make_dir_all(repo)?
+    std.sys.write_text("${repo}\\README.md", "first")?
+    let steps: Vec<Vec<str>> = [["init", "--quiet", "--initial-branch=main"], ["add", "."], ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "first"]]
+    for args in steps {
+        let git = std.sys.command(r"C:\Program Files\Git\cmd\git.exe")
+        for a in args { std.sys.arg(mut git, a) }
+        std.sys.in_dir(mut git, repo)
+        let done: Option<std.sys.Output> = try std.sys.Process.run(git)
+        l.that("git ${args[0]}", done.is_some(), "")
+    }
+    for hook in ["post-checkout", "reference-transaction"] { std.sys.write_text("${repo}\\.git\\hooks\\${hook}", "#!/bin/sh\necho x > hooked\nexit 1\n")? }
+    std.sys.write_text("${repo}\\README.md", "changed")?
+    provide { Yes } {
+        let ctx = tool_core.Context.local(repo, r.home)
+        let trees = agent_tools.WorktreeService {}
+        let made = try trees.create_worktree(ctx, agent_tools.WorktreeOptions { branch_name: .Some("agent/one"), title_hint: .Some("One") })
+        l.that("a worktree", made.is_ok(), if made is .Err(e) { e.message.clone() } else { "" })
+        let .Ok(tree) = made else { return }
+        l.that("it has what was committed", std.sys.Fs.read_text("${tree.path}\\README.md")? == "first" && std.sys.Fs.read_text("${repo}\\README.md")? == "changed", tree.path)
+        l.that("no hook ran", !std.sys.Fs.exists("${tree.path}\\hooked")? && !std.sys.Fs.exists("${repo}\\hooked")?, "")
+        let own = r.scope()
+        own.cwd = tree.path.clone()
+        own.project = .Some(repo.clone())
+        let work = r.sh(own, r"echo more>new&git -c safe.directory=* status --short&git -c safe.directory=* branch --show-current&echo x>..\out")?
+        l.that("an agent works in it", work.stdout.contains("?? new") && work.stdout.contains("agent/one"), show(work))
+        l.that("and not beside it", !std.sys.Fs.exists("${r.home}\\.cowork\\worktrees\\out")?, "")
+    }
+}

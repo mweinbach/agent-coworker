@@ -1,0 +1,175 @@
+/// Commands in the sandbox of Windows 11.
+///
+/// Unlike the others it's no program that starts ours, so this does what [[execute]] does with a process that Blood
+/// can't start. What a command leaves running ends with it, which Windows' sandbox can't do without.
+namespace sandbox
+
+priv fn has_windows_sandbox() -> bool needs { SandboxSys } {
+    if std.os.target() is .Windows { return SandboxSys.supported() == 1 }
+    false
+}
+
+/// Whether it also starts something. A company's rules can forbid it, for example.
+priv fn windows_sandbox_works() -> bool needs { SandboxSys, std.sys.Clock } {
+    let system = windows_dir()
+    let done = run_in_windows(Start {
+        file: config.join(system, "cmd.exe"), args: ["/d", "/c", "exit 7"], cwd: system, env: std.sys.EnvMap.empty(), timeout_ns: TRY_NS, most_output: 64 * 1024,
+    }, sandbox_core.Plan { network: false })
+    done.trouble.is_none() && done.exit_code == 7
+}
+
+priv fn windows_dir() -> str needs { SandboxSys } {
+    let to: [u8; 1024] = [0; 1024]
+    if std.os.target() is .Windows { return std.text.from_utf8_lossy(to[0..filled(SandboxSys.system_dir(mut to))]) }
+    ""
+}
+
+/// The user's folder for temporary files, as Windows says and not our environment.
+priv fn windows_temp() -> str needs { SandboxSys, std.sys.Fs } {
+    let to: [u8; 1024] = [0; 1024]
+    if std.os.target() is .Windows { return config.canonicalize(std.text.from_utf8_lossy(to[0..filled(SandboxSys.temp(mut to))])) }
+    ""
+}
+
+/// The folders right on the disks of this computer. A rule for a disk itself wouldn't count for what's in its folders. Without
+/// that of Windows, which everyone may read and only an administrator may change.
+priv fn windows_top_folders() -> Vec<str> needs { SandboxSys, std.sys.Fs } {
+    let out: Vec<str> = []
+    if std.os.target() is .Windows {
+        let (disks, windows) = (filled(SandboxSys.disks()), parent_of(windows_dir()) ?? "")
+        for i in 0..26 {
+            if (disks >> i) & 1 == 0 { continue }
+            let letter: [u8; 1] = [(65 + i).to_u8()]
+            let disk = "${std.text.from_utf8_lossy(letter)}:\\"
+            for e in std.sys.Fs.list(disk) ?? [] {
+                let path = config.join(disk, e.name)
+                let is_of_system = is_in(path, windows) || OF_SYSTEM.any({ n => std.text.eq_ignore_ascii_case(n, e.name) })
+                if e.kind is .Dir && !is_of_system { out.push(path) }
+            }
+        }
+    }
+    out
+}
+
+priv const OF_SYSTEM: [str; 3] = ["System Volume Information", "$$Recycle.Bin", "Recovery"]
+
+priv fn filled(n: i64) -> u64 { if n < 0 { 0 } else { n.to_u64() } }
+
+/// Windows needs the first of these to start a program at all, and its sandbox the second.
+priv fn with_needed(env: std.sys.EnvMap) -> std.sys.EnvMap needs { SandboxSys } {
+    let windows = parent_of(windows_dir()) ?? r"C:\Windows"
+    let out = env.clone()
+    if (out.get("SystemRoot") ?? "") == "" { out = with(out, "SystemRoot", windows) }
+    if (out.get("LOCALAPPDATA") ?? "") == "" { out = with(out, "LOCALAPPDATA", config.join(windows, "Temp")) }
+    out
+}
+
+/// The variables as Windows takes them: sorted, with a zero after each and one more at the end.
+priv fn env_block(env: std.sys.EnvMap) -> Vec<u8> {
+    let all: Vec<(str, str)> = []
+    for e in env.entries_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        all.push((std.text.ascii_upper_str(name), "${name}=${std.text.from_utf8_lossy(e.value)}"))
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.new()
+    for (_, entry) in all {
+        if entry.contains("\u{0}") { continue }
+        out.push_str(entry)
+        out.push_byte(0)
+    }
+    out.push_byte(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Like [[execute]], but in the sandbox, and it ends when the program does.
+priv fn run_in_windows(s: Start, plan: sandbox_core.Plan) -> Done needs { SandboxSys, std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return Done { stdout: "", stderr: "", exit_code: STOPPED, trouble: .Some(.Stopped) } }
+    if std.os.target() is .Windows {
+        let pins: Vec<i64> = []
+        let loose = ""
+        for path in plan.pinned {
+            let pin = SandboxSys.pin(std.bytes.of_str(path))
+            if pin == 0 {
+                loose = path.clone()
+                break
+            }
+            pins.push(pin)
+        }
+        // Where one can be moved away, the command could put a link.
+        let done = if loose == "" { start_and_follow(s, plan) } else { no_sandbox("${loose} can't be kept in its place") }
+        for p in pins { SandboxSys.unpin(p) }
+        return done
+    }
+    no_sandbox("this isn't Windows")
+}
+
+priv fn start_and_follow(s: Start, plan: sandbox_core.Plan) -> Done needs { SandboxSys, std.sys.Clock } {
+    if std.os.target() is .Windows {
+        let why: [i64; 2] = [0; 2]
+        let line = sandbox_core.windows_line(sandbox_core.Command { file: s.file.clone(), args: s.args.clone() })
+        let env = env_block(with_needed(s.env))
+        let run = SandboxSys.start(sandbox_core.windows_spec(plan, true), std.bytes.of_str(line), std.bytes.of_str(s.cwd), env, mut why)
+        // A folder of a tool that is on a drive without rights, for example. The command may not need it.
+        if run == 0 && why[0] == 1 && !plan.tools.is_empty() {
+            run = SandboxSys.start(sandbox_core.windows_spec(plan, false), std.bytes.of_str(line), std.bytes.of_str(s.cwd), env, mut why)
+        }
+        if run == 0 {
+            if why[0] != 2 { return no_sandbox("Windows can't set up its sandbox (error ${why[1]})") }
+            let code = if why[1] == 2 || why[1] == 3 { NOT_FOUND } else if why[1] == 5 || why[1] == 193 { NOT_EXECUTABLE } else { 1 }
+            return Done { stdout: "", stderr: "Failed to start ${s.file}: Windows error ${why[1]}", exit_code: code }
+        }
+        defer SandboxSys.finish(run)
+        return follow(run, s)
+    }
+    no_sandbox("this isn't Windows")
+}
+
+priv fn no_sandbox(why: str) -> Done { Done { stdout: "", stderr: "Refusing to run: ${why}.", exit_code: 1, trouble: .Some(.NoSandbox) } }
+
+priv const FOLLOW_MS: u64 = 10
+
+/// Until the program ends, or has to.
+priv fn follow(run: i64, s: Start) -> Done needs { SandboxSys, std.sys.Clock } {
+    let (out, errors) = (Heard { bytes: std.bytes.Bytes.new() }, Heard { bytes: std.bytes.Bytes.new() })
+    let buffer = Vec.filled<u8>(65536, 0)
+    let began = std.sys.Clock.now()
+    let trouble: Option<Trouble> = .None
+    let code: [i64; 1] = [1]
+    let has_ended = false
+    if std.os.target() is .Windows {
+        loop {
+            // What it printed before it ended is there when we see that it has.
+            let got = take(run, 0, mut out, mut buffer, s.most_output)
+            got += take(run, 1, mut errors, mut buffer, s.most_output)
+            if out.is_over || errors.is_over {
+                trouble = .Some(.TooMuchOutput)
+                break
+            }
+            if has_ended { break }
+            let spent = std.sys.Clock.now() - began
+            trouble = if std.tasks.scope_cancelled() { .Some(.Stopped) } else if s.timeout_ns > 0 && spent >= s.timeout_ns { .Some(.TimedOut) } else { .None }
+            if trouble.is_some() { break }
+            has_ended = SandboxSys.ended(run, if got > 0 { 0 } else { FOLLOW_MS.to_i64() }, mut code) == 1
+        }
+    }
+    let capped = out.is_over || errors.is_over
+    finished(text_of(out.bytes, capped), text_of(errors.bytes, capped), trouble, code[0].to_i32())
+}
+
+/// Takes all that is there now.
+priv fn take(run: i64, is_error: i64, mut h: Heard, mut buffer: Vec<u8>, most: u64) -> u64 needs { SandboxSys } {
+    let total: u64 = 0
+    if std.os.target() is .Windows {
+        while h.is_open && !h.is_over {
+            let got = SandboxSys.read(run, is_error, mut buffer.items.slice_mut(0, buffer.len()))
+            if got < 0 { h.is_open = false }
+            if got <= 0 { break }
+            total += got.to_u64()
+            let room = most - h.bytes.len()
+            h.bytes.push_bytes(buffer.view_of()[0..std.num.min(got.to_u64(), room)])
+            h.is_over = got.to_u64() > room
+        }
+    }
+    total
+}

@@ -57,16 +57,19 @@ fn linked_admin(common: str, path: str) -> str needs { std.sys.Fs } fails { tool
     let dot = config.join(path, ".git")
     let metadata = config.read_text_bounded(dot, 4096) catch { std.sys.IoError { .. } => fail tool_core.error("Invalid worktree metadata.") }
     if !metadata.starts_with("gitdir: ") { fail tool_core.error("Invalid worktree Git directory.") }
-    let admin = metadata[8..].trim()
+    let admin = native(metadata[8..].trim())
     let parent = host_path.parent(admin) catch { NotFound => fail tool_core.error("Invalid worktree Git directory.") }
     if parent != config.join(common, "worktrees") || !config.is_confined_below(common, admin) || config.has_link(admin) || config.canonicalize(admin) != admin {
         fail tool_core.error("Worktree administrative data is outside the trusted project.")
     }
     let back = config.read_text_bounded(config.join(admin, "gitdir"), 4096) catch { std.sys.IoError { .. } => fail tool_core.error("Missing worktree back-pointer.") }
     let up = config.read_text_bounded(config.join(admin, "commondir"), 4096) catch { std.sys.IoError { .. } => fail tool_core.error("Missing common Git directory.") }
-    if back.trim() != dot || up.trim() != "../.." { fail tool_core.error("Mismatched worktree registration.") }
+    if native(back.trim()) != dot || up.trim() != "../.." { fail tool_core.error("Mismatched worktree registration.") }
     admin
 }
+
+/// Git writes paths with `/`, also on Windows.
+priv fn native(path: str) -> str { if std.os.target() is .Windows { path.replace("/", r"\") } else { path.clone() } }
 
 /// Writes are bound to the registered .git folder. A worktree made by this service can itself be
 /// the base of a fork. Any other .git file must be independently authorized by the server.

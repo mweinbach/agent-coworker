@@ -3,7 +3,7 @@
 /// - [[Policy]] says what a command may write to and whether it gets the network.
 /// - [[gate]] decides whether it runs in the sandbox, without one, after asking, or not at all.
 /// - [[Plan]] is a policy for one command, with everything looked up. [[seatbelt]] makes a macOS profile of it and
-///   [[bubblewrap]] the arguments for Linux, with [[socket_filter]] for system calls.
+///   [[bubblewrap]] the arguments for Linux, with [[socket_filter]] for system calls. [[windows_spec]] is what Windows 11 wants.
 /// - [[find_denial]] tells from its output whether the sandbox stopped a command, and [[Escalation]] what to
 ///   ask the user then.
 /// - [[classify]] sorts commands into safe, unknown and dangerous before they run.

@@ -266,6 +266,7 @@ fn AllWindows.hear(mut d: AllWindows, worker: client.Worker, root: str, host: bo
                 let n = window_of(id) ?? 0
                 if n == 0 { if d.main.root == root { d.main.got_file(id,status,move body) } } else if d.at(n) is .Some(i) { d.small[i].got_file(id,status,move body) }
             }
+            .BroughtOver(report) => d.main.brought_over(report)
             .Page { id, url } => {
                 if d.main.root == root { d.main.got_page(id,url) }
                 for s in mut d.small { s.got_page(id,url) }

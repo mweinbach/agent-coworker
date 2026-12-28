@@ -184,3 +184,14 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
         assert !std.sys.Fs.exists(config.join(home.root,"auth/connections.json"))?
     }
 }
+
+test "another Cowork is brought over only from a full path and with a place for its chats" {
+    let .Some(a) = options(["--dir","/work","--bring-from","/home/me/.cowork","--bring-chats=/home/me/new/chats"]) else { assert false; return }
+    assert a.bring_from == "/home/me/.cowork" && a.bring_chats == "/home/me/new/chats"
+    let bad: Vec<Vec<str>> = [["--bring-from","/a"],["--bring-chats","/a"],["--bring-from","a","--bring-chats","/b"],["--bring-from","/a","--bring-chats","b"],["--bring-from","/a","--bring-from","/c","--bring-chats","/b"]]
+    for more in bad {
+        let all: Vec<str> = ["--dir","/work"]
+        for x in more { all.push(x.clone()) }
+        assert options(all).is_none()
+    }
+}

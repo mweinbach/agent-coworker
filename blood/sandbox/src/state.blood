@@ -20,6 +20,10 @@ pub shareable service SandboxState {
     fn let_go(path: str);
     /// Ends what is left of the commands with this mark.
     fn end_marked(mark: str);
+    /// All that a command on Windows may write to with full access. Its sandbox has no word for everything.
+    fn top_folders() -> Vec<str>;
+    /// [[execute]] in Windows' sandbox. Other systems start a program that does it.
+    fn execute_in_windows(s: Start, plan: sandbox_core.Plan) -> Done;
 }
 
 priv struct Walk { root: str, found: Vec<str>, until: u64 }
@@ -92,7 +96,6 @@ pub layer KeptSandboxState(env: std.sys.EnvMap): SandboxState
     }
 
     fn temp_dir(rights: str) -> Option<str> {
-        if std.os.target() is .Windows { return .None }
         kept.with { mut k =>
             for i in 0..k.temps.len() {
                 if k.temps[i].rights != rights { continue }
@@ -141,6 +144,10 @@ pub layer KeptSandboxState(env: std.sys.EnvMap): SandboxState
     }
 
     fn end_marked(mark: str) { end_processes(mark) }
+
+    fn top_folders() -> Vec<str> { windows_top_folders() }
+
+    fn execute_in_windows(s: Start, plan: sandbox_core.Plan) -> Done { run_in_windows(s, plan) }
 }
 
 priv fn found_before(walks: [Walk], root: str, now: u64) -> Option<Vec<str>> {
@@ -166,10 +173,10 @@ priv fn remove_empty(p: Place) needs { std.sys.Fs } {
 
 priv const PRIVATE: u32 = 0o700
 
-/// In `/var/tmp`, because every command may write to `/tmp`.
-priv fn make_temp(rights: str) -> Option<OwnTemp> needs { std.sys.Fs, std.sys.Random } {
+/// In `/var/tmp`, because every command may write to `/tmp`. On Windows in the user's own.
+priv fn make_temp(rights: str) -> Option<OwnTemp> needs { SandboxSys, std.sys.Fs, std.sys.Random } {
     let name = "cowork-${std.enc.hex_str(std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return .None })}"
-    let shared = shared_temp()
+    let shared: Vec<str> = if std.os.target() is .Windows { [windows_temp()] } else { shared_temp() }
     while (try shared.pop()) is .Ok(dir) {
         let made = try {
             let path = config.join(dir, name)

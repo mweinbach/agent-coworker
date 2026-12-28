@@ -111,7 +111,7 @@ priv const MAX_PROJECTION_ITEMS: u64 = 65_536
 /// The record of a running turn holds only its prompt. `live` is that turn as the journal has it.
 fn snapshot(row: storage.SessionRecord, tail: u64, live: Option<protocol.Turn> = .None) -> Option<protocol.CoworkSnapshot> {
     if row.data.messages.len() + row.data.todos.len() > MAX_PROJECTION_ITEMS { return .None }
-    let .Some(raw) = row.data.provider_state else { return .None }
+    let raw = row.data.provider_state ?? .Null
     let size = raw.encode().len()
     if size > MAX_PROJECTION_BYTES { return .None }
     for message in row.data.messages {
@@ -122,7 +122,9 @@ fn snapshot(row: storage.SessionRecord, tail: u64, live: Option<protocol.Turn> =
         size += todo.encode().len()
         if size > MAX_PROJECTION_BYTES { return .None }
     }
-    let .Some(history) = turn_history(row.data) else { return .None }
+    // A chat of the Rust app has its conversation and its costs, but no turns of this harness before its next one.
+    let known: Option<TurnHistory> = if has_turns(row.data) { turn_history(row.data) } else { .Some(TurnHistory { turns: [], receipts: [] }) }
+    let .Some(history) = known else { return .None }
     if live is .Some(now) && !now.items.is_empty() {
         for t in mut history.turns { if t.id == now.id { t.items = now.items.clone() } }
     }

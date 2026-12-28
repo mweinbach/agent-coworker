@@ -31,7 +31,7 @@ fn Repl.connect(mut s: Repl, w: client.Worker) needs { SessionIo } fails { Error
     }
     if !resumed { s.adopt(w,"",false)? }
     if !s.one_shot {
-        line("Cowork CLI v0.1.0 — connected (${field(s.provider)} / ${field(s.model)})")
+        line("Cowork CLI v${s.version} — connected (${field(s.provider)} / ${field(s.model)})")
         line("Workspace: ${field(s.cwd)}")
         line("Thread: ${field(s.thread)} (type /help for commands, /exit to quit)")
         if resumed {

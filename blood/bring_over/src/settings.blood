@@ -1,0 +1,115 @@
+/// Settings files and keys. What this home already has wins.
+namespace bring_over
+
+@derive(Copy)
+priv struct Unreadable {}
+
+/// None without a file.
+priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Unreadable } {
+    if !exists(path) { return .None }
+    let body = config.read_text_bounded(path, MAX_SETTINGS) catch { std.sys.IoError { .. } => fail Unreadable {} }
+    .Some(std.json.Value.parse(body) catch { std.json.Bad { .. } => fail Unreadable {} })
+}
+
+/// Adds what `from` has and `to` hasn't. Says whether that was anything.
+fn fill_settings(from: str, to: str) -> bool needs { std.sys.Fs } fails { Unreadable } {
+    let .Some(old) = read_json(from)? else { return false }
+    save_filled(old, to)?
+}
+
+priv fn save_filled(old: std.json.Value, to: str) -> bool needs { std.sys.Fs } fails { Unreadable } {
+    let now = read_json(to)?
+    let filled = if now is .Some(v) { filled_in(v, old) } else { old.clone() }
+    if now is .Some(v) && loose.same(v, filled) { return false }
+    let text = std.json.format_pretty(filled.encode()) catch { _ => fail Unreadable {} }
+    config.write_text_atomic(to, "$text\n", .Some(config.PRIVATE_FILE_MODE)) catch { std.sys.IoError { .. } => fail Unreadable {} }
+    true
+}
+
+/// `mine` with the members it lacks. In a list, things with a name or an id count, such as MCP servers.
+fn filled_in(mine: std.json.Value, theirs: std.json.Value) -> std.json.Value {
+    if mine is .Object { .. } && theirs is .Object { keys, values } {
+        let .Object { keys: own, values: held } = mine else { return mine.clone() }
+        let out: Vec<(str, std.json.Value)> = []
+        for i in 0..own.len() { out.push((own[i].clone(), if loose.member(theirs, own[i]) is .Some(other) { filled_in(held[i], other) } else { held[i].clone() })) }
+        for i in 0..keys.len() { if loose.member(mine, keys[i]) is .None { out.push((keys[i].clone(), values[i].clone())) } }
+        return loose.object(out)
+    }
+    if mine is .List { .. } && theirs is .List { .. } {
+        let out = loose.items_of(mine)
+        let known: Set<str> = Set.new()
+        for item in out { let _ = known.insert(name_of(item)) }
+        for item in loose.items_of(theirs) {
+            let name = name_of(item)
+            if name != "" && known.insert(name) { out.push(item.clone()) }
+        }
+        return loose.list(out)
+    }
+    mine.clone()
+}
+
+priv fn name_of(v: std.json.Value) -> str { loose.string_at(v, "name") ?? loose.string_at(v, "id") ?? "" }
+
+fn bring_keys(order: Order, mut report: Report) needs { std.sys.Clock, std.sys.Fs } {
+    let auth = config.join(order.from, "auth")
+    let path = config.join(auth, "connections.json")
+    if exists(path) {
+        let done: Option<()> = try {
+            let old = config.parse_connections(config.read_text_bounded(path, MAX_SETTINGS)?, path)?
+            let paths = config.CoworkPaths.of_home(std.path.parent_in(std.path.host_flavor(), order.to)?)
+            let mine = config.read_connections(paths)?
+            for (id, c) in old.services.entries() {
+                if mine.services.contains(id) { continue }
+                if !may_copy(c) { report.sign_in.push(id.clone()); continue }
+                let _ = config.save_connection(paths, c)?
+                report.keys.push(id.clone())
+            }
+            if old.tool_api_keys is .Some(theirs) {
+                let own = mine.tool_api_keys.clone() ?? config.ToolApiKeys {}
+                let add = config.ToolApiKeys {
+                    exa: if own.exa is .None { theirs.exa.clone() } else { .None },
+                    parallel: if own.parallel is .None { theirs.parallel.clone() } else { .None },
+                    perplexity: if own.perplexity is .None { theirs.perplexity.clone() } else { .None },
+                }
+                if add.exa.is_some() || add.parallel.is_some() || add.perplexity.is_some() {
+                    let _ = config.save_tool_api_keys(paths, add)?
+                    report.items += 1
+                }
+            }
+        }
+        if done is .None { report.problems.push("The saved keys could not be read. Add them again in Settings.") }
+    }
+    // The Codex sign-in that the other app made. One of the Codex program itself works in both apps.
+    let codex = config.join(auth, "codex-cli")
+    if (try std.sys.Fs.list(codex)) is .Ok(files) && !files.is_empty() && !report.sign_in.contains("codex-cli") && !report.keys.contains("codex-cli") {
+        report.sign_in.push("codex-cli")
+    }
+    bring_mcp_keys(order, mut report)
+}
+
+/// Only keys and credentials that the user typed in, and never one of a Claude subscription.
+priv fn may_copy(c: config.StoredConnection) -> bool {
+    if !(c.mode is .ApiKey | .Credentials) || c.service is .ClaudeSdk { return false }
+    !(c.api_key ?? "").trim().starts_with("sk-ant-oat")
+}
+
+priv fn bring_mcp_keys(order: Order, mut report: Report) needs { std.sys.Fs } {
+    let name = "auth/mcp-credentials.json"
+    let done: Option<()> = try {
+        let .Some(old) = read_json(config.join(order.from, name))? else { return }
+        let to = config.join(order.to, name)
+        let mine = read_json(to)? ?? loose.object([])
+        let held = loose.member(mine, "servers") ?? loose.object([])
+        let servers: Vec<(str, std.json.Value)> = []
+        if loose.member(old, "servers") is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if loose.member(held, keys[i]) is .Some(_) { continue }
+                if loose.member(values[i], "apiKey") is .Some(key) { servers.push((keys[i].clone(), loose.object([("apiKey", key)]))) }
+                else if loose.member(values[i], "oauth") is .Some(login) && loose.member(login, "tokens") is .Some(_) { report.sign_in.push(keys[i].clone()) }
+            }
+        }
+        if servers.is_empty() { return }
+        if save_filled(loose.object([("version", std.json.Value.from_u64(1)), ("servers", loose.object(servers))]), to)? { report.items += servers.len() }
+    }
+    if done is .None { report.problems.push("The keys of MCP servers could not be read. Add them again in Settings.") }
+}

@@ -2,7 +2,8 @@
 ///
 /// Different from Rust on purpose:
 /// - Share sidecar discovery, launch and transport with the desktop app. No embedded harness
-///   and no sandbox re-exec in this process. Development sessions require an explicit home.
+///   and no sandbox re-exec in this process. Without a home of its own, a session shares
+///   the one of the app and starts with what the user allowed there.
 /// - Never forward an escape sequence from a provider, including SGR. The client decides
 ///   when a colour ends. Prompt text also quotes line breaks and bidirectional controls.
 /// - Bound line lengths, session count, scrollback and the terminal history file. Only commands
@@ -18,7 +19,7 @@ fn fatal(message: str) -> Error { Error { message: message.clone(), fatal: true 
 
 const MAX_INPUT: u64 = 1024 * 1024
 
-const HELP: str = "Cowork interactive AI coworker CLI\n\nUsage: cowork [OPTIONS] [PROMPT] [COMMAND]\n\nCommands:\n  migrate-agent-config  Migrate legacy .agent configuration into .cowork\n  help                  Print this message\n\nOptions:\n  -d, --dir <DIR>    Workspace directory to open\n  -p, --port <PORT>  Loopback port for the local server (default 0 selects a free port)\n  -c, --cli          Compatibility flag for the interactive CLI\n  -y, --yolo         Disable interactive approvals for local experiments\n      --server PATH  Path to the sibling cowork-server executable\n      --attach FILE  Attach using a private server_listening JSON startup file\n      --url URL      Attach to ws://127.0.0.1:PORT/ws\n      --home DIR     Isolated home, also settable via COWORK_HOME_OVERRIDE\n      --allow-provider-settings  Allow local provider setup\n      --allow-downloads         Get the runtime, agent programs and model facts\n      --enable-provider NAME    Allow this provider for the session\n      --provider-program NAME=FILE  Use an installed CLI by absolute path\n      --enable-tools            Enable the local tool catalog\n      --memory MODE             Read saved context and choose writes (review, auto) or keep it off (default)\n      --enable-mcp              Allow explicitly configured MCP servers\n  -h, --help         Print help\n  -V, --version      Print version\n\nSupply a quoted prompt for one turn, or no prompt for the REPL.\n"
+const HELP: str = "Cowork interactive AI coworker CLI\n\nUsage: cowork [OPTIONS] [PROMPT] [COMMAND]\n\nCommands:\n  migrate-agent-config  Migrate legacy .agent configuration into .cowork\n  help                  Print this message\n\nOptions:\n  -d, --dir <DIR>    Workspace directory to open\n  -p, --port <PORT>  Loopback port for the local server (default 0 selects a free port)\n  -c, --cli          Compatibility flag for the interactive CLI\n  -y, --yolo         Disable interactive approvals for local experiments\n      --server PATH  Path to the sibling cowork-server executable\n      --attach FILE  Attach using a private server_listening JSON startup file\n      --url URL      Attach to ws://127.0.0.1:PORT/ws\n      --home DIR     Folder for chats, settings and keys, also settable via COWORK_HOME_OVERRIDE.\n                     The default is that of the app, ~/.cowork-blood-desktop, with the providers allowed there\n      --allow-provider-settings  Allow local provider setup\n      --allow-downloads         Get the runtime, agent programs and model facts\n      --enable-provider NAME    Allow this provider for the session\n      --provider-program NAME=FILE  Use an installed CLI by absolute path\n      --enable-tools            Enable the local tool catalog\n      --memory MODE             Read saved context and choose writes (review, auto) or keep it off (default)\n      --enable-mcp              Allow explicitly configured MCP servers\n  -h, --help         Print help\n  -V, --version      Print version\n\nSupply a quoted prompt for one turn, or no prompt for the REPL.\n"
 
 const MIGRATE_HELP: str = "Migrate legacy .agent configuration directories into .cowork\n\nUsage: cowork migrate-agent-config\n"
 
@@ -28,6 +29,7 @@ struct Arguments {
     options: client.Options = client.Options { dir: "." },
     prompt: Option<str> = .None,
     help: str = "",
+    version: bool = false,
     migrate: bool = false,
     ready_file: str = "",
 }
@@ -45,7 +47,7 @@ fn parse_args(args: [str]) -> Arguments fails { Error } {
             if next >= i { i = next; continue }
             if arg == "--" { literals = true; continue }
             if arg == "--help" || arg == "-h" { parsed.help = HELP.clone(); return parsed }
-            if arg == "--version" || arg == "-V" { parsed.help = "cowork 0.1.0\n"; return parsed }
+            if arg == "--version" || arg == "-V" { parsed.version = true; return parsed }
             if parsed.prompt.is_none() && arg == "help" {
                 if i == args.len || args[i] == "help" { parsed.help = HELP.clone() }
                 else if args[i] == "migrate-agent-config" { parsed.help = MIGRATE_HELP.clone() }
@@ -74,7 +76,7 @@ fn parse_args(args: [str]) -> Arguments fails { Error } {
                         "-cli" | "c" => "--cli"
                         "-yolo" | "y" => "--yolo"
                         "h" => { parsed.help = HELP.clone(); return parsed }
-                        "V" => { parsed.help = "cowork 0.1.0\n"; return parsed }
+                        "V" => { parsed.version = true; return parsed }
                         _ => fail error("Unknown option. Run cowork --help.")
                     }
                     rest = rest[end..].clone()

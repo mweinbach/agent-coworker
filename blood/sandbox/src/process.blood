@@ -1,7 +1,7 @@
 /// Our own process, and those that a command leaves behind.
 namespace sandbox
 
-/// The functions of `c/process.c`. A program provides it, because Blood lets only programs do that.
+/// The functions of `c/process.c` and `c/windows.c`. A program provides it, because Blood lets only programs do that.
 pub shareable extern service SandboxSys {
     @target(os: "macos", os: "linux")
     priv fn blank_env(keep: [u8]) = "cowork_sandbox_blank_env";
@@ -9,6 +9,28 @@ pub shareable extern service SandboxSys {
     priv fn close_on_exec() = "cowork_sandbox_close_on_exec";
     @target(os: "macos")
     priv fn end(mark: [u8]) -> i64 = "cowork_sandbox_end";
+    @target(os: "windows")
+    priv fn supported() -> i64 = "cowork_sandbox_supported";
+    /// The run, or 0 and why not.
+    @target(os: "windows")
+    priv fn start(spec: [u8], line: [u8], cwd: [u8], env: [u8], mut why: [i64]) -> i64 = "cowork_sandbox_start";
+    @target(os: "windows")
+    priv fn read(run: i64, is_error: i64, mut to: [u8]) -> i64 = "cowork_sandbox_read";
+    @target(os: "windows")
+    priv fn ended(run: i64, ms: i64, mut code: [i64]) -> i64 = "cowork_sandbox_ended";
+    @target(os: "windows")
+    priv fn finish(run: i64) = "cowork_sandbox_finish";
+    @target(os: "windows")
+    priv fn pin(path: [u8]) -> i64 = "cowork_sandbox_pin";
+    @target(os: "windows")
+    priv fn unpin(pin: i64) = "cowork_sandbox_unpin";
+    @target(os: "windows")
+    priv fn temp(mut to: [u8]) -> i64 = "cowork_sandbox_temp";
+    @target(os: "windows")
+    priv fn system_dir(mut to: [u8]) -> i64 = "cowork_sandbox_system";
+    /// A bit for each drive that is a disk of this computer: 1 is `A:`.
+    @target(os: "windows")
+    priv fn disks() -> i64 = "cowork_sandbox_disks";
 }
 
 /// To be called when the server starts, after `std.sys.Env.snapshot()` and before anything else runs at the same time.
@@ -27,6 +49,6 @@ pub fn guard_server() needs { SandboxSys } {
     SandboxSys.close_on_exec()
 }
 
-/// Ends the processes of commands that ran with `mark`, also those that left their group. Linux needs no help: they end
-/// with the sandbox.
+/// Ends the processes of commands that ran with `mark`, also those that left their group. Linux and Windows need no help:
+/// there they end with the sandbox.
 priv fn end_processes(mark: str) needs { SandboxSys } { if std.os.target() is .MacOs { let _ = SandboxSys.end(std.bytes.of_str(mark)) } }

@@ -99,6 +99,13 @@ fn State.store_preferences(mut s: State) needs { std.sys.Fs } {
 /// supply neither the channel nor its own root of trust.
 fn developer_build() -> updater.Config { updater.Config { packaged: false, current_version: "development", target: "" } }
 
+/// A packaged copy knows its version. It has no key to check a release with, so a newer one is put in its place by hand.
+fn installed_build() -> updater.Config needs { std.sys.Fs, std.sys.Process } {
+    let config = developer_build()
+    if client.installed() is .Some(own) { config.packaged = true; config.current_version = own.version; config.target = own.target }
+    config
+}
+
 fn State.review_release(mut s: State) needs { ui_desktop.Host, std.sys.Fs } {
     let initial = updater.initial(s.release)
     if initial.status == "disabled" { s.release_result = .Some(move initial); return }

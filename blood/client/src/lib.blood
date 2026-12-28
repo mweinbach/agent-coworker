@@ -33,7 +33,12 @@ pub struct Options {
     /// Per-launch desktop consent only. Empty leaves the phone listener off.
     pub mobile_host: str = "",
     pub relay: Option<Relay> = .None,
+    /// Copies the chats, settings and keys of another Cowork into this home before the server serves.
+    pub bring: Option<Bring> = .None,
 }
+
+/// The `.cowork` folder of the other Cowork, and where its chats without a project go.
+pub struct Bring { pub from: str, pub chats: str }
 
 pub enum Event {
     /// The subprotocol, initialize answer and initialized notification all succeeded.
@@ -48,6 +53,8 @@ pub enum Event {
     Page { id: str, url: str },
     /// The answer to `Worker.open`: where the other project listens, or why it isn't open. Attach a worker of its own to it.
     Opened { path: str, url: str, token: str, error: str },
+    /// What came from the other Cowork: the report of the server, or an object with an `error`.
+    BroughtOver(std.json.Value),
     /// Last event. The reason is empty if the client chose to disconnect.
     Closed(str),
 }
@@ -86,7 +93,7 @@ priv const QUEUE_IN: u64 = QUEUE_OUT + FILE_BYTES
 
 /// Snapshot discovery and the server's small environment outside the worker task. The host's
 /// process environment service cannot be called safely from a fork.
-pub fn Worker.new() -> Worker needs { std.sys.Env } {
+pub fn Worker.new() -> Worker needs { std.sys.Env, std.sys.Process } {
     Worker.with_runtime(Runtime.capture())
 }
 
@@ -238,7 +245,7 @@ priv fn Worker.session(w: Worker, o: Options) needs { Io } fails { Error } {
     let .Ok(runtime) = w.runtime.try_recv() else { fail problem("A connection is already running.") }
     let child = launch(o,runtime)?
     defer child.close()
-    let peer = w.wait_for_server(mut child,o.mobile_host,o.relay)?
+    let peer = w.wait_for_server(mut child,o.mobile_host,o.relay,o.bring.is_some())?
     if w.stopped() { return }
     w.communicate(o, peer) { say =>
         // When the server is gone, the socket tells it.

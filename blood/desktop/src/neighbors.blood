@@ -249,6 +249,13 @@ fn AllWindows.lead_takes(mut d: AllWindows, root: str, move frame: protocol.Inco
     d.near.news = true
 }
 
+/// The folder of a chat that is followed without a window, as the sidebar names it.
+fn AllWindows.followed(d: AllWindows, chat: str) -> Option<str> {
+    if chat == "" { return .None }
+    for h in d.near.held { if h.root != d.main.root && h.chat_at(chat).is_some() { return .Some(h.list_key()) } }
+    .None
+}
+
 /// Whether an agent works in this chat while no window shows it.
 fn AllWindows.works_unseen(d: AllWindows, root: str, chat: str) -> bool {
     for s in d.small { if s.root == root && s.mode != .Utility && s.active == chat { return false } }
@@ -267,7 +274,7 @@ fn State.run_held(mut h: State, worker: client.Worker) needs { ui.desktop.Host, 
     for e in std.mem.take(mut h.effects) {
         match e {
             .Send(raw) => if !worker.send(raw) { worker.stop(); return }
-            .Notify => if h.notify { let _ = post_alert("A conversation in ${if h.one_off { "Chats" } else { folder_title(h.root) }} needs your attention.") }
+            .Notify(chat) => if h.notify { let _ = post_alert(chat) }
             _ => {}
         }
     }

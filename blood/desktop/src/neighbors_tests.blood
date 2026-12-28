@@ -176,6 +176,17 @@ test "an answer that came while another chat was open counts as unread, unless a
     assert !seen.main.chats[0].unread
 }
 
+test "an alert leads to a chat of another open project" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = at_work_in_notes()
+        d.main.act(.Workspace(PLANS))
+        arrive(mut d,PLANS)
+        d.follow_alert("a")
+        let _ = d.tend_neighbors(1)
+        assert d.main.root == NOTES && d.main.active == "a" && d.main.raise
+    }
+}
+
 test "the mark of a question goes when it is answered after coming back" {
     let d = at_work_in_notes()
     d.main.act(.Workspace(PLANS))

@@ -850,7 +850,7 @@ fn misplaced(w: ui.Scene<Msg>) -> str {
 fn semantic_ids_ok(w: ui.Scene<Msg>) -> bool { bad_node(w) == "" }
 
 /// The first accessible node that has the id of an earlier one, or no place in the window.
-priv fn bad_node(w: ui.Scene<Msg>) -> str {
+fn bad_node(w: ui.Scene<Msg>) -> str {
     let nodes: Vec<ui.engine.A11yNode> = []
     let removed: Vec<u64> = []
     let text: Vec<u8> = []
@@ -861,7 +861,7 @@ priv fn bad_node(w: ui.Scene<Msg>) -> str {
         let sized = n.w >= 0.0 && n.h >= 0.0 && n.x.is_finite() && n.y.is_finite() && n.w.is_finite() && n.h.is_finite()
         if keys.insert(n.id) && end <= text.len() && sized { continue }
         let label = if end <= text.len() { std.text.from_utf8_slice(text.view_of()[n.label_at.to_u64()..end]) ?? "" } else { "" }
-        return "The node \"$label\" at ${n.x},${n.y} repeats an id or has no size"
+        return "The node \"$label\" at ${n.x},${n.y} ${if sized { "repeats an id" } else { "has no size, ${n.w} x ${n.h}" }}"
     }
     ""
 }

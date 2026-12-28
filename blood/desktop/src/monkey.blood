@@ -1,0 +1,373 @@
+/// Random input for the scenes: clicks, drags, keys, text, wheel turns and new window sizes, all from one number.
+/// The same number gives the same input, so what breaks can be tried again.
+///
+///     cowork-desktop --monkey SCENE SEED STEPS [log]
+namespace desktop
+
+/// Text that people paste and type, and that is easy to get wrong.
+priv const MONKEY_WORDS: [str; 22] = ["a","Hello there","1234.5","=SUM(A1:B3)","=1/0","=A1","-","é","e\u{301}\u{302}","👩‍👩‍👧 family","שלום עולם","مرحبا","日本語のテキスト","one\ntwo\nthree","a\tb\tc\n1\t2\t3\n","\r\nline\r\n","    indented","# Title\n\n- item\n","<b>bold</b> & more","12/31/2026","long ","\u{200b}\u{feff}"]
+
+priv const MONKEY_KEYS: [i32; 22] = [ui.engine.HOST_KEY_TAB,ui.engine.HOST_KEY_ENTER,ui.engine.HOST_KEY_ENTER,ui.engine.HOST_KEY_ESCAPE,ui.engine.HOST_KEY_BACKSPACE,ui.engine.HOST_KEY_BACKSPACE,ui.engine.HOST_KEY_DELETE,ui.engine.HOST_KEY_UP,ui.engine.HOST_KEY_DOWN,ui.engine.HOST_KEY_LEFT,ui.engine.HOST_KEY_RIGHT,ui.engine.HOST_KEY_HOME,ui.engine.HOST_KEY_END,ui.engine.HOST_KEY_PAGE_UP,ui.engine.HOST_KEY_PAGE_DOWN,ui.engine.HOST_KEY_F1+1,ui.engine.HOST_KEY_F1+2,ui.engine.HOST_KEY_F1+4,ui.engine.HOST_KEY_F1+5,ui.engine.HOST_KEY_SPACE,ui.engine.HOST_KEY_LEFT,ui.engine.HOST_KEY_RIGHT]
+
+/// The keys that do something with Command.
+priv const MONKEY_CHORDS: str = "abcdefghijklmnopqrstuvwxyz0123456789+-=[]\\/,.;'`zzzyyvvvcxsab"
+
+struct Monkey {
+    s: State, w: ui.Scene<Msg>, sh: ui.Window, stand: SlideStand, pdf: PdfScene, kit: PictureFonts,
+    dice: u64, now: u64 = 1_000_000_000, log: bool = false, step: u64 = 0, size: (f32,f32),
+    /// The slowest step so far, in microseconds, and what it was.
+    slowest: u64 = 0, slow: str = "", did: str = "", why: str = "", trail: Vec<str> = [], most_nodes: u64 = 0,
+    /// What the app last copied.
+    clip: str = "",
+    file: MonkeyFile = MonkeyFile {}, checks: u64 = 0,
+    /// Steps since the open file was in sight.
+    away: u64 = 0,
+}
+
+bundle MonkeyHost = { ui.WindowHost, ui.desktop.Host, native_shell.System, drawing_fonts.FontFiles, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+
+@overflow(wrap)
+priv fn Monkey.roll(mut m: Monkey, n: u64) -> u64 {
+    m.dice += 0x9E3779B97F4A7C15
+    let z = m.dice
+    z = (z ^ (z >> 30))*0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27))*0x94D049BB133111EB
+    (z ^ (z >> 31)) % std.num.max(n,1)
+}
+
+fn Monkey.new(scene: str, seed: u64, log: bool) -> Monkey needs { MonkeyHost } {
+    let size: (f32,f32) = (1280.0,820.0)
+    let text = monkey_text(scene)
+    let s = fixture(if text.is_some() { "scene" } else { scene })
+    if text is .Some((name,body)) { s.monkey_edit(name,body) }
+    if s.sheet.is_open() { let _ = s.sheet_scene(scene,[]) }
+    if s.word_open() { let _ = s.word_scene(scene,[],ui.Size { w: size.0, h: size.1 }) }
+    let stand = SlideStand.new(drawing_fonts.FontBook.bundled_only())
+    let kit = PictureFonts { letters: [] }
+    let _ = s.resolve_fixture_jobs(mut kit)
+    s.fill_slides_scene(scene,mut stand)
+    s.feed.settle()
+    let w = ui.Scene.open<Msg>(4096,size.0,size.1)
+    w.prefer(.Instant)
+    let pdf = PdfScene {}
+    let m = Monkey { s: move s, w: move w, sh: ui.Window.headless(.Dark), stand: move stand, pdf: move pdf, kit: move kit, dice: seed, log, size }
+    for _ in 0..30 {
+        m.draw()
+        let is_moved = m.pdf.step(mut m.s,scene,m.w,1.0,[])
+        if m.s.text_scene_step(scene,m.w) { is_moved = true }
+        if !m.tend() && !is_moved { break }
+    }
+    m.begin_file()
+    m
+}
+
+priv fn Monkey.draw(mut m: Monkey) needs { ui.WindowHost } {
+    m.w.invalidate()
+    ui.prepare_headless_measure(mut m.w)
+    let ctx = ui.step_begin(mut m.w,mut m.sh)
+    if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0 {
+        ui.swap_draw_target(mut m.w)
+        draw(m.s,mut m.w.draft)
+        m.s.show_marks(mut m.w)
+        ui.swap_draw_target(mut m.w)
+        ui.step_end_draw(mut m.w,ctx.kind)
+    }
+    let _ = ui.step_finish(mut m.w,mut m.sh,ui.OutlineText {},ctx)
+}
+
+/// What the event loop does between two frames. True if it has to draw again.
+priv fn Monkey.tend(mut m: Monkey) -> bool needs { MonkeyHost } {
+    let why = ""
+    if m.s.look_around(1_800_000_000+m.now/1_000_000_000) { why = "look_around" }
+    if m.s.follow_mouse(mut m.w) { why = "follow_mouse" }
+    if m.s.tend_draft(mut m.w) { why = "tend_draft" }
+    if m.s.start_writing(mut m.w) { why = "start_writing" }
+    if m.s.follow_choice(mut m.w) { why = "follow_choice" }
+    if m.s.tend_rename(mut m.w) { why = "tend_rename" }
+    if m.paste() { why = "paste" }
+    if m.s.keep_window(mut m.sh,m.w) { why = "keep_window" }
+    // There are no textures here, so its pieces are never done.
+    if std.mem.take(mut m.s.sheet.clipboard) is .Some(text) { m.clip = move text }
+    let _ = m.s.sheet_frame(m.w,mut m.sh)
+    if m.s.sheet_measured(m.w) { why = "sheet_measured" }
+    if m.s.sheet.next_focus(m.w) is .Some(key) { m.w.input_with(mut m.s,.Focus { id: key },draw,on_scene); why = "next_focus" }
+    if m.s.edit_focus(m.w) is .Some(key) { m.w.input_with(mut m.s,.Focus { id: key },draw,on_scene); why = "edit_focus" }
+    if m.s.measured(m.w) { why = "measured" }
+    if m.s.text_in_window(mut m.sh,m.w) { why = "text" }
+    if m.word() { why = "word" }
+    if m.pdf.answer(mut m.s,[]) { why = "pdf" }
+    if m.s.slides.is_open() && m.s.slides.measured(m.w) { why = "slides" }
+    if m.s.slides.is_open() { m.stand.now += 0.4; m.s.answer_slides(mut m.stand) }
+    if m.s.resolve_fixture_jobs(mut m.kit) { why = "jobs" }
+    if m.effects() { why = "effects" }
+    m.s.quit = false
+    m.s.reconnect = false
+    if why != "" { m.why = why.clone() }
+    why != ""
+}
+
+/// One turn for the open document, without the clock of [[State.word_in_window]].
+priv fn Monkey.word(mut m: Monkey) -> bool needs { MonkeyHost } {
+    if m.s.word.doc.is_empty() && m.s.word.todo.is_empty() { return false }
+    let any = m.s.word_measure(m.w,1.0)
+    if m.s.word_turn(MONKEY_NOW) { any = true }
+    if std.mem.take(mut m.s.word.to_clipboard) is .Some(text) { m.clip = move text }
+    for _ in 0..8 { if !m.s.word_work() { break } }
+    any
+}
+
+/// Gives what a paste asks for, without the clipboard of this computer.
+priv fn Monkey.paste(mut m: Monkey) -> bool needs { drawing_fonts.FontFiles } {
+    if std.mem.take(mut m.s.copy_request) is .Some(copied) { m.clip = move copied }
+    if std.mem.take(mut m.s.slides.clip.write) is .Some(copied) { m.s.slides.clip.text = copied.clone(); m.clip = move copied }
+    let text = if m.clip != "" && m.step % 3 != 0 { m.clip.clone() } else { MONKEY_WORDS[m.step % MONKEY_WORDS.len()].clone() }
+    let any = false
+    if m.s.edit_open() && std.mem.replace(mut m.s.preview.editing[0].wants_paste,false) { m.s.act(.Edit(.Pasted(text.clone()))); any = true }
+    if std.mem.take(mut m.s.slides.clip.read) is .Some(plain) {
+        let own = m.s.slides.clip.token > 0 && text == m.s.slides.clip.text
+        m.s.slides.act(.Pasted(text.clone(),if plain { .Words } else if own { .Own } else { .Cells }))
+        any = true
+    }
+    if std.mem.take(mut m.s.paste_requested) { m.s.insert_lines(text); any = true }
+    if std.mem.take(mut m.s.word.paste) is .Some(is_plain) { m.s.word_action(.Pasted { text: text.clone(), is_plain }); any = true }
+    if std.mem.replace(mut m.s.sheet.paste_wanted,.None) is .Some(plain) { m.s.paste_cells(text,plain); any = true }
+    if std.mem.replace(mut m.s.sheet.macros.paste,.None) is .Some(place) { m.s.paste_text(place,text); any = true }
+    any
+}
+
+/// Answers some of the requests of the app with an error, and lets the others wait.
+priv fn Monkey.effects(mut m: Monkey) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let actions = std.mem.take(mut m.s.effects)
+    let any = false
+    for e in move actions {
+        match move e {
+            .WriteSheet(id) => m.s.write_sheet(id)
+            .ReadSheet { path, stamp } => m.s.read_sheet(path,stamp)
+            .WriteText(file) => m.s.write_text(file)
+            .MakeEntry { path, is_folder } => m.s.make_entry(path,is_folder)
+            .Send(raw) => {
+                let v = std.json.Value.parse(raw) ?? .Null
+                let id = string(v,"id")
+                if id == "" || m.roll(3) == 0 { continue }
+                m.s.receive(loose.object([("id",loose.text(id)),("error",loose.object([("code",number(500)),("message",loose.text("Not here."))]))]).encode())
+            }
+            .File { id, .. } => m.s.got_file(id,404,[])
+            _ => continue
+        }
+        any = true
+    }
+    any
+}
+
+priv fn Monkey.event(mut m: Monkey, kind: u32, a: i32, b: i32, mods: u32) needs { ui.WindowHost } {
+    m.now += 1_000_000
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: m.now }
+    let _ = m.sh.route_event_with(ev,mut m.w,mut m.s,draw,on_scene)
+}
+
+priv fn Monkey.point(mut m: Monkey, kind: u32, at: (f32,f32), mods: u32) needs { ui.WindowHost } {
+    m.event(kind,(at.0*16.0).to_i32(),(at.1*16.0).to_i32(),mods)
+}
+
+/// Types a text as the keyboard sends it.
+priv fn Monkey.type_text(mut m: Monkey, text: str) needs { MonkeyHost } {
+    for c in text.chars() {
+        if c < 32u32 { continue }
+        m.event(ui.engine.EV_TEXT,0,c.to_i32(),0u32)
+        m.draw()
+        let _ = m.tend()
+    }
+}
+
+/// A place to click at: mostly something that has a name, otherwise anywhere.
+priv fn Monkey.target(mut m: Monkey) -> ((f32,f32),str) {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = m.w.a11y.pack_full(mut nodes,mut removed,mut bytes)
+    // An open file gets most of the input.
+    let file: Option<ui.Rect> = if m.file.kind != "" && m.s.file_shown() && m.roll(10) < 8 { m.w.rect_of(preview_root(m.s)) } else { .None }
+    if m.roll(10) < (if file.is_some() { 4 } else { 7 }) && !nodes.is_empty() {
+        for _ in 0..12 {
+            let n = nodes[m.roll(nodes.len())]
+            // Mostly buttons and fields.
+            if !(n.role is 7 | 8 | 9 | 12) && m.roll(4) != 0 { continue }
+            if n.w <= 0.0 || n.h <= 0.0 { continue }
+            // A node is placed from the corner of the one it is in.
+            let (left,top) = (n.x,n.y)
+            let over = n.parent
+            for _ in 0..40 {
+                if over == 0 { break }
+                let .Some(k) = nodes.find_index({ it => it.id == over }) else { break }
+                left += nodes[k].x
+                top += nodes[k].y
+                over = nodes[k].parent
+            }
+            let x = left+n.w*(m.roll(90)+5).to_f32()/100.0
+            let y = top+n.h*(m.roll(90)+5).to_f32()/100.0
+            if x < 0.0 || y < 0.0 || x >= m.size.0 || y >= m.size.1 { continue }
+            if file is .Some(r) && !r.contains(x,y) { continue }
+            let end = n.label_at.to_u64()+n.label_len.to_u64()
+            let name = if end <= bytes.len() { std.text.from_utf8_slice(bytes.view_of()[n.label_at.to_u64()..end]) ?? "" } else { "" }
+            return ((x,y),shorten(name,60))
+        }
+    }
+    if file is .Some(r) && r.w >= 1.0 && r.h >= 1.0 { return ((r.x+m.roll(r.w.to_u64()+1).to_f32(),r.y+m.roll(r.h.to_u64()+1).to_f32()),"file") }
+    ((m.roll(m.size.0.to_u64()).to_f32(),m.roll(m.size.1.to_u64()).to_f32()),"")
+}
+
+/// Does one random thing, then lets the app settle. Gives what is wrong afterwards, or nothing.
+fn Monkey.go(mut m: Monkey) -> str needs { MonkeyHost } {
+    m.step += 1
+    let began = std.sys.Clock.now()
+    let kind = m.roll(100)
+    let shift: u32 = if m.roll(4) == 0 { 2u32 } else { 0u32 }
+    if kind < 42 {
+        let (at,name) = m.target()
+        let button: u32 = if m.roll(7) == 0 { 1u32 << ui.engine.BUTTON_SHIFT } else { 0u32 }
+        let times = if m.roll(6) == 0 { 2+m.roll(2) } else { 1 }
+        m.say("click $times at ${at.0},${at.1} button $button \"$name\"")
+        m.now += 500_000_000
+        m.point(ui.engine.EV_MOVE,at,0u32)
+        for _ in 0..times {
+            m.point(ui.engine.EV_DOWN,at,button | shift)
+            m.draw()
+            let _ = m.tend()
+            m.point(ui.engine.EV_UP,at,button | shift)
+        }
+    } else if kind < 52 {
+        let (from,name) = m.target()
+        let (to,_) = m.target()
+        m.say("drag ${from.0},${from.1} to ${to.0},${to.1} \"$name\"")
+        m.now += 500_000_000
+        m.point(ui.engine.EV_MOVE,from,0u32)
+        m.point(ui.engine.EV_DOWN,from,shift)
+        for i in 1..=5 {
+            let k = i.to_f32()/5.0
+            m.point(ui.engine.EV_MOVE,(from.0+(to.0-from.0)*k,from.1+(to.1-from.1)*k),shift)
+            m.draw()
+            let _ = m.tend()
+        }
+        // Sometimes the button is let go outside, or the window loses the keyboard first.
+        if m.roll(8) == 0 { m.event(ui.engine.EV_BLUR,0,0,0u32) }
+        m.point(ui.engine.EV_UP,if m.roll(8) == 0 { (-20.0,-30.0) } else { to },shift)
+    } else if kind < 64 {
+        let text = MONKEY_WORDS[m.roll(MONKEY_WORDS.len())].clone()
+        m.say("type ${std.json.encode(text)}")
+        m.type_text(text)
+    } else if kind < 79 {
+        let key = MONKEY_KEYS[m.roll(MONKEY_KEYS.len())]
+        let mods = shift | (if m.roll(4) == 0 { 1u32 } else { 0u32 }) | (if m.roll(8) == 0 { 4u32 } else { 0u32 })
+        let times = 1+(if m.roll(3) == 0 { m.roll(12) } else { 0 })
+        m.say("key $key mods $mods times $times")
+        for _ in 0..times { m.event(ui.engine.EV_KEY,key,0,mods); m.draw(); let _ = m.tend() }
+    } else if kind < 90 {
+        let c = MONKEY_CHORDS.byte(m.roll(MONKEY_CHORDS.len()))
+        let mods = 1u32 | shift | (if m.roll(8) == 0 { 4u32 } else { 0u32 })
+        m.say("chord ${std.text.from_scalar(c.to_u32())} mods $mods")
+        m.event(ui.engine.EV_KEY,c.to_i32(),0,mods)
+    } else if kind < 96 {
+        let (at,_) = m.target()
+        let dy = (m.roll(2400).to_f32()-1200.0)
+        let dx = if m.roll(4) == 0 { m.roll(600).to_f32()-300.0 } else { 0.0 }
+        m.say("wheel $dx,$dy at ${at.0},${at.1}")
+        m.point(ui.engine.EV_MOVE,at,0u32)
+        m.event(ui.engine.EV_SCROLL,(dx*16.0).to_i32(),(dy*16.0).to_i32(),if m.roll(10) == 0 { 1u32 } else { 0u32 })
+    } else if kind < 98 {
+        m.size = ((360+m.roll(1500)).to_f32(),(400+m.roll(800)).to_f32())
+        m.say("resize ${m.size.0} x ${m.size.1}")
+        m.event(ui.engine.EV_RESIZE,(m.size.0*16.0).to_i32(),(m.size.1*16.0).to_i32(),0u32)
+    } else {
+        m.say("wait")
+        m.event(ui.engine.EV_BLUR,0,0,0u32)
+        m.now += (1+m.roll(40))*1_000_000_000
+        m.event(ui.engine.EV_TICK,0,0,0u32)
+    }
+    let rounds: u64 = 0
+    m.draw()
+    m.trail.clear()
+    while m.tend() {
+        m.draw()
+        rounds += 1
+        if rounds > 56 { m.trail.push("[${m.why} stage ${m.s.slides.stage.0} x ${m.s.slides.stage.1} list ${m.s.slides.list_h} shots ${m.s.slides.image.is_none()} word ${m.s.word.pane.h} pdf ${m.s.pdf.is_busy()}]") }
+        if rounds >= 60 { break }
+    }
+    let took = (std.sys.Clock.now()-began)/1000
+    if took > m.slowest { m.slowest = took; m.slow = m.did.clone() }
+    if m.w.node_count() > m.most_nodes { m.most_nodes = m.w.node_count() }
+    if rounds >= 60 {
+        let k: view Marks = m.s.marks
+        return "The window never comes to rest (${m.why} at ${std.text.join(m.trail," ")} again ${k.again} held ${k.held} writing ${k.writing} sent ${k.sent} moved ${k.moved} extend ${k.extend.is_some()} all ${k.all} on ${k.on})"
+    }
+    // What fades out is still there for a moment.
+    for left in 0..4 {
+        let fault = m.fault()
+        if fault == "" { break }
+        if left == 3 { return fault }
+        m.now += 2_000_000_000
+        m.event(ui.engine.EV_TICK,0,0,0u32)
+        m.draw()
+        let _ = m.tend()
+    }
+    if m.file.kind != "" {
+        m.away = if m.s.file_shown() { 0 } else { m.away+1 }
+        if m.roll(12) == 0 {
+            let wrong = m.check_file()
+            if wrong != "" { return wrong }
+            m.checks += 1
+            m.draw()
+        }
+    }
+    m.s.wrong_state()
+}
+
+priv fn Monkey.fault(m: Monkey) -> str {
+    // A notice can cover the name of a button, and an empty selection on a slide has no outline.
+    let is_covered = m.s.error != "" || m.s.info != "" || m.s.browser.busy || !m.s.chrome.toasts.is_empty() || m.size.1 < 600.0
+    let bad = bad_node(m.w)
+    if bad != "" || is_covered || m.s.slides.is_open() { bad } else { misplaced(m.w) }
+}
+
+priv fn Monkey.say(mut m: Monkey, move what: str) needs { std.sys.Stdio } {
+    if m.log { std.sys.Stdio.eprintln("  ${m.step}  $what") }
+    m.did = move what
+}
+
+/// What can never be true of the state between two events.
+fn State.wrong_state(s: State) -> str {
+    let f = s.draft
+    if f.selection.caret > f.value.len() || f.selection.anchor > f.value.len() { return "The caret of the message is past its end" }
+    if !f.value.is_char_boundary(f.selection.caret) || !f.value.is_char_boundary(f.selection.anchor) { return "The caret of the message is inside a letter" }
+    if f.value.contains("\n") { return "The field of the message has two lines" }
+    if s.sheet.is_open() && s.file_shown() {
+        let at = s.sheet.picked.at
+        if at.row < 0 || at.col < 0 { return "The chosen cell is outside of the sheet" }
+    }
+    if s.slides.is_open() && !s.slides.facts.slides.is_empty() && !s.slides.facts.slides.any({ own => own.id == s.slides.current }) { return "The open slide is not in the deck" }
+    ""
+}
+
+/// Plays a scene with random input. Prints the first thing that is wrong, and how to see it again.
+fn monkey(args: [str]) -> u8 needs { MainThread } {
+    if args.len < 4 { std.sys.Stdio.eprintln("Use --monkey SCENE SEED STEPS [log]."); return 2 }
+    let seed = std.num.parse_u64(args[2]) ?? 1
+    let steps = std.num.parse_u64(args[3]) ?? 100
+    if !scene_names().contains(args[1]) && monkey_text(args[1]).is_none() { std.sys.Stdio.eprintln("Unknown scene."); return 2 }
+    provide { ui.desktop.Host.Memory, native_shell.System.Nothing, drawing_fonts.FontFiles.Nothing, std.sys.MemFs } {
+        let m = Monkey.new(args[1],seed,args.len > 4)
+        for _ in 0..steps {
+            // Back to the file when it has been out of sight for long.
+            if m.away > 25 {
+                let (step,dice,checks) = (m.step,m.dice,m.checks)
+                m = Monkey.new(args[1],dice,args.len > 4)
+                m.step = step
+                m.checks = checks
+            }
+            let wrong = m.go()
+            if wrong != "" && m.log { std.sys.Stdio.eprintln(accessibility_tree(m.w)) }
+            if wrong != "" { std.sys.Stdio.eprintln("WRONG ${args[1]} $seed step ${m.step}: $wrong. After: ${m.did}"); return 1 }
+        }
+        std.sys.Stdio.eprintln("ok ${args[1]} $seed  slowest ${m.slowest/1000} ms (${m.slow})  nodes ${m.most_nodes}  checked ${m.checks}")
+    }
+    0
+}

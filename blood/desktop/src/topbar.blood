@@ -39,7 +39,7 @@ fn topbar(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, now: Shown) {
         }
         if s.running != "" && (f.narrow || s.screen == .Preview || f.file_fills) { glyph(mut v,p,"stop","circle-stop","Stop current turn",false,.Interrupt) }
         v.space()
-        if !chat { action(mut v,p,"back",if s.active == "" { "Back" } else { "Back to chat" },.Soft,.Navigate(.Chat)) }
+        if !chat { action(mut v,p,"to-chat",if s.active == "" { "Back" } else { "Back to chat" },.Soft,.Navigate(.Chat)) }
         if chat && small { menu_button(mut v,p,s,"chat-actions","ellipsis","Chat actions") { small_menu(s,f) } }
         else if chat && s.has_rail() {
             let open = if f.narrow { s.chrome.rail_over || f.file_fills } else { f.rail > 0.0 || f.file_fills }

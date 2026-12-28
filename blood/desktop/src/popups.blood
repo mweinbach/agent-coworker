@@ -127,9 +127,10 @@ priv fn Popup.step(mut o: Popup, down: bool) {
     else { o.chosen = step_open(o.items,o.chosen,down) }
 }
 
+/// The next row that can be taken. A menu of the right button starts without a chosen row, and `from` is past the end then.
 priv fn step_open(items: Vec<MenuItem>, from: u64, down: bool) -> u64 {
     let n = items.len()
-    let at = from
+    let at = if from < n { from } else if down && n > 0 { n-1 } else { 0 }
     for _ in 0..n {
         at = if down { (at+1) % n } else { (at+n-1) % n }
         if !items[at].disabled { return at }

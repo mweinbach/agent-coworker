@@ -359,6 +359,13 @@ the macOS window buttons. Add `--chrome` to a capture to draw those buttons.
 Icons come from Lucide. Edit the list in `make-icons.mjs`, then run
 `bun blood/desktop/make-icons.mjs` to regenerate `src/icon_paths.blood`.
 
+`--monkey SCENE SEED STEPS [log]` plays random clicks, drags, keys, text and new
+window sizes in a scene, all from the number SEED, so that whatever breaks can be
+tried again. With an open file it also undoes and redoes everything now and then,
+and opens what it would save. Beside the scenes it knows the texts
+`edit-markdown`, `edit-code`, `edit-windows`, `edit-empty` and `edit-wide`. It
+prints the first thing that is wrong. `log` lists every step.
+
 `--list-scenes` names all scenes, such as `chat-demo`, `settings-models`, `word-editor` and
 `sheet-view-pivot`. Every active Rust screen has at least one. The deprecated
 durable Tasks view is left out.

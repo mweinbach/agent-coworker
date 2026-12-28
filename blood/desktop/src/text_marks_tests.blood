@@ -377,3 +377,21 @@ test "opening another chat keeps a new title for the chat that got it" {
     s.act(.Select("b"))
     assert s.chats[0].title == "Better" && s.chats[1].title == "B" && s.chrome.renaming == "" && s.active == "b"
 }
+
+test "extending a selection whose first words are gone ends instead of drawing without end" {
+    let s = State { ready_once: true, active: "a" }
+    s.feed.record("t","r",.Agent,"Cowork","Alpha beta gamma\n\nSecond paragraph","",true)
+    s.feed.settle()
+    let r = mark_rig(move s)
+    r.settle()
+    let (at,_) = r.find("Alpha")
+    assert at.w > 40.0
+    r.drag((at.x+4.0,at.y+at.h/2.0),(at.x+at.w-2.0,at.y+at.h/2.0))
+    assert r.s.marks.on
+    r.s.marks.low = MarkSpot {}
+    r.s.marks.start = ui.key("words that are gone")
+    r.s.marks.extend = .Some((at.x+20.0,at.y+at.h/2.0))
+    r.w.invalidate()
+    r.settle()
+    assert r.s.marks.extend.is_none()
+}

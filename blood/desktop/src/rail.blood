@@ -34,8 +34,11 @@ fn State.frame(s: State, w: f32) -> Frame {
     Frame { narrow, side, rail, page: left-rail-1.0, file_fills: false }
 }
 
-/// The width of the sidebar while it is open.
-fn State.side_width(s: State, w: f32) -> f32 { std.num.min(s.chrome.side_width,std.num.max(SIDE_MIN,w-CHAT_MIN)) }
+/// The width of the sidebar while it is open. A wide one gives way to the chat, also when the right column takes its part.
+fn State.side_width(s: State, w: f32) -> f32 {
+    let column = if s.files_open && s.has_rail() && !(s.chrome.tab is .File(_)) { RAIL_MIN+1.0 } else { 0.0 }
+    std.num.min(s.chrome.side_width,std.num.max(SIDE_MIN,w-CHAT_MIN-column))
+}
 
 /// The width of the right column while it is open. `left` is what the sidebar leaves.
 fn State.rail_width(s: State, left: f32) -> f32 {
@@ -295,14 +298,23 @@ priv fn tab_pill(s: State, tab: RailTab, i: u64, room: f32, mut v: ui.View<Msg>,
     let on = tab == s.chrome.tab
     let (name,h) = tab.picture()
     let label = tab.label()
-    let wide = room-if on { 54.0 } else { 32.0 }
+    let wide = if on { std.num.max(26.0,room-54.0) } else { room-32.0 }
+    let is_edited = !on && tab is .File(path) && (path == s.open_path() && s.file_edited() || s.chrome.parked.get_view(path) is .Some(d) && d.dirty || s.decks.parked.get_view(path) is .Some(d) && d.is_dirty())
+    // Without room for its name a tab is a picture that has one.
+    if !on && wide < 26.0 {
+        v.row("tab-$i",ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+            glyph(mut v,p,"open",name,label,false,.Rail(.Show(tab.clone())))
+            if is_edited { dot(mut v,p,"edited",.Accent) }
+        }
+        return
+    }
     let style = v.style(ui.Style { bg: .Some(if on { p.soft } else { p.ground }), hover_bg: .Some(if on { p.soft } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0 })
-    v.row("tab-$i",ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets { left: 7.0, right: if on { 4.0 } else { 7.0 } } }) { mut v =>
+    v.row("tab-$i",ui.Box { w: if on && room < 88.0 { .Fixed { pt: 88.0 } } else { .Hug }, h: .Fixed { pt: 28.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets { left: 7.0, right: if on { 4.0 } else { 7.0 } } }) { mut v =>
         v.on_click(.Rail(.Show(tab.clone())))
         symbol(mut v,"icon",name,13.0,if h == .Plain { if on { p.text } else { p.dim } } else { hue(p,h) })
-        if wide >= 26.0 { caption(mut v,"label",fitted(mut v,label,font(13.0,1),wide),if on { p.text } else { p.dim },13.0,1,false) }
+        caption(mut v,"label",fitted(mut v,label,font(13.0,1),wide),if on { p.text } else { p.dim },13.0,1,false)
         if on { small_glyph(mut v,p,"close","x","Close $label",false,.Rail(.Close(tab.clone()))) }
-        else if tab is .File(path) && (path == s.open_path() && s.file_edited() || s.chrome.parked.get_view(path) is .Some(d) && d.dirty || s.decks.parked.get_view(path) is .Some(d) && d.is_dirty()) { dot(mut v,p,"edited",.Accent) }
+        else if is_edited { dot(mut v,p,"edited",.Accent) }
     }
 }
 

@@ -1,0 +1,70 @@
+/// Random input in a few scenes, and what it broke before.
+namespace desktop
+
+/// The first thing that random input breaks in a scene, or nothing.
+priv fn played(scene: str, seed: u64, steps: u64) -> str needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    provide { ui.desktop.Host.Memory, native_shell.System.Nothing, drawing_fonts.FontFiles.Nothing, std.sys.MemFs } {
+        let m = Monkey.new(scene,seed,false)
+        for _ in 0..steps {
+            let wrong = m.go()
+            if wrong != "" { return "$scene $seed step ${m.step}: $wrong. After: ${m.did}" }
+        }
+        let wrong = m.check_file()
+        if wrong != "" { return "$scene $seed at the end: $wrong" }
+    }
+    ""
+}
+
+test "random input breaks neither chats nor open files" {
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks } {
+        for (scene,seed) in [("chat-demo",5u64),("setup-defaults",6),("edit-markdown",1),("edit-code",2),("word-editor",3),("sheet-editor",4),("slides-select",5)] {
+            let wrong = played(scene,seed,40)
+            if wrong != "" { std.sys.Stdio.eprintln(wrong) }
+            assert wrong == ""
+        }
+    }
+}
+
+test "a menu of the right button starts at its ends with the arrow keys" {
+    for (down,want) in [(true,0u64),(false,2)] {
+        let items: Vec<MenuItem> = [MenuItem { label: "Cut", msg: .Refresh },MenuItem { label: "Copy", msg: .Refresh },MenuItem { label: "Paste", msg: .Refresh }]
+        let s = State { popup: Popup { key: "context shape", items, chosen: std.u64.MAX }, ..State {} }
+        let _ = s.popup_action(.Move(down))
+        assert s.popup.chosen == want
+    }
+}
+
+priv fn drawn(s: State, wide: f32) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(8192,wide,800.0)
+    let sh = ui.FakeShell {}
+    for _ in 0..3 { let _ = w.step_with(s,mut sh,ui.OutlineText {},draw); w.invalidate() }
+    w
+}
+
+test "the bar of a narrow window has one id for each of its two ways back" {
+    let s = fixture("chat-demo")
+    s.act(.Navigate(.Projects))
+    let w = drawn(s,600.0)
+    let tree = accessibility_tree(w)
+    assert tree.contains("Back to chat") && bad_node(w) == ""
+}
+
+test "a wide sidebar gives way to the chat when the right column is open" {
+    let s = fixture("chat-demo")
+    s.side = true
+    s.chrome.side_width = SIDE_MAX
+    s.act(.Rail(.Show(.Context)))
+    assert s.frame(1180.0).side == SIDE_MAX
+    let f = s.frame(NARROW)
+    assert f.side == SIDE_MIN && f.rail == RAIL_MIN && f.page > 240.0
+    s.files_open = false
+    assert s.frame(NARROW).side == SIDE_MAX
+}
+
+test "a tab without room for its name still tells it" {
+    let s = fixture("chat-demo")
+    s.act(.Rail(.Show(.Context)))
+    for i in 0..9 { s.chrome.rail.push(.File("/work/Quarter $i.txt")) }
+    let w = drawn(s,1180.0)
+    assert accessibility_tree(w).contains("Quarter 3.txt") && misplaced(w) == ""
+}

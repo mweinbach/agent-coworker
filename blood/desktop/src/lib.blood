@@ -48,6 +48,7 @@ pub fn run_desktop(args: [str]) -> u8 needs { MainThread } {
     if args.len() == 1 && args[0] == "--verify-loopback" {
         return verify_loopback()
     }
+    if !args.is_empty() && args[0] == "--monkey" { return monkey(args) }
     if !args.is_empty() && args[0] is "--scene" | "--list-scenes" | "--bench" | "--scene-test" {
         return scenes(args)
     }

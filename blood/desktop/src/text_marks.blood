@@ -482,12 +482,15 @@ fn State.show_marks(mut s: State, mut w: ui.Scene<Msg>) {
     for i in 0..w.draft.decl.len() { if w.draft.decl.id[i] == s.marks.scope { area = .Some(i); break } }
     let .Some(area) = area else { s.unmark(); return }
     let texts = mark_texts(w.draft.decl,w.slab.shown,area)
-    if s.marks.held || s.marks.extend.is_some() || s.marks.all { s.read_marks(mut w,texts,area) }
+    if s.marks.held || s.marks.extend.is_some() || s.marks.all {
+        // A press with Shift after the words that it starts from are gone selects nothing. Left waiting, it would draw without end.
+        if !s.read_marks(mut w,texts,area) { s.marks.extend = .None }
+    }
     if s.marks.on { s.colour_marks(mut w,texts,area) }
 }
 
-/// Moves the ends of the selection to the press and the pointer.
-priv fn State.read_marks(mut s: State, mut w: ui.Scene<Msg>, texts: Vec<MarkText>, area: u64) {
+/// Moves the ends of the selection to the press and the pointer. False if the words of one of them are not there.
+priv fn State.read_marks(mut s: State, mut w: ui.Scene<Msg>, texts: Vec<MarkText>, area: u64) -> bool {
     if s.marks.all {
         s.marks.all = false
         s.marks.held = false
@@ -496,27 +499,30 @@ priv fn State.read_marks(mut s: State, mut w: ui.Scene<Msg>, texts: Vec<MarkText
         s.marks.high = MarkSpot {}
         let end = MarkSpot { row: std.u64.MAX }
         s.marks.head = (end,end)
-        return
+        return true
     }
-    if s.marks.clicks == 1 && !s.marks.moved { return }
+    if s.marks.clicks == 1 && !s.marks.moved { return false }
     // The press is found again each time, because its row can have moved, until a selection is extended.
     if s.marks.extend.is_none() && s.marks.down_ns == 0 || s.marks.low.id.is_none() {
         for t in texts {
-            if w.draft.decl.id[t.node] != s.marks.start || t.at.is_none() { continue }
+            if w.draft.decl.id[t.node] != s.marks.start { continue }
+            // New words have their place in the next frame.
+            if t.at.is_none() { return true }
             let (a,b) = spot_range(mut w,t,texts,area,s.marks.offset,s.marks.unit)
             s.marks.low = a
             s.marks.high = b
             break
         }
-        if s.marks.low.id.is_none() { return }
+        if s.marks.low.id.is_none() { return false }
     }
     let to = s.marks.extend ?? s.marks.now
-    let .Some(near) = nearest(w.slab.shown,texts,to) else { return }
+    let .Some(near) = nearest(w.slab.shown,texts,to) else { return false }
     let r = w.slab.shown.presented[near.at ?? 0]
     s.marks.head = spot_range(mut w,near,texts,area,(to.0-r.x,to.1-r.y),s.marks.unit)
     let (a,b) = s.marks.head
     s.marks.on = s.marks.unit != .Letter || a.id != s.marks.low.id || a.at != s.marks.low.at || b.at != s.marks.high.at
     if !w.draft.has_pending_measure() { s.marks.extend = .None } else { s.marks.again = true }
+    true
 }
 
 /// What a press with this unit selects at a place in a text.

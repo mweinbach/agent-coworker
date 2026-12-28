@@ -1,0 +1,183 @@
+/// What random input checks in the open file: undo goes back to the file as it was opened, redo comes back to where one was,
+/// and what gets saved opens again.
+namespace desktop
+
+/// With this many steps the oldest ones may be gone, so that undo doesn't go back to the start.
+priv const MONKEY_DEEP: u64 = 90
+
+/// A file as it was when the run began.
+struct MonkeyFile { kind: str = "", path: str = "", start: Vec<u8> = [], is_deep: bool = false }
+
+/// The scenes that are only for random input: texts that are being edited.
+fn monkey_text(scene: str) -> Option<(str,str)> {
+    match scene {
+        "edit-markdown" => .Some(("Notes.md","# Title\n\nSome **bold** words and a [link](https://example.com).\n\n- one\n- two\n\n```py\nprint(1)\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"))
+        "edit-code" => .Some(("main.py",many_steps()))
+        "edit-windows" => .Some(("Old.txt","One\r\nTwo\r\n\r\nFour\tfive\r\n"))
+        "edit-empty" => .Some(("Empty.txt",""))
+        "edit-wide" => .Some(("Wide.json","{\"a\": \"${std.text.repeat("wide and wider ",400)}\"}"))
+        _ => .None
+    }
+}
+
+priv fn many_steps() -> str {
+    let out = ""
+    for i in 0..60 { out.push("def step_$i(x):\n    return x * $i  # שלום 日本語 👩‍👩‍👧\n\n") }
+    out
+}
+
+/// Opens a text in the editor.
+fn State.monkey_edit(mut s: State, name: str, body: str) needs { std.sys.Fs } {
+    s.link = .Open
+    s.reconnect = false
+    s.outside = Outside {}
+    let path = std.path.join(s.root,name)
+    let _ = try std.sys.Fs.make_dir_all(s.root)
+    let _ = try std.sys.Fs.write(path,std.bytes.of_str(body))
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(path,std.bytes.of_str(body)) })
+    s.act(.Edit(.Toggle))
+}
+
+/// Which editor is open and in sight, if nothing in it is half done.
+priv fn Monkey.editor(m: Monkey) -> str {
+    let s: view State = m.s
+    if s.edit_open() { return "text" }
+    if !s.file_shown() { return "" }
+    if s.word_open() { return if s.word.doc[0].is_editable && s.word.todo.is_empty() && s.word.doc[0].composing == "" { "word" } else { "" } }
+    if s.sheet.is_open() { return if s.sheet.entry is .None && !s.sheet.read_only && !s.sheet.macros.holds() { "sheet" } else { "" } }
+    if s.slides.is_open() && s.slides.has_slide() { return if s.slides.typing.is_none() && s.slides.notes.text == s.slides.notes.before && !s.slides.is_showing() && m.stand.desk.decks.contains(s.slides.deck) { "slides" } else { "" } }
+    ""
+}
+
+/// The open file as bytes, as it would be saved. What can't be saved gives its error.
+priv fn Monkey.file_bytes(mut m: Monkey, kind: str) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { FileError } {
+    match kind {
+        "text" => std.bytes.of_str(m.s.preview.editing[0].pane.text)
+        "word" => m.s.word.doc[0].session.save(mut m.s.word.doc[0].fonts) catch { doc_session.Error { message, .. } => fail FileError { message } }
+        "sheet" => m.s.sheet.file[0].save() catch { workbooks.Error { message, .. } => fail FileError { message } }
+        _ => {
+            let .Some(o) = m.stand.desk.decks.remove(m.s.slides.deck) else { fail FileError { message: "The deck is gone." } }
+            o.untype()
+            let before = o.now.version
+            let bytes = try o.ed.deck.save()
+            let _ = o.ed.version()
+            let _ = o.ed.restore(before)
+            m.stand.desk.decks.insert(m.s.slides.deck,move o)
+            match move bytes { .Ok(b) => b, .Err(e) => fail FileError { message: e.message.clone() } }
+        }
+    }
+}
+
+priv fn Monkey.can_step(m: Monkey, kind: str, forward: bool) -> bool {
+    match kind {
+        "text" => if forward { !m.s.preview.editing[0].pane.redo.is_empty() } else { !m.s.preview.editing[0].pane.undo.is_empty() }
+        "word" => if forward { m.s.word.doc[0].session.can_redo() } else { m.s.word.doc[0].session.can_undo() }
+        "sheet" => if forward { !m.s.sheet.redo.is_empty() } else { !m.s.sheet.undo.is_empty() }
+        _ => if forward { m.s.slides.facts.can_redo } else { m.s.slides.facts.can_undo }
+    }
+}
+
+priv fn Monkey.step_file(mut m: Monkey, kind: str, forward: bool) needs { MonkeyHost } {
+    match kind {
+        "text" => m.s.edit_action(.Pane(.Undo(forward)))
+        "word" => { m.s.word_action(if forward { .Redo } else { .Undo }); let _ = m.s.word_turn(MONKEY_NOW) }
+        "sheet" => m.s.sheet_step(forward)
+        _ => { m.s.slides.act(if forward { .Redo } else { .Undo }); m.s.answer_slides(mut m.stand) }
+    }
+}
+
+const MONKEY_NOW: str = "2026-12-28T09:30:00Z"
+
+/// Remembers the file as it is before anything was done.
+fn Monkey.begin_file(mut m: Monkey) needs { MonkeyHost } {
+    let kind = m.editor()
+    m.file = MonkeyFile {}
+    if kind == "" { return }
+    let .Ok(start) = try m.file_bytes(kind) else { return }
+    // A scene may have changed the file itself.
+    m.file = MonkeyFile { kind, path: m.s.open_path(), start, is_deep: m.can_step(kind,false) }
+}
+
+/// Undoes everything and redoes it. Gives what is wrong, or nothing.
+fn Monkey.check_file(mut m: Monkey) -> str needs { MonkeyHost } {
+    let kind = m.editor()
+    if kind == "" { return "" }
+    // Another file came to the front.
+    if kind != m.file.kind || m.s.open_path() != m.file.path { m.begin_file(); return "" }
+    let now = m.file_bytes(kind) catch { FileError { message } => return "The $kind can't be saved: $message" }
+    let steps: u64 = 0
+    while m.can_step(kind,false) && steps < 400 { m.step_file(kind,false); steps += 1 }
+    if m.can_step(kind,false) { return "Undo in the $kind never ends" }
+    if steps >= MONKEY_DEEP { m.file.is_deep = true }
+    let first = m.file_bytes(kind) catch { FileError { message } => return "The $kind can't be saved after undo: $message" }
+    if !m.file.is_deep && first != m.file.start { return "Undoing all $steps steps in the $kind doesn't give the file as it was opened. ${differs(m.file.start,first)}" }
+    for i in 0..steps {
+        if !m.can_step(kind,true) { return "Only $i of $steps steps in the $kind can be redone" }
+        m.step_file(kind,true)
+    }
+    let last = m.file_bytes(kind) catch { FileError { message } => return "The $kind can't be saved after redo: $message" }
+    if last != now { return "Redoing $steps steps in the $kind doesn't give the same file. ${differs(now,last)}" }
+    m.reopen(kind,now)
+}
+
+/// Opens what was saved, as if the app had started again.
+priv fn Monkey.reopen(mut m: Monkey, kind: str, bytes: Vec<u8>) -> str needs { MonkeyHost } {
+    match kind {
+        "sheet" => {
+            let fonts = sheet_fonts([])
+            let again = open_sheet_file(m.s.sheet.path,bytes.clone(),m.s.sheet.clock,mut fonts) catch { FileError { message } => return "The saved sheet doesn't open: $message" }
+            let (own,other) = (m.s.sheet.book(),again.book())
+            if own.sheets.len() != other.sheets.len() { return "The saved workbook has ${other.sheets.len()} sheets and not ${own.sheets.len()}" }
+            for i in 0..own.sheets.len() {
+                let name = own.sheets[i].name.clone()
+                let here = try workbooks.text_file(own,.Some(name.clone()),"a.csv")
+                let there = try workbooks.text_file(other,.Some(name.clone()),"a.csv")
+                if here is .Ok(a) && there is .Ok(b) && a.bytes != b.bytes {
+                    return "The sheet \"$name\" has other values after saving. ${text_differs(a.bytes,b.bytes)}"
+                }
+            }
+        }
+        "slides" => {
+            let fonts = sheet_fonts([])
+            let again = presentations.open_with_fonts(mut fonts,bytes,"2026-12-28") catch { presentations.Error { message, .. } => return "The saved deck doesn't open: $message" }
+            if again.slides.len() != m.s.slides.facts.slides.len() { return "The saved deck has ${again.slides.len()} slides and not ${m.s.slides.facts.slides.len()}" }
+        }
+        "word" => { let _ = doc_session.Session.open(bytes.clone(),doc_session.OpenOptions {}) catch { doc_session.Error { message, .. } => return "The saved document doesn't open: $message" } }
+        _ => {}
+    }
+    ""
+}
+
+priv fn part_bytes(p: office_files.Package, name: str) -> Option<Vec<u8>> { (try p.read(name)).ok() }
+
+/// The parts of two Office files that differ, and where.
+priv fn differs(a: Vec<u8>, b: Vec<u8>) -> str {
+    let one = office_files.Package.open(a.clone(),.Word) catch { office_files.Error { .. } => return text_differs(a,b) }
+    let two = office_files.Package.open(b.clone(),.Word) catch { office_files.Error { .. } => return text_differs(a,b) }
+    let out = ""
+    for name in one.names() {
+        let left = part_bytes(one,name)
+        let right = part_bytes(two,name)
+        if left == right { continue }
+        out.push(" $name: ")
+        out.push(if left is .Some(x) && right is .Some(y) { text_differs(x,y) } else { "gone" })
+    }
+    for name in two.names() { if part_bytes(one,name).is_none() { out.push(" $name: new") } }
+    if out == "" { "Only the order or packing of the parts" } else { out }
+}
+
+/// The first place where two texts differ.
+priv fn text_differs(a: Vec<u8>, b: Vec<u8>) -> str {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    let from = if i > 80 { i-80 } else { 0 }
+    let one = shown_bytes(a.view_of()[from..std.num.min(a.len(),i+120)])
+    let two = shown_bytes(b.view_of()[from..std.num.min(b.len(),i+120)])
+    "at $i <<$one>> and <<$two>>"
+}
+
+priv fn shown_bytes(b: [u8]) -> str {
+    let out = ""
+    for c in b { if c >= 32 && c < 127 { std.text.push_char(mut out,std.text.Char(c.to_u32())) } else { out.push("·") } }
+    out
+}

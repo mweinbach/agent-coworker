@@ -222,7 +222,7 @@ priv fn starter_picker(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
             for (i,name) in [(2u64,"Document"),(3u64,"Spreadsheet"),(4u64,"Presentation")] {
                 let item = items[i].clone()
                 if compact { glyph(mut v,p,"make-$i",item.icon,item.label,false,item.msg.clone()) }
-                else { action_icon(mut v,p,"make-$i",item.icon,name,.Muted,item.msg.clone(),.Small); v.describe(0,item.label) }
+                else { action_icon(mut v,p,"make-$i",item.icon,name,.Muted,item.msg.clone(),.Small) }
             }
         }
     }

@@ -310,6 +310,7 @@ fn Monkey.go(mut m: Monkey) -> str needs { MonkeyHost } {
         let _ = m.tend()
     }
     if m.file.kind != "" {
+        m.count_steps()
         m.away = if m.s.file_shown() { 0 } else { m.away+1 }
         if m.roll(12) == 0 {
             let wrong = m.check_file()
@@ -323,9 +324,10 @@ fn Monkey.go(mut m: Monkey) -> str needs { MonkeyHost } {
 
 priv fn Monkey.fault(m: Monkey) -> str {
     // A notice can cover the name of a button, and an empty selection on a slide has no outline.
-    let is_covered = m.s.error != "" || m.s.info != "" || m.s.browser.busy || !m.s.chrome.toasts.is_empty() || m.size.1 < 600.0
+    let is_covered = m.s.error != "" || m.s.info != "" || m.s.browser.busy || m.s.sheet.opening.is_some() || !m.s.chrome.toasts.is_empty() || m.size.1 < 600.0
     let bad = bad_node(m.w)
-    if bad != "" || is_covered || m.s.slides.is_open() { bad } else { misplaced(m.w) }
+    if is_covered { return if bad.ends_with("no accessible name") { "" } else { bad } }
+    if bad != "" || m.s.slides.is_open() { bad } else { misplaced(m.w) }
 }
 
 priv fn Monkey.say(mut m: Monkey, move what: str) needs { std.sys.Stdio } {

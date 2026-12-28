@@ -147,8 +147,11 @@ fn State.marks_action(mut s: State, action: MarkAction) {
     }
 }
 
+/// Nothing is selected any more. What still waits for the words goes too: `follow_mouse` would draw for it without end.
 fn State.unmark(mut s: State) {
     s.marks.on = false
+    s.marks.extend = .None
+    s.marks.all = false
     s.marks.scope = ui.Id.none()
     s.marks.start = ui.Id.none()
     s.marks.rows.clear()
@@ -477,7 +480,7 @@ fn State.show_marks(mut s: State, mut w: ui.Scene<Msg>) {
     s.measure_letters(mut w)
     s.place_letters(mut w)
     if s.marks.held && s.marks.writing { s.answer_draft(mut w); return }
-    if s.marks.scope.is_none() { return }
+    if s.marks.scope.is_none() { s.unmark(); return }
     let area: Option<u64> = .None
     for i in 0..w.draft.decl.len() { if w.draft.decl.id[i] == s.marks.scope { area = .Some(i); break } }
     let .Some(area) = area else { s.unmark(); return }

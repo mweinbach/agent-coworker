@@ -395,3 +395,15 @@ test "extending a selection whose first words are gone ends instead of drawing w
     r.settle()
     assert r.s.marks.extend.is_none()
 }
+
+test "selecting all of a page that is gone ends instead of drawing without end" {
+    let s = State { ready_once: true, active: "a" }
+    s.feed.record("t","r",.Agent,"Cowork","Alpha beta gamma","",true)
+    s.feed.settle()
+    let r = mark_rig(move s)
+    r.settle()
+    r.s.act(.Marks(.All))
+    r.w.invalidate()
+    r.settle()
+    assert !r.s.marks.all && !r.s.marks.on
+}

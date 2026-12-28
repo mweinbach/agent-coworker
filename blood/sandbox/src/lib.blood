@@ -22,7 +22,7 @@
 /// - On macOS a command can only use terminals that it opened itself. In Rust it can ask for a password in another window.
 ///
 /// What it can't do:
-/// - Windows has no sandbox here yet. Commands need the user's approval there, or are refused.
+/// - Windows before 11 24H2 has no sandbox. Commands need the user's approval there, or are refused.
 /// - Hiding is for the sandbox. With full access and the network there is none.
 /// - Every program of the user can be asked for the environment it was started with on macOS, and no rule prevents it.
 ///   [[guard_server]] helps for ours, but not for keys that the user exports in a shell.

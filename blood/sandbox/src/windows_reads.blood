@@ -1,0 +1,75 @@
+/// What a command on Windows may read. Its sandbox closes everything but Windows itself and what we name.
+namespace sandbox
+
+/// Of Cowork's own folder. The rest is about all projects.
+priv const SHOWN_OF_COWORK: [str; 3] = ["skills", "plugins", "runtime"]
+
+/// Variables that name the folder of a tool.
+priv const TOOL_FOLDERS: [str; 16] = [
+    "PYTHONHOME", "VCINSTALLDIR", "VSINSTALLDIR", "VCPKG_ROOT", "GOPATH", "GOROOT", "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "NVM_HOME", "NVM_SYMLINK",
+    "DOTNET_ROOT", "CONDA_PREFIX", "VIRTUAL_ENV", "PYENV_ROOT", "UV_FIND_LINKS",
+]
+
+/// Variables with a list of folders.
+priv const TOOL_LISTS: [str; 4] = ["PATH", "PSModulePath", "PYTHONPATH", "NODE_PATH"]
+
+/// Where tools are in the user's home folder. None of these has logins, or [[credential_paths]] names them.
+priv const TOOLS_OF_HOME: [str; 10] = [
+    r"AppData\Local\Programs", r"AppData\Local\Microsoft\WindowsApps", r"AppData\Local\nvm", r"AppData\Roaming\nvm", r"AppData\Roaming\npm",
+    r"AppData\Roaming\uv\python", r"AppData\Roaming\Python", r".cargo\bin", ".rustup", r"scoop\apps",
+]
+
+/// For Git's name and address of the user.
+priv const SETTINGS_OF_HOME: [str; 3] = [".gitconfig", r".config\git\config", r".config\git\ignore"]
+
+/// `plan` is already done otherwise.
+priv fn add_reads(mut plan: sandbox_core.Plan, r: Request) needs { std.sys.Fs } {
+    let homes: Vec<str> = []
+    for name in ["USERPROFILE", "HOME"] { if r.env.get(name) is .Some(dir) && dir.trim() != "" { add_once(mut homes, config.canonicalize(dir.trim())) } }
+    let own: Vec<str> = [config.canonicalize(f) for f in r.own_folders]
+    // A folder in the network, for example, isn't among those of [[SandboxState.top_folders]].
+    let cwd = config.canonicalize(r.cwd)
+    if plan.everywhere && !plan.writable.any({ w => is_in(cwd, w.path) }) { plan.writable.push(sandbox_core.Writable { path: cwd }) }
+    add_read(mut plan, own, false, r.cwd)
+    if r.policy is .NoProjectWrite { projects, .. } { for p in projects { add_read(mut plan, own, false, p) } }
+    for path in r.readable { add_read(mut plan, own, false, path) }
+    for o in own { for name in SHOWN_OF_COWORK { add_read(mut plan, own, false, config.join(o, name)) } }
+
+    let tools: Vec<str> = []
+    if parent_of(r.command.file) is .Some(dir) { tools.push(dir) }
+    for e in r.env.entries_bytes() {
+        let (name, value) = (std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value).trim())
+        let upper = std.text.ascii_upper_str(name)
+        if TOOL_LISTS.any({ t => std.text.eq_ignore_ascii_case(t, name) }) {
+            for dir in std.path.split_paths_in(std.path.host_flavor(), value) { tools.push(dir.trim()) }
+        } else if upper.starts_with("COWORK_RUNTIME_") || TOOL_FOLDERS.any({ t => t == upper }) { tools.push(value) }
+    }
+    for home in homes {
+        for name in TOOLS_OF_HOME { tools.push(config.join(home, name)) }
+        for name in SETTINGS_OF_HOME { tools.push(config.join(home, name)) }
+    }
+    let windows = config.canonicalize(r.env.get("SystemRoot") ?? r"C:\Windows")
+    // The one part of Windows' own folder that isn't open to begin with. Windows PowerShell finds no `Get-ChildItem` without it.
+    add_read(mut plan, own, true, config.join(windows, r"System32\WindowsPowerShell\v1.0\Modules"))
+    for t in tools {
+        if !std.path.is_abs_in(std.path.host_flavor(), t) || is_in(t, windows) { continue }
+        // A list like `PATH` can name any folder. One with the whole home folder in it would open everything.
+        if homes.any({ h => is_in(h, config.canonicalize(t)) }) { continue }
+        add_read(mut plan, own, true, t)
+    }
+}
+
+/// Leaves out what isn't there, and what the command may read or must not read anyway. `own` are Cowork's folders.
+priv fn add_read(mut plan: sandbox_core.Plan, own: [str], is_tool: bool, path: str) needs { std.sys.Fs } {
+    let real = config.canonicalize(path)
+    if kind_of(real).is_none() || parent_of(real).is_none() { return }
+    let over: Vec<str> = []
+    for h in plan.hidden { if !(h.kind is .Missing) && is_in(real, h.path) { over.push(h.path.clone()) } }
+    // What is in Cowork's own folder may get a rule of its own, but not what is hidden for itself.
+    if over.any({ h => h == real || !is_one_of(h, own) }) { return }
+    // What opens it already has to be inside of what hides it.
+    let deepest = over.fold("", { a, h => if a.len() > h.len() { a } else { h.clone() } })
+    if plan.writable.any({ w => is_in(real, w.path) && w.path.len() > deepest.len() }) { return }
+    if plan.readable.any({ r => is_in(real, r) && r.len() > deepest.len() }) { return }
+    if is_tool { add_once(mut plan.tools, real) } else { add_once(mut plan.readable, real) }
+}

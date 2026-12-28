@@ -1,0 +1,71 @@
+/// What Windows is told, checked against bytes that `processmodel.dll` took on a real computer.
+namespace sandbox_core
+
+test "arguments survive being one line" {
+    let line = windows_line(Command { file: r"C:\Program Files\a.exe", args: ["plain", "two words", "", r"C:\dir\", r"C:\my dir\", "say \"hi\"", r#"a\"b"#, r"a\\b c"] })
+    assert line == r#""C:\Program Files\a.exe" plain "two words" "" C:\dir\ "C:\my dir\\" "say \"hi\"" "a\\\"b" "a\\b c""#
+}
+
+/// Reads the four bytes at `at`.
+priv fn u32_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16 | b[at + 3].to_u64() << 24 }
+
+priv fn u16_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+
+/// Where a field of a table is, as any reader of FlatBuffers finds it.
+priv fn field(b: [u8], table: u64, id: u64) -> Option<u64> {
+    let list = table - u32_at(b, table)
+    if u16_at(b, list) <= 4 + 2 * id { return .None }
+    let at = u16_at(b, list + 4 + 2 * id)
+    if at == 0 { .None } else { .Some(table + at) }
+}
+
+priv fn text_at(b: [u8], from: u64) -> str {
+    let at = from + u32_at(b, from)
+    assert at % 4 == 0 && b[at + 4 + u32_at(b, at)] == 0
+    std.text.from_utf8_lossy(b[at + 4..at + 4 + u32_at(b, at)])
+}
+
+priv fn texts_at(b: [u8], from: Option<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(f) = from else { return out }
+    let at = f + u32_at(b, f)
+    for i in 0..u32_at(b, at) { out.push(text_at(b, at + 4 + 4 * i)) }
+    out
+}
+
+test "a plan for Windows" {
+    let plan = Plan {
+        network: false,
+        writable: [Writable { path: r"C:\ws" }, Writable { path: r"C:\temp" }, Writable { path: r"C:\ws\both" }],
+        read_only: [ReadOnly { path: r"C:\ws\.git" }, ReadOnly { path: r"c:\WS\both" }], readable: [r"C:\ws\.git", r"C:\seen"], tools: [r"C:\Program Files\Git"],
+        hidden: [Hidden { path: r"C:\seen", kind: .Folder }, Hidden { path: r"C:\nothing", kind: .Missing }],
+    }
+    let b = windows_spec(plan, true)
+    let root = u32_at(b, 0)
+    assert root % 8 == 0 && std.text.from_utf8_lossy(b[4..8]) == "PSEC"
+    assert field(b, root, 0) is .Some(v) && u16_at(b, v) == 1 && u16_at(b, v + 2) == 0
+    assert field(b, root, 1).is_none() && field(b, root, 2).is_none() && field(b, root, 8).is_none()
+    assert field(b, root, 3) is .Some(ui) && ui % 8 == 0 && u32_at(b, ui) == 0x3ff && u32_at(b, ui + 4) == 0
+    assert texts_at(b, field(b, root, 4)) == [r"C:\ws", r"C:\temp"]
+    assert texts_at(b, field(b, root, 5)) == [r"C:\ws\.git", r"c:\WS\both", r"C:\Program Files\Git"]
+    assert texts_at(b, field(b, root, 6)) == [r"C:\seen"]
+    let .Some(net) = field(b, root, 7) else { assert false; return }
+    let policy = net + u32_at(b, net)
+    assert field(b, policy, 0).is_none() && field(b, policy, 2).is_none() && field(b, policy, 3).is_none()
+    let .Some(out) = field(b, policy, 1) else { assert false; return }
+    let rule = out + u32_at(b, out)
+    assert field(b, rule, 0) is .Some(first) && b[first] == 0
+    assert texts_at(windows_spec(plan, false), field(windows_spec(plan, false), root, 5)).len() == 2
+}
+
+test "the network on Windows" {
+    let b = windows_spec(Plan { network: true }, true)
+    let root = u32_at(b, 0)
+    assert field(b, root, 1) is .Some(caps) && text_at(b, caps) == "internetClient,privateNetworkClientServer,networkLoopback"
+    assert field(b, root, 4).is_none() && field(b, root, 5).is_none() && field(b, root, 6).is_none()
+    let .Some(net) = field(b, root, 7) else { assert false; return }
+    let policy = net + u32_at(b, net)
+    assert field(b, policy, 2) is .Some(peer) && text_at(b, peer) == "MXC-Loopback"
+    let .Some(out) = field(b, policy, 1) else { assert false; return }
+    assert field(b, out + u32_at(b, out), 0) is .Some(first) && b[first] == 1
+}

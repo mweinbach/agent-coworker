@@ -8,6 +8,7 @@
 ///   instead of losing decisions or allowing an unbounded notifications backlog.
 /// - Announce tool retry controls only after an explicit server acknowledgement.
 ///   Older peers stay readable. Never infer support from a synthetic message.
+/// - One server can have several projects open. `open` asks for another one, which gets a worker of its own.
 /// - Keep the child token inside the worker. Caller-visible errors never include a URL,
 ///   response body, startup line or HTTP header. Only fixed file and device routes get HTTP.
 ///   `.Page` gives a URL with a key for one stored page, from which nobody can get the token.
@@ -50,13 +51,15 @@ pub enum Event {
     /// Where a frame can load a page that `html_render` stored. The URL has the key of that one page, so don't show
     /// or store it.
     Page { id: str, url: str },
+    /// The answer to `Worker.open`: where the other project listens, or why it isn't open. Attach a worker of its own to it.
+    Opened { path: str, url: str, token: str, error: str },
     /// What came from the other Cowork: the report of the server, or an object with an `error`.
     BroughtOver(std.json.Value),
     /// Last event. The reason is empty if the client chose to disconnect.
     Closed(str),
 }
 
-enum Command { Frame(str), File { id: str, path: str }, Page(str), Devices(DeviceAction) }
+enum Command { Frame(str), File { id: str, path: str }, Page(str), Devices(DeviceAction), Open(str), Shut(str) }
 
 /// A closed set of native desktop operations. No caller supplies a URL, method or header.
 pub enum DeviceAction {
@@ -120,7 +123,7 @@ fn Command.size(c: Command) -> u64 {
     match c {
         .Frame(text) => text.len()
         .File { id, path } => id.len() + path.len()
-        .Page(id) => id.len()
+        .Page(id) | .Open(id) | .Shut(id) => id.len()
         .Devices(.Set { id, .. }) | .Devices(.Forget(id)) => id.len()
         .Devices(_) => 0
     }
@@ -131,6 +134,7 @@ priv fn Event.size(e: Event) -> u64 {
         .Frame(text) => text.len()
         .File { id, body, .. } => id.len() + body.len()
         .Page { id, url } => id.len() + url.len()
+        .Opened { path, url, token, error } => path.len() + url.len() + token.len() + error.len()
         _ => 0
     }
 }
@@ -142,7 +146,7 @@ priv fn reserve(bytes: std.sync.Atomic<u64>, n: u64, most: u64) -> bool {
     false
 }
 
-priv fn Worker.queue(w: Worker, move command: Command) -> bool {
+fn Worker.queue(w: Worker, move command: Command) -> bool {
     let n = command.size()
     if !reserve(w.queued_out, n, QUEUE_OUT) { return false }
     if w.commands.try_send(move command).is_ok() { return true }
@@ -234,12 +238,18 @@ priv fn Worker.session(w: Worker, o: Options) needs { Io } fails { Error } {
     if o.url != "" && (o.mobile_host != "" || o.relay.is_some()) { fail problem("Remote Access requires a desktop-owned server.") }
     if o.url != "" {
         let peer = endpoint(o.url, o.token)?
-        w.communicate(o, peer)?
+        // Someone else started this server, so it takes no orders from here.
+        w.communicate(o, peer) { _ => .None }?
         return
     }
     let .Ok(runtime) = w.runtime.try_recv() else { fail problem("A connection is already running.") }
     let child = launch(o,runtime)?
     defer child.close()
     let peer = w.wait_for_server(mut child,o.mobile_host,o.relay,o.bring.is_some())?
-    if !w.stopped() { w.communicate(o, peer)? }
+    if w.stopped() { return }
+    w.communicate(o, peer) { say =>
+        // When the server is gone, the socket tells it.
+        if say is .Some(line) { let _ = (try child.send(line)).is_ok() }
+        if (try child.next(0)) is .Ok(.Line { text }) { .Some(text) } else { .None }
+    }?
 }

@@ -186,7 +186,7 @@ priv fn download_and_install(w: Wish, setup: Setup) -> runtime_core.Runtime
     loop {
         let is_ours = has_locked(turn, .ExclusiveNonBlocking) catch { e => fail unusable(e) }
         if is_ours { break }
-        if !has_waited { ProgressOutput.show(runtime_core.Progress.of(.Waiting, w.version)) }
+        ProgressOutput.show(runtime_core.Progress.of(.Waiting, w.version))
         has_waited = true
         pause(200)?
     }

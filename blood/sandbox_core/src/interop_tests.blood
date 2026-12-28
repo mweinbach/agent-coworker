@@ -48,7 +48,7 @@ test "denials are recognized as in Rust" {
             let code = (interop.get(case, "exitCode").as_f64() ?? 0.0).to_i32()
             let found = find_denial(output, code, flag(case, "offline"), system(interop.str_in(case, "platform")))
             let rust = interop.get(case, "made")
-            let blood = if found is .Some(d) { "${d.category()} ${d.detail_kind()} ${d.describe()}" } else { "  " }
+            let blood = if found is .Some(d) { "${d.category()} ${d.detail_kind()} ${d.describe(.Linux)}" } else { "  " }
             assert "${output}: ${blood}" == "${output}: ${interop.str_in(rust, "category")} ${interop.str_in(rust, "detailKind")} ${interop.str_in(rust, "description")}"
         }
     }

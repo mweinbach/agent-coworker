@@ -46,6 +46,8 @@ priv layer Missing: sandbox.SandboxState {
     fn end_marked(_mark: str) {}
     fn hold(_path: str, _kind: sandbox_core.RootKind) -> bool { false }
     fn let_go(_path: str) {}
+    fn top_folders() -> Vec<str> { [] }
+    fn execute_in_windows(_s: sandbox.Start, _plan: sandbox_core.Plan) -> sandbox.Done { sandbox.Done { stdout: "", stderr: "", exit_code: 1 } }
 }
 
 /// The turn can become locked while a question is on the screen.

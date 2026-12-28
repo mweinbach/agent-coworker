@@ -18,6 +18,9 @@ pub fn Shell.of(command: str, env: std.sys.EnvMap, temp: str) -> Shell needs { s
     Shell { command: sandbox_core.Command { file, args }, script: .Some(path) }
 }
 
+/// What the command has to be able to read.
+pub fn Shell.needed(s: Shell) -> Vec<str> { if s.script is .Some(path) { [path.clone()] } else { [] } }
+
 pub fn Shell.close(move s: Shell) needs { std.sys.Fs } {
     let Shell { script, .. } = move s
     if script is .Some(path) { let _ = config.removed(path) }

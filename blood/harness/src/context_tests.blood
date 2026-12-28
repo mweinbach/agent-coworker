@@ -65,22 +65,20 @@ test "a running turn keeps its context and revision, and replacement affects onl
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
         let p = context_turn(home)?
-        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
-        defer storage.SessionDb.close(move db)
         let change = edit_context(p.thread_id)
-        let _ = set_context(home,mut db,change)?
-        let (stale,_) = editable(home,mut db,p.thread_id)?
+        let _ = with_db(home, |mut db: storage.SessionDb| { set_context(home,mut db,change)? })?
+        let (stale,_) = with_db(home, |mut db: storage.SessionDb| { editable(home,mut db,p.thread_id)? })?
         let active = reserve(home,p)?
-        assert (try commit_settings(mut db,move stale,"harness_context")).is_err()
+        assert (try with_db(home, |mut db: storage.SessionDb| { commit_settings(mut db,stale.clone(),"harness_context")? })).is_err()
         let replacement = edit_context(p.thread_id)
         replacement.context.objective = "New objective"
         replacement.context.task_id = .None
-        assert (try set_context(home,mut db,replacement)).is_err()
-        let current = require(mut db,home,p.thread_id)?
+        assert (try with_db(home, |mut db: storage.SessionDb| { set_context(home,mut db,replacement)? })).is_err()
+        let current = with_db(home, |mut db: storage.SessionDb| { require(mut db,home,p.thread_id)? })?
         assert current.revision == active.record.revision && current.data.harness_context == active.record.data.harness_context
         assert context_section(active.record.data).contains("Prepare report")
         save(home,active,Finished { messages: [], text: "done", success: true })?
-        let _ = set_context(home,mut db,replacement)?
+        let _ = with_db(home, |mut db: storage.SessionDb| { set_context(home,mut db,replacement)? })?
         let reloaded = reserve(home,p)?
         assert reloaded.replay && reloaded.id == active.id
         let next = p.clone()
@@ -190,39 +188,37 @@ test "local session preferences survive model changes, turn claims, and receipt 
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
         let p = context_turn(home)?
-        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
-        defer storage.SessionDb.close(move db)
-        let original = require(mut db,home,p.thread_id)?
+        let original = with_db(home, |mut db: storage.SessionDb| { require(mut db,home,p.thread_id)? })?
         assert max_steps(original.data)? == 100
         for patch in ["{}",r#"{"maxSteps":null}"#,r#"{"maxSteps":false}"#,r#"{"maxSteps":"3"}"#,
             r#"{"maxSteps":2.5}"#,r#"{"maxSteps":0}"#,r#"{"maxSteps":-1}"#,r#"{"maxSteps":1001}"#,r#"{"maxSteps":3,"yolo":true}"#] {
             let bad = session_patch(p.thread_id,patch)?
-            assert (try set_config(home,mut db,bad)).is_err()
+            assert (try with_db(home, |mut db: storage.SessionDb| { set_config(home,mut db,bad)? })).is_err()
         }
         let model = protocol.SessionModelSetParams { thread_id: p.thread_id.clone(), provider: .Some("anthropic"), model: "local" }
-        assert (try set_model(home,mut db,model)).is_err()
+        assert (try with_db(home, |mut db: storage.SessionDb| { set_model(home,mut db,model)? })).is_err()
         model.provider = .Some("openai")
         for name in [" ", "\u{a0}", "x\ny", std.text.repeat("a",513)] {
             model.model = name.clone()
-            assert (try set_model(home,mut db,model)).is_err()
+            assert (try with_db(home, |mut db: storage.SessionDb| { set_model(home,mut db,model)? })).is_err()
         }
-        let clean = require(mut db,home,p.thread_id)?
+        let clean = with_db(home, |mut db: storage.SessionDb| { require(mut db,home,p.thread_id)? })?
         assert clean.revision == original.revision
         let patch = session_patch(p.thread_id,r#"{"maxSteps":3}"#)?
-        let .SessionConfigSet(config) = set_config(home,mut db,patch)? else { assert false; return }
+        let .SessionConfigSet(config) = with_db(home, |mut db: storage.SessionDb| { set_config(home,mut db,patch)? })? else { assert false; return }
         assert config.event.config.max_steps == .Some(3)
         model.model = "  local-2  "
-        let .SessionModelSet(chosen) = set_model(home,mut db,model)? else { assert false; return }
+        let .SessionModelSet(chosen) = with_db(home, |mut db: storage.SessionDb| { set_model(home,mut db,model)? })? else { assert false; return }
         assert chosen.event.config.model == "local-2" && chosen.event.config.provider == "openai"
         assert chosen.event.config.working_directory == home.cwd && chosen.event.session_id == p.thread_id
         let work = reserve(home,p)?
         assert work.record.data.model == "local-2" && max_steps(work.record.data)? == 3
-        assert (try set_model(home,mut db,model)).is_err()
-        assert (try set_config(home,mut db,patch)).is_err()
+        assert (try with_db(home, |mut db: storage.SessionDb| { set_model(home,mut db,model)? })).is_err()
+        assert (try with_db(home, |mut db: storage.SessionDb| { set_config(home,mut db,patch)? })).is_err()
         save(home,work,Finished { messages: [], text: "ok", success: true })?
         model.provider = .None
         model.model = "local-3"
-        let _ = set_model(home,mut db,model)?
+        let _ = with_db(home, |mut db: storage.SessionDb| { set_model(home,mut db,model)? })?
         let prior = reserve(home,p)?
         assert prior.replay && prior.id == work.id && prior.record.data.model == "local-3"
         assert max_steps(prior.record.data)? == 3

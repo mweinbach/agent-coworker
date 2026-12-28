@@ -406,6 +406,7 @@ fn bring_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             else if b.items.is_empty() && b.problem == "" { page_text(mut v,"none",if b.home { "No matching items were found." } else { "No local installation was found." },p.dim) }
             for k in s.pages.rows_from("import",b.items.len())..s.pages.rows_to("import",b.items.len()) {
                 let x = b.items[k]
+                if k > 0 { hairline(mut v,"line-$k",p) }
                 v.col_ix(k,ui.Box { gap: 5.0 }) { mut v =>
                     page_text(mut v,"name",x.name,p.text)
                     if x.about != "" { page_text(mut v,"about",x.about,p.dim) }
@@ -425,6 +426,7 @@ fn bring_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
+priv const SEARCH_MODES: [(str,str); 3] = [("disabled","Disabled"),("cached","Cached"),("live","Live")]
 priv const LOCAL_SEARCH: [(str,str); 3] = [("exa","Exa Search"),("parallel","Parallel Search"),("perplexity","Perplexity Search")]
 
 /// The search that models use, the local tool for models without their own, and how Codex searches.
@@ -460,9 +462,9 @@ priv fn search_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
             select_box(s,mut v,p,"search-spare","Fallback local search tool",LOCAL_SEARCH,spare,220.0) { id => search_patch(options,"webSearchFallbackBackend",id) }
         }
     }
-    setting(mut v,p,"mode",Setting { title: "Codex web search mode", wide: 220.0, about: "Controls Codex app-server native search behavior when native search is enabled." }) { mut v =>
-        if native { select_box(s,mut v,p,"search-mode","Codex web search mode",[("disabled","disabled"),("cached","cached"),("live","live")],mode,220.0) { id => search_patch(options,"webSearchMode",id) } }
-        else { closed_choice(mut v,p,"search-mode",mode,220.0) }
+    setting(mut v,p,"mode",Setting { title: "Codex web search mode", wide: 220.0, about: "Whether Codex reads saved copies of pages, live pages, or none." }) { mut v =>
+        if native { select_box(s,mut v,p,"search-mode","Codex web search mode",SEARCH_MODES,mode,220.0) { id => search_patch(options,"webSearchMode",id) } }
+        else { { for (id,name) in SEARCH_MODES { if id == mode { closed_choice(mut v,p,"search-mode",name,220.0) } } } }
     }
     section_header(mut v,p,"keys","Tool providers","API keys powering local web search tools for models without native search.",28.0) { mut v => nothing(mut v) }
     let saved: std.BTreeMap<str,str> = std.BTreeMap.new()

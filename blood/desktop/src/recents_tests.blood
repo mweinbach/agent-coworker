@@ -1,5 +1,8 @@
 namespace desktop
 
+/// Nothing waits for an answer but the whole list, which is read in the background.
+priv fn only_whole_left(s: State) -> bool { s.pending.entries_cloned().all({ e => is_whole_rpc(e.1) }) }
+
 priv fn chat_page_ready(s: State, offset: u64) -> str fails { std.json.Bad } {
     let .Send(frame) = s.effects[s.effects.len()-1] else { assert false; return "" }
     let raw = std.json.Value.parse(frame)?
@@ -27,7 +30,7 @@ test "older chats show pinned and archived rows past the first page without drop
     let out = loose.object([("threads",loose.list(rows)),("total",number(203))])
     s.receive(client.answer(.Text(first.clone()),out))
     assert s.error == ""
-    assert s.pending.is_empty() && s.chat_range.seeking.is_none()
+    assert only_whole_left(s) && s.chat_range.seeking.is_none()
     assert s.chats.len() == HISTORY_PAGE && s.chat_range.after == 200 && s.chat_range.total > 200
     s.act(.HistoryPage(true))
     let second = chat_page_ready(s,200)?
@@ -47,8 +50,9 @@ test "older chats show pinned and archived rows past the first page without drop
     s.open_sheet(.Search)
     s.query.set("vintage")
     assert s.hits().len() == 1
+    let sent = s.effects.len()
     s.act(.HistoryPage(true))
-    assert s.effects.len() == n
+    assert s.effects.len() == sent
     s.act(.HistoryPage(false))
     let back = chat_page_ready(s,0)?
     assert back != first && back != second
@@ -64,7 +68,7 @@ test "racing chat lists keep the latest page and an invalid response preserves n
     assert s.chats.is_empty() && s.chat_range.seeking.is_some()
     s.receive(page_result(b, .Good("first",201)))
     assert s.error == ""
-    assert s.pending.is_empty() && s.chat_range.seeking.is_none()
+    assert only_whole_left(s) && s.chat_range.seeking.is_none()
     assert s.chats.len() == 1 && s.chats[0].id == "first"
     s.act(.HistoryPage(true))
     let c = chat_page_ready(s,1)?

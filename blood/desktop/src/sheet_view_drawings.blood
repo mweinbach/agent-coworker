@@ -311,7 +311,7 @@ fn State.paste_drawing(mut s: State, text: str) -> bool needs { drawing_fonts.Fo
     if s.sheet.text_file { s.sheet.notice = "A text file cannot hold charts and pictures. Paste them into an Excel workbook."; return true }
     if c.path != s.sheet.path { s.sheet.notice = "Charts and pictures can only be pasted into the workbook that they come from."; return true }
     let .Some(from) = s.sheet.book().sheet_index(c.sheet) else { return true }
-    let list = s.sheet.book().sheets[from.to_u64()].drawings
+    let list = sheet_at(s.sheet.book(),from.to_u64()).drawings.clone()
     let at: Option<u64> = .None
     for i in 0..list.len() { if list[i].name == c.picture { at = .Some(i) } }
     let .Some(i) = at else { return true }

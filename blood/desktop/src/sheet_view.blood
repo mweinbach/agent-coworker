@@ -205,7 +205,7 @@ fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, m
     v.left_out = file.notes()
     v.sheet = file.book().active.to_u64()
     if v.sheet >= file.book().sheets.len() || !(file.book().sheets[v.sheet].visibility is .Visible) { v.sheet = first_visible(file.book()) }
-    v.is_part = file.book().sheets.any({ sheet => sheet.truncated })
+    for sheet in sheets_of(file.book()) { if sheet.truncated { v.is_part = true } }
     v.read_only = v.is_part
     v.save.old = file.needs_new_name()
     v.file.push(move file)
@@ -245,7 +245,9 @@ fn first_visible(book: sheet_model.Workbook) -> u64 {
 fn SheetView.book(v: SheetView) -> view sheet_model.Workbook from { v } { v.file[0].book() }
 
 fn SheetView.page(v: SheetView) -> view sheet_model.Sheet from { v } { sheet_at(v.file[0].book(),v.sheet) }
-priv fn sheet_at(book: sheet_model.Workbook, at: u64) -> view sheet_model.Sheet { book.sheets[at] }
+/// `let sheets = book.sheets` would copy every cell where a closure uses it, and these don't.
+fn sheets_of(book: sheet_model.Workbook) -> view Vec<sheet_model.Sheet> { book.sheets }
+fn sheet_at(book: sheet_model.Workbook, at: u64) -> view sheet_model.Sheet { book.sheets[at] }
 
 fn SheetView.metrics(v: SheetView) -> view sheet_layout.Metrics from { v } { v.canvas[0].metrics() }
 

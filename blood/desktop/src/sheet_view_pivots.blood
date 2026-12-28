@@ -576,9 +576,9 @@ priv fn State.submit_pivot(mut s: State) needs { drawing_fonts.FontFiles } {
         .New => {
             if s.sheet.pivots.new_sheet {
                 let n: u64 = 1
-                while s.sheet.book().sheets.any({ sheet => sheet.name.lower() == "pivot$n" }) { n += 1 }
+                while sheets_of(s.sheet.book()).any({ sheet => sheet.name.lower() == "pivot$n" }) { n += 1 }
                 if !s.make_pivot([sheet_op("create_pivot").raw("source",source).text("sheet","Pivot$n").done()]) { return }
-                for i in 0..s.sheet.book().sheets.len() { if s.sheet.book().sheets[i].name == "Pivot$n" { s.turn_to_sheet(i); break } }
+                for i in 0..sheets_of(s.sheet.book()).len() { if sheet_at(s.sheet.book(),i).name == "Pivot$n" { s.turn_to_sheet(i); break } }
                 s.sheet.choose(CellSpot { row: 2, col: 0 },CellSpot { row: 2, col: 0 })
             } else {
                 let at = s.sheet.picked.at

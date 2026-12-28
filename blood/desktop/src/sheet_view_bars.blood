@@ -274,7 +274,7 @@ priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let room = full-34.0-60.0-totals-(if g.save.old { 130.0 } else { 0.0 })-(if g.macros.on { 180.0 } else { 0.0 })-(if status == "" { 0.0 } else { v.measure_text(status,small)+12.0 })
     v.row("tabs",ui.Box { h: .Fixed { pt: SHEET_FOOTER }, style: bg, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
         if !g.text_file {
-            let sheets = g.book().sheets
+            let sheets = sheets_of(g.book())
             let all: f32 = 0.0
             for sheet in sheets { if sheet.visibility is .Visible { all += tab_wide(sheet.name)+4.0 } }
             let long = all > room
@@ -306,7 +306,7 @@ priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 priv fn sheet_tab(g: SheetView, mut v: ui.View<Msg>, p: Paint, i: u64) {
-    let sheet = g.book().sheets[i]
+    let sheet = sheet_at(g.book(),i)
     let on = i == g.sheet
     let style = v.style(ui.Style { bg: .Some(if on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 6.0 })
     v.stack("tab-$i",ui.Box { w: .Hug, max_w: 190.0, h: .Fixed { pt: 26.0 }, style }) { mut v =>

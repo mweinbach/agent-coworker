@@ -231,6 +231,9 @@ test "workspace descriptors preserve desktop ids and reject unknown switches wit
     assert (try harness.check_scope(home,.Some(target.path.clone()))).is_err()
     let left = workspace_route(home,.WorkspaceList(protocol.NoParams {}),clients)?
     assert left is .Some(.WorkspaceList(items)) && items.active_workspace_id == catalog.active_workspace_id
+    let small = workspace_route(home,.WorkspaceList(protocol.NoParams {}),clients,true)?
+    assert small is .Some(.WorkspaceList(items)) && items.workspaces.len() == 1 && items.workspaces[0].path == home.cwd
+    assert (try workspace_route(home,op,clients,true)).is_err()
 }
 
 test "workspace grants reject home overlap, links, duplicates and arbitrary siblings" {

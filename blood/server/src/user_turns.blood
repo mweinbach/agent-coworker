@@ -124,6 +124,7 @@ fn save_user_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Cli
     report.interrupted = report.interrupted || stopped
     let saved = (try harness.save_owned_turn(home,job,report,before)).is_ok()
     let news = turn_backup_news(home,thread,saved && report.success && !report.interrupted,before)
+    if saved { learn_from_turn(home,sticky,job,report) }
     // The answer may be too large to save. Without it the thread still works.
     if !saved { saved = (try harness.save(home,job,harness.Finished { messages: [], text: "", success: false, interrupted: true })).is_ok() }
     let why = if saved { "" } else { harness.trouble(home) ?? "The end of this turn could not be saved." }
@@ -140,6 +141,12 @@ fn save_user_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Cli
         clients.tell(news)
         clients.generation += 1
     }
+}
+
+fn learn_from_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, job: harness.Job, result: harness.Finished)
+    needs { harness.Disk } {
+    if !result.success || result.interrupted { return }
+    if job.learning(home) is .Some(work) { sticky.with_mutex { mut clients => clients.learn(work) } }
 }
 
 /// The end of a turn that could not be saved, such as on a full disk. Without it the chat takes no further message.

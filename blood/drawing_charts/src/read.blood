@@ -306,7 +306,9 @@ fn Reader.chart_title(mut r: Reader, body: Element, mut c: Chart) {
     if e.child("txPr").is_some() { style.emphasis.bold = false }
     let has_text = e.path(["tx", "rich"]).is_some() || e.path(["tx", "strRef"]).is_some()
     c.has_series_title = !has_text && c.only_name().is_some()
-    c.title = .Some(r.title(e, style, c.only_name() ?? "Chart Title"))
+    // A series that nobody named doesn't name the chart either.
+    let is_named = c.only_name().is_some() && c.only_name() != .Some(c.groups[0].series[0].usual_name())
+    c.title = .Some(r.title(e, style, if is_named { c.only_name() ?? "" } else { "Chart Title" }))
 }
 
 fn Reader.legend(mut r: Reader, e: Element, base: drawing_text.TextStyle) -> Legend {

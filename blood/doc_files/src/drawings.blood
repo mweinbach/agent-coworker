@@ -12,7 +12,7 @@ priv const INSETS: Sides = Sides { top: 3.6, left: 7.2, bottom: 3.6, right: 7.2 
 fn Shape.new(area: drawing.Rect) -> Shape {
     Shape {
         area, rotation: 0.0, is_flipped_h: false, is_flipped_v: false, kind: .Other("drawing"), fill: .None, line: .None, text: [],
-        insets: INSETS, text_align: .Top,
+        insets: INSETS, text_align: .Top, source: .None,
     }
 }
 
@@ -86,6 +86,11 @@ fn State.shape(mut r: State, src: Source, node: office_files.NodeId, area: drawi
         "wps:wsp" => r.text_shape(src, node, props, mut made)
         "wpg:wgp" | "wpg:grpSp" => {
             r.group(src, node, transform, area, depth, mut out)
+            return
+        }
+        // A canvas has its shapes in its own place and size.
+        _ if tag.ends_with(":wpc") || tag == "wpc" => {
+            r.group(src, node, .None, area, depth, mut out)
             return
         }
         "c:chart" => made.kind = .Other("chart")
@@ -297,8 +302,10 @@ fn css_of(style: str) -> std.BTreeMap<str, str> {
     out
 }
 
-fn css_length(css: std.BTreeMap<str, str>, name: str) -> Option<f64> {
-    let raw = css.get_cloned(name)?
+fn css_length(css: std.BTreeMap<str, str>, name: str) -> Option<f64> { old_length(css.get_cloned(name)?) }
+
+/// A length in an older drawing, such as `10pt`.
+fn old_length(raw: str) -> Option<f64> {
     if raw.ends_with("px") { return .Some(office_files.number_of(raw[0..raw.len() - 2])? * 0.75) }
     let last = if raw.is_empty() { '0' } else { raw.byte(raw.len() - 1) }
     if last > '9' { return twips(raw) }
@@ -344,45 +351,183 @@ fn is_switched_off(x: office_files.Xml, node: office_files.NodeId, name: str) ->
     }
 }
 
-/// Reads the older kind of drawing, for pictures, text boxes, and embedded objects.
-fn State.vml(mut r: State, src: Source, node: office_files.NodeId) -> Option<Object> {
-    let x: view office_files.Xml = src.x
-    let item = vml_shape(x, node)?
-    let css = css_of(x.attr(item, "style") ?? "")
-    let width = std.f64.clamp(css_length(css, "width") ?? 0.0, 0.0, 5000.0)
-    let height = std.f64.clamp(css_length(css, "height") ?? 0.0, 0.0, 5000.0)
-    let made = Shape.new(drawing.Rect.new(0.0, 0.0, width, height))
-    if x.path(item, ["v:textbox", "txbxContent"]) is .Some(content) { made.text = r.box_text(src, content, .None) }
-    if x.child(item, "v:imagedata") is .Some(picture) {
-        made.kind = .Picture(Picture { part: r.part_for(src, x.attr(picture, "id")), crop: Sides {} })
-    } else {
-        // Word art and free forms have no simple form.
-        made.kind = match x.tag(item) {
-            "v:oval" => .Preset("ellipse")
-            "v:roundrect" => .Preset("roundRect")
-            "v:line" => .Preset("line")
-            "v:shape" => if made.text.is_empty() { .Other("WordArt") } else { .Preset("rect") }
-            _ => .Preset("rect")
-        }
-        if !is_switched_off(x, item, "filled") { made.fill = .Some(vml_color(x.attr(item, "fillcolor") ?? "") ?? drawing.WHITE) }
-        if !is_switched_off(x, item, "stroked") {
-            made.line = .Some(Line { color: vml_color(x.attr(item, "strokecolor") ?? "") ?? drawing.BLACK, width: 0.75 })
-        }
-    }
-    let anchor: Option<Anchor> = if (css.get_cloned("position") ?? "") == "absolute" { .Some(vml_anchor(css)) } else { .None }
-    .Some(Object { node, width, height, name: x.attr(item, "id") ?? "", alt: x.attr(item, "alt") ?? "", anchor, shapes: only(made) })
-}
-
-fn vml_shape(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+/// What the older kind of drawing has in a `w:pict` or a `w:object`: a shape, or a group of them.
+pub fn old_frame(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    if !x.is(node, "pict") && !x.is(node, "object") { return .None }
     let next: Option<office_files.NodeId> = .Some(node)
     while next is .Some(at) {
-        match x.tag(at) {
-            "v:shape" | "v:rect" | "v:roundrect" | "v:oval" | "v:line" => return .Some(at)
-            _ => next = x.next_inside(node, at)
-        }
+        if is_old_shape(x, at) || x.is(at, "v:group") { return .Some(at) }
+        next = x.next_inside(node, at)
     }
     .None
 }
+
+pub fn is_old_shape(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    match x.tag(node) {
+        "v:shape" | "v:rect" | "v:roundrect" | "v:oval" | "v:line" => true
+        _ => false
+    }
+}
+
+/// The `v:shapetype` that a shape of the older kind names, if it's near it.
+pub fn old_type(x: office_files.Xml, shape: office_files.NodeId) -> Option<office_files.NodeId> {
+    let kind = x.attr(shape, "type") ?? ""
+    if kind == "" { return .None }
+    let top = shape
+    while x.parent(top) is .Some(next) {
+        top = next
+        if x.is(top, "pict") || x.is(top, "object") { break }
+    }
+    for at in x.find_all(top, "v:shapetype") { if kind == "#${x.attr(at, "id") ?? ""}" { return .Some(at) } }
+    .None
+}
+
+/// Whether a shape of the older kind has a fill (`filled`) or a line (`stroked`). It or its type can switch it off.
+fn has_old(x: office_files.Xml, shape: office_files.NodeId, name: str, tag: str) -> bool {
+    if x.child(shape, tag) is .Some(own) { if is_switched_off(x, own, "on") { return false } }
+    if x.has_attr(shape, name) { return !is_switched_off(x, shape, name) }
+    // Pictures have neither.
+    if (x.attr(shape, "type") ?? "").ends_with("_t75") { return false }
+    if old_type(x, shape) is .Some(own) { !is_switched_off(x, own, name) } else { true }
+}
+
+/// Reads the older kind of drawing, for pictures, text boxes, embedded objects, and groups of those.
+fn State.vml(mut r: State, src: Source, node: office_files.NodeId) -> Option<Object> {
+    let x: view office_files.Xml = src.x
+    let item = old_frame(x, node)?
+    // A group that doesn't say how large it is has only the size of its first shape to go by.
+    if x.is(item, "v:group") && !x.has_attr(item, "style") {
+        let next: Option<office_files.NodeId> = .Some(item)
+        while next is .Some(at) {
+            if is_old_shape(x, at) {
+                item = at
+                break
+            }
+            next = x.next_inside(node, at)
+        }
+    }
+    let css = css_of(x.attr(item, "style") ?? "")
+    let width = std.f64.clamp(css_length(css, "width") ?? 0.0, 0.0, 5000.0)
+    let height = std.f64.clamp(css_length(css, "height") ?? 0.0, 0.0, 5000.0)
+    let start = drawing.Point.at(0.0, 0.0)
+    if x.is(item, "v:line") {
+        let (from, to) = (old_point(x, item, "from", true), old_point(x, item, "to", true))
+        start = drawing.Point.at(std.f64.min(from.x, to.x), std.f64.min(from.y, to.y))
+        width = std.f64.clamp((to.x - from.x).abs(), 0.0, 5000.0)
+        height = std.f64.clamp((to.y - from.y).abs(), 0.0, 5000.0)
+    }
+    let area = drawing.Rect.new(0.0, 0.0, width, height)
+    let shapes: Vec<Shape> = []
+    if x.is(item, "v:group") { r.old_group(src, item, area, 0, mut shapes) } else { r.old_shape(src, item, area, mut shapes) }
+    trim(mut shapes)
+    let anchor: Option<Anchor> = .None
+    if (css.get_cloned("position") ?? "") == "absolute" {
+        let own = vml_anchor(css)
+        own.horizontal.at = moved_on(own.horizontal.at, start.x)
+        own.vertical.at = moved_on(own.vertical.at, start.y)
+        anchor = .Some(own)
+    }
+    .Some(Object { node, width, height, name: x.attr(item, "id") ?? "", alt: x.attr(item, "alt") ?? "", anchor, shapes })
+}
+
+fn moved_on(at: Position, by: f64) -> Position { if at is .Offset(own) { .Offset(own + by) } else { at } }
+
+/// Two numbers in an attribute, such as `10,20`, or lengths, such as `10pt,20pt`.
+fn old_point(x: office_files.Xml, node: office_files.NodeId, name: str, has_units: bool) -> drawing.Point {
+    let parts = (x.attr(node, name) ?? "").split(",")
+    let read: Vec<f64> = []
+    for part in parts { read.push(if has_units { old_length(part.trim()) ?? 0.0 } else { office_files.number_of(part.trim()) ?? 0.0 }) }
+    drawing.Point.at(std.f64.clamp(read.get_cloned(0) ?? 0.0, 0.0 - FAR, FAR), std.f64.clamp(read.get_cloned(1) ?? 0.0, 0.0 - FAR, FAR))
+}
+
+/// Reads one shape of the older kind.
+fn State.old_shape(mut r: State, src: Source, item: office_files.NodeId, area: drawing.Rect, mut out: Vec<Shape>) {
+    let x: view office_files.Xml = src.x
+    let made = Shape.new(area)
+    made.source = .Some(item)
+    let css = css_of(x.attr(item, "style") ?? "")
+    if x.path(item, ["v:textbox", "txbxContent"]) is .Some(content) { made.text = r.box_text(src, content, .None) }
+    if x.child(item, "v:textbox") is .Some(box) { made.insets = old_insets(x.attr(box, "inset") ?? "") }
+    made.text_align = match css.get_cloned("v-text-anchor") ?? "" {
+        "middle" | "middle-center" => .Center
+        "bottom" | "bottom-center" => .Bottom
+        _ => .Top
+    }
+    if x.child(item, "v:imagedata") is .Some(picture) {
+        made.kind = .Picture(Picture { part: r.part_for(src, x.attr(picture, "id")), crop: Sides {} })
+        out.push(made)
+        return
+    }
+    // Word art and free forms have no simple form.
+    made.kind = match x.tag(item) {
+        "v:oval" => .Preset("ellipse")
+        "v:roundrect" => .Preset("roundRect")
+        "v:line" => .Preset("line")
+        "v:shape" => if made.text.is_empty() { .Other("WordArt") } else { .Preset("rect") }
+        _ => .Preset("rect")
+    }
+    if has_old(x, item, "filled", "v:fill") && !x.is(item, "v:line") { made.fill = .Some(vml_color(x.attr(item, "fillcolor") ?? "") ?? drawing.WHITE) }
+    if has_old(x, item, "stroked", "v:stroke") {
+        let width = std.f64.clamp(old_length(x.attr(item, "strokeweight") ?? "") ?? 0.75, 0.25, 100.0)
+        made.line = .Some(Line { color: vml_color(x.attr(item, "strokecolor") ?? "") ?? drawing.BLACK, width })
+    }
+    // The canvas behind the shapes of a drawing has nothing to see.
+    if made.fill.is_none() && made.line.is_none() && made.text.is_empty() && made.kind == .Other("WordArt") { return }
+    let flip = css.get_cloned("flip") ?? ""
+    // Letters that are a form of their own stay as they are.
+    if x.child(item, "v:textpath").is_none() {
+        made.is_flipped_h = flip.contains("x")
+        made.is_flipped_v = flip.contains("y")
+    }
+    if x.is(item, "v:line") {
+        let (from, to) = (old_point(x, item, "from", true), old_point(x, item, "to", true))
+        made.is_flipped_h = made.is_flipped_h != (to.x < from.x)
+        made.is_flipped_v = made.is_flipped_v != (to.y < from.y)
+    }
+    out.push(made)
+}
+
+/// The room around the text in a box, such as `1mm,,2mm`. What is left out is as usual.
+fn old_insets(raw: str) -> Sides {
+    let parts = raw.split(",")
+    let read: [f64; 4] = [INSETS.left, INSETS.top, INSETS.right, INSETS.bottom]
+    for i in 0..std.num.min(parts.len(), 4) { if old_length(parts[i].trim()) is .Some(own) { read[i] = std.f64.clamp(own, 0.0, 1000.0) } }
+    Sides { top: read[1], left: read[0], bottom: read[3], right: read[2] }
+}
+
+/// Reads the shapes in a group of the older kind, whose places are in units of the group.
+fn State.old_group(mut r: State, src: Source, node: office_files.NodeId, area: drawing.Rect, depth: u64, mut out: Vec<Shape>) {
+    if depth > MAX_GROUPS { return }
+    let x: view office_files.Xml = src.x
+    let origin = old_point(x, node, "coordorigin", false)
+    let size = if x.has_attr(node, "coordsize") { old_point(x, node, "coordsize", false) } else { drawing.Point.at(1000.0, 1000.0) }
+    let across = if size.x > 0.0 { area.w / size.x } else { 1.0 }
+    let down = if size.y > 0.0 { area.h / size.y } else { 1.0 }
+    let next = x.first_element(node)
+    while next is .Some(child) {
+        next = x.next_element(child)
+        if out.len() > MAX_SHAPES { return }
+        let is_group = x.is(child, "v:group")
+        if !is_group && !is_old_shape(x, child) { continue }
+        let css = css_of(x.attr(child, "style") ?? "")
+        if (css.get_cloned("visibility") ?? "") == "hidden" { continue }
+        let (left, top, width, height) = (number_in(css, "left"), number_in(css, "top"), number_in(css, "width"), number_in(css, "height"))
+        if x.is(child, "v:line") {
+            let (from, to) = (old_point(x, child, "from", false), old_point(x, child, "to", false))
+            left = std.f64.min(from.x, to.x)
+            top = std.f64.min(from.y, to.y)
+            width = (to.x - from.x).abs()
+            height = (to.y - from.y).abs()
+        }
+        let inner = drawing.Rect.new(
+            std.f64.clamp(area.x + (left - origin.x) * across, 0.0 - FAR, FAR), std.f64.clamp(area.y + (top - origin.y) * down, 0.0 - FAR, FAR),
+            std.f64.clamp(width * across, 0.0, FAR), std.f64.clamp(height * down, 0.0, FAR),
+        )
+        if is_group { r.old_group(src, child, inner, depth + 1, mut out) } else { r.old_shape(src, child, inner, mut out) }
+    }
+}
+
+fn number_in(css: std.BTreeMap<str, str>, name: str) -> f64 { office_files.number_of(css.get_cloned(name) ?? "") ?? 0.0 }
 
 fn vml_anchor(css: std.BTreeMap<str, str>) -> Anchor {
     Anchor {

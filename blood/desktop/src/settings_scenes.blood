@@ -84,7 +84,7 @@ priv const METHODS_SCENE: str = r#"{"methods":{
 "openai":[{"id":"api_key","type":"api","label":"API key"}],"anthropic":[{"id":"api_key","type":"api","label":"API key"}],
 "google":[{"id":"api_key","type":"api","label":"API key"},{"id":"exa_api_key","type":"api","label":"Exa API key"}],
 "lmstudio":[{"id":"api_key","type":"api","label":"API token"}],
-"bedrock":[{"id":"aws_profile","type":"api","label":"AWS profile","fields":[{"id":"profile","label":"Profile"},{"id":"region","label":"Region","required":false,"placeholder":"us-east-1"}]},{"id":"aws_keys","type":"api","label":"AWS access keys","fields":[{"id":"accessKeyId","label":"Access key ID"},{"id":"secretAccessKey","label":"Secret access key","kind":"password","secret":true}]}]}}"#
+"bedrock":[{"id":"aws_profile","type":"api","label":"AWS profile","fields":[{"id":"profile","label":"Profile","required":true},{"id":"region","label":"Region","required":false,"placeholder":"us-east-1"}]},{"id":"aws_keys","type":"api","label":"AWS access keys","fields":[{"id":"accessKeyId","label":"Access key ID","required":true},{"id":"secretAccessKey","label":"Secret access key","kind":"password","required":true,"secret":true}]}]}}"#
 
 priv const STATUS_SCENE: str = r#"{"providers":[
 {"provider":"openai","authorized":true,"verified":true,"mode":"api_key","methodId":"api_key","message":"","savedApiKeyMasks":{"api_key":"sk-…9f2c"}},

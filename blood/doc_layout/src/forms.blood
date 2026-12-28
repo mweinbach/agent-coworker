@@ -105,10 +105,11 @@ fn text_area(x: office_files.Xml, form: Option<office_files.NodeId>, name: str, 
 }
 
 /// The presets that an older drawing has numbers for.
-const OLD_FORMS: [(u64, str); 40] = [
+const OLD_FORMS: [(u64, str); 47] = [
     (1, "rect"), (2, "roundRect"), (3, "ellipse"), (4, "diamond"), (5, "triangle"), (6, "rtTriangle"), (7, "parallelogram"), (8, "trapezoid"),
     (9, "hexagon"), (10, "octagon"), (11, "plus"), (12, "star5"), (13, "rightArrow"), (15, "homePlate"), (16, "cube"), (20, "line"), (22, "can"),
-    (32, "straightConnector1"), (55, "chevron"), (56, "pentagon"), (61, "wedgeRectCallout"), (62, "wedgeRoundRectCallout"), (63, "wedgeEllipseCallout"),
+    (32, "straightConnector1"), (33, "bentConnector2"), (34, "bentConnector3"), (35, "bentConnector4"), (36, "bentConnector5"), (37, "curvedConnector2"),
+    (38, "curvedConnector3"), (39, "curvedConnector4"), (55, "chevron"), (56, "pentagon"), (61, "wedgeRectCallout"), (62, "wedgeRoundRectCallout"), (63, "wedgeEllipseCallout"),
     (65, "foldedCorner"), (66, "leftArrow"), (67, "downArrow"), (68, "upArrow"), (69, "leftRightArrow"), (70, "upDownArrow"), (74, "heart"),
     (84, "bevel"), (96, "smileyFace"), (98, "horizontalScroll"), (106, "cloudCallout"), (109, "flowChartProcess"), (110, "flowChartDecision"),
     (114, "flowChartDocument"), (116, "flowChartTerminator"), (183, "sun"), (202, "rect"),
@@ -119,9 +120,7 @@ fn old_form(x: office_files.Xml, node: office_files.NodeId, area: drawing.Rect) 
     let shape = old_shape(x, node)?
     let kind = x.attr(shape, "type") ?? ""
     let owner = shape
-    if x.attr(shape, "path").is_none() && kind != "" {
-        for at in x.find_all(node, "v:shapetype") { if kind == "#${x.attr(at, "id") ?? ""}" { owner = at } }
-    }
+    if x.attr(shape, "path").is_none() { owner = doc_files.old_type(x, shape) ?? shape }
     let raw = x.attr(owner, "path") ?? ""
     let own: Option<drawing.Path> = if raw == "" { .None } else { old_path(raw, pair_of(x.attr(owner, "coordorigin") ?? "", 0.0), pair_of(x.attr(owner, "coordsize") ?? "", 1000.0), area) }
     if own.is_some() { return own }

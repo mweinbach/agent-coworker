@@ -423,3 +423,9 @@ test "values that a file has stay, also empty texts" {
     let own = open(bytes, "a.xlsx", NOON, going())?
     assert own.book.sheets[0].rows.value_at(0, 1) == .Number(7.0) && own.calculated.is_empty() && own.book.notes == []
 }
+
+test "a workbook where every formula is 0 is calculated, as QuickBooks leaves that to Excel" {
+    let own = open(scripted("<c r=\"B1\"><f>892.75</f><v>0.0</v></c><c r=\"C1\"><f>(B1)+(A1)</f><v>0.0</v></c>")?, "a.xlsx", NOON, going())?
+    let rows = own.book.sheets[0].rows
+    assert rows.value_at(0, 1) == .Number(892.75) && rows.value_at(0, 2) == .Number(896.75) && own.calculated.len() == 2
+}

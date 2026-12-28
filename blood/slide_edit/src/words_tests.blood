@@ -113,6 +113,22 @@ test "typing keeps the formatting of the rest" {
     assert faults(mut ed)? == ""
 }
 
+test "typing beside the number of a slide keeps it a number" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    draw_in(mut ed, 1, growing("50", "of 9").replace("<a:r>", "<a:fld id=\"{B1A2C3D4-0000-4000-8000-000000000001}\" type=\"slidenum\"><a:rPr/><a:t>12</a:t></a:fld><a:r>"))?
+    let of = slide_files.WordsOf { shape: "50" }
+    let old = words_at(mut ed, 1, of)?.text
+    assert old == "12of 9"
+    type_over(mut ed, "1", of, old, "Page 12of 9")?
+    type_over(mut ed, "1", of, "Page 12of 9", "Page 12 of 9")?
+    let part = part_at(mut ed, 1)?
+    let xml = ed.deck.package.text(part)?
+    assert xml.contains("type=\"slidenum\"") && xml.contains(">Page </a:t>") && words_at(mut ed, 1, of)?.text == "Page 12 of 9"
+    // A number that somebody changes is text.
+    type_over(mut ed, "1", of, "Page 12 of 9", "Page 1 of 9")?
+    assert !ed.deck.package.text(part)?.contains("slidenum")
+}
+
 test "table cells can be typed in" {
     let ed = build("[{ 'layout': 'blank' }]")?
     let done = edited(mut ed, "[{ 'op': 'add_table', 'slide': 1, 'rows': [['A', 'B'], ['1', '']], 'x': 40, 'y': 60, 'width': 400 }]")?

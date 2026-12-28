@@ -67,6 +67,8 @@ fn format_in(words: Vec<str>) -> Option<str> {
             "arabic" => return .Some("decimal")
             "arabicdash" => return .Some("numberInDash")
             "ordinal" => return .Some("ordinal")
+            "cardtext" => return .Some("cardinalText")
+            "ordtext" => return .Some("ordinalText")
             _ => {}
         }
     }

@@ -200,6 +200,13 @@ fn without_marks(text: str) -> str {
     out
 }
 
+/// Rust writes numbers of lists in digits that are words here. One of them has a font of Greek signs.
+fn with_digits(text: str) -> str {
+    let out = text.clone()
+    for (words, digits) in [(" Three:", " 3:"), ("(Ζερο)", "(0)"), ("(Zero)", "(0)"), ("(First)", "(1)"), ("(One)", "(1)"), ("(Second)", "(2)"), ("(Two)", "(2)"), ("(Third)", "(3)"), ("(Three)", "(3)")] { out = out.replace(words, digits) }
+    out
+}
+
 /// Which answers are others than in Rust, cut off when there are many.
 fn differences(name: str, files: Vec<Sample>, has_pages: bool) -> str needs { std.sys.Fs, std.tasks.Tasks, drawing_fonts.FontFiles } fails { std.sys.IoError, std.Malformed } {
     let out = all_differences(name, files, has_pages)?
@@ -222,7 +229,7 @@ fn all_differences(name: str, files: Vec<Sample>, has_pages: bool) -> str needs 
         if has_pages { made.append_move(page_answers(file.bytes)) }
         if made.len() != known.len() { out.push("${file.name}: ${made.len()} answers, and not ${known.len()}\n") }
         for i in 0..std.num.min(made.len(), known.len()) {
-            let (text, what) = (made[i].text.clone(), made[i].what.clone())
+            let (text, what) = (with_digits(made[i].text), made[i].what.clone())
             let tab = known[i].find("\t") catch { NotFound => 0 }
             let parts = ["${known[i][0..tab]}", "${known[i][tab + 1..known[i].len()]}"]
             if parts[1] != what { out.push("${file.name}: asked for $what, and Rust for ${parts[1]}\n") }
@@ -329,6 +336,8 @@ test "rich text reads as in Rust" {
         let differs = without_files(without_boxes(all_differences("doc_rtf.txt", files, true)?), ["equations", "rust_equation", "skipped", "tables"])
         // Notes in notes, and a comment in a comment, which Word doesn't take. The comment is at the start of the document now.
         differs = without_words(differs, ["] a [b [c [d]]]", "[^5]: a [b [c [d]]]", "[1CAB5559] xyinauthortimenoxyin"])
+        // Words are longer than digits, so less fits into a short preview.
+        differs = without_lines(differs, "lists, short preview: line 14 is 81 changed blocks more")
         assert differs == "comments_and_changes, from 0 count 0: line 6 is \n"
     }
 }

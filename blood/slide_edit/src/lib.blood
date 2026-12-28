@@ -58,6 +58,7 @@
 /// - Paragraphs that are animated follow the text also when the shape was made in the same call.
 /// - What a deleted shape, link, cell or animation led to goes with it when nothing else uses it: also the drawing of a SmartArt
 ///   diagram, the old drawing of embedded objects, sounds of animations, and links and pictures in text or cells that are replaced.
+/// - Typing beside the number of a slide, or another field, leaves it a field. In Rust it becomes text, and stays the same number.
 /// - `replace_text` counts a text once that a shape has in several versions, and once in a part that slides share.
 /// - Copies of slides have no comments, as in PowerPoint, also not those that Rust would share with the original.
 /// - A photo that was taken with the camera on its side stands upright when it's put on a slide, as in PowerPoint: the

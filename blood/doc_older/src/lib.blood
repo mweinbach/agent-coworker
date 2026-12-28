@@ -26,6 +26,8 @@
 /// - Small text over other text (`EQ \* jc2 ..`) becomes that of new documents (`w:ruby`), which other programs know too.
 /// - Documents of Word 2003 as XML ([[read_word_xml]]) and packages in one XML file ([[read_flat_package]]) become a `.docx`. Embedded
 ///   objects show as pictures, macros are left out, and both are said. Rust doesn't read these.
+/// - A document of Word 95 with two bytes for each character, as versions for East Asia save them, reads as it should. Rust shows
+///   half of its text, with gaps.
 /// - The names of streams have no capitals of their own, as the format says.
 /// - The texts of code pages are those of `code_pages`.
 ///
@@ -105,9 +107,7 @@ pub fn plain_text(bytes: [u8]) -> str fails { doc_files.Error } {
 }
 
 fn push_plain(file: File, units: [u16], mut out: std.bytes.Bytes) {
-    let bytes: Vec<u8> = []
-    if file.is_old { for unit in units { bytes.push((unit & 0xff).to_u8()) } }
-    let text = if file.is_old { code_pages.decode_page(bytes, code_pages.page_of_language(file.language)) } else { std.utf16.utf16_to_utf8_lossy(units) }
+    let text = if file.is_old { of_page(units, code_pages.page_of_language(file.language)) } else { std.utf16.utf16_to_utf8_lossy(units) }
     // For each open field whether its result has begun, and how many are still in their code.
     let fields: Vec<bool> = []
     let codes: u64 = 0

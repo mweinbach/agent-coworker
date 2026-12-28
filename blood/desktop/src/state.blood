@@ -74,6 +74,8 @@ struct State {
     /// Bring the window to the front.
     raise: bool = false,
     verifying_exit: bool = false,
+    /// Copies of unsaved changes, for a crash.
+    rescue: Rescue = Rescue {},
     kept: KeptDrafts = KeptDrafts {},
     reconnect: bool = false,
     ready_once: bool = false,
@@ -303,6 +305,7 @@ enum Msg {
     ConversationImport(ImportAction),
     Backup(BackupAction),
     Slides(SlidesAction),
+    Rescue(RescueAction),
     Usage(UsageAction),
     InheritModel,
     Remote(RemoteAction),
@@ -433,6 +436,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .ConversationImport(action) => s.import_action(move action)
         .Backup(action) => s.backup_action(move action)
         .Slides(action) => s.slides_action(move action)
+        .Rescue(action) => s.rescue_action(move action)
         .Usage(action) => s.usage_action(move action)
         .Remote(action) => s.remote_action(move action)
         .Error(error) => s.error = move error
@@ -528,7 +532,8 @@ fn State.act(mut s: State, move msg: Msg) {
                 s.draft.set(shorten(s.draft.value,MAX_DRAFT_BYTES - s.previous_lines.len() - s.following_lines.len()))
             }
             let _ = s.rewrap()
-            if !s.has_draft_lines() && s.draft.value == "@" && s.extensions.skills.is_empty() && s.tools { s.read_extensions() }
+            if !s.has_draft_lines() && s.draft.value is "@" | "/" && s.extensions.skills.is_empty() && s.tools { s.read_extensions() }
+            if !s.has_draft_lines() && s.draft.value == "/" { s.read_commands() }
         }
         .Text { input, value } => {
             let value = if input == .Path { value.clone() } else { shorten(value,4096) }

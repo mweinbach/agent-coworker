@@ -67,7 +67,11 @@ priv fn catalog_for_thread(home: Home, thread: str) -> std.BTreeMap<str,SlashPro
     prompt_catalog(home)?
 }
 
-priv fn command_list(home: Home, thread: str) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+/// A skill that can be called by its name like a command.
+pub struct SkillCommand { pub name: str, pub description: str }
+
+/// Built-in commands and the user's own come first, so a skill with the same name is only reachable by mentioning it.
+pub fn command_list(home: Home, thread: str, skills: Vec<SkillCommand> = []) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
     let all = catalog_for_thread(home,thread)?
     let commands: Vec<protocol.CommandInfo> = []
     for name in all.keys_cloned() {
@@ -77,28 +81,43 @@ priv fn command_list(home: Home, thread: str) -> protocol.Reply needs { Disk } f
             name: t.name.clone(), description: t.description.clone(), source: .Command, hints,
         })
     }
+    for s in skills {
+        if !valid_command_name(s.name) || all.contains(std.text.ascii_lower_str(s.name)) { continue }
+        commands.push(protocol.CommandInfo { name: s.name.clone(), description: .Some(s.description.clone()), source: .Skill, hints: [] })
+    }
     .CommandList(protocol.CommandListResult { commands })
 }
 
 /// Use the standard turn receipt for the expanded prompt. Keep the literal slash label for the transcript.
 /// Approval checks, interruption and tool policy all remain those of a normal turn.
-pub fn reserve_command(home: Home, p: protocol.CommandExecuteParams) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+///
+/// A skill's own text never becomes the message. The turn gets a reference to it, as when the user mentions it.
+pub fn reserve_command(home: Home, p: protocol.CommandExecuteParams, skills: Vec<SkillCommand> = []) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
     if p.name.len() > 96 || p.arguments is .Some(raw) && raw.len() > MAX_PROMPT { fail invalid("The slash command is too long.") }
     let wanted = p.name.trim()
     if !valid_command_name(wanted) { fail invalid("Invalid command name.") }
     let catalog = catalog_for_thread(home,p.thread_id)?
-    let .Some(cmd) = catalog.get_view(std.text.ascii_lower_str(wanted)) else { fail invalid("Unknown command.") }
     let args = (p.arguments ?? "").trim()
-    let expanded = expand_prompt(cmd.template,args)?
-    let label = if args.is_empty() { "/${cmd.name}" } else { "/${cmd.name} ${args}" }
+    let key = std.text.ascii_lower_str(wanted)
+    let name = ""
+    let expanded: str = ""
+    let references: Option<Vec<protocol.TurnReference>> = .None
+    if catalog.get_view(key) is .Some(cmd) {
+        name = cmd.name.clone()
+        expanded = expand_prompt(cmd.template,args)?
+    } else {
+        for s in skills { if std.text.ascii_lower_str(s.name) == key { name = s.name.clone() } }
+        if name == "" { fail invalid("Unknown command.") }
+        expanded = if args.is_empty() { "Use the ${name} skill." } else { args.clone() }
+        references = .Some([protocol.TurnReference { kind: .Skill, name: name.clone() }])
+    }
+    let label = if args.is_empty() { "/${name}" } else { "/${name} ${args}" }
     if label.len() > MAX_PROMPT { fail invalid("The slash command is too long.") }
     let turn = protocol.TurnStartParams {
         thread_id: p.thread_id.clone(), client_message_id: p.client_message_id.clone(), input: .Text(expanded),
-        references: .None, retry: .None, tools: .None,
+        references, retry: .None, tools: .None,
     }
-    let job = reserve(home,turn)?
-    job.display = .Some(label)
-    job
+    reserve(home,turn,.Some(label))?
 }
 
 pub fn command_reply(job: Job) -> protocol.Reply {

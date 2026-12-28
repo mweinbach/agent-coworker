@@ -29,6 +29,19 @@ pub fn Session.save_unsigned(mut s: Session, mut fonts: drawing_text.TextFonts) 
     bytes
 }
 
+/// The document as it is now, for a copy that only this app reads again. Unlike [[Session.save]] it lays out no pages, so a new
+/// table of contents still waits for its entries, and a signed document loses its signature in the copy. Nothing changes here.
+pub fn Session.rescue_copy(mut s: Session) -> Vec<u8> fails { Error } {
+    let is_signed = s.is_edited() && (try s.check_unsigned()).is_err()
+    let before = s.doc.editor.version()
+    let made = try {
+        if is_signed { let _ = s.doc.editor.docx.remove_signature()? }
+        s.doc.editor.docx.save()?
+    }
+    let _ = s.doc.editor.restore(before)
+    match move made { .Ok(bytes) => bytes, .Err(doc_files.Error { message }) => fail Error { message } }
+}
+
 priv fn write(mut docx: doc_files.Docx) -> Vec<u8> fails { Error } {
     if docx.is_edited() { docx.check_unsigned() catch { doc_files.Error { message } => fail Error { message, kind: .Signed } } }
     let bytes = docx.save() catch { doc_files.Error { message } => fail Error { message } }

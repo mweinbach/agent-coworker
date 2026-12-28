@@ -192,7 +192,7 @@ pub struct NewRelation { pub id: str, pub kind: str, pub to: To }
 
 /// Writes all relations of a part at once, in place of those that it had.
 pub fn Package.set_relations(mut p: Package, owner: str, all: [NewRelation]) fails { Error } {
-    p.set(relations_path(owner), "$XML_START$EMPTY_RELATIONS")
+    p.empty_relations(owner)?
     let list = p.open_relations(owner)?
     for i in 0..all.len { p.write_relation(list, owner, all[i].id, all[i].kind, all[i].to) }
 }
@@ -239,7 +239,7 @@ fn is_one_of(name: str, names: [str]) -> bool {
 pub fn Package.copy_relations(mut p: Package, from: str, to: str, own: |str| -> Option<str>) fails { Error } {
     let relations = p.relations(from)?
     if !p.has(relations_path(from)) { return }
-    p.set(relations_path(to), "$XML_START$EMPTY_RELATIONS")
+    p.empty_relations(to)?
     let list = p.open_relations(to)?
     for i in 0..relations.len() {
         let target: To = if relations[i].is_external {
@@ -274,8 +274,16 @@ fn Package.written_target(p: Package, owner: str, to: To) -> Written {
 /// The tree of a part's list, which is made when there is none.
 fn Package.open_relations(mut p: Package, owner: str) -> u64 fails { Error } {
     let list = relations_path(owner)
-    if !p.has(list) { p.set(list, "$XML_START$EMPTY_RELATIONS") }
+    if !p.has(list) { p.empty_relations(owner)? }
     p.open_xml(list)?
+}
+
+/// Gives a part a list without any relations. A file that names the types of its lists one by one has to name this one too.
+fn Package.empty_relations(mut p: Package, owner: str) fails { Error } {
+    let list = relations_path(owner)
+    p.set(list, "$XML_START$EMPTY_RELATIONS")
+    let mime_type = "application/vnd.openxmlformats-package.relationships+xml"
+    if p.has(CONTENT_TYPES) && p.text(CONTENT_TYPES)?.contains(mime_type) { p.set_type(list, mime_type)? }
 }
 
 fn Package.write_relation(mut p: Package, list: u64, owner: str, id: str, kind: str, to: To) {

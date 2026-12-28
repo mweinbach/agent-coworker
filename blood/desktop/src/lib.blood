@@ -153,6 +153,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.prepare_project(if explicit { folder } else { s.launch_folder(folder) },explicit)
     s.connect_at_launch()
     s.recall_drafts()
+    s.recall_rescue()
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
     s.live_pages.hosts = native_shell.System.hosts_pages()
@@ -206,11 +207,17 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     defer show_frames.release()
     let desks = std.sync.Channel.new<PdfDesk>(1)
     defer desks.release()
+    let copies = std.sync.Channel.unbounded<RescueTask>()
+    let copy_news = std.sync.Channel.unbounded<RescueNews>()
+    defer copies.release()
+    defer copy_news.release()
+    let own_home = d.main.home.clone()
     let author = std.sys.Env.var("USER") ?? std.sys.Env.var("USERNAME") ?? "Cowork"
     let places = font_places()
     scope {
         // Open presentations live on this thread, so they last longer than a connection.
         let desk = fork { slides_worker(places,slide_asks,slide_answers) }
+        let keeper = fork { rescue_worker(own_home,copies,copy_news) }
         let projector = fork { show_worker(show_asks,show_frames) }
         while !d.main.quit && d.main.reconnect {
             d.main.reconnect = false
@@ -292,13 +299,14 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                     if done { dirty = true }
                     if progress.with({ p => d.main.follow_opening(p) }) { dirty = true }
                     if d.main.slides_turn(slide_asks,slide_answers) { dirty = true }
+                    if d.main.rescue_turn(std.sys.Clock.now()/1_000_000,copies,copy_news) { dirty = true }
                     if d.main.show_turn(show_asks,show_frames) { dirty = true }
                     if provide { system_fonts.Files } { d.look_after(mut r) } { dirty = true }
                     if dirty { r.invalidate_all() }
                 }
                 lines.drain_with({ move l => end_macros(move l) })
                 // Stopping can take a while, and someone may lose patience with it.
-                if d.main.quit { let _ = d.keep_drafts(0,true) }
+                if d.main.quit { let _ = d.keep_drafts(0,true); if d.main.verifying_exit { d.main.drop_rescue(copies) } }
                 for l in links { l.worker.with({ w => w.stop() }) }
                 links.drain_with({ move l => end_link(move l) })
                 worker.stop()
@@ -317,6 +325,8 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         slide_answers.close()
         show_asks.close()
         show_frames.close()
+        copies.close()
+        keeper.join_ok()
         desk.join_ok()
         projector.join_ok()
     }

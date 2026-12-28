@@ -33,6 +33,10 @@ enum PdfAsk {
     /// Reads the words of a scanned page.
     Scan { page: u64 }
     Pack
+    /// The bytes with the changes, for a copy in case of a crash.
+    Keep
+    /// Goes on with such a copy.
+    Recover { bytes: Vec<u8> }
     /// The packed file is on the disk now.
     Saved
     /// How the document is now, after answers were lost with the connection.
@@ -65,6 +69,10 @@ enum PdfAnswer {
     Scanned { words: u64, problem: str, status: PdfStatus }
     Packed { bytes: Vec<u8> }
     NotPacked(str)
+    /// `mark` is a number for the state that the copy has.
+    Kept { bytes: Option<Vec<u8>>, mark: u64 }
+    /// The copy is open now, or not.
+    Recovered(Option<PdfStatus>)
     Done
 }
 
@@ -160,6 +168,8 @@ priv fn pdf_tools.Viewer.reply(mut v: pdf_tools.Viewer, move ask: PdfAsk) -> Pdf
                 .Err(why) => .NotPacked(shorten(why.message,300))
             }
         }
+        .Keep => { let made = try v.rescue_copy(); .Kept { bytes: made.ok(), mark: pages_mark(v.pages()) } }
+        .Recover { bytes } => if (try v.recover(move bytes)).is_ok() { .Recovered(.Some(status_of(v))) } else { .Recovered(.None) }
         .Saved => { v.is_saved(); .Changed(status_of(v)) }
         .Look => .Changed(status_of(v))
     }

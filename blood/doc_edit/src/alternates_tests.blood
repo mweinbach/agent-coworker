@@ -145,3 +145,31 @@ test "no tracked change stays in text that is not shown" {
         assert body_xml(run_sample(bytes, "[{'op': 'replace_text', 'find': 'end', 'replace': 'last'}]", false)?.docx).contains("secret")
     }
 }
+
+/// A paragraph with a text box in the present and the older form, and a small one in the text of the first.
+fn boxes_file() -> Vec<u8> fails { Error, office_files.Error } {
+    let new = "<w:drawing><wp:inline xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\"><wp:extent cx=\"99\" cy=\"99\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData><wps:wsp xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:spPr/><wps:txbx><w:txbxContent>TEXT</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"
+    let old = "<w:pict><v:shape xmlns:v=\"urn:schemas-microsoft-com:vml\"><v:textbox><w:txbxContent>TEXT</w:txbxContent></v:textbox></v:shape></w:pict>"
+    let both = "<w:r><mc:AlternateContent $MC><mc:Choice xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" Requires=\"wps\">$new</mc:Choice><mc:Fallback>$old</mc:Fallback></mc:AlternateContent></w:r>"
+    let inner = both.replace("TEXT", para_of(words("deep apple")))
+    let outer = both.replace("TEXT", "${para_of("${words("box apple")}$inner")}")
+    with_body(sample("x")?, "${para_of("${words("first apple")}$outer")}${para_of(words("last apple"))}")?
+}
+
+test "text in text boxes is found, and is the same in both forms of the drawing" {
+    let bytes = boxes_file()?
+    for track in [false, true] {
+        let edited = run_sample(bytes, "[{'op': 'replace_text', 'find': 'apple', 'replace': 'pear', 'expect': 4}]", track)?
+        let xml = body_xml(edited.docx)
+        // The inner box stands in both forms of the outer one, and has two itself.
+        assert times_in(xml, "pear") == 8
+        assert times_in(xml, "<mc:Choice") == 3 && times_in(xml, "<mc:Fallback") == 3
+        if !track { assert times_in(xml, "apple") == 0 }
+    }
+    // What nobody changed stays as it was.
+    let edited = run_sample(bytes, "[{'op': 'replace_text', 'find': 'first', 'replace': 'one'}]", false)?
+    assert body_xml(edited.docx) == body_xml(open_file(bytes)?).replace("first", "one")
+    let id = ids_of(bytes)?[1].clone()
+    let only = run_sample(bytes, "[{'op': 'replace_text', 'find': 'apple', 'replace': 'pear', 'expect': 1, 'block': '$id'}]", false)?
+    assert times_in(body_xml(only.docx), "pear") == 1
+}

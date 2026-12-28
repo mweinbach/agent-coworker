@@ -186,3 +186,22 @@ pub fn language_tag(raw: str) -> str {
     }
     out
 }
+
+/// The script of a language that writes with Chinese characters or Hangul, by its name in the fonts of a theme: `Jpan`,
+/// `Hang`, `Hans` or `Hant`. Empty for other languages.
+pub fn east_asian_script(language: str) -> str {
+    let name = std.text.lower(language).replace("_", "-")
+    if name == "ja" || name.starts_with("ja-") { return "Jpan" }
+    if name == "ko" || name.starts_with("ko-") { return "Hang" }
+    if name != "zh" && !name.starts_with("zh-") { return "" }
+    for traditional in ["-tw", "-hk", "-mo", "-hant", "-cht"] { if name.contains(traditional) { return "Hant" } }
+    "Hans"
+}
+
+test "the scripts of languages in East Asia" {
+    for (language, script) in [
+        ("ja-JP", "Jpan"), ("ko", "Hang"), ("zh-CN", "Hans"), ("zh", "Hans"), ("zh_TW", "Hant"), ("zh-Hant-HK", "Hant"), ("en-US", ""), ("jam", ""), ("", "")
+    ] {
+        assert east_asian_script(language) == script
+    }
+}

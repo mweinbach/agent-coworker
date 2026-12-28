@@ -18,6 +18,8 @@ const OPTIONS_3: u16 = 0xf122
 const MAX_DEPTH: u64 = 24
 /// Places far outside of any slide are cut here, so that sums stay in range.
 const FAR: i32 = 1000000
+/// The same inside of groups, which can have units of their own that are much smaller.
+const FAR_INSIDE: i32 = 500000000
 /// Shapes that follow each other.
 const MAX_FOLLOWED: u64 = 4
 
@@ -36,8 +38,10 @@ pub fn Budget.spend(mut b: Budget, pieces: u64) -> bool {
 pub struct Area { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
 
 /// The rectangle between two corners in any order.
-pub fn Area.new(left: i32, top: i32, right: i32, bottom: i32) -> Area {
-    let (a, b, c, d) = (i32_clamped(left, 0 - FAR, FAR), i32_clamped(top, 0 - FAR, FAR), i32_clamped(right, 0 - FAR, FAR), i32_clamped(bottom, 0 - FAR, FAR))
+pub fn Area.new(left: i32, top: i32, right: i32, bottom: i32) -> Area { area_within(FAR, left, top, right, bottom) }
+
+fn area_within(far: i32, left: i32, top: i32, right: i32, bottom: i32) -> Area {
+    let (a, b, c, d) = (i32_clamped(left, 0 - far, far), i32_clamped(top, 0 - far, far), i32_clamped(right, 0 - far, far), i32_clamped(bottom, 0 - far, far))
     Area { left: std.num.min(a, c), top: std.num.min(b, d), right: std.num.max(a, c), bottom: std.num.max(b, d) }
 }
 
@@ -60,7 +64,7 @@ fn Area.is_near(a: Area, b: Area) -> bool {
 
 /// Four long numbers: left, top, right and bottom.
 fn wide_area(file: [u8], r: Record) -> Option<Area> {
-    .Some(Area.new(r.i32(file, 0)?, r.i32(file, 4)?, r.i32(file, 8)?, r.i32(file, 12)?))
+    .Some(area_within(FAR_INSIDE, r.i32(file, 0)?, r.i32(file, 4)?, r.i32(file, 8)?, r.i32(file, 12)?))
 }
 
 /// Shapes directly on a slide store the top first, in short or long numbers.
@@ -155,7 +159,42 @@ pub struct Drawing {
 pub fn Drawing.of_slide(file: [u8], slide: Record, mut budget: Budget) -> Drawing {
     let .Some(own) = slide.child(file, 1036) else { return Drawing {} }
     let .Some(drawing) = own.child(file, 0xf002) else { return Drawing {} }
-    Drawing.of(file, drawing, mut budget)
+    let out = Drawing.of(file, drawing, mut budget)
+    let items = std.mem.take(mut out.items)
+    out.measure(items)
+    out.items = items
+    out
+}
+
+fn is_far(at: i32) -> bool { at > FAR || at < 0 - FAR }
+
+/// Where a place between two others is between two new ones.
+fn moved_between(at: i32, from: (i32, i32), to: (i32, i32)) -> i32 {
+    let length = from.1.to_i64() - from.0.to_i64()
+    if length <= 0 { return to.0 }
+    let share = (at.to_i64() - from.0.to_i64()).to_f64() / length.to_f64()
+    (to.0.to_f64() + share * (to.1.to_i64() - to.0.to_i64()).to_f64()).round().clamp(-1000000.0, 1000000.0).to_i32()
+}
+
+/// Newer versions save the places inside of groups in units that are too small for a slide. Here they get those of the slide.
+fn Drawing.measure(mut d: Drawing, items: Vec<Item>) {
+    for item in items {
+        let .Some(members) = item.members else { continue }
+        if d.shapes[item.shape].space is .Some(s) && (is_far(s.left) || is_far(s.top) || is_far(s.right) || is_far(s.bottom)) {
+            if d.shapes[item.shape].area() is .Some(to) {
+                for member in members {
+                    let .Some(a) = d.shapes[member.shape].anchor else { continue }
+                    let (across, down) = ((s.left, s.right), (s.top, s.bottom))
+                    d.shapes[member.shape].anchor = .Some(Area {
+                        left: moved_between(a.left, across, (to.left, to.right)), top: moved_between(a.top, down, (to.top, to.bottom))
+                        right: moved_between(a.right, across, (to.left, to.right)), bottom: moved_between(a.bottom, down, (to.top, to.bottom))
+                    })
+                }
+                d.shapes[item.shape].space = .Some(to)
+            }
+        }
+        d.measure(members)
+    }
 }
 
 /// Reads the container that every program keeps its shapes in.

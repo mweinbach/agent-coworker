@@ -521,10 +521,7 @@ fn Walker.write_inline(mut w: Walker, b: Book, mut story: doc_files.wml.Story, p
 
 fn decoded(b: Book, range: Range, page: u16) -> str {
     let units = b.text.between(range)
-    if !b.file.is_old { return std.utf16.utf16_to_utf8_lossy(units) }
-    let bytes: Vec<u8> = Vec.with_capacity(units.len)
-    for unit in units { bytes.push((unit & 0xff).to_u8()) }
-    code_pages.decode_page(bytes, page)
+    if b.file.is_old { of_page(units, page) } else { std.utf16.utf16_to_utf8_lossy(units) }
 }
 
 /// Writes what the first character of `ahead` stands for. The range goes to the end of the paragraph.

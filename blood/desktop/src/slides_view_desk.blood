@@ -58,6 +58,10 @@ enum SlideAsk {
     Draw { want: DrawWant },
     Thumb { slide: str, number: u64, width: u64 },
     Save { name: str },
+    /// The file with what is being typed, for a copy in case of a crash. `mark` comes back with it.
+    Keep { name: str, typed: Option<(str,SlideTyped)>, notes: Option<(str,str)>, mark: u64 },
+    /// Goes on with such a copy, as a step that can be undone.
+    Recover { bytes: Vec<u8>, at: DeckPlace },
     /// The file as another program or an agent left it. Changes of the same `turn` undo together.
     Renew { bytes: Vec<u8>, at: DeckPlace, turn: str },
     /// The user wants to edit what its author marked as final or protected.
@@ -114,6 +118,8 @@ enum SlideAnswer {
     Thumb { slide: str, stamp: u64, number: u64, hidden: bool, picture: Option<drawing.Picture> },
     Saved { bytes: Vec<u8>, mark: u64, name: str },
     Renewed { facts: DeckFacts, guard: slide_files.Guard },
+    Kept { bytes: Option<Vec<u8>>, mark: u64 },
+    Recovered { facts: DeckFacts },
     /// The slide for a player, and its pictures for a [[Projector]].
     Scene { scene: SlideScene, parts: Option<SceneParts> },
     Closed,
@@ -543,6 +549,40 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
             let _ = o.ed.version()
             let _ = o.ed.restore(before)
             .Saved { bytes: match move bytes { .Ok(b) => b, .Err(e) => fail e }, mark: o.now.mark, name }
+        }
+        .Keep { name, typed, notes, mark } => {
+            o.untype()
+            let before = o.now.version
+            // What was undone can't come back after new words.
+            if typed.is_some() || notes.is_some() { o.redo.clear() }
+            let made = try {
+                if typed is .Some((slide,words)) { o.write(slide,words)? }
+                if notes is .Some((slide,text)) { let _ = o.ed.edit(loose.list([slide_op("set_notes",slide,[("text",loose.text(text))])]),slide_edit.Files.new())? }
+                o.ed.deck.set_file_kind(name)?
+                o.ed.deck.save()?
+            }
+            let _ = o.ed.version()
+            let _ = o.ed.restore(before)
+            .Kept { bytes: made.ok(), mark }
+        }
+        .Recover { bytes, at } => {
+            o.untype()
+            let opened = presentations.open_with_fonts(mut o.ed.drawer.fonts,bytes,d.today) catch { presentations.Error { message, .. } => fail office_files.Error { message } }
+            let presentations.Opened { deck, .. } = opened
+            // Whoever made these changes had chosen to edit it anyway.
+            deck.unguard()?
+            d.count += 1
+            deck.package.origin = d.count
+            let step = o.at_moment(at,"")
+            step.deck = .Some(o.ed.swap_deck(move deck))
+            o.undo.push(move step)
+            o.redo = []
+            o.base = .None
+            o.hidden.clear()
+            o.now = Moment { version: o.ed.version(), mark: d.count, stamps: std.BTreeMap.new() }
+            o.settle(mut d.count,[])?
+            o.trim()
+            .Recovered { facts: o.facts() }
         }
         .Renew { bytes, at, turn } => {
             o.untype()

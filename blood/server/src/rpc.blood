@@ -199,6 +199,8 @@ struct Clients {
     titles: Vec<harness.Naming> = [],
     /// Chats that a model may learn from, see [[memory_worker]].
     memory: Vec<MemoryWork> = [],
+    /// Skills that were used or should be improved, see [[skill_worker]].
+    skills: Vec<SkillWork> = [],
     answers: Vec<LateAnswer> = [],
     said: Vec<Said> = [],
     said_last: u64 = 0,
@@ -277,7 +279,12 @@ fn local_route(home: harness.Home, typed: protocol.Request, mut peer: Peer, clie
     if workspace_route(home,typed,clients,peer.phone)? is .Some(v) { return .Some(v.clone()) }
     if office_route(home,typed,mut peer.office)? is .Some(v) { return .Some(v.clone()) }
     if typed is .CommandList(p) { return .Some(harness.command_list(home,p.thread_id,skill_commands(home))?) }
-    if extensions_route(home,typed)? is .Some(v) { return .Some(v.clone()) }
+    if extensions_route(home,typed)? is .Some(v) {
+        let .SkillsImprovementStatus(r) = v else { return .Some(v.clone()) }
+        let now = r.clone()
+        mark_skills_busy(mut now.event,!clients.live.is_empty())
+        return .Some(.SkillsImprovementStatus(now))
+    }
     .None
 }
 

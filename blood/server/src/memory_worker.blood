@@ -74,14 +74,22 @@ priv fn made_memory(home: harness.Home, request: protocol.Request) -> protocol.R
     }
 }
 
-/// No frames for a socket, which gets its answer later. Other clients wait here.
-fn ask_for_memory(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, peer: Peer, id: protocol.FrameId, request: protocol.Request)
+/// For what a model has to answer, about memory or a skill. No frames for a socket, which gets its answer later. Other
+/// clients wait here.
+fn ask_worker(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, peer: Peer, id: protocol.FrameId, request: protocol.Request)
     -> Vec<str> needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { protocol.Fault } {
     let waits = peer.http || peer.agent_owner == ""
     let to = if waits { fresh_token() ?? fail harness.busy() } else { peer.agent_owner.clone() }
+    let skill = request is .SkillsImprovementRun(_) | .SkillsImprovementRestore(_)
     let taken = sticky.with_mutex { mut c =>
-        if c.memory.len() >= MOST_MEMORY_WORK { return false }
-        c.memory.push(.Asked(MemoryAsk { to: to.clone(), id: id.clone(), request: request.clone() }))
+        let ask = MemoryAsk { to: to.clone(), id: id.clone(), request: request.clone() }
+        if skill {
+            if c.skills.len() >= MOST_SKILL_WORK { return false }
+            c.skills.push(.Asked(ask))
+        } else {
+            if c.memory.len() >= MOST_MEMORY_WORK { return false }
+            c.memory.push(.Asked(ask))
+        }
         true
     }
     if !taken { fail harness.busy() }
@@ -92,5 +100,5 @@ fn ask_for_memory(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, peer: Peer, 
         if !found.is_empty() { return found }
         std.tasks.sleep(std.time.millis(20)) catch { std.tasks.Cancelled { .. } => break }
     }
-    fail harness.invalid("This is taking a while. Look at the saved memories again later.")
+    fail harness.invalid("This is taking a while. Look at the ${if skill { "skills" } else { "saved memories" }} again later.")
 }

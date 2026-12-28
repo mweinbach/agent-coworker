@@ -12,7 +12,7 @@ literal() {
   printf '"'
 }
 
-files=(system.md)
+files=(system.md skill-improver.md)
 for file in ../../prompts/system-models/*.md ../../prompts/sub-agents/*.md; do files+=("${file#../../prompts/}"); done
 
 {

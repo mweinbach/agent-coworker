@@ -29,10 +29,6 @@ fn reply_news(home: harness.Home, req: protocol.Request, reply: protocol.Reply) 
             if (try Extensions.of(home,.None)) is .Ok(x) { out.push(control_news(.McpServers(x.mcp_snapshot().event))) }
         }
         .McpServerAuthAuthorize(r) => if r.event is .McpServerAuthResult(e) { out.push(auth_news(home,e)) }
-        .SkillsImprovementRun(r) | .SkillsImprovementRestore(r) => {
-            out.push(control_news(.SkillImprovementStatus(r.event.clone())))
-            if reply is .SkillsImprovementRestore(_) { out.append_cloned(extension_news(home)) }
-        }
         .SkillsEnable(_) | .SkillsDisable(_) | .SkillsDelete(_) | .SkillsInstall(_) | .SkillsInstallationEnable(_) | .SkillsInstallationDisable(_)
         | .SkillsInstallationDelete(_) | .SkillsInstallationUpdate(_) | .SkillsInstallationCopy(_) | .ImportSkill(_)
         | .PluginsInstall(_) | .PluginsEnable(_) | .PluginsDisable(_) | .PluginsDelete(_) | .PluginsUpdate(_) | .ImportPlugin(_) => out = extension_news(home)
@@ -49,7 +45,7 @@ fn profile_news(home: harness.Home, req: protocol.Request) -> Vec<ReplyNews> nee
     [control_news(.AgentProfilesCatalog { session_id: now.event.session_id.clone(), catalog: now.event.catalog.clone(), cwd: .Some(home.cwd.clone()) })]
 }
 
-priv fn control_news(event: protocol.ControlEventNotice) -> ReplyNews { ReplyNews { thread: "", notice: .ControlEvent(event.clone()) } }
+fn control_news(event: protocol.ControlEventNotice) -> ReplyNews { ReplyNews { thread: "", notice: .ControlEvent(event.clone()) } }
 
 priv fn auth_news(home: harness.Home, e: protocol.McpServerAuthResultEvent) -> ReplyNews {
     control_news(.McpServerAuthResult {
@@ -59,7 +55,7 @@ priv fn auth_news(home: harness.Home, e: protocol.McpServerAuthResultEvent) -> R
 }
 
 /// A skill can belong to a plugin and a plugin can bring connectors, so all the lists go out together.
-priv fn extension_news(home: harness.Home) -> Vec<ReplyNews> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+fn extension_news(home: harness.Home) -> Vec<ReplyNews> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
     let .Ok(x) = try Extensions.of(home,.None) else { return [] }
     let .Ok(now) = provide { tool_core.NoHost } { try x.plugin_installed_events() } else { return [] }
     let out: Vec<ReplyNews> = []

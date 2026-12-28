@@ -325,6 +325,7 @@ fn State.adopt_events(mut s: State, reply: std.json.Value) -> Vec<str> {
             "marketplaces_list" => s.extensions.read_markets(e)
             "mcp_servers" => s.pages.servers.adopt(e)
             "provider_catalog" => s.lists_came(e)
+            "skill_improvement_status" => s.pages.memory.skills.read(e)
             _ => {}
         }
         came.push(kind)

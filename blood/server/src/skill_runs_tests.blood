@@ -1,0 +1,157 @@
+/// Improving skills, with a stand-in model.
+namespace server
+
+priv fn skill_use(name: str, turn: str, at: i64, scope: protocol.SkillScope = .Global) -> SkillUse {
+    SkillUse { skill_name: name.clone(), kind: .Tool, source: .SkillTool, turn_id: turn.clone(), used_at: at_iso(at), skill_source: .Some(scope), session_id: "s", working_directory: "/w" }
+}
+
+priv fn skill_talk(turn: str) -> SkillTalk {
+    SkillTalk { session_id: "s", turn_id: turn.clone(), working_directory: "/w", message_start_index: 0, message_end_index: 2, transcript: "[user] hi" }
+}
+
+priv fn skill_run(skill: str, status: protocol.RunHistoryStatus) -> protocol.RunHistory {
+    protocol.RunHistory { id: "r", skill_name: skill.clone(), status, started_at: "", finished_at: "", message: "", usage_count: 1, error: .None }
+}
+
+test "a used skill rests before its run, and uses during the run wait for the next one" {
+    let t: i64 = 1_800_000_000_000
+    let s = SkillState {}
+    s.add(skill_use("tidy","1",t),skill_talk("1"),t)
+    s.add(skill_use("tidy","1",t),skill_talk("1"),t)
+    s.add(skill_use("own","1",t,.Project),skill_talk("1"),t)
+    assert s.pending_jobs.len() == 2 && s.pending_jobs.contains("own@@/w")
+    assert s.pending_jobs.lookup("tidy") is .Some(j) && j.usage_events.len() == 1 && ms_of(j.run_at) == t+SKILL_REST_MS && j.working_directory.is_none()
+    assert s.claim("/w",.Due,t+SKILL_REST_MS-1,[]).is_none()
+    assert s.claim("/elsewhere",.Named("own"),t,[]).is_none()
+    let .Some((key,job)) = s.claim("/elsewhere",.Due,t+SKILL_REST_MS,[]) else { assert false; return }
+    assert key == "tidy" && s.claim("/elsewhere",.All,t+SKILL_REST_MS,[]).is_none()
+    s.add(skill_use("tidy","2",t+5),skill_talk("2"),t+5)
+    s.finish(key,job,.Some(skill_run("tidy",.Completed)),t+9)
+    assert s.pending_jobs.lookup("tidy") is .Some(j) && j.usage_events.len() == 1 && j.usage_events[0].turn_id == "2" && j.transcripts.len() == 1 && j.status is .Some(.Pending)
+    let .Some((again,next)) = s.claim("/w",.Named("tidy"),t,[]) else { assert false; return }
+    s.finish(again,next,.Some(skill_run("tidy",.Failed)),t+9)
+    assert s.pending_jobs.lookup("tidy") is .Some(j) && j.usage_events.len() == 1 && ms_of(j.run_at) == t+9+SKILL_RETRY_MS
+    assert s.claim("/w",.All,t,["tidy"]) is .Some((left,_)) && left == "own@@/w"
+    s.recover()
+    let .Some((_,cut)) = s.claim("/w",.Named("own"),t,[]) else { assert false; return }
+    s.finish("own@@/w",cut,.None,t)
+    assert s.pending_jobs.lookup("own@@/w") is .Some(j) && j.status is .Some(.Pending) && s.run_history.len() == 2
+    for i in 0..60 { s.add(skill_use("tidy","n$i",t+i.to_i64()),skill_talk("n$i"),t); s.log(skill_run("n$i",.Skipped)) }
+    assert s.pending_jobs.lookup("tidy") is .Some(j) && j.usage_events.len() == MOST_SKILL_USES && j.transcripts.len() == MOST_SKILL_TALKS && j.usage_events[24].turn_id == "n59"
+    assert s.run_history.len() == 50 && s.run_history[0].skill_name == "n59"
+    let (back,whole) = read_skill_state(wire.encode<SkillState>(s))
+    assert whole && back.pending_jobs.len() == 2 && back.run_history.len() == 50
+    assert skill_slug(" My Skill!/x ") == "my-skill-x" && skill_slug("!!") == "skill"
+}
+
+test "a damaged history is kept beside the new one, and originals are found again" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("skill-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        ext_fixture(home.root,"skill-improvement/state.json",r#"{"version":1,"pendingJobs":{"x":5},"runHistory":[]}"#)?
+        let b = protocol.SkillBackup { key: "tidy-1", skill_name: "tidy", source_root_dir: "/a", backup_root_dir: "/b", created_at: "2026-01-01T00:00:00.000Z", restore_mode: .CopyBack, shadow_root_dir: .None }
+        ext_fixture(home.root,"skill-improvement/originals/tidy-1.meta.json",wire.encode<protocol.SkillBackup>(b))?
+        skipped_run(home,"tidy",0,"why")?
+        let s = skill_state(home)?
+        assert s.backups.contains("tidy-1") && s.run_history.len() == 1 && s.run_history[0].message == "why" && s.pending_jobs.is_empty()
+        assert std.sys.Fs.list(skill_dir(home))?.any({ e => e.name.starts_with("state.corrupt.") })
+    }
+}
+
+/// What a model says when it wants a tool.
+priv fn wants_tool(n: u64, name: str, args: str) -> str {
+    let item = loose.object([("type",loose.text("function_call")),("id",loose.text("fc_$n")),("call_id",loose.text("call_$n")),("name",loose.text(name)),("arguments",loose.text(args))]).encode()
+    let page = ""
+    for e in [
+        "{\"type\":\"response.created\",\"response\":{\"id\":\"r_$n\"}}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":${item}}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":${item}}",
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"r_$n\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}",
+    ] { page.push("data: ${e}\n\n") }
+    page
+}
+
+priv fn serve_tools(socket: model_http.Loopback, pages: Vec<str>) -> str needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    let heard = ""
+    let i: u64 = 0
+    while i < pages.len() {
+        let .Some(caller) = socket.next() else { return heard }
+        defer model_http.Caller.close(move caller)
+        let .Ok(.Some(req)) = try caller.head() else { return heard }
+        if req.method is .Get { caller.answer(404,[],""); continue }
+        let .Ok(payload) = try caller.body(4_194_304) else { return heard }
+        heard.push(std.text.from_utf8_lossy(payload))
+        caller.answer(200,[("content-type","text/event-stream")],pages[i])
+        i += 1
+    }
+    heard
+}
+
+priv fn asks_skill(clients: std.sync.Shared<std.sync.Mutex<Clients>>, method: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { protocol.Fault } {
+    let request = extension_request("skills/improvement/$method",r#"{"skillName":"NAME"}"#.replace("NAME",name))?
+    let frames = ask_worker(clients,Peer { ready: true, http: true },.Text("ask"),request)?
+    frames.get_cloned(0) ?? ""
+}
+
+test "a skill from a chat is improved on request, by a copy if it comes with Cowork, and restored" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,sandbox.SandboxSys,KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("skill-runs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        harness.check(home)?
+        let .Ok(change) = try client_request("cowork/session/defaults/apply",.Some(std.json.Value.parse(r#"{"config":{"skillImprovementEnabled":true,"skillImprovementScope":"all"}}"#)?)) else { assert false; return }
+        let _ = harness.route(home,change)?
+        let mine = config.join(home.cwd,".cowork/skills/tidy")
+        ext_fixture(mine,"SKILL.md",sample_skill("tidy","Mine"))?
+        ext_fixture(mine,"logo.png","\0picture")?
+        ext_fixture(mine,".git/HEAD","kept")?
+        ext_fixture(home.root,"bundled/skills/ours/SKILL.md",sample_skill("ours","Comes with Cowork"))?
+        let listener = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move listener)
+        home.endpoint = .Some("http://127.0.0.1:${listener.port}/v1")
+        let clients = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move clients)
+        let talk = SkillTalk { session_id: "s", turn_id: "t", working_directory: home.cwd.clone(), message_start_index: 0, message_end_index: 2, transcript: "[user] tidy up please" }
+        clients.with_mutex { mut c => c.skills.push(.Used(SkillNote { uses: [("tidy",.SkillTool),("ours",.AtMention),("nobody",.SkillTool)], talk })) }
+        let edit = r#"{"path":"SKILL.md","oldText":"Use in","newText":"Use only in"}"#
+        let pages: Vec<str> = [wants_tool(1,"edit_file",edit),wants_tool(2,"finish",r#"{"summary":"Says only."}"#),
+            wants_tool(3,"edit_file",edit),wants_tool(4,"finish",r#"{"summary":"Ours too."}"#)]
+        let said: Vec<str> = []
+        let heard = ""
+        let own = config.join(home.root,"skills/ours/SKILL.md")
+        let middle = false
+        let settings = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
+        provide { RuntimeResources(settings),tool_core.NoHost, sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
+            provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}) } {
+                provide { providers.KeptCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    scope {
+                        let model = fork { serve_tools(listener,pages) }
+                        let workers = fork { agent_workers(home,clients) }
+                        let until = std.sys.Clock.now()+20_000_000_000
+                        while std.sys.Clock.now() < until && (try skill_state(home)) is .Ok(s) && s.pending_jobs.len() < 2 { if !nap(10) { break } }
+                        clients.with_mutex { mut c => c.live.insert("chat",Active { id: "turn" }) }
+                        said.push(asks_skill(clients,"run","tidy") ?? "")
+                        said.push(asks_skill(clients,"restore","tidy") ?? "")
+                        clients.with_mutex { mut c => let _ = c.live.remove("chat") }
+                        for (how,name) in [("run","tidy"),("run","ours"),("run","tidy")] { said.push(asks_skill(clients,how,name) ?? "") }
+                        let now = std.sys.Fs.read_text(config.join(mine,"SKILL.md")) ?? ""
+                        let copy = std.sys.Fs.read_text(own) ?? ""
+                        middle = now.contains("Use only in") && copy.contains("Use only in")
+                        for name in ["tidy","ours","tidy"] { said.push(asks_skill(clients,"restore",name) ?? "") }
+                        workers.cancel()
+                        heard = model.join_ok()
+                    }
+                }
+            }
+        }
+        assert said[0].contains("paused while a session is running") && said[1].contains("Cannot restore a skill while a session is running")
+        assert said[2].contains("Says only.") && said[3].contains("Ours too.") && said[4].contains("No recorded usage evidence")
+        assert middle && heard.contains("[user] tidy up please") && heard.contains("- ours (built-in): Comes with Cowork") && !heard.contains("\"bash\"")
+        assert !said[5].contains("error") && !said[6].contains("error") && said[7].contains("No skill improvement backup found")
+        assert std.sys.Fs.read_text(config.join(mine,"SKILL.md"))? == sample_skill("tidy","Mine") && !extension_file(own)
+        assert std.sys.Fs.read_text(config.join(mine,".git/HEAD"))? == "kept" && std.sys.Fs.read_text(config.join(mine,"logo.png"))? == "\0picture"
+        assert std.sys.Fs.list(skill_originals(home))?.is_empty() && skill_state(home)?.backups.is_empty()
+    }
+}

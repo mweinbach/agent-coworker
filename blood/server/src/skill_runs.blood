@@ -1,0 +1,538 @@
+/// Lets a model improve the skills that were used, once they have rested, or when the person asks. See
+/// `harness/src/skill_improver.blood` for the model and `skill_jobs.blood` for what is remembered.
+///
+/// It waits while a chat runs, so that no skill changes under it. Nobody's socket waits for a run: a person who asked for
+/// it gets the answer when it is over.
+///
+/// Different from Rust on purpose:
+/// - The original is copied and files are written only when there is a finished, valid result, and only if nobody changed
+///   the skill meanwhile. If one file can't be written, the others go back to what they were.
+/// - A run that failed keeps what it was about. The next one comes a day later or when the person asks.
+/// - Restoring writes only the files that differ, so a Git folder and file permissions stay.
+namespace server
+
+const MOST_SKILL_WORK: u64 = 64
+priv const SKILL_CHECK_NS: u64 = 30_000_000_000
+priv const SKILL_TALK_CHARS: u64 = 32_000
+priv const SKILL_EVIDENCE_BYTES: u64 = 400_000
+priv const SKILL_BUSY: str = "Skill improvement is paused while a session is running."
+priv const SKILL_LOCKED: str = "Skill improvement is busy in another process. Try again in a moment."
+
+/// The skills that one turn used.
+struct SkillNote { uses: Vec<(str,protocol.PendingJobSource)>, talk: SkillTalk }
+
+enum SkillWork { Used(SkillNote), Asked(MemoryAsk) }
+
+fn Clients.next_skill(mut c: Clients) -> Option<SkillWork> {
+    for i in 0..c.skills.len() { if c.skills[i] is .Asked(_) { return c.skills.try_remove(i) } }
+    c.skills.try_remove(0)
+}
+
+fn skill_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { TurnRuntime, RuntimeSettings, AgentPool } {
+    let checked = std.sys.Clock.now()
+    let was_busy = false
+    while !std.tasks.scope_cancelled() {
+        let next = sticky.with_mutex { mut c => c.next_skill() }
+        let idle = next.is_none()
+        match next {
+            .Some(.Used(note)) => if note_skills(home,note) { tell_all(sticky,skill_news(home,sticky)) }
+            .Some(.Asked(ask)) => {
+                let frame = match (try asked_skill(home,sticky,ask.request)) {
+                    .Ok(reply) => protocol.answer(ask.id,reply)
+                    .Err(e) => protocol.refuse(.Some(ask.id.clone()),e)
+                }
+                sticky.with_mutex { mut c => c.answer_late(ask.to,frame) }
+            }
+            .None => if std.sys.Clock.now() > checked + SKILL_CHECK_NS {
+                if skill_is_due(home) && !chats_running(sticky) { let _ = try run_skills(home,sticky,.Due) }
+                checked = std.sys.Clock.now()
+            }
+        }
+        // The buttons of an open settings page follow this.
+        if chats_running(sticky) != was_busy {
+            was_busy = !was_busy
+            let has_copies = if (try skill_state(home)) is .Ok(kept) { !kept.backups.is_empty() } else { false }
+            if has_copies || skill_settings(home).enabled { tell_all(sticky,skill_news(home,sticky)) }
+        }
+        std.tasks.sleep(std.time.millis(if idle { 60 } else { 5 })) catch { std.tasks.Cancelled { .. } => break }
+    }
+    let rest = sticky.with_mutex { mut c => std.mem.take(mut c.skills) }
+    for work in rest { if work is .Used(note) { let _ = note_skills(home,note) } }
+}
+
+priv fn chats_running(sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { AgentPool } {
+    if sticky.with_mutex({ mut c => !c.live.is_empty() }) { return true }
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q => !q.active.is_empty() }
+}
+
+priv fn asked_skill(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, request: protocol.Request) -> protocol.Reply
+    needs { TurnRuntime, AgentPool } fails { protocol.Fault } {
+    match request {
+        .SkillsImprovementRun(p) => {
+            harness.check_scope(home,p.cwd)?
+            if skill_settings(home).enabled { run_asked(home,sticky,p.skill_name)? }
+            let event = skill_status(home,sticky)?
+            tell_all(sticky,[control_news(.SkillImprovementStatus(event.clone()))])
+            .SkillsImprovementRun(protocol.SkillImprovementStatusResult { event })
+        }
+        .SkillsImprovementRestore(p) => {
+            harness.check_scope(home,p.cwd)?
+            if chats_running(sticky) { fail extension_error("Cannot restore a skill while a session is running. Try again when the workspace is idle.") }
+            provide { tool_core.NoHost } { restore_skill(home,p.skill_name)? }
+            let event = skill_status(home,sticky)?
+            tell_all(sticky,[control_news(.SkillImprovementStatus(event.clone()))])
+            tell_all(sticky,extension_news(home))
+            .SkillsImprovementRestore(protocol.SkillImprovementStatusResult { event })
+        }
+        _ => fail harness.busy()
+    }
+}
+
+priv fn run_asked(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, name: Option<str>)
+    needs { TurnRuntime, AgentPool } fails { protocol.Fault } {
+    let busy = chats_running(sticky)
+    let .Some(raw) = name else {
+        if busy { fail extension_error(SKILL_BUSY) }
+        let _ = run_skills(home,sticky,.All)?
+        return
+    }
+    let skill = raw.trim()
+    if skill == "" || skill.len() > 256 { fail harness.invalid("Invalid skill name.") }
+    if busy { skipped_run(home,skill,0,"Skill improvement paused while a session is running.")?; return }
+    if run_skills(home,sticky,.Named(skill.clone()))? == 0 {
+        skipped_run(home,skill,0,"No recorded usage evidence for this skill yet; use it in a turn first.")?
+    }
+}
+
+fn skipped_run(home: harness.Home, skill: str, uses: u64, why: str) needs { harness.Disk } fails { protocol.Fault } {
+    let now = config.now_iso()
+    let row = protocol.RunHistory { id: harness.fresh_id()?, skill_name: skill.clone(), status: .Skipped, started_at: now.clone(), finished_at: now,
+        message: why.clone(), usage_count: uses, error: .None }
+    change_skill_state<()>(home) { mut s => s.log(row) }?
+}
+
+/// Also one that is marked as running, which may have been cut off.
+priv fn skill_is_due(home: harness.Home) -> bool needs { harness.Disk } {
+    if !skill_settings(home).enabled { return false }
+    let .Ok(s) = try skill_state(home) else { return false }
+    let now = wall_ms()
+    for key in s.pending_jobs.keys_view().to_vec() {
+        if s.pending_jobs.lookup(key) is .Some(j) && ms_of(j.run_at) <= now && (j.working_directory ?? home.cwd) == home.cwd { return true }
+    }
+    false
+}
+
+/// How many skills it looked at.
+priv fn run_skills(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, pick: SkillPick) -> u64
+    needs { TurnRuntime, AgentPool } fails { protocol.Fault } {
+    let lock = skill_run_lock(home)?
+    defer config.FileLock.release(move lock)
+    let done: Vec<str> = []
+    loop {
+        let now = wall_ms()
+        let first = done.is_empty()
+        let got = change_skill_state<Option<(str,SkillJob)>>(home) { mut s =>
+            if first { s.recover() }
+            s.claim(home.cwd,pick,now,done)
+        }?
+        let .Some((key,job)) = got else { break }
+        tell_all(sticky,skill_news(home,sticky))
+        let (row,changed) = provide { tool_core.NoHost } { run_skill(home,job)? }
+        let cut = std.tasks.scope_cancelled() && !changed
+        let kept: Option<protocol.RunHistory> = if cut { .None } else { .Some(row) }
+        change_skill_state<()>(home) { mut s => s.finish(key,job,kept,wall_ms()) }?
+        done.push(key)
+        tell_all(sticky,skill_news(home,sticky))
+        if changed { tell_all(sticky,extension_news(home)) }
+        if cut || pick is .Named(_) || chats_running(sticky) { break }
+    }
+    done.len()
+}
+
+/// Whoever has it may run or restore. It ends with the server that holds it.
+priv fn skill_run_lock(home: harness.Home) -> config.FileLock needs { harness.Disk } fails { protocol.Fault } {
+    config.FileLock.acquire(config.join(skill_dir(home),"run"),config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 300 }) catch {
+        _ => fail extension_error(SKILL_LOCKED)
+    }
+}
+
+priv struct SkillOutcome { status: protocol.RunHistoryStatus, message: str, changed: bool = false }
+
+priv fn run_skill(home: harness.Home, job: SkillJob) -> (protocol.RunHistory,bool) needs { harness.Services } fails { protocol.Fault } {
+    let row = protocol.RunHistory { id: harness.fresh_id()?, skill_name: job.skill_name.clone(), status: .Failed, started_at: config.now_iso(), finished_at: "",
+        message: "Skill improvement run failed.", usage_count: job.usage_events.len(), error: .None }
+    let changed = false
+    match (try improve_job(home,job)) {
+        .Ok(o) => { row.status = o.status; row.message = o.message.clone(); changed = o.changed }
+        .Err(e) => row.error = .Some(e.message.clone())
+    }
+    row.finished_at = config.now_iso()
+    (row,changed)
+}
+
+priv fn improve_job(home: harness.Home, job: SkillJob) -> SkillOutcome needs { harness.Services } fails { protocol.Fault } {
+    let x = Extensions.of(home,.None)?
+    let all = x.improvable()?
+    let last = if job.usage_events.is_empty() { "" } else { job.usage_events[job.usage_events.len()-1].skill_path ?? "" }
+    let found: Option<protocol.SkillImprovement> = .None
+    for s in all { if s.effective && (last != "" && s.skill_path == last || found.is_none() && s.skill_name == job.skill_name) { found = .Some(s.clone()) } }
+    let .Some(skill) = found else { return SkillOutcome { status: .Skipped, message: "Skill is not eligible for improvement." } }
+    if !skill.eligible { return SkillOutcome { status: .Skipped, message: skill.reason ?? "Skill is not eligible for improvement." } }
+    let tree = ExtensionTree.load(skill.root_dir) catch { e => return SkillOutcome { status: .Skipped, message: e.message.clone() } }
+    let task = harness.SkillTask { name: skill.skill_name.clone(), root: skill.root_dir.clone(), scope: skill.scope, kind: skill.source_kind,
+        evidence: skill_evidence(job,all,x), files: tree.files.clone() }
+    let made = harness.improve_skill(harness.workspace_home(home)?,task)?
+    if made.files.is_empty() { return SkillOutcome { status: .Completed, message: "No changes needed. ${made.summary}".trim() } }
+    let next = tree.files.clone()
+    for (path,text) in made.files.entries_cloned() { next.insert(path.clone(),std.bytes.of_str(text)) }
+    apply_skill(x,skill,tree,next)?
+    SkillOutcome { status: .Completed, message: if made.summary == "" { "Skill improved." } else { made.summary.clone() }, changed: true }
+}
+
+/// Keeps the original once, then writes what is new. A skill that comes with Cowork gets a copy in the person's own
+/// folder, which goes before it.
+fn apply_skill(x: Extensions, skill: protocol.SkillImprovement, was: ExtensionTree, next: std.BTreeMap<str,Vec<u8>>) needs { ExtensionIo } fails { protocol.Fault } {
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    if ExtensionTree.load(skill.root_dir)?.digest() != was.digest() { fail extension_error("The skill was changed during the run, so it was left alone.") }
+    let shadow: Option<str> = .None
+    if skill.source_kind is .BuiltIn {
+        let at = config.join(x.cfg.dirs.user.skills,extension_leaf(skill.skill_name)?)
+        if (try std.sys.Fs.lstat(at)).is_ok() { fail extension_error("There is a folder at ${at} already, so the skill was left alone.") }
+        shadow = .Some(at)
+    }
+    keep_original(x.home,skill,was,shadow)?
+    if shadow is .Some(at) {
+        let copy = ExtensionTree { files: next.clone() }
+        let (folder,leaf) = extension_parts(at)?
+        copy.publish(folder,leaf,false)?
+        return
+    }
+    swap_files(skill.root_dir,was.files,next)?
+}
+
+priv fn keep_original(home: harness.Home, skill: protocol.SkillImprovement, tree: ExtensionTree, shadow: Option<str>) needs { ExtensionIo } fails { protocol.Fault } {
+    let key = "${skill_slug(skill.skill_name)}-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(skill.root_dir)))[0..16]}"
+    let saved = skill_state(home)?
+    for k in saved.backups.keys_view().to_vec() {
+        // The copy of a built-in skill has its original already, and a skill keeps the first one.
+        if saved.backups.lookup(k) is .Some(b) && extension_file(config.join(b.backup_root_dir,"SKILL.md")) &&
+            (b.shadow_root_dir == .Some(skill.root_dir.clone()) || b.source_root_dir == skill.root_dir && b.shadow_root_dir == shadow) { return }
+    }
+    config.ensure_private_dir(skill_originals(home)) catch { _ => fail extension_error("Could not keep the original of the skill.") }
+    tree.publish(skill_originals(home),key,true)?
+    let b = protocol.SkillBackup { key: key.clone(), skill_name: skill.skill_name.clone(), source_root_dir: skill.root_dir.clone(),
+        backup_root_dir: config.join(skill_originals(home),key), created_at: config.now_iso(),
+        restore_mode: if shadow.is_some() { .DeleteShadow } else { .CopyBack }, shadow_root_dir: shadow.clone() }
+    let note = std.json.format_pretty(wire.encode<protocol.SkillBackup>(b)) catch { _ => fail harness.busy() }
+    config.write_text_atomic(backup_note_path(home,key),"${note}\n",.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail extension_error("Could not keep the original of the skill.") }
+    change_skill_state<()>(home) { mut s => s.backups.insert(key.clone(),b.clone()) }?
+}
+
+fn skill_slug(name: str) -> str {
+    let out = ""
+    for c in std.text.ascii_lower_str(name.trim()).chars() {
+        let ok = c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c is '.' | '_' | '-'
+        if ok { std.text.push_char(mut out,c) } else if !out.ends_with("-") { out.push("-") }
+    }
+    let from = out.skip_bytes(0,|b| b == '-')
+    let to = out.len()
+    while to > from && out.byte(to-1) == '-' { to -= 1 }
+    if to > from { out[from..to].clone() } else { "skill" }
+}
+
+/// Makes the files of a skill those of `next`. What it wrote goes back if something fails.
+priv fn swap_files(root: str, was: std.BTreeMap<str,Vec<u8>>, next: std.BTreeMap<str,Vec<u8>>) needs { ExtensionIo } fails { protocol.Fault } {
+    let touched: Vec<str> = []
+    let done = try {
+        for (key,data) in next.entries_cloned() {
+            if was.get_cloned(key) == .Some(data.clone()) { continue }
+            touched.push(key.clone())
+            put_skill_file(root,key,data)?
+        }
+        for key in was.keys_cloned() {
+            if next.contains(key) { continue }
+            touched.push(key.clone())
+            std.sys.Fs.remove(config.join(root,key)) catch { _ => fail extension_error("Could not remove ${key}.") }
+        }
+    }
+    let .Err(e) = done else { return }
+    let stuck = ""
+    for key in touched {
+        if was.get_cloned(key) is .Some(data) { if (try put_skill_file(root,key,data)).is_err() { stuck = key.clone() } }
+        else { let _ = config.removed(config.join(root,key)) }
+    }
+    fail if stuck == "" { e } else { extension_error("${e.message} ${stuck} could not be put back. Restore the skill to get its original.") }
+}
+
+priv fn put_skill_file(root: str, key: str, data: Vec<u8>) needs { ExtensionIo } fails { protocol.Fault } {
+    let path = config.join(root,key)
+    if !config.is_confined_below(root,path) { fail extension_error("Linked files can't be changed.") }
+    let mode: Option<u32> = .None
+    if (try std.sys.Fs.lstat(path)) is .Ok(s) {
+        if !extension_file(path) { fail extension_error("${key} is not a file of its own.") }
+        mode = .Some(s.mode.to_u32() & 0o777)
+    }
+    let wrote = match (try std.bytes.to_str(data.view_of())) {
+        .Ok(text) => (try config.write_text_atomic(path,text,mode)).is_ok()
+        .Err(_) => (try std.sys.Fs.write(path,data)).is_ok()
+    }
+    if !wrote { fail extension_error("Could not write ${key}.") }
+}
+
+/// Every original kept under this name goes back, and is forgotten then.
+fn restore_skill(home: harness.Home, name: str) needs { ExtensionIo } fails { protocol.Fault } {
+    let running = skill_run_lock(home)?
+    defer config.FileLock.release(move running)
+    let x = Extensions.of(home,.None)?
+    let lock = extension_lock(home)?
+    defer config.FileLock.release(move lock)
+    let saved = skill_state(home)?
+    let mine: Vec<protocol.SkillBackup> = []
+    let shadows: Vec<protocol.SkillBackup> = []
+    for key in saved.backups.keys_view().to_vec() {
+        let .Some(b) = saved.backups.lookup(key) else { continue }
+        if b.skill_name != name { continue }
+        if b.restore_mode is .DeleteShadow { shadows.push(b) } else { mine.push(b) }
+    }
+    mine.append_cloned(shadows)
+    if mine.is_empty() { fail extension_error("No skill improvement backup found for \"${name}\".") }
+    let roots = [r.root_dir.clone() for r in x.installations()?]
+    for b in mine {
+        let kept = config.join(skill_originals(home),extension_leaf(b.key)?)
+        if b.backup_root_dir != kept || !config.is_confined_below(home.root,kept) { fail extension_error("This backup does not belong to this skill.") }
+        if b.restore_mode is .DeleteShadow {
+            let own = config.join(x.cfg.dirs.user.skills,extension_leaf(name)?)
+            if b.shadow_root_dir != .Some(own.clone()) { fail extension_error("The improved copy is outside your skills folder.") }
+            if extension_dir(own) { remove_installation(own)? }
+        } else {
+            let tree = ExtensionTree.load(kept) catch { _ => fail missing_original(b) }
+            if skill_name_in(tree) != name { fail missing_original(b) }
+            if !roots.contains(b.source_root_dir) { fail extension_error("The skill is no longer installed at ${b.source_root_dir}. Its original is still at ${kept}.") }
+            swap_files(b.source_root_dir,ExtensionTree.load(b.source_root_dir)?.files,tree.files)?
+        }
+        change_skill_state<()>(home) { mut s => let _ = s.backups.shift_remove(b.key) }?
+        let _ = config.removed(backup_note_path(home,b.key))
+        let _ = try remove_installation(kept)
+    }
+}
+
+priv fn missing_original(b: protocol.SkillBackup) -> protocol.Fault {
+    extension_error("Backup for \"${b.skill_name}\" is missing at ${b.backup_root_dir}; the skill was left unchanged.")
+}
+
+priv fn skill_name_in(t: ExtensionTree) -> str {
+    let .Ok(text) = try t.text("SKILL.md") else { return "" }
+    let (head,_) = interactive_tools.split_yaml_frontmatter(text)
+    let .Ok(fm) = try interactive_tools.parse_skill_frontmatter(head ?? "") else { return "" }
+    (fm.name ?? "").trim()
+}
+
+priv fn skill_evidence(job: SkillJob, all: Vec<protocol.SkillImprovement>, x: Extensions) -> str needs { ExtensionIo } {
+    let out = "## Usage events"
+    for u in job.usage_events {
+        let kind = if u.kind is .Tool { "tool" } else { "reference" }
+        let source = if u.source is .SkillTool { "skill-tool" } else { "at-mention" }
+        let from = if u.skill_source is .Some(s) { interactive_tools.skill_scope_name(s) } else { "unknown" }
+        out.push("\n- ${u.used_at} | kind=${kind} | source=${source} | skillSource=${from} | session=${u.session_id} | turn=${u.turn_id} | cwd=${u.working_directory}")
+    }
+    if job.usage_events.is_empty() { out.push("\n- (none recorded; manual run)") }
+    out.push("\n\n## Relevant turn transcripts")
+    if job.transcripts.is_empty() { out.push("\n(no turn transcripts recorded)") }
+    // The newest come first, in case not all fit.
+    for i in 0..job.transcripts.len() {
+        let t = job.transcripts[job.transcripts.len()-1-i]
+        if out.len()+t.transcript.len() > SKILL_EVIDENCE_BYTES { out.push("\n(older transcripts left out)"); break }
+        out.push("\n### Turn ${t.turn_id} (session ${t.session_id}, messages ${t.message_start_index}..${t.message_end_index}, cwd ${t.working_directory})\n${t.transcript}\n")
+    }
+    out.push("\n\n## Installed skills catalog")
+    let texts: Map<str,str> = Map.new()
+    if (try x.installations()) is .Ok(rows) { for r in rows { texts.insert(r.installation_id.clone(),r.description.clone()) } }
+    let n: u64 = 0
+    for s in all {
+        if !s.effective || s.skill_name == job.skill_name || n >= 80 { continue }
+        n += 1
+        out.push("\n- ${s.skill_name} (${interactive_tools.skill_scope_name(s.scope)}): ${cut_text(texts.lookup(s.installation_id) ?? "",400)}")
+    }
+    if n == 0 { out.push("\n- (no other skills discovered)") }
+    out
+}
+
+priv fn cut_text(raw: str, most: u64) -> str {
+    if raw.len() <= most { return raw.clone() }
+    "${raw[..raw.floor_char_boundary(most)]}…"
+}
+
+// What a turn tells.
+
+fn skill_note(j: harness.Job, done: harness.Finished) -> Option<SkillNote> {
+    if j.replay || !(j.record.data.session_kind is .Root) { return .None }
+    let uses: Vec<(str,protocol.PendingJobSource)> = []
+    for m in done.messages {
+        if !(m.role is .User) { continue }
+        for block in m.content { if block is .Text { text, .. } { for name in mentioned_skills(text) { add_skill_use(mut uses,name,.AtMention) } } }
+    }
+    let lines: Vec<str> = []
+    for item in done.items {
+        match item {
+            .UserMessage { content, .. } => for part in content { lines.push("[user] ${cut_text(part.text.trim(),8000)}") }
+            .AgentMessage { text, .. } => lines.push("[assistant] ${cut_text(text.trim(),8000)}")
+            .ToolCall { tool_name, state, args, result, .. } => {
+                let given = args.clone() ?? .Null
+                let is_skill = tool_name == "skill"
+                if is_skill && state is .OutputAvailable {
+                    let name = loose.string_at(given,"skillName") ?? loose.string_at(given,"skill") ?? loose.string_at(given,"name") ?? ""
+                    if name.trim() != "" { add_skill_use(mut uses,name.trim(),.SkillTool) }
+                }
+                lines.push("[tool_call:${tool_name}] ${cut_text(given.encode(),2000)}")
+                if result is .Some(r) { lines.push("[tool_result:${tool_name}] ${cut_text(r.encode(),if is_skill { 200 } else { 2000 })}") }
+            }
+            _ => {}
+        }
+    }
+    if uses.is_empty() { return .None }
+    // Items leave out the message of the person when the turn started with it.
+    if !done.items.any({ i => i is .UserMessage { .. } }) { lines.insert(0,"[user] ${cut_text(j.message.trim(),8000)}") ?? () }
+    let from = j.record.data.messages.len()
+    .Some(SkillNote { uses, talk: SkillTalk {
+        session_id: j.record.session_id.clone(), turn_id: j.id.clone(), working_directory: j.record.data.working_directory.clone(),
+        message_start_index: from, message_end_index: from+done.messages.len(), transcript: runtime_core.redact_secrets(bounded_talk(lines)),
+    } })
+}
+
+priv fn add_skill_use(mut uses: Vec<(str,protocol.PendingJobSource)>, name: str, how: protocol.PendingJobSource) {
+    if uses.len() < 32 && !uses.any({ u => u.0 == name && u.1 == how }) { uses.push((name.clone(),how)) }
+}
+
+/// Reads what `reference_prompt` wrote.
+priv fn mentioned_skills(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !text.starts_with("<skill_context name=") && !text.starts_with("<referenced_plugin name=") { return out }
+    for line in text.lines() {
+        if !line.starts_with("<skill_context name=\"") || !line.ends_with("\">") { continue }
+        if (try std.json.Value.parse(line[20..line.len()-1])) is .Ok(v) && v.as_str() is .Some(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The start and the end matter most.
+priv fn bounded_talk(lines: Vec<str>) -> str {
+    let all = std.text.join(lines,"\n")
+    if all.len() <= SKILL_TALK_CHARS { return all }
+    let head = all.floor_char_boundary(SKILL_TALK_CHARS/4)
+    let tail = all.floor_char_boundary(all.len()-SKILL_TALK_CHARS*3/4)
+    "${all[..head]}\n[… left out …]\n${all[tail..]}"
+}
+
+/// True if there is something new to improve.
+fn note_skills(home: harness.Home, note: SkillNote) -> bool needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let at = home.clone()
+    at.cwd = note.talk.working_directory.clone()
+    if !skill_settings(at).enabled { return false }
+    let found = provide { tool_core.NoHost } { try { Extensions.of(at,.None)?.improvable()? } }
+    let .Ok(all) = found else { return false }
+    let now = wall_ms()
+    let events: Vec<SkillUse> = []
+    for (name,how) in note.uses {
+        for s in all {
+            if !s.eligible || std.text.ascii_lower_str(s.skill_name) != std.text.ascii_lower_str(name) { continue }
+            events.push(SkillUse {
+                skill_name: s.skill_name.clone(), kind: if how is .SkillTool { .Tool } else { .Reference }, source: how, turn_id: note.talk.turn_id.clone(), used_at: at_iso(now),
+                skill_path: .Some(s.skill_path.clone()), skill_source: .Some(s.scope), session_id: note.talk.session_id.clone(), working_directory: at.cwd.clone(),
+            })
+            break
+        }
+    }
+    if events.is_empty() { return false }
+    (try change_skill_state<()>(home) { mut s => for u in events { s.add(u,note.talk,now) } }).is_ok()
+}
+
+// What clients see.
+
+struct SkillSettings { enabled: bool = false, model: Option<str> = .None, scope: Option<protocol.SettingScope> = .None, excluded: Option<Vec<str>> = .None }
+
+/// Those of the project. Runs cost money, so without its own word they are off.
+fn skill_settings(home: harness.Home) -> SkillSettings needs { std.sys.Fs } {
+    let .Ok(now) = try harness.workspace_home(home) else { return SkillSettings {} }
+    let .Some(s) = now.workspace_settings else { return SkillSettings {} }
+    SkillSettings { enabled: s.skill_improvement_enabled ?? false, model: s.skill_improvement_model.clone(), scope: s.skill_improvement_scope, excluded: s.skill_improvement_excluded_skills.clone() }
+}
+
+fn Extensions.improvable(x: Extensions) -> Vec<protocol.SkillImprovement> needs { ExtensionIo } fails { protocol.Fault } {
+    let set = skill_settings(x.home)
+    let excluded = set.excluded ?? x.cfg.skill_improvement_excluded_skills
+    let scope = set.scope ?? x.cfg.skill_improvement_scope
+    let out: Vec<protocol.SkillImprovement> = []
+    for row in x.installations()? {
+        let kind: protocol.SkillSourceKind = if row.state is .Invalid { .Invalid } else if row.plugin.is_some() { .Plugin }
+            else if row.scope is .BuiltIn { .BuiltIn } else if row.origin is .Some(o) && !(o.kind is .Local | .Manual) { .Marketplace } else { .User }
+        let skip = excluded.contains(row.name)
+        let included = if scope is .All { !(kind is .Invalid) } else { kind is .User }
+        let why = if kind is .Invalid { "Invalid skill installation." } else if !row.enabled { "Skill is disabled." }
+            else if !row.effective { "Skill is shadowed by another installation." }
+            else if kind is .Plugin { "Plugin-owned skills are read-only and cannot be improved." }
+            else if !row.writable && !(kind is .BuiltIn) { "This skill installation is read-only and cannot be improved." }
+            else if skip { "Excluded in settings." } else if !included { "Included only in the all-skills scope." }
+            else if row.skill_path.is_none() { "Missing SKILL.md." } else { "" }
+        out.push(protocol.SkillImprovement {
+            skill_name: row.name.clone(), installation_id: row.installation_id.clone(), scope: row.scope, enabled: row.enabled,
+            effective: row.effective, eligible: why == "", included, excluded: skip, writable: row.writable, source_kind: kind,
+            reason: if why == "" { .None } else { .Some(why) }, root_dir: row.root_dir.clone(), skill_path: row.skill_path.clone() ?? row.path.clone(), has_backup: false,
+            plugin_name: if row.plugin is .Some(plugin) { .Some(plugin.name.clone()) } else { .None },
+        })
+    }
+    out.sort_by { a,b => a.skill_name.cmp(b.skill_name) }
+    out
+}
+
+fn Extensions.improvement_status(x: Extensions) -> protocol.SkillImprovementStatusResult needs { ExtensionIo } fails { protocol.Fault } {
+    let set = skill_settings(x.home)
+    let state = skill_state(x.home)?
+    let event = protocol.SkillImprovementStatusEvent {
+        session_id: .Some(x.id.clone()), enabled: set.enabled, model: set.model.clone(),
+        scope: set.scope ?? x.cfg.skill_improvement_scope, excluded_skills: set.excluded ?? x.cfg.skill_improvement_excluded_skills, busy: false, block_reason: .None,
+        pending_jobs: [], run_history: state.run_history.clone(), backups: [], skills: x.improvable()?,
+    }
+    for key in state.pending_jobs.keys_view().to_vec() {
+        let .Some(job) = state.pending_jobs.lookup(key) else { continue }
+        // Another project's own skill is none of this one's business.
+        if job.working_directory is .Some(cwd) && cwd != x.home.cwd { continue }
+        let row = protocol.PendingJob { key: key.clone(), skill_name: job.skill_name.clone(), run_at: job.run_at.clone(), last_usage_at: job.last_usage_at.clone(),
+            usage_count: job.usage_events.len(), status: job.status, sources: [], kinds: [] }
+        for u in job.usage_events {
+            if !row.sources.contains(u.source) { row.sources.push(u.source) }
+            if !row.kinds.contains(u.kind) { row.kinds.push(u.kind) }
+        }
+        event.pending_jobs.push(row)
+    }
+    event.pending_jobs.sort_by { a,b => a.run_at.cmp(b.run_at) }
+    let names = [s.skill_name.clone() for s in event.skills]
+    for key in state.backups.keys_view().to_vec() {
+        if state.backups.lookup(key) is .Some(b) && names.contains(b.skill_name) && config.is_confined_below(skill_originals(x.home),b.backup_root_dir) { event.backups.push(b) }
+    }
+    for s in mut event.skills { s.has_backup = event.backups.any({ b => b.skill_name == s.skill_name }) }
+    mark_skills_busy(mut event,false)
+    protocol.SkillImprovementStatusResult { event }
+}
+
+/// `chats` if one of them is at work.
+fn mark_skills_busy(mut e: protocol.SkillImprovementStatusEvent, chats: bool) {
+    let runs = e.pending_jobs.any({ j => j.status is .Some(.Running) })
+    e.busy = runs || chats
+    e.block_reason = if runs { .Some("Skill improvement is already running.") } else if chats { .Some(SKILL_BUSY) } else { .None }
+}
+
+priv fn skill_status(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> protocol.SkillImprovementStatusEvent
+    needs { harness.Disk, tool_files.FileSys, std.os.Libc, AgentPool } fails { protocol.Fault } {
+    let event = provide { tool_core.NoHost } { Extensions.of(home,.None)?.improvement_status()?.event }
+    mark_skills_busy(mut event,chats_running(sticky))
+    event
+}
+
+priv fn skill_news(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Vec<ReplyNews>
+    needs { harness.Disk, tool_files.FileSys, std.os.Libc, AgentPool } {
+    let .Ok(event) = try skill_status(home,sticky) else { return [] }
+    [control_news(.SkillImprovementStatus(event))]
+}

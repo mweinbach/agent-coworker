@@ -110,7 +110,7 @@ priv const FILES_SCENE: str = r#"{"event":{"type":"advanced_memory_list","folder
 {"slug":"reviews","name":"Review style","description":"Short comments, most important first","type":"feedback","body":"Keep reviews short.","updatedAt":"2026-11-02T09:30:00Z"}]}}"#
 
 priv const CARE_SCENE: str = r#"{"event":{"type":"skill_improvement_status","enabled":true,"scope":"user","excludedSkills":["old-notes"],"busy":false,
-"pendingJobs":[{"skillName":"meeting-notes","usageCount":3}],
-"runHistory":[{"id":"1","skillName":"captions","status":"completed","message":"Clarified the steps for a set of photos"},{"id":"2","skillName":"meeting-notes","status":"failed","message":"","error":"The model did not answer."}],
+"pendingJobs":[{"skillName":"meeting-notes","usageCount":3,"runAt":"2026-11-02T09:30:00Z"},{"skillName":"captions","usageCount":1,"runAt":"2026-11-02T09:45:00Z"}],
+"runHistory":[{"id":"1","skillName":"captions","status":"completed","message":"Clarified the steps for a set of photos","finishedAt":"2026-11-02T08:10:00Z"},{"id":"2","skillName":"meeting-notes","status":"failed","message":"","error":"The model did not answer."}],
 "backups":[{"skillName":"captions"}],
 "skills":[{"skillName":"meeting-notes","eligible":true,"included":true},{"skillName":"captions","eligible":true,"included":true},{"skillName":"old-notes","eligible":true,"included":false,"excluded":true}]}}"#

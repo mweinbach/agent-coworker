@@ -1,0 +1,93 @@
+/// Stand-in models only.
+namespace harness
+
+priv const TIDY: str = "---\nname: tidy\ndescription: Tidies notes\n---\n\nSort the notes.\n"
+
+priv fn tidy_task() -> SkillTask {
+    let files: std.BTreeMap<str,Vec<u8>> = std.BTreeMap.new()
+    files.insert("SKILL.md",std.bytes.of_str(TIDY))
+    files.insert("scripts/run.sh",std.bytes.of_str("echo hi\necho hi\n"))
+    files.insert("logo.png",[137,80,0,1])
+    SkillTask { name: "tidy", root: "/skills/tidy", scope: .User, kind: .User, evidence: "## Usage events\n- once", files }
+}
+
+priv fn bench_call(mut b: SkillBench, name: str, args: str) -> str needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    let .Ok(v) = try std.json.Value.parse(args) else { return "bad test" }
+    match (try b.use_tool(tidy_task(),name,v)) { .Ok(s) => s, .Err(e) => "error: ${e.message}" }
+}
+
+test "the improver edits a copy, stays inside the skill and can't break its name" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let b = SkillBench {}
+        assert bench_call(mut b,"list_files","{}") == r#"{"files":["SKILL.md","logo.png","scripts/","scripts/run.sh"]}"#
+        assert bench_call(mut b,"read_file",r#"{"path":"./scripts/run.sh"}"#) == "echo hi\necho hi\n"
+        assert bench_call(mut b,"read_file",r#"{"path":"logo.png"}"#).contains("not a text file")
+        for path in ["../x","/etc/passwd","a/../../x","C:\\\\x","scripts\\\\..\\\\..\\\\x",".git/config","skill.md","SKILL.md/x","scripts",".cowork-skill.json"] {
+            assert bench_call(mut b,"write_file",r#"{"path":"PATH","content":"x"}"#.replace("PATH",path)).starts_with("error: ")
+        }
+        assert b.edits.is_empty()
+        assert bench_call(mut b,"edit_file",r#"{"path":"scripts/run.sh","oldText":"echo hi","newText":"ls"}"#).contains("multiple locations")
+        assert bench_call(mut b,"edit_file",r#"{"path":"scripts/run.sh","oldText":"","newText":"ls"}"#).contains("must not be empty")
+        assert bench_call(mut b,"edit_file",r#"{"path":"SKILL.md","oldText":"name: tidy","newText":"name: other"}"#) == "Edited SKILL.md"
+        assert bench_call(mut b,"finish",r#"{"summary":"done"}"#).contains("different name") && b.summary.is_none()
+        assert bench_call(mut b,"write_file",r#"{"path":"SKILL.md","content":"no head"}"#) == "Wrote SKILL.md"
+        assert bench_call(mut b,"finish",r#"{"summary":"done"}"#).contains("frontmatter")
+        // The old text again is no change.
+        let _ = b.put(tidy_task(),"SKILL.md",TIDY)?
+        assert b.edits.is_empty()
+        assert bench_call(mut b,"edit_file",r#"{"path":"SKILL.md","oldText":"Sort","newText":"Group and sort"}"#) == "Edited SKILL.md"
+        assert bench_call(mut b,"read_file",r#"{"path":"SKILL.md","more":1}"#).contains("Unexpected argument")
+        assert bench_call(mut b,"finish",r#"{"summary":"Says to group."}"#) == "Finished." && b.edits.len() == 1
+        assert bench_call(mut b,"write_file",r#"{"path":"x.md","content":"late"}"#).contains("finished")
+        assert skill_request(tidy_task()).contains("Target skill: tidy\n") && skill_request(tidy_task()).contains("Source kind: user")
+    }
+}
+
+test "Antigravity is never asked to improve a skill" {
+    let h = Home { cwd: "/w", root: "/r", provider: .AntigravityAcp, model: "gemini" }
+    assert (try skill_model(h)).is_err()
+    h.provider = .Openai
+    assert skill_model(h)? == SkillModel { provider: .Openai, model: "gemini" }
+}
+
+priv fn asked_for_tool(n: u64, name: str, args: str) -> str {
+    let item = loose.object([("type",loose.text("function_call")),("id",loose.text("fc_$n")),("call_id",loose.text("call_$n")),("name",loose.text(name)),("arguments",loose.text(args))]).encode()
+    let events = ""
+    for e in [
+        "{\"type\":\"response.created\",\"response\":{\"id\":\"r_$n\"}}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":${item}}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":${item}}",
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"r_$n\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}",
+    ] { events.push("data: ${e}\n\n") }
+    events
+}
+
+test "a model reads, edits and finishes, and gets only the improver's tools" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-improver")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let h = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "gpt-5.4", endpoint: .Some("http://127.0.0.1:${server.port}/v1") }
+        let bodies: Vec<str> = [asked_for_tool(1,"read_file",r#"{"path":"SKILL.md"}"#),
+            asked_for_tool(2,"edit_file",r#"{"path":"SKILL.md","oldText":"Sort","newText":"Group and sort"}"#),
+            asked_for_tool(3,"finish",r#"{"summary":"Says to group."}"#)]
+        let full = tool_core.Context.local(h.cwd,h.root)
+        let (done,raw) = scope {
+            let serve = fork { on_wire(server,bodies) }
+            let done = provide { sandbox.KeptSandboxState(full.env) } {
+                provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
+                    provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                        try improve_skill(h,tidy_task())
+                    }
+                }
+            }
+            let raw = if done.is_ok() { serve.join_ok() } else { serve.cancel(); "" }
+            (done,raw)
+        }
+        let .Ok(e) = done else { assert false; return }
+        assert e.summary == "Says to group." && e.files.len() == 1 && e.files.get_cloned("SKILL.md") == .Some(TIDY.replace("Sort","Group and sort"))
+        assert raw.contains("Skill Improvement (Beta)") && raw.contains("Target skill: tidy") && raw.contains("edit_file") && raw.contains("Edited SKILL.md")
+        assert !raw.contains("\"bash\"") && !raw.contains("web_search")
+    }
+}

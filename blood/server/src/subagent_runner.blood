@@ -217,8 +217,9 @@ fn agent_workers(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clie
     needs { TurnRuntime, RuntimeSettings, AgentPool } {
     scope {
         let handles = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
-        for n in 0..AGENT_WORKERS {
-            handles.push(fork { agent_worker(n,home,sticky) })
+        // The skills go with the agents, because Blood 0.0.25 can't fork something else that needs the pool after this loop.
+        for n in 0..=AGENT_WORKERS {
+            handles.push(fork { if n == AGENT_WORKERS { skill_worker(home,sticky) } else { agent_worker(n,home,sticky) } })
         }
         handles.push(fork { title_worker(home,sticky) })
         handles.push(fork { memory_worker(home,sticky) })

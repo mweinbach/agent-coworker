@@ -121,6 +121,68 @@ test "decision answers are socket, turn and delivery scoped and cannot be consum
         assert table.with_mutex({ mut q => q.place_question(ticket,id,"other") })
         agent_disconnect("socket-a")
         assert !agent_answer("socket-a",id,reply)
-        assert table.with_mutex({ mut q => q.take_answer(ticket,id,false) }) is .Some(.Err(_))
+        // The question waits for a window that watches the chat, and no other one gets it.
+        assert table.with_mutex({ mut q => q.take_answer(ticket,id,false) }).is_none()
+        table.with_mutex { mut q => q.adopt("socket-b",["elsewhere"]) }
+        assert table.with_mutex({ mut q => q.drain_events("socket-b") }).is_empty() && !agent_answer("socket-b",id,reply)
+        table.with_mutex { mut q => q.adopt("socket-b",[parent.clone()]) }
+        assert agent_owner(ticket) == "socket-b" && owner_now(ticket.agent,"socket-a") == "socket-b"
+        table.with_mutex { mut q => q.adopt("socket-c",[parent.clone()]) }
+        assert agent_owner(ticket) == "socket-b"
+        assert table.with_mutex({ mut q => q.drain_events("socket-b") }) == ["other"]
+        // Opening the chat again shows an open question again.
+        assert table.with_mutex({ mut q => q.drain_events("socket-b") }).is_empty()
+        ask_agents_again("socket-b",parent)
+        assert table.with_mutex({ mut q => q.drain_events("socket-b") }) == ["other"]
+        assert agent_answer("socket-b",id,reply)
+        assert table.with_mutex({ mut q => q.take_answer(ticket,id,false) }) is .Some(.Ok(_))
+        // Nobody comes back.
+        let last = "req_cmd_${ticket.turn}_2"
+        assert table.with_mutex({ mut q => q.place_question(ticket,last,"last") })
+        agent_disconnect("socket-b")
+        assert table.with_mutex({ mut q => q.take_answer(ticket,last,true) }) is .Some(.Err(_))
+    }
+}
+
+test "a slow reader misses pieces of a transcript and nothing else, and no agent stops for it" {
+    let q = AgentState {}
+    let piece: u64 = 0
+    for _n in 0..500 { if q.tell("slow","words",true) { piece += 1 } }
+    assert piece == 96 && q.tell("slow","status")
+    let mail = q.drain_events("slow")
+    assert mail.len() == 97 && mail[96] == "status"
+}
+
+test "a subagent asks in the chat that started it, without a turn that the chat doesn't know" {
+    let asked = as_parent(r#"{"id":"req","method":"item/commandExecution/requestApproval","params":{"threadId":"child","turnId":"t","requestId":"req","command":"make"}}"#,"parent")
+    assert asked == r#"{"id":"req","method":"item/commandExecution/requestApproval","params":{"threadId":"parent","requestId":"req","command":"make"}}"#
+    assert as_parent("no json","parent") == "no json"
+}
+
+test "a peer that reads an agent's thread from the journal doesn't get it from the mailbox too" {
+    let peer = Peer { agent_owner: "s", ready: true, watches: [Cursor { thread: "child", after: 0 },Cursor { thread: "parent", after: 0 }] }
+    assert comes_from_journal(peer,r#"{"method":"item/agentMessage/delta","params":{"threadId":"child","delta":"a"}}"#)
+    assert !comes_from_journal(peer,r#"{"method":"item/agentMessage/delta","params":{"threadId":"other","delta":"child"}}"#)
+    assert !comes_from_journal(peer,r#"{"method":"serverRequest/resolved","params":{"threadId":"parent","requestId":"r"}}"#)
+    assert !comes_from_journal(peer,r#"{"method":"cowork/session/agentStatus","params":{"sessionId":"parent"}}"#)
+}
+
+test "an agent that was closed by a stopped workflow is closed once its turn ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, KeptAgents, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("closed-late")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let parent = parent_for_agents(home)?
+        let ticket = queue_job(home,parent,"socket-a")?
+        let table = AgentPool.shared()
+        defer std.sync.Shared.release_mutex(move table)
+        // What a close leaves behind when nobody waits for it.
+        table.with_mutex { mut q => if q.active.remove(ticket.agent) is .Some(a) { a.stop = true; a.closing = true; q.active.insert(ticket.agent.clone(),move a) } }
+        let job = harness.load_child_job(home,harness.ChildClaim { parent: parent.clone(), agent: ticket.agent.clone(), turn: ticket.turn.clone(), message: ticket.message.clone() })?
+        harness.save(home,job,harness.Finished { messages: [], text: "", success: false, interrupted: true })?
+        assert agent_done(home,ticket)?.is_none()
+        assert harness.child_status(home,parent,ticket.agent)?.lifecycle_state == .Closed
+        assert table.with_mutex({ mut q => q.drain_events("socket-a") }).any({ f => f.contains("agentStatus") && f.contains("closed") })
     }
 }

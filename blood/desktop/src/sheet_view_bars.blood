@@ -254,8 +254,8 @@ priv fn sheet_notices(s: State, mut v: ui.View<Msg>, p: Paint) {
         sheet_note(mut v,p,"notice",p.danger,g.notice) { mut v =>
             if !g.pivots.blocked.is_empty() { action(mut v,p,"replace","Replace",.Soft,.Sheet(.Pivot(.Replace)),.Small) }
             if g.save.stuck {
-                action(mut v,p,"retry","Try again",.Soft,.Sheet(.Do(.Retry)),.Small)
-                action(mut v,p,"reload","Load the file",.Soft,.Sheet(.Do(.Reload)),.Small)
+                action(mut v,p,"retry",if g.save.clash { "Overwrite" } else { "Try again" },.Soft,.Sheet(.Do(.Retry)),.Small)
+                action(mut v,p,"reload",if g.save.clash { "Reload" } else { "Load the file" },.Soft,.Sheet(.Do(.Reload)),.Small)
             } else { action(mut v,p,"close","Close",.Soft,.Sheet(.Do(.CloseNotice)),.Small) }
         }
     }

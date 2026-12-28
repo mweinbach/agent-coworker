@@ -44,7 +44,7 @@ priv fn attachment(kind: inference.MediaKind, source: inference.MediaSource) -> 
 /// What a tool of an earlier turn returned, in words. Claude Code takes no tool results from us.
 priv fn result_text(b: inference.ContentBlock) -> Option<str> {
     let .ToolResult { tool_name, content, is_error, .. } = b else { return .None }
-    .Some("[tool_result ${tool_name ?? "tool"} (error=${is_error})]: ${wire.encode<Vec<inference.ToolResultPart>>(content)}")
+    .Some("[tool_result ${tool_name ?? "tool"} (error=${is_error})]: ${wire.encode<Vec<inference.ToolResultPart>>(inference.result_words(content))}")
 }
 
 /// Messages that Claude hasn't seen yet.

@@ -63,6 +63,7 @@ priv fn State.composer_hint(s: State, first: bool) -> str {
     if first { return "" }
     if s.link is .Starting { return if s.ready_once { "Reconnecting…" } else { "Connecting…" } }
     if s.link is .Offline { return if s.reconnect { "Reconnecting…" } else { "Workspace offline" } }
+    if s.save_first.waits { return "Saving your changes first" }
     if s.waiting || s.starting || s.loading { return "Waiting…" }
     if !s.tools { return "Tools off" }
     ""
@@ -233,7 +234,7 @@ priv fn effort_trigger(s: State, mut v: ui.View<Msg>, p: Paint, off: bool, above
 }
 
 /// As much of a name as fits into `room`.
-priv fn fitted(mut v: ui.View<Msg>, whole: str, face: ui.Font, room: f32) -> str {
+fn fitted(mut v: ui.View<Msg>, whole: str, face: ui.Font, room: f32) -> str {
     let name = shorten(whole,120)
     if v.measure_text(name,face) <= room { return name }
     let to = name.len()

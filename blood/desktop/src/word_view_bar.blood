@@ -324,7 +324,7 @@ priv fn table_picker(d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
     let TableSize { rows, columns } = d.table_size
     v.col("sizes",ui.Box { h: .Fill, gap: 3.0, pad: ui.Insets.all(12.0) }) { mut v =>
         caption(mut v,"size",if rows == 0 { "Choose a size" } else { "$rows ${if rows == 1 { "row" } else { "rows" }}, $columns ${if columns == 1 { "column" } else { "columns" }}" },p.dim,12.0,1,true)
-        for y in 0..TABLE_ROWS {
+        for y in 0..WORD_TABLE_ROWS {
             v.row_ix(y,ui.Box { gap: 3.0 }) { mut v =>
                 for x in 0..TABLE_COLUMNS {
                     let is_in = y < rows && x < columns

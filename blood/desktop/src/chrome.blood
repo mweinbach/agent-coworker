@@ -254,6 +254,7 @@ fn State.foot_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let chat = shell.child("main").child("chat")
     let foot: f32 = 0.0
     if scene.rect_of(shell) is .Some(all) {
+        if scene.rect_of(shell.child("main").child("file").child("ask")) is .Some(r) { foot = all.y+all.h-r.y }
         // The question goes last: in a low window it may leave too little room above itself.
         for name in ["composer","banner-usage","banner-steer","banner-unsent","plan","decision"] {
             if scene.rect_of(chat.child(name)) is .Some(r) && all.y+all.h-r.y <= 0.7*all.h { foot = std.num.max(foot,all.y+all.h-r.y) }
@@ -268,10 +269,13 @@ fn State.foot_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
 fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let plain = s.shows_toasts() && (s.error != "" || s.info != "")
     if s.chrome.toasts.is_empty() && !plain && !s.opening.is_shown { return }
-    v.col("toasts",ui.Box { h: .Fill, style: layer(mut v,false), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { bottom: if s.chrome.foot > 0.0 { s.chrome.foot+8.0 } else { 16.0 }, ..ui.Insets.all(16.0) } }) { mut v =>
-        for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p) }
-        if s.opening.is_shown { opening_card(s.opening,mut v,p) }
-        if plain { message_card(s,mut v,p) }
+    // They belong to the page, so they stand in its middle and not in that of the window.
+    let f = s.frame(v.vp().w)
+    let wide = std.num.min(420.0,(if s.has_frame() { f.page } else { v.vp().w })-32.0)
+    v.col("toasts",ui.Box { h: .Fill, style: layer(mut v,false), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { bottom: if s.chrome.foot > 0.0 { s.chrome.foot+8.0 } else { 16.0 }, left: 16.0+f.side, right: 16.0+f.rail, ..ui.Insets.all(16.0) } }) { mut v =>
+        for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p,wide) }
+        if s.opening.is_shown { opening_card(s.opening,mut v,p,wide) }
+        if plain { message_card(s,mut v,p,wide) }
     }
 }
 
@@ -280,21 +284,21 @@ fn State.shows_toasts(s: State) -> bool {
     !(s.screen is .Settings | .Models | .Onboarding) && !s.verifying_exit && !(s.server_failed() && s.error == s.closed_why)
 }
 
-priv fn message_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+priv fn message_card(s: State, mut v: ui.View<Msg>, p: Paint, wide: f32) {
     let frame = rising(mut v,p)
     let q = p.on(p.popup)
     let bad = s.error != ""
-    v.row("message",ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+    v.row("message",ui.Box { w: .Fixed { pt: wide }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
         symbol(mut v,"icon",if bad { "circle-alert" } else { "info" },16.0,if bad { q.danger } else { q.dim })
         paragraph(mut v,"words",shorten(if bad { s.error.clone() } else { s.info.clone() },400),q.text,14.0)
         small_glyph(mut v,q,"close","x","Dismiss",false,.Dismiss)
     }
 }
 
-priv fn toast_card(t: Toast, mut v: ui.View<Msg>, p: Paint) {
+priv fn toast_card(t: Toast, mut v: ui.View<Msg>, p: Paint, wide: f32) {
     let frame = rising(mut v,p)
     let q = p.on(p.popup)
-    v.row(t.key,ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+    v.row(t.key,ui.Box { w: .Fixed { pt: wide }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
         symbol(mut v,"icon",match t.tone { .Good => "circle-check", .Bad | .Warning => "circle-alert", _ => "info" },16.0,hue(q,t.tone))
         v.col("words",ui.Box { gap: 2.0 }) { mut v =>
             paragraph(mut v,"title",t.title,q.text,14.0,1)

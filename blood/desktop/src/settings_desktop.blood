@@ -3,7 +3,7 @@ namespace desktop
 
 fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let o = s.pages.options
-    section_header(mut v,p,"quick","Quick chat","Open the lighter-weight floating chat surface without bringing the full app window forward.",0.0) { mut v =>
+    section_header(mut v,p,"quick","Quick chat","Open a small floating chat without bringing the whole app forward.",0.0) { mut v =>
         press(mut v,p,"open","","Open quick chat",.Soft,true,.Chrome(.QuickWindow))
     }
     setting(mut v,p,"icon",Setting { title: "Show quick chat icon", first: true,
@@ -18,8 +18,8 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         segments(mut v,p,"theme",["System","Light","Dark"],match o.look { .System => 0, .Light => 1, .Dark => 2 }) { i => .Set(.Theme(LOOKS[i])) }
     }
     setting(mut v,p,"accent",Setting { title: "Accent color", about: s.accent.about(), wide: 420.0 }) { mut v => accent_choice(s,mut v,p) }
-    setting(mut v,p,"motion",Setting { title: "Motion style", wide: 200.0, about: if o.lively { "Lively Material 3 Expressive spatial bounce with smooth non-overshooting color and fade curves." }
-        else { "Calm Apple-style critically damped settling with minimal bounce." } }) { mut v =>
+    setting(mut v,p,"motion",Setting { title: "Motion style", wide: 200.0, about: if o.lively { "Livelier movement with a little bounce." }
+        else { "Calm movement that settles without a bounce." } }) { mut v =>
         segments(mut v,p,"motion",["Expressive","Standard"],if o.lively { 0 } else { 1 }) { i => .Set(.Motion(i == 0)) }
     }
     setting(mut v,p,"contrast",Setting { title: "High contrast", about: "Increase borders and surface separation for stronger visual contrast.", meta: if s.pages.ease.stark && !s.contrast { "On now, because your system asks for more contrast." } else { "" } }) { mut v => switch(mut v,p,"contrast","High contrast",s.contrast,.Contrast) }

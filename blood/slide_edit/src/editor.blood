@@ -108,6 +108,14 @@ pub fn Editor.restore(mut ed: Editor, version: office_files.PackageVersion) -> b
     ed.deck.restore(version)
 }
 
+/// Puts another deck in, such as the file as another program wrote it, and gives the one before with its versions.
+pub fn Editor.swap_deck(mut ed: Editor, move deck: slide_files.Deck) -> slide_files.Deck {
+    ed.batch = Batch.new()
+    // Versions of two decks can have the same number.
+    ed.forget()
+    std.mem.replace(mut ed.deck, move deck)
+}
+
 /// Forgets what is known of the deck.
 fn Editor.forget(mut ed: Editor) {
     ed.seen = .None

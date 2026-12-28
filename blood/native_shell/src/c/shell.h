@@ -42,6 +42,9 @@ uint64_t cowork_shell_menus(const uint8_t *spec, size_t len);
 uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len);
 // Copies the paths of files, with NUL bytes between them, or a PNG off the clipboard when no text comes with it. Answers the whole length, also when `cap` is too small.
 uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap);
+// Writes a photo, such as the HEIC of a phone, as an upright JPEG. Answers its length, or 0 when the system can't read it or
+// `cap` is too small. Only macOS reads any. This one may run on any thread.
+uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap);
 // Lets another process of this app come to the front.
 void cowork_shell_yield(void);
 

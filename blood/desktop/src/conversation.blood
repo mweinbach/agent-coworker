@@ -152,11 +152,11 @@ fn transcript(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
 
 /// What stands in a chat without messages.
 priv fn no_messages(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let (picture,title,about) = if s.loading { ("circle-dashed","Loading chat","Restoring messages and reconnecting the session.") }
+    let (picture,title,about) = if s.loading { ("circle-dashed","Loading chat","Getting your messages back.") }
         else if s.link is .Starting { ("circle-dashed","Reconnecting","Reconnecting automatically. Your draft is safe.") }
         else if s.link is .Offline { ("message-square","Disconnected","Send a message or use Reconnect to continue.") }
         else { ("message-square","No messages yet","Send a message to start.") }
-    empty_state(mut v,p,"none",picture,(title,about)) { mut v => nothing(mut v) }
+    empty_within(mut v,p,"none",picture,(title,about),280.0) { mut v => nothing(mut v) }
 }
 
 /// The wheel and the button over the chat. A box that scrolls by itself has it until its end, unless the page is already moving:

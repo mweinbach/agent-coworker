@@ -26,7 +26,7 @@ fn sheet_tool_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: st
         }
         return
     }
-    let style = v.style(ui.Style { bg: .Some(if press.on { p.select } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, font: font(0.0,0), pad: ui.Insets.zero() })
+    let style = v.style(ui.Style { bg: .Some(if press.on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if press.on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0, font: font(0.0,0), pad: ui.Insets.zero() })
     v.stack(key,ui.Box.fixed(SHEET_TOOL,SHEET_TOOL)) { mut v =>
         v.button_box("action",label,.Fill,.Fill,style,move msg)
         extra(mut v)
@@ -55,7 +55,7 @@ fn small_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, word: str, us
 /// The button of `small_choice`, for what opens something else than a menu.
 fn small_opener(mut v: ui.View<Msg>, p: Paint, key: str, word: str, press: ToolLook) {
     let ink = if press.usable { p.dim } else { sheet_off_ink(p,p.dim) }
-    let style = v.style(ui.Style { bg: .Some(if press.on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if press.usable { p.hover } else { ui.Color.clear() }), pressed_bg: .Some(p.pressed), radius: 7.0 })
+    let style = v.style(ui.Style { bg: .Some(if press.on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if press.on { p.select } else if press.usable { p.hover } else { ui.Color.clear() }), pressed_bg: .Some(p.pressed), radius: 7.0 })
     v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: Size.Small.height() }, style, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         if press.usable { v.on_click(.Popup(.Close)) }
         caption(mut v,"word",word,ink,12.0,0,false)

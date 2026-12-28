@@ -69,6 +69,13 @@ pub fn MediaSource.note(s: MediaSource, kind: MediaKind) -> str {
     }
 }
 
+/// What a tool returned, for a program that takes it only as words. The bytes of a picture would fill the whole prompt.
+pub fn result_words(content: Vec<ToolResultPart>) -> Vec<ToolResultPart> {
+    let out: Vec<ToolResultPart> = []
+    for p in content { out.push(match p { .Media { kind, source } => .Text { text: source.note(kind) }, .Text { text } => .Text { text: text.clone() } }) }
+    out
+}
+
 /// Whether it's a picture, whatever the message calls it.
 pub fn MediaSource.is_picture(s: MediaSource, kind: MediaKind) -> bool { kind is .Image || std.text.ascii_lower_str(s.mime_type() ?? "").starts_with("image/") }
 

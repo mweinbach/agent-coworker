@@ -210,15 +210,15 @@ test "an answer that could not be saved is saved later, on whatever became of th
         let done = Finished { messages: [asked,answer], text: "Here it is", success: true, interrupted: false,
             items: [protocol.TurnItem.AgentMessage { id: "a", text: "Here it is", annotations: .None }] }
         // Something else changed the chat in the meantime, so the turn can't be saved as it began.
-        let renamed = job.record.data.clone()
-        renamed.title = "Another title"
-        replace_record(home,job,renamed)?
+        let changed = job.record.data.clone()
+        changed.backups_enabled_override = .Some(false)
+        replace_record(home,job,changed)?
         assert (try save(home,job,done)).is_err()
         assert save_late(home,job,done) && save_late(home,job,done)
         let next = p.clone()
         next.client_message_id = .Some("next")
         let after = reserve(home,next)?
         let heard = after.history()?
-        assert heard.len() == 2 && wire.encode<inference.Message>(heard[1]).contains("Here it is") && after.record.data.title == "Another title"
+        assert heard.len() == 2 && wire.encode<inference.Message>(heard[1]).contains("Here it is") && after.record.data.backups_enabled_override == .Some(false)
     }
 }

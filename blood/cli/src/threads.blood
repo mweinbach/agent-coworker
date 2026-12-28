@@ -4,7 +4,10 @@ bundle SessionIo = { Rpc, std.sys.Fs }
 
 fn Repl.connect(mut s: Repl, w: client.Worker) needs { SessionIo } fails { Error } {
     let due = std.sys.Clock.now() + 32_000_000_000
+    let held = s.hold_interrupts()
+    defer let_go(move held)
     loop {
+        if s.interrupted(held) { fail fatal("Interrupted.") }
         if std.sys.Clock.now() >= due { fail fatal("Timed out connecting to cowork-server.") }
         match w.wait(500) {
             .Some(.Ready(_)) => break
@@ -15,10 +18,10 @@ fn Repl.connect(mut s: Repl, w: client.Worker) needs { SessionIo } fails { Error
     let resumed = false
     if s.resume_target != "" {
         let id = std.mem.take(mut s.resume_target)
-        s.adopt(w,id)?
+        s.adopt(w,id,false)?
         resumed = true
     } else if s.store.lookup(s.cwd) is .Some(id) {
-        match (try s.adopt(w,id)) {
+        match (try s.adopt(w,id,false)) {
             .Ok(_) => resumed = true
             .Err(e) => {
                 if e.fatal { fail e }
@@ -26,7 +29,7 @@ fn Repl.connect(mut s: Repl, w: client.Worker) needs { SessionIo } fails { Error
             }
         }
     }
-    if !resumed { s.adopt(w,"")? }
+    if !resumed { s.adopt(w,"",false)? }
     if !s.one_shot {
         line("Cowork CLI v${s.version} — connected (${field(s.provider)} / ${field(s.model)})")
         line("Workspace: ${field(s.cwd)}")
@@ -38,9 +41,14 @@ fn Repl.connect(mut s: Repl, w: client.Worker) needs { SessionIo } fails { Error
 }
 
 /// Only adopt after a complete descriptor. A failed resume leaves the existing session intact.
-fn Repl.adopt(mut s: Repl, w: client.Worker, id: str) needs { SessionIo } fails { Error } {
+/// Opens the chat `id`, or a new one if that is empty. With `keep`, the new chat goes on with the model in use.
+///
+/// Different from Rust on purpose: there `/new` goes back to the workspace's default model, even when nobody ever connected it.
+fn Repl.adopt(mut s: Repl, w: client.Worker, id: str, keep: bool) needs { SessionIo } fails { Error } {
     let method = if id == "" { "thread/start" } else { "thread/resume" }
-    let params = if id == "" { s.cwd_params() } else { loose.object([("threadId",loose.text(id))]) }
+    let params = if id != "" { loose.object([("threadId",loose.text(id))]) }
+        else if keep && s.provider != "" && s.model != "" { loose.object([("cwd",loose.text(s.cwd)),("provider",loose.text(s.provider)),("model",loose.text(s.model))]) }
+        else { s.cwd_params() }
     let response = s.call(w,method,params)?
     let thread = part(response,"thread")
     let got = as_text(thread,"id")

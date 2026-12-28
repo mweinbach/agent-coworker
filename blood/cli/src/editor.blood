@@ -152,7 +152,7 @@ priv fn next_scalar() -> str needs { std.sys.Stdio } fails { Error } {
     fail error("Invalid keyboard input.")
 }
 
-fn Repl.prompt(mut s: Repl) -> Option<str> needs { Terminal, std.sys.Fs } fails { Error } {
+fn Repl.prompt(mut s: Repl) -> Option<str> needs { Rpc } fails { Error } {
     if !s.tty || std.os.target() is .Windows { return s.read("you> ")? }
     let fd = std.sys.Fs.open("/dev/tty",.ReadWrite) catch { _ => return s.read("you> ")? }
     defer std.sys.Fs.close_quiet(move fd)

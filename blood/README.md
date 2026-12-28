@@ -258,9 +258,9 @@ mkdir "$scratch/work" "$scratch/home"
 COWORK_HOME_OVERRIDE="$scratch/home" "$scratch/cowork-server" --dir "$scratch/work" --host 127.0.0.1 --port 0 --json
 ```
 
-The first line contains the listening URLs and a fresh browser token. Keep this line private. Use the token in `X-Cowork-Browser-Token` and a separate `x-cowork-client-id` for each HTTP client. Use the WebSocket for `turn/start`. To run a text turn, set `OPENAI_BASE_URL` before starting the process to a test Responses endpoint of the form `http://127.0.0.1:PORT/v1`. The server sends a fixed test value and never looks up an account.
+The first line contains the listening URLs and a fresh browser token. Keep this line private. Use the token in `X-Cowork-Browser-Token` and a separate `x-cowork-client-id` for each HTTP client. `POST /rpc` can start, steer and stop turns, and `thread/read` with `includeTurns: true` shows how one goes. Live text, and the questions of a turn, come only on a WebSocket. To run a text turn, set `OPENAI_BASE_URL` before starting the process to a test Responses endpoint of the form `http://127.0.0.1:PORT/v1`. The server sends a fixed test value and never looks up an account.
 
-The server keeps one socket per client. Start a turn on a WebSocket. One socket can have turns in several threads. A turn goes on when the socket closes, and resuming its thread on a new one shows the rest. Answer `item/commandExecution/requestApproval` with the exact string id and `{"approved":true}` or `{"approved":false}` in the RPC result. Answer `item/tool/requestUserInput` with `{"answer":"..."}`. Approval covers just that operation.
+The server keeps one socket per client, and has room for 128 connections at once. One socket can have turns in several threads. A turn goes on when the socket closes, and resuming its thread on a new one shows the rest. Answer `item/commandExecution/requestApproval` with the exact string id and `{"approved":true}` or `{"approved":false}` in the RPC result. Answer `item/tool/requestUserInput` with `{"answer":"..."}`. Approval covers just that operation. An answer that nothing waits for gets an error with the same id.
 
 The model's file tools change files in the project folder without asking, except what is in a `.git` or `.cowork` folder. Everything outside asks. To be asked about every file, set `"requireFileChangeApproval": true` in `providerOptions` of `config/config.json` in the Cowork home. A project's own settings can't change this. Commands follow the sandbox instead.
 
@@ -278,7 +278,7 @@ The default allows local file tools and questions. `--enable-tools` adds the ful
 
 Offline catalog and status queries work with a new home. `--allow-provider-settings` opens the private development settings store. `--enable-provider NAME` opts a specific provider into use. A connection by itself cannot activate a provider. These are startup choices. Leave them off for a fixture run. Sign in to Claude Code through its own application. Do not submit a Claude subscription token to Cowork.
 
-The CLI and desktop supervisor set `COWORK_DESKTOP_PARENT_MANAGED=1` and hold the stdin pipe open. EOF ends that listener scope and joins the workspace workers. A manually started server remains available until you stop the process.
+The CLI and desktop supervisor set `COWORK_DESKTOP_PARENT_MANAGED=1` and hold the stdin pipe open. EOF ends that listener scope and joins the workspace workers, so a server never outlives a client that was killed. A manually started server remains available until you stop it with Ctrl+C or `kill` (SIGTERM). It then stops the running turns, saves them, ends their commands and exits with status 0.
 
 Model memory starts off, except in the desktop app, which starts its server with `--enable-tools --enable-mcp --memory auto`. When launching a server, CLI or desktop with its own server, choose one of these settings.
 
@@ -350,7 +350,9 @@ mkdir "$scratch/home" "$scratch/work"
 
 Use `/tool-calling check` to see the current chat's effective provider, model and strategy. `/code-mode` and `/tool-search` change only the selected setting. The separate `/tool-calling status` command reads workspace defaults because `cowork/session/state/read` accepts a directory only.
 
-Use `/exit` to stop the CLI. To exercise the actual sidecar handshake, set `COWORK_TEST_SERVER_BINARY` to the absolute path of a server build when running `blood test client/ cli/` from this directory. Server tests supply their own temporary workspace and home. Packaging and manifest checks use offline fixtures. A successful manifest check says nothing about the performance or signing status of a deployed application.
+In a script, pass one quoted prompt or pipe lines in. When the output isn't a terminal, a quoted prompt prints just the answer, and what the model thinks and does goes to the error output. The exit status is 0 if all went well, 1 if a turn or a command failed and 2 if the options are wrong. Nobody can approve anything for a quoted prompt, so what would ask is declined unless you pass `--yolo`.
+
+In an interactive session Ctrl+C stops the reply, the question or the command that runs, and the session stays open. Elsewhere it ends the program, and the server saves the turn as interrupted. Use `/exit` to stop the CLI. To exercise the actual sidecar handshake, set `COWORK_TEST_SERVER_BINARY` to the absolute path of a server build when running `blood test client/ cli/` from this directory. Server tests supply their own temporary workspace and home. Packaging and manifest checks use offline fixtures. A successful manifest check says nothing about the performance or signing status of a deployed application.
 
 ## Try a provider for real
 

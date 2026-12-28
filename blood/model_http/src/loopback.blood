@@ -129,22 +129,41 @@ pub fn Loopback.serve(l: Loopback, each: |mut Caller| -> ()) needs { std.sys.Net
     std.sync.Channel.close_drain(move waiting) { move c => c.close() }
 }
 
-/// For a long-lived service, bound the number of concurrent handlers.
+/// The most connections that [[Loopback.serve_pool]] handles at once. More wait until one ends. Each open WebSocket takes one.
+pub const MOST_CALLERS: u64 = 128
+
+/// For a long-lived service, bound the number of concurrent handlers. A handler stays for the next caller, so completed
+/// calls never leave a task handle behind. There are only as many as callers were connected at once.
 pub fn Loopback.serve_pool(l: Loopback, each: |mut Caller| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    // Keep a fixed set of acceptors. The kernel queue applies backpressure and completed
-    // calls never leave a task handle behind on a long-lived server.
+    let waiting: std.sync.Channel<Caller> = std.sync.Channel.new(1)
+    // Handlers without a caller, less the callers without a handler.
+    let free: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..16 {
-            tasks.push(fork {
-                while l.next() is .Some(c) {
-                    each(mut c)
-                    c.close()
+        while l.next() is .Some(c) {
+            if free.fetch_sub(1, .AcqRel) <= 0 && tasks.len() < MOST_CALLERS {
+                let _ = free.fetch_add(1, .AcqRel)
+                tasks.push(fork {
+                    while (try waiting.recv()) is .Ok(c) {
+                        each(mut c)
+                        c.close()
+                        let _ = free.fetch_add(1, .AcqRel)
+                    }
+                })
+            }
+            // With every handler busy this waits, and the kernel's queue holds the callers after it.
+            match waiting.send(move c) {
+                .Ok(_) => {}
+                .Err(.Full { item } | .Closed { item }) => {
+                    item.close()
+                    break
                 }
-            })
+            }
         }
+        waiting.close()
         tasks.drain_with { move t => t.join_ok() }
     }
+    std.sync.Channel.close_drain(move waiting) { move c => c.close() }
 }
 
 pub fn Caller.close(move c: Caller) needs { std.sys.Net } {

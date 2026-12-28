@@ -154,6 +154,7 @@ fn State.read_attachment(mut s: State) {
         s.error = "Could not prepare these attachments. Check your project and try again."
         return
     }
+    if s.held_from(file) is .Some(from) { s.copy_attachment(from,attached_name(s.root,file) ?? "File"); return }
     if s.held_bytes(file) is .Some(bytes) {
         s.upload.request = file.clone()
         s.waiting = true

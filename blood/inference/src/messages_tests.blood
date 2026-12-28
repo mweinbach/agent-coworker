@@ -1,0 +1,10 @@
+namespace inference
+
+test "a picture from a tool goes to a program as words, not as its bytes" {
+    let picture = ToolResultPart.Media { kind: .Image, source: .Base64 { data: "iVBORw0KGgo=", mime_type: "image/png" } }
+    let on_disk = ToolResultPart.Media { kind: .Image, source: .FileRef { path: "/tmp/chart.png", mime_type: .Some("image/png") } }
+    let said = [p.words() for p in result_words([.Text { text: "done" }, picture, on_disk])]
+    assert said == ["done", "[Attached image (image/png) omitted: inline data not supported]", "[Attached image file: /tmp/chart.png (image/png)]"]
+}
+
+priv fn ToolResultPart.words(p: ToolResultPart) -> str { if p is .Text { text } { text.clone() } else { "media" } }

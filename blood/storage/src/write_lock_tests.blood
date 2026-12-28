@@ -54,3 +54,29 @@ test "a new lock directory without an owner is left alone" {
         assert !can_lock(tmp.path())
     }
 }
+
+test "a lock without an owner is taken over after a few seconds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-ownerless-old")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "locks/session-db-write.lock"))?
+        let lock = WriteLock.acquire(tmp.path(), "test", WriteLockOptions { acquire_timeout_ms: 8_000 })?
+        WriteLock.release(move lock)
+        assert can_lock(tmp.path())
+    }
+}
+
+test "the lock names its owner and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-named")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let held = WriteLock.acquire(tmp.path(), "test", QUICK)?
+        let owner: Option<str> = try std.sys.Fs.read_text(std.path.join(tmp.path(), "locks/session-db-write.lock/owner.json"))
+        assert !can_lock(tmp.path())
+        WriteLock.release(move held)
+        assert (owner ?? "").contains("\"pid\":${std.sys.Process.pid()},")
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "locks/session-db-write.lock.new.killed"))?
+        sweep_locks(tmp.path())
+        for entry in std.sys.Fs.list(std.path.join(tmp.path(), "locks"))? { assert !entry.name.starts_with("session-db-write.lock") }
+    }
+}

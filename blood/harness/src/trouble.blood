@@ -1,0 +1,51 @@
+/// Says why the store or the project can't be used, when nothing better is known than that it failed.
+namespace harness
+
+priv const PROBE_BYTES: u64 = 262_144
+
+/// A failed save or read, with its likely reason. Any other fault stays as it is.
+pub fn explained(home: Home, fault: protocol.Fault) -> protocol.Fault needs { std.sys.Fs, std.sys.Random } {
+    if fault.message != busy().message { return fault.clone() }
+    let .Some(why) = trouble(home) else { return fault.clone() }
+    protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR,why)
+}
+
+/// What keeps Cowork from saving now, in words for the user. None if saving seems to work.
+pub fn trouble(home: Home) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    if (std.sys.Fs.exists(home.cwd) ?? true) == false {
+        return .Some("The project folder ${home.cwd} is missing. Put it back, or open another folder.")
+    }
+    let id = try { std.Uuid.v4()?.text() } catch { std.os.Errno { .. } => return .None }
+    let path = config.join(home.root,".space.$id")
+    let wrote = try {
+        config.create_private_file(path)?
+        let fd = std.sys.Fs.open(path,.WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,Vec.filled<u8>(PROBE_BYTES,0))?
+    }
+    let _ = config.removed(path)
+    let .Err(e) = wrote else { return .None }
+    match e.kind {
+        .Other { code } => if code is 28 | 112 | 122 | 69 | 39 { .Some("The disk is full, so nothing can be saved. Free some space and try again.") }
+            else if code == 30 { .Some("Cowork can't save, because ${home.root} is read-only.") } else { .None }
+        .Denied | .NotPermitted => .Some("Cowork can't save, because it isn't allowed to write to ${home.root}.")
+        .NotFound => .Some("Cowork's folder ${home.root} is missing.")
+        _ => .None
+    }
+}
+
+test "a missing project folder and a folder without permission are named" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-trouble")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local" }
+        assert trouble(home).is_none() && explained(home,busy()).message == busy().message
+        let gone = home.clone()
+        gone.cwd = "${home.cwd}/gone"
+        assert explained(gone,busy()).message.contains("/gone is missing")
+        assert explained(gone,invalid("Something else")).message == "Something else"
+        gone.cwd = home.cwd.clone()
+        gone.root = "${home.root}/gone"
+        assert trouble(gone) is .Some(why) && why.contains("is missing")
+    }
+}

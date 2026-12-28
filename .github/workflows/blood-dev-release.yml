@@ -17,9 +17,14 @@ on:
         description: "Put the packages on the releases page"
         default: false
         type: boolean
+      from_run:
+        description: "Sign and publish the packages of this earlier run instead of building (its number, same version)"
+        default: ""
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: blood-dev-release-${{ inputs.publish }}
@@ -31,6 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - name: Choose the version
         id: version
@@ -38,6 +44,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           PUBLISH: ${{ inputs.publish }}
+          FROM_RUN: ${{ inputs.from_run }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF" != refs/heads/main ]; then echo "Start this from main" >&2; exit 1; fi
@@ -48,11 +55,19 @@ jobs:
             echo "blood-dev-$version is there already" >&2
             exit 1
           fi
+          commit="$GITHUB_SHA"
+          if [ -n "$FROM_RUN" ]; then
+            commit="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN" --jq \
+              'select(.path == ".github/workflows/blood-dev-release.yml" and .head_branch == "main") | .head_sha')"
+            [ -n "$commit" ] || { echo "Run $FROM_RUN is not one of this workflow on main" >&2; exit 1; }
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.platform }})
     needs: version
+    if: ${{ inputs.from_run == '' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -175,6 +190,8 @@ jobs:
         with:
           name: blood-dev-macos-aarch64
           path: ${{ runner.temp }}/app
+          run-id: ${{ inputs.from_run || github.run_id }}
+          github-token: ${{ github.token }}
 
       - name: Use only what every Mac has
         run: |
@@ -246,21 +263,30 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      COMMIT: ${{ needs.version.outputs.commit }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - name: Get the packages
+      - name: Get the packages for Windows and Linux
         uses: actions/download-artifact@v4
         with:
-          pattern: blood-dev-*
+          pattern: blood-dev-*-x86_64
           path: packages
+          run-id: ${{ inputs.from_run || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Get the signed Mac package
+        uses: actions/download-artifact@v4
+        with:
+          name: blood-dev-signed-mac
+          path: packages/mac
 
       - name: Publish
         run: |
           set -euo pipefail
-          rm -rf packages/blood-dev-macos-aarch64 packages/blood-dev-shots
           mkdir files
           mv packages/*/* files/
           (cd files && sha256sum -- * > SHA256SUMS.txt)
@@ -274,7 +300,7 @@ jobs:
 
           It installs beside the regular Cowork and keeps its data in `~/.cowork-blood-desktop`. On the first start it offers to copy your chats and settings, and leaves the originals as they are.
           NOTES
-          gh release create "blood-dev-$VERSION" files/* --target "$GITHUB_SHA" --prerelease --latest=false \
+          gh release create "blood-dev-$VERSION" files/* --target "$COMMIT" --prerelease --latest=false \
             --title "Cowork Blood dev $VERSION" --notes-file notes.md
           # The release that apps ask for updates must still be the same one.
           test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$latest"

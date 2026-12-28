@@ -40,9 +40,10 @@ sign "${runtime[@]}" "$app/Contents/MacOS/cowork-server"
 sign "${runtime[@]}" "$app"
 codesign --verify --deep --strict "$app"
 
-if [ -n "${APPLE_API_KEY_ID:-}" ] && [[ "${APPLE_API_KEY:-}" == *"-----BEGIN"* ]]; then
+issuer="${APPLE_API_ISSUER:-${APPLE_API_KEY_ISSUER:-}}"
+if [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "$issuer" ] && [[ "${APPLE_API_KEY:-}" == *"-----BEGIN"* ]]; then
   printf '%s\n' "$APPLE_API_KEY" > "$work/key.p8"
-  notary=(--key "$work/key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "${APPLE_API_ISSUER:-${APPLE_API_KEY_ISSUER:-}}")
+  notary=(--key "$work/key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$issuer")
 elif [ -n "${APPLE_ID:-}" ]; then
   notary=(--apple-id "$APPLE_ID" --password "${APPLE_PASSWORD:-${APPLE_APP_SPECIFIC_PASSWORD:-}}" --team-id "${APPLE_TEAM_ID:-}")
 else

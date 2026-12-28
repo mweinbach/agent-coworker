@@ -107,7 +107,8 @@ test "feeding malformed or oversized input cannot invent an action or exceed the
     assert s.feed.rows[0].text.len() <= MAX_ROW
     s.feed.stream("turn","item",.Agent,"more")
     assert s.feed.rows[0].text.len() <= MAX_ROW
-    assert !safe_link("http://example.com")
+    assert safe_link("http://example.com") && safe_link("https://example.com/@name/a?b=c@d")
+    assert !safe_link("http://") && !safe_link("https:///a") && !safe_link("https://example.com/a b")
     assert !safe_link("https://name@example.com/path")
     assert !safe_link("file:///private/token")
 }

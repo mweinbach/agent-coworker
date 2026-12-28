@@ -328,12 +328,17 @@ fn unpacked(bytes: [u8]) -> std.json.Value fails { office_files.Error } {
     json_file(text)?
 }
 
-/// Every case that comes out otherwise than in Rust, up to `most`.
-fn case_differences(cases: std.json.Value, results: std.json.Value, most: u64) -> str needs { std.sys.Fs } fails { office_files.Error } {
+/// Cases of `cases.json` that come out otherwise on purpose, each with a test of its own. The first is a new slide that takes its footers from
+/// the slide after it. In the others, a picture that would lose most of itself in its placeholder shows whole.
+priv const BETTER_CASES: [u64; 3] = [460, 611, 937]
+
+/// Every case that comes out otherwise than in Rust, up to `most`, without those in `skipped`.
+fn case_differences(cases: std.json.Value, results: std.json.Value, most: u64, skipped: [u64]) -> str needs { std.sys.Fs } fails { office_files.Error } {
     let b = bench_of()?
     if cases.len() != results.len() { return "There are ${cases.len()} cases and ${results.len()} results." }
     let out: Vec<str> = []
     for i in 0..cases.len() {
+        if skipped.any({ x => x == i }) { continue }
         let (.Some(case), .Some(wanted)) = (cases.at_view(i), results.at_view(i)) else { continue }
         let found = case_difference(b, case, wanted)?
         if found != "" { out.push("$i ${case.encode()}\n    $found") }
@@ -342,4 +347,4 @@ fn case_differences(cases: std.json.Value, results: std.json.Value, most: u64) -
     std.text.join(out, "\n")
 }
 
-test "changes come out as in Rust" { provide { std.sys.Host } { assert case_differences(json_file(kept_file("cases.json")?)?, unpacked(kept_file("results.json.gz")?)?, 1)? == "" } }
+test "changes come out as in Rust" { provide { std.sys.Host } { assert case_differences(json_file(kept_file("cases.json")?)?, unpacked(kept_file("results.json.gz")?)?, 1, BETTER_CASES)? == "" } }

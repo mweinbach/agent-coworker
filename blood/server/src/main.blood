@@ -197,6 +197,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     home.local_tools = args.local_tools
     home.workflows = config.env_flag(env, "COWORK_ENABLE_WORKFLOWS") ?? true
     home.user_env = user_env
+    home.search_keys = search_keys(env)
     home.memory = args.memory
     let compact_at = std.num.parse_u64((env.get("COWORK_COMPACTION_THRESHOLD_TOKENS") ?? "").trim()) ?? 0
     if compact_at >= 8192 { home.compaction_threshold = .Some(compact_at) }
@@ -226,6 +227,8 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         _ => { std.sys.Stdio.eprintln(harness.trouble(home) ?? "Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you."); return 1 }
     }
     defer config.FileLock.release(move owner)
+    // Without them the agent still works, only without the skills that come with it.
+    install_builtin_files(home.root) catch { e => std.sys.Stdio.eprintln("Could not save the built-in skills: ${e.kind.message()}") }
     storage.sweep_locks(home.root)
     let news = harness.check_first(home) catch { _ => { std.sys.Stdio.eprintln(harness.trouble(home) ?? "Could not open the saved chats in ${home.root}."); return 1 } }
     let restored = harness.finish_cut_off_restores(home)

@@ -184,3 +184,9 @@ test "a body with an equation follows a new layout in both of its versions" {
     assert count_of(both, "<p:sp>") == 3 && count_of(both, "idx=\"1\"") == 2
     assert faults(mut ed)? == ""
 }
+
+test "a new slide shows the number that the slides around it show" {
+    let ed = build("[{ 'layout': 'title', 'title': 'T' }, { 'title': 'A', 'body': 'a' }]")?
+    let _ = edited(mut ed, "[{ 'op': 'set_footer', 'slide': 2, 'slide_numbers': true }, { 'op': 'add_slide', 'position': 2, 'title': 'After the title' }, { 'op': 'add_slide', 'title': 'Last' }]")?
+    for (n, shows) in [(1u64, false), (2, true), (3, true), (4, true)] { assert xml_at(mut ed, n)?.contains("type=\"slidenum\"") == shows }
+}

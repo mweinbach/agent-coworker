@@ -3,6 +3,7 @@
 bin/
 pkg/
 vendor/
+builtin_files/src/bundled.blood
 config_core/src/bundled.blood
 prompts/src/bundled.blood
 desktop/src/inter.blood

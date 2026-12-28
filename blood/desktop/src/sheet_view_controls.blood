@@ -72,6 +72,7 @@ fn filled_field(mut v: ui.View<Msg>, p: Paint, label: str, hint: str, field: ui.
         border: .Some(if focused { p.accent } else { ui.Color.clear() }), border_w: 1.5, font: font(14.0,0), pad: ui.Insets.xy(10.0,4.0),
     })
     v.text_field("text",if empty { hint } else { label },field,ui.FieldSpec { h: .Fixed { pt: FILLED_FIELD }, style, font: .Some(font(14.0,0)) }) { move change => .Sheet(send(move change)) }
+    name_field(mut v,label)
 }
 
 /// A wide field that shows an answer and opens a menu with others.

@@ -87,6 +87,16 @@ fn cover(image: PixelSize, rect: drawing.Rect) -> Option<str> {
     .Some("<a:srcRect t=\"$cut\" b=\"$cut\"/>")
 }
 
+/// How much of a picture has to show for it to fill a placeholder without being asked to.
+const LEAST_SHOWN: f64 = 0.6
+
+/// The part of a picture that still shows when it covers a place, from 0 to 1.
+fn covered_share(image: PixelSize, rect: drawing.Rect) -> f64 {
+    if rect.w <= 0.0 || rect.h <= 0.0 || image.w <= 0.0 || image.h <= 0.0 { return 1.0 }
+    let (picture, target) = (image.w / image.h, rect.w / rect.h)
+    std.f64.min(picture / target, target / picture)
+}
+
 /// The first 24 digits of the hash of some bytes, for the name of a part.
 fn digest_of(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes))[..24].clone() }
 
@@ -474,8 +484,8 @@ fn Editor.add_picture(mut ed: Editor, map: std.json.Value, mut a: Args, files: F
     // After the placeholder was found, as that gives shapes that share a number new ones.
     let tree = ed.tree_at(slide.part)?
     let id = ed.free_number(tree)?
-    // A placeholder is filled from edge to edge. Elsewhere the whole picture shows if nothing else is said.
-    let fit = wanted ?? if own.old.is_some() { "cover" } else { "contain" }
+    // A placeholder is filled from edge to edge, unless that hides much of the picture, as with a wide chart in a tall place. Elsewhere the whole picture shows if nothing else is said.
+    let fit = wanted ?? if own.old.is_some() && covered_share(picture.size, own.rect) >= LEAST_SHOWN { "cover" } else { "contain" }
     let crop = "<a:srcRect/>"
     let rect = own.rect
     if fit == "cover" { crop = cover(picture.raw_size(), laid_down(rect, picture.turn)) ?? crop } else if fit == "contain" {

@@ -123,7 +123,7 @@ priv fn State.close_tab(mut s: State, tab: RailTab) {
         }
         if s.preview.path == path && !s.flush_editor() { return }
         if s.preview.path == path && s.file_edited() {
-            if s.word_open() { s.leave_word(.Close) } else { s.leave_pdf(.Close) }
+            if s.word_open() { s.leave_word(.Close) } else if !s.preview.editing.is_empty() { s.leave_text() } else { s.leave_pdf(.Close) }
             return
         }
     }
@@ -230,6 +230,7 @@ fn State.unpark(mut s: State, path: str) -> bool {
 fn State.file_arrived(mut s: State, move d: Document) {
     if !s.flush_editor() { return }
     if s.preview.path == d.path {
+        if s.text_arrived(mut d) { return }
         if s.preview.dirty { return }
         d.zoom = s.preview.zoom
         d.look = s.preview.look
@@ -242,6 +243,8 @@ fn State.file_arrived(mut s: State, move d: Document) {
     s.preview = move d
     s.query.set("")
     s.file_opened()
+    // A file that was just made is there to be written in.
+    if s.browser.edits != "" && std.mem.take(mut s.browser.edits) == s.preview.path { s.start_edit() }
 }
 
 /// A turn can have written to the open files. Those without edits are read again.
@@ -271,7 +274,7 @@ fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, over: bo
             }
             hairline(mut v,"under-tabs",q)
             match s.chrome.tab {
-                .Files => file_tree(s,mut v,q)
+                .Files => { tree_head(s,mut v,q); file_tree(s,mut v,q) }
                 .Context => context_tab(s,mut v,q)
                 .Sources => sources_tab(s,mut v,q)
                 .Agent { .. } => helper_tab(s,mut v,q,width)
@@ -299,7 +302,7 @@ priv fn tab_pill(s: State, tab: RailTab, i: u64, room: f32, mut v: ui.View<Msg>,
         symbol(mut v,"icon",name,13.0,if h == .Plain { if on { p.text } else { p.dim } } else { hue(p,h) })
         if wide >= 26.0 { caption(mut v,"label",fitted(mut v,label,font(13.0,1),wide),if on { p.text } else { p.dim },13.0,1,false) }
         if on { small_glyph(mut v,p,"close","x","Close $label",false,.Rail(.Close(tab.clone()))) }
-        else if tab is .File(path) && (s.chrome.parked.get_view(path) is .Some(d) && d.dirty || s.decks.parked.get_view(path) is .Some(d) && d.is_dirty()) { dot(mut v,p,"edited",.Accent) }
+        else if tab is .File(path) && (path == s.open_path() && s.file_edited() || s.chrome.parked.get_view(path) is .Some(d) && d.dirty || s.decks.parked.get_view(path) is .Some(d) && d.is_dirty()) { dot(mut v,p,"edited",.Accent) }
     }
 }
 
@@ -310,6 +313,7 @@ priv fn tab_menu(s: State) -> Vec<MenuItem> {
         MenuItem { label: "Context", icon: "side-right", msg: .Rail(.Show(.Context)), checked: open.contains(.Context) },
     ]
     if s.sources().count() > 0 || open.contains(.Sources) { items.push(MenuItem { label: "Sources & Plugins", icon: "globe", msg: .Rail(.Show(.Sources)), checked: open.contains(.Sources) }) }
+    items.append_move(new_items("",.Some("Make")))
     let first = true
     for tab in open {
         if tab is .File(path) {
@@ -343,7 +347,7 @@ fn file_pane(s: State, mut v: ui.View<Msg>, p: Paint) {
             caption(mut v,"name",std.path.file_name(path) ?? path.clone(),q.text,14.0,1,true)
             // The editors of presentations and workbooks say so themselves.
             if s.file_edited() && !s.slides.is_open() && !s.sheet.is_open() { badge(mut v,q,"edited","Edited",.Accent) }
-            if s.word_open() { word_edit_button(s,mut v,q) }
+            if s.word_open() { word_edit_button(s,mut v,q) } else { text_edit_button(s,mut v,q) }
             match std.text.ascii_lower_str(std.path.extension(path) ?? "") { "pdf" => badge(mut v,q,"kind","PDF"), "md" | "markdown" => badge(mut v,q,"kind","MD"), _ => {} }
             if attachment_name(s.root,path).is_some() && !s.attachments.contains(path) { glyph(mut v,q,"attach","paperclip","Attach to chat",false,.File(.Attach(path.clone()))) }
             if full && !s.flag("canvas") { glyph(mut v,q,"size","arrow-left","Back to chat",false,.Rail(.Restore)) }

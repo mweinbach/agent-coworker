@@ -7,13 +7,18 @@ const rootPackagePath = new URL("../package.json", import.meta.url);
 const bunVersionPath = new URL("../.bun-version", import.meta.url);
 const setupBunActionPath = new URL("../.github/actions/setup-bun/action.yml", import.meta.url);
 const workflow = readFileSync(workflowPath, "utf8");
+const macWorkflow = readFileSync(
+  new URL("../.github/workflows/ci-macos.yml", import.meta.url),
+  "utf8",
+);
 const rootPackage = JSON.parse(readFileSync(rootPackagePath, "utf8")) as {
   packageManager: string;
   scripts?: Record<string, string>;
 };
 const setupBunAction = readFileSync(setupBunActionPath, "utf8");
 const bunVersion = readFileSync(bunVersionPath, "utf8").trim();
-const { jobs } = Bun.YAML.parse(workflow) as {
+type Workflow = {
+  concurrency: { group: string; "cancel-in-progress": string };
   jobs: Record<
     string,
     {
@@ -27,6 +32,8 @@ const { jobs } = Bun.YAML.parse(workflow) as {
     }
   >;
 };
+const { jobs, concurrency } = Bun.YAML.parse(workflow) as Workflow;
+const mac = Bun.YAML.parse(macWorkflow) as Workflow;
 
 describe("main CI workflow", () => {
   test("pins setup-bun to the stable version declared in package.json", () => {
@@ -125,7 +132,8 @@ describe("main CI workflow", () => {
   });
 
   test("runs Windows path and server smoke coverage", () => {
-    const windowsSmokeJob = workflow.match(/windows-smoke:[\s\S]*?\n {2}macos-smoke:/)?.[0] ?? "";
+    const windowsSmokeJob =
+      workflow.match(/windows-smoke:[\s\S]*?\n {2}remote-mcp-smoke:/)?.[0] ?? "";
 
     expect(workflow).toContain("windows-smoke:");
     expect(workflow).toContain("runner: windows-latest");
@@ -158,8 +166,8 @@ describe("main CI workflow", () => {
   });
 
   test("runs native macOS sandbox and runtime coverage on Apple Silicon", () => {
-    expect(workflow).toContain("macos-smoke:");
-    const macJobs = jobs["macos-smoke"].steps.map((step) => step.run).join("\n");
+    expect(macWorkflow).toContain("macos-smoke:");
+    const macJobs = mac.jobs["macos-smoke"].steps.map((step) => step.run).join("\n");
     expect(macJobs).toContain("test/mobile.native-transport-lifecycle.test.ts");
     expect(macJobs).toContain("test/mobile.native-permissions.test.ts");
     expect(macJobs).toContain("test/rust-server.mobile-h3.integration.test.ts");
@@ -167,13 +175,21 @@ describe("main CI workflow", () => {
       "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4",
     );
     expect(macJobs).toContain("cargo build --workspace --bin cowork-server --bin cowork");
-    expect(workflow).toContain("name: macOS ARM64 smoke");
-    expect(workflow).toContain("runs-on: macos-15");
-    expect(workflow).toContain("- name: macOS runtime and resource smoke");
-    expect(workflow).toContain("test/cli-entrypoint.test.ts");
-    expect(workflow).toContain("test/build-desktop-resources.test.ts");
+    expect(macWorkflow).toContain("name: macOS ARM64 smoke");
+    expect(macWorkflow).toContain("runs-on: macos-15");
+    expect(macWorkflow).toContain("- name: macOS runtime and resource smoke");
+    expect(macWorkflow).toContain("test/cli-entrypoint.test.ts");
+    expect(macWorkflow).toContain("test/build-desktop-resources.test.ts");
     expect(workflow).not.toContain("electron-quality:");
     expect(workflow).not.toContain("apps/desktop/");
+  });
+
+  test("lets runs on main finish, with macOS in a workflow of its own", () => {
+    for (const settings of [concurrency, mac.concurrency]) {
+      expect(settings["cancel-in-progress"]).toBe("${{ github.ref != 'refs/heads/main' }}");
+      expect(settings.group).toContain("${{ github.workflow }}-${{ github.ref }}");
+    }
+    expect(workflow).not.toContain("macos-15");
   });
 
   test("runs the mobile install, typecheck, autolinking, and dual-platform export lane", () => {
@@ -229,7 +245,12 @@ describe("main CI workflow", () => {
     expect(tests?.steps.map((step) => step.run ?? "")).toContain(
       "./check.sh test --shard ${{ matrix.part }} --slowest 5",
     );
-    expect(workflow).toContain("part: [1/5, 2/5, 3/5, 4/5, 5/5]");
+    const macRuns = [...mac.jobs.blood.steps, ...mac.jobs["blood-test"].steps].map((s) => s.run);
+    expect(macRuns).toContain("./check.sh check");
+    expect(macRuns).toContain("./check.sh test --shard ${{ matrix.part }} --slowest 5");
+    for (const file of [workflow, macWorkflow]) {
+      expect(file).toContain("part: [1/5, 2/5, 3/5, 4/5, 5/5]");
+    }
     expect(steps.join("\n")).toContain(
       "--check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json",
     );
@@ -479,6 +500,7 @@ describe("main CI workflow", () => {
     const repoRoot = path.resolve(import.meta.dir, "..");
     const workflowFiles = [
       ".github/workflows/ci.yml",
+      ".github/workflows/ci-macos.yml",
       ".github/workflows/cowork-server-release.yml",
       ".github/workflows/desktop-rune-release.yml",
     ];

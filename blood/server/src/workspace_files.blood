@@ -3,7 +3,7 @@ namespace server
 /// The HTTP client has one root. A tool's extra grants (skills, uploads) never expand it.
 /// Reject link aliases even when their target is currently inside the workspace.
 fn workspace_path(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
-    if raw.len() > 4096 || raw.trim().is_empty() || raw.contains("\0") || raw.contains("\\") { fail bad_path() }
+    if raw.len() > 4096 || raw.trim().is_empty() || raw.contains("\0") || (std.os.target() is .Windows && raw.contains("\\")) { fail bad_path() }
     let parts = raw.split("/")
     if parts.len() > 256 { fail bad_path() }
     if parts.any({ part => part == ".." }) { fail outside() }

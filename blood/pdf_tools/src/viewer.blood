@@ -480,11 +480,31 @@ pub fn Viewer.redo(mut v: Viewer) fails { tool_core.Error } {
 
 /// The file with the changes, which was read again to be sure of it. Call [[Viewer.is_saved]] when it is written.
 pub fn Viewer.file(mut v: Viewer) -> Vec<u8> fails { tool_core.Error } {
+    let bytes = v.rescue_copy()?
+    v.packed = .Some(v.edits.len())
+    bytes
+}
+
+/// The file with the changes, which doesn't count as saved.
+pub fn Viewer.rescue_copy(mut v: Viewer) -> Vec<u8> fails { tool_core.Error } {
     let bytes = v.book.write()?
     let again = open_pdf(bytes)?
     if again.pages.len() != v.book.pages.len() { fail tool_core.error("The changed PDF could not be read again. Nothing was saved.") }
-    v.packed = .Some(v.edits.len())
     bytes
+}
+
+/// Goes on with a [[Viewer.rescue_copy]] of this document, whose changes no file has yet. They are one with the file then, so they can't be
+/// undone, and there may be no other changes.
+pub fn Viewer.recover(mut v: Viewer, move bytes: Vec<u8>) fails { tool_core.Error } {
+    if !v.edits.is_empty() { fail tool_core.error("This PDF has new changes.") }
+    v.book = open_view(bytes)?
+    v.source = move bytes
+    v.undone.clear()
+    v.saved = .None
+    v.packed = .None
+    v.sheets.clear()
+    v.layers.clear()
+    for page in v.book.pages.clone() { v.changed(page) }
 }
 
 /// What [[Viewer.file]] gave last is on the disk now. Changes that were undone and replaced meanwhile lead away from it.

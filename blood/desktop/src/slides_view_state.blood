@@ -68,6 +68,11 @@ struct Slides {
     zoom: f64 = 1.0,
     pan: (f64,f64) = no_pan(),
     list: Option<ui.VList> = .None,
+    /// A copy in case of a crash, and the state that it has.
+    copy: Option<(Option<Vec<u8>>,u64)> = .None,
+    /// Changes that weren't saved are on their way into the deck, and whether that worked.
+    is_recovering: bool = false,
+    recovered: Option<bool> = .None,
     /// Where dragged slides would go in the list.
     drop_at: Option<u64> = .None,
     clip: SlidesClip = SlidesClip {},
@@ -148,6 +153,26 @@ fn Slides.ask(mut d: Slides, move ask: SlideAsk) {
 fn Slides.post(mut d: Slides, move ask: SlideAsk) {
     d.outbox.push(move ask)
     d.owed += 1
+}
+
+/// Asks for a copy of the file with all that was typed. Not while an edit is on its way.
+fn Slides.ask_copy(mut d: Slides, name: str, mark: u64) -> bool {
+    if d.waiting > 0 || d.ending || d.facts.mark == 0 { return false }
+    d.copy = .None
+    let typed: Option<(str,SlideTyped)> = if d.typing is .Some(t) && t.text != t.base { .Some((d.current.clone(),t.typed())) } else { .None }
+    let notes: Option<(str,str)> = if d.notes.text != d.notes.before && d.notes.slide != "" { .Some((d.notes.slide.clone(),d.notes.text.clone())) } else { .None }
+    d.post(.Keep { name: name.clone(), typed, notes, mark })
+    true
+}
+
+/// Puts changes that weren't saved into the deck.
+fn Slides.recover(mut d: Slides, move bytes: Vec<u8>) {
+    if d.typing.is_some() && !d.ending { d.end_typing() }
+    d.keep_notes()
+    d.gesture = .None
+    d.recovered = .None
+    d.is_recovering = true
+    d.ask(.Recover { bytes, at: d.place() })
 }
 
 /// Runs operations as one step.
@@ -598,6 +623,7 @@ fn Slides.accept(mut d: Slides, move answer: SlideAnswer) {
             d.take_thumb(slide,stamp,number,move picture)
             return
         }
+        .Kept { bytes, mark } => { d.copy = .Some((move bytes,mark)); return }
         other => { if d.waiting > 0 { d.waiting -= 1 }; d.settle(move other) }
     }
     d.catch_up()
@@ -638,6 +664,7 @@ priv fn Slides.settle(mut d: Slides, move answer: SlideAnswer) {
         .Failed { message } => {
             // The new version of the file can't be shown. This one stays, and saving it asks first.
             if std.mem.take(mut d.file.coming).is_some() { d.file.newer = true }
+            if std.mem.replace(mut d.is_recovering,false) { d.recovered = .Some(false) }
             d.ending = false; d.committing = false; d.later = []; d.file.saving = .None; d.keep_others = false; d.resume = .None; d.error = message
         }
         .Typing { of, words, is_new } => d.start_typing(of,words,is_new)

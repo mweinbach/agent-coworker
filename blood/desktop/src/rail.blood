@@ -358,6 +358,7 @@ fn file_pane(s: State, mut v: ui.View<Msg>, p: Paint) {
             glyph(mut v,q,"close","x","Close preview",false,.Rail(.Close(.File(path.clone()))))
         }
         hairline(mut v,"under-bar",q)
+        rescue_notice(s,mut v,q)
         if s.slides.is_open() { slides_view(s,mut v,p) } else if s.sheet.is_open() { sheet_view(s,mut v,p) } else { document_view(s,mut v,p) }
         if s.can_ask_here() { ask_box(s,mut v,q) }
     }

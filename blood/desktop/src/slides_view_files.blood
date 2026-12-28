@@ -38,6 +38,8 @@ struct SlidesFile {
     problem: str = "",
     bytes: Vec<u8> = [],
     locked: bool = false,
+    /// It was opened with a password, which a copy would not have.
+    had_password: bool = false,
     wrong: bool = false,
     password: str = "",
     old: Option<OldSlides> = .None,
@@ -242,6 +244,7 @@ fn Slides.file_answer(mut d: Slides, move answer: SlideAnswer) {
             d.file.password = ""
             // A file whose format doesn't fit its name can't be written in place either.
             if is_old || bytes || presentations.new_extension(slides_extension(d.file.path)).is_some() { d.file.old = .Some(OldSlides { notes, has_macros }) }
+            d.file.had_password = d.file.locked
             d.file.locked = false
             d.file.take_guard(guard)
             d.file.saved = facts.mark
@@ -258,6 +261,15 @@ fn Slides.file_answer(mut d: Slides, move answer: SlideAnswer) {
             d.file.bytes = []
         }
         .Saved { bytes, mark, .. } => d.file.ready = .Some((bytes,mark))
+        .Recovered { facts } => {
+            d.is_recovering = false
+            d.recovered = .Some(true)
+            if d.is_guarded() { d.file.unguarded = true }
+            d.file.outcome = ""
+            d.notes = SlideNotes {}
+            d.asked = ""
+            d.take_facts(move facts,.None)
+        }
         .Renewed { facts, guard } => {
             d.file.take_guard(guard)
             d.file.version = std.mem.take(mut d.file.coming)
@@ -297,6 +309,16 @@ fn SlidesFile.take_guard(mut f: SlidesFile, guard: slide_files.Guard) {
     f.guard = guard.describe()
     f.unguarded = false
     f.sealed = guard.is_signed || guard.password.is_some()
+}
+
+/// What the server knows this version of the file by, or nothing.
+fn SlidesFile.fingerprint(f: SlidesFile) -> str { if f.version is .Some(v) { string(v,"fingerprint") } else { "" } }
+
+/// Saving takes the file for this version, and refuses to write over another one.
+fn SlidesFile.expect(mut f: SlidesFile, fingerprint: str) {
+    let .Some(v) = std.mem.take(mut f.version) else { return }
+    add_fields(mut v,[("fingerprint",loose.text(fingerprint))])
+    f.version = .Some(move v)
 }
 
 fn SlidesFile.saves_copy(f: SlidesFile) -> bool { f.old.is_some() || f.sealed && f.unguarded }

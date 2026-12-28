@@ -163,6 +163,11 @@ struct PdfDoc {
     /// Why a change was refused, or what reading a scan found.
     problem: str = ""
     leave: Option<PdfLeave> = .None
+    /// A copy in case of a crash, and the state that it has.
+    copy: Option<(Option<Vec<u8>>,u64)> = .None
+    /// Changes that weren't saved are on their way into the document, and whether that worked.
+    is_recovering: bool = false
+    recovered: Option<bool> = .None
 }
 
 struct PdfOpening { id: u64, path: str }
@@ -292,6 +297,7 @@ priv fn PdfDoc.restart(mut d: PdfDoc) {
     d.is_scanning = false
     d.is_saving = false
     d.is_reloading = false
+    d.is_recovering = false
 }
 
 // Questions and answers
@@ -439,6 +445,12 @@ priv fn PdfDoc.take(mut d: PdfDoc, move answer: PdfAnswer) {
             d.problem = if problem != "" { move problem } else if words == 0 { "No text was recognized on this page." } else if words == 1 { "One word was recognized. It can be found and copied, and the file stays as it is." }
                 else { "$words words were recognized. They can be found and copied, and the file stays as it is." }
             d.search_again()
+        }
+        .Kept { bytes, mark } => d.copy = .Some((move bytes,mark))
+        .Recovered(status) => {
+            d.is_recovering = false
+            d.recovered = .Some(status.is_some())
+            if move status is .Some(now) { d.renew(move now); d.is_editing = true }
         }
         .NotPacked(why) => { d.is_saving = false; d.leave = .None; d.error = move why }
         .Unreadable(why) => d.problem = move why
@@ -698,6 +710,17 @@ priv fn PdfDoc.step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
     let ends = a is .ApplyComment | .CloseNote | .Escape | .Press { .. } | .Mark(_) | .Rotate | .RemovePage | .Undo | .Redo
     let asks = if ends { d.keep_comment() } else { [] }
     asks.append_move(d.take_step(move a))
+    asks
+}
+
+/// The text of a note that isn't in the document yet.
+fn PdfDoc.typed_note(d: PdfDoc) -> str { if d.has_typed() && d.picked is .Some(p) { "${p.id} ${p.text}" } else { "" } }
+
+/// What gives a copy of the document with all that was typed.
+fn PdfDoc.ask_copy(mut d: PdfDoc) -> Vec<PdfAsk> {
+    d.copy = .None
+    let asks = d.keep_comment()
+    asks.push(.Keep)
     asks
 }
 

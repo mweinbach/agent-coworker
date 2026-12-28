@@ -67,7 +67,7 @@ enum WordLeave { Done, Close, Reload }
 
 /// Why the workspace was asked for the file.
 @derive(Copy,Eq)
-enum WordAsk { Edit, Compare, Overwrite }
+enum WordAsk { Edit, Compare, Overwrite, Recover }
 
 @derive(Copy,Eq)
 struct WordSaving {
@@ -91,6 +91,8 @@ struct WordFiles {
     /// The file has to be saved over the version that was just asked for.
     overwrites: bool = false
     locked: Option<WordLocked> = .None
+    /// Whether a copy of unsaved changes came into the document, once that is known.
+    recovered: Option<bool> = .None
 }
 
 /// Without a connection nothing that was asked for comes back.
@@ -305,6 +307,14 @@ fn State.word_file(mut s: State, move step: WordFileStep) needs { drawing_fonts.
     }
 }
 
+/// Puts changes that weren't saved into the open document, as a step that can be undone.
+fn State.recover_word(mut s: State, move bytes: Vec<u8>) {
+    s.serial += 1
+    s.word.file.recovered = .None
+    s.word.file.asked = .Some((s.serial,.Recover))
+    s.work.push(.Word { stamp: s.serial, read: WordRead { path: s.word.doc[0].file.path.clone(), bytes }, is_new: false })
+}
+
 priv fn WordView.begin_editing(mut w: WordView) {
     w.doc[0].is_editable = true
     w.doc[0].reveals = true
@@ -512,7 +522,20 @@ fn State.word_ready(mut s: State, stamp: u64, is_new: bool, move result: WordRes
     }
     if !(s.word.file.asked is .Some((asked,_)) && asked == stamp) || s.word.doc.is_empty() { return }
     let begins = s.word.file.asked is .Some((_,why)) && why == .Edit
+    let recovers = s.word.file.asked is .Some((_,why)) && why == .Recover
     s.word.file.asked = .None
+    if recovers {
+        s.word.file.recovered = .Some(result is .Opened(_))
+        let .Opened(opened) = move result else { return }
+        let WordOpened { session, .. } = move opened
+        s.word.doc[0].session.recover(move session)
+        s.word.doc[0].came_with_changes = s.word.doc[0].came_with_changes || !s.word.doc[0].session.changes().is_empty()
+        s.word.doc[0].read_at = .None
+        s.word.doc[0].file.outcome = ""
+        s.word.begin_editing()
+        s.word_status()
+        return
+    }
     if s.word.doc[0].is_dirty() { s.word.file.is_stale = true; s.word.file.error = "$CHANGED_ON_DISK"; return }
     match move result {
         .Opened(opened) => { s.renew_word(move opened); if begins { s.word.begin_editing() } }

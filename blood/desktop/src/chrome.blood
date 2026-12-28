@@ -109,6 +109,8 @@ struct Toast {
     key: str, title: str, about: str = "", tone: Hue = .Plain,
     /// The chat that "Undo" takes out of the archive.
     undo: str = "",
+    /// Other buttons. The last one is the main one.
+    offers: Vec<(str,Msg)> = [],
     /// When it goes away, in seconds since 1970. An error stays longer.
     until: u64 = 0,
 }
@@ -331,6 +333,7 @@ priv fn toast_card(t: Toast, mut v: ui.View<Msg>, p: Paint, wide: f32) {
             if t.about != "" { paragraph(mut v,"about",t.about,q.dim,13.0) }
         }
         if t.undo != "" { action(mut v,q,"undo","Undo",.Soft,.Chrome(.Undo(t.undo.clone()))) }
+        for i in 0..t.offers.len() { action(mut v,q,"offer-$i",t.offers[i].0,if i+1 == t.offers.len() { .Primary } else { .Soft },t.offers[i].1.clone()) }
         small_glyph(mut v,q,"close","x","Dismiss",false,.Chrome(.CloseToast(t.key.clone())))
     }
 }

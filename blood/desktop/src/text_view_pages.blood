@@ -20,7 +20,7 @@ fn text_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
         }
         // What can be read without seeing it. The rest follows on scrolling.
-        v.describe(0u8,t.spoken())
+        v.describe(ui.READ_ONLY,t.spoken())
         text_input(t,mut v)
         if s.file_shown() { text_keys(t,mut v,s.screen == .Preview) }
     }
@@ -190,6 +190,7 @@ priv fn text_input(t: TextPane, mut v: ui.View<Msg>) {
         }
         .Up { .. } | .Cancel => .Send(.Reading(.Release))
         .Wheel { dx, dy, .. } => if e.mods.cmd || e.mods.ctrl { .Send(.Zoom(if dy < 0.0 { 5 } else { -5 })) } else if e.mods.shift && dx == 0.0 { .Send(.Reading(.Scroll { dx: dy, dy: 0.0, sway: t.sway_at(e.y) })) } else { .Send(.Reading(.Scroll { dx, dy, sway: t.sway_at(e.y) })) }
+        .Key { key: .F { n: 10 }, .. } if e.mods.shift => .Send(.Popup(.Open(Popup { key: "context text", at: ui.Rect.new(e.rect.x+e.rect.w*0.4,e.rect.y+e.rect.h*0.3,0.0,0.0), items: text_context(t,-1.0,-1.0) })))
         .Key { key, .. } => if text_key(t,key,e.mods) is .Some(msg) { .Send(msg) } else { .Pass }
         _ => .Pass
     } }

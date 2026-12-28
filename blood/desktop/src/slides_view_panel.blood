@@ -98,6 +98,7 @@ priv fn motion_field(d: Slides, mut v: ui.View<Msg>, p: Paint, field: MotionFiel
             let empty = shown.value == ""
             let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets { left: 10.0, top: 4.0, right: 4.0, bottom: 4.0 } })
             v.text_field("number",if empty && field == .Advance { "Never" } else { label },shown,ui.FieldSpec { style, h: .Fill }) { move change => .Slides(.Motion(.Type(move change))) }
+            name_field(mut v,label)
             v.on_input() { move e =>
                 match e.kind {
                     // The first press selects the whole number. The next ones put the caret somewhere.

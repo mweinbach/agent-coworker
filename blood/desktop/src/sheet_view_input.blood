@@ -81,7 +81,7 @@ fn sheet_input(move e: ui.InputEvent, busy: bool) -> ui.Reply<Msg> {
 
 /// Which keys the grid takes from the text field that has the focus.
 fn sheet_key(key: ui.KeyIn, mods: ui.Mods, entry: CellTyping) -> ui.Reply<Msg> {
-    if mods.opt { return .Pass }
+    if mods.opt { return if key is .Down && entry == .None { .Send(.Sheet(.Key { key, mods })) } else { .Pass } }
     let command = mods.cmd || mods.ctrl
     let used = if command {
         match key {
@@ -93,7 +93,7 @@ fn sheet_key(key: ui.KeyIn, mods: ui.Mods, entry: CellTyping) -> ui.Reply<Msg> {
     } else {
         match key {
             .Enter | .Tab | .Escape => true
-            .F { n } => n is 2 | 3 | 4
+            .F { n } => n is 2 | 3 | 4 || n == 10 && mods.shift && entry == .None
             .Backspace | .Delete | .Home => entry == .None
             .Space => entry == .None && mods.shift
             .Up | .Down | .PageUp | .PageDown => true
@@ -316,8 +316,27 @@ priv fn SheetView.rows_shown(v: SheetView) -> u32 {
     std.num.max(m.row_at(bottom).saturating_sub(m.row_at(top)).saturating_sub(1),1u32)
 }
 
+/// The menu of the right mouse button, below the cell or on the drawing that is picked.
+priv fn State.sheet_key_menu(mut s: State) {
+    let (x,y) = s.sheet.corner
+    let menu = if s.sheet.drawing is .Some(_) {
+        Popup { key: "sheet-drawing-menu", at: ui.Rect.new(x+s.sheet.size.w*0.4,y+s.sheet.size.h*0.3,0.0,0.0), items: s.sheet.drawing_items() }
+    } else {
+        let at = s.sheet.cell_box(s.sheet.picked.at)
+        Popup { key: "sheet-cell-menu", at: ui.Rect.new(x+at.x+at.w*0.5,y+at.y+at.h,0.0,0.0), items: s.sheet.cell_items(), width: 250.0 }
+    }
+    if !s.sheet.asks_before_menu(menu) { s.popup = move menu }
+}
+
 fn State.sheet_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { drawing_fonts.FontFiles } {
     if s.sheet.entry is .None && s.sheet.take_macro_key(key,mods) { return }
+    if key is .F { n: 10 } { s.sheet_key_menu(); return }
+    if key is .Down && mods.opt {
+        let spot = s.sheet.picked.at
+        let at = s.sheet.cell_box(spot)
+        let _ = s.press_filter(at.x+at.w-3.0,at.y+at.h-3.0,spot)
+        return
+    }
     if s.sheet.drawing.is_some() && s.drawing_key(key,mods) { return }
     let shift = mods.shift
     if mods.cmd || mods.ctrl { s.sheet_command(key,shift); return }

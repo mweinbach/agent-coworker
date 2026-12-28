@@ -321,6 +321,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
         if s.tend_draft(mut slot.session.scene) { dirty = true }
         if s.start_writing(mut slot.session.scene) { dirty = true }
+        if s.write_there(mut slot.session.scene) { dirty = true }
         if s.tend_keys(mut slot.session.scene) { dirty = true }
         if s.follow_choice(mut slot.session.scene) { dirty = true }
         if s.tend_rename(mut slot.session.scene) { dirty = true }
@@ -369,6 +370,15 @@ fn State.start_writing(mut s: State, mut w: ui.Scene<Msg>) -> bool {
     if !w.focused().is_none() || tries > 8 { s.chrome.write_first = .None; return false }
     s.chrome.write_first = .Some(tries+1)
     w.input_with(mut s,.Focus { id: key },draw,on_scene)
+    true
+}
+
+/// Gives the keyboard to the field that something outside of the window asked for, once the field is there.
+fn State.write_there(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    let .Some((key,tries)) = s.chrome.write_in else { return false }
+    if tries > 8 || w.focused() == key { s.chrome.write_in = .None; return false }
+    s.chrome.write_in = .Some((key,tries+1))
+    if w.rect_of(key).is_some() { w.input_with(mut s,.Focus { id: key },draw,on_scene) }
     true
 }
 
@@ -491,9 +501,9 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .WritePdf(file) => { s.write_pdf(file); dirty = true }
             .ProviderProgram(provider) => { s.choose_provider_program(provider); dirty = true }
             .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }
-            .Notify => {
+            .Notify(chat) => {
                 if s.notify {
-                    if !post_alert("A conversation needs your attention.") { s.error = "Notifications are unavailable. Check desktop permissions."; dirty = true }
+                    if !post_alert(chat) { s.error = "Notifications are unavailable. Check desktop permissions."; dirty = true }
                 }
             }
             .SaveDiagnostics => { s.export_diagnostics(); dirty = true }

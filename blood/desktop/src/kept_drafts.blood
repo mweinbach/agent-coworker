@@ -1,0 +1,146 @@
+/// Messages that were written but not sent, kept in a file of their own so that a crash, a forced quit or a normal one
+/// doesn't lose them. Pasted pictures and dropped files that exist only in memory aren't in it.
+namespace desktop
+
+const DRAFTS_BASENAME: str = "desktop-drafts.json"
+priv const DRAFTS_FORMAT: str = "desktop-drafts-1"
+priv const MAX_DRAFTS_FILE: u64 = 33554432
+/// Kept drafts add up over months, so this is far above what anyone writes in one session.
+const MOST_DRAFTS: u64 = 512
+
+struct KeptDrafts {
+    /// What the file holds now.
+    stored: str = "",
+    /// The second of the last look.
+    at: u64 = 0,
+    failed: bool = false,
+}
+
+/// Whether text that isn't sent is still there after the app closes. People who don't want projects remembered don't
+/// want their messages on the disk either.
+fn State.keeps_drafts(s: State) -> bool { s.home != "" && s.persist_projects && !s.kept.failed }
+
+/// Whether a message that isn't sent has something that closing the app loses.
+fn State.loses_drafts(s: State) -> bool {
+    if s.keeps_drafts() { return s.has_held_drafts() }
+    s.has_draft_content() || !s.attachments.is_empty() || !s.references.is_empty() || !s.drafts.is_empty()
+}
+
+fn State.has_held_drafts(s: State) -> bool {
+    s.attachments.any({ place => is_held(place) }) || s.drafts.entries_cloned().any({ e => e.1.files.any({ place => is_held(place) }) })
+}
+
+fn State.draft_now(s: State) -> Draft { Draft { text: s.draft_text(), files: s.attachments.clone(), mentions: s.references.clone() } }
+
+priv fn Draft.is_blank(d: Draft) -> bool { d.text.trim_view() == "" && d.files.is_empty() && d.mentions.is_empty() }
+
+priv fn add_draft(mut all: std.BTreeMap<str,Draft>, key: str, draft: Draft) {
+    let own = draft.clone()
+    own.files = [f.clone() for f in draft.files if !is_held(f)]
+    if own.is_blank() { return }
+    if all.get_cloned(key) is .Some(old) { own = drafts_joined(old,own) }
+    all.insert(key.clone(),move own)
+}
+
+priv fn State.gather_drafts(s: State, mut all: std.BTreeMap<str,Draft>) {
+    for (key,draft) in s.drafts.entries_cloned() { add_draft(mut all,key,draft) }
+    add_draft(mut all,s.draft_key(),s.draft_now())
+}
+
+priv fn drafts_body(all: std.BTreeMap<str,Draft>) -> str {
+    if all.is_empty() { return "" }
+    let rows: Vec<std.json.Value> = []
+    for (key,d) in all.entries_cloned() {
+        if rows.len() >= MOST_DRAFTS { break }
+        rows.push(loose.object([
+            ("key",loose.text(key)),("text",loose.text(d.text)),("files",loose.list([loose.text(f) for f in d.files])),
+            ("mentions",loose.list([loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))]) for m in d.mentions])),
+        ]))
+    }
+    loose.object([("format",loose.text(DRAFTS_FORMAT)),("drafts",loose.list(rows))]).encode()
+}
+
+priv fn read_drafts(body: str) -> std.BTreeMap<str,Draft> {
+    let all: std.BTreeMap<str,Draft> = std.BTreeMap.new()
+    let .Ok(data) = try std.json.Value.parse(body) else { return all }
+    if string(data,"format") != DRAFTS_FORMAT { return all }
+    let .Some(.List { items }) = data.get_view("drafts") else { return all }
+    for i in 0..std.num.min(items.len(),MOST_DRAFTS) {
+        let key = string(items[i],"key")
+        let text = string(items[i],"text")
+        if key == "" || text.len() > MAX_DRAFT_BYTES { continue }
+        let mentions: Vec<Mention> = []
+        if items[i].get_view("mentions") is .Some(.List { items: named }) {
+            for j in 0..std.num.min(named.len(),64) { mentions.push(Mention { kind: string(named[j],"kind"), name: string(named[j],"name") }) }
+        }
+        add_draft(mut all,key,Draft { text, files: strings(items[i],"files",64), mentions })
+    }
+    all
+}
+
+/// Puts the messages of the last time back, the one for the chat on the screen into its box.
+fn State.recall_drafts(mut s: State) needs { std.sys.Fs } {
+    if s.home == "" { return }
+    let file = std.path.join(s.home,DRAFTS_BASENAME)
+    let body: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,MAX_DRAFTS_FILE)?
+        std.text.from_utf8_slice(bytes.view_of())?
+    }
+    let .Some(kept) = move body else { return }
+    s.kept.stored = kept.clone()
+    if !s.persist_projects { return }
+    s.drafts = read_drafts(kept)
+    // Before a project is chosen the box is that of the private chat folder.
+    let quick = "${s.home}/chats/oneoff-${s.chat_space_id}"
+    for key in [s.draft_key(),"0:","${quick.len()}:$quick"] {
+        if s.drafts.contains(key) && (s.root == "" || s.one_off || key == s.draft_key()) {
+            let draft = s.drafts.remove(key) ?? Draft { text: "", files: [] }
+            s.show_draft(draft)
+            return
+        }
+    }
+}
+
+priv fn State.show_draft(mut s: State, draft: Draft) {
+    s.set_draft(draft.text)
+    s.attachments = draft.files.clone()
+    s.references = draft.mentions.clone()
+}
+
+/// The first project of this launch may have a message from the last time, which comes before what was just written.
+fn State.meet_draft(mut s: State) {
+    let key = s.draft_key()
+    let .Some(old) = s.drafts.remove(key) else { return }
+    s.show_draft(drafts_joined(old,s.draft_now()))
+}
+
+/// Only the owner may read it, as nobody has sent these words to anyone.
+priv fn write_private(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path,0o600)?
+    if (try file.write_all(std.bytes.of_str(body).view_of())) is .Err(e) { file.abort(); fail e }
+    file.commit_durable(.Ordered)?
+}
+
+/// Writes what isn't sent in any window, if that changed. Looks once a second unless it has to be `now`.
+fn AllWindows.keep_drafts(mut d: AllWindows, second: u64, now: bool) -> bool needs { std.sys.Fs } {
+    if d.main.home == "" || (!now && d.main.kept.at == second) { return false }
+    d.main.kept.at = second
+    let all: std.BTreeMap<str,Draft> = std.BTreeMap.new()
+    if d.main.persist_projects {
+        d.main.gather_drafts(mut all)
+        for s in d.small { if s.mode != .Utility { s.gather_drafts(mut all) } }
+    }
+    let body = drafts_body(all)
+    if body == d.main.kept.stored { return false }
+    let file = std.path.join(d.main.home,DRAFTS_BASENAME)
+    let wrote = if body == "" { (try std.sys.Fs.remove(file)).is_ok() || !(std.sys.Fs.exists(file) ?? true) }
+        else { (try write_private(file,body)).is_ok() }
+    if wrote { d.main.kept.stored = move body; d.main.kept.failed = false; return false }
+    if d.main.kept.failed { return false }
+    d.main.kept.failed = true
+    d.main.error = "Cowork can't write to ${d.main.home}, so messages that you haven't sent would be lost when it closes. Check that the disk isn't full."
+    true
+}
+
+/// A deleted chat needs no message any more.
+fn State.forget_draft(mut s: State, chat: str) { let _ = s.drafts.remove("${s.root.len()}:${s.root}$chat") }

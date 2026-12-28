@@ -111,3 +111,23 @@ test "the overview opens a chat in the main window and leaves" {
     d.from_overview(0,.Window(.Quick))
     assert d.small.len() == 1 && d.small[0].mode == .Quick
 }
+
+test "a chat that works in a small window keeps the server from starting again" {
+    let d = two_chats()
+    d.open(.Thread,"b")
+    d.small[0].running = "t"
+    let _ = d.settle()
+    d.main.act(.Reconnect)
+    assert !d.main.reconnect && d.main.error.contains("still working")
+    d.main.act(.Set(.Behavior(.Yolo)))
+    assert d.main.restart_due && !d.main.restart_if_due()
+    d.small[0].running = ""
+    let _ = d.settle()
+    assert d.main.restart_if_due() && d.main.reconnect
+}
+
+test "a lost connection keeps what the user wanted on this computer" {
+    let s = State { link: .Open, active: "a", effects: [.Remember,.Send("{}"),.Trash("/Example/a.md"),.File { id: "1", path: "/x" }] }
+    s.closed("Lost.")
+    assert s.effects.len() == 2 && s.effects[0] is .Remember && s.effects[1] is .Trash(_)
+}

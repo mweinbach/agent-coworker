@@ -485,7 +485,7 @@ priv fn State.look_for(mut s: State, what: SlidesLook) {
     s.slides.file.look = what
     if s.ask_for_slides() { return }
     s.slides.file.look = .Compare
-    s.slides.file.failed = if s.link == .Open { "The file can't be read right now. Try again in a moment." } else { "The workspace is offline. Reconnect and try again." }
+    s.slides.file.failed = if s.link == .Open { "The file can't be read right now. Try again in a moment." } else { "The project is offline. Reconnect and try again." }
 }
 
 priv fn State.slides_looked(mut s: State, v: std.json.Value) {

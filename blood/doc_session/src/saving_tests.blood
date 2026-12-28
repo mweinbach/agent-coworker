@@ -113,6 +113,33 @@ test "a signed document says so before anybody edits it" {
     assert (match told { .Ok(_) => "", .Err(e) => e.message }).starts_with("This document is digitally signed")
 }
 
+test "a copy for a crash changes nothing, and comes back as a step that can be undone" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for is_signed in [false, true] {
+            let file = document_with(para("One"), [])?
+            if is_signed {
+                let package = office_files.Package.open(move file, .Word)?
+                package.add_part("_xmlsignatures/sig1.xml", "application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml", b"<a/>")?
+                file = package.save()?
+            }
+            let d = desk_of(file.clone())?
+            d.s.insert("New ")?
+            d.s.insert("\nMore ")?
+            assert d.s.undo()?
+            let (body, revision) = (d.body(), d.s.revision())
+            let bytes = d.s.rescue_copy()?
+            assert d.body() == body && d.s.revision() == revision && d.s.is_edited()
+            assert (try d.s.check_unsigned()).is_err() == is_signed
+            assert d.s.redo()?
+            assert d.body() != body
+            let next = desk_of(file)?
+            next.s.recover(Session.open(bytes, OpenOptions { author: "Ann", origin: 7 })?)
+            assert next.s.is_edited() && next.s.paragraph().starts_with("New ")
+            assert next.s.undo()? && !next.s.is_edited()
+        }
+    }
+}
+
 test "a document without a paragraph can be written in" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let p = office_files.Package.open(with_contents(1)?, .Word)?

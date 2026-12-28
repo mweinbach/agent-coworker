@@ -14,11 +14,20 @@ struct Chrome {
     folded: std.BTreeMap<str,bool> = std.BTreeMap.new(),
     asks_only: bool = false,
     renaming: str = "",
+    /// The field for the new title still has to take the cursor. The number counts the tries.
+    rename_first: Option<u64> = .None,
+    /// The arrow keys moved the choice in the palette, and the list has to scroll to it.
+    follow_hit: bool = false,
     changes: Vec<ChatChange> = [],
     /// The chat that memory is made from.
     remembering: str = "",
     /// The chats of folders that were open before. The server only knows those of the open one.
     elsewhere: std.BTreeMap<str,Vec<Chat>> = std.BTreeMap.new(),
+    whole: WholeList = WholeList {},
+    /// The chat to show once the folder of the chats without a project is open.
+    then_chat: str = "",
+    /// What the file of known chats has now.
+    known_mark: u64 = 0,
     toasts: Vec<Toast> = [],
     /// How much of the bottom of the window the composer and an open question take. Notices lie above it.
     foot: f32 = 0.0,
@@ -75,9 +84,9 @@ struct Chrome {
 enum ChromeAction {
     SideWidth(f32), WidthDone,
     AsksOnly, Fold(str),
-    Rename(str), RenameDone, RenameCancel,
+    Fork(str), Rename(str), RenameDone, RenameCancel,
     Change(str,ChangeKind,str), Remember(str),
-    Elsewhere(str,str), MoveProject(str,bool), Reveal(str), OpenOutside(str), AskTrash(str),
+    Elsewhere(str,str), MoveProject(str,bool), Reveal(str), OpenOutside(str), RunOutside(str), AskTrash(str),
     CloseToast(str), Undo(str),
     CloseSheet, Scope(Option<str>), FollowLink, AskDelete(str), AskSection(str), MakeSection, DropSection(str), ToTrash(str),
     Scale(i32), Command(str), OpenWindow(str), QuickWindow, Overview,
@@ -170,9 +179,12 @@ fn State.chrome_action(mut s: State, move action: ChromeAction) {
             if s.chrome.folded.contains(name) { let _ = s.chrome.folded.remove(name) } else { s.chrome.folded.insert(name.clone(),true) }
             s.effects.push(.Remember)
         }
+        .Fork(id) => s.fork_chat(id)
         .Rename(id) => if s.chat_at(id) is .Some(at) {
             s.chrome.renaming = id.clone()
+            s.chrome.rename_first = .Some(0)
             s.rename.set(s.chats[at].title)
+            s.show_row(s.chats[at].clone())
         }
         .RenameDone => {
             let id = std.mem.replace(mut s.chrome.renaming,"")
@@ -182,17 +194,15 @@ fn State.chrome_action(mut s: State, move action: ChromeAction) {
         .RenameCancel => s.chrome.renaming = ""
         .Change(id,kind,value) => { s.chrome.sheet = .None; s.change_chat(id,kind,value) }
         .Remember(id) => s.make_memory(id)
-        .Elsewhere(path,id) => {
-            if path == "" { s.act(.QuickSpace) } else { s.change_project(path,false) }
-            if s.root == path { s.select(id) }
-        }
+        .Elsewhere(path,id) => s.open_known(path,id)
         .MoveProject(path,down) => s.move_project(path,down)
         .Reveal(path) => s.effects.push(.Reveal(path))
-        .OpenOutside(path) => if allowed(s.root,path) { s.effects.push(.OpenFile(path)) }
+        .OpenOutside(path) => if allowed(s.root,path) { s.effects.push(.OpenFile(path,false)) }
+        .RunOutside(path) => { s.chrome.sheet = .None; if allowed(s.root,path) { s.effects.push(.OpenFile(path,true)) } }
         .AskTrash(path) => if allowed(s.root,path) && path != s.root { s.open_sheet(.Trash(path)) }
         .CloseToast(key) => s.close_toast(key)
         .CloseSheet => { s.chrome.sheet = .None; s.query.set("") }
-        .Scope(path) => { s.chrome.scope = move path; s.highlighted = 0 }
+        .Scope(path) => { s.chrome.scope = move path; s.highlighted = 0; s.chrome.follow_hit = true }
         .FollowLink => if std.mem.replace(mut s.chrome.sheet,.None) is .Link(url) { s.effects.push(.OpenUrl(url)) }
         .AskDelete(id) => if s.chat_at(id) is .Some(at) { let title = shorten(chat_title(s.chats[at]),120); s.open_sheet(.Delete(id,title)) }
         .AskSection(id) => { s.rename.set(""); s.open_sheet(.Section(id)) }

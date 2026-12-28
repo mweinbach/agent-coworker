@@ -72,7 +72,7 @@ fn State.archive_reply(mut s: State, p: Pending, v: std.json.Value, error: str) 
     s.pages.archive.busy.retain({ id => id != name })
     if error == "" {
         s.pages.archive.chats.retain({ c => c.id != name })
-        if p.method == "cowork/session/delete" { s.chrome.gone.push(name.clone()) }
+        if p.method == "cowork/session/delete" { s.chrome.gone.push(name.clone()); s.forget_chat(name) }
     } else if p.thread == "" {
         let verb = if p.method == "cowork/session/delete" { "delete" } else { "restore" }
         s.pages.archive.problem = "Could not $verb \"${shorten(if old is .Some(c) { c.title.clone() } else { name.clone() },60)}\". ${shorten(error,300)}"

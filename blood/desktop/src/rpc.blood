@@ -78,6 +78,8 @@ fn State.closed(mut s: State, reason: str) {
     s.shots.lost()
     for h in mut s.helper { h.running = ""; h.loading = false }
     s.chat_range.seeking = .None
+    s.chrome.whole.round += 1
+    s.chrome.whole.reading = false
     s.effects.clear()
     s.starting = false
     s.clear_decisions()
@@ -238,10 +240,18 @@ fn State.stop_turn(mut s: State, helpers: bool) {
     s.ask("turn/interrupt",p,id)
 }
 
-fn State.fork_chat(mut s: State) {
-    if s.active == "" || s.waiting || s.running != "" { return }
-    let id = s.active.clone()
-    s.ask("thread/fork",thread_params(id),id)
+fn State.fork_chat(mut s: State, id: str) {
+    if id == "" || s.waiting || s.running != "" { return }
+    // The answer opens the copy, unless another chat was opened meanwhile.
+    let here = s.active.clone()
+    s.ask("thread/fork",thread_params(id),here)
+}
+
+/// Lists a copy that doesn't open by itself.
+priv fn State.keep_copy(mut s: State, row: Chat) {
+    s.store_chat(row)
+    if s.chat_at(row.id).is_none() { s.list_first(row) }
+    s.info = "The copy is in the list as “${shorten(chat_title(row),80)}”."
 }
 
 fn State.set_model(mut s: State) {
@@ -313,7 +323,8 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,.Null); return }
     if is_chat_change(p) { s.chat_change_reply(p,.Some(message.clone())); return }
     if is_archive_rpc(p) { s.archive_reply(p,.Null,message); return }
-    if is_backup_rpc(p) { s.backup_failed(p); return }
+    if is_whole_rpc(p) { s.whole_reply(p,.Null); return }
+    if is_backup_rpc(p) { s.backup_failed(p,message); return }
     if is_word_rpc(p) { s.word_failed(p,message); return }
     if p.method == BUDGET_METHOD || (p.method == "thread/read" && p.value.starts_with("usage-")) {
         if p.thread != s.active || p.stamp != s.generation { return }
@@ -407,6 +418,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
     if is_chat_change(p) { s.chat_change_reply(p,.None); return }
     if is_archive_rpc(p) { s.archive_reply(p,v,""); return }
+    if is_whole_rpc(p) { s.whole_reply(p,v); return }
     if is_backup_rpc(p) { s.backup_result(p,v); return }
     if is_word_rpc(p) { s.word_result(p,v); return }
     if is_setup_model_rpc(p) { s.setup_model_reply(p,v); return }
@@ -416,6 +428,10 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if p.method == UPLOAD_METHOD { s.attachment_uploaded(p,get(v,"event")); return }
     if extension_method(p.method) { s.extension_result(p,v); return }
     if is_helper_call(p) { s.helper_reply(p,v,""); return }
+    if p.method == "thread/fork" && (p.thread != s.active || p.stamp != s.generation || s.waiting || s.running != "") {
+        if parse_chat(get(v,"thread")) is .Some(row) { s.keep_copy(row) }
+        return
+    }
     if p.thread != "" && p.thread != s.active { return }
     if p.thread != "" && p.stamp != s.generation { return }
     if p.method == "thread/read" && p.value.starts_with("usage-") { s.usage_read(p,v); return }
@@ -423,12 +439,14 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
         method if method == BUDGET_METHOD => s.budget_result(p,v)
         "thread/list" => s.listed(p,v)
         "thread/start" | "thread/fork" => {
-            if p.stamp != s.generation || s.reconnect || (p.method == "thread/fork" && (s.waiting || s.running != "")) { return }
+            if p.stamp != s.generation || s.reconnect { return }
             s.starting = false
             s.upload.request = ""
             let .Some(row) = parse_chat(get(v,"thread")) else { s.error = "Missing chat identifier."; return }
             if p.method == "thread/fork" && !s.remember_draft() { return }
             s.store_chat(row)
+            // The page that is loaded is full, or an older one.
+            if s.chat_at(row.id).is_none() { s.list_first(row) }
             s.close_helpers()
             s.generation += 1
             s.reading = .None
@@ -570,8 +588,10 @@ fn State.store_chat(mut s: State, chat: Chat) {
     for i in 0..s.chats.len() {
         if s.chats[i].id == chat.id { s.chats[i] = chat.clone(); return }
     }
-    if s.chat_range.start == 0 && s.chats.len() < HISTORY_PAGE { let at = s.first_loose(); s.chats.insert(at,chat.clone()) ?? return }
+    if s.chat_range.start == 0 && s.chats.len() < HISTORY_PAGE { s.list_first(chat) }
 }
+
+priv fn State.list_first(mut s: State, chat: Chat) { let at = s.first_loose(); s.chats.insert(at,chat.clone()) ?? return }
 
 /// Where the newest chat goes: below the pinned ones, as the server lists them.
 priv fn State.first_loose(s: State) -> u64 {

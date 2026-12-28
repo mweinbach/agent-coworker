@@ -485,3 +485,14 @@ test "Backups explains the local copy before opt in and the scope of completed t
         assert s.effects.is_empty() && s.backups.enabled == .Some(on)
     }
 }
+
+test "a refused backup change says why, and the history stays" {
+    let s = fixture("settings-backups")
+    s.link = .Open
+    let ticket = backup_review_ticket(mut s,.Restore)
+    s.act(.Backup(.Confirm(ticket,.Restore)))
+    let id = string(sent_backup(s),"id")
+    s.receive(r#"{"id":"ID","error":{"code":-32602,"message":"Checkpoint limit is 16 MiB per file and 32 MiB per workspace."}}"#.replace("ID",id))
+    assert s.backups.problem.contains("Couldn’t restore the project. Checkpoint limit is 16 MiB per file")
+    assert s.backups.loaded && s.backups.history.rows.len() == 4 && s.backups.request.is_none()
+}

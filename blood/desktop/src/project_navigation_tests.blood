@@ -246,3 +246,25 @@ test "a new name never replaces a file, even one that differs only in case" {
         let _ = try std.r#test.TempDir.close(move dir)
     }
 }
+
+test "a file that another app would run asks first" {
+    provide { std.sys.Host } {
+        for name in ["setup.command","Tool.APP","a.bat","link.desktop","note.pdf.exe","x.lnk","run.sh","evil.exe. "] { assert runs_by_name("/p/$name") }
+        for name in ["Budget.xlsx","brief.docx","photo.png","notes.md","page.html","README","data.json"] { assert !runs_by_name("/p/$name") }
+        if std.os.target() is .Windows { return }
+        let dir = std.r#test.TempDir.with_prefix("open-") ?? return
+        let root = std.sys.Fs.resolve(dir.path()) ?? "/"
+        let (note,tool) = (std.path.join(root,"note.txt"),std.path.join(root,"tool"))
+        for path in [note.clone(),tool.clone()] { assert (try std.sys.write_text(path,"#!/bin/sh")).is_ok() }
+        assert !may_run(note) && !may_run(tool)
+        assert run_quietly("/bin/chmod",["755",tool.clone()]) && may_run(tool)
+        // Its own name says nothing about what a link leads to.
+        assert (try std.sys.Fs.symlink(tool,std.path.join(root,"report.pdf"))).is_ok() && may_run(std.path.join(root,"report.pdf"))
+        let s = State { root: root.clone(), link: .Open }
+        s.open_outside(tool,false)
+        assert s.chrome.sheet is .Program(asked) && asked == tool
+        s.act(.Chrome(.RunOutside(tool.clone())))
+        assert s.chrome.sheet is .None && s.effects.any({ e => e is .OpenFile(path,true) && path == tool })
+        let _ = try std.r#test.TempDir.close(move dir)
+    }
+}

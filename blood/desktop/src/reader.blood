@@ -84,7 +84,8 @@ fn reviewable_command(raw: str) -> bool {
     }
     if lines > 128 { return false }
     for key in ["\u{061c}","\u{200b}","\u{200c}","\u{200d}","\u{200e}","\u{200f}","\u{2028}","\u{2029}",
-        "\u{202a}","\u{202b}","\u{202c}","\u{202d}","\u{202e}","\u{2066}","\u{2067}","\u{2068}","\u{2069}","\u{feff}"] {
+        "\u{202a}","\u{202b}","\u{202c}","\u{202d}","\u{202e}","\u{2066}","\u{2067}","\u{2068}","\u{2069}","\u{feff}",
+        "\u{00ad}","\u{115f}","\u{1160}","\u{180e}","\u{2060}","\u{2061}","\u{2062}","\u{2063}","\u{2064}","\u{3164}","\u{ffa0}"] {
         if raw.contains(key) { return false }
     }
     true
@@ -92,7 +93,7 @@ fn reviewable_command(raw: str) -> bool {
 
 test "approval review rejects control sequences, hidden bidi, oversized and blank commands" {
     assert reviewable_command("echo 'release'\ncheck_status")
-    for blocked in ["a\u{1b}b","echo x\r\necho y","echo \u{202e}test","a\u{200b}b"," ","\n".repeat(130)] {
+    for blocked in ["a\u{1b}b","echo x\r\necho y","echo \u{202e}test","a\u{200b}b","a\u{2060}b","rm \u{3164}"," ","\n".repeat(130)] {
         assert !reviewable_command(blocked)
     }
 }

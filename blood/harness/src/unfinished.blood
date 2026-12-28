@@ -1,0 +1,77 @@
+/// A turn that broke off has no messages for the model: the program was killed, or the answer could not be saved. The
+/// person still sees in the chat what was said and done, so the next turn must not act as if none of it happened.
+namespace harness
+
+priv const MOST_TOLD: u64 = 65_536
+priv const TOLD_ARGS: u64 = 400
+priv const TOLD_RESULT: u64 = 1_500
+/// Everything of a turn. Longer ones count as unreadable.
+const WHOLE_TURN: u64 = 200_000
+
+/// The messages for the model, from what the chat shows of the turn. Tool calls are told in words, since the call as the
+/// provider knew it is gone.
+fn unfinished_messages(turn: str, items: [protocol.TurnItem]) -> Vec<inference.Message> needs { std.sys.Clock } {
+    let out: Vec<inference.Message> = []
+    let said = ""
+    let done = ""
+    for i in 0..items.len {
+        match items[i] {
+            .UserMessage { content, .. } => {
+                if said != "" { out.push(broken_message(turn,out.len(),.Assistant,said)); said = "" }
+                let words = std.text.join([part.text.clone() for part in content],"\n")
+                if words != "" { out.push(broken_message(turn,out.len(),.User,words)) }
+            }
+            .AgentMessage { text, .. } => add_words(mut said,text)
+            .ToolCall { tool_name, state, args, result, .. } => {
+                if done.len() >= MOST_TOLD { continue }
+                let input = if args is .Some(v) { shortened(v.encode(),TOLD_ARGS) } else { "" }
+                let ending = match state {
+                    .OutputAvailable => "gave ${shortened(if result is .Some(v) { v.encode() } else { "nothing" },TOLD_RESULT)}"
+                    .OutputError => "failed: ${shortened(if result is .Some(v) { v.encode() } else { "" },TOLD_RESULT)}"
+                    .OutputDenied => "was not allowed"
+                    .ApprovalRequested => "was still waiting for approval"
+                    .InputStreaming => "was not started"
+                    .InputAvailable => "had not finished, so part of it may have happened"
+                }
+                done.push("\n- $tool_name $input $ending")
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() { return [] }
+    if said != "" { out.push(broken_message(turn,out.len(),.Assistant,shortened(said,MOST_TOLD))) }
+    let note = "[That turn broke off before it was finished."
+    if done != "" { note.push(" These tools had been used:"); note.push(done); note.push("\n") }
+    note.push("]")
+    out.push(broken_message(turn,out.len(),.User,note))
+    out
+}
+
+/// The words of an answer that was stopped while the model wrote it. Its messages only hold whole steps.
+fn unfinished_words(messages: [inference.Message], items: [protocol.TurnItem]) -> str {
+    if messages.len == 0 || messages[messages.len-1].role is .Assistant { return "" }
+    let said = ""
+    for i in 0..items.len {
+        match items[i] {
+            .UserMessage { .. } | .ToolCall { .. } => said = ""
+            .AgentMessage { text, .. } => add_words(mut said,text)
+            _ => {}
+        }
+    }
+    shortened(said,MOST_TOLD)
+}
+
+fn broken_message(turn: str, at: u64, role: inference.Role, text: str) -> inference.Message needs { std.sys.Clock } {
+    inference.Message { id: "$turn-broken-$at", role, content: [.Text { text: text.clone() }], created_at: config.now_iso() }
+}
+
+priv fn add_words(mut all: str, text: str) {
+    if text == "" { return }
+    if all != "" { all.push("\n\n") }
+    all.push(text)
+}
+
+priv fn shortened(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    "${text[0..text.floor_char_boundary(most)]}…"
+}

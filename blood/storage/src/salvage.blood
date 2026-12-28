@@ -1,0 +1,119 @@
+/// Saves what can still be read of a damaged database. One bad spot must not cost every chat.
+namespace storage
+
+/// What became of a damaged database.
+pub struct Repair {
+    /// Where the damaged file is now.
+    pub backup: str,
+    /// How many chats the new database has. The number that is lost can't be known.
+    pub chats: u64,
+}
+
+/// How far to look for the next readable row, one by one and then in growing steps.
+priv const NEAR: i64 = 256
+priv const FAR: i64 = 1_048_576
+priv const ROWS_AT_ONCE: u64 = 128
+
+/// Builds a new database at `target` from what `damaged` still gives. The damaged file only gets read. None if nothing
+/// of it can be read.
+priv fn salvage(damaged: str, target: str, sessions_dir: str, key: std.crypto.SipKey, busy_timeout_ms: u64) -> Option<u64> needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, bsqlite.Error, std.sys.IoError } {
+    let found: Option<bsqlite.Database> = try bsqlite.Database.open_with_key(damaged, key)
+    let .Some(from) = move found else { return .None }
+    defer bsqlite.Database.close(move from)
+    let to = open_and_migrate_writer(target, sessions_dir, key, busy_timeout_ms)?
+    defer bsqlite.Database.close(move to)
+    run(mut to, "PRAGMA foreign_keys=OFF")?
+    let names = to.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'")?
+    for i in 0..names.len() {
+        let .Some(table) = text_at(names, i, 0) else { continue }
+        copy_table(mut from, mut to, table)?
+    }
+    mend(mut to)?
+    let _ = checkpointed(mut to)
+    let chats = to.query("SELECT count(*) FROM sessions WHERE session_kind = 'root'")?
+    .Some((int_at(chats, 0, 0) ?? 0).to_u64())
+}
+
+/// A chat without its messages still has its journal, from which it goes on. What belongs to no chat goes.
+priv fn mend(mut to: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run(mut to, """
+        INSERT INTO session_state (session_id, system_prompt, messages_json, todos_json)
+          SELECT session_id, '', '[]', '[]' FROM sessions WHERE session_id NOT IN (SELECT session_id FROM session_state);
+        DELETE FROM session_state WHERE session_id NOT IN (SELECT session_id FROM sessions);
+        DELETE FROM session_events WHERE session_id NOT IN (SELECT session_id FROM sessions);
+        DELETE FROM session_snapshots WHERE session_id NOT IN (SELECT session_id FROM sessions);
+        DELETE FROM session_model_stream_chunks WHERE session_id NOT IN (SELECT session_id FROM sessions);
+        DELETE FROM external_conversation_imports WHERE imported_session_id NOT IN (SELECT session_id FROM sessions);
+        """)?
+    // The journal of a chat has no gaps, or nobody would trust what follows them.
+    let torn = to.query("SELECT thread_id FROM thread_journal_events GROUP BY thread_id HAVING max(seq) <> count(*)")?
+    for i in 0..torn.len() {
+        let .Some(thread) = text_at(torn, i, 0) else { continue }
+        let rows = to.query_params("SELECT seq FROM thread_journal_events WHERE thread_id = ?1 ORDER BY seq", [text(thread)])?
+        let whole: i64 = 0
+        while int_at(rows, whole.to_u64(), 0) == .Some(whole + 1) { whole += 1 }
+        let _ = to.exec_params("DELETE FROM thread_journal_events WHERE thread_id = ?1 AND seq > ?2", [text(thread), bsqlite.OwnedVal.Int(whole)])?
+    }
+}
+
+priv fn columns(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } {
+    let rows: Option<bsqlite.RowSet> = try db.query("PRAGMA table_info(${table})")
+    let .Some(found) = rows else { return [] }
+    let names: Vec<str> = []
+    for i in 0..found.len() { if text_in(found, i, "name") is .Some(name) { names.push(name.clone()) } }
+    names
+}
+
+priv fn copy_table(mut from: bsqlite.Database, mut to: bsqlite.Database, table: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let there = columns(mut from, table)
+    let shared = columns(mut to, table).filter { name => there.contains(name) }
+    if shared.is_empty() { return }
+    let list = std.text.join(shared, ", ")
+    let marks = std.text.join(["?${i + 1}" for i in 0..shared.len()], ", ")
+    let insert = "INSERT OR REPLACE INTO ${table} (${list}) VALUES (${marks})"
+    let last = std.i64.MIN
+    loop {
+        let batch: Option<bsqlite.RowSet> = try from.query_params(
+            "SELECT rowid, ${list} FROM ${table} WHERE rowid > ?1 ORDER BY rowid LIMIT ${ROWS_AT_ONCE}", [bsqlite.OwnedVal.Int(last)])
+        if batch is .Some(rows) {
+            if rows.len() == 0 { return }
+            last = int_at(rows, rows.len() - 1, 0) ?? return
+            to.transaction_immediate(|mut tx: bsqlite.Database| { for i in 0..rows.len() { add_row(mut tx, insert, rows, i) } })?
+            continue
+        }
+        // Something among those rows is damaged. Take them one by one.
+        for _ in 0..ROWS_AT_ONCE {
+            let .Some(next) = next_row(mut from, table, last) else { return }
+            last = next
+            let one: Option<bsqlite.RowSet> = try from.query_params("SELECT rowid, ${list} FROM ${table} WHERE rowid = ?1", [bsqlite.OwnedVal.Int(next)])
+            if one is .Some(row) && row.len() == 1 { add_row(mut to, insert, row, 0) }
+        }
+    }
+}
+
+/// The next row after `last` whose place in the table can be read. Its content may still be damaged.
+priv fn next_row(mut from: bsqlite.Database, table: str, last: i64) -> Option<i64> needs { std.sys.Fs } {
+    let step: i64 = 0
+    while step <= FAR {
+        if last > std.i64.MAX - step - 1 { return .None }
+        let rows: Option<bsqlite.RowSet> = try from.query_params("SELECT rowid FROM ${table} WHERE rowid > ?1 ORDER BY rowid LIMIT 1", [bsqlite.OwnedVal.Int(last + step)])
+        if rows is .Some(found) { return int_at(found, 0, 0) }
+        if last < 0 { return next_row(mut from, table, 0) }
+        step = if step < NEAR { step + 1 } else { step * 2 }
+    }
+    .None
+}
+
+/// A row that the new database refuses is damaged too.
+priv fn add_row(mut to: bsqlite.Database, insert: str, rows: bsqlite.RowSet, at: u64) needs { std.sys.Fs } {
+    let values: Vec<bsqlite.OwnedVal> = []
+    for i in 1..rows.columns.len() {
+        match rows.cell(at, i) {
+            .Some(v) => values.push(v.to_owned()),
+            .None => values.push(bsqlite.OwnedVal.Null),
+        }
+    }
+    let _: Option<i64> = try to.exec_params(insert, values)
+}

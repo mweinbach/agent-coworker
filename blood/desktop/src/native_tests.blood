@@ -298,7 +298,7 @@ test "the buttons at the top of the window take clicks, and the rest of it drags
     let sh = ui.FakeShell {}
     let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
     let spots = clickable_top(w)
-    // The button of the left column, the title, and the button of the right column.
-    assert takes_click(spots,20.0,26.0) && takes_click(spots,300.0,26.0) && takes_click(spots,1280.0-right_gap(12.0)-16.0,26.0)
-    assert !takes_click(spots,700.0,26.0) && !takes_click(spots,300.0,4.0) && !takes_click(spots,160.0,26.0) && spots.len() < 256
+    // The button of the left column, the title, and the button of the right column. macOS has its own buttons before them.
+    assert takes_click(spots,corner_start()+12.0,26.0) && takes_click(spots,300.0,26.0) && takes_click(spots,1280.0-right_gap(12.0)-16.0,26.0)
+    assert !takes_click(spots,700.0,26.0) && !takes_click(spots,300.0,4.0) && !takes_click(spots,corner_start()+corner_buttons()*CONTROL+20.0,26.0) && spots.len() < 256
 }

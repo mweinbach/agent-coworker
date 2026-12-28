@@ -148,8 +148,8 @@ fn Worker.wait_for_server(w: Worker, mut child: agent_program.Program, mobile_ho
                 if loose.text_at(v,"type") == .Some("server_listening") { return bootstrap(text,mobile_host,relay)? }
             }
             .Nothing => {}
-            .End => fail problem("cowork-server exited before listening. Check the workspace and development home.")
+            .End => fail problem("Cowork's server stopped as it was starting. Check that the folder still exists, then try again.")
         }
     }
-    fail problem("Timed out starting cowork-server.")
+    fail problem("Cowork's server took too long to start. Try again.")
 }

@@ -1,0 +1,136 @@
+namespace desktop
+
+priv fn requests(s: State, method: str) -> u64 { s.effects.count({ e => e is .Send(f) && f.contains(method) }) }
+
+/// Rows `from..to` of a list of `total` chats. Every tenth one is pinned.
+priv fn rows(from: u64, to: u64, total: u64) -> std.json.Value {
+    let all: Vec<std.json.Value> = []
+    for i in from..to {
+        all.push(loose.object([("id",loose.text("c$i")),("title",loose.text("Chat number $i")),("preview",loose.text("Said $i")),("pinned",loose.flag(i == 250)),
+            ("updatedAt",loose.text("2026-12-01T10:00:00Z"))]))
+    }
+    loose.object([("threads",loose.list(all)),("total",number(total))])
+}
+
+/// The request for a part of the whole list that waits for its answer.
+priv fn take_whole(mut s: State) -> Option<Pending> {
+    for key in s.pending.keys_cloned() {
+        if s.pending.get_cloned(key) is .Some(p) && is_whole_rpc(p) { return s.pending.remove(key) }
+    }
+    .None
+}
+
+priv fn many_chats() -> State {
+    let s = State { link: .Open, root: "/a", projects: ["/a","/b"], home: "" }
+    s.history_page(0)
+    s.listed(Pending { method: "thread/list", value: "${s.list_generation}" },rows(0,200,300))
+    if take_whole(mut s) is .Some(p) { s.whole_reply(p,rows(0,200,300)) }
+    if take_whole(mut s) is .Some(p) { s.whole_reply(p,rows(200,300,300)) }
+    s
+}
+
+test "the search finds chats that are not on the loaded page, and opens them" {
+    let s = many_chats()
+    assert s.chrome.whole.chats.len() == 300 && !s.chrome.whole.reading
+    // The pinned one shows although it is old.
+    assert s.chats.len() == 201 && s.chats[200].id == "c250"
+    s.act(.Navigate(.Search))
+    s.query.set("299 number")
+    let hits = s.hits()
+    assert hits.len() == 1 && hits[0].title == "Chat number 299"
+    s.act(.ChooseResult(0))
+    assert s.active == "c299" && s.title == "Chat number 299"
+    // It stays in the list when the server lists the page again, so its name can change.
+    s.history_page(0)
+    s.listed(Pending { method: "thread/list", value: "${s.list_generation}" },rows(0,200,300))
+    assert s.chat_at("c299").is_some() && s.chat_at("c250").is_some()
+    s.change_chat("c299",.Title,"New name")
+    assert s.title == "New name" && requests(s,"title/set") == 1
+    s.change_chat("c250",.Delete,"")
+    s.query.set("250")
+    assert !s.search_hits().any({ h => h.title == "Chat number 250" })
+}
+
+test "one page needs no second look, and an answer from the folder before doesn't count" {
+    let s = State { link: .Open, root: "/a", projects: ["/a","/b"] }
+    s.history_page(0)
+    s.listed(Pending { method: "thread/list", value: "${s.list_generation}" },rows(0,3,3))
+    assert s.chats.len() == 3 && take_whole(mut s).is_none()
+    let old = many_chats()
+    old.read_whole()
+    let .Some(p) = take_whole(mut old) else { assert false; return }
+    old.act(.Workspace("/b"))
+    old.whole_reply(p,rows(0,200,200))
+    assert old.root == "/b" && old.chrome.whole.chats.is_empty() && old.chats.is_empty()
+    // The other folder's chats are all still found.
+    old.query.set("299")
+    assert old.search_hits().len() == 1
+}
+
+test "known chats come back after a launch, without those of folders that were removed" {
+    let s = many_chats()
+    s.chrome.elsewhere.insert("/b",[Chat { id: "x", title: "Budget", preview: "Numbers", updated: 7, archived: true }])
+    s.chrome.elsewhere.insert("/gone",[Chat { id: "y", title: "Secret" }])
+    s.chrome.elsewhere.insert("",[Chat { id: "z", title: "Loose" }])
+    let body = s.known_body()
+    assert !body.contains("Secret")
+    let next = State { projects: ["/a","/b"] }
+    next.read_known(body)
+    assert next.chrome.elsewhere.len() == 3
+    assert (next.chrome.elsewhere.get_cloned("/a") ?? []).len() == 300
+    let .Some(b) = next.chrome.elsewhere.get_cloned("/b") else { assert false; return }
+    assert b.len() == 1 && b[0].title == "Budget" && b[0].archived && b[0].updated == 7 && b[0].preview == "Numbers"
+    next.query.set("numbers budget")
+    assert next.search_hits().len() == 1
+    // The folder that opens first has its chats before the server answers.
+    next.open_first_project("/a",false)
+    assert next.chats.len() == 300 && next.chrome.elsewhere.get_cloned("/a").is_none()
+    next.act(.KeepProjects)
+    assert !next.known_body().contains("Budget") && !next.known_body().contains("Chat number")
+    let wrong = State { projects: ["/a"] }
+    wrong.read_known("[]")
+    wrong.read_known(r#"{"format":"chats-1","folders":[{"path":"/a","chats":[{"id":""},7]},{"path":3}]}"#)
+    assert wrong.chrome.elsewhere.is_empty()
+}
+
+test "a chat without a project opens from another folder" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = State { home: tmp.path(), link: .Open, root: "/a", projects: ["/a"] }
+        s.chrome.elsewhere.insert("",[Chat { id: "z", title: "Loose" }])
+        s.act(.Chrome(.Elsewhere("","z")))
+        assert s.effects.any({ e => e is .QuickHome })
+        s.effects.clear()
+        s.open_quick_home()
+        assert s.one_off && s.active == "z" && s.title == "Loose" && s.chrome.then_chat == ""
+        s.act(.New)
+        s.act(.Chrome(.Elsewhere("","z")))
+        assert s.active == "z" && !s.effects.any({ e => e is .QuickHome })
+    }
+}
+
+test "Back passes over a chat that was deleted" {
+    let s = State { link: .Open, root: "/a", chats: [Chat { id: "a", title: "A" },Chat { id: "b", title: "B" },Chat { id: "c", title: "C" }] }
+    for id in ["a","b","c"] { s.act(.Select(id.clone())) }
+    s.change_chat("b",.Delete,"")
+    s.act(.Project(.Back))
+    assert s.active == "a"
+    s.act(.Project(.Forward))
+    assert s.active == "c"
+}
+
+test "a copy of a chat that isn't open opens, and stays in the list when one went elsewhere" {
+    for moves in [false,true] {
+        let s = State { link: .Open, root: "/a", chats: [Chat { id: "a", title: "A" },Chat { id: "b", title: "B" }] }
+        s.act(.Select("a"))
+        s.act(.Chrome(.Fork("b")))
+        let asked: Option<Pending> = .None
+        for (_,p) in s.pending.entries_cloned() { if p.method == "thread/fork" { asked = .Some(p.clone()) } }
+        let .Some(p) = asked else { assert false; return }
+        if moves { s.act(.Select("b")) }
+        let row = loose.object([("id",loose.text("copy")),("title",loose.text("Fork of B"))])
+        s.result(p,loose.object([("thread",row)]))
+        assert s.active == (if moves { "b" } else { "copy" }) && s.chat_at("copy").is_some()
+    }
+}

@@ -178,7 +178,7 @@ fn context_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
                 }
             }
         }
-        if first { empty_state(mut v,p,"none","info",("No active context","Usage, plans, subagents, and workflow runs for this chat appear here.")) { mut v => nothing(mut v) } }
+        if first { empty_within(mut v,p,"none","info",("No active context","Usage, plans, subagents, and workflow runs for this chat appear here."),180.0) { mut v => nothing(mut v) } }
     }
 }
 

@@ -107,7 +107,15 @@ fn State.has_banner(s: State) -> bool { s.error != "" || s.info != "" || s.root 
 fn banner(s: State, mut v: ui.View<Msg>, p: Paint) {
     let text = if s.error != "" { shorten(s.error,260) } else if s.info != "" { shorten(s.info,260) }
         else if s.link is .Starting { "Connecting to Cowork…" } else { "Workspace offline" }
-    let style = v.style(ui.Style { bg: .Some(p.panel), radius: if s.screen is .Settings | .Models { 8.0 } else { 0.0 } })
+    if s.screen is .Settings | .Models {
+        let h: Hue = if s.error != "" { .Bad } else if s.info == "" && s.link is .Offline { .Warning } else { .Plain }
+        notice(mut v,p,"banner",h,text) { mut v =>
+            if s.link is .Offline { action(mut v,p,"connect","Reconnect",.Soft,.Reconnect) }
+            if s.link is .Open { action(mut v,p,"dismiss","Dismiss",.Muted,.Dismiss) }
+        }
+        return
+    }
+    let style = v.style(ui.Style { bg: .Some(p.panel) })
     v.row("banner",ui.Box { style, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0,8.0) }) { mut v =>
         let id = label_style(mut v, if s.error == "" { p.dim } else { p.danger },13.0)
         v.text_box("summary",text,.Fill,.Hug,id)
@@ -145,16 +153,24 @@ fn projects(s: State, mut v: ui.View<Msg>, p: Paint) {
         for i in 0..s.projects.len() {
             let path = s.projects[i]
             if path == s.root || !project_path(path) { continue }
-            if shown == 0 { line(mut v,"Recent projects",p.text,16.0,1) }
+            if shown == 0 { spacer(mut v,"recent",4.0); line(mut v,"Recent projects",p.text,16.0,1) }
+            else { hairline(mut v,"line-$i",p) }
             shown += 1
             v.col_ix(i,ui.Box { gap: 4.0 }) { mut v =>
                 v.row("controls",ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                    nav(mut v,p,"project",folder_title(path),false,.Workspace(path.clone()))
+                    let look = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+                    v.row("project",ui.Box { style: look, align: .Center, gap: 12.0, pad: ui.Insets.all(8.0) }) { mut v =>
+                        v.on_click(.Workspace(path.clone()))
+                        tile(mut v,p,"tile","folder")
+                        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+                            caption(mut v,"name",folder_title(path),p.text,14.0,1,true)
+                            caption(mut v,"path",path,p.dim,13.0,0,true)
+                        }
+                    }
                     if s.project_nav.removing != path {
                         action(mut v,p,"remove","Remove",.Muted,.Project(.ReviewRemoval(path.clone())))
                     }
                 }
-                paragraph(mut v,"path",path,p.dim,13.0)
                 if s.project_nav.removing == path {
                     paragraph(mut v,"confirm","Remove from recent projects? The folder, files and chats will stay on disk.",p.dim,13.0)
                     v.row("choices",ui.Box { gap: 6.0 }) { mut v =>
@@ -162,7 +178,6 @@ fn projects(s: State, mut v: ui.View<Msg>, p: Paint) {
                         action(mut v,p,"forget","Remove",.Danger,.Project(.Forget(path.clone())))
                     }
                 }
-                rule(mut v,"after",p)
             }
         }
         if !s.persist_projects { line(mut v,"Recent projects are off.",p.dim,13.0) }

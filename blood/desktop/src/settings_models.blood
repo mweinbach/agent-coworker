@@ -62,8 +62,8 @@ fn models_page(s: State, mut v: ui.View<Msg>, p: Paint) {
 fn connection_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.link == .Open { defaults_notice(s,mut v,p); return }
     if s.root == "" { notice(mut v,p,"offline",.Warning,"Open or add a workspace first to connect AI providers and manage API keys.") { mut v => nothing(mut v) } }
-    else if s.link == .Starting { notice(mut v,p,"offline",.Plain,if s.ready_once { "Reconnecting to the workspace…" } else { "Connecting to the workspace…" }) { mut v => nothing(mut v) } }
-    else { notice(mut v,p,"offline",.Warning,"Couldn’t connect to the workspace.") { mut v => press(mut v,p,"again","","Retry",.Soft,true,.Reconnect) } }
+    // The banner over every page tells about a lost connection.
+    else { return }
     spacer(mut v,"below-offline",20.0)
 }
 

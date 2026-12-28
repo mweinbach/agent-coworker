@@ -31,7 +31,7 @@ priv fn title_ask(id: str, text: str) -> protocol.TurnStartParams {
     protocol.TurnStartParams { thread_id: id.clone(), input: .Text(text.clone()), client_message_id: .None, references: .None, retry: .None, tools: .None }
 }
 
-test "a chat is named once, a better name waits for the end of the turn, and the user's own name stays" {
+test "a chat is named once, a better name can come while the turn runs, and the user's own name stays" {
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-titles")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -45,10 +45,9 @@ test "a chat is named once, a better name waits for the end of the turn, and the
             let first = reserve(home,title_ask(id,"Can you look in the box?"))?
             assert first.record.data.title == "Look in the box" && first.record.data.title_source == .Heuristic
             assert first.naming() is .Some(n) && n.title == "Look in the box" && n.thread == id
-            assert !save_title(home,id,name)?
-            save(home,first,Finished { messages: [], text: "", success: true })?
             if typed { let _ = route(home,.SessionTitleSet(protocol.SessionTitleSetParams { thread_id: id.clone(), title: "Mine" }))? }
-            assert save_title(home,id,name)?
+            assert save_title(home,id,name)? != typed
+            save(home,first,Finished { messages: [], text: "", success: true })?
             let next = reserve(home,title_ask(id,"And in the other one?"))?
             assert next.naming().is_none() && next.record.data.title == if typed { "Mine" } else { "Box contents" }
             save(home,next,Finished { messages: [], text: "", success: true })?

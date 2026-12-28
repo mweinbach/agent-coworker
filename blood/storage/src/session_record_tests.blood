@@ -101,6 +101,28 @@ test "a session comes back as it was saved" {
     }
 }
 
+test "a new name leaves the revision alone, and a save that began before keeps it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-rename")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let mine = SessionTitle { title: "Mine", source: .Manual }
+        assert !db.rename_session("s",mine)?
+        // The first name comes with a save.
+        assert db.save_session(change("s",sample("New")),.None)? == .Some(1)
+        let named = sample("From the message")
+        named.title_source = .Heuristic
+        assert db.save_session(change("s",named),.Some(1))? == .Some(2)
+        assert db.rename_session("s",SessionTitle { title: "Found", source: .Model, model: .Some("small") },.Some(.Heuristic))?
+        assert db.session("s")? is .Some(a) && a.revision == 2 && a.data.title == "Found" && a.data.title_model == .Some("small") && a.data.updated_at == T0
+        assert db.rename_session("s",mine)?
+        assert !db.rename_session("s",SessionTitle { title: "Late", source: .Model },.Some(.Heuristic))?
+        assert db.save_session(change("s",named),.Some(2))? == .Some(3)
+        assert db.session("s")? is .Some(b) && b.data.title == "Mine" && b.data.title_source is .Manual && b.data.title_model is .None
+    }
+}
+
 test "each save adds one event, and only a stale writer is refused" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("storage-revision")?

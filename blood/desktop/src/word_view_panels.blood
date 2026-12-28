@@ -334,7 +334,7 @@ priv fn word_foot(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
         else if d.file.outcome != "" { caption(mut v,"state",d.file.outcome,p.dim,13.0,0,false) }
         action(mut v,p,"save-as","Save As…",.Quiet,.Word(.File(.SaveAs)))
         let label = if is_saving { "Saving…" } else if d.file.copy.is_some() { "Save as new file" } else { "Save" }
-        action(mut v,p,"save",label,if is_saving || !(d.is_dirty() || d.file.copy.is_some()) { .Soft } else { .Primary },.Word(.File(.Save)))
+        if is_saving || !(d.is_dirty() || d.file.copy.is_some()) { action_off(mut v,p,"save",label) } else { action(mut v,p,"save",label,.Primary,.Word(.File(.Save))) }
     }
 }
 

@@ -32,10 +32,10 @@ fn State.stop_opening(mut s: State) {
     s.stop_reloading()
 }
 
-fn opening_card(o: Opening, mut v: ui.View<Msg>, p: Paint) {
+fn opening_card(o: Opening, mut v: ui.View<Msg>, p: Paint, wide: f32) {
     let frame = rising(mut v,p)
     let q = p.on(p.popup)
-    v.row("opening",ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+    v.row("opening",ui.Box { w: .Fixed { pt: wide }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
         symbol(mut v,"icon","info",16.0,hue(q,.Info))
         v.col("words",ui.Box { gap: 2.0 }) { mut v =>
             paragraph(mut v,"title","Opening ${shorten(o.name,120)}",q.text,14.0,1)

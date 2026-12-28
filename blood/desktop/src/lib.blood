@@ -328,6 +328,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     if s.keep_window(mut slot.sh,slot.session.scene) { dirty = true }
     if s.sheet_frame(slot.session.scene,mut slot.sh) { dirty = true }
     if s.sheet.next_focus(slot.session.scene) is .Some(key) { slot.session.scene.input_with(mut s,.Focus { id: key },draw,on_scene); dirty = true }
+    if s.edit_focus(slot.session.scene) is .Some(key) { slot.session.scene.input_with(mut s,.Focus { id: key },draw,on_scene); dirty = true }
     if s.chrome.scale != s.chrome.scale_now {
         s.chrome.scale_now = s.chrome.scale
         // Outside of macOS the window grows and shrinks along with what is in it, so it gets its size back.
@@ -412,6 +413,11 @@ priv fn unix_now() -> u64 needs { std.sys.Clock } { (std.num.max(0,std.time.wall
 
 priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Fs } {
     let dirty = false
+    if s.edit_open() && std.mem.replace(mut s.preview.editing[0].wants_paste,false) {
+        if win.clipboard_read() is .Some(body) { s.act(.Edit(.Pasted(body))) } else { s.info = "There is no text on the clipboard to paste." }
+        s.preview.editing[0].wants_focus = s.preview.editing[0].pane.away
+        dirty = true
+    }
     if s.paste_requested {
         s.paste_requested = false
         if s.pages.typing.name != "" {
@@ -465,6 +471,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .PivotFile { path, source } => { provide { system_fonts.Files } { s.refresh_from_file(path,source) }; dirty = true }
             .WordSaveAs => { s.word_save_as(); dirty = true }
             .WordPicture => { s.word_choose_picture(); dirty = true }
+            .WriteText(file) => { s.write_text(file); dirty = true }
             .WritePdf(file) => { s.write_pdf(file); dirty = true }
             .ProviderProgram(provider) => { s.choose_provider_program(provider); dirty = true }
             .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }
@@ -489,6 +496,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .Reveal(path) => { s.reveal(path); dirty = true }
             .OpenFile(path,sure) => { s.open_outside(path,sure); dirty = true }
             .Trash(path) => { s.trash_file(path); dirty = true }
+            .MakeEntry { path, is_folder } => { s.make_entry(path,is_folder); dirty = true }
             .RenameFile(path,name) => { s.rename_file(path,name); dirty = true }
         }
         if !ok {

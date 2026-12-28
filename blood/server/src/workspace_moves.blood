@@ -29,7 +29,8 @@ fn entry_name(raw: str) -> str fails { WorkspaceError } {
 /// False only when another entry already owns the destination name.
 priv fn claim_name(src: std.os.DirFd, leaf: str, dst: std.os.DirFd, name: str) -> bool needs { WorkspaceIo } fails { WorkspaceError } {
     if std.os.target() is .Windows { fail outside() }
-    if entry_name(leaf)? != leaf || entry_name(name)? != name { fail bad_path() }
+    // The old name can be one that nobody could choose here, such as one with a space at its end.
+    if leaf is "" | "." | ".." || leaf.contains("/") || leaf.contains("\0") || entry_name(name)? != name { fail bad_path() }
     provide { std.mem.Arena } {
         let from = std.ffi.CStr.from_str(leaf) catch { std.Malformed { .. } => fail bad_path() }
         let to = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail bad_path() }
@@ -88,7 +89,7 @@ fn move_entry(ctx: tool_core.Context, raw: str, rename: Option<str>) needs { Wor
     defer std.os.DirFd.close_quiet(move dir)
     let stamp = config.now_iso().replace(":","-").replace(".","-")
     // Bounded even under contention. Truncate only at a character boundary.
-    let suffix = name[0..name.floor_char_boundary(std.num.min(name.len(),216))]
+    let suffix = name[0..name.floor_char_boundary(std.num.min(name.len(),216))].trim().replace("\\","_")
     for n in 0..64 {
         let label = if n == 0 { "$stamp-$suffix" } else { "$stamp-$suffix-$n" }
         if claim_name(parent,name,dir,label)? { return }

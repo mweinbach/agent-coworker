@@ -8,17 +8,30 @@ struct OutputFile {
     offsets: Vec<u64>,
     queue: Vec<u64> = [],
     left: u64 = 2000000,
+    /// The object that is written now, whose numbers its lock needs.
+    number: u64 = 0,
+    generation: u16 = 0,
 }
 
 fn push_name(mut b: std.bytes.Bytes, name: str) {
     b.push_byte('/')
-    for c in std.bytes.of_str(name) {
+    for c in name_bytes(name) {
         if c <= 32 || c >= 127 || c == '#' || c == '%' || c == '(' || c == ')' || c == '<' || c == '>'
             || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' {
             b.push_byte('#')
             b.push_hex(c.to_u64(), 2, .Upper)
         } else { b.push_byte(c) }
     }
+}
+
+/// The bytes of a name in the file, see [[name_word]].
+fn name_bytes(name: str) -> Vec<u8> {
+    if name.is_ascii() { return std.bytes.of_str(name) }
+    let b = std.bytes.Bytes.new()
+    for c in name.chars() {
+        if c > ODD_BYTES + 127 && c <= ODD_BYTES + 255 { b.push_byte((c - ODD_BYTES).to_u8()) } else { b.push_scalar(c) }
+    }
+    b.into_vec()
 }
 
 fn push_hex_string(mut b: std.bytes.Bytes, bytes: [u8]) {
@@ -44,7 +57,8 @@ fn OutputFile.entry(mut f: OutputFile, d: Book, slot: u64, depth: u64) fails { t
         .Name => push_name(mut f.out, o.word),
         .String => {
             if o.bytes.len() * 2 + f.out.len() > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
-            push_hex_string(mut f.out, o.bytes)
+            if f.lock_of(d) is .Some(lock) { push_hex_string(mut f.out, lock.closed(lock.strings, f.number, f.generation, o.bytes)) }
+            else { push_hex_string(mut f.out, o.bytes) }
         },
         .Token => f.out.push_str(o.word),
         .Array => {
@@ -58,6 +72,8 @@ fn OutputFile.entry(mut f: OutputFile, d: Book, slot: u64, depth: u64) fails { t
         .Dict | .Stream => {
             f.out.push_str("<<")
             for (key, value) in o.entries.entries_cloned() {
+                // Rights that Adobe gave the file as it was. Its programs complain about a changed file that still has them.
+                if slot == d.root && key == "Perms" && d.get(value, "DocMDP") == 0 { continue }
                 if key != "Length" || o.kind != .Stream {
                     f.out.push_byte(' ')
                     push_name(mut f.out, key)
@@ -65,7 +81,13 @@ fn OutputFile.entry(mut f: OutputFile, d: Book, slot: u64, depth: u64) fails { t
                     f.entry(d, value, depth + 1)?
                 }
             }
-            if o.kind == .Stream {
+            if o.kind == .Stream && f.lock_of(d) is .Some(lock) && !(lock.shows_metadata && d.tag(slot, "Type") == "Metadata") && !d.has_own_lock(o) {
+                let bytes = lock.closed(lock.streams, f.number, f.generation, o.bytes)
+                if f.out.len() + bytes.len() > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+                f.out.push_str(" /Length ${bytes.len()} >>\nstream\n")
+                f.out.push_bytes(bytes)
+                f.out.push_str("\nendstream")
+            } else if o.kind == .Stream {
                 if f.out.len() + o.bytes.len() > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
                 f.out.push_str(" /Length ${o.bytes.len()} >>\nstream\n")
                 f.out.push_bytes(o.bytes)
@@ -75,6 +97,12 @@ fn OutputFile.entry(mut f: OutputFile, d: Book, slot: u64, depth: u64) fails { t
     }
 }
 
+/// The lock for what is written now. The numbers about the lock are open.
+fn OutputFile.lock_of(f: OutputFile, d: Book) -> Option<Lock> {
+    let .Some(lock) = d.lock.clone() else { return .None }
+    if f.number == 0 || f.number == d.objects[lock.record].number { .None } else { .Some(lock) }
+}
+
 fn Book.write(d: Book) -> Vec<u8> fails { tool_core.Error } {
     if d.root == 0 || d.next_num > 2500000 || d.pages.is_empty() { fail tool_core.error("Cannot save this PDF.") }
     let f = OutputFile { offsets: Vec.filled(d.next_num, 0u64) }
@@ -82,10 +110,13 @@ fn Book.write(d: Book) -> Vec<u8> fails { tool_core.Error } {
     f.out.push_bytes([0xe2, 0xe3, 0xcf, 0xd3, 10])
     f.queue.push(d.root)
     if d.info != 0 { f.queue.push(d.info) }
+    if d.lock is .Some(lock) && d.objects[lock.record].number != 0 { f.queue.push(lock.record) }
     let i: u64 = 0
     while i < f.queue.len() {
         let slot = f.queue[i]
         let n = d.objects[slot].number
+        f.number = n
+        f.generation = d.objects[slot].generation
         if f.offsets[n] < 2 {
             f.offsets[n] = f.out.len()
             f.out.push_str("${d.id(slot)} obj\n")
@@ -111,6 +142,14 @@ fn Book.write(d: Book) -> Vec<u8> fails { tool_core.Error } {
     }
     f.out.push_str("trailer\n<< /Size ${d.next_num} /Root ${d.id(d.root)} R")
     if d.info != 0 { f.out.push_str(" /Info ${d.id(d.info)} R") }
+    if d.lock is .Some(lock) {
+        f.number = 0
+        for (key, slot) in [("Encrypt", lock.record), ("ID", lock.ids)] {
+            if slot == 0 { continue }
+            f.out.push_str(" /$key ")
+            f.entry(d, slot, if key == "ID" { 0 } else { 1 })?
+        }
+    }
     f.out.push_str(" >>\nstartxref\n$start\n%%EOF\n")
     if f.out.len() > INPUT_LIMIT { fail tool_core.error("The edited PDF would exceed 100 MiB.") }
     f.out.into_vec()
@@ -120,10 +159,11 @@ fn Book.contents(mut d: Book, page: u64) -> Vec<u8> fails { tool_core.Error } {
     let at = d.get(page, "Contents")
     if at == 0 || d.objects[at].kind == .Nil { return [] }
     if d.objects[at].kind == .Stream { return d.unpack(at)? }
-    if d.objects[at].kind != .Array { fail tool_core.error("Invalid page contents.") }
+    if d.objects[at].kind != .Array { return [] }
     let b = std.bytes.Bytes.new()
     for i in 0..d.objects[at].values.len() {
         let stream = d.objects[at].values[i]
+        if d.objects[stream].kind != .Stream { continue }
         let data = d.unpack(stream)?
         if b.len() + data.len() >= STREAM_LIMIT { fail tool_core.error(TOO_BIG) }
         b.push_bytes(data)

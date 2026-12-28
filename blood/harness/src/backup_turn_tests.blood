@@ -371,24 +371,26 @@ test "Automatic backup admission fails closed when another durable turn is malfo
             let id = managed_start(home)?
             let other = managed_start(home)?
             backup_policy(home,true)?
-            let db = management_db(home)?
-            defer storage.SessionDb.close(move db)
-            if kind == 4 {
-                let partial = started(other,"unresolved",config.now_iso())?
-                let _ = db.append_journal([partial]) catch { _ => fail busy() }
-            } else {
-                db.write("backup_pending_fixture", |mut tx: bsqlite.Database| {
-                    let ids = [bsqlite.OwnedVal.text(other)]
-                    match kind {
-                        0 => { let _ = tx.exec_params("UPDATE sessions SET has_pending_approval=1 WHERE session_id=?1",ids)? }
-                        1 => { let _ = tx.exec_params("UPDATE session_state SET provider_state_json='{bad' WHERE session_id=?1",ids)? }
-                        2 => { let _ = tx.exec_params("UPDATE session_state SET provider_state_json='{\"harnessTurns\": [{\"status\" : \"inProgress\"}]}' WHERE session_id=?1",ids)? }
-                        3 => { let _ = tx.exec_params("INSERT INTO thread_journal_failures VALUES (?1,1,0,'2026-12-24T00:00:00Z','synthetic')",ids)? }
-                        _ => { let _ = tx.exec_params("UPDATE sessions SET execution_state='unknown' WHERE session_id=?1",ids)? }
-                    }
-                })?
+            {
+                let db = management_db(home)?
+                defer storage.SessionDb.close(move db)
+                if kind == 4 {
+                    let partial = started(other,"unresolved",config.now_iso())?
+                    let _ = db.append_journal([partial]) catch { _ => fail busy() }
+                } else {
+                    db.write("backup_pending_fixture", |mut tx: bsqlite.Database| {
+                        let ids = [bsqlite.OwnedVal.text(other)]
+                        match kind {
+                            0 => { let _ = tx.exec_params("UPDATE sessions SET has_pending_approval=1 WHERE session_id=?1",ids)? }
+                            1 => { let _ = tx.exec_params("UPDATE session_state SET provider_state_json='{bad' WHERE session_id=?1",ids)? }
+                            2 => { let _ = tx.exec_params("UPDATE session_state SET provider_state_json='{\"harnessTurns\": [{\"status\" : \"inProgress\"}]}' WHERE session_id=?1",ids)? }
+                            3 => { let _ = tx.exec_params("INSERT INTO thread_journal_failures VALUES (?1,1,0,'2026-12-24T00:00:00Z','synthetic')",ids)? }
+                            _ => { let _ = tx.exec_params("UPDATE sessions SET execution_state='unknown' WHERE session_id=?1",ids)? }
+                        }
+                    })?
+                }
+                assert (try backup_idle(mut db,home.cwd)).is_err()
             }
-            assert (try backup_idle(mut db,home.cwd)).is_err()
             let j = reserve(home,backup_turn_input(id,"another"))?
             let permit = begin_turn_backup(home,j)
             assert permit.is_none()

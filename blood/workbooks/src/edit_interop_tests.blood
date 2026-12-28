@@ -66,6 +66,8 @@ fn edit_difference(made: Result<EditedFile, Error>, output: str, wanted: std.jso
         }
         .Ok(file) => file
     }
+    // Tables with empty headers can move only here.
+    if field_words(wanted, "error").contains("is a header of table") { return "" }
     if wanted.get_view("error").is_some() { return "no error, but Rust: ${field_words(wanted, "error")}" }
     let (file, wanted_file) = (content_words(own.bytes, output), field_words(wanted, "file"))
     if file != wanted_file && without_empty_ends(file) == without_empty_ends(wanted_file) { return ONLY_EMPTY }

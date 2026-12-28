@@ -8,6 +8,7 @@ priv fn fixture(scratch: str, key: str) -> Request needs { std.sys.Fs } fails { 
     for name in ["cowork-desktop","cowork-server","cowork"] {
         std.sys.write_text(updater.join(bin,"${name}${suffix}"),"inert ${name}")?
     }
+    if suffix != "" { std.sys.write_text(updater.join(bin,VCRUNTIME),"inert runtime")? }
     Request { platform: key.clone(), version: "1.4.0", binaries: bin, destination: updater.join(scratch,"new scratch") }
 }
 
@@ -89,15 +90,19 @@ test "macOS developer identity, icon, updater archive prefix and sibling launch 
         assert_programs(built.programs)?
         let stage = tmp.join("preview")?
         let result = updater.unpack(built.archive,stage,"Cowork.app")?
-        assert result.files == 5 && result.symlinks == 2
+        assert result.files == 6 && result.symlinks == 2
         let app = updater.join(stage,"Cowork.app")
         let paths = discover(app,r.platform)?
         assert_programs(paths)?
         assert paths.desktop == updater.join(app,"Contents/MacOS/Cowork")
         assert paths.server == updater.join(app,"Contents/MacOS/cowork-server")
         assert paths.cli == updater.join(app,"Contents/Helpers/cowork")
+        for program in [paths.desktop.clone(),paths.server.clone(),paths.cli.clone()] {
+            assert config.installed(program) == .Some(config.Installed { version: "1.4.0", target: "darwin-aarch64" })
+        }
         let contents = updater.join(app,"Contents")
         let info = updater.metadata(updater.join(contents,"Info.plist"))?
+        assert std.sys.Fs.stat(updater.join(contents,"Info.plist"))?.mode & 0o444 == 0o444
         assert info.contains("<key>CFBundleExecutable</key><string>Cowork</string>")
         assert info.contains("<string>com.cowork.desktop.blood</string>") && info.contains("<string>1.4.0</string>")
         assert info.contains("<string>icon.icns</string>")
@@ -132,12 +137,14 @@ test "Windows install tree has the three exe siblings at archive root, with an a
             assert built.archive.ends_with("Cowork_1.4.0_${arch}.tar.zst")
             let stage = tmp.join("preview")?
             let stats = updater.unpack(built.archive,stage,"")?
-            assert stats.files == 3 && stats.symlinks == 0 && stats.dirs == 0
+            assert stats.files == 5 && stats.symlinks == 0 && stats.dirs == 0
+            assert updater.metadata(updater.join(stage,VCRUNTIME))? == "inert runtime"
             let paths = discover(stage,r.platform)?
             assert_programs(paths)?
             assert paths.desktop == updater.join(stage,"cowork-desktop.exe")
             assert paths.server == updater.join(stage,"cowork-server.exe")
             assert paths.cli == updater.join(stage,"cowork.exe")
+            assert config.installed(paths.server) == .Some(config.Installed { version: "1.4.0", target: r.platform.clone() })
             let dir = updater.join(r.destination,"assets")
             let fragments = release.fragments_in(dir)?
             assert fragments.len() == 1 && fragments[0].contains("${r.platform}")
@@ -162,8 +169,10 @@ test "Linux AppDir has a discoverable AppRun and sibling programs but is never o
         let paths = discover(app,r.platform)?
         assert_programs(paths)?
         assert paths.desktop == updater.join(app,"usr/bin/cowork-desktop")
+        assert config.installed(updater.join(app,"AppRun")) == .Some(config.Installed { version: "1.4.0", target: "" })
         assert std.sys.Fs.resolve(updater.join(app,"AppRun"))? == std.sys.Fs.resolve(paths.desktop)?
         assert updater.metadata(updater.join(app,"cowork-desktop.desktop"))?.contains("Exec=cowork-desktop")
+        for name in ["cowork-desktop.desktop","usr/bin/cowork-package.json"] { assert std.sys.Fs.stat(updater.join(app,name))?.mode & 0o444 == 0o444 }
         let fragments: Option<Vec<str>> = try release.fragments_in(updater.join(r.destination,"assets"))
         assert fragments.is_none()
     }
@@ -198,6 +207,10 @@ test "explicit creation never adopts existing directories or links and leaves no
         let r = fixture(tmp.path(),"windows-x86_64")?
         assert rejected(Request { destination: "relative", ..r.clone() })
         assert rejected(Request { platform: "windows-../../bin", ..r.clone() })
+        // Without this file the programs start only on a computer that has it from another one.
+        std.sys.Fs.remove(updater.join(r.binaries,VCRUNTIME))?
+        assert rejected(r)
+        std.sys.write_text(updater.join(r.binaries,VCRUNTIME),"inert runtime")?
         for text in ["1.4.0</string>","../1.2.3","1.2","1.2.03","","1.4.5/../../outside"] {
             assert rejected(Request { version: text.clone(), ..r.clone() })
         }
@@ -226,5 +239,63 @@ test "explicit creation never adopts existing directories or links and leaves no
             assert rejected(Request { destination: fresh.clone(), ..r.clone() })
             assert updater.metadata(marker)? == "untouched"
         }
+    }
+}
+
+/// The parts of a Linux program that name its libraries: one loaded segment at 0x1000 with the names and the table.
+priv fn small_elf(library: str, folder: str) -> Vec<u8> {
+    let names = std.bytes.Bytes.new()
+    names.push_str("\u{0}$library\u{0}$folder\u{0}")
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x7FELF\x02\x01\x01\0\0\0\0\0\0\0\0\0")
+    b.push_bytes(Vec.filled(16,0u8))
+    b.push_u64_le(64)
+    b.push_bytes(Vec.filled(14,0u8))
+    b.push_u16_le(56)
+    b.push_u16_le(2)
+    b.push_bytes(Vec.filled(6,0u8))
+    let table: u64 = 64 + 112
+    let text = table + 5*16
+    // kind, offset, address, unused, bytes in the file
+    for (kind,at,n) in [(1u32,0u64,text+names.len()),(2u32,table,80u64)] {
+        b.push_u32_le(kind)
+        b.push_u32_le(4)
+        b.push_u64_le(at)
+        b.push_u64_le(0x1000+at)
+        b.push_u64_le(0)
+        b.push_u64_le(n)
+        b.push_u64_le(n)
+        b.push_u64_le(8)
+    }
+    for (tag,value) in [(1u64,1u64),(5u64,0x1000+text),(10u64,names.len()),(29u64,2+library.len()),(0u64,0u64)] {
+        b.push_u64_le(tag)
+        b.push_u64_le(value)
+    }
+    b.push_bytes(names)
+    b.into_vec()
+}
+
+test "the Linux app brings the drawing library along and looks for it beside itself" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let r = fixture(tmp.path(),"linux-x86_64")?
+        let app = updater.join(r.binaries,"cowork-desktop")
+        std.sys.Fs.write(app,small_elf(WGPU,"/usr/local/lib"))?
+        // Without the library nobody could start it.
+        assert rejected(r)
+        std.sys.write_text(updater.join(r.binaries,WGPU),"inert library")?
+        let built = install(r)?
+        assert updater.metadata(updater.join(built.root,"usr/bin/$WGPU"))? == "inert library"
+        let shipped = std.sys.Fs.read(built.programs.desktop)?
+        assert shipped == small_elf(WGPU,"$$ORIGIN\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}")
+        assert beside_itself(built.programs.desktop)?.is_none()
+        // A program without the library, and one whose folder can't be changed.
+        std.sys.Fs.write(app,small_elf("libc.so.6","/usr/local/lib"))?
+        assert beside_itself(app)?.is_none()
+        std.sys.Fs.write(app,small_elf(WGPU,"/lib"))?
+        let fixed: Option<Option<Patch>> = try beside_itself(app)
+        assert fixed.is_none()
     }
 }

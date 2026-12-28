@@ -390,3 +390,22 @@ test "a new relation doesn't get the id of one that a damaged file has lost" {
     let deck = Package.open(bytes, .Slide)?
     assert deck.add_relation("word/document.xml", "image", .Part("word/b.png"))? == "rId5"
 }
+
+test "a new list of relations has a type" {
+    let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/_rels/.rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/></Types>"
+    let bytes = build_package([("[Content_Types].xml", types), ("_rels/.rels", "<Relationships/>"), ("a.xml", "<a/>"), ("b.xml", "<b/>")])?
+    let p = Package.open(move bytes, .Slide)?
+    let _ = p.add_relation("a.xml", "slide", .Part("b.xml"))?
+    p.copy_relations("a.xml", "b.xml") { _ => .None }?
+    for name in ["_rels/a.xml.rels", "_rels/b.xml.rels"] {
+        assert p.type_of(name)? == .Some("application/vnd.openxmlformats-package.relationships+xml")
+    }
+}
+
+test "old drawings with loose line breaks can be read" {
+    let bytes = build_package([("a.vml", "<xml><div><font>One<br>Two</font></div></xml>"), ("a.xml", "<a>One<br>Two</a>")])?
+    let p = Package.open(move bytes, .Sheet)?
+    assert p.read_xml("a.vml")?.write()?.contains("One<br/>Two")
+    let is_refused = try { let _ = p.read_xml("a.xml")?; false } catch { Error { .. } => true }
+    assert is_refused
+}

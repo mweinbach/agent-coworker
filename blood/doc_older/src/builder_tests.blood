@@ -450,7 +450,10 @@ fn inline_picture(size: Vec<i64>, more: Vec<Vec<u8>>) -> Vec<u8> {
 /// A paragraph of Word 6: bytes with the mark at the end, and changes with codes of one byte.
 struct EarlyPara { text: Vec<u8>, para: Vec<u8> = [], chars: Vec<u8> = [] }
 
-fn word_6(paras: Vec<EarlyPara>) -> Vec<u8> fails { office_files.Error } {
+fn word_6(paras: Vec<EarlyPara>) -> Vec<u8> fails { office_files.Error } { word_6_of(paras, 1)? }
+
+/// The same with this many bytes for each character.
+fn word_6_of(paras: Vec<EarlyPara>, unit: u64) -> Vec<u8> fails { office_files.Error } {
     let main = zeros(0x300)
     let positions: Vec<u64> = [main.len()]
     for p in paras {
@@ -497,7 +500,8 @@ fn word_6(paras: Vec<EarlyPara>) -> Vec<u8> fails { office_files.Error } {
     main.push_bytes(fonts)
     put_bytes(mut main, 0, shorts([0x25dc, 0x0065]))
     put_bytes(mut main, 0x18, longs([0x300, 0x300 + length.to_i64()]))
-    put_long(mut main, 0x34, length)
+    put_long(mut main, 0x34, length / unit)
+    if unit == 2 { put_short(mut main, 0x0a, 0x1000) }
     let file = office_files.CompoundFile.new(.Small)
     file.put("WordDocument", main)?
     file.write()?

@@ -299,6 +299,7 @@ fn AllWindows.follow_alert(mut d: AllWindows, chat: str) needs { drawing_fonts.F
     for s in mut d.small { if chat != "" && s.active == chat && !s.chrome.unseen { s.raise = true; return } }
     d.main.raise = true
     if chat != "" && (d.main.active != chat || d.main.screen != .Chat) && d.main.chat_at(chat).is_some() { d.main.act_outside(.Select(chat.clone())) }
+    else if d.main.chat_at(chat).is_none() && d.followed(chat) is .Some(path) { d.main.act_outside(.Chrome(.Elsewhere(path,chat.clone()))) }
 }
 
 fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(stat) { stat.kind == .Dir } else { false } }

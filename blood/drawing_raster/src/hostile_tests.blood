@@ -234,6 +234,42 @@ test "a list that a TIFF names thousands of times is read once" {
     try_picture(file)
 }
 
+test "a PNG with a mistake in the middle shows the rows before it" {
+    let rows: Vec<u8> = []
+    for y in 0..200u64 {
+        rows.push(0)
+        for x in 0..64u64 { rows.push(((x * 7 + y * 13) % 251).to_u8()) }
+    }
+    // What is damaged: nothing but the checksum, the packed rows, and the number of a filter.
+    for damage in 0..3u64 {
+        if damage == 2 { rows[100 * 65] = 68 }
+        let packed = std.compress.deflate.deflate_zlib_level(rows, 0)
+        if damage == 0 { packed[packed.len() - 1] ^= 1 }
+        // The rows are in one block without packing when there is nothing to gain, so the mistake is a second block of an unknown kind.
+        if damage == 1 {
+            packed.truncate(2 + 5 + 100 * 65)
+            packed[2] = 0
+            packed[3] = 0x64
+            packed[4] = 0x19
+            packed[5] = 255 - packed[3]
+            packed[6] = 255 - packed[4]
+            packed.push_bytes([7, 0, 0, 0, 0, 0, 0, 0])
+        }
+        let file = std.bytes.Bytes.new()
+        file.push_bytes(b"\x89PNG\r\n\x1a\n")
+        let head = std.bytes.Bytes.new()
+        head.push_u32_be(64)
+        head.push_u32_be(200)
+        head.push_bytes([8u8, 0, 0, 0, 0])
+        put_chunk(mut file, b"IHDR", head)
+        put_chunk(mut file, b"IDAT", packed)
+        put_chunk(mut file, b"IEND", b"")
+        let picture = decode(file.view_of())?
+        assert picture.width == 64 && picture.height == 200
+        assert picture.rgba[(98 * 64 + 5) * 4].to_u64() == (5 * 7 + 98 * 13) % 251
+    }
+}
+
 test "a PNG that claims a huge size and has next to no rows is not mended" {
     // Four rows of white. The size is within the limit for pictures.
     let rows: Vec<u8> = []

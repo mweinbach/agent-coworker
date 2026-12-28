@@ -1,0 +1,524 @@
+/// Changes in Word files, PDFs, presentations and text that aren't saved when the app dies. While somebody works, a copy goes to
+/// the disk now and then, see [[RescueNote]]. It goes away as soon as the changes are saved or dropped. What is left at the next
+/// launch is offered again. The file itself is only ever written by saving it, which asks when the file is another one by then.
+///
+/// Files with a password have no copies, as those would be open to read. PDFs keep theirs in the copy.
+namespace desktop
+
+/// How long nothing may change before a copy is made, and how long work can go on without one, in milliseconds.
+priv const RESCUE_QUIET: u64 = 2000
+priv const RESCUE_LONGEST: u64 = 20_000
+/// Text in a field of a PDF becomes a step of undo when a copy is made, so that waits longer.
+priv const RESCUE_TYPED: u64 = 5000
+priv const RESCUE_LOOK: u64 = 500
+/// A copy may take this part of the time at most.
+priv const RESCUE_SHARE: u64 = 20
+priv const RESCUE_RETRY: u64 = 60_000
+/// More files than this get one notice together.
+priv const RESCUE_CARDS: u64 = 3
+
+enum RescueAction { Restore, Discard, PutBack(str), Forget(str) }
+
+/// Something that an earlier run left behind. `is_gone` says that its file isn't there any more.
+struct RescueOffer { note: RescueNote, is_gone: bool = false, told: bool = false }
+
+/// The copy of an open file. A mark is a number for a state of its document.
+struct RescueCopy {
+    key: str,
+    note: RescueNote,
+    /// Whether the disk has a copy, and of which state.
+    is_written: bool = false,
+    copied: Option<u64> = .None,
+    seen: Option<u64> = .None,
+    /// When it changed last, and when it first had something that the copy doesn't have.
+    changed_at: u64 = 0,
+    since: u64 = 0,
+    /// Not before this time, as copies of long files take a while.
+    not_before: u64 = 0,
+    /// When a document of another thread was asked for its copy.
+    asked: Option<u64> = .None,
+    /// Counts the documents that were written, so that a new one never has the name of the one before.
+    number: u64 = 0,
+    /// It came from the disk and the file has just what is in it.
+    is_restored: bool = false,
+}
+
+/// A copy that is being put into the open file.
+struct Rescuing { slot: str, bytes: Option<Vec<u8>> = .None, is_asked: bool = false }
+
+struct Rescue {
+    offers: Vec<RescueOffer> = [],
+    copies: Vec<RescueCopy> = [],
+    rescuing: Option<Rescuing> = .None,
+    todo: Vec<RescueTask> = [],
+    looked: u64 = 0,
+    made: u64 = 0,
+    /// The files in other projects were told about.
+    is_told_away: bool = false,
+    /// The disk took no copy the last time, which was said.
+    failed: bool = false,
+}
+
+/// An open file with changes. `key` stays the same when it gets another name.
+priv struct Unsaved { key: str, path: str, kind: RescueKind, base: str, target: str, mark: u64, is_typed: bool = false }
+
+priv fn mark_of(text: str) -> u64 { std.hash.fnv1a_from(std.hash.FNV_BASIS,std.bytes.of_str(text).view_of()) }
+
+/// A number for how the pages are. Each change gives a page another look.
+fn pages_mark(pages: [pdf_tools.PageInfo]) -> u64 {
+    let all = ""
+    for page in pages { all.push("${page.look} ") }
+    mark_of(all)
+}
+
+// Which files have changes
+
+priv fn WordDoc.unsaved(d: WordDoc) -> Option<Unsaved> {
+    if !d.is_dirty() || d.file.copy == .Some(.Locked) { return .None }
+    let target = if d.file.copy.is_some() { d.file.new_path(1) } else { d.file.path.clone() }
+    .Some(Unsaved { key: "word ${d.id}", path: d.file.path.clone(), kind: .Word, base: d.file.hash.clone(), target, mark: d.session.revision() })
+}
+
+priv fn PdfDoc.unsaved(d: PdfDoc) -> Option<Unsaved> {
+    if !d.is_dirty() { return .None }
+    let typed = d.typed_words()
+    let mark = pages_mark(d.status.pages)
+    .Some(Unsaved { key: "pdf ${d.id}", path: d.path.clone(), kind: .Pdf, base: d.hash.clone(), target: d.path.clone(), mark: if typed == "" { mark } else { mark_of("$mark $typed") }, is_typed: typed != "" })
+}
+
+priv fn Slides.unsaved(d: Slides) -> Option<Unsaved> {
+    if !d.is_dirty() || d.facts.mark == 0 || d.file.had_password { return .None }
+    let more = ""
+    if d.typing is .Some(t) && t.text != t.base { more.push("${t.of.shape} ${t.text}") }
+    if d.notes.text != d.notes.before { more.push("\u{0}${d.notes.text}") }
+    .Some(Unsaved {
+        key: "slides ${d.deck}", path: d.file.path.clone(), kind: .Slides, base: d.file.fingerprint(), target: if d.file.saves_copy() { slides_beside(d.file.path,1,false) } else { d.file.path.clone() },
+        mark: if more == "" { d.facts.mark } else { mark_of("${d.facts.mark} $more") },
+    })
+}
+
+priv fn Document.unsaved(d: Document) -> Option<Unsaved> {
+    if d.editing.is_empty() || !d.editing[0].is_dirty() { return .None }
+    .Some(Unsaved { key: "text ${d.path}", path: d.path.clone(), kind: .Text, base: d.editing[0].hash.clone(), target: d.path.clone(), mark: mark_of(d.editing[0].pane.text) })
+}
+
+/// All open files with changes, whether they show or not.
+priv fn State.unsaved_files(s: State) -> Vec<Unsaved> {
+    let out: Vec<Unsaved> = []
+    if s.word_open() && s.word.doc[0].unsaved() is .Some(f) { out.push(f) }
+    if s.pdf_open() && s.pdf.doc[0].unsaved() is .Some(f) { out.push(f) }
+    if s.slides.unsaved() is .Some(f) { out.push(f) }
+    if s.preview.unsaved() is .Some(f) { out.push(f) }
+    for path in s.word.parked.keys_cloned() { if s.word.parked.get_view(path) is .Some(d) && d.doc.unsaved() is .Some(f) { out.push(f) } }
+    for path in s.pdf.parked.keys_cloned() { if s.pdf.parked.get_view(path) is .Some(d) && d.unsaved() is .Some(f) { out.push(f) } }
+    for path in s.decks.parked.keys_cloned() { if s.decks.parked.get_view(path) is .Some(d) && d.unsaved() is .Some(f) { out.push(f) } }
+    for path in s.chrome.parked.keys_cloned() { if s.chrome.parked.get_view(path) is .Some(d) && d.unsaved() is .Some(f) { out.push(f) } }
+    out
+}
+
+// Making copies
+
+/// What came of asking a file for its bytes.
+priv enum CopyOut { Bytes(Vec<u8>), Asked, Failed }
+
+/// The bytes of an open file with its changes. PDFs and presentations are with other threads, and answer later.
+priv fn State.copy_out(mut s: State, f: Unsaved) -> CopyOut {
+    match f.kind {
+        .Text => {
+            if s.preview.path == f.path && !s.preview.editing.is_empty() { return .Bytes(std.bytes.of_str(s.preview.editing[0].pane.text)) }
+            if s.chrome.parked.get_view(f.path) is .Some(d) && !d.editing.is_empty() { return .Bytes(std.bytes.of_str(d.editing[0].pane.text)) }
+            .Failed
+        }
+        .Word => {
+            if s.word_open() && s.word.doc[0].file.path == f.path { return copy_of(try s.word.doc[0].session.rescue_copy()) }
+            let .Some(d) = s.word.parked.remove(f.path) else { return .Failed }
+            let made = try d.doc.session.rescue_copy()
+            s.word.parked.insert(f.path.clone(),move d)
+            copy_of(move made)
+        }
+        .Pdf => {
+            if s.pdf_open() && s.pdf.doc[0].path == f.path {
+                let id = s.pdf.doc[0].id
+                for ask in s.pdf.doc[0].ask_copy() { s.pdf.jobs.push(PdfJob { doc: id, ask: ask.clone() }) }
+                return .Asked
+            }
+            let .Some(d) = s.pdf.parked.remove(f.path) else { return .Failed }
+            for ask in d.ask_copy() { s.pdf.jobs.push(PdfJob { doc: d.id, ask: ask.clone() }) }
+            s.pdf.parked.insert(f.path.clone(),move d)
+            .Asked
+        }
+        .Slides => {
+            if s.slides.file.path == f.path { return if s.slides.ask_copy(last_name(f.target),f.mark) { .Asked } else { .Failed } }
+            let .Some(d) = s.decks.parked.remove(f.path) else { return .Failed }
+            let asked = d.ask_copy(last_name(f.target),f.mark)
+            s.decks.parked.insert(f.path.clone(),move d)
+            if asked { .Asked } else { .Failed }
+        }
+    }
+}
+
+priv fn copy_of(move made: Result<Vec<u8>,doc_session.Error>) -> CopyOut { match move made { .Ok(bytes) => .Bytes(move bytes), .Err(_) => .Failed } }
+
+/// The answer of another thread, once it is there. The state is the one that the bytes have.
+priv fn State.copy_in_hand(mut s: State, f: Unsaved) -> Option<(Option<Vec<u8>>,u64)> {
+    match f.kind {
+        .Pdf => {
+            if s.pdf_open() && s.pdf.doc[0].path == f.path { return std.mem.take(mut s.pdf.doc[0].copy) }
+            let .Some(d) = s.pdf.parked.remove(f.path) else { return .None }
+            let got = std.mem.take(mut d.copy)
+            s.pdf.parked.insert(f.path.clone(),move d)
+            got
+        }
+        .Slides => {
+            if s.slides.file.path == f.path { return std.mem.take(mut s.slides.copy) }
+            let .Some(d) = s.decks.parked.remove(f.path) else { return .None }
+            let got = std.mem.take(mut d.copy)
+            s.decks.parked.insert(f.path.clone(),move d)
+            got
+        }
+        _ => .None
+    }
+}
+
+/// Notes a new document for the disk.
+priv fn RescueCopy.write(mut c: RescueCopy, move bytes: Vec<u8>, mark: u64, now: u64) -> RescueTask {
+    let old = c.note.body.clone()
+    c.number += 1
+    c.note.body = "${c.note.slot}.${c.number}.copy"
+    c.note.at = now
+    c.is_written = true
+    c.copied = .Some(mark)
+    c.since = 0
+    .Keep { note: c.note.clone(), bytes: move bytes, old }
+}
+
+/// Makes the copies that are due, and drops those that nobody needs. `ms` never goes back.
+fn State.tend_rescue(mut s: State, ms: u64) -> bool needs { std.sys.Clock } {
+    if ms < s.rescue.looked+RESCUE_LOOK { return false }
+    s.rescue.looked = ms
+    if !s.persist_projects {
+        for c in s.rescue.copies { if c.is_written { s.rescue.todo.push(.Forget(c.note.clone())) } }
+        for o in s.rescue.offers.clone() { s.rescue.todo.push(.Forget(o.note.clone())); s.close_toast("rescue ${o.note.slot}") }
+        s.rescue.copies.clear()
+        s.rescue.offers.clear()
+        s.close_toast("rescue all")
+        s.close_toast("rescue away")
+        return false
+    }
+    let dirty = s.go_on_rescuing()
+    let files = s.unsaved_files()
+    let before = std.mem.take(mut s.rescue.copies)
+    let kept: Vec<RescueCopy> = []
+    for c in move before {
+        if files.any({ f => f.key == c.key }) { kept.push(move c) } else if c.is_written { s.rescue.todo.push(.Forget(c.note.clone())) }
+    }
+    for f in files {
+        let at = kept.find_index({ c => c.key == f.key }) ?? kept.len()
+        if at == kept.len() {
+            s.rescue.made += 1
+            let slot = "${s.launch[..std.num.min(s.launch.len(),16)]}-${s.chrome.window}-${s.rescue.made}"
+            kept.push(RescueCopy { key: f.key.clone(), note: RescueNote { slot, path: f.path.clone(), root: s.root.clone(), kind: f.kind, base: f.base.clone(), target: f.target.clone() } })
+        }
+        let .Ok(c) = try kept.remove(at) else { continue }
+        s.look_after_copy(mut c,f,ms)
+        kept.push(move c)
+    }
+    s.rescue.copies = move kept
+    if s.tell_rescue() { dirty = true }
+    dirty
+}
+
+priv fn State.look_after_copy(mut s: State, mut c: RescueCopy, f: Unsaved, ms: u64) needs { std.sys.Clock } {
+    if c.note.path != f.path || c.note.base != f.base || c.note.target != f.target {
+        c.note.path = f.path.clone()
+        c.note.base = f.base.clone()
+        c.note.target = f.target.clone()
+        if c.is_written { s.rescue.todo.push(.Move(c.note.clone())) }
+    }
+    if c.seen != .Some(f.mark) { c.seen = .Some(f.mark); c.changed_at = ms }
+    // A restored copy is the one that the disk has already.
+    if c.is_restored { c.is_restored = false; c.copied = .Some(f.mark) }
+    if c.asked is .Some(began) {
+        if s.copy_in_hand(f) is .Some((bytes,state)) {
+            c.asked = .None
+            c.not_before = ms+std.num.min((ms-began)*RESCUE_SHARE,600_000)
+            match move bytes { .Some(own) => s.rescue.todo.push(c.write(move own,state,s.chrome.now)), .None => c.not_before = ms+RESCUE_RETRY }
+        } else if ms-began > RESCUE_RETRY { c.asked = .None }
+        return
+    }
+    if c.copied == .Some(f.mark) { c.since = 0; return }
+    if c.since == 0 { c.since = ms }
+    let quiet = if f.is_typed { RESCUE_TYPED } else { RESCUE_QUIET }
+    if (ms-c.changed_at < quiet && ms-c.since < RESCUE_LONGEST) || ms < c.not_before { return }
+    let began = std.sys.Clock.now()
+    match s.copy_out(f) {
+        .Bytes(bytes) => {
+            c.not_before = ms+std.num.min((std.sys.Clock.now()-began)/1_000_000*RESCUE_SHARE,600_000)
+            s.rescue.todo.push(c.write(move bytes,f.mark,s.chrome.now))
+        }
+        .Asked => c.asked = .Some(ms)
+        .Failed => c.not_before = ms+RESCUE_RETRY
+    }
+}
+
+/// The user closes the app and doesn't want the changes. A forced quit never gets here, so that its copies stay.
+fn State.drop_rescue(mut s: State, tasks: std.sync.Channel<RescueTask>) {
+    for c in s.rescue.copies { if c.is_written { let _ = tasks.send(.Forget(c.note.clone())) } }
+    s.rescue.copies.clear()
+}
+
+/// The answer of the disk.
+fn State.hear_rescue(mut s: State, move news: RescueNews) {
+    match move news {
+        .Kept { slot, ok } => {
+            if ok { s.rescue.failed = false; return }
+            for c in mut s.rescue.copies { if c.note.slot == slot { c.copied = .None; c.not_before = s.rescue.looked+RESCUE_RETRY } }
+            if s.rescue.failed { return }
+            s.rescue.failed = true
+            s.error = "Cowork can't write to ${s.home}, so changes that you haven't saved would be lost in a crash. Save your files, and check that the disk isn't full."
+        }
+        .Read { slot, bytes } => {
+            let .Some(at) = std.mem.take(mut s.rescue.rescuing) else { return }
+            if at.slot != slot { s.rescue.rescuing = .Some(move at); return }
+            if bytes.is_none() { s.error = "The copy of these changes is damaged, so it can't be restored."; return }
+            at.bytes = move bytes
+            s.rescue.rescuing = .Some(move at)
+        }
+        .PutBack { slot, problem } => {
+            let .Some(i) = s.offer_at(slot) else { return }
+            if problem != "" { s.error = problem; return }
+            let path = s.rescue.offers[i].note.target.clone()
+            s.forget_offer(slot)
+            s.reread_files()
+            s.open_file(path)
+        }
+    }
+}
+
+// Offering them again
+
+/// Reads what the last run left behind.
+fn State.recall_rescue(mut s: State) needs { std.sys.Fs } {
+    if s.home == "" { return }
+    for note in rescued_notes(s.home) {
+        let is_gone = (try std.sys.Fs.lstat(note.path)).is_err()
+        s.rescue.offers.push(RescueOffer { note: note.clone(), is_gone })
+    }
+}
+
+priv fn State.offer_at(s: State, slot: str) -> Option<u64> { s.rescue.offers.find_index({ o => o.note.slot == slot }) }
+
+priv fn State.forget_offer(mut s: State, slot: str) {
+    let .Some(i) = s.offer_at(slot) else { return }
+    let offer = s.rescue.offers.remove(i) catch { NotFound => return }
+    s.rescue.todo.push(.Forget(offer.note.clone()))
+    s.told_of(slot)
+}
+
+/// The changes that wait for the file on the screen, once that can take them. The newest come first.
+fn State.offer_here(s: State) -> Option<u64> {
+    let path = s.open_path()
+    if path == "" || s.rescue.offers.is_empty() { return .None }
+    for i in 0..s.rescue.offers.len() {
+        let n: view RescueNote = s.rescue.offers[i].note
+        if n.path != path && n.target != path { continue }
+        let fits = match n.kind {
+            .Word => s.word_open()
+            .Pdf => s.pdf_open() && s.pdf.doc[0].lock.is_none() && !s.pdf.doc[0].status.is_signed
+            .Slides => s.slides.is_open() && s.slides.facts.mark != 0 && !s.slides.file.loading
+            .Text => !s.slides.is_open() && s.can_edit_text()
+        }
+        if fits { return .Some(i) }
+    }
+    .None
+}
+
+/// Says once in which files changes are left. That stays until somebody closes it.
+priv fn State.tell_rescue(mut s: State) -> bool {
+    if s.mode != .Main || s.link != .Open || s.root == "" || s.choosing_first_project || s.rescue.offers.is_empty() { return false }
+    // The file says it itself while it is open.
+    if s.offer_here() is .Some(i) { let slot = s.rescue.offers[i].note.slot.clone(); s.rescue.offers[i].told = true; s.close_toast("rescue $slot") }
+    let (here,away): (Vec<u64>,Vec<str>) = ([],[])
+    for i in 0..s.rescue.offers.len() {
+        let o: view RescueOffer = s.rescue.offers[i]
+        if o.told { continue }
+        if o.note.root == s.root { here.push(i) } else if !s.rescue.is_told_away { away.push(last_name(o.note.path)) }
+    }
+    let said = !here.is_empty() || !away.is_empty()
+    if !here.is_empty() && here.len() <= RESCUE_CARDS {
+        for i in here {
+            let n = s.rescue.offers[i].note.clone()
+            let is_gone = s.rescue.offers[i].is_gone
+            let name = last_name(n.path)
+            s.stay_toast(Toast {
+                key: "rescue ${n.slot}", title: "$name has unsaved changes", tone: .Warning,
+                about: if is_gone { "Cowork closed before they were saved, and the file was moved or deleted since." } else { "Cowork closed before they were saved, ${s.rescue_time(n.at)}." },
+                offers: if is_gone { [("Discard",.Rescue(.Forget(n.slot.clone()))),("Put it back",.Rescue(.PutBack(n.slot.clone())))] } else { [("Open",.ViewFile(n.path.clone()))] },
+            })
+        }
+    } else if !here.is_empty() { s.tell_many() }
+    for i in here { s.rescue.offers[i].told = true }
+    if !away.is_empty() {
+        s.rescue.is_told_away = true
+        s.stay_toast(Toast { key: "rescue away", title: "Unsaved changes in another project", tone: .Warning, about: "Cowork closed before they were saved. Open that project to get them back: ${few_names(away)}." })
+    }
+    said
+}
+
+/// One notice for many files, which gets shorter with each that is open again.
+priv fn State.tell_many(mut s: State) {
+    let names = [last_name(o.note.path) for o in s.rescue.offers if o.note.root == s.root]
+    if names.is_empty() { s.close_toast("rescue all"); return }
+    s.stay_toast(Toast { key: "rescue all", title: if names.len() == 1 { "${names[0]} has unsaved changes" } else { "${names.len()} files have unsaved changes" }, tone: .Warning,
+        about: if names.len() == 1 { "Cowork closed before they were saved. Open the file to get them back." } else { "Cowork closed before they were saved. Open them to get the changes back: ${few_names(names)}." } })
+}
+
+/// An offer was answered, so its notice goes.
+priv fn State.told_of(mut s: State, slot: str) {
+    s.close_toast("rescue $slot")
+    if s.chrome.toasts.any({ t => t.key == "rescue all" }) { s.tell_many() }
+}
+
+priv fn few_names(all: [str]) -> str {
+    let some = std.text.join([all[i].clone() for i in 0..std.num.min(all.len,4)],", ")
+    if all.len > 4 { "$some and ${all.len-4} more" } else { some }
+}
+
+/// A notice that is too important to miss, so it stays until it is closed.
+fn State.stay_toast(mut s: State, move t: Toast) {
+    s.toast(move t)
+    s.chrome.toasts[s.chrome.toasts.len()-1].until = std.u64.MAX
+}
+
+/// Such as `today at 14:32`.
+priv fn State.rescue_time(s: State, at: u64) -> str {
+    let day = (at.to_i64()+s.pages.zone)/86400
+    let name = day_name(day,(s.chrome.now.to_i64()+s.pages.zone)/86400)
+    let t = (at.to_i64()+s.pages.zone)-day*86400
+    let minute = t/60%60
+    "${if name is "Today" | "Yesterday" { name.lower() } else { name }} at ${t/3600}:${if minute < 10 { "0" } else { "" }}$minute"
+}
+
+fn State.rescue_action(mut s: State, move a: RescueAction) {
+    match move a {
+        .PutBack(slot) => if s.offer_at(slot) is .Some(i) { s.rescue.todo.push(.PutBack(s.rescue.offers[i].note.clone())) }
+        .Forget(slot) => s.forget_offer(slot)
+        .Discard => if s.rescue.rescuing.is_none() && s.offer_here() is .Some(i) { let slot = s.rescue.offers[i].note.slot.clone(); s.forget_offer(slot) }
+        .Restore => {
+            if s.rescue.rescuing.is_some() { return }
+            let .Some(i) = s.offer_here() else { return }
+            if s.rescue.offers[i].note.kind == .Pdf && s.pdf.doc[0].is_dirty() { s.error = "This PDF has new changes. Save or undo them first, then restore the older ones."; return }
+            s.rescue.rescuing = .Some(Rescuing { slot: s.rescue.offers[i].note.slot.clone() })
+            s.rescue.todo.push(.Read(s.rescue.offers[i].note.clone()))
+        }
+    }
+}
+
+/// Puts a copy that was read into the open file, as soon as that has time, and waits for it to be there.
+priv fn State.go_on_rescuing(mut s: State) -> bool {
+    let .Some(at) = std.mem.take(mut s.rescue.rescuing) else { return false }
+    let here = s.offer_here()
+    // The file was closed, or another one shows. The offer stays.
+    if !(here is .Some(i) && s.rescue.offers[i].note.slot == at.slot) { return true }
+    let note = s.rescue.offers[here ?? 0].note.clone()
+    if !at.is_asked {
+        if at.bytes.is_none() || s.is_saving() || s.word_busy() || (s.slides.is_open() && s.slides.waiting > 0) { s.rescue.rescuing = .Some(move at); return false }
+        let bytes = std.mem.take(mut at.bytes) ?? []
+        at.is_asked = true
+        match note.kind {
+            .Word => s.recover_word(move bytes)
+            .Pdf => { let id = s.pdf.doc[0].id; s.pdf.doc[0].recovered = .None; s.pdf.doc[0].is_recovering = true; s.pdf.jobs.push(PdfJob { doc: id, ask: .Recover { bytes: move bytes } }) }
+            .Slides => s.slides.recover(move bytes)
+            .Text => s.recover_text(std.text.from_utf8(bytes) ?? "",note.base)
+        }
+        if note.kind == .Text { s.rescued(note); return true }
+        s.rescue.rescuing = .Some(move at)
+        return true
+    }
+    let came = match note.kind {
+        .Word => std.mem.take(mut s.word.file.recovered) ?? if s.word.file.asked is .Some((_,why)) && why == .Recover { s.rescue.rescuing = .Some(move at); return false } else { false }
+        .Pdf => std.mem.take(mut s.pdf.doc[0].recovered) ?? if s.pdf.doc[0].is_recovering { s.rescue.rescuing = .Some(move at); return false } else { false }
+        .Slides => std.mem.take(mut s.slides.recovered) ?? if s.slides.is_recovering { s.rescue.rescuing = .Some(move at); return false } else { false }
+        .Text => true
+    }
+    if !came {
+        if s.error == "" { s.error = "Could not restore these changes. They are still kept, so you can try again." }
+        return true
+    }
+    s.rescued(note)
+    true
+}
+
+/// The open file has the changes now, unsaved. The copy on the disk goes on as that of this file. When the file is another one than
+/// the changes were made in, saving has to ask.
+priv fn State.rescued(mut s: State, note: RescueNote) {
+    match note.kind {
+        .Word => if note.base != "" && note.base != s.word.doc[0].file.hash && s.word.doc[0].file.copy.is_none() {
+            s.word.doc[0].file.hash = note.base.clone()
+            s.word.doc[0].file.version = .None
+            s.word.file.is_stale = true
+            s.word.file.error = RESCUED_OVER
+        }
+        .Pdf => if note.base != "" && note.base != s.pdf.doc[0].hash {
+            s.pdf.doc[0].hash = note.base.clone()
+            s.pdf.doc[0].is_stale = true
+        }
+        .Slides => if note.base != "" && s.slides.file.version.is_some() && note.base != s.slides.file.fingerprint() {
+            s.slides.file.expect(note.base)
+            s.slides.file.newer = true
+        }
+        // It did this itself.
+        .Text => {}
+    }
+    if s.offer_at(note.slot) is .Some(i) { let _ = s.rescue.offers.remove(i) catch { NotFound => return } }
+    s.told_of(note.slot)
+    for f in s.unsaved_files() {
+        if f.path != s.open_path() { continue }
+        for i in 0..s.rescue.copies.len() {
+            if s.rescue.copies[i].key != f.key { continue }
+            let .Ok(old) = try s.rescue.copies.remove(i) else { break }
+            if old.is_written { s.rescue.todo.push(.Forget(old.note.clone())) }
+            break
+        }
+        s.rescue.copies.push(RescueCopy { key: f.key.clone(), note: note.clone(), is_written: true, number: note.number(), is_restored: true })
+        return
+    }
+    // The file has them already.
+    s.rescue.todo.push(.Forget(note.clone()))
+}
+
+const RESCUED_OVER: str = "This file changed on disk after these changes were made. Reload to see the other version, or overwrite it with yours."
+
+/// What stands above the open file while changes wait for it.
+fn rescue_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(i) = s.offer_here() else { return }
+    let n: view RescueNote = s.rescue.offers[i].note
+    let now = match n.kind {
+        .Word => s.word.doc[0].file.hash.clone()
+        .Pdf => s.pdf.doc[0].hash.clone()
+        .Slides => s.slides.file.fingerprint()
+        .Text => s.text_hash()
+    }
+    let words = "You have changes from ${s.rescue_time(n.at)} that were not saved when Cowork closed."
+    if n.base != "" && now != "" && now != n.base { words.push(" The file was changed since. Saving asks before it replaces the newer version.") }
+    note_box(mut v,p,"rescue",words) { mut v =>
+        if s.rescue.rescuing.is_some() { caption(mut v,"busy","Restoring…",p.on(p.soft).dim,13.0,0,false) }
+        else {
+            action(mut v,p,"restore","Restore changes",.Primary,.Rescue(.Restore))
+            action(mut v,p,"discard","Discard",.Danger,.Rescue(.Discard))
+        }
+    }
+    hairline(mut v,"under-rescue",p)
+}
+
+/// Hands the tasks to the disk, and takes its answers. Only the main window has files. True if the screen changed.
+fn State.rescue_turn(mut s: State, ms: u64, tasks: std.sync.Channel<RescueTask>, news: std.sync.Channel<RescueNews>) -> bool needs { std.sys.Clock } {
+    let dirty = s.tend_rescue(ms)
+    for task in move std.mem.take(mut s.rescue.todo) { let _ = tasks.send(move task) }
+    for _ in 0..16 {
+        let .Ok(what) = news.try_recv() else { break }
+        s.hear_rescue(move what)
+        dirty = true
+    }
+    dirty
+}

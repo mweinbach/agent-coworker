@@ -62,6 +62,12 @@ pub struct PictureFill {
     pub opacity: f64,
 }
 
+/// A picture as it is, over the whole shape.
+pub fn PictureFill.whole(move part: str) -> PictureFill {
+    let all = drawing.Rect.new(0.0, 0.0, 1.0, 1.0)
+    PictureFill { part, changes: [], source: all, target: all, tile: .None, opacity: 1.0 }
+}
+
 /// What fills a shape, a line or a letter.
 @derive(Eq, Show)
 pub enum Paint {

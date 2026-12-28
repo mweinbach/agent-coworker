@@ -72,6 +72,8 @@ pub enum Backend {
     Seatbelt,
     /// `bwrap` of Linux.
     Bubblewrap { program: str },
+    /// The process security environment of Windows 11.
+    Windows,
 }
 
 /// Its name in results and in the command's environment.
@@ -80,6 +82,7 @@ pub fn Backend.word(b: Backend) -> str {
         .Missing { .. } => "none",
         .Seatbelt => "macos-seatbelt",
         .Bubblewrap { .. } => "linux-bwrap",
+        .Windows => "windows-sandbox",
     }
 }
 

@@ -25,9 +25,13 @@ struct Args {
     mobile_port: u16 = 0,
     rotate_mobile: bool = false,
     relay: Option<mobile_relay.Owner> = .None,
+    /// The `.cowork` folder of another Cowork, whose chats, settings and keys are copied before we serve.
+    bring_from: str = "",
+    /// Where chats without a project go then.
+    bring_chats: str = "",
 }
 
-priv const USAGE: str = "usage: cowork-server --dir WORKSPACE [--host 127.0.0.1|0.0.0.0] [--port N] [--json] [--yolo] [--allow-workspace DIR] [--allow-workspace-container DIR] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_EXECUTABLE] [--allow-provider-settings] [--allow-downloads] [--enable-tools] [--memory off|review|auto] [--enable-mcp] [--mobile-h3 [--mobile-h3-host ADDRESS] [--mobile-h3-port N] [--mobile-h3-rotate-tls] [--mobile-relay ORIGIN --mobile-relay-name NAME --mobile-relay-host HOST]]"
+priv const USAGE: str = "usage: cowork-server --dir WORKSPACE [--host 127.0.0.1|0.0.0.0] [--port N] [--json] [--yolo] [--allow-workspace DIR] [--allow-workspace-container DIR] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_EXECUTABLE] [--allow-provider-settings] [--allow-downloads] [--enable-tools] [--memory off|review|auto] [--enable-mcp] [--bring-from OTHER_COWORK_DIR --bring-chats DIR] [--mobile-h3 [--mobile-h3-host ADDRESS] [--mobile-h3-port N] [--mobile-h3-rotate-tls] [--mobile-relay ORIGIN --mobile-relay-name NAME --mobile-relay-host HOST]]"
 
 /// The supervisor chooses these grants. A request cannot supply a flag or increase permissions.
 fn options(args: [str]) -> Option<Args> {
@@ -93,6 +97,8 @@ fn options(args: [str]) -> Option<Args> {
         if value.trim().is_empty() { return .None }
         match flag {
             "--dir" => parsed.cwd = value.clone()
+            "--bring-from" => { if !std.path.is_abs_in(std.path.host_flavor(),value) { return .None }; parsed.bring_from = value.clone() }
+            "--bring-chats" => { if !std.path.is_abs_in(std.path.host_flavor(),value) { return .None }; parsed.bring_chats = value.clone() }
             "--host" => parsed.host = browser_bind(value) ?? return .None
             "--mobile-relay" => origin = value.clone()
             "--mobile-relay-name" => tunnel = value.clone()
@@ -124,7 +130,7 @@ fn options(args: [str]) -> Option<Args> {
         }
     }
     for id in parsed.programs.keys_view() { if !parsed.providers.contains(id) { return .None } }
-    if parsed.cwd == "" { return .None }
+    if parsed.cwd == "" || (parsed.bring_from == "") != (parsed.bring_chats == "") { return .None }
     if !parsed.mobile && (parsed.rotate_mobile || seen.contains("--mobile-h3-host") || seen.contains("--mobile-h3-port")) { return .None }
     if origin != "" || tunnel != "" || public_name != "" {
         if !parsed.mobile || parsed.rotate_mobile || seen.contains("--mobile-h3-host") || seen.contains("--mobile-h3-port") {
@@ -154,7 +160,7 @@ pub fn main() -> u8 {
 pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
     std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, MoveSys } {
     if argv.len == 1 && argv[0] is "-h" | "--help" | "help" { std.sys.Stdio.write_out("$USAGE\n") ?? return 1; return 0 }
-    if argv.len == 1 && argv[0] is "-V" | "--version" { std.sys.Stdio.write_out("cowork-server (Blood)\n") ?? return 1; return 0 }
+    if argv.len == 1 && argv[0] is "-V" | "--version" { std.sys.Stdio.write_out("cowork-server ${own_version()}\n") ?? return 1; return 0 }
     let .Some(args) = options(argv) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
@@ -177,7 +183,9 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     }
     let base = config.canonicalize_physical(raw_base)
     let .Some(roots) = launch_roots(args, base) else {
-        std.sys.Stdio.eprintln("Use existing workspace folders and a separate development home.")
+        std.sys.Stdio.eprintln(if config.is_inside(config.canonicalize(args.cwd),base) {
+            "Cowork keeps its own data in this folder, so it can't work here. Go to a project folder, or name one with --dir."
+        } else { "Use existing workspace folders and a separate development home." })
         return 2
     }
     let token = env.get("COWORK_BROWSER_ACCESS_TOKEN") ?? ""
@@ -195,7 +203,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         std.sys.Stdio.eprintln("The data folder ${dirs.root} is a link to another place. Put a real folder there.")
         return 2
     }
-    let version = env.get("COWORK_VERSION") ?? "0.1.0"
+    let version = env.get("COWORK_VERSION") ?? own_version()
     let home = harness.Home { endpoint: local_endpoint(env.get("OPENAI_BASE_URL")), sandboxed_writes: args.yolo, root: dirs.root.clone(), cwd: workspace.clone(), provider: .Openai, model: "gpt-5.4" }
     let spelling = config.absolute(args.cwd)
     if spelling != workspace { home.launch_path = .Some(spelling.clone()) }
@@ -244,6 +252,14 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let restored = harness.finish_cut_off_restores(home)
     if restored != "" { news = if news == "" { move restored } else { "$news\n$restored" } }
     if news != "" { std.sys.Stdio.eprintln(news) }
+    // Only now is this the one server of this home, and a damaged store was repaired and told about. It serves whatever comes of it, and the report says what went wrong.
+    if args.bring_from != "" {
+        let told = match try bring_over.bring(bring_over.Order { from: args.bring_from.clone(), to: home.root.clone(), chats: args.bring_chats.clone() }) {
+            .Ok(report) => report.json()
+            .Err(refused) => loose.object([("type",loose.text("brought_over")),("error",loose.text(refused.message))]).encode()
+        }
+        std.sys.Stdio.write_out("$told\n") ?? return 1
+    }
     let unclosed = harness.recover(home) catch { _ => { std.sys.Stdio.eprintln(harness.trouble(home) ?? "Could not read the saved chats."); return 1 } }
     unclosed += harness.recover_children(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved agents."); return 1 } }
     if unclosed != 0 { std.sys.Stdio.eprintln("Could not close the last turn of ${unclosed} saved chats.") }
@@ -282,6 +298,8 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         }
     }
 }
+
+fn own_version() -> str needs { std.sys.Fs, std.sys.Process } { config.installed_version(std.sys.Process.self_path() ?? "") }
 
 /// A developer can point an isolated workspace at a local Responses process. Accept a numeric
 /// port on the exact loopback address only. No userinfo, alternate host syntax or query allowed.

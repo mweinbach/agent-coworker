@@ -226,7 +226,9 @@ fn Package.parse(p: Package, at: u64, move text: str) -> Xml fails { Error } {
     // Lists of relations and types have the same names in every file, and the local ones are easiest.
     let is_list = p.parts[at].name.ends_with(".rels") || p.parts[at].name == CONTENT_TYPES
     let dialect: Dialect = if is_list { .Sheet } else { p.dialect }
-    Xml.parse(move text, dialect) catch { Error { message } => fail error("${p.parts[at].name}: $message") }
+    // Excel writes the notes of controls as it would for a web page, and reads them so.
+    let is_loose = p.parts[at].name.ends_with(".vml") && text.contains("<br>") && !text.contains("</br>")
+    Xml.parse(if is_loose { text.replace("<br>", "<br/>") } else { text }, dialect) catch { Error { message } => fail error("${p.parts[at].name}: $message") }
 }
 
 /// The place of a part's tree in [[Package.trees]]. A part has one tree, so changes that others made to it are there.

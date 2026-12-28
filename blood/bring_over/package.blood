@@ -1,0 +1,14 @@
+/// Brings the chats, settings and saved keys of another Cowork home into this one, for people who come from the Rust app.
+Package {
+    name: "bring_over"
+    src: "src"
+    caps: [.Clock, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "loose" }
+        Dep { name: "protocol" }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
+    ]
+    test_deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+    test_caps: [.Env]
+}

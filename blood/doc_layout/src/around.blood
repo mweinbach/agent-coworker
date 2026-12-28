@@ -55,7 +55,7 @@ fn side_named(name: str) -> TextSide {
 
 /// How text goes around an object, by what the file says.
 fn around_of(x: office_files.Xml, object: doc_files.Object, anchor: doc_files.Anchor) -> Around {
-    if old_shape(x, object.node) is .Some(shape) { return around_old(x, shape) }
+    if doc_files.old_frame(x, object.node) is .Some(shape) { return around_old(x, shape) }
     let out = Around { wrap: anchor.wrap, distance: anchor.distance }
     let .Some(frame) = x.child(object.node, "wp:anchor") else { return out }
     for (tag, has_outline) in [("wp:wrapSquare", false), ("wp:wrapTight", true), ("wp:wrapThrough", true)] {

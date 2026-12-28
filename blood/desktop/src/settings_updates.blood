@@ -34,7 +34,7 @@ fn updates_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     setting(mut v,p,"version",Setting { title: version, about: if state.packaged { "Packaged desktop build" } else { "Development build" }, first: true }) { mut v => badge(mut v,p,"state",word,h) }
     let detail = if (state.available_version ?? state.version ?? "") != "" { "Latest detected version: v${state.available_version ?? state.version ?? ""}" }
         else if off && !state.packaged { "This is a development build, so in-app update checks are disabled." }
-        else if off { "Automatic in-app updates are unavailable for this build." }
+        else if off { "This copy can’t update itself. To get a newer version, quit Cowork and put the new one in its place. Your chats, settings and keys stay." }
         else { "Choose a signed release file to see what it holds. Checking never downloads or installs an app." }
     setting(mut v,p,"status",Setting { title: "Release status", about: detail }) { mut v => caption(mut v,"pending",if off { "Unavailable" } else { "No pending restart" },p.dim,14.0,0,false) }
     section_header(mut v,p,"notes","Release notes","",28.0) { mut v => press(mut v,p,"open","external-link","View online",.Soft,true,.OpenUrl(updater.RELEASE_NOTES_URL)) }

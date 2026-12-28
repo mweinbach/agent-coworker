@@ -1,0 +1,52 @@
+namespace storage
+
+priv fn change_row(mut db: SessionDb, sql: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    Error, bsqlite.Error, std.os.Errno, std.sys.IoError
+} { db.write("test", |mut tx: bsqlite.Database| { run(mut tx, sql)? })? }
+
+priv fn word(mut db: SessionDb, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> str { text_at(tx.query(sql)?, 0, 0) ?? "" })?
+}
+
+test "chats of another database come over once, with their parts, and never over what is here" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-bring")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let there = SessionDb.open(OpenOptions { root_dir: std.path.join(tmp.path(), "old") })?
+        defer SessionDb.close(move there)
+        let here = SessionDb.open(OpenOptions { root_dir: std.path.join(tmp.path(), "new") })?
+        defer SessionDb.close(move here)
+        there.write("test", |mut tx: bsqlite.Database| {
+            for id in ["a", "gone", "both"] { add_session(mut tx, id, .None)? }
+            add_session(mut tx, "a-agent", .Some("a"))?
+        })?
+        change_row(mut there, "UPDATE sessions SET title = 'Theirs', working_directory = '/old/chats/1' WHERE session_id = 'a'")?
+        change_row(mut there, "UPDATE sessions SET title = 'Theirs' WHERE session_id = 'both'")?
+        change_row(mut there, "INSERT INTO thread_journal_events (thread_id, seq, ts, event_type, payload_json) VALUES ('a', 1, 't', 'turn/started', '{}'), ('a', 2, 't', 'turn/completed', '{}')")?
+        change_row(mut there, "INSERT INTO thread_sections (section_id, project_path, name, position, created_at, updated_at) VALUES ('s1', '/w', 'Work', 0, 't', 't'), ('s2', '/w', 'Home', 1, 't', 't')")?
+        change_row(mut there, "INSERT INTO thread_metadata (thread_id, pinned, updated_at, section_id) VALUES ('a', 1, 't', 's1')")?
+        here.write("test", |mut tx: bsqlite.Database| { add_session(mut tx, "both", .None)? })?
+        change_row(mut here, "INSERT INTO thread_sections (section_id, project_path, name, position, created_at, updated_at) VALUES ('mine', '/w', 'Work', 0, 't', 't')")?
+        change_row(mut here, "INSERT INTO deleted_sessions (session_id, deleted_at) VALUES ('gone', 't')")?
+
+        let moved = MovedChats { from: "/old/chats", to: "/new/chat" }
+        let first = here.bring_sessions(mut there, moved)?
+        assert first.chats == 1 && first.known == 2 && first.failed == 0 && first.left == ["/old/chats/1"]
+        assert word(mut here, "SELECT title FROM sessions WHERE session_id = 'a'")? == "Theirs"
+        assert word(mut here, "SELECT working_directory FROM sessions WHERE session_id = 'a'")? == "/new/chat"
+        assert word(mut here, "SELECT working_directory FROM sessions WHERE session_id = 'a-agent'")? == "/w"
+        assert word(mut here, "SELECT title FROM sessions WHERE session_id = 'both'")? == "T"
+        assert count(mut here, "SELECT count(*) FROM thread_journal_events WHERE thread_id = 'a'")? == 2
+        assert count(mut here, "SELECT pinned FROM thread_metadata WHERE thread_id = 'a'")? == 1
+        assert word(mut here, "SELECT section_id FROM thread_metadata WHERE thread_id = 'a'")? == "mine"
+        assert count(mut here, "SELECT count(*) FROM thread_sections")? == 2
+        assert count(mut here, "SELECT count(*) FROM sessions WHERE session_id = 'gone'")? == 0
+
+        // What happened here since then stays.
+        change_row(mut here, "UPDATE sessions SET title = 'Mine' WHERE session_id = 'a'")?
+        let again = here.bring_sessions(mut there, moved)?
+        assert again.chats == 0 && again.known == 3 && again.left.is_empty()
+        assert word(mut here, "SELECT title FROM sessions WHERE session_id = 'a'")? == "Mine"
+        assert word(mut there, "SELECT working_directory FROM sessions WHERE session_id = 'a'")? == "/old/chats/1"
+    }
+}

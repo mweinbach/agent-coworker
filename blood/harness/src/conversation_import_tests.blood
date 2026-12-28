@@ -91,14 +91,16 @@ test "preview, validate a fallback, atomically save transcript and import key on
         assert again.imported.is_empty() && again.skipped.len() == 1 && again.skipped[0].existing_thread_id == id
         let .ConversationImportPreview(later) = managed(home,.ConversationImportPreview(preview.clone()))? else { assert false; return }
         assert later.conversations[0].already_imported_thread_id == .Some(id.clone())
-        let db = management_db(home)?
-        defer storage.SessionDb.close(move db)
-        let row = require(mut db,home,id)?
-        assert row.data.messages.len() == 1 && row.message_count == 2
-        assert row.data.messages[0].encode().contains("next") && !row.data.messages[0].encode().contains("call_exclude")
-        let .Some(saved) = db.snapshot(id)? else { assert false; return }
-        assert loose.items_of(loose.member(saved,"feed") ?? .Null).len() >= 3 && !saved.encode().contains("not-for-import")
-        assert saved_turns(row.data).len() == 1 && !(row.data.provider_state.clone() ?? .Null).encode().contains("toolu_")
+        {
+            let db = management_db(home)?
+            defer storage.SessionDb.close(move db)
+            let row = require(mut db,home,id)?
+            assert row.data.messages.len() == 1 && row.message_count == 2
+            assert row.data.messages[0].encode().contains("next") && !row.data.messages[0].encode().contains("call_exclude")
+            let .Some(saved) = db.snapshot(id)? else { assert false; return }
+            assert loose.items_of(loose.member(saved,"feed") ?? .Null).len() >= 3 && !saved.encode().contains("not-for-import")
+            assert saved_turns(row.data).len() == 1 && !(row.data.provider_state.clone() ?? .Null).encode().contains("toolu_")
+        }
         let _ = managed(home,.ThreadFork(protocol.ThreadForkParams {
             thread_id: id.clone(), environment: .None, title: .None, prompt: .None, thinking: .None, model: .None,
         }))?

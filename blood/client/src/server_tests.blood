@@ -44,3 +44,47 @@ test "runtime discovery launches and reaps an isolated cowork-server twice" {
         assert lifecycle(o)? == "listed"
     }
 }
+
+/// A second project on the same server, asked for on the private pipe and reached through a connection of its own.
+priv fn neighbor(o: Options, other: str) -> str needs { Io } fails { Error } {
+    let w = Worker.with_runtime(Runtime {})
+    defer w.release()
+    let beside = Worker.with_runtime(Runtime {})
+    defer beside.release()
+    scope {
+        let job = fork { w.run(o) }
+        defer job.join_ok()
+        defer w.stop()
+        let .Some(.Ready(_)) = w.wait(30_000) else { fail problem("Missing initial handshake.") }
+        let _ = w.open("${o.dir}/inner")
+        let .Some(.Opened { error: refused, .. }) = w.wait(30_000) else { fail problem("No answer about a shared folder.") }
+        if refused == "" { fail problem("A folder inside the open one was accepted.") }
+        let _ = w.open(other)
+        let .Some(.Opened { url, token, error, .. }) = w.wait(30_000) else { fail problem("No answer about the second project.") }
+        if error != "" { fail problem(error) }
+        let _ = w.open(other)
+        let .Some(.Opened { url: again, .. }) = w.wait(30_000) else { fail problem("No second answer.") }
+        if again != url { fail problem("The same project got two servers.") }
+        let second = Options { dir: other.clone(), url, token }
+        let link = fork { beside.run(second) }
+        defer link.join_ok()
+        defer beside.stop()
+        let .Some(.Ready(_)) = beside.wait(30_000) else { fail problem("The second project didn't connect.") }
+        let _ = w.shut(other)
+        let .Some(.Closed(_)) = beside.wait(30_000) else { fail problem("The second project stayed open.") }
+        "shut"
+    }
+}
+
+test "a server opens a second project for the program that started it, once, and closes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let live = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")
+        let scratch = std.test.TempDir.new()?
+        defer scratch.close_quiet()
+        let top = config.canonicalize(scratch.path())
+        for dir in ["$top/one/inner","$top/two","$top/home"] { std.sys.Fs.make_dir_all(dir)? }
+        let o = Options { dir: "$top/one", name: "cowork-desktop", home: "$top/home", server: live.clone() ?? "/invalid-cowork-test-binary" }
+        let said = try neighbor(o,"$top/two")
+        assert if live.is_some() { said is .Ok("shut") } else { said.is_err() }
+    }
+}

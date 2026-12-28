@@ -125,3 +125,55 @@ test "a metafile without a drawing says so" {
         assert said_of(b"nothing known") == "The picture format is not supported."
     }
 }
+
+test "a font in a metafile can be narrow" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        if !has_text() { return }
+        let widths: Vec<f64> = []
+        for width in [60i64, 120] {
+            // Arial, with a height of 200.
+            let font = small_ints([0x02fb, -200, width, 0, 0, 400, 0, 0, 0, 0, 0x7241, 0x6169, 0x006c])
+            let bytes = wmf_of([small_ints([0x020b, 0, 0]), small_ints([0x020c, 720, 1440]), font, small_ints([0x012d, 0]), small_ints([0x0521, 2, 0x6b4f, 100, 0])])
+            let fonts = test_fonts()
+            let pictures = drawing.Pictures.new()
+            let .Some(page) = to_page(bytes, mut fonts, mut pictures)? else { fail Error { message: "no page" } }
+            for op in page.ops { if op is .Group(group) { widths.push(group.transform.sx) } }
+        }
+        assert widths.len() == 2 && (widths[1] / widths[0] - 2.0).abs() < 0.001 && widths[0] < 0.7
+    }
+}
+
+/// How much wider the text of a WMF in Arial, with a height of 200, is drawn when each of its characters is said to be 150 wide.
+fn stretch_of(text: [u8]) -> f64 needs { drawing_fonts.FontFiles } fails { Error } {
+    let font = small_ints([0x02fb, -200, 0, 0, 0, 400, 0, 0, 0, 0, 0x7241, 0x6169, 0x006c])
+    let record = all_of([small_ints([0x0a32, 100, 0, text.len.to_i64(), 0]), text.to_vec()])
+    if text.len % 2 == 1 { record.push(0) }
+    for _ in 0..text.len { record.push_bytes([150, 0]) }
+    let fonts = test_fonts()
+    let pictures = drawing.Pictures.new()
+    let bytes = wmf_of([small_ints([0x020b, 0, 0]), small_ints([0x020c, 720, 1440]), font, small_ints([0x012d, 0]), record])
+    let .Some(page) = to_page(bytes, mut fonts, mut pictures)? else { fail Error { message: "no page" } }
+    for op in page.ops { if op is .Group(group) { return group.transform.sx } }
+    0.0
+}
+
+test "spaces and lone signs in a metafile don't get wide letters" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        if !has_text() { return }
+        assert stretch_of(b"go to")? > 1.2
+        assert (stretch_of(b"go to")? - stretch_of(b"go to        ")?).abs() < 0.001
+        assert stretch_of(b"i")? == 1.0
+    }
+}
+
+test "lines of a small metafile are thin" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let pictures = drawing.Pictures.new()
+        // One inch wide.
+        let bytes = wmf_of([small_ints([0x020b, 0, 0]), small_ints([0x020c, 720, 1440]), small_ints([0x0214, 10, 10]), small_ints([0x0213, 10, 900])])
+        let .Some(page) = to_page(bytes, mut fonts, mut pictures)? else { fail Error { message: "no page" } }
+        let widths = page.ops.map { op => if op is .Path(p) { if p.stroke is .Some(s) { s.width } else { 0.0 } } else { 0.0 } }
+        assert widths.len() == 1 && widths[0] == 0.25
+    }
+}

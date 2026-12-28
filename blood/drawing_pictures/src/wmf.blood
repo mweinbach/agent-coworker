@@ -18,7 +18,9 @@ fn start_wmf(bytes: [u8]) -> Option<Start> {
     if begins_with(bytes, PLACEABLE) {
         let (l, t, r, b) = (le_i16(bytes, 6)?, le_i16(bytes, 8)?, le_i16(bytes, 10)?, le_i16(bytes, 12)?)
         let inch = std.num.max(le_u16(bytes, 14)?, 1).to_f64()
-        frame = .Some(drawing.Point.at(std.f64.abs(r - l) / inch * 72.0, std.f64.abs(b - t) / inch * 72.0))
+        // Some programs write the largest numbers when they don't know the size.
+        let is_known = std.f64.abs(r - l) < 32767.0 || std.f64.abs(b - t) < 32767.0
+        if is_known { frame = .Some(drawing.Point.at(std.f64.abs(r - l) / inch * 72.0, std.f64.abs(b - t) / inch * 72.0)) }
         start = 22
     }
     start += le_u16(bytes, start + 2)? * 2
@@ -42,6 +44,8 @@ fn start_wmf(bytes: [u8]) -> Option<Start> {
     if frame is .Some(f) { if f.x >= 1.0 && f.y >= 1.0 { shown = f } }
     let (width, height) = limited(shown.x, shown.y)
     let player = Player { to_page: drawing.Transform {}, per_mm: drawing.Point.at(72.0 / 25.4, 72.0 / 25.4) }
+    // Small ones are often shown much larger, and their lines with them.
+    player.hairline = std.f64.min(std.f64.max(width, height) / 600.0, 1.0)
     player.state.mode = 8
     player.state.window = origin ?? drawing.Point {}
     player.state.window_size = area
@@ -265,17 +269,12 @@ fn Player.wmf_text(mut p: Player, kind: u64, r: [u8], mut fonts: drawing_text.Te
     }
     let text = text_of_page(part(r, offset, count)?, p.state.font.page)
     let widths = offset + count + count % 2
-    let advance: f64 = 0.0
-    for i in 0..count {
-        let .Some(w) = le_i16(r, widths + i * 2) else {
-            advance = 0.0
-            break
-        }
-        advance += w
-    }
+    let steps: Vec<f64> = []
+    for i in 0..count { if le_i16(r, widths + i * 2) is .Some(w) { steps.push(w) } else { break } }
+    let advance: Option<Advance> = if steps.len() == count { advance_of(steps, text) } else { .None }
     p.draw_mask(mut pictures)
     let first = p.pending.len()
-    p.text(text, at, if advance > 0.0 { .Some(advance) } else { .None }, mut fonts, mut pictures)
+    p.text(text, at, advance, mut fonts, mut pictures)
     if options & 4 != 0 { p.cut(first, Sides { l: le_i16(r, 14)?, t: le_i16(r, 16)?, r: le_i16(r, 18)?, b: le_i16(r, 20)? }) }
     .Some(())
 }

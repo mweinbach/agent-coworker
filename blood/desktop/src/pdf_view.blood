@@ -31,8 +31,16 @@ enum PdfAction {
     Press { x: f32, y: f32, clicks: u32, extends: bool }
     Drag { x: f32, y: f32 }
     Release
-    /// Whether the pointer is over a link now.
-    Hover(bool)
+    /// What the pointer is over now.
+    Hover(PdfOver)
+    /// Something was done in the text of the form field with the keyboard.
+    Type(PaneDo)
+    /// On to the next field, or back to the one before.
+    Tab(bool)
+    /// Presses the button that has the keyboard, or opens its choices.
+    UseField
+    LeaveField
+    Choose { page: u64, id: str, value: str }
     Turn(i64)
     Go(u64)
     Zoom(PdfZoom)
@@ -65,6 +73,10 @@ enum PdfAction {
     Stay
     Close
     CloseProblem
+    /// Changes the file although its author doesn't want that.
+    Lift
+    /// What is typed for the password of a locked file.
+    Secret(SecretDo)
     Refocus
 }
 
@@ -107,7 +119,7 @@ struct PdfPicked { page: u64, id: str, text: str, was: str }
 
 /// A press with the left button that isn't over. `grain` is 1 for characters, 2 for words, 3 for lines.
 @derive(Copy)
-struct PdfPress { x: f32, y: f32, grain: u32, anchor: Option<PdfRange>, is_moved: bool = false }
+struct PdfPress { x: f32, y: f32, grain: u32, anchor: Option<PdfRange>, is_moved: bool = false, on_field: bool = false }
 
 struct PdfDoc {
     id: u64
@@ -138,7 +150,18 @@ struct PdfDoc {
     failed: Vec<u64> = []
     range: Option<PdfRange> = .None
     press: Option<PdfPress> = .None
-    is_over_link: bool = false
+    over: PdfOver = .Nothing
+    /// Where the pane is in the window.
+    corner_x: f32 = 0.0, corner_y: f32 = 0.0
+    /// The form field with the keyboard, the last one that had it, and the page that Tab goes to.
+    entry: Option<PdfEntry> = .None
+    last_field: Option<(u64,str)> = .None
+    seeks: Option<PdfSeek> = .None
+    settling: Vec<PdfTyped> = []
+    /// The user was told that scripts don't run.
+    knows_scripts: bool = false
+    /// The file is locked, and has no pages until its password comes.
+    lock: Option<PdfLock> = .None
     find: Option<PdfFind> = .None
     /// A hit has to come into view as soon as the text of its page is there.
     reveals: bool = false
@@ -163,7 +186,15 @@ struct PdfDoc {
     /// Why a change was refused, or what reading a scan found.
     problem: str = ""
     leave: Option<PdfLeave> = .None
+    /// A copy in case of a crash, and the state that it has.
+    copy: Option<(Option<Vec<u8>>,u64)> = .None
+    /// Changes that weren't saved are on their way into the document, and whether that worked.
+    is_recovering: bool = false
+    recovered: Option<bool> = .None
 }
+
+/// The question for the password of a locked file.
+struct PdfLock { typed: str = "", is_wrong: bool = false, is_asking: bool = false }
 
 struct PdfOpening { id: u64, path: str }
 
@@ -176,6 +207,8 @@ struct PdfView {
     jobs: Vec<PdfJob> = []
     /// How many questions the worker has.
     asked: u64 = 0
+    /// The clipboard is wanted for the form field with the keyboard.
+    is_pasting: bool = false
     /// Pictures of a closed document that the window still has.
     unused: Vec<ui.ImageId> = []
 }
@@ -187,7 +220,7 @@ fn State.pdf_waits(s: State) -> bool { s.pdf_open() || !s.pdf.unused.is_empty() 
 /// Whether an answer is on its way.
 fn PdfView.is_busy(w: PdfView) -> bool { w.asked > 0 || !w.jobs.is_empty() || (!w.doc.is_empty() && w.doc[0].find is .Some(f) && f.next.is_some()) }
 
-fn PdfDoc.is_dirty(d: PdfDoc) -> bool { d.status.is_changed || d.changing > 0 || d.has_typed() }
+fn PdfDoc.is_dirty(d: PdfDoc) -> bool { d.status.is_changed || d.changing > 0 || d.has_typed() || d.has_typed_field() }
 
 /// Whether the text of the chosen note was typed and isn't in the document yet.
 priv fn PdfDoc.has_typed(d: PdfDoc) -> bool { d.picked is .Some(p) && p.text != p.was }
@@ -292,6 +325,7 @@ priv fn PdfDoc.restart(mut d: PdfDoc) {
     d.is_scanning = false
     d.is_saving = false
     d.is_reloading = false
+    d.is_recovering = false
 }
 
 // Questions and answers
@@ -374,6 +408,7 @@ fn State.pdf_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
         if s.is_beside_the_point() { return }
         match move answer {
             .Opened { status, hash } => s.show_pdf(path,doc,move status,hash)
+            .Locked { is_wrong, hash } => { s.show_pdf(path,doc,PdfStatus {},hash); if s.pdf_open() && s.pdf.doc[0].id == doc { s.pdf.doc[0].lock = .Some(PdfLock { is_wrong }) } }
             .Unreadable(why) => { s.stop_reloading(); s.error = move why }
             _ => {}
         }
@@ -386,7 +421,10 @@ fn State.pdf_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
             let d: view PdfDoc = s.pdf.doc[0]
             s.effects.push(.WritePdf(PdfWrite { doc, path: d.path.clone(), hash: d.hash.clone(), bytes: move bytes, overwrites: d.is_conflict }))
         }
-        other => s.pdf.doc[0].take(move other)
+        other => {
+            s.pdf.doc[0].take(move other)
+            for ask in s.pdf.doc[0].seek_field() { s.pdf.jobs.push(PdfJob { doc, ask: ask.clone() }) }
+        }
     }
     s.pdf_status()
     // The changes are on the disk now, so that nothing is left to ask.
@@ -421,18 +459,20 @@ priv fn PdfDoc.take(mut d: PdfDoc, move answer: PdfAnswer) {
                 break
             }
             d.tidy()
+            d.settle_fields()
         }
         .Layer { look, layer } => {
             for i in 0..d.asked_layers.len() { if d.asked_layers[i] == look { let _ = d.asked_layers.remove(i) ?? return; break } }
             if d.layers.len() >= PDF_LAYERS { d.drop_layers() }
-            d.layers.insert(look,layer ?? pdf_tools.PageLayer { look, text: "", chars: [], links: [], notes: [], is_scan: false })
+            d.layers.insert(look,layer ?? pdf_tools.PageLayer { look, text: "", chars: [], links: [], notes: [], fields: [], is_scan: false })
             d.choose_new_note()
             d.follow_note()
+            d.follow_field()
             if d.reveals { d.reveal_hit() }
         }
         .Found { run, matches, next } => d.found(run,move matches,next)
         .Changed(status) => { if d.changing > 0 { d.changing -= 1 }; d.renew(move status) }
-        .Refused(why) => { if d.changing > 0 { d.changing -= 1 }; d.new_note = .None; d.problem = move why }
+        .Refused(why) => { if d.changing > 0 { d.changing -= 1 }; d.new_note = .None; d.settling.clear(); d.layers = std.BTreeMap.new(); d.problem = move why }
         .Scanned { words, problem, status } => {
             d.is_scanning = false
             d.renew(move status)
@@ -440,9 +480,22 @@ priv fn PdfDoc.take(mut d: PdfDoc, move answer: PdfAnswer) {
                 else { "$words words were recognized. They can be found and copied, and the file stays as it is." }
             d.search_again()
         }
+        .Kept { bytes, mark } => d.copy = .Some((move bytes,mark))
+        .Recovered(status) => {
+            d.is_recovering = false
+            d.recovered = .Some(status.is_some())
+            if move status is .Some(now) { d.renew(move now); d.is_editing = true }
+        }
         .NotPacked(why) => { d.is_saving = false; d.leave = .None; d.error = move why }
         .Unreadable(why) => d.problem = move why
-        .Opened { .. } | .Copied(_) | .Packed { .. } | .Done => {}
+        .Locked { is_wrong, .. } => d.lock = .Some(PdfLock { is_wrong })
+        .Opened { status, hash } => {
+            d.lock = .None
+            d.hash = hash
+            d.status = move status
+            d.arrange()
+        }
+        .Copied(_) | .Packed { .. } | .Done => {}
     }
 }
 
@@ -467,6 +520,9 @@ priv fn PdfDoc.renew(mut d: PdfDoc, move status: PdfStatus) {
         d.range = .None
         d.press = .None
         d.picked = .None
+        d.entry = .None
+        d.last_field = .None
+        d.settling.clear()
     }
     let i: u64 = 0
     while i < d.strips.len() {
@@ -607,13 +663,13 @@ priv fn PdfDoc.page_at(d: PdfDoc, y: f64) -> u64 {
 }
 
 /// The page under a place of the pane, and the place on it in its points.
-priv fn PdfDoc.place(d: PdfDoc, x: f32, y: f32) -> (u64,f64,f64) {
+fn PdfDoc.place(d: PdfDoc, x: f32, y: f32) -> (u64,f64,f64) {
     let spot = d.spot(d.page_at(d.top+y.to_f64()))
     (spot.index,(x.to_f64()-spot.x)/d.scale,(y.to_f64()-spot.y)/d.scale)
 }
 
 /// The page that is being read is the one in the middle.
-priv fn PdfDoc.scrolled(mut d: PdfDoc) {
+fn PdfDoc.scrolled(mut d: PdfDoc) {
     d.settle()
     if !d.tops.is_empty() { d.here = d.page_at(d.top+d.pane.h.to_f64()/2.0) }
 }
@@ -671,13 +727,52 @@ fn State.pdf_action(mut s: State, move a: PdfAction) {
             if std.mem.take(mut s.pdf.doc[0].leave) is .Some(next) { s.finish_leaving_pdf(next) }
         }
         .Save { overwrites } => s.save_pdf(overwrites)
-        .Release => if s.pdf.doc[0].release() is .Some(url) { if safe_link(url) { s.effects.push(.OpenUrl(url)) } }
+        .Release => {
+            // A press that didn't move uses the button or the menu that it entered.
+            let still = s.pdf.doc[0].press is .Some(press) && !press.is_moved && press.on_field
+            if s.pdf.doc[0].release() is .Some(url) { if safe_link(url) { s.effects.push(.OpenUrl(url)) } }
+            if still { s.use_pdf_field() }
+        }
+        .Secret(what) => s.type_pdf_password(what)
+        .UseField => s.use_pdf_field()
+        .Type(what) => s.type_in_pdf(move what)
         other => {
             let asks = s.pdf.doc[0].step(move other)
             for ask in asks { s.pdf.jobs.push(PdfJob { doc: id, ask: ask.clone() }) }
         }
     }
     s.pdf_status()
+}
+
+/// Presses the button with the keyboard, or opens its choices.
+priv fn State.use_pdf_field(mut s: State) {
+    let id = s.pdf.doc[0].id
+    let .Some(e) = s.pdf.doc[0].entry else { return }
+    let (page,field) = (e.page,s.pdf.doc[0].field_named(e.page,e.field.id) ?? e.field.clone())
+    if field.kind is .Check | .Radio {
+        for ask in s.pdf.doc[0].toggle_field(page,field) { s.pdf.jobs.push(PdfJob { doc: id, ask: ask.clone() }) }
+        s.pdf.doc[0].entry = .Some(PdfEntry { page, field: s.pdf.doc[0].field_named(page,field.id) ?? field.clone(), pane: EditPane {}, was: "" })
+        return
+    }
+    if !(has_choices(field.kind)) { return }
+    s.popup = Popup {}
+    let _ = s.popup_action(.Open(s.pdf.doc[0].choices(page,field)))
+}
+
+priv fn State.type_pdf_password(mut s: State, what: SecretDo) {
+    let .Some(old) = std.mem.take(mut s.pdf.doc[0].lock) else { return }
+    let lock = old
+    match what {
+        .Type(text) => { lock.typed.push(typed_letters(text).replace("\n","")); lock.is_wrong = false }
+        .Back(all) => lock.typed = if all { "" } else { lock.typed[0..char_before(lock.typed,lock.typed.len())].clone() }
+        .Paste => s.pdf.is_pasting = true
+        .Enter => if lock.typed != "" && !lock.is_asking {
+            s.pdf.jobs.push(PdfJob { doc: s.pdf.doc[0].id, ask: .Unlock { password: lock.typed.clone() } })
+            lock.typed = ""
+            lock.is_asking = true
+        }
+    }
+    s.pdf.doc[0].lock = .Some(move lock)
 }
 
 fn State.save_pdf(mut s: State, overwrites: bool) {
@@ -688,6 +783,7 @@ fn State.save_pdf(mut s: State, overwrites: bool) {
     s.pdf.doc[0].error = ""
     let id = s.pdf.doc[0].id
     for ask in s.pdf.doc[0].keep_comment() { s.pdf.jobs.push(PdfJob { doc: id, ask: ask.clone() }) }
+    for ask in s.pdf.doc[0].keep_field() { s.pdf.jobs.push(PdfJob { doc: id, ask: ask.clone() }) }
     s.pdf.jobs.push(PdfJob { doc: id, ask: .Pack })
     s.pdf_status()
 }
@@ -696,8 +792,27 @@ fn State.save_pdf(mut s: State, overwrites: bool) {
 /// could lose it.
 priv fn PdfDoc.step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
     let ends = a is .ApplyComment | .CloseNote | .Escape | .Press { .. } | .Mark(_) | .Rotate | .RemovePage | .Undo | .Redo
+    // Escape drops what was typed into a field.
+    if a is .Escape && d.entry.is_some() && d.find.is_none() { d.entry = .None; return [] }
     let asks = if ends { d.keep_comment() } else { [] }
+    if a is .LeaveField | .Press { .. } | .Mark(_) | .Rotate | .RemovePage | .NoteTool | .Undo | .Redo { asks.append_move(d.leave_field()) }
     asks.append_move(d.take_step(move a))
+    asks
+}
+
+/// The text of a note or a field that isn't in the document yet.
+fn PdfDoc.typed_words(d: PdfDoc) -> str {
+    if d.has_typed() && d.picked is .Some(p) { return "${p.id} ${p.text}" }
+    if d.has_typed_field() && d.entry is .Some(e) { return "${e.field.id} ${e.pane.text}" }
+    ""
+}
+
+/// What gives a copy of the document with all that was typed.
+fn PdfDoc.ask_copy(mut d: PdfDoc) -> Vec<PdfAsk> {
+    d.copy = .None
+    let asks = d.keep_comment()
+    asks.append_move(d.keep_field())
+    asks.push(.Keep)
     asks
 }
 
@@ -719,7 +834,7 @@ priv fn PdfDoc.take_step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
         .Pinch { by, x, y } => d.set_zoom(.Share(d.share()*std.f64.exp(std.num.clamp(by.to_f64(),-1.0,1.0))),x,y)
         .Press { x, y, clicks, extends } => return d.press_at(x,y,clicks,extends)
         .Drag { x, y } => d.drag(x,y)
-        .Hover(on) => d.is_over_link = on
+        .Hover(over) => d.over = over
         .Turn(by) => d.go(std.num.clamp(d.here.to_i64()+by,0,d.status.pages.len().to_i64()).to_u64(),.None)
         .Go(page) => d.go(page,.None)
         .Zoom(zoom) => d.set_zoom(zoom,middle_x,middle_y)
@@ -740,6 +855,9 @@ priv fn PdfDoc.take_step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
             let .Some(range) = std.mem.take(mut d.range) else { return [] }
             return d.change(.Mark { range, kind, color: d.mark_color() })
         }
+        .Tab(forward) => return d.tab_field(forward)
+        .Choose { page, id, value } => return d.choose_value(page,id,value)
+        .Lift => return d.change(.Lift)
         .Rotate => return d.change(.Edit(.Rotate { page: d.here }))
         .RemovePage => return d.change(.Edit(.RemovePage { page: d.here }))
         .Scan => { if d.is_scanning { return [] }; d.is_scanning = true; return [.Scan { page: d.here }] }
@@ -760,13 +878,13 @@ priv fn PdfDoc.take_step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
             else { d.range = .None }
         }
         .Stay => d.leave = .None
-        .ApplyComment | .Close | .Reload | .Leave { .. } | .Save { .. } | .Release | .CloseProblem | .Refocus => {}
+        .ApplyComment | .Close | .Reload | .Leave { .. } | .Save { .. } | .Release | .CloseProblem | .Refocus | .Type(_) | .UseField | .LeaveField | .Secret(_) => {}
     }
     []
 }
 
 /// Whether Escape has something to close here.
-fn PdfDoc.has_open(d: PdfDoc) -> bool { d.find.is_some() || d.picked.is_some() || d.is_noting || d.range.is_some() }
+fn PdfDoc.has_open(d: PdfDoc) -> bool { d.entry.is_some() || d.find.is_some() || d.picked.is_some() || d.is_noting || d.range.is_some() }
 
 fn PdfDoc.mark_color(d: PdfDoc) -> str {
     let (_,rgb) = MARK_COLORS[d.color]
@@ -774,7 +892,7 @@ fn PdfDoc.mark_color(d: PdfDoc) -> str {
     "#$hex"
 }
 
-priv fn PdfDoc.change(mut d: PdfDoc, move ask: PdfAsk) -> Vec<PdfAsk> {
+fn PdfDoc.change(mut d: PdfDoc, move ask: PdfAsk) -> Vec<PdfAsk> {
     d.changing += 1
     [move ask]
 }
@@ -853,6 +971,15 @@ priv fn PdfDoc.press_at(mut d: PdfDoc, x: f32, y: f32, clicks: u32, extends: boo
             return []
         }
     }
+    if !extends && d.field_at(x,y) is .Some((page,field)) {
+        if field.kind == .Signature && !field.is_locked { d.problem = "This field takes a digital signature, which Cowork can't make." }
+        if can_fill(field) {
+            let uses = !takes_text(field) || d.on_arrow(field,x,y)
+            let asks = d.enter_field(page,move field)
+            if uses && d.entry.is_some() { d.press = .Some(PdfPress { x, y, grain: 1, anchor: .None, on_field: true }) }
+            return asks
+        }
+    }
     let grain = std.num.clamp(clicks,1,3)
     let anchor = d.piece_at(x,y,grain)
     if extends && d.range is .Some(r) {
@@ -898,7 +1025,7 @@ priv fn PdfDoc.drag(mut d: PdfDoc, x: f32, y: f32) {
 /// The end of a press. One that didn't move follows a link or chooses a mark. Gives an address to open outside.
 priv fn PdfDoc.release(mut d: PdfDoc) -> Option<str> {
     let .Some(press) = std.mem.take(mut d.press) else { return .None }
-    if press.is_moved { return .None }
+    if press.is_moved || press.on_field { return .None }
     if d.link_at(press.x,press.y) is .Some(target) {
         match target {
             .Page { page, top } => d.go(page,top)
@@ -1048,13 +1175,16 @@ fn PdfDoc.place_in(mut d: PdfDoc, pane: ui.Size, device: f64) -> bool {
 /// Takes in what the user did. The keyboard goes to a field that opened, or back to the pages.
 fn pdf_update(mut s: State, move a: PdfAction, mut cmds: ui.Cmds<Msg>) {
     if a is .Refocus {
+        if s.pdf_open() && s.pdf.doc[0].lock.is_some() { cmds.focus(s.pdf_target()); return }
         if s.pdf.doc.is_empty() || s.popup.is_open() { return }
         if s.pdf.doc[0].awaits_note() { cmds.after(std.time.millis(40),.Pdf(.Refocus)); return }
+        if s.pdf.doc[0].seeks.is_some() { cmds.after(std.time.millis(40),.Pdf(.Refocus)); return }
         if s.pdf.doc[0].is_note_fresh { s.pdf.doc[0].is_note_fresh = false; cmds.after(std.time.millis(15),.Pdf(.Refocus)); return }
         cmds.focus(s.pdf_target())
         return
     }
-    let moves = a is .Find(.Toggle | .Open | .Close) | .Press { .. } | .Release | .Escape | .CloseNote | .EraseNote | .ApplyComment
+    let moves = a is .Tab(_) | .Choose { .. } | .LeaveField | .UseField | .Undo | .Redo | .Lift | .Find(.Toggle | .Open | .Close) | .Press { .. } | .Release | .Escape | .CloseNote | .EraseNote | .ApplyComment
     s.act(.Pdf(move a))
-    if moves { cmds.after(std.time.millis(15),.Pdf(.Refocus)) }
+    // A menu that opened has the keyboard.
+    if moves && !s.popup.is_open() { cmds.after(std.time.millis(15),.Pdf(.Refocus)) }
 }

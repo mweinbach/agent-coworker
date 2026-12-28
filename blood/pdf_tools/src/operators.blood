@@ -66,7 +66,7 @@ fn read_parens(data: [u8], mut i: u64) -> Vec<u8> fails { tool_core.Error } {
         out.push_byte(c)
         if out.len() > 4194304 { fail tool_core.error(TOO_BIG) }
     }
-    fail tool_core.error("Unterminated literal in a PDF content stream.")
+    out.into_vec()
 }
 
 fn hex_bytes(data: [u8], mut i: u64) -> Vec<u8> fails { tool_core.Error } {
@@ -80,12 +80,14 @@ fn hex_bytes(data: [u8], mut i: u64) -> Vec<u8> fails { tool_core.Error } {
             return out
         }
         if white(ch) { continue }
-        let .Some(n) = std.enc.hex_nibble(ch) else { fail tool_core.error("Invalid hexadecimal PDF string.") }
+        // Other readers leave out what isn't a digit.
+        let .Some(n) = std.enc.hex_nibble(ch) else { continue }
         if high is .Some(a) { out.push(a * 16 + n); high = .None }
         else { high = .Some(n) }
         if out.len() > 4194304 { fail tool_core.error(TOO_BIG) }
     }
-    fail tool_core.error("Unterminated hexadecimal PDF string.")
+    if high is .Some(a) { out.push(a * 16) }
+    out
 }
 
 fn read_arg(data: [u8], mut i: u64) -> Operand fails { tool_core.Error } {
@@ -106,15 +108,43 @@ fn read_arg(data: [u8], mut i: u64) -> Operand fails { tool_core.Error } {
     }
     while i < data.len && !delimiter(data[i]) { i += 1 }
     if i - start > 4096 { fail tool_core.error(TOO_BIG) }
-    let at = if c == '/' { start + 1 } else { start }
-    let word = std.text.from_utf8_slice(data[at..i]) catch { std.Malformed { .. } => fail tool_core.error("Broken PDF content operator.") }
-    if c == '/' { return Operand { kind: .Name, start, end: i, word } }
-    if c == '.' || c == '+' || c == '-' || (c >= '0' && c <= '9') {
-        let n = std.num.parse_f64(word) catch { std.Malformed { .. } => fail tool_core.error("Invalid number in PDF content.") }
-        if !drawing.is_finite(n) || std.f64.abs(n) > 10000000.0 { fail tool_core.error("Invalid PDF content coordinate.") }
-        return Operand { kind: .Number, start, end: i, number: n }
+    if c == '/' { return Operand { kind: .Name, start, end: i, word: name_word(plain_name(data[start + 1..i])) } }
+    if c == '.' || c == '+' || c == '-' || (c >= '0' && c <= '9') { return Operand { kind: .Number, start, end: i, number: number_of(data[start..i]) } }
+    Operand { kind: .Word, start, end: i, word: name_word(data[start..i]) }
+}
+
+/// A name without its escapes, such as `#20`.
+fn plain_name(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        if raw[i] == '#' && i + 2 < raw.len && std.enc.hex_nibble(raw[i + 1]) is .Some(a) && std.enc.hex_nibble(raw[i + 2]) is .Some(b) {
+            out.push(a * 16 + b)
+            i += 3
+        } else { out.push(raw[i]); i += 1 }
     }
-    Operand { kind: .Word, start, end: i, word }
+    out
+}
+
+/// A number as other readers take it: only the first of several points or signs counts, and what follows is left out.
+fn number_of(raw: [u8]) -> f64 {
+    let exact = std.num.parse_f64(std.text.from_utf8_slice(raw) ?? "") ?? std.f64.NAN
+    if drawing.is_finite(exact) { return std.f64.clamp(exact, -10000000.0, 10000000.0) }
+    let sign: f64 = 1.0
+    let i: u64 = 0
+    while i < raw.len && (raw[i] == '-' || raw[i] == '+') { if raw[i] == '-' { sign = -1.0 }; i += 1 }
+    let n: f64 = 0.0
+    let place: f64 = 0.0
+    while i < raw.len {
+        let c = raw[i]
+        i += 1
+        if c == '.' && place == 0.0 { place = 1.0; continue }
+        // Some programs write a minus in the middle of a number, and mean nothing by it.
+        if c == '-' && place != 0.0 { continue }
+        if !digit(c) { break }
+        if place == 0.0 { n = n * 10.0 + (c - '0').to_f64() } else { place /= 10.0; n += (c - '0').to_f64() * place }
+    }
+    sign * std.f64.min(n, 10000000.0)
 }
 
 fn as_code(b: [u8]) -> u64 {
@@ -138,9 +168,78 @@ struct Typeface {
     step: u64 = 1,
     /// Whether the file says which text the codes are.
     has_map: bool = true,
+    /// The numbers that widths are kept under, when the file says which codes stand for them.
+    cids: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>(),
     unicode: std.BTreeMap<u64, str> = std.BTreeMap.new<u64, str>(),
     advances: std.BTreeMap<u64, f64> = std.BTreeMap.new<u64, f64>(),
+    ranges: Vec<CodeRange> = [],
     fallback: f64 = 520.0,
+    /// How long the codes are when they aren't all the same.
+    codes: Codes = .Fixed,
+    /// Whether a code is the number of its width too, and the text runs from left to right. Else nobody knows here how wide text is.
+    is_plain: bool = true,
+    /// Whether the text runs from top to bottom.
+    is_vertical: bool = false,
+    /// Whether each letter is a drawing of the file.
+    is_drawn: bool = false,
+    /// How tall the letters are, compared with those of other fonts of the same size.
+    tall: f64 = 1.0,
+}
+
+/// How the bytes of a text are cut into codes: always as many, in two bytes after certain first ones, or by ranges of the file.
+enum Codes { Fixed, Paired(code_pages.Encoding), Ranges(Vec<CodeRange>) }
+
+@derive(Copy)
+struct CodeRange { len: u64, low: u64, high: u64 }
+
+fn Typeface.length_at(f: Typeface, data: [u8], i: u64) -> u64 {
+    let left = data.len - i
+    let n = match f.codes {
+        .Fixed => f.step
+        .Paired(page) => {
+            let c = data[i]
+            if c < 0x81 || page == .ShiftJis && c >= 0xa0 && c < 0xe0 { 1 } else { 2 }
+        }
+        .Ranges(ranges) => {
+            let found: u64 = 0
+            for r in ranges {
+                if r.len > left || found != 0 { continue }
+                let fits = true
+                let code = as_code(data[i..i + r.len])
+                for k in 0..r.len {
+                    let part = code >> (8 * k) & 255
+                    if part < (r.low >> (8 * k) & 255) || part > (r.high >> (8 * k) & 255) { fits = false }
+                }
+                if fits { found = r.len }
+            }
+            if found == 0 { f.step } else { found }
+        }
+    }
+    std.num.min(n, left)
+}
+
+/// Reads how the codes of a composite font are cut, from its encoding.
+fn Book.read_codes(mut d: Book, mut f: Typeface, id: u64) {
+    let encoding = d.get(id, "Encoding")
+    let name = d.name_of(encoding)
+    f.is_plain = name == "Identity-H"
+    f.is_vertical = name.ends_with("-V") || name == "V" || d.dim(encoding, "WMode") == 1
+    if name.starts_with("Identity") { return }
+    if d.objects[encoding].kind == .Stream {
+        let bytes = d.unpack(encoding) catch { tool_core.Error { .. } => return }
+        let own = Typeface { composite: true }
+        let _ = own.reads_map(bytes)
+        if !own.ranges.is_empty() { f.codes = .Ranges(own.ranges.clone()) }
+        f.is_plain = !own.cids.is_empty()
+        f.cids = std.mem.take(mut own.cids)
+        return
+    }
+    let page: Option<code_pages.Encoding> = if name.contains("RKSJ") { .Some(.ShiftJis) }
+        else if name.starts_with("GBK") || name.starts_with("GB-EUC") || name.starts_with("GBpc") { .Some(.Gbk) }
+        else if name.contains("B5") { .Some(.Big5) }
+        else if name.starts_with("KSC") && !name.contains("Johab") { .Some(.EucKr) }
+        else { .None }
+    if page is .Some(own) { f.codes = .Paired(own) }
 }
 
 fn Typeface.map_range(mut font: Typeface, code: u64, up_to: u64, move target: Operand, data: [u8], mut i: u64) fails { tool_core.Error } {
@@ -166,6 +265,9 @@ fn Typeface.map_range(mut font: Typeface, code: u64, up_to: u64, move target: Op
     }
 }
 
+/// The same as [[Typeface.read_map]] for a file that may be damaged. What comes before the damage counts. False if something is missing.
+fn Typeface.reads_map(mut f: Typeface, data: [u8]) -> bool { (try f.read_map(data)).is_ok() }
+
 /// bfchar and both bfrange forms. Ignore the PostScript program around them.
 fn Typeface.read_map(mut font: Typeface, data: [u8]) fails { tool_core.Error } {
     if data.len > 4194304 { fail tool_core.error(TOO_BIG) }
@@ -177,19 +279,28 @@ fn Typeface.read_map(mut font: Typeface, data: [u8]) fails { tool_core.Error } {
         if at == data.len { break }
         let tok = read_arg(data, mut at)?
         if tok.kind == .Number && tok.number >= 0.0 { count = tok.number.to_u64(); continue }
-        if tok.word != "beginbfchar" && tok.word != "beginbfrange" && tok.word != "begincodespacerange" { continue }
+        if tok.word != "beginbfchar" && tok.word != "beginbfrange" && tok.word != "begincodespacerange"
+            && tok.word != "begincidchar" && tok.word != "begincidrange" { continue }
         if count > 65536 { fail tool_core.error(TOO_BIG) }
         for _ in 0..count {
             let source = next_token(data, mut at)?
             let first = as_code(source.bytes)
             if source.kind != .Bytes || source.bytes.is_empty() || source.bytes.len() > 4 { fail tool_core.error("Bad ToUnicode source.") }
-            font.step = source.bytes.len()
-            if tok.word == "begincodespacerange" { let _ = next_token(data, mut at)?; continue }
-            let end = if tok.word == "beginbfrange" { as_code(next_token(data, mut at)?.bytes) } else { first }
+            if tok.word == "begincodespacerange" {
+                let high = next_token(data, mut at)?
+                if font.ranges.len() < 256 { font.ranges.push(CodeRange { len: source.bytes.len(), low: first, high: as_code(high.bytes) }) }
+                continue
+            }
+            let end = if one_of(tok.word, ["beginbfrange", "begincidrange"]) { as_code(next_token(data, mut at)?.bytes) } else { first }
             if end > 0xffffffff || end < first { fail tool_core.error("Invalid ToUnicode code range.") }
             work += end - first + 1
             if work > 65536 { fail tool_core.error(TOO_BIG) }
             let target = next_token(data, mut at)?
+            if tok.word.starts_with("begincid") {
+                if target.kind != .Number || target.number < 0.0 { continue }
+                for n in first..=end { font.cids.insert(n, target.number.to_u64() + n - first) }
+                continue
+            }
             font.map_range(first, end, move target, data, mut at)?
         }
     }
@@ -203,6 +314,7 @@ priv fn Typeface.borrow_widths(mut f: Typeface, mut book: drawing_fonts.FontBook
     for code in 0..256 {
         let .Some(word) = f.unicode.get_view(code) else { continue }
         if word.is_empty() { continue }
+        if standard_width(f.base, code, word) is .Some(wide) { f.advances.insert(code, wide); continue }
         if book.glyph_of(face, std.text.decode_char(word, 0).c) is .Some(g) { f.advances.insert(code, book.advance(face, g) * scale) }
     }
 }
@@ -212,9 +324,11 @@ fn Book.typeface(mut d: Book, id: u64) -> Typeface fails { tool_core.Error } {
     let f = Typeface { slot: id, base: d.tag(id, "BaseFont"), composite, step: if composite { 2 } else { 1 } }
     let map = d.get(id, "ToUnicode")
     if map != 0 {
-        let bytes = d.unpack(map)?
-        f.read_map(bytes)?
+        // What is left of a damaged map is still better than none.
+        let read = try d.unpack(map)
+        if read is .Ok(bytes) { let _ = f.reads_map(bytes) }
     }
+    if composite { d.read_codes(mut f, id) }
     if !composite && id != 0 && f.unicode.is_empty() {
         let p = d.take_program(id)
         for code in 0..256 { f.unicode.insert(code, p.text_of(code)) }
@@ -224,7 +338,30 @@ fn Book.typeface(mut d: Book, id: u64) -> Typeface fails { tool_core.Error } {
     let widths = d.items(id, "Widths")
     let first = d.dim(id, "FirstChar")
     if widths.len > 65536 { fail tool_core.error(TOO_BIG) }
-    for i in 0..widths.len { f.advances.insert(first + i, d.number(widths[i], 520.0)) }
+    // The letters of a drawn font have a measure of their own.
+    let is_drawn = d.tag(id, "Subtype") == "Type3"
+    let own = d.items(id, "FontMatrix")
+    let by = if is_drawn && own.len == 6 { matrix_of([d.number(n, 0.0) for n in own]) } else { Matrix { a: 0.001 } }
+    let widest: f64 = 0.0
+    for i in 0..widths.len {
+        let wide = d.number(widths[i], 520.0) * by.a * 1000.0
+        f.advances.insert(first + i, wide)
+        widest = std.f64.max(widest, std.f64.abs(wide) / 1000.0)
+    }
+    if is_drawn {
+        f.is_drawn = true
+        let own = (try d.rect(d.get(id, "FontBBox"))).ok()
+        let high = if own is .Some(b) { std.f64.max(std.f64.abs(b.y0), std.f64.abs(b.y1)) * std.f64.abs(by.d) } else { 0.0 }
+        f.tall = if high > 1e-6 { high / 0.75 } else { std.f64.max(widest, 0.001) * 1.2 }
+    }
+    if !composite && widths.len > 0 {
+        // Codes that the list leaves out have a width of their own, which is mostly nothing.
+        let missing = d.at(d.get(id, "FontDescriptor"), "MissingWidth", 0.0) * by.a * 1000.0
+        for code in 0..256 {
+            if f.advances.contains(code) { continue }
+            f.advances.insert(code, standard_width(f.base, code, f.unicode.get_cloned(code) ?? "") ?? missing)
+        }
+    }
     if !composite && widths.len == 0 && id != 0 {
         // Such a file counts on the reader to know the font.
         f.borrow_widths(mut d.standard)
@@ -264,21 +401,35 @@ fn Book.typeface(mut d: Book, id: u64) -> Typeface fails { tool_core.Error } {
 /// A character code of a run: where its text starts in that of the run, and how far it is from the start, in thousandths of
 /// the size of the font until the run is finished, and then in its own measure.
 @derive(Copy)
-struct Letter { code: u64, at: u64, x: f64 }
+struct Letter {
+    code: u64, at: u64, x: f64,
+    /// How wide it is, measured the same way, and with how many bytes it is written.
+    wide: f64 = 0.0, size: u64 = 1,
+    /// Which operand of its operator holds it, and where in there.
+    part: u64 = 0, from: u64 = 0,
+}
 
 fn Typeface.letters(f: Typeface, data: [u8], mut out: std.bytes.Bytes, mut advance: f64, mut budget: u64, mut marks: Vec<Letter>) fails { tool_core.Error } {
     let i: u64 = 0
     while i < data.len {
-        if f.step > data.len - i { fail tool_core.error("Incomplete character code in a PDF font.") }
-        let code = as_code(data[i..i + f.step])
-        i += f.step
-        marks.push(Letter { code, at: out.len(), x: advance })
+        let step = f.length_at(data, i)
+        let code = as_code(data[i..i + step])
+        let raw = data[i..i + step]
+        i += step
+        marks.push(Letter { code, at: out.len(), x: advance, size: step, from: i - step })
         if f.unicode.get_view(code) is .Some(word) { out.push_str(word) }
         else if !f.composite && code <= 255 { out.push_scalar(code_pages.from_windows(code.to_u8())) }
+        else if f.codes is .Paired(page) { out.push_str(code_pages.decode(raw, page)) }
         else if code < 0xd800 || code > 0xdfff && code <= 0xffff { out.push_scalar(code.to_u32()) }
         else { out.push_scalar(0xfffd) }
         let width: f64 = if code == 32 { 278.0 } else if code == 105 || code == 108 { 222.0 } else { f.fallback }
-        advance += std.f64.clamp(f.advances.get_cloned(code) ?? width, -10000.0, 10000.0)
+        // What stands on one byte, or is a letter of ours, takes half of the room in the fonts of the East.
+        if f.composite && !f.is_plain && f.cids.is_empty() { width = if step == 1 || code < 256 { f.fallback / 2.0 } else { f.fallback } }
+        let key = if f.cids.is_empty() { code } else { f.cids.get_cloned(code) ?? 0 }
+        let is_known = !f.composite || f.is_plain
+        let wide = std.f64.clamp(if is_known { f.advances.get_cloned(key) ?? width } else { width }, -1000000.0, 1000000.0)
+        advance += wide
+        marks[marks.len() - 1].wide = wide
         if out.len() > 262144 || budget == 0 { fail tool_core.error(TOO_BIG) }
         budget -= 1
     }

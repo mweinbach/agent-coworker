@@ -108,13 +108,25 @@ test "names that leave the package are refused" {
         ("", "Office package contains an empty or NUL-terminated entry path."),
         ("a\0b", "Office package contains an empty or NUL-terminated entry path."),
         ("/a", "Office package contains unsafe path separator or root prefix: /a"),
-        ("a\\b", "Office package contains unsafe path separator or root prefix: a\\b"),
+        ("\\a", "Office package contains unsafe path separator or root prefix: /a"),
+        ("a\\..\\..\\b", "Office package contains path traversal segment in entry: a/../../b"),
         ("c:a", "Office package contains drive-prefixed entry path: c:a"),
         ("a/../../b", "Office package contains path traversal segment in entry: a/../../b"),
     ] {
         assert open_error(zip_of([(name.clone(), "x")]), .Office) == why
     }
     assert open_error(zip_of([("a..b", "x")]), .Office) == ""
+}
+
+test "folders that are separated as on Windows" {
+    let a = Archive.open(zip_of([("xl\\worksheets\\sheet1.xml", "x")]), .Office)?
+    assert a.names() == ["xl/worksheets/sheet1.xml"]
+    let w = ArchiveWriter.new()
+    w.add_entry(a, 0)
+    let copy = ArchiveWriter.finish(move w, b"")?
+    for byte in copy { assert byte != '\\' }
+    let again = Archive.open(move copy, .Office)?
+    assert again.read("xl/worksheets/sheet1.xml")? == b"x"
 }
 
 test "hostile archives are refused" {

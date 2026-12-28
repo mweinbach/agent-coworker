@@ -30,6 +30,10 @@ pub struct Plan {
     pub hidden: Vec<Hidden> = [],
     /// Folders of which only a part is to be seen. For macOS, `hidden` says it.
     pub partial: Vec<Partial> = [],
+    /// What a command on Windows may read. The other systems let it read all that isn't hidden.
+    pub readable: Vec<str> = [],
+    /// Also to be read there, but the command can do without.
+    pub tools: Vec<str> = [],
     /// Names by which macOS can find the command's processes.
     pub marks: Vec<str> = [],
 }

@@ -200,12 +200,14 @@ fn Book.rect(d: Book, slot: u64) -> Box fails { tool_core.Error } {
 }
 
 fn Book.geometry(d: Book, page: u64) -> Geometry fails { tool_core.Error } {
-    let crop = d.inherited(page, "CropBox")?
-    let media = d.inherited(page, "MediaBox")?
-    let media_box = d.rect(media)?
-    let r = if crop > 0 { d.rect(crop)? } else { media_box }
+    // Without a size that makes sense, a page is a sheet of letter paper, as in other readers.
+    let r = (try d.rect(d.inherited(page, "MediaBox")?)).ok() ?? Box { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+    if r.w() < 1.0 || r.h() < 1.0 { r = Box { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 } }
+    if (try d.rect(d.inherited(page, "CropBox")?)) is .Ok(crop) && crop.overlaps(r) && crop.w() >= 1.0 && crop.h() >= 1.0 {
+        r = Box { x0: std.f64.max(crop.x0, r.x0), y0: std.f64.max(crop.y0, r.y0), x1: std.f64.min(crop.x1, r.x1), y1: std.f64.min(crop.y1, r.y1) }
+    }
     check_size(r.w(), r.h())?
-    let rotate = d.number(d.inherited(page, "Rotate")?, 0.0).to_i64()
+    let rotate = std.f64.round(d.number(d.inherited(page, "Rotate")?, 0.0) / 90.0).to_i64() * 90
     let turn = (rotate % 360 + 360) % 360
     let x: f64 = r.x0
     let y: f64 = r.y0

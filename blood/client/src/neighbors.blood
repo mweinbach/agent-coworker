@@ -1,0 +1,44 @@
+/// Other projects that the server of a connection has open too, each with a socket and a token of its own.
+///
+/// Only the connection that started the server can ask for them, on the pipe that nobody else has. The server never
+/// takes such an order from a socket.
+namespace client
+
+/// Asks for the project in `path` next to the open one. The answer is `.Opened`, and the same path again gets the same
+/// server.
+pub fn Worker.open(w: Worker, path: str) -> bool { path != "" && path.len() <= 4096 && w.queue(.Open(path.clone())) }
+
+/// Closes a project that `.Opened` told of. What still runs there stops.
+pub fn Worker.shut(w: Worker, path: str) -> bool { path != "" && path.len() <= 4096 && w.queue(.Shut(path.clone())) }
+
+fn order(kind: str, path: str) -> str { loose.object([("type",loose.text(kind)),("path",loose.text(path))]).encode() }
+
+/// What a line of the server's output says about another project. Other lines don't matter here.
+fn opened(line: str) -> Option<Event> {
+    let v = std.json.Value.parse(line) ?? return .None
+    if loose.text_at(v,"type") != .Some("workspace_opened") { return .None }
+    let path = loose.text_at(v,"path") ?? return .None
+    let said = loose.text_at(v,"error") ?? ""
+    let broken = Event.Opened { path: path.clone(), url: "", token: "", error: if said == "" { "The project could not be opened next to the others. Try again." } else { said.clone() } }
+    if said != "" { return .Some(broken) }
+    let .Ok(peer) = try endpoint(loose.text_at(v,"wsUrl") ?? "",loose.text_at(v,"browserAccessToken") ?? "") else { return .Some(broken) }
+    if peer.token == "" { return .Some(broken) }
+    .Some(.Opened { path, url: peer.ws, token: peer.token, error: "" })
+}
+
+test "only the server's own line opens another project, and its token stays out of a refusal" {
+    let good = r#"{"type":"workspace_opened","path":"/b","wsUrl":"ws://127.0.0.1:4100/ws","browserAccessToken":"fake-token"}"#
+    assert opened(good) is .Some(.Opened { path: "/b", url: "ws://127.0.0.1:4100/ws", token: "fake-token", error: "" })
+    assert opened(r#"{"type":"workspace_opened","path":"/b","error":"This folder is gone."}"#) is .Some(.Opened { url: "", error: "This folder is gone.", .. })
+    for bad in [r#"{"type":"workspace_opened","path":"/b","wsUrl":"ws://127.0.0.1:4100/ws"}"#,
+        r#"{"type":"workspace_opened","path":"/b","wsUrl":"ws://elsewhere:4100/ws","browserAccessToken":"fake-token"}"#] {
+        let .Some(.Opened { url, token, error, .. }) = opened(bad) else { assert false; return }
+        assert url == "" && token == "" && error != "" && !error.contains("fake")
+    }
+    for other in ["","not JSON",r#"{"type":"server_startup_progress"}"#,r#"{"type":"workspace_closed","path":"/b"}"#] { assert opened(other).is_none() }
+}
+
+test "a path of any spelling stays one line and one value" {
+    let line = order("open_workspace","/a \"b\"\n{c}")
+    assert !line.contains("\n") && loose.text_at(std.json.Value.parse(line)?,"path") == .Some("/a \"b\"\n{c}")
+}

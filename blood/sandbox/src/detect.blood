@@ -9,7 +9,7 @@ pub const BWRAP_PATH: str = "COWORK_BWRAP_PATH"
 
 priv const TRY_NS: u64 = 5_000_000_000
 
-priv fn find_backend(env: std.sys.EnvMap) -> sandbox_core.Backend needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn find_backend(env: std.sys.EnvMap) -> sandbox_core.Backend needs { SandboxSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match std.os.target() {
         .MacOs => if is_apples(sandbox_core.SANDBOX_EXEC) { .Seatbelt } else {
             .Missing { warning: "macOS sandbox-exec not found at /usr/bin/sandbox-exec — commands run unsandboxed." }
@@ -21,8 +21,13 @@ priv fn find_backend(env: std.sys.EnvMap) -> sandbox_core.Backend needs { std.sy
             if bwrap_works(program) { return .Bubblewrap { program } }
             .Missing { warning: "bubblewrap (bwrap) is installed but unusable here (unprivileged user namespaces are likely disabled by kernel.apparmor_restrict_unprivileged_userns or similar) — commands run unsandboxed." }
         }
-        // Microsoft's sandbox is a Rust crate, so it needs a small program of its own that we don't have yet.
-        .Windows => .Missing { warning: "Cowork has no sandbox for Windows yet — commands run unsandboxed." }
+        .Windows => {
+            if !has_windows_sandbox() {
+                return .Missing { warning: "This Windows has no sandbox for commands — commands run unsandboxed. Windows 11 has one since version 24H2, with its latest updates." }
+            }
+            if windows_sandbox_works() { return .Windows }
+            .Missing { warning: "The sandbox of this Windows doesn't start commands — commands run unsandboxed." }
+        }
         _ => .Missing { warning: "No OS sandbox backend for platform \"${config.host_platform()}\" — commands run unsandboxed." }
     }
 }

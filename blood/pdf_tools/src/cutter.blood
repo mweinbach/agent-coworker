@@ -1,0 +1,737 @@
+/// Takes parts out of a page while its program is read. Every operator that shows something in an area is written anew without
+/// that part, and everything else stays as it is, byte for byte: letters leave a gap of the same width, shapes and lines are cut
+/// at the edges, and pixels lose what they had. Forms and pictures that other pages use as well are copied before.
+namespace pdf_tools
+
+/// How many points the cut shapes of a page can have.
+const MAX_CUT_POINTS: u64 = 3000000
+
+@derive(std.Default)
+struct Knife {
+    is_on: bool = false,
+    /// All that touches these goes.
+    zones: Vec<Box> = [],
+    /// The places of found text. Letters go when they are found, or when their middle is in there.
+    hits: Vec<Box> = [],
+    spans: Vec<(u64, u64)> = [],
+    /// The parts of the text of the page that were taken out.
+    removed: Vec<(u64, u64)> = [],
+    /// Which words must not stay in what the page says about itself.
+    judge: Judge = Judge {},
+    /// Streams that this page doesn't show any more.
+    gone: Vec<u64> = [],
+    /// Pictures and forms that it still shows.
+    used: Vec<u64> = [],
+    /// Numbers of marked content that lost something, with the page or form that they count in.
+    marks: Vec<(u64, u64)> = [],
+    points: u64 = 0,
+    letters: u64 = 0, pictures: u64 = 0, shapes: u64 = 0,
+}
+
+/// Something that the new program of a stream needs from its resources.
+struct Added { kind: str, name: str, slot: u64 }
+
+/// Marked content that is open.
+struct Marked { start: u64, end: u64, tag: str, number: Option<u64> = .None, properties: u64 = 0, is_inline: bool = false, touched: bool = false }
+
+/// What is written instead of an operator.
+struct Cuts {
+    edits: Vec<Patch> = [],
+    added: Vec<Added> = [],
+    /// Where the path that is being made is in the program.
+    path: Vec<(u64, u64)> = [],
+    open: Vec<Marked> = [],
+    even_clip: bool = false,
+    /// Whether the changes only leave out what does nothing, such as remarks.
+    is_cosmetic: bool = true,
+    in_text: bool = false,
+    /// Whether letters that limit what is painted later were cut, and whether some stayed.
+    clips_cut: bool = false, clips_kept: bool = false,
+}
+
+fn Box.grown(b: Box, by: f64) -> Box { Box { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by } }
+fn Box.holds(b: Box, x: f64, y: f64) -> bool { x > b.x0 && x < b.x1 && y > b.y0 && y < b.y1 }
+
+fn Knife.near(k: Knife, b: Box) -> Vec<Box> {
+    let out = [z for z in k.zones if z.overlaps(b)]
+    for h in k.hits { if h.overlaps(b) { out.push(h) } }
+    out
+}
+
+fn Interpreter.touch(mut m: Interpreter) {
+    m.cuts.is_cosmetic = false
+    for mark in mut m.cuts.open { mark.touched = true }
+}
+
+fn Interpreter.replace(mut m: Interpreter, op: Operand, code: str) {
+    m.cuts.is_cosmetic = false
+    m.cuts.edits.push(Patch { start: m.start, end: op.end, code: code.clone() })
+}
+
+/// A name for something new in the resources of this stream.
+fn Interpreter.add_resource(mut m: Interpreter, mut d: Book, kind: str, slot: u64) -> str {
+    let id = d.indirect(slot)
+    let name = "Cut${d.objects[id].number}"
+    while d.get(d.get(m.resources, kind), name) != 0 { name.push("x") }
+    m.cuts.added.push(Added { kind: kind.clone(), name: name.clone(), slot })
+    name
+}
+
+fn Interpreter.open_mark(mut m: Interpreter, op: Operand, args: [Operand], d: Book, page: Scene) {
+    let mark = Marked { start: m.start, end: op.end, tag: if args.len > 0 { args[0].word.clone() } else { "Span" } }
+    if op.word == "BDC" && args.len > 1 {
+        if args[1].kind == .Name { mark.properties = d.get(d.get(m.resources, "Properties"), args[1].word) } else { mark.is_inline = true }
+        for i in 2..args.len {
+            if args[i].kind == .Number && args[i - 1].word == "MCID" && args[i].number >= 0.0 { mark.number = .Some(args[i].number.to_u64()) }
+        }
+        if mark.properties != 0 && d.get(mark.properties, "MCID") != 0 { mark.number = .Some(d.dim(mark.properties, "MCID")) }
+    }
+    for arg in args { if arg.kind == .Bytes && page.knife.judge.knows(pdf_text_string(arg.bytes)) { mark.touched = true; m.cuts.is_cosmetic = false } }
+    m.cuts.open.push(move mark)
+}
+
+/// Marked content can say in words what it shows. That goes too when something in there was cut.
+fn Interpreter.close_mark(mut m: Interpreter, mut d: Book, mut k: Knife) {
+    let mark = m.cuts.open.pop() catch { NotFound => return }
+    if !mark.touched { return }
+    if mark.number is .Some(n) { k.marks.push((m.owner, n)) }
+    if mark.properties != 0 { for key in SAYING_KEYS { d.set(mark.properties, key, 0) } }
+    if !mark.is_inline { return }
+    m.cuts.is_cosmetic = false
+    let tag = std.bytes.Bytes.new()
+    push_name(mut tag, mark.tag)
+    let tag_text = tag.to_str() ?? "/Span"
+    let code = if mark.number is .Some(n) { "$tag_text <</MCID $n>> BDC" } else { "$tag_text BMC" }
+    m.cuts.edits.push(Patch { start: mark.start, end: mark.end, code })
+}
+
+const SAYING_KEYS: [str; 5] = ["ActualText", "Alt", "E", "T", "Contents"]
+
+/// The box of a letter on the page, as tight as its shape when the file has it.
+fn Program.letter_box(mut p: Program, letter: Letter, size: f64, tall: f64, scale: f64, t: Matrix) -> Box {
+    if p.font is .Some(_) || p.old is .Some(_) {
+        if path_box(p.letter(letter.code)) is .Some(b) {
+            let k = size / p.units
+            return t.box(area([letter.x + b.x0 * k * scale, b.y0 * k, letter.x + b.x1 * k * scale, b.y1 * k]))
+        }
+    }
+    t.box(area([letter.x, -0.2 * size * tall, letter.x + letter.wide, 0.75 * size * tall]))
+}
+
+/// Takes letters out of a text. `t` is where the text starts, and `lo` where its words are in those of the page.
+fn Interpreter.cut_text(mut m: Interpreter, args: [Operand], op: Operand, t: Matrix, letters: [Letter], text: str, lo: u64, mut d: Book, mut page: Scene) {
+    let state = m.state
+    let font = page.faces[state.font]
+    let size = state.size
+    let far = if letters.len == 0 { 0.0 } else { letters[letters.len - 1].x + letters[letters.len - 1].wide }
+    let em = std.f64.abs(size)
+    let whole = if font.is_vertical { t.box(area([-em, -em * (letters.len.to_f64() + 1.0), far + em, em])) }
+        else { t.box(area([-em, -1.5 * em * font.tall, std.f64.max(far, if font.is_plain { far } else { em * letters.len.to_f64() }) + em, 1.5 * em * font.tall])) }
+    let near = page.knife.near(whole)
+    let is_clip = state.mode > 3
+    let spans = [s for s in page.knife.spans if s.0 < lo + text.len() && s.1 > lo]
+    if near.is_empty() && spans.is_empty() { if is_clip && letters.len > 0 { m.cuts.clips_kept = true }; return }
+    let zones = [z for z in page.knife.zones if z.overlaps(whole)]
+    let hits = [h for h in page.knife.hits if h.overlaps(whole)]
+    let cut: Vec<bool> = Vec.with_capacity(letters.len)
+    let some = false
+    let p = if font.slot == 0 || font.is_drawn { Program {} } else { d.take_program(font.slot) }
+    for i in 0..letters.len {
+        let letter = letters[i]
+        let at = lo + letter.at
+        let next = if i + 1 < letters.len { lo + letters[i + 1].at } else { lo + text.len() }
+        let gone = for s in spans { if at < s.1 && (next > s.0 || at > s.0) && (next > at || at > s.0) { break true } } else { false }
+        if !gone && !near.is_empty() {
+            // Where the letters of these are isn't known well enough to keep a part.
+            if !font.is_plain || font.is_vertical { gone = !zones.is_empty() }
+            else {
+                let b = p.letter_box(letter, size, font.tall, state.scale, t)
+                // A shape can be missing or wrong in the file, so the body of the letter counts as well.
+                let body = t.box(area([letter.x, 0.0, letter.x + letter.wide, 0.5 * size * font.tall]))
+                for z in zones { if z.overlaps(b.grown(-0.1)) || z.overlaps(body.grown(-0.1)) || z.holds((body.x0 + body.x1) / 2.0, (body.y0 + body.y1) / 2.0) || z.holds((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0) { gone = true; break } }
+                if !gone { for h in hits { if h.holds((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0) { gone = true; break } } }
+            }
+        }
+        cut.push(gone)
+        if gone { some = true }
+    }
+    if font.slot != 0 && !font.is_drawn { d.programs.insert(font.slot, move p) }
+    if is_clip { for c in cut { if c { m.cuts.clips_cut = true } else { m.cuts.clips_kept = true } } }
+    if !some { return }
+    let code = std.bytes.Bytes.new()
+    if op.word == "'" { code.push_str("T* ") }
+    if op.word == "\"" && args.len >= 3 { code.push_str("${decimal(args[0].number)} Tw ${decimal(args[1].number)} Tc T* ") }
+    code.push_byte('[')
+    let gap: f64 = 0.0
+    let next: u64 = 0
+    let unit = size * state.scale / 1000.0
+    for part in (if op.word == "\"" && args.len >= 3 { 2u64 } else { 0u64 })..args.len {
+        if args[part].kind == .Number && op.word == "TJ" { gap += args[part].number; continue }
+        let is_open = false
+        while next < letters.len && letters[next].part == part {
+            let letter = letters[next]
+            let end = if next + 1 < letters.len { letters[next + 1].at } else { text.len() }
+            if cut[next] {
+                if is_open { code.push_byte('>'); is_open = false }
+                page.knife.removed.push((lo + letter.at, lo + end))
+                page.knife.letters += 1
+                let more = letter.wide + (state.tracking + if letter.code == ' ' && letter.size == 1 { state.word } else { 0.0 }) * state.scale
+                if std.f64.abs(unit) > 1e-9 { gap -= more / unit }
+            } else {
+                if gap != 0.0 {
+                    if is_open { code.push_byte('>'); is_open = false }
+                    code.push_str(decimal(gap))
+                    gap = 0.0
+                }
+                if !is_open { code.push_byte('<'); is_open = true }
+                for c in args[part].bytes[letter.from..letter.from + letter.size] { code.push_hex(c.to_u64(), 2, .Upper) }
+            }
+            next += 1
+        }
+        if is_open { code.push_byte('>') }
+    }
+    if gap != 0.0 { code.push_str(decimal(gap)) }
+    code.push_str("] TJ")
+    m.replace(op, code.to_str() ?? "")
+    m.touch()
+}
+
+/// A path as lines, each part by itself.
+fn flat_path(path: drawing.Path, mut points: u64) -> Vec<Vec<drawing.Point>> {
+    let out: Vec<Vec<drawing.Point>> = []
+    let line: Vec<drawing.Point> = []
+    for s in path.segments {
+        match s {
+            .Move(a) => { if !line.is_empty() { out.push(std.mem.take(mut line)) }; line.push(a) }
+            .Line(a) => line.push(a)
+            .Quad(a, b) => {
+                let from = if line.is_empty() { a } else { line[line.len() - 1] }
+                for i in 1..=8 {
+                    let t = i.to_f64() / 8.0
+                    let u = 1.0 - t
+                    line.push(drawing.Point.at(u * u * from.x + 2.0 * u * t * a.x + t * t * b.x, u * u * from.y + 2.0 * u * t * a.y + t * t * b.y))
+                }
+            }
+            .Cubic(a, b, c) => {
+                let from = if line.is_empty() { a } else { line[line.len() - 1] }
+                let long = std.f64.abs(a.x - from.x) + std.f64.abs(a.y - from.y) + std.f64.abs(b.x - a.x) + std.f64.abs(b.y - a.y) + std.f64.abs(c.x - b.x) + std.f64.abs(c.y - b.y)
+                let steps = std.f64.clamp(std.f64.sqrt(long) * 2.0, 4.0, 48.0).to_u64()
+                for i in 1..=steps {
+                    let t = i.to_f64() / steps.to_f64()
+                    let u = 1.0 - t
+                    let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                    line.push(drawing.Point.at(k0 * from.x + k1 * a.x + k2 * b.x + k3 * c.x, k0 * from.y + k1 * a.y + k2 * b.y + k3 * c.y))
+                }
+            }
+            .Close => if !line.is_empty() {
+                let first = line[0]
+                line.push(first)
+                out.push(std.mem.take(mut line))
+                // What comes next without a start begins here again.
+                line.push(first)
+            }
+        }
+    }
+    if line.len() > 1 { out.push(move line) }
+    for l in out { points += l.len() }
+    [l.clone() for l in out if l.len() > 1]
+}
+
+@derive(Copy, Eq)
+enum Side { Left, Right, Above, Below }
+
+/// How far a point is on the side that stays.
+fn Side.room(s: Side, edge: f64, p: drawing.Point) -> f64 {
+    match s { .Left => edge - p.x, .Right => p.x - edge, .Above => edge - p.y, .Below => p.y - edge }
+}
+
+/// The parts of polygons on one side of a line. Edges that run along the line don't change what is filled on that side.
+fn half_of(shape: [Vec<drawing.Point>], side: Side, edge: f64) -> Vec<Vec<drawing.Point>> {
+    let out: Vec<Vec<drawing.Point>> = []
+    for own in shape {
+        let kept: Vec<drawing.Point> = []
+        for i in 0..own.len() {
+            let a = own[i]
+            let b = own[(i + 1) % own.len()]
+            let (from, to) = (side.room(edge, a), side.room(edge, b))
+            if from >= 0.0 { kept.push(a) }
+            if from > 0.0 && to < 0.0 || from < 0.0 && to > 0.0 {
+                let t = from / (from - to)
+                kept.push(drawing.Point.at(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+            }
+        }
+        if kept.len() > 2 { out.push(move kept) }
+    }
+    out
+}
+
+fn lines_box(shape: [Vec<drawing.Point>]) -> Box {
+    let out = Box { x0: 1e18, y0: 1e18, x1: -1e18, y1: -1e18 }
+    for l in shape { for a in l { out = out.join(Box { x0: a.x, y0: a.y, x1: a.x, y1: a.y }) } }
+    out
+}
+
+/// A filled shape without the areas, in pieces that don't touch each other.
+fn without_zones(shape: Vec<Vec<drawing.Point>>, zones: [Box], mut left: u64) -> Vec<Vec<Vec<drawing.Point>>> fails { tool_core.Error } {
+    let pieces: Vec<Vec<Vec<drawing.Point>>> = [shape.clone()]
+    for z in zones {
+        let next: Vec<Vec<Vec<drawing.Point>>> = []
+        for piece in move pieces {
+            if !lines_box(piece).overlaps(z) { next.push(move piece); continue }
+            let above = half_of(piece, .Above, z.y0)
+            let below = half_of(piece, .Below, z.y1)
+            let row = half_of(half_of(piece, .Below, z.y0), .Above, z.y1)
+            for part in [above, below, half_of(row, .Left, z.x0), half_of(row, .Right, z.x1)] {
+                let b = lines_box(part)
+                if part.is_empty() || b.w() < 1e-6 || b.h() < 1e-6 { continue }
+                let count: u64 = 0
+                for l in part { count += l.len() }
+                if count > left { fail tool_core.error(TOO_BIG) }
+                left -= count
+                next.push(part.clone())
+            }
+        }
+        pieces = move next
+    }
+    pieces
+}
+
+/// The parts of a line outside of the areas.
+fn line_outside(line: [drawing.Point], zones: [Box]) -> Vec<Vec<drawing.Point>> {
+    let out: Vec<Vec<drawing.Point>> = []
+    let now: Vec<drawing.Point> = [line[0]]
+    for i in 1..line.len {
+        let (a, b) = (line[i - 1], line[i])
+        let gaps: Vec<(f64, f64)> = []
+        for z in zones {
+            let (from, to) = (0.0f64, 1.0f64)
+            for side in [Side.Left, .Right, .Above, .Below] {
+                let edge = match side { .Left => z.x0, .Right => z.x1, .Above => z.y0, .Below => z.y1 }
+                let (p, q) = (side.room(edge, a), side.room(edge, b))
+                // On the outer side of one edge means outside of the area.
+                if p >= 0.0 && q >= 0.0 { from = 1.0; to = 0.0 }
+                else if p > 0.0 { from = std.f64.max(from, p / (p - q)) }
+                else if q > 0.0 { to = std.f64.min(to, p / (p - q)) }
+            }
+            if from < to { gaps.push((from, to)) }
+        }
+        gaps.sort_by() { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+        let at: f64 = 0.0
+        for g in gaps {
+            if g.0 > at { now.push(between(a, b, g.0)) }
+            if g.0 >= at {
+                if now.len() > 1 { out.push(std.mem.take(mut now)) }
+                now.clear()
+            }
+            if g.1 > at { at = g.1; now = [between(a, b, at)] }
+        }
+        if at < 1.0 { now.push(b) } else { now = [b] }
+    }
+    if now.len() > 1 { out.push(move now) }
+    out
+}
+
+fn between(a: drawing.Point, b: drawing.Point, t: f64) -> drawing.Point { drawing.Point.at(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t) }
+
+fn push_lines(mut out: std.bytes.Bytes, lines: [Vec<drawing.Point>], back: drawing.Transform) {
+    for l in lines {
+        for i in 0..l.len() {
+            let p = back.apply(l[i])
+            out.push_str("${decimal(p.x)} ${decimal(p.y)} ${if i == 0 { "m" } else { "l" }}\n")
+        }
+    }
+}
+
+fn push_path(mut out: std.bytes.Bytes, path: drawing.Path, back: drawing.Transform) {
+    for s in path.segments {
+        match s {
+            .Move(a) => push_points(mut out, [back.apply(a)], "m")
+            .Line(a) => push_points(mut out, [back.apply(a)], "l")
+            .Quad(a, b) => push_points(mut out, [back.apply(a), back.apply(b)], "v")
+            .Cubic(a, b, c) => push_points(mut out, [back.apply(a), back.apply(b), back.apply(c)], "c")
+            .Close => out.push_str("h\n")
+        }
+    }
+}
+
+fn push_points(mut out: std.bytes.Bytes, points: [drawing.Point], op: str) {
+    for p in points { out.push_str("${decimal(p.x)} ${decimal(p.y)} ") }
+    out.push_str("$op\n")
+}
+
+/// Whether a path is only a few boxes, which tell nothing.
+fn is_plain_path(path: drawing.Path) -> bool {
+    for s in path.segments { if s is .Cubic(_, _, _) || s is .Quad(_, _) { return false } }
+    path.segments.len() <= 24
+}
+
+/// Does what an operator needs before it is carried out.
+fn Interpreter.cut(mut m: Interpreter, op: Operand, args: [Operand], mut d: Book, mut page: Scene) fails { tool_core.Error } {
+    match op.word {
+        "Q" => if m.stack.is_empty() { m.cuts.edits.push(Patch { start: m.start, end: op.end, code: "" }) }
+        "BT" => { m.cuts.in_text = true; m.cuts.clips_cut = false; m.cuts.clips_kept = false }
+        "ET" => {
+            m.cuts.in_text = false
+            // Without its letters it would limit nothing at all.
+            if m.cuts.clips_cut && !m.cuts.clips_kept { m.replace(op, "ET 0 0 0 0 re W n") }
+        }
+        "BDC" | "BMC" => m.open_mark(op, args, d, page)
+        "EMC" => m.close_mark(mut d, mut page.knife)
+        "m" | "l" | "c" | "v" | "y" | "h" | "re" => m.cuts.path.push((m.start, op.end))
+        "W" | "W*" => { m.cuts.path.push((m.start, op.end)); m.cuts.even_clip = op.word == "W*" }
+        "f" | "F" | "f*" | "s" | "S" | "b" | "b*" | "B" | "B*" | "n" => m.cut_path(op, mut d, mut page)?
+        "gs" => if args.len == 1 { m.cut_state(op, d.get(d.get(m.resources, "ExtGState"), args[0].word), mut d, mut page)? }
+        // A gradient tells nothing, but the ones made of many small pieces can be a drawing.
+        "sh" => if args.len > 0 && m.state.clip > 0 && d.dim(d.get(d.get(m.resources, "Shading"), args[args.len - 1].word), "ShadingType") > 3 {
+            if path_box(page.clips[m.state.clip - 1].path) is .Some(b) && !page.knife.near(b).is_empty() { m.replace(op, ""); m.touch() }
+        }
+        _ => {}
+    }
+}
+
+/// Cuts the path that `op` is about to paint.
+fn Interpreter.cut_path(mut m: Interpreter, op: Operand, mut d: Book, mut page: Scene) fails { tool_core.Error } {
+    let places = std.mem.take(mut m.cuts.path)
+    let .Some(around) = path_box(m.path) else { return }
+    let t = m.state.matrix
+    let k = std.f64.sqrt(std.f64.abs(t.a * t.d - t.b * t.c))
+    let strokes = one_of(op.word, ["S", "s", "B", "B*", "b", "b*"])
+    let fills = !strokes && op.word != "n" || one_of(op.word, ["B", "B*", "b", "b*"])
+    let wide = if strokes { std.f64.max(m.state.width * std.f64.max(k, 1e-3), 0.1) * 0.75 } else { 0.0 }
+    let zones = page.knife.near(around.grown(wide + 0.001))
+    if zones.is_empty() || !strokes && !fills && (!m.pending_clip || is_plain_path(m.path)) { return }
+    let path = m.path.clone()
+    if op.word == "s" || op.word == "b" || op.word == "b*" { path.close() }
+    let code = std.bytes.Bytes.new()
+    let back = t.transform().inverse() ?? drawing.Transform.scale(0.0, 0.0)
+    let points: u64 = 0
+    let lines = flat_path(path, mut points)
+    page.knife.points += points
+    let left = MAX_CUT_POINTS - std.num.min(MAX_CUT_POINTS, page.knife.points)
+    if left == 0 { fail tool_core.error(TOO_BIG) }
+    if fills {
+        let pattern = m.cut_pattern(around, zones, mut d, mut page)?
+        if !pattern.is_empty() { code.push_str("q $pattern scn\n") }
+        for piece in without_zones(lines, zones, mut left)? {
+            push_lines(mut code, piece, back)
+            code.push_str(if op.word.ends_with("*") { "f*\n" } else { "f\n" })
+        }
+        if !pattern.is_empty() { code.push_str("Q\n") }
+    }
+    if strokes {
+        let grown = [z.grown(wide) for z in zones]
+        for part in subpaths(path) {
+            let .Some(own) = path_box(part) else { continue }
+            if !(grown.any { z => z.overlaps(own.grown(0.001)) }) { push_path(mut code, part, back); code.push_str("S\n"); continue }
+            for line in flat_path(part, mut points) {
+                let kept = line_outside(line, grown)
+                if !kept.is_empty() { push_lines(mut code, kept, back); code.push_str("S\n") }
+            }
+        }
+    }
+    if m.pending_clip {
+        if is_plain_path(m.path) { push_path(mut code, m.path, back) }
+        else {
+            let any = false
+            for piece in without_zones(lines, zones, mut left)? { push_lines(mut code, piece, back); any = true }
+            if !any { code.push_str("0 0 0 0 re\n") }
+        }
+        code.push_str(if m.cuts.even_clip { "W* n\n" } else { "W n\n" })
+    }
+    page.knife.points = MAX_CUT_POINTS - left
+    for (start, end) in places { m.cuts.edits.push(Patch { start, end, code: "" }) }
+    m.replace(op, code.to_str() ?? "")
+    if fills || strokes { page.knife.shapes += 1; m.touch() }
+}
+
+fn subpaths(path: drawing.Path) -> Vec<drawing.Path> {
+    let out: Vec<drawing.Path> = []
+    let start = drawing.Point.at(0.0, 0.0)
+    for s in path.segments {
+        if s is .Move(a) { out.push(drawing.Path {}); start = a }
+        if out.is_empty() { continue }
+        let i = out.len() - 1
+        // After a close, a line goes on from the start.
+        if !(s is .Move(_)) && !(out[i].segments.is_empty()) && out[i].segments[out[i].segments.len() - 1] is .Close {
+            out.push(drawing.Path {})
+            i += 1
+            out[i].move_to(start.x, start.y)
+        }
+        out[i].segments.push(s)
+    }
+    out
+}
+
+/// A pattern that is drawn once is a picture like any other. Gives the name of the pattern that has its areas cut, or "".
+fn Interpreter.cut_pattern(mut m: Interpreter, around: Box, zones: [Box], mut d: Book, mut page: Scene) -> str fails { tool_core.Error } {
+    let slot = m.state.fill_pattern
+    if slot == 0 || d.objects[slot].kind != .Stream || d.dim(slot, "PatternType") != 1 || d.dim(slot, "PaintType") == 2 { return "" }
+    let place = d.transform(slot).then(m.base)?
+    let bounds = d.rect(d.get(slot, "BBox"))?
+    let (across, down) = (d.at(slot, "XStep", bounds.w()), d.at(slot, "YStep", bounds.h()))
+    let .Some(back) = place.transform().inverse() else { return "" }
+    let own = Matrix { a: back.sx, b: back.ky, c: back.kx, d: back.sy, e: back.tx, f: back.ty }.box(around)
+    // What is repeated can still be seen elsewhere.
+    let first_x = std.f64.floor((own.x0 - bounds.x1 + 0.01) / std.f64.max(std.f64.abs(across), 1e-6)) + 1.0
+    let last_x = std.f64.ceil((own.x1 - bounds.x0 - 0.01) / std.f64.max(std.f64.abs(across), 1e-6)) - 1.0
+    let first_y = std.f64.floor((own.y0 - bounds.y1 + 0.01) / std.f64.max(std.f64.abs(down), 1e-6)) + 1.0
+    let last_y = std.f64.ceil((own.y1 - bounds.y0 - 0.01) / std.f64.max(std.f64.abs(down), 1e-6)) - 1.0
+    if first_x != last_x || first_y != last_y { return "" }
+    let at = Matrix { e: first_x * std.f64.abs(across), f: first_y * std.f64.abs(down) }.then(place)?
+    let made = m.cut_apart(slot, at, zones, mut d, mut page)?
+    if made == 0 { return "" }
+    let name = m.add_resource(mut d, "Pattern", made)
+    "/$name"
+}
+
+/// Cuts a form that is not part of the text of the page, such as a pattern or a mask. Gives the new one, or 0.
+fn Interpreter.cut_apart(m: Interpreter, slot: u64, place: Matrix, zones: [Box], mut d: Book, mut page: Scene) -> u64 fails { tool_core.Error } {
+    let aside = Scene { page: page.page, geometry: page.geometry.clone(), resources: page.resources, tokens: page.tokens }
+    aside.knife = Knife { is_on: true, zones: zones.to_vec(), points: page.knife.points }
+    let own = d.get(slot, "Resources")
+    let resources = if own == 0 { m.resources } else { own }
+    let data = d.unpack(slot)?
+    let child = Interpreter { state: Graphics { matrix: place }, resources, depth: m.depth + 1, owner: slot, base: place }
+    child.scan(data, mut d, mut aside)?
+    page.tokens = aside.tokens
+    page.knife.points = aside.knife.points
+    page.knife.gone.append_copy(aside.knife.gone)
+    page.used.append_copy(aside.used)
+    if child.cuts.edits.is_empty() || child.cuts.is_cosmetic { page.used.push(slot); return 0 }
+    page.knife.gone.push(slot)
+    child.rewritten(slot, data, mut d)?
+}
+
+/// A copy of a form with its new program.
+fn Interpreter.rewritten(mut m: Interpreter, slot: u64, data: [u8], mut d: Book) -> u64 fails { tool_core.Error } {
+    let code = patched(data, std.mem.take(mut m.cuts.edits))?
+    let copy = d.copy_dict(slot)
+    d.objects[copy].kind = .Stream
+    for key in ["PieceInfo", "Metadata", "OPI", "Ref", "DecodeParms", "Filter", "LastModified"] { d.set(copy, key, 0) }
+    d.pack(copy, move code)
+    let resources = d.with_added(m.resources, m.cuts.added)
+    if resources != 0 { d.set(copy, "Resources", resources) }
+    d.indirect(copy)
+}
+
+/// Puts bytes into a stream, smaller when that helps.
+fn Book.pack(mut d: Book, slot: u64, move bytes: Vec<u8>) {
+    if bytes.len() > 128 {
+        d.put_name(slot, "Filter", "FlateDecode")
+        d.objects[slot].bytes = std.compress.deflate.deflate_zlib(bytes)
+    } else { d.objects[slot].bytes = move bytes }
+}
+
+fn Book.with_added(mut d: Book, resources: u64, added: [Added]) -> u64 {
+    if added.len == 0 { return resources }
+    let own = d.copy_dict(resources)
+    let done: Vec<str> = []
+    for a in added {
+        if !done.contains(a.kind) {
+            let group = d.copy_dict(d.get(own, a.kind))
+            d.set(own, a.kind, group)
+            done.push(a.kind.clone())
+        }
+        d.set(d.get(own, a.kind), a.name, a.slot)
+    }
+    own
+}
+
+/// A program with its changes. One change can be inside of another, which counts then.
+fn patched(data: [u8], move edits: Vec<Patch>) -> Vec<u8> fails { tool_core.Error } {
+    edits.sort_by() { a, b => if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) } }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for e in edits {
+        if e.start < at { continue }
+        out.push_bytes(data[at..e.start])
+        out.push_byte(' ')
+        out.push_str(e.code)
+        out.push_byte(' ')
+        if out.len() > STREAM_LIMIT { fail tool_core.error(TOO_BIG) }
+        at = e.end
+    }
+    out.push_bytes(data[at..])
+    out.into_vec()
+}
+
+fn Interpreter.cut_image(mut m: Interpreter, op: Operand, slot: u64, mut d: Book, mut page: Scene) fails { tool_core.Error } {
+    let t = m.state.matrix
+    let whole = t.box(area([0.0, 0.0, 1.0, 1.0]))
+    let zones = page.knife.near(whole.grown(-0.02))
+    if zones.is_empty() { page.used.push(slot); return }
+    page.knife.gone.push(slot)
+    page.knife.pictures += 1
+    m.touch()
+    for z in zones {
+        if z.x0 <= whole.x0 + 0.3 && z.y0 <= whole.y0 + 0.3 && z.x1 >= whole.x1 - 0.3 && z.y1 >= whole.y1 - 0.3 { m.replace(op, ""); return }
+    }
+    let copy = d.blackened(slot, t, zones)?
+    let name = m.add_resource(mut d, "XObject", copy)
+    m.replace(op, "/$name Do")
+}
+
+/// How many numbers a pixel of a picture has.
+fn Book.parts_of(mut d: Book, id: u64) -> u64 {
+    if d.is_stencil(id) { return 1 }
+    let space = d.get(id, "ColorSpace")
+    let list = d.objects[space].values.clone()
+    if !list.is_empty() {
+        match d.name_of(list[0]) {
+            "DeviceN" => return if list.len() > 1 { std.num.max(d.objects[list[1]].values.len(), 1) } else { 1 }
+            "Lab" => return 3
+            _ => {}
+        }
+    }
+    ((try d.space(space)).ok() ?? Space {}).parts
+}
+
+/// The pixels of a picture that an area touches, by rows: row, first and end.
+fn pixel_spans(t: Matrix, zones: [Box], w: u64, h: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let .Some(back) = t.transform().inverse() else { return [(y, 0u64, w) for y in 0..h] }
+    let to_unit = Matrix { a: back.sx, b: back.ky, c: back.kx, d: back.sy, e: back.tx, f: back.ty }
+    let (fw, fh) = (w.to_f64(), h.to_f64())
+    let is_straight = std.f64.abs(t.b) + std.f64.abs(t.c) < 1e-6 || std.f64.abs(t.a) + std.f64.abs(t.d) < 1e-6
+    let half_x = (std.f64.abs(t.a) / fw + std.f64.abs(t.c) / fh) / 2.0
+    let half_y = (std.f64.abs(t.b) / fw + std.f64.abs(t.d) / fh) / 2.0
+    for z in zones {
+        let u = to_unit.box(z)
+        let x0 = std.f64.clamp(std.f64.floor(u.x0 * fw), 0.0, fw).to_u64()
+        let x1 = std.f64.clamp(std.f64.ceil(u.x1 * fw), 0.0, fw).to_u64()
+        let y0 = std.f64.clamp(std.f64.floor((1.0 - u.y1) * fh), 0.0, fh).to_u64()
+        let y1 = std.f64.clamp(std.f64.ceil((1.0 - u.y0) * fh), 0.0, fh).to_u64()
+        for y in y0..std.num.max(y0, y1) {
+            if x0 >= x1 { break }
+            if is_straight { out.push((y, x0, x1)); continue }
+            let first = x1
+            let end = x0
+            let wide = Box { x0: z.x0 - half_x, y0: z.y0 - half_y, x1: z.x1 + half_x, y1: z.y1 + half_y }
+            for x in x0..x1 {
+                let (px, py) = t.xy((x.to_f64() + 0.5) / fw, 1.0 - (y.to_f64() + 0.5) / fh)
+                if wide.holds(px, py) { first = std.num.min(first, x); end = x + 1 }
+            }
+            if first < end { out.push((y, first, end)) }
+        }
+    }
+    out
+}
+
+const CANT_CUT: str = "An area covers a part of a picture that is saved in a way that can't be changed here"
+
+/// A copy of a picture whose pixels in the areas are all the same.
+fn Book.blackened(mut d: Book, id: u64, t: Matrix, zones: [Box]) -> u64 fails { tool_core.Error } {
+    let w = d.dim(id, "Width")
+    let h = d.dim(id, "Height")
+    d.decoded = 0
+    let (data, left) = d.decode(id)?
+    let copy = d.copy_dict(id)
+    d.objects[copy].kind = .Stream
+    for key in ["Alternates", "OPI", "Metadata", "PieceInfo", "DecodeParms", "Filter", "ID", "F", "Interpolate"] { d.set(copy, key, 0) }
+    if left == "DCTDecode" || left == "DCT" {
+        let rgba: Vec<u8> = []
+        let header = image.decode_into(data, image.Caps { max_pixels: IMAGE_PIXELS }, mut rgba) catch { _ => fail tool_core.error("$CANT_CUT (a damaged JPEG).") }
+        w = header.w.to_u64()
+        h = header.h.to_u64()
+        for (y, first, end) in pixel_spans(t, zones, w, h) {
+            for i in (y * w + first) * 4..(y * w + end) * 4 { rgba[i] = if i % 4 == 3 { 255 } else { 0 } }
+        }
+        d.put_int(copy, "Width", w)
+        d.put_int(copy, "Height", h)
+        d.put_int(copy, "BitsPerComponent", 8)
+        let space = d.get(id, "ColorSpace")
+        let list = d.objects[space].values.clone()
+        if !list.is_empty() && !one_of(d.name_of(list[0]), ["ICCBased", "CalRGB", "CalGray", "Lab"]) && d.parts_of(id) == 1 {
+            d.pack(copy, [rgba[i * 4] for i in 0..w * h])
+        } else {
+            let made = image.Image { w: header.w, h: header.h, pixels: move rgba }
+            d.objects[copy].bytes = image.jpeg_encode(made, 92) catch { _ => fail tool_core.error("$CANT_CUT.") }
+            d.put_name(copy, "Filter", "DCTDecode")
+            d.put_name(copy, "ColorSpace", "DeviceRGB")
+            d.set(copy, "Decode", 0)
+        }
+    } else {
+        if !left.is_empty() { fail tool_core.error("$CANT_CUT ($left). An area around all of the picture removes it.") }
+        if w == 0 || h == 0 || w > 60000 || h > 60000 { fail tool_core.error("$CANT_CUT.") }
+        let is_mask = d.is_stencil(id)
+        let bits = if is_mask { 1u64 } else { std.num.clamp(d.dim(id, "BitsPerComponent"), 1, 16) }
+        let pixel = bits * d.parts_of(id)
+        let row = (w * pixel + 7) / 8
+        if row * h > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+        for _ in data.len()..row * h { data.push(0) }
+        // A stencil has to be empty there, and that is a 1 unless it says otherwise.
+        let decode = d.items(id, "Decode")
+        let ones = is_mask && !(decode.len > 0 && d.number(decode[0], 0.0) > 0.5)
+        for (y, first, end) in pixel_spans(t, zones, w, h) {
+            for bit in y * row * 8 + first * pixel..y * row * 8 + end * pixel {
+                if bit % 8 == 0 && bit + 8 <= y * row * 8 + end * pixel { data[bit / 8] = if ones { 255 } else { 0 } }
+                let mask = 128u8 >> (bit % 8).to_u8()
+                if ones { data[bit / 8] = data[bit / 8] | mask } else { data[bit / 8] = data[bit / 8] & (255 - mask) }
+            }
+        }
+        d.pack(copy, move data)
+    }
+    // The shape of what was there can also be in how much of the picture shows.
+    for key in ["SMask", "Mask"] {
+        let mask = d.get(id, key)
+        if d.objects[mask].kind == .Stream { let own = d.blackened(mask, t, zones)?; d.set(copy, key, own) }
+    }
+    d.indirect(copy)
+}
+
+/// Cuts the mask that a graphics state brings along.
+fn Interpreter.cut_state(mut m: Interpreter, op: Operand, slot: u64, mut d: Book, mut page: Scene) fails { tool_core.Error } {
+    let mask = d.get(slot, "SMask")
+    let form = d.get(mask, "G")
+    if d.objects[mask].kind != .Dict || d.objects[form].kind != .Stream || m.depth > 8 { return }
+    let zones = page.knife.zones.clone()
+    zones.append_copy(page.knife.hits)
+    let made = m.cut_apart(form, d.transform(form).then(m.state.matrix)?, zones, mut d, mut page)?
+    if made == 0 { return }
+    let own_mask = d.copy_dict(mask)
+    d.set(own_mask, "G", made)
+    let state = d.copy_dict(slot)
+    d.set(state, "SMask", own_mask)
+    let name = m.add_resource(mut d, "ExtGState", state)
+    m.replace(op, "/$name gs")
+}
+
+/// Cuts a page and gives what happened, with the text that the page had. The areas are painted black.
+fn Book.cut_page(mut d: Book, index: u64, move knife: Knife) -> (Knife, str) fails { tool_core.Error } {
+    let page = d.pages[index]
+    let geometry = d.geometry(page)?
+    let data = d.contents(page)?
+    let resources = d.inherited(page, "Resources")?
+    let top = geometry.top
+    let pdf = geometry.pdf
+    let scene = Scene { page, geometry, resources, knife: move knife }
+    let m = Interpreter { state: Graphics { matrix: top }, resources, depth: 0, owner: page, base: top }
+    m.scan(data, mut d, mut scene)?
+    while !m.cuts.open.is_empty() { m.close_mark(mut d, mut scene.knife) }
+    if m.cuts.is_cosmetic && scene.knife.zones.is_empty() && scene.knife.hits.is_empty() {
+        scene.knife.used = std.mem.take(mut scene.used)
+        return (std.mem.take(mut scene.knife), std.mem.take(mut scene.text))
+    }
+    let code = std.bytes.Bytes.new()
+    code.push_str("q\n")
+    code.push_bytes(patched(data, std.mem.take(mut m.cuts.edits))?)
+    code.push_byte('\n')
+    if m.cuts.in_text { code.push_str("ET\n") }
+    for _ in 0..m.stack.len() + 1 { code.push_str("Q\n") }
+    code.push_str("q 0 g\n")
+    for z in scene.knife.zones.view_of() { code.push_str(black_box(pdf.box(z))) }
+    for z in scene.knife.hits.view_of() { code.push_str(black_box(pdf.box(z))) }
+    code.push_str("Q\n")
+    if code.len() > STREAM_LIMIT { fail tool_core.error(TOO_BIG) }
+    let stream = d.add(Object { kind: .Stream })
+    d.pack(stream, code.into_vec())
+    d.set(page, "Contents", d.indirect(stream))
+    let own = d.with_added(resources, m.cuts.added)
+    if own != 0 { d.set(page, "Resources", own) }
+    for key in ["Thumb", "PieceInfo", "Metadata", "LastModified"] { d.set(page, key, 0) }
+    scene.knife.used = std.mem.take(mut scene.used)
+    (std.mem.take(mut scene.knife), std.mem.take(mut scene.text))
+}
+
+fn black_box(b: Box) -> str { "${decimal(b.x0)} ${decimal(b.y0)} ${decimal(b.w())} ${decimal(b.h())} re f\n" }
+

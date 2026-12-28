@@ -4,14 +4,17 @@
 ///
 /// Scope and differences from Rust and Reader
 ///
-/// - Input is an unencrypted PDF with a strict page tree. The Blood pdf package
-///   handles classic and stream xrefs, object streams and earlier revisions. We
-///   reject encrypted trailers even with a checked password file. The editor saves
-///   a full new revision, refuses signed files, and supports visual signatures only.
+/// - The Blood pdf package reads files with a strict page tree: classic and stream
+///   xrefs, object streams and earlier revisions. mend.blood reads damaged files by
+///   looking for their objects. locks.blood opens files locked with RC4 or AES, with
+///   either password or none, and saves them with the same lock. What the author
+///   doesn't allow is refused, unless the owner password is given or the person
+///   chooses otherwise in the window. The editor saves a full new revision, refuses
+///   signed files, and supports visual signatures only.
 /// - Text uses PDF text operators, simple encodings, widths and ToUnicode maps.
 ///   Pages are drawn with the fonts in the file, and with similar ones for those
 ///   that aren't in it. Vertical text, optional content, blending, gradients (one
-///   color stands for them), JPEG 2000, JBIG2 and fax pictures aren't drawn yet.
+///   color stands for them), JPEG 2000 and JBIG2 pictures aren't drawn yet.
 /// - [[Viewer]] is an open file for a window. It leaves out what it can't read,
 ///   where the tools refuse the page.
 /// - LocalOcr matches clean, separated printed English letters and numbers. Scans
@@ -19,12 +22,16 @@
 ///   An unreadable scan has no invented transcription. OCR only adds a text layer.
 /// - Simple text operators can be edited. Editing a shared form or custom glyph
 ///   encoding can fail. Embedded JavaScript can be edited but is never run. Filling
-///   a scripted form requires explicit no_scripts. XFA and signing keys aren't handled.
-/// - Redaction is deliberately narrow. It builds a fresh document, discarding
-///   attachments, annotations, forms and metadata. It removes entire intersecting
-///   simple text runs or overwrites pixels in a picture-only document. Mixed or
-///   uncertain content is refused. Verification reopens the proposed bytes, checks
-///   the targeted terms and regions, and refuses publication on a failed check.
+///   a scripted form requires explicit no_scripts. Of a form that also
+///   comes as XFA, only the common fields stay once it is changed. Forms that are
+///   only XFA, and signing keys, aren't handled.
+/// - Redaction removes content instead of covering it. cutter.blood rewrites pages,
+///   and the forms and patterns that they use: letters go out of their lines, shapes
+///   and lines end at the area, and pixels of pictures turn black. redact.blood takes
+///   the same words out of notes, fields, outlines and metadata, drops what nothing
+///   uses any more, and checks the finished bytes. A JPEG 2000 or JBIG2 picture that
+///   an area covers only partly is refused. Attached files aren't searched, which the
+///   result says.
 /// - DOCX, XLSX and Markdown use extracted page order, text positions and row gaps.
 ///   Complex tables, figures and page furniture can differ from Reader. Markdown
 ///   figures and the main file each publish atomically, after their own checks.

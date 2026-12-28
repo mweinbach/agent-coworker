@@ -1,0 +1,469 @@
+/// The app dies while files have changes, and the next launch gives them back.
+namespace desktop
+
+priv const NOTES: str = "/work/Notes.md"
+
+/// The window with a text file open, as the next launch has it.
+priv fn launched(home: str, name: str, body: str) -> State {
+    let s = fixture("scene")
+    s.link = .Open
+    s.reconnect = false
+    s.home = home.clone()
+    s.launch = name.clone()
+    s.persist_projects = true
+    s.outside = Outside {}
+    s.chrome.now = 1_800_000_000
+    if body != "" { s.accept_job(.Document { stamp: s.browser.stamp, result: try document(host_path.join(s.root,"Notes.md"),std.bytes.of_str(body)) }) }
+    s.effects.clear()
+    s.pending.clear()
+    s
+}
+
+/// Lets time pass, with a disk that does all at once.
+priv fn State.passes(mut s: State, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    s.rescue.looked = 0
+    let _ = s.tend_rescue(ms)
+    for _ in 0..4 {
+        if s.rescue.todo.is_empty() { return }
+        for task in move std.mem.take(mut s.rescue.todo) { if task.run(s.home) is .Some(news) { s.hear_rescue(move news) } }
+        s.rescue.looked = 0
+        let _ = s.tend_rescue(ms)
+    }
+}
+
+priv fn State.types_words(mut s: State, words: str) { s.act(.Edit(.Pane(.Type { text: words.clone(), room: PaneRoom {} }))) }
+
+priv fn copies_in(home: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list(host_path.join(home,"recovery")) catch { std.sys.IoError { .. } => [] }).len() }
+
+test "text that wasn't saved is offered after a crash, and saving it is still up to the user" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let s = launched(home,"first-run","One\nTwo\n")
+        s.act(.Edit(.Toggle))
+        s.passes(1000)
+        assert copies_in(home) == 0
+        s.preview.editing[0].pane.select(3,3)
+        s.types_words(" and a half")
+        s.passes(2000)
+        assert copies_in(home) == 0
+        s.passes(4500)
+        assert copies_in(home) == 2 && s.rescue.copies.len() == 1
+        s.types_words("!")
+        s.passes(5000)
+        s.passes(8000)
+        assert copies_in(home) == 2 && rescued_notes(home)[0].body.ends_with(".2.copy")
+        if !std.os.windows() { for f in std.sys.Fs.list(host_path.join(home,"recovery"))? { assert std.sys.Fs.stat(host_path.join(host_path.join(home,"recovery"),f.name))?.mode % 512 == 384 } }
+
+        // The crash.
+        let next = launched(home,"second-run","One\nTwo\n")
+        next.recall_rescue()
+        assert next.rescue.offers.len() == 1 && next.offer_here() == .Some(0)
+        next.passes(1000)
+        assert !next.file_edited() && next.preview.source.is_some()
+        next.act(.Rescue(.Restore))
+        next.passes(2000)
+        next.passes(3000)
+        assert next.error == "" && next.rescue.offers.is_empty()
+        assert next.preview.editing[0].pane.text == "One and a half!\nTwo\n" && next.preview.dirty && !next.preview.editing[0].is_stale
+        // It is still on the disk, until it is saved.
+        assert copies_in(home) == 2
+        // More words, and it dies again.
+        next.types_words(" Later.")
+        next.passes(3500)
+        next.passes(6000)
+        assert copies_in(home) == 2 && rescued_notes(home)[0].body.ends_with(".3.copy")
+        let third = launched(home,"third-run","One\nTwo\n")
+        third.recall_rescue()
+        third.act(.Rescue(.Restore))
+        third.passes(2000)
+        third.passes(3000)
+        assert third.error == "" && third.preview.editing[0].pane.text == next.preview.editing[0].pane.text && third.preview.editing[0].pane.text.contains("Later.")
+        next.act(.UndoFile)
+        next.act(.UndoFile)
+        assert next.preview.editing[0].pane.text == "One\nTwo\n"
+        next.passes(4000)
+        assert copies_in(home) == 0
+    }
+}
+
+test "changes of another version of the file say so, and saving asks" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let s = launched(home,"first-run","One\n")
+        s.act(.Edit(.Toggle))
+        s.types_words("My ")
+        s.passes(1000)
+        s.passes(4000)
+        let next = launched(home,"second-run","One, from someone else\n")
+        next.recall_rescue()
+        next.act(.Rescue(.Restore))
+        next.passes(1000)
+        next.passes(2000)
+        assert next.preview.editing[0].pane.text == "My One\n" && next.preview.editing[0].is_stale
+        next.act(.Edit(.Save { overwrites: false }))
+        let hash = ""
+        for e in next.effects { if e is .WriteText(w) { hash = w.hash.clone() } }
+        assert hash != sha_name(std.bytes.of_str("One, from someone else\n").view_of())
+    }
+}
+
+test "changes go away when they are discarded, saved or dropped, and stay when the app is killed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let s = launched(home,"first-run","One\n")
+        s.act(.Edit(.Toggle))
+        s.types_words("My ")
+        s.passes(1000)
+        s.passes(4000)
+        assert copies_in(home) == 2
+        let next = launched(home,"second-run","One\n")
+        next.recall_rescue()
+        // Work goes on without an answer, with a copy of its own.
+        next.act(.Edit(.Toggle))
+        next.types_words("New ")
+        next.passes(1000)
+        next.passes(4000)
+        assert copies_in(home) == 4 && next.rescue.offers.len() == 1
+        next.act(.Rescue(.Discard))
+        next.passes(5000)
+        assert copies_in(home) == 2 && next.rescue.offers.is_empty()
+        let tasks = std.sync.Channel.unbounded<RescueTask>()
+        next.drop_rescue(tasks)
+        while tasks.try_recv() is .Ok(task) { let _ = task.run(home) }
+        tasks.release()
+        assert copies_in(home) == 0
+        // No memory of projects, no copies either.
+        next.act(.KeepProjects)
+        next.passes(9000)
+        next.passes(12000)
+        assert copies_in(home) == 0
+    }
+}
+
+test "a file that is gone comes back from its copy, and nothing is ever replaced" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let folder = host_path.join(home,"project")
+        std.sys.Fs.make_dir_all(folder)?
+        let path = host_path.join(folder,"Notes.md")
+        let note = RescueNote { slot: "a-0-1", path: path.clone(), root: folder.clone(), kind: .Text, target: path.clone(), at: 1, body: "a-0-1.1.copy" }
+        let _ = RescueTask.Keep { note: note, bytes: std.bytes.of_str("Mine\n"), old: "" }.run(home)
+        let s = launched(home,"next-run","")
+        s.root = folder.clone()
+        s.recall_rescue()
+        assert s.rescue.offers[0].is_gone
+        s.passes(1000)
+        assert s.chrome.toasts.len() == 1 && s.chrome.toasts[0].title == "Notes.md has unsaved changes" && s.chrome.toasts[0].offers.len() == 2
+        // Somebody made a new one meanwhile.
+        std.sys.write_text(path,"Theirs\n")?
+        s.act(.Rescue(.PutBack("a-0-1")))
+        s.passes(2000)
+        assert s.error.contains("again") && std.sys.Fs.read_text(path)? == "Theirs\n" && copies_in(home) == 2
+        std.sys.Fs.remove(path)?
+        s.error = ""
+        s.act(.Rescue(.PutBack("a-0-1")))
+        s.passes(3000)
+        assert s.error == "" && std.sys.Fs.read_text(path)? == "Mine\n" && copies_in(home) == 0 && s.chrome.toasts.is_empty()
+    }
+}
+
+test "a damaged copy is never opened, a half written one goes away, and foreign notes lead nowhere" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let folder = host_path.join(home,"recovery")
+        let s = launched(home,"first-run","One\n")
+        s.act(.Edit(.Toggle))
+        s.types_words("My ")
+        s.passes(1000)
+        s.passes(4000)
+        let body = host_path.join(folder,rescued_notes(home)[0].body)
+        std.sys.write_text(body,"One")?
+        std.sys.write_text(host_path.join(folder,"lost.3.copy"),"half")?
+        std.sys.write_text(host_path.join(folder,"evil.json"),"{\"format\":\"recovery-1\",\"slot\":\"evil\",\"kind\":\"text\",\"path\":\"/etc/hosts\",\"body\":\"evil./../../secret\"}")?
+        let next = launched(home,"second-run","One\n")
+        next.recall_rescue()
+        assert next.rescue.offers.len() == 1 && !std.sys.Fs.exists(host_path.join(folder,"lost.3.copy"))?
+        next.act(.Rescue(.Restore))
+        next.passes(1000)
+        assert next.error.contains("damaged") && !next.file_edited() && next.rescue.offers.len() == 1
+        // Once the document is gone, there is nothing to offer.
+        std.sys.Fs.remove(body)?
+        assert rescued_notes(home).is_empty() && copies_in(home) == 1
+    }
+}
+
+test "a disk that takes no copy says so once, and the copy before stays" {
+    provide { std.sys.Host } {
+        let s = launched("/no/such/place","first-run","One\n")
+        s.act(.Edit(.Toggle))
+        s.types_words("My ")
+        s.passes(1000)
+        s.passes(4000)
+        assert s.error.contains("would be lost in a crash")
+        s.error = ""
+        s.passes(5000)
+        s.passes(70_000)
+        assert s.error == "" && s.rescue.failed
+    }
+}
+
+test "a Word document gets its changes back as one step, with the caret and all that was there" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let s = fixture("word-editor")
+        s.home = home.clone()
+        s.launch = "first-run"
+        s.persist_projects = true
+        s.word.doc[0].session.mark_saved(s.word.doc[0].session.revision())
+        s.word_action(.Type("Typed before the crash "))
+        let _ = s.word_turn(WORD_NOW)
+        assert s.word.doc[0].is_dirty()
+        s.passes(1000)
+        s.passes(4000)
+        assert copies_in(home) == 2
+        for base in ["same","other"] {
+            let next = fixture("word-editor")
+            next.home = home.clone()
+            next.persist_projects = true
+            next.word.doc[0].session.mark_saved(next.word.doc[0].session.revision())
+            next.recall_rescue()
+            if base == "other" { next.word.doc[0].file.hash = "sha256:other" }
+            assert !next.has_words("Typed before the crash")
+            next.act(.Rescue(.Restore))
+            next.passes(1000)
+            for w in move std.mem.take(mut next.work) { if w is .Word { stamp, read, .. } { next.word_ready(stamp,false,open_word(move read,[])) } }
+            next.passes(2000)
+            assert next.error == "" && next.rescue.offers.is_empty() && next.has_words("Typed before the crash") && next.word.doc[0].is_dirty()
+            assert next.word.file.is_stale == (base == "other") && next.word.doc[0].file.hash == s.word.doc[0].file.hash
+            next.word_action(.Undo)
+            let _ = next.word_turn(WORD_NOW)
+            assert !next.has_words("Typed before the crash") && !next.word.doc[0].is_dirty()
+        }
+    }
+}
+
+priv struct PdfDesktop { s: State, desk: PdfDesk = PdfDesk {} }
+
+priv fn pdf_desktop(home: str, move bytes: Vec<u8> = std.bytes.of_str(sample_report())) -> PdfDesktop needs { std.sys.Clock } {
+    let t = PdfDesktop { s: fixture("scene") }
+    t.s.home = home.clone()
+    t.s.persist_projects = true
+    t.s.launch = "pdf-run"
+    t.s.read_pdf("${t.s.root}/Visit.pdf",move bytes)
+    t.answers()
+    let _ = t.s.pdf.doc[0].place_in(ui.Size { w: 660.0, h: 700.0 },1.0)
+    t.answers()
+    t
+}
+
+priv fn PdfDesktop.answers(mut t: PdfDesktop) needs { std.sys.Clock } {
+    for _ in 0..400 {
+        let .Some(job) = t.s.next_pdf_job() else { return }
+        let doc = job.doc
+        t.s.pdf_answer(doc,provide { drawing_fonts.FontFiles.Nothing, pdf_tools.LocalOcr } { t.desk.answer(move job,[]) })
+    }
+}
+
+test "a PDF gets its marks and the note that was being typed back" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let t = pdf_desktop(home)
+        t.s.pdf_action(.Edit)
+        t.s.pdf_action(.Rotate)
+        t.s.pdf_action(.NoteTool)
+        t.answers()
+        let spot = t.s.pdf.doc[0].spot(0)
+        t.s.pdf_action(.Press { x: spot.x.to_f32()+40.0, y: spot.y.to_f32()+40.0, clicks: 1, extends: false })
+        t.answers()
+        t.s.pdf_action(.Comment("Half a tho"))
+        assert t.s.pdf.doc[0].typed_words() != ""
+        for ms in [1000u64,7000,7600] { t.s.passes(ms); t.answers() }
+        t.s.passes(8200)
+        assert copies_in(home) == 2 && t.s.pdf.doc[0].is_dirty()
+        // Nothing changed, so nothing is written again.
+        for ms in [20_000u64,40_000,60_000] { t.s.passes(ms); t.answers() }
+        assert rescued_notes(home)[0].body.ends_with(".1.copy")
+
+        let next = pdf_desktop(home)
+        next.s.recall_rescue()
+        assert next.s.offer_here() == .Some(0) && !next.s.pdf.doc[0].is_dirty()
+        let hash = next.s.pdf.doc[0].hash.clone()
+        next.s.act(.Rescue(.Restore))
+        for ms in [1000u64,2000,3000] { next.s.passes(ms); next.answers() }
+        assert next.s.error == "" && next.s.rescue.offers.is_empty()
+        assert next.s.pdf.doc[0].is_dirty() && next.s.pdf.doc[0].hash == hash && !next.s.pdf.doc[0].is_stale
+        assert next.s.pdf.doc[0].layer_of(0) is .Some(layer) && layer.notes.any({ n => n.text == "Half a tho" })
+        assert next.s.pdf.doc[0].status.pages[0].width == t.s.pdf.doc[0].status.pages[0].width
+        assert copies_in(home) == 2
+    }
+}
+
+priv fn PdfDesktop.passes(mut t: PdfDesktop, times: [u64]) needs { std.sys.Fs, std.sys.Clock } { for ms in times { t.s.passes(ms); t.answers() } }
+
+priv fn PdfDesktop.values_of(t: PdfDesktop, label: str) -> Vec<str> {
+    if t.s.pdf.doc[0].layer_of(0) is .Some(layer) { for f in layer.fields { if f.label == label { return f.values.clone() } } }
+    ["no such field"]
+}
+
+test "a form gets back what was filled in, with the field that was being typed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let t = pdf_desktop(home,std.bytes.of_str(sample_pdf_form()))
+        t.s.pdf_action(.Tab(true))
+        t.answers()
+        t.s.pdf_action(.Tab(true))
+        t.answers()
+        t.s.pdf_action(.Type(.Type { text: "ada@exa", room: PaneRoom {} }))
+        assert t.s.pdf.doc[0].typed_words().ends_with(" ada@exa") && t.values_of("Email").is_empty()
+        t.passes([1000u64,7000,7600,8200])
+        // The field keeps the keyboard, and more words make another copy.
+        assert copies_in(home) == 2 && t.s.pdf.doc[0].is_typing() && t.s.pdf.doc[0].typed_words() == ""
+        t.s.pdf_action(.Type(.Type { text: "mple.com", room: PaneRoom {} }))
+        t.passes([20_000u64,26_000,27_000,28_000])
+        assert copies_in(home) == 2 && rescued_notes(home)[0].body.ends_with(".2.copy")
+
+        let next = pdf_desktop(home,std.bytes.of_str(sample_pdf_form()))
+        next.s.recall_rescue()
+        next.s.act(.Rescue(.Restore))
+        next.passes([1000u64,2000,3000])
+        assert next.s.error == "" && next.s.rescue.offers.is_empty() && next.s.pdf.doc[0].is_dirty()
+        assert next.values_of("Email") == ["ada@example.com"] && next.values_of("Name") == ["Ada Lovelace"]
+    }
+}
+
+priv fn has_word(bytes: [u8], word: str) -> bool {
+    let sought = std.bytes.of_str(word)
+    for i in 0..bytes.len() { if i+sought.len() <= bytes.len() && bytes[i..i+sought.len()] == sought.view_of() { return true } }
+    false
+}
+
+test "a locked PDF keeps its lock in the copy, and gets it back after its password" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let locked = std.enc.base64_decode_vec(std.bytes.of_str(LOCKED_PDF),.Standard)?
+        let t = pdf_desktop(home,locked.clone())
+        t.s.pdf_action(.Secret(.Type("sesame")))
+        t.s.pdf_action(.Secret(.Enter))
+        t.answers()
+        t.s.pdf_action(.Lift)
+        t.answers()
+        t.s.pdf_action(.Rotate)
+        t.answers()
+        t.passes([1000u64,7000,7600,8200])
+        assert copies_in(home) == 2
+        for f in std.sys.Fs.list(host_path.join(home,"recovery"))? {
+            let bytes = std.sys.Fs.read(host_path.join(host_path.join(home,"recovery"),f.name))?
+            assert !has_word(bytes,"sesame")
+            if f.name.ends_with(".copy") { assert has_word(bytes,"/Encrypt") }
+        }
+
+        let next = pdf_desktop(home,move locked)
+        next.s.recall_rescue()
+        assert next.s.offer_here().is_none()
+        next.s.pdf_action(.Secret(.Type("sesame")))
+        next.s.pdf_action(.Secret(.Enter))
+        next.answers()
+        assert next.s.offer_here() == .Some(0)
+        next.s.act(.Rescue(.Restore))
+        next.passes([1000u64,2000,3000])
+        assert next.s.error == "" && next.s.pdf.doc[0].is_dirty() && next.s.pdf.doc[0].lock.is_none() && next.s.pdf.doc[0].status.pages[0].width == 100.0
+    }
+}
+
+priv fn with_slides(home: str, name: str, mut stand: SlideStand) -> State needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    let s = fixture("slides-editor")
+    s.link = .Open
+    s.home = home.clone()
+    s.launch = name.clone()
+    s.persist_projects = true
+    s.fill_slides_scene("slides-editor",mut stand)
+    s.slides.file.version = .Some(std.json.Value.parse("{\"fingerprint\":\"start\"}") ?? .Null)
+    s.slides.file.saved = s.slides.facts.mark
+    s
+}
+
+test "a presentation gets its slides and the words that were being typed back" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let (stand,other) = (SlideStand.new(drawing_fonts.FontBook.bundled_only()),SlideStand.new(drawing_fonts.FontBook.bundled_only()))
+        let s = with_slides(home,"first-run",mut stand)
+        let next = with_slides(home,"second-run",mut other)
+        s.slides_action(.NewSlide)
+        s.answer_slides(mut stand)
+        s.slides_action(.NewSlide)
+        s.answer_slides(mut stand)
+        s.slides_action(.Undo)
+        s.answer_slides(mut stand)
+        let count = s.slides.facts.slides.len()
+        s.slides.notes.text = "Say this first"
+        s.slides.notes.slide = s.slides.current.clone()
+        for ms in [1000u64,4000,4600] { s.passes(ms); s.answer_slides(mut stand) }
+        s.passes(5200)
+        assert s.slides.error == "" && copies_in(home) == 2 && s.slides.notes.text == "Say this first" && s.slides.facts.slides.len() == count
+
+        next.recall_rescue()
+        assert next.offer_here() == .Some(0) && next.slides.facts.slides.len() == count-1
+        next.act(.Rescue(.Restore))
+        for ms in [1000u64,2000,3000] { next.passes(ms); next.answer_slides(mut other) }
+        next.passes(4000)
+        assert next.slides.error == "" && next.error == "" && next.rescue.offers.is_empty()
+        assert next.slides.facts.slides.len() == count && next.slides.is_dirty() && !next.slides.file.newer
+        next.slides.show_slide(next.slides.facts.slides[s.slides.index()].id.clone())
+        next.answer_slides(mut other)
+        assert next.slides.notes.text == "Say this first"
+        next.slides_action(.Undo)
+        next.answer_slides(mut other)
+        assert next.slides.facts.slides.len() == count-1 && !next.slides.is_dirty()
+    }
+}
+
+test "many files share a notice that gets shorter, and those of other projects wait there" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let s = launched(home,"next-run","")
+        for i in 0u64..6 {
+            let root = if i < 5 { s.root.clone() } else { "/Example/Material library" }
+            let path = host_path.join(root,"File $i.md")
+            let _ = RescueTask.Keep { note: RescueNote { slot: "a-0-$i", path: path.clone(), root, kind: .Text, target: path, at: i, body: "a-0-$i.1.copy" }, bytes: [1], old: "" }.run(home)
+        }
+        s.recall_rescue()
+        s.passes(1000)
+        assert s.chrome.toasts.len() == 2 && s.chrome.toasts[0].title == "5 files have unsaved changes" && s.chrome.toasts[0].about.contains("and 1 more")
+        assert s.chrome.toasts[1].about.contains("File 5.md")
+        for i in 0u64..4 { s.act(.Rescue(.Forget("a-0-$i"))) }
+        assert s.chrome.toasts.any({ t => t.title == "File 4.md has unsaved changes" }) && copies_in(home) == 12
+        s.act(.Rescue(.Forget("a-0-4")))
+        assert !s.chrome.toasts.any({ t => t.key == "rescue all" })
+        s.passes(2000)
+        assert copies_in(home) == 2
+        // Said once for each launch, and again for the project itself.
+        s.chrome.toasts.clear()
+        s.passes(3000)
+        assert s.chrome.toasts.is_empty()
+        s.root = "/Example/Material library"
+        s.passes(4000)
+        assert s.chrome.toasts.len() == 1 && s.chrome.toasts[0].title == "File 5.md has unsaved changes"
+    }
+}

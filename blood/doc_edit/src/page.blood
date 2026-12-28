@@ -296,7 +296,7 @@ priv fn put_property(mut x: office_files.Xml, tag: str, value: Option<str>) fail
     if known is .Some(node) { x.set_text(node, text) }
 }
 
-/// The paragraphs of the body with its tables, and then those of the headers, footers and notes, for finding text.
+/// The paragraphs of the body with its tables and text boxes, and then those of the headers, footers and notes, for finding text.
 fn Editor.all_paragraphs(e: Editor) -> Vec<doc_files.At> {
     let out: Vec<doc_files.At> = []
     push_shown(e.xml(e.docx.main), e.docx.main, e.docx.body(), mut out)
@@ -320,12 +320,36 @@ fn Editor.all_paragraphs(e: Editor) -> Vec<doc_files.At> {
     out
 }
 
-/// Adds the paragraphs in the blocks of an element and in their tables.
-fn push_shown(x: office_files.Xml, tree: u64, home: office_files.NodeId, mut out: Vec<doc_files.At>) {
+/// More text boxes inside of each other aren't looked into.
+const MAX_BOXES: u64 = 20
+
+/// Adds the paragraphs in the blocks of an element and in their tables. Those in the text boxes of a paragraph come before it, so
+/// that a change in the paragraph can't take them away before they had their turn.
+fn push_shown(x: office_files.Xml, tree: u64, home: office_files.NodeId, mut out: Vec<doc_files.At>) { push_paragraphs(x, tree, home, 0, mut out) }
+
+fn push_with_boxes(x: office_files.Xml, tree: u64, para: office_files.NodeId, depth: u64, mut out: Vec<doc_files.At>) {
+    if depth < MAX_BOXES { for content in boxes_in(x, para) { push_paragraphs(x, tree, content, depth + 1, mut out) } }
+    out.push(doc_files.At { tree, node: para })
+}
+
+/// The contents of the text boxes in an element that can be seen, without those in the text of others.
+fn boxes_in(x: office_files.Xml, top: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let at = x.next_inside(top, top)
+    while at is .Some(node) {
+        let tag = x.tag(node)
+        let is_box = tag == "txbxContent"
+        if is_box { out.push(node) }
+        at = if is_box || is_among(tag, ["del", "moveFrom", "rPr", "pPr", "t"]) || doc_files.is_hidden_branch(x, node) { x.next_after(top, node) } else { x.next_inside(top, node) }
+    }
+    out
+}
+
+fn push_paragraphs(x: office_files.Xml, tree: u64, home: office_files.NodeId, depth: u64, mut out: Vec<doc_files.At>) {
     let at = x.next_inside(home, home)
     while at is .Some(node) {
         let tag = x.tag(node)
-        if tag == "p" { out.push(doc_files.At { tree, node }) }
+        if tag == "p" { push_with_boxes(x, tree, node, depth, mut out) }
         at = if is_wrapper(tag) || is_among(tag, ["tbl", "tr", "tc"]) { x.next_inside(home, node) } else { x.next_after(home, node) }
     }
 }

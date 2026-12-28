@@ -75,6 +75,37 @@ fn Editor.close_alternates(mut e: Editor, opened: Opened) {
     }
 }
 
+/// Puts the text of changed text boxes into the other versions of their drawing too. Word writes a text box twice, and a program that
+/// shows the older kind of drawing would show the old text.
+fn Editor.renew_branches(mut e: Editor) fails { Error } {
+    for (_, own) in e.boxes.entries_cloned() {
+        if !e.xml(own.tree).is_attached(own.node) { continue }
+        let below = own.node
+        while e.xml(own.tree).parent(below) is .Some(above) {
+            if e.xml(own.tree).is(above, "mc:AlternateContent") { renew_others(mut e.docx.package.trees[own.tree], above, below, own.node)? }
+            below = above
+        }
+    }
+}
+
+/// Copies the text box that `node` is, or is in, from a branch to the others that have as many.
+priv fn renew_others(mut x: office_files.Xml, all: office_files.NodeId, branch: office_files.NodeId, node: office_files.NodeId) fails { Error } {
+    let boxes = boxes_in(x, branch)
+    let which = boxes.len()
+    for i in 0..boxes.len() { if x.is_inside(boxes[i], node) { which = i } }
+    if which == boxes.len() { return }
+    for other in x.elements(all) {
+        if other == branch { continue }
+        let old = boxes_in(x, other)
+        if old.len() != boxes.len() { continue }
+        for child in x.children(old[which]) { x.detach(child) }
+        for child in x.children(boxes[which]) {
+            let copy = copy_tree(mut x, child)?
+            x.append(old[which], copy)
+        }
+    }
+}
+
 priv fn close_one(mut x: office_files.Xml, one: OpenAlternates, is_same: bool) {
     if one.shown.is_empty() {
         for branch in one.all { x.append(one.at.node, branch) }

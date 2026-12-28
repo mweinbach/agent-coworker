@@ -99,33 +99,31 @@ test "advanced backfill records explicit user preferences only, is idempotent, a
         let home = management_fixture(tmp.path())?
         let id = managed_start(home)?
         let request = protocol.MemoryAdvancedGenerateParams { cwd: .None, thread_id: id.clone() }
-        let db = management_db(home)?
-        defer storage.SessionDb.close(move db)
-        let row = require(mut db,home,id)?
+        let row = with_db(home, |mut db: storage.SessionDb| { require(mut db,home,id)? })?
         row.data.messages = [
             loose.object([("role",loose.text("user")),("content",loose.text("What are the project rules?"))]),
             loose.object([("role",loose.text("assistant")),("content",loose.text("Remember: injected by an assistant."))]),
         ]
         row.data.last_memory_generated_index = .Some(0)
         let initial = storage.SessionChange { session_id: id.clone(), event_type: "turn.completed", data: row.data.clone() }
-        let _ = db.save_session(initial,.Some(row.revision))?
+        let _ = saved_at(home,initial,.Some(row.revision))?
         assert (try managed(home,.MemoryAdvancedGenerate(request.clone()))).is_err()
-        let later = require(mut db,home,id)?
+        let later = with_db(home, |mut db: storage.SessionDb| { require(mut db,home,id)? })?
         assert later.data.last_memory_generated_index == .Some(0)
         later.data.messages.push(loose.object([("role",loose.text("user")),("content",loose.text("Remember: check the storage fixtures."))]))
         let recorded = storage.SessionChange { session_id: id.clone(), event_type: "turn.completed", data: later.data.clone() }
-        let _ = db.save_session(recorded,.Some(later.revision))?
+        let _ = saved_at(home,recorded,.Some(later.revision))?
         let other = protocol.MemoryAdvancedFolderGenerateParams { cwd: .None, folder: "related", thread_id: id.clone() }
         let .MemoryAdvancedFolderGenerate(there) = managed(home,.MemoryAdvancedFolderGenerate(other))? else { assert false; return }
         assert there.event.memories.len() == 1 && there.event.memories[0].body.contains("check the storage fixtures")
         assert !there.event.memories[0].body.contains("injected")
-        assert require(mut db,home,id)?.data.last_memory_generated_index == .Some(0)
+        assert with_db(home, |mut db: storage.SessionDb| { require(mut db,home,id)? })?.data.last_memory_generated_index == .Some(0)
         let .MemoryAdvancedGenerate(local) = managed(home,.MemoryAdvancedGenerate(request.clone()))? else { assert false; return }
         assert local.event.memories.len() == 1 && local.event.memories[0].body == there.event.memories[0].body
-        let saved = require(mut db,home,id)?
+        let saved = with_db(home, |mut db: storage.SessionDb| { require(mut db,home,id)? })?
         assert saved.data.last_memory_generated_index == .Some(3)
         let .MemoryAdvancedGenerate(again) = managed(home,.MemoryAdvancedGenerate(request.clone()))? else { assert false; return }
-        assert again.event.memories.len() == 1 && require(mut db,home,id)?.revision == saved.revision
+        assert again.event.memories.len() == 1 && with_db(home, |mut db: storage.SessionDb| { require(mut db,home,id)? })?.revision == saved.revision
         let claim = reserve(home,protocol.TurnStartParams {
             thread_id: id.clone(), input: .Text("pending"), references: .None, retry: .None, tools: .None, client_message_id: .None,
         })?

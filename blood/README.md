@@ -129,7 +129,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `file_tools/` | `file_tools` | `crates/cowork-tools/` | Read, write, edit, glob, grep and text from documents |
 | `shell_tools/` | `shell_tools` | `crates/cowork-tools/` | Bash, the prepared runtime and the project sandbox |
 | `web_tools/` | `web_tools` | `crates/cowork-tools/` | Fetch, downloads and search with the configured backend |
-| `pdf_tools/` | `pdf_tools` | `crates/cowork-tools/` | Ten tools for PDF text, pictures, search, changes and export |
+| `pdf_tools/` | `pdf_tools` | `crates/cowork-tools/` | Ten tools for PDF text, pictures, search, changes, forms, redaction and export, and the engine of the PDF viewer. Opens locked and damaged files too |
 | `office_tools/` | `office_tools` | `crates/cowork-tools/` | Built-in Word, Excel, PowerPoint, OpenDocument, previews and export |
 | `macro_tools/` | `macro_tools` | `crates/cowork-tools/` | Workbook VBA inspection, editing, forms and approved execution |
 | `mcp_tools/` | `mcp_tools` | `crates/cowork-tools/` | Tool discovery, policy, consent and per-turn routing over the existing MCP client |
@@ -270,7 +270,7 @@ The server watches each workspace and sends `cowork/workspace/fileChanged` to ev
 
 To stop a turn, send `turn/interrupt` with the `threadId` and `turnId` you received. The response says whether this request stopped a running turn. Read `turn/completed` on any socket that follows the thread for the final status. Disconnecting doesn't stop a turn. Stopping the server does. After a restart, retry its original `turn/start` with the same `clientMessageId` and arguments to read the receipt without repeating the operation. This works even with the mock provider offline.
 
-The authenticated HTTP explorer supports `GET /cowork/fs/list`, `/cowork/fs/read`, `/cowork/fs/preview` and `POST /cowork/fs/create-directory`. Use an encoded workspace path and a separate development home. The server refuses traversal, symbolic links and multiply linked files. Use `--allow-workspace DIR` for a second root, or `--allow-workspace-container DIR` to allow its immediate children. Only the launching process can grant access. Symbolic links never enlarge that set. For browser-managed sidecars, start with `COWORK_WEB_DESKTOP_SERVICE=1` and call the desktop workspace start, status and stop endpoints with the original token. Each sidecar has its own token.
+The authenticated HTTP explorer supports `GET /cowork/fs/list`, `/cowork/fs/read`, `/cowork/fs/preview` and `POST /cowork/fs/create-directory`. Use an encoded workspace path and a separate development home. The server refuses traversal, symbolic links and multiply linked files. Use `--allow-workspace DIR` for a second root, or `--allow-workspace-container DIR` to allow its immediate children. Only the launching process can grant access. Symbolic links never enlarge that set. For browser-managed sidecars, start with `COWORK_WEB_DESKTOP_SERVICE=1` and call the desktop workspace start, status and stop endpoints with the original token. Each sidecar has its own token. A server that the desktop started also takes orders on its standard input, one JSON line each: `{"type":"open_workspace","path":DIR}` and `{"type":"close_workspace","path":DIR}`. The answer to the first comes on standard output with the address and token of the project, or with an `error`. The folder must not share files with a project that is open.
 
 ### Process permissions
 

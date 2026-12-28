@@ -38,7 +38,7 @@ priv fn is_protected_name(name: str) -> bool {
 
 /// The folder that a `.git` file names, and the one that all worktrees of that repository share. Git runs what their
 /// `hooks` and `config` say.
-priv fn git_dirs_of(file: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn git_dirs_of(file: str) -> Vec<str> needs { std.sys.Fs } {
     let .Some(dir) = path_in_file(file, "gitdir:", parent_of(file) ?? file) else { return [] }
     let out: Vec<str> = [dir.clone()]
     if path_in_file(config.join(dir, "commondir"), "", dir) is .Some(shared) { out.push(shared) }

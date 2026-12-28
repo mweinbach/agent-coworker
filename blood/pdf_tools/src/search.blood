@@ -183,9 +183,19 @@ fn Scene.hit(s: Scene, page: u64, first: u64, last: u64, offsets: [u64]) -> Hit 
 }
 
 fn Scene.search(s: Scene, page: u64, q: Query, limit: u64, offsets: [u64], mut out: Vec<Hit>) -> u64 fails { tool_core.Error } {
+    let spans = q.spans(s.text)?
+    for (lo, hi) in spans {
+        if out.len() >= limit { break }
+        out.push(s.hit(page, position(offsets, lo), position(offsets, hi), offsets)?)
+    }
+    spans.len()
+}
+
+/// Where a text matches.
+fn Query.spans(q: Query, text: str) -> Vec<(u64, u64)> fails { tool_core.Error } {
     let positions: Vec<u64> = []
-    let normalized = if q.fold { normalize_search(s.text, mut positions) } else { s.text.clone() }
-    let n: u64 = 0
+    let normalized = if q.fold { normalize_search(text, mut positions) } else { text.clone() }
+    let out: Vec<(u64, u64)> = []
     let at: u64 = 0
     while at < normalized.len() {
         let .Some(span) = regex.find_at(q.matcher, normalized, at) else { break }
@@ -194,13 +204,9 @@ fn Scene.search(s: Scene, page: u64, q: Query, limit: u64, offsets: [u64], mut o
         }
         at = span.hi
         if !q.tag.is_empty() && !check_candidate(normalized[span.lo..span.hi], q.tag) { continue }
-        n += 1
-        if out.len() >= limit { continue }
-        let lo = if q.fold { positions[span.lo] } else { span.lo }
-        let hi = if q.fold { positions[span.hi] } else { span.hi }
-        out.push(s.hit(page, position(offsets, lo), position(offsets, hi), offsets)?)
+        out.push(if q.fold { (positions[span.lo], positions[span.hi]) } else { (span.lo, span.hi) })
     }
-    n
+    out
 }
 
 fn Book.find(mut d: Book, args: std.json.Value) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {

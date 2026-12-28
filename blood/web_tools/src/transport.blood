@@ -86,7 +86,7 @@ priv fn exchange(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, b
 }
 
 priv fn ask_for(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, ask: model_http.Ask, until: u64) -> Received
-    needs { Stream, std.sys.Dns, std.tasks.Tasks, std.sys.Fs } fails { tool_core.Error } {
+    needs { Stream, std.sys.Dns, std.sys.Fs } fails { tool_core.Error } {
     let reply = model_http.Reply.open(ask) catch { _ => {
         interrupted(if post.is_some() { "webSearch" } else { "webFetch" })?
         fail tool_core.error(if post is .Some(p) { "${p.label} search request failed." } else { "Fetch failed." })

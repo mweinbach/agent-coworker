@@ -97,6 +97,8 @@ test "a command shows as it was typed, and a skill runs by its name with a refer
         save(h,job,Finished { messages: [], text: "", success: false })?
         let failed = root_for_tool(h,id)?.data
         assert failed.last_message_preview == .Some("/review HEAD~3")
+        // The model still learns what the command said, also after the turn broke off.
+        assert failed.messages.len() > 0 && failed.messages[0].encode().contains("focus on bugs")
         let kept = saved_turns(failed)
         assert kept[kept.len()-1].items[0] is .UserMessage { content, .. } && content[0].text == "/review HEAD~3"
         p.name = "slides"

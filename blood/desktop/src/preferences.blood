@@ -292,7 +292,8 @@ test "a provider needs explicit consent once, which the next launch remembers" {
     s.act(.SetupModel(.Allow))
     assert s.setup_models.grants.empty() && !s.reconnect && s.pending.is_empty()
     assert s.effects.is_empty() && s.challenge.is_none()
-    s.act(.SetupModel(.Request))
+    // Opening a provider asks right away.
+    s.act(.SetupModel(.Expand("openai")))
     s.act(.SetupModel(.Allow))
     assert s.reconnect && s.setup_models.grants.settings && s.setup_models.grants.providers == [.Openai]
     assert !s.setup_models.grants.mcp && !s.setup_models.grants.tools && s.setup_models.grants.programs.is_empty()
@@ -325,9 +326,10 @@ test "enabling the installed Claude client selects a program without accessing a
     s.setup_models.grants = client.Startup {}
     s.providers.push(Provider { id: "claude-sdk", name: "Claude Code", status: "", ready: false, model: "" })
     s.act(.SetupModel(.Expand("claude-sdk")))
+    s.act(.SetupModel(.CancelRequest))
     s.act(.SetupModel(.PickProgram))
     assert s.effects.is_empty()
-    s.act(.SetupModel(.Request))
+    s.act(.SetupModel(.Expand("claude-sdk")))
     s.act(.SetupModel(.PickProgram))
     s.act(.SetupModel(.PickProgram))
     assert s.effects.len() == 1 && s.effects[0] is .ProviderProgram(.ClaudeSdk)
@@ -339,7 +341,7 @@ test "enabling the installed Claude client selects a program without accessing a
     s.act(.SetupModel(.CancelRequest))
     s.accept_provider_permission(.ClaudeSdk,"/Example/Installed clients/claude")
     assert !s.reconnect && s.setup_models.grants.empty()
-    s.act(.SetupModel(.Request))
+    s.act(.SetupModel(.Expand("claude-sdk")))
     s.accept_provider_permission(.ClaudeSdk,"/Example/Installed clients/claude")
     assert s.setup_models.grants.valid()
     assert s.setup_models.grants.programs.len() == 1 && s.setup_models.has_program("claude-sdk")

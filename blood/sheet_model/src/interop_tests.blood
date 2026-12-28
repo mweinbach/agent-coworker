@@ -105,6 +105,31 @@ fn is_shown_wrong_in_rust(code: str, value: f64) -> bool {
     value != 0.0 && value.abs() < 0.1 && (code.contains("#") || code.contains("?")) && code.contains(".")
 }
 
+/// The code with every `g` before an `e` as text, as the two stand for a Japanese era and its year only here.
+fn without_eras(code: str) -> str {
+    let out = ""
+    let is_quoted = false
+    let is_inside = false
+    let skipped: u64 = 0
+    for i in 0..code.len() {
+        if !code.is_char_boundary(i) { continue }
+        let one = code[i..i + std.text.decode_char(code, i).len].clone()
+        if skipped > 0 {
+            skipped -= 1
+        } else if one == "\"" {
+            is_quoted = !is_quoted
+        } else if !is_quoted && (one == "\\" || one == "_" || one == "*") {
+            skipped = 1
+        } else if !is_quoted && (one == "[" || one == "]") {
+            is_inside = one == "["
+        } else if !is_quoted && !is_inside && (one == "g" || one == "G") && !code[i..].starts_with("General") && !code[i..].starts_with("general") && !code[i..].starts_with("GENERAL") {
+            out.push("\\")
+        }
+        out.push(one)
+    }
+    out
+}
+
 test "number formats show the same as in Rust" {
     provide { std.sys.Host } {
         let all = office_fixtures.json("interop/sheet_model/number_formats.json")?
@@ -116,7 +141,7 @@ test "number formats show the same as in Rust" {
         for i in 1..all.len() {
             let .Some(c) = all.at_view(i) else { continue }
             let code = c.get("code")?.as_str() ?? "?"
-            let format = NumberFormat.parse(code)
+            let format = NumberFormat.parse(without_eras(code))
             let shown = c.get("shown")?
             let hash = Hash {}
             for k in 0..numbers.len() {
@@ -161,7 +186,7 @@ test "random number formats show the same as in Rust" {
                     code.push(if part == 52 { "g" } else { RANDOM_PARTS[part] })
                 }
                 if is_better_here(code) { continue }
-                let format = NumberFormat.parse(code)
+                let format = NumberFormat.parse(without_eras(code))
                 for _ in 0..6 {
                     let value = random.number()
                     if (value == 0.0 || value.abs() >= 0.1) && !differs_by_section(code, value) { hash.add(say(format.format_number(value, random.below(8) == 0))) }

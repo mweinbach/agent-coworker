@@ -97,6 +97,7 @@ pub fn Session.open(move bytes: Vec<u8>, move options: OpenOptions) -> Session f
     let docx = doc_files.Docx.open(move bytes) catch { doc_files.Error { message } => fail Error { message } }
     let OpenOptions { author, date, origin } = move options
     docx.package.origin = origin
+    give_paragraph(mut docx)?
     let editor = doc_edit.Editor.new(move docx, doc_edit.EditOptions { author, date })
     let show_changes = editor.track
     let s = Session {
@@ -108,6 +109,16 @@ pub fn Session.open(move bytes: Vec<u8>, move options: OpenOptions) -> Session f
     s.follow()
     s.anchor = s.focus.clone()
     s
+}
+
+/// Gives a document without any text a paragraph, for the caret to be in. Some programs leave it out.
+priv fn give_paragraph(mut docx: doc_files.Docx) fails { Error } {
+    if !docx.body_blocks().is_empty() { return }
+    let (main, body) = (docx.main, docx.body())
+    let new = docx.package.trees[main].fragment("<w:p/>") catch { office_files.Error { message } => fail Error { message } }
+    let last = docx.package.trees[main].child(body, "sectPr")
+    if last is .Some(settings) { docx.package.trees[main].insert_before(settings, new) } else { docx.package.trees[main].append(body, new) }
+    docx.name_new_paragraphs(main)
 }
 
 /// Closes the document, and frees the fonts that came with it. Call this when its window goes away, with the same `fonts` as
@@ -403,6 +414,13 @@ pub fn Session.renew(mut s: Session, move new: Session, joins: bool = false) {
     s.finish_change(.None)
     s.pending = .None
     s.saved = s.revision
+}
+
+/// Like [[Session.renew]] with changes that no file has yet, such as those of a [[Session.rescue_copy]]. There is something to save after it.
+pub fn Session.recover(mut s: Session, move copy: Session) {
+    let saved = s.saved
+    s.renew(move copy)
+    s.saved = saved
 }
 
 /// Roughly the memory of a document.

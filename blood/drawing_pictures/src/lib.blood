@@ -14,6 +14,9 @@
 /// - Metafiles: Rust skips EMF+, so files with nothing else are empty there. It also skips clips that leave out or move,
 ///   regions that are filled, arcs by angle, lists of points with types, pictures placed by corners or without scaling,
 ///   lists of texts, and text as numbers of glyphs. Text in bytes is always western there, and never cut at its box.
+/// - Letters in a metafile are as narrow or wide as their font says. Rust always takes the usual width.
+///   Spaces at the end of a text don't stretch its letters, a lone sign is never made wider, and thin lines stay thin when a
+///   small metafile is shown large.
 /// - Limits: all bitmaps of a metafile together have at most 64 million pixels, and a clip that is copied again and again
 ///   stops growing. A metafile inside a bitmap of a metafile is not read.
 /// - SVG stops quietly at limits on steps, points, letters, covered area, and pictures for layers, where Rust goes on or

@@ -72,3 +72,11 @@ test "lengths and shares take every form" {
     assert to_emu(1.0) == "12700" && to_emu(-0.5) == "-6350" && to_emu(0.0 / 0.0) == "0"
     let _ = to_emu(1e300)
 }
+
+test "text in East Asia has the theme's font for its language" {
+    let tree = office_files.Xml.parse("<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:themeElements><a:fontScheme name=\"x\"><a:minorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:font script=\"Jpan\" typeface=\"MS Gothic\"/><a:font script=\"Hans\" typeface=\"SimSun\"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>", .Slide)?
+    let theme = Theme.read(root_of(tree))
+    for (name, language, font) in [("+mn-ea", "zh-CN", "SimSun"), ("+mn-ea", "ja-JP", "MS Gothic"), ("+mn-ea", "en-US", "MS Gothic"), ("Batang", "zh-CN", "Batang")] {
+        assert theme.east_asian_font(name, language) == font
+    }
+}

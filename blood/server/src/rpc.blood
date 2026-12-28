@@ -134,7 +134,7 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             }
             if typed is .CommandExecute(p) {
                 let before = unread_from(home,peer,p.thread_id)
-                let work = harness.reserve_command(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),harness.explained(home,e))] }
+                let work = harness.reserve_command(home,p,skill_commands(home)) catch { e => return [protocol.refuse(.Some(id.clone()),harness.explained(home,e))] }
                 return activate(mut peer,mut clients,id,work,Start { before, command: true })
             }
             if typed is .ThreadUnsubscribe(p) {
@@ -276,6 +276,7 @@ fn local_route(home: harness.Home, typed: protocol.Request, mut peer: Peer, clie
     needs { harness.Disk, tool_files.FileSys, std.os.Libc } fails { protocol.Fault } {
     if workspace_route(home,typed,clients,peer.phone)? is .Some(v) { return .Some(v.clone()) }
     if office_route(home,typed,mut peer.office)? is .Some(v) { return .Some(v.clone()) }
+    if typed is .CommandList(p) { return .Some(harness.command_list(home,p.thread_id,skill_commands(home))?) }
     if extensions_route(home,typed)? is .Some(v) { return .Some(v.clone()) }
     .None
 }

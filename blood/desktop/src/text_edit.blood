@@ -274,6 +274,21 @@ fn State.start_edit(mut s: State) {
     s.preview.text.todo.clear()
 }
 
+/// Goes on with changes that weren't saved, as a step that can be undone. `base` is the hash of the file that they were made in.
+fn State.recover_text(mut s: State, text: str, base: str) {
+    s.start_edit()
+    if s.preview.editing.is_empty() { return }
+    s.preview.editing[0].pane.take_in(text)
+    if base != "" && base != s.preview.editing[0].hash {
+        s.preview.editing[0].hash = base.clone()
+        s.preview.editing[0].is_stale = true
+    }
+    s.text_changed()
+}
+
+/// The hash of the open text, or nothing.
+fn State.text_hash(s: State) -> str { if !s.preview.editing.is_empty() { s.preview.editing[0].hash.clone() } else if s.preview.source is .Some(source) { source.hash.clone() } else { "" } }
+
 /// Shows the preview of the text as it is now, also when it isn't saved.
 fn State.stop_edit(mut s: State) {
     if !s.edit_open() { return }
@@ -384,7 +399,7 @@ fn State.edit_action(mut s: State, move a: TextEdits) {
             s.fetch_file(s.preview.path.clone())
             s.preview.editing[0].is_reloading = s.browser.busy
             s.preview.editing[0].wants_focus = true
-            if !s.browser.busy { s.preview.editing[0].error = "Reconnect to the workspace to read this file again." }
+            if !s.browser.busy { s.preview.editing[0].error = "Reconnect to the project to read this file again." }
         }
         .Stay => { s.preview.editing[0].leave = .None; s.preview.editing[0].wants_focus = true }
         // With a changed file on disk the question was whether to overwrite it.

@@ -101,13 +101,19 @@ pub struct Viewer {
 /// Fails with [[NEEDS_PASSWORD]] or [[WRONG_PDF_PASSWORD]] when the file needs one.
 pub fn Viewer.open(move bytes: Vec<u8>, move fonts: drawing_text.TextFonts, password: [u8] = []) -> Viewer fails { tool_core.Error } {
     let book = open_view(bytes, password)?
-    let fillable = std.BTreeMap.new<u64, u64>()
-    for page in book.pages { let n = book.count_fillable(page); if n > 0 { fillable.insert(page, n) } }
-    Viewer {
+    let v = Viewer {
         book, source: move bytes, edits: [], undone: [], saved: .Some(0), packed: .None, fonts: move fonts, raster: drawing_raster.Raster.new(),
         looks: std.BTreeMap.new<u64, u64>(), next_look: 1, sheets: [],
-        layers: std.BTreeMap.new<u64, PageLayer>(), scans: std.BTreeMap.new<u64, Vec<Word>>(), fillable, password: password.to_vec(),
+        layers: std.BTreeMap.new<u64, PageLayer>(), scans: std.BTreeMap.new<u64, Vec<Word>>(),
+        fillable: std.BTreeMap.new<u64, u64>(), password: password.to_vec(),
     }
+    v.count_fields()
+    v
+}
+
+fn Viewer.count_fields(mut v: Viewer) {
+    v.fillable = std.BTreeMap.new<u64, u64>()
+    for page in v.book.pages { let n = v.book.count_fillable(page); if n > 0 { v.fillable.insert(page, n) } }
 }
 
 fn open_view(bytes: [u8], password: [u8]) -> Book fails { tool_core.Error } {
@@ -530,11 +536,35 @@ pub fn Viewer.redo(mut v: Viewer) fails { tool_core.Error } {
 
 /// The file with the changes, which was read again to be sure of it. Call [[Viewer.is_saved]] when it is written.
 pub fn Viewer.file(mut v: Viewer) -> Vec<u8> fails { tool_core.Error } {
+    let bytes = v.rescue_copy()?
+    v.packed = .Some(v.edits.len())
+    bytes
+}
+
+/// The file with the changes, which doesn't count as saved. That of a locked file is locked in the same way.
+pub fn Viewer.rescue_copy(mut v: Viewer) -> Vec<u8> fails { tool_core.Error } {
     let bytes = v.book.write()?
     let again = open_with(bytes, v.password)?
     if again.pages.len() != v.book.pages.len() { fail tool_core.error("The changed PDF could not be read again. Nothing was saved.") }
-    v.packed = .Some(v.edits.len())
     bytes
+}
+
+/// Goes on with a [[Viewer.rescue_copy]] of this document, whose changes no file has yet. They are one with the file then, so they can't be
+/// undone, and there may be no other changes.
+pub fn Viewer.recover(mut v: Viewer, move bytes: Vec<u8>) fails { tool_core.Error } {
+    if !v.edits.is_empty() { fail tool_core.error("This PDF has new changes.") }
+    // It has the lock of this document, so what was typed to open that fits here too.
+    let book = open_view(bytes, v.password)?
+    book.pens = std.mem.replace(mut v.book.pens, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+    v.book = move book
+    v.source = move bytes
+    v.count_fields()
+    v.undone.clear()
+    v.saved = .None
+    v.packed = .None
+    v.sheets.clear()
+    v.layers.clear()
+    for page in v.book.pages.clone() { v.changed(page) }
 }
 
 /// What [[Viewer.file]] gave last is on the disk now. Changes that were undone and replaced meanwhile lead away from it.

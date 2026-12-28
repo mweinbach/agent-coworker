@@ -3,7 +3,7 @@
 namespace desktop
 
 fn memory_page(s: State, mut v: ui.View<Msg>, p: Paint) {
-    if s.root == "" { empty_state(mut v,p,"none","user-round-cog",("No workspace selected","Select or add a workspace to manage your profile, memory, and skill improvement.")) { mut v => nothing(mut v) }; return }
+    if s.root == "" { empty_state(mut v,p,"none","user-round-cog",("No project selected","Select or add a project to manage your profile, memory, and skill improvement.")) { mut v => nothing(mut v) }; return }
     defaults_notice(s,mut v,p)
     profile_part(s,mut v,p)
     let files = s.defaults.flag("advancedMemory",false)
@@ -229,7 +229,7 @@ priv fn facts_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     let scope = s.pages.text("memory scope")
     let width = page_width(v)
     let beside = width >= 900.0
-    section_header(mut v,p,"facts-head","Remembered facts","Facts Cowork keeps in mind for this workspace or across every workspace.",28.0) { mut v => if beside { fact_tools(s,mut v,p,scope,true,add.clone()) } }
+    section_header(mut v,p,"facts-head","Remembered facts","Facts Cowork keeps in mind for this project or across every project.",28.0) { mut v => if beside { fact_tools(s,mut v,p,scope,true,add.clone()) } }
     if !beside { spacer(mut v,"above-tools",8.0); fact_tools(s,mut v,p,scope,width >= 660.0,add.clone()) }
     let q = s.pages.text("fact search")
     let found: Vec<u64> = []
@@ -242,7 +242,7 @@ priv fn facts_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     for k in s.pages.rows_from("facts",found.len())..s.pages.rows_to("facts",found.len()) {
         let f = m.facts[found[k]]
         let name = if f.id == HOT { "Always include" } else { f.id.clone() }
-        memory_row(s,mut v,p,"fact:${scope_word(f.everywhere)}:${f.id}",MemoryRow { name: name.clone(), mark: if f.everywhere { "Everywhere" } else { "Workspace" }, about: if f.updated == "" { "" } else { "Updated ${s.pages.local_time(f.updated)}" }, body: f.text.clone() },.Set(.Memory(.Edit { file: false, at: found[k] })),
+        memory_row(s,mut v,p,"fact:${scope_word(f.everywhere)}:${f.id}",MemoryRow { name: name.clone(), mark: if f.everywhere { "Everywhere" } else { "Project" }, about: if f.updated == "" { "" } else { "Updated ${s.pages.local_time(f.updated)}" }, body: f.text.clone() },.Set(.Memory(.Edit { file: false, at: found[k] })),
             ask_first("Delete memory","Delete \"$name\" (${if f.everywhere { "Everywhere" } else { "Workspace" }})? This memory will be permanently removed.","Delete",true,.Set(.Memory(.Forget { file: false, id: f.id.clone(), everywhere: f.everywhere }))))
     }
     more_rows(s,mut v,p,"facts",found.len())
@@ -252,7 +252,7 @@ priv fn facts_part(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn fact_tools(s: State, mut v: ui.View<Msg>, p: Paint, scope: str, one: bool, move add: Msg) {
     let open = s.link == .Open
     let whole = if one { v.open_row("tools",ui.Box { w: .Hug, gap: 8.0, align: .Center }) } else { v.open_col("tools",ui.Box { gap: 8.0 }) }
-    segments(mut v,p,"memory-scopes",["All","Workspace","Everywhere"],match scope { "workspace" => 1, "everywhere" => 2, _ => 0 }) { i => .Set(.Memory(.Scope(i))) }
+    segments(mut v,p,"memory-scopes",["All","Project","Everywhere"],match scope { "workspace" => 1, "everywhere" => 2, _ => 0 }) { i => .Set(.Memory(.Scope(i))) }
     v.row("find",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.col("search",ui.Box { w: .Fixed { pt: 160.0 } }) { mut v => search_text(mut v,p,"field","Filter facts…",s.pages.text("fact search")) { move value => .Set(.Type { name: "fact search", value: move value }) } }
         press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,open && !s.asking("cowork/memory/list"),.Set(.Memory(.Read)),.Small)
@@ -277,8 +277,8 @@ fn memory_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
                 return
             }
             labelled(mut v,p,"scope","Scope") { mut v =>
-                if old { v.row("fixed",ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => badge(mut v,p,"word",if d.everywhere { "Everywhere" } else { "Workspace" }) } }
-                else { select_box(s,mut v,p,"memory-where","Memory scope",[("workspace","Workspace"),("user","Everywhere")],scope_word(d.everywhere),180.0) { id => .Set(.Memory(.Everywhere(id == "user"))) } }
+                if old { v.row("fixed",ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => badge(mut v,p,"word",if d.everywhere { "Everywhere" } else { "Project" }) } }
+                else { select_box(s,mut v,p,"memory-where","Memory scope",[("workspace","Project"),("user","Everywhere")],scope_word(d.everywhere),180.0) { id => .Set(.Memory(.Everywhere(id == "user"))) } }
             }
             labelled(mut v,p,"name","Title") { mut v =>
                 if old { page_text(mut v,"fixed",if d.old == HOT { "Always include" } else { d.old.clone() },p.text) }

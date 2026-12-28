@@ -272,6 +272,10 @@ test "a font that is missing is replaced by one of its kind" {
         ] {
             assert chosen(wanted, asian)? == found
         }
+        let few: Vec<str> = ["Arial", "WenQuanYi Zen Hei", "IPAGothic", "NanumGothic", "Noto Sans TC"]
+        for (wanted, found) in [("ＭＳ 明朝", "IPAGothic"), ("SimSun", "WenQuanYi Zen Hei"), ("Batang", "NanumGothic"), ("PMingLiU", "Noto Sans TC")] {
+            assert chosen(wanted, few)? == found
+        }
     }
 }
 

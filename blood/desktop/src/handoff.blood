@@ -58,7 +58,7 @@ fn State.open_comparison(mut s: State, key: RowKey, part: u64) {
 
 fn file_line(mut v: ui.View<Msg>, p: Paint, key: str, f: FileRef, named: bool) {
     let name = if f.label != "" && !named { f.label.clone() } else if f.path != "" { f.path.clone() } else { "File reference" }
-    let below = if f.path == "" { "Preview unavailable: expected a workspace-relative file path." } else if name != f.path { f.path.clone() } else { "" }
+    let below = if f.path == "" { "Preview unavailable: expected a project-relative file path." } else if name != f.path { f.path.clone() } else { "" }
     let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
     v.row(key,ui.Box { style, gap: 10.0, align: .Center, min_h: 40.0, pad: ui.Insets.xy(12.0,8.0) }) { mut v =>
         if f.path != "" { v.on_click(.ViewFile(f.path.clone())) }

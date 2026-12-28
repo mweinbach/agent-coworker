@@ -55,9 +55,6 @@ fn provider_settings(
             methods.insert(protocol.ProviderId.ClaudeSdk.text(), [protocol.AuthMethod {
                 id: "oauth_client", kind: .Oauth, label: "Use your sign-in in Claude Code", oauth_mode: .Some(.Auto), fields: .None,
             }])
-            // A chat only takes keys that this profile saved, never the AWS sign-in of the computer.
-            let aws = methods.get_cloned("bedrock") ?? []
-            methods.insert("bedrock",aws.filter { m => m.id is "aws_keys" | "api_key" })
             .Some(.ProviderAuthMethodsRead(protocol.ProviderAuthMethodsReadResult {
                 event: protocol.ProviderAuthMethodsEvent { session_id: .Some(id.clone()), methods },
             }))

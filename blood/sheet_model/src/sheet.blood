@@ -315,6 +315,10 @@ pub struct Margins {
 @derive(Copy, Eq, Show)
 pub struct PageFit { pub across: u32 = 0, pub down: u32 = 0 }
 
+/// The texts above and below the cells of a page, with their codes.
+@derive(Eq, Show)
+pub struct MarginTexts { pub header: str = "", pub footer: str = "" }
+
 @derive(Eq, Show)
 pub struct PageSetup {
     pub landscape: bool = false
@@ -338,6 +342,16 @@ pub struct PageSetup {
     pub col_breaks: Vec<u32> = []
     pub header: str = ""
     pub footer: str = ""
+    /// What the first page of the sheet, and pages with even numbers, have instead.
+    pub on_first: Option<MarginTexts> = .None
+    pub on_even: Option<MarginTexts> = .None
+}
+
+/// The header and footer of one page of a sheet. `index` counts from zero, and `number` is the one that the page shows.
+pub fn PageSetup.texts_on(p: PageSetup, index: u64, number: u64) -> MarginTexts {
+    if index == 0 { if p.on_first is .Some(own) { return own.clone() } }
+    if number % 2 == 0 { if p.on_even is .Some(own) { return own.clone() } }
+    MarginTexts { header: p.header.clone(), footer: p.footer.clone() }
 }
 
 @derive(Eq, Show)

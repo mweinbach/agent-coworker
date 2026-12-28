@@ -84,7 +84,7 @@ fn Editor.run_replace_text(mut e: Editor, o: ReplaceTextOp) -> Outcome fails { E
     if o.block is .Some(block) {
         let to: Option<str> = if o.to is .Some(t) { .Some(t.clone()) } else { .None }
         let span = e.span(Blocks { block: block.clone(), to })?
-        for node in all_paragraphs_in(e.xml(span.tree), span.nodes) { paras.push(doc_files.At { tree: span.tree, node }) }
+        for node in all_paragraphs_in(e.xml(span.tree), span.nodes) { push_with_boxes(e.xml(span.tree), span.tree, node, 0, mut paras) }
     } else {
         paras = e.all_paragraphs()
     }

@@ -126,7 +126,9 @@ fn read_page(x: office_files.Xml, fits: bool, mut page: sheet_model.PageSetup) {
     if setup is .Some(own) {
         page.landscape = x.attr_is(own, "orientation", "landscape")
         page.paper = count_at_most(x, own, "paperSize", 1, 1000)
-        page.scale = std.num.max(count_at_most(x, own, "scale", 100, 400), 10)
+        // Other programs write 0 for the usual size.
+        let scale = count_at_most(x, own, "scale", 100, 400)
+        page.scale = if scale == 0 { 100 } else { std.num.max(scale, 10) }
         page.over_then_down = x.attr_is(own, "pageOrder", "overThenDown")
         page.black_and_white = is_on(x, own, "blackAndWhite", false)
         page.draft = is_on(x, own, "draft", false)
@@ -162,7 +164,16 @@ fn read_page(x: office_files.Xml, fits: bool, mut page: sheet_model.PageSetup) {
     if x.child(root, "headerFooter") is .Some(texts) {
         if x.child(texts, "oddHeader") is .Some(header) { page.header = x.text(header) }
         if x.child(texts, "oddFooter") is .Some(footer) { page.footer = x.text(footer) }
+        if is_on(x, texts, "differentFirst", false) { page.on_first = .Some(margin_texts(x, texts, "firstHeader", "firstFooter")) }
+        if is_on(x, texts, "differentOddEven", false) { page.on_even = .Some(margin_texts(x, texts, "evenHeader", "evenFooter")) }
     }
+}
+
+fn margin_texts(x: office_files.Xml, texts: office_files.NodeId, header: str, footer: str) -> sheet_model.MarginTexts {
+    let out = sheet_model.MarginTexts {}
+    if x.child(texts, header) is .Some(own) { out.header = x.text(own) }
+    if x.child(texts, footer) is .Some(own) { out.footer = x.text(own) }
+    out
 }
 
 fn inches(x: office_files.Xml, id: office_files.NodeId, name: str, usual: f64) -> f64 {

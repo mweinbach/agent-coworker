@@ -73,9 +73,13 @@ pub struct Profile {
     pub paths: Option<config.CoworkPaths> = .None,
     pub saved: Option<config.ConnectionStore> = .None,
     pub programs: providers.Programs = providers.Programs {},
+    /// The AWS sign-in of the computer, for someone who chose it for Bedrock. See [[bedrock_login]].
     pub aws: providers.AwsLogin = providers.AwsLogin {},
     pub loopback: Vec<Loopback> = [],
 }
+
+/// The proxy that the user's environment names. This computer itself is always reached directly.
+pub fn Home.proxies(home: Home) -> model_http.ProxySettings { model_http.ProxySettings.from_env(home.user_env) }
 
 pub struct Loopback { pub provider: protocol.ProviderId, pub endpoint: str }
 

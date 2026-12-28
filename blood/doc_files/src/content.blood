@@ -356,6 +356,8 @@ pub struct Shape {
     pub text: Vec<Block>,
     pub insets: Sides,
     pub text_align: CellAlign,
+    /// The element of a shape of the older kind (VML), as a `w:pict` can have several.
+    pub source: Option<office_files.NodeId>,
 }
 
 @derive(Eq, Show)

@@ -67,7 +67,7 @@ enum WordLeave { Done, Close, Reload }
 
 /// Why the workspace was asked for the file.
 @derive(Copy,Eq)
-enum WordAsk { Edit, Compare, Overwrite }
+enum WordAsk { Edit, Compare, Overwrite, Recover }
 
 @derive(Copy,Eq)
 struct WordSaving {
@@ -91,6 +91,8 @@ struct WordFiles {
     /// The file has to be saved over the version that was just asked for.
     overwrites: bool = false
     locked: Option<WordLocked> = .None
+    /// Whether a copy of unsaved changes came into the document, once that is known.
+    recovered: Option<bool> = .None
 }
 
 /// Without a connection nothing that was asked for comes back.
@@ -131,7 +133,7 @@ fn sha_name(bytes: [u8]) -> str { "sha256:${std.enc.hex_str(std.crypto.sha256(by
 /// Runs on the worker: reading a long document takes a while.
 fn open_word(move read: WordRead, installed: Vec<drawing_fonts.Installed>) -> WordResult {
     if read.base64 != "" {
-        read.bytes = std.enc.base64_decode_vec(std.bytes.of_str(read.base64),.Standard) catch { std.Malformed { .. } => return .Failed("Could not read this document from the workspace.") }
+        read.bytes = std.enc.base64_decode_vec(std.bytes.of_str(read.base64),.Standard) catch { std.Malformed { .. } => return .Failed("Could not read this document from the project.") }
     }
     let hash = sha_name(read.bytes.view_of())
     let file = WordFile { path: read.path.clone(), hash, version: read.version.clone() }
@@ -305,6 +307,14 @@ fn State.word_file(mut s: State, move step: WordFileStep) needs { drawing_fonts.
     }
 }
 
+/// Puts changes that weren't saved into the open document, as a step that can be undone.
+fn State.recover_word(mut s: State, move bytes: Vec<u8>) {
+    s.serial += 1
+    s.word.file.recovered = .None
+    s.word.file.asked = .Some((s.serial,.Recover))
+    s.work.push(.Word { stamp: s.serial, read: WordRead { path: s.word.doc[0].file.path.clone(), bytes }, is_new: false })
+}
+
 priv fn WordView.begin_editing(mut w: WordView) {
     w.doc[0].is_editable = true
     w.doc[0].reveals = true
@@ -335,7 +345,7 @@ priv fn State.finish_leaving(mut s: State, move next: WordLeave) {
 priv fn State.reopen_word(mut s: State) {
     s.fetch_file(s.preview.path.clone())
     s.word.file.is_reloading = s.browser.busy
-    if !s.browser.busy { s.word.file.error = "Reconnect to the workspace to read this file again." }
+    if !s.browser.busy { s.word.file.error = "Reconnect to the project to read this file again." }
 }
 
 fn State.save_word(mut s: State) needs { drawing_fonts.FontFiles } {
@@ -352,7 +362,7 @@ fn State.save_word(mut s: State) needs { drawing_fonts.FontFiles } {
 /// Sends the edited file. `number` is that of a name next to an old file, and 0 for one that somebody chose.
 fn State.pack_word(mut s: State, target: str, number: u64) needs { drawing_fonts.FontFiles } {
     if s.word_busy() || s.link != .Open {
-        if s.link != .Open { s.word.file.error = "Reconnect to the workspace to save. Your changes are still here." }
+        if s.link != .Open { s.word.file.error = "Reconnect to the project to save. Your changes are still here." }
         return
     }
     let is_signed = s.word.doc[0].file.copy == .Some(.Signed)
@@ -395,7 +405,7 @@ priv fn State.is_for_word(s: State, p: Pending) -> bool { s.word_open() && p.val
 
 fn State.word_failed(mut s: State, p: Pending, message: str) {
     if !s.is_for_word(p) { return }
-    let words = if message == "" { "The workspace could not edit this document." } else { shorten(message,400) }
+    let words = if message == "" { "The project could not edit this document." } else { shorten(message,400) }
     if p.method == WORD_OPEN {
         // Looking whether the file is another one now can go wrong. The next save says so.
         let quiet = s.word.file.asked is .Some((_,why)) && why == .Compare
@@ -411,7 +421,7 @@ fn State.word_failed(mut s: State, p: Pending, message: str) {
 
 fn State.word_result(mut s: State, p: Pending, v: std.json.Value) {
     if !s.is_for_word(p) { return }
-    let .Ok(reply) = try wire.decode<protocol.OfficeOpenResult>(v) else { s.word_failed(p,"Could not read the editable document from this workspace."); return }
+    let .Ok(reply) = try wire.decode<protocol.OfficeOpenResult>(v) else { s.word_failed(p,"Could not read the editable document from this project."); return }
     if p.method == WORD_OPEN { s.word_read(p,move reply) } else { s.word_saved(p,move reply) }
 }
 
@@ -512,7 +522,20 @@ fn State.word_ready(mut s: State, stamp: u64, is_new: bool, move result: WordRes
     }
     if !(s.word.file.asked is .Some((asked,_)) && asked == stamp) || s.word.doc.is_empty() { return }
     let begins = s.word.file.asked is .Some((_,why)) && why == .Edit
+    let recovers = s.word.file.asked is .Some((_,why)) && why == .Recover
     s.word.file.asked = .None
+    if recovers {
+        s.word.file.recovered = .Some(result is .Opened(_))
+        let .Opened(opened) = move result else { return }
+        let WordOpened { session, .. } = move opened
+        s.word.doc[0].session.recover(move session)
+        s.word.doc[0].came_with_changes = s.word.doc[0].came_with_changes || !s.word.doc[0].session.changes().is_empty()
+        s.word.doc[0].read_at = .None
+        s.word.doc[0].file.outcome = ""
+        s.word.begin_editing()
+        s.word_status()
+        return
+    }
     if s.word.doc[0].is_dirty() { s.word.file.is_stale = true; s.word.file.error = "$CHANGED_ON_DISK"; return }
     match move result {
         .Opened(opened) => { s.renew_word(move opened); if begins { s.word.begin_editing() } }

@@ -32,17 +32,11 @@ fn share_of(raw: str) -> Option<f64> {
     office_files.number_of(raw)
 }
 
-/// The shape in a `w:pict` or a `w:object`, as `doc_files` finds it.
+/// The shape in a `w:pict` or a `w:object`, or the shape itself.
 fn old_shape(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
-    if !x.is(node, "pict") && !x.is(node, "object") { return .None }
-    let next: Option<office_files.NodeId> = .Some(node)
-    while next is .Some(at) {
-        match x.tag(at) {
-            "v:shape" | "v:rect" | "v:roundrect" | "v:oval" | "v:line" => return .Some(at)
-            _ => next = x.next_inside(node, at)
-        }
-    }
-    .None
+    if doc_files.is_old_shape(x, node) { return .Some(node) }
+    let at = doc_files.old_frame(x, node)?
+    if x.is(at, "v:group") { .None } else { .Some(at) }
 }
 
 /// How far the older kind of drawing is turned, in degrees. 0 for the other kind.

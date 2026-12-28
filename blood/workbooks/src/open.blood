@@ -243,8 +243,13 @@ fn filled(move own: OpenBook, clock: Clock) -> OpenBook {
 }
 
 /// Scripts write formulas without their values, and those would look like empty cells. Excel calculates them when it opens such a
-/// file, and so does this. A file that has all values keeps them. Gives the cells that have another value now.
+/// file, and so does this. A file that has all values keeps them, unless each is 0: QuickBooks writes that and leaves the work
+/// to Excel. Gives the cells that have another value now.
 fn calculate_missing(mut book: sheet_model.Workbook, clock: Clock) -> Vec<sheet_formulas.Key> {
+    if has_only_zeros(book) {
+        let formulas = sheet_formulas.Formulas.new()
+        return sheet_formulas.recalculate_all(mut book, clock.moment(book.date1904), mut formulas).changed
+    }
     if count_missing(book) == 0 { return [] }
     let moment = clock.moment(book.date1904)
     let formulas = sheet_formulas.Formulas.new()
@@ -255,6 +260,24 @@ fn calculate_missing(mut book: sheet_model.Workbook, clock: Clock) -> Vec<sheet_
         book.notes.push("$what not calculated here, so ${if left == 1 { "its cell looks" } else { "their cells look" }} empty until Excel opens the file.")
     }
     changed
+}
+
+/// Whether there are formulas, and all of them have the value 0.
+fn has_only_zeros(book: sheet_model.Workbook) -> bool {
+    let is_any = false
+    for sheet in book.sheets {
+        for block in sheet.rows.blocks() {
+            if block.formula_count() == 0 { continue }
+            for at in 0..block.len() {
+                for cell in block.row(at).cells {
+                    if !cell.has_formula() { continue }
+                    if !(sheet.rows.value(cell) is .Number(value) && value == 0.0) { return false }
+                    is_any = true
+                }
+            }
+        }
+    }
+    is_any
 }
 
 /// How many formulas have no value.

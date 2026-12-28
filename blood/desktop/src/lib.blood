@@ -108,10 +108,11 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     if s.server == "" { s.server = std.sys.Env.var("COWORK_SERVER_BINARY") ?? "" }
     s.setup_models.grants = move startup
     if s.home == "" { s.home = std.sys.Env.var("COWORK_HOME_OVERRIDE") ?? "" }
+    s.user_home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
     if s.home == "" {
         // The Blood preview gets a dedicated development profile. It never
         // migrates, opens or adopts a shipping client's default home.
-        let user = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+        let user = s.user_home.clone()
         if !host_path.is_abs(user) {
             std.sys.Stdio.eprintln("Supply a dedicated development directory with --home.")
             return 2
@@ -152,6 +153,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.prepare_project(if explicit { folder } else { s.launch_folder(folder) },explicit)
     s.connect_at_launch()
     s.recall_drafts()
+    s.recall_rescue()
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
     s.live_pages.hosts = native_shell.System.hosts_pages()
@@ -174,6 +176,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             if d.main.quit && !(e is .Remember) { continue }
             match move e {
                 .Folder => if d.main.choosing_first_project { d.main.choose(.Workspace) }
+                .OpenTyped { path, make } => if d.main.choosing_first_project { d.main.open_typed(path,make,d.main.user_home.clone()) }
                 .QuickHome => if d.main.choosing_first_project { d.main.open_quick_home() }
                 .Remember => { d.main.store_preferences(); d.main.store_known() }
                 .SaveDiagnostics => d.main.export_diagnostics()
@@ -204,11 +207,17 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     defer show_frames.release()
     let desks = std.sync.Channel.new<PdfDesk>(1)
     defer desks.release()
+    let copies = std.sync.Channel.unbounded<RescueTask>()
+    let copy_news = std.sync.Channel.unbounded<RescueNews>()
+    defer copies.release()
+    defer copy_news.release()
+    let own_home = d.main.home.clone()
     let author = std.sys.Env.var("USER") ?? std.sys.Env.var("USERNAME") ?? "Cowork"
     let places = font_places()
     scope {
         // Open presentations live on this thread, so they last longer than a connection.
         let desk = fork { slides_worker(places,slide_asks,slide_answers) }
+        let keeper = fork { rescue_worker(own_home,copies,copy_news) }
         let projector = fork { show_worker(show_asks,show_frames) }
         while !d.main.quit && d.main.reconnect {
             d.main.reconnect = false
@@ -267,13 +276,14 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                     if done { dirty = true }
                     if progress.with({ p => d.main.follow_opening(p) }) { dirty = true }
                     if d.main.slides_turn(slide_asks,slide_answers) { dirty = true }
+                    if d.main.rescue_turn(std.sys.Clock.now()/1_000_000,copies,copy_news) { dirty = true }
                     if d.main.show_turn(show_asks,show_frames) { dirty = true }
                     if provide { system_fonts.Files } { d.look_after(mut r) } { dirty = true }
                     if dirty { r.invalidate_all() }
                 }
                 lines.drain_with({ move l => end_macros(move l) })
                 // Stopping can take a while, and someone may lose patience with it.
-                if d.main.quit { let _ = d.keep_drafts(0,true) }
+                if d.main.quit { let _ = d.keep_drafts(0,true); if d.main.verifying_exit { d.main.drop_rescue(copies) } }
                 worker.stop()
                 inputs.close()
                 results.close()
@@ -289,6 +299,8 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         slide_answers.close()
         show_asks.close()
         show_frames.close()
+        copies.close()
+        keeper.join_ok()
         desk.join_ok()
         projector.join_ok()
     }
@@ -320,6 +332,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
         if s.tend_draft(mut slot.session.scene) { dirty = true }
         if s.start_writing(mut slot.session.scene) { dirty = true }
+        if s.start_naming(mut slot.session.scene) { dirty = true }
         if s.write_there(mut slot.session.scene) { dirty = true }
         if s.tend_keys(mut slot.session.scene) { dirty = true }
         if s.follow_choice(mut slot.session.scene) { dirty = true }
@@ -523,6 +536,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui_des
             .OpenFile(path,sure) => { s.open_outside(path,sure); dirty = true }
             .Trash(path) => { s.trash_file(path); dirty = true }
             .MakeEntry { path, is_folder } => { s.make_entry(path,is_folder); dirty = true }
+            .OpenTyped { path, make } => { s.open_typed(path,make,s.user_home.clone()); dirty = true }
             .RenameFile(path,name) => { s.rename_file(path,name); dirty = true }
         }
         if !ok {
@@ -543,13 +557,13 @@ fn State.choose(mut s: State, purpose: Pickup) needs { ui_desktop.Host } {
     let opts = ui_desktop.OpenFileOptions {
         title: .Some(if project { "Choose a project" } else if purpose is .Starters { "Choose files for suggestions" } else { "Attach files" })
         can_choose_directories: project, can_choose_files: !project, allows_multiple: !project,
-        directory: if s.root == "" { .None } else { .Some(s.root.clone()) }
+        directory: if s.root == "" || s.one_off { .None } else { .Some(s.root.clone()) }
     }
     let .Ok(chosen) = try ui_desktop.open_files(opts) else {
             if s.screen == .Onboarding { s.setup.manual = true }
             else if project { s.screen = .Workspace }
             else { s.act(.Rail(.Show(.Files))) }
-            s.info = "File dialogs are unavailable here. Enter the path instead."
+            s.info = "No window to choose a folder opens here. Type its path instead."
             return
     }
     let .Some(paths) = move chosen else { return }

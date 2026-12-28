@@ -153,9 +153,10 @@ fn Painter.object(
         if has_links { if form is .Some(at) { if link_of(env.x, shape, at) is .Some(link) { if c.chains.contains(link.id) { c.link = .Some(link) } } } }
         let area = drawing.Rect { x: rect.x + shape.area.x, y: rect.y + shape.area.y, w: shape.area.w, h: shape.area.h }
         // The older kind of drawing says it in another place.
-        let rotation = if shape.rotation == 0.0 { vml_turn(env.x, object.node) } else { shape.rotation }
+        let node = shape.source ?? object.node
+        let rotation = if shape.rotation == 0.0 { vml_turn(env.x, node) } else { shape.rotation }
         if rotation % 360.0 == 0.0 && !shape.is_flipped_h && !shape.is_flipped_v {
-            c.shape(mut fonts, env, object.node, form, which, shape, area, context)
+            c.shape(mut fonts, env, node, form, which, shape, area, context)
             continue
         }
         let (x, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0)
@@ -163,7 +164,7 @@ fn Painter.object(
         let turned = drawing.Transform.rotate_at(rotation, drawing.Point.at(x, y))
         if !(shape.kind is .Preset(_)) { turned = flip_of(shape, area).then(turned) }
         let outer = std.mem.take(mut c.ops)
-        c.shape(mut fonts, env, object.node, form, which, shape, area, context)
+        c.shape(mut fonts, env, node, form, which, shape, area, context)
         c.end_group(move outer, turned, .None)
     }
     c.end_part(move around, move whole)
@@ -199,7 +200,9 @@ fn Painter.shape_itself(
             let is_flipped = shape.is_flipped_h || shape.is_flipped_v
             let outer: Vec<drawing.Op> = if is_flipped { std.mem.take(mut c.ops) } else { [] }
             if !c.rich_form(env, form, area) {
-                let path = preset_path(name, area)
+                // A shape of the older kind with text can have any form.
+                let own: Option<drawing.Path> = if shape.source is .Some(at) { if env.x.is(at, "v:shape") { old_form(env.x, at, area) } else { .None } } else { .None }
+                let path = if own.is_some() { own } else { preset_path(name, area) }
                 if path.is_none() {
                     c.told.say("A shape of type \"$name\" is drawn as a rectangle.")
                     path = area.to_path()

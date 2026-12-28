@@ -37,11 +37,11 @@ struct TrustedPhone {
 
 /// Match the listener's permission keys in client.device_permissions. New phones
 /// receive no changes here. A single confirmed switch sends a one-key patch.
-fn permission_names() -> Vec<str> { ["Turns","Approvals","Provider auth","MCP auth","Workspace settings","Backups","Conversations"] }
+fn permission_names() -> Vec<str> { ["Turns","Approvals","Provider auth","MCP auth","Project settings","Backups","Conversations"] }
 
 priv fn permission_effects() -> Vec<str> {
     ["run turns and edit chats","respond to approvals","manage provider sign-in","authorize MCP servers",
-        "change workspace settings","manage backups","read conversations"]
+        "change project settings","manage backups","read conversations"]
 }
 
 fn phone_list(value: std.json.Value) -> Option<Vec<TrustedPhone>> {

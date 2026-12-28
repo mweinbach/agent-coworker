@@ -46,6 +46,13 @@ fn runtime_env(env: std.sys.EnvMap) -> std.sys.EnvMap {
     clean
 }
 
+/// `env` with the proxy of the user's environment, for what Cowork downloads itself.
+fn with_proxies(env: std.sys.EnvMap, user_env: std.sys.EnvMap) -> std.sys.EnvMap {
+    let out = env.clone()
+    for name in model_http.PROXY_VARIABLES { if user_env.get(name) is .Some(value) { out = runtime_core.with(out,name,value) } }
+    out
+}
+
 /// The explicit Cowork home is the only place to look for an installed release.
 pub layer RuntimeResources(base: runtimes.Setup): RuntimeSettings {
     fn setup() -> runtimes.Setup { base.clone() }

@@ -28,7 +28,7 @@ struct Said { start: u64 = 0, end: u64 = 0, piece: PieceLook = PieceLook.Nothing
 
 /// The text of the file, and where the formatting of each stretch is.
 struct Text {
-    /// Characters in UTF-16, or bytes for files from before Unicode.
+    /// Characters in UTF-16. For files from before Unicode, the bytes of a code page, or both of a character as one number.
     units: Vec<u16>
     pieces: Vec<Piece>
     paras: Vec<Format>
@@ -60,6 +60,18 @@ fn read_text(file: File) -> Text fails { doc_files.Error } {
         for _ in t.units.len()..p.end { t.units.push(0) }
     }
     t
+}
+
+/// What units mean in a code page. Some files have two bytes for each character, of which the higher one is the first of two.
+fn of_page(units: [u16], page: u16) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(units.len)
+    for unit in units {
+        // What isn't the first byte of a character here says nothing.
+        if unit >= 0x2000 { bytes.push((unit >> 8).to_u8()) }
+        let low = (unit & 0xff).to_u8()
+        if unit < 0x100 || low >= 0x20 { bytes.push(low) }
+    }
+    code_pages.decode_page(bytes, page)
 }
 
 fn Text.len(t: Text) -> u64 { t.units.len() }
@@ -151,7 +163,7 @@ fn Text.read_pieces(mut t: Text, file: File) fails { doc_files.Error } {
         // Only the older layout can do without a list of pieces.
         let .Some(offset) = u32_at(file.main, 0x18) else { fail damaged() }
         if !file.is_old { fail damaged() }
-        t.pieces.push(Piece { start: 0, end: std.num.min(file.text_end(), MAX_CHARS + 1), offset, is_wide: false, look: .Nothing })
+        t.pieces.push(Piece { start: 0, end: std.num.min(file.text_end(), MAX_CHARS + 1), offset, is_wide: file.is_wide, look: .Nothing })
         return
     }
     let .Some(size) = u32_at(all, at + 1) else { fail damaged() }
@@ -164,7 +176,7 @@ fn Text.read_pieces(mut t: Text, file: File) fails { doc_files.Error } {
         if range.is_empty() || range.start != end { continue }
         let entry = list.about(data, i)
         let .Some(place) = u32_at(entry, 2) else { fail damaged() }
-        let is_wide = !file.is_old && place & 0x40000000 == 0
+        let is_wide = if file.is_old { file.is_wide } else { place & 0x40000000 == 0 }
         let offset = if file.is_old { place } else if is_wide { place & 0x3fffffff } else { (place & 0x3fffffff) / 2 }
         let word = u16_at(entry, 6) ?? 0
         let look: PieceLook = if word == 0 {

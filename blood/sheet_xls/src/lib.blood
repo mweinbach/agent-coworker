@@ -8,6 +8,10 @@
 /// Different from Rust on purpose:
 /// - Files with a password open with it, in all the ways that Excel had: a pattern of 16 bytes, and RC4 with MD5 or SHA-1. Those
 ///   that Excel locks by itself, as only their structure has a password, open without one. Rust opens none of them.
+/// - A formula whose record has its number of Excel 3 or 4 is read in newer files too. Rust leaves the cell out.
+/// - A long drawing that goes on after the text of a shape is read whole, and the members of a group can have places in very small
+///   units. Rust loses the shapes after such texts, and puts such members on one point.
+/// - Where Excel chooses the margins of a text by itself, they are as narrow as Excel makes them. Rust takes the wide ones of a new shape.
 /// - Files of Excel 2, 3 and 4 open, also workbooks of Excel 4 with several sheets: [[later_stream]] makes the records of Excel 5 of
 ///   them. So do sheets of any version that have no container around them, which many programs write; without a code page their texts
 ///   are read as UTF-8 when all of them can be. Rust refuses all of these. A file that is only a chart, only macros or only a list of

@@ -16,8 +16,13 @@ struct PaneLook {
     row: f32 = 20.0,
     face: u8 = ui.FACE_MONO,
     ink: ui.Color,
-    /// Line numbers and colours.
+    /// Line numbers and the colours of Basic.
     is_code: bool = false,
+    /// The text has its own colours, in [[EditPane.tints]].
+    is_tinted: bool = false,
+    /// The bar at the right edge, and a menu for the right button. The one who shows the pane does what [[PaneDo.Menu]] and
+    /// [[PaneDo.Zoom]] ask for.
+    has_bar: bool = false,
     is_hidden: bool = false,
     one_line: bool = false,
     wraps: bool = false,
@@ -118,21 +123,89 @@ priv fn pane_widths(mut v: ui.View<Msg>, look: PaneLook, face: ui.Font) -> Vec<f
     out
 }
 
+/// The part of a row up to the next tab or the next change between ASCII and other letters, from `at` on.
+priv fn run_end(text: str, at: u64, to: u64) -> u64 {
+    let is_plain = text.byte(at) < 0x80
+    let i = at+1
+    while i < to && text.byte(i) != '\t' && (text.byte(i) < 0x80) == is_plain { i += 1 }
+    i
+}
+
+/// Where a byte of a row is, when the row is at `x` at `from`.
+priv fn pane_go(mut v: ui.View<Msg>, text: str, from: u64, at: u64, start: f32, look: PaneLook, face: ui.Font, each: f32) -> f32 {
+    if look.is_hidden { return start+chars_in(text[from..at]).to_f32()*each }
+    let is_mono = look.face == ui.FACE_MONO
+    let space = if is_mono { each } else { v.measure_text(" ",face) }
+    let x = start
+    let i = from
+    while i < at {
+        if text.byte(i) == '\t' { x = tab_stop(x,space); i += 1; continue }
+        // Other typefaces have letters that move closer together, so a word is measured whole.
+        let end = if is_mono { run_end(text,i,at) } else { let k = i; while k < at && text.byte(k) != '\t' { k += 1 }; k }
+        x += if is_mono && text.byte(i) < 0x80 { (end-i).to_f32()*each } else { v.measure_text(text[i..end],face) }
+        i = end
+    }
+    x
+}
+
 /// How far a byte of a row is from its start.
-priv fn pane_x(mut v: ui.View<Msg>, text: str, from: u64, at: u64, look: PaneLook, face: ui.Font, each: f32) -> f32 {
-    if look.is_hidden { return chars_in(text[from..at]).to_f32()*each }
-    let is_plain = look.face == ui.FACE_MONO
-    for i in from..at { if text.byte(i) >= 0x80 { is_plain = false; break } }
-    if is_plain { (at-from).to_f32()*each } else { v.measure_text(text[from..at],face) }
+priv fn pane_x(mut v: ui.View<Msg>, text: str, from: u64, at: u64, look: PaneLook, face: ui.Font, each: f32) -> f32 { pane_go(mut v,text,from,at,0.0,look,face,each) }
+
+/// How the letters of a text are drawn: where, from which `x` to which, and how.
+@derive(Copy)
+priv struct PanePen { y: f32, high: f32, right: f32, each: f32, color: ui.Color }
+
+/// Draws a stretch in one colour, and gives where it ends. `x` counts from the start of the row, which is at `start`.
+priv fn pane_words(mut v: ui.View<Msg>, text: str, from: u64, to: u64, start: f32, x: f32, look: PaneLook, face: ui.Font, pen: PanePen) -> f32 {
+    let i = from
+    let here = x
+    while i < to {
+        let end = i+1
+        if text.byte(i) != '\t' { while end < to && text.byte(end) != '\t' { end += 1 } }
+        // Letters outside of ASCII can come from another typeface, with other widths.
+        if look.face == ui.FACE_MONO && text.byte(i) != '\t' { end = run_end(text,i,end) }
+        let next = pane_go(mut v,text,i,end,here,look,face,pen.each)
+        let (left,right) = (start+here,start+next)
+        if text.byte(i) != '\t' && right > 0.0 && left < pen.right {
+            let (a,b,at) = (i,end,left)
+            // Of a very long line only what is in sight.
+            if look.face == ui.FACE_MONO && text.byte(i) < 0x80 {
+                let skip = if left < 0.0 { (-left/pen.each).to_u64() } else { 0 }
+                a = std.num.min(i+skip,end)
+                at = left+skip.to_f32()*pen.each
+                b = std.num.min(a+((pen.right-at)/pen.each).to_u64()+2,end)
+            } else if end-i > 4000 { b = text.floor_char_boundary(i+4000) }
+            let _ = v.paint_text(text[a..b],ui.PaintText { at: ui.Rect.new(at,pen.y,16000.0,pen.high), color: pen.color, font: face })
+        }
+        here = next
+        i = end
+    }
+    here
+}
+
+/// The first of the found places at or after a byte. They are in order.
+priv fn first_mark(marks: Vec<u64>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = marks.len()
+    while lo < hi { let mid = (lo+hi)/2; if marks[mid] < at { lo = mid+1 } else { hi = mid } }
+    lo
+}
+
+/// The first of the coloured stretches that ends after a byte.
+priv fn tint_at(tints: Vec<TextBit>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = tints.len()
+    while lo < hi { let mid = (lo+hi)/2; if tints[mid].to <= at { lo = mid+1 } else { hi = mid } }
+    lo
 }
 
 /// The byte at a place of the pane.
-priv fn EditPane.byte_under(p: EditPane, room: PaneRoom, x: f32, y: f32, each: f32) -> u64 {
+priv fn EditPane.byte_under(p: EditPane, room: PaneRoom, x: f32, y: f32, each: f32, wides: std.Map<u32,f32>) -> u64 {
     let row = std.num.max(p.top+y,0.0).to_u64()
-    let rows = room.rows_of(p.text,row,1)
+    let rows = p.rows_in(room,row,1)
     if rows.is_empty() { return p.text.len() }
     let columns = std.num.max(x,0.0)/each+p.left
-    room.byte_near(p.text,rows[0],if room.widths.is_empty() { columns } else { std.num.max(x,0.0) })
+    room.byte_near(p.text,rows[0],if room.widths.is_empty() { columns } else { std.num.max(x,0.0) },wides)
 }
 
 /// The keys that a pane takes. Others are for the window that it is in.
@@ -148,7 +221,7 @@ priv fn pane_key(key: ui.KeyIn, mods: ui.Mods, one_line: bool, move room: PaneRo
                 'c' | 'C' => .Some(.Copy)
                 'x' | 'X' => .Some(.Cut)
                 'v' | 'V' => .Some(.Paste { room })
-                'a' | 'A' | 'z' | 'Z' | 'y' => .Some(.Key { key, mods, room })
+                'a' | 'A' | 'z' | 'Z' | 'y' | 'Y' => .Some(.Key { key, mods, room })
                 _ => .None
             }
         }
@@ -160,8 +233,9 @@ priv fn pane_key(key: ui.KeyIn, mods: ui.Mods, one_line: bool, move room: PaneRo
 fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: PaneLook, send: |move PaneDo| -> Msg) {
     let face = font(look.size,look.face)
     let each = if look.is_hidden { v.measure_text("•",face)+1.0 } else { std.num.max(v.measure_text("MMMMMMMMMM",face)/10.0,1.0) }
-    let digits = std.num.max("${line_at(pane.text,pane.text.len())+1}".len(),2).to_f32()
-    let gutter = if look.is_code { std.f32.round(CODE_PAD+digits*each+CODE_PAD-1.0) } else { 0.0 }
+    let has_lines = look.is_code
+    let digits = if has_lines { std.num.max("${pane.row_count(PaneRoom {})}".len(),2).to_f32() } else { 0.0 }
+    let gutter = if has_lines { std.f32.round(CODE_PAD+digits*each+CODE_PAD-1.0) } else { 0.0 }
     let left = gutter+(if look.is_code { CODE_PAD } else { look.pad })
     let top = if look.is_code { PANE_PAD } else if look.one_line { std.num.max((look.h-look.row)/2.0,0.0) } else { look.pad/2.0 }
     let wide = std.num.max(look.w-left-look.pad,1.0)
@@ -170,12 +244,27 @@ fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: Pane
         rows: std.num.max((look.h-top*2.0)/look.row,1.0), cols: std.num.max(wide/each,1.0),
         wrap: if look.wraps { if look.face == ui.FACE_MONO { wide/each } else { wide } } else { 0.0 }, widths: pane_widths(mut v,look,face),
     }
+    let first = pane.top.to_u64()
+    let rows = pane.rows_in(room,first,(look.h/look.row).to_u64()+2)
+    // How wide the letters in sight are that aren't ASCII, for clicks.
+    let wides: std.Map<u32,f32> = std.Map.new()
+    for row in rows {
+        let i = row.0
+        while i < row.1 && i < row.0+4000 {
+            if pane.text.byte(i) < 0x80 { i += 1; continue }
+            let next = next_char(pane.text,i)
+            let c: u32 = std.text.decode_char(pane.text,i).c
+            if !look.is_hidden && !wides.contains(c) { wides.insert(c,v.measure_text(pane.text[i..next],face)/(if room.widths.is_empty() { each } else { 1.0 })) }
+            i = next
+        }
+    }
+    let count = if look.has_bar { pane.row_count(room) } else { 0 }
+    let whole = count.to_f64()*look.row.to_f64()+2.0*top.to_f64()
+    let size = ui.Size { w: look.w, h: look.h }
     v.stack(key,ui.Box { w: .Fixed { pt: look.w }, h: .Fixed { pt: look.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        let first = pane.top.to_u64()
-        let rows = room.rows_of(pane.text,first,(look.h/look.row).to_u64()+2)
         let (from,to) = (pane.from(),pane.to())
-        let here = room.row_at(pane.text,pane.caret).1
-        let colored = look.is_code && pane.text.len() <= MAX_COLORED
+        let here = pane.row_with(room,pane.caret).1
+        let colored = look.is_code && !look.is_tinted && pane.text.len() <= MAX_COLORED
         let start = left-(if room.wrap > 0.0 { 0.0 } else { pane.left*each })
         for i in 0..rows.len() {
             let row = rows[i]
@@ -183,12 +272,14 @@ fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: Pane
             let y = top+(number.to_f32()-pane.top)*look.row
             let text = pane.text
             if look.is_code && number == here { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,look.w,look.row), fill: p.tint(p.text,0.05) }) }
-            for m in 0..look.marks.len() {
+            let m = first_mark(look.marks,row.0.saturating_sub(look.mark_size))
+            while m < look.marks.len() && look.marks[m] < row.1 {
                 let mark = look.marks[m]
-                if mark < row.0 || mark > row.1 { continue }
-                let x0 = pane_x(mut v,text,row.0,mark,look,face,each)
+                m += 1
+                if mark+look.mark_size <= row.0 { continue }
+                let x0 = pane_x(mut v,text,row.0,std.num.max(mark,row.0),look,face,each)
                 let x1 = pane_x(mut v,text,row.0,std.num.min(mark+look.mark_size,row.1),look,face,each)
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(start+x0,y,x1-x0,look.row), fill: p.tint(p.accent,if look.chosen == .Some(m) { 0.58 } else { 0.18 }), radius: 2.0 })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(start+x0,y,x1-x0,look.row), fill: p.tint(p.accent,if look.chosen == .Some(m-1) { 0.58 } else { 0.18 }), radius: 2.0 })
             }
             if from < to && to >= row.0 && from <= row.1 && look.chosen.is_none() {
                 let x0 = pane_x(mut v,text,row.0,std.num.max(from,row.0),look,face,each)
@@ -203,17 +294,30 @@ fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: Pane
                 let dots = ""
                 for _ in 0..std.num.min(chars_in(text[row.0..row.1]),200) { dots.push("•") }
                 for d in 0..chars_in(dots) { let _ = v.paint_text("•",ui.PaintText { at: ui.Rect.new(start+d.to_f32()*each,at_y,each+2.0,high), color: look.ink, font: face }) }
-            } else if colored {
-                let line = text[row.0..row.1].clone()
-                for (a,b,ink) in code_parts(line) {
-                    let x = start+pane_x(mut v,line,0,a,look,face,each)
-                    if x > look.w { break }
-                    let part = shorten(line[a..b].clone(),2000)
-                    let _ = v.paint_text(part,ui.PaintText { at: ui.Rect.new(x,at_y,8000.0,high), color: code_ink(p,ink), font: face })
-                }
-            } else if row.1 > row.0 {
-                let line = shorten(text[row.0..row.1].clone(),4000).replace("\t"," ")
-                let _ = v.paint_text(line,ui.PaintText { at: ui.Rect.new(start,at_y,16000.0,high), color: look.ink, font: face })
+            } else {
+                let pen = PanePen { y: at_y, high, right: look.w, each, color: look.ink }
+                if colored {
+                    let line = text[row.0..row.1].clone()
+                    let (x,done): (f32,u64) = (0.0,0)
+                    for (a,b,ink) in code_parts(line) {
+                        if start+x > look.w { break }
+                        x = pane_go(mut v,line,done,a,x,look,face,each)
+                        x = pane_words(mut v,line,a,b,start,x,look,face,PanePen { color: code_ink(p,ink), ..pen })
+                        done = b
+                    }
+                } else if look.is_tinted {
+                    let (x,done): (f32,u64) = (0.0,row.0)
+                    let k = tint_at(pane.tints,row.0)
+                    while done < row.1 && start+x <= look.w {
+                        let has_tint = k < pane.tints.len() && pane.tints[k].from < row.1
+                        let a = if has_tint { std.num.max(pane.tints[k].from,done) } else { row.1 }
+                        if a > done { x = pane_words(mut v,text,done,a,start,x,look,face,pen); done = a }
+                        if !has_tint { break }
+                        let b = std.num.min(pane.tints[k].to,row.1)
+                        if b > done { x = pane_words(mut v,text,done,b,start,x,look,face,PanePen { color: p.text_ink(pane.tints[k].ink), ..pen }); done = b }
+                        k += 1
+                    }
+                } else if row.1 > row.0 { let _ = pane_words(mut v,text,row.0,row.1,start,0.0,look,face,pen) }
             }
             if number == here && !pane.away {
                 let x = start+pane_x(mut v,text,row.0,pane.caret,look,face,each)
@@ -227,14 +331,21 @@ fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: Pane
             let _ = v.paint_text("${number+1}",ui.PaintText { at: ui.Rect.new(CODE_PAD,at_y,gutter,high), color: if is_wrong { p.danger } else if number == here { p.text } else { p.dim }, font: face })
         }
         if look.is_code { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(gutter,0.0,1.0,look.h), fill: p.hairline }) }
+        if look.has_bar { scroll_thumb(size,pane.top.to_f64()*look.row.to_f64(),whole,mut v,p) }
     }
     if look.is_still { v.decorative(); return }
     v.on_input() { move e =>
         let done: Option<PaneDo> = match move e.kind {
-            .Down { button, clicks } => if button == .Left { .Some(.Down { at: pane.byte_under(room,e.x-left,(e.y-top)/look.row,each), extend: e.mods.shift, clicks }) } else { .None }
-            .Move => if pane.held { .Some(.Move { at: pane.byte_under(room,e.x-left,(e.y-top)/look.row,each), room: room.clone() }) } else { .None }
+            .Down { button, clicks } => {
+                let at = pane.byte_under(room,e.x-left,(e.y-top)/look.row,each,wides)
+                if button == .Left && look.has_bar && e.x > look.w-14.0 && whole > look.h.to_f64() { .Some(.Bar { top: thumb_target(size,whole,e.y)/look.row, room: room.clone() }) }
+                else if button == .Left { .Some(.Down { at, extend: e.mods.shift, clicks }) }
+                else if button == .Right && look.has_bar { .Some(.Menu { x: e.rect.x+e.x, y: e.rect.y+e.y, at }) } else { .None }
+            }
+            .Move => if pane.on_bar { .Some(.Bar { top: thumb_target(size,whole,e.y)/look.row, room: room.clone() }) }
+                else if pane.held { .Some(.Move { at: pane.byte_under(room,e.x-left,(e.y-top)/look.row,each,wides), room: room.clone() }) } else { .None }
             .Up { .. } | .Cancel => .Some(.Up)
-            .Wheel { dx, dy, .. } => if look.one_line && !look.sends_wheel { .None } else { .Some(.Wheel { rows: dy/look.row, cols: dx/each, room: room.clone() }) }
+            .Wheel { dx, dy, .. } => if look.one_line && !look.sends_wheel { .None } else if look.has_bar && (e.mods.cmd || e.mods.ctrl) { .Some(.Zoom(dy < 0.0)) } else if e.mods.shift && dx == 0.0 { .Some(.Wheel { rows: 0.0, cols: dy/each, room: room.clone() }) } else { .Some(.Wheel { rows: dy/look.row, cols: dx/each, room: room.clone() }) }
             .Text { text } => .Some(.Type { text: if look.one_line { text.replace("\n"," ") } else { text }, room: room.clone() })
             .Key { key: pressed, .. } => pane_key(pressed,e.mods,look.one_line,room.clone())
             .Focus => .Some(.Focus(true))

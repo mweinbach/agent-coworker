@@ -50,7 +50,7 @@ struct Popup {
 
 fn Popup.is_open(o: Popup) -> bool { o.key != "" }
 
-enum PopupAction { Open(Popup), Close, Pick(u64), PickTwig(u64), Move(bool), Take, Branch, Leave }
+enum PopupAction { Open(Popup), Close, Pick(u64), PickTwig(u64), Move(bool), Edge(bool), Take, Branch, Leave }
 
 /// Does the action. A row that was picked gives its message.
 fn State.popup_action(mut s: State, move action: PopupAction) -> Option<Msg> {
@@ -64,6 +64,7 @@ fn State.popup_action(mut s: State, move action: PopupAction) -> Option<Msg> {
         }
         .Close => { s.popup = Popup {}; .None }
         .Move(down) => { s.popup.step(down); .None }
+        .Edge(first) => { s.popup.to_edge(first); .None }
         .Take => if s.popup.branch is .Some(_) { s.pick_twig(s.popup.twig) } else { s.pick_row(s.popup.chosen) }
         .Pick(row) => s.pick_row(row)
         .PickTwig(row) => s.pick_twig(row)
@@ -122,14 +123,21 @@ priv fn Popup.first_row(o: Popup) -> u64 {
     first_open(o.items)
 }
 
-priv fn Popup.step(mut o: Popup, down: bool) {
+fn Popup.step(mut o: Popup, down: bool) {
     if o.branch is .Some(row) { o.twig = step_open(o.items[row].more,o.twig,down) }
     else { o.chosen = step_open(o.items,o.chosen,down) }
 }
 
+/// To the first or the last row, which is one step on from the other end.
+fn Popup.to_edge(mut o: Popup, first: bool) {
+    if o.branch is .Some(row) { o.twig = step_open(o.items[row].more,if first { std.u64.MAX } else { 0 },first) }
+    else { o.chosen = step_open(o.items,if first { std.u64.MAX } else { 0 },first) }
+}
+
 priv fn step_open(items: Vec<MenuItem>, from: u64, down: bool) -> u64 {
     let n = items.len()
-    let at = from
+    // In a menu that opened at the pointer nothing is chosen yet.
+    let at = if from < n { from } else if down { std.num.max(n,1)-1 } else { 0 }
     for _ in 0..n {
         at = if down { (at+1) % n } else { (at+n-1) % n }
         if !items[at].disabled { return at }
@@ -203,6 +211,7 @@ fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
 fn Msg.only_follows(msg: Msg) -> bool {
     match msg {
         .Sheet(a) => a.only_follows()
+        .Edit(a) => a.keeps_popup()
         .Slides(.Stage(e)) => e.kind is .Up { .. } | .Move | .Leave | .Cancel
         .Reading(.Release) | .Pdf(.Release | .Refocus | .Type(.Focus(_) | .Up)) | .Picture(.Release) => true
         _ => false
@@ -227,6 +236,8 @@ fn popup_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
         v.key(.Escape,ui.Mods {},.Popup(.Close))
         if o.card == .None {
             v.key(.Down,ui.Mods {},.Popup(.Move(true)))
+            v.key(.Home,ui.Mods {},.Popup(.Edge(true)))
+            v.key(.End,ui.Mods {},.Popup(.Edge(false)))
             v.key(.Up,ui.Mods {},.Popup(.Move(false)))
             v.key(.Enter,ui.Mods {},.Popup(.Take))
             v.key(.Right,ui.Mods {},.Popup(.Branch))
@@ -382,10 +393,13 @@ priv fn popup_control(mut v: ui.View<Msg>, in_chat: bool, make: |ui.Rect| -> Pop
 @inline
 fn on_context(mut v: ui.View<Msg>, key: str, items: || -> Vec<MenuItem>) {
     v.on_input() { move e =>
-        if e.kind is .Down { button, .. } { if button == .Right {
-            return .Send(.Popup(.Open(Popup { key: "context $key", at: ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0), items: items() })))
-        } }
-        .Pass
+        let at = match e.kind {
+            .Down { button, .. } => if button == .Right { ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0) } else { return .Pass }
+            // The same from the keyboard, below the row.
+            .Key { key: press, repeat } => if !repeat && press == (ui.KeyIn.F { n: 10 }) && e.mods.shift { e.rect } else { return .Pass }
+            _ => return .Pass
+        }
+        .Send(.Popup(.Open(Popup { key: "context $key", at, items: items() })))
     }
 }
 

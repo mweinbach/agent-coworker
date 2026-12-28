@@ -16,11 +16,11 @@ test "one HTTP id cannot initialize another client's peer" {
         let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"one"}}}"#
         let notify = r#"{"method":"initialized","params":{}}"#
         let before = r#"{"id":2,"method":"thread/list","params":{}}"#
-        assert (post(home,mut clients,"a",init) ?? "").contains("protocolVersion")
-        assert post(home,mut clients,"a",notify) == .Some("")
-        assert (post(home,mut clients,"b",before) ?? "").contains("Not initialized")
+        assert post(home,mut clients,"a",init).text.contains("protocolVersion")
+        assert post(home,mut clients,"a",notify).text == ""
+        assert post(home,mut clients,"b",before).text.contains("Not initialized")
         assert clients.peers.len() == 1
-        assert (post(home,mut clients,"a",init) ?? "").contains("Already initialized")
+        assert post(home,mut clients,"a",init).text.contains("Already initialized")
     }
 }
 

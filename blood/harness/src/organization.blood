@@ -73,6 +73,7 @@ fn set_section(home: Home, mut db: storage.SessionDb, p: protocol.ThreadSectionS
     let _ = db.update_metadata(p.thread_id,patch) catch {
         storage.Error.Validation { message, .. } => fail invalid(message)
         storage.Error.Conflict { message } => fail invalid(message)
+        storage.Error.NotFound { .. } => fail invalid("Unknown section")
         _ => fail busy()
     }
     .ThreadSectionSet(protocol.ThreadResult { thread: summary(mut db,row)? })

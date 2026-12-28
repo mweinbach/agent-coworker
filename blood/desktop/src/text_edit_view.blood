@@ -1,0 +1,122 @@
+/// The text editor: a bar of buttons, the bar to find and replace, questions and notes, the text itself, and a line about it.
+namespace desktop
+
+priv const EDIT_STATUS: f32 = 26.0
+
+/// Goes to the editor of a text file and back.
+fn text_edit_button(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if !s.can_edit_text() { return }
+    if !s.edit_open() { action_icon(mut v,p,"edit","pencil","Edit",.Quiet,.Edit(.Toggle)) }
+    else if s.preview.kind is .Markdown { action_icon(mut v,p,"edit","eye","Preview",.Soft,.Edit(.Toggle)) }
+    else { action(mut v,p,"edit","Done",.Soft,.Edit(.Toggle)) }
+}
+
+fn edit_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let e: view TextEdit = s.preview.editing[0]
+    v.col("text-edit",ui.Box { h: .Fill }) { mut v =>
+        edit_bar(e,s.preview.dirty,mut v,p)
+        hairline(mut v,"under-edit-bar",p)
+        edit_notes(e,mut v,p)
+        if e.find is .Some(find) {
+            search_bar(mut v,p,(find.words.clone(),e.count()),!find.hits.is_empty(),FindSteps { next: .Edit(.Find(.Next)), previous: .Edit(.Find(.Previous)), close: .Edit(.Find(.Close)) }) { move words => .Edit(.Words(words)) }
+            replace_bar(find,mut v,p)
+        }
+        v.stack("text",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg), clip_children: true }) }) { mut v =>
+            let is_code = s.preview.text.read.is_code
+            let size = 13.0*s.preview.zoom.to_f32()/100.0
+            let look = PaneLook {
+                label: "Text of ${std.path.file_name(s.preview.path) ?? "the file"}", w: std.num.max(e.size.w,1.0), h: std.num.max(e.size.h,1.0),
+                size, row: std.f32.round(size*1.6), ink: p.text, is_code, is_tinted: true, wraps: !is_code, has_bar: true, pad: 18.0,
+                marks: if e.find is .Some(find) { find.hits.clone() } else { [] }, mark_size: if e.find is .Some(find) { find.words.len() } else { 0 }, chosen: e.chosen(),
+            }
+            edit_pane(mut v,p,"words",e.pane,look) { move what => .Edit(.Pane(move what)) }
+        }
+        hairline(mut v,"above-edit-status",p)
+        v.row("edit-status",ui.Box { h: .Fixed { pt: EDIT_STATUS }, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+            caption(mut v,"place",e.position(),p.dim,12.0,0,true)
+            let manner = e.manner()
+            if manner != "" { caption(mut v,"manner",manner,p.dim,12.0,0,false) }
+            if e.was_saved && !s.preview.dirty { caption(mut v,"saved","Saved",p.dim,12.0,0,false) }
+        }
+        if s.file_shown() { edit_keys(e,mut v) }
+    }
+}
+
+priv fn edit_bar(e: TextEdit, is_changed: bool, mut v: ui.View<Msg>, p: Paint) {
+    v.row("edit-bar",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+        glyph_if(mut v,p,!e.pane.undo.is_empty(),"undo","undo-2","Undo",.Edit(.Pane(.Undo(false))))
+        glyph_if(mut v,p,!e.pane.redo.is_empty(),"redo","redo-2","Redo",.Edit(.Pane(.Undo(true))))
+        glyph(mut v,p,"find","search","Find and replace",e.find.is_some(),.Edit(.Find(.Toggle)))
+        v.space()
+        action(mut v,p,"save",if e.is_saving { "Saving…" } else { "Save" },if is_changed && !e.is_saving { .Primary } else { .Soft },.Edit(.Save { overwrites: false }))
+    }
+}
+
+priv fn replace_bar(find: EditFind, mut v: ui.View<Msg>, p: Paint) {
+    v.row("replace-bar",ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        let spec = field_style(mut v,p,find.with == "")
+        v.col("box",ui.Box { max_w: 340.0 }) { mut v =>
+            v.field("with","Replace with…",find.with,spec) { move value => .Edit(.With(move value)) }
+            v.on_key(.Enter,ui.Mods {},.Edit(.Replace))
+            v.on_key(.Escape,ui.Mods {},.Edit(.Find(.Close)))
+        }
+        press(mut v,p,"one","","Replace",.Soft,!find.hits.is_empty(),.Edit(.Replace),.Small)
+        press(mut v,p,"all","","Replace all",.Soft,!find.hits.is_empty(),.Edit(.ReplaceAll),.Small)
+    }
+    hairline(mut v,"replace-line",p)
+}
+
+/// Questions and problems. The words are those of the other editors.
+priv fn edit_notes(e: TextEdit, mut v: ui.View<Msg>, p: Paint) {
+    if e.leave.is_some() {
+        let ask = if e.is_stale { "This file changed on disk since it was opened. Overwrite it with your changes before closing?" } else { "Save your changes before closing?" }
+        note_box(mut v,p,"leave",if e.is_saving { "Saving…" } else { ask }) { mut v =>
+            action(mut v,p,"stay","Keep editing",.Quiet,.Edit(.Stay))
+            if !e.is_saving {
+                action(mut v,p,"drop","Discard",.Danger,.Edit(.Leave { saves: false }))
+                action(mut v,p,"save",if e.is_stale { "Overwrite" } else { "Save changes" },.Primary,.Edit(.Leave { saves: true }))
+            }
+        }
+    }
+    if e.is_stale && e.leave.is_none() {
+        note_box(mut v,p,"stale","$TEXT_CONFLICT") { mut v =>
+            action(mut v,p,"reload","Reload",.Soft,.Edit(.Reload))
+            action(mut v,p,"overwrite","Overwrite",.Primary,.Edit(.Save { overwrites: true }))
+        }
+    }
+    if e.error != "" {
+        note_box(mut v,p,"problem",e.error) { mut v =>
+            if e.needs_utf8 { action(mut v,p,"utf8","Save as UTF-8",.Primary,.Edit(.SaveUtf8)) }
+            action(mut v,p,"dismiss","Dismiss",.Quiet,.Edit(.Dismiss))
+        }
+    }
+}
+
+/// The commands of the window for the text, whatever has the keyboard.
+priv fn edit_keys(e: TextEdit, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    let shifted = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 'f' },cmd,.Edit(.Find(.Open)))
+    if e.find.is_none() { return }
+    v.key(.Char { ch: 'g' },cmd,.Edit(.Find(.Next)))
+    v.key(.Char { ch: 'g' },shifted,.Edit(.Find(.Previous)))
+    v.key(.Escape,ui.Mods {},.Edit(.Find(.Close)))
+}
+
+/// Takes the size of the text from the last frame, and gives it the keyboard when that waits. True if the size changed.
+fn State.edit_measure(mut s: State, w: ui.Scene<Msg>) -> bool {
+    if !s.edit_open() { return false }
+    let .Some(pane) = w.rect_of(preview_root(s).child("text-edit").child("text")) else { return false }
+    if s.preview.editing[0].size.w == pane.w && s.preview.editing[0].size.h == pane.h { return false }
+    s.preview.editing[0].size = ui.Size { w: pane.w, h: pane.h }
+    true
+}
+
+/// The key of the text once it shows, if it is to get the keyboard.
+fn State.edit_focus(mut s: State, w: ui.Scene<Msg>) -> Option<ui.Id> {
+    // A new Word document is there to be written in.
+    if s.browser.types && s.word_open() && s.word.file.asked.is_none() && w.rect_of(s.word_target()).is_some() { s.browser.types = false; return .Some(s.word_target()) }
+    if !s.edit_open() || !s.preview.editing[0].wants_focus || s.preview.editing[0].size.w < 1.0 || w.rect_of(s.edit_key()).is_none() { return .None }
+    s.preview.editing[0].wants_focus = false
+    .Some(s.edit_key())
+}

@@ -16,6 +16,8 @@ pub struct Context {
     pub cwd: str,
     pub home: str,
     pub cowork_home: str,
+    /// Paths are names of real files as they are, even with a space at the end. What a model writes is trimmed.
+    pub has_exact_paths: bool = false,
     pub session_id: str,
     pub call_id: str = "",
     pub parent_call_id: Option<str> = .None,

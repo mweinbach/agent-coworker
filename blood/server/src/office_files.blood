@@ -55,6 +55,7 @@ fn OfficeState.wrote(mut state: OfficeState, ctx: tool_core.Context, path: str, 
 fn office_context(home: harness.Home) -> tool_core.Context {
     let ctx = tool_core.Context.local(home.cwd, std.path.parent(home.root) ?? home.root.clone())
     ctx.cowork_home = home.root.clone()
+    ctx.has_exact_paths = true
     ctx
 }
 

@@ -169,6 +169,7 @@ fn HostEvents.accept(mut s: HostEvents, kind: str, data: std.json.Value) needs {
             let .Ok(p) = try wire.decode<runtime_core.Progress>(progress) else { return }
             if p.version.len() <= 255 && !mcp_core.has_control(p.version) { s.log(p.line()) }
         }
+        "runtime_missing" => s.log("The Cowork runtime couldn't be downloaded. Commands use the programs on this computer.")
         "runtime_warning" => s.log("Using a different installed runtime after an update failed.")
         "html_render" => {
             let .Some(reference) = loose.member(data,"htmlRender") else { return }

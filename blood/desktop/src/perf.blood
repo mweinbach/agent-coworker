@@ -165,7 +165,6 @@ priv fn Rig.open(o: PerfOptions) -> Rig needs { PerfHost } {
     for i in 0..3 { r.answers.insert(perf_chat(i),perf_answer(perf_chat(i),if i < 2 { o.items } else { 10 })) }
     if !r.sh.is_open() { return r }
     let _ = r.sh.font(FACE_DISPLAY,display_font(),0)
-    let _ = r.sh.font(FACE_ITALIC,italic_font(),0)
     let files = typeface_files(std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-perf-fonts"))
     for i in 0..files.len() { let _ = r.sh.font(FACE_INTER+i.to_u8(),files[i],0) }
     let _ = r.rest()

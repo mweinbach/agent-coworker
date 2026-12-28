@@ -189,7 +189,7 @@ priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
         defer sh.close()
         let _ = sh.font(FACE_DISPLAY,display_font(),0)
-        let _ = sh.font(FACE_ITALIC,italic_font(),0)
+        for (face,family) in installed_script_fonts() { let _ = sh.font(face,family,0); let _ = sh.font(face+1,family,3) }
         let files = typeface_files(std.path.join(std.path.parent(sel.snap) ?? ".",".fonts"))
         for i in 0..files.len() { let _ = sh.font(FACE_INTER+i.to_u8(),files[i],0) }
         s.images(mut sh)
@@ -487,6 +487,7 @@ fn accessibility_tree(w: ui.Scene<Msg>) -> str {
     let removed: Vec<u64> = []
     let bytes: Vec<u8> = []
     let _ = w.a11y.pack_full(mut nodes,mut removed,mut bytes)
+    let stops = key_stops(w)
     let out = std.json.Writer.new()
     out.begin_array()
     for n in nodes {
@@ -498,6 +499,7 @@ fn accessibility_tree(w: ui.Scene<Msg>) -> str {
         out.key("id"); out.str("${n.id}")
         out.key("parent"); out.str("${n.parent}")
         out.key("role"); out.u64(n.role.to_u64())
+        out.key("stop"); out.bool(stops.any { k => w.slab.v.decl.id[k.node].bits == n.id })
         out.key("label"); out.str(label)
         out.key("x"); out.f32(n.x)
         out.key("y"); out.f32(n.y)

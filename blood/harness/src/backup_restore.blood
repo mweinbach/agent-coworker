@@ -13,7 +13,7 @@ priv fn empty_restore_dir(root: str, path: str) needs { std.sys.Fs } fails { pro
     if !config.set_mode(path,0o700) { fail busy() }
 }
 
-priv fn remove_stage(path: str) -> bool needs { std.sys.Fs } {
+fn remove_stage(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
@@ -43,7 +43,7 @@ priv fn BackupImage.stage(im: BackupImage, root: str) needs { std.sys.Fs } fails
     }
 }
 
-priv fn restore_swap(from: str, to: str, name: str) needs { std.sys.Fs } fails { protocol.Fault } {
+fn restore_swap(from: str, to: str, name: str) needs { std.sys.Fs } fails { protocol.Fault } {
     if !managed_leaf(name) || backup_reserved(name) { fail invalid("Invalid top-level restore file.") }
     let a = config.join(from,name)
     let b = config.join(to,name)
@@ -74,6 +74,8 @@ priv fn install_restore(paths: RestoreStage, original: BackupImage, wanted: Back
     let RestoreStage { root, disposable: stage, before, after } = paths.clone()
     let saved: Vec<str> = []
     let placed: Vec<str> = []
+    if (try begin_restore(stage)) is .Err(reason) { let _ = remove_stage(stage); fail reason }
+    let placing = false
     let committed = try {
         // Moving folders as units keeps the original files, ACLs and handles together.
         // No removal can strand a partially extracted file in the live tree.
@@ -85,6 +87,8 @@ priv fn install_restore(paths: RestoreStage, original: BackupImage, wanted: Back
         if backup_workspace(before)?.fingerprint() != original.fingerprint() {
             fail invalid("Workspace changed after the safety snapshot. Restore cancelled.")
         }
+        restore_step(stage,RESTORE_MOVING,RESTORE_PLACING)?
+        placing = true
         for name in managed_names(stage,after,8192)? {
             restore_swap(after,root,name)?
             placed.push(name.clone())
@@ -92,11 +96,15 @@ priv fn install_restore(paths: RestoreStage, original: BackupImage, wanted: Back
         let live = BackupImage {}
         backup_visit_after_restore(root,stage,mut live)?
         if live.fingerprint() != wanted.fingerprint() { fail invalid("The restored files failed verification.") }
+        restore_step(stage,RESTORE_PLACING,RESTORE_DONE)?
+        placing = false
     }
     if committed is .Err(reason) {
+        if placing { let _ = try restore_step(stage,RESTORE_PLACING,RESTORE_MOVING) }
         if !undo_swaps(root,before,after,saved,placed) {
             fail invalid("Restore failed and rollback could not finish. Inspect ${stage} before changing this workspace.")
         }
+        let _ = try restore_step(stage,RESTORE_MOVING,RESTORE_DONE)
         let _ = remove_stage(stage)
         fail reason
     }

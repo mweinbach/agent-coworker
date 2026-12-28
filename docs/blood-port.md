@@ -40,7 +40,7 @@ The sizes include tests. We counted them on 23 December 2026.
 
 ### 1. Set up CI
 
-The `Blood` job in `.github/workflows/ci.yml` installs the latest version and runs `blood check` and `blood lint` on macOS arm64, Linux x86-64 and Linux arm64. The `Blood tests` jobs run `blood test` there, in parts.
+The `Blood` job in `.github/workflows/ci.yml` installs the latest version and runs `blood check` and `blood lint` on Linux x86-64 and Linux arm64. The `Blood tests` jobs run `blood test` there, in parts. `.github/workflows/ci-macos.yml` does the same on macOS arm64. On `main` a run of either always finishes, and only the newest push waits for it. On a branch without a pull request, both start only by hand.
 
 On Linux x86-64 it also compiles the `windows_check` umbrella entry (which references the first-party Blood packages), `server.main` and `desktop.main` for Windows, each with `blood build … --emit ir --target x86_64-pc-windows-msvc`. They are separate builds because all at once needs more memory than the runner has. That doesn't link or run anything, but it fails when reachable code can't compile for Windows, so we find out the day we write it.
 
@@ -356,7 +356,7 @@ The 61 built-in entries include separate thread operations and both memory confi
 
 **8a. Local development server.** [Build and test it](../blood/README.md#try-the-local-server). The desktop and mobile builds still start Rust.
 
-- `server` owns the loopback socket, browser token, HTTP and WebSocket framing, initialization and per-client notification preferences. A WebSocket can run one turn at a time. HTTP clients can manage threads with a sticky client id.
+- `server` owns the loopback socket, browser token, HTTP and WebSocket framing, initialization and per-client notification preferences. Turns run apart from the connection that starts them. HTTP clients have a sticky client id and can do all but answer questions and wait for subagents.
 - `harness` owns the workspace and the session store. It can start, list, read, resume, rename, pin and archive threads. It reserves a text turn and its client message id in SQLite before calling a tool. Saving the conversation, projected items and final status uses that revision. A repeat can read the result after a restart. Reusing the id with different arguments fails. Step 8b handles claims left open by a crash.
 - The first inference loop streams local Responses events and uses one `tools.with_turn` across the model steps. The development profile exposes workspace file tools and questions. A turn can disable tools even if the developer enabled writes at startup. The session store lives in a separate test home while we check compatibility.
 - The development server limits a thread list page to 200 and returns the full count. Request subsequent pages with `offset`. The Rust default has no limit. Browser Origins, external binds and sidecars are disabled for this milestone. Model calls require an explicit numeric loopback endpoint. Unsupported requests return protocol faults.
@@ -401,6 +401,7 @@ Tool retry is opt-in on each connection. Blood resolves the requested failed ite
 
 - `mobile_pair` owns single-use tickets, trusted devices, revocation and the mobile grant checks. Only the local supervisor receives the administration token. Adding a grant preserves the initialized phone session. Reducing access drops unread events and cancels outstanding work for that device.
 - `mobile_tls` owns the certificate, pins and the optional listener. `server` routes authenticated calls through the same harness as the WebSocket transport. It bounds the per-device event queues and joins the listener on shutdown.
+- A phone that opens a chat while the agent works gets the text and tool steps so far with it. If it missed more than its queue takes, it reads the chat again instead of a replay. Removing a phone also ends what it started before it last lost its connection. A phone is only offered the project of the server it is on. The listener speaks TLS 1.3 only, so Android 7 to 9 can't connect.
 - Run [the pairing fixture](../blood/README.md#pair-a-phone) against both binaries and the [desktop and phone clients](../blood/interop/clients/README.md) against the Blood listener before trying a real phone. It uses the mobile wire protocol over loopback. It does not exercise a physical device or a release update.
 
 **8f. Public phone pairing by explicit request.** The [relay client](../blood/mobile_relay/README.md) owns one phone listener, the registration and the multiplexed session. The supervisor must grant the service, tunnel name and expected hostname. A public certificate must bind the in-memory key to that name. A successful attach publishes one phone destination on port 443. Disconnect, timeout and shutdown stop forwarding and close the active phone streams.

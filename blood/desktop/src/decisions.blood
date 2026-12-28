@@ -112,7 +112,7 @@ fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.V
     let request = string(p,"requestId")
     let thread = string(p,"threadId")
     let turn = string(p,"turnId")
-    if s.away_question(thread) { return }
+    if s.away_question(thread,request,turn) { return }
     if request == "" || request.len() > 1024 || thread != s.active || thread == "" || turn.len() > 1024
         || (turn != "" && s.running != "" && s.running != turn) {
         s.effects.push(.Send(protocol.refuse(.Some(id.clone()),protocol.Fault.new(-32602,"Unexpected decision request."))))
@@ -130,7 +130,7 @@ fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.V
     match method {
         "item/commandExecution/requestApproval" => {
             // A command that the sandbox kept from a file has the same category, but the question is about the command.
-            let file = string(p,"category") == "filesystem" && !string(p,"reason").contains("sandbox")
+            let file = string(p,"category") == "filesystem" && !string(p,"reason").starts_with("sandbox_denied")
             let path = string(p,"path")
             let command = if file && path != "" { path } else { string(p,"command") }
             // Keep the command, working directory and descriptive fields separate.

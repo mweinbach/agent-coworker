@@ -22,8 +22,8 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         else { "Calm movement that settles without a bounce." } }) { mut v =>
         segments(mut v,p,"motion",["Expressive","Standard"],if o.lively { 0 } else { 1 }) { i => .Set(.Motion(i == 0)) }
     }
-    setting(mut v,p,"contrast",Setting { title: "High contrast", about: "Increase borders and surface separation for stronger visual contrast." }) { mut v => switch(mut v,p,"contrast","High contrast",s.contrast,.Contrast) }
-    setting(mut v,p,"still",Setting { title: "Reduce motion", about: "Minimize spring and layout transitions throughout the desktop interface." }) { mut v => switch(mut v,p,"still","Reduce motion",o.still,.Set(.Reduce)) }
+    setting(mut v,p,"contrast",Setting { title: "High contrast", about: "Increase borders and surface separation for stronger visual contrast.", meta: if s.pages.ease.stark && !s.contrast { "On now, because your system asks for more contrast." } else { "" } }) { mut v => switch(mut v,p,"contrast","High contrast",s.contrast,.Contrast) }
+    setting(mut v,p,"still",Setting { title: "Reduce motion", about: "Minimize spring and layout transitions throughout the desktop interface.", meta: if s.pages.ease.still && !o.still { "On now, because your system asks for less motion." } else { "" } }) { mut v => switch(mut v,p,"still","Reduce motion",o.still,.Set(.Reduce)) }
     setting(mut v,p,"side",Setting { title: "Show sidebar", about: "The same as ${if std.os.macos() { "⌘ B" } else { "Ctrl+B" }}." }) { mut v => switch(mut v,p,"side","Show sidebar",s.side,.Sidebar) }
 
     section_header(mut v,p,"optional","Optional features","",28.0) { mut v => nothing(mut v) }
@@ -38,9 +38,9 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         limited_switch(mut v,p,"remote","Remote access",Flip { on: s.flag("remoteAccess") || shared, can: !shared },.Set(.Flag("remoteAccess")))
     }
 
-    section_header(mut v,p,"start","Projects","Cowork keeps the folder paths on this computer only. Drafts stay in memory.",28.0) { mut v => nothing(mut v) }
+    section_header(mut v,p,"start","Projects","Cowork keeps the folder paths and unsent messages on this computer only.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"reopen",Setting { title: "Reopen the last project", about: "Otherwise the project picker shows at launch.", first: true }) { mut v => switch(mut v,p,"reopen","Reopen the last project",s.auto_start,.Startup) }
-    setting(mut v,p,"remember",Setting { title: "Remember recent projects" }) { mut v => switch(mut v,p,"remember","Remember recent projects",s.persist_projects,.KeepProjects) }
+    setting(mut v,p,"remember",Setting { title: "Remember recent projects", about: "Also keeps the messages that you haven't sent." }) { mut v => switch(mut v,p,"remember","Remember recent projects",s.persist_projects,.KeepProjects) }
     if !s.projects.is_empty() {
         setting(mut v,p,"forget",Setting { title: "Recent projects", about: counted(s.projects.len(),"folder") }) { mut v => press(mut v,p,"forget","","Clear",.Soft,true,.ClearProjects) }
     }

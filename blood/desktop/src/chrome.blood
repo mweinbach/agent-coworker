@@ -39,6 +39,8 @@ struct Chrome {
     scale_now: i32 = 1000,
     /// The window was told to move less.
     still: bool = false,
+    /// The window was told which theme it has: it draws the ring around what has the keyboard, and its frame.
+    themed: Option<bool> = .None,
     /// Seconds since 1970, for ages. The event loop keeps it.
     now: u64 = 0,
     /// The tabs of the right column, the one that shows, and its widths. A file gets its own.
@@ -87,6 +89,8 @@ struct Chrome {
     write_first: Option<u64> = .Some(0),
     /// Chats that were deleted since the small windows last looked.
     gone: Vec<str> = [],
+    /// Words about lost or repaired work. They stay until someone closes them.
+    stays: str = "",
 }
 
 enum ChromeAction {
@@ -173,9 +177,9 @@ fn State.tick(mut s: State, now: u64) -> bool {
     if words != s.chrome.said {
         s.chrome.said = move words
         s.chrome.said_until = now+12
-    } else if words != "" && now >= s.chrome.said_until && s.link == .Open && s.shows_toasts() {
+    } else if words != "" && words != s.chrome.stays && now >= s.chrome.said_until && s.link == .Open && s.shows_toasts() {
         s.error = ""
-        s.info = ""
+        if s.info != s.chrome.stays { s.info = "" }
         s.chrome.said = ""
         return true
     }

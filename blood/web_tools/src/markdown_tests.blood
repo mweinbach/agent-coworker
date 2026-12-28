@@ -49,3 +49,22 @@ test "broken HTML never loops or unwraps script text" {
         let _ = markdown(html, 500)
     }
 }
+
+test "links lead to whole addresses, also in tables, so that a page can be followed and cited" {
+    let from = check_url("https://news.example/2026/sales?a=1")?
+    let page = r##"<body><p>See <a class=x href="/data/sales.csv">data</a>, <a href='report.pdf?x=1&amp;y=2'>report</a>, <a href=../old>old</a>, <a href="#top">top</a>, <a href="javascript:go()">run</a> and <a name="here">here</a>.</p>
+    <table><tr><th>Name</th></tr><tr><td><p>One</p><p><a href="//other.example/a|b">Two</a></p></td></tr></table></body>"##
+    let text = page_text(page, .Some(from.clone()), 30000)
+    assert text.contains("[data](https://news.example/data/sales.csv)")
+    assert text.contains("[report](https://news.example/2026/report.pdf?x=1&y=2)")
+    assert text.contains("[old](https://news.example/old)")
+    assert text.contains("run and here.") && !text.contains("javascript")
+    assert text.contains("| One [Two](https://other.example/a\\|b) |")
+    let moved = page_text("<html><head><base href=\"https://cdn.example/x/\"></head><body><a href=\"y\">z</a></body></html>", .Some(from), 500)
+    assert moved == "[z](https://cdn.example/x/y)"
+}
+
+test "the title of a page is kept as its name" {
+    assert title_of("<html><head><TITLE lang=en>\n Tom &amp; Jerry\n  2026 </TITLE></head>") == "Tom & Jerry 2026"
+    assert title_of("<p>no title</p>") == "" && title_of("<title>open") == ""
+}

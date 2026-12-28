@@ -15,7 +15,7 @@ test "workspace control events describe the offline runner, share one id and ref
     assert !second.enable_mcp && !second.enable_memory && second.memory_require_approval
     assert third.config.yolo == .Some(false) && third.config.max_steps == .Some(100)
     let .Some(tools) = third.config.tool_calling else { assert false; return }
-    assert !tools.code_mode && !tools.deferred_tool_search
+    assert tools.code_mode && tools.deferred_tool_search && tools.strategy == .Auto
     let other = home.clone()
     other.root = "/elsewhere"
     assert workspace_session_id(other) != first.session_id
@@ -99,6 +99,29 @@ test "new turns use saved user items once while older turns retain the conversat
     assert snapshot(row,9).is_none()
 }
 
+priv fn said(id: str, text: str) -> protocol.TurnItem {
+    .UserMessage { id: id.clone(), content: [protocol.TextPart { text: text.clone() }], annotations: .None, client_message_id: .None, steer_request_id: .None }
+}
+
+test "a message sent while a turn ran shows once, and the next turn still starts with its own" {
+    let row = example_record()
+    for (role,text) in [("user","first"),("assistant","looking"),("user","also this"),("assistant","done"),("user","second"),("assistant","two")] {
+        row.data.messages.push(std.json.Value.parse("{\"role\":\"${role}\",\"content\":\"${text}\"}")?)
+    }
+    row.message_count = row.data.messages.len()
+    let .Some(state) = turn_history(row.data) else { assert false; return }
+    state.turns.push(protocol.Turn { id: "first", status: "completed", items: [
+        said("a","first"), .AgentMessage { id: "b", text: "looking", annotations: .None },
+        said("c","also this"), .AgentMessage { id: "d", text: "done", annotations: .None },
+    ] })
+    state.turns.push(protocol.Turn { id: "second", status: "completed", items: [said("e","second"),.AgentMessage { id: "f", text: "two", annotations: .None }] })
+    row.data.provider_state = .Some(std.json.Value.parse(wire.encode<TurnHistory>(state))?)
+    let .Some(s) = snapshot(row,9) else { assert false; return }
+    let shown: Vec<str> = []
+    for item in s.feed { if item is .Message { id, .. } { shown.push(id.clone()) } }
+    assert shown == ["a","b","c","d","e","f"] && s.feed.len() == 6
+}
+
 test "a history beyond the projection bound cannot make a partial feed" {
     let row = example_record()
     for _ in 0..=MAX_PROJECTION_ITEMS { row.data.messages.push(.Null) }
@@ -141,4 +164,20 @@ test "workspace bootstrap shares the control events and excludes drafts and othe
         p.project_id = .Some("not-this-project")
         assert (try workspace_bootstrap(home,mut db,p)).is_err()
     }
+}
+
+test "a chat opened while its turn runs shows what the turn has said so far" {
+    let row = example_record()
+    row.data.messages = [std.json.Value.parse(r#"{"role":"user","content":"go"}"#)?]
+    row.message_count = 1
+    let prompt = protocol.TurnItem.UserMessage { id: "prompt", content: [protocol.TextPart { text: "go" }], annotations: .None,
+        client_message_id: .None, steer_request_id: .None }
+    let .Some(state) = turn_history(row.data) else { assert false; return }
+    state.turns.push(protocol.Turn { id: "now", status: "inProgress", items: [prompt.clone()] })
+    row.data.provider_state = .Some(std.json.Value.parse(wire.encode<TurnHistory>(state))?)
+    let said: Vec<protocol.TurnItem> = [prompt.clone(),.AgentMessage { id: "answer", text: "half a sen", annotations: .None }]
+    let .Some(s) = snapshot(row,9,.Some(protocol.Turn { id: "now", status: "inProgress", items: said.clone() })) else { assert false; return }
+    assert s.feed.len() == 2 && s.feed[1] is .Message { role: .Assistant, text, .. } && text == "half a sen"
+    let .Some(other) = snapshot(row,9,.Some(protocol.Turn { id: "before", status: "inProgress", items: said })) else { assert false; return }
+    assert other.feed.len() == 1
 }

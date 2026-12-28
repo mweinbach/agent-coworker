@@ -14,14 +14,21 @@ priv fn runtime_input(home: Home) -> protocol.TurnStartParams needs { Disk, tool
         input: .Text("save the file"), references: .None, retry: .None, tools: .None }
 }
 
+/// The harness first asks some providers what the model can do. That is not one of the turn's requests.
 priv fn read_request(socket: model_http.Loopback, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Some(c) = socket.next() else { return "" }
-    defer model_http.Caller.close(move c)
-    let .Ok(.Some(req)) = try c.head() else { return "" }
-    let .Ok(payload) = try c.body(2_097_152) else { return "" }
-    let raw = std.text.from_utf8_lossy(payload)
-    c.answer(200,[("content-type","text/event-stream")],body)
-    "${req.path}\n${req.bearer() ?? ""}\n${raw}"
+    loop {
+        let .Some(c) = socket.next() else { return "" }
+        defer model_http.Caller.close(move c)
+        let .Ok(.Some(req)) = try c.head() else { return "" }
+        if req.method is .Get {
+            c.answer(404,[],"")
+            continue
+        }
+        let .Ok(payload) = try c.body(2_097_152) else { return "" }
+        let raw = std.text.from_utf8_lossy(payload)
+        c.answer(200,[("content-type","text/event-stream")],body)
+        return "${req.path}\n${req.bearer() ?? ""}\n${raw}"
+    }
 }
 
 priv fn on_wire(server: model_http.Loopback, bodies: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

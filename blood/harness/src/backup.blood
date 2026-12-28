@@ -58,6 +58,7 @@ priv fn backup_request(
     // target thread has no current turn. Never move those files out from under it.
     if action is .Restore(_) || action is .Save {
         backup_idle(mut db,home.cwd)?
+        let _ = finish_restores(home.cwd)?
     }
     let previous = read_backup_index(base,id)?
     if previous is .Some(m) && m.working_directory != home.cwd { fail invalid("Backup belongs to another workspace.") }
@@ -104,7 +105,7 @@ priv fn backup_request(
 
 fn check_recovery(cwd: str) needs { ManagementFiles } fails { protocol.Fault } {
     for name in managed_names(cwd,cwd,8192 + 16)? {
-        if backup_recovery(name) { fail invalid("Inspect the existing restore rollback directory before proceeding.") }
+        if backup_recovery(name) { fail invalid("A restore was cut off, and ${config.join(cwd,name)} has the files from before it. Move what you need out of it and delete it first.") }
     }
 }
 

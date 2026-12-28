@@ -587,7 +587,12 @@ fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>, place: ui.Id) -> bool {
 }
 
 fn safe_link(url: str) -> bool {
-    if !url.starts_with("https://") || url.len() > 2048 || url.contains("@") || url.contains("\\") { return false }
+    let from: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return false }
+    if url.len() > 2048 || url.contains("\\") { return false }
+    // A name before the host makes an address look like that of another site. After the host, `@` is as good as any sign.
+    let host = url[from..]
+    for i in 0..host.len() { if host.byte(i) is '/' | '?' | '#' { host = host[..i]; break } }
+    if host.is_empty() || host.contains("@") { return false }
     for b in std.bytes.of_str(url) { if b < 33 || b == 127 { return false } }
-    url.len() > 8
+    true
 }

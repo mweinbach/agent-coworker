@@ -102,22 +102,22 @@ priv fn follow_on(mut db: storage.SessionDb, id: str, after: u64, end: u64, mut 
 /// Read only this claim's trusted suffix, through the normal replay decoder. An ambiguous
 /// or oversized suffix leaves the claim uncertain. Recovery never dispatches a call.
 fn published_replacements(mut db: storage.SessionDb, thread: str, turn: str) -> Vec<protocol.TurnItem> needs { std.sys.Fs } {
+    journaled_items(mut db,thread,turn,4096).filter { item =>
+        item is .ToolCall { state, retry_of: .Some(_), input_digest: .Some(_), .. } && state is .OutputAvailable | .OutputDenied | .OutputError
+    }
+}
+
+/// What the chat shows of a turn. Nothing if the journal has more than `most` entries from there on or can't be trusted.
+fn journaled_items(mut db: storage.SessionDb, thread: str, turn: str, most: u64) -> Vec<protocol.TurnItem> needs { std.sys.Fs } {
     let start: Option<Option<storage.JournalEntry>> = try db.journal_find(thread,"item/started",("turnId",turn.clone()))
     let .Some(.Some(first)) = start else { return [] }
     let .Ok(end) = try db.journal_tail(thread) else { return [] }
-    if first.seq == 0 || end <= first.seq || end - first.seq > 4096 { return [] }
+    if first.seq == 0 || end <= first.seq || end - first.seq > most { return [] }
     let log = protocol.TurnLog.new()
     let .Ok(page) = try window(mut db,thread,first.seq-1,end,mut log,false) else { return [] }
     if !page.health.trusted { return [] }
-    let outcomes: Vec<protocol.TurnItem> = []
-    for t in log.turns() {
-        if t.id != turn { continue }
-        for item in t.items {
-            if item is .ToolCall { state, retry_of: .Some(_), input_digest: .Some(_), .. } &&
-                state is .OutputAvailable | .OutputDenied | .OutputError { outcomes.push(item.clone()) }
-        }
-    }
-    outcomes
+    for t in log.turns() { if t.id == turn { return t.items.clone() } }
+    []
 }
 
 /// The first journaled turn need not be the first turn of the session. Older local
@@ -158,7 +158,22 @@ fn read_thread(mut db: storage.SessionDb, home: Home, id: str, include: Option<b
                 else { .Some(log.turns()) }
         }
     }
-    read_back(t,turns,row,health,hydrate)
+    read_back(t,turns,row,health,hydrate,live_turn(mut db,row,tail)?)
+}
+
+/// What a turn that still runs has shown so far. A client that opens the chat now starts from the snapshot, and is
+/// only sent what comes after it.
+fn live_turn(mut db: storage.SessionDb, row: storage.SessionRecord, tail: u64) -> Option<protocol.Turn> needs { std.sys.Fs } fails { protocol.Fault } {
+    let .Some(history) = turn_history(row.data) else { return .None }
+    if !history.active() { return .None }
+    let id = history.turns[history.turns.len()-1].id.clone()
+    let found: Option<Option<storage.JournalEntry>> = try db.journal_find(row.session_id,"item/started",("turnId",id.clone()))
+    let .Some(.Some(first)) = found else { return .None }
+    if first.seq == 0 || first.seq > tail { return .None }
+    let log = protocol.TurnLog.new()
+    if !window(mut db,row.session_id,first.seq-1,tail,mut log,false)?.health.trusted { return .None }
+    for t in log.turns() { if t.id == id { return .Some(t.clone()) } }
+    .None
 }
 
 /// Return a read-only cursor for WebSocket handoff. A missing session or wrong workspace

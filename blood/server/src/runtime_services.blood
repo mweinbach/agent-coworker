@@ -132,10 +132,10 @@ fn needs_shell(ctx: tool_core.Context) -> bool {
     ctx.targets.is_empty() && !ctx.strictness.scoped && has_tool(ctx, "bash")
 }
 
-fn runtime_setup(base: runtimes.Setup, ctx: tool_core.Context) -> runtimes.Setup {
+fn runtime_setup(base: runtimes.Setup, ctx: tool_core.Context) -> runtimes.Setup needs { std.sys.Fs, std.sys.Clock } {
     let s = base.clone()
     // An explicit host opt-in and the session's network policy must both allow a download.
-    if !ctx.policy.allows_network() || config_core.env_flag(s.env,"COWORK_RUNTIME_ALLOW_NETWORK") != .Some(true) {
+    if !ctx.policy.allows_network() || config_core.env_flag(s.env,"COWORK_RUNTIME_ALLOW_NETWORK") != .Some(true) || s.failed_just_now() {
         s.env = runtime_core.with(s.env,"COWORK_RUNTIME_ALLOW_NETWORK","0")
     }
     s
@@ -191,6 +191,11 @@ fn with_host_runtime<T>(setup: runtimes.Setup, ctx: tool_core.Context, body: (Op
     let lease = provide { RuntimeProgress } {
         runtimes.ready(runtime_setup(setup,ctx)) catch {
             runtimes.Error { kind: .Disabled | .NetworkDisabled, .. } => return body(.None)
+            // Someone without a connection can still work with a local model and the programs that the computer has.
+            runtimes.Error { kind: .Unavailable, .. } => {
+                tool_core.Host.emit("runtime_missing",loose.object([]))
+                return body(.None)
+            }
             runtimes.Error { kind: .Stopped, .. } => fail harness.invalid("Turn interrupted.")
             _ => fail protocol.Fault.new(-32603,"Could not verify the managed runtime.")
         }

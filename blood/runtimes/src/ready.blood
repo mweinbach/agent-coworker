@@ -92,9 +92,13 @@ priv fn find(w: Wish, setup: Setup) -> Found
         .Ok(runtime) => Found { runtime }
         .Err(e) => {
             // Another one isn't what the user asked for.
-            if w.force || w.asked.is_some() || e.kind is .Stopped { fail e }
+            if e.kind is .Stopped { fail e }
+            if w.force || w.asked.is_some() { fail e }
             recover_if_needed(setup)
-            let .Some(runtime) = any_installed(w, setup) else { fail e }
+            let .Some(runtime) = any_installed(w, setup) else {
+                // Nobody asked for the one that we would have downloaded.
+                fail if e.kind is .Failed && setting(setup, "COWORK_RUNTIME_ARCHIVE_PATH").is_none() { Error { kind: .Unavailable, message: e.message } } else { e }
+            }
             Found { runtime, warning: .Some("Using Cowork runtime ${runtime.version} instead of ${w.version}: ${e.message}") }
         }
     }
@@ -189,8 +193,26 @@ priv fn download_and_install(w: Wish, setup: Setup) -> runtime_core.Runtime
     if has_waited && installed(w, setup) is .Some(r) { return r }
     let dir = new_download_dir(root) catch { e => fail unusable(e) }
     defer { std.sys.Fs.remove_tree(dir) ?? () }
-    let a = download(source, w.version, dir, setup)?
-    install(Install { archives: [a], version: .Some(w.version.clone()), force: w.force }, setup)?
+    try {
+        let a = download(source, w.version, dir, setup)?
+        let r = install(Install { archives: [a], version: .Some(w.version.clone()), force: w.force }, setup)?
+        std.sys.Fs.remove(failed_mark(setup)) ?? ()
+        r
+    } catch { e => {
+        if e.kind is .Failed { std.sys.Fs.write(failed_mark(setup), []) ?? () }
+        fail e
+    } }
+}
+
+priv const RETRY_NS: i64 = 5 * 60 * 1_000_000_000
+
+priv fn failed_mark(setup: Setup) -> str { config.join(setup.root(), ".download.failed") }
+
+/// Whether a download failed in the last minutes. Without a connection, each message would first wait for the next one to fail.
+pub fn Setup.failed_just_now(setup: Setup) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let st = std.sys.Fs.lstat(failed_mark(setup)) catch { std.sys.IoError { .. } => return false }
+    let age = std.sys.Clock.wall().ns - st.modified.ns
+    age >= 0 && age < RETRY_NS
 }
 
 /// Makes sure that the runtime stays, if an install could replace it.

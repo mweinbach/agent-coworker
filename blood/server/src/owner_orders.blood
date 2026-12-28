@@ -36,16 +36,16 @@ fn whole_lines(mut got: std.bytes.Bytes) -> Vec<str> {
     lines
 }
 
-/// Follows the pipe until its other end goes away, which is when the desktop is gone.
-fn hear_owner(state: Listener, queue: std.sync.Channel<WorkspaceCommand>) needs { std.sys.Stdio } {
-    let got = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut got) ?? 0) != 0 {
-        for line in whole_lines(mut got) {
-            let .Some(order) = read_order(line) else { continue }
-            let (status,said) = carry_out(state,order,queue)
-            let _ = (try std.sys.Stdio.write_out("${order_answer(order,status,said)}\n")).is_ok()
-        }
+/// Reads what came through the pipe and does what whole lines ask for. False once the other end is gone, which is
+/// when the desktop is.
+fn hear_owner(state: Listener, mut got: std.bytes.Bytes, queue: std.sync.Channel<WorkspaceCommand>) -> bool needs { std.sys.Stdio } {
+    if (std.sys.Stdio.read_in(mut got) ?? 0) == 0 { return false }
+    for line in whole_lines(mut got) {
+        let .Some(order) = read_order(line) else { continue }
+        let (status,said) = carry_out(state,order,queue)
+        let _ = (try std.sys.Stdio.write_out("${order_answer(order,status,said)}\n")).is_ok()
     }
+    true
 }
 
 priv fn carry_out(state: Listener, order: Order, queue: std.sync.Channel<WorkspaceCommand>) -> (u16,str) {

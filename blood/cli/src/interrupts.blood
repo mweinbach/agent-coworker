@@ -1,0 +1,76 @@
+/// Ctrl+C in an interactive session. It stops what runs now and leaves the session open. A script or a single prompt
+/// has no session to go back to, so there Ctrl+C ends us as it ends any other command, and the server saves the turn.
+namespace cli
+
+/// Holds Ctrl+C back until the result goes to [[let_go]]. None when it should end us, or when the system can't hold it.
+/// The session opens one before any other thread begins, since on Linux a thread that runs already would still die of it.
+fn Repl.hold_interrupts(s: Repl) -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    if !s.tty { return .None }
+    match (try std.sys.Signals.open([.Int])) {
+        .Ok(w) => .Some(w)
+        .Err(_) => .None
+    }
+}
+
+fn let_go(move held: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move held is .Some(w) { std.sys.Signals.close(move w) ?? () }
+}
+
+/// Whether Ctrl+C was pressed since we last looked.
+fn Repl.interrupted(mut s: Repl, held: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    let pressed = std.mem.replace(mut s.pressed,false)
+    let .Some(w) = held else { return pressed }
+    while (std.sys.Signals.try_recv(w) ?? .None).is_some() { pressed = true }
+    pressed
+}
+
+/// Waits until somebody typed a line. False if they pressed Ctrl+C instead, and then [[Repl.interrupted]] says so once more.
+fn Repl.line_ready(mut s: Repl) -> bool needs { Rpc } {
+    if !s.tty || std.os.target() is .Windows { return true }
+    let held = s.hold_interrupts()
+    defer let_go(move held)
+    if held is .Some(w) && !typed_before(w) {
+        s.pressed = true
+        line("")
+        return false
+    }
+    true
+}
+
+/// Whether input came before Ctrl+C did.
+priv fn typed_before(w: std.sys.SignalWatcher) -> bool needs { std.sys.Poll, std.sys.Signals } {
+    let poll = std.sys.Poll.open() ?? return true
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register(mut poll,0,std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable)) ?? return true
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let _ = std.sys.Poll.wait(mut poll,mut events,.Some(100_000_000)) ?? return true
+        if (std.sys.Signals.try_recv(w) ?? .None).is_some() { return false }
+        if !events.is_empty() { return true }
+    }
+}
+
+/// Reads a secret without showing it. None if they pressed Ctrl+C, or Ctrl+D on an empty line.
+fn typed_secret(prompt: str) -> Option<str> needs { Terminal, std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open("/dev/tty",.ReadWrite) catch { _ => fail error("Could not hide terminal input. Cancelled.") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let mode = std.sys.Tty.raw_mode(fd) catch { _ => fail error("Could not hide terminal input. Cancelled.") }
+    defer { if (try std.sys.Tty.restore(fd,mode)).is_err() { error_line("Could not restore the terminal.") } }
+    output(prompt)
+    defer output("\r\n")
+    let typed: Vec<str> = []
+    loop {
+        let key = next_scalar()?
+        match key {
+            "\r" | "\n" => return .Some(std.text.join(typed,""))
+            "" | "\x03" => return .None
+            "\x04" => if typed.is_empty() { return .None }
+            "\x7f" | "\x08" => if (try typed.pop()).is_err() { continue }
+            "\x15" => typed.clear()
+            _ => {
+                if typed.len() >= 16_384 { fail error("Invalid input.") }
+                typed.push(key)
+            }
+        }
+    }
+}

@@ -1,0 +1,60 @@
+/// How the server learns that it should end: the program that started it closes our input, or somebody asks with a
+/// signal, such as Ctrl+C in a terminal, `kill`, or a service manager. Either way the running turns stop and are saved,
+/// and the programs they started end too.
+namespace server
+
+/// Holds back the signals that would end the process on the spot. Call this before any task begins, since on Linux a
+/// thread that runs already would still die of them. None if the system can't, and then a signal ends us at once.
+///
+/// Different from Rust on purpose: a closed terminal (SIGHUP) isn't one of them, because holding it back would also undo `nohup`.
+fn hold_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    match (try std.sys.Signals.open([.Int, .Term])) {
+        .Ok(w) => .Some(w)
+        .Err(_) => .None
+    }
+}
+
+fn release_signals(move held: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move held is .Some(w) { std.sys.Signals.close(move w) ?? () }
+}
+
+/// How often we look whether the scope was cancelled.
+priv const LOOK_NS: u64 = 500_000_000
+
+priv const PARENT: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Returns once the server should end, or when the scope is cancelled. `managed` says that our input is the lifetime of
+/// the program that started us. All it can say there is which other projects to open, see `hear_owner`.
+fn wait_to_end(managed: bool, held: Option<std.sys.SignalWatcher>, state: Listener, queue: std.sync.Channel<WorkspaceCommand>) needs { std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
+    let got = std.bytes.Bytes.new()
+    if managed && !can_watch_input() {
+        while hear_owner(state,mut got,queue) {}
+        return
+    }
+    if !managed {
+        let .Some(w) = held else { while !std.tasks.scope_cancelled() { std.tasks.sleep(std.time.millis(500)) ?? return }; return }
+        while !std.tasks.scope_cancelled() { if (try std.sys.Signals.wait(w,.Some(LOOK_NS))) is .Ok(.Some(_)) { return } }
+        return
+    }
+    let poll = std.sys.Poll.open() ?? { while hear_owner(state,mut got,queue) {}; return }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poll,0,PARENT,readable) ?? { while hear_owner(state,mut got,queue) {}; return }
+    if held is .Some(w) && std.sys.Signals.poll_fd(w) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poll,fd,std.sys.Token { raw: 2 },readable) ?? ()
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let _ = std.sys.Poll.wait(mut poll,mut events,.Some(LOOK_NS)) ?? 0
+        if held is .Some(w) && (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_)) { return }
+        if events.any({ e => e.token == PARENT }) && !hear_owner(state,mut got,queue) { return }
+    }
+}
+
+/// Only pipes, sockets and terminals can say when there is something to read. For a file or on Windows we wait in the read itself.
+priv fn can_watch_input() -> bool needs { std.sys.Poll } {
+    if std.os.target() is .Windows { return false }
+    let poll = std.sys.Poll.open() ?? return false
+    defer std.sys.Poll.close(mut poll) ?? ()
+    (try std.sys.Poll.register(mut poll,0,PARENT,std.sys.Interest.of(.Readable))).is_ok()
+}

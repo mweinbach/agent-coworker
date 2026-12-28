@@ -36,7 +36,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
-      commit: ${{ steps.version.outputs.commit }}
     steps:
       - name: Choose the version
         id: version
@@ -55,14 +54,17 @@ jobs:
             echo "blood-dev-$version is there already" >&2
             exit 1
           fi
-          commit="$GITHUB_SHA"
           if [ -n "$FROM_RUN" ]; then
             commit="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN" --jq \
               'select(.path == ".github/workflows/blood-dev-release.yml" and .head_branch == "main") | .head_sha')"
             [ -n "$commit" ] || { echo "Run $FROM_RUN is not one of this workflow on main" >&2; exit 1; }
+            # The release gets the tag of today's main: GitHub refuses a workflow that tags a commit with other
+            # workflow files. So nothing that goes into the packages may have changed since they were built.
+            changed="$(gh api "repos/$GITHUB_REPOSITORY/compare/$commit...$GITHUB_SHA" --jq '.files[].filename' |
+              grep -vxE '\.github/workflows/blood-dev-release\.yml|blood/delivery/(sign-macos\.sh|README\.md)' || true)"
+            [ -z "$changed" ] || { printf 'Build again, as these changed since run %s:\n%s\n' "$FROM_RUN" "$changed" >&2; exit 1; }
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.platform }})
@@ -281,7 +283,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      COMMIT: ${{ needs.version.outputs.commit }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Get the packages for Windows and Linux
@@ -314,7 +315,7 @@ jobs:
 
           It installs beside the regular Cowork and keeps its data in `~/.cowork-blood-desktop`. On the first start it offers to copy your chats and settings, and leaves the originals as they are.
           NOTES
-          gh release create "blood-dev-$VERSION" files/* --target "$COMMIT" --prerelease --latest=false \
+          gh release create "blood-dev-$VERSION" files/* --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "Cowork Blood dev $VERSION" --notes-file notes.md
           # The release that apps ask for updates must still be the same one.
           test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$latest"

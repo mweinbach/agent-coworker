@@ -4,7 +4,7 @@ namespace desktop
 priv const NOTES: str = "/work/Notes.md"
 
 /// The window with a text file open, as the next launch has it.
-priv fn launched(home: str, name: str, body: str) -> State needs { std.sys.Fs } {
+priv fn launched(home: str, name: str, body: str) -> State {
     let s = fixture("scene")
     s.link = .Open
     s.reconnect = false
@@ -155,7 +155,7 @@ test "a file that is gone comes back from its copy, and nothing is ever replaced
         std.sys.Fs.make_dir_all(folder)?
         let path = std.path.join(folder,"Notes.md")
         let note = RescueNote { slot: "a-0-1", path: path.clone(), root: folder.clone(), kind: .Text, target: path.clone(), at: 1, body: "a-0-1.1.copy" }
-        let _ = RescueTask.Keep { note: note.clone(), bytes: std.bytes.of_str("Mine\n"), old: "" }.run(home)
+        let _ = RescueTask.Keep { note: note, bytes: std.bytes.of_str("Mine\n"), old: "" }.run(home)
         let s = launched(home,"next-run","")
         s.root = folder.clone()
         s.recall_rescue()

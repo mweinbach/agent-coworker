@@ -117,6 +117,27 @@ pub fn SessionDb.rename_session(
     })?
 }
 
+/// Notes that memory was made from the first `through` messages. It never goes back, and never past the last message.
+///
+/// Like the name, it isn't part of what a revision counts. Memory is made beside the next turn, whose save keeps this.
+pub fn SessionDb.advance_memory(
+    mut db: SessionDb, session_id: str, through: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    db.write("persist_session_mutation", |mut tx: bsqlite.Database| -> () {
+        let rows = tx.query_params("SELECT message_count FROM sessions WHERE session_id = ?1", [text(session_id)])?
+        if rows.is_empty() { return }
+        let most = std.num.min(through, count_in(rows, 0, "message_count"))
+        if most <= (stored_memory_index(mut tx, session_id)? ?? 0) { return }
+        let _ = tx.exec_params("UPDATE session_state SET last_memory_generated_index = ?2 WHERE session_id = ?1", [text(session_id), number(most)])?
+    })?
+}
+
+priv fn stored_memory_index(mut tx: bsqlite.Database, session_id: str) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT last_memory_generated_index FROM session_state WHERE session_id = ?1", [text(session_id)])?
+    if rows.is_empty() { return .None }
+    int_in(rows, 0, "last_memory_generated_index").map { move n => std.num.max(n, 0).to_u64() }
+}
+
 /// The name that a save must keep. The first name of a chat comes with a save.
 priv fn stored_title(mut tx: bsqlite.Database, session_id: str) -> Option<SessionTitle> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = tx.query_params("SELECT title, title_source, title_model FROM sessions WHERE session_id = ?1", [text(session_id)])?
@@ -190,15 +211,18 @@ priv fn save_change(
         fail Error.Conflict { message: "Session ${id} changed in another writer. Reload the thread and retry." }
     }
     let revision = current + 1
-    let kept: Option<SessionTitle> = .None
-    if expected_revision is .Some(n) && n > 0 { kept = stored_title(mut tx, id)? }
-    if kept is .Some(name) {
-        let named = data.clone()
-        named.title = name.title.clone()
-        named.title_source = name.source
-        named.title_model = name.model.clone()
-        write_session(mut tx, id, named, revision)?
-    } else { write_session(mut tx, id, data, revision)? }
+    let kept = data.clone()
+    if expected_revision is .Some(n) && n > 0 {
+        if stored_title(mut tx, id)? is .Some(name) {
+            kept.title = name.title.clone()
+            kept.title_source = name.source
+            kept.title_model = name.model.clone()
+        }
+        if kept.last_memory_generated_index is .Some(mine) && stored_memory_index(mut tx, id)? is .Some(theirs) && theirs > mine {
+            kept.last_memory_generated_index = .Some(theirs)
+        }
+    }
+    write_session(mut tx, id, kept, revision)?
     add_event(mut tx, id, revision, change.event_ts ?? data.updated_at, change.direction, change.event_type,
         change.payload ?? std.json.object().finish())?
     if !change.journal.is_empty() {

@@ -196,3 +196,146 @@ test "a long scan opens, other files stop at their own size, and long text shows
         assert (s.error == "") == opens
     }
 }
+
+priv fn opened_form() -> PdfTry needs { std.sys.Clock } { opened_file(std.bytes.of_str(sample_pdf_form())) }
+
+priv fn opened_file(move bytes: Vec<u8>) -> PdfTry needs { std.sys.Clock } {
+    let t = PdfTry { s: fixture("scene") }
+    t.s.read_pdf("${t.s.root}/Form.pdf",move bytes)
+    t.work()
+    let _ = t.s.pdf.doc[0].place_in(ui.Size { w: 660.0, h: 700.0 },1.0)
+    t.work()
+    t
+}
+
+priv fn PdfTry.field(t: PdfTry, label: str, at: u64 = 0) -> pdf_tools.PageField {
+    let found: Vec<pdf_tools.PageField> = []
+    for page in 0..2 {
+        let .Some(layer) = t.s.pdf.doc[0].layer_of(page) else { continue }
+        for f in layer.fields { if f.label == label { found.push(f.clone()) } }
+    }
+    found[at].clone()
+}
+
+priv fn PdfTry.press_field(mut t: PdfTry, label: str, at: u64 = 0) needs { std.sys.Clock } {
+    let r = t.field(label,at).rect
+    t.press(r.x+r.w/3.0,r.y+r.h/2.0,1)
+}
+
+priv fn PdfTry.types(mut t: PdfTry, text: str) needs { std.sys.Clock } { t.does(.Type(.Type { text: text.clone(), room: PaneRoom {} })) }
+
+/// The label of the field with the keyboard.
+priv fn PdfTry.at_field(t: PdfTry) -> str { if t.s.pdf.doc[0].entry is .Some(e) { e.field.label.clone() } else { "" } }
+
+test "a form is filled in by hand, undone and saved" {
+    provide { std.sys.Host } {
+        let t = opened_form()
+        t.press_field("Email")
+        assert t.at_field() == "Email" && t.s.pdf.doc[0].is_typing() && !t.s.preview.dirty
+        t.types("ada@example.com")
+        assert t.s.preview.dirty && t.field("Email").values.is_empty()
+        t.does(.LeaveField)
+        assert t.at_field() == "" && t.field("Email").values == ["ada@example.com"]
+        t.does(.Undo)
+        assert t.field("Email").values.is_empty() && !t.s.preview.dirty
+        t.does(.Redo)
+        // Buttons change with a press, and the keyboard has the same.
+        t.press_field("First visit")
+        assert t.field("First visit").is_on
+        t.does(.UseField)
+        assert !t.field("First visit").is_on
+        t.press_field("Day",1)
+        assert t.field("Day",1).is_on && !t.field("Day").is_on
+        // An option that is on stays so.
+        t.press_field("Day",1)
+        assert t.field("Day",1).is_on
+        // A field that is only to be read takes nothing.
+        t.press_field("Ticket")
+        assert t.at_field() == ""
+        // What is still being typed is saved too.
+        t.press_field("Notes")
+        t.types("First line\nand Zürich, Łódź")
+        t.does(.Save { overwrites: false })
+        assert t.at_field() == "Notes"
+        let bytes: Vec<u8> = []
+        for e in t.s.effects { if e is .WritePdf(w) { bytes = w.bytes.clone() } }
+        let again = opened_file(move bytes)
+        assert again.field("Email").values == ["ada@example.com"] && again.field("Day",1).is_on && !again.field("First visit").is_on
+    }
+}
+
+test "menus of a form open, take a choice, and lists take several" {
+    provide { std.sys.Host } {
+        let t = opened_form()
+        t.press_field("Meal")
+        assert t.s.popup.items.len() == 4 && t.s.popup.items[0].checked && t.s.popup.items[1].label == "Fish"
+        let .Some(msg) = t.s.popup_action(.Pick(1)) else { assert false; return }
+        t.s.act(move msg)
+        t.work()
+        assert t.field("Meal").values == ["fish"] && t.at_field() == "Meal"
+        t.press_field("Topics")
+        let .Some(more) = t.s.popup_action(.Pick(2)) else { assert false; return }
+        t.s.act(move more)
+        t.work()
+        assert t.field("Topics").values == ["Numbers","Engines"]
+        // This one takes other words too.
+        t.press_field("City")
+        assert t.s.pdf.doc[0].is_typing() && !t.s.popup.is_open()
+        t.types("Paris")
+        t.does(.UseField)
+        assert t.s.popup.is_open()
+        t.does(.LeaveField)
+        assert t.field("City").values == ["Paris"]
+    }
+}
+
+test "Tab goes through a form and out of it, and a field keeps its limit" {
+    provide { std.sys.Host } {
+        let t = opened_form()
+        let seen: Vec<str> = []
+        for _ in 0..12 { t.does(.Tab(true)); seen.push(t.at_field()) }
+        assert seen == ["Name","Email","Booking code","Meal","City","First visit","Day","Day","Notes","Topics","Received by",""]
+        assert !t.s.pdf.doc[0].has_next_field()
+        t.does(.Tab(false))
+        assert t.at_field() == "Topics"
+        t.press_field("Booking code")
+        t.types("7X9")
+        t.does(.LeaveField)
+        assert t.field("Booking code").values == ["WX427X"]
+        // Escape drops what was typed.
+        t.press_field("Name")
+        t.types(" and more")
+        t.does(.Escape)
+        assert t.at_field() == "" && t.field("Name").values == ["Ada Lovelace"]
+    }
+}
+
+/// One page saved by pypdf. Its password is "sesame", and without "boss" only its form can be filled in.
+const LOCKED_PDF: str = "JVBERi0xLjMKJeLjz9MKMiAwIG9iago8PAovVHlwZSAvUGFnZXMKL0NvdW50IDEKL0tpZHMgWyA0IDAgUiBdCj4+CmVuZG9iagozIDAgb2JqCjw8Ci9UeXBlIC9DYXRhbG9nCi9QYWdlcyAyIDAgUgo+PgplbmRvYmoKNCAwIG9iago8PAovVHlwZSAvUGFnZQovUmVzb3VyY2VzIDw8Ci9Gb250IDw8Ci9GMSA1IDAgUgo+Pgo+PgovTWVkaWFCb3ggWyAwLjAgMC4wIDIwMCAxMDAgXQovUGFyZW50IDIgMCBSCi9Db250ZW50cyA2IDAgUgo+PgplbmRvYmoKNSAwIG9iago8PAovVHlwZSAvRm9udAovU3VidHlwZSAvVHlwZTEKL0Jhc2VGb250IC9IZWx2ZXRpY2EKPj4KZW5kb2JqCjYgMCBvYmoKPDwKL0xlbmd0aCA0Nwo+PgpzdHJlYW0KpLeiX4/q8xEIMo9iY5K1lU5tCdYYwjvZDtgFZGHVAf/WTqJsL1JezDb7UWqI3VQKZW5kc3RyZWFtCmVuZG9iago3IDAgb2JqCjw8Ci9WIDIKL1IgMwovTGVuZ3RoIDEyOAovUCA3NjgKL0ZpbHRlciAvU3RhbmRhcmQKL08gPGVmZWNlY2IxMGY3MGU2ZTQ0N2QxNmQ2NWUyMjc3MzQ5OTM3ZDA2NTBkMjZmYmE0M2NjYWE3N2YwZWMwOWI1Y2Q+Ci9VIDw5YmMzYTIyZmQ0NjU5NTQxZmUzMGM4MTg1ODY2NTk0MzI4YmY0ZTVlNGU3NThhNDE2NDAwNGU1NmZmZmEwMTA4Pgo+PgplbmRvYmoKeHJlZgowIDgKMDAwMDAwMDAwMSA2NTUzNSBmIAowMDAwMDAwMDAwIDAwMDAxIGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDA3NCAwMDAwMCBuIAowMDAwMDAwMTIzIDAwMDAwIG4gCjAwMDAwMDAyNTUgMDAwMDAgbiAKMDAwMDAwMDMyNSAwMDAwMCBuIAowMDAwMDAwNDIyIDAwMDAwIG4gCnRyYWlsZXIKPDwKL1NpemUgOAovUm9vdCAzIDAgUgovSUQgWyA8NjQzNTMxMzkzNzM3MzYzNTM0NjIzMjM0NjEzMDY2MzYzMjY2NjMzNjMyMzYzOTYzNjYzMzY0MzMzOTY1NjM2NT4gPDY0MzUzMTM5MzczNzM2MzUzNDYyMzIzNDYxMzA2NjM2MzI2NjYzMzYzMjM2Mzk2MzY2MzM2NDMzMzk2NTYzNjU+IF0KL0VuY3J5cHQgNyAwIFIKPj4Kc3RhcnR4cmVmCjYzMAolJUVPRgo="
+
+test "a locked PDF asks for its password, keeps its lock, and is changed only after a yes" {
+    provide { std.sys.Host } {
+        let t = PdfTry { s: fixture("scene") }
+        t.s.read_pdf("${t.s.root}/Plans.pdf",std.enc.base64_decode_vec(std.bytes.of_str(LOCKED_PDF),.Standard)?)
+        t.work()
+        assert t.s.pdf.doc[0].lock is .Some(l) && !l.is_wrong && t.s.pdf.doc[0].status.pages.is_empty()
+        t.does(.Secret(.Type("sesam")))
+        t.does(.Secret(.Enter))
+        assert t.s.pdf.doc[0].lock is .Some(l) && l.is_wrong && l.typed == ""
+        t.does(.Secret(.Type("sesamee")))
+        t.does(.Secret(.Back(false)))
+        t.does(.Secret(.Enter))
+        assert t.s.pdf.doc[0].lock.is_none() && t.s.pdf.doc[0].status.pages.len() == 1
+        t.does(.Rotate)
+        assert t.s.pdf.doc[0].problem == pdf_tools.RESTRICTED && !t.s.preview.dirty
+        t.does(.Lift)
+        t.does(.Rotate)
+        assert t.s.pdf.doc[0].problem == "" && t.s.preview.dirty && t.s.pdf.doc[0].status.pages[0].width == 100.0
+        t.does(.Save { overwrites: false })
+        let bytes: Vec<u8> = []
+        for e in t.s.effects { if e is .WritePdf(w) { bytes = w.bytes.clone() } }
+        assert !bytes.is_empty()
+        let again = opened_file(move bytes)
+        assert again.s.pdf.doc[0].lock.is_some()
+    }
+}

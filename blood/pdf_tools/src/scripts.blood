@@ -55,14 +55,17 @@ fn Book.field_scripts(mut d: Book, id: u64, scripts: std.json.Value) fails { too
 }
 
 fn Book.has_form_actions(d: Book, f: FormIndex) -> bool {
-    if d.get(d.root, "OpenAction") != 0 || d.get(d.root, "AA") != 0 || d.get(d.get(d.root, "Names"), "JavaScript") != 0 { return true }
-    for id in d.dict_values(d.form()) { if d.tag(id, "S") == "JavaScript" { return true } }
+    if d.tag(d.get(d.root, "OpenAction"), "S") == "JavaScript" || d.runs_scripts(d.root) || !d.items(d.form(), "CO").is_empty() { return true }
     for (_, slot) in f.fields.entries_cloned() {
-        if d.get(slot, "A") != 0 || d.get(slot, "AA") != 0 { return true }
-        for kid in d.items(slot, "Kids") {
-            if d.get(kid, "A") != 0 || d.get(kid, "AA") != 0 { return true }
-        }
+        if d.runs_scripts(slot) { return true }
+        for kid in f.widgets.get_cloned(slot) ?? [] { if d.runs_scripts(kid) { return true } }
     }
+    false
+}
+
+/// Whether something that happens to this object starts a script. Links and buttons that send or clear a form don't.
+fn Book.runs_scripts(d: Book, id: u64) -> bool {
+    for action in d.dict_values(d.get(id, "AA")) { if d.tag(action, "S") == "JavaScript" { return true } }
     false
 }
 

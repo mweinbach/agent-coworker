@@ -32,9 +32,10 @@ struct Scene {
     tokens: u64 = 0, room: u64 = MAX_TEXT, resources: u64,
     faces: Vec<Typeface> = [Typeface {}],
     known: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>(),
-    uncertain: bool = false,
     /// The parts of the page that steps are limited to, each inside of another one, and which one each step has. 0 is all of the page.
     clips: Vec<Clip> = [], limits: Vec<u64> = [],
+    /// What is taken out while the page is read, and the pictures and forms that it still shows.
+    knife: Knife = Knife {}, used: Vec<u64> = [],
 }
 
 struct Clip { path: drawing.Path, within: u64 }
@@ -47,13 +48,18 @@ struct Graphics {
     clip: u64 = 0,
     /// The full color when a number says how much there is of one ink.
     fill_ink: Option<drawing.Color> = .None, stroke_ink: Option<drawing.Color> = .None,
+    /// The pattern that shapes are filled with, or 0.
+    fill_pattern: u64 = 0,
 }
 
 struct Interpreter {
     state: Graphics, stack: Vec<Graphics> = [],
     text: Matrix = Matrix {}, line: Matrix = Matrix {},
     path: drawing.Path = drawing.Path {}, pending_clip: bool = false,
-    start: u64 = 0, resources: u64, depth: u64, flags: bool = false,
+    start: u64 = 0, resources: u64, depth: u64,
+    /// The page or form that this is the program of, and where its patterns start.
+    owner: u64 = 0, base: Matrix = Matrix {},
+    cuts: Cuts = Cuts {},
 }
 
 fn channel(v: f64) -> u8 { std.f64.round(std.f64.clamp(v, 0.0, 1.0) * 255.0).to_u8() }
@@ -118,7 +124,7 @@ fn page_gap(prev: Run, y: f64, x: f64, size: f64) -> str {
     ""
 }
 
-fn Interpreter.show_text(mut m: Interpreter, args: [Operand], op: Operand, mut page: Scene) fails { tool_core.Error } {
+fn Interpreter.show_text(mut m: Interpreter, args: [Operand], op: Operand, mut d: Book, mut page: Scene) fails { tool_core.Error } {
     let state = m.state
     let font = page.faces[state.font]
     let b = std.bytes.Bytes.new()
@@ -130,14 +136,17 @@ fn Interpreter.show_text(mut m: Interpreter, args: [Operand], op: Operand, mut p
     if op.word == "'" || op.word == "\"" { m.next_line(0.0, -state.leading)? }
     for i in start..args.len {
         let arg = args[i]
-        if arg.kind == .Bytes { font.letters(arg.bytes, mut b, mut advance, mut chars_left, mut letters)? }
+        if arg.kind == .Bytes {
+            let first = letters.len()
+            font.letters(arg.bytes, mut b, mut advance, mut chars_left, mut letters)?
+            for k in first..letters.len() { letters[k].part = i }
+        }
         else if op.word == "TJ" && arg.kind == .Number {
             advance -= arg.number
             if arg.number < -225.0 && b.len() > 0 && b.view_of()[b.len() - 1] != ' ' { b.push_byte(' ') }
         }
     }
     let text = b.to_str() ?? ""
-    if text.is_empty() { return }
     if page.runs.len() >= MAX_RUNS || text.len() > page.room { fail tool_core.error(TOO_BIG) }
     page.room -= text.len()
     let words: f64 = 0.0
@@ -145,13 +154,16 @@ fn Interpreter.show_text(mut m: Interpreter, args: [Operand], op: Operand, mut p
     let count: f64 = 0.0
     for letter in mut letters {
         letter.x = (letter.x * size / 1000.0 + count * state.tracking + words * state.word) * state.scale
+        letter.wide = letter.wide * size / 1000.0 * state.scale
         count += 1.0
-        if letter.code == ' ' && font.step == 1 { words += 1.0 }
+        if letter.code == ' ' && letter.size == 1 { words += 1.0 }
     }
     let dist = (advance * size / 1000.0 + count * state.tracking + words * state.word) * state.scale
+    // An empty text or a number alone still moves what comes next.
+    if text.is_empty() && letters.is_empty() { m.text = m.text.shift(dist, 0.0)?; return }
     if !drawing.is_finite(dist) || std.f64.abs(dist) > 1e8 { fail tool_core.error("PDF line extends past the drawing limit.") }
     let t = m.text.shift(0.0, state.rise)?.then(state.matrix)?
-    let r = t.box(area([0.0, -size * 0.22, dist, 0.81 * size]))
+    let r = t.box(area([0.0, -size * 0.22 * font.tall, dist, 0.81 * size * font.tall]))
     let outer = std.f64.sqrt(t.c * t.c + t.d * t.d) * std.f64.abs(size)
     if outer > 100000.0 { fail tool_core.error(TOO_BIG) }
     if !page.runs.is_empty() {
@@ -161,6 +173,7 @@ fn Interpreter.show_text(mut m: Interpreter, args: [Operand], op: Operand, mut p
     let lo = page.text.len()
     page.text.push(text)
     let hi = page.text.len()
+    if page.knife.is_on { m.cut_text(args, op, t, letters, text, lo, mut d, mut page) }
     let simple = !font.composite && !font.has_map && prepared && text.is_ascii() && state.tracking == 0.0 && state.word == 0.0
     page.step(.Text(page.runs.len()), state.clip)
     page.runs.push(Run {
@@ -216,21 +229,23 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
     let word = op.word
     let t = m.state.matrix
     let (x, y) = (argument(args, 2), argument(args, 1))
+    if page.knife.is_on { m.cut(op, args, mut d, mut page)? }
     match word {
         "q" => {
             if m.stack.len() >= 128 { fail tool_core.error(TOO_BIG) }
             m.stack.push(m.state.clone())
         },
-        "Q" => m.state = m.stack.pop() catch { NotFound => fail tool_core.error("Unbalanced Q in a PDF stream.") },
+        // Other readers skip one too many.
+        "Q" => if (try m.stack.pop()) is .Ok(before) { m.state = before },
         "cm" | "Tm" => {
-            if args.len < 6 { fail tool_core.error("A PDF matrix needs six numbers.") }
+            if args.len < 6 { return }
             let a = matrix_of([v.number for v in args[args.len - 6..]])
             if word == "cm" { m.state.matrix = a.then(t)? }
             else { m.text = a; m.line = a }
         },
         "BT" => { m.text = Matrix {}; m.line = Matrix {} },
         "Tf" => {
-            if args.len < 2 { fail tool_core.error("Missing font name or size.") }
+            if args.len < 2 { return }
             let id = d.get(d.get(m.resources, "Font"), args[args.len - 2].word)
             m.state.font = d.face(mut page, id)?
             m.state.size = y
@@ -243,9 +258,13 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
         "Tr" => m.state.mode = std.f64.clamp(y, 0.0, 7.0).to_u64(),
         "Tw" => m.state.word = y,
         "Tc" => m.state.tracking = y,
-        "Tj" | "TJ" | "'" | "\"" => m.show_text(args, op, mut page)?,
+        "Tj" | "TJ" | "'" | "\"" => {
+            if word == "\"" && args.len >= 3 { m.state.word = args[0].number; m.state.tracking = args[1].number }
+            m.show_text(args, op, mut d, mut page)?
+        },
         "g" | "rg" | "k" | "sc" | "scn" => {
             if word is "g" | "rg" | "k" { m.state.fill_ink = .None }
+            m.state.fill_pattern = if args.len > 0 && args[args.len - 1].kind == .Name { d.get(d.get(m.resources, "Pattern"), args[args.len - 1].word) } else { 0 }
             m.state.fill = d.color_of(m.resources, args, m.state.fill_ink).with_alpha(m.state.fill.a.to_f64() / 255.0)
         },
         "G" | "RG" | "K" | "SC" | "SCN" => {
@@ -253,22 +272,21 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
             m.state.stroke = d.color_of(m.resources, args, m.state.stroke_ink).with_alpha(m.state.stroke.a.to_f64() / 255.0)
         },
         "w" => m.state.width = y,
-        "J" => { page.uncertain = true; m.state.cap = if y == 1.0 { .Round } else if y == 2.0 { .Square } else { .Butt } },
-        "j" => { page.uncertain = true; m.state.join = if y == 1.0 { .Round } else if y == 2.0 { .Bevel } else { .Miter } },
+        "J" => { m.state.cap = if y == 1.0 { .Round } else if y == 2.0 { .Square } else { .Butt } },
+        "j" => { m.state.join = if y == 1.0 { .Round } else if y == 2.0 { .Bevel } else { .Miter } },
         "d" => {
-            page.uncertain = true
             let dash = [v.number for v in args if v.kind == .Number]
             if !dash.is_empty() { let _ = dash.pop() ?? 0.0 }
             let total: f64 = 0.0
             for v in dash { total += v }
             m.state.dash = if total > 0.0 && dash.len() <= 32 { move dash } else { [] }
         },
-        "W" | "W*" => { page.uncertain = true; m.pending_clip = true },
+        "W" | "W*" => { m.pending_clip = true },
         "cs" | "CS" => if args.len > 0 {
             // A new color space starts with black, or with all of its ink.
             let full = d.ink_of(m.resources, args[args.len - 1].word)
             let first = full ?? drawing.BLACK
-            if word == "cs" { m.state.fill_ink = full; m.state.fill = first.with_alpha(m.state.fill.a.to_f64() / 255.0) }
+            if word == "cs" { m.state.fill_pattern = 0; m.state.fill_ink = full; m.state.fill = first.with_alpha(m.state.fill.a.to_f64() / 255.0) }
             else { m.state.stroke_ink = full; m.state.stroke = first.with_alpha(m.state.stroke.a.to_f64() / 255.0) }
         },
         "m" | "l" => {
@@ -291,26 +309,36 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
         },
         "f" | "F" | "f*" | "s" | "S" | "b" | "b*" | "B" | "B*" | "n" => m.paint(word, mut page),
         "Do" => {
-            if args.len == 0 { fail tool_core.error("Missing PDF XObject name.") }
+            if args.len == 0 { return }
             let label = args[args.len - 1].word
             let id = d.get(d.get(m.resources, "XObject"), label)
-            if id == 0 { fail tool_core.error("No /$label in PDF page resources.") }
+            if d.objects[id].kind != .Stream { return }
             if d.tag(id, "Subtype") == "Image" {
                 let r = t.box(area([0.0, 0.0, 1.0, 1.0]))
                 page.step(.Picture(page.images.len()), m.state.clip)
                 page.images.push(ImageUse { slot: id, name: label.clone(), rect: r, matrix: t, start: m.start, end: op.end, form: m.depth != 0, color: m.state.fill })
+                if page.knife.is_on { m.cut_image(op, id, mut d, mut page)? } else { page.used.push(id) }
             } else if d.tag(id, "Subtype") == "Form" {
+                // Such a depth isn't read any more, so what is there can't stay either.
+                if page.knife.is_on && m.depth >= 12 { m.replace(op, ""); return }
                 let transform = d.transform(id).then(t)?
                 let own = d.get(id, "Resources")
                 let resources = if own == 0 { m.resources } else { own }
                 let data = d.unpack(id)?
-                let child = Interpreter { state: Graphics { matrix: transform, ..m.state.clone() }, resources, depth: m.depth + 1 }
+                let child = Interpreter { state: Graphics { matrix: transform, ..m.state.clone() }, resources, depth: m.depth + 1, owner: id, base: transform }
                 child.scan(data, mut d, mut page)?
-            } else { page.uncertain = true }
+                if child.cuts.edits.is_empty() || child.cuts.is_cosmetic { page.used.push(id) }
+                else {
+                    let made = child.rewritten(id, data, mut d)?
+                    let name = m.add_resource(mut d, "XObject", made)
+                    m.replace(op, "/$name Do")
+                    m.touch()
+                    page.knife.gone.push(id)
+                }
+            }
         },
         "BDC" | "BMC" | "EMC" | "ET" | "ri" | "i" | "BX" | "EX" => {},
         "sh" => {
-            page.uncertain = true
             if args.len > 0 && m.state.clip > 0 {
                 let c = d.shade(d.get(d.get(m.resources, "Shading"), args[args.len - 1].word)).with_alpha(m.state.fill.a.to_f64() / 255.0)
                 page.step(.Shape(VectorMark { path: page.clips[m.state.clip - 1].path.clone(), fill: .Some(c), pen: .None, even: false }), m.state.clip)
@@ -319,11 +347,14 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
         "gs" => {
             if args.len == 1 {
                 let id = d.get(d.get(m.resources, "ExtGState"), args[0].word)
+                let font = d.items(id, "Font").to_vec()
+                if font.len() == 2 { m.state.font = d.face(mut page, font[0])?; m.state.size = d.number(font[1], 12.0) }
                 m.state.fill = m.state.fill.with_alpha(std.f64.clamp(d.at(id, "ca", 1.0), 0.0, 1.0))
                 m.state.stroke = m.state.stroke.with_alpha(std.f64.clamp(d.at(id, "CA", 1.0), 0.0, 1.0))
             }
         },
-        _ => page.uncertain = true,
+        // Readers skip what they don't know.
+        _ => {},
     }
 }
 
@@ -369,31 +400,44 @@ fn Book.color_of(d: Book, resources: u64, args: [Operand], full: Option<drawing.
 fn faded(part: u8, much: f64) -> f64 { 1.0 - much * (1.0 - part.to_f64() / 255.0) }
 
 fn Interpreter.scan(mut m: Interpreter, data: [u8], mut d: Book, mut page: Scene) fails { tool_core.Error } {
-    if m.depth > 12 { fail tool_core.error("PDF form nesting limit reached.") }
+    // Such a depth means a form that draws itself.
+    if m.depth > 12 { return }
     let i: u64 = 0
     let args: Vec<Operand> = []
+    let in_list = false
     while i < data.len {
+        let from = i
         skip_space(data, mut i)
+        if page.knife.is_on && std.bytes.find(data, from, i, b"%") < i { m.cuts.edits.push(Patch { start: from, end: i, code: "\n" }) }
         if i == data.len { break }
         page.tokens += 1
         if page.tokens > 700000 || page.steps.len() > MAX_PAINT || m.path.segments.len() > 32768 { fail tool_core.error(TOO_BIG) }
         let arg = read_arg(data, mut i)?
+        if arg.end == arg.start + 1 && (arg.kind == .Left || arg.kind == .Right) { in_list = data[arg.start] == '[' }
+        // Some programs leave such words in the list of a text, where they do nothing.
+        if in_list && one_of(arg.word, ["Tc", "Tw", "Tf", "Td", "Tz", "Ts", "TL", "Tr"]) && arg.kind == .Word { continue }
         if arg.kind == .Word && arg.word != "true" && arg.word != "false" && arg.word != "null" {
             m.start = if args.is_empty() { arg.start } else { args[0].start }
             if arg.word == "BI" {
-                if !args.is_empty() { fail tool_core.error("Unexpected arguments before inline image.") }
-                m.inline_picture(data, mut i, mut d, mut page)?
+                let id = m.inline_picture(data, mut i, mut d, mut page)?
+                if page.knife.is_on {
+                    let own = Operand { kind: .Word, start: m.start, end: i, word: "BI" }
+                    m.cut_image(own, id, mut d, mut page)?
+                    // What comes behind an unfinished picture would be part of it.
+                    if i < 2 || data[i - 1] != 'I' || data[i - 2] != 'E' { m.replace(own, "") }
+                }
             } else {
                 let done = try m.apply(arg, args, mut d, mut page)
                 if !d.lenient { done? }
             }
             args.clear()
+            in_list = false
         } else {
             if args.len() >= 65536 { fail tool_core.error(TOO_BIG) }
             args.push(move arg)
         }
     }
-    if !args.is_empty() { fail tool_core.error("Unfinished PDF content operation.") }
+    if page.knife.is_on && !args.is_empty() { m.cuts.edits.push(Patch { start: args[0].start, end: data.len, code: "\n" }) }
 }
 
 fn Book.scene(mut d: Book, page: u64) -> Scene fails { tool_core.Error } {
@@ -401,7 +445,7 @@ fn Book.scene(mut d: Book, page: u64) -> Scene fails { tool_core.Error } {
     let data = d.contents(page)?
     let resources = d.inherited(page, "Resources")?
     let scene = Scene { page, geometry: g, resources }
-    let m = Interpreter { state: Graphics { matrix: scene.geometry.top }, resources, depth: 0 }
+    let m = Interpreter { state: Graphics { matrix: scene.geometry.top }, resources, depth: 0, owner: page, base: scene.geometry.top }
     m.scan(data, mut d, mut scene)?
     scene.data = move data
     scene

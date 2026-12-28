@@ -1,6 +1,6 @@
 /// Native Cowork using Blood's ui and the same WebSocket protocol as Rune.
 /// The main window and the small ones (quick chat, one chat, the overview) share one
-/// workspace connection. Changing folders starts another server.
+/// workspace connection. Changing folders starts another server, unless an agent works: then both projects stay open.
 /// Scenes share the live draw and event handlers and never start or attach to a server.
 /// Word files, workbooks and decks are edited in the window, each with its own selection, undo and unsaved changes.
 /// A restriction that the author of a document set can be passed by the user after a question, never by an agent.
@@ -240,14 +240,37 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             defer progress.release()
             let starts = std.sync.Channel.unbounded<MacroStart>()
             let news = std.sync.Channel.unbounded<MacroNews>()
+            let link_starts = std.sync.Channel.unbounded<LinkStart>()
+            let host = d.main.root.clone()
             scope {
                 let lines = Vec.new_linear<MacroLine>()
+                let links = Vec.new_linear<SideLink>()
                 let processor = fork { background(inputs,results,author,places,desks,letters.clone(),progress) }
                 let io = fork { worker.run(options) }
                 while !d.main.quit && !d.main.reconnect {
                     r.set_idle_wait_ms(d.pause())
                     if !provide { system_fonts.Files } { turn(mut r,mut d) } { d.main.quit = true; break }
-                    let dirty = d.pump(worker)
+                    let dirty = d.hear(worker,host,true)
+                    for l in links { if l.worker.with({ w => d.hear(w,l.root,false) }) { dirty = true } }
+                    if d.tend_neighbors(std.sys.Clock.now()/1_000_000) { dirty = true }
+                    for root in std.mem.take(mut d.near.ended) {
+                        for i in 0..links.len() {
+                            if links[i].root != root { continue }
+                            if links.try_remove(i) is .Some(l) { end_link(move l) }
+                            break
+                        }
+                    }
+                    for j in std.mem.take(mut d.near.starts) {
+                        if links.any({ l => l.root == j.root }) { continue }
+                        let own = std.sync.Shared.new(client.Worker.new())
+                        let options = client.Options { dir: j.root.clone(), name: "cowork-desktop", home: d.main.home.clone(), url: j.url.clone(), token: j.token.clone() }
+                        begin_link(link_starts,LinkStart { options, worker: own.share() })
+                        let task = fork { serve_link(link_starts) }
+                        links.push_linear(SideLink { root: j.root.clone(), worker: own, task })
+                    }
+                    if d.near.has(host) && d.run_effects(worker,host) { dirty = true }
+                    for l in links { if d.near.has(l.root) && l.worker.with({ w => d.run_effects(w,l.root) }) { dirty = true } }
+                    if d.run_local(worker) { dirty = true }
                     if d.main.watch_sheet() { dirty = true }
                     d.start_jobs(inputs)
                     d.main.ask_pdf(inputs)
@@ -280,6 +303,8 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 lines.drain_with({ move l => end_macros(move l) })
                 // Stopping can take a while, and someone may lose patience with it.
                 if d.main.quit { let _ = d.keep_drafts(0,true); if d.main.verifying_exit { d.main.drop_rescue(copies) } }
+                for l in links { l.worker.with({ w => w.stop() }) }
+                links.drain_with({ move l => end_link(move l) })
                 worker.stop()
                 inputs.close()
                 results.close()
@@ -288,6 +313,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             }
             starts.close_drain({ move start => drop_macro_start(move start) })
             news.release()
+            link_starts.close_drain({ move start => drop_link_start(move start) })
             d.main.lose_macros()
             if d.main.reconnect { d.disconnect(); r.invalidate_all() }
         }
@@ -305,6 +331,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
 
 /// Tells all windows that the connection is gone, before a new one.
 priv fn AllWindows.disconnect(mut d: AllWindows) {
+    d.forget_neighbors()
     d.main.closed("")
     d.main.error = ""
     for s in mut d.small { s.closed(""); s.error = "" }
@@ -485,7 +512,8 @@ priv fn copied_files() -> Vec<str> needs { ui_desktop.Host, native_shell.System 
 }
 
 /// Does what the reducer asked for outside the window.
-fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui_desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+/// Without a connection that is `live`, nothing goes to the server.
+fn State.run_effects(mut s: State, worker: client.Worker, live: bool) -> bool needs { ui_desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     if s.effects.is_empty() { return false }
     let dirty = false
     let actions = std.mem.take(mut s.effects)
@@ -494,8 +522,8 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui_des
         if is_lost { if e.is_local() { s.effects.push(move e) }; continue }
         let ok = true
         match move e {
-            .Send(raw) => ok = worker.send(raw)
-            .File { id, path } => ok = worker.fetch(id,path)
+            .Send(raw) => ok = !live || worker.send(raw)
+            .File { id, path } => ok = !live || worker.fetch(id,path)
             .Folder => { s.choose(.Workspace); dirty = true }
             .QuickHome => { s.open_quick_home(); dirty = true }
             .BringOver => { s.bring_earlier(); dirty = true }
@@ -520,7 +548,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui_des
             .Remember => if s.chrome.window == 0 { s.store_preferences(); s.store_known(); dirty = true }
             .KeepChats => s.store_known()
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
-            .Page(id) => ok = worker.page(id)
+            .Page(id) => ok = !live || worker.page(id)
             // The address comes from the worker. It is on this computer, so [[safe_link]] would refuse it.
             .ShowPage(url) => { if !open_address(url) { s.error = "Could not open the page." }; dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }

@@ -1,96 +1,103 @@
-/// Inline samples are binary. Determine the exact payload length from dimensions
-/// or a self-delimiting decoder before accepting EI. Searching for a delimiter in
-/// compressed bytes can hide subsequent operators or reinterpret pixels as text.
+/// Pictures that are written into the program of a page. Their bytes can look like anything, so where they end is worked out
+/// from their size, or by unpacking them. Only for the other filters the word at the end is looked for.
 namespace pdf_tools
 
-fn inline_int(v: Operand) -> u64 fails { tool_core.Error } {
-    if v.kind != .Number || v.number < 1.0 || v.number > 30000.0 || std.f64.floor(v.number) != v.number {
-        fail tool_core.error("Invalid PDF inline image dimension.")
-    }
-    v.number.to_u64()
-}
+const INLINE_KEYS: [(str, str); 9] = [
+    ("W", "Width"), ("H", "Height"), ("BPC", "BitsPerComponent"), ("CS", "ColorSpace"), ("F", "Filter"),
+    ("DP", "DecodeParms"), ("D", "Decode"), ("IM", "ImageMask"), ("I", "Interpolate"),
+]
 
-fn inline_item(data: [u8], mut i: u64) -> Operand fails { tool_core.Error } {
+/// A value of the picture's dictionary.
+fn Book.inline_value(mut d: Book, data: [u8], mut i: u64, depth: u64) -> u64 fails { tool_core.Error } {
     skip_space(data, mut i)
-    if i >= data.len { fail tool_core.error("Unfinished PDF inline image.") }
-    read_arg(data, mut i)?
+    if i >= data.len || depth > 8 || d.objects.len() >= OBJECT_LIMIT { fail tool_core.error("Unfinished PDF inline image.") }
+    let item = read_arg(data, mut i)?
+    match item.kind {
+        .Name => d.name(item.word)
+        .Number => d.token(decimal(item.number))
+        .Word => d.token(item.word)
+        .Bytes => { let bytes = std.mem.take(mut item.bytes); d.add(Object { kind: .String, bytes }) }
+        .Right => 0
+        .Left => {
+            let is_list = data[item.start] == '['
+            let values: Vec<u64> = []
+            let made = d.dict()
+            while true {
+                skip_space(data, mut i)
+                if i >= data.len { fail tool_core.error("Unfinished PDF inline image.") }
+                if data[i] == ']' || data[i] == '>' { let _ = read_arg(data, mut i)?; break }
+                if is_list { values.push(d.inline_value(data, mut i, depth + 1)?); continue }
+                let key = read_arg(data, mut i)?
+                let value = d.inline_value(data, mut i, depth + 1)?
+                d.set(made, key.word, value)
+            }
+            if is_list { d.array(move values) } else { made }
+        }
+    }
 }
 
-fn Interpreter.inline_picture(m: Interpreter, data: [u8], mut i: u64, mut d: Book, mut s: Scene) fails { tool_core.Error } {
-    let w: u64 = 0
-    let h: u64 = 0
-    let bits: u64 = 0
-    let filter = ""
-    let color = ""
-    let invert = false
-    for _ in 0..33 {
-        let key = inline_item(data, mut i)?
-        if key.kind == .Word && key.word == "ID" { break }
-        if key.kind != .Name { fail tool_core.error("Invalid inline image key.") }
-        let value = inline_item(data, mut i)?
-        match key.word {
-            "W" | "Width" => w = inline_int(value)?,
-            "H" | "Height" => h = inline_int(value)?,
-            "BPC" | "BitsPerComponent" => bits = inline_int(value)?,
-            "CS" | "ColorSpace" => color = match value.word {
-                "G" | "DeviceGray" => "DeviceGray",
-                "RGB" | "DeviceRGB" => "DeviceRGB",
-                "CMYK" | "DeviceCMYK" => "DeviceCMYK",
-                _ => fail tool_core.error("Unsupported inline image color space."),
-            },
-            "F" | "Filter" => filter = value.word.clone(),
-            "I" | "Interpolate" => {},
-            "D" | "Decode" => {
-                if value.kind != .Left || color != "DeviceGray" { fail tool_core.error("Unsupported inline image decode array.") }
-                let a = inline_item(data, mut i)?
-                let b = inline_item(data, mut i)?
-                let end = inline_item(data, mut i)?
-                if end.kind != .Right || a.kind != .Number || b.kind != .Number || a.number + b.number != 1.0 || a.number != 0.0 && b.number != 0.0 {
-                    fail tool_core.error("Unsupported inline image decode range.")
-                }
-                invert = a.number == 1.0
-            },
-            _ => fail tool_core.error("Unsupported inline image key /${key.word}."),
+/// Where the bytes of a picture end, when only the word behind them tells.
+fn inline_end(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1 < data.len {
+        i = std.bytes.find(data, i, data.len, b"EI")
+        if i >= data.len { break }
+        let closed = i + 2 >= data.len || white(data[i + 2])
+        if closed && (i == from || white(data[i - 1]) || data[i - 1] == '>') {
+            // Behind the picture comes the program again, which is written in plain letters.
+            let plain = true
+            for k in i + 2..std.num.min(i + 14, data.len) { if data[k] > 126 || data[k] < 32 && !white(data[k]) { plain = false } }
+            if plain { return i }
         }
-    } else { fail tool_core.error("Too many inline image entries.") }
-    if w == 0 || h == 0 || w*h > IMAGE_PIXELS || (bits != 8 && !(bits == 1 && color == "DeviceGray")) || color.is_empty() {
-        fail tool_core.error("Invalid inline picture size, color or bit depth.")
+        i += 2
     }
-    let components: u64 = if color == "DeviceGray" { 1 } else if color == "DeviceRGB" { 3 } else { 4 }
-    let size = ((w * bits * components + 7) / 8) * h
-    if size > STREAM_LIMIT || size > OUTPUT_LIMIT - d.decoded || d.objects.len() > OBJECT_LIMIT - 20 { fail tool_core.error(TOO_BIG) }
-    if i >= data.len || !white(data[i]) { fail tool_core.error("Missing inline image separator.") }
-    i += 1
-    if i < data.len && data[i-1] == '\r' && data[i] == '\n' { i += 1 }
-    let raw: Vec<u8> = []
-    match filter {
-        "" => {
-            if size > data.len - i { fail tool_core.error("Short inline image.") }
-            raw = data[i..i+size].to_vec()
-            i += size
-        },
-        "Fl" | "FlateDecode" => {
-            let count = std.compress.deflate.inflate_zlib_consumed_into(data[i..], std.compress.deflate.Options { max_out: size, max_blocks: 100000 }, mut raw) catch {
-                _ => fail tool_core.error("Damaged Flate inline image.")
-            }
-            i += count.consumed
-        },
-        "AHx" | "ASCIIHexDecode" => raw = hex_bytes(data, mut i)?,
-        _ => fail tool_core.error("Unsupported filter on an inline image."),
-    }
-    if raw.len() != size || i >= data.len || !white(data[i]) { fail tool_core.error("Wrong number of bytes in inline image.") }
-    let end = inline_item(data, mut i)?
-    if end.kind != .Word || end.word != "EI" { fail tool_core.error("Missing EI after inline image.") }
-    d.decoded += size
-    let id = d.add(Object { kind: .Stream, bytes: move raw })
+    data.len
+}
+
+fn Interpreter.inline_picture(m: Interpreter, data: [u8], mut i: u64, mut d: Book, mut s: Scene) -> u64 fails { tool_core.Error } {
+    let id = d.add(Object { kind: .Stream })
+    d.put_name(id, "Type", "XObject")
     d.put_name(id, "Subtype", "Image")
-    d.put_name(id, "ColorSpace", color)
-    d.put_int(id, "BitsPerComponent", bits)
-    d.put_int(id, "Width", w)
-    d.put_int(id, "Height", h)
-    if invert { d.put_numbers(id,"Decode",[1.0,0.0]) }
+    while true {
+        skip_space(data, mut i)
+        if i >= data.len { fail tool_core.error("Unfinished PDF inline image.") }
+        let key = read_arg(data, mut i)?
+        if key.kind == .Word && key.word == "ID" { break }
+        if key.kind != .Name { continue }
+        let name = key.word.clone()
+        for pair in INLINE_KEYS { if pair.0 == name { name = pair.1.clone() } }
+        let value = d.inline_value(data, mut i, 0)?
+        if name == "ColorSpace" && d.objects[value].kind == .Name {
+            let named = d.get(d.get(m.resources, "ColorSpace"), d.name_of(value))
+            if named != 0 { value = named }
+        }
+        d.set(id, name, value)
+    }
+    if i < data.len && white(data[i]) { i += 1 }
+    if i < data.len && data[i - 1] == '\r' && data[i] == '\n' { i += 1 }
+    let from = i
+    let filters = d.one_or_more(id, "Filter")
+    let first = if filters.is_empty() { "" } else { d.name_of(filters[0]) }
+    let end = data.len
+    if filters.is_empty() {
+        let bits = if d.is_stencil(id) { 1u64 } else { d.dim(id, "BitsPerComponent") }
+        let parts = if d.is_stencil(id) { 1u64 } else { ((try d.space(d.get(id, "ColorSpace"))).ok() ?? Space {}).parts }
+        let size = std.num.min(d.dim(id, "Width"), 100000) * parts * bits
+        size = (size + 7) / 8 * std.num.min(d.dim(id, "Height"), 100000)
+        let next = from + size
+        while next < data.len && white(data[next]) { next += 1 }
+        end = if has_word(data, next, "EI") { from + size } else { inline_end(data, from) }
+    } else if first == "Fl" || first == "FlateDecode" {
+        let raw: Vec<u8> = []
+        let done = try std.compress.deflate.inflate_zlib_consumed_into(data[from..], std.compress.deflate.Options { max_out: STREAM_LIMIT, max_blocks: 100000 }, mut raw)
+        end = if done is .Ok(count) { from + count.consumed } else { inline_end(data, from) }
+    } else { end = inline_end(data, from) }
+    d.objects[id].bytes = data[from..end].to_vec()
+    i = end
+    skip_space(data, mut i)
+    if has_word(data, i, "EI") { i += 2 }
     let t = m.state.matrix
-    let r = t.box(area([0.0, 0.0, 1.0, 1.0]))
     s.step(.Picture(s.images.len()), m.state.clip)
-    s.images.push(ImageUse { slot: id, name: "", rect: r, matrix: t, start: m.start, end: i, form: m.depth != 0, color: m.state.fill })
+    s.images.push(ImageUse { slot: id, name: "", rect: t.box(area([0.0, 0.0, 1.0, 1.0])), matrix: t, start: m.start, end: i, form: m.depth != 0, color: m.state.fill })
+    id
 }

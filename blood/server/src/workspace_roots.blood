@@ -25,7 +25,7 @@ fn project(path: str) -> protocol.Workspace {
     }
 }
 
-priv fn folder(raw: str) -> Option<str> needs { std.sys.Fs } {
+fn workspace_folder(raw: str) -> Option<str> needs { std.sys.Fs } {
     if raw.trim() == "" || raw.len() > 4096 || raw.contains("\0") { return .None }
     let physical = std.sys.Fs.resolve(raw) ?? return .None
     let path = config.canonicalize(physical)
@@ -34,12 +34,12 @@ priv fn folder(raw: str) -> Option<str> needs { std.sys.Fs } {
     .Some(path)
 }
 
-priv fn overlaps(path: str, root: str) -> bool needs { std.sys.Fs } {
+fn overlaps(path: str, root: str) -> bool needs { std.sys.Fs } {
     config.is_inside(root,path) || config.is_inside(path,root)
 }
 
 /// Where the desktop keeps a chat without a project: `chats/oneoff-<32 hex digits>` in the home, next to the private data in `.cowork`.
-priv fn is_chat_folder(path: str, base: str) -> bool {
+fn is_chat_folder(path: str, base: str) -> bool {
     if (try host_path.parent(path)) != .Ok(config.join(base,"chats")) { return false }
     let name = host_path.file_name(path) ?? return false
     let id = name.strip_prefix("oneoff-") ?? return false
@@ -48,13 +48,13 @@ priv fn is_chat_folder(path: str, base: str) -> bool {
 
 fn launch_roots(args: Args, base: str) -> Option<Roots> needs { std.sys.Fs } {
     if base == host_path.root(base) || base.is_empty() { return .None }
-    let .Some(cwd) = folder(args.cwd) else { return .None }
+    let .Some(cwd) = workspace_folder(args.cwd) else { return .None }
     if overlaps(cwd,base) && !is_chat_folder(cwd,base) { return .None }
     let primary = project(cwd)
     let projects: Vec<protocol.Workspace> = [primary.clone()]
     let aliases: Vec<(str,str)> = []
     for item in args.allowed {
-        let .Some(path) = folder(item) else { return .None }
+        let .Some(path) = workspace_folder(item) else { return .None }
         if overlaps(path,base) || projects.any({ w => overlaps(w.path,path) }) { return .None }
         let entry = project(path)
         if projects.any({ w => w.id == entry.id }) { return .None }
@@ -63,7 +63,7 @@ fn launch_roots(args: Args, base: str) -> Option<Roots> needs { std.sys.Fs } {
     }
     let container: Option<str> = .None
     if args.container is .Some(raw) {
-        let .Some(dir) = folder(raw) else { return .None }
+        let .Some(dir) = workspace_folder(raw) else { return .None }
         // An approved container means its immediate children, never the container itself.
         // A launcher may grant a fresh test container with a sibling development home.
         if config.is_inside(base,dir) || config.is_inside(cwd,dir) { return .None }
@@ -96,7 +96,7 @@ fn approved_root(roots: Roots, raw: str) -> str needs { std.sys.Fs } fails { Wor
     }
     // A launch grant does not follow a folder that is replaced by a link later.
     let .Ok(st) = try std.sys.Fs.lstat(real) else { fail bad_path() }
-    if st.kind != .Dir || folder(real) != .Some(real.clone()) { fail outside() }
+    if st.kind != .Dir || workspace_folder(real) != .Some(real.clone()) { fail outside() }
     real
 }
 

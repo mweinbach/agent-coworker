@@ -13,15 +13,18 @@ fn Book.decode(mut d: Book, slot: u64) -> (Vec<u8>, str) fails { tool_core.Error
     let left = ""
     for i in 0..filters.len() {
         let name = d.name_of(filters[i])
-        if one_of(name, ["DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode"]) { left = name; break }
+        if one_of(name, ["DCTDecode", "DCT", "JPXDecode", "JBIG2Decode"]) { left = name; break }
         let how = if i < params.len() { params[i] } else { 0 }
         data = match name {
             "FlateDecode" | "Fl" => std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: cap, max_blocks: 1000000 }) catch {
-                _ => fail tool_core.error("Invalid or oversized compressed PDF stream.")
+                std.compress.deflate.Error.OutputTooLarge => fail tool_core.error(TOO_BIG)
+                _ => inflate_damaged(data, cap)?
             }
+            "Crypt" => data
             "LZWDecode" | "LZW" => unpack_lzw(data, cap, d.at(how, "EarlyChange", 1.0) != 0.0)?
             "ASCII85Decode" | "A85" => unpack_ascii85(data)?
             "ASCIIHexDecode" | "AHx" => { data.push('>'); let at: u64 = 0; hex_bytes(data, mut at)? }
+            "CCITTFaxDecode" | "CCF" => d.unpack_fax(slot, how, data)?
             "RunLengthDecode" | "RL" => unpack_runs(data, cap)?
             _ => fail tool_core.error("Unsupported PDF stream filter /$name.")
         }
@@ -36,6 +39,39 @@ fn Book.decode(mut d: Book, slot: u64) -> (Vec<u8>, str) fails { tool_core.Error
     if data.len() > cap { fail tool_core.error(TOO_BIG) }
     d.decoded += data.len()
     (data, left)
+}
+
+/// Scans in black and white are often sent like a fax.
+fn Book.unpack_fax(d: Book, slot: u64, how: u64, data: [u8]) -> Vec<u8> fails { tool_core.Error } {
+    let w = std.num.max(d.at(how, "Columns", 1728.0), 1.0).to_u64()
+    let h = d.dim(how, "Rows")
+    if h == 0 { h = d.dim(slot, "Height") }
+    if w > 60000 || h > 60000 || w * h > IMAGE_PIXELS * 8 { fail tool_core.error(TOO_BIG) }
+    let rows = drawing_raster.FaxRows { k: d.at(how, "K", 0.0), is_aligned: d.is_true(how, "EncodedByteAlign"), has_ends: d.is_true(how, "EndOfLine") }
+    let out = drawing_raster.fax_of_pdf(data, w, h, rows)
+    if !d.is_true(how, "BlackIs1") { for i in 0..out.len() { out[i] = 255 - out[i] } }
+    out
+}
+
+/// What can still be read of a stream that is cut off or has an error in it.
+fn inflate_damaged(data: [u8], cap: u64) -> Vec<u8> fails { tool_core.Error } {
+    let raw = data[std.num.min(2, data.len)..]
+    let low: u64 = 0
+    let high = std.num.min(cap, data.len * 1032 + 64)
+    let best: Vec<u8> = []
+    while low < high {
+        let size = low + (high - low + 1) / 2
+        let out: Vec<u8> = []
+        let done = try std.compress.deflate.inflate_prefix_into(raw, std.compress.deflate.Options { max_out: size, max_blocks: 1000000 }, 32768, mut out)
+        if done.is_ok() {
+            let had = out.len()
+            best = move out
+            if had < size { break }
+            low = size
+        } else { high = size - 1 }
+    }
+    if best.is_empty() { fail tool_core.error("Invalid or oversized compressed PDF stream.") }
+    best
 }
 
 fn Book.one_or_more(d: Book, slot: u64, key: str) -> Vec<u64> {

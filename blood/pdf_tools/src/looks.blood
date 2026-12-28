@@ -35,18 +35,30 @@ fn Book.color_at(d: Book, id: u64, key: str) -> Option<drawing.Color> {
 }
 
 /// Text in Helvetica, broken into lines. The lines start at the top left, with y counting down.
-struct SetText { lines: Vec<(f64, f64, str)>, height: f64, width: f64 }
+struct SetText {
+    lines: Vec<(f64, f64, str)>, height: f64, width: f64
+    /// The paragraphs with their places, when the text has letters that Helvetica doesn't have.
+    drawn: Vec<(f64, drawing_text.ParagraphLayout)> = []
+    align: u64 = 0
+}
 
-fn set_text(text: str, size: f64, wide: Option<f64>, align: u64) -> SetText fails { tool_core.Error } {
+/// Whether the fonts that every reader has can show this.
+fn is_plain_text(text: str) -> bool {
+    for c in text.chars() { if c >= 128 && code_pages.to_windows(c).is_none() { return false } }
+    true
+}
+
+fn Book.set_text(mut d: Book, text: str, size: f64, wide: Option<f64>, align: u64) -> SetText fails { tool_core.Error } {
     if text.len() > 32768 { fail tool_core.error(TOO_BIG) }
-    let out = SetText { lines: [], height: 0.0, width: 0.0 }
-    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let out = SetText { lines: [], height: 0.0, width: 0.0, align }
+    let is_plain = is_plain_text(text)
     let step = size * 1.15
     provide { drawing_fonts.FontFiles.Nothing } {
         for part in text.replace("\r\n","\n").replace("\r","\n").replace("\t","    ").split("\n") {
             let run = drawing_text.TextRun { text: part.clone(), style: drawing_text.TextStyle { size, kerning: false } }
-            let made = drawing_text.layout_paragraph(mut fonts, [run], drawing_text.ParagraphOptions { width: wide })
+            let made = drawing_text.layout_paragraph(mut d.pens, [run], drawing_text.ParagraphOptions { width: wide })
             if made.lines.is_empty() { out.height += step; continue }
+            let top = out.height
             for l in made.lines {
                 let free = if wide is .Some(w) { std.f64.max(w - l.width, 0.0) } else { 0.0 }
                 let x = if align == 1 { free / 2.0 } else if align == 2 { free } else { 0.0 }
@@ -55,9 +67,54 @@ fn set_text(text: str, size: f64, wide: Option<f64>, align: u64) -> SetText fail
                 out.width = std.f64.max(out.width, l.width)
                 out.height += step
             }
+            if !is_plain {
+                out.height = std.f64.max(out.height, top + made.height)
+                out.drawn.push((top, move made))
+            }
         }
     }
     out
+}
+
+/// Puts text on a drawing. Letters beyond Western Europe bring their font with them.
+fn Book.put_text_on(mut d: Book, form: u64, t: SetText, at: (f64, f64), wide: f64, size: f64, ink: drawing.Color, to: Matrix) -> str fails { tool_core.Error } {
+    d.helvetica(form)?
+    if t.drawn.is_empty() { return t.code(at.0, at.1, size, ink, to)? }
+    let ops: Vec<drawing.Op> = []
+    for (top, p) in t.drawn {
+        for i in 0..p.lines.len() {
+            let free = std.f64.max(wide - p.lines[i].width, 0.0)
+            let x = if t.align == 1 { free / 2.0 } else if t.align == 2 { free } else { 0.0 }
+            p.draw_lines(i, i + 1, drawing.Point.at(x, top), mut ops)
+        }
+    }
+    let painted: Vec<drawing.Op> = []
+    for op in ops {
+        let .Glyphs(run) = op else { painted.push(op.clone()); continue }
+        if run.glyphs.any({ g => g.id == 0 }) { fail tool_core.error("Text needs a font that can show this alphabet.") }
+        let own = run.clone()
+        own.color = ink
+        painted.push(.Glyphs(move own))
+    }
+    let (w, h) = (std.f64.max(std.f64.max(wide, t.width) + 2.0, 3.0), std.f64.max(t.height + size, 3.0))
+    let page = drawing.Page { width: w, height: h, ops: move painted }
+    let pictures = drawing.Pictures.new()
+    let file = provide { drawing_fonts.FontFiles.Nothing } {
+        drawing_text.pages_to_pdf(mut d.pens, [drawing.LaidOutPage { index: 0, label: "", page }], pictures, drawing_pdf.Info {}) catch { drawing_pdf.Error { message } => fail tool_core.error(message) }
+    }
+    let other = open_strictly(file)?
+    let code = other.contents(other.pages[0])?
+    let sheet = d.import(move other, [0])?[0]
+    let words = d.stream(move code)
+    d.put_name(words, "Type", "XObject")
+    d.put_name(words, "Subtype", "Form")
+    d.put_numbers(words, "BBox", [0.0, 0.0, w, h])
+    d.set(words, "Resources", d.get(sheet, "Resources"))
+    let resources = d.child(form, "Resources")?
+    let shown = d.child(resources, "XObject")?
+    d.set(shown, "Words", words)
+    // The page counts up from its lower edge, and the place is that of its upper left corner.
+    "q ${Matrix { d: -1.0, e: at.0, f: at.1 + h }.then(to)?.code()}/Words Do Q\n"
 }
 
 /// The text at a place, through a matrix from coordinates that count down.
@@ -160,19 +217,20 @@ fn Book.draw_mark(mut d: Book, id: u64, g: Geometry) fails { tool_core.Error } {
         for v in d.items(style, "D") { code.push("${decimal(std.f64.max(d.number(v, 0.0), 0.0))} ") }
         code.push("] 0 d ")
     }
+    let said: Option<(SetText, f64, f64, f64, f64, drawing.Color)> = .None
     if kind == "FreeText" {
         let look = read_text_look(d.text(id, "DA"))
         let size = if look.size > 0.0 { look.size } else { 12.0 }
         let view = g.top.box(box)
         let edge = d.color_at(id, "CoworkBorder")
         let pad = TEXT_PAD + if edge.is_some() { width } else { 0.0 }
-        let text = set_text(d.text(id, "Contents"), size, .Some(std.f64.max(view.w() - 2.0 * pad, size)), d.dim(id, "Q"))?
+        let text = d.set_text(d.text(id, "Contents"), size, .Some(std.f64.max(view.w() - 2.0 * pad, size)), d.dim(id, "Q"))?
         let need = std.f64.min(view.y0 + text.height + 2.0 * pad, std.f64.max(g.h, view.y1))
         if need > view.y1 { view = Box { x0: view.x0, y0: view.y0, x1: view.x1, y1: need } }
         box = g.pdf.box(view)
         if d.color_at(id, "C") is .Some(c) { code.push("${pdf_color(c)} rg ${rect_code(box, 0.0)}f ") }
         if edge is .Some(c) && width > 0.0 { code.push("${pdf_color(c)} RG ${rect_code(box, width / 2.0)}S ") }
-        code.push(text.code(view.x0 + pad, view.y0 + pad, size, look.ink, g.pdf)?)
+        said = .Some((move text, view.x0 + pad, view.y0 + pad, view.w() - 2.0 * pad, size, look.ink))
     } else {
         let ink = d.annotation_color(id)
         let fill = d.color_at(id, "IC")
@@ -209,9 +267,11 @@ fn Book.draw_mark(mut d: Book, id: u64, g: Geometry) fails { tool_core.Error } {
             }
         }
     }
-    code.push("Q\n")
     d.put_numbers(id, "Rect", box.rect())
-    let form = d.appearance(box.w(), box.h(), code)
+    let form = d.appearance(box.w(), box.h(), "")
+    if said is .Some((text, x, y, wide, size, ink)) { code.push(d.put_text_on(form, text, (x, y), wide, size, ink, g.pdf)?) }
+    code.push("Q\n")
+    d.objects[form].bytes = std.bytes.of_str(code)
     d.put_numbers(form, "BBox", box.rect())
     let resources = d.child(form, "Resources")?
     let states = d.child(resources, "ExtGState")?
@@ -220,7 +280,6 @@ fn Book.draw_mark(mut d: Book, id: u64, g: Geometry) fails { tool_core.Error } {
     d.put_num(state, "CA", shown)
     d.put_num(state, "ca", shown)
     d.set(states, "GS", state)
-    if kind == "FreeText" { d.helvetica(form)? }
     d.normal(id, form)
 }
 
@@ -266,7 +325,8 @@ fn Book.update_widget(mut d: Book, f: u64, id: u64) fails { tool_core.Error } {
     let b = d.rect(d.get(id, "Rect"))?
     check_size(b.w(), b.h())?
     let subtype = d.field_kind(f)?
-    let value = d.value(d.inherited(f, "V")?)
+    let chosen = d.field_values(f)
+    let value = if chosen.is_empty() { "" } else { chosen[0].clone() }
     if value.len() > 32768 { fail tool_core.error("This value is too long for a form.") }
     if subtype == "signature" { return }
     let mk = d.get(id, "MK")
@@ -310,35 +370,89 @@ fn Book.update_widget(mut d: Book, f: u64, id: u64) fails { tool_core.Error } {
         d.put_name(id, "AS", if value == on { on } else { "Off" })
         return
     }
-    let bits = d.number(d.inherited(f, "Ff")?, 0.0).to_i64()
+    let bits = d.field_flags(f)
+    let options = if subtype is "combo" | "list" | "list (multiple)" { d.choice_values(f)? } else { [] }
+    for (key, shown) in options { if key == value { value = shown.clone(); break } }
+    let form = d.appearance(w, h, "")
+    if subtype.starts_with("list") && !options.is_empty() {
+        let code = d.list_code(form, f, options, chosen, whole, line, look)?
+        d.objects[form].bytes = std.bytes.of_str("$base/Tx BMC q ${rect_code(whole, line)}W n\n${code}Q EMC\n")
+        d.turn_look(form, turn)
+        d.normal(id, form)
+        return
+    }
     let is_long = subtype == "text (multiline)"
     let caption = if subtype == "button" { let own = d.text(mk, "CA"); if own.is_empty() { d.text(f, "TU") } else { own } }
-        else if bits & 8192 != 0 { "*".repeat(value.char_count()) } else { value }
-    let align = if subtype == "button" { 1u64 } else {
-        let q = d.get(id, "Q")
-        if q != 0 { d.dim(id, "Q") } else { let own = d.inherited(f, "Q")?; std.f64.clamp(d.number(if own != 0 { own } else { d.get(d.form(), "Q") }, 0.0), 0.0, 2.0).to_u64() }
-    }
+        else if bits & SECRET != 0 { "*".repeat(value.char_count()) } else { value }
+    let align = if subtype == "button" { 1u64 } else { d.text_side(f, id) }
+    let cells = if subtype == "text" && bits & COMB != 0 && bits & SECRET == 0 { d.count_of(f, "MaxLen") } else { 0 }
     let pad = 2.0 + line
     let room = std.f64.max(w - 2.0 * pad, 4.0)
     let size = look.size
     if size <= 0.0 {
         size = std.f64.clamp(0.62 * h, 4.0, if is_long { 12.0 } else { 72.0 })
         for _ in 0..20 {
-            let tried = set_text(caption, size, if is_long { .Some(room) } else { .None }, 0)?
+            let tried = d.set_text(caption, size, if is_long { .Some(room) } else { .None }, 0)?
             if size <= 4.0 || if is_long { tried.height <= h - 2.0 * pad } else { tried.width <= room } { break }
             size = std.f64.max(if is_long { size * 0.9 } else { std.f64.min(size * room / tried.width, size * 0.98) }, 4.0)
         }
     }
     // One line stays one, also when it is wider than its field.
-    let text = set_text(if is_long { caption } else { caption.replace("\r"," ").replace("\n"," ") }, size, .Some(if is_long { room } else { 100000.0 }), if is_long { align } else { 0 })?
+    if cells > 0 && cells <= 1000 {
+        // One letter in each cell.
+        let cell = w / cells.to_f64()
+        let small = std.f64.min(size, cell * 1.3)
+        let count = std.num.min(caption.char_count(), cells)
+        let at = if align == 1 { (cells - count) / 2 } else if align == 2 { cells - count } else { 0 }
+        let code = ""
+        if !is_plain_text(caption) { fail tool_core.error("Text needs a font that can show this alphabet.") }
+        for c in caption.chars() {
+            if at >= cells { break }
+            let t = d.set_text(std.text.from_scalar(c), small, .None, 0)?
+            code.push(t.code((at.to_f64() + 0.5) * cell - t.width / 2.0, (h - small * 1.15) / 2.0, small, look.ink, Matrix { d: -1.0, f: h })?)
+            at += 1
+        }
+        d.helvetica(form)?
+        d.objects[form].bytes = std.bytes.of_str("$base/Tx BMC q ${rect_code(whole, line)}W n\n${code}Q EMC\n")
+        d.turn_look(form, turn)
+        d.normal(id, form)
+        return
+    }
+    // Some forms have boxes that are lower than their letters.
+    if !is_long && subtype != "button" { size = std.f64.min(size, std.f64.max(0.9 * (h - 2.0 * line), 2.0)) }
+    let text = d.set_text(if is_long { caption } else { caption.replace("\r"," ").replace("\n"," ") }, size, .Some(if is_long { room } else { 100000.0 }), if is_long { align } else { 0 })?
     let free = std.f64.max(room - text.width, 0.0)
     let x = pad + if is_long || align == 0 { 0.0 } else if align == 1 { free / 2.0 } else { free }
     let y = if is_long { pad } else { (h - size * 1.15) / 2.0 }
-    let words = text.code(x, y, size, look.ink, Matrix { d: -1.0, f: h })?
-    let form = d.appearance(w, h, "$base/Tx BMC q ${rect_code(whole, line)}W n\n${words}Q EMC\n")
-    d.helvetica(form)?
+    let words = d.put_text_on(form, text, (x, y), if is_long { room } else { 0.0 }, size, look.ink, Matrix { d: -1.0, f: h })?
+    d.objects[form].bytes = std.bytes.of_str("$base/Tx BMC q ${rect_code(whole, line)}W n\n${words}Q EMC\n")
     d.turn_look(form, turn)
     d.normal(id, form)
+}
+
+/// The rows of a list, from the first one in sight, with the chosen ones on a blue ground.
+fn Book.list_code(mut d: Book, form: u64, f: u64, options: [(str, str)], chosen: [str], whole: Box, line: f64, look: TextLook) -> str fails { tool_core.Error } {
+    let size = if look.size > 0.0 { look.size } else { 12.0 }
+    let step = size * 1.15
+    let rows = std.num.max(((whole.h() - 2.0 * line - 2.0) / step).to_u64(), 1)
+    let first = std.num.min(d.count_of(f, "TI"), options.len - std.num.min(options.len, 1))
+    for i in 0..options.len {
+        if !one_of(options[i].0, chosen) { continue }
+        if i < first || i >= first + rows { first = i }
+        break
+    }
+    d.put_int(f, "TI", first)
+    let out = ""
+    let said: Vec<str> = []
+    let y = line + 1.0
+    for i in first..std.num.min(first + rows, options.len) {
+        if one_of(options[i].0, chosen) { out.push("0.6 0.757 0.855 rg ${rect_code(Box { x0: line, y0: whole.h() - y - step, x1: whole.x1 - line, y1: whole.h() - y }, 0.0)}f ") }
+        said.push(options[i].1.replace("\r", " ").replace("\n", " "))
+        y += step
+    }
+    let text = d.set_text(std.text.join(said, "\n"), size, .None, 0)?
+    out.push(d.put_text_on(form, text, (line + 2.0, line + 1.0), 0.0, size, look.ink, Matrix { d: -1.0, f: whole.h() })?)
+    out
 }
 
 /// Turns the drawing of a field against the clock, for a page that is shown turned.

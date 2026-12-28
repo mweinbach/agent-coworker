@@ -29,6 +29,7 @@
 /// countries aren't in the file. Shapes that lie on a chart are drawn by `slide_layout`, for slides and sheets.
 ///
 /// Different from Rust on purpose. There, workbooks and presentations have a drawer each, and here is the better part of both:
+/// - A chart whose title has no text of its own and whose only series has no name says "Chart Title", as Excel does.
 /// - Axes of dates have their days in their distances, and count in months and years. Those in a file from a Mac start in 1904.
 /// - Axes end where Excel ends them, may be reversed or logarithmic, cross where the file says, and say their unit, such as
 ///   "Millions". Their labels are on the side of the smaller numbers.

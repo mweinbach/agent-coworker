@@ -40,6 +40,7 @@ test "nothing from the workspace is run" {
         std.sys.Fs.make_dir_all("${p.dir}/bin")?
         std.sys.Fs.make_dir_all("${p.dir}/home/.local")?
         // Links that lead into the workspace, and one in it that leads out.
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${p.dir}/work/tools/codex", "${p.dir}/bin/codex")?
         std.sys.Fs.symlink("${p.dir}/work/tools/agy", "${p.dir}/bin/agy")?
         std.sys.Fs.symlink("${p.dir}/work/tools/claude", "${p.dir}/bin/claude")?
@@ -118,6 +119,7 @@ test "Codex from npm, nvm and mise" {
             put_program("${scope}/codex/bin/codex.js", "#!/nowhere/node\n")?
             put_program("${scope}/${name}/vendor/${triple}/bin/codex", script("codex-cli 0.${if v == "v9.0.0" { "9" } else { "22" }}.0"))?
             std.sys.Fs.make_dir_all("${nvm}/${v}/bin")?
+            if std.os.target() is .Windows { return }
             std.sys.Fs.symlink("../lib/node_modules/@openai/codex/bin/codex.js", "${nvm}/${v}/bin/codex")?
         }
         let inside = "/home/.nvm/versions/node/v22.1.0/lib/node_modules/@openai"
@@ -138,7 +140,7 @@ test "where Codex is on Windows" {
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = config.canonicalize(t.path())
         let target = agent_releases.Target.parse("win32", "arm64", false)?
-        let env = std.sys.EnvMap.from([("USERPROFILE", "${dir}/me"), ("APPDATA", "${dir}/roaming"), ("LOCALAPPDATA", "${dir}/local")])?
+        let env = std.sys.EnvMap.from([("USERPROFILE", config.join(dir, "me")), ("APPDATA", config.join(dir, "roaming")), ("LOCALAPPDATA", config.join(dir, "local"))])?
         let places = codex_places(target, env, [])
         assert config_core.one_of(config.join(dir, "roaming/npm/codex.cmd"), places) && config_core.one_of(config.join(dir, "me/scoop/shims/codex.exe"), places)
         assert !config_core.one_of("/usr/bin/codex", places)

@@ -47,7 +47,7 @@ pub struct ReadRequest {
 }
 
 /// Whether two names are the same file on a computer that doesn't tell apart upper and lower case.
-priv fn is_same_name(a: str, b: str) -> bool { std.text.lower(std.path.normalize(a)) == std.text.lower(std.path.normalize(b)) }
+priv fn is_same_name(a: str, b: str) -> bool { std.text.lower(host_path.normalize(a)) == std.text.lower(host_path.normalize(b)) }
 
 priv fn given(text: Option<str>) -> Option<str> {
     let .Some(raw) = text else { return .None }

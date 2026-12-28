@@ -343,6 +343,19 @@ test "files of Word 6 keep their formatting and code page" {
     assert made.text("word/numbering.xml").contains("<w:lvlText w:val=\"*\"/>")
 }
 
+test "files of Word 95 can have two bytes for each character" {
+    let bytes = word_6_of([
+        EarlyPara { text: b"H\0i\0 \0t\0h\0e\0r\0e\0\r\0".to_vec(), para: [5, 1], chars: [85, 1] },
+        // Some characters have a byte that says nothing beside their own.
+        EarlyPara { text: b"\x92\x10s\0\r\x35\r\0".to_vec() },
+        EarlyPara { text: b"e\0n\0d\0\r\0".to_vec() },
+    ], 2)?
+    let xml = converted(bytes)?.body()
+    assert missing(xml, ["Hi there", "<w:jc w:val=\"center\"/>", "<w:b/>", "’s5", "end"]) == NO_NOTES
+    assert plain_text(bytes)? == "Hi there\n’s5\nend\n"
+    assert of_page([0x838au16, 0x41], 932) == "リA"
+}
+
 test "text in a cell that is one with its left one stays" {
     let doc = new_doc()
     doc.row(["a", "b", "", "in the merged", "", "c"], cells([0, 1000, 2000, 3000, 4000, 5000, 6000], [0, 2, 1, 1, 1, 0]))

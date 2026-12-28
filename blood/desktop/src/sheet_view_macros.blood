@@ -201,7 +201,7 @@ priv fn SheetView.packed(mut v: SheetView) -> Option<Vec<u8>> {
     .Some(bytes)
 }
 
-fn SheetView.file_name(v: SheetView) -> str { std.path.file_name(v.path) ?? v.path.clone() }
+fn SheetView.file_name(v: SheetView) -> str { host_path.file_name(v.path) ?? v.path.clone() }
 
 /// Why no macro can be started in this file.
 fn SheetView.cannot_run(v: SheetView) -> str {

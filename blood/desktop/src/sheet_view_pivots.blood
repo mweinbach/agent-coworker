@@ -599,12 +599,12 @@ priv fn State.submit_pivot(mut s: State) needs { drawing_fonts.FontFiles } {
 }
 
 /// Reads the data of the pivot table again from another file, which the user chooses when no path is given.
-fn State.refresh_from_file(mut s: State, path: str, source: str) needs { ui.desktop.Host, std.sys.Fs, drawing_fonts.FontFiles } {
+fn State.refresh_from_file(mut s: State, path: str, source: str) needs { ui_desktop.Host, std.sys.Fs, drawing_fonts.FontFiles } {
     let .Some(i) = s.sheet.pivot() else { return }
     let chosen = path.clone()
     if chosen == "" {
-        let opts = ui.desktop.OpenFileOptions { title: .Some("Choose the file with the data of ${s.sheet.page().pivots[i].name}"), can_choose_files: true, allows_multiple: false, directory: .Some(std.path.parent(s.sheet.path) ?? s.root.clone()) }
-        let .Ok(answer) = try ui.desktop.open_files(opts) else { s.sheet.notice = "Could not choose a file."; return }
+        let opts = ui_desktop.OpenFileOptions { title: .Some("Choose the file with the data of ${s.sheet.page().pivots[i].name}"), can_choose_files: true, allows_multiple: false, directory: .Some(host_path.parent(s.sheet.path) ?? s.root.clone()) }
+        let .Ok(answer) = try ui_desktop.open_files(opts) else { s.sheet.notice = "Could not choose a file."; return }
         let .Some(paths) = move answer else { return }
         if paths.is_empty() { return }
         chosen = paths[0].clone()
@@ -614,11 +614,11 @@ fn State.refresh_from_file(mut s: State, path: str, source: str) needs { ui.desk
 
 /// Gives the rows of a file to the pivot table in use.
 fn State.read_pivot_rows(mut s: State, path: str, source: str) needs { std.sys.Fs, drawing_fonts.FontFiles } {
-    let name = std.path.file_name(path) ?? path.clone()
+    let name = host_path.file_name(path) ?? path.clone()
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { s.sheet.notice = "$name could not be read."; return } }
     if !is_sheet_path(path) || bytes.len() > MAX_SHEET_FILE { s.sheet.notice = "Choose a workbook or a CSV file of up to 100 MB."; return }
     // The engine reads new workbooks and text files. Others become a new workbook first.
-    if (std.path.extension(path) ?? "").lower() is "xls" | "xlt" | "xlsb" | "ods" | "ots" | "fods" {
+    if (host_path.extension(path) ?? "").lower() is "xls" | "xlt" | "xlsb" | "ods" | "ots" | "fods" {
         let fonts = sheet_fonts([])
         bytes = try { let book = open_sheet_file(path,move bytes,s.sheet.clock,mut fonts)?; book.save()? } catch { FileError { .. } | workbooks.Error { .. } => { s.sheet.notice = "$name could not be read."; return } }
     }
@@ -661,7 +661,7 @@ fn pivot_panel(s: State, mut v: ui.View<Msg>, p: Paint, narrow: bool) {
             .File => {
                 pivot_header(mut v,p,"Refresh from file")
                 pivot_body(mut v) { mut v =>
-                    source_field(g,mut v,p,"Sheet or cells with the data in ${std.path.file_name(g.pivots.file) ?? ""}","Sheet1")
+                    source_field(g,mut v,p,"Sheet or cells with the data in ${host_path.file_name(g.pivots.file) ?? ""}","Sheet1")
                     submit_row(mut v,p,"Refresh")
                 }
             }

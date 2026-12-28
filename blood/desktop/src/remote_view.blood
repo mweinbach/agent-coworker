@@ -37,12 +37,12 @@ fn remote_page(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn bridge(s: State, mut v: ui.View<Msg>, p: Paint) {
     let a = s.remote
     let on = a.host != ""
-    section_header(mut v,p,"header","Workspace bridge","Expose a single workspace to your phone while the desktop runs.",0.0) { mut v =>
+    section_header(mut v,p,"header","Project bridge","Expose a single project to your phone while the desktop runs.",0.0) { mut v =>
         if on { badge(mut v,p,"state","Running",.Good) } else if s.link == .Offline { badge(mut v,p,"state","Unavailable",.Warning) } else { badge(mut v,p,"state","Idle") }
     }
     let none = s.root == ""
-    setting(mut v,p,"workspace",Setting { title: if none { "No workspace selected" } else { s.workspace_label() }, first: true,
-        about: if none { "Select or add a workspace before starting the mobile bridge." } else { s.root.clone() } }) { mut v => nothing(mut v) }
+    setting(mut v,p,"workspace",Setting { title: if none { "No project selected" } else { s.workspace_label() }, first: true,
+        about: if none { "Select or add a project before starting the mobile bridge." } else { s.root.clone() } }) { mut v => nothing(mut v) }
     if on {
         let kind = if a.host == "127.0.0.1" { "This computer only" } else if client.Relay.matches(s.phone_relay,a.host) { "OpenTunnel relay" } else { "Private network" }
         setting(mut v,p,"endpoint",Setting { title: "Endpoint", about: if a.port == 0 { a.host.clone() } else { "${a.host}:${a.port}" } }) { mut v => badge(mut v,p,"kind",kind) }
@@ -94,7 +94,7 @@ priv fn trusted_phones(s: State, mut v: ui.View<Msg>, p: Paint) {
     let a = s.remote
     let free = s.link == .Open && !a.busy && a.request.is_none()
     let n = a.devices.len()
-    section_header(mut v,p,"header","Trusted devices","Trust is scoped to this workspace. Revoked phones lose access immediately.",0.0) { mut v => nothing(mut v) }
+    section_header(mut v,p,"header","Trusted devices","Trust is scoped to this project. Revoked phones lose access immediately.",0.0) { mut v => nothing(mut v) }
     if a.host != "" {
         v.row("all",ui.Box { gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
             press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,free,.Remote(.Refresh),.Small)

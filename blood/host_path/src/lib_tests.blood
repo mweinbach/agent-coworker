@@ -1,0 +1,20 @@
+namespace host_path
+
+test "a path has one root and the names below it" {
+    let (path, top) = if std.os.target() is .Windows { (r"C:\Users\Ada Moss\a.b\notes", r"C:\") } else { ("/Users/Ada Moss/a.b/notes", "/") }
+    assert root(path) == top
+    assert names(path) == ["Users", "Ada Moss", "a.b", "notes"]
+    let at = top.clone()
+    for name in names(path) { at = join(at, name) }
+    assert at == path
+    assert names(top).is_empty() && root(top) == top && root("notes") == ""
+    assert (try extension(path)).is_err()
+    assert relative_link(top, path) == "Users/Ada Moss/a.b/notes"
+}
+
+test "a network folder keeps its server and share together" {
+    if !(std.os.target() is .Windows) { return }
+    assert root(r"\\files\team\Q3\plan.docx") == r"\\files\team\"
+    assert names(r"\\files\team\Q3\plan.docx") == ["Q3", "plan.docx"]
+    assert same(r"C:\Work\A.txt", r"c:\work\a.TXT")
+}

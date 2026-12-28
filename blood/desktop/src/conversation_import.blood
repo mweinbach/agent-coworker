@@ -79,11 +79,12 @@ priv fn ConversationImport.edit(mut i: ConversationImport) {
 // Empty or truncated paths must not turn into implicit scans of a login profile.
 // Only the sidecar can resolve symlinks and check private subtrees.
 priv fn State.import_path(s: State, raw: str) -> Option<str> {
-    if raw.is_empty() || raw.len() > 4096 || raw.trim() != raw || raw.contains("\\") || raw.contains("://") { return .None }
+    if raw.is_empty() || raw.len() > 4096 || raw.trim() != raw || (raw.contains("\\") && !(std.os.target() is .Windows)) || raw.contains("://") { return .None }
     if !import_single_line(raw) { return .None }
-    let parts = raw.splitn("/",50)
+    let parts = std.text.replace(raw,"\\","/").splitn("/",50)
     if parts.len() > 49 || parts.any(|part| part is "." | "..") { return .None }
-    let path = if std.path.is_abs(raw) { raw.clone() } else { std.path.join(s.root,raw) }
+    let path = if host_path.is_abs(raw) { raw.clone() } else { host_path.join(s.root,raw) }
+    if std.os.target() is .Windows { path = host_path.normalize(path) }
     if !allowed(s.root,path) || path == s.root || allowed(s.home,path) { return .None }
     .Some(path)
 }

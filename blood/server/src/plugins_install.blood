@@ -16,12 +16,13 @@ fn PluginInput.read(dir: str) -> PluginInput needs { ExtensionIo } fails { proto
     let m = extension_json(dir,manifest)?
     let name = ext_string(m,"name") ?? fail extension_error("Plugin manifest must include a name.")
     if !interactive_tools.is_valid_skill_slug(name) { fail extension_error("Invalid plugin name.") }
-    let convert = manifest.ends_with(".claude-plugin/plugin.json")
+    let key = extension_key(dir,manifest)
+    let convert = key == ".claude-plugin/plugin.json"
     let desc = ext_string(m,"description")
     if !convert && desc.is_none() { fail extension_error("A plugin description is required.") }
     let look = loose.member(m,"interface") ?? .Null
     PluginInput {
-        root: dir.clone(), id: name.clone(), manifest: manifest[(dir.len()+1)..].clone(), description: desc ?? name.clone(),
+        root: dir.clone(), id: name.clone(), manifest: key, description: desc ?? name.clone(),
         display_name: ext_string(look,"displayName") ?? name.clone(), conversion: convert,
     }
 }
@@ -38,7 +39,7 @@ fn Extensions.plugin_preview(x: Extensions, input: str, target: protocol.Install
     for dir in dirs {
         let item = PluginInput.read(dir) catch { protocol.Fault { .. } => { warnings.push("Discarded an invalid plugin manifest."); continue } }
         if !seen.insert(item.id.clone()) { fail extension_error("More than one plugin uses this name.") }
-        let rel = if root == dir { "." } else { dir[(root.len()+1)..].clone() }
+        let rel = if root == dir { "." } else { extension_key(root,dir) }
         let c = protocol.PluginInstallCandidate {
             plugin_id: item.id.clone(), display_name: item.display_name.clone(), description: item.description.clone(), relative_root_path: rel,
             conflicts_with_plugin_id: .None, conflicts_with_scope: .None, would_be_primary: true, diagnostics: [],
@@ -140,7 +141,7 @@ priv fn Extensions.install_plugin(x: Extensions, item: PluginInput, target: prot
         ("sourceHash",loose.text(hash)), ("installSource",if remember && x.copy.is_none() { loose.text(item.root) } else { .Null }),
     ]
     if x.copy is .Some(c) && remember {
-        let origin = c.origin(if item.root == c.root { "" } else { item.root[(c.root.len()+1)..].clone() },hash)
+        let origin = c.origin(if item.root == c.root { "" } else { extension_key(c.root,item.root) },hash)
         let address = origin.url.clone() ?? ""
         fields.push(("source",std.json.Value.parse(wire.encode<protocol.SkillOrigin>(origin)) catch { _ => fail harness.busy() }))
         for market in x.market_keys()? {
@@ -151,7 +152,7 @@ priv fn Extensions.install_plugin(x: Extensions, item: PluginInput, target: prot
         }
     }
     let record = loose.object(fields)
-    tree.put_text(config.join(manifest_dir,"install.json"),record.encode())
+    tree.put_text("$manifest_dir/install.json",record.encode())
     tree.publish(base,id,overwrite)?
 }
 

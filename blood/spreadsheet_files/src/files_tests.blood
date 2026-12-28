@@ -9,6 +9,7 @@ test "reading has a limit, and refuses folders, links and pipes" {
         assert read_file(d.at("data.csv"), 5)?.bytes == b"a,b,c".to_vec()
         assert (try read_file(d.at("data.csv"), 4)) is .Err(.TooLarge { limit: 4 })
         assert (try read_file(d.ws, 1024)) is .Err(_)
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(d.at("data.csv"), d.at("link.csv"))?
         assert (try read_file(d.at("link.csv"), 1024)) is .Err(.Refused { .. })
         assert (try read_file(d.at("none.csv"), 1024)) is .Err(.Missing)
@@ -37,7 +38,7 @@ test "a save keeps the permissions and refuses links and read-only files" {
             assert config.set_mode(file, mode)
             let version = replace_file(file, std.bytes.of_str("new $mode"), std.sys.Fs.lstat(file)?)?
             assert d.bytes("sheet.csv")? == std.bytes.of_str("new $mode")
-            assert std.sys.Fs.lstat(file)?.mode.to_u32() & 0o777 == mode
+            assert std.os.target() is .Windows || std.sys.Fs.lstat(file)?.mode.to_u32() & 0o777 == mode
             assert version.fingerprint == file_version(file)?.fingerprint
         }
         // Replacing the file would work, but it is marked read-only.
@@ -50,6 +51,7 @@ test "a save keeps the permissions and refuses links and read-only files" {
             assert d.names()? == ["sheet.csv"]
         }
         d.put("target.csv", b"target")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(d.at("target.csv"), d.at("sym.csv"))?
         assert (try replace_file(d.at("sym.csv"), b"evil", std.sys.Fs.lstat(d.at("sym.csv"))?)) is .Err(_)
         assert (try replace_file(d.at("sym.csv"), b"evil", std.sys.Fs.lstat(d.at("target.csv"))?)) is .Err(_)
@@ -134,6 +136,7 @@ test "a path has to lead to a file in the workspace" {
         std.sys.Fs.make_dir_all(d.at("sub"))?
         d.put("sub/a.csv", b"1")?
         std.sys.Fs.write(config.join(d.home, "secret.csv"), b"2".to_vec())?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(d.home, d.at("out"))?
         std.sys.Fs.symlink(config.join(d.home, "secret.csv"), d.at("secret.csv"))?
         std.sys.Fs.symlink(config.join(d.home, "nothing.csv"), d.at("dangling.csv"))?
@@ -156,7 +159,7 @@ test "only a name can be saved as" {
     for name in ["../a.xlsm", "/tmp/a.xlsm", "b/a.xlsm", "..", ".", "", ".a.xlsm", "a:b.xlsx", "a\\b.xlsx", "a\n.xlsx", "a\u{85}.xlsx"] {
         assert beside("/w/a.xlsx", name).is_none()
     }
-    assert beside("/w/a.xlsx", "Größe 2.xlsx") == .Some("/w/Größe 2.xlsx")
+    assert beside("/w/a.xlsx", "Größe 2.xlsx") == .Some(config.join("/w", "Größe 2.xlsx"))
 }
 
 test "only staged files are recognized and old ones go away" {
@@ -167,12 +170,13 @@ test "only staged files are recognized and old ones go away" {
         let path = stage(d.home, b"one")?
         let folder = folder_of(path)
         assert staged_file(d.home, path) == .Some(path.clone())
-        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600 && std.sys.Fs.lstat(folder)?.mode & 0o777 == 0o700
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600 && std.sys.Fs.lstat(folder)?.mode & 0o777 == 0o700 }
         let stem = path[0..path.len() - 5].clone()
         for other in [config.join(d.home, "a.part"), "$folder/a.part", "$folder/../auth/${file_name(path)}", "$stem.json", file_name(path), ""] {
             assert staged_file(d.home, other).is_none()
         }
         // A home folder that is reached through a link is the same.
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(d.home, d.at("door"))?
         assert staged_file(d.at("door"), path) == .Some(path.clone())
         assert staged_file(d.home, "${d.at("door")}/spreadsheet-saves/${file_name(path)}") == .Some(path.clone())

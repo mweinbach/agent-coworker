@@ -5,6 +5,11 @@ const PICTURE_SHAPE: u16 = 75
 /// The link that a click on a shape follows, and the words about it.
 const CLICK: u16 = 0x382
 const CLICK_TIP: u16 = 0x38D
+/// Settings of the text of a shape. One of them says that Excel chooses the margins.
+const TEXT_FLAGS: u16 = 0xBF
+/// The margins that Excel writes into a new workbook when it chose them itself.
+const NARROW_SIDE: i32 = 27432
+const NARROW_TOP: i32 = 22860
 /// The largest XML that can be read again. No drawing of a real workbook comes near.
 const MAX_DRAWING: u64 = 256 << 20
 
@@ -381,6 +386,17 @@ fn Canvas.click(c: Canvas, shape: slide_older.Shape, mut sketch: Sketch) -> Opti
 /// How far the text is from an edge of its shape.
 fn inset(look: slide_older.Look, id: u16, usual: i32) -> i32 { std.num.clamp(look.int(id) ?? usual, 0, 9525000) }
 
+/// How far the text is from each edge. Where Excel chooses that itself, it leaves very little, and nothing where the text just ends.
+fn insets(look: slide_older.Look, align: str, anchor: str) -> str {
+    if look.flag(TEXT_FLAGS, 3) == .Some(true) {
+        let right = if align == "l" { 0 } else { NARROW_SIDE }
+        let bottom = if anchor == "t" { 0 } else { NARROW_TOP }
+        return "lIns=\"$NARROW_SIDE\" tIns=\"$NARROW_TOP\" rIns=\"$right\" bIns=\"$bottom\""
+    }
+    let sides = "lIns=\"${inset(look, slide_older.TEXT_LEFT, 91440)}\" tIns=\"${inset(look, slide_older.TEXT_TOP, 45720)}\""
+    "$sides rIns=\"${inset(look, slide_older.TEXT_RIGHT, 91440)}\" bIns=\"${inset(look, slide_older.TEXT_BOTTOM, 45720)}\""
+}
+
 fn Canvas.text_body(c: Canvas, text: ShapeText, look: slide_older.Look, has_limits: bool, mut out: std.bytes.Bytes) {
     let anchor = match text.flags >> 4 & 7 {
         2 => "ctr"
@@ -405,8 +421,7 @@ fn Canvas.text_body(c: Canvas, text: ShapeText, look: slide_older.Look, has_limi
         _ => "horz"
     }
     let wrap = if look.get(slide_older.WRAP) == .Some(2) { "none" } else { "square" }
-    out.push_str("<xdr:txBody><a:bodyPr vertOverflow=\"clip\" vert=\"$turn\" wrap=\"$wrap\" lIns=\"${inset(look, slide_older.TEXT_LEFT, 91440)}\" tIns=\"${inset(look, slide_older.TEXT_TOP, 45720)}\"")
-    out.push_str(" rIns=\"${inset(look, slide_older.TEXT_RIGHT, 91440)}\" bIns=\"${inset(look, slide_older.TEXT_BOTTOM, 45720)}\" anchor=\"$anchor\"/><a:lstStyle/>")
+    out.push_str("<xdr:txBody><a:bodyPr vertOverflow=\"clip\" vert=\"$turn\" wrap=\"$wrap\" ${insets(look, align, anchor)} anchor=\"$anchor\"/><a:lstStyle/>")
     let start = "<a:p><a:pPr algn=\"$align\"/>"
     out.push_str(start)
     for piece in text.pieces() {

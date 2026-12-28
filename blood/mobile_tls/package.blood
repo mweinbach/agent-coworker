@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Env]
     deps: [
+        Dep { name: "host_path" }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", caps: [.Fs] }
         Dep { name: "tls.io", caps: [.Fs, .Net] }

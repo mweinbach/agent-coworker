@@ -45,7 +45,7 @@ pub fn folder_key_for_workspace(cwd: str, default_chats_dir: str) -> str needs {
     // Node ignores trailing separators and treats the filesystem root as having no basename.
     let stop = cwd.len()
     while stop > 0 && std.path.is_sep_in(std.path.host_flavor(), cwd.byte(stop - 1)) { stop -= 1 }
-    let base = std.path.file_name(cwd[0..stop]) catch { NotFound => "workspace" }
+    let base = host_path.file_name(cwd[0..stop]) catch { NotFound => "workspace" }
     let label = if base.is_empty() || (windows && base.len() == 2 && base.ends_with(":")) { "workspace" } else { base.trim() }
     let path = if cwd.trim().is_empty() { "" } else { config.absolute(cwd.trim()) }
     let canonical = if windows { std.text.lower(path) } else { path }
@@ -96,7 +96,7 @@ pub fn AdvancedMemoryStore.readable_scope_dirs(store: AdvancedMemoryStore) -> Ve
     out
 }
 
-fn folder_name(dir: str) -> str { std.path.file_name(dir) catch { NotFound => dir.clone() } }
+fn folder_name(dir: str) -> str { host_path.file_name(dir) catch { NotFound => dir.clone() } }
 
 /// The ECMAScript trim set agrees with Unicode White_Space except for BOM and NEL.
 priv fn letter_or_digit(b: u8) -> bool {

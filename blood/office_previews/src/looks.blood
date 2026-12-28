@@ -58,6 +58,11 @@ fn StyleLists.read(mut lists: StyleLists, text: str) fails { office_files.Error 
         if event != .Start && event != .Empty { continue }
         let is_empty = event == .Empty
         match r.local() {
+            // The version for all programs follows.
+            "Choice" if !is_empty => {
+                let depth = r.depth()
+                while r.depth() >= depth { if r.next()? == .Done { break } }
+            }
             "numFmts" if !is_empty => list = .Formats
             "fonts" if !is_empty => list = .Fonts
             "fills" if !is_empty => list = .Fills

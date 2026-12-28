@@ -357,8 +357,10 @@ fn code_path(code: str) -> str {
     if token.is_empty() || token.len() > 260 || token.starts_with("-") || token.contains("://") { return "" }
     if is_spaced_file(token.to_owned()) && project_attachment(token.to_owned()) { return token.to_owned() }
     for b in std.bytes.of_str(token) { if b <= 32 { return "" } }
+    let path = token.to_owned()
+    if std.os.target() is .Windows { path = path.replace("\\","/") }
     // A line and a column can follow.
-    let path = without_line(token.to_owned())
+    path = without_line(path)
     if path.starts_with("./") { path = path[2..].clone() }
     let known = file_extension(path) is "rs" | "ts" | "tsx" | "js" | "jsx" | "json" | "toml" | "md" | "mdx" | "py" | "go" | "css" | "html" | "yml" | "yaml" | "sh" | "sql" | "blood"
     if (known || is_office_file(path) || path.contains("/")) && project_attachment(path) { path } else { "" }

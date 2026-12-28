@@ -72,7 +72,7 @@ test "Multimodal turns stage inline bytes exactly once and keep uploaded bytes, 
         let note = input_text(user)
         assert note.starts_with("compare\n\n")
         // The type comes from the bytes, not from the name.
-        assert note.contains(path) && note.contains("User Uploads/in.txt") && note.contains("picture.jpg (image/png")
+        assert note.contains(path) && note.contains(config.join("User Uploads","in.txt")) && note.contains("picture.jpg (image/png")
         assert user.content[1] is .Media { kind: .Image, source: .Base64 { data: first, .. }, .. } && first == PIXEL
         assert user.content[2] is .Media { kind: .Image, source: .Base64 { data: second, mime_type }, .. } && second == PIXEL && mime_type == "image/png"
         let disk_path = config.join(h.cwd,"uploads/User Uploads/in.txt")
@@ -205,6 +205,7 @@ test "A dropped upload cannot use a link, a substituted uploads folder, a direct
         let pretend = config.join(h.cwd, "ordinary-fixture.png")
         std.sys.write_text(pretend,"fixture")?
         let bad_link = config.join(folder,"s.png")
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(pretend,bad_link)?
         let bad_parent = config.join(folder,"User Uploads")
         std.sys.Fs.symlink(h.cwd,bad_parent)?

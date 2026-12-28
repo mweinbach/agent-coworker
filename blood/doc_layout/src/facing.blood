@@ -57,7 +57,7 @@ fn facing_of(x: office_files.Xml, object: doc_files.Object, anchor: doc_files.An
     let is_even = is_even_page(number)
     let out = Facing { anchor: anchor.clone(), is_sided: false }
     let words: [str; 4] = ["", "", "", ""]
-    if old_shape(x, object.node) is .Some(shape) {
+    if doc_files.old_frame(x, object.node) is .Some(shape) {
         let style = x.attr(shape, "style") ?? ""
         words = [
             css_value(style, "mso-position-horizontal-relative") ?? "", css_value(style, "mso-position-horizontal") ?? "",
@@ -98,7 +98,7 @@ fn facing_table(x: office_files.Xml, t: doc_files.Table, anchor: doc_files.Ancho
 /// Whether a picture that is anchored in a cell has its place on the page, and not in the cell. Word 2013 and later never do that.
 fn Env.leaves_cell(env: Env, object: doc_files.Object) -> bool {
     if !env.styles.can_leave_cells { return false }
-    if old_shape(env.x, object.node) is .Some(shape) { return is_off(env.x.attr(shape, "o:allowincell") ?? "") }
+    if doc_files.old_frame(env.x, object.node) is .Some(shape) { return is_off(env.x.attr(shape, "o:allowincell") ?? "") }
     if env.x.child(object.node, "wp:anchor") is .Some(frame) { is_off(env.x.attr(frame, "layoutInCell") ?? "") } else { false }
 }
 

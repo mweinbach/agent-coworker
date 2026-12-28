@@ -104,8 +104,8 @@ test "the welcome and skip dialogs use real pointer controls, ignore clicks unde
         let footer = ui_modal.child("footer")
         let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
         let tree = accessibility_tree(scene)
-        assert tree.contains("Welcome to Cowork") && tree.contains("Get started") && tree.contains("Choose a workspace")
-        assert !tree.contains("Absolute folder path") && !tree.contains("Attach workspace files")
+        assert tree.contains("Welcome to Cowork") && tree.contains("Get started") && tree.contains("Choose a folder")
+        assert !tree.contains("Absolute folder path") && !tree.contains("Attach project files")
         assert !tree.contains("New chat") && !tree.contains("Send ↑") && !tree.contains("Back to chat")
         let .Some(rect) = scene.rect_of(ui_modal) else { assert false; return }
         assert rect.w <= 520.0 && rect.h <= 648.0 && rect.x >= 0.0 && rect.y >= 0.0
@@ -154,6 +154,8 @@ test "setup handles native shortcuts before opening a window on disk" {
     win.invalidate()
     let _ = win.step_with(s,mut host,ui.OutlineText {},draw)
     win.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw,on_scene)
+    assert s.root == "" && s.effects.any(|e| e is .OpenTyped { path: "/Example/Chosen folder", make: false })
+    s.act(.Workspace("/Example/Chosen folder"))
     assert !s.choosing_first_project && s.root == "/Example/Chosen folder" && s.screen == .Onboarding
     assert s.setup.step == 1 && !s.setup_can_continue() && s.reconnect
 }

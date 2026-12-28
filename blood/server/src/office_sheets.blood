@@ -161,8 +161,8 @@ priv fn prepared_sheet(ctx: tool_core.Context, pending: str, size: u64) -> Vec<u
 } fails { protocol.SpreadsheetPatchError } {
     let folder = config.join(ctx.cowork_home,"spreadsheet-saves")
     let denied = sheet_error(.OutsideWorkspace,OFFICE_OUTSIDE)
-    if (std.path.parent(pending) ?? "") != folder || config.has_link(pending) { fail denied }
-    let prepared = std.path.file_name(pending) catch { NotFound => fail denied }
+    if (host_path.parent(pending) ?? "") != folder || config.has_link(pending) { fail denied }
+    let prepared = host_path.file_name(pending) catch { NotFound => fail denied }
     if !prepared.ends_with(".part") || (try std.Uuid.parse(prepared[0..prepared.len() - 5])).is_err() { fail denied }
     let st = std.sys.Fs.lstat(pending) catch { _ => fail sheet_error(.ParseError,"The prepared file does not exist.") }
     if st.kind != .File || st.nlink != 1 || st.len != size { fail denied }
@@ -177,7 +177,7 @@ priv fn prepared_sheet(ctx: tool_core.Context, pending: str, size: u64) -> Vec<u
 priv fn patch_bytes(ctx: tool_core.Context, p: protocol.SpreadsheetPatchParams, path: str, bytes: Vec<u8>) -> Vec<u8> needs {
     harness.Disk, OfficeIo
 } fails { protocol.SpreadsheetPatchError } {
-    let name = std.path.file_name(path) catch { NotFound => fail sheet_error(.ParseError,"Missing filename.") }
+    let name = host_path.file_name(path) catch { NotFound => fail sheet_error(.ParseError,"Missing filename.") }
     let by_person = p.user_override == .Some(true)
     if !by_person && (p.operations[0] is .Restore { .. } || p.operations[0] is .Replace { .. }) { allow_sheet_restore(bytes,name)? }
     let write = sheet_error(.WriteError,OFFICE_WRITE)

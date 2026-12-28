@@ -25,21 +25,23 @@ fn dialog_answer(mut v: ui.View<Msg>, p: Paint, label: str, tone: Tone, enabled:
 }
 
 /// A field for the form text `name`.
-fn form_field(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, width: f32) {
+fn form_field(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, width: f32, enter: Option<Msg> = .None) {
     let value = s.pages.text(name)
     v.col(name,ui.Box { w: if width > 0.0 { .Fixed { pt: width } } else { .Fill }, h: .Fixed { pt: 32.0 } }) { mut v =>
         let spec = field_style(mut v,p,value == "")
         v.field("text",label,value,spec) { move value => .Set(.Type { name: name.clone(), value: move value }) }
+        if enter is .Some(msg) { v.on_key(.Enter,ui.Mods {},msg.clone()) }
     }
 }
 
-/// A field for a key or password, with an eye that shows it.
-fn secret_field(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, width: f32) {
+/// A field for a key or password, with an eye that shows it. `enter` is what the Enter key does once something is typed.
+fn secret_field(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, width: f32, enter: Option<Msg> = .None) {
     let open = s.pages.reveal == name
+    let send: Option<Msg> = if s.pages.text(name).trim() == "" { .None } else { enter.clone() }
     v.row("$name-row",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, gap: 2.0, align: .Center }) { mut v =>
         v.col("field",ui.Box { w: .Fill }) { mut v =>
-            if open { form_field(s,mut v,p,name,label,0.0) }
-            else { text_area(s,mut v,p,name,label,label,Area { rows: 1, width: width-32.0, secret: true }) }
+            if open { form_field(s,mut v,p,name,label,0.0,send.clone()) }
+            else { text_area(s,mut v,p,name,label,label,Area { rows: 1, width: width-32.0, secret: true },send.clone()) }
         }
         glyph(mut v,p,"eye",if open { "eye-off" } else { "eye" },if open { "Hide key" } else { "Show key" },false,.Set(.Reveal(if open { "" } else { name.clone() })))
     }

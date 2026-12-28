@@ -60,7 +60,7 @@ fn State.settle_ask(mut s: State) -> bool {
     if s.open_path() != s.ask.path || !s.can_ask_here() { s.stop_ask("Another file is open now. Send the request again if it is about this one."); return true }
     if s.link is .Offline {
         if s.reconnect { return false }
-        if s.ask.connected { s.stop_ask("The workspace is offline. Reconnect, then ask again.") } else { s.ask.connected = true; s.reconnect = true }
+        if s.ask.connected { s.stop_ask("The project is offline. Reconnect, then ask again.") } else { s.ask.connected = true; s.reconnect = true }
         return true
     }
     if s.link != .Open || s.waiting || s.starting || s.loading || s.reconnect { return false }

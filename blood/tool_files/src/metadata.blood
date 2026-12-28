@@ -3,7 +3,8 @@
 namespace tool_files
 
 fn preserve(source: std.os.Fd, stage: std.os.Fd) needs { std.sys.Fs, FileSys } fails { tool_core.Error } {
-    if std.os.target() is .Windows { fail unsupported() }
+    // ReplaceFileW gives the new contents the access list, attributes and streams of the old file.
+    if std.os.target() is .Windows { return }
     let (old, new) = (raw(source)?, raw(stage)?)
     try {
         let (a, b) = (std.sys.zero_stat(), std.sys.zero_stat())

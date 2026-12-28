@@ -15,7 +15,7 @@ fn open_route(c: model_http.Caller, home: harness.Home, req: model_http.Asked, o
     }
     if st.kind != .Dir && req.path == "/cowork/fs/reveal" {
         if path == ctx.cwd { fail outside() }
-        let parent = std.path.parent(path) ?? fail outside()
+        let parent = host_path.parent(path) ?? fail outside()
         path = workspace_path(ctx,parent)?
     } else if st.kind != .Dir {
         stream_file(c,ctx,path,origin)?
@@ -55,7 +55,7 @@ fn stream_file(c: model_http.Caller, ctx: tool_core.Context, path: str, origin: 
 
 fn download_headers(path: str, origin: str) -> Vec<(str,str)> {
     let headers = cors_headers(origin)
-    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    let ext = std.text.ascii_lower_str(host_path.extension(path) ?? "")
     let mime = match ext {
         "txt" | "md" | "ts" | "tsx" | "js" | "py" | "toml" | "yaml" | "yml" | "rs" => "text/plain; charset=utf-8"
         "html" | "htm" => "text/html; charset=utf-8"
@@ -72,7 +72,7 @@ fn download_headers(path: str, origin: str) -> Vec<(str,str)> {
     }
     let mode = if ext is "html" | "htm" | "xml" | "svg" | "xhtml" { "attachment" } else { "inline" }
     let filename = ""
-    std.url.encode_component(mut filename,std.path.file_name(path) ?? "file")
+    std.url.encode_component(mut filename,host_path.file_name(path) ?? "file")
     headers.push(("Content-Type",mime))
     headers.push(("Content-Disposition","$mode; filename*=UTF-8''$filename"))
     headers.push(("Content-Security-Policy","sandbox; default-src 'none'"))
@@ -90,12 +90,12 @@ priv fn href(path: str) -> str {
 }
 
 fn listing(root: str, path: str, entries: [WorkspaceEntry]) -> str {
-    let title = html_text(std.path.file_name(path) ?? path.clone())
+    let title = html_text(host_path.file_name(path) ?? path.clone())
     let text = std.bytes.Bytes.new()
     text.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
     text.push_str("<title>$title</title><style>:root{color-scheme:dark light;font:1rem system-ui}main{max-width:56rem;margin:2rem auto;overflow-wrap:anywhere}.entry-link{display:flex;justify-content:space-between;padding:.75rem 0;border-bottom:1px solid gray}.entry-meta{font-size:.85rem}.badge{margin-left:.4rem;opacity:.8}</style></head>")
     text.push_str("<body><main><h1>$title</h1><p class=\"path\">${html_text(path)}</p>")
-    if path != root && (try std.path.parent(path)) is .Ok(parent) {
+    if path != root && (try host_path.parent(path)) is .Ok(parent) {
         if parent == root || std.path.is_under_in(std.path.host_flavor(),parent,root) {
             text.push_str("<a class=\"parent-link\" href=\"${href(parent)}\">Up one level</a>")
         }

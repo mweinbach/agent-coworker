@@ -32,7 +32,7 @@ fn State.word_measure(mut s: State, w: ui.Scene<Msg>, device: f64) -> bool {
 
 /// One turn for the open document. True if the window has to be drawn again.
 fn State.word_in_window(mut s: State, mut win: ui.Window, w: ui.Scene<Msg>) -> bool
-    needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock }
+    needs { ui.WindowHost, ui_desktop.Host, std.sys.Fs, std.sys.Clock }
 {
     for id in std.mem.take(mut s.word.unused) { win.release_image(id) }
     if s.word.doc.is_empty() && s.word.todo.is_empty() { return false }
@@ -60,14 +60,14 @@ fn State.word_upload(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
 }
 
 /// Copies and pastes what the last turn asked for. True if something was pasted.
-priv fn State.word_clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui.desktop.Host } {
+priv fn State.word_clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui_desktop.Host } {
     if std.mem.take(mut s.word.to_clipboard) is .Some(text) {
         if !win.clipboard_write(text) { s.error = "The system clipboard is unavailable." }
     }
     let .Some(is_plain) = std.mem.take(mut s.word.paste) else { return false }
     if win.clipboard_read() is .Some(text) && text != "" { s.word_action(.Pasted { text: text.clone(), is_plain }); return true }
     if is_plain { return false }
-    let .Ok(picture) = try ui.desktop.clipboard_read_png() else { return false }
+    let .Ok(picture) = try ui_desktop.clipboard_read_png() else { return false }
     let .Some(bytes) = move picture else { return false }
     if bytes.is_empty() || bytes.len() > MAX_WORD_PICTURE { return false }
     s.word_action(.Picture { name: "Pasted picture.png", bytes: move bytes })
@@ -75,30 +75,30 @@ priv fn State.word_clipboard(mut s: State, mut win: ui.Window) -> bool needs { u
 }
 
 /// Asks where the copy goes. It has to be in the workspace, which writes it.
-fn State.word_save_as(mut s: State) needs { ui.desktop.Host } {
+fn State.word_save_as(mut s: State) needs { ui_desktop.Host } {
     if s.word.doc.is_empty() { return }
     let file = s.word.doc[0].file
     let suggested = if file.copy.is_some() { file.new_path(1) } else { file.path.clone() }
     let types: Vec<str> = if file.copy.is_none() || !file.has_macros { [file_extension(suggested)] } else { ["docx","docm"] }
-    let options = ui.desktop.SaveFileOptions {
-        title: .Some("Save a copy in this workspace"), directory: .Some(std.path.parent(suggested) ?? s.root.clone()),
+    let options = ui_desktop.SaveFileOptions {
+        title: .Some("Save a copy in this project"), directory: .Some(host_path.parent(suggested) ?? s.root.clone()),
         default_name: .Some(folder_title(suggested)), allowed_extensions: move types,
     }
-    let .Ok(chosen) = try ui.desktop.save_file(options) else { s.word.file.error = "The file panel is unavailable here."; return }
+    let .Ok(chosen) = try ui_desktop.save_file(options) else { s.word.file.error = "The file panel is unavailable here."; return }
     let .Some(path) = move chosen else { return }
-    if !allowed(s.root,path) { s.word.file.error = "Choose a place inside this workspace."; return }
+    if !allowed(s.root,path) { s.word.file.error = "Choose a place inside this project."; return }
     s.word_action(.File(.SaveTo(path)))
 }
 
-fn State.word_choose_picture(mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
+fn State.word_choose_picture(mut s: State) needs { ui_desktop.Host, std.sys.Fs } {
     if s.word.doc.is_empty() { return }
     let types: Vec<str> = []
     for kind in PICTURE_TYPES { types.push("$kind") }
-    let options = ui.desktop.OpenFileOptions {
+    let options = ui_desktop.OpenFileOptions {
         title: .Some("Choose a picture"), can_choose_directories: false, can_choose_files: true, allows_multiple: false,
         directory: if s.root == "" { .None } else { .Some(s.root.clone()) }, allowed_extensions: move types,
     }
-    let .Ok(chosen) = try ui.desktop.open_files(options) else { s.word.file.error = "The file panel is unavailable here."; return }
+    let .Ok(chosen) = try ui_desktop.open_files(options) else { s.word.file.error = "The file panel is unavailable here."; return }
     let .Some(paths) = move chosen else { return }
     if paths.is_empty() { return }
     let .Ok(info) = try std.sys.Fs.stat(paths[0]) else { s.word.file.error = "Could not read this picture."; return }

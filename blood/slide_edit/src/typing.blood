@@ -179,6 +179,21 @@ fn retype_body(mut x: office_files.Xml, body: office_files.NodeId, text: str, so
     }
 }
 
+/// Where all characters of an old piece still follow each other among the typed ones: the first, and the one after the last.
+fn whole_piece(piece: OldPiece, typed: [Typed]) -> Option<(u64, u64)> {
+    for i in 0..typed.len {
+        if !typed[i].source.is_old || typed[i].source.at != piece.from { continue }
+        let place = piece.from
+        let j = i
+        while j < typed.len && place < piece.to && typed[j].source.is_old && typed[j].source.at == place {
+            place += typed[j].to - typed[j].from
+            j += 1
+        }
+        return if place == piece.to && j > i { .Some((i, j)) } else { .None }
+    }
+    .None
+}
+
 /// Writes the characters of a paragraph. Those that come from one old run stay in one.
 fn write_line(mut x: office_files.Xml, p: office_files.NodeId, old: OldText, text: str, all: Vec<Typed>) fails { office_files.Error } {
     let i: u64 = 0
@@ -200,19 +215,20 @@ fn write_line(mut x: office_files.Xml, p: office_files.NodeId, old: OldText, tex
             if all[end].is_line || old.piece_at(all[end].source.at) != piece { break }
             end += 1
         }
-        let is_old = true
-        for j in i..end { if !all[j].source.is_old { is_old = false } }
+        // A field such as the number of the slide stays one while nobody changes its text. What is typed beside it is a run of its own.
+        if piece is .Some(found) {
+            if x.is(old.piece(found).node, "fld") { if whole_piece(old.piece(found), all[i..end]) is .Some((from, to)) {
+                if from == 0 {
+                    let copy = x.clone_subtree(old.piece(found).node)?
+                    x.append(p, copy)
+                    i += to
+                    continue
+                }
+                end = i + from
+            } }
+        }
         let words = text[own.from..all[end - 1].to]
         i = end
-        // A field such as the number of the slide stays one only while nobody changes its text.
-        if is_old { if piece is .Some(found) {
-            let node = old.piece(found).node
-            if x.is(node, "fld") && (slide_files.piece_text(at(x, node)) ?? "") == words {
-                let copy = x.clone_subtree(node)?
-                x.append(p, copy)
-                continue
-            }
-        } }
         let properties = old.copy_properties(mut x, own.source.at, "a:rPr")?
         let run = new_run(mut x, properties, words)
         x.append(p, run)

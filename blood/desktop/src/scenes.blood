@@ -190,7 +190,7 @@ priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         defer sh.close()
         let _ = sh.font(FACE_DISPLAY,display_font(),0)
         for (face,family) in installed_script_fonts() { let _ = sh.font(face,family,0); let _ = sh.font(face+1,family,3) }
-        let files = typeface_files(std.path.join(std.path.parent(sel.snap) ?? ".",".fonts"))
+        let files = typeface_files(host_path.join(host_path.parent(sel.snap) ?? ".",".fonts"))
         for i in 0..files.len() { let _ = sh.font(FACE_INTER+i.to_u8(),files[i],0) }
         s.images(mut sh)
         s.remote.update_image(mut sh)
@@ -268,6 +268,7 @@ fn fixture(name: str) -> State {
         ])),
         ("connected",loose.list([loose.text("openai")]))
     ]))
+    s.setup_models.grants = client.Startup { providers: [.Openai], settings: true }
     if name is "onboarding" | "first-launch" | "guided-setup" | "setup-project" | "setup-dismiss" | "home-no-project" {
         let welcome = State { dark: name != "light" }
         welcome.prepare_project("",false)
@@ -315,7 +316,7 @@ fn fixture(name: str) -> State {
         if name is "file-starters" | "project-home" {
             s.browser.folder = s.root.clone()
             for file in ["Budget.xlsx","Planning.csv","Launch brief.docx"] {
-                s.browser.items.push(Entry { path: std.path.join(s.root,file), name: file.clone(), bytes: 1218, folder: false })
+                s.browser.items.push(Entry { path: host_path.join(s.root,file), name: file.clone(), bytes: 1218, folder: false })
             }
         }
         return s
@@ -377,7 +378,7 @@ fn fixture(name: str) -> State {
         }
         "composer-attachments" => {
             s.draft.set("Summarize the new budget.")
-            s.attachments = [std.path.join(s.root,"Budget.xlsx"),std.path.join(s.root,"Summary.docx")]
+            s.attachments = [host_path.join(s.root,"Budget.xlsx"),host_path.join(s.root,"Summary.docx")]
         }
         "smoke-compact" => { s.side = false; s.mode = .Thread }
         "settings-project" => s.screen = .Workspace
@@ -390,14 +391,14 @@ fn fixture(name: str) -> State {
         }
         "quit-draft" => { s.draft.set("This is still a draft"); s.act(.Quit) }
         "diagnostics" => { s.screen = .Settings; s.settings = .Diagnostics }
-        "reconnecting" => { s.link = .Offline; s.error = "The workspace server disconnected." }
+        "reconnecting" => { s.link = .Offline; s.error = "The project server disconnected." }
         "vector-preview" => {
             let data = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"540\" height=\"245\"><rect fill=\"#332e2d\" width=\"540\" height=\"245\" rx=\"18\"/><rect x=\"54\" y=\"32\" width=\"438\" height=\"40\" rx=\"12\" fill=\"#f99054\"/><rect x=\"54\" y=\"100\" width=\"189\" height=\"40\" rx=\"12\" fill=\"#9ec3e6\"/><rect x=\"54\" y=\"168\" width=\"261\" height=\"40\" rx=\"12\" fill=\"#5fbc92\"/></svg>"
-            s.work.push(.Inspect { stamp: s.browser.stamp, path: std.path.join(s.root,"Graphic.svg"), bytes: std.bytes.of_str(data) })
+            s.work.push(.Inspect { stamp: s.browser.stamp, path: host_path.join(s.root,"Graphic.svg"), bytes: std.bytes.of_str(data) })
         }
         "markdown" | "workspace-markdown" => {
             let content = "# Launch notes\n\nConfirm handoff dates with the design team.\n\n- Review checklist\n- Schedule the walk-through"
-            s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.md"),std.bytes.of_str(content)) })
+            s.accept_job(.Document { stamp: s.browser.stamp, result: try document(host_path.join(s.root,"Notes.md"),std.bytes.of_str(content)) })
         }
         "updates" => { s.screen = .Settings; s.settings = .Updates }
         "project-picker" => {
@@ -416,9 +417,9 @@ fn fixture(name: str) -> State {
             s.files_open = true
             s.browser.folder = s.root.clone()
             if name == "project-files" { s.active = ""; s.feed = Feed {}; s.title = "New chat" }
-            s.browser.items.push(Entry { path: std.path.join(s.root,"Design"), name: "Design", bytes: 0, folder: true })
+            s.browser.items.push(Entry { path: host_path.join(s.root,"Design"), name: "Design", bytes: 0, folder: true })
             for path in ["Launch brief.docx","Budget.xlsx","Presentation.pptx","Planning.csv","Notes.md"] {
-                s.browser.items.push(Entry { path: std.path.join(s.root,path), name: path.clone(), folder: false, bytes: 1852 })
+                s.browser.items.push(Entry { path: host_path.join(s.root,path), name: path.clone(), folder: false, bytes: 1852 })
             }
         }
         "activity" => { s.running = "turn"; s.act(.Rail(.Show(.Context))); s.effects.clear(); s.pending.clear() }

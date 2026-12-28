@@ -27,7 +27,10 @@
 /// - A sheet of which only the first cells are read keeps the others when it is changed and saved. Rust drops them.
 /// - Margins of headers and footers come back in a new file. Rust writes 0.3 for all.
 /// - A part that two sheets share changes for both. Rust keeps two copies, and the one that is saved last wins.
+/// - The first page and even pages can have headers and footers of their own, and a size of 0 % means the usual one. Rust reads neither.
 /// - Rows whose cells stay in their columns keep their `spans`. Rust drops it for all.
+/// - Fonts, fills and other looks that a file has in several versions (`mc:AlternateContent`, as Hancom Office writes) count
+///   once, with the version for all programs. In Rust they are left out, and all later cells have the look of others.
 /// - A list of texts with tags that don't match is refused. Rust skips the text, and then all later ones are wrong.
 /// - A wrong tag in the rows is refused. Rust doesn't compare the names of end tags there.
 /// - From `office_files`: an attribute that comes twice is read, an unknown entity stays while the rest of its text is

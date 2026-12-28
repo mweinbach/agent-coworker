@@ -145,7 +145,7 @@ priv fn asked_memory(home: Home, d: storage.SessionData, m: MemoryModel, prompt:
     let aws = auth.aws.clone()
     defer aws.wipe()
     let answer = provide { Silent,agent_program.NoHostTools,agent_program.NoRunningTurn,providers.NoCodexServers } {
-        try providers.step(spec,request,catalog,model_http.ProxySettings.none(),mut aws,auth.programs)
+        try providers.step(spec,request,catalog,home.proxies(),mut aws,auth.programs)
     }
     let step = match answer {
         .Ok(s) => s

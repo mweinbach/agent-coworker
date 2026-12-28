@@ -382,9 +382,13 @@ pub fn ensure_unlinked_cowork_path(
                 fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
             }
         }
-        if (flavor is std.path.PathFlavor.Windows) && target_parts.len() > base_parts.len()
-            && !std.path.is_under_in(flavor, target_trimmed, base_trimmed) {
-            fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
+        if flavor is std.path.PathFlavor.Windows && target_parts.len() > base_parts.len() {
+            // `is_under_in` doesn't take doubled separators, so it gets the path without them.
+            let plain = target_prefix.clone()
+            for part in target_parts { plain = std.path.join_in(flavor, plain, part) }
+            if !std.path.is_under_in(flavor, plain, base_trimmed) {
+                fail journal_err("workflow path ${target} escapes ${project_cowork_dir}")
+            }
         }
         let k = base_parts.len()
         while k < target_parts.len() {

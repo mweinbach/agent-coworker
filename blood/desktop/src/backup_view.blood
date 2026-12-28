@@ -24,7 +24,7 @@ fn backups_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     if b.problem != "" { notice(mut v,p,"problem",.Bad,b.problem) { mut v => nothing(mut v) }; spacer(mut v,"below-problem",16.0) }
     if b.notice != "" { notice(mut v,p,"done",.Good,b.notice) { mut v => nothing(mut v) }; spacer(mut v,"below-done",16.0) }
     if b.root != s.root { return }
-    section_header(mut v,p,"defaults","Workspace backup defaults","Save recovery points before edits and enable manual checkpoints, inspection, and restore.",0.0) { mut v => nothing(mut v) }
+    section_header(mut v,p,"defaults","Project backup defaults","Save recovery points before edits and enable manual checkpoints, inspection, and restore.",0.0) { mut v => nothing(mut v) }
     let on = b.applying ?? b.enabled ?? false
     let effect = if b.config_error { "Couldn’t read this setting. Refresh to check it again." }
         else if b.enabled.is_none() && b.applying.is_none() { "" }
@@ -111,7 +111,7 @@ priv fn snapshot_pane(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
             if !b.loaded && b.request.is_some() { page_text(mut v,"loading",b.progress(),p.dim,true); return }
             let why = if b.filter.value.trim() != "" { "No snapshots match this search." }
                 else if !b.loaded { "Refresh to load the saved snapshots." }
-                else if b.enabled == .Some(false) { "Enable workspace backups to start saving recovery points." }
+                else if b.enabled == .Some(false) { "Enable project backups to start saving recovery points." }
                 else if s.checkpoint_target() == "" { "Open a saved chat in this project to create a checkpoint." }
                 else { "Your first checkpoint will appear here." }
             empty_state(mut v,p,"none","archive-restore",("No backups available",why)) { mut v => nothing(mut v) }
@@ -152,7 +152,7 @@ priv fn snapshot_pane(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
         if !buttons.is_empty() { button_flow(mut v,p,"actions",move buttons,width) }
         if b.request.is_some() { page_text(mut v,"busy",b.progress(),p.dim) }
         if b.delta is .Some(d) { snapshot_changes(d,mut v,p) }
-        page_text(mut v,"effect","Restoring overwrites modified workspace files with this snapshot while recording a safety checkpoint.",p.dim)
+        page_text(mut v,"effect","Restoring overwrites modified project files with this snapshot while recording a safety checkpoint.",p.dim)
     }
 }
 
@@ -170,7 +170,7 @@ priv fn snapshot_changes(d: protocol.WorkspaceBackupDeltaEvent, mut v: ui.View<M
                 }
             }
         }
-        if d.truncated { paragraph(mut v,"partial","Showing the first changes returned by the workspace. The counts include all of them.",p.dim,13.0) }
+        if d.truncated { paragraph(mut v,"partial","Showing the first changes returned by the project. The counts include all of them.",p.dim,13.0) }
     }
 }
 
@@ -181,7 +181,7 @@ fn backup_question(s: State, mut v: ui.View<Msg>, p: Paint) {
     let .Some(row) = s.backups.current() else { return }
     let ticket = r.ticket
     let (title,about,verb) = match r.op {
-        .Restore => ("Restore workspace from backup?",
+        .Restore => ("Restore project from backup?",
             "Overwrites modified files in ${folder_name(r.workspace)} using snapshot ${row.id()}. A safety checkpoint is created first. Newer files can be removed, and unsaved changes in other apps are not protected.",
             "Restore backup")
         .DeleteCheckpoint => ("Delete backup checkpoint?",

@@ -65,7 +65,7 @@ fn State.file_shown(s: State) -> bool {
 fn State.showing_file(s: State, path: str) -> bool { s.open_path() == path && s.file_shown() }
 
 fn RailTab.label(t: RailTab) -> str {
-    match t { .Files => "Files", .Context => "Context", .Sources => "Sources & Plugins", .Agent { name, .. } => name.clone(), .File(path) => std.path.file_name(path) ?? path.clone() }
+    match t { .Files => "Files", .Context => "Context", .Sources => "Sources & Plugins", .Agent { name, .. } => name.clone(), .File(path) => host_path.file_name(path) ?? path.clone() }
 }
 
 priv fn RailTab.picture(t: RailTab) -> (str,Hue) {
@@ -260,14 +260,16 @@ fn State.reread_open_files(mut s: State) {
 }
 
 fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, over: bool) {
+    // Over the page it lies below the title bar.
+    let end = if over { 12.0 } else { right_gap(12.0) }
     v.stack("rail",ui.Box { w: .Fixed { pt: seen }, h: .Fill, style: sliding(mut v,seen < width) }) { mut v =>
         let q = p.on(p.panel)
         let bg = fill(mut v,p.panel)
         v.col("body",ui.Box { w: .Fixed { pt: width }, h: .Fill, style: bg }) { mut v =>
-            v.row("tabs",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: 8.0, right: 12.0 } }) { mut v =>
+            v.row("tabs",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: 8.0, right: end } }) { mut v =>
                 // Tabs get narrower together. The menu lists all open files too, for when even that is not enough.
                 // The one that shows gets what the short names of the others leave.
-                let whole = width-88.0
+                let whole = width-76.0-end
                 let share = std.num.clamp(whole/s.chrome.rail.len().to_f32()-4.0,28.0,220.0)
                 let left = whole-4.0
                 for tab in s.chrome.rail { if tab != s.chrome.tab { left -= std.num.min(share,v.measure_text(tab.label(),font(13.0,1))+32.0)+4.0 } }
@@ -356,11 +358,11 @@ fn file_pane(s: State, mut v: ui.View<Msg>, p: Paint) {
             if s.frame(v.vp().w).file_fills { glyph(mut v,q,"chat","arrow-left","Back to chat",false,.Inspector) }
             symbol(mut v,"icon",name,16.0,hue(q,h))
             v.spacer("gap",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 })
-            caption(mut v,"name",std.path.file_name(path) ?? path.clone(),q.text,14.0,1,true)
+            caption(mut v,"name",host_path.file_name(path) ?? path.clone(),q.text,14.0,1,true)
             // The editors of presentations and workbooks say so themselves.
             if s.file_edited() && !s.slides.is_open() && !s.sheet.is_open() { badge(mut v,q,"edited","Edited",.Accent) }
             if s.word_open() { word_edit_button(s,mut v,q) } else { text_edit_button(s,mut v,q) }
-            match std.text.ascii_lower_str(std.path.extension(path) ?? "") { "pdf" => badge(mut v,q,"kind","PDF"), "md" | "markdown" => badge(mut v,q,"kind","MD"), _ => {} }
+            match std.text.ascii_lower_str(host_path.extension(path) ?? "") { "pdf" => badge(mut v,q,"kind","PDF"), "md" | "markdown" => badge(mut v,q,"kind","MD"), _ => {} }
             if attachment_name(s.root,path).is_some() && !s.attachments.contains(path) { glyph(mut v,q,"attach","paperclip","Attach to chat",false,.File(.Attach(path.clone()))) }
             if full && !s.flag("canvas") { glyph(mut v,q,"size","arrow-left","Back to chat",false,.Rail(.Restore)) }
             else if full { glyph(mut v,q,"size","minimize-2","Restore split view",false,.Rail(.Restore)) }

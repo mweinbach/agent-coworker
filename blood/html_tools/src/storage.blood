@@ -8,14 +8,14 @@ pub fn html_renders_dir(ctx: tool_core.Context) -> str needs { std.sys.Fs } { ST
 
 priv fn session_dir(ctx: tool_core.Context, session_id: str) -> str needs { std.sys.Fs } {
     let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(session_id)))
-    std.path.join(std.path.join(html_renders_dir(ctx), "sessions"), hash)
+    host_path.join(host_path.join(html_renders_dir(ctx), "sessions"), hash)
 }
 
 priv fn marker(ctx: tool_core.Context, session_id: str, id: str) -> str needs { std.sys.Fs } {
-    std.path.join(session_dir(ctx, session_id), id)
+    host_path.join(session_dir(ctx, session_id), id)
 }
 
-priv fn page_path(ctx: tool_core.Context, id: str) -> str needs { std.sys.Fs } { std.path.join(html_renders_dir(ctx), "${id}.html") }
+priv fn page_path(ctx: tool_core.Context, id: str) -> str needs { std.sys.Fs } { host_path.join(html_renders_dir(ctx), "${id}.html") }
 
 fn new_id() -> str needs { std.sys.Random } fails { tool_core.Error } {
     let random = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail tool_core.error("Cannot generate an HTML attachment ID.") }

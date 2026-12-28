@@ -22,17 +22,17 @@ test "search_tools_ts_parity: rg hidden files, git ignores, fileGlob overrides a
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ctx = workspace(tmp.path())?
         sample_workspace(ctx, true)?
-        let root = ctx.cwd
-        let out = output(ctx, "grep", r#"{"pattern":"needle"}"#)?
+        let root = slashed(ctx.cwd)
+        let out = slashed(output(ctx, "grep", r#"{"pattern":"needle"}"#)?)
         std.test.assert_eq("default", out, "$root/a.ts:1:needle top\n$root/node_modules/p/n.ts:1:needle nm\n$root/src/b.ts:2:needle b\n")
-        let ts = output(ctx, "grep", r#"{"pattern":"needle","fileGlob":"*.ts"}"#)?
+        let ts = slashed(output(ctx, "grep", r#"{"pattern":"needle","fileGlob":"*.ts"}"#)?)
         std.test.assert_eq("override", ts, "$root/a.ts:1:needle top\n$root/node_modules/p/n.ts:1:needle nm\n$root/src/.hidden.ts:1:needle hidden\n$root/src/b.ts:2:needle b\n")
-        assert output(ctx, "grep", r#"{"pattern":"needle","fileGlob":"*.log"}"#)? == "$root/z.log:1:needle log\n"
-        let all = output(ctx, "grep", r#"{"pattern":"needle","fileGlob":"**/*"}"#)?
+        assert slashed(output(ctx, "grep", r#"{"pattern":"needle","fileGlob":"*.log"}"#)?) == "$root/z.log:1:needle log\n"
+        let all = slashed(output(ctx, "grep", r#"{"pattern":"needle","fileGlob":"**/*"}"#)?)
         for rel in [".env", ".venv/x.ts", "ignored/y.ts", "z.log", "src/.hidden.ts", "a.ts"] {
             assert all.contains("$root/$rel:1:")
         }
-        let grouped = output(ctx, "grep", r#"{"pattern":"needle (top|b)","contextLines":1}"#)?
+        let grouped = slashed(output(ctx, "grep", r#"{"pattern":"needle (top|b)","contextLines":1}"#)?)
         assert grouped == "$root/a.ts:1:needle top\n--\n$root/src/b.ts-1-l1\n$root/src/b.ts:2:needle b\n$root/src/b.ts-3-l3\n"
     }
 }
@@ -43,7 +43,7 @@ test "search_tools_ts_parity: explicit files, scoped ignore files, .rgignore and
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ctx = workspace(tmp.path())?
         sample_workspace(ctx, false)?
-        let initial = output(ctx, "grep", r#"{"pattern":"needle"}"#)?
+        let initial = slashed(output(ctx, "grep", r#"{"pattern":"needle"}"#)?)
         assert initial.contains("/ignored/y.ts:1:") && initial.contains("/z.log:1:")
         assert !initial.contains("/.env:") && !initial.contains("/.venv/")
         let source = config.join(ctx.cwd, "src")
@@ -52,14 +52,14 @@ test "search_tools_ts_parity: explicit files, scoped ignore files, .rgignore and
             std.sys.Fs.make_dir_all(inner)?
             std.sys.write_text(config.join(inner, "test.ts"), "private marker")?
         }
-        assert output(ctx, "grep", r#"{"pattern":"private marker","fileGlob":"**/*"}"#)? == "No matches found."
-        assert output(ctx, "grep", r#"{"pattern":"needle","path":".env","fileGlob":"*.nope"}"#)? == "1:needle env\n"
+        assert slashed(output(ctx, "grep", r#"{"pattern":"private marker","fileGlob":"**/*"}"#)?) == "No matches found."
+        assert slashed(output(ctx, "grep", r#"{"pattern":"needle","path":".env","fileGlob":"*.nope"}"#)?) == "1:needle env\n"
         std.sys.write_text(config.join(ctx.cwd, ".ignore"), "*.ts\n!src/b.ts\n")?
         std.sys.write_text(config.join(source, ".rgignore"), "b.ts\n!.hidden.ts\n")?
-        let selected = output(ctx, "grep", r#"{"pattern":"needle","path":"src"}"#)?
-        assert selected == "$source/.hidden.ts:1:needle hidden\n"
-        assert output(ctx, "grep", r#"{"pattern":"needle","path":"src","fileGlob":"!b.ts"}"#)? == selected
-        assert output(ctx, "grep", r#"{"pattern":"(?i)^NEEDLE","path":"src/b.ts","fileGlob":"["}"#)? == "2:needle b\n"
+        let selected = slashed(output(ctx, "grep", r#"{"pattern":"needle","path":"src"}"#)?)
+        assert selected == "${slashed(source)}/.hidden.ts:1:needle hidden\n"
+        assert slashed(output(ctx, "grep", r#"{"pattern":"needle","path":"src","fileGlob":"!b.ts"}"#)?) == selected
+        assert slashed(output(ctx, "grep", r#"{"pattern":"(?i)^NEEDLE","path":"src/b.ts","fileGlob":"["}"#)?) == "2:needle b\n"
         assert (try output(ctx, "grep", r#"{"pattern":"bad","fileGlob":"[abc"}"#)).is_err()
     }
 }

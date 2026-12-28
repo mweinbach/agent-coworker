@@ -50,7 +50,7 @@ fn file_notices(cwd: str, paths: Vec<str>) -> Vec<protocol.WorkspaceFileChangedN
     if paths.len() > MAX_FILE_NEWS/2 { return [rescan_notice(cwd,paths.len())] }
     let told: std.BTreeMap<str,bool> = std.BTreeMap.new()
     let all = paths.clone()
-    for path in paths { if path != cwd { all.push(std.path.parent(path) ?? cwd.clone()) } }
+    for path in paths { if path != cwd { all.push(host_path.parent(path) ?? cwd.clone()) } }
     let out: Vec<protocol.WorkspaceFileChangedNotice> = []
     for path in all {
         if told.contains(path) || (path != cwd && !std.path.is_under_in(std.path.host_flavor(),path,cwd)) { continue }

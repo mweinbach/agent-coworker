@@ -6,6 +6,7 @@ Package {
     src: "src"
     caps: [.Fs]
     deps: [
+        Dep { name: "host_path" }
         Dep { name: "drawing_fonts" }
         Dep { name: "xml", source: .Blood }
     ]

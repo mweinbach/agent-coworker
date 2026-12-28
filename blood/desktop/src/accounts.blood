@@ -34,7 +34,7 @@ fn State.signin_methods(mut s: State, event: std.json.Value) {
                     }
                     let title = shorten(string(x,"label"),80)
                     form.push(FormItem {
-                        required: get(x,"required").as_bool() ?? true, label: if title == "" { name.clone() } else { title }, id: name,
+                        required: get(x,"required").as_bool() ?? false, label: if title == "" { name.clone() } else { title }, id: name,
                         secret: get(x,"secret").as_bool() ?? (string(x,"kind") == "password"), hint: shorten(string(x,"placeholder"),120),
                     })
                 } else { true }
@@ -70,7 +70,7 @@ fn State.connect_provider(mut s: State, provider: str, method: str) {
         }
         // Explicit two step consent before the native dialog is opened.
         s.challenge = .Some(Challenge { provider: provider.clone(), method: method.clone(),
-            instructions: "Choose a plain text file containing just the API key. Only the selected provider receives the key through this workspace server.",
+            instructions: "Choose a plain text file containing just the API key. Only the selected provider receives the key through this project server.",
             url: "",
         })
         return
@@ -107,20 +107,20 @@ fn State.continue_challenge(mut s: State) {
     }
 }
 
-fn State.pick_credential(mut s: State, provider: str, method: str, callback: bool) needs { ui.desktop.Host, std.sys.Fs } {
+fn State.pick_credential(mut s: State, provider: str, method: str, callback: bool) needs { ui_desktop.Host, std.sys.Fs } {
     if s.pending_auth || s.link != .Open { return }
     let .Some(c) = s.challenge else { return }
     if c.provider != provider || c.method != method { return }
     let .Some(current) = s.auth_method(provider,method) else { return }
     if current.api == callback { return }
     let config = !current.fields.is_empty()
-    let opts = ui.desktop.OpenFileOptions {
+    let opts = ui_desktop.OpenFileOptions {
         title: .Some(if callback { "Choose a one-time authorization code" } else if config { "Select the provider JSON file for $provider" } else { "Choose an API key file for $provider" }),
         can_choose_directories: false, can_choose_files: true, allows_multiple: false,
     }
-    let .Ok(found) = try ui.desktop.open_files(opts) else { s.error = "Could not open the credentials picker."; return }
+    let .Ok(found) = try ui_desktop.open_files(opts) else { s.error = "Could not open the credentials picker."; return }
     let .Some(paths) = move found else { return }
-    if paths.len() != 1 || !std.path.is_abs(paths[0]) { return }
+    if paths.len() != 1 || !host_path.is_abs(paths[0]) { return }
     let key: Option<str> = try {
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(paths[0],if config { 16384 } else { 4096 })?
         std.text.from_utf8_slice(bytes.view_of())?.trim()
@@ -163,7 +163,8 @@ fn State.auth_result(mut s: State, v: std.json.Value, provider: str) {
     if get(v,"ok").as_bool() == .Some(true) {
         s.challenge = .None
         s.pages.wipe_secrets()
-        s.info = "Account settings updated."
+        // The guide shows the provider as connected.
+        s.info = if s.screen == .Onboarding { "" } else { "Account settings updated." }
         s.pages.models.fresh = provider.clone()
         s.study_models()
     } else {

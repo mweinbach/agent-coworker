@@ -174,7 +174,7 @@ fn SheetView.is_open(v: SheetView) -> bool { !v.file.is_empty() }
 
 /// Names for the formats of workbooks and tables that open here.
 fn is_sheet_path(path: str) -> bool {
-    (std.path.extension(path) ?? "").lower() is "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlt" | "xlsb" | "ods" | "ots" | "fods" | "csv" | "tsv" | "tab"
+    (host_path.extension(path) ?? "").lower() is "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlt" | "xlsb" | "ods" | "ots" | "fods" | "csv" | "tsv" | "tab"
 }
 
 /// The fonts that sheets are drawn with: those of the computer, or only those of the program when there are none.
@@ -188,7 +188,7 @@ fn open_sheet_file(path: str, move bytes: Vec<u8>, clock: workbooks.Clock, mut f
     if bytes.len() > MAX_SHEET_FILE {
         fail FileError { message: TOO_LARGE_SHEET }
     }
-    let name = std.path.file_name(path) ?? path.clone()
+    let name = host_path.file_name(path) ?? path.clone()
     workbooks.open_file(move bytes,name,clock,progress,mut fonts) catch {
         workbooks.Error { message } => fail FileError { message: message.clone() }
     }

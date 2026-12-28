@@ -6,6 +6,8 @@
 /// - The date that fields show is a parameter, as this package has no clock.
 /// - Pictures in the format of older Macs (PICT) are kept as they are. [[convert_with]] draws them as PNG, like Rust, when
 ///   it gets something that can.
+/// - Newer versions save the places inside of groups in units that are much smaller than those of a slide. They get those of the slide.
+///   In Rust such members are all on one point.
 /// - Bitmaps become PNG files with the same pixels, but not always the same bytes. The macros have the same content, but
 ///   their container has another order.
 /// - The title, author and other properties are read in the code page that they name. Rust takes the one of western Windows

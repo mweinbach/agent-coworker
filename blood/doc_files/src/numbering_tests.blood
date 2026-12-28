@@ -17,3 +17,20 @@ test "labels follow levels, overrides and formats" {
     assert format_number(28, "upperLetter") == "BB"
     assert format_number(12, "ordinal") == "12th"
 }
+
+test "numbers in words" {
+    for (value, cardinal, ordinal) in [
+        (1i64, "One", "First"), (12, "Twelve", "Twelfth"), (20, "Twenty", "Twentieth"), (21, "Twenty-one", "Twenty-first"), (100, "One hundred", "One hundredth"),
+        (342, "Three hundred forty-two", "Three hundred forty-second"), (15000, "Fifteen thousand", "Fifteen thousandth"), (1000000, "1000000", "1000000th"), (-3, "-3", "-3th")
+    ] {
+        assert format_number(value, "cardinalText") == cardinal
+        assert format_number(value, "ordinalText") == ordinal
+    }
+}
+
+test "a theme without a font for East Asia has one for the language of the document" {
+    let theme = parsed("<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:themeElements><a:fontScheme name=\"x\"><a:minorFont><a:latin typeface=\"Century\"/><a:ea typeface=\"\"/><a:font script=\"Jpan\" typeface=\"MS Mincho\"/><a:font script=\"Hans\" typeface=\"SimSun\"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>")?
+    for (language, font) in [("ja-JP", "MS Mincho"), ("zh-CN", "SimSun"), ("ko-KR", "none"), ("", "none")] {
+        assert (Theme.read(theme, language).font("minorEastAsia") ?? "none") == font
+    }
+}

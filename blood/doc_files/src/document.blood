@@ -236,7 +236,12 @@ pub fn Docx.refresh_formats(mut d: Docx) {
     let from: Vec<FormatSource> = []
     let formats = Formats.new()
     if d.related("theme") is .Some(tree) {
-        formats.theme = Theme.read(d.package.trees[tree])
+        let language = ""
+        if d.related("settings") is .Some(settings) {
+            let x: view office_files.Xml = d.package.trees[settings]
+            if x.child(x.root(), "themeFontLang") is .Some(node) { language = x.attr(node, "eastAsia") ?? "" }
+        }
+        formats.theme = Theme.read(d.package.trees[tree], language)
         from.push(FormatSource { tree, version: d.package.trees[tree].version() })
     }
     if d.related("styles") is .Some(tree) {

@@ -4,6 +4,7 @@ Package {
     src: "src"
     caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
+        Dep { name: "host_path" }
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
@@ -18,6 +19,7 @@ Package {
             "fchown", "fstat", "fcopyfile", "acl_get_fd", "acl_init", "acl_set_fd", "acl_free",
             "flistxattr", "fgetxattr", "fsetxattr", "fremovexattr",
             "openat", "renameat", "unlinkat", "linkat", "mkdirat",
+            "GetFinalPathNameByHandleW", "ReplaceFileW", "MoveFileExW", "GetLastError", "Sleep",
         ]
     }
 }

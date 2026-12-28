@@ -27,7 +27,7 @@ fn older_notice(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
         return
     }
     if g.hide_banner { return }
-    let new = std.path.file_name(sheet_older.new_path(g.path,1,g.has_macros())) ?? ""
+    let new = host_path.file_name(sheet_older.new_path(g.path,1,g.has_macros())) ?? ""
     let words = "This file has an older format. Save puts your changes into a new file next to it, such as $new. The old file stays as it is."
     if g.has_macros() { words.push(" When you save, you can choose to leave out its macros.") }
     v.row("older",ui.Box { style: v.style(ui.Style { bg: .Some(p.soft) }), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,6.0) }) { mut v =>
@@ -41,7 +41,7 @@ fn older_notice(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-priv fn new_kind(g: SheetView, macros: bool) -> str { std.path.extension(sheet_older.new_path(g.path,1,macros)) ?? "" }
+priv fn new_kind(g: SheetView, macros: bool) -> str { host_path.extension(sheet_older.new_path(g.path,1,macros)) ?? "" }
 
 @inline
 priv fn older_question(mut v: ui.View<Msg>, p: Paint, words: str, buttons: |mut ui.View<Msg>| -> ()) {

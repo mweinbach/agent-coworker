@@ -36,6 +36,8 @@
 ///   such a font draw the normal weight, so a PDF needs [[Face.look]] or outlines.
 /// - A font from a file is given as a file of its own, without the others in a collection and without its pictures. Rust maps
 ///   the whole file into memory. Pictures are read from the file one by one.
+/// - A Chinese, Japanese or Korean font with serifs is replaced by one without them of the same language, before one of
+///   another language is taken.
 /// - Points aren't rounded to whole units in scaled parts of glyphs and in variable fonts.
 /// - The last glyph of a list of pictures in the fourth format is found. Rust misses it.
 /// - Noto Sans of the program is the last resort even when a broken font with that name is installed. Rust panics then.

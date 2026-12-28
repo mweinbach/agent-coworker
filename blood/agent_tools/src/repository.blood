@@ -44,7 +44,7 @@ fn WorktreeService.repo(s: WorktreeService, ctx: tool_core.Context) -> Repositor
             return repo
         }
         if root == limit { break }
-        let .Ok(up) = (try std.path.parent(root)) else { break }
+        let .Ok(up) = (try host_path.parent(root)) else { break }
         if up == "" || up == root || !config.is_inside(limit, up) { break }
         root = up
     }
@@ -58,7 +58,7 @@ fn linked_admin(common: str, path: str) -> str needs { std.sys.Fs } fails { tool
     let metadata = config.read_text_bounded(dot, 4096) catch { std.sys.IoError { .. } => fail tool_core.error("Invalid worktree metadata.") }
     if !metadata.starts_with("gitdir: ") { fail tool_core.error("Invalid worktree Git directory.") }
     let admin = metadata[8..].trim()
-    let parent = std.path.parent(admin) catch { NotFound => fail tool_core.error("Invalid worktree Git directory.") }
+    let parent = host_path.parent(admin) catch { NotFound => fail tool_core.error("Invalid worktree Git directory.") }
     if parent != config.join(common, "worktrees") || !config.is_confined_below(common, admin) || config.has_link(admin) || config.canonicalize(admin) != admin {
         fail tool_core.error("Worktree administrative data is outside the trusted project.")
     }
@@ -92,7 +92,7 @@ priv fn create_folder(path: str) needs { std.sys.Fs } fails { tool_core.Error } 
 priv fn managed_root(ctx: tool_core.Context, dest: str) -> str needs { std.sys.Fs } fails { tool_core.Error } {
     let root = worktrees_root(ctx)
     let home = config.canonicalize(ctx.cowork_home)
-    if home == "" || !std.path.is_abs(ctx.cowork_home) || config.has_link(root) || !config.is_confined_below(home, root) {
+    if home == "" || !host_path.is_abs(ctx.cowork_home) || config.has_link(root) || !config.is_confined_below(home, root) {
         fail tool_core.error("The managed worktree folder may not contain links.")
     }
     config.ensure_private_dir(root) catch { std.sys.IoError { .. } => fail tool_core.error("Failed to create worktrees directory.") }

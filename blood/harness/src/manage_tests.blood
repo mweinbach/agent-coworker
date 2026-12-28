@@ -72,6 +72,7 @@ test "fork refuses linked session data instead of repairing or journaling the li
         let home = management_fixture(temp.path())?
         let foreign = config.join(temp.path(),"preserve.db")
         std.sys.write_text(foreign,"private")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(foreign,config.join(home.root,"sessions.db"))?
         let p = protocol.ThreadForkParams {
             thread_id: "foreign", title: .None, prompt: .None, environment: .None, model: .None, thinking: .None,

@@ -400,9 +400,12 @@ pub fn Printing.draw<S: PictureFiles>(
         return out
     }
     let first: u64 = 0
+    // The number that the first page of a sheet shows. It goes on from the sheet before, unless the sheet has its own.
+    let shown: u64 = 1
     for at in 0..p.plans.len() {
         let plan = p.plans[at]
         let sheet = book.sheets[plan.sheet.to_u64()]
+        if sheet.page.first_page is .Some(own) { shown = own.to_u64() }
         let start = if selection.first > first { std.num.min(selection.first - first, plan.pages) } else { 0 }
         for i in start..plan.pages {
             if !selection.contains(first + i) { break }
@@ -414,7 +417,7 @@ pub fn Printing.draw<S: PictureFiles>(
                 for note in p.painter.looks.notes() { p.painter.notes.insert(note.clone()) }
                 p.ready = .Some(at)
             }
-            let facts = MarginFacts { page: first + i + 1, pages: p.total, sheet: sheet.name.clone(), file: file_name.clone(), now: moment.now }
+            let facts = MarginFacts { page: shown + i, index: i, pages: p.total, sheet: sheet.name.clone(), file: file_name.clone(), now: moment.now }
             let area = sheet_model.Area.new(planned.rows.first, planned.cols.first, planned.rows.last, planned.cols.last)
             p.painter.tags.go_to(plan, planned, sheet.name, first + i)
             let lines = p.outline_of(plan.sheet, sheet.name, first + i)
@@ -425,6 +428,7 @@ pub fn Printing.draw<S: PictureFiles>(
             })
         }
         first += plan.pages
+        shown += plan.pages
     }
     out
 }
@@ -481,8 +485,9 @@ fn Painter.draw_page<S: PictureFiles>(
     let has_tags = p.tags.tags_steps()
     let tags: Vec<drawing.Tag> = if has_tags { [drawing.Tag.of(.Section).number(p.tags.sheet)] } else { [] }
     page.ops.push(.Group(drawing.GroupOp { transform, ops, tags }))
-    if !setup.header.is_empty() { draw_margin_text(setup.header, .Header, paper, book, facts, has_tags, mut fonts, mut page.ops) }
-    if !setup.footer.is_empty() { draw_margin_text(setup.footer, .Footer, paper, book, facts, has_tags, mut fonts, mut page.ops) }
+    let texts = setup.texts_on(facts.index, facts.page)
+    if !texts.header.is_empty() { draw_margin_text(texts.header, .Header, paper, book, facts, has_tags, mut fonts, mut page.ops) }
+    if !texts.footer.is_empty() { draw_margin_text(texts.footer, .Footer, paper, book, facts, has_tags, mut fonts, mut page.ops) }
     page
 }
 

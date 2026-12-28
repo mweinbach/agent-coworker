@@ -54,7 +54,7 @@ pub struct Setup {
 
 /// For this computer. The proxy comes from `env`.
 pub fn Setup.of_host(home: str, env: std.sys.EnvMap) -> Setup needs { std.sys.Env, std.sys.Fs } fails { inference.CallError } {
-    let arch = match std.os.host_arch() { .Some(.X86_64) => "x64", .Some(.Aarch64) => "arm64", .None => "unknown" }
+    let arch = config_core.host_arch()
     let target = agent_releases.Target.parse(config_core.host_platform(), arch, has_musl()) catch { e => fail failed(e.message) }
     Setup { home: home.clone(), target, proxies: model_http.ProxySettings.from_env(env) }
 }

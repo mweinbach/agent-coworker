@@ -91,6 +91,9 @@ enum Digit { Zero, Hash, Question }
 enum DatePart {
     Year(u64)
     BuddhistYear(u64)
+    /// The name of a Japanese era, as a letter, a sign, or in full, and the year in it.
+    Era(u64)
+    EraYear(u64)
     Month(u64)
     Day(u64)
     Weekday(u64)
@@ -569,7 +572,8 @@ fn parse_section(chars: [u32]) -> Section {
                     length = run
                     match letter {
                         'y' => { token = .Date(.Year(run)) }
-                        'e' => { token = .Date(.Year(4)) }
+                        'g' if starts_era_year(chars, i + run) => { token = .Date(.Era(run)) }
+                        'e' => { token = .Date(if literal.is_empty() && section.is_after_era() { .EraYear(run) } else { .Year(4) }) }
                         'b' => { token = .Date(.BuddhistYear(run)) }
                         'm' => { token = .Date(.Month(run)) }
                         'd' => { token = .Date(if run >= 3 { .Weekday(run) } else { .Day(run) }) }
@@ -595,6 +599,17 @@ fn parse_section(chars: [u32]) -> Section {
     section.end_literal(mut literal, false)
     section.finish()
     section
+}
+
+/// Whether the year of an era stands here, and not an exponent.
+fn starts_era_year(chars: [u32], at: u64) -> bool {
+    if at >= chars.len || lower(chars[at]) != 'e' { return false }
+    at + 1 >= chars.len || (chars[at + 1] != '+' && chars[at + 1] != '-')
+}
+
+fn Section.is_after_era(s: Section) -> bool {
+    if s.tokens.is_empty() { return false }
+    match s.tokens[s.tokens.len() - 1] { .Date(.Era(_)) => true, _ => false }
 }
 
 /// Moves the text that was gathered into the tokens. An empty text counts too where `is_wanted`.
@@ -1043,6 +1058,18 @@ fn leading_digits(s: str) -> u64 {
     end
 }
 
+/// An era of the Japanese calendar, and how much later its first year is than the first of all.
+struct Era { letter: str, name: str, before: u64 }
+
+fn era_of(parts: DateParts) -> Era {
+    let day = parts.year.to_u64() * 10_000 + parts.month.to_u64() * 100 + parts.day.to_u64()
+    if day >= 2019_05_01 { return Era { letter: "R", name: "令和", before: 2018 } }
+    if day >= 1989_01_08 { return Era { letter: "H", name: "平成", before: 1988 } }
+    if day >= 1926_12_25 { return Era { letter: "S", name: "昭和", before: 1925 } }
+    if day >= 1912_07_30 { return Era { letter: "T", name: "大正", before: 1911 } }
+    Era { letter: "M", name: "明治", before: 1867 }
+}
+
 fn format_date(tokens: [FormatToken], value: f64, date1904: bool, mut out: Formatted) {
     let decimals: u64 = 0
     let elapsed = false
@@ -1079,6 +1106,11 @@ fn format_date(tokens: [FormatToken], value: f64, date1904: bool, mut out: Forma
             .Date(part) => match part {
                 .Year(run) => push_year(mut out.text, year, run)
                 .BuddhistYear(run) => push_year(mut out.text, year + 543, run)
+                .Era(run) => {
+                    let era = era_of(parts)
+                    if run == 1 { out.text.push(era.letter) } else { out.text.push(era.name[0..if run == 2 { 3 } else { era.name.len() }]) }
+                }
+                .EraYear(run) => push_padded(mut out.text, year - era_of(parts).before, std.num.min(run, 2))
                 .Month(run) => {
                     let name = LONG_MONTHS[(parts.month - 1).to_u64()]
                     match run {

@@ -76,7 +76,7 @@ fn usage_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         let all = [UsageTab.Overview,.Sessions,.Models,.Workspaces]
         let at: u64 = 0
         for i in 0..all.len { if all[i] == s.usage.tab { at = i } }
-        v.row("which",ui.Box {}) { mut v => tabs(s,mut v,p,"by",["Overview","Sessions","Models","Workspaces"],at) { i => .Usage(.Tab(all[i])) } }
+        v.row("which",ui.Box {}) { mut v => tabs(s,mut v,p,"by",["Overview","Sessions","Models","Projects"],at) { i => .Usage(.Tab(all[i])) } }
         v.col("breakdown",ui.Box {}) { mut v =>
             match s.usage.tab {
                 .Overview => {
@@ -85,7 +85,7 @@ fn usage_page(s: State, mut v: ui.View<Msg>, p: Paint) {
                 }
                 .Sessions => usage_list(s,mut v,p,"session",("By session","Chats opened in this window, ordered by estimated spend."),r.chats,("No session usage yet","Session token and cost breakdowns appear as chats run."))
                 .Models => usage_list(s,mut v,p,"model",("By model","Token consumption and estimated cost across individual models."),r.models,("No per-model usage recorded","Run a turn with a model to populate model-level usage totals."))
-                .Workspaces => usage_list(s,mut v,p,"workspace",("By workspace","Aggregated spend and tokens grouped by workspace."),r.places,("No workspace usage yet","Workspace totals will appear after sessions record usage."))
+                .Workspaces => usage_list(s,mut v,p,"workspace",("By project","Aggregated spend and tokens grouped by project."),r.places,("No project usage yet","Project totals will appear after sessions record usage."))
             }
             if r.incomplete && s.usage.tab is .Overview | .Models {
                 notice(mut v,p,"missing",.Warning,"Some chats reported no usage per model, or too much of it. The totals above include them.") { mut v => nothing(mut v) }

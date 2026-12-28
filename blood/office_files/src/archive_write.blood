@@ -68,14 +68,16 @@ pub fn ArchiveWriter.add_entry(mut w: ArchiveWriter, from: Archive, at: u64) {
         flags: flags & 0xfff7, method: from.entries[at].method, time: from.entries[at].time, crc: from.entries[at].crc,
         packed_size: from.entries[at].packed_size, size: from.entries[at].size,
     }
-    let name: [u8] = b[from.entries[at].name_at.from..from.entries[at].name_at.to]
+    // As it is, but with the slashes that readers look for.
+    let name: Vec<u8> = Vec.with_capacity(from.entries[at].name_at.to - from.entries[at].name_at.from)
+    for i in from.entries[at].name_at.from..from.entries[at].name_at.to { name.push(if b[i] == '\\' { '/' } else { b[i] }) }
     let header = from.entries[at].header
     let start = w.out.len()
     let own_name_end = header + 30 + u16_at(b, header + 26)
     let own_extra = other_extra(b, Range { from: own_name_end, to: from.entries[at].payload })
     w.out.push_str("PK\x03\x04")
     push_head(mut w.out, head)
-    w.out.push_u16_le(name.len.to_u16())
+    w.out.push_u16_le(name.len().to_u16())
     w.out.push_u16_le(own_extra.len().to_u16())
     w.out.push_bytes(name)
     w.out.push_bytes(own_extra)
@@ -85,7 +87,7 @@ pub fn ArchiveWriter.add_entry(mut w: ArchiveWriter, from: Archive, at: u64) {
     w.directory.push_str("PK\x01\x02")
     w.directory.push_u16_le(from.entries[at].made_by)
     push_head(mut w.directory, head)
-    w.directory.push_u16_le(name.len.to_u16())
+    w.directory.push_u16_le(name.len().to_u16())
     w.directory.push_u16_le(extra.len().to_u16())
     w.directory.push_u16_le((comment.to - comment.from).to_u16())
     w.directory.push_u16_le(0)

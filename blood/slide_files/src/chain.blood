@@ -118,13 +118,19 @@ fn Deck.open_inner(mut d: Deck, layer: OpenPart, mut out: Vec<OpenPart>) {
     // Most slides have none.
     if top.find("graphicFrame").is_none() { return }
     let ids: Vec<str> = []
+    let has_old_objects = false
     for data in top.tree.find_all(top.id, "graphicData") {
         let e = Element { tree: top.tree, id: data }
+        if old_object(e).is_some() { has_old_objects = true }
         let id: Option<str> = if e.child("chart") is .Some(chart) { chart.rel_id("id") } else if e.child("relIds") is .Some(diagram) { diagram.rel_id("dm") } else { .None }
         if id is .Some(own) { ids.push(own) }
     }
-    if ids.is_empty() { return }
+    if ids.is_empty() && !has_old_objects { return }
     let links = Links.of(d.package, layer.part)
+    if has_old_objects { for link in links.all {
+        if !link.is("vmlDrawing") || link.path == "" || out.len() >= MAX_INNER_PARTS { continue }
+        if open_part(mut d.package, .Some(link.path.clone())) is .Some(old) { out.push(old) }
+    } }
     for id in ids {
         if out.len() >= MAX_INNER_PARTS { return }
         let part: Option<str> = if links.part(id) is .Some(name) { .Some(name.to_owned()) } else { .None }

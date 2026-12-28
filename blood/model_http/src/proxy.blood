@@ -17,6 +17,9 @@ struct Proxy {
     login: Option<std.Redacted<str>> = .None,
 }
 
+/// What [[ProxySettings.from_env]] reads.
+pub const PROXY_VARIABLES: [str; 6] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"]
+
 pub fn ProxySettings.none() -> ProxySettings { ProxySettings {} }
 
 /// `HTTPS_PROXY` or else `ALL_PROXY`, and `NO_PROXY`. All of them may be in lower case.

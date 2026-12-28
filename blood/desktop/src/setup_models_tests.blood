@@ -59,7 +59,7 @@ test "setup views share native controls in wide and compact layouts without star
         let host = ui.FakeShell {}
         let _ = w.step_with(s,mut host,ui.OutlineText {},draw_setup_fixture)
         let tree = accessibility_tree(w)
-        assert semantic_ids_ok(w) && tree.contains("Connect a provider")
+        assert semantic_ids_ok(w) && tree.contains("Connect a model")
         assert tree.contains("OpenAI") && tree.contains("Anthropic") && tree.contains("Save key")
         assert s.effects.is_empty()
     }
@@ -71,8 +71,8 @@ test "setup views share native controls in wide and compact layouts without star
         let host = ui.FakeShell {}
         let _ = w.step_with(s,mut host,ui.OutlineText {},draw_setup_fixture)
         let tree = accessibility_tree(w)
-        assert semantic_ids_ok(w) && tree.contains("Review defaults")
-        assert tree.contains("Default provider") && tree.contains("MCP servers") && tree.contains("Backups")
+        assert semantic_ids_ok(w) && tree.contains("Check the defaults")
+        assert tree.contains("Default provider") && tree.contains("Connected tools") && tree.contains("Backups")
         assert tree.contains("Default model")
         assert s.effects.len() == 1
     }
@@ -347,7 +347,9 @@ test "setup LM Studio checks are explicit, scoped and never offer to start an un
     s.act(.SetupModel(.CheckStudio))
     s.act(.SetupModel(.StartStudio))
     assert s.effects.is_empty()
+    s.act(.SetupModel(.CancelRequest))
     s.setup_models.grants = client.Startup { providers: [.Openai,.Lmstudio], programs: [(.Lmstudio,"/fixture/lms")] }
+    s.act(.SetupModel(.Expand("lmstudio")))
     s.act(.SetupModel(.StartStudio))
     assert s.effects.is_empty()
     s.act(.SetupModel(.CheckStudio))
@@ -388,6 +390,7 @@ test "setup ignores stale provider sign-in controls, subscription methods and se
     s.act(.SetupModel(.SignIn("claude-sdk","oauth_client")))
     s.act(.SetupModel(.Expand("codex-cli")))
     s.act(.SetupModel(.SignIn("codex-cli","oauth_cli")))
+    s.act(.SetupModel(.CancelRequest))
     s.act(.SetupModel(.SignIn("anthropic","api_key")))
     s.act(.SetupModel(.Expand("anthropic")))
     s.act(.SetupModel(.SignIn("anthropic","tool_key")))
@@ -433,7 +436,7 @@ test "the integrated setup screen walks live reducer frames all the way to a dra
         let _ = tree.step_with(s,mut host,ui.OutlineText {},draw)
         assert semantic_ids_ok(tree)
         let tree_text = accessibility_tree(tree)
-        assert tree_text.contains(["Welcome to Cowork","Add a workspace","Connect a provider","Review defaults","Start your first chat"][i])
+        assert tree_text.contains(["Welcome to Cowork","Your project","Connect a model","Check the defaults","Start your first chat"][i])
         let index = i+1
         assert tree_text.contains("$index / 5") && !tree_text.contains("New chat")
         assert s.setup.step == i && s.screen == .Onboarding
@@ -597,7 +600,7 @@ test "lists that the server got by itself come in, and a look at the accounts fr
     assert !s.asking("cowork/provider/status/refresh") && !s.asking("cowork/provider/catalog/read")
 }
 
-test "Review access opens the chosen provider first, and allowing it looks up its models" {
+test "Connect opens the chosen provider first, and allowing it looks up its models" {
     let s = fixture("setup-provider")
     s.setup = Setup { status: .Completed, reached: 4 }
     s.setup_models.grants = client.Startup {}
@@ -623,7 +626,7 @@ test "Review access opens the chosen provider first, and allowing it looks up it
 test "a message to a provider that isn't allowed leads to its access page" {
     let s = fixture("setup-provider")
     s.setup = Setup { status: .Completed, reached: 4 }
-    s.setup_models.grants = client.Startup {}
+    s.setup_models.grants = client.Startup { providers: [.Anthropic] }
     s.screen = .Chat
     s.active = ""
     s.provider = "openai"
@@ -631,7 +634,7 @@ test "a message to a provider that isn't allowed leads to its access page" {
     s.starting = true
     s.failed(Pending { method: "thread/start", stamp: s.generation },"This provider isn't enabled by the server profile.")
     assert s.screen == .Onboarding && s.setup_models.expanded == "openai" && !s.starting
-    assert s.error.contains("Allow ") && s.draft_text() == "Keep this"
+    assert s.info.contains("Allow ") && s.error == "" && s.draft_text() == "Keep this"
     s.act(.Setup(.Close))
     assert s.screen == .Chat && s.draft_text() == "Keep this"
 }

@@ -6,7 +6,7 @@ fn model_sources(home: harness.Home, paths: config.CoworkPaths, specs: config_co
     let (registry, known) = provider_catalog_source(home, specs)?
     providers.ModelSources {
         paths: paths.clone(), specs: specs.clone(), registry, catalog: known, env: std.sys.EnvMap.empty(),
-        options: Map.new(), proxies: model_http.ProxySettings.none(),
+        options: Map.new(), proxies: home.proxies(),
     }
 }
 
@@ -15,9 +15,9 @@ fn profile_catalog(
     id: str, only: Option<protocol.ProviderId>, refresh: bool, edit: Option<protocol.Request>,
 ) -> protocol.ProviderCatalogEvent needs { ProviderEffects } fails { protocol.Fault } {
     let source = model_sources(home, paths, specs)?
-    let aws = providers.AwsLogin {}
-    defer aws.wipe()
     let saved = private_connections(paths)?
+    let aws = harness.bedrock_login(profile, saved)
+    defer aws.wipe()
     for p in protocol.ALL_PROVIDERS {
         if p != .Lmstudio { check_catalog_file(paths, p, .None)?; continue }
         let address = studio_address(home, profile, .None)?
@@ -46,7 +46,7 @@ fn profile_catalog(
         for p in protocol.ALL_PROVIDERS {
             if (only ?? p) != p || !provider_can_call(home, profile, p) { continue }
             if p == .Lmstudio { continue }
-            if p == .Bedrock && !static_aws(saved) { continue }
+            if p == .Bedrock && !harness.has_bedrock_login(saved) { continue }
             let is_program = p is .ClaudeSdk | .CodexCli | .AntigravityAcp
             if is_program && !has_program(commands, p) { continue }
             let question = providers.ModelsQuestion {
@@ -135,22 +135,16 @@ fn refresh_problem(p: protocol.ProviderId, name: str, why: str) -> str {
     "$name could not list its models (HTTP $status). Showing available models."
 }
 
-priv fn static_aws(saved: config.ConnectionStore) -> bool {
-    let .Some(c) = saved.services.get_view("bedrock") else { return false }
-    c.mode == .ApiKey || (c.mode == .Credentials && c.method_id is .Some("aws_keys" | "api_key"))
-}
-
 fn profile_status(
     home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, specs: config_core.ProviderSpecs, id: str, refresh: bool,
 ) -> protocol.ProviderStatusEvent needs { ProviderEffects } fails { protocol.Fault } {
     let saved = private_connections(paths)?
     let signins = refreshed_accounts(home, profile, paths, .None)
     let bedrock: Option<sign_in.BedrockLogin> = .None
-    if refresh && provider_can_call(home, profile, .Bedrock) && static_aws(saved) {
-        let aws = providers.AwsLogin {}
+    if refresh && provider_can_call(home, profile, .Bedrock) && harness.has_bedrock_login(saved) {
+        let aws = harness.bedrock_login(profile, saved)
         defer aws.wipe()
-        aws.use_saved(saved)
-        bedrock = providers.find_bedrock_login(model_http.ProxySettings.none(), mut aws)
+        bedrock = providers.find_bedrock_login(home.proxies(), mut aws)
     }
     let facts = sign_in.Facts {
         saved, checked_at: config.now_iso(), logins: signins, bedrock,

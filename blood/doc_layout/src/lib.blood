@@ -66,6 +66,8 @@
 /// - Notes are where the document says: at the bottom of the page, beneath the text, or at the end of a section or the document.
 ///   They are numbered as it says, with its own marks, and the lines above them are those of the file.
 /// - A footnote in a cell of several rows, or in a row that goes on, is on the page with its mark.
+/// - All shapes of a group or a canvas are drawn, also in older drawings (VML), with the fill, line, form and room for text that they
+///   say. Rust draws only the first one, and no canvas. The color behind a canvas isn't drawn.
 /// - Pictures and shapes beside the text are also drawn in headers, footers, cells and notes, and the text there goes around them.
 ///   Text goes around a picture on both sides, along its outline, or on the side that the file names. Older drawings have this too.
 ///   Rows and headers are high enough for their pictures, and words aren't split beside a picture.

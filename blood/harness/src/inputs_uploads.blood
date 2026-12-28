@@ -18,8 +18,9 @@ pub fn upload_name(raw: str) -> str fails { protocol.Fault } {
     if (try base.rfind("/")) is .Ok(at) { name = base[at+1..base.len()].trim() }
     if name is "" | "." | ".." || name.len() > 200 { fail invalid("Invalid upload filename.") }
     let clean = std.text.Builder.new()
+    let odd = if std.os.target() is .Windows { "<>\"|?*" } else { "" }
     for c in name.chars() {
-        if c < 32 || (c >= 127 && c <= 159) || c is ':' | 0x2028 | 0x2029 { clean.push_str("_") } else { let _ = clean.push_scalar(c) }
+        if c < 32 || (c < 127 && std.bytes.of_str(odd).contains(c.to_u8())) || (c >= 127 && c <= 159) || c is ':' | 0x2028 | 0x2029 { clean.push_str("_") } else { let _ = clean.push_scalar(c) }
     }
     std.text.Builder.finish(move clean)
 }
@@ -60,7 +61,7 @@ fn safe_upload(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fai
     // A path, unlike the client-supplied mention text, is repeated in the saved
     // attachment note. A dot component would change the name seen by Unix if a
     // preceding directory were a symlink. Reject it before resolving anything.
-    for piece in raw.split("/") { if piece == ".." { fail outside } }
+    for piece in raw.replace("\\","/").split("/") { if piece == ".." { fail outside } }
     let default_dir = config.join(ctx.cwd, "uploads")
     let own = if ctx.uploads == ctx.cwd { config.join(ctx.cwd, "User Uploads") } else { ctx.uploads.clone() }
     let fixed = for dir in [own, default_dir] {

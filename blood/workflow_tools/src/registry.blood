@@ -199,7 +199,7 @@ priv fn save(ctx: tool_core.Context, name: str, scope: tool_files.PrivateRoot, s
     let where = if scope is .ProjectWorkflows { "project" } else { "global" }
     let dir = scope.folder(ctx)
     let path = config.join(dir, "${name}.ts")
-    let .Some(base) = (try std.path.parent(dir)).ok() else { fail tool_core.error("Invalid workflow folder.") }
+    let .Some(base) = (try host_path.parent(dir)).ok() else { fail tool_core.error("Invalid workflow folder.") }
     check_inside(base, path)?
     let before = status(path)?
     if before is .Some(old) {

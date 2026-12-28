@@ -81,7 +81,7 @@ fn rich_text(text: str) -> Vec<Block> { read_blocks(text,false) }
 
 /// `open` is for a text whose end is still being written.
 priv fn read_blocks(raw: str, open: bool) -> Vec<Block> {
-    let whole = without_marks(raw)
+    let whole = with_spaced_links(without_marks(raw))
     let text = if open { mended(whole) } else { move whole }
     let r = Reader {}
     let from: u64 = 0
@@ -150,7 +150,7 @@ priv fn Reader.start(mut r: Reader, doc: markdown.Document, tag: markdown.Tag) {
         .Strikethrough => r.strike += 1
         .Link(target) => {
             let address = r.literal(doc.text_of(target.address).to_owned())
-            if safe_link(address) || project_attachment(address) { r.link = address }
+            r.link = if safe_link(address) { address } else { linked_file(address) }
         }
         .Image(target) => {
             let address = r.literal(doc.text_of(target.address).to_owned())
@@ -267,16 +267,18 @@ priv fn without_plain_tags(text: str) -> str {
 
 /// Makes links of web addresses that stand in a text as they are.
 priv fn with_addresses(move spans: Vec<Span>) -> Vec<Span> {
-    if !spans.any({ s => s.link == "" && !s.code && !s.math && s.text.contains("https://") }) { return spans }
+    if !spans.any({ s => s.link == "" && !s.code && !s.math && next_web(s.text,0) < s.text.len() }) { return spans }
     let out: Vec<Span> = []
     for s in spans {
         if s.link != "" || s.code || s.math { out.push(s.clone()); continue }
         let from: u64 = 0
         let at: u64 = 0
-        while (try s.text.find_from("https://",at)) is .Ok(start) {
+        while true {
+            let start = next_web(s.text,at)
+            if start >= s.text.len() { break }
             let end = address_end(s.text,start)
             at = end
-            if start > 0 && is_ascii_word(s.text.byte(start-1)) || !safe_link(s.text[start..end]) { at = std.num.max(end,start+8); continue }
+            if start > 0 && is_ascii_word(s.text.byte(start-1)) || !safe_link(s.text[start..end]) { at = std.num.max(end,start+7); continue }
             if start > from { let part = s.clone(); part.text = s.text[from..start].clone(); out.push(move part) }
             let link = s.clone()
             link.text = s.text[start..end].clone()
@@ -287,6 +289,12 @@ priv fn with_addresses(move spans: Vec<Span>) -> Vec<Span> {
         if from < s.text.len() { let part = s.clone(); part.text = s.text[from..].clone(); out.push(move part) }
     }
     out
+}
+
+/// Where the next web address begins, or the end of the text.
+priv fn next_web(text: str, from: u64) -> u64 {
+    if from >= text.len() { return text.len() }
+    std.num.min(text.find_from("https://",from) ?? text.len(),text.find_from("http://",from) ?? text.len())
 }
 
 /// Where a web address ends. The full stop of a sentence and the bracket around an address are no part of it.
@@ -347,20 +355,16 @@ priv fn Reader.close(mut r: Reader) {
 fn code_path(code: str) -> str {
     let token = code.trim_view()
     if token.is_empty() || token.len() > 260 || token.starts_with("-") || token.contains("://") { return "" }
+    if is_spaced_file(token.to_owned()) && project_attachment(token.to_owned()) { return token.to_owned() }
     for b in std.bytes.of_str(token) { if b <= 32 { return "" } }
-    let path = token.to_owned()
     // A line and a column can follow.
-    for _ in 0..2 {
-        let .Ok(parts) = try path.rsplit_once(":") else { break }
-        if !all_digits(parts.after) { break }
-        path = parts.before.clone()
-    }
+    let path = without_line(token.to_owned())
     if path.starts_with("./") { path = path[2..].clone() }
     let known = file_extension(path) is "rs" | "ts" | "tsx" | "js" | "jsx" | "json" | "toml" | "md" | "mdx" | "py" | "go" | "css" | "html" | "yml" | "yaml" | "sh" | "sql" | "blood"
-    if (known || path.contains("/")) && project_attachment(path) { path } else { "" }
+    if (known || is_office_file(path) || path.contains("/")) && project_attachment(path) { path } else { "" }
 }
 
-priv fn all_digits(text: str) -> bool {
+fn all_digits(text: str) -> bool {
     for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }
     !text.is_empty()
 }

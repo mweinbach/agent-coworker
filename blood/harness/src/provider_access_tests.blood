@@ -89,3 +89,14 @@ test "disabled or disconnected services and unprepared agent programs fail witho
         }
     }
 }
+
+test "search keys from the environment count where the settings have none" {
+    provide { std.sys.Host } {
+        let saved = config.ConnectionStore.empty()
+        saved.tool_api_keys = .Some(config.ToolApiKeys { exa: .Some("saved"), parallel: .Some(" ") })
+        let h = Home { cwd: "/private", root: "/test", provider: .Openai, model: "local", profile: .Some(Profile { enabled: [.Openai], saved: .Some(saved) }),
+            search_keys: config.ToolApiKeys { exa: .Some("env"), parallel: .Some("env") } }
+        let keys = tool_keys(h)
+        assert keys.exa == .Some("saved") && keys.parallel == .Some("env") && keys.perplexity.is_none()
+    }
+}

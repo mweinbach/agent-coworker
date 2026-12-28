@@ -92,6 +92,24 @@ test "workspace refuses traversal, sibling prefixes, bad encoding and multi-comp
     }
 }
 
+test "workspace files keep names that end in a space or have a backslash" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        std.sys.write_text("${home.cwd}/trail ","with a space")?
+        std.sys.write_text("${home.cwd}/trail","without")?
+        std.sys.write_text("${home.cwd}/back\\slash","one name")?
+        assert std.bytes.to_str(get_file(home,"preview","path=trail%20")?.body)? == "with a space"
+        assert std.bytes.to_str(get_file(home,"preview","path=trail")?.body)? == "without"
+        assert std.bytes.to_str(get_file(home,"preview","path=${home.cwd}/back%5Cslash")?.body)? == "one name"
+        assert (try get_file(home,"read","path=%20")) is .Err(e) && e.status == 400
+        let _ = mutate_entry(home,"trash",loose.object([("path",loose.text("trail "))]).encode())?
+        assert (try std.sys.Fs.lstat("${home.cwd}/trail ")).is_err() && std.sys.Fs.read_text("${home.cwd}/trail")? == "without"
+    }
+}
+
 test "workspace links confer neither access nor metadata and cannot redirect mkdir" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {

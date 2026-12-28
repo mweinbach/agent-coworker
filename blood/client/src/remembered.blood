@@ -1,0 +1,105 @@
+/// The home that the app and the command line share when nobody names another, and what the user allowed there.
+namespace client
+
+pub const HOME_BASENAME: str = ".cowork-blood-desktop"
+pub const ALLOWED_BASENAME: str = "allowed-providers.json"
+
+/// The home for someone who chose none. Makes it if it is new.
+pub fn usual_home() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let user = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if !std.path.is_abs(user) { fail problem("This computer doesn't say where your home folder is. Choose a folder with --home.") }
+    let home = std.path.join(user,HOME_BASENAME)
+    if !(std.sys.Fs.exists(home) ?? false) {
+        std.sys.Fs.create_dir_mode(home,448) catch { _ => fail problem("Can't make the folder $home. Choose another with --home.") }
+    }
+    home
+}
+
+/// Providers that the user allowed, and the programs that they picked for some of them.
+pub struct Remembered {
+    pub providers: Vec<protocol.ProviderId> = [],
+    pub programs: Vec<(protocol.ProviderId,str)> = [],
+}
+
+pub fn Remembered.read(body: str) -> Remembered {
+    let out = Remembered {}
+    let v = std.json.Value.parse(body) ?? return out
+    let .Some(.List { items }) = v.get_view("providers") else { return out }
+    for i in 0..std.num.min(64,items.len()) {
+        let name = items[i].as_str() ?? continue
+        if provider(name) is .Some(id) && !out.providers.contains(id) { out.providers.push(id) }
+    }
+    for id in out.providers.clone() {
+        let path = loose.text_at(loose.member(v,"programs") ?? .Null,id.text()) ?? ""
+        if id is .ClaudeSdk | .CodexCli | .AntigravityAcp && is_program_path(path) { out.programs.push((id,path)) }
+    }
+    out
+}
+
+pub fn is_program_path(path: str) -> bool {
+    path.len() <= 4096 && std.path.is_abs(path) && !path.contains("\u{0}") && !path.contains("\n") && !path.contains("\r")
+}
+
+/// The providers with a saved key or credentials in `connections.json`. The user connected them, so they stay allowed.
+pub fn saved_connections(body: str) -> Vec<protocol.ProviderId> {
+    let out: Vec<protocol.ProviderId> = []
+    let v = std.json.Value.parse(body) ?? return out
+    let .Some(.Object { keys, values }) = v.get_view("services") else { return out }
+    for i in 0..std.num.min(64,std.num.min(keys.len(),values.len())) {
+        if (loose.text_at(values[i],"mode") ?? "") is "api_key" | "credentials" && provider(keys[i]) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+/// One that a user can still allow, by the name that we write.
+priv fn provider(name: str) -> Option<protocol.ProviderId> {
+    let id = protocol.ProviderId.parse(name) ?? return .None
+    if id.text() == name && name != "baseten" { .Some(id) } else { .None }
+}
+
+/// What the app would give its server in this home, for a command without choices of its own. Never YOLO mode.
+pub fn Startup.remembered(home: str) -> Startup needs { std.sys.Fs } {
+    let own = Remembered.read(small_file(std.path.join(home,ALLOWED_BASENAME)))
+    let g = Startup { downloads: true, mcp: true }
+    g.providers = own.providers.clone()
+    for id in saved_connections(small_file(std.path.join(home,".cowork/auth/connections.json"))) { if !g.providers.contains(id) { g.providers.push(id) } }
+    for id in g.providers { if !(id is .ClaudeSdk | .Lmstudio | .AntigravityAcp) { g.settings = true } }
+    // The server doesn't start with a program that is gone. It then looks for another one.
+    for (id,path) in own.programs { if std.sys.Fs.exists(path) ?? false { g.programs.push((id,path.clone())) } }
+    let app = std.json.Value.parse(small_file(std.path.join(home,"desktop-preferences.json"))) ?? .Null
+    g.tools = if app.get_view("tools") is .Some(x) { x.as_bool() ?? true } else { true }
+    let memory = loose.text_at(loose.member(app,"options") ?? .Null,"memory") ?? ""
+    g.memory = .Some(if memory is "off" | "review" { memory } else { "auto" })
+    g
+}
+
+pub fn small_file(path: str) -> str needs { std.sys.Fs } {
+    let body: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,4194304)?
+        std.text.from_utf8_slice(bytes.view_of())?.clone()
+    }
+    body ?? ""
+}
+
+test "a command starts with what the user allowed in the app" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let fresh = Startup.remembered(home)
+        assert fresh.providers.is_empty() && !fresh.settings && fresh.tools && fresh.mcp && fresh.downloads && fresh.memory == .Some("auto") && fresh.valid()
+        let tool = std.path.join(home,"claude")
+        std.sys.write_text(tool,"")?
+        std.sys.Fs.make_dir_all(std.path.join(home,".cowork/auth"))?
+        let allowed = loose.object([
+            ("providers",loose.list([loose.text("claude-sdk"),loose.text("codex-cli"),loose.text("baseten"),loose.text("nobody")])),
+            ("programs",loose.object([("claude-sdk",loose.text(tool)),("codex-cli",loose.text(std.path.join(home,"gone")))])),
+        ])
+        std.sys.write_text(std.path.join(home,ALLOWED_BASENAME),allowed.encode())?
+        std.sys.write_text(std.path.join(home,".cowork/auth/connections.json"),r#"{"services":{"google":{"mode":"api_key"},"openai":{"mode":"oauth_pending"}}}"#)?
+        std.sys.write_text(std.path.join(home,"desktop-preferences.json"),r#"{"tools":false,"options":{"memory":"review","yolo":true}}"#)?
+        let g = Startup.remembered(home)
+        assert g.providers == [.ClaudeSdk,.CodexCli,.Google] && g.programs == [(.ClaudeSdk,tool)] && g.settings && g.valid()
+        assert !g.tools && g.memory == .Some("review")
+    }
+}

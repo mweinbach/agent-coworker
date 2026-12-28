@@ -25,8 +25,8 @@ fn setup_dialog(s: State, mut v: ui.View<Msg>, page: Paint) {
                 if s.error != "" { notice(mut v,p,"error",.Bad,shorten(s.error,320)) { _ => } }
                 if s.info != "" { notice(mut v,p,"info",.Info,shorten(s.info,320)) { _ => } }
                 match s.setup.step {
-                    0 => welcome(mut v,p)
-                    1 => workspace_step(s,mut v,p)
+                    0 => { welcome(mut v,p); earlier_card(s,mut v,p) }
+                    1 => { workspace_step(s,mut v,p); earlier_card(s,mut v,p) }
                     2 => setup_providers(s,mut v,p)
                     3 => setup_defaults(s,mut v,p)
                     _ => setup_first_chat(s,mut v,p)

@@ -55,3 +55,20 @@ test "unsafe terminal strings, cursor moves and C1 sequences are removed even ac
     assert sanitize("\x1bPdon't show this\x07ok\x08\r\u{202e}done") == "okdone"
     assert field("ok\n> \x1b]clipboard\u{9c}\u{202e}") == "ok\\n> \\x1b]clipboard\\u{9c}\\u{202e}"
 }
+
+test "without a home of its own a command uses the one of the app, and makes it when it is the first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let user = tmp.path().clone()
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME",user.clone()),("USERPROFILE",user.clone())])?), std.sys.Stdio.Capture } {
+            // The server isn't there, which comes after the home.
+            assert run_cli(["--dir",user.clone(),"--server",std.path.join(user,"no-server"),"hello"]) == 1
+            let said = std.sys.Stdio.Capture.stderr_text()?
+            assert said != "" && !said.contains("COWORK_HOME_OVERRIDE")
+        }
+        let made = std.sys.Fs.stat(std.path.join(user,client.HOME_BASENAME))?
+        assert made.kind is .Dir
+        if !(std.os.target() is .Windows) { assert made.mode & 0o777 == 0o700 }
+    }
+}

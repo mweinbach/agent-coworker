@@ -169,6 +169,12 @@ fn chats_page(s: State, mut v: ui.View<Msg>, p: Paint) {
                 press(mut v,p,"open","","Import conversations…",.Soft,open,.ConversationImport(.Open))
             }
         }
+        if s.earlier.folder != "" {
+            v.col("earlier",ui.Box { gap: 10.0 }) { mut v =>
+                section_header(mut v,p,"header","Earlier Cowork app","What you made in the Cowork app that was on this computer before.",0.0) { mut v => nothing(mut v) }
+                earlier_words(s,mut v,p)
+            }
+        }
         v.col("retention",ui.Box {}) { mut v =>
             section_header(mut v,p,"header","Retention","Delete archived chats for good after a chosen period.",0.0) { mut v => nothing(mut v) }
             setting(mut v,p,"keep",Setting { title: "Auto-delete archived chats", about: "Permanently deletes archived chats and their transcripts in every workspace once they have been archived this long.", first: true, wide: 210.0 }) { mut v =>

@@ -1,0 +1,134 @@
+/// Copies chats from another `sessions.db`, such as the one of the Rust app, into this one.
+namespace storage
+
+/// What came over from the other database.
+pub struct Brought {
+    /// Chats a user started. Their agents come along and aren't counted.
+    pub chats: u64 = 0,
+    /// Chats this database already had, or that were deleted here.
+    pub known: u64 = 0,
+    pub failed: u64 = 0,
+    /// The folders of the new chats that work in another folder now, see [[MovedChats]].
+    pub left: Vec<str> = [],
+}
+
+/// Chats that worked in a folder below `from` work in `to` from now on.
+pub struct MovedChats { pub from: str, pub to: str }
+
+priv fn MovedChats.folder(m: MovedChats, old: str) -> str needs { std.sys.Fs } {
+    if m.from != "" && old != "" && config.is_strictly_inside(m.from, old) { m.to.clone() } else { old.clone() }
+}
+
+/// What belongs to a chat, and the column with the chat's id. Tasks have no tables here: Blood doesn't have them, and
+/// their chats become ordinary ones. Creation keys only matter to the program that made them.
+priv const PARTS: [(str, str); 8] = [
+    ("session_state", "session_id"),
+    ("session_events", "session_id"),
+    ("session_model_stream_chunks", "session_id"),
+    ("session_snapshots", "session_id"),
+    ("thread_journal_events", "thread_id"),
+    ("thread_journal_failures", "thread_id"),
+    ("thread_metadata", "thread_id"),
+    ("external_conversation_imports", "imported_session_id"),
+]
+
+/// Adds the chats of `other` that this database doesn't have. A chat that is here, or was deleted here, stays as it is,
+/// so this can run again.
+///
+/// Every chat is one transaction. One that can't be read is counted and left out.
+pub fn SessionDb.bring_sessions(mut db: SessionDb, mut other: SessionDb, moved: MovedChats) -> Brought needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let skip: Set<str> = Set.new()
+    let here = db.read(|mut tx: bsqlite.Database| -> bsqlite.RowSet {
+        tx.query("SELECT session_id FROM sessions UNION SELECT session_id FROM deleted_sessions")?
+    })?
+    for i in 0..here.len() { let _ = skip.insert(text_at(here, i, 0) ?? "") }
+    let there = other.read(|mut tx: bsqlite.Database| -> bsqlite.RowSet {
+        tx.query("SELECT session_id, parent_session_id, working_directory FROM sessions ORDER BY created_at, rowid")?
+    })?
+    let sections = db.bring_sections(mut other, moved)?
+    let done = Brought {}
+    for i in 0..there.len() {
+        let id = text_at(there, i, 0) ?? ""
+        let own = text_at(there, i, 1) is .None
+        if skip.contains(id) {
+            if own { done.known += 1 }
+            continue
+        }
+        let copied: Option<()> = try db.bring_session(mut other, id, moved, sections)
+        if copied is .None { done.failed += 1; continue }
+        if own { done.chats += 1 }
+        let old = text_at(there, i, 2) ?? ""
+        if moved.folder(old) != old && !done.left.contains(old) { done.left.push(old) }
+    }
+    done
+}
+
+priv fn SessionDb.bring_session(mut db: SessionDb, mut other: SessionDb, id: str, moved: MovedChats, sections: Map<str, str>) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let parts: Vec<(str, bsqlite.RowSet)> = []
+    other.read(|mut tx: bsqlite.Database| {
+        parts.push(("sessions", tx.query_params("SELECT * FROM sessions WHERE session_id = ?1", [text(id)])?))
+        for (table, key) in PARTS {
+            parts.push((table.clone(), tx.query_params("SELECT * FROM ${table} WHERE ${key} = ?1", [text(id)])?))
+        }
+    })?
+    db.write("bring_session", |mut tx: bsqlite.Database| {
+        for (table, rows) in parts {
+            for i in 0..rows.len() {
+                let row = row_values(rows, i)
+                for (name, value) in mut row {
+                    if name is "working_directory" | "project_path" && value.as_str() is .Some(old) { value = text(moved.folder(old)) }
+                    if name == "section_id" && value.as_str() is .Some(old) { value = maybe_text(sections.get_cloned(old)) }
+                }
+                insert_new(mut tx, table, row)?
+            }
+        }
+    })?
+}
+
+/// Brings the sections that chats are sorted into, and says which section here stands for each.
+priv fn SessionDb.bring_sections(mut db: SessionDb, mut other: SessionDb, moved: MovedChats) -> Map<str, str> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let rows = other.read(|mut tx: bsqlite.Database| -> bsqlite.RowSet { tx.query("SELECT * FROM thread_sections")? })?
+    let out: Map<str, str> = Map.new()
+    if rows.is_empty() { return out }
+    db.write("bring_sections", |mut tx: bsqlite.Database| {
+        for i in 0..rows.len() {
+            let row = row_values(rows, i)
+            let project = moved.folder(text_in(rows, i, "project_path") ?? "")
+            for (name, value) in mut row { if name == "project_path" { value = text(project) } }
+            insert_new(mut tx, "thread_sections", row)?
+            // One with the same name in the same project takes its place.
+            let found = tx.query_params("SELECT section_id FROM thread_sections WHERE project_path = ?1 AND name = ?2",
+                [text(project), text(text_in(rows, i, "name") ?? "")])?
+            if text_at(found, 0, 0) is .Some(here) { out.insert(text_in(rows, i, "section_id") ?? "", here) }
+        }
+    })?
+    out
+}
+
+priv fn row_values(rows: bsqlite.RowSet, row: u64) -> Vec<(str, bsqlite.OwnedVal)> {
+    let out: Vec<(str, bsqlite.OwnedVal)> = []
+    for i in 0..rows.columns.len() {
+        let .Some(value) = rows.cell(row, i) else { continue }
+        let own: bsqlite.OwnedVal = value.to_owned()
+        out.push((rows.columns[i].name.clone(), move own))
+    }
+    out
+}
+
+priv fn insert_new(mut tx: bsqlite.Database, table: str, row: Vec<(str, bsqlite.OwnedVal)>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    let marks: Vec<str> = []
+    let values: Vec<bsqlite.OwnedVal> = []
+    for (name, value) in row {
+        names.push(name.clone())
+        marks.push("?${names.len()}")
+        values.push(value.clone())
+    }
+    let _ = tx.exec_params("INSERT OR IGNORE INTO ${table} (${std.text.join(names, ", ")}) VALUES (${std.text.join(marks, ", ")})", values)?
+}

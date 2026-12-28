@@ -80,22 +80,33 @@ pub fn Options.attached(o: Options, line: str) -> Options fails { Error } {
     settings
 }
 
-struct Runtime { argv0: str = "", env: std.sys.EnvMap = std.sys.EnvMap.empty() }
+/// `path` is the program that runs, as the system says it.
+struct Runtime { path: str = "", argv0: str = "", env: std.sys.EnvMap = std.sys.EnvMap.empty() }
 
-fn Runtime.capture() -> Runtime needs { std.sys.Env } {
+/// What the packager says about the program that runs. Nothing for a build from the sources.
+pub fn installed() -> Option<config.Installed> needs { std.sys.Fs, std.sys.Process } { config.installed(std.sys.Process.self_path() ?? "") }
+
+/// The version of the program that runs.
+pub fn own_version() -> str needs { std.sys.Fs, std.sys.Process } { config.installed_version(std.sys.Process.self_path() ?? "") }
+
+fn Runtime.capture() -> Runtime needs { std.sys.Env, std.sys.Process } {
     // The agent's commands need the user's own environment, and the server hands it on to them.
     let env = runtime_core.user_env(std.sys.Env.snapshot())
     for k in ["COWORK_HOME_OVERRIDE","COWORK_SERVER_BINARY","COWORK_DISABLE_RUNTIME","COWORK_RUNTIME_ALLOW_NETWORK","COWORK_MODELS_DEV_REFRESH"] {
         if std.sys.Env.var(k) is .Some(value) { env = env.clone().set(k,value) ?? continue }
     }
     let program = if std.os.argv0_bytes() is .Some(raw) { raw.to_str() ?? "" } else { "" }
-    Runtime { argv0: program, env }
+    Runtime { path: std.sys.Process.self_path() ?? "", argv0: program, env }
 }
 
 priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs } fails { Error } {
     let path = if o.server != "" { o.server.clone() } else { runtime.env.get("COWORK_SERVER_BINARY") ?? "" }
     if path != "" { return config.canonicalize(path) }
     let file = if std.os.target() is .Windows { "cowork-server.exe" } else { "cowork-server" }
+    if runtime.path != "" {
+        let beside = config.join(std.path.parent(config.canonicalize(runtime.path)) ?? "",file)
+        if std.sys.Fs.exists(beside) ?? false { return beside }
+    }
     let program = runtime.argv0.clone()
     let no_binary = problem("Could not locate cowork-server. Set COWORK_SERVER_BINARY to the server executable.")
     let executable = if program.contains("/") || program.contains("\\") {
@@ -134,17 +145,25 @@ fn launch(o: Options, runtime: Runtime) -> agent_program.Program needs { std.sys
     o.append_mobile(mut args)?
     o.startup.append_to(mut args)?
     if o.yolo { args.push("--yolo") }
+    if o.bring is .Some(b) { for a in ["--bring-from",b.from.clone(),"--bring-chats",b.chats.clone()] { args.push(a.clone()) } }
     let sidecar = agent_program.Launch { name: "cowork-server", command: discover(o,runtime)?, cwd: dir, args, env, most_line: 65_536 }
     agent_program.Program.start(sidecar) catch { _ => fail problem("Could not start cowork-server. Check COWORK_SERVER_BINARY.") }
 }
 
-fn Worker.wait_for_server(w: Worker, mut child: agent_program.Program, mobile_host: str, relay: Option<Relay>) -> Endpoint needs { std.sys.Clock } fails { Error } {
-    let due = http.read_deadline(std.sys.Clock.now(), if relay.is_some() { 90_000 } else { 20_000 })
+fn Worker.wait_for_server(w: Worker, mut child: agent_program.Program, mobile_host: str, relay: Option<Relay>, bringing: bool = false) -> Endpoint needs { std.sys.Clock } fails { Error } {
+    let patience: u64 = if relay.is_some() { 90_000 } else { 20_000 }
+    // Years of chats can take long on a slow disk.
+    let due = http.read_deadline(std.sys.Clock.now(), if bringing { 3_600_000 } else { patience })
     while !w.stopped() && std.sys.Clock.now() < due {
         match (child.next(20_000_000) catch { _ => fail problem("Could not read the server startup message.") }) {
             .Line { text } => {
                 if text.len() > 65_536 { fail problem("Server startup message too long.") }
                 let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => continue }
+                if bringing && loose.text_at(v,"type") == .Some("brought_over") {
+                    due = http.read_deadline(std.sys.Clock.now(),patience)
+                    let _ = w.deliver(.BroughtOver(v))
+                    continue
+                }
                 if loose.text_at(v,"type") == .Some("server_listening") { return bootstrap(text,mobile_host,relay)? }
             }
             .Nothing => {}

@@ -1,0 +1,83 @@
+/// Chats and memories, which are in SQLite files that the other app may have open right now.
+namespace bring_over
+
+/// Copies a database with what still waits in its `-wal` file. The other app writes under the same lock, so the copy is
+/// whole. We never open the original: that could change it, and on Windows it would shut the other app out.
+priv fn copy_database(root: str, path: str, to: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    storage.Error, std.os.Errno, std.sys.IoError
+} {
+    let lock = storage.WriteLock.acquire(root, "bring_over", storage.WriteLockOptions { acquire_timeout_ms: 10_000 })?
+    defer storage.WriteLock.release(move lock)
+    for suffix in ["", "-wal"] {
+        let from = "$path$suffix"
+        if std.sys.Fs.exists(from)? { let _ = std.sys.Fs.copy_file(from, "$to$suffix")? }
+    }
+}
+
+fn bring_chats(order: Order, temp: str, mut report: Report) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let path = config.join(order.from, "sessions.db")
+    let old = config.join(order.from, "sessions")
+    if !exists(path) && !exists(old) { return }
+    let root = config.join(temp, "chats")
+    let done: Option<storage.Brought> = try {
+        config.ensure_private_dir(root)?
+        if exists(path) { copy_database(order.from, path, config.join(root, "sessions.db"))? }
+        let there = storage.SessionDb.open(storage.OpenOptions { root_dir: root, sessions_dir: .Some(old) })?
+        defer storage.SessionDb.close(move there)
+        if there.quarantined is .Some(_) { report.problems.push("The other app's list of chats is damaged. Open that app once, then try again.") }
+        let here = storage.SessionDb.open(storage.OpenOptions { root_dir: order.to.clone() })?
+        defer storage.SessionDb.close(move here)
+        here.bring_sessions(mut there, storage.MovedChats { from: config.join(order.from, "chats"), to: order.chats.clone() })?
+    }
+    let .Some(all) = move done else {
+        report.problems.push("The chats could not be read. Check that the disk isn't full, close the other app, then try again.")
+        return
+    }
+    report.chats = all.chats
+    report.known = all.known
+    report.failed = all.failed
+    let lost: u64 = 0
+    for folder in all.left { lost += bring_chat_files(folder, order.chats) }
+    if lost > 0 { report.problems.push(if lost == 1 { "One file from a chat without a project could not be copied." } else { "$lost files from chats without a project could not be copied." }) }
+}
+
+/// The files of a chat without a project. All of those share a folder here, so when one of the names is taken, the chat's
+/// files get a folder of their own in it.
+priv fn bring_chat_files(from: str, to: str) -> u64 needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(from) else { return 0 }
+    let taken = false
+    let count: u64 = 0
+    for e in entries {
+        if e.name == ".cowork" { continue }
+        count += 1
+        if exists(config.join(to, e.name)) { taken = true }
+    }
+    if count == 0 { return 0 }
+    let into = if taken { config.join(to, std.path.file_name_in(std.path.host_flavor(), from) ?? "older chat") } else { to.clone() }
+    let lost: u64 = 0
+    for e in entries {
+        if e.name == ".cowork" { continue }
+        lost += fill(config.join(from, e.name), config.join(into, e.name))
+    }
+    lost
+}
+
+fn bring_memories(order: Order, temp: str, mut report: Report) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let name = config.MEMORY_DB_NAME.clone()
+    let old = storage.MemoryStore { workspace_db: config.join(temp, "chat-$name"), user_db: config.join(temp, name) }
+    let new = storage.MemoryStore { workspace_db: config.join(config.join(order.chats, ".cowork"), name), user_db: config.join(order.to, name) }
+    // The chats without a project have memories together.
+    let shared = config.join(config.join(config.join(order.from, "chats"), ".cowork"), name)
+    for (scope, from, copy) in [(storage.MemoryScope.User, config.join(order.from, name), old.user_db.clone()), (.Workspace, shared, old.workspace_db.clone())] {
+        if !exists(from) { continue }
+        let done: Option<()> = try {
+            copy_database(order.from, from, copy)?
+            for m in old.list(.Some(scope))? {
+                if new.get(m.id, .Some(scope))?.is_some() { continue }
+                let _ = new.save(scope, .Some(m.id.clone()), m.content, false)?
+                report.items += 1
+            }
+        }
+        if done is .None { report.problems.push("Some memories could not be read.") }
+    }
+}

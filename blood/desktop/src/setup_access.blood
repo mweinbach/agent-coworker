@@ -52,7 +52,7 @@ fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file:
     let picked = file != ""
     if picked {
         if client_name(id) == "" || s.setup_models.has_program(id.text()) { return }
-        if !is_program_path(file) {
+        if !client.is_program_path(file) {
             s.error = "Choose the installed program, without command-line arguments."
             return
         }

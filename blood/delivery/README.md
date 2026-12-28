@@ -52,9 +52,19 @@ The command takes the platform, a numeric `major.minor.patch` version, an input 
 | --- | --- | --- |
 | `macos-aarch64`, `macos-x86_64` | `Cowork Blood.app` with its own identifier, Info.plist and Contents/Resources | `.app.tar.zst` rooted at `Cowork.app`, with `darwin-<cpu>` |
 | `windows-aarch64`, `windows-x86_64` | `Cowork Blood` with all three .exe files at its root | `.tar.zst` at the install-directory root, with `windows-<cpu>` |
-| `linux-aarch64`, `linux-x86_64` | `Cowork.AppDir` with `AppRun`, a desktop entry and the three programs in `usr/bin` | A development `.AppDir.tar.zst` checked by private extraction. Only prebuilt `Cowork.AppImage` and `Cowork.deb` inputs generate native `linux-<cpu>-appimage` and `linux-<cpu>-deb` targets |
+| `linux-aarch64`, `linux-x86_64` | `Cowork.AppDir` with `AppRun`, a desktop entry and the three programs in `usr/bin`, with `libwgpu_native.so` | A development `.AppDir.tar.zst` checked by private extraction. Only prebuilt `Cowork.AppImage` and `Cowork.deb` inputs generate native `linux-<cpu>-appimage` and `linux-<cpu>-deb` targets |
+
+Each package has a `cowork-package.json` with its version and update target, beside the programs or in `Contents/Resources` on a Mac. The programs read it for `--version`, and the app shows it under **Settings → Updates**.
+
+The Linux app draws with `libwgpu_native.so`, which no distribution has. Put that file beside the three programs in the input directory. The packager copies it into `usr/bin` and changes the library folder in the packaged copy of the app to its own folder. Without the file it refuses to make a package that would only start on the computer that built it. The other libraries come with any Linux desktop: Wayland, XCB, xkbcommon, HarfBuzz, Fontconfig, FreeType, D-Bus and OpenSSL 3. The app also needs a Vulkan driver. A program runs on distributions with the same or a newer glibc than the one of the build computer.
 
 The Mac launch program is `Contents/MacOS/Cowork`. Its sibling is `cowork-server`. The CLI is `Contents/Helpers/cowork` with relative links to the same desktop and server named `cowork-desktop` and `cowork-server`. `Cowork` and `cowork` cannot share a directory on a case-insensitive volume. `delivery.discover` checks the programs, resolves bundled aliases and verifies both sibling lookups. It never executes code or consults PATH. The Linux AppRun link points into `usr/bin`. Build Mac and Linux layouts on a host with executable modes and symbolic links.
+
+## Update and uninstall
+
+A package can't update itself, as it has no release key. Quit Cowork and put the new version in the place of the old one. Chats, settings and keys are in `~/.cowork-blood-desktop`, outside the package, and the new version opens them. An older version refuses chats that a newer one has converted.
+
+To uninstall, delete the package. Your data stays for the next installation. To remove that too, delete `~/.cowork-blood-desktop`. Projects keep a `.cowork` folder with their own settings. If you came from the Rust app, its `~/.cowork` isn't touched by either.
 
 ## What the check proves
 

@@ -1,0 +1,42 @@
+/// Copies files and folders that aren't here yet. Links stay behind, as they could lead anywhere.
+namespace bring_over
+
+/// Copies each entry that `to` doesn't have. An entry appears whole or not at all, so that half a skill can't count as one.
+fn bring_entries(from: str, to: str, name: str, mut report: Report) needs { std.sys.Fs, std.sys.Random } {
+    let .Ok(entries) = try std.sys.Fs.list(from) else { return }
+    let lost: Vec<str> = []
+    for e in entries {
+        let target = config.join(to, e.name)
+        if e.name.starts_with(".") || exists(target) { continue }
+        let nonce = std.sys.Random.bytes(8) catch { _ => { lost.push(e.name.clone()); continue } }
+        let half = config.join(to, ".bringing-${std.enc.hex_str(nonce)}")
+        let whole = fill(config.join(from, e.name), half) == 0 && exists(half) && (try std.sys.Fs.rename(half, target)).is_ok()
+        if whole { report.items += 1 } else {
+            std.sys.Fs.remove_tree(half) catch { std.sys.IoError { .. } => {} }
+            lost.push(e.name.clone())
+        }
+    }
+    if !lost.is_empty() { report.problems.push("Could not copy these from $name: ${std.text.join(lost, ", ")}.") }
+}
+
+/// Copies what's missing at any depth, and says how many files couldn't be copied.
+fn fill_folder(from: str, to: str) -> u64 needs { std.sys.Fs } {
+    let found = try std.sys.Fs.lstat(from)
+    if found is .Ok(s) && s.kind is .Dir { fill(from, to) } else { 0 }
+}
+
+/// Copies a file or a folder without replacing anything. A link counts as lost.
+fn fill(from: str, to: str) -> u64 needs { std.sys.Fs } {
+    let .Ok(what) = try std.sys.Fs.lstat(from) else { return 1 }
+    if what.kind is .File {
+        if exists(to) { return 0 }
+        if (try std.path.parent_in(std.path.host_flavor(), to)) is .Ok(up) { std.sys.Fs.make_dir_all(up) catch { std.sys.IoError { .. } => return 1 } }
+        return if (try std.sys.Fs.copy_file(from, to)).is_ok() { 0 } else { 1 }
+    }
+    if !(what.kind is .Dir) { return 1 }
+    config.ensure_private_dir(to) catch { std.sys.IoError { .. } => return 1 }
+    let .Ok(entries) = try std.sys.Fs.list(from) else { return 1 }
+    let lost: u64 = 0
+    for e in entries { lost += fill(config.join(from, e.name), config.join(to, e.name)) }
+    lost
+}

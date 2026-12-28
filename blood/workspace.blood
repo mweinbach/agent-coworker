@@ -13,6 +13,7 @@ Workspace {
         "config",
         "prompts",
         "storage",
+        "bring_over",
         "inference",
         "chat_completions",
         "anthropic_messages",

@@ -2,8 +2,6 @@
 /// copy of the app that writes its settings can't lose them.
 namespace desktop
 
-const ALLOWED_BASENAME: str = "allowed-providers.json"
-
 struct Allowed {
     providers: Vec<protocol.ProviderId> = [],
     /// The programs that the user picked. For the others the server looks itself.
@@ -12,16 +10,8 @@ struct Allowed {
 }
 
 fn Allowed.read(body: str) -> Allowed {
-    let out = Allowed {}
-    let .Ok(data) = try std.json.Value.parse(body) else { return out }
-    for name in strings(data,"providers",64) {
-        if may_allow(name) && protocol.ProviderId.parse(name) is .Some(id) && !out.providers.contains(id) { out.providers.push(id) }
-    }
-    for id in out.providers.clone() {
-        let path = string(get(data,"programs"),id.text())
-        if client_name(id) != "" && is_program_path(path) { out.programs.push((id,path)) }
-    }
-    out
+    let client.Remembered { providers, programs } = client.Remembered.read(body)
+    Allowed { providers, programs }
 }
 
 fn Allowed.body(a: Allowed) -> str {
@@ -30,37 +20,14 @@ fn Allowed.body(a: Allowed) -> str {
     loose.object([("providers",loose.list([loose.text(id.text()) for id in a.providers])),("programs",programs.finish())]).encode()
 }
 
-fn is_program_path(path: str) -> bool {
-    path.len() <= 4096 && std.path.is_abs(path) && !path.contains("\u{0}") && !path.contains("\n") && !path.contains("\r")
-}
-
-/// The providers that have a saved key or credentials. The user connected them, so they stay allowed.
-priv fn saved_connections(body: str) -> Vec<protocol.ProviderId> {
-    let out: Vec<protocol.ProviderId> = []
-    let .Ok(data) = try std.json.Value.parse(body) else { return out }
-    let .Object { keys, values } = get(data,"services") else { return out }
-    for i in 0..std.num.min(64,std.num.min(keys.len(),values.len())) {
-        if string(values[i],"mode") is "api_key" | "credentials" && may_allow(keys[i]) && protocol.ProviderId.parse(keys[i]) is .Some(id) { out.push(id) }
-    }
-    out
-}
-
 /// Allows what the user allowed before. A custom server only gets what its launcher says.
 fn State.recall_allowed(mut s: State) needs { std.sys.Fs } {
     if s.home == "" || s.server != "" { return }
-    s.allowed = Allowed.read(small_file(std.path.join(s.home,ALLOWED_BASENAME)))
-    for id in saved_connections(small_file(std.path.join(s.home,".cowork/auth/connections.json"))) { s.remember_provider(id) }
+    s.allowed = Allowed.read(client.small_file(std.path.join(s.home,client.ALLOWED_BASENAME)))
+    for id in client.saved_connections(client.small_file(std.path.join(s.home,".cowork/auth/connections.json"))) { s.remember_provider(id) }
     s.allow_again()
     // The server doesn't start with a program that is gone. It then looks for another one.
     s.setup_models.grants.programs.retain(|p| std.sys.Fs.exists(p.1) ?? false)
-}
-
-priv fn small_file(path: str) -> str needs { std.sys.Fs } {
-    let body: Option<str> = try {
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,2097152)?
-        std.text.from_utf8_slice(bytes.view_of())?.clone()
-    }
-    body ?? ""
 }
 
 fn State.allow_again(mut s: State) {
@@ -93,7 +60,7 @@ priv fn State.keep_allowed(mut s: State) {
 fn State.store_allowed(mut s: State) needs { std.sys.Fs } {
     if !s.allowed.changed { return }
     let body = s.allowed.body()
-    std.sys.Fs.write_atomic(std.path.join(s.home,ALLOWED_BASENAME),std.bytes.of_str(body).view_of()) catch {
+    std.sys.Fs.write_atomic(std.path.join(s.home,client.ALLOWED_BASENAME),std.bytes.of_str(body).view_of()) catch {
         std.sys.IoError { .. } => { s.error = "Could not save which providers you allowed."; return }
     }
     s.allowed.changed = false
@@ -144,7 +111,7 @@ test "what the user allowed comes back in the next launch, also a saved key and 
         let g = next.setup_models.grants.clone()
         assert g.providers == [.ClaudeSdk,.CodexCli,.Google] && g.settings && g.valid() && g.programs.len() == 1 && g.programs[0].1 == tool
         next.store_preferences()
-        assert !std.sys.Fs.read_text(std.path.join(home,ALLOWED_BASENAME))?.contains("made-up")
+        assert !std.sys.Fs.read_text(std.path.join(home,client.ALLOWED_BASENAME))?.contains("made-up")
         // Without the program the server looks for one.
         std.sys.Fs.remove(tool)?
         let gone = State { home: home.clone() }

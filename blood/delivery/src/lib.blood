@@ -81,7 +81,7 @@ fn assemble(request: Request) -> Installation needs { std.sys.Fs, std.sys.Random
     })
     let assets = updater.join(dest,"assets")
     std.sys.Fs.create_dir(assets)?
-    stage(request, p.system, root)?
+    stage(request, p, root)?
     if p.system is .Mac && !BundleSignature.seal(root) {
         fail updater.refused("macOS could not seal the local preview. Provide three valid Mac programs.")
     }

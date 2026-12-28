@@ -2,7 +2,7 @@ namespace delivery
 
 /// Stream from one regular, no-follow descriptor. The private scratch tree never contains caller
 /// supplied directories, modes or links. Source files (including the desktop) can be quite large.
-fn copy(source: str, path: str, mode: u32, limit: u64) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+fn copy(source: str, path: str, mode: u32, limit: u64, patch: Option<Patch> = .None) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
     let input = updater.open_regular(source)?
     defer std.sys.Fs.close_quiet(move input)
     let before = std.sys.Fs.stat_fd(input)?
@@ -15,18 +15,35 @@ fn copy(source: str, path: str, mode: u32, limit: u64) needs { std.sys.Fs } fail
         buf.clear()
         let n = std.sys.Fs.read_at(input,at,std.num.min(256*1024,before.len-at),mut buf)?
         if n == 0 { fail updater.refused("Short read of ${source}") }
+        if patch is .Some(p) {
+            for i in 0..p.bytes.len() {
+                let to = p.at + i
+                if to < at || to >= at+n { continue }
+                let place = buf.slice_mut(to-at,to-at+1)
+                place[0] = p.bytes[i]
+            }
+        }
         std.sys.Fs.write_all(output,buf)?
         at += n
     }
     if before != std.sys.Fs.stat_fd(input)? { fail updater.refused("Input changed while staging") }
 }
 
-fn stage(r: Request, system: System, root: str) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+fn stage(r: Request, p: Platform, root: str) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    let system = p.system
+    let cpu = p.cpu
     let bin = program_dir(root,system)
     std.sys.Fs.make_dir_all(bin)?
     let ext = if system is .Windows { ".exe" } else { "" }
     let gui = if system is .Mac { "Cowork" } else { "cowork-desktop${ext}" }
-    copy(updater.join(r.binaries,"cowork-desktop${ext}"),updater.join(bin,gui),0o755,updater.MAX_FILE)?
+    let app = updater.join(r.binaries,"cowork-desktop${ext}")
+    let patch: Option<Patch> = if system is .Linux { beside_itself(app)? } else { .None }
+    copy(app,updater.join(bin,gui),0o755,updater.MAX_FILE,patch)?
+    if patch.is_some() {
+        let library = updater.join(r.binaries,WGPU)
+        if !std.sys.Fs.exists(library)? { fail updater.refused("Put ${WGPU} beside the programs. The app doesn't start without it.") }
+        copy(library,updater.join(bin,WGPU),0o644,updater.MAX_FILE)?
+    }
     copy(updater.join(r.binaries,"cowork-server${ext}"),updater.join(bin,"cowork-server${ext}"),0o755,updater.MAX_FILE)?
     let tools = if system is .Mac { updater.join(root,"Contents/Helpers") } else { bin.clone() }
     if system is .Mac {
@@ -44,12 +61,15 @@ fn stage(r: Request, system: System, root: str) needs { std.sys.Fs } fails { upd
     let include_icon = !r.icon.is_empty() || std.sys.Fs.exists(icon)?
     if system is .Mac { std.sys.Fs.create_dir(updater.join(root,"Contents/Resources"))? }
     if include_icon { copy(icon,updater.join(root,resource),0o644,16*1024*1024)? }
+    // The programs read their version here. A signed Mac bundle has no place for it beside them.
+    let own = config.Installed { version: r.version.clone(), target: match system { .Mac => "darwin-${cpu}", .Windows => r.platform.clone(), .Linux => "" } }
+    std.sys.write_text(updater.join(if system is .Mac { updater.join(root,"Contents/Resources") } else { bin.clone() },config.PACKAGE_FILE),own.body())?
     match system {
         .Mac => std.sys.write_text(updater.join(root,"Contents/Info.plist"),plist(r.version,include_icon))?
         .Linux => {
             let image = if include_icon { "cowork-desktop" } else { "application-x-executable" }
             std.sys.write_text(updater.join(root,"cowork-desktop.desktop"),
-                "[Desktop Entry]\nType=Application\nName=Cowork Blood\nExec=cowork-desktop\nIcon=${image}\nCategories=Office;\n")?
+                "[Desktop Entry]\nType=Application\nName=Cowork Blood\nComment=AI coworker for your files\nExec=cowork-desktop\nIcon=${image}\nCategories=Office;\n")?
             std.sys.Fs.symlink("usr/bin/cowork-desktop",updater.join(root,"AppRun"))?
         }
         .Windows => ()
@@ -62,6 +82,8 @@ priv fn plist(version: str, icon: bool) -> str {
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIdentifier</key><string>com.cowork.desktop.blood</string>
   <key>CFBundleName</key><string>Cowork Blood</string>
@@ -69,7 +91,11 @@ priv fn plist(version: str, icon: bool) -> str {
   <key>CFBundleExecutable</key><string>Cowork</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleVersion</key><string>${version}</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Commands that you let Cowork run can control other apps.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Cowork connects to your phone and to models on your network.</string>
   ${image}
 </dict>
 </plist>

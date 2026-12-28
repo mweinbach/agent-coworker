@@ -395,6 +395,17 @@ fn has_old(x: office_files.Xml, shape: office_files.NodeId, name: str, tag: str)
 fn State.vml(mut r: State, src: Source, node: office_files.NodeId) -> Option<Object> {
     let x: view office_files.Xml = src.x
     let item = old_frame(x, node)?
+    // A group that doesn't say how large it is has only the size of its first shape to go by.
+    if x.is(item, "v:group") && !x.has_attr(item, "style") {
+        let next: Option<office_files.NodeId> = .Some(item)
+        while next is .Some(at) {
+            if is_old_shape(x, at) {
+                item = at
+                break
+            }
+            next = x.next_inside(node, at)
+        }
+    }
     let css = css_of(x.attr(item, "style") ?? "")
     let width = std.f64.clamp(css_length(css, "width") ?? 0.0, 0.0, 5000.0)
     let height = std.f64.clamp(css_length(css, "height") ?? 0.0, 0.0, 5000.0)

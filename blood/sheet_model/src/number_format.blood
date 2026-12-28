@@ -572,8 +572,8 @@ fn parse_section(chars: [u32]) -> Section {
                     length = run
                     match letter {
                         'y' => { token = .Date(.Year(run)) }
-                        'g' if i + run < chars.len() && lower(chars[i + run]) == 'e' => { token = .Date(.Era(run)) }
-                        'e' => { token = .Date(if i > 0 && lower(chars[i - 1]) == 'g' { .EraYear(run) } else { .Year(4) }) }
+                        'g' if starts_era_year(chars, i + run) => { token = .Date(.Era(run)) }
+                        'e' => { token = .Date(if literal.is_empty() && section.is_after_era() { .EraYear(run) } else { .Year(4) }) }
                         'b' => { token = .Date(.BuddhistYear(run)) }
                         'm' => { token = .Date(.Month(run)) }
                         'd' => { token = .Date(if run >= 3 { .Weekday(run) } else { .Day(run) }) }
@@ -599,6 +599,17 @@ fn parse_section(chars: [u32]) -> Section {
     section.end_literal(mut literal, false)
     section.finish()
     section
+}
+
+/// Whether the year of an era stands here, and not an exponent.
+fn starts_era_year(chars: [u32], at: u64) -> bool {
+    if at >= chars.len || lower(chars[at]) != 'e' { return false }
+    at + 1 >= chars.len || (chars[at + 1] != '+' && chars[at + 1] != '-')
+}
+
+fn Section.is_after_era(s: Section) -> bool {
+    if s.tokens.is_empty() { return false }
+    match s.tokens[s.tokens.len() - 1] { .Date(.Era(_)) => true, _ => false }
 }
 
 /// Moves the text that was gathered into the tokens. An empty text counts too where `is_wanted`.

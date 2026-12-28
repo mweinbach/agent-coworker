@@ -185,6 +185,8 @@ fn drawings_differ(cases: std.json.Value) -> str needs { drawing_fonts.FontFiles
         let case = cases.at_view(i) ?? break
         let .Some(described) = case.get_view("book") else { continue }
         let book = book_from(described)
+        // Rust always begins with page 1.
+        for k in 0..book.sheets.len() { book.sheets[k].page.first_page = .None }
         let name = "$i ${text_in(case, "name")}"
         if case.get_view("facts") is .Some(facts) { found.add("$name, facts", facts_differ(book, facts)?) }
         let moment = sheet_formulas.Moment {}

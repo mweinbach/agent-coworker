@@ -157,6 +157,7 @@ fn connection_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.root == "" || s.link == .Open || s.server_failed() { return }
     let waits = s.link == .Starting
     let (title,about) = if waits { ("Connecting to the workspace server…","This usually takes a moment.") }
+        else if s.comes_back() { ("Workspace connection lost","Reconnecting by itself. You can keep writing.") }
         else { ("Workspace connection lost","Restart the workspace server to restore live updates.") }
     let bg = v.style(ui.Style { bg: .Some(p.tint(if waits { p.info } else { p.danger },0.10)) })
     v.row("connection",ui.Box { style: bg, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0,8.0) }) { mut v =>
@@ -165,7 +166,7 @@ fn connection_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
             caption(mut v,"title",title,p.text,14.0,1,true)
             if v.vp().w >= 560.0 { caption(mut v,"about",about,p.dim,13.0,0,true) }
         }
-        if !waits { action(mut v,p,"restart","Restart server",.Soft,.Reconnect,.Small) }
+        if !waits { action(mut v,p,"restart",if s.comes_back() { "Reconnect now" } else { "Restart server" },.Soft,.Reconnect,.Small) }
     }
 }
 

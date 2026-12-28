@@ -169,11 +169,11 @@ priv fn State.fit_draft(mut s: State, w: ui.Scene<Msg>) -> bool {
 /// Measures new letters, while the window is drawn.
 fn State.measure_letters(mut s: State, mut w: ui.Scene<Msg>) {
     if s.wrap.wanted.is_empty() { return }
-    let face = font(15.0,0)
     let rest: Vec<u32> = []
     for c in std.mem.take(mut s.wrap.wanted) {
         // Eight of them, because one letter is measured with the edges of its box.
-        let wide = w.draft.measure_text(std.text.from_scalar(if c == '\t' { ' ' } else { c }).repeat(8),face)/8.0
+        let eight = std.text.from_scalar(if c == '\t' { ' ' } else { c }).repeat(8)
+        let wide = w.draft.measure_text(eight,font(15.0,face_for(eight,0)))/8.0
         if w.draft.has_pending_measure() { rest.push(c) } else { s.wrap.widths.insert(c,wide) }
     }
     s.wrap.wanted = move rest

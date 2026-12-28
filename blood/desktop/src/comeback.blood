@@ -1,0 +1,106 @@
+/// Finding the way back by itself: the next try after the server was lost, and what shows while a model takes its time.
+namespace desktop
+
+/// A lost connection is tried again this often before a person has to ask for it.
+priv const MOST_TRIES: u64 = 10
+/// A connection that lasted this long, in milliseconds, was a good one. Its loss starts the count again.
+priv const GOOD_MS: u64 = 60_000
+/// Seconds without a new word before the wait says how long it is.
+priv const LONG_WAIT: u64 = 10
+
+/// The times are in milliseconds on the clock that never goes back. `at` is the next try, and 0 is none. `broke` says
+/// that the connection took a running answer with it.
+@derive(Copy)
+struct Comeback { tries: u64 = 0, at: u64 = 0, opened: u64 = 0, broke: bool = false }
+
+/// How long to wait before try `n`, from half a second up to half a minute.
+fn comeback_delay(n: u64) -> u64 {
+    let ms: u64 = 500
+    for _ in 1..std.num.clamp(n,1,8) { ms *= 2 }
+    std.num.min(ms,30_000)
+}
+
+/// The files of saved chats that the server couldn't read and put aside, by name.
+fn damaged_files(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(std.path.join(home,".cowork")) catch { std.sys.IoError { .. } => return [] }
+    [f.name.clone() for f in all if f.name.starts_with("sessions.db.corrupt.")]
+}
+
+/// Says that the chats are gone from the list because their file was damaged, and where that file is.
+fn State.tell_damage(mut s: State) needs { std.sys.Fs } {
+    let now = damaged_files(s.home)
+    for file in now {
+        if s.chrome.damaged.contains(file) { continue }
+        s.toast(Toast {
+            key: "damaged-chats", title: "Your saved chats could not be read", tone: .Bad,
+            about: "Their file was damaged, so Cowork started a new list. The old one is still there: ${std.path.join(std.path.join(s.home,".cowork"),file)}",
+        })
+        // It's too important to miss, so it stays until it is closed.
+        s.chrome.toasts[s.chrome.toasts.len()-1].until = std.u64.MAX
+    }
+    s.chrome.damaged = move now
+}
+
+fn State.came_back(mut s: State, now: u64) {
+    s.chrome.back.at = 0
+    s.chrome.back.opened = now
+    if !std.mem.replace(mut s.chrome.back.broke,false) { return }
+    s.toast(Toast { key: "broke-off", title: "The answer broke off", about: "Cowork's server had to start again. What was done so far is saved. Send a message to go on.", tone: .Bad })
+}
+
+/// Plans the next try after the connection broke. A server that never answered needs a person first, because
+/// something is wrong with the folder or the installation.
+fn State.plan_comeback(mut s: State, now: u64) {
+    if !s.ready_once || s.root == "" || s.quit { return }
+    let back = s.chrome.back
+    if back.opened != 0 && now >= back.opened+GOOD_MS { back.tries = 0 }
+    back.opened = 0
+    back.tries += 1
+    back.at = if back.tries > MOST_TRIES { 0 } else { now+comeback_delay(back.tries) }
+    if back.tries > MOST_TRIES { back.tries = 0 }
+    s.chrome.back = back
+    // The banner tells it better, unless a new server can't start either. Then the reason matters.
+    if back.at != 0 && back.tries <= 2 { s.error = "" }
+}
+
+fn State.comes_back(s: State) -> bool { s.link is .Offline && s.chrome.back.at != 0 }
+
+/// Starts the planned try when its time has come.
+fn State.come_back(mut s: State, now: u64) -> bool {
+    if !s.comes_back() || s.reconnect || now < s.chrome.back.at { return false }
+    s.chrome.back.at = 0
+    s.reconnect = true
+    true
+}
+
+/// Counts the seconds since something new came from the model.
+fn State.time_wait(mut s: State, now: u64) {
+    let n = s.feed.rows.len()
+    let about = if s.running == "" { "" } else { "${s.running}/$n/${if n > 0 { s.feed.rows[n-1].text.len() } else { 0 }}" }
+    if about != s.chrome.quiet_about { s.chrome.quiet_about = move about; s.chrome.quiet_since = now }
+    let long = if s.running == "" || now < s.chrome.quiet_since { 0 } else { now-s.chrome.quiet_since }
+    s.chrome.quiet_for = if long < LONG_WAIT || (s.feed.last() is .Some(i) && s.feed.rows[i].is_step()) { 0 } else { long }
+}
+
+/// The first turn may wait until the programs for files and commands are there.
+fn State.hear_log(mut s: State, line: str) {
+    let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return }
+    if string(v,"type") != "server_startup_progress" { return }
+    let p = get(v,"progress")
+    s.chrome.waits_turn = s.running.clone()
+    s.chrome.waits_for = match string(p,"phase") {
+        "downloading" => if get(p,"percent").as_u64() is .Some(n) { "Downloading Cowork's tools, $n%" } else { "Downloading Cowork's tools" }
+        "installing" => "Installing Cowork's tools"
+        "waiting" => "Getting Cowork's tools ready"
+        _ => ""
+    }
+}
+
+/// What the row of a turn that works says: why it waits if the server knows, and how long if that is long.
+fn State.wait_words(s: State) -> str {
+    let n = s.feed.rows.len()
+    if s.running != "" && s.chrome.waits_for != "" && s.chrome.waits_turn == s.running { return s.chrome.waits_for.clone() }
+    if n > 0 && s.running != "" && s.feed.rows[n-1].turn == s.running && s.feed.rows[n-1].role is .Note && s.feed.rows[n-1].hidden { return shorten(s.feed.rows[n-1].text,200) }
+    let t = s.chrome.quiet_for
+    if t == 0 { "Working" } else if t < 60 { "Working, $t s" } else { "Working, ${t/60} min ${t%60} s" }
+}

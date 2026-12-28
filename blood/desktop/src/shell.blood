@@ -23,6 +23,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         window_keys(s,mut v)
     }
     show_focus(s,mut v,s.paint())
+    dress_scripts(mut v)
 }
 
 priv fn draw_page(s: State, mut v: ui.View<Msg>) {

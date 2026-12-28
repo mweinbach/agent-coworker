@@ -1,0 +1,60 @@
+/// Tests for what people are told when a provider fails.
+namespace harness
+
+priv fn advice_for(e: inference.CallError, id: protocol.ProviderId) -> str fails { wire.Invalid, std.json.Bad } {
+    provider_problem(e,config_core.ProviderSpecs.bundled()?.of(id),"some-model",.None)
+}
+
+priv fn http(status: u16, message: str) -> inference.CallError { inference.CallError.http(status,"HTTP $status: $message",Map.new()) }
+
+test "a refused request says what to do, and then what the provider said" {
+    let key = advice_for(http(401,"Incorrect API key provided."),.Openai)?
+    assert key == "OpenAI didn't accept your key. Save a new one in Settings, then try again.\n\nOpenAI said: Incorrect API key provided."
+    assert advice_for(http(400,"API key not valid. Please pass a valid API key."),.Google)?.contains("Save a new one in Settings")
+    assert advice_for(http(400,"Your credit balance is too low to access the Anthropic API."),.Anthropic)?.contains("Check its plan and billing")
+    assert advice_for(http(402,"Payment required"),.Together)?.contains("Check its plan and billing")
+    assert advice_for(http(429,"You exceeded your current quota"),.Openai)?.contains("Check its plan and billing")
+    assert advice_for(http(404,"model: x"),.Anthropic)?.contains("doesn't offer some-model")
+    assert advice_for(http(403,"No"),.Anthropic)?.contains("doesn't allow this")
+    assert advice_for(http(400,"prompt is too long: 300000 tokens"),.Anthropic)?.contains("too long for some-model")
+    assert advice_for(inference.CallError.in_stream("overloaded_error","Overloaded"),.Anthropic)?.contains("is having trouble right now")
+    assert advice_for(http(400,"Bad temperature"),.Openai)? == "OpenAI turned this request down.\n\nOpenAI said: Bad temperature"
+    // Our own words stay as they are.
+    assert advice_for(inference.CallError { message: "Malformed OpenAI Responses event: x" },.Openai)? == "Malformed OpenAI Responses event: x"
+}
+
+test "a limit says how long it lasts" {
+    let spec = config_core.ProviderSpecs.bundled()?.of(.Openai).to_owned()
+    assert provider_problem(http(429,"Slow down"),spec,"m",.Some(3_600_000)).contains("Wait 1 hour and try again")
+    assert provider_problem(http(429,"Slow down"),spec,"m",.Some(20_000)).contains("Wait 20 seconds and try again")
+    assert provider_problem(http(429,"Slow down"),spec,"m",.Some(1000)).contains("Wait a minute and try again")
+    assert provider_problem(http(429,"Slow down"),spec,"m",.None).contains("Wait a minute and try again")
+}
+
+test "no connection says so in plain words" {
+    let offline = advice_for(inference.CallError.network("Could not look up api.openai.com: IoError { code: 11 }"),.Openai)?
+    assert offline == "Can't reach OpenAI. Check your internet connection and try again."
+    assert advice_for(inference.CallError.network("Could not connect to 127.0.0.1:1234: refused"),.Lmstudio)?.contains("start its server")
+    assert advice_for(inference.CallError.network("OpenAI response stream ended before completion."),.Openai)?.contains("broke off before the answer was complete")
+    assert advice_for(inference.CallError.network("TLS error: certificate has expired"),.Openai)?.contains("date and time")
+    assert advice_for(inference.CallError.timed_out("Provider response headers timed out after 120000ms"),.Openai)?.starts_with("OpenAI didn't answer in time.")
+    assert advice_for(inference.CallError.timed_out("Model step exceeded 300000ms budget."),.Openai)?.contains("too long to finish")
+}
+
+test "a web page is never shown as an answer" {
+    let bad = advice_for(http(502,"<html><body>502 Bad Gateway</body></html>"),.Openai)?
+    assert bad == "OpenAI is having trouble right now. Try again in a few minutes, or choose another model."
+    let hotel = inference.CallError.http(200,"Expected a text/event-stream response but got \"text/html\": <html>Sign in</html>",Map.new())
+    assert advice_for(hotel,.Openai)?.contains("Wi-Fi that wants you to sign in") && !advice_for(hotel,.Openai)?.contains("<html>")
+}
+
+test "agent programs keep their own words" {
+    assert advice_for(http(401,"Run claude to sign in"),.ClaudeSdk)? == "HTTP 401: Run claude to sign in"
+}
+
+test "a wait before the next try says why" {
+    assert retry_line(http(429,"x"),"OpenAI",20_000) == "OpenAI is limiting how much you can send. Trying again in 20 seconds…"
+    assert retry_line(http(503,"x"),"OpenAI",1_500) == "OpenAI is having trouble. Trying again…"
+    assert retry_line(inference.CallError.network("Could not look up x"),"OpenAI",1_500) == "Can't reach OpenAI. Trying again…"
+    assert retry_line(inference.CallError.timed_out("x"),"OpenAI",1_500) == "OpenAI didn't answer in time. Trying again…"
+}

@@ -237,7 +237,9 @@ fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.
         match move e {
             .Ready(lineage) => {
                 d.main.tool_lineage = lineage
+                d.main.came_back(std.sys.Clock.now()/1_000_000)
                 d.main.ready()
+                d.main.tell_damage()
                 d.main.remote.opened()
                 for s in mut d.small {
                     if s.root != d.main.root || s.mode == .Utility { continue }
@@ -249,8 +251,10 @@ fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.
             .Frame(frame) => if d.receive(frame) { dirty = true }
             .Closed(reason) => {
                 d.main.remote.disconnect()
+                if d.main.running != "" { d.main.chrome.back.broke = true }
                 d.main.closed(reason)
-                for s in mut d.small { s.closed(reason) }
+                d.main.plan_comeback(std.sys.Clock.now()/1_000_000)
+                for s in mut d.small { s.closed(reason); if d.main.comes_back() { s.error = "" } }
             }
             .File { id, status, body } => {
                 let n = window_of(id) ?? 0
@@ -263,6 +267,7 @@ fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.
         }
         if std.sys.Clock.now() - began > 4_000_000 { break }
     }
+    if d.main.come_back(std.sys.Clock.now()/1_000_000) { dirty = true }
     if d.main.pump_remote(worker) { dirty = true }
     if d.main.run_effects(worker) { dirty = true }
     for s in mut d.small { if s.run_effects(worker) { dirty = true } }

@@ -65,7 +65,7 @@ fn State.keys_action(mut s: State, action: KeyAction) {
 }
 
 /// Keeps a row in view that the arrow keys chose.
-fn State.see_row(mut s: State, id: ui.Id) { s.keys.look = id; s.keys.looks = 0 }
+priv fn State.see_row(mut s: State, id: ui.Id) { s.keys.look = id; s.keys.looks = 0 }
 
 fn State.see_menu_row(mut s: State) {
     if !s.popup.is_open() || s.popup.card != .None { return }

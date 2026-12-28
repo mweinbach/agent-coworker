@@ -54,7 +54,6 @@ fn State.step_hit(mut s: State, down: bool) {
     s.highlighted = std.num.min(s.highlighted,n.saturating_sub(1))
     s.chrome.follow_hit = true
     if down { if s.highlighted+1 < n { s.highlighted += 1 } } else if s.highlighted > 0 { s.highlighted -= 1 }
-    s.see_row(in_window("sheet").child("place").child("card").child("hits").child("hit-${s.highlighted}"))
 }
 
 /// Scrolls the list so far that the chosen row is in it.

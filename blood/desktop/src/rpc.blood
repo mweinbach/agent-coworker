@@ -317,6 +317,9 @@ fn State.take_frame(mut s: State, move frame: protocol.Incoming) {
     }
 }
 
+/// Why files were refused. The answer can repeat what was sent.
+priv fn file_reason(message: str) -> str { if message.contains("base64") { "Check the files and try again." } else { shorten(message,300) } }
+
 fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method == PATCH_METHOD { s.sheet_unanswered(p.value,message); return }
     if is_slides_rpc(p) { s.slides_failed(p,message); return }
@@ -337,7 +340,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method == ENDPOINT { s.endpoint_said(p,.Null,message); return }
     if page_method(p.method) { s.page_failed(p,message); return }
     if p.method == UPLOAD_METHOD {
-        if s.take_attachment_request(p) { s.error = "The workspace could not stage the attachment. Retry or remove the file." }
+        if s.take_attachment_request(p) { s.error = "The file could not be sent. Try again, or remove it. ${file_reason(message)}" }
         return
     }
     if p.method == "thread/list" {
@@ -357,7 +360,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method == "thread/start" {
         s.starting = false
         s.upload.request = ""
-        if !s.sending_files.is_empty() { s.error = "Could not create the chat. Your draft is still here."; return }
+        if !s.sending_files.is_empty() { s.error = "Could not create the chat. Your draft is still here. ${file_reason(message)}"; return }
     }
     if p.method == "cowork/session/config/set" {
         let _ = s.picker.efforts.remove(p.thread)
@@ -391,9 +394,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         s.retry_id = ""
         s.retry_payload = ""
         if !s.sending_files.is_empty() {
-            // The answer can repeat what was sent.
-            let why = if message.contains("base64") { "Check the files and retry." } else { shorten(message,300) }
-            s.error = "Could not send the attachments. Your draft is still here. $why"
+            s.error = "Your message with its files was not sent, but your draft is still here. ${file_reason(message)}"
             return
         }
     }
@@ -624,6 +625,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         return
     }
     if method == "cowork/workspace/fileChanged" { s.file_notice(p); return }
+    if method == "cowork/log" { s.hear_log(string(p,"line")); return }
     if s.work_notice(method,p) { return }
     let thread = string(p,"threadId")
     if method is "turn/started" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].busy = method == "turn/started"; if s.chats[at].busy { s.raise_chat(at) } } }

@@ -319,6 +319,35 @@ fn FontBook.find_fallback(mut b: FontBook, char: u32, emphasis: Emphasis) -> Opt
     .None
 }
 
+/// The family that writes a character best, for programs that draw with the fonts of the system. A font of coloured
+/// pictures doesn't count, as not every program can draw those. None when no font has the character.
+pub fn FontBook.family_with(mut b: FontBook, char: u32, emphasis: Emphasis) -> Option<str> needs { FontFiles } {
+    // DejaVu Sans has letters of many scripts, but fonts that were made for one look better.
+    let names: Vec<str> = []
+    for family in FALLBACKS { if family != "DejaVu Sans" { names.push(family.clone()) } }
+    for family in later_fallbacks(char) { names.push(family.clone()) }
+    names.push("DejaVu Sans")
+    for family in names {
+        let .Some(nth) = b.find(family, emphasis) else { continue }
+        if nth < b.bundled && !is_colourful(family) && b.has_character(nth, char) { return .Some(family.clone()) }
+    }
+    // Unifont has nearly every character, as a coarse picture, and fonts for code are too wide for most scripts.
+    for coarse in [false, true] {
+        for nth in 0..b.bundled {
+            let family = b.installed[nth].families[0].clone()
+            if family.starts_with(".") || is_last_resort(family) || is_colourful(family) { continue }
+            let name = std.text.lower(family)
+            if (name.contains("unifont") || name.contains("mono")) == coarse && b.has_character(nth, char) { return .Some(family) }
+        }
+    }
+    .None
+}
+
+fn is_colourful(family: str) -> bool {
+    let name = std.text.lower(family)
+    name.contains("color") || name.contains("twemoji") || name.contains("joypixels")
+}
+
 /// Whether an installed font has a character. This reads only the table of its characters, as asking all fonts would
 /// otherwise load every file.
 fn FontBook.has_character(mut b: FontBook, nth: u64, char: u32) -> bool needs { FontFiles } {

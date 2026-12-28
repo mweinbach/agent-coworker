@@ -11,8 +11,10 @@ pub struct Theme {
 /// A theme that says nothing.
 pub fn Theme.new() -> Theme { Theme { colors: std.BTreeMap.new(), fonts: std.BTreeMap.new() } }
 
-/// Reads the part of a theme.
-pub fn Theme.read(x: office_files.Xml) -> Theme {
+/// Reads the part of a theme. `language` is the one of `w:themeFontLang` for text in East Asia: when the theme has no font for
+/// that, it has one for the script of this language.
+pub fn Theme.read(x: office_files.Xml, language: str) -> Theme {
+    let wanted = drawing.east_asian_script(language)
     let theme = Theme.new()
     let .Some(elements) = x.child(x.root(), "a:themeElements") else { return theme }
     if x.child(elements, "a:clrScheme") is .Some(scheme) {
@@ -28,6 +30,13 @@ pub fn Theme.read(x: office_files.Xml) -> Theme {
             let .Some(node) = x.child(font, script.0) else { continue }
             let face = x.attr(node, "typeface") ?? ""
             if face.trim() != "" { theme.fonts.insert("$kind${script.1}", face) }
+        }
+        if wanted == "" || theme.fonts.contains("${kind}EastAsia") { continue }
+        for node in x.elements(font) {
+            if x.tag(node) != "a:font" || (x.attr(node, "script") ?? "") != wanted { continue }
+            let face = x.attr(node, "typeface") ?? ""
+            if face.trim() != "" { theme.fonts.insert("${kind}EastAsia", face) }
+            break
         }
     }
     theme

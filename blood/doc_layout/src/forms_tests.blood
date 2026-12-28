@@ -199,3 +199,18 @@ test "free forms of older documents are drawn" {
     // Damaged ones, and those with formulas.
     for path in ["m@1,2l3,4e", "l1,1", "mé", "m1", "w", "m0,0l1e999,5xe", "z", "7"] { assert old_shape_path("coordsize=\"0,0\" path=\"$path\"")?.is_empty() && old_shape_path("coordsize=\"9\" path=\"$path\"")?.len() <= 1 }
 }
+
+test "all shapes on a canvas and in an older group are drawn" {
+    let fill = "<a:solidFill><a:srgbClr val=\"00AA00\"/></a:solidFill>"
+    let one = [
+        "<wps:wsp><wps:spPr><a:xfrm><a:off x=\"$x\" y=\"0\"/><a:ext cx=\"127000\" cy=\"127000\"/></a:xfrm><a:prstGeom prst=\"rect\"/>$fill</wps:spPr></wps:wsp>" for x in [0u64, 254000]
+    ]
+    let canvas = "<w:drawing><wp:inline><wp:extent cx=\"1270000\" cy=\"127000\"/><a:graphic><a:graphicData><wpc:wpc xmlns:wpc=\"http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas\"><wpc:bg/><wpc:whole/>${one[0]}${one[1]}</wpc:wpc></a:graphicData></a:graphic></wp:inline></w:drawing>"
+    let group = "<w:pict><v:group style=\"width:100pt;height:10pt\" coordsize=\"100,10\"><v:rect style=\"width:10;height:10\" fillcolor=\"#00aa00\"/><v:shape type=\"#_x0000_t34\" style=\"left:20;width:10;height:10;flip:x\" filled=\"f\"/></v:group></w:pict>"
+    for source in [canvas, group] {
+        let placed = lay(document_of("<w:p><w:r>$source</w:r></w:p>", [], [])?)?
+        let out: Vec<drawing.PathOp> = []
+        paths_in(placed.pages[0].page.ops, mut out)
+        assert out.len() == 2
+    }
+}

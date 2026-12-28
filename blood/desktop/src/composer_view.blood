@@ -62,7 +62,8 @@ priv fn State.composer_hint(s: State, first: bool) -> str {
     if s.chrome.drop_over { return if first { "Drop a folder to open it" } else { "Drop to attach" } }
     if first { return "" }
     if s.link is .Starting { return if s.ready_once { "Reconnecting…" } else { "Connecting…" } }
-    if s.link is .Offline { return if s.reconnect || s.comes_back() { "Reconnecting…" } else { "Workspace offline" } }
+    if s.folder_gone() { return "Folder not found" }
+    if s.link is .Offline { return if s.reconnect || s.comes_back() { "Reconnecting…" } else { "Project offline" } }
     if s.save_first.waits { return "Saving your changes first" }
     if s.waiting || s.starting || s.loading { return "Waiting…" }
     if !s.tools { return "Tools off" }

@@ -313,7 +313,7 @@ fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 /// Whether messages float at the bottom. Settings shows them on its page, and questions in their card.
 fn State.shows_toasts(s: State) -> bool {
-    !(s.screen is .Settings | .Models | .Onboarding) && !s.verifying_exit && !(s.server_failed() && s.error == s.closed_why)
+    !(s.screen is .Settings | .Models | .Onboarding) && !s.verifying_exit && !((s.server_failed() || s.folder_gone()) && s.error == s.closed_why)
 }
 
 priv fn message_card(s: State, mut v: ui.View<Msg>, p: Paint, wide: f32) {

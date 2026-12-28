@@ -63,10 +63,9 @@ fn State.model_options(s: State, provider: str) -> Vec<(str,str)> {
     out
 }
 
-/// Whether every needed field of a provider's form has something in it.
+/// Whether every needed field of a provider's form has something in it. The computer's own AWS sign-in needs none.
 fn State.config_ready(s: State, provider: str, m: SignIn) -> bool {
-    m.fields.any(|f| s.pages.text(config_form(provider,m.method,f)).trim() != "")
-        && !m.fields.any(|f| f.required && s.pages.text(config_form(provider,m.method,f)).trim() == "")
+    !m.fields.any(|f| f.required && s.pages.text(config_form(provider,m.method,f)).trim() == "")
 }
 
 fn State.models_action(mut s: State, move a: ModelsAction) {
@@ -400,7 +399,7 @@ fn Runtime.words(r: Runtime, id: str, account: str) -> (str,str) {
 
 test "a key goes out once, leaves no copy behind, and models change at once" {
     let s = State { link: .Open, root: "/Example", server: "mine" }
-    s.signin_methods(std.json.Value.parse(r#"{"methods":{"openai":[{"id":"api_key","label":"API key","type":"api"}],"bedrock":[{"id":"aws","label":"Keys","type":"api","fields":[{"id":"accessKeyId","label":"Access key"},{"id":"secret","label":"Secret","kind":"password","secret":true}]}]}}"#)?)
+    s.signin_methods(std.json.Value.parse(r#"{"methods":{"openai":[{"id":"api_key","label":"API key","type":"api"}],"bedrock":[{"id":"aws","label":"Keys","type":"api","fields":[{"id":"accessKeyId","label":"Access key","required":true},{"id":"secret","label":"Secret","kind":"password","required":true,"secret":true}]}]}}"#)?)
     s.models(std.json.Value.parse(r#"{"all":[{"id":"openai","name":"OpenAI","defaultModel":"a","models":[{"id":"a","displayName":"A"},{"id":"b","displayName":"B"},{"id":"c","displayName":"C","enabled":false}]}],"connected":["openai"],"default":{}}"#)?)
     s.act(.Set(.Models(.Open("openai"))))
     s.act(.Set(.Type { name: "secret key openai api_key", value: "sk-example" }))
@@ -427,4 +426,7 @@ test "a key goes out once, leaves no copy behind, and models change at once" {
     assert s.config_ready("bedrock",m)
     s.act(.Set(.Models(.Open("bedrock"))))
     assert s.pages.text("secret config bedrock aws secret") == ""
+    s.signin_methods(std.json.Value.parse(r#"{"methods":{"bedrock":[{"id":"aws_default","label":"AWS default credentials","type":"api","fields":[{"id":"region","label":"AWS region"}]}]}}"#)?)
+    let .Some(own) = s.auth_method("bedrock","aws_default") else { assert false; return }
+    assert s.config_ready("bedrock",own)
 }

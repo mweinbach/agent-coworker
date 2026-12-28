@@ -29,6 +29,8 @@ struct Browser {
     renaming: str = "",
     /// What is being made. Its name is in the same field as a new name.
     making: Option<Making> = .None,
+    /// The field for that name still has to get the keyboard, with how often it was looked for.
+    names: Option<u64> = .None,
     /// A new file, which opens to be edited.
     edits: str = "",
     /// The new Word document waits for the keyboard.
@@ -162,7 +164,7 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
 
 priv fn file_problem(status: u16) -> str {
     match status {
-        403 => "The workspace denied access to this file."
+        403 => "Cowork may not read this file."
         404 => "That file is no longer available."
         400 => "A file with this name can't show here. Open it in its default app."
         409 => "The file changed. Refresh the folder and try again."
@@ -433,10 +435,10 @@ fn clicked_alert() -> Option<str> needs { ui_desktop.Host } {
 /// The tree of the project folder.
 fn file_tree(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.scroll("tree",ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 12.0 } }) { mut v =>
-        if !s.project_folder() { tree_note(mut v,p,"No workspace selected."); return }
+        if !s.project_folder() { tree_note(mut v,p,"No project selected."); return }
         if s.browser.folder == "" { tree_note(mut v,p,if s.link is .Open | .Starting { "Loading files…" } else { "Reconnect to see the files." }); return }
         let t = TreeDraw { left: s.browser.most }
-        if s.browser.items.is_empty() { tree_note(mut v,p,"This folder is empty."); return }
+        if s.browser.items.is_empty() { empty_tree(s,mut v,p); return }
         tree_rows(s,s.browser.items,0,mut t,mut v,p)
         t.close_gap(mut v)
         if t.left == 0 { tree_line(mut v,p,"more",0) { mut v => action(mut v,p,"show","Show more",.Muted,.File(.More)) } }
@@ -477,6 +479,15 @@ fn Browser.measured(mut b: Browser, scene: ui.Scene<Msg>, rail: ui.Id) -> bool {
     b.first = top.saturating_sub(10)
     b.end = end+10
     true
+}
+
+/// An empty project is where a new person starts, so it offers what can be made.
+priv fn empty_tree(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.browser.making.is_some() { return }
+    tree_note(mut v,p,"This folder is empty. Make the first file here, or ask in the chat for one.")
+    v.col("first",ui.Box { gap: 2.0 }) { mut v =>
+        for i in [2u64,3,4,0] { let item = new_items("",.None)[i].clone(); action_icon(mut v,p,"make-$i",item.icon,item.label,.Quiet,item.msg.clone()) }
+    }
 }
 
 priv fn tree_note(mut v: ui.View<Msg>, p: Paint, words: str) {

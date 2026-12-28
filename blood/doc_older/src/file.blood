@@ -59,6 +59,8 @@ struct File {
     summary: Vec<u8> = []
     /// Whether it is of Word 6 or 95. These have text from a time before Unicode.
     is_old: bool = false
+    /// Whether a file of these versions has two bytes for each character, as those of Word 95 for East Asia do.
+    is_wide: bool = false
     language: u16 = 0
     /// Where each document starts, and where the last one ends.
     starts: [u64; 9] = [0; 9]
@@ -79,7 +81,7 @@ fn open_file(bytes: [u8]) -> File fails { doc_files.Error } {
     if flags & 0x0100 != 0 { fail error(PASSWORD) }
     if version < WORD_6 { fail error("The document is from a version of Word before 6, which can't be read.") }
     let f = File {
-        is_old: version < WORD_97, language: (u16_at(main, 6) ?? 0).to_u16(),
+        is_old: version < WORD_97, is_wide: version < WORD_97 && flags & 0x1000 != 0, language: (u16_at(main, 6) ?? 0).to_u16(),
         data: streams.read(bytes, "Data") ?? [], summary: streams.read(bytes, "\x05SummaryInformation") ?? [],
     }
     if !f.is_old {

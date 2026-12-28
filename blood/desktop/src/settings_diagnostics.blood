@@ -33,7 +33,7 @@ priv fn startup_words(v: std.json.Value) -> str {
 
 priv fn count(v: std.json.Value, key: str) -> u64 { loose.count_at(v,key) ?? 0 }
 
-const NO_HEALTH: str = "No runtime snapshot loaded yet. Select an active workspace and refresh diagnostics."
+const NO_HEALTH: str = "No runtime snapshot loaded yet. Select an active project and refresh diagnostics."
 
 fn State.report_summary(s: State) -> str {
     let system = match std.os.target() { .MacOs => "macos", .Windows => "windows", _ => "linux" }
@@ -68,14 +68,14 @@ fn diagnostics_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         badge(mut v,p,"loaded",if r.server == "" { "Not loaded" } else { "Loaded" },if r.server == "" { .Plain } else { .Good })
     }
 
-    section_header(mut v,p,"link","Workspace connection","The server behind this window.",28.0) { mut v => press(mut v,p,"again","","Reconnect",.Soft,s.root != "" && s.link != .Starting,.Reconnect) }
+    section_header(mut v,p,"link","Project connection","The server behind this window.",28.0) { mut v => press(mut v,p,"again","","Reconnect",.Soft,s.root != "" && s.link != .Starting,.Reconnect) }
     setting(mut v,p,"state",Setting { title: match s.link { .Open => "Connected", .Starting => "Connecting…", .Offline => "Offline" }, about: s.root.clone(), first: true }) { mut v =>
         badge(mut v,p,"waiting","${counted(s.pending.len(),"request")} waiting",.Plain)
     }
 
     large_output(s,mut v,p)
 
-    section_header(mut v,p,"files","File explorer","Configure how files are displayed in the workspace.",28.0) { mut v => nothing(mut v) }
+    section_header(mut v,p,"files","File explorer","Configure how files are displayed in the project.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"hidden",Setting { title: "Show hidden files", about: "Display dotfiles and other hidden system files.", first: true }) { mut v => switch(mut v,p,"hidden","Show hidden files",s.pages.options.hidden_files,.Set(.HiddenFiles)) }
 
     section_header(mut v,p,"system","System & debugging","Internal visibility and event tracking.",28.0) { mut v => nothing(mut v) }
@@ -98,7 +98,7 @@ fn Defaults.saves_output(d: Defaults) -> bool { !(d.config.get_view("toolOutputO
 priv fn large_output(s: State, mut v: ui.View<Msg>, p: Paint) {
     section_header(mut v,p,"output","Large tool output handling","Save very large tool output to scratch files instead of keeping all of it inline.",28.0) { mut v => nothing(mut v) }
     if s.root == "" {
-        setting(mut v,p,"no-folder",Setting { title: "No workspace available", about: "Add a workspace to configure large tool output handling.", first: true }) { mut v => nothing(mut v) }
+        setting(mut v,p,"no-folder",Setting { title: "No project available", about: "Add a project to configure large tool output handling.", first: true }) { mut v => nothing(mut v) }
         return
     }
     let d = s.defaults

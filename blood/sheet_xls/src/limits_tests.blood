@@ -34,3 +34,48 @@ test "XML of newer versions is only used where all of it belongs" {
         assert use.fits(office_files.Xml.parse("<a>$text</a>", .Sheet)?) == fits
     }
 }
+
+test "formulas with the record numbers of Excel 3 and 4 are read" {
+    for kind in [0x0006u16, 0x0206, 0x0406] {
+        let cell = formula_cell(0, 0, 3.0, [0x1E, 3, 0])
+        cell[0] = (kind & 0xff).to_u8()
+        cell[1] = (kind >> 8).to_u8()
+        assert part_of(converted(one_sheet([cell]))?, "xl/worksheets/sheet1.xml")?.contains("<f>3</f><v>3</v>")
+    }
+}
+
+test "a drawing goes on after the text of a shape" {
+    let shapes = [made_shape(1, 202, [1, 1, 3, 3]), made_shape(2, 202, [4, 1, 6, 3]), made_shape(3, 1, [7, 1, 9, 3])]
+    let start = drawing_start(shapes[0].len() + shapes[1].len() + shapes[2].len())
+    let records = joined_bytes([
+        made_record(0xEC, joined_bytes([start, shapes[0].clone()])), made_object(6, 1), shape_text("First"), made_record(CONTINUE, shapes[1])
+        made_object(6, 2), Data.new().n16([0x212, 0, 0, 0, 0, 0, 0]).n32([0]).record(0x1B6), made_record(CONTINUE, shapes[2]), made_object(2, 3),
+    ])
+    let drawing = part_of(converted(one_sheet([number_cell(0, 0, 1.0), records]))?, "xl/drawings/drawing1.xml")?
+    assert count_of(drawing, "<xdr:twoCellAnchor") == 3 && drawing.contains("First")
+}
+
+test "a text has narrow margins where Excel chooses them" {
+    let own = made_shape(1, 202, [1, 1, 3, 3])
+    // The settings of the text say so, or nothing.
+    for (is_chosen, margin) in [(true, "lIns=\"27432\" tIns=\"22860\" rIns=\"0\" bIns=\"0\""), (false, "lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\"")] {
+        let props = piece_of(0x13, 0xF00B, Data.new().n16([0xBF]).n32([if is_chosen { 0x80008 } else { 0 }]).bytes)
+        let shape = piece_of(15, 0xF004, joined_bytes([props, own[8..].to_vec()]))
+        let drawing = part_of(converted(drawn_sheet(shape, joined_bytes([made_object(6, 1), shape_text("Words")])))?, "xl/drawings/drawing1.xml")?
+        assert drawing.contains(margin)
+    }
+}
+
+test "members of a group can have places in very small units" {
+    let whole = joined_bytes([
+        piece_of(1, 0xF009, Data.new().n32([20000000, 30000000, 20400000, 30200000]).bytes), piece_of(2, 0xF00A, Data.new().n32([1025, 0x201]).bytes)
+        piece_of(0, 0xF010, Data.new().n16([0, 1, 0, 1, 0, 3, 0, 3, 0]).bytes), piece_of(0, 0xF011, []),
+    ])
+    let member = piece_of(15, 0xF004, joined_bytes([
+        piece_of(0x12, 0xF00A, Data.new().n32([1026, 0xA02]).bytes), piece_of(0, 0xF00F, Data.new().n32([20100000, 30000000, 20200000, 30200000]).bytes), piece_of(0, 0xF011, []),
+    ]))
+    let group = piece_of(15, 0xF003, joined_bytes([piece_of(15, 0xF004, whole), member]))
+    let drawing = part_of(converted(drawn_sheet(group, []))?, "xl/drawings/drawing1.xml")?
+    assert drawing.contains("<a:chOff x=\"20000000\" y=\"30000000\"/><a:chExt cx=\"400000\" cy=\"200000\"/>")
+    assert drawing.contains("<a:off x=\"20100000\" y=\"30000000\"/><a:ext cx=\"100000\" cy=\"200000\"/>")
+}

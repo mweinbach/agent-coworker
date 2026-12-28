@@ -91,6 +91,23 @@ test "drawings, groups and connectors stay editable" {
     ]) == ""
 }
 
+test "groups with places in very small units have those of the slide" {
+    // What newer versions write: the group is where it is, and its members are in English Metric Units.
+    let member = NewShape { kind: 1, id: 0x803, area: [20100000, 30000000, 20300000, 30200000], is_member: true }
+    let small = NewShape { kind: 1, id: 0x805, area: [500, 0, 1000, 500], is_member: true }
+    let inner = grouped(NewShape { kind: 0, id: 0x804, area: [20000000, 30000000, 20200000, 30200000], is_member: true }.flagged(1), [small.write()])
+    let whole = box_of(0, 0x802, [1000, 500, 1400, 700]).flagged(1)
+    let head = joined([written(Head { version: 1, kind: 0xf009 }, longs([20000000, 30000000, 20400000, 30200000])), whole.write().view_of()[8..].to_vec()])
+    let both = listed(0xf003, [listed(0xf004, [head]), member.write(), inner])
+    let record = listed(1006, [slide_atom(16, 0x80000000, 0, 7), drawn([], [both], [])])
+    let slide = first_slide(reopened(new_file([NewPage { number: 256, record }]).write()?)?)?
+    // 1000 of 576ths of an inch are 1587500.
+    assert missing_in(slide, [
+        "<a:off x=\"1587500\" y=\"793750\"/><a:ext cx=\"635000\" cy=\"317500\"/><a:chOff x=\"1587500\" y=\"793750\"/><a:chExt cx=\"635000\" cy=\"317500\"/>"
+        "<a:off x=\"1746250\" y=\"793750\"/><a:ext cx=\"317500\" cy=\"317500\"/>"
+    ]) == ""
+}
+
 test "a connector doesn't hold on to a shape that is gone" {
     // The cells of a table are no shapes anymore. The connector comes first, before anybody knows.
     let grid = grouped(table_head(), [cell_box(0x807, [1000, 1000, 3000, 1400], "Costs"), cell_box(0x808, [1000, 1400, 3000, 2000], "Rent")])

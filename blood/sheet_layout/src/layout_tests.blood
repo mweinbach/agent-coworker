@@ -72,6 +72,22 @@ test "long sheets are cut into pages that repeat their titles" {
     }
 }
 
+test "the first page and even ones can have headers of their own" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(120, 3)
+        book.sheets[0].page.header = "Usual &P/&N"
+        book.sheets[0].page.on_first = .Some(sheet_model.MarginTexts { footer: "Cover" })
+        book.sheets[0].page.on_even = .Some(sheet_model.MarginTexts { header: "Even &P" })
+        let texts = printed(book).pages.map { p => text_of(p.page.ops) }
+        assert texts[0].contains("Cover") && !texts[0].contains("Usual")
+        assert texts[1].contains("Even 2") && !texts[1].contains("Usual")
+        assert texts[2].contains("Usual 3/3")
+        book.sheets[0].page.first_page = .Some(8)
+        let later = printed(book).pages.map { p => text_of(p.page.ops) }
+        assert later[0].contains("Cover") && later[1].contains("Usual 9/3") && later[2].contains("Even 10")
+    }
+}
+
 test "a wide sheet can be fitted to one page" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let book = block_book(5, 20)

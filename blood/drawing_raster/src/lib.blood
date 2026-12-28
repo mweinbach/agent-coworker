@@ -20,7 +20,7 @@
 /// - TIFF with CIELAB, with luma and chroma outside of JPEG, with a whole JPEG of older programs, with any colors in planes of
 ///   their own, and with 32 bits or fractions of 16. Rust reads none of them. ICO shows its largest picture.
 /// - Bitmaps with run lengths that go too far, and those that are cut, show what they have.
-/// - A cut or damaged JPEG or PNG shows what is left of it. Rust can do so for most cut JPEGs, but not when a
+/// - A cut or damaged JPEG or PNG shows what is left of it, also when the mistake is in the middle. Rust can do so for most cut JPEGs, but not when a
 ///   PNG is cut inside its pixels. For a PDF, such a JPEG is stored as pixels.
 /// - A page without colors becomes a gray PNG, which is smaller and faster to write.
 /// - The share in the name of a pattern (`pct250`) stops at 100. A huge one overflows in Rust.

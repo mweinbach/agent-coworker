@@ -57,39 +57,40 @@ fn substitutes(family: str) -> Vec<(str, f64)> {
 fn east_asian_families(family: str) -> Vec<str> {
     match narrow_letters(family) {
         "ms mincho" | "ms pmincho" | "ms 明朝" | "ms p明朝" | "yu mincho" | "yu mincho light" | "yu mincho demibold" | "游明朝" | "游明朝 light" | "游明朝 demibold"
-        | "hiragino mincho pro" | "hiragino mincho pron" | "ヒラギノ明朝 pro w3" | "ヒラギノ明朝 pron w3" => [
-            "Hiragino Mincho ProN", "Yu Mincho", "MS Mincho", "Noto Serif CJK JP", "Noto Serif JP", "Source Han Serif", "IPAexMincho", "IPAMincho"
-        ]
+        | "hiragino mincho pro" | "hiragino mincho pron" | "ヒラギノ明朝 pro w3" | "ヒラギノ明朝 pron w3" => and_then(
+            ["Hiragino Mincho ProN", "Yu Mincho", "MS Mincho", "Noto Serif CJK JP", "Noto Serif JP", "Source Han Serif", "IPAexMincho", "IPAMincho"], GOTHIC
+        )
         "ms gothic" | "ms pgothic" | "ms ui gothic" | "ms ゴシック" | "ms pゴシック" | "yu gothic" | "yu gothic ui" | "yu gothic light" | "yu gothic medium" | "游ゴシック"
         | "游ゴシック light" | "游ゴシック medium" | "游ゴシック体" | "meiryo" | "meiryo ui" | "メイリオ" | "hiragino sans" | "hiragino kaku gothic pro"
-        | "hiragino kaku gothic pron" | "ヒラギノ角ゴ pro w3" | "ヒラギノ角ゴ pron w3" => [
-            "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", "MS Gothic", "Noto Sans CJK JP", "Noto Sans JP", "Source Han Sans", "IPAexGothic"
-            "IPAGothic", "TakaoGothic", "VL Gothic"
-        ]
-        "simsun" | "nsimsun" | "simsun-extb" | "宋体" | "新宋体" | "stsong" | "stzhongsong" | "华文宋体" | "华文中宋" | "songti sc" => and_then([], SONG)
+        | "hiragino kaku gothic pron" | "ヒラギノ角ゴ pro w3" | "ヒラギノ角ゴ pron w3" => and_then([], GOTHIC)
+        "simsun" | "nsimsun" | "simsun-extb" | "宋体" | "新宋体" | "stsong" | "stzhongsong" | "华文宋体" | "华文中宋" | "songti sc" => and_then(SONG, HEI)
         "simhei" | "黑体" | "microsoft yahei" | "microsoft yahei ui" | "microsoft yahei light" | "微软雅黑" | "微软雅黑 light" | "dengxian" | "dengxian light" | "等线"
-        | "等线 light" | "stxihei" | "stheiti" | "华文细黑" | "华文黑体" | "pingfang sc" | "heiti sc" => [
-            "PingFang SC", "Heiti SC", "Hiragino Sans GB", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei"
-            "WenQuanYi Zen Hei", "Droid Sans Fallback"
-        ]
-        "kaiti" | "kaiti_gb2312" | "楷体" | "楷体_gb2312" | "stkaiti" | "华文楷体" => and_then(["Kaiti SC", "STKaiti", "KaiTi", "AR PL UKai CN"], SONG)
-        "fangsong" | "fangsong_gb2312" | "仿宋" | "仿宋_gb2312" | "stfangsong" | "华文仿宋" => and_then(["STFangsong", "FangSong"], SONG)
-        "mingliu" | "pmingliu" | "mingliu_hkscs" | "細明體" | "新細明體" | "細明體_hkscs" => [
-            "Songti TC", "LiSong Pro", "PMingLiU", "Noto Serif CJK TC", "Noto Serif TC", "Source Han Serif TC", "AR PL UMing TW", "Songti SC"
-        ]
-        "microsoft jhenghei" | "microsoft jhenghei ui" | "microsoft jhenghei light" | "微軟正黑體" | "微軟正黑體 light" | "pingfang tc" | "heiti tc" => [
-            "PingFang TC", "Heiti TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC"
-        ]
+        | "等线 light" | "stxihei" | "stheiti" | "华文细黑" | "华文黑体" | "pingfang sc" | "heiti sc" => and_then([], HEI)
+        "kaiti" | "kaiti_gb2312" | "楷体" | "楷体_gb2312" | "stkaiti" | "华文楷体" => and_then(and_then(["Kaiti SC", "STKaiti", "KaiTi", "AR PL UKai CN"], SONG), HEI)
+        "fangsong" | "fangsong_gb2312" | "仿宋" | "仿宋_gb2312" | "stfangsong" | "华文仿宋" => and_then(and_then(["STFangsong", "FangSong"], SONG), HEI)
+        "mingliu" | "pmingliu" | "mingliu_hkscs" | "細明體" | "新細明體" | "細明體_hkscs" => and_then(
+            ["Songti TC", "LiSong Pro", "PMingLiU", "Noto Serif CJK TC", "Noto Serif TC", "Source Han Serif TC", "AR PL UMing TW", "Songti SC"], JHENGHEI
+        )
+        "microsoft jhenghei" | "microsoft jhenghei ui" | "microsoft jhenghei light" | "微軟正黑體" | "微軟正黑體 light" | "pingfang tc" | "heiti tc" => and_then([], JHENGHEI)
         "dfkai-sb" | "biaukai" | "標楷體" => ["Kaiti TC", "BiauKai", "DFKai-SB", "AR PL UKai TW", "STKaiti", "Songti TC"]
-        "malgun gothic" | "맑은 고딕" | "gulim" | "gulimche" | "굴림" | "굴림체" | "dotum" | "dotumche" | "돋움" | "돋움체" | "apple sd gothic neo" => [
-            "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans K", "NanumGothic", "UnDotum", "Gulim"
-        ]
-        "batang" | "batangche" | "바탕" | "바탕체" | "gungsuh" | "gungsuhche" | "궁서" | "궁서체" => [
-            "AppleMyungjo", "Batang", "Noto Serif CJK KR", "Noto Serif KR", "NanumMyeongjo", "UnBatang"
-        ]
+        "malgun gothic" | "맑은 고딕" | "gulim" | "gulimche" | "굴림" | "굴림체" | "dotum" | "dotumche" | "돋움" | "돋움체" | "apple sd gothic neo" => and_then([], DOTUM)
+        "batang" | "batangche" | "바탕" | "바탕체" | "gungsuh" | "gungsuhche" | "궁서" | "궁서체" => and_then(["AppleMyungjo", "Batang", "Noto Serif CJK KR", "Noto Serif KR", "NanumMyeongjo", "UnBatang"], DOTUM)
         _ => []
     }
 }
+
+// The fonts without serifs of each language. They also come after those with serifs, as a language's own shapes matter more
+// than serifs do.
+const GOTHIC: [str; 13] = [
+    "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", "MS Gothic", "Noto Sans CJK JP", "Noto Sans JP", "Source Han Sans", "IPAexGothic"
+    "IPAGothic", "TakaoGothic", "VL Gothic", "IPAPGothic"
+]
+const HEI: [str; 11] = [
+    "PingFang SC", "Heiti SC", "Hiragino Sans GB", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei"
+    "WenQuanYi Zen Hei", "Droid Sans Fallback"
+]
+const JHENGHEI: [str; 6] = ["PingFang TC", "Heiti TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC"]
+const DOTUM: [str; 8] = ["Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans K", "NanumGothic", "UnDotum", "Gulim"]
 
 const SONG: [str; 8] = ["Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", "AR PL UMing CN", "AR PL SungtiL GB"]
 

@@ -65,6 +65,9 @@ pub fn Editor.finish(mut e: Editor) fails { Error } { e.finish_with() { _ => std
 
 /// Like [[Editor.finish]]. `pages` gives the numbers of the pages that paragraphs start on, by the ids of the paragraphs. With an empty answer, headings keep the numbers that they had in the table, or get one from the page breaks before them.
 pub fn Editor.finish_with(mut e: Editor, pages: doc_files.Docx -> std.BTreeMap<str, str>) fails { Error } {
+    // This finds what changed since the last look.
+    for tree in e.docx.trees() { e.name_blocks(tree) }
+    e.renew_branches()?
     if e.contents_due {
         e.contents_due = false
         let opened = e.open_alternates()

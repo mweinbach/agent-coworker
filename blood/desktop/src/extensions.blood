@@ -9,6 +9,8 @@ struct Registry {
     loaded: bool = false,
     plugins: Vec<Extension> = [],
     skills: Vec<Extension> = [],
+    /// The user's own slash commands, once the server told them. They go with a chat, so a new folder's first chat has none.
+    commands: Option<Vec<ServerCommand>> = .None,
     /// What the marketplaces have and Cowork has not.
     plugin_offers: Vec<Listing> = [],
     skill_offers: Vec<Listing> = [],

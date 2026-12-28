@@ -71,3 +71,35 @@ test "TLS over the pinned address verifies the original certificate name before 
         }
     }
 }
+
+test "a search goes through the user's proxy, which looks up the name, and a page never does" {
+    provide { TestHost, Session(config.ToolApiKeys { exa: .Some("fixture-key") }) } {
+        let proxy = model_http.Loopback.open()?
+        defer proxy.close()
+        let ctx = online()
+        ctx.env = std.sys.EnvMap.from([("HTTPS_PROXY","http://127.0.0.1:${proxy.port}"),("COWORK_EXA_SEARCH_URL","https://search.test/find")])?
+        ctx.provider_options = loose.object([("webSearchProvider",loose.text("exa"))])
+        let args = std.json.Value.parse(r#"{"query":"contracts"}"#)?
+        let page = std.json.Value.parse(r#"{"url":"https://search.test/find"}"#)?
+        let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move asked)
+        let notes = asked.share()
+        provide { std.sys.Dns.Memory } {
+            scope {
+                let server = fork {
+                    proxy.serve { mut caller =>
+                        // Loopback only reads plain requests, so it refuses the CONNECT for a tunnel.
+                        let what = if (try caller.head()) is .Err(_) { "tunnel" } else { "page" }
+                        notes.with_mutex { mut all => all.push(what.clone()) }
+                        caller.answer(502,[],"")
+                    }
+                }
+                assert (try run(ctx,"webFetch",page)).is_err()
+                assert (try run(ctx,"webSearch",args)).is_err()
+                server.cancel()
+            }
+        }
+        std.sync.Shared.release_mutex(move notes)
+        assert asked.with_mutex { mut all => all.clone() } == ["tunnel"]
+    }
+}

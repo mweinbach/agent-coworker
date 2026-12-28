@@ -20,7 +20,7 @@ fn State.set_starter_files(mut s: State, paths: Vec<str>) {
     let names: Vec<str> = []
     for path in paths {
         if path == s.root || !allowed(s.root,path) {
-            s.error = "Choose files inside the current workspace folder."
+            s.error = "Choose files inside the current project folder."
             return
         }
         names.push(host_path.relative_link(s.root,path))
@@ -46,7 +46,7 @@ priv fn meeting_notes(path: str) -> bool {
 }
 
 priv fn file_prompt(task: str, files: Vec<str>, notes_only: bool = false) -> str {
-    let text = "$task\n\nWorkspace files:"
+    let text = "$task\n\nProject files:"
     for name in files {
         if !notes_only || meeting_notes(name) {
             text.push("\n- ")
@@ -63,14 +63,14 @@ fn landing_hints(s: State) -> Vec<(str,str,str)> {
         let cards: Vec<(str,str,str)> = []
         if files.len() == 2 {
             cards.push(("Compare these","Compare the key trade-offs",file_prompt(
-                "Compare these two workspace files in a concise side-by-side handoff. Link each source file, highlight the important differences, and call out any decision still open.",files)))
+                "Compare these two project files in a concise side-by-side handoff. Link each source file, highlight the important differences, and call out any decision still open.",files)))
         }
         if files.any(meeting_notes) {
             cards.push(("Pull out decisions","Find decisions and owners",file_prompt(
                 "Pull out the decisions recorded in these meeting notes. Separate confirmed decisions from open questions, and name owners where stated.",files,true)))
         }
         cards.push(("Summarize the selection","Turn the main points into a brief",file_prompt(
-            "Write a concise brief of the main points in the selected workspace files.",files)))
+            "Write a concise brief of the main points in the selected project files.",files)))
         return move cards
     }
     if has_project(s) && s.browser.folder == s.root && s.browser.items.any(|e| !e.folder
@@ -81,9 +81,9 @@ fn landing_hints(s: State) -> Vec<(str,str,str)> {
             ("Explain this folder","Understand how the pieces connect",
                 "Explain the current folder: purpose, important files, and how pieces connect."),
             ("Find rough edges","Spot bugs and brittle behavior",
-                "Scan the workspace for rough edges, bugs, or brittle spots worth fixing next."),
+                "Scan the project for rough edges, bugs, or brittle spots worth fixing next."),
             ("Suggest tests","Protect the behavior that matters",
-                "Suggest high-value tests for the most important behavior in this workspace.")
+                "Suggest high-value tests for the most important behavior in this project.")
         ]
     }
     [
@@ -185,7 +185,7 @@ fn target_menu(s: State) -> Vec<MenuItem> {
         items.push(MenuItem { label: s.folder_label(path), detail: path.clone(), icon: "folder", checked: here, msg: if here { .Chat(.Focus) } else { .Workspace(path.clone()) } })
     }
     items.push(MenuItem { label: "Quick chat", detail: "Start without a folder", icon: "message-square", checked: !has_project(s), msg: if has_project(s) { .QuickSpace } else { .Chat(.Focus) } })
-    items.push(MenuItem { label: "Add workspace folder…", detail: "Browse local directory", icon: "folder-plus", group: .Some(""), msg: .ChooseFolder })
+    items.push(MenuItem { label: "Add project folder…", detail: "Choose a folder on this computer", icon: "folder-plus", group: .Some(""), msg: .ChooseFolder })
     items
 }
 
@@ -199,20 +199,31 @@ priv fn file_summary(files: Vec<str>) -> str {
 priv fn starter_picker(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
     let selected = !s.starter_files.is_empty()
     let style = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 7.0 })
-    v.row("selection",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+    // A folder with nothing in it has no files to choose.
+    let empty = s.browser.folder == s.root && !s.browser.items.any(|e| !e.name.starts_with("."))
+    v.row("selection",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 4.0 }) { mut v =>
         if selected {
             let label = label_style(mut v,p.dim,13.0)
             v.text_box("filenames",shorten(file_summary(s.starter_files),if compact { 15 } else { 53 }),.Fill,.Fixed { pt: 20.0 },label)
         }
-        v.row("choose",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 5.0,
+        if !empty { v.row("choose",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 5.0,
             pad: ui.Insets.xy(7.0,0.0), style }) { mut v =>
             v.on_click(.PickStarterFiles)
             icon(mut v,p,"file","file-text")
-            caption(mut v,"name",if selected { "Change files" } else { "Choose files for starters" },p.dim,13.0,1,false)
-            v.describe(0,"Suggest starters using workspace filenames only. Nothing is read or uploaded.")
-        }
+            caption(mut v,"name",if selected { "Change files" } else { "Suggest ideas for my files…" },p.dim,13.0,1,false)
+            v.describe(0,"Choose files to get ideas about them. Only their names are used.")
+        } }
         if selected {
             glyph(mut v,p,"clear","circle-x","Clear file selection",false,.StarterFiles([]))
+        } else if s.mode == .Main {
+            if !empty { v.space() }
+            let items = new_items("",.None)
+            if !compact { caption(mut v,"new","New",p.dim,13.0,0,false) }
+            for (i,name) in [(2u64,"Document"),(3u64,"Spreadsheet"),(4u64,"Presentation")] {
+                let item = items[i].clone()
+                if compact { glyph(mut v,p,"make-$i",item.icon,item.label,false,item.msg.clone()) }
+                else { action_icon(mut v,p,"make-$i",item.icon,name,.Muted,item.msg.clone(),.Small); v.describe(0,item.label) }
+            }
         }
     }
 }
@@ -311,7 +322,7 @@ test "landing presents a centered composer and four pressable suggestions across
         let .Some(chat) = scene.rect_of(in_window("shell").child("main").child("chat")) else { assert false; return }
         assert std.f32.abs((rect.x+rect.w*0.5) - (chat.x+chat.w*0.5)) < 1.0
         if width > 900.0 { assert rect.y > height/4.0 }
-        assert tree.contains("Choose files for starters") && tree.contains("Attach files")
+        assert tree.contains("Suggest ideas for my files…") && tree.contains("Attach files")
         assert tree.contains("Send message") && tree.contains("Launch notes")
         let .Some(button) = scene.rect_of(id.child("starters").child("row-1").child("card-3")) else { assert false; return }
         assert button.w >= 92.0 && button.x+button.w <= width && button.y+button.h <= height

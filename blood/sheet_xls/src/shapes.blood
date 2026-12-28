@@ -104,7 +104,10 @@ fn ShapeReader.read(mut s: ShapeReader, record: Record, letters: Letters) -> Opt
         0x1B6 => {
             if s.objects.is_empty() { return .None }
             let last = s.objects.len() - 1
-            s.objects[last].text = .Some(read_shape_text(record, mut s.fonts_left)?)
+            let end: u64 = 0
+            s.objects[last].text = .Some(read_shape_text(record, mut s.fonts_left, mut end)?)
+            // Long drawings go on after the texts in them too.
+            push_pieces(mut s.bytes, record.more[end..])
         }
         0x1C => {
             if letters.is_old() { return s.read_old_note(record, letters) }
@@ -181,18 +184,23 @@ fn read_object(record: Record, place: u64) -> Option<Object> {
     out
 }
 
-fn read_shape_text(record: Record, mut fonts_left: u64) -> Option<ShapeText> {
+/// The text of a shape. `end` becomes the place in the records after it where those with the text and its fonts end.
+fn read_shape_text(record: Record, mut fonts_left: u64, mut end: u64) -> Option<ShapeText> {
     let r = record.reader()
     let flags = r.u16()?
     let rotation = r.u16()?
     r.skip(6)?
     let count = r.u16()?
-    let runs = (r.u16()? / 8).to_u64()
+    let size = r.u16()?.to_u64()
+    let runs = size / 8
     let out = ShapeText { text: "", flags, rotation }
     if count == 0 { return .Some(out) }
     let more = Joined.after(record)
     let is_wide = more.u8()? & 1 != 0
     out.text = more.text(count.to_u64(), is_wide)?
+    let after = more
+    let _ = after.skip(size)
+    end = after.end
     if runs > fonts_left { return .Some(out) }
     fonts_left -= runs
     for _ in 0..runs {

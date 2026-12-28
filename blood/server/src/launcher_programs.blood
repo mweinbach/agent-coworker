@@ -28,6 +28,18 @@ fn search_keys(env: std.sys.EnvMap) -> config.ToolApiKeys {
     config.ToolApiKeys { exa: env.get("EXA_API_KEY"), parallel: env.get("PARALLEL_API_KEY"), perplexity: env.get("PERPLEXITY_API_KEY") }
 }
 
+/// The AWS sign-in of this computer: `~/.aws` and AWS's own variables. Only Bedrock gets them, and only when the user chose
+/// that in the settings. `user_env` has no logins in it, so commands never see these.
+fn computer_aws(all: std.sys.EnvMap, user_env: std.sys.EnvMap) -> providers.AwsLogin {
+    let env = user_env.clone()
+    for e in all.entries_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        if std.text.upper(name).starts_with("AWS_") { env = runtime_core.with(env, name, std.text.from_utf8_lossy(e.value)) }
+    }
+    let dir = if std.os.target() is .Windows { user_env.get("USERPROFILE") } else { user_env.get("HOME") }
+    providers.AwsLogin.from_env(dir ?? "", env)
+}
+
 /// --provider-program NAME=/absolute/path takes one file, never arguments or shell text.
 /// The separate --enable-provider grant is checked after parsing, in either order.
 fn select_program(mut args: Args, value: str) -> bool {

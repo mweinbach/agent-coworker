@@ -128,8 +128,8 @@ fn behavior_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.root == "" {
-        empty_state(mut v,p,"none","folder",("No workspaces added yet","Add a folder to configure workspace defaults, tool calling behavior, and permissions.")) { mut v =>
-            if s.flag("workspaceLifecycle") { press(mut v,p,"add","plus","Add workspace",.Primary,true,.ChooseFolder) }
+        empty_state(mut v,p,"none","folder",("No projects added yet","Add a folder to configure project defaults, tool calling behavior, and permissions.")) { mut v =>
+            if s.flag("workspaceLifecycle") { press(mut v,p,"add","plus","Add project",.Primary,true,.ChooseFolder) }
         }
         return
     }
@@ -141,7 +141,7 @@ fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         section_header(mut v,p,"target","Settings target","Selected project or chat group for this settings mode.",0.0) { mut v => nothing(mut v) }
         setting(mut v,p,"folder",Setting { title: if s.one_off { "Quick chat" } else { folder_name(s.root) }, about: s.root.clone(), first: true }) { mut v =>
             if s.flag("workspacePicker") && s.projects.len() > 1 {
-                choice_box(mut v,p,s,"folder-choice","Target workspace or chat",folder_name(s.root),220.0) {
+                choice_box(mut v,p,s,"folder-choice","Target project or chat",folder_name(s.root),220.0) {
                     let items: Vec<MenuItem> = []
                     for path in s.projects { items.push(MenuItem { label: folder_name(path), detail: path.clone(), msg: .Workspace(path.clone()), checked: path == s.root }) }
                     items

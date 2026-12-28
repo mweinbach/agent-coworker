@@ -6,8 +6,8 @@ struct Flag { id: str, title: str, about: str, usual: bool, restart: bool = fals
 priv fn experiments() -> Vec<Flag> {
     [
         Flag { id: "menuBar", title: "Menu bar / tray", about: "Show a quick-access Cowork status item in the OS menu bar or tray.", usual: true },
-        Flag { id: "workspacePicker", title: "Workspace picker", about: "Expose the workspace selector control across header and sidebar surfaces.", usual: true },
-        Flag { id: "workspaceLifecycle", title: "Workspace lifecycle actions", about: "Enable stop, restart, and server process controls for local workspaces.", usual: true },
+        Flag { id: "workspacePicker", title: "Project picker", about: "Expose the project selector control across header and sidebar surfaces.", usual: true },
+        Flag { id: "workspaceLifecycle", title: "Project lifecycle actions", about: "Enable stop, restart, and server process controls for local projects.", usual: true },
         Flag { id: "openAiNativeConnectors", title: "OpenAI native connectors", about: "Enable the OpenAI Native Connectors settings view and Codex apps tooling.", usual: false, restart: true },
         Flag { id: "workflows", title: "Workflows", about: "Enable multi-step workflow execution and run inspection.", usual: true, restart: true },
     ]

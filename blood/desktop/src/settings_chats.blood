@@ -177,7 +177,7 @@ fn chats_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         v.col("retention",ui.Box {}) { mut v =>
             section_header(mut v,p,"header","Retention","Delete archived chats for good after a chosen period.",0.0) { mut v => nothing(mut v) }
-            setting(mut v,p,"keep",Setting { title: "Auto-delete archived chats", about: "Permanently deletes archived chats and their transcripts in every workspace once they have been archived this long.", first: true, wide: 210.0 }) { mut v =>
+            setting(mut v,p,"keep",Setting { title: "Auto-delete archived chats", about: "Permanently deletes archived chats and their transcripts in every project once they have been archived this long.", first: true, wide: 210.0 }) { mut v =>
                 let days = s.pages.options.delete_after
                 choice_box(mut v,p,s,"chats-keep","Auto-delete archived chats",period_name(days),210.0) {
                     let items: Vec<MenuItem> = []
@@ -222,7 +222,7 @@ priv fn archived_list(s: State, mut v: ui.View<Msg>, p: Paint) {
             v.row("actions",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
                 press(mut v,p,"restore","refresh-ccw","Restore",.Soft,free,.Set(.Archive(.Restore(c.id.clone()))),.Small)
                 press(mut v,p,"delete","trash-2","Delete",.Soft,free,ask_first("Delete archived chat permanently?",
-                    "Permanently deletes \"${shorten(c.title,120)}\" and its transcript from this workspace. This cannot be undone.","Delete chat",true,.Set(.Archive(.Delete(c.id.clone())))),.Small)
+                    "Permanently deletes \"${shorten(c.title,120)}\" and its transcript from this project. This cannot be undone.","Delete chat",true,.Set(.Archive(.Delete(c.id.clone())))),.Small)
             }
         }
     }

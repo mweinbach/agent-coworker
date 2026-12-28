@@ -27,7 +27,7 @@ test "Backups fixtures display real semantic controls and require a separate con
             let tree = accessibility_tree(w)
             assert tree.contains("cp-0003")
             if name == "backup-restore" {
-                assert tree.contains("Restore workspace from backup?") && tree.contains("Restore backup") && tree.contains("Cancel")
+                assert tree.contains("Restore project from backup?") && tree.contains("Restore backup") && tree.contains("Cancel")
                 assert tree.contains("/Example/Launch notes") && tree.contains("thread::cp-0003")
             } else {
                 assert tree.contains("Backups") && tree.contains("Create checkpoint") && tree.contains("Show changes")

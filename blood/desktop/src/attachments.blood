@@ -195,7 +195,7 @@ fn State.attachment_read(mut s: State, p: Pending, status: u16, body: [u8]) {
     if !s.take_attachment_request(p) { return }
     if status != 200 || body.len == 0 || body.len > client.ATTACHMENT_BYTES {
         s.error = if status == 413 || body.len > client.ATTACHMENT_BYTES { "Each attachment can be up to 1.5 MB." }
-            else { "Could not read the whole attachment. Check the original workspace file and try again." }
+            else { "Could not read the whole attachment. Check the original project file and try again." }
         return
     }
     let file = s.sending_files[s.upload.parts.len()]

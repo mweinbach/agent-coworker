@@ -61,6 +61,8 @@
 ///   million strips are cut off with a note.
 /// - Without a print area, pages also have the empty columns that a long text of the last cell of its row runs over. In Rust the
 ///   text is cut off after the last filled column.
+/// - The first page and pages with even numbers can have a header and a footer of their own, and numbers begin where the sheet says.
+///   In Rust all pages have the same ones, and the first number is always 1.
 /// - Headers know the theme colors (`&K04-025`).
 /// - HTML of more than 64 MB isn't made.
 /// - Circles are four curves instead of eight, and nothing is drawn for empty groups and outlines without color.

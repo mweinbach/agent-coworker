@@ -112,3 +112,16 @@ test "a signed document says so before anybody edits it" {
     let told = try { signed.check_unsigned()? }
     assert (match told { .Ok(_) => "", .Err(e) => e.message }).starts_with("This document is digitally signed")
 }
+
+test "a document without a paragraph can be written in" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let p = office_files.Package.open(with_contents(1)?, .Word)?
+        let source = p.text("word/document.xml")?
+        let (from, to) = (source.find("<w:body>")? + 8, source.find("</w:body>")?)
+        p.set("word/document.xml", std.bytes.of_str("${source[..from]}<w:sectPr/>${source[to..]}"))
+        let d = desk_of(p.save()?)?
+        d.s.insert("Hello")?
+        let again = doc_files.Docx.open(d.s.save(mut d.fonts)?)?
+        assert again.body_blocks().len() == 1 && shown_text(again).contains("Hello")
+    }
+}

@@ -112,7 +112,7 @@ test "subscriptions never enter settings, even as another service's key, a field
             let .ProviderAuthMethodsRead(methods) = setting(home,"authMethods/read","{}")? else { assert false; return }
             let .Some(all) = methods.event.methods.get_view("claude-sdk") else { assert false; return }
             assert all.len() == 1 && all[0].kind == .Oauth && all[0].fields.is_none()
-            assert [m.id.clone() for m in methods.event.methods.get_cloned("bedrock") ?? []] == ["aws_keys","api_key"]
+            assert [m.id.clone() for m in methods.event.methods.get_cloned("bedrock") ?? []] == ["aws_default","aws_profile","aws_keys","api_key"]
         }
     }
 }

@@ -1,0 +1,53 @@
+/// A message in the chat while the open file has changes that aren't on the disk.
+namespace desktop
+
+priv fn State.asks_in_chat(mut s: State, words: str) {
+    s.active = "a"
+    s.running = ""
+    s.tools = true
+    s.set_draft(words)
+    s.effects.clear()
+    s.send()
+}
+
+priv fn State.has_asked(s: State, words: str) -> bool { s.effects.any({ e => if e is .Send(text) { text.contains("turn/start") && text.contains(words) } else { false } }) }
+
+test "a message in the chat goes out once the open document is saved" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.word_action(.Type("By hand"))
+        let _ = s.word_turn(WORD_NOW)
+        s.asks_in_chat("Check the plan")
+        assert s.save_first.waits && !s.has_asked("Check the plan") && !s.settle_save_first()
+        let _ = s.word_turn(WORD_NOW)
+        assert s.word.file.saving.is_some() && !s.settle_save_first()
+        // Another press doesn't send it twice.
+        s.send()
+        assert !s.has_asked("Check the plan")
+        s.word.file.saving = .None
+        assert s.settle_save_first() && s.has_asked("Check the plan") && !s.save_first.waits
+    }
+}
+
+test "a document that someone else changed is not written over by a message" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.word_action(.Type("By hand"))
+        let _ = s.word_turn(WORD_NOW)
+        s.word.file.is_stale = true
+        s.asks_in_chat("Check the plan")
+        assert s.has_asked("Check the plan") && !s.save_first.waits
+        assert s.word.todo.is_empty() && s.word.file.saving.is_none() && s.word.file.is_stale && s.word.doc[0].is_dirty()
+    }
+}
+
+test "a message that waits stays in its own chat" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.word_action(.Type("By hand"))
+        let _ = s.word_turn(WORD_NOW)
+        s.asks_in_chat("Check the plan")
+        s.active = "b"
+        assert s.settle_save_first() && !s.save_first.waits && !s.has_asked("Check the plan")
+    }
+}

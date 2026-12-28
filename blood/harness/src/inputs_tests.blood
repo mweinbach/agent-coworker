@@ -1,5 +1,8 @@
 namespace harness
 
+/// A PNG with one red pixel.
+priv const PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+
 priv fn example_file(bytes: str) -> protocol.FileContent {
     protocol.FileContent { filename: "picture.jpg", mime_type: "image/jpeg", content_base64: bytes.clone() }
 }
@@ -55,22 +58,23 @@ test "Multimodal turns stage inline bytes exactly once and keep uploaded bytes, 
         let h = input_home(tmp.path())
         std.sys.Fs.make_dir_all(h.cwd)?
         let data = fixture_data(h.cwd)
-        let (name, path) = write_upload(h, "D:\\photos\\A:photo.png", [1, 2, 3])?
+        let (name, path) = write_upload(h, "D:\\photos\\A:photo.png", std.enc.base64_decode_vec(PIXEL, .Standard)?)?
         assert name == "A_photo.png"
         assert path.ends_with("-A_photo.png")
         let decoded = decode_input(.List([
             .Text(protocol.TextPart { text: "compare" }),
             .UploadedFile(sample_upload(path,"image/png")),
             .File(.FileContent(protocol.FileContent { filename: "../../in.txt", mime_type: "text/plain", content_base64: "aGk=" })),
-            .File(.FileContent(example_file("SGk="))),
+            .File(.FileContent(example_file(PIXEL))),
         ]))?
         let user = resolve_input_at(h, data, decoded, "client-1")?
         assert user.role == .User && user.id == "client-1" && user.content.len() == 3
         let note = input_text(user)
         assert note.starts_with("compare\n\n")
-        assert note.contains(path) && note.contains("User Uploads/in.txt") && note.contains("image/jpeg")
-        assert user.content[1] is .Media { kind: .Image, source: .Base64 { data: first, .. }, .. } && first == "AQID"
-        assert user.content[2] is .Media { kind: .Image, source: .Base64 { data: second, .. }, .. } && second == "SGk="
+        // The type comes from the bytes, not from the name.
+        assert note.contains(path) && note.contains("User Uploads/in.txt") && note.contains("picture.jpg (image/png")
+        assert user.content[1] is .Media { kind: .Image, source: .Base64 { data: first, .. }, .. } && first == PIXEL
+        assert user.content[2] is .Media { kind: .Image, source: .Base64 { data: second, mime_type }, .. } && second == PIXEL && mime_type == "image/png"
         let disk_path = config.join(h.cwd,"uploads/User Uploads/in.txt")
         assert std.sys.Fs.read_text(disk_path)? == "hi"
         let again = resolve_input_at(h,data,decoded,"client-2")?
@@ -302,11 +306,14 @@ test "External-root aliases fail closed and oversized path-only uploads use the 
 
         let input = decode_input(.List([.UploadedFile(sample_upload("cached.ogg","audio/ogg"))]))?
         data.provider = .Google
+        let film = resolve_input_at(h,data,decode_input(.List([.UploadedFile(sample_upload("cached.ogg","video/mp4"))]))?,"film")?
+        assert film.content.len() == 1 && input_text(film).contains("not attached as video")
         let audio = resolve_input_at(h,data,input,"big")?
         assert audio.content.len() == 1 && input_text(audio).contains("not attached as audio")
         assert !wire.encode<inference.Message>(audio).contains("base64")
         let picture = decode_input(.List([.UploadedFile(sample_upload(own,"image/png"))]))?
-        assert (try resolve_input_at(h,data,picture,"too-large")).is_err()
+        let huge = resolve_input_at(h,data,picture,"too-large")?
+        assert huge.content.len() == 1 && input_text(huge).contains("[Attached uploaded file: ")
         let saved = decode_input(.List([.UploadedFile(sample_upload(own,"application/octet-stream"))]))?
         data.provider = .Openai
         assert input_text(resolve_input_at(h,data,saved,"path")?).contains("bytes)")
@@ -332,8 +339,12 @@ test "A trusted offline model cache can opt a local model into images. Unknown l
         assert !input_caps(h,data).images
         h.profile = .Some(Profile { paths: .Some(paths.clone()) })
         assert input_caps(h,data).images
-        let upload = decode_input(.List([.File(.FileContent(example_file("QQ==")))]))?
+        let upload = decode_input(.List([.File(.FileContent(example_file(PIXEL)))]))?
         assert resolve_input_at(h,data,upload,"runtime")?.content.len() == 2
+        // A provider would refuse this chat from now on if it got these bytes as a picture.
+        let broken = decode_input(.List([.File(.FileContent(example_file("QQ==")))]))?
+        let told = resolve_input_at(h,data,broken,"broken")?
+        assert told.content.len() == 1 && input_text(told).contains("[Attached file saved to: ")
         data.model = "unsupported-local"
         assert !input_caps(h,data).images
         assert resolve_input_at(h,data,upload,"without-image")?.content.len() == 1

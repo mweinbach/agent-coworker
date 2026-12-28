@@ -5,6 +5,7 @@ Package {
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "model_pictures" }
         Dep { name: "pdf", source: .Blood }
         Dep { name: "pdf_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }

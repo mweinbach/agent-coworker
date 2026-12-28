@@ -1,0 +1,197 @@
+/// Scripts that Inter has no letters for: their fonts on Linux, where their lines break, and which way they run.
+///
+/// macOS and Windows find a font for each letter by themselves. On Linux `ui` looks only into DejaVu Sans, letter by
+/// letter, which has no Chinese and doesn't join Arabic. So the app looks for the right fonts itself, and each run of
+/// letters of one script gets its own.
+namespace desktop
+
+/// Each script has two faces from here on, for regular and bold.
+const FACE_SCRIPTS: u8 = 32
+
+/// One letter of each script, to find a font with. The place in this list plus one is the number of the script.
+priv const SAMPLES: [u32; 24] = [
+    0x5d0, 0x639, 0x905, 0x985, 0xa05, 0xa85, 0xb05, 0xb85, 0xc05, 0xc85, 0xd05, 0xd85, 0xe01, 0xe81, 0xf40, 0x1000, 0x10d0
+    0x1200, 0x1780, 0x4eec, 0x3042, 0xd55c, 0x1f680, 0x2705
+]
+priv const HAN: u8 = 20
+priv const KANA: u8 = 21
+priv const HANGUL: u8 = 22
+priv const EMOJI: u8 = 23
+/// Emoji among older signs. Fonts with the others often lack them.
+priv const SIGNS: u8 = 24
+/// Marks and joiners, which belong to what stands before them.
+priv const JOINS: u8 = 255
+
+/// The number of the script of a letter. Letters that Inter or DejaVu Sans can write have 0.
+fn script_of(c: u32) -> u8 {
+    if c < 0x590 { return if c >= 0x300 && c <= 0x36f { JOINS } else { 0 } }
+    if c < 0x600 || (c >= 0xfb1d && c <= 0xfb4f) { return 1 }
+    if c < 0x700 || (c >= 0x750 && c < 0x780) || (c >= 0x8a0 && c < 0x900) || (c >= 0xfb50 && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefe) { return 2 }
+    if c < 0x900 { return 0 }
+    if c < 0x1000 { return 3+((c-0x900)/0x80).to_u8()-(if c >= 0xf80 { 1 } else { 0 }) }
+    if c < 0x10a0 { return 16 }
+    if c < 0x1100 { return 17 }
+    if c < 0x1200 { return HANGUL }
+    if c < 0x1380 { return 18 }
+    if c >= 0x1780 && c < 0x1800 { return 19 }
+    if c == 0x200c || c == 0x200d || (c >= 0xfe00 && c <= 0xfe0f) || c == 0x20e3 { return JOINS }
+    if c < 0x2e80 { return if is_newer_sign(c) { SIGNS } else { 0 } }
+    if (c >= 0x3040 && c < 0x3100) || (c >= 0x31f0 && c < 0x3200) || (c >= 0xff66 && c <= 0xff9f) { return KANA }
+    if (c >= 0x3130 && c < 0x3190) || (c >= 0xac00 && c < 0xd800) { return HANGUL }
+    if c < 0xa000 || (c >= 0xf900 && c < 0xfb00) || (c >= 0xfe30 && c < 0xfe50) || (c >= 0xff00 && c < 0xfff0) || (c >= 0x20000 && c < 0x40000) { return HAN }
+    if c >= 0x1f000 && c < 0x1fb00 { return EMOJI }
+    0
+}
+
+/// Those that DejaVu Sans lacks.
+priv fn is_newer_sign(c: u32) -> bool {
+    c is 0x231a | 0x231b | 0x2705 | 0x270a | 0x270b | 0x2728 | 0x274c | 0x274e | 0x2753 | 0x2754 | 0x2755 | 0x2757 | 0x2795 | 0x2796 | 0x2797 | 0x27b0 | 0x27bf | 0x2b50 | 0x2b55
+        || (c >= 0x23e9 && c <= 0x23f3)
+}
+
+/// Whether some letter can be of such a script, without reading the letters. Most texts end here.
+priv fn may_have_scripts(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b >= 0xd6 { return true } }
+    false
+}
+
+/// The stretches of a text that one font can write: where each ends, and its script.
+fn script_runs(text: str) -> Vec<(u64,u8)> {
+    let out: Vec<(u64,u8)> = []
+    if !may_have_scripts(text) { return [(text.len(),0)] }
+    // Chinese characters belong to Japanese or Korean when there are letters of those.
+    let han = HAN
+    for c in text.chars() { let k = script_of(c); if k == KANA { han = KANA; break }; if k == HANGUL { han = HANGUL } }
+    let own: u8 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text,at)
+        let k = script_of(d.c)
+        let is_space = d.c == ' ' && own < EMOJI
+        if k == HAN { k = han }
+        if k == JOINS { k = own }
+        // Signs in Hebrew and Arabic turn with the words, which only happens in one piece with them.
+        if k == 0 && own is 1 | 2 && d.c < 128 && !is_ascii_word(text.byte(at)) { k = own }
+        // Words of one script stay together, with the spaces between them.
+        if is_space && own != 0 && at+1 < text.len() {
+            let next = script_of(std.text.decode_char(text,at+1).c)
+            if (if next == HAN { han } else { next }) == own { k = own }
+        }
+        let n = out.len()
+        if n > 0 && k == own { out[n-1].0 = at+d.len } else { out.push((at+d.len,k)) }
+        own = k
+        at += d.len
+    }
+    out
+}
+
+priv fn finds_fonts_alone() -> bool { !(std.os.target() is .Linux) }
+
+/// The face for letters of a script.
+fn script_face(script: u8, face: u8) -> u8 {
+    let bold = face == ui.FACE_SEMIBOLD || face == ui.FACE_BOLD || face == FACE_INTER+ui.FACE_SEMIBOLD || face == FACE_BOLD_ITALIC
+    FACE_SCRIPTS+(script-1)*2+(if bold { 1 } else { 0 })
+}
+
+/// The face for a text that is drawn in one piece. The fonts of other scripts have Latin letters too, but those of emoji
+/// don't look like text.
+fn face_for(text: str, face: u8) -> u8 {
+    if finds_fonts_alone() || !may_have_scripts(text) { return face }
+    let has_words = false
+    let emoji: u8 = 0
+    for (_,script) in script_runs(text) {
+        if script >= EMOJI { emoji = script } else if script != 0 { return script_face(script,face) }
+    }
+    for b in std.bytes.of_str(text) { if b > ' ' && b < 127 { has_words = true; break } }
+    if emoji != 0 && !has_words { script_face(emoji,face) } else { face }
+}
+
+/// Spans that one font can write each.
+fn by_script(spans: Vec<Span>) -> Vec<Span> {
+    if finds_fonts_alone() || !spans.any({ s => may_have_scripts(s.text) }) { return spans.clone() }
+    let out: Vec<Span> = []
+    for s in spans {
+        // An equation is a picture, and the number of a source is one button.
+        if s.math || s.link.starts_with(CITED) { out.push(s.clone()); continue }
+        let from: u64 = 0
+        for (end,script) in script_runs(s.text) {
+            let part = Span { text: s.text[from..end].clone(), script, bold: s.bold, italic: s.italic, code: s.code, strike: s.strike, link: s.link.clone(), tint: s.tint, mention: s.mention }
+            out.push(move part)
+            from = end
+        }
+    }
+    out
+}
+
+/// Gives names, buttons and fields a font that has their letters. The words of replies have theirs already.
+fn dress_scripts(mut v: ui.View<Msg>) {
+    if finds_fonts_alone() || v.is_probe { return }
+    let least: Option<u64> = .None
+    for i in 0..v.decl.len() {
+        let n = v.decl.text_len[i].to_u64()
+        if n < 2 || v.decl.font[i].face >= FACE_SCRIPTS { continue }
+        let from = v.decl.text_at[i].to_u64()
+        let bytes = v.decl.bytes.view_of()[from..from+n]
+        if !bytes.any({ b => b >= 0xd6 }) { continue }
+        let face = v.decl.font[i].face
+        let new = face_for(std.text.from_utf8_slice(bytes) ?? "",face)
+        if new == face { continue }
+        v.decl.font[i].face = new
+        if least.is_none() { least = .Some(i) }
+    }
+    if least is .Some(i) { v.memo_edit(i) }
+}
+
+/// The families that write the scripts on this computer, with their faces.
+fn script_fonts(move installed: Vec<drawing_fonts.Installed>) -> Vec<(u8,str)> needs { drawing_fonts.FontFiles } {
+    let book = drawing_fonts.FontBook.new(move installed)
+    let out: Vec<(u8,str)> = []
+    for i in 0..SAMPLES.len() {
+        if book.family_with(SAMPLES[i],drawing_fonts.Emphasis { bold: false, italic: false }) is .Some(family) { out.push((script_face(i.to_u8()+1,0),family)) }
+    }
+    out
+}
+
+/// The same for the windows of the app. The fonts are looked up only where the system doesn't do it.
+fn installed_script_fonts() -> Vec<(u8,str)> needs { std.sys.Env, std.sys.Fs } {
+    if finds_fonts_alone() { return [] }
+    provide { system_fonts.Files } { script_fonts(installed_fonts()) }
+}
+
+/// Whether lines can break beside a letter without a space, as in Chinese and Japanese. Korean has spaces.
+fn is_wide(c: u32) -> bool { c >= 0x2e80 && (c < 0x3130 || (c >= 0x3190 && c < 0xac00) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xfe30 && c < 0xfe50) || (c >= 0xff00 && c < 0xfff0) || c >= 0x1f000) }
+
+fn is_hangul(c: u32) -> bool { script_of(c) == HANGUL }
+
+fn has_wide(text: str) -> bool {
+    if !may_have_scripts(text) { return false }
+    for c in text.chars() { if is_wide(c) { return true } }
+    false
+}
+
+/// Whether some of a text runs from right to left.
+fn has_rtl(text: str) -> bool {
+    if !may_have_scripts(text) { return false }
+    for c in text.chars() { if (c >= 0x590 && c < 0x900) || (c >= 0xfb1d && c <= 0xfefe && !(c >= 0xfe00 && c < 0xfe70)) || (c >= 0x10800 && c < 0x11000) || (c >= 0x1e800 && c < 0x1f000) { return true } }
+    false
+}
+
+/// Whether a paragraph begins at the right.
+fn starts_right(text: str) -> bool { has_rtl(text) && drawing_shaping.base_level(text) == .Some(drawing_shaping.LEVEL_RTL) }
+
+test "each letter goes to the font of its script" {
+    let cases: Vec<(str,Vec<(u64,u8)>)> = [
+        ("plain – text é",[(17,0)]),
+        ("漢字 mixed",[(6,HAN),(12,0)]),
+        ("漢字かな",[(12,KANA)]),
+        ("שלום עולם, ok",[(19,1),(21,0)]),
+        ("a👩‍👧 b",[(1,0),(12,EMOJI),(14,0)]),
+    ]
+    for (text,runs) in cases { assert script_runs(text) == runs }
+    for i in 0..SAMPLES.len() { assert script_of(SAMPLES[i]) == i.to_u8()+1 }
+}
+
+test "a paragraph begins on the side of its first letter" {
+    assert starts_right("שלום world") && !starts_right("Hello שלום") && !starts_right("123") && has_rtl("Hello שלום") && !has_rtl("漢字")
+    assert has_wide("ab漢") && !has_wide("שלום – é") && !has_wide("한국어")
+}

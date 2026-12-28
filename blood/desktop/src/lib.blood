@@ -159,7 +159,9 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     defer r.close()
     defer d.leave_system()
     r.set_quit_policy(.Ask)
-    r.set_fonts(interface_fonts(d.main.home))
+    let fonts = interface_fonts(d.main.home)
+    for (face,family) in installed_script_fonts() { fonts.add(face,family); fonts.add(face+1,family,3) }
+    r.set_fonts(move fonts)
     // Guided setup and the empty chat shell run without a worker or listener.
     // Folder selection or starting an isolated chat grants a working directory.
     while !d.main.quit && d.main.choosing_first_project {

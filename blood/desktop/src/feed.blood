@@ -587,7 +587,9 @@ fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>, place: ui.Id) -> bool {
 }
 
 fn safe_link(url: str) -> bool {
-    if !url.starts_with("https://") || url.len() > 2048 || url.contains("@") || url.contains("\\") { return false }
+    if !url.starts_with("https://") || url.len() > 2048 || url.contains("\\") { return false }
+    // A name before an @ can look like the place that a link goes to. Behind the host it means nothing.
+    for b in std.bytes.of_str(url[8..]) { if b is '/' | '?' | '#' { break }; if b == '@' { return false } }
     for b in std.bytes.of_str(url) { if b < 33 || b == 127 { return false } }
     url.len() > 8
 }

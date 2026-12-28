@@ -55,6 +55,16 @@ struct Chrome {
     /// The message of `State.error` or `State.info` that shows, and when it goes away.
     said: str = "",
     said_until: u64 = 0,
+    back: Comeback = Comeback {},
+    /// The damaged files that were there before the server started.
+    damaged: Vec<str> = [],
+    /// What the wait for the next words is about, since when, and how many seconds it has taken as far as it shows.
+    quiet_about: str = "",
+    quiet_since: u64 = 0,
+    quiet_for: u64 = 0,
+    /// What a turn waits for before it reaches the model, and which turn.
+    waits_for: str = "",
+    waits_turn: str = "",
     /// The desktop has no place for the tray icon.
     no_tray: bool = false,
     /// What the window itself has to do next, such as getting small.
@@ -154,10 +164,14 @@ fn State.close_toast(mut s: State, key: str) {
 /// Moves the clock and takes old notices away. Says whether something on the screen changed.
 fn State.tick(mut s: State, now: u64) -> bool {
     s.chrome.now = now
+    let redraw = false
     let old: Vec<str> = []
     for t in s.chrome.toasts { if t.until <= now { old.push(t.key.clone()) } }
     for key in old { s.close_toast(key) }
     let words = "${s.error}${s.info}"
+    let waited = s.chrome.quiet_for
+    s.time_wait(now)
+    if waited != s.chrome.quiet_for { redraw = true }
     if words != s.chrome.said {
         s.chrome.said = move words
         s.chrome.said_until = now+12
@@ -167,7 +181,7 @@ fn State.tick(mut s: State, now: u64) -> bool {
         s.chrome.said = ""
         return true
     }
-    !old.is_empty()
+    redraw || !old.is_empty()
 }
 
 fn State.chrome_action(mut s: State, move action: ChromeAction) {

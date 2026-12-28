@@ -1,0 +1,92 @@
+/// Tests for reconnecting without anyone's help, and for the words of a long wait.
+namespace desktop
+
+priv fn lost(now: u64) -> State {
+    let s = State { root: "/Example/Notes", ready_once: true, link: .Open, active: "a" }
+    s.came_back(now)
+    s.closed("Lost the WebSocket connection to cowork-server.")
+    s
+}
+
+test "a lost server comes back by itself, later each time, until it is clear that it won't" {
+    let s = lost(1000)
+    let now: u64 = 2000
+    for n in 1..11 {
+        s.plan_comeback(now)
+        assert s.comes_back() && (s.error == "") == (n <= 2)
+        assert !s.come_back(now+comeback_delay(n)-1)
+        now += comeback_delay(n)
+        assert s.come_back(now) && s.reconnect && !s.comes_back()
+        s.reconnect = false
+        s.closed("The server stopped while it was starting.")
+    }
+    s.plan_comeback(now)
+    assert !s.comes_back() && s.error != ""
+    assert comeback_delay(1) == 500 && comeback_delay(2) == 1000 && comeback_delay(10) == 30_000
+}
+
+test "an answer that broke off with the server is mentioned once" {
+    let s = lost(1000)
+    s.came_back(2000)
+    assert s.chrome.toasts.is_empty()
+    s.chrome.back.broke = true
+    s.came_back(3000)
+    assert s.chrome.toasts.len() == 1 && !s.chrome.back.broke
+}
+
+test "a good connection starts the count again, and a first start that fails waits for a person" {
+    let s = lost(1000)
+    s.chrome.back.tries = 9
+    s.plan_comeback(100_000)
+    assert s.chrome.back.tries == 1
+    let new = State { root: "/Example/Notes" }
+    new.closed("The server took too long to start.")
+    new.plan_comeback(2000)
+    assert !new.comes_back() && new.error != ""
+}
+
+test "a long wait says how long it is, or why" {
+    let s = State { root: "/Example/Notes", ready_once: true, link: .Open, active: "a", running: "t1" }
+    s.time_wait(100)
+    assert s.wait_words() == "Working"
+    s.time_wait(109)
+    assert s.wait_words() == "Working"
+    s.time_wait(125)
+    assert s.wait_words() == "Working, 25 s"
+    s.event("cowork/log",loose.object([("line",loose.text(r#"{"type":"server_startup_progress","component":"cowork-runtime","progress":{"phase":"downloading","version":"1","percent":40}}"#))]))
+    assert s.wait_words() == "Downloading Cowork's tools, 40%"
+    s.event("cowork/log",loose.object([("line",loose.text(r#"{"type":"server_startup_progress","component":"cowork-runtime","progress":{"phase":"ready","version":"1","percent":100}}"#))]))
+    s.time_wait(230)
+    assert s.wait_words() == "Working, 2 min 10 s"
+    s.feed.item("t1",loose.object([("id",loose.text("n1")),("type",loose.text("log")),("line",loose.text("Can't reach OpenAI. Trying again…"))]),true)
+    assert s.wait_words() == "Can't reach OpenAI. Trying again…"
+    // Half an answer that stands still, until it goes on.
+    s.running = "t2"
+    s.feed.item("t2",loose.object([("id",loose.text("m1")),("type",loose.text("agentMessage")),("text",loose.text("Half an"))]),false)
+    s.time_wait(300)
+    assert !s.waits_for_words()
+    s.time_wait(320)
+    assert s.waits_for_words() && s.wait_words() == "Working, 20 s"
+    s.feed.item("t2",loose.object([("id",loose.text("m1")),("type",loose.text("agentMessage")),("text",loose.text("Half an answer"))]),false)
+    s.time_wait(321)
+    assert !s.waits_for_words()
+    s.running = ""
+    s.time_wait(300)
+    assert s.wait_words() == "Working"
+}
+
+test "saved chats that could not be read are not lost in silence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.cowork")?
+        std.sys.write_text("/home/.cowork/sessions.db.corrupt.old.bak","x")?
+        let s = State { home: "/home", ready_once: true, link: .Open }
+        s.chrome.damaged = damaged_files(s.home)
+        s.tell_damage()
+        assert s.chrome.toasts.is_empty()
+        std.sys.write_text("/home/.cowork/sessions.db.corrupt.new.bak","x")?
+        s.tell_damage()
+        assert s.chrome.toasts.len() == 1 && s.chrome.toasts[0].about.contains("sessions.db.corrupt.new.bak")
+        let _ = s.tick(2_000_000_000)
+        assert s.chrome.toasts.len() == 1
+    }
+}

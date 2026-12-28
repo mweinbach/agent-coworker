@@ -22,45 +22,59 @@ fn as_parent(frame: str, parent: str) -> str {
     out.finish().encode()
 }
 
-/// The journal of one turn, open as long as the turn runs. The delivery of the turn writes to it, and its worker saves the
-/// last words when the model pauses.
+/// What a running turn says, until its worker writes it to the journal. Only the worker holds the open store: the layers of
+/// a turn end up behind every tool, and with the store in them the compiler needed 3 GB more for one test.
 ///
 /// It goes through the layers as an argument, like the clients. As a layer with a state of its own, blood 0.0.25 refused
 /// to build `mcp.Connection.ask` ("moved slot").
-fn open_notes(home: harness.Home) -> std.sync.Shared<std.sync.Mutex<harness.Recorder>> { std.sync.Shared.new_mutex(harness.Recorder.new(home)) }
-
-fn drop_notes(move notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>) needs { harness.Disk } {
-    std.sync.Shared.release_mutex_with(move notes) { move r => harness.Recorder.close(move r) }
+struct Notes {
+    frames: Vec<str> = [],
+    /// How often somebody asked for everything to be saved, and up to which of them it is.
+    asked: u64 = 0,
+    done: u64 = 0,
 }
 
-fn take_note(notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>, job: AgentTicket, frame: str) -> bool needs { harness.Disk } {
-    notes.with_mutex { mut r => (try r.record(job.agent,job.turn,frame)).is_ok() }
+fn open_notes() -> std.sync.Shared<std.sync.Mutex<Notes>> { std.sync.Shared.new_mutex<Notes>(Notes {}) }
+
+fn drop_notes(move notes: std.sync.Shared<std.sync.Mutex<Notes>>) { std.sync.Shared.release_mutex(move notes) }
+
+fn take_note(notes: std.sync.Shared<std.sync.Mutex<Notes>>, frame: str) { notes.with_mutex { mut n => n.frames.push(frame.clone()) } }
+
+/// Writes what the turn said since the last call, and tells the readers. Words may wait a little for more words, except
+/// with `all`. False if it couldn't be saved.
+fn save_notes(notes: std.sync.Shared<std.sync.Mutex<Notes>>, mut store: harness.Recorder, job: AgentTicket,
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>, all: bool) -> bool needs { harness.Disk } {
+    let (frames,asked,done) = notes.with_mutex { mut n => (std.mem.take(mut n.frames),n.asked,n.done) }
+    let saved = try {
+        for f in frames { store.record(job.agent,job.turn,f)? }
+        if all || asked > done { store.flush()?; true } else { store.settle()? }
+    }
+    if asked > done { notes.with_mutex { mut n => n.done = asked } }
+    if !frames.is_empty() || saved == .Ok(true) { signal(sticky) }
+    saved.is_ok()
 }
 
-/// Saves words that waited long enough. None if that failed, and otherwise whether there were any.
-priv fn settle_notes(notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>) -> Option<bool> needs { harness.Disk } {
-    notes.with_mutex { mut r => (try r.settle()).ok() }
+/// Waits until everything said so far is saved. The user should read what comes before a question.
+fn await_notes(notes: std.sync.Shared<std.sync.Mutex<Notes>>) needs { std.tasks.Tasks } {
+    let mine = notes.with_mutex { mut n =>
+        n.asked += 1
+        n.asked
+    }
+    while notes.with_mutex({ mut n => n.done < mine }) {
+        std.tasks.sleep(std.time.millis(3)) catch { std.tasks.Cancelled { .. } => return }
+    }
 }
 
-/// Saves all words, before something that has to come after them.
-fn finish_notes(notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>) needs { harness.Disk } {
-    let _ = notes.with_mutex { mut r => (try r.flush()).is_ok() }
-}
-
-priv layer BackgroundTurn(
-    job: AgentTicket, move notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>, move sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
-): harness.Delivery, Decisions
+priv layer BackgroundTurn(job: AgentTicket, move notes: std.sync.Shared<std.sync.Mutex<Notes>>): harness.Delivery, Decisions
     needs { AgentPool, harness.Disk, std.tasks.Tasks } {
     defer drop_notes(move notes)
-    defer detach_input(move sticky)
 
     fn publish(method: str, frame: str) -> bool {
         if agent_halted(job) { return false }
         // Totals and warnings are for open windows. The journal holds only the transcript.
         if !harness.persistable(method) { return notify_agent_peer(job,frame) }
-        if !take_note(notes,job,frame) { agent_stop(job); return false }
+        take_note(notes,frame)
         // The journal carries it to everyone who has this thread open.
-        signal(sticky)
         if job.root { return true }
         notify_agent_peer(job,frame,true)
     }
@@ -73,25 +87,23 @@ priv layer BackgroundTurn(
             return false
         }
         if !harness.persistable(method) { return notify_agent_peer(job,heard) }
-        if !take_note(notes,job,frame) { agent_stop(job); return false }
-        signal(sticky)
+        take_note(notes,frame)
         notify_agent_peer(job,heard)
     }
 
     fn stopped() -> bool { agent_halted(job) }
     fn stop_after_step() { agent_stop(job) }
     fn ask(key: str, encoded: str) -> Result<std.json.Value,str> {
-        finish_notes(notes)
+        await_notes(notes)
         ask_agent(job,key,if job.root { encoded.clone() } else { as_parent(encoded,job.parent) })
     }
 }
 
 /// Bind control to this session and this owner. A child gets no host authority even if a
 /// model bypasses the catalog and a tool tries to invoke either service directly.
-priv fn background_model(
-    home: harness.Home, work: harness.Job, job: AgentTicket, notes: std.sync.Shared<std.sync.Mutex<harness.Recorder>>, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
-) -> harness.Completion needs { TurnRuntime, RuntimeSettings, AgentPool } {
-    provide { BackgroundTurn(job.clone(),notes.share(),sticky.share()), harness.NoSteering } {
+priv fn background_model(home: harness.Home, work: harness.Job, job: AgentTicket, notes: std.sync.Shared<std.sync.Mutex<Notes>>)
+    -> harness.Completion needs { TurnRuntime, RuntimeSettings, AgentPool } {
+    provide { BackgroundTurn(job.clone(),notes.share()), harness.NoSteering } {
         provide { Interactive(job.agent.clone(),job.turn.clone(),free_folder(home)), Unlocking(job.agent.clone(),job.turn.clone(),font_places()) } {
             if job.root {
                 provide { AgentHostsFor(home.clone(),job.agent.clone(),agent_owner(job)), ThreadHostsFor(home.clone(),job.agent.clone(),agent_owner(job)) } {
@@ -110,27 +122,26 @@ priv fn perform_agent_job(home: harness.Home, job: harness.Job, ticket: AgentTic
     -> harness.Finished needs { TurnRuntime, RuntimeSettings, AgentPool } {
     let failed = harness.Finished { messages: [], text: "", success: false }
     if turn_halted(ticket,sticky) { failed.interrupted = true; return failed }
-    let notes = open_notes(home)
+    let notes = open_notes()
     defer drop_notes(move notes)
+    let store = harness.Recorder.new(home)
+    defer harness.Recorder.close(move store)
     let result = scope {
         let ready = std.sync.Atomic.new<bool>(false)
         let task = fork {
-            let run = if ticket.user { user_model(home,job,ticket,sticky,notes) } else { background_model(home,job,ticket,notes,sticky) }
+            let run = if ticket.user { user_model(home,job,ticket,sticky,notes) } else { background_model(home,job,ticket,notes) }
             ready.store(true,.Release)
             run
         }
         while !ready.load(.Acquire) {
             if turn_halted(ticket,sticky) { std.tasks.scope_token().cancel(); break }
-            match settle_notes(notes) {
-                .Some(news) => if news { signal(sticky) }
-                .None => agent_stop(ticket)
-            }
+            if !save_notes(notes,mut store,ticket,sticky,false) { agent_stop(ticket) }
             std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => break }
         }
         task.join_ok()
     }
     // The turn saves its end next, which has to come after its last words.
-    finish_notes(notes)
+    if !save_notes(notes,mut store,ticket,sticky,true) { agent_stop(ticket) }
     let done = result.result.clone()
     done.interrupted = done.interrupted || turn_halted(ticket,sticky)
     done

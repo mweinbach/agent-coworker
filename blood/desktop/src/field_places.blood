@@ -8,10 +8,52 @@ struct FieldPlaces { id: ui.Id, text: str, pt: f32, face: u8, at: Vec<u64>, x: V
 /// Longer texts keep the even places, because every start of them would be measured.
 const MOST_PLACED: u64 = 2000
 
-/// These are written from right to left, where the starts of a text say nothing about places.
-priv fn runs_left(text: str) -> bool {
-    for c in text.chars() { if (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff) { return true } }
-    false
+/// Texts with words from right to left are measured again after each change, so longer ones keep the even places.
+const MOST_TURNED: u64 = 600
+
+/// Where the letters of a text begin on screen when some of its words run from right to left. A caret before such a letter
+/// stands at its right side.
+fn turned_places(mut v: ui.View<Msg>, text: str, face: ui.Font) -> (Vec<u64>, Vec<f32>) {
+    let at: Vec<u64> = [0]
+    while at[at.len()-1] < text.len() { at.push(text.next_grapheme(at[at.len()-1])) }
+    let level: u8 = if starts_right(text) { 1 } else { 0 }
+    // The font system of macOS lets the spaces at the end of such a line hang out on the left.
+    let end = text.len()
+    if level == 1 && std.os.macos() { while end > 0 && text.byte(end-1) == ' ' { end -= 1 } }
+    // On Linux `ui` draws a field in one direction, whatever is in it.
+    let levels = if finds_fonts_alone() { drawing_shaping.bidi(text,.Some(level)).line_levels(0,text.len(),level) } else { Vec.filled<u8>(text.len(),level) }
+    // Each part in one direction: where it begins, how wide it is, and where its left side is.
+    let from: Vec<u64> = []
+    let wide: Vec<f32> = []
+    let order: Vec<u8> = []
+    let i: u64 = 0
+    while i < end {
+        let to = i+1
+        while to < end && levels[to] == levels[i] { to += 1 }
+        from.push(i)
+        order.push(levels[i])
+        wide.push(v.measure_text(text[i..to],face))
+        i = to
+    }
+    let left = Vec.filled<f32>(from.len(),0.0)
+    let sum: f32 = 0.0
+    for k in drawing_shaping.reorder_visual(order) { left[k] = sum; sum += wide[k] }
+    let x: Vec<f32> = []
+    let k: u64 = 0
+    for one in at {
+        if one > end || from.is_empty() { x.push(0.0); continue }
+        while k+1 < from.len() && from[k+1] <= one { k += 1 }
+        let before = if one == from[k] { 0.0 } else { std.num.min(wide[k],v.measure_text(text[from[k]..one],face)) }
+        x.push(if order[k] & 1 == 1 { left[k]+wide[k]-before } else { left[k]+before })
+    }
+    (at,x)
+}
+
+/// The place that is nearest to `x`.
+fn nearest_place(places: (Vec<u64>, Vec<f32>), x: f32) -> u64 {
+    let best: u64 = 0
+    for k in 1..places.0.len() { if std.f32.abs(places.1[k]-x) < std.f32.abs(places.1[best]-x) { best = k } }
+    places.0[best]
 }
 
 /// Measures the letters of the fields that show. Runs after the window is drawn into `w.draft`.
@@ -24,12 +66,13 @@ fn State.place_letters(mut s: State, mut w: ui.Scene<Msg>) {
         let node = f.node.to_u64()
         let from = w.draft.decl.text_at[node].to_u64()
         let text = std.text.from_utf8_slice(w.draft.decl.bytes.view_of()[from..from+f.value_len.to_u64()]) ?? ""
-        if text == "" || runs_left(text) { continue }
+        let turned = has_rtl(text)
+        if text == "" || (turned && text.len() > MOST_TURNED) { continue }
         let face = w.draft.decl.font[node]
         let p = FieldPlaces { id: f.id, text: text.clone(), pt: face.effective_pt(), face: face.face, at: [0], x: [0.0] }
         // Letters before a change are where they were, but the one next to it can move.
         for o in old {
-            if o.id != f.id || o.pt != p.pt || o.face != p.face { continue }
+            if o.id != f.id || o.pt != p.pt || o.face != p.face || ((turned || has_rtl(o.text)) && o.text != text) { continue }
             for k in 1..o.at.len() {
                 let more = o.at[k] < o.text.len() && k+1 < o.at.len() && o.at[k+1] <= text.len() && text.is_char_boundary(o.at[k+1]) && text[..o.at[k+1]] == o.text[..o.at[k+1]]
                 if !more && o.text != text { break }
@@ -38,6 +81,12 @@ fn State.place_letters(mut s: State, mut w: ui.Scene<Msg>) {
             }
         }
         let whole = true
+        if turned && p.at[p.at.len()-1] < text.len() {
+            let (at,x) = turned_places(mut w.draft,text,face)
+            p.at = move at
+            p.x = move x
+            whole = !w.draft.has_pending_measure()
+        }
         while p.at[p.at.len()-1] < text.len() {
             let to = text.next_grapheme(p.at[p.at.len()-1])
             p.x.push(w.draft.measure_text(text[..to],face))
@@ -51,4 +100,15 @@ fn State.place_letters(mut s: State, mut w: ui.Scene<Msg>) {
         kept.push(move p)
     }
     s.places = move kept
+}
+
+test "the caret of a field stands at the right side of letters that run from right to left" {
+    let w = ui.Scene.open<Msg>(256,800.0,600.0)
+    let face = font(15.0,0)
+    let (at,x) = turned_places(mut w.draft,"שלום",face)
+    assert at == [0,2,4,6,8] && x[0] == w.draft.measure_text("שלום",face) && x[4] == 0.0
+    for k in 1..5 { assert x[k] < x[k-1] }
+    // Plain words are where they always were.
+    let (_,plain_x) = turned_places(mut w.draft,"abc",face)
+    assert plain_x[0] == 0.0 && plain_x[3] == w.draft.measure_text("abc",face)
 }

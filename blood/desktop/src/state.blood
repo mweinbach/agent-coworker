@@ -74,6 +74,7 @@ struct State {
     /// Bring the window to the front.
     raise: bool = false,
     verifying_exit: bool = false,
+    kept: KeptDrafts = KeptDrafts {},
     reconnect: bool = false,
     ready_once: bool = false,
     /// Why the last connection ended.
@@ -707,7 +708,7 @@ fn State.draft_key(s: State) -> str { "${s.root.len()}:${s.root}${s.active}" }
 fn State.remember_draft(mut s: State) -> bool {
     let key = s.draft_key()
     if s.message_length() == 0 && s.attachments.is_empty() && s.references.is_empty() { let _ = s.drafts.remove(key); return true }
-    if s.drafts.len() >= 48 && !s.drafts.contains(key) {
+    if s.drafts.len() >= MOST_DRAFTS && !s.drafts.contains(key) {
         s.error = "Too many drafts. Send or clear an older draft."
         return false
     }

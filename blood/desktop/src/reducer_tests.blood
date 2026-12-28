@@ -128,7 +128,7 @@ test "provider catalog merges status in any order and bounds the offer list" {
 
 test "the active draft survives a full per-project cache when navigating away" {
     let s = State { root: "/Launch", active: "current", screen: .Chat }
-    for i in 0..48 {
+    for i in 0..MOST_DRAFTS {
         s.drafts.insert("draft-$i",Draft { text: "from $i", files: [], mentions: [] })
     }
     s.draft.set("A local note")

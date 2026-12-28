@@ -19,5 +19,8 @@ pub fn recover(home: Home) -> u64 needs { Disk } fails { protocol.Fault } {
 priv fn close_claim(mut db: storage.SessionDb, home: Home, id: str) needs { Disk } fails { protocol.Fault } {
     let row = require(mut db, home, id)?
     let .Some(history) = turn_history(row.data) else { return }
-    if history.active() { finish(mut db, row, row.data.clone(), move history, "interrupted")? }
+    if !history.active() { return }
+    let data = row.data.clone()
+    add_messages(mut data,lost_messages(mut db,id,history.turns[history.turns.len()-1]))?
+    finish(mut db, row, move data, move history, "interrupted")?
 }

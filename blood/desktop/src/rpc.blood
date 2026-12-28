@@ -626,6 +626,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         return
     }
     if method == "cowork/workspace/fileChanged" { s.file_notice(p); return }
+    if method == "error" && string(p,"code") == "chats_repaired" { s.info = string(p,"message"); s.chrome.stays = s.info.clone(); return }
     if method == "cowork/log" { s.hear_log(string(p,"line")); return }
     if s.work_notice(method,p) { return }
     let thread = string(p,"threadId")

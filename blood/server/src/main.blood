@@ -217,7 +217,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let finder: Option<AgentFinder> = if args.allow_downloads { agent_finder(roots,dirs.root,version) } else { .None }
     dirs.create() catch {
         _ => {
-            std.sys.Stdio.eprintln("Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you.")
+            std.sys.Stdio.eprintln(harness.trouble(home) ?? "Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you.")
             return 1
         }
     }
@@ -227,16 +227,20 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     // the old socket pool to drain, still requiring exclusive ownership before recovery.
     let owner = config.FileLock.acquire(home.root,config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 750 }) catch {
         config.Error.LockTimeout { .. } => { std.sys.Stdio.eprintln("Another Cowork is already open with the same data. Close it, then try again."); return 1 }
-        _ => { std.sys.Stdio.eprintln("Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you."); return 1 }
+        _ => { std.sys.Stdio.eprintln(harness.trouble(home) ?? "Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you."); return 1 }
     }
     defer config.FileLock.release(move owner)
     // Without them the agent still works, only without the skills that come with it.
     install_builtin_files(home.root) catch { e => std.sys.Stdio.eprintln("Could not save the built-in skills: ${e.kind.message()}") }
-    harness.check(home) catch { _ => { std.sys.Stdio.eprintln("Could not open the saved chats in ${home.root}."); return 1 } }
-    let unclosed = harness.recover(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved chats."); return 1 } }
+    storage.sweep_locks(home.root)
+    let news = harness.check_first(home) catch { _ => { std.sys.Stdio.eprintln(harness.trouble(home) ?? "Could not open the saved chats in ${home.root}."); return 1 } }
+    let restored = harness.finish_cut_off_restores(home)
+    if restored != "" { news = if news == "" { move restored } else { "$news\n$restored" } }
+    if news != "" { std.sys.Stdio.eprintln(news) }
+    let unclosed = harness.recover(home) catch { _ => { std.sys.Stdio.eprintln(harness.trouble(home) ?? "Could not read the saved chats."); return 1 } }
     unclosed += harness.recover_children(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved agents."); return 1 } }
     if unclosed != 0 { std.sys.Stdio.eprintln("Could not close the last turn of ${unclosed} saved chats.") }
-    let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: roots.projects.clone() })
+    let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: roots.projects.clone(), greeting: news })
     defer std.sync.Shared.release_mutex(move peers)
     let server = model_http.Loopback.open_on(args.host,args.port) catch {
         e => {

@@ -29,6 +29,13 @@ fn copy(source: str, path: str, mode: u32, limit: u64, patch: Option<Patch> = .N
     if before != std.sys.Fs.stat_fd(input)? { fail updater.refused("Input changed while staging") }
 }
 
+/// A new file that every user of the computer can read, as an app can be installed for all of them.
+priv fn write_readable(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew,0o644)?
+    defer std.sys.Fs.close_quiet(move out)
+    std.sys.Fs.write_all(out,std.bytes.of_str(text))?
+}
+
 fn stage(r: Request, p: Platform, root: str) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
     let system = p.system
     let cpu = p.cpu
@@ -63,12 +70,12 @@ fn stage(r: Request, p: Platform, root: str) needs { std.sys.Fs } fails { update
     if include_icon { copy(icon,updater.join(root,resource),0o644,16*1024*1024)? }
     // The programs read their version here. A signed Mac bundle has no place for it beside them.
     let own = config.Installed { version: r.version.clone(), target: match system { .Mac => "darwin-${cpu}", .Windows => r.platform.clone(), .Linux => "" } }
-    std.sys.write_text(updater.join(if system is .Mac { updater.join(root,"Contents/Resources") } else { bin.clone() },config.PACKAGE_FILE),own.body())?
+    write_readable(updater.join(if system is .Mac { updater.join(root,"Contents/Resources") } else { bin.clone() },config.PACKAGE_FILE),own.body())?
     match system {
-        .Mac => std.sys.write_text(updater.join(root,"Contents/Info.plist"),plist(r.version,include_icon))?
+        .Mac => write_readable(updater.join(root,"Contents/Info.plist"),plist(r.version,include_icon))?
         .Linux => {
             let image = if include_icon { "cowork-desktop" } else { "application-x-executable" }
-            std.sys.write_text(updater.join(root,"cowork-desktop.desktop"),
+            write_readable(updater.join(root,"cowork-desktop.desktop"),
                 "[Desktop Entry]\nType=Application\nName=Cowork Blood\nComment=AI coworker for your files\nExec=cowork-desktop\nIcon=${image}\nCategories=Office;\n")?
             std.sys.Fs.symlink("usr/bin/cowork-desktop",updater.join(root,"AppRun"))?
         }

@@ -101,6 +101,7 @@ test "macOS developer identity, icon, updater archive prefix and sibling launch 
         }
         let contents = updater.join(app,"Contents")
         let info = updater.metadata(updater.join(contents,"Info.plist"))?
+        assert std.sys.Fs.stat(updater.join(contents,"Info.plist"))?.mode & 0o444 == 0o444
         assert info.contains("<key>CFBundleExecutable</key><string>Cowork</string>")
         assert info.contains("<string>com.cowork.desktop.blood</string>") && info.contains("<string>1.4.0</string>")
         assert info.contains("<string>icon.icns</string>")
@@ -169,6 +170,7 @@ test "Linux AppDir has a discoverable AppRun and sibling programs but is never o
         assert config.installed(updater.join(app,"AppRun")) == .Some(config.Installed { version: "1.4.0", target: "" })
         assert std.sys.Fs.resolve(updater.join(app,"AppRun"))? == std.sys.Fs.resolve(paths.desktop)?
         assert updater.metadata(updater.join(app,"cowork-desktop.desktop"))?.contains("Exec=cowork-desktop")
+        for name in ["cowork-desktop.desktop","usr/bin/cowork-package.json"] { assert std.sys.Fs.stat(updater.join(app,name))?.mode & 0o444 == 0o444 }
         let fragments: Option<Vec<str>> = try release.fragments_in(updater.join(r.destination,"assets"))
         assert fragments.is_none()
     }

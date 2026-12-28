@@ -491,6 +491,7 @@ fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.Win
             }
             .ShellChange { slot, info } => {
                 r.sh.begin_change_probe(r.slot_id(slot),info)
+                d.saw(r.slot_id(slot),info.focused)
                 shell(d,mut r.sh)
                 holds = d.hold_pages()
                 pump = r.finish_shell_change(slot,info)

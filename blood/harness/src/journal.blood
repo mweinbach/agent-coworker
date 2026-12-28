@@ -158,7 +158,22 @@ fn read_thread(mut db: storage.SessionDb, home: Home, id: str, include: Option<b
                 else { .Some(log.turns()) }
         }
     }
-    read_back(t,turns,row,health,hydrate)
+    read_back(t,turns,row,health,hydrate,live_turn(mut db,row,tail)?)
+}
+
+/// What a turn that still runs has shown so far. A client that opens the chat now starts from the snapshot, and is
+/// only sent what comes after it.
+fn live_turn(mut db: storage.SessionDb, row: storage.SessionRecord, tail: u64) -> Option<protocol.Turn> needs { std.sys.Fs } fails { protocol.Fault } {
+    let .Some(history) = turn_history(row.data) else { return .None }
+    if !history.active() { return .None }
+    let id = history.turns[history.turns.len()-1].id.clone()
+    let found: Option<Option<storage.JournalEntry>> = try db.journal_find(row.session_id,"item/started",("turnId",id.clone()))
+    let .Some(.Some(first)) = found else { return .None }
+    if first.seq == 0 || first.seq > tail { return .None }
+    let log = protocol.TurnLog.new()
+    if !window(mut db,row.session_id,first.seq-1,tail,mut log,false)?.health.trusted { return .None }
+    for t in log.turns() { if t.id == id { return .Some(t.clone()) } }
+    .None
 }
 
 /// Return a read-only cursor for WebSocket handoff. A missing session or wrong workspace

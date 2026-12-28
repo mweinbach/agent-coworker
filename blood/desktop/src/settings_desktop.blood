@@ -45,7 +45,7 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         setting(mut v,p,"forget",Setting { title: "Recent projects", about: counted(s.projects.len(),"folder") }) { mut v => press(mut v,p,"forget","","Clear",.Soft,true,.ClearProjects) }
     }
 
-    section_header(mut v,p,"alerts","Notifications","An alert when a turn finishes while another screen is open. It leaves out the message, the project and the title.",28.0) { mut v => nothing(mut v) }
+    section_header(mut v,p,"alerts","Notifications","An alert when a turn finishes or asks something while you are on another screen or in another app. It leaves out the message, the project and the title.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"notify",Setting { title: "Turn alerts", first: true }) { mut v => switch(mut v,p,"notify","Turn alerts",s.notify,.Notifications) }
     if s.notify { setting(mut v,p,"test",Setting { title: "Try it" }) { mut v => press(mut v,p,"test","","Send a test",.Soft,true,.TestNotification) } }
 }

@@ -263,7 +263,8 @@ enum Effect {
     ProviderProgram(protocol.ProviderId),
     Attach,
     Credential { provider: str, method: str, callback: bool },
-    Notify,
+    /// An alert of the system about a chat.
+    Notify(str),
     SaveDiagnostics,
     Remember,
     /// Writes the chats of every folder into the desktop home.
@@ -509,6 +510,8 @@ fn State.act(mut s: State, move msg: Msg) {
             if change.text.len() > 262144 { s.error = "Keep your message under 256 KiB."; return }
             if change.operation is .Undo | .Redo { s.undo_draft(change.operation is .Redo); return }
             let (across,was) = (s.across,s.draft.value.len())
+            // Writing over a selection is a step of its own.
+            if across.is_some() || !s.draft.selection.empty() { s.wrap.last = .Other }
             if !(change.operation is .Select) { s.keep_step(match change.operation { .Type => if change.text.starts_with(" ") { .Spacing } else { .Typing }, .Backspace | .ForwardDelete => .Erasing, _ => .Other },change.time_ns) }
             s.across = .None
             let _ = s.draft.apply_change(change)
@@ -579,7 +582,7 @@ fn State.act(mut s: State, move msg: Msg) {
         }
         .ExportDiagnostics => s.effects.push(.SaveDiagnostics)
         .Notifications => { s.notify = !s.notify; s.effects.push(.Remember) }
-        .TestNotification => if s.notify { s.effects.push(.Notify) }
+        .TestNotification => if s.notify { s.effects.push(.Notify("")) }
         .ClearProjects => { s.projects.clear(); s.prune_known(); s.effects.push(.Remember) }
         .KeepProjects => {
             s.persist_projects = !s.persist_projects

@@ -100,9 +100,11 @@ fn approved_root(roots: Roots, raw: str) -> str needs { std.sys.Fs } fails { Wor
     real
 }
 
-fn workspace_route(home: harness.Home, request: protocol.Request, clients: Clients) -> Option<protocol.Reply> fails { protocol.Fault } {
+/// A browser starts a server for the workspace it switches to. A phone can't, so it is only offered the one it is on.
+fn workspace_route(home: harness.Home, request: protocol.Request, clients: Clients, phone: bool = false) -> Option<protocol.Reply> fails { protocol.Fault } {
     if !(request is .WorkspaceList(_) | .WorkspaceSwitch(_)) { return .None }
     let items = clients.workspaces.clone()
+    if phone { items = items.filter { w => w.path == home.cwd } }
     if items.is_empty() { items.push(project(home.cwd)) }
     match request {
         .WorkspaceList(_) => {

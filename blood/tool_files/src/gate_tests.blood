@@ -107,12 +107,12 @@ test "readRoots, child scope, scratchpad and quick chats have Rust's separate ru
 }
 
 test "workspace roots and target paths never get wider through a symlink" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("tools-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ctx = local(config.canonicalize(tmp.path()))?
         std.sys.Fs.make_dir_all(config.join(ctx.cwd, "real"))?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(config.join(ctx.cwd, "real"), config.join(ctx.cwd, "link"))?
         assert write_path(ctx, "link/./x/../a.txt")? == config.join(ctx.cwd, "real/a.txt")
         assert (try write_path(ctx, "link/../.git/index")).is_err()
@@ -151,7 +151,6 @@ test "an encompassing folder still cannot disclose server state or a protected s
 }
 
 test "a turn that can ask may name a file outside, but no login, link, .git or Cowork state" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("tools-outside")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -165,7 +164,7 @@ test "a turn that can ask may name a file outside, but no login, link, .git or C
         for bad in [".ssh/id", ".cowork/skills/x", ".cowork/auth/x", "repo/.git/hooks/x"] {
             assert (try write_path(ctx, config.join(ctx.home, bad))).is_err()
         }
-        assert (try write_path(ctx, "/net/fake/share")).is_err()
+        assert (try write_path(ctx, if std.os.target() is .Windows { r"\\fake\share\x" } else { "/net/fake/share" })).is_err()
         for held in [
             tool_core.Context { is_root: false, ..ctx.clone() }, tool_core.Context { read_only: true, ..ctx.clone() },
             tool_core.Context { targets: ["src"], ..ctx.clone() }, tool_core.Context { policy: .ReadOnly { network: true }, ..ctx.clone() },
@@ -173,6 +172,7 @@ test "a turn that can ask may name a file outside, but no login, link, .git or C
         ] { assert (try write_path(held, place)).is_err() }
         // The question names the real place.
         std.sys.Fs.make_dir_all(config.join(ctx.home, "real"))?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(config.join(ctx.home, "real"), config.join(ctx.cwd, "alias"))?
         assert write_path(ctx, "alias/x")? == config.join(ctx.home, "real/x")
     }

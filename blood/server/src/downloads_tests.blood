@@ -28,6 +28,7 @@ priv fn managed_route(home: harness.Home, method: str, json: str) -> Option<prot
 }
 
 test "a server that may download uses the programs on this computer, and no request learns where they are" {
+    // The programs here are shell scripts.
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("downloads-find")?
@@ -71,13 +72,13 @@ test "a server that may download uses the programs on this computer, and no requ
 }
 
 test "no program in an approved workspace is found, even through a link" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("downloads-planted")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (home,finder) = finding_home(tmp.path(),[.CodexCli])?
         let base = config.canonicalize(tmp.path())
         put_program("${home.cwd}/codex","codex-cli 9.0.0")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${home.cwd}/codex","$base/bin/codex")?
         finder.env = runtime_core.with(finder.env,"PATH","${home.cwd}:$base/bin")
         let setup = runtimes.Setup.of_host(home.root,std.sys.EnvMap.empty())

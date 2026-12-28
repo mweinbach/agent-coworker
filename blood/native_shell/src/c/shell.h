@@ -36,6 +36,9 @@ uint64_t cowork_shell_place(uint64_t window, int64_t x, int64_t y, int64_t w, in
 // x, y, width and height of the usable part of each screen, the main one first. Answers how many numbers there are.
 uint64_t cowork_shell_areas(int64_t *out, size_t cap);
 uint64_t cowork_shell_order(uint64_t window, uint64_t what);
+// Where the top edge of a window takes clicks: x, y, width and height of each spot, in a picture that is `wide` points
+// wide. Only Windows needs it, which otherwise drags the window from there.
+void cowork_shell_clickable(uint64_t window, double wide, const double *at, size_t len);
 // Lines of "menu TAB name", or "item TAB number TAB label TAB key TAB modifiers TAB flags". See `Menu` in lib.blood.
 uint64_t cowork_shell_menus(const uint8_t *spec, size_t len);
 // Rows are "number TAB label" lines, and an empty line is a rule. Answers 0 while there is no place for an icon.

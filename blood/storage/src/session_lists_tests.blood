@@ -29,6 +29,7 @@ test "chats are listed by time and by the folder they ran in" {
         defer SessionDb.close(move db)
         let folder = "${tmp.path()}/project"
         std.sys.Fs.make_dir_all(folder)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(folder, "${tmp.path()}/link")?
         save_in(mut db, "a", folder, "2026-01-01")?
         save_in(mut db, "b", "${tmp.path()}/link", "2026-01-03")?

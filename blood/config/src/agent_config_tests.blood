@@ -192,6 +192,7 @@ test "a workspace config behind a link isn't read" {
         t.write_user(r#"{"userName":"user"}"#)?
         let elsewhere = tmp.join("elsewhere")?
         write_text_atomic(join(elsewhere, "config.json"), r#"{"userName":"linked"}"#, .None)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(elsewhere, join(t.workspace, ".cowork"))?
         assert t.load()?.user_name == "user"
         std.sys.Fs.remove(join(t.workspace, ".cowork"))?

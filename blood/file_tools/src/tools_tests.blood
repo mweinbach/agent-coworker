@@ -31,6 +31,9 @@ needs { std.sys.Fs, std.sys.Clock, tool_core.Host, tool_files.FileSys, PdfText }
     result.text() ?? fail tool_core.error("Expected text.")
 }
 
+/// So that paths can be compared as they are written elsewhere.
+fn slashed(text: str) -> str { if std.os.target() is .Windows { text.replace("\\", "/") } else { text.clone() } }
+
 
 test "the Rust catalog and recorded tool calls, including the exact bytes left on disk" {
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, FixturePdf } {
@@ -59,7 +62,7 @@ test "the Rust catalog and recorded tool calls, including the exact bytes left o
             let expected = interop.get(test_case, "answer")
             let result = try invoke(ctx, name, args)
             match result {
-                .Ok(answer) => std.test.assert_eq(args.encode(), answer.text() ?? "not text", interop.str_in(expected, "text").replace("WORKSPACE", ctx.cwd))
+                .Ok(answer) => std.test.assert_eq(args.encode(), slashed(answer.text() ?? "not text"), slashed(interop.str_in(expected, "text").replace("WORKSPACE", ctx.cwd)))
                 .Err(err) => std.test.assert_eq(args.encode(), err.message, interop.str_in(expected, "error"))
             }
             let saved = std.sys.Fs.read_text(config.join(ctx.cwd, "letters.txt"))?

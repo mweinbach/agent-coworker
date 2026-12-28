@@ -14,6 +14,12 @@ pub fn host_platform() -> str {
     }
 }
 
+/// `x64`, `arm64` or `unknown`. std asks `uname`, which Windows doesn't have; Blood only builds for x64 there.
+pub fn host_arch() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return "x64" }
+    match std.os.host_arch() { .Some(.X86_64) => "x64", .Some(.Aarch64) => "arm64", .None => "unknown" }
+}
+
 /// UTC timestamp formatted with exactly three fractional digits.
 pub fn iso_millis(t: std.time.Timestamp) -> str {
     let ms = t.ns.div_floor(1_000_000)

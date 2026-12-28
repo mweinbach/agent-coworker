@@ -13,7 +13,7 @@ priv fn higher_skill(scope: protocol.SkillScope, target: protocol.SkillInstallSc
 priv fn skill_candidate(root: str, dir: str, target: protocol.SkillInstallScope, rows: Vec<protocol.SkillInstallation>)
     -> protocol.SkillInstallPreviewCandidate needs { ExtensionIo } fails { protocol.Fault } {
     let (_,leaf) = extension_parts(dir)?
-    let rel = if root == dir { "." } else { dir[(root.len()+1)..].clone() }
+    let rel = if root == dir { "." } else { extension_key(root,dir) }
     let cand = protocol.SkillInstallPreviewCandidate {
         name: leaf.clone(),description: "",relative_root_path: rel, conflicts_with_installation_id: .None, conflicts_with_scope: .None,
         would_be_effective: true, shadowed_installation_ids: [], diagnostics: [],
@@ -108,7 +108,7 @@ priv fn Extensions.install_one_skill(x: Extensions, root: str, name: str, target
     if extension_dir(dir) && (!overwrite || !extension_file(config.join(dir,"SKILL.md"))) { fail extension_error("A folder already exists at the target.") }
     let id = if old is .Some(m) { m.installation_id.clone() } else { harness.fresh_id()? }
     let at = config.now_iso()
-    let origin = if x.copy is .Some(c) && remember { c.origin(if root == c.root { "" } else { root[(c.root.len()+1)..].clone() },tree.digest()) }
+    let origin = if x.copy is .Some(c) && remember { c.origin(if root == c.root { "" } else { extension_key(c.root,root) },tree.digest()) }
     else { protocol.SkillOrigin {
         kind: if remember { .Local } else { .Manual }, url: .None, repo: .None, ref: .None, subdir: .None,
         source_path: if remember { .Some(root.clone()) } else { .None }, source_hash: .Some(tree.digest()),

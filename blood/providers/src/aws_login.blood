@@ -218,8 +218,8 @@ fn send_for_login(ask: aws_auth.HttpRequest, proxies: model_http.ProxySettings, 
 /// Where the user's `config` or `credentials` is. AWS's own tools look in the same places.
 priv fn config_path(aws: AwsLogin, variable: str, name: str) -> str {
     let path = not_blank(aws.env.get_cloned(variable)) ?? ""
-    if path == "" { return if aws.home_dir == "" { "" } else { std.path.join(aws.home_dir, ".aws/${name}") } }
-    if path.starts_with("~/") && aws.home_dir != "" { std.path.join(aws.home_dir, path[2..].clone()) } else { path }
+    if path == "" { return if aws.home_dir == "" { "" } else { host_path.join(aws.home_dir, ".aws/${name}") } }
+    if path.starts_with("~/") && aws.home_dir != "" { host_path.join(aws.home_dir, path[2..].clone()) } else { path }
 }
 
 priv fn read_text(path: str, most: u64) -> str needs { std.sys.Fs } fails { Problem } {
@@ -241,7 +241,7 @@ priv fn write_text(path: str, text: str, mode: u32) needs { std.sys.Fs } fails {
 /// Runs a `credential_process` with the system's shell. It and what it started end when its time is up, when it
 /// prints too much, or when the step is cancelled.
 priv fn run_command(command: str, env: Map<str, str>, ms: u64) -> aws_auth.ProcessOutput needs { std.sys.Process, std.sys.Clock } fails { Problem } {
-    let cmd = if std.os.target() is .Windows { std.sys.Command.win_shell(env.get_cloned("COMSPEC") ?? "cmd.exe", command) } else { std.sys.command("/bin/sh") }
+    let cmd = if std.os.target() is .Windows { std.sys.Command.win_shell(env.get_cloned("COMSPEC") ?? "${env.get_cloned("SystemRoot") ?? env.get_cloned("SYSTEMROOT") ?? "C:\\Windows"}\\System32\\cmd.exe", command) } else { std.sys.command("/bin/sh") }
     if !(std.os.target() is .Windows) { cmd.args = ["-c", command.clone()] }
     let entries: Vec<str> = []
     env.for_each { name, value => if name != "" && !name.contains("=") { entries.push("${name}=${value}") } }

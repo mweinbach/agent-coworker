@@ -57,7 +57,10 @@ fn seed_chat(root: str, cwd: str, id: str, messages: Vec<std.json.Value>) needs 
 /// Only times, random workspace hash and the temporary prefix vary between runs.
 priv fn portable(v: std.json.Value, root: str, folder: str) -> std.json.Value {
     match v {
-        .Str { value: s } => loose.text(s.replace(root, "ROOT").replace(folder, "WORKSPACE"))
+        .Str { value: s } => {
+            let plain = s.replace(root, "ROOT").replace(folder, "WORKSPACE")
+            loose.text(if std.os.target() is .Windows && s.contains(root) { plain.replace("\\", "/") } else { plain })
+        }
         .List { items } => loose.list([portable(items[i], root, folder) for i in 0..items.len()])
         .Object { keys, values } => {
             let o = std.json.object()

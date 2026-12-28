@@ -12,7 +12,7 @@ fn start_marker(home: str, mut s: State) -> Option<RunMarker> needs { std.sys.Fs
     if home == "" { return .None }
     let .Ok(stat) = try std.sys.Fs.lstat(home) else { return .None }
     if stat.kind != .Dir { return .None }
-    let path = std.path.join(home,".desktop-running-v1")
+    let path = host_path.join(home,".desktop-running-v1")
     let .Ok(fd) = try std.sys.Fs.open(path,.ReadWriteCreateNoFollow) else { return .None }
     let .Ok(_) = try std.sys.Fs.lock(fd,.ExclusiveNonBlocking) else {
         s.collector = .Secondary
@@ -60,11 +60,11 @@ fn State.diagnostic_json(s: State) -> str {
     ]).encode()
 }
 
-fn State.export_diagnostics(mut s: State) needs { std.sys.Fs, ui.desktop.Host } {
-    let opts = ui.desktop.SaveFileOptions { title: .Some("Save local diagnostics"), default_name: .Some("cowork-diagnostics.json"), allowed_extensions: ["json"] }
-    let .Ok(choice) = try ui.desktop.save_file(opts) else { s.error = "A native save dialog is unavailable."; return }
+fn State.export_diagnostics(mut s: State) needs { std.sys.Fs, ui_desktop.Host } {
+    let opts = ui_desktop.SaveFileOptions { title: .Some("Save local diagnostics"), default_name: .Some("cowork-diagnostics.json"), allowed_extensions: ["json"] }
+    let .Ok(choice) = try ui_desktop.save_file(opts) else { s.error = "A native save dialog is unavailable."; return }
     let .Some(file) = move choice else { return }
-    if !file.ends_with(".json") || !std.path.is_abs(file) { s.error = "Choose a JSON file."; return }
+    if !file.ends_with(".json") || !host_path.is_abs(file) { s.error = "Choose a JSON file."; return }
     let .Ok(fd) = try std.sys.Fs.open(file,.CreateNew) else { s.error = "Choose a new file name. Existing reports are never overwritten."; return }
     defer std.sys.Fs.close_quiet(move fd)
     let report = s.diagnostic_json()

@@ -72,7 +72,7 @@ fn State.chats_scene(mut s: State, name: str) -> bool {
         "settings-chats-empty" => s.pages.archive.chats.clear()
         "settings-chats-many" => for i in 0..180 { s.pages.archive.chats.push(old_chat("chat-$i","Archived conversation $i",60+i)) }
         "settings-chats-delete" => s.pages.question = .Some(Question { title: "Delete archived chat permanently?",
-            about: "Permanently deletes \"Budget questions\" and its transcript from this workspace. This cannot be undone.", label: "Delete chat", yes: std.Box.new(.Set(.Archive(.Refresh))) })
+            about: "Permanently deletes \"Budget questions\" and its transcript from this project. This cannot be undone.", label: "Delete chat", yes: std.Box.new(.Set(.Archive(.Refresh))) })
         "settings-chats-retention" => s.act(s.keep_message(7))
         _ => {}
     }

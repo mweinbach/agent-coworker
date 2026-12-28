@@ -37,6 +37,8 @@ test "harness context replies retain explicit null, normalized fields and the co
         fields.insert("updatedAt","user text")
         change.context.metadata = .Some(fields)
         let .SessionHarnessContextSet(written) = set_context(home,mut first,change)? else { assert false; return }
+        // On Windows an open store shuts everybody else out.
+        if std.os.target() is .Windows { return }
         let db = storage.SessionDb.open(options)?
         defer storage.SessionDb.close(move db)
         let .SessionHarnessContextGet(read) = get_context(home,mut db,p.thread_id)? else { assert false; return }

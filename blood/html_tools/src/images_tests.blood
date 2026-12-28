@@ -3,7 +3,6 @@ namespace html_tools
 priv fn path_args(path: str) -> std.json.Value { loose.object([("path", loose.text(path))]) }
 
 test "checked page and image reads reject shortcuts and oversized files" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let t = std.r#test.TempDir.with_prefix("cowork-embed")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -18,6 +17,7 @@ test "checked page and image reads reject shortcuts and oversized files" {
         assert page.contains("src='data:image/png;base64,") && page.contains("alt='${image}'") && page.contains("<!-- ${image} -->")
         assert page.contains("cowork-theme")
         let file_link = "${ctx.cwd}/linked.html"
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(file, file_link)?
         assert (try prepare_document(ctx, path_args(file_link))).is_err()
         std.sys.Fs.remove(file_link)?
@@ -90,7 +90,6 @@ test "Rust image signatures and stricter validation of local SVG" {
 }
 
 test "one cache across CSS and HTML, SVG fragment, image and total byte limits" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_core.NoHost, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-embed")?
         defer std.r#test.TempDir.close_quiet(move tmp)

@@ -272,7 +272,7 @@ test "a single repair reuses the session, oversized input is pinned read-only, a
         assert prompt.contains(expected) && prompt.contains("24,500") && prompt.contains("columnOffset")
         let path = config.join(ctx.cwd, expected)
         assert std.sys.Fs.read_text(path)? == large
-        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o400
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o400 }
         let second = SPILL_AND_FIX.replace("agent(args.big", "agent('changed'")
         let (again, obs2) = actual(ctx, loose.object([
             ("script", loose.text(second)), ("args", args.clone()), ("resumeFromRunId", summary.get("runId")?),

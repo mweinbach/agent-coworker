@@ -69,7 +69,7 @@ struct TextPane {
 fn State.text_open(s: State) -> bool { s.preview.kind is .Plain | .Markdown && s.preview.path != "" && !s.word_shows() && !s.edit_open() }
 
 fn TextPane.new(path: str, source: str) -> TextPane {
-    TextPane { read: read_text(path,source), folder: std.path.parent(path) ?? "" }
+    TextPane { read: read_text(path,source), folder: host_path.parent(path) ?? "" }
 }
 
 /// Goes on where the file was before it was read again.
@@ -437,13 +437,17 @@ priv fn address_path(folder: str, address: str) -> Option<str> {
     let end = (try address.find("#")).ok() ?? address.len()
     let bare: str = address[..end].clone()
     if (try bare.find("?")).ok() is .Some(at) { bare = bare[..at].clone() }
-    if bare.starts_with("file://") { bare = bare[7..].clone() }
+    if bare.starts_with("file://") {
+        bare = bare[7..].clone()
+        // Windows writes `file:///C:/folder`.
+        if std.os.target() is .Windows && bare.starts_with("/") && host_path.is_abs(bare[1..]) { bare = bare[1..].clone() }
+    }
     // `https:`, `mailto:`, `data:` and the like.
     let colon = (try bare.find(":")).ok()
     if colon is .Some(at) && at > 1 && !bare[..at].contains("/") { return .None }
     let path = ""
     if bare == "" || (try std.url.decode_component(bare,mut path)).is_err() || path.contains("\u{0}") { return .None }
-    .Some(std.path.normalize_in(std.path.host_flavor(),if std.path.is_abs(path) { path } else { std.path.join(folder,path) }))
+    .Some(std.path.normalize_in(std.path.host_flavor(),if host_path.is_abs(path) { path } else { host_path.join(folder,path) }))
 }
 
 /// By what a picture of a document is known: its place on the disk, or its address when that holds the picture itself.

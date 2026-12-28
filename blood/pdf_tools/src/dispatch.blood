@@ -152,7 +152,7 @@ fn operation_files(ctx: tool_core.Context, name: str, op: str, args: std.json.Va
 
 fn directory_of(file: str) -> str {
     let name = filename_of(file)
-    if name.len() + 1 >= file.len() { return if file.starts_with("/") { "/" } else { "" } }
+    if name.len() + 1 >= file.len() { return if host_path.is_abs(file) { host_path.root(file) } else { "" } }
     file[..file.len()-name.len()-1].clone()
 }
 
@@ -163,7 +163,7 @@ fn image_folder(a: std.json.Value, path: str) -> str fails { tool_core.Error } {
     let dot = base.len()
     for i in 1..base.len() { if base.byte(i) == '.' { dot = i } }
     let stem = base[..dot]
-    std.path.join(directory_of(path), "${stem}_images")
+    host_path.join(directory_of(path), "${stem}_images")
 }
 
 fn Book.output_file(mut d: Book, ctx: tool_core.Context, source: tool_files.Snapshot, op: str, args: std.json.Value, to: str)
@@ -172,7 +172,7 @@ fn Book.output_file(mut d: Book, ctx: tool_core.Context, source: tool_files.Snap
     let dry = flag(args,"dry_run",false)
     let directory = if op == "convert" { image_folder(args,dest)? } else { "" }
     let folder = if directory.is_empty() { "" } else { tool_files.write_path(ctx,directory)? }
-    if !folder.is_empty() && (dest == folder || dest.starts_with("$folder/") || folder.starts_with("$dest/")) {
+    if !folder.is_empty() && (dest == folder || std.path.is_under_in(std.path.host_flavor(),folder,dest) || std.path.is_under_in(std.path.host_flavor(),dest,folder)) {
         fail tool_core.error("Keep images_dir and the export file separate.")
     }
     if exists(dest)? && !dry { fail tool_core.error("$dest already exists. Pick a new destination.") }
@@ -197,12 +197,12 @@ fn Book.output_file(mut d: Book, ctx: tool_core.Context, source: tool_files.Snap
         // Preflight every destination before the first publication and check every final
         // component again inside create_copy. Names here come from the selected page number.
         for f in product.figures {
-            let name = std.path.join(folder,f.name)
+            let name = host_path.join(folder,f.name)
             if tool_files.write_path(ctx,name)? != name || exists(name)? { fail tool_core.error("The image path changed.") }
         }
         for f in product.figures {
             tool_core.check_cancelled()?
-            let path = std.path.join(folder,f.name)
+            let path = host_path.join(folder,f.name)
             let _ = tool_files.create_copy(ctx,source,path,f.data,"Extract PDF image")?
             saved_images += 1
         }

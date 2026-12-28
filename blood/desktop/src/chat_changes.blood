@@ -66,7 +66,7 @@ fn State.change_chat(mut s: State, id: str, kind: ChangeKind, value: str) {
     let .Some(at) = s.chat_at(id) else { return }
     let change = ChatChange { chat: id.clone(), title: chat_title(s.chats[at]), kind, value: value.clone() }
     if s.link != .Open {
-        if change.verb() != "" { s.change_failed(change,"The workspace server isn’t running. Restart it and try again.") }
+        if change.verb() != "" { s.change_failed(change,"The project server isn’t running. Restart it and try again.") }
         return
     }
     if s.busy_chat(id) && (kind == .Delete || (kind == .Archived && value == "true")) {

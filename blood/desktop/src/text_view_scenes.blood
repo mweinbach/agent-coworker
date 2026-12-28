@@ -107,7 +107,7 @@ fn State.text_scene(mut s: State, name: str) -> bool {
         "text-binary" => ("archive.bin","PK\u{0}\u{1}")
         _ => ("Hours.svg",SAMPLE_PICTURE)
     }
-    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,file),std.bytes.of_str(body)) })
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(host_path.join(s.root,file),std.bytes.of_str(body)) })
     s.screen = .Preview
     match name {
         "text-find" => { s.act(.Reading(.Find(.Open))); s.act(.Reading(.Words("the"))) }

@@ -111,7 +111,7 @@ priv fn LineEnd.put(e: LineEnd, text: str) -> str { match e { .Lf => text.clone(
 
 /// What Tab puts in, by the lines that a text has already.
 priv fn indents_of(path: str, text: str) -> str {
-    if (std.path.file_name(path) ?? "").lower() is "makefile" | "gnumakefile" { return "\t" }
+    if (host_path.file_name(path) ?? "").lower() is "makefile" | "gnumakefile" { return "\t" }
     if file_extension(path) == "go" { return "\t" }
     let (tabs,twos,fours): (u64,u64,u64) = (0,0,0)
     let at: u64 = 0
@@ -384,7 +384,7 @@ fn State.edit_action(mut s: State, move a: TextEdits) {
             s.fetch_file(s.preview.path.clone())
             s.preview.editing[0].is_reloading = s.browser.busy
             s.preview.editing[0].wants_focus = true
-            if !s.browser.busy { s.preview.editing[0].error = "Reconnect to the workspace to read this file again." }
+            if !s.browser.busy { s.preview.editing[0].error = "Reconnect to the project to read this file again." }
         }
         .Stay => { s.preview.editing[0].leave = .None; s.preview.editing[0].wants_focus = true }
         // With a changed file on disk the question was whether to overwrite it.

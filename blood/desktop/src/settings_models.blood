@@ -61,7 +61,7 @@ fn models_page(s: State, mut v: ui.View<Msg>, p: Paint) {
 /// Why a page that needs the server has nothing yet.
 fn connection_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.link == .Open { defaults_notice(s,mut v,p); return }
-    if s.root == "" { notice(mut v,p,"offline",.Warning,"Open or add a workspace first to connect AI providers and manage API keys.") { mut v => nothing(mut v) } }
+    if s.root == "" { notice(mut v,p,"offline",.Warning,"Open or add a project first to connect AI providers and manage API keys.") { mut v => nothing(mut v) } }
     // The banner over every page tells about a lost connection.
     else { return }
     spacer(mut v,"below-offline",20.0)
@@ -153,7 +153,7 @@ priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     if s.awaits_access(x) {
         v.row("grant",ui.Box { gap: 12.0, align: .Center }) { mut v =>
             page_note(mut v,"about","Cowork may not use ${x.title()} yet. Review what it would do and allow it first.",p.dim)
-            press(mut v,p,"review","","Review access",.Primary,true,.Set(.Models(.Access(x.id.clone()))))
+            press(mut v,p,"review","","Connect",.Primary,true,.Set(.Models(.Access(x.id.clone()))))
         }
         return
     }
@@ -207,10 +207,11 @@ priv fn key_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<
             v.row("name",ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 caption(mut v,"words",m.label,p.dim,13.0,0,false)
                 if mask != "" { badge(mut v,p,"saved","Saved ($mask)",.Good) }
+                else { key_link(mut v,p,x.id) }
             }
             let form = "secret key ${x.id} ${m.method}"
             v.row("enter",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                secret_field(s,mut v,p,form,if mask == "" { "Paste your API key…" } else { "Enter replacement API key…" },field_width(v,360.0,108.0))
+                secret_field(s,mut v,p,form,if mask == "" { "Paste your API key…" } else { "Enter replacement API key…" },field_width(v,360.0,108.0),if can { .Some(.Set(.Models(.SaveKey(x.id.clone(),m.method.clone())))) } else { .None })
                 press(mut v,p,"save","key","Save key",.Primary,can && s.pages.text(form).trim() != "",.Set(.Models(.SaveKey(x.id.clone(),m.method.clone()))))
             }
         }

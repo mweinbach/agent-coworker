@@ -69,7 +69,7 @@ priv fn Connection.start(s: mcp_files.Server, setup: Setup) -> Connection needs 
 /// and the model's commands can put anything into the workspace, so only servers of the project itself start in it.
 priv fn start_folder(s: mcp_files.Server, cwd: Option<str>, dirs: config.ConfigDirs) -> str needs { std.sys.Fs } {
     let folder = (cwd ?? "").trim()
-    if folder != "" { return std.path.join(dirs.working, folder) }
+    if folder != "" { return host_path.join(dirs.working, folder) }
     if s.entry.is_from_workspace() { return dirs.working.clone() }
     let own = config.join(config.join(dirs.user.root, "cache"), "mcp")
     // If it can't be made, the program can't start, and that says why.

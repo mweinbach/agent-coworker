@@ -81,7 +81,7 @@ priv fn read_drafts(body: str) -> std.BTreeMap<str,Draft> {
 /// Puts the messages of the last time back, the one for the chat on the screen into its box.
 fn State.recall_drafts(mut s: State) needs { std.sys.Fs } {
     if s.home == "" { return }
-    let file = std.path.join(s.home,DRAFTS_BASENAME)
+    let file = host_path.join(s.home,DRAFTS_BASENAME)
     let body: Option<str> = try {
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,MAX_DRAFTS_FILE)?
         std.text.from_utf8_slice(bytes.view_of())?
@@ -132,7 +132,7 @@ fn AllWindows.keep_drafts(mut d: AllWindows, second: u64, now: bool) -> bool nee
     }
     let body = drafts_body(all)
     if body == d.main.kept.stored { return false }
-    let file = std.path.join(d.main.home,DRAFTS_BASENAME)
+    let file = host_path.join(d.main.home,DRAFTS_BASENAME)
     let wrote = if body == "" { (try std.sys.Fs.remove(file)).is_ok() || !(std.sys.Fs.exists(file) ?? true) }
         else { (try write_private(file,body)).is_ok() }
     if wrote { d.main.kept.stored = move body; d.main.kept.failed = false; return false }

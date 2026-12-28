@@ -34,7 +34,9 @@ priv fn changed(v: std.json.Value, key: str, to: std.json.Value) -> std.json.Val
 
 /// What the settings show, in the form of the Rust test.
 priv fn shown(dirs: config.ConfigDirs, base: str) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } fails { std.json.Bad } {
-    let v = std.json.Value.parse(interop.json_of<protocol.McpServersEvent>(servers_event(dirs)).encode().replace(base, "BASE"))?
+    let text = interop.json_of<protocol.McpServersEvent>(servers_event(dirs)).encode()
+    if std.os.target() is .Windows { text = text.replace("\\\\", "/") }
+    let v = std.json.Value.parse(text.replace(base.replace("\\", "/"), "BASE"))?
     let files = [changed(f, "parseError", loose.text("…")) for f in loose.items_of(interop.get(v, "files"))]
     loose.object([
         ("files", loose.list(files)), ("servers", interop.get(v, "servers")), ("warnings", std.json.Value.from_u64(loose.items_of(interop.get(v, "warnings")).len())),
@@ -74,7 +76,6 @@ priv fn make_change(dirs: config.ConfigDirs, c: std.json.Value) -> str needs { s
 
 test "the files are read and changed as in Rust" {
     provide { std.sys.Host } {
-        if std.os.target() is .Windows { return }
         for c in interop.cases_of("cowork-mcp", "mcp", "folders")? {
             let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
             defer std.r#test.TempDir.close_quiet(move tmp)
@@ -128,13 +129,12 @@ test "a key moves with its server, and never to another one" {
 
 test "only the user can read the files, and nothing is written for no change" {
     provide { std.sys.Host } {
-        if std.os.target() is .Windows { return }
         let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dirs = dirs_in(tmp.path())?
         put_server(dirs, .User, http_server("a"), .None)?
         let _ = change_credential(dirs, .Workspace, "a") { mut c => c.api_key = .Some(mcp_core.ApiKey { api_key: "k", key_id: .None, updated_at: 1 }) }?
-        for name in ["home/.cowork/config/mcp-servers.json", "ws/.cowork/auth/mcp-credentials.json"] { assert std.sys.Fs.stat("${tmp.path()}/$name")?.mode % 512 == 384 }
+        if !(std.os.target() is .Windows) { for name in ["home/.cowork/config/mcp-servers.json", "ws/.cowork/auth/mcp-credentials.json"] { assert std.sys.Fs.stat("${tmp.path()}/$name")?.mode % 512 == 384 } }
         let before = std.sys.Fs.stat("${tmp.path()}/home/.cowork/config/mcp-servers.json")?.inode
         put_server(dirs, .User, http_server("a"), .None)?
         assert std.sys.Fs.stat("${tmp.path()}/home/.cowork/config/mcp-servers.json")?.inode == before
@@ -143,12 +143,12 @@ test "only the user can read the files, and nothing is written for no change" {
 
 test "a project can't get at other files with a link" {
     provide { std.sys.Host } {
-        if std.os.target() is .Windows { return }
         let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = config.canonicalize(tmp.path())
         let dirs = dirs_in(base)?
         let _ = change_credential(dirs, .User, "a") { mut c => c.api_key = .Some(mcp_core.ApiKey { api_key: "secret", key_id: .None, updated_at: 1 }) }?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${base}/home/.cowork/auth", "${base}/ws/.cowork/auth")?
         let read = try saved_credentials(dirs, .Workspace)
         assert (if read is .Err(e) { e.message.contains("Refusing to follow a link") } else { false })
@@ -212,7 +212,6 @@ test "servers of a project only start if the user trusts it" {
 
 test "plugins are found where they are and as they are listed" {
     provide { std.sys.Host } {
-        if std.os.target() is .Windows { return }
         let tmp = std.r#test.TempDir.with_prefix("mcp-files")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = config.canonicalize(tmp.path())
@@ -228,6 +227,7 @@ test "plugins are found where they are and as they are listed" {
         write_file(base, "$user/missing/.cowork-plugin/plugin.json", "{\"name\":\"missing\",\"skills\":\"./none\"}")?
         write_file(base, "$user/up/.cowork-plugin/plugin.json", "{\"name\":\"up\",\"skills\":\"../listed/one\"}")?
         write_file(base, "outside/.cowork-plugin/plugin.json", "{\"name\":\"outside\"}")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("$base/outside", "$base/$user/linked")?
 
         let found = find_plugins(dirs)

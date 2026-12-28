@@ -144,12 +144,15 @@ test "a command that the sandbox stopped asks about the command, and a file asks
     let ask = r#"{"id":"ID","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"ID","command":"COMMAND","reason":"REASON","category":"filesystem","dangerous":true}}"#
     s.receive(ask.replace("ID","one").replace("COMMAND","echo x > /etc/y").replace("REASON","sandbox_denied_escalation"))
     let .Some(shell) = s.prompt.clone() else { assert false; return }
+    shell.detail = "Cowork has no sandbox for Windows yet — commands run unsandboxed."
+    assert shell.words(s.root).0 == "Run without a sandbox?"
+    shell.detail = ""
     assert !shell.file && shell.words(s.root).0 == "Re-run outside sandbox?" && shell.words(s.root).1 == "Full access"
     assert shell.subject() == "echo x > /etc/y"
     s.resolve_decision("one")
     s.receive(ask.replace("ID","two").replace("COMMAND","apply_patch /etc/y").replace("REASON","write"))
     let .Some(file) = s.prompt.clone() else { assert false; return }
-    assert file.file && file.words(s.root) == ("Allow file access","Outside workspace",.Warning) && file.subject() == "/etc/y"
+    assert file.file && file.words(s.root) == ("Allow file access","Outside project",.Warning) && file.subject() == "/etc/y"
 }
 
 test "the reason of a file question may speak of a sandbox" {

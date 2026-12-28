@@ -1,0 +1,138 @@
+/// Tells Windows 11 what a command may do. `processmodel.dll` takes a FlatBuffer for it, a "process security environment".
+///
+/// In it a rule for a path counts for everything below, and the rule for the closest folder wins. What no rule names can't
+/// be read, except for what Windows opens to every sandbox, such as its own folder.
+namespace sandbox_core
+
+/// What a command may do on Windows. Without `with_tools` it leaves out [[Plan.tools]].
+pub fn windows_spec(plan: Plan, with_tools: bool) -> Vec<u8> {
+    let writable: Vec<str> = [w.path.clone() for w in plan.writable]
+    let readable: Vec<str> = []
+    for r in plan.read_only { add_path(mut readable, r.path) }
+    for r in plan.readable { add_path(mut readable, r) }
+    if with_tools { for t in plan.tools { add_path(mut readable, t) } }
+    // The same path can't have two rules.
+    let closed: Vec<str> = []
+    for h in plan.hidden { if !(h.kind is .Missing) { add_path(mut closed, h.path) } }
+    let (network, open, shut) = (plan.network, writable.filter({ w => !has_path(readable, w) && !has_path(closed, w) }), closed.clone())
+    let looks = readable.filter { r => !has_path(shut, r) }
+    let f = Flat { bytes: std.bytes.Bytes.new() }
+    // The root's place, the kind of file, and then the list of where its fields are.
+    f.bytes.push_u32_le(ROOT.to_u32())
+    f.bytes.push_str("PSEC")
+    let fields: [u16; 10] = [
+        20, 36, 16, if network { 4 } else { 0 }, 0, 8, if open.is_empty() { 0 } else { 20 }, if looks.is_empty() { 0 } else { 24 },
+        if shut.is_empty() { 0 } else { 28 }, 32,
+    ]
+    for at in fields { f.bytes.push_u16_le(at) }
+    f.pad(8)
+    f.bytes.push_u32_le((ROOT - 8).to_u32())
+    f.bytes.push_u32_le(0)
+    f.bytes.push_u64_le(NO_WINDOWS)
+    // Version 1.0.
+    f.bytes.push_u16_le(1)
+    f.bytes.push_u16_le(0)
+    for _ in 0..4 { f.bytes.push_u32_le(0) }
+    if network { f.text(ROOT + 4, "internetClient,privateNetworkClientServer,networkLoopback") }
+    f.texts(ROOT + 20, open)
+    f.texts(ROOT + 24, looks)
+    f.texts(ROOT + 28, shut)
+    f.network(ROOT + 32, network)
+    std.bytes.Bytes.into_vec(move f.bytes)
+}
+
+priv const ROOT: u64 = 32
+
+/// Every `JOB_OBJECT_UILIMIT`: no windows or clipboard of other programs, and no shutting down.
+priv const NO_WINDOWS: u64 = 0x3ff
+
+/// Windows' name for programs on this computer, which has to be there for `networkLoopback` to work.
+priv const THIS_COMPUTER: str = "MXC-Loopback"
+
+priv fn has_path(all: [str], path: str) -> bool { all.any({ a => std.text.eq_ignore_ascii_case(a, path) }) }
+
+priv fn add_path(mut to: Vec<str>, path: str) { if !has_path(to, path) { to.push(path.clone()) } }
+
+priv struct Flat { bytes: std.bytes.Bytes }
+
+priv fn Flat.pad(mut f: Flat, to: u64) { while f.bytes.len() % to != 0 { f.bytes.push_byte(0) } }
+
+/// Points the field at `field` to what comes next.
+priv fn Flat.points_here(mut f: Flat, field: u64) {
+    let away = f.bytes.len() - field
+    let to = f.bytes.slice_mut(field, field + 4)
+    for i in 0..4 { to[i] = ((away >> (8 * i)) & 0xff).to_u8() }
+}
+
+priv fn Flat.text(mut f: Flat, field: u64, text: str) {
+    f.pad(4)
+    f.points_here(field)
+    f.bytes.push_u32_le(text.len().to_u32())
+    f.bytes.push_str(text)
+    f.bytes.push_byte(0)
+}
+
+priv fn Flat.texts(mut f: Flat, field: u64, all: [str]) {
+    if all.is_empty() { return }
+    f.pad(4)
+    f.points_here(field)
+    f.bytes.push_u32_le(all.len().to_u32())
+    let first = f.bytes.len()
+    for _ in 0..all.len() { f.bytes.push_u32_le(0) }
+    for i in 0..all.len() { f.text(first + 4 * i, all[i]) }
+}
+
+/// Everything or nothing. A command without a network can still talk to programs that it starts itself.
+priv fn Flat.network(mut f: Flat, field: u64, is_open: bool) {
+    f.pad(4)
+    let fields: [u16; 6] = [10, 12, 0, 4, if is_open { 8 } else { 0 }, 0]
+    for at in fields { f.bytes.push_u16_le(at) }
+    f.points_here(field)
+    let table = f.bytes.len()
+    f.bytes.push_u32_le(12)
+    f.bytes.push_u32_le(0)
+    f.bytes.push_u32_le(0)
+    if is_open { f.text(table + 8, THIS_COMPUTER) }
+    f.pad(4)
+    let rule: [u16; 4] = [6, 8, 4, 0]
+    for at in rule { f.bytes.push_u16_le(at) }
+    f.points_here(table + 4)
+    f.bytes.push_u32_le(8)
+    f.bytes.push_u32_le(if is_open { 1 } else { 0 })
+}
+
+/// A command as one line, which is how Windows starts programs. A program takes it apart again with `CommandLineToArgvW`.
+pub fn windows_line(c: Command) -> str {
+    let out = std.bytes.Bytes.new()
+    // The name of the program has no way to write a quote, and no file name has one.
+    out.push_byte('"')
+    out.push_str(c.file.replace("\"", ""))
+    out.push_byte('"')
+    for arg in c.args {
+        out.push_byte(' ')
+        push_quoted(mut out, arg)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, arg: str) {
+    if arg != "" && !(arg.contains(" ") || arg.contains("\t") || arg.contains("\n") || arg.contains("\"")) {
+        out.push_str(arg)
+        return
+    }
+    out.push_byte('"')
+    let slashes: u64 = 0
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == '\\' {
+            slashes += 1
+            continue
+        }
+        // Backslashes only count as escapes before a quote.
+        for _ in 0..(if b == '"' { slashes * 2 + 1 } else { slashes }) { out.push_byte('\\') }
+        slashes = 0
+        out.push_byte(b)
+    }
+    for _ in 0..slashes * 2 { out.push_byte('\\') }
+    out.push_byte('"')
+}

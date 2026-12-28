@@ -13,6 +13,8 @@ pub struct Request {
     pub extra_env: Vec<(str, str)> = [],
     /// What it may neither read nor write, such as [[credential_paths]].
     pub hide: Vec<str> = [],
+    /// What it needs to read besides the folders of its policy. Only Windows asks for it.
+    pub readable: Vec<str> = [],
     /// Cowork's own folders. The command can't see the chats and memories in them, which are of all projects.
     pub own_folders: Vec<str> = [],
     /// Commands of the same chat share this. [[end_commands]] ends what they left running.
@@ -30,7 +32,7 @@ pub struct Outcome {
     /// What a shell would give: 128 and the signal if one ended it.
     pub exit_code: i32,
     pub trouble: Option<Trouble> = .None,
-    /// What held it back: `none`, `macos-seatbelt` or `linux-bwrap`.
+    /// What held it back: `none`, `macos-seatbelt`, `linux-bwrap` or `windows-sandbox`.
     pub sandbox: str,
     /// It ran, and nothing held it back.
     pub unsandboxed: bool = false,
@@ -95,6 +97,7 @@ priv fn run_sandboxed(r: Request, backend: sandbox_core.Backend) -> Outcome
         .Ok(plan) => {
             plan.marks = [mark.clone()]
             if r.chat != "" { plan.marks.push(chat_mark(r.chat)) }
+            if backend is .Windows { add_reads(mut plan, r) }
             run_planned(r, backend, plan)
         }
     }
@@ -105,18 +108,20 @@ priv fn run_sandboxed(r: Request, backend: sandbox_core.Backend) -> Outcome
     out
 }
 
-priv fn run_planned(r: Request, backend: sandbox_core.Backend, plan: sandbox_core.Plan) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn run_planned(r: Request, backend: sandbox_core.Backend, plan: sandbox_core.Plan) -> Outcome needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let wrapped = match backend {
+        .Windows => sandbox_core.Wrapped { file: r.command.file.clone(), args: r.command.args.clone() }
         .Bubblewrap { program } => sandbox_core.bubblewrap(program, plan, r.command, config.canonicalize(r.cwd))
         _ => sandbox_core.seatbelt(plan, r.command)
     }
     let marks: Vec<(str, str)> = [("COWORK_SANDBOX", backend.word())]
     if !plan.network { marks.push(("COWORK_SANDBOX_NETWORK_DISABLED", "1")) }
     let env = finish_env(with_temp(minimal_env(r.env), plan), r.extra_env, marks)
-    let done = execute(Start {
+    let start = Start {
         file: wrapped.file.clone(), args: wrapped.args.clone(), input: wrapped.input.clone(), cwd: r.cwd.clone(), env, timeout_ns: r.timeout_ns,
         most_output: r.most_output,
-    })
+    }
+    let done = if backend is .Windows { SandboxState.execute_in_windows(start, plan) } else { execute(start) }
     let denied: Option<sandbox_core.Denied> = if done.trouble.is_some() { .None } else {
         sandbox_core.find_denial("${done.stderr}\n${done.stdout}", done.exit_code, !plan.network, std.os.target())
     }

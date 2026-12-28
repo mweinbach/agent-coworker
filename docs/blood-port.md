@@ -278,7 +278,7 @@ Done when recorded streams from every provider produce the same events in both v
 
 ### 7. Sandbox, environment, MCP, Office and tools
 
-The sandbox is what stops a model's shell command from writing where it shouldn't, so it gets its own security review. On Windows we use Microsoft's `mxc-sdk`, which is a Rust crate. When Windows comes up, keep that part as a small Rust program that Blood starts, unless Microsoft ships a C library.
+The sandbox is what stops a model's shell command from writing where it shouldn't, so it gets its own security review. On Windows the Rust app uses Microsoft's `mxc-sdk`, a Rust crate. Blood calls the part of Windows below it directly, so it needs no Rust program.
 
 `cowork-office` reads, edits, draws and writes Word, Excel and PowerPoint files. It's the biggest crate we have, and more than half of it (146,000 lines) is spreadsheets. `cowork-tools`, `cowork-harness`, `cowork-server` and the desktop's editors all use it. Port it format by format, each with the same sample files in both versions, and start with what the tools need. The formats are the user's own documents, so what we don't understand in a file has to survive an edit. Blood also opens OpenDocument presentations (`.odp`) and files with a password, which Rust doesn't. The packages, the rules and the order are in [blood-office.md](blood-office.md).
 
@@ -293,7 +293,7 @@ The sandbox is ported, in `blood/sandbox_core` and `blood/sandbox`:
 - Trying to break out of the Rust sandbox showed ways that work on macOS: a command can replace the workspace or the output folder with a link, and the next command writes to wherever that points. It can also reach every Unix socket on the Mac, such as Docker's, and some passwords in the keychain. Blood blocks all of these, and `live_tests.blood` tries them. The Rust version still has them. A separate security review found more, in both versions. `review_tests.blood` has those that are fixed, and `lib.blood` lists what is left.
 - So `git push` over HTTPS and `gh` can't use a login from the keychain in the sandbox. They need a run that the user approved.
 - Nobody has run it on Linux yet. CI will, and fails there if `bwrap` is missing.
-- Windows has no sandbox in Blood. Commands need approval, or are refused. That stays so until there is a small Rust program around `mxc-sdk`.
+- Windows 11 has a sandbox of its own since 24H2 (`processmodel.dll`), and `sandbox/src/c/windows.c` starts commands in it. Older Windows has none, so there commands need approval, or are refused. The unit tests can't run in it: the program `sandbox_live` tries it for real, and CI runs that on a Windows 11 machine. `windows-latest` is a Windows Server that lacks it.
 
 The managed runtime is ported, in `blood/runtime_core` and `blood/runtimes`:
 
@@ -482,7 +482,7 @@ Done when every screen in the Rust app has a Blood version, it's at least as fas
 | Rune | Blood's `ui`, plus the missing pieces listed in step 10 |
 | serde-saphyr, zip, quick-xml, regex, notify | Blood's `yaml`, `zip`, `xml`, `regex` and `watch` |
 | resvg | Blood's `svg`, with the desktop app |
-| mxc-sdk | A small Rust helper program on Windows |
+| mxc-sdk | Windows' own `processmodel.dll`, called from C |
 
 Names in the right column exist in Blood 0.0.19. We haven't tested most of them against our own inputs, and each step has to.
 

@@ -29,9 +29,10 @@ fn Git.at(ctx: tool_core.Context, cwd: str, timeout_ms: u64) -> Git needs { std.
 /// from an empty environment. The launcher and Git itself get no agent sockets, provider keys,
 /// prompts, alternative Git programs, system or user configuration, or permission to fetch.
 fn git_env(index: Option<str>, objects: Option<str>) -> std.sys.EnvMap fails { tool_core.Error } {
+    // Git for Windows takes /dev/null for an empty file, too. The sandbox adds what Windows itself needs.
     let env = std.sys.EnvMap.empty()
     for (key, value) in [
-        ("PATH", "/usr/bin:/bin"), ("LC_ALL", "C"), ("HOME", "/var/empty"),
+        ("PATH", if std.os.target() is .Windows { r"C:\Program Files\Git\cmd" } else { "/usr/bin:/bin" }), ("LC_ALL", "C"), ("HOME", "/var/empty"),
         ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_ATTR_NOSYSTEM", "1"),
         ("GIT_TERMINAL_PROMPT", "0"), ("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1"),
         ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_LFS_SKIP_SMUDGE", "1"),
@@ -51,10 +52,15 @@ fn git_env(index: Option<str>, objects: Option<str>) -> std.sys.EnvMap fails { t
 /// worktree add runs reference-transaction as well as post-checkout hooks by default.
 /// On macOS /usr/bin/git is an xcrun shim. It may start xcodebuild and ask for
 /// installation, and requires a cache outside the checkout. Use the installed binary.
+/// On Windows only an administrator can change what is in Program Files.
 fn installed_git() -> str needs { std.sys.Fs } fails { tool_core.Error } {
-    let file = if std.os.target() is .MacOs { "/Library/Developer/CommandLineTools/usr/bin/git" } else { "/usr/bin/git" }
+    let file = match std.os.target() {
+        .MacOs => "/Library/Developer/CommandLineTools/usr/bin/git"
+        .Windows => r"C:\Program Files\Git\cmd\git.exe"
+        _ => "/usr/bin/git"
+    }
     let st = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail tool_core.error("The system installation of Git is missing.") }
-    if !(st.kind is .File) || st.mode & 0o022 != 0 || config.has_link(file) { fail tool_core.error("Expected a fixed system Git binary.") }
+    if !(st.kind is .File) || (!(std.os.target() is .Windows) && st.mode & 0o022 != 0) || config.has_link(file) { fail tool_core.error("Expected a fixed system Git binary.") }
     file
 }
 
@@ -79,7 +85,25 @@ priv fn Git.plan(g: Git, paths: [str], registering: bool) -> sandbox_core.Plan n
         plan.writable.push(sandbox_core.Writable { path: if pointer { config.join(p, ".git") } else { p.clone() }, is_file: pointer })
         plan.pinned.push(p.clone())
     }
+    if std.os.target() is .Windows { plan.readable = readable_from(g.cwd) }
     plan
+}
+
+/// Windows lets a command read only what we name: the repository that `cwd` is in, where its `.git` leads, and Git.
+priv fn readable_from(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [r"C:\Program Files\Git", cwd.clone()]
+    let at = cwd.clone()
+    loop {
+        let dot = config.join(at, ".git")
+        if (try std.sys.Fs.lstat(dot)) is .Ok(st) {
+            if at != cwd { out.push(at.clone()) }
+            if st.kind is .File { for dir in sandbox.git_dirs_of(dot) { if (try std.sys.Fs.lstat(dir)).is_ok() { out.push(dir.clone()) } } }
+            return out
+        }
+        let .Ok(up) = (try host_path.parent(at)) else { return out }
+        if up == "" || up == at { return out }
+        at = up
+    }
 }
 
 fn Git.run(g: Git, operation: str, args: [str], writes: [str], index: Option<str>, objects: Option<str>) -> str needs { GitHost } fails { tool_core.Error } {
@@ -91,12 +115,14 @@ fn Git.run(g: Git, operation: str, args: [str], writes: [str], index: Option<str
     let wrapped = match sandbox.SandboxState.backend() {
         .Seatbelt => sandbox_core.seatbelt(plan, command)
         .Bubblewrap { program } => sandbox_core.bubblewrap(program, plan, command, g.cwd)
+        .Windows => sandbox_core.Wrapped { file: command.file.clone(), args: command.args.clone() }
         .Missing { .. } => fail tool_core.error("Git worktrees require an enforcing OS sandbox.")
     }
-    let done = sandbox.execute(sandbox.Start {
+    let start = sandbox.Start {
         file: wrapped.file.clone(), args: wrapped.args.clone(), input: wrapped.input.clone(), cwd: g.cwd.clone(),
         env: git_env(index, objects)?, timeout_ns: g.timeout_ms * 1_000_000, most_output: 65_536,
-    })
+    }
+    let done = if std.os.target() is .Windows { sandbox.SandboxState.execute_in_windows(start, plan) } else { sandbox.execute(start) }
     if done.trouble.is_some() { sandbox.SandboxState.end_marked(mark) }
     if !writes.is_empty() { sandbox.SandboxState.forget_protected() }
     tool_core.check_cancelled()?

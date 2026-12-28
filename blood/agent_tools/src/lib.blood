@@ -13,8 +13,8 @@
 ///   tools' read restrictions and deduplicate equivalent paths.
 ///   Targets are grants for the harness to check again when it starts a turn, never open handles.
 /// - Worktrees require approval and an enforcing sandbox. Git runs offline, without user
-///   settings, hooks or checkout filters. Windows has no backend yet. We require the Git installed
-///   under /usr/bin on Linux or Apple's Command Line Tools on macOS. Refs and output are bounded,
+///   settings, hooks or checkout filters. We require the Git installed under /usr/bin on Linux,
+///   Apple's Command Line Tools on macOS or Git for Windows in Program Files. Refs and output are bounded,
 ///   stderr stays private and a timed-out Git is stopped after 30 seconds by default.
 /// - The workspace must have its own .git or a checked link to the registered project. Incomplete
 ///   object stores fail offline. A turn interrupted after Git registers the branch may leave a

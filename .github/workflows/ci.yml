@@ -647,3 +647,51 @@ jobs:
         run: ./check.sh test --shard ${{ matrix.part }} --slowest 5
         env:
           COWORK_TEST_NEEDS_SANDBOX: "1"
+
+  # Windows 11 has a sandbox for commands that Windows Server lacks, and GitHub's only Windows 11 is on ARM, where
+  # Blood itself doesn't run. So one machine builds the program that tries the sandbox, and the other runs it.
+  blood-windows-sandbox-build:
+    name: Blood Windows sandbox (build)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install the latest Blood and psychoscript
+        run: |
+          ./update.sh
+          cygpath -w "$LOCALAPPDATA/Programs/Blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/live"
+          blood build sandbox_live.main --dev -o "$(cygpath -w "$RUNNER_TEMP/live/sandbox_live.exe")"
+
+      - name: Keep it for the next job
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-sandbox-live
+          path: ${{ runner.temp }}/live
+          if-no-files-found: error
+          retention-days: 1
+
+  blood-windows-sandbox:
+    name: Blood Windows sandbox
+    needs: blood-windows-sandbox-build
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - name: Get the program
+        uses: actions/download-artifact@v4
+        with:
+          name: blood-sandbox-live
+          path: ${{ runner.temp }}/live
+
+      - name: Try to get out of the sandbox
+        shell: bash
+        run: '"$RUNNER_TEMP/live/sandbox_live.exe"'

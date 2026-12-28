@@ -85,13 +85,17 @@ pub fn execute(s: Start) -> Done needs { std.sys.Process, std.sys.Clock } {
         }
     }
     let capped = out.is_over || errors.is_over
-    let done = Done { stdout: text_of(out.bytes, capped), stderr: text_of(errors.bytes, capped), exit_code: 1, trouble }
+    if trouble.is_some() { child.abort() } else { child.close_exit() ?? std.sys.Exit.Unknown }
+    finished(text_of(out.bytes, capped), text_of(errors.bytes, capped), trouble, code_of(exit))
+}
+
+/// `code` is what it ended with, if nothing stopped it.
+priv fn finished(stdout: str, stderr: str, trouble: Option<Trouble>, code: i32) -> Done {
+    let done = Done { stdout: stdout.clone(), stderr: stderr.clone(), exit_code: 1, trouble }
     let .Some(why) = trouble else {
-        child.close_exit() ?? std.sys.Exit.Unknown
-        done.exit_code = code_of(exit)
+        done.exit_code = code
         return done
     }
-    child.abort()
     if why is .TimedOut {
         done.exit_code = TIMED_OUT
         if done.stderr == "" { done.stderr = "Command timed out" }

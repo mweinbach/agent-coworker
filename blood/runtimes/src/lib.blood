@@ -98,6 +98,7 @@ pub fn Setup.of_host(home: str, env: std.sys.EnvMap) -> Setup needs { std.sys.En
 pub fn Setup.root(s: Setup) -> str { config.join(s.home, "runtime") }
 
 /// Gets what happens while [[ready]] or [[install]] works. The desktop app reads [[runtime_core.Progress.line]].
+/// While it waits for a download of someone else, it says so again and again.
 pub shareable service ProgressOutput { fn show(p: runtime_core.Progress); }
 
 /// For those who don't want to know.

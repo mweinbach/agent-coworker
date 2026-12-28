@@ -28,11 +28,15 @@ pub fn shell_plan(command: str, os: std.os.Os) -> ShellPlan {
     ShellPlan { programs: ["pwsh", "powershell.exe"], args, script: if is_long { .Some("\u{feff}${script}") } else { .None } }
 }
 
+/// To find a command, Windows PowerShell 5.1 reads every module there is, unless it's loaded. In the sandbox it can't keep what
+/// it found, so `Get-ChildItem` alone took 20 seconds each time. Rust doesn't have this.
+pub const LOAD_MODULES: str = "if ($$PSVersionTable.PSVersion.Major -lt 6) { Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility, Microsoft.PowerShell.Security -ErrorAction SilentlyContinue }"
+
 /// Prints UTF-8, and ends with the exit code of the last program it ran. Both work in Windows PowerShell 5.1.
 priv fn powershell_script(command: str) -> str {
     let before = r"try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; $OutputEncoding = [System.Text.Encoding]::UTF8; $env:PYTHONUTF8 = '1'"
     let after = r"if ((Test-Path -LiteralPath variable:\LASTEXITCODE)) { exit $LASTEXITCODE }"
-    "${before}\n${command}\n${after}"
+    "${before}\n${LOAD_MODULES}\n${command}\n${after}"
 }
 
 /// The file names that `name` can have in a folder of `PATH`. Windows adds the endings in `endings`, its `PATHEXT`.

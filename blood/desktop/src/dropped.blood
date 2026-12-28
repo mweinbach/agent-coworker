@@ -32,8 +32,8 @@ fn is_held(place: str) -> bool { place.starts_with(HELD) }
 /// The name that an attachment has in the message, or nothing when it may not go.
 fn attached_name(root: str, place: str) -> Option<str> {
     if !is_held(place) { return attachment_name(root,place) }
-    let name = std.path.file_name(place) ?? return .None
-    attachment_name("/","/$name")
+    let name = host_path.file_name(place) ?? return .None
+    attachable(name)
 }
 
 fn State.held_bytes(s: State, place: str) -> Option<Vec<u8>> {
@@ -107,7 +107,7 @@ fn State.took(mut s: State, move all: Vec<Taken>) {
 priv fn State.hold(mut s: State, name: str, move bytes: Vec<u8>, from: str) {
     if s.attachments.len() >= MAX_ATTACHED { s.error = "Attach at most eight files."; return }
     let taken: Vec<str> = []
-    for place in s.attachments { taken.push(std.path.file_name(place) ?? "") }
+    for place in s.attachments { taken.push(host_path.file_name(place) ?? "") }
     s.drop_unused()
     s.serial += 1
     let place = "$HELD${s.serial}/${free_name(name,taken)}"
@@ -140,7 +140,7 @@ fn State.adopt_held(mut s: State, from: State) {
 /// `name`, or with a number before its ending when it is taken.
 fn free_name(name: str, taken: Vec<str>) -> str {
     if !taken.contains(name) { return name.clone() }
-    let ending = std.path.extension(name) ?? ""
+    let ending = host_path.extension(name) ?? ""
     let stem = if ending == "" { name.clone() } else { name[..name.len()-ending.len()-1].clone() }
     for n in 2..100 {
         let next = if ending == "" { "$stem $n" } else { "$stem $n.$ending" }
@@ -158,7 +158,7 @@ fn read_dropped(move what: Dropped) -> Vec<Taken> needs { std.sys.Fs, native_she
 }
 
 priv fn read_one(root: str, path: str) -> Taken needs { std.sys.Fs, native_shell.Photos } {
-    let name = std.path.file_name(path) ?? "This file"
+    let name = host_path.file_name(path) ?? "This file"
     let shown = shorten(name,80)
     let .Ok(stat) = try std.sys.Fs.stat(path) else { return .Refused("$shown could not be read.") }
     let inside = path != root && allowed(root,path) && !path.contains("`")
@@ -203,7 +203,7 @@ fn copied_type(name: str) -> str {
     }
 }
 
-priv fn place_in(root: str, path: str) -> str { std.text.replace(std.path.relative(root,path),"\\","/") }
+priv fn place_in(root: str, path: str) -> str { host_path.relative_link(root,path) }
 
 /// A file from outside in the form that a message takes, or `There` when it has to be copied.
 fn fit_file(name: str, bytes: [u8]) -> Taken {
@@ -232,14 +232,14 @@ priv fn tidy_name(name: str) -> str {
     while out.starts_with(".") || out.starts_with(" ") { out = out[1..].clone() }
     while out.ends_with(".") || out.ends_with(" ") { out = out[..out.len()-1].clone() }
     if out.len() > 120 {
-        let ending = std.path.extension(out) ?? ""
+        let ending = host_path.extension(out) ?? ""
         out = if ending == "" || ending.len() > 8 { out[..out.floor_char_boundary(120)].trim() } else { "${out[..out.floor_char_boundary(110)].trim()}.$ending" }
     }
     if out == "" { "File" } else { out }
 }
 
 priv fn with_ending(name: str, ending: str) -> str {
-    let old = std.path.extension(name) ?? ""
+    let old = host_path.extension(name) ?? ""
     let stem = if old == "" || old.len() > 8 { name.clone() } else { name[..name.len()-old.len()-1].clone() }
     "$stem.$ending"
 }
@@ -248,9 +248,9 @@ priv fn with_ending(name: str, ending: str) -> str {
 struct CopyIn { request: str, thread: str, gen: u64, from: str, to: str }
 
 fn copy_in(what: CopyIn) -> str needs { std.sys.Fs } {
-    let folder = std.path.parent(what.to) ?? return "The project has no folder for this file."
-    let .Ok(read) = try std.sys.Fs.read_regular_bounded(what.from,MAX_COPY_BYTES) else { return "Could not read ${std.path.file_name(what.from) ?? "the file"}. Attach it again." }
-    if (try std.sys.Fs.make_dir_all(folder)).is_err() || (try std.sys.Fs.write_atomic(what.to,read.view_of())).is_err() { return "Could not copy ${std.path.file_name(what.from) ?? "the file"} into the project." }
+    let folder = host_path.parent(what.to) ?? return "The project has no folder for this file."
+    let .Ok(read) = try std.sys.Fs.read_regular_bounded(what.from,MAX_COPY_BYTES) else { return "Could not read ${host_path.file_name(what.from) ?? "the file"}. Attach it again." }
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() || (try std.sys.Fs.write_atomic(what.to,read.view_of())).is_err() { return "Could not copy ${host_path.file_name(what.from) ?? "the file"} into the project." }
     ""
 }
 
@@ -258,7 +258,7 @@ fn copy_in(what: CopyIn) -> str needs { std.sys.Fs } {
 fn State.copy_attachment(mut s: State, from: str, name: str) {
     s.serial += 1
     let hex = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("${s.launch} ${s.serial} $from")))
-    let to = std.path.join(std.path.join(s.root,"uploads"),"${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}-$name")
+    let to = host_path.join(host_path.join(s.root,"uploads"),"${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}-$name")
     let request = "desktop-copy-${s.serial}"
     s.work.push(.CopyIn(CopyIn { request: request.clone(), thread: s.active.clone(), gen: s.generation, from: from.clone(), to }))
     s.upload.request = request

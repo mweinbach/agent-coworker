@@ -180,7 +180,9 @@ test "skill import resolves a discovered source again and never uses arbitrary h
         assert source.event.items.len() == 1
         let file = source.event.items[0].source_path
         let selection = loose.object([("source",loose.text("claude")), ("sourcePath",loose.text(file)), ("targetScope",loose.text("user"))]).encode()
-        let bad = selection.replace("skills/one","private/not-a-skill")
+        let elsewhere = file.replace(config.join("skills","one"),config.join("private","not-a-skill"))
+        let bad = selection.replace(loose.text(file).encode(),loose.text(elsewhere).encode())
+        assert bad != selection
         assert (try ext_reply(home,"import/skill",bad)).is_err()
         let .ImportSkill(done) = ext_reply(home,"import/skill",selection)? else { assert false; return }
         assert done.event.catalog.effective_skills.len() == 1 && done.event.catalog.effective_skills[0].scope is .Global
@@ -446,7 +448,6 @@ test "untrusted input cannot select an external source, traverse an installation
 }
 
 test "extension operations ignore directory links and reject linked data and stale import sources" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -455,6 +456,7 @@ test "extension operations ignore directory links and reject linked data and sta
         ext_fixture(foreign,"SKILL.md",sample_skill("outside","This is private"))?
         ext_fixture(foreign,"confined.txt","External fixture")?
         ext_fixture(home.cwd,".cowork/skills/valid/SKILL.md",sample_skill("valid","In the project"))?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(foreign,config.join(home.cwd,".cowork/skills/linked"))?
         let .SkillsList(list) = ext_reply(home,"skills/list","{}")? else { assert false; return }
         assert list.event.skills.len() == 1 && list.event.skills[0].name == "valid"

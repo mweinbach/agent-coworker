@@ -109,7 +109,7 @@ fn Reader.full_path(r: Reader, item: Item, config: str) -> str {
             if base is .Some(b) && b.starts_with("/") { return "$b/${item.path}" }
             "$home/${if item.kind == .Folder { ".local/share" } else { ".config" }}/${item.path}"
         }
-        "relative" => std.path.join(std.path.parent(config) ?? ".", item.path)
+        "relative" => host_path.join(host_path.parent(config) ?? ".", item.path)
         "cwd" => "./${item.path}"
         _ => if item.kind == .Folder { "./${item.path}" } else { "${r.places.fontconfig_path ?? "/etc/fonts"}/${item.path}" }
     }

@@ -70,7 +70,7 @@ priv fn project_programs(cwd: str) -> Vec<str> needs { std.sys.Fs } {
     loop {
         dirs.push(at.clone())
         if is_there(config.join(at, ".git")) { break }
-        let up = std.path.parent(at) catch { NotFound => at.clone() }
+        let up = host_path.parent(at) catch { NotFound => at.clone() }
         if up == at || up == "" {
             // Without a repository it only looks in the folder itself.
             dirs = [dirs[0].clone()]

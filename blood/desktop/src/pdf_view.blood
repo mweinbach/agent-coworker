@@ -267,7 +267,7 @@ priv fn State.finish_leaving_pdf(mut s: State, next: PdfLeave) {
             if s.pdf.doc.is_empty() { return }
             s.fetch_file(s.pdf.doc[0].path.clone())
             s.pdf.doc[0].is_reloading = s.browser.busy
-            if !s.browser.busy { s.pdf.doc[0].error = "Reconnect to the workspace to read this file again." }
+            if !s.browser.busy { s.pdf.doc[0].error = "Reconnect to the project to read this file again." }
         }
     }
 }

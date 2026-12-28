@@ -8,7 +8,7 @@ fn setup_dialog(s: State, mut v: ui.View<Msg>, page: Paint) {
     let small = v.vp().w < 560.0 || v.vp().h < 560.0
     let edge: f32 = if small { 12.0 } else { 24.0 }
     // A guide that nearly fills the window starts below the window controls.
-    let top = if window_controls() > 0.0 && v.vp().h < 648.0+2.0*BAR { BAR-8.0 } else { edge }
+    let top = if window_controls()+window_buttons() > 0.0 && v.vp().h < 648.0+2.0*BAR { BAR-8.0 } else { edge }
     let h = std.num.min(648.0,std.num.max(0.0,v.vp().h-top-edge))
     let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim) })
     let card = floating(mut v,p,16.0)
@@ -44,7 +44,7 @@ fn setup_dialog(s: State, mut v: ui.View<Msg>, page: Paint) {
 priv fn setup_header(s: State, mut v: ui.View<Msg>, p: Paint) {
     let at = s.setup.step
     v.row("progress",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 28.0 } }) { mut v =>
-        let pages = ["Welcome","Workspace","Provider","Defaults","First chat"]
+        let pages = ["Welcome","Project","Model","Defaults","First chat"]
         v.row("steps",ui.Box { w: .Hug, align: .Center }) { mut v =>
             for i in 0..5 {
                 let width: f32 = if i == at { 24.0 } else { 6.0 }
@@ -97,7 +97,8 @@ priv fn setup_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.row("footer",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 32.0 } }) { mut v =>
         if s.setup.return_page.is_some() {
             v.space()
-            action(mut v,p,"done","Done",.Primary,.Setup(.Close))
+            // A question has its own buttons.
+            if s.setup_models.requested.is_none() { action(mut v,p,"done","Done",.Primary,.Setup(.Close)) }
             return
         }
         if s.setup.step == 0 { action(mut v,p,"not-now","Not now",.Muted,.Setup(.Close)) }
@@ -122,19 +123,19 @@ priv fn setup_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 priv fn welcome(mut v: ui.View<Msg>, p: Paint) {
-    setup_title(mut v,p,"Welcome to Cowork","A local-first AI assistant that runs on your machine.")
+    setup_title(mut v,p,"Welcome to Cowork","An assistant for your documents, spreadsheets, slides and code. It works on your own files, on this computer.")
     let card = setup_card(mut v,p)
     let q = p.on(p.bg)
     v.col("steps",ui.Box { style: card }) { mut v =>
-        feature(mut v,q,"directory",("side-folder-plus","Choose a workspace","Pick a folder on disk for Cowork to read and write files in."))
+        feature(mut v,q,"directory",("side-folder-plus","Choose a folder","Pick the folder you want to work in. It becomes your first project."))
         hairline(mut v,"next-provider",q)
-        feature(mut v,q,"provider",("side-sparkles","Connect a provider","Add an API key, sign in with OAuth, or connect LM Studio."))
+        feature(mut v,q,"provider",("side-sparkles","Connect a model","Use an API key, an app you already have, such as Claude Code or Codex, or a model on this computer."))
         hairline(mut v,"next-model",q)
-        feature(mut v,q,"defaults",("side-settings","Review defaults","Confirm your default model and workspace safety options."))
+        feature(mut v,q,"defaults",("side-settings","Check the defaults","See which model new chats use and what Cowork may do."))
     }
     v.row("privacy",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         symbol(mut v,"approval","circle-check",16.0,p.accent)
-        paragraph(mut v,"hint","Cowork edits files in your workspace. It asks before it changes anything else or runs a command without protection.",p.dim,12.0)
+        paragraph(mut v,"hint","Cowork edits files in your project. It asks before it changes anything elsewhere. What it reads goes to the model you choose.",p.dim,12.0)
     }
 }
 
@@ -154,14 +155,15 @@ priv fn workspace_step(s: State, mut v: ui.View<Msg>, p: Paint) {
     let known: Vec<str> = []
     for path in s.projects { if project_path(path) { known.push(path.clone()) } }
     let more = known.any(|path| path != s.root)
-    setup_title(mut v,p,if more { "Choose a workspace" } else { "Add a workspace" },
-        if more { "Select an existing project folder or add another folder from this computer." }
-        else { "Choose a folder on your machine. This is where Cowork will read and write files." })
+    setup_title(mut v,p,if chosen { "Your project" } else if more { "Choose a project" } else { "Add a project" },
+        if chosen { "Cowork reads and writes files in this folder. You can add more projects at any time." }
+        else if more { "Pick one of your projects, or add another folder." }
+        else { "Choose a folder on this computer. Cowork reads and writes its files there." })
     if more {
         v.row("pick",ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            paragraph(mut v,"label","Active workspace",p.text)
+            paragraph(mut v,"label","Active project",p.text)
             let width = std.num.min(260.0,v.vp().w*0.5)
-            choice_box(mut v,p,s,"workspace","Active workspace",if chosen { folder_title(s.root) } else { "Choose one" },width) { =>
+            choice_box(mut v,p,s,"workspace","Active project",if chosen { folder_title(s.root) } else { "Choose one" },width) { =>
                 let items: Vec<MenuItem> = []
                 for path in known { items.push(MenuItem { label: folder_title(path), msg: .Workspace(path.clone()), checked: path == s.root }) }
                 items
@@ -179,8 +181,8 @@ priv fn workspace_step(s: State, mut v: ui.View<Msg>, p: Paint) {
                     caption(mut v,"selected",folder_title(s.root),q.text,14.0,0,true)
                     caption(mut v,"path",shorten(s.root,196),q.dim,12.5,ui.FACE_MONO,true)
                 } else {
-                    paragraph(mut v,"empty","No folder selected yet",q.text)
-                    paragraph(mut v,"runtime","Cowork launches an isolated workspace runtime for each folder.",q.dim)
+                    paragraph(mut v,"empty","No folder chosen yet",q.text)
+                    paragraph(mut v,"runtime","An empty folder is fine too.",q.dim)
                 }
             }
             if chosen {
@@ -190,16 +192,15 @@ priv fn workspace_step(s: State, mut v: ui.View<Msg>, p: Paint) {
             } else if !narrow { action_icon(mut v,q,"choose","folder-plus","Choose folder",.Soft,.ChooseFolder) }
         }
         if chosen && !s.reconnect && s.link == .Offline {
-            paragraph(mut v,"stopped","The workspace server is stopped.",q.dim,12.0)
-            action(mut v,q,"retry","Start server",.Soft,.Reconnect)
+            paragraph(mut v,"stopped","Cowork could not start for this folder, or it stopped.",q.dim,12.0)
+            action(mut v,q,"retry","Try again",.Soft,.Reconnect)
         }
     }
     if chosen || narrow { action_icon(mut v,p,"change","folder-plus",if chosen { "Choose different folder" } else { "Choose folder" },.Soft,.ChooseFolder) }
     // Only where the system has no folder dialog.
     if s.setup.manual {
-        field(mut v,p,"path","Absolute folder path",s.path,.Path)
-        action(mut v,p,"open","Open this folder",.Soft,.Workspace(s.path.value.clone()))
-        v.key(.Enter,ui.Mods {},.Workspace(s.path.value.clone()))
+        folder_entry(s,mut v,p,"Open this folder")
+        v.key(.Enter,ui.Mods {},.OpenTyped(false))
     }
     v.key(.Char { ch: 'o' },ui.Mods { cmd: true },.ChooseFolder)
 }
@@ -226,7 +227,7 @@ priv fn setup_first_chat(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 priv fn skip_question(mut v: ui.View<Msg>, p: Paint) {
     dialog(mut v,p,"setup-skip","Skip setup?",420.0,{ => .Setup(.Stay) }) { mut v, q =>
-        paragraph(mut v,"explain","You haven’t finished adding a workspace or connecting a model provider yet. You can reopen guided setup anytime from Settings, Diagnostics.",q.dim)
+        paragraph(mut v,"explain","You can look around and edit files without a model. To chat, you need one, and Cowork asks for it when you send your first message. This guide is also in Settings, under Diagnostics.",q.dim)
         v.row("footer",ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.space()
             action(mut v,q,"skip","Skip for now",.Soft,.Setup(.Skip))

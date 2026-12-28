@@ -4,6 +4,7 @@ Package {
     src: "src"
     caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
+        Dep { name: "host_path" }
         Dep { name: "code_pages" }
         Dep { name: "drawing" }
         Dep { name: "doc_edit" }

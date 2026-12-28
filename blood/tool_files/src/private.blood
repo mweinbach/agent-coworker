@@ -37,7 +37,9 @@ pub fn PrivateRoot.checked(root: PrivateRoot, ctx: tool_core.Context, path: str)
         config.LexicalPath.parse(anchor, std.path.host_flavor())
     ) else { fail out }
     let real = fixed_root(anchor)
-    for name in parts { real = config.join(real, name) }
+    // On Windows a [[config.LexicalPath]] is in lower case.
+    let names = host_path.names(path)
+    for i in names.len() - parts.len()..names.len() { real = config.join(real, names[i]) }
     if config.canonicalize_physical(path) != real || config.has_link(real) { fail out }
     real
 }
@@ -91,14 +93,11 @@ priv fn erase_checked(ctx: tool_core.Context, root: PrivateRoot, path: str, vers
 } fails { tool_core.Error } {
     let real = root.checked(ctx, path)?
     let folder = directory(parent(real)?, .None)?
-    defer std.sys.Fs.close_quiet(move folder)
+    defer Folder.close(move folder)
     let name = leaf_name(real)?
     let target = Target { path: real.clone(), previous: .Some(version) }
     if root.checked(ctx, path)? != real { fail changed(real) }
     target.recheck(folder, name)?
     tool_core.check_cancelled()?
-    if std.os.target() is .Windows { fail unsupported() }
-    provide { std.mem.Arena } {
-        if FileSys.unlink_at(raw(folder)?, leaf(name)?, how) != 0 { fail tool_core.error("Failed to remove '$path'.") }
-    }
+    erase(folder, name, how)?
 }

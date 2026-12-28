@@ -67,7 +67,6 @@ test "preview returns Rust's summary and only sends a screenshot to image models
 }
 
 test "publication reports the same reference even in a nested read-only call" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, Offscreen } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-render")?
         defer std.r#test.TempDir.close_quiet(move tmp)

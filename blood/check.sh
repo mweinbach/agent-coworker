@@ -56,11 +56,19 @@ run_tests() {
   fi
 }
 
+# These functions of `std.path` only know paths with `/`, also on Windows.
+check_paths() {
+  local found
+  found="$(grep -rnE --include='*.blood' --exclude='*_tests.blood' 'std\.path\.(is_abs|join|parent|file_name|extension|normalize|relative)\(' "${pkgs[@]}" | grep -vE '^(config|host_path)/' || true)"
+  [ -z "$found" ] || { printf '%s\nUse host_path or config instead: std.path has no Windows paths.\n' "$found" >&2; return 1; }
+}
+
 case "$mode" in
   check)
     blood check --all-errors "$@"
     ;;
   lint)
+    check_paths
     blood lint "${pkgs[@]}" "$@"
     ;;
   test)
@@ -68,6 +76,7 @@ case "$mode" in
     ;;
   all)
     blood check --all-errors "$@"
+    check_paths
     blood lint "${pkgs[@]}" "$@"
     run_tests "$@"
     ;;

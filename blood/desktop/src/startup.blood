@@ -3,9 +3,9 @@
 namespace desktop
 
 fn project_path(path: str) -> bool {
-    if path.len() > 4096 || !std.path.is_abs(path) || path.contains("\u{0}") { return false }
+    if path.len() > 4096 || !host_path.is_abs(path) || path.contains("\u{0}") { return false }
     let clean = std.path.normalize_in(std.path.host_flavor(),path)
-    (try std.path.file_name(clean)).is_ok()
+    (try host_path.file_name(clean)).is_ok()
 }
 
 fn State.prepare_project(mut s: State, folder: str, explicit: bool) {
@@ -44,11 +44,11 @@ fn State.connect_at_launch(mut s: State) needs { std.sys.Fs, std.sys.Random } {
 
 fn State.open_first_project(mut s: State, folder: str, quick: bool) {
     if !project_path(folder) {
-        s.error = "Choose an absolute project folder below the filesystem root."
+        s.error = "That can’t be a project. Choose a folder inside your disk."
         return
     }
     s.root = folder.clone()
-    s.path.set(folder)
+    s.path.set(if quick { "" } else { folder.clone() })
     s.one_off = quick
     if !quick {
         s.quick_send = .None
@@ -70,7 +70,7 @@ fn State.before_worker(mut s: State, msg: Msg) -> bool {
     match msg {
         .Settings(.Models) => { s.request_quick_chat(false); true }
         .Navigate(.Settings) if s.settings == .Models => { s.request_quick_chat(false); true }
-        .Chrome(_) | .Popup(_) | .OpenUrl(_) | .Workspace(_) | .ChooseFolder | .Quit | .Error(_) | .Dismiss | .ConfirmClose | .KeepOpen
+        .Chrome(_) | .Popup(_) | .OpenUrl(_) | .Workspace(_) | .OpenTyped(_) | .ChooseFolder | .Quit | .Error(_) | .Dismiss | .ConfirmClose | .KeepOpen
         | .Setup(_) | .SetupModel(_) | .Project(_) | .Sidebar | .Drawer | .New | .QuickSpace
         | .Text { .. } | .Draft(_) | .Compose(_) | .InsertLine | .JumpLine(_) | .JoinLine | .ReadDraft | .ExitReader
         | .Navigate(.Chat) | .Navigate(.Workspace) | .Navigate(.Projects) | .Navigate(.Onboarding)
@@ -171,13 +171,13 @@ priv fn private_chat_folder(home: str, nonce: str) -> Option<str> needs { std.sy
     if !project_path(home) || !chat_space_id_ok(nonce) { return .None }
     let .Ok(parent) = try std.sys.Fs.lstat(home) else { return .None }
     if parent.kind != .Dir { return .None }
-    let chats = std.path.join(home,"chats")
+    let chats = host_path.join(home,"chats")
     if !(std.sys.Fs.exists(chats) ?? true) {
         if (try std.sys.Fs.create_dir_mode(chats,448)).is_err() { return .None }
     }
     let .Ok(stat) = try std.sys.Fs.lstat(chats) else { return .None }
     if stat.kind != .Dir { return .None }
-    let path = std.path.join(chats,"oneoff-$nonce")
+    let path = host_path.join(chats,"oneoff-$nonce")
     if !project_path(path) { return .None }
     if !(std.sys.Fs.exists(path) ?? true) {
         if (try std.sys.Fs.create_dir_mode(path,448)).is_err() { return .None }
@@ -191,7 +191,8 @@ fn State.complete_quick_launch(mut s: State) {
     let .Some(text) = std.mem.take(mut s.quick_send) else { return }
     if s.one_off && s.active == "" && s.screen == .Chat && s.draft_text() == text
         && s.attachments.is_empty() && s.references.is_empty() {
-        s.send()
+        // The list of providers may still be on its way.
+        if !s.asks_for_model(true) { s.send() }
     }
 }
 

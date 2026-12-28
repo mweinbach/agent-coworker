@@ -5,7 +5,7 @@
 namespace server
 
 priv fn project_list(home: harness.Home) -> std.json.Value {
-    let label = std.path.file_name(home.cwd) ?? home.cwd.clone()
+    let label = host_path.file_name(home.cwd) ?? home.cwd.clone()
     let project = loose.object([
         ("projectId",loose.text(harness.workspace_session_id(home))),("name",loose.text(label)),
         ("path",loose.text(home.cwd)),("hostId",loose.text("local")),("active",loose.flag(true)),

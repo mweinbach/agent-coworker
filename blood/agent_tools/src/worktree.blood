@@ -114,7 +114,7 @@ pub fn WorktreeService.create_worktree(s: WorktreeService, ctx: tool_core.Contex
     let base_commit = git.commit(base_ref)?
     let hint = slug(options.title_hint ?? "", "session")
     let branch_name = git.branch(options.branch_name, "$hint-$id")?
-    let label = slug(std.path.file_name(repo.root) ?? "", "repo")
+    let label = slug(host_path.file_name(repo.root) ?? "", "repo")
     let managed = worktrees_root(ctx)
     let path = config.join(managed, "$label-$hint-$id")
     let result = CreatedWorktree { path, repo_root: repo.root.clone(), branch_name, base_ref, base_commit }

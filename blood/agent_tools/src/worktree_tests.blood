@@ -122,7 +122,7 @@ test "real Git creates a private worktree at a verified tag with no local hooks 
             locked.read_only = true
             assert (try create_worktree(locked, WorktreeOptions {})).is_err()
             assert (try create_worktree(ctx, opts)).is_err()
-            assert std.sys.Fs.lstat(worktrees_root(ctx))?.mode & 0o777 == 0o700
+            if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(worktrees_root(ctx))?.mode & 0o777 == 0o700 }
             assert std.sys.Fs.list(worktrees_root(ctx))?.len() == 1
         }
     }

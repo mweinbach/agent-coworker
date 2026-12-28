@@ -27,7 +27,7 @@ fn verify_loopback() -> u8 needs { MainThread } {
     let home = std.sys.Env.var("COWORK_DESKTOP_TEST_HOME") ?? ""
     let server = std.sys.Env.var("COWORK_SERVER_BINARY") ?? ""
     let endpoint = std.sys.Env.var("OPENAI_BASE_URL") ?? ""
-    if !std.path.is_abs(dir) || !std.path.is_abs(home) || !std.path.is_abs(server)
+    if !host_path.is_abs(dir) || !host_path.is_abs(home) || !host_path.is_abs(server)
         || !fixture_endpoint(endpoint) || home == dir {
         std.sys.Stdio.eprintln("Use a loopback fixture and explicit scratch folders.")
         return 2
@@ -38,12 +38,12 @@ fn verify_loopback() -> u8 needs { MainThread } {
     }
     if !verify_profile(home) { std.sys.Stdio.eprintln("The isolated preference or abnormal-exit check failed."); return 1 }
     let s = State { root: dir.clone(), home: home.clone(), server: server.clone(), launch: "offline", tools: false }
-    let file = std.path.join(s.root,"Desktop fixture.md")
+    let file = host_path.join(s.root,"Desktop fixture.md")
     let sample = "# Local workspace\n\nNative preview through the same authenticated server as the chat."
     std.sys.Fs.write_atomic(file,std.bytes.of_str(sample).view_of()) catch { std.sys.IoError { .. } => return 2 }
     defer { let _ = try std.sys.Fs.remove(file) }
-    let png = std.path.join(s.root,"Fixture & sample.png")
-    let pdf = std.path.join(s.root,"Brief.pdf")
+    let png = host_path.join(s.root,"Fixture & sample.png")
+    let pdf = host_path.join(s.root,"Brief.pdf")
     let pixel = attachment_png()
     if pixel.is_empty() { return 2 }
     std.sys.Fs.write_atomic(png,pixel.view_of()) catch { std.sys.IoError { .. } => return 2 }
@@ -52,7 +52,7 @@ fn verify_loopback() -> u8 needs { MainThread } {
     defer { let _ = try std.sys.Fs.remove(pdf) }
     // The current JSON-RPC socket caps messages at 2 MiB. This third,
     // explicitly selected file also crosses the aggregate inline threshold.
-    let large = std.path.join(s.root,"Stage.txt")
+    let large = host_path.join(s.root,"Stage.txt")
     let text = "Offline staging test.\n".repeat(50_000)
     std.sys.Fs.write_atomic(large,std.bytes.of_str(text).view_of()) catch { std.sys.IoError { .. } => return 2 }
     defer { let _ = try std.sys.Fs.remove(large) }
@@ -124,7 +124,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
                 let empty = ui.Cmds.new<Msg>()
                 provide { drawing_fonts.FontFiles.Nothing } { update(mut s,.Compose("Say hello"),mut empty) }
                 for name in ["Fixture & sample.png","Brief.pdf","Stage.txt"] {
-                    let full = std.path.join(s.root,name)
+                    let full = host_path.join(s.root,name)
                     s.act(.Attached(full))
                 }
                 if s.attachments.len() != 3 || s.tools { return false }
@@ -194,8 +194,8 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
 /// Exercise the same advisory lock, atomic preference writes and re-open path
 /// as the interactive entry. Leave no generated documents or settings here.
 priv fn verify_profile(home: str) -> bool needs { std.sys.Fs } {
-    let path = std.path.join(home,".desktop-running-v1")
-    let prefs = std.path.join(home,PREFS_BASENAME)
+    let path = host_path.join(home,".desktop-running-v1")
+    let prefs = host_path.join(home,PREFS_BASENAME)
     defer {
         let _removed = (try std.sys.Fs.remove(path)).is_ok()
         let _prefs = (try std.sys.Fs.remove(prefs)).is_ok()

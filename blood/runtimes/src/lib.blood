@@ -88,7 +88,7 @@ priv fn most_download() -> model_http.DownloadLimits { model_http.DownloadLimits
 
 /// For this computer, and with the runtimes of Cowork's own releases.
 pub fn Setup.of_host(home: str, env: std.sys.EnvMap) -> Setup needs { std.sys.Env } {
-    let arch = match std.os.host_arch() { .Some(.X86_64) => "x64", .Some(.Aarch64) => "arm64", .None => "unknown" }
+    let arch = config_core.host_arch()
     Setup {
         home: home.clone(), host: runtime_core.Host { platform: config_core.host_platform(), arch }, keys: runtime_core.TrustedKeys.official(), env: env.clone(),
     }

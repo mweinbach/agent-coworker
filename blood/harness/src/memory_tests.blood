@@ -147,6 +147,7 @@ test "memory stores reject linked workspace folders, SQLite sidecars and Markdow
             cwd: .None, scope: .Workspace, id: .Some("build"), content: "Only here", mode: .None,
         }
         let project = config.join(home.cwd,".cowork")
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(hidden,project)?
         assert (try managed(home,.MemoryUpsert(input.clone()))).is_err()
         assert !std.sys.Fs.exists(config.join(hidden,config.MEMORY_DB_NAME))?

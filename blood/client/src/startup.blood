@@ -54,7 +54,7 @@ pub fn Startup.read(mut g: Startup, args: [str], index: u64) -> u64 fails { Erro
     let .Ok(item) = try raw.split_once("=") else { fail problem("Use NAME=/absolute/path for --provider-program.") }
     let .Some(id) = protocol.ProviderId.parse(item.before) else { fail problem("Unknown provider.") }
     if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp | .Lmstudio)
-        || item.after.len() > 4096 || item.after.contains("\0") || !std.path.is_abs(item.after) {
+        || item.after.len() > 4096 || item.after.contains("\0") || !host_path.is_abs(item.after) {
         fail problem("Choose an installed CLI provider and an absolute executable path.")
     }
     for (key,_) in g.programs { if key == id { fail problem("Each provider can have only one program.") } }

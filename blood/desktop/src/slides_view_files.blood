@@ -65,11 +65,11 @@ enum SlidesFileAction {
     Password(str), PasswordBack(bool),
 }
 
-fn slides_extension(path: str) -> str { (std.path.extension(path) ?? "").lower() }
+fn slides_extension(path: str) -> str { (host_path.extension(path) ?? "").lower() }
 
 fn is_slides_path(path: str) -> bool { slides_extension(path) is "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" | "odp" | "otp" | "fodp" }
 
-fn last_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+fn last_name(path: str) -> str { host_path.file_name(path) ?? path.clone() }
 
 /// The name for the new file that an old one is saved as: `Plan.pptx` for `Plan.ppt`, and then `Plan 2.pptx`.
 fn slides_beside(path: str, attempt: u64, macros: bool) -> str {
@@ -80,7 +80,7 @@ fn slides_beside(path: str, attempt: u64, macros: bool) -> str {
     if ext == old { stem.push(" converted") }
     if macros { ext = ext.replace("x","m") }
     if attempt > 1 { stem.push(" $attempt") }
-    std.path.join(std.path.parent(path) ?? "","$stem.$ext")
+    host_path.join(host_path.parent(path) ?? "","$stem.$ext")
 }
 
 // Opening
@@ -435,7 +435,7 @@ fn State.send_slides(mut s: State) {
         s.slides.file.failed = "This file is larger than 28 MB, which is too large to save here. Remove or shrink some pictures."
         return
     }
-    if s.link != .Open { s.slides.file.failed = "Reconnect to the workspace first."; return }
+    if s.link != .Open { s.slides.file.failed = "Reconnect to the project first."; return }
     let nothing = loose.object([("fingerprint",loose.text("none")),("size",std.json.Value.from_u64(0)),("modifiedAtMs",std.json.Value.from_u64(0)),("changeTimeMs",std.json.Value.from_u64(0))])
     let data = loose.object([
         ("cwd",loose.text(s.root)),("path",loose.text(s.slides.file.path)),("expectedFileVersion",s.slides.file.version.clone() ?? nothing),
@@ -486,7 +486,7 @@ priv fn State.slides_saved(mut s: State, v: std.json.Value, ok: bool) {
         s.slides.file.guard = []
         s.slides.file.sealed = false
         s.slides.file.outcome = if was_old { "Saved as ${last_name(saving.path)}. $before stays as it was." } else { "Saved as ${last_name(saving.path)}" }
-        s.browse(std.path.parent(saving.path) ?? "")
+        s.browse(host_path.parent(saving.path) ?? "")
     }
     // Edits that went on meanwhile stay unsaved, and so the editor stays open.
     if s.slides.is_dirty() { s.slides.file.leave = .None; return }
@@ -507,7 +507,7 @@ priv fn State.look_for(mut s: State, what: SlidesLook) {
     s.slides.file.look = what
     if s.ask_for_slides() { return }
     s.slides.file.look = .Compare
-    s.slides.file.failed = if s.link == .Open { "The file can't be read right now. Try again in a moment." } else { "The workspace is offline. Reconnect and try again." }
+    s.slides.file.failed = if s.link == .Open { "The file can't be read right now. Try again in a moment." } else { "The project is offline. Reconnect and try again." }
 }
 
 priv fn State.slides_looked(mut s: State, v: std.json.Value) {

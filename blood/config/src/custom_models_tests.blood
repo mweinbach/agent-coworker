@@ -71,7 +71,7 @@ test "custom models: add, renew and delete" {
         assert add_custom_model(paths, .Openai, " alpha ")?.id == "alpha"
         let renewed = add_custom_model(paths, .Openai, "zeta")?
         assert renewed.display_name == .Some("Zeta") && renewed.updated_at != "2026-01-01T00:00:00Z"
-        assert std.sys.Fs.lstat(file)?.mode & 0o777 == 0o600
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(file)?.mode & 0o777 == 0o600 }
         let ids = [m.id.clone() for m in read_custom_models(paths)?.providers.get("openai")?]
         assert ids == ["alpha", "zeta"]
 

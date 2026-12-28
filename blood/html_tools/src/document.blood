@@ -60,7 +60,7 @@ priv fn read_document(ctx: tool_core.Context, path: str) -> str
     if !local_allowed(ctx) {
         fail tool_core.error("Pass inline `html` (and `data:` URIs for images) instead of a local `path`. Only writable sessions may pass a local file path.")
     }
-    if !std.path.is_abs(path) || path.trim() != path || path.starts_with("//") || path.starts_with(r"\\") {
+    if !host_path.is_abs(path) || path.trim() != path || path.starts_with("//") || path.starts_with(r"\\") {
         fail tool_core.error("`path` must be an absolute path to a full HTML document (.html or .htm).")
     }
     let lower = std.text.ascii_lower_str(path)

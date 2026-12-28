@@ -25,6 +25,9 @@ fn State.project_folder(s: State) -> bool {
     !s.choosing_first_project && !s.one_off && s.root != ""
 }
 
+/// The open project can only be removed when it doesn't run, such as after its folder was deleted.
+fn State.can_remove(s: State, path: str) -> bool { s.projects.contains(path) && (path != s.root || (s.link is .Offline && !s.reconnect)) }
+
 fn State.project_action(mut s: State, move action: ProjectAction) {
     match move action {
         .Back => s.step_page(false)
@@ -39,9 +42,18 @@ fn State.project_action(mut s: State, move action: ProjectAction) {
                 s.project_nav.removing = move path
             }
         }
-        .Remove(path) => if path != s.root && s.projects.contains(path) {
-            s.project_nav.removing = path.clone()
-            s.act(.Project(.Forget(path)))
+        .Remove(path) => if s.can_remove(path) {
+            if path == s.root {
+                // A folder that is gone can't be left by itself, so a quick chat takes its place.
+                s.request_quick_chat(false)
+                if !s.effects.any(|e| e is .QuickHome) { return }
+                s.projects.retain(|x| x != path)
+                s.prune_known()
+                s.effects.push(.Remember)
+            } else {
+                s.project_nav.removing = path.clone()
+                s.act(.Project(.Forget(path)))
+            }
             s.toast(Toast { key: "removed", title: "Removed from the sidebar", about: "The folder, files and chats stay on disk." })
         }
         .Forget(path) => {
@@ -97,14 +109,14 @@ priv fn State.step_page(mut s: State, forward: bool) {
     }
 }
 
-fn folder_title(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+fn folder_title(path: str) -> str { host_path.file_name(path) ?? path.clone() }
 
 /// An active project can be missing from history when the user disabled recents.
 fn State.folder_label(s: State, path: str) -> str {
     let name = folder_title(path)
     if (s.project_folder() && path != s.root && folder_title(s.root) == name)
         || s.projects.any({ other => other != path && folder_title(other) == name }) {
-        let parent = std.path.parent(path) ?? ""
+        let parent = host_path.parent(path) ?? ""
         return "${shorten(name,16)}  ·  ${shorten(folder_title(parent),13)}"
     }
     shorten(name,31)

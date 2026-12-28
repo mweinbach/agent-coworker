@@ -1,0 +1,137 @@
+/// A workbook that an agent changes while a person has it open, and while a change of theirs is on its way.
+namespace desktop
+
+priv fn budget() -> State {
+    let s = State { root: "/Example/Launch notes", link: .Open }
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = s.show_sample_sheet([]) }
+    s
+}
+
+/// The file as an agent leaves it after an operation.
+priv fn State.by_agent(mut s: State, op: str, print: str) -> OpenedSheet fails { FileError, workbooks.Error, sheet_edit.Error, std.json.Bad } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let clock = s.sheet.clock
+        let path = s.sheet.path.clone()
+        let bytes = s.sheet.file[0].save()?
+        let fonts = sheet_fonts([])
+        let file = open_sheet_file(path,move bytes,clock,mut fonts)?
+        let ops = sheet_edit.parse_ops(std.json.Value.parse("[$op]")?)?
+        let _ = file.edit(ops,clock,office_files.Progress.new(),mut fonts)?
+        OpenedSheet { path, file: move file, fonts: move fonts, clock, version: protocol.FileVersion { modified_at_ms: 1.0, change_time_ms: 1.0, size: 9000, fingerprint: print.clone() }, can_write: true }
+    }
+}
+
+priv fn State.arrives(mut s: State, move opened: OpenedSheet) {
+    if s.sheet.save.reading == 0 { s.sheet.save.reading = 4000 }
+    let stamp = s.sheet.save.reading
+    provide { drawing_fonts.FontFiles.Nothing } { s.sheet_opened(stamp,.Ok(move opened)) }
+}
+
+priv fn State.types(mut s: State, at: str, text: str) {
+    let area = sheet_model.Area.parse(at) ?? sheet_model.Area.cell(0,0)
+    let to = CellSpot { row: area.top, col: area.left }
+    s.sheet.choose(to,to)
+    s.act(.Sheet(.Type(text.clone())))
+    s.act(.Sheet(.Key { key: .Enter, mods: ui.Mods {} }))
+}
+
+priv fn State.says(s: State, at: str) -> str { s.sheet.cells_text(sheet_model.Area.parse(at) ?? sheet_model.Area.cell(0,0)) ?? "" }
+
+priv fn State.refuse_save(mut s: State) {
+    let error = "{\"ok\":false,\"error\":{\"kind\":\"write_error\",\"message\":\"${spreadsheet_files.FILE_CHANGED}\"}}"
+    s.sheet_saved(Pending { method: PATCH_METHOD, value: "${s.sheet.id}" },std.json.Value.parse(error) ?? .Null)
+}
+
+priv fn State.accept_save(mut s: State) { s.sheet_saved(Pending { method: PATCH_METHOD, value: "${s.sheet.id}" },std.json.Value.parse("{\"ok\":true}") ?? .Null) }
+
+test "what an agent did to an open workbook is one step of undo for each turn, on top of the person's own" {
+    let s = budget()
+    let start = s.says("B2")
+    s.types("B2","1500")
+    s.accept_save()
+    let mine = s.says("B2")
+    s.outside.turn = "turn-1"
+    s.arrives(s.by_agent(r#"{"op":"set","range":"Budget!B3","value":7}"#,"a")?)
+    s.arrives(s.by_agent(r#"{"op":"set","range":"Budget!B4","value":8}"#,"b")?)
+    assert s.sheet.undo.len() == 2 && s.says("B3").contains("7") && s.says("B4").contains("8") && s.sheet_status() == "Updated from disk"
+    s.outside.turn = "turn-2"
+    s.arrives(s.by_agent(r#"{"op":"set","range":"Budget!B3","value":9}"#,"c")?)
+    s.act(.Sheet(.Do(.Undo)))
+    assert s.says("B3").contains("7") && s.says("B4").contains("8")
+    s.act(.Sheet(.Do(.Undo)))
+    assert !s.says("B3").contains("7") && !s.says("B4").contains("8") && s.says("B2") == mine
+    // The file gets the workbook as it was.
+    assert s.sheet.save.whole || s.sheet.save.sent_whole
+    s.act(.Sheet(.Do(.Undo)))
+    assert s.says("B2") == start && s.sheet.undo.is_empty()
+    for _ in 0..3 { s.act(.Sheet(.Do(.Redo))) }
+    assert s.says("B2") == mine && s.says("B3").contains("9") && s.sheet.redo.is_empty()
+}
+
+test "a change that crosses one of an agent elsewhere goes on top of it without a question" {
+    let s = budget()
+    let start = s.says("B2")
+    let theirs = s.by_agent(r#"{"op":"set","range":"Budget!B4","value":77}"#,"a")?
+    s.types("B2","1500")
+    let mine = s.says("B2")
+    s.refuse_save()
+    assert s.sheet.save.clash && s.sheet.notice == "" && s.sheet.save.reading != 0
+    s.arrives(move theirs)
+    assert s.sheet.notice == "" && s.says("B2") == mine && s.says("B4").contains("77")
+    assert s.sheet.save.busy && !s.sheet.save.clash && s.sheet.save.print == "a"
+    s.accept_save()
+    assert !s.sheet.unsaved()
+    s.act(.Sheet(.Do(.Undo)))
+    assert s.says("B2") == start && s.says("B4").contains("77")
+    s.act(.Sheet(.Do(.Undo)))
+    assert s.says("B2") == start && !s.says("B4").contains("77") && s.sheet.undo.is_empty()
+}
+
+test "a change of the same cell, or of cells that moved, waits for the person" {
+    // After rows moved, only the whole workbook can go over theirs: the change would land in another row.
+    for (op,moves) in [(r#"{"op":"set","range":"Budget!B2","value":77}"#,false),(r#"{"op":"insert_rows","sheet":"Budget","at":2,"count":1}"#,true)] {
+        let s = budget()
+        let theirs = s.by_agent(op,"a")?
+        let again = s.by_agent(op,"a")?
+        s.types("B2","1500")
+        let mine = s.says("B2")
+        s.refuse_save()
+        s.arrives(move theirs)
+        assert s.sheet.save.stuck && s.sheet.notice.contains("Overwrite") && s.says("B2") == mine && s.sheet.save.reading == 0
+        s.act(.Sheet(.Do(.Retry)))
+        assert s.sheet.save.reading != 0
+        s.arrives(move again)
+        assert s.sheet.notice == "" && s.says("B2") == mine && s.sheet.save.busy && s.sheet.save.sent_whole == moves
+    }
+}
+
+test "the version of the agent can be loaded instead, and undo brings the lost change back" {
+    let s = budget()
+    let theirs = s.by_agent(r#"{"op":"set","range":"Budget!B2","value":77}"#,"a")?
+    let again = s.by_agent(r#"{"op":"set","range":"Budget!B2","value":77}"#,"a")?
+    s.types("B2","1500")
+    let mine = s.says("B2")
+    s.refuse_save()
+    s.arrives(move theirs)
+    s.act(.Sheet(.Do(.Reload)))
+    s.arrives(move again)
+    assert s.says("B2").contains("77") && !s.sheet.unsaved()
+    s.act(.Sheet(.Do(.Undo)))
+    assert s.says("B2") == mine
+}
+
+test "a step back that crosses a change of an agent asks before it takes that away" {
+    let s = budget()
+    let theirs = s.by_agent(r#"{"op":"set","range":"Budget!B4","value":77}"#,"a")?
+    let again = s.by_agent(r#"{"op":"set","range":"Budget!B4","value":77}"#,"a")?
+    let start = s.says("B2")
+    s.types("B2","1500")
+    s.accept_save()
+    s.act(.Sheet(.Do(.Undo)))
+    s.refuse_save()
+    s.arrives(move theirs)
+    assert s.sheet.save.stuck && s.sheet.notice.contains("Overwrite") && s.says("B2") == start
+    s.act(.Sheet(.Do(.Retry)))
+    s.arrives(move again)
+    assert s.sheet.save.busy && s.sheet.save.sent_whole && s.sheet.save.print == "a" && s.sheet.notice == ""
+}

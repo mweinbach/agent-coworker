@@ -96,6 +96,7 @@ priv fn word_notices(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
         note_box(mut v,p,"error",f.error) { mut v =>
             if d.is_dirty() { action(mut v,p,"copy","Save a copy",.Soft,.Word(.File(.SaveAs))) }
             if f.is_stale { action(mut v,p,"reload","Reload",.Soft,.Word(.File(.Reload))) }
+            if f.is_stale && d.is_dirty() && d.file.copy.is_none() { action(mut v,p,"overwrite","Overwrite",.Primary,.Word(.File(.Overwrite))) }
             action(mut v,p,"dismiss","Dismiss",.Quiet,.Word(.Dismiss))
         }
     }

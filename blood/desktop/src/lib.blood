@@ -36,7 +36,7 @@
 namespace desktop
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live, native_shell.Photos.Live } {
         let args = std.os.args()
         run_desktop(args.view_of())
     }
@@ -54,7 +54,7 @@ pub fn run_desktop(args: [str]) -> u8 needs { MainThread } {
     run(args)
 }
 
-bundle MainThread = { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
+bundle MainThread = { ui.WindowHost, ui.desktop.Host, native_shell.System, native_shell.Photos, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
     std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
 
 /// A single event loop owns the window and the state. The socket task only owns
@@ -365,6 +365,7 @@ fn State.look_around(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
     let dirty = s.tick(now)
     if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
     if s.settle_ask() { dirty = true }
+    if s.settle_save_first() { dirty = true }
     if s.restart_if_due() { dirty = true }
     if s.outside_turn(std.sys.Clock.now()/1_000_000) { dirty = true }
     let running = s.running.clone()

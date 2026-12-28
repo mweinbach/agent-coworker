@@ -23,7 +23,15 @@ struct SheetSave {
     busy: bool = false,
     /// The server refused the changes that wait.
     stuck: bool = false,
+    /// It did because someone else changed the file, see `sheet_view_clash.blood`. With `wins` the changes go on top of that anyway.
+    clash: bool = false,
+    wins: bool = false,
+    /// The workbook without the changes that weren't saved, and with those of the request on its way.
+    base: Option<workbooks.FileVersion> = .None,
+    sending: Option<workbooks.FileVersion> = .None,
     saved: bool = false,
+    /// Someone else's version of the file was the last thing to come.
+    renewed: bool = false,
     /// The file as it was read or written last, as the server names it.
     version: std.json.Value = .Null,
     print: str = "",
@@ -47,6 +55,9 @@ struct SheetSave {
 struct SheetBytes { path: str, bytes: Vec<u8>, version: protocol.FileVersion, can_write: bool }
 
 struct OpenedSheet { path: str, file: workbooks.OpenFile, fonts: drawing_text.TextFonts, clock: workbooks.Clock, version: protocol.FileVersion, can_write: bool }
+
+/// Whether the file has all changes.
+fn SheetSave.is_done(s: SheetSave) -> bool { !s.busy && !s.stuck && s.waiting.is_empty() && !s.whole }
 
 fn SheetView.unsaved(v: SheetView) -> bool {
     v.is_open() && (v.macros.busy() || v.save.busy || v.save.stuck || !v.save.waiting.is_empty() || v.save.whole || v.save.changed || !(v.entry is .None))
@@ -141,11 +152,13 @@ fn State.save_sheet_whole(mut s: State) {
     s.start_save()
 }
 
-priv fn State.start_save(mut s: State) {
+fn State.start_save(mut s: State) {
     if s.sheet.save.busy || s.sheet.save.stuck || (s.sheet.save.waiting.is_empty() && !s.sheet.save.whole) { return }
     let long: u64 = 0
     for op in s.sheet.save.waiting { long += op.len()+40 }
     s.sheet.save.busy = true
+    s.sheet.save.renewed = false
+    if s.sheet.is_open() { s.sheet.save.sending = .Some(s.sheet.file[0].version()) }
     s.sheet.save.sent_whole = s.sheet.save.whole || long > MAX_SHEET_OPS
     s.sheet.save.sent = std.mem.take(mut s.sheet.save.waiting)
     s.sheet.save.whole = false
@@ -272,6 +285,7 @@ priv fn State.take_saved(mut s: State, answer: std.json.Value) -> Option<(str,st
             return .None
         }
         let message = string(error,"message")
+        if message == spreadsheet_files.FILE_CHANGED && !s.sheet.save.old { s.sheet_clash(); return .None }
         s.save_failed(if message == "" { "Nothing was saved." } else { message })
         return .None
     }
@@ -290,6 +304,7 @@ priv fn State.take_saved(mut s: State, answer: std.json.Value) -> Option<(str,st
     s.sheet.save.saved = true
     s.sheet.save.person = s.sheet.override_lock
     s.sheet.save.sent.clear()
+    s.sheet.save.base = s.sheet.save.sending
     if !(version is .Null) {
         s.sheet.save.print = print
         s.sheet.save.version = move version
@@ -323,12 +338,13 @@ fn State.save_sheet(mut s: State) {
 }
 
 fn State.retry_sheet(mut s: State) {
+    if s.sheet.save.clash { s.sheet.save.wins = true; s.read_sheet_again(); return }
     s.sheet.save.stuck = false
     s.sheet.notice = ""
     s.start_save()
 }
 
-/// Gives up the changes that weren't saved.
+/// Gives up the changes that weren't saved. Undo brings them back.
 fn State.reload_sheet(mut s: State) {
     s.sheet.save = SheetSave { old: s.sheet.save.old, print: "", ..SheetSave {} }
     s.sheet.entry = .None
@@ -336,7 +352,7 @@ fn State.reload_sheet(mut s: State) {
     s.read_sheet_again()
 }
 
-priv fn State.read_sheet_again(mut s: State) {
+fn State.read_sheet_again(mut s: State) {
     s.sheet.save.stale = false
     s.serial += 1
     s.sheet.save.reading = s.serial
@@ -352,6 +368,7 @@ fn State.sheet_status(s: State) -> str {
     if v.save.old { return if v.save.changed { "Not saved yet" } else { "" } }
     if v.is_part { return "Only part of this file is open, so it can only be read" }
     if v.read_only { return "This file is read-only" }
+    if v.save.renewed { return "Updated from disk" }
     if v.save.saved { "Saved" } else { "" }
 }
 
@@ -405,30 +422,37 @@ fn State.sheet_opened(mut s: State, stamp: u64, move result: Result<OpenedSheet,
                 if s.is_saving() { s.error = "Finish saving before opening another file."; return }
                 if !s.flush_editor() || (s.sheet.path == opened.path && s.sheet.unsaved()) { return }
             }
+            if again && s.sheet.save.clash { s.settle_clash(move opened); return }
             // What was typed or changed meanwhile isn't thrown away.
             if again && s.sheet.unsaved() { s.sheet.save.reading = 0; return }
-            let version = opened.version
-            let can_write = opened.can_write
-            let path = opened.path.clone()
-            let clock = opened.clock
-            s.show_workbook(path,move opened.file,move opened.fonts,clock)
-            s.sheet.save.print = version.fingerprint.clone()
-            s.sheet.save.version = std.json.Value.parse(wire.encode(version)) ?? .Null
-            if !can_write && !s.sheet.save.old { s.sheet.read_only = true }
+            s.take_workbook(move opened)
         }
     }
 }
 
+fn State.take_workbook(mut s: State, move opened: OpenedSheet) needs { drawing_fonts.FontFiles } {
+    let OpenedSheet { path, file, fonts, clock, version, can_write } = move opened
+    s.show_workbook(path,move file,move fonts,clock)
+    s.sheet.save.took(version)
+    if !can_write && !s.sheet.save.old { s.sheet.read_only = true }
+}
+
+/// The workbook is now of this version of the file.
+fn SheetSave.took(mut s: SheetSave, version: protocol.FileVersion) {
+    s.print = version.fingerprint.clone()
+    s.version = std.json.Value.parse(wire.encode(version)) ?? .Null
+}
+
 /// Looks now and then whether someone else changed the file. Gives whether there is something to show.
 fn State.watch_sheet(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if !s.sheet.is_open() || s.sheet.save.print == "" || s.sheet.save.busy || s.sheet.save.reading != 0 || !s.file_shown() { return false }
+    if !s.sheet.is_open() || s.sheet.save.print == "" || s.sheet.save.busy || s.sheet.save.stuck || s.sheet.save.reading != 0 || !s.file_shown() { return false }
     let now = std.sys.Clock.now()
     if now-s.sheet.save.checked_ns < WATCH_NS { return false }
     s.sheet.save.checked_ns = now
     let version = spreadsheet_files.file_version(s.sheet.path) catch { spreadsheet_files.Error { .. } => return false }
     if version.fingerprint == s.sheet.save.print { return false }
     if s.sheet.unsaved() {
-        let words = if s.sheet.save.changed { "Someone else changed this file. Your changes are kept, and go into a new file." } else { "Someone else changed this file. Press Escape to give up this value and see it." }
+        let words = if s.sheet.save.changed { "Someone else changed this file. Your changes are kept, and go into a new file." } else { "Someone else changed this file. Finish or cancel this cell to see it." }
         if s.sheet.notice == words { return false }
         s.sheet.notice = words
         return true

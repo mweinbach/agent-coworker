@@ -141,7 +141,7 @@ fn with_prefix(data: storage.SessionData, move suffix: Vec<protocol.Turn>) -> Ve
 
 fn read_thread(mut db: storage.SessionDb, home: Home, id: str, include: Option<bool>, cursor: Option<u64>, hydrate: bool)
     -> protocol.Reply needs { std.sys.Fs } fails { protocol.Fault } {
-    let row = require(mut db,home,id)?
+    let row = readable(mut db,home,id)?
     let t = summary(mut db,row)?
     let tail = t.last_event_seq
     let after = cursor ?? 0

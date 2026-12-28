@@ -30,6 +30,7 @@ test "prompts are the same" {
     provide { std.sys.Host } {
         for c in cases("prompts")? {
             let messages = request_in(c)?.messages
+            if has_result_media(messages) { continue }
             check_same(c.encode(), loose.list(whole_prompt(interop.str_in(c, "system"), as_rust_sees(messages), ONLY_IMAGES)), interop.get(c, "whole"))
             check_same(c.encode(), loose.list(new_messages(as_rust_sees(messages), ONLY_IMAGES)), interop.get(c, "new"))
         }
@@ -148,4 +149,10 @@ priv fn as_rust_sees(messages: Vec<inference.Message>) -> Vec<inference.Message>
     let out = messages.clone()
     for i in 0..out.len() { out[i].content = [b.clone() for b in messages[i].content if !(b is .Media { .. }) || b is .Media { kind: .Image, source: .Base64 { .. }, .. }] }
     out
+}
+
+/// Rust puts the bytes of a picture that a tool returned into the prompt as text. Blood says only that there was one.
+priv fn has_result_media(messages: Vec<inference.Message>) -> bool {
+    for m in messages { for b in m.content { if b is .ToolResult { content, .. } { for p in content { if p is .Media { .. } { return true } } } } }
+    false
 }

@@ -8,8 +8,9 @@ needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host, Access } 
     tool_core.check_shape(args)?
     tool_core.check_cancelled()?
     no_privileges(args)?
-    // What shows pages does it with the fonts that the apps on this computer use.
-    let places: Option<system_fonts.Places> = if name is "office_to_pdf" | "doc_read" | "doc_render" | "sheet_render" | "slides_render" { Access.font_places() } else { .None }
+    // The fonts that the apps on this computer use. What writes a file measures with them too: page numbers in a table of
+    // contents, text that has to fit its shape, and widths of columns would be wrong as soon as somebody looks at the file.
+    let places = Access.font_places()
     provide { std.tasks.Tasks.Deterministic } {
         if places is .Some(own) {
             provide { system_fonts.Files } {

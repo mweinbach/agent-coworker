@@ -267,7 +267,70 @@ priv fn BlockReader.put_held(mut r: BlockReader) {
     r.out.append_move(held)
 }
 
-priv fn BlockReader.take_runs(mut r: BlockReader) -> Vec<Run> { std.mem.take(mut r.runs) }
+priv fn BlockReader.take_runs(mut r: BlockReader) -> Vec<Run> {
+    let runs = std.mem.take(mut r.runs)
+    if !(runs.any { own => own.text.contains("://") }) { return runs }
+    let out: Vec<Run> = []
+    for own in runs {
+        if own.format.link.is_some() || own.format.code == .Some(true) || own.format.style.is_some() { out.push(own.clone()) } else { r.link_addresses(own, mut out) }
+    }
+    out
+}
+
+/// Makes links of the web addresses that stand in a text as they are, as Word does while someone types.
+priv fn BlockReader.link_addresses(mut r: BlockReader, own: Run, mut out: Vec<Run>) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while next_address(own.text, at) is .Some((start, end)) {
+        at = end
+        if !r.may_link(end - start) { break }
+        if start > from { out.push(Run { text: "${own.text[from..start]}", format: own.format.clone() }) }
+        let format = own.format.clone()
+        format.link = .Some("${own.text[start..end]}")
+        out.push(Run { text: "${own.text[start..end]}", format })
+        from = end
+    }
+    if from < own.text.len() { out.push(Run { text: "${own.text[from..]}", format: own.format.clone() }) }
+}
+
+/// Whether a letter, a digit, an underscore, or a part of a letter outside of ASCII.
+priv fn is_word_byte(b: u8) -> bool { b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b >= 0x80 }
+
+priv fn is_byte_of(all: str, one: u8) -> bool {
+    for i in 0..all.len() { if all.byte(i) == one { return true } }
+    false
+}
+
+/// Where the next web address in a text starts and ends, without the punctuation of the sentence around it.
+priv fn next_address(text: str, from: u64) -> Option<(u64, u64)> {
+    let at = from
+    while at < text.len() {
+        let rest = text[at..]
+        let head: u64 = if rest.starts_with("https://") { 8 } else if rest.starts_with("http://") { 7 } else { 0 }
+        let is_apart = at == 0 || !is_word_byte(text.byte(at - 1))
+        if head == 0 || !is_apart {
+            at += 1
+            while at < text.len() && text.byte(at) & 0xC0 == 0x80 { at += 1 }
+            continue
+        }
+        let end = at + head
+        let open: i64 = 0
+        while end < text.len() && text.byte(end) > 32 && text.byte(end) < 0x80 && !is_byte_of("<>\"`|\\^{}", text.byte(end)) {
+            // Parentheses.
+            if text.byte(end) == 40 { open += 1 }
+            if text.byte(end) == 41 {
+                open -= 1
+                // This one closes what the sentence opened.
+                if open < 0 { break }
+            }
+            end += 1
+        }
+        while end > at + head && is_byte_of(".,;:!?'*_~]", text.byte(end - 1)) { end -= 1 }
+        if end > at + head && is_word_byte(text.byte(at + head)) { return .Some((at, end)) }
+        at += head
+    }
+    .None
+}
 
 /// Ends a list, or a part of one. A list inside it that counts by itself becomes a list of its own. What follows goes on counting.
 priv fn BlockReader.flush_list(mut r: BlockReader) {

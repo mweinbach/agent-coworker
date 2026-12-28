@@ -27,6 +27,12 @@ struct Browser {
     first: u64 = 0,
     end: u64 = 60,
     renaming: str = "",
+    /// What is being made. Its name is in the same field as a new name.
+    making: Option<Making> = .None,
+    /// A new file, which opens to be edited.
+    edits: str = "",
+    /// The new Word document waits for the keyboard.
+    types: bool = false,
     rename_error: str = "",
     /// The file that is opening.
     stamp: u64 = 0,
@@ -63,7 +69,7 @@ fn State.list_folder(mut s: State, path: str, quiet: bool) {
     s.effects.push(.File { id, path: "/cowork/fs/list?path=$encoded$hidden" })
 }
 
-priv fn State.can_read_files(mut s: State, quiet: bool) -> bool {
+fn State.can_read_files(mut s: State, quiet: bool) -> bool {
     if s.project_folder() && s.link == .Open && !s.reconnect { return true }
     if !quiet { s.error = "Connect to a project before reading its files." }
     false
@@ -93,7 +99,8 @@ priv fn most_bytes(path: str) -> u64 { if format(path) == .Pdf || is_word_file(p
 
 /// Shortens text that is too long to show, but not within a letter.
 priv fn shorten_body(mut body: Vec<u8>) {
-    body.truncate(2*TEXT_BYTES+65_536)
+    // It has to stay too long for the editor, which would write back only this part.
+    body.truncate(EDIT_BYTES+65_536)
     // The other bytes of a letter in UTF-8, and then its first.
     while !body.is_empty() && body[body.len()-1] >= 0x80 && body[body.len()-1] < 0xc0 { let _ = body.pop() ?? 0 }
     if !body.is_empty() && body[body.len()-1] >= 0xc0 { let _ = body.pop() ?? 0 }
@@ -207,7 +214,7 @@ fn State.forget_files(mut s: State) {
     if s.files_open { s.reread_files() } else { s.browser.folder = "" }
 }
 
-enum FileAction { Fold(str), Rename(str), RenameDone, RenameCancel, More, Attach(str) }
+enum FileAction { Create(str,NewKind), MakeDone, MakeCancel, Fold(str), Rename(str), RenameDone, RenameCancel, More, Attach(str) }
 
 fn State.file_action(mut s: State, move action: FileAction) {
     match move action {
@@ -216,7 +223,11 @@ fn State.file_action(mut s: State, move action: FileAction) {
             s.browser.open.insert(path.clone(),true)
             s.list_folder(path,false)
         }
+        .Create(folder,kind) => s.begin_making(folder,kind)
+        .MakeDone => s.finish_making()
+        .MakeCancel => s.stop_making()
         .Rename(path) => {
+            s.browser.making = .None
             s.rename.set(std.path.file_name(path) ?? "")
             s.browser.rename_error = ""
             s.browser.renaming = move path
@@ -291,8 +302,13 @@ fn State.rename_file(mut s: State, path: str, name: str) needs { std.sys.Fs } {
 
 /// The key of the field with the new name.
 fn State.rename_entry_field(s: State) -> ui.Id {
+    s.files_key().child("tree").child("entry ${s.browser.renaming}").child("edit").child("name")
+}
+
+/// The column with the tree and what stands above it.
+fn State.files_key(s: State) -> ui.Id {
     let rail = if s.chrome.rail_over { in_window("drawers").child("over").child("place").child("rail") } else { in_window("shell").child("rail") }
-    rail.child("body").child("tree").child("entry ${s.browser.renaming}").child("edit").child("name")
+    rail.child("body")
 }
 
 fn State.trash_file(mut s: State, path: str) needs { std.sys.Process } {
@@ -376,8 +392,8 @@ fn file_tree(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.scroll("tree",ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 12.0 } }) { mut v =>
         if !s.project_folder() { tree_note(mut v,p,"No workspace selected."); return }
         if s.browser.folder == "" { tree_note(mut v,p,if s.link is .Open | .Starting { "Loading files…" } else { "Reconnect to see the files." }); return }
-        if s.browser.items.is_empty() { tree_note(mut v,p,"This folder is empty."); return }
         let t = TreeDraw { left: s.browser.most }
+        if s.browser.items.is_empty() { tree_note(mut v,p,"This folder is empty."); return }
         tree_rows(s,s.browser.items,0,mut t,mut v,p)
         t.close_gap(mut v)
         if t.left == 0 { tree_line(mut v,p,"more",0) { mut v => action(mut v,p,"show","Show more",.Muted,.File(.More)) } }
@@ -436,9 +452,11 @@ priv fn tree_rows(s: State, items: Vec<Entry>, depth: u64, mut t: TreeDraw, mut 
         let open = e.folder && s.browser.open.contains(e.path)
         if t.shows(s,mut v) { tree_row(s,e,depth,open,mut v,p) }
         if !open || depth+1 >= TREE_DEPTH { continue }
+        let makes = s.browser.making is .Some(making) && making.folder == e.path
+        if makes && s.browser.making is .Some(making) { let _ = t.shows(s,mut v,true); making_row(s,making,depth+1,mut v,p) }
         match s.browser.inside.get_view(e.path) {
             .None => if t.shows(s,mut v) { tree_line(mut v,p,"loading ${e.path}",depth) { mut v => caption(mut v,"words","Loading…",p.faint,14.0,0,false) } }
-            .Some(inner) => if inner.is_empty() { if t.shows(s,mut v) { tree_line(mut v,p,"empty ${e.path}",depth) { mut v => caption(mut v,"words","Empty folder",p.faint,14.0,0,false) } } }
+            .Some(inner) => if inner.is_empty() { if !makes && t.shows(s,mut v) { tree_line(mut v,p,"empty ${e.path}",depth) { mut v => caption(mut v,"words","Empty folder",p.faint,14.0,0,false) } } }
                 else { tree_rows(s,inner,depth+1,mut t,mut v,p) }
         }
     }
@@ -474,6 +492,7 @@ priv fn entry_menu(s: State, e: Entry, open: bool) -> Vec<MenuItem> {
             msg: if e.folder { .File(.Fold(path.clone())) } else { .ViewFile(path.clone()) } },
         MenuItem { label: "Rename", icon: "pencil", msg: .File(.Rename(path.clone())) },
     ]
+    if e.folder { items.append_move(new_items(path,.Some(""))) }
     if !e.folder {
         if attachment_name(s.root,path).is_some() && !s.attachments.contains(path) { items.push(MenuItem { label: "Attach to chat", icon: "paperclip", msg: .File(.Attach(path.clone())) }) }
         items.push(MenuItem { label: "Open in default app", icon: "external-link", msg: .Chrome(.OpenOutside(path.clone())) })
@@ -485,17 +504,23 @@ priv fn entry_menu(s: State, e: Entry, open: bool) -> Vec<MenuItem> {
 }
 
 priv fn rename_entry(s: State, e: Entry, depth: u64, mut v: ui.View<Msg>, p: Paint) {
+    name_row(s,"entry ${e.path}","Rename ${e.name}",depth,(.File(.RenameDone),.File(.RenameCancel)),mut v,p) { mut v => entry_icons(mut v,p,e,false) }
+}
+
+/// A row of the tree with a field for a name. `ends` are what Enter and Escape do.
+fn name_row(s: State, key: str, label: str, depth: u64, move ends: (Msg,Msg), mut v: ui.View<Msg>, p: Paint, icon: |mut ui.View<Msg>| -> ()) {
     let bad = s.browser.rename_error != ""
-    v.col("entry ${e.path}",ui.Box { gap: 2.0 }) { mut v =>
+    let (done,cancel) = move ends
+    v.col(key,ui.Box { gap: 2.0 }) { mut v =>
         let bg = v.style(ui.Style { bg: .Some(p.hover), radius: 8.0 })
         v.row("edit",ui.Box { h: .Fixed { pt: 28.0 }, style: bg, align: .Center, gap: 6.0, pad: ui.Insets { left: 4.0+16.0*depth.to_f32(), right: 4.0 } }) { mut v =>
-            entry_icons(mut v,p,e,false)
+            icon(mut v)
             let style = v.style(ui.Style { bg: .Some(p.input), color: .Some(p.text), caret_ink: .Some(p.accent), font: font(14.0,0), radius: 6.0, border: .Some(if bad { p.danger } else { p.focus }), border_w: 1.0, pad: ui.Insets.xy(5.0,2.0) })
-            v.field("name","Rename ${e.name}",s.rename.value,ui.FieldSpec { style, h: .Fixed { pt: 24.0 } }) { move value => .Text { input: .Name, value: move value } }
-            v.on_key(.Enter,ui.Mods {},.File(.RenameDone))
-            v.on_key(.Escape,ui.Mods {},.File(.RenameCancel))
-            small_glyph(mut v,p,"save","check","Save name",false,.File(.RenameDone))
-            small_glyph(mut v,p,"cancel","x","Cancel rename",false,.File(.RenameCancel))
+            v.field("name",label,s.rename.value,ui.FieldSpec { style, h: .Fixed { pt: 24.0 } }) { move value => .Text { input: .Name, value: move value } }
+            v.on_key(.Enter,ui.Mods {},done.clone())
+            v.on_key(.Escape,ui.Mods {},cancel.clone())
+            small_glyph(mut v,p,"save","check","Save name",false,done)
+            small_glyph(mut v,p,"cancel","x","Cancel",false,cancel)
         }
         if bad { v.row("problem",ui.Box { pad: ui.Insets { left: 40.0+16.0*depth.to_f32() } }) { mut v => paragraph(mut v,"words",s.browser.rename_error,p.danger,13.0) } }
     }

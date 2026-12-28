@@ -85,7 +85,13 @@ fn connections(home: Home, p: Profile) -> config.ConnectionStore needs { Disk } 
 pub fn tool_keys(home: Home) -> config.ToolApiKeys needs { Disk } {
     let .Some(p) = home.profile else { return config.ToolApiKeys {} }
     let .Ok(saved) = try connections(home,p) else { return config.ToolApiKeys {} }
-    saved.tool_api_keys.clone() ?? config.ToolApiKeys {}
+    let own = saved.tool_api_keys.clone() ?? config.ToolApiKeys {}
+    let more = home.search_keys
+    config.ToolApiKeys { exa: first_key(own.exa,more.exa), parallel: first_key(own.parallel,more.parallel), perplexity: first_key(own.perplexity,more.perplexity) }
+}
+
+priv fn first_key(saved: Option<str>, inherited: Option<str>) -> Option<str> {
+    if saved is .Some(key) && !key.trim().is_empty() { saved.clone() } else { inherited.clone() }
 }
 
 /// Not printable or serializable. Never put this object into VM state, notices or history.

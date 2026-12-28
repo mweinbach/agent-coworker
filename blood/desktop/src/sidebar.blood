@@ -79,7 +79,11 @@ priv fn side_link(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str
     }
 }
 
-fn State.wants_input(s: State, c: Chat) -> bool { !c.archived && (c.attention || (c.id == s.active && s.prompt.is_some())) }
+/// The open chat shows its own question. The mark that it had in the list may be older than the answer.
+fn State.wants_input(s: State, c: Chat) -> bool {
+    if c.archived { return false }
+    if c.id == s.active { s.prompt.is_some() || (s.loading && c.attention) } else { c.attention }
+}
 
 /// How many chats wait for an answer, with those of other projects that are open too.
 fn State.asks(s: State) -> u64 {

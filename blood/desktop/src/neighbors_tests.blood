@@ -175,3 +175,19 @@ test "an answer that came while another chat was open counts as unread, unless a
     seen.receive_from(NOTES,r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"turn","status":"completed"}}}"#)
     assert !seen.main.chats[0].unread
 }
+
+test "the mark of a question goes when it is answered after coming back" {
+    let d = at_work_in_notes()
+    d.main.act(.Workspace(PLANS))
+    arrive(mut d,PLANS)
+    let ask = r#"{"id":"q","method":"item/commandExecution/requestApproval","params":{"threadId":"a","turnId":"turn","requestId":"q","command":"make","dangerous":true,"reason":"x"}}"#
+    d.receive_from(NOTES,ask)
+    let _ = d.tend_neighbors(1)
+    d.main.act(.Chrome(.Elsewhere(NOTES,"a")))
+    let _ = d.tend_neighbors(1)
+    d.main.loading = false
+    d.receive_from(NOTES,ask)
+    assert d.main.prompt.is_some() && d.main.asks() == 1
+    d.receive_from(NOTES,r#"{"method":"serverRequest/resolved","params":{"threadId":"a","requestId":"q"}}"#)
+    assert d.main.prompt.is_none() && d.main.asks() == 0
+}

@@ -8,11 +8,11 @@ fn bring_entries(from: str, to: str, name: str, mut report: Report) needs { std.
     for e in entries {
         let target = config.join(to, e.name)
         if e.name.starts_with(".") || exists(target) { continue }
-        let nonce = std.sys.Random.bytes(8) catch { _ => { lost.push(e.name.clone()); continue } }
+        let .Ok(nonce) = try std.sys.Random.bytes(8) else { lost.push(e.name.clone()); continue }
         let half = config.join(to, ".bringing-${std.enc.hex_str(nonce)}")
         let whole = fill(config.join(from, e.name), half) == 0 && exists(half) && (try std.sys.Fs.rename(half, target)).is_ok()
         if whole { report.items += 1 } else {
-            std.sys.Fs.remove_tree(half) catch { std.sys.IoError { .. } => {} }
+            if (try std.sys.Fs.remove_tree(half)).is_err() && exists(half) { report.problems.push("An unfinished copy stayed behind: $half.") }
             lost.push(e.name.clone())
         }
     }

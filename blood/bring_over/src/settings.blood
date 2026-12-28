@@ -1,6 +1,7 @@
 /// Settings files and keys. What this home already has wins.
 namespace bring_over
 
+@derive(Copy)
 priv struct Unreadable {}
 
 /// None without a file.
@@ -60,7 +61,7 @@ fn bring_keys(order: Order, mut report: Report) needs { std.sys.Clock, std.sys.F
             for (id, c) in old.services.entries() {
                 if mine.services.contains(id) { continue }
                 if !may_copy(c) { report.sign_in.push(id.clone()); continue }
-                let _ = config.save_connection(paths, c.clone())?
+                let _ = config.save_connection(paths, c)?
                 report.keys.push(id.clone())
             }
             if old.tool_api_keys is .Some(theirs) {

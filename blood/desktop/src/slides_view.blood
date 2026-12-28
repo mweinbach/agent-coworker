@@ -268,14 +268,15 @@ priv fn slides_notices(d: Slides, mut v: ui.View<Msg>, p: Paint, narrow: bool) {
     if f.failed != "" {
         slides_question(mut v,p,narrow,"failed",f.failed) { mut v =>
             action(mut v,p,"dismiss","Dismiss",.Quiet,.Slides(.File(.Dismiss)))
-            if f.stale { action(mut v,p,"reload","Reload",.Soft,.Slides(.File(.Reload))); action(mut v,p,"copy","Save a copy",.Primary,.Slides(.File(.SaveAs))) }
+            if f.stale { action(mut v,p,"reload","Reload",.Soft,.Slides(.File(.Reload))); action(mut v,p,"copy","Save a copy",.Soft,.Slides(.File(.SaveAs))); action(mut v,p,"overwrite","Overwrite",.Primary,.Slides(.File(.Overwrite))) }
             else { action(mut v,p,"again","Retry",.Soft,.Slides(.File(.Save))) }
         }
     }
-    if f.newer {
-        slides_question(mut v,p,narrow,"newer","Another program changed this file. Your unsaved changes are still here.") { mut v =>
+    if f.newer && !f.stale && f.leave.is_none() {
+        slides_question(mut v,p,narrow,"newer","This file changed on disk. Your unsaved changes are still here.") { mut v =>
             action(mut v,p,"dismiss","Dismiss",.Quiet,.Slides(.File(.Dismiss)))
             action(mut v,p,"reload","Reload",.Soft,.Slides(.File(.Reload)))
+            action(mut v,p,"overwrite","Overwrite",.Primary,.Slides(.File(.Overwrite)))
         }
     }
     if d.is_guarded() {

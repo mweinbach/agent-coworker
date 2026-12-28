@@ -89,6 +89,8 @@ fn live_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sha
         follow(mut peer,reply.thread.id,reply.thread.last_event_seq)
         return [protocol.answer(id,.ThreadFork(reply))]
     }
+    if raw.contains("thread/resume") && (try protocol.read(std.bytes.of_str(raw))) is .Ok(.Request { method: "thread/resume",params: .Some(p),.. }) &&
+        loose.string_at(p,"threadId") is .Some(thread) { ask_agents_again(peer.agent_owner,thread) }
     let frames = control_frames(sticky,home,peer,raw) ?? serve_frame(home, mut peer, raw,sticky)
     if peer.ready { freshen_mcp(home,raw) }
     frames

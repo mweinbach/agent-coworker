@@ -9,6 +9,8 @@ namespace desktop
 priv const OUTSIDE_PAUSE_MS: u64 = 250
 /// Some programs save by deleting the file and writing it anew. It has to be gone for longer than that.
 priv const GONE_MS: u64 = 700
+/// What an agent wrote last can be read after its turn has ended.
+priv const TURN_TAIL_MS: u64 = 5000
 
 /// `gone_at` is when a file was found to be gone, once that was noticed.
 @derive(Copy)
@@ -22,6 +24,9 @@ struct Outside {
     /// More changed than was told, so everything that is open or listed has to be read again.
     all: bool = false,
     looked: u64 = 0,
+    /// The turn of the agent that changes come from, a moment longer than it runs. Undo takes them back together.
+    turn: str = "",
+    turn_at: u64 = 0,
 }
 
 /// A notice of the server about one file or folder.
@@ -70,6 +75,8 @@ priv fn State.has_version(s: State, path: str, version: std.json.Value) -> bool 
 
 /// Reads again what changed, a few times a second at most. True if the window has to be drawn again.
 fn State.outside_turn(mut s: State, now: u64) -> bool {
+    if s.running != "" { if s.outside.turn != s.running { s.outside.turn = s.running.clone() }; s.outside.turn_at = now }
+    else if s.outside.turn != "" && now > s.outside.turn_at.saturating_add(TURN_TAIL_MS) { s.outside.turn = "" }
     if s.link != .Open || s.reconnect || now < s.outside.looked.saturating_add(OUTSIDE_PAUSE_MS) { return false }
     if !s.outside.all && s.outside.files.is_empty() && s.outside.folders.is_empty() { return false }
     s.outside.looked = now

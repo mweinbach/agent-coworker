@@ -388,7 +388,8 @@ priv fn converse(
     let fresh = [messages[i].clone() for i in prior..messages.len()]
     let memory_cursor: Option<u64> = .None
     if compact.active() || !success { state.continuation = .None }
-    if success && !tool_core.Host.cancelled() && ctx.enable_memory {
+    // Advanced memory asks a model once the turn is saved, see [[learn]].
+    if success && !tool_core.Host.cancelled() && ctx.enable_memory && !ctx.advanced_memory {
         let candidate = d.clone()
         if candidate.last_memory_generated_index.is_none() { candidate.last_memory_generated_index = .Some(d.messages.len()) }
         for row in fresh {

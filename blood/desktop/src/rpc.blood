@@ -162,6 +162,7 @@ fn State.send_out(mut s: State, text: str, files: Vec<str>, refs: Vec<Mention>) 
     }
     s.sending_tools = s.tools
     s.sending_text = text.clone()
+    s.sending_view = s.viewing()
     if !files.is_empty() { s.upload.inline_limit = inline_allowance(s.sending_text) }
     s.sending_files = files.clone()
     s.sent_refs = if s.tools { refs.clone() } else { [] }
@@ -209,6 +210,8 @@ fn State.start_turn(mut s: State) {
     body.push("input",get(args,"input"))
     if !s.sent_refs.is_empty() { body.push("references",get(args,"references")) }
     if !s.sending_tools { body.push("tools",loose.text("none")) }
+    // Not part of the fingerprint: a message that is sent again is the same one, whatever is open by then.
+    if !s.sending_view.is_null() { body.push("viewing",s.sending_view) }
     let thread = s.active.clone()
     if s.command_to_send() is .Some(call) {
         let run = std.json.object()
@@ -216,6 +219,7 @@ fn State.start_turn(mut s: State) {
         run.push("name",loose.text(call.name))
         if call.arguments != "" { run.push("arguments",loose.text(call.arguments)) }
         run.push("clientMessageId",loose.text(s.retry_id))
+        if !s.sending_view.is_null() { run.push("viewing",s.sending_view) }
         s.waiting = s.issue("command/execute",run.finish(),thread,"")
         // The answer is that of a turn, and so is everything after it.
         if s.waiting && s.pending.remove("desktop-${s.serial}") is .Some(sent) {
@@ -534,7 +538,6 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 s.attachments.clear()
                 s.references.clear()
             }
-            s.ask_answered(true)
             let token = s.retry_id.clone()
             s.retry_id = ""
             s.retry_payload = ""

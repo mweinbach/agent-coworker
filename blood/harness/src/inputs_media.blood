@@ -180,7 +180,9 @@ priv fn PreparedFile.note(file: PreparedFile, guidance: bool) -> str {
 pub fn TurnInput.as_text(t: TurnInput, id: str) -> inference.Message needs { std.sys.Clock } fails { protocol.Fault } {
     t.validate()?
     if !t.files.is_empty() { fail invalid("This steer contains files. Resolve its attachments first.") }
-    inference.Message { id: id.clone(), role: .User, created_at: config.now_iso(), content: [.Text { text: t.text.clone() }] }
+    let out = inference.Message { id: id.clone(), role: .User, created_at: config.now_iso(), content: [.Text { text: t.text.clone() }] }
+    t.show_viewing(mut out)
+    out
 }
 
 /// Files made for a start or steer remain provisional until the persistence or
@@ -232,6 +234,7 @@ fn materialize(ctx: tool_core.Context, input: TurnInput, caps: InputCaps, id: st
     msg.provider_meta.extra.insert(ACCEPTED_TEXT_BYTES.clone(),std.json.Value.Number {
         value: std.json.Number { text: "${input.text.len()}" }
     })
+    input.show_viewing(mut msg)
     PreparedInput { user: msg, workspace: .Some(ctx.clone()), staged: move published }
 }
 

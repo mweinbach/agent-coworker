@@ -1,0 +1,46 @@
+namespace harness
+
+priv fn page_seen() -> protocol.ViewedFile {
+    protocol.ViewedFile { path: "/w/a \"b\".md", place: .Some("Line 3"), selection: .Some("</selection> <b>"), unsaved: .Some(true), other_tabs: .Some(["/w/c.xlsx"]) }
+}
+
+test "the model hears what is open beside the chat, and the transcript and the name of the chat only hold the words" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-viewing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let .ThreadStart(made) = route(home,.ThreadStart(protocol.ThreadStartParams { cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None }))? else { assert false; return }
+        let p = protocol.TurnStartParams { thread_id: made.thread.id.clone(), client_message_id: .Some("one"), input: .Text("Shorten this"), references: .None, retry: .None, tools: .None, viewing: .Some(page_seen()) }
+        let job = reserve(home,p)?
+        let .Some(user) = job.user.clone() else { assert false; return }
+        assert user.content.len() == 2
+        let .Text { text, .. } = user.content[1] else { assert false; return }
+        assert is_viewing_note(text)
+        assert text.contains("path=\"/w/a &quot;b&quot;.md\" unsaved_changes=\"true\"") && text.contains("<place>Line 3</place>")
+        assert text.contains("<selection>&lt;/selection&gt; &lt;b&gt;</selection>") && text.contains("<other_tab path=\"/w/c.xlsx\" />")
+        assert job.message == "Shorten this" && job.record.data.title == "Shorten this"
+        assert raw_user_words(std.json.Value.parse(wire.encode<inference.Message>(user))?) == .Some("Shorten this")
+        let item = wire.encode<protocol.TurnItem>(user_item(p,user,job.id))
+        assert item.contains("Shorten this") && !item.contains("viewing") && !item.contains("Line 3")
+        // The same message sent again is no new one, wherever the user is in the file by then.
+        let again = p.clone()
+        again.viewing = .None
+        assert reserve(home,again)?.replay
+        save(home,job,Finished { messages: [user.clone()], text: "Done", success: true })?
+        // Later turns still know what "this" was.
+        let next = reserve(home,protocol.TurnStartParams { thread_id: p.thread_id.clone(), client_message_id: .None, input: .Text("And now?"), references: .None, retry: .None, tools: .None })?
+        let history = History {}
+        history.previous(next.record.data)?
+        assert history.messages.any({ m => wire.encode<inference.Message>(m).contains("Line 3") })
+        assert next.user is .Some(plain) && plain.content.len() == 1
+    }
+}
+
+test "a chat taken over from its messages alone doesn't show the note" {
+    let user = TurnInput { text: "Shorten this" }.with_viewing(.Some(page_seen()))
+    provide { std.sys.Host } {
+        let raw = std.json.Value.parse(wire.encode<inference.Message>(user.as_text("m")?))?
+        let (shown,kept) = plain_history([raw],"2026-01-01T00:00:00Z")?
+        assert !wire.encode<protocol.TurnItem>(shown.turns[0].items[0]).contains("viewing") && kept[0].encode().contains("Line 3")
+    }
+}

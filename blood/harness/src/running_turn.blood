@@ -39,7 +39,7 @@ priv fn next_said(home: Home, job: Job) -> Option<Said> needs { Disk, tool_files
     if source.thread_id != job.record.session_id || source.turn_id != .Some(job.id.clone()) || source.client_message_id != s.message_id {
         fail invalid("The turn does not own this instruction.")
     }
-    let input = decode_steer(source.input)?.with_references(source.references)?
+    let input = decode_steer(source.input)?.with_references(source.references)?.with_viewing(source.viewing)
     let prepared = prepare_input_at(home,job.record.data,input,s.message_id ?? s.id)?
     let item = steer_item(source,prepared.user,job.id,s.id)
     .Some(Said { input: prepared, item })

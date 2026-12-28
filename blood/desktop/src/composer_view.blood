@@ -26,6 +26,7 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
     let above = 13.0
     let extras = s.extras()
     v.col("composer",ui.Box { max_w: own, style: card, pad: ui.Insets { left: 1.0, right: 1.0, top: 8.0, bottom: 8.0 } }) { mut v =>
+        if !first { above += viewed_line(s,mut v,ground) }
         if extras > 0 { above += attached(s,mut v,ground,own) }
         above += draft_lines(s,mut v,ground,landing,own-2.0,first,ready,!found.is_empty())
         let send: str = if s.running != "" { "Send follow-up steer" } else { "Send message" }

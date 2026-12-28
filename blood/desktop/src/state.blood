@@ -141,7 +141,9 @@ struct State {
     held: Vec<Held> = [],
     dropped_on: str = "",
     answer: ui.TextField = ui.TextField {},
-    ask: FileAsk = FileAsk {},
+    /// The open file that the user keeps from the assistant, and what the message on its way says about the open file.
+    unseen: str = "",
+    sending_view: std.json.Value = .Null,
     save_first: SaveFirst = SaveFirst {},
     query: ui.TextField = ui.TextField {},
     path: ui.TextField = ui.TextField {},

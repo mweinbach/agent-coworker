@@ -51,6 +51,25 @@ pub struct TurnStartParams {
     @wire.Json(optional, max_items: 32) pub references: Option<Vec<TurnReference>>,
     @wire.Json(optional) pub retry: Option<RetryOptions>,
     @wire.Json(optional) pub tools: Option<TurnTools>,
+    @wire.Json(optional) pub viewing: Option<ViewedFile> = .None,
+}
+
+/// The file that is open beside the chat while the user writes, where they are in it and what they selected. Only the
+/// model sees it.
+@derive(wire.Json)
+pub struct ViewedFile {
+    @wire.Json(non_empty, max: 4096) pub path: str,
+    /// Such as "Page 3", "Slide 2", "Budget!B2:C9" or "Line 14".
+    @wire.Json(optional, max: 8192) pub place: Option<str> = .None,
+    /// The paragraph or the line that the selection or the caret is in.
+    @wire.Json(optional, max: 16384) pub paragraph: Option<str> = .None,
+    @wire.Json(optional, max: 16384) pub selection: Option<str> = .None,
+    /// There are changes in it that the file on the disk doesn't have yet.
+    @wire.Json(optional) pub unsaved: Option<bool> = .None,
+    /// The file is open, but the user looks at the chat only.
+    @wire.Json(optional) pub hidden: Option<bool> = .None,
+    /// The files in the other tabs.
+    @wire.Json(optional, non_empty, max: 4096, max_items: 32) pub other_tabs: Option<Vec<str>> = .None,
 }
 
 @derive(wire.Json)
@@ -138,6 +157,7 @@ pub struct TurnSteerParams {
     @wire.Json(optional, non_empty) pub client_message_id: Option<str>,
     pub input: TurnSteerInputs,
     @wire.Json(optional, max_items: 32) pub references: Option<Vec<TurnReference>>,
+    @wire.Json(optional) pub viewing: Option<ViewedFile> = .None,
 }
 
 @derive(wire.Json)

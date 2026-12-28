@@ -475,6 +475,30 @@ Example request referencing a skill and a plugin:
 }
 ```
 
+#### The open file in `turn/start`, `turn/steer`, and `command/execute`
+
+A client that shows a file beside the chat can say so with the optional `viewing` object. The Blood
+server hands it to the model in a block of its own after the message, so "make this shorter" is
+enough. The transcript, the chat's title, and the projected user message only hold the text itself.
+
+```json
+{
+  "path": "/work/plan.docx",
+  "place": "Page 3",
+  "paragraph": "The paragraph that the selection is in.",
+  "selection": "the selection",
+  "unsaved": true,
+  "hidden": true,
+  "otherTabs": ["/work/budget.xlsx"]
+}
+```
+
+Only `path` is required. `place` is text for the model, such as `Slide 2`, `Budget!B2:C9`, or
+`Line 14`. `unsaved` says that the file on disk is older than what the user sees, `hidden` that the
+file is open but not in view, and `otherTabs` (at most 32) names the other open files. `viewing` is
+not part of a message's identity: a retry with the same `clientMessageId` and another `viewing` is
+the same message. The Rust server refuses this field, as it refuses every field it does not know.
+
 ### Cowork JSON-RPC control namespace
 
 Cowork also exposes a workspace-scoped control namespace over the same JSON-RPC connection. Some methods return typed session event payloads inside `{ "event": ... }` or `{ "events": [...] }` so clients can share reducers for control state and live notifications.

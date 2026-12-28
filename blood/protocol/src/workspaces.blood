@@ -8,6 +8,7 @@ pub struct CommandExecuteParams {
     @wire.Json(non_empty) pub name: str,
     @wire.Json(optional) pub arguments: Option<str>,
     @wire.Json(optional, non_empty) pub client_message_id: Option<str>,
+    @wire.Json(optional) pub viewing: Option<ViewedFile> = .None,
 }
 
 /// `workspace/switch`

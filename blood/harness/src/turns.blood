@@ -104,7 +104,7 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams, display: Option<str> = .
 /// `.None` if the chat changed since we read it.
 priv fn claim_turn(home: Home, p: protocol.TurnStartParams, display: Option<str>) -> Option<Job> needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
     if p.retry.is_some() && p.tools is .Some(.Nothing) { fail invalid("Turn retries require tools.") }
-    let input = decode_input(p.input)?.with_references(p.references)?
+    let input = decode_input(p.input)?.with_references(p.references)?.with_viewing(p.viewing)
     let message = input.text.clone()
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
@@ -112,7 +112,10 @@ priv fn claim_turn(home: Home, p: protocol.TurnStartParams, display: Option<str>
     let history = history_of(home,mut db,row)?
     let key = p.client_message_id
     let disabled = p.tools is .Some(.Nothing)
-    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(wire.encode<protocol.TurnStartParams>(p))))
+    // The same message sent again is the same request, wherever the user has gone in the open file since.
+    let request = p.clone()
+    request.viewing = .None
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(wire.encode<protocol.TurnStartParams>(request))))
     if key is .Some(k) {
         if k.trim() == "" || k.len() > 512 { fail invalid("Invalid message id") }
         for receipt in history.receipts {

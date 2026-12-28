@@ -141,12 +141,12 @@ You can leave a chat while it works and use another. Its turn goes on, also when
 the window loses the server for a moment, and the chat shows the rest when you
 come back.
 
-### Asking for changes to an open file
+### Asking about an open file
 
-Below a file that the assistant can edit is a box. What you type there goes to the
-chat with the file attached, so you can ask for a change while you look at the file,
-and see it there when the turn is done. If the chat is busy, the message joins the
-running turn.
+The chat knows which file is open beside it, where you are in the file and what you
+selected, so "make this shorter" is enough. The message box shows what it knows,
+and its x leaves that file out. The app saves your changes to the file before the
+message goes out. If the chat is busy, the message joins the running turn.
 
 ## Defaults for new chats
 

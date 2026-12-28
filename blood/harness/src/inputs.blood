@@ -27,6 +27,7 @@ pub struct TurnInput {
     pub references: Vec<protocol.TurnReference> = [],
     files: Vec<Attachment> = [],
     encoded: u64 = 0,
+    viewing: Option<protocol.ViewedFile> = .None,
 }
 
 /// A client-supplied name must stay on the one line where we render it. In

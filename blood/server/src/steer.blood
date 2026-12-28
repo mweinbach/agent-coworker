@@ -13,13 +13,14 @@ fn queue_steer(mut clients: Clients, p: protocol.TurnSteerParams) -> protocol.Tu
     let key_input = p.clone()
     // Omitting a turn id and supplying its exact value identify the same turn.
     key_input.turn_id = .Some(a.id.clone())
-    let captured = wire.encode<protocol.TurnSteerParams>(key_input)
+    let size = wire.encode<protocol.TurnSteerParams>(key_input).len()
+    let captured = steer_words(key_input)
     if p.client_message_id is .Some(k) {
         if k.len() > 256 { fail harness.invalid("Message id is too long.") }
         for entry in a.queue {
             if entry.message_id != p.client_message_id { continue }
             let .Some(saved) = entry.payload else { fail harness.busy() }
-            if wire.encode<protocol.TurnSteerParams>(saved) != captured {
+            if steer_words(saved) != captured {
                 fail protocol.Fault.new(-32600,"Message id already used for different input")
             }
             return protocol.TurnSteerResult {
@@ -28,12 +29,12 @@ fn queue_steer(mut clients: Clients, p: protocol.TurnSteerParams) -> protocol.Tu
         }
     }
     // Scope receipts to the running turn. Bound both the number and total size of queued inputs.
-    if a.queue.len() >= 1024 || text.len() > 262_144 || captured.len() > MOST_MESSAGE || a.bytes > MOST_MESSAGE - captured.len() {
+    if a.queue.len() >= 1024 || text.len() > 262_144 || size > MOST_MESSAGE || a.bytes > MOST_MESSAGE - size {
         fail harness.invalid("There is no room for another instruction in this turn.")
     }
     let key = harness.fresh_id()?
     let result = protocol.TurnSteerResult { turn_id: a.id.clone(), steer_request_id: key.clone(), replayed: .Some(false) }
-    a.bytes += captured.len()
+    a.bytes += size
     a.queue.push(harness.Steering { id: key.clone(), message_id: p.client_message_id.clone(), text, payload: .Some(key_input.clone()) })
     clients.live.insert(p.thread_id.clone(),move a)
     clients.say(p.thread_id,protocol.announce(.SessionSteerAccepted(protocol.SessionSteerAcceptedNotice {
@@ -41,6 +42,13 @@ fn queue_steer(mut clients: Clients, p: protocol.TurnSteerParams) -> protocol.Tu
         client_message_id: p.client_message_id.clone(), steer_request_id: .Some(key.clone()),
     })))
     result
+}
+
+/// The request without what the user had open, which can be something else when they send it again.
+priv fn steer_words(p: protocol.TurnSteerParams) -> str {
+    let out = p.clone()
+    out.viewing = .None
+    wire.encode<protocol.TurnSteerParams>(out)
 }
 
 fn receive_steer(mut clients: Clients, thread: str, turn: str) -> Option<harness.Steering> {

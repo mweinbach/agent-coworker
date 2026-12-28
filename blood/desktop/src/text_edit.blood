@@ -667,14 +667,14 @@ fn edit_update(mut s: State, move a: TextEdits, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// What the assistant is told about the place in the editor.
-fn TextEdit.place(e: TextEdit) -> AskPlace {
+fn TextEdit.place(e: TextEdit) -> ViewedPlace {
     let first = line_at(e.pane.text,e.pane.from())+1
     let words = e.pane.selected()
     let end = if words.ends_with("\n") { e.pane.to()-1 } else { e.pane.to() }
     let last = line_at(e.pane.text,std.num.max(end,e.pane.from()))+1
     let from = line_around(e.pane.text,e.pane.from()).0
     let to = line_around(e.pane.text,std.num.max(end,e.pane.from())).1
-    AskPlace { at: if last > first { "Lines $first to $last" } else { "Line $first" }, words, around: if to-from <= MAX_ASK_AROUND { "${e.pane.text[from..to]}" } else { "" } }
+    ViewedPlace { at: if last > first { "Lines $first to $last" } else { "Line $first" }, words, around: if to-from <= MAX_VIEWED_AROUND { "${e.pane.text[from..to]}" } else { "" } }
 }
 
 /// The line and column of the caret, or how much is selected.

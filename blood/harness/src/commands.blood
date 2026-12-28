@@ -115,7 +115,7 @@ pub fn reserve_command(home: Home, p: protocol.CommandExecuteParams, skills: Vec
     if label.len() > MAX_PROMPT { fail invalid("The slash command is too long.") }
     let turn = protocol.TurnStartParams {
         thread_id: p.thread_id.clone(), client_message_id: p.client_message_id.clone(), input: .Text(expanded),
-        references, retry: .None, tools: .None,
+        references, retry: .None, tools: .None, viewing: p.viewing.clone(),
     }
     reserve(home,turn,.Some(label))?
 }

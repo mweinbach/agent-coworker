@@ -1,0 +1,79 @@
+/// What goes along with a message about the open file.
+namespace desktop
+
+priv fn note_open() -> State {
+    let s = fixture("scene")
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"plan.md"),std.bytes.of_str("# Plan\n\nPaint the \\<north> wall.")) })
+    s.screen = .Chat
+    s.files_open = true
+    s.chrome.rail = [.Files,.File("/Example/Launch notes/plan.md"),.File("/Example/Launch notes/other.md")]
+    s.chrome.tab = .File("/Example/Launch notes/plan.md")
+    s.active = "a"
+    s.running = ""
+    s.tools = true
+    s.preview.text.range = .Some(TextRange { from: TextPlace { part: 1, at: 6 }, to: TextPlace { part: 1, at: 22 } })
+    s
+}
+
+/// The params of the last request that went out.
+priv fn State.params_sent(s: State, method: str) -> std.json.Value {
+    let out: std.json.Value = .Null
+    for e in s.effects { if e is .Send(frame) { let sent = std.json.Value.parse(frame) ?? .Null; if string(sent,"method") == method { out = get(sent,"params") } } }
+    out
+}
+
+test "a message takes along which file is open and what is selected in it, and its words stay as they are" {
+    let s = note_open()
+    s.act(.Compose("Make this south"))
+    s.act(.Send)
+    let sent = s.params_sent("turn/start")
+    let seen = get(sent,"viewing")
+    assert string(seen,"path") == "/Example/Launch notes/plan.md" && string(seen,"selection") == "the <north> wall" && string(seen,"paragraph") == "Paint the <north> wall."
+    assert get(seen,"otherTabs").encode() == "[\"/Example/Launch notes/other.md\"]" && get(seen,"hidden").is_null() && get(seen,"unsaved").is_null()
+    assert loose.items_of(get(sent,"input")).len() == 1 && string(loose.items_of(get(sent,"input"))[0],"text") == "Make this south"
+    let _ = wire.decode<protocol.TurnStartParams>(sent)?
+}
+
+test "a message while the assistant works says what is selected by then" {
+    let s = note_open()
+    s.running = "t"
+    s.preview.text.range = .None
+    s.act(.Compose("And fix the title"))
+    s.act(.Send)
+    let sent = s.params_sent("turn/steer")
+    assert string(get(sent,"viewing"),"path").ends_with("plan.md") && get(get(sent,"viewing"),"selection").is_null()
+    let _ = wire.decode<protocol.TurnSteerParams>(sent)?
+}
+
+test "sending a message again keeps its id when something else is selected by then" {
+    let s = note_open()
+    s.act(.Compose("Shorten it"))
+    s.act(.Send)
+    let first = s.params_sent("turn/start")
+    s.waiting = false
+    s.preview.text.range = .None
+    s.act(.Send)
+    let again = s.params_sent("turn/start")
+    assert string(first,"clientMessageId") != "" && string(first,"clientMessageId") == string(again,"clientMessageId")
+    assert get(first,"viewing").encode() != get(again,"viewing").encode()
+}
+
+test "the user can keep the open file from the assistant, and another file is told again" {
+    let s = note_open()
+    s.act(.Rail(.Unsee(s.viewed_file())))
+    assert s.viewing().is_null()
+    s.act(.Compose("Hello"))
+    s.act(.Send)
+    assert !s.params_sent("turn/start").is_null() && get(s.params_sent("turn/start"),"viewing").is_null()
+    s.unseen = "/Example/Launch notes/other.md"
+    assert !s.viewing().is_null()
+}
+
+test "a file behind the chat is told as such, and behind another tab not at all" {
+    let s = note_open()
+    s.files_open = false
+    assert get(s.viewing(),"hidden").as_bool() == .Some(true)
+    s.files_open = true
+    s.chrome.tab = .Files
+    assert s.viewed_file() == "" && s.viewing().is_null()
+}

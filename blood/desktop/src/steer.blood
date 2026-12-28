@@ -35,6 +35,8 @@ fn State.steer_with(mut s: State, text: str, refs: Vec<Mention>) -> bool {
         for m in refs { named.push(loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))])) }
         o.push("references",loose.list(named))
     }
+    let seen = s.viewing()
+    if !seen.is_null() { o.push("viewing",seen) }
     let thread = s.active.clone()
     if !s.issue("turn/steer",o.finish(),thread,tag) { return false }
     // The message shows at the end of the chat.

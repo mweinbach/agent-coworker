@@ -13,7 +13,7 @@ priv fn launched(home: str, name: str, body: str) -> State {
     s.persist_projects = true
     s.outside = Outside {}
     s.chrome.now = 1_800_000_000
-    if body != "" { s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.md"),std.bytes.of_str(body)) }) }
+    if body != "" { s.accept_job(.Document { stamp: s.browser.stamp, result: try document(host_path.join(s.root,"Notes.md"),std.bytes.of_str(body)) }) }
     s.effects.clear()
     s.pending.clear()
     s
@@ -33,7 +33,7 @@ priv fn State.passes(mut s: State, ms: u64) needs { std.sys.Fs, std.sys.Clock } 
 
 priv fn State.types_words(mut s: State, words: str) { s.act(.Edit(.Pane(.Type { text: words.clone(), room: PaneRoom {} }))) }
 
-priv fn copies_in(home: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list(std.path.join(home,"recovery")) catch { std.sys.IoError { .. } => [] }).len() }
+priv fn copies_in(home: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list(host_path.join(home,"recovery")) catch { std.sys.IoError { .. } => [] }).len() }
 
 test "text that wasn't saved is offered after a crash, and saving it is still up to the user" {
     provide { std.sys.Host } {
@@ -54,7 +54,7 @@ test "text that wasn't saved is offered after a crash, and saving it is still up
         s.passes(5000)
         s.passes(8000)
         assert copies_in(home) == 2 && rescued_notes(home)[0].body.ends_with(".2.copy")
-        if !std.os.windows() { for f in std.sys.Fs.list(std.path.join(home,"recovery"))? { assert std.sys.Fs.stat(std.path.join(std.path.join(home,"recovery"),f.name))?.mode % 512 == 384 } }
+        if !std.os.windows() { for f in std.sys.Fs.list(host_path.join(home,"recovery"))? { assert std.sys.Fs.stat(host_path.join(host_path.join(home,"recovery"),f.name))?.mode % 512 == 384 } }
 
         // The crash.
         let next = launched(home,"second-run","One\nTwo\n")
@@ -151,9 +151,9 @@ test "a file that is gone comes back from its copy, and nothing is ever replaced
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let home = tmp.path().clone()
-        let folder = std.path.join(home,"project")
+        let folder = host_path.join(home,"project")
         std.sys.Fs.make_dir_all(folder)?
-        let path = std.path.join(folder,"Notes.md")
+        let path = host_path.join(folder,"Notes.md")
         let note = RescueNote { slot: "a-0-1", path: path.clone(), root: folder.clone(), kind: .Text, target: path.clone(), at: 1, body: "a-0-1.1.copy" }
         let _ = RescueTask.Keep { note: note, bytes: std.bytes.of_str("Mine\n"), old: "" }.run(home)
         let s = launched(home,"next-run","")
@@ -180,19 +180,19 @@ test "a damaged copy is never opened, a half written one goes away, and foreign 
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let home = tmp.path().clone()
-        let folder = std.path.join(home,"recovery")
+        let folder = host_path.join(home,"recovery")
         let s = launched(home,"first-run","One\n")
         s.act(.Edit(.Toggle))
         s.types_words("My ")
         s.passes(1000)
         s.passes(4000)
-        let body = std.path.join(folder,rescued_notes(home)[0].body)
+        let body = host_path.join(folder,rescued_notes(home)[0].body)
         std.sys.write_text(body,"One")?
-        std.sys.write_text(std.path.join(folder,"lost.3.copy"),"half")?
-        std.sys.write_text(std.path.join(folder,"evil.json"),"{\"format\":\"recovery-1\",\"slot\":\"evil\",\"kind\":\"text\",\"path\":\"/etc/hosts\",\"body\":\"evil./../../secret\"}")?
+        std.sys.write_text(host_path.join(folder,"lost.3.copy"),"half")?
+        std.sys.write_text(host_path.join(folder,"evil.json"),"{\"format\":\"recovery-1\",\"slot\":\"evil\",\"kind\":\"text\",\"path\":\"/etc/hosts\",\"body\":\"evil./../../secret\"}")?
         let next = launched(home,"second-run","One\n")
         next.recall_rescue()
-        assert next.rescue.offers.len() == 1 && !std.sys.Fs.exists(std.path.join(folder,"lost.3.copy"))?
+        assert next.rescue.offers.len() == 1 && !std.sys.Fs.exists(host_path.join(folder,"lost.3.copy"))?
         next.act(.Rescue(.Restore))
         next.passes(1000)
         assert next.error.contains("damaged") && !next.file_edited() && next.rescue.offers.len() == 1
@@ -369,7 +369,7 @@ test "many files share a notice that gets shorter, and those of other projects w
         let s = launched(home,"next-run","")
         for i in 0u64..6 {
             let root = if i < 5 { s.root.clone() } else { "/Example/Material library" }
-            let path = std.path.join(root,"File $i.md")
+            let path = host_path.join(root,"File $i.md")
             let _ = RescueTask.Keep { note: RescueNote { slot: "a-0-$i", path: path.clone(), root, kind: .Text, target: path, at: i, body: "a-0-$i.1.copy" }, bytes: [1], old: "" }.run(home)
         }
         s.recall_rescue()

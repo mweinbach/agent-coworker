@@ -29,7 +29,7 @@ enum Content {
 
 struct Received { content: Content, bytes: Vec<u8> = [] }
 
-/// This transport has no proxy, implicit redirects, retries or shared connections. HTTP gets
+/// This transport has no implicit redirects, retries or shared connections. HTTP gets
 /// the actual URL. The validated addresses are the only ones available to the dialer.
 /// The parent scope already cancels all HTTP polling. Bridge hosts which signal Stop through
 /// Host.cancelled alone as well, including a wait for the first byte. No task survives the hop.
@@ -57,12 +57,16 @@ priv fn exchange(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, b
     let ms = if post is .Some(p) { p.timeout_ms } else { 20_000u64 }
     let until = std.sys.Clock.now() + ms * 1_000_000
     allowed(ctx, name)?
-    let checked = addresses(url, post.is_some())?
+    // Only a search goes through the user's proxy, which then looks up the name of the service. The model chooses the pages
+    // that it fetches, and we only know that an address is public if we dial it ourselves.
+    let proxies = if post.is_some() { model_http.ProxySettings.from_env(ctx.env) } else { model_http.ProxySettings.none() }
+    let is_proxied = !proxies.is_direct(url)
+    let checked = if is_proxied { [] } else { addresses(url, post.is_some())? }
     interrupted(name)?
     if std.sys.Clock.now() >= until { fail tool_core.error("${name} timed out.") }
     let ask = model_http.Ask {
         url: url.text.clone(), headers_timeout_ms: (until - std.num.min(until, std.sys.Clock.now())) / 1_000_000,
-        follows: false, plain_http: post.is_none(), resends: false,
+        proxies: proxies.clone(), follows: false, plain_http: post.is_none(), resends: false,
     }
     ask.headers.insert("Accept-Encoding", "identity")
     if post is .Some(p) {
@@ -77,14 +81,18 @@ priv fn exchange(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, b
     }
     // Never share the application's previous connection for this name. BloodTls uses these
     // services for the socket as well as the TLS handshake, on macOS too.
-    provide { Pinned(bare(url.host), checked), model_http.BloodTls, model_http.KeptConnections } {
-        let reply = model_http.Reply.open(ask) catch { _ => {
-            interrupted(name)?
-            fail tool_core.error(if post is .Some(p) { "${p.label} search request failed." } else { "Fetch failed." })
-        } }
-        defer reply.close()
-        receive(ctx, url, post, mut reply, until)?
-    }
+    if is_proxied { return provide { model_http.BloodTls, model_http.KeptConnections } { ask_for(ctx, url, post, ask, until)? } }
+    provide { Pinned(bare(url.host), checked), model_http.BloodTls, model_http.KeptConnections } { ask_for(ctx, url, post, ask, until)? }
+}
+
+priv fn ask_for(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, ask: model_http.Ask, until: u64) -> Received
+    needs { Stream, std.sys.Dns, std.tasks.Tasks, std.sys.Fs } fails { tool_core.Error } {
+    let reply = model_http.Reply.open(ask) catch { _ => {
+        interrupted(if post.is_some() { "webSearch" } else { "webFetch" })?
+        fail tool_core.error(if post is .Some(p) { "${p.label} search request failed." } else { "Fetch failed." })
+    } }
+    defer reply.close()
+    receive(ctx, url, post, mut reply, until)?
 }
 
 priv fn receive(ctx: tool_core.Context, url: std.url.Url, post: Option<Post>, mut reply: model_http.Reply, until: u64) -> Received

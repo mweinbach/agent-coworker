@@ -135,7 +135,7 @@ fn profile_capabilities(
     if !endpoint.can_be_asked() || !endpoint.url.starts_with("https://") { return result }
     let saved = private_connections(paths)?
     if saved.api_key(provider).is_none() { return result }
-    let check = providers.check_endpoint(endpoint, saved.api_key(provider), model_http.ProxySettings.none())
+    let check = providers.check_endpoint(endpoint, saved.api_key(provider), home.proxies())
     let known = inference.KnownEndpoints.new()
     known.learn_check(endpoint, check)
     let now = std.sys.Clock.wall().ns.div_floor(1_000_000)

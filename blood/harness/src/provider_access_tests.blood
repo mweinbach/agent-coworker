@@ -100,3 +100,49 @@ test "search keys from the environment count where the settings have none" {
         assert keys.exa == .Some("saved") && keys.parallel == .Some("env") && keys.perplexity.is_none()
     }
 }
+
+priv fn aws_choice(method: str, values: [str]) -> config.ConnectionStore needs { std.sys.Clock } {
+    let s = config.ConnectionStore.empty()
+    let all: Map<str,str> = Map.new()
+    for name in values { all.insert(name.clone(),"saved") }
+    s.services.insert("bedrock",config.StoredConnection {
+        service: .Bedrock, mode: .Credentials, method_id: .Some(method.clone()), values: .Some(all), updated_at: config.now_iso(),
+    })
+    s
+}
+
+priv fn computer_profile(env: std.sys.EnvMap, saved: config.ConnectionStore) -> Profile {
+    Profile { enabled: [.Bedrock], saved: .Some(saved.clone()), aws: providers.AwsLogin.from_env("/home/me",env) }
+}
+
+test "the AWS sign-in of the computer only counts for who chose it" {
+    provide { std.sys.Host } {
+        let env = std.sys.EnvMap.from([("AWS_ACCESS_KEY_ID","of-computer"),("AWS_SECRET_ACCESS_KEY","of-computer"),("AWS_REGION","eu-west-1")])?
+        let h = Home { cwd: "/private", root: "/test", provider: .Bedrock, model: "amazon.nova-lite-v1:0" }
+        h.profile = .Some(computer_profile(env,config.ConnectionStore.empty()))
+        assert (try access(h,.Bedrock)).is_err()
+        let cases: Vec<(str,Vec<str>,bool)> = [
+            ("aws_default",["region"],true), ("aws_profile",["profile"],true),
+            ("aws_keys",["accessKeyId","secretAccessKey"],false), ("api_key",["apiKey"],false),
+        ]
+        for (method, values, theirs) in cases {
+            h.profile = .Some(computer_profile(env,aws_choice(method,values.view_of())))
+            let found = access(h,.Bedrock)?
+            assert (found.aws.env.get_cloned("AWS_ACCESS_KEY_ID") == .Some("of-computer")) == theirs
+            assert (found.aws.home_dir == "/home/me") == theirs && found.aws.env.contains("AWS_EC2_METADATA_DISABLED") != theirs
+            assert found.aws.saved.is_some() && found.key.is_none()
+            found.wipe()
+        }
+        h.profile = .Some(computer_profile(env,aws_choice("something",["x"])))
+        assert (try access(h,.Bedrock)).is_err()
+    }
+}
+
+test "requests take the proxy of the user's environment, except to this computer" {
+    let h = Home { cwd: "/private", root: "/test", provider: .Openai, model: "local" }
+    let far = std.url.parse("https://api.openai.com/v1")?
+    assert h.proxies().is_direct(far)
+    h.user_env = std.sys.EnvMap.from([("https_proxy","http://proxy.test:3128"),("NO_PROXY","inside.test")])?
+    assert !h.proxies().is_direct(far)
+    assert h.proxies().is_direct(std.url.parse("https://api.inside.test/v1")?) && h.proxies().is_direct(std.url.parse("http://127.0.0.1:1234/v1")?)
+}

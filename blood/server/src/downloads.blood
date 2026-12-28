@@ -28,9 +28,9 @@ priv const CARE_FIRST_NS: u64 = 2_000_000_000
 /// models.dev is asked at most once a day, see [[providers.refresh_models_dev]].
 priv const CARE_EVERY_NS: u64 = 4 * 3_600 * 1_000_000_000
 
-/// Call this before the server starts to serve. It captures no login, key or proxy.
-fn agent_finder(roots: Roots, home: str, version: str) -> Option<AgentFinder> needs { std.sys.Env, std.sys.Fs } {
-    let setup: Option<agent_runtimes.Setup> = try agent_runtimes.Setup.of_host(home,std.sys.EnvMap.empty())
+/// Call this before the server starts to serve. It captures no login or key. Only the downloads get the proxy.
+fn agent_finder(roots: Roots, home: str, version: str, user_env: std.sys.EnvMap) -> Option<AgentFinder> needs { std.sys.Env, std.sys.Fs } {
+    let setup: Option<agent_runtimes.Setup> = try agent_runtimes.Setup.of_host(home,with_proxies(std.sys.EnvMap.empty(),user_env))
     let setup = setup?
     let env = std.sys.EnvMap.empty()
     for name in ["HOME", "USERPROFILE", "PATH", "PNPM_HOME", "LOCALAPPDATA", "APPDATA", "TMPDIR", "TEMP", "TMP", "LANG", "PATHEXT", "SystemRoot"] {
@@ -282,7 +282,7 @@ priv fn refresh_facts(home: harness.Home) needs { ProviderEffects, RuntimeSettin
     let .Ok(specs) = try provider_specs() else { return }
     let .Ok(active) = try harness.known_models(home,specs) else { return }
     // It's saved. The next turn and the next list of models read it from there.
-    let _ = providers.refresh_models_dev(harness.cowork_paths(home),RuntimeSettings.switches(),specs,active,model_http.ProxySettings.none())
+    let _ = providers.refresh_models_dev(harness.cowork_paths(home),RuntimeSettings.switches(),specs,active,home.proxies())
 }
 
 /// Ask Google how much its new models think, if the supervisor enabled it and there is a key.
@@ -294,7 +294,7 @@ priv fn learn_google(home: harness.Home) needs { ProviderEffects, RuntimeSetting
     if saved.api_key(.Google).is_none() { return }
     let .Ok(specs) = try provider_specs() else { return }
     let .Ok(source) = try model_sources(home,paths,specs) else { return }
-    let aws = providers.AwsLogin {}
+    let aws = harness.bedrock_login(profile,saved)
     defer aws.wipe()
     let event = providers.saved_models(source,Set.new(),mut aws)
     let _ = providers.probe_google_models(source,providers.google_models_to_probe(source,event,false))

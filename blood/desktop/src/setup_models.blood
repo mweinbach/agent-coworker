@@ -396,7 +396,7 @@ priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: 
         }
     }
     if !available && row.id == "bedrock" {
-        paragraph(mut v,"form","Bedrock is allowed. Add your AWS access keys or Bedrock API key in Settings, under Models.",p.dim,13.0)
+        paragraph(mut v,"form","Bedrock is allowed. Choose how to sign in to AWS in Settings, under Models.",p.dim,13.0)
     } else if !available {
         check_again(s,mut v,p,"No supported sign-in method is available here. Check the provider setup, then check again.")
     }

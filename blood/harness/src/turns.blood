@@ -94,14 +94,15 @@ fn saved_turns(data: storage.SessionData) -> Vec<protocol.Turn> {
 }
 
 /// A job includes its revision. Neither the language model nor a client can set it.
-pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+/// `display` is what the chat shows in place of the message, for a command.
+pub fn reserve(home: Home, p: protocol.TurnStartParams, display: Option<str> = .None) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
     // Something else may save the chat in between, such as its new title. The message must not be lost over that.
-    for _ in 0..8 { if claim_turn(home,p)? is .Some(job) { return job.clone() } }
+    for _ in 0..8 { if claim_turn(home,p,display)? is .Some(job) { return job.clone() } }
     fail busy()
 }
 
 /// `.None` if the chat changed since we read it.
-priv fn claim_turn(home: Home, p: protocol.TurnStartParams) -> Option<Job> needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+priv fn claim_turn(home: Home, p: protocol.TurnStartParams, display: Option<str>) -> Option<Job> needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
     if p.retry.is_some() && p.tools is .Some(.Nothing) { fail invalid("Turn retries require tools.") }
     let input = decode_input(p.input)?.with_references(p.references)?
     let message = input.text.clone()
@@ -118,7 +119,7 @@ priv fn claim_turn(home: Home, p: protocol.TurnStartParams) -> Option<Job> needs
             if receipt.client_id != k { continue }
             if receipt.hash != digest { fail protocol.Fault.new(-32600,"Message id already used for a different request") }
             let old = receipt.turn_id.clone()
-            return .Some(Job { current_status: history.status(old)?, record: row, id: old, message, replay: true, no_tools: disabled })
+            return .Some(Job { current_status: history.status(old)?, record: row, id: old, message, display: display.clone(), replay: true, no_tools: disabled })
         }
     }
     // A matching receipt wins even after a replacement succeeds or the server restarts.
@@ -152,9 +153,12 @@ priv fn claim_turn(home: Home, p: protocol.TurnStartParams) -> Option<Job> needs
     let gate = turn_claim_gate(home)?
     defer config.FileLock.release(move gate)
     let prepared = prepare_input_at(home,row.data,input,id)?
-    let initial = mark_retry(user_item(p,prepared.user,id),targets.view_of())
+    let initial = mark_retry(shown_as(user_item(p,prepared.user,id),display),targets.view_of())
     history.note_workspace(home)
-    name_chat(mut state,message)
+    let shown = display ?? message
+    name_chat(mut state,shown)
+    // Until there is an answer, and for good if the first turn fails.
+    if state.last_message_preview.is_none() && !shown.trim().is_empty() { state.last_message_preview = .Some(preview_text(shown.trim())) }
     history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [initial.clone()] })
     history.store(mut state) catch { e => { prepared.discard(); fail e } }
     let claim = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.started",
@@ -180,7 +184,7 @@ priv fn claim_turn(home: Home, p: protocol.TurnStartParams) -> Option<Job> needs
     if loaded.revision < revision { fail busy() }
     let now = turn_history(loaded.data) ?? fail busy()
     if now.status(id)? != "inProgress" { fail busy() }
-    .Some(Job { record: loaded, id, current_status: "inProgress", message, replay: false, no_tools: disabled, user: .Some(user),
+    .Some(Job { record: loaded, id, current_status: "inProgress", message, display: display.clone(), replay: false, no_tools: disabled, user: .Some(user),
         references: input.references.clone(), retry_targets: move targets })
 }
 
@@ -236,6 +240,8 @@ pub fn Job.history(j: Job) -> Vec<inference.Message> fails { protocol.Fault } {
     out
 }
 
+priv fn preview_text(text: str) -> str { text[0..text.floor_char_boundary(std.num.min(text.len(),256))].clone() }
+
 /// Commit the conversation and replay information in the same revision.
 pub fn save(home: Home, j: Job, result: Finished) needs { Disk } fails { protocol.Fault } {
     if j.replay { return }
@@ -263,9 +269,7 @@ pub fn save(home: Home, j: Job, result: Finished) needs { Disk } fails { protoco
         s.messages.push(raw)
     }
     if result.text != "" {
-        let end = std.num.min(result.text.len(),256)
-        while end > 0 && end < result.text.len() && result.text.byte(end) & 192 == 128 { end -= 1 }
-        s.last_message_preview = .Some(result.text[0..end].clone())
+        s.last_message_preview = .Some(preview_text(result.text))
     }
     let status = if result.interrupted { "interrupted" } else if result.success { "completed" } else { "failed" }
     finish(mut db, j.record, move s, move history, status)?

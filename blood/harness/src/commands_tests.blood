@@ -74,3 +74,43 @@ test "command discovery is thread scoped and excludes program sources, project t
         assert (try reserve_command(h,p)).is_err()
     }
 }
+
+test "a command shows as it was typed, and a skill runs by its name with a reference" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let temp = std.r#test.TempDir.with_prefix("harness-skill-command")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let h = settings_fixture(temp.path())?
+        let id = context_turn(h)?.thread_id
+        let skills: Vec<SkillCommand> = [
+            SkillCommand { name: "slides", description: "Makes presentations." }, SkillCommand { name: "Review", description: "Never wins over the built-in one." },
+            SkillCommand { name: "two words", description: "" },
+        ]
+        let .CommandList(all) = command_list(h,id,skills)? else { assert false; return }
+        assert [c.name.clone() for c in all.commands] == ["init","review","slides"]
+        assert all.commands[2].source == .Skill && all.commands[2].description == .Some("Makes presentations.") && all.commands[2].hints.is_empty()
+        let p = protocol.CommandExecuteParams { thread_id: id.clone(), name: "review", arguments: .Some("HEAD~3"), client_message_id: .Some("one") }
+        let job = reserve_command(h,p,skills)?
+        assert job.message.contains("focus on bugs") && job.references.is_empty()
+        let .CommandExecute(told) = command_reply(job) else { assert false; return }
+        let shown = told.turn.items[0].encode()
+        assert shown.contains("/review HEAD~3") && !shown.contains("focus on bugs")
+        save(h,job,Finished { messages: [], text: "", success: false })?
+        let failed = root_for_tool(h,id)?.data
+        assert failed.last_message_preview == .Some("/review HEAD~3")
+        let kept = saved_turns(failed)
+        assert kept[kept.len()-1].items[0] is .UserMessage { content, .. } && content[0].text == "/review HEAD~3"
+        p.name = "slides"
+        p.client_message_id = .Some("two")
+        p.arguments = .Some("costs $$5 and $$1")
+        let deck = reserve_command(h,p,skills)?
+        assert deck.message == "costs $$5 and $$1" && deck.display == .Some("/slides costs $$5 and $$1")
+        assert deck.references.len() == 1 && deck.references[0].kind is .Skill && deck.references[0].name == "slides"
+        save(h,deck,Finished { messages: [], text: "ok", success: true })?
+        p.client_message_id = .Some("three")
+        p.arguments = .None
+        let bare = reserve_command(h,p,skills)?
+        assert bare.message == "Use the slides skill." && bare.display == .Some("/slides")
+        save(h,bare,Finished { messages: [], text: "ok", success: true })?
+        assert (try reserve_command(h,p)).is_err()
+    }
+}

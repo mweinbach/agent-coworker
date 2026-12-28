@@ -172,7 +172,7 @@ pub fn run_with_access(home: Home, j: Job, control: ToolAccess) -> Completion ne
     let plan = RunPlan.of(home,j,control,auth)?
     limit_codex(home,plan.setup.ctx,mut auth.programs)
     if !j.no_tools && plan.setup.known.needs_check(plan.setup.endpoint,plan.setup.settings,plan.setup.now_ms) {
-        let facts = providers.check_endpoint(plan.setup.endpoint,auth.key,model_http.ProxySettings.none())
+        let facts = providers.check_endpoint(plan.setup.endpoint,auth.key,home.proxies())
         plan.setup.known.learn_check(plan.setup.endpoint,facts)
     }
     let sink = std.sync.Shared.new_mutex<Collected>(Collected {
@@ -298,7 +298,7 @@ priv fn converse(
         }
         let provider = spec.display_name.clone()
         let answer = provide { Events(sink.share(),move provider), Bridge(turn,ctx,j.no_tools), Steered(home,j,sink,heard) } {
-            try providers.step(spec, request, plan.catalog, model_http.ProxySettings.none(), mut aws, auth.programs)
+            try providers.step(spec, request, plan.catalog, home.proxies(), mut aws, auth.programs)
         }
         add_taken(mut budget,mut messages,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
         if answer is .Err(e) && compact.overflow(e) && compact.recover(messages.view_of()) && round < rounds {
@@ -369,7 +369,7 @@ priv fn converse(
                 }
                 handoff.options.insert(inference.TOOLS_OFF_OPTION.clone(),loose.flag(true))
                 let summary = provide { Silent,agent_program.NoHostTools,agent_program.NoRunningTurn,providers.NoCodexServers } {
-                    try providers.step(spec,handoff,plan.catalog,model_http.ProxySettings.none(),mut aws,auth.programs)
+                    try providers.step(spec,handoff,plan.catalog,home.proxies(),mut aws,auth.programs)
                 }
                 let generated: Option<inference.Message> = if summary is .Ok(s) {
                     stats.accept(j,plan,s,sink)

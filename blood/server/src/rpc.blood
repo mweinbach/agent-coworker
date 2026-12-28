@@ -186,6 +186,9 @@ struct Clients {
     peers: std.BTreeMap<str, Peer> = std.BTreeMap.new(),
     /// New chats that a model may name, see [[title_worker]].
     titles: Vec<harness.Naming> = [],
+    /// Chats that a model may learn from, see [[memory_worker]].
+    memory: Vec<MemoryWork> = [],
+    answers: Vec<LateAnswer> = [],
     said: Vec<Said> = [],
     said_last: u64 = 0,
     said_bytes: u64 = 0,

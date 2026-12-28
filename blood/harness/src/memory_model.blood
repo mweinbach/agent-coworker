@@ -1,0 +1,158 @@
+/// With advanced memory a model reads what the user said since the last time, beside the next turn, and decides what
+/// later chats should know. It is the one from the settings, or else a small one of the chat's provider, or else the
+/// chat's own.
+///
+/// Different from Rust on purpose:
+/// - Antigravity is never asked, since its terms don't allow its sign-in for calls like this one. Its chats keep only what
+///   the user asked to remember in so many words, unless the settings name another model.
+/// - The person can also start this from the chat list. It says what went wrong then.
+namespace harness
+
+priv const MEMORY_SYSTEM: str = "You keep the long-term notes about a user. Reply with nothing but the note, or NONE."
+priv const MEMORY_WAIT_MS: u64 = 60_000
+
+/// A chat that may have something new to remember.
+pub struct Learning { pub thread: str, pub cwd: str }
+
+/// `.None` for a turn that may not add to memory by itself, or when memory is a list of facts.
+pub fn Job.learning(j: Job, home: Home) -> Option<Learning> needs { Disk } {
+    if j.replay || !(j.record.data.session_kind is .Root) { return .None }
+    let at = home.clone()
+    at.cwd = j.record.data.working_directory.clone()
+    let .Ok(access) = try tool_access(at,j) else { return .None }
+    if !access.ctx.advanced_memory || !may_capture_memory(access.ctx) { return .None }
+    .Some(Learning { thread: j.record.session_id.clone(), cwd: at.cwd.clone() })
+}
+
+/// Never fails the chat. What it couldn't read this time comes with the next turn.
+pub fn learn(home: Home, work: Learning) needs { Services } {
+    let at = home.clone()
+    at.cwd = work.cwd.clone()
+    let _ = try learn_from(at,work.thread)
+}
+
+priv fn learn_from(home: Home, thread: str) needs { Services } fails { protocol.Fault } {
+    let row = stored_chat(home,thread)?
+    let start = row.data.last_memory_generated_index ?? row.data.messages.len()
+    let current = workspace_home(home)?
+    if !(current.workspace_settings is .Some(saved) && saved.advanced_memory == .Some(true)) { return }
+    let models = memory_models(current,row.data)?
+    if models.is_empty() {
+        let ctx = tool_core.Context.local(home.cwd,home.root)
+        ctx.cowork_home = home.root.clone()
+        with_memory(home,false,mut ctx)?
+        let data = row.data.clone()
+        if update_turn_memory(ctx,mut data) && data.last_memory_generated_index is .Some(end) { remember_progress(home,thread,end)? }
+        return
+    }
+    if usage(row)?.is_over() || memory_is_full(home) { return }
+    let done = provide { ModelMemory(home.clone(),row.data.clone(),models.clone()) } { extract_memory_history(home,row.data,.None,start)? }
+    if done.through > start { remember_progress(home,thread,done.through)? }
+}
+
+/// Reads a whole chat again because the person asked for it.
+pub fn generate_memories(home: Home, cwd: Option<str>, folder: Option<str>, thread: str) -> protocol.AdvancedMemoryListResult
+    needs { Services } fails { protocol.Fault } {
+    check_scope(home,cwd)?
+    let row = stored_chat(home,thread.trim())?
+    settled_session(row.data)?
+    let models = memory_models(workspace_home(home)?,row.data)?
+    if models.is_empty() { return provide { tool_core.NoHost } { notes(home,cwd,folder,.Generate(thread.clone()))? } }
+    // The folder is checked before anybody is asked.
+    let _ = provide { tool_core.NoHost } { notes(home,cwd,folder,.Read)? }
+    let done = provide { ModelMemory(home.clone(),row.data.clone(),models.clone()) } { extract_memory_history(home,row.data,folder,0)? }
+    let own = advanced_memory_store(home).workspace_folder_key()
+    if (folder ?? own).trim() == own { remember_progress(home,row.session_id,done.through)? }
+    if done.problem != "" { fail invalid(done.problem) }
+    provide { tool_core.NoHost } { notes(home,cwd,folder,.Read)? }
+}
+
+priv fn stored_chat(home: Home, thread: str) -> storage.SessionRecord needs { Disk } fails { protocol.Fault } {
+    let db = management_db(home)?
+    defer storage.SessionDb.close(move db)
+    require(mut db,home,thread)?
+}
+
+/// Another turn may be under way. Its save keeps this.
+priv fn remember_progress(home: Home, thread: str, through: u64) needs { Disk } fails { protocol.Fault } {
+    let db = management_db(home)?
+    defer storage.SessionDb.close(move db)
+    db.advance_memory(thread,through) catch { _ => fail busy() }
+}
+
+/// Nothing more fits, so asking a model would only cost.
+priv fn memory_is_full(home: Home) -> bool needs { Disk, tool_files.FileSys } {
+    let store = advanced_memory_store(home)
+    provide { tool_core.NoHost } {
+        let .Ok(dir) = try store.resolve_scope_dir("workspace",.None) else { return true }
+        let .Ok(all) = try store.list_entries_in_dir(dir,"workspace") else { return true }
+        all.len() >= memory_tools.MAX_MEMORY_ENTRIES_PER_DIR
+    }
+}
+
+@derive(Eq)
+struct MemoryModel { provider: protocol.ProviderId, model: str }
+
+/// The models to ask, best first. The next one gets its turn when one doesn't answer.
+fn memory_models(home: Home, d: storage.SessionData) -> Vec<MemoryModel> fails { protocol.Fault } {
+    let out: Vec<MemoryModel> = []
+    let chosen = if home.workspace_settings is .Some(saved) { saved.memory_generation_model ?? "" } else { "" }
+    if config.parse_child_model_ref(chosen,.Some(d.provider)) is .Some(r) {
+        out.push(MemoryModel { provider: r.provider, model: r.model.clone() })
+    } else {
+        let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
+        // A server of the user's own may not have the small model.
+        if (try transport(home,d.provider)) is .Ok(.None) && specs.get(d.provider) is .Some(spec) && spec.title_model is .Some(small) {
+            out.push(MemoryModel { provider: d.provider, model: small.clone() })
+        }
+        let own = MemoryModel { provider: d.provider, model: d.model.clone() }
+        if !out.contains(own) { out.push(own) }
+    }
+    out.filter { m => m.provider != .AntigravityAcp }
+}
+
+priv layer ModelMemory(home: Home, data: storage.SessionData, models: Vec<MemoryModel>): MemoryExtractor needs { Services } {
+    fn extract(prompt: str) -> Result<Option<str>,str> {
+        let problem = ""
+        for m in models {
+            match (try asked_memory(home,data,m,prompt)) {
+                .Ok(said) => return .Ok(.Some(said))
+                .Err(e) => problem = e.message.clone()
+            }
+        }
+        .Err(problem)
+    }
+}
+
+priv fn asked_memory(home: Home, d: storage.SessionData, m: MemoryModel, prompt: str) -> str needs { Services } fails { protocol.Fault } {
+    let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
+    let catalog = config_core.ModelsDevSnapshot.bundled() catch { _ => fail busy() }
+    let .Some(spec) = specs.get(m.provider) else { fail invalid("Unknown provider") }
+    let auth = access(home,m.provider)?
+    defer auth.wipe()
+    let ctx = tool_core.Context.local(home.cwd,home.root)
+    ctx.read_only = true
+    ctx.policy = .ReadOnly { network: false }
+    limit_codex(home,ctx,mut auth.programs)
+    let request = inference.StepRequest {
+        model: m.model.clone(), turn_id: "memory_${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(prompt)))[0..16]}", base_url: auth.url.clone(), api_key: auth.key.clone(),
+        messages: [inference.Message { id: "memory", role: .User, content: [.Text { text: prompt.clone() }], created_at: config.now_iso() }],
+        allowed_tools: .Some([]), policy: inference.RequestPolicy { max_attempts: 1, step_timeout_ms: .Some(MEMORY_WAIT_MS) }, system_prompt: MEMORY_SYSTEM,
+    }
+    // A local model may be loaded with the chat's own settings.
+    if m.provider == d.provider && m.model == d.model { request.options = tuned_options(d,specs,catalog)? }
+    request.options.insert(inference.TOOLS_OFF_OPTION.clone(),loose.flag(true))
+    let aws = auth.aws.clone()
+    defer aws.wipe()
+    let answer = provide { Silent,agent_program.NoHostTools,agent_program.NoRunningTurn,providers.NoCodexServers } {
+        try providers.step(spec,request,catalog,model_http.ProxySettings.none(),mut aws,auth.programs)
+    }
+    let step = match answer {
+        .Ok(s) => s
+        .Err(e) => fail invalid(provider_problem(e,spec,m.model,e.asked_ms()))
+    }
+    if step.message.stop_reason is .Some(.Error) | .Some(.Aborted) { fail invalid("The model refused to answer, or its answer broke off.") }
+    let said: Vec<str> = []
+    for block in step.message.content { if block is .Text { text, .. } { said.push(text.clone()) } }
+    std.text.join(said,"")
+}

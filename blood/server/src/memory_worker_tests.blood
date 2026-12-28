@@ -1,0 +1,78 @@
+namespace server
+
+test "a chat waits once to be learned from, a person's request goes first, and an answer reaches only its client" {
+    let c = Clients {}
+    c.learn(harness.Learning { thread: "a", cwd: "/w" })
+    c.learn(harness.Learning { thread: "a", cwd: "/w" })
+    c.learn(harness.Learning { thread: "b", cwd: "/w" })
+    assert c.memory.len() == 2
+    let p = protocol.MemoryAdvancedGenerateParams { cwd: .None, thread_id: "c" }
+    c.memory.push(.Asked(MemoryAsk { to: "me", id: .Text("1"), request: .MemoryAdvancedGenerate(p) }))
+    assert c.next_memory() is .Some(.Asked(ask)) && ask.to == "me"
+    assert c.next_memory() is .Some(.Turn(work)) && work.thread == "a"
+    let before = c.generation
+    c.answer_late("me","mine")
+    c.answer_late("you","yours")
+    assert c.generation > before && c.answers_for("").is_empty()
+    assert c.answers_for("me") == ["mine"] && c.answers_for("me").is_empty() && c.answers_for("you") == ["yours"]
+    for i in 0..100 { c.answer_late("gone","$i") }
+    assert c.answers.len() == MOST_MEMORY_WORK
+}
+
+test "a model learns from a finished turn, and again when the person asks, without holding up the socket" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-runs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        home.memory = .Automatic
+        harness.check(home)?
+        let thread = parent_for_agents(home)?
+        let raw = std.json.Value.parse(r#"{"config":{"advancedMemory":true}}"#)?
+        let .Ok(change) = try client_request("cowork/session/defaults/apply",.Some(raw)) else { assert false; return }
+        let _ = harness.route(home,change)?
+        let listener = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move listener)
+        let port = listener.port
+        home.endpoint = .Some("http://127.0.0.1:${port}/v1")
+        let clients = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move clients)
+        let job = person_says(home,thread,"I like short answers")?
+        put_live(clients,job)
+        begin_user_turn(home,clients,job,"")
+        let settings = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
+        let peer = Peer { ready: true, agent_owner: "window" }
+        let request = protocol.Request.MemoryAdvancedGenerate(protocol.MemoryAdvancedGenerateParams { cwd: .None, thread_id: thread.clone() })
+        let late: Vec<str> = []
+        let waited = true
+        let phone: Vec<str> = []
+        let asked = provide { RuntimeResources(settings),tool_core.NoHost, sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
+            provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}) } {
+                provide { providers.KeptCodexServers, tools.NoWorkflow,
+                    agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    scope {
+                        let model = fork { [serve_model_fixture(listener) ?? "", serve_model_fixture(listener) ?? "", serve_model_fixture(listener) ?? "", serve_model_fixture(listener) ?? ""] }
+                        let workers = fork { agent_workers(home,clients) }
+                        let until = std.sys.Clock.now()+20_000_000_000
+                        while std.sys.Clock.now() < until && !clients.with_mutex({ mut c => c.live.is_empty() }) { if !nap(10) { break } }
+                        waited = !((try ask_for_memory(clients,peer,.Text("make"),request)) is .Ok(now) && now.is_empty())
+                        while std.sys.Clock.now() < until && late.is_empty() {
+                            late = clients.with_mutex { mut c => c.answers_for("window") }
+                            if !nap(10) { break }
+                        }
+                        // A phone has no socket for a late answer.
+                        phone = (try ask_for_memory(clients,Peer { ready: true, http: true },.Text("phone"),request)).ok() ?? []
+                        workers.cancel()
+                        model.join_ok()
+                    }
+                }
+            }
+        }
+        assert !waited && asked.len() == 4 && asked[0].contains("I like short answers")
+        for body in asked[1..] { assert body.contains("[user] I like short answers") && body.contains("return NONE") }
+        assert !asked[1].contains("Already remembered") && asked[2].contains("Already remembered") && asked[2].contains("1. Offline result")
+        assert late.len() == 1 && late[0].contains(r#""id":"make""#) && late[0].contains("Offline result")
+        assert phone.len() == 1 && phone[0].contains(r#""id":"phone""#) && phone[0].contains("Offline result")
+        let list = harness.manage(home,.MemoryAdvancedList(protocol.CwdParams { cwd: .None }))?
+        assert list is .Some(.MemoryAdvancedList(all)) && all.event.memories.len() == 1 && all.event.memories[0].body == "Offline result"
+    }
+}

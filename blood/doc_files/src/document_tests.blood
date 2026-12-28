@@ -500,3 +500,28 @@ test "the address of a link in a field" {
     for code in ["", "PAGE", "HYPERLINK", "HYPERLINKS \"a\"", r#"HYPERLINK \l"#, r#"HYPERLINK """#, r#"HYPERLINK \o "tip""#] { assert link_in(code) == "none" }
     assert link_in("HYPERLINK \"open") == "open"
 }
+
+fn shapes_of(drawing: str) -> Vec<Shape> fails { Error, office_files.Error } {
+    let d = open_body("<w:p><w:r><w:pict>$drawing</w:pict></w:r></w:p>")?
+    let blocks = d.body_blocks()
+    let .Some(p) = blocks[0].para() else { return [] }
+    let .Some(object) = p.object_of(p.pieces[0]) else { return [] }
+    object.shapes.clone()
+}
+
+test "older drawings can have groups of shapes and lines" {
+    let line = "<v:line style=\"flip:y\" from=\"100,0\" to=\"200,40\" strokecolor=\"red\" strokeweight=\"3pt\"/>"
+    let text = "<v:shape type=\"#_x0000_t202\" style=\"left:300;top:20;width:100;height:20\"><v:textbox inset=\"1pt,,2pt\"><w:txbxContent><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape>"
+    let inner = "<v:group style=\"left:400;top:0;width:100;height:100\" coordorigin=\"10,10\" coordsize=\"10,10\"><v:oval style=\"left:15;top:10;width:5;height:5\"/></v:group>"
+    let hidden = "<v:rect style=\"visibility:hidden;left:0;top:0;width:9;height:9\"/><v:shape type=\"#_x0000_t75\" style=\"width:500;height:100\"/>"
+    let all = shapes_of("<v:group style=\"width:250pt;height:50pt\" coordorigin=\"100,0\" coordsize=\"500,100\">$hidden$line$text$inner</v:group>")?
+    assert all.len() == 3
+    assert all[0].area == drawing.Rect.new(0.0, 0.0, 50.0, 20.0) && all[0].is_flipped_v && !all[0].is_flipped_h
+    assert all[0].line == .Some(Line { color: drawing.Color.rgb(255, 0, 0), width: 3.0 }) && all[0].fill.is_none()
+    assert all[1].area == drawing.Rect.new(100.0, 10.0, 50.0, 10.0) && all[1].text.len() == 1
+    assert all[1].insets == Sides { top: 3.6, left: 1.0, bottom: 3.6, right: 2.0 }
+    assert all[2].area == drawing.Rect.new(175.0, 0.0, 25.0, 25.0) && all[2].kind == .Preset("ellipse")
+    // A line of its own has its size in its ends.
+    let own = shapes_of("<v:line from=\"30pt,5pt\" to=\"10pt,5pt\"/>")?
+    assert own.len() == 1 && own[0].area == drawing.Rect.new(0.0, 0.0, 20.0, 0.0) && own[0].is_flipped_h
+}

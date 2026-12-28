@@ -20,6 +20,8 @@
 /// - Numbers are `f64`. Rust has `f32`, so a place can differ by about a millionth of its size.
 /// - Fills with pictures name the part and say how it is cropped and colored. The one who draws decodes it. A picture that
 ///   isn't in the file counts as missing here, and not later.
+/// - When a theme has no font for text in East Asia, its font for the script of the text's language counts. Rust always takes
+///   the one for Japanese.
 /// - A picture in the fill of a layout or master is found by the relations of that layout or master. Rust asks the slide.
 /// - Table styles come from the part that the presentation names, or `ppt/tableStyles.xml`, as they were when it was
 ///   opened. Rust takes any part whose name ends so.
@@ -37,5 +39,7 @@
 /// - [[Deck.fonts]] names the fonts in the file. Rust ignores them.
 /// - [[Deck.guard]] says what the author of a deck wants: a password for changing it, and whether it's final.
 ///   [[WritePassword.fits]] checks a password.
+/// - An embedded object from PowerPoint 2007 has its picture in an older drawing (VML), and a diagram whose drawing is empty
+///   shows as a list. Rust draws neither.
 /// - A picture that [[OWN_PICTURE]] marks stands in for a chart of a newer kind, so the chart itself counts.
 namespace slide_files

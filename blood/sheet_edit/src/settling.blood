@@ -20,6 +20,19 @@ fn Editor.sync_tables(mut e: Editor) fails { Error } {
     e.synced = e.touched.len()
 }
 
+/// Puts the names of columns into header cells that are empty, in the tables that a change of rows or columns moves. Some
+/// programs leave these cells empty, and Excel shows the names all the same.
+fn Editor.fill_headers(mut e: Editor, sheet: u64, shift: Slide) fails { Error } {
+    for table in e.tables(sheet)? {
+        if table.header_rows == 0 || shift.area(table.area) == .Some(table.area) { continue }
+        for i in 0..std.num.min(table.columns.len(), table.area.cols().to_u64()) {
+            let col = table.area.left + i.to_u32()
+            if sheet_model.trim(table.columns[i]).is_empty() || !(e.content_of(sheet, table.area.top, col, .Formula)? is .Empty) { continue }
+            e.set_cell(sheet, table.area.top, col, .Value(.Text(table.columns[i].clone())))?
+        }
+    }
+}
+
 fn Editor.sync_table(mut e: Editor, sheet: u64, table: TableFile) fails { Error } {
     let names: Vec<str> = []
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
@@ -37,7 +50,9 @@ fn Editor.sync_table(mut e: Editor, sheet: u64, table: TableFile) fails { Error 
             if (value is .Number(_)) || (value is .Bool(_)) { e.set_cell(sheet, top, col, .Value(.Text(name.clone())))? }
         }
         let place = e.name_of(sheet, sheet_model.Area.cell(top, col))
-        if sheet_model.trim(name).is_empty() { fail error("$place is a header of table \"${table.name}\" and needs plain text.") }
+        // Queries make tables where a name is only a space.
+        let is_as_before = !name.is_empty() && table.columns.get_cloned((col - table.area.left).to_u64()) == .Some(name.clone())
+        if sheet_model.trim(name).is_empty() && !is_as_before { fail error("$place is a header of table \"${table.name}\" and needs plain text.") }
         if !seen.insert(std.text.lower(name)) {
             fail error("$place repeats the header \"$name\". The columns of table \"${table.name}\" need different names.")
         }

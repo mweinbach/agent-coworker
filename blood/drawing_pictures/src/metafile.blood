@@ -76,6 +76,8 @@ struct LogFont {
     family: str = "Arial"
     /// In units of the file. Negative for the size of the letters, positive for the height of a line.
     height: f64 = -12.0
+    /// How wide a letter is on average. 0 for the usual width at this height.
+    width: f64 = 0.0
     emphasis: drawing_fonts.Emphasis = drawing_fonts.Emphasis {}
     underline: bool = false
     strike: bool = false
@@ -114,6 +116,7 @@ fn LogFont.read(data: [u8], width: Width) -> Option<LogFont> {
     .Some(LogFont {
         family
         height: numbers.0
+        width: std.f64.abs(if width == .Long { le_i32(data, 4)? } else { le_i16(data, 2)? })
         angle: numbers.1 / 10.0
         emphasis: drawing_fonts.Emphasis { bold: numbers.2 >= 600.0, italic: byte_at(data, flags)? != 0 }
         underline: byte_at(data, flags + 1)? != 0
@@ -163,6 +166,8 @@ struct Player {
     to_page: drawing.Transform
     /// Pixels of the device in a millimeter.
     per_mm: drawing.Point
+    /// The least width of a line, in points.
+    hairline: f64 = 0.0
     state: State = State { pen: Pen.new(drawing.BLACK, 0, 0.0) }
     saved: Vec<State> = []
     objects: std.BTreeMap<u64, Object> = std.BTreeMap.new<u64, Object>()
@@ -360,7 +365,7 @@ fn Player.stroke(p: Player) -> Option<drawing.Stroke> {
     let color = pen.color?
     let t = p.transform()
     let scale = std.f64.sqrt(std.f64.abs(t.sx * t.sy - t.kx * t.ky))
-    let width = std.f64.max(std.f64.max(pen.width * scale, scales(p.to_page).x), 0.25)
+    let width = std.f64.max(std.f64.max(pen.width * scale, if p.hairline > 0.0 { p.hairline } else { scales(p.to_page).x }), 0.25)
     let dash: Vec<f64> = []
     for d in pen.dash { dash.push(d * std.f64.max(width, 0.75)) }
     .Some(drawing.Stroke { color, width, dash, cap: pen.cap, join: pen.join })
@@ -699,12 +704,41 @@ fn Player.text_of_glyphs(mut p: Player, glyphs: [u32], named: str, emphasis: dra
     out
 }
 
+/// How wide the letters of a font are on average, for a size of 1. That is what the width of a font in a metafile is about.
+fn average_width(font: drawing_fonts.Font) -> f64 {
+    let table = font.table("OS/2") ?? []
+    let units = if table.len >= 4 { table[2].to_f64() * 256.0 + table[3].to_f64() } else { 0.0 }
+    if units > 0.0 && units < 30000.0 { units / std.f64.max(font.units_per_em.to_f64(), 1.0) } else { 0.45 }
+}
+
+/// How wide a file says that a text is, with the spaces at its end and without them.
+@derive(Copy)
+struct Advance { whole: f64, letters: f64 }
+
+/// Nothing when the file says nothing useful. `steps` has the width of each character.
+fn advance_of(steps: [f64], text: str) -> Option<Advance> {
+    let spaces: u64 = 0
+    while spaces < text.len() && text.byte(text.len() - 1 - spaces) == ' ' { spaces += 1 }
+    let (whole, letters): (f64, f64) = (0.0, 0.0)
+    for i in 0..steps.len {
+        whole += steps[i]
+        if i + spaces < steps.len { letters += steps[i] }
+    }
+    if whole > 0.0 && letters > 0.0 { .Some(Advance { whole, letters }) } else { .None }
+}
+
+fn is_one_sign(text: str) -> bool {
+    let count: u64 = 0
+    for c in text.chars() { if c != ' ' { count += 1 } }
+    count == 1
+}
+
 /// Draws one line of text. `advance` is how wide the file says it is.
-fn Player.text(mut p: Player, text: str, at: drawing.Point, advance: Option<f64>, mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) needs { drawing_fonts.FontFiles } {
+fn Player.text(mut p: Player, text: str, at: drawing.Point, advance: Option<Advance>, mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) needs { drawing_fonts.FontFiles } {
     if text.trim_view().is_empty() || p.recording.is_some() || p.state.hidden { return }
     let t = p.transform()
     let font: view LogFont = p.state.font
-    let (family, height, angle) = (font.family.clone(), font.height, font.angle)
+    let (family, height, angle, wanted) = (font.family.clone(), font.height, font.angle, font.width)
     let size = std.f64.abs(height) * std.f64.sqrt(t.kx * t.kx + t.sy * t.sy)
     if height > 0.0 {
         let face = fonts.book.face(family, font.emphasis)
@@ -722,8 +756,12 @@ fn Player.text(mut p: Player, text: str, at: drawing.Point, advance: Option<f64>
     // The widths of the file count more than those of a font that stands in.
     let natural = std.f64.max(width, 0.01)
     let across = std.f64.sqrt(t.sx * t.sx + t.ky * t.ky)
-    let stretch = if advance is .Some(a) { a * across / natural } else { 1.0 }
+    let stretch = if advance is .Some(a) { a.letters * across / natural } else if wanted > 0.0 {
+        wanted * across / std.f64.max(average_width(fonts.book.font(fonts.book.face(font.family, font.emphasis))) * size, 0.01)
+    } else { 1.0 }
     if !(stretch >= 0.4 && stretch <= 2.5) { stretch = 1.0 }
+    // A lone sign, such as a bullet from another font, keeps its shape.
+    if stretch > 1.0 && advance.is_some() && is_one_sign(text) { stretch = 1.0 }
     let align = p.state.align
     let x = match align & 6 { 2 => 0.0 - natural, 6 => natural / -2.0, _ => 0.0 }
     let y = match align & 24 { 24 => 0.0 - baseline, 8 => 0.0 - line_height, _ => 0.0 }
@@ -735,7 +773,7 @@ fn Player.text(mut p: Player, text: str, at: drawing.Point, advance: Option<f64>
     let turned = if t.sx < 0.0 && t.ky == 0.0 { 0.0 } else { std.f64.atan2(t.ky, t.sx) * 180.0 / std.f64.PI }
     let transform = drawing.Transform.scale(stretch, 1.0).then(drawing.Transform.rotate(turned - angle)).then(drawing.Transform.translate(place.x, place.y))
     p.push(mut pictures, .Group(drawing.GroupOp { transform, ops }))
-    if align & 1 != 0 && across > 0.0 { p.state.position.x += natural * stretch / across }
+    if align & 1 != 0 && across > 0.0 { p.state.position.x += if advance is .Some(a) { a.whole } else { natural * stretch / across } }
 }
 
 fn Player.finish(mut p: Player, width: f64, height: f64, mut pictures: drawing.Pictures) -> drawing.Page fails { Error } {

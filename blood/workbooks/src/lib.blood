@@ -41,7 +41,8 @@
 /// - A PDF of some pages draws only those, and it knows the number of all pages in a workbook with more than 2,000.
 /// - A file that is saved in its own format without a change comes back as it is.
 /// - Formulas that have no value in the file, as scripts write them, are calculated when it is opened, and a changed file is saved
-///   with those values. Rust shows empty cells.
+///   with those values. Rust shows empty cells. The same goes for a workbook where every formula has the value 0, as QuickBooks
+///   exports its reports, where Rust shows the zeros.
 /// - A text file that is too large to be read whole can't be saved as another text file, as the rest would be missing.
 /// - A text of a text file that is longer than a cell can hold is cut in a new .xlsx, with a note. Excel repairs a workbook with
 ///   longer ones, which is what Rust writes.

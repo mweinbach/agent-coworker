@@ -27,6 +27,8 @@
 ///   with the same letters. In Rust it is the other way round.
 /// - In a workbook that calculates with what it displays, typed numbers and those that get another number format lose the digits
 ///   that aren't shown, for good, as Excel does it. The step of the format says so. No operation turns this on or off.
+/// - A table whose header cells are empty, or only a space, as some programs and queries leave them, can move. The empty cells get the
+///   names of their columns. Rust refuses to move it.
 /// - Operations keep to protected sheets and to a protected list of sheets, and say what the author allows. In Rust they change
 ///   everything. A range with its own password stays closed, as only Excel can ask for that password.
 /// - `calculation` sets how formulas in circles are calculated, and `change_table` can take the names of the columns out of the sheet and

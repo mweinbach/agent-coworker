@@ -27,11 +27,11 @@ pub struct RunStyle {
 /// `scale` is [[BodyProps.font_scale]].
 pub fn RunProps.style(p: RunProps, scheme: Scheme, scale: f64) -> RunStyle {
     let latin: view str = scheme.theme.font(p.latin)
-    let east_asian: view str = scheme.theme.font(p.east_asian)
+    let east_asian = scheme.theme.east_asian_font(p.east_asian, p.language)
     let size = p.size * scale
     RunStyle {
         family: if latin.is_empty() { "Arial" } else { latin.to_owned() },
-        east_asian_family: if east_asian.is_empty() { .None } else { .Some(east_asian.to_owned()) },
+        east_asian_family: if east_asian.is_empty() { .None } else { .Some(east_asian) },
         size: if p.baseline == 0.0 { size } else { size * 2.0 / 3.0 },
         bold: p.bold, italic: p.italic, underline: p.underline, strike: p.strike,
         color: p.color ?? scheme.named("tx1") ?? drawing.BLACK,

@@ -752,3 +752,25 @@ test "a workbook that calculates with what it displays takes digits away" {
     let again = e.reopened([])?
     assert again.book.as_displayed && again.book.sheets[0].value(1, 0) == .Number(3.1) && again.book.sheets[0].value(0, 2) == .Number(8.8)
 }
+
+test "tables without texts in their headers can move" {
+    // Some programs leave the cells empty, and queries name a column with a space.
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"set","range":"S!A1","values":[["Kind","Size"],["a",1],["b",2]]},{"op":"add_table","range":"S!A1:B3","name":"T"}"#)?
+    let sheet = e.part("xl/worksheets/sheet1.xml")?
+    let cell = sheet[sheet.find("<c r=\"B1\"")?..]
+    let whole = cell[..cell.find("</c>")? + 4].clone()
+    let table = ""
+    for name in e.part_list()? { if name.contains("tables/") { table = name.clone() } }
+    let again = e.reopened([
+        Swap { part: "xl/worksheets/sheet1.xml", old: whole, new: "" }
+        Swap { part: "xl/sharedStrings.xml", old: "<t>Kind</t>", new: "<t xml:space=\"preserve\"> </t>" }
+        Swap { part: table, old: "name=\"Kind\"", new: "name=\" \"" }
+    ])?
+    let _ = again.does(r#"{"op":"insert_rows","sheet":"S","at":1},{"op":"insert_columns","sheet":"S","at":"A"}"#)?
+    assert "${again.book.sheets[0].tables[0].area}" == "B2:C4"
+    assert std.text.join(again.book.sheets[0].tables[0].columns, "|") == " |Size"
+    assert again.row("S", "B2:C2") == " |Size"
+    // Nobody can empty one, though.
+    assert again.failure(r#"{"op":"set","range":"S!C2","value":null}"#).contains("needs plain text")
+}

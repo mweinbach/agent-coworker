@@ -154,6 +154,7 @@ fn Editor.change_structure(
 fn Editor.slide(mut e: Editor, sheet: u64, shift: Slide, own: Option<str>) fails { Error } {
     e.sync_tables()?
     e.check_shift(sheet, shift, own)?
+    e.fill_headers(sheet, shift)?
     let gone: Vec<PivotPart> = []
     for pivot in e.pivots(sheet)? { if shift.area(pivot.frame.whole()).is_none() { gone.push(pivot.clone()) } }
     let _ = e.delete_pivots(sheet, gone)?

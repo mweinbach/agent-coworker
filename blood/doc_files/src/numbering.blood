@@ -208,6 +208,8 @@ pub fn format_number(value: i64, format: str) -> str {
         "lowerLetter" => std.text.ascii_lower_str(letters(value))
         "decimalZero" => if value >= 0 && value < 10 { "0$value" } else { "$value" }
         "ordinal" => "$value${ordinal_ending(value)}"
+        "cardinalText" => as_sentence(number_words(value, false))
+        "ordinalText" => as_sentence(number_words(value, true))
         "numberInDash" => "- $value -"
         "none" => ""
         "bullet" => "\u{2022}"
@@ -224,6 +226,72 @@ fn ordinal_ending(value: i64) -> str {
     let teens = value % 100
     if teens >= 11 && teens <= 13 { return "th" }
     match value % 10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" }
+}
+
+fn as_sentence(words: str) -> str { "${std.text.upper(words[0..1])}${words[1..]}" }
+
+/// A number and its place in an order, such as `three` and `third`.
+struct NumberWord { cardinal: str, ordinal: str }
+
+fn word(cardinal: str, ordinal: str) -> NumberWord { NumberWord { cardinal: cardinal.clone(), ordinal: ordinal.clone() } }
+
+fn small_number(value: u64) -> NumberWord {
+    match value {
+        0 => word("zero", "zeroth")
+        1 => word("one", "first")
+        2 => word("two", "second")
+        3 => word("three", "third")
+        4 => word("four", "fourth")
+        5 => word("five", "fifth")
+        6 => word("six", "sixth")
+        7 => word("seven", "seventh")
+        8 => word("eight", "eighth")
+        9 => word("nine", "ninth")
+        10 => word("ten", "tenth")
+        11 => word("eleven", "eleventh")
+        12 => word("twelve", "twelfth")
+        13 => word("thirteen", "thirteenth")
+        14 => word("fourteen", "fourteenth")
+        15 => word("fifteen", "fifteenth")
+        16 => word("sixteen", "sixteenth")
+        17 => word("seventeen", "seventeenth")
+        18 => word("eighteen", "eighteenth")
+        _ => word("nineteen", "nineteenth")
+    }
+}
+
+fn number_of_tens(tens: u64) -> str {
+    match tens { 2 => "twent", 3 => "thirt", 4 => "fort", 5 => "fift", 6 => "sixt", 7 => "sevent", 8 => "eight", _ => "ninet" }
+}
+
+/// A number in English words, as Word writes it: `one hundred twenty-one`, or `one hundred twenty-first`.
+fn number_words(value: i64, is_ordinal: bool) -> str {
+    if value < 0 || value > 999999 { return if is_ordinal { "$value${ordinal_ending(value)}" } else { "$value" } }
+    let left = value.to_u64()
+    let out = ""
+    for (size, name) in [(1000u64, "thousand"), (100, "hundred")] {
+        if left < size { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push("${number_words((left / size).to_i64(), false)} $name")
+        left = left % size
+        if left == 0 {
+            if is_ordinal { out.push("th") }
+            return out
+        }
+    }
+    if !out.is_empty() { out.push(" ") }
+    if left >= 20 {
+        out.push(number_of_tens(left / 10))
+        left = left % 10
+        if left == 0 {
+            out.push(if is_ordinal { "ieth" } else { "y" })
+            return out
+        }
+        out.push("y-")
+    }
+    let last = small_number(left)
+    out.push(if is_ordinal { last.ordinal } else { last.cardinal })
+    out
 }
 
 struct RomanDigit { amount: i64, text: str }

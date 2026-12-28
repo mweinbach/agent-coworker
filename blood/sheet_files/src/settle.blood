@@ -55,8 +55,27 @@ fn list_length(x: office_files.Xml, list: str, item: str) -> u64 {
     match x.child(x.root(), list) { .Some(parent) => x.all(parent, item).len(), .None => 0 }
 }
 
+/// Puts the version for all programs in the place of fonts, borders and others that a program wrote in several versions
+/// (`mc:AlternateContent`), as Hancom Office does. Cells name them by their place in the list, so each has to be one entry.
+fn use_fallbacks(mut x: office_files.Xml) {
+    for list in x.elements(x.root()) {
+        for own in x.elements(list) {
+            if x.local(own) != "AlternateContent" { continue }
+            let fallback: Option<office_files.NodeId> = .None
+            for branch in x.elements(own) { if x.local(branch) == "Fallback" { fallback = .Some(branch) } }
+            let .Some(branch) = fallback else { continue }
+            for e in x.elements(branch) {
+                x.detach(e)
+                x.insert_before(own, e)
+            }
+            x.detach(own)
+        }
+    }
+}
+
 /// Makes the formats of a file use the first font, fill, border or number format where they name one that isn't there.
 fn settle_formats(mut x: office_files.Xml) {
+    use_fallbacks(mut x)
     let codes: std.BTreeMap<u64, bool> = std.BTreeMap.new()
     if x.child(x.root(), "numFmts") is .Some(parent) {
         for e in x.all(parent, "numFmt") { if x.whole(e, "numFmtId") is .Some(id) { codes.insert(id, true) } }

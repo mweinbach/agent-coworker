@@ -20,6 +20,10 @@
 ///   while one part is unpacked.
 /// - Archives where two names are the same are refused, also when only their case differs, and so are entries that overlap.
 ///   Rust takes the last of two equal names. Names in UTF-8 are read as such, also without the mark for it.
+/// - An entry whose folders are separated by `\` counts as one with `/`, and is written so. Rust refuses the file.
+/// - A new list of relations gets a type when the file names the types of its lists one by one. In Rust it has none, and
+///   PowerPoint calls the file damaged.
+/// - `<br>` without an end is read in `.vml` parts, as Excel writes it.
 /// - Pictures and other parts without XML don't count for the limits when a file is opened, however well they pack. Reading
 ///   one has the limit [[MAX_MEDIA_PART]]. Rust refuses the whole file.
 /// - An archive or package lists no folders, but they count for the limit.

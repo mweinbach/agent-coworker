@@ -141,6 +141,7 @@ fn State.send(mut s: State) {
         s.error = "Choose up to eight files from this workspace."
         return
     }
+    if s.saves_open_file() { return }
     s.screen = .Chat
     let (text,files,refs) = (s.draft_text(),s.attachments.clone(),s.references.clone())
     s.send_out(text,files,refs)

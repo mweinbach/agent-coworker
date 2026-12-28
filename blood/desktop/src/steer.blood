@@ -13,6 +13,7 @@ fn State.can_steer(s: State) -> bool {
 fn State.steer(mut s: State) {
     if !s.can_steer() { return }
     if !s.references.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
+    if s.saves_open_file() { return }
     let text = s.draft_text()
     let refs = s.references.clone()
     if !s.steer_with(text,refs) { return }

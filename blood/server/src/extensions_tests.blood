@@ -125,7 +125,7 @@ test "empty external catalogs stay within the explicit home and report invalid f
 }
 
 test "skill preview, install, check, update and copy share a bounded source snapshot and identity" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("ext-install-skill")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -145,6 +145,14 @@ test "skill preview, install, check, update and copy share a bounded source snap
         assert std.sys.Fs.read_text(config.join(installed.root_dir,"ref/file.txt"))? == "Supporting material"
         let .SkillsInstallationCheckUpdate(first) = ext_reply(home,"skills/installation/checkUpdate",identity)? else { assert false; return }
         assert !first.event.result.can_update && first.event.result.installed_source_hash == first.event.result.latest_source_hash
+        let named = loose.object([("installationId",loose.text(installed.installation_id))])
+        for op in ["checkUpdate","update"] {
+            let may = phone_scope(home,"cowork/skills/installation/$op",named)
+            assert may.project_skill is .Some(skill) && skill.id == installed.installation_id && skill.dir == installed.root_dir
+        }
+        assert phone_scope(home,"cowork/skills/installation/delete",named).project_skill.is_none()
+        assert phone_scope(home,"cowork/skills/installation/update",loose.object([("installationId",loose.text("other"))])).project_skill.is_none()
+        assert phone_scope(home,"cowork/memory/advanced/upsert",named).memory_folder == .Some(harness.memory_folder(home))
         ext_fixture(home.cwd,"samples/garden/SKILL.md",sample_skill("garden","Second version"))?
         let .SkillsInstallationCheckUpdate(second) = ext_reply(home,"skills/installation/checkUpdate",identity)? else { assert false; return }
         assert second.event.result.can_update && second.event.result.installed_source_hash != second.event.result.latest_source_hash

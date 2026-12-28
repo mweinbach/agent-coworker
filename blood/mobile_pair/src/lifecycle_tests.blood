@@ -189,3 +189,9 @@ test "integration response sequence for pairing, reading a thread, changing its 
         assert unauthorized().status == 401
     }
 }
+
+test "a phone's name is short and cannot rearrange the text around it" {
+    assert shown_name(.None).is_none() && shown_name(.Some("\u{202e}\n ")).is_none()
+    assert shown_name(.Some("Max's \u{202e}iPhone\n📱")) == .Some("Max's iPhone📱")
+    assert shown_name(.Some("é".repeat(100_000))) == .Some("é".repeat(80))
+}

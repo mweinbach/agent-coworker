@@ -61,12 +61,12 @@ fn summary(mut db: storage.SessionDb, row: storage.SessionRecord) -> protocol.Th
     }
 }
 
-fn read_back(t: protocol.Thread, turns: Option<Vec<protocol.Turn>>, row: storage.SessionRecord, health: protocol.ReplayHealth, hydrate: bool) -> protocol.Reply {
+fn read_back(t: protocol.Thread, turns: Option<Vec<protocol.Turn>>, row: storage.SessionRecord, health: protocol.ReplayHealth, hydrate: bool, live: Option<protocol.Turn>) -> protocol.Reply {
     let protocol.Thread { id, title, preview, model_provider, model, cwd, created_at, updated_at, message_count,
         last_event_seq, has_pending_ask, has_pending_approval, status, pinned, pinned_at, archived, archived_at, project_id, section_id, unread } = t.clone()
     let thread = protocol.HistoryThread { id, title, preview, model_provider, model, cwd, created_at, updated_at, message_count,
         last_event_seq, has_pending_ask, has_pending_approval, status, pinned, pinned_at, archived, archived_at, project_id, section_id, unread, turns: turns.clone() }
-    let payload = protocol.ThreadReadResult { thread, cowork_snapshot: snapshot(row,last_event_seq),
+    let payload = protocol.ThreadReadResult { thread, cowork_snapshot: snapshot(row,last_event_seq,live),
         journal_tail_seq: if turns.is_some() { .Some(last_event_seq) } else { .None }, replay_health: .Some(health) }
     if hydrate { .ThreadHydrate(payload) } else { .ThreadRead(payload) }
 }

@@ -18,6 +18,8 @@ struct Peer {
     office: OfficeState = OfficeState {},
     agent_owner: str = "",
     http: bool = false,
+    /// Its notices wait in a [[MobileQueue]], which has room for a limited number.
+    phone: bool = false,
     /// How many of the [[FileNews]] it had.
     files: Option<u64> = .None,
 }
@@ -236,7 +238,7 @@ fn serve_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sh
 /// any method-specific notice on this socket. HTTP returns exactly the response object.
 fn local_route(home: harness.Home, typed: protocol.Request, mut peer: Peer, clients: Clients) -> Option<protocol.Reply>
     needs { harness.Disk, tool_files.FileSys, std.os.Libc } fails { protocol.Fault } {
-    if workspace_route(home,typed,clients)? is .Some(v) { return .Some(v.clone()) }
+    if workspace_route(home,typed,clients,peer.phone)? is .Some(v) { return .Some(v.clone()) }
     if office_route(home,typed,mut peer.office)? is .Some(v) { return .Some(v.clone()) }
     if extensions_route(home,typed)? is .Some(v) { return .Some(v.clone()) }
     .None

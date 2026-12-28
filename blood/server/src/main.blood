@@ -97,8 +97,8 @@ fn options(args: [str]) -> Option<Args> {
         if value.trim().is_empty() { return .None }
         match flag {
             "--dir" => parsed.cwd = value.clone()
-            "--bring-from" => { if !std.path.is_abs(value) { return .None }; parsed.bring_from = value.clone() }
-            "--bring-chats" => { if !std.path.is_abs(value) { return .None }; parsed.bring_chats = value.clone() }
+            "--bring-from" => { if !std.path.is_abs_in(std.path.host_flavor(),value) { return .None }; parsed.bring_from = value.clone() }
+            "--bring-chats" => { if !std.path.is_abs_in(std.path.host_flavor(),value) { return .None }; parsed.bring_chats = value.clone() }
             "--host" => parsed.host = browser_bind(value) ?? return .None
             "--mobile-relay" => origin = value.clone()
             "--mobile-relay-name" => tunnel = value.clone()

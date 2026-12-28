@@ -7,8 +7,8 @@ pub const ALLOWED_BASENAME: str = "allowed-providers.json"
 /// The home for someone who chose none. Makes it if it is new.
 pub fn usual_home() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let user = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
-    if !std.path.is_abs(user) { fail problem("This computer doesn't say where your home folder is. Choose a folder with --home.") }
-    let home = std.path.join(user,HOME_BASENAME)
+    if !std.path.is_abs_in(std.path.host_flavor(),user) { fail problem("This computer doesn't say where your home folder is. Choose a folder with --home.") }
+    let home = config.join(user,HOME_BASENAME)
     if !(std.sys.Fs.exists(home) ?? false) {
         std.sys.Fs.create_dir_mode(home,448) catch { _ => fail problem("Can't make the folder $home. Choose another with --home.") }
     }
@@ -37,7 +37,7 @@ pub fn Remembered.read(body: str) -> Remembered {
 }
 
 pub fn is_program_path(path: str) -> bool {
-    path.len() <= 4096 && std.path.is_abs(path) && !path.contains("\u{0}") && !path.contains("\n") && !path.contains("\r")
+    path.len() <= 4096 && std.path.is_abs_in(std.path.host_flavor(),path) && !path.contains("\u{0}") && !path.contains("\n") && !path.contains("\r")
 }
 
 /// The providers with a saved key or credentials in `connections.json`. The user connected them, so they stay allowed.
@@ -59,14 +59,14 @@ priv fn provider(name: str) -> Option<protocol.ProviderId> {
 
 /// What the app would give its server in this home, for a command without choices of its own. Never YOLO mode.
 pub fn Startup.remembered(home: str) -> Startup needs { std.sys.Fs } {
-    let own = Remembered.read(small_file(std.path.join(home,ALLOWED_BASENAME)))
+    let own = Remembered.read(small_file(config.join(home,ALLOWED_BASENAME)))
     let g = Startup { downloads: true, mcp: true }
     g.providers = own.providers.clone()
-    for id in saved_connections(small_file(std.path.join(home,".cowork/auth/connections.json"))) { if !g.providers.contains(id) { g.providers.push(id) } }
+    for id in saved_connections(small_file(config.join(home,".cowork/auth/connections.json"))) { if !g.providers.contains(id) { g.providers.push(id) } }
     for id in g.providers { if !(id is .ClaudeSdk | .Lmstudio | .AntigravityAcp) { g.settings = true } }
     // The server doesn't start with a program that is gone. It then looks for another one.
     for (id,path) in own.programs { if std.sys.Fs.exists(path) ?? false { g.programs.push((id,path.clone())) } }
-    let app = std.json.Value.parse(small_file(std.path.join(home,"desktop-preferences.json"))) ?? .Null
+    let app = std.json.Value.parse(small_file(config.join(home,"desktop-preferences.json"))) ?? .Null
     g.tools = if app.get_view("tools") is .Some(x) { x.as_bool() ?? true } else { true }
     let memory = loose.text_at(loose.member(app,"options") ?? .Null,"memory") ?? ""
     g.memory = .Some(if memory is "off" | "review" { memory } else { "auto" })
@@ -88,16 +88,16 @@ test "a command starts with what the user allowed in the app" {
         let home = tmp.path().clone()
         let fresh = Startup.remembered(home)
         assert fresh.providers.is_empty() && !fresh.settings && fresh.tools && fresh.mcp && fresh.downloads && fresh.memory == .Some("auto") && fresh.valid()
-        let tool = std.path.join(home,"claude")
+        let tool = config.join(home,"claude")
         std.sys.write_text(tool,"")?
-        std.sys.Fs.make_dir_all(std.path.join(home,".cowork/auth"))?
+        std.sys.Fs.make_dir_all(config.join(home,".cowork/auth"))?
         let allowed = loose.object([
             ("providers",loose.list([loose.text("claude-sdk"),loose.text("codex-cli"),loose.text("baseten"),loose.text("nobody")])),
-            ("programs",loose.object([("claude-sdk",loose.text(tool)),("codex-cli",loose.text(std.path.join(home,"gone")))])),
+            ("programs",loose.object([("claude-sdk",loose.text(tool)),("codex-cli",loose.text(config.join(home,"gone")))])),
         ])
-        std.sys.write_text(std.path.join(home,ALLOWED_BASENAME),allowed.encode())?
-        std.sys.write_text(std.path.join(home,".cowork/auth/connections.json"),r#"{"services":{"google":{"mode":"api_key"},"openai":{"mode":"oauth_pending"}}}"#)?
-        std.sys.write_text(std.path.join(home,"desktop-preferences.json"),r#"{"tools":false,"options":{"memory":"review","yolo":true}}"#)?
+        std.sys.write_text(config.join(home,ALLOWED_BASENAME),allowed.encode())?
+        std.sys.write_text(config.join(home,".cowork/auth/connections.json"),r#"{"services":{"google":{"mode":"api_key"},"openai":{"mode":"oauth_pending"}}}"#)?
+        std.sys.write_text(config.join(home,"desktop-preferences.json"),r#"{"tools":false,"options":{"memory":"review","yolo":true}}"#)?
         let g = Startup.remembered(home)
         assert g.providers == [.ClaudeSdk,.CodexCli,.Google] && g.programs == [(.ClaudeSdk,tool)] && g.settings && g.valid()
         assert !g.tools && g.memory == .Some("review")

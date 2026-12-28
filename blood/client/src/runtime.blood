@@ -104,7 +104,7 @@ priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs } fails
     if path != "" { return config.canonicalize(path) }
     let file = if std.os.target() is .Windows { "cowork-server.exe" } else { "cowork-server" }
     if runtime.path != "" {
-        let beside = config.join(std.path.parent(config.canonicalize(runtime.path)) ?? "",file)
+        let beside = config.join(std.path.parent_in(std.path.host_flavor(),config.canonicalize(runtime.path)) ?? "",file)
         if std.sys.Fs.exists(beside) ?? false { return beside }
     }
     let program = runtime.argv0.clone()

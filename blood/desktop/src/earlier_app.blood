@@ -31,17 +31,17 @@ priv const MAX_STATE: u64 = 16_777_216
 /// Whether there is something of another Cowork to bring.
 fn EarlierApp.find(env: std.sys.EnvMap, home: str) -> EarlierApp needs { std.sys.Fs } {
     let user = env.get("HOME") ?? env.get("USERPROFILE") ?? ""
-    if !std.path.is_abs(user) || home == "" { return EarlierApp {} }
-    let folder = std.path.join(user,".cowork")
-    let own = std.path.join(home,".cowork")
+    if !std.path.is_abs_in(std.path.host_flavor(),user) || home == "" { return EarlierApp {} }
+    let folder = config.join(user,".cowork")
+    let own = config.join(home,".cowork")
     if allowed(folder,own) || allowed(own,folder) { return EarlierApp {} }
     let any = false
-    for name in ["sessions.db","sessions","auth/connections.json","config/config.json"] { if std.sys.Fs.exists(std.path.join(folder,name)) ?? false { any = true } }
+    for name in ["sessions.db","sessions","auth/connections.json","config/config.json"] { if std.sys.Fs.exists(config.join(folder,name)) ?? false { any = true } }
     if !any { return EarlierApp {} }
     let state = ""
     if config.system_config_dir(env) is .Some(base) {
         for name in ["Cowork","desktop"] {
-            let path = std.path.join(std.path.join(base,name),"state.json")
+            let path = config.join(config.join(base,name),"state.json")
             if state == "" && (std.sys.Fs.exists(path) ?? false) { state = path }
         }
     }
@@ -211,23 +211,23 @@ test "someone with the Rust app is offered to bring it over, once per click, and
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let user = tmp.path().clone()
-        let home = std.path.join(user,".cowork-blood-desktop")
-        let project = std.path.join(user,"work")
-        for dir in [home.clone(),project.clone(),std.path.join(user,".cowork"),std.path.join(user,"config/Cowork")] { std.sys.Fs.make_dir_all(dir)? }
-        let env = std.sys.EnvMap.from([("HOME",user.clone()),("USERPROFILE",user.clone()),("XDG_CONFIG_HOME",std.path.join(user,"config")),("APPDATA",std.path.join(user,"config"))])?
+        let home = config.join(user,".cowork-blood-desktop")
+        let project = config.join(user,"work")
+        for dir in [home.clone(),project.clone(),config.join(user,".cowork"),config.join(user,"config/Cowork")] { std.sys.Fs.make_dir_all(dir)? }
+        let env = std.sys.EnvMap.from([("HOME",user.clone()),("USERPROFILE",user.clone()),("XDG_CONFIG_HOME",config.join(user,"config")),("APPDATA",config.join(user,"config"))])?
         // An empty folder is no app.
         assert EarlierApp.find(env,home).folder == ""
-        std.sys.write_text(std.path.join(user,".cowork/sessions.db"),"x")?
+        std.sys.write_text(config.join(user,".cowork/sessions.db"),"x")?
         // This app in the home of the user has the same folder.
         assert EarlierApp.find(env,user).folder == ""
         if !(std.os.target() is .MacOs) {
             let there = loose.object([("workspaces",loose.list([loose.object([("id",loose.text("w")),("path",loose.text(project))])])),("desktopSettings",loose.object([("theme",loose.text("light"))]))])
-            std.sys.write_text(std.path.join(user,"config/Cowork/state.json"),there.encode())?
+            std.sys.write_text(config.join(user,"config/Cowork/state.json"),there.encode())?
         }
         let s = State { home: home.clone() }
         s.earlier = EarlierApp.find(env,home)
         s.prepare_project("",false)
-        assert s.screen == .Onboarding && s.earlier.folder == std.path.join(user,".cowork")
+        assert s.screen == .Onboarding && s.earlier.folder == config.join(user,".cowork")
         let scene = ui.Scene.open<Msg>(4096,900.0,800.0)
         let host = ui.FakeShell {}
         let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
@@ -245,8 +245,8 @@ test "someone with the Rust app is offered to bring it over, once per click, and
         let order = s.take_bring() ?? fail NotFound {}
         assert order.from == s.earlier.folder && order.chats == s.root && s.take_bring().is_none()
         s.reconnect = false
-        std.sys.Fs.make_dir_all(std.path.join(home,".cowork/auth"))?
-        std.sys.write_text(std.path.join(home,".cowork/auth/connections.json"),r#"{"services":{"google":{"mode":"api_key","apiKey":"made-up"}}}"#)?
+        std.sys.Fs.make_dir_all(config.join(home,".cowork/auth"))?
+        std.sys.write_text(config.join(home,".cowork/auth/connections.json"),r#"{"services":{"google":{"mode":"api_key","apiKey":"made-up"}}}"#)?
         s.brought_over(std.json.Value.parse(r#"{"type":"brought_over","chats":3,"known":0,"failed":1,"items":2,"keys":["google"],"signIn":["codex-cli","notion"],"problems":[]}"#)?)
         assert s.earlier.stage == .Done && s.reconnect && s.setup_models.grants.providers == [.Google]
         assert s.earlier.summary.starts_with("Brought over 3 chats") && s.earlier.summary.ends_with("your access to Google and your settings and skills.")

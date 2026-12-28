@@ -63,13 +63,13 @@ test "a model learns from a finished turn, and again when the person asks, witho
                         while std.sys.Clock.now() < until && !clients.with_mutex({ mut c => c.live.is_empty() }) { if !nap(10) { break } }
                         // Asked too early, the person's request would do the turn's work as well.
                         while std.sys.Clock.now() < until && !has_note(home) { if !nap(10) { break } }
-                        waited = !((try ask_for_memory(clients,peer,.Text("make"),request)) is .Ok(now) && now.is_empty())
+                        waited = !((try ask_worker(clients,peer,.Text("make"),request)) is .Ok(now) && now.is_empty())
                         while std.sys.Clock.now() < until && late.is_empty() {
                             late = clients.with_mutex { mut c => c.answers_for("window") }
                             if !nap(10) { break }
                         }
                         // A phone has no socket for a late answer.
-                        phone = (try ask_for_memory(clients,Peer { ready: true, http: true },.Text("phone"),request)).ok() ?? []
+                        phone = (try ask_worker(clients,Peer { ready: true, http: true },.Text("phone"),request)).ok() ?? []
                         workers.cancel()
                         model.join_ok()
                     }

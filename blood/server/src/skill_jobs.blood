@@ -1,0 +1,247 @@
+/// What is remembered about skills to improve: how they were used, what came of it, and the originals. The file and its
+/// rules are those of Rust, in `skill-improvement/state.json` of Cowork's home. Every project shares it, also while
+/// several servers run. See `skill_runs.blood`.
+namespace server
+
+/// A skill rests this long after its last use, so that one run sees all of a piece of work.
+const SKILL_REST_MS: i64 = 900_000
+/// A run that failed keeps what it was about, and another one tries later.
+const SKILL_RETRY_MS: i64 = 86_400_000
+const MOST_SKILL_USES: u64 = 25
+const MOST_SKILL_TALKS: u64 = 8
+priv const MOST_SKILL_RUNS: u64 = 50
+priv const MOST_SKILL_STATE: u64 = 16_777_216
+
+@derive(wire.Json)
+@wire.Json(open)
+struct SkillUse {
+    skill_name: str,
+    kind: protocol.PendingJobKind,
+    source: protocol.PendingJobSource,
+    turn_id: str,
+    used_at: str,
+    @wire.Json(optional) skill_path: Option<str> = .None,
+    @wire.Json(optional) skill_source: Option<protocol.SkillScope> = .None,
+    session_id: str,
+    working_directory: str,
+}
+
+/// What was said in one turn.
+@derive(wire.Json)
+@wire.Json(open)
+struct SkillTalk {
+    session_id: str,
+    turn_id: str,
+    working_directory: str,
+    message_start_index: u64,
+    message_end_index: u64,
+    transcript: str,
+    /// What the chat ran on.
+    @wire.Json(optional) provider: Option<protocol.ProviderId> = .None,
+    @wire.Json(optional) model: Option<str> = .None,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+struct SkillJob {
+    skill_name: str,
+    /// Only a project's own skill has one.
+    @wire.Json(optional) working_directory: Option<str> = .None,
+    run_at: str,
+    last_usage_at: str,
+    usage_events: Vec<SkillUse>,
+    transcripts: Vec<SkillTalk> = [],
+    @wire.Json(optional) status: Option<protocol.PendingJobStatus> = .None,
+    @wire.Json(optional) started_at: Option<str> = .None,
+    updated_at: str,
+}
+
+@derive(wire.Json)
+struct SkillState {
+    version: u64 = 1,
+    pending_jobs: Map<str,SkillJob> = Map.new(),
+    run_history: Vec<protocol.RunHistory> = [],
+    backups: Map<str,protocol.SkillBackup> = Map.new(),
+}
+
+enum SkillPick { Due, Named(str), All }
+
+fn at_iso(ms: i64) -> str { config.iso_millis(std.time.Timestamp { ns: ms*1_000_000 }) }
+
+/// 0 for a time that can't be read, so that its job is due.
+fn ms_of(iso: str) -> i64 {
+    let .Ok(t) = try std.time.parse_rfc3339(iso) else { return 0 }
+    t.ns.div_floor(1_000_000)
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.div_floor(1_000_000) }
+
+fn skill_dir(home: harness.Home) -> str { config.join(home.root,"skill-improvement") }
+fn skill_originals(home: harness.Home) -> str { config.join(skill_dir(home),"originals") }
+fn skill_state_path(home: harness.Home) -> str { config.join(skill_dir(home),"state.json") }
+
+fn SkillJob.key(j: SkillJob) -> str { if j.working_directory is .Some(cwd) { "${j.skill_name}@@${cwd}" } else { j.skill_name.clone() } }
+
+priv fn SkillJob.trim(mut j: SkillJob) {
+    while j.usage_events.len() > MOST_SKILL_USES { let _ = j.usage_events.try_remove(0) }
+    while j.transcripts.len() > MOST_SKILL_TALKS { let _ = j.transcripts.try_remove(0) }
+}
+
+/// Another use of a skill. While a run is under way it waits for the next one.
+fn SkillState.add(mut s: SkillState, u: SkillUse, talk: SkillTalk, now: i64) {
+    let cwd: Option<str> = if u.skill_source is .Some(.Project) { .Some(u.working_directory.clone()) } else { .None }
+    let fresh = SkillJob { skill_name: u.skill_name.clone(), working_directory: cwd, run_at: "", last_usage_at: "", usage_events: [], updated_at: "" }
+    let key = fresh.key()
+    let job = s.pending_jobs.remove(key) ?? fresh
+    let run_at = at_iso(ms_of(u.used_at)+SKILL_REST_MS)
+    if ms_of(run_at) > ms_of(job.run_at) { job.run_at = run_at }
+    if ms_of(u.used_at) > ms_of(job.last_usage_at) { job.last_usage_at = u.used_at.clone() }
+    if !job.usage_events.any({ o => o.turn_id == u.turn_id && o.session_id == u.session_id && o.source == u.source }) { job.usage_events.push(u.clone()) }
+    if !job.transcripts.any({ t => t.session_id == talk.session_id && t.turn_id == talk.turn_id }) { job.transcripts.push(talk.clone()) }
+    job.updated_at = at_iso(now)
+    if !(job.status is .Some(.Running)) {
+        job.status = .Some(.Pending)
+        job.trim()
+    }
+    s.pending_jobs.insert(key,job)
+}
+
+/// Only whoever holds the lock for runs calls this. So a run that is still marked was cut off.
+fn SkillState.recover(mut s: SkillState) {
+    for key in s.pending_jobs.keys_view().to_vec() {
+        let .Some(job) = s.pending_jobs.lookup(key) else { continue }
+        if job.status is .Some(.Running) {
+            job.status = .Some(.Pending)
+            job.started_at = .None
+            job.trim()
+            s.pending_jobs.insert(key.clone(),job)
+        }
+    }
+}
+
+/// The next job for this project, marked as running. `done` has the keys to leave out.
+fn SkillState.claim(mut s: SkillState, cwd: str, pick: SkillPick, now: i64, done: Vec<str>) -> Option<(str,SkillJob)> {
+    let best: Option<(str,i64)> = .None
+    for key in s.pending_jobs.keys_view().to_vec() {
+        let .Some(job) = s.pending_jobs.lookup(key) else { continue }
+        if done.contains(key) || job.status is .Some(.Running) || job.working_directory is .Some(own) && own != cwd { continue }
+        let rank = ms_of(job.run_at)
+        match pick {
+            .Due => if rank > now { continue }
+            .Named(name) => {
+                if job.skill_name != name { continue }
+                // The project's own skill is the one in use.
+                rank = if job.working_directory.is_some() { 0 } else { 1 }
+            }
+            .All => {}
+        }
+        if best is .None || best is .Some((_,b)) && rank < b { best = .Some((key.clone(),rank)) }
+    }
+    let .Some((key,_)) = best else { return .None }
+    let job = s.pending_jobs.lookup(key)?
+    job.status = .Some(.Running)
+    job.started_at = .Some(at_iso(now))
+    job.updated_at = at_iso(now)
+    s.pending_jobs.insert(key.clone(),job.clone())
+    .Some((key,job))
+}
+
+fn SkillState.log(mut s: SkillState, row: protocol.RunHistory) {
+    let all: Vec<protocol.RunHistory> = [row.clone()]
+    for old in s.run_history { if all.len() < MOST_SKILL_RUNS { all.push(old.clone()) } }
+    s.run_history = all
+}
+
+/// Uses that came in during the run stay for the next one. Without a row the run was cut off, and all of them stay.
+fn SkillState.finish(mut s: SkillState, key: str, was: SkillJob, row: Option<protocol.RunHistory>, now: i64) {
+    if row is .Some(r) { s.log(r) }
+    let .Some(job) = s.pending_jobs.remove(key) else { return }
+    let failed = row is .Some(r) && r.status is .Failed
+    if row.is_some() && !failed {
+        for _ in was.usage_events { let _ = job.usage_events.try_remove(0) }
+        for _ in was.transcripts { let _ = job.transcripts.try_remove(0) }
+    }
+    if job.usage_events.is_empty() { return }
+    if failed && job.usage_events.len() == was.usage_events.len() { job.run_at = at_iso(now+SKILL_RETRY_MS) }
+    else if row.is_some() { job.run_at = at_iso(ms_of(job.last_usage_at)+SKILL_REST_MS) }
+    job.status = .Some(.Pending)
+    job.started_at = .None
+    job.updated_at = at_iso(now)
+    job.trim()
+    s.pending_jobs.insert(key.clone(),job)
+}
+
+/// What can be read of the file, and whether that is all of it.
+fn read_skill_state(raw: str) -> (SkillState,bool) {
+    let s = SkillState {}
+    let .Ok(v) = try std.json.Value.parse(raw) else { return (s,false) }
+    if !v.is_object() || loose.count_at(v,"version") != .Some(1) { return (s,false) }
+    let whole = true
+    for (key,row) in skill_rows(v,"pendingJobs") {
+        if (try wire.decode<SkillJob>(row)) is .Ok(job) { s.pending_jobs.insert(key.clone(),job.clone()) } else { whole = false }
+    }
+    for row in loose.items_of(loose.member(v,"runHistory") ?? .Null) {
+        if (try wire.decode<protocol.RunHistory>(row)) is .Ok(run) { s.run_history.push(run.clone()) } else { whole = false }
+    }
+    for (key,row) in skill_rows(v,"backups") {
+        if (try wire.decode<protocol.SkillBackup>(row)) is .Ok(b) && b.key == key { s.backups.insert(key.clone(),b.clone()) } else { whole = false }
+    }
+    (s,whole)
+}
+
+priv fn skill_rows(state: std.json.Value, key: str) -> Vec<(str,std.json.Value)> {
+    let .Some(all) = config_core.object_of(loose.member(state,key) ?? .Null) else { return [] }
+    all.entries()
+}
+
+priv fn skill_file_text(home: harness.Home) -> Option<str> needs { std.sys.Fs } fails { protocol.Fault } {
+    let path = skill_state_path(home)
+    if !config.is_confined_below(home.root,path) { fail extension_error("Skill history must be within Cowork's own folder.") }
+    if (try std.sys.Fs.lstat(path)).is_err() { return .None }
+    if !extension_file(path) { fail extension_error("Invalid skill history path.") }
+    .Some(config.read_text_bounded(path,MOST_SKILL_STATE) catch { _ => fail extension_error("Could not read the history of skill improvements.") })
+}
+
+fn skill_state(home: harness.Home) -> SkillState needs { std.sys.Fs } fails { protocol.Fault } {
+    let .Some(raw) = skill_file_text(home)? else { return SkillState {} }
+    let (s,_) = read_skill_state(raw)
+    s
+}
+
+/// Reads, changes and saves the file while no other server can. A damaged one is kept beside it, and the originals are
+/// found again by the notes next to them.
+fn change_skill_state<T>(home: harness.Home, f: |mut SkillState| -> T) -> T needs { harness.Disk } fails { protocol.Fault } {
+    let path = skill_state_path(home)
+    config.ensure_private_dir(skill_dir(home)) catch { _ => fail extension_error("Could not make the folder for skill improvements.") }
+    let lock = config.FileLock.acquire(path,config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 5000 }) catch {
+        _ => fail extension_error("Skill improvement is busy in another process. Try again in a moment.")
+    }
+    defer config.FileLock.release(move lock)
+    let s = SkillState {}
+    if skill_file_text(home)? is .Some(raw) {
+        let (found,whole) = read_skill_state(raw)
+        s = found.clone()
+        if !whole {
+            let stamp = config.now_iso().replace("-","").replace(":","").replace(".","")
+            std.sys.Fs.rename(path,config.join(skill_dir(home),"state.corrupt.${stamp}.json")) catch { _ => fail extension_error("The history of skill improvements is damaged.") }
+            for b in noted_backups(home) { if !s.backups.contains(b.key) { s.backups.insert(b.key.clone(),b.clone()) } }
+        }
+    }
+    let out = f(mut s)
+    let text = std.json.format_pretty(wire.encode<SkillState>(s)) catch { _ => fail harness.busy() }
+    config.write_text_atomic(path,text,.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail extension_error("Could not save the history of skill improvements.") }
+    out
+}
+
+fn backup_note_path(home: harness.Home, key: str) -> str { config.join(skill_originals(home),"${key}.meta.json") }
+
+priv fn noted_backups(home: harness.Home) -> Vec<protocol.SkillBackup> needs { std.sys.Fs } {
+    let out: Vec<protocol.SkillBackup> = []
+    for e in std.sys.Fs.list(skill_originals(home)) ?? [] {
+        if out.len() >= 512 || !e.name.ends_with(".meta.json") { continue }
+        let .Ok(raw) = try config.read_text_bounded(config.join(skill_originals(home),e.name),1_048_576) else { continue }
+        let .Ok(v) = try std.json.Value.parse(raw) else { continue }
+        if (try wire.decode<protocol.SkillBackup>(v)) is .Ok(b) && "${b.key}.meta.json" == e.name { out.push(b.clone()) }
+    }
+    out
+}

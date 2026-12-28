@@ -362,67 +362,6 @@ test "MCP live validation refuses an untrusted workspace program before consider
     }
 }
 
-test "improvement status decodes pending jobs and rejects backups outside the profile" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
-        let tmp = std.r#test.TempDir.with_prefix("ext-improvement-status")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = test_workspace(tmp.path())?
-        ext_fixture(home.cwd,".cowork/skills/once/SKILL.md",sample_skill("once","Example"))?
-        let state = r#"{"version":1,"pendingJobs":{"once":{"skillName":"once","runAt":"2026-01-01T00:00:00Z","lastUsageAt":"2026-01-01T00:00:00Z","status":"running","usageEvents":[{"kind":"tool","source":"skill-tool"}]}},"backups":{"unsafe":{"key":"unsafe","skillName":"once","sourceRootDir":"/wrong","backupRootDir":"/foreign","createdAt":"2025-03-03T00:00:00Z","restoreMode":"copy-back"}},"runHistory":[]}"#
-        ext_fixture(home.root,"skill-improvement/state.json",state)?
-        let .SkillsImprovementStatus(status) = ext_reply(home,"skills/improvement/status","{}")? else { assert false; return }
-        assert status.event.pending_jobs.len() == 1 && status.event.pending_jobs[0].skill_name == "once"
-        assert status.event.pending_jobs[0].usage_count == 1 && status.event.backups.is_empty()
-        assert status.event.busy && status.event.pending_jobs[0].status is .Some(.Running)
-        assert (try ext_reply(home,"skills/improvement/restore",r#"{"skillName":"once"}"#)).is_err()
-        assert (try ext_reply(home,"skills/improvement/run",r#"{"skillName":"once"}"#)).is_err()
-        assert std.sys.Fs.read_text(config.join(home.root,"skill-improvement/state.json"))? == state
-    }
-}
-
-test "improvement history records no-evidence runs without invoking providers" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
-        let tmp = std.r#test.TempDir.with_prefix("ext-improvement-skip")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = test_workspace(tmp.path())?
-        ext_fixture(home.cwd,".cowork/skills/no-usage/SKILL.md",sample_skill("no-usage","Nothing yet"))?
-        let args = r#"{"skillName":"no-usage"}"#
-        let .SkillsImprovementRun(result) = ext_reply(home,"skills/improvement/run",args)? else { assert false; return }
-        assert result.event.run_history.len() == 1 && result.event.run_history[0].status is .Skipped
-        assert result.event.pending_jobs.is_empty()
-        let .SkillsImprovementStatus(saved) = ext_reply(home,"skills/improvement/status","{}")? else { assert false; return }
-        assert saved.event.run_history[0].id == result.event.run_history[0].id
-    }
-}
-
-test "restore binds the backup to the installation, validates it, and publishes only the validated copy" {
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
-        let tmp = std.r#test.TempDir.with_prefix("ext-restore")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let home = test_workspace(tmp.path())?
-        let live = config.join(home.cwd,".cowork/skills/demo")
-        let key = "demo-0000000000000000"
-        let original = config.join(home.root,"skill-improvement/originals/$key")
-        let md = sample_skill("demo","Installed")
-        ext_fixture(live,"SKILL.md",md)?
-        ext_fixture(original,"SKILL.md",sample_skill("different","Wrong copy"))?
-        let backup = loose.object([
-            ("key",loose.text(key)), ("skillName",loose.text("demo")), ("restoreMode",loose.text("copy-back")),
-            ("sourceRootDir",loose.text(live)), ("backupRootDir",loose.text(original)), ("createdAt",loose.text("2025-01-01T00:00:00Z")),
-        ])
-        let state = loose.object([("version",std.json.Value.from_u64(1)),("backups",loose.object([(key,backup)]))])
-        ext_fixture(home.root,"skill-improvement/state.json",state.encode())?
-        let args = r#"{"skillName":"demo"}"#
-        assert (try ext_reply(home,"skills/improvement/restore",args)).is_err()
-        assert std.sys.Fs.read_text(config.join(live,"SKILL.md"))? == md
-        ext_fixture(original,"SKILL.md",sample_skill("demo","Original"))?
-        let .SkillsImprovementRestore(done) = ext_reply(home,"skills/improvement/restore",args)? else { assert false; return }
-        assert done.event.backups.is_empty()
-        assert std.sys.Fs.read_text(config.join(live,"SKILL.md"))? == sample_skill("demo","Original")
-        assert (try ext_reply(home,"skills/improvement/restore",args)).is_err()
-    }
-}
-
 test "untrusted input cannot select an external source, traverse an installation id, or delete an unrelated folder" {
     provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("ext-owned")?

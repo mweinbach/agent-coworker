@@ -78,6 +78,7 @@ priv fn skills_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     let on = s.defaults.flag("skillImprovementEnabled",false)
     let more = s.pages.memory.skills_open
     let open = s.link == .Open
+    let can_run = open && !c.busy && !s.asking("cowork/skills/improvement/run") && !s.asking("cowork/skills/improvement/restore")
     section_header(mut v,p,"skills","Skill improvement (Beta)","Optional maintenance agent that sharpens local skills from recent usage.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"care",Setting { title: "Advanced skill maintenance", about: "${if on { "Enabled" } else { "Off" }} · model, scope, queue, and history", first: true }) { mut v =>
         press(mut v,p,"more",if more { "chevron-down" } else { "chevron-right" },if more { "Hide settings" } else { "Configure" },.Soft,true,.Set(.Memory(.Skills)))
@@ -100,11 +101,18 @@ priv fn skills_part(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         v.col("included-list",ui.Box { pad: ui.Insets { bottom: 16.0 } }) { mut v => skill_boxes(s,mut v,p,c) }
         setting(mut v,p,"jobs",Setting { title: "Queued jobs", about: "Queued jobs run after the debounce window or when started manually." }) { mut v =>
-            press(mut v,p,"run","",if c.busy { "Running…" } else { "Run queued" },.Soft,open && !c.jobs.is_empty() && !c.busy && !s.asking("cowork/skills/improvement/run"),.Set(.Memory(.Run)),.Small)
+            press(mut v,p,"run","",if c.running() { "Running…" } else { "Run queued" },.Soft,can_run && !c.jobs.is_empty(),.Set(.Memory(.Run)),.Small)
         }
         v.col("job-list",ui.Box { gap: 4.0, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
             if c.jobs.is_empty() { page_text(mut v,"none","No queued skill jobs.",p.dim) }
-            for i in 0..c.jobs.len() { page_text(mut v,"job-$i","${c.jobs[i].0} · ${counted(c.jobs[i].1,"use")}",p.dim) }
+            for i in 0..c.jobs.len() {
+                let j = c.jobs[i]
+                let when = if j.runs { "Improving now" } else if j.at == "" { "" } else { "Due ${s.pages.local_time(j.at)}" }
+                v.row_ix(i,ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    page_text(mut v,"words","${j.skill} · ${counted(j.uses,"use")}${if when == "" { "" } else { " · $when" }}",p.dim)
+                    if !j.runs { press(mut v,p,"now","","Run now",.Soft,can_run,.Set(.Memory(.RunOne(j.skill.clone()))),.Small) }
+                }
+            }
         }
         setting(mut v,p,"runs",Setting { title: "History", about: "Most recent improvement outcomes." }) { mut v => nothing(mut v) }
         v.col("run-list",ui.Box { gap: 6.0, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
@@ -112,7 +120,7 @@ priv fn skills_part(s: State, mut v: ui.View<Msg>, p: Paint) {
             for i in 0..c.runs.len() {
                 let r = c.runs[i]
                 v.row_ix(i,ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    page_text(mut v,"words",if r.words == "" { r.skill.clone() } else { "${r.skill}: ${r.words}" },p.dim)
+                    page_text(mut v,"words","${r.skill}${if r.words == "" { "" } else { ": ${r.words}" }}${if r.at == "" { "" } else { " · ${s.pages.local_time(r.at)}" }}",p.dim)
                     badge(mut v,p,"state",if r.state == "" { "done" } else { r.state.clone() },match r.state { "completed" => .Good, "failed" => .Bad, _ => .Plain })
                 }
             }
@@ -124,7 +132,7 @@ priv fn skills_part(s: State, mut v: ui.View<Msg>, p: Paint) {
         for name in c.copies {
             v.row(name,ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 page_text(mut v,"name",name,p.text)
-                press(mut v,p,"restore","refresh-ccw","Restore",.Soft,open && !c.busy,ask_first("Restore skill","Restore \"$name\" from its pre-improvement backup? Current local changes in that skill will be replaced by the stored backup.","Restore",true,.Set(.Memory(.Restore(name.clone())))),.Small)
+                press(mut v,p,"restore","refresh-ccw","Restore",.Soft,can_run,ask_first("Restore skill","Restore \"$name\" from its pre-improvement backup? Current local changes in that skill will be replaced by the stored backup.","Restore",true,.Set(.Memory(.Restore(name.clone())))),.Small)
             }
         }
     }

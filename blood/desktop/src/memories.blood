@@ -25,14 +25,16 @@ struct MemoryDraft { file: bool, old: str = "", everywhere: bool = false, kind: 
 /// The improvement of skills after they are used.
 struct SkillCare {
     loaded: bool = false, problem: str = "", blocked: str = "", busy: bool = false,
-    names: Vec<str> = [], skipped: Vec<str> = [], jobs: Vec<(str,u64)> = [], runs: Vec<SkillRun> = [], copies: Vec<str> = [],
+    names: Vec<str> = [], skipped: Vec<str> = [], jobs: Vec<SkillWait> = [], runs: Vec<SkillRun> = [], copies: Vec<str> = [],
 }
-struct SkillRun { skill: str, words: str, state: str }
+/// A skill that was used and waits to be improved. `at` is when that starts.
+struct SkillWait { skill: str, uses: u64, at: str, runs: bool }
+struct SkillRun { skill: str, words: str, state: str, at: str }
 
 enum MemoryAction {
     Read, SaveProfile, Use(str), Files, Model(str), Open(str), Scope(u64),
     New { file: bool }, Edit { file: bool, at: u64 }, Everywhere(bool), Kind(str), Save, Forget { file: bool, id: str, everywhere: bool },
-    Skills, Improve, ImproveModel(str), ImproveScope(str), Skill(str), ReadSkills, Run, Restore(str),
+    Skills, Improve, ImproveModel(str), ImproveScope(str), Skill(str), ReadSkills, Run, RunOne(str), Restore(str),
 }
 
 /// The name of the fact that is always told.
@@ -116,11 +118,14 @@ fn State.memory_action(mut s: State, move a: MemoryAction) {
         }
         .ReadSkills => s.improvement("status",[])
         .Run => s.improvement("run",[])
+        .RunOne(name) => s.improvement("run",[("skillName",loose.text(name))])
         .Restore(name) => s.improvement("restore",[("skillName",loose.text(name))])
     }
 }
 
 fn scope_word(everywhere: bool) -> str { if everywhere { "user" } else { "workspace" } }
+
+fn SkillCare.running(c: SkillCare) -> bool { c.jobs.any({ j => j.runs }) }
 
 /// The skills that are not improved: what the folder says, or else what the server says.
 fn State.skipped_skills(s: State) -> Vec<str> {
@@ -186,7 +191,7 @@ fn State.memory_result(mut s: State, r: Pending, reply: std.json.Value) {
     match string(event,"type") {
         "memory_list" => s.pages.memory.read_facts(event)
         "advanced_memory_list" => s.pages.memory.read_files(event)
-        "skill_improvement_status" => s.pages.memory.skills.read(event)
+        "skill_improvement_status" => { s.pages.memory.skills.read(event); s.pages.memory.skills.problem = "" }
         _ => {}
     }
     if r.method.ends_with("/upsert") && s.pages.memory.saving { s.pages.memory.saving = false; if s.pages.ask is .Memory { s.pages.ask = .Nothing } }
@@ -222,8 +227,9 @@ fn MemoryPage.read_files(mut m: MemoryPage, event: std.json.Value) {
     }
 }
 
+/// The server also sends this by itself. What went wrong with a request stays on the page then.
 fn SkillCare.read(mut c: SkillCare, event: std.json.Value) {
-    c = SkillCare { loaded: true, busy: get(event,"busy").as_bool() ?? false, blocked: shorten(string(event,"blockReason"),400), skipped: strings(event,"excludedSkills",512) }
+    c = SkillCare { loaded: true, problem: std.mem.take(mut c.problem), busy: get(event,"busy").as_bool() ?? false, blocked: shorten(string(event,"blockReason"),400), skipped: strings(event,"excludedSkills",512) }
     for x in loose.items_of(get(event,"skills")) {
         let name = string(x,"skillName").trim()
         // One that is left out stays in the list, so that it can come back.
@@ -231,11 +237,15 @@ fn SkillCare.read(mut c: SkillCare, event: std.json.Value) {
         if shown && name != "" && c.names.len() < 1024 && !c.names.contains(name) { c.names.push(name) }
     }
     c.names.sort()
-    for x in loose.items_of(get(event,"pendingJobs")) { if c.jobs.len() < 256 && string(x,"skillName") != "" { c.jobs.push((shorten(string(x,"skillName"),200),loose.count_at(x,"usageCount") ?? 1)) } }
+    for x in loose.items_of(get(event,"pendingJobs")) {
+        if c.jobs.len() >= 256 || string(x,"skillName") == "" { continue }
+        c.jobs.push(SkillWait { skill: shorten(string(x,"skillName"),200), uses: loose.count_at(x,"usageCount") ?? 1, at: shorten(string(x,"runAt"),64), runs: string(x,"status") == "running" })
+    }
     for x in loose.items_of(get(event,"runHistory")) {
         if c.runs.len() >= 5 { break }
-        let words = string(x,"message").trim()
-        c.runs.push(SkillRun { skill: shorten(string(x,"skillName"),200), words: shorten(if words == "" { string(x,"error").trim() } else { words },400), state: string(x,"status") })
+        // Why a run failed says more than that it failed.
+        let why = string(x,"error").trim()
+        c.runs.push(SkillRun { skill: shorten(string(x,"skillName"),200), words: shorten(if why == "" { string(x,"message").trim() } else { why },400), state: string(x,"status"), at: shorten(string(x,"finishedAt"),64) })
     }
     for x in loose.items_of(get(event,"backups")) { let name = string(x,"skillName"); if name != "" && c.copies.len() < 1024 && !c.copies.contains(name) { c.copies.push(name) } }
 }
@@ -260,6 +270,23 @@ test "a fact is made once, an edit keeps its id, and a failed save keeps the dia
     s.act(.Set(.Memory(.Save)))
     let .Some(.Send(changed)) = s.effects.get_cloned(1) else { assert false; return }
     assert changed.contains(r#""id":"b""#) && changed.contains(r#""mode":"upsert""#)
+}
+
+test "skill improvement follows the server, one skill can run, and a failure stays readable" {
+    let s = State { link: .Open, root: "/Work" }
+    s.act(.Set(.Memory(.RunOne("notes"))))
+    let .Some(.Send(run)) = s.effects.get_cloned(0) else { assert false; return }
+    assert run.contains("cowork/skills/improvement/run") && run.contains(r#""skillName":"notes""#)
+    s.receive(r#"{"method":"cowork/control/event","params":{"type":"skill_improvement_status","busy":true,"blockReason":"Skill improvement is already running.",
+        "pendingJobs":[{"skillName":"notes","usageCount":2,"status":"running","runAt":"2026-11-02T09:30:00Z"}]}}"#)
+    let c = s.pages.memory.skills
+    assert c.loaded && c.busy && c.running() && c.jobs[0].uses == 2
+    s.receive(r#"{"id":"desktop-1","error":{"code":-32000,"message":"The disk is full."}}"#)
+    s.receive(r#"{"method":"cowork/control/event","params":{"type":"skill_improvement_status","busy":false,"pendingJobs":[],
+        "runHistory":[{"skillName":"notes","status":"failed","message":"Failed.","error":"No key.","finishedAt":"2026-11-02T09:31:00Z"}]}}"#)
+    assert s.pages.memory.skills.problem.contains("full") && !s.pages.memory.skills.running() && s.pages.memory.skills.runs[0].words == "No key."
+    s.act(.Set(.Memory(.ReadSkills)))
+    assert s.pages.memory.skills.problem == ""
 }
 
 test "files that chats could not read turn saved memory on, and the server starts again after the change" {

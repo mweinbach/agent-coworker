@@ -147,6 +147,7 @@ fn learn_from_turn(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Cl
     needs { harness.Disk } {
     if !result.success || result.interrupted { return }
     if job.learning(home) is .Some(work) { sticky.with_mutex { mut clients => clients.learn(work) } }
+    if skill_note(job,result) is .Some(note) { sticky.with_mutex { mut clients => if clients.skills.len() < MOST_SKILL_WORK { clients.skills.push(.Used(note)) } } }
 }
 
 /// The end of a turn that could not be saved, such as on a full disk. Without it the chat takes no further message.

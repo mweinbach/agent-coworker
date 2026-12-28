@@ -639,6 +639,11 @@ Currently implemented `cowork/*` methods include:
     the first improvement. Serialized turn transcripts for queued jobs are stored under
     `~/.cowork/skill-improvement/` until the job runs; plugin updates overwrite in-place
     improvements (the backup still restores the pre-improvement original).
+  - The Blood server also pushes the status when a use is queued, when a run starts, and when chats
+    start or stop working. The job that runs has `status: "running"`, and `blockReason` says why
+    nothing can start now. A run without `skillName` fails while a chat works. The model edits a
+    copy, so a failed run changes nothing on disk; its evidence stays queued and is tried again
+    after a day.
 - advanced workspace backup controls (registered by default, active only when `backupsEnabled` is true)
   - `cowork/backups/workspace/read`
   - `cowork/backups/workspace/delta/read`

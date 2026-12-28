@@ -7,7 +7,7 @@ priv fn sample() -> Facts {
 test "the embedded prompts match the files in prompts/" {
     provide { std.sys.Host } {
         for name in NAMES { assert bundled(name) == .Some(std.sys.Fs.read_text("../prompts/${name}")?) }
-        let count = 1u64
+        let count = 2u64
         for folder in ["system-models", "sub-agents"] { count += std.sys.Fs.list("../prompts/${folder}")?.len() }
         assert count == NAMES.len()
     }
@@ -15,7 +15,7 @@ test "the embedded prompts match the files in prompts/" {
 
 test "every template is filled in completely, with and without what a session may lack" {
     for name in NAMES {
-        if name.starts_with("sub-agents/") { continue }
+        if name.starts_with("sub-agents/") || name == "skill-improver.md" { continue }
         let bare = sample().fill(template(name))
         assert !bare.contains("{{") && !bare.contains("image_input>") && !bare.contains("\n\n\n")
         assert bare.contains("- Working directory: /work/plan") || bare.contains("/work/plan")

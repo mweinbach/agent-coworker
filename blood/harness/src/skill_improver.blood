@@ -1,0 +1,315 @@
+/// A model looks at how a skill was used and makes it a little better. The server decides when, see
+/// `server/src/skill_runs.blood`.
+///
+/// Different from Rust on purpose: the model works on a copy in memory, and only a finished and valid result comes back.
+/// So nothing has to be undone when it fails or the server stops, and no path can leave the skill.
+namespace harness
+
+/// What a model may read or write at once.
+pub const SKILL_FILE_BYTES: u64 = 98_304
+priv const SKILL_LIST: u64 = 250
+priv const SKILL_STEPS: u64 = 20
+/// All it may write in one run.
+priv const SKILL_EDIT_BYTES: u64 = 4_194_304
+priv const SKILL_TALK_BYTES: u64 = 8_388_608
+
+pub struct SkillTask {
+    pub name: str,
+    /// Its folder, only for the model to know.
+    pub root: str,
+    pub scope: protocol.SkillScope,
+    pub kind: protocol.SkillSourceKind,
+    /// How it was used, and the other skills.
+    pub evidence: str,
+    /// By path below the folder, with `/`.
+    pub files: std.BTreeMap<str,Vec<u8>>,
+    /// The model of the chat that used it last.
+    pub chat: Option<SkillModel> = .None,
+}
+
+pub struct SkillEdits {
+    /// The new text of each file that is different now. Empty if nothing had to change.
+    pub files: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    pub summary: str = "",
+}
+
+/// The copy that one run works on.
+struct SkillBench {
+    edits: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    summary: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct SkillModel { pub provider: protocol.ProviderId, pub model: str }
+
+/// The one from the settings, else that of the chat, as the settings page says. Without a chat, the one for helpers or
+/// the project's own. The one for helpers comes last because saving any setting fills it in, also with a provider that
+/// was never connected. Antigravity is never asked, since its terms don't allow its sign-in for calls like this, and
+/// what was said there doesn't go to another provider unless someone chose it.
+fn skill_model(home: Home, chat: Option<SkillModel>) -> SkillModel fails { protocol.Fault } {
+    let names: Vec<Option<str>> = []
+    if home.workspace_settings is .Some(s) {
+        names.push(s.skill_improvement_model.clone())
+        if chat.is_none() { names.push(s.preferred_child_model_ref.clone()); names.push(s.preferred_child_model.clone()) }
+    }
+    for name in names {
+        let .Some(r) = config.parse_child_model_ref(name ?? "",.Some(home.provider)) else { continue }
+        if !(r.provider is .AntigravityAcp) { return SkillModel { provider: r.provider, model: r.model.clone() } }
+    }
+    let last = if chat is .Some(c) { c.provider } else { home.provider }
+    if last is .AntigravityAcp { fail invalid("Antigravity can't improve skills. Choose another model for it in Settings.") }
+    if chat is .Some(c) { return SkillModel { provider: c.provider, model: checked_model(c.model)? } }
+    SkillModel { provider: home.provider, model: checked_model(home.model)? }
+}
+
+/// Nothing on disk changes. `home` is a [[workspace_home]].
+pub fn improve_skill(home: Home, task: SkillTask) -> SkillEdits needs { Services } fails { protocol.Fault } {
+    check_skill(task,SkillBench {})?
+    let chosen = skill_model(home,task.chat)?
+    let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
+    let catalog = known_models(home,specs)?
+    let .Some(spec) = specs.get(chosen.provider) else { fail invalid("Unknown provider.") }
+    let auth = access(home,chosen.provider)?
+    defer auth.wipe()
+    let ctx = tool_core.Context.local(home.cwd,home.root)
+    ctx.read_only = true
+    ctx.provider = chosen.provider.text().clone()
+    ctx.model = chosen.model.clone()
+    // Codex runs its own commands, and may only look.
+    ctx.policy = .ReadOnly { network: false }
+    limit_codex(home,ctx,mut auth.programs)
+    let bench = std.sync.Shared.new_mutex<SkillBench>(SkillBench {})
+    defer drop_bench(move bench)
+    let keys = tool_keys(home)
+    let offer = skill_tools()
+    let names = [t.name.clone() for t in offer]
+    let own_search = chosen.provider is .Google | .CodexCli | .ClaudeSdk
+    let has_key = keys.exa.is_some() || keys.parallel.is_some() || keys.perplexity.is_some()
+    if own_search || has_key { names.push("webSearch") }
+    if has_key && !own_search { offer.push(web_tools.definitions()[1].clone()) }
+    let prompt = prompts.bundled("skill-improver.md") ?? fail busy()
+    let program = is_program(chosen.provider)
+    let request = inference.StepRequest {
+        model: chosen.model.clone(), turn_id: "skill_${fresh_id()?}", base_url: auth.url.clone(), api_key: auth.key.clone(),
+        messages: [message("skill",.User,.Text { text: skill_request(task) })], tools: offer, allowed_tools: .Some(names), system_prompt: prompt,
+        policy: inference.RequestPolicy { max_attempts: if program { 1 } else { 2 }, step_timeout_ms: .Some(if program { 900_000 } else { 180_000 }) },
+    }
+    request.options.insert(inference.OWN_SHELL_OPTION.clone(),loose.flag(true))
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    let aws = auth.aws.clone()
+    defer aws.wipe()
+    for round in 0..SKILL_STEPS {
+        let answer = provide { web_tools.Session(keys) } {
+            provide { Silent,SkillHost(ctx,task,bench),agent_program.NoRunningTurn,providers.NoCodexServers } {
+                try providers.step(spec,request,catalog,home.proxies(),mut aws,auth.programs)
+            }
+        }
+        let step = match answer {
+            .Ok(s) => s
+            .Err(e) => fail invalid(provider_problem(e,spec,chosen.model,e.asked_ms()))
+        }
+        if step.message.stop_reason is .Some(.Error) | .Some(.Aborted) { fail invalid("The model refused to answer, or its answer broke off.") }
+        request.continuation = step.continuation.clone()
+        request.notes = step.notes.clone()
+        let came = own_ids(mut step.message,mut used)
+        let calls = calls_for(step.message,chosen.provider,came.view_of())?
+        let goes_on = step.message.provider_meta.extra.get_cloned(inference.GOES_ON_KEY) == .Some(std.json.Value.Bool { value: true })
+        if step.message.for_replay() is .Some(row) { request.messages.push(row) }
+        for p in calls {
+            let out = if p.broken { agent_program.ToolOutput.failed("The arguments of this call were not a complete JSON object. Send the call again.") }
+                else { provide { web_tools.Session(keys) } { bench_run(ctx,task,bench,p.call.name,p.call.args) } }
+            request.messages.push(message("skill-${round}-${p.kept_id}",.Tool,.ToolResult {
+                tool_call_id: p.kept_id.clone(), tool_name: .Some(p.call.name.clone()), content: out.parts, is_error: out.is_error, provider_meta: p.meta.clone(),
+            }))
+        }
+        let result = bench.with_mutex { mut b => b.clone() }
+        // Some models stop without the last call, and say in words what they did.
+        if result.summary.is_some() || calls.is_empty() && !goes_on {
+            check_skill(task,result)?
+            let words: Vec<str> = []
+            for block in step.message.content { if block is .Text { text, .. } { words.push(text.clone()) } }
+            let (summary,_) = clip_text(runtime_core.redact_secrets((result.summary ?? std.text.join(words,"")).trim()),2000)
+            return SkillEdits { files: result.edits.clone(), summary }
+        }
+        let size: u64 = 0
+        for m in request.messages { size += wire.encode<inference.Message>(m).len() }
+        if size > SKILL_TALK_BYTES { fail invalid("The skill is too large to improve in one go.") }
+    }
+    fail invalid("The model did not finish within $SKILL_STEPS steps.")
+}
+
+priv fn drop_bench(move b: std.sync.Shared<std.sync.Mutex<SkillBench>>) { std.sync.Shared.release_mutex(move b) }
+
+/// Codex and Claude Code run every step themselves, and come here for the tools. Nothing of their own is approved.
+priv layer SkillHost(ctx: tool_core.Context, task: SkillTask, bench: std.sync.Shared<std.sync.Mutex<SkillBench>>): agent_program.HostTools
+    needs { tools.Effects, std.sys.Fs } {
+    fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput { bench_run(ctx,task,bench,name,args) }
+    fn approves(_method: str, _params: std.json.Value) -> bool { false }
+    fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { loose.object([]) }
+}
+
+priv fn bench_run(ctx: tool_core.Context, task: SkillTask, bench: std.sync.Shared<std.sync.Mutex<SkillBench>>, name: str, args: std.json.Value)
+    -> agent_program.ToolOutput needs { tools.Effects, std.sys.Fs } {
+    if name == "webSearch" {
+        // It may ask the web, and still not write.
+        let online = ctx.clone()
+        online.policy = .ReadOnly { network: true }
+        return match (try web_tools.run(online,name,web_tools.prepare(name,args))) {
+            .Ok(out) => agent_program.ToolOutput { parts: out.parts() }
+            .Err(e) => agent_program.ToolOutput.failed(e.message)
+        }
+    }
+    let done = bench.with_mutex { mut b => try b.use_tool(task,name,args) }
+    match done {
+        .Ok(text) => agent_program.ToolOutput.text(text)
+        .Err(e) => agent_program.ToolOutput.failed(e.message)
+    }
+}
+
+fn skill_request(t: SkillTask) -> str {
+    let kind = match t.kind { .User => "user", .Marketplace => "marketplace", .Plugin => "plugin", .BuiltIn => "built-in", .Invalid => "invalid" }
+    "Target skill: ${t.name}\nTarget root directory: ${t.root}\nTarget SKILL.md: SKILL.md\nSource kind: ${kind}\n\n${t.evidence}\n\nInspect the target skill directory before deciding whether to edit anything. Paths are relative to it. Call finish when done."
+}
+
+/// The skill must still load, under the name it had.
+fn check_skill(t: SkillTask, b: SkillBench) needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { protocol.Fault } {
+    let before = head_of(t,SkillBench {}) catch { e => fail invalid("The skill can't be read. ${e.message}") }
+    let after = head_of(t,b) catch { e => fail invalid("The improved skill would not load. ${e.message}") }
+    if after.name != before.name { fail invalid("The improved skill has a different name.") }
+    if after.description.trim() == "" && before.description.trim() != "" { fail invalid("The improved skill has no description.") }
+}
+
+priv fn head_of(t: SkillTask, b: SkillBench) -> interactive_tools.DiscoveredSkill needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let text = b.text_of(t,"SKILL.md")?
+    let (head,body) = interactive_tools.split_yaml_frontmatter(text)
+    if head.is_none() { fail tool_core.error("SKILL.md needs YAML frontmatter between two lines of ---.") }
+    if body.trim() == "" { fail tool_core.error("SKILL.md has no instructions.") }
+    interactive_tools.parse_and_validate_skill_md(t.root,config.join(t.root,"SKILL.md"),text,t.scope,false)?
+}
+
+priv fn SkillBench.text_of(b: SkillBench, t: SkillTask, path: str) -> str fails { tool_core.Error } {
+    if b.edits.get_view(path) is .Some(text) { return text.to_owned() }
+    let .Some(raw) = t.files.get_view(path) else { fail tool_core.error("There is no file ${path}.") }
+    if raw.len() > SKILL_FILE_BYTES { fail tool_core.error("${path} is too large (${raw.len()} bytes, at most ${SKILL_FILE_BYTES}).") }
+    if raw.contains(0) { fail tool_core.error("${path} is not a text file.") }
+    std.bytes.to_str(raw.view_of()) catch { std.Malformed { .. } => fail tool_core.error("${path} is not a text file.") }
+}
+
+fn SkillBench.use_tool(mut b: SkillBench, t: SkillTask, name: str, args: std.json.Value) -> str
+    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
+    let known: Vec<str> = match name {
+        "list_files" => []
+        "read_file" => ["path"]
+        "write_file" => ["path","content"]
+        "edit_file" => ["path","oldText","newText"]
+        "finish" => ["summary"]
+        _ => fail tool_core.error("Unsupported skill improver tool: ${name}")
+    }
+    if b.summary.is_some() { fail tool_core.error("This run is finished.") }
+    if args is .Object { keys, .. } {
+        for i in 0..keys.len() { if !known.contains(keys[i]) { fail tool_core.error("Unexpected argument \"${keys[i]}\".") } }
+    }
+    match name {
+        "list_files" => b.listing(t)
+        "read_file" => b.text_of(t,skill_path(bench_text(args,"path")?)?)?
+        "write_file" => {
+            let path = skill_path(bench_text(args,"path")?)?
+            b.put(t,path,bench_text(args,"content")?)?
+            "Wrote ${path}"
+        }
+        "edit_file" => {
+            let path = skill_path(bench_text(args,"path")?)?
+            let old = bench_text(args,"oldText")?
+            if old == "" { fail tool_core.error("oldText must not be empty.") }
+            let text = b.text_of(t,path)?
+            let at = text.find(old) catch { _ => fail tool_core.error("oldText was not found.") }
+            if (try text.find_from(old,at+1)) is .Ok(_) { fail tool_core.error("oldText matched multiple locations; provide more context.") }
+            b.put(t,path,"${text[..at]}${bench_text(args,"newText")?}${text[at+old.len()..]}")?
+            "Edited ${path}"
+        }
+        _ => {
+            let said = bench_text(args,"summary")?
+            // It can still mend what it broke.
+            check_skill(t,b) catch { f => fail tool_core.error(f.message) }
+            b.summary = .Some(said)
+            "Finished."
+        }
+    }
+}
+
+priv fn bench_text(args: std.json.Value, key: str) -> str fails { tool_core.Error } {
+    let .Some(text) = loose.string_at(args,key) else { fail tool_core.error("Missing required string argument \"${key}\".") }
+    text.clone()
+}
+
+/// One spelling for each file, which means the same on every system.
+fn skill_path(raw: str) -> str fails { tool_core.Error } {
+    let text = raw.trim().replace("\\","/")
+    if text == "" { fail tool_core.error("Argument \"path\" must not be empty.") }
+    let parts: Vec<str> = []
+    for part in text.split("/") {
+        if part == "." { continue }
+        if part == "" || part == ".." { fail tool_core.error("Path escapes the target skill directory.") }
+        if part.len() > 200 || part.ends_with(".") || part.ends_with(" ") { fail tool_core.error("Unusable file name ${part}.") }
+        for c in part.chars() { if c < 32 || c == 127 || c is ':' | '*' | '?' | '"' | '<' | '>' | '|' { fail tool_core.error("Unusable file name ${part}.") } }
+        let lower = std.text.ascii_lower_str(part)
+        if lower is ".git" | "node_modules" | ".cowork-skill.json" { fail tool_core.error("${part} can't be changed.") }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() || parts.len() > 16 { fail tool_core.error("Path escapes the target skill directory.") }
+    std.text.join(parts,"/")
+}
+
+priv fn SkillBench.paths(b: SkillBench, t: SkillTask) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for k in t.files.keys_cloned() { let _ = out.insert(k.clone()) }
+    for k in b.edits.keys_cloned() { let _ = out.insert(k.clone()) }
+    out
+}
+
+priv fn SkillBench.listing(b: SkillBench, t: SkillTask) -> str {
+    let all: std.BTreeSet<str> = std.BTreeSet.new()
+    for path in b.paths(t).to_vec_cloned() {
+        let dir = ""
+        let parts = path.split("/")
+        for i in 0..parts.len()-1 { dir.push("${parts[i]}/"); let _ = all.insert(dir.clone()) }
+        let _ = all.insert(path.clone())
+    }
+    let shown: Vec<std.json.Value> = []
+    for path in all.to_vec_cloned() { if shown.len() < SKILL_LIST { shown.push(loose.text(path)) } }
+    loose.object([("files",loose.list(shown))]).encode()
+}
+
+fn SkillBench.put(mut b: SkillBench, t: SkillTask, path: str, text: str) fails { tool_core.Error } {
+    if text.len() > SKILL_FILE_BYTES { fail tool_core.error("Content is too large (${text.len()} bytes, max ${SKILL_FILE_BYTES}).") }
+    let lower = std.text.ascii_lower_str(path)
+    for other in b.paths(t).to_vec_cloned() {
+        // A Mac and Windows take both for one file.
+        let o = std.text.ascii_lower_str(other)
+        if other != path && (o == lower || lower.starts_with("${o}/") || o.starts_with("${lower}/")) { fail tool_core.error("${other} is in the way of ${path}.") }
+    }
+    let total = text.len()
+    for k in b.edits.keys_cloned() { if k != path && b.edits.get_view(k) is .Some(v) { total += v.len() } }
+    if total > SKILL_EDIT_BYTES || b.edits.len() >= SKILL_LIST { fail tool_core.error("Too many changes for one run.") }
+    if t.files.get_view(path) is .Some(raw) {
+        if raw.len() > SKILL_FILE_BYTES { fail tool_core.error("${path} is too large to change.") }
+        if raw.to_owned() == std.bytes.of_str(text) { let _ = b.edits.remove(path); return }
+    }
+    b.edits.insert(path.clone(),text.clone())
+}
+
+priv fn skill_tools() -> Vec<inference.ToolDefinition> {
+    let path = r#""path":{"type":"string","description":"Relative path inside the target skill directory."}"#
+    [
+        tool_core.definition("list_files","List files inside the target skill directory.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#),
+        tool_core.definition("read_file","Read a UTF-8 text file inside the target skill directory by relative path.",
+            r#"{"type":"object","properties":{PATH},"required":["path"],"additionalProperties":false}"#.replace("PATH",path)),
+        tool_core.definition("write_file","Create or replace a UTF-8 text file inside the target skill directory by relative path.",
+            r#"{"type":"object","properties":{PATH,"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#.replace("PATH",path)),
+        tool_core.definition("edit_file","Replace one exact text span in a UTF-8 file inside the target skill directory.",
+            r#"{"type":"object","properties":{PATH,"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["path","oldText","newText"],"additionalProperties":false}"#.replace("PATH",path)),
+        tool_core.definition("finish","Finish the skill-improvement run with a concise summary of changes or why no changes were needed.",
+            r#"{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}"#),
+    ]
+}

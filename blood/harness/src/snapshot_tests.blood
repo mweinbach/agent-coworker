@@ -171,3 +171,19 @@ test "workspace bootstrap shares the control events and excludes drafts and othe
         assert (try workspace_bootstrap(home,mut db,p)).is_err()
     }
 }
+
+test "a chat opened while its turn runs shows what the turn has said so far" {
+    let row = example_record()
+    row.data.messages = [std.json.Value.parse(r#"{"role":"user","content":"go"}"#)?]
+    row.message_count = 1
+    let prompt = protocol.TurnItem.UserMessage { id: "prompt", content: [protocol.TextPart { text: "go" }], annotations: .None,
+        client_message_id: .None, steer_request_id: .None }
+    let .Some(state) = turn_history(row.data) else { assert false; return }
+    state.turns.push(protocol.Turn { id: "now", status: "inProgress", items: [prompt.clone()] })
+    row.data.provider_state = .Some(std.json.Value.parse(wire.encode<TurnHistory>(state))?)
+    let said: Vec<protocol.TurnItem> = [prompt.clone(),.AgentMessage { id: "answer", text: "half a sen", annotations: .None }]
+    let .Some(s) = snapshot(row,9,.Some(protocol.Turn { id: "now", status: "inProgress", items: said.clone() })) else { assert false; return }
+    assert s.feed.len() == 2 && s.feed[1] is .Message { role: .Assistant, text, .. } && text == "half a sen"
+    let .Some(other) = snapshot(row,9,.Some(protocol.Turn { id: "before", status: "inProgress", items: said })) else { assert false; return }
+    assert other.feed.len() == 1
+}

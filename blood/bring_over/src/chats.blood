@@ -24,7 +24,7 @@ fn bring_chats(order: Order, temp: str, mut report: Report) needs { std.sys.Cloc
         if exists(path) { copy_database(order.from, path, config.join(root, "sessions.db"))? }
         let there = storage.SessionDb.open(storage.OpenOptions { root_dir: root, sessions_dir: .Some(old) })?
         defer storage.SessionDb.close(move there)
-        if there.quarantined is .Some(_) { report.problems.push("The other app's list of chats is damaged. Open that app once, then try again.") }
+        if there.repaired is .Some(_) { report.problems.push("The other app's file with the chats is damaged. What could be read came over, other chats may be missing.") }
         let here = storage.SessionDb.open(storage.OpenOptions { root_dir: order.to.clone() })?
         defer storage.SessionDb.close(move here)
         here.bring_sessions(mut there, storage.MovedChats { from: config.join(order.from, "chats"), to: order.chats.clone() })?

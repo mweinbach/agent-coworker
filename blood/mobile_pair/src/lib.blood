@@ -155,6 +155,24 @@ priv fn Session.consume(mut session: Session, t: Ticket, nonce: str) -> Option<R
     .None
 }
 
+priv const MOST_NAME: u64 = 80
+
+/// The phone chooses its name, and the desktop shows it next to what the phone may do.
+priv fn shown_name(raw: Option<str>) -> Option<str> {
+    let .Some(name) = raw else { return .None }
+    let out = ""
+    let count: u64 = 0
+    for c in name.chars() {
+        // Control characters, and those that turn the direction of the text around them.
+        if c < 32 || (c >= 127 && c < 160) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) { continue }
+        if count == MOST_NAME { break }
+        std.text.push_char(mut out,c)
+        count += 1
+    }
+    let clean = out.trim()
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
 pub fn Service.pair(s: Service, body: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if body.len() > 16 * 1024 * 1024 { return invalid_pair() }
     let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return invalid_pair() }
@@ -163,7 +181,7 @@ pub fn Service.pair(s: Service, body: str) -> Reply needs { std.sys.Clock, std.s
     let nonce = loose.text_at(v, "nonce") ?? return invalid_pair()
     let id = trimmed(v, "deviceId") ?? return invalid_pair()
     let identity = trimmed(v, "identityPub") ?? return invalid_pair()
-    let name = trimmed(v, "displayName")
+    let name = shown_name(trimmed(v, "displayName"))
     let decoded = decode_ticket(raw) ?? return invalid_pair()
     let result = s.current.with { mut session => session.consume(decoded, nonce) }
     if result is .Some(refusal) { return refusal }

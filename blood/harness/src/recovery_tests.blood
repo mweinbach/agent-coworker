@@ -55,7 +55,7 @@ test "a lost claim becomes interrupted once, keeps its receipt and cannot be fin
             thread_id: p.thread_id.clone(), include_turns: .Some(true),
         }))? else { assert false; return }
         let .Some(turns) = read.thread.turns else { assert false; return }
-        assert read.thread.status.kind == "idle" && read.thread.message_count == 0
+        assert read.thread.status.kind == "idle" && read.thread.message_count == 2
         assert turns.len() == 1 && turns[0].id == lost.id && turns[0].status == "interrupted"
         assert turns[0].items.len() == 1 && turns[0].items[0] is .UserMessage { .. }
         let different = p.clone()
@@ -150,5 +150,75 @@ test "live interruption preserves the committed items and can be replayed after 
         assert reply.turn.items.len() == 2 && reply.turn.items[0].encode().contains("save the file")
         assert reply.turn.items[1].encode().contains("Partial")
         assert latest_event(home,p.thread_id)? == "turn.interrupted"
+    }
+}
+
+test "the model hears what a killed turn said and did" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-killed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let p = request(home)?
+        let lost = reserve(home,p)?
+        let id = p.thread_id
+        let call = protocol.TurnItem.ToolCall {
+            id: "c", tool_name: "write", state: .OutputAvailable, args: .Some(loose.object([("path",loose.text("a.txt"))])),
+            result: .Some(loose.text("Wrote 3 lines")), retry_of: .None, input_digest: .None, approval: .None,
+        }
+        let words = protocol.TurnItem.AgentMessage { id: "a", text: "", annotations: .None }
+        let _ = record(home,id,lost.id,protocol.announce(.ItemCompleted(protocol.ItemStartedNotice { thread_id: id.clone(), turn_id: .Some(lost.id.clone()), item: call })))?
+        let _ = record(home,id,lost.id,protocol.announce(.ItemStarted(protocol.ItemStartedNotice { thread_id: id.clone(), turn_id: .Some(lost.id.clone()), item: words })))?
+        let _ = record(home,id,lost.id,protocol.announce(.ItemAgentMessageDelta(protocol.ItemAgentMessageDeltaNotice {
+            thread_id: id.clone(), turn_id: lost.id.clone(), item_id: "a", delta: "The file is half",
+        })))?
+        recover(home)?
+        let next = p.clone()
+        next.client_message_id = .Some("next")
+        let heard = reserve(home,next)?.history()?
+        assert heard.len() == 3 && heard[0].role is .User && heard[1].role is .Assistant && heard[2].role is .User
+        assert input_text(heard[0]) == "save the file" && wire.encode<inference.Message>(heard[1]).contains("The file is half")
+        assert input_text(heard[2]).contains("write {\"path\":\"a.txt\"} gave \"Wrote 3 lines\"")
+    }
+}
+
+test "words that were on the way when a turn stopped stay in the conversation" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-stopped")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let p = request(home)?
+        let job = reserve(home,p)?
+        let asked = broken_message(job.id,0,.User,"save the file")
+        save(home,job,Finished { messages: [asked], text: "", success: false, interrupted: true,
+            items: [protocol.TurnItem.AgentMessage { id: "a", text: "Partial", annotations: .None }] })?
+        let next = p.clone()
+        next.client_message_id = .Some("next")
+        let heard = reserve(home,next)?.history()?
+        assert heard.len() == 2 && heard[1].role is .Assistant && wire.encode<inference.Message>(heard[1]).contains("Partial")
+    }
+}
+
+test "an answer that could not be saved is saved later, on whatever became of the chat" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-late")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let p = request(home)?
+        let job = reserve(home,p)?
+        let asked = broken_message(job.id,0,.User,"save the file")
+        let answer = broken_message(job.id,1,.Assistant,"Here it is")
+        let done = Finished { messages: [asked,answer], text: "Here it is", success: true, interrupted: false,
+            items: [protocol.TurnItem.AgentMessage { id: "a", text: "Here it is", annotations: .None }] }
+        // Something else changed the chat in the meantime, so the turn can't be saved as it began.
+        let changed = job.record.data.clone()
+        changed.backups_enabled_override = .Some(false)
+        replace_record(home,job,changed)?
+        assert (try save(home,job,done)).is_err()
+        assert save_late(home,job,done) && save_late(home,job,done)
+        let next = p.clone()
+        next.client_message_id = .Some("next")
+        let after = reserve(home,next)?
+        let heard = after.history()?
+        assert heard.len() == 2 && wire.encode<inference.Message>(heard[1]).contains("Here it is") && after.record.data.backups_enabled_override == .Some(false)
     }
 }

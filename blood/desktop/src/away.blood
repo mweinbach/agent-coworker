@@ -3,6 +3,11 @@
 namespace desktop
 
 const MOST_AWAY: u64 = 16
+/// The oldest are forgotten when more questions than this are open out of view.
+const MOST_AWAY_ASKS: u64 = 256
+
+/// An open question of a chat out of view. One of a subagent names no turn.
+struct AwayAsk { chat: str, request: str, turn: str }
 
 /// The active chat goes out of view.
 fn State.leave_chat(mut s: State) {
@@ -13,37 +18,54 @@ fn State.leave_chat(mut s: State) {
         if s.chat_at(id) is .Some(at) { s.chats[at].busy = true }
     } else if s.link is .Open { s.ask("thread/unsubscribe",thread_params(id),id) }
     // A subagent's question outlasts the turn.
-    if s.chat_at(id) is .Some(at) { s.chats[at].attention = s.prompt.is_some(); s.chats[at].asked = s.prompt.is_some() }
+    s.away_asks.retain(|a| a.chat != id)
+    if s.prompt is .Some(d) && !d.sent { s.note_away_ask(id,d.request,d.turn) }
+    for q in s.questions.clone() { s.note_away_ask(id,q.request,q.turn) }
+    s.mark_away(id)
     s.clear_decisions()
 }
 
-/// Whether a chat out of view has a turn that this window started or followed.
-fn State.works_away(s: State) -> bool { !s.away.is_empty() }
+priv fn State.note_away_ask(mut s: State, chat: str, request: str, turn: str) {
+    if s.away_asks.any({ a => a.chat == chat && a.request == request }) { return }
+    if s.away_asks.len() >= MOST_AWAY_ASKS { let _ = s.away_asks.try_remove(0) }
+    s.away_asks.push(AwayAsk { chat: chat.clone(), request: request.clone(), turn: turn.clone() })
+}
+
+/// The mark of a chat stays as long as one of its questions is open.
+priv fn State.mark_away(mut s: State, chat: str) {
+    let open = s.away_asks.any({ a => a.chat == chat })
+    if s.chat_at(chat) is .Some(at) { s.chats[at].attention = open; s.chats[at].asked = open }
+}
+
+/// Whether a chat out of view has a turn that this window started or followed, or one works in a small window.
+fn State.works_away(s: State) -> bool { !s.away.is_empty() || s.others_work }
 
 priv fn State.end_away(mut s: State, id: str) {
     s.away = [x.clone() for x in s.away if x != id]
 }
 
 /// Every chat with a question shows a mark. The server asks again when the user opens the chat.
-fn State.away_question(mut s: State, thread: str) -> bool {
+fn State.away_question(mut s: State, thread: str, request: str, turn: str) -> bool {
     // A chat that an agent started works for this window too.
     if thread == s.active || !(s.away.contains(thread) || s.chat_at(thread).is_some()) { return false }
-    if s.chat_at(thread) is .Some(at) { s.chats[at].attention = true; s.chats[at].asked = true }
-    if s.notify { s.effects.push(.Notify) }
+    s.note_away_ask(thread,request,turn)
+    s.mark_away(thread)
+    if s.notify { s.effects.push(.Notify(thread.clone())) }
     true
 }
 
-fn State.away_event(mut s: State, method: str, thread: str) -> bool {
+fn State.away_event(mut s: State, method: str, thread: str, p: std.json.Value) -> bool {
     if thread == s.active { return false }
-    if !s.away.contains(thread) {
-        if method is "serverRequest/resolved" | "turn/completed" && s.chat_at(thread) is .Some(at) { s.chats[at].attention = false; s.chats[at].asked = false }
-        return false
+    if method is "serverRequest/resolved" | "turn/completed" {
+        let settled = if method == "turn/completed" { "" } else { string(p,"requestId") }
+        s.away_asks.retain(|a| a.chat != thread || (if settled == "" { a.turn == "" } else { a.request != settled }))
+        s.mark_away(thread)
     }
-    if method is "serverRequest/resolved" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].attention = false; s.chats[at].asked = false } }
+    if !s.away.contains(thread) { return false }
     if method == "turn/completed" {
         s.end_away(thread)
         s.ask("thread/unsubscribe",thread_params(thread),thread)
-        if s.notify { s.effects.push(.Notify) }
+        if s.notify { s.effects.push(.Notify(thread.clone())) }
         s.refresh()
         s.reread_files()
         s.reread_open_files()
@@ -111,6 +133,21 @@ test "a subagent's question stays when the chat's turn ends, and goes when the s
     assert left.chats[0].attention
     s.receive(r#"{"method":"serverRequest/resolved","params":{"threadId":"a","requestId":"h"}}"#)
     assert s.prompt.is_none()
+}
+
+test "a chat out of view keeps its mark until each of its questions is settled" {
+    let s = State { link: .Open, active: "a", running: "turn", chats: [Chat { id: "a", title: "First" },Chat { id: "b", title: "Second" }] }
+    s.receive(r#"{"id":"h","method":"item/commandExecution/requestApproval","params":{"threadId":"a","requestId":"h","command":"make","dangerous":true,"reason":"x"}}"#)
+    s.act(.Select("b"))
+    s.receive(r#"{"id":"k","method":"item/commandExecution/requestApproval","params":{"threadId":"a","requestId":"k","command":"make","dangerous":true,"reason":"x"}}"#)
+    s.receive(r#"{"id":"m","method":"item/tool/requestUserInput","params":{"threadId":"a","turnId":"turn","requestId":"m","question":"Which file?"}}"#)
+    s.receive(r#"{"method":"serverRequest/resolved","params":{"threadId":"a","requestId":"k"}}"#)
+    assert s.chats[0].attention
+    // The turn takes its own question along, but not that of its subagent.
+    s.receive(r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"turn","status":"completed"}}}"#)
+    assert !s.works_away() && s.chats[0].attention && s.away_asks.len() == 1
+    s.receive(r#"{"method":"serverRequest/resolved","params":{"threadId":"a","requestId":"h"}}"#)
+    assert !s.chats[0].attention && s.away_asks.is_empty()
 }
 
 test "a question of a chat that an agent started marks it and isn't refused" {

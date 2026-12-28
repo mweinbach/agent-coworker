@@ -69,6 +69,9 @@ priv fn removed_memory(home: Home, p: protocol.MemoryDeleteParams) -> protocol.M
     reply
 }
 
+/// The folder that holds the notes of this project alone.
+pub fn memory_folder(home: Home) -> str needs { std.sys.Fs } { advanced_memory_store(home).workspace_folder_key() }
+
 priv enum MemoryEdit {
     Read,
     Save { slug: Option<str>, note: memory_tools.AdvancedMemoryInput },

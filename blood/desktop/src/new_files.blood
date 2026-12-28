@@ -148,9 +148,11 @@ fn State.start_naming(mut s: State, mut w: ui.Scene<Msg>) -> bool {
     // The row only shows once the files are listed. After that, a frame that is still being built can lose the focus again.
     if s.browser.folder == "" { return false }
     let key = s.making_field()
-    if w.focused() == key || tries > 30 { s.browser.names = .None; return false }
+    // The panel slides in, and each of those frames comes by here.
+    if w.rect_of(key).is_none() { return false }
+    if w.focused() == key || tries > 8 { s.browser.names = .None; return false }
     s.browser.names = .Some(tries+1)
-    if w.rect_of(key).is_some() { w.input_with(mut s,.Focus { id: key },draw,on_scene) }
+    w.input_with(mut s,.Focus { id: key },draw,on_scene)
     true
 }
 

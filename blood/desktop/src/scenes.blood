@@ -565,6 +565,7 @@ fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) -> bool needs
                 .Pictures { .. } => continue
                 // Scenes have no files.
                 .Take { stamp, .. } => Completion.Taken { stamp, all: [] }
+                .CopyIn(what) => Completion.CopiedIn(what.clone(),"")
             })
         }
     }

@@ -375,8 +375,9 @@ fn Session.put_document(mut s: Session, move document: Document) -> Document {
 /// Where a paragraph can be found in a document that another program wrote.
 priv struct Landmark { index: u64, from_end: u64, text: str }
 
-/// Shows `new`, which another program wrote over the file of this document. Undo brings back what was here before.
-pub fn Session.renew(mut s: Session, move new: Session) {
+/// Shows `new`, which another program wrote over the file of this document. Undo brings back what was here before. With `joins`
+/// it also takes back the last time, when nothing was changed here since.
+pub fn Session.renew(mut s: Session, move new: Session, joins: bool = false) {
     // Paragraphs can have other names in the new file, so the caret goes by what they say.
     let mark = s.landmark()
     let part = s.doc.editor.docx.part_of(s.story_tree())
@@ -384,8 +385,8 @@ pub fn Session.renew(mut s: Session, move new: Session) {
     let kind = s.story.kind
     let Session { doc, show_changes, .. } = move new
     let old = s.put_document(move doc)
-    before.bytes = size_of_document(old)
-    before.other = [move old]
+    let is_same_step = joins && !s.undo.is_empty() && !s.undo[s.undo.len() - 1].other.is_empty()
+    if !is_same_step { before.bytes = size_of_document(old); before.other = [move old] }
     s.show_changes = s.show_changes || show_changes
     s.refresh()
     s.enter(match kind {
@@ -398,7 +399,7 @@ pub fn Session.renew(mut s: Session, move new: Session) {
     s.focus = Spot { block: s.find_landmark(mark), offset }
     s.anchor = s.focus.clone()
     s.follow()
-    s.undo.push(move before)
+    if !is_same_step { s.undo.push(move before) }
     s.finish_change(.None)
     s.pending = .None
     s.saved = s.revision

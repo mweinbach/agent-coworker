@@ -41,6 +41,9 @@ struct Feed {
     now: u64 = 0,
     turn: str = "",
     turn_began: u64 = 0,
+    /// The rows came from a snapshot, and the server doesn't follow the chat from there yet. What it sends until then
+    /// comes again when it does.
+    waits: bool = false,
     /// Rows come from a snapshot, and groups are made at its end.
     loading: bool = false,
     /// How many rows know their day, today, and the quarter of an hour in which that was read.
@@ -85,7 +88,7 @@ struct Row {
     label: str = "",
     text: str = "",
     details: str = "",
-    /// Where the files of a message are, while the app that sent it runs.
+    /// Where the files of a message are, in the order of [[sent_parts]].
     files: Vec<str> = [],
     /// The blocks that no later word changes, and while a reply streams, what comes after `preview_end`.
     blocks: Vec<Block> = [],
@@ -95,6 +98,8 @@ struct Row {
     shown: u64 = 0,
     came_at: u64 = 0,
     finalized: bool = false,
+    /// It was read while its turn ran, so more of it may still come.
+    partial: bool = false,
     step: Option<Step> = .None,
     /// The page that the step made.
     live: Option<protocol.html_render.HtmlRenderRef> = .None,
@@ -141,9 +146,20 @@ fn Feed.index(mut f: Feed, turn: str, item: str, role: Role) -> Option<u64> {
     .Some(n)
 }
 
+/// More of a message came that was read when it was half written.
+priv fn Row.resume(mut row: Row) {
+    row.partial = false
+    row.finalized = false
+    row.blocks = []
+    row.tail = []
+    row.preview_end = 0
+    row.show_all()
+}
+
 fn Feed.stream(mut f: Feed, turn: str, item: str, role: Role, delta: str) {
-    if delta.is_empty() { return }
+    if delta.is_empty() || f.waits { return }
     let .Some(i) = f.index(turn,item,role) else { return }
+    if f.rows[i].partial { f.rows[i].resume() }
     if f.rows[i].finalized || f.rows[i].role != role { return }
     let fresh = f.rows[i].text.is_empty()
     let left = std.num.min(MAX_TEXT - f.total,MAX_ROW - f.rows[i].text.len())
@@ -170,7 +186,7 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     if n != body.len() || m != details.len() { f.skipped = true }
     let next = Row {
         turn: turn.clone(), item: item.clone(), role, label: shorten(label, 160),
-        text: body[..n].clone(), details: details[..m].clone(), finalized: done,
+        files: if !(role is .User) { [] } else if row.files.is_empty() { sent_parts(body[..n]).paths } else { row.files.clone() }, text: body[..n].clone(), details: details[..m].clone(), finalized: done,
         version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), live: row.live.clone(), drawn_h: row.drawn_h,
     }
     if role is .Agent | .Reason {
@@ -193,12 +209,22 @@ fn Feed.load(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value = .Nu
     let active = f.load_rows(thread,snapshot)
     f.stop_steps(active)
     f.stamp(snapshot)
+    f.waits = true
+    if active != "" {
+        for row in mut f.rows { if row.turn == active && row.role is .Agent | .Reason { row.partial = true } }
+    }
     f.loading = false
     f.turn = active.clone()
     f.turn_began = 0
     f.regroup()
     active
 }
+
+/// The server follows the chat from the end of the snapshot.
+fn Feed.follow(mut f: Feed) { f.waits = false }
+
+/// The turn ended while the chat was open.
+fn Feed.end_turn(mut f: Feed) { f.stop_steps("") }
 
 /// Nothing runs any more outside the active turn, though a turn that was cut off never said so of its steps.
 priv fn Feed.stop_steps(mut f: Feed, active: str) {
@@ -208,6 +234,7 @@ priv fn Feed.stop_steps(mut f: Feed, active: str) {
             let ended = step.clone()
             ended.state = .Stopped
             f.rows[i].step = .Some(move ended)
+            f.gather(i)
         }
     }
 }

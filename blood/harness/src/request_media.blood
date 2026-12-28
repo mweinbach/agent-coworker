@@ -1,0 +1,76 @@
+/// Pictures and files of earlier messages, before each request.
+///
+/// The transcript keeps them all, but not every request can. Another model may not take them, and together they grow past
+/// what a provider accepts. Either way every later message of the chat would fail.
+///
+/// Different from Rust on purpose: Rust sends them all each time.
+namespace harness
+
+/// Characters of base64 in one request. All providers take this much.
+const MAX_MEDIA: u64 = 18 * 1024 * 1024
+/// Pictures and files in one request.
+const MAX_MEDIA_ITEMS: u64 = 80
+
+fn InputCaps.takes(caps: InputCaps, kind: inference.MediaKind, source: inference.MediaSource) -> bool {
+    if source.is_picture(kind) { return caps.images }
+    match kind {
+        .Image => caps.images
+        .Document => caps.google || caps.native_pdf
+        .Audio | .Video => caps.google
+    }
+}
+
+priv fn weight(source: inference.MediaSource) -> u64 { if source is .Base64 { data, .. } { data.len() } else { 0 } }
+
+/// Which one, by its message and its place there.
+@derive(Copy)
+priv struct Kept { row: u64, block: u64, part: u64, weight: u64 }
+
+/// Puts words in the place of a picture or a file.
+priv fn leave_out(mut content: Vec<inference.ContentBlock>, block: u64, part: u64, why: str) {
+    let old = content[block].clone()
+    match old {
+        .Media { kind, .. } => content[block] = .Text { text: "[${kind.text()} omitted: $why]" }
+        .ToolResult { content: parts, tool_call_id, tool_name, structured_meta, is_error, provider_meta } => {
+            let all = parts.clone()
+            if all[part] is .Media { kind, .. } { all[part] = .Text { text: "[${kind.text()} omitted: $why]" } }
+            content[block] = .ToolResult { content: all, tool_call_id: tool_call_id.clone(), tool_name: tool_name.clone(), structured_meta: structured_meta.clone(), is_error, provider_meta: provider_meta.clone() }
+        }
+        _ => {}
+    }
+}
+
+/// The pictures and files of a message: which block, which part of it, the size, and whether the model takes it.
+priv fn media_in(m: inference.Message, caps: InputCaps) -> Vec<(u64, u64, u64, bool)> {
+    let out: Vec<(u64, u64, u64, bool)> = []
+    for b in 0..m.content.len() {
+        if m.content[b] is .Media { kind, source, .. } { out.push((b, 0, weight(source), caps.takes(kind, source))) }
+        if m.content[b] is .ToolResult { content, .. } {
+            for p in 0..content.len() { if content[p] is .Media { kind, source } { out.push((b, p, weight(source), caps.takes(kind, source))) } }
+        }
+    }
+    out
+}
+
+/// Puts words in place of what the model can't take, and of the oldest pictures and files when there are too many. Then it
+/// makes half of the room free at once, so that the beginning of the request stays the same for a while and the provider
+/// can keep it in its cache. The same transcript always gives the same request.
+fn fit_media(mut rows: Vec<inference.Message>, caps: InputCaps, room: u64 = MAX_MEDIA, items: u64 = MAX_MEDIA_ITEMS) {
+    let kept: Vec<Kept> = []
+    let (total, first): (u64, u64) = (0, 0)
+    for r in 0..rows.len() {
+        for (block, part, size, fits) in media_in(rows[r], caps) {
+            if !fits { leave_out(mut rows[r].content, block, part, "this model doesn't take it"); continue }
+            kept.push(Kept { row: r, block, part, weight: size })
+            total += size
+        }
+        if total <= room && kept.len() - first <= items { continue }
+        // What this message brought stays.
+        while first < kept.len() && kept[first].row < r && (total > room / 2 || kept.len() - first > items / 2) {
+            let old = kept[first]
+            total -= old.weight
+            leave_out(mut rows[old.row].content, old.block, old.part, "too many newer ones in this chat")
+            first += 1
+        }
+    }
+}

@@ -1,4 +1,5 @@
-/// Questions are private to the initiating socket and this exact running turn. The shared
+/// Questions are private to the owning socket and this exact running turn. When that socket
+/// goes, they wait for the next window that watches the chat, until they expire. The shared
 /// journal may carry a resolution, never a frame another client could use to grant access.
 /// A decision has to have been delivered before the same socket can consume it once.
 namespace server
@@ -9,9 +10,9 @@ priv fn agent_clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now()/1_000
 
 fn AgentState.place_question(mut q: AgentState, work: AgentTicket, id: str, raw: str) -> bool {
     let .Some(a) = q.active.get_cloned(work.agent) else { return false }
-    if a.turn != work.turn || a.stop || a.owner == "" || a.owner_gone || a.question.is_some() ||
+    if a.turn != work.turn || a.stop || (a.owner == "" && !a.owner_gone) || a.question.is_some() ||
         id.len() > 320 || !id.contains(work.turn) || raw.len() > 2_097_152 { return false }
-    a.question = .Some(AgentQuestion { id: id.clone(), frame: .Some(raw.clone()) })
+    a.question = .Some(AgentQuestion { id: id.clone(), frame: raw.clone() })
     q.active.insert(work.agent.clone(),move a)
     true
 }
@@ -19,7 +20,7 @@ fn AgentState.place_question(mut q: AgentState, work: AgentTicket, id: str, raw:
 /// Whether another question of this turn is open.
 priv fn AgentState.is_asking(q: AgentState, work: AgentTicket) -> bool {
     let .Some(a) = q.active.get_view(work.agent) else { return false }
-    a.turn == work.turn && !a.stop && !a.owner_gone && a.owner != "" && a.question.is_some()
+    a.turn == work.turn && !a.stop && (a.owner != "" || a.owner_gone) && a.question.is_some()
 }
 
 fn AgentState.take_answer(mut q: AgentState, work: AgentTicket, key: str, expired: bool) -> Option<Result<std.json.Value,str>> {
@@ -28,8 +29,8 @@ fn AgentState.take_answer(mut q: AgentState, work: AgentTicket, key: str, expire
     if a.turn != work.turn { return .Some(denied) }
     let .Some(slot) = a.question else { return .Some(denied) }
     if slot.id != key { return .Some(denied) }
-    if !expired && !a.stop && !a.owner_gone && slot.answer.is_none() { return .None }
-    let answer = if expired || a.stop || a.owner_gone { denied.clone() } else { slot.answer.clone() ?? denied.clone() }
+    if !expired && !a.stop && slot.answer.is_none() { return .None }
+    let answer = if expired || a.stop { denied.clone() } else { slot.answer.clone() ?? denied.clone() }
     let .Some(current) = q.active.remove(work.agent) else { return .Some(denied) }
     current.question = .None
     q.active.insert(work.agent.clone(),move current)
@@ -64,7 +65,7 @@ fn agent_answer(owner: str, id: str, answer: Result<std.json.Value,protocol.Faul
             let .Some(current) = q.active.get_view(key) else { continue }
             if current.stop || current.owner != owner { continue }
             let .Some(open) = current.question else { continue }
-            if open.id != id || open.frame.is_some() || open.answer.is_some() { continue }
+            if open.id != id || !open.sent || open.answer.is_some() { continue }
             let .Some(a) = q.active.get_cloned(key) else { return false }
             let .Some(slot) = a.question else { return false }
             slot.answer = .Some(match answer {
@@ -91,7 +92,9 @@ fn agent_disconnect(owner: str) needs { AgentPool } {
             if a.owner == owner {
                 a.owner = ""
                 a.owner_gone = true
-                a.question = .None
+                // A phone loses its questions with its access.
+                if is_phone(owner) { a.question = .None }
+                if a.question is .Some(open) { a.question = .Some(unsent(open)) }
             }
             for pending in mut a.pending { if pending.owner == owner { pending.owner = "" } }
             q.active.insert(key.clone(),move a)
@@ -105,13 +108,14 @@ fn AgentState.drain_events(mut q: AgentState, owner: str) -> Vec<str> {
         let .Some(current) = q.active.get_view(key) else { continue }
         if current.owner != owner || current.stop { continue }
         let .Some(visible) = current.question else { continue }
-        let .Some(raw) = visible.frame else { continue }
+        if visible.sent { continue }
+        let raw = visible.frame
         // Limit each socket write to one pending approval; cancellation drops it in place.
-        if raw.len() > OWNER_BYTES - mail.used { break }
+        if raw.len() > OWNER_BYTES.saturating_sub(mail.used) { break }
         mail.frames.push(raw.clone())
         let .Some(a) = q.active.get_cloned(key) else { break }
         let .Some(slot) = a.question else { break }
-        slot.frame = .None
+        slot.sent = true
         a.question = .Some(slot)
         q.active.insert(key.clone(),move a)
         break
@@ -119,14 +123,30 @@ fn AgentState.drain_events(mut q: AgentState, owner: str) -> Vec<str> {
     mail.frames
 }
 
+/// A peer that watches an agent's own thread reads its transcript from the journal, so it must not get it twice.
+priv fn comes_from_journal(peer: Peer, frame: str) -> bool {
+    if !peer.watches.any({ w => frame.contains(w.thread) }) { return false }
+    let .Ok(v) = try std.json.Value.parse(frame) else { return false }
+    let .Some(method) = loose.string_at(v,"method") else { return false }
+    // Resolutions name the chat that was asked, and the journal has them under the agent.
+    if method == "serverRequest/resolved" || !harness.persistable(method) { return false }
+    let .Some(params) = v.get_view("params") else { return false }
+    let .Some(thread) = loose.string_at(params,"threadId") else { return false }
+    peer.watches.any({ w => w.thread == thread })
+}
+
 fn agent_events(home: harness.Home, mut peer: Peer, _sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Vec<str>
     needs { harness.Disk, AgentPool } {
     if peer.agent_owner.is_empty() || !peer.ready || peer.http { return [] }
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)
-    let frames = shared.with_mutex { mut q => q.drain_events(peer.agent_owner) }
+    let frames = shared.with_mutex { mut q =>
+        q.adopt(peer.agent_owner,[w.thread.clone() for w in peer.watches])
+        q.drain_events(peer.agent_owner)
+    }
     let out: Vec<str> = []
     for frame in frames {
+        if comes_from_journal(peer,frame) { continue }
         // Lifecycle notifications can be muted. Questions and replies cannot.
         let parsed: Option<std.json.Value> = if peer.retry_lineage && peer.muted.is_empty() { .None } else { try std.json.Value.parse(frame) }
         if parsed is .Some(v) && v.get_view("id").is_none() && loose.string_at(v,"method") is .Some(name) {

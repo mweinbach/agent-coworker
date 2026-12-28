@@ -1,5 +1,6 @@
 // See shell.h. `ui` owns the application object, its delegate and the windows, and pumps the events.
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 #include "mac.h"
 #include "mark.h"
@@ -431,3 +432,31 @@ uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len) {
 uint64_t cowork_shell_clipboard(uint64_t kind, uint8_t *out, size_t cap) { (void)kind; (void)out; (void)cap; return 0; }
 
 void cowork_shell_yield(void) {}
+
+uint64_t cowork_shell_photo(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:bytes length:len];
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (!source) return 0;
+        NSDictionary *how = @{
+            (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @2560,
+        };
+        CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)how);
+        CFRelease(source);
+        if (!image) return 0;
+        NSMutableData *made = [NSMutableData data];
+        CGImageDestinationRef target = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)made, CFSTR("public.jpeg"), 1, NULL);
+        BOOL done = NO;
+        if (target) {
+            CGImageDestinationAddImage(target, image, (__bridge CFDictionaryRef)@{ (__bridge id)kCGImageDestinationLossyCompressionQuality: @0.88 });
+            done = CGImageDestinationFinalize(target);
+            CFRelease(target);
+        }
+        CGImageRelease(image);
+        if (!done || made.length > cap) return 0;
+        memcpy(out, made.bytes, made.length);
+        return made.length;
+    }
+}

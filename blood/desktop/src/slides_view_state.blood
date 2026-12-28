@@ -632,7 +632,11 @@ priv fn Slides.settle(mut d: Slides, move answer: SlideAnswer) {
             d.keep_others = false
             d.reveal()
         }
-        .Failed { message } => { d.ending = false; d.committing = false; d.later = []; d.file.saving = .None; d.keep_others = false; d.resume = .None; d.error = message }
+        .Failed { message } => {
+            // The new version of the file can't be shown. This one stays, and saving it asks first.
+            if std.mem.take(mut d.file.coming).is_some() { d.file.newer = true }
+            d.ending = false; d.committing = false; d.later = []; d.file.saving = .None; d.keep_others = false; d.resume = .None; d.error = message
+        }
         .Typing { of, words, is_new } => d.start_typing(of,words,is_new)
         .Copied { text, token, .. } => { d.clip.write = .Some(text); d.clip.token = token }
         .Loaded { path, goal, bytes, link, error } => d.place_file(last_name(path),move goal,move bytes,link,error)

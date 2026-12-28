@@ -160,7 +160,6 @@ priv fn MemoryStore.with_read<T>(
         let db = open_when_free(path, false, std.crypto.SipKey.random()?, 5_000)?
         defer bsqlite.Database.close(move db)
         let ready: Option<bool> = try {
-            run(mut db, "PRAGMA busy_timeout=5000")?
             let has_tables = !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'")?.is_empty()
                 && !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'")?.is_empty()
             has_tables && imported(mut db)?
@@ -204,7 +203,6 @@ priv fn MemoryStore.with_db<T>(
     let db = open_when_free(path, true, std.crypto.SipKey.random()?, 5_000)?
     defer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
-    run(mut db, "PRAGMA busy_timeout=5000")?
     run(mut db, "PRAGMA journal_mode=WAL")?
     run(mut db, "PRAGMA synchronous=NORMAL")?
     harden_sqlite_family(path)

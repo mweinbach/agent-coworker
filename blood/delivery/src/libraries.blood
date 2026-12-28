@@ -1,0 +1,83 @@
+/// The Linux app needs `libwgpu_native.so`, which no distribution has. Its build looks for it in a folder of the computer
+/// that built it. The package brings it along, and the copy of the program in the package looks beside itself.
+namespace delivery
+
+const WGPU: str = "libwgpu_native.so"
+/// All Windows programs need this one from Microsoft's compiler. Windows itself doesn't have it, and programs may bring it along.
+const VCRUNTIME: str = "vcruntime140.dll"
+
+/// What a copy writes at `at` instead of what the original has there.
+struct Patch { at: u64, bytes: Vec<u8> }
+
+priv const HERE: str = "$$ORIGIN"
+
+/// The library folder that the program has, changed to its own folder. Nothing for a program that doesn't need the library.
+fn beside_itself(path: str) -> Option<Patch> needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    let fd = updater.open_regular(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = part(fd,0,64)?
+    // 64-bit and little-endian, as both processors that we build for.
+    if head.len() < 64 || head[0..6] != b"\x7FELF\x02\x01" { return .None }
+    let odd = updater.refused("Can't read the libraries of ${path}")
+    let (table,size,count) = (number(head,32,8),number(head,54,2),number(head,56,2))
+    if size < 56 || count > 256 { fail odd }
+    let rows = part(fd,table,size*count)?
+    if rows.len() != size*count { fail odd }
+    let loads: Vec<(u64,u64,u64)> = []
+    let dynamic = (0u64,0u64)
+    for i in 0..count {
+        let r = rows[i*size..(i+1)*size]
+        let kind = number(r,0,4)
+        if kind == 1 { loads.push((number(r,16,8),number(r,8,8),number(r,32,8))) }
+        if kind == 2 { dynamic = (number(r,8,8),number(r,32,8)) }
+    }
+    if dynamic.1 == 0 || dynamic.1 > 65_536 { return .None }
+    let entries = part(fd,dynamic.0,dynamic.1)?
+    let needed: Vec<u64> = []
+    let (names,length,search): (u64,u64,Option<u64>) = (0,0,.None)
+    for i in 0..entries.len()/16 {
+        let value = number(entries,i*16+8,8)
+        match number(entries,i*16,8) {
+            1 => needed.push(value)
+            5 => names = value
+            10 => length = value
+            15 | 29 => search = .Some(value)
+            _ => {}
+        }
+    }
+    let at: Option<u64> = .None
+    for (address,offset,bytes) in loads { if names >= address && names - address < bytes { at = .Some(offset + (names - address)) } }
+    let .Some(start) = at else { fail odd }
+    if length > 16_777_216 { fail odd }
+    let text = part(fd,start,length)?
+    if !needed.any(|n| word(text,n) == WGPU) { return .None }
+    let .Some(folder) = search else { fail updater.refused("${path} needs ${WGPU} but has no library folder. Link it with -rpath.") }
+    let old = word(text,folder)
+    if old == HERE { return .None }
+    if old.len() < HERE.len() { fail updater.refused("The library folder in ${path} is too short to change.") }
+    let bytes = std.bytes.of_str(HERE)
+    while bytes.len() < old.len() { bytes.push(0) }
+    .Some(Patch { at: start + folder, bytes })
+}
+
+priv fn part(fd: std.os.Fd, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < n {
+        let got = std.sys.Fs.read_at(fd,at+out.len(),n-out.len(),mut out)?
+        if got == 0 { break }
+    }
+    out.into_vec()
+}
+
+priv fn number(b: [u8], at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..n { if at + i < b.len() { out = out | (b[at+i].to_u64() << (8*i)) } }
+    out
+}
+
+priv fn word(b: [u8], at: u64) -> str {
+    let end = at
+    while end < b.len() && b[end] != 0 { end += 1 }
+    if at >= b.len() { return "" }
+    std.text.from_utf8_slice(b[at..end]) ?? ""
+}

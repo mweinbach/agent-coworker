@@ -47,12 +47,22 @@ only its launcher settings.
 Both native clients accept `--allow-provider-settings` for local sign-in controls, `--enable-provider NAME` for each allowed model source, `--enable-tools` for the full catalog and `--enable-mcp` for configured servers. `--provider-program NAME=/absolute/path` additionally binds a CLI executable to an already enabled provider. The server rechecks every selected path. Without one, the server uses an installed program or downloads it, see [Allow downloads](../README.md#allow-downloads). Selecting an executable does not sign you in. The Claude Code CLI owns its own sign-in. Remote access is a separate, per-connection confirmation on the settings page. It starts on loopback and requires a new grant to bind a chosen LAN address.
 
 An unspecified home uses
-`COWORK_HOME_OVERRIDE`, then `~/.cowork-blood-desktop`. The preview does not adopt or migrate the
-shipping profile. Project history, theme and a small preference allowlist live in
+`COWORK_HOME_OVERRIDE`, then `~/.cowork-blood-desktop`. The `cowork` command uses the same home, and
+without launch flags the providers, tools and memory mode that you allowed in the app. Only one of them
+can use a home at a time. Project history, theme and a small preference allowlist live in
 `desktop-preferences.json` inside that directory. The server owns transcripts, provider
 state and models. One process has one main window and any number of small ones:
 quick chat, a single chat and the overview. They share the main window's server.
 Switching projects restarts it. Keep each profile isolated while comparing different builds.
+
+### Coming from the Rust app
+
+If `~/.cowork` holds the data of the Rust app, the welcome guide and **Settings → Chats** offer
+to bring it over. The server then copies the chats, saved keys, MCP servers, skills, plugins, memories
+and settings before it starts to serve, and the app adds the projects and the theme. What this home
+already has stays as it is, so you can do it again later to get newer chats. The Rust app keeps
+everything and still works. You sign in again where a browser sign-in was used, such as Codex or some
+MCP servers, because such a sign-in can't be shared by two apps. Backups, downloads and paired phones stay behind.
 
 The app starts its server with tools and MCP servers allowed, and with memory
 on `auto`. The switches in Settings decide: Tools for all chats, Enable MCP

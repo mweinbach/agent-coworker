@@ -9,6 +9,7 @@ pub fn main() -> u8 {
 
 pub fn run_cli(args: [str]) -> u8 needs { App } {
     let a = parse_args(args) catch { e => { error_line(e.message); return 2 } }
+    if a.version { output("cowork ${client.own_version()}\n"); return 0 }
     if a.help != "" { output(a.help); return 0 }
     if a.migrate {
         let home = if a.options.home == "" { config.home_dir(std.sys.Env.snapshot()) } else { config.canonicalize(a.options.home) }

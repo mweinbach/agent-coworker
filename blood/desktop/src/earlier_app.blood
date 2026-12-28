@@ -1,0 +1,267 @@
+/// Someone who used the Rust app finds their chats, projects, settings and saved keys here again, when they ask for it.
+/// The server copies what lies in `~/.cowork`. The window has the projects and the theme from the file of the other app.
+/// Nothing changes in the other app, and it can be done again later to get newer chats.
+namespace desktop
+
+@derive(Copy, Eq)
+enum EarlierStage {
+    /// The user can ask for it.
+    Offered,
+    /// The server has to start again to copy.
+    Asked, Copying, Done, Failed,
+}
+
+struct EarlierApp {
+    /// The `.cowork` folder of the other app. Empty if there is none.
+    folder: str = "",
+    /// Where the other app keeps its window's state.
+    state: str = "",
+    stage: EarlierStage = .Offered,
+    /// Where chats without a project go.
+    chats: str = "",
+    projects: u64 = 0,
+    summary: str = "",
+    sign_in: str = "",
+    problems: Vec<str> = [],
+}
+
+/// A file of settings beside years of projects.
+priv const MAX_STATE: u64 = 16_777_216
+
+/// Whether there is something of another Cowork to bring.
+fn EarlierApp.find(env: std.sys.EnvMap, home: str) -> EarlierApp needs { std.sys.Fs } {
+    let user = env.get("HOME") ?? env.get("USERPROFILE") ?? ""
+    if !std.path.is_abs_in(std.path.host_flavor(),user) || home == "" { return EarlierApp {} }
+    let folder = config.join(user,".cowork")
+    let own = config.join(home,".cowork")
+    if allowed(folder,own) || allowed(own,folder) { return EarlierApp {} }
+    let any = false
+    for name in ["sessions.db","sessions","auth/connections.json","config/config.json"] { if std.sys.Fs.exists(config.join(folder,name)) ?? false { any = true } }
+    if !any { return EarlierApp {} }
+    let state = ""
+    if config.system_config_dir(env) is .Some(base) {
+        for name in ["Cowork","desktop"] {
+            let path = config.join(config.join(base,name),"state.json")
+            if state == "" && (std.sys.Fs.exists(path) ?? false) { state = path }
+        }
+    }
+    EarlierApp { folder, state }
+}
+
+/// The folders of the other app's projects, in its order, and its theme.
+fn earlier_state(body: str) -> (Vec<str>,str) {
+    let v = std.json.Value.parse(body) ?? .Null
+    let ids: Vec<str> = []
+    let paths: Vec<str> = []
+    if get(v,"workspaces") is .List { items } {
+        for i in 0..items.len() {
+            let w = items[i]
+            let quick = string(w,"workspaceKind") == "oneOffChat" || get(w,"oneOffChat").as_bool() == .Some(true)
+            let path = string(w,"path")
+            if quick || get(w,"archived").as_bool() == .Some(true) || !project_path(path) || paths.contains(path) { continue }
+            ids.push(string(w,"id"))
+            paths.push(path)
+        }
+    }
+    let sorted: Vec<str> = []
+    for id in strings(v,"workspaceOrder",4096) { for i in 0..ids.len() { if ids[i] == id && !sorted.contains(paths[i]) { sorted.push(paths[i].clone()) } } }
+    for path in paths { if !sorted.contains(path) { sorted.push(path.clone()) } }
+    (sorted,string(get(v,"desktopSettings"),"theme"))
+}
+
+/// The user asked for it. The server that runs has to stop first, as only one can use the home.
+fn State.ask_earlier(mut s: State) {
+    if s.mode != .Main || s.earlier.folder == "" || s.server != "" || s.earlier.stage is .Asked | .Copying { return }
+    if s.at_work() || s.pending_auth || s.is_saving() || s.pending_file_changes() || s.backups.writing() {
+        s.error = "Finish the current action or save your changes first."
+        return
+    }
+    s.error = ""
+    s.earlier.stage = .Asked
+    s.effects.push(.BringOver)
+}
+
+fn State.bring_earlier(mut s: State) needs { std.sys.Fs, std.sys.Random } {
+    if !(s.earlier.stage is .Asked) { return }
+    let .Some(chats) = s.quick_folder() else { s.earlier.stage = .Offered; return }
+    s.earlier = EarlierApp { folder: s.earlier.folder.clone(), state: s.earlier.state.clone(), stage: .Asked, chats }
+    let body: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(s.earlier.state,MAX_STATE)?
+        std.text.from_utf8_slice(bytes.view_of())?.clone()
+    }
+    let (paths,theme) = earlier_state(body ?? "")
+    for path in paths {
+        if !s.persist_projects || s.projects.contains(path) || s.projects.len() >= MAX_PROJECTS { continue }
+        if (try std.sys.Fs.stat(path)) is .Ok(info) && info.kind is .Dir { s.projects.push(path.clone()); s.earlier.projects += 1 }
+    }
+    // Not through `act`, which takes nothing but the guide itself before the first chat.
+    for look in LOOKS {
+        if s.setup.status != .Pending || look.id() != theme { continue }
+        s.pages.options.look = look
+        s.apply_look()
+        if look == .System { s.effects.push(.ReadLook) }
+    }
+    if s.choosing_first_project { s.open_quick_home() } else { s.reconnect = true }
+    s.effects.push(.Remember)
+}
+
+/// What the next server has to copy. Only that one, as a second one would find nothing new.
+fn State.take_bring(mut s: State) -> Option<client.Bring> {
+    if !(s.earlier.stage is .Asked) || s.earlier.chats == "" { return .None }
+    s.earlier.stage = .Copying
+    .Some(client.Bring { from: s.earlier.folder.clone(), chats: s.earlier.chats.clone() })
+}
+
+/// The server stopped before it said that it was done. What it had copied stays, and the rest comes the next time.
+fn State.earlier_cut_off(mut s: State) {
+    if !(s.earlier.stage is .Copying) { return }
+    s.earlier.stage = .Failed
+    s.earlier.summary = "It stopped before everything was copied. Try again to get the rest."
+}
+
+fn State.brought_over(mut s: State, report: std.json.Value) needs { std.sys.Fs } {
+    if !(s.earlier.stage is .Copying) { return }
+    let why = string(report,"error")
+    if why != "" {
+        s.earlier.stage = .Failed
+        s.earlier.summary = why
+        return
+    }
+    let before = s.setup_models.grants.providers.len()
+    s.recall_allowed()
+    // The server that runs doesn't have the providers whose keys came along.
+    if s.setup_models.grants.providers.len() != before { s.reconnect = true }
+    s.earlier.stage = .Done
+    s.earlier.summary = s.earlier.told(report)
+    s.earlier.sign_in = listed([provider_words(id) for id in strings(report,"signIn",64)])
+    s.earlier.problems = strings(report,"problems",16)
+    let failed = loose.count_at(report,"failed") ?? 0
+    if failed > 0 { s.earlier.problems.push(if failed == 1 { "One chat could not be read." } else { "$failed chats could not be read." }) }
+}
+
+priv fn EarlierApp.told(e: EarlierApp, report: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    let chats = loose.count_at(report,"chats") ?? 0
+    let items = loose.count_at(report,"items") ?? 0
+    if chats > 0 { parts.push(counted(chats,"chat")) }
+    if e.projects > 0 { parts.push(counted(e.projects,"project")) }
+    let keys = strings(report,"keys",64)
+    if !keys.is_empty() { parts.push("your access to ${listed([provider_words(id) for id in keys])}") }
+    if items > 0 { parts.push("your settings and skills") }
+    if parts.is_empty() { "Everything was here already." } else { "Brought over ${listed(parts)}." }
+}
+
+/// "a, b and c".
+priv fn listed(words: [str]) -> str {
+    let out = ""
+    for i in 0..words.len() { out.push(if i == 0 { "" } else if i + 1 == words.len() { " and " } else { ", " }); out.push(words[i]) }
+    out
+}
+
+/// The names of providers while no server runs that knows them. A MCP server has its own.
+priv fn provider_words(id: str) -> str {
+    match id {
+        "google" => "Google", "openai" => "OpenAI", "anthropic" => "Anthropic", "bedrock" => "Amazon Bedrock", "baseten" => "Baseten",
+        "together" => "Together AI", "fireworks" => "Fireworks AI", "firepass" => "Fire Pass", "nvidia" => "NVIDIA", "lmstudio" => "LM Studio",
+        "minimax" => "MiniMax", "opencode-go" => "OpenCode Go", "opencode-zen" => "OpenCode Zen", "codex-cli" => "Codex CLI",
+        "claude-sdk" => "Claude Code", "antigravity-acp" => "Antigravity", _ => id.clone()
+    }
+}
+
+/// The offer, how it goes, and what came, in the guide for new users.
+fn earlier_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let e = s.earlier
+    if e.folder == "" { return }
+    let card = setup_card(mut v,p)
+    let q = p.on(p.bg)
+    v.col("earlier",ui.Box { style: card, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v => earlier_words(s,mut v,q) }
+}
+
+fn earlier_words(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let e = s.earlier
+    match e.stage {
+        .Offered => {
+            paragraph(mut v,"title","You already have Cowork on this computer",p.text,14.0,ui.FACE_SEMIBOLD)
+            paragraph(mut v,"about","Copy its chats, projects, settings and saved keys to this app. Nothing changes in the other one, and both keep working.",p.dim,13.0)
+            v.row("do",ui.Box {}) { mut v => action(mut v,p,"bring","Bring them over",.Soft,.BringOver) }
+        }
+        .Asked | .Copying => {
+            paragraph(mut v,"title","Copying your chats and settings…",p.text,14.0,ui.FACE_SEMIBOLD)
+            paragraph(mut v,"about","With many chats this can take a few minutes.",p.dim,13.0)
+        }
+        .Done => {
+            paragraph(mut v,"title",e.summary,p.text,14.0,ui.FACE_SEMIBOLD)
+            if e.sign_in != "" { paragraph(mut v,"sign","Sign in again to ${e.sign_in}. Such a sign-in works in one app at a time.",p.dim,13.0) }
+            for i in 0..std.num.min(4,e.problems.len()) { paragraph(mut v,"problem-$i",shorten(e.problems[i],260),p.danger,13.0) }
+        }
+        .Failed => {
+            paragraph(mut v,"title","Your earlier Cowork could not be copied",p.text,14.0,ui.FACE_SEMIBOLD)
+            paragraph(mut v,"about",shorten(e.summary,260),p.danger,13.0)
+            v.row("do",ui.Box {}) { mut v => action(mut v,p,"again","Try again",.Soft,.BringOver) }
+        }
+    }
+}
+
+test "projects of the other app come in its order, without chats, archived and odd ones" {
+    let (paths,theme) = earlier_state(r#"{"workspaces":[
+        {"id":"a","name":"A","path":"/work/a"},{"id":"b","name":"B","path":"/work/b","archived":true},
+        {"id":"c","name":"C","path":"/work/c"},{"id":"d","name":"D","path":"/work/d","workspaceKind":"oneOffChat"},
+        {"id":"e","name":"E","path":"relative"},{"id":"f","name":"F","path":"/work/a"},{"id":"g","name":"G","path":"/work/g","oneOffChat":true}
+    ],"workspaceOrder":["c","nobody","a"],"desktopSettings":{"theme":"light"}}"#)
+    assert paths == ["/work/c","/work/a"] && theme == "light"
+    for bad in ["","[]","{}",r#"{"workspaces":[1,null,{}]}"#] { assert earlier_state(bad).0.is_empty() }
+}
+
+test "someone with the Rust app is offered to bring it over, once per click, and sees what came" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let user = tmp.path().clone()
+        let home = config.join(user,".cowork-blood-desktop")
+        let project = config.join(user,"work")
+        for dir in [home.clone(),project.clone(),config.join(user,".cowork"),config.join(user,"config/Cowork")] { std.sys.Fs.make_dir_all(dir)? }
+        let env = std.sys.EnvMap.from([("HOME",user.clone()),("USERPROFILE",user.clone()),("XDG_CONFIG_HOME",config.join(user,"config")),("APPDATA",config.join(user,"config"))])?
+        // An empty folder is no app.
+        assert EarlierApp.find(env,home).folder == ""
+        std.sys.write_text(config.join(user,".cowork/sessions.db"),"x")?
+        // This app in the home of the user has the same folder.
+        assert EarlierApp.find(env,user).folder == ""
+        if !(std.os.target() is .MacOs) {
+            let there = loose.object([("workspaces",loose.list([loose.object([("id",loose.text("w")),("path",loose.text(project))])])),("desktopSettings",loose.object([("theme",loose.text("light"))]))])
+            std.sys.write_text(config.join(user,"config/Cowork/state.json"),there.encode())?
+        }
+        let s = State { home: home.clone() }
+        s.earlier = EarlierApp.find(env,home)
+        s.prepare_project("",false)
+        assert s.screen == .Onboarding && s.earlier.folder == config.join(user,".cowork")
+        let scene = ui.Scene.open<Msg>(4096,900.0,800.0)
+        let host = ui.FakeShell {}
+        let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+        let tree = accessibility_tree(scene)
+        assert tree.contains("You already have Cowork") && tree.contains("Bring them over")
+        s.act(.BringOver)
+        s.act(.BringOver)
+        assert s.earlier.stage == .Asked && s.effects.len() == 1 && s.take_bring().is_none()
+        s.effects.clear()
+        s.bring_earlier()
+        assert s.root != "" && s.one_off && s.reconnect && s.screen == .Onboarding
+        if s.earlier.state != "" { assert s.projects == [project] && s.earlier.projects == 1 && !s.dark }
+        // The disconnect before the next server is not the end of it.
+        s.closed("")
+        let order = s.take_bring() ?? fail NotFound {}
+        assert order.from == s.earlier.folder && order.chats == s.root && s.take_bring().is_none()
+        s.reconnect = false
+        std.sys.Fs.make_dir_all(config.join(home,".cowork/auth"))?
+        std.sys.write_text(config.join(home,".cowork/auth/connections.json"),r#"{"services":{"google":{"mode":"api_key","apiKey":"made-up"}}}"#)?
+        s.brought_over(std.json.Value.parse(r#"{"type":"brought_over","chats":3,"known":0,"failed":1,"items":2,"keys":["google"],"signIn":["codex-cli","notion"],"problems":[]}"#)?)
+        assert s.earlier.stage == .Done && s.reconnect && s.setup_models.grants.providers == [.Google]
+        assert s.earlier.summary.starts_with("Brought over 3 chats") && s.earlier.summary.ends_with("your access to Google and your settings and skills.")
+        assert s.earlier.sign_in == "Codex CLI and notion" && s.earlier.problems == ["One chat could not be read."]
+        // A server that breaks off says nothing, and the user can try again.
+        s.earlier.stage = .Copying
+        s.closed("Server closed the connection.")
+        assert s.earlier.stage == .Failed
+        s.act(.BringOver)
+        assert s.earlier.stage == .Asked
+    }
+}

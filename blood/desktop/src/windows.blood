@@ -260,6 +260,7 @@ fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui_
                 let n = window_of(id) ?? 0
                 if n == 0 { d.main.got_file(id,status,move body) } else if d.at(n) is .Some(i) { d.small[i].got_file(id,status,move body) }
             }
+            .BroughtOver(report) => d.main.brought_over(report)
             .Page { id, url } => {
                 d.main.got_page(id,url)
                 for s in mut d.small { s.got_page(id,url) }

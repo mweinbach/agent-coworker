@@ -1,0 +1,94 @@
+/// Someone who used the Rust app has chats, settings and keys in `~/.cowork`. This copies them into the home of this app.
+///
+/// - Nothing in the old home changes, apart from the short lock that both apps take while they write chats. Both apps
+///   can go on side by side, and each has its own chats from then on.
+/// - Nothing here is replaced. What this home already has wins, so it can run again and then brings only what is new.
+/// - API keys come along. Sign-ins through a browser don't: the services replace such a token at every renewal, so with
+///   two copies one of the apps would be signed out. The report names them, and the user signs in again.
+/// - Never a token of a Claude subscription. Claude Code keeps its own sign-in.
+/// - Backups, downloads, logs and paired phones stay behind.
+namespace bring_over
+
+pub struct Order {
+    /// The `.cowork` folder of the other app.
+    pub from: str,
+    /// The `.cowork` folder of this one. No server may use it.
+    pub to: str,
+    /// Where chats without a project work here. In the other app each had a folder of its own.
+    pub chats: str,
+}
+
+@derive(Eq, Show)
+pub struct Report {
+    pub chats: u64 = 0,
+    /// Chats that were here already.
+    pub known: u64 = 0,
+    /// Chats that couldn't be read.
+    pub failed: u64 = 0,
+    /// Providers whose key or credentials came along.
+    pub keys: Vec<str> = [],
+    /// Providers and MCP servers that the user has to sign in to again.
+    pub sign_in: Vec<str> = [],
+    /// Skills, plugins, memories and settings files that came along.
+    pub items: u64 = 0,
+    /// What couldn't come along, for the user.
+    pub problems: Vec<str> = [],
+}
+
+/// Why nothing was brought over, for the user.
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+/// The largest settings file we read.
+const MAX_SETTINGS: u64 = 16_777_216
+
+/// Settings files of the user. All are JSON.
+priv const SETTINGS: [str; 5] = ["config.json", "mcp-servers.json", "model-preferences.json", "custom-models.json", "plugins.json"]
+
+/// Folders in which every entry is one thing, such as a skill.
+priv const COLLECTIONS: [str; 7] = ["skills", "disabled-skills", "plugins", "agent-profiles", "workflows", "memories", "memory"]
+
+pub fn bring(order: Order) -> Report needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Refused } {
+    let here = try std.sys.Fs.lstat(order.from)
+    if !(here is .Ok(s) && s.kind is .Dir) { fail Refused { message: "There is no folder ${order.from}." } }
+    if config.is_inside(order.from, order.to) || config.is_inside(order.to, order.from) {
+        fail Refused { message: "Choose the folder of another Cowork, not this one." }
+    }
+    let report = Report {}
+    // Chats come first. They matter most, and if the disk is full nothing else needs to be tried.
+    let temp = std.test.TempDir.new_in(order.to, "bring-over") catch {
+        _ => fail Refused { message: "Can't write to ${order.to}. Check that the disk isn't full." }
+    }
+    defer std.test.TempDir.close_quiet(move temp)
+    bring_chats(order, temp.path(), mut report)
+    bring_memories(order, temp.path(), mut report)
+    bring_keys(order, mut report)
+    for name in SETTINGS {
+        match try fill_settings(old_config(order, name), new_config(order, name)) {
+            .Ok(changed) => if changed { report.items += 1 }
+            .Err(_) => report.problems.push("The settings in $name could not be read.")
+        }
+    }
+    for name in COLLECTIONS { bring_entries(config.join(order.from, name), config.join(order.to, name), name, mut report) }
+    let pages = config.join(order.from, "html-renders")
+    let lost = fill_folder(pages, config.join(order.to, "html-renders"))
+    if lost > 0 { report.problems.push(if lost == 1 { "One page from a chat could not be copied." } else { "$lost pages from chats could not be copied." }) }
+    report
+}
+
+priv fn old_config(o: Order, name: str) -> str { config.join(config.join(o.from, "config"), name) }
+
+priv fn new_config(o: Order, name: str) -> str { config.join(config.join(o.to, "config"), name) }
+
+pub fn Report.json(r: Report) -> str {
+    loose.object([
+        ("type", loose.text("brought_over")),
+        ("chats", std.json.Value.from_u64(r.chats)), ("known", std.json.Value.from_u64(r.known)),
+        ("failed", std.json.Value.from_u64(r.failed)), ("items", std.json.Value.from_u64(r.items)),
+        ("keys", words(r.keys)), ("signIn", words(r.sign_in)), ("problems", words(r.problems)),
+    ]).encode()
+}
+
+priv fn words(all: Vec<str>) -> std.json.Value { loose.list([loose.text(w) for w in all]) }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }

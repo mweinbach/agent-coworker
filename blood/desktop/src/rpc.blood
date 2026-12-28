@@ -44,6 +44,7 @@ fn State.ready(mut s: State) {
 
 fn State.closed(mut s: State, reason: str) {
     s.reset_setup_models()
+    s.earlier_cut_off()
     s.link = .Offline
     s.live_pages.disconnect()
     for h in mut s.helper { h.live_pages.disconnect() }

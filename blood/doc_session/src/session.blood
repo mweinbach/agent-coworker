@@ -416,6 +416,13 @@ pub fn Session.renew(mut s: Session, move new: Session, joins: bool = false) {
     s.saved = s.revision
 }
 
+/// Like [[Session.renew]] with changes that no file has yet, such as those of a [[Session.rescue_copy]]. There is something to save after it.
+pub fn Session.recover(mut s: Session, move copy: Session) {
+    let saved = s.saved
+    s.renew(move copy)
+    s.saved = saved
+}
+
 /// Roughly the memory of a document.
 priv fn size_of_document(d: Document) -> u64 {
     let sum: u64 = 0

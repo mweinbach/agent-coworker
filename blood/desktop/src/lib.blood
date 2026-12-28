@@ -43,6 +43,7 @@ pub fn main() -> u8 {
 }
 
 pub fn run_desktop(args: [str]) -> u8 needs { MainThread } {
+    if args.len() == 1 && args[0] is "--version" | "-V" { std.sys.Stdio.write_out("cowork-desktop ${client.own_version()}\n") ?? return 1; return 0 }
     if args.len() == 1 && args[0] == "--verify-window" { return verify_window() }
     if !args.is_empty() && args[0] == "--ui-perf" { return ui_perf(args) }
     if args.len() == 1 && args[0] == "--verify-loopback" {
@@ -62,6 +63,7 @@ bundle MainThread = { ui.WindowHost, ui_desktop.Host, native_shell.System, nativ
 /// bytes. Reconnect drops the old task and its questions before creating a new one.
 priv fn run(args: [str]) -> u8 needs { MainThread } {
     let s = State {}
+    s.release = installed_build()
     let startup = client.Startup {}
     let i: u64 = 0
     while i < args.len {
@@ -111,19 +113,8 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     if s.home == "" { s.home = std.sys.Env.var("COWORK_HOME_OVERRIDE") ?? "" }
     s.user_home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
     if s.home == "" {
-        // The Blood preview gets a dedicated development profile. It never
-        // migrates, opens or adopts a shipping client's default home.
-        let user = s.user_home.clone()
-        if !host_path.is_abs(user) {
-            std.sys.Stdio.eprintln("Supply a dedicated development directory with --home.")
-            return 2
-        }
-        s.home = host_path.join(user,".cowork-blood-desktop")
-        if !(std.sys.Fs.exists(s.home) ?? false) {
-            std.sys.Fs.create_dir_mode(s.home,448) catch {
-                _ => { std.sys.Stdio.eprintln("Could not create an isolated home. Set --home explicitly."); return 2 }
-            }
-        }
+        // Blood has a home of its own. The one of the Rust app is only read, when the user brings it over.
+        s.home = client.usual_home() catch { client.Error { message } => { std.sys.Stdio.eprintln(message); return 2 } }
     }
     let explicit = s.root != ""
     let folder = std.path.resolve(if explicit { s.root.clone() } else { "." }) ?? ""
@@ -148,12 +139,14 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.restore_known()
     s.allow_from_options()
     s.recall_allowed()
+    if s.mode == .Main && s.server == "" { s.earlier = EarlierApp.find(std.sys.Env.snapshot(),s.home) }
     if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
     s.pages.ease = system_ease()
     s.pages.zone = time_zone()
     s.prepare_project(if explicit { folder } else { s.launch_folder(folder) },explicit)
     s.connect_at_launch()
     s.recall_drafts()
+    s.recall_rescue()
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
     s.live_pages.hosts = native_shell.System.hosts_pages()
@@ -178,6 +171,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 .Folder => if d.main.choosing_first_project { d.main.choose(.Workspace) }
                 .OpenTyped { path, make } => if d.main.choosing_first_project { d.main.open_typed(path,make,d.main.user_home.clone()) }
                 .QuickHome => if d.main.choosing_first_project { d.main.open_quick_home() }
+                .BringOver => d.main.bring_earlier()
                 .Remember => { d.main.store_preferences(); d.main.store_known() }
                 .SaveDiagnostics => d.main.export_diagnostics()
                 .CheckRelease => d.main.review_release()
@@ -207,11 +201,18 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     defer show_frames.release()
     let desks = std.sync.Channel.new<PdfDesk>(1)
     defer desks.release()
+    let copies = std.sync.Channel.unbounded<RescueTask>()
+    let copy_news = std.sync.Channel.unbounded<RescueNews>()
+    defer copies.release()
+    defer copy_news.release()
+    let own_home = d.main.home.clone()
     let author = std.sys.Env.var("USER") ?? std.sys.Env.var("USERNAME") ?? "Cowork"
     let places = font_places()
+    let version = client.own_version()
     scope {
         // Open presentations live on this thread, so they last longer than a connection.
         let desk = fork { slides_worker(places,slide_asks,slide_answers) }
+        let keeper = fork { rescue_worker(own_home,copies,copy_news) }
         let projector = fork { show_worker(show_asks,show_frames) }
         while !d.main.quit && d.main.reconnect {
             d.main.reconnect = false
@@ -225,8 +226,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             // Someone who doesn't want downloads turns them off with the variables that the server reads.
             let startup = d.main.setup_models.grants.clone()
             startup.downloads = true
+            let bring = d.main.take_bring()
             let options = client.Options {
-                dir: d.main.root.clone(), name: "cowork-desktop", home: d.main.home.clone(),
+                bring,
+                dir: d.main.root.clone(), name: "cowork-desktop", version: version.clone(), home: d.main.home.clone(),
                 server: d.main.server.clone(), mobile_host: phone.clone(), startup, yolo: d.main.pages.options.yolo, workflows: d.main.flag("workflows"),
                 relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
             }
@@ -270,13 +273,14 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                     if done { dirty = true }
                     if progress.with({ p => d.main.follow_opening(p) }) { dirty = true }
                     if d.main.slides_turn(slide_asks,slide_answers) { dirty = true }
+                    if d.main.rescue_turn(std.sys.Clock.now()/1_000_000,copies,copy_news) { dirty = true }
                     if d.main.show_turn(show_asks,show_frames) { dirty = true }
                     if provide { system_fonts.Files } { d.look_after(mut r) } { dirty = true }
                     if dirty { r.invalidate_all() }
                 }
                 lines.drain_with({ move l => end_macros(move l) })
                 // Stopping can take a while, and someone may lose patience with it.
-                if d.main.quit { let _ = d.keep_drafts(0,true) }
+                if d.main.quit { let _ = d.keep_drafts(0,true); if d.main.verifying_exit { d.main.drop_rescue(copies) } }
                 worker.stop()
                 inputs.close()
                 results.close()
@@ -292,6 +296,8 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         slide_answers.close()
         show_asks.close()
         show_frames.close()
+        copies.close()
+        keeper.join_ok()
         desk.join_ok()
         projector.join_ok()
     }
@@ -493,6 +499,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui_des
             .File { id, path } => ok = worker.fetch(id,path)
             .Folder => { s.choose(.Workspace); dirty = true }
             .QuickHome => { s.open_quick_home(); dirty = true }
+            .BringOver => { s.bring_earlier(); dirty = true }
             .Attach => { s.choose(.Files); dirty = true }
             .StarterFiles => { s.choose(.Starters); dirty = true }
             .ReadSheet { path, stamp } => { s.read_sheet(path,stamp); dirty = true }

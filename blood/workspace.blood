@@ -15,6 +15,7 @@ Workspace {
         "prompts",
         "builtin_files",
         "storage",
+        "bring_over",
         "inference",
         "chat_completions",
         "anthropic_messages",

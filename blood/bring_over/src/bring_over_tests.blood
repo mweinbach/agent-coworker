@@ -1,0 +1,142 @@
+/// Two homes in a scratch folder. Every key is made up.
+namespace bring_over
+
+priv struct Homes { old: str, new: str, chats: str }
+
+priv fn homes(root: str) -> Homes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = Homes { old: config.join(root, "rust/.cowork"), new: config.join(root, "blood/.cowork"), chats: config.join(root, "blood/chats/oneoff-1") }
+    for dir in [h.old.clone(), h.new.clone(), h.chats.clone()] { std.sys.Fs.make_dir_all(dir)? }
+    h
+}
+
+priv fn Homes.order(h: Homes) -> Order { Order { from: h.old.clone(), to: h.new.clone(), chats: h.chats.clone() } }
+
+priv fn put(root: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { config.write_text_atomic(config.join(root, name), text, .None)? }
+
+priv fn got(root: str, name: str) -> str needs { std.sys.Fs } { config.read_text_bounded(config.join(root, name), 1_000_000) ?? "" }
+
+/// Everything in a folder, to see that nothing in it changed.
+priv fn all_of(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for e in std.sys.Fs.list(dir)? {
+        if e.name == "locks" { continue }
+        let path = config.join(dir, e.name)
+        if e.kind is .Dir { out.push("${e.name}(${all_of(path)?})") } else { out.push("${e.name}=${std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(path)?))};") }
+    }
+    out
+}
+
+priv fn add_chats(root: str, chats: [(str, str)]) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    storage.Error, bsqlite.Error, std.os.Errno, std.sys.IoError
+} {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: root.clone() })?
+    defer storage.SessionDb.close(move db)
+    db.write("test", |mut tx: bsqlite.Database| {
+        for i in 0..chats.len {
+            let _ = tx.exec_params(
+                "INSERT INTO sessions (session_id, title, title_source, provider, model, working_directory, enable_mcp, created_at, updated_at, status,
+                   has_pending_ask, has_pending_approval, message_count, last_event_seq)
+                 VALUES (?1, 'T', 'default', 'google', 'm', ?2, 0, 't', 't', 'active', 0, 0, 0, 0)",
+                [bsqlite.OwnedVal.text(chats[i].0), bsqlite.OwnedVal.text(chats[i].1)])?
+        }
+    })?
+}
+
+priv fn folder_of(root: str, id: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    storage.Error, bsqlite.Error, std.os.Errno, std.sys.IoError
+} {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: root.clone() })?
+    defer storage.SessionDb.close(move db)
+    db.working_directory(id)? ?? ""
+}
+
+test "chats, files, keys, settings and skills come over, and the old home stays as it was" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = homes(tmp.path())?
+        add_chats(h.old, [("p", "/work/site"), ("one", config.join(h.old, "chats/c1")), ("two", config.join(h.old, "chats/c2"))])?
+        put(h.old, "chats/c1/report.md", "first")?
+        put(h.old, "chats/c2/report.md", "second")?
+        put(h.old, "auth/connections.json", r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","services":{
+            "openai":{"service":"openai","mode":"api_key","apiKey":"made-up-old","updatedAt":"2026-01-01T00:00:00Z"},
+            "google":{"service":"google","mode":"api_key","apiKey":"made-up-google","updatedAt":"2026-01-01T00:00:00Z"},
+            "claude-sdk":{"service":"claude-sdk","mode":"api_key","apiKey":"sk-ant-oat01-made-up","updatedAt":"2026-01-01T00:00:00Z"},
+            "codex-cli":{"service":"codex-cli","mode":"oauth","updatedAt":"2026-01-01T00:00:00Z"}},"toolApiKeys":{"exa":"made-up-exa"}}"#)?
+        put(h.old, "auth/mcp-credentials.json", r#"{"version":1,"servers":{"notes":{"apiKey":{"apiKey":"made-up-notes","updatedAt":1}},"mail":{"oauth":{"tokens":{"accessToken":"made-up-token","refreshToken":"made-up-refresh"},"updatedAt":1}}}}"#)?
+        put(h.old, "config/mcp-servers.json", r#"{"servers":[{"name":"notes","transport":{"type":"http","url":"https://notes.example"}},{"name":"mail","transport":{"type":"http","url":"https://mail.example"}}]}"#)?
+        put(h.old, "config/config.json", r#"{"userName":"Old","verbosity":{"a":1,"b":2}}"#)?
+        put(h.old, "skills/plan/SKILL.md", "old plan")?
+        put(h.old, "skills/draw/SKILL.md", "draw")?
+        put(h.old, "html-renders/sessions/x/hr-1", "")?
+        put(h.old, "html-renders/hr-1.html", "page")?
+        put(h.new, "auth/connections.json", r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","services":{"openai":{"service":"openai","mode":"api_key","apiKey":"made-up-new","updatedAt":"2026-01-01T00:00:00Z"}}}"#)?
+        put(h.new, "config/mcp-servers.json", r#"{"servers":[{"name":"notes","transport":{"type":"http","url":"https://mine.example"}}]}"#)?
+        put(h.new, "config/config.json", r#"{"verbosity":{"a":9}}"#)?
+        put(h.new, "skills/plan/SKILL.md", "my plan")?
+        let before = all_of(h.old)?
+
+        let r = bring(h.order())?
+        assert r.problems.is_empty() && r.chats == 3 && r.known == 0 && r.failed == 0
+        assert folder_of(h.new, "p")? == "/work/site" && folder_of(h.new, "one")? == h.chats && folder_of(h.new, "two")? == h.chats
+        assert got(h.chats, "report.md") == "first" && got(h.chats, "c2/report.md") == "second"
+        assert r.keys == ["google"] && r.sign_in == ["claude-sdk", "codex-cli", "mail"]
+        let keys = got(h.new, "auth/connections.json")
+        assert keys.contains("made-up-new") && keys.contains("made-up-google") && keys.contains("made-up-exa")
+        assert !keys.contains("made-up-old") && !keys.contains("sk-ant-oat")
+        let mcp = got(h.new, "auth/mcp-credentials.json")
+        assert mcp.contains("made-up-notes") && !mcp.contains("made-up-token") && !mcp.contains("made-up-refresh")
+        let servers = got(h.new, "config/mcp-servers.json")
+        assert servers.contains("mine.example") && servers.contains("mail.example") && !servers.contains("notes.example")
+        let settings = std.json.Value.parse(got(h.new, "config/config.json"))?
+        assert settings.encode() == r#"{"verbosity":{"a":9,"b":2},"userName":"Old"}"#
+        assert got(h.new, "skills/plan/SKILL.md") == "my plan" && got(h.new, "skills/draw/SKILL.md") == "draw"
+        assert got(h.new, "html-renders/hr-1.html") == "page" && exists(config.join(h.new, "html-renders/sessions/x/hr-1"))
+        assert all_of(h.old)? == before
+        assert !r.json().contains("made-up")
+
+        // Again, after more work in the old app.
+        add_chats(h.old, [("later", "/work/site")])?
+        let again = bring(h.order())?
+        assert again.chats == 1 && again.known == 3 && again.keys.is_empty() && again.items == 0 && again.problems.is_empty()
+        assert !exists(config.join(h.chats, "c1"))
+    }
+}
+
+test "memories come over without replacing the ones here" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = homes(tmp.path())?
+        let old = storage.MemoryStore { workspace_db: config.join(h.old, "chats/.cowork/memory.sqlite"), user_db: config.join(h.old, "memory.sqlite") }
+        let new = storage.MemoryStore { workspace_db: config.join(h.chats, ".cowork/memory.sqlite"), user_db: config.join(h.new, "memory.sqlite") }
+        let _ = old.save(.User, .Some("tea"), "Likes green tea", false)?
+        let _ = old.save(.User, .Some("city"), "Old city", false)?
+        let _ = old.save(.Workspace, .Some("chat"), "From a chat", false)?
+        let _ = new.save(.User, .Some("city"), "New city", false)?
+        let r = bring(h.order())?
+        assert r.items == 2 && r.problems.is_empty()
+        let mine = [m.content.clone() for m in new.list(.None)?]
+        mine.sort()
+        assert mine == ["From a chat", "Likes green tea", "New city"]
+    }
+}
+
+test "damage in one place doesn't stop the rest, and the wrong folder brings nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = homes(tmp.path())?
+        put(h.old, "sessions.db", "this is not a database, but it is long enough to have a header, or so it seems to anyone who reads just the size of it")?
+        put(h.old, "auth/connections.json", "{")?
+        put(h.old, "config/config.json", "[")?
+        put(h.old, "skills/draw/SKILL.md", "draw")?
+        let r = bring(h.order())?
+        assert r.chats == 0 && r.items == 1 && r.problems.len() == 3
+        assert got(h.new, "skills/draw/SKILL.md") == "draw" && got(h.new, "config/config.json") == ""
+        for from in [config.join(tmp.path(), "nothing"), h.new.clone(), config.join(h.new, "config"), config.join(h.old, "sessions.db")] {
+            let done: Option<Report> = try bring(Order { from: from.clone(), ..h.order() })
+            assert done is .None
+        }
+    }
+}

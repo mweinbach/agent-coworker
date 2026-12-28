@@ -8,6 +8,7 @@ bundle App = { Rpc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.s
 
 struct Repl {
     cwd: str,
+    version: str = "0.1.0",
     store: Store,
     one_shot: bool = false,
     tty: bool = false,

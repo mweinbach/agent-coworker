@@ -32,6 +32,7 @@ struct State {
     /// The project that was open last, which the next launch opens again.
     last_project: str = "",
     setup: Setup = Setup {},
+    earlier: EarlierApp = EarlierApp {},
     setup_models: SetupModels = SetupModels {},
     one_off: bool = false,
     chat_space_id: str = "",
@@ -74,6 +75,8 @@ struct State {
     /// Bring the window to the front.
     raise: bool = false,
     verifying_exit: bool = false,
+    /// Copies of unsaved changes, for a crash.
+    rescue: Rescue = Rescue {},
     kept: KeptDrafts = KeptDrafts {},
     reconnect: bool = false,
     ready_once: bool = false,
@@ -261,7 +264,7 @@ enum Effect {
     PivotFile { path: str, source: str },
     Send(str),
     File { id: str, path: str },
-    Folder, QuickHome, StarterFiles,
+    Folder, QuickHome, StarterFiles, BringOver,
     ProviderProgram(protocol.ProviderId),
     Attach,
     Credential { provider: str, method: str, callback: bool },
@@ -299,8 +302,11 @@ enum Msg {
     Chat(ChatAction), Model(ModelAction), Marks(MarkAction), Keys(KeyAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
+    /// Copies what the Rust app has on this computer.
+    BringOver,
     Backup(BackupAction),
     Slides(SlidesAction),
+    Rescue(RescueAction),
     Usage(UsageAction),
     InheritModel,
     Remote(RemoteAction),
@@ -429,8 +435,10 @@ fn State.act(mut s: State, move msg: Msg) {
         .PickStarterFiles => s.pick_starter_files()
         .StarterFiles(paths) => s.set_starter_files(paths)
         .ConversationImport(action) => s.import_action(move action)
+        .BringOver => s.ask_earlier()
         .Backup(action) => s.backup_action(move action)
         .Slides(action) => s.slides_action(move action)
+        .Rescue(action) => s.rescue_action(move action)
         .Usage(action) => s.usage_action(move action)
         .Remote(action) => s.remote_action(move action)
         .Error(error) => s.error = move error

@@ -1,0 +1,80 @@
+/// What the packager says about the copy of Cowork that runs. A build from the sources has no such file.
+namespace config
+
+/// Lies beside the programs, or in Contents/Resources of a Mac app, where a signed bundle allows it.
+pub const PACKAGE_FILE: str = "cowork-package.json"
+
+@derive(Eq, Show)
+pub struct Installed {
+    pub version: str,
+    /// The name of its downloads in a release, such as `windows-x86_64`. Empty for a package that can't update itself.
+    pub target: str,
+}
+
+/// `program` is the path of a program of Cowork.
+pub fn installed(program: str) -> Option<Installed> needs { std.sys.Fs } {
+    if program == "" { return .None }
+    // The command can be a link in a folder of the PATH.
+    let real = canonicalize(program)
+    let dir = std.path.parent_in(std.path.host_flavor(), real) ?? return .None
+    for file in [join(dir, PACKAGE_FILE), join(join(std.path.parent_in(std.path.host_flavor(), dir) ?? dir.clone(), "Resources"), PACKAGE_FILE)] {
+        let found: Option<Installed> = try {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 4096)?
+            Installed.read(std.text.from_utf8_slice(bytes)?) ?? fail NotFound {}
+        }
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+/// The version to show and to send, also for a build from the sources.
+pub fn installed_version(program: str) -> str needs { std.sys.Fs } {
+    if installed(program) is .Some(i) { i.version } else { "0.1.0" }
+}
+
+pub fn Installed.body(i: Installed) -> str {
+    let o = std.json.object()
+    o.push("version", .Str { value: i.version.clone() })
+    o.push("target", .Str { value: i.target.clone() })
+    o.finish().encode()
+}
+
+priv fn Installed.read(body: str) -> Option<Installed> {
+    let v = std.json.Value.parse(body) ?? return .None
+    let version = text_of(v, "version")
+    if version == "" || version.len() > 64 || !plain(version) { return .None }
+    let target = text_of(v, "target")
+    if target.len() > 64 || !plain(target) { return .None }
+    .Some(Installed { version, target })
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) && x.as_str() is .Some(s) { s.clone() } else { "" }
+}
+
+/// Goes into protocol headers and onto the screen.
+priv fn plain(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !std.text.is_ascii_alnum(b) && !(b is '.' | '-' | '_' | '+') { return false } }
+    true
+}
+
+test "a packaged program knows its version, beside it, through a link and in a Mac app" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let app = Installed { version: "1.4.0", target: "darwin-aarch64" }
+        for at in ["bin", "App/Contents/MacOS", "App/Contents/Helpers", "App/Contents/Resources", "plain"] { std.sys.Fs.make_dir_all(join(tmp.path(), at))? }
+        for at in ["bin/cowork", "App/Contents/Helpers/cowork", "plain/cowork"] { std.sys.write_text(join(tmp.path(), at), "x")? }
+        std.sys.write_text(join(tmp.path(), "bin/$PACKAGE_FILE"), app.body())?
+        std.sys.write_text(join(tmp.path(), "App/Contents/Resources/$PACKAGE_FILE"), app.body())?
+        assert installed(join(tmp.path(), "bin/cowork")) == .Some(app.clone())
+        assert installed(join(tmp.path(), "App/Contents/Helpers/cowork")) == .Some(app.clone())
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink(join(tmp.path(), "bin/cowork"), join(tmp.path(), "plain/link"))?
+            assert installed(join(tmp.path(), "plain/link")) == .Some(app)
+        }
+        assert installed(join(tmp.path(), "plain/cowork")).is_none() && installed("").is_none()
+        assert installed_version(join(tmp.path(), "plain/cowork")) == "0.1.0"
+        for bad in ["", "[]", "{}", r#"{"version":"1.0\n"}"#, r#"{"version":"1.0","target":"a b"}"#] { assert Installed.read(bad).is_none() }
+    }
+}

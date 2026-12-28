@@ -205,6 +205,23 @@ test "a chat tells about its turn while the user is in another app, and its aler
     }
 }
 
+test "every alert of a chat has a new name, and takes the last one away" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let posted: Map<str,str> = Map.new()
+        let names: Vec<str> = []
+        for chat in ["a:1","b","a:1",""] {
+            assert send_alert(chat,mut posted)
+            names.push(posted.get_cloned(chat) ?? "")
+        }
+        assert names[0] != names[2] && ui.desktop.MemoryDesktopCtrl.notifications().len() == 3
+        assert ui.desktop.MemoryDesktopCtrl.dismissed_notifications() == [names[0].clone()]
+        for name in names { ui.desktop.MemoryDesktopCtrl.push_notification_click(name) }
+        ui.desktop.MemoryDesktopCtrl.push_notification_click("something else")
+        for chat in ["a:1","b","a:1",""] { assert clicked_alert() == .Some(chat.clone()) }
+        assert clicked_alert() is .None
+    }
+}
+
 test "the setting of the tray icon is kept" {
     let s = fixture("chat-demo")
     assert s.pages.options.icon_on

@@ -23,6 +23,8 @@ pub struct SkillTask {
     pub evidence: str,
     /// By path below the folder, with `/`.
     pub files: std.BTreeMap<str,Vec<u8>>,
+    /// The model of the chat that used it last.
+    pub chat: Option<SkillModel> = .None,
 }
 
 pub struct SkillEdits {
@@ -38,25 +40,32 @@ struct SkillBench {
 }
 
 @derive(Eq)
-struct SkillModel { provider: protocol.ProviderId, model: str }
+pub struct SkillModel { pub provider: protocol.ProviderId, pub model: str }
 
-/// The one from the settings, else the one for helpers, else the project's own. Antigravity is never asked, since its
-/// terms don't allow its sign-in for calls like this.
-fn skill_model(home: Home) -> SkillModel fails { protocol.Fault } {
+/// The one from the settings, else that of the chat, as the settings page says. Without a chat, the one for helpers or
+/// the project's own. The one for helpers comes last because saving any setting fills it in, also with a provider that
+/// was never connected. Antigravity is never asked, since its terms don't allow its sign-in for calls like this, and
+/// what was said there doesn't go to another provider unless someone chose it.
+fn skill_model(home: Home, chat: Option<SkillModel>) -> SkillModel fails { protocol.Fault } {
+    let names: Vec<Option<str>> = []
     if home.workspace_settings is .Some(s) {
-        for name in [s.skill_improvement_model.clone(), s.preferred_child_model_ref.clone(), s.preferred_child_model.clone()] {
-            let .Some(r) = config.parse_child_model_ref(name ?? "",.Some(home.provider)) else { continue }
-            if !(r.provider is .AntigravityAcp) { return SkillModel { provider: r.provider, model: r.model.clone() } }
-        }
+        names.push(s.skill_improvement_model.clone())
+        if chat.is_none() { names.push(s.preferred_child_model_ref.clone()); names.push(s.preferred_child_model.clone()) }
     }
-    if home.provider is .AntigravityAcp { fail invalid("Antigravity can't improve skills. Choose another model for it in Settings.") }
+    for name in names {
+        let .Some(r) = config.parse_child_model_ref(name ?? "",.Some(home.provider)) else { continue }
+        if !(r.provider is .AntigravityAcp) { return SkillModel { provider: r.provider, model: r.model.clone() } }
+    }
+    let last = if chat is .Some(c) { c.provider } else { home.provider }
+    if last is .AntigravityAcp { fail invalid("Antigravity can't improve skills. Choose another model for it in Settings.") }
+    if chat is .Some(c) { return SkillModel { provider: c.provider, model: checked_model(c.model)? } }
     SkillModel { provider: home.provider, model: checked_model(home.model)? }
 }
 
 /// Nothing on disk changes. `home` is a [[workspace_home]].
 pub fn improve_skill(home: Home, task: SkillTask) -> SkillEdits needs { Services } fails { protocol.Fault } {
     check_skill(task,SkillBench {})?
-    let chosen = skill_model(home)?
+    let chosen = skill_model(home,task.chat)?
     let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
     let catalog = known_models(home,specs)?
     let .Some(spec) = specs.get(chosen.provider) else { fail invalid("Unknown provider.") }

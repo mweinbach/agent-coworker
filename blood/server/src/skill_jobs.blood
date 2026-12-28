@@ -36,6 +36,9 @@ struct SkillTalk {
     message_start_index: u64,
     message_end_index: u64,
     transcript: str,
+    /// What the chat ran on.
+    @wire.Json(optional) provider: Option<protocol.ProviderId> = .None,
+    @wire.Json(optional) model: Option<str> = .None,
 }
 
 @derive(wire.Json)

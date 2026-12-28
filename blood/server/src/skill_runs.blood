@@ -28,7 +28,7 @@ fn Clients.next_skill(mut c: Clients) -> Option<SkillWork> {
     c.skills.try_remove(0)
 }
 
-fn skill_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { TurnRuntime, RuntimeSettings, AgentPool } {
+fn skill_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { TurnRuntime, AgentPool } {
     let checked = std.sys.Clock.now()
     let was_busy = false
     while !std.tasks.scope_cancelled() {
@@ -172,6 +172,18 @@ priv fn run_skill(home: harness.Home, job: SkillJob) -> (protocol.RunHistory,boo
     (row,changed)
 }
 
+/// The last one that may be asked, else the last.
+fn skill_chat(job: SkillJob) -> Option<harness.SkillModel> {
+    let out: Option<harness.SkillModel> = .None
+    for t in job.transcripts {
+        let .Some(provider) = t.provider else { continue }
+        let .Some(model) = t.model.clone() else { continue }
+        if provider is .AntigravityAcp && out.is_some() { continue }
+        out = .Some(harness.SkillModel { provider, model })
+    }
+    out
+}
+
 priv fn improve_job(home: harness.Home, job: SkillJob) -> SkillOutcome needs { harness.Services } fails { protocol.Fault } {
     let x = Extensions.of(home,.None)?
     let all = x.improvable()?
@@ -182,7 +194,7 @@ priv fn improve_job(home: harness.Home, job: SkillJob) -> SkillOutcome needs { h
     if !skill.eligible { return SkillOutcome { status: .Skipped, message: skill.reason ?? "Skill is not eligible for improvement." } }
     let tree = ExtensionTree.load(skill.root_dir) catch { e => return SkillOutcome { status: .Skipped, message: e.message.clone() } }
     let task = harness.SkillTask { name: skill.skill_name.clone(), root: skill.root_dir.clone(), scope: skill.scope, kind: skill.source_kind,
-        evidence: skill_evidence(job,all,x), files: tree.files.clone() }
+        evidence: skill_evidence(job,all,x), files: tree.files.clone(), chat: skill_chat(job) }
     let made = harness.improve_skill(harness.workspace_home(home)?,task)?
     if made.files.is_empty() { return SkillOutcome { status: .Completed, message: "No changes needed. ${made.summary}".trim() } }
     let next = tree.files.clone()
@@ -399,6 +411,7 @@ fn skill_note(j: harness.Job, done: harness.Finished) -> Option<SkillNote> {
     .Some(SkillNote { uses, talk: SkillTalk {
         session_id: j.record.session_id.clone(), turn_id: j.id.clone(), working_directory: j.record.data.working_directory.clone(),
         message_start_index: from, message_end_index: from+done.messages.len(), transcript: runtime_core.redact_secrets(bounded_talk(lines)),
+        provider: .Some(j.record.data.provider), model: .Some(j.record.data.model.clone()),
     } })
 }
 

@@ -39,6 +39,17 @@ test "a used skill rests before its run, and uses during the run wait for the ne
     for i in 0..60 { s.add(skill_use("tidy","n$i",t+i.to_i64()),skill_talk("n$i"),t); s.log(skill_run("n$i",.Skipped)) }
     assert s.pending_jobs.lookup("tidy") is .Some(j) && j.usage_events.len() == MOST_SKILL_USES && j.transcripts.len() == MOST_SKILL_TALKS && j.usage_events[24].turn_id == "n59"
     assert s.run_history.len() == 50 && s.run_history[0].skill_name == "n59"
+    let mixed = skill_talk("a")
+    mixed.provider = .Some(.Anthropic)
+    mixed.model = .Some("claude-opus-5-6")
+    let google = skill_talk("b")
+    google.provider = .Some(.AntigravityAcp)
+    google.model = .Some("gemini")
+    s.add(skill_use("chosen","a",t),mixed,t)
+    s.add(skill_use("chosen","b",t),google,t)
+    let (kept,_) = read_skill_state(wire.encode<SkillState>(s))
+    assert kept.pending_jobs.lookup("chosen") is .Some(j) && skill_chat(j) == .Some(harness.SkillModel { provider: .Anthropic, model: "claude-opus-5-6" })
+    let _ = s.pending_jobs.remove("chosen")
     let (back,whole) = read_skill_state(wire.encode<SkillState>(s))
     assert whole && back.pending_jobs.len() == 2 && back.run_history.len() == 50
     assert skill_slug(" My Skill!/x ") == "my-skill-x" && skill_slug("!!") == "skill"

@@ -131,6 +131,7 @@ struct State {
     dropped_on: str = "",
     answer: ui.TextField = ui.TextField {},
     ask: FileAsk = FileAsk {},
+    save_first: SaveFirst = SaveFirst {},
     query: ui.TextField = ui.TextField {},
     path: ui.TextField = ui.TextField {},
     rename: ui.TextField = ui.TextField {},

@@ -88,11 +88,15 @@ priv fn State.save_before_ask(mut s: State) -> bool {
     }
     if s.is_saving() { return false }
     if s.ask.saved { s.stop_ask(SAVE_FIRST); return true }
-    let copies = if s.slides.is_open() { s.slides.file.old.is_some() || s.slides.file.sealed } else { s.word_open() && s.word.doc[0].file.copy.is_some() }
-    if copies { s.stop_ask(NEW_FILE_FIRST); return true }
+    if s.saves_as_copy() { s.stop_ask(NEW_FILE_FIRST); return true }
     s.ask.saved = true
     s.act(if s.slides.is_open() { .Slides(.File(.Save)) } else { s.save_message() })
     true
+}
+
+/// Whether the changes of the open file can only go into a new one.
+fn State.saves_as_copy(s: State) -> bool {
+    if s.slides.is_open() { s.slides.file.old.is_some() || s.slides.file.sealed } else { s.word_open() && s.word.doc[0].file.copy.is_some() }
 }
 
 priv fn State.stop_ask(mut s: State, why: str) {

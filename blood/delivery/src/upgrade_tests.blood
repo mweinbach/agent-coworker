@@ -31,11 +31,11 @@ test "reject a changed update, approve the next tree and roll back to all three 
         defer s.close()
         let current = updater.join(s.root(),"current")
         s.check_for_updates(first)?
-        assert s.stage(old)?.files == 4
+        assert s.stage(old)?.files == 5
         assert s.install(.Approve)?
         assert_programs(discover(current,a.platform)?)?
         let .Some(plan) = updater.check(cfg,second)?.plan else { assert false; return }
-        assert plan.dry_run(dir)?.files == 4
+        assert plan.dry_run(dir)?.files == 5
         s.check_for_updates(second)?
         std.sys.write_text(two.archive,"truncated in transit")?
         let bad: Option<updater.Stats> = try s.stage(dir)

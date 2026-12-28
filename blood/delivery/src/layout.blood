@@ -51,6 +51,11 @@ fn stage(r: Request, p: Platform, root: str) needs { std.sys.Fs } fails { update
         if !std.sys.Fs.exists(library)? { fail updater.refused("Put ${WGPU} beside the programs. The app doesn't start without it.") }
         copy(library,updater.join(bin,WGPU),0o644,updater.MAX_FILE)?
     }
+    if system is .Windows {
+        let library = updater.join(r.binaries,VCRUNTIME)
+        if !std.sys.Fs.exists(library)? { fail updater.refused("Put ${VCRUNTIME} from the redistributable files of Visual Studio beside the programs. They don't start without it on a new computer.") }
+        copy(library,updater.join(bin,VCRUNTIME),0o644,updater.MAX_FILE)?
+    }
     copy(updater.join(r.binaries,"cowork-server${ext}"),updater.join(bin,"cowork-server${ext}"),0o755,updater.MAX_FILE)?
     let tools = if system is .Mac { updater.join(root,"Contents/Helpers") } else { bin.clone() }
     if system is .Mac {

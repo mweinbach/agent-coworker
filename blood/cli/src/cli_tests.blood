@@ -62,10 +62,10 @@ test "without a home of its own a command uses the one of the app, and makes it 
         defer tmp.close_quiet()
         let user = tmp.path().clone()
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME",user.clone()),("USERPROFILE",user.clone())])?), std.sys.Stdio.Capture } {
-            // The server isn't there, which comes after the home.
+            // A new home has no provider, so the server isn't asked for.
             assert run_cli(["--dir",user.clone(),"--server",config.join(user,"no-server"),"hello"]) == 1
             let said = std.sys.Stdio.Capture.stderr_text()?
-            assert said != "" && !said.contains("COWORK_HOME_OVERRIDE")
+            assert said.contains("No model provider is connected yet") && !said.contains("COWORK_HOME_OVERRIDE")
         }
         let made = std.sys.Fs.stat(config.join(user,client.HOME_BASENAME))?
         assert made.kind is .Dir

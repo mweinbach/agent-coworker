@@ -3,6 +3,8 @@
 namespace delivery
 
 const WGPU: str = "libwgpu_native.so"
+/// All Windows programs need this one from Microsoft's compiler. Windows itself doesn't have it, and programs may bring it along.
+const VCRUNTIME: str = "vcruntime140.dll"
 
 /// What a copy writes at `at` instead of what the original has there.
 struct Patch { at: u64, bytes: Vec<u8> }

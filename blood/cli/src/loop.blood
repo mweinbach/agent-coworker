@@ -2,6 +2,9 @@ namespace cli
 
 enum Action { Next, End, StartOver { dir: str } }
 
+/// No model can answer before the user connects one, and only the app or these options allow that.
+priv const NOTHING_CONNECTED: str = "No model provider is connected yet. Connect one in the Cowork app under Settings, Models. Without the app, start cowork --enable-provider openai --allow-provider-settings and enter /connect openai."
+
 fn shell(argv: Arguments) -> u8 needs { App } {
     let options = argv.options.clone()
     if argv.ready_file != "" {
@@ -14,7 +17,13 @@ fn shell(argv: Arguments) -> u8 needs { App } {
     if options.url == "" && options.home.trim() == "" {
         options.home = client.usual_home() catch { client.Error { message } => { error_line(message); return 2 } }
         // The person set up the app, and expects the same here. Launch flags replace all of it.
-        if options.startup.empty() { options.startup = client.Startup.remembered(options.home) }
+        if options.startup.empty() {
+            options.startup = client.Startup.remembered(options.home)
+            if options.startup.providers.is_empty() {
+                error_line(NOTHING_CONNECTED)
+                if argv.prompt.is_some() { return 1 }
+            }
+        }
     }
     if options.home != "" { options.home = config.canonicalize(options.home) }
     let store = Store.at(options.home)

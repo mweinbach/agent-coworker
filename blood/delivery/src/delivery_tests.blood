@@ -8,6 +8,7 @@ priv fn fixture(scratch: str, key: str) -> Request needs { std.sys.Fs } fails { 
     for name in ["cowork-desktop","cowork-server","cowork"] {
         std.sys.write_text(updater.join(bin,"${name}${suffix}"),"inert ${name}")?
     }
+    if suffix != "" { std.sys.write_text(updater.join(bin,VCRUNTIME),"inert runtime")? }
     Request { platform: key.clone(), version: "1.4.0", binaries: bin, destination: updater.join(scratch,"new scratch") }
 }
 
@@ -136,7 +137,8 @@ test "Windows install tree has the three exe siblings at archive root, with an a
             assert built.archive.ends_with("Cowork_1.4.0_${arch}.tar.zst")
             let stage = tmp.join("preview")?
             let stats = updater.unpack(built.archive,stage,"")?
-            assert stats.files == 4 && stats.symlinks == 0 && stats.dirs == 0
+            assert stats.files == 5 && stats.symlinks == 0 && stats.dirs == 0
+            assert updater.metadata(updater.join(stage,VCRUNTIME))? == "inert runtime"
             let paths = discover(stage,r.platform)?
             assert_programs(paths)?
             assert paths.desktop == updater.join(stage,"cowork-desktop.exe")
@@ -205,6 +207,10 @@ test "explicit creation never adopts existing directories or links and leaves no
         let r = fixture(tmp.path(),"windows-x86_64")?
         assert rejected(Request { destination: "relative", ..r.clone() })
         assert rejected(Request { platform: "windows-../../bin", ..r.clone() })
+        // Without this file the programs start only on a computer that has it from another one.
+        std.sys.Fs.remove(updater.join(r.binaries,VCRUNTIME))?
+        assert rejected(r)
+        std.sys.write_text(updater.join(r.binaries,VCRUNTIME),"inert runtime")?
         for text in ["1.4.0</string>","../1.2.3","1.2","1.2.03","","1.4.5/../../outside"] {
             assert rejected(Request { version: text.clone(), ..r.clone() })
         }

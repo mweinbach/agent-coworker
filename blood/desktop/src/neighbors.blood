@@ -1,0 +1,313 @@
+/// Projects that stay open while the main window shows another one, because an agent works in them.
+///
+/// Without any work, going to another project starts the server again with that folder. An agent would not survive
+/// that, so while one works the running server opens the next project too, and the window gets a second connection for
+/// it, see `client.Worker.open`. The connection of the project that was left stays. A [[State]] without a window follows
+/// it, and does for all its chats what the main window does for chats out of view: it marks the ones that ask, tells
+/// the user, and notices when they are done. Its list shows in the sidebar.
+///
+/// Once nothing works any more, the next change of project starts the server again, and only that project is open.
+namespace desktop
+
+/// A connection that is ready.
+struct Joined { root: str, lineage: bool = false, host: bool = false }
+
+/// A connection that the event loop has to make.
+struct Joint { root: str, url: str, token: str }
+
+enum JointOrder { Open(str), Shut(str) }
+
+struct Neighbors {
+    joined: Vec<Joined> = [],
+    held: Vec<State> = [],
+    /// The project that the server was asked to open.
+    asked: str = "",
+    /// For the event loop: what to tell the server, and the connections to make and to end.
+    orders: Vec<JointOrder> = [],
+    starts: Vec<Joint> = [],
+    ended: Vec<str> = [],
+    /// Something changed in the lists of held projects.
+    news: bool = false,
+}
+
+/// As many as the server keeps next to its first one.
+priv const MOST_BESIDE: u64 = 8
+
+fn Neighbors.has(n: Neighbors, root: str) -> bool { n.link_to(root).is_some() }
+priv fn Neighbors.link_to(n: Neighbors, root: str) -> Option<Joined> {
+    for j in n.joined { if j.root == root { return .Some(j.clone()) } }
+    .None
+}
+priv fn Neighbors.place(n: Neighbors, root: str) -> Option<u64> {
+    for i in 0..n.held.len() { if n.held[i].root == root { return .Some(i) } }
+    .None
+}
+
+priv fn Neighbors.drop_link(mut n: Neighbors, root: str) { n.joined = [j.clone() for j in n.joined if j.root != root] }
+
+/// Whether the project in `path` opens next to the ones that are open, instead of in their place.
+fn State.opens_beside(s: State, path: str) -> bool {
+    !s.chrome.joined.is_empty() && (s.at_work() || s.chrome.joined.contains(path))
+}
+
+/// What goes on following this project when the main window goes to another one.
+fn State.left_behind(mut s: State) -> State {
+    let h = State {
+        root: s.root.clone(), one_off: s.one_off, home: s.home.clone(), server: s.server.clone(), launch: s.launch.clone(),
+        profile_loaded: true, link: s.link, ready_once: true, tool_lineage: s.tool_lineage, side: false, serial: s.serial, notify: s.notify,
+        chats: s.chats.clone(), chat_range: s.chat_range, list_generation: s.list_generation, away: s.away.clone(), away_asks: s.away_asks.clone(),
+        active: s.active.clone(), running: s.running.clone(), prompt: s.prompt.clone(), screen: .Chat,
+    }
+    h.chrome.whole = s.chrome.whole.clone()
+    // An answer that was just given still goes to this project.
+    for e in s.effects { if e is .Send(_) { h.effects.push(e.clone()) } }
+    s.effects = [e.clone() for e in s.effects if !(e is .Send(_))]
+    h.leave_chat()
+    h.active = ""
+    h.running = ""
+    h
+}
+
+/// Waits for a connection to the open project, while the server and the other projects stay as they are.
+fn State.join_project(mut s: State) {
+    let kept: Vec<Effect> = [e.clone() for e in s.effects if !(e is .Send(_) | .File { .. } | .Page(_))]
+    s.closed("")
+    s.error = ""
+    s.effects = move kept
+    s.link = .Starting
+    s.chrome.joining = true
+}
+
+/// Connects again. The server itself starts again only if that stops nobody.
+fn State.connect_again(mut s: State) {
+    if s.chrome.others_work && !s.chrome.joined.is_empty() { s.join_project() } else { s.reconnect = true }
+}
+
+/// The main window comes back to a project that was followed.
+priv fn State.take_back(mut s: State, h: State) {
+    s.serial = std.num.max(s.serial,h.serial)
+    s.away = [x.clone() for x in h.away if x != s.active]
+    s.away_asks = [a.clone() for a in h.away_asks if a.chat != s.active]
+    let open = if s.chat_at(s.active) is .Some(at) { Option.Some(s.chats[at].clone()) } else { Option.None<Chat> }
+    s.chats = h.chats.clone()
+    s.chat_range = h.chat_range
+    if open is .Some(c) && s.chat_at(c.id).is_none() { s.chats.push(c.clone()) }
+    for e in h.effects { if e is .Send(_) { s.effects.push(e.clone()) } }
+}
+
+/// Whether an agent works for this project, or asks something, while no window shows it.
+priv fn State.still_needed(h: State) -> bool { h.works_away() || h.chats.any({ c => c.asked }) }
+
+priv fn State.list_key(s: State) -> str { if s.one_off { "" } else { s.root.clone() } }
+
+/// Nothing works in the folders that aren't open any more.
+fn State.calm_elsewhere(mut s: State, only: Option<str> = .None) {
+    for path in s.chrome.elsewhere.keys_cloned() {
+        if only is .Some(one) && one != path { continue }
+        let rows = s.chrome.elsewhere.get_cloned(path) ?? []
+        if !rows.any({ c => c.busy || c.asked || c.attention }) { continue }
+        for c in mut rows { c.busy = false; c.asked = false; c.attention = false }
+        s.chrome.elsewhere.insert(path.clone(),move rows)
+    }
+}
+
+/// Whether an agent works, or asks, in a folder that isn't open in the main window.
+fn State.works_elsewhere(s: State, path: str) -> bool { (s.chrome.elsewhere.get_cloned(path) ?? []).any({ c => c.busy || c.asked }) }
+
+fn AllWindows.others_work(d: AllWindows) -> bool {
+    for h in d.near.held { if h.still_needed() { return true } }
+    for s in d.small { if s.mode != .Utility && (s.busy() || s.prompt.is_some()) { return true } }
+    false
+}
+
+/// The server started again, or is gone, and every connection with it.
+fn AllWindows.forget_neighbors(mut d: AllWindows) {
+    for j in d.near.joined { if !j.host { d.near.ended.push(j.root.clone()) } }
+    d.near.joined.clear()
+    d.near.held.clear()
+    d.near.asked = ""
+    d.near.orders.clear()
+    d.near.starts.clear()
+    d.main.left.clear()
+    d.main.chrome.joining = false
+    d.main.chrome.joined.clear()
+    d.main.chrome.others_work = d.others_work()
+    d.main.calm_elsewhere()
+}
+
+/// A connection is ready. Only the first one of a server is its `host`.
+fn AllWindows.joined(mut d: AllWindows, j: Joined, now: u64) {
+    let (root,lineage,host) = (j.root.clone(),j.lineage,j.host)
+    if !d.near.has(root) { d.near.joined.push(j.clone()) }
+    if d.near.asked == root { d.near.asked = "" }
+    if host && d.main.root == root { d.lead_ready(lineage,now) }
+    for s in mut d.small {
+        if s.root != root || s.mode == .Utility { continue }
+        s.tool_lineage = lineage
+        s.ready()
+    }
+}
+
+priv fn AllWindows.lead_ready(mut d: AllWindows, lineage: bool, now: u64) {
+    d.main.chrome.joining = false
+    d.main.tool_lineage = lineage
+    d.main.came_back(now)
+    d.main.ready()
+}
+
+/// The connection of a project next to the first one ended. The server may well go on.
+fn AllWindows.parted(mut d: AllWindows, root: str, reason: str, now: u64) {
+    d.near.ended.push(root.clone())
+    let was = d.near.has(root)
+    d.near.drop_link(root)
+    if d.near.asked == root { d.near.asked = "" }
+    if d.near.place(root) is .Some(i) {
+        let key = d.near.held[i].list_key()
+        let _ = d.near.held.try_remove(i)
+        d.main.calm_elsewhere(.Some(key))
+    }
+    d.main.chrome.joined = [j.root.clone() for j in d.near.joined]
+    if was { for s in mut d.small { if s.root == root && s.mode != .Utility { s.closed(reason) } } }
+    d.main.chrome.others_work = d.others_work()
+    if d.main.root != root || !(was || d.main.chrome.joining) { return }
+    if d.main.running != "" { d.main.chrome.back.broke = true }
+    d.main.chrome.joining = false
+    d.main.closed(reason)
+    d.main.plan_comeback(now)
+}
+
+/// What the server said about a project that it should open too.
+fn AllWindows.opened(mut d: AllWindows, j: Joint, error: str) {
+    if j.url != "" { d.near.starts.push(j.clone()); return }
+    let path = j.root.clone()
+    if d.near.asked == path { d.near.asked = "" }
+    if d.main.root != path || !d.main.chrome.joining { return }
+    d.main.chrome.joining = false
+    d.main.closed(error)
+}
+
+/// Keeps connections and projects in step with the main window. Says whether something on the screen changed.
+fn AllWindows.tend_neighbors(mut d: AllWindows, now: u64) -> bool {
+    let dirty = false
+    for h in std.mem.take(mut d.main.left) {
+        if d.near.place(h.root) is .Some(_) { continue }
+        d.near.held.push(h.clone())
+        d.near.news = true
+    }
+    for h in mut d.near.held { h.notify = d.main.notify }
+    if d.main.chrome.joining {
+        let root = d.main.root.clone()
+        if d.near.link_to(root) is .Some(j) {
+            if d.near.place(root) is .Some(i) && d.near.held.try_remove(i) is .Some(h) { d.main.take_back(h) }
+            d.lead_ready(j.lineage,now)
+            dirty = true
+        } else if d.near.asked != root {
+            d.make_room()
+            d.near.asked = root.clone()
+            d.near.orders.push(.Open(root))
+        }
+    }
+    if std.mem.take(mut d.near.news) {
+        for h in d.near.held {
+            if h.root == d.main.root { continue }
+            let rows = h.chats_here()
+            // The server's list doesn't say which chats work.
+            for c in mut rows { if h.away.contains(c.id) { c.busy = true } }
+            d.main.chrome.elsewhere.insert(h.list_key(),move rows)
+        }
+        dirty = true
+    }
+    d.main.chrome.joined = [j.root.clone() for j in d.near.joined]
+    d.main.chrome.others_work = d.others_work()
+    dirty
+}
+
+/// Closes a project where nothing happens when the server has as many as it takes.
+priv fn AllWindows.make_room(mut d: AllWindows) {
+    let beside: u64 = 0
+    for j in d.near.joined { if !j.host { beside += 1 } }
+    if beside < MOST_BESIDE { return }
+    for j in d.near.joined.clone() {
+        let shows = j.root == d.main.root
+        for s in d.small { if s.root == j.root && s.mode != .Utility { shows = true } }
+        if j.host || shows { continue }
+        let at = d.near.place(j.root)
+        if at is .Some(i) && d.near.held[i].still_needed() { continue }
+        if at is .Some(i) { let _ = d.near.held.try_remove(i) }
+        d.near.drop_link(j.root)
+        d.near.ended.push(j.root.clone())
+        d.near.orders.push(.Shut(j.root.clone()))
+        return
+    }
+}
+
+/// Gives a frame to the one that follows the project in `root`: the main window, or the state that was left there.
+fn AllWindows.lead_takes(mut d: AllWindows, root: str, move frame: protocol.Incoming) {
+    if d.main.root == root { d.main.take_frame(move frame); return }
+    let .Some(i) = d.near.place(root) else { return }
+    d.near.held[i].take_frame(move frame)
+    d.near.news = true
+}
+
+/// The folder of a chat that is followed without a window, as the sidebar names it.
+fn AllWindows.followed(d: AllWindows, chat: str) -> Option<str> {
+    if chat == "" { return .None }
+    for h in d.near.held { if h.root != d.main.root && h.chat_at(chat).is_some() { return .Some(h.list_key()) } }
+    .None
+}
+
+/// Whether an agent works in this chat while no window shows it.
+fn AllWindows.works_unseen(d: AllWindows, root: str, chat: str) -> bool {
+    for s in d.small { if s.root == root && s.mode != .Utility && s.active == chat { return false } }
+    if d.main.root == root { return d.main.away.contains(chat) }
+    if d.near.place(root) is .Some(i) { d.near.held[i].away.contains(chat) } else { false }
+}
+
+/// An answer that came while nobody looked counts as unread until the chat is opened.
+fn AllWindows.mark_done(mut d: AllWindows, root: str, chat: str) {
+    if d.main.root == root { d.main.change_chat(chat,.Unread,"true"); return }
+    if d.near.place(root) is .Some(i) { d.near.held[i].change_chat(chat,.Unread,"true") }
+}
+
+/// Sends what the followed project wants to say. It has no window, so nothing else that it asks for matters.
+fn State.run_held(mut h: State, worker: client.Worker) needs { ui_desktop.Host, std.sys.Process, std.sys.Clock } {
+    for e in std.mem.take(mut h.effects) {
+        match e {
+            .Send(raw) => if !worker.send(raw) { worker.stop(); return }
+            .Notify(chat) => if h.notify { let _ = post_alert(chat,mut h.chrome.alerts) }
+            _ => {}
+        }
+    }
+}
+
+/// A second connection, on a task of its own.
+linear struct SideLink { root: str, worker: std.sync.Shared<client.Worker>, task: std.tasks.Task<(),std.tasks.NoError> }
+linear struct LinkStart { options: client.Options, worker: std.sync.Shared<client.Worker> }
+
+fn drop_link_start(move s: LinkStart) {
+    let LinkStart { worker, .. } = s
+    worker.release_with({ move w => w.release() })
+}
+
+/// Hands the connection to the task that starts next.
+fn begin_link(starts: std.sync.Channel<LinkStart>, move s: LinkStart) {
+    match starts.send(move s) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) => drop_link_start(move item)
+        .Err(.Full { item }) => drop_link_start(move item)
+    }
+}
+
+fn serve_link(starts: std.sync.Channel<LinkStart>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let start = starts.recv() catch { std.sync.ChannelClosed => return }
+    let LinkStart { options, worker } = start
+    worker.with({ w => w.run(options) })
+    worker.release_with({ move w => w.release() })
+}
+
+fn end_link(move l: SideLink) needs { std.tasks.Tasks } {
+    let SideLink { worker, task, .. } = l
+    worker.with({ w => w.stop() })
+    task.join_ok()
+    worker.release_with({ move w => w.release() })
+}

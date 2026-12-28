@@ -7,6 +7,7 @@ fn pdf_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.pdf.doc.is_empty() { return }
     let d: view PdfDoc = s.pdf.doc[0]
     v.col("pdf",ui.Box { h: .Fill }) { mut v =>
+        if d.lock is .Some(lock) { pdf_password(lock,mut v,p); return }
         pdf_toolbar(d,mut v,p)
         hairline(mut v,"bar-line",p)
         if d.find is .Some(find) { search_bar(mut v,p,(find.words.clone(),find.count()),!find.found.is_empty(),FindSteps { next: .Pdf(.Find(.Next)), previous: .Pdf(.Find(.Previous)), close: .Pdf(.Find(.Close)) }) { move words => .Pdf(.Words(words)) } }
@@ -15,6 +16,21 @@ fn pdf_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
         if d.picked is .Some(picked) { if d.note(picked) is .Some(note) { pdf_note_bar(picked,note,mut v,p); hairline(mut v,"note-line",p) } }
         pdf_pages(d,mut v,p)
         if s.file_shown() { pdf_keys(d,mut v,s.screen == .Preview) }
+    }
+}
+
+/// What stands in place of the pages of a locked file.
+priv fn pdf_password(lock: PdfLock, mut v: ui.View<Msg>, p: Paint) {
+    v.col("waiting",ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        v.row("centre",ui.Box { justify: .Center }) { mut v =>
+            v.col("ask",ui.Box { w: .Fixed { pt: 320.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                symbol(mut v,"icon","lock",24.0,p.faint)
+                caption(mut v,"title","This PDF needs a password",p.text,15.0,1,false)
+                hidden_field(lock.typed,mut v,p) { move what => .Pdf(.Secret(what)) }
+                if lock.is_wrong { line(mut v,"That password does not fit.",p.danger,13.0) }
+                action(mut v,p,"open",if lock.is_asking { "Opening…" } else { "Open" },.Primary,.Pdf(.Secret(.Enter)))
+            }
+        }
     }
 }
 
@@ -96,6 +112,7 @@ priv fn pdf_notices(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
     if d.problem != "" {
         v.row("problem",ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0,6.0), style: fill(mut v,p.soft) }) { mut v =>
             paragraph(mut v,"words",d.problem,p.on(p.soft).text,13.0)
+            if d.problem == "${pdf_tools.RESTRICTED}" { action(mut v,p,"lift","Edit anyway",.Soft,.Pdf(.Lift)) }
             glyph(mut v,p,"dismiss","x","Dismiss",false,.Pdf(.CloseProblem))
         }
     }
@@ -136,11 +153,12 @@ priv fn pdf_pages(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
                 put_at(mut v,"strip-$i",at) { mut v => v.image("strip",ui.Size { w: at.w, h: at.h },strip.image); v.decorative() }
             }
         }
-        v.stack("marks",ui.Box { h: .Fill }) { mut v => for spot in spots { pdf_marks(d,spot,mut v,p) } }
+        v.stack("marks",ui.Box { h: .Fill }) { mut v => for spot in spots { pdf_fields(d,spot,mut v,p); pdf_marks(d,spot,mut v,p) } }
+        for spot in spots { pdf_field_text(d,spot,mut v,p) }
         for spot in spots { pdf_pins(d,spot,mut v,p) }
         scroll_thumb(d.pane,d.top,d.whole_height,mut v,p)
     }
-    v.describe(ui.READ_ONLY,"PDF page ${d.here+1} of ${d.status.pages.len()}")
+    v.describe(if d.is_typing() { 0u8 } else { ui.READ_ONLY },"PDF page ${d.here+1} of ${d.status.pages.len()}${d.field_words()}")
     v.on_input() { move e => match e.kind {
         .Down { button, clicks } => match button {
             .Left => if e.x > e.rect.w-14.0 && d.whole_height > d.pane.h.to_f64() { .Send(.Pdf(.ScrollTo(thumb_target(d.pane,d.whole_height,e.y)))) } else { .Send(.Pdf(.Press { x: e.x, y: e.y, clicks, extends: e.mods.shift })) }
@@ -148,8 +166,8 @@ priv fn pdf_pages(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
             _ => .Pass
         }
         .Move => if d.press.is_some() { .Send(.Pdf(.Drag { x: e.x, y: e.y })) } else {
-            let over = d.link_at(e.x,e.y).is_some()
-            if over != d.is_over_link { .Send(.Pdf(.Hover(over))) } else { .Pass }
+            let over = d.over(e.x,e.y)
+            if over != d.over { .Send(.Pdf(.Hover(over))) } else { .Pass }
         }
         .Up { .. } | .Cancel => if d.press.is_some() { .Send(.Pdf(.Release)) } else { .Pass }
         .Wheel { dx, dy, .. } => if e.mods.cmd || e.mods.ctrl { .Send(.Pdf(.Pinch { by: 0.0-dy/200.0, x: e.x, y: e.y })) } else { .Send(.Pdf(.Scroll { dx, dy })) }
@@ -203,7 +221,7 @@ priv fn pdf_marks(d: PdfDoc, spot: PageSpot, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-priv fn pdf_place(d: PdfDoc, spot: PageSpot, r: drawing.Rect, around: f32) -> ui.Rect {
+fn pdf_place(d: PdfDoc, spot: PageSpot, r: drawing.Rect, around: f32) -> ui.Rect {
     ui.Rect.new((spot.x+r.x*d.scale).to_f32()-around,(spot.y+r.y*d.scale).to_f32()-around,(r.w*d.scale).to_f32()+2.0*around,(r.h*d.scale).to_f32()+2.0*around)
 }
 
@@ -257,6 +275,7 @@ priv fn pdf_key(d: PdfDoc, key: ui.KeyIn, m: ui.Mods) -> Option<PdfAction> {
             _ => .None
         }
     }
+    if d.field_key(key,m) is .Some(a) { return .Some(a) }
     match key {
         .Left | .PageUp => .Some(.Turn(-1))
         .Right | .PageDown => .Some(.Turn(1))
@@ -274,8 +293,10 @@ priv fn pdf_key(d: PdfDoc, key: ui.KeyIn, m: ui.Mods) -> Option<PdfAction> {
 /// The part of the window that typing goes to.
 fn State.pdf_target(s: State) -> ui.Id {
     let root = pdf_root(s)
+    if s.pdf.doc[0].lock.is_some() { return root.child("waiting").child("centre").child("ask").child("password") }
     if s.pdf.doc[0].find.is_some() { return root.child("find-bar").child("box").child("words") }
     if s.pdf.doc[0].picked.is_some() { return root.child("note-bar").child("box").child("text") }
+    if s.pdf.doc[0].is_typing() { return root.child("pages").child("entry").child("cut").child("at").child("paper").child("text") }
     root.child("pages")
 }
 

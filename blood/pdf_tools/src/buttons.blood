@@ -18,7 +18,6 @@ fn Book.button_icon(mut d: Book, spec: std.json.Value, files: Inputs) -> u64 fai
         let src = open_pdf(bytes)?
         if page > src.pages.len() { fail tool_core.error("Image page does not exist.") }
         let scene = src.scene(src.pages[page-1])?
-        if scene.uncertain { fail tool_core.error("Cannot render this PDF page as a button image.") }
         let art = src.page_picture(scene, 144.0, true)?
         d.new_image(png(art)?)?
     } else {

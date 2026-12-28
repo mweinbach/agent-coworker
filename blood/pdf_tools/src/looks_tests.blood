@@ -4,7 +4,7 @@ namespace pdf_tools
 priv fn Book.first_mark(d: Book) -> u64 { d.items(d.pages[0], "Annots")[0] }
 
 /// The drawing instructions of a mark or field, for one state of a button.
-priv fn Book.look_code(mut d: Book, id: u64, state: str) -> str fails { tool_core.Error } {
+fn Book.look_code(mut d: Book, id: u64, state: str) -> str fails { tool_core.Error } {
     let normal = d.get(d.get(id, "AP"), "N")
     if state != "" { normal = d.get(normal, state) }
     std.text.from_utf8_lossy(d.unpack(normal)?)

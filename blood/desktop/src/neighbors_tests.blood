@@ -1,0 +1,204 @@
+namespace desktop
+
+priv const NOTES_PROJECT: str = "/Example/Notes"
+priv const PLANS: str = "/Example/Plans"
+
+priv fn at_work_in_notes() -> AllWindows {
+    let d = AllWindows { main: State { link: .Open, root: NOTES_PROJECT, ready_once: true, active: "a", running: "turn", projects: [NOTES_PROJECT,PLANS] } }
+    d.main.chats = [Chat { id: "a", title: "First" },Chat { id: "b", title: "Second" }]
+    d.near.joined.push(Joined { root: NOTES_PROJECT, lineage: true, host: true })
+    let _ = d.tend_neighbors(1)
+    d
+}
+
+/// The main window goes to the other project, and the server opens it.
+priv fn arrive(mut d: AllWindows, root: str) {
+    let _ = d.tend_neighbors(1)
+    assert d.near.orders.any({ o => o is .Open(path) && path == root })
+    d.near.orders.clear()
+    d.opened(Joint { root: root.clone(), url: "ws://127.0.0.1:5/ws", token: "t" },"")
+    assert d.near.starts.len() == 1 && d.near.starts[0].root == root
+    d.near.starts.clear()
+    d.joined(Joined { root: root.clone(), lineage: true },1)
+    let _ = d.tend_neighbors(1)
+    assert d.main.root == root && d.main.link is .Open
+}
+
+priv fn row(d: AllWindows, root: str, id: str) -> Chat {
+    for c in d.main.chrome.elsewhere.get_cloned(root) ?? [] { if c.id == id { return c.clone() } }
+    Chat { id: "", title: "" }
+}
+
+test "another project opens next to the one where an agent works, and the agent goes on" {
+    let d = at_work_in_notes()
+    d.main.act(.Workspace(PLANS))
+    assert d.main.root == PLANS && !d.main.reconnect && d.main.error == "" && d.main.link is .Starting && d.main.running == ""
+    arrive(mut d,PLANS)
+    assert d.near.held.len() == 1 && d.near.held[0].away == ["a"] && d.main.chrome.others_work
+    assert row(d,NOTES_PROJECT,"a").busy && !row(d,NOTES_PROJECT,"b").busy
+    // The same chat asks for something.
+    d.receive_from(NOTES_PROJECT,r#"{"id":"q","method":"item/commandExecution/requestApproval","params":{"threadId":"a","turnId":"turn","requestId":"q","command":"make","dangerous":true,"reason":"x"}}"#)
+    let _ = d.tend_neighbors(1)
+    assert d.main.prompt.is_none() && row(d,NOTES_PROJECT,"a").attention && d.main.asks() == 1 && !d.near.held[0].effects.any({ e => e is .Send(f) && f.contains("error") })
+    d.receive_from(NOTES_PROJECT,r#"{"method":"serverRequest/resolved","params":{"threadId":"a","requestId":"q"}}"#)
+    d.receive_from(NOTES_PROJECT,r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"turn","status":"completed"}}}"#)
+    let _ = d.tend_neighbors(1)
+    assert !row(d,NOTES_PROJECT,"a").busy && !row(d,NOTES_PROJECT,"a").attention && !d.main.chrome.others_work && d.main.asks() == 0
+    assert row(d,NOTES_PROJECT,"a").unread && !row(d,NOTES_PROJECT,"b").unread
+    assert d.near.held[0].effects.any({ e => e is .Send(f) && f.contains("thread/unread/set") })
+}
+
+test "coming back finds the chat at work and asks the server for its question" {
+    let d = at_work_in_notes()
+    d.main.act(.Workspace(PLANS))
+    arrive(mut d,PLANS)
+    d.main.effects.clear()
+    d.main.act(.Chrome(.Elsewhere(NOTES_PROJECT,"a")))
+    let _ = d.tend_neighbors(1)
+    // The connection was never lost, so nothing has to be opened.
+    assert d.near.orders.is_empty() && d.main.root == NOTES_PROJECT && d.main.active == "a" && d.main.link is .Open && !d.main.reconnect
+    assert d.main.effects.any({ e => e is .Send(f) && f.contains("thread/read") && f.contains(r#""a""#) })
+    assert d.near.held.len() == 1 && d.near.held[0].root == PLANS && !d.main.chrome.elsewhere.contains(NOTES_PROJECT)
+}
+
+test "coming back to another chat keeps the one that works out of view" {
+    let d = at_work_in_notes()
+    d.main.act(.Workspace(PLANS))
+    arrive(mut d,PLANS)
+    d.main.act(.Workspace(NOTES_PROJECT))
+    let _ = d.tend_neighbors(1)
+    assert d.main.active == "" && d.main.away == ["a"] && d.main.busy_chat("a")
+}
+
+test "frames and answers of one project never reach another" {
+    let d = at_work_in_notes()
+    d.main.act(.Workspace(PLANS))
+    arrive(mut d,PLANS)
+    let id = d.main.pending.keys_cloned()[0]
+    assert d.main.pending.contains(id)
+    d.receive_from(NOTES_PROJECT,client.answer(.Text(id.clone()),loose.object([])))
+    assert d.main.pending.contains(id)
+    d.main.active = "p"
+    d.receive_from(NOTES_PROJECT,r#"{"id":"q","method":"item/commandExecution/requestApproval","params":{"threadId":"p","turnId":"t","requestId":"q","command":"make","dangerous":true,"reason":"x"}}"#)
+    assert d.main.prompt.is_none()
+    d.receive_from(PLANS,r#"{"id":"q","method":"item/commandExecution/requestApproval","params":{"threadId":"p","turnId":"t","requestId":"q","command":"make","dangerous":true,"reason":"x"}}"#)
+    assert d.main.prompt.is_some()
+}
+
+test "an answer given just before leaving still reaches its project" {
+    let d = at_work_in_notes()
+    d.main.effects.push(.Send(r#"{"id":"q","result":{"approved":true}}"#))
+    d.main.act(.Workspace(PLANS))
+    let _ = d.tend_neighbors(1)
+    assert d.near.held[0].effects.any({ e => e is .Send(f) && f.contains("approved") })
+    assert !d.main.effects.any({ e => e is .Send(_) })
+}
+
+test "a small window keeps its turn when the main one goes to another project" {
+    let d = at_work_in_notes()
+    d.main.running = ""
+    d.open(.Thread,"b")
+    d.small[0].running = "mine"
+    let _ = d.tend_neighbors(1)
+    d.main.act(.Workspace(PLANS))
+    assert !d.main.reconnect
+    arrive(mut d,PLANS)
+    let _ = d.settle()
+    assert !d.small[0].chrome.away && d.small[0].running == "mine" && d.small[0].link is .Open
+    d.receive_from(NOTES_PROJECT,r#"{"id":"q","method":"item/commandExecution/requestApproval","params":{"threadId":"b","turnId":"mine","requestId":"q","command":"make","dangerous":true,"reason":"x"}}"#)
+    assert d.small[0].prompt.is_some() && d.main.prompt.is_none()
+}
+
+test "without work the server starts again with the new folder, and a message on its way is waited for" {
+    let d = at_work_in_notes()
+    d.main.waiting = true
+    d.main.act(.Workspace(PLANS))
+    assert d.main.root == NOTES_PROJECT && d.main.error != ""
+    d.main.waiting = false
+    d.main.running = ""
+    d.main.act(.Workspace(PLANS))
+    assert d.main.root == PLANS && d.main.reconnect && d.main.left.is_empty()
+}
+
+test "a project that can't open says why and leaves the others alone" {
+    let d = at_work_in_notes()
+    d.main.act(.Workspace(PLANS))
+    let _ = d.tend_neighbors(1)
+    d.near.orders.clear()
+    d.opened(Joint { root: PLANS, url: "", token: "" },"This folder shares files with Notes.")
+    assert d.main.link is .Offline && d.main.error.contains("shares files") && !d.main.reconnect && d.main.chrome.others_work
+    // Trying again asks once more, and doesn't start the server again under the agent.
+    d.main.act(.Reconnect)
+    let _ = d.tend_neighbors(1)
+    assert !d.main.reconnect && d.near.orders.len() == 1
+}
+
+test "a lost connection of one project leaves the rest, and a lost server ends them all" {
+    let d = at_work_in_notes()
+    d.main.act(.Workspace(PLANS))
+    arrive(mut d,PLANS)
+    d.parted(PLANS,"Lost.",1)
+    assert d.main.link is .Offline && d.near.held.len() == 1 && d.near.ended == [PLANS] && d.main.comes_back()
+    assert d.main.come_back(1_000_000) && !d.main.reconnect && d.main.link is .Starting
+    arrive(mut d,PLANS)
+    d.forget_neighbors()
+    assert d.near.held.is_empty() && !d.main.chrome.others_work && !row(d,NOTES_PROJECT,"a").busy
+}
+
+test "closing Cowork asks about an agent in another project, and its folder stays in the sidebar" {
+    let d = at_work_in_notes()
+    d.main.act(.Workspace(PLANS))
+    arrive(mut d,PLANS)
+    assert d.main.unsaved_work()
+    d.main.act(.Project(.Remove(NOTES_PROJECT)))
+    assert d.main.projects.contains(NOTES_PROJECT) && d.main.error != ""
+}
+
+test "the ninth project closes one where nothing happens" {
+    let d = at_work_in_notes()
+    for i in 0..8 { d.near.joined.push(Joined { root: "/Example/$i" }) }
+    let _ = d.tend_neighbors(1)
+    d.main.act(.Workspace(PLANS))
+    let _ = d.tend_neighbors(1)
+    assert d.near.orders.len() == 2 && d.near.orders[0] is .Shut("/Example/0") && d.near.orders[1] is .Open(p) && p == PLANS
+    assert d.near.ended == ["/Example/0"] && d.near.has(NOTES_PROJECT)
+}
+
+test "an answer that came while another chat was open counts as unread, unless a small window shows it" {
+    let d = at_work_in_notes()
+    d.main.act(.Select("b"))
+    d.receive_from(NOTES_PROJECT,r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"turn","status":"completed"}}}"#)
+    assert d.main.chats[0].unread && !d.main.chats[1].unread
+    let seen = at_work_in_notes()
+    seen.main.act(.Select("b"))
+    seen.small.push(State { mode: .Thread, root: NOTES_PROJECT, active: "a", link: .Open })
+    seen.receive_from(NOTES_PROJECT,r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"turn","status":"completed"}}}"#)
+    assert !seen.main.chats[0].unread
+}
+
+test "an alert leads to a chat of another open project" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = at_work_in_notes()
+        d.main.act(.Workspace(PLANS))
+        arrive(mut d,PLANS)
+        d.follow_alert("a")
+        let _ = d.tend_neighbors(1)
+        assert d.main.root == NOTES_PROJECT && d.main.active == "a" && d.main.raise
+    }
+}
+
+test "the mark of a question goes when it is answered after coming back" {
+    let d = at_work_in_notes()
+    d.main.act(.Workspace(PLANS))
+    arrive(mut d,PLANS)
+    let ask = r#"{"id":"q","method":"item/commandExecution/requestApproval","params":{"threadId":"a","turnId":"turn","requestId":"q","command":"make","dangerous":true,"reason":"x"}}"#
+    d.receive_from(NOTES_PROJECT,ask)
+    let _ = d.tend_neighbors(1)
+    d.main.act(.Chrome(.Elsewhere(NOTES_PROJECT,"a")))
+    let _ = d.tend_neighbors(1)
+    d.main.loading = false
+    d.receive_from(NOTES_PROJECT,ask)
+    assert d.main.prompt.is_some() && d.main.asks() == 1
+    d.receive_from(NOTES_PROJECT,r#"{"method":"serverRequest/resolved","params":{"threadId":"a","requestId":"q"}}"#)
+    assert d.main.prompt.is_none() && d.main.asks() == 0
+}

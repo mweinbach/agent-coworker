@@ -35,6 +35,10 @@ struct PaneLook {
     problem: Option<u64> = .None,
     /// Where one line is: 0 at the left, 1 at the right.
     align: f32 = 0.0,
+    /// Whether the wheel over a single line is for the one who has the pane.
+    sends_wheel: bool = false,
+    /// Only shows the text.
+    is_still: bool = false,
 }
 
 @derive(Copy,Eq)
@@ -329,6 +333,7 @@ fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: Pane
         if look.is_code { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(gutter,0.0,1.0,look.h), fill: p.hairline }) }
         if look.has_bar { scroll_thumb(size,pane.top.to_f64()*look.row.to_f64(),whole,mut v,p) }
     }
+    if look.is_still { v.decorative(); return }
     v.on_input() { move e =>
         let done: Option<PaneDo> = match move e.kind {
             .Down { button, clicks } => {
@@ -340,7 +345,7 @@ fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: Pane
             .Move => if pane.on_bar { .Some(.Bar { top: thumb_target(size,whole,e.y)/look.row, room: room.clone() }) }
                 else if pane.held { .Some(.Move { at: pane.byte_under(room,e.x-left,(e.y-top)/look.row,each,wides), room: room.clone() }) } else { .None }
             .Up { .. } | .Cancel => .Some(.Up)
-            .Wheel { dx, dy, .. } => if look.one_line { .None } else if look.has_bar && (e.mods.cmd || e.mods.ctrl) { .Some(.Zoom(dy < 0.0)) } else if e.mods.shift && dx == 0.0 { .Some(.Wheel { rows: 0.0, cols: dy/each, room: room.clone() }) } else { .Some(.Wheel { rows: dy/look.row, cols: dx/each, room: room.clone() }) }
+            .Wheel { dx, dy, .. } => if look.one_line && !look.sends_wheel { .None } else if look.has_bar && (e.mods.cmd || e.mods.ctrl) { .Some(.Zoom(dy < 0.0)) } else if e.mods.shift && dx == 0.0 { .Some(.Wheel { rows: 0.0, cols: dy/each, room: room.clone() }) } else { .Some(.Wheel { rows: dy/look.row, cols: dx/each, room: room.clone() }) }
             .Text { text } => .Some(.Type { text: if look.one_line { text.replace("\n"," ") } else { text }, room: room.clone() })
             .Key { key: pressed, .. } => pane_key(pressed,e.mods,look.one_line,room.clone())
             .Focus => .Some(.Focus(true))

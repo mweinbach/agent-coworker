@@ -115,6 +115,11 @@ narrower than 720 points. A file opens in a tab of its own, which can fill the
 window. A right click on a file attaches, renames or reveals it. Choosing files for starter
 ideas only uses filenames. It never attaches their contents.
 
+An agent goes on when you open another project. Its folder then stays open next
+to the new one, and its chats show in the sidebar when they work, ask something
+or are done. Go back to answer. Two folders that share files can't be open at
+once while an agent works in one of them.
+
 An explicit `--dir` selects that folder. Otherwise automatic startup can reuse
 the current directory only if the desktop profile already remembers it. Use Settings → Privacy
 to change startup, clear recent folders, stop recording folder paths, control

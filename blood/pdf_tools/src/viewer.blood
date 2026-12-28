@@ -18,6 +18,8 @@ pub enum PdfEdit {
     /// Changes the text of an annotation.
     Comment { id: str, text: str }
     Erase { id: str }
+    /// Puts a text or choices into the form field with this box. A button gets the state of its box, or `Off`.
+    Fill { id: str, values: Vec<str> }
     /// A quarter turn to the right.
     Rotate { page: u64 }
     RemovePage { page: u64 }
@@ -29,6 +31,8 @@ pub struct PageInfo {
     pub height: f64
     /// Another number whenever the page looks different.
     pub look: u64
+    /// How many boxes of a form there are to fill in.
+    pub fields: u64 = 0
 }
 
 @derive(Eq)
@@ -58,6 +62,7 @@ pub struct PageLayer {
     pub chars: Vec<PageChar>
     pub links: Vec<PageLink>
     pub notes: Vec<PageNote>
+    pub fields: Vec<PageField>
     /// Whether it shows pictures and has no text, as a scan does.
     pub is_scan: bool
 }
@@ -87,19 +92,32 @@ pub struct Viewer {
     layers: std.BTreeMap<u64, PageLayer>
     /// The words that were read from scanned pages.
     scans: std.BTreeMap<u64, Vec<Word>>
+    password: Vec<u8> = [],
+    is_lifted: bool = false,
+    /// The boxes to fill in, by page.
+    fillable: std.BTreeMap<u64, u64>
 }
 
-pub fn Viewer.open(move bytes: Vec<u8>, move fonts: drawing_text.TextFonts) -> Viewer fails { tool_core.Error } {
-    let book = open_view(bytes)?
-    Viewer {
+/// Fails with [[NEEDS_PASSWORD]] or [[WRONG_PDF_PASSWORD]] when the file needs one.
+pub fn Viewer.open(move bytes: Vec<u8>, move fonts: drawing_text.TextFonts, password: [u8] = []) -> Viewer fails { tool_core.Error } {
+    let book = open_view(bytes, password)?
+    let v = Viewer {
         book, source: move bytes, edits: [], undone: [], saved: .Some(0), packed: .None, fonts: move fonts, raster: drawing_raster.Raster.new(),
         looks: std.BTreeMap.new<u64, u64>(), next_look: 1, sheets: [],
         layers: std.BTreeMap.new<u64, PageLayer>(), scans: std.BTreeMap.new<u64, Vec<Word>>(),
+        fillable: std.BTreeMap.new<u64, u64>(), password: password.to_vec(),
     }
+    v.count_fields()
+    v
 }
 
-fn open_view(bytes: [u8]) -> Book fails { tool_core.Error } {
-    let d = open_pdf(bytes)?
+fn Viewer.count_fields(mut v: Viewer) {
+    v.fillable = std.BTreeMap.new<u64, u64>()
+    for page in v.book.pages { let n = v.book.count_fillable(page); if n > 0 { v.fillable.insert(page, n) } }
+}
+
+fn open_view(bytes: [u8], password: [u8]) -> Book fails { tool_core.Error } {
+    let d = open_with(bytes, password)?
     d.lenient = true
     d.skips_notes = true
     // Annotations are known by their numbers, which some files leave out.
@@ -107,10 +125,33 @@ fn open_view(bytes: [u8]) -> Book fails { tool_core.Error } {
         let page = d.pages[i]
         for id in d.annots(page)? { let _ = d.indirect(id) }
     }
+    d.draw_bare_fields()
     d
 }
 
 pub fn Viewer.len(v: Viewer) -> u64 { v.book.pages.len() }
+
+/// The fonts to write with into fields.
+pub fn Viewer.write_with(mut v: Viewer, move fonts: drawing_text.TextFonts) { v.book.pens = move fonts }
+
+/// Changes what the author of the file asked readers to leave alone. The person decides that.
+pub fn Viewer.lift(mut v: Viewer) { v.is_lifted = true }
+
+/// Whether the author lets readers do this kind of change.
+fn Viewer.allows(v: Viewer, e: PdfEdit) -> bool {
+    let .Some(lock) = v.book.lock else { return true }
+    let bits = match e {
+        .Fill { .. } => ALLOWS_CHANGES | ALLOWS_NOTES | ALLOWS_FILLING
+        .Rotate { .. } | .RemovePage { .. } => ALLOWS_CHANGES | ALLOWS_PAGES
+        _ => ALLOWS_NOTES
+    }
+    v.is_lifted || lock.allowed & bits != 0
+}
+
+pub fn Viewer.allows_filling(v: Viewer) -> bool { v.allows(.Fill { id: "", values: [] }) }
+
+/// Whether the form works out some fields with scripts, which aren't run here.
+pub fn Viewer.calculates(v: Viewer) -> bool { v.book.calculates() }
 
 pub fn Viewer.is_signed(v: Viewer) -> bool { signed_doc(v.book) }
 
@@ -123,7 +164,7 @@ pub fn Viewer.pages(v: Viewer) -> Vec<PageInfo> {
 pub fn Viewer.page(v: Viewer, index: u64) -> Option<PageInfo> {
     let page = v.book.pages.get_cloned(index)?
     let (w, h) = if (try v.book.geometry(page)) is .Ok(g) { (std.f64.clamp(g.w, 1.0, 14400.0), std.f64.clamp(g.h, 1.0, 14400.0)) } else { (612.0f64, 792.0f64) }
-    .Some(PageInfo { width: w, height: h, look: v.look(page) })
+    .Some(PageInfo { width: w, height: h, look: v.look(page), fields: v.fillable.get_cloned(page) ?? 0 })
 }
 
 /// Looks begin with the object of a page, and a changed page gets a number above all of these.
@@ -179,7 +220,7 @@ pub fn Viewer.layer(mut v: Viewer, index: u64) -> Option<PageLayer> {
     let look = v.look(page)
     if v.layers.get_cloned(look) is .Some(layer) { return .Some(layer) }
     v.book.decoded = 0
-    let layer = PageLayer { look, text: "", chars: [], links: [], notes: [], is_scan: false }
+    let layer = PageLayer { look, text: "", chars: [], links: [], notes: [], fields: [], is_scan: false }
     let .Ok(g) = try v.book.geometry(page) else { return .None }
     if (try v.book.scene(page)) is .Ok(scene) {
         layer.text = scene.text.clone()
@@ -194,6 +235,7 @@ pub fn Viewer.layer(mut v: Viewer, index: u64) -> Option<PageLayer> {
     }
     if v.scans.get_cloned(page) is .Some(words) { layer.add_words(words) }
     v.book.add_marks(page, g, mut layer)
+    layer.fields = v.book.fields_on(page, g)
     if v.layers.len() >= KEPT_LAYERS { v.layers.clear() }
     v.layers.insert(look, layer.clone())
     .Some(layer)
@@ -394,8 +436,11 @@ pub fn Viewer.read_scan(mut v: Viewer, index: u64) -> u64 needs { Ocr } fails { 
 }
 
 /// Makes changes that are undone in one step.
-pub fn Viewer.edit(mut v: Viewer, move step: Vec<PdfEdit>) fails { tool_core.Error } {
+pub fn Viewer.edit(mut v: Viewer, move step: Vec<PdfEdit>) needs { drawing_fonts.FontFiles } fails { tool_core.Error } {
     if v.is_signed() { fail tool_core.error("This PDF is digitally signed. Changing it would break its signatures.") }
+    if step.any({ e => !v.allows(e) }) { fail tool_core.error("$RESTRICTED") }
+    // The fonts for a new text are read here. They stay with the pens, so that repeating the step finds them.
+    for e in step { if e is .Fill { values, .. } { for text in values { if !is_plain_text(text) { let _ = drawing_text.measure(mut v.book.pens, text, drawing_text.TextStyle {}) } } } }
     v.apply_step(step)?
     v.undone.clear()
     if v.saved is .Some(n) && n > v.edits.len() { v.saved = .None }
@@ -435,6 +480,15 @@ fn Viewer.apply(mut v: Viewer, e: PdfEdit) fails { tool_core.Error } {
                 v.book.say(slot, g, text)?
                 v.changed(v.book.pages[page])
             }
+            .Fill { id, values } => {
+                let slot = v.book.by_id(id)?
+                v.book.fill_box(slot, values)?
+                // Fields with the same name are on other pages too.
+                let name = v.book.full_name(v.book.field_of(slot))
+                for page in v.book.pages.clone() {
+                    if v.book.items(page, "Annots").any({ a => a == slot || v.book.tag(a, "Subtype") == "Widget" && v.book.full_name(v.book.field_of(a)) == name }) { v.changed(page) }
+                }
+            }
             .Erase { id } => {
                 let (page, slot) = v.book.known_annot(loose.object([("id", jt(id))]), false)?
                 let own = v.book.pages[page]
@@ -452,7 +506,9 @@ fn Viewer.apply(mut v: Viewer, e: PdfEdit) fails { tool_core.Error } {
 
 /// Reads the file again and makes all changes of the list.
 fn Viewer.repeat(mut v: Viewer) fails { tool_core.Error } {
-    v.book = open_view(v.source)?
+    let pens = std.mem.replace(mut v.book.pens, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+    v.book = open_view(v.source, v.password)?
+    v.book.pens = move pens
     let touched = v.looks.keys_cloned()
     for page in touched { v.changed(page) }
     v.sheets.clear()
@@ -485,10 +541,10 @@ pub fn Viewer.file(mut v: Viewer) -> Vec<u8> fails { tool_core.Error } {
     bytes
 }
 
-/// The file with the changes, which doesn't count as saved.
+/// The file with the changes, which doesn't count as saved. That of a locked file is locked in the same way.
 pub fn Viewer.rescue_copy(mut v: Viewer) -> Vec<u8> fails { tool_core.Error } {
     let bytes = v.book.write()?
-    let again = open_pdf(bytes)?
+    let again = open_with(bytes, v.password)?
     if again.pages.len() != v.book.pages.len() { fail tool_core.error("The changed PDF could not be read again. Nothing was saved.") }
     bytes
 }
@@ -497,8 +553,12 @@ pub fn Viewer.rescue_copy(mut v: Viewer) -> Vec<u8> fails { tool_core.Error } {
 /// undone, and there may be no other changes.
 pub fn Viewer.recover(mut v: Viewer, move bytes: Vec<u8>) fails { tool_core.Error } {
     if !v.edits.is_empty() { fail tool_core.error("This PDF has new changes.") }
-    v.book = open_view(bytes)?
+    // It has the lock of this document, so what was typed to open that fits here too.
+    let book = open_view(bytes, v.password)?
+    book.pens = std.mem.replace(mut v.book.pens, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+    v.book = move book
     v.source = move bytes
+    v.count_fields()
     v.undone.clear()
     v.saved = .None
     v.packed = .None

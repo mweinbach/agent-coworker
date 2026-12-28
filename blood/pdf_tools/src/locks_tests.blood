@@ -1,0 +1,121 @@
+/// Files that are locked, damaged or unusual, as real ones are.
+namespace pdf_tools
+
+/// One page with "Top secret plans", saved by pypdf. The password of the reader is "sesame" and that of the owner "boss", and
+/// readers may only fill in forms.
+const RC4_LOCKED: str = "JVBERi0xLjMKJeLjz9MKMiAwIG9iago8PAovVHlwZSAvUGFnZXMKL0NvdW50IDEKL0tpZHMgWyA0IDAgUiBdCj4+CmVuZG9iagozIDAgb2JqCjw8Ci9UeXBlIC9DYXRhbG9nCi9QYWdlcyAyIDAgUgo+PgplbmRvYmoKNCAwIG9iago8PAovVHlwZSAvUGFnZQovUmVzb3VyY2VzIDw8Ci9Gb250IDw8Ci9GMSA1IDAgUgo+Pgo+PgovTWVkaWFCb3ggWyAwLjAgMC4wIDIwMCAxMDAgXQovUGFyZW50IDIgMCBSCi9Db250ZW50cyA2IDAgUgo+PgplbmRvYmoKNSAwIG9iago8PAovVHlwZSAvRm9udAovU3VidHlwZSAvVHlwZTEKL0Jhc2VGb250IC9IZWx2ZXRpY2EKPj4KZW5kb2JqCjYgMCBvYmoKPDwKL0xlbmd0aCA0Nwo+PgpzdHJlYW0KpLeiX4/q8xEIMo9iY5K1lU5tCdYYwjvZDtgFZGHVAf/WTqJsL1JezDb7UWqI3VQKZW5kc3RyZWFtCmVuZG9iago3IDAgb2JqCjw8Ci9WIDIKL1IgMwovTGVuZ3RoIDEyOAovUCA3NjgKL0ZpbHRlciAvU3RhbmRhcmQKL08gPGVmZWNlY2IxMGY3MGU2ZTQ0N2QxNmQ2NWUyMjc3MzQ5OTM3ZDA2NTBkMjZmYmE0M2NjYWE3N2YwZWMwOWI1Y2Q+Ci9VIDw5YmMzYTIyZmQ0NjU5NTQxZmUzMGM4MTg1ODY2NTk0MzI4YmY0ZTVlNGU3NThhNDE2NDAwNGU1NmZmZmEwMTA4Pgo+PgplbmRvYmoKeHJlZgowIDgKMDAwMDAwMDAwMSA2NTUzNSBmIAowMDAwMDAwMDAwIDAwMDAxIGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDA3NCAwMDAwMCBuIAowMDAwMDAwMTIzIDAwMDAwIG4gCjAwMDAwMDAyNTUgMDAwMDAgbiAKMDAwMDAwMDMyNSAwMDAwMCBuIAowMDAwMDAwNDIyIDAwMDAwIG4gCnRyYWlsZXIKPDwKL1NpemUgOAovUm9vdCAzIDAgUgovSUQgWyA8NjQzNTMxMzkzNzM3MzYzNTM0NjIzMjM0NjEzMDY2MzYzMjY2NjMzNjMyMzYzOTYzNjYzMzY0MzMzOTY1NjM2NT4gPDY0MzUzMTM5MzczNzM2MzUzNDYyMzIzNDYxMzA2NjM2MzI2NjYzMzYzMjM2Mzk2MzY2MzM2NDMzMzk2NTYzNjU+IF0KL0VuY3J5cHQgNyAwIFIKPj4Kc3RhcnR4cmVmCjYzMAolJUVPRgo="
+const AES_LOCKED: str = "JVBERi0xLjMKJeLjz9MKMiAwIG9iago8PAovVHlwZSAvUGFnZXMKL0NvdW50IDEKL0tpZHMgWyA0IDAgUiBdCj4+CmVuZG9iagozIDAgb2JqCjw8Ci9UeXBlIC9DYXRhbG9nCi9QYWdlcyAyIDAgUgo+PgplbmRvYmoKNCAwIG9iago8PAovVHlwZSAvUGFnZQovUmVzb3VyY2VzIDw8Ci9Gb250IDw8Ci9GMSA1IDAgUgo+Pgo+PgovTWVkaWFCb3ggWyAwLjAgMC4wIDIwMCAxMDAgXQovUGFyZW50IDIgMCBSCi9Db250ZW50cyA2IDAgUgo+PgplbmRvYmoKNSAwIG9iago8PAovVHlwZSAvRm9udAovU3VidHlwZSAvVHlwZTEKL0Jhc2VGb250IC9IZWx2ZXRpY2EKPj4KZW5kb2JqCjYgMCBvYmoKPDwKL0xlbmd0aCA2NAo+PgpzdHJlYW0Kh+UAfahwGYfgdJIvelDj4gq2m0NdF9I6S+toqYBDVFu7kGTz20JR+XSPjQ/wJWJPmNHV90wpOZiuOETlqOI85wplbmRzdHJlYW0KZW5kb2JqCjcgMCBvYmoKPDwKL1YgNAovUiA0Ci9MZW5ndGggMTI4Ci9QIDc2OAovRmlsdGVyIC9TdGFuZGFyZAovTyA8ZWZlY2VjYjEwZjcwZTZlNDQ3ZDE2ZDY1ZTIyNzczNDk5MzdkMDY1MGQyNmZiYTQzY2NhYTc3ZjBlYzA5YjVjZD4KL1UgPDliYzNhMjJmZDQ2NTk1NDFmZTMwYzgxODU4NjY1OTQzMjhiZjRlNWU0ZTc1OGE0MTY0MDA0ZTU2ZmZmYTAxMDg+Ci9DRiA8PAovU3RkQ0YgPDwKL0F1dGhFdmVudCAvRG9jT3BlbgovQ0ZNIC9BRVNWMgovTGVuZ3RoIDE2Cj4+Cj4+Ci9TdG1GIC9TdGRDRgovU3RyRiAvU3RkQ0YKPj4KZW5kb2JqCnhyZWYKMCA4CjAwMDAwMDAwMDEgNjU1MzUgZiAKMDAwMDAwMDAwMCAwMDAwMSBmIAowMDAwMDAwMDE1IDAwMDAwIG4gCjAwMDAwMDAwNzQgMDAwMDAgbiAKMDAwMDAwMDEyMyAwMDAwMCBuIAowMDAwMDAwMjU1IDAwMDAwIG4gCjAwMDAwMDAzMjUgMDAwMDAgbiAKMDAwMDAwMDQzOSAwMDAwMCBuIAp0cmFpbGVyCjw8Ci9TaXplIDgKL1Jvb3QgMyAwIFIKL0lEIFsgPDY0MzUzMTM5MzczNzM2MzUzNDYyMzIzNDYxMzA2NjM2MzI2NjYzMzYzMjM2Mzk2MzY2MzM2NDMzMzk2NTYzNjU+IDw2NDM1MzEzOTM3MzczNjM1MzQ2MjMyMzQ2MTMwNjYzNjMyNjY2MzM2MzIzNjM5NjM2NjMzNjQzMzM5NjU2MzY1PiBdCi9FbmNyeXB0IDcgMCBSCj4+CnN0YXJ0eHJlZgo3MzkKJSVFT0YK"
+const LONG_LOCKED: str = "JVBERi0xLjMKJeLjz9MKMiAwIG9iago8PAovVHlwZSAvUGFnZXMKL0NvdW50IDEKL0tpZHMgWyA0IDAgUiBdCj4+CmVuZG9iagozIDAgb2JqCjw8Ci9UeXBlIC9DYXRhbG9nCi9QYWdlcyAyIDAgUgo+PgplbmRvYmoKNCAwIG9iago8PAovVHlwZSAvUGFnZQovUmVzb3VyY2VzIDw8Ci9Gb250IDw8Ci9GMSA1IDAgUgo+Pgo+PgovTWVkaWFCb3ggWyAwLjAgMC4wIDIwMCAxMDAgXQovUGFyZW50IDIgMCBSCi9Db250ZW50cyA2IDAgUgo+PgplbmRvYmoKNSAwIG9iago8PAovVHlwZSAvRm9udAovU3VidHlwZSAvVHlwZTEKL0Jhc2VGb250IC9IZWx2ZXRpY2EKPj4KZW5kb2JqCjYgMCBvYmoKPDwKL0xlbmd0aCA2NAo+PgpzdHJlYW0KR5lSF3m5W5IQMPy1p1HqfiGbEz8cPPmaASRlAhotcaVR7RQ0b2hMDzLyGTTtSPAoL0igI2+T/OxyqaFxsL1xbgplbmRzdHJlYW0KZW5kb2JqCjcgMCBvYmoKPDwKL1YgNQovUiA2Ci9MZW5ndGggMjU2Ci9QIDc2OAovRmlsdGVyIC9TdGFuZGFyZAovTyA8ZGFjMDBkY2VmNjUzZmVlMmE2NjlmYmE2YmY4NTJlYjg0NTkyZTk3YjZhYzIxOGVkNWFjYzRkMDlhN2E4MGFmZmU5ZDgyOGNiZDczZjAxMTM3ZTUwNGU3ZDllNGVmZWYyPgovVSA8YTM1YzdhZjM2ZDFiOWIxNGU2MzhjMTg2ZjM4NmUwZjM4NDcwMGRjMDg0MWFlOGQ4ZmQ1MzJkNDI1NzA4ZjFjMDAxZDFmZmE0OTc2YWExMTc3NzMxNjlkNDNiZDVlMjIxPgovQ0YgPDwKL1N0ZENGIDw8Ci9BdXRoRXZlbnQgL0RvY09wZW4KL0NGTSAvQUVTVjMKL0xlbmd0aCAzMgo+Pgo+PgovU3RtRiAvU3RkQ0YKL1N0ckYgL1N0ZENGCi9PRSA8ODhlMmRjZWE4YTRkNDNhMmY2Yzc4Y2YyYzJkMjYwMjI4NzY1NjM0OWZmNjM0MmQyOTJkNmM3ZTIzYWU3N2IyZj4KL1VFIDxhZWViYmFmZThhMDhmYWI5Nzg4NWE3NjJjNjM2YjdhMWJlMDY3NThmZWMzMjBjY2E2ZmE4Nzg2NDRmMDVlMTM2PgovUGVybXMgPDA4ZWY2OTc1NzZmYzEyNmQ1YzM3NjZlZWZlOTk3MWM2Pgo+PgplbmRvYmoKeHJlZgowIDgKMDAwMDAwMDAwMSA2NTUzNSBmIAowMDAwMDAwMDAwIDAwMDAxIGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDA3NCAwMDAwMCBuIAowMDAwMDAwMTIzIDAwMDAwIG4gCjAwMDAwMDAyNTUgMDAwMDAgbiAKMDAwMDAwMDMyNSAwMDAwMCBuIAowMDAwMDAwNDM5IDAwMDAwIG4gCnRyYWlsZXIKPDwKL1NpemUgOAovUm9vdCAzIDAgUgovSUQgWyA8NjQzNTMxMzkzNzM3MzYzNTM0NjIzMjM0NjEzMDY2MzYzMjY2NjMzNjMyMzYzOTYzNjYzMzY0MzMzOTY1NjM2NT4gPDY0MzUzMTM5MzczNzM2MzUzNDYyMzIzNDYxMzA2NjM2MzI2NjYzMzYzMjM2Mzk2MzY2MzM2NDMzMzk2NTYzNjU+IF0KL0VuY3J5cHQgNyAwIFIKPj4Kc3RhcnR4cmVmCjk4NwolJUVPRgo="
+
+fn unpacked_file(text: str) -> Vec<u8> fails { tool_core.Error } { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { _ => fail tool_core.error("bad sample") } }
+
+test "locked files open with either password, and stay locked when they are saved" {
+    for sample in [RC4_LOCKED, AES_LOCKED, LONG_LOCKED] {
+        let bytes = unpacked_file(sample)?
+        assert (try open_pdf(bytes)) is .Err(e) && e.message == NEEDS_PASSWORD
+        assert (try open_with(bytes, b"wrong")) is .Err(e) && e.message == WRONG_PDF_PASSWORD
+        let d = open_with(bytes, b"sesame")?
+        assert d.page_text(d.pages[0])? == "Top secret plans"
+        assert (try d.check_operation("pdf_content", "edit_text")).is_err() && (try d.check_operation("pdf_annotations", "add")).is_err()
+        d.check_operation("pdf_forms", "fill")?
+        assert (try d.check_operation("pdf_export", "convert")).is_err()
+        let owner = open_with(bytes, b"boss")?
+        owner.check_operation("pdf_content", "edit_text")?
+        owner.set_contents(owner.pages[0], std.bytes.of_str("BT /F1 12 Tf 10 50 Td (New plans) Tj ET"))
+        let saved = owner.write()?
+        assert !std.text.from_utf8_lossy(saved).contains("New plans") && (try open_pdf(saved)).is_err()
+        for password in ["sesame", "boss"] {
+            let again = open_with(saved, std.bytes.of_str(password))?
+            assert again.page_text(again.pages[0])? == "New plans"
+        }
+    }
+}
+
+test "a restricted file changes in the window only when the person wants that" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let v = Viewer.open(unpacked_file(AES_LOCKED)?, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()), b"sesame")?
+        assert v.allows_filling()
+        assert (try v.edit([.Rotate { page: 0 }])) is .Err(e) && e.message == RESTRICTED
+        v.lift()
+        v.edit([.Rotate { page: 0 }])?
+        v.undo()?
+        v.redo()?
+        let again = open_with(v.file()?, b"sesame")?
+        assert again.geometry(again.pages[0])?.w == 100.0
+    }
+}
+
+test "damaged files open with what is left of them" {
+    let good = std.text.from_utf8(report_bytes())?? ""
+    let samples = [
+        good.replace("startxref\n", "startxref\n9"),
+        good[..good.find("xref\n0 6")?].clone(),
+        "some mail header\r\n\r\n$good",
+        good.replace("/Length ", "/Length 9"),
+        good.replace("/Count 1", "/Count 7"),
+    ]
+    for sample in samples {
+        let d = open_pdf(std.bytes.of_str(sample))?
+        assert d.pages.len() == 1 && d.page_text(d.pages[0])?.trim() == "Hello Darkline MCP"
+        // Saving mends it.
+        let again = open_strictly(d.write()?)?
+        assert again.page_text(again.pages[0])?.trim() == "Hello Darkline MCP"
+    }
+}
+
+/// Redacts a program on a page of 200 by 100 points, and gives the page after it.
+fn after_redaction(program: str, rect: str) -> (Book, str) needs { tool_core.Host } fails { tool_core.Error } {
+    let d = open_pdf(rust_report(program, "", "0 0 200 100"))?
+    let result = d.redact("apply", example_args("{\"areas\":[{\"page\":1,\"rect\":[$rect]}]}"))?
+    assert flag(field(result, "report"), "verified", false)
+    let back = open_pdf(d.write()?)?
+    let code = std.text.from_utf8_lossy(back.contents(back.pages[0])?)
+    (move back, code)
+}
+
+fn last_letter(s: Scene) -> f64 {
+    let r: view Run = s.runs[s.runs.len() - 1]
+    r.matrix.xy(r.letters[r.letters.len() - 1].x, 0.0).0
+}
+
+test "redaction cuts letters out of a line, and the others stay in their places" {
+    provide { tool_core.NoHost } {
+        // The word in the middle, below a clip and a dash, and with own spaces between letters.
+        let (d, code) = after_redaction("q 0 0 200 100 re W n [3 2] 0 d 5 5 190 90 re S BT /F1 10 Tf 1.5 Tc 10 50 Td [(one ) -300 (two ) 40 (three)] TJ ET Q\n", "40,38,58,54")?
+        let words = d.page_text(d.pages[0])?
+        assert words.contains("one") && words.contains("three") && !words.contains("two") && !code.contains("two")
+        let plain = open_pdf(rust_report("BT /F1 10 Tf 1.5 Tc 10 50 Td [(one ) -300 (two ) 40 (three)] TJ ET\n", "", "0 0 200 100"))?
+        assert std.f64.abs(last_letter(d.scene(d.pages[0])?) - last_letter(plain.scene(plain.pages[0])?)) < 0.05
+    }
+}
+
+fn ink_at(p: drawing.Picture, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * p.width + x) * 4
+    (p.rgba[i], p.rgba[i + 1], p.rgba[i + 2])
+}
+
+test "redaction cuts lines and shapes at the edge of an area" {
+    provide { tool_core.NoHost } {
+        let (d, _) = after_redaction("0 0 1 rg 10 10 180 80 re f 2 w 0 50 m 200 50 l S\n", "50,20,100,80")?
+        let v = Viewer.open(d.write()?, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))?
+        let .Some(p) = (provide { drawing_fonts.FontFiles.Nothing } { v.draw(0, 1.0, 0, 100) }) else { fail tool_core.error("not drawn") }
+        assert ink_at(p, 30, 30) == (0, 0, 255) && ink_at(p, 150, 30) == (0, 0, 255) && ink_at(p, 75, 40) == (0, 0, 0)
+        // Nothing of the shapes is left below the black box.
+        let scene = d.scene(d.pages[0])?
+        assert scene.runs.is_empty()
+    }
+}
+
+test "redaction paints over the pixels of a picture inside of a page with text" {
+    provide { tool_core.NoHost } {
+        let (d, code) = after_redaction("q 200 0 0 100 0 0 cm BI /W 4 /H 1 /CS /G /BPC 8 ID\n~~~~\nEI Q BT /F1 10 Tf 10 10 Td (public) Tj ET\n", "50,20,100,60")?
+        assert d.page_text(d.pages[0])?.contains("public") && !code.contains("~~~~")
+        let scene = d.scene(d.pages[0])?
+        assert scene.images.len() == 1
+        let image = d.picture(scene.images[0].slot)?
+        assert image.rgba[0] > 70 && image.rgba[4 * (image.width - 1)] > 70
+        let black: u64 = 0
+        for x in 0..image.width { if image.rgba[4 * x] == 0 { black += 1 } }
+        assert black > 0 && black < image.width
+    }
+}

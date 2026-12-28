@@ -29,40 +29,42 @@ test "text is chosen by places, words and lines" {
 }
 
 test "changes are undone, repeated and saved" {
-    let v = small_view()?
-    let before = v.pages()[0]
-    v.edit([.Mark { page: 0, kind: .Highlight, color: "#ffd933", lines: [drawing.Rect.new(10.0, 20.0, 60.0, 12.0), drawing.Rect.new(10.0, 40.0, 30.0, 12.0)] }])?
-    v.edit([.Note { page: 0, x: 40.0, y: 30.0, color: "#4dc963", date: "D:20260101000000Z" }])?
-    let .Some(layer) = v.layer(0) else { fail tool_core.error("no layer") }
-    assert layer.notes.len() == 2 && layer.notes[0].areas.len() == 2 && v.pages()[0].look != before.look
-    let note = layer.notes[1].id.clone()
-    v.edit([.Comment { id: note.clone(), text: "Check this" }])?
-    v.edit([.Rotate { page: 0 }])?
-    assert v.pages()[0].width == 100.0 && v.is_changed()
-    v.undo()?
-    assert v.pages()[0].width == 200.0
-    let again = Viewer.open(v.file()?, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))?
-    v.is_saved()
-    let .Some(saved) = again.layer(0) else { fail tool_core.error("no layer") }
-    assert !v.is_changed() && saved.notes.len() == 2 && saved.notes[1].text == "Check this"
-    v.redo()?
-    assert v.is_changed() && !v.can_redo()
-    v.undo()?
-    assert !v.is_changed()
-    // The same while the file is still being written.
-    v.redo()?
-    let _ = v.file()?
-    v.undo()?
-    v.edit([.Rotate { page: 0 }])?
-    v.is_saved()
-    assert v.is_changed()
-    v.undo()?
-    // Another change instead of the undone one can't lead back to the saved file by counting.
-    v.undo()?
-    v.edit([.Erase { id: note }])?
-    let .Some(left) = v.layer(0) else { fail tool_core.error("no layer") }
-    assert v.is_changed() && left.notes.len() == 1
-    assert (try v.edit([.RemovePage { page: 0 }])).is_err() && v.pages().len() == 1
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let v = small_view()?
+        let before = v.pages()[0]
+        v.edit([.Mark { page: 0, kind: .Highlight, color: "#ffd933", lines: [drawing.Rect.new(10.0, 20.0, 60.0, 12.0), drawing.Rect.new(10.0, 40.0, 30.0, 12.0)] }])?
+        v.edit([.Note { page: 0, x: 40.0, y: 30.0, color: "#4dc963", date: "D:20260101000000Z" }])?
+        let .Some(layer) = v.layer(0) else { fail tool_core.error("no layer") }
+        assert layer.notes.len() == 2 && layer.notes[0].areas.len() == 2 && v.pages()[0].look != before.look
+        let note = layer.notes[1].id.clone()
+        v.edit([.Comment { id: note.clone(), text: "Check this" }])?
+        v.edit([.Rotate { page: 0 }])?
+        assert v.pages()[0].width == 100.0 && v.is_changed()
+        v.undo()?
+        assert v.pages()[0].width == 200.0
+        let again = Viewer.open(v.file()?, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))?
+        v.is_saved()
+        let .Some(saved) = again.layer(0) else { fail tool_core.error("no layer") }
+        assert !v.is_changed() && saved.notes.len() == 2 && saved.notes[1].text == "Check this"
+        v.redo()?
+        assert v.is_changed() && !v.can_redo()
+        v.undo()?
+        assert !v.is_changed()
+        // The same while the file is still being written.
+        v.redo()?
+        let _ = v.file()?
+        v.undo()?
+        v.edit([.Rotate { page: 0 }])?
+        v.is_saved()
+        assert v.is_changed()
+        v.undo()?
+        // Another change instead of the undone one can't lead back to the saved file by counting.
+        v.undo()?
+        v.edit([.Erase { id: note }])?
+        let .Some(left) = v.layer(0) else { fail tool_core.error("no layer") }
+        assert v.is_changed() && left.notes.len() == 1
+        assert (try v.edit([.RemovePage { page: 0 }])).is_err() && v.pages().len() == 1
+    }
 }
 
 test "strips of a page make the whole page" {

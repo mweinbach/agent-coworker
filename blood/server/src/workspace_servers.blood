@@ -114,7 +114,7 @@ fn serve_all(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std
         let manager = fork { supervise(state, peers, roots, queue) }
         let serving = fork { serve_project(l,state,peers,queue) }
         let care = fork { look_after(state.home, peers) }
-        wait_to_end(managed,held)
+        wait_to_end(managed,held,state,queue)
         std.tasks.scope_token().cancel()
         serving.join_ok()
         care.cancel()
@@ -216,7 +216,7 @@ priv fn run_secondary(move seed: Launch, ready: std.sync.Channel<str>,
         let serving = fork {
             provide { DesktopOnly, KeptAgents } { serve_project(server,info,peers,queue) }
         }
-        let _ = ready.try_send("ws://127.0.0.1:${server.port}/ws?coworkBrowserToken=$token")
+        let _ = ready.try_send(address(info))
         let _ = stop.recv() ?? ()
         std.tasks.scope_token().cancel()
         serving.join_ok()
@@ -224,6 +224,9 @@ priv fn run_secondary(move seed: Launch, ready: std.sync.Channel<str>,
 }
 
 priv struct Decision { start: Option<protocol.Workspace> = .None, reply: WorkspaceReply = WorkspaceReply {} }
+
+const TOKEN_IN_URL: str = "?coworkBrowserToken="
+priv fn address(l: Listener) -> str { "ws://127.0.0.1:${l.port}/ws$TOKEN_IN_URL${l.token}" }
 
 priv fn started(url: str) -> WorkspaceReply { workspace_json(loose.object([("url",loose.text(url))]).encode()) }
 
@@ -244,6 +247,7 @@ priv fn control(action: str, p: Control, state: Listener, roots: Roots, mut acti
         for s in active { if s.project.id == id { return Decision { reply: status_of(id,.Some(s.url.clone())) } } }
         return Decision { reply: status_of(id,.None) }
     }
+    if action == OWNER_OPENS || action == OWNER_CLOSES { return owner_control(action,p,state,roots.base,mut active)? }
     let stopping = action == "/cowork/desktop/workspace/stop"
     let entry: Option<protocol.Workspace> = .None
     if !stopping {
@@ -269,6 +273,28 @@ priv fn control(action: str, p: Control, state: Listener, roots: Roots, mut acti
     if stopping { return Decision { reply: WorkspaceReply { status: 204 } } }
     if active.len() >= MAX_SIDECARS { fail WorkspaceError { status: 429, message: "Too many active workspaces" } }
     Decision { start: entry }
+}
+
+/// What the desktop asked for on its own pipe. A project that is open already keeps its server and its agents.
+priv fn owner_control(action: str, p: Control, state: Listener, base: str, mut active: Vec<LiveServer>)
+    -> Decision needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } {
+    let raw = p.workspace_path ?? ""
+    if action == OWNER_CLOSES {
+        let path = workspace_folder(raw) ?? raw
+        for i in 0..active.len() {
+            if active[i].project.path != path { continue }
+            if active.try_remove(i) is .Some(s) { stop_server(move s) }
+            break
+        }
+        return Decision { reply: WorkspaceReply { status: 204 } }
+    }
+    let open: Vec<str> = [state.home.cwd.clone()]
+    for s in active { open.push(s.project.path.clone()) }
+    let path = owner_root(raw,base,open)?
+    if path == state.home.cwd { return Decision { reply: started(address(state)) } }
+    for s in active { if s.project.path == path { return Decision { reply: started(s.url) } } }
+    if active.len() >= MAX_SIDECARS { fail WorkspaceError { status: 429, message: "Too many projects are open at once. Wait for one of them to finish." } }
+    Decision { start: .Some(project(path)) }
 }
 
 /// Each listener owns its agents. A receiver, cancellation or workspace shutdown ends

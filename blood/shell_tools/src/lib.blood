@@ -8,8 +8,8 @@
 ///   retry, under the policy chosen by [[sandbox_core.Escalation]], with the same filtered environment.
 /// - Both a cancelled task scope and a cancelled turn stop the command. The harness should cancel
 ///   its scope too, so cancellation also works immediately when the task pool is full.
-/// - Commands must fit in 120 KiB, below Linux's single-argument limit. Windows has no enforcing
-///   sandbox yet. The process and credential limitations of [[sandbox]] apply to every run.
+/// - Commands must fit in 120 KiB, below Linux's single-argument limit. Windows before 11 24H2
+///   has no sandbox. The process and credential limitations of [[sandbox]] apply to every run.
 namespace shell_tools
 
 priv const DEFAULT_SECONDS: u64 = 300
@@ -66,11 +66,11 @@ pub fn run_with_runtime(ctx: tool_core.Context, name: str, args: std.json.Value,
     defer shell.close()
     let request = sandbox.Request {
         command: shell.command.clone(), policy: ctx.policy.clone(), how: ctx.strictness, cwd: ctx.cwd.clone(), env,
-        hide: protected_paths(ctx), own_folders: own_folders(ctx), chat: ctx.session_id.clone(), timeout_ns: secs * 1_000_000_000,
+        hide: protected_paths(ctx), readable: shell.needed(), own_folders: own_folders(ctx), chat: ctx.session_id.clone(), timeout_ns: secs * 1_000_000_000,
     }
     let done = attempt(ctx, command, request)?
     if done.escalation is .Some(offer) && !ctx.policy.is_final(ctx.strictness) && !ctx.strictness.yolo && !interrupted() {
-        if ask(ctx, command, sandbox_core.SANDBOX_DENIED, .Some(offer.denied.category()), .Some(offer.denied.describe())) {
+        if ask(ctx, command, sandbox_core.SANDBOX_DENIED, .Some(offer.denied.category()), .Some(offer.denied.describe(std.os.target()))) {
             tool_core.before("bash")?
             request.policy = offer.retry.clone()
             done = attempt(ctx, command, request)?

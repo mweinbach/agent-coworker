@@ -69,9 +69,9 @@ fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file:
     s.setup_models.direct = false
     s.setup_models.problem = ""
     s.pages.models.fresh = id.text()
-    s.info = "Connecting…"
+    s.info = if s.at_work() { "Your choice applies once the agents that work now are done." } else { "Connecting…" }
     s.error = ""
-    s.reconnect = true
+    s.restart_when_quiet()
 }
 
 fn State.choose_provider_program(mut s: State, id: protocol.ProviderId) needs { ui_desktop.Host } {

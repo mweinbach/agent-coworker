@@ -28,8 +28,18 @@ fn Reader.span(r: Reader, data: [u8], s: pdf.ByteSpan) -> Vec<u8> {
 
 fn Reader.label(r: Reader, data: [u8], s: pdf.ByteSpan) -> str fails { tool_core.Error } {
     if s.len > 4096 { fail tool_core.error(TOO_BIG) }
-    std.text.from_utf8(r.span(data, s)) catch { _ => fail tool_core.error("Invalid name in PDF dictionary.") }
+    name_word(r.span(data, s))
 }
+
+/// A name as text. Bytes that aren't UTF-8 get characters of their own, which [[push_name]] turns back.
+fn name_word(bytes: [u8]) -> str {
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(s) { return s }
+    let b = std.bytes.Bytes.new()
+    for c in bytes { if c < 128 { b.push_byte(c) } else { b.push_scalar(ODD_BYTES + c.to_u32()) } }
+    b.to_str() ?? ""
+}
+
+const ODD_BYTES: u32 = 0xf700
 
 fn Reader.read(mut r: Reader, data: [u8], mut d: Book, id: pdf.ObjId, depth: u64) -> u64 fails { tool_core.Error } {
     if depth > 48 || d.objects.len() >= OBJECT_LIMIT || d.load_bytes > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
@@ -64,7 +74,7 @@ fn Reader.object(mut r: Reader, data: [u8], mut d: Book, obj: pdf.Obj, depth: u6
             for i in start.to_u64()..(start.to_u64() + len.to_u64()) {
                 let entry = r.doc.arena.entries()[i]
                 let key = r.label(data, entry.key)?
-                if o.entries.contains(key) { fail tool_core.error("Duplicate /$key in a PDF dictionary.") }
+                // As in other readers, the last one of two counts.
                 let value = r.read(data, mut d, entry.val, depth + 1)?
                 o.entries.insert(move key, value)
             }
@@ -83,8 +93,22 @@ fn Reader.object(mut r: Reader, data: [u8], mut d: Book, obj: pdf.Obj, depth: u6
     }
 }
 
-fn open_pdf(bytes: [u8]) -> Book fails { tool_core.Error } {
+fn open_pdf(bytes: [u8]) -> Book fails { tool_core.Error } { open_with(bytes, [])? }
+
+/// Opens a file, also one that is damaged or locked. The password can be empty.
+fn open_with(bytes: [u8], password: [u8]) -> Book fails { tool_core.Error } {
     if bytes.len() > INPUT_LIMIT { fail tool_core.error("PDF exceeds the 100 MiB PDF tool limit.") }
+    open_strictly(bytes) catch {
+        first => {
+            if std.bytes.find(bytes, 0, std.num.min(bytes.len, 1024), b"%PDF-") >= std.num.min(bytes.len, 1024) { fail move first }
+            open_mended(bytes, password) catch {
+                second => fail if second.message.starts_with("This PDF is locked") || second.message == WRONG_PDF_PASSWORD { move second } else { move first }
+            }
+        }
+    }
+}
+
+fn open_strictly(bytes: [u8]) -> Book fails { tool_core.Error } {
     let doc = pdf.parse_doc(bytes) catch { e => fail tool_core.error("Failed to open PDF: ${pdf.format_pdf_error(e)}") }
     let pages = pdf.collect_pages_strict(bytes, mut doc) catch { e => fail tool_core.error(pdf.format_pdf_error(e)) }
     if pages.is_empty() || pages.len() > PAGE_LIMIT { fail tool_core.error("PDF must have 1 to $PAGE_LIMIT pages.") }

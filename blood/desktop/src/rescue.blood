@@ -81,7 +81,7 @@ priv fn WordDoc.unsaved(d: WordDoc) -> Option<Unsaved> {
 
 priv fn PdfDoc.unsaved(d: PdfDoc) -> Option<Unsaved> {
     if !d.is_dirty() { return .None }
-    let typed = d.typed_note()
+    let typed = d.typed_words()
     let mark = pages_mark(d.status.pages)
     .Some(Unsaved { key: "pdf ${d.id}", path: d.path.clone(), kind: .Pdf, base: d.hash.clone(), target: d.path.clone(), mark: if typed == "" { mark } else { mark_of("$mark $typed") }, is_typed: typed != "" })
 }
@@ -324,7 +324,7 @@ fn State.offer_here(s: State) -> Option<u64> {
         if n.path != path && n.target != path { continue }
         let fits = match n.kind {
             .Word => s.word_open()
-            .Pdf => s.pdf_open() && !s.pdf.doc[0].status.is_signed
+            .Pdf => s.pdf_open() && s.pdf.doc[0].lock.is_none() && !s.pdf.doc[0].status.is_signed
             .Slides => s.slides.is_open() && s.slides.facts.mark != 0 && !s.slides.file.loading
             .Text => !s.slides.is_open() && s.can_edit_text()
         }

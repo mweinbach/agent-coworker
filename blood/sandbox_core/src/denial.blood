@@ -22,10 +22,11 @@ pub fn Denied.detail_kind(d: Denied) -> str {
 }
 
 /// For the user. It never quotes the command's output, which could say anything.
-pub fn Denied.describe(d: Denied) -> str {
-    if d is .Network { "The OS sandbox blocked network access for this command." } else {
-        "The OS sandbox blocked a write outside the workspace for this command."
-    }
+pub fn Denied.describe(d: Denied, os: std.os.Os) -> str {
+    if d is .Network { return "The OS sandbox blocked network access for this command." }
+    // There it also keeps commands from reading, and what they print is the same.
+    if os is .Windows { return "The OS sandbox kept this command from files outside the workspace." }
+    "The OS sandbox blocked a write outside the workspace for this command."
 }
 
 /// Success, a time limit, not executable, not found, and stopped by the user.

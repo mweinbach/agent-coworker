@@ -38,6 +38,7 @@ Workspace {
         "providers",
         "sandbox",
         "sandbox_core",
+        "sandbox_live",
         "runtime_core",
         "runtime_fixtures",
         "runtimes",

@@ -13,5 +13,6 @@ Package {
         symbols: ["cowork_sandbox_*"]
         macos: Link { c_sources: ["src/c/process.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
         linux: Link { c_sources: ["src/c/process.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"] }
+        windows: Link { c_sources: ["src/c/windows.c"], c_flags: ["-std=c11", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"], libs: ["kernel32"] }
     }
 }

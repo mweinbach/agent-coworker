@@ -24,10 +24,11 @@ priv const LOOK_NS: u64 = 500_000_000
 priv const PARENT: std.sys.Token = std.sys.Token { raw: 1 }
 
 /// Returns once the server should end, or when the scope is cancelled. `managed` says that our input is the lifetime of
-/// the program that started us, and never carries requests.
-fn wait_to_end(managed: bool, held: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
+/// the program that started us. All it can say there is which other projects to open, see `hear_owner`.
+fn wait_to_end(managed: bool, held: Option<std.sys.SignalWatcher>, state: Listener, queue: std.sync.Channel<WorkspaceCommand>) needs { std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
+    let got = std.bytes.Bytes.new()
     if managed && !can_watch_input() {
-        while !input_closed() {}
+        while hear_owner(state,mut got,queue) {}
         return
     }
     if !managed {
@@ -35,10 +36,10 @@ fn wait_to_end(managed: bool, held: Option<std.sys.SignalWatcher>) needs { std.s
         while !std.tasks.scope_cancelled() { if (try std.sys.Signals.wait(w,.Some(LOOK_NS))) is .Ok(.Some(_)) { return } }
         return
     }
-    let poll = std.sys.Poll.open() ?? { while !input_closed() {}; return }
+    let poll = std.sys.Poll.open() ?? { while hear_owner(state,mut got,queue) {}; return }
     defer std.sys.Poll.close(mut poll) ?? ()
     let readable = std.sys.Interest.of(.Readable)
-    std.sys.Poll.register(mut poll,0,PARENT,readable) ?? { while !input_closed() {}; return }
+    std.sys.Poll.register(mut poll,0,PARENT,readable) ?? { while hear_owner(state,mut got,queue) {}; return }
     if held is .Some(w) && std.sys.Signals.poll_fd(w) is .Some(fd) {
         std.sys.Poll.register_fd(mut poll,fd,std.sys.Token { raw: 2 },readable) ?? ()
     }
@@ -46,7 +47,7 @@ fn wait_to_end(managed: bool, held: Option<std.sys.SignalWatcher>) needs { std.s
     while !std.tasks.scope_cancelled() {
         let _ = std.sys.Poll.wait(mut poll,mut events,.Some(LOOK_NS)) ?? 0
         if held is .Some(w) && (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_)) { return }
-        if events.any({ e => e.token == PARENT }) && input_closed() { return }
+        if events.any({ e => e.token == PARENT }) && !hear_owner(state,mut got,queue) { return }
     }
 }
 
@@ -56,10 +57,4 @@ priv fn can_watch_input() -> bool needs { std.sys.Poll } {
     let poll = std.sys.Poll.open() ?? return false
     defer std.sys.Poll.close(mut poll) ?? ()
     (try std.sys.Poll.register(mut poll,0,PARENT,std.sys.Interest.of(.Readable))).is_ok()
-}
-
-/// Reads on, and drops what it read.
-priv fn input_closed() -> bool needs { std.sys.Stdio } {
-    let dropped = std.bytes.Bytes.new()
-    (std.sys.Stdio.read_in(mut dropped) ?? 0) == 0
 }

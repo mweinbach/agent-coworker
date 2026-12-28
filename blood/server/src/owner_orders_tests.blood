@@ -1,0 +1,47 @@
+namespace server
+
+test "the desktop's orders come in whole lines, however the pipe cuts them" {
+    let got = std.bytes.Bytes.new()
+    let all = "{\"type\":\"open_workspace\",\"path\":\"/a b\"}\nnoise\n{\"type\":\"close_workspace\",\"path\":\"/c\"}\n{\"type\":\"open"
+    let found: Vec<str> = []
+    for i in 0..all.len() {
+        got.push_byte(all.byte(i))
+        for line in whole_lines(mut got) { if read_order(line) is .Some(o) { found.push("${if o.opens { "open" } else { "close" }} ${o.path}") } }
+    }
+    assert found == ["open /a b","close /c"] && got.to_str()? == "{\"type\":\"open"
+    for bad in ["","{}",r#"{"type":"open_workspace"}"#,r#"{"type":"open_workspace","path":""}"#,r#"{"type":"/cowork/desktop/workspace/start","path":"/a"}"#] {
+        assert read_order(bad).is_none()
+    }
+    // Something without an end doesn't fill the memory.
+    got.clear()
+    for _ in 0..40 { got.push_str("x".repeat(1024)); let _ = whole_lines(mut got) }
+    assert got.len() <= 33_000
+}
+
+test "the desktop may open any folder of its own next to others, but none that shares files with them" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let top = config.canonicalize_physical(tmp.path())
+        let base = "$top/home"
+        let chat = "$base/chats/oneoff-0123456789abcdef0123456789abcdef"
+        for dir in ["$top/a/inner","$top/b",chat.clone(),"$base/chats/other"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.symlink("$top/b","$top/link")?
+        let open: Vec<str> = ["$top/a"]
+        assert owner_root("$top/b",base,open)? == "$top/b" && owner_root("$top/link",base,open)? == "$top/b"
+        assert owner_root("$top/a",base,open)? == "$top/a" && owner_root(chat,base,open)? == chat
+        for bad in ["$top/a/inner",top.clone(),base.clone(),"$base/chats/other","$top/gone",""] {
+            assert (try owner_root(bad,base,open)) is .Err(e) && e.message != "" && e.status >= 400
+        }
+    }
+}
+
+test "the answer to the desktop splits the address from the token" {
+    let order = Order { opens: true, path: "/b" }
+    let good = std.json.Value.parse(order_answer(order,200,r#"{"url":"ws://127.0.0.1:5/ws?coworkBrowserToken=secret"}"#))?
+    assert loose.text_at(good,"wsUrl") == .Some("ws://127.0.0.1:5/ws") && loose.text_at(good,"browserAccessToken") == .Some("secret")
+    assert loose.text_at(good,"path") == .Some("/b") && loose.text_at(good,"error").is_none()
+    let refused = std.json.Value.parse(order_answer(order,409,r#"{"error":"Shares files."}"#))?
+    assert loose.text_at(refused,"error") == .Some("Shares files.") && loose.text_at(refused,"wsUrl").is_none()
+    assert loose.text_at(std.json.Value.parse(order_answer(order,503,""))?,"error").is_some()
+}

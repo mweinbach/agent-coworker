@@ -62,14 +62,25 @@ test "commands get the environment that they get in Rust" {
     }
 }
 
+/// An argument with a whole script in it, without the line that only we have.
+priv fn as_in_rust(arg: str) -> str {
+    let bytes = std.enc.base64_decode_vec(arg, .Standard) catch { std.Malformed { .. } => return arg.clone() }
+    let units: Vec<u16> = [bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8) for i in 0..bytes.len() / 2]
+    let script = std.utf16.utf16_to_utf8_strict(units) catch { std.Malformed { .. } => return arg.clone() }
+    if !script.contains(runtime_core.LOAD_MODULES) { return arg.clone() }
+    let out = std.bytes.Bytes.new()
+    for u in std.utf16.utf8_to_utf16(script.replace("${runtime_core.LOAD_MODULES}\n", "")) { out.push_u16_le(u) }
+    std.enc.base64_str(out, .Standard)
+}
+
 test "shells, secrets, checksums and versions are as in Rust" {
     provide { std.sys.Host } {
         let differ: Vec<str> = []
         for case in cases("environments", "plans")? {
             let plan = runtime_core.shell_plan(interop.str_in(case, "command"), system(interop.str_in(case, "platform")))
-            let args: Vec<std.json.Value> = [loose.text(a) for a in plan.args]
+            let args: Vec<std.json.Value> = [loose.text(as_in_rust(a)) for a in plan.args]
             let programs: Vec<std.json.Value> = [loose.text(p) for p in plan.programs]
-            for (name, made) in [("args", loose.list(args)), ("programs", loose.list(programs)), ("script", if plan.script is .Some(s) { loose.text(s) } else { std.json.Value.Null })] {
+            for (name, made) in [("args", loose.list(args)), ("programs", loose.list(programs)), ("script", if plan.script is .Some(s) { loose.text(s.replace("${runtime_core.LOAD_MODULES}\n", "")) } else { std.json.Value.Null })] {
                 if interop.difference(name, made, interop.get(case, name)) is .Some(d) { differ.push(d) }
             }
         }

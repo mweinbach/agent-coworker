@@ -57,7 +57,7 @@ priv fn host_runtime_fixture(dir: str) -> runtimes.Setup
 test "signed local archive is leased throughout shell execution, with explicit disable and invalid signature paths" {
     if std.os.target() is .Windows { return }
     provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tool_core.NoHost } {
-        provide { model_http.SystemTls, model_http.KeptConnections } {
+        provide { model_http.SystemTls, model_http.KeptConnections, RuntimeResources(runtimes.Setup.of_host("/nowhere",std.sys.EnvMap.empty())) } {
             let tmp = std.r#test.TempDir.with_prefix("host-runtime")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let dir = config.canonicalize(tmp.path())
@@ -86,4 +86,14 @@ test "signed local archive is leased throughout shell execution, with explicit d
             assert with_host_runtime<bool>(bad,ctx,{ r => r.is_none() })?
         }
     }
+}
+
+test "a turn that waits says how far the server's own download is" {
+    let now = protocol.RuntimeStartup { ready: false, error: .None, progress: .Some(.Some(protocol.StartupProgress {
+        phase: .Downloading, version: "1.2.3", transferred_bytes: .Some(50.0), total_bytes: .Some(200.0), percent: .Some(25.0),
+    })) }
+    assert ours_of(now) is .Some(p) && p.line() == runtime_core.Progress { phase: .Downloading, version: "1.2.3", percent: .Some(25) }.line()
+    // Then it's somebody else who downloads.
+    now.progress = .Some(.Some(protocol.StartupProgress { phase: .Waiting, version: "1.2.3", transferred_bytes: .None, total_bytes: .None, percent: .None }))
+    assert ours_of(now).is_none() && ours_of(settled(.None)).is_none()
 }

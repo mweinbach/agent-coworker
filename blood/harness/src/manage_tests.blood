@@ -82,6 +82,21 @@ test "fork refuses linked session data instead of repairing or journaling the li
     }
 }
 
+/// The store, only as long as `body` runs. Windows lets nobody else open it meanwhile.
+fn with_db<T>(home: Home, body: |mut storage.SessionDb| -> T from { body } fails E) -> T needs { Disk } fails { protocol.Fault, E } {
+    let db = management_db(home)?
+    defer storage.SessionDb.close(move db)
+    body(mut db)?
+}
+
+fn saved_at(home: Home, change: storage.SessionChange, after: Option<u64>) -> Option<u64> needs { Disk } fails { protocol.Fault } {
+    with_db(home, |mut db: storage.SessionDb| { db.save_session(change,after) catch { _ => fail busy() } })?
+}
+
+priv fn is_saved(home: Home, id: str) -> bool needs { Disk } fails { protocol.Fault } {
+    with_db(home, |mut db: storage.SessionDb| { (db.session(id) catch { _ => fail busy() }).is_some() })?
+}
+
 test "a local fork returns a durable queued root and deletion validates the whole tree before tombstoning it" {
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-delete-tree")?
@@ -96,12 +111,10 @@ test "a local fork returns a durable queued root and deletion validates the whol
         p.thinking = .Some("high")
         let .ThreadFork(reply) = fork_local(home,p)? else { assert false; return }
         assert reply.queued && reply.source_thread_id == id && reply.thread.id != id
-        let db = management_db(home)?
-        defer storage.SessionDb.close(move db)
-        let clone = require(mut db,home,reply.thread.id)?
+        let clone = with_db(home, |mut db: storage.SessionDb| { require(mut db,home,reply.thread.id)? })?
         assert clone.data.model == "branch-model" && clone.data.requested_reasoning_effort == .Some("high")
         assert clone.data.parent_session_id.is_none() && clone.data.messages.is_empty() && !running(clone.data)
-        assert db.root_threads(.Some(home.cwd.clone()))?.threads.len() == 2
+        assert with_db(home, |mut db: storage.SessionDb| { db.root_threads(.Some(home.cwd.clone())) catch { _ => fail busy() } })?.threads.len() == 2
         let child_id = fresh_id()?
         let data = clone.data.clone()
         data.parent_session_id = .Some(id.clone())
@@ -109,20 +122,20 @@ test "a local fork returns a durable queued root and deletion validates the whol
         data.role = .Some("explorer")
         data.execution_state = .Some(.Running)
         let spawn = storage.SessionChange { session_id: child_id.clone(), event_type: "thread/started", data: data.clone() }
-        let .Some(rev) = db.save_session(spawn,.Some(0))? else { assert false; return }
+        let .Some(rev) = saved_at(home,spawn,.Some(0))? else { assert false; return }
         let del = protocol.SessionDeleteParams { target_session_id: id.clone(), cwd: .None, if_archived_at: .None }
         assert (try managed(home,.SessionDelete(del.clone()))).is_err()
-        assert db.session(id)?.is_some() && db.session(child_id)?.is_some()
+        assert is_saved(home,id)? && is_saved(home,child_id)?
         data.execution_state = .Some(.Completed)
         data.working_directory = tmp.path()
         let moved = storage.SessionChange { session_id: child_id.clone(), event_type: "turn.completed", data: data.clone() }
-        let .Some(v) = db.save_session(moved,.Some(rev))? else { assert false; return }
+        let .Some(v) = saved_at(home,moved,.Some(rev))? else { assert false; return }
         assert (try managed(home,.SessionDelete(del.clone()))).is_err()
         data.working_directory = home.cwd.clone()
         let back = storage.SessionChange { session_id: child_id.clone(), event_type: "turn.completed", data: data.clone() }
-        let _ = db.save_session(back,.Some(v))?
+        let _ = saved_at(home,back,.Some(v))?
         let _ = managed(home,.SessionDelete(del))?
-        assert db.is_deleted(id)? && db.is_deleted(child_id)? && db.session(child_id)?.is_none()
-        assert db.session(reply.thread.id)?.is_some()
+        assert with_db(home, |mut db: storage.SessionDb| { (db.is_deleted(id) ?? false) && (db.is_deleted(child_id) ?? false) })? && !is_saved(home,child_id)?
+        assert is_saved(home,reply.thread.id)?
     }
 }

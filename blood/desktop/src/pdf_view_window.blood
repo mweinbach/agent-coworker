@@ -9,6 +9,11 @@ fn State.pdf_measure(mut s: State, w: ui.Scene<Msg>, device: f64) -> bool {
     if s.pdf.doc.is_empty() { return false }
     s.word.window = w.slab.v.vp().w
     let .Some(pane) = w.rect_of(pdf_root(s).child("pages")) else { return false }
+    // Bars that come and go above the pages don't move what is being read.
+    let before = s.pdf.doc[0].corner_y
+    if before != 0.0 && before != pane.y && pane.w == s.pdf.doc[0].pane.w { s.pdf.doc[0].top += (pane.y-before).to_f64() }
+    s.pdf.doc[0].corner_x = pane.x
+    s.pdf.doc[0].corner_y = pane.y
     s.pdf.doc[0].place_in(ui.Size { w: pane.w, h: pane.h },device)
 }
 
@@ -19,7 +24,17 @@ fn State.pdf_in_window(mut s: State, mut win: ui.Window, w: ui.Scene<Msg>) -> bo
     let view = w.slab.v.vp()
     let wide = win.pixel_size().w
     let is_changed = s.pdf_measure(w,if view.w > 0.0 && wide > 0 { wide.to_f64()/view.w.to_f64() } else { 1.0 })
-    if s.pdf.doc[0].is_over_link { let _ = win.set_cursor(.Pointer) }
+    if s.pdf.doc[0].over != .Nothing { let _ = win.set_cursor(if s.pdf.doc[0].over == .Text { .Text } else { .Pointer }) }
+    if s.pdf.is_pasting && s.pdf.doc[0].lock.is_some() {
+        s.pdf.is_pasting = false
+        s.pdf_action(.Secret(.Type(win.clipboard_read() ?? "")))
+        is_changed = true
+    }
+    if std.mem.take(mut s.pdf.is_pasting) && s.pdf.doc[0].entry is .Some(e) {
+        let room = e.pane.room.clone()
+        let text = win.clipboard_read() ?? ""
+        if text != "" { s.type_in_pdf(.Type { text: if e.field.kind == .LongText { text } else { text.trim().replace("\r\n"," ").replace("\n"," ") }, room }); s.pdf_status(); is_changed = true }
+    }
     s.pdf.doc[0].upload(mut win) || is_changed
 }
 

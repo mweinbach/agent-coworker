@@ -165,14 +165,22 @@ fn Book.images(mut d: Book, op: str, v: std.json.Value, files: Inputs) -> std.js
     let i = integer(v, "index", std.u64.MAX)
     if i >= scene.images.len() { fail tool_core.error("Give an image index from images, starting at 0.") }
     let image = scene.images[i]
-    if image.form || scene.uncertain { fail tool_core.error("This image is in a form or a complex graphics state.") }
+    if image.form { fail tool_core.error("This image is in a form that several places can share.") }
     let code = ""
     if op == "move_image" {
         let b = rectangle(v, "rect")?
         let want = Matrix { a: b.w(), d: -b.h(), e: b.x0, f: b.y1 }
         let .Some(inv) = image.matrix.transform().inverse() else { fail tool_core.error("The image has no on-page size.") }
         let back = Matrix { a: inv.sx, b: inv.ky, c: inv.kx, d: inv.sy, e: inv.tx, f: inv.ty }
+        if image.name.is_empty() { fail tool_core.error("This image is written into the page itself and can't be moved.") }
         code = "q ${want.then(back)?.code()}/${image.name} Do Q"
+        // What the page is limited to where the image was would hide it in its new place.
+        if !scene.shows_all(i, b) {
+            d.splice(scene, [Patch { start: image.start, end: image.end, code: "" }])?
+            let user = want.then(g.pdf)?
+            d.overlay(page, "q ${user.code()}/${image.name} Do Q\n", false)?
+            return loose.object([("page", jn(p + 1)), ("index", jn(i))])
+        }
     } else if op == "replace_image" {
         let (id, _, _) = d.new_image(files.read(required(v, "path")?)?)?
         let name = d.resource(page, "XObject", id)?
@@ -180,6 +188,33 @@ fn Book.images(mut d: Book, op: str, v: std.json.Value, files: Inputs) -> std.js
     }
     d.splice(scene, [Patch { start: image.start, end: image.end, code }])?
     loose.object([("page", jn(p + 1)), ("index", jn(i))])
+}
+
+/// The box around all points of a path.
+fn path_box(path: drawing.Path) -> Option<Box> {
+    let out: Option<Box> = .None
+    for s in path.segments {
+        let points: Vec<drawing.Point> = match s { .Move(a) | .Line(a) => [a], .Quad(a, b) => [a, b], .Cubic(a, b, c) => [a, b, c], .Close => [] }
+        for a in points {
+            let one = Box { x0: a.x, y0: a.y, x1: a.x, y1: a.y }
+            out = .Some(if out is .Some(before) { before.join(one) } else { one })
+        }
+    }
+    out
+}
+
+/// Whether all of a box can be seen in the place of an image.
+fn Scene.shows_all(s: Scene, image: u64, b: Box) -> bool {
+    for i in 0..s.steps.len() {
+        if !(s.steps[i] is .Picture(own) && own == image) { continue }
+        let clip = s.limits[i]
+        while clip != 0 {
+            let .Some(r) = path_box(s.clips[clip - 1].path) else { return false }
+            if r.x0 > b.x0 + 0.5 || r.y0 > b.y0 + 0.5 || r.x1 < b.x1 - 0.5 || r.y1 < b.y1 - 0.5 { return false }
+            clip = s.clips[clip - 1].within
+        }
+    }
+    true
 }
 
 fn placement(v: std.json.Value, g: Geometry, width: f64, height: f64) -> Box fails { tool_core.Error } {

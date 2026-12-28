@@ -97,10 +97,22 @@ pub layer ManagedResources(base: runtimes.Setup, env: std.sys.EnvMap, search: Op
     fn take_wanted() -> bool { wanted.with { mut w => std.mem.replace(mut w,false) } }
 }
 
-priv layer RuntimeProgress: runtimes.ProgressOutput needs { tool_core.Host } {
+/// What a turn waits for. Mostly that is what the server itself began to download when it started, and then this says how far
+/// that is.
+priv layer RuntimeProgress: runtimes.ProgressOutput needs { tool_core.Host, RuntimeSettings } {
+    let last: std.sync.Mutex<str> = std.sync.Mutex.new("")
     fn show(p: runtime_core.Progress) {
-        if (try std.json.Value.parse(p.line())) is .Ok(frame) { tool_core.Host.emit("runtime_progress",frame) }
+        let line = (if p.phase is .Waiting { ours_of(RuntimeSettings.startup()) ?? p } else { p.clone() }).line()
+        if last.with({ mut l => std.mem.replace(mut l,line.clone()) == line }) { return }
+        if (try std.json.Value.parse(line)) is .Ok(frame) { tool_core.Host.emit("runtime_progress",frame) }
     }
+}
+
+priv fn ours_of(now: protocol.RuntimeStartup) -> Option<runtime_core.Progress> {
+    let .Some(.Some(p)) = now.progress else { return .None }
+    let phase: runtime_core.Phase = match p.phase { .Downloading => .Downloading, .Installing => .Installing, _ => return .None }
+    // Without the bytes, or there would be news several times a second.
+    .Some(runtime_core.Progress { phase, version: p.version.clone(), percent: if p.percent is .Some(n) { .Some(n.to_u64()) } else { .None } })
 }
 
 /// What a command starts with: the user's own environment, so that it finds the same programs and settings as in a
@@ -192,7 +204,7 @@ bundle RuntimeIoWithoutHost = {
 bundle RuntimeIo = { RuntimeIoWithoutHost, tool_core.Host }
 
 fn with_host_runtime<T>(setup: runtimes.Setup, ctx: tool_core.Context, body: (Option<runtime_core.Runtime>) -> T) -> T
-    needs { RuntimeIo } fails { protocol.Fault } {
+    needs { RuntimeIo, RuntimeSettings } fails { protocol.Fault } {
     if !needs_shell(ctx) { return body(.None) }
     if tool_core.Host.cancelled() || std.tasks.scope_cancelled() { fail harness.invalid("Turn interrupted.") }
     let lease = provide { RuntimeProgress } {

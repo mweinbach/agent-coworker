@@ -163,6 +163,8 @@ priv layer NoSandbox: SandboxState {
     fn end_marked(_mark: str) {}
     fn hold(_path: str, _kind: sandbox_core.RootKind) -> bool { false }
     fn let_go(_path: str) {}
+    fn top_folders() -> Vec<str> { [] }
+    fn execute_in_windows(_s: Start, _plan: sandbox_core.Plan) -> Done { Done { stdout: "", stderr: "", exit_code: 1 } }
 }
 
 test "a computer without a sandbox" {

@@ -256,12 +256,12 @@ test "a Word document gets its changes back as one step, with the caret and all 
 
 priv struct PdfDesktop { s: State, desk: PdfDesk = PdfDesk {} }
 
-priv fn pdf_desktop(home: str) -> PdfDesktop needs { std.sys.Clock } {
+priv fn pdf_desktop(home: str, move bytes: Vec<u8> = std.bytes.of_str(sample_report())) -> PdfDesktop needs { std.sys.Clock } {
     let t = PdfDesktop { s: fixture("scene") }
     t.s.home = home.clone()
     t.s.persist_projects = true
     t.s.launch = "pdf-run"
-    t.s.read_pdf("${t.s.root}/Visit.pdf",std.bytes.of_str(sample_report()))
+    t.s.read_pdf("${t.s.root}/Visit.pdf",move bytes)
     t.answers()
     let _ = t.s.pdf.doc[0].place_in(ui.Size { w: 660.0, h: 700.0 },1.0)
     t.answers()
@@ -290,7 +290,7 @@ test "a PDF gets its marks and the note that was being typed back" {
         t.s.pdf_action(.Press { x: spot.x.to_f32()+40.0, y: spot.y.to_f32()+40.0, clicks: 1, extends: false })
         t.answers()
         t.s.pdf_action(.Comment("Half a tho"))
-        assert t.s.pdf.doc[0].typed_note() != ""
+        assert t.s.pdf.doc[0].typed_words() != ""
         for ms in [1000u64,7000,7600] { t.s.passes(ms); t.answers() }
         t.s.passes(8200)
         assert copies_in(home) == 2 && t.s.pdf.doc[0].is_dirty()
@@ -309,6 +309,82 @@ test "a PDF gets its marks and the note that was being typed back" {
         assert next.s.pdf.doc[0].layer_of(0) is .Some(layer) && layer.notes.any({ n => n.text == "Half a tho" })
         assert next.s.pdf.doc[0].status.pages[0].width == t.s.pdf.doc[0].status.pages[0].width
         assert copies_in(home) == 2
+    }
+}
+
+priv fn PdfDesktop.passes(mut t: PdfDesktop, times: [u64]) needs { std.sys.Fs, std.sys.Clock } { for ms in times { t.s.passes(ms); t.answers() } }
+
+priv fn PdfDesktop.values_of(t: PdfDesktop, label: str) -> Vec<str> {
+    if t.s.pdf.doc[0].layer_of(0) is .Some(layer) { for f in layer.fields { if f.label == label { return f.values.clone() } } }
+    ["no such field"]
+}
+
+test "a form gets back what was filled in, with the field that was being typed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let t = pdf_desktop(home,std.bytes.of_str(sample_pdf_form()))
+        t.s.pdf_action(.Tab(true))
+        t.answers()
+        t.s.pdf_action(.Tab(true))
+        t.answers()
+        t.s.pdf_action(.Type(.Type { text: "ada@exa", room: PaneRoom {} }))
+        assert t.s.pdf.doc[0].typed_words().ends_with(" ada@exa") && t.values_of("Email").is_empty()
+        t.passes([1000u64,7000,7600,8200])
+        // The field keeps the keyboard, and more words make another copy.
+        assert copies_in(home) == 2 && t.s.pdf.doc[0].is_typing() && t.s.pdf.doc[0].typed_words() == ""
+        t.s.pdf_action(.Type(.Type { text: "mple.com", room: PaneRoom {} }))
+        t.passes([20_000u64,26_000,27_000,28_000])
+        assert copies_in(home) == 2 && rescued_notes(home)[0].body.ends_with(".2.copy")
+
+        let next = pdf_desktop(home,std.bytes.of_str(sample_pdf_form()))
+        next.s.recall_rescue()
+        next.s.act(.Rescue(.Restore))
+        next.passes([1000u64,2000,3000])
+        assert next.s.error == "" && next.s.rescue.offers.is_empty() && next.s.pdf.doc[0].is_dirty()
+        assert next.values_of("Email") == ["ada@example.com"] && next.values_of("Name") == ["Ada Lovelace"]
+    }
+}
+
+priv fn has_word(bytes: [u8], word: str) -> bool {
+    let sought = std.bytes.of_str(word)
+    for i in 0..bytes.len() { if i+sought.len() <= bytes.len() && bytes[i..i+sought.len()] == sought.view_of() { return true } }
+    false
+}
+
+test "a locked PDF keeps its lock in the copy, and gets it back after its password" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        let locked = std.enc.base64_decode_vec(std.bytes.of_str(LOCKED_PDF),.Standard)?
+        let t = pdf_desktop(home,locked.clone())
+        t.s.pdf_action(.Secret(.Type("sesame")))
+        t.s.pdf_action(.Secret(.Enter))
+        t.answers()
+        t.s.pdf_action(.Lift)
+        t.answers()
+        t.s.pdf_action(.Rotate)
+        t.answers()
+        t.passes([1000u64,7000,7600,8200])
+        assert copies_in(home) == 2
+        for f in std.sys.Fs.list(host_path.join(home,"recovery"))? {
+            let bytes = std.sys.Fs.read(host_path.join(host_path.join(home,"recovery"),f.name))?
+            assert !has_word(bytes,"sesame")
+            if f.name.ends_with(".copy") { assert has_word(bytes,"/Encrypt") }
+        }
+
+        let next = pdf_desktop(home,move locked)
+        next.s.recall_rescue()
+        assert next.s.offer_here().is_none()
+        next.s.pdf_action(.Secret(.Type("sesame")))
+        next.s.pdf_action(.Secret(.Enter))
+        next.answers()
+        assert next.s.offer_here() == .Some(0)
+        next.s.act(.Rescue(.Restore))
+        next.passes([1000u64,2000,3000])
+        assert next.s.error == "" && next.s.pdf.doc[0].is_dirty() && next.s.pdf.doc[0].lock.is_none() && next.s.pdf.doc[0].status.pages[0].width == 100.0
     }
 }
 

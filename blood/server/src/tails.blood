@@ -1,0 +1,78 @@
+/// What the clients that watch a chat share. Without this, each of them would read the store for each word of a reply,
+/// and many clients on one chat would slow its turn down.
+namespace server
+
+/// The newest events of one chat, as the first client that needed them read them.
+struct Tail {
+    thread: str,
+    /// With the position each one starts after. A journal only grows, so they stay right.
+    pages: Vec<(u64,harness.Page)> = [],
+    /// How many there were in all. The next one takes the place of the oldest.
+    kept: u64 = 0,
+    /// Up to [[Clients.generation]] `stamp` there was nothing past `through`.
+    through: u64 = 0,
+    stamp: u64 = 0,
+    reading: bool = false,
+}
+
+/// `Later`: another client is reading it right now. `Gone`: somebody deleted the chat.
+enum Newer { Page(harness.Page), Nothing, Later, Gone }
+
+priv const MOST_TAILS: u64 = 16
+priv const MOST_TAIL_PAGES: u64 = 16
+/// A larger page isn't worth its memory. Every client reads that one itself.
+priv const MOST_TAIL_BYTES: u64 = 256 * 1024
+
+/// What came after `after` in the chat `thread`, for a client that saw the generation `stamp`.
+fn newer(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, mut store: harness.Reader, thread: str, after: u64, stamp: u64) -> Newer
+    needs { harness.Disk } fails { protocol.Fault } {
+    if sticky.with_mutex({ mut c => look_up(mut c.tails,thread,after,stamp) }) is .Some(known) { return known }
+    let read = try store.live(thread,after)
+    let found: Option<harness.Page> = if read is .Ok(.Some(p)) { .Some(p.clone()) } else { .None }
+    sticky.with_mutex { mut c => note_page(mut c.tails,thread,after,stamp,found) }
+    let .Some(page) = read? else { return .Gone }
+    if page.frames.is_empty() && page.through == after && !page.health.snapshot_required { return .Nothing }
+    .Page(page)
+}
+
+/// None if the caller should read the store, and then it must call [[note_page]], also when that failed.
+fn look_up(mut tails: Vec<Tail>, thread: str, after: u64, stamp: u64) -> Option<Newer> {
+    for i in 0..tails.len() {
+        if tails[i].thread != thread { continue }
+        for (from,page) in tails[i].pages { if from == after { return .Some(.Page(page.clone())) } }
+        if tails[i].through == after && tails[i].stamp >= stamp { return .Some(.Nothing) }
+        if tails[i].reading { return .Some(.Later) }
+        tails[i].reading = true
+        return .None
+    }
+    if tails.len() >= MOST_TAILS {
+        for i in 0..tails.len() {
+            if tails[i].reading { continue }
+            if (try tails.remove(i)).is_err() { return .None }
+            break
+        }
+    }
+    tails.push(Tail { thread: thread.clone(), reading: true })
+    .None
+}
+
+fn note_page(mut tails: Vec<Tail>, thread: str, after: u64, stamp: u64, found: Option<harness.Page>) {
+    for i in 0..tails.len() {
+        if tails[i].thread != thread { continue }
+        tails[i].reading = false
+        let .Some(page) = found else { return }
+        if page.health.snapshot_required { return }
+        if page.through > after {
+            let size: u64 = 0
+            for f in page.frames { size += f.len() }
+            if size > MOST_TAIL_BYTES { return }
+            let slot = tails[i].kept % MOST_TAIL_PAGES
+            tails[i].kept += 1
+            if slot < tails[i].pages.len() { tails[i].pages[slot] = (after,page.clone()) } else { tails[i].pages.push((after,page.clone())) }
+        } else if after >= tails[i].through {
+            tails[i].through = after
+            tails[i].stamp = std.num.max(stamp,tails[i].stamp)
+        }
+        return
+    }
+}

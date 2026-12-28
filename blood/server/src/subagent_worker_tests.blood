@@ -3,21 +3,28 @@ namespace server
 /// A test-only loopback provider. Limit both the HTTP request and the response. No external
 /// model, home discovery, proxy or login participates in this test.
 fn serve_model_fixture(socket: model_http.Loopback) -> Option<str> needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
-    let .Some(caller) = socket.next() else { return .None }
-    defer model_http.Caller.close(move caller)
-    let .Ok(.Some(_)) = try caller.head() else { return .None }
-    let .Ok(payload) = try caller.body(1_048_576) else { return .None }
-    let body = std.text.from_utf8_lossy(payload)
-    let page = ""
-    for event in [
-        r#"{"type":"response.created","response":{"id":"agent_local"}}"#,
-        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"answer"}}"#,
-        r#"{"type":"response.output_text.delta","output_index":0,"delta":"Offline result"}"#,
-        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"answer","content":[{"type":"output_text","text":"Offline result"}]}}"#,
-        r#"{"type":"response.completed","response":{"id":"agent_local","status":"completed","usage":{"input_tokens":8,"output_tokens":3}}}"#,
-    ] { page.push("data: $event\n\n") }
-    caller.answer(200,[("content-type","text/event-stream")],page)
-    .Some(body)
+    loop {
+        let .Some(caller) = socket.next() else { return .None }
+        defer model_http.Caller.close(move caller)
+        let .Ok(.Some(req)) = try caller.head() else { return .None }
+        // The harness may ask about the model first. This provider doesn't know.
+        if req.method is .Get {
+            caller.answer(404,[],"")
+            continue
+        }
+        let .Ok(payload) = try caller.body(1_048_576) else { return .None }
+        let body = std.text.from_utf8_lossy(payload)
+        let page = ""
+        for event in [
+            r#"{"type":"response.created","response":{"id":"agent_local"}}"#,
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"answer"}}"#,
+            r#"{"type":"response.output_text.delta","output_index":0,"delta":"Offline result"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"answer","content":[{"type":"output_text","text":"Offline result"}]}}"#,
+            r#"{"type":"response.completed","response":{"id":"agent_local","status":"completed","usage":{"input_tokens":8,"output_tokens":3}}}"#,
+        ] { page.push("data: $event\n\n") }
+        caller.answer(200,[("content-type","text/event-stream")],page)
+        return .Some(body)
+    }
 }
 
 priv fn serve_agent_fixture(socket: model_http.Loopback) -> bool needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {

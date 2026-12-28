@@ -151,7 +151,7 @@ pub fn main() -> u8 {
 }
 
 /// CLI arguments are passed in by the process entry point.
-pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
+pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
     std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, MoveSys } {
     if argv.len == 1 && argv[0] is "-h" | "--help" | "help" { std.sys.Stdio.write_out("$USAGE\n") ?? return 1; return 0 }
     if argv.len == 1 && argv[0] is "-V" | "--version" { std.sys.Stdio.write_out("cowork-server (Blood)\n") ?? return 1; return 0 }
@@ -159,6 +159,9 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
+    // Nobody reads this one. It keeps every thread from dying of a signal until the end. [[serve_all]] has its own.
+    let held = hold_signals()
+    defer release_signals(move held)
     let env = launcher_env()
     let user_env = runtime_core.user_env(std.sys.Env.snapshot())
     sandbox.guard_server()
@@ -227,6 +230,8 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         _ => { std.sys.Stdio.eprintln("Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you."); return 1 }
     }
     defer config.FileLock.release(move owner)
+    // Without them the agent still works, only without the skills that come with it.
+    install_builtin_files(home.root) catch { e => std.sys.Stdio.eprintln("Could not save the built-in skills: ${e.kind.message()}") }
     harness.check(home) catch { _ => { std.sys.Stdio.eprintln("Could not open the saved chats in ${home.root}."); return 1 } }
     let unclosed = harness.recover(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved chats."); return 1 } }
     unclosed += harness.recover_children(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved agents."); return 1 } }
@@ -332,7 +337,7 @@ fn listen_for_clients(
     paired_clients(loopback,state,peers,roots,managed,url,listener,move addresses,listener.port,.None)
 }
 
-bundle MobileStartup = { Socket,TurnRuntime,MoveSys,RuntimeSettings,ProviderEffects,AgentPool }
+bundle MobileStartup = { std.sys.Signals,Socket,TurnRuntime,MoveSys,RuntimeSettings,ProviderEffects,AgentPool }
 
 /// The relay handle exists only after the remote attachment succeeds. The ticket describes the
 /// advertised service. Neither the ticket nor any relay packet can choose a local destination.

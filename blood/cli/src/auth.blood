@@ -7,7 +7,7 @@ fn Repl.connect_provider(mut s: Repl, w: client.Worker, raw: str) needs { Rpc } 
     let (word,extra) = split_command(raw)
     let name = std.text.ascii_lower_str(word)
     if name is "" | "list" | "help" {
-        s.catalog_read(w)?
+        s.catalog_read(w,false)?
         let providers = loose.items_of(part(s.catalog,"connected"))
         let connected: Vec<str> = []
         for p in providers { if p.as_str() is .Some(id) { connected.push(field(id)) } }
@@ -64,7 +64,7 @@ fn Repl.connect_provider(mut s: Repl, w: client.Worker, raw: str) needs { Rpc } 
     line("Provider connection saved for $provider.")
 }
 
-priv fn Repl.auth_selection(mut s: Repl, methods: Vec<std.json.Value>) -> Option<std.json.Value> needs { std.sys.Stdio } fails { Error } {
+priv fn Repl.auth_selection(mut s: Repl, methods: Vec<std.json.Value>) -> Option<std.json.Value> needs { Rpc } fails { Error } {
     if methods.len() == 0 || methods.len() > 64 { fail error("No supported connection methods for this provider.") }
     if methods.len() == 1 { return .Some(methods[0].clone()) }
     for i in 0..methods.len() {
@@ -85,7 +85,7 @@ priv fn Repl.auth_selection(mut s: Repl, methods: Vec<std.json.Value>) -> Option
     .None
 }
 
-priv fn Repl.config_fields(mut s: Repl, provider: str, fields: Vec<std.json.Value>) -> Option<std.json.Value> needs { Terminal } fails { Error } {
+priv fn Repl.config_fields(mut s: Repl, provider: str, fields: Vec<std.json.Value>) -> Option<std.json.Value> needs { Rpc } fails { Error } {
     if fields.len() > 32 { fail error("Too many provider settings.") }
     let seen = std.BTreeMap.new<str,bool>()
     let values = std.json.object()

@@ -29,7 +29,7 @@ test "code mode and deferred search change distinct tool-calling options" {
 }
 
 test "prompt choices strip spoofing and skip a missing answer without spinning on EOF" {
-    provide { std.sys.Stdio.Capture, std.sys.Tty.Live } {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture } {
         let s = example_repl()
         let event = loose.object([
             ("question",loose.text("What?\nspoofed> ")),
@@ -47,7 +47,7 @@ test "prompt choices strip spoofing and skip a missing answer without spinning o
         assert output.contains("non-empty") && output.contains("Which?\\nspoofed> ") && !output.contains("\u{202e}")
         let skipped = s.reverse(.Text("ask"),"item/tool/requestUserInput",frame)?
         assert skipped.contains("[skipped]")
-    }
+    } }
 }
 
 test "the command line never accepts a server launch flag during attachment" {

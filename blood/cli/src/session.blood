@@ -3,7 +3,7 @@
 namespace cli
 
 bundle Terminal = { std.sys.Stdio, std.sys.Tty }
-bundle Rpc = { Terminal, std.sys.Clock, std.sys.Signals }
+bundle Rpc = { Terminal, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Fs }
 bundle App = { Rpc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
 
 struct Repl {
@@ -22,19 +22,31 @@ struct Repl {
     serial: u64 = 0,
     disconnected: bool = false,
     turn: Stream = Stream {},
+    /// The server started and gave us a chat.
+    connected: bool = false,
+    /// Ctrl+C was pressed while we waited for a line, and whoever runs the turn doesn't know yet.
+    pressed: bool = false,
+    /// A line of a script failed.
+    failed: bool = false,
 }
 
-fn Repl.read(mut s: Repl, prompt: str) -> Option<str> needs { std.sys.Stdio } fails { Error } {
+fn Repl.read(mut s: Repl, prompt: str) -> Option<str> needs { Rpc } fails { Error } {
     if s.one_shot { return .None }
     if s.tty { output(prompt) }
+    if !s.line_ready() { return .None }
     s.input.next_line() catch { _ => fail fatal("Could not read a line of UTF-8 input of at most 1 MiB.") }
 }
 
-fn Repl.ask_private(mut s: Repl, prompt: str) -> Option<str> needs { Terminal } fails { Error } {
+fn Repl.ask_private(mut s: Repl, prompt: str) -> Option<str> needs { Rpc } fails { Error } {
     if s.one_shot { return .None }
     if !s.tty { return s.read(prompt)? }
-    let bytes = std.sys.Tty.prompt_no_echo(prompt, 16_384) catch { _ => fail error("Could not hide terminal input. Cancelled.") }
-    .Some(bytes.to_str() catch { _ => fail error("Invalid input.") })
+    if std.os.target() is .Windows {
+        let bytes = std.sys.Tty.prompt_no_echo(prompt, 16_384) catch { _ => fail error("Could not hide terminal input. Cancelled.") }
+        return .Some(bytes.to_str() catch { _ => fail error("Invalid input.") })
+    }
+    let typed = typed_secret(prompt)?
+    s.pressed = typed.is_none() && s.turn.active
+    typed
 }
 
 fn as_text(v: std.json.Value, key: str) -> str { loose.text_at(v,key) ?? "" }
@@ -57,14 +69,17 @@ fn Repl.call(mut s: Repl, w: client.Worker, method: str, params: std.json.Value)
     let id = s.begin(w,method,params)?
     let budget: u64 = if method == "cowork/provider/auth/callback" { 330_000 } else { 30_000 }
     let start = std.sys.Clock.now()
+    let held = s.hold_interrupts()
+    defer let_go(move held)
     while std.sys.Clock.now() - start < budget * 1_000_000 {
+        if s.interrupted(held) { fail error("Interrupted.") }
         let .Some(event) = w.wait(100) else { continue }
         if s.consume(w,event,id)? is .Some(reply) { return reply }
     }
     fail error("Timed out waiting for $method.")
 }
 
-fn Repl.consume(mut s: Repl, w: client.Worker, event: client.Event, wanted: protocol.FrameId) -> Option<std.json.Value> needs { Terminal } fails { Error } {
+fn Repl.consume(mut s: Repl, w: client.Worker, event: client.Event, wanted: protocol.FrameId) -> Option<std.json.Value> needs { Rpc } fails { Error } {
     let raw = match event {
         .Frame(text) => text.clone()
         .Closed(reason) => {
@@ -91,7 +106,7 @@ fn Repl.consume(mut s: Repl, w: client.Worker, event: client.Event, wanted: prot
 }
 
 /// A turn can get a server question before its start receipt or after an interrupt.
-fn Repl.reverse(mut s: Repl, id: protocol.FrameId, method: str, p: std.json.Value) -> str needs { Terminal } fails { Error } {
+fn Repl.reverse(mut s: Repl, id: protocol.FrameId, method: str, p: std.json.Value) -> str needs { Rpc } fails { Error } {
     let thread = as_text(p,"threadId")
     let here = s.turn.active && s.turn.outcome == "" && !s.turn.cancelled && thread != "" && thread == s.thread && s.turn.matches(p)
     match method {
@@ -126,7 +141,7 @@ priv fn skip_question(v: std.json.Value) -> std.json.Value {
     if v.get_view("question").is_some() { loose.object([("answer",loose.text(SKIP))]) } else { loose.object([("answers",loose.object([]))]) }
 }
 
-priv fn Repl.questions(mut s: Repl, p: std.json.Value) -> std.json.Value needs { Terminal } fails { Error } {
+priv fn Repl.questions(mut s: Repl, p: std.json.Value) -> std.json.Value needs { Rpc } fails { Error } {
     s.turn.newline()
     if p.get_view("question").is_some() {
         return loose.object([("answer",loose.text(s.choose(p)?))])
@@ -145,7 +160,7 @@ priv fn Repl.questions(mut s: Repl, p: std.json.Value) -> std.json.Value needs {
     loose.object([("answers",answers.finish())])
 }
 
-priv fn Repl.response_text(mut s: Repl, secret: bool) -> str needs { Terminal } fails { Error } {
+priv fn Repl.response_text(mut s: Repl, secret: bool) -> str needs { Rpc } fails { Error } {
     for _ in 0..8 {
         let answer = if secret { s.ask_private("Answer: ")? } else { s.read("Answer (or /skip): ")? }
         let .Some(text) = answer else { return SKIP.clone() }
@@ -158,7 +173,7 @@ priv fn Repl.response_text(mut s: Repl, secret: bool) -> str needs { Terminal } 
     SKIP.clone()
 }
 
-priv fn Repl.choose(mut s: Repl, p: std.json.Value) -> str needs { Terminal } fails { Error } {
+priv fn Repl.choose(mut s: Repl, p: std.json.Value) -> str needs { Rpc } fails { Error } {
     let question = as_text(p,"question")
     let choices = part(p,"options")
     if question.trim() == "" || question.len() > 65_536 || choices.len() > 128 { return SKIP.clone() }

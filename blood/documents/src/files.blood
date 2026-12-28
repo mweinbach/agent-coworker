@@ -301,7 +301,7 @@ pub struct PdfFile {
     pub report: str
 }
 
-/// Writes pages of a file of any format as a PDF. `name` is the name of the file, and gives the PDF its title. For `pages` see
+/// Writes pages of a file of any format as a PDF. It has the title of the document, or else its name in `name`. For `pages` see
 /// [[parse_pages]].
 pub fn to_pdf(
     mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, pages: str, progress: office_files.Progress,
@@ -316,9 +316,15 @@ pub fn to_pdf(
         let e = PagesError { message, is_outside }
         fail Error { message: "'pages' is not valid: ${e.with_code()}" }
     } }
-    let out = l.to_pdf(mut fonts, chosen, drawing_pdf.Info { title: .Some(stem_of(name)) }, progress)?
+    let out = l.to_pdf(mut fonts, chosen, drawing_pdf.Info { title: .Some(title_for_pdf(l.docx, name)) }, progress)?
     let report = "${chosen.len()} page(s), ${(out.len() + 1023) / 1024} KB."
     for note in l.pages.notes() { report.push("\nNote: $note") }
     for note in l.notes { report.push("\nNote: $note") }
     PdfFile { bytes: out, page_count: chosen.len(), report }
+}
+
+/// The title that the author gave, or else the name of the file.
+fn title_for_pdf(d: doc_files.Docx, name: str) -> str {
+    let own = d.package.core_property("title").trim()
+    if own.is_empty() { stem_of(name) } else { own }
 }

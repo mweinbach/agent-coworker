@@ -242,7 +242,8 @@ fn Editor.build_slide(mut ed: Editor, map: std.json.Value, mut a: Args, files: F
             ed.fill_from(own, .Index("1"), map, mut a, "body", files)?
             let picture = a.need_text("picture")?
             let shape = ed.hole_at(own, .Index("13"))?
-            let fields = Answer {}.text("placeholder", shape).text("path", picture).text("fit", a.text("fit")? ?? "cover").text("alt_text", a.text("alt_text")? ?? "")
+            let fields = Answer {}.text("placeholder", shape).text("path", picture).text("alt_text", a.text("alt_text")? ?? "")
+            if a.text("fit")? is .Some(fit) { fields.put("fit", text_value(fit)) }
             ed.on_page(own, "add_picture", fields, files)?
             own
         }

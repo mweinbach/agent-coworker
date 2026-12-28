@@ -95,10 +95,15 @@ fn Runtime.capture() -> Runtime needs { std.sys.Env } {
     Runtime { argv0: program, env }
 }
 
-priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs } fails { Error } {
+priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let path = if o.server != "" { o.server.clone() } else { runtime.env.get("COWORK_SERVER_BINARY") ?? "" }
     if path != "" { return config.canonicalize(path) }
     let file = if std.os.target() is .Windows { "cowork-server.exe" } else { "cowork-server" }
+    // The name we were started with can be anything when another program starts us, so ask the system first.
+    if runtime.argv0 != "" && (try std.sys.Process.self_path()) is .Ok(own) {
+        let sibling = config.join(std.path.parent(config.canonicalize(own)) ?? ".",file)
+        if std.sys.Fs.exists(sibling) ?? false { return sibling }
+    }
     let program = runtime.argv0.clone()
     let no_binary = problem("Could not locate cowork-server. Set COWORK_SERVER_BINARY to the server executable.")
     let executable = if program.contains("/") || program.contains("\\") {
@@ -127,11 +132,9 @@ fn launch(o: Options, runtime: Runtime) -> agent_program.Program needs { std.sys
     if base.trim() == "" { fail problem("Set COWORK_HOME_OVERRIDE to a separate development home before starting the server.") }
     let env = runtime.env.clone().unset("COWORK_SERVER_BINARY")
     env = env.set("COWORK_HOME_OVERRIDE",config.canonicalize(base)) catch { _ => fail problem("Invalid server home.") }
-    // Only a desktop-owned process gets this flag. A detached client never
-    // changes the lifetime of a server it attaches to.
-    if o.name == "cowork-desktop" {
-        env = env.set("COWORK_DESKTOP_PARENT_MANAGED","1") catch { _ => fail problem("Could not set desktop process ownership.") }
-    }
+    // This server is ours alone, so it ends with us, even if we are killed. A client that
+    // attaches to a server never changes how long it lives.
+    env = env.set("COWORK_DESKTOP_PARENT_MANAGED","1") catch { _ => fail problem("Could not tell cowork-server who started it.") }
     env = env.set("COWORK_ENABLE_WORKFLOWS",if o.workflows { "1" } else { "0" }) catch { _ => fail problem("Could not set up workflows.") }
     let args: Vec<str> = ["--dir", dir.clone(), "--host", "127.0.0.1", "--port", "${o.port}", "--json"]
     o.append_mobile(mut args)?
@@ -158,7 +161,7 @@ fn Worker.wait_for_server(w: Worker, mut child: agent_program.Program, mobile_ho
 }
 
 /// Why there is no server, in its own last words if it had any.
-priv fn did_not_start(what: str, said: Option<str>) -> Error {
+fn did_not_start(what: str, said: Option<str>) -> Error {
     let last = ""
     for line in std.text.lines((said ?? "").trim()) { if line.trim() != "" { last = line.trim() } }
     let all = runtime_core.redact_secrets(last)

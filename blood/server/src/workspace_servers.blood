@@ -104,21 +104,18 @@ priv fn close_launch(move seed: Launch) {
 }
 
 fn serve_all(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
-    roots: Roots, managed: bool) needs { Socket, TurnRuntime, MoveSys, RuntimeSettings, ProviderEffects, DesktopDevices, AgentPool } {
+    roots: Roots, managed: bool)
+    needs { Socket, TurnRuntime, MoveSys, RuntimeSettings, ProviderEffects, DesktopDevices, AgentPool, std.sys.Signals } {
+    let held = hold_signals()
+    defer release_signals(move held)
     let queue = std.sync.Channel.new<WorkspaceCommand>(16)
     defer std.sync.Channel.close_drain(move queue) { move cmd => discard_control(move cmd) }
     scope {
         let manager = fork { supervise(state, peers, roots, queue) }
         let serving = fork { serve_project(l,state,peers,queue) }
         let care = fork { look_after(state.home, peers) }
-        if managed {
-            loop {
-                // Drop each chunk. stdin is only a lifetime pipe and never carries requests.
-                let input = std.bytes.Bytes.new()
-                if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break }
-            }
-            std.tasks.scope_token().cancel()
-        }
+        wait_to_end(managed,held)
+        std.tasks.scope_token().cancel()
         serving.join_ok()
         care.cancel()
         queue.close()

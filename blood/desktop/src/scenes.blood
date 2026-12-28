@@ -488,6 +488,7 @@ fn accessibility_tree(w: ui.Scene<Msg>) -> str {
     let removed: Vec<u64> = []
     let bytes: Vec<u8> = []
     let _ = w.a11y.pack_full(mut nodes,mut removed,mut bytes)
+    let stops = key_stops(w)
     let out = std.json.Writer.new()
     out.begin_array()
     for n in nodes {
@@ -499,6 +500,7 @@ fn accessibility_tree(w: ui.Scene<Msg>) -> str {
         out.key("id"); out.str("${n.id}")
         out.key("parent"); out.str("${n.parent}")
         out.key("role"); out.u64(n.role.to_u64())
+        out.key("stop"); out.bool(stops.any { k => w.slab.v.decl.id[k.node].bits == n.id })
         out.key("label"); out.str(label)
         out.key("x"); out.f32(n.x)
         out.key("y"); out.f32(n.y)

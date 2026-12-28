@@ -105,6 +105,16 @@ fn SheetView.in_grid(v: SheetView, r: drawing.Rect) -> ui.Rect {
     ui.Rect.new(pane.x+((r.x-pane.left)*u).to_f32(),pane.y+((r.y-pane.top)*u).to_f32(),(r.w*u).to_f32(),(r.h*u).to_f32())
 }
 
+/// Where a cell lies in the grid, beside or below the rows and columns that stay.
+fn SheetView.cell_box(v: SheetView, at: CellSpot) -> ui.Rect {
+    let r = v.paper(sheet_model.Area.cell(at.row,at.col))
+    let (fw,fh) = v.frozen()
+    let u = v.unit()
+    let x = r.x*u-if r.x*u < fw { 0.0 } else { v.scroll_x }
+    let y = r.y*u-if r.y*u < fh { 0.0 } else { v.scroll_y }
+    ui.Rect.new(v.side()+x.to_f32(),HEADING+y.to_f32(),(r.w*u).to_f32(),(r.h*u).to_f32())
+}
+
 /// The pane and the point on paper below a place in the grid. Outside of the cells it is the closest one.
 fn SheetView.paper_at(v: SheetView, x: f32, y: f32) -> (f64,f64) {
     let side = v.side()
@@ -191,7 +201,7 @@ fn SheetView.thumbs(v: SheetView) -> (Option<ui.Rect>,Option<ui.Rect>) {
 
 /// The key of a part of the editor, which fills the page or stands beside the chat.
 fn SheetView.key_of(v: SheetView, part: str) -> ui.Id { editor_key(v.in_rail).child(part) }
-priv fn editor_key(in_rail: bool) -> ui.Id {
+fn editor_key(in_rail: bool) -> ui.Id {
     let shell = in_window("shell")
     (if in_rail { shell.child("rail").child("body") } else { shell.child("main") }).child("file").child("sheet")
 }

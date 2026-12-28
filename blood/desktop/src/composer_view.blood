@@ -149,6 +149,7 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, widt
     // An empty line of a longer message is no empty message.
     if s.has_draft_lines() { hint = "" }
     v.text_field("draft",hint,s.draft,ui.FieldSpec { h: .Fixed { pt: DRAFT_LINE }, style: ink, font: .Some(font(15.0,0)) },Msg.Draft)
+    name_field(mut v,"Message")
     v.on_key(.Enter,ui.Mods { shift: true },.InsertLine)
     draft_mark_keys(s,mut v)
     // The field itself would turn the line breaks of the clipboard into spaces.

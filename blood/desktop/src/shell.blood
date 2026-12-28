@@ -8,6 +8,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         let p = s.paint()
         if s.chrome.window == 0 { v.key(.Hotkey { id: CHORD_ID },ui.Mods {},.Chrome(.QuickWindow)) }
         draw_page(s,mut v)
+        page_keys(mut v)
         if s.screen == .Onboarding { setup_dialog(s,mut v,p) }
         picture_layer(s,mut v,p)
         let asks = s.verifying_exit
@@ -19,8 +20,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         sheet_question(s,mut v,p)
         sheet_macro_layer(s,mut v,p)
         opening_notice(s,mut v,p)
-        mark_keys(s,mut v)
+        window_keys(s,mut v)
     }
+    show_focus(s,mut v,s.paint())
     dress_scripts(mut v)
 }
 

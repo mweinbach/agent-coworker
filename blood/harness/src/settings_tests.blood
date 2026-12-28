@@ -69,7 +69,7 @@ test "workspace defaults persist across reopen, merge nested controls and refuse
         let cleared = apply_json(h,r#"{"config":{"clearMemoryGenerationModel":true,"clearToolOutputOverflowChars":true,"clearProviderOptions":true,"clearToolCalling":true}}"#)?
         assert cleared.config.memory_generation_model.is_none()
         assert cleared.config.provider_options.is_none()
-        assert cleared.config.tool_calling is .Some(restored) && !restored.code_mode
+        assert cleared.config.tool_calling is .Some(restored) && restored.code_mode && restored.deferred_tool_search
         assert cleared.config.tool_output_overflow_chars == .Some(.Some(25_000))
         assert cleared.config.default_tool_output_overflow_chars.is_none()
         let next = workspace_home(h)?

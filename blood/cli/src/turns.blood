@@ -13,10 +13,12 @@ fn Repl.turn_params(s: Repl, text: str) -> std.json.Value needs { std.sys.Random
 }
 
 fn Repl.run_turn(mut s: Repl, w: client.Worker, method: str, params: std.json.Value) needs { Rpc } fails { Error } {
-    s.turn = Stream { active: true }
+    s.turn = Stream { active: true, aside: s.turn.aside }
     defer { s.turn.newline(); s.turn.active = false }
-    let signals = std.sys.Signals.open([.Int]) catch { _ => fail fatal("Could not listen for Ctrl+C.") }
-    defer { if (try signals.close()).is_err() { error_line("Could not restore the interrupt handler.") } }
+    let held = s.hold_interrupts()
+    defer let_go(move held)
+    // One from before this turn isn't meant for it.
+    let _ = s.interrupted(held)
     let id = s.begin(w,method,params)?
     let started = std.sys.Clock.now()
     let last = started
@@ -24,7 +26,7 @@ fn Repl.run_turn(mut s: Repl, w: client.Worker, method: str, params: std.json.Va
     let received = false
     loop {
         let now = std.sys.Clock.now()
-        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(.Int) {
+        if s.interrupted(held) {
             if s.turn.cancelled { fail fatal("Interrupted. Closing the session.") }
             interrupted_at = .Some(now)
             s.turn.cancelled = true
@@ -55,6 +57,7 @@ fn Repl.run_turn(mut s: Repl, w: client.Worker, method: str, params: std.json.Va
     match s.turn.outcome {
         "completed" => {}
         "interrupted" => fail error("[Turn interrupted]")
-        _ => fail error(if s.turn.failure == "" { "Turn failed." } else { "Turn failed: ${s.turn.failure}" })
+        // Its reason is on the screen already.
+        _ => fail error("Turn failed.")
     }
 }

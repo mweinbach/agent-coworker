@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `html`, `http`, `image`, `regex`, `schedule`, `tar`, `tls`, `verify`, `walk`, `watch`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, `prompts/embed.sh`, `drawing_fonts/embed.sh` and `desktop/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `html`, `http`, `image`, `regex`, `schedule`, `tar`, `tls`, `verify`, `walk`, `watch`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, `prompts/embed.sh`, `builtin_files/embed.sh`, `drawing_fonts/embed.sh` and `desktop/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -44,6 +44,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `config_core/` | `config_core` | Pure slice of `crates/cowork-config` | Done (`caps: []`). Provider specs, models.dev catalog, JSON/time helpers, and bundled JSON snapshots |
 | `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, model overlays, file locks, JSON stores, models.dev disk cache, and `.agent` → `.cowork` migration |
 | `prompts/` | `prompts` | `prompts/`, template code in `crates/cowork-harness/src/system_prompt.rs` | Done (`caps: []`). The system prompts and agent roles that come with Cowork, filled in for a session. `harness/src/prompt.blood` adds the project's instructions, the folders, the skills and the task |
+| `builtin_files/` | `builtin_files` | `skills/`, `workflows/` | Done (`caps: []`). The skills and workflows that come with Cowork. The server writes them to `bundled` in the Cowork home when it starts (`server/src/builtin_files.blood`) |
 | `storage/` | `storage` | `crates/cowork-storage` | Done, except for tasks. Chats, snapshots, sections and journals in `sessions.db`, and memories in `memory.sqlite` |
 | `inference/` | `inference` | `crates/cowork-inference` | Done (`caps: [.Clock, .Random]`). Messages, stream events, partial JSON, prices, session costs, turn projector, continuations, retries, and which of its own tools a server gets asked for |
 | `loose/` | `loose` | New | Done (`caps: []`). Reads JSON whose shape isn't certain, for the providers' formats |
@@ -257,9 +258,9 @@ mkdir "$scratch/work" "$scratch/home"
 COWORK_HOME_OVERRIDE="$scratch/home" "$scratch/cowork-server" --dir "$scratch/work" --host 127.0.0.1 --port 0 --json
 ```
 
-The first line contains the listening URLs and a fresh browser token. Keep this line private. Use the token in `X-Cowork-Browser-Token` and a separate `x-cowork-client-id` for each HTTP client. Use the WebSocket for `turn/start`. To run a text turn, set `OPENAI_BASE_URL` before starting the process to a test Responses endpoint of the form `http://127.0.0.1:PORT/v1`. The server sends a fixed test value and never looks up an account.
+The first line contains the listening URLs and a fresh browser token. Keep this line private. Use the token in `X-Cowork-Browser-Token` and a separate `x-cowork-client-id` for each HTTP client. `POST /rpc` can start, steer and stop turns, and `thread/read` with `includeTurns: true` shows how one goes. Live text, and the questions of a turn, come only on a WebSocket. To run a text turn, set `OPENAI_BASE_URL` before starting the process to a test Responses endpoint of the form `http://127.0.0.1:PORT/v1`. The server sends a fixed test value and never looks up an account.
 
-The server keeps one socket per client. Start a turn on a WebSocket. One socket can have turns in several threads. A turn goes on when the socket closes, and resuming its thread on a new one shows the rest. Answer `item/commandExecution/requestApproval` with the exact string id and `{"approved":true}` or `{"approved":false}` in the RPC result. Answer `item/tool/requestUserInput` with `{"answer":"..."}`. Approval covers just that operation.
+The server keeps one socket per client, and has room for 128 connections at once. One socket can have turns in several threads. A turn goes on when the socket closes, and resuming its thread on a new one shows the rest. Answer `item/commandExecution/requestApproval` with the exact string id and `{"approved":true}` or `{"approved":false}` in the RPC result. Answer `item/tool/requestUserInput` with `{"answer":"..."}`. Approval covers just that operation. An answer that nothing waits for gets an error with the same id.
 
 The model's file tools change files in the project folder without asking, except what is in a `.git` or `.cowork` folder. Everything outside asks. To be asked about every file, set `"requireFileChangeApproval": true` in `providerOptions` of `config/config.json` in the Cowork home. A project's own settings can't change this. Commands follow the sandbox instead.
 
@@ -277,7 +278,7 @@ The default allows local file tools and questions. `--enable-tools` adds the ful
 
 Offline catalog and status queries work with a new home. `--allow-provider-settings` opens the private development settings store. `--enable-provider NAME` opts a specific provider into use. A connection by itself cannot activate a provider. These are startup choices. Leave them off for a fixture run. Sign in to Claude Code through its own application. Do not submit a Claude subscription token to Cowork.
 
-The CLI and desktop supervisor set `COWORK_DESKTOP_PARENT_MANAGED=1` and hold the stdin pipe open. EOF ends that listener scope and joins the workspace workers. A manually started server remains available until you stop the process.
+The CLI and desktop supervisor set `COWORK_DESKTOP_PARENT_MANAGED=1` and hold the stdin pipe open. EOF ends that listener scope and joins the workspace workers, so a server never outlives a client that was killed. A manually started server remains available until you stop it with Ctrl+C or `kill` (SIGTERM). It then stops the running turns, saves them, ends their commands and exits with status 0.
 
 Model memory starts off, except in the desktop app, which starts its server with `--enable-tools --enable-mcp --memory auto`. When launching a server, CLI or desktop with its own server, choose one of these settings.
 
@@ -349,7 +350,9 @@ mkdir "$scratch/home" "$scratch/work"
 
 Use `/tool-calling check` to see the current chat's effective provider, model and strategy. `/code-mode` and `/tool-search` change only the selected setting. The separate `/tool-calling status` command reads workspace defaults because `cowork/session/state/read` accepts a directory only.
 
-Use `/exit` to stop the CLI. To exercise the actual sidecar handshake, set `COWORK_TEST_SERVER_BINARY` to the absolute path of a server build when running `blood test client/ cli/` from this directory. Server tests supply their own temporary workspace and home. Packaging and manifest checks use offline fixtures. A successful manifest check says nothing about the performance or signing status of a deployed application.
+In a script, pass one quoted prompt or pipe lines in. When the output isn't a terminal, a quoted prompt prints just the answer, and what the model thinks and does goes to the error output. The exit status is 0 if all went well, 1 if a turn or a command failed and 2 if the options are wrong. Nobody can approve anything for a quoted prompt, so what would ask is declined unless you pass `--yolo`.
+
+In an interactive session Ctrl+C stops the reply, the question or the command that runs, and the session stays open. Elsewhere it ends the program, and the server saves the turn as interrupted. Use `/exit` to stop the CLI. To exercise the actual sidecar handshake, set `COWORK_TEST_SERVER_BINARY` to the absolute path of a server build when running `blood test client/ cli/` from this directory. Server tests supply their own temporary workspace and home. Packaging and manifest checks use offline fixtures. A successful manifest check says nothing about the performance or signing status of a deployed application.
 
 ## Try a provider for real
 
@@ -369,7 +372,7 @@ COWORK_LIVE_HOME=$(mktemp -d) blood run live_turn.main -- claude-sdk claude-opus
 
 ## Change the built-in settings, providers or models.dev catalog
 
-Blood can't embed files, so `config_core/embed.sh` writes `config/defaults.json`, `config/providers.json`, `config/models-dev.json` and the files in `config/models` from the repository root into `config_core/src/bundled.blood`. `prompts/embed.sh` does the same with `prompts/`. Run them after you change one of these files or run `bun run models:sync`. A test fails if you forget:
+Blood can't embed files, so `config_core/embed.sh` writes `config/defaults.json`, `config/providers.json`, `config/models-dev.json` and the files in `config/models` from the repository root into `config_core/src/bundled.blood`. `prompts/embed.sh` does the same with `prompts/`, and `builtin_files/embed.sh` with `skills/` and `workflows/`. Run them after you change one of these files or run `bun run models:sync`. A test fails if you forget:
 
 ```sh
 config_core/embed.sh

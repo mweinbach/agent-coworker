@@ -193,7 +193,7 @@ priv fn project_row(s: State, path: str, mut v: ui.View<Msg>, p: Paint) {
                 caption(mut v,"label",name,p.text,14.0,0,true)
                 if shut && !here {
                     let (ask,busy) = (known.any({ c => c.attention }),known.any({ c => c.busy }))
-                    if ask || busy { v.stack("works",ui.Box.fixed(20.0,20.0)) { mut v => mark_of(ask,busy,mut v,p,false) } }
+                    if ask || busy { v.stack("works",ui.Box.fixed(20.0,20.0)) { mut v => project_mark(ask,busy,mut v,p,false) } }
                 }
                 small_glyph(mut v,p,"add","plus","New chat in project",true,if here { .New } else { .Workspace(path.clone()) })
             }
@@ -287,7 +287,7 @@ priv fn known_chats(s: State, path: str, chats: Vec<Chat>, mut v: ui.View<Msg>, 
         if shown >= FEW_CHATS { break }
         side_row(mut v,p,"chat-${c.id}",false,10.0,.Chrome(.Elsewhere(path.clone(),c.id.clone()))) { mut v =>
             caption(mut v,"label",chat_title(c),p.text,14.0,0,true)
-            if c.attention || c.busy || c.unread { v.stack("end",ui.Box.fixed(20.0,20.0)) { mut v => mark_of(c.attention,c.busy,mut v,p,false) } }
+            if c.attention || c.busy || c.unread { v.stack("end",ui.Box.fixed(20.0,20.0)) { mut v => project_mark(c.attention,c.busy,mut v,p,false) } }
         }
         shown += 1
     }
@@ -325,11 +325,11 @@ priv fn chat_row(s: State, c: Chat, first: bool, mut v: ui.View<Msg>, p: Paint) 
 priv fn chat_mark(s: State, c: Chat, mut v: ui.View<Msg>, p: Paint) {
     let ask = s.wants_input(c)
     let busy = s.busy_chat(c.id) || c.busy
-    if ask || busy || c.unread { mark_of(ask,busy,mut v,p,true) }
+    if ask || busy || c.unread { project_mark(ask,busy,mut v,p,true) }
 }
 
 /// It gives way to the button in its place, if there is one.
-priv fn mark_of(ask: bool, busy: bool, mut v: ui.View<Msg>, p: Paint, yields: bool) {
+priv fn project_mark(ask: bool, busy: bool, mut v: ui.View<Msg>, p: Paint, yields: bool) {
     let look = v.style(ui.Style { opacity: 1.0, hover_opacity: if yields { .Some(0.0) } else { .None }, inherit_hover: yields })
     v.row("mark",ui.Box { h: .Fill, align: .Center, justify: .Center, style: look }) { mut v =>
         v.decorative()

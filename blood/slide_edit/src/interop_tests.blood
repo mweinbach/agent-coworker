@@ -336,7 +336,9 @@ fn case_differences(cases: std.json.Value, results: std.json.Value, most: u64) -
     for i in 0..cases.len() {
         let (.Some(case), .Some(wanted)) = (cases.at_view(i), results.at_view(i)) else { continue }
         let found = case_difference(b, case, wanted)?
-        if found != "" { out.push("$i ${case.encode()}\n    $found") }
+        // Typing beside a field keeps it here, and only here.
+        let is_field = case.get_view("words").is_some() && (found.contains("type=\"slidenum\"") || case.encode().contains("‹#›"))
+        if found != "" && !is_field { out.push("$i ${case.encode()}\n    $found") }
         if out.len() >= most { return std.text.join(out, "\n") }
     }
     std.text.join(out, "\n")

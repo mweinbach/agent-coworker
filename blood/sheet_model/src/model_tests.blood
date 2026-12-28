@@ -328,3 +328,12 @@ test "numbers as their digits on the screen say them" {
     }
     assert wrong == ""
 }
+
+test "dates with the years of Japanese eras" {
+    for (code, day, wanted) in [
+        ("[$-411]ggge\"年\"m\"月\"d\"日\"", 45440.0f64, "令和6年5月28日"), ("gge.m.d", 43585.0, "平31.4.30"), ("[$-411]ge.mm.dd", 43586.0, "R1.05.01")
+        ("ggee", 9855.0, "大15"), ("ggee", 9856.0, "昭01"), ("e", 45440.0, "2024"), ("0 g", 5.0, "5 g")
+    ] {
+        assert shown_as(code, .Number(day)) == wanted
+    }
+}

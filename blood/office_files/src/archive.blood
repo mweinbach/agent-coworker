@@ -169,9 +169,11 @@ fn refuse_overlap(entries: Vec<Entry>) fails { Error } {
     }
 }
 
-/// A name in UTF-8, which most programs write without saying so, or in the character set of DOS.
+/// A name in UTF-8, which most programs write without saying so, or in the character set of DOS. Some programs separate
+/// folders with `\`, as Windows does.
 fn entry_name(raw: [u8]) -> str {
-    try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => dos_text(raw) }
+    let name = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => dos_text(raw) }
+    if name.contains("\\") { name.replace("\\", "/") } else { name }
 }
 
 priv const DOS_LETTERS: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"

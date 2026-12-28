@@ -385,3 +385,12 @@ test "East Asian characters stand upright in the title of an axis that goes down
         }
     }
 }
+
+test "a series without a name doesn't name its chart" {
+    let title = "<c:title><c:overlay val=\"0\"/></c:title>"
+    let bare = series_xml(0, "", named("a|b", "3|4"))
+    let start = bare.find("<c:tx>") catch { NotFound { .. } => bare.len() }
+    let nameless = if start < bare.len() { "${bare[..start]}${bare[bare.find("</c:tx>")? + 7..]}" } else { bare.clone() }
+    let seen = see_xml(chart_xml("${column_chart(nameless, "")}${usual_axes()}", "").replace("<c:plotArea>", "$title<c:plotArea>"))?
+    assert seen.has("Chart Title") && !seen.has("Series1")
+}

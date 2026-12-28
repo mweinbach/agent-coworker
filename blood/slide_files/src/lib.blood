@@ -37,5 +37,7 @@
 /// - [[Deck.fonts]] names the fonts in the file. Rust ignores them.
 /// - [[Deck.guard]] says what the author of a deck wants: a password for changing it, and whether it's final.
 ///   [[WritePassword.fits]] checks a password.
+/// - An embedded object from PowerPoint 2007 has its picture in an older drawing (VML), and a diagram whose drawing is empty
+///   shows as a list. Rust draws neither.
 /// - A picture that [[OWN_PICTURE]] marks stands in for a chart of a newer kind, so the chart itself counts.
 namespace slide_files

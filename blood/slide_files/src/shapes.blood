@@ -288,9 +288,36 @@ fn read_content(r: Reading, mut notes: Remarks, data: Element) -> FrameContent {
         if drawing_part.is_none() { notes.add("A SmartArt diagram without a stored drawing shows as a list of its texts.") }
         return .Diagram(drawing_part)
     }
-    let picture: Option<Paint> = if data.find("pic") is .Some(own) { picture_of(r, mut notes, own) } else { .None }
+    let picture: Option<Paint> = if data.find("pic") is .Some(own) { picture_of(r, mut notes, own) } else { old_picture(r, mut notes, data) }
     if picture.is_none() { notes.add("An embedded object without a preview picture is not drawn.") }
     .Object(picture)
+}
+
+/// The shape that stands for an embedded object in the older drawing of the slide, as PowerPoint 2007 has it.
+fn old_object(data: Element) -> Option<str> {
+    let own = data.find("oleObj")?
+    if data.find("pic").is_some() { return .None }
+    own.attr("spid")
+}
+
+/// The picture of an embedded object that only an older drawing (VML) next to the slide has.
+fn old_picture(r: Reading, mut notes: Remarks, data: Element) -> Option<Paint> {
+    let id = old_object(data)?
+    for link in r.links.all {
+        if !link.is("vmlDrawing") || link.path == "" { continue }
+        let .Some(root) = r.tree_of(link.path) else { continue }
+        for at in root.tree.find_all(root.id, "shape") {
+            let shape = Element { tree: root.tree, id: at }
+            if !shape.attr_is("id", id) { continue }
+            let .Some(shown) = shape.child("imagedata") else { continue }
+            let .Some(own) = shown.rel_id("relid") else { continue }
+            let links = Links.of(r.deck.package, link.path)
+            let .Some(part) = links.part(own) else { continue }
+            if r.deck.package.has(part) { return .Some(Paint.Picture(PictureFill.whole("$part"))) }
+            notes.add(undrawable_picture("$part"))
+        }
+    }
+    .None
 }
 
 /// The part that a relation of the part in hand leads to.
@@ -307,7 +334,13 @@ fn diagram_part(r: Reading, ids: Element) -> Option<str> {
     let id = root.find("dataModelExt")?.attr("relId")
     let .Some(part) = linked_from(r, id) else { return .None }
     let .Some(shapes) = r.tree_of(part) else { return .None }
-    if shapes.child("spTree").is_some() { .Some(part) } else { .None }
+    // Some files have an empty drawing.
+    let next = shapes.child("spTree")?.first()
+    while next is .Some(e) {
+        if is_shape(e) { return .Some(part) }
+        next = e.next()
+    }
+    .None
 }
 
 /// Where a click on a shape, picture or group leads. See [[Reading.link]].

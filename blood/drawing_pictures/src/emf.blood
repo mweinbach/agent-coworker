@@ -393,19 +393,12 @@ fn Player.emf_text(mut p: Player, kind: u64, r: [u8], d: u64, mut fonts: drawing
         text_of_page(part(r, offset, count)?, p.state.font.page)
     }
     let widths = le_u32(r, d + 36)?
-    let advance: f64 = 0.0
-    if widths != 0 {
-        for i in 0..count {
-            let .Some(w) = le_i32(r, widths + i * 4) else {
-                advance = 0.0
-                break
-            }
-            advance += w
-        }
-    }
+    let steps: Vec<f64> = []
+    if widths != 0 { for i in 0..count { if le_i32(r, widths + i * 4) is .Some(w) { steps.push(w) } else { break } } }
+    let advance: Option<Advance> = if steps.len() == count { advance_of(steps, text) } else { .None }
     p.draw_mask(mut pictures)
     let first = p.pending.len()
-    p.text(text, at, if advance > 0.0 { .Some(advance) } else { .None }, mut fonts, mut pictures)
+    p.text(text, at, advance, mut fonts, mut pictures)
     if options & 4 != 0 { p.cut(first, le_sides(r, d + 20)?) }
     .Some(())
 }

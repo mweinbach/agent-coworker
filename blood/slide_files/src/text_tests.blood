@@ -121,7 +121,7 @@ test "a diagram shows the drawing that is stored with it" {
         part_with(mut deck.package, "ppt/diagrams/data1.xml", "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml", data)?
         deck.package.put_relation(part, "rId2", "diagramData", .Part("ppt/diagrams/data1.xml"))?
         if has_drawing {
-            part_with(mut deck.package, "ppt/diagrams/drawing1.xml", "application/vnd.ms-office.drawingml.diagramDrawing+xml", "<dsp:drawing xmlns:dsp=\"s\"><dsp:spTree/></dsp:drawing>")?
+            part_with(mut deck.package, "ppt/diagrams/drawing1.xml", "application/vnd.ms-office.drawingml.diagramDrawing+xml", "<dsp:drawing xmlns:dsp=\"s\"><dsp:spTree><dsp:sp/></dsp:spTree></dsp:drawing>")?
             deck.package.put_relation(part, "rId3", "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", .Part("ppt/diagrams/drawing1.xml"))?
         }
         let chain = deck.chain(part)?
@@ -181,4 +181,22 @@ test "equations next to words are drawn" {
     assert text == "Rule: a=b a=b 1"
     assert notes.all.is_empty()
     assert marked_text(paragraph) == "Rule: $$a=b$$"
+}
+
+test "an embedded object from PowerPoint 2007 shows the picture in its older drawing" {
+    let frame = DIAGRAM.replace("<dgm:relIds xmlns:dgm=\"d\" r:dm=\"rId2\"/>", "<p:oleObj spid=\"_x0000_s1026\" name=\"Worksheet\" r:id=\"rId9\"><p:embed/></p:oleObj>")
+    let deck = deck_with([frame])?
+    let old = "ppt/drawings/vmlDrawing1.vml"
+    let kind = "application/vnd.openxmlformats-officedocument.vmlDrawing"
+    part_with(mut deck.package, old, kind, "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\"><v:shape id=\"_x0000_s1025\"/><v:shape id=\"_x0000_s1026\"><v:imagedata o:relid=\"rId1\"/></v:shape></xml>")?
+    deck.package.put_relation("ppt/slides/slide1.xml", "rId2", "vmlDrawing", .Part(old.clone()))?
+    deck.package.add_part("ppt/media/image1.emf", "image/x-emf", [1u8])?
+    deck.package.put_relation(old, "rId1", "image", .Part("ppt/media/image1.emf"))?
+    let chain = deck.chain("ppt/slides/slide1.xml")?
+    let r = Reading.of(deck, chain)
+    let notes = Remarks.new()
+    let .Some(shape) = chain.slide_root(deck).find("graphicFrame") else { return }
+    let .Some(own) = Frame.read(r, mut notes, shape, Space.root()) else { return }
+    let shown = match own.content { .Object(.Some(.Picture(fill))) => fill.part.clone(), _ => "nothing" }
+    assert shown == "ppt/media/image1.emf" && notes.all.is_empty()
 }

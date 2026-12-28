@@ -10,7 +10,10 @@ enum MarginPlace { Header, Footer }
 
 /// What the codes in headers stand for.
 struct MarginFacts {
+    /// The number that the page shows.
     page: u64
+    /// Which page of its sheet it is, counted from zero.
+    index: u64 = 0
     pages: u64
     sheet: str
     file: str

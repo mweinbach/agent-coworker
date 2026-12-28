@@ -7,7 +7,8 @@
 /// - Patterns to find have a bound on their size, their steps and the text they write. A wrong pattern is named without what is wrong with it.
 /// - Of several mistakes in the JSON of an operation, another one can be named first. A list is not taken for an operation or a block.
 /// - Numbers too large for the document are refused or cut: rows, columns, levels, numbers of lists, sizes of pictures. A table operation makes at most 200,000 cells.
-/// - Ranges can be in text boxes.
+/// - Ranges can be in text boxes. Text in them is found and replaced too, and a changed text box is also changed in the older drawing
+///   that stands beside it for other programs. Rust leaves the old text there.
 /// - A tracked deletion of the first row of a merged cell keeps the content of the cell, and accepting it gives the cell a start in the next row. Rust loses the content.
 /// - A paragraph that is new, or deleted, as a whole goes away with the change, also in front of a table and at the end.
 /// - Rejecting or deleting the last cell of a row takes the row out, and a table without rows goes away.

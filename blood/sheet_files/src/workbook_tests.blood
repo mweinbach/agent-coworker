@@ -461,3 +461,29 @@ test "sheets that all name the same lost relation keep their own parts" {
     let again = open_file(f.save()?)?
     for i in 0..3u64 { assert again.sheets[i].part == "xl/worksheets/sheet${i + 1}.xml" }
 }
+
+test "looks that are written in several versions count once" {
+    let two = "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:hs=\"hs\" Requires=\"hs\"><font hs:extension=\"1\"><sz val=\"9\"/></font></mc:Choice><mc:Fallback><font><sz val=\"9\"/></font></mc:Fallback></mc:AlternateContent>"
+    let styles = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts><font/>$two<font><sz val=\"20\"/></font></fonts><fills><fill/></fills><borders><border/></borders><cellXfs><xf fontId=\"0\"/><xf fontId=\"1\"/><xf fontId=\"2\"/></cellXfs></styleSheet>"
+    let f = open_file(book_with(sheet_with("<row r=\"1\"><c r=\"A1\" s=\"1\"><v>5</v></c><c r=\"B1\" s=\"2\"><v>5</v></c></row>"), [PartText { name: "xl/styles.xml", text: styles }])?)?
+    let book = f.read(office_files.Progress.new())?
+    assert book.style(1).font.size == 9.0 && book.style(2).font.size == 20.0
+}
+
+test "the first page and even ones have the headers that are switched on" {
+    let texts = "<oddHeader>&amp;CAll</oddHeader><evenHeader>Even</evenHeader><firstHeader>First</firstHeader><firstFooter>Foot</firstFooter>"
+    let start = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/>"
+    let usual = read_with("$start<headerFooter>$texts</headerFooter></worksheet>", [])?.sheets[0].page.clone()
+    assert usual.header == "&CAll" && usual.on_first.is_none() && usual.on_even.is_none()
+    let own = read_with("$start<headerFooter differentFirst=\"1\" differentOddEven=\"1\">$texts</headerFooter></worksheet>", [])?.sheets[0].page.clone()
+    assert own.on_first == .Some(sheet_model.MarginTexts { header: "First", footer: "Foot" })
+    assert own.on_even == .Some(sheet_model.MarginTexts { header: "Even" })
+    assert own.texts_on(0, 1).header == "First" && own.texts_on(1, 2).header == "Even" && own.texts_on(2, 3).header == "&CAll"
+}
+
+test "a size of 0 for the print is the usual one" {
+    for (given, wanted) in [("0", 100u64), ("5", 10), ("70", 70)] {
+        let book = read_with("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/><pageSetup scale=\"$given\"/></worksheet>", [])?
+        assert book.sheets[0].page.scale.to_u64() == wanted
+    }
+}

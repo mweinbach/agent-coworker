@@ -402,7 +402,7 @@ pub fn shown_branch(x: office_files.Xml, node: office_files.NodeId) -> Option<of
         if first.is_none() { first = .Some(branch) }
         let .Some(needs) = x.attr(branch, "Requires") else { continue }
         let is_known = true
-        for word in std.text.split_whitespace(needs) { if !(word is "wps" | "wpg" | "w14" | "w15" | "wp14" | "a14") { is_known = false } }
+        for word in std.text.split_whitespace(needs) { if !(word is "wps" | "wpg" | "wpc" | "w14" | "w15" | "wp14" | "a14") { is_known = false } }
         if is_known { return .Some(branch) }
     }
     if fallback.is_some() { fallback } else { first }

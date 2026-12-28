@@ -161,3 +161,11 @@ test "a save with long texts in many runs ends soon" {
     let out = edit_office(input, .Word, changes, .None)?
     assert read_office(move out, .Word)?.blocks[59].text == std.text.repeat("cd", 15000)
 }
+
+test "fonts in several versions count once" {
+    let styles = "<styleSheet xmlns:mc=\"mc\"><fonts><mc:AlternateContent><mc:Choice Requires=\"x\"><font><i/></font><font/></mc:Choice><mc:Fallback><font/></mc:Fallback></mc:AlternateContent><font><b/></font></fonts><cellXfs><xf/><xf fontId=\"1\"/></cellXfs></styleSheet>"
+    let looks = read_looks(styles)?
+    let .Some(at) = looks.style_at(.Some(1)) else { return assert false }
+    let style = looks.styles[at.to_u64()].clone()
+    assert style.bold == .Some(true) && style.italic.is_none()
+}

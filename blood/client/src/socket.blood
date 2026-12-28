@@ -6,7 +6,8 @@ priv fn authenticated(peer: Endpoint) -> Vec<(str,str)> {
     if peer.token == "" { [] } else { [("X-Cowork-Browser-Token",peer.token.clone())] }
 }
 
-fn Worker.communicate(w: Worker, o: Options, peer: Endpoint) needs { Socket } fails { Error } {
+/// `owner` writes a line to the server that this worker started, and gives the next one that the server printed.
+fn Worker.communicate(w: Worker, o: Options, peer: Endpoint, owner: |Option<str>| -> Option<str>) needs { Socket } fails { Error } {
     let config = http.WsDialConfig {
         allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000,
         client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE },
@@ -17,7 +18,7 @@ fn Worker.communicate(w: Worker, o: Options, peer: Endpoint) needs { Socket } fa
         if socket.protocol_cloned() != .Some(protocol.WEBSOCKET_SUBPROTOCOL) { fail problem("The server selected an incompatible WebSocket protocol.") }
         let lineage = w.handshake(mut socket,o)?
         if !w.deliver(.Ready(lineage)) { fail stalled() }
-        w.exchange(mut socket,peer)?
+        w.exchange(mut socket,peer,owner)?
     }
 }
 
@@ -65,7 +66,9 @@ priv fn read_frame(mut socket: http.WsConn) -> Option<str> needs { Socket } fail
     }
 }
 
-priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint) needs { Socket, http.HostLookup } fails { Error } {
+priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint, owner: |Option<str>| -> Option<str>) needs { Socket, http.HostLookup } fails { Error } {
+    // Projects that the server has not answered about yet.
+    let asked: Vec<str> = []
     while !w.stopped() {
         // A few queued writes per iteration keep deltas readable even under heavy input.
         for _ in 0..8 {
@@ -73,6 +76,8 @@ priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint) need
             let _ = w.queued_out.fetch_sub(cmd.size(),.AcqRel)
             match move cmd {
                 .Frame(text) => write_frame(mut socket,text)?
+                .Open(path) => { asked.push(path.clone()); w.heard(owner(.Some(order("open_workspace",path))),mut asked)? }
+                .Shut(path) => w.heard(owner(.Some(order("close_workspace",path))),mut asked)?
                 .Devices(action) => {
                     let result = peer.manage(action) ?? DeviceReply.Failed
                     if !w.devices.try_send(move result).is_ok() { fail stalled() }
@@ -87,10 +92,17 @@ priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint) need
                 }
             }
         }
+        if !asked.is_empty() { w.heard(owner(.None),mut asked)? }
         if read_frame(mut socket)? is .Some(text) {
             if !w.deliver(.Frame(text)) { fail stalled() }
         }
     }
+}
+
+priv fn Worker.heard(w: Worker, line: Option<str>, mut asked: Vec<str>) fails { Error } {
+    let .Some(e) = opened(line ?? return) else { return }
+    if e is .Opened { path, .. } { asked.retain({ p => p != path }) }
+    if !w.deliver(move e) { fail stalled() }
 }
 
 /// The positions are shared with the desktop's seven permission controls. The caller

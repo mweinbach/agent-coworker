@@ -96,6 +96,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
             .Closed(reason) => { s.closed(reason); return false }
             .File { id, status, body } => s.got_file(id,status,move body)
             .Page { id, url } => s.got_page(id,url)
+            .Opened { .. } => {}
         }
         if s.error != "" || s.prompt.is_some() { return false }
         if !sent && s.pending.is_empty() && s.link is .Open {

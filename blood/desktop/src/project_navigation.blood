@@ -40,6 +40,7 @@ fn State.project_action(mut s: State, move action: ProjectAction) {
             }
         }
         .Remove(path) => if path != s.root && s.projects.contains(path) {
+            if s.works_elsewhere(path) { s.error = "An agent is still working in this folder. Let it finish before removing it."; return }
             s.project_nav.removing = path.clone()
             s.act(.Project(.Forget(path)))
             s.toast(Toast { key: "removed", title: "Removed from the sidebar", about: "The folder, files and chats stay on disk." })

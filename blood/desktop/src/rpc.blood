@@ -130,7 +130,7 @@ priv fn State.send_waiting(mut s: State) {
 fn State.send(mut s: State) {
     if s.link is .Offline && s.root != "" && !s.reconnect && (s.has_draft_content() || !s.attachments.is_empty()) && s.prompt.is_none() {
         s.chat.send_next = true
-        s.reconnect = true
+        s.connect_again()
         return
     }
     if s.running != "" { s.steer(); return }
@@ -291,7 +291,7 @@ const MAX_FRAME: u64 = 40 * 1024 * 1024
 fn State.receive(mut s: State, raw: str) {
     if raw.len() > MAX_FRAME {
         s.error = "The server response is larger than 40 MiB. Reconnect to load a smaller session."
-        s.reconnect = true
+        s.connect_again()
         return
     }
     let frame = client.decode(raw) catch { client.Error { .. } => { s.error = "Could not read a server message."; return } }

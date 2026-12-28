@@ -105,6 +105,8 @@ struct State {
     live_pages: LivePages = LivePages {},
     /// The transcript of a helper beside the chat: one or none.
     helper: Vec<State> = [],
+    /// What follows a project that the window just left while an agent worked, until the event loop takes it.
+    left: Vec<State> = [],
     /// The server follows the thread of this helper, so its news belongs to what is read.
     followed: bool = false,
     shots: Shots = Shots {},
@@ -539,7 +541,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .Reconnect => {
             if s.running != "" || s.waiting || s.prompt.is_some() || s.works_away() {
                 s.error = if s.works_away() { "Another chat is still working. Let it finish before reconnecting." } else { "Finish this turn before reconnecting." }
-            } else { s.reconnect = true }
+            } else if s.chrome.others_work && s.link is .Open { s.error = "An agent is still working in another project or window. Let it finish before reconnecting." }
+            else { s.connect_again() }
         }
         .UseModel(i) => {
             let .Some(model) = s.choices.get_view(i) else { return }
@@ -607,11 +610,17 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
         s.error = "Choose an absolute project folder below the filesystem root."
         return
     }
-    if s.running != "" || s.waiting || s.starting || s.prompt.is_some() {
+    let beside = s.opens_beside(path)
+    if beside && (s.waiting || s.starting) {
+        // The answer names the turn, and it has to reach the chat that asked.
+        s.error = "Your message is still being sent. Wait a moment before changing projects."
+        return
+    }
+    if !beside && (s.running != "" || s.waiting || s.starting || s.prompt.is_some()) {
         s.error = "Finish this turn before changing projects."
         return
     }
-    if s.works_away() && path != s.root {
+    if !beside && s.works_away() && path != s.root {
         s.error = "Another chat is still working. Let it finish before changing projects."
         return
     }
@@ -632,6 +641,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     if !s.remember_draft() { return }
     s.reset_send()
     s.generation += 1
+    if beside && path != s.root && s.link is .Open { let left = s.left_behind(); s.left.push(move left) }
     s.keep_elsewhere()
     s.forget_whole()
     s.root = path.clone()
@@ -678,7 +688,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.path.set(s.root)
     s.feed = s.new_feed()
     s.restore_draft()
-    s.reconnect = true
+    if beside { s.join_project() } else { s.reconnect = true }
     if setup { s.setup_workspace_changed() }
     s.effects.push(.Remember)
 }

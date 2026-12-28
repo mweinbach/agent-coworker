@@ -31,7 +31,8 @@ fn State.has_mcp(s: State) -> bool { s.server != "" || s.setup_models.grants.mcp
 fn State.restart_after(mut s: State) { if s.defaults.saving > 0 { s.defaults.restart = true } else { s.restart_when_quiet() } }
 
 /// Whether a chat works, or waits for an answer.
-priv fn State.at_work(s: State) -> bool { s.running != "" || s.waiting || s.starting || s.prompt.is_some() || s.works_away() }
+fn State.at_work(s: State) -> bool { s.works_here() || s.chrome.others_work }
+priv fn State.works_here(s: State) -> bool { s.running != "" || s.waiting || s.starting || s.prompt.is_some() || s.works_away() }
 
 /// A chat that works now keeps its server until it is done. The page says so meanwhile.
 fn State.restart_when_quiet(mut s: State) { if s.at_work() { s.restart_due = true } else { s.reconnect = true } }
@@ -72,7 +73,7 @@ priv fn State.save_tool_calls(mut s: State, key: str, move value: std.json.Value
 
 /// Forgets the open folder and goes to the one before it, or to a chat without a folder.
 priv fn State.remove_folder(mut s: State) {
-    if s.at_work() { s.error = "A chat is still working here. Let it finish before removing this folder."; return }
+    if s.works_here() { s.error = "A chat is still working here. Let it finish before removing this folder."; return }
     s.error = ""
     let gone = s.root.clone()
     let next = ""

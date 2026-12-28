@@ -21,7 +21,7 @@ fn State.parked_edits(s: State) -> str {
 fn State.unsaved_work(s: State) -> bool {
     s.pending_file_changes() || s.has_draft_content() || !s.attachments.is_empty()
         || !s.references.is_empty() || !s.drafts.is_empty()
-        || s.prompt.is_some() || s.waiting || s.running != "" || s.starting || s.works_away()
+        || s.prompt.is_some() || s.waiting || s.running != "" || s.starting || s.works_away() || s.chrome.others_work
 }
 
 fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -35,6 +35,7 @@ fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
         } else if s.works_away() {
             paragraph(mut v,"away",if s.away.len() == 1 { "Another chat is still working. Closing Cowork stops it." } else { "Other chats are still working. Closing Cowork stops them." },q.dim)
         }
+        if s.chrome.others_work { paragraph(mut v,"others","An agent is still working in another project or window. Closing Cowork stops it.",q.dim) }
         if s.has_draft_content() || !s.drafts.is_empty() || !s.attachments.is_empty() || !s.references.is_empty() {
             paragraph(mut v,"draft","Closing this window will discard unsent drafts and attachments.",q.dim)
         }

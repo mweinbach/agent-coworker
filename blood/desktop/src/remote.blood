@@ -111,8 +111,8 @@ fn State.remote_action(mut s: State, move action: RemoteAction) {
         let .Some(review) = std.mem.take(mut s.remote.review) else { return }
         match move review.action {
             .Restart(host) => {
-                if host != "" && ((!client.mobile_address(host) && !client.Relay.matches(s.phone_relay,host)) || s.running != "" || s.waiting || s.starting
-                    || s.prompt.is_some() || s.pending_auth || s.pending_file_changes()) {
+                if host != "" && ((!client.mobile_address(host) && !client.Relay.matches(s.phone_relay,host)) || s.at_work()
+                    || s.pending_auth || s.pending_file_changes()) {
                     s.error = "Finish the current turn, account action or file edit before enabling access."
                     return
                 }
@@ -225,7 +225,7 @@ fn RemoteAccess.accept(mut a: RemoteAccess, move reply: client.DeviceReply, now_
 fn State.pump_remote(mut s: State, w: client.Worker) -> bool needs { std.sys.Clock } {
     if !s.on_remote_page() { s.remote.hide(); s.remote.review = .None }
     if s.remote.host == "" { return false }
-    if s.link is .Offline { s.remote.disconnect(); return true }
+    if s.link is .Offline && s.chrome.joined.is_empty() { s.remote.disconnect(); return true }
     let now = if s.remote.showing { std.num.max(0i64,std.sys.Clock.wall().ns).to_u64() / 1_000_000 } else { 0 }
     if w.device_reply() is .Some(reply) {
         s.remote.accept(move reply,now)

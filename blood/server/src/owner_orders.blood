@@ -1,0 +1,95 @@
+/// What the desktop asks of the server that it started, one line of JSON each on the private pipe between the two.
+///
+/// It opens a second project next to the ones where agents work, and closes it again. Everybody else can only open
+/// what the start of the server allowed, see [[approved_root]]. The answer goes back on standard output, like the line
+/// that says where the server listens, because it has the token of the new project.
+namespace server
+
+const OWNER_OPENS: str = "owner open"
+const OWNER_CLOSES: str = "owner close"
+
+/// A folder and its frame are far shorter.
+priv const MOST_ORDER: u64 = 32_768
+
+struct Order { opens: bool, path: str }
+
+fn read_order(line: str) -> Option<Order> {
+    let v = std.json.Value.parse(line) ?? return .None
+    let opens = match loose.text_at(v,"type") ?? "" { "open_workspace" => true, "close_workspace" => false, _ => return .None }
+    let path = loose.text_at(v,"path") ?? return .None
+    if path == "" { .None } else { .Some(Order { opens, path }) }
+}
+
+/// The whole lines of `got`. What has no end yet stays in it.
+fn whole_lines(mut got: std.bytes.Bytes) -> Vec<str> {
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    let bytes = got.view_of()
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        lines.push(std.text.from_utf8_lossy(bytes[from..i]))
+        from = i+1
+    }
+    let rest = std.bytes.Bytes.new()
+    if bytes.len()-from <= MOST_ORDER { rest.push_bytes(bytes[from..]) }
+    got = rest
+    lines
+}
+
+/// Follows the pipe until its other end goes away, which is when the desktop is gone.
+fn hear_owner(state: Listener, queue: std.sync.Channel<WorkspaceCommand>) needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut got) ?? 0) != 0 {
+        for line in whole_lines(mut got) {
+            let .Some(order) = read_order(line) else { continue }
+            let (status,said) = carry_out(state,order,queue)
+            (try std.sys.Stdio.write_out("${order_answer(order,status,said)}\n")).is_ok()
+        }
+    }
+}
+
+priv fn carry_out(state: Listener, order: Order, queue: std.sync.Channel<WorkspaceCommand>) -> (u16,str) {
+    let result = std.sync.Channel.new<WorkspaceReply>(1)
+    defer std.sync.Channel.release(move result)
+    let input = Control { workspace_id: "owner", workspace_path: .Some(order.path.clone()), yolo: .Some(state.home.sandboxed_writes) }
+    let command = WorkspaceCommand { action: if order.opens { OWNER_OPENS } else { OWNER_CLOSES }, input, response: result.sink() }
+    match queue.try_send(move command) {
+        .Ok(()) => {}
+        .Err(.Full { item } | .Closed { item }) => { discard_control(move item); return (503,"") }
+    }
+    let .Ok(reply) = result.recv_timeout(60_000_000_000) else { return (503,"") }
+    (reply.status,std.text.from_utf8_lossy(reply.body))
+}
+
+/// The line for the desktop. `said` is what the supervisor answers over HTTP too.
+fn order_answer(order: Order, status: u16, said: str) -> str {
+    let o = std.json.object()
+    o.push("type",loose.text(if order.opens { "workspace_opened" } else { "workspace_closed" }))
+    o.push("path",loose.text(order.path))
+    if order.opens {
+        let v = std.json.Value.parse(said) ?? std.json.Value.Null
+        if status == 200 && (try (loose.text_at(v,"url") ?? "").split_once(TOKEN_IN_URL)) is .Ok(url) {
+            o.push("wsUrl",loose.text(url.before))
+            o.push("browserAccessToken",loose.text(url.after))
+        } else {
+            o.push("error",loose.text(loose.text_at(v,"error") ?? "The project could not be opened next to the others. Try again."))
+        }
+    }
+    o.finish().encode()
+}
+
+/// The folder that the desktop wants to have open too. Its user chose it, so it needs no grant from the start of the
+/// server. It must not share files with a project that is open, because each of them would undo what the other did.
+fn owner_root(raw: str, base: str, open: [str]) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    let .Some(path) = workspace_folder(raw) else { fail refused(400,"This folder is gone or can't be read.") }
+    if open.any({ p => p == path }) { return path }
+    if overlaps(path,base) && !is_chat_folder(path,base) { fail refused(403,"Cowork keeps its own data in this folder. Choose another one.") }
+    for other in open {
+        if overlaps(path,other) {
+            fail refused(409,"This folder shares files with ${std.path.file_name(other) ?? other}, which stays open while an agent works. Let it finish first.")
+        }
+    }
+    path
+}
+
+priv fn refused(status: u16, message: str) -> WorkspaceError { WorkspaceError { status, message: message.clone() } }

@@ -1,6 +1,6 @@
 /// The small windows beside the main one: quick chat, a chat of its own, and the overview.
 ///
-/// All windows share one connection to the server. Every small window has its own [[State]], whose request numbers
+/// The windows of a project share one connection to the server. Every small window has its own [[State]], whose request numbers
 /// start at [[SPAN]] times its number, so an answer or a finished job tells by its number which window asked.
 /// The overview only shows the state of the main window.
 ///
@@ -17,6 +17,7 @@ struct AllWindows {
     small: Vec<State> = [],
     made: u64 = 0,
     native: Native = Native {},
+    near: Neighbors = Neighbors {},
 }
 
 fn AllWindows.at(d: AllWindows, id: u64) -> Option<u64> {
@@ -124,10 +125,11 @@ priv fn drafts_joined(first: Draft, then: Draft) -> Draft {
 fn AllWindows.to_main(mut d: AllWindows, i: u64) {
     let (chat,root) = (d.small[i].active.clone(),d.small[i].root.clone())
     d.keep_draft(i)
-    if root != d.main.root && !d.small[i].one_off { d.main.act(.Chrome(.Elsewhere(root,chat.clone()))) }
+    if root != d.main.root { d.main.act(.Chrome(.Elsewhere(if d.small[i].one_off { "" } else { root },chat.clone()))) }
     else if chat == "" { d.main.act(.New) }
     else { d.main.act(.Select(chat.clone())) }
-    if d.main.active != chat { d.small[i].error = d.main.error.clone(); return }
+    // The folder of the chats without a project is opened a moment later.
+    if d.main.active != chat && d.main.chrome.then_chat != chat { d.small[i].error = d.main.error.clone(); return }
     d.unhide()
     d.small[i].draft.set("")
     d.small[i].previous_lines = ""
@@ -192,27 +194,33 @@ fn State.window_action(mut s: State, move action: WindowAction) {
     }
 }
 
-/// Gives a frame of the server to the window that it is for.
+fn AllWindows.receive(mut d: AllWindows, raw: str) -> bool { d.receive_from(d.main.root.clone(),raw) }
+
+/// Gives a frame of the server for the project in `root` to the window that it is for.
 /// Says whether something on the screen can have changed.
-fn AllWindows.receive(mut d: AllWindows, raw: str) -> bool {
-    if raw.len() > MAX_FRAME { d.main.receive(raw); return true }
-    let frame = client.decode(raw) catch { client.Error { .. } => { d.main.receive(raw); return true } }
+fn AllWindows.receive_from(mut d: AllWindows, root: str, raw: str) -> bool {
+    let unread = raw.len() > MAX_FRAME
+    let read: Option<protocol.Incoming> = if unread { .None } else { (try client.decode(raw)).ok() }
+    let .Some(frame) = move read else { if d.main.root == root { d.main.receive(raw) }; return true }
     if frame is .Notification { method, params } && method.ends_with("/delta") && !d.shows_chat(string(params ?? .Null,"threadId")) { return false }
     if frame is .Answer { id: .Text(id), .. } {
         if window_of(id) is .Some(n) {
-            if n == 0 { d.main.take_frame(move frame) } else if d.at(n) is .Some(i) { d.small[i].take_frame(move frame) }
+            if n == 0 { d.lead_takes(root,move frame) } else if d.at(n) is .Some(i) { d.small[i].take_frame(move frame) }
             return true
         }
     }
     if frame is .Request { params, .. } {
         let thread = string(params ?? .Null,"threadId")
         let found = false
-        for s in mut d.small { if s.mode != .Utility && s.active == thread && thread != "" { s.take_frame(frame.clone()); found = true } }
-        if found && d.main.active != thread { return true }
+        for s in mut d.small { if s.mode != .Utility && s.root == root && s.active == thread && thread != "" { s.take_frame(frame.clone()); found = true } }
+        if found && (d.main.root != root || d.main.active != thread) { return true }
     } else {
-        for s in mut d.small { if s.mode != .Utility { s.take_frame(frame.clone()) } }
+        for s in mut d.small { if s.mode != .Utility && s.root == root { s.take_frame(frame.clone()) } }
     }
-    d.main.take_frame(move frame)
+    let ended = if frame is .Notification { method, params } && method == "turn/completed" { string(params ?? .Null,"threadId") } else { "" }
+    let unseen = ended != "" && d.works_unseen(root,ended)
+    d.lead_takes(root,move frame)
+    if unseen { d.mark_done(root,ended) }
     true
 }
 
@@ -224,8 +232,9 @@ priv fn AllWindows.shows_chat(d: AllWindows, id: str) -> bool {
 
 priv fn State.shows_chat(s: State, id: str) -> bool { s.active == id || (!s.helper.is_empty() && s.helper[0].active == id) }
 
-/// Runs what the windows asked for, and gives them what the server and the document worker have.
-fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+/// Gives the windows what the server and the document worker have for the project in `root`. `host` is the connection
+/// that started the server.
+fn AllWindows.hear(mut d: AllWindows, worker: client.Worker, root: str, host: bool) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let dirty = false
     let began = std.sys.Clock.now()
     for _ in 0..48 {
@@ -233,41 +242,57 @@ fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.
         if !(e is .Frame(_)) { dirty = true }
         match move e {
             .Ready(lineage) => {
-                d.main.tool_lineage = lineage
-                d.main.came_back(std.sys.Clock.now()/1_000_000)
-                d.main.ready()
+                d.joined(root,lineage,host,std.sys.Clock.now()/1_000_000)
+                if !host { continue }
                 d.main.tell_damage()
                 d.main.remote.opened()
-                for s in mut d.small {
-                    if s.root != d.main.root || s.mode == .Utility { continue }
-                    s.tool_lineage = lineage
-                    s.ready()
-                }
                 if d.main.chrome.then_quick { d.main.chrome.then_quick = false; d.open(.Quick,"") }
             }
-            .Frame(frame) => if d.receive(frame) { dirty = true }
+            .Frame(frame) => if d.receive_from(root,frame) { dirty = true }
+            .Opened { path, url, token, error } => d.opened(path,url,token,error)
             .Closed(reason) => {
+                if !host { d.parted(root,reason,std.sys.Clock.now()/1_000_000); continue }
                 d.main.remote.disconnect()
-                if d.main.running != "" { d.main.chrome.back.broke = true }
+                if d.main.running != "" || d.others_work() { d.main.chrome.back.broke = true }
+                d.forget_neighbors()
                 d.main.closed(reason)
                 d.main.plan_comeback(std.sys.Clock.now()/1_000_000)
                 for s in mut d.small { s.closed(reason); if d.main.comes_back() { s.error = "" } }
             }
             .File { id, status, body } => {
                 let n = window_of(id) ?? 0
-                if n == 0 { d.main.got_file(id,status,move body) } else if d.at(n) is .Some(i) { d.small[i].got_file(id,status,move body) }
+                if n == 0 { if d.main.root == root { d.main.got_file(id,status,move body) } } else if d.at(n) is .Some(i) { d.small[i].got_file(id,status,move body) }
             }
             .Page { id, url } => {
-                d.main.got_page(id,url)
+                if d.main.root == root { d.main.got_page(id,url) }
                 for s in mut d.small { s.got_page(id,url) }
             }
         }
         if std.sys.Clock.now() - began > 4_000_000 { break }
     }
+    dirty
+}
+
+/// Runs what the windows of the project in `root` asked for.
+fn AllWindows.run_effects(mut d: AllWindows, worker: client.Worker, root: str) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let dirty = false
+    if d.main.root == root && d.main.run_effects(worker,true) { dirty = true }
+    for s in mut d.small { if s.root == root && s.run_effects(worker,true) { dirty = true } }
+    for h in mut d.near.held { if h.root == root { h.run_held(worker) } }
+    dirty
+}
+
+/// What the main window and those without a project want although they have no connection. Only `host` can be asked for another project.
+fn AllWindows.run_local(mut d: AllWindows, host: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let dirty = false
     if d.main.come_back(std.sys.Clock.now()/1_000_000) { dirty = true }
-    if d.main.pump_remote(worker) { dirty = true }
-    if d.main.run_effects(worker) { dirty = true }
-    for s in mut d.small { if s.run_effects(worker) { dirty = true } }
+    if d.main.pump_remote(host) { dirty = true }
+    if !d.near.has(d.main.root) && d.main.run_effects(host,false) { dirty = true }
+    for s in mut d.small { if !d.near.has(s.root) && s.run_effects(host,false) { dirty = true } }
+    for o in std.mem.take(mut d.near.orders) {
+        let sent = match o { .Open(path) => host.open(path), .Shut(path) => host.shut(path) }
+        if !sent && o is .Open(path) { d.opened(path,"","","Cowork's server is busy. Try again in a moment.") }
+    }
     dirty
 }
 
@@ -279,7 +304,7 @@ fn AllWindows.settle(mut d: AllWindows) -> bool {
     while i < d.small.len() {
         let id = d.small[i].active.clone()
         d.small[i].copy_looks(d.main)
-        let away = d.small[i].root != d.main.root && d.small[i].mode != .Utility
+        let away = d.small[i].root != d.main.root && d.small[i].mode != .Utility && !d.near.has(d.small[i].root)
         if away != d.small[i].chrome.away {
             d.small[i].chrome.away = away
             if away { d.small[i].closed("") ; d.small[i].error = "" }

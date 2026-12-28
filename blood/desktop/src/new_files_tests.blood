@@ -35,7 +35,7 @@ test "a new file, folder or Office file is made in its folder, and never replace
         s.made(.Document,"Letter")
         s.made(.Workbook,"Costs.xlsx")
         s.made(.Deck,"Talk")
-        assert slide_files.Deck.open(std.sys.Fs.read("${s.root}/Talk.pptx")?)?.slides().len() == 1
+        assert slide_files.Deck.open(std.sys.Fs.read("${s.root}/Talk.pptx")?)?.slides()?.len() == 1
         for name in ["Letter.docx","Costs.xlsx","Talk.pptx"] { assert std.sys.Fs.read("${s.root}/$name")?.len() > 1000 }
     }
 }

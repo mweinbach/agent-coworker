@@ -34,7 +34,7 @@ fn State.flip_flag(mut s: State, id: str) {
 
 fn experiments_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let flags = experiments()
-    notice(mut v,p,"about",.Plain,"Experimental flags change desktop surface availability. Flags marked Restart required take full effect after relaunch.") { mut v => nothing(mut v) }
+    notice(mut v,p,"about",.Plain,"These features are not finished. Those marked Restart required change after the next start.") { mut v => nothing(mut v) }
     section_header(mut v,p,"flags","Feature flags","Toggle pre-release capabilities for this local Cowork installation.",28.0) { mut v => nothing(mut v) }
     for i in 0..flags.len() {
         let f = flags[i]

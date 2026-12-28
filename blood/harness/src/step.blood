@@ -269,6 +269,7 @@ priv fn converse(
     let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
     defer drop_heard(move heard)
     let stop: Option<Stop> = .None
+    let media = input_caps(home,d)
     let full = Stop { message: "This turn is too long to continue. Send another message to go on." }
     for round in 1..(rounds+1) {
         stats.update(j,sink)?
@@ -279,9 +280,12 @@ priv fn converse(
             break
         }
         if compact.active() { state.continuation = .None }
+        let sent = compact.view(messages.view_of())
+        // A program keeps the conversation itself, and leaves out what it can't take.
+        if !is_program(at.provider) { fit_media(mut sent,media) }
         let request = inference.StepRequest {
             model: at.model.clone(), turn_id: j.id.clone(), base_url: auth.url.clone(), api_key: auth.key.clone(),
-            messages: compact.view(messages.view_of()), continuation: state.continuation.clone(), policy: plan.policy,
+            messages: move sent, continuation: state.continuation.clone(), policy: plan.policy,
             system_prompt: prompt.clone(), notes: state.notes.clone() ?? inference.ModelNotes {}, options: options.clone(),
         }
         attach(turn,ctx,mut request,j.no_tools)
@@ -350,9 +354,11 @@ priv fn converse(
             let keeps_own = d.provider is .AntigravityAcp && auth.key.is_none()
             if !keeps_own && compact.observe(step.usage.prompt_tokens,messages.view_of()) {
                 let through = messages.len()
+                let whole = compact.summarize(messages.view_of())
+                if !is_program(at.provider) { fit_media(mut whole,media) }
                 let handoff = inference.StepRequest {
                     model: at.model.clone(), turn_id: j.id.clone(), base_url: auth.url.clone(), api_key: auth.key.clone(),
-                    messages: compact.summarize(messages.view_of()), allowed_tools: .Some([]),
+                    messages: move whole, allowed_tools: .Some([]),
                     policy: inference.RequestPolicy { max_attempts: 1, step_timeout_ms: .Some(120_000) },
                     system_prompt: prompt.clone(), options: options.clone(),
                 }

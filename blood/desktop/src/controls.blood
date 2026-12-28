@@ -72,9 +72,9 @@ priv fn faded(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId { v.style(ui.Sty
 /// A button with an optional icon, which can be out of reach for now.
 fn press(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: Tone, enabled: bool, move msg: Msg, size: Size = .Regular) {
     let small = size is .Small
-    let (bg,ink) = tone_colors(p,tone)
+    let (bg,ink) = if enabled { tone_colors(p,tone) } else { off_colors(p,tone) }
     let style = v.style(ui.Style {
-        bg: .Some(bg), radius: if small { 7.0 } else { 8.0 }, opacity: if enabled { 1.0 } else { 0.4 },
+        bg: .Some(bg), radius: if small { 7.0 } else { 8.0 },
         hover_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.send_hover } else if tone is .Soft | .Danger { p.edge_strong } else { p.hover }) },
         pressed_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.send } else { p.pressed }) },
     })
@@ -121,6 +121,14 @@ fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pic
 /// with the spacing of the font, whatever `line_height` says.
 fn page_text(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, centred: bool = false) {
     v.text_box(key,body,.Fill,.Hug,v.style(ui.Style { color: .Some(ink), font: font(14.0,0), pad: ui.Insets.xy(0.0,1.5), text_align: if centred { .Some(.Center) } else { .None } }))
+}
+
+/// Text of 14 points whose lines stand in the middle, `wide` at most. On Linux `ui` centres only the first line of a longer text.
+fn middle_text(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, wide: f32) {
+    let lines = wrapped_lines(mut v,body,font(14.0,0),wide,12)
+    v.col(key,ui.Box { align: .Center }) { mut v =>
+        for i in 0..lines.len() { v.row_ix(i,ui.Box { w: .Hug, h: .Fixed { pt: if lines.len() > 1 { 18.0 } else { 20.0 } }, align: .Center }) { mut v => caption(mut v,"words",lines[i],ink,14.0,0,false) } }
+    }
 }
 
 /// The name of a group of settings and a line about all of them, with buttons at the right.
@@ -203,12 +211,17 @@ fn notice(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue, words: str, controls:
 
 /// What a page shows when it has nothing: a title and a line about it in `words`.
 fn empty_state(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), controls: |mut ui.View<Msg>| -> ()) {
+    empty_within(mut v,p,key,picture,words,std.num.min(420.0,v.vp().w-96.0)) { mut v => controls(mut v) }
+}
+
+/// The same where there are only `wide` points for its words.
+fn empty_within(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), wide: f32, controls: |mut ui.View<Msg>| -> ()) {
     let (title,about) = words
     v.col(key,ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(24.0) }) { mut v =>
         symbol(mut v,"icon",picture,24.0,p.dim)
-        v.col("text",ui.Box { align: .Center, gap: 2.0, max_w: 420.0 }) { mut v =>
-            page_text(mut v,"title",title,p.text,true)
-            if about != "" { page_text(mut v,"about",about,p.dim,true) }
+        v.col("text",ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+            middle_text(mut v,"title",title,p.text,wide)
+            if about != "" { middle_text(mut v,"about",about,p.dim,wide) }
         }
         controls(mut v)
     }

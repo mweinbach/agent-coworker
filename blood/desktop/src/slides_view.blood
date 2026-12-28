@@ -135,7 +135,7 @@ fn tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, word
         return
     }
     let style = v.style(ui.Style {
-        bg: .Some(if s.popup.key == key { p.select } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text),
+        bg: .Some(if s.popup.key == key { p.select } else { p.ground }), hover_bg: .Some(if s.popup.key == key { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), color: .Some(p.text),
         font: font(13.0,1), text_trim: .Cap, radius: 7.0, pad: ui.Insets.xy(10.0,0.0),
     })
     v.button_box(key,words,.Hug,.Fixed { pt: TOOL },style,.Popup(.Close))
@@ -152,7 +152,7 @@ fn tool_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on
 @inline
 priv fn tool_glyph_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg, extra: |mut ui.View<Msg>| -> ()) {
     let style = v.style(ui.Style {
-        bg: .Some(if on { p.select } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0,
+        bg: .Some(if on { p.select } else { p.ground }), hover_bg: .Some(if on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 7.0,
         font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
     v.stack(key,ui.Box.fixed(28.0,TOOL)) { mut v =>
@@ -192,36 +192,42 @@ priv fn slides_toolbar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let family = if look is .Some((own,_)) && own.font != "" { shorten(own.font,18) } else { "Font" }
     let size = if look is .Some((own,_)) && own.size > 0.0 { size_words(own.size) } else { "Size" }
     // What does not fit goes to a second row.
-    let need = 486.0+v.measure_text(family,font(13.0,1))+v.measure_text(size,font(13.0,1))
-    let short: u64 = if width >= need { 0 } else if width >= need-90.0 { 1 } else { 3 }
+    let need = 566.0+v.measure_text(family,font(13.0,1))+v.measure_text(size,font(13.0,1))
+    let short: u64 = if width >= need { 0 } else if width >= need-90.0 { 1 } else if width >= need-172.0 { 3 } else { 4 }
     v.col("toolbar",ui.Box { gap: 4.0, pad: ui.Insets.xy(8.0,6.0) }) { mut v =>
         v.row("tools",ui.Box { h: .Fixed { pt: TOOL }, align: .Center, gap: 2.0 }) { mut v =>
             let slide = d.has_slide()
-            let words = d.typing.is_some() || !d.text_shapes().is_empty()
             tool(mut v,p,"undo","undo-2","Undo",false,d.facts.can_undo || d.is_dirty() && d.typing.is_some(),.Slides(.Undo))
             tool(mut v,p,"redo","redo-2","Redo",false,d.facts.can_redo,.Slides(.Redo))
             tool_rule(mut v,p,"rule-1")
             tool_menu(mut v,p,s,"slide","Slides and layouts","Slide",true) { d.layout_menu() }
             tool_menu(mut v,p,s,"insert","Insert","Insert",slide) { d.insert_menu() }
-            tool_rule(mut v,p,"rule-2")
-            tool_menu(mut v,p,s,"font","Font",family,words) { d.font_menu() }
-            tool_menu(mut v,p,s,"size","Text size",size,words) { d.size_menu() }
-            tool(mut v,p,"bold","bold","Bold",words && d.is_on("bold"),words,.Slides(.Toggle("bold")))
-            tool(mut v,p,"italic","italic","Italic",words && d.is_on("italic"),words,.Slides(.Toggle("italic")))
-            tool(mut v,p,"underline","underline","Underline",words && d.is_on("underline"),words,.Slides(.Toggle("underline")))
-            tool_opens(mut v,p,s,"text-color","slides-text-color","Text color",words) { at => swatch_popup("text-color",at,.Text) }
-            tool_opens(mut v,p,s,"align",d.align_icon(),"Paragraph",words) { at => Popup { key: "align", at, items: d.align_menu() } }
-            if short < 3 { tool_rule(mut v,p,"rule-3"); shape_tools(s,mut v,p,if short == 1 { 2 } else { 3 }) }
-            if short == 0 { v.space(); show_tools(d,mut v,p) }
+            if short < 4 { tool_rule(mut v,p,"rule-2"); word_tools(s,mut v,p,family,size) }
+            if short != 3 { tool_rule(mut v,p,"rule-3"); shape_tools(s,mut v,p,if short == 1 { 2 } else { 3 }) }
+            if short is 0 | 4 { v.space(); show_tools(d,mut v,p) }
         }
         if short > 0 {
             v.row("more-tools",ui.Box { h: .Fixed { pt: TOOL }, align: .Center, gap: 2.0 }) { mut v =>
+                if short == 4 { word_tools(s,mut v,p,family,size); return }
                 if short == 1 { arrange_tool(s,mut v,p) } else { shape_tools(s,mut v,p,3) }
                 v.space()
                 show_tools(d,mut v,p)
             }
         }
     }
+}
+
+/// How the letters and paragraphs look.
+priv fn word_tools(s: State, mut v: ui.View<Msg>, p: Paint, family: str, size: str) {
+    let d: view Slides = s.slides
+    let words = d.typing.is_some() || !d.text_shapes().is_empty()
+    tool_menu(mut v,p,s,"font","Font",family,words) { d.font_menu() }
+    tool_menu(mut v,p,s,"size","Text size",size,words) { d.size_menu() }
+    tool(mut v,p,"bold","bold","Bold",words && d.is_on("bold"),words,.Slides(.Toggle("bold")))
+    tool(mut v,p,"italic","italic","Italic",words && d.is_on("italic"),words,.Slides(.Toggle("italic")))
+    tool(mut v,p,"underline","underline","Underline",words && d.is_on("underline"),words,.Slides(.Toggle("underline")))
+    tool_opens(mut v,p,s,"text-color","slides-text-color","Text color",words) { at => swatch_popup("text-color",at,.Text) }
+    tool_opens(mut v,p,s,"align",d.align_icon(),"Paragraph",words) { at => Popup { key: "align", at, items: d.align_menu() } }
 }
 
 priv fn shape_tools(s: State, mut v: ui.View<Msg>, p: Paint, count: u64) {
@@ -604,9 +610,10 @@ priv fn slides_footer(d: Slides, mut v: ui.View<Msg>, p: Paint, width: f32) {
         action(mut v,p,"save-as","Save As…",.Quiet,.Slides(.File(.SaveAs)))
         let label = if busy { "Saving…" } else if d.file.saves_copy() { "Save as new file" } else { "Save" }
         if busy || !dirty && !d.file.saves_copy() {
-            let style = v.style(ui.Style { bg: .Some(p.tint(p.send,0.45)), radius: 8.0 })
+            let (bg,ink) = off_colors(p,.Primary)
+            let style = v.style(ui.Style { bg: .Some(bg), radius: 8.0 })
             v.row("save",ui.Box { w: .Hug, h: .Fixed { pt: TOOL }, style, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
-                caption(mut v,"word",label,ui.Color.over_srgb(p.tint(p.send,0.45),p.on_strong,0.45),13.0,1,false)
+                caption(mut v,"word",label,ink,13.0,1,false)
             }
         } else {
             let style = v.style(ui.Style {

@@ -1,0 +1,64 @@
+/// Pictures that providers would refuse.
+namespace model_pictures
+
+/// Red above, blue below, with a little noise so that it doesn't get tiny.
+priv fn sample(w: u32, h: u32) -> image.Image {
+    let pixels = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    let seed: u32 = 7
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            seed = (seed * 75 + 74) % 65537
+            let at = (y * w.to_u64() + x) * 4
+            let up = y * 2 < h.to_u64()
+            pixels[at] = if up { 200 + (seed & 31).to_u8() } else { (seed & 31).to_u8() }
+            pixels[at + 2] = if up { (seed & 31).to_u8() } else { 200 + (seed & 31).to_u8() }
+            pixels[at + 3] = 255
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn read(f: Fitting) -> image.Image { image.decode(f.bytes, caps()) ?? image.Image { w: 0, h: 0, pixels: [] } }
+
+test "a fine picture keeps its bytes, and its type comes from them" {
+    let png = image.png_encode(sample(40, 30)) ?? []
+    assert fit(png, MAX_BYTES) == .Some(Fitting { mime: "image/png", bytes: png.clone() })
+    let jpeg = image.jpeg_encode(sample(40, 30), 80) ?? []
+    let same = fit(jpeg, MAX_BYTES) ?? { assert false; return }
+    assert same.mime == "image/jpeg" && same.bytes == jpeg && same.extension() == "jpg"
+    let (mime, data) = fit_encoded(std.enc.base64_str(png, .Standard), MAX_BYTES) ?? ("", "")
+    assert mime == "image/png" && data == std.enc.base64_str(png, .Standard)
+}
+
+test "a picture with a very long side, or too many bytes, gets smaller" {
+    let tall = fit(image.png_encode(sample(20, 9000)) ?? [], MAX_BYTES) ?? { assert false; return }
+    assert read(tall).h == 2560
+    let heavy = image.png_encode(sample(900, 700)) ?? []
+    let light = fit(heavy, 200_000) ?? { assert false; return }
+    assert heavy.len() > 200_000 && light.bytes.len() <= 200_000 && read(light).w >= 320
+}
+
+test "a photo that was taken sideways gets turned" {
+    let plain = image.jpeg_encode(sample(60, 40), 90) ?? []
+    // Exif with the orientation 6: turn it clockwise.
+    let file = b"\xff\xd8\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00".to_vec()
+    for b in plain[2..] { file.push(b) }
+    let turned = read(fit(file, MAX_BYTES) ?? { assert false; return })
+    assert turned.w == 40 && turned.h == 60
+    // What was above is on the right now.
+    assert turned.pixels[39 * 4] > 150 && turned.pixels[0] < 100
+}
+
+test "other kinds become PNG, damaged ones are mended, and the rest is refused" {
+    // A BMP with two pixels: blue and red.
+    let bmp = b"BM\x3e\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x01\x00\x18\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x00\x00\x00\x00\xff\x00\x00"
+    assert is_picture(bmp)
+    let png = fit(bmp, MAX_BYTES) ?? { assert false; return }
+    assert png.mime == "image/png" && read(png).w == 2 && read(png).pixels[6] == 0 && read(png).pixels[4] == 255
+    let whole = image.png_encode(sample(80, 80)) ?? []
+    let cut = fit(whole[..whole.len() / 2], MAX_BYTES) ?? { assert false; return }
+    assert read(cut).w == 80
+    assert fit(b"\x89PNG\r\n\x1a\nnothing", MAX_BYTES).is_none()
+    assert fit(b"<svg xmlns='http://www.w3.org/2000/svg'/>", MAX_BYTES).is_none() && !is_picture(b"hello")
+    assert fit_encoded("not base64!", MAX_BYTES).is_none()
+}

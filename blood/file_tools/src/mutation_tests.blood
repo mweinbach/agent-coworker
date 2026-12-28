@@ -59,10 +59,10 @@ test "read_open_checked_and_parity: edit rejects oversized files before reading 
         assert std.sys.Fs.stat_fd(fd)?.len == 10_000_001
         let png = config.join(ctx.cwd, "large.png")
         std.sys.Fs.rename(path, png)?
-        std.sys.Fs.truncate(fd, 25 * 1024 * 1024 + 1)?
+        std.sys.Fs.truncate(fd, 50 * 1024 * 1024 + 1)?
         ctx.supports_images = true
         let .Err(e) = try output(ctx, "read", r#"{"filePath":"large.png"}"#) else { assert false; return }
-        assert e.message == "File too large to send inline (max 25MB)"
+        assert e.message == "File too large to send inline (max 50MB)"
     }
 }
 

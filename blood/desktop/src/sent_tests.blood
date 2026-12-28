@@ -12,6 +12,19 @@ test "a message shows its words, and the files and documents that went with it" 
     assert sheet.about == "b.xlsx" && sheet.text == "“12”\n\nSum"
 }
 
+test "what the server writes about files for the model shows as files" {
+    let id = "8bd0121a-7da6-4fe5-a13d-3bc5300c37fb"
+    let sent = sent_parts("Look at these.\n\n[Attached image: /p/uploads/User Uploads/shot (1).png (image/png, 6500 bytes)]\n[Attached file saved to: /p/uploads/User Uploads/a.docx (application/x, 5 bytes)]\n[Attached uploaded file: /p/uploads/$id-Long report.pdf (application/pdf, 9 bytes)]")
+    assert sent.text == "Look at these." && sent.files == ["shot (1).png","a.docx","Long report.pdf"]
+    assert sent.paths == ["/p/uploads/User Uploads/shot (1).png","/p/uploads/User Uploads/a.docx","/p/uploads/$id-Long report.pdf"]
+    let told = "[System: For large audio, video, or PDF transcription/extraction tasks, do not stream it.]\n[System: The user uploaded a file which has been saved to /p/uploads/a. b.mp3. The file is already attached as audio content below; do not call read.]\n[System: The user uploaded a video file which has been saved to /p/uploads/c.mov. It is larger than the 25MB model attachment limit, so it is not attached.]"
+    let sent = sent_parts("Transcribe\n\n$told")
+    assert sent.text == "Transcribe" && sent.files == ["a. b.mp3","c.mov"]
+    // Files only, and lines that only look like it.
+    assert sent_parts("[Attached image: /p/a.png (image/png, 1 bytes)]").text == ""
+    for own in ["[Attached image: nothing]","See [Attached image: /p/a.png (image/png, 1 bytes)] above","[System: be nice]"] { assert sent_parts(own).text == own && sent_parts(own).files.is_empty() }
+}
+
 test "broken tags and marks stay as they were typed" {
     for raw in ["<canvas_request","<canvas_request>","<canvas_request>never closed","</canvas_request>","<canvas_requests>x</canvas_requests>","[Attached:","`","``","a ` b","@"] {
         let sent = sent_parts(raw)

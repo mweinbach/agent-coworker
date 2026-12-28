@@ -86,10 +86,10 @@ fn uploaded_bytes(ctx: tool_core.Context, raw: str, media: Option<inference.Medi
     let checked = tool_files.opened_file_real_path(fd,path) catch { _ => fail bad }
     if checked != path || safe_upload(ctx,checked)? != path { fail bad }
     let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail bad }
-    if media.is_none() || (media is .Some(.Audio) && stat.len > MAX_INLINE) { return (path, stat.len, []) }
-    if stat.len > MAX_INLINE { fail invalid("Uploaded attachment exceeds the 25 MiB model attachment limit.") }
-    if stat.len > limit { fail too_much_media() }
-    let bytes = tool_files.from_fd(fd, limit) catch { _ => fail invalid("Could not read an uploaded file, or it changed.") }
+    // A large photo gets smaller before it goes out, so it counts for less than its size.
+    let most = if media is .Some(.Image) { MAX_INLINE } else { limit }
+    if media.is_none() || stat.len > most { return (path, stat.len, []) }
+    let bytes = tool_files.from_fd(fd, most) catch { _ => fail invalid("Could not read an uploaded file, or it changed.") }
     (path, bytes.len(), bytes)
 }
 

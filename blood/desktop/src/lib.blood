@@ -457,7 +457,9 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
     if s.effects.is_empty() { return false }
     let dirty = false
     let actions = std.mem.take(mut s.effects)
+    let is_lost = false
     for e in move actions {
+        if is_lost { if e.is_local() { s.effects.push(move e) }; continue }
         let ok = true
         match move e {
             .Send(raw) => ok = worker.send(raw)
@@ -502,7 +504,8 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
         if !ok {
             worker.stop()
             s.closed("Server queue full. Reconnect to recover this conversation.")
-            return true
+            is_lost = true
+            dirty = true
         }
     }
     dirty

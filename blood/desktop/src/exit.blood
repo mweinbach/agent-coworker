@@ -33,7 +33,7 @@ fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
         if s.running != "" || s.waiting || s.prompt.is_some() {
             paragraph(mut v,"turn","A turn is still active. Closing Cowork stops it.",q.dim)
         } else if s.works_away() {
-            paragraph(mut v,"away",if s.away.len() == 1 { "Another chat is still working. Closing Cowork stops it." } else { "Other chats are still working. Closing Cowork stops them." },q.dim)
+            paragraph(mut v,"away",if s.away.len() < 2 { "Another chat is still working. Closing Cowork stops it." } else { "Other chats are still working. Closing Cowork stops them." },q.dim)
         }
         if s.has_draft_content() || !s.drafts.is_empty() || !s.attachments.is_empty() || !s.references.is_empty() {
             paragraph(mut v,"draft","Closing this window will discard unsent drafts and attachments.",q.dim)

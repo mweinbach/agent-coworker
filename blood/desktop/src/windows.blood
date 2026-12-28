@@ -305,6 +305,8 @@ fn AllWindows.settle(mut d: AllWindows) -> bool {
         i += 1
     }
     d.main.chrome.gone.clear()
+    d.main.others_work = false
+    for s in d.small { if s.mode != .Utility && (s.busy() || s.prompt.is_some()) { d.main.others_work = true } }
     dirty
 }
 

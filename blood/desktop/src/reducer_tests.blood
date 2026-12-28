@@ -150,3 +150,10 @@ test "a command that the sandbox stopped asks about the command, and a file asks
     let .Some(file) = s.prompt.clone() else { assert false; return }
     assert file.file && file.words(s.root) == ("Allow file access","Outside workspace",.Warning) && file.subject() == "/etc/y"
 }
+
+test "the reason of a file question may speak of a sandbox" {
+    let s = State { active: "thread", link: .Open, root: "/work/app" }
+    s.receive(r#"{"id":"f","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"f","command":"apply_patch /etc/y","reason":"Update the sandbox settings","category":"filesystem","dangerous":true}}"#)
+    let .Some(file) = s.prompt.clone() else { assert false; return }
+    assert file.file && file.subject() == "/etc/y" && file.words(s.root).0 == "Allow file access"
+}

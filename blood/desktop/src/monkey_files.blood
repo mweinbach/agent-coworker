@@ -43,6 +43,8 @@ priv fn Monkey.editor(m: Monkey) -> str {
     let s: view State = m.s
     if s.edit_open() { return "text" }
     if !s.file_shown() { return "" }
+    // A protected document may refuse to undo what its author is against.
+    if s.word_open() && s.word.doc[0].session.restrictions().protection.is_restricting() { return "" }
     if s.word_open() { return if s.word.doc[0].is_editable && s.word.todo.is_empty() && s.word.doc[0].composing == "" { "word" } else { "" } }
     if s.sheet.is_open() { return if s.sheet.entry is .None && !s.sheet.read_only && !s.sheet.macros.holds() { "sheet" } else { "" } }
     if s.slides.is_open() && s.slides.has_slide() { return if s.slides.typing.is_none() && s.slides.notes.text == s.slides.notes.before && !s.slides.is_showing() && m.stand.desk.decks.contains(s.slides.deck) { "slides" } else { "" } }

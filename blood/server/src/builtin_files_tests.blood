@@ -1,0 +1,22 @@
+namespace server
+
+test "the built-in skills and workflows are there after a start, and a changed one is put right" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("builtin-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let root = config.join(base, ".cowork")
+        install_builtin_files(root)?
+        let pdfs = config.join(root, "bundled/skills/pdfs/SKILL.md")
+        std.sys.write_text(pdfs, "from an older version")?
+        install_builtin_files(root)?
+        assert std.sys.Fs.read_text(pdfs)? == (builtin_files.bundled("skills/pdfs/SKILL.md") ?? "")
+
+        let home = harness.Home { root, cwd: config.join(base, "work"), provider: .Openai, model: "gpt-5.4" }
+        std.sys.Fs.make_dir_all(home.cwd)?
+        let found = interactive_tools.Discovery.of_config(extension_config(home)?).discover()?
+        for name in ["documents", "pdfs", "presentations", "spreadsheets"] { assert found.contains(name) }
+        // `task` is never listed, as in Rust.
+        assert !found.contains("task")
+    }
+}

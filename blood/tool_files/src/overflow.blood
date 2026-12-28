@@ -114,12 +114,11 @@ priv fn save(ctx: tool_core.Context, filename: str, body: str, threshold: u64, c
 
 /// Count Unicode scalar values, as Rust's chars() does. Preserve the last line unless the last
 /// newline already ended it. Do not split into a vector with one allocation per line.
-priv fn measured(s: str) -> (u64, u64, str) needs { tool_core.Host } fails { tool_core.Error } {
+priv fn measured(s: str) -> (u64, u64, str) {
     let chars: u64 = 0
     let lines: u64 = 0
     let end: u64 = 0
     for i in 0..s.len() {
-        if i % CHUNK == 0 { tool_core.check_cancelled()? }
         let b = s.byte(i)
         if b == '\n' { lines += 1 }
         if b & 0xc0 != 0x80 {
@@ -166,13 +165,15 @@ pub fn spill(
     }
     let .Some(body) = output.text() else { return move output }
     if body.len() > MAX_RESULT { fail tool_core.error("Tool output is too large.") }
-    let (count, lines, preview) = measured(body)?
+    let (count, lines, preview) = measured(body)
     if count <= limit { return move output }
     let tool = inner ?? name.clone()
     let ext = if output is .Json(_) { "json" } else { "txt" }
     let filename = "${segment(tool)}-${segment(call)}.$ext"
-    let result = save(ctx, filename, body, limit, count)?
-    tool_core.check_cancelled()?
+    // The tool has run, so the model has to learn what it did even when the user has stopped the turn.
+    let result: Spill = if tool_core.Host.cancelled() {
+        .Truncated { hint: "Tool output truncated ($count chars). The user stopped the turn before the full output was saved." }
+    } else { save(ctx, filename, body, limit, count)? }
     let notice = std.json.object()
     notice.push("overflow", loose.flag(true))
     notice.push("tool", loose.text(tool))

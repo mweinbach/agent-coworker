@@ -230,6 +230,8 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
         _ => { std.sys.Stdio.eprintln("Can't write to the data folder ${dirs.root}. Check that the disk isn't full and that the folder belongs to you."); return 1 }
     }
     defer config.FileLock.release(move owner)
+    // Without them the agent still works, only without the skills that come with it.
+    install_builtin_files(home.root) catch { e => std.sys.Stdio.eprintln("Could not save the built-in skills: ${e.kind.message()}") }
     harness.check(home) catch { _ => { std.sys.Stdio.eprintln("Could not open the saved chats in ${home.root}."); return 1 } }
     let unclosed = harness.recover(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved chats."); return 1 } }
     unclosed += harness.recover_children(home) catch { _ => { std.sys.Stdio.eprintln("Could not read the saved agents."); return 1 } }

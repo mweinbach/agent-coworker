@@ -33,8 +33,9 @@ fn workspace_bootstrap(
 
 /// Control reads, notices and defaults replies use one projection. The process owns
 /// write policy and the step ceiling. Neither is a workspace preference.
+/// Tool calling is the user's to switch off. Without it every request carries all definitions, about 270 KB.
 fn default_calling() -> protocol.ToolCallingConfig {
-    protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto }
+    protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy: .Auto }
 }
 
 fn settings_config(home: Home) -> protocol.SessionConfig fails { protocol.Fault } {
@@ -134,21 +135,23 @@ fn snapshot(row: storage.SessionRecord, tail: u64) -> Option<protocol.CoworkSnap
     let feed: Vec<protocol.FeedItem> = []
     for t in history.turns {
         if t.items.is_empty() && t.status != "completed" { continue }
-        let prompt = false
+        // The user may have added messages while the turn ran.
+        let prompts: u64 = 0
         let response = false
         for item in t.items {
-            if item is .UserMessage { .. } { prompt = true }
+            if item is .UserMessage { .. } { prompts += 1 }
             if item is .AgentMessage { .. } { response = true }
         }
         if cursor < s.feed.len() && s.feed[cursor] is .Message { role: .User, .. } {
-            if !prompt { feed.push(s.feed[cursor].clone()) }
+            if prompts == 0 { feed.push(s.feed[cursor].clone()) }
             cursor += 1
         }
         for item in t.items { feed.push(projected(item.clone(),s.updated_at)) }
         // Advance over the assistant's model messages once. Completed items preserve
         // the actual display order of text and tools, including commentary.
-        while cursor < s.feed.len() && s.feed[cursor] is .Message { role: .Assistant, .. } {
-            if !response { feed.push(s.feed[cursor].clone()) }
+        let taken: u64 = 1
+        while cursor < s.feed.len() && s.feed[cursor] is .Message { role, .. } && (role is .Assistant || taken < prompts) {
+            if role is .User { taken += 1 } else if !response { feed.push(s.feed[cursor].clone()) }
             cursor += 1
         }
     }

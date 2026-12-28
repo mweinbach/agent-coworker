@@ -1,0 +1,141 @@
+/// The whole window without a mouse: each test presses keys and looks at what has the keyboard then.
+namespace desktop
+
+priv struct Walk { w: ui.Scene<Msg>, sh: ui.Window }
+
+priv const BACK: ui.Mods = ui.Mods { shift: true }
+
+priv fn Walk.new(mut s: State, height: f32 = 820.0) -> Walk needs { ui.WindowHost } {
+    let a = Walk { w: ui.Scene.open<Msg>(4096,1280.0,height), sh: ui.Window.headless(.Dark) }
+    a.w.prefer(.Reduced)
+    a.settle(mut s)
+    a
+}
+
+/// Draws as often as the window would until the keyboard is where it goes.
+priv fn Walk.settle(mut a: Walk, mut s: State) needs { ui.WindowHost } {
+    for _ in 0..4 {
+        a.w.invalidate()
+        let _ = a.w.step_with(s,mut a.sh,ui.OutlineText {},draw)
+        let _ = s.tend_keys(mut a.w)
+    }
+}
+
+priv fn Walk.press(mut a: Walk, mut s: State, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { ui.WindowHost } {
+    a.w.input_with(mut s,.Key { key, mods },draw,on_scene)
+    a.settle(mut s)
+}
+
+/// Whether what has the keyboard can be seen as a whole.
+priv fn Walk.in_view(a: Walk) -> bool {
+    let .Some(node) = a.w.slab.v.decl.find(a.w.focused()) else { return false }
+    let at = a.w.slab.shown.presented[node.to_u64()]
+    let clip = a.w.slab.shown.clip[node.to_u64()]
+    at.h > 0.0 && at.y >= 0.0 && at.y+at.h <= a.w.vp().h && (ui.engine.is_no_clip(clip) || at.y >= clip.y-0.5 && at.y+at.h <= clip.y+clip.h+0.5)
+}
+
+test "Tab goes round all controls of the window, and Shift+Tab goes back" {
+    provide { ui.WindowHost } {
+        let s = fixture("sidebar-sections")
+        s.popup = Popup {}
+        let a = Walk.new(mut s)
+        let n = key_stops(a.w).len()
+        assert n > 15
+        a.press(mut s,.Tab)
+        let first = a.w.focused()
+        assert !first.is_none() && s.keys.shown == first
+        let seen: Vec<u64> = [first.bits]
+        for _ in 1..n {
+            a.press(mut s,.Tab)
+            assert !seen.contains(a.w.focused().bits) && a.in_view()
+            seen.push(a.w.focused().bits)
+        }
+        a.press(mut s,.Tab)
+        assert a.w.focused() == first
+        a.press(mut s,.Tab,BACK)
+        assert a.w.focused().bits == seen[n-1]
+    }
+}
+
+test "Tab scrolls to a setting below the edge of the page" {
+    provide { ui.WindowHost } {
+        let s = fixture("settings-desktop")
+        let a = Walk.new(mut s,420.0)
+        let n = key_stops(a.w).len()
+        for _ in 0..n { a.press(mut s,.Tab); assert a.in_view() }
+    }
+}
+
+test "F6 goes from one part of the window to the next, and back" {
+    provide { ui.WindowHost } {
+        let s = fixture("sidebar-sections")
+        s.popup = Popup {}
+        let a = Walk.new(mut s)
+        let parts: Vec<u64> = []
+        for _ in 0..12 {
+            a.press(mut s,.F { n: 6 })
+            if parts.contains(a.w.focused().bits) { break }
+            parts.push(a.w.focused().bits)
+        }
+        let box = composer_key(false)
+        assert parts.len() >= 3 && parts.contains(box.bits)
+        // The buttons of the message box are no part of their own.
+        a.w.input_with(mut s,.Focus { id: box },draw,on_scene)
+        a.settle(mut s)
+        a.press(mut s,.F { n: 6 })
+        assert a.w.focused() != box && !is_inside(a.w.slab.v.decl,a.w.focused(),in_window("shell").child("main"))
+        a.press(mut s,.F { n: 6 },BACK)
+        assert a.w.focused() == box
+    }
+}
+
+test "a question starts on Cancel, and Escape gives the keyboard back" {
+    provide { ui.WindowHost } {
+        let s = fixture("sidebar-sections")
+        s.popup = Popup {}
+        let a = Walk.new(mut s)
+        for _ in 0..6 { a.press(mut s,.Tab) }
+        let before = a.w.focused()
+        s.act(.Chrome(.AskDelete("brief")))
+        a.settle(mut s)
+        assert s.chrome.sheet.is_open() && a.w.focused() != before
+        assert refusal_in(a.w.slab.v.decl,s.keys.layers[0].id) == .Some(a.w.focused())
+        // Tab stays in the question.
+        for _ in 0..5 { a.press(mut s,.Tab); assert is_inside(a.w.slab.v.decl,a.w.focused(),s.keys.layers[0].id) }
+        a.press(mut s,.Escape)
+        for _ in 0..3 { a.settle(mut s) }
+        assert !s.chrome.sheet.is_open() && s.chat_at("brief").is_some()
+        assert a.w.focused() == before
+    }
+}
+
+test "the arrow keys, Home and End work in a menu where nothing is chosen yet" {
+    let items: Vec<MenuItem> = [MenuItem { label: "Off", msg: .New, disabled: true },MenuItem { label: "One", msg: .New },MenuItem { label: "Two", msg: .New }]
+    let o = Popup { key: "k", items: items.clone(), chosen: std.u64.MAX }
+    o.step(true)
+    assert o.chosen == 1
+    o = Popup { key: "k", items: items.clone(), chosen: std.u64.MAX }
+    o.step(false)
+    assert o.chosen == 2
+    o.to_edge(true)
+    assert o.chosen == 1
+    o.to_edge(false)
+    assert o.chosen == 2
+}
+
+test "Shift+F10 opens the menu of the chosen cell" {
+    let s = State { root: "/Example/Launch notes", link: .Open }
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = s.show_sample_sheet([]) }
+    s.act(.Sheet(.Key { key: .F { n: 10 }, mods: BACK }))
+    assert s.popup.key == "sheet-cell-menu" && s.popup.items.any { i => i.label.starts_with("Insert") }
+}
+
+test "every field has a name for a screen reader" {
+    provide { ui.WindowHost } {
+        for name in ["default","settings-desktop","slides-motion","sheet-editor"] {
+            let s = fixture(name)
+            let a = Walk.new(mut s)
+            assert !a.w.slab.v.decl.marks.any({ m => if m.field_label is .Some((_,n)) { n == 0u32 } else { false } })
+        }
+    }
+}

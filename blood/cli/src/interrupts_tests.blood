@@ -1,0 +1,24 @@
+namespace cli
+
+test "Ctrl+C is told once, and only an interactive session holds it back" {
+    provide { std.sys.Host } { provide { std.sys.Signals.Test } {
+        let script = Repl { cwd: "/work", store: Store.at("") }
+        let none = script.hold_interrupts()
+        assert none.is_none() && !script.interrupted(none)
+        let_go(move none)
+        assert std.sys.Signals.Test.open_count() == 0
+
+        let s = Repl { cwd: "/work", store: Store.at(""), tty: true }
+        let held = s.hold_interrupts()
+        assert held.is_some() && !s.interrupted(held)
+        std.sys.Signals.Test.inject(.Int)
+        assert s.interrupted(held)
+        assert !s.interrupted(held)
+        // Pressed at a question, whose reader saw it first.
+        s.pressed = true
+        assert s.interrupted(held)
+        assert !s.interrupted(held)
+        let_go(move held)
+        assert std.sys.Signals.Test.open_count() == 0
+    } }
+}

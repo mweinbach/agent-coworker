@@ -96,17 +96,27 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
     let i: u64 = 0
     while i < peer.watches.len() {
         let channel = peer.watches[i].clone()
-        let .Ok(found) = try store.live(channel.thread,channel.after) else { return false }
-        let .Some(page) = found else {
+        let gone = false
+        loop {
+            let .Ok(more) = try newer(sticky,mut store,channel.thread,peer.watches[i].after,news.stamp) else { return false }
+            let page = match more {
+                .Page(p) => p
+                .Nothing => break
+                .Gone => { gone = true; break }
+                // The next visit starts over, since `seen` stays behind.
+                .Later => return true
+            }
+            if page.health.snapshot_required { return false }
+            for data in page.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
+            peer.watches[i].after = page.through
+        }
+        if gone {
             // Somebody deleted this chat. The others on this connection go on.
             if (try peer.watches.remove(i)).is_err() { return false }
             if !suppressed(peer,"thread/closed") &&
                 !send_text(c,protocol.announce(.ThreadClosed(protocol.ThreadIdParams { thread_id: channel.thread.clone() }))) { return false }
             continue
         }
-        if page.health.snapshot_required { return false }
-        for data in page.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
-        peer.watches[i].after = page.through
         let pending = sticky.with_mutex { mut clients => pending(clients,channel.thread,channel.question) }
         if pending is .Some(prompt) {
             if !send_text(c,prompt.frame) { return false }

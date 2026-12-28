@@ -148,6 +148,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.allow_from_options()
     s.recall_allowed()
     if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
+    s.pages.ease = system_ease()
     s.pages.zone = time_zone()
     s.prepare_project(if explicit { folder } else { s.launch_folder(folder) },explicit)
     s.connect_at_launch()
@@ -180,6 +181,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 .OpenUrl(url) => d.main.launch_link(url)
                 .Reveal(path) => d.main.reveal(path)
                 .ReadLook => d.main.act(.Set(.SystemLook(system_is_dark())))
+                .ReadEase => d.main.act(.Set(.SystemEase(system_ease())))
                 .ReadZone => d.main.act(.Set(.Zone(time_zone())))
                 .SaveReport => d.main.save_report()
                 .OpenLogs => d.main.open_logs()
@@ -314,13 +316,14 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
         if s.tend_draft(mut slot.session.scene) { dirty = true }
         if s.start_writing(mut slot.session.scene) { dirty = true }
+        if s.tend_keys(mut slot.session.scene) { dirty = true }
         if s.follow_choice(mut slot.session.scene) { dirty = true }
         if s.tend_rename(mut slot.session.scene) { dirty = true }
         s.beam(slot.session.scene,mut slot.sh)
         r.restore_slot(i,move slot)
     }
     if s.pace(std.sys.Clock.now()/1_000_000) { dirty = true }
-    let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || s.slides.wants_window() || s.sheet.needs_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
+    let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.is_still() || s.chrome.themed != .Some(s.dark) || s.window_stale() || s.slides.wants_window() || s.sheet.needs_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }
     let .Some(slot) = r.take_slot(i) else { return dirty }
@@ -338,9 +341,14 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         if !std.os.macos() && before is .Some((at,state)) && state == .Normal { let _ = native_shell.System.place(id,at,false) }
         dirty = true
     }
-    if s.chrome.still != s.pages.options.still {
-        s.chrome.still = s.pages.options.still
+    if s.chrome.still != s.is_still() {
+        s.chrome.still = s.is_still()
         slot.session.set_motion(if s.chrome.still { .Reduced } else { .Full })
+    }
+    if s.chrome.themed != .Some(s.dark) {
+        s.chrome.themed = .Some(s.dark)
+        let _ = slot.sh.set_theme(if s.dark { .Dark } else { .Light })
+        dirty = true
     }
     r.restore_slot(i,move slot)
     dirty
@@ -362,7 +370,7 @@ fn State.start_writing(mut s: State, mut w: ui.Scene<Msg>) -> bool {
 /// What has to happen evenly: words that stream in, and a page that moves.
 priv fn State.pace(mut s: State, ms: u64) -> bool {
     let _ = s.roll_on(ms)
-    let smooth = !s.pages.options.still
+    let smooth = !s.is_still()
     let changed = s.feed.pace(ms,smooth)
     for h in mut s.helper { if h.feed.pace(ms,smooth) { changed = true } }
     changed
@@ -491,6 +499,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .ShowPage(url) => { if !open_address(url) { s.error = "Could not open the page." }; dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
             .ReadLook => { s.act(.Set(.SystemLook(system_is_dark()))); dirty = true }
+            .ReadEase => { let ease = system_ease(); if ease != s.pages.ease { s.act(.Set(.SystemEase(ease))); dirty = true } }
             .ReadZone => { s.act(.Set(.Zone(time_zone()))); dirty = true }
             .SaveReport => { s.save_report(); dirty = true }
             .OpenLogs => { s.open_logs(); dirty = true }

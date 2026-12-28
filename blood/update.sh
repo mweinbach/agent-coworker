@@ -59,6 +59,7 @@ done
 
 config_core/embed.sh
 prompts/embed.sh
+builtin_files/embed.sh
 drawing_fonts/embed.sh
 desktop/embed.sh
 

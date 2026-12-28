@@ -1,0 +1,7 @@
+/// `builtin_files`: the skills in `skills/` and the workflows in `workflows/`, which every Cowork comes with.
+Package {
+    name: "builtin_files"
+    src: "src"
+    caps: []
+    test_caps: [.Env, .Fs]
+}

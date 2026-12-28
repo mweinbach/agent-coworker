@@ -1,0 +1,47 @@
+namespace server
+
+priv fn page_of(through: u64, frames: Vec<str>) -> Option<harness.Page> {
+    .Some(harness.Page { through, health: protocol.ReplayHealth { trusted: true, snapshot_required: false, reason: .Ok, tail_seq: through, failed_write_count: 0, dropped_event_count: 0 }, frames: frames.clone() })
+}
+
+test "clients that watch one chat share what the first one read" {
+    let tails: Vec<Tail> = []
+    // The first client reads, and a second one waits for it.
+    assert look_up(mut tails,"a",4,1).is_none()
+    assert look_up(mut tails,"a",4,1) is .Some(.Later)
+    // Another chat has nothing to do with that.
+    assert look_up(mut tails,"b",0,1).is_none()
+    note_page(mut tails,"a",4,1,page_of(6,["five","six"]))
+    let .Some(.Page(got)) = look_up(mut tails,"a",4,1) else { assert false; return }
+    assert got.through == 6 && got.frames == ["five","six"]
+    // Nobody looked past it yet.
+    assert look_up(mut tails,"a",6,1).is_none()
+    note_page(mut tails,"a",6,1,page_of(6,[]))
+    assert look_up(mut tails,"a",6,1) is .Some(.Nothing)
+    // An event may have come since.
+    assert look_up(mut tails,"a",6,2).is_none()
+    // A failed read lets the next one try.
+    note_page(mut tails,"a",6,2,.None)
+    assert look_up(mut tails,"a",6,2).is_none()
+}
+
+test "the shared events of chats stay small" {
+    let tails: Vec<Tail> = []
+    for i in 0..40 {
+        let n: u64 = i
+        assert look_up(mut tails,"long",n,1).is_none()
+        note_page(mut tails,"long",n,1,page_of(n+1,["x"]))
+    }
+    assert tails[0].pages.len() == MOST_TAIL_PAGES
+    assert look_up(mut tails,"long",39,1) is .Some(.Page(_))
+    assert look_up(mut tails,"long",2,1).is_none()
+    for i in 0..40 {
+        assert look_up(mut tails,"chat $i",0,1).is_none()
+        note_page(mut tails,"chat $i",0,1,page_of(1,["x"]))
+    }
+    assert tails.len() <= MOST_TAILS
+    let huge = std.text.join(["x" for _ in 0..300_000],"")
+    assert look_up(mut tails,"huge",0,1).is_none()
+    note_page(mut tails,"huge",0,1,page_of(1,[huge]))
+    assert look_up(mut tails,"huge",0,1).is_none()
+}

@@ -11,6 +11,8 @@ struct Stream {
     written: u64 = 0,
     terminal: Display = Display {},
     failure: str = "",
+    /// Somebody reads our output as the answer, so what the model thinks and does goes to the error output.
+    aside: bool = false,
 }
 
 fn Stream.matches(t: Stream, p: std.json.Value) -> bool {
@@ -20,8 +22,12 @@ fn Stream.matches(t: Stream, p: std.json.Value) -> bool {
     true
 }
 
+priv fn Stream.say(t: Stream, lane: str, text: str) needs { std.sys.Stdio } {
+    if t.aside && lane != "agent" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)) ?? () } else { output(text) }
+}
+
 fn Stream.newline(mut t: Stream) needs { std.sys.Stdio } {
-    if t.lane != "" { output("\n") }
+    if t.lane != "" { t.say(t.lane,"\n") }
     t.lane = ""
     t.terminal = Display {}
 }
@@ -30,7 +36,7 @@ priv fn Stream.chunk(mut t: Stream, lane: str, key: str, text: str) needs { std.
     if text == "" { return }
     if lane != t.lane || (key != "" && t.item != key) {
         t.newline()
-        if lane == "reasoning" { output("[thinking] ") }
+        if lane == "reasoning" { t.say(lane,"[thinking] ") }
         t.lane = lane.clone()
         if key != t.item { t.item = key.clone(); t.written = 0 }
     }
@@ -38,7 +44,7 @@ priv fn Stream.chunk(mut t: Stream, lane: str, key: str, text: str) needs { std.
         if text.len() > std.u64.MAX - t.written { return }
         t.written += text.len()
     }
-    output(t.terminal.feed(text))
+    t.say(lane,t.terminal.feed(text))
 }
 
 fn Stream.notice(mut t: Stream, thread: str, method: str, p: std.json.Value) needs { std.sys.Stdio } {
@@ -62,7 +68,7 @@ fn Stream.notice(mut t: Stream, thread: str, method: str, p: std.json.Value) nee
                     let name = loose.text_at(item,"toolName") ?? loose.text_at(item,"name") ?? "tool"
                     t.newline()
                     let note = loose.text_at(item,"errorText") ?? ""
-                    line("[tool] ${field(name)} -> ${field(status)}${if note == "" { "" } else { ": ${field(note)}" }}")
+                    t.say("tool","[tool] ${field(name)} -> ${field(status)}${if note == "" { "" } else { ": ${field(note)}" }}\n")
                 }
                 "agentMessage" => {
                     if method == "item/completed" {

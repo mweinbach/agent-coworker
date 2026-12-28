@@ -25,8 +25,9 @@ test "a file from outside gets a name and a form that a message takes" {
     assert kept(fit_file("shot.txt",small.view_of())).0 == "shot.png"
     assert kept(fit_file("notes.md",b"# Hi")).0 == "notes.md"
     assert kept(fit_file("main.rs",b"fn main() {}")).0 == "main.rs.txt"
-    assert kept(fit_file(".env[1]:x",b"A=1")).0 == "env 1  x.txt"
-    assert fit_file("tool",b"\x7fELF\x00\x01\xff") is .Refused(_)
+    assert kept(fit_file(".env[1]:x",b"A=1")).0 == "env(1) x.txt"
+    // What a message can't carry is copied into the project.
+    assert fit_file("tool[1]",b"\x7fELF\x00\x01\xff") is .There { name, .. } && name == "tool(1)"
     assert fit_file("fake.png",b"\x89PNG\x00\xff") is .Refused(_)
     assert free_name("a.png",["a.png","a 2.png"]) == "a 3.png"
 }
@@ -41,7 +42,7 @@ test "a picture that is too large for a message gets smaller" {
 }
 
 test "dropped files of the project stay files, folders become paths, and others are kept in memory" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, native_shell.Photos.Nothing } {
         let base = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-drop-${std.sys.Clock.wall().ns}")
         let root = std.path.join(base,"project")
         assert (try std.sys.Fs.make_dir_all(std.path.join(root,"docs"))).is_ok()
@@ -190,4 +191,42 @@ test "sending a pasted file hands its bytes to the server, and frees them after 
     s.sending_files = s.attachments.clone()
     s.took([.Held { name: "d.txt", bytes: b"last".to_vec() }])
     assert s.held.len() == 2 && s.held[0].bytes == b"next".to_vec()
+}
+
+test "a long file is copied into the project when its message goes out" {
+    provide { std.sys.Host, native_shell.Photos.Nothing } {
+        let base = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-copy-${std.sys.Clock.wall().ns}")
+        let root = std.path.join(base,"project")
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let report = std.path.join(base,"Report [final].pdf")
+        let body = std.bytes.of_str("%PDF-1.4 ${"x".repeat(client.ATTACHMENT_BYTES)}")
+        assert (try std.sys.Fs.write_atomic(report,body.view_of())).is_ok()
+        assert (try std.sys.Fs.write_atomic(std.path.join(root,"talk.mp3"),b"ID3\x00\xff\xfb")).is_ok()
+        assert (try std.sys.Fs.write_atomic(std.path.join(root,"data.zip"),b"PK\x03\x04\x00")).is_ok()
+        let s = State { root: root.clone(), active: "alpha", link: .Open, launch: "offline", generation: 3 }
+        s.take_files([report.clone(),std.path.join(root,"talk.mp3"),std.path.join(root,"data.zip")],false)
+        s.took(read_dropped(Dropped { root: root.clone(), paths: [report.clone(),std.path.join(root,"talk.mp3"),std.path.join(root,"data.zip")] }))
+        assert s.attachments.len() == 2 && s.draft_text() == "`data.zip` " && s.held_bytes(s.attachments[0]).is_none()
+        s.work.clear()
+        s.act(.Send)
+        assert s.waiting && s.work.len() == 1
+        let .CopyIn(first) = std.mem.take(mut s.work)[0].clone() else { assert false; return }
+        // An answer for a message that was stopped changes nothing.
+        s.attachment_copied(CopyIn { request: "old", ..first.clone() },"")
+        assert s.waiting && s.upload.parts.is_empty()
+        assert copy_in(first) == "" && first.to.ends_with("-Report (final).pdf")
+        s.attachment_copied(first,copy_in(first))
+        let .CopyIn(second) = std.mem.take(mut s.work)[0].clone() else { assert false; return }
+        s.attachment_copied(second,copy_in(second))
+        let .Send(frame) = s.effects[0] else { assert false; return }
+        let parts = get(get(std.json.Value.parse(frame)?,"params"),"input")
+        let .List { items } = parts else { assert false; return }
+        assert items.len() == 3 && string(items[1],"type") == "uploadedFile" && string(items[1],"mimeType") == "application/pdf"
+        assert string(items[2],"mimeType") == "audio/mpeg" && staged_copy(string(items[2],"path"),"talk.mp3")
+        assert (std.sys.Fs.read_regular_bounded(string(items[1],"path"),MAX_COPY_BYTES)?).len() == body.len()
+        // A file that is gone by then keeps the draft.
+        let gone = copy_in(CopyIn { from: std.path.join(base,"gone.pdf"), ..first.clone() })
+        assert gone.starts_with("Could not read gone.pdf")
+    }
 }

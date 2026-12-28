@@ -6,6 +6,43 @@ struct Sent {
     /// The document of a request that was written beside it.
     about: str = "",
     files: Vec<str> = [],
+    /// Where each of the files is, or nothing for a message that is on its way.
+    paths: Vec<str> = [],
+}
+
+/// What the server writes about a file below the message, for the model: where the file is. Nothing for another line, and no
+/// path for a line that only tells the model what to do. These are the words of `inputs_media.blood`, and of Rust.
+priv fn noted_path(line: str) -> Option<str> {
+    if line.starts_with("[System: For large audio, video, or PDF transcription/extraction tasks,") { return .Some("") }
+    if line.starts_with("[System: The user uploaded ") && line.ends_with("]") {
+        let from = " which has been saved to "
+        let at = line.find(from) ?? return .None
+        let rest = line[at+from.len()..].clone()
+        for next in [". The file is already attached as ",". It is larger than the 25MB "] {
+            if (try rest.find(next)) is .Ok(end) { return .Some(rest[..end].clone()) }
+        }
+        return .None
+    }
+    if !line.ends_with(" bytes)]") { return .None }
+    for kind in ["image","audio","video","document","file saved to","uploaded file"] {
+        let head = "[Attached $kind: "
+        if !line.starts_with(head) { continue }
+        let end = line.rfind(" (") ?? return .None
+        if end > head.len() { return .Some(line[head.len()..end].clone()) }
+    }
+    .None
+}
+
+priv fn names_joined(first: Vec<str>, rest: Vec<str>) -> Vec<str> {
+    let all = first.clone()
+    for one in rest { all.push(one.clone()) }
+    all
+}
+
+/// The name of a file that the server saved. It puts a random id before a name that may be there already.
+priv fn saved_name(path: str) -> str {
+    let name = std.path.file_name(std.text.replace(path,"\\","/")) ?? "File"
+    if name.len() > 37 && staged_copy("/$name",name[37..].clone()) { name[37..].clone() } else { name }
 }
 
 /// Takes the words out of what was sent. Requests about a document come in tags, and the names of files stand in the last lines.
@@ -41,6 +78,14 @@ fn sent_parts(raw: str) -> Sent {
         let end = out.text.len()
         for i in 0..end { if out.text.byte(end-1-i) == '\n' { from = end-i; break } }
         let line = out.text[from..].trim().clone()
+        if noted_path(line) is .Some(path) && out.files.len() < 64 {
+            if path != "" {
+                out.files = names_joined([shorten(saved_name(path),255)],out.files)
+                out.paths = names_joined([path],out.paths)
+            }
+            out.text = out.text[..from].trim().clone()
+            continue
+        }
         if line.starts_with("[") { line = line[1..].clone() }
         if !line.starts_with("Attached:") || out.files.len() >= 64 { break }
         let names: Vec<str> = []
@@ -48,8 +93,8 @@ fn sent_parts(raw: str) -> Sent {
             let name = name.replace("[","").replace("]","").trim().clone()
             if name != "" { names.push(shorten(name,255)) }
         }
-        for name in out.files { names.push(name.clone()) }
-        out.files = move names
+        out.paths = names_joined(["" for _n in names],out.paths)
+        out.files = names_joined(names,out.files)
         out.text = out.text[..from].trim().clone()
     }
     out

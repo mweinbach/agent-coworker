@@ -88,7 +88,7 @@ struct Row {
     label: str = "",
     text: str = "",
     details: str = "",
-    /// Where the files of a message are, while the app that sent it runs.
+    /// Where the files of a message are, in the order of [[sent_parts]].
     files: Vec<str> = [],
     /// The blocks that no later word changes, and while a reply streams, what comes after `preview_end`.
     blocks: Vec<Block> = [],
@@ -186,7 +186,7 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     if n != body.len() || m != details.len() { f.skipped = true }
     let next = Row {
         turn: turn.clone(), item: item.clone(), role, label: shorten(label, 160),
-        text: body[..n].clone(), details: details[..m].clone(), finalized: done,
+        files: if !(role is .User) { [] } else if row.files.is_empty() { sent_parts(body[..n]).paths } else { row.files.clone() }, text: body[..n].clone(), details: details[..m].clone(), finalized: done,
         version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), live: row.live.clone(), drawn_h: row.drawn_h,
     }
     if role is .Agent | .Reason {

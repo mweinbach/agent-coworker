@@ -11,6 +11,7 @@ fn State.can_steer(s: State) -> bool {
 }
 
 fn State.steer(mut s: State) {
+    if !s.attachments.is_empty() && s.running != "" { s.info = "Files can go out once this answer is done. Your message stays here until then."; return }
     if !s.can_steer() { return }
     if !s.references.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
     if s.saves_open_file() { return }

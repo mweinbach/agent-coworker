@@ -48,5 +48,7 @@ priv fn picture(source: std.json.Value, field: str) -> Option<inference.ToolResu
     let bytes = loose.text_at(source, "data")?
     let decoded = std.enc.base64_decode_vec(bytes, .Standard) catch { std.Malformed { .. } => return .None }
     if decoded.is_empty() { return .None }
-    .Some(tool_core.image(mime, bytes))
+    // One picture that a provider can't read would make every later request of the chat fail.
+    let .Some(good) = model_pictures.fit(decoded, model_pictures.MAX_BYTES) else { return .Some(.Text { text: "[image ($mime) omitted: it can't be read]" }) }
+    .Some(tool_core.image(good.mime, std.enc.base64_str(good.bytes, .Standard)))
 }

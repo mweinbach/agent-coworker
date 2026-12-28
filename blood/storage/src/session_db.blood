@@ -171,7 +171,6 @@ priv fn open_and_migrate_writer(
     let writer = open_when_free(path, true, key, busy_timeout_ms)?
     errdefer bsqlite.Database.close(move writer)
     writer.set_clock_wall_ns(std.sys.Clock.wall().ns)
-    run(mut writer, "PRAGMA busy_timeout=${busy_timeout_ms}")?
     run(mut writer, "PRAGMA journal_mode=WAL")?
     run(mut writer, "PRAGMA synchronous=NORMAL")?
     run(mut writer, "PRAGMA foreign_keys=ON")?
@@ -186,22 +185,17 @@ priv fn open_reader(path: str, key: std.crypto.SipKey, busy_timeout_ms: u64) -> 
     let reader = open_when_free(path, false, key, busy_timeout_ms)?
     errdefer bsqlite.Database.close(move reader)
     reader.set_clock_wall_ns(std.sys.Clock.wall().ns)
-    run(mut reader, "PRAGMA busy_timeout=${busy_timeout_ms}")?
     move reader
 }
 
-/// `busy_timeout` only applies once a database is open, so opening waits here.
+/// Opens the database and sets its `busy_timeout`, which can't cover either step, so this waits itself. Other connections
+/// create and remove the `-wal` and `-shm` files as they open and close, and the first statement can meet that halfway.
 fn open_when_free(path: str, writable: bool, key: std.crypto.SipKey, timeout_ms: u64) -> bsqlite.Database needs {
     std.sys.Clock, std.sys.Fs
 } fails { bsqlite.Error } {
     let started = std.sys.Clock.now()
     loop {
-        let opened = if writable {
-            try bsqlite.Database.open_rw_with_key(path, key)
-        } else {
-            try bsqlite.Database.open_with_key(path, key)
-        }
-        match move opened {
+        match move (try open_ready(path, writable, key, timeout_ms)) {
             .Ok(db) => return move db,
             .Err(e) => if !(e is .Busy) || elapsed_ms(started) >= timeout_ms { fail e },
         }
@@ -222,6 +216,19 @@ priv fn repair(path: str, sessions_dir: str, key: std.crypto.SipKey, busy_timeou
     if saved.is_some() { std.sys.Fs.rename(ready, path)? }
     for suffix in ["", "-wal", "-shm", "-journal"] { let _ = config.removed("${draft}${suffix}") }
     Repair { backup, chats: saved ?? 0 }
+}
+
+priv fn open_ready(path: str, writable: bool, key: std.crypto.SipKey, timeout_ms: u64) -> bsqlite.Database needs {
+    std.sys.Fs
+} fails { bsqlite.Error } {
+    let db = if writable {
+        bsqlite.Database.open_rw_with_key(path, key)?
+    } else {
+        bsqlite.Database.open_with_key(path, key)?
+    }
+    errdefer bsqlite.Database.close(move db)
+    run(mut db, "PRAGMA busy_timeout=${timeout_ms}")?
+    move db
 }
 
 /// Moves the database and its sidecars aside. If one can't be moved this fails, so old WAL frames

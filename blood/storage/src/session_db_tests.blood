@@ -85,3 +85,57 @@ test "an in-memory path is refused" {
         }
     }
 }
+
+priv fn open_often(root: str, times: u64) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let refused: u64 = 0
+    for _ in 0..times {
+        let opened: Option<SessionDb> = try SessionDb.open(OpenOptions { root_dir: root.clone() })
+        match move opened {
+            .Some(db) => {
+                let done: Option<()> = try db.write("test", |mut tx: bsqlite.Database| { run(mut tx, "UPDATE sessions SET title='U'")? })
+                if done.is_none() || (try count(mut db, "SELECT count(*) FROM sessions")).is_err() { refused += 1 }
+                SessionDb.close(move db)
+            }
+            .None => refused += 1,
+        }
+    }
+    refused
+}
+
+/// As a running turn does: one connection that stays open.
+priv fn write_often(root: str, times: u64) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let opened: Option<SessionDb> = try SessionDb.open(OpenOptions { root_dir: root.clone() })
+    let refused: u64 = 0
+    match move opened {
+        .Some(db) => {
+            for _ in 0..times {
+                let done: Option<()> = try db.write("test", |mut tx: bsqlite.Database| { run(mut tx, "UPDATE sessions SET title='U'")? })
+                if done.is_none() || (try count(mut db, "SELECT count(*) FROM sessions")).is_err() { refused += 1 }
+            }
+            SessionDb.close(move db)
+        }
+        .None => refused += 1,
+    }
+    refused
+}
+
+test "many connections that open and close at once don't refuse each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-crowd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        {
+            let db = SessionDb.open(OpenOptions { root_dir: root.clone() })?
+            defer SessionDb.close(move db)
+            db.write("test", |mut tx: bsqlite.Database| { add_session(mut tx, "a", .None)? })?
+        }
+        let refused = scope {
+            let a = fork { write_often(root, 120) }
+            let b = fork { open_often(root, 40) }
+            let c = fork { open_often(root, 40) }
+            let d = fork { open_often(root, 40) }
+            [a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok()]
+        }
+        assert refused == [0, 0, 0, 0]
+    }
+}

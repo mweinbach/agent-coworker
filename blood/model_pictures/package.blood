@@ -1,0 +1,11 @@
+/// `model_pictures`: gives a picture the form that every provider of models takes.
+Package {
+    name: "model_pictures"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "image" }
+    ]
+}

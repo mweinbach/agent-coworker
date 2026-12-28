@@ -1,0 +1,113 @@
+/// Forms as other programs make them.
+namespace pdf_tools
+
+/// A page of 200 by 100 points with a form. Object 5 is the page, and the given objects start at 10.
+fn form_bytes(form: str, boxes: str, objects: [str]) -> Vec<u8> {
+    let all: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << $form /DR << /Font << /Helv 3 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>",
+        "<< /Type /Pages /Kids [5 0 R] /Count 1 >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "<< >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [$boxes] >>", "<< >>", "<< >>", "<< >>",
+        // What a button shows when it is on.
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 11 >>\nstream\n0 0 5 5 re f\nendstream",
+    ]
+    for o in objects { all.push(o.clone()) }
+    let data = "%PDF-1.4\n"
+    let table = "xref\n0 ${all.len() + 1}\n0000000000 65535 f \n"
+    for i in 0..all.len() {
+        let offset = "${data.len()}"
+        for _ in offset.len()..10 { table.push("0") }
+        table.push("$offset 00000 n \n")
+        data.push("${i + 1} 0 obj\n${all[i]}\nendobj\n")
+    }
+    let start = data.len()
+    data.push("${table}trailer\n<< /Size ${all.len() + 1} /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    std.bytes.of_str(data)
+}
+
+fn form_view(move bytes: Vec<u8>) -> Viewer fails { tool_core.Error } { Viewer.open(move bytes, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))? }
+
+fn Viewer.boxes(mut v: Viewer) -> Vec<PageField> fails { tool_core.Error } {
+    let .Some(layer) = v.layer(0) else { fail tool_core.error("no layer") }
+    layer.fields.clone()
+}
+
+fn Viewer.put(mut v: Viewer, at: u64, values: [str]) needs { drawing_fonts.FontFiles } fails { tool_core.Error } {
+    let id = v.boxes()?[at].id.clone()
+    v.edit([.Fill { id, values: values.to_vec() }])?
+}
+
+const BOX: str = "/Type /Annot /Subtype /Widget /F 4"
+
+test "the boxes of a page show what they hold, and take what a person gives them" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let v = form_view(form_bytes("/Fields [10 0 R 11 0 R 12 0 R 13 0 R]", "10 0 R 11 0 R 12 0 R 14 0 R 15 0 R", [
+            "<< $BOX /FT /Tx /T (a.name) /TU (Name) /MaxLen 5 /V (Ada) /Rect [10 70 90 90] >>",
+            "<< $BOX /FT /Ch /T (city) /Ff 131072 /Opt [[(p) (Paris)] [(r) (Rome)]] /V (p) /Rect [110 70 190 90] >>",
+            "<< $BOX /FT /Btn /T (paid) /AS /Off /AP << /N << /Yes 9 0 R /Off 9 0 R >> >> /Rect [10 40 20 50] >>",
+            "<< /FT /Btn /T (day) /Ff 49152 /V /sat /Kids [14 0 R 15 0 R] >>",
+            "<< $BOX /Parent 13 0 R /AS /sat /AP << /N << /sat 9 0 R /Off 9 0 R >> >> /Rect [30 40 40 50] >>",
+            "<< $BOX /Parent 13 0 R /AS /Off /AP << /N << /sun 9 0 R /Off 9 0 R >> >> /Rect [50 40 60 50] >>",
+        ]))?
+        let was = v.boxes()?
+        assert was.len() == 5 && was[0].label == "Name" && was[0].values == ["Ada"] && was[0].limit == 5 && was[0].rect.y == 10.0
+        assert was[1].options.len() == 2 && was[1].options[1] == ("r", "Rome") && !was[2].is_on && was[3].is_on && was[3].stays_on
+        v.put(0, ["Grace"])?
+        v.put(1, ["r"])?
+        v.put(2, ["Yes"])?
+        v.put(4, ["sun"])?
+        assert (try v.put(0, ["Too long for it"])).is_err()
+        let now = v.boxes()?
+        assert now[0].values == ["Grace"] && now[1].values == ["r"] && now[2].is_on && !now[3].is_on && now[4].is_on
+        let again = form_view(v.file()?)?
+        let kept = again.boxes()?
+        assert kept[0].values == ["Grace"] && kept[1].values == ["r"] && kept[2].is_on && !kept[3].is_on && kept[4].is_on
+        v.put(2, ["Off"])?
+        assert !v.boxes()?[2].is_on
+        v.undo()?
+        v.undo()?
+        assert v.boxes()?[2].is_on && v.boxes()?[3].is_on
+    }
+}
+
+test "two fields with one name change together, and the copy for Adobe's reader goes" {
+    let d = open_pdf(form_bytes("/Fields [10 0 R 11 0 R] /XFA (old values)", "10 0 R 11 0 R", [
+        "<< $BOX /FT /Tx /T (name) /Rect [10 70 90 90] >>", "<< $BOX /FT /Tx /T (name) /Rect [10 40 90 60] >>",
+    ]))?
+    let _ = d.forms("fill", example_args(r#"{"values":{"name":"Ada"}}"#), Inputs {})?
+    let boxes = d.items(d.pages[0], "Annots").to_vec()
+    assert boxes.len() == 2
+    for id in boxes { assert d.text(id, "V") == "Ada" && d.look_code(id, "")?.contains("Tj") }
+    assert d.get(d.form(), "XFA") == 0
+}
+
+test "text with places for each character, text of other alphabets, and lists are drawn" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let v = form_view(form_bytes("/Fields [10 0 R 11 0 R 12 0 R]", "10 0 R 11 0 R 12 0 R", [
+            "<< $BOX /FT /Tx /T (code) /Ff 16777216 /MaxLen 4 /Rect [10 70 90 90] >>",
+            "<< $BOX /FT /Tx /T (name) /Rect [110 70 190 90] >>",
+            "<< $BOX /FT /Ch /T (topics) /Ff 2097152 /Opt [(One) (Two) (Three)] /Rect [10 10 90 60] >>",
+        ]))?
+        v.put(0, ["WX42"])?
+        v.put(1, ["Ада"])?
+        v.put(2, ["One", "Three"])?
+        let boxes = v.boxes()?
+        assert boxes[1].values == ["Ада"] && boxes[2].values == ["One", "Three"] && boxes[2].has_many
+        let d = open_pdf(v.file()?)?
+        let ids = d.items(d.pages[0], "Annots").to_vec()
+        // Four letters, each in the middle of a quarter.
+        assert d.look_code(ids[0], "")?.split("Tj").len() == 5
+        assert d.look_code(ids[1], "")?.contains("Do")
+    }
+}
+
+test "redaction takes values out of form fields too" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(form_bytes("/Fields [10 0 R]", "10 0 R", ["<< $BOX /FT /Tx /T (name) /V (Ada Lovelace) /DV (Ada Lovelace) /Rect [10 70 190 90] >>"]))?
+        d.draw_bare_fields()
+        assert d.items(d.pages[0], "Annots").len() == 1
+        let out = d.redact("apply", example_args(r#"{"query":"Lovelace"}"#))?
+        assert flag(field(out, "report"), "verified", false)
+        let back = open_pdf(d.write()?)?
+        for o in back.objects { assert !o.word.contains("Lovelace") }
+    }
+}

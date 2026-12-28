@@ -108,14 +108,13 @@ fn gather(ctx: tool_core.Context, name: str, op: str, a: std.json.Value) -> Inpu
     loaded
 }
 
-/// Reads the first password line through a checked handle. The current parser rejects
-/// encrypted trailers, so even an accepted password file cannot result in a decrypted save.
-fn checked_password(ctx: tool_core.Context, v: std.json.Value) needs {
+/// Reads the first line of the password file through a checked handle. Changed files stay locked the same way.
+fn checked_password(ctx: tool_core.Context, v: std.json.Value) -> Vec<u8> needs {
     std.sys.Fs, tool_core.Host, tool_files.FileSys
 } fails { tool_core.Error } {
     if args_present(v, "password") { fail tool_core.error("Do not send a password in tool arguments. Use password_file.") }
-    let .Some(path) = loose.text_at(v, "password_file") else { return }
-    if path.trim().is_empty() { return }
+    let .Some(path) = loose.text_at(v, "password_file") else { return [] }
+    if path.trim().is_empty() { return [] }
     let bytes = tool_files.read_bytes(ctx, path.trim(), 4096) catch {
         e => {
             if e.message.contains("4096") { fail tool_core.error("password_file exceeds the 4096 bytes tool limit.") }
@@ -125,6 +124,9 @@ fn checked_password(ctx: tool_core.Context, v: std.json.Value) needs {
     let secret = std.bytes.Bytes.from_vec(move bytes)
     defer secret.zeroize()
     if !std.bytes.is_valid_utf8(secret.view_of()) { fail tool_core.error("password_file must be valid UTF-8.") }
+    let line = secret.view_of()
+    for i in 0..line.len { if line[i] is '\r' | '\n' { return line[..i].to_vec() } }
+    line.to_vec()
 }
 
 fn operation_files(ctx: tool_core.Context, name: str, op: str, args: std.json.Value) -> (str, bool, bool) fails { tool_core.Error } {
@@ -214,9 +216,12 @@ fn Book.output_file(mut d: Book, ctx: tool_core.Context, source: tool_files.Snap
 }
 
 fn signed_doc(d: Book) -> bool {
-    if d.get(d.root, "Perms") != 0 { return true }
+    let rights = d.get(d.root, "Perms")
+    if d.get(rights, "DocMDP") != 0 { return true }
+    // Adobe signs forms that its free reader may save. That isn't the signature of a person, and it goes with the first change.
+    let usage = [d.get(rights, "UR"), d.get(rights, "UR3")]
     for item in 1..d.objects.len() {
-        if d.objects[item].kind != .Dict { continue }
+        if d.objects[item].kind != .Dict || included(usage, item) { continue }
         if d.tag(item,"Type") == "Sig" || (d.tag(item,"FT") == "Sig" && d.get(item,"V") > 0) { return true }
     }
     false
@@ -239,7 +244,7 @@ fn Book.apply_to(mut d: Book, ctx: tool_core.Context, name: str, op: str, v: std
     let bytes = d.write()?
     // Reparse the actual bytes. Use the same strict page-tree check as a subsequent tool
     // call, including the requested number of pages. No staging until validation succeeds.
-    let reopened = open_pdf(bytes)?
+    let reopened = open_with(bytes, d.password)?
     if reopened.pages.len() != d.pages.len() { fail tool_core.error("The changed PDF did not verify. No file written.") }
     if dry { return answer(changed(result, "dry_run", loose.flag(true)))? }
     if op == "ocr" && many(result,"recognized").is_empty() { fail tool_core.error("No pages received new OCR text.") }
@@ -256,6 +261,18 @@ fn Book.apply_to(mut d: Book, ctx: tool_core.Context, name: str, op: str, v: std
     response
 }
 
+/// Whether the author of the file lets readers do this.
+fn Book.check_operation(d: Book, name: str, op: str) fails { tool_core.Error } {
+    if name == "pdf_export" || op == "extract_attachment" { d.check_allowed(ALLOWS_COPIES, "copying its content")?; return }
+    if !modification(name,op) { return }
+    match name {
+        "pdf_annotations" => d.check_allowed(ALLOWS_NOTES, "adding or changing notes and marks")?
+        "pdf_forms" => if op == "fill" { d.check_allowed(ALLOWS_CHANGES | ALLOWS_NOTES | ALLOWS_FILLING, "filling in its form")? } else { d.check_allowed(ALLOWS_CHANGES, "changing its form")? }
+        "pdf_pages" => d.check_allowed(ALLOWS_CHANGES | ALLOWS_PAGES, "changing its pages")?
+        _ => d.check_allowed(ALLOWS_CHANGES, "changes")?
+    }
+}
+
 /// Like Rust's file backend, read outputs are tagged as untrusted. All changes, including
 /// exports and attachment extraction, go through one file boundary. Validate the op before
 /// classifying it. A read-only alias cannot select a mutating handler.
@@ -270,12 +287,13 @@ pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core
     if args_present(args, "password") { fail tool_core.error("Use password_file. Never send a password directly.") }
     if !known_operation(name,op) { fail tool_core.error("No '$op' operation for '$name'.") }
     let (dest, external, edit) = operation_files(ctx,name,op,args)?
-    checked_password(ctx,args)?
+    let password = checked_password(ctx,args)?
     let in_place = flag(args, "in_place", false) && edit && !external && !flag(args,"dry_run",false)
     let source = if in_place { tool_files.snapshot(ctx,file,INPUT_LIMIT)? } else { tool_files.read_snapshot(ctx,file,INPUT_LIMIT)? }
     if source.truncated { fail tool_core.error("PDF exceeds the 100 MiB PDF tool limit.") }
     let .Some(bytes) = source.bytes else { fail tool_core.error("File not found: $file") }
-    let d = open_pdf(bytes)?
+    let d = open_with(bytes, password)?
+    d.check_operation(name,op)?
     tool_core.check_cancelled()?
     if name == "pdf_text" { return answer(d.extract(file,args)?)? }
     if name == "pdf_render" { return d.render(file,args,ctx.supports_images)? }

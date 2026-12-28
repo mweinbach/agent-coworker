@@ -66,9 +66,8 @@ fn boxed(word: u32) -> u32 {
     out
 }
 
-/// None for a key of another length.
-pub fn AesReader.new(key: [u8]) -> Option<AesReader> {
-    if key.len != 16 && key.len != 24 && key.len != 32 { return .None }
+/// The words that the rounds of AES take, in the order of locking.
+fn round_keys(key: [u8]) -> [u32; 60] {
     let words = key.len / 4
     let rounds = words + 6
     let made: [u32; 60] = [0; 60]
@@ -84,6 +83,14 @@ pub fn AesReader.new(key: [u8]) -> Option<AesReader> {
         }
         made[i] = made[i - words] ^ last
     }
+    made
+}
+
+/// None for a key of another length.
+pub fn AesReader.new(key: [u8]) -> Option<AesReader> {
+    if key.len != 16 && key.len != 24 && key.len != 32 { return .None }
+    let rounds = key.len / 4 + 6
+    let made = round_keys(key)
     let back: [u8; 256] = [0; 256]
     for i in 0..256u64 { back[AES_BOX[i].to_u64()] = i.to_u8() }
     let mixed: [u32; 256] = [0; 256]
@@ -167,6 +174,57 @@ pub fn AesReader.unlock_chain(r: AesReader, start: [u8], mut bytes: [u8]) requir
         r.block(mut bytes, at)
         for i in 0..AES_BLOCK { bytes[at + i] = bytes[at + i] ^ before[i] }
         before = next
+        at += AES_BLOCK
+    }
+}
+
+/// AES in the direction that locks, with a key of 16, 24 or 32 bytes. For PDF files, which keep their lock when they are saved.
+pub struct AesWriter {
+    /// Four words for each round.
+    priv keys: [u32; 60]
+    priv rounds: u64
+}
+
+/// None for a key of another length.
+pub fn AesWriter.new(key: [u8]) -> Option<AesWriter> {
+    if key.len != 16 && key.len != 24 && key.len != 32 { return .None }
+    .Some(AesWriter { keys: round_keys(key), rounds: key.len / 4 + 6 })
+}
+
+/// Locks one block where it is.
+fn AesWriter.block(w: AesWriter, mut bytes: [u8], at: u64) {
+    let s: [u32; 4] = [0; 4]
+    for i in 0..4u64 { s[i] = std.bytes.load_u32_be(bytes, at + i * 4) ^ w.keys[i] }
+    for round in 1..=w.rounds {
+        let t: [u32; 4] = [0; 4]
+        for i in 0..4u64 {
+            let moved = s[i] & 0xFF000000 | s[(i + 1) & 3] & 0xFF0000 | s[(i + 2) & 3] & 0xFF00 | s[(i + 3) & 3] & 0xFF
+            let word = boxed(moved)
+            t[i] = (if round == w.rounds { word } else { mixed_column(word) }) ^ w.keys[round * 4 + i]
+        }
+        s = t
+    }
+    for i in 0..4u64 { put_word(mut bytes, at + i * 4, s[i]) }
+}
+
+fn mixed_column(word: u32) -> u32 {
+    let b: [u8; 4] = [0; 4]
+    put_word(mut b[..], 0, word)
+    let all = b[0] ^ b[1] ^ b[2] ^ b[3]
+    let out: u32 = 0
+    for i in 0..4u64 { out = out << 8 | (b[i] ^ all ^ doubled(b[i] ^ b[(i + 1) & 3])).to_u32() }
+    out
+}
+
+/// Locks whole blocks that are chained (CBC). `start` has 16 bytes. Bytes behind the last whole one stay.
+pub fn AesWriter.lock_chain(w: AesWriter, start: [u8], mut bytes: [u8]) requires start.len >= 16 {
+    let before: [u8; 16] = [0; 16]
+    for i in 0..AES_BLOCK { before[i] = start[i] }
+    let at: u64 = 0
+    while bytes.len - at >= AES_BLOCK {
+        for i in 0..AES_BLOCK { bytes[at + i] = bytes[at + i] ^ before[i] }
+        w.block(mut bytes, at)
+        for i in 0..AES_BLOCK { before[i] = bytes[at + i] }
         at += AES_BLOCK
     }
 }

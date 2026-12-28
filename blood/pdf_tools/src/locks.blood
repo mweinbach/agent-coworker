@@ -1,0 +1,241 @@
+/// The locks of PDFs. Many files are locked only to say what readers should allow, and open without a password. They stay
+/// locked the same way when they are saved.
+namespace pdf_tools
+
+pub const NEEDS_PASSWORD: str = "This PDF is locked with a password."
+pub const WRONG_PDF_PASSWORD: str = "The password doesn't fit this PDF."
+
+@derive(Copy, Eq)
+enum Cipher { Open, Rc4, Aes }
+
+struct Lock {
+    key: Vec<u8>,
+    strings: Cipher,
+    streams: Cipher,
+    /// Whether the key is used as it is, and not made anew for every object.
+    is_long: bool = false,
+    shows_metadata: bool = false,
+    /// What readers should allow, one bit each. The password of the owner allows everything.
+    allowed: u64 = 0xffffffff,
+    /// Where the numbers about the lock and those of the file are.
+    record: u64 = 0,
+    ids: u64 = 0,
+}
+
+/// What a change in the window fails with when the author of the file doesn't allow it.
+pub const RESTRICTED: str = "The author of this PDF doesn't allow this change."
+
+const ALLOWS_CHANGES: u64 = 8
+const ALLOWS_COPIES: u64 = 16
+const ALLOWS_NOTES: u64 = 32
+const ALLOWS_FILLING: u64 = 256
+const ALLOWS_PAGES: u64 = 1024
+
+const PAD: [u8; 32] = [
+    0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08,
+    0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a,
+]
+
+fn padded(password: [u8]) -> Vec<u8> {
+    let out = password[..std.num.min(password.len, 32)].to_vec()
+    for i in 0..32 - out.len() { out.push(PAD[i]) }
+    out
+}
+
+fn with_rc4(key: [u8], bytes: [u8]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    if key.len > 0 {
+        let c = office_locks.Rc4.new(key)
+        c.apply(mut out)
+    }
+    out
+}
+
+/// The key of an object.
+fn Lock.key_for(k: Lock, cipher: Cipher, number: u64, generation: u16) -> Vec<u8> {
+    if k.is_long { return k.key.clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(k.key)
+    b.push_u24_le((number & 0xffffff).to_u32())
+    b.push_u16_le(generation)
+    if cipher == .Aes { b.push_str("sAlT") }
+    std.crypto.md5(b.view_of())[..std.num.min(k.key.len() + 5, 16)].to_vec()
+}
+
+fn Lock.opened(k: Lock, cipher: Cipher, number: u64, generation: u16, bytes: [u8]) -> Vec<u8> {
+    if cipher == .Open { return bytes.to_vec() }
+    let key = k.key_for(cipher, number, generation)
+    if cipher == .Rc4 { return with_rc4(key, bytes) }
+    if bytes.len < 32 { return [] }
+    let .Some(aes) = office_locks.AesReader.new(key) else { return bytes.to_vec() }
+    let out = bytes[16..16 + (bytes.len - 16) / 16 * 16].to_vec()
+    aes.unlock_chain(bytes[..16], mut out)
+    let rest = out[out.len() - 1].to_u64()
+    if rest >= 1 && rest <= 16 { for _ in 0..rest { let _ = out.pop() ?? 0 } }
+    out
+}
+
+fn Lock.closed(k: Lock, cipher: Cipher, number: u64, generation: u16, bytes: [u8]) -> Vec<u8> {
+    if cipher == .Open { return bytes.to_vec() }
+    let key = k.key_for(cipher, number, generation)
+    if cipher == .Rc4 { return with_rc4(key, bytes) }
+    let .Some(aes) = office_locks.AesWriter.new(key) else { return bytes.to_vec() }
+    // The start has to differ between texts, and not to be secret.
+    let salt = std.bytes.Bytes.new()
+    salt.push_bytes(k.key)
+    salt.push_u64_le(number)
+    salt.push_bytes(bytes)
+    let start = std.crypto.md5(salt.view_of())
+    let body = bytes.to_vec()
+    let rest = 16 - body.len() % 16
+    for _ in 0..rest { body.push(rest.to_u8()) }
+    aes.lock_chain(start[..], mut body)
+    let out = start[..].to_vec()
+    out.push_bytes(body)
+    out
+}
+
+/// The cipher that a lock names for strings or streams.
+fn Book.cipher_named(d: Book, record: u64, key: str) -> Cipher fails { tool_core.Error } {
+    let name = d.tag(record, key)
+    if name.is_empty() || name == "Identity" { return .Open }
+    match d.tag(d.get(d.get(record, "CF"), name), "CFM") {
+        "V2" => .Rc4
+        "AESV2" | "AESV3" => .Aes
+        "None" => .Open
+        _ => fail tool_core.error("This PDF is locked in an unknown way.")
+    }
+}
+
+/// Looks whether the password opens the file. The empty one is what most locked files open with.
+fn Book.read_lock(d: Book, trailer: u64, password: [u8]) -> Lock fails { tool_core.Error } {
+    let record = d.get(trailer, "Encrypt")
+    if d.tag(record, "Filter") != "Standard" { fail tool_core.error("This PDF is locked with a certificate or by another program, which isn't supported.") }
+    let version = d.dim(record, "V")
+    let revision = d.dim(record, "R")
+    let ids = d.get(trailer, "ID")
+    let first = d.items(trailer, "ID")
+    let id = if first.len > 0 { d.objects[first[0]].bytes.clone() } else { [] }
+    let owner = d.objects[d.get(record, "O")].bytes.clone()
+    let user = d.objects[d.get(record, "U")].bytes.clone()
+    let allowed = d.at(record, "P", -1.0)
+    let bits = (allowed.to_i64() & 0xffffffff).to_u64()
+    let shows_metadata = d.objects[d.get(record, "EncryptMetadata")].word == "false"
+    let lock = Lock { key: [], strings: .Rc4, streams: .Rc4, allowed: bits, record, ids, shows_metadata }
+    if version >= 4 {
+        lock.strings = d.cipher_named(record, "StrF")?
+        lock.streams = d.cipher_named(record, "StmF")?
+    }
+    if version == 0 || version == 3 || version > 5 || owner.len() < 32 || user.len() < 32 { fail tool_core.error("This PDF is locked in an unknown way.") }
+    if version == 5 {
+        lock.is_long = true
+        return d.long_lock(move lock, password, owner, user)?
+    }
+    let size = if version == 1 { 5u64 } else if version == 4 { 16 } else { std.num.clamp(std.num.max(d.dim(record, "Length"), 40) / 8, 5, 16) }
+    let about = KeyParts { size, revision, bits, owner: owner[..32].to_vec(), user, id }
+    for as_owner in [false, true] {
+        let key = about.key(if as_owner { about.user_password(password) } else { password.to_vec() }, lock)
+        if !about.fits(key) { continue }
+        if as_owner && password.len > 0 { lock.allowed = 0xffffffff }
+        lock.key = move key
+        return lock
+    }
+    // Sometimes only the attached files are locked.
+    if password.len == 0 && lock.strings == .Open && lock.streams == .Open { return lock }
+    fail tool_core.error(if password.len == 0 { NEEDS_PASSWORD } else { WRONG_PDF_PASSWORD })
+}
+
+struct KeyParts { size: u64, revision: u64, bits: u64, owner: Vec<u8>, user: Vec<u8>, id: Vec<u8> }
+
+fn KeyParts.key(k: KeyParts, password: [u8], lock: Lock) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(padded(password))
+    b.push_bytes(k.owner)
+    b.push_u32_le(k.bits.to_u32())
+    b.push_bytes(k.id)
+    if k.revision >= 4 && lock.shows_metadata { b.push_u32_le(0xffffffff) }
+    let sum = std.crypto.md5(b.view_of())
+    if k.revision >= 3 { for _ in 0..50 { sum = std.crypto.md5(sum[..k.size]) } }
+    sum[..k.size].to_vec()
+}
+
+fn KeyParts.fits(k: KeyParts, key: [u8]) -> bool {
+    if k.revision < 3 { return with_rc4(key, PAD) == k.user[..32].to_vec() }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(PAD)
+    b.push_bytes(k.id)
+    let sum = std.crypto.md5(b.view_of())[..].to_vec()
+    for i in 0..20u8 { sum = with_rc4([c ^ i for c in key], sum) }
+    sum == k.user[..16].to_vec()
+}
+
+/// The password of the user, which the one of the owner opens.
+fn KeyParts.user_password(k: KeyParts, password: [u8]) -> Vec<u8> {
+    let sum = std.crypto.md5(padded(password))
+    if k.revision >= 3 { for _ in 0..50 { sum = std.crypto.md5(sum[..]) } }
+    let key = sum[..k.size].to_vec()
+    if k.revision < 3 { return with_rc4(key, k.owner) }
+    let out = k.owner.clone()
+    for i in 0..20u8 { out = with_rc4([c ^ (19 - i) for c in key], out) }
+    out
+}
+
+/// The way since PDF 2.0. The file holds its key twice, once for each password.
+fn Book.long_lock(d: Book, move lock: Lock, password: [u8], owner: [u8], user: [u8]) -> Lock fails { tool_core.Error } {
+    let revision = d.dim(lock.record, "R")
+    let secret = password[..std.num.min(password.len, 127)]
+    if owner.len < 48 || user.len < 48 { fail tool_core.error("This PDF is locked in an unknown way.") }
+    for as_owner in [false, true] {
+        let own = if as_owner { owner } else { user }
+        let extra: [u8] = if as_owner { user[..48] } else { user[..0] }
+        if long_sum(revision, secret, own[32..40], extra) != own[..32].to_vec() { continue }
+        let bytes = d.objects[d.get(lock.record, if as_owner { "OE" } else { "UE" })].bytes.clone()
+        let .Some(aes) = office_locks.AesReader.new(long_sum(revision, secret, own[40..48], extra)) else { break }
+        if bytes.len() < 32 { break }
+        let zero: [u8; 16] = [0; 16]
+        aes.unlock_chain(zero[..], mut bytes)
+        lock.key = bytes[..32].to_vec()
+        if as_owner { lock.allowed = 0xffffffff }
+        return lock
+    }
+    // Sometimes only the attached files are locked.
+    if password.len == 0 && lock.strings == .Open && lock.streams == .Open { return lock }
+    fail tool_core.error(if password.len == 0 { NEEDS_PASSWORD } else { WRONG_PDF_PASSWORD })
+}
+
+fn long_sum(revision: u64, password: [u8], salt: [u8], extra: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(password)
+    b.push_bytes(salt)
+    b.push_bytes(extra)
+    let sum = std.crypto.sha256(b.view_of())[..].to_vec()
+    if revision < 6 { return sum }
+    let round: u64 = 0
+    while true {
+        let one = std.bytes.Bytes.new()
+        one.push_bytes(password)
+        one.push_bytes(sum)
+        one.push_bytes(extra)
+        let all: Vec<u8> = Vec.with_capacity(one.len() * 64)
+        for _ in 0..64 { all.push_bytes(one.view_of()) }
+        let .Some(aes) = office_locks.AesWriter.new(sum[..16]) else { break }
+        aes.lock_chain(sum[16..32], mut all)
+        let which: u64 = 0
+        for c in all[..16] { which += c.to_u64() }
+        sum = match which % 3 {
+            0 => std.crypto.sha256(all)[..].to_vec()
+            1 => std.crypto.sha384(all)[..].to_vec()
+            _ => std.crypto.sha512(all)[..].to_vec()
+        }
+        round += 1
+        if round >= 64 && all[all.len() - 1].to_u64() <= round - 32 { break }
+    }
+    sum[..32].to_vec()
+}
+
+/// Fails when the lock of a file says that readers shouldn't allow a kind of change.
+fn Book.check_allowed(d: Book, any_of: u64, what: str) fails { tool_core.Error } {
+    if d.lock is .Some(lock) && lock.allowed & any_of == 0 {
+        fail tool_core.error("The author of this PDF doesn't allow $what. The owner password lifts that: put it in a file and pass password_file. A person can also open the PDF in Cowork, make the change there and choose Edit anyway.")
+    }
+}

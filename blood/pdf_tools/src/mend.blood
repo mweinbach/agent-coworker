@@ -1,0 +1,468 @@
+/// Reads PDFs that are damaged or locked. The strict reader looks up objects in the table at the end of a file. When that
+/// fails, this one goes through the whole file, notes where every object starts, and counts the last one with a number.
+/// What can't be read becomes an empty value, as in other readers, as long as there are pages in the end.
+namespace pdf_tools
+
+/// Where an object starts. In a pack of objects, `at` counts in the unpacked bytes.
+@derive(Copy)
+struct Place { at: u64, generation: u16 = 0, pack: u64 = 0 }
+
+/// What is told by a dictionary at the start of an object, before the object is read.
+struct Outline { kind: str = "", length: u64 = 0, length_of: u64 = 0, has_root: bool = false, end: u64 = 0 }
+
+struct Mender {
+    places: std.BTreeMap<u64, Place> = std.BTreeMap.new<u64, Place>(),
+    /// The packs of objects, by number and place, and what was at the numbers at their place.
+    packs: Vec<(u64, u64)> = [],
+    trailers: Vec<u64> = [],
+    /// Objects that are only a number. The lengths of streams are often such ones.
+    counts: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>(),
+    opened: std.BTreeMap<u64, Vec<u8>> = std.BTreeMap.new<u64, Vec<u8>>(),
+    pending: Vec<u64> = [],
+    /// How deep the values are that are read now.
+    depth: u64 = 0,
+}
+
+/// What a value belongs to. Locked strings need the numbers of their object.
+@derive(Copy)
+struct Owner { number: u64 = 0, generation: u16 = 0, locked: bool = false }
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn has_word(data: [u8], at: u64, word: str) -> bool {
+    at + word.len() <= data.len && data[at..at + word.len()] == std.bytes.of_str(word)
+}
+
+/// A whole number without a sign, or none and `i` stays.
+fn read_count(data: [u8], mut i: u64) -> Option<u64> {
+    let at = i
+    let n: u64 = 0
+    while at < data.len && digit(data[at]) && at - i < 11 { n = n * 10 + (data[at] - '0').to_u64(); at += 1 }
+    if at == i || at < data.len && !delimiter(data[at]) && data[at] != 'R' { return .None }
+    i = at
+    .Some(n)
+}
+
+/// The number and generation in front of `obj`, and where they start.
+fn head_before(data: [u8], obj: u64) -> Option<(u64, u16)> {
+    let i = obj
+    let parts: [u64; 2] = [0; 2]
+    for part in 0..2u64 {
+        let end = i
+        while i > 0 && white(data[i - 1]) { i -= 1 }
+        // The word can follow its number at once in odd files.
+        if i == end && part == 1 { return .None }
+        let last = i
+        while i > 0 && digit(data[i - 1]) && last - i < 10 { i -= 1 }
+        if i == last { return .None }
+        let at = i
+        parts[part] = read_count(data[..last], mut at)?
+    }
+    if parts[1] == 0 || parts[1] > 2000000 { return .None }
+    .Some((parts[1], std.num.min(parts[0], 65535).to_u16()))
+}
+
+/// Skips one value. Gives up at the end of the object.
+fn skip_value(data: [u8], mut i: u64) {
+    let depth: u64 = 0
+    while i < data.len {
+        skip_space(data, mut i)
+        if i >= data.len || has_word(data, i, "endobj") { return }
+        let item = read_arg(data, mut i) catch { tool_core.Error { .. } => { i += 1; continue } }
+        if item.kind == .Left { depth += 1 }
+        if item.kind == .Right { depth -= if depth > 0 { 1 } else { 0 } }
+        if depth == 0 { return }
+    }
+}
+
+fn outline_at(data: [u8], from: u64) -> Outline {
+    let o = Outline { end: from }
+    let i = from
+    skip_space(data, mut i)
+    if !has_word(data, i, "<<") { return o }
+    i += 2
+    while i < data.len {
+        skip_space(data, mut i)
+        if i >= data.len || has_word(data, i, "endobj") { return o }
+        if data[i] == '>' { i += if has_word(data, i, ">>") { 2 } else { 1 }; break }
+        if data[i] != '/' { skip_value(data, mut i); continue }
+        let key = read_arg(data, mut i) catch { tool_core.Error { .. } => { i += 1; continue } }
+        skip_space(data, mut i)
+        if i >= data.len { return o }
+        let value = i
+        match key.word {
+            "Type" => if data[i] == '/' {
+                let kind = read_arg(data, mut value) catch { tool_core.Error { .. } => { i += 1; continue } }
+                o.kind = move kind.word
+            }
+            "Root" => o.has_root = true
+            "Length" => if read_count(data, mut value) is .Some(n) {
+                o.length = n
+                skip_space(data, mut value)
+                if read_count(data, mut value) is .Some(_) { o.length_of = n }
+            }
+            _ => {}
+        }
+        skip_value(data, mut i)
+        // The generation and the R of a reference.
+        skip_space(data, mut i)
+        let more = i
+        if read_count(data, mut more) is .Some(_) {
+            skip_space(data, mut more)
+            if more < data.len && data[more] == 'R' { i = more + 1 }
+        }
+    }
+    o.end = i
+    o
+}
+
+/// The bytes of a stream whose word starts at `at`: from, to, and where the reading goes on.
+fn stream_span(data: [u8], at: u64, length: Option<u64>) -> (u64, u64, u64) {
+    let from = at + 6
+    if from < data.len && data[from] == '\r' { from += 1 }
+    if from < data.len && data[from] == '\n' { from += 1 }
+    if length is .Some(n) && n <= data.len - from {
+        let end = from + n
+        let next = end
+        while next < data.len && white(data[next]) { next += 1 }
+        if has_word(data, next, "endstream") || has_word(data, next, "endobj") { return (from, end, next) }
+    }
+    let next = std.bytes.find(data, from, data.len, b"endstream")
+    let end = next
+    if end > from && data[end - 1] == '\n' { end -= 1 }
+    if end > from && data[end - 1] == '\r' { end -= 1 }
+    (from, end, next)
+}
+
+fn Mender.length_of(r: Mender, o: Outline) -> Option<u64> { if o.length_of != 0 { r.counts.get_cloned(o.length_of) } else { .Some(o.length) } }
+
+/// Notes every object of the file.
+fn Mender.look(mut r: Mender, data: [u8]) fails { tool_core.Error } {
+    let i: u64 = 0
+    while true {
+        i = std.bytes.find(data, i, data.len, b"obj")
+        if i >= data.len { break }
+        if head_before(data, i) is .Some((number, _)) {
+            let at = i + 3
+            skip_space(data, mut at)
+            if read_count(data, mut at) is .Some(n) {
+                skip_space(data, mut at)
+                if has_word(data, at, "endobj") { r.counts.insert(number, n) }
+            }
+        }
+        i += 3
+    }
+    i = 0
+    while i < data.len {
+        let c = data[i]
+        if c == 't' && has_word(data, i, "trailer") {
+            i += 7
+            if outline_at(data, i).has_root { r.trailers.push(i) }
+            continue
+        }
+        if c != 'o' || !has_word(data, i, "obj") { i += 1; continue }
+        let head = head_before(data, i)
+        i += 3
+        let .Some((number, generation)) = head else { continue }
+        if r.places.len() >= OBJECT_LIMIT { fail tool_core.error(TOO_BIG) }
+        let at = i
+        r.places.insert(number, Place { at, generation })
+        let o = outline_at(data, i)
+        if o.end == i { continue }
+        let next = o.end
+        skip_space(data, mut next)
+        i = o.end
+        if o.kind == "XRef" && o.has_root { r.trailers.push(at) }
+        if has_word(data, next, "stream") {
+            if o.kind == "ObjStm" { r.packs.push((number, at)) }
+            i = stream_span(data, next, r.length_of(o)).2
+        }
+    }
+}
+
+fn Mender.reserve(mut r: Mender, mut d: Book, number: u64) -> u64 {
+    if d.refs.get_cloned(number) is .Some(slot) { return slot }
+    let .Some(place) = r.places.get_cloned(number) else { return 0 }
+    let slot = d.add(Object { number, generation: place.generation })
+    d.refs.insert(number, slot)
+    d.next_num = std.num.max(d.next_num, number + 1)
+    r.pending.push(number)
+    slot
+}
+
+/// A value, or slot 0 for what isn't one.
+fn Mender.value(mut r: Mender, data: [u8], mut i: u64, mut d: Book, owner: Owner) -> u64 fails { tool_core.Error } {
+    let node = r.node(data, mut i, mut d, owner)?
+    match move node { .Made(o) => d.add(move o), .Known(slot) => slot }
+}
+
+enum Node { Made(Object), Known(u64) }
+
+fn Mender.node(mut r: Mender, data: [u8], mut i: u64, mut d: Book, owner: Owner) -> Node fails { tool_core.Error } {
+    if d.objects.len() >= OBJECT_LIMIT || d.load_bytes > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+    skip_space(data, mut i)
+    if i >= data.len { return .Known(0) }
+    let first = data[i]
+    if digit(first) {
+        let at = i
+        if read_count(data, mut at) is .Some(number) {
+            skip_space(data, mut at)
+            if read_count(data, mut at) is .Some(_) {
+                skip_space(data, mut at)
+                if at < data.len && data[at] == 'R' && (at + 1 == data.len || delimiter(data[at + 1])) {
+                    i = at + 1
+                    return .Known(r.reserve(mut d, number))
+                }
+            }
+        }
+    }
+    if r.depth > 48 { fail tool_core.error(TOO_BIG) }
+    if has_word(data, i, "<<") {
+        r.depth += 1
+        let o = r.dictionary(data, mut i, mut d, owner)?
+        r.depth -= 1
+        return .Made(move o)
+    }
+    let item = read_arg(data, mut i) catch { tool_core.Error { .. } => { i += 1; return .Known(0) } }
+    match item.kind {
+        .Name => .Made(Object { kind: .Name, word: move item.word })
+        .Number => .Made(Object { kind: .Token, word: number_word(data[item.start..item.end], item.number) })
+        .Word => if one_of(item.word, ["true", "false"]) { .Made(Object { kind: .Token, word: move item.word }) } else { .Known(0) }
+        .Bytes => {
+            let bytes = std.mem.take(mut item.bytes)
+            d.load_bytes += bytes.len()
+            if owner.locked && d.lock is .Some(lock) { bytes = lock.opened(lock.strings, owner.number, owner.generation, bytes) }
+            .Made(Object { kind: .String, bytes })
+        }
+        .Right => .Known(0)
+        .Left => {
+            r.depth += 1
+            let values: Vec<u64> = []
+            while true {
+                skip_space(data, mut i)
+                if i >= data.len || has_word(data, i, "endobj") { break }
+                if data[i] == ']' { i += 1; break }
+                if data[i] == '>' { break }
+                values.push(r.value(data, mut i, mut d, owner)?)
+            }
+            r.depth -= 1
+            .Made(Object { kind: .Array, values })
+        }
+    }
+}
+
+/// A number as it is in the file, when others can read it too.
+fn number_word(raw: [u8], n: f64) -> str {
+    let word = std.text.from_utf8_slice(raw) ?? ""
+    let i: u64 = 0
+    if read_count(raw, mut i) is .Some(_) && i == raw.len { word } else { decimal(n) }
+}
+
+fn Mender.dictionary(mut r: Mender, data: [u8], mut i: u64, mut d: Book, owner: Owner) -> Object fails { tool_core.Error } {
+    i += 2
+    let o = Object { kind: .Dict }
+    while true {
+        skip_space(data, mut i)
+        if i >= data.len || has_word(data, i, "endobj") { break }
+        if data[i] == '>' { i += if has_word(data, i, ">>") { 2 } else { 1 }; break }
+        if data[i] != '/' {
+            // Something without a name, or a dictionary that was never closed.
+            if has_word(data, i, "stream") { break }
+            let _ = r.value(data, mut i, mut d, owner)?
+            continue
+        }
+        let key = read_arg(data, mut i) catch { tool_core.Error { .. } => { i += 1; continue } }
+        skip_space(data, mut i)
+        if i < data.len && data[i] == '>' { continue }
+        let value = r.value(data, mut i, mut d, owner)?
+        // As in the other readers, the last one of two counts.
+        if value != 0 { o.entries.insert(move key.word, value) }
+    }
+    o
+}
+
+/// An object with its stream.
+fn Mender.whole(mut r: Mender, data: [u8], at: u64, mut d: Book, owner: Owner) -> Node fails { tool_core.Error } {
+    let i = at
+    let o = match r.node(data, mut i, mut d, owner)? { .Made(o) => move o, .Known(slot) => return .Known(slot) }
+    if o.kind != .Dict { return .Made(move o) }
+    skip_space(data, mut i)
+    if !has_word(data, i, "stream") { return .Made(move o) }
+    let about = outline_at(data, at)
+    let (from, to, _) = stream_span(data, i, r.length_of(about))
+    d.load_bytes += to - from
+    if d.load_bytes > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+    let bytes = data[from..to].to_vec()
+    if owner.locked && d.lock is .Some(lock) && about.kind != "XRef" && !(about.kind == "Metadata" && lock.shows_metadata) && !d.has_own_lock(o) {
+        bytes = lock.opened(lock.streams, owner.number, owner.generation, bytes)
+    }
+    .Made(Object { kind: .Stream, bytes, ..move o })
+}
+
+/// Whether a stream names a lock of its own, of which only the one that locks nothing is in use.
+fn Book.has_own_lock(d: Book, o: Object) -> bool {
+    let filter = o.entries.get_cloned("Filter") ?? 0
+    let first = if d.objects[filter].kind == .Array && !d.objects[filter].values.is_empty() { d.objects[filter].values[0] } else { filter }
+    d.name_of(first) == "Crypt"
+}
+
+/// Notes what is in the packs. An object counts when nothing with its number comes later in the file.
+fn Mender.unpack(mut r: Mender, data: [u8], mut d: Book) fails { tool_core.Error } {
+    for (number, at) in r.packs.clone() {
+        let owner = Owner { number, generation: (r.places.get_cloned(number) ?? Place { at }).generation, locked: true }
+        let o = match r.whole(data, at, mut d, owner)? { .Made(o) => move o, .Known(_) => continue }
+        let slot = d.add(move o)
+        d.decoded = 0
+        let bytes = d.unpack(slot) catch { tool_core.Error { .. } => continue }
+        d.decoded = 0
+        let first = d.dim(slot, "First")
+        let i: u64 = 0
+        for _ in 0..d.dim(slot, "N") {
+            skip_space(bytes, mut i)
+            let .Some(own) = read_count(bytes, mut i) else { break }
+            skip_space(bytes, mut i)
+            let .Some(offset) = read_count(bytes, mut i) else { break }
+            if own == 0 || own > 2000000 || first + offset >= bytes.len() { continue }
+            if r.places.len() >= OBJECT_LIMIT { fail tool_core.error(TOO_BIG) }
+            if r.places.get_cloned(own) is .Some(known) {
+                let known_at = if known.pack == 0 { known.at } else { (r.places.get_cloned(known.pack) ?? known).at }
+                if known_at > at { continue }
+            }
+            r.places.insert(own, Place { at: first + offset, pack: number })
+        }
+        r.opened.insert(number, move bytes)
+    }
+}
+
+/// Reads all that was asked for, and what that asks for.
+fn Mender.finish(mut r: Mender, data: [u8], mut d: Book) fails { tool_core.Error } {
+    while !r.pending.is_empty() {
+        let number = r.pending.pop() ?? 0
+        let place = r.places.get_cloned(number) ?? Place { at: 0 }
+        let .Some(slot) = d.refs.get_cloned(number) else { continue }
+        r.depth = 0
+        let node = if place.pack != 0 {
+            let pack = r.opened.remove(place.pack) ?? []
+            let i = place.at
+            let node = try r.node(pack, mut i, mut d, Owner {})
+            r.opened.insert(place.pack, move pack)
+            node?
+        } else {
+            r.whole(data, place.at, mut d, Owner { number, generation: place.generation, locked: true })?
+        }
+        let o = match move node { .Made(o) => move o, .Known(other) => d.objects[other].clone() }
+        o.number = number
+        o.generation = place.generation
+        d.objects[slot] = move o
+    }
+}
+
+/// Reads the numbers about the lock, which are not locked themselves, before everything else.
+fn Mender.finish_lock(mut r: Mender, data: [u8], mut d: Book, trailer: u64) fails { tool_core.Error } {
+    let later = std.mem.take(mut r.pending)
+    let own = [d.objects[d.get(trailer, key)].number for key in ["Encrypt", "ID"]]
+    for number in own { if number != 0 { r.pending.push(number) } }
+    r.finish(data, mut d)?
+    r.pending = [n for n in later if !own.contains(n)]
+}
+
+/// The pages under a part of the tree. Only what is named as pages, or has none below and something to show, counts.
+fn Book.gather_pages(mut d: Book, top: u64) -> Vec<u64> fails { tool_core.Error } {
+    let out: Vec<u64> = []
+    let seen = std.BTreeMap.new<u64, bool>()
+    let next: Vec<(u64, u64)> = [(top, 0u64)]
+    while !next.is_empty() {
+        let (node, parent) = next.pop() ?? (0u64, 0u64)
+        if !(d.objects[node].kind == .Dict) || seen.contains(node) { continue }
+        seen.insert(node, true)
+        if parent != 0 { d.set(node, "Parent", parent) } else { d.set(node, "Parent", 0) }
+        let kids = d.items(node, "Kids").to_vec()
+        if kids.is_empty() || d.tag(node, "Type") == "Page" {
+            if d.tag(node, "Type") == "Pages" { continue }
+            d.put_name(node, "Type", "Page")
+            if out.len() >= PAGE_LIMIT { fail tool_core.error("PDF must have 1 to $PAGE_LIMIT pages.") }
+            let _ = d.indirect(node)
+            out.push(node)
+            continue
+        }
+        for i in 0..kids.len() { next.push((kids[kids.len() - 1 - i], node)) }
+    }
+    // Other programs believe what a part of the tree says about itself.
+    let counts = std.BTreeMap.new<u64, u64>()
+    for page in out {
+        let at = d.get(page, "Parent")
+        for _ in 0..1000 {
+            if at == 0 { break }
+            counts.insert(at, (counts.get_cloned(at) ?? 0) + 1)
+            at = d.get(at, "Parent")
+        }
+    }
+    for (node, _) in seen.entries_cloned() {
+        if d.tag(node, "Type") == "Page" { continue }
+        d.put_int(node, "Count", counts.get_cloned(node) ?? 0)
+        d.set(node, "Kids", d.array([k for k in d.items(node, "Kids") if seen.contains(k) && d.get(k, "Parent") == node]))
+    }
+    out
+}
+
+fn open_mended(bytes: [u8], password: [u8]) -> Book fails { tool_core.Error } {
+    let r = Mender {}
+    r.look(bytes)?
+    let d = Book { revision: revision_of(bytes) }
+    // The newest trailer comes last. A lock counts for the whole file.
+    let trailers: Vec<u64> = []
+    for i in 0..r.trailers.len() {
+        let at = r.trailers[r.trailers.len() - 1 - i]
+        r.depth = 0
+        trailers.push(r.value(bytes, mut at, mut d, Owner {})?)
+    }
+    for t in trailers {
+        if d.get(t, "Encrypt") == 0 { continue }
+        r.finish_lock(bytes, mut d, t)?
+        d.lock = .Some(d.read_lock(t, password)?)
+        d.password = password.to_vec()
+        break
+    }
+    r.unpack(bytes, mut d)?
+    r.finish(bytes, mut d)?
+    let pages: Vec<u64> = []
+    for t in trailers {
+        // What was only in a pack couldn't be found before.
+        let at = d.get(t, "Root")
+        if at == 0 || d.objects[at].kind != .Dict || d.get(at, "Pages") == 0 { continue }
+        d.root = at
+        d.info = d.get(t, "Info")
+        if d.objects[d.info].kind != .Dict { d.info = 0 }
+        pages = d.gather_pages(d.get(at, "Pages"))?
+        if !pages.is_empty() { break }
+    }
+    if pages.is_empty() { pages = r.search_pages(bytes, mut d)? }
+    if pages.is_empty() { fail tool_core.error("No pages found in this PDF.") }
+    d.pages = move pages
+    if d.root == 0 {
+        let root = d.link()
+        d.put_name(root, "Type", "Catalog")
+        d.root = root
+        d.arrange(d.pages.clone())?
+    }
+    let _ = d.indirect(d.root)
+    if d.info != 0 { let _ = d.indirect(d.info) }
+    d
+}
+
+/// Every object is read to find the catalog or at least the pages, when nothing leads there.
+fn Mender.search_pages(mut r: Mender, data: [u8], mut d: Book) -> Vec<u64> fails { tool_core.Error } {
+    for (number, _) in r.places.entries_cloned() { let _ = r.reserve(mut d, number) }
+    r.finish(data, mut d)?
+    let loose_pages: Vec<u64> = []
+    for (_, slot) in d.refs.entries_cloned() {
+        if d.objects[slot].kind != .Dict { continue }
+        if d.tag(slot, "Type") == "Catalog" {
+            let pages = d.gather_pages(d.get(slot, "Pages"))?
+            if !pages.is_empty() { d.root = slot; return pages }
+        }
+        if d.tag(slot, "Type") == "Page" && loose_pages.len() < PAGE_LIMIT { loose_pages.push(slot) }
+    }
+    d.root = 0
+    loose_pages
+}

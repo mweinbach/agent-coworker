@@ -64,7 +64,7 @@ test "literal, hex and ToUnicode ranges are bounded" {
     let at: u64 = 0
     let op = read_arg(data, mut at)?
     assert op.kind == .Bytes
-    let font = Typeface {}
+    let font = Typeface { composite: true, step: 2 }
     font.read_map(b"1 beginbfrange\n<0010><0013><0041>\nendbfrange")?
     let b = std.bytes.Bytes.new()
     let advance = 0.0
@@ -202,7 +202,7 @@ test "content offsets change only the selected show operator and bitmap" {
     }
 }
 
-test "redact writes a new revision, verifies after decoding and refuses hidden remnants" {
+test "redact takes the match out of a page and keeps the rest" {
     provide { tool_core.NoHost } {
         let d = open_pdf(sample_pdf("Private 4589")?)?
         let a = example_args(r#"{"query":"Private"}"#)
@@ -214,12 +214,13 @@ test "redact writes a new revision, verifies after decoding and refuses hidden r
         let bytes = d.write()?
         assert !std.text.from_utf8_lossy(bytes).contains("Private")
         let proof = open_pdf(bytes)?
-        assert proof.page_text(proof.pages[0])?.is_empty()
-        assert (try check_redacted(sample_pdf("Private 4589")?, ["Private 4589"], Areas {}, a)).is_err()
+        assert proof.page_text(proof.pages[0])?.trim() == "4589"
+        let c = Cleanup { judge: Judge {}, keeps_hidden: false }
+        assert (try proof.check_redacted(sample_pdf("Private 4589")?, Areas {}, a, mut c)).is_err()
         assert (try proof.redact("apply", a)).is_err()
         let d2 = open_pdf(sample_pdf("Private 4589")?)?
         let hidden = changed(a, "keep_hidden", loose.flag(true))
-        assert (try d2.redact("apply", hidden)).is_err()
+        assert flag(field(d2.redact("apply", hidden)?, "report"), "verified", false)
     }
 }
 

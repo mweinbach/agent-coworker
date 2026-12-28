@@ -1,0 +1,406 @@
+/// Filling in a form by hand. One field at a time has the keyboard: a text is typed over its place on the page, buttons change
+/// with a press or Space, and choices open a menu. What was typed goes into the document when its field is left.
+namespace desktop
+
+/// The field with the keyboard. `was` is the text that the document has for it.
+struct PdfEntry { page: u64, field: pdf_tools.PageField, pane: EditPane, was: str }
+
+/// A text that was just typed. It shows until the page is drawn with it.
+struct PdfTyped { page: u64, field: pdf_tools.PageField, text: str }
+
+/// The way to a field on a page whose fields aren't known yet.
+@derive(Copy)
+struct PdfSeek { page: u64, forward: bool }
+
+/// What is under the pointer.
+@derive(Copy,Eq)
+enum PdfOver { Nothing, Link, Text }
+
+fn has_text(k: pdf_tools.FieldKind) -> bool { k is .Text | .LongText | .Secret }
+fn has_choices(k: pdf_tools.FieldKind) -> bool { k is .Combo | .List }
+fn can_fill(f: pdf_tools.PageField) -> bool { !f.is_locked && !(f.kind is .Button | .Signature) }
+/// Whether a text goes into this field. Some menus take other words too.
+fn takes_text(f: pdf_tools.PageField) -> bool { has_text(f.kind) || f.is_free }
+
+fn shown_value(f: pdf_tools.PageField) -> str {
+    if f.values.is_empty() { return "" }
+    for (value,name) in f.options { if value == f.values[0] { return name.clone() } }
+    f.values[0].clone()
+}
+
+const PDF_SIGNED: str = "This PDF is digitally signed. Changing it would break its signatures."
+const PDF_CALCULATES: str = "This form works out some of its fields with scripts, which Cowork doesn't run. Check totals and fill them in yourself."
+
+/// The field at a place of the pane, and its page.
+fn PdfDoc.field_at(d: PdfDoc, x: f32, y: f32) -> Option<(u64,pdf_tools.PageField)> {
+    if d.tops.is_empty() { return .None }
+    let (page,px,py) = d.place(x,y)
+    let .Some(layer) = d.layer_of(page) else { return .None }
+    // The last one is on top.
+    for i in 0..layer.fields.len() {
+        let f: view pdf_tools.PageField = layer.fields[layer.fields.len()-1-i]
+        let r = f.rect
+        if px >= r.x && py >= r.y && px <= r.x+r.w && py <= r.y+r.h { return .Some((page,f.to_owned())) }
+    }
+    .None
+}
+
+fn PdfDoc.over(d: PdfDoc, x: f32, y: f32) -> PdfOver {
+    if !d.is_noting && d.field_at(x,y) is .Some((_,f)) && can_fill(f) { return if takes_text(f) && !d.on_arrow(f,x,y) { .Text } else { .Link } }
+    if d.link_at(x,y).is_some() { .Link } else { .Nothing }
+}
+
+/// Whether a place is on the arrow that opens the choices of a field that takes text too.
+fn PdfDoc.on_arrow(d: PdfDoc, f: pdf_tools.PageField, x: f32, y: f32) -> bool {
+    let (_,px,_) = d.place(x,y)
+    f.kind == .Combo && px > f.rect.x+f.rect.w-PDF_ARROW
+}
+
+/// The width of the arrow of a menu, in points of the page.
+const PDF_ARROW: f64 = 16.0
+
+/// Gives a field the keyboard. What was typed in the one before is kept.
+fn PdfDoc.enter_field(mut d: PdfDoc, page: u64, move field: pdf_tools.PageField) -> Vec<PdfAsk> {
+    let asks = d.leave_field()
+    if d.status.is_signed { d.problem = "$PDF_SIGNED"; return asks }
+    if d.status.forbids_filling { d.problem = "${pdf_tools.RESTRICTED}"; return asks }
+    if d.status.calculates && !d.knows_scripts { d.knows_scripts = true; d.problem = "$PDF_CALCULATES" }
+    let text = if takes_text(field) { shown_value(field) } else { "" }
+    let pane = EditPane {}
+    pane.set(text)
+    pane.select(text.len(),text.len())
+    d.range = .None
+    d.picked = .None
+    d.last_field = .Some((page,field.id.clone()))
+    d.entry = .Some(PdfEntry { page, field: move field, pane: move pane, was: text })
+    asks
+}
+
+fn PdfDoc.is_typing(d: PdfDoc) -> bool { d.entry is .Some(e) && takes_text(e.field) }
+
+fn PdfDoc.has_typed_field(d: PdfDoc) -> bool { d.entry is .Some(e) && e.pane.text != e.was }
+
+/// Puts what was typed into the document. The field keeps the keyboard.
+fn PdfDoc.keep_field(mut d: PdfDoc) -> Vec<PdfAsk> {
+    if !d.has_typed_field() { return [] }
+    let .Some(e) = std.mem.take(mut d.entry) else { return [] }
+    let entry = e
+    let text = entry.pane.text.clone()
+    entry.was = text.clone()
+    // A choice is saved by its value, which can differ from its name.
+    let value = text.clone()
+    for (own,name) in entry.field.options { if name == text { value = own.clone(); break } }
+    entry.field.values = [value.clone()]
+    let (page,field) = (entry.page,entry.field.clone())
+    d.settling = [t.clone() for t in d.settling if t.field.id != field.id]
+    d.settling.push(PdfTyped { page, field: field.clone(), text })
+    d.entry = .Some(move entry)
+    d.fill(page,field,[value])
+}
+
+/// The same, and takes the keyboard away from it.
+fn PdfDoc.leave_field(mut d: PdfDoc) -> Vec<PdfAsk> {
+    let asks = d.keep_field()
+    d.entry = .None
+    d.seeks = .None
+    asks
+}
+
+/// Changes a field in the document, and at once in what is known of its page.
+priv fn PdfDoc.fill(mut d: PdfDoc, page: u64, field: pdf_tools.PageField, values: Vec<str>) -> Vec<PdfAsk> {
+    let look = d.status.pages[page].look
+    if d.layers.remove(look) is .Some(layer) {
+        for f in mut layer.fields {
+            if f.id != field.id { continue }
+            if f.kind is .Check | .Radio { f.is_on = values[0] != "Off" } else { f.values = values.clone() }
+        }
+        d.layers.insert(look,move layer)
+    }
+    d.change(.Edit(.Fill { id: field.id.clone(), values: values.clone() }))
+}
+
+/// What a press or Space does with a button.
+fn PdfDoc.toggle_field(mut d: PdfDoc, page: u64, field: pdf_tools.PageField) -> Vec<PdfAsk> {
+    if d.status.is_signed || !can_fill(field) || (field.is_on && field.stays_on) { return [] }
+    d.fill(page,field,[if field.is_on { "Off" } else { field.values[0].clone() }])
+}
+
+/// Takes one of the choices. In a list with several, it comes to the others or goes away.
+fn PdfDoc.choose_value(mut d: PdfDoc, page: u64, id: str, value: str) -> Vec<PdfAsk> {
+    let .Some(field) = d.field_named(page,id) else { return [] }
+    let values: Vec<str> = [value.clone()]
+    if field.has_many && value != "" {
+        values = [v.clone() for v in field.values if v != value && v != ""]
+        if !field.values.contains(value) { values.push(value.clone()) }
+        if values.is_empty() { values.push("") }
+    }
+    // The menu shows over what was typed.
+    if d.entry is .Some(e) && e.field.id == id { d.entry = .None }
+    let asks = d.fill(page,field,values)
+    if d.field_named(page,id) is .Some(now) { asks.append_move(d.enter_field(page,move now)) }
+    asks
+}
+
+fn PdfDoc.field_named(d: PdfDoc, page: u64, id: str) -> Option<pdf_tools.PageField> {
+    let .Some(layer) = d.layer_of(page) else { return .None }
+    for f in layer.fields { if f.id == id { return .Some(f.clone()) } }
+    .None
+}
+
+/// The menu of a field with choices, below its place in the window.
+fn PdfDoc.choices(d: PdfDoc, page: u64, f: pdf_tools.PageField) -> Popup {
+    let spot = d.spot(page)
+    let at = ui.Rect.new(d.corner_x+(spot.x+f.rect.x*d.scale).to_f32(),d.corner_y+(spot.y+f.rect.y*d.scale).to_f32(),(f.rect.w*d.scale).to_f32(),(f.rect.h*d.scale).to_f32())
+    let items: Vec<MenuItem> = []
+    for (value,name) in f.options {
+        items.push(MenuItem { label: if name.trim_view().is_empty() { "(blank)" } else { name.clone() }, checked: f.values.contains(value), msg: .Pdf(.Choose { page, id: f.id.clone(), value: value.clone() }) })
+    }
+    if !f.is_required && f.values.any({ v => v != "" }) && !f.options.any({ o => o.0 == "" }) {
+        items.push(MenuItem { label: "Clear", icon: "x", group: .Some(""), msg: .Pdf(.Choose { page, id: f.id.clone(), value: "" }) })
+    }
+    if items.is_empty() { items.push(MenuItem { label: "No choices", disabled: true, msg: .Pdf(.Refocus) }) }
+    Popup { key: "pdf field ${f.id}", at, items: move items, width: at.w }
+}
+
+/// Moves to the next field that can be filled in, over pages too. After the last one, the pages have the keyboard, and the next
+/// Tab goes on in the window.
+fn PdfDoc.tab_field(mut d: PdfDoc, forward: bool) -> Vec<PdfAsk> {
+    let from = d.last_field
+    let asks = d.leave_field()
+    if from is .Some((page,id)) && d.layer_of(page) is .Some(layer) {
+        let at: Option<u64> = .None
+        for i in 0..layer.fields.len() { if layer.fields[i].id == id { at = .Some(i) } }
+        if at is .Some(i) { if next_field(layer.fields,i.to_i64()+(if forward { 1 } else { -1 }),forward) is .Some(field) {
+            asks.append_move(d.enter_field(page,move field))
+            d.reveal_field()
+            return asks
+        } }
+        if d.next_form_page(if forward { page+1 } else { page },forward) is .Some(next) { d.seeks = .Some(PdfSeek { page: next, forward }) }
+    } else if d.next_form_page(d.here,true) is .Some(next) { d.seeks = .Some(PdfSeek { page: next, forward: true }) }
+    asks.append_move(d.seek_field())
+    asks
+}
+
+/// Whether Tab has a field to go to from the pages.
+fn PdfDoc.has_next_field(d: PdfDoc) -> bool {
+    let .Some((page,id)) = d.last_field else { return d.next_form_page(d.here,true).is_some() }
+    if d.next_form_page(page+1,true).is_some() { return true }
+    let .Some(layer) = d.layer_of(page) else { return false }
+    for i in 0..layer.fields.len() { if layer.fields[i].id == id { return next_field(layer.fields,i.to_i64()+1,true).is_some() } }
+    false
+}
+
+priv fn next_field(fields: Vec<pdf_tools.PageField>, from: i64, forward: bool) -> Option<pdf_tools.PageField> {
+    let at = from
+    while at >= 0 && at < fields.len().to_i64() {
+        let f: view pdf_tools.PageField = fields[at.to_u64()]
+        // Of buttons for one choice, the first one is enough to get to.
+        if can_fill(f) { return .Some(f.to_owned()) }
+        at += if forward { 1 } else { -1 }
+    }
+    .None
+}
+
+/// The first page with fields from this one on, or the last one before it.
+priv fn PdfDoc.next_form_page(d: PdfDoc, from: u64, forward: bool) -> Option<u64> {
+    if forward { for i in from..d.status.pages.len() { if d.status.pages[i].fields > 0 { return .Some(i) } } }
+    else { for i in 0..from { if d.status.pages[from-1-i].fields > 0 { return .Some(from-1-i) } } }
+    .None
+}
+
+/// Goes on to the field that Tab wants once its page is read.
+fn PdfDoc.seek_field(mut d: PdfDoc) -> Vec<PdfAsk> {
+    let .Some(seek) = d.seeks else { return [] }
+    if seek.page >= d.status.pages.len() { d.seeks = .None; return [] }
+    let found: Option<pdf_tools.PageField> = .None
+    if d.layer_of(seek.page) is .Some(layer) {
+        found = next_field(layer.fields,if seek.forward { 0 } else { layer.fields.len().to_i64()-1 },seek.forward)
+    } else {
+        // Only pages in view are read.
+        if !d.shown(0.0).any({ s => s.index == seek.page }) { d.go(seek.page,.None) }
+        return []
+    }
+    d.seeks = .None
+    let .Some(field) = move found else { return [] }
+    let asks = d.enter_field(seek.page,move field)
+    d.reveal_field()
+    asks
+}
+
+/// Scrolls as little as it takes to show the field with the keyboard.
+fn PdfDoc.reveal_field(mut d: PdfDoc) {
+    let .Some(e) = d.entry else { return }
+    let spot = d.spot(e.page)
+    let around = 28.0
+    let (y,h) = (spot.y+e.field.rect.y*d.scale,e.field.rect.h*d.scale)
+    let (x,w) = (spot.x+e.field.rect.x*d.scale,e.field.rect.w*d.scale)
+    let (wide,high) = (d.pane.w.to_f64(),d.pane.h.to_f64())
+    if y+h > high-around { d.top += std.num.min(y+h-high+around,y-around) }
+    if y < around { d.top += y-around }
+    if x+w > wide-around { d.left += std.num.min(x+w-wide+around,x-around) }
+    if x < 0.0 { d.left += x-around }
+    d.scrolled()
+}
+
+/// Takes in how the field with the keyboard is after its page was read again. What was typed since stays.
+fn PdfDoc.follow_field(mut d: PdfDoc) {
+    if d.changing > 0 { return }
+    let .Some(e) = std.mem.take(mut d.entry) else { return }
+    let entry = e
+    if entry.page >= d.status.pages.len() { return }
+    if d.layer_of(entry.page) is .Some(layer) && layer.look == d.status.pages[entry.page].look {
+        let .Some(field) = d.field_named(entry.page,entry.field.id) else { return }
+        let text = if takes_text(field) { shown_value(field) } else { "" }
+        if text != entry.was {
+            if entry.pane.text == entry.was { entry.pane.set(text); entry.pane.select(text.len(),text.len()) }
+            entry.was = text
+        }
+        entry.field = move field
+    }
+    d.entry = .Some(move entry)
+}
+
+/// Lets go of typed texts whose pages are drawn anew.
+fn PdfDoc.settle_fields(mut d: PdfDoc) {
+    if d.changing > 0 || d.settling.is_empty() { return }
+    let waits: Vec<u64> = []
+    for spot in d.shown(0.0) {
+        for strip in d.strips {
+            if strip.piece.page != spot.index || !(strip.is_old || strip.asked.is_some()) { continue }
+            let k = d.scale/strip.piece.scale
+            let y = spot.y+(strip.piece.row*PDF_STRIP).to_f64()*k
+            if y < d.pane.h.to_f64() && y+PDF_STRIP.to_f64()*k > 0.0 { waits.push(spot.index); break }
+        }
+    }
+    d.settling = [t.clone() for t in d.settling if waits.contains(t.page)]
+}
+
+/// Does what was done in the text of a field. The clipboard belongs to the window.
+fn State.type_in_pdf(mut s: State, move what: PaneDo) {
+    let .Some(e) = std.mem.take(mut s.pdf.doc[0].entry) else { return }
+    let entry = e
+    if what is .Paste { .. } { s.pdf.is_pasting = true }
+    if what is .Key { key: .Char { ch }, .. } && ch is 'z' | 'Z' && entry.pane.undo.is_empty() && entry.pane.redo.is_empty() {
+        // Nothing was typed here, so the change before it is meant.
+        s.pdf.doc[0].entry = .Some(move entry)
+        s.pdf_action(.Undo)
+        return
+    }
+    let done: PaneDo = match move what {
+        .Type { text, room } => {
+            let limit = entry.field.limit
+            let fits = text.replace("\r\n","\n").replace("\r","\n")
+            if limit > 0 {
+                let others = chars_in(entry.pane.text)-chars_in(entry.pane.selected())
+                fits = first_chars(fits,if limit > others { limit-others } else { 0 })
+                if fits == "" && text != "" { s.pdf.doc[0].entry = .Some(move entry); return }
+            }
+            .Type { text: fits, room }
+        }
+        other => move other
+    }
+    let copied = entry.pane.act(move done)
+    s.pdf.doc[0].entry = .Some(move entry)
+    if copied != "" { s.copy_request = .Some(copied) }
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() { if n >= count { break }; out.push(std.text.from_scalar(c)); n += 1 }
+    out
+}
+
+/// What a key does with the field that has the keyboard, but isn't typed into.
+fn PdfDoc.field_key(d: PdfDoc, key: ui.KeyIn, m: ui.Mods) -> Option<PdfAction> {
+    if key is .Tab && d.entry.is_none() { return if !m.shift && d.has_next_field() { .Some(.Tab(true)) } else { .None } }
+    let .Some(e) = d.entry else { return .None }
+    if takes_text(e.field) { return .None }
+    match key {
+        .Tab => .Some(.Tab(!m.shift))
+        .Space => .Some(.UseField)
+        .Enter | .Down | .Up => if has_choices(e.field.kind) { .Some(.UseField) } else { .None }
+        _ => .None
+    }
+}
+
+// Drawing
+
+/// The fields of a page: a light ground below those that can be filled in, an arrow for menus, and a ring around the one with the keyboard.
+fn pdf_fields(d: PdfDoc, spot: PageSpot, mut v: ui.View<Msg>, p: Paint) {
+    if d.status.is_signed { return }
+    let .Some(layer) = d.layer_of(spot.index) else { return }
+    for f in layer.fields {
+        if !can_fill(f) { continue }
+        let at = pdf_place(d,spot,f.rect,0.0)
+        if at.y > d.pane.h || at.y+at.h < 0.0 { continue }
+        let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.from_rgb(0x4d8dff,0.13), radius: 2.0 })
+        if f.is_required && has_text(f.kind) && shown_value(f) == "" { let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius: 2.0, border_w: 1.0, border_color: ui.Color.from_rgb(0xd93025,0.6) }) }
+    }
+    if d.entry is .Some(e) && e.page == spot.index { let _ = v.paint_rect(ui.PaintRect { at: pdf_place(d,spot,e.field.rect,2.0), fill: ui.Color.clear(), radius: 4.0, border_w: 2.0, border_color: p.focus }) }
+}
+
+/// The arrows, the texts that were just typed, and the text that is being typed.
+fn pdf_field_text(d: PdfDoc, spot: PageSpot, mut v: ui.View<Msg>, p: Paint) {
+    if d.status.is_signed { return }
+    let .Some(layer) = d.layer_of(spot.index) else { return }
+    for t in d.settling {
+        if t.page != spot.index || (d.entry is .Some(e) && e.field.id == t.field.id) { continue }
+        let pane = EditPane { away: true }
+        pane.set(t.text)
+        pdf_text_box(d,spot,t.field,pane,"settling-${t.field.id}",false,mut v,p)
+    }
+    if d.entry is .Some(e) && e.page == spot.index && takes_text(e.field) { pdf_text_box(d,spot,e.field,e.pane,"entry",true,mut v,p) }
+    for i in 0..layer.fields.len() {
+        let f: view pdf_tools.PageField = layer.fields[i]
+        if f.kind != .Combo || !can_fill(f) || f.rect.w < 2.0*PDF_ARROW { continue }
+        let at = pdf_place(d,spot,f.rect,0.0)
+        if at.y > d.pane.h || at.y+at.h < 0.0 { continue }
+        let side = std.num.clamp((0.7*f.rect.h*d.scale).to_f32(),7.0,14.0)
+        let wide = (PDF_ARROW*d.scale).to_f32()
+        put_at(mut v,"arrow-${spot.index}-$i",ui.Rect.new(at.x+at.w-(wide+side)/2.0,at.y+(at.h-side)/2.0,side,side)) { mut v => symbol(mut v,"icon","chevron-down",side,ui.Color.from_rgb(0x404040,1.0)) }
+    }
+}
+
+priv fn pdf_text_box(d: PdfDoc, spot: PageSpot, f: pdf_tools.PageField, pane: EditPane, key: str, is_live: bool, mut v: ui.View<Msg>, p: Paint) {
+    let room = f.rect
+    if f.kind == .Combo && room.w >= 2.0*PDF_ARROW { room.w -= PDF_ARROW }
+    let at = pdf_place(d,spot,room,0.0)
+    if at.y > d.pane.h || at.y+at.h < 0.0 || at.w < 1.0 || at.h < 1.0 { return }
+    let size = (f.size*d.scale).to_f32()
+    let is_long = f.kind == .LongText
+    let row = std.num.max(size*1.15,1.0)
+    put_at(mut v,key,at) { mut v =>
+        v.stack("paper",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xf3f7ff,1.0)), radius: 2.0 }) }) { mut v =>
+            let look = PaneLook {
+                label: if f.label == "" { "Form field" } else { f.label.clone() }, w: at.w, h: at.h, size, row, face: 0, ink: ui.Color.from_rgb(0x1a1a1a,1.0),
+                is_hidden: f.kind == .Secret, one_line: !is_long, wraps: is_long, pad: std.num.max((2.0*d.scale).to_f32(),1.0), align: match f.align { 1 => 0.5, 2 => 1.0, _ => 0.0 }, sends_wheel: true, is_still: !is_live,
+            }
+            let fits = !is_long || pane.room.count(pane.text).to_f32()*row <= at.h
+            edit_pane(mut v,p.on(ui.Color.from_rgb(0xf3f7ff,1.0)),"text",pane,look) { move what =>
+                if what is .Wheel { rows, cols, .. } && fits { return .Pdf(.Scroll { dx: cols*size, dy: rows*row }) }
+                .Pdf(.Type(move what))
+            }
+            if is_live {
+                let none = ui.Mods {}
+                if !is_long { v.on_key(.Enter,none,.Pdf(.LeaveField)) }
+                if f.kind == .Combo { v.on_key(.Down,none,.Pdf(.UseField)) }
+                v.on_key(.Escape,none,.Pdf(.Escape))
+                v.on_key(.Tab,none,.Pdf(.Tab(true)))
+                v.on_key(.Tab,ui.Mods { shift: true },.Pdf(.Tab(false)))
+            }
+        }
+    }
+}
+
+/// What a screen reader says about the field with the keyboard.
+fn PdfDoc.field_words(d: PdfDoc) -> str {
+    let .Some(e) = d.entry else { return "" }
+    let name = if e.field.label == "" { "Form field" } else { e.field.label.clone() }
+    match e.field.kind {
+        .Check => ", check box $name, ${if e.field.is_on { "on" } else { "off" }}"
+        .Radio => ", option $name ${e.field.values[0]}, ${if e.field.is_on { "on" } else { "off" }}"
+        .Combo | .List => ", menu $name, ${shown_value(e.field)}"
+        _ => ", $name"
+    }
+}

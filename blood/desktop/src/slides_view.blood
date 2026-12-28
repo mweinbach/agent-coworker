@@ -70,7 +70,7 @@ priv fn slides_waiting(d: Slides, mut v: ui.View<Msg>, p: Paint) {
                 v.col("ask",ui.Box { w: .Fixed { pt: 320.0 }, align: .Center, gap: 10.0 }) { mut v =>
                     symbol(mut v,"icon","lock",24.0,p.faint)
                     caption(mut v,"title","This presentation needs a password",p.text,15.0,1,false)
-                    password_field(d,mut v,p)
+                    hidden_field(d.file.password,mut v,p) { move what => .Slides(match what { .Type(text) => .File(.Password(text)), .Back(all) => .File(.PasswordBack(all)), .Enter => .File(.Unlock), .Paste => .Paste(true) }) }
                     if d.file.wrong { line(mut v,"That password does not fit.",p.danger,13.0) }
                     action(mut v,p,"open",if d.file.loading { "Opening…" } else { "Open" },.Primary,.Slides(.File(.Unlock)))
                 }
@@ -90,9 +90,11 @@ priv fn slides_waiting(d: Slides, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
+/// What is done in the field for the password of a file.
+enum SecretDo { Type(str), Back(bool), Enter, Paste }
+
 /// The library's fields show what is typed, so the password has one of its own.
-priv fn password_field(d: Slides, mut v: ui.View<Msg>, p: Paint) {
-    let word = d.file.password
+fn hidden_field(word: str, mut v: ui.View<Msg>, p: Paint, send: |move SecretDo| -> Msg) {
     let frame = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(p.edge_strong), border_w: 1.0, clip_children: true })
     v.row("password",ui.Box { h: .Fixed { pt: 34.0 }, style: frame, align: .Center, gap: 1.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         let dots = ""
@@ -103,12 +105,12 @@ priv fn password_field(d: Slides, mut v: ui.View<Msg>, p: Paint) {
     v.on_input() { move e =>
         match e.kind {
             .Down { .. } => .Take
-            .Text { text } => .Send(.Slides(.File(.Password(text))))
+            .Text { text } => .Send(send(.Type(text)))
             .Key { key, .. } => {
-                if key is .Enter { return .Send(.Slides(.File(.Unlock))) }
-                if key is .Space { return .Send(.Slides(.File(.Password(" ")))) }
-                if key is .Backspace { return .Send(.Slides(.File(.PasswordBack(e.mods.cmd || e.mods.opt)))) }
-                if (e.mods.cmd || e.mods.ctrl) && is_char(key,'v') { return .Send(.Slides(.Paste(true))) }
+                if key is .Enter { return .Send(send(.Enter)) }
+                if key is .Space { return .Send(send(.Type(" "))) }
+                if key is .Backspace { return .Send(send(.Back(e.mods.cmd || e.mods.opt))) }
+                if (e.mods.cmd || e.mods.ctrl) && is_char(key,'v') { return .Send(send(.Paste)) }
                 .Pass
             }
             _ => .Pass

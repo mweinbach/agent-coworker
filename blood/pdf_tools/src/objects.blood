@@ -33,6 +33,10 @@ struct Book {
     revision: str = "",
     load_bytes: u64 = 0,
     decoded: u64 = 0,
+    /// How the file is locked, when it is.
+    lock: Option<Lock> = .None,
+    /// What it was opened with, to read what was saved again.
+    password: Vec<u8> = [],
     /// Whether what can't be read is left out of a page, instead of refusing the page.
     lenient: bool = false,
     /// Whether the icons of notes are left out, for a window that draws its own.
@@ -42,6 +46,8 @@ struct Book {
     programs: std.BTreeMap<u64, Program> = std.BTreeMap.new<u64, Program>(),
     /// The fonts that every reader has to know.
     standard: drawing_fonts.FontBook = drawing_fonts.FontBook.bundled_only(),
+    /// The fonts for text that is written.
+    pens: drawing_text.TextFonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()),
 }
 
 fn Book.add(mut d: Book, move obj: Object) -> u64 {
@@ -180,6 +186,8 @@ fn Book.dim(d: Book, id: u64, key: str) -> u64 {
     if n > 0.0 { n.to_u64() } else { 0 }
 }
 
+fn Book.is_true(d: Book, id: u64, key: str) -> bool { d.objects[d.get(id, key)].word == "true" }
+
 fn decimal(n: f64) -> str {
     if !drawing.is_finite(n) || std.f64.abs(n) > 1e9 { return "0" }
     let scaled = std.f64.round(std.f64.abs(n) * 1000000.0).to_u64()
@@ -232,7 +240,12 @@ fn utf16be(bytes: [u8]) -> str {
 
 fn pdf_text_string(bytes: [u8]) -> str {
     if bytes.len() >= 2 && bytes[0] == 254 && bytes[1] == 255 { return utf16be(bytes[2..]) }
-    let utf = std.text.from_utf8_slice(bytes) catch {
+    if bytes.len() >= 2 && bytes[0] == 255 && bytes[1] == 254 {
+        let turned: Vec<u8> = []
+        for i in 1..bytes.len() / 2 { turned.push(bytes[2 * i + 1]); turned.push(bytes[2 * i]) }
+        return utf16be(turned)
+    }
+    let utf = std.text.from_utf8_slice(if std.bytes.starts_with(bytes, [0xef, 0xbb, 0xbf]) { bytes[3..] } else { bytes }) catch {
         std.Malformed { .. } => {
             let b = std.bytes.Bytes.new()
             for c in bytes { b.push_scalar(c.to_u32()) }

@@ -1,0 +1,199 @@
+/// Form fields as the window shows them, and putting values into them. A field is known by one of its boxes on a page, since the
+/// names in real forms are missing, or given twice. Scripts of a form are never run.
+namespace pdf_tools
+
+@derive(Copy, Eq)
+pub enum FieldKind { Text, LongText, Secret, Check, Radio, Combo, List, Button, Signature }
+
+/// One box of a form field on a page.
+@derive(Eq)
+pub struct PageField {
+    /// The object of the box.
+    pub id: str
+    /// What people call it: its label, or its name.
+    pub label: str
+    pub kind: FieldKind
+    pub rect: drawing.Rect
+    /// The text, or the chosen values. For a button, the state of this box when it is on.
+    pub values: Vec<str>
+    pub is_on: bool = false
+    /// What can be chosen, and how it is shown.
+    pub options: Vec<(str, str)> = []
+    pub is_locked: bool = false
+    pub is_required: bool = false
+    /// Whether a combo box takes other text too, and a list several choices.
+    pub is_free: bool = false
+    pub has_many: bool = false
+    /// Whether a second press doesn't take the choice away.
+    pub stays_on: bool = false
+    /// The most characters, or 0.
+    pub limit: u64 = 0
+    /// The size of its text in points, and where a line is: 0 left, 1 in the middle, 2 right.
+    pub size: f64 = 0.0
+    pub align: u64 = 0
+}
+
+const READ_ONLY: u64 = 1
+const MULTILINE: u64 = 1 << 12
+const SECRET: u64 = 1 << 13
+const STAYS_ON: u64 = 1 << 14
+const FREE_COMBO: u64 = 1 << 18
+const COMB: u64 = 1 << 24
+
+/// A trait that a field has itself or from the fields above it.
+fn Book.of_field(d: Book, id: u64, key: str) -> u64 { (try d.inherited(id, key)).ok() ?? 0 }
+
+fn Book.count_of(d: Book, id: u64, key: str) -> u64 { std.f64.clamp(d.number(d.of_field(id, key), 0.0), 0.0, 4294967295.0).to_u64() }
+
+fn Book.field_flags(d: Book, id: u64) -> u64 { d.count_of(id, "Ff") }
+
+/// The name of a field with those of the fields above it.
+fn Book.full_name(d: Book, id: u64) -> str {
+    let parts: Vec<str> = []
+    let at = id
+    for _ in 0..32 {
+        if at == 0 { break }
+        let own = d.text(at, "T")
+        if !own.is_empty() { parts.push(own) }
+        at = d.get(at, "Parent")
+    }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(".") }
+        out.push(parts[parts.len() - 1 - i])
+    }
+    out
+}
+
+fn Book.kind_for_page(d: Book, id: u64) -> Option<FieldKind> {
+    .Some(match (try d.field_kind(id)).ok()? {
+        "text" => if d.field_flags(id) & SECRET != 0 { .Secret } else { .Text }
+        "text (multiline)" => .LongText
+        "check" => .Check
+        "radio" => .Radio
+        "button" => .Button
+        "combo" => .Combo
+        "list" | "list (multiple)" => .List
+        "signature" => .Signature
+        _ => return .None
+    })
+}
+
+/// The chosen values of a field, or its text.
+fn Book.field_values(d: Book, id: u64) -> Vec<str> {
+    let slot = d.of_field(id, "V")
+    if d.objects[slot].kind == .Array { return [d.value(x) for x in d.objects[slot].values] }
+    if slot == 0 || d.objects[slot].kind is .Nil | .Stream { return [] }
+    [d.value(slot)]
+}
+
+/// The boxes of a page that a person can see, in the order in which Tab goes through them.
+fn Book.fields_on(d: Book, page: u64, g: Geometry) -> Vec<PageField> {
+    let out: Vec<PageField> = []
+    for id in d.items(page, "Annots") {
+        if d.tag(id, "Subtype") != "Widget" || d.dim(id, "F") & 35 != 0 || out.len() >= 5000 { continue }
+        let .Ok(own) = try d.rect(d.get(id, "Rect")) else { continue }
+        let f = d.field_of(id)
+        let .Some(kind) = d.kind_for_page(f) else { continue }
+        if own.w() < 1.0 || own.h() < 1.0 { continue }
+        let flags = d.field_flags(f)
+        let label = d.text(f, "TU")
+        if label.trim().is_empty() { label = d.full_name(f) }
+        let turn = g.top.box(own)
+        let field = PageField {
+            id: d.id(id), label, kind, rect: turn.drawing_rect(), values: d.field_values(f),
+            is_locked: flags & READ_ONLY != 0, is_required: flags & 2 != 0, is_free: kind == .Combo && flags & FREE_COMBO != 0,
+            has_many: kind == .List && flags & 2097152 != 0, stays_on: kind == .Radio && flags & STAYS_ON != 0, limit: d.count_of(f, "MaxLen"),
+        }
+        match kind {
+            .Check | .Radio => {
+                let on = d.on_state(id)
+                field.is_on = d.tag(id, "AS") == on
+                field.values = [on]
+            }
+            .Combo | .List => field.options = (try d.choice_values(f)).ok() ?? []
+            _ => {}
+        }
+        if kind is .Text | .LongText | .Secret | .Combo {
+            let look = read_text_look((try d.widget_text(f, id, "DA")).ok() ?? "")
+            field.size = if look.size > 0.0 { look.size } else { std.f64.clamp(0.62 * turn.h(), 4.0, if kind == .LongText { 12.0 } else { 72.0 }) }
+            field.align = d.text_side(f, id)
+        }
+        out.push(move field)
+    }
+    out
+}
+
+/// Where the text of a field is: 0 left, 1 in the middle, 2 right.
+fn Book.text_side(d: Book, f: u64, id: u64) -> u64 {
+    for slot in [d.get(id, "Q"), d.of_field(f, "Q"), d.get(d.form(), "Q")] { if slot != 0 { return std.f64.clamp(d.number(slot, 0.0), 0.0, 2.0).to_u64() } }
+    0
+}
+
+/// How many boxes a person can fill in on a page.
+fn Book.count_fillable(d: Book, page: u64) -> u64 {
+    let n: u64 = 0
+    for id in d.items(page, "Annots") {
+        if d.tag(id, "Subtype") != "Widget" || d.dim(id, "F") & 35 != 0 { continue }
+        let f = d.field_of(id)
+        if d.field_flags(f) & READ_ONLY != 0 { continue }
+        if d.kind_for_page(f) is .Some(kind) && !(kind is .Button | .Signature) { n += 1 }
+    }
+    n
+}
+
+/// Whether scripts of this form work out values, which this program leaves to the person.
+fn Book.calculates(d: Book) -> bool {
+    if !d.items(d.form(), "CO").is_empty() { return true }
+    for page in d.pages {
+        for id in d.items(page, "Annots") {
+            if d.tag(id, "Subtype") == "Widget" && d.get(d.get(d.field_of(id), "AA"), "C") != 0 { return true }
+        }
+    }
+    false
+}
+
+/// Puts what a person chose or typed into the field of a box, and into its twins with the same name.
+fn Book.fill_box(mut d: Book, id: u64, values: [str]) fails { tool_core.Error } {
+    let index = d.form_index()?
+    let own = d.field_of(id)
+    let main = index.fields.get_cloned(d.full_name(own)) ?? own
+    if !(index.widgets.get_cloned(main) ?? []).contains(id) { main = own }
+    let widgets = index.widgets.get_cloned(main) ?? [id]
+    let value = if values.len == 1 { jt(values[0]) } else { loose.list([jt(v) for v in values]) }
+    d.check_length(own, value)?
+    d.set_field(index, main, widgets, value)?
+}
+
+/// Sets a field that can be given twice, and draws all of its boxes.
+fn Book.set_field(mut d: Book, index: FormIndex, main: u64, widgets: [u64], value: std.json.Value) fails { tool_core.Error } {
+    d.leave_xfa()
+    let own = index.twins.get_cloned(main) ?? []
+    own.push(main)
+    for f in own { d.field_value(f, widgets, value)? }
+    // Programs only look for fields in the list of the form.
+    let top = main
+    for _ in 0..32 { if d.get(top, "Parent") == 0 { break } else { top = d.get(top, "Parent") } }
+    if !index.parents.contains(top) {
+        let form = d.child(d.root, "AcroForm")?
+        d.push(form, "Fields", d.indirect(top))?
+    }
+    for w in widgets { d.update_widget(d.field_of(w), w)? }
+}
+
+/// Many forms are in the file twice: as fields that every program knows, and as XFA, which only Adobe's read and which would go on
+/// showing the old values there. A changed form keeps only the first.
+fn Book.leave_xfa(mut d: Book) {
+    d.set(d.form(), "XFA", 0)
+    d.set(d.root, "NeedsRendering", 0)
+}
+
+/// Draws the fields that come without a drawing, as programs do that leave that to the reader.
+fn Book.draw_bare_fields(mut d: Book) {
+    for page in d.pages.clone() {
+        for id in d.items(page, "Annots").to_vec() {
+            if d.tag(id, "Subtype") != "Widget" || d.get(d.get(id, "AP"), "N") != 0 { continue }
+            let _ = try d.update_widget(d.field_of(id), id)
+        }
+    }
+}

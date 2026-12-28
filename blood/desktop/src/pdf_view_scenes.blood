@@ -10,6 +10,10 @@ pdf-context
 pdf-zoomed
 pdf-leave
 pdf-changed
+pdf-form
+pdf-form-typing
+pdf-form-menu
+pdf-locked
 """
 
 struct PdfScene { desk: PdfDesk = PdfDesk {}, did: u64 = 0 }
@@ -17,7 +21,8 @@ struct PdfScene { desk: PdfDesk = PdfDesk {}, did: u64 = 0 }
 /// Asks for the sample if this scene is about a PDF.
 fn State.pdf_scene(mut s: State, name: str) -> bool {
     if !PDF_SCENES.lines().any({ line => line == name }) { return false }
-    s.read_pdf(std.path.join(s.root,"Studio visit.pdf"),std.bytes.of_str(sample_report()))
+    if name.starts_with("pdf-form") { s.read_pdf(std.path.join(s.root,"Workshop registration.pdf"),std.bytes.of_str(sample_pdf_form())) }
+    else { s.read_pdf(std.path.join(s.root,"Studio visit.pdf"),std.bytes.of_str(sample_report())) }
     s.screen = .Preview
     true
 }
@@ -78,9 +83,64 @@ priv fn State.pdf_scene_does(mut s: State, name: str, step: u64) -> bool {
         ("pdf-leave",3) => s.pdf_action(.Close)
         ("pdf-changed",2) => s.pdf_action(.Rotate)
         ("pdf-changed",3) => s.pdf.doc[0].is_stale = true
+        ("pdf-locked",1) => s.pdf.doc[0].lock = .Some(PdfLock { typed: "secret", is_wrong: true })
+        ("pdf-form-typing" | "pdf-form-menu",1 | 2) => s.pdf_action(.Tab(true))
+        ("pdf-form-typing",3) => s.pdf_action(.Type(.Type { text: "ada@example.com", room: PaneRoom {} }))
+        ("pdf-form-menu",3) => { s.pdf_action(.LeaveField); s.press_scene_field("Meal") }
         _ => return false
     }
     true
+}
+
+/// Presses a field of the first page.
+priv fn State.press_scene_field(mut s: State, label: str) {
+    let .Some(layer) = s.pdf.doc[0].layer_of(0) else { return }
+    let at = drawing.Rect.new(0.0,0.0,0.0,0.0)
+    for f in layer.fields { if f.label == label { at = f.rect } }
+    let (spot,k) = (s.pdf.doc[0].spot(0),s.pdf.doc[0].scale)
+    s.pdf_action(.Press { x: (spot.x+(at.x+at.w/2.0)*k).to_f32(), y: (spot.y+(at.y+at.h/2.0)*k).to_f32(), clicks: 1, extends: false })
+    s.pdf_action(.Release)
+}
+
+/// Two pages of a form with every kind of field. Nothing in it says how the fields look, as in many real ones.
+fn sample_pdf_form() -> str {
+    let look = "/DA (/Helv 11 Tf 0 g) /MK << /BC [0.7 0.7 0.75] >> /F 4"
+    let fields: [str] = [
+        "/FT /Tx /T (name) /TU (Name) /Ff 2 /V (Ada Lovelace) /Rect [170 646 440 668]",
+        "/FT /Tx /T (email) /TU (Email) /Rect [170 612 440 634]",
+        "/FT /Tx /T (code) /TU (Booking code) /Ff 16777216 /MaxLen 6 /V (WX42) /Rect [170 578 302 600]",
+        "/FT /Ch /T (meal) /TU (Meal) /Ff 131072 /Opt [[(veg) (Vegetarian)] [(fish) (Fish)] [(none) (No meal)]] /V (veg) /Rect [170 544 302 566]",
+        "/FT /Ch /T (city) /TU (City) /Ff 393216 /Opt [(London) (Paris) (Turin)] /Rect [170 510 302 532]",
+        "/FT /Btn /T (first) /TU (First visit) /V /Off /AS /Off /Rect [170 482 184 496]",
+        "/FT /Tx /T (notes) /TU (Notes) /Ff 4096 /Rect [170 330 540 400]",
+        "/FT /Ch /T (topics) /TU (Topics) /Ff 2097152 /Opt [(Looms) (Numbers) (Engines)] /V (Numbers) /Rect [170 266 302 318]",
+        "/FT /Tx /T (ticket) /TU (Ticket) /Ff 1 /V (T-1843) /Rect [440 684 540 704]",
+    ]
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 15 0 R 16 0 R 17 0 R 18 0 R 19 0 R 22 0 R] /DR << /Font << /Helv 3 0 R >> >> /DA (/Helv 11 Tf 0 g) >> >>",
+        "<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 2 /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+    ]
+    let first = """
+    BT /F2 22 Tf 72 712 Td (Workshop registration) Tj ET
+    BT /F1 11 Tf 72 652 Td (Name) Tj 0 -34 Td (Email) Tj 0 -34 Td (Booking code) Tj 0 -34 Td (Meal) Tj 0 -34 Td (City) Tj 0 -31 Td (First visit) Tj 0 -34 Td (Day) Tj ET
+    BT /F1 11 Tf 190 451 Td (Saturday) Tj 90 0 Td (Sunday) Tj ET
+    BT /F1 11 Tf 72 388 Td (Notes) Tj 0 -82 Td (Topics) Tj ET
+    """
+    let second = "BT /F2 16 Tf 72 712 Td (For the front desk) Tj /F1 11 Tf 0 -46 Td (Received by) Tj ET\n"
+    objects.push("<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Annots [10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 15 0 R 20 0 R 21 0 R 16 0 R 17 0 R 18 0 R] >>")
+    objects.push("<< /Length ${first.len()} >>\nstream\n$first\nendstream")
+    objects.push("<< /Type /Page /Parent 2 0 R /Contents 8 0 R /Annots [22 0 R] >>")
+    objects.push("<< /Length ${second.len()} >>\nstream\n$second\nendstream")
+    objects.push("<< >>")
+    for f in fields { objects.push("<< /Type /Annot /Subtype /Widget $look $f >>") }
+    objects.push("<< /FT /Btn /T (day) /TU (Day) /Ff 49152 /V /sat /Kids [20 0 R 21 0 R] >>")
+    for (state,x) in [("sat",170u64),("sun",260u64)] {
+        objects.push("<< /Type /Annot /Subtype /Widget /Parent 19 0 R $look /AS /${if state == "sat" { "sat" } else { "Off" }} /AP << /N << /$state 9 0 R /Off 9 0 R >> >> /Rect [$x 448 ${x+14} 462] >>")
+    }
+    objects.push("<< /Type /Annot /Subtype /Widget $look /FT /Tx /T (desk) /TU (Received by) /Rect [170 660 440 682] >>")
+    pdf_file(objects)
 }
 
 /// Three pages with headings, text, a table, a link to another page and one to the web.
@@ -124,6 +184,11 @@ fn sample_report() -> str {
         objects.push("<< /Type /Page /Parent 2 0 R /Contents ${6+2*i} 0 R$links >>")
         objects.push("<< /Length ${pages[i].len()} >>\nstream\n${pages[i]}\nendstream")
     }
+    pdf_file(objects)
+}
+
+/// A PDF of these objects. The first one is its root.
+priv fn pdf_file(objects: Vec<str>) -> str {
     let file = "%PDF-1.4\n"
     let table = "xref\n0 ${objects.len()+1}\n0000000000 65535 f \n"
     for i in 0..objects.len() {

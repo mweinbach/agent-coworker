@@ -1,258 +1,520 @@
-/// A redacted PDF starts as an empty catalog. Only a simple horizontal text page can be
-/// typeset again from the kept characters. An image area is rendered and its pixels changed
-/// before encoding. Unsupported or uncertain pages refuse the whole change. Reopen a new
-/// single-revision file and verify it before any staged file can be published.
+/// Redaction takes what is in an area out of the file, and paints the area black. The page itself is written anew without those
+/// letters, shapes and pixels, see [[Knife]]. This part finds the areas, and then all the other places that could still tell:
+/// annotations, form fields, bookmarks, tags for screen readers, properties and pictures that nothing shows any more. The saved
+/// bytes are read again and checked before anyone gets them, and a doubt refuses the whole change.
 namespace pdf_tools
 
-struct Areas {
-    by_page: std.BTreeMap<u64, Vec<Box>> = std.BTreeMap.new<u64, Vec<Box>>(),
-    total: u64 = 0,
+const REDACTED: str = "[redacted]"
+
+/// What must not stay: what the query finds, and the lines that were taken out of areas.
+@derive(std.Default)
+struct Judge { query: Option<Query> = .None, terms: Vec<str> = [] }
+
+fn Judge.spans(j: Judge, text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if text.is_empty() { return out }
+    if j.query is .Some(q) { out = (try q.spans(text)).ok() ?? [] }
+    for t in j.terms {
+        let at: u64 = 0
+        while (try text.find_from(t, at)) is .Ok(found) { out.push((found, found + t.len())); at = found + t.len() }
+    }
+    out.sort_by() { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    out
 }
 
-fn Areas.include(mut a: Areas, index: u64, b: Box) fails { tool_core.Error } {
-    if a.total >= 2000 { fail tool_core.error("Up to 2000 PDF areas per call.") }
-    let group = a.by_page.remove(index) ?? []
-    group.push(b)
-    a.by_page.insert(index, move group)
-    a.total += 1
+fn Judge.knows(j: Judge, text: str) -> bool { !j.spans(text).is_empty() }
+
+/// The text without what must not stay.
+fn Judge.cleaned(j: Judge, text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for (lo, hi) in j.spans(text) {
+        if hi <= at { continue }
+        if lo >= at { out.push(text[at..lo]); out.push(REDACTED) }
+        at = hi
+    }
+    out.push(text[at..])
+    out
+}
+
+struct Areas {
+    /// Areas that somebody gave, and the places of matches, by page.
+    zones: std.BTreeMap<u64, Vec<Box>> = std.BTreeMap.new<u64, Vec<Box>>(),
+    hits: std.BTreeMap<u64, Vec<Box>> = std.BTreeMap.new<u64, Vec<Box>>(),
+    spans: std.BTreeMap<u64, Vec<(u64, u64)>> = std.BTreeMap.new<u64, Vec<(u64, u64)>>(),
+}
+
+fn Areas.pages(a: Areas) -> Vec<u64> {
+    let pages = std.BTreeMap.new<u64, bool>()
+    for i in a.zones.keys_cloned() { pages.insert(i, true) }
+    for i in a.spans.keys_cloned() { pages.insert(i, true) }
+    pages.keys_cloned()
+}
+
+fn Areas.all(a: Areas, page: u64) -> Vec<Box> {
+    let out = a.zones.get_cloned(page) ?? []
+    out.append_copy(a.hits.get_cloned(page) ?? [])
+    out
 }
 
 fn Areas.result(a: Areas) -> std.json.Value {
     let entries: Vec<std.json.Value> = []
-    for (page, boxes) in a.by_page.entries_cloned() {
-        entries.push(loose.object([("page", jn(page + 1)), ("rects", loose.list([b.json() for b in boxes]))]))
-    }
+    for page in a.pages() { entries.push(loose.object([("page", jn(page + 1)), ("rects", loose.list([b.json() for b in a.all(page)]))])) }
     loose.list(entries)
 }
 
 fn Book.redaction_areas(d: Book, a: std.json.Value, hits: [Hit]) -> Areas fails { tool_core.Error } {
     let areas = Areas {}
     let explicit = many(a, "areas")
-    if explicit.len() > 2000 { fail tool_core.error(TOO_BIG) }
+    if explicit.len() > 2000 { fail tool_core.error("Up to 2000 PDF areas per call.") }
     for entry in explicit {
         let index = d.page(entry)?
-        let page = d.pages[index]
-        let g = d.geometry(page)?
+        let g = d.geometry(d.pages[index])?
         let b = rectangle(entry, "rect")?
-        if b.x0 < 0.0 || b.y0 < 0.0 || b.x1 > g.w || b.y1 > g.h { fail tool_core.error("A redaction area extends off the page.") }
-        areas.include(index, b)?
+        if b.x0 < -0.5 || b.y0 < -0.5 || b.x1 > g.w + 0.5 || b.y1 > g.h + 0.5 { fail tool_core.error("A redaction area extends off the page.") }
+        if b.w() <= 0.0 || b.h() <= 0.0 { fail tool_core.error("A redaction area is empty.") }
+        let group = areas.zones.remove(index) ?? []
+        group.push(b)
+        areas.zones.insert(index, move group)
     }
     for h in hits {
-        if h.boxes.is_empty() { fail tool_core.error("The match has no visible bounds.") }
-        for b in h.boxes {
-            areas.include(h.page, Box { x0: b.x0 - 0.5, y0: b.y0 - 0.5, x1: b.x1 + 0.5, y1: b.y1 + 0.5 })?
-        }
+        let group = areas.hits.remove(h.page) ?? []
+        for b in h.boxes { group.push(b.grown(0.5)) }
+        areas.hits.insert(h.page, move group)
+        let spans = areas.spans.remove(h.page) ?? []
+        spans.push((h.lo, h.hi))
+        areas.spans.insert(h.page, move spans)
     }
-    if areas.total == 0 { fail tool_core.error("Nothing to redact. Give areas, ids or a query or pattern that matches.") }
     areas
 }
 
-fn contains_any(s: str, terms: [str], mut left: u64) -> bool fails { tool_core.Error } {
-    if s.is_empty() { return false }
-    for t in terms {
-        if left < s.len() { fail tool_core.error(TOO_BIG) }
-        left -= s.len()
-        if s.contains(t) { return true }
+/// What a redaction did.
+struct Cleanup {
+    judge: Judge,
+    keeps_hidden: bool,
+    /// The pages that were cut, and what each still shows.
+    cut: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new<u64, Vec<u64>>(),
+    gone: Vec<u64> = [],
+    letters: u64 = 0, pictures: u64 = 0, shapes: u64 = 0, annotations: u64 = 0, fields: u64 = 0, strings: u64 = 0,
+    hidden: Vec<std.json.Value> = [],
+    warnings: Vec<str> = [],
+}
+
+fn Cleanup.note(mut c: Cleanup, kind: str, label: str) {
+    if c.hidden.len() < 200 { c.hidden.push(loose.object([("kind", jt(kind)), ("label", jt(label))])) }
+}
+
+/// Lines of text that were taken out.
+fn removed_lines(text: str, move spans: Vec<(u64, u64)>) -> Vec<str> {
+    spans.sort_by() { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let out: Vec<str> = []
+    let now = (0u64, 0u64)
+    for s in spans {
+        if now.1 > 0 && s.0 >= now.1 && text[now.1..s.0].trim().is_empty() && !text[now.1..s.0].contains("\n") { now.1 = std.num.max(now.1, s.1); continue }
+        if s.0 < now.1 { now.1 = std.num.max(now.1, s.1); continue }
+        if now.1 > now.0 { out.push(text[now.0..now.1].trim().clone()) }
+        now = s
+    }
+    if now.1 > now.0 { out.push(text[now.0..now.1].trim().clone()) }
+    [t.clone() for t in out if !t.is_empty()]
+}
+
+/// The structure of a tagged file by what it says about marked content: the list for each number that pages and forms give.
+fn Book.parents_of_marks(d: Book) -> std.BTreeMap<u64, u64> {
+    let out = std.BTreeMap.new<u64, u64>()
+    let todo: Vec<(u64, u64)> = [(d.get(d.get(d.root, "StructTreeRoot"), "ParentTree"), 0u64)]
+    while !todo.is_empty() {
+        let (id, depth) = todo.pop() ?? (0u64, 0u64)
+        if id == 0 || depth > 32 || out.len() > OBJECT_LIMIT { continue }
+        let nums = d.items(id, "Nums")
+        for i in 0..nums.len / 2 { out.insert(d.number(nums[2 * i], 0.0).to_i64().to_u64(), nums[2 * i + 1]) }
+        for kid in d.items(id, "Kids") { todo.push((kid, depth + 1)) }
+    }
+    out
+}
+
+/// Takes away what the tags say in words about content that was cut.
+fn Book.clear_tags(mut d: Book, marks: [(u64, u64)]) {
+    if marks.len == 0 { return }
+    let parents = d.parents_of_marks()
+    for (owner, number) in marks {
+        let key = d.get(owner, "StructParents")
+        if key == 0 { continue }
+        let list = parents.get_cloned(d.dim(owner, "StructParents")) ?? 0
+        let values = d.objects[list].values.view_of()
+        if number >= values.len { continue }
+        let tag = values[number]
+        for _ in 0..64 {
+            if tag == 0 || d.tag(tag, "Type") == "StructTreeRoot" { break }
+            for key in SAYING_KEYS { d.set(tag, key, 0) }
+            tag = d.get(tag, "P")
+        }
+    }
+}
+
+fn Book.wipe(mut d: Book, id: u64) {
+    d.objects[id].entries.clear()
+    d.objects[id].values.clear()
+    d.objects[id].bytes.clear()
+}
+
+/// Removes an annotation with its popup and the replies to it.
+fn Book.drop_annotation(mut d: Book, page: u64, id: u64) {
+    let all = d.items(page, "Annots").to_vec()
+    let gone: Vec<u64> = [id]
+    let i: u64 = 0
+    while i < gone.len() {
+        let now = gone[i]
+        for other in all {
+            if gone.contains(other) { continue }
+            if d.get(other, "IRT") == now || d.tag(other, "Subtype") == "Popup" && (d.get(other, "Parent") == now || d.get(now, "Popup") == other) { gone.push(other) }
+        }
+        i += 1
+    }
+    for slot in gone { d.unlink(page, "Annots", slot); d.wipe(slot) }
+}
+
+/// The field that a widget belongs to.
+fn Book.field_of(d: Book, widget: u64) -> u64 {
+    let id = widget
+    for _ in 0..32 {
+        if d.get(id, "T") != 0 || d.get(id, "Parent") == 0 { break }
+        id = d.get(id, "Parent")
+    }
+    id
+}
+
+/// Removes a field with all of its widgets, on every page.
+fn Book.drop_field(mut d: Book, id: u64) {
+    let gone: Vec<u64> = [id]
+    let i: u64 = 0
+    while i < gone.len() && gone.len() < 10000 {
+        for kid in d.items(gone[i], "Kids") { if !gone.contains(kid) { gone.push(kid) } }
+        i += 1
+    }
+    for page in d.pages.clone() {
+        for slot in d.items(page, "Annots").to_vec() { if gone.contains(slot) { d.unlink(page, "Annots", slot) } }
+    }
+    let parent = d.get(id, "Parent")
+    if parent != 0 { d.unlink(parent, "Kids", id) } else { d.unlink(d.form(), "Fields", id) }
+    for slot in gone { d.unlink(d.form(), "CO", slot); d.wipe(slot) }
+}
+
+/// The text that the drawing of an annotation shows.
+fn Book.drawn_text(mut d: Book, id: u64, g: Geometry) -> str fails { tool_core.Error } {
+    let look = d.get(d.get(id, "AP"), "N")
+    if d.objects[look].kind == .Dict { look = d.get(look, d.tag(id, "AS")) }
+    if d.objects[look].kind != .Stream { return "" }
+    let scene = Scene { page: 0, geometry: g.clone(), resources: 0 }
+    d.appearance_of(id, look, g, mut scene)?
+    scene.text
+}
+
+fn Book.clean_annotations(mut d: Book, index: u64, areas: Areas, mut c: Cleanup) fails { tool_core.Error } {
+    let page = d.pages[index]
+    let g = d.geometry(page)?
+    let zones = areas.zones.get_cloned(index) ?? []
+    let hits = areas.hits.get_cloned(index) ?? []
+    for id in d.items(page, "Annots").to_vec() {
+        if d.objects[id].entries.is_empty() || !included(d.items(page, "Annots"), id) { continue }
+        let place = (try d.rect(d.get(id, "Rect"))).ok()
+        // An edge that only just touches doesn't count.
+        let own = if place is .Some(b) { g.top.box(b).grown(-0.75) } else { Box { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } }
+        let is_field = d.tag(id, "Subtype") == "Widget"
+        // The icon of a note has a size of its own, and programs don't agree on which side it hangs.
+        if d.tag(id, "Subtype") == "Text" && place is .Some(b) && b.w() < 20.0 { own = g.top.box(b).grown(20.0) }
+        let is_under = own.w() > 0.0 && own.h() > 0.0 && ((zones.any { z => z.overlaps(own) }) || d.tag(id, "Subtype") == "Link" && (hits.any { h => h.overlaps(own) }))
+        if is_field {
+            if !is_under { continue }
+            let field = d.field_of(id)
+            if one_of((try d.field_kind(field)).ok() ?? "", ["check", "radio", "button"]) && d.items(field, "Kids").len > 1 {
+                d.unlink(page, "Annots", id)
+                d.unlink(field, "Kids", id)
+                d.wipe(id)
+            } else { d.drop_field(field) }
+            c.fields += 1
+            continue
+        }
+        let shows = !is_under && c.judge.knows((try d.drawn_text(id, g)).ok() ?? "")
+        if is_under || shows { d.drop_annotation(page, id); c.annotations += 1 }
+    }
+}
+
+/// Keys whose strings no person reads.
+const CODED_KEYS: [str; 12] = ["ID", "CharSet", "Registry", "Ordering", "Panose", "DA", "CheckSum", "Cert", "NM", "M", "CreationDate", "ModDate"]
+
+/// Everything that the file still reaches. Strings and notes that tell what was taken out lose it.
+fn Book.sweep(mut d: Book, mut c: Cleanup, skipped: [u64]) fails { tool_core.Error } {
+    let seen = Vec.filled(d.objects.len(), false)
+    for id in skipped { seen[id] = true }
+    let touched: Vec<u64> = []
+    let todo: Vec<(u64, str)> = [(d.root, "document"), (d.info, "properties")]
+    if c.keeps_hidden { let _ = todo.pop() ?? (0u64, ""); seen[d.get(d.root, "Outlines")] = true; seen[d.get(d.root, "Metadata")] = true }
+    let attached: u64 = 0
+    while !todo.is_empty() {
+        let (id, kind) = todo.pop() ?? (0u64, "")
+        if id == 0 || seen[id] { continue }
+        seen[id] = true
+        if d.objects[id].kind == .Array {
+            let list = d.objects[id].values.clone()
+            // The colors of a palette can be written as a string.
+            if list.is_empty() || one_of(d.name_of(list[0]), ["Indexed", "I", "Lab", "Separation", "DeviceN"]) { continue }
+            for slot in list { if slot < seen.len() { d.sweep_value(slot, kind, mut c, mut touched, id); todo.push((slot, kind.clone())) } }
+            continue
+        }
+        if d.get(id, "EF") != 0 { attached += 1 }
+        for (key, slot) in d.objects[id].entries.entries_cloned() {
+            if slot >= seen.len() || one_of(key, CODED_KEYS) { continue }
+            let what = match key { "Outlines" => "bookmark", "AcroForm" => "field", "StructTreeRoot" => "tag", "Annots" => "annotation", "Names" | "Dests" => "name", _ => kind.clone() }
+            d.sweep_value(slot, what, mut c, mut touched, id)
+            if d.objects[slot].kind == .Stream && one_of(key, ["Metadata", "JS", "RC", "RV", "XFA", "Contents"]) && d.tag(slot, "Type") != "Page" && d.tag(id, "Type") != "Page" {
+                d.decoded = 0
+                let said = std.text.from_utf8_slice((try d.unpack(slot)).ok() ?? []) ?? ""
+                if c.judge.knows(said) { d.wipe(slot); c.strings += 1; c.note(what, key) }
+            }
+            todo.push((slot, what))
+        }
+    }
+    if attached > 0 { c.warnings.push("$attached attached ${if attached == 1 { "file is" } else { "files are" }} still in the PDF and not searched. Remove attachments with pdf_document if they could tell.") }
+    d.redraw_fields(touched, mut c)?
+}
+
+fn Book.sweep_value(mut d: Book, slot: u64, kind: str, mut c: Cleanup, mut touched: Vec<u64>, holder: u64) {
+    if d.objects[slot].kind != .String { return }
+    let text = pdf_text_string(d.objects[slot].bytes)
+    if text.starts_with("D:") || !c.judge.knows(text) { return }
+    c.strings += 1
+    c.note(kind, c.judge.cleaned(text))
+    d.objects[slot].bytes = pdf_string(c.judge.cleaned(text))
+    touched.push(holder)
+}
+
+/// Draws the fields again whose values changed, and forgets the copies of the values for other programs.
+fn Book.redraw_fields(mut d: Book, touched: [u64], mut c: Cleanup) fails { tool_core.Error } {
+    let form = d.form()
+    if d.get(form, "XFA") != 0 {
+        let tells = touched.len > 0 || c.fields > 0
+        for part in d.one_or_more(form, "XFA") {
+            if d.objects[part].kind != .Stream { continue }
+            d.decoded = 0
+            if c.judge.knows(std.text.from_utf8_slice((try d.unpack(part)).ok() ?? []) ?? "") { tells = true }
+        }
+        if tells { d.set(form, "XFA", 0) }
+    }
+    for i in 0..d.pages.len() {
+        let page = d.pages[i]
+        for id in d.items(page, "Annots").to_vec() {
+            if d.tag(id, "Subtype") != "Widget" { continue }
+            let g = d.geometry(page)?
+            let field = d.field_of(id)
+            let is_changed = included(touched, field) || included(touched, id) || included(touched, d.get(id, "MK"))
+            if is_changed { d.set(field, "RV", 0); let _ = try d.update_widget(field, id) }
+            if c.judge.knows((try d.drawn_text(id, g)).ok() ?? "") {
+                // Its drawing still shows it, whatever its value is.
+                d.set(id, "AP", 0)
+                if !is_changed { let _ = try d.update_widget(field, id) }
+                if c.judge.knows((try d.drawn_text(id, g)).ok() ?? "") { d.drop_field(field) }
+                c.fields += 1
+            }
+        }
+    }
+}
+
+/// Whether one of these can be reached from a dictionary of resources.
+fn Book.offers(d: Book, resources: u64, wanted: std.BTreeMap<u64, bool>) -> bool {
+    let seen = std.BTreeMap.new<u64, bool>()
+    let todo: Vec<u64> = [resources]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? 0u64
+        if id == 0 || seen.contains(id) || seen.len() > 100000 { continue }
+        seen.insert(id, true)
+        if wanted.contains(id) { return true }
+        for (key, slot) in d.objects[id].entries.entries_cloned() { if key != "Parent" && key != "Font" { todo.push(slot) } }
+        for slot in d.objects[id].values { todo.push(slot) }
     }
     false
 }
 
-fn Book.private_terms(d: Book, terms: [str]) -> Vec<std.json.Value> fails { tool_core.Error } {
-    let budget: u64 = 64000000
-    let hidden: Vec<std.json.Value> = []
-    for (id, kind) in [(d.info, "metadata"), (d.root, "document")] {
-        for (k, v) in d.objects[id].entries.entries_cloned() {
-            if d.objects[v].kind == .String && contains_any(d.value(v), terms, mut budget)? {
-                hidden.push(loose.object([("kind", jt(kind)), ("key", jt(k))]))
-            }
-        }
-    }
-    if d.get(d.root, "Outlines") != 0 { hidden.push(loose.object([("kind", jt("outline")), ("label", jt("Bookmarks are removed on apply."))])) }
-    hidden
-}
-
-fn Book.terms(mut d: Book, areas: Areas) -> Vec<str> fails { tool_core.Error } {
-    let terms = std.BTreeMap.new<str, bool>()
-    let work: u64 = 0
-    let bytes: u64 = 0
-    for (i, regions) in areas.by_page.entries_cloned() {
-        let page = d.pages[i]
-        let s = d.scene(page)?
-        work += s.runs.len() * regions.len()
-        if work > 5000000 { fail tool_core.error(TOO_BIG) }
-        for r in s.runs {
-            for b in regions {
-                if !r.rect.overlaps(b) { continue }
-                let removed = r.text.trim()
-                if !removed.is_empty() {
-                    bytes += removed.len()
-                    if bytes > MAX_TEXT { fail tool_core.error(TOO_BIG) }
-                    terms.insert(move removed, true)
-                }
-                break
-            }
-        }
-    }
-    terms.keys_cloned()
-}
-
-fn Book.fresh() -> Book {
-    let clean = Book {}
-    let root = clean.link()
-    clean.root = root
-    clean.put_name(root, "Type", "Catalog")
-    clean
-}
-
-fn rgb_bytes(p: drawing.Picture) -> Vec<u8> {
-    let bytes = std.bytes.Bytes.with_capacity(p.width * p.height * 3)
-    for i in 0..p.width * p.height { bytes.push_bytes(p.rgba[4*i..4*i+3]) }
-    bytes.into_vec()
-}
-
-/// The output has new page objects, a single known base font and no other resources.
-/// Subset fonts, invisible text, form objects, actions and hidden strings cannot be copied
-/// here. Keep vector-only pages as pixels only when none of the terms touch them.
-fn Book.sanitized(mut d: Book, a: Areas, hits: [Hit], terms: [str]) -> Book needs { tool_core.Host } fails { tool_core.Error } {
-    let clean = Book.fresh()
-    let order: Vec<u64> = []
-    let operations: u64 = 0
+/// Empties pictures and forms that lost a part, unless something else still shows them whole. Files often keep all pictures
+/// where every page finds them.
+fn Book.empty_unused(mut d: Book, mut c: Cleanup) needs { tool_core.Host } fails { tool_core.Error } {
+    let gone = std.BTreeMap.new<u64, bool>()
+    for id in c.gone { gone.insert(id, true) }
+    if gone.is_empty() { return }
+    let kept = std.BTreeMap.new<u64, bool>()
     for i in 0..d.pages.len() {
         tool_core.check_cancelled()?
-        let p = d.pages[i]
-        let s = d.scene(p)?
-        let g = s.geometry
-        let boxes = a.by_page.get_cloned(i) ?? []
-        let size = std.num.max(1, boxes.len())
-        operations += size * (1 + s.runs.len())
-        if operations > 5000000 || s.runs.len() > 4000 { fail tool_core.error(TOO_BIG) }
-        if s.uncertain { fail tool_core.error("Redaction refused: page ${i+1} uses unsupported drawing instructions.") }
-        let fresh = clean.blank(g.w, g.h)?
-        order.push(fresh)
-        let bbox = box_at(0.0, 0.0, g.w, g.h)
-        if s.steps.len() != s.runs.len() {
-            if !hits.is_empty() || !terms.is_empty() || !s.runs.is_empty() {
-                fail tool_core.error("Redaction refused: cannot verify removal across text and graphics on this document.")
-            }
-            let picture = d.page_picture(s, 144.0, false)?
-            let rgb = rgb_bytes(picture)
-            let width = picture.width
-            let height = picture.height
-            operations += width * height
-            if operations > 25000000 { fail tool_core.error(TOO_BIG) }
-            for b in boxes {
-                let left = std.f64.floor(b.x0 * width.to_f64() / g.w).to_u64()
-                let top = std.f64.floor(b.y0 * height.to_f64() / g.h).to_u64()
-                let right = std.num.min(width, std.f64.ceil(b.x1 * width.to_f64() / g.w).to_u64())
-                let bottom = std.num.min(height, std.f64.ceil(b.y1 * height.to_f64() / g.h).to_u64())
-                if left >= right || top >= bottom { fail tool_core.error("Could not resolve the pixels of an area.") }
-                operations += (right - left) * (bottom - top)
-                if operations > 25000000 { fail tool_core.error(TOO_BIG) }
-                for y in top..bottom {
-                    for j in (width * y + left) * 3..(width * y + right) * 3 { rgb[j] = 0 }
-                }
-            }
-            let stream = clean.pixel_stream(rgb, width, height, "DeviceRGB")?
-            clean.show_image(fresh, stream, bbox, false)?
-            continue
+        let page = d.pages[i]
+        let shown: Vec<u64> = []
+        if c.cut.get_cloned(i) is .Some(used) { shown = move used }
+        else if d.offers((try d.inherited(page, "Resources")).ok() ?? 0, gone) {
+            d.decoded = 0
+            let s = d.scene(page) catch { e => fail tool_core.error("Page ${i + 1} shares pictures with a redacted page and can't be read: ${e.message}") }
+            shown = std.mem.take(mut s.used)
         }
-        let code = ""
-        let font = clean.standard_font(fresh)?
-        for r in s.runs {
-            if r.form || !r.simple || r.hidden || r.matrix.a <= 0.0 || r.matrix.d >= 0.0 || r.matrix.b != 0.0 || r.matrix.c != 0.0
-                || !one_of(r.font, ["Helvetica", "Helvetica-Bold", "Times-Roman", "Courier"]) {
-                fail tool_core.error("Redaction refused: page ${i+1} has unsupported or hidden text.")
+        let g = d.geometry(page)?
+        for id in d.items(page, "Annots").to_vec() {
+            let look = d.look_of(id)
+            if look == 0 { continue }
+            if d.offers(look, gone) {
+                let s = Scene { page: 0, geometry: g.clone(), resources: 0 }
+                let _ = try d.appearance_of(id, look, g, mut s)
+                shown.append_copy(s.used)
+                shown.push(look)
             }
-            let marked = for b in boxes { if r.rect.overlaps(b) { break true } } else { false }
-            if marked {
-                // Remove the entire showing string. Advance estimates cannot locate a
-                // boundary inside a glyph with enough certainty for partial removal.
-                let safe = Box { x0: r.rect.x0 - 1.0, x1: r.rect.x1 + 1.0, y0: r.rect.y0 - 1.0, y1: r.rect.y1 + 1.0 }
-                code.push(black_box(safe, g.h))
-                continue
-            }
-            let ink = pdf_color(r.color)
-            let x = decimal(r.matrix.e)
-            let y = decimal(g.h - r.matrix.f)
-            let text = win_text(r.text)?
-            code.push("q $ink rg BT /$font ${decimal(r.size)} Tf $x $y Td $text Tj ET Q\n")
-            if code.len() > MAX_TEXT { fail tool_core.error(TOO_BIG) }
         }
-        for box in boxes { code.push(black_box(box, g.h)) }
-        clean.set_contents(fresh, std.bytes.of_str(code))
+        for id in shown {
+            if !gone.contains(id) || kept.contains(id) { continue }
+            kept.insert(id, true)
+            if !c.cut.contains(i) { c.warnings.push("Page ${i + 1} also shows a picture or form that was changed. It stays whole there: redact that page too if it should go.") }
+        }
     }
-    clean.arrange(move order)?
-    clean
+    for id in gone.keys_cloned() {
+        if kept.contains(id) { continue }
+        d.wipe(id)
+        d.objects[id].kind = .Stream
+        d.put_name(id, "Type", "XObject")
+        d.put_name(id, "Subtype", "Form")
+        d.put_numbers(id, "BBox", [0.0, 0.0, 0.0, 0.0])
+    }
 }
 
-fn black_box(b: Box, h: f64) -> str {
-    "q 0 g ${decimal(b.x0)} ${decimal(h - b.y1)} ${decimal(b.w())} ${decimal(b.h())} re f Q\n"
+/// Whether the program of a page says in words what it shows.
+fn Book.has_spoken_text(mut d: Book, page: u64) -> bool {
+    d.decoded = 0
+    let data = (try d.contents(page)).ok() ?? []
+    std.bytes.find(data, 0, data.len(), b"/ActualText") < data.len() || std.bytes.find(data, 0, data.len(), b"/Alt") < data.len()
 }
 
-/// Verify a freshly serialized revision, not the editor's in-memory view.
-fn check_redacted(saved: [u8], terms: [str], areas: Areas, args: std.json.Value) needs { tool_core.Host } fails { tool_core.Error } {
-    let proof = open_pdf(saved)?
-    let budget: u64 = 134217728
-    if proof.info != 0 || proof.get(proof.root, "Names") != 0 || proof.get(proof.root, "Metadata") != 0 || proof.get(proof.root, "AcroForm") != 0 {
-        fail tool_core.error("Hidden content remains after redaction.")
-    }
-    if args_present(args, "query") || args_present(args, "pattern") {
+/// Verifies the bytes of the new file, not what the editor thinks that it wrote.
+fn Book.check_redacted(d: Book, saved: [u8], areas: Areas, args: std.json.Value, mut c: Cleanup) needs { tool_core.Host } fails { tool_core.Error } {
+    let proof = open_with(saved, d.password)?
+    if proof.pages.len() != d.pages.len() { fail tool_core.error("The redacted PDF did not verify. No file written.") }
+    if string(args, "query") != "" || string(args, "pattern") != "" {
         let after = proof.find(changed(args, "detail", jt("count")))?
-        if integer(after, "count", 1) != 0 { fail tool_core.error("The query still matches. No file written.") }
+        if integer(after, "count", 1) != 0 { fail tool_core.error("The query still matches after the redaction. No file written.") }
     }
-    for p in 0..proof.pages.len() {
+    for p in areas.pages() {
         tool_core.check_cancelled()?
+        proof.decoded = 0
         let slot = proof.pages[p]
         let s = proof.scene(slot)?
-        if contains_any(s.text, terms, mut budget)? { fail tool_core.error("A redacted term still occurs. No file written.") }
-        if proof.get(slot, "Annots") != 0 || s.uncertain { fail tool_core.error("Could not verify redaction.") }
-        let .Some(zones) = areas.by_page.get_view(p) else { continue }
+        let zones = areas.zones.get_cloned(p) ?? []
+        let all = areas.all(p)
         for r in s.runs {
-            for b in zones.view_of() {
-                if r.rect.overlaps(b) { fail tool_core.error("Text still touches a redaction area. No file written.") }
+            for z in zones {
+                if !r.rect.overlaps(z) || !proof.shows_in(s, r, z) { continue }
+                fail tool_core.error("Text is still in a redaction area on page ${p + 1}. No file written.")
             }
         }
-        if !s.images.is_empty() {
-            if s.images.len() != 1 || !s.runs.is_empty() { fail tool_core.error("Could not verify redacted images.") }
-            let pic = proof.picture(s.images[0].slot)?
-            for b in zones.view_of() {
-                let x0 = std.f64.floor(b.x0 * pic.width.to_f64() / s.geometry.w).to_u64()
-                let y0 = std.f64.floor(b.y0 * pic.height.to_f64() / s.geometry.h).to_u64()
-                let x1 = std.num.min(pic.width, std.f64.ceil(b.x1 * pic.width.to_f64() / s.geometry.w).to_u64())
-                let y1 = std.num.min(pic.height, std.f64.ceil(b.y1 * pic.height.to_f64() / s.geometry.h).to_u64())
-                if x0 >= x1 || y0 >= y1 { fail tool_core.error("Cannot verify these redacted pixels.") }
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let i = 4 * (y * pic.width + x)
-                        if pic.rgba[i] != 0 || pic.rgba[i + 1] != 0 || pic.rgba[i + 2] != 0 { fail tool_core.error("Image pixels remain under a redaction area.") }
+        for i in s.images {
+            let near = [z for z in all if z.overlaps(i.rect.grown(-0.02))]
+            if near.is_empty() { continue }
+            proof.decoded = 0
+            // What can't be shown here was changed in its own bytes.
+            let .Ok(pic) = try proof.picture(i.slot) else { continue }
+            for (y, first, end) in pixel_spans(i.matrix, near, pic.width, pic.height) {
+                for at in y * pic.width + first..y * pic.width + end {
+                    for k in 0..3 {
+                        if std.num.max(pic.rgba[4 * at + k], pic.rgba[4 * (y * pic.width + first) + k]) - std.num.min(pic.rgba[4 * at + k], pic.rgba[4 * (y * pic.width + first) + k]) > 64 {
+                            fail tool_core.error("A picture still shows something in a redaction area on page ${p + 1}. No file written.")
+                        }
                     }
                 }
             }
         }
     }
+    let rest = Cleanup { judge: std.mem.take(mut c.judge), keeps_hidden: c.keeps_hidden }
+    proof.sweep(mut rest, [])?
+    c.judge = std.mem.take(mut rest.judge)
+    if rest.strings > 0 && !args_present(args, "pages") { fail tool_core.error("Redacted text is still in the hidden parts of this PDF. No file written.") }
+}
+
+/// Whether a letter of the run has its middle in an area.
+fn Book.shows_in(d: Book, s: Scene, r: Run, z: Box) -> bool {
+    let font = s.faces[r.face]
+    if !font.is_plain { return false }
+    for l in r.letters {
+        let b = r.matrix.box(area([l.x, 0.0, l.x + l.wide, 0.5 * r.em * font.tall]))
+        if z.holds((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0) { return true }
+    }
+    false
 }
 
 fn Book.redact(mut d: Book, op: str, args: std.json.Value) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
     if op != "preview" && op != "apply" { fail tool_core.error("redact needs preview or apply.") }
+    if op == "preview" {
+        // Tries it on a copy, so that what it says is what happens.
+        let copy = open_with(d.write()?, d.password)?
+        copy.revision = d.revision.clone()
+        return copy.redacted(op, args)?
+    }
+    d.redacted(op, args)?
+}
+
+fn Book.redacted(mut d: Book, op: str, args: std.json.Value) -> std.json.Value needs { tool_core.Host } fails { tool_core.Error } {
     let hits = d.targets(args)?
     let areas = d.redaction_areas(args, hits)?
-    let terms = d.terms(areas)?
+    let has_query = string(args, "query") != "" || string(args, "pattern") != ""
+    if areas.pages().is_empty() && !has_query { fail tool_core.error("Nothing to redact. Give areas, ids or a query or pattern that matches.") }
+    let judge = Judge {}
+    if has_query { judge.query = .Some(query_of(args)?) }
+    let c = Cleanup { judge: move judge, keeps_hidden: flag(args, "keep_hidden", false) }
+    let picked = Vec.filled(d.pages.len(), !args_present(args, "pages"))
+    if args_present(args, "pages") { for i in d.selection(args, "pages", true)? { picked[i] = true } }
+    for i in areas.pages() { picked[i] = true }
+
+    let lines: Vec<str> = []
+    let marks: Vec<(u64, u64)> = []
+    let touched = areas.pages()
+    for i in 0..d.pages.len() {
+        tool_core.check_cancelled()?
+        let page = d.pages[i]
+        if !touched.contains(i) && !(has_query && picked[i] && d.has_spoken_text(page)) { continue }
+        d.decoded = 0
+        let knife = Knife {
+            is_on: true, zones: areas.zones.get_cloned(i) ?? [], hits: areas.hits.get_cloned(i) ?? [],
+            spans: areas.spans.get_cloned(i) ?? [], judge: std.mem.take(mut c.judge),
+        }
+        let (after, text) = d.cut_page(i, move knife) catch { e => fail tool_core.error("Page ${i + 1} can't be redacted: ${e.message}") }
+        c.judge = std.mem.take(mut after.judge)
+        c.letters += after.letters
+        c.pictures += after.pictures
+        c.shapes += after.shapes
+        c.gone.append_copy(after.gone)
+        marks.append_copy(after.marks)
+        c.cut.insert(i, std.mem.take(mut after.used))
+        lines.append_move(removed_lines(text, std.mem.take(mut after.removed)))
+    }
+    // What was taken out by its place is looked for by its words, unless they are so short that they say nothing.
+    if !areas.zones.is_empty() || args_present(args, "ids") { c.judge.terms = [t.clone() for t in lines if t.char_count() >= 4] }
+    d.clear_tags(marks)
+    for i in 0..d.pages.len() { if picked[i] { d.clean_annotations(i, areas, mut c)? } }
+    let skipped: Vec<u64> = []
+    for i in 0..d.pages.len() { if !picked[i] { for id in d.items(d.pages[i], "Annots") { skipped.push(id) } } }
+    d.empty_unused(mut c)?
+    if !touched.is_empty() { d.set(d.root, "PieceInfo", 0) }
+    d.sweep(mut c, skipped)?
+    let changes = c.letters + c.pictures + c.shapes + c.annotations + c.fields + c.strings
+    if changes == 0 && areas.pages().is_empty() { fail tool_core.error("Nothing to redact. Give areas, ids or a query or pattern that matches.") }
+    if c.keeps_hidden { c.warnings.push("Bookmarks and document properties were not searched, as asked.") }
     let summary = areas.result()
+    let bytes = d.write()?
+    d.check_redacted(bytes, areas, args, mut c)?
+    let warnings = loose.list([jt(w) for w in c.warnings])
     if op == "preview" {
-        let hidden = d.private_terms(terms)?
         return loose.object([
-            ("matches", jn(hits.len())), ("areas", summary), ("text", loose.list([jt(s) for s in terms])),
-            ("hidden", loose.list(hidden)), ("scope", jt("Apply rebuilds the document, removes every touched text run in full and drops all interactive elements, attachments and metadata.")),
+            ("matches", jn(hits.len())), ("areas", summary), ("text", loose.list([jt(s) for s in lines])),
+            ("hidden", loose.list(c.hidden)),
+            ("scope", jt("Apply takes the letters, shapes and pixels in the areas out of the file and paints the areas black. Annotations and fields there go too, and matching text in bookmarks, tags, form values and properties is replaced. Everything else stays as it is.")),
+            ("warnings", warnings),
         ])
     }
-    if flag(args, "keep_hidden", false) { fail tool_core.error("Cannot verify redaction while keeping hidden data.") }
-    let clean = d.sanitized(areas, hits, terms)?
-    let bytes = clean.write()?
-    check_redacted(bytes, terms, areas, args)?
-    d = move clean
     loose.object([
         ("redacted", jn(hits.len())), ("left", jn(0)), ("areas", summary),
-        ("report", loose.object([("verified", loose.flag(true)), ("removed_complete_runs", jn(terms.len())),
-            ("warnings", loose.list([jt("Fresh PDF. Entire intersecting runs, interactive content, attachments and metadata removed.")]))])),
+        ("report", loose.object([
+            ("verified", loose.flag(true)), ("letters", jn(c.letters)), ("pictures", jn(c.pictures)), ("shapes", jn(c.shapes)),
+            ("annotations", jn(c.annotations)), ("fields", jn(c.fields)), ("hidden_texts", jn(c.strings)), ("warnings", warnings),
+        ])),
     ])
 }

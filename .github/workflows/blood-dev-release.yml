@@ -232,13 +232,27 @@ jobs:
           "$app/Contents/MacOS/cowork-server" --version | grep -F "$VERSION"
           "$app/Contents/MacOS/Cowork" --verify-window
           mkdir "$RUNNER_TEMP/shots"
-          # As from the Dock, with its own server. The screen of the runner shows whether it got through the start.
+          # As from the Dock, by a new person. There is no server before the first project.
           open -n "$app"
-          sleep 30
+          sleep 15
           screencapture -x "$RUNNER_TEMP/shots/first-start.png"
+          pkill -f "Cowork Blood.app/Contents/MacOS/Cowork"
+          sleep 3
+          # With a project, the app has to start its own server and connect to it.
+          mkdir -m 700 "$RUNNER_TEMP/home"
+          mkdir "$RUNNER_TEMP/project"
+          printf '{"format":"desktop-1","setup":{"status":"completed","reached":5},"projectsEnabled":true,"projects":["%s"],"lastProject":"%s","tools":true,"autoStart":true}' \
+            "$RUNNER_TEMP/project" "$RUNNER_TEMP/project" > "$RUNNER_TEMP/home/desktop-preferences.json"
+          chmod 600 "$RUNNER_TEMP/home/desktop-preferences.json"
+          open -n "$app" --args --dir "$RUNNER_TEMP/project" --home "$RUNNER_TEMP/home"
+          for _ in {1..30}; do
+            if pgrep -f "Cowork Blood.app/Contents/MacOS/cowork-server" >/dev/null; then break; fi
+            sleep 1
+          done
+          sleep 8
+          screencapture -x "$RUNNER_TEMP/shots/project.png"
           pgrep -lf "Cowork Blood.app" | tee "$RUNNER_TEMP/shots/processes.txt"
-          grep -q "MacOS/Cowork" "$RUNNER_TEMP/shots/processes.txt"
-          grep -q "cowork-server" "$RUNNER_TEMP/shots/processes.txt"
+          grep -q "MacOS/cowork-server" "$RUNNER_TEMP/shots/processes.txt"
 
       - name: Keep the pictures
         if: always()

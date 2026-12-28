@@ -22,7 +22,7 @@ fn comeback_delay(n: u64) -> u64 {
 
 /// The files of saved chats that the server couldn't read and put aside, by name.
 fn damaged_files(home: str) -> Vec<str> needs { std.sys.Fs } {
-    let all = std.sys.Fs.list(std.path.join(home,".cowork")) catch { std.sys.IoError { .. } => return [] }
+    let all = std.sys.Fs.list(host_path.join(home,".cowork")) catch { std.sys.IoError { .. } => return [] }
     [f.name.clone() for f in all if f.name.starts_with("sessions.db.corrupt.")]
 }
 
@@ -33,7 +33,7 @@ fn State.tell_damage(mut s: State) needs { std.sys.Fs } {
         if s.chrome.damaged.contains(file) { continue }
         s.toast(Toast {
             key: "damaged-chats", title: "Your saved chats could not be read", tone: .Bad,
-            about: "Their file was damaged, so Cowork started a new list. The old one is still there: ${std.path.join(std.path.join(s.home,".cowork"),file)}",
+            about: "Their file was damaged, so Cowork started a new list. The old one is still there: ${host_path.join(host_path.join(s.home,".cowork"),file)}",
         })
         // It's too important to miss, so it stays until it is closed.
         s.chrome.toasts[s.chrome.toasts.len()-1].until = std.u64.MAX

@@ -29,8 +29,8 @@ test "journal rejects traversal and links, preserves committed lines after an in
         assert (try Tape.open(ctx, "wf_untouched", .Some("wf_../bad"), false)).is_err()
         let foreign = config.join(ctx.home, "unrelated")
         std.sys.write_text(foreign, "unrelated")?
-        if std.os.target() is .Windows { return }
         std.sys.Fs.remove(tape.path)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(foreign, tape.path)?
         assert (try Tape.open(ctx, "wf_escape", .Some("wf_reverse"), false)).is_err()
         assert (try tape.append(line(3, "no"))).is_err()
@@ -43,7 +43,6 @@ test "journal rejects traversal and links, preserves committed lines after an in
 }
 
 test "an untrusted project cannot indirect the project memory directory or the prompt spill directory" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("workflow-root")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -53,8 +52,9 @@ test "an untrusted project cannot indirect the project memory directory or the p
         std.sys.Fs.make_dir_all(ctx.cwd)?
         std.sys.Fs.make_dir_all(ctx.home)?
         let base = project_dir(ctx)
-        let .Some(parent) = (try std.path.parent(base)).ok() else { assert false; return }
+        let .Some(parent) = (try host_path.parent(base)).ok() else { assert false; return }
         std.sys.Fs.make_dir_all(parent)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(ctx.home, base)?
         let src = r#"
             export const meta = {name:"locked",description:"blocked",phases:["one"]};
@@ -64,7 +64,7 @@ test "an untrusted project cannot indirect the project memory directory or the p
         assert (try Tape.open(ctx, "wf_escaped", .None, false)).is_err()
         assert !std.sys.Fs.exists(config.join(ctx.home, "workflows"))?
         let inputs = tool_files.PrivateRoot.WorkflowInputs.folder(ctx)
-        let .Some(folder) = (try std.path.parent(inputs)).ok() else { assert false; return }
+        let .Some(folder) = (try host_path.parent(inputs)).ok() else { assert false; return }
         std.sys.Fs.make_dir_all(folder)?
         std.sys.Fs.symlink(ctx.home, inputs)?
         let c = parse_call(loose.object([("prompt", loose.text(std.text.repeat("m", 24_500)))]).encode())?

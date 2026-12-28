@@ -9,7 +9,6 @@ priv fn workbook_rpc(home: harness.Home, mut state: OfficeState, method: str, ra
 priv const SHEET_REQUEST: str = r#"{"path":"grid.xlsx"}"#
 
 test "office spreadsheet patch recalculates real cells, reports the written version and rejects stale and escaped edits" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-editor-sheet")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -64,7 +63,6 @@ test "office spreadsheet patch recalculates real cells, reports the written vers
 }
 
 test "office CSV cell edit and restore are atomic and no request supplies an arbitrary staged path or restriction exception" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-editor-csv")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -95,7 +93,6 @@ test "office CSV cell edit and restore are atomic and no request supplies an arb
 }
 
 test "office workbook authored protections remain in force for patches and restores" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-sheet-authors")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -124,7 +121,6 @@ test "office workbook authored protections remain in force for patches and resto
 }
 
 test "office replacement consumes only the application's staged workbook under its private home" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-editor-replace")?
         defer std.r#test.TempDir.close_quiet(move tmp)

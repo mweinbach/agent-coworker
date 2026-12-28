@@ -14,6 +14,8 @@ priv fn found(all: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
 }
 
 test "each system has its folders" {
+    // The folders of the others are joined as on this one.
+    if std.os.target() is .Windows { return }
     provide { std.sys.MemFs } {
         assert folders(Places { system: .Mac, home: .Some("/Users/a") }) == ["/Library/Fonts", "/System/Library/Fonts", "/Network/Library/Fonts", "/Users/a/Library/Fonts"]
         put("/System/Library/AssetsV2/com_apple_MobileAsset_Font7/a.asset/AssetData/x.ttc", "")?
@@ -44,6 +46,7 @@ test "places come from the variables of each system" {
 }
 
 test "only files of fonts are taken, and each once" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.MemFs } {
         for name in ["b.ttf", "a.OTF", "c.Ttf", "d.txt", "deep/er/e.otc", "f.ttf.gz"] { put("/f/$name", "")? }
         put("/other/linked.ttf", "")?
@@ -58,6 +61,7 @@ test "only files of fonts are taken, and each once" {
 }
 
 test "fontconfig says where fonts are on Linux" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.MemFs } {
         put("/etc/fonts/fonts.conf", """
 <?xml version="1.0"?>

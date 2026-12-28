@@ -57,7 +57,7 @@ fn Store.workspace(s: Store, id: str) -> Option<str> needs { std.sys.Fs } {
     if !valid_id(id) { return .None }
     let entries = sessions(read_store(s.state) ?? return .None) ?? return .None
     for (path,stored) in entries.entries_cloned() {
-        if stored == id && std.path.is_abs(path) { return .Some(path.clone()) }
+        if stored == id && host_path.is_abs(path) { return .Some(path.clone()) }
     }
     .None
 }

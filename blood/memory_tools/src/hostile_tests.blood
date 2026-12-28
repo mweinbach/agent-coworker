@@ -1,7 +1,6 @@
 namespace memory_tools
 
 test "links and oversized or invalid files cannot replace an entry or its index" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("memory-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -14,6 +13,7 @@ test "links and oversized or invalid files cannot replace an entry or its index"
         let untouched = config.join(elsewhere, "unrelated.md")
         std.sys.write_text(untouched, "private")?
         for name in ["bad.md", "note.md", "linked.md"] {
+            if std.os.target() is .Windows { return }
             std.sys.Fs.symlink(untouched, config.join(dir, name))?
         }
         let huge = config.join(dir, "huge.md")
@@ -45,7 +45,6 @@ test "links and oversized or invalid files cannot replace an entry or its index"
 }
 
 test "a linked memories root cannot disclose even regular files or accept an index" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("memory-root-link")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -56,6 +55,7 @@ test "a linked memories root cannot disclose even regular files or accept an ind
         std.sys.Fs.make_dir_all(config.join(outside, "_global"))?
         std.sys.write_text(config.join(outside, "_global/x.md"), "elsewhere")?
         std.sys.Fs.make_dir_all(ctx.cowork_home)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(outside, store.memories_base_dir())?
         assert store.list_entries_in_dir(global, "global")?.is_empty()
         assert (try store.refresh_index("global", .None)).is_err()
@@ -127,13 +127,13 @@ test "frontmatter is bounded and a broken or cut header has a deterministic body
 }
 
 test "a substituted shared home cannot redirect any tool to a different synthetic account" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("memory-root-changed")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ctx = fixture_context(tmp.path())?
         let other = config.join(tmp.path(), "other")
         std.sys.Fs.make_dir_all(other)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(other, ctx.cowork_home)?
         let write = parsed(r#"{"action":"write","scope":"global","key":"note","content":"no"}"#)
         let create = parsed(r#"{"action":"create","name":"No","body":"no"}"#)

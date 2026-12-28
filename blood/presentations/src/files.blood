@@ -217,7 +217,7 @@ pub struct EditOptions {
 }
 
 /// Whether two names are the same file, also where big and small letters don't matter.
-fn is_same_name(a: str, b: str) -> bool { std.text.lower(std.path.normalize(a)) == std.text.lower(std.path.normalize(b)) }
+fn is_same_name(a: str, b: str) -> bool { std.text.lower(host_path.normalize(a)) == std.text.lower(host_path.normalize(b)) }
 
 /// Fails when a change to the file itself needs a password that nobody gave. A copy is fine without it, as in PowerPoint.
 fn check_same_file(guard: slide_files.Guard, options: EditOptions) fails { Error } {

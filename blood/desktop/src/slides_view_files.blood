@@ -63,11 +63,11 @@ enum SlidesFileAction {
     Password(str), PasswordBack(bool),
 }
 
-fn slides_extension(path: str) -> str { (std.path.extension(path) ?? "").lower() }
+fn slides_extension(path: str) -> str { (host_path.extension(path) ?? "").lower() }
 
 fn is_slides_path(path: str) -> bool { slides_extension(path) is "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" | "odp" | "otp" | "fodp" }
 
-fn last_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+fn last_name(path: str) -> str { host_path.file_name(path) ?? path.clone() }
 
 /// The name for the new file that an old one is saved as: `Plan.pptx` for `Plan.ppt`, and then `Plan 2.pptx`.
 fn slides_beside(path: str, attempt: u64, macros: bool) -> str {
@@ -78,7 +78,7 @@ fn slides_beside(path: str, attempt: u64, macros: bool) -> str {
     if ext == old { stem.push(" converted") }
     if macros { ext = ext.replace("x","m") }
     if attempt > 1 { stem.push(" $attempt") }
-    std.path.join(std.path.parent(path) ?? "","$stem.$ext")
+    host_path.join(host_path.parent(path) ?? "","$stem.$ext")
 }
 
 // Opening
@@ -464,7 +464,7 @@ priv fn State.slides_saved(mut s: State, v: std.json.Value, ok: bool) {
         s.slides.file.guard = []
         s.slides.file.sealed = false
         s.slides.file.outcome = if was_old { "Saved as ${last_name(saving.path)}. $before stays as it was." } else { "Saved as ${last_name(saving.path)}" }
-        s.browse(std.path.parent(saving.path) ?? "")
+        s.browse(host_path.parent(saving.path) ?? "")
     }
     // Edits that went on meanwhile stay unsaved, and so the editor stays open.
     if s.slides.is_dirty() { s.slides.file.leave = .None; return }

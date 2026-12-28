@@ -89,7 +89,7 @@ fn agent_files(root: str, mut remaining: u64) -> Option<protocol.SkillInterface>
     let sorted: Vec<str> = []
     if files.contains("openai.yaml") { sorted.push("openai.yaml") }
     for file in files {
-        let ext = std.text.ascii_lower_str(std.path.extension(file) ?? "")
+        let ext = std.text.ascii_lower_str(host_path.extension(file) ?? "")
         if file != "openai.yaml" && (ext == "yaml" || ext == "yml") { sorted.push(file.clone()) }
     }
     for name in sorted {

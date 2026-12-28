@@ -430,6 +430,8 @@ priv fn in_ms(ms: i64) -> str needs { std.sys.Clock } fails { aws_auth.AuthError
 priv fn is_clean(error: str) -> bool { !error.contains("made-up") && !error.contains("LEAK") }
 
 test "a credential_process runs once until its keys run out" {
+    // Its commands are for `sh`.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let w = World {
             // The shell gets the command as it is, and the environment that the caller chose.
@@ -452,6 +454,8 @@ test "a credential_process runs once until its keys run out" {
 }
 
 test "the tries of a step find new credentials when the old ones ran out" {
+    // Its commands are for `sh`.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let w = World {
             config: "[profile work]\ncredential_process = if [ -e \"HOME/ran\" ]; then cat \"HOME/second\"; else touch \"HOME/ran\"; cat \"HOME/first\"; fi\n",
@@ -465,6 +469,8 @@ test "the tries of a step find new credentials when the old ones ran out" {
 }
 
 test "a profile that the user picked never gives way to other credentials" {
+    // Its commands are for `sh`.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let default_keys = "[default]\naws_access_key_id = AKIDDEFAULT\naws_secret_access_key = made-up-secret\n"
         // It works with the default profile.
@@ -528,7 +534,7 @@ test "AWS SSO refreshes the login and saves it" {
         assert !paths(s).slice(3, s.requests.len()).contains("POST /token")
         let saved = std.sys.Fs.read_text("${home.path()}/${cached}")?
         assert saved.contains("made-up-new") && saved.contains("made-up-next")
-        assert std.sys.Fs.lstat("${home.path()}/${cached}")?.mode % 512 == 384
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat("${home.path()}/${cached}")?.mode % 512 == 384 }
 
         // The login is over, and nobody else's credentials do instead.
         w.steps = 1
@@ -637,6 +643,8 @@ fn still_runs(path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.
 }
 
 test "nothing goes on after a step was cancelled or ran out of time" {
+    // Its commands are for `sh`.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
         let home = std.r#test.TempDir.with_prefix("bedrock")?
         defer home.close_quiet()
@@ -673,10 +681,19 @@ test "cancelling a stream closes its connection" {
 test "a command that takes too long" {
     provide { std.sys.Host } {
         let began = std.sys.Clock.now()
-        let done = try run_command("echo LEAK; sleep 60", Map.new(), 200)
+        let slow = if std.os.target() is .Windows { "echo LEAK & ping -n 60 127.0.0.1" } else { "echo LEAK; sleep 60" }
+        // `ping` finds its library through this.
+        let env = Map.new<str, str>()
+        if std.sys.Env.var("SystemRoot") is .Some(root) {
+            env.insert("SystemRoot", root.clone())
+            env.insert("PATH", "$root\\System32")
+        }
+        let done = try run_command(slow, env, 200)
         let .Err(e) = done else { assert false; return }
         assert e.why == "the command took too long"
         assert std.sys.Clock.now() - began < 5_000_000_000
+        let fine = run_command("echo hi", Map.new(), 20_000)?
+        assert fine.exit_code == 0 && fine.stdout.trim() == "hi"
     }
 }
 

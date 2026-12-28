@@ -23,7 +23,7 @@ fn State.set_starter_files(mut s: State, paths: Vec<str>) {
             s.error = "Choose files inside the current workspace folder."
             return
         }
-        names.push(std.path.relative(s.root,path))
+        names.push(host_path.relative_link(s.root,path))
     }
     names.sort()
     names.dedup()
@@ -31,7 +31,7 @@ fn State.set_starter_files(mut s: State, paths: Vec<str>) {
 }
 
 priv fn meeting_notes(path: str) -> bool {
-    let name = std.text.ascii_lower_str(std.path.file_name(path) ?? "")
+    let name = std.text.ascii_lower_str(host_path.file_name(path) ?? "")
     let last = std.text.rfind(name,".") ?? name.len()
     if last < name.len() && !(name[last+1..] is "txt" | "md" | "markdown" | "doc" | "docx" | "odt" | "rtf" | "pdf" | "vtt" | "srt") {
         return false
@@ -190,8 +190,8 @@ fn target_menu(s: State) -> Vec<MenuItem> {
 }
 
 priv fn file_summary(files: Vec<str>) -> str {
-    let first = std.path.file_name(files[0]) ?? files[0].clone()
-    if files.len() == 2 { "$first · ${std.path.file_name(files[1]) ?? files[1].clone()}" }
+    let first = host_path.file_name(files[0]) ?? files[0].clone()
+    if files.len() == 2 { "$first · ${host_path.file_name(files[1]) ?? files[1].clone()}" }
     else if files.len() > 2 { "$first + ${files.len()-1} more" }
     else { move first }
 }
@@ -336,6 +336,8 @@ priv fn press_home(mut scene: ui.Scene<Msg>, mut s: State, box: ui.Rect) {
 }
 
 test "landing target menu, native picker and file suggestions use separate actions without submitting the draft" {
+    // The folders of the sample are ones of a Mac.
+    if std.os.windows() { return }
     let s = fixture("default")
     let window = ui.Scene.open<Msg>(4096,1040.0,760.0)
     let sh = ui.FakeShell {}
@@ -353,7 +355,7 @@ test "landing target menu, native picker and file suggestions use separate actio
     press_home(mut window,mut s,choose)
     assert s.effects.len() == 1 && s.effects[0] is .StarterFiles
     s.effects.clear()
-    s.act(.StarterFiles([std.path.join(s.root,"a/notes.md"),std.path.join(s.root,"b/notes.md")]))
+    s.act(.StarterFiles([host_path.join(s.root,"a/notes.md"),host_path.join(s.root,"b/notes.md")]))
     assert s.effects.is_empty() && s.starter_files.len() == 2 && s.attachments.is_empty()
     window.invalidate()
     let _ = window.step_with(s,mut sh,ui.OutlineText {},draw)
@@ -362,7 +364,7 @@ test "landing target menu, native picker and file suggestions use separate actio
     assert s.draft_text().contains("a/notes.md") && s.draft_text().contains("b/notes.md")
     assert s.attachments.is_empty() && s.starter_files.is_empty() && s.pending.is_empty() && s.effects.is_empty()
     let text = s.draft_text()
-    s.act(.StarterFiles([std.path.join(s.root,"late.md")]))
+    s.act(.StarterFiles([host_path.join(s.root,"late.md")]))
     assert s.starter_files.is_empty() && s.draft_text() == text
     press_home(mut window,mut s,target)
     s.act(.Popup(.Pick(0)))

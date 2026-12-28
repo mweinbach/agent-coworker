@@ -91,6 +91,8 @@ struct Chrome {
     write_first: Option<u64> = .Some(0),
     /// The field that a menu of the system asked for, with the number of tries.
     write_in: Option<(ui.Id,u64)> = .None,
+    /// The name of the last alert of each chat.
+    alerts: Map<str,str> = Map.new(),
     /// Chats that were deleted since the small windows last looked.
     gone: Vec<str> = [],
     /// The projects that have a connection, and whether an agent works in one of them or in another window. The event

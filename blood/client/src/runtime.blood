@@ -98,7 +98,7 @@ priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs, std.sy
     let file = if std.os.target() is .Windows { "cowork-server.exe" } else { "cowork-server" }
     // The name we were started with can be anything when another program starts us, so ask the system first.
     if runtime.argv0 != "" && (try std.sys.Process.self_path()) is .Ok(own) {
-        let sibling = config.join(std.path.parent(config.canonicalize(own)) ?? ".",file)
+        let sibling = config.join(host_path.parent(config.canonicalize(own)) ?? ".",file)
         if std.sys.Fs.exists(sibling) ?? false { return sibling }
     }
     let program = runtime.argv0.clone()
@@ -115,7 +115,7 @@ priv fn discover(o: Options, runtime: Runtime) -> str needs { std.sys.Fs, std.sy
         if found == "" { fail no_binary }
         found
     }
-    let dir = std.path.parent(executable) ?? fail no_binary
+    let dir = host_path.parent(executable) ?? fail no_binary
     let sibling = config.join(dir,file)
     if !(std.sys.Fs.exists(sibling) ?? false) { fail no_binary }
     sibling

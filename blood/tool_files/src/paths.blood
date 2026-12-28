@@ -10,7 +10,8 @@ pub fn lexical_path(ctx: tool_core.Context, path: str) -> str fails { tool_core.
     if raw.trim().is_empty() { fail tool_core.error("filePath must not be empty") }
     if raw.len() > MAX_PATH || raw.contains("\0") { fail tool_core.error("Invalid or overlong file path.") }
     let flavor = std.path.host_flavor()
-    let full = config.resolve_lexically(ctx.cwd, raw, flavor)
+    let joined = config.resolve_lexically(ctx.cwd, raw, flavor)
+    let full = if flavor == .Windows { joined.replace("/", "\\") } else { joined }
     if full.len() > MAX_PATH || !std.path.is_abs_in(flavor, full) { fail tool_core.error("Invalid or overlong file path.") }
     full
 }
@@ -25,7 +26,7 @@ pub fn hidden_roots(ctx: tool_core.Context) -> Vec<str> needs { std.sys.Fs } {
     // A workspace can be a nested checkout of a larger project.
     let up = ctx.cwd.clone()
     for _step in 0..256 {
-        let .Ok(dir) = try std.path.parent(up) else { break }
+        let .Ok(dir) = try host_path.parent(up) else { break }
         if dir == up || dir == ctx.home || dir.is_empty() { break }
         paths.push(config.join(dir, ".cowork/auth"))
         up = move dir
@@ -135,6 +136,8 @@ priv fn Access.check_names(how: Access, ctx: tool_core.Context, path: str, roots
 /// These three system aliases are the spellings shipped on macOS.
 fn fixed_root(dir: str) -> str needs { std.sys.Fs } {
     let p = config.absolute(dir)
+    // A name such as RUNNER~1 is another spelling of the same folder, unlike a link.
+    if std.os.target() is .Windows && !config.has_link(p) { return config.canonicalize(p) }
     if std.os.target() is .MacOs && under_one(p, ["/tmp", "/var", "/etc"]) { return "/private".concat(p) }
     p
 }
@@ -185,7 +188,7 @@ priv fn check_write(ctx: tool_core.Context, path: str, how: Access) needs { std.
         }
     }
     if in_home(ctx, path) {
-        let quick = (try std.path.parent(work)) == .Ok(config.canonicalize(config.join(ctx.cowork_home, "chats")))
+        let quick = (try host_path.parent(work)) == .Ok(config.canonicalize(config.join(ctx.cowork_home, "chats")))
         if !(scratch && quick) { fail tool_core.error("Write access to protected Cowork state directory is blocked: $path") }
     }
     let inputs = config.join(ctx.cwd, ".ModelScratchpad/workflows/inputs")

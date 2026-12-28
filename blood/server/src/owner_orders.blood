@@ -86,7 +86,7 @@ fn owner_root(raw: str, base: str, open: [str]) -> str needs { std.sys.Fs } fail
     if overlaps(path,base) && !is_chat_folder(path,base) { fail refused(403,"Cowork keeps its own data in this folder. Choose another one.") }
     for other in open {
         if overlaps(path,other) {
-            fail refused(409,"This folder shares files with ${std.path.file_name(other) ?? other}, which stays open while an agent works. Let it finish first.")
+            fail refused(409,"This folder shares files with ${host_path.file_name(other) ?? other}, which stays open while an agent works. Let it finish first.")
         }
     }
     path

@@ -166,7 +166,7 @@ fn open_word(move read: WordRead, installed: Vec<drawing_fonts.Installed>) -> Wo
 
 /// Where saving puts the new file: `Plan.docx` for `Plan.doc`, then `Plan 2.docx`, and with macros `Plan.docm`.
 fn WordFile.new_path(f: WordFile, number: u64) -> str {
-    let old = std.path.extension(f.path) ?? ""
+    let old = host_path.extension(f.path) ?? ""
     let stem = f.path.strip_suffix(".$old") ?? f.path.clone()
     let word = match f.copy {
         .Some(.Signed) => " unsigned"

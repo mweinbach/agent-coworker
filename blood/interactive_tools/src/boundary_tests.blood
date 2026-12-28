@@ -30,7 +30,6 @@ test "dismissal at the program boundary stops late calls and shorthand secrets a
 }
 
 test "invalid tool names and a missing interactive client have no effects" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let ctx = tool_core.Context.local("/missing-workspace", "/missing-account")
         assert (try run(ctx,"unknown",loose.object([]))) is .Err(_)
@@ -70,7 +69,6 @@ test "untrusted YAML has bounded triggers, aliases, decoded size, and recursion"
 }
 
 test "invalid UTF-8, multiple names and roots with a common prefix" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("read-limits")?
         defer std.r#test.TempDir.close_quiet(move tmp)

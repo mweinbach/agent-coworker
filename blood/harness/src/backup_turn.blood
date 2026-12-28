@@ -27,7 +27,7 @@ priv fn opted_in(home: Home, d: storage.SessionData) -> bool needs { std.sys.Fs 
 /// Never infer a project from a caller-supplied request, model path or a
 /// backup's workingDirectory. A moved or replaced directory loses its grant.
 priv fn backup_identity(home: Home) -> str needs { std.sys.Fs } fails { protocol.Fault } {
-    if !std.path.is_abs(home.cwd) || home.cwd.len() > 4096 || home.root.len() > 4096
+    if !host_path.is_abs(home.cwd) || home.cwd.len() > 4096 || home.root.len() > 4096
         || config.is_inside(home.root,home.cwd) || config.canonicalize_physical(home.cwd) != home.cwd {
         fail invalid("Automatic backups require an independent workspace.")
     }

@@ -47,7 +47,6 @@ priv fn recorded_answers(args: std.json.Value) -> std.json.Value fails { tool_co
 }
 
 test "all three tools and the prompt index against Rust's temporary office skills" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("interactive-interop")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -72,7 +71,10 @@ test "all three tools and the prompt index against Rust's temporary office skill
             let host = std.sync.Shared.new_mutex(record)
             defer release_record(move host)
             let answer = provide { ClientHost(host.share()) } { run(ctx, name, args)?.value() }
-            let output = if name == "skill" && answer.as_str() is .Some(s) { loose.text(s.replace(ctx.cwd, "WORKSPACE")) } else { answer }
+            let output = if name == "skill" && answer.as_str() is .Some(s) {
+                let plain = s.replace(ctx.cwd, "WORKSPACE")
+                loose.text(if std.os.target() is .Windows { plain.replace("\\", "/") } else { plain })
+            } else { answer }
             assert interop.difference(name, output, interop.get(case, "output")).is_none()
         }
     }

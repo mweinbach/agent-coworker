@@ -47,9 +47,9 @@ struct Samples {
 }
 
 /// What a step needs from outside.
-bundle PerfHost = { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, drawing_fonts.FontFiles }
+bundle PerfHost = { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui_desktop.Host, drawing_fonts.FontFiles }
 
-fn ui_perf(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+fn ui_perf(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui_desktop.Host } {
     let cases = PERF_CASES.split("\n")
     let o = PerfOptions {}
     let i: u64 = 1
@@ -95,7 +95,7 @@ priv fn run_case(name: str, o: PerfOptions) -> bool needs { PerfHost } {
         r.w.invalidate()
         let _ = r.turn()
         let _ = r.sh.present_offscreen(mut r.w,.Rebuild { cause: .Msg },true)
-        if !r.sh.screenshot(std.path.join(o.pictures,"$name.png")) { std.sys.Stdio.eprintln("Could not write the picture of $name."); return false }
+        if !r.sh.screenshot(host_path.join(o.pictures,"$name.png")) { std.sys.Stdio.eprintln("Could not write the picture of $name."); return false }
     }
     t.commits = std.num.min(t.commits,std.u64.MAX)
     let sorted = t.cpu.clone()
@@ -165,7 +165,7 @@ priv fn Rig.open(o: PerfOptions) -> Rig needs { PerfHost } {
     for i in 0..3 { r.answers.insert(perf_chat(i),perf_answer(perf_chat(i),if i < 2 { o.items } else { 10 })) }
     if !r.sh.is_open() { return r }
     let _ = r.sh.font(FACE_DISPLAY,display_font(),0)
-    let files = typeface_files(std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-perf-fonts"))
+    let files = typeface_files(host_path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-perf-fonts"))
     for i in 0..files.len() { let _ = r.sh.font(FACE_INTER+i.to_u8(),files[i],0) }
     let _ = r.rest()
     // The pipelines and the first letters are made outside the timer.
@@ -519,7 +519,7 @@ priv fn perf_deck() -> str {
 
 priv fn Rig.play_previews(mut r: Rig, mut t: Samples) needs { PerfHost } {
     r.start_long()
-    let table = std.path.join(PERF_ROOT,"metrics_500x20.csv")
+    let table = host_path.join(PERF_ROOT,"metrics_500x20.csv")
     let _ = r.time(mut t) { mut r => r.act(.ViewFile(table.clone())) }
     let done = read_perf_table(table,r.d.main.browser.stamp)
     let _ = r.time(mut t) { mut r => { r.d.main.accept_job(std.mem.replace(mut done,.TextPicture { place: "", shown: .None })); r.w.invalidate() } }
@@ -533,7 +533,7 @@ priv fn Rig.play_previews(mut r: Rig, mut t: Samples) needs { PerfHost } {
     }
     if far < 1000.0 { r.problem = "The table did not scroll."; return }
     for i in 0..8 { let _ = r.time(mut t) { mut r => r.input(.Wheel { x, y, dy: 0.0, dx: if i < 4 { 240.0 } else { -240.0 } }) } }
-    let deck = std.path.join(PERF_ROOT,"perf_deck.pptx")
+    let deck = host_path.join(PERF_ROOT,"perf_deck.pptx")
     let _ = r.time(mut t) { mut r => r.act(.ViewFile(deck.clone())) }
     let outline = std.json.Value.parse(perf_deck()) ?? .Null
     let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(r.stand.desk.book.clone()))
@@ -598,14 +598,14 @@ priv fn perf_state(_items: u64) -> State {
     s.browser.folder = s.root.clone()
     let folders = ["src","crates","docs","tests"]
     for k in 0..4 {
-        let folder = std.path.join(s.root,folders[k])
+        let folder = host_path.join(s.root,folders[k])
         s.browser.items.push(Entry { path: folder.clone(), name: folders[k].clone(), folder: true, bytes: 0 })
         s.browser.open.insert(folder.clone(),true)
         let inside: Vec<Entry> = []
-        for i in 0..20 { let name = "module_${k}_${two_places(i)}.${if k == 2 { "md" } else { "rs" }}"; inside.push(Entry { path: std.path.join(folder,name), name, folder: false, bytes: 2048+i*512 }) }
+        for i in 0..20 { let name = "module_${k}_${two_places(i)}.${if k == 2 { "md" } else { "rs" }}"; inside.push(Entry { path: host_path.join(folder,name), name, folder: false, bytes: 2048+i*512 }) }
         s.browser.inside.insert(folder,inside)
     }
-    for i in 0..16 { let name = "config-${two_places(i)}.toml"; s.browser.items.push(Entry { path: std.path.join(s.root,name), name, folder: false, bytes: 1024+i*256 }) }
+    for i in 0..16 { let name = "config-${two_places(i)}.toml"; s.browser.items.push(Entry { path: host_path.join(s.root,name), name, folder: false, bytes: 1024+i*256 }) }
     s
 }
 

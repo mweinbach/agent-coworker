@@ -38,7 +38,7 @@ priv fn shell_in(programs: [str], env: std.sys.EnvMap, os: std.os.Os) -> Option<
 /// Where the program is, looked up in the `PATH` of `env`.
 priv fn program_in(name: str, env: std.sys.EnvMap, os: std.os.Os) -> Option<str> needs { std.sys.Fs } {
     let names = runtime_core.program_names(name, env.get("PATHEXT") ?? "", os)
-    if name.starts_with("/") { return if can_start(name) { .Some(name.clone()) } else { .None } }
+    if name.starts_with("/") || (os is .Windows && std.path.is_abs_in(.Windows,name)) { return if can_start(name) { .Some(name.clone()) } else { .None } }
     for dir in runtime_core.split_paths(env.get("PATH") ?? "", os) {
         if dir.trim() == "" { continue }
         for n in names {

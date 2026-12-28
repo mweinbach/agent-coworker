@@ -51,7 +51,7 @@ fn State.finish_making(mut s: State) {
     if problem == "" && kind != .Folder { problem = cannot_make(name) }
     s.browser.rename_error = problem.clone()
     if problem != "" { return }
-    s.effects.push(.MakeEntry { path: std.path.join(folder,name), is_folder: kind == .Folder })
+    s.effects.push(.MakeEntry { path: host_path.join(folder,name), is_folder: kind == .Folder })
 }
 
 fn State.stop_making(mut s: State) { s.browser.making = .None; s.browser.rename_error = "" }
@@ -100,8 +100,8 @@ fn new_bytes(name: str, now: str) -> Vec<u8> fails { FileError } {
 /// Makes the entry on the disk, shows it in the tree, and opens a file. Only paths below the project get here.
 fn State.make_entry(mut s: State, path: str, is_folder: bool) needs { std.sys.Fs, std.sys.Clock } {
     if s.browser.making.is_none() { return }
-    let name = std.path.file_name(path) ?? ""
-    let folder = std.path.parent(path) ?? ""
+    let name = host_path.file_name(path) ?? ""
+    let folder = host_path.parent(path) ?? ""
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
     put_entry(s.root,folder,name,is_folder,now) catch { FileError { message } => { s.browser.rename_error = message; return } }
     s.stop_making()
@@ -113,7 +113,7 @@ fn State.make_entry(mut s: State, path: str, is_folder: bool) needs { std.sys.Fs
 
 priv fn put_entry(root: str, folder: str, name: str, is_folder: bool, now: str) needs { std.sys.Fs } fails { FileError } {
     let failed = FileError { message: "Could not make it here. The folder may be read-only." }
-    let path = std.path.join(folder,name)
+    let path = host_path.join(folder,name)
     // A linked folder can lead out of the project.
     let real = std.path.resolve(folder) catch { std.sys.IoError { .. } => fail FileError { message: "This folder is gone." } }
     let base = std.path.resolve(root) catch { std.sys.IoError { .. } => fail failed }
@@ -148,7 +148,7 @@ fn making_row(s: State, making: Making, depth: u64, mut v: ui.View<Msg>, p: Pain
 fn tree_head(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !s.project_folder() || s.browser.folder == "" { return }
     v.row("files-head",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v =>
-        caption(mut v,"name",std.path.file_name(s.root) ?? s.root.clone(),p.dim,13.0,1,true)
+        caption(mut v,"name",host_path.file_name(s.root) ?? s.root.clone(),p.dim,13.0,1,true)
         glyph(mut v,p,"file","file-plus","New file",false,.File(.Create("",.File)))
         glyph(mut v,p,"folder","folder-plus","New folder",false,.File(.Create("",.Folder)))
         menu_button(mut v,p,s,"new-more","chevron-down","More kinds of files") { new_items("",.None) }

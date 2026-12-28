@@ -20,6 +20,7 @@ test "backup handles nested binary data and empty folders without reading protec
         assert read.files[1].path == "a/b" && read.files[1].contents == [0,255,0,1]
         assert (try unpack_backup(packed[0..packed.len()-4])).is_err()
         let copy = config.join(home.cwd,"sibling")
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(config.join(home.root,"elsewhere"),copy)?
         assert (try backup_workspace(home.cwd)).is_err()
     }

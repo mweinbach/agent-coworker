@@ -68,7 +68,7 @@ needs { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host } fails { 
         stack[i].next += 1
         let name = stack[i].names[next].name
         let dir = stack[i].names[next].kind == .Dir
-        let path = std.path.join(stack[i].dir, name)
+        let path = host_path.join(stack[i].dir, name)
         let normal = if windows { path.replace("\\", "/") } else { path.clone() }
         if !filters.search(normal, name, dir, stack[i].git_from) { continue }
         if dir {

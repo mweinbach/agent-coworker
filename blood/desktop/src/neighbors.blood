@@ -270,11 +270,11 @@ fn AllWindows.mark_done(mut d: AllWindows, root: str, chat: str) {
 }
 
 /// Sends what the followed project wants to say. It has no window, so nothing else that it asks for matters.
-fn State.run_held(mut h: State, worker: client.Worker) needs { ui.desktop.Host, std.sys.Process } {
+fn State.run_held(mut h: State, worker: client.Worker) needs { ui_desktop.Host, std.sys.Process, std.sys.Clock } {
     for e in std.mem.take(mut h.effects) {
         match e {
             .Send(raw) => if !worker.send(raw) { worker.stop(); return }
-            .Notify(chat) => if h.notify { let _ = post_alert(chat) }
+            .Notify(chat) => if h.notify { let _ = post_alert(chat,mut h.chrome.alerts) }
             _ => {}
         }
     }

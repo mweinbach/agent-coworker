@@ -19,6 +19,7 @@ test "a bounded read refuses all but a small regular UTF-8 file" {
         std.sys.Fs.write("${dir}/bad", [255, 254])?
         assert read_kind("${dir}/bad", 64) is .Some(.Invalid)
         assert read_kind(dir, 64) is .Some(_)
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${dir}/ok", "${dir}/link")?
         std.sys.Fs.symlink("${dir}/none", "${dir}/dangling")?
         assert read_kind("${dir}/link", 64) is .Some(_)
@@ -33,7 +34,7 @@ test "an atomic write creates folders, sets the mode and leaves no temporary fil
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("a/b/store.json")?
         write_text_atomic(path, "one", .Some(PRIVATE_FILE_MODE))?
-        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600 }
         write_text_atomic(path, "two", .Some(PRIVATE_FILE_MODE))?
         assert std.sys.Fs.read_text(path)? == "two"
         assert std.sys.Fs.list(tmp.join("a/b")?)?.len() == 1

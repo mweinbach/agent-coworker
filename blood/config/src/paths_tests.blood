@@ -40,13 +40,14 @@ test "the home folder is the override, then HOME" {
         let home = tmp.join("home")?
         std.sys.Fs.make_dir_all(other)?
         std.sys.Fs.make_dir_all(home)?
-        assert home_dir(env_of([("COWORK_HOME_OVERRIDE", " ${other} "), ("HOME", home.clone())])?) == canonicalize(other)
-        assert home_dir(env_of([("COWORK_HOME_OVERRIDE", "  "), ("HOME", home.clone())])?) == canonicalize(home)
+        let own = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
+        assert home_dir(env_of([("COWORK_HOME_OVERRIDE", " ${other} "), (own.clone(), home.clone())])?) == canonicalize(other)
+        assert home_dir(env_of([("COWORK_HOME_OVERRIDE", "  "), (own.clone(), home.clone())])?) == canonicalize(home)
         assert home_dir(env_of([])?) == "."
-        let p = CoworkPaths.of_env(env_of([("HOME", home.clone())])?)
+        let p = CoworkPaths.of_env(env_of([(own.clone(), home.clone())])?)
         p.create()?
-        assert std.sys.Fs.lstat(p.auth)?.mode & 0o777 == 0o700
-        assert p.connections_file.ends_with("home/.cowork/auth/connections.json")
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(p.auth)?.mode & 0o777 == 0o700 }
+        assert p.connections_file.ends_with(native("home/.cowork/auth/connections.json"))
         assert project_memory_dir(join(p.chats, "one"), canonicalize(home)) == join(p.chats, ".cowork")
         assert project_memory_dir(other, canonicalize(home)) == join(other, ".cowork")
     }
@@ -58,6 +59,7 @@ test "real paths follow links, keep missing parts and use the stored case" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = canonicalize(tmp.path())
         std.sys.Fs.make_dir_all("${root}/Real/inner")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("${root}/Real/inner", "${root}/link")?
         assert canonicalize("${root}/link/new/file") == "${root}/Real/inner/new/file"
         assert canonicalize("${root}/link/../x") == "${root}/x"

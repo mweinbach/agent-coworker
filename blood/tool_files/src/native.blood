@@ -13,6 +13,17 @@ pub shareable extern service FileSys {
     @target(os: "linux")
     priv fn dents(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "getdents64";
 
+    @target(os: "windows")
+    priv fn final_name(handle: u64, @ptr mut out: [u16], room: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    @target(os: "windows")
+    priv fn replace_file(@ptr old: [u16], @ptr new: [u16], backup: u64, flags: u32, a: u64, b: u64) -> i32 = "ReplaceFileW";
+    @target(os: "windows")
+    priv fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    @target(os: "windows")
+    priv fn windows_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    priv fn pause(ms: u32) = "Sleep";
+
     @target(os: "macos", os: "linux")
     priv fn open_at(dir: i32, name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
     @target(os: "macos", os: "linux")
@@ -75,6 +86,7 @@ fn real_name(fd: std.os.Fd) -> str needs { FileSys, std.sys.Fs } fails { tool_co
         if !path.starts_with("/") || path.ends_with(" (deleted)") { fail unverified }
         return path
     }
+    if std.os.target() is .Windows { return config.from_final_path(windows_name(fd) ?? fail unverified) }
     fail unverified
 }
 

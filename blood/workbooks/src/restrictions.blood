@@ -95,7 +95,7 @@ fn check_write_lock(lock: sheet_model.WriteLock, permission: Permission) fails {
 }
 
 /// Whether two names are the same file on a computer that doesn't tell apart upper and lower case.
-fn is_same_name(a: str, b: str) -> bool { std.text.lower(std.path.normalize(a)) == std.text.lower(std.path.normalize(b)) }
+fn is_same_name(a: str, b: str) -> bool { std.text.lower(host_path.normalize(a)) == std.text.lower(host_path.normalize(b)) }
 
 /// Said after a change that didn't keep to the restrictions.
 fn push_overridden(mut notes: Vec<str>, book: sheet_model.Workbook, permission: Permission) {

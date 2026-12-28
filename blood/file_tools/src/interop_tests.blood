@@ -29,12 +29,14 @@ test "blood_file_tools.rs: deterministic Rust outcomes for files, byte-for-byte 
         for test_case in tests {
             let tool = interop.str_in(test_case, "name")
             let args = interop.get(test_case, "args")
+            // Windows takes this name for a device.
+            if std.os.target() is .Windows && loose.string_at(args, if tool == "read" { "filePath" } else { "path" }) == .Some("nul.dat") { continue }
             let rust = interop.str_in(test_case, "answer").replace("WORKSPACE", ctx.cwd)
             let actual = match try invoke(ctx, tool, args) {
                 .Ok(o) => o.text() ?? "missing text"
                 .Err(e) => e.message
             }
-            std.test.assert_eq("$tool ${args.encode()} got ${actual.clone()} expected ${rust.clone()}", actual, rust)
+            std.test.assert_eq("$tool ${args.encode()} got ${actual.clone()} expected ${rust.clone()}", slashed(actual), slashed(rust))
             let after = interop.get(test_case, "after")
             if !after.is_null() {
                 let file = config.join(ctx.cwd, interop.str_in(args, "filePath"))

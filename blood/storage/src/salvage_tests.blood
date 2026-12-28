@@ -1,0 +1,63 @@
+namespace storage
+
+priv fn chat(at: u64) -> str { "chat-${1000 + at}" }
+
+priv fn fill(root: str, chats: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    Error, bsqlite.Error, std.os.Errno, std.sys.IoError
+} {
+    let db = SessionDb.open(OpenOptions { root_dir: root.clone() })?
+    defer SessionDb.close(move db)
+    db.write("test", |mut tx: bsqlite.Database| {
+        for i in 0..chats {
+            add_session(mut tx, chat(i), .None)?
+            let words = std.text.join(["word $i $n" for n in 0..600], " ")
+            let _ = tx.exec_params("INSERT INTO session_state (session_id, system_prompt, messages_json, todos_json) VALUES (?1, '', ?2, '[]')",
+                [text(chat(i)), text("[\"${words}\"]")])?
+        }
+    })?
+}
+
+test "one damaged spot costs few chats and the rest open as before" {
+    provide { std.sys.Host } {
+        let chats: u64 = 40
+        let spots: Vec<u64> = [12, 60, 120, 150]
+        for at in spots {
+            let tmp = std.r#test.TempDir.with_prefix("storage-salvage")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            fill(tmp.path(), chats)?
+            let path = std.path.join(tmp.path(), "sessions.db")
+            let bytes = std.sys.Fs.read(path)?
+            assert bytes.len() > 4096 * 40
+            for i in (4096 * at)..(4096 * (at + 1)) { bytes[i] = 255 }
+            let done = {
+                let key = std.crypto.SipKey.random()?
+                std.sys.Fs.write(path, bytes)?
+                repair(path, std.path.join(tmp.path(), "sessions"), key, 1_000)?
+            }
+            assert std.sys.Fs.read(done.backup)? == bytes
+            let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+            defer SessionDb.close(move db)
+            let left = count(mut db, "SELECT count(*) FROM sessions")?
+            assert left == done.chats.to_i64()
+            // Only the few pages with the names of the tables or the start of the list would cost everything.
+            assert left >= 20
+            assert count(mut db, "SELECT count(*) FROM session_state WHERE length(messages_json) > 4000")? >= 20
+            assert count(mut db, "SELECT count(*) FROM session_state")? == left
+            assert db.repaired is .None
+            for entry in std.sys.Fs.list(tmp.path())? { assert !entry.name.contains(".rescue") }
+        }
+    }
+}
+
+test "a repair that was killed before its last step is finished by the next start" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-half-repaired")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill(tmp.path(), 2)?
+        let path = std.path.join(tmp.path(), "sessions.db")
+        std.sys.Fs.rename(path, "${path}.rescued")?
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        assert count(mut db, "SELECT count(*) FROM sessions")? == 2
+    }
+}

@@ -74,6 +74,7 @@ struct State {
     /// Bring the window to the front.
     raise: bool = false,
     verifying_exit: bool = false,
+    kept: KeptDrafts = KeptDrafts {},
     reconnect: bool = false,
     ready_once: bool = false,
     /// Why the last connection ended.
@@ -85,6 +86,10 @@ struct State {
     active: str = "",
     /// The chats with a turn that goes on out of view.
     away: Vec<str> = [],
+    /// Whether a small window has a chat that works. Those share the server with the main one.
+    others_work: bool = false,
+    /// What the chats out of view ask.
+    away_asks: Vec<AwayAsk> = [],
     title: str = "New chat",
     chats: Vec<Chat> = [],
     extensions: Registry = Registry {},
@@ -271,6 +276,15 @@ enum Effect {
     WordSaveAs, WordPicture,
     WritePdf(PdfWrite), WriteText(TextWrite),
     Reveal(str), OpenFile(str,bool), Trash(str), RenameFile(str,str), MakeEntry { path: str, is_folder: bool },
+}
+
+/// Whether this only concerns the disk, so that a lost connection must not lose it.
+fn Effect.is_local(e: Effect) -> bool {
+    match e {
+        .Remember | .KeepChats | .WritePdf(_) | .WriteText(_) | .MakeEntry { .. } | .Trash(_) | .RenameFile(_,_) | .Reveal(_) | .OpenFile(_,_) => true
+        .SaveDiagnostics | .SaveReport | .OpenLogs | .OpenUrl(_) | .ReadLook | .ReadEase | .ReadZone => true
+        _ => false
+    }
 }
 
 enum Msg {
@@ -704,7 +718,7 @@ fn State.draft_key(s: State) -> str { "${s.root.len()}:${s.root}${s.active}" }
 fn State.remember_draft(mut s: State) -> bool {
     let key = s.draft_key()
     if s.message_length() == 0 && s.attachments.is_empty() && s.references.is_empty() { let _ = s.drafts.remove(key); return true }
-    if s.drafts.len() >= 48 && !s.drafts.contains(key) {
+    if s.drafts.len() >= MOST_DRAFTS && !s.drafts.contains(key) {
         s.error = "Too many drafts. Send or clear an older draft."
         return false
     }

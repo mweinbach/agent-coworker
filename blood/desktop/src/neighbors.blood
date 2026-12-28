@@ -55,7 +55,7 @@ fn State.left_behind(mut s: State) -> State {
     let h = State {
         root: s.root.clone(), one_off: s.one_off, home: s.home.clone(), server: s.server.clone(), launch: s.launch.clone(),
         profile_loaded: true, link: s.link, ready_once: true, tool_lineage: s.tool_lineage, side: false, serial: s.serial, notify: s.notify,
-        chats: s.chats.clone(), chat_range: s.chat_range, list_generation: s.list_generation, away: s.away.clone(),
+        chats: s.chats.clone(), chat_range: s.chat_range, list_generation: s.list_generation, away: s.away.clone(), away_asks: s.away_asks.clone(),
         active: s.active.clone(), running: s.running.clone(), prompt: s.prompt.clone(), screen: .Chat,
     }
     h.chrome.whole = s.chrome.whole.clone()
@@ -87,6 +87,7 @@ fn State.connect_again(mut s: State) {
 priv fn State.take_back(mut s: State, h: State) {
     s.serial = std.num.max(s.serial,h.serial)
     s.away = [x.clone() for x in h.away if x != s.active]
+    s.away_asks = [a.clone() for a in h.away_asks if a.chat != s.active]
     let open = if s.chat_at(s.active) is .Some(at) { Option.Some(s.chats[at].clone()) } else { Option.None<Chat> }
     s.chats = h.chats.clone()
     s.chat_range = h.chat_range

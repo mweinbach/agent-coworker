@@ -107,6 +107,7 @@ fn FaxBits.row_end(mut b: FaxBits, data: [u8]) -> bool {
 }
 
 /// How the rows of a fax in a PDF are written, from the entries that tell about it there.
+@derive(Copy)
 pub struct FaxRows {
     /// `K`: below 0 for group 4, 0 for group 3, and above 0 when that has rows that only say how they differ.
     pub k: f64

@@ -140,8 +140,7 @@ fn Interpreter.cut_text(mut m: Interpreter, args: [Operand], op: Operand, t: Mat
         let letter = letters[i]
         let at = lo + letter.at
         let next = if i + 1 < letters.len { lo + letters[i + 1].at } else { lo + text.len() }
-        let gone = false
-        for s in spans { if at < s.1 && (next > s.0 || at > s.0) && (next > at || at > s.0) { gone = true; break } }
+        let gone = for s in spans { if at < s.1 && (next > s.0 || at > s.0) && (next > at || at > s.0) { break true } } else { false }
         if !gone && !near.is_empty() {
             // Where the letters of these are isn't known well enough to keep a part.
             if !font.is_plain || font.is_vertical { gone = !zones.is_empty() }
@@ -458,7 +457,7 @@ fn subpaths(path: drawing.Path) -> Vec<drawing.Path> {
             i += 1
             out[i].move_to(start.x, start.y)
         }
-        out[i].segments.push(s.clone())
+        out[i].segments.push(s)
     }
     out
 }

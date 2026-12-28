@@ -308,11 +308,11 @@ fn Book.redraw_fields(mut d: Book, touched: [u64], mut c: Cleanup) fails { tool_
             let g = d.geometry(page)?
             let field = d.field_of(id)
             let is_changed = included(touched, field) || included(touched, id) || included(touched, d.get(id, "MK"))
-            if is_changed { d.set(field, "RV", 0); let _ = try d.update_widget(field, id) }
+            if is_changed { d.set(field, "RV", 0); d.redraw(field, id) }
             if c.judge.knows((try d.drawn_text(id, g)).ok() ?? "") {
                 // Its drawing still shows it, whatever its value is.
                 d.set(id, "AP", 0)
-                if !is_changed { let _ = try d.update_widget(field, id) }
+                if !is_changed { d.redraw(field, id) }
                 if c.judge.knows((try d.drawn_text(id, g)).ok() ?? "") { d.drop_field(field) }
                 c.fields += 1
             }
@@ -358,7 +358,7 @@ fn Book.empty_unused(mut d: Book, mut c: Cleanup) needs { tool_core.Host } fails
             if look == 0 { continue }
             if d.offers(look, gone) {
                 let s = Scene { page: 0, geometry: g.clone(), resources: 0 }
-                let _ = try d.appearance_of(id, look, g, mut s)
+                d.appearance_of(id, look, g, mut s)?
                 shown.append_copy(s.used)
                 shown.push(look)
             }

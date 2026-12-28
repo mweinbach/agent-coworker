@@ -129,7 +129,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `file_tools/` | `file_tools` | `crates/cowork-tools/` | Read, write, edit, glob, grep and text from documents |
 | `shell_tools/` | `shell_tools` | `crates/cowork-tools/` | Bash, the prepared runtime and the project sandbox |
 | `web_tools/` | `web_tools` | `crates/cowork-tools/` | Fetch, downloads and search with the configured backend |
-| `pdf_tools/` | `pdf_tools` | `crates/cowork-tools/` | Ten tools for PDF text, pictures, search, changes and export |
+| `pdf_tools/` | `pdf_tools` | `crates/cowork-tools/` | Ten tools for PDF text, pictures, search, changes, forms, redaction and export, and the engine of the PDF viewer. Opens locked and damaged files too |
 | `office_tools/` | `office_tools` | `crates/cowork-tools/` | Built-in Word, Excel, PowerPoint, OpenDocument, previews and export |
 | `macro_tools/` | `macro_tools` | `crates/cowork-tools/` | Workbook VBA inspection, editing, forms and approved execution |
 | `mcp_tools/` | `mcp_tools` | `crates/cowork-tools/` | Tool discovery, policy, consent and per-turn routing over the existing MCP client |

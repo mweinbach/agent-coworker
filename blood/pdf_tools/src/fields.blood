@@ -188,12 +188,22 @@ fn Book.leave_xfa(mut d: Book) {
     d.set(d.root, "NeedsRendering", 0)
 }
 
+/// Draws a field, or leaves it without a drawing when it is too damaged for one.
+fn Book.redraw(mut d: Book, field: u64, id: u64) { if (try d.update_widget(field, id)).is_err() { d.set(id, "AP", 0) } }
+
+/// Whether there is a drawing, or one for a state of a button.
+fn Book.is_drawn(d: Book, look: u64) -> bool {
+    if d.objects[look].kind == .Stream { return true }
+    for (_, state) in d.objects[look].entries.entries_cloned() { if d.objects[state].kind == .Stream { return true } }
+    false
+}
+
 /// Draws the fields that come without a drawing, as programs do that leave that to the reader.
 fn Book.draw_bare_fields(mut d: Book) {
     for page in d.pages.clone() {
         for id in d.items(page, "Annots").to_vec() {
-            if d.tag(id, "Subtype") != "Widget" || d.get(d.get(id, "AP"), "N") != 0 { continue }
-            let _ = try d.update_widget(d.field_of(id), id)
+            if d.tag(id, "Subtype") != "Widget" || d.is_drawn(d.get(d.get(id, "AP"), "N")) { continue }
+            d.redraw(d.field_of(id), id)
         }
     }
 }

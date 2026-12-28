@@ -228,7 +228,7 @@ fn Book.read_codes(mut d: Book, mut f: Typeface, id: u64) {
     if d.objects[encoding].kind == .Stream {
         let bytes = d.unpack(encoding) catch { tool_core.Error { .. } => return }
         let own = Typeface { composite: true }
-        own.read_map(bytes) catch { tool_core.Error { .. } => {} }
+        let _ = own.reads_map(bytes)
         if !own.ranges.is_empty() { f.codes = .Ranges(own.ranges.clone()) }
         f.is_plain = !own.cids.is_empty()
         f.cids = std.mem.take(mut own.cids)
@@ -264,6 +264,9 @@ fn Typeface.map_range(mut font: Typeface, code: u64, up_to: u64, move target: Op
         }
     }
 }
+
+/// The same as [[Typeface.read_map]] for a file that may be damaged. What comes before the damage counts. False if something is missing.
+fn Typeface.reads_map(mut f: Typeface, data: [u8]) -> bool { (try f.read_map(data)).is_ok() }
 
 /// bfchar and both bfrange forms. Ignore the PostScript program around them.
 fn Typeface.read_map(mut font: Typeface, data: [u8]) fails { tool_core.Error } {
@@ -323,7 +326,7 @@ fn Book.typeface(mut d: Book, id: u64) -> Typeface fails { tool_core.Error } {
     if map != 0 {
         // What is left of a damaged map is still better than none.
         let read = try d.unpack(map)
-        if read is .Ok(bytes) { f.read_map(bytes) catch { tool_core.Error { .. } => {} } }
+        if read is .Ok(bytes) { let _ = f.reads_map(bytes) }
     }
     if composite { d.read_codes(mut f, id) }
     if !composite && id != 0 && f.unicode.is_empty() {

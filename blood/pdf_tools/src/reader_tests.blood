@@ -126,7 +126,7 @@ test "export paths, figures directory, cancellation, and the password size bound
 
 test "cut off, locked and broken files are opened as far as they go, and never crash" {
     let original = report_bytes()
-    let from = std.text.from_utf8(original.clone())?.find("4 0 obj")?
+    let from = std.text.from_utf8(original)?.find("4 0 obj")?
     let opened: u64 = 0
     for end in 0..original.len() {
         if end % 7 != 0 || end + 30 >= original.len() { continue }

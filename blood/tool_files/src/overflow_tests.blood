@@ -124,3 +124,17 @@ test "a scratchpad link or a linked leaf never receives a tool result" {
         assert std.sys.Fs.list(ctx.home)?.is_empty()
     }
 }
+
+test "the output of a command the user stopped still reaches the model" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-stopped")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Hook(.Stopped, "") } {
+            let ctx = local(config.canonicalize(tmp.path()))?
+            assert spill(ctx, "bash", .None, "id", .Text("so far"), .Some(10))? == .Text("so far")
+            assert (loose.string_at(trimmed_notice(ctx)?, "hint") ?? "").contains("stopped the turn")
+            assert !std.sys.Fs.exists(config.join(ctx.cwd, ".cowork"))?
+        }
+    }
+}

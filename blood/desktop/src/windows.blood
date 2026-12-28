@@ -72,6 +72,9 @@ priv fn State.copy_looks(mut s: State, m: State) {
     s.dark = m.dark
     s.accent = m.accent
     s.contrast = m.contrast
+    s.pages.ease = m.pages.ease
+    s.pages.options.still = m.pages.options.still
+    s.pages.options.lively = m.pages.options.lively
     s.notify = m.notify
     s.chrome.scale = m.chrome.scale
     s.live_pages.hosts = m.live_pages.hosts

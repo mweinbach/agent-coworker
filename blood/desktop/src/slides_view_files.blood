@@ -280,6 +280,7 @@ fn State.slides_action(mut s: State, move a: SlidesAction) {
     let menu: Option<(str,f32,f32)> = match a {
         .ShapeMenu(e) => .Some(("shape",e.rect.x+e.x,e.rect.y+e.y))
         .SlideMenu { x, y, .. } => .Some(("slide",x,y))
+        .KeyMenu { x, y } => .Some((if s.slides.selected.is_empty() { "slide" } else { "shape" },x,y))
         _ => .None
     }
     s.slides.act(move a)
@@ -304,7 +305,7 @@ fn SlidesAction.edits(a: SlidesAction) -> bool {
     match a {
         .Stage(e) => e.kind is .Text { .. } | .Composing { .. } | .Down { button: .Left, clicks: 2 }
             || e.kind is .Key { key, .. } && !(key is .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown | .Tab | .Escape | .Char { .. })
-        .SelectAll | .SelectNext(_) | .Choose(_) | .Pick { .. } | .Extend(_) | .Go(_) | .ListWheel(_) | .Copy(false) | .CopySlides(false) | .MotionPanel | .Present | .Rehearse(_) | .Show(_) | .ShapeMenu(_) | .SlideMenu { .. } | .Zoom(_) | .DismissError | .Escape
+        .SelectAll | .SelectNext(_) | .Choose(_) | .Pick { .. } | .Extend(_) | .Go(_) | .ListWheel(_) | .Copy(false) | .CopySlides(false) | .MotionPanel | .Present | .Rehearse(_) | .Show(_) | .ShapeMenu(_) | .SlideMenu { .. } | .KeyMenu { .. } | .Zoom(_) | .DismissError | .Escape
             | .NotesFocus(_) | .NotesPress { .. } | .NotesDrag(_) | .NotesUp | .NotesTo { .. } | .NotesRow(_) | .File(_) => false
         .NotesKey { key, .. } => key is .Backspace | .Delete | .Enter | .Space
         _ => true

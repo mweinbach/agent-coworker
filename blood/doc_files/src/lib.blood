@@ -20,6 +20,7 @@
 /// - A field ends where its end is, also when it began in an earlier paragraph. In Rust the rest of that paragraph stays in
 ///   the field, and an equation in a field is in none. A `w:fldSimple` in another field has its own instruction.
 /// - A field that lost its end hides nothing in later paragraphs. Rust hides everything up to the end of the document.
+/// - When a theme has no font for text in East Asia, its font for the script of `w:themeFontLang` counts. Rust takes any font.
 /// - A [[Shape]] of an older drawing (VML) names its element, as a group has several. Numbers can be in words (`cardinalText`).
 /// - A picture that Word can't show, such as WebP or a JPEG with 12 bits, becomes a PNG in a new document. Rust leaves it out, or puts
 ///   it there as it is.

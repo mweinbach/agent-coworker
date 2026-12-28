@@ -34,7 +34,7 @@ What decides it, in this order:
 4. **A search without code**, if the user turned code mode off or the turn may not use it. That is the search of the provider or of the program. Without either, it's `toolSearch` with `toolCall`.
 5. **All tools in the request**, if there are few or the user turned tool search off.
 
-Tools are only hidden if it pays. [Anthropic recommends a search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) from 10 tools or 10,000 tokens of definitions. So we hide the ones that aren't for almost every turn if there are more than 10 of them, or if they take more than 40,000 characters. The tools for files and the shell always stay in the request.
+Tools are only hidden if it pays. [Anthropic recommends a search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) from 10 tools or 10,000 tokens of definitions. So we hide the ones that aren't for almost every turn if there are more than 10 of them, or if they take more than 40,000 characters. The tools for files and the shell always stay in the request. If the model calls a hidden tool by name anyway, the call runs, with the same checks and approval as any other.
 
 If a server refuses its own search or code, that step runs with all tools in the request. The next turn then goes to the next line in the list.
 

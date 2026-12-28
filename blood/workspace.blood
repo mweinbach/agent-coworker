@@ -12,6 +12,7 @@ Workspace {
         "config_core",
         "config",
         "prompts",
+        "builtin_files",
         "storage",
         "bring_over",
         "inference",

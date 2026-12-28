@@ -51,3 +51,19 @@ test "a message that waits stays in its own chat" {
         assert s.settle_save_first() && !s.save_first.waits && !s.has_asked("Check the plan")
     }
 }
+
+test "text is saved before a message, unless someone else changed the file" {
+    for is_stale in [false,true] {
+        let s = fixture("scene")
+        s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.md"),std.bytes.of_str("One")) })
+        s.act(.Edit(.Toggle))
+        s.act(.Edit(.Pane(.Type { text: "My ", room: PaneRoom {} })))
+        s.preview.editing[0].is_stale = is_stale
+        s.asks_in_chat("Check the notes")
+        assert s.save_first.waits != is_stale && s.has_asked("Check the notes") == is_stale
+        assert s.effects.any({ e => e is .WriteText(_) }) != is_stale && s.preview.dirty
+        if is_stale { continue }
+        s.preview.editing[0].is_saving = false
+        assert s.settle_save_first() && s.has_asked("Check the notes")
+    }
+}

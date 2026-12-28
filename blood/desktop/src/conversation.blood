@@ -209,7 +209,7 @@ priv fn message(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, how:
         let shown = std.num.min(row.blocks.len(),MAX_BLOCKS)
         prose(s,mut v,p,row.blocks,0,shown,how,p.body())
         if row.blocks.len() <= MAX_BLOCKS && !row.tail.is_empty() {
-            if shown > 0 { spacer(mut v,"gap-tail",gap_before(row.tail[0],row.blocks[shown-1])) }
+            if shown > 0 { quote_bars(mut v,p,"gap-tail",shared_quotes(row.tail[0],row.blocks[shown-1]),gap_before(row.tail[0],row.blocks[shown-1])) }
             prose(s,mut v,p,row.tail,0,std.num.min(row.tail.len(),MAX_BLOCKS),Prose { width: how.width, key: how.key.clone(), first: shown, live: true },p.body())
         }
     }

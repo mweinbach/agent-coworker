@@ -6,8 +6,8 @@ priv const SCRATCH: str = ".cowork/.cowork-scratchpad"
 /// The first check is on the names as written. Keep the original as well: following a link *before*
 /// folding '..' can lead to a different folder.
 pub fn lexical_path(ctx: tool_core.Context, path: str) -> str fails { tool_core.Error } {
-    let raw = path.trim()
-    if raw.is_empty() { fail tool_core.error("filePath must not be empty") }
+    let raw = if ctx.has_exact_paths { path.clone() } else { path.trim() }
+    if raw.trim().is_empty() { fail tool_core.error("filePath must not be empty") }
     if raw.len() > MAX_PATH || raw.contains("\0") { fail tool_core.error("Invalid or overlong file path.") }
     let flavor = std.path.host_flavor()
     let full = config.resolve_lexically(ctx.cwd, raw, flavor)
@@ -45,7 +45,9 @@ pub fn hidden_roots(ctx: tool_core.Context) -> Vec<str> needs { std.sys.Fs } {
     config.root_spellings(paths)
 }
 
-pub fn home_read_roots(home: str) -> Vec<str> { [config.join(home, "skills"), config.join(home, "plugins")] }
+pub fn home_read_roots(home: str) -> Vec<str> {
+    [config.join(home, "skills"), config.join(home, "plugins"), config.join(home, "bundled/skills")]
+}
 
 fn scratchpad(ctx: tool_core.Context) -> str { config.join(ctx.cwd, SCRATCH) }
 

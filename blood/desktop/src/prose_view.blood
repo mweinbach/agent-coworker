@@ -8,13 +8,6 @@ namespace desktop
 @derive(Copy)
 struct Type { size: f32 = 15.0, height: f32 = 22.4, face: u8 = 0, ink: ui.Color }
 
-const FACE_ITALIC: u8 = 17
-
-/// macOS gives the slanted system face to no one by name, and its file starts with the thinnest cut.
-fn italic_font() -> str {
-    match std.os.target() { .MacOs => "HelveticaNeue-Italic", .Windows => "Segoe UI Italic", _ => "DejaVu Sans Oblique" }
-}
-
 fn Paint.body(p: Paint) -> Type { Type { ink: p.text } }
 /// The smaller text of cards and thoughts.
 fn Paint.small(p: Paint, ink: ui.Color) -> Type { Type { size: 14.0, height: 21.0, ink } }
@@ -26,7 +19,7 @@ fn Type.font(t: Type) -> ui.Font { ui.Font { line_height: t.height, trim_line_he
 fn passage(mut v: ui.View<Msg>, key: str, text: str, t: Type) {
     if text.len() > 2048 { long_text(mut v,key,text,t,360.0); return }
     v.col(key,ui.Box { min_h: t.height, justify: .Center }) { mut v =>
-        v.text_box("text",text,.Fill,.Hug,v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face) }))
+        v.text_box("text",text,.Fill,.Hug,v.style(ui.Style { color: .Some(t.ink), font: font(t.size,face_for(text,t.face)) }))
     }
 }
 
@@ -61,7 +54,7 @@ fn text_parts(text: str, size: f32, width: f32) -> Vec<str> {
 
 /// A text of many lines.
 priv fn long_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
-    let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face) })
+    let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,face_for(text,t.face)) })
     let parts = text_parts(text,t.size,width)
     v.col(key,ui.Box {}) { mut v => for i in 0..parts.len() { v.text_box("$i",if parts[i] == "" { " " } else { parts[i].clone() },.Fill,.Hug,style) } }
 }
@@ -69,9 +62,17 @@ priv fn long_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32)
 /// A paragraph in one style, `width` wide, line by line.
 fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
     if text.len() > 24576 { long_text(mut v,key,text,t,width); return }
-    let spans: Vec<Span> = [Span { text: text.clone() }]
+    let spans = by_script([Span { text: text.clone() }])
     let lines = set_lines(mut v,spans,[],t,width)
     if lines.len() > SET_LINES { long_text(mut v,key,text,t,width); return }
+    let sides = right_to_left(mut v,lines,spans,t,width)
+    if spans.len() > 1 || spans[0].script != 0 || !sides.is_empty() {
+        set_rows(mut v,key,lines,sides,.None,{ _ => t.height }) { mut v, name, run =>
+            let style = v.style(ui.Style { color: .Some(t.ink), font: spans[run.span].font(t), text_trim: .Cap, skip_text_measure: true })
+            v.text_box(name,spans[run.span].text[run.from..run.to],.Fixed { pt: run.width },.Fixed { pt: t.height },style)
+        }
+        return
+    }
     let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face), text_trim: .Cap, skip_text_measure: true })
     v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
         for i in 0..lines.len() {
@@ -85,8 +86,30 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
     }
 }
 
+/// Draws lines of several pieces. `sides` has the places of pieces that aren't simply one after the other.
+priv fn set_rows(mut v: ui.View<Msg>, key: str, lines: Vec<Vec<Piece>>, sides: Vec<Turned>, side: markdown.Alignment, tall: (u64) -> f32, draw: |mut ui.View<Msg>, str, Piece| -> ()) {
+    v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
+        for i in 0..lines.len() {
+            let h = ui.Sizing.Fixed { pt: tall(i) }
+            if i < sides.len() {
+                v.stack_ix(i,ui.Box { h }) { mut v =>
+                    for j in 0..sides[i].pieces.len() {
+                        let run = sides[i].pieces[j]
+                        let left = sides[i].lefts[j]
+                        v.row_ix(j,ui.Box { w: .Fixed { pt: left+run.width }, h, align: .Center, pad: ui.Insets { left } }) { mut v => draw(mut v,"run",run) }
+                    }
+                }
+                continue
+            }
+            v.row_ix(i,ui.Box { h, align: .Center, justify: match side { .Right => .End, .Center => .Center, _ => .Start } }) { mut v =>
+                for j in 0..lines[i].len() { draw(mut v,"$j",lines[i][j]) }
+            }
+        }
+    }
+}
+
 /// What a press on a link does.
-fn link_action(link: str) -> Msg { if link.starts_with("https://") { .OpenUrl(link.clone()) } else { .ViewFile(link.clone()) } }
+fn link_action(link: str) -> Msg { if safe_link(link) { .OpenUrl(link.clone()) } else { .ViewFile(link.clone()) } }
 
 /// The number of a source is this small.
 const CITED_SIZE: f32 = 11.5
@@ -97,9 +120,10 @@ priv struct Piece { span: u64, from: u64, to: u64, width: f32, is_drawn: bool = 
 
 priv fn Span.font(s: Span, t: Type) -> ui.Font {
     if s.link.starts_with(CITED) { return font(CITED_SIZE,1) }
+    if s.script != 0 { return font(if s.code { t.size*0.9 } else { t.size },script_face(s.script,if s.bold { ui.FACE_SEMIBOLD } else { t.face })) }
     if s.code || s.math { return font(t.size*0.9,ui.FACE_MONO) }
     if s.mention { return font(t.size,1) }
-    if s.italic && !s.bold { return font(t.size,FACE_ITALIC) }
+    if s.italic { return font(t.size,if s.bold || t.face == ui.FACE_SEMIBOLD { FACE_BOLD_ITALIC } else { FACE_ITALIC }) }
     font(t.size,if s.bold { ui.FACE_SEMIBOLD } else { t.face })
 }
 
@@ -110,9 +134,13 @@ priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>
     let x: f32 = 0.0
     // Whether a line can break before the next word.
     let loose = false
+    // Chinese and Japanese have no spaces. There the rules of Unicode say where a line can end, in bytes of all spans.
+    let breaks = if spans.any({ s => has_wide(s.text) }) { wide_breaks(plain(spans)) } else { [] }
+    let base: u64 = 0
     for i in 0..spans.len() {
         let text = spans[i].text.clone()
         let font = spans[i].font(t)
+        if i > 0 { base += spans[i-1].text.len() }
         if i < drawn.len() && drawn[i] is .Some(shot) {
             let w = shot.width*t.size/MATH_SIZE
             if x+w > width && x > 0.0 { lines.push(std.mem.take(mut row)); x = 0.0 }
@@ -143,11 +171,27 @@ priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>
                 at = to
                 continue
             }
+            // As much of the word as a line can have before one of those places.
+            while !breaks.is_empty() && x+w > width {
+                let may_begin = x > 0.0 && (loose || can_break(breaks,base+at))
+                let part = fitting(mut v,text,at,to,font,width-x)
+                let cut: u64 = at
+                if !may_begin || v.measure_text(text[at..part],font) <= width-x { cut = last_break(breaks,base+at,base+part)-base }
+                // What can't stand at the start of a line hangs over the end of the one before.
+                if cut == at && !may_begin { cut = first_break(breaks,base+part,base+to)-base; if cut >= to || x == 0.0 || v.measure_text(text[at..cut],font) > t.size*2.5 { break } }
+                if cut > at { extend(mut row,i,at,cut,v.measure_text(text[at..cut],font)) }
+                lines.push(std.mem.take(mut row))
+                x = 0.0
+                loose = false
+                at = cut
+                w = if at < to { v.measure_text(text[at..to],font) } else { 0.0 }
+            }
+            if at == to { continue }
             if x+w > width && x > 0.0 && (loose || w > 24.0) { lines.push(std.mem.take(mut row)); x = 0.0 }
             // A word that is longer than a line breaks anywhere.
             while x+w > width+0.5 && to-at > 1 {
                 let part = fitting(mut v,text,at,to,font,width-x)
-                if part <= at { break }
+                if part <= at || part >= to { break }
                 extend(mut row,i,at,part,v.measure_text(text[at..part],font))
                 lines.push(std.mem.take(mut row))
                 x = 0.0
@@ -170,16 +214,105 @@ priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>
     lines
 }
 
+/// Where a line can end by the rules of Unicode, beside a letter of a script without spaces.
+priv fn wide_breaks(body: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in drawing_shaping.line_breaks(body) {
+        if b.at == 0 || b.at >= body.len() { continue }
+        // Korean words stay whole.
+        let (before,after) = (std.text.decode_char(body,body.floor_char_boundary(b.at-1)).c,std.text.decode_char(body,b.at).c)
+        if !(is_hangul(before) && is_hangul(after)) { out.push(b.at) }
+    }
+    out
+}
+
+/// How many of these places are before `at`.
+priv fn breaks_before(breaks: Vec<u64>, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = breaks.len()
+    while low < high { let mid = (low+high)/2; if breaks[mid] < at { low = mid+1 } else { high = mid } }
+    low
+}
+
+priv fn can_break(breaks: Vec<u64>, at: u64) -> bool { let k = breaks_before(breaks,at); k < breaks.len() && breaks[k] == at }
+
+/// The last place to break after `from`, up to `to`, or `from`.
+priv fn last_break(breaks: Vec<u64>, from: u64, to: u64) -> u64 {
+    let k = breaks_before(breaks,to+1)
+    if k > 0 && breaks[k-1] > from { breaks[k-1] } else { from }
+}
+
+/// The first place to break from `from` on, or `to`.
+priv fn first_break(breaks: Vec<u64>, from: u64, to: u64) -> u64 {
+    let k = breaks_before(breaks,from)
+    if k < breaks.len() && breaks[k] < to { breaks[k] } else { to }
+}
+
+/// A line with words that run from right to left: its pieces, still in the order in which they are read, and where each begins.
+priv struct Turned { pieces: Vec<Piece>, lefts: Vec<f32> }
+
+/// Puts the pieces of lines where they are seen when some words run from right to left. Empty when none do.
+priv fn right_to_left(mut v: ui.View<Msg>, lines: Vec<Vec<Piece>>, spans: Vec<Span>, t: Type, width: f32) -> Vec<Turned> {
+    if !spans.any({ s => has_rtl(s.text) }) { return [] }
+    let body = plain(spans)
+    let starts: Vec<u64> = []
+    let sum: u64 = 0
+    for s in spans { starts.push(sum); sum += s.text.len() }
+    let b = drawing_shaping.bidi(body,drawing_shaping.base_level(body))
+    let out: Vec<Turned> = []
+    for line in lines {
+        if line.is_empty() { out.push(Turned { pieces: [], lefts: [] }); continue }
+        let first = starts[line[0].span]+line[0].from
+        let end = starts[line[line.len()-1].span]+line[line.len()-1].to
+        let level: u8 = 0
+        for one in b.paragraphs { if first >= one.start && first < one.end { level = one.level; break } }
+        let levels = b.line_levels(first,end,level)
+        let pieces: Vec<Piece> = []
+        let order: Vec<u8> = []
+        for run in line {
+            let whole = run.is_drawn || spans[run.span].link.starts_with(CITED)
+            let at = run.from
+            while at < run.to {
+                let own = levels[starts[run.span]+at-first]
+                let to = if whole { run.to } else { at+1 }
+                while to < run.to && levels[starts[run.span]+to-first] == own { to += 1 }
+                // Signs on their own would be drawn from left to right.
+                if !whole && own & 1 == 1 && !has_rtl(spans[run.span].text[at..to]) { to = std.num.min(to,spans[run.span].text.next_grapheme(at)) }
+                // The space after such words stands alone: macOS puts it on their right side, and at the end of a line it hangs over.
+                if !whole && (own | level) & 1 == 1 && to-at > 1 && spans[run.span].text.byte(to-1) == ' ' { to -= 1 }
+                let one = Piece { from: at, to, ..run }
+                if at != run.from || to != run.to { one.width = v.measure_text(spans[run.span].text[at..to],spans[run.span].font(t)) }
+                pieces.push(one)
+                order.push(own)
+                at = to
+            }
+        }
+        let total: f32 = 0.0
+        for run in pieces { total += run.width }
+        let n = pieces.len()
+        let hangs = level & 1 == 1 && n > 1 && !pieces[n-1].is_drawn && spans[pieces[n-1].span].text[pieces[n-1].from..pieces[n-1].to] == " "
+        if hangs { total -= pieces[n-1].width; order[n-1] = level }
+        let x = if level & 1 == 1 { std.num.max(0.0,width-total) } else { 0.0 }
+        let lefts: Vec<f32> = Vec.filled<f32>(pieces.len(),0.0)
+        for k in drawing_shaping.reorder_visual(order) {
+            if hangs && k == n-1 { lefts[k] = std.num.max(0.0,x-pieces[k].width); continue }
+            lefts[k] = x
+            x += pieces[k].width
+        }
+        out.push(Turned { pieces, lefts })
+    }
+    out
+}
+
 priv fn extend(mut row: Vec<Piece>, span: u64, from: u64, to: u64, width: f32) {
     let n = row.len()
     if n > 0 && row[n-1].span == span && row[n-1].to == from { row[n-1].to = to; row[n-1].width += width; return }
     row.push(Piece { span, from, to, width })
 }
 
-/// The end of the longest start of a word that fits, and at least one character.
+/// The end of the longest start of a word that fits, and at least one letter with its marks.
 priv fn fitting(mut v: ui.View<Msg>, text: str, from: u64, to: u64, font: ui.Font, room: f32) -> u64 {
-    let least = from+1
-    while least < to && !text.is_char_boundary(least) { least += 1 }
+    let least = std.num.min(to,text.next_grapheme(from))
     let lo = least
     let hi = to
     while lo < hi {
@@ -187,7 +320,12 @@ priv fn fitting(mut v: ui.View<Msg>, text: str, from: u64, to: u64, font: ui.Fon
         if mid <= lo { break }
         if v.measure_text(text[from..mid],font) <= room { lo = mid } else { hi = mid-1 }
     }
-    std.num.max(least,text.floor_char_boundary(lo))
+    lo = text.floor_char_boundary(lo)
+    if lo >= to { return to }
+    // An emoji of several parts or a letter with a mark stays whole.
+    let at = least
+    while at < lo { let next = text.next_grapheme(at); if next > lo { break }; at = next }
+    std.num.max(least,at)
 }
 
 /// Where the lines of a text start and end, without the space after a line.
@@ -204,30 +342,27 @@ fn line_ranges(mut v: ui.View<Msg>, text: str, t: Type, width: f32) -> Vec<(u64,
 
 /// Lines that stand in the middle. `ui` puts only the first line of a wrapped text there on Linux.
 fn centred_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
-    let lines = line_ranges(mut v,text,t,width)
-    let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face), text_trim: .Cap, text_align: .Some(.Center) })
+    let own = Type { face: face_for(text,t.face), ..t }
+    let lines = line_ranges(mut v,text,own,width)
+    let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,own.face), text_trim: .Cap, text_align: .Some(.Center) })
     v.col(key,ui.Box { w: .Fixed { pt: width }, min_w: ONE_PARAGRAPH_BARE }) { mut v => for i in 0..lines.len() { v.text_box("$i",text[lines[i].0..lines[i].1],.Fill,.Fixed { pt: t.height },style) } }
 }
 
 /// Text in one or more styles, `width` wide.
-fn flow(s: State, mut v: ui.View<Msg>, p: Paint, key: str, spans: Vec<Span>, t: Type, width: f32) {
-    if spans.len() == 1 && spans[0].link == "" && !spans[0].mention && !spans[0].code && !spans[0].math && !spans[0].strike {
+fn flow(s: State, mut v: ui.View<Msg>, p: Paint, key: str, all: Vec<Span>, t: Type, width: f32, side: markdown.Alignment = .None) {
+    let spans = by_script(all)
+    let bare = side is .None | .Left
+    if bare && spans.len() == 1 && spans[0].script == 0 && spans[0].link == "" && !spans[0].mention && !spans[0].code && !spans[0].math && !spans[0].strike {
         let one = spans[0]
-        set_text(mut v,key,one.text,Type { face: if one.bold { ui.FACE_SEMIBOLD } else if one.italic { FACE_ITALIC } else { t.face }, ink: if one.tint == .None { t.ink } else { p.tinted(one.tint) }, ..t },width)
+        set_text(mut v,key,one.text,Type { face: if one.bold && one.italic { FACE_BOLD_ITALIC } else if one.bold { ui.FACE_SEMIBOLD } else if one.italic { FACE_ITALIC } else { t.face }, ink: if one.tint == .None { t.ink } else { p.tinted(one.tint) }, ..t },width)
         return
     }
     let drawn = s.drawn_math(spans)
     let lines = set_lines(mut v,spans,drawn,t,width)
-    v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
-        for i in 0..lines.len() {
-            v.row_ix(i,ui.Box { h: .Fixed { pt: line_height(lines[i],drawn,t) }, align: .Center }) { mut v =>
-                for j in 0..lines[i].len() {
-                    let run = lines[i][j]
-                    if run.is_drawn && drawn[run.span] is .Some(shot) { inline_equation(mut v,p,"$j",spans[run.span].text,shot,t,run.width) }
-                    else { piece(mut v,p,"$j",spans[run.span],run,t,s.is_helper()) }
-                }
-            }
-        }
+    let sides = right_to_left(mut v,lines,spans,t,width)
+    set_rows(mut v,key,lines,sides,side,{ i => line_height(lines[i],drawn,t) }) { mut v, name, run =>
+        if run.is_drawn && drawn[run.span] is .Some(shot) { inline_equation(mut v,p,name,spans[run.span].text,shot,t,run.width) }
+        else { piece(mut v,p,name,spans[run.span],run,t,s.is_helper()) }
     }
 }
 
@@ -271,6 +406,9 @@ fn gap_before(b: Block, last: Block) -> f32 {
     }
 }
 
+/// How many quotes two blocks that follow each other are both in.
+fn shared_quotes(b: Block, last: Block) -> u64 { std.num.min(b.quotes,last.quotes) }
+
 /// Where blocks stand. `live` is the end of a reply that is still being written.
 /// `far` has the heights of blocks that are out of sight and only take their room.
 struct Prose { width: f32, key: RowKey, first: u64 = 0, live: bool = false, far: Vec<f32> = [] }
@@ -278,32 +416,59 @@ struct Prose { width: f32, key: RowKey, first: u64 = 0, live: bool = false, far:
 /// The blocks from `from` to `to`, below each other. Each has the key of its place in the message.
 fn prose(s: State, mut v: ui.View<Msg>, p: Paint, blocks: Vec<Block>, from: u64, to: u64, how: Prose, t: Type) {
     for i in from..to {
-        if i > from { spacer(mut v,"gap-${how.first+i}",gap_before(blocks[i],blocks[i-1])) }
+        if i > from { quote_bars(mut v,p,"gap-${how.first+i}",shared_quotes(blocks[i],blocks[i-1]),gap_before(blocks[i],blocks[i-1])) }
         if i < how.far.len() && how.far[i] > 0.0 { v.col_ix(how.first+i,ui.Box { h: .Fixed { pt: how.far[i] } }) { mut v => nothing(mut v) }; continue }
         v.col_ix(how.first+i,ui.Box {}) { mut v => prose_block(s,mut v,p,blocks[i],how.first+i,how,t) }
     }
 }
 
+/// The room between two blocks. The bars of quotes go on through it.
+fn quote_bars(mut v: ui.View<Msg>, p: Paint, key: str, count: u64, height: f32) {
+    if count == 0 { spacer(mut v,key,height); return }
+    v.row(key,ui.Box { h: .Fixed { pt: height }, gap: 12.0 }) { mut v => for i in 0..count { quote_bar(mut v,p,"bar-$i") } }
+}
+
+priv fn quote_bar(mut v: ui.View<Msg>, p: Paint, key: str) {
+    v.rect(key,ui.Box { w: .Fixed { pt: 2.5 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.edge_strong), radius: 1.0 }) })
+}
+
 fn prose_block(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: Prose, plain: Type) {
     let indent = if b.kind is .Heading { 0.0 } else { std.num.min(b.level,8).to_f32()*32.0 }
-    let room = std.num.max(40.0,how.width-indent-if b.quoted { 14.5 } else { 0.0 })
-    let t = if b.quoted { Type { ink: p.dim, ..plain } } else { plain }
-    if b.quoted {
+    let room = std.num.max(40.0,how.width-indent-b.quotes.to_f32()*14.5)
+    let t = if b.quotes > 0 { Type { ink: p.dim, ..plain } } else { plain }
+    let inner = Prose { width: room, key: how.key.clone(), first: how.first, live: how.live }
+    if b.quotes > 0 {
         v.row("quote",ui.Box { gap: 12.0 }) { mut v =>
-            v.rect("bar",ui.Box { w: .Fixed { pt: 2.5 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.edge_strong), radius: 1.0 }) })
-            v.col("body",ui.Box {}) { mut v => block_body(s,mut v,p,b,at,Prose { width: room, key: how.key.clone(), first: how.first, live: how.live },t) }
+            for i in 0..b.quotes { quote_bar(mut v,p,"bar-$i") }
+            v.col("quoted",ui.Box {}) { mut v => list_block(s,mut v,p,b,at,inner,t,indent) }
         }
         return
     }
+    list_block(s,mut v,p,b,at,if indent == 0.0 { how } else { inner },t,indent)
+}
+
+/// A block with the mark of its list. Beside words that begin at the right, the mark stands there too.
+priv fn list_block(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: Prose, t: Type, indent: f32) {
     if b.mark == "" && !(b.kind is .Check) && indent == 0.0 { block_body(s,mut v,p,b,at,how,t); return }
+    if starts_right(b.body) && b.kind is .Item | .Check | .Text {
+        v.row("item",ui.Box {}) { mut v =>
+            v.col("body",ui.Box {}) { mut v => block_body(s,mut v,p,b,at,how,t) }
+            v.row("mark",ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: t.height }, align: .Center, pad: ui.Insets { left: if b.mark == "•" { 15.0 } else { 6.0 } } }) { mut v => list_mark(mut v,p,b,t) }
+        }
+        return
+    }
     v.row("item",ui.Box {}) { mut v =>
         v.row("mark",ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: t.height }, align: .Center, justify: .End, pad: ui.Insets { right: if b.mark == "•" { 15.0 } else { 6.0 } } }) { mut v =>
-            if b.kind is .Check { tick(mut v,p,b.done) }
-            else if b.mark == "•" { v.rect("dot",ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(p.dim), corners: .Circle }) }) }
-            else if b.mark != "" { caption(mut v,"number",b.mark,p.dim,t.size,0,false) }
+            list_mark(mut v,p,b,t)
         }
-        v.col("body",ui.Box {}) { mut v => block_body(s,mut v,p,b,at,Prose { width: room, key: how.key.clone(), first: how.first, live: how.live },t) }
+        v.col("body",ui.Box {}) { mut v => block_body(s,mut v,p,b,at,how,t) }
     }
+}
+
+priv fn list_mark(mut v: ui.View<Msg>, p: Paint, b: Block, t: Type) {
+    if b.kind is .Check { tick(mut v,p,b.done) }
+    else if b.mark == "•" { v.rect("dot",ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(p.dim), corners: .Circle }) }) }
+    else if b.mark != "" { caption(mut v,"number",b.mark,p.dim,t.size,0,false) }
 }
 
 /// A visual that is still being written.
@@ -399,9 +564,9 @@ fn table(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, width: f32, t: Type)
         for i in 0..rows {
             if c >= b.cells[i].len() { continue }
             let w: f32 = 1.0
-            for span in b.cells[i][c] {
+            for span in by_script(b.cells[i][c]) {
                 if span.math && s.shots.equation(span.text,MathLook { display: false, dark: s.dark }) is .Some(shot) { w += shot.width*small.size/MATH_SIZE; continue }
-                let face = Span { text: "", bold: span.bold || i == 0, code: span.code || span.math, italic: span.italic }.font(small)
+                let face = Span { text: "", bold: span.bold || i == 0, code: span.code || span.math, italic: span.italic, script: span.script }.font(small)
                 w += v.measure_text(shorten(span.text,400),face)
                 word = std.num.max(word,longest_word(mut v,span.text,face))
             }
@@ -420,7 +585,7 @@ fn table(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, width: f32, t: Type)
             v.row_ix(i,ui.Box { w: .Hug, style: if i == 0 { head } else { ui.StyleId.none() } }) { mut v =>
                 for c in 0..count {
                     let side = if c < b.columns.len() { b.columns[c] } else { markdown.Alignment.None }
-                    v.col_ix(c,ui.Box { w: .Fixed { pt: wide[c] }, pad: ui.Insets.xy(CELL_PAD,7.0), align: match side { .Right => .End, .Center => .Center, _ => .Start } }) { mut v =>
+                    v.col_ix(c,ui.Box { w: .Fixed { pt: wide[c] }, min_h: small.height+14.0, pad: ui.Insets.xy(CELL_PAD,7.0), align: match side { .Right => .End, .Center => .Center, _ => .Start } }) { mut v =>
                         if c >= b.cells[i].len() { return }
                         let spans = b.cells[i][c].clone()
                         if i == 0 { for one in mut spans { one.bold = true } }
@@ -490,10 +655,10 @@ fn fitting_size(mut v: ui.View<Msg>, text: str, face: u8, most: f32, least: f32,
 }
 
 fn cell_text(s: State, mut v: ui.View<Msg>, p: Paint, spans: Vec<Span>, side: markdown.Alignment, t: Type, width: f32) {
-    if spans.len() == 1 && spans[0].link == "" && !spans[0].code && !spans[0].math && !spans[0].strike {
+    if spans.len() == 1 && spans[0].link == "" && !spans[0].code && !spans[0].math && !spans[0].strike && !spans[0].italic && !has_rtl(spans[0].text) && !has_wide(spans[0].text) {
         let style = v.style(ui.Style { color: .Some(t.ink), font: Type { face: if spans[0].bold { ui.FACE_SEMIBOLD } else { 0 }, ..t }.font(), text_align: .Some(match side { .Right => .Right, .Center => .Center, _ => .Left }) })
         v.text_box("text",spans[0].text,.Fill,.Hug,style)
-    } else if !spans.is_empty() { flow(s,mut v,p,"text",spans,t,width) }
+    } else if !spans.is_empty() { flow(s,mut v,p,"text",spans,t,width,side) }
 }
 
 /// Makes the widest columns narrower until all fit in `room`.
@@ -518,14 +683,14 @@ fn fit_columns(mut wide: Vec<f32>, room: f32) {
 /// How wide spans are in one line.
 fn natural_width(mut v: ui.View<Msg>, spans: Vec<Span>, t: Type) -> f32 {
     let sum: f32 = 0.0
-    for s in spans { sum += v.measure_text(s.text,s.font(t)) }
+    for s in by_script(spans) { sum += v.measure_text(s.text,s.font(t)) }
     sum
 }
 
 /// How wide the widest line is when spans break at `width`.
 fn broken_width(mut v: ui.View<Msg>, spans: Vec<Span>, t: Type, width: f32) -> f32 {
     let widest: f32 = 0.0
-    for row in set_lines(mut v,spans,[],t,width) {
+    for row in set_lines(mut v,by_script(spans),[],t,width) {
         let sum: f32 = 0.0
         for run in row { sum += run.width }
         widest = std.num.max(widest,sum)

@@ -123,6 +123,7 @@ struct State {
     /// The far end of a selection over several lines, in bytes of the whole message.
     across: Option<u64> = .None,
     marks: Marks = Marks {},
+    keys: Keyboard = Keyboard {},
     paste_requested: bool = false,
     references: Vec<Mention> = [],
     attachments: Vec<str> = [],
@@ -264,18 +265,18 @@ enum Effect {
     OpenUrl(str),
     /// Asks for the address of a page that the server stored, and opens one in the browser.
     Page(str), ShowPage(str),
-    ReadLook, ReadZone, SaveReport, OpenLogs,
+    ReadLook, ReadEase, ReadZone, SaveReport, OpenLogs,
     WordSaveAs, WordPicture,
-    WritePdf(PdfWrite),
-    Reveal(str), OpenFile(str,bool), Trash(str), RenameFile(str,str),
+    WritePdf(PdfWrite), WriteText(TextWrite),
+    Reveal(str), OpenFile(str,bool), Trash(str), RenameFile(str,str), MakeEntry { path: str, is_folder: bool },
 }
 
 enum Msg {
     Set(SettingAction),
-    Word(WordAction), Pdf(PdfAction), Reading(TextAction), Picture(PictureAction), StopOpening,
+    Word(WordAction), Pdf(PdfAction), Reading(TextAction), Edit(TextEdits), Picture(PictureAction), StopOpening,
     Window(WindowAction),
     Popup(PopupAction), Chrome(ChromeAction), Rail(RailAction), File(FileAction),
-    Chat(ChatAction), Model(ModelAction), Marks(MarkAction),
+    Chat(ChatAction), Model(ModelAction), Marks(MarkAction), Keys(KeyAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
@@ -306,9 +307,12 @@ enum Msg {
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_fonts.FontFiles } {
+    // A key that only moves the keyboard closes nothing.
+    if msg is .Keys(action) { s.keys_action(action); return }
     if msg is .Popup(_) {
         let .Popup(action) = move msg else { return }
         let .Some(picked) = s.popup_action(move action) else {
+            s.see_menu_row()
             if s.popup.card == .Models { s.act(.Model(.Open)); cmds.focus(model_find_key()) }
             return
         }
@@ -336,16 +340,23 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
         text_update(mut s,move action,mut cmds)
         return
     }
+    if msg is .Edit(_) {
+        let .Edit(action) = move msg else { return }
+        edit_update(mut s,move action,mut cmds)
+        return
+    }
     let copied = s.chat.copied.clone()
     let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .New | .Select(_) | .Send | .Navigate(.Chat) | .Marks(.Press { writing: true, .. }) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     let looks = msg is .Chat(.Look(.Open(_,_),_))
     let (renaming,entry,sheet) = (s.chrome.renaming.clone(),s.browser.renaming.clone(),s.sheet_field())
+    let makes = msg is .File(.Create(_,_))
     s.act(move msg)
     if s.chat.copied != copied && s.chat.copied != "" { cmds.after(std.time.millis(1600),.Chat(.CopySeen(s.chat.copied.clone()))) }
     // The arrow keys would go to the composer.
     if looks { cmds.focus(in_window("picture-preview").child("place").child("stage")); return }
     if s.chrome.renaming != "" && s.chrome.renaming != renaming { cmds.focus(s.rename_field()); return }
     if s.browser.renaming != "" && s.browser.renaming != entry { cmds.focus(s.rename_entry_field()); return }
+    if makes && s.browser.making.is_some() { cmds.focus(s.making_field()); return }
     if s.sheet_field() != sheet && !s.sheet_field().is_none() { cmds.focus(s.sheet_field()); return }
     if compose && s.screen == .Chat {
         cmds.focus(s.composer_box())
@@ -376,11 +387,12 @@ fn State.act(mut s: State, move msg: Msg) {
     }
     if s.for_helper(msg) { s.helper_act(move msg); return }
     match move msg {
-        .Marks(_) => {}
+        .Marks(_) | .Keys(_) => {}
         .Set(action) => s.setting_action(move action)
         .Word(action) => s.word_action(move action)
         .Pdf(action) => s.pdf_action(move action)
         .Reading(action) => s.text_action(move action)
+        .Edit(action) => s.edit_action(move action)
         .Picture(action) => s.picture_action(action)
         .StopOpening => s.stop_opening()
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
@@ -435,7 +447,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .ViewFile(path) => s.open_file(path)
         .Sheet(action) => provide { drawing_fonts.FontFiles.Nothing } { s.sheet_action(move action) }
         .Zoom(delta) => s.preview.zoom = std.num.clamp(s.preview.zoom + std.num.clamp(delta,-100,100),40,220)
-        .UndoFile | .RedoFile => {}
+        .UndoFile => if s.edit_open() { s.edit_action(.Pane(.Undo(false))) }
+        .RedoFile => if s.edit_open() { s.edit_action(.Pane(.Undo(true))) }
         .SaveCopy => if s.pdf_open() { s.save_pdf(false) } else if s.word_open() { s.word_action(.File(.SaveAs)) }
         .CloseFile => if s.open_path() != "" { let path = s.open_path(); s.act(.Rail(.Close(.File(path)))) }
         .SearchText => {}

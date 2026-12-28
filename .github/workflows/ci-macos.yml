@@ -1,0 +1,143 @@
+name: CI (macOS)
+
+# GitHub gives us only a few macOS machines at a time, and these jobs need seven of them, some for over an hour.
+# So a run on another branch starts only from a pull request or by hand:
+#   gh api -X POST repos/OWNER/REPO/actions/workflows/ci-macos.yml/dispatches -f ref=BRANCH
+on:
+  push:
+    branches:
+      - main
+      - testing
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# At most one run on main at a time, which always finishes, and the newest push waits for it.
+concurrency:
+  group: ci-run-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # Keep debuginfo trimmed to line tables (matching root Cargo.toml, which also
+  # disables dependency/build-script debuginfo) and disable incremental compilation
+  # on ephemeral CI runners so target/ stays compact and cacheable.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
+  # Use the git CLI instead of libgit2 for large HTTPS git dependencies (rune, darkline, psychoscript).
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  macos-smoke:
+    name: macOS ARM64 smoke
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-bun
+
+      - name: Setup Rust cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          cache-scope: macos-smoke
+
+      # Include `cowork-storage` so `serde_json/unbounded_depth` stays unified with the
+      # `cargo build --workspace` step below instead of recompiling `serde_json` and dependents.
+      - name: Rust sandbox, runtime, QuickJS VM, storage, and desktop tests (macOS)
+        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4
+
+      - name: Prebuild Rust server and CLI binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --workspace --bin cowork-server --bin cowork
+          echo "COWORK_TEST_SERVER_BINARY=$GITHUB_WORKSPACE/target/debug/cowork-server" >> "$GITHUB_ENV"
+          echo "COWORK_TEST_CLI_BINARY=$GITHUB_WORKSPACE/target/debug/cowork" >> "$GITHUB_ENV"
+
+      - name: macOS runtime and resource smoke
+        run: >
+          bun run test --
+          test/cli-entrypoint.test.ts
+          test/build-desktop-resources.test.ts
+
+      - name: Mobile Swift transport and release permissions
+        run: >
+          bun run test --
+          test/mobile.native-transport-lifecycle.test.ts
+          test/mobile.native-permissions.test.ts
+
+      - name: Cross-platform task and server regressions
+        run: >
+          bun run test --
+          test/workspace-path.test.ts
+          test/rust-server.http-and-rpc.integration.test.ts
+          test/rust-server.mobile-h3.integration.test.ts
+          test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
+          test/rust-server.extensions-and-office.integration.test.ts
+
+  blood:
+    name: Blood (macos-arm64)
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install the latest Blood and psychoscript
+        run: |
+          ./update.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: ./check.sh check
+
+      - name: Lint
+        run: ./check.sh lint
+
+      - name: Protocol schema is up to date
+        run: |
+          blood build protocol_schema.main -o "$RUNNER_TEMP/protocol-schema" --dev
+          "$RUNNER_TEMP/protocol-schema" --check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json
+
+      - name: WebKit draws a page for html_preview
+        run: ./html_preview/smoke.sh
+
+  blood-test:
+    name: Blood tests (macos-arm64, ${{ matrix.part }})
+    runs-on: macos-15
+    # Compiling the server and harness tests needs far more memory than the runner has, so it takes about three
+    # times as long as on Linux.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/5, 2/5, 3/5, 4/5, 5/5]
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install the latest Blood and psychoscript
+        run: |
+          ./update.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Show a page in a real window
+        if: matrix.part == '1/5'
+        run: native_shell/smoke.sh
+
+      - name: Test
+        run: ./check.sh test --shard ${{ matrix.part }} --slowest 5
+        env:
+          COWORK_TEST_NEEDS_SANDBOX: "1"

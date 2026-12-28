@@ -69,6 +69,8 @@
 ///   can't be made, as PowerPoint asks a service on the internet where the regions are.
 /// - Nodes of SmartArt diagrams can be added and removed.
 /// - A picture that PowerPoint cannot show, such as WebP or SVG, becomes a PNG. Rust refuses it.
+/// - A new slide takes footers and numbers that the slide before it lacks from the slide after it.
+/// - A picture in a placeholder of quite another shape shows whole, where filling the placeholder would cut off more than 40% of it.
 ///
 /// Decisions:
 /// - Numbers are counted in double precision, so places can be a few EMU off, and `200.25` is rounded up in answers. Whole

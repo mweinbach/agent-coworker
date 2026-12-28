@@ -37,6 +37,16 @@ priv fn execute(move call: Call) -> Reply needs { Executor, tool_core.Host } {
 
 priv fn interrupted(call: Call) -> Reply { reply(call, .Err(tool_core.error(tool_core.ABORTED))) }
 
+/// How many of the first calls run at the same time. Never 0 if there are any calls.
+pub fn together(calls: [Call]) -> u64 needs { Executor } {
+    let n: u64 = 0
+    while n < calls.len && n < PARALLEL_READS {
+        if (try tool_core.check_shape(calls[n].args)).is_err() || !Executor.parallel(calls[n]) { break }
+        n += 1
+    }
+    if n == 0 && calls.len > 0 { 1 } else { n }
+}
+
 /// Answer a step. Writes are barriers, so a read after a write will see the change.
 /// A window bounds the number of tasks and the number of outstanding answers.
 pub fn batch(calls: [Call]) -> Vec<Reply> needs { std.tasks.Tasks, Executor, tool_core.Host } {
@@ -55,11 +65,7 @@ pub fn batch(calls: [Call]) -> Vec<Reply> needs { std.tasks.Tasks, Executor, too
             replies.push(execute(calls[start].clone()))
             continue
         }
-        let end = start + 1
-        while end < calls.len && end - start < PARALLEL_READS {
-            if (try tool_core.check_shape(calls[end].args)).is_err() || !Executor.parallel(calls[end]) { break }
-            end += 1
-        }
+        let end = start + together(calls[start..calls.len])
         if end == start + 1 {
             replies.push(execute(calls[start].clone()))
             continue

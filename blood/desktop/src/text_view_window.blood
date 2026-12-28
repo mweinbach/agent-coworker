@@ -26,7 +26,7 @@ struct TextShots {
 /// A picture that was read, no larger than the window can use, and its real size.
 struct ShownPicture { image: image.Image, w: f32, h: f32 }
 
-fn State.text_waits(s: State) -> bool { s.text_open() || s.preview.kind is .Picture || !s.shots_of_text.unused.is_empty() }
+fn State.text_waits(s: State) -> bool { s.text_open() || s.edit_open() || s.preview.kind is .Picture || !s.shots_of_text.unused.is_empty() }
 
 /// Whether the text needs more turns soon.
 fn State.text_is_busy(s: State) -> bool { s.text_open() && s.preview.text.waits() }
@@ -48,6 +48,7 @@ fn State.text_in_window(mut s: State, mut win: ui.Window, w: ui.Scene<Msg>) -> b
     s.word.window = w.slab.v.vp().w
     s.text_measure(w)
     if s.preview.kind is .Picture { return s.preview.look.pane.w != before.w || s.preview.look.pane.h != before.h }
+    if s.edit_measure(w) { return true }
     if !s.text_open() { return false }
     if s.preview.text.link > 0 { let _ = win.set_cursor(.Pointer) }
     let is_changed = s.upload_shots(mut win)

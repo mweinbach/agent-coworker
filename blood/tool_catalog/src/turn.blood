@@ -129,7 +129,8 @@ pub enum Caller { Model, Program, Search, ProviderCode }
 pub fn Catalog.permits(c: Catalog, p: inference.ToolPlan, caller: Caller, name: str) -> bool {
     let .Some(t) = c.find(name) else { return false }
     match caller {
-        .Model => !p.behind.contains(name)
+        // A hidden tool saves room, it isn't forbidden. The model may know its name from an earlier turn.
+        .Model => !p.behind.contains(name) || c.permits(p,.Program,name) || c.permits(p,.Search,name)
         .Program => p.path is .OurCode && t.suits_our_code()
         .Search => p.path is .OurSearch && p.behind.contains(name)
         .ProviderCode => p.path is .ProviderCode && p.native.for_code.contains(name)

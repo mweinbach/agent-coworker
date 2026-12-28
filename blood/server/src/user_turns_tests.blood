@@ -213,6 +213,41 @@ test "a person's turn runs on the real harness without any socket" {
     }
 }
 
+test "a client without a socket starts a turn, adds to it and stops it" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("posted-turns")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let clients = Clients {}
+        clients.peers.insert("script",Peer { initialized: true, ready: true, http: true })
+        let thread = parent_for_agents(home)?
+        let start = r#"{"id":1,"method":"turn/start","params":{"threadId":"THREAD","input":"hello"}}"#.replace("THREAD",thread)
+        let reply = post(home,mut clients,"script",start)
+        let .Some(job) = reply.job else { assert false; return }
+        assert reply.text.contains(job.id) && clients.live.contains(thread)
+        let steer = r#"{"id":2,"method":"turn/steer","params":{"threadId":"THREAD","turnId":"TURN","input":"more"}}"#.replace("THREAD",thread).replace("TURN",job.id)
+        assert post(home,mut clients,"script",steer).text.contains("result")
+        let stop = r#"{"id":3,"method":"turn/interrupt","params":{"threadId":"THREAD"}}"#.replace("THREAD",thread)
+        assert post(home,mut clients,"script",stop).text.contains("true")
+    }
+}
+
+test "a new HTTP client takes the place of the one that was silent longest" {
+    provide { std.sys.Host,std.os.Libc,tool_files.FileSys } {
+        let home = harness.Home { cwd: "", root: "", provider: .Openai, model: "local" }
+        let clients = Clients {}
+        let hello = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"one"}}}"#
+        let ping = r#"{"id":2,"method":"ping","params":{}}"#
+        let ready = r#"{"method":"initialized","params":{}}"#
+        for i in 0..MOST_HTTP_CLIENTS { assert post(home,mut clients,"c$i",hello).text.contains("protocolVersion") }
+        assert post(home,mut clients,"c0",ready).text == ""
+        assert post(home,mut clients,"new",hello).text.contains("protocolVersion")
+        assert clients.peers.len() == MOST_HTTP_CLIENTS && !clients.peers.contains("c1")
+        assert post(home,mut clients,"c0",ping).text.contains("result")
+    }
+}
+
 priv fn queue_bare(id: str) needs { AgentPool } {
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)

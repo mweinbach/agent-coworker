@@ -360,7 +360,7 @@ fn file_pane(s: State, mut v: ui.View<Msg>, p: Paint) {
             v.spacer("gap",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 })
             caption(mut v,"name",host_path.file_name(path) ?? path.clone(),q.text,14.0,1,true)
             // The chat is out of view then.
-            if full && s.running != "" { quiet(mut v,q,"work",if s.prompt.is_some() { "The assistant has a question" } else { "The assistant is working…" },.Rail(.Restore)) }
+            if full && s.running != "" && s.prompt.is_some() { quiet(mut v,q,"question","The assistant has a question",.Rail(.Restore)) }
             // The editors of presentations and workbooks say so themselves.
             if s.file_edited() && !s.slides.is_open() && !s.sheet.is_open() { badge(mut v,q,"edited","Edited",.Accent) }
             if s.word_open() { word_edit_button(s,mut v,q) } else { text_edit_button(s,mut v,q) }

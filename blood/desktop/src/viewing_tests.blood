@@ -77,3 +77,12 @@ test "a file behind the chat is told as such, and behind another tab not at all"
     s.chrome.tab = .Files
     assert s.viewed_file() == "" && s.viewing().is_null()
 }
+
+test "the assistant hears which part of a longer file is on the screen" {
+    let s = note_open()
+    assert s.part_in_view() == ""
+    s.preview.text.range = .None
+    s.preview.text.layout.rows = [TextRow { top: 0.0, height: 20.0, left: 0.0, part: 0, from: 0, to: 4 },TextRow { top: 40.0, height: 20.0, left: 0.0, part: 1, from: 0, to: 23 }]
+    s.preview.text.top = 45.0
+    assert string(s.viewing(),"place") == "In view: the part from “Paint the <north> wall.” on"
+}

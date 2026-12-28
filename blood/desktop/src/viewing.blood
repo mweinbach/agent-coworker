@@ -32,7 +32,11 @@ fn State.viewing(s: State) -> std.json.Value {
     if s.sheet.is_open() && !s.sheet.raw && s.sheet.cells_text(s.sheet.area()) is .Some(cells) && cells.len() <= MAX_VIEWED_WORDS { place.words = move cells }
     let o = std.json.object()
     o.push("path",loose.text(path))
-    if place.at != "" { o.push("place",loose.text(shorten(place.at,2_000))) }
+    let where = shorten(place.at,2_000)
+    let seen = s.part_in_view()
+    if where != "" && seen != "" { where.push(". ") }
+    where.push(seen)
+    if where != "" { o.push("place",loose.text(where)) }
     if place.around != "" { o.push("paragraph",loose.text(place.around)) }
     if place.words.trim() != "" { o.push("selection",loose.text(place.words)) }
     if s.file_edited() { o.push("unsaved",loose.flag(true)) }
@@ -41,6 +45,29 @@ fn State.viewing(s: State) -> std.json.Value {
     for tab in s.chrome.rail { if tab is .File(other) && other != path && other.trim() != "" && other.len() <= 4096 && others.len() < MAX_VIEWED_TABS { others.push(loose.text(other)) } }
     if !others.is_empty() { o.push("otherTabs",loose.list(others)) }
     o.finish()
+}
+
+/// Which part of the file is on the screen, where that says more than the place of the caret.
+fn State.part_in_view(s: State) -> str {
+    if !s.file_shown() || s.slides.is_open() || s.sheet.is_open() || s.pdf_open() { return "" }
+    if s.word_open() {
+        let d: view WordDoc = s.word.doc[0]
+        if d.spots.is_empty() { return "" }
+        return "In view: page ${d.spots[0].index+1}"
+    }
+    if s.edit_open() {
+        let e: view EditPane = s.preview.editing[0].pane
+        let rows = e.rows_in(e.room,std.num.max(e.top,0.0).to_u64(),std.num.max(e.room.rows,1.0).to_u64())
+        if rows.is_empty() { return "" }
+        return "In view: lines ${line_at(e.text,rows[0].0)+1} to ${line_at(e.text,rows[rows.len()-1].0)+1}"
+    }
+    let t: view TextPane = s.preview.text
+    if !s.text_open() || t.top <= 0.0 { return "" }
+    let .Some(first) = t.top_place() else { return "" }
+    if first.place.part >= t.read.parts.len() { return "" }
+    let part: view TextPart = t.read.parts[first.place.part]
+    let words = part.text[std.num.min(first.place.at,part.text.len())..].trim()
+    if words == "" { "" } else { "In view: the part from “${shorten(words,80)}” on" }
 }
 
 fn State.viewed_place(s: State) -> ViewedPlace {
@@ -111,8 +138,8 @@ fn viewed_line(s: State, mut v: ui.View<Msg>, p: Paint) -> f32 {
     let place = if off { "" } else { s.viewed_place().label() }
     v.row("viewed",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 18.0, right: 8.0 } }) { mut v =>
         symbol(mut v,"icon",if off { "eye-off" } else { "eye" },14.0,if off { p.faint } else { p.dim })
-        caption(mut v,"words",if off { "The assistant doesn’t see $name" } else if place == "" { name.clone() } else { "$name · $place" },if off { p.faint } else { p.dim },13.0,0,true)
-        glyph(mut v,p,"toggle",if off { "eye" } else { "x" },if off { "Let the assistant see $name" } else { "Don’t tell the assistant about $name" },false,.Rail(.Unsee(if off { "" } else { path.clone() })))
+        caption(mut v,"words",if off { "The assistant isn’t told about $name" } else if place == "" { name.clone() } else { "$name · $place" },if off { p.faint } else { p.dim },13.0,0,true)
+        glyph(mut v,p,"toggle",if off { "eye" } else { "x" },if off { "Tell the assistant about $name" } else { "Don’t tell the assistant about $name" },false,.Rail(.Unsee(if off { "" } else { path.clone() })))
     }
     24.0
 }

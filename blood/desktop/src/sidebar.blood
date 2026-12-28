@@ -107,7 +107,7 @@ priv fn main_links(s: State, mut v: ui.View<Msg>, p: Paint) {
 /// Which chats the sidebar lists now.
 priv fn State.listable(s: State, c: Chat) -> bool {
     if s.chrome.asks_only && s.asks() > 0 { return s.wants_input(c) }
-    c.archived == s.show_archived
+    c.archived == s.show_archived || c.id == s.chrome.renaming
 }
 
 /// The name of a group with a chevron to fold it, and a "+" that shows under the pointer.
@@ -235,7 +235,7 @@ priv fn open_chats(s: State, mut v: ui.View<Msg>, p: Paint) {
     let hidden: u64 = 0
     for c in s.chats {
         if !s.listable(c) || s.chrome.sections.any({ g => g.id == c.section }) { continue }
-        if !all && shown >= FEW_CHATS { hidden += 1; continue }
+        if !all && shown >= FEW_CHATS && c.id != s.active && c.id != s.chrome.renaming { hidden += 1; continue }
         chat_row(s,c,!c.pinned || s.chrome.folded.contains("Pinned"),mut v,p)
         shown += 1
     }
@@ -277,7 +277,8 @@ priv fn known_chats(s: State, path: str, chats: Vec<Chat>, mut v: ui.View<Msg>, 
         side_row(mut v,p,"chat-${c.id}",false,10.0,.Chrome(.Elsewhere(path.clone(),c.id.clone()))) { mut v => caption(mut v,"label",chat_title(c),p.text,14.0,0,true) }
         shown += 1
     }
-    if shown < chats.len() { quiet_row(mut v,p,"more","Show all",if path == "" { .QuickSpace } else { .Workspace(path.clone()) }) }
+    if chats.any({ c => c.archived }) && shown == 0 { note(mut v,p,"none","No current chats") }
+    if shown < chats.count({ c => !c.archived }) { quiet_row(mut v,p,"more","Show all",if path == "" { .QuickSpace } else { .Workspace(path.clone()) }) }
 }
 
 priv fn note(mut v: ui.View<Msg>, p: Paint, key: str, words: str) {
@@ -328,9 +329,40 @@ priv fn rename_row(s: State, c: Chat, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
+/// Opens what hides the row of a chat of the open folder.
+fn State.show_row(mut s: State, c: Chat) {
+    s.side = true
+    if c.pinned && !s.chrome.folded.contains("Pinned") { return }
+    let over: Vec<str> = if s.one_off { ["Chats"] } else { ["Projects","folder ${s.root}"] }
+    for name in over { let _ = s.chrome.folded.remove(name) }
+    let _ = s.chrome.folded.remove("section ${c.section}")
+}
+
+/// Puts the cursor in the field for a new title, and takes the title once the cursor goes elsewhere.
+fn State.tend_rename(mut s: State, mut w: ui.Scene<Msg>) -> bool {
+    if s.chrome.renaming == "" { return false }
+    let key = s.rename_field()
+    if w.rect_of(key).is_none() {
+        if s.drawer || s.mode != .Main || !s.frame(w.slab.v.vp().w).narrow { return false }
+        s.drawer = true
+        return true
+    }
+    let inside = w.focused() == key
+    let .Some(tries) = s.chrome.rename_first else {
+        if inside { return false }
+        s.act(.Chrome(.RenameDone))
+        return true
+    }
+    if inside || tries > 8 { s.chrome.rename_first = .None; return false }
+    s.chrome.rename_first = .Some(tries+1)
+    w.input_with(mut s,.Focus { id: key },draw,on_scene)
+    true
+}
+
 /// Where the field for a new title is, to put the caret there.
 fn State.rename_field(s: State) -> ui.Id {
-    let list = in_window("shell").child("side").child("pane").child("sidebar").child("navigation")
+    let column = if s.drawer { in_window("drawers").child("over").child("place") } else { in_window("shell") }
+    let list = column.child("side").child("pane").child("sidebar").child("navigation")
     let id = "chat-${s.chrome.renaming}"
     let .Some(at) = s.chat_at(s.chrome.renaming) else { return ui.Id.none() }
     let c = s.chats[at]
@@ -344,13 +376,14 @@ fn chat_menu(s: State, c: Chat) -> Vec<MenuItem> {
     let id = c.id.clone()
     let sections: Vec<MenuItem> = [MenuItem { label: "No section", msg: .Chrome(.Change(id.clone(),.Section,"")), checked: c.section == "" }]
     for g in s.chrome.sections { sections.push(MenuItem { label: g.name.clone(), msg: .Chrome(.Change(id.clone(),.Section,g.id.clone())), checked: g.id == c.section }) }
-    sections.push(MenuItem { label: "New section...", icon: "folder-plus", msg: .Chrome(.AskSection(id.clone())), group: .Some("") })
+    sections.push(MenuItem { label: "New section…", icon: "folder-plus", msg: .Chrome(.AskSection(id.clone())), group: .Some("") })
     let blank = c.preview == "" && !(id == s.active && !s.feed.rows.is_empty())
     [
         MenuItem { label: "Open in new window", msg: .Chrome(.OpenWindow(id.clone())) },
         MenuItem { label: "Mark as unread", msg: .Chrome(.Change(id.clone(),.Unread,"true")), keys: "U" },
         MenuItem { label: if c.pinned { "Unpin" } else { "Pin" }, msg: .Chrome(.Change(id.clone(),.Pinned,if c.pinned { "false" } else { "true" })), keys: "P", group: .Some("") },
         MenuItem { label: "Rename", msg: .Chrome(.Rename(id.clone())), keys: "R" },
+        MenuItem { label: "Fork", msg: .Chrome(.Fork(id.clone())), keys: "F", disabled: blank || c.busy || s.busy() || s.busy_chat(id) },
         MenuItem { label: "Move to section", msg: .Dismiss, more: sections },
         MenuItem { label: if s.chrome.remembering == id { "Generating memory…" } else { "Generate memory from conversation" },
             msg: .Chrome(.Remember(id.clone())), disabled: blank || s.chrome.remembering != "", group: .Some("") },

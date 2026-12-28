@@ -37,6 +37,8 @@ pub enum StreamEvent {
     },
     ToolApprovalRequested { key: str, name: str, approval: protocol.ToolCallApproval },
     ToolResult { key: str, name: str, result: std.json.Value, is_error: bool = false, denied: bool = false },
+    /// A request failed before anyone saw something of it, and goes out again after `wait_ms`.
+    Retrying { why: CallError, wait_ms: u64 },
     TurnCompleted { status: str, usage: Option<protocol.TurnUsage> = .None },
     Error {
         message: str,
@@ -53,7 +55,7 @@ pub fn StreamEvent.is_visible(e: StreamEvent) -> bool {
     match e {
         .TextDelta { delta, .. } => delta.trim() != "",
         .TextEnd { text, .. } => text.trim() != "",
-        .TextStart { .. } | .TurnStarted | .UserMessage { .. } | .TurnCompleted { .. } | .Error { .. } => false,
+        .TextStart { .. } | .TurnStarted | .UserMessage { .. } | .Retrying { .. } | .TurnCompleted { .. } | .Error { .. } => false,
         _ => true,
     }
 }

@@ -62,7 +62,8 @@ priv fn State.composer_hint(s: State, first: bool) -> str {
     if s.chrome.drop_over { return if first { "Drop a folder to open it" } else { "Drop to attach" } }
     if first { return "" }
     if s.link is .Starting { return if s.ready_once { "Reconnecting…" } else { "Connecting…" } }
-    if s.link is .Offline { return if s.reconnect { "Reconnecting…" } else { "Workspace offline" } }
+    if s.link is .Offline { return if s.reconnect || s.comes_back() { "Reconnecting…" } else { "Workspace offline" } }
+    if s.save_first.waits { return "Saving your changes first" }
     if s.waiting || s.starting || s.loading { return "Waiting…" }
     if !s.tools { return "Tools off" }
     ""
@@ -189,6 +190,7 @@ priv fn other_line(s: State, mut v: ui.View<Msg>, p: Paint, n: u64, at: u64, tex
 
 priv fn State.draft_hint(s: State, landing: bool, short: bool) -> str {
     if s.active != "" && s.ready_once && s.link is .Starting { return "Keep writing while reconnecting…" }
+    if s.active != "" && s.comes_back() { return "Keep writing while reconnecting…" }
     if s.active != "" && s.link is .Offline { return "Send a message to reconnect…" }
     if short { return if landing { "Ask anything…" } else { "Reply…" } }
     if landing { "Ask anything, @ for skills or / for commands" } else { "Reply, @ for skills or / for commands" }
@@ -232,7 +234,7 @@ priv fn effort_trigger(s: State, mut v: ui.View<Msg>, p: Paint, off: bool, above
 }
 
 /// As much of a name as fits into `room`.
-priv fn fitted(mut v: ui.View<Msg>, whole: str, face: ui.Font, room: f32) -> str {
+fn fitted(mut v: ui.View<Msg>, whole: str, face: ui.Font, room: f32) -> str {
     let name = shorten(whole,120)
     if v.measure_text(name,face) <= room { return name }
     let to = name.len()

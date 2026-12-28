@@ -71,3 +71,83 @@ test "links to files open in the ways that models write them" {
     assert addresses("[a](http://example.com/@me) [b](../secret file.docx) [c](javascript:alert(1)) [d](note this)") == "a=http://example.com/@me"
     assert rich_text("```\n[x](a b.docx)\n```")[0].body == "[x](a b.docx)"
 }
+
+test "equations between single signs and round brackets are read, and prices are not" {
+    let cases = [
+        (r"So \(x^2\) and $E = mc^2$, with $n$.",r"So <x^2> and <E = mc^2>, with <n>."),
+        (r"From $5 to $10, US$5=A$7, $HOME=$PATH, $20+ and $30+.",r"From $5 to $10, US$5=A$7, $HOME=$PATH, $20+ and $30+."),
+        (r"Code `$a_b$` and `\(x\)`, open \(x and $a_b.",r"Code [$a_b$] and [\(x\)], open (x and $a_b."),
+        (r"设 $x_1$ 为",r"设 <x_1> 为"),
+    ]
+    for c in cases {
+        let got = marked(rich_text(c.0)[0].spans)
+        assert got == c.1
+    }
+    assert rich_text("```sh\necho \\(x\\) $$a_b$$\n```")[0].body == "echo \\(x\\) $$a_b$$"
+}
+
+/// The words of the links in a text.
+priv fn links(text: str) -> Vec<str> { [s.text.clone() for s in rich_text(text)[0].spans if s.link != ""] }
+
+test "a web address in a text is a link, without the signs around it" {
+    assert links("See https://a.example/x_y_z. Then (https://b.example/w_(c)), 见https://c.example/d，好") == ["https://a.example/x_y_z","https://b.example/w_(c)","https://c.example/d"]
+    assert links("`https://a.example` http://b.example https://name@c.example").is_empty()
+    assert links("https://medium.com/@name/post") == ["https://medium.com/@name/post"]
+    let cell = rich_text("| a |\n| --- |\n| https://a.example |")[0].cells[1][0].clone()
+    assert cell.len() == 1 && cell[0].link == "https://a.example"
+}
+
+test "tags that only format words are read, and all others show" {
+    assert rich_text("a<br>b<BR/>c")[0].body == "a\nb\nc" && rich_text("H<sub>2</sub>O")[0].body == "H2O"
+    let b = rich_text("x <b>bold</b> <a href=\"y\">z</a>")[0].clone()
+    assert b.body == "x bold <a href=\"y\">z</a>" && b.spans[1].bold && !b.spans[2].bold
+    // A tag that is never closed ends with its paragraph.
+    let two = rich_text("<i>one\n\ntwo")
+    assert two[two.len()-1].body == "two" && !two[two.len()-1].spans[0].italic
+    assert rich_text("<details><summary>More</summary>words</details>")[0].body.contains("More\nwords")
+    assert rich_text("<script>x</script>")[0].body.contains("<script>")
+}
+
+test "a block knows its quotes and its list" {
+    let all = rich_text("> a\n> - b\n>\n> > c\n\nd")
+    assert [b.quotes for b in all] == [1,1,2,0]
+    assert all[1].mark == "•" && all[1].level == 1
+}
+
+/// The lines of a text, set `width` wide without a window, where all letters are guessed.
+priv fn set_apart(text: str, width: f32) -> Vec<str> {
+    let w = ui.Scene.open<Msg>(256,800.0,600.0)
+    [text[r.0..r.1].clone() for r in line_ranges(mut w.draft,text,Type { ink: ui.Color.clear() },width)]
+}
+
+test "lines of Chinese fill the width, and no full stop begins one" {
+    let text = "English first 今天天气很好，我们一起去公园散步吧。这是一个很长的段落。"
+    let whole = set_apart(text,4000.0)
+    assert whole.len() == 1 && whole[0] == text
+    for width in 60..160 {
+        let lines = set_apart(text,width.to_f32())
+        assert lines.len() > 1
+        let sum: u64 = 0
+        for line in lines { sum += line.len(); assert !line.starts_with("，") && !line.starts_with("。") }
+        assert sum+4 >= text.len()
+    }
+    // An emoji of several parts is never cut.
+    let family = "👨‍👩‍👧‍👦"
+    for line in set_apart(family.repeat(20),90.0) { assert line.len() % family.len() == 0 }
+}
+
+test "the space after words from right to left is a piece of its own, so that no computer puts it on their other side" {
+    let w = ui.Scene.open<Msg>(256,800.0,600.0)
+    let spans = by_script(rich_text("שלום עולם **מודגש** ועוד מילים, English words וסוף")[0].spans)
+    let t = Type { ink: ui.Color.clear() }
+    let lines = set_lines(mut w.draft,spans,[],t,4000.0)
+    let turned = right_to_left(mut w.draft,lines,spans,t,4000.0)
+    assert turned.len() == 1
+    let all = ""
+    for run in turned[0].pieces {
+        let words = spans[run.span].text[run.from..run.to]
+        all.push(words)
+        assert !has_rtl(words) || !words.ends_with(" ")
+    }
+    assert all == plain(spans)
+}

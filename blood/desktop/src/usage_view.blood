@@ -99,8 +99,8 @@ priv fn usage_tiles(r: UsageReport, mut v: ui.View<Msg>, p: Paint) {
     let t = r.totals
     let none = r.sessions == 0
     let tiles: [(str,str,str);4] = [
-        ("Estimated cost",if none { "—" } else { price(t.cost) },if none { "No usage yet" } else if t.cost.is_none() { "Some models have no pricing data" } else { "Based on local pricing data" }),
-        ("Total tokens",usage_tokens(t.tokens),if none { "No usage yet" } else { token_detail(t) }),
+        ("Estimated cost",if none { "—" } else { price(t.cost) },if none { "No usage yet" } else if t.cost.is_none() { "Some models have no price" } else { "From local prices" }),
+        ("Total tokens",usage_tokens(t.tokens),if none { "No usage yet" } else { "${usage_tokens(t.input)} in · ${usage_tokens(t.output)} out" }),
         ("Sessions","${r.sessions}",if none { "No sessions yet" } else { "Across ${counted(r.places.len(),"workspace")}" }),
         ("Providers","${r.providers.len()}",if r.models.is_empty() { "No models yet" } else { "${counted(r.models.len(),"model")} observed" }),
     ]

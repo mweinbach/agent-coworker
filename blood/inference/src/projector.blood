@@ -66,6 +66,15 @@ pub fn TurnProjector.end_step(mut p: TurnProjector) -> Vec<protocol.Notice> {
     out
 }
 
+/// A line about the turn itself, such as why it waits.
+pub fn TurnProjector.note(mut p: TurnProjector, line: str) -> Vec<protocol.Notice> {
+    let out: Vec<protocol.Notice> = []
+    let item = protocol.TurnItem.Log { id: p.next_id(p.item_id("log", "new")), line: line.clone() }
+    p.started(item, mut out)
+    p.completed(item, mut out)
+    out
+}
+
 /// Takes in one event and returns what to tell the app.
 pub fn TurnProjector.add(mut p: TurnProjector, event: StreamEvent) -> Vec<protocol.Notice> {
     let out: Vec<protocol.Notice> = []
@@ -151,6 +160,8 @@ pub fn TurnProjector.add(mut p: TurnProjector, event: StreamEvent) -> Vec<protoc
             let at = p.open_tool(key, name)
             p.finish_tool(at, if denied { .OutputDenied } else if is_error { .OutputError } else { .OutputAvailable }, result, mut out)
         }
+        // Only the host knows the provider's name. See [[TurnProjector.note]].
+        .Retrying { .. } => {}
         .TurnCompleted { status, .. } => {
             p.end_prose(mut out)
             p.end_tools(if status == "failed" || status == "interrupted" { .Some("Turn ended before tool completion.") } else { .None }, mut out)

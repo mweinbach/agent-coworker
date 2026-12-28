@@ -17,10 +17,10 @@ test "reserve before tools, reject a second writer and replay only the same requ
         let work = reserve(home,p)?
         assert !work.replay
         let rename = protocol.Request.SessionTitleSet(protocol.SessionTitleSetParams { thread_id: p.thread_id.clone(), title: "Later" })
-        assert (try route(home,rename)).is_err()
-        // Metadata has its own row. Neither operation may steal the turn's session revision.
+        // Metadata has its own row, and the name isn't part of the revision. No operation may steal the turn's session revision.
         let _ = route(home,.ThreadPinnedSet(protocol.ThreadPinnedSetParams { thread_id: p.thread_id.clone(), pinned: true }))?
         let _ = route(home,.ThreadArchivedSet(protocol.ThreadArchivedSetParams { thread_id: p.thread_id.clone(), archived: true }))?
+        let _ = route(home,rename)?
         let again = reserve(home,p)?
         assert again.replay && again.id == work.id && again.current_status == "inProgress"
         assert again.record.revision == work.record.revision
@@ -36,6 +36,7 @@ test "reserve before tools, reject a second writer and replay only the same requ
         assert (try save(home,work,result)).is_err()
         let final = reserve(home,p)?
         assert final.id == work.id && final.replay && final.current_status == "completed"
+        assert final.record.data.title == "Later" && final.record.data.title_source == .Manual
         let .TurnStart(recall) = final.reply() else { assert false; return }
         assert recall.turn.items.len() == 2 && recall.turn.items[0].encode().contains("userMessage")
         assert recall.turn.items[1].encode().contains("All done")

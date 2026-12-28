@@ -172,9 +172,9 @@ fn families_of_script(c: u32) -> Vec<str> {
         return ["Khmer Sangam MN", "Khmer MN", "Khmer UI", "DaunPenh", "Noto Sans Khmer"]
     }
     if c >= 0x1800 && c <= 0x18af { return ["Mongolian Baiti", "Noto Sans Mongolian"] }
-    if (c >= 0x3040 && c <= 0x30ff) || (c >= 0xff66 && c <= 0xff9f) { return ["Hiragino Sans", "Meiryo", "MS Gothic", "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic"] }
+    if (c >= 0x3040 && c <= 0x30ff) || (c >= 0xff66 && c <= 0xff9f) { return ["Hiragino Sans", "Meiryo", "MS Gothic", "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic", "IPAPGothic"] }
     if (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef) || (c >= 0x20000 && c <= 0x3ffff) {
-        return ["Hiragino Sans GB", "Songti SC", "SimSun", "SimSun-ExtB", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "Droid Sans Fallback"]
+        return ["Hiragino Sans GB", "Songti SC", "SimSun", "SimSun-ExtB", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback"]
     }
     []
 }

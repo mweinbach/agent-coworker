@@ -14,11 +14,20 @@ struct Chrome {
     folded: std.BTreeMap<str,bool> = std.BTreeMap.new(),
     asks_only: bool = false,
     renaming: str = "",
+    /// The field for the new title still has to take the cursor. The number counts the tries.
+    rename_first: Option<u64> = .None,
+    /// The arrow keys moved the choice in the palette, and the list has to scroll to it.
+    follow_hit: bool = false,
     changes: Vec<ChatChange> = [],
     /// The chat that memory is made from.
     remembering: str = "",
     /// The chats of folders that were open before. The server only knows those of the open one.
     elsewhere: std.BTreeMap<str,Vec<Chat>> = std.BTreeMap.new(),
+    whole: WholeList = WholeList {},
+    /// The chat to show once the folder of the chats without a project is open.
+    then_chat: str = "",
+    /// What the file of known chats has now.
+    known_mark: u64 = 0,
     toasts: Vec<Toast> = [],
     /// How much of the bottom of the window the composer and an open question take. Notices lie above it.
     foot: f32 = 0.0,
@@ -46,6 +55,16 @@ struct Chrome {
     /// The message of `State.error` or `State.info` that shows, and when it goes away.
     said: str = "",
     said_until: u64 = 0,
+    back: Comeback = Comeback {},
+    /// The damaged files that were there before the server started.
+    damaged: Vec<str> = [],
+    /// What the wait for the next words is about, since when, and how many seconds it has taken as far as it shows.
+    quiet_about: str = "",
+    quiet_since: u64 = 0,
+    quiet_for: u64 = 0,
+    /// What a turn waits for before it reaches the model, and which turn.
+    waits_for: str = "",
+    waits_turn: str = "",
     /// The desktop has no place for the tray icon.
     no_tray: bool = false,
     /// What the window itself has to do next, such as getting small.
@@ -73,9 +92,9 @@ struct Chrome {
 enum ChromeAction {
     SideWidth(f32), WidthDone,
     AsksOnly, Fold(str),
-    Rename(str), RenameDone, RenameCancel,
+    Fork(str), Rename(str), RenameDone, RenameCancel,
     Change(str,ChangeKind,str), Remember(str),
-    Elsewhere(str,str), MoveProject(str,bool), Reveal(str), OpenOutside(str), AskTrash(str),
+    Elsewhere(str,str), MoveProject(str,bool), Reveal(str), OpenOutside(str), RunOutside(str), AskTrash(str),
     CloseToast(str), Undo(str),
     CloseSheet, Scope(Option<str>), FollowLink, AskDelete(str), AskSection(str), MakeSection, DropSection(str), ToTrash(str),
     Scale(i32), Command(str), OpenWindow(str), QuickWindow, Overview,
@@ -143,10 +162,14 @@ fn State.close_toast(mut s: State, key: str) {
 /// Moves the clock and takes old notices away. Says whether something on the screen changed.
 fn State.tick(mut s: State, now: u64) -> bool {
     s.chrome.now = now
+    let redraw = false
     let old: Vec<str> = []
     for t in s.chrome.toasts { if t.until <= now { old.push(t.key.clone()) } }
     for key in old { s.close_toast(key) }
     let words = "${s.error}${s.info}"
+    let waited = s.chrome.quiet_for
+    s.time_wait(now)
+    if waited != s.chrome.quiet_for { redraw = true }
     if words != s.chrome.said {
         s.chrome.said = move words
         s.chrome.said_until = now+12
@@ -156,7 +179,7 @@ fn State.tick(mut s: State, now: u64) -> bool {
         s.chrome.said = ""
         return true
     }
-    !old.is_empty()
+    redraw || !old.is_empty()
 }
 
 fn State.chrome_action(mut s: State, move action: ChromeAction) {
@@ -168,9 +191,12 @@ fn State.chrome_action(mut s: State, move action: ChromeAction) {
             if s.chrome.folded.contains(name) { let _ = s.chrome.folded.remove(name) } else { s.chrome.folded.insert(name.clone(),true) }
             s.effects.push(.Remember)
         }
+        .Fork(id) => s.fork_chat(id)
         .Rename(id) => if s.chat_at(id) is .Some(at) {
             s.chrome.renaming = id.clone()
+            s.chrome.rename_first = .Some(0)
             s.rename.set(s.chats[at].title)
+            s.show_row(s.chats[at].clone())
         }
         .RenameDone => {
             let id = std.mem.replace(mut s.chrome.renaming,"")
@@ -180,17 +206,15 @@ fn State.chrome_action(mut s: State, move action: ChromeAction) {
         .RenameCancel => s.chrome.renaming = ""
         .Change(id,kind,value) => { s.chrome.sheet = .None; s.change_chat(id,kind,value) }
         .Remember(id) => s.make_memory(id)
-        .Elsewhere(path,id) => {
-            if path == "" { s.act(.QuickSpace) } else { s.change_project(path,false) }
-            if s.root == path { s.select(id) }
-        }
+        .Elsewhere(path,id) => s.open_known(path,id)
         .MoveProject(path,down) => s.move_project(path,down)
         .Reveal(path) => s.effects.push(.Reveal(path))
-        .OpenOutside(path) => if allowed(s.root,path) { s.effects.push(.OpenFile(path)) }
+        .OpenOutside(path) => if allowed(s.root,path) { s.effects.push(.OpenFile(path,false)) }
+        .RunOutside(path) => { s.chrome.sheet = .None; if allowed(s.root,path) { s.effects.push(.OpenFile(path,true)) } }
         .AskTrash(path) => if allowed(s.root,path) && path != s.root { s.open_sheet(.Trash(path)) }
         .CloseToast(key) => s.close_toast(key)
         .CloseSheet => { s.chrome.sheet = .None; s.query.set("") }
-        .Scope(path) => { s.chrome.scope = move path; s.highlighted = 0 }
+        .Scope(path) => { s.chrome.scope = move path; s.highlighted = 0; s.chrome.follow_hit = true }
         .FollowLink => if std.mem.replace(mut s.chrome.sheet,.None) is .Link(url) { s.effects.push(.OpenUrl(url)) }
         .AskDelete(id) => if s.chat_at(id) is .Some(at) { let title = shorten(chat_title(s.chats[at]),120); s.open_sheet(.Delete(id,title)) }
         .AskSection(id) => { s.rename.set(""); s.open_sheet(.Section(id)) }
@@ -252,6 +276,7 @@ fn State.foot_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let chat = shell.child("main").child("chat")
     let foot: f32 = 0.0
     if scene.rect_of(shell) is .Some(all) {
+        if scene.rect_of(shell.child("main").child("file").child("ask")) is .Some(r) { foot = all.y+all.h-r.y }
         // The question goes last: in a low window it may leave too little room above itself.
         for name in ["composer","banner-usage","banner-steer","banner-unsent","plan","decision"] {
             if scene.rect_of(chat.child(name)) is .Some(r) && all.y+all.h-r.y <= 0.7*all.h { foot = std.num.max(foot,all.y+all.h-r.y) }
@@ -266,10 +291,13 @@ fn State.foot_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
 fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let plain = s.shows_toasts() && (s.error != "" || s.info != "")
     if s.chrome.toasts.is_empty() && !plain && !s.opening.is_shown { return }
-    v.col("toasts",ui.Box { h: .Fill, style: layer(mut v,false), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { bottom: if s.chrome.foot > 0.0 { s.chrome.foot+8.0 } else { 16.0 }, ..ui.Insets.all(16.0) } }) { mut v =>
-        for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p) }
-        if s.opening.is_shown { opening_card(s.opening,mut v,p) }
-        if plain { message_card(s,mut v,p) }
+    // They belong to the page, so they stand in its middle and not in that of the window.
+    let f = s.frame(v.vp().w)
+    let wide = std.num.min(420.0,(if s.has_frame() { f.page } else { v.vp().w })-32.0)
+    v.col("toasts",ui.Box { h: .Fill, style: layer(mut v,false), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { bottom: if s.chrome.foot > 0.0 { s.chrome.foot+8.0 } else { 16.0 }, left: 16.0+f.side, right: 16.0+f.rail, ..ui.Insets.all(16.0) } }) { mut v =>
+        for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p,wide) }
+        if s.opening.is_shown { opening_card(s.opening,mut v,p,wide) }
+        if plain { message_card(s,mut v,p,wide) }
     }
 }
 
@@ -278,21 +306,21 @@ fn State.shows_toasts(s: State) -> bool {
     !(s.screen is .Settings | .Models | .Onboarding) && !s.verifying_exit && !(s.server_failed() && s.error == s.closed_why)
 }
 
-priv fn message_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+priv fn message_card(s: State, mut v: ui.View<Msg>, p: Paint, wide: f32) {
     let frame = rising(mut v,p)
     let q = p.on(p.popup)
     let bad = s.error != ""
-    v.row("message",ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+    v.row("message",ui.Box { w: .Fixed { pt: wide }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
         symbol(mut v,"icon",if bad { "circle-alert" } else { "info" },16.0,if bad { q.danger } else { q.dim })
         paragraph(mut v,"words",shorten(if bad { s.error.clone() } else { s.info.clone() },400),q.text,14.0)
         small_glyph(mut v,q,"close","x","Dismiss",false,.Dismiss)
     }
 }
 
-priv fn toast_card(t: Toast, mut v: ui.View<Msg>, p: Paint) {
+priv fn toast_card(t: Toast, mut v: ui.View<Msg>, p: Paint, wide: f32) {
     let frame = rising(mut v,p)
     let q = p.on(p.popup)
-    v.row(t.key,ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+    v.row(t.key,ui.Box { w: .Fixed { pt: wide }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
         symbol(mut v,"icon",match t.tone { .Good => "circle-check", .Bad | .Warning => "circle-alert", _ => "info" },16.0,hue(q,t.tone))
         v.col("words",ui.Box { gap: 2.0 }) { mut v =>
             paragraph(mut v,"title",t.title,q.text,14.0,1)

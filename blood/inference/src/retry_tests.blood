@@ -6,6 +6,7 @@ priv layer Kept(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): StreamOut
     defer let_go(move sent)
 
     fn send(event: StreamEvent) {
+        if event is .Retrying { .. } { return }
         let word = match event { .TextDelta { delta, .. } => delta.clone(), .TextStart { .. } => "start", _ => "other" }
         sent.with_mutex { mut all => all.push(word) }
     }
@@ -99,8 +100,8 @@ test "waits as long as the provider asks, but not longer than allowed" {
         assert (o.result, o.tries, o.ms) == (.Ok("done"), 2, 7_000)
         let strict = quick()
         strict.max_retry_delay_ms = 5_000
-        let no = outcome_of(strict, [Try { error: .Some(busy) }])
-        assert no.result == .Err(CallError { message: "Server requested 7s retry delay (max: 5s). Busy." })
+        let no = outcome_of(strict, [Try { error: .Some(busy.clone()) }])
+        assert no.result == .Err(busy)
         assert no.tries == 1
     }
 }

@@ -354,3 +354,11 @@ test "asks again without the native tools that OpenAI's server refused" {
         assert r.continuation == openai_responses.continuation_after(plain, r.message, r.message.created_at)
     }
 }
+
+test "a provider that repeats the key" {
+    let key = "9f86d081884c7d659a2feaa0c55ad015"
+    let e = inference.CallError { message: "HTTP 401: bad key ${key} and Bearer ${key}", status: .Some(401), code: .Some("no_${key}") }
+    let clean = without_key(e, " ${key}\n")
+    assert clean.message == "HTTP 401: bad key [REDACTED] and Bearer [REDACTED]" && clean.code == .Some("no_[REDACTED]") && clean.status == .Some(401)
+    assert without_key(e, "") == e && without_key(e, "bad") == e
+}

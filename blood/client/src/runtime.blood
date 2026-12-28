@@ -148,8 +148,17 @@ fn Worker.wait_for_server(w: Worker, mut child: agent_program.Program, mobile_ho
                 if loose.text_at(v,"type") == .Some("server_listening") { return bootstrap(text,mobile_host,relay)? }
             }
             .Nothing => {}
-            .End => fail problem("cowork-server exited before listening. Check the workspace and development home.")
+            .End => fail did_not_start("Cowork's server stopped as it was starting.",child.last_errors())
         }
     }
-    fail problem("Timed out starting cowork-server.")
+    fail did_not_start("Cowork's server took too long to start.",child.last_errors())
+}
+
+/// Why there is no server, in its own last words if it had any.
+priv fn did_not_start(what: str, said: Option<str>) -> Error {
+    let last = ""
+    for line in std.text.lines((said ?? "").trim()) { if line.trim() != "" { last = line.trim() } }
+    let all = runtime_core.redact_secrets(last)
+    let words = if all.len() <= 400 { all } else { "${all[..all.floor_char_boundary(400)]}…" }
+    problem(if words == "" { "$what Check that the folder still exists, then try again, or restart your computer if it keeps happening." } else { "$what It said: $words" })
 }

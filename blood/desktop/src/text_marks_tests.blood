@@ -284,6 +284,29 @@ test "a button that is held for a moment is still clicked" {
     assert r.s.screen == .Settings
 }
 
+test "words from right to left and without spaces are copied as they are read" {
+    let hebrew = "שלום עולם, זה טקסט עם מילה מודגשת ו-English words באמצע. עוד קצת טקסט כדי שהשורה תישבר לשתי שורות לפחות ונראה איך זה נראה כאן. עוד קצת טקסט כדי שהשורה סוף."
+    let chinese = "English first 中文混合在一起的一个很长的段落没有空格，所以要看看它会不会把整个中文部分推到下一行去而留下一个很短的第一行。中文混合在一起的一个很长的段落没有空格终。"
+    for (rtl,text) in [(true,hebrew),(false,chinese)] {
+        let s = State { ready_once: true, active: "a" }
+        s.feed.record("t","q",.User,"You","A question here","",true)
+        s.feed.record("t","r",.Agent,"Cowork",text.replace("מודגשת","**מודגשת**").replace("所以","**所以**"),"",true)
+        s.feed.settle()
+        let r = mark_rig(move s)
+        r.settle()
+        let (first,_) = r.find(if rtl { "שלום" } else { "English" })
+        let (last,_) = r.find(if rtl { "סוף" } else { "终" })
+        assert last.y > first.y+10.0
+        // A text from right to left begins at the right side of its box.
+        let (left,right) = ((first.x-6.0,first.y+10.0),(first.x+first.w+6.0,first.y+10.0))
+        let end = if rtl { (last.x-6.0,last.y+10.0) } else { (last.x+last.w+6.0,last.y+10.0) }
+        r.drag(if rtl { right } else { left },end)
+        r.input([.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }])
+        let copied = r.s.copy_request.clone() ?? "nothing"
+        assert copied == text
+    }
+}
+
 test "words typed right after the palette or a question opens go to its field" {
     let r = mark_rig(fixture("chat-demo"))
     r.settle()
@@ -312,4 +335,45 @@ test "a question keeps the cursor out of the message box" {
     r.settle()
     r.input([.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }])
     assert !r.s.start_writing(mut r.w) && r.s.chrome.write_first.is_some()
+}
+
+test "the arrow keys bring the chosen row of the palette into view" {
+    let r = mark_rig(fixture("chat-demo"))
+    r.settle()
+    r.input([.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }])
+    for _ in 0..4 { r.input([]) }
+    let list = in_window("sheet").child("place").child("card").child("hits")
+    for i in 1..16 {
+        r.input([.Key { key: .Down }])
+        assert r.s.highlighted == i
+        if r.s.follow_choice(mut r.w) { r.input([]); r.input([]) }
+        let .Some(room) = r.w.rect_of(list) else { assert false; return }
+        let .Some(row) = r.w.rect_of(list.child("hit-$i")) else { assert false; return }
+        assert row.y >= room.y && row.y+row.h <= room.y+room.h+0.5
+    }
+}
+
+test "a new title is kept when the cursor goes elsewhere" {
+    let s = fixture("chat-demo")
+    s.link = .Open
+    s.chrome.folded.insert("Projects",true)
+    s.side = false
+    let id = s.chats[1].id.clone()
+    let r = mark_rig(move s)
+    r.settle()
+    r.s.act(.Chrome(.Rename(id.clone())))
+    for _ in 0..12 { r.input([]); let _ = r.s.tend_rename(mut r.w) }
+    assert r.s.chrome.renaming == id && r.w.focused() == r.s.rename_field()
+    r.s.rename.set("Another name")
+    r.input([.Focus { id: composer_key(false) }])
+    assert r.s.tend_rename(mut r.w)
+    assert r.s.chrome.renaming == "" && r.s.chats[r.s.chat_at(id) ?? 99].title == "Another name"
+}
+
+test "opening another chat keeps a new title for the chat that got it" {
+    let s = State { link: .Open, root: "/a", chats: [Chat { id: "a", title: "A" },Chat { id: "b", title: "B" }] }
+    s.act(.Chrome(.Rename("a")))
+    s.rename.set("Better")
+    s.act(.Select("b"))
+    assert s.chats[0].title == "Better" && s.chats[1].title == "B" && s.chrome.renaming == "" && s.active == "b"
 }

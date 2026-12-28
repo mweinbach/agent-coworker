@@ -131,6 +131,7 @@ struct State {
     dropped_on: str = "",
     answer: ui.TextField = ui.TextField {},
     ask: FileAsk = FileAsk {},
+    save_first: SaveFirst = SaveFirst {},
     query: ui.TextField = ui.TextField {},
     path: ui.TextField = ui.TextField {},
     rename: ui.TextField = ui.TextField {},
@@ -257,6 +258,8 @@ enum Effect {
     Notify,
     SaveDiagnostics,
     Remember,
+    /// Writes the chats of every folder into the desktop home.
+    KeepChats,
     CheckRelease,
     OpenUrl(str),
     /// Asks for the address of a page that the server stored, and opens one in the browser.
@@ -264,7 +267,7 @@ enum Effect {
     ReadLook, ReadZone, SaveReport, OpenLogs,
     WordSaveAs, WordPicture,
     WritePdf(PdfWrite),
-    Reveal(str), OpenFile(str), Trash(str), RenameFile(str,str),
+    Reveal(str), OpenFile(str,bool), Trash(str), RenameFile(str,str),
 }
 
 enum Msg {
@@ -351,6 +354,10 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
 }
 
 fn State.act(mut s: State, move msg: Msg) {
+    // Whoever goes elsewhere while a chat has a new title keeps that title.
+    if s.chrome.renaming != "" && msg is .Select(_) | .New | .Navigate(_) | .Settings(_) | .Workspace(_) | .QuickSpace | .Rename | .Fork | .Chrome(.Rename(_) | .Elsewhere(_,_) | .AskSection(_) | .Fork(_)) {
+        s.act(.Chrome(.RenameDone))
+    }
     // Selecting changes nothing else, so nothing closes for it.
     if msg is .Marks(_) { let .Marks(action) = move msg else { return }; s.marks_action(action); return }
     // Text goes to the fields of a popup too, and the model pop-up closes itself.
@@ -490,7 +497,7 @@ fn State.act(mut s: State, move msg: Msg) {
             let value = if input == .Path { value.clone() } else { shorten(value,4096) }
             match input {
                 .BackupFilter => s.filter_backups(value)
-                .Search | .Find => { s.query.set(value); s.highlighted = 0 }
+                .Search | .Find => { s.query.set(value); s.highlighted = 0; s.chrome.follow_hit = true }
                 .Answer => s.answer.set(value)
                 .Path => s.enter_project_path(value)
                 .Title | .Name => s.rename.set(value)
@@ -510,7 +517,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Pin(pin) => { let id = s.active.clone(); s.change_chat(id,.Pinned,if pin { "true" } else { "false" }) }
         .Archive(on) => { let id = s.active.clone(); s.change_chat(id,.Archived,if on { "true" } else { "false" }) }
         .Rename => { let id = s.active.clone(); s.act(.Chrome(.Rename(id))) }
-        .Fork => s.fork_chat()
+        .Fork => { let id = s.active.clone(); s.fork_chat(id) }
         .ToggleArchived => s.show_archived = !s.show_archived
         .ChooseFolder => if !s.effects.any(|e| e is .Folder) { s.effects.push(.Folder) }
         .Workspace(path) => s.change_project(path,false)
@@ -543,10 +550,10 @@ fn State.act(mut s: State, move msg: Msg) {
         .ExportDiagnostics => s.effects.push(.SaveDiagnostics)
         .Notifications => { s.notify = !s.notify; s.effects.push(.Remember) }
         .TestNotification => if s.notify { s.effects.push(.Notify) }
-        .ClearProjects => { s.projects.clear(); s.effects.push(.Remember) }
+        .ClearProjects => { s.projects.clear(); s.prune_known(); s.effects.push(.Remember) }
         .KeepProjects => {
             s.persist_projects = !s.persist_projects
-            if !s.persist_projects { s.projects.clear() }
+            if !s.persist_projects { s.projects.clear(); s.prune_known() }
             s.effects.push(.Remember)
         }
         .Startup => { s.auto_start = !s.auto_start; s.effects.push(.Remember) }
@@ -617,6 +624,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.reset_send()
     s.generation += 1
     s.keep_elsewhere()
+    s.forget_whole()
     s.root = path.clone()
     s.forget_shots()
     s.shots.clear()

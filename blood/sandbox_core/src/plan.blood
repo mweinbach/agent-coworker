@@ -28,6 +28,8 @@ pub struct Plan {
     pub pinned: Vec<str> = [],
     /// Neither to be read nor written.
     pub hidden: Vec<Hidden> = [],
+    /// Folders of which only a part is to be seen. For macOS, `hidden` says it.
+    pub partial: Vec<Partial> = [],
     /// Names by which macOS can find the command's processes.
     pub marks: Vec<str> = [],
 }
@@ -54,6 +56,15 @@ pub enum HiddenKind { Folder, File, Missing }
 
 @derive(Eq, Show)
 pub struct Hidden { pub path: str, pub kind: HiddenKind }
+
+/// A folder in which the command sees only what's in `shown`, and nothing that comes to be there while it runs.
+@derive(Eq, Show)
+pub struct Partial {
+    pub path: str,
+    pub shown: Vec<str> = [],
+    /// Links in it and where they lead. They stay links, because a mount would show what is hidden behind one.
+    pub links: Vec<(str, str)> = [],
+}
 
 /// Outer folders before what's in them, so that a rule for a folder doesn't undo one for something inside.
 priv fn outer_first(a: str, b: str) -> std.Ordering {

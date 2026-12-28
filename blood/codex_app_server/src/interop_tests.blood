@@ -31,6 +31,8 @@ priv fn setup_in(input: std.json.Value, cwd: str) -> Setup {
 }
 
 test "sandboxes are the same" {
+    // The folders in the cases are those of Unix.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         for c in cases("sandboxes")? {
             let .Some(rights) = rights_in(interop.get(c, "rights")) else { return }

@@ -3,9 +3,9 @@
 namespace desktop
 
 fn project_path(path: str) -> bool {
-    if path.len() > 4096 || !std.path.is_abs(path) || path.contains("\u{0}") { return false }
+    if path.len() > 4096 || !host_path.is_abs(path) || path.contains("\u{0}") { return false }
     let clean = std.path.normalize_in(std.path.host_flavor(),path)
-    (try std.path.file_name(clean)).is_ok()
+    (try host_path.file_name(clean)).is_ok()
 }
 
 fn State.prepare_project(mut s: State, folder: str, explicit: bool) {
@@ -171,13 +171,13 @@ priv fn private_chat_folder(home: str, nonce: str) -> Option<str> needs { std.sy
     if !project_path(home) || !chat_space_id_ok(nonce) { return .None }
     let .Ok(parent) = try std.sys.Fs.lstat(home) else { return .None }
     if parent.kind != .Dir { return .None }
-    let chats = std.path.join(home,"chats")
+    let chats = host_path.join(home,"chats")
     if !(std.sys.Fs.exists(chats) ?? true) {
         if (try std.sys.Fs.create_dir_mode(chats,448)).is_err() { return .None }
     }
     let .Ok(stat) = try std.sys.Fs.lstat(chats) else { return .None }
     if stat.kind != .Dir { return .None }
-    let path = std.path.join(chats,"oneoff-$nonce")
+    let path = host_path.join(chats,"oneoff-$nonce")
     if !project_path(path) { return .None }
     if !(std.sys.Fs.exists(path) ?? true) {
         if (try std.sys.Fs.create_dir_mode(path,448)).is_err() { return .None }

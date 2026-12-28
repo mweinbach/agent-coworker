@@ -85,12 +85,12 @@ priv layer ShrinkingFile: std.sys.Fs needs { std.sys.Fs } {
 /// A home folder that can't be written to.
 priv layer NoLocks: std.sys.Fs needs { std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if path.contains("/home/") { fail std.sys.io(.Denied, path) }
+        if path.replace("\\", "/").contains("/home/") { fail std.sys.io(.Denied, path) }
         std.sys.Fs.open(path, how)?
     }
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
         let own = path.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "path") }
-        if own.contains("/home/") { fail std.sys.io(.Denied, own) }
+        if own.replace("\\", "/").contains("/home/") { fail std.sys.io(.Denied, own) }
         std.sys.Fs.open_mode_os(path, how, mode)?
     }
     ..

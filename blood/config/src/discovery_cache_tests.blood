@@ -97,8 +97,8 @@ test "a list is saved, read back by scope, expires and is cleared" {
         assert !written.is_fresh(std.time.Timestamp { ns: now.ns + 2 * DISCOVERY_TTL_MS * 1_000_000 })
 
         let file = discovery_cache_path(paths, .Lmstudio, scope)
-        assert file.ends_with("/cache/models/lmstudio-${sha256_hex("http://127.0.0.1:1234")}.json")
-        assert std.sys.Fs.lstat(file)?.mode & 0o777 == 0o600
+        assert file.ends_with(native("/cache/models/lmstudio-${sha256_hex("http://127.0.0.1:1234")}.json"))
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(file)?.mode & 0o777 == 0o600 }
         let text = std.sys.Fs.read_text(file)?
         assert text.starts_with("{\n  \"version\": 1,\n  \"provider\": \"lmstudio\",\n  \"source\": \"local-http\",")
         assert text.ends_with("}\n") && !text.contains("MUST_GO")

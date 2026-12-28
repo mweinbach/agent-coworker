@@ -104,11 +104,8 @@ pub fn WriteLock.release(move lock: WriteLock) needs { std.sys.Clock, std.sys.Fs
 }
 
 /// Whether a process with this id exists. One we may not signal still counts.
-/// On Windows, signal 0 is unsupported in Blood 0.0.19, so `process_alive` returns `true` for the
-/// current process and falls back to `false` only via [[is_abandoned]]'s `stale_ms` timeout.
 pub fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
     if pid == 0 || pid > 2_147_483_647 { return false }
-    if std.os.target() is .Windows { return pid == std.sys.Process.pid().to_u64() }
     match (try std.sys.Process.kill(pid, 0)) {
         .Ok(_) => true,
         .Err(e) => e.code != std.os.ESRCH,
@@ -141,9 +138,6 @@ priv fn clear_abandoned(locks: str, dir: str, options: WriteLockOptions) -> bool
 
 priv fn is_abandoned(dir: str, stale_ms: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if read_owner(dir) is .Some(owner) {
-        if std.os.target() is .Windows && owner.pid != std.sys.Process.pid().to_u64() {
-            return mtime_stale(dir, stale_ms)
-        }
         return !process_alive(owner.pid)
     }
     mtime_stale(dir, std.num.min(stale_ms, OWNERLESS_MS))

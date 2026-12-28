@@ -83,14 +83,14 @@ priv fn codex_db_row(root: str, path: str, rows: bsqlite.RowSet, at: u64, mut sc
     needs { ManagementFiles } fails { protocol.Fault } {
     let id = import_column(rows,at,"id") ?? import_column(rows,at,"thread_id") ?? ""
     let .Some(raw) = import_column(rows,at,"rollout_path") else { return }
-    let base = std.path.parent(path) catch { NotFound => fail invalid("No parent folder for a Codex source.") }
+    let base = host_path.parent(path) catch { NotFound => fail invalid("No parent folder for a Codex source.") }
     if id.len() > 512 || id.trim().is_empty() || raw.len() > 4096 || raw.contains("\0") || !raw.ends_with(".jsonl") { return }
     let absolute = std.path.is_abs_in(std.path.host_flavor(),raw)
     let paths: Vec<str> = if absolute { [raw.clone()] } else {
         [config.join(base,raw),config.join(config.join(base,"sessions"),raw),config.join(config.join(base,"archived_sessions"),raw)]
     }
     for file in paths {
-        if !file.starts_with("${base}/") || !import_candidate(root,file) || (try managed_path(root,file)).is_err() { continue }
+        if !std.path.is_under_in(std.path.host_flavor(),file,base) || !import_candidate(root,file) || (try managed_path(root,file)).is_err() { continue }
         let .Some(meta) = managed_stat(file)? else { continue }
         if !(meta.kind is .File) || meta.nlink != 1 { continue }
         let head = ImportIndexRow {

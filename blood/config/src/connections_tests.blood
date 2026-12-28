@@ -115,7 +115,7 @@ test "connections: a change keeps the rest of the store" {
         assert !std.sys.Fs.exists(paths.root)?
 
         assert save_connection(paths, anthropic_connection())?.services.len() == 1
-        assert std.sys.Fs.lstat(paths.connections_file)?.mode & 0o777 == 0o600
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(paths.connections_file)?.mode & 0o777 == 0o600 }
         assert read_connections(paths)?.updated_at == "2026-01-02T00:00:00.000Z"
 
         std.sys.write_text(paths.connections_file, LEGACY_CONNECTIONS)?
@@ -179,6 +179,7 @@ test "stores: a link or an oversized file fails and stays as it is" {
                 if linked {
                     std.sys.Fs.remove(file)?
                     std.sys.write_text("${file}.real", "{}")?
+                    if std.os.target() is .Windows { return }
                     std.sys.Fs.symlink("${file}.real", file)?
                 } else {
                     write_oversized(file)?

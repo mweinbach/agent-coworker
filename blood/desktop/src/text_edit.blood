@@ -111,7 +111,7 @@ priv fn LineEnd.put(e: LineEnd, text: str) -> str { match e { .Lf => text.clone(
 
 /// What Tab puts in, by the lines that a text has already.
 priv fn indents_of(path: str, text: str) -> str {
-    if (std.path.file_name(path) ?? "").lower() is "makefile" | "gnumakefile" { return "\t" }
+    if (host_path.file_name(path) ?? "").lower() is "makefile" | "gnumakefile" { return "\t" }
     if file_extension(path) == "go" { return "\t" }
     let (tabs,twos,fours): (u64,u64,u64) = (0,0,0)
     let at: u64 = 0

@@ -76,7 +76,7 @@ fn Slides.paste_files(mut d: Slides, paths: Vec<str>) {
     if !any { d.error = "Only pictures can be pasted from files." }
 }
 
-fn Slides.read_file(mut d: Slides, path: str, goal: SlideGoal) { d.ask(.Load { path: path.clone(), goal: goal.clone(), folder: std.path.parent(d.file.path) ?? "" }) }
+fn Slides.read_file(mut d: Slides, path: str, goal: SlideGoal) { d.ask(.Load { path: path.clone(), goal: goal.clone(), folder: host_path.parent(d.file.path) ?? "" }) }
 
 /// Uses a file that was read.
 fn Slides.place_file(mut d: Slides, name: str, move goal: SlideGoal, move bytes: Vec<u8>, link: str, error: str) {
@@ -112,7 +112,7 @@ fn Slides.place_picture(mut d: Slides, name: str, move bytes: Vec<u8>) {
 }
 
 /// What needs the window: textures, the clipboard, the cursor and dialogs. Returns whether something changed.
-fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost, ui.desktop.Host } {
+fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool needs { ui.WindowHost, ui_desktop.Host } {
     if !s.slides.wants_window() { return false }
     let changed = s.slides.textures(mut win)
     if std.mem.take(mut s.slides.show.screen) is .Some(on) && on != fills_screen(win,view) { ui.engine.Backend.fullscreen(mut win) }
@@ -126,8 +126,8 @@ fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool 
     if std.mem.take(mut s.slides.clip.read) is .Some(plain) {
         let text = win.clipboard_read() ?? ""
         let own = s.slides.clip.token > 0 && text == s.slides.clip.text
-        let files = if own || plain { [] } else { ui.desktop.clipboard_read_files() ?? [] }
-        let picture: Option<Vec<u8>> = if own || plain || text != "" || !files.is_empty() { .None } else { ui.desktop.clipboard_read_png() ?? .None }
+        let files = if own || plain { [] } else { ui_desktop.clipboard_read_files() ?? [] }
+        let picture: Option<Vec<u8>> = if own || plain || text != "" || !files.is_empty() { .None } else { ui_desktop.clipboard_read_png() ?? .None }
         if !files.is_empty() { s.slides.act(.PastedFiles(files)) }
         else if picture is .Some(png) { s.slides.act(.PastedPicture(png)) }
         else { s.slides.act(.Pasted(text,if plain { .Words } else if own { .Own } else { .Cells })) }
@@ -136,19 +136,19 @@ fn State.slides_window(mut s: State, mut win: ui.Window, view: ui.Size) -> bool 
     if std.mem.take(mut s.slides.clip.choose_for) is .Some(goal) {
         changed = true
         let title = match goal { .Picture => "Add a picture", .Media => "Add a video or sound", .Sound(_) => "Choose a WAV sound", .Captions(_) => "Choose captions (.vtt)" }
-        let options = ui.desktop.OpenFileOptions { title: .Some(title), can_choose_directories: false, can_choose_files: true, allows_multiple: false, directory: .None }
-        let .Ok(chosen) = try ui.desktop.open_files(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
+        let options = ui_desktop.OpenFileOptions { title: .Some(title), can_choose_directories: false, can_choose_files: true, allows_multiple: false, directory: .None }
+        let .Ok(chosen) = try ui_desktop.open_files(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
         if chosen is .Some(paths) && !paths.is_empty() { if goal is .Picture { s.slides.act(.PastedFiles(paths)) } else { s.slides.read_file(paths[0],goal) } }
     }
     if std.mem.take(mut s.slides.file.choose_target) {
         changed = true
         let path = s.slides.file.path.clone()
         let ext = presentations.new_extension(slides_extension(path)) ?? "pptx"
-        let options = ui.desktop.SaveFileOptions {
-            title: .Some("Save a copy in this project"), directory: .Some(std.path.parent(path) ?? s.root.clone()),
+        let options = ui_desktop.SaveFileOptions {
+            title: .Some("Save a copy in this project"), directory: .Some(host_path.parent(path) ?? s.root.clone()),
             default_name: .Some(last_name(slides_beside(path,1,false))), allowed_extensions: [ext],
         }
-        let .Ok(chosen) = try ui.desktop.save_file(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
+        let .Ok(chosen) = try ui_desktop.save_file(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
         let .Some(target) = chosen else { return true }
         if !allowed(s.root,target) { s.slides.error = "Choose a place in this project." } else { s.save_slides(.Some(target)) }
     }

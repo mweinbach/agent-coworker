@@ -221,6 +221,8 @@ test "Anthropic tools receive native results and model switching keeps compatibl
 /// A local fixture speaks the program's line protocol. It only reads two input lines and
 /// emits an answer. It has no key, no provider SDK and no access to a user's login.
 test "the approved Claude Code program owns its runtime and continuation without a provider secret" {
+    // The stand-in is a shell script.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-agent-runtime")?
         defer std.r#test.TempDir.close_quiet(move tmp)

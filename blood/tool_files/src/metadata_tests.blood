@@ -10,7 +10,6 @@ priv fn command(program: str, args: [str]) -> str needs { std.sys.Process } fail
 
 /// Rust file_mutation_metadata: a new inode must have the old access list, mode and attributes.
 test "an overwrite and append keep metadata, never transferring set-id" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("tool-files-attrs")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -30,7 +29,7 @@ test "an overwrite and append keep metadata, never transferring set-id" {
         append(ctx, second, b" appending", "write")?
         assert std.sys.Fs.read_text(path)? == "replace appending"
         let final = std.sys.Fs.lstat(path)?
-        assert final.mode & 0o777 == 0o751
+        if !(std.os.target() is .Windows) { assert final.mode & 0o777 == 0o751 }
         // Each save makes a new file. Linux can give the third one the number of the first, which is gone by then.
         let .Some(old) = first.version else { fail tool_core.error("no version") }
         let .Some(middle) = second.version else { fail tool_core.error("no version") }
@@ -40,6 +39,7 @@ test "an overwrite and append keep metadata, never transferring set-id" {
             assert command("/usr/bin/xattr", ["-p", "test.note", path.clone()])?.trim() == "a marker"
             let _ = command("/bin/chmod", ["-N", path.clone()])?
         }
+        if std.os.target() is .Windows { return }
         assert config.set_mode(path, 0o4751)
         let special = snapshot(ctx, path, 0)?
         let .Err(e) = try publish(ctx, special, b"new", "edit") else { fail tool_core.error("replaced a set-id file") }
@@ -53,7 +53,6 @@ test "an overwrite and append keep metadata, never transferring set-id" {
 /// Rust open_read_checked, mutation_non_regular_and_cancel and overflow.rs. Neither a named pipe nor
 /// a regular file swapped for a special file may hang the turn, return bytes, or receive data.
 test "symlink changes, dangling names, hardlinks and a pipe without a writer are refused" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("tool-files-types")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -61,6 +60,7 @@ test "symlink changes, dangling names, hardlinks and a pipe without a writer are
         let actual = config.join(ctx.cwd, "real")
         std.sys.write_text(actual, "hello")?
         let alias = config.join(ctx.cwd, "alias")
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(actual, alias)?
         if (try open_checked(ctx, alias)) is .Ok(f) { std.sys.Fs.close_quiet(move f); fail tool_core.error("accepted a link") }
         let stale = read_path(ctx, "real")?
@@ -91,7 +91,6 @@ test "symlink changes, dangling names, hardlinks and a pipe without a writer are
 }
 
 test "a streaming append respects an approved prefix and cannot chase growth or a huge sparse length" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("tools-growth")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -133,7 +132,6 @@ priv layer SwapOnOpen(file: str, replacement: str): std.sys.Fs needs { std.sys.F
 }
 
 test "a last-instant symlink, FIFO or byte-for-byte replacement is caught by the checked open" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("tools-checked-swap")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -145,6 +143,7 @@ test "a last-instant symlink, FIFO or byte-for-byte replacement is caught by the
             if name == "pipe" {
                 let _ = command("/usr/bin/mkfifo", [next.clone()])?
             } else if name == "link" {
+                if std.os.target() is .Windows { return }
                 std.sys.Fs.symlink("$real.original", next)?
             } else {
                 std.sys.write_text(next, "same bytes")?

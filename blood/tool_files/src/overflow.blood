@@ -46,7 +46,7 @@ priv fn may_change() needs { tool_core.Host } fails { Refused } {
 }
 
 /// Creates only the two reserved folders and removes just the ones we created if a later check fails.
-priv fn scratch_child(at: std.os.Fd, name: str) -> (std.os.Fd, Option<std.sys.FileId>) from {} needs {
+priv fn scratch_child(at: Folder, name: str) -> (Folder, Option<std.sys.FileId>) needs {
     FileSys, std.sys.Fs
 } fails { Refused } {
     let old = pinned_entry(at, name) catch { tool_core.Error { .. } => fail .Io }
@@ -55,10 +55,10 @@ priv fn scratch_child(at: std.os.Fd, name: str) -> (std.os.Fd, Option<std.sys.Fi
     }
     if old.is_none() { make_folder(at, name, config.PRIVATE_DIR_MODE) catch { tool_core.Error { .. } => fail .Io } }
     let child = child_dir(at, name, .None) catch { tool_core.Error { .. } => fail .Io }
-    errdefer std.sys.Fs.close_quiet(move child)
-    let meta = stat_open(child) catch { tool_core.Error { .. } => fail .Io }
+    errdefer Folder.close(move child)
+    let meta = child.stat() catch { tool_core.Error { .. } => fail .Io }
     if meta.kind != .Dir { fail .Io }
-    std.sys.set_file_mode(child, config.PRIVATE_DIR_MODE) catch { std.sys.IoError { .. } => fail .Io }
+    child.keep_private() catch { std.sys.IoError { .. } => fail .Io }
     (move child, if old.is_none() { meta.file_id() } else { .None })
 }
 
@@ -67,19 +67,18 @@ priv fn write_spill(ctx: tool_core.Context, target: str, body: str) -> str needs
 } fails { Refused } {
     let path = spill_path(ctx, target) catch { tool_core.Error { .. } => fail .Policy }
     let work = config.canonicalize(ctx.cwd)
-    if std.os.target() is .Windows { fail .Io }
     may_change()?
     let root = directory(work, .None) catch { tool_core.Error { .. } => fail .Io }
-    defer std.sys.Fs.close_quiet(move root)
+    defer Folder.close(move root)
     let (cowork, ours) = scratch_child(root, ".cowork")?
-    defer std.sys.Fs.close_quiet(move cowork)
+    defer Folder.close(move cowork)
     errdefer discard(root, ".cowork", ours, std.os.AT_REMOVEDIR)
     let (scratch, made) = scratch_child(cowork, ".cowork-scratchpad")?
-    defer std.sys.Fs.close_quiet(move scratch)
+    defer Folder.close(move scratch)
     errdefer discard(cowork, ".cowork-scratchpad", made, std.os.AT_REMOVEDIR)
     may_change()?
     let name = leaf_name(path) catch { tool_core.Error { .. } => fail .Io }
-    if (try real_name(scratch)) != .Ok(config.join(work, SCRATCH)) { fail .Policy }
+    if (try scratch.name()) != .Ok(config.join(work, SCRATCH)) { fail .Policy }
     let prior = pinned_entry(scratch, name) catch { tool_core.Error { .. } => fail .Io }
     if prior is .Some(old) {
         if old.kind == .Symlink { fail .Link("Refusing to overwrite symlink in scratchpad") }
@@ -90,7 +89,7 @@ priv fn write_spill(ctx: tool_core.Context, target: str, body: str) -> str needs
     let t = Target { path: path.clone(), previous: prior }
     staged(t, std.bytes.of_str(body), .Private) {
         try {
-            if spill_path(ctx, target)? != path || real_name(scratch)? != parent(path)? { fail changed(path) }
+            if spill_path(ctx, target)? != path || scratch.name()? != parent(path)? { fail changed(path) }
         }
     } catch { tool_core.Error { .. } => fail .Io }
     path

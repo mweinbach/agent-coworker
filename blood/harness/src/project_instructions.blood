@@ -24,7 +24,7 @@ priv fn instruction_folders(cwd: str) -> Vec<str> needs { std.sys.Fs } {
             below.reverse()
             return below
         }
-        let .Ok(up) = try std.path.parent(at) else { break }
+        let .Ok(up) = try host_path.parent(at) else { break }
         if up == at || up.is_empty() { break }
         at = move up
     }

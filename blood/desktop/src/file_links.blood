@@ -12,10 +12,11 @@ fn linked_file(address: str) -> str {
         if (try std.url.decode_component(path,mut plain)).is_err() { return "" }
         path = plain
     }
+    if std.os.windows() { path = path.replace("\\","/") }
     path = without_line(path)
     if path.starts_with("./") { path = path[2..].clone() }
     if project_attachment(path) { return path }
-    if path.len() > 2048 || path.contains("://") || path.contains("\u{0}") || path.contains("\n") || !std.path.is_abs(path) || format(path) is .Unknown { return "" }
+    if path.len() > 2048 || path.contains("://") || path.contains("\u{0}") || path.contains("\n") || !host_path.is_abs(path) || format(path) is .Unknown { return "" }
     path
 }
 

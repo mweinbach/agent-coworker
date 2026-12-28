@@ -9,7 +9,6 @@ priv fn send_attachment(home: harness.Home, mut state: OfficeState, filename: st
 }
 
 test "upload accepts base64 and data URLs, preserves binary bytes and makes a fresh private workspace file" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-upload-rpc")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -17,10 +16,10 @@ test "upload accepts base64 and data URLs, preserves binary bytes and makes a fr
         let peer = OfficeState {}
         let sent = send_attachment(home,mut peer,"../../words.txt","data:text/plain;base64,aGVs\nbG8=")?
         assert sent.filename == "words.txt" && sent.path.ends_with("-words.txt")
-        assert std.path.parent(sent.path)? == config.join(home.cwd,"uploads")
+        assert host_path.parent(sent.path)? == config.join(home.cwd,"uploads")
         assert std.sys.Fs.read_text(sent.path)? == "hello"
         let st = std.sys.Fs.lstat(sent.path)?
-        assert st.kind == .File && st.nlink == 1 && (st.mode & 0o077) == 0
+        assert st.kind == .File && st.nlink == 1 && (std.os.target() is .Windows || (st.mode & 0o077) == 0)
         assert peer.changed is .Some(.Changed { path, .. }) && path == sent.path
         let again = send_attachment(home,mut peer," C:\\Users\\me\\words.txt ","_wA")?
         assert again.filename == "words.txt" && again.path != sent.path
@@ -33,7 +32,6 @@ test "upload accepts base64 and data URLs, preserves binary bytes and makes a fr
 }
 
 test "upload rejects invalid payload, filename and cwd before publication" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-upload-invalid")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -52,7 +50,6 @@ test "upload rejects invalid payload, filename and cwd before publication" {
 }
 
 test "upload refuses a linked directory, a dangling link and an ordinary file called uploads" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-upload-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -60,6 +57,7 @@ test "upload refuses a linked directory, a dangling link and an ordinary file ca
         let dir = config.join(home.cwd,"uploads")
         let foreign = config.join(config.canonicalize(tmp.path()),"other")
         let peer = OfficeState {}
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(foreign,dir)?
         assert (try send_attachment(home,mut peer,"x.bin","eA==")).is_err()
         assert (try std.sys.Fs.lstat(foreign)).is_err()

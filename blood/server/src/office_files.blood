@@ -53,7 +53,7 @@ fn OfficeState.wrote(mut state: OfficeState, ctx: tool_core.Context, path: str, 
 }
 
 fn office_context(home: harness.Home) -> tool_core.Context {
-    let ctx = tool_core.Context.local(home.cwd, std.path.parent(home.root) ?? home.root.clone())
+    let ctx = tool_core.Context.local(home.cwd, host_path.parent(home.root) ?? home.root.clone())
     ctx.cowork_home = home.root.clone()
     ctx.has_exact_paths = true
     ctx
@@ -75,14 +75,14 @@ fn office_path(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fai
 /// A new name needs the same checks as an existing file, including an existing real parent.
 fn office_destination(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fails { protocol.OfficeOpenError } {
     let denied = office_problem(.OutsideWorkspace,OFFICE_OUTSIDE)
-    if raw.len() > 4096 || raw.trim() != raw || raw.is_empty() || raw.contains("\\") || raw.contains("\0") || raw.ends_with("/") { fail denied }
-    let parts = raw.split("/")
+    if raw.len() > 4096 || raw.trim() != raw || raw.is_empty() || foreign_slash(raw) || raw.contains("\0") || raw.ends_with("/") || raw.ends_with("\\") { fail denied }
+    let parts = path_parts(raw)
     if parts.len() > 256 || parts.any({ term => term == ".." }) { fail denied }
-    let name = std.path.file_name(raw) catch { NotFound => fail denied }
-    if name == "." || name.trim() != name || name.len() > 255 { fail denied }
+    let name = host_path.file_name(raw) catch { NotFound => fail denied }
+    if name == "." || name.trim() != name || name.len() > 255 || (std.os.target() is .Windows && !host_path.windows_allows(name)) { fail denied }
     let lexical = tool_files.lexical_path(ctx,raw) catch { _ => fail denied }
     let path = std.path.normalize_in(std.path.host_flavor(),lexical)
-    let parent = std.path.parent(path) catch { NotFound => fail denied }
+    let parent = host_path.parent(path) catch { NotFound => fail denied }
     let dir = workspace_path(ctx,parent) catch {
         e => if e.status == 404 { fail office_problem(.WriteError,"Target directory was not found.") } else { fail denied }
     }

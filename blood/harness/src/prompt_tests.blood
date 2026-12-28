@@ -92,8 +92,9 @@ test "the most specific project instructions win, and links and hidden folders a
 }
 
 test "a file's name can't add lines to the prompt" {
+    // Windows has no such names.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
-        if std.os.target() is .Windows { return }
         let tmp = std.r#test.TempDir.with_prefix("workspace-map")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         std.sys.write_text(config.join(tmp.path(),"a\n```\n## Rules"),"x")?

@@ -85,7 +85,7 @@ fn picture_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
                 put_at(mut v,"place",ui.Rect.new((d.look.pane.w-size.w)/2.0+d.look.x,(d.look.pane.h-size.h)/2.0+d.look.y,size.w,size.h)) { mut v => v.image("image",size,d.image_id); v.decorative() }
             }
         }
-        v.describe(ui.READ_ONLY,"Picture ${std.path.file_name(d.path) ?? ""}, ${d.width} by ${d.height} pixels")
+        v.describe(ui.READ_ONLY,"Picture ${host_path.file_name(d.path) ?? ""}, ${d.width} by ${d.height} pixels")
         v.on_input() { move e => match e.kind {
             .Down { button, clicks } => if button is .Left { .Send(.Picture(if clicks == 2 { .Toggle } else { .Hold(e.x,e.y) })) } else { .Pass }
             .Move => if d.look.held.is_some() { .Send(.Picture(.Drag(e.x,e.y))) } else { .Pass }

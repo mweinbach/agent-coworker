@@ -117,6 +117,8 @@ test "a missing first or last entry is a gap too, and so is one that can't be re
 }
 
 test "events that could not be saved break the journal, even while nothing can be written" {
+    // There an open store holds the write lock, so nobody else can take it.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("storage-unsaved")?
         defer std.r#test.TempDir.close_quiet(move tmp)

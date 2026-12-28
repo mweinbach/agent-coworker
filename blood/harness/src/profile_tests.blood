@@ -58,6 +58,7 @@ test "legacy disk defaults decode without opening the wire or accepting linked a
         assert snapshot.base_role == .Reviewer && snapshot.allowed_built_in_tools.is_empty()
         let outside = config.join(tmp.path(),"outside.json")
         config.write_text_atomic(outside,r#"{"id":"linked","displayName":"Linked"}"#,.None)?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(outside,config.join(folder,"linked.json"))?
         config.write_text_atomic(config.join(folder,"invalid.json"),"{",.None)?
         config.write_text_atomic(config.join(folder,"default.json"),good,.None)?

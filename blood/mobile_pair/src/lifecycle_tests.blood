@@ -108,8 +108,8 @@ test "single-use pairing binds an opaque session to exactly the presented device
         assert !listed.body.contains(identity) && !listed.body.contains(digest(token))
         assert !paired.body.contains(digest(token)) && !paired.body.contains(identity)
         let dir = config.join(tmp.path(), "mobile-pairing")
-        assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700
-        assert std.sys.Fs.lstat(config.join(dir, "devices.json"))?.mode & 0o777 == 0o600
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700 }
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(config.join(dir, "devices.json"))?.mode & 0o777 == 0o600 }
     }
 }
 

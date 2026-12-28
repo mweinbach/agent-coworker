@@ -43,21 +43,21 @@ test "a picture that is too large for a message gets smaller" {
 
 test "dropped files of the project stay files, folders become paths, and others are kept in memory" {
     provide { std.sys.Host, native_shell.Photos.Nothing } {
-        let base = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-drop-${std.sys.Clock.wall().ns}")
-        let root = std.path.join(base,"project")
-        assert (try std.sys.Fs.make_dir_all(std.path.join(root,"docs"))).is_ok()
+        let base = host_path.join((std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"),"cowork-drop-${std.sys.Clock.wall().ns}")
+        let root = host_path.join(base,"project")
+        assert (try std.sys.Fs.make_dir_all(host_path.join(root,"docs"))).is_ok()
         defer { let _ = try std.sys.Fs.remove_tree(base) }
         for (name,body) in [("project/a.md","# A"),("project/run.sh","echo"),("b.txt","outside"),("empty.txt","")] {
-            assert (try std.sys.Fs.write_atomic(std.path.join(base,name),std.bytes.of_str(body).view_of())).is_ok()
+            assert (try std.sys.Fs.write_atomic(host_path.join(base,name),std.bytes.of_str(body).view_of())).is_ok()
         }
         let paths: Vec<str> = []
-        for name in ["project/a.md","project/docs","b.txt","empty.txt","gone.txt"] { paths.push(std.path.join(base,name)) }
+        for name in ["project/a.md","project/docs","b.txt","empty.txt","gone.txt"] { paths.push(host_path.join(base,name)) }
         let all = read_dropped(Dropped { root: root.clone(), paths: move paths })
         assert all.len() == 5
         assert all[0] is .Own(_) && all[3] is .Refused(_) && all[4] is .Refused(_)
         assert if all[1] is .Inside(path) { path == "docs" } else { false }
         assert kept(all[2]) == ("b.txt",b"outside".to_vec())
-        assert read_dropped(Dropped { root: std.path.join(root,"docs"), paths: [root.clone()] })[0] is .Folder(_)
+        assert read_dropped(Dropped { root: host_path.join(root,"docs"), paths: [root.clone()] })[0] is .Folder(_)
     }
 }
 
@@ -206,17 +206,17 @@ test "a chat tells about its turn while the user is in another app, and its aler
 }
 
 test "every alert of a chat has a new name, and takes the last one away" {
-    provide { std.sys.Host, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, ui_desktop.Host.Memory } {
         let posted: Map<str,str> = Map.new()
         let names: Vec<str> = []
         for chat in ["a:1","b","a:1",""] {
             assert send_alert(chat,mut posted)
             names.push(posted.get_cloned(chat) ?? "")
         }
-        assert names[0] != names[2] && ui.desktop.MemoryDesktopCtrl.notifications().len() == 3
-        assert ui.desktop.MemoryDesktopCtrl.dismissed_notifications() == [names[0].clone()]
-        for name in names { ui.desktop.MemoryDesktopCtrl.push_notification_click(name) }
-        ui.desktop.MemoryDesktopCtrl.push_notification_click("something else")
+        assert names[0] != names[2] && ui_desktop.MemoryDesktopCtrl.notifications().len() == 3
+        assert ui_desktop.MemoryDesktopCtrl.dismissed_notifications() == [names[0].clone()]
+        for name in names { ui_desktop.MemoryDesktopCtrl.push_notification_click(name) }
+        ui_desktop.MemoryDesktopCtrl.push_notification_click("something else")
         for chat in ["a:1","b","a:1",""] { assert clicked_alert() == .Some(chat.clone()) }
         assert clicked_alert() is .None
     }
@@ -254,18 +254,18 @@ test "sending a pasted file hands its bytes to the server, and frees them after 
 
 test "a long file is copied into the project when its message goes out" {
     provide { std.sys.Host, native_shell.Photos.Nothing } {
-        let base = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-copy-${std.sys.Clock.wall().ns}")
-        let root = std.path.join(base,"project")
+        let base = host_path.join((std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"),"cowork-copy-${std.sys.Clock.wall().ns}")
+        let root = host_path.join(base,"project")
         assert (try std.sys.Fs.make_dir_all(root)).is_ok()
         defer { let _ = try std.sys.Fs.remove_tree(base) }
-        let report = std.path.join(base,"Report [final].pdf")
+        let report = host_path.join(base,"Report [final].pdf")
         let body = std.bytes.of_str("%PDF-1.4 ${"x".repeat(client.ATTACHMENT_BYTES)}")
         assert (try std.sys.Fs.write_atomic(report,body.view_of())).is_ok()
-        assert (try std.sys.Fs.write_atomic(std.path.join(root,"talk.mp3"),b"ID3\x00\xff\xfb")).is_ok()
-        assert (try std.sys.Fs.write_atomic(std.path.join(root,"data.zip"),b"PK\x03\x04\x00")).is_ok()
+        assert (try std.sys.Fs.write_atomic(host_path.join(root,"talk.mp3"),b"ID3\x00\xff\xfb")).is_ok()
+        assert (try std.sys.Fs.write_atomic(host_path.join(root,"data.zip"),b"PK\x03\x04\x00")).is_ok()
         let s = State { root: root.clone(), active: "alpha", link: .Open, launch: "offline", generation: 3 }
-        s.take_files([report.clone(),std.path.join(root,"talk.mp3"),std.path.join(root,"data.zip")],false)
-        s.took(read_dropped(Dropped { root: root.clone(), paths: [report.clone(),std.path.join(root,"talk.mp3"),std.path.join(root,"data.zip")] }))
+        s.take_files([report.clone(),host_path.join(root,"talk.mp3"),host_path.join(root,"data.zip")],false)
+        s.took(read_dropped(Dropped { root: root.clone(), paths: [report.clone(),host_path.join(root,"talk.mp3"),host_path.join(root,"data.zip")] }))
         assert s.attachments.len() == 2 && s.draft_text() == "`data.zip` " && s.held_bytes(s.attachments[0]).is_none()
         s.work.clear()
         s.act(.Send)
@@ -285,7 +285,20 @@ test "a long file is copied into the project when its message goes out" {
         assert string(items[2],"mimeType") == "audio/mpeg" && staged_copy(string(items[2],"path"),"talk.mp3")
         assert (std.sys.Fs.read_regular_bounded(string(items[1],"path"),MAX_COPY_BYTES)?).len() == body.len()
         // A file that is gone by then keeps the draft.
-        let gone = copy_in(CopyIn { from: std.path.join(base,"gone.pdf"), ..first.clone() })
+        let gone = copy_in(CopyIn { from: host_path.join(base,"gone.pdf"), ..first.clone() })
         assert gone.starts_with("Could not read gone.pdf")
     }
+}
+
+priv fn takes_click(spots: Vec<native_shell.Spot>, x: f32, y: f32) -> bool { spots.any({ t => x >= t.x && x < t.x+t.w && y >= t.y && y < t.y+t.h }) }
+
+test "the buttons at the top of the window take clicks, and the rest of it drags the window" {
+    let s = fixture("default")
+    let w = ui.Scene.open<Msg>(4096,1280.0,800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+    let spots = clickable_top(w)
+    // The button of the left column, the title, and the button of the right column.
+    assert takes_click(spots,20.0,26.0) && takes_click(spots,300.0,26.0) && takes_click(spots,1280.0-right_gap(12.0)-16.0,26.0)
+    assert !takes_click(spots,700.0,26.0) && !takes_click(spots,300.0,4.0) && !takes_click(spots,160.0,26.0) && spots.len() < 256
 }

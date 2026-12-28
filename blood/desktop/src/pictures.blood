@@ -212,7 +212,7 @@ fn picture_path(root: str, src: str) -> Option<str> {
     }
     while path.starts_with("./") { path = path[2..].clone() }
     if path == "" || path.contains("://") || !is_picture(path) { return .None }
-    let full = if std.path.is_abs(path) { path } else { std.path.join(root,path) }
+    let full = if host_path.is_abs(path) { path } else { host_path.join(root,path) }
     if allowed(root,full) { .Some(full) } else { .None }
 }
 

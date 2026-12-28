@@ -23,7 +23,7 @@ fn topbar(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, now: Shown) {
     let w = v.vp().w
     let small = w < 420.0
     let chat = !(s.screen is .Projects | .Workspace)
-    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: if f.narrow { controls_gap(0.0) + 4.0 } else { std.num.max(6.0,corner_start()+corner_buttons()*CONTROL+4.0-now.side) }, right: 12.0 } }) { mut v =>
+    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: if f.narrow { controls_gap(0.0) + 4.0 } else { std.num.max(6.0,corner_start()+corner_buttons()*CONTROL+4.0-now.side) }, right: if now.rail > 0.0 { 12.0 } else { right_gap(12.0) } } }) { mut v =>
         if f.narrow {
             app_menu_button(s,mut v,p)
             glyph(mut v,p,"sidebar","side-left","Toggle navigation drawer",s.drawer,.Drawer)
@@ -59,7 +59,7 @@ priv fn title_button(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, now: Sho
     let open = s.popup.card == .Details
     let project = s.project_folder() && w >= COMPACT && now.page >= 520.0
     let name = shorten(folder_title(s.root),24)
-    let room = now.page-56.0-if f.side > 0.0 { 0.0 } else { 130.0 }-if now.rail > 0.0 { 0.0 } else { 34.0 }-if s.busy() { 114.0 } else { 0.0 }-if project { v.measure_text(name,font(14.0,0))+20.0 } else { 0.0 }
+    let room = now.page-56.0-if f.side > 0.0 { 0.0 } else { 130.0 }-if now.rail > 0.0 { 0.0 } else { 34.0+window_buttons() }-if s.busy() { 114.0 } else { 0.0 }-if project { v.measure_text(name,font(14.0,0))+20.0 } else { 0.0 }
     let shown = fitted(mut v,title,font(14.0,1),std.num.max(room,46.0))
     let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { p.ground }), hover_bg: .Some(if open { p.pressed } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
     v.row("title",ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>

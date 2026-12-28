@@ -55,6 +55,10 @@ pub enum WindowState { Normal, Maximized, FullScreen, Away }
 @derive(Copy, Eq)
 pub struct Area { x: i64, y: i64, w: i64, h: i64 }
 
+/// A part of a window, in points.
+@derive(Copy, Eq)
+pub struct Spot { x: f32, y: f32, w: f32, h: f32 }
+
 /// `Close` is the close button of the window, for macOS.
 @derive(Copy, Eq)
 pub enum Order { Front, Minimize, Zoom, FullScreen, Close }
@@ -70,11 +74,14 @@ pub service System {
     /// The usable part of each screen, the main one first.
     fn areas() -> Vec<Area>
     fn order(window: u64, what: Order) -> bool
+    /// Where the top edge of a window takes clicks, in a picture that is `wide` points wide. Windows drags the window
+    /// with the rest of that edge. The other systems need no telling.
+    fn clickable(window: u64, wide: f32, spots: Vec<Spot>)
     /// Sets the menu bar of the system, where there is one. See [[MenuBar]].
     fn menus(bar: MenuBar) -> bool
     /// Shows the tray icon with these rows, or takes it away. False while the desktop has no place for one.
     fn tray(on: bool, rows: Vec<Option<(u64, str)>>) -> bool
-    /// The files on the clipboard. Only for Linux, because `ui.desktop` reads it elsewhere.
+    /// The files on the clipboard. Only for Linux, because `ui_desktop` reads it elsewhere.
     fn clipboard_files() -> Vec<str>
     /// A picture that comes without text.
     fn clipboard_png() -> Option<Vec<u8>>
@@ -128,6 +135,8 @@ pub shareable extern service SystemSys {
     fn areas(mut out: [i64]) -> u64 = "cowork_shell_areas"
     @target(os = "macos", os = "linux", os = "windows")
     fn order(window: u64, what: u64) -> u64 = "cowork_shell_order"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn clickable(window: u64, wide: f64, at: [f64]) = "cowork_shell_clickable"
     @target(os = "macos", os = "linux", os = "windows")
     fn menus(spec: [u8]) -> u64 = "cowork_shell_menus"
     @target(os = "macos", os = "linux", os = "windows")
@@ -194,6 +203,12 @@ pub layer System.Live: System needs { SystemSys } {
         SystemSys.order(window, match what { .Front => 0, .Minimize => 1, .Zoom => 2, .FullScreen => 3, .Close => 4 }) == 1
     }
 
+    fn clickable(window: u64, wide: f32, spots: Vec<Spot>) {
+        let n: Vec<f64> = []
+        for s in spots { for v in [s.x, s.y, s.w, s.h] { n.push(v.to_f64()) } }
+        SystemSys.clickable(window, wide.to_f64(), n)
+    }
+
     fn menus(bar: MenuBar) -> bool { SystemSys.menus(bar.encoded()) == 1 }
 
     fn tray(on: bool, rows: Vec<Option<(u64, str)>>) -> bool { SystemSys.tray(if on { 1 } else { 0 }, encode_rows(rows)) == 1 }
@@ -240,6 +255,7 @@ pub layer System.Nothing: System {
     fn place(_window: u64, _at: Area, _maximized: bool) -> bool { false }
     fn areas() -> Vec<Area> { [] }
     fn order(_window: u64, _what: Order) -> bool { false }
+    fn clickable(_window: u64, _wide: f32, _spots: Vec<Spot>) {}
     fn menus(_bar: MenuBar) -> bool { false }
     fn tray(on: bool, _rows: Vec<Option<(u64, str)>>) -> bool { !on }
     fn clipboard_files() -> Vec<str> { [] }

@@ -3,6 +3,7 @@
 #   - the Blood compiler, from its latest release, in ${BLOOD_HOME:-~/.blood}
 #   - vendor/psychoscript, from the tip of its `dev` branch
 #   - pkg/bsqlite, pkg/html, pkg/http, pkg/image, pkg/regex, pkg/schedule, pkg/tar, pkg/tls, pkg/verify, pkg/walk, pkg/watch, pkg/yaml and pkg/zip, from the compiler's own release
+#   - pkg/ui_desktop, the `ui.desktop` of that release
 #   - pdf, svg, ui and xml, using the release of the compiler that just got installed
 # It also turns the JSON files in ../config into Blood code for `config_core`, the files in ../prompts into Blood code for
 # `prompts`, and Noto Sans into Blood code for `drawing_fonts`.
@@ -19,18 +20,29 @@ trap 'rm -rf "$tmp"' EXIT
 # When BLOOD_VERSION is set, fetch the installer from that release tag instead of HEAD.
 install_ref="${BLOOD_VERSION:+v$BLOOD_VERSION}"
 install_ref="${install_ref:-HEAD}"
-curl -fsSL --retry 3 -o "$tmp/install.sh" \
-  "https://raw.githubusercontent.com/anomalyco/blood/$install_ref/tools/install/install.sh"
-if ! sh "$tmp/install.sh" --root "$root"; then
-  [ -z "${BLOOD_VERSION:-}" ] || exit 1
-  # Cloud sandboxes refuse the releases API that the installer asks for the latest version. Git tags still work.
-  latest="$(git ls-remote --tags --refs https://github.com/anomalyco/blood.git |
-    sed -nE 's#.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -n 1)"
-  [ -n "$latest" ] || { echo "Could not find the latest Blood version" >&2; exit 1; }
-  echo "Trying Blood $latest, the newest git tag" >&2
-  sh "$tmp/install.sh" --version "$latest" --root "$root"
+installers="https://raw.githubusercontent.com/anomalyco/blood/$install_ref/tools/install"
+# In Git Bash. The Windows installer puts Blood in a folder of its own and adds that to the user's PATH.
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) windows=1 ;; *) windows= ;; esac
+if [ -n "$windows" ]; then
+  root="${BLOOD_HOME:-$(cygpath -u "$LOCALAPPDATA")/Programs/Blood}"
+  blood="$root/bin/blood.exe"
+  curl -fsSL --retry 3 -o "$tmp/install.ps1" "$installers/install.ps1"
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$tmp/install.ps1")" \
+    -Version "${BLOOD_VERSION:-latest}" -InstallRoot "$(cygpath -w "$root")"
+else
+  blood="$root/default/blood"
+  curl -fsSL --retry 3 -o "$tmp/install.sh" "$installers/install.sh"
+  if ! sh "$tmp/install.sh" --root "$root"; then
+    [ -z "${BLOOD_VERSION:-}" ] || exit 1
+    # Cloud sandboxes refuse the releases API that the installer asks for the latest version. Git tags still work.
+    latest="$(git ls-remote --tags --refs https://github.com/anomalyco/blood.git |
+      sed -nE 's#.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -n 1)"
+    [ -n "$latest" ] || { echo "Could not find the latest Blood version" >&2; exit 1; }
+    echo "Trying Blood $latest, the newest git tag" >&2
+    sh "$tmp/install.sh" --version "$latest" --root "$root"
+  fi
 fi
-version="$("$root/default/blood" --version | awk 'NR == 1 { print $2 }')"
+version="$("$blood" --version | awk 'NR == 1 { print $2 }')"
 if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
   echo "Unexpected blood version string: $version" >&2
   exit 1
@@ -54,8 +66,13 @@ for name in bsqlite html http image regex schedule tar tls verify walk watch yam
   tar -xzf "$tmp/blood.tar.gz" -C "$tmp" "blood-$version/pkg/$name"
   mv "$tmp/blood-$version/pkg/$name" pkg/
 done
+# On Windows, Blood refuses a package from outside when a system header that it includes has assembly in it, and
+# this one includes wchar.h. A package of the workspace may. Names that start with `ui.` belong to `ui`.
+tar -xzf "$tmp/blood.tar.gz" -C "$tmp" "blood-$version/pkg/ui/desktop"
+mv "$tmp/blood-$version/pkg/ui/desktop" pkg/ui_desktop
+perl -pi -e 's/\bui\.desktop/ui_desktop/g; s{pkg/ui/desktop/}{pkg/ui_desktop/}g' pkg/ui_desktop/*.blood
 
-"$root/default/blood" pkg lock
+"$blood" pkg lock
 
 config_core/embed.sh
 prompts/embed.sh

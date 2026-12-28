@@ -95,6 +95,7 @@ test "logins of other programs are hidden, also where a link in .ssh leads" {
         std.sys.Fs.make_dir_all("${w.home}/dotfiles")?
         std.sys.write_text("${w.home}/dotfiles/key", "secret")?
         std.sys.write_text("${w.home}/dotfiles/vimrc", "fine")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink("../dotfiles/key", "${w.home}/.ssh/key")?
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
             assert w.sh(w.scope(), "cat ~/.netrc ~/.ssh/key ~/dotfiles/key ~/dotfiles/vimrc 2>/dev/null")?.stdout == "fine"

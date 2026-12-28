@@ -8,9 +8,9 @@ fn typed_folder(typed: str, home: str) -> str {
     for mark in ["\"","'"] { if path.len() > 2 && path.starts_with(mark) && path.ends_with(mark) { path = path[1..path.len()-1].clone() } }
     if home != "" && (path == "~" || path.starts_with("~/") || path.starts_with("~\\")) {
         let rest = if path.len() < 3 { "" } else { path[2..].clone() }
-        path = if rest == "" { home.clone() } else { std.path.join(home,rest) }
+        path = if rest == "" { home.clone() } else { host_path.join(home,rest) }
     }
-    if project_path(path) { std.path.normalize_in(std.path.host_flavor(),path) } else { path }
+    if project_path(path) { host_path.normalize(path) } else { path }
 }
 
 /// Opens the folder in the field. One that is not there is only made after the user asks for it.
@@ -31,7 +31,7 @@ fn State.open_typed(mut s: State, typed: str, make: bool, home: str) needs { std
     s.act(.Workspace(path))
 }
 
-priv fn example_folder(home: str) -> str { if home == "" { "/Users/you/Documents/Garden" } else { std.path.join(std.path.join(home,"Documents"),"Garden") } }
+priv fn example_folder(home: str) -> str { if home == "" { "/Users/you/Documents/Garden" } else { host_path.join(host_path.join(home,"Documents"),"Garden") } }
 
 /// The field for the path, its button, and the offer to make a folder that isn't there.
 fn folder_entry(s: State, mut v: ui.View<Msg>, p: Paint, button: str) {

@@ -25,7 +25,7 @@ priv fn codex_temp_dirs(home: Home) -> Vec<str> needs { std.sys.Fs } {
     if std.os.target() is .Windows { return [] }
     let out: Vec<str> = ["/tmp"]
     let own = home.user_env.get("TMPDIR") ?? ""
-    if std.path.is_abs(own) { out.push(std.path.normalize(own)) }
+    if host_path.is_abs(own) { out.push(host_path.normalize(own)) }
     out.filter { dir => dir != "/" && !config.is_inside(dir,home.root) }
 }
 

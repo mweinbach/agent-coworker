@@ -41,7 +41,6 @@ fn trimmed_notice(ctx: tool_core.Context) -> std.json.Value needs {
 }
 
 test "spills use Unicode scalar values, observable policy scope and preserve attachments" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("tools-spill")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -79,7 +78,6 @@ test "spills use Unicode scalar values, observable policy scope and preserve att
 }
 
 test "overflow rechecks the task lock after mkdir and rolls back only its own empty folders" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("tools-lock")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -102,7 +100,6 @@ test "overflow rechecks the task lock after mkdir and rolls back only its own em
 }
 
 test "a scratchpad link or a linked leaf never receives a tool result" {
-    if std.os.target() is .Windows { return }
     provide { std.sys.Host, FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("tools-spill-link")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -112,6 +109,7 @@ test "a scratchpad link or a linked leaf never receives a tool result" {
         let old = config.join(ctx.cwd, "keep")
         std.sys.Fs.make_dir_all(scratch)?
         std.sys.write_text(old, "private")?
+        if std.os.target() is .Windows { return }
         std.sys.Fs.symlink(old, name)?
         let result = try spill(ctx, "grep", .None, "a", .Text(oversized()), .Some(10))
         if result is .Ok(inline) { assert loose.member(inline.value(), "spilledToDisk") == .Some(loose.flag(false)) }

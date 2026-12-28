@@ -8,7 +8,7 @@ fn setup_dialog(s: State, mut v: ui.View<Msg>, page: Paint) {
     let small = v.vp().w < 560.0 || v.vp().h < 560.0
     let edge: f32 = if small { 12.0 } else { 24.0 }
     // A guide that nearly fills the window starts below the window controls.
-    let top = if window_controls() > 0.0 && v.vp().h < 648.0+2.0*BAR { BAR-8.0 } else { edge }
+    let top = if window_controls()+window_buttons() > 0.0 && v.vp().h < 648.0+2.0*BAR { BAR-8.0 } else { edge }
     let h = std.num.min(648.0,std.num.max(0.0,v.vp().h-top-edge))
     let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim) })
     let card = floating(mut v,p,16.0)

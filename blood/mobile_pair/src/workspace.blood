@@ -16,7 +16,7 @@ priv fn Scope.registered(s: Scope, params: std.json.Value) -> bool needs { std.s
 
 priv fn Scope.private_target(s: Scope, path: str) -> bool needs { std.sys.Fs } {
     if config.has_link(path) || !config.is_confined_below(s.cwd, path) { return false }
-    let home = std.path.parent(s.root) ?? return false
+    let home = host_path.parent(s.root) ?? return false
     for reserved in [s.root.clone(), config.join(home, ".agents/plugins"), config.join(home, ".agents/skills")] {
         if config.is_inside(reserved, path) || config.is_inside(path, reserved) { return false }
     }

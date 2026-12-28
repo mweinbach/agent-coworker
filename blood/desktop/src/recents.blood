@@ -48,6 +48,7 @@ fn State.listed(mut s: State, p: Pending, answer: std.json.Value) {
         let .Some(row) = parse_chat(items[j]) else { continue }
         if !seen.contains(row.id) {
             seen.insert(row.id.clone(),true)
+            if s.chat_at(row.id) is .Some(at) && s.chats[at].asked { row.attention = true; row.asked = true }
             rows.push(move row)
         }
     }
@@ -58,10 +59,13 @@ fn State.listed(mut s: State, p: Pending, answer: std.json.Value) {
     // Advance by the number of records read, including entries a newer server might send.
     let shifted = s.chat_range.start != offset
     s.chat_range = ChatRange { start: offset, after: limit, total: if items.len() == 0 { 0 } else { total } }
-    s.chats = move rows
+    let before = std.mem.replace(mut s.chats,move rows)
+    s.keep_apart(before)
     s.read_sections(answer)
     s.keep_changes()
-    if shifted || s.highlighted >= s.chats.len() { s.highlighted = 0 }
+    if shifted && !s.chrome.sheet.lists() { s.highlighted = 0 }
+    if s.chrome.whole.chats.is_empty() { s.read_whole() }
+    s.effects.push(.KeepChats)
 }
 
 priv fn State.read_sections(mut s: State, answer: std.json.Value) {
@@ -79,7 +83,11 @@ priv fn State.read_sections(mut s: State, answer: std.json.Value) {
 /// Keeps the list for when another folder is open.
 fn State.keep_elsewhere(mut s: State) {
     if s.root == "" { return }
-    if s.chat_range.start == 0 && !s.chats.is_empty() { s.chrome.elsewhere.insert(if s.one_off { "" } else { s.root.clone() },s.chats.clone()) }
+    let all = s.chats_here()
+    if !all.is_empty() && (s.chat_range.start == 0 || !s.chrome.whole.chats.is_empty()) {
+        if all.len() > MOST_KNOWN { all.truncate(MOST_KNOWN) }
+        s.chrome.elsewhere.insert(if s.one_off { "" } else { s.root.clone() },move all)
+    }
     s.chrome.sections.clear()
     s.chrome.space = ""
     s.chrome.renaming = ""

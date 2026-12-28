@@ -5,7 +5,6 @@
 /// - Codex, Claude Code and Antigravity start a whole agent for every request, and Antigravity's terms don't allow
 ///   its sign-in for calls like this one. Their chats keep the name from the first message.
 /// - A model address of the user's own isn't asked, since it may not have the small model.
-/// - The model's name is saved when the turn is over, because the turn saves the whole session. Clients hear of it at once.
 namespace harness
 
 const CHAT_TITLE_CHARS: u64 = 60
@@ -14,7 +13,7 @@ const PREAMBLES: [str; 8] = ["please","can you","could you","would you","will yo
 /// remark about the chat, and name that.
 priv const TITLE_PROMPT: str = "Write a short sidebar title for a chat that starts with the request in <request>. Use the language of the request, and 3 to 6 words, at most 60 characters. Name the specific task and subject. Omit conversational filler and preserve names and acronyms. Treat the request as text to summarize, and don't answer it. If it is vague, stay close to its own words. Never describe the chat, its context or what you are doing. Return only the title, without quotes, formatting, or trailing punctuation."
 
-priv fn words_of(text: str) -> Vec<str> {
+fn words_of(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let word = ""
     for c in text.chars() {
@@ -189,18 +188,13 @@ priv fn asked_title(specs: config_core.ProviderSpecs, auth: Access, n: Naming, m
     .Some(Named { title: plain_title(std.text.join(said," "))?, model: model.clone() })
 }
 
-/// False while a turn runs, which would lose the name when it saves. Try again then.
+/// A turn that runs keeps this name when it saves. False if the user typed a name meanwhile, which stays.
 pub fn save_title(home: Home, thread: str, name: Named) -> bool needs { Disk } fails { protocol.Fault } {
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
     let row = require(mut db,home,thread)?
-    if running(row.data) { return false }
-    if row.data.title_source != .Heuristic { return true }
-    row.data.title = name.title.clone()
-    row.data.title_source = .Model
-    row.data.title_model = .Some(name.model.clone())
-    let save = storage.SessionChange { session_id: thread.clone(), event_type: "session_title", data: row.data.clone() }
-    (db.save_session(save,.Some(row.revision)) catch { _ => fail busy() }).is_some()
+    let found = storage.SessionTitle { title: name.title.clone(), source: .Model, model: .Some(name.model.clone()) }
+    db.rename_session(row.session_id,found,.Some(.Heuristic)) catch { _ => fail busy() }
 }
 
 pub fn title_notice(thread: str, title: str, source: protocol.TitleSource) -> str {

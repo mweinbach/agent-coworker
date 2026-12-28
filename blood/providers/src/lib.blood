@@ -65,6 +65,32 @@ pub fn step(
         std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
     }
     fails { inference.CallError } {
+    step_of(spec, request, catalog, proxies, mut aws, programs) catch { e => fail without_key(e, request.api_key ?? "") }
+}
+
+/// A shorter one could be a part of any word. Real keys are much longer, but LM Studio takes any.
+priv const SHORTEST_KEY: u64 = 8
+
+/// Some providers repeat the key when they refuse it, and what they say is shown, saved with the chat and sent to the
+/// model later. Not every key has a form that `runtime_core.redact_secrets` knows.
+fn without_key(e: inference.CallError, key: str) -> inference.CallError {
+    let secret = key.trim()
+    if secret.len() < SHORTEST_KEY { return e.clone() }
+    let out = e.clone()
+    out.message = e.message.replace(secret, "[REDACTED]")
+    if e.code is .Some(c) { out.code = .Some(c.replace(secret, "[REDACTED]")) }
+    out
+}
+
+priv fn step_of(
+    spec: config_core.ProviderSpec, request: inference.StepRequest, catalog: config_core.ModelsDevSnapshot, proxies: model_http.ProxySettings, mut aws: AwsLogin,
+    programs: Programs,
+) -> inference.StepResult
+    needs {
+        inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, CodexServers, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
     if chat_completions.Quirks.of(spec.id) is .Some(quirks) { return chat_step(spec, quirks, request, proxies)? }
     if spec.id == .Openai { return openai_step(spec, request, catalog, proxies)? }
     if spec.id == .Google { return google_step(spec, request, catalog, proxies)? }

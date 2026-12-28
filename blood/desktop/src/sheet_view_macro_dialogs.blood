@@ -23,8 +23,9 @@ fn dialog_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone
     }
     let box = ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, align: .Center, pad: ui.Insets.xy(12.0,0.0) }
     if !usable {
-        let style = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.ground,fill,0.5)), radius: 8.0 })
-        v.row(key,ui.Box { style, ..box }) { mut v => v.decorative(); caption(mut v,"label",label,ui.Color.over_srgb(p.ground,ink,if tone == .Primary { 0.8 } else { 0.5 }),14.0,1,false) }
+        let (bg,off) = off_colors(p,tone)
+        let style = v.style(ui.Style { bg: .Some(bg), radius: 8.0 })
+        v.row(key,ui.Box { style, ..box }) { mut v => v.decorative(); caption(mut v,"label",label,off,14.0,1,false) }
         return
     }
     let style = v.style(ui.Style { bg: .Some(fill), hover_bg: .Some(over), pressed_bg: .Some(over), color: .Some(ink), radius: 8.0, font: font(14.0,1), text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0) })

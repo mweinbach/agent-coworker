@@ -377,7 +377,7 @@ test "a fork cannot inherit authorization to send the parent conversation's sele
     let s = attachment_fixture()
     s.act(.Compose("Original message"))
     s.act(.Attached("/Project/plan.txt"))
-    s.fork_chat()
+    s.act(.Fork)
     let .Send(out) = s.effects[0] else { assert false; return }
     let id = string(std.json.Value.parse(out)?,"id")
     s.receive(client.answer(.Text(id),loose.object([("thread",loose.object([("id",loose.text("forked"))]))])))

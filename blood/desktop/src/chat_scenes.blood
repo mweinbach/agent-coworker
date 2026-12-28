@@ -306,7 +306,7 @@ priv fn State.composer_scene(mut s: State, name: str) -> bool {
             s.chat.steers.push(Steer { tag: "b", turn: "turn", text: "And look at the release notes\nbefore you change them", accepted: true })
             s.set_draft("Leave the old page for now")
         }
-        "composer-lost" => s.chat.unsent = .Some(Unsent { text: "And the docs", refs: [], reason: "Steer was not applied before the turn ended." })
+        "composer-lost" => s.chat.unsent = .Some(Unsent { text: "And the docs", refs: [], reason: "The reply ended before this could be added." })
         "composer-commands" => s.set_draft("/")
         "composer-long" => {
             let text = "1. Look at the plan"

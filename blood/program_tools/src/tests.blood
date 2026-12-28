@@ -28,7 +28,7 @@ priv fn fake(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_co
         let input = tool_core.validate(tool.parameters, args)?
         match name {
             "read" => return tool_core.text(tool_core.required(input, "filePath")?)
-            "html_preview" => return .Content([.Text { text: "pixel" }, tool_core.image("image/png", "YWJj")])
+            "html_preview" => return .Content([.Text { text: "pixel" }, tool_core.image("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")])
             "AskUserQuestion" => {
                 if tool_core.Host.ask(args) is .Ok(answer) { return .Json(answer) }
                 fail tool_core.error(tool_core.ABORTED)
@@ -92,15 +92,15 @@ priv fn exercise_content() needs { Turn } fails { tool_core.Error } {
     let call = loose.object([("code", loose.text("return await tools.html_preview({html:'<p>Pixel</p>'})"))])
     let rich = go("codeMode", call)?
     let .Content(parts) = rich else { fail tool_core.error(rich.value().encode()) }
-    assert parts.len() == 2 && parts[0] == .Text { text: "pixel" } && parts[1] == tool_core.image("image/png", "YWJj")
+    assert parts.len() == 2 && parts[0] == .Text { text: "pixel" } && parts[1] == tool_core.image("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")
     let text_only = sample_context()
     text_only.supports_images = false
     assert run(text_only, "codeMode", call)? is .Json(_)
     for code in [
-        r#"return [{type:"image",mimeType:"image/png",data:"YWJj"}]"#,
-        r#"return {type:"content",content:[{type:"text",text:"see"},{type:"image",mimeType:"image/png",data:"YWJj"}]}"#,
+        r#"return [{type:"image",mimeType:"image/png",data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="}]"#,
+        r#"return {type:"content",content:[{type:"text",text:"see"},{type:"image",mimeType:"image/png",data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="}]}"#,
         r#"return {parts:[{type:"text",text:"hi"}]}"#,
-        r#"return {parts:[{type:"media",kind:"image",source:{type:"base64",mime_type:"image/png",data:"YWJj"}}]}"#,
+        r#"return {parts:[{type:"media",kind:"image",source:{type:"base64",mime_type:"image/png",data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="}}]}"#,
     ] {
         assert go("codeMode", loose.object([("code", loose.text(code))]))? is .Content(_)
     }
@@ -115,8 +115,8 @@ priv fn exercise_content() needs { Turn } fails { tool_core.Error } {
         r#"return [{type:"text",text:"x"},{type:"video"}]"#,
         r#"return [{type:"image",data:"",mimeType:"image/png"}]"#,
         r#"return [{type:"image",data:"not a picture%",mimeType:"image/png"}]"#,
-        r#"return [{type:"image",data:"YWJj",mimeType:"image/png\nOther: bad"}]"#,
-        r#"return [{type:"image",data:"YWJj",mimeType:"audio/ogg"}]"#,
+        r#"return [{type:"image",data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",mimeType:"image/png\nOther: bad"}]"#,
+        r#"return [{type:"image",data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",mimeType:"audio/ogg"}]"#,
     ] { assert go("codeMode", loose.object([("code", loose.text(code))]))? is .Json(_) }
 }
 

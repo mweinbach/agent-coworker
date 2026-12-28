@@ -35,7 +35,7 @@ priv fn part_of(block: std.json.Value, images: bool) -> Option<inference.ToolRes
     match loose.string_at(block, "type") ?? "" {
         "text" => .Some(text_part(loose.string_at(block, "text") ?? ""))
         "image" => {
-            if images && loose.string_at(block, "data") is .Some(data) { return .Some(tool_core.image(mime, data)) }
+            if images && loose.string_at(block, "data") is .Some(data) { return .Some(picture(mime, data)) }
             .Some(text_part("[image ($mime) omitted: this model does not read images]"))
         }
         "audio" => .Some(text_part("[audio ($mime) omitted]"))
@@ -53,11 +53,17 @@ priv fn part_of(block: std.json.Value, images: bool) -> Option<inference.ToolRes
             let kind = loose.string_at(r, "mimeType") ?? "application/octet-stream"
             if loose.string_at(r, "text") is .Some(t) { return .Some(text_part("${uri}:\n$t")) }
             let .Some(blob) = loose.string_at(r, "blob") else { return .None }
-            if images && kind.starts_with("image/") { return .Some(tool_core.image(kind, blob)) }
+            if images && kind.starts_with("image/") { return .Some(picture(kind, blob)) }
             .Some(text_part("[binary resource $uri ($kind) omitted]"))
         }
         _ => .Some(text_part(block.encode()))
     }
+}
+
+/// One picture that a provider can't read would make every later request of the chat fail.
+priv fn picture(mime: str, data: str) -> inference.ToolResultPart {
+    if model_pictures.fit_encoded(data, model_pictures.MAX_BYTES) is .Some((kind, good)) { return tool_core.image(kind, good) }
+    text_part("[image ($mime) omitted: it can't be read]")
 }
 
 /// A server often sends both plain JSON text and structured data. With an image we

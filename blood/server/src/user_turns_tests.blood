@@ -93,7 +93,7 @@ test "tools that ask at the same time get one answer each, and stopping the turn
         let mine = ticket.clone()
         mine.phone = true
         assert is_phone("mobile:1:handset") && ask_watchers(mine,clients,"req_secret_turn_0","frame") == .Err(NOT_ON_PHONES)
-        let notes = open_notes(home)
+        let notes = open_notes()
         defer drop_notes(move notes)
         assert !tell_watchers(ticket,clients,notes,"item/agentMessage/delta","late")
     }
@@ -269,5 +269,41 @@ test "the first idle workers take the jobs, and the others help when there are m
         queue_bare("d")
         assert agent_take(7) is .Some(t) && t.agent == "c"
         assert agent_take(2) is .Some(t) && t.agent == "d"
+    }
+}
+
+test "a question waits until the words before it are saved" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("user-notes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let clients = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move clients)
+        let thread = parent_for_agents(home)?
+        let ticket = AgentTicket { parent: thread.clone(), agent: thread.clone(), turn: "turn", message: "" }
+        let notes = open_notes()
+        defer drop_notes(move notes)
+        let store = harness.Recorder.new(home)
+        defer harness.Recorder.close(move store)
+        for word in ["one","two"] {
+            take_note(notes,protocol.announce(.ItemAgentMessageDelta(protocol.ItemAgentMessageDeltaNotice {
+                thread_id: thread.clone(), turn_id: "turn", item_id: "answer", delta: word.clone(),
+            })))
+        }
+        let asked = std.sync.Atomic.new<bool>(false)
+        let early = scope {
+            let ask = fork {
+                await_notes(notes)
+                asked.store(true,.Release)
+            }
+            let _ = nap(40)
+            let early = asked.load(.Acquire)
+            assert save_notes(notes,mut store,ticket,clients,false)
+            ask.join_ok()
+            early
+        }
+        assert !early && asked.load(.Acquire)
+        assert harness.since(home,thread,0)?.frames.any({ f => f.contains(r#""delta":"two""#) })
     }
 }

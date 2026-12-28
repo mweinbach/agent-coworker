@@ -154,7 +154,7 @@ fn Worker.wait_for_server(w: Worker, mut child: agent_program.Program, mobile_ho
             .End => fail problem(exit_reason(child.last_errors() ?? ""))
         }
     }
-    fail problem("Timed out starting cowork-server.")
+    fail problem("Cowork's server took too long to start. Try again.")
 }
 
 /// The server says on its last line why it can't start. It never writes its address or token there.
@@ -163,6 +163,6 @@ fn exit_reason(said: str) -> str {
     for line in said.lines() { if line.trim() != "" { last = line.trim() } }
     let clean = ""
     for c in last.chars() { if c >= 32 && c != 127 && clean.len() < 400 { std.text.push_char(mut clean,c) } }
-    if clean == "" { "cowork-server exited before listening. Check the workspace and development home." }
-    else { "cowork-server could not start: $clean" }
+    if clean == "" { "Cowork's server stopped as it was starting. Check that the folder still exists, then try again." }
+    else { "Cowork's server could not start: $clean" }
 }

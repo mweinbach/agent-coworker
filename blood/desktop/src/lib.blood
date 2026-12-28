@@ -36,7 +36,7 @@
 namespace desktop
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, native_shell.SystemSys, native_shell.System.Live, native_shell.Photos.Live } {
         let args = std.os.args()
         run_desktop(args.view_of())
     }
@@ -54,7 +54,7 @@ pub fn run_desktop(args: [str]) -> u8 needs { MainThread } {
     run(args)
 }
 
-bundle MainThread = { ui.WindowHost, ui.desktop.Host, native_shell.System, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
+bundle MainThread = { ui.WindowHost, ui.desktop.Host, native_shell.System, native_shell.Photos, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
     std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
 
 /// A single event loop owns the window and the state. The socket task only owns
@@ -143,6 +143,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     s.launch = std.enc.hex_str(nonce.view_of())
     s.restore_preferences()
+    s.restore_known()
     s.allow_from_options()
     s.recall_allowed()
     if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
@@ -170,7 +171,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             match move e {
                 .Folder => if d.main.choosing_first_project { d.main.choose(.Workspace) }
                 .QuickHome => if d.main.choosing_first_project { d.main.open_quick_home() }
-                .Remember => d.main.store_preferences()
+                .Remember => { d.main.store_preferences(); d.main.store_known() }
                 .SaveDiagnostics => d.main.export_diagnostics()
                 .CheckRelease => d.main.review_release()
                 .OpenUrl(url) => d.main.launch_link(url)
@@ -309,6 +310,8 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         if s.follow_mouse(mut slot.session.scene) { dirty = true }
         if s.tend_draft(mut slot.session.scene) { dirty = true }
         if s.start_writing(mut slot.session.scene) { dirty = true }
+        if s.follow_choice(mut slot.session.scene) { dirty = true }
+        if s.tend_rename(mut slot.session.scene) { dirty = true }
         s.beam(slot.session.scene,mut slot.sh)
         r.restore_slot(i,move slot)
     }
@@ -365,6 +368,7 @@ fn State.look_around(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
     let dirty = s.tick(now)
     if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
     if s.settle_ask() { dirty = true }
+    if s.settle_save_first() { dirty = true }
     if s.restart_if_due() { dirty = true }
     if s.outside_turn(std.sys.Clock.now()/1_000_000) { dirty = true }
     let running = s.running.clone()
@@ -468,7 +472,8 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             }
             .SaveDiagnostics => { s.export_diagnostics(); dirty = true }
             // The settings of a small window are those of the main one.
-            .Remember => if s.chrome.window == 0 { s.store_preferences(); dirty = true }
+            .Remember => if s.chrome.window == 0 { s.store_preferences(); s.store_known(); dirty = true }
+            .KeepChats => s.store_known()
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .Page(id) => ok = worker.page(id)
             // The address comes from the worker. It is on this computer, so [[safe_link]] would refuse it.
@@ -479,7 +484,7 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .SaveReport => { s.save_report(); dirty = true }
             .OpenLogs => { s.open_logs(); dirty = true }
             .Reveal(path) => { s.reveal(path); dirty = true }
-            .OpenFile(path) => { s.open_outside(path); dirty = true }
+            .OpenFile(path,sure) => { s.open_outside(path,sure); dirty = true }
             .Trash(path) => { s.trash_file(path); dirty = true }
             .RenameFile(path,name) => { s.rename_file(path,name); dirty = true }
         }

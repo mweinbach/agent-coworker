@@ -1,0 +1,110 @@
+/// What to tell someone whose model didn't answer: what happened, what to do about it, and then the
+/// provider's own words, which are often about its API.
+namespace harness
+
+/// The most of the provider's own words, in characters.
+priv const MOST_SAID: u64 = 1000
+
+/// Words that providers use when an account is out of credit or over its limit. They come with all kinds of statuses.
+priv const UNPAID: [str; 9] = [
+    "credit balance", "insufficient balance", "insufficient credit", "insufficient_quota", "exceeded your current quota", "credit limit",
+    "out of credits", "billing_not_active", "billing hard limit",
+]
+
+priv const BAD_KEY: [str; 6] = [
+    "api key not valid", "invalid api key", "incorrect api key", "invalid x-api-key", "invalid_api_key", "api key expired",
+]
+
+priv const BROKEN_OFF: [str; 5] = ["stream ended", "closed the connection", "transport error", "broke the connection", "stream decode error"]
+
+/// The problem `e` of a request to `spec`, for people. Agent programs have their own words for theirs.
+fn provider_problem(e: inference.CallError, spec: config_core.ProviderSpec, model: str, wait_ms: Option<u64>) -> str {
+    let raw = runtime_core.redact_secrets(e.message.trim())
+    if raw == "" { return "The provider failed without saying why." }
+    let advice = if is_program(spec.id) { "" } else { advice_on(e,raw,spec,model,wait_ms) }
+    if advice == "" { let (all,_) = clip_text(raw,2000); return all }
+    let said = own_words(raw)
+    if said == "" || e.status.is_none() && e.kind is .Passing | .TimedOut && e.code.is_none() { return advice }
+    let (short,_) = clip_text(said,MOST_SAID)
+    "$advice\n\n${spec.display_name} said: $short"
+}
+
+/// Empty where the message says it best itself.
+priv fn advice_on(e: inference.CallError, raw: str, spec: config_core.ProviderSpec, model: str, wait_ms: Option<u64>) -> str {
+    let name = spec.display_name.clone()
+    let low = std.text.ascii_lower_str(raw)
+    let code = std.text.ascii_lower_str(e.code ?? "")
+    let status: u16 = e.status ?? 0
+    if e.kind is .Aborted { return "" }
+    if low.starts_with("missing api key") { return "There is no key for $name yet. Add one in Settings, or choose another model." }
+    if low.starts_with("expected a text/event-stream") || (status == 200 && is_page(low)) {
+        return "Something other than $name answered. This happens on Wi-Fi that wants you to sign in first, or behind a proxy. Open a web page to check your connection, then try again."
+    }
+    if is_context_overflow(e) { return "This chat is too long for $model. Start a new chat, or choose a model that can read more." }
+    if status == 402 || has_any(low,UNPAID) || has_any(code,UNPAID) {
+        return "Your $name account is out of credit or has reached its limit. Check its plan and billing, or choose a model from another provider."
+    }
+    if status == 401 || has_any(low,BAD_KEY) || code is "invalid_api_key" | "authentication_error" {
+        return "$name didn't accept your key. Save a new one in Settings, then try again."
+    }
+    if status == 404 || code == "model_not_found" { return "$name doesn't offer $model to your account. Choose another model." }
+    if status == 403 { return "$name doesn't allow this for your account or your region. Check what your key may use, or choose another model." }
+    if status == 429 || code is "rate_limit_exceeded" | "rate_limit_error" | "throttlingexception" {
+        // A short wait was already kept to, in vain.
+        let after = if (wait_ms ?? 0) >= 10_000 { "Wait ${how_long(wait_ms ?? 0)}" } else { "Wait a minute" }
+        return "$name is limiting how much you can send right now. $after and try again, or choose another model."
+    }
+    if status >= 500 || (e.status.is_none() && code != "" && e.kind is .Passing) {
+        return "$name is having trouble right now. Try again in a few minutes, or choose another model."
+    }
+    if low.starts_with("model step exceeded") { return "$name took too long to finish this answer. Try again, or ask for less at once." }
+    if status >= 400 { return "$name turned this request down." }
+    if e.kind is .TimedOut { return "$name didn't answer in time. Check your internet connection and try again, or choose another model." }
+    if e.kind is .Passing { return no_connection(low,spec) }
+    ""
+}
+
+/// Nothing came back at all, or not all of it.
+priv fn no_connection(low: str, spec: config_core.ProviderSpec) -> str {
+    let name = spec.display_name.clone()
+    if low.starts_with("tls error") && !low.contains("closed the connection") {
+        return "A secure connection to $name couldn't be made. Check that this computer's date and time are right, and whether a VPN, a proxy or a Wi-Fi sign-in page is in the way."
+    }
+    if low.contains("the http proxy") { return "Your proxy didn't let Cowork through to $name. Check the proxy settings of this computer, then try again." }
+    if has_any(low,BROKEN_OFF) { return "The connection to $name broke off before the answer was complete. Check your internet connection and try again." }
+    if spec.id == .Lmstudio { return "$name isn't answering. Open it, start its server, then try again." }
+    if low.starts_with("could not") { return "Can't reach $name. Check your internet connection and try again." }
+    ""
+}
+
+/// The line that shows while a failed request waits for its next try.
+fn retry_line(e: inference.CallError, name: str, wait_ms: u64) -> str {
+    let why = if e.status == .Some(429) { "$name is limiting how much you can send." }
+        else if e.kind is .TimedOut && e.status.is_none() { "$name didn't answer in time." }
+        else if e.kind is .Passing && e.status.is_none() && e.code.is_none() { "Can't reach $name." }
+        else { "$name is having trouble." }
+    "$why Trying again${if wait_ms >= 5000 { " in ${how_long(wait_ms)}" } else { "" }}…"
+}
+
+/// A time as people say it, rounded up.
+priv fn how_long(ms: u64) -> str {
+    let (n,unit) = if ms <= 90_000 { (up(ms,1000),"second") } else if ms < 3_600_000 { (up(ms,60_000),"minute") } else { (up(ms,3_600_000),"hour") }
+    "$n $unit${if n == 1 { "" } else { "s" }}"
+}
+
+priv fn up(ms: u64, unit: u64) -> u64 { ms/unit+if ms%unit > 0 { 1 } else { 0 } }
+
+priv fn has_any(text: str, words: [str]) -> bool {
+    for w in words { if text.contains(w) { return true } }
+    false
+}
+
+priv fn is_page(low: str) -> bool { low.contains("<html") || low.contains("<!doctype") }
+
+/// The message without the status that we put before it. A web page has nothing to say here.
+priv fn own_words(raw: str) -> str {
+    if is_page(std.text.ascii_lower_str(raw)) || raw.starts_with("Provider HTTP ") || raw.starts_with("Missing API key") { return "" }
+    if !raw.starts_with("HTTP ") { return raw.clone() }
+    let at = raw.find(": ") catch { NotFound { .. } => return raw.clone() }
+    raw[at+2..].trim()
+}

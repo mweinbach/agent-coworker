@@ -207,6 +207,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         while !d.main.quit && d.main.reconnect {
             d.main.reconnect = false
             d.main.restart_due = false
+            d.main.chrome.damaged = damaged_files(d.main.home)
             d.main.restart_pdf()
             d.main.link = .Starting
             let worker = client.Worker.new()

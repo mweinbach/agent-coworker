@@ -44,6 +44,16 @@ Set `scratch` to the directory printed above to verify the preview and check its
 
 Omit the flag to test layouts with inert binaries or on another operating system. That path preserves every input byte. Its Mac output has no resource seal.
 
+## Publish a dev build
+
+`.github/workflows/blood-dev-release.yml` builds Blood for Mac, Windows and Linux from main and puts the packages on the releases page as the prerelease `blood-dev-VERSION`. No installed Cowork takes it for an update: apps read `latest.json` of GitHub's latest release, a prerelease is never that one, and it has no update feed of its own. `sign-macos.sh` signs the Mac app with the certificate of the Rust releases and has Apple notarize it.
+
+```sh
+gh api -X POST repos/OWNER/REPO/actions/workflows/blood-dev-release.yml/dispatches -f ref=main -f 'inputs[publish]=true'
+```
+
+Leave `publish` out to build, sign and start the packages without publishing them.
+
 ## Inputs and layouts
 
 The command takes the platform, a numeric `major.minor.patch` version, an input directory, a new output directory and an optional icon path. Use `aarch64` or `x86_64` for the CPU. The input names are `cowork-desktop`, `cowork-server` and `cowork`, with `.exe` on Windows. The packager checks for a local `icon.icns`, `icon.png` or `icon.ico` in the input directory when no icon argument was given. The three programs should be ordinary, nonempty files of at most 1 GiB each. Icons have a 16 MiB limit. Reads use no-follow descriptors and bounded chunks.

@@ -1,0 +1,280 @@
+name: Blood dev release
+
+# A build of the Blood port to try, on the releases page as a prerelease. No installed Cowork takes it for an update:
+#   - apps ask releases/latest/download/latest.json, and GitHub never makes a prerelease the latest one,
+#   - it has no latest*.json or latest*.yml, and
+#   - its tag, blood-dev-VERSION, starts none of the other release workflows.
+# Start it by hand. Without `publish` it only builds, signs and tries the packages:
+#   gh api -X POST repos/OWNER/REPO/actions/workflows/blood-dev-release.yml/dispatches -f ref=main -f 'inputs[publish]=true'
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Three numbers, such as 2026.12.28 (today's date when empty)"
+        default: ""
+        type: string
+      publish:
+        description: "Put the packages on the releases page"
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-dev-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Choose the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != refs/heads/main ]; then echo "Start this from main" >&2; exit 1; fi
+          version="${VERSION:-$(TZ=America/New_York date +%Y.%-m.%-d)}"
+          number='(0|[1-9][0-9]*)'
+          [[ "$version" =~ ^$number\.$number\.$number$ ]] || { echo "Not three numbers: $version" >&2; exit 1; }
+          if [ "$PUBLISH" = true ] && gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/blood-dev-$version" >/dev/null 2>&1; then
+            echo "blood-dev-$version is there already" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            runner: macos-15
+            icon: icon.icns
+          - platform: windows-x86_64
+            runner: windows-latest
+            icon: icon.ico
+            exe: .exe
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            icon: icon.png
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      EXE: ${{ matrix.exe }}
+      ICON: ../crates/cowork-desktop/packaging/icons/${{ matrix.icon }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install the latest Blood and psychoscript
+        run: |
+          ./update.sh
+          if [ "$RUNNER_OS" = Windows ]; then
+            cygpath -w "$LOCALAPPDATA/Programs/Blood/bin" >> "$GITHUB_PATH"
+            echo "OUT=$(cygpath -m "$RUNNER_TEMP")/package" >> "$GITHUB_ENV"
+          else
+            echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+            echo "OUT=$RUNNER_TEMP/package" >> "$GITHUB_ENV"
+          fi
+
+      - name: Get what the Linux app is linked with
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 12G /swap-blood
+          sudo chmod 600 /swap-blood
+          sudo mkswap /swap-blood
+          sudo swapon /swap-blood
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxcb1-dev libx11-dev libx11-xcb-dev libharfbuzz-dev libfontconfig1-dev \
+            libfreetype-dev libdbus-1-dev libssl-dev libvulkan1 mesa-vulkan-drivers
+          python3 -m pip download --no-deps --only-binary :all: --dest "$RUNNER_TEMP/wgpu" wgpu==0.33.0
+          unzip -q "$RUNNER_TEMP"/wgpu/wgpu-*.whl wgpu/resources/libwgpu_native-release.so -d "$RUNNER_TEMP/wgpu"
+          library="$RUNNER_TEMP/wgpu/wgpu/resources/libwgpu_native-release.so"
+          echo "be0d8270dd9d78e1039eeb413ee21be8a89776a752e56d6b0f57eefbbc2d749c  $library" | sha256sum --check
+          sudo install -m 755 "$library" /usr/local/lib/libwgpu_native.so
+          sudo ldconfig
+
+      - name: Build the programs
+        run: |
+          mkdir -p "$OUT/bin"
+          blood build delivery.main -o "$OUT/delivery$EXE"
+          blood build cli.main -o "$OUT/bin/cowork$EXE"
+          blood build server.main -o "$OUT/bin/cowork-server$EXE"
+          blood build desktop.main -o "$OUT/bin/cowork-desktop$EXE"
+
+      - name: Package them
+        run: |
+          case "$RUNNER_OS" in
+            macOS) seal=--seal-macos ;;
+            Linux) cp /usr/local/lib/libwgpu_native.so "$OUT/bin/" ;;
+            Windows)
+              redist="$(ls -d "/c/Program Files/Microsoft Visual Studio"/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT | sort -V | tail -n 1)"
+              cp "$redist/vcruntime140.dll" "$OUT/bin/"
+              ;;
+          esac
+          "$OUT/delivery$EXE" ${seal:-} "$PLATFORM" "$VERSION" "$OUT/bin" "$OUT/made" "$ICON"
+          mkdir "$OUT/upload"
+          cd "$OUT/made"
+          case "$RUNNER_OS" in
+            macOS) tar -cf "$OUT/upload/app.tar" "Cowork Blood.app" ;;
+            Linux) tar --zstd -cf "$OUT/upload/Cowork-Blood-dev_${VERSION}_linux_x64.tar.zst" Cowork.AppDir ;;
+            Windows) 7z a -bd "$OUT/upload/Cowork-Blood-dev_${VERSION}_windows_x64.zip" "Cowork Blood" ;;
+          esac
+
+      - name: Try them
+        run: |
+          case "$RUNNER_OS" in
+            macOS) cli="$OUT/made/Cowork Blood.app/Contents/Helpers/cowork" server="$OUT/made/Cowork Blood.app/Contents/MacOS/cowork-server" ;;
+            Linux) cli="$OUT/made/Cowork.AppDir/usr/bin/cowork" server="$OUT/made/Cowork.AppDir/usr/bin/cowork-server" ;;
+            Windows) cli="$OUT/made/Cowork Blood/cowork.exe" server="$OUT/made/Cowork Blood/cowork-server.exe" ;;
+          esac
+          "$cli" --version | tee /dev/stderr | grep -F "$VERSION"
+          "$server" --version | tee /dev/stderr | grep -F "$VERSION"
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-dev-${{ matrix.platform }}
+          path: ${{ runner.temp }}/package/upload/*
+          if-no-files-found: error
+
+  # Apart from the build, so that nothing the build downloads runs on the machine that has the certificate.
+  sign:
+    name: Sign and notarize (macOS)
+    needs: [version, build]
+    # A failure on Windows or Linux doesn't hold the Mac back. Without the Mac package this stops at the download.
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
+    runs-on: macos-15
+    environment: release
+    timeout-minutes: 100
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Get the app
+        uses: actions/download-artifact@v4
+        with:
+          name: blood-dev-macos-aarch64
+          path: ${{ runner.temp }}/app
+
+      - name: Use only what every Mac has
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/app"
+          tar -xf app.tar
+          for program in MacOS/Cowork MacOS/cowork-server Helpers/cowork; do
+            otool -L "Cowork Blood.app/Contents/$program" | tail -n +2 | tee /dev/stderr |
+              awk '$1 !~ "^(/usr/lib/|/System/Library/)" { print "Not on every Mac: " $1; bad = 1 } END { exit bad }'
+          done
+
+      - name: Sign and notarize
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_KEY_ISSUER: ${{ secrets.APPLE_API_KEY_ISSUER }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          mkdir "$RUNNER_TEMP/upload"
+          blood/delivery/sign-macos.sh "$RUNNER_TEMP/app/Cowork Blood.app" \
+            "$RUNNER_TEMP/upload/Cowork-Blood-dev_${VERSION}_mac_apple-silicon.dmg"
+
+      # From the disk image, as a person gets it.
+      - name: Start the signed app
+        run: |
+          set -euo pipefail
+          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/image" "$RUNNER_TEMP"/upload/*.dmg
+          app="$RUNNER_TEMP/image/Cowork Blood.app"
+          "$app/Contents/Helpers/cowork" --version | tee /dev/stderr | grep -F "$VERSION"
+          "$app/Contents/MacOS/cowork-server" --version | tee /dev/stderr | grep -F "$VERSION"
+          "$app/Contents/MacOS/Cowork" --verify-window
+          mkdir "$RUNNER_TEMP/shots"
+          # As from the Dock, with its own server. The screen of the runner shows whether it got through the start.
+          open -n "$app"
+          sleep 30
+          screencapture -x "$RUNNER_TEMP/shots/first-start.png"
+          pgrep -lf "Cowork Blood.app" | tee "$RUNNER_TEMP/shots/processes.txt"
+          grep -q "MacOS/Cowork" "$RUNNER_TEMP/shots/processes.txt"
+          grep -q "cowork-server" "$RUNNER_TEMP/shots/processes.txt"
+
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-dev-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Keep the disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-dev-signed-mac
+          path: ${{ runner.temp }}/upload/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the prerelease
+    needs: [version, build, sign]
+    if: ${{ !cancelled() && inputs.publish && needs.sign.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Get the packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: blood-dev-*
+          path: packages
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          rm -rf packages/blood-dev-macos-aarch64 packages/blood-dev-shots
+          mkdir files
+          mv packages/*/* files/
+          (cd files && sha256sum -- * > SHA256SUMS.txt)
+          if ls files | grep -i '^latest'; then echo "A dev build must not have an update feed" >&2; exit 1; fi
+          latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"
+          cat > notes.md <<'NOTES'
+          A development build of Cowork's Blood port, to try. It isn't an update: the regular Cowork won't offer it, and it won't update itself.
+
+          - **Mac (Apple silicon, macOS 15 or later):** open the `.dmg` and drag **Cowork Blood** to Applications.
+          - **Windows (x64) and Linux (x64), if listed below:** unpack, then start `cowork-desktop.exe` or `AppRun`. These aren't signed, so Windows warns about them.
+
+          It installs beside the regular Cowork and keeps its data in `~/.cowork-blood-desktop`. On the first start it offers to copy your chats and settings, and leaves the originals as they are.
+          NOTES
+          gh release create "blood-dev-$VERSION" files/* --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Cowork Blood dev $VERSION" --notes-file notes.md
+          # The release that apps ask for updates must still be the same one.
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$latest"

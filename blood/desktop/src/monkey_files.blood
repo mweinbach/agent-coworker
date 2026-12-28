@@ -6,7 +6,7 @@ namespace desktop
 priv const MONKEY_DEEP: u64 = 90
 
 /// A file as it was when the run began.
-struct MonkeyFile { kind: str = "", path: str = "", start: Vec<u8> = [], is_deep: bool = false, undos: u64 = 0, redos: u64 = 0 }
+struct MonkeyFile { kind: str = "", path: str = "", start: Vec<u8> = [], is_deep: bool = false, first: Option<workbooks.FileVersion> = .None }
 
 /// The scenes that are only for random input: texts that are being edited.
 fn monkey_text(scene: str) -> Option<(str,str)> {
@@ -101,10 +101,10 @@ fn Monkey.begin_file(mut m: Monkey) needs { MonkeyHost } {
 /// A sheet forgets its first steps when they take too much memory. What is left doesn't lead back to the start.
 fn Monkey.count_steps(mut m: Monkey) {
     if m.file.kind != "sheet" { return }
-    let (undos,redos) = (m.s.sheet.undo.len(),m.s.sheet.redo.len())
-    if undos < m.file.undos && redos <= m.file.redos { m.file.is_deep = true }
-    m.file.undos = undos
-    m.file.redos = redos
+    if m.s.sheet.undo.is_empty() { return }
+    let first = m.s.sheet.undo[0].version
+    if m.file.first is .Some(known) && known != first { m.file.is_deep = true }
+    m.file.first = .Some(first)
 }
 
 /// Undoes everything and redoes it. Gives what is wrong, or nothing.

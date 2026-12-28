@@ -222,3 +222,44 @@ test "a workspace-owned backup survives deletion of the source thread and restor
         assert db.is_deleted(id)? && db.session(id)?.is_none()
     }
 }
+
+test "a restore that was cut off ends by itself, wherever it was" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let t = std.r#test.TempDir.with_prefix("backup-cut-off")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = management_fixture(t.path())?
+        let guard = config.join(home.cwd,".restore-rollback-cut")
+        // Halfway out: a is in the folder, b not yet.
+        std.sys.Fs.make_dir_all(config.join(guard,"before"))?
+        std.sys.Fs.make_dir_all(config.join(guard,"after"))?
+        std.sys.Fs.make_dir_all(config.join(guard,"moving"))?
+        std.sys.write_text(config.join(config.join(guard,"before"),"a"),"old a")?
+        std.sys.write_text(config.join(config.join(guard,"after"),"a"),"saved a")?
+        std.sys.write_text(config.join(home.cwd,"b"),"old b")?
+        assert finish_cut_off_restores(home).contains("back as they were")
+        assert std.sys.Fs.read_text(config.join(home.cwd,"a"))? == "old a" && std.sys.Fs.read_text(config.join(home.cwd,"b"))? == "old b" && !std.sys.Fs.exists(guard)?
+        assert finish_cut_off_restores(home) == ""
+        // Halfway in: a is restored, c not yet, and someone has written d.
+        std.sys.Fs.make_dir_all(config.join(guard,"before"))?
+        std.sys.Fs.make_dir_all(config.join(guard,"after"))?
+        std.sys.Fs.make_dir_all(config.join(guard,"placing"))?
+        std.sys.Fs.rename(config.join(home.cwd,"b"),config.join(config.join(guard,"before"),"b"))?
+        std.sys.write_text(config.join(config.join(guard,"before"),"a"),"old a")?
+        std.sys.write_text(config.join(home.cwd,"a"),"saved a")?
+        std.sys.write_text(config.join(home.cwd,"d"),"new d")?
+        std.sys.write_text(config.join(config.join(guard,"after"),"c"),"saved c")?
+        assert finish_cut_off_restores(home).contains("finished now")
+        assert std.sys.Fs.read_text(config.join(home.cwd,"a"))? == "saved a" && std.sys.Fs.read_text(config.join(home.cwd,"c"))? == "saved c" && std.sys.Fs.read_text(config.join(home.cwd,"d"))? == "new d"
+        assert !std.sys.Fs.exists(config.join(home.cwd,"b"))? && !std.sys.Fs.exists(guard)?
+        // Somebody made a new file with the name of an old one: both stay.
+        std.sys.Fs.make_dir_all(config.join(guard,"before"))?
+        std.sys.Fs.make_dir_all(config.join(guard,"moving"))?
+        std.sys.write_text(config.join(config.join(guard,"before"),"a"),"old a")?
+        assert finish_cut_off_restores(home) == "" && std.sys.Fs.read_text(config.join(home.cwd,"a"))? == "saved a"
+        assert std.sys.Fs.read_text(config.join(config.join(guard,"before"),"a"))? == "old a"
+        // Without a mark nobody knows whether the old files are complete.
+        std.sys.Fs.remove(config.join(home.cwd,"a"))?
+        std.sys.Fs.remove_tree(config.join(guard,"moving"))?
+        assert finish_cut_off_restores(home) == "" && std.sys.Fs.exists(guard)?
+    }
+}

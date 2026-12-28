@@ -16,20 +16,36 @@ fn shell(argv: Arguments) -> u8 needs { App } {
         return 2
     }
     if options.home != "" { options.home = config.canonicalize(options.home) }
+    if argv.prompt is .Some(text) && text.trim() == "" { error_line("The prompt is empty."); return 2 }
     let store = Store.at(options.home)
     let tty = argv.prompt.is_none() && std.sys.Stdio.is_tty(0)
     let s = Repl {
         cwd: options.dir.clone(), store, tty, one_shot: argv.prompt.is_some(), yolo: options.yolo,
         history: if tty { store.lines() } else { History {} },
+        turn: Stream { aside: argv.prompt.is_some() && !std.sys.Stdio.is_tty(1) },
     }
+    // Where to go back to if the server won't start in another folder.
+    let back = ""
     loop {
         s.cwd = options.dir.clone()
         s.disconnected = false
+        s.connected = false
         s.serial = 0
-        let outcome = s.session(options,argv.prompt) catch { e => { error_line(e.message); return 1 } }
+        let outcome = s.session(options,argv.prompt) catch { e => {
+            error_line(e.message)
+            if s.connected || back == "" || back == options.dir { return 1 }
+            line("Going back to ${field(back)}...")
+            s.resume_target = ""
+            options.dir = std.mem.take(mut back)
+            continue
+        } }
         match outcome {
-            .StartOver { dir } => options.dir = dir.clone()
-            _ => return 0
+            .StartOver { dir } => {
+                back = options.dir.clone()
+                options.dir = dir.clone()
+            }
+            // A script that pipes its lines in has only the exit status to see that one of them failed.
+            _ => return if s.failed && !s.tty { 1 } else { 0 }
         }
         if argv.prompt.is_some() { return 0 }
     }
@@ -41,6 +57,8 @@ priv fn directory(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn Repl.session(mut s: Repl, options: client.Options, once: Option<str>) -> Action needs { App } fails { Error } {
+    let held = s.hold_interrupts()
+    defer let_go(move held)
     let w = client.Worker.new()
     defer w.release()
     scope {
@@ -48,6 +66,7 @@ priv fn Repl.session(mut s: Repl, options: client.Options, once: Option<str>) ->
         defer job.join_ok()
         defer w.stop()
         s.connect(w)?
+        s.connected = true
         if once is .Some(value) { return s.perform(w,parse_line(value),options.url != "")? }
         loop {
             let .Some(raw) = s.prompt()? else { line("Goodbye."); return .End }
@@ -60,6 +79,7 @@ priv fn Repl.session(mut s: Repl, options: client.Options, once: Option<str>) ->
                 e => {
                     if e.fatal { fail e }
                     error_line(e.message)
+                    s.failed = true
                     continue
                 }
             }
@@ -95,7 +115,7 @@ fn Repl.perform(mut s: Repl, w: client.Worker, cmd: Line, attached: bool) -> Act
             let resume = cmd.command == "resume"
             if resume && arg.trim() == "" { fail error("usage: /resume <threadId>") }
             let before = s.cwd.clone()
-            s.adopt(w,if resume { arg.clone() } else { "" }) catch { e => {
+            s.adopt(w,if resume { arg.clone() } else { "" },!resume) catch { e => {
                 if e.fatal || !resume || attached { fail e }
                 let .Some(dir) = s.store.workspace(arg) else { fail e }
                 if !directory(dir) || config.same_workspace(before,dir) { fail e }

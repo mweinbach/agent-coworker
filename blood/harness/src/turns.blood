@@ -264,15 +264,58 @@ pub fn save(home: Home, j: Job, result: Finished) needs { Disk } fails { protoco
     if result.usage is .Some(snapshot) { store_usage(mut s,snapshot)? }
     if result.memory_cursor is .Some(at) { s.last_memory_generated_index = .Some(at) }
     if result.todos is .Some(items) { s.todos = items.clone() }
-    for message in result.messages {
-        let raw = std.json.Value.parse(wire.encode<inference.Message>(message)) catch { _ => fail busy() }
-        s.messages.push(raw)
+    let status = if result.interrupted { "interrupted" } else if result.success { "completed" } else { "failed" }
+    let messages = result.messages.clone()
+    if status != "completed" {
+        if messages.is_empty() {
+            messages = if result.items.is_empty() { lost_messages(mut db,j.record.session_id,history.turns[last]) }
+                else { unfinished_messages(j.id,history.turns[last].items) }
+            // The chat shows a command as it was typed. The model gets what it said.
+            if j.display.is_some() && j.user is .Some(user) && !messages.is_empty() { messages[0] = user.clone() }
+        }
+        else {
+            let words = unfinished_words(messages,result.items)
+            if words != "" { messages.push(broken_message(j.id,messages.len(),.Assistant,words)) }
+        }
     }
+    add_messages(mut s,messages)?
     if result.text != "" {
         s.last_message_preview = .Some(preview_text(result.text))
     }
-    let status = if result.interrupted { "interrupted" } else if result.success { "completed" } else { "failed" }
     finish(mut db, j.record, move s, move history, status)?
+}
+
+/// Saves the end of a turn after [[save]] failed, on whatever became of the chat since. Says whether nothing is left to do.
+pub fn save_late(home: Home, j: Job, result: Finished) -> bool needs { Disk } {
+    let done: Option<bool> = try {
+        let row = {
+            let db = open_store(home.root)?
+            defer storage.SessionDb.close(move db)
+            db.session(j.record.session_id)?
+        }
+        // The chat is gone, or something else closed the turn.
+        let .Some(now) = row else { return true }
+        let .Some(history) = turn_history(now.data) else { return true }
+        if !history.active() || history.turns[history.turns.len()-1].id != j.id { return true }
+        let job = j.clone()
+        job.record = now.clone()
+        if (try save(home,job,result)).is_ok() { return true }
+        save(home,job,Finished { messages: [], text: "", success: false, interrupted: true })?
+        true
+    }
+    done ?? false
+}
+
+/// For a turn whose messages are gone: what the journal has of it, or at least the user's message.
+fn lost_messages(mut db: storage.SessionDb, thread: str, turn: protocol.Turn) -> Vec<inference.Message> needs { std.sys.Clock, std.sys.Fs } {
+    let items = journaled_items(mut db,thread,turn.id,WHOLE_TURN)
+    unfinished_messages(turn.id,if items.is_empty() { turn.items.clone() } else { items })
+}
+
+fn add_messages(mut data: storage.SessionData, messages: [inference.Message]) fails { protocol.Fault } {
+    for i in 0..messages.len {
+        data.messages.push(std.json.Value.parse(wire.encode<inference.Message>(messages[i])) catch { _ => fail busy() })
+    }
 }
 
 fn finish(

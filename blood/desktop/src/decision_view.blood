@@ -44,7 +44,7 @@ priv fn Decision.in_project(d: Decision, root: str) -> bool {
     root.ends_with("/") || root.ends_with(r"\") || path[root.len()..].starts_with("/") || path[root.len()..].starts_with(r"\")
 }
 
-priv fn Decision.sandboxed(d: Decision) -> bool { std.text.ascii_lower_str(d.risk).contains("sandbox") || std.text.ascii_lower_str(d.reason).contains("sandbox") }
+priv fn Decision.sandboxed(d: Decision) -> bool { !d.file && (std.text.ascii_lower_str(d.risk).contains("sandbox") || std.text.ascii_lower_str(d.reason).contains("sandbox")) }
 
 priv fn Decision.risky(d: Decision) -> bool { d.dangerous || std.text.ascii_lower_str(d.risk).contains("dangerous") || std.text.ascii_lower_str(d.reason).contains("dangerous") }
 

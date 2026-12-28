@@ -80,13 +80,14 @@ fn State.closed(mut s: State, reason: str) {
     s.chat_range.seeking = .None
     s.chrome.whole.round += 1
     s.chrome.whole.reading = false
-    s.effects.clear()
+    for e in move std.mem.take(mut s.effects) { if e.is_local() { s.effects.push(move e) } }
     s.starting = false
     s.clear_decisions()
     s.chrome.changes.clear()
     s.chrome.remembering = ""
     s.running = ""
     s.away.clear()
+    s.away_asks.clear()
     s.waiting = false
     s.loading = false
     s.answer.set("")
@@ -641,12 +642,13 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         return
     }
     if method == "cowork/workspace/fileChanged" { s.file_notice(p); return }
+    if method == "error" && string(p,"code") == "chats_repaired" { s.info = string(p,"message"); s.chrome.stays = s.info.clone(); return }
     if method == "cowork/log" { s.hear_log(string(p,"line")); return }
     if s.work_notice(method,p) { return }
     let thread = string(p,"threadId")
     if method is "turn/started" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].busy = method == "turn/started"; if s.chats[at].busy { s.raise_chat(at) } } }
     if s.helper_event(method,p) { return }
-    if s.away_event(method,thread) || thread != s.active || thread == "" { return }
+    if s.away_event(method,thread,p) || thread != s.active || thread == "" { return }
     let turn = string(p,"turnId")
     let item = string(p,"itemId")
     match method {

@@ -1,0 +1,82 @@
+/// A restore that the app or the computer didn't live to finish. Its folder says how far it came, so the project never
+/// stays half empty: before the saved files went in, the old ones go back; after that, the rest of the saved ones follow.
+/// The old files are in the safety checkpoint by then. Nothing that someone wrote in the meantime is overwritten.
+namespace harness
+
+/// The old files are on their way out, or back again after a failure.
+const RESTORE_MOVING: str = "moving"
+/// All old files are out, and the saved ones on their way in.
+const RESTORE_PLACING: str = "placing"
+/// Only the folder itself is left to remove.
+const RESTORE_DONE: str = "done"
+
+fn begin_restore(guard: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    std.sys.Fs.create_dir_mode(config.join(guard,RESTORE_MOVING),0o700) catch { _ => fail invalid("Unable to allocate the restore staging directory.") }
+}
+
+fn restore_step(guard: str, from: str, to: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    std.sys.Fs.rename(config.join(guard,from),config.join(guard,to)) catch { _ => fail invalid("Could not record how far the restore is.") }
+}
+
+@derive(Copy)
+priv enum RestoreEnd { Back, Forward, Tidy }
+
+/// How to end it. Nothing for a folder that isn't from here, or whose names somebody has used again.
+priv fn restore_end(cwd: str, guard: str) -> Option<RestoreEnd> needs { ManagementFiles } fails { protocol.Fault } {
+    let names = managed_names(cwd,guard,16)?
+    if names.any({ n => !(n is "before" | "after" | "moving" | "placing" | "done") }) { return .None }
+    if names.contains(RESTORE_DONE) { return .Some(.Tidy) }
+    let old = if names.contains("before") { managed_names(cwd,config.join(guard,"before"),MAX_BACKUP_ITEMS+16)? } else { [] }
+    let way: RestoreEnd = if names.contains(RESTORE_PLACING) { .Forward }
+        else if names.contains(RESTORE_MOVING) { .Back }
+        else if old.is_empty() { .Tidy }
+        else { return .None }
+    let coming = if way is .Forward { managed_names(cwd,config.join(guard,"after"),MAX_BACKUP_ITEMS+16)? } else if way is .Back { move old } else { [] }
+    for name in coming { if managed_stat(config.join(cwd,name))?.is_some() { return .None } }
+    .Some(way)
+}
+
+/// Ends every restore that was cut off in this project, and says what became of it. The caller has the lock of the project.
+fn finish_restores(cwd: str) -> str needs { ManagementFiles } fails { protocol.Fault } {
+    let news = ""
+    for name in managed_names(cwd,cwd,MAX_BACKUP_ITEMS+16)? {
+        if !backup_recovery(name) { continue }
+        let guard = config.join(cwd,name)
+        managed_path(cwd,guard)?
+        let .Some(way) = restore_end(cwd,guard)? else { continue }
+        match way {
+            .Back => {
+                let from = config.join(guard,"before")
+                for entry in managed_names(cwd,from,MAX_BACKUP_ITEMS+16)? { restore_swap(from,cwd,entry)? }
+                news = "Restoring a backup of ${cwd} was cut off. Your files are back as they were before it."
+            }
+            .Forward => {
+                let from = config.join(guard,"after")
+                for entry in managed_names(cwd,from,MAX_BACKUP_ITEMS+16)? { restore_swap(from,cwd,entry)? }
+                news = "Restoring a backup of ${cwd} was cut off, and is finished now. The files from before it are the newest checkpoint."
+            }
+            .Tidy => {}
+        }
+        if !(way is .Tidy) {
+            // From here on the folder has nothing that anyone needs.
+            restore_step(guard,if way is .Back { RESTORE_MOVING } else { RESTORE_PLACING },RESTORE_DONE)?
+        }
+        let _ = remove_stage(guard)
+    }
+    news
+}
+
+/// The same at launch. Without the lock, or when something is in the way, the project stays as it is.
+pub fn finish_cut_off_restores(home: Home) -> str needs { Disk, tool_files.FileSys } {
+    provide { tool_core.NoHost } {
+        // A folder that can't have backups has no restore either. Most others have none, and need no lock.
+        let .Ok((_,locks)) = try backup_locations(home) else { return "" }
+        let .Ok(names) = try managed_names(home.cwd,home.cwd,MAX_BACKUP_ITEMS+16) else { return "" }
+        if !names.any({ n => backup_recovery(n) }) { return "" }
+        try {
+            let lock = config.FileLock.acquire(home.cwd,locks,config.FileLockOptions {}) catch { _ => fail busy() }
+            defer config.FileLock.release(move lock)
+            finish_restores(home.cwd)?
+        } catch { protocol.Fault { message, .. } => "Restoring a backup of ${home.cwd} was cut off, and could not be finished: $message" }
+    }
+}

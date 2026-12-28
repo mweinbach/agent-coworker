@@ -254,7 +254,8 @@ priv fn State.owns_backup(s: State, p: Pending) -> bool {
     s.backups.request is .Some(q) && q.token == p.value && p.method == q.op.method()
 }
 
-fn State.backup_failed(mut s: State, p: Pending) {
+/// `said` is the server's reason when it refused. Then nothing changed, and the list stays.
+fn State.backup_failed(mut s: State, p: Pending, said: str = "") {
     if !s.owns_backup(p) { return }
     if p.method == BACKUP_SETTINGS || p.method == BACKUP_DEFAULT {
         s.backups.config_token = ""
@@ -266,6 +267,14 @@ fn State.backup_failed(mut s: State, p: Pending) {
     let .Some(q) = std.mem.take(mut s.backups.request) else { return }
     s.backups.review = .None
     s.backups.delta = .None
+    // A refusal that names a path stays out of the page.
+    if said != "" && !said.contains("/") && !said.contains("\\") && q.op != .List {
+        let what = match q.op {
+            .Save => "save a checkpoint", .Delta => "read the changes", .Restore => "restore the project", _ => "delete it"
+        }
+        s.backups.problem = "Couldn’t $what. ${shorten(said,300)}"
+        return
+    }
     s.backups.problem = match q.op {
         .List => "Couldn’t verify backup history for this folder. Refresh to try again."
         .Delta => "Couldn’t verify the changes for this checkpoint. Refresh and select it again."

@@ -1,0 +1,188 @@
+/// The chats that the search and the sidebar know besides the page of the list that is loaded.
+///
+/// The server lists the chats of the open folder only, a page at a time. The rest of that list is read in the
+/// background. The chats of other folders come from [[Chrome.elsewhere]], and a file of the desktop home keeps those
+/// from one launch to the next. Messages are never in it, only what a row of the list shows.
+namespace desktop
+
+const KNOWN_BASENAME: str = "known-chats.json"
+const KNOWN_FORMAT: str = "chats-1"
+/// The newest chats of a folder that stay known while another one is open.
+const MOST_KNOWN: u64 = 1000
+const MAX_KNOWN: u64 = 16_777_216
+
+priv const WHOLE: str = "whole-list "
+/// More chats than this in one folder are not searched.
+priv const MOST_SEARCHED: u64 = 10_000
+
+/// The whole list of the open folder. It stays empty when one page has it all.
+struct WholeList {
+    chats: Vec<Chat> = [],
+    /// Rows of the list that is on its way, and its number. Answers to an older one do not count.
+    coming: Vec<Chat> = [],
+    round: u64 = 0,
+    reading: bool = false,
+}
+
+fn is_whole_rpc(p: Pending) -> bool { p.value.starts_with(WHOLE) }
+
+/// Another folder is open now, or the connection is gone.
+fn State.forget_whole(mut s: State) { s.chrome.whole = WholeList { round: s.chrome.whole.round+1 } }
+
+/// Reads the whole list, unless the page that is loaded has all of it.
+fn State.read_whole(mut s: State) {
+    if s.link != .Open || s.chrome.whole.reading { return }
+    if s.chat_range.start == 0 && s.chat_range.after >= s.chat_range.total { s.chrome.whole.chats.clear(); return }
+    s.chrome.whole.round += 1
+    s.chrome.whole.coming.clear()
+    s.chrome.whole.reading = s.read_whole_from(0)
+}
+
+priv fn State.read_whole_from(mut s: State, offset: u64) -> bool {
+    // It isn't worth a word when there are too many requests. The next look at the list tries again.
+    if s.pending.len() >= 32 { return false }
+    s.issue("thread/list",loose.object([("limit",number(HISTORY_PAGE)),("offset",number(offset))]),"","$WHOLE${s.chrome.whole.round} $offset")
+}
+
+fn State.whole_reply(mut s: State, p: Pending, v: std.json.Value) {
+    let .Ok(part) = try p.value[WHOLE.len()..].split_once(" ") else { return }
+    if part.before != "${s.chrome.whole.round}" { return }
+    s.chrome.whole.reading = false
+    let .Some(.List { items }) = v.get_view("threads") else { return }
+    let n = std.num.min(items.len(),HISTORY_PAGE)
+    for i in 0..n { if parse_chat(items[i]) is .Some(c) { s.chrome.whole.coming.push(c.clone()) } }
+    let next = (std.num.parse_u64(part.after) ?? 0)+n
+    if n > 0 && next < std.num.min(loose.count_at(v,"total") ?? next,MOST_SEARCHED) {
+        s.chrome.whole.reading = s.read_whole_from(next)
+        if s.chrome.whole.reading { return }
+    }
+    // The list may shift between two of its pages, so a chat can come twice.
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    let rows: Vec<Chat> = []
+    for c in std.mem.take(mut s.chrome.whole.coming) {
+        if !seen.contains(c.id) { seen.insert(c.id.clone(),true); rows.push(c.clone()) }
+    }
+    s.chrome.whole.chats = move rows
+    s.keep_apart(s.chrome.whole.chats.clone())
+    s.keep_changes()
+    s.effects.push(.KeepChats)
+}
+
+/// Pinned chats and the open one stay in the list when the page that is loaded doesn't have them.
+fn State.keep_apart(mut s: State, others: Vec<Chat>) {
+    if s.chat_range.start == 0 && s.chat_range.after >= s.chat_range.total { return }
+    for c in others {
+        if (c.pinned || c.id == s.active) && s.chat_at(c.id).is_none() { s.chats.push(c.clone()) }
+    }
+}
+
+/// Every chat of the open folder that is known, the loaded ones first.
+fn State.chats_here(s: State) -> Vec<Chat> {
+    let out = s.chats.clone()
+    if s.chrome.whole.chats.is_empty() { return out }
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    for c in out { seen.insert(c.id.clone(),true) }
+    for c in s.chrome.whole.chats { if !seen.contains(c.id) { out.push(c.clone()) } }
+    out
+}
+
+/// Opens a chat that may be on another page of the list, or in another folder.
+fn State.open_known(mut s: State, path: str, id: str) {
+    let here = if s.one_off { "" } else { s.root.clone() }
+    if s.choosing_first_project || path != here {
+        if path == "" {
+            // The folder of these chats is found first.
+            s.request_quick_chat(false)
+            if s.effects.any({ e => e is .QuickHome }) { s.chrome.then_chat = id.clone() }
+            return
+        }
+        s.change_project(path,false)
+        if s.root != path { return }
+    }
+    if s.chat_at(id).is_none() && s.chrome.whole.chats.find({ c => c.id == id }) is .Some(c) { s.chats.push(c.clone()) }
+    s.select(id)
+}
+
+fn State.forget_chat(mut s: State, id: str) { s.chrome.whole.chats.retain({ c => c.id != id }) }
+
+/// The chats of folders that left the sidebar aren't kept.
+fn State.prune_known(mut s: State) {
+    for path in s.chrome.elsewhere.keys_cloned() {
+        if path != "" && !s.projects.contains(path) { let _ = s.chrome.elsewhere.remove(path) }
+    }
+}
+
+priv fn known_row(c: Chat) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id",loose.text(c.id))
+    o.push("title",loose.text(c.title))
+    if c.preview != "" { o.push("preview",loose.text(shorten(c.preview,160))) }
+    o.push("model",loose.text(c.model))
+    o.push("provider",loose.text(c.provider))
+    o.push("updated",number(c.updated))
+    if c.pinned { o.push("pinned",loose.flag(true)) }
+    if c.archived { o.push("archived",loose.flag(true)) }
+    if c.unread { o.push("unread",loose.flag(true)) }
+    o.finish()
+}
+
+priv fn read_known_row(v: std.json.Value) -> Option<Chat> {
+    let id = string(v,"id")
+    if id == "" || id.len() > 1024 { return .None }
+    .Some(Chat {
+        id, title: shorten(string(v,"title"),320), preview: shorten(string(v,"preview"),512), model: shorten(string(v,"model"),200),
+        provider: shorten(string(v,"provider"),128), updated: loose.count_at(v,"updated") ?? 0, pinned: get(v,"pinned").as_bool() ?? false,
+        archived: get(v,"archived").as_bool() ?? false, unread: get(v,"unread").as_bool() ?? false,
+    })
+}
+
+fn State.known_body(s: State) -> str {
+    let folders: Vec<std.json.Value> = []
+    if s.persist_projects {
+        let here = if s.one_off { "" } else { s.root.clone() }
+        let open = s.root != "" && !s.choosing_first_project
+        if open && (here == "" || s.projects.contains(here)) { folders.push(known_folder(here,s.chats_here())) }
+        for path in s.chrome.elsewhere.keys_cloned() {
+            if (open && path == here) || (path != "" && !s.projects.contains(path)) { continue }
+            folders.push(known_folder(path,s.chrome.elsewhere.get_cloned(path) ?? []))
+        }
+    }
+    loose.object([("format",loose.text(KNOWN_FORMAT)),("folders",loose.list(folders))]).encode()
+}
+
+priv fn known_folder(path: str, chats: Vec<Chat>) -> std.json.Value {
+    let rows: Vec<std.json.Value> = [known_row(chats[i]) for i in 0..std.num.min(chats.len(),MOST_KNOWN)]
+    loose.object([("path",loose.text(path)),("chats",loose.list(rows))])
+}
+
+fn State.read_known(mut s: State, body: str) {
+    let .Ok(data) = try std.json.Value.parse(body) else { return }
+    if string(data,"format") != KNOWN_FORMAT || !s.persist_projects { return }
+    let .Some(.List { items }) = data.get_view("folders") else { return }
+    for i in 0..std.num.min(items.len(),MAX_PROJECTS+1) {
+        let path = string(items[i],"path")
+        if path != "" && !s.projects.contains(path) { continue }
+        let .Some(.List { items: rows }) = items[i].get_view("chats") else { continue }
+        let chats: Vec<Chat> = []
+        for j in 0..std.num.min(rows.len(),MOST_KNOWN) { if read_known_row(rows[j]) is .Some(c) { chats.push(c.clone()) } }
+        if !chats.is_empty() { s.chrome.elsewhere.insert(path,move chats) }
+    }
+}
+
+fn State.restore_known(mut s: State) needs { std.sys.Fs } {
+    if s.home == "" { return }
+    let body: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(s.home,KNOWN_BASENAME),MAX_KNOWN)?
+        std.text.from_utf8_slice(bytes.view_of())?
+    }
+    if body is .Some(text) { s.read_known(text) }
+}
+
+/// Nothing is lost when it can't be written, since the server has the chats.
+fn State.store_known(mut s: State) needs { std.sys.Fs } {
+    if s.home == "" || s.chrome.window != 0 { return }
+    let body = s.known_body()
+    let mark = std.hash.fnv1a_from(std.hash.FNV_BASIS,std.bytes.of_str(body).view_of())
+    if mark == s.chrome.known_mark || body.len() > MAX_KNOWN { return }
+    if (try std.sys.Fs.write_atomic(std.path.join(s.home,KNOWN_BASENAME),std.bytes.of_str(body).view_of())).is_ok() { s.chrome.known_mark = mark }
+}

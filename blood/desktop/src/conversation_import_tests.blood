@@ -126,8 +126,9 @@ test "conversation import excludes prior imports, checks each chosen folder and 
     assert loose.count_at(listing,"offset") == .Some(0)
     s.receive(client.answer(.Text("desktop-${s.serial}"),import_data(r#"{"threads":[{"id":"import-new","title":"Mock launch notes"}]}"#)))
     assert s.chats.len() == 1 && s.chats[0].id == "import-new"
+    let sent = s.effects.len()
     s.act(.ConversationImport(.Import))
-    assert s.effects.len() == 5
+    assert s.effects.len() == sent
 }
 
 priv fn last_import_at(s: State, idx: u64) -> std.json.Value {

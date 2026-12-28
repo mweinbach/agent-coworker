@@ -221,9 +221,9 @@ fn helpers_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     section_header(mut v,p,"limits","Multi-agent limits","Applies to every workflow run in this workspace.",0.0) { mut v => nothing(mut v) }
     setting(mut v,p,"limit",Setting { title: "Concurrent workflow agents", first: true, wide: 260.0, about: "How many child agents one workflow run may have in flight (1–16). Lower this for local models to avoid exhausting request pools." }) { mut v =>
         v.row("controls",ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            press(mut v,p,"less","","-",.Soft,open && limit > 1,.Set(.Agents(.Limit(limit-std.num.min(limit,1)))),.Small)
-            form_field(s,mut v,p,"concurrent","Concurrent workflow agents",68.0)
-            press(mut v,p,"more","","+",.Soft,open && limit < 16,.Set(.Agents(.Limit(limit+1))),.Small)
+            glyph_if(mut v,p,open && limit > 1,"less","minus","One fewer",.Set(.Agents(.Limit(limit-std.num.min(limit,1)))))
+            form_field(s,mut v,p,"concurrent","Limit",68.0)
+            glyph_if(mut v,p,open && limit < 16,"more","plus","One more",.Set(.Agents(.Limit(limit+1))))
             press(mut v,p,"apply","","Apply",.Soft,open && s.pages.changed("concurrent"),.Set(.Agents(.ApplyLimit)),.Small)
         }
     }

@@ -267,16 +267,18 @@ priv fn without_plain_tags(text: str) -> str {
 
 /// Makes links of web addresses that stand in a text as they are.
 priv fn with_addresses(move spans: Vec<Span>) -> Vec<Span> {
-    if !spans.any({ s => s.link == "" && !s.code && !s.math && s.text.contains("https://") }) { return spans }
+    if !spans.any({ s => s.link == "" && !s.code && !s.math && next_web(s.text,0) < s.text.len() }) { return spans }
     let out: Vec<Span> = []
     for s in spans {
         if s.link != "" || s.code || s.math { out.push(s.clone()); continue }
         let from: u64 = 0
         let at: u64 = 0
-        while (try s.text.find_from("https://",at)) is .Ok(start) {
+        while true {
+            let start = next_web(s.text,at)
+            if start >= s.text.len() { break }
             let end = address_end(s.text,start)
             at = end
-            if start > 0 && is_ascii_word(s.text.byte(start-1)) || !safe_link(s.text[start..end]) { at = std.num.max(end,start+8); continue }
+            if start > 0 && is_ascii_word(s.text.byte(start-1)) || !safe_link(s.text[start..end]) { at = std.num.max(end,start+7); continue }
             if start > from { let part = s.clone(); part.text = s.text[from..start].clone(); out.push(move part) }
             let link = s.clone()
             link.text = s.text[start..end].clone()
@@ -287,6 +289,12 @@ priv fn with_addresses(move spans: Vec<Span>) -> Vec<Span> {
         if from < s.text.len() { let part = s.clone(); part.text = s.text[from..].clone(); out.push(move part) }
     }
     out
+}
+
+/// Where the next web address begins, or the end of the text.
+priv fn next_web(text: str, from: u64) -> u64 {
+    if from >= text.len() { return text.len() }
+    std.num.min(text.find_from("https://",from) ?? text.len(),text.find_from("http://",from) ?? text.len())
 }
 
 /// Where a web address ends. The full stop of a sentence and the bracket around an address are no part of it.

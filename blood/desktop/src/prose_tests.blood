@@ -91,7 +91,8 @@ priv fn links(text: str) -> Vec<str> { [s.text.clone() for s in rich_text(text)[
 
 test "a web address in a text is a link, without the signs around it" {
     assert links("See https://a.example/x_y_z. Then (https://b.example/w_(c)), 见https://c.example/d，好") == ["https://a.example/x_y_z","https://b.example/w_(c)","https://c.example/d"]
-    assert links("`https://a.example` http://b.example https://name@c.example").is_empty()
+    assert links("`https://a.example` xhttp://b.example https://name@c.example http:// http").is_empty()
+    assert links("http://b.example, https://a.example and http://c.example/d.") == ["http://b.example","https://a.example","http://c.example/d"]
     assert links("https://medium.com/@name/post") == ["https://medium.com/@name/post"]
     let cell = rich_text("| a |\n| --- |\n| https://a.example |")[0].cells[1][0].clone()
     assert cell.len() == 1 && cell[0].link == "https://a.example"

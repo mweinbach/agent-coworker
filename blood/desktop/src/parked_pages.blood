@@ -6,7 +6,7 @@ struct WordParked { doc: WordDoc, file: WordFiles, todo: Vec<WordAction> }
 
 /// Whether a file is on its way to the disk. Its tab stays until that is over.
 fn State.is_saving(s: State) -> bool {
-    s.slides.file.saving.is_some() || s.word.file.saving.is_some() || s.word.retry.is_some() || (s.pdf_open() && s.pdf.doc[0].is_saving)
+    s.slides.file.saving.is_some() || s.word.file.saving.is_some() || s.word.retry.is_some() || s.saves_text() || (s.pdf_open() && s.pdf.doc[0].is_saving)
 }
 
 /// Puts the pages of the open file aside, or closes them. False if nothing is kept.
@@ -92,9 +92,10 @@ fn State.shows_same_pages(mut s: State, path: str, bytes: [u8]) -> bool {
 fn State.stop_reloading(mut s: State) {
     s.word.file.is_reloading = false
     if s.pdf_open() { s.pdf.doc[0].is_reloading = false }
+    if !s.preview.editing.is_empty() { s.preview.editing[0].is_reloading = false }
 }
 
 /// The message that saves the open file.
 fn State.save_message(s: State) -> Msg {
-    if s.pdf_open() { .Pdf(.Save { overwrites: false }) } else if s.word_open() { .Word(.File(.Save)) } else { .SaveCopy }
+    if s.pdf_open() { .Pdf(.Save { overwrites: false }) } else if s.word_open() { .Word(.File(.Save)) } else if !s.preview.editing.is_empty() { .Edit(.Save { overwrites: false }) } else { .SaveCopy }
 }

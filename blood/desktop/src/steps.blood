@@ -71,6 +71,9 @@ fn step_kind(tool: str) -> StepKind {
         "spawnagent" | "spawn_agent" => return .Subagent
         "waitforagent" | "wait_for_agent" => return .WaitAgent
         "askuserquestion" | "ask_user_question" | "ask_user" | "request_user_input" => return .Ask
+        "office_to_pdf" => return .Create
+        "pdf_text" | "pdf_render" | "pdf_find" | "doc_render" | "sheet_render" | "slides_render" => return .Read
+        "read_thread" => return .Other
         "toolsearch" | "tool_search" | "codemode" | "code_mode" => return .Other
         _ => {}
     }
@@ -233,7 +236,7 @@ priv fn script_in(input: std.json.Value) -> str { pick(input,["code","source"]) 
 
 priv fn step_object(kind: StepKind, tool: str, input: std.json.Value) -> str {
     match kind {
-        .Read | .Edit | .Create => base_name(step_path(input))
+        .Read | .Create | .Edit => base_name(step_path(input))
         .Command => {
             let about = first_line(pick(input,["description"]))
             if about != "" { return about }
@@ -278,7 +281,7 @@ priv fn subject(tool: str, input: std.json.Value) -> str {
         _ => {}
     }
     if shows_html(tool) { return pick(input,["title","path"]) }
-    pick(input,["path","file_path","url","query","command","question"])
+    pick(input,["path","file_path","file","url","query","command","question"])
 }
 
 fn Step.verb(s: Step) -> str {

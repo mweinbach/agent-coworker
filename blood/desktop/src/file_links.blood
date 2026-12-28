@@ -1,0 +1,102 @@
+/// The files of the project that an answer points at, in the ways that models write them.
+namespace desktop
+
+/// The path in the address of a link, or nothing if it isn't one of a file that the app can show. It can have `%20` for a space, start with
+/// `file://`, and end with a line. A whole path opens only below the project, which [[State.open_file]] checks.
+fn linked_file(address: str) -> str {
+    let path = address.clone()
+    if path.starts_with("file://") { path = path[7..].clone() }
+    if (try path.find("#")) is .Ok(at) { path = path[..at].clone() }
+    let plain = ""
+    if path.contains("%") {
+        if (try std.url.decode_component(path,mut plain)).is_err() { return "" }
+        path = plain
+    }
+    path = without_line(path)
+    if path.starts_with("./") { path = path[2..].clone() }
+    if project_attachment(path) { return path }
+    if path.len() > 2048 || path.contains("://") || path.contains("\u{0}") || path.contains("\n") || !std.path.is_abs(path) || format(path) is .Unknown { return "" }
+    path
+}
+
+/// A path without the line and the column that can follow it, as in `src/a.rs:12:3`.
+fn without_line(written: str) -> str {
+    let path = written.clone()
+    for _ in 0..2 {
+        let .Ok(parts) = try path.rsplit_once(":") else { break }
+        if !all_digits(parts.after) { break }
+        path = parts.before.clone()
+    }
+    path
+}
+
+/// Whether a path in backticks that has spaces is still sure to be one, as `Heat pump report.docx` is and `open report.docx` isn't.
+fn is_spaced_file(path: str) -> bool {
+    if !is_office_file(path) || path.contains("  ") || path.contains(" -") || path.contains("\n") || path.contains("\t") { return false }
+    let first = path.byte(0)
+    first >= 'A' && first <= 'Z' || first >= '0' && first <= '9' || first >= 0x80 || path[..path.find(" ") ?? 0].contains("/")
+}
+
+fn is_office_file(path: str) -> bool { file_extension(path) is "docx" | "xlsx" | "xlsm" | "pptx" | "pdf" | "csv" }
+
+/// Markdown takes no address with spaces, so `[Report](Heat pump report.docx)` would show as it is written. This puts `<` and `>` around such addresses.
+fn with_spaced_links(text: str) -> str {
+    if !text.contains("](") { return text.clone() }
+    let out = ""
+    let fence = ""
+    let next: u64 = 0
+    while next < text.len() {
+        let end = (text.find_from("\n",next) ?? text.len()-1)+1
+        let part = text[next..end]
+        next = end
+        let line = part.trim_start()
+        let mark = if line.starts_with("```") { "```" } else if line.starts_with("~~~") { "~~~" } else { "" }
+        if mark != "" && (fence == "" || fence == mark) {
+            fence = if fence == "" { mark.clone() } else { "" }
+            out.push(part)
+        } else if fence != "" || !part.contains("](") { out.push(part) } else { out.push(spaced_in_line(part)) }
+    }
+    out
+}
+
+priv fn spaced_in_line(line: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while (try line.find_from("](",from)) is .Ok(at) {
+        let start = at+2
+        out.push(line[from..start])
+        from = start
+        // Inside of code, the text stays.
+        if has_open_code(line[..at]) { continue }
+        let end = start
+        // The name itself can have parentheses, as in "Report (2).docx".
+        while (try line.find_from(")",end)) is .Ok(close) {
+            let address = line[start..close].clone()
+            if address.contains(" ") && !address.contains("](") && !address.contains("<") && !address.contains("\"") && closes_all(address) && file_extension(address) != ""
+                && linked_file(address) != "" {
+                out.push("<$address>")
+                from = close
+                break
+            }
+            end = close+1
+        }
+    }
+    out.push(line[from..])
+    out
+}
+
+/// Whether each parenthesis in a name has its other half, which `Report (2` lacks.
+priv fn closes_all(name: str) -> bool {
+    let open: i64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '(' { open += 1 } else if name.byte(i) == ')' { open -= 1 }
+        if open < 0 { return false }
+    }
+    open == 0
+}
+
+priv fn has_open_code(text: str) -> bool {
+    let open = false
+    for i in 0..text.len() { if text.byte(i) == '`' { open = !open } }
+    open
+}

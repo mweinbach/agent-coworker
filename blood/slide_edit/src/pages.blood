@@ -253,15 +253,17 @@ fn new_slide(layout: office_files.Xml) -> office_files.Xml fails { office_files.
     x
 }
 
-/// Gives a new slide the placeholders of its layout, and the footers that the slide before it shows.
+/// Gives a new slide the placeholders of its layout, and the footers that the slide before it shows. What that one lacks, as a title slide often has no number, comes from the slide after it.
 fn Editor.fill_slide(mut ed: Editor, part: str, layout: u64, position: u64) fails { office_files.Error } {
-    let shown: Vec<Holder> = []
-    let before: u64 = 0
-    if position > 0 {
+    let shown: Vec<(u64, Holder)> = []
+    // From 1, as the slide before the first one has no index.
+    for number in [position, position + 1] {
+        if number == 0 { continue }
         let name = ""
-        if ed.slides is .Some(all) { if position <= all.len() { name = all[position - 1].part.clone() } }
-        before = ed.tree_at(name) catch { office_files.Error { .. } => layout }
-        if before != layout { shown = footers_of(ed.deck.package.trees[before]) }
+        if ed.slides is .Some(all) { if number <= all.len() { name = all[number - 1].part.clone() } }
+        if name.is_empty() { continue }
+        let tree = ed.tree_at(name) catch { office_files.Error { .. } => layout }
+        if tree != layout { for old in footers_of(ed.deck.package.trees[tree]) { shown.push((tree, old.clone())) } }
     }
     let next: u64 = 2
     for e in top_shapes(ed.deck.package.trees[layout]) {
@@ -272,9 +274,9 @@ fn Editor.fill_slide(mut ed: Editor, part: str, layout: u64, position: u64) fail
             next += 1
             continue
         }
-        for old in shown {
+        for (tree, old) in shown {
             if old.own.kind != own.kind { continue }
-            let _ = ed.footer_shape(part, slide_files.Place { tree: layout, id: e }, slide_files.Place { tree: before, id: old.node }, next)?
+            let _ = ed.footer_shape(part, slide_files.Place { tree: layout, id: e }, slide_files.Place { tree, id: old.node }, next)?
             next += 1
             break
         }

@@ -155,6 +155,11 @@ test "every format becomes a PDF" {
         }
         let file = document(chapters(3))?
         assert to_pdf(mut fonts, file, "a.docx", "3,1", quiet())?.page_count == 2
+        // A PDF has the title of its document.
+        let titled = create(mut fonts, doc_edit.NewDocument { markdown: .Some("Text"), title: .Some("Yearly plan") }, doc_edit.EditOptions {}, quiet())?.bytes
+        for (from, title) in [(titled, "Yearly plan"), (file.clone(), "a")] {
+            assert title_for_pdf(open(from)?.docx, "a.docx") == title
+        }
         assert message_of(try to_pdf(mut fonts, file, "a.docx", "99", quiet())).starts_with("'pages' is not valid: page_out_of_range: ")
         assert message_of(try to_pdf(mut fonts, file, "a.docx", "x", quiet())).starts_with("'pages' is not valid: invalid_argument: ")
     }

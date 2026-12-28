@@ -203,6 +203,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     home.local_tools = args.local_tools
     home.workflows = config.env_flag(env, "COWORK_ENABLE_WORKFLOWS") ?? true
     home.user_env = user_env
+    home.search_keys = search_keys(env)
     home.memory = args.memory
     let compact_at = std.num.parse_u64((env.get("COWORK_COMPACTION_THRESHOLD_TOKENS") ?? "").trim()) ?? 0
     if compact_at >= 8192 { home.compaction_threshold = .Some(compact_at) }

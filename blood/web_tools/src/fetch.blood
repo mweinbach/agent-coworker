@@ -17,7 +17,11 @@ fn fetch(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output needs
             }
             .Text { html } => {
                 let text = std.text.from_utf8_lossy(response.bytes)
-                let rendered = if html { markdown(text, limit) } else { text }
+                let rendered = if html { page_text(text, .Some(url.clone()), limit) } else { text }
+                if html {
+                    let title = title_of(text)
+                    if title != "" && !rendered.starts_with("# $title\n") { rendered = "Page title: $title\n\n$rendered" }
+                }
                 interrupted("webFetch")?
                 return .Text(framed(url.text, rendered, limit))
             }

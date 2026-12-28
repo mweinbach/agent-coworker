@@ -164,10 +164,10 @@ pub fn model_title(home: Home, n: Naming) -> Option<Named> needs { Services } {
     let model = specs.get(n.provider)?.title_model.clone()?
     let .Ok(auth) = try access(home,n.provider) else { return .None }
     defer auth.wipe()
-    asked_title(specs,auth,n,model)
+    asked_title(home.proxies(),specs,auth,n,model)
 }
 
-priv fn asked_title(specs: config_core.ProviderSpecs, auth: Access, n: Naming, model: str) -> Option<Named> needs { Services } {
+priv fn asked_title(proxies: model_http.ProxySettings, specs: config_core.ProviderSpecs, auth: Access, n: Naming, model: str) -> Option<Named> needs { Services } {
     let spec = specs.get(n.provider)?
     let found: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.bundled()
     let catalog = found?
@@ -180,7 +180,7 @@ priv fn asked_title(specs: config_core.ProviderSpecs, auth: Access, n: Naming, m
     let aws = auth.aws.clone()
     defer aws.wipe()
     let answer = provide { Silent,agent_program.NoHostTools,agent_program.NoRunningTurn,providers.NoCodexServers } {
-        try providers.step(spec,request,catalog,model_http.ProxySettings.none(),mut aws,auth.programs)
+        try providers.step(spec,request,catalog,proxies,mut aws,auth.programs)
     }
     let .Ok(step) = answer else { return .None }
     let said: Vec<str> = []

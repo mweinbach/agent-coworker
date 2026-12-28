@@ -111,6 +111,24 @@ fn Access.wipe(mut a: Access) {
     a.aws.wipe()
 }
 
+priv fn uses_computer_aws(c: config.StoredConnection) -> bool { c.method_id is .Some("aws_default" | "aws_profile") }
+
+/// Whether the user chose one of the ways to sign in to Bedrock.
+pub fn has_bedrock_login(saved: config.ConnectionStore) -> bool {
+    let .Some(c) = saved.services.get_view(protocol.ProviderId.Bedrock.text()) else { return false }
+    c.mode == .ApiKey || c.method_id is .Some("api_key" | "aws_keys") || uses_computer_aws(c)
+}
+
+/// What Bedrock signs in with. The computer's own AWS sign-in only counts for a user who chose it or one of its profiles.
+/// Otherwise nothing but the saved keys does.
+pub fn bedrock_login(p: Profile, saved: config.ConnectionStore) -> providers.AwsLogin {
+    let of_computer = if saved.services.get_view(protocol.ProviderId.Bedrock.text()) is .Some(c) { uses_computer_aws(c) } else { false }
+    let aws = if of_computer { p.aws.clone() } else { providers.AwsLogin {} }
+    if !of_computer { aws.env.insert("AWS_EC2_METADATA_DISABLED","true") }
+    aws.use_saved(saved)
+    aws
+}
+
 fn access(home: Home, id: protocol.ProviderId) -> Access needs { Disk } fails { protocol.Fault } {
     if transport(home,id)? is .Some(url) {
         let local = Access { url: .Some(url.clone()), key: .Some("offline-loopback") }
@@ -146,18 +164,13 @@ fn access(home: Home, id: protocol.ProviderId) -> Access needs { Disk } fails { 
         if connection.service != id { fail invalid("Invalid saved connection.") }
     }
     if id is .Bedrock {
-        let aws = providers.AwsLogin {}
-        aws.env.insert("AWS_EC2_METADATA_DISABLED","true")
         let .Some(c) = saved.services.get_view(id.text()) else { fail invalid("Configure Bedrock credentials in this profile first.") }
-        if !(c.method_id is .Some("api_key") | .Some("aws_keys")) {
-            fail invalid("Bedrock requires a saved API key or access keys in this profile.")
-        }
+        if !has_bedrock_login(saved) { fail invalid("Choose how to sign in to Bedrock in Settings under Models first.") }
         if c.values is .Some(values) {
             for value in values.values_view() { sign_in.check_key(value) catch { _ => fail invalid("Invalid provider configuration.") } }
         }
         if c.api_key is .Some(key) { sign_in.check_key(key) catch { _ => fail invalid("Invalid provider configuration.") } }
-        aws.use_saved(saved)
-        return Access { aws }
+        return Access { aws: bedrock_login(p,saved) }
     }
     let key = saved.api_key(id)
     if key is .Some(k) { sign_in.check_key(k) catch { _ => fail invalid("Invalid API key. For a subscription use the Claude Code sign-in.") } }

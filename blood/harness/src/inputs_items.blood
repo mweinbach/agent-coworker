@@ -76,6 +76,14 @@ pub fn user_item(p: protocol.TurnStartParams, user: inference.Message, turn_id: 
     else { accepted_item(user,turn_id,p.client_message_id,.None,[]) }
 }
 
+/// The same item with other words, as for a command whose prompt nobody typed.
+fn shown_as(item: protocol.TurnItem, display: Option<str>) -> protocol.TurnItem {
+    let .Some(text) = display else { return item.clone() }
+    let .UserMessage { id, client_message_id, steer_request_id, annotations, .. } = item else { return item.clone() }
+    .UserMessage { id: id.clone(), content: [protocol.TextPart { text: text.clone() }], client_message_id: client_message_id.clone(),
+        steer_request_id: steer_request_id.clone(), annotations: annotations.clone() }
+}
+
 pub fn steer_item(p: protocol.TurnSteerParams, user: inference.Message, turn_id: str, request_id: str) -> protocol.TurnItem {
     if p.references is .Some(refs) { accepted_item(user,turn_id,p.client_message_id,.Some(request_id.clone()),refs) }
     else { accepted_item(user,turn_id,p.client_message_id,.Some(request_id.clone()),[]) }

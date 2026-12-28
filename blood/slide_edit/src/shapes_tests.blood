@@ -200,3 +200,9 @@ test "a picture for a placeholder has a number of its own" {
     let tree = ed.deck.package.open_xml(part)?
     for own in list_shapes(ed.deck.package.trees[tree]) { assert ids.insert(own.id.clone()) && !own.id.contains("#") }
 }
+
+test "a picture that would lose much of itself in a placeholder shows whole" {
+    assert covered_share(PixelSize { w: 300.0, h: 100.0 }, drawing.Rect.new(0.0, 0.0, 100.0, 100.0)) < 0.34
+    let ed = build("[{ 'layout': 'picture', 'title': 'Site', 'picture': 'photo.png' }, { 'layout': 'picture', 'title': 'Site', 'picture': 'photo.png', 'fit': 'cover' }]")?
+    assert !xml_at(mut ed, 1)?.contains("<a:srcRect l=") && xml_at(mut ed, 2)?.contains("<a:srcRect l=")
+}

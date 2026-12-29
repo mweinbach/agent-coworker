@@ -220,7 +220,7 @@ fn Book.labels(mut d: Book, op: str, a: std.json.Value) -> std.json.Value fails 
             let n = d.page(line)?
             if sorted.contains(n) { fail tool_core.error("Duplicate label range.") }
             let style = option(line, "style", "D")
-            let start = integer(line, "first", integer(line, "start_num", 1))
+            let start = integer(line, "first", 1)
             let _ = label_number(start, style)?
             let prefix = string(line, "prefix")
             if prefix.len() > 800 { fail tool_core.error(TOO_BIG) }

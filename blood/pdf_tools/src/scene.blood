@@ -496,9 +496,3 @@ pub fn text_from_bytes(bytes: [u8]) -> str needs { tool_core.Host } fails { tool
     }
     out
 }
-
-pub fn document_text(ctx: tool_core.Context, file: str) -> str needs {
-    std.sys.Fs, tool_core.Host, tool_files.FileSys
-} fails { tool_core.Error } {
-    text_from_bytes(tool_files.read_bytes(ctx, file, INPUT_LIMIT)?)?
-}

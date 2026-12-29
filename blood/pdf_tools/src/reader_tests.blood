@@ -150,8 +150,7 @@ test "redaction leaves nothing of what it can't read" {
     provide { tool_core.NoHost } {
         for broken in ["BT /F1 12 Tf 10 50 Td (private) Tj (private", "BT <02fG> Tj (private) Tj ET", "BI /W 4 /H 1 /CS /G /BPC 8 ID private", "BI /W 999999999999 ID private"] {
             let d = open_pdf(rust_report("$broken\n", "", "0 0 200 100"))?
-            if (try d.redact("apply", example_args(r#"{"areas":[{"page":1,"rect":[0,0,200,100]}]}"#))).is_err() { dbg(broken.clone())
-             continue }
+            let _ = d.redact("apply", example_args(r#"{"areas":[{"page":1,"rect":[0,0,200,100]}]}"#))?
             let back = open_pdf(d.write()?)?
             assert !std.text.from_utf8_lossy(back.contents(back.pages[0])?).contains("private")
         }
@@ -225,7 +224,7 @@ test "inline image length is decoded, including EI in the samples" {
     // Damaged pictures don't take the page with them.
     for data in ["ID", "ID 123", "ID 1234 whatever", "/F /Fl ID some junk EI"] {
         let d = open_pdf(rust_report("BI /W 4 /H 1 /CS /G /BPC 8 $data\n", "", "0 0 200 100"))?
-        if (try d.scene(d.pages[0])).is_err() { dbg(data.clone()) }
+        let _ = d.scene(d.pages[0])?
     }
 }
 

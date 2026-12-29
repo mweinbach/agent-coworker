@@ -215,22 +215,29 @@ stage_pkgs() {
   rm -rf pkg
   mv "$staged" pkg
 
-  # Populate a shared versioned cache (best-effort, lock-guarded atomic rename so two concurrent
-  # runs cannot nest a temp directory inside an already-published cache dir).
+  # Populate a shared versioned cache (best-effort; kernel-managed flock + atomic rename avoids
+  # both stale lock directories after SIGKILL and `mv` nesting a temp dir inside an existing dir).
   if mkdir -p "$cache_root" 2>/dev/null; then
-    local cache_lock="$cache_root/.pkg-v$version.lock"
-    if mkdir "$cache_lock" 2>/dev/null; then
+    (
+      cache_lock="$cache_root/.pkg-v$version.lock"
+      cache_tmp="$cache_root/.pkg-v$version.${BASHPID:-$$}"
+      trap 'rm -rf "$cache_tmp" 2>/dev/null || true' EXIT
       if [ ! -e "$cached" ]; then
-        local cache_tmp="$cache_root/.pkg-v$version.$$"
         rm -rf "$cache_tmp"
         if copy_tree pkg "$cache_tmp" 2>/dev/null; then
-          mv "$cache_tmp" "$cached" 2>/dev/null || rm -rf "$cache_tmp"
+          perl -MFcntl=:flock -e '
+            my ($lock, $src, $dst) = @ARGV;
+            open my $fh, ">", $lock or exit 0;
+            flock($fh, LOCK_EX | LOCK_NB) or exit 0;
+            exit 0 if -e $dst;
+            rename($src, $dst);
+          ' "$cache_lock" "$cache_tmp" "$cached" 2>/dev/null || true
+          rm -rf "$cache_tmp" 2>/dev/null || true
         else
           rm -rf "$cache_tmp"
         fi
       fi
-      rmdir "$cache_lock" 2>/dev/null || true
-    fi
+    )
   fi
 }
 

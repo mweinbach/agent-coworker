@@ -2,26 +2,72 @@
 # Fast, offline-first Blood bootstrap for a git worktree: copies gitignored Blood artifacts from
 # the primary worktree (using APFS clonefile or reflink when available) without modifying
 # ${BLOOD_HOME}/default for sibling worktrees, then refreshes any stale embedded files.
-# Falls back to `./update.sh --no-toolchain` if neither the current nor primary checkout has a
-# complete, version-matching `blood/pkg` and `blood/vendor/psychoscript`.
+# Falls back to `./update.sh --no-toolchain` (or `./update.sh` when no matching compiler is
+# installed yet) if neither the current nor primary checkout has a complete, version-matching
+# `blood/pkg`, `blood/vendor/psychoscript`, and `blood/package.lock`.
 set -euo pipefail
 blood_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd "$blood_dir/.." && pwd)"
 cd "$blood_dir"
 
+active_tmp=""
+cleanup_tmp() {
+  [ -n "${active_tmp:-}" ] && rm -rf "$active_tmp" || true
+}
+trap cleanup_tmp EXIT
+trap 'cleanup_tmp; trap - INT; kill -INT $$' INT
+trap 'cleanup_tmp; trap - TERM; kill -TERM $$' TERM
+
 main_repo="$(git -C "$repo_dir" worktree list --porcelain | sed -n '1s/^worktree //p')"
 main_blood="$main_repo/blood"
 required_pkgs=(bsqlite html http image regex schedule tar tls verify walk watch yaml zip ui_desktop)
 
+read_version() {
+  "$1" --version 2>/dev/null | awk 'NR == 1 { print $2 }'
+}
+
+is_semver() {
+  printf '%s' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+}
+
 want_version=""
-root="${BLOOD_HOME:-$HOME/.blood}"
-if [ -n "${BLOOD_VERSION:-}" ]; then
-  want_version="$BLOOD_VERSION"
-elif [ -x "$root/default/blood" ]; then
-  want_version="$("$root/default/blood" --version 2>/dev/null | awk 'NR == 1 { print $2 }' || true)"
-elif command -v blood >/dev/null 2>&1; then
-  want_version="$(blood --version 2>/dev/null | awk 'NR == 1 { print $2 }' || true)"
-fi
+has_installed_blood=0
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    root="${BLOOD_HOME:-$(cygpath -u "$LOCALAPPDATA")/Programs/Blood}"
+    blood_bin="$root/bin/blood.exe"
+    cur_ver=""
+    [ -x "$blood_bin" ] && cur_ver="$(read_version "$blood_bin" || true)"
+    if [ -n "${BLOOD_VERSION:-}" ]; then
+      want_version="$BLOOD_VERSION"
+      [ -x "$blood_bin" ] && [ "$cur_ver" = "$BLOOD_VERSION" ] && has_installed_blood=1
+    elif [ -x "$blood_bin" ] && is_semver "$cur_ver"; then
+      want_version="$cur_ver"
+      has_installed_blood=1
+    fi
+    ;;
+  *)
+    root="${BLOOD_HOME:-$HOME/.blood}"
+    blood_bin="$root/default/blood"
+    if [ -n "${BLOOD_VERSION:-}" ]; then
+      want_version="$BLOOD_VERSION"
+      if [ -x "$root/toolchains/v$BLOOD_VERSION/blood" ]; then
+        has_installed_blood=1
+      elif [ -x "$blood_bin" ] && [ "$(read_version "$blood_bin" || true)" = "$BLOOD_VERSION" ]; then
+        has_installed_blood=1
+      fi
+    elif [ -x "$blood_bin" ]; then
+      cur_ver="$(read_version "$blood_bin" || true)"
+      if is_semver "$cur_ver"; then
+        want_version="$cur_ver"
+        has_installed_blood=1
+      fi
+    elif command -v blood >/dev/null 2>&1; then
+      cur_ver="$(read_version "$(command -v blood)" || true)"
+      is_semver "$cur_ver" && want_version="$cur_ver"
+    fi
+    ;;
+esac
 
 pkg_complete() {
   local dir="$1"
@@ -52,6 +98,7 @@ copy_tree_atomic() {
   base="$(basename "$dst")"
   mkdir -p "$parent"
   tmp="$parent/.${base}.tmp.$$"
+  active_tmp="$tmp"
   rm -rf "$tmp"
   if ! cp -cR "$src" "$tmp" 2>/dev/null; then
     rm -rf "$tmp"
@@ -62,6 +109,7 @@ copy_tree_atomic() {
   fi
   rm -rf "$dst"
   mv "$tmp" "$dst"
+  active_tmp=""
 }
 
 run_embeds() {
@@ -76,15 +124,19 @@ run_embeds() {
   return "$failed"
 }
 
-if pkg_complete pkg && vendor_complete vendor; then
+if pkg_complete pkg && vendor_complete vendor && [ -f package.lock ]; then
   run_embeds
   echo "Blood worktree already populated${want_version:+ (v$want_version)}"
-elif [ -n "$main_repo" ] && [ "$main_blood" != "$blood_dir" ] && pkg_complete "$main_blood/pkg" && vendor_complete "$main_blood/vendor"; then
+elif [ -n "$main_repo" ] && [ "$main_blood" != "$blood_dir" ] &&
+  pkg_complete "$main_blood/pkg" && vendor_complete "$main_blood/vendor" &&
+  { [ -f "$main_blood/package.lock" ] || { pkg_complete pkg && [ -f package.lock ]; }; }; then
+  copied_pkg=0
   if ! pkg_complete pkg; then
     copy_tree_atomic "$main_blood/pkg" pkg
-    if [ -f "$main_blood/package.lock" ]; then
-      copy_tree_atomic "$main_blood/package.lock" package.lock
-    fi
+    copied_pkg=1
+  fi
+  if [ -f "$main_blood/package.lock" ] && { [ ! -f package.lock ] || [ "$copied_pkg" -eq 1 ]; }; then
+    copy_tree_atomic "$main_blood/package.lock" package.lock
   fi
   if ! vendor_complete vendor; then
     copy_tree_atomic "$main_blood/vendor" vendor
@@ -105,6 +157,8 @@ elif [ -n "$main_repo" ] && [ "$main_blood" != "$blood_dir" ] && pkg_complete "$
   done
   run_embeds
   echo "Bootstrapped Blood worktree from $main_blood"
-else
+elif [ "$has_installed_blood" -eq 1 ]; then
   exec ./update.sh --no-toolchain
+else
+  exec ./update.sh
 fi

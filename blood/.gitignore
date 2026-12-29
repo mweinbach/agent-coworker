@@ -1,8 +1,12 @@
 .blood/
 /package.lock
+/.package.lock.tmp.*
 bin/
 pkg/
+/.pkg.tmp.*
 vendor/
+/.vendor.tmp.*
+*.blood.tmp.*
 builtin_files/src/bundled.blood
 builtin_files/src/.bundled.blood.sha256
 config_core/src/bundled.blood

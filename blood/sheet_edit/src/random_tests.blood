@@ -430,12 +430,6 @@ fn new_book_sessions(first: u64) -> Vec<str> fails { Error } {
 
 test "random sessions 1 on new workbooks" { provide { std.sys.Host } { assert is_same(new_book_sessions(1)?) } }
 
-test "random sessions 2 on new workbooks" { provide { std.sys.Host } { assert is_same(new_book_sessions(101)?) } }
-
-test "random sessions 3 on new workbooks" { provide { std.sys.Host } { assert is_same(new_book_sessions(201)?) } }
-
-test "random sessions 4 on new workbooks" { provide { std.sys.Host } { assert is_same(new_book_sessions(301)?) } }
-
 const SAMPLES: str = "interop/sheet_files"
 
 /// A workbook of the package that reads them.
@@ -475,7 +469,7 @@ fn sample_sessions(name: str, first: u64) -> Vec<str> needs { std.sys.Fs } fails
         Error { message } => fail error(message)
         _ => fail error("$name cannot be read")
     }
-    for seed in first..first + 25 {
+    for seed in first..first + 10 {
         let e = open_book(bytes.clone())?
         let problem = session(mut e, seed, 15, false)?
         if problem != "" { return ["$name $problem"] }

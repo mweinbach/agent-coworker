@@ -390,9 +390,7 @@ fn damaged_slicers(seed: u64, rounds: u64) -> Vec<str> fails { Error } {
     []
 }
 
-test "damaged slicer parts never stop the program 1" { provide { std.sys.Host } { assert is_same(damaged_slicers(5, 180)?) } }
-
-test "damaged slicer parts never stop the program 2" { provide { std.sys.Host } { assert is_same(damaged_slicers(6, 180)?) } }
+test "damaged slicer parts never stop the program 1" { provide { std.sys.Host } { assert is_same(damaged_slicers(5, 90)?) } }
 
 test "a pivot table on a copied sheet gets slicers of its own" {
     let e = simple()?

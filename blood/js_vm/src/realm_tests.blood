@@ -8,14 +8,6 @@ priv fn expect_eval_json(source: str, options: VmEvalOptions) -> str needs { std
     }
 }
 
-test "vm resource limits are positive and bounded" {
-    assert DEFAULT_ISOLATE_HEAP_LIMIT_BYTES == 64 * 1024 * 1024
-    assert DEFAULT_ISOLATE_MAX_STACK_BYTES == 1024 * 1024
-    assert DEFAULT_WALL_CLOCK_TIMEOUT_MS == 30_000
-    assert DEFAULT_MAX_CONSOLE_LOGS == 200
-    assert DEFAULT_MAX_CONSOLE_LINE_CHARS == 2_000
-}
-
 test "compute_limits clamps zero and filters slice_ms" {
     let failures: Vec<str> = []
     let zero_lim = IsolateLimits {

@@ -62,8 +62,10 @@ pub fn WriteLock.acquire(root_dir: str, operation: str, options: WriteLockOption
                     prepared = false
                     return WriteLock { locks, dir, owner_id }
                 }
-                // Another writer was faster.
-                .Err(e) => if !(std.sys.Fs.exists(dir) ?? true) && !(std.os.target() is .Windows && e.kind is .Denied) { fail e },
+                // Another writer was faster (and may already have released `dir` before `exists`).
+                .Err(e) => if !(e.kind is .Exists | .NotEmpty)
+                    && !(std.sys.Fs.exists(dir) ?? true)
+                    && !(std.os.target() is .Windows && e.kind is .Denied) { fail e },
             }
         }
         if clear_abandoned(locks, dir, options) { continue }

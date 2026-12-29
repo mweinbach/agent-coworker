@@ -34,6 +34,7 @@ priv fn controls_round_trip(w: client.Worker, dir: str) -> bool {
         && s.pending.is_empty() && s.effects.is_empty() && !s.reconnect
 }
 
+@tag("manual")
 test "workspace defaults survive a native server readback and isolated tool reset" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let server = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")

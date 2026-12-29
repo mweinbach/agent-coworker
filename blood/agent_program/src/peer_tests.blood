@@ -102,6 +102,7 @@ echo '{"id":99,"result":"nobody asked"}'
 echo '{"id":"1","result":{"ok":true}}'
 read reply; printf '%s\n' "$reply"
 echo '{"id":2,"error":{"code":-32000,"message":"busy","data":{"type":"overloaded"}}}'
+read _done
 "#
         let p = Peer.start(sh(script)?, false)?
         defer p.close()

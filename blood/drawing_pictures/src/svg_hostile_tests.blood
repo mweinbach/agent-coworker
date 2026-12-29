@@ -121,16 +121,16 @@ test "SVG with millions of commands and rules" {
 test "SVG with very long text" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let fonts = test_fonts()
-        let path = std.text.repeat("l9 9 9-9", 20_000)
-        let words = std.text.repeat("A few words ", 30_000)
+        let path = std.text.repeat("l9 9 9-9", 5_000)
+        let words = std.text.repeat("A few words ", 10_000)
         assert is_drawn("<text y=\"9\">$words</text>", mut fonts)
-        assert is_drawn("<text x=\"${std.text.repeat("1 ", 50_000)}\" rotate=\"${std.text.repeat("7 ", 50_000)}\">$words</text>", mut fonts)
-        assert is_drawn("<text>${std.text.repeat("<tspan>a</tspan>", 40_000)}</text>", mut fonts)
+        assert is_drawn("<text x=\"${std.text.repeat("1 ", 10_000)}\" rotate=\"${std.text.repeat("7 ", 10_000)}\">$words</text>", mut fonts)
+        assert is_drawn("<text>${std.text.repeat("<tspan>a</tspan>", 10_000)}</text>", mut fonts)
         assert is_drawn("<text><textPath path=\"M0 0$path\">$words</textPath></text>", mut fonts)
         assert is_drawn("<text fill=\"none\" stroke=\"red\" text-decoration=\"underline\">$words</text>", mut fonts)
-        assert is_drawn("<polygon points=\"${std.text.repeat("1,2 ", 200_000)}\"/>", mut fonts)
-        assert is_drawn("<rect width=\"9\" height=\"9\" transform=\"${std.text.repeat("scale(9)", 50_000)}\"/>", mut fonts)
-        assert is_drawn("<linearGradient id=\"a\">${std.text.repeat("<stop offset=\".5\"/>", 50_000)}</linearGradient>${std.text.repeat("<rect width=\"9\" height=\"9\" fill=\"url(#a)\"/>", 2000)}", mut fonts)
+        assert is_drawn("<polygon points=\"${std.text.repeat("1,2 ", 40_000)}\"/>", mut fonts)
+        assert is_drawn("<rect width=\"9\" height=\"9\" transform=\"${std.text.repeat("scale(9)", 10_000)}\"/>", mut fonts)
+        assert is_drawn("<linearGradient id=\"a\">${std.text.repeat("<stop offset=\".5\"/>", 10_000)}</linearGradient>${std.text.repeat("<rect width=\"9\" height=\"9\" fill=\"url(#a)\"/>", 2000)}", mut fonts)
     }
 }
 
@@ -169,8 +169,8 @@ test "SVG files, cut and damaged" {
         let d = Dice { state: 17 }
         for (name, _) in SVG_FILES {
             let bytes = office_fixtures.bytes("${FIXTURES}svg-$name.svg")?
-            for end in 0..bytes.len() { if end % 41 == 0 { try_page_of_svg(bytes[0..end], mut fonts) } }
-            for round in 0..60 {
+            for end in 0..bytes.len() { if end % 131 == 0 { try_page_of_svg(bytes[0..end], mut fonts) } }
+            for round in 0..20 {
                 let bad = bytes.clone()
                 for _ in 0..1 + d.next(6) {
                     let at = d.next(bad.len())

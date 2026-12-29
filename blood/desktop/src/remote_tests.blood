@@ -183,6 +183,7 @@ priv fn receive_device(w: client.Worker, move action: client.DeviceAction) -> Op
     .None
 }
 
+@tag("manual")
 test "Remote Access uses the real desktop worker and authenticated loopback listener only on request" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let exe = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")

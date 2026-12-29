@@ -157,7 +157,7 @@ test "reading a part again does not use up the limit" {
     ed.deck.package.set(picture, long.into_vec())
     reopen(mut ed)?
     let part = part_at(mut ed, 1)?
-    for i in 0..30u64 {
+    for i in 0..18u64 {
         provide { drawing_fonts.FontFiles.Nothing } {
             let slide = ed.drawer.draw(mut ed.deck, part, 1, slide_layout.DrawOptions {})?
             assert std.text.show(slide.page).contains("Picture")

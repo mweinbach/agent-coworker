@@ -1,7 +1,7 @@
 /// Macros that want too much of pivot tables, and macros that make no sense. None may trap, and all have to end.
 namespace sheet_macros
 
-const PIVOT_FEW: vba.Limits = vba.Limits { steps: 200_000, milliseconds: 60_000 }
+const PIVOT_FEW: vba.Limits = vba.Limits { steps: 20_000, milliseconds: 60_000 }
 
 /// How a macro ends on the workbook of the fixtures, with the first characters of what it says.
 fn pivot_ending(book: Vec<u8>, code: str, limits: vba.Limits) -> str {

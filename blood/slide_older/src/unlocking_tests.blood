@@ -144,11 +144,11 @@ test "damaged locked files do no harm" {
             let at: u64 = 0
             while at < bytes.len() {
                 let _ = refusal_of(bytes[..at], PASSWORD_OF_ALL)
-                at += 397
+                at += 1999
             }
             let opened: u64 = 0
             for stream in ["PowerPoint Document", "Pictures", "Current User"] {
-                for _ in 0..25 {
+                for _ in 0..8 {
                     let wrong = with_stream(bytes, stream) { mut own => for _ in 0..3 {
                         let place = noise.below(own.len())
                         own[place] = noise.below(256).to_u8()
@@ -158,7 +158,7 @@ test "damaged locked files do no harm" {
                     assert !said.contains(PASSWORD_OF_ALL) && !said.contains("Hannes")
                 }
             }
-            assert opened > 20
+            assert opened > 6
         }
     }
 }

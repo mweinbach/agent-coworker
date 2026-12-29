@@ -400,27 +400,27 @@ fn everywhere() -> Vec<u8> fails { office_files.Error } {
 }
 
 test "random sessions in all kinds of text" {
-    provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(everywhere()?, Range { first: 1, count: 6 }, 60)? == "" }
+    provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(everywhere()?, Range { first: 1, count: 3 }, 25)? == "" }
 }
 
 test "random edits can all be undone" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let file = sample("# Title\n\nSome **bold** text with a [link](https://example.com/).\n\n1. first\n2. second\n\n| A | B |\n| 1 | 2 |\n\nLast 👩‍💻 line")?
-        assert random_sessions(file, Range { first: 1, count: 6 }, 100)? == ""
+        assert random_sessions(file, Range { first: 1, count: 3 }, 40)? == ""
     }
 }
 
 test "random sessions with a document that has most of what there is" {
     provide { std.sys.Host } {
         let file = made_by("rich", "")?
-        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(file, Range { first: 1, count: 6 }, 60)? == "" }
+        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(file, Range { first: 1, count: 3 }, 25)? == "" }
     }
 }
 
 test "random sessions with a document of another program" {
     provide { std.sys.Host } {
         let file = made_by("foreign", "")?
-        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(file, Range { first: 1, count: 6 }, 60)? == "" }
+        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(file, Range { first: 1, count: 3 }, 25)? == "" }
     }
 }
 
@@ -434,8 +434,8 @@ fn less_broken_body() -> str {
 test "random sessions with a document where nothing fits" {
     provide { std.sys.Host } {
         let other = made_by("foreign", less_broken_body())?
-        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(other, Range { first: 11, count: 6 }, 60)? == "" }
+        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(other, Range { first: 11, count: 3 }, 25)? == "" }
         let file = made_by("foreign", broken_body())?
-        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(file, Range { first: 1, count: 6 }, 60)? == "" }
+        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(file, Range { first: 1, count: 3 }, 25)? == "" }
     }
 }

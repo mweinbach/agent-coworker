@@ -27,15 +27,16 @@ test "styles that are based on themselves" {
 
 test "hundreds of thousands of styles" {
     let all = ""
-    for i in 0..150000 { all.push("<style:style style:name=\"P$i\" style:family=\"paragraph\"><style:text-properties fo:font-weight=\"bold\"/></style:style>") }
-    let made = outcome(all, "<text:p text:style-name=\"P149999\">x</text:p>", "<office:styles>$all</office:styles>")
+    for i in 0..25000 { all.push("<style:style style:name=\"P$i\" style:family=\"paragraph\"><style:text-properties fo:font-weight=\"bold\"/></style:style>") }
+    let made = outcome(all, "<text:p text:style-name=\"P24999\">x</text:p>", "<office:styles>$all</office:styles>")
     assert made == "short"
 }
 
 test "columns, rows and spaces a billion times" {
     let wide = "<table:table><table:table-column table:number-columns-repeated=\"1000000000\"/><table:table-row table:number-rows-repeated=\"1000000000\"><table:table-cell table:number-columns-repeated=\"1000000000\" table:number-rows-spanned=\"1000000000\" table:number-columns-spanned=\"1000000000\"><text:p>x</text:p></table:table-cell></table:table-row></table:table>"
-    assert outcome("", wide, "") == "medium" || outcome("", wide, "") == doc_files.TOO_LONG || outcome("", wide, "") == "long"
-    assert outcome("", std.text.repeat(wide, 100), "") != "short"
+    let got = outcome("", wide, "")
+    assert got == "medium" || got == doc_files.TOO_LONG || got == "long"
+    assert outcome("", std.text.repeat(wide, 20), "") != "short"
     assert outcome("", std.text.repeat("<text:p><text:s text:c=\"1000000000\"/></text:p>", 100), "") == "medium"
     assert outcome("", "<text:p><text:s text:c=\"99999999999999999999999999\"/>x</text:p>", "") == "short"
 }

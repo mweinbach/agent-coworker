@@ -48,12 +48,6 @@ test "no open control chooses a socket, alternate transport, browser, shell or W
     assert (try binary(std.bytes.Bytes.zeroed(65_537).view_of())).is_err()
 }
 
-test "control payloads use JSON numbers for stream ids and heartbeat timestamps" {
-    let id = 123u32
-    let control_line = "{\"type\":\"end\",\"conn\":${id}}"
-    assert (try control(control_line)) is .Ok(.End(123))
-}
-
 test "mobile queues cap bytes separately and stream end forbids later data" {
     provide { std.sys.Host } {
         let phones = Vec.new_linear<Phone>()

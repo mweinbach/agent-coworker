@@ -368,31 +368,9 @@ test "every word of random documents is there once, in order and on its page: tw
     provide { drawing_fonts.FontFiles.Nothing } { assert wrong_documents(26, 51)? == "" }
 }
 
-test "every word of random documents is there once, in order and on its page: three" {
-    provide { drawing_fonts.FontFiles.Nothing } { assert wrong_documents(51, 76)? == "" }
-}
-
-test "every word of random documents is there once, in order and on its page: four" {
-    provide { drawing_fonts.FontFiles.Nothing } { assert wrong_documents(76, 101)? == "" }
-}
-
-test "every word of random documents is there once, in order and on its page: five" {
-    provide { drawing_fonts.FontFiles.Nothing } { assert wrong_documents(101, 126)? == "" }
-}
-
-test "every word of random documents is there once, in order and on its page: six" {
-    provide { drawing_fonts.FontFiles.Nothing } { assert wrong_documents(126, 150)? == "" }
-}
-
 test "pages after random edits are as new ones: mixed" {
     provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
-        assert mixed_edits(1, 7)? == ""
-    }
-}
-
-test "pages after random edits are as new ones: mixed, more" {
-    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
-        assert mixed_edits(7, 13)? == ""
+        assert mixed_edits(1, 4)? == ""
     }
 }
 

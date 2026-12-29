@@ -493,6 +493,7 @@ priv fn setup_round_trip(mut s: State, worker: client.Worker) -> bool {
     s.pending.is_empty()
 }
 
+@tag("manual")
 test "onboarding on an isolated local sidecar lists providers with no grants and reads folder defaults" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let scope = client.Startup {}

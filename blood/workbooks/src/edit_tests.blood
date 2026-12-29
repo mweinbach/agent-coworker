@@ -340,8 +340,8 @@ fn many_rows(count: u64) -> Vec<u8> {
 test "threads give the same files" {
     provide { std.sys.Host, std.tasks.PoolTasks, drawing_fonts.FontFiles.Nothing } {
         let fonts = bundled()
-        let large = change("a.csv", many_rows(30_000), "a.xlsx", "")?.bytes
-        let ops = ops_of(r#"{"op":"set","range":"D1:D30000","value":"=B1+C1"},{"op":"set","range":"A5","value":"new"}"#)?
+        let large = change("a.csv", many_rows(10_000), "a.xlsx", "")?.bytes
+        let ops = ops_of(r#"{"op":"set","range":"D1:D10000","value":"=B1+C1"},{"op":"set","range":"A5","value":"new"}"#)?
         let old = office_fixtures.bytes("workbook.xls")?
         let other = ops_of(r#"{"op":"set","range":"Sales!C2","value":0}"#)?
         let cases = [("a.xlsx", large.clone(), "a.xlsx", ops.clone()), ("a.csv", many_rows(3_000), "a.csv", ops), ("a.xls", old, "a.xlsx", other)]

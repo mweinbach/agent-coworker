@@ -208,6 +208,6 @@ jobs:
         run: native_shell/smoke.sh
 
       - name: Test
-        run: ./check.sh test --shard ${{ matrix.part }} --slowest 5
+        run: ./check.sh test --shard ${{ matrix.part }} --slowest 5 --skip-tag manual
         env:
           COWORK_TEST_NEEDS_SANDBOX: "1"

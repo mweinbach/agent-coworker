@@ -87,6 +87,7 @@ priv fn compare(book: drawing_fonts.FontBook, id: drawing.FaceId, sample: std.js
     out
 }
 
+@tag("manual")
 test "the fonts of this computer are listed and read as in Rust" {
     provide { std.sys.Host } {
         let .Some(text) = answers("fonts.jsonl")? else {
@@ -178,6 +179,7 @@ test "the fonts of this computer are listed and read as in Rust" {
     }
 }
 
+@tag("manual")
 test "families and characters get the faces of this computer that they get in Rust" {
     provide { std.sys.Host } {
         let .Some(text) = answers("faces.json")? else { return }

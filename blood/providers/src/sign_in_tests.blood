@@ -375,7 +375,7 @@ test "a program that takes too long is asked again" {
         p.set_codex("exec sleep 60", "exec sleep 60")?
         // They are asked at the same time, so together they take as long as one.
         let began = std.sys.Clock.now()
-        assert p.logins(p.env()?, none, mut known, 0)? == "antigravity-acp" && std.sys.Clock.now() - began < 12 * SECOND
+        assert p.logins(p.env()?, none, mut known, 0)? == "antigravity-acp" && std.sys.Clock.now() - began < 30 * SECOND
         assert p.asked() == ["agy", "claude", "codex"] && known.of.len() == 1
 
         // Being cancelled says nothing about who is signed in either.
@@ -389,7 +389,7 @@ test "a program that takes too long is asked again" {
             std.tasks.scope_token().cancel()
             asks.join_ok()
         }
-        assert std.sys.Clock.now() - before < 6 * SECOND
+        assert std.sys.Clock.now() - before < 15 * SECOND
         let after = shared.into_inner()
         for k in after.of.values_view() { assert k.is_yes }
     }

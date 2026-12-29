@@ -57,7 +57,7 @@ test "a right click opens the menu of a chat, a project and a section at the poi
         let project = list.child("project-${s.root}")
         let rows = project.child("tree").child("chats")
         for (id,label) in [(rows.child("chat-research"),"Generate memory from conversation"),(project.child("head").child("open"),"Project settings"),(rows.child("section plan").child("head"),"Delete section")] {
-            let .Some(r) = a.press(mut s,id,RIGHT) else { return }
+            let .Some(r) = a.press(mut s,id,RIGHT) else { assert false; return }
             assert s.active == "thread" && s.popup.key.starts_with("context ")
             assert s.popup.items.any({ it => it.label == label })
             assert (s.popup.at.x-r.x-r.w/2.0).abs() < 1.0 && (s.popup.at.y-r.y-r.h/2.0).abs() < 1.0

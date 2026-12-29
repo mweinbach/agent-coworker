@@ -81,7 +81,10 @@ test "tools that ask at the same time get one answer each, and stopping the turn
                 if !nap(2) { break }
             }
             let three = fork { ask_watchers(ticket,clients,"three","frame-three") }
-            let _ = nap(30)
+            let wait_three = std.sys.Clock.now()+5_000_000_000
+            while std.sys.Clock.now() < wait_three && clients.with_mutex({ mut c => pending(c,thread,.None).is_none() }) {
+                if !nap(2) { break }
+            }
             let stop = protocol.TurnInterruptParams { thread_id: thread.clone(), turn_id: .None, include_subagents: .None }
             assert clients.with_mutex({ mut c => interrupt(mut c,stop) })
             (one.join_ok(),two.join_ok(),three.join_ok())

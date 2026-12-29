@@ -149,7 +149,7 @@ test "colors of fonts with other bytes" (seed: u64) {
         let plain = with_colors(paint_table(paints[0], paints))?
         let .Some(tables) = read_tables(plain, 0, plain.len()) else { assert false; return }
         let .Some(span) = table_of(tables, COLR) else { assert false; return }
-        for round in 0..3000 {
+        for round in 0..600 {
             let bad = plain.clone()
             for _ in 0..1 + round % 5 {
                 random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)

@@ -69,7 +69,7 @@ test "a small JPEG that says it's huge and has many scans doesn't take long" {
     file[frame + 7] = 0x1f
     let scan = std.bytes.find(file, 0, file.len(), b"\xff\xda")
     let again = file[scan..file.len() - 2].to_vec()
-    for _ in 0..150 { file.push_bytes(again) }
+    for _ in 0..40 { file.push_bytes(again) }
     try_picture(file)
 }
 

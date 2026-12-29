@@ -166,7 +166,7 @@ test "only an approved sandbox retry may widen the policy and a new lock stops e
         defer std.r#test.TempDir.close_quiet(move t)
         let ctx = fixture(t.path())?
         provide { sandbox.KeptSandboxState(ctx.env) } {
-            if sandbox.SandboxState.backend() is .Missing { .. } { return }
+            if sandbox.SandboxState.backend() is .Missing { .. } { assert std.sys.Env.var("COWORK_TEST_NEEDS_SANDBOX").is_none(); return }
             // Ask for a write outside the project, still in this test's own directory.
             let cmd = "printf written >../probe"
             provide { Review(true, sandbox_core.SANDBOX_DENIED, .None) } {
@@ -200,7 +200,7 @@ test "sandbox.run executes with a fixed offline policy and timeout" {
         defer std.r#test.TempDir.close_quiet(move t)
         let ctx = fixture(t.path())?
         provide { sandbox.KeptSandboxState(ctx.env) } {
-            if sandbox.SandboxState.backend() is .Missing { .. } { return }
+            if sandbox.SandboxState.backend() is .Missing { .. } { assert std.sys.Env.var("COWORK_TEST_NEEDS_SANDBOX").is_none(); return }
             ctx.strictness.require_backend = true
             let cmd = "echo \"$$COWORK_SANDBOX_NETWORK_DISABLED:$${MY_TOKEN-none}\"; echo e >&2; exit 9"
             assert run(ctx, "bash", args_for(cmd))? == answer("1:none\n", "e\n", 9)

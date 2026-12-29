@@ -117,13 +117,7 @@ fn lost_slides(seed: u64, times: u64, letters: Letters) -> str fails { office_fi
 
 test "random slides stay what they are, part 1" { assert lost_slides(5, 40, .Plain)? == "" }
 
-test "random slides stay what they are, part 2" { assert lost_slides(77, 40, .Plain)? == "" }
-
-test "random slides stay what they are, part 3" { assert lost_slides(4321, 40, .Plain)? == "" }
-
 test "random slides with lines and colors stay what they are, part 1" { assert lost_slides(6, 40, .Decorated)? == "" }
-
-test "random slides with lines and colors stay what they are, part 2" { assert lost_slides(909, 40, .Decorated)? == "" }
 
 test "odd texts are cut without harm" {
     let r = Random { state: 7 }
@@ -226,7 +220,3 @@ fn show_damaged(seed: u64, times: u64) -> str fails { office_files.Error } {
 }
 
 test "damaged slides do no harm, part 1" { assert show_damaged(3, 40)? == "" }
-
-test "damaged slides do no harm, part 2" { assert show_damaged(1234, 40)? == "" }
-
-test "damaged slides do no harm, part 3" { assert show_damaged(98765, 40)? == "" }

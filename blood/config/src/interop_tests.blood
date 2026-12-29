@@ -66,6 +66,7 @@ test "reads and changes what Rust wrote" {
     }
 }
 
+@tag("manual")
 test "write blood/ when asked to" {
     provide { std.sys.Host } {
         if std.sys.Env.var("COWORK_WRITE_INTEROP_FIXTURE") is .None { return }

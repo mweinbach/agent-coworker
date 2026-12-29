@@ -220,11 +220,11 @@ test "on macOS sockets of other programs are out of reach" {
             let free = w.scope()
             free.settings = config.Sandbox { mode: .DangerFullAccess }
             // The first one is outside the sandbox.
-            let served = w.sh(free, "(echo hi | nc -lU ../outside/s >/dev/null 2>&1 &) ; sleep 0.3; ls ../outside")?
+            let served = w.sh(free, "(echo hi | nc -lU ../outside/s >/dev/null 2>&1 &) ; i=0; while [ ! -S ../outside/s ] && [ $$i -lt 60 ]; do sleep 0.05; i=$$((i+1)); done; ls ../outside")?
             assert served.unsandboxed && served.stdout == "s\n"
             let no = w.sh(open, "nc -U ../outside/s </dev/null")?
             assert no.stdout == "" && no.exit_code != 0
-            let own = w.sh(open, "(echo hi | nc -lU \"$$TMPDIR/s\" >/dev/null 2>&1 &) ; sleep 0.3; nc -U \"$$TMPDIR/s\" </dev/null")?
+            let own = w.sh(open, "(echo hi | nc -lU \"$$TMPDIR/s\" >/dev/null 2>&1 &) ; i=0; while [ ! -S \"$$TMPDIR/s\" ] && [ $$i -lt 60 ]; do sleep 0.05; i=$$((i+1)); done; nc -U \"$$TMPDIR/s\" </dev/null")?
             assert own.stdout == "hi\n"
             let _ = w.sh(free, "nc -U ../outside/s </dev/null")?
         }

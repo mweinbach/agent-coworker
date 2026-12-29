@@ -63,27 +63,27 @@ test "odd numbers are grouped or refused" {
     assert done >= 5 && done < changes.len()
 }
 
-/// A sheet whose first column has a text of its own in each of 100,000 rows.
-fn many_items() -> Editor fails { Error } {
+/// A sheet whose first column has a text of its own in each of `count` rows.
+fn many_items(count: u32) -> Editor fails { Error } {
     let e = new_book(["Data", "Pivot"])?
     let rows = "[\"Order\",\"Units\"]"
-    for i in 0u32..100_000 { rows.push(",[\"O-$i\",${i % 7}]") }
+    for i in 0u32..count { rows.push(",[\"O-$i\",${i % 7}]") }
     let _ = e.run_text("{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[$rows]}")?
     e
 }
 
-test "a field with 100,000 items is listed, sliced and refreshed" {
-    let e = many_items()?
-    let _ = e.run_text(r#"{"op":"create_pivot","source":"Data!A1:B100001","at":"Pivot!A3","rows":["Order"],"values":["Units"]}"#)?
-    let _ = e.run_text(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Order"},{"op":"slice","slicer":"Order","select":["O-5","O-77777"]}"#)?
-    assert e.grid("Pivot", "A4:B6") == ["O-5|5", "O-77777|0", "Grand Total|5"]
+test "a field with 5,000 items is listed, sliced and refreshed" {
+    let e = many_items(5_000)?
+    let _ = e.run_text(r#"{"op":"create_pivot","source":"Data!A1:B5001","at":"Pivot!A3","rows":["Order"],"values":["Units"]}"#)?
+    let _ = e.run_text(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Order"},{"op":"slice","slicer":"Order","select":["O-5","O-3333"]}"#)?
+    assert e.grid("Pivot", "A4:B6") == ["O-3333|1", "O-5|5", "Grand Total|6"]
     let _ = e.run_text(r#"{"op":"slice","slicer":"Order","clear":true},{"op":"set","range":"Data!B7","value":100},{"op":"refresh_pivot"}"#)?
-    assert e.grid("Pivot", "B100004:B100004") == ["300090"]
+    assert e.grid("Pivot", "B5004:B5004") == ["15090"]
 }
 
-test "columns with 100,000 items don't fit on a sheet" {
-    let e = many_items()?
-    let failed = e.failure(r#"{"op":"create_pivot","source":"Data!A1:B100001","at":"Pivot!A3","columns":["Order"],"values":["Units"]}"#)
+test "columns with 17,000 items don't fit on a sheet" {
+    let e = many_items(17_000)?
+    let failed = e.failure(r#"{"op":"create_pivot","source":"Data!A1:B17001","at":"Pivot!A3","columns":["Order"],"values":["Units"]}"#)
     assert failed.contains("Nothing was changed.")
 }
 

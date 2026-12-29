@@ -213,6 +213,7 @@ test "a long text is broken at the same places for all widths" {
     }
 }
 
+@tag("manual")
 test "paragraphs with the fonts of this computer are laid out as in Rust" {
     provide { std.sys.Host } {
         if !std.sys.Fs.exists("${INSTALLED}widths.json")? { return }

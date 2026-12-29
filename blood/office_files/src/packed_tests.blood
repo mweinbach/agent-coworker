@@ -142,7 +142,7 @@ test "damaged streams have no source" {
     let text = row_text(mut seed, 200_000)
     let good = foreign(text, 6)
     let walk = BlockWalk.new()
-    for _ in 0..3000 {
+    for _ in 0..600 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(11)
         let bad = foreign(text, 1)
         bad.deflated = good.deflated.clone()

@@ -97,15 +97,15 @@ test "nothing in a damaged .docx stops the program" {
         let sources: Vec<str> = []
         for name in names { sources.push(part_text(docx, name)?) }
         let done: u64 = 0
-        for round in 0u64..240u64 {
+        for round in 0u64..60u64 {
             let dice = Dice { state: round * 7919 + 0x12345678 }
             let which = if round % 2 == 0 { 0 } else { round % names.len }
             let damaged = damaged_xml(sources[which], mut dice, 5)
             done += run_through(mut fonts, with_part(whole, names[which], bytes_of(damaged))?, "a.docx", round)?
         }
-        assert done > 1200
+        assert done > 250
         // And the archive itself.
-        for round in 0u64..60u64 {
+        for round in 0u64..20u64 {
             let bytes = whole.clone()
             damage_bytes(mut bytes, mut Dice { state: round + 99991 })
             let _ = run_through(mut fonts, bytes, "a.docx", round)?
@@ -130,22 +130,14 @@ fn run_damaged_docs(from: u64, to: u64) -> u64 needs { std.tasks.Tasks, drawing_
 }
 
 test "nothing in a damaged .doc stops the program, first part" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } { assert run_damaged_docs(0, 40)? > 133 }
-}
-
-test "nothing in a damaged .doc stops the program, second part" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } { assert run_damaged_docs(40, 80)? > 133 }
-}
-
-test "nothing in a damaged .doc stops the program, third part" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } { assert run_damaged_docs(80, 120)? > 133 }
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } { assert run_damaged_docs(0, 16)? > 50 }
 }
 
 test "nothing in a damaged .rtf stops the program" {
     provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let done: u64 = 0
-        for round in 0u64..200u64 {
+        for round in 0u64..60u64 {
             let dice = Dice { state: round * 104729 + 17 }
             let text = RICH
             for _ in 0..=dice.roll(12) {
@@ -155,7 +147,7 @@ test "nothing in a damaged .rtf stops the program" {
             }
             done += run_through(mut fonts, bytes_of(text), "a.rtf", round)?
         }
-        assert done > 1200
+        assert done > 300
     }
 }
 

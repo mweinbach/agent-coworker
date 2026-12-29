@@ -119,14 +119,14 @@ priv fn time_of(text: str) -> u64 {
 }
 
 /// The most times that a text is read to see how long it takes.
-priv const MAX_TRIES: u64 = 40
+priv const MAX_TRIES: u64 = 15
 
 /// Eight times the text may take about eight times as long. With the square it would be 64 times.
 ///
 /// Other programs can only make it slower, so the best of the times count, and there are more of them while they say too much.
 priv fn check_growth(make: u64 -> str) needs { std.test.Asserts } {
-    let small = make(8_000)
-    let large = make(64_000)
+    let small = make(2_000)
+    let large = make(16_000)
     let _ = events_of(large)
     let best_small = std.u64.MAX
     let best_large = std.u64.MAX

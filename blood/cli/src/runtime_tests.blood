@@ -35,6 +35,7 @@ priv fn isolated_env(dir: str, server: str, port: u16) -> std.sys.EnvMap fails {
         ("COWORK_DISABLE_RUNTIME","1"),("COWORK_RUNTIME_ALLOW_NETWORK","0"),("COWORK_MODELS_DEV_REFRESH","0"),("OPENAI_BASE_URL","http://127.0.0.1:$port/v1")])?
 }
 
+@tag("manual")
 test "tool calling commands patch a saved thread and check its capabilities offline after a restart" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let params = capability_params("/work","active",true)
@@ -62,6 +63,7 @@ test "tool calling commands patch a saved thread and check its capabilities offl
     }
 }
 
+@tag("manual")
 test "an isolated server streams a one-shot turn through the CLI and loads persisted history" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let empty = isolated_env("/tmp/test","/test",1234)?

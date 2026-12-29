@@ -47,15 +47,17 @@ test "what a command started ends when it's stopped, and with the chat" {
             let late = w.request(w.scope(), "${LEAVES} late; sleep 20")?
             late.timeout_ns = 700_000_000
             assert run(late, false).trouble == .Some(.TimedOut) && !grows("${w.ws}/late")?
+            // Scope chat marks to this temp dir so concurrent test runs cannot kill each other's processes.
             for chat in ["one", "two"] {
                 let r = w.request(w.scope(), "${LEAVES} ${chat} >/dev/null 2>&1 </dev/null")?
-                r.chat = chat.clone()
+                r.chat = "${w.dir}:${chat}"
                 assert run(r, false).exit_code == 0
             }
             assert grows("${w.ws}/one")?
-            end_commands("one")
-            assert !grows("${w.ws}/one")? && grows("${w.ws}/two")?
-            end_commands("two")
+            end_commands("${w.dir}:one")
+            assert !grows("${w.ws}/one")?
+            assert grows("${w.ws}/two")?
+            end_commands("${w.dir}:two")
             assert !grows("${w.ws}/two")?
         }
     }

@@ -185,7 +185,7 @@ test "pictures of a document are asked for once, and those outside the project n
         let _ = s.resolve_fixture_jobs(mut kit)
         s.settle_text()
         assert s.preview.text.layout.shapes.len() == 1 && s.preview.text.layout.shapes[0].h == 20.0
-        let .File { id, .. } = s.effects[0] else { return }
+        let .File { id, .. } = s.effects[0] else { assert false; return }
         s.got_file(id.clone(),404,[])
         s.effects = []
         for _ in 0..3 { let _ = s.text_turn() }

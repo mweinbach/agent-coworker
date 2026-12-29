@@ -22,6 +22,11 @@ type Workflow = {
   jobs: Record<
     string,
     {
+      strategy?: {
+        matrix?: {
+          include?: Array<{ group?: string; programs?: string }>;
+        };
+      };
       steps: Array<{
         uses?: string;
         run?: string;
@@ -255,20 +260,36 @@ describe("main CI workflow", () => {
     // Every part of the tests runs on every host.
     const tests = jobs["blood-test"];
     expect(tests?.steps.map((step) => step.run ?? "")).toContain(
-      "./check.sh test --shard ${{ matrix.part }} --slowest 5",
+      "./check.sh test --shard ${{ matrix.part }} --slowest 5 --skip-tag manual",
     );
     const macRuns = [...mac.jobs.blood.steps, ...mac.jobs["blood-test"].steps].map((s) => s.run);
     expect(macRuns).toContain("./check.sh check");
-    expect(macRuns).toContain("./check.sh test --shard ${{ matrix.part }} --slowest 5");
-    for (const file of [workflow, macWorkflow]) {
-      expect(file).toContain("part: [1/5, 2/5, 3/5, 4/5, 5/5]");
-    }
+    expect(macRuns).toContain(
+      "./check.sh test --shard ${{ matrix.part }} --slowest 5 --skip-tag manual",
+    );
+    expect(workflow).toContain("part: [1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8, 8/8]");
+    expect(macWorkflow).toContain("part: [1/5, 2/5, 3/5, 4/5, 5/5]");
     expect(steps.join("\n")).toContain(
       "--check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json",
     );
-    expect(steps.join("\n")).toMatch(
-      /for program in windows_check server desktop cli .*; do\n\s+blood build "\$program\.main" --emit ir/,
+    const winIr = jobs["blood-windows-ir"];
+    const winIrSteps = winIr?.steps.map((step) => step.run ?? "").join("\n") ?? "";
+    expect(winIrSteps).toContain("./update.sh");
+    expect(winIrSteps).toMatch(
+      /for program in \$\{\{ matrix\.programs \}\}; do\n\s+blood build "\$program\.main" --emit ir/,
     );
+    const winIrPrograms = (winIr?.strategy?.matrix?.include ?? [])
+      .flatMap((entry) => (entry.programs ?? "").split(/\s+/).filter(Boolean))
+      .sort();
+    expect(winIrPrograms).toEqual([
+      "cli",
+      "delivery",
+      "desktop",
+      "mobile_relay_fixture",
+      "protocol_schema",
+      "server",
+      "windows_check",
+    ]);
     expect(workflow).not.toContain("pull_request.number != 413");
   });
 

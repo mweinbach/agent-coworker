@@ -49,6 +49,7 @@ priv fn check_spending_limits(w: client.Worker, dir: str) -> bool {
         && s.usage.current is .Some(c) && c.tokens == .Some(0) && s.pending.is_empty()
 }
 
+@tag("manual")
 test "usage limits round-trip through an isolated native sidecar without starting a turn" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         assert !usage_fixture_method("turn/start") && usage_fixture_method(BUDGET_METHOD)

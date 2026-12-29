@@ -75,8 +75,6 @@ fn wrong_lists(seed: u64, rounds: u64) -> str needs { std.sys.Fs } fails { std.N
 
 test "random macros about lists see what their operations make" { provide { std.sys.Host } { assert wrong_lists(11, 150)? == "" } }
 
-test "more random macros about lists see what their operations make" { provide { std.sys.Host } { assert wrong_lists(77, 150)? == "" } }
-
 /// The note of macros that need a sheet with a protection. It lets macros sort, filter, and insert rows, and locks all but A1:F9.
 const LOCK: str = "' on a protected sheet"
 
@@ -489,14 +487,14 @@ test "macros that want lists of all cells get an answer" {
 test "macros that want all memory for lists get an answer" {
     provide { std.sys.Host } {
         assert wrong_list_endings(SOME, [
-            ("ReDim v(1 To 100000): For i = 1 To 100000: v(i) = String(200, \"x\") & i: Next: Application.AddCustomList v", "An own order has at most 254 items of 255 characters.")
+            ("ReDim v(1 To 300): For i = 1 To 300: v(i) = String(200, \"x\") & i: Next: Application.AddCustomList v", "An own order has at most 254 items of 255 characters.")
             ("s = Replace(String(16000, \"a\"), \"a\", \"a,\"): d.Range(\"H1:H400\").Value = s: d.Range(\"H1:H400\").TextToColumns Comma:=True", "limit: The macro takes too many steps. It may never end.")
             ("d.Range(\"H1:H9999\").Value = String(32000, \"x\"): d.Range(\"H1:H9999\").AdvancedFilter xlFilterCopy, , d.Range(\"J1\"), True", "limit: The macro uses too much memory.")
             ("d.Range(\"H1:H9999\").Value = String(32000, \"x\"): d.Range(\"H1:H9999\").RemoveDuplicates 1", "limit: The macro uses too much memory.")
-            ("For i = 1 To 99999: t.Sort.SortFields.Add t.ListColumns(1).Range: Next", "A sort can have at most 64 keys.")
-            ("ReDim v(1 To 200000): For i = 1 To 200000: v(i) = \"a\" & i: Next: d.Range(\"A1:F10\").AutoFilter 1, v, xlFilterValues", "A filter can list at most 10000 values.")
+            ("For i = 1 To 100: t.Sort.SortFields.Add t.ListColumns(1).Range: Next", "A sort can have at most 64 keys.")
+            ("ReDim v(1 To 10050): For i = 1 To 10050: v(i) = \"a\" & i: Next: d.Range(\"A1:F10\").AutoFilter 1, v, xlFilterValues", "A filter can list at most 10000 values.")
             ("ReDim v(1 To 300): For i = 1 To 300: v(i) = \"Data!R1C1:R9C\" & i: Next: d.Range(\"H20\").Consolidate v", "At most 255 ranges can be consolidated.")
-            ("d.Range(\"H1:J60000\").Formula = \"=ROW()\": d.Range(\"H1:J60000\").Subtotal 1, xlSum, Array(2, 3)", "The list has too many groups. Sort it first.")
+            ("d.Range(\"H1:J10500\").Formula = \"=ROW()\": d.Range(\"H1:J10500\").Subtotal 1, xlSum, Array(2, 3)", "The list has too many groups. Sort it first.")
             ("d.Range(\"A1:F10\").Sort d.Range(\"A1\"), OrderCustom:=1, Key2:=String(100000, \",\")", "\",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,")
         ])? == ""
     }

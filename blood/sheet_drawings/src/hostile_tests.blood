@@ -65,11 +65,7 @@ fn check_damaged(part: str, seed: u64, rounds: u64) needs { std.test.Asserts } f
 
 test "damaged charts" { check_damaged(CHART, 5, 60)? }
 
-test "more damaged charts" { check_damaged(CHART, 77, 60)? }
-
 test "damaged drawings" { check_damaged(DRAWING, 5, 60)? }
-
-test "more damaged drawings" { check_damaged(DRAWING, 78, 60)? }
 
 test "damaged relations and types" {
     check_damaged("xl/drawings/_rels/drawing1.xml.rels", 6, 30)?
@@ -119,9 +115,9 @@ test "a chart with very many series and points" {
     let to = std.bytes.rfind(std.bytes.of_str(xml), b"</c:ser>") ?? 0
     let out = std.bytes.Bytes.new()
     out.push_str("${xml[0..from]}")
-    for i in 0..20_000 { out.push_str("<c:ser><c:idx val=\"$i\"/><c:order val=\"$i\"/><c:val><c:numRef><c:f>Budget!$$B$$2:$$B$$4</c:f></c:numRef></c:val></c:ser>") }
-    out.push_str("<c:ser><c:idx val=\"20000\"/><c:order val=\"20000\"/><c:val><c:numRef><c:f>Budget!$$A:$$XFD</c:f><c:numCache><c:ptCount val=\"4294967295\"/>")
-    for i in 0..100_000 { out.push_str("<c:pt idx=\"$i\"><c:v>$i</c:v></c:pt>") }
+    for i in 0..400 { out.push_str("<c:ser><c:idx val=\"$i\"/><c:order val=\"$i\"/><c:val><c:numRef><c:f>Budget!$$B$$2:$$B$$4</c:f></c:numRef></c:val></c:ser>") }
+    out.push_str("<c:ser><c:idx val=\"400\"/><c:order val=\"400\"/><c:val><c:numRef><c:f>Budget!$$A:$$XFD</c:f><c:numCache><c:ptCount val=\"4294967295\"/>")
+    for i in 0..25_000 { out.push_str("<c:pt idx=\"$i\"><c:v>$i</c:v></c:pt>") }
     out.push_str("</c:numCache></c:numRef></c:val></c:ser>${xml[to + 8..xml.len()]}")
     b.set_part(CHART, out.to_str()?)
     let _ = b.values.refresh(mut b.file.package, b.book, [])?

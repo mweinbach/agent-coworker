@@ -1,0 +1,56 @@
+/// Incomplete streamed JSON skips a failing parse; complete JSON still parses.
+namespace inference
+
+test "incomplete objects keep finished keys without waiting for the close" {
+    let got = partial_object(r#"{"path":"a.txt","offset":"#)
+    assert got.len() == 1
+    assert got.get("path")?.as_str() == .Some("a.txt")
+    let half = partial_object(r#"{"path":"a.txt"#)
+    assert half.len() == 1
+    assert half.get("path")?.as_str() == .Some("a.txt")
+}
+
+test "complete JSON still matches parse" {
+    let text = r#"{"path":"a.txt","offset":12}"#
+    let parsed = std.json.Value.parse(text)?
+    assert partial_json(text).encode() == parsed.encode()
+    assert partial_object(text).get("offset")?.encode() == "12"
+}
+
+test "unclosed strings and broken arrays still follow the existing rules" {
+    assert partial_json(r#""hello"#).as_str() == .Some("hello")
+    assert partial_json("[truefalse]").encode() == "[]"
+    assert partial_json("01e999").encode() == "{}"
+    assert partial_json("{").encode() == "{}"
+}
+
+priv fn growing_call() -> str {
+    let body = r#"{"path":"sample.txt","content":""#
+    for _ in 0..800 { body.push("abcdefghij") }
+    body
+}
+
+pub fn bench_partial_incomplete(mut b: std.perf.Bencher) -> u64 {
+    let text = growing_call()
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(partial_json(text).len()) }
+    acc
+}
+
+pub fn bench_parse_fail_incomplete(mut b: std.perf.Bencher) -> u64 {
+    let text = growing_call()
+    let acc: u64 = 0
+    while b.step() {
+        try { acc = acc.wrapping_add(std.json.Value.parse(text)?.len()) } catch {
+            std.json.Bad { .. } => acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_partial_complete(mut b: std.perf.Bencher) -> u64 {
+    let text = r#"{"path":"sample.txt","offset":12,"limit":40}"#
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(partial_json(text).len()) }
+    acc
+}

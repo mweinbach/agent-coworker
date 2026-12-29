@@ -19,12 +19,22 @@ pub fn partial_json(text: str) -> std.json.Value {
     let whole = text.trim()
     let nothing = std.json.object().finish()
     if whole == "" { return nothing }
-    try { std.json.Value.parse(whole)? } catch {
-        std.json.Bad { .. } => {
-            let r = Partial { text: whole }
-            r.value(0) ?? nothing
+    // Incomplete JSON never parses. Skip the failing parse on each streamed chunk.
+    if ends_like_json(whole) {
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(whole)?) } catch {
+            std.json.Bad { .. } => .None
         }
+        if parsed is .Some(v) { return v }
     }
+    let r = Partial { text: whole }
+    r.value(0) ?? nothing
+}
+
+/// A finished JSON value ends with one of these. Growing tool-call text usually does not.
+priv fn ends_like_json(s: str) -> bool {
+    if s.is_empty() { return false }
+    let c = s.byte(s.len() - 1)
+    c == '}' || c == ']' || c == '"' || is_digit(c) || c == 'e' || c == 'E' || c == 'l'
 }
 
 priv struct Partial { text: str, at: u64 = 0 }

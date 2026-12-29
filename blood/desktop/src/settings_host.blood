@@ -55,11 +55,10 @@ priv fn mac_mark(chosen: str, accent: str) -> u32 {
     let parts = chosen.trim().replace("\"","").split(" ")
     if parts.len() >= 3 {
         let rgb: u32 = 0
-        let good = true
-        for i in 0..3u64 {
-            let .Ok(share) = try std.num.parse_f64(parts[i]) else { good = false; break }
+        let good = for i in 0..3u64 {
+            let .Ok(share) = try std.num.parse_f64(parts[i]) else { break false }
             rgb = (rgb << 8) | std.f64.round(std.num.clamp(share,0.0,1.0)*255.0).to_u64().to_u32()
-        }
+        } else { true }
         if good { return rgb }
     }
     match accent.trim() { "-1" => 0xd8d8dc, "0" => 0xffbbb8, "1" => 0xffdfb3, "2" => 0xffefb0, "3" => 0xc0f6ad, "5" => 0xf7d4ff, "6" => 0xffbfd2, _ => MARK_BLUE }

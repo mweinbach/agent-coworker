@@ -1012,7 +1012,7 @@ priv fn PdfDoc.press_at(mut d: PdfDoc, x: f32, y: f32, clicks: u32, extends: boo
     if start.is_none() && d.range is .Some(r) { start = .Some(PdfHold { at: PdfRange { from: r.from, to: r.from }, grain: 1 }) }
     if extends && start is .Some(from) {
         // Again and again from where it began, by words after a double click.
-        d.hold = start
+        d.hold = .Some(PdfHold { at: from.at, grain: from.grain })
         d.press = .Some(PdfPress { x, y, grain: from.grain, anchor: .Some(from.at), is_moved: true })
         d.drag(x,y,false)
     } else {

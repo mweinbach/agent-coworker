@@ -152,6 +152,7 @@ test "Shift and the arrow keys make a selection in a PDF longer and shorter" {
         assert t.chosen().contains("Studio visit") && t.chosen().contains("from 9 to 5.")
         let shift = ui.Mods { shift: true }
         assert t.s.pdf.doc[0].reach_key(.Right,shift) is .Some(.Reach { by: .Letter, forward: true }) && t.s.pdf.doc[0].reach_key(.Right,ui.Mods {}).is_none()
+        assert t.s.pdf.doc[0].reach_key(.Left,if std.os.macos() { ui.Mods { shift: true, opt: true } } else { ui.Mods { shift: true, cmd: true } }) is .Some(.Reach { by: .Word, forward: false })
         t.does(.Escape)
         assert t.s.pdf.doc[0].reach_key(.Right,shift).is_none()
     }

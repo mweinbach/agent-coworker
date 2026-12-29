@@ -4,7 +4,14 @@ namespace desktop
 
 /// What the last press chose, and whether it chose by characters, words or lines. A press with Shift goes on from there.
 @derive(Copy)
-struct PdfHold { at: PdfRange, grain: u32 }
+struct PdfHold {
+    at: PdfRange, grain: u32,
+    /// Where Up and Down keep to, also over short lines.
+    column: Option<PdfColumn> = .None,
+}
+
+@derive(Copy)
+struct PdfColumn { x: f64, ends: bool }
 
 /// How far Shift and an arrow go.
 @derive(Copy,Eq)
@@ -58,30 +65,51 @@ fn PdfDoc.reach(mut d: PdfDoc, by: PdfReach, forward: bool) {
     // On the first word itself, either end can go on.
     let is_after = if r == start { forward } else { !earlier(r.from,start.from) }
     let end = if is_after { r.to } else { r.from }
-    let now = d.reached(end,is_after,by,forward)
+    let column: Option<PdfColumn> = .None
+    let now = end
+    if by == .Line {
+        let from = if d.hold is .Some(h) && h.column is .Some(c) { c } else { d.column_of(end,is_after && r.from != r.to) }
+        let (to,ends) = d.line_beside(end,from,forward)
+        now = to
+        column = .Some(PdfColumn { x: from.x, ends })
+    } else { now = d.reached(end,by,forward) }
     d.range = reach_over(start,PdfRange { from: now, to: now })
-    d.hold = .Some(PdfHold { at: start, grain: 1 })
+    d.hold = .Some(PdfHold { at: start, grain: 1, column })
     d.show_place(now)
 }
 
-/// The place that is one step on. `is_after` says that it belongs to the character before it, which matters at the end of a line.
-priv fn PdfDoc.reached(d: PdfDoc, from: PdfPlace, is_after: bool, by: PdfReach, forward: bool) -> PdfPlace {
+/// The column of a place. `ends` says that it belongs to the character before it, which matters at the end of a line.
+priv fn PdfDoc.column_of(d: PdfDoc, at: PdfPlace, ends: bool) -> PdfColumn {
+    let .Some(layer) = d.layer_of(at.page) else { return PdfColumn { x: 0.0, ends } }
+    if layer.chars.is_empty() { return PdfColumn { x: 0.0, ends } }
+    let i = std.num.min(at.at,layer.chars.len())
+    if i > 0 && (ends || i == layer.chars.len()) { let c = layer.chars[i-1].rect; return PdfColumn { x: c.x+c.w, ends: true } }
+    PdfColumn { x: layer.chars[i].rect.x, ends: false }
+}
+
+/// The place in the next line or the one before that is nearest to the column, and whether it is the end of that line.
+priv fn PdfDoc.line_beside(d: PdfDoc, from: PdfPlace, column: PdfColumn, forward: bool) -> (PdfPlace,bool) {
+    let .Some(layer) = d.layer_of(from.page) else { return (from,column.ends) }
+    let n = layer.chars.len()
+    if n > 0 {
+        let at = std.num.min(from.at,n)
+        let (first,last) = layer.line_at(if at > 0 && (column.ends || at == n) { at-1 } else { at })
+        if forward && last < n { let (to,ends) = layer.nearest_in(last,column.x); return (PdfPlace { page: from.page, at: to },ends) }
+        if !forward && first > 0 { let (to,ends) = layer.nearest_in(first-1,column.x); return (PdfPlace { page: from.page, at: to },ends) }
+    }
+    let next = d.beyond(from.page,forward)
+    if next.page == from.page { return (next,forward) }
+    let .Some(other) = d.layer_of(next.page) else { return (next,!forward) }
+    if other.chars.is_empty() { return (next,!forward) }
+    let (to,ends) = other.nearest_in(if forward { 0 } else { other.chars.len()-1 },column.x)
+    (PdfPlace { page: next.page, at: to },ends)
+}
+
+/// The place that is one letter or word on.
+priv fn PdfDoc.reached(d: PdfDoc, from: PdfPlace, by: PdfReach, forward: bool) -> PdfPlace {
     let .Some(layer) = d.layer_of(from.page) else { return from }
     let n = layer.chars.len()
     let at = std.num.min(from.at,n)
-    if by == .Line {
-        let i = if is_after && at > 0 { at-1 } else { std.num.min(at,std.num.max(n,1)-1) }
-        if n == 0 { return d.beyond(from.page,forward) }
-        let x = if is_after && at > 0 { layer.chars[i].rect.x+layer.chars[i].rect.w } else { layer.chars[i].rect.x }
-        let (first,last) = layer.line_at(i)
-        if forward && last < n { return PdfPlace { page: from.page, at: layer.nearest_in(last,x) } }
-        if !forward && first > 0 { return PdfPlace { page: from.page, at: layer.nearest_in(first-1,x) } }
-        let next = d.beyond(from.page,forward)
-        if next.page == from.page { return next }
-        let .Some(other) = d.layer_of(next.page) else { return next }
-        if other.chars.is_empty() { return next }
-        return PdfPlace { page: next.page, at: other.nearest_in(if forward { 0 } else { other.chars.len()-1 },x) }
-    }
     if forward && at >= n || !forward && at == 0 { return d.beyond(from.page,forward) }
     if by == .Letter { return PdfPlace { page: from.page, at: if forward { at+1 } else { at-1 } } }
     let i = at
@@ -101,8 +129,8 @@ priv fn PdfDoc.beyond(d: PdfDoc, page: u64, forward: bool) -> PdfPlace {
     PdfPlace { page: page-1, at: if d.layer_of(page-1) is .Some(layer) { layer.chars.len() } else { std.u64.MAX } }
 }
 
-/// The place between two characters in the line of character `i` that is nearest to `x`.
-priv fn pdf_tools.PageLayer.nearest_in(p: pdf_tools.PageLayer, i: u64, x: f64) -> u64 {
+/// The place between two characters in the line of character `i` that is nearest to `x`, and whether that is the end of the line.
+priv fn pdf_tools.PageLayer.nearest_in(p: pdf_tools.PageLayer, i: u64, x: f64) -> (u64,bool) {
     let (first,last) = p.line_at(i)
     let best = first
     let least = std.f64.INFINITY
@@ -111,7 +139,7 @@ priv fn pdf_tools.PageLayer.nearest_in(p: pdf_tools.PageLayer, i: u64, x: f64) -
         if std.f64.abs(c.x-x) < least { least = std.f64.abs(c.x-x); best = k }
         if k+1 == last && std.f64.abs(c.x+c.w-x) < least { best = last }
     }
-    best
+    (best,best == last)
 }
 
 /// Brings a place of the text into view.
@@ -133,8 +161,8 @@ fn PdfDoc.pulls(d: PdfDoc) -> bool { d.press is .Some(p) && p.is_moved && !p.on_
 fn PdfDoc.reach_key(d: PdfDoc, key: ui.KeyIn, m: ui.Mods) -> Option<PdfAction> {
     if !m.shift || d.entry.is_some() || (d.range.is_none() && d.hold.is_none()) { return .None }
     let mac = std.os.macos()
-    if if mac { m.cmd || m.ctrl } else { m.cmd || m.opt } { return .None }
-    let side: PdfReach = if if mac { m.opt } else { m.ctrl } { .Word } else { .Letter }
+    if if mac { m.cmd || m.ctrl } else { m.opt } { return .None }
+    let side: PdfReach = if if mac { m.opt } else { command(m) } { .Word } else { .Letter }
     match key {
         .Left => .Some(.Reach { by: side, forward: false })
         .Right => .Some(.Reach { by: side, forward: true })

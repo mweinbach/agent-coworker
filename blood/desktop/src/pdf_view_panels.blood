@@ -262,7 +262,7 @@ priv fn pdf_keys(d: PdfDoc, mut v: ui.View<Msg>, is_alone: bool) {
     let keys: Vec<ui.KeyIn> = [.Left,.Right,.PageUp,.PageDown,.Home,.End,.Up,.Down,.Space,.Delete,.Backspace]
     for key in keys { if pdf_key(d,key,ui.Mods {}) is .Some(a) { v.key(key,ui.Mods {},.Pdf(a)) } }
     for key in [ui.KeyIn.Left,.Right,.Up,.Down] {
-        for m in [ui.Mods { shift: true },ui.Mods { shift: true, opt: std.os.macos(), ctrl: !std.os.macos() }] { if d.reach_key(key,m) is .Some(a) { v.key(key,m,.Pdf(a)) } }
+        for m in [ui.Mods { shift: true },ui.Mods { shift: true, opt: std.os.macos(), cmd: !std.os.macos() }] { if d.reach_key(key,m) is .Some(a) { v.key(key,m,.Pdf(a)) } }
     }
     if pdf_key(d,.Space,ui.Mods { shift: true }) is .Some(a) { v.key(.Space,ui.Mods { shift: true },.Pdf(a)) }
 }

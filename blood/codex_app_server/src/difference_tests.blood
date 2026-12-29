@@ -143,7 +143,7 @@ priv fn shown_by(codes: [str], ran: str) -> Vec<str> {
     let scripts = Scripts {}
     let out: Vec<inference.StreamEvent> = []
     for i in 0..codes.len() { scripts.add(loose.object([("type", loose.text("custom_tool_call")), ("call_id", loose.text("e$i")), ("name", loose.text("exec")), ("input", loose.text(codes[i]))]), mut out) }
-    if ran == "command" { scripts.saw_command() } else if ran != "" {
+    if ran == "command" { scripts.saw_command() } else if ran == "search" { scripts.saw_search() } else if ran != "" {
         assert !scripts.takes_tool(loose.object([("id", loose.text("d")), ("type", loose.text("dynamicToolCall")), ("tool", loose.text(ran))]), false)
     }
     for i in 0..codes.len() { scripts.add(loose.object([("type", loose.text("custom_tool_call_output")), ("call_id", loose.text("e$i")), ("output", loose.text("ok"))]), mut out) }
@@ -163,4 +163,42 @@ test "a script that runs kept code shows only if nothing of it does" {
     // Without kept code all is as before.
     assert shown_by(["text('hi')"], "command") == ["codeExecution"]
     assert shown_by(["await tools.exec_command({cmd: 'ls'})"], "command").is_empty()
+    assert shown_by(["await tools.web__run({search_query: [{q: 'x'}]})"], "search").is_empty()
+    assert shown_by(["await tools.exec_command({cmd: 'ls'})"], "search") == ["exec_command"]
+}
+
+/// How an item of a search shows: the names, then what it was asked and what it gave.
+priv fn searched(done: str) -> (Vec<str>, str, str) fails { std.json.Bad } {
+    let tools = Tools {}
+    let out: Vec<inference.StreamEvent> = []
+    // As Codex 0.180 begins each of them.
+    assert tools.start(std.json.Value.parse(r#"{"type":"webSearch","id":"w","query":"","action":{"type":"other"},"results":null}"#)?, mut out)
+    assert !tools.end(std.json.Value.parse(done)?, mut out)
+    let names: Vec<str> = []
+    let asked = ""
+    let gave = ""
+    for e in out {
+        match e {
+            .ToolCallStart { key, name, initial_args } => { assert key == "w" && initial_args.is_none(); names.push(name.clone()) }
+            .ToolCallEnd { name, arguments, .. } => { names.push(name.clone()); asked = config_core.object_value(arguments ?? Map.new()).encode() }
+            .ToolResult { name, result, is_error, .. } => { assert !is_error; names.push(name.clone()); gave = result.encode() }
+            _ => {}
+        }
+    }
+    (names, asked, gave)
+}
+
+test "Codex's searches show what it looked for and the pages it opened" {
+    for (done, name, asked, gave) in [
+        (r#"{"type":"webSearch","id":"w","query":"a","action":{"type":"search","query":"a","queries":["a","b","a"]},"results":null}"#, "nativeWebSearch", r#"{"queries":["a","b"]}"#, "{}"),
+        (r#"{"type":"webSearch","id":"w","query":"a","action":{"type":"search","query":"a","queries":null},"results":[{"type":"text_result","title":"T","url":"https://x.org","snippet":"s"},{"type":"odd"}]}"#,
+            "nativeWebSearch", r#"{"queries":["a"]}"#, r#"{"results":[{"title":"T","url":"https://x.org","text":"s"}]}"#),
+        (r#"{"type":"webSearch","id":"w","query":"https://x.org","action":{"type":"openPage","url":"https://x.org"},"results":null}"#, "nativeUrlContext", r#"{"url":"https://x.org"}"#, "{}"),
+        (r#"{"type":"webSearch","id":"w","query":"'p' in https://x.org","action":{"type":"findInPage","url":"https://x.org","pattern":"p"},"results":null}"#, "nativeFindInPage", r#"{"url":"https://x.org","pattern":"p"}"#, "{}"),
+        (r#"{"type":"webSearch","id":"w","query":"weather","action":{"type":"other"},"results":null}"#, "nativeWebSearch", r#"{"queries":["weather"]}"#, "{}"),
+        (r#"{"type":"webSearch","id":"w","query":"","action":null,"results":null}"#, "nativeWebSearch", "{}", "{}"),
+    ] {
+        let shown = searched(done)?
+        assert shown == (["nativeWebSearch", name.clone(), name.clone()], asked.clone(), gave.clone())
+    }
 }

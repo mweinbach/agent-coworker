@@ -49,15 +49,23 @@ priv fn Scripts.put(mut s: Scripts, script: Script, is_at: Stage) {
     s.running.push(new)
 }
 
-/// A command of Codex's own began. It doesn't say which script it comes from, so this only counts if there is just
+/// The names of Codex's own tools for commands and for the web, as [[plain_name]] writes them.
+priv const COMMAND_CALLS: [str; 2] = ["execcommand", "shellcommand"]
+priv const SEARCH_CALLS: [str; 1] = ["webrun"]
+
+fn Scripts.saw_command(mut s: Scripts) { s.saw(COMMAND_CALLS) }
+
+fn Scripts.saw_search(mut s: Scripts) { s.saw(SEARCH_CALLS) }
+
+/// One of Codex's own tools began, which scripts call by one of `names`. It doesn't say which script it comes from, so this only counts if there is just
 /// one that does nothing else, as far as its code says.
-fn Scripts.saw_command(mut s: Scripts) {
+priv fn Scripts.saw(mut s: Scripts, names: [str]) {
     let found: Vec<u64> = []
     for i in 0..s.running.len() {
         let r = s.running[i]
-        if r.is_at is .Started { .. } && (r.runs_kept || r.tools.contains("execcommand") || r.tools.contains("shellcommand")) { found.push(i) }
+        if r.is_at is .Started { .. } && (r.runs_kept || r.tools.any({ t => config_core.one_of(t, names) })) { found.push(i) }
     }
-    if found.len() == 1 && s.running[found[0]].only_commands() { s.running[found[0]].hidden = true }
+    if found.len() == 1 && s.running[found[0]].only_calls(names) { s.running[found[0]].hidden = true }
 }
 
 /// Whether a call of one of our tools belongs to a script that shows, so that it doesn't show itself.
@@ -94,9 +102,9 @@ fn Scripts.takes_tool(mut s: Scripts, item: std.json.Value, is_done: bool) -> bo
     false
 }
 
-priv fn Script.only_commands(s: Script) -> bool {
+priv fn Script.only_calls(s: Script, names: [str]) -> bool {
     if s.tools.is_empty() { return s.runs_kept }
-    s.tools.len() == 1 && s.tools[0] is "execcommand" | "shellcommand"
+    s.tools.len() == 1 && config_core.one_of(s.tools[0], names)
 }
 
 priv fn Script.calls(s: Script, tool: str) -> bool { s.tools.contains(plain_name(tool)) || s.tools.contains(plain_name(our_name(tool))) }

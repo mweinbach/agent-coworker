@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { hostPlatform } from "../../../src/platform/host";
 import {
   type EvalCase,
   type EvalConfig,
@@ -460,7 +461,7 @@ export function prepareTrialWorkspace(opts: {
   // On macOS/POSIX, login zsh (`zsh -lc`, used by Codex) runs `/etc/zprofile` (`path_helper`)
   // and `~/.zprofile`, which reorders system/user dirs ahead of `evalBinDir`. Point `ZDOTDIR`
   // at a trial-local startup dir that restores `isolatedPath` after `/etc/zprofile`.
-  if (process.platform !== "win32") {
+  if (hostPlatform() !== "win32") {
     const zdotDir = path.join(path.dirname(evalBinDir), "zdot");
     const restorePath = `export PATH=${shellQuote(isolatedPath)}\n`;
     writeUtf8(path.join(zdotDir, ".zprofile"), restorePath);

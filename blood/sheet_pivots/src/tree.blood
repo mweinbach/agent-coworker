@@ -428,8 +428,9 @@ fn chosen_records(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data:
 pub fn items_with_data(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data, field: u32, now: f64) -> Vec<bool> fails { Error } {
     let found: Vec<bool> = Vec.filled(pivot.fields[field.to_u64()].items.len(), false)
     if found.is_empty() { return found }
-    let visible = chosen_records(pivot, cache, data, [field], now)?
     let lens = Lens.new(pivot, cache, data, field)
+    if lens.base.is_none() { return found }
+    let visible = chosen_records(pivot, cache, data, [field], now)?
     for r in 0..data.records { if visible[r] { found[lens.place(data, r).to_u64()] = true } }
     found
 }

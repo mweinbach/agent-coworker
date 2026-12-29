@@ -198,3 +198,14 @@ test "wrong wishes are refused in words" {
     let inner = ["group", "sort", "sort_by", "sort_in", "hide", "show", "order", "filter", "calculated", "names", "subtotal", "collapse", "name"]
     for name in inner { for value in kinds { assert !s.error("{\"fields\": {\"Region\": {\"$name\": $value}}}").is_empty() } }
 }
+
+test "items_with_data is all false when a field has no data column" {
+    let cache = sheet_model.PivotCache {
+        source: .Other("")
+        fields: [sheet_model.CacheField { name: "Region", items: [.Text("North"), .Text("South")], is_stored: true, lists_items: true }]
+    }
+    let pivot = new_test_pivot(cache, false)
+    pivot.fields[0].items = [sheet_model.PivotItem { item: 0 }, sheet_model.PivotItem { item: 1 }]
+    let data = Data { columns: [[]], records: 2 }
+    assert items_with_data(pivot, cache, data, 0, 45_000.0)? == [false, false]
+}

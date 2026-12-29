@@ -493,3 +493,36 @@ test "damaged pivot tables give a sound workbook or a message" {
     }
     assert kept > 100 && kept < 600
 }
+
+test "pivot cache source ignores page entries shorter than page_count" {
+    let entry = PivotEntry { stream: 1 }
+    let links = sheet_older.NameLinks.new()
+    let stream = joined_bytes([
+        Data.new().n16([4]).record(0xE3), Data.new().n16([0, 1]).n8([0, 1]).long_text("\u{2}Data").record(0x51)
+        Data.new().n16([0, 0, 1]).record(0xD0), Data.new().n16([0]).record(0xD2), Data.new().n16([0, 0, 2]).record(0xD0)
+        Data.new().n16([2]).record(0xD1), pivot_string("One"), Data.new().n16([2]).record(0xD1), pivot_string("Two"),
+    ])
+    let at: u64 = 0
+    while next_record(stream, mut at) is .Some(record) { let _ = entry.read(record, links) }
+    let expected = sheet_model.PivotSource.Ranges([
+        sheet_model.SourcePart { place: .Range { sheet: "Data", area: sheet_model.Area.new(0, 0, 1, 1) }, pages: [.Some("One"), .None] }
+    ])
+    assert entry.source(links) == .Some(expected)
+}
+
+test "skipped BIFF8 pivot records do not bleed into other pivot tables" {
+    let first = plain_pivot()
+    laid_out(mut first)?
+    let second = plain_pivot()
+    second.name = "Sales2"
+    laid_out(mut second)?
+    second.area.top += 20
+    second.area.bottom += 20
+    let bad_start = Data.new().n16([5, 1, 0, 0]).record(0xB0)
+    let cube = Data.new().n16([0x80C, 0]).n32([0, 0]).record(0x80C)
+    let file = PivotFile { sheet: joined_bytes([pivot_records(first), bad_start, cube, pivot_records(second)]), entry: sales_entry(), stream: sales_stream() }
+    let made = convert_xls(file.write()?, true, office_files.Progress.new())?
+    let book = reopened(made.bytes)?
+    assert book.sheets[0].pivots.len() == 2
+    assert made.notes.len() == 1 && made.notes[0].contains("ivot")
+}

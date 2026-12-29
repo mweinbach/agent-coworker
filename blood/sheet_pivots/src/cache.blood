@@ -156,7 +156,8 @@ fn named_area(book: sheet_model.Workbook, name: str) -> Option<SourceArea> fails
     let owner: Option<u32> = .None
     if (try sheet_parts.split_range(name)) is .Ok(parts) {
         if parts.sheet is .Some(sheet) {
-            owner = book.sheet_index(sheet)
+            let index = book.sheet_index(sheet) ?? return .None
+            owner = .Some(index)
             wanted = std.text.lower(parts.cells)
         }
     }

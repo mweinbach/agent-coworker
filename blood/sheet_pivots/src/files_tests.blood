@@ -294,3 +294,14 @@ test "every filter is read as it was written" {
         assert read_filter(x, e, 2, 2) == .Some(filter)
     }
 }
+
+test "a missing sheet qualifier does not match a global defined name" {
+    let book = book_of(EXCEL_ROWS)?
+    book.sheets[0].name = "Data"
+    book.names.push(sheet_model.DefinedName { name: "MyRange", formula: "Data!A1:C6" })
+    assert source_area(book, .Name("MyRange"))?.sheet == 0
+    assert source_area(book, .Name("Data!MyRange"))?.sheet == 0
+    let missing = try { let _ = source_area(book, .Name("Missing!MyRange"))?
+        "" } catch { Error { message } => message }
+    assert missing.contains("Missing!MyRange")
+}

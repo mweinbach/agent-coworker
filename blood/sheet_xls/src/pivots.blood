@@ -39,7 +39,7 @@ struct RawPivot {
 /// A value that is shown, whose item is a place in the list of its field until all fields are known.
 struct RawData { own: sheet_model.DataField, item: u16 }
 
-struct PivotReader { tables: Vec<RawPivot> = [], more: u64 = 0 }
+struct PivotReader { tables: Vec<RawPivot> = [], more: u64 = 0, skipping: bool = false }
 
 /// Functions by the numbers that values have.
 const VALUE_FUNCTIONS: [sheet_model.PivotFunction; 11] = [.Sum, .Count, .Average, .Max, .Min, .Product, .CountNumbers, .StdDev, .StdDevP, .Var, .VarP]
@@ -62,12 +62,24 @@ fn read_name(mut r: sheet_older.ByteReader, count: u16) -> Option<str> { if coun
 fn PivotReader.read(mut p: PivotReader, record: Record, g: Globals) {
     if record.kind == 0xB0 {
         let at = p.tables.len()
-        if at >= MAX_SHEET_PIVOTS || g.letters.is_old() { p.more += 1 } else {
-            match read_pivot_size(record) { .Some(own) => p.tables.push(own), .None => p.more += 1 }
+        if at >= MAX_SHEET_PIVOTS || g.letters.is_old() {
+            p.more += 1
+            p.skipping = true
+        } else {
+            match read_pivot_size(record) {
+                .Some(own) => {
+                    p.tables.push(own)
+                    p.skipping = false
+                }
+                .None => {
+                    p.more += 1
+                    p.skipping = true
+                }
+            }
         }
         return
     }
-    if p.tables.is_empty() || p.more > 0 && g.letters.is_old() { return }
+    if p.tables.is_empty() || p.skipping { return }
     let last = p.tables.len() - 1
     if p.tables[last].read(record, g).is_none() { p.tables[last].is_strange = true }
 }

@@ -79,3 +79,19 @@ test "members of a group can have places in very small units" {
     assert drawing.contains("<a:chOff x=\"20000000\" y=\"30000000\"/><a:chExt cx=\"400000\" cy=\"200000\"/>")
     assert drawing.contains("<a:off x=\"20100000\" y=\"30000000\"/><a:ext cx=\"100000\" cy=\"200000\"/>")
 }
+
+test "a truncated formula string result does not overwrite the previous formula" {
+    let first_formula = Data.new().n16([0, 0, 15]).n8([0, 0, 0, 0, 0, 0, 0xFF, 0xFF]).n8([0, 0, 0, 0, 0, 0]).n16([3]).n8([0x1E, 1, 0]).record(FORMULA)
+    let first_text = Data.new().long_text("kept").record(0x0207)
+    let second_formula = Data.new().n16([1, 0, 15]).n8([0, 0, 0, 0, 0, 0, 0xFF, 0xFF]).n8([0, 0, 0, 0, 0, 0]).n16([3]).n8([0x1E, 2, 0]).record(FORMULA)
+    let second_text = Data.new().long_text("dropped").record(0x0207)
+    let stream = joined_bytes([first_formula, first_text, second_formula, second_text])
+    let cells = SheetCells {}
+    let globals = Globals {}
+    let left: u64 = 1
+    let at: u64 = 0
+    while next_record(stream, mut at) is .Some(record) { let _ = cells.read(record, mut globals, mut left) }
+    assert cells.is_cut && cells.formulas.len() == 1
+    let saved = cells.formulas[0].result
+    assert saved.kind == .Text && cells.texts[saved.bits] == "kept"
+}

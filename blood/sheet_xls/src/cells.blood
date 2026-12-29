@@ -45,6 +45,8 @@ struct SheetCells {
     rows: std.BTreeMap<u16, RowEntry> = std.BTreeMap.new()
     /// The cell with the formula that the records after it belong to.
     last: Option<sheet_older.CellAt> = .None
+    /// Whether the last formula record was kept, so a following STRING result belongs to it.
+    last_kept: bool = false
     /// Whether each cell comes after the one before it.
     is_sorted: bool = true
     is_cut: bool = false
@@ -136,8 +138,9 @@ fn SheetCells.read(mut s: SheetCells, record: Record, mut globals: Globals, mut 
             s.add(start, error_or_bool(value, r.u8()? != 0), mut left)
         }
         0x0207 => {
+            if !s.last_kept || s.formulas.is_empty() { return .None }
+            s.last_kept = false
             let text = read_result(record, globals.letters)?
-            if s.formulas.is_empty() { return .None }
             s.formulas[s.formulas.len() - 1].result = s.add_text(text)
         }
         0x04BC => {
@@ -229,10 +232,16 @@ fn read_tokens(mut r: sheet_older.ByteReader) -> Option<sheet_older.Tokens> {
 }
 
 fn SheetCells.read_formula(mut s: SheetCells, record: Record, mut left: u64) -> Option<()> {
+    s.last_kept = false
     let r = record.reader()
     let start = read_start(mut r)?
     let raw = record.data[r.at..std.num.min(r.at + 8, record.data.len)]
     r.skip(14)?
+    if left == 0 {
+        s.is_cut = true
+        s.last = .None
+        return .Some(())
+    }
     let result = Value {}
     if raw[6] == 0xFF && raw[7] == 0xFF {
         match raw[0] {
@@ -251,8 +260,8 @@ fn SheetCells.read_formula(mut s: SheetCells, record: Record, mut left: u64) -> 
         formula = FormulaCell { at: first + r.at, size, end: first + record.data.len, result }
     }
     s.last = .Some(start.at())
-    if left > 0 { s.formulas.push(formula) }
-    if s.formulas.is_empty() { return .None }
+    s.formulas.push(formula)
+    s.last_kept = true
     s.add(start, Value { kind: .Formula, bits: s.formulas.len() - 1 }, mut left)
     .Some(())
 }

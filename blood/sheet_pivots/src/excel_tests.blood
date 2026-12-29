@@ -40,6 +40,16 @@ test "parts of a base item are empty where it has no data" {
         "Sum of Orders|Column Labels", "Row Labels|Bearclaw|Croissant|Grand Total", "1/5/2024|100.00%|#NULL!", "1/6/2024", "1/7/2024"
         "Grand Total|100.00%|161.94%"
     ])
+    let three = """
+    [["Name", "Place", "Day", "Orders"], ["Bearclaw", "A", 45296, 134], ["Croissant", "A", 45297, 150], ["Croissant", "B", 45298, 67], ["Donut", "A", 45299, 80]]
+    """
+    let more = Sample.of(three, """
+    {"rows": ["Place"], "columns": ["Name"], "values": [{"field": "Orders", "show_as": "percent_of", "base_field": "Name", "base_item": "Bearclaw"}]}
+    """)?
+    more.shows([
+        "Sum of Orders|Column Labels", "Row Labels|Bearclaw|Croissant|Donut|Grand Total", "A|100.00%|111.94%|59.70%", "B"
+        "Grand Total|100.00%|161.94%|59.70%"
+    ])
 }
 
 test "a count of nothing is an empty cell" {

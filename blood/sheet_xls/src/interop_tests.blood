@@ -182,6 +182,76 @@ fn forget_kept_records(mut file: Vec<u8>, from: u64, length: u64) {
     }
 }
 
+/// Offsets of earlier valid STRING (0x0207) records in each worksheet when multiple follow the same formula.
+fn extra_formula_strings(stream: [u8], from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let .Some(first) = next_record(stream, mut at) else { return out }
+    if first.kind != BEGIN { return out }
+    let version: u16 = if first.data.len >= 2 { std.bytes.load_u16_le(first.data, 0) } else { 0 }
+    let letters = Letters {}
+    if version < 0x0600 { letters.page = .Some(code_pages.WESTERN) }
+    let starts: Vec<u64> = []
+    while next_record(stream, mut at) is .Some(record) {
+        if record.kind == EOF { break }
+        if record.kind == 0x42 && letters.is_old() && record.data.len >= 2 {
+            let page = std.bytes.load_u16_le(record.data, 0)
+            letters.page = .Some(if page == 0x8000 { 10_000 } else { page })
+        }
+        if record.kind == 0x85 && record.data.len >= 6 && record.data[5] != 1 && record.data[5] != 2 && record.data[5] != 6 && starts.len() < 100 {
+            starts.push(std.bytes.load_u32_le(record.data, 0).to_u64())
+        }
+    }
+    for start in starts {
+        let pos = start
+        let _ = next_record(stream, mut pos)
+        let depth: u64 = 0
+        let in_view = false
+        let has_formula = false
+        let prev_string: Option<u64> = .None
+        while next_record(stream, mut pos) is .Some(record) {
+            if record.kind == EOF {
+                if depth == 0 { break }
+                depth -= 1
+                continue
+            }
+            if record.kind == BEGIN {
+                depth += 1
+                continue
+            }
+            if depth == 0 && !in_view {
+                match record.kind {
+                    FORMULA | 0x0206 | 0x0406 => {
+                        has_formula = record.data.len >= 20
+                        prev_string = .None
+                    }
+                    0x0207 => {
+                        if has_formula && read_result(record, letters).is_some() {
+                            if prev_string is .Some(prev) { out.push(from + prev) }
+                            prev_string = .Some(record.place)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if record.kind == 0x1AA { in_view = true }
+            if record.kind == 0x1AB { in_view = false }
+        }
+    }
+    out
+}
+
+/// Rust lets every later STRING (0x0207) record overwrite the last formula's result; Blood keeps only the first per formula.
+/// Masks earlier duplicate valid STRING records as unknown so the remaining one matches Rust's frozen fixtures.
+fn forget_extra_formula_strings(mut file: Vec<u8>, from: u64, length: u64) {
+    if from > file.len() || length > file.len() - from { return }
+    let places = extra_formula_strings(file[from..from + length], from)
+    for place in places {
+        file[place] = 0xF0
+        file[place + 1] = 0x0F
+    }
+}
+
 /// The files that become new workbooks here: two that Excel made, and those of the tests in Rust.
 fn interop_files(all: std.json.Value) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed } {
     let files: Vec<Vec<u8>> = [office_fixtures.bytes("workbook.xls")?, office_fixtures.bytes("macros.xls")?]
@@ -209,7 +279,10 @@ test "workbooks become the same workbooks as in Rust" {
         for i in 0..files.len() {
             let entry = all.at(i)?
             let keeps_macros = entry.at(1)?.as_bool() ?? false
-            forget_kept_records(mut files[i], places.at(i)?.at(0)?.as_u64() ?? 0, places.at(i)?.at(1)?.as_u64() ?? 0)
+            let from = places.at(i)?.at(0)?.as_u64() ?? 0
+            let length = places.at(i)?.at(1)?.as_u64() ?? 0
+            forget_kept_records(mut files[i], from, length)
+            forget_extra_formula_strings(mut files[i], from, length)
             let made = convert_file(files[i].clone(), .None, keeps_macros, office_files.Progress.new(), drawing_raster.NoVectors {}, false) catch {
                 office_files.Error { message } => {
                     report.push("$i: $message\n")
@@ -310,6 +383,7 @@ fn compare_damaged(share: u64, shares: u64) -> str needs { std.sys.Fs } fails { 
         let length = all.at(0)?.at(number)?.at(1)?.as_u64() ?? 0
         for _ in 0..noise.pick(3) + 1 { damage_in_place(mut noise, mut file, at, length) }
         forget_kept_records(mut file, at, length)
+        forget_extra_formula_strings(mut file, at, length)
         let end = try {
             let made = with_later_colors(convert_file(file.clone(), .None, true, office_files.Progress.new(), drawing_raster.NoVectors {}, false)?, file)?
             if has_own_names(made) { continue }

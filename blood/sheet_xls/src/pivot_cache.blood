@@ -109,7 +109,7 @@ fn PivotEntry.source(e: PivotEntry, links: sheet_older.NameLinks) -> Option<shee
         let pages: Vec<Option<str>> = []
         for at in 0..e.page_count {
             let item: Option<str> = .None
-            if i < e.pages.len() && at < e.names.len() && e.pages[i][at] >= 0 { item = e.names[at].get_cloned(e.pages[i][at].to_u64()) }
+            if i < e.pages.len() && at < e.pages[i].len() && at < e.names.len() && e.pages[i][at] >= 0 { item = e.names[at].get_cloned(e.pages[i][at].to_u64()) }
             pages.push(item)
         }
         parts.push(sheet_model.SourcePart { place, pages })

@@ -236,7 +236,8 @@ fn Values.against_items(
     }
     if field.show_as == .PercentOf {
         // Excel shows an error for the items without data, and nothing for the others when the base item has none.
-        if own is .Some(part) { return .Some(quotient(part, whole ?? return .None)) }
+        let base_value = whole ?? return .None
+        if own is .Some(part) { return .Some(quotient(part, base_value)) }
         return if base == node { .None } else { .Some(.Error(.Null)) }
     }
     if base == node { return .None }

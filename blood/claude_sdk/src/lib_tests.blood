@@ -155,6 +155,14 @@ test "Claude Code can look for hidden tools" {
     assert tools_for(r) is .None
 }
 
+test "Claude Code never has subagents of its own" {
+    let r = inference.StepRequest { model: "m", turn_id: "t", allowed_tools: .Some(["read", "spawnAgent"]) }
+    assert tools_for(r) == .Some(["Read", "NotebookRead", "LS"])
+    r.allowed_tools = .None
+    let args = arguments(r, .None, .None, .None)
+    assert args.slice(args.len() - 2, args.len()) == ["--disallowedTools", "WebFetch,Agent,Task"]
+}
+
 test "odd questions" {
     assert decision(asks("Bash", "null")?.allow())? == r#"{"behavior":"allow","updatedInput":{}}"#
     let other = Question { id: "q\"2", body: std.json.Value.parse(r#"{"subtype":"mcp_message","tool_name":"Bash"}"#)? }

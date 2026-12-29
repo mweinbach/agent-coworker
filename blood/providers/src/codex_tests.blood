@@ -21,7 +21,7 @@ starts=$(grep -c '^start' log)
 while hear; do
   id=${line#\{\"id\":}; id=${id%%,*}
   case $line in
-    *'"method":"initialize"'*) ok '{}' ;;
+    *'"method":"initialize"'*) ok '{"userAgent":"agent-coworker/0.180.0 (x)"}' ;;
     *'"method":"initialized"'*) ;;
     *'"method":"thread/start"'*) ok '{"thread":{"id":"th"}}' ;;
     *'"method":"turn/start"'*) n=$((n+1)); turn ;;
@@ -514,6 +514,8 @@ test "how to start Codex" {
         assert turn_with(codex, request, [], 0).error() == ""
         let started = Desk { path: dir.path().clone() }.asked("thread/start")[0]
         assert loose.string_at(started, "cwd") == .Some(dir.path().clone()) && loose.string_at(started, "sandbox") == .Some("read-only")
+        let config = loose.value_at(started, "config") ?? .Null
+        assert (loose.value_at(config, "agents") ?? .Null).encode() == r#"{"enabled":false}"#
     }
 }
 

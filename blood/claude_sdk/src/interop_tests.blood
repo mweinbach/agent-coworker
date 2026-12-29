@@ -31,6 +31,16 @@ priv fn groups(args: Vec<str>) -> Vec<str> {
     all
 }
 
+/// Rust's arguments with Claude Code's own subagents off, as we always have them.
+priv fn without_agents(args: Vec<str>) -> Vec<str> {
+    let out = args.clone()
+    for i in 1..out.len() {
+        if out[i - 1] == "--tools" { out[i] = std.text.join([t.clone() for t in out[i].split(",") if !(t is "Task" | "Agent")], ",") }
+        if out[i - 1] == "--disallowedTools" { out[i] = "WebFetch,Agent,Task" }
+    }
+    out
+}
+
 test "Claude Code starts the same way" {
     provide { std.sys.Host } {
         let home = std.r#test.TempDir.with_prefix("claude-sdk")?
@@ -44,7 +54,7 @@ test "Claude Code starts the same way" {
             if key.contains("sk-ant-oat") || (key == "" && interop.get(input, "own") != loose.flag(true)) { continue }
             compared += 1
             let args = arguments(request, loose.string_at(input, "session"), loose.string_at(input, "prompt"), loose.string_at(input, "servers"))
-            assert groups(args) == groups(text_of(interop.get(c, "args")))
+            assert groups(args) == groups(without_agents(text_of(interop.get(c, "args"))))
 
             let login: Option<agent_runtimes.ProxyLogin> = if key == "" { .None } else { .Some(agent_runtimes.ProxyLogin { base_url: "http://127.0.0.1:1", token: "stand-in" }) }
             let options = agent_runtimes.ClaudeOptions { proxy: login, never_thinks: thinks_never(request) }
@@ -55,6 +65,7 @@ test "Claude Code starts the same way" {
             for name in ["NO_PROXY", "no_proxy"] { let _ = env.remove(name) }
             assert env.remove("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") == .Some("1")
             assert env.remove("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH").is_some()
+            assert env.remove("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == .Some("1")
             let rust = config_core.object_of(interop.get(c, "env")) ?? Map.new()
             if key == "" { let _ = rust.remove("CLAUDE_CONFIG_DIR") }
             let blood: Map<str, std.json.Value> = Map.new()

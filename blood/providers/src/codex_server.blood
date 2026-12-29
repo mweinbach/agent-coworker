@@ -70,6 +70,8 @@ pub linear struct CodexServer {
     priv peer: agent_program.Peer,
     /// See [[Codex.key]].
     priv key: str,
+    /// What it answered to `initialize`.
+    priv greeting: std.json.Value,
 }
 
 /// Starts one and greets it.
@@ -81,11 +83,12 @@ fn CodexServer.start(codex: Codex) -> CodexServer needs { std.sys.Clock, std.sys
 fn CodexServer.start_within(codex: Codex, ms: u64) -> CodexServer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
     let peer = agent_program.Peer.start(codex.launch()?, false)?
     let greeted = try {
-        let _ = peer.call("initialize", codex_app_server.hello(codex.version), ms)?
+        let answer = peer.call("initialize", codex_app_server.hello(codex.version), ms)?
         peer.tell("initialized", loose.object([]))?
+        answer
     }
     match greeted {
-        .Ok(_) => CodexServer { peer, key: "" }
+        .Ok(greeting) => CodexServer { peer, key: "", greeting }
         .Err(e) => {
             peer.close()
             fail e

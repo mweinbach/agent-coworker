@@ -225,6 +225,26 @@ impl AppState {
         emit_server_transcript_notification_impl(self, method, params)
     }
 
+    pub(super) fn emit_server_transcript_request(
+        &mut self,
+        thread_id: &str,
+        id: &cowork_protocol::JsonRpcLiteId,
+        method: &str,
+        params: &Value,
+    ) {
+        emit_server_transcript_request_impl(self, thread_id, id, method, params)
+    }
+
+    pub(super) fn emit_client_transcript_approval_response(
+        &mut self,
+        thread_id: &str,
+        id: &cowork_protocol::JsonRpcLiteId,
+        item_id: Option<&str>,
+        result: &Value,
+    ) {
+        emit_client_transcript_approval_response_impl(self, thread_id, id, item_id, result)
+    }
+
     pub(super) fn request_local_transcript(&mut self, thread_id: &str) {
         request_local_transcript_impl(self, thread_id)
     }
@@ -1442,6 +1462,94 @@ fn emit_client_transcript_user_message_impl(
     }));
 }
 
+fn truncate_preview_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn emit_server_transcript_request_impl(
+    state: &mut AppState,
+    thread_id: &str,
+    id: &cowork_protocol::JsonRpcLiteId,
+    method: &str,
+    params: &Value,
+) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let ts = state.iso_timestamp_now();
+    let mut payload = serde_json::Map::new();
+    payload.insert("type".to_string(), json!("approval_requested"));
+    payload.insert("method".to_string(), json!(method));
+    payload.insert("requestId".to_string(), json!(id));
+    for key in [
+        "itemId",
+        "category",
+        "reason",
+        "riskCode",
+        "title",
+        "detail",
+        "path",
+        "dangerous",
+    ] {
+        if let Some(v) = params.get(key) {
+            payload.insert(key.to_string(), v.clone());
+        }
+    }
+    if let Some(cmd) = params.get("command").and_then(Value::as_str) {
+        payload.insert(
+            "commandPreview".to_string(),
+            json!(truncate_preview_str(cmd, 512)),
+        );
+    }
+    state.send_native(NativeCommand::AppendTranscriptEvent(TranscriptLogEntry {
+        ts,
+        thread_id: thread_id.to_string(),
+        direction: "server".to_string(),
+        payload: Value::Object(payload),
+    }));
+}
+
+fn emit_client_transcript_approval_response_impl(
+    state: &mut AppState,
+    thread_id: &str,
+    id: &cowork_protocol::JsonRpcLiteId,
+    item_id: Option<&str>,
+    result: &Value,
+) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let ts = state.iso_timestamp_now();
+    let mut payload = serde_json::Map::new();
+    payload.insert("type".to_string(), json!("approval_responded"));
+    payload.insert("requestId".to_string(), json!(id));
+    if let Some(iid) = item_id.filter(|s| !s.is_empty()) {
+        payload.insert("itemId".to_string(), json!(iid));
+    }
+    payload.insert("result".to_string(), result.clone());
+    state.send_native(NativeCommand::AppendTranscriptEvent(TranscriptLogEntry {
+        ts,
+        thread_id: thread_id.to_string(),
+        direction: "client".to_string(),
+        payload: Value::Object(payload),
+    }));
+}
+
+fn hash_json_value(val: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Ok(bytes) = serde_json::to_vec(val) {
+        bytes.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn emit_server_transcript_notification_impl(state: &mut AppState, method: &str, params: &Value) {
     let should_log = matches!(
         method,
@@ -1451,6 +1559,7 @@ fn emit_server_transcript_notification_impl(state: &mut AppState, method: &str, 
             | "item/agentMessage/delta"
             | "item/reasoning/delta"
             | "item/completed"
+            | "serverRequest/resolved"
             | "cowork/session/turnUsage"
             | "cowork/session/usage"
     );
@@ -1465,9 +1574,66 @@ fn emit_server_transcript_notification_impl(state: &mut AppState, method: &str, 
     let Some(tid) = thread_id.filter(|id| !id.is_empty()) else {
         return;
     };
+
+    let mut params_for_log = None;
+    if method == "item/completed"
+        && let Some(item) = params.get("item")
+        && item.get("type").and_then(Value::as_str) == Some("toolCall")
+    {
+        let item_state = item
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        // Skip redundant streaming snapshots; `item/started` already logs tool start and
+        // `input-available` (or the terminal state) logs the final arguments.
+        if item_state == "input-streaming" {
+            return;
+        }
+        if let Some(item_id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let args_hash = item
+                .get("args")
+                .or_else(|| item.get("input"))
+                .filter(|v| !v.is_null() && !v.as_object().is_some_and(serde_json::Map::is_empty))
+                .map(hash_json_value);
+            if item_state == "input-available" {
+                if let Some(h) = args_hash {
+                    let rt = state
+                        .thread_runtime_by_id
+                        .entry(tid.to_string())
+                        .or_default();
+                    if rt.recorded_transcript_tool_inputs.len() >= 1024 {
+                        rt.recorded_transcript_tool_inputs.clear();
+                    }
+                    rt.recorded_transcript_tool_inputs
+                        .insert(item_id.to_string(), h);
+                }
+            } else if matches!(
+                item_state,
+                "output-available" | "output-denied" | "output-error" | "error"
+            ) {
+                let prev = state
+                    .thread_runtime_by_id
+                    .get_mut(tid)
+                    .and_then(|rt| rt.recorded_transcript_tool_inputs.remove(item_id));
+                if prev.is_some() && prev == args_hash {
+                    let mut cloned = params.clone();
+                    if let Some(obj) = cloned.get_mut("item").and_then(Value::as_object_mut) {
+                        obj.remove("args");
+                        obj.remove("input");
+                    }
+                    params_for_log = Some(cloned);
+                }
+            }
+        }
+    }
+
     let payload = json!({
         "method": method,
-        "params": params,
+        "params": params_for_log.as_ref().unwrap_or(params),
     });
     let ts = state.iso_timestamp_now();
     state.send_native(NativeCommand::AppendTranscriptEvent(TranscriptLogEntry {
@@ -1535,6 +1701,7 @@ fn replay_local_transcript_impl(
         rt.agents.clear();
         rt.todos.clear();
         rt.pending_interactions.clear();
+        rt.recorded_transcript_tool_inputs.clear();
         rt.usage = None;
         rt.last_turn_usage = None;
         rt.streaming = false;
@@ -1582,6 +1749,8 @@ fn replay_local_transcript_impl(
             "model_stream_raw"
             | "reset_done"
             | "interaction_resolved"
+            | "approval_requested"
+            | "approval_responded"
             | "observability_status"
             | "harness_context"
             | "pong" => continue,

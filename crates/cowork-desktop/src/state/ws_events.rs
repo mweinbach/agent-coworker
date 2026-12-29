@@ -1887,6 +1887,9 @@ fn apply_ws_server_request_impl(
         crate::state::view_show::apply(state, workspace_id, id, &params);
         return;
     }
+    if method == "item/commandExecution/requestApproval" || method == "item/tool/requestUserInput" {
+        state.emit_server_transcript_request(&thread_id, &id, method, &params);
+    }
     let rt = state.thread_runtime_by_id.entry(thread_id).or_default();
     if !workspace_id.is_empty() {
         rt.workspace_id = Some(workspace_id.to_string());

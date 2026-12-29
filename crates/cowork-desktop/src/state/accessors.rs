@@ -1107,10 +1107,11 @@ fn send_interaction_server_response_impl(
     }
     if let Some(rt) = state.thread_runtime_by_id.get_mut(thread_id) {
         rt.interaction_errors.remove(&req_key);
-        if let Some(iid) = item_id {
-            rt.interaction_errors.remove(&iid);
+        if let Some(ref iid) = item_id {
+            rt.interaction_errors.remove(iid);
         }
     }
+    state.emit_client_transcript_approval_response(thread_id, &id, item_id.as_deref(), &result);
     state.send_ws(WsCommand::SendServerResponse {
         workspace_id,
         id,

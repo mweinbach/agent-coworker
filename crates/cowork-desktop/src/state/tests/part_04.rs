@@ -2036,3 +2036,78 @@ fn replay_local_transcript_deduplicates_projected_user_items_and_client_entries(
         ]
     );
 }
+
+#[test]
+fn transcript_logs_approvals_skips_streaming_and_deduplicates_tool_args() {
+    let mut state = AppState::default();
+    let big_args = json!({"command": "python3 - <<'EOF'\nprint(1)\nEOF"});
+    for (tc_state, result) in [
+        ("input-streaming", None),
+        ("input-available", None),
+        ("output-available", Some(json!({"exitCode": 0}))),
+    ] {
+        let mut item = json!({
+            "id": "tc-1",
+            "type": "toolCall",
+            "toolName": "bash",
+            "state": tc_state,
+            "args": big_args.clone(),
+        });
+        if let Some(res) = result {
+            item["result"] = res;
+        }
+        state.emit_server_transcript_notification(
+            "item/completed",
+            &json!({"threadId": "th-dedup", "item": item}),
+        );
+    }
+    state.emit_server_transcript_request(
+        "th-dedup",
+        &JsonRpcLiteId::String("req-1".to_string()),
+        "item/commandExecution/requestApproval",
+        &json!({"threadId": "th-dedup", "itemId": "tc-1", "reason": "requires_manual_review"}),
+    );
+    state.emit_client_transcript_approval_response(
+        "th-dedup",
+        &JsonRpcLiteId::String("req-1".to_string()),
+        Some("tc-1"),
+        &json!({"approved": true}),
+    );
+
+    let logged: Vec<TranscriptLogEntry> =
+        std::mem::take(&mut state.services.emitted_native_commands)
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                NativeCommand::AppendTranscriptEvent(entry) => Some(entry),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        logged.len(),
+        4,
+        "expected input-available, output-available, request, response"
+    );
+    assert_eq!(
+        logged[0].payload["params"]["item"]["state"],
+        "input-available"
+    );
+    assert_eq!(logged[0].payload["params"]["item"]["args"], big_args);
+    assert_eq!(
+        logged[1].payload["params"]["item"]["state"],
+        "output-available"
+    );
+    assert!(logged[1].payload["params"]["item"].get("args").is_none());
+    assert_eq!(logged[2].payload["type"], "approval_requested");
+    assert_eq!(logged[3].payload["type"], "approval_responded");
+
+    // Replaying preserves args from input-available and does not resurrect approval prompts.
+    let mut replayed = AppState::default();
+    replayed.replay_local_transcript("th-dedup", logged);
+    let rt = &replayed.thread_runtime_by_id["th-dedup"];
+    assert!(rt.pending_interactions.is_empty());
+    let tool = rt.feed.iter().find_map(|f| match f {
+        FeedItem::Tool { id, input, .. } if id == "tc-1" => Some(input.clone()),
+        _ => None,
+    });
+    assert_eq!(tool, Some(big_args));
+}

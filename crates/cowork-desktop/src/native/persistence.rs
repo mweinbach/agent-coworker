@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use data_encoding::{BASE64, HEXLOWER};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::local_logs::{LocalLogFileName, LocalLogLevel, LocalLogger};
 use super::security::{WorkspaceRootsController, is_temporarily_unavailable_fs_error};
@@ -424,6 +426,14 @@ impl PersistenceService {
         Ok(file)
     }
 
+    pub fn transcript_assets_dir(&self, thread_id: &str) -> Result<PathBuf, PersistenceError> {
+        assert_safe_id(thread_id, "threadId")?;
+        let dir = self.transcripts_dir();
+        let assets = dir.join(format!("{thread_id}.assets"));
+        assert_within_transcripts_dir(&dir, &assets)?;
+        Ok(assets)
+    }
+
     /// Ensures one-time migration has run, then loads and normalizes `state.json`.
     pub fn load_state_value(&self) -> Result<Value, PersistenceError> {
         let _guard = self.lock_state()?;
@@ -502,16 +512,18 @@ impl PersistenceService {
             return Ok(Vec::new());
         };
 
+        let assets_dir = self.transcript_assets_dir(thread_id)?;
         let mut events = Vec::new();
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(event) = serde_json::from_str::<TranscriptEvent>(trimmed)
+            if let Ok(mut event) = serde_json::from_str::<TranscriptEvent>(trimmed)
                 && !event.ts.trim().is_empty()
                 && !event.thread_id.trim().is_empty()
             {
+                rehydrate_transcript_assets(&mut event.payload, &assets_dir);
                 events.push(event);
             }
         }
@@ -541,7 +553,7 @@ impl PersistenceService {
             }
         })?;
 
-        let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+        let mut validated = Vec::with_capacity(events.len());
         for event in events {
             assert_safe_id(&event.thread_id, "threadId")?;
             let dir_str = match event.direction {
@@ -549,14 +561,20 @@ impl PersistenceService {
                 TranscriptDirection::Client => "client",
             };
             assert_direction(dir_str)?;
-            let serialized = serde_json::to_string(&event)?;
-            grouped.entry(event.thread_id).or_default().push(serialized);
+            validated.push(event);
         }
 
         let _io_guard = self
             .transcript_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+        for mut event in validated {
+            let assets_dir = self.transcript_assets_dir(&event.thread_id)?;
+            offload_transcript_assets(&mut event.payload, &assets_dir);
+            let serialized = serde_json::to_string(&event)?;
+            grouped.entry(event.thread_id).or_default().push(serialized);
+        }
         for (thread_id, lines) in grouped {
             let file_path = self.transcript_file_path(&thread_id)?;
             let mut payload = lines.join("\n");
@@ -662,6 +680,12 @@ impl PersistenceService {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let file = self.transcript_file_path(thread_id)?;
+        let assets = self.transcript_assets_dir(thread_id)?;
+        if let Ok(meta) = fs::symlink_metadata(&assets)
+            && meta.file_type().is_dir()
+        {
+            let _ = fs::remove_dir_all(&assets);
+        }
         match fs::remove_file(&file) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -675,7 +699,176 @@ impl PersistenceService {
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, ()>, PersistenceError> {
         Ok(self.lock.lock().unwrap_or_else(|e| e.into_inner()))
     }
+}
 
+const TRANSCRIPT_ASSET_MIN_B64_BYTES: usize = 4096;
+const TRANSCRIPT_ASSET_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const TRANSCRIPT_ASSET_RAW_PREFIX: &str = "$cowork-asset:";
+const TRANSCRIPT_ASSET_DATA_URI_PREFIX: &str = "$cowork-asset-uri:";
+
+fn image_ext_for_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/bmp" => Some("bmp"),
+        "image/avif" => Some("avif"),
+        "image/svg+xml" => Some("svg"),
+        _ => None,
+    }
+}
+
+fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+fn is_valid_asset_filename(name: &str) -> Option<&'static str> {
+    let (hash, ext) = name.split_once('.')?;
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    image_mime_for_ext(ext)
+}
+
+fn store_transcript_asset(assets_dir: &Path, mime: &str, b64: &str) -> Option<String> {
+    let ext = image_ext_for_mime(mime)?;
+    let decoded = BASE64.decode(b64.as_bytes()).ok()?;
+    if decoded.is_empty() || decoded.len() as u64 > TRANSCRIPT_ASSET_MAX_BYTES {
+        return None;
+    }
+    cowork_config::ensure_private_dir_sync(assets_dir).ok()?;
+    let digest = HEXLOWER.encode(&Sha256::digest(&decoded));
+    let filename = format!("{digest}.{ext}");
+    let dest = assets_dir.join(&filename);
+    if fs::symlink_metadata(&dest).is_ok() {
+        return Some(filename);
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(PRIVATE_FILE_MODE).custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(&dest) {
+        Ok(mut file) => {
+            if file.write_all(&decoded).is_ok() {
+                Some(filename)
+            } else {
+                let _ = fs::remove_file(&dest);
+                None
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Some(filename),
+        Err(_) => None,
+    }
+}
+
+fn load_transcript_asset_b64(assets_dir: &Path, filename: &str) -> Option<(&'static str, String)> {
+    let mime = is_valid_asset_filename(filename)?;
+    let path = assets_dir.join(filename);
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > TRANSCRIPT_ASSET_MAX_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(TRANSCRIPT_ASSET_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > TRANSCRIPT_ASSET_MAX_BYTES {
+        return None;
+    }
+    Some((mime, BASE64.encode(&buf)))
+}
+
+fn offload_transcript_assets(value: &mut Value, assets_dir: &Path) {
+    match value {
+        Value::Object(map) => {
+            let mime = map
+                .get("mime_type")
+                .or_else(|| map.get("mimeType"))
+                .or_else(|| map.get("mediaType"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(mime) = mime
+                && let Some(data_val) = map.get_mut("data")
+                && let Some(b64) = data_val.as_str()
+                && b64.len() >= TRANSCRIPT_ASSET_MIN_B64_BYTES
+                && !b64.starts_with(TRANSCRIPT_ASSET_RAW_PREFIX)
+                && let Some(filename) = store_transcript_asset(assets_dir, &mime, b64)
+            {
+                *data_val = Value::String(format!("{TRANSCRIPT_ASSET_RAW_PREFIX}{filename}"));
+                return;
+            }
+            for child in map.values_mut() {
+                offload_transcript_assets(child, assets_dir);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                offload_transcript_assets(item, assets_dir);
+            }
+        }
+        Value::String(s) => {
+            if s.len() >= TRANSCRIPT_ASSET_MIN_B64_BYTES
+                && let Some(rest) = s.strip_prefix("data:")
+                && let Some((header, b64)) = rest.split_once(',')
+                && let Some(mime) = header.strip_suffix(";base64")
+                && let Some(filename) = store_transcript_asset(assets_dir, mime, b64)
+            {
+                *s = format!("{TRANSCRIPT_ASSET_DATA_URI_PREFIX}{filename}");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rehydrate_transcript_assets(value: &mut Value, assets_dir: &Path) {
+    match value {
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                rehydrate_transcript_assets(child, assets_dir);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rehydrate_transcript_assets(item, assets_dir);
+            }
+        }
+        Value::String(s) => {
+            if let Some(filename) = s.strip_prefix(TRANSCRIPT_ASSET_RAW_PREFIX) {
+                if let Some((_, b64)) = load_transcript_asset_b64(assets_dir, filename) {
+                    *s = b64;
+                }
+            } else if let Some(filename) = s.strip_prefix(TRANSCRIPT_ASSET_DATA_URI_PREFIX)
+                && let Some((mime, b64)) = load_transcript_asset_b64(assets_dir, filename)
+            {
+                *s = format!("data:{mime};base64,{b64}");
+            }
+        }
+        _ => {}
+    }
+}
+
+impl PersistenceService {
     fn ensure_storage_ready_only(&self) -> Result<(), PersistenceError> {
         let _guard = self.lock_state()?;
         self.ensure_storage_ready_locked()
@@ -5799,5 +5992,60 @@ mod tests {
             reloaded_ws.defaults["reasoningEffort"],
             ws.defaults["reasoningEffort"]
         );
+    }
+
+    #[test]
+    fn transcript_offloads_deduplicates_rehydrates_and_deletes_image_assets() {
+        let (_tmp, service) = research_draft_test_service();
+        let raw_bytes = vec![0x89u8; 8192];
+        let b64 = BASE64.encode(&raw_bytes);
+        let payload = json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "th-img",
+                "item": {
+                    "id": "tc-1",
+                    "type": "toolCall",
+                    "toolName": "html_preview",
+                    "state": "output-available",
+                    "result": {
+                        "parts": [
+                            {"type": "media", "kind": "image", "source": {"type": "base64", "mime_type": "image/png", "data": b64.clone()}},
+                            {"type": "media", "kind": "image", "source": {"type": "base64", "mime_type": "image/png", "data": b64.clone()}},
+                        ]
+                    }
+                }
+            }
+        });
+        service
+            .append_transcript_event(TranscriptEvent {
+                ts: "2026-12-29T00:00:00.000Z".to_string(),
+                thread_id: "th-img".to_string(),
+                direction: TranscriptDirection::Server,
+                payload,
+                extra: Map::new(),
+            })
+            .unwrap();
+
+        let jsonl = fs::read_to_string(service.transcript_file_path("th-img").unwrap()).unwrap();
+        assert!(!jsonl.contains(&b64), "raw base64 should not stay in jsonl");
+        assert!(jsonl.contains(TRANSCRIPT_ASSET_RAW_PREFIX));
+        let assets_dir = service.transcript_assets_dir("th-img").unwrap();
+        let asset_files: Vec<_> = fs::read_dir(&assets_dir).unwrap().collect();
+        assert_eq!(asset_files.len(), 1, "identical images should deduplicate");
+
+        let reloaded = service.read_transcript("th-img").unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(
+            reloaded[0].payload["params"]["item"]["result"]["parts"][0]["source"]["data"],
+            json!(b64)
+        );
+        assert_eq!(
+            reloaded[0].payload["params"]["item"]["result"]["parts"][1]["source"]["data"],
+            json!(b64)
+        );
+
+        service.delete_transcript("th-img").unwrap();
+        assert!(!assets_dir.exists());
     }
 }

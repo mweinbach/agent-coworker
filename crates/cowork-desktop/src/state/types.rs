@@ -1002,6 +1002,10 @@ pub struct ThreadRuntime {
     pub last_event_seq: u64,
     #[serde(skip)]
     pub snapshot_required: bool,
+    /// Hashes of serialized tool-call `args` already appended to the local JSONL transcript for
+    /// each `item.id`, so terminal `item/completed` entries don't repeat identical arguments.
+    #[serde(skip)]
+    pub recorded_transcript_tool_inputs: HashMap<String, u64>,
     #[serde(skip)]
     pub stale_snapshot_retries: u8,
 }

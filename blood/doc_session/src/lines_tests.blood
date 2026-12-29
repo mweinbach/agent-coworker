@@ -317,3 +317,20 @@ test "the caret in front of a picture that a paragraph begins with is where the 
         assert d.s.focus.offset == 3 && d.caret().rect.x == before.rect.x && d.caret().rect.y == before.rect.y
     }
 }
+
+test "lines_near finds a text box on the last page of a multi-page paragraph" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let shape = "<wp:extent cx=\"1905000\" cy=\"1270000\"/><wp:docPr id=\"3\" name=\"Box\"/><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp><wps:spPr><a:xfrm><a:ext cx=\"1905000\" cy=\"1270000\"/></a:xfrm><a:prstGeom prst=\"rect\"/></wps:spPr><wps:txbx><w:txbxContent>${para("later box")}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"
+        let inline_box = "<w:r><w:drawing><wp:inline>$shape</wp:inline></w:drawing></w:r>"
+        let d = desk_of(document_with("<w:p>${run(times(2400, "word "))}$inline_box</w:p><w:sectPr>$PAPER</w:sectPr>", [])?)?
+        assert d.s.pages(mut d.fonts).len() >= 3
+        let main = d.s.doc.editor.docx.main
+        let box_p = d.s.doc.editor.docx.package.trees[main].find_all(d.s.doc.editor.docx.body(), "txbxContent")[0]
+        let inner_p = d.s.doc.editor.docx.package.trees[main].find_all(box_p, "p")[0]
+        let inner_id = d.s.doc.editor.docx.id_of(main, inner_p)
+        d.s.enter(.Box(doc_files.At { tree: main, node: box_p }))
+        d.s.page = 0
+        let lines = d.s.lines_near(mut d.fonts, Spot { block: inner_id, offset: 0 })
+        assert !lines.is_empty() && lines[0].page >= 2
+    }
+}

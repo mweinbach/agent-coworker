@@ -280,3 +280,25 @@ test "signed documents are refused and untouched ones stay the same" {
     d.package.set("_xmlsignatures/sig1.xml", std.bytes.of_str("<x/>"))
     assert failure_of(d.package.save()?, "[{'op': 'set_text', 'block': '$id', 'text': 'x'}]").contains("signed")
 }
+
+test "a note mark in a captioned table lands in its cell, not the caption" {
+    let bytes = sample("Intro")?
+    let ops = "[{\"op\":\"insert\",\"at\":\"end\",\"blocks\":[{\"type\":\"table\",\"caption\":\"Table 1\",\"rows\":[[{\"runs\":[{\"text\":\"1\",\"style\":\"\\u0001note\"}]},\"B\"]]},{\"type\":\"paragraph\",\"style\":\"\\u0001note start\",\"text\":\"1\"},{\"type\":\"paragraph\",\"text\":\"Note body.\"},{\"type\":\"paragraph\",\"style\":\"\\u0001note end\",\"text\":\"\"}]}]"
+    let edited = apply(bytes, ops_of(ops)?, sample_options(false))?
+    let text = shown(edited.docx)
+    assert text.contains("Table 1") && text.contains("[^1]: Note body.") && text.contains("[^1]")
+    let x: view office_files.Xml = edited.docx.package.trees[edited.docx.main]
+    assert x.find_all(edited.docx.body(), "footnoteReference").len() == 1
+    for p in x.find_all(edited.docx.body(), "p") {
+        if x.outer(p).contains("Table 1") { assert x.find_all(p, "footnoteReference").is_empty() }
+    }
+}
+
+test "format_cells and merge_cells work when a table has no tblGrid" {
+    let bytes = with_body(sample("x")?, "<w:tbl><w:tblPr/><w:tr><w:tc>${plain_para("a")}</w:tc><w:tc>${plain_para("b")}</w:tc></w:tr></w:tbl>")?
+    let t = ids_of(bytes)?[0].clone()
+    let formatted = run_sample(bytes, "[{'op': 'format_cells', 'table': '$t', 'row': 1, 'column': 2, 'cell_format': {'fill': 'FFEECC'}}]", false)?
+    assert body_xml(formatted.docx).contains("FFEECC")
+    let merged = run_sample(bytes, "[{'op': 'merge_cells', 'table': '$t', 'row': 1, 'column': 1, 'row_count': 1, 'column_count': 2}]", false)?
+    assert shown(merged.docx).contains("| a / b | < |")
+}

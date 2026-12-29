@@ -105,6 +105,7 @@ fn Editor.run_replace_text(mut e: Editor, o: ReplaceTextOp) -> Outcome fails { E
             own = e.replace_in_equations(at, para, o, count, mut written)?
             count += own
             inside += own
+            if own > 0 { text = e.para(at).text.clone() }
         } else if !finder.is_pattern && !is_only_there {
             let case: drawing_math.Case = if o.match_case { .Same } else { .Any }
             is_only_there = para.pieces.any { p => p.kind is .Math(_) && drawing_math.has_letters(e.xml(at.tree), p.node, o.find, case) }

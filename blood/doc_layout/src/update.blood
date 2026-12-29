@@ -299,7 +299,12 @@ fn Sheet.move_blocks(mut s: Sheet, regions: Vec<Region>) {
         if std.mem.take(mut s.check) is .Some(old) {
             let c = old.clone()
             c.block = c.block - r.old_end + r.end
-            if c.cursor.above is .Some(a) { c.cursor.above = .Some(BlockAt { note: a.note, block: a.block - r.old_end + r.end }) }
+            if c.cursor.above is .Some(a) {
+                if a.note == 0 {
+                    if a.block < r.old_end { return }
+                    c.cursor.above = .Some(BlockAt { note: a.note, block: a.block - r.old_end + r.end })
+                }
+            }
             s.check = .Some(c)
         }
         return
@@ -317,8 +322,10 @@ fn Sheet.move_blocks(mut s: Sheet, regions: Vec<Region>) {
         if moved(regions, c.block) is .Some(block) {
             c.block = block
             if c.cursor.above is .Some(a) {
-                let .Some(above) = moved(regions, a.block) else { return }
-                c.cursor.above = .Some(BlockAt { note: a.note, block: above })
+                if a.note == 0 {
+                    let .Some(above) = moved(regions, a.block) else { return }
+                    c.cursor.above = .Some(BlockAt { note: a.note, block: above })
+                }
             }
             s.check = .Some(c)
         }

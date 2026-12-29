@@ -42,7 +42,7 @@ fn box_warp(x: office_files.Xml, shape: doc_files.Shape) -> Option<Warp> {
         let words = std.text.split_whitespace(x.attr(guide, "fmla") ?? "")
         if words.len() != 2 || words[0] != "val" { continue }
         let value = office_files.number_of(words[1]) ?? continue
-        if !(value > -1.0e7 && value < 1.0e7) { continue }
+        if !(value >= -2.16e7 && value <= 2.16e7) { continue }
         match x.attr(guide, "name") ?? "" {
             "adj" | "adj1" => out.first = .Some(value / 100000.0)
             "adj2" => out.second = .Some(value / 100000.0)

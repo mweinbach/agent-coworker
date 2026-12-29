@@ -68,7 +68,11 @@ fn Editor.put_notes(mut e: Editor, tree: u64, mut lists: NewLists, specs: Vec<Bl
     if tree != e.docx.main || !has_marks(specs[which]) { return }
     // The paragraphs with text, which the runs of the spec went into one after the other.
     let paras: Vec<office_files.NodeId> = []
-    for node in nodes { for para in paragraphs_in(e.xml(tree), node) { if !run_nodes(e.xml(tree), para).is_empty() { paras.push(para) } } }
+    let is_table = specs[which] is .Table(_)
+    for node in nodes {
+        if is_table && !e.xml(tree).is(node, "tbl") { continue }
+        for para in paragraphs_in(e.xml(tree), node) { if !run_nodes(e.xml(tree), para).is_empty() { paras.push(para) } }
+    }
     let at: u64 = 0
     for runs in spec_runs(specs[which]) {
         let shown: Vec<Run> = []

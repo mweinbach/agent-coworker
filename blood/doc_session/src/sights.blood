@@ -157,6 +157,19 @@ fn Session.lines_near(mut s: Session, mut fonts: drawing_text.TextFonts, spot: S
             if found is .None { found = s.page_in_table(span, spot.block) }
             return if found is .Some(there) { s.lines_from(mut fonts, there, spot) } else { [] }
         }
+        // A text box lies on one page of the paragraph that holds it, not necessarily the first.
+        if s.story.kind is .Box(_) {
+            if page >= span.first && page <= span.last {
+                let lines = s.lines_on(mut fonts, page, spot.block)
+                if !lines.is_empty() { return s.lines_from(mut fonts, page, spot) }
+            }
+            for p in span.first..=span.last {
+                if p == page { continue }
+                let lines = s.lines_on(mut fonts, p, spot.block)
+                if !lines.is_empty() { return s.lines_from(mut fonts, p, spot) }
+            }
+            return []
+        }
         // A long paragraph goes on from page to page.
         let (low, high) = (span.first, span.last)
         while low < high {

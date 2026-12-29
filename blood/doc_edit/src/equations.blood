@@ -286,7 +286,7 @@ priv fn paragraph_at(text: str, from: u64) -> (u64, bool) {
     while at < text.len() {
         let stop = std.bytes.find_byte(text, at, text.len(), '\n')
         let line = after_signs(text[at..stop]).trim()
-        if line.is_empty() { return (std.num.max(at, from + 1), is_table) }
+        if line.is_empty() || (at > from && fence_in(text[at..stop], (0, 0)).1 > 0) { return (std.num.max(at, from + 1), is_table) }
         if at > from && line.contains("-") && line.contains("|") {
             let is_rule = true
             for i in 0..line.len() { if !(line.byte(i) is '-' | ':' | '|' | ' ') { is_rule = false } }

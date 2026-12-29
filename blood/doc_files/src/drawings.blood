@@ -206,8 +206,8 @@ fn State.group(mut r: State, src: Source, node: office_files.NodeId, transform: 
         let inner = drawing.Rect.new(
             std.f64.clamp(area.x + (at.x - origin.x) * across, 0.0 - FAR, FAR),
             std.f64.clamp(area.y + (at.y - origin.y) * down, 0.0 - FAR, FAR),
-            std.f64.clamp(size.x * across, 0.0 - FAR, FAR),
-            std.f64.clamp(size.y * down, 0.0 - FAR, FAR),
+            std.f64.clamp(size.x * across, 0.0, FAR),
+            std.f64.clamp(size.y * down, 0.0, FAR),
         )
         if !is_frame {
             r.shape(src, child, inner, depth + 1, mut out)

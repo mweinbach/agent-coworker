@@ -341,6 +341,15 @@ pub fn Docx.set_id(mut d: Docx, at: At, id: str) {
     d.package.trees[at.tree].set_attr(at.node, "w14:paraId", id_text(number))
 }
 
+priv fn in_hidden_branch(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    let at = x.parent(node)
+    while at is .Some(above) {
+        if is_hidden_branch(x, above) { return true }
+        at = x.parent(above)
+    }
+    false
+}
+
 /// Gives names to the paragraphs of a part that are new. The same edits always give the same names. This takes as long as
 /// there are changes since the last time.
 pub fn Docx.name_new_paragraphs(mut d: Docx, tree: u64) {
@@ -348,7 +357,7 @@ pub fn Docx.name_new_paragraphs(mut d: Docx, tree: u64) {
     let x: view office_files.Xml = d.package.trees[tree]
     let changed: Option<Vec<office_files.NodeId>> = match d.ids[tree].seen { .Some(v) => x.differences(v), .None => .None }
     if changed is .Some(nodes) {
-        for node in nodes { if x.is(node, "p") && x.is_attached(node) && d.ids[tree].of(x, node).is_none() { new.push(node) } }
+        for node in nodes { if x.is(node, "p") && x.is_attached(node) && !in_hidden_branch(x, node) && d.ids[tree].of(x, node).is_none() { new.push(node) } }
     }
     if changed.is_none() || new.len() > 1 {
         // In the order of the document.

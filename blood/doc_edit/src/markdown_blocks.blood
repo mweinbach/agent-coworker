@@ -402,6 +402,7 @@ priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdow
                 r.is_math = true
                 r.aim = .Code
                 r.aside = ""
+                r.language = ""
             } else {
                 r.start_code()
                 r.language = "${d.text_of(language).trim()}"

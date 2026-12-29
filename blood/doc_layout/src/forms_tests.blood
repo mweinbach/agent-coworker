@@ -214,3 +214,18 @@ test "all shapes on a canvas and in an older group are drawn" {
         assert out.len() == 2
     }
 }
+
+test "angle guide values up to 360 degrees are accepted" {
+    let cases: [(str, f64); 4] = [("10800000", 108.0), ("16200000", 162.0), ("-21600000", -216.0), ("21600000", 216.0)]
+    for (raw, want) in cases {
+        let list = "<a:gd name=\"adj\" fmla=\"val $raw\"/>"
+        let docx = doc_files.Docx.open(document_of("<w:p>${shape_of("", art_text("A"), warped("textArchUp", list), 200, 200)}</w:p>", [], [])?)?
+        let blocks = docx.body_blocks()
+        let .Some(p) = blocks[0].para() else { assert false; return }
+        assert box_warp(docx.package.trees[docx.main], p.objects[0].shapes[0]) == .Some(Warp { name: "textArchUp", first: .Some(want), second: .None })
+    }
+    let docx = doc_files.Docx.open(document_of("<w:p>${shape_of("", art_text("A"), warped("textArchUp", "<a:gd name=\"adj\" fmla=\"val 99999999\"/>"), 200, 200)}</w:p>", [], [])?)?
+    let blocks = docx.body_blocks()
+    let .Some(p) = blocks[0].para() else { assert false; return }
+    assert box_warp(docx.package.trees[docx.main], p.objects[0].shapes[0]) == .Some(Warp { name: "textArchUp", first: .None, second: .None })
+}

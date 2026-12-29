@@ -69,3 +69,14 @@ test "strange branches are no trouble" {
     let _ = body_text(blocks)?
     assert body_text("<mc:Choice Requires=\"w14\"><w:p>${run("x")}</w:p></mc:Choice><mc:Fallback/><w:p>${run("y")}</w:p>")? == "y"
 }
+
+test "name_new_paragraphs skips a single new paragraph in a hidden branch" {
+    let body = "<w:p>${run("top")}</w:p>${either("cx9", "", "<w:p>${run("shown")}</w:p>")}"
+    let d = Docx.open(document_with(body, [])?)?
+    d.name_new_paragraphs(d.main)
+    let choice = d.package.trees[d.main].find_all(d.body(), "mc:Choice")[0]
+    let new_p = d.package.trees[d.main].fragment("<w:p>${run("hidden")}</w:p>")?
+    d.package.trees[d.main].append(choice, new_p)
+    d.name_new_paragraphs(d.main)
+    assert d.package.trees[d.main].attr(new_p, "paraId").is_none()
+}

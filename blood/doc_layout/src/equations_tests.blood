@@ -69,7 +69,7 @@ test "a long equation is split into lines that stay in the column, also when the
             let page = lay_body("<w:p>$one</w:p><w:sectPr>$PAGE$columns</w:sectPr>")?.pages[0].clone()
             assert page.lines.len() > 2
             let width: f64 = if columns == "" { 468.0 } else { 132.0 }
-            for line in page.lines { assert line.rect.w <= width + 0.5 && line.start == 0 || line.start == 3 }
+            for line in page.lines { assert line.rect.w <= width + 0.5 && (line.start == 0 || line.start == 3) }
             for i in 0..60 { assert glyphs_of(page.page.ops, "${1000 + i}", 0.0, 0.0).is_some() }
         }
     }

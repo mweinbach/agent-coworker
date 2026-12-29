@@ -47,6 +47,7 @@ test "dollar signs mark equations when they are asked for" {
         ("| $$a | b$$ |\n|---|---|\n| $$\\|x\\|$$ | $$c$$ |", "| $$a | b$$ |\n|---|---|\n| $$`\\|x\\|`$$ | $$`c`$$ |"),
         ("one $$$$x$$$$ two $$$$\n\nthree$$$$", "one $$`x`$$ two $$$$\n\nthree$$$$"),
         ("$$x\n+y$$ \u{e9}$$\u{3b1}$$", "$$`x +y`$$ \u{e9}$$`\u{3b1}`$$"),
+        ("Cost $$a\n~~~\nx$$\n~~~", "Cost $$a\n~~~\nx$$\n~~~"),
     ] { assert marked_markdown(text)? == wanted }
     let wrong = try marked_markdown("a $$\\frac{$$")
     assert wrong is .Err(e) && e.message.starts_with("The equation \"\\\\frac{\" can't be read as LaTeX.")
@@ -133,4 +134,27 @@ test "equations that may not be edited stay as they are" {
     assert texts_with_latex(open_file(open.bytes)?) == "{u}"
     let marked = apply(restricted(protected("trackedChanges"), para_of(formula("v")))?, edit, sample_options(true))?
     assert body_xml(open_file(marked.bytes)?).contains("<w:del ")
+}
+
+test "a math block that cannot be read does not inherit the previous code language" {
+    let d = open_file(create(NewDocument { markdown: .Some("```python\nx = 1\n```\n\n```math\n\\nothing{\n```") }, sample_options(false))?.bytes)?
+    let x: view office_files.Xml = d.package.trees[d.main]
+    let python_count: u64 = 0
+    for p in x.find_all(d.body(), "p") { if code_language(x, p) == .Some("python") { python_count += 1 } }
+    assert python_count == 1
+    assert texts_with_latex(d).contains("\\nothing{")
+}
+
+test "replacing text after emptying an equation in the same paragraph keeps offsets" {
+    let body = "<w:p>${formula("v")}<w:r><w:t xml:space=\"preserve\"> and v</w:t></w:r></w:p>"
+    let file = with_body(create(NewDocument { markdown: .Some("One") }, sample_options(false))?.bytes, body)?
+    for track in [false, true] {
+        let done = apply(file, sample_ops("[{'op':'replace_text','find':'v','replace':''}]")?, sample_options(track))?
+        assert done.outcomes[0].summary == "replaced 2 matches, 1 of them in equations"
+        let new = open_file(done.bytes)?
+        if !track { assert texts_with_latex(new) == " and " } else {
+            let accepted = apply(done.bytes, sample_ops("[{'op':'accept_changes'}]")?, sample_options(false))?
+            assert texts_with_latex(open_file(accepted.bytes)?) == " and "
+        }
+    }
 }

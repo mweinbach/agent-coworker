@@ -41,3 +41,11 @@ test "a section goes with its slides when that is wanted" {
     assert refused(mut ed, "[{ 'op': 'add_section', 'slide': 2, 'name': '  ' }]")?.contains("cannot be empty")
     assert refused(mut ed, "[{ 'op': 'move_section', 'section': 1, 'position': 2 }]")?.contains("from 1 to 1")
 }
+
+test "moving a slide to its own position keeps its section" {
+    let ed = build(FIVE)?
+    let _ = edited(mut ed, "[{ 'op': 'add_section', 'slide': 1, 'name': 'Intro' }, { 'op': 'add_section', 'slide': 2, 'name': 'Body' }]")?
+    assert parts_of(ed) == "Intro: s256 | Body: s257 s258 s259 s260"
+    let _ = edited(mut ed, "[{ 'op': 'move_slide', 'slide': 1, 'position': 1 }, { 'op': 'move_slide', 'slide': 2, 'position': 2 }]")?
+    assert parts_of(ed) == "Intro: s256 | Body: s257 s258 s259 s260"
+}

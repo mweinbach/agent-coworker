@@ -17,12 +17,19 @@ fn address_of(raw: str) -> Option<str> {
             out.push("%${hex_of(drawing.Color.rgb(c.to_u8(), 0, 0))[0..2]}")
         } else if c >= 0x20 && !(c >= 0x7f && c <= 0x9f) { out.push(std.text.from_scalar(c)) }
     }
-    if out.is_empty() { .None } else { .Some(out) }
+    if out.is_empty() || is_script(out) { .None } else { .Some(out) }
 }
 
 /// Whether a link runs something instead of leading somewhere.
 fn is_script(raw: str) -> bool {
-    let start = std.text.ascii_lower_str(raw.trim().clone())
+    let cleaned = ""
+    for c in raw.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { continue }
+        if cleaned.is_empty() && c == ' ' { continue }
+        cleaned.push(std.text.from_scalar(c))
+        if cleaned.len() >= 24 { break }
+    }
+    let start = std.text.ascii_lower_str(cleaned)
     for name in ["javascript:", "vbscript:", "vnd.sun.star.script:", "macro:", "data:", "service:", "slot:", ".uno:"] { if start.starts_with(name) { return true } }
     false
 }

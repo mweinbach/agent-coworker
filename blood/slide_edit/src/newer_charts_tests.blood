@@ -86,6 +86,13 @@ test "the data of a newer chart can be changed" {
     assert !less.contains("subtotals") && !less.contains("dataLabels") && !less.contains("Start")
 }
 
+test "number_format alone updates a newer chart" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let id = add_newer(mut ed, "waterfall")?
+    let _ = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '$id', 'number_format': '0.00' }]")?
+    assert ed.deck.package.text(newer_part(mut ed))?.contains("formatCode=\"0.00\"")
+}
+
 test "series come and go in a box chart" {
     let ed = build("[{ 'layout': 'blank' }]")?
     let id = add_newer(mut ed, "box_whisker")?

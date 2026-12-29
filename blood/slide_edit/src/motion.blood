@@ -428,9 +428,9 @@ fn Editor.move_animation(mut ed: Editor, map: std.json.Value, mut a: Args) -> An
     let count: u64 = 0
     let sizes: Vec<u64> = []
     for line in lines_of(timeline) {
-        if line.trigger == own.trigger && line.from == own.from { continue }
         if line.trigger == own.trigger {
             if first.is_none() { first = .Some(count) }
+            if line.from == own.from { continue }
             sizes.push(line.count)
         }
         count += 1

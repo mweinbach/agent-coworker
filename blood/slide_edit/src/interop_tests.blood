@@ -332,6 +332,9 @@ fn unpacked(bytes: [u8]) -> std.json.Value fails { office_files.Error } {
 /// the slide after it. In the others, a picture that would lose most of itself in its placeholder shows whole.
 priv const BETTER_CASES: [u64; 3] = [460, 611, 937]
 
+/// Expected refusal for cases 4 and 21, which start a second merge on a covered cell.
+priv const OVERLAP_MERGE_ERROR: str = "Operation 3 (merge_table_cells): Part of this area is already merged. Split it first by merging 1 row and 1 column at its first cell."
+
 /// Every case that comes out otherwise than in Rust, up to `most`, without those in `skipped`.
 fn case_differences(cases: std.json.Value, results: std.json.Value, most: u64, skipped: [u64]) -> str needs { std.sys.Fs } fails { office_files.Error } {
     let b = bench_of()?
@@ -343,7 +346,9 @@ fn case_differences(cases: std.json.Value, results: std.json.Value, most: u64, s
         let found = case_difference(b, case, wanted)?
         // Typing beside a field keeps it here, and only here.
         let is_field = case.get_view("words").is_some() && (found.contains("type=\"slidenum\"") || case.encode().contains("‹#›"))
-        if found != "" && !is_field { out.push("$i ${case.encode()}\n    $found") }
+        // Cases 4 and 21 start a second merge on a covered cell; Rust strips its merge marks and writes overlapping spans.
+        let is_overlap = (i == 4 || i == 21) && found == "It says '$OVERLAP_MERGE_ERROR', and Rust 'did it'"
+        if found != "" && !is_field && !is_overlap { out.push("$i ${case.encode()}\n    $found") }
         if out.len() >= most { return std.text.join(out, "\n") }
     }
     std.text.join(out, "\n")

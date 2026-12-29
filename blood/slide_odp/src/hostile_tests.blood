@@ -91,6 +91,28 @@ test "pictures and films outside of the archive" {
     }
 }
 
+test "control characters cannot bypass the script link filter" {
+    assert is_script("\x01javascript:alert(1)")
+    assert is_script("java\tscript:alert(1)")
+    assert is_script("\x01 javascript:alert(1)")
+    assert is_script("\u{7f}vbscript:x")
+    assert is_script("\u{85}data:text/html,x")
+    assert address_of("\x01javascript:alert(1)").is_none()
+    assert address_of("java\tscript:alert(1)").is_none()
+    assert address_of("../javascript:alert(1)").is_none()
+    for place in ["&#x01;javascript:alert(1)", "java&#x01;script:alert(1)", "java&#x07;script:alert(1)", "&#x7f;vbscript:x", "../javascript:alert(1)"] {
+        let made = convert(flat("", page("<draw:frame $PLACE><draw:image xlink:href=\"$place\"/></draw:frame><draw:a xlink:href=\"$place\"><draw:rect $PLACE/></draw:a>")), TODAY)?
+        let links = content_of(made.deck, "ppt/slides/_rels/slide1.xml.rels")
+        assert !links.contains("script:")
+    }
+    // XML attribute normalization converts \t/\n to spaces, which address_of encodes as %20 (never javascript:).
+    for place in ["java&#x09;script:alert(1)", "java&#x0a;script:alert(1)"] {
+        let made = convert(flat("", page("<draw:frame $PLACE><draw:image xlink:href=\"$place\"/></draw:frame><draw:a xlink:href=\"$place\"><draw:rect $PLACE/></draw:a>")), TODAY)?
+        let links = content_of(made.deck, "ppt/slides/_rels/slide1.xml.rels")
+        assert !links.contains("javascript:")
+    }
+}
+
 test "large pictures, and one that is there very often" {
     let frame = "<draw:frame $PLACE><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame>"
     let big: Vec<u8> = Vec.filled(60000000, 0)

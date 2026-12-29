@@ -144,6 +144,7 @@ fn Writer.gradient(mut w: Writer, scope: Scope, own: odf.Attributes) -> Option<F
     if w.styles.definition(scope, .Opacity, said(own, "opacity-name")) is .Some(other) {
         let fade = odf.Attributes.of(w.files, other)
         let fade_style = said(fade, "style")
+        if fade_style.is_empty() { fade_style = "linear" }
         let shades = placed_stops(w.stops_of(other, fade, true), fade_style, share_of(fade, "border") ?? 0.0)
         if fade_style == style && w.gradient_way(fade, fade_style) == way {
             let merged: Vec<Stop> = []

@@ -125,7 +125,8 @@ fn push_words(mut out: str, line: str) {
         }
         // Up to the next byte that could mean something.
         let end = line.find_byte_from(at + 1) { next => next == '<' || next == '>' || next == '&' } ?? line.len()
-        if !is_mark { out.push(line[at..line.floor_char_boundary(std.num.min(end, at + MAX_CAPTION_TEXT))]) }
+        let left = MAX_CAPTION_TEXT - out.len()
+        if !is_mark { out.push(line[at..line.floor_char_boundary(std.num.min(end, at + left))]) }
         at = end
     }
 }

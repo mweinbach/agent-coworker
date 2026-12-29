@@ -140,3 +140,40 @@ test "masters without a slide go with their themes" {
     assert count_parts(ed, "ppt/theme/") == 1 && count_parts(ed, "ppt/slideMasters/") == 1
     assert titles(mut ed)? == "A | B | C"
 }
+
+test "leaving a layout remaps external links instead of keeping foreign ids" {
+    let ed = build("[{ 'title': 'A', 'body': ['x'] }]")?
+    let part = part_at(mut ed, 1)?
+    let layout = slide_files.linked_part(ed.deck.package, part, "slideLayout") ?? fail error("no layout")
+    ed.deck.package.put_relation(layout, "rId99", "hyperlink", .Address("https://layout.example/"))?
+    ed.deck.package.put_relation(part, "rId99", "hyperlink", .Address("https://slide.example/"))?
+    let ltree = ed.edited(layout)?
+    let lshape: Option<office_files.NodeId> = .None
+    for own in list_shapes(ed.deck.package.trees[ltree]) {
+        if slide_files.Placeholder.of(at(ed.deck.package.trees[ltree], own.node)) is .Some(holder) {
+            if holder.is_title() { lshape = .Some(own.node) }
+        }
+    }
+    let title = lshape ?? fail error("no layout title")
+    let body = ed.deck.package.trees[ltree].child(title, "txBody") ?? fail error("no txBody")
+    let lst = ed.deck.package.trees[ltree].ensure_after(body, "a:lstStyle", ["bodyPr"])
+    ed.deck.package.trees[ltree].remove_all(lst, ["lvl1pPr"])
+    let lvl = ed.deck.package.trees[ltree].fragment("<a:lvl1pPr><a:defRPr><a:hlinkClick r:id=\"rId99\"/></a:defRPr></a:lvl1pPr>")?
+    ed.deck.package.trees[ltree].insert_after_tags(lst, lvl, ["defPPr"])
+    reopen(mut ed)?
+    let tree = ed.edited(part)?
+    let shape: Option<office_files.NodeId> = .None
+    for own in list_shapes(ed.deck.package.trees[tree]) {
+        if slide_files.Placeholder.of(at(ed.deck.package.trees[tree], own.node)) is .Some(holder) {
+            if holder.is_title() { shape = .Some(own.node) }
+        }
+    }
+    let own = shape ?? fail error("no slide title")
+    ed.leave_layout(part, tree, own)?
+    let links = tagged(ed.deck.package.trees[tree], own, "hlinkClick")
+    assert links.len() == 1
+    let id = ed.deck.package.trees[tree].rel_id(links[0], "id") ?? ""
+    assert id != "rId99"
+    let rel = ed.deck.package.relation(part, id)? ?? fail error("missing relation")
+    assert rel.is_external && rel.target == "https://layout.example/"
+}

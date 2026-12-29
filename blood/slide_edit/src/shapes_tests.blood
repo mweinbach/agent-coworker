@@ -123,6 +123,15 @@ test "table edits keep merged cells whole" {
     assert told(shape_in(shown(mut ed, 1)?, "4"), "rows") == "[['a\\nb\\nd\\ne',null,null,''],[null,null,null,'f'],['g','new','h','i']]"
 }
 
+test "merging starting on a covered cell is refused without corrupting the table" {
+    let ed = build("[{ 'layout': 'table', 'title': 'T', 'table': [['a', 'b', 'c'], ['d', 'e', 'f'], ['g', 'h', 'i']] }]")?
+    let _ = edited(mut ed, "[{ 'op': 'merge_table_cells', 'slide': 1, 'shape': '4', 'row': 1, 'column': 1, 'rows': 2, 'columns': 2 }]")?
+    let before = xml_at(mut ed, 1)?
+    assert refused(mut ed, "[{ 'op': 'merge_table_cells', 'slide': 1, 'shape': '4', 'row': 1, 'column': 2, 'rows': 1, 'columns': 2 }]")?.contains("already merged")
+    assert refused(mut ed, "[{ 'op': 'merge_table_cells', 'slide': 1, 'shape': '4', 'row': 2, 'column': 1, 'rows': 2, 'columns': 1 }]")?.contains("already merged")
+    assert xml_at(mut ed, 1)? == before
+}
+
 const CHART: str = "ppt/charts/chart1.xml"
 
 /// A column chart with a line over it and dates along the bottom, and the id of its shape.

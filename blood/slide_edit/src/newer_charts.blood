@@ -364,7 +364,7 @@ fn Editor.set_newer_data(mut ed: Editor, spot: Spot, chart: str, map: std.json.V
     let out = ed.about(spot)
     if !ed.deck.package.trees[tree].full_name(ed.deck.package.trees[tree].root()).starts_with("cx:") { fail error("This chart uses unusual XML names and cannot be edited.") }
     if series.is_none() && categories.is_some() { fail error("Give 'series' too when you change 'categories'.") }
-    if series.is_none() && title.is_none() && legend.is_none() && labels.is_none() { fail error("Give 'series', 'title', 'legend', or 'data_labels'.") }
+    if series.is_none() && format.is_none() && title.is_none() && legend.is_none() && labels.is_none() { fail error("Give 'series', 'number_format', 'title', 'legend', or 'data_labels'.") }
     if series is .Some(list) {
         if kind == "" { fail error("This chart type cannot be edited.") }
         if kind == "map" { fail error("The data of map charts cannot be edited, as PowerPoint asks a service on the internet where the regions are.") }

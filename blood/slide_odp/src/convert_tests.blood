@@ -110,6 +110,16 @@ test "the automatic color of text can be read on every ground" {
     assert !light.contains("<a:srgbClr val=\"FFFFFF\"/>") && !light.contains("<a:alpha")
 }
 
+test "gradient opacity without style defaults to linear" {
+    let shared = "<draw:gradient draw:name=\"G\" draw:style=\"linear\" draw:start-color=\"#ff0000\" draw:end-color=\"#0000ff\" draw:angle=\"0\"/><draw:opacity draw:name=\"O\" draw:start=\"100%\" draw:end=\"0%\" draw:angle=\"0\"/>"
+    let styles = "<style:style style:name=\"S\" style:family=\"graphic\"><style:graphic-properties draw:fill=\"gradient\" draw:fill-gradient-name=\"G\" draw:opacity-name=\"O\"/></style:style>"
+    let shape = "<draw:rect draw:style-name=\"S\" svg:width=\"5cm\" svg:height=\"2cm\" svg:x=\"1cm\" svg:y=\"1cm\"/>"
+    let made = convert(flat_with(shared, styles, "<style:master-page style:name=\"M\"/>", page(shape)), TODAY)?
+    assert !made.notes.contains(Remark.FillPlaces.text())
+    let xml = content_of(made.deck, "ppt/slides/slide1.xml")
+    assert xml.contains("<a:srgbClr val=\"FF0000\"/>") && xml.contains("<a:srgbClr val=\"0000FF\"><a:alpha val=\"0\"/></a:srgbClr>")
+}
+
 test "what isn't a presentation" {
     let text = std.text.from_utf8_lossy(flat("", page("")))
     assert outcome(std.bytes.of_str(text)) == "short"

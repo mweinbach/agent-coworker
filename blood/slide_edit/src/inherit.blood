@@ -71,8 +71,9 @@ fn Editor.adopt_links(mut ed: Editor, heir: Heir, copy: office_files.NodeId) fai
         for a in ed.deck.package.trees[heir.tree].attrs(e) {
             if !a.name.starts_with("r:") { continue }
             let .Some(own) = found_link(slide_files.Links.of(ed.deck.package, heir.owner), a.value) else { continue }
-            if own.is_external || own.path == "" { continue }
-            let id = ed.deck.package.relate(heir.part, own.word(), .Part(own.path.clone()))?
+            if !own.is_external && own.path == "" { continue }
+            let to: office_files.To = if own.is_external { .Address(own.target.clone()) } else { .Part(own.path.clone()) }
+            let id = ed.deck.package.relate(heir.part, own.word(), to)?
             ed.deck.package.trees[heir.tree].change_attr(e, a.name, id)
         }
     }

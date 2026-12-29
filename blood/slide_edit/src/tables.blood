@@ -583,9 +583,11 @@ fn merge_cells(mut x: office_files.Xml, cells: Cells, start: (u64, u64), size: (
     let ((row, column), (rows, columns)) = (start, size)
     let first = cells.all[row][column]
     // Take apart a merged cell that starts here first.
-    let (old_rows, old_columns) = (plus(row, span_at(x, first, "rowSpan")), plus(column, span_at(x, first, "gridSpan")))
-    for r in row..std.num.min(old_rows, cells.height()) {
-        for c in column..std.num.min(old_columns, cells.width()) { for name in SPANS { x.remove_attr(cells.all[r][c], name) } }
+    if !is_covered(x, first, .Rows) && !is_covered(x, first, .Columns) {
+        let (old_rows, old_columns) = (plus(row, span_at(x, first, "rowSpan")), plus(column, span_at(x, first, "gridSpan")))
+        for r in row..std.num.min(old_rows, cells.height()) {
+            for c in column..std.num.min(old_columns, cells.width()) { for name in SPANS { x.remove_attr(cells.all[r][c], name) } }
+        }
     }
     let words: Vec<office_files.NodeId> = []
     for r in row..row + rows {

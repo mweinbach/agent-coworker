@@ -201,7 +201,7 @@ pub fn Filter.read(raw: str) -> Option<Filter> {
     if name == "wipe" { return .Some(.Wipe(edge ?? .Left)) }
     if name == "slide" { return .Some(.Slide(edge ?? .Left)) }
     if name == "stretch" { return .Some(.Stretch(edge)) }
-    if name == "barn" { return .Some(.Barn { upright: detail.ends_with("Vertical"), inward: detail.starts_with("in") }) }
+    if name == "barn" { return .Some(.Barn { upright: small.ends_with("vertical"), inward: small.starts_with("in") }) }
     if name == "box" { return .Some(.Box(inward)) }
     if name == "circle" { return .Some(.Circle(inward)) }
     if name == "diamond" { return .Some(.Diamond(inward)) }
@@ -214,7 +214,7 @@ pub fn Filter.read(raw: str) -> Option<Filter> {
     if name == "randombar" { return .Some(.RandomBars(upright)) }
     if name == "dissolve" || name == "pixelate" { return .Some(.Dissolve) }
     // The direction names where it goes, so it starts across from there.
-    if name == "strips" { return .Some(.Strips { right: detail.ends_with("Left"), bottom: detail.starts_with("up") }) }
+    if name == "strips" { return .Some(.Strips { right: small.ends_with("left"), bottom: small.starts_with("up") }) }
     .None
 }
 

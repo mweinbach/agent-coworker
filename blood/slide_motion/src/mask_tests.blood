@@ -56,6 +56,10 @@ test "names of filters are read as programs write them" {
     assert Filter.read(" Wipe( LEFT ) ; fade") == .Some(.Wipe(.Left))
     assert Filter.read("stretch(across)") == .Some(.Stretch(.None))
     assert Filter.read("pixelate") == .Some(.Dissolve)
+    assert Filter.read("barn(invertical)") == .Some(.Barn { upright: true, inward: true })
+    assert Filter.read("barn(INVERTICAL)") == .Some(.Barn { upright: true, inward: true })
+    assert Filter.read("strips(upleft)") == .Some(.Strips { right: true, bottom: true })
+    assert Filter.read("strips(UPLEFT)") == .Some(.Strips { right: true, bottom: true })
     assert Filter.read("") == .None
 }
 

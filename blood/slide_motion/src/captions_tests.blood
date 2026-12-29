@@ -37,3 +37,11 @@ test "long captions are cut" {
     let many = "00:00.000 --> 00:01.000\na\n\n".repeat(60000)
     assert captions(std.bytes.of_str("WEBVTT\n\n$many")).len() == MAX_CAPTIONS
 }
+
+test "multi-line and tagged captions respect MAX_CAPTION_TEXT" {
+    let head = "WEBVTT\n\n00:00.000 --> 00:01.000\n"
+    let two_lines = captions(std.bytes.of_str("$head${"a".repeat(MAX_CAPTION_TEXT - 2)}\n${"b".repeat(MAX_CAPTION_TEXT)}"))
+    assert two_lines.len() == 1 && two_lines[0].text.len() == MAX_CAPTION_TEXT
+    let same_line = captions(std.bytes.of_str("$head${"a".repeat(MAX_CAPTION_TEXT - 5)}<i>${"b".repeat(MAX_CAPTION_TEXT)}</i>"))
+    assert same_line.len() == 1 && same_line[0].text.len() == MAX_CAPTION_TEXT
+}

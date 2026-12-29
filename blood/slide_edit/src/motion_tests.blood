@@ -141,6 +141,16 @@ test "an animation can wait for a click on a shape and stop doing so" {
     assert begins(mut ed, 9)? == ""
 }
 
+test "a lone triggered animation keeps its position bounds" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.title}', 'effect': 'fade' }, { 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'zoom' }, { 'op': 'change_animation', 'slide': 1, 'animation': 2, 'trigger': '${m.box}' }]")?
+    assert moves(mut ed, 1, "effect")? == "fade | zoom"
+    let stayed = edited(mut ed, "[{ 'op': 'move_animation', 'slide': 1, 'animation': 2, 'position': 2 }]")?
+    assert told(stayed, "0.animation") == "2"
+    assert refused(mut ed, "[{ 'op': 'move_animation', 'slide': 1, 'animation': 2, 'position': 1 }]")?.contains("positions 2 to 2")
+}
+
 test "paragraph animations follow the text" {
     let m = moving()?
     let ed: Editor = m.ed

@@ -511,9 +511,9 @@ fn Editor.move_slide(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer
         ed.deck.package.trees[tree].detach(all[from])
         if to > from { ed.deck.package.trees[tree].insert_after(all[to], all[from]) } else { ed.deck.package.trees[tree].insert_before(all[to], all[from]) }
         ed.list_changed()
+        ed.move_section(number, position)?
+        ed.sort_sections()
     }
-    ed.move_section(number, position)?
-    ed.sort_sections()
     Answer {}.text("slide", slide.id).count("from", slide.index + 1).count("position", position + 1)
 }
 

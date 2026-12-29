@@ -119,7 +119,8 @@ priv fn node_body(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, roo
         "Sparkline" => sparkline(mut v,p,n.numbers("values"),n.word("kind"),n.tone().ink(p,p.accent),std.num.min(width,n.size("width",width,32.0,768.0)),n.size("height",36.0,14.0,120.0),n.number("target"))
         "Diff" => changes_view(mut v,p,n,width)
         "Table" => grid_table(s,mut v,p,b,n,width)
-        "CodeBlock" | "Mermaid" => code_view(s,mut v,p,b,n,width)
+        "CodeBlock" => if n.shot != "" { graphic_view(s,mut v,p,n,width) } else { code_view(s,mut v,p,b,n,width) }
+        "Mermaid" => if n.shot != "" { graphic_view(s,mut v,p,n,width) } else { code_view(s,mut v,p,b,n,width) }
         "Terminal" => terminal_view(s,mut v,p,b,n,width)
         "Timeline" => timeline_view(mut v,p,b,n,width)
         "Steps" => steps_view(mut v,p,b,n,width)

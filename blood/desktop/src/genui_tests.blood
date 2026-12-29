@@ -223,6 +223,17 @@ test "a code holds short texts in a small square and long ones in a larger one" 
     assert last == QR_SIZE && qr_pixels("",1).is_none() && qr_pixels("q".repeat(719),1).is_none()
 }
 
+test "a mermaid view is drawn, and empty or unknown kinds are refused" {
+    provide { std.sys.Clock.Test } {
+        let diagram = view_of("<Mermaid code={`flowchart LR\nA --> B`} />")
+        assert diagram.fault == "" && diagram.shot.starts_with("g:m:")
+        assert view_of("<Mermaid code=\"\" />").fault == "Diagram markup is missing."
+        assert view_of("<Mermaid code={`erDiagram\nA ||--|| B`} />").fault == "This diagram type isn’t supported."
+        let fenced = view_of("<CodeBlock language=\"mermaid\" code={`flowchart TD\nA --> B`} />")
+        assert fenced.fault == "" && fenced.shot.starts_with("g:m:")
+    }
+}
+
 test "words in a warning keep their look, and a formula with doubled backslashes is read" {
     provide { std.sys.Clock.Test } {
         let n = view_of("<Callout>Has <strong>bold</strong> and <code>code</code></Callout>")

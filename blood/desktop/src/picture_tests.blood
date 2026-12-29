@@ -25,6 +25,15 @@ test "pictures inside a message are decoded, and broken ones are refused" {
     assert out[2].image.is_some() && out[2].base > 0.0
 }
 
+test "a mermaid flowchart is drawn" {
+    let src = "flowchart LR\nA --> B"
+    let kit = PictureFonts { letters: [] }
+    let out = draw_pictures([PictureJob { key: mermaid_key(src,false), what: .Mermaid { code: src.clone(), dark: false } }],mut kit)
+    assert out[0].image.is_some() && out[0].width > 1.0 && out[0].height > 1.0
+    let empty = draw_pictures([PictureJob { key: "bad", what: .Mermaid { code: "erDiagram\nA ||--|| B", dark: false } }],mut kit)
+    assert empty[0].image.is_none()
+}
+
 test "a picture is asked for once, and the oldest ones make room" {
     let t = Shots {}
     let blocks = rich_text("Both $$$$x$$$$ and $$$$x$$$$ and ![a](data:image/png;base64,aGk=)")

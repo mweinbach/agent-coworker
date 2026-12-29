@@ -72,6 +72,19 @@ test "links to files open in the ways that models write them" {
     assert rich_text("```\n[x](a b.docx)\n```")[0].body == "[x](a b.docx)"
 }
 
+test "a mermaid fence keeps its source and is asked for as a drawing" {
+    let all = rich_text("```mermaid\nflowchart LR\nA --> B\n```")
+    assert all.len() == 1 && is_mermaid(all[0].tag) && all[0].kind == .Code && all[0].body.contains("flowchart")
+    assert mermaid.may_draw(all[0].body)
+    assert !mermaid.may_draw("erDiagram\nA ||--|| B")
+    let t = Shots {}
+    t.clock = 1
+    t.need_blocks(all,9,false)
+    assert t.jobs.len() == 1
+    t.need_blocks(all,9,false)
+    assert t.jobs.len() == 1
+}
+
 test "equations between single signs and round brackets are read, and prices are not" {
     let cases = [
         (r"So \(x^2\) and $E = mc^2$, with $n$.",r"So <x^2> and <E = mc^2>, with <n>."),

@@ -336,7 +336,7 @@ fn run_program(move run: LiveRun, mut guard: visualization.RunawayGuard, mut kit
             tree = .Some(got.tree)
         }
         let .Some(top) = tree else { fail FileError { message: "The view returned nothing." } }
-        let made = TreeReader { known: run.known.clone() }
+        let made = TreeReader { known: run.known.clone(), dark: run.theme.dark, done: run.done }
         let view = made.read(top)
         Rendered { view, state, drawings: made.drawings, graphics: made.graphics, drawn: draw_pictures(made.jobs,mut kit), empty: !visualization.has_visible_content(top) }
     }

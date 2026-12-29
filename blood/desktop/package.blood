@@ -20,6 +20,7 @@ Package {
         Dep { name: "self_update", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "svg", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
         Dep { name: "doc_edit" }
         Dep { name: "doc_files" }
         Dep { name: "doc_layout" }

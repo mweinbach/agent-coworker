@@ -37,6 +37,8 @@ enum PictureSource {
     File(Vec<u8>), Inline(str), Math(str,MathLook),
     /// A checked SVG, and how large it wants to be.
     Graphic { svg: str, width: f32, height: f32 },
+    /// Mermaid source, and whether the window is dark.
+    Mermaid { code: str, dark: bool },
     Qr(str),
 }
 
@@ -68,6 +70,12 @@ fn math_key(tex: str, look: MathLook) -> str { "m:${if look.display { "d" } else
 
 /// Longer equations stay text.
 priv const MAX_TEX: u64 = 4096
+/// Longer Mermaid stays code. The Blood layout already caps input below this.
+const MAX_MERMAID: u64 = 65536
+
+fn is_mermaid(tag: str) -> bool { std.text.ascii_lower_str(tag) == "mermaid" }
+
+fn mermaid_key(code: str, dark: bool) -> str { "g:m:${if dark { "d" } else { "l" }}:${visualization.svg_markup_hash(code)}" }
 
 fn Shots.get(t: Shots, key: str) -> Option<Shot> { t.known.get_cloned(key) }
 
@@ -106,6 +114,15 @@ priv fn Shots.need_math(mut t: Shots, tex: str, look: MathLook) {
 
 priv fn Shots.need_spans(mut t: Shots, spans: Vec<Span>, dark: bool) { for s in spans { if s.math { t.need_math(s.text,MathLook { display: false, dark }) } } }
 
+fn Shots.need_mermaid(mut t: Shots, code: str, dark: bool) {
+    let src = code.trim()
+    if src.is_empty() || src.len() > MAX_MERMAID || !mermaid.may_draw(src) { return }
+    let key = mermaid_key(src,dark)
+    if t.touch(key) { return }
+    t.put(key,Shot { used: t.clock })
+    t.jobs.push(PictureJob { key, what: .Mermaid { code: src.clone(), dark } })
+}
+
 fn Shots.need_blocks(mut t: Shots, blocks: Vec<Block>, most: u64, dark: bool) {
     for i in 0..std.num.min(blocks.len(),most) {
         let b = blocks[i]
@@ -113,6 +130,7 @@ fn Shots.need_blocks(mut t: Shots, blocks: Vec<Block>, most: u64, dark: bool) {
         match b.kind {
             .Image => t.need(b.tag)
             .Math => t.need_math(b.body,MathLook { display: true, dark })
+            .Code => if is_mermaid(b.tag) { t.need_mermaid(b.body,dark) }
             .Table => for r in 0..std.num.min(b.cells.len(),TABLE_ROWS) { for cell in b.cells[r] { t.need_spans(cell,dark) } }
             _ => {}
         }
@@ -333,6 +351,7 @@ fn draw_pictures(move jobs: Vec<PictureJob>, mut kit: PictureFonts) -> Vec<Drawn
                 .Inline(src) => if inline_bytes(src) is .Some(bytes) { read_picture(bytes.view_of(),mut fonts) } else { .None }
                 .Math(tex,look) => draw_equation(mut fonts,tex,look)
                 .Graphic { svg, width, height } => if read_picture(std.bytes.of_str(svg).view_of(),mut fonts) is .Some(d) { .Some(Drawn { key: "", image: d.image, width, height }) } else { .None }
+                .Mermaid { code, dark } => mermaid_drawn(code,dark,mut fonts)
                 .Qr(text) => if qr_pixels(text,1) is .Some((pixels,side)) {
                     .Some(Drawn { key: "", image: .Some(image.Image { w: side.to_u32(), h: side.to_u32(), pixels }), width: side.to_f32(), height: side.to_f32() })
                 } else { .None }
@@ -359,6 +378,14 @@ fn inline_bytes(src: str) -> Option<Vec<u8>> {
     for i in comma+1..src.len() { let b = src.byte(i); if b > 32 { clean.push(b) } }
     let bytes = std.enc.base64_decode_vec_with(clean.view_of(),.Standard,.Lenient) ?? return .None
     .Some(move bytes)
+}
+
+priv fn mermaid_drawn(code: str, dark: bool, mut fonts: drawing_text.TextFonts) -> Option<Drawn> needs { drawing_fonts.FontFiles } {
+    let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+    let svg = mermaid.render_svg(code,style) catch {
+        mermaid.Error.Empty | mermaid.Error.UnsupportedDiagram { .. } | mermaid.Error.Syntax { .. } | mermaid.Error.LimitExceeded { .. } => return .None
+    }
+    if read_picture(std.bytes.of_str(svg).view_of(),mut fonts) is .Some(d) { .Some(Drawn { key: "", image: d.image, width: d.width, height: d.height }) } else { .None }
 }
 
 priv fn read_picture(bytes: [u8], mut fonts: drawing_text.TextFonts) -> Option<Drawn> needs { drawing_fonts.FontFiles } {

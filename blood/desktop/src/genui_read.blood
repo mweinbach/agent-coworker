@@ -41,7 +41,7 @@ priv const GRID_COLUMNS: u64 = 24
 /// Longer texts are compared as a whole.
 priv const COMPARED_WORDS: u64 = 320
 
-struct TreeReader { known: Vec<str> = [], next: u64 = 0, jobs: Vec<PictureJob> = [], drawings: Vec<Block> = [], graphics: Vec<str> = [] }
+struct TreeReader { known: Vec<str> = [], next: u64 = 0, jobs: Vec<PictureJob> = [], drawings: Vec<Block> = [], graphics: Vec<str> = [], dark: bool = false, done: bool = true }
 
 /// An attribute of JSX has no escapes, so `code="\\frac"` arrives with two backslashes. Where every command has them, one goes.
 fn single_backslashes(tex: str) -> str {
@@ -266,7 +266,8 @@ priv fn TreeReader.element(mut r: TreeReader, from: protocol.genui.UiNode) -> No
             if code == "" { code = n.text() }
             while code.ends_with("\n") { code = code[..code.len()-1].clone() }
             let language = std.text.ascii_lower_str(n.word("language"))
-            n.note = [Block { kind: .Code, tag: if n.tag == "Mermaid" { "mermaid" } else { language.clone() }, lines: tinted(code,language), body: code }]
+            if n.tag == "Mermaid" || language == "mermaid" { r.diagram(mut n,code) }
+            else { n.note = [Block { kind: .Code, tag: language.clone(), lines: tinted(code,language), body: code }] }
         }
         "Chart" => match figure_in(n.document()) {
             .Ok(figure) => n.report = .Some(.Chart(figure))
@@ -299,7 +300,22 @@ priv fn TreeReader.element(mut r: TreeReader, from: protocol.genui.UiNode) -> No
 priv fn TreeReader.note(mut r: TreeReader, mut n: Node, text: str) {
     if text.trim_view().is_empty() { return }
     n.note = rich_text(text)
-    for b in n.note { if b.kind is .Image | .Math | .Table || b.spans.any({ s => s.math }) { r.drawings.push(b.clone()) } }
+    for b in n.note { if b.kind is .Image | .Math | .Table || is_mermaid(b.tag) || b.spans.any({ s => s.math }) { r.drawings.push(b.clone()) } }
+}
+
+priv fn TreeReader.diagram(mut r: TreeReader, mut n: Node, code: str) {
+    let body = code.trim()
+    if body.is_empty() {
+        if r.done { n.fault = "Diagram markup is missing." } else { n.shot = mermaid_key(code,r.dark) }
+        return
+    }
+    if body.len() > MAX_MERMAID { n.fault = "This diagram is too large."; return }
+    if !mermaid.may_draw(body) {
+        if r.done { n.fault = "This diagram type isn’t supported." } else { n.shot = mermaid_key(body,r.dark) }
+        return
+    }
+    n.shot = mermaid_key(body,r.dark)
+    r.ask(n.shot,.Mermaid { code: body.clone(), dark: r.dark })
 }
 
 priv fn TreeReader.ask(mut r: TreeReader, key: str, move what: PictureSource) {

@@ -26,7 +26,7 @@
 /// Notices lie above the composer. Rust lays them over its buttons in a narrow window.
 /// Pages that `html_render` made show in the chat at their full height, on macOS. Elsewhere they open in the browser.
 /// Rust also shows them on Windows, and has a larger view of a page.
-/// Pictures from the web are never loaded, and Mermaid diagrams stay code.
+/// Pictures from the web are never loaded. Mermaid diagrams in the chat and in generated UI are drawn.
 /// Icons are the same Lucide outlines, drawn as strokes so every platform shows them alike.
 /// The title bar is 52 points tall, the macOS unified toolbar height. Rust uses 40.
 /// Files that are dropped or pasted from outside the project stay in memory, and nothing is copied into the project.

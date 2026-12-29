@@ -491,7 +491,7 @@ priv fn block_body(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, h
             if spans.len() == 1 { v.describe_heading() }
         }
         .Rule => { v.col("rule",ui.Box { pad: ui.Insets.xy(0.0,8.0) }) { mut v => hairline(mut v,"line",p) } }
-        .Code | .Diff => source_frame(s,mut v,p,b,at,how)
+        .Code | .Diff => if is_mermaid(b.tag) { mermaid_frame(s,mut v,p,b,at,how) } else { source_frame(s,mut v,p,b,at,how) }
         .Table => table(s,mut v,p,b,how.width,t)
         .Math => display_equation(s,mut v,p,b.body,t,how.width)
         .Image => gallery(s,mut v,p,[Picture { src: b.tag.clone(), alt: b.body.clone() }],how.width)
@@ -505,6 +505,44 @@ priv fn block_body(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, h
             else { source_frame(s,mut v,p,b,at,how) }
         }
         _ => flow(s,mut v,p,"text",b.spans,t,how.width)
+    }
+}
+
+/// A Mermaid fence: the drawing when it is ready, a placeholder while it is asked for, or the source when it is too large.
+priv fn mermaid_frame(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: Prose) {
+    let code = b.body.trim()
+    if code.len() > MAX_MERMAID { source_frame(s,mut v,p,b,at,how); return }
+    if code.is_empty() { fault(mut v,p,"empty","Diagram markup is missing.",how.width); return }
+    if !mermaid.may_draw(code) {
+        if how.live { mermaid_placeholder(mut v,p) } else { fault(mut v,p,"kind","This diagram type isn’t supported.",how.width) }
+        return
+    }
+    let key = mermaid_key(code,p.dark)
+    let shot = s.shots.get(key) ?? Shot {}
+    let q = p.on(p.code)
+    v.col("diagram",ui.Box { gap: 6.0 }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 5.0 } }) { mut v =>
+            caption(mut v,"language","mermaid",q.dim,13.0,ui.FACE_MONO,true)
+            if how.key.item != "" { copy_chip(mut v,Paint { dim: q.text, ..q },"copy-excerpt","Copy",s.chat.copied == copy_name(how.key,.Some(at)),.CopyCode { key: how.key.clone(), block: at }) }
+        }
+        if shot.state == .Failed {
+            if how.live { mermaid_placeholder(mut v,p) } else { fault(mut v,p,"failed","Couldn’t render this diagram.",how.width) }
+        } else if shot.width <= 0.0 {
+            mermaid_placeholder(mut v,p)
+        } else {
+            let own = std.num.min(std.num.min(how.width,768.0),shot.width)
+            let size = ui.Size { w: own, h: own*shot.height/shot.width }
+            v.stack("frame",ui.Box.fixed(size.w,size.h)) { mut v =>
+                v.image("image",size,shot.image)
+                v.describe(0u8,"Diagram")
+            }
+        }
+    }
+}
+
+priv fn mermaid_placeholder(mut v: ui.View<Msg>, p: Paint) {
+    v.row("drawing",ui.Box { h: .Fixed { pt: 64.0 }, style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }), align: .Center, justify: .Center }) { mut v =>
+        caption(mut v,"words","Rendering diagram…",p.on(p.soft).dim,13.0,0,false)
     }
 }
 

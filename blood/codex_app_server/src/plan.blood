@@ -21,11 +21,13 @@ pub fn Plan.of(request: inference.StepRequest, setup: Setup) -> Plan {
     let tools = tools_for(request, !rights.target_paths.is_empty())
     let sandbox = sandbox_of(rights, setup, !tools.is_empty())
     let groups = inference.hidden_groups(tools, request.hidden_tools())
+    let own: OwnTools = if tools_off { .Off } else if searches_web(request, sandbox.web_search) { .Search } else { .NoSearch }
     let wired: Vec<std.json.Value> = []
     for t in tools { if !groups.any({ g => g.has(t.name) }) { wired.push(wire_tool(codex_name(t.name), t, false)) } }
     for g in groups { wired.push(wire_group(g)) }
     Plan {
-        config: config_of(request, sandbox.web_search), instructions: instructions_of(request.system_prompt, tools, groups, setup.runtime, tools_off),
+        config: config_of(request, sandbox.web_search),
+        instructions: instructions_of(request.system_prompt, tools, groups, setup.runtime, own),
         allowed: if tools_off { .Some([]) } else { request.allowed_tools.clone() }, tools: wired,
         names: [t.name.clone() for t in tools], sandbox, request: request.clone(),
         setup: setup.clone(),
@@ -76,6 +78,17 @@ pub fn Plan.without_servers(p: Plan, answer: std.json.Value) -> Plan {
     for name in servers.keys_view() { off.push(name, loose.object([("enabled", loose.flag(false))])) }
     let all = config_core.object_of(p.config) ?? Map.new()
     all.insert("mcp_servers", off.finish())
+    let out = p.clone()
+    out.config = config_core.object_value(all)
+    out
+}
+
+/// The plan for the Codex that answered [[hello]] with `greeting`. For most models, the switches in `features` don't turn its
+/// child agents off, but this setting does.
+pub fn Plan.without_agents(p: Plan, greeting: std.json.Value) -> Plan {
+    if !can_turn_agents_off(greeting) { return p.clone() }
+    let all = config_core.object_of(p.config) ?? Map.new()
+    all.insert("agents", loose.object([("enabled", loose.flag(false))]))
     let out = p.clone()
     out.config = config_core.object_value(all)
     out

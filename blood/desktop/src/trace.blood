@@ -224,10 +224,10 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
             }
         }
         if d.command != "" { command_block(s,mut v,p,d.command,wide) }
+        if d.code_text != "" { code_panel(s,mut v,p,"code",d,key,wide) }
         if d.output != "" { set_text(mut v,"output",d.output,Type { ink: p.dim, ..mono },wide) }
         if d.meta != "" { passage(mut v,"meta",d.meta,Type { size: 12.5, height: 18.0, ink: p.dim }) }
         if d.path != "" { set_text(mut v,"path",d.path,p.trace(p.text),wide) }
-        if d.code_text != "" { code_panel(s,mut v,p,"code",d,key,wide) }
         if !d.facts.is_empty() {
             v.col("facts",ui.Box { gap: 6.0 }) { mut v =>
                 for i in 0..d.facts.len() {

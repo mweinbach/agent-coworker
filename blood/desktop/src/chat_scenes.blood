@@ -14,6 +14,7 @@ trace-step
 trace-image
 trace-edit
 trace-live
+trace-scripts
 chat-plan
 chat-plan-open
 chat-plan-long
@@ -109,6 +110,12 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
             if name == "comparison" { s.act(.Chat(.Compare { key: RowKey { index: 1, gen: s.generation, turn: "a", item: "m" }, part: 0 })) }
         }
         "charts" => s.sample_chat("Chart kinds","Show me every kind of chart.",CHART_KINDS)
+        "trace-scripts" => {
+            s.feed = s.new_feed()
+            s.title = "Atlas research"
+            for line in SCRIPT_STEPS.lines() { s.feed.item("a",std.json.Value.parse(line) ?? .Null,true) }
+            for i in 0..s.feed.rows.len() { if s.feed.rows[i].item is "s2" | "s6" { s.act(.Chat(.Step(i))) } }
+        }
         "chat-demo" | "trace-collapsed" | "trace-expanded" | "trace-step" | "trace-image" | "trace-edit" | "trace-live" => s.trace_scene(name)
         "chat-plan" | "chat-plan-open" | "chat-plan-long" => s.plan_scene(name)
         "chat-approval" => { s.trace_scene("chat-demo"); s.receive(DEMO_APPROVAL) }
@@ -421,3 +428,15 @@ priv const SOURCED: str = r##"{"id":"q","type":"userMessage","content":[{"type":
 {"id":"l","type":"toolCall","toolName":"mcp__linear__list_issues","state":"completed","args":{"query":"rust"},"result":{"issues":[]}}
 {"id":"h","type":"toolCall","toolName":"html_render","state":"completed","args":{"html":"<p>chart</p>"},"result":{"ok":true}}
 {"id":"m","type":"agentMessage","text":"The new release makes **LLD** the default linker on Linux [blog.rust-lang.org](https://blog.rust-lang.org/releases/1.90), so large programs link faster.\ue200cite\ue202turn0\ue201 Cargo can now publish a whole workspace at once [Release notes](https://doc.rust-lang.org/stable/releases.html).\n\nNothing in your tracker depends on the old linker.","annotations":[{"type":"url_citation","url":"https://blog.rust-lang.org/releases/1.90","title":"Announcing Rust 1.90.0"},{"type":"url_citation","url":"https://doc.rust-lang.org/stable/releases.html","title":"Rust release notes"}]}"##
+
+/// Scripts of Codex: each says what it was for.
+priv const SCRIPT_STEPS: str = r##"{"id": "q", "type": "userMessage", "content": [{"type": "text", "text": "Review the research in my Atlas folder and tell me where the numbers disagree."}]}
+{"id":"s1","type":"toolCall","toolName":"codeExecution","state":"completed","args":{"code":"const found = ALL_TOOLS.filter(t => /skill|pdf|spreadsheet/i.test(t.name));\ntext(found.map(t => t.name).join(\"\\n\"));"},"result":[{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"cowork__skill\ncowork__pdf_text\ncowork__sheet_read"}]}
+{"id":"s2","type":"toolCall","toolName":"codeExecution","state":"completed","args":{"code":"// List the source files by year\nconst years = [2024, 2025, 2026];\ntext(years.map(y => `Atlas ${y}.xlsx`).join(\"\\n\"));"},"result":[{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"Atlas 2024.xlsx\nAtlas 2025.xlsx\nAtlas 2026.xlsx"}]}
+{"id":"p","type":"toolCall","toolName":"update_plan","state":"completed","args":{"plan":[{"step":"Find the research","status":"in_progress"},{"step":"Compare the numbers","status":"pending"}]},"result":{}}
+{"id":"c1","type":"toolCall","toolName":"commandExecution","state":"completed","args":{"command":"/bin/zsh -lc \"rg --files --hidden AtlasResearch/outputs\"","cwd":"/Example/AtlasResearch"},"result":{"aggregatedOutput":"outputs/model.xlsx","exitCode":0}}
+{"id":"s3","type":"toolCall","toolName":"codeExecution","state":"completed","args":{"code":"const share = 41.2 / 163.8;\ntext(share.toFixed(3));"},"result":[{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"0.252"}]}
+{"id":"s4","type":"toolCall","toolName":"codeExecution","state":"completed","args":{"cell_id":"7"},"result":"Script completed\nWall time 12.4 seconds\nOutput:\nAll sheets were read."}
+{"id":"s5","type":"toolCall","toolName":"exec_command + update_plan","state":"completed","args":{"code":"await tools.update_plan({ plan: [] });\nconst r = await tools.exec_command({ cmd: \"rg -n 'data center' notes\" });\ntext(r.output);"},"result":[{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"notes/us.md:4: data center buildout"}]}
+{"id":"s6","type":"toolCall","toolName":"codeExecution","state":"completed","args":{"code":"text(rows.length);"},"result":[{"type":"input_text","text":"Script failed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"ReferenceError: rows is not defined"}]}
+{"id": "m", "type": "agentMessage", "text": "I found three regional notes, three PDFs and an Excel model."}"##

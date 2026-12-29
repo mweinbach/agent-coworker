@@ -49,7 +49,7 @@ priv fn checked(name: str, text: str) -> std.json.Value fails { tool_core.Error 
     fail tool_core.error("No tool named ${name}")
 }
 
-test "the first Rust catalog has these three tools" {
+test "the first Rust catalog has these four tools" {
     provide { std.sys.Host } {
         let (tools, _) = (interop.cases_of("cowork-tools", "code_mode", "catalogs")?, ())
         let n: u64 = 0
@@ -61,7 +61,7 @@ test "the first Rust catalog has these three tools" {
                 n += 1
             }
         }
-        assert n == 3
+        assert n == 4 && definitions().len() == 4
     }
 }
 

@@ -389,18 +389,42 @@ fn answer(v: std.json.Value) -> tool_core.Output fails { tool_core.Error } {
     .Content([.Text { text: UNTRUSTED }, .Text { text }])
 }
 
+/// Most pages of one [[Book.render]], and how many when nobody says which.
+const DRAWN_PAGES: u64 = 8
+const USUAL_PAGES: u64 = 4
+
 fn Book.render(mut d: Book, file: str, args: std.json.Value, can_see: bool) -> tool_core.Output needs { tool_core.Host } fails { tool_core.Error } {
-    let index = d.page(args)?
-    let page = d.pages[index]
-    let scene = d.scene(page)?
-    let dpi = scalar(args, "dpi", 110.0)
-    tool_core.check_cancelled()?
-    let p = d.page_picture(scene, dpi, flag(args, "annotations", true))?
-    tool_core.check_cancelled()?
-    let (width, height, count, n) = (p.width, p.height, d.pages.len(), index + 1)
+    let spec = string(args, "pages").trim()
+    let indices: Vec<u64> = if spec.is_empty() && integer(args, "page", 0) > 0 { [d.page(args)?] } else { selected(spec, d.pages.len())? }
+    let count = d.pages.len()
     if !can_see {
-        return .Text("Rendered $file page $n/$count (${width}x$height px), but the current model does not support image inputs. Use pdf_text, pdf_annotations, or pdf_find instead.")
+        return .Text("$file has $count page(s), but the current model does not support image inputs. Use pdf_text, pdf_annotations, or pdf_find instead.")
     }
-    let encoded = std.enc.base64_str(png(p)?, .Standard)
-    .Content([.Text { text: UNTRUSTED }, .Text { text: "PDF page $n of $count ($file, ${width}x$height px)" }, tool_core.image("image/png", encoded)])
+    let most = std.num.min(indices.len(), if spec.is_empty() { USUAL_PAGES } else { DRAWN_PAGES })
+    let dpi = scalar(args, "dpi", 110.0)
+    let out: Vec<inference.ToolResultPart> = [.Text { text: UNTRUSTED }]
+    for index in indices[..most] {
+        tool_core.check_cancelled()?
+        let made = try {
+            let scene = d.scene(d.pages[index])?
+            let p = d.page_picture(scene, dpi, flag(args, "annotations", true))?
+            (p.width, p.height, std.enc.base64_str(png(p)?, .Standard))
+        }
+        match move made {
+            .Ok((width, height, data)) => {
+                out.push(.Text { text: "PDF page ${index + 1} of $count ($file, ${width}x$height px)" })
+                out.push(tool_core.image("image/png", data))
+            }
+            .Err(e) => {
+                // The other pages can still be seen.
+                if most == 1 { fail e }
+                out.push(.Text { text: "PDF page ${index + 1} of $count can't be drawn: ${e.message}" })
+            }
+        }
+    }
+    tool_core.check_cancelled()?
+    if most < indices.len() {
+        out.push(.Text { text: "Pages ${page_ranges(indices[most..])} are not shown. Pass them as 'pages', at most $DRAWN_PAGES per call." })
+    }
+    .Content(out)
 }

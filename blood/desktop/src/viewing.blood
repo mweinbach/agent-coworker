@@ -1,6 +1,6 @@
 /// What the assistant knows about the viewer. With each message in the chat goes a note that says which file is open, where
 /// the user is in it and what they selected, so "make this shorter" is enough. The message box shows what goes along, and
-/// the user can leave it out.
+/// the user can dismiss the file there. The note then still says that it is open, and that they dismissed it.
 ///
 /// Different from Rust on purpose: there a second message box under the document sent these facts, and the chat knew nothing.
 namespace desktop
@@ -27,13 +27,14 @@ fn State.viewed_file(s: State) -> str {
 /// What goes along with a message, or null.
 fn State.viewing(s: State) -> std.json.Value {
     let path = s.viewed_file()
-    if path == "" || s.unseen == path { return .Null }
-    let place = s.viewed_place()
-    if s.sheet.is_open() && !s.sheet.raw && s.sheet.cells_text(s.sheet.area()) is .Some(cells) && cells.len() <= MAX_VIEWED_WORDS { place.words = move cells }
+    if path == "" { return .Null }
+    let dismissed = s.unseen == path
+    let place = if dismissed { ViewedPlace {} } else { s.viewed_place() }
+    if !dismissed && s.sheet.is_open() && !s.sheet.raw && !s.sheet.cleared && s.sheet.cells_text(s.sheet.area()) is .Some(cells) && cells.len() <= MAX_VIEWED_WORDS { place.words = move cells }
     let o = std.json.object()
     o.push("path",loose.text(path))
     let where = shorten(place.at,2_000)
-    let seen = s.part_in_view()
+    let seen = if dismissed { "" } else { s.part_in_view() }
     if where != "" && seen != "" { where.push(". ") }
     where.push(seen)
     if where != "" { o.push("place",loose.text(where)) }
@@ -41,6 +42,7 @@ fn State.viewing(s: State) -> std.json.Value {
     if place.words.trim() != "" { o.push("selection",loose.text(place.words)) }
     if s.file_edited() { o.push("unsaved",loose.flag(true)) }
     if !s.file_shown() { o.push("hidden",loose.flag(true)) }
+    if dismissed { o.push("dismissed",loose.flag(true)) }
     let others: Vec<std.json.Value> = []
     for tab in s.chrome.rail { if tab is .File(other) && other != path && other.trim() != "" && other.len() <= 4096 && others.len() < MAX_VIEWED_TABS { others.push(loose.text(other)) } }
     if !others.is_empty() { o.push("otherTabs",loose.list(others)) }
@@ -85,7 +87,7 @@ fn State.viewed_place(s: State) -> ViewedPlace {
         return out
     }
     if s.sheet.is_open() {
-        if !s.sheet.raw { out.at = "${s.sheet.page().name}!${s.sheet.area()}" }
+        if !s.sheet.raw { out.at = if s.sheet.cleared { s.sheet.page().name.clone() } else { "${s.sheet.page().name}!${s.sheet.area()}" } }
         return out
     }
     if s.word_open() {
@@ -138,8 +140,8 @@ fn viewed_line(s: State, mut v: ui.View<Msg>, p: Paint) -> f32 {
     let place = if off { "" } else { s.viewed_place().label() }
     v.row("viewed",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 18.0, right: 8.0 } }) { mut v =>
         symbol(mut v,"icon",if off { "eye-off" } else { "eye" },14.0,if off { p.faint } else { p.dim })
-        caption(mut v,"words",if off { "The assistant isn’t told about $name" } else if place == "" { name.clone() } else { "$name · $place" },if off { p.faint } else { p.dim },13.0,0,true)
-        glyph(mut v,p,"toggle",if off { "eye" } else { "x" },if off { "Tell the assistant about $name" } else { "Don’t tell the assistant about $name" },false,.Rail(.Unsee(if off { "" } else { path.clone() })))
+        caption(mut v,"words",if off { "$name · place not shared" } else if place == "" { name.clone() } else { "$name · $place" },if off { p.faint } else { p.dim },13.0,0,true)
+        glyph(mut v,p,"toggle",if off { "eye" } else { "x" },if off { "Also share where you are in $name" } else { "Only share that $name is open" },false,.Rail(.Unsee(if off { "" } else { path.clone() })))
     }
     24.0
 }

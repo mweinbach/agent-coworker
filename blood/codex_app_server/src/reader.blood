@@ -104,6 +104,7 @@ priv fn TurnReader.take_item(mut r: TurnReader, item: std.json.Value, is_done: b
     r.thoughts.close(mut out)
     let is_new = if is_done { r.tools.end(item, mut out) } else { r.tools.start(item, mut out) }
     if is_new && kind == "commandExecution" { r.scripts.saw_command() }
+    if is_new && kind == WEB_SEARCH { r.scripts.saw_search() }
 }
 
 priv fn TurnReader.place_of(mut r: TurnReader, id: str) -> u64 {

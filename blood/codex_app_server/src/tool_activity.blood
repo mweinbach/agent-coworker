@@ -5,6 +5,16 @@ namespace codex_app_server
 
 priv const COMMAND: str = "commandExecution"
 priv const FILE_CHANGE: str = "fileChange"
+const WEB_SEARCH: str = "webSearch"
+
+/// What a search shows as. The first two are the names that Gemini's own tools have here. Cowork's `webSearch` is another tool.
+priv const SEARCHED: str = "nativeWebSearch"
+priv const OPENED: str = "nativeUrlContext"
+priv const FOUND: str = "nativeFindInPage"
+
+/// The most pages of a search to keep, and the most bytes of what each says.
+priv const MOST_PAGES: u64 = 20
+priv const MOST_SNIPPET: u64 = 500
 
 /// The most bytes of a command's output to show while it runs. Every piece sends all of it again.
 priv const MOST_PREVIEW: u64 = 32 * 1024
@@ -22,7 +32,7 @@ priv struct Tool {
 struct Tools { priv all: Vec<Tool> = [] }
 
 /// Whether the item is a tool.
-fn is_tool(item: std.json.Value) -> bool { (loose.string_at(item, "type") ?? "") is "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" }
+fn is_tool(item: std.json.Value) -> bool { (loose.string_at(item, "type") ?? "") is "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "webSearch" }
 
 fn show_call(id: str, name: str, args: Map<str, std.json.Value>, mut out: Vec<inference.StreamEvent>) {
     out.push(.ToolCallStart { key: id.clone(), name: name.clone(), initial_args: if args.len() > 0 { .Some(args.clone()) } else { .None } })
@@ -44,7 +54,8 @@ fn Tools.start(mut t: Tools, item: std.json.Value, mut out: Vec<inference.Stream
     let id = loose.string_at(item, "id") ?? ""
     if id == "" || t.find(id).is_some() { return false }
     let name = name_of_tool(item)
-    show_call(id, name, arguments_in(item), mut out)
+    // What Codex searches for comes when it's done.
+    if loose.string_at(item, "type") == .Some(WEB_SEARCH) { out.push(.ToolCallStart { key: id.clone(), name: name.clone() }) } else { show_call(id, name, arguments_in(item), mut out) }
     t.all.push(Tool { id, name, is_open: true })
     true
 }
@@ -57,6 +68,7 @@ fn Tools.end(mut t: Tools, item: std.json.Value, mut out: Vec<inference.StreamEv
         t.all[i].is_open = false
         t.all[i].output = ""
     } else { return is_new }
+    if loose.string_at(item, "type") == .Some(WEB_SEARCH) { out.push(.ToolCallEnd { key: id.clone(), name: name_of_tool(item), arguments: .Some(arguments_in(item)) }) }
     let status = loose.string_at(item, "status") ?? ""
     let denied = status == "declined"
     let is_error = denied || status == "failed" || at(item, "success") == loose.flag(false)
@@ -111,6 +123,7 @@ priv fn name_of_tool(item: std.json.Value) -> str {
     match loose.string_at(item, "type") ?? "" {
         "mcpToolCall" => "${loose.string_at(item, "server") ?? "mcp"}.${loose.string_at(item, "tool") ?? "tool"}"
         "dynamicToolCall" => our_name(whole_name(item) ?? "dynamicTool")
+        "webSearch" => match loose.string_at(at(item, "action"), "type") ?? "" { "openPage" => OPENED.clone(), "findInPage" => FOUND.clone(), _ => SEARCHED.clone() }
         kind => kind.clone()
     }
 }
@@ -124,6 +137,15 @@ priv fn arguments_in(item: std.json.Value) -> Map<str, std.json.Value> {
             for c in loose.items_of(at(item, "changes")) { if loose.string_at(c, "path") is .Some(p) { paths.push(p) } }
             if !paths.is_empty() { args.insert("paths", texts(paths)) }
         }
+        "webSearch" => {
+            let action = at(item, "action")
+            for key in ["url", "pattern"] { if loose.text_at(action, key) is .Some(s) { args.insert(key.clone(), loose.text(s)) } }
+            if !args.is_empty() { return args }
+            let asked: Vec<str> = []
+            for q in loose.items_of(at(action, "queries")) { if config_core.non_empty(q.as_str() ?? "") is .Some(s) && !asked.contains(s) { asked.push(s) } }
+            if asked.is_empty() { if config_core.either(trimmed_at(action, "query"), trimmed_at(item, "query")) is .Some(s) { asked.push(s) } }
+            if !asked.is_empty() { args.insert("queries", texts(asked)) }
+        }
         _ => if config_core.object_of(at(item, "arguments")) is .Some(o) { args = o }
     }
     args
@@ -134,8 +156,22 @@ priv fn result_of(item: std.json.Value) -> std.json.Value {
         "commandExecution" => loose.value_at(item, "aggregatedOutput") ?? loose.text("")
         "fileChange" => at(item, "changes")
         "mcpToolCall" => at(item, "result")
+        "webSearch" => pages_in(at(item, "results"))
         _ => with_sources(at(item, "contentItems"), [])
     }
+}
+
+/// The pages that a search found. Codex often doesn't say.
+priv fn pages_in(results: std.json.Value) -> std.json.Value {
+    let pages: Vec<std.json.Value> = []
+    for r in loose.items_of(results) {
+        let .Some(url) = loose.text_at(r, "url") else { continue }
+        if pages.len() == MOST_PAGES { break }
+        let page: Vec<(str, std.json.Value)> = [("title", loose.text(loose.text_at(r, "title") ?? url)), ("url", loose.text(url))]
+        if loose.text_at(r, "snippet") is .Some(s) { page.push(("text", loose.text(s[..s.floor_char_boundary(std.num.min(s.len(), MOST_SNIPPET))].clone()))) }
+        pages.push(loose.object(page))
+    }
+    if pages.is_empty() { loose.object([]) } else { loose.object([("results", loose.list(pages))]) }
 }
 
 priv fn error_result(error: std.json.Value) -> std.json.Value { loose.object([("error", error.clone())]) }

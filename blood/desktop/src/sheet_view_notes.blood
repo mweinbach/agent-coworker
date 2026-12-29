@@ -71,7 +71,7 @@ fn link_address(text: str) -> str {
 
 /// The text of a note beside the selected cell.
 fn sheet_note_box(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
-    if g.drawing.is_some() || !(g.entry is .None) || !(g.drag is .None) { return }
+    if !g.has_cells() || !(g.entry is .None) || !(g.drag is .None) { return }
     let .Some(note) = g.note_at(g.picked.at) else { return }
     if note.text == "" && note.talk.is_empty() { return }
     let r = g.in_grid(g.paper(g.active_area()))

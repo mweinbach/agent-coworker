@@ -7,6 +7,7 @@
 /// [[create]] and [[create_copy]] require a fresh name. Tool results go through [[spill]] once per call.
 ///
 /// Different from Rust on purpose:
+/// - Results for scripts go out whole up to a much higher limit, and so do those of tools that stop by themselves. See [[spill]].
 /// - No mutation lock while a person decides. Compare the approved alias, closest existing parent and
 ///   full stat version after each wait and before publication. A second writer has to take a fresh snapshot.
 /// - The real path comes from the handle. Also reject hard links, dangling final links, set-id files and

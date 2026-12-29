@@ -5,8 +5,8 @@ namespace codex_app_server
 pub enum Ask {
     Answer { result: std.json.Value },
     Refuse { code: i64, message: str },
-    /// Run our tool, and answer with [[tool_answer]].
-    Run { name: str, args: std.json.Value },
+    /// Run our tool, and answer with [[tool_answer]]. `in_script` says that a script gets the answer, not the model.
+    Run { name: str, args: std.json.Value, in_script: bool },
     /// Ask whether Codex may, and answer with [[decision]].
     Approve,
     /// Ask the user. The answer goes to Codex as it is.
@@ -18,6 +18,9 @@ pub enum Ask {
 /// Codex then waits until as many calls without it have come. It counts them itself for its own questions.
 pub fn holds_for_user(begins: bool) -> str { if begins { "thread/increment_elicitation" } else { "thread/decrement_elicitation" } }
 
+/// How Codex begins the ids of calls that a script makes. The others have the id that the model's API gave them.
+priv const SCRIPT_CALL: str = "exec-"
+
 /// Reads a request. Whatever the turn may not use is refused here.
 pub fn Plan.ask(p: Plan, thread_id: str, turn_id: str, method: str, params: std.json.Value) -> Ask {
     // JSON-RPC's codes for bad parameters and unknown methods.
@@ -27,7 +30,7 @@ pub fn Plan.ask(p: Plan, thread_id: str, turn_id: str, method: str, params: std.
             let name = our_name(whole_name(params) ?? "unknown")
             if !p.names.contains(name) { return .Answer { result: tool_answer([text_item("Tool '${name}' is not authorized for this turn.")], true) } }
             let args = at(params, "arguments")
-            .Run { name, args: if args.is_object() { args } else { loose.object([]) } }
+            .Run { name, args: if args.is_object() { args } else { loose.object([]) }, in_script: (loose.string_at(params, "callId") ?? "").starts_with(SCRIPT_CALL) }
         }
         "item/commandExecution/requestApproval" => if allows(p.allowed, SHELL_TOOLS) { .Approve } else { .Answer { result: decision(false) } }
         "item/fileChange/requestApproval" => if allows(p.allowed, FILE_TOOLS) { .Approve } else { .Answer { result: decision(false) } }

@@ -112,7 +112,8 @@ renames, archives or deletes it, moves it to a section or opens it in its own wi
 The button at the right end of the title bar opens the column with the **Files**,
 **Context** and **Sources** tabs. It stands beside the chat, or lies over a window
 narrower than 720 points. A file opens in a tab of its own, which can fill the
-window. A right click on a file attaches, renames or reveals it. Choosing files for starter
+window. All tabs have the same width: the column gets wider when the first file opens
+and stays so until the last one closes. A right click on a file attaches, renames or reveals it. Choosing files for starter
 ideas only uses filenames. It never attaches their contents.
 
 An agent goes on when you open another project. Its folder then stays open next

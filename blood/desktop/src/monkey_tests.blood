@@ -61,6 +61,41 @@ test "a wide sidebar gives way to the chat when the right column is open" {
     assert s.frame(NARROW).side == SIDE_MAX
 }
 
+test "the right column keeps its width from tab to tab" {
+    let s = fixture("chat-demo")
+    s.chrome.rail = [.Files,.Context]
+    s.act(.Rail(.Show(.Context)))
+    assert s.frame(1440.0).rail == 340.0
+    // A helper needs more room, and a file more still. All tabs get it.
+    let helper = RailTab.Agent { id: "a1", name: "web-check" }
+    s.chrome.rail.push(move helper)
+    assert s.frame(1440.0).rail == HELPER_WIDTH
+    let file = RailTab.File("/work/Brief.docx")
+    s.chrome.rail.push(file.clone())
+    for width in [940.0f32,1080.0f32,1440.0f32,2000.0f32] {
+        s.chrome.tab = file.clone()
+        let f = s.frame(width)
+        assert f.rail >= FILE_MIN
+        for tab in s.chrome.rail.clone() {
+            s.chrome.tab = tab.clone()
+            assert s.frame(width).rail == f.rail && s.frame(width).side == f.side
+        }
+    }
+    // Dragging the edge on one tab moves it for all.
+    s.chrome.tab = .Context
+    s.act(.Rail(.Width(600.0)))
+    assert s.frame(1440.0).rail == 600.0
+    s.chrome.tab = file.clone()
+    assert s.frame(1440.0).rail == 600.0
+    // Beside a maximized file the other tabs are narrow again, as they are without files.
+    s.chrome.tab = .Context
+    s.screen = .Preview
+    assert s.frame(1440.0).rail == HELPER_WIDTH
+    s.screen = .Chat
+    s.chrome.rail = [.Files,.Context]
+    assert s.frame(1440.0).rail == 340.0
+}
+
 test "a tab without room for its name still tells it" {
     let s = fixture("chat-demo")
     s.act(.Rail(.Show(.Context)))

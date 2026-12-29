@@ -26,6 +26,8 @@ priv struct Script {
     tools: Vec<str> = [],
     /// One of its tools shows, so it doesn't.
     hidden: bool = false,
+    /// It runs code that an earlier script kept, as in `eval(load("cmd"))`, so `tools` may lack some.
+    runs_kept: bool = false,
     sources: Vec<std.json.Value> = [],
 }
 
@@ -48,14 +50,14 @@ priv fn Scripts.put(mut s: Scripts, script: Script, is_at: Stage) {
 }
 
 /// A command of Codex's own began. It doesn't say which script it comes from, so this only counts if there is just
-/// one that does nothing but run commands.
+/// one that does nothing else, as far as its code says.
 fn Scripts.saw_command(mut s: Scripts) {
     let found: Vec<u64> = []
     for i in 0..s.running.len() {
         let r = s.running[i]
-        if r.is_at is .Started { .. } && (r.tools.contains("execcommand") || r.tools.contains("shellcommand")) { found.push(i) }
+        if r.is_at is .Started { .. } && (r.runs_kept || r.tools.contains("execcommand") || r.tools.contains("shellcommand")) { found.push(i) }
     }
-    if found.len() == 1 && s.running[found[0]].tools.len() == 1 { s.running[found[0]].hidden = true }
+    if found.len() == 1 && s.running[found[0]].only_commands() { s.running[found[0]].hidden = true }
 }
 
 /// Whether a call of one of our tools belongs to a script that shows, so that it doesn't show itself.
@@ -74,6 +76,13 @@ fn Scripts.takes_tool(mut s: Scripts, item: std.json.Value, is_done: bool) -> bo
             return false
         }
     }
+    // The only script that may have called it without naming it.
+    let kept: Vec<u64> = []
+    for i in 0..s.running.len() { if s.running[i].is_at is .Started { .. } && s.running[i].runs_kept { kept.push(i) } }
+    if kept.len() == 1 && s.running[kept[0]].tools.is_empty() {
+        s.running[kept[0]].hidden = true
+        return false
+    }
     for awaited in [false, true] {
         for r in s.running {
             if !r.hidden && (r.is_at is .Awaited { .. }) == awaited && !(r.is_at is .Started { .. }) && r.calls(tool) {
@@ -83,6 +92,11 @@ fn Scripts.takes_tool(mut s: Scripts, item: std.json.Value, is_done: bool) -> bo
         }
     }
     false
+}
+
+priv fn Script.only_commands(s: Script) -> bool {
+    if s.tools.is_empty() { return s.runs_kept }
+    s.tools.len() == 1 && s.tools[0] is "execcommand" | "shellcommand"
 }
 
 priv fn Script.calls(s: Script, tool: str) -> bool { s.tools.contains(plain_name(tool)) || s.tools.contains(plain_name(our_name(tool))) }
@@ -106,8 +120,11 @@ fn Scripts.add(mut s: Scripts, item: std.json.Value, mut out: Vec<inference.Stre
             let names = tools_in_script(code)
             let tools: Vec<str> = []
             for n in names { if !tools.contains(plain_name(n)) { tools.push(plain_name(n)) } }
+            let runs_kept = code.contains("eval(") || code.contains("Function(")
+            // Only a part of what it does would be a wrong name.
+            let name = if runs_kept { UNNAMED.clone() } else { script_name(names) }
             // The call shows once we know whether its tools do.
-            s.put(Script { is_at: .Started { call: call.clone() }, call: call.clone(), name: script_name(names), args: arguments_of(code), tools }, .Started { call })
+            s.put(Script { is_at: .Started { call: call.clone() }, call: call.clone(), name, args: arguments_of(code), tools, runs_kept }, .Started { call })
         }
         "custom_tool_call_output" => {
             let .Some(script) = s.take(.Started { call: call.clone() }) else { return }

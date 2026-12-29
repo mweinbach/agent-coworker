@@ -57,6 +57,12 @@ pub fn run(ctx: tool_core.Context, name: str, args: std.json.Value) -> tool_core
         let page = prepare_document(ctx, args)?
         return inspect(ctx, page, width.to_u32(), appearance, appearances, click)?
     }
+    if name == protocol.html_render.HTML_TO_PDF_TOOL_NAME {
+        return .Json(loose.object([
+            ("available", loose.flag(false)),
+            ("message", loose.text("html_to_pdf is unavailable in this environment (currently macOS only). Create a .docx/.pptx/.xlsx and call office_to_pdf instead.")),
+        ]))
+    }
     if name != protocol.html_render.HTML_RENDER_TOOL_NAME { fail tool_core.error("Unknown HTML tool: ${name}") }
     let title = (loose.string_at(args, "title") ?? "").trim()
     if title == "" { fail tool_core.error("`title` must not be empty.") }

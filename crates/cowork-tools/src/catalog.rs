@@ -17,7 +17,7 @@ use crate::context::{
     ToolOutput, ToolResult,
 };
 use crate::fs_tools::{EditTool, ReadTool, WriteTool};
-use crate::html_render::{HtmlPreviewTool, HtmlRenderTool};
+use crate::html_render::{HtmlPreviewTool, HtmlRenderTool, HtmlToPdfTool};
 use crate::interactive::{AskUserQuestionTool, ShowFileTool, SkillTool, TodoWriteTool};
 use crate::mcp_tools::{
     DEFAULT_TOOL_SEARCH_LIMIT, MAX_TOOL_SEARCH_LIMIT, McpCallTool, McpToolSearchTool,
@@ -135,6 +135,7 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
     // mutating the workspace, so read-only sandboxes and plan-style turns may use them.
     register(Arc::new(HtmlPreviewTool));
     register(Arc::new(HtmlRenderTool));
+    register(Arc::new(HtmlToPdfTool));
     for pdf_tool in all_pdf_tools() {
         register(pdf_tool);
     }

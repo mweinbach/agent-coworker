@@ -22,8 +22,8 @@ use cowork_protocol::html_render::{
     HTML_RENDER_MAX_HEIGHT, HTML_RENDER_MAX_IMAGE_BYTES, HTML_RENDER_MAX_INLINE_CHARS,
     HTML_RENDER_MAX_PAGE_BYTES, HTML_RENDER_MAX_TITLE_CHARS, HTML_RENDER_MAX_WIDTH,
     HTML_RENDER_MEASURE_WIDTHS, HTML_RENDER_MIN_HEIGHT, HTML_RENDER_MIN_WIDTH,
-    HTML_RENDER_THEME_GUIDE, HTML_RENDER_TOOL_NAME, HtmlRenderRef, find_viewport_height_unit,
-    inject_bootstrap, is_valid_attachment_id, starts_with_html_document,
+    HTML_RENDER_THEME_GUIDE, HTML_RENDER_TOOL_NAME, HTML_TO_PDF_TOOL_NAME, HtmlRenderRef,
+    find_viewport_height_unit, inject_bootstrap, is_valid_attachment_id, starts_with_html_document,
 };
 use cowork_sandbox::SandboxPolicy;
 use data_encoding::BASE64;
@@ -34,13 +34,14 @@ use uuid::Uuid;
 
 use crate::context::{
     BuiltinTool, HtmlPreviewRequest, HtmlPreviewResponse, ToolError, ToolExecutionContext,
-    ToolOutput, ToolResult, assert_read_path_allowed, normalize_and_validate_args,
-    resolve_tool_path,
+    ToolOutput, ToolResult, assert_read_path_allowed, assert_write_path_allowed,
+    normalize_and_validate_args, resolve_tool_path,
 };
 use crate::fs_tools::{
     is_symlink_open_error, model_supports_image_input, open_no_follow, open_read_checked,
     restore_blocking_mode,
 };
+use crate::mutation::{ExistingRead, StagedContent, with_file_mutation_staged};
 
 const RENDER_DIR_NAME: &str = "html-renders";
 const SESSION_INDEX_DIR_NAME: &str = "sessions";
@@ -1063,6 +1064,189 @@ impl BuiltinTool for HtmlRenderTool {
     }
 }
 
+pub(crate) struct HtmlToPdfTool;
+
+const HTML_TO_PDF_DESCRIPTION: &str = "Export a self-contained HTML page to a vector PDF file with selectable text, embedded SVG, and CSS styling using the offscreen browser renderer (currently macOS only). Pass exactly one of html, path, or previewId (from an earlier html_preview in this session), plus an output path ending in .pdf. Check the result with pdf_render and present it with showFile.";
+
+#[async_trait]
+impl BuiltinTool for HtmlToPdfTool {
+    fn name(&self) -> &str {
+        HTML_TO_PDF_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        HTML_TO_PDF_DESCRIPTION
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["output"],
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to a full HTML document (.html or .htm), absolute or relative to the working directory."
+                },
+                "html": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": HTML_RENDER_MAX_INLINE_CHARS,
+                    "description": "Full, self-contained HTML document (inline CSS and JS)."
+                },
+                "previewId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Export a prepared page returned by an earlier html_preview call in this session without resending its HTML."
+                },
+                "output": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Path for the .pdf file to write (absolute or relative to the working directory). Must end in .pdf."
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Allow replacing an existing PDF at output (default false)."
+                },
+                "pageSize": {
+                    "type": "string",
+                    "enum": ["letter", "a4"],
+                    "description": "Default layout width preset when width is omitted: letter (816px) or a4 (794px). Default: letter."
+                },
+                "width": {
+                    "type": "integer",
+                    "minimum": HTML_RENDER_MIN_WIDTH,
+                    "maximum": HTML_RENDER_MAX_WIDTH,
+                    "description": "Explicit layout width in CSS pixels (overrides pageSize)."
+                },
+                "appearance": {
+                    "type": "string",
+                    "enum": ["light", "dark"],
+                    "description": "Theme appearance for the exported PDF (default light)."
+                }
+            }
+        })
+    }
+
+    async fn execute(
+        &self,
+        raw: Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResult<ToolOutput> {
+        let mut args = normalize_and_validate_args(&self.input_schema(), &raw)?;
+        let html = args
+            .remove("html")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let path = args
+            .remove("path")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let preview_id_arg = args
+            .remove("previewId")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let output_raw = args
+            .get("output")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("`output` is required.".into()))?
+            .to_owned();
+        if !output_raw.to_ascii_lowercase().ends_with(".pdf") {
+            return Err(ToolError::InvalidArguments(
+                "`output` must end in .pdf.".into(),
+            ));
+        }
+        let overwrite = args
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let default_width = match args.get("pageSize").and_then(Value::as_str) {
+            Some("a4") => 794,
+            _ => 816,
+        };
+        let width = args
+            .get("width")
+            .and_then(Value::as_u64)
+            .unwrap_or(default_width)
+            .clamp(HTML_RENDER_MIN_WIDTH as u64, HTML_RENDER_MAX_WIDTH as u64)
+            as u32;
+        let appearance = args
+            .get("appearance")
+            .and_then(Value::as_str)
+            .unwrap_or("light")
+            .to_owned();
+
+        let target_path = resolve_tool_path(&output_raw, &ctx.working_directory)?;
+        let checked_out = assert_write_path_allowed(&target_path, ctx)?;
+        if !overwrite && fs::symlink_metadata(&checked_out).is_ok() {
+            return Err(ToolError::InvalidArguments(format!(
+                "'{output_raw}' already exists. Pass overwrite: true or choose another output path."
+            )));
+        }
+
+        let ctx_for_prepare = ctx.clone();
+        let (prepared, _) = tokio::task::spawn_blocking(move || {
+            resolve_prepared_html(html, path, preview_id_arg, &ctx_for_prepare)
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))??;
+
+        let Some(bridge) = ctx.html_preview_bridge.as_ref() else {
+            return Ok(ToolOutput::Json(json!({
+                "available": false,
+                "message": "html_to_pdf is unavailable in this environment (currently macOS only). Create a .docx/.pptx/.xlsx and call office_to_pdf instead."
+            })));
+        };
+
+        let pdf_bytes = match bridge
+            .render_pdf(HtmlPreviewRequest {
+                html: prepared,
+                width,
+                appearance: Some(appearance),
+                click_selector: None,
+                measure_widths: Vec::new(),
+            })
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) if err == "unsupported_platform" => {
+                return Ok(ToolOutput::Json(json!({
+                    "available": false,
+                    "message": "html_to_pdf is currently only available on macOS. Create a .docx/.pptx/.xlsx and call office_to_pdf instead."
+                })));
+            }
+            Err(err) => {
+                return Err(ToolError::Execution(format!(
+                    "HTML to PDF export failed: {err}"
+                )));
+            }
+        };
+        let byte_len = pdf_bytes.len();
+        let taken_msg = format!(
+            "'{output_raw}' already exists. Pass overwrite: true or choose another output path."
+        );
+        with_file_mutation_staged(
+            &target_path,
+            ctx,
+            "write",
+            ExistingRead::Prefix(0),
+            move |snapshot| {
+                if !overwrite && snapshot.exists {
+                    return Err(ToolError::InvalidArguments(taken_msg));
+                }
+                Ok((StagedContent::Replace(pdf_bytes), ()))
+            },
+        )
+        .await?;
+
+        Ok(ToolOutput::Json(json!({
+            "path": checked_out.to_string_lossy(),
+            "bytes": byte_len,
+            "width": width,
+        })))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1372,6 +1556,11 @@ mod tests {
                 clicked,
             })
         }
+
+        async fn render_pdf(&self, req: HtmlPreviewRequest) -> Result<Vec<u8>, String> {
+            self.requests.lock().push(req);
+            Ok(b"%PDF-1.4\n%%EOF\n".to_vec())
+        }
     }
 
     #[tokio::test]
@@ -1497,6 +1686,87 @@ mod tests {
                     .as_object()
                     .unwrap()
                     .clone(),
+                    &ctx,
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn html_to_pdf_exports_and_respects_overwrite_and_write_gate() {
+        let (_tmp, mut ctx) = test_ctx();
+        let bridge = std::sync::Arc::new(RecordingPreviewBridge {
+            requests: Mutex::new(Vec::new()),
+        });
+        ctx.html_preview_bridge = Some(bridge.clone());
+        let tools = create_builtin_tools(&ctx);
+
+        let res = tools["html_to_pdf"]
+            .execute(
+                json!({
+                    "html": "<!doctype html><html><body>Hi</body></html>",
+                    "output": "out/report.pdf",
+                    "pageSize": "a4"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap()
+            .to_json_value();
+        assert_eq!(res["width"], 794);
+        assert!(
+            fs::read(ctx.working_directory.join("out/report.pdf"))
+                .unwrap()
+                .starts_with(b"%PDF-")
+        );
+        assert_eq!(
+            bridge.requests.lock()[0].appearance.as_deref(),
+            Some("light")
+        );
+
+        // Refuses to overwrite unless overwrite: true.
+        assert!(
+            tools["html_to_pdf"]
+                .execute(
+                    json!({
+                        "html": "<!doctype html><html><body>Again</body></html>",
+                        "output": "out/report.pdf"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    &ctx,
+                )
+                .await
+                .is_err()
+        );
+        tools["html_to_pdf"]
+            .execute(
+                json!({
+                    "html": "<!doctype html><html><body>Again</body></html>",
+                    "output": "out/report.pdf",
+                    "overwrite": true
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        // Rejects non-.pdf extension and outside paths.
+        assert!(
+            tools["html_to_pdf"]
+                .execute(
+                    json!({ "html": "<html></html>", "output": "out/report.txt" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
                     &ctx,
                 )
                 .await

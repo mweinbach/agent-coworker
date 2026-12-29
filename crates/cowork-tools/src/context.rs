@@ -347,6 +347,12 @@ pub trait HtmlPreviewBridge: Send + Sync {
         let _ = (html, widths);
         Vec::new()
     }
+
+    /// Exports a prepared HTML page to PDF bytes using the offscreen browser helper (macOS only).
+    async fn render_pdf(&self, req: HtmlPreviewRequest) -> Result<Vec<u8>, String> {
+        let _ = req;
+        Err("unsupported_platform".to_owned())
+    }
 }
 
 /// One MCP sampling request (`sampling/createMessage`) in provider-neutral form.

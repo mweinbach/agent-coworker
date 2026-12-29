@@ -218,6 +218,7 @@ static NSString *const kCaptureHookJS =
 @property(nonatomic, copy) NSString *clickSelector;
 @property(nonatomic, strong) NSNumber *clicked;
 @property(nonatomic, assign) BOOL captureScreenshot;
+@property(nonatomic, assign) BOOL renderPdf;
 @property(nonatomic, copy) NSArray<NSNumber *> *measureWidths;
 @property(nonatomic, assign) NSInteger timeoutMs;
 @property(nonatomic, assign) BOOL finished;
@@ -498,7 +499,11 @@ static NSString *const kCaptureHookJS =
                                   intoList:heights
                                 completion:^{
                                   if (strong.finished) return;
-                                  if (strong.captureScreenshot) {
+                                  if (strong.renderPdf) {
+                                    [strong capturePdfWithContentHeight:contentHeight
+                                                               messages:msgs
+                                                          missingImages:missing];
+                                  } else if (strong.captureScreenshot) {
                                     [strong captureWithContentHeight:contentHeight
                                                             messages:msgs
                                                        missingImages:missing
@@ -562,6 +567,50 @@ static NSString *const kCaptureHookJS =
                     [heights addObject:@[ @(w), @(h) ]];
                     [strong measureAtIndex:idx + 1 intoList:heights completion:done];
                   }];
+}
+
+- (void)capturePdfWithContentHeight:(NSInteger)contentHeight
+                           messages:(NSArray *)msgs
+                      missingImages:(NSArray *)missing {
+  if (@available(macOS 11.0, *)) {
+    NSInteger pdfHeight = MAX(contentHeight, kMinHeight);
+    [self resizeToWidth:self.width height:pdfHeight];
+    __weak typeof(self) weakSelf = self;
+    [self.webView
+        callAsyncJavaScript:
+            @"return new Promise(function(r){setTimeout(function(){if(document.documentElement)void document.documentElement.offsetHeight;r(true);},40);});"
+                  arguments:nil
+                    inFrame:nil
+             inContentWorld:WKContentWorld.pageWorld
+          completionHandler:^(id _Nullable result, NSError *_Nullable error) {
+            __strong typeof(weakSelf) strong = weakSelf;
+            if (!strong || strong.finished) return;
+            WKPDFConfiguration *pdfCfg = [[WKPDFConfiguration alloc] init];
+            pdfCfg.rect = NSMakeRect(0, 0, strong.width, pdfHeight);
+            [strong.webView
+                createPDFWithConfiguration:pdfCfg
+                         completionHandler:^(NSData *_Nullable pdfData, NSError *_Nullable pdfErr) {
+                           __strong typeof(weakSelf) s2 = weakSelf;
+                           if (!s2 || s2.finished) return;
+                           if (pdfErr || !pdfData || pdfData.length == 0) {
+                             [s2 finishWithError:pdfErr.localizedDescription
+                                                     ?: @"PDF capture returned no data"];
+                             return;
+                           }
+                           NSString *b64 = [pdfData base64EncodedStringWithOptions:0];
+                           [s2 finishWithDict:@{
+                             @"width" : @(s2.width),
+                             @"contentHeight" : @(contentHeight),
+                             @"capturedHeight" : @(pdfHeight),
+                             @"consoleMessages" : msgs,
+                             @"missingImages" : missing,
+                             @"pdfBase64" : b64,
+                           }];
+                         }];
+          }];
+  } else {
+    [self finishWithError:@"unsupported_platform"];
+  }
 }
 
 - (void)captureWithContentHeight:(NSInteger)contentHeight
@@ -655,6 +704,9 @@ char *cowork_html_preview_run(const char *request_json_utf8) {
     BOOL capture = [req[@"captureScreenshot"] isKindOfClass:[NSNumber class]]
                        ? [req[@"captureScreenshot"] boolValue]
                        : YES;
+    BOOL renderPdf = [req[@"renderPdf"] isKindOfClass:[NSNumber class]]
+                         ? [req[@"renderPdf"] boolValue]
+                         : NO;
     NSArray<NSNumber *> *measureWidths =
         [req[@"measureWidths"] isKindOfClass:[NSArray class]] ? req[@"measureWidths"] : @[];
     NSInteger timeoutMs = [req[@"timeoutMs"] isKindOfClass:[NSNumber class]]
@@ -670,6 +722,7 @@ char *cowork_html_preview_run(const char *request_json_utf8) {
     runner.appearance = appearance;
     runner.clickSelector = clickSelector;
     runner.captureScreenshot = capture;
+    runner.renderPdf = renderPdf;
     runner.measureWidths = measureWidths;
     runner.timeoutMs = timeoutMs;
 

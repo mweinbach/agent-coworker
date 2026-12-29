@@ -36,6 +36,8 @@ use crate::mutation::{
 const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_PASSWORD_FILE_BYTES: u64 = 4096;
 const MAX_TEXT_PAGES: usize = 25;
+const MAX_RENDER_PAGES: usize = 8;
+const DEFAULT_RENDER_PAGES: usize = 4;
 const DEFAULT_RENDER_DPI: f32 = 110.0;
 const MIN_RENDER_DPI: f32 = 36.0;
 const MAX_RENDER_DPI: f32 = 200.0;
@@ -519,7 +521,7 @@ impl BuiltinTool for PdfRenderTool {
     }
 
     fn description(&self) -> &str {
-        "Render a single 1-based PDF page (including annotations, highlights, and form values) to PNG so you can visually inspect it."
+        "Render PDF pages (including annotations, highlights, and form values) to PNG so you can visually inspect them. Ask for all the pages you need in one call, at most 8."
     }
 
     fn input_schema(&self) -> Value {
@@ -527,12 +529,13 @@ impl BuiltinTool for PdfRenderTool {
             "type": "object",
             "properties": {
                 "file": { "type": "string", "description": "Path to the PDF file." },
-                "page": { "type": "integer", "minimum": 1, "description": "1-based page number to render." },
+                "pages": { "type": "string", "description": "1-based page range such as '2', '2-5', or '1,3,7' (max 8 pages). Default: the first 4." },
+                "page": { "type": "integer", "minimum": 1, "description": "One page, instead of 'pages'." },
                 "dpi": { "type": "number", "minimum": 36, "maximum": 200, "description": "Resolution in DPI (default 110, max 200)." },
                 "annotations": { "type": "boolean", "description": "Include annotation appearances (default true)." },
                 "password_file": { "type": "string", "description": "Optional path to a file containing the PDF password on its first line." }
             },
-            "required": ["file", "page"]
+            "required": ["file"]
         })
     }
 
@@ -552,14 +555,31 @@ impl BuiltinTool for PdfRenderTool {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ToolError::InvalidArguments("pdf_render requires 'file'.".into()))?
             .to_owned();
-        let page_1 = raw_args
-            .get("page")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|&v| v >= 1)
-            .ok_or_else(|| {
-                ToolError::InvalidArguments("pdf_render requires 'page' >= 1.".into())
-            })?;
+        let has_page = raw_args.get("page").is_some_and(|v| !v.is_null());
+        let page_1 = if has_page {
+            Some(
+                raw_args
+                    .get("page")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&v| v >= 1)
+                    .ok_or_else(|| {
+                        ToolError::InvalidArguments("pdf_render requires 'page' >= 1.".into())
+                    })?,
+            )
+        } else {
+            None
+        };
+        let pages_spec = raw_args
+            .get("pages")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if page_1.is_some() && pages_spec.is_some() {
+            return Err(ToolError::InvalidArguments(
+                "Provide either 'page' or 'pages', not both.".into(),
+            ));
+        }
         let dpi = raw_args
             .get("dpi")
             .and_then(Value::as_f64)
@@ -579,8 +599,8 @@ impl BuiltinTool for PdfRenderTool {
         let cancel_token = cancel_guard.token.clone();
         let ctx_owned = ctx.clone();
 
-        let (count, width, height, png_bytes) =
-            tokio::task::spawn_blocking(move || -> ToolResult<(usize, u32, u32, Vec<u8>)> {
+        let (count, rendered) = tokio::task::spawn_blocking(
+            move || -> ToolResult<(usize, Vec<(usize, u32, u32, Vec<u8>)>)> {
                 let bytes = read_checked_bytes(&ctx_owned, &resolved, MAX_PDF_BYTES)?;
                 if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
                     return Err(ToolError::Execution("pdf_render cancelled.".into()));
@@ -588,56 +608,88 @@ impl BuiltinTool for PdfRenderTool {
                 let doc = Document::from_bytes(bytes, password.as_deref().map(String::as_str))
                     .map_err(|e| ToolError::Execution(format!("Failed to open PDF: {e}")))?;
                 let count = doc.page_count();
-                let page = page_1 - 1;
-                if page >= count {
-                    return Err(ToolError::InvalidArguments(format!(
-                        "Page {page_1} is out of range (document has {count} pages)."
-                    )));
-                }
-                let size = doc
-                    .page_size(page)
-                    .map_err(|e| ToolError::Execution(e.to_string()))?;
-                let long = size.w.max(size.h).max(1.0);
-                let scale = (dpi / 72.0).min(MAX_RENDER_SIDE / long);
-                let mut req = RenderRequest::page(page, scale);
-                req.annotations = annotations;
-                let bmp = doc.render(&req, &cancel_token).map_err(|e| {
-                    if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
-                        ToolError::Execution("pdf_render cancelled.".into())
-                    } else {
-                        ToolError::Execution(format!("Render failed: {e}"))
+                let indices: Vec<usize> = if let Some(p1) = page_1 {
+                    let page = p1 - 1;
+                    if page >= count {
+                        return Err(ToolError::InvalidArguments(format!(
+                            "Page {p1} is out of range (document has {count} pages)."
+                        )));
                     }
-                })?;
-                if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
-                    return Err(ToolError::Execution("pdf_render cancelled.".into()));
+                    vec![page]
+                } else if let Some(spec) = pages_spec {
+                    let parsed = parse_page_range(&spec, count)
+                        .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+                    if parsed.len() > MAX_RENDER_PAGES {
+                        return Err(ToolError::InvalidArguments(format!(
+                            "pdf_render renders at most {MAX_RENDER_PAGES} pages per call; pass a narrower 'pages' range."
+                        )));
+                    }
+                    parsed
+                } else {
+                    (0..count.min(DEFAULT_RENDER_PAGES)).collect()
+                };
+                let mut out = Vec::with_capacity(indices.len());
+                for page in indices {
+                    if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
+                        return Err(ToolError::Execution("pdf_render cancelled.".into()));
+                    }
+                    let size = doc
+                        .page_size(page)
+                        .map_err(|e| ToolError::Execution(e.to_string()))?;
+                    let long = size.w.max(size.h).max(1.0);
+                    let scale = (dpi / 72.0).min(MAX_RENDER_SIDE / long);
+                    let mut req = RenderRequest::page(page, scale);
+                    req.annotations = annotations;
+                    let bmp = doc.render(&req, &cancel_token).map_err(|e| {
+                        if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
+                            ToolError::Execution("pdf_render cancelled.".into())
+                        } else {
+                            ToolError::Execution(format!("Render failed: {e}"))
+                        }
+                    })?;
+                    if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
+                        return Err(ToolError::Execution("pdf_render cancelled.".into()));
+                    }
+                    let png = encode_rgba_png(bmp.width, bmp.height, &bmp.data)
+                        .map_err(ToolError::Execution)?;
+                    out.push((page + 1, bmp.width, bmp.height, png));
                 }
-                let png = encode_rgba_png(bmp.width, bmp.height, &bmp.data)
-                    .map_err(ToolError::Execution)?;
-                Ok((count, bmp.width, bmp.height, png))
-            })
-            .await
-            .map_err(|e| ToolError::Execution(format!("pdf_render task failed: {e}")))??;
+                Ok((count, out))
+            },
+        )
+        .await
+        .map_err(|e| ToolError::Execution(format!("pdf_render task failed: {e}")))??;
 
         if !can_see_images {
+            if rendered.len() == 1 {
+                let (p1, width, height, _) = &rendered[0];
+                return Ok(ToolOutput::Text(format!(
+                    "Rendered {file} page {p1}/{count} ({width}x{height} px), but the active model does not support image inputs. Use pdf_text, pdf_annotations, or pdf_find instead."
+                )));
+            }
+            let labels: Vec<String> = rendered.iter().map(|(p, ..)| p.to_string()).collect();
             return Ok(ToolOutput::Text(format!(
-                "Rendered {file} page {page_1}/{count} ({width}x{height} px), but the active model does not support image inputs. Use pdf_text, pdf_annotations, or pdf_find instead."
+                "Rendered {file} pages {} of {count}, but the active model does not support image inputs. Use pdf_text, pdf_annotations, or pdf_find instead.",
+                labels.join(", ")
             )));
         }
-        Ok(ToolOutput::Content(vec![
-            ToolResultPart::Text {
-                text: reader_mcp::UNTRUSTED.to_owned(),
-            },
-            ToolResultPart::Text {
-                text: format!("PDF page {page_1} of {count} ({file}, {width}x{height} px)"),
-            },
-            ToolResultPart::Media {
+        let mut parts = Vec::with_capacity(1 + rendered.len() * 2);
+        parts.push(ToolResultPart::Text {
+            text: reader_mcp::UNTRUSTED.to_owned(),
+        });
+        for (p1, width, height, png_bytes) in rendered {
+            parts.push(ToolResultPart::Text {
+                text: format!("PDF page {p1} of {count} ({file}, {width}x{height} px)"),
+            });
+            parts.push(ToolResultPart::Media {
                 kind: MediaKind::Image,
                 source: MediaSource::Base64 {
                     mime_type: "image/png".to_owned(),
                     data: data_encoding::BASE64.encode(&png_bytes),
                 },
-            },
-        ]))
+            });
+        }
+        Ok(ToolOutput::Content(parts))
     }
 }
 
@@ -1245,6 +1297,31 @@ mod tests {
                 source: MediaSource::Base64 { mime_type, data }
             } if mime_type == "image/png" && !data.is_empty()
         )));
+
+        // Multi-page and default `pdf_render` calls work; combining `page` and `pages` is rejected.
+        let default_out = tools["pdf_render"]
+            .execute(
+                json!({ "file": "report.pdf", "dpi": 72 })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(default_out, ToolOutput::Content(ref p) if p.len() >= 3));
+        assert!(
+            tools["pdf_render"]
+                .execute(
+                    json!({ "file": "report.pdf", "page": 1, "pages": "1" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    &ctx,
+                )
+                .await
+                .is_err()
+        );
 
         // Read-only role blocks mutating PDF calls while allowing reads.
         let mut ro_ctx = ctx.clone();

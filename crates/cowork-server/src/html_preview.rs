@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 
 const MAX_CONCURRENT_PREVIEWS: usize = 2;
 const PREVIEW_TIMEOUT_MS: u64 = 8_000;
+const PDF_TIMEOUT_MS: u64 = 15_000;
 const MEASURE_TIMEOUT_MS: u64 = 6_000;
 const PROCESS_GRACE_MS: u64 = 3_000;
 #[cfg(cowork_has_wkwebview)]
@@ -83,6 +84,8 @@ struct HelperRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     click_selector: Option<&'a str>,
     capture_screenshot: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    render_pdf: bool,
     measure_widths: &'a [u32],
     timeout_ms: u64,
 }
@@ -112,6 +115,8 @@ struct HelperResponse {
     heights: Vec<[u32; 2]>,
     #[serde(default)]
     clicked: Option<bool>,
+    #[serde(default)]
+    pdf_base64: String,
 }
 
 /// Entry point for `cowork-server __html-preview`. Must be called on the main thread before any
@@ -329,6 +334,7 @@ impl HtmlPreviewBridge for ServerHtmlPreviewBridge {
             appearance: req.appearance.as_deref(),
             click_selector: req.click_selector.as_deref(),
             capture_screenshot: true,
+            render_pdf: false,
             measure_widths: &req.measure_widths,
             timeout_ms: PREVIEW_TIMEOUT_MS,
         };
@@ -364,6 +370,7 @@ impl HtmlPreviewBridge for ServerHtmlPreviewBridge {
             appearance: None,
             click_selector: None,
             capture_screenshot: false,
+            render_pdf: false,
             measure_widths: &widths,
             timeout_ms: MEASURE_TIMEOUT_MS,
         };
@@ -371,6 +378,30 @@ impl HtmlPreviewBridge for ServerHtmlPreviewBridge {
             Ok(resp) => resp.heights,
             Err(_) => Vec::new(),
         }
+    }
+
+    async fn render_pdf(&self, req: HtmlPreviewRequest) -> Result<Vec<u8>, String> {
+        let helper_req = HelperRequest {
+            html: &req.html,
+            width: req.width,
+            appearance: req.appearance.as_deref(),
+            click_selector: req.click_selector.as_deref(),
+            capture_screenshot: false,
+            render_pdf: true,
+            measure_widths: &[],
+            timeout_ms: PDF_TIMEOUT_MS,
+        };
+        let resp = self.invoke(&helper_req).await?;
+        if resp.pdf_base64.is_empty() {
+            return Err("PDF export returned no data".to_owned());
+        }
+        let pdf_bytes = BASE64
+            .decode(resp.pdf_base64.as_bytes())
+            .map_err(|e| format!("Invalid PDF encoding: {e}"))?;
+        if !pdf_bytes.starts_with(b"%PDF-") {
+            return Err("PDF export did not produce a valid PDF header".to_owned());
+        }
+        Ok(pdf_bytes)
     }
 }
 

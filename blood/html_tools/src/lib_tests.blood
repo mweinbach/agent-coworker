@@ -12,11 +12,11 @@ priv fn fake_turn(base: str) -> tool_core.Context needs { std.sys.Fs } fails { s
     tool_core.Context.local(std.sys.Fs.resolve(ws)?, std.sys.Fs.resolve(home)?)
 }
 
-test "the two HTML definitions match Cowork's Rust catalog" {
+test "the three HTML definitions match Cowork's Rust catalog" {
     provide { std.sys.Host } {
         let baseline = interop.cases_of("cowork-tools", "tools", "catalog")?
         let specs = definitions()
-        assert specs.len() == 2
+        assert specs.len() == 3
         for spec in specs {
             let found = false
             for item in baseline {

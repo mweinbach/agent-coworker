@@ -12,8 +12,8 @@ Everything here runs on built-in tools. Do not write scripts, install packages, 
 1. **Read.** Use `pdf_text` for the words and `pdf_render` to see a page. Look at the page whenever layout, tables, figures, stamps, or handwriting matter: extracted text loses columns and order.
 2. **Plan.** Find the exact page numbers, rectangles, field names, or run indexes with a listing call before you change anything.
 3. **Change.** Write to a new file with `output`. Use `in_place: true` only when the user asked to change that file. Try risky changes with `dry_run: true` first.
-4. **Look.** Render every page you changed. Check that nothing overlaps, is cut off, or uses the wrong font, and that the page count is right.
-5. **Fix** what you see and render again. Then name the file you made and anything you could not do.
+4. **Look.** Render every page you changed (use `pages`, e.g. `"1-4"` or `"1,3,6"`, up to 8 pages per `pdf_render` call). Check that nothing overlaps, is cut off, or uses the wrong font, and that the page count is right.
+5. **Fix** what you see and render again. Then call `showFile` to open the finished PDF beside the chat (especially helpful in Quick chats tucked under `~/.cowork/chats/`), and name the file and anything you could not do.
 
 Pages count from 1. Rectangles are `[left, top, right, bottom]` in points (72 per inch) from the top left corner of the page.
 
@@ -23,6 +23,7 @@ Pages count from 1. Rectangles are `[left, top, right, bottom]` in points (72 pe
 pdf_text {"file": "report.pdf", "pages": "1-5"}
 pdf_text {"file": "scan.pdf", "pages": "1-3", "ocr": "auto"}
 pdf_render {"file": "report.pdf", "page": 2}
+pdf_render {"file": "report.pdf", "pages": "1-2"}
 pdf_find {"file": "report.pdf", "query": "renewal date"}
 pdf_document {"file": "report.pdf", "op": "outline"}
 ```
@@ -91,6 +92,7 @@ office_to_pdf {"file": "report.docx", "output": "report.pdf"}
 office_to_pdf {"file": "deck.pptx", "output": "deck-summary.pdf", "pages": "1-3,8"}
 ```
 
-- To write a new PDF, first make a document with the `documents` skill, a deck with `presentations`, or a workbook with `spreadsheets`. Then convert it. Keep both files so that the user can edit the source.
+- To write a new PDF, first make a document with the `documents` skill, a deck with `presentations`, or a workbook with `spreadsheets`. Then convert it with `office_to_pdf`. Keep both files so that the user can edit the source.
+- For layout-heavy visual reports (or when turning an HTML page you already previewed into a PDF), you can also use `html_to_pdf` on macOS with `html`, `path`, or `previewId` (falling back to `office_to_pdf` if unavailable).
 - Read the notes in the answer. They say what the PDF leaves out.
-- Render the PDF itself before you deliver it, and compare its page count with the source.
+- Render the PDF itself with `pdf_render` before you deliver it, compare its page count with the source, and call `showFile` to present the finished file.

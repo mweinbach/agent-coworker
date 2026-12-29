@@ -4,6 +4,7 @@ namespace protocol.html_render
 
 pub const HTML_RENDER_TOOL_NAME: str = "html_render"
 pub const HTML_PREVIEW_TOOL_NAME: str = "html_preview"
+pub const HTML_TO_PDF_TOOL_NAME: str = "html_to_pdf"
 
 pub const HTML_RENDER_MAX_INLINE_CHARS: u64 = 512_000
 pub const HTML_RENDER_MAX_TITLE_CHARS: u64 = 200

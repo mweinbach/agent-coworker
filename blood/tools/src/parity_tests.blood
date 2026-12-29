@@ -45,7 +45,7 @@ test "the registry accounts for every entry of Rust's union of tool catalogs" {
         // showFile is in both catalogs.
         assert names.contains("showFile")
         assert matched == own.defs.len()
-        assert matched == 62
+        assert matched == 63
     }
 }
 

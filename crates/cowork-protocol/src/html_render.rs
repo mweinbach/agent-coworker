@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub const HTML_RENDER_TOOL_NAME: &str = "html_render";
 pub const HTML_PREVIEW_TOOL_NAME: &str = "html_preview";
+pub const HTML_TO_PDF_TOOL_NAME: &str = "html_to_pdf";
 
 pub const HTML_RENDER_MAX_INLINE_CHARS: usize = 512_000;
 pub const HTML_RENDER_MAX_TITLE_CHARS: usize = 200;

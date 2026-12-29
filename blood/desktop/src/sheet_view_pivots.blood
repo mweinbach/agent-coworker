@@ -698,7 +698,7 @@ fn labeled(mut v: ui.View<Msg>, p: Paint, key: str, label: str, field: |mut ui.V
 
 priv fn source_field(g: SheetView, mut v: ui.View<Msg>, p: Paint, label: str, example: str) {
     labeled(mut v,p,"source",label) { mut v =>
-        filled_field(mut v,p,"Data",example,g.pivots.text,false,true) { move change => .Pivot(.Query(move change)) }
+        filled_field(mut v,p,"Data",example,g.pivots.text,.Plain) { move change => .Pivot(.Query(move change)) }
         v.on_key(.Enter,ui.Mods {},.Sheet(.Pivot(.Submit)))
         v.on_key(.Escape,ui.Mods {},.Sheet(.Pivot(.Cancel)))
     }
@@ -769,7 +769,7 @@ priv fn pivot_items(g: SheetView, mut v: ui.View<Msg>, p: Paint, field: u32) {
     let own = g.pivots
     pivot_header(mut v,p,"Items of ${pivot.field_name(cache_at(g.book(),pivot),field)}")
     v.col("search",ui.Box { gap: 4.0, pad: ui.Insets.xy(16.0,8.0) }) { mut v =>
-        filled_field(mut v,p,"Search items","Search items",own.text,false,true) { move change => .Pivot(.Query(move change)) }
+        filled_field(mut v,p,"Search items","Search items",own.text,.Plain) { move change => .Pivot(.Query(move change)) }
         v.on_key(.Escape,ui.Mods {},.Sheet(.Pivot(.Cancel)))
         v.row("all",ui.Box { gap: 4.0 }) { mut v =>
             action(mut v,p,"on","Select all",.Muted,.Sheet(.Pivot(.MarkAll(true))),.Small)

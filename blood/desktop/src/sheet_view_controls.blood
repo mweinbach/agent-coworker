@@ -64,12 +64,16 @@ fn small_opener(mut v: ui.View<Msg>, p: Paint, key: str, word: str, press: ToolL
     v.describe(if press.on { ui.EXPANDED } else { 0u8 },"")
 }
 
+/// How a field looks. One that is off has no caret even with the focus, as it takes no text.
+@derive(Copy,Eq)
+enum FieldLook { Plain, Framed, Off }
+
 /// A field that is only a soft fill until it is typed in.
-fn filled_field(mut v: ui.View<Msg>, p: Paint, label: str, hint: str, field: ui.TextField, focused: bool, takes_text: bool, send: |move ui.FieldChange| -> SheetAction) {
+fn filled_field(mut v: ui.View<Msg>, p: Paint, label: str, hint: str, field: ui.TextField, look: FieldLook, send: |move ui.FieldChange| -> SheetAction) {
     let empty = field.value == ""
     let style = v.style(ui.Style {
-        bg: .Some(if focused { p.input } else { p.soft }), color: .Some(if empty { p.dim } else { p.text }), caret_ink: .Some(if takes_text { p.accent } else { ui.Color.clear() }), radius: 8.0,
-        border: .Some(if focused { p.accent } else { ui.Color.clear() }), border_w: 1.5, font: font(14.0,0), pad: ui.Insets.xy(10.0,4.0),
+        bg: .Some(if look == .Framed { p.input } else { p.soft }), color: .Some(if empty { p.dim } else { p.text }), caret_ink: .Some(if look == .Off { ui.Color.clear() } else { p.accent }), radius: 8.0,
+        border: .Some(if look == .Framed { p.accent } else { ui.Color.clear() }), border_w: 1.5, font: font(14.0,0), pad: ui.Insets.xy(10.0,4.0),
     })
     v.text_field("text",if empty { hint } else { label },field,ui.FieldSpec { h: .Fixed { pt: FILLED_FIELD }, style, font: .Some(font(14.0,0)) }) { move change => .Sheet(send(move change)) }
     name_field(mut v,label)

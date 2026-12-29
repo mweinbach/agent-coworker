@@ -436,7 +436,7 @@ fn drawing_card(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 fn card_field(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, field: ui.TextField, which: ChartField) {
     v.row(key,ui.Box {}) { mut v =>
-        filled_field(mut v,p,hint,hint,field,false,true) { move change => .ChartText { which, change: move change } }
+        filled_field(mut v,p,hint,hint,field,.Plain) { move change => .ChartText { which, change: move change } }
         v.on_key(.Enter,ui.Mods {},.Sheet(.Do(.ChartDone)))
         v.on_key(.Escape,ui.Mods {},.Sheet(.Do(.ChartReset)))
     }

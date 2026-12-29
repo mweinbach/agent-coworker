@@ -27,6 +27,10 @@ test "a creation key makes one session" {
         let second = db.create_once("key", change("b", sample("B")))?
         assert second.thread_id == "a" && second.revision is .None
         assert db.session("b")? is .None
+        let same = db.create_once("key", change("a", sample("Updated")))?
+        assert same.thread_id == "a" && same.revision is .None
+        let .Some(kept) = db.session("a")? else { assert false; return }
+        assert kept.revision == 1 && kept.data.title == "A"
 
         // A key whose session never arrived.
         exec(mut db, "INSERT INTO thread_creation_keys VALUES ('lost', 'nobody', 'c', 'u')")?

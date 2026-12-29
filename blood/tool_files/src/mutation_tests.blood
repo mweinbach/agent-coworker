@@ -207,3 +207,26 @@ test "a file outside changes only with an answer, and new files and folders are 
         assert std.sys.Fs.lstat(config.join(ctx.home, "a"))?.mode & 0o777 == usual
     }
 }
+
+test "directory preserves cancellation and filesystem errors" {
+    provide { std.sys.Host, FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("tools-dir-err")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.canonicalize(tmp.path())
+        let sub = config.join(root, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        provide { Hook(.Stopped, root) } {
+            match (try directory(sub, .None)) {
+                .Ok(dir) => { Folder.close(move dir); assert false }
+                .Err(e) => assert e.message == tool_core.ABORTED
+            }
+        }
+        let missing = config.join(root, "missing/child")
+        provide { tool_core.NoHost } {
+            match (try directory(missing, .None)) {
+                .Ok(dir) => { Folder.close(move dir); assert false }
+                .Err(e) => assert !e.message.contains("changed during")
+            }
+        }
+    }
+}

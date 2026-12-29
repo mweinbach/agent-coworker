@@ -183,10 +183,11 @@ priv fn check_files(files: [Entry], trusted: [str], host: Host) fails { Refused 
     }
     // Behind a link the file would be somewhere else.
     for f in files {
-        let at = f.path.len()
+        let path = checked_path(f.path, host)?
+        let at = path.len()
         while at > 0 {
             at -= 1
-            if f.path.byte(at) == '/' && seen.contains(host.same_name(f.path[0..at].clone())) { fail broken("${f.path} is below something that isn't a folder") }
+            if path.byte(at) == '/' && seen.contains(host.same_name(path[0..at].clone())) { fail broken("${f.path} is below something that isn't a folder") }
         }
     }
 }

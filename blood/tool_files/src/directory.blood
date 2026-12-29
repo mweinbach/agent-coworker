@@ -147,7 +147,7 @@ fn directory(path: str, make: Option<u32>) -> Folder needs {
             child_dir(dir, name, make)?
         }
         Folder.close(move dir)
-        let .Ok(opened) = move next else { fail changed(path) }
+        let opened = match move next { .Ok(o) => o, .Err(e) => fail e }
         dir = move opened
         here = config.join(here, name)
     }

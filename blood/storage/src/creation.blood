@@ -33,7 +33,7 @@ pub fn SessionDb.create_once(mut db: SessionDb, creation_key: str, first: Sessio
     db.write("bind_thread_creation_key_with_session", |mut tx: bsqlite.Database| -> CreatedThread {
         let found = tx.query_params("SELECT thread_id FROM thread_creation_keys WHERE creation_key = ?1", [text(creation_key)])?
         if text_at(found, 0, 0) is .Some(bound) {
-            if bound != first.session_id && revision_of(mut tx, bound)? is .Some(_) {
+            if revision_of(mut tx, bound)? is .Some(_) {
                 return CreatedThread { thread_id: bound, revision: .None }
             }
         }

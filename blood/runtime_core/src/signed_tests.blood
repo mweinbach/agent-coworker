@@ -90,6 +90,23 @@ test "lists that can't be right even if they are signed" {
     assert why(try check_runtime(text_in(signed, "runtime.json"), text_in(signed, "runtime-integrity.json"), text_in(signed, "runtime-integrity.sig"), test_keys()?, Host { platform: "darwin", arch: "arm64" })).contains("Duplicate")
 }
 
+test "normalized paths catch entries below a non-folder" {
+    let base = runtime_fixtures.files()
+    let under_raw = base.clone()
+    under_raw.push(runtime_fixtures.file("./dependencies/bin/pdfinfo/x", ""))
+    assert checked(runtime_fixtures.signed(under_raw, VERSION, "linux-x86"))?.contains("below something")
+
+    let both_dot = base.clone()
+    both_dot.push(runtime_fixtures.file("./plain", ""))
+    both_dot.push(runtime_fixtures.file("./plain/child", ""))
+    assert checked(runtime_fixtures.signed(both_dot, VERSION, "linux-x86"))?.contains("below something")
+
+    let mixed = base.clone()
+    mixed.push(runtime_fixtures.file("./plain2", ""))
+    mixed.push(runtime_fixtures.file("plain2/child", ""))
+    assert checked(runtime_fixtures.signed(mixed, VERSION, "linux-x86"))?.contains("below something")
+}
+
 test "a link must be a trusted one" {
     let files = runtime_fixtures.files()
     let manifest = runtime_fixtures.manifest_of(files, VERSION, "linux-x86").replace("[\"dependencies/python/bin/python3\"]", "[\"other\"]")

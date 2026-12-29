@@ -8,6 +8,7 @@ const MAX_OBJECTS: u64 = 9
 const MAX_PICTURE_BYTES: u64 = 268_435_456
 
 /// A chart or a diagram on a page.
+@derive(Eq, Show)
 struct DrawingAt {
     /// The same for the same drawing of the same size.
     key: str
@@ -33,6 +34,8 @@ struct Shelf {
     /// By their [[DrawingAt.key]].
     drawings: std.BTreeMap<str, DrawnGraphic>
     bytes: u64
+    /// The last chart that someone pointed at, by its [[DrawingAt.key]], and where its points are.
+    pointed: Option<(str, drawing_charts.ChartMarks)> = .None
 }
 
 fn Shelf.new() -> Shelf { Shelf { pictures: drawing.Pictures.new(), found: std.BTreeMap.new(), drawings: std.BTreeMap.new(), bytes: 0 } }
@@ -230,6 +233,7 @@ fn Painter.shape_itself(
             if c.drawings.get_cloned(at.key) is .Some(known) {
                 for note in known.notes { c.told.say(note) }
                 if known.ops is .Some(ops) {
+                    if kind == "chart" { c.charts.push(at) }
                     c.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(area.x, area.y), ops: ops.clone() }))
                     return
                 }

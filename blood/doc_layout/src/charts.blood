@@ -109,14 +109,11 @@ fn Shelf.steps_of(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_fil
 fn Shelf.chart(
     mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, part: str, tree: office_files.Xml, at: DrawingAt,
 ) -> DrawnGraphic needs { drawing_fonts.FontFiles } {
-    let scheme = chart_scheme(docx)
-    if related_part(docx, part, "themeOverride") is .Some(own) { if read_part(docx, own) is .Some(theme) { scheme.take_theme(drawing_charts.root_of(theme)) } }
-    let chart = drawing_charts.Chart.read(drawing_charts.root_of(tree), scheme)
+    let chart = s.chart_in(mut fonts, docx, part, tree)
     if chart.is_empty() {
         if chart.notes.is_empty() { return DrawnGraphic.gray("A chart that has nothing to draw, or is of an unusual type, is drawn as a gray box.") }
         return DrawnGraphic { notes: chart.notes.clone() }
     }
-    for fill in mut chart.pictures { fill.shown = s.chart_picture(mut fonts, docx, part, fill) }
     let pen = drawing_charts.Pen.empty()
     pen.begin(CHART_ROOM)
     std.mem.swap(mut pen.fonts, mut fonts)
@@ -126,6 +123,14 @@ fn Shelf.chart(
     std.mem.swap(mut pen.fonts, mut fonts)
     std.mem.swap(mut pen.pictures, mut s.pictures)
     DrawnGraphic { ops: .Some(ops), notes: pen.notes.clone() }
+}
+
+fn Shelf.chart_in(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, part: str, tree: office_files.Xml) -> drawing_charts.Chart needs { drawing_fonts.FontFiles } {
+    let scheme = chart_scheme(docx)
+    if related_part(docx, part, "themeOverride") is .Some(own) { if read_part(docx, own) is .Some(theme) { scheme.take_theme(drawing_charts.root_of(theme)) } }
+    let chart = drawing_charts.Chart.read(drawing_charts.root_of(tree), scheme)
+    for fill in mut chart.pictures { fill.shown = s.chart_picture(mut fonts, docx, part, fill) }
+    chart
 }
 
 /// The picture of a fill in a chart, in the colors that the fill gives it.

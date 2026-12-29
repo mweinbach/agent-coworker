@@ -229,6 +229,39 @@ test "the menu of a right click on a cell stays open when the button is let go, 
     }
 }
 
+test "the pointer over a chart tells the values there, and leaving it, a click and a key end that" {
+    provide { ui.WindowHost } {
+        let s = fixture("default")
+        provide { drawing_fonts.FontFiles.Nothing } { assert s.show_sample_sheet([]) }
+        s.screen = .Preview
+        let a = Pane.new(s)
+        let .Some(grid) = a.w.rect_of(grid_key(s.sheet.in_rail)) else { assert false; return }
+        s.sheet.size = ui.Size { w: grid.w, h: grid.h }
+        a.show(s)
+        let r = s.sheet.in_grid(s.sheet.drawing_frame_at(0))
+        let (x,y) = ((grid.x+r.x+r.w*0.5).to_f64(),(grid.y+r.y+r.h*0.6).to_f64())
+        a.event(mut s,ui.engine.EV_MOVE,x,y)
+        let .Some(first) = s.sheet.hover.clone() else { assert false; return }
+        assert first.reading.title != "" && first.reading.rows.len() == 2 && !first.reading.spots.is_empty()
+        assert s.sheet.drawing.is_none()
+        a.event(mut s,ui.engine.EV_MOVE,x-(r.w*0.3).to_f64(),y)
+        assert s.sheet.hover is .Some(next) && next.reading.title != first.reading.title
+        // Off the chart.
+        a.event(mut s,ui.engine.EV_MOVE,(grid.x+150.0).to_f64(),(grid.y+60.0).to_f64())
+        assert s.sheet.hover.is_none()
+        a.event(mut s,ui.engine.EV_MOVE,x,y)
+        assert s.sheet.hover.is_some()
+        a.event(mut s,ui.engine.EV_DOWN,x,y)
+        a.event(mut s,ui.engine.EV_UP,x,y)
+        assert s.sheet.drawing == .Some(0)
+        // A chosen chart tells them too, and an edit forgets what it said.
+        a.event(mut s,ui.engine.EV_MOVE,x,y)
+        assert s.sheet.hover.is_some()
+        a.event(mut s,ui.engine.EV_KEY,27.0,0.0)
+        assert s.sheet.hover.is_none()
+    }
+}
+
 /// The place that the message box and the assistant are told.
 priv fn State.told_place(s: State) -> str { string(s.viewing(),"place") }
 

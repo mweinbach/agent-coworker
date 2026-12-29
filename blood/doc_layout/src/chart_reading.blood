@@ -1,0 +1,73 @@
+// What the charts of a page say about the point that someone points at.
+
+namespace doc_layout
+
+/// A chart on a page.
+@derive(Eq, Show)
+pub struct PlacedChart {
+    pub area: drawing.Rect
+    at: DrawingAt
+}
+
+/// Where the charts of a page are. Those that are turned or stretched are left out.
+fn places_of_charts(charts: Vec<DrawingAt>, drawn: std.BTreeMap<str, DrawnGraphic>, ops: Vec<drawing.Op>) -> Vec<PlacedChart> {
+    let out: Vec<PlacedChart> = []
+    if !charts.is_empty() { find_charts(charts, drawn, ops, drawing.Transform.identity(), mut out) }
+    out
+}
+
+fn find_charts(charts: Vec<DrawingAt>, drawn: std.BTreeMap<str, DrawnGraphic>, ops: Vec<drawing.Op>, around: drawing.Transform, mut out: Vec<PlacedChart>) {
+    for op in ops {
+        let .Group(g) = op else { continue }
+        let place = g.transform.then(around)
+        let is_chart = false
+        for at in charts {
+            let .Some(own) = drawn.get_cloned(at.key) else { continue }
+            let .Some(steps) = own.ops else { continue }
+            if steps.len() != g.ops.len() || steps != g.ops { continue }
+            is_chart = true
+            let (from, to) = (place.apply(drawing.Point.at(0.0, 0.0)), place.apply(drawing.Point.at(1.0, 1.0)))
+            if std.f64.abs(to.x - from.x - 1.0) < 1e-6 && std.f64.abs(to.y - from.y - 1.0) < 1e-6 {
+                out.push(PlacedChart { area: drawing.Rect { x: from.x, y: from.y, w: at.width, h: at.height }, at: at.clone() })
+            }
+            break
+        }
+        if !is_chart { find_charts(charts, drawn, g.ops, place, mut out) }
+    }
+}
+
+/// What the chart at a place on a page says about its point there, and where on the page that chart is. The places in the
+/// [[drawing_charts.Reading]] are from the corner of the chart. None where there is no chart, or it has nothing to say there.
+pub fn Pages.read_chart_at(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content, page: u64, x: f64, y: f64,
+) -> Option<(drawing_charts.Reading, drawing.Rect)> needs { drawing_fonts.FontFiles } {
+    let shown = p.page(mut fonts, docx, content, page)?
+    let found: Option<PlacedChart> = .None
+    // The last one is in front.
+    for chart in shown.charts {
+        let a = chart.area
+        if x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h { found = .Some(chart.clone()) }
+    }
+    let chart = found?
+    let is_known = if p.shown.pointed is .Some((key, _)) { key == chart.at.key } else { false }
+    if !is_known { p.shown.point_at(mut fonts, docx, chart.at) }
+    let .Some((_, marks)) = p.shown.pointed else { return .None }
+    .Some((marks.find(x - chart.area.x, y - chart.area.y)?, chart.area))
+}
+
+/// Finds out where the points of a chart are.
+fn Shelf.point_at(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, at: DrawingAt) needs { drawing_fonts.FontFiles } {
+    s.pointed = .None
+    let x: view office_files.Xml = docx.package.trees[at.tree]
+    let all = graphics_in(x, at.node)
+    if at.which >= all.len() { return }
+    let .Some(part) = linked_part(docx, docx.part_of(at.tree), x.rel_id(all[at.which], "id") ?? "") else { return }
+    let .Some(tree) = read_part(docx, part) else { return }
+    let chart = s.chart_in(mut fonts, docx, part, tree)
+    let pen = drawing_charts.Pen.empty()
+    pen.begin(CHART_ROOM)
+    std.mem.swap(mut pen.fonts, mut fonts)
+    let marks = pen.marks(chart, at.width, at.height)
+    std.mem.swap(mut pen.fonts, mut fonts)
+    s.pointed = .Some((at.key.clone(), marks))
+}

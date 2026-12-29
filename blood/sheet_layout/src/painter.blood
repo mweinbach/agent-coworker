@@ -33,6 +33,8 @@ struct Painter {
     open_count: u64 = 0
     /// Draws charts, and shapes as on slides. Both borrow the fonts.
     pen: Option<drawing_charts.Pen> = .None
+    /// The chart that someone last pointed at.
+    pointed: Option<PointedChart> = .None
     slides: Option<slide_layout.Drawer> = .None
     /// The pictures that were copied from `slides`, for one of its ages.
     taken: std.BTreeMap<u64, drawing.PictureId> = std.BTreeMap.new()
@@ -50,6 +52,7 @@ fn Painter.make_room(mut p: Painter) -> bool {
     if !p.pictures.make_room() { return false }
     p.charts.clear()
     p.kept.clear()
+    p.pointed = .None
     p.taken.clear()
     true
 }

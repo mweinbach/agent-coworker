@@ -47,7 +47,8 @@ fn PdfDoc.field_at(d: PdfDoc, x: f32, y: f32) -> Option<(u64,pdf_tools.PageField
 
 fn PdfDoc.over(d: PdfDoc, x: f32, y: f32) -> PdfOver {
     if !d.is_noting && d.field_at(x,y) is .Some((_,f)) && can_fill(f) { return if takes_text(f) && !d.on_arrow(f,x,y) { .Text } else { .Link } }
-    if d.link_at(x,y).is_some() { .Link } else { .Nothing }
+    if d.link_at(x,y).is_some() || d.on_pin(x,y) { return .Link }
+    if !d.is_noting && d.on_text(x,y) { .Text } else { .Nothing }
 }
 
 /// Whether a place is on the arrow that opens the choices of a field that takes text too.
@@ -70,6 +71,7 @@ fn PdfDoc.enter_field(mut d: PdfDoc, page: u64, move field: pdf_tools.PageField)
     pane.set(text)
     pane.select(text.len(),text.len())
     d.range = .None
+    d.hold = .None
     d.picked = .None
     d.last_field = .Some((page,field.id.clone()))
     d.entry = .Some(PdfEntry { page, field: move field, pane: move pane, was: text })

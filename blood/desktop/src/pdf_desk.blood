@@ -68,7 +68,7 @@ enum PdfAnswer {
     Unreadable(str)
     /// The file needs a password, or another one.
     Locked { is_wrong: bool, hash: str }
-    Drawn { piece: PdfPiece, picture: Option<drawing.Picture> }
+    Drawn { piece: PdfPiece, picture: Option<drawing.Picture>, cover: PdfCover }
     Layer { look: u64, layer: Option<pdf_tools.PageLayer> }
     /// `next` is the page to go on with, or none after the last.
     Found { run: u64, matches: Vec<pdf_tools.PageMatch>, next: Option<u64> }
@@ -144,7 +144,12 @@ priv fn pdf_tools.Viewer.reply(mut v: pdf_tools.Viewer, move ask: PdfAsk) -> Pdf
     match move ask {
         .Open { .. } | .Unlock { .. } | .Close => .Done
         .Lift => { v.lift(); .Changed(status_of(v)) }
-        .Draw(piece) => .Drawn { piece, picture: v.piece(piece) }
+        .Draw(piece) => {
+            let .Some(drawn) = v.piece(piece) else { return .Drawn { piece, picture: .None, cover: PdfCover {} } }
+            let picture = drawn
+            let cover = ink_of(mut picture)
+            .Drawn { piece, picture: .Some(move picture), cover: move cover }
+        }
         .Layer { look, page } => .Layer { look, layer: v.layer(page) }
         .Find { run, words, page } => {
             let began = std.sys.Clock.now()

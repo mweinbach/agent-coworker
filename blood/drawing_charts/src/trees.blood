@@ -110,6 +110,7 @@ fn Pen.draw_treemap(mut d: Pen, chart: Chart, g: u64, area: drawing.Rect, mut ou
             let look = chart.node_look(group, node)
             if !d.afford(point_cost(look) + LABEL_COST) { return }
             d.paint_box(look, box, mut out)
+            d.mark_node(g, i, middle_of(box), .Box(box))
             if names && node.point is .Some(point) { d.write_leaf(chart, group, node, labels, point, box, d.color_behind(look), group.branch_names == .Overlapping && has_depth, mut out) }
         }
     }
@@ -177,6 +178,7 @@ fn Pen.draw_sunburst(mut d: Pen, chart: Chart, g: u64, area: drawing.Rect, mut o
             let look = chart.node_look(group, node)
             if !d.afford(point_cost(look) + slice.steps() * 2 + LABEL_COST) { return }
             d.paint(look, slice.to_path(), slice.box(), mut out)
+            d.mark_node(g, i, center, .Slice(slice))
             texts.push((i, slice))
         }
     }

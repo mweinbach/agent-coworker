@@ -251,8 +251,9 @@ fn Pages.draw_page(p: Pages, mut fonts: drawing_text.FontReader, s: Source, inde
     page.bookmarks = std.mem.take(mut c.bookmarks)
     if !c.layers[1].is_empty() { names_of(c.layers[2], mut page.ops) }
     for i in 1..4 { page.ops.append_move(std.mem.take(mut c.layers[i])) }
+    let charts = places_of_charts(std.mem.take(mut c.charts), c.drawings, page.ops)
     DrawnPage {
-        page: PlacedPage { index, number: p.number(index) ?? "", page, lines: std.mem.take(mut c.lines), boxes: std.mem.take(mut c.boxes) },
+        page: PlacedPage { index, number: p.number(index) ?? "", page, lines: std.mem.take(mut c.lines), boxes: std.mem.take(mut c.boxes), charts },
         wanted: std.mem.take(mut c.wanted), missing: std.mem.take(mut c.missing), said: std.mem.take(mut c.told.all),
     }
 }

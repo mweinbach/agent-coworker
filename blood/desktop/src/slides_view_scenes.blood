@@ -10,6 +10,7 @@ slides-layout
 slides-fill
 slides-arrange
 slides-shape-menu
+slides-chart
 slides-picked
 slides-notices
 slides-old
@@ -83,7 +84,7 @@ fn State.fill_slides_scene(mut s: State, name: str, mut stand: SlideStand) needs
     s.slides.owed += 1
     s.slides.waiting += 1
     s.slides.accept(stand.desk.take(s.slides.deck,move ed,[],false))
-    s.slides.go_to(1)
+    s.slides.go_to(if name == "slides-chart" { 2 } else { 1 })
     s.answer_slides(mut stand)
     if name == "slides-transitions" { s.slides.fill_gallery(mut stand); return }
     s.pose_slides(name)
@@ -121,6 +122,17 @@ priv fn Slides.pick_text(mut d: Slides) {
     }
 }
 
+/// Puts the pointer over the chart of the slide.
+fn Slides.pose_on_chart(mut d: Slides, across: f64, down: f64) {
+    for shape in d.shapes() {
+        if shape.chart.is_none() { continue }
+        let r = shape.placed.rect
+        let (ox,oy,z) = d.fit(d.stage.0.to_f64(),d.stage.1.to_f64())
+        d.hover = .Some(((ox+(r.x+r.w*across)*z).to_f32(),(oy+(r.y+r.h*down)*z).to_f32()))
+        d.point_at_chart()
+    }
+}
+
 priv fn State.pose_slides(mut s: State, name: str) {
     match name {
         "slides-select" | "slides-shape-menu" | "slides-guarded" | "slides-beside" => s.slides.pick_text()
@@ -149,6 +161,7 @@ priv fn State.pose_slides(mut s: State, name: str) {
             s.slides.act(.Run { ops, then: .SelectNew })
             s.slides.act(.Duplicate)
         }
+        "slides-chart" => s.slides.pose_on_chart(0.6,0.5)
         "slides-picked" => s.slides.act(.Pick { index: 3, through: true })
         "slides-notices" => s.slides.act(.AddShape("star5"))
         "slides-show" => s.slides.act(.Present)

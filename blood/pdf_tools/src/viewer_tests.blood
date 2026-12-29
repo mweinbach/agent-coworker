@@ -28,6 +28,19 @@ test "text is chosen by places, words and lines" {
     assert layer.words(6, 24) == "Darkline MCP\nSecond" && layer.words(0, 99) == layer.text && layer.lines(9, 9).is_empty()
 }
 
+fn word_with(layer: PageLayer, part: str) -> str {
+    let at = layer.text.find(part) catch { NotFound {} => 0 }
+    let (from, to) = layer.word_at(layer.char_at(at))
+    layer.words(from, to)
+}
+
+test "a double click takes a whole word with the signs that belong to it" {
+    let v = Viewer.open(rust_report("BT /F1 12 Tf 10 70 Td (Don't pay $1,250.75, see example.com.) Tj ET\n", "", "0 0 300 100"), drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))?
+    let .Some(layer) = v.layer(0) else { fail tool_core.error("no layer") }
+    assert word_with(layer, "on't") == "Don't" && word_with(layer, "'t") == "Don't" && word_with(layer, "50.75") == "1,250.75" && word_with(layer, "com") == "example.com"
+    assert word_with(layer, ", see") == "," && word_with(layer, "see") == "see" && layer.is_blank(5) && !layer.is_blank(4)
+}
+
 test "changes are undone, repeated and saved" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let v = small_view()?

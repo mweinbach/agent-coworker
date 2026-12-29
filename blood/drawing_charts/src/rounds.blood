@@ -110,9 +110,10 @@ fn Pen.draw_pie(mut d: Pen, chart: Chart, g: u64, c: ChartRoom, mut out: Vec<dra
         let ring = Slice { center, inner: 0.0, outer: radius, from: group.first_angle * std.f64.PI / 180.0, to: 0.0 }
         let all: Vec<Option<f64>> = [chart.slice_size(group.series[0], i) for i in 0..group.series[0].values.values.len()]
         let (probe, unseen): (Vec<SliceLabel>, Vec<drawing.Op>) = ([], [])
-        let spare = d.spare
+        let (spare, seen) = (d.spare, d.marks.len())
         if all.len() <= MAX_AROUND * 5 { d.draw_ring(chart, SeriesPlace { group: g, series: 0 }, ring, all, radius, mut probe, mut unseen) }
         d.spare = spare
+        d.marks.truncate(seen)
         columns = d.label_columns(probe, c.whole)
         if columns is .Some(own) { if chart.plot_place.is_none() {
             let gap = std.f64.max(chart.style.size, 6.0) * 1.5
@@ -179,7 +180,10 @@ fn Pen.draw_ring(mut d: Pen, chart: Chart, at: SeriesPlace, move ring: Slice, al
         let push = (if ring.inner > 0.0 { ring.outer - ring.inner } else { radius }) * series.explosion_of(i)
         let middle = (ring.from + ring.to) / 2.0
         let slice = Slice { center: drawing.Point.at(ring.center.x + push * std.f64.sin(middle), ring.center.y - push * std.f64.cos(middle)), ..ring }
-        if share > 0.0 { d.paint(look, slice.to_path(), slice.box(), mut out) }
+        if share > 0.0 {
+            d.paint(look, slice.to_path(), slice.box(), mut out)
+            d.mark(at, i, slice.center, .Slice(slice))
+        }
         if d.label(chart, at, i, .Some(share), 1.0) is .Some(label) {
             let shows_category = label.labels.shown.category
             labels.push(SliceLabel { label, slice, color: d.color_behind(look), shows_category })
@@ -259,6 +263,7 @@ fn Pen.draw_split_pie(mut d: Pen, chart: Chart, g: u64, split: Split, area: draw
         let look = Look { fill: Paint.Solid(chart.automatic_color(count)), line: series.look.line.clone() }
         let slice = Slice { center, inner: 0.0, outer: radius, from: turn - half, to: turn + half }
         d.paint(look, slice.to_path(), slice.box(), mut out)
+        d.mark(at, count, center, .Slice(slice))
         let common = if series.labels is .Some(own) { own.clone() } else { Labels {} }
         let source = LabelSource { series, value: .Some(0.0), category: "Other", share: .Some(other), index: count, factor: 1.0 }
         if !common.shown.is_empty() {
@@ -288,7 +293,10 @@ fn Pen.draw_split_pie(mut d: Pen, chart: Chart, g: u64, split: Split, area: draw
         from = slice.to
         let look = chart.point_look(at, i)
         if !d.afford(point_cost(look) + slice.steps()) { return }
-        if share > 0.0 { d.paint(look, slice.to_path(), slice.box(), mut out) }
+        if share > 0.0 {
+            d.paint(look, slice.to_path(), slice.box(), mut out)
+            d.mark(at, i, center, .Slice(slice))
+        }
         if d.label(chart, at, i, .Some(share), 1.0) is .Some(label) {
             let shows_category = label.labels.shown.category
             labels.push(SliceLabel { label, slice, color: d.color_behind(look), shows_category })
@@ -308,6 +316,7 @@ fn Pen.draw_split_pie(mut d: Pen, chart: Chart, g: u64, split: Split, area: draw
                 let box = drawing.Rect.new(x, y, second_r, second_r * 2.0 * share / other)
                 y += box.h
                 d.paint_box(look, box, mut out)
+                d.mark(at, i, middle_of(box), .Box(box))
                 if own is .Some(label) {
                     let placed = label.clone()
                     placed.at = drawing.Point.at(box.x + box.w / 2.0, box.y + box.h / 2.0)
@@ -320,6 +329,7 @@ fn Pen.draw_split_pie(mut d: Pen, chart: Chart, g: u64, split: Split, area: draw
             let slice = Slice { center: drawing.Point.at(x + second_r, middle), inner: 0.0, outer: second_r, from: turned, to: turned + share / other * std.f64.PI * 2.0 }
             turned = slice.to
             d.paint(look, slice.to_path(), slice.box(), mut out)
+            d.mark(at, i, slice.center, .Slice(slice))
             if own is .Some(label) { labels.push(SliceLabel { label: label.clone(), slice, color: d.color_behind(look), shows_category: label.labels.shown.category }) }
         }
     }
@@ -417,6 +427,7 @@ fn Pen.draw_radar(mut d: Pen, chart: Chart, g: u64, room: drawing.Rect, mut out:
         for i in 0..places.len() {
             let .Some(far) = places[i] else { continue }
             let at = radar.at(i, far)
+            d.mark(SeriesPlace { group: g, series: s }, i, at, .Dot(0.0))
             if series.marker is .Some(marker) { if !group.is_filled {
                 if !d.afford(point_cost(marker.look)) { break }
                 d.push_marker(marker, at, mut out)

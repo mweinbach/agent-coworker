@@ -395,6 +395,7 @@ fn Painter.entry_of<S: PictureFiles>(
 /// Remembers a drawing in the place of an older one.
 fn Painter.keep(mut p: Painter, key: str, move kept: KeptDrawing) {
     if p.kept.get_view(key) is .Some(old) { p.pictures.old_pixels += old.pixels }
+    if p.pointed is .Some(own) { if own.key == key { p.pointed = .None } }
     p.kept.insert(key.clone(), kept)
 }
 

@@ -1,0 +1,55 @@
+/// What the charts of a sheet say about the point that someone points at.
+namespace sheet_layout
+
+/// Where the points of the last chart are that someone pointed at.
+struct PointedChart {
+    key: str
+    /// Whether it's from a part of the file. [[Painter.keep]] forgets this one when it's drawn anew.
+    is_kept: bool
+    size: sheet_model.Size
+    marks: drawing_charts.ChartMarks
+}
+
+/// What the chart at a place in [[sheet_model.Sheet.drawings]] says about its point at or near a place, which is in points from
+/// the chart's corner. None where there is nothing to say, and for other drawings. A chart has to be drawn before.
+pub fn SheetCanvas.read_chart_at(mut c: SheetCanvas, book: sheet_model.Workbook, mut fonts: drawing_text.TextFonts, index: u64, x: f64, y: f64) -> Option<drawing_charts.Reading> needs { drawing_fonts.FontFiles } {
+    let sheet = book.sheets.get_view(c.sheet.to_u64())?
+    let d = sheet.drawings.get_view(index)?
+    let key = "${c.sheet} $index"
+    let from_words: Option<drawing_charts.Chart> = .None
+    let size = sheet_model.Size { width: 0.0, height: 0.0 }
+    let is_kept = false
+    // One with shapes on it is kept as they are, and so is a group. Where the charts of a group are isn't known here.
+    if c.painter.kept.get_view(key) is .Some(own) { if own.charts.len() == 1 && (own.source == 0 || d.kind is .Chart(_)) {
+        is_kept = true
+        size = own.size
+    } }
+    if !is_kept {
+        let .Chart(boxed) = d.kind else { return .None }
+        let place = drawing_rect(c.painter.metrics, d.anchor)
+        size = sheet_model.Size { width: place.w, height: place.h }
+        from_words = .Some(described(resolve_chart(boxed.view(), book, mut c.painter.looks.formats), book.theme))
+    }
+    let is_known = if c.painter.pointed is .Some(own) {
+        own.key == key && own.is_kept == is_kept && own.size == size && (if from_words is .Some(chart) { own.marks.is_of(chart) } else { true })
+    } else { false }
+    if !is_known { c.painter.point_at(key, size, from_words, mut fonts) }
+    let .Some(own) = c.painter.pointed else { return .None }
+    own.marks.find(x, y)
+}
+
+/// Finds out where the points of a chart are.
+fn Painter.point_at(mut p: Painter, key: str, size: sheet_model.Size, from_words: Option<drawing_charts.Chart>, mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    p.pointed = .None
+    let is_kept = from_words.is_none()
+    let chart: Option<drawing_charts.Chart> = if is_kept { if p.kept.get_view(key) is .Some(own) { .Some(own.charts[0].chart.clone()) } else { .None } } else { from_words.clone() }
+    let .Some(shown) = chart else { return }
+    if p.pen.is_none() { p.pen = .Some(drawing_charts.Pen.empty()) }
+    let .Some(pen) = std.mem.replace(mut p.pen, .None) else { return }
+    std.mem.swap(mut pen.fonts, mut fonts)
+    pen.begin(MAX_CHART_STEPS)
+    let marks = pen.marks(shown, size.width, size.height)
+    std.mem.swap(mut pen.fonts, mut fonts)
+    p.pen = .Some(pen)
+    p.pointed = .Some(PointedChart { key: key.clone(), is_kept, size, marks })
+}

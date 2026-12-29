@@ -63,7 +63,10 @@ jobs:
             emit_all_true
             exit 0
           fi
-          if ! changed="$(git diff --name-only HEAD^1 HEAD 2>/dev/null)"; then
+          # Only diff HEAD^1..HEAD when checkout produced a PR merge commit (has a second parent);
+          # conflicted PRs fall back to the head commit, where HEAD^1 would cover only the last commit.
+          if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1 || \
+             ! changed="$(git -c core.quotepath=false diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null)"; then
             emit_all_true
             exit 0
           fi
@@ -78,7 +81,7 @@ jobs:
               .github/actions/setup-rust-cache/*)
                 rust=true; ts=true; linux_media=true; shell_diff=true; lint=true ;;
               .github/actions/setup-bun/*)
-                ts=true; rust=true; mobile=true; lint=true ;;
+                ts=true; rust=true; mobile=true; linux_media=true; lint=true ;;
               .github/actions/setup-linux-sandbox/*)
                 rust=true; ts=true; blood=true; lint=true ;;
               .github/actions/setup-linux-desktop/*)
@@ -89,6 +92,8 @@ jobs:
                 ts=true; lint=true ;;
               blood/protocol/src/versions.blood)
                 blood=true; lint=true ;;
+              blood/code_pages/src/tables.blood)
+                blood=true; rust=true ;;
               blood/*)
                 blood=true ;;
               crates/cowork-protocol/src/ws_jsonrpc_schema.json)
@@ -97,14 +102,16 @@ jobs:
                 rust=true; blood=true; lint=true ;;
               crates/cowork-desktop/*)
                 rust=true; ts=true; linux_media=true; lint=true ;;
-              crates/cowork-sandbox/*|crates/cowork-tools/*|crates/cowork-env/*|crates/cowork-harness/*|crates/cowork-server/*)
+              crates/cowork-sandbox/*|crates/cowork-tools/*|crates/cowork-env/*|crates/cowork-harness/*|crates/cowork-server/*|crates/cowork-config/*|crates/cowork-providers/*)
                 rust=true; ts=true; shell_diff=true; lint=true ;;
               crates/*)
                 rust=true; ts=true; lint=true ;;
               Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*)
                 rust=true; ts=true; linux_media=true; shell_diff=true; lint=true ;;
-              scripts/linux_media.ts)
-                ts=true; linux_media=true; lint=true ;;
+              scripts/linux_media.ts|scripts/releaseBuildUtils.ts|src/platform/host*)
+                ts=true; rust=true; mobile=true; linux_media=true; lint=true ;;
+              .bun-version)
+                ts=true; rust=true; mobile=true; linux_media=true; lint=true ;;
               config/*|prompts/*|skills/*|workflows/*)
                 rust=true; ts=true; blood=true; lint=true ;;
               apps/mobile/*)

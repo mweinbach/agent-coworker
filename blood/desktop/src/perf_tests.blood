@@ -1,0 +1,22 @@
+namespace desktop
+
+test "the speed comparison counts like the reference" {
+    let v: Vec<u64> = [i for i in 0..44]
+    assert percent(v,50) == 22 && percent(v,95) == 41 && percent(v,100) == 43
+    assert pieces(PERF_STREAM,150).len() == 150 && pieces(PERF_STREAM,240).len() == 240
+    assert std.text.join(pieces(PERF_STREAM,240),"") == PERF_STREAM
+    assert over_budget("idle",[1],1,1) != "" && over_budget("scroll",[1],1,1) == "" && over_budget("scroll",[PERF_60*2],1,1) != ""
+}
+
+test "the long chat of the speed comparison has the rows of the reference" {
+    let s = perf_state(400)
+    assert s.chats.len() == 20 && s.providers.len() == 12 && s.browser.items.len() == 20
+    s.act(.Select(perf_chat(0)))
+    let ask = ""
+    s.pending.for_each { key,p => if p.method == "thread/read" { ask = key.clone() } }
+    s.receive("{\"id\":\"$ask\",\"result\":${perf_answer(perf_chat(0),400)}}")
+    assert s.error == "" && s.feed.rows.len() == 400
+    let changes: u64 = 0
+    for row in s.feed.rows { if row.step is .Some(step) && step.change != "" { changes += 1 } }
+    assert changes == 27
+}

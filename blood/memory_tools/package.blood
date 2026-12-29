@@ -9,11 +9,13 @@ Package {
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
-        Dep { name: "sandbox_core" }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "yaml" }
     ]
     test_caps: [.Env]
+    test_deps: [
+        Dep { name: "sandbox_core" }
+    ]
 }

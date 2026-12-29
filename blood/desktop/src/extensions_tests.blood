@@ -1,0 +1,23 @@
+namespace desktop
+
+test "a plugin switches by its id and scope, and only the newest preview can be installed" {
+    let s = State { root: "/Example", link: .Open }
+    s.extension_result(Pending { method: "cowork/plugins/catalog/read" },std.json.Value.parse(r#"{"event":{"type":"plugins_catalog","catalog":{"plugins":[{"id":"dev","scope":"workspace","name":"Design","description":"Design notes","enabled":true}],"availablePlugins":[{"id":"other","name":"other"}]}}}"#)?)
+    assert s.extensions.plugins.len() == 1 && s.extensions.plugin_offers.len() == 1 && s.effects.is_empty()
+    s.act(.Set(.Tool(.Switch { plugin: true, at: 0 })))
+    s.act(.Set(.Tool(.Switch { plugin: true, at: 0 })))
+    assert s.effects.len() == 1
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    assert frame.contains("cowork/plugins/disable") && frame.contains(r#""pluginId":"dev""#) && frame.contains(r#""scope":"workspace""#)
+    s.act(.Set(.Tool(.Install { plugin: false, source: "a/b" })))
+    let old = s.extensions.install.stamp.clone()
+    s.pages.reset_text("install source","c/d")
+    s.act(.Set(.Tool(.Preview)))
+    let preview = std.json.Value.parse(r#"{"event":{"preview":{"warnings":[],"candidates":[{"name":"good","diagnostics":[]},{"name":"bad","diagnostics":[{"code":"x","severity":"error","message":"No description."}]}]}}}"#)?
+    s.extension_result(Pending { method: "cowork/skills/install/preview", value: old },preview)
+    assert !s.install_ready()
+    s.extension_result(Pending { method: "cowork/skills/install/preview", value: s.extensions.install.stamp.clone() },preview)
+    assert s.install_ready() && s.extensions.install.chosen == ["good"]
+    s.act(.Set(.Tool(.Folder(true))))
+    assert !s.install_ready()
+}

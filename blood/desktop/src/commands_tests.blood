@@ -1,0 +1,72 @@
+namespace desktop
+
+test "composer references are chosen from the live catalog and stay scoped to a draft" {
+    let s = State { screen: .Chat, root: "/Example", active: "one", link: .Open, tools: true, launch: "scratch" }
+    s.extensions.revision = 4
+    s.extensions.skills.push(Extension { id: "review", title: "review", scope: "workspace", description: "", enabled: true })
+    s.draft.set("@review")
+    s.pin_mention("skill","review",3)
+    assert s.references.is_empty()
+    s.pin_mention("skill","review",4)
+    s.draft.set("Check the launch notes")
+    assert s.remember_draft()
+    s.active = "two"
+    s.restore_draft()
+    assert s.references.is_empty()
+    s.active = "one"
+    s.restore_draft()
+    assert s.references.len() == 1 && s.draft.value == "Check the launch notes"
+    s.send()
+    let .Some(.Send(text)) = s.effects.get_cloned(0) else { assert false; return }
+    let data = get(std.json.Value.parse(text)?,"params")
+    let .Some(.List { items }) = data.get_view("references") else { assert false; return }
+    assert items.len() == 1 && string(items[0],"kind") == "skill" && string(items[0],"name") == "review"
+    let u = State { root: "/Example", link: .Open }
+    u.draft.set("/search")
+    u.act(.Command("/search"))
+    assert u.chrome.sheet is .Search && u.effects.is_empty()
+}
+
+test "server commands and skills are offered after a slash and go out as commands" {
+    let s = State { screen: .Chat, root: "/Example", active: "one", link: .Open, tools: true, launch: "scratch" }
+    s.extensions.skills = [
+        Extension { id: "a", title: "slides", scope: "user", description: "Makes presentations.", enabled: true },
+        Extension { id: "b", title: "files", scope: "user", description: "Hidden by the app's own.", enabled: true },
+        Extension { id: "c", title: "off", scope: "user", description: "", enabled: false },
+    ]
+    s.draft.set("/")
+    s.read_commands()
+    s.read_commands()
+    assert s.pending.len() == 1
+    s.receive(r#"{"id":"desktop-1","result":{"commands":[{"name":"review","description":"Review it","source":"command","hints":[]},{"name":"Outline","source":"command","hints":["$1"]},{"name":"slides","source":"skill","hints":[]}]}}"#)
+    let labels = [one.label.clone() for one in s.suggestions()]
+    assert labels[shortcuts().len()..] == ["/review","/Outline","/slides"]
+    s.draft.set("/sl")
+    s.chat.suggested = 0
+    s.take_suggestion()
+    assert s.draft.value == "/slides "
+    s.set_draft("/slides Five about\nthe launch")
+    s.effects.clear()
+    s.send()
+    let .Some(.Send(text)) = s.effects.get_cloned(0) else { assert false; return }
+    let sent = std.json.Value.parse(text)?
+    let params = get(sent,"params")
+    assert string(sent,"method") == "command/execute" && string(params,"name") == "slides" && string(params,"threadId") == "one"
+    assert string(params,"arguments") == "Five about\nthe launch" && string(params,"clientMessageId") != "" && s.waiting
+    s.receive("{\"id\":\"${string(sent,"id")}\",\"result\":{\"turn\":{\"id\":\"t1\",\"threadId\":\"one\",\"status\":\"inProgress\",\"items\":[]}}}")
+    assert !s.waiting && !s.has_draft_content() && s.error == ""
+}
+
+test "a path, an unknown name and a message with files or without tools are sent as they are" {
+    let s = State { screen: .Chat, active: "one", link: .Open, tools: true }
+    for (text,runs) in [("/review",true),("/REVIEW main",true),("/usr/bin/env is missing",false),("/nothing",false),("see /review",false)] {
+        s.sending_text = text.clone()
+        assert s.command_to_send().is_some() == runs
+    }
+    s.sending_text = "/review"
+    s.sending_files = ["a.txt"]
+    assert s.command_to_send().is_none()
+    s.sending_files = []
+    s.sending_tools = false
+    assert s.command_to_send().is_none()
+}

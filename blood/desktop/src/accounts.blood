@@ -205,23 +205,6 @@ fn sign_in_panel(s: State, provider: Provider, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-test "provider prompts stay on the selected workspace and need an explicit action" {
-    let s = State { link: .Open }
-    let event = std.json.Value.parse(r#"{"methods":{"openai":[{"id":"browser","label":"Browser","type":"oauth"},{"id":"api","label":"Use key","type":"api"}]}}"#)?
-    s.signin_methods(event)
-    s.connect_provider("unknown","browser")
-    assert s.effects.is_empty()
-    s.connect_provider("openai","api")
-    assert s.challenge.is_some() && s.effects.is_empty()
-    s.act(.CancelAuth)
-    s.connect_provider("openai","browser")
-    assert s.pending_auth && s.effects.len() == 1
-    let bad = std.json.Value.parse(r#"{"type":"provider_auth_challenge","provider":"openai","methodId":"browser","challenge":{"url":"file:///home/example","instructions":"Open this file"}} "#)?
-    s.auth_result(bad,"openai")
-    assert s.challenge.is_none()
-    assert s.effects.len() == 1
-}
-
 fn invalid_credential(value: str) -> bool {
     if value.is_empty() || value.len() > 4096 { return true }
     for c in std.bytes.of_str(value) { if c < 32 || c == 127 { return true } }
@@ -247,13 +230,3 @@ priv fn config_values(method: SignIn, input: str) -> Option<std.json.Value> {
     .Some(params.finish())
 }
 
-test "provider config requires exactly the advertised fields and never enters preferences" {
-    let entry = SignIn { method: "local", label: "Local settings", api: true, fields: [
-        FormItem { id: "endpoint", required: true }, FormItem { id: "region", required: false }
-    ] }
-    assert config_values(entry,r#"{"endpoint":"localhost"}"#).is_some()
-    assert config_values(entry,r#"{"skip_verification":"true","endpoint":"localhost"}"#).is_none()
-    assert config_values(entry,r#"{"region":"us-east"}"#).is_none()
-    assert config_values(entry,r#"{"endpoint":"foo\nbar"}"#).is_none()
-    assert config_values(entry,r#"{"endpoint":false}"#).is_none()
-}

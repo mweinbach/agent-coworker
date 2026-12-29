@@ -72,17 +72,3 @@ fn State.export_diagnostics(mut s: State) needs { std.sys.Fs, ui_desktop.Host } 
     s.info = "Saved a local diagnostics report."
 }
 
-test "abnormal-exit reports contain operational counters and no project or transcript text" {
-    let s = fixture("chat-demo")
-    s.previous_exit_unclean = true
-    s.error = "private_error"
-    s.draft.set("private_draft")
-    let text = s.diagnostic_json()
-    let parsed = std.json.Value.parse(text)?
-    assert get(parsed,"previousExitUnclean").as_bool() == .Some(true)
-    assert get(parsed,"online").as_bool() == .Some(true)
-    assert loose.count_at(parsed,"feedRows") == .Some(s.feed.rows.len())
-    for secret in ["private_error","private_draft",s.root.clone(),s.title.clone(),s.feed.rows[0].text.clone()] {
-        assert !text.contains(secret)
-    }
-}

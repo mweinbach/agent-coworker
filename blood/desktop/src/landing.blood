@@ -280,64 +280,6 @@ priv fn starters(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
     }
 }
 
-test "landing hints respond only to the active project's cached root and explicit file selection" {
-    let s = State { root: "/Sample/Work", link: .Open }
-    let plain = landing_hints(s)
-    assert plain.len() == 4 && plain[0].0 == "Draft a plan"
-    s.browser.folder = s.root.clone()
-    s.browser.items.push(Entry { name: "Cargo.toml", path: "/Sample/Work/Cargo.toml", folder: false, bytes: 0 })
-    let repo = landing_hints(s)
-    assert repo.len() == 4 && repo[0].0 == "Summarize this repo"
-    s.browser.folder = "/Sample/Work/deps"
-    assert landing_hints(s) == plain
-    s.set_starter_files(["/Sample/Work/book/Budget.pdf","/Sample/Work/notes/Meeting 1.MD","/Sample/Work/book/Budget.pdf"])
-    let selected = landing_hints(s)
-    assert selected.len() == 3
-    assert selected[0].2.contains("\"book/Budget.pdf\"") && selected[0].2.contains("\"notes/Meeting 1.MD\"")
-    assert selected[1].2.contains("notes/Meeting 1.MD") && !selected[1].2.contains("Budget")
-    assert s.draft_text() == "" && s.attachments.is_empty() && s.effects.is_empty()
-    assert !meeting_notes("minutes.rs") && !meeting_notes("outstanding.md")
-    assert meeting_notes("meeting-notes.ODT") && meeting_notes("Minutes")
-    s.set_starter_files(["/Sample/Work/x.md","/Sample/Workspace/y.txt"])
-    assert s.error != "" && s.starter_files.len() == 2
-    s.set_starter_files(["/Sample/Work/A \"quote\".md"])
-    assert landing_hints(s)[0].2.contains("\\\"quote\\\"")
-    s.one_off = true
-    assert landing_hints(s) == plain
-}
-
-test "landing presents a centered composer and four pressable suggestions across window sizes" {
-    for (width,height) in [(320.0f32,440.0f32),(360.0f32,520.0f32),(390.0f32,700.0f32),(1200.0f32,800.0f32)] {
-        let s = fixture("default")
-        let scene = ui.Scene.open<Msg>(4096,width,height)
-        let host = ui.FakeShell {}
-        let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
-        assert semantic_ids_ok(scene)
-        let tree = accessibility_tree(scene)
-        assert tree.contains("What should we work on?")
-        let id = in_window("shell").child("main").child("chat").child("home")
-        let .Some(rect) = scene.rect_of(composer_key(true)) else { assert false; return }
-        assert rect.x >= 0.0 && rect.y >= 0.0 && rect.x+rect.w <= width && rect.y+rect.h <= height
-        assert rect.h >= 20.0 && rect.w <= 696.0
-        let .Some(chat) = scene.rect_of(in_window("shell").child("main").child("chat")) else { assert false; return }
-        assert std.f32.abs((rect.x+rect.w*0.5) - (chat.x+chat.w*0.5)) < 1.0
-        if width > 900.0 { assert rect.y > height/4.0 }
-        assert tree.contains("Suggest ideas for my files…") && tree.contains("Attach files")
-        assert tree.contains("Send message") && tree.contains("Launch notes")
-        let .Some(button) = scene.rect_of(id.child("starters").child("row-1").child("card-3")) else { assert false; return }
-        assert button.w >= 92.0 && button.x+button.w <= width && button.y+button.h <= height
-        press_home(mut scene,mut s,button)
-        assert s.draft_text() == landing_hints(s)[3].2 && s.effects.is_empty()
-        scene.invalidate()
-        let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
-        let .Some(editing) = scene.rect_of(composer_key(true)) else { assert false; return }
-        assert std.f32.abs(editing.y-rect.y)<1.0
-        assert scene.rect_of(id.child("starters")).is_none()
-        assert scene.focused() == composer_key(true)
-        assert s.effects.is_empty() && s.pending.is_empty()
-    }
-}
-
 priv fn press_home(mut scene: ui.Scene<Msg>, mut s: State, box: ui.Rect) {
     let x = box.x+box.w/2.0
     let y = box.y+box.h/2.0
@@ -346,38 +288,3 @@ priv fn press_home(mut scene: ui.Scene<Msg>, mut s: State, box: ui.Rect) {
     scene.input_with(mut s,.Up { x,y },draw,on_scene)
 }
 
-test "landing target menu, native picker and file suggestions use separate actions without submitting the draft" {
-    // The folders of the sample are ones of a Mac.
-    if std.os.windows() { return }
-    let s = fixture("default")
-    let window = ui.Scene.open<Msg>(4096,1040.0,760.0)
-    let sh = ui.FakeShell {}
-    let home = in_window("shell").child("main").child("chat").child("home")
-    let _ = window.step_with(s,mut sh,ui.OutlineText {},draw)
-    let .Some(target) = window.rect_of(home.child("hello").child("target")) else { assert false; return }
-    press_home(mut window,mut s,target)
-    let rows = s.popup.items.clone()
-    assert rows.len() == s.projects.len()+2 && rows[0].checked && rows[1].msg is .Workspace(_) && rows[rows.len()-2].msg is .QuickSpace
-    s.act(.Popup(.Pick(rows.len()-1)))
-    assert s.effects.len() == 1 && s.effects[0] is .Folder
-    s.effects.clear()
-    let picker = home.child("starters").child("selection")
-    let .Some(choose) = window.rect_of(picker.child("choose")) else { assert false; return }
-    press_home(mut window,mut s,choose)
-    assert s.effects.len() == 1 && s.effects[0] is .StarterFiles
-    s.effects.clear()
-    s.act(.StarterFiles([host_path.join(s.root,"a/notes.md"),host_path.join(s.root,"b/notes.md")]))
-    assert s.effects.is_empty() && s.starter_files.len() == 2 && s.attachments.is_empty()
-    window.invalidate()
-    let _ = window.step_with(s,mut sh,ui.OutlineText {},draw)
-    let .Some(compare) = window.rect_of(home.child("starters").child("row-0").child("card-0")) else { assert false; return }
-    press_home(mut window,mut s,compare)
-    assert s.draft_text().contains("a/notes.md") && s.draft_text().contains("b/notes.md")
-    assert s.attachments.is_empty() && s.starter_files.is_empty() && s.pending.is_empty() && s.effects.is_empty()
-    let text = s.draft_text()
-    s.act(.StarterFiles([host_path.join(s.root,"late.md")]))
-    assert s.starter_files.is_empty() && s.draft_text() == text
-    press_home(mut window,mut s,target)
-    s.act(.Popup(.Pick(0)))
-    assert s.screen == .Chat && s.draft_text() == text && !s.popup.is_open()
-}

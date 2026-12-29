@@ -1,0 +1,18 @@
+namespace desktop
+
+test "each letter goes to the font of its script" {
+    let cases: Vec<(str,Vec<(u64,u8)>)> = [
+        ("plain – text é",[(17,0)]),
+        ("漢字 mixed",[(6,HAN),(12,0)]),
+        ("漢字かな",[(12,KANA)]),
+        ("שלום עולם, ok",[(19,1),(21,0)]),
+        ("a👩‍👧 b",[(1,0),(12,EMOJI),(14,0)]),
+    ]
+    for (text,runs) in cases { assert script_runs(text) == runs }
+    for i in 0..SAMPLES.len() { assert script_of(SAMPLES[i]) == i.to_u8()+1 }
+}
+
+test "a paragraph begins on the side of its first letter" {
+    assert starts_right("שלום world") && !starts_right("Hello שלום") && !starts_right("123") && has_rtl("Hello שלום") && !has_rtl("漢字")
+    assert has_wide("ab漢") && !has_wide("שלום – é") && !has_wide("한국어")
+}

@@ -1,0 +1,19 @@
+namespace desktop
+
+test "what went wrong with the server is not mixed up with other problems, and stays after Escape" {
+    let s = State { root: "/Example", active: "" }
+    s.closed("Could not start it.")
+    assert s.server_failed() && !s.shows_toasts()
+    s.error = "Something else."
+    assert s.server_failed() && s.shows_toasts() && s.closed_why == "Could not start it."
+    s.act(.Dismiss)
+    assert s.server_failed()
+}
+
+test "a project whose folder was moved says so, not that its connection was lost" {
+    let s = State { root: "/work/bakery", active: "", ready_once: true }
+    s.closed(client.FOLDER_GONE)
+    assert s.folder_gone() && !s.shows_toasts() && !s.server_failed()
+    s.closed("The connection ended.")
+    assert !s.folder_gone() && s.shows_toasts()
+}

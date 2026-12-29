@@ -136,27 +136,3 @@ fn PdfFind.first_on(f: PdfFind, page: u64) -> u64 {
     lo
 }
 
-test "the ink of a page looks the same over white and leaves white places open" {
-    let rgba: Vec<u8> = [255,255,255,255, 0,0,0,255, 128,128,128,255, 250,251,252,255, 255,240,120,255, 30,60,200,255, 255,255,0,255, 254,255,255,255]
-    let picture = drawing.Picture { width: 8, height: 1, rgba: rgba.clone() }
-    let _ = ink_of(mut picture)
-    assert picture.rgba[3] == 0u8 && picture.rgba[7] == 255u8 && picture.rgba[11] < 230u8
-    for i in 0..8u64 {
-        let a = picture.rgba[i*4+3].to_f64()/255.0
-        for k in 0..3u64 {
-            let seen = shade_of(light_of(picture.rgba[i*4+k].to_u64())*a+1.0-a)
-            assert std.i64.abs(seen.to_i64()-rgba[i*4+k].to_i64()) <= 1
-        }
-    }
-}
-
-test "a dark ground hides what lies under it, and a line of text does not" {
-    let rgba: Vec<u8> = []
-    // White with some black on the left, all dark on the right.
-    for _ in 0..16u64 { for x in 0..64u64 { let c: u8 = if x >= 32 { 20 } else if x%4 == 0 { 0 } else { 255 }; for _ in 0..3u64 { rgba.push(c) }; rgba.push(255u8) } }
-    let picture = drawing.Picture { width: 64, height: 16, rgba: move rgba }
-    let cover = ink_of(mut picture)
-    assert cover.hidden_in(0.0,0.0,32.0,16.0).is_empty()
-    assert cover.hidden_in(0.0,0.0,64.0,16.0) == [(32.0,32.0)]
-    assert cover.hidden_in(0.0,40.0,64.0,16.0).is_empty() && (PdfCover {}).hidden_in(0.0,0.0,9.0,9.0).is_empty()
-}

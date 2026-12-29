@@ -51,29 +51,3 @@ fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-test "closing and project changes preserve the edits of a Word document" {
-    let s = fixture("word-editor")
-    s.act(.Quit)
-    s.act(.Quit)
-    assert s.verifying_exit && !s.quit
-    assert s.pending_file_changes()
-    s.act(.KeepOpen)
-    s.act(.Workspace("/Another"))
-    assert s.root != "/Another" && s.word_open()
-    s.act(.Rail(.Close(.File(s.open_path()))))
-    assert s.preview.dirty && s.word.file.leave.is_some()
-}
-
-test "a dirty draft does not get lost to a native close or a stray confirmation" {
-    let s = State { screen: .Chat }
-    s.act(.ConfirmClose)
-    assert !s.quit
-    s.draft.set("a draft")
-    s.act(.Quit)
-    assert !s.quit
-    s.act(.KeepOpen)
-    assert !s.verifying_exit && s.draft.value == "a draft"
-    s.act(.Quit)
-    s.act(.ConfirmClose)
-    assert s.quit
-}

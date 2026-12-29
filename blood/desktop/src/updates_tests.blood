@@ -1,0 +1,75 @@
+namespace desktop
+
+test "another channel starts over, and an update for the old one is forgotten" {
+    let s = State {}
+    s.updates_scene("settings-updates-ready")
+    s.update.turn = 3
+    assert s.update_channel() == .Dev
+    s.act(.Set(.Update(.Pick(.Stable))))
+    assert s.update.ready.is_none() && s.update.busy && s.update.state.status == "checking"
+    assert s.update.asks.len() == 2 && s.update.asks[0] is .Drop(_) && s.update.asks[1] is .Look { channel: .Stable, get: true, .. }
+    // The download for the old channel ends after all.
+    s.hear_update(.Told(3,updater.State { status: "downloading", ..s.update.state.clone() }))
+    s.hear_update(.Ready(3,s.update.state.clone(),sample_ready("2026.12.31")))
+    s.hear_update(.Done(3))
+    assert s.update.ready.is_none() && s.update.busy && s.update.state.status == "checking" && s.update.asks.len() == 3
+    s.hear_update(.Told(4,updater.State { status: "unpublished", ..s.update.state.clone() }))
+    s.hear_update(.Done(4))
+    assert !s.update.busy && s.update_words().0 == "Nothing on Stable yet"
+    let next = State {}
+    assert next.read_preferences(s.preference_body())
+    assert next.update_channel() == .Stable && next.pages.options.auto_update
+}
+
+test "an update that waits stays while Cowork looks again, until a newer one is there" {
+    let s = State {}
+    s.updates_scene("settings-updates-ready")
+    s.act(.Set(.Update(.Look)))
+    assert s.update.asks[0] is .Look { have: "2026.12.30", .. } && s.update.state.status == "downloaded"
+    let turn = s.update.turn
+    s.hear_update(.Told(turn,updater.State { status: "available", ..s.update.state.clone() }))
+    s.hear_update(.Told(turn,updater.State { status: "error", ..s.update.state.clone() }))
+    assert s.update.state.status == "downloaded"
+    // The download of a newer one breaks off.
+    s.hear_update(.Told(turn,updater.State { status: "downloading", version: .Some("2026.12.31"), ..s.update.state.clone() }))
+    s.hear_update(.Told(turn,updater.State { status: "error", ..s.update.state.clone() }))
+    assert s.update.state.status == "downloading"
+    s.hear_update(.Done(turn))
+    assert s.update.state.status == "downloaded" && s.update.state.version == .Some("2026.12.30")
+    s.update.asks.clear()
+    s.hear_update(.Ready(turn,s.update.state.clone(),sample_ready("2026.12.31")))
+    assert s.leaving().ready == .Some(sample_ready("2026.12.31")) && s.update.asks.len() == 1
+}
+
+test "a restart asks about unsaved work, and keeping Cowork open calls it off" {
+    let s = fixture("word-editor")
+    s.act(.Set(.Update(.Restart)))
+    assert !s.verifying_exit
+    s.update.ready = .Some(sample_ready("2026.12.30"))
+    s.act(.Set(.Update(.Restart)))
+    assert s.verifying_exit && !s.quit && s.leaving().restart
+    s.act(.KeepOpen)
+    assert !s.leaving().restart && s.leaving().ready.is_some()
+}
+
+test "the next launch says how the update went, once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = State { home: dir.path() }
+        s.updates_scene("update-offer")
+        write_update_note(s.home,"to","2026.12.29")
+        s.recall_update()
+        assert s.info == "Cowork was updated to 2026.12.29." && s.error == ""
+        s.info = ""
+        s.recall_update()
+        assert s.info == ""
+        // Someone put an older copy back since.
+        write_update_note(s.home,"to","2026.12.30")
+        s.recall_update()
+        assert s.info == ""
+        write_update_note(s.home,"problem","It didn't fit.")
+        s.recall_update()
+        assert s.error == "It didn't fit."
+    }
+}

@@ -1,0 +1,24 @@
+namespace desktop
+
+test "a new chat gets the chosen effort before its first turn, and a later change is saved for that chat" {
+    let s = State { link: .Open, launch: "x", tools: true, active: "a", provider: "anthropic", model: "claude-opus-4-8" }
+    s.models(std.json.Value.parse(DEMO_MODELS)?)
+    s.act(.Text { input: .FindModel, value: "claude 4.5" })
+    assert s.model_rows().len() == 2 && s.effort() == "high"
+    s.picker.next_effort = "max"
+    assert s.start_with_effort() && s.starting
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    assert frame.contains("cowork/session/config/set") && frame.contains(r#""providerOptions":{"anthropic":{"effort":"max"}}"#)
+    // Without its result there is no turn yet.
+    assert s.effects.len() == 1
+    s.starting = false
+    s.effects.clear()
+    s.act(.Model(.Step(false)))
+    assert s.effort() == "high" && s.effects.len() == 2
+    let kept = s.picker.saved()
+    let back = Picker {}
+    back.restore(kept)
+    assert back.next_effort == "high" && back.efforts.get_cloned("a") == .Some("high")
+    s.model = "claude-haiku-4-5"
+    assert s.efforts().is_empty() && !s.start_with_effort()
+}

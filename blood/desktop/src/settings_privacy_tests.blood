@@ -1,0 +1,21 @@
+namespace desktop
+
+test "prompts are only added to traces after a question, and never outlive the traces" {
+    let s = State {}
+    s.act(.Set(.Telemetry(.Payloads)))
+    assert s.pages.options.channels.is_empty()
+    s.act(.Set(.Telemetry(.Traces)))
+    s.act(ask_for_payloads())
+    s.act(.Set(.Answer(false)))
+    assert !s.allows(.Payloads) && s.pages.question.is_none()
+    s.act(ask_for_payloads())
+    s.act(.Set(.Answer(true)))
+    assert s.allows(.Payloads) && s.pages.question.is_none()
+    let kept = Options.read(s.pages.options.saved(),true)
+    assert kept.channels.contains(.Payloads) && kept.channels.contains(.Traces)
+    s.act(.Set(.Telemetry(.Traces)))
+    assert s.pages.options.channels.is_empty()
+    s.act(.Set(.Telemetry(.Crashes)))
+    s.act(.Set(.NoTelemetry))
+    assert s.pages.options.channels.is_empty()
+}

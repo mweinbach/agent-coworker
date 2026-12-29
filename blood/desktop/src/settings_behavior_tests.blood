@@ -1,0 +1,44 @@
+namespace desktop
+
+test "tools and MCP servers start again with the permission, and keep it" {
+    let s = State { link: .Open, root: "/Example", tools: false }
+    s.act(.Set(.Behavior(.Tools)))
+    assert s.tools && s.reconnect && s.setup_models.grants.tools
+    let next = State {}
+    next.pages.options = Options.read(s.pages.options.saved(),true)
+    next.allow_from_options()
+    // A new installation can work right away.
+    assert next.setup_models.grants.tools && next.setup_models.grants.mcp && next.setup_models.grants.memory == .Some("auto")
+    let without = State { tools: false }
+    without.setup_models.grants.memory = .Some("off")
+    without.allow_from_options()
+    assert !without.setup_models.grants.tools && without.setup_models.grants.memory == .Some("off")
+    // The server hears of the change before it goes.
+    let m = State { link: .Open, root: "/Example" }
+    m.act(.Set(.Behavior(.Mcp)))
+    assert !m.reconnect && m.defaults.saving == 1
+    m.defaults_result(Pending { method: FOLDER_SET },.Null)
+    assert m.reconnect && m.setup_models.grants.mcp
+}
+
+test "a change that needs a new server waits for the chat that works, and then happens" {
+    let s = State { link: .Open, root: "/Example", running: "turn" }
+    s.pages.options.yolo = true
+    s.act(.Set(.Behavior(.Yolo)))
+    assert !s.pages.options.yolo && !s.reconnect && s.restart_due && s.error == ""
+    assert !s.restart_if_due()
+    s.running = ""
+    s.away = ["other"]
+    assert !s.restart_if_due()
+    s.away.clear()
+    assert s.restart_if_due() && s.reconnect && !s.restart_if_due()
+}
+
+test "a folder leaves the list only when no chat works in it" {
+    let s = State { link: .Open, root: "/Example", projects: ["/Example"], running: "turn", error: "An older problem" }
+    s.act(.Set(.Behavior(.Remove)))
+    assert s.projects == ["/Example"] && s.error.contains("still working")
+    s.running = ""
+    s.act(.Set(.Behavior(.Remove)))
+    assert s.projects.is_empty() && s.error == ""
+}

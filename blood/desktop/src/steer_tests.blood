@@ -1,0 +1,24 @@
+namespace desktop
+
+test "a message sent while a turn runs stays visible until the model takes it, and can be sent again when it does not" {
+    let s = State { active: "a", running: "t", link: .Open, launch: "x", tools: true }
+    s.act(.Compose("Check the tests too"))
+    s.act(.Send)
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    let sent = std.json.Value.parse(frame)?
+    let params = get(sent,"params")
+    assert string(sent,"method") == "turn/steer" && string(params,"turnId") == "t" && frame.contains("Check the tests too")
+    assert s.draft_text() == "" && s.chat.steers.len() == 1 && !s.chat.steers[0].accepted
+    s.receive(client.answer(.Text(string(sent,"id")),loose.object([("turnId",loose.text("t")),("steerRequestId",loose.text("q"))])))
+    assert s.chat.steers[0].accepted
+    let tag = string(params,"clientMessageId")
+    s.event("item/completed",loose.object([("threadId",loose.text("a")),("turnId",loose.text("t")),("item",std.json.Value.parse("{\"type\":\"userMessage\",\"id\":\"i\",\"clientMessageId\":\"$tag\",\"content\":[{\"type\":\"text\",\"text\":\"Check the tests too\"}]}")?)]))
+    assert s.chat.steers.is_empty() && s.feed.rows.len() == 1
+    s.act(.Compose("And the docs"))
+    s.act(.Send)
+    s.act(.Compose("A later idea"))
+    s.event("turn/completed",std.json.Value.parse(r#"{"threadId":"a","turn":{"id":"t","status":"completed"}}"#)?)
+    assert s.chat.steers.is_empty() && s.chat.unsent is .Some(m) && m.text == "And the docs"
+    s.act(.Chat(.Resend))
+    assert s.chat.unsent.is_none() && s.sending_text == "And the docs" && s.draft_text() == "A later idea"
+}

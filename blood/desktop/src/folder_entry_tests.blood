@@ -1,0 +1,36 @@
+namespace desktop
+
+test "a typed folder is only opened when it is there, and made only when asked" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path().clone()
+        std.sys.Fs.make_dir_all(tmp.join("Garden shop")?)?
+        std.sys.Fs.write(tmp.join("list.txt")?,std.bytes.of_str("x"))?
+        for typed in ["~/Garden shop","'~/Garden shop'"," ~/Garden shop/ ",tmp.join("Garden shop")?] {
+            let s = State { setup: Setup { status: .Completed } }
+            s.prepare_project("",false)
+            s.open_typed(typed,false,home)
+            assert s.root == tmp.join("Garden shop")? && s.reconnect && s.error == ""
+        }
+        let s = State { setup: Setup { status: .Completed } }
+        s.prepare_project("",false)
+        for typed in ["","Garden","~/list.txt"] { s.open_typed(typed,false,home); assert s.root == "" && s.error != "" && s.missing_folder == "" }
+        s.open_typed("~/New/Notes",false,home)
+        let path = tmp.join("New/Notes")?
+        assert s.root == "" && s.projects.is_empty() && s.error == "" && s.missing_folder == path && s.path.value == path
+        assert !std.sys.Fs.exists(path)?
+        s.open_typed(s.path.value.clone(),true,home)
+        assert s.root == path && std.sys.Fs.exists(path)? && s.missing_folder == ""
+    }
+}
+
+test "a project that was just added is still saved when its connection takes the place of the last one" {
+    let s = State { link: .Open, setup: Setup { status: .Completed }, root: "/work/one" }
+    s.act(.Workspace("/work/two"))
+    s.effects.push(.Send("lost with the connection"))
+    s.closed("")
+    let kept: u64 = 0
+    for e in s.effects { if e is .Remember { kept += 1 } else { assert !(e is .Send(_)) } }
+    assert kept == 1 && s.last_project == "/work/two"
+}

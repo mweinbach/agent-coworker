@@ -1,0 +1,31 @@
+namespace desktop
+
+test "a message without any model opens the list of providers and stays in the box" {
+    let s = fixture("default")
+    s.server = ""
+    s.setup_models.grants = client.Startup {}
+    assert !s.providers.is_empty()
+    s.set_draft("Write a packing list.")
+    s.act(.Send)
+    assert s.screen == .Onboarding && s.setup.step == 2 && s.setup_models.requested.is_none() && s.setup_models.expanded == ""
+    assert s.error == "" && s.info.starts_with("Connect a model") && !s.starting && s.active == ""
+    s.act(.Setup(.Close))
+    assert s.screen == .Chat && s.draft_text() == "Write a packing list."
+}
+
+test "a new chat uses the provider that is connected, not a default that nobody allowed" {
+    let s = fixture("default")
+    s.setup_models.grants = client.Startup { providers: [.Anthropic], settings: true }
+    for x in mut s.providers { x.ready = x.id == "anthropic" }
+    assert s.provider == "openai" && !s.asks_for_model()
+    assert s.provider == "anthropic" && s.model == "claude-sonnet-4" && s.screen == .Chat
+}
+
+test "pages for keys are safe links, and only that of the open provider opens during setup" {
+    for id in protocol.ALL_PROVIDERS { let url = key_page(id.text()); assert url == "" || safe_link(url); assert provider_needs(id.text()) != "" || is_retired(id.text()) }
+    let s = State { screen: .Onboarding, setup: Setup { step: 2 } }
+    s.setup_models.expanded = "openai"
+    assert s.setup_accepts(.OpenUrl(key_page("openai"))) && !s.setup_accepts(.OpenUrl(key_page("google")))
+    s.setup_models.expanded = "bedrock"
+    assert !s.setup_accepts(.OpenUrl(""))
+}

@@ -102,13 +102,3 @@ fn State.place_letters(mut s: State, mut w: ui.Scene<Msg>) {
     s.places = move kept
 }
 
-test "the caret of a field stands at the right side of letters that run from right to left" {
-    let w = ui.Scene.open<Msg>(256,800.0,600.0)
-    let face = font(15.0,0)
-    let (at,x) = turned_places(mut w.draft,"שלום",face)
-    assert at == [0,2,4,6,8] && x[0] == w.draft.measure_text("שלום",face) && x[4] == 0.0
-    for k in 1..5 { assert x[k] < x[k-1] }
-    // Plain words are where they always were.
-    let (_,plain_x) = turned_places(mut w.draft,"abc",face)
-    assert plain_x[0] == 0.0 && plain_x[3] == w.draft.measure_text("abc",face)
-}

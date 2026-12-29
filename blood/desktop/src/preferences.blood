@@ -55,7 +55,7 @@ fn State.read_preferences(mut s: State, body: str) -> bool {
     true
 }
 
-priv fn State.preference_body(s: State) -> str {
+fn State.preference_body(s: State) -> str {
     let paths: Vec<std.json.Value> = []
     if s.persist_projects {
         for i in 0..std.num.min(MAX_PROJECTS,s.projects.len()) { paths.push(loose.text(s.projects[i])) }

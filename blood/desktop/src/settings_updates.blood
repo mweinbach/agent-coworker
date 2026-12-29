@@ -71,7 +71,7 @@ fn updates_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let notes = u.notes ?? ""
     let page = if u.available_version is .Some(next) && s.update_channel() is .Dev { "${PROJECT_PAGE}/releases/tag/blood-dev-$next" } else { "${PROJECT_PAGE}/releases" }
     let shown = notes != "" && u.available_version.is_some()
-    section_header(mut v,p,"notes",if shown { "What’s new" } else { "Release notes" },"",28.0) { mut v => press(mut v,p,"open","external-link","View online",.Soft,true,.OpenUrl(page)) }
+    section_header(mut v,p,"notes",if shown { "What’s new" } else { "Release notes" },"",28.0) { mut v => press(mut v,p,"open","external-link","View online",.Soft,true,.OpenUrl(page.clone())) }
     if shown { v.col("text",ui.Box { pad: ui.Insets.xy(0.0,14.0) }) { mut v => page_text(mut v,"notes",shorten(notes,8192),p.dim) } }
 }
 

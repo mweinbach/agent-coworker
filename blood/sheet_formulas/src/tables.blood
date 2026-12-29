@@ -34,21 +34,6 @@ fn Calc.table(mut c: Calc, book: sheet_model.Workbook, key: Key, name: u32, colu
 /// Columns in the brackets of a table, from one to another.
 struct ColumnNames { first: str, last: Option<str> }
 
-/// The name of a column without the marks before signs with a meaning.
-fn plain_column(text: str) -> str {
-    let out = ""
-    let is_marked = false
-    for c in text.chars() {
-        if c == '\'' && !is_marked {
-            is_marked = true
-            continue
-        }
-        is_marked = false
-        out.push_scalar(c)
-    }
-    out
-}
-
 /// Where a bracketed part ends that is at the start of a text.
 fn part_end(text: str) -> Option<u64> {
     let b: [u8] = text
@@ -77,7 +62,7 @@ fn read_table_part(columns: str) -> Option<TablePart> {
         inner = sheet_model.trim(inner[1..inner.len()])
     }
     if !inner.is_empty() && !inner.starts_with("[") {
-        if inner.starts_with("#") { part.specifiers.push(std.text.ascii_lower_str(inner.to_owned())) } else { part.spans.push(ColumnNames { first: plain_column(inner), last: .None }) }
+        if inner.starts_with("#") { part.specifiers.push(std.text.ascii_lower_str(inner.to_owned())) } else { part.spans.push(ColumnNames { first: unescape_column(inner), last: .None }) }
         return .Some(part)
     }
     // A list of bracketed parts, where a colon joins two columns.
@@ -88,11 +73,11 @@ fn read_table_part(columns: str) -> Option<TablePart> {
         let own = inner[1..end].clone()
         if joins {
             if part.spans.is_empty() { return .None }
-            part.spans[part.spans.len() - 1].last = .Some(plain_column(own))
+            part.spans[part.spans.len() - 1].last = .Some(unescape_column(own))
         } else if own.starts_with("#") {
             part.specifiers.push(std.text.ascii_lower_str(own))
         } else {
-            part.spans.push(ColumnNames { first: plain_column(own), last: .None })
+            part.spans.push(ColumnNames { first: unescape_column(own), last: .None })
         }
         inner = sheet_model.trim_start(inner[end + 1..inner.len()])
         joins = inner.starts_with(":")

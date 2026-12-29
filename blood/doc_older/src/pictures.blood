@@ -280,7 +280,7 @@ fn plain_shape(file: File, shape: FoundShape, mut texts: BoxTexts) -> doc_files.
     out
 }
 
-fn dash_name(number: u64) -> Option<str> {
+pub fn dash_name(number: u64) -> Option<str> {
     .Some(match number {
         1 => "sysDash"
         2 => "sysDot"

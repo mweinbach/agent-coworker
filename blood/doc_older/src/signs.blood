@@ -30,7 +30,7 @@ fn Signs.fill(s: Signs, move xml: str) -> str {
         let id: Option<u64> = try std.num.parse_u64("${xml[at..quote]}")
         let known = id ?? continue
         if known >= s.list.len() { continue }
-        let start = run_before(xml, sign) ?? continue
+        let start = doc_files.run_before(xml, sign) ?? continue
         let end = (xml.find_from("</w:r>", quote) catch { NotFound => break }) + 6
         if start < from { continue }
         out.push(xml[from..start])
@@ -40,16 +40,4 @@ fn Signs.fill(s: Signs, move xml: str) -> str {
     }
     out.push(xml[from..xml.len()])
     out
-}
-
-/// Where the run begins that has only its look before this place.
-priv fn run_before(xml: str, end: u64) -> Option<u64> {
-    let b: [u8] = xml
-    if !std.bytes.ends_with(b[0..end], b"</w:rPr>") { return .None }
-    let at = end
-    while at > 0 && at + 200 > end {
-        at -= 1
-        if b[at] == '<' && std.bytes.starts_with(b[at..end], b"<w:r>") { return .Some(at) }
-    }
-    .None
 }

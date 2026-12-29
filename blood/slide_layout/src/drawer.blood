@@ -176,7 +176,7 @@ fn halved(p: drawing.Picture) -> drawing.Picture {
 }
 
 /// One color that stands for a picture, for contrast and for text that it fills.
-fn average_color(p: drawing.Picture) -> drawing.Color {
+pub fn average_color(p: drawing.Picture) -> drawing.Color {
     let pixels = p.rgba.len() / 4
     let step = std.num.max(pixels / 400, 1)
     let (r, g, b, n): (u64, u64, u64, u64) = (0, 0, 0, 0)

@@ -900,7 +900,7 @@ fn format_digits(section: Section, value: f64, negative: bool, mut out: Formatte
                         if zeros > 0 || kind is .Zero { zeros += 1 } else if kind is .Question { room += 1 }
                         end += 1
                     }
-                    let digits_of_power = std.num.max(number_len(power.unsigned_abs().to_u64()), zeros)
+                    let digits_of_power = std.num.max(std.text.decimal_len(power.unsigned_abs().to_u64()), zeros)
                     push_spaces(mut out.text, room.saturating_sub(digits_of_power - zeros))
                     push_padded(mut out.text, power.unsigned_abs().to_u64(), zeros)
                     i = end
@@ -948,17 +948,6 @@ pub fn closest_fraction(value: f64, max: u64) -> (u64, u64) {
         x = 1.0 / rest
     }
     (p1, std.num.max(q1, 1))
-}
-
-/// How many digits a number has.
-fn number_len(n: u64) -> u64 {
-    let len: u64 = 1
-    let left = n
-    while left >= 10 {
-        left /= 10
-        len += 1
-    }
-    len
 }
 
 fn push_spaces(mut s: str, count: u64) { for _ in 0..count { s.push(" ") } }

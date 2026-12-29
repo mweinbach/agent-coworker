@@ -35,14 +35,14 @@ fn art_body(look: Look, art: ArtText) -> str {
 fn art_flag(look: Look, bit: u32) -> str { if look.flag(ART_FLAGS, bit) == .Some(true) { "1" } else { "0" } }
 
 /// Lines come before fills inside letters.
-fn line_first(surface: str) -> str {
+pub fn line_first(surface: str) -> str {
     let from = surface.find("<a:ln") catch { NotFound => return surface.clone() }
     let end = surface.find_from("</a:ln>", from) catch { NotFound => return surface.clone() }
     let to = end + 7
     "${surface[from..to]}${surface[..from]}${surface[to..]}"
 }
 
-fn split_lines(text: str) -> Vec<str> {
+pub fn split_lines(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let from: u64 = 0
     for i in 0..text.len() {

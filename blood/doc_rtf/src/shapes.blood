@@ -249,22 +249,6 @@ fn NewShape.color(s: NewShape, name: str, usual: drawing.Color) -> drawing.Color
     drawing.Color.rgb((code & 255).to_u8(), ((code >> 8) & 255).to_u8(), (code >> 16).to_u8())
 }
 
-fn dash_name(code: i64) -> Option<str> {
-    .Some(match code {
-        1 => "sysDash"
-        2 => "sysDot"
-        3 => "sysDashDot"
-        4 => "sysDashDotDot"
-        5 => "dot"
-        6 => "dash"
-        7 => "lgDash"
-        8 => "dashDot"
-        9 => "lgDashDot"
-        10 => "lgDashDotDot"
-        _ => return .None
-    })
-}
-
 /// The number of the kind of shape, as in the other old formats.
 fn NewShape.kind(s: NewShape) -> u64 {
     let own = s.number("shapeType") ?? -1
@@ -276,12 +260,13 @@ fn NewShape.look(s: NewShape, move text: Option<str>) -> doc_files.wml.Shape {
     let kind = s.kind()
     let is_line = kind == 20 || (kind >= 32 && kind <= 40)
     let width = std.num.clamp(s.number("lineWidth") ?? 9525, 0, 1000000)
+    let dash_code = s.number("lineDashing") ?? 0
     let line = doc_files.wml.Outline { color: s.color("lineColor", drawing.Color.rgb(0, 0, 0)), width }
     doc_files.wml.Shape {
         preset: doc_files.wml.preset(kind),
         fill: if s.is_on("fFilled", !is_line) { .Some(s.color("fillColor", drawing.Color.rgb(255, 255, 255))) } else { .None },
         line: if s.is_on("fLine", true) { .Some(line) } else { .None },
-        dash: dash_name(s.number("lineDashing") ?? 0),
+        dash: if dash_code < 0 { .None } else { doc_older.dash_name(dash_code.to_u64()) },
         text,
         insets: doc_files.wml.Sides {
             top: s.number("dyTextTop") ?? 45720,

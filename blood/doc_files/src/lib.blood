@@ -71,3 +71,15 @@ pub enum TabAlign { Left, Center, Right, Decimal }
 pub const MAX_BODY: u64 = 134217728
 
 pub const TOO_LONG: str = "The document is too long to show with its formatting."
+
+/// Where the Word run begins that has only its look before `end`.
+pub fn run_before(xml: str, end: u64) -> Option<u64> {
+    let b: [u8] = xml
+    if !std.bytes.ends_with(b[0..end], b"</w:rPr>") { return .None }
+    let at = end
+    while at > 0 && at + 200 > end {
+        at -= 1
+        if b[at] == '<' && std.bytes.starts_with(b[at..end], b"<w:r>") { return .Some(at) }
+    }
+    .None
+}

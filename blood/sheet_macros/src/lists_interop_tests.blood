@@ -14,16 +14,7 @@ fn list_book() -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, std.sys.IoE
 
 /// Runs all macros of a file about lists, and gives the differences.
 fn list_differences(file: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
-    let book = list_book()?
-    let before = cells_in(book.clone())?
-    let program = code_of(modules_with(office_fixtures.text("$LIST_RESULTS/$file.bas")?))
-    let all = office_fixtures.json("$LIST_RESULTS/$file.json")?
-    let wrong = ""
-    for i in 0..all.len() {
-        let wanted = all.at(i)?
-        run_and_compare(program, "T_${wanted.get("name")?.as_str() ?? ""}", book, before, wanted, mut wrong)
-    }
-    wrong
+    differences_of_file(LIST_RESULTS, file, list_book()?)?
 }
 
 test "tables: as in Rust" { provide { std.sys.Host } { assert list_differences("tables")? == "" } }

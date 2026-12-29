@@ -58,30 +58,13 @@ fn KeptPictures.shown<S: PictureFiles>(
 ) -> Option<drawing_charts.ShownPicture> needs { drawing_fonts.FontFiles } {
     let id = k.find(mut fonts, files, part)?
     let stored = k.all.get_view(id)?
-    let (width, height, average) = (stored.picture.width, stored.picture.height, average_color(stored.picture))
+    let (width, height, average) = (stored.picture.width, stored.picture.height, slide_layout.average_color(stored.picture))
     if fill.changes.is_empty() && fill.without.is_none() { return .Some(drawing_charts.ShownPicture { id, width, height, average }) }
     let picture = stored.picture.clone()
     fill.recolor(mut picture)
-    average = average_color(picture)
+    average = slide_layout.average_color(picture)
     k.pixels += width * height
     .Some(drawing_charts.ShownPicture { id: k.all.add(drawing.StoredPicture { picture }), width, height, average })
-}
-
-/// One color that stands for a picture.
-fn average_color(p: drawing.Picture) -> drawing.Color {
-    let pixels = p.rgba.len() / 4
-    let step = std.num.max(pixels / 400, 1)
-    let (r, g, b, n): (u64, u64, u64, u64) = (0, 0, 0, 0)
-    let i: u64 = 0
-    while i < pixels {
-        r += p.rgba[i * 4].to_u64()
-        g += p.rgba[i * 4 + 1].to_u64()
-        b += p.rgba[i * 4 + 2].to_u64()
-        n += 1
-        i += step
-    }
-    let count = std.num.max(n, 1)
-    drawing.Color.rgb((r / count).to_u8(), (g / count).to_u8(), (b / count).to_u8())
 }
 
 /// Puts the values that cells have now into charts.

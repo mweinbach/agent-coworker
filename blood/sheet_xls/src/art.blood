@@ -14,7 +14,7 @@ struct ArtText {
 
 /// The content of a text body for WordArt, which keeps its bend.
 fn art_body(look: slide_older.Look, art: ArtText) -> str {
-    let lines = split_lines(art.text)
+    let lines = slide_older.split_lines(art.text)
     let longest: u64 = 1
     for i in 0..lines.len() { longest = std.num.max(longest, count_letters(lines[i])) }
     // The letters fill the shape, whatever size the file mentions.
@@ -29,7 +29,7 @@ fn art_body(look: slide_older.Look, art: ArtText) -> str {
     }
     let bold = art_flag(look, 5)
     let italic = art_flag(look, 4)
-    let paint = line_first(art.surface)
+    let paint = slide_older.line_first(art.surface)
     let out = std.bytes.Bytes.new()
     out.push_str("<a:bodyPr wrap=\"none\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\" anchor=\"ctr\" fromWordArt=\"1\"><a:prstTxWarp prst=\"${text_warp(art.kind)}\"><a:avLst/></a:prstTxWarp></a:bodyPr><a:lstStyle/>")
     for i in 0..lines.len() {
@@ -39,27 +39,6 @@ fn art_body(look: slide_older.Look, art: ArtText) -> str {
 }
 
 fn art_flag(look: slide_older.Look, bit: u32) -> str { if look.flag(slide_older.ART_FLAGS, bit) == .Some(true) { "1" } else { "0" } }
-
-/// Lines come before fills inside letters.
-fn line_first(surface: str) -> str {
-    let from = surface.find("<a:ln") catch { NotFound => return surface.clone() }
-    let end = surface.find_from("</a:ln>", from) catch { NotFound => return surface.clone() }
-    let to = end + 7
-    "${surface[from..to]}${surface[..from]}${surface[to..]}"
-}
-
-fn split_lines(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let from: u64 = 0
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b != '\r' && b != '\n' && b != 0x0B { continue }
-        out.push(text[from..i].clone())
-        from = i + 1
-    }
-    out.push(text[from..].clone())
-    out
-}
 
 fn count_letters(text: str) -> u64 {
     let count: u64 = 0

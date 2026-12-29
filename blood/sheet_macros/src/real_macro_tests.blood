@@ -40,8 +40,8 @@ fn left_by(parts: [(str, str)]) -> str fails { sheet_files.Error, sheet_edit.Err
         .Ok(end) => {
             for note in end.notes { out.push("\nnote $note") }
             for note in end.refused { out.push("\nrefused $note") }
-            let before = shown_cells(bytes.clone())?
-            let after = if end.ops.is_empty() { before.clone() } else { shown_cells(with_ops(move bytes, json_list(end.ops.clone()))?)? }
+            let before = cells_in(bytes.clone())?
+            let after = if end.ops.is_empty() { before.clone() } else { cells_in(with_ops(move bytes, json_list(end.ops.clone()))?)? }
             for (key, text) in after.entries_cloned() { if (before.get_cloned(key) ?? "") != text { out.push("\n$key: $text") } }
             for key in before.keys_cloned() { if !after.contains(key) { out.push("\n$key: -") } }
         }
@@ -49,23 +49,6 @@ fn left_by(parts: [(str, str)]) -> str fails { sheet_files.Error, sheet_edit.Err
     let lines: Vec<str> = []
     for line in out.split("\n") { lines.push(std.text.trim_end(line)) }
     std.text.join(lines, "\n").trim()
-}
-
-/// The cells of all sheets with their formulas and texts.
-fn shown_cells(move bytes: Vec<u8>) -> std.BTreeMap<str, str> fails { sheet_edit.Error } {
-    let editor = sheet_edit.Editor.open(move bytes, 46_000.5, office_files.Progress.new())?
-    let formats = sheet_model.FormatCache.new()
-    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
-    for sheet in editor.book.sheets {
-        for place in sheet.rows.iter() {
-            for cell in sheet.rows.row(place).cells {
-                let text = if sheet.rows.formula(cell) is .Some(f) { "=$f " } else { "" }
-                text.push(editor.book.shown(sheet, cell, mut formats).text)
-                if !text.is_empty() { out.insert("${sheet.name}!${sheet_model.cell_name(place.number, cell.column())}", text) }
-            }
-        }
-    }
-    out
 }
 
 test "macros of people do what they do in Excel" {

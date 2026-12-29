@@ -40,7 +40,7 @@ fn Reader.with_signs(mut r: Reader, move raw: str) -> str {
         let is_shape = xml[..sign].ends_with(IN_SHAPE)
         if !is_shape && !xml[..sign].ends_with(IN_TEXT) { continue }
         let start = sign - IN_SHAPE.len()
-        if !is_shape { start = run_before(xml, sign - IN_TEXT.len()) ?? continue }
+        if !is_shape { start = doc_files.run_before(xml, sign - IN_TEXT.len()) ?? continue }
         let last = if is_shape { "</a:prstGeom>" } else { "</w:r>" }
         let end = (xml.find_from(last, quote) catch { NotFound => break }) + last.len()
         if start < from { continue }
@@ -51,16 +51,4 @@ fn Reader.with_signs(mut r: Reader, move raw: str) -> str {
     }
     out.push(xml[from..xml.len()])
     out
-}
-
-/// Where the run begins that has only its look before this place.
-priv fn run_before(xml: str, end: u64) -> Option<u64> {
-    let b: [u8] = xml
-    if !std.bytes.ends_with(b[0..end], b"</w:rPr>") { return .None }
-    let at = end
-    while at > 0 && at + 200 > end {
-        at -= 1
-        if b[at] == '<' && std.bytes.starts_with(b[at..end], b"<w:r>") { return .Some(at) }
-    }
-    .None
 }

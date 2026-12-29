@@ -118,16 +118,8 @@ pub fn SheetPrefix.is_sheet(p: SheetPrefix, name: str) -> bool { !p.external && 
 /// Whether two names of sheets, tables, columns or defined names mean the same.
 pub fn same_name(a: str, b: str) -> bool {
     if std.text.eq_ignore_ascii_case(a, b) { return true }
-    if is_ascii_only(a) && is_ascii_only(b) { return false }
+    if std.text.is_ascii(a) && std.text.is_ascii(b) { return false }
     lower(a) == lower(b)
-}
-
-fn is_ascii_only(s: str) -> bool {
-    let b: [u8] = s
-    for i in 0..b.len() {
-        if b[i] >= 128 { return false }
-    }
-    true
 }
 
 /// Small letters, one for one.

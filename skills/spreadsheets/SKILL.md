@@ -5,7 +5,7 @@ description: Use when a spreadsheet is the input or the result. Read, analyze, o
 
 # Spreadsheets
 
-Everything here runs on built-in tools. Do not write scripts, install packages, or look for LibreOffice, openpyxl, or pandas. If the `sheet_*` tools are not in your tool list, find them with `toolSearch`.
+Everything here runs on built-in tools. Do not write scripts, install packages, or look for LibreOffice, openpyxl, or pandas. If the `sheet_*` tools are not in your tool list, search for them first. Some tools stay hidden until you look for them.
 
 ## Workflow
 

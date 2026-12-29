@@ -20,6 +20,15 @@ fn codex_rights(ctx: tool_core.Context) -> codex_app_server.Rights {
     rights
 }
 
+/// Whether Codex searches the web itself in this turn. Cowork's `webSearch` isn't offered then, but the same limits decide:
+/// the tools that a role or a profile leaves, the network, and the user's settings.
+fn codex_searches(ctx: tool_core.Context) -> bool {
+    if ctx.provider != protocol.ProviderId.CodexCli.text() || web_tools.includes_custom_web_search(ctx) || !ctx.policy.allows_network() { return false }
+    if ctx.allowed_tools is .Some(only) && !only.contains("webSearch") { return false }
+    let own = loose.value_at(ctx.provider_options,ctx.provider) ?? .Null
+    loose.string_at(own,"webSearchMode") != .Some("disabled")
+}
+
 /// The folders for temporary files that commands expect. One that Cowork's own files are in stays closed.
 priv fn codex_temp_dirs(home: Home) -> Vec<str> needs { std.sys.Fs } {
     if std.os.target() is .Windows { return [] }
@@ -54,6 +63,30 @@ test "Codex may write where Cowork's own tools may, and only there" {
     ctx.read_only = true
     let looks = codex_rights(ctx)
     assert looks.reach == .DangerFullAccess && looks.read_only_role && !looks.network
+}
+
+test "Codex searches the web unless the user, the role or the network rules it out" {
+    let ctx = tool_core.Context.local("/work/project","/home/u")
+    ctx.provider = "codex-cli"
+    ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: "/work/project" }], network: true }
+    assert codex_searches(ctx)
+    for (options, searches) in [
+        (r#"{"codex-cli":{"webSearchMode":"live"}}"#,true), (r#"{"codex-cli":{"webSearchBackend":"native"}}"#,true),
+        (r#"{"codex-cli":{"webSearchMode":"disabled"}}"#,false), (r#"{"codex-cli":{"webSearchBackend":"exa"}}"#,false),
+    ] {
+        ctx.provider_options = std.json.Value.parse(options)?
+        assert codex_searches(ctx) == searches
+    }
+    ctx.provider_options = loose.object([])
+    ctx.allowed_tools = .Some(["read"])
+    assert !codex_searches(ctx)
+    ctx.allowed_tools = .Some(["read","webSearch"])
+    assert codex_searches(ctx)
+    ctx.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: "/work/project" }], network: false }
+    assert !codex_searches(ctx)
+    ctx.policy = .FullAccess { network: true }
+    ctx.provider = "openai"
+    assert !codex_searches(ctx)
 }
 
 test "Codex gets the turn's folders and no temporary folder that holds Cowork's files" {

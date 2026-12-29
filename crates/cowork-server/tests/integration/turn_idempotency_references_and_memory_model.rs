@@ -130,6 +130,7 @@ impl Env {
             home.join(".cowork").to_string_lossy().into_owned(),
         );
         env.insert("COWORK_DISABLE_RUNTIME".into(), "1".into());
+        env.insert("COWORK_APPLE_FOUNDATION_TITLES".into(), "0".into());
         env.insert("COWORK_RUNTIME_ALLOW_NETWORK".into(), "0".into());
         env.insert(
             "PATH".into(),
@@ -411,7 +412,12 @@ async fn first_turn_uses_on_device_apple_foundation_model_when_available() {
         return;
     }
     let env = Env::new(vec![(0, chat_sse_text("Done"))]).await;
-    let server = start_server(env.options()).await.unwrap();
+    let mut opts = env.options();
+    opts.env.insert(
+        cowork_server::apple_title::APPLE_FOUNDATION_TITLES_ENV.to_owned(),
+        "1".to_owned(),
+    );
+    let server = start_server(opts).await.unwrap();
     let mut ws = connect(server.ws_url()).await;
     let thread_id = start_thread(&mut ws, &env.workspace).await;
     let mut notifs = Vec::new();

@@ -42,6 +42,7 @@ impl Iso {
                 self.home.join(".cowork").to_string_lossy().into_owned(),
             ),
             ("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned()),
+            ("COWORK_APPLE_FOUNDATION_TITLES".to_owned(), "0".to_owned()),
             ("COWORK_RUNTIME_ALLOW_NETWORK".to_owned(), "0".to_owned()),
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
         ]);

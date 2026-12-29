@@ -109,6 +109,7 @@ async fn a_runtime_tampered_after_startup_is_dropped_from_the_tool_env() {
             built_in_dir: None,
             env: HashMap::from([
                 ("COWORK_RUNTIME_ALLOW_NETWORK".to_owned(), "0".to_owned()),
+                ("COWORK_APPLE_FOUNDATION_TITLES".to_owned(), "0".to_owned()),
                 ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
             ]),
         },

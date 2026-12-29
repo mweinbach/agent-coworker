@@ -114,6 +114,7 @@ async fn runtime_diagnostics_rpc_matches_strict_wire_contract() {
         home.to_string_lossy().into_owned(),
     );
     env.insert("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned());
+    env.insert("COWORK_APPLE_FOUNDATION_TITLES".to_owned(), "0".to_owned());
     env.insert("COWORK_RUNTIME_ALLOW_NETWORK".to_owned(), "0".to_owned());
     env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
 

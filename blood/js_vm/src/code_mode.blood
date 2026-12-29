@@ -604,7 +604,7 @@ priv fn cm_dispatch(
         .Ok(v) => v.clone()
         .Err(message) => return cm_program_error(message)
     }
-    let payload_len = payload.encode().len()
+    let payload_len = config_core.json_byte_len(payload)
     let cancelled = CodeModeDriver.is_cancelled()
     std.sync.Shared.with_mutex<CmHostState, ps.Return>(st, { mut s =>
         if cancelled || s.cancelled {

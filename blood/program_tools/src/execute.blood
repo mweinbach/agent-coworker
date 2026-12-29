@@ -184,7 +184,7 @@ priv layer Events(parent: str): js_vm.CodeModeCallEventSink needs { tool_core.Ho
 
 /// Never spool a second copy of a large tool result or its inline image to the UI.
 priv fn for_chat(v: std.json.Value) -> std.json.Value {
-    let size = v.encode().len()
+    let size = config_core.json_byte_len(v)
     if size <= 65_536 { return v.clone() }
     loose.object([("truncated", loose.flag(true)), ("bytes", std.json.Value.from_u64(size))])
 }

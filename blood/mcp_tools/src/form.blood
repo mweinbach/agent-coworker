@@ -17,7 +17,7 @@ priv struct Field {
 
 fn ask_form(server: str, params: std.json.Value) -> std.json.Value needs { tool_core.Host } {
     let schema = loose.member(params, "requestedSchema") ?? loose.object([])
-    if !schema.is_object() || (try tool_core.check_shape(schema)) is .Err(_) || schema.encode().len() > MOST_FORM_BYTES { return action("decline") }
+    if !schema.is_object() || (try tool_core.check_shape(schema)) is .Err(_) || config_core.json_byte_len(schema) > MOST_FORM_BYTES { return action("decline") }
     let message = loose.string_at(params, "message") ?? "The server needs more information."
     let .Some(fields) = fields_of(server, message, schema) else { return action("decline") }
     if fields.is_empty() {
@@ -27,7 +27,7 @@ fn ask_form(server: str, params: std.json.Value) -> std.json.Value needs { tool_
         return acceptance(loose.object([]))
     }
     let .Some(answers) = ask([f.prompt.clone() for f in fields]) else { return action("cancel") }
-    if answers.encode().len() > MOST_FORM_BYTES { return action("decline") }
+    if config_core.json_byte_len(answers) > MOST_FORM_BYTES { return action("decline") }
     form_answer(fields, answers, schema)
 }
 

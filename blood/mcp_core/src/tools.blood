@@ -69,7 +69,7 @@ priv fn read_tool(v: std.json.Value, name: str, mirrors: bool) -> Tool fails { E
     // What these two give is never cut, because we check it against the skill's own list.
     if slug(name) is "mcp_skill_load" | "mcp_skill_read_file" { fail error("only we may have a tool with that name") }
     let input = loose.member(v, "inputSchema") ?? .Null
-    if input.encode().len() > MOST_SCHEMA { fail error("its schema is too long") }
+    if config_core.json_byte_len(input) > MOST_SCHEMA { fail error("its schema is too long") }
     let output = loose.member(v, "outputSchema") ?? .Null
     let use = loose.string_at(loose.member(v, "execution") ?? .Null, "taskSupport") ?? ""
     let annotations: Option<Annotations> = try wire.decode<Annotations>(loose.member(v, "annotations") ?? .Null)
@@ -78,7 +78,7 @@ priv fn read_tool(v: std.json.Value, name: str, mirrors: bool) -> Tool fails { E
         title: shown(loose.string_at(v, "title")),
         description: short_description(clean(loose.string_at(v, "description") ?? "")),
         input: clean_schema(input),
-        output: if output.is_object() && output.encode().len() <= MOST_SCHEMA { .Some(output) } else { .None },
+        output: if output.is_object() && config_core.json_byte_len(output) <= MOST_SCHEMA { .Some(output) } else { .None },
         annotations: if annotations is .Some(a) { .Some(Annotations { title: shown(a.title), ..a }) } else { .None },
         task: match use { "required" => .Always, "optional" => .Maybe, _ => .Never },
         headers: if mirrors { param_headers(input)? } else { [] },

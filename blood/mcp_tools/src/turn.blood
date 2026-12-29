@@ -58,7 +58,7 @@ fn catalog_of(ctx: tool_core.Context, move found: mcp.Loaded) -> Catalog {
     let full = false
     for t in move found.tools {
         if !p.allows(t.server) || duplicate.contains(t.qualified) || !has_two_parts(t.qualified) { continue }
-        let size = t.qualified.len() + t.server.len() + t.tool.description.len() + t.tool.input.encode().len() + output_size(t.tool)
+        let size = t.qualified.len() + t.server.len() + t.tool.description.len() + config_core.json_byte_len(t.tool.input) + output_size(t.tool)
         if size > left {
             full = true
             continue
@@ -71,7 +71,7 @@ fn catalog_of(ctx: tool_core.Context, move found: mcp.Loaded) -> Catalog {
     out
 }
 
-priv fn output_size(t: mcp_core.Tool) -> u64 { if t.output is .Some(schema) { schema.encode().len() } else { 0 } }
+priv fn output_size(t: mcp_core.Tool) -> u64 { if t.output is .Some(schema) { config_core.json_byte_len(schema) } else { 0 } }
 
 priv fn has_two_parts(name: str) -> bool {
     if name.len() > 64 || !name.starts_with("mcp__") { return false }

@@ -13,6 +13,7 @@ Package {
     deps: [
         Dep { name: "psychoscript", caps: [] }
         Dep { name: "js_compile" }
+        Dep { name: "config_core" }
         Dep { name: "protocol" }
         Dep { name: "wire" }
         Dep { name: "regex", caps: [] }

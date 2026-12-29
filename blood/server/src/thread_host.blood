@@ -166,7 +166,7 @@ priv fn create_tool_thread(home: harness.Home, caller: str, owner: str, args: st
 fn thread_control(home: harness.Home, parent: str, owner: str, action: agent_tools.ThreadAction, args: std.json.Value)
     -> std.json.Value needs { harness.Disk, AgentPool,agent_tools.GitHost, tool_files.FileSys } fails { protocol.Fault } {
     harness.check_agent_parent(home,parent)?
-    if args.encode().len() > 512*1024 { fail harness.invalid("Thread request is too large.") }
+    if config_core.json_byte_len(args) > 512*1024 { fail harness.invalid("Thread request is too large.") }
     // A scheduled root can use readers and delegate a child. It cannot chain prompts
     // into fresh root threads indefinitely without another user-initiated turn.
     if action == .Send || ((action is .Create | .Fork) && loose.member(args,"prompt").is_some()) {

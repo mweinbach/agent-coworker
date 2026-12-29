@@ -95,7 +95,7 @@ priv fn HostEvents.child(mut s: HostEvents, data: std.json.Value, beginning: boo
     if beginning {
         // Reserve one small result before starting. Progress from other calls must not
         // consume the bytes needed to close this one during cancellation.
-        let reserved = data.encode().len() + 8192
+        let reserved = config_core.json_byte_len(data) + 8192
         if name.is_empty() || s.open.len() >= 256 || 2 * reserved > s.remaining || !s.seen.insert(key.clone()) { return }
         s.remaining -= reserved
         let id = "toolCall:${s.turn}:${key}"
@@ -146,10 +146,10 @@ fn HostEvents.accept(mut s: HostEvents, kind: str, data: std.json.Value) needs {
     // Event sinks receive the arguments of a nested program, fragments from other processes
     // and file data. Check both the tree and its encoded size before dispatch or storage.
     if kind == "todos" {
-        if data.encode().len() <= 1_048_576 { s.checklist(data) }
+        if config_core.json_byte_len(data) <= 1_048_576 { s.checklist(data) }
         return
     }
-    if (s.remaining == 0 && kind != "code_mode_end") || data.encode().len() > 1_048_576 { return }
+    if (s.remaining == 0 && kind != "code_mode_end") || config_core.json_byte_len(data) > 1_048_576 { return }
     match kind {
         "code_mode_start" | "code_mode_end" => s.child(data,kind == "code_mode_start")
         "workflow_progress" => {

@@ -6,6 +6,7 @@ Package {
     test_caps: [.Fs]
     deps: [
         Dep { name: "code_mode", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "config_core" }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "js_vm", caps: [.Clock, .Fs] }
         Dep { name: "loose" }

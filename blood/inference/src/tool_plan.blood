@@ -89,7 +89,7 @@ priv fn ToolDefinition.can_hide(t: ToolDefinition) -> bool { !t.stays_in_request
 /// The names of the tools to hide, or none if that isn't worth it.
 priv fn worth_hiding(tools: [ToolDefinition]) -> Vec<str> {
     let chars: u64 = 0
-    for t in tools { if t.can_hide() { chars += t.name.len() + t.description.len() + t.parameters.encode().len() } }
+    for t in tools { if t.can_hide() { chars += t.name.len() + t.description.len() + config_core.json_byte_len(t.parameters) } }
     let hidden = names_of(tools) { t => t.can_hide() }
     if hidden.len() > FEW_TOOLS || chars > FEW_CHARS { hidden } else { [] }
 }

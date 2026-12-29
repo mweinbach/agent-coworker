@@ -57,7 +57,7 @@ fn ask_agent(work: AgentTicket, key: str, frame: str) -> Result<std.json.Value,s
 
 fn agent_answer(owner: str, id: str, answer: Result<std.json.Value,protocol.Fault>) -> bool needs { AgentPool } {
     if owner == "" || id.len() > 320 || id.is_empty() { return false }
-    if answer is .Ok(value) && value.encode().len() > 2_097_152 { return false }
+    if answer is .Ok(value) && config_core.json_byte_len(value) > 2_097_152 { return false }
     let shared = AgentPool.shared()
     defer std.sync.Shared.release_mutex(move shared)
     shared.with_mutex { mut q =>

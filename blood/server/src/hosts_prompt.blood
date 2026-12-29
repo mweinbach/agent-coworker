@@ -16,7 +16,7 @@ fn checklist_note(ctx: tool_core.Context, todos: [std.json.Value]) -> str
     if !ctx.targets.is_empty() || ctx.strictness.scoped || tool_core.Host.cancelled() { return "" }
     if !ctx.is_root || !has_tool(ctx,"todoWrite") || todos.is_empty() || todos.len() > 4096 { return "" }
     let list = loose.list(todos.to_vec())
-    if (try tool_core.check_shape(list)).is_err() || list.encode().len() > CHECKLIST_BYTES { return "" }
+    if (try tool_core.check_shape(list)).is_err() || config_core.json_byte_len(list) > CHECKLIST_BYTES { return "" }
     let .Some(rows) = host_todos(list) else { return "" }
     // Nobody has to go on with a list that is done.
     if !rows.any({ t => !(t.status is .Completed) }) { return "" }

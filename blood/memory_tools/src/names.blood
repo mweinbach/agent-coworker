@@ -98,11 +98,11 @@ pub fn AdvancedMemoryStore.readable_scope_dirs(store: AdvancedMemoryStore) -> Ve
 
 fn folder_name(dir: str) -> str { host_path.file_name(dir) catch { NotFound => dir.clone() } }
 
-/// The ECMAScript trim set agrees with Unicode White_Space except for BOM and NEL.
 priv fn letter_or_digit(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
+/// The ECMAScript trim set agrees with Unicode White_Space except for BOM and NEL.
 priv fn js_space(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 0xa0 || c == 0x1680 ||
         (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||
@@ -161,21 +161,6 @@ priv fn slugify_clean(raw: str) -> str {
     let stop = value.len()
     while stop > 0 && (value.byte(stop - 1) == '.' || value.byte(stop - 1) == '-') { stop -= 1 }
     if stop == 0 { "memory" } else { value[0..stop].clone() }
-}
-
-/// The separate, older ASCII worktree slug.
-pub fn slugify(raw: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let dash = false
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
-        if !letter_or_digit(b) { dash = !out.is_empty(); continue }
-        if dash { out.push_byte('-') }
-        if out.len() < 64 { out.push_byte(std.text.ascii_lower(b)) }
-        if out.len() == 64 { break }
-        dash = false
-    }
-    out.into_str_lossy()
 }
 
 /// Remove exactly one .md, and only if it comes from a listing. Comparing the end as bytes avoids

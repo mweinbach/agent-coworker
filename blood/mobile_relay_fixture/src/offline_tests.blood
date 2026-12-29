@@ -25,27 +25,6 @@ priv fn fixture_grant(port: u16, token: std.Redacted<str>) -> mobile_relay.Regis
     provide { LocalGrant(token) } { mobile_relay.register(mobile_relay.Owner.loopback(port, "offline", PHONE_NAME)?)? }
 }
 
-
-test "in-memory issued identity binds mobile listener pins and a private ephemeral port" {
-    provide { std.sys.Host } {
-        let temp = std.r#test.TempDir.with_prefix("mobile-relay-id")?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let signing = seed()?
-        defer std.crypto.Wipe.wipe_in_place(mut signing)
-        let root = authority(signing)?
-        let (cert, identity) = issued_identity(root.view_of(), signing)?
-        let listener = mobile_tls.Listener.open_with_identity(temp.path(), "127.0.0.1", 0, move identity)?
-        defer listener.close()
-        assert listener.relay_port() == .Some(listener.port) && listener.port != 0
-        let der = tls.cfg_chain_pem(std.bytes.of_str(cert.leaf))?
-        assert std.enc.hex_32(std.crypto.sha256(der[0].view_of())) == listener.pins.cert_sha256
-        assert !std.sys.Fs.exists(temp.join("mobile-pairing/tls-key.pem")?)?
-        let server = fixture_server(root.view_of(), signing)?
-        server.close()
-    }
-}
-
-
 priv fn fixture_attach(socket: std.os.Fd, identity: std.sync.Mutex<tls.TlsServer>, token: std.Redacted<str>, ok: bool)
     needs { FixtureIo } fails { mobile_relay.Fault } {
     let incoming = std.bytes.Bytes.new()

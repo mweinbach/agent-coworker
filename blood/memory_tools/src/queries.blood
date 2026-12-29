@@ -118,7 +118,7 @@ fn manage(ctx: tool_core.Context, store: AdvancedMemoryStore, args: std.json.Val
         "edit" => {
             let .Some(slug) = slug_arg else { fail tool_core.error("manageMemory edit slug is required.") }
             target = slug.clone()
-            if patch.name.is_none() && loose.string_at(args, "name").is_none() && patch.description.is_none() &&
+            if loose.string_at(args, "name").is_none() && patch.description.is_none() &&
                 patch.memory_type.is_none() && patch.body.is_none() {
                 fail tool_core.error("manageMemory edit requires at least one field to update.")
             }

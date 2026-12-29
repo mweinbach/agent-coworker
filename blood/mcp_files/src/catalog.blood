@@ -151,14 +151,14 @@ priv fn Of.folder(o: Of, value: str, what: str) -> str needs { std.sys.Fs } fail
 /// What the settings show.
 pub fn servers_event(dirs: config.ConfigDirs) -> protocol.McpServersEvent needs { std.sys.Clock, std.sys.Fs } {
     let c = read_catalog(dirs)
-    let keys = Keys.read(dirs, .User, mut c.merged.warnings)
-    let of_project = Keys.read(dirs, .Workspace, mut c.merged.warnings)
+    let keys = read_keys(dirs, .User, mut c.merged.warnings)
+    let of_project = read_keys(dirs, .Workspace, mut c.merged.warnings)
     let now = now_ms()
     let servers: Vec<protocol.McpServer> = []
     for e in c.merged.winners {
         let scope = e.credentials_scope()
         let s = e.server.clone()
-        let state = mcp_core.auth_state(s, (if scope is .Workspace { of_project } else { keys }).all.of(s.name), now)
+        let state = mcp_core.auth_state(s, (if scope is .Workspace { of_project } else { keys }).of(s.name), now)
         let p = e.plugin.clone()
         servers.push(protocol.McpServer {
             name: s.name, transport: s.transport, enabled: .Some(s.enabled ?? true), required: s.required, retries: s.retries, auth: s.auth, icon: s.icon, source: e.source,
@@ -170,15 +170,13 @@ pub fn servers_event(dirs: config.ConfigDirs) -> protocol.McpServersEvent needs 
     protocol.McpServersEvent { session_id: .None, servers, files: c.files, warnings: if c.merged.warnings.is_empty() { .None } else { .Some(c.merged.warnings) } }
 }
 
-priv struct Keys { all: mcp_core.Credentials }
-
 /// To look something up. A file that can't be read has none.
-priv fn Keys.read(dirs: config.ConfigDirs, scope: protocol.InstallScope, mut warnings: Vec<str>) -> Keys needs { std.sys.Fs } {
+priv fn read_keys(dirs: config.ConfigDirs, scope: protocol.InstallScope, mut warnings: Vec<str>) -> mcp_core.Credentials needs { std.sys.Fs } {
     match (try saved_credentials(dirs, scope)) {
-        .Ok(all) => Keys { all }
+        .Ok(all) => all
         .Err(e) => {
             warnings.push(e.message.clone())
-            Keys { all: mcp_core.Credentials.empty() }
+            mcp_core.Credentials.empty()
         }
     }
 }
@@ -216,9 +214,9 @@ pub fn servers_to_start(dirs: config.ConfigDirs, trusts_workspace: bool) -> ToSt
         }
         taken.push(e.clone())
     }
-    let of_user = Keys.read(dirs, .User, mut out.notes)
-    let of_project = if needs_project { Keys.read(dirs, .Workspace, mut out.notes) } else { Keys { all: mcp_core.Credentials.empty() } }
-    for e in taken { out.servers.push(Server { entry: e.clone(), saved: (if e.is_from_workspace() { of_project } else { of_user }).all.of(e.server.name) }) }
+    let of_user = read_keys(dirs, .User, mut out.notes)
+    let of_project = if needs_project { read_keys(dirs, .Workspace, mut out.notes) } else { mcp_core.Credentials.empty() }
+    for e in taken { out.servers.push(Server { entry: e.clone(), saved: (if e.is_from_workspace() { of_project } else { of_user }).of(e.server.name) }) }
     out
 }
 

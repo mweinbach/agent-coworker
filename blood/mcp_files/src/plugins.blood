@@ -60,7 +60,7 @@ pub fn find_plugins(dirs: config.ConfigDirs) -> Plugins needs { std.sys.Fs } {
         let found = Search { scope, overrides: saved_overrides(dirs, scope) }
         for (anchor, base) in bases {
             if anchor != "" {
-                let linked = try check_unlinked(dirs, anchor, config.join(base, "marketplace.json"))
+                let linked = try check_unlinked(anchor, config.join(base, "marketplace.json"))
                 if linked is .Err(_) {
                     found.warnings.push("Skipping the project's plugins in ${base}, because there is a link on the way")
                     continue

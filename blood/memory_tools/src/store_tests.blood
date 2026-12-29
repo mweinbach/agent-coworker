@@ -27,7 +27,7 @@ test "the generator and desktop use the same Markdown and fresh summaries as the
         let note = config.join(dir, "start.md")
         let index = config.join(dir, "MEMORY.md")
         if !(std.os.target() is .Windows) {
-            for path in [note.clone(), index.clone()] { assert std.os.target() is .Windows || (std.sys.Fs.lstat(path)?.mode & 0o777) == 0o600 }
+            for path in [note.clone(), index.clone()] { assert (std.sys.Fs.lstat(path)?.mode & 0o777) == 0o600 }
         }
         assert note_at(s, dir, "start")?.memory_type == "note"
         let hand_edit = "---\nname: Locally synced\ndescription: Handwritten\ntype: feedback\nmetadata:\n  type: project\n  originSessionId: sync-4\n---\n\nShared from the old app.\n"

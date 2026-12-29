@@ -16,7 +16,6 @@ pub const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
 pub const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
 pub const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
 pub const META_SERVER: str = "io.modelcontextprotocol/serverInfo"
-pub const META_SUBSCRIPTION: str = "io.modelcontextprotocol/subscriptionId"
 pub const TASKS: str = "io.modelcontextprotocol/tasks"
 pub const SKILLS: str = "io.modelcontextprotocol/skills"
 

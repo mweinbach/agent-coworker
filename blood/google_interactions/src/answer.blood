@@ -380,9 +380,14 @@ priv fn AnswerReader.end_step(mut r: AnswerReader, index: u64, mut out: Vec<infe
 
 /// The arguments of a native call so far.
 priv fn OpenStep.native_arguments(s: OpenStep) -> Map<str, std.json.Value> {
-    let args = s.args.clone()
-    for (key, value) in inference.partial_object(s.json).entries() { args.insert(key.clone(), value.clone()) }
-    args
+    let extra = inference.partial_object(s.json)
+    if extra.is_empty() { return s.args.clone() }
+    if s.args.is_empty() { return extra }
+    for (key, value) in s.args.entries() {
+        if extra.contains(key) { continue }
+        extra.insert(key.clone(), value.clone())
+    }
+    extra
 }
 
 /// Shows a picture that the model made, as Markdown.

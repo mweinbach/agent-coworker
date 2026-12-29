@@ -248,7 +248,11 @@ fn State.chrome_action(mut s: State, move action: ChromeAction) {
             s.chrome.scale = if step == 0 { 1000 } else { std.num.clamp(s.chrome.scale+100*step,MIN_SCALE,MAX_SCALE) }
             s.effects.push(.Remember)
         }
-        .Command(name) => { s.draft.set(name); s.run_command(name) }
+        .Command(name) => {
+            if s.has_draft_lines() || (name == "/new" && (s.waiting || s.starting || s.prompt.is_some() || s.running != "")) { return }
+            s.draft.set(name)
+            s.run_command(name)
+        }
         .OpenWindow(id) => s.chrome.opening = .Some((.Thread,id))
         .QuickWindow => s.chrome.opening = .Some((.Quick,""))
         .Overview => s.chrome.opening = .Some((.Utility,""))

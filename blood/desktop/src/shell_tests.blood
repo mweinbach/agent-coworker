@@ -193,3 +193,18 @@ test "every active screen that Rust can show has a scene here" {
         assert(names.contains(name))
     }
 }
+
+test "open-program shell scene is reachable" {
+    assert scene_names().contains("open-program")
+    let s = fixture("open-program")
+    assert s.chrome.sheet is .Program(_)
+}
+
+test "asks count ignores archived chats in elsewhere" {
+    let s = State {}
+    s.chrome.elsewhere.insert("/other",[
+        Chat { id: "arch", title: "Archived", archived: true, attention: true },
+        Chat { id: "live", title: "Live", attention: true },
+    ])
+    assert s.asks() == 1
+}

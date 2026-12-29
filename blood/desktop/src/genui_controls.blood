@@ -229,7 +229,7 @@ fn range_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
                 if e.kind == .Cancel { return .None }
                 let x = e.x-e.rect.x
                 let to_value = k.under(x,width)
-                let lower = if x-from == to-x { x < from } else { std.f32.abs(x-from) < std.f32.abs(x-to) }
+                let lower = if std.f32.abs(x-from) == std.f32.abs(to-x) { x < from } else { std.f32.abs(x-from) < std.f32.abs(x-to) }
                 let (a,z) = if lower { (std.num.min(to_value,std.num.max(k.least,high-apart)),high) } else { (low,std.num.max(to_value,std.num.min(k.most,low+apart))) }
                 if a == low && z == high { .None } else { .Some(b.does(handler,both(a,z))) }
             }

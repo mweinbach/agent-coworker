@@ -78,12 +78,18 @@ priv fn State.keep_unsent(mut s: State, m: Steer, reason: str) {
 }
 
 /// A message that did not arrive goes back into the box, before the user leaves the chat.
-fn State.save_unsent(mut s: State) {
-    let .Some(lost) = std.mem.take(mut s.chat.unsent) else { return }
+fn State.save_unsent(mut s: State) -> bool {
+    let .Some(lost) = std.mem.take(mut s.chat.unsent) else { return true }
     let text = lost.text.clone()
     if s.has_draft_content() { text.push("\n\n"); text.push(s.draft_text()) }
-    if text.len() <= MAX_DRAFT_BYTES { s.set_draft(text) }
+    if text.len() > MAX_DRAFT_BYTES {
+        s.chat.unsent = .Some(move lost)
+        s.error = "Your draft and unsent message are too long to combine. Shorten the draft before switching chats."
+        return false
+    }
+    s.set_draft(text)
     for r in lost.refs { if !s.references.contains(r) && s.references.len() < 8 { s.references.push(r.clone()) } }
+    true
 }
 
 /// Sends the message as it was. What the user writes now stays in the composer.

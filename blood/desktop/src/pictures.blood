@@ -99,7 +99,7 @@ priv fn Shots.need(mut t: Shots, src: str) {
     if src == "" { return }
     let key = picture_key(src)
     if t.touch(key) { return }
-    if !is_inline(src) { if t.files.len() < 64 { t.files.push(src.clone()) }; return }
+    if !is_inline(src) { if t.files.len() < 64 && !t.files.contains(src) { t.files.push(src.clone()) }; return }
     t.put(key,Shot { used: t.clock })
     t.jobs.push(PictureJob { key, what: .Inline(src.clone()) })
 }
@@ -188,6 +188,7 @@ priv fn State.fetch_pictures(mut s: State) {
     s.pending.for_each() { _, q => if q.method == PICTURE_METHOD { going += 1 } }
     for src in files {
         let key = picture_key(src)
+        if s.shots.get(key) is .Some(existing) && !existing.stale { continue }
         if s.held_bytes(src) is .Some(bytes) {
             s.shots.put(key,Shot { used: s.shots.clock })
             s.shots.jobs.push(PictureJob { key: key.clone(), what: .File(move bytes) })

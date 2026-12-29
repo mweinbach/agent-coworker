@@ -91,7 +91,7 @@ priv fn read_blocks(raw: str, open: bool) -> Vec<Block> {
         from = part.to
     }
     if from < text.len() { r.read(text[from..].clone(),open) }
-    if r.blocks.is_empty() && !text.trim_view().is_empty() { r.blocks.push(Block { kind: .Text, body: text.clone() }) }
+    if r.blocks.is_empty() && !text.trim_view().is_empty() { r.blocks.push(Block { kind: .Text, body: text.clone(), spans: [Span { text: text.clone() }] }) }
     r.blocks
 }
 
@@ -548,7 +548,7 @@ priv fn display_math(text: str) -> Vec<Equation> {
         else if (line.starts_with(r"$$") || line.starts_with("\\[")) && !text[at..end].starts_with("    ") {
             let close = if line.starts_with(r"$$") { r"$$" } else { "\\]" }
             let open = (text.find_from(if close == r"$$" { r"$$" } else { "\\[" },at) ?? at)+2
-            let .Ok(stop) = try text.find_from(close,open) else { return found }
+            let .Ok(stop) = try text.find_from(close,open) else { at = end+1; continue }
             let rest = text[stop+2..text.find_from("\n",stop) ?? text.len()].trim_view()
             // With a blank line inside or words behind, these are only dollars or an equation in a line.
             if rest.is_empty() && (line is r"$$" | "\\[" || !text[open..stop].contains("\n\n")) {

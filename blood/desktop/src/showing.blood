@@ -458,13 +458,14 @@ priv fn WordDoc.go_to_wish(mut d: WordDoc, w: ViewWish) -> ViewFound needs { dra
 
 /// The bytes of these lines, without the last break.
 priv fn lines_from(text: str, first: u64, last: u64) -> Option<(u64,u64)> {
+    if first == 0 || last < first { return .None }
     let from: Option<u64> = if first == 1 { .Some(0) } else { .None }
     let line: u64 = 1
     for i in 0..text.len() {
         if text.byte(i) != '\n' { continue }
         if line == last && from is .Some(start) { return .Some((start,i)) }
         line += 1
-        if line == first { from = .Some(i+1) }
+        if line == first && i+1 < text.len() { from = .Some(i+1) }
     }
     .Some((from?,text.len()))
 }

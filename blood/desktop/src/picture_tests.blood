@@ -73,3 +73,24 @@ test "the preview keeps the picture in view, and Fit and a press beside it leave
     s.look(.Up,r)
     assert s.chat.picture.is_none()
 }
+
+test "duplicate project image paths are only fetched once" {
+    let s = State {
+        screen: .Chat, root: "/work/site", link: .Open,
+        attachments: [
+            "/work/site/a.png","/work/site/a.png",
+            "/work/site/b.png","/work/site/b.png",
+            "/work/site/c.png","/work/site/c.png",
+            "/work/site/d.png","/work/site/d.png",
+        ],
+    }
+    s.ask_pictures()
+    assert s.effects.len() == 4 && s.pending.len() == 4
+    let seen = Set.new<str>()
+    for e in s.effects {
+        let .File { path, .. } = e else { assert false; return }
+        assert seen.insert(path.clone())
+    }
+    s.ask_pictures()
+    assert s.effects.len() == 4 && s.pending.len() == 4
+}

@@ -72,3 +72,19 @@ test "restoring and deleting go to the server and the row leaves once it agrees"
     s.failed(Pending { method: "cowork/session/delete", value: "archive-page b" },"A turn runs.")
     assert s.pages.archive.problem.contains("Could not delete \"Chat b\"") && s.pages.archive.chats.len() == 1
 }
+
+test "disabling or clearing an active shortcut marks it stale so it unregisters" {
+    let s = State {}
+    s.pages.options.shortcut_on = true
+    s.pages.options.shortcut = USUAL_CHORD
+    s.pages.shortcut.active = USUAL_CHORD
+    assert s.shortcut_stale() == !has_global_shortcuts()
+    s.act(.Set(.Shortcut(.Toggle)))
+    assert s.shortcut_stale()
+    s.pages.options.shortcut_on = true
+    s.pages.shortcut = Recorder { active: USUAL_CHORD }
+    s.act(.Set(.Shortcut(.Clear)))
+    assert s.shortcut_stale()
+    s.pages.shortcut.active = ""
+    assert !s.shortcut_stale()
+}

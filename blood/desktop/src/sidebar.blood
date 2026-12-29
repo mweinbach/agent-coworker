@@ -95,7 +95,7 @@ fn State.wants_input(s: State, c: Chat) -> bool {
 fn State.asks(s: State) -> u64 {
     let n: u64 = 0
     for c in s.chats { if s.wants_input(c) { n += 1 } }
-    for path in s.chrome.elsewhere.keys_cloned() { for c in s.chrome.elsewhere.get_cloned(path) ?? [] { if c.attention { n += 1 } } }
+    for path in s.chrome.elsewhere.keys_cloned() { for c in s.chrome.elsewhere.get_cloned(path) ?? [] { if !c.archived && c.attention { n += 1 } } }
     n
 }
 

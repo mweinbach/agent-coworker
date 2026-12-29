@@ -161,3 +161,59 @@ test "the reason of a file question may speak of a sandbox" {
     let .Some(file) = s.prompt.clone() else { assert false; return }
     assert file.file && file.subject() == "/etc/y" && file.words(s.root).0 == "Allow file access"
 }
+
+test "palette commands preserve multiline drafts and drafts while busy on /new" {
+    let s = State { screen: .Chat, root: "/Example", active: "one", link: .Open }
+    s.set_draft("first\nsecond")
+    s.act(.Chrome(.Command("/search")))
+    assert s.draft_text() == "first\nsecond" && !(s.chrome.sheet is .Search)
+    s.set_draft("keep me")
+    s.running = "turn-1"
+    s.act(.Chrome(.Command("/new")))
+    assert s.draft_text() == "keep me"
+    s.running = ""
+    s.act(.Chrome(.Command("/search")))
+    assert s.chrome.sheet is .Search && s.draft_text() == ""
+}
+
+test "insert_lines leaves undo history and cross-line marks untouched when over limit" {
+    let s = State { screen: .Chat, active: "one" }
+    s.set_draft("first\nsecond")
+    s.keep_step(.Typing,1)
+    s.wrap.after.push(DraftStep { body: "redo", caret: 0 })
+    s.across = .Some(2)
+    s.draft.select(0,0)
+    let before_len = s.wrap.before.len()
+    let after_len = s.wrap.after.len()
+    let snapshot = s.draft_text()
+    s.insert_lines("!".repeat(MAX_DRAFT_BYTES))
+    assert s.draft_text() == snapshot && s.across is .Some(2)
+    assert s.wrap.before.len() == before_len && s.wrap.after.len() == after_len
+    assert s.error != ""
+    s.error = ""
+    s.set_draft("a".repeat(MAX_DRAFT_BYTES-10))
+    s.across = .Some(0)
+    s.draft.select(s.draft.value.len(),s.draft.value.len())
+    s.insert_lines("b".repeat(20))
+    assert s.draft_text() == "b".repeat(20) && s.across.is_none() && s.error == ""
+}
+
+test "stale generation errors do not mutate the active chat" {
+    let s = State { active: "t1", link: .Open, generation: 2, starting: true }
+    s.feed.follow = false
+    s.picker.efforts.insert("t1","high")
+    s.upload.request = "desktop-1"
+    let stale = s.generation-1
+    s.failed(Pending { method: "thread/resume", thread: "t1", stamp: stale },"stale resume")
+    assert !s.feed.follow && s.error == ""
+    s.failed(Pending { method: "cowork/session/config/set", thread: "t1", value: "effort", stamp: stale },"stale config")
+    assert s.picker.efforts.get_cloned("t1") is .Some("high") && s.error == ""
+    s.failed(Pending { method: "thread/start", stamp: stale },"stale start")
+    assert s.starting && s.upload.request == "desktop-1" && s.error == ""
+    s.failed(Pending { method: "cowork/session/config/set", thread: "t1", value: "effort", stamp: s.generation },"current config")
+    assert s.picker.efforts.get_cloned("t1").is_none() && s.error != ""
+    s.error = ""
+    s.sending_files = ["a.txt"]
+    s.failed(Pending { method: "thread/start", stamp: s.generation },"current start")
+    assert !s.starting && s.upload.request == "" && s.error != ""
+}

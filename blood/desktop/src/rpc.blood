@@ -372,6 +372,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method == "thread/unsubscribe" { return }
     if is_helper_call(p) { s.helper_reply(p,.Null,if message == "" { "The transcript is unavailable." } else { message.clone() }); return }
     if p.thread != "" && p.thread != s.active { return }
+    if p.thread != "" && p.stamp != s.generation { return }
     if p.method == "thread/read" {
         if p.stamp != s.generation { return }
         s.loading = false
@@ -380,6 +381,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method == "thread/resume" { s.feed.follow() }
     if p.method == "turn/steer" { s.steer_failed(p.value,message); return }
     if p.method == "thread/start" {
+        if p.stamp != s.generation { return }
         s.starting = false
         s.upload.request = ""
         if !s.sending_files.is_empty() { s.error = "Could not create the chat. Your draft is still here. ${file_reason(message)}"; return }

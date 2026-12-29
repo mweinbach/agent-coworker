@@ -42,7 +42,7 @@ priv fn names_joined(first: Vec<str>, rest: Vec<str>) -> Vec<str> {
 /// The name of a file that the server saved. It puts a random id before a name that may be there already.
 priv fn saved_name(path: str) -> str {
     let name = host_path.file_name(std.text.replace(path,"\\","/")) ?? "File"
-    if name.len() > 37 && staged_copy("/$name",name[37..].clone()) { name[37..].clone() } else { name }
+    if name.len() > 37 && name.is_char_boundary(37) && staged_copy("/$name",name[37..].clone()) { name[37..].clone() } else { name }
 }
 
 /// Takes the words out of what was sent. Requests about a document come in tags, and the names of files stand in the last lines.

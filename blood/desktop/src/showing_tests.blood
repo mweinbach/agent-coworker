@@ -164,6 +164,9 @@ test "lines and passages are selected in the editor and in the preview" {
         assert s.shows_at(r#"{"text":"PRINT(2)"}"#) { mut _s => () }.0 == "shown" && s.preview.editing[0].pane.selected() == "print(2)"
         let (status,why) = s.shows_at(r#"{"line":40}"#) { mut _s => () }
         assert status == "opened" && why.starts_with("It has only 3 lines.")
+        let (status,why) = s.shows_at(r#"{"line":4}"#) { mut _s => () }
+        assert status == "opened" && why.starts_with("It has only 3 lines.")
+        assert s.shows_at(r#"{"line":2,"lastLine":1}"#) { mut _s => () }.0 == "opened"
         let s = note_open()
         s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"plan.md"),std.bytes.of_str("# Plan\n\nPaint the **north** wall.\n\nThen the door.")) })
         s = viewer_of(move s)

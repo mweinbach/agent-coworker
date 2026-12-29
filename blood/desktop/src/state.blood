@@ -780,7 +780,7 @@ fn State.select(mut s: State, id: str) {
     if id != "" && !s.chats.any({ row => row.id == id }) { return }
     s.remember_spot(.Chat,id)
     if s.active != id {
-        s.save_unsent()
+        if !s.save_unsent() { return }
         if !s.remember_draft() { return }
         s.close_helpers()
         s.leave_chat()

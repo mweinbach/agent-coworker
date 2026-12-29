@@ -23,6 +23,10 @@ test "what the server writes about files for the model shows as files" {
     // Files only, and lines that only look like it.
     assert sent_parts("[Attached image: /p/a.png (image/png, 1 bytes)]").text == ""
     for own in ["[Attached image: nothing]","See [Attached image: /p/a.png (image/png, 1 bytes)] above","[System: be nice]"] { assert sent_parts(own).text == own && sent_parts(own).files.is_empty() }
+    let long = "${"a".repeat(36)}é.png"
+    let utf8_id = "$id-résumé.pdf"
+    let non_ascii = sent_parts("[Attached uploaded file: /p/uploads/$long (image/png, 9 bytes)]\n[Attached uploaded file: /p/uploads/$utf8_id (application/pdf, 9 bytes)]")
+    assert non_ascii.files == [long,"résumé.pdf"]
 }
 
 test "broken tags and marks stay as they were typed" {

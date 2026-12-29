@@ -244,3 +244,38 @@ test "words in a warning keep their look, and a formula with doubled backslashes
         assert tick_text(1.5e9) == "1.5B" && tick_text(0.0004) == "0.0004" && tick_text(2500.0) == "2.5k"
     }
 }
+
+test "a range slider whose knobs meet can be dragged left" {
+    provide { std.sys.Clock.Test } {
+        let s = State { screen: .Chat, root: "/Example", active: "one" }
+        s.sample_chat("Range","Pick a range.",r##"```ui
+const [pair, setPair] = useState([10, 10])
+<RangeSlider label="Limit" value={pair} min={0} max={10} onChange={setPair} valueText={`${pair[0]} to ${pair[1]}`} />
+```"##)
+        let d = ChatWindow.new(mut s)
+        assert d.says("10 to 10")
+        let nodes: Vec<ui.engine.A11yNode> = []
+        let removed: Vec<u64> = []
+        let bytes: Vec<u8> = []
+        let _ = d.w.a11y.pack_full(mut nodes,mut removed,mut bytes)
+        let found: Option<(f32,f32,f32,f32)> = .None
+        for n in nodes {
+            let from = n.label_at.to_u64()
+            if n.role == 6 || (std.text.from_utf8_slice(bytes.view_of()[from..from+n.label_len.to_u64()]) ?? "") != "Limit" { continue }
+            let (x,y,up) = (n.x,n.y,n.parent)
+            for _ in 0..64 { for m in nodes { if m.id == up { x += m.x; y += m.y; up = m.parent; break } } }
+            found = .Some((x,y,n.w,n.h))
+            break
+        }
+        let .Some((x,y,w,h)) = found else { assert false; return }
+        let mid = y+h/2.0
+        let from = x+w-2.0
+        let to = x+w/2.0
+        d.w.input_with(mut s,.Move { x: from, y: mid },draw,on_scene)
+        d.w.input_with(mut s,.Down { x: from, y: mid },draw,on_scene)
+        d.w.input_with(mut s,.Move { x: to, y: mid },draw,on_scene)
+        d.w.input_with(mut s,.Up { x: to, y: mid },draw,on_scene)
+        d.show(mut s)
+        assert !d.says("10 to 10") && d.says(" to 10")
+    }
+}

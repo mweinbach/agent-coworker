@@ -59,12 +59,26 @@ fn State.set_draft(mut s: State, body: str) {
 fn State.insert_lines(mut s: State, clipboard: str) {
     if s.screen != .Chat || clipboard == "" { return }
     if clipboard.len() > MAX_DRAFT_BYTES { s.error = "Clipboard text exceeds the draft limit."; return }
+    let text = normalized_message(clipboard)
+    let total = s.message_length()
+    let replaced = if s.draft_marks() is .Some((a,b)) {
+        if b > total { s.error = "This would exceed the 256 KiB draft limit."; return }
+        b-a
+    } else {
+        let before = s.draft.selection.start()
+        let after = s.draft.selection.end()
+        if after > s.draft.value.len() { s.error = "This would exceed the 256 KiB draft limit."; return }
+        after-before
+    }
+    if total - replaced + text.len() > MAX_DRAFT_BYTES {
+        s.error = "This would exceed the 256 KiB draft limit."
+        return
+    }
     s.keep_step(.Other,0)
     let _ = s.remove_draft_marks()
     let before = s.draft.selection.start()
     let after = s.draft.selection.end()
-    let text = normalized_message(clipboard)
-    if after > s.draft.value.len() || s.message_length() - (after-before) + text.len() > MAX_DRAFT_BYTES {
+    if after > s.draft.value.len() {
         s.error = "This would exceed the 256 KiB draft limit."
         return
     }

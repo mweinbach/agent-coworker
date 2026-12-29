@@ -165,3 +165,16 @@ test "the space after words from right to left is a piece of its own, so that no
     }
     assert all == plain(spans)
 }
+
+test "fallback text blocks carry spans so they render visibly" {
+    for raw in ["[a]: https://example.com","- "] {
+        let blocks = rich_text(raw)
+        assert blocks.len() == 1 && blocks[0].kind == .Text
+        assert !blocks[0].spans.is_empty() && plain(blocks[0].spans) == blocks[0].body
+    }
+}
+
+test "an unclosed display math delimiter does not hide later equations" {
+    let blocks = rich_text("\\[note]\n\n$$$$\nx^2\n$$$$")
+    assert blocks.any({ b => b.kind == .Math && b.body == "x^2" })
+}

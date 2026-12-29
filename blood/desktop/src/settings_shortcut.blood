@@ -130,7 +130,7 @@ priv fn State.wanted_chord(s: State) -> str { if has_global_shortcuts() && s.pag
 
 fn State.shortcut_stale(s: State) -> bool {
     let wanted = s.wanted_chord()
-    s.chrome.window == 0 && wanted != s.pages.shortcut.active && wanted != s.pages.shortcut.refused
+    s.chrome.window == 0 && wanted != s.pages.shortcut.active && (wanted.is_empty() || wanted != s.pages.shortcut.refused)
 }
 
 /// Tells the system about a new shortcut.

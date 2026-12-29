@@ -16,7 +16,6 @@ Package {
         Dep { name: "config_core" }
         Dep { name: "doc_files" }
         Dep { name: "documents" }
-        Dep { name: "drawing" }
         Dep { name: "drawing_fonts" }
         Dep { name: "drawing_text" }
         Dep { name: "harness", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
@@ -46,7 +45,6 @@ Package {
         Dep { name: "runtime_core" }
         Dep { name: "runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "sheet_files" }
         Dep { name: "sign_in", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "slide_files" }
         Dep { name: "slide_layout" }
@@ -62,6 +60,11 @@ Package {
         Dep { name: "workbooks" }
         Dep { name: "workflow_tools", caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler, .Process] }
     ]
-    test_deps: [Dep { name: "agent_releases" }, Dep { name: "runtime_fixtures" }]
+    test_deps: [
+        Dep { name: "agent_releases" }
+        Dep { name: "runtime_fixtures" }
+        Dep { name: "drawing" }
+        Dep { name: "sheet_files" }
+    ]
     ffi: Ffi { symbols: ["renameatx_np", "renameat2"] }
 }

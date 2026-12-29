@@ -12,7 +12,6 @@ Package {
         Dep { name: "codex_app_server", caps: [.Clock, .Random] }
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "config_core" }
-        Dep { name: "html_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "interactive_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "loose" }
@@ -21,7 +20,6 @@ Package {
         Dep { name: "memory_tools", caps: [.Clock, .Fs, .Process, .Random, .Stdio], allow_ffi: true }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "model_pictures" }
-        Dep { name: "office_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "prompts" }
         Dep { name: "protocol" }
         Dep { name: "providers", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
@@ -40,4 +38,8 @@ Package {
         Dep { name: "wire" }
     ]
     test_caps: [.Env]
+    test_deps: [
+        Dep { name: "html_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "office_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+    ]
 }

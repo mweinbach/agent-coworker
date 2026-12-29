@@ -10,7 +10,6 @@ Package {
         Dep { name: "mcp_core" }
         Dep { name: "program_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
         Dep { name: "protocol" }
-        Dep { name: "sandbox_core" }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

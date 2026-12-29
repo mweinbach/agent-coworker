@@ -9,7 +9,6 @@ Package {
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "loose" }
         Dep { name: "mcp_core" }
-        Dep { name: "sandbox_core" }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     test_caps: [.Env, .Process]
@@ -22,4 +21,7 @@ Package {
             "GetFinalPathNameByHandleW", "ReplaceFileW", "MoveFileExW", "GetLastError", "Sleep",
         ]
     }
+    test_deps: [
+        Dep { name: "sandbox_core" }
+    ]
 }

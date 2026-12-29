@@ -1538,9 +1538,12 @@ async function run(): Promise<number> {
         });
         activeDesktopChild = child;
 
-        let childExited: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+        const childExit: { value: { code: number | null; signal: NodeJS.Signals | null } | null } =
+          {
+            value: null,
+          };
         child.once("exit", (code, signal) => {
-          childExited = { code, signal };
+          childExit.value = { code, signal };
         });
 
         let waitingForEditAfterFailure = false;
@@ -1549,12 +1552,12 @@ async function run(): Promise<number> {
         let pendingSince = 0;
 
         while (!shuttingDown) {
-          if (childExited && !waitingForEditAfterFailure) {
-            if (childExited.code === 0) {
+          if (childExit.value && !waitingForEditAfterFailure) {
+            if (childExit.value.code === 0) {
               return 0;
             }
             logErr(
-              `dx exited (${childExited.code ?? childExited.signal}); waiting for file changes before restarting...`,
+              `dx exited (${childExit.value.code ?? childExit.value.signal}); waiting for file changes before restarting...`,
             );
             waitingForEditAfterFailure = true;
           }
@@ -1740,12 +1743,14 @@ async function run(): Promise<number> {
     };
 
     let running = launchDesktop(desktopPath);
-    let runningExited: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+    const runningExit: { value: { code: number | null; signal: NodeJS.Signals | null } | null } = {
+      value: null,
+    };
     let expectStop = false;
     const attachExit = (child: ChildProcess) => {
-      runningExited = null;
+      runningExit.value = null;
       child.once("exit", (code, signal) => {
-        runningExited = { code, signal };
+        runningExit.value = { code, signal };
       });
     };
     attachExit(running);
@@ -1805,12 +1810,12 @@ async function run(): Promise<number> {
 
     let waitingAfterCrash = false;
     while (!shuttingDown) {
-      if (runningExited && !expectStop && !waitingAfterCrash) {
-        if (runningExited.code === 0 && !activeDesktopBuild) {
+      if (runningExit.value && !expectStop && !waitingAfterCrash) {
+        if (runningExit.value.code === 0 && !activeDesktopBuild) {
           return 0;
         }
         logErr(
-          `cowork-desktop exited (${runningExited.code ?? runningExited.signal}); waiting for file changes...`,
+          `cowork-desktop exited (${runningExit.value.code ?? runningExit.value.signal}); waiting for file changes...`,
         );
         waitingAfterCrash = true;
       }

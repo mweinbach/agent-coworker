@@ -144,43 +144,6 @@
       }
     },
     {
-      "includes": [
-        "apps/mobile/src/app/(app)/(tabs)/(chats)/thread/\\[id\\].tsx",
-        "apps/mobile/src/features/cowork/providerStore.ts"
-      ],
-      "linter": {
-        "rules": {
-          "suspicious": {
-            "noExplicitAny": "off"
-          },
-          "style": {
-            "noNonNullAssertion": "off"
-          }
-        }
-      }
-    },
-    {
-      "includes": ["scripts/**"],
-      "linter": {
-        "rules": {
-          "suspicious": {
-            "noExplicitAny": "off"
-          },
-          "correctness": {
-            "noUnusedImports": "off",
-            "noUnusedVariables": "off",
-            "noUnusedFunctionParameters": "off"
-          },
-          "complexity": {
-            "noUselessSwitchCase": "off"
-          },
-          "style": {
-            "useTemplate": "off"
-          }
-        }
-      }
-    },
-    {
       "includes": ["scripts/**"],
       "linter": {
         "rules": {
@@ -188,6 +151,9 @@
             "noUnusedImports": "error",
             "noUnusedVariables": "error",
             "noUnusedFunctionParameters": "error"
+          },
+          "complexity": {
+            "noUselessSwitchCase": "off"
           }
         }
       }

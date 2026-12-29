@@ -106,13 +106,9 @@ If your host application is written in Rust, depend on `crates/cowork-server` an
 
 ## Connecting a Client
 
-### TypeScript client
-
-[`JsonRpcSocket`](../src/client/jsonRpcSocket.ts) handles the WebSocket handshake, notifications, and optional reconnection. Pass the URL from `server_listening` and a client name. Call `connect()`, await `readyPromise`, and then issue typed requests. A reconnecting client can use `thread/resume` with the saved thread ID to resume a conversation.
-
 ### Raw WebSocket (Any Language)
 
-If you are not using TypeScript, connect with any WebSocket client. The protocol is plain JSON over WebSocket text frames.
+Connect with any WebSocket client. The protocol is plain JSON over WebSocket text frames.
 
 **1. Connect** to `ws://<host>:<port>/ws`, optionally offering the `cowork.jsonrpc.v1` WebSocket subprotocol. Append `?coworkBrowserToken=<browserAccessToken>` using the startup token.
 

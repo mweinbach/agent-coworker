@@ -50,13 +50,13 @@ describe("repository complexity report", () => {
         hotspot("src/agent.ts", 16, 20),
         hotspot("test/agent.test.ts", 30, 4),
         hotspot("apps/mobile/tests/start.spec.ts", 19),
-        hotspot("src/client/jsonRpcSocket.ts", 30, 7),
+        hotspot("src/shared/sessionSnapshot.ts", 30, 7),
         { category: "deserialize", severity: "info", message: "schema version warning" },
       ]),
     );
 
     expect(report.hotspots).toEqual([
-      { path: "src/client/jsonRpcSocket.ts", line: 7, column: 1, score: 30, test: false },
+      { path: "src/shared/sessionSnapshot.ts", line: 7, column: 1, score: 30, test: false },
       { path: "test/agent.test.ts", line: 4, column: 1, score: 30, test: true },
       { path: "apps/mobile/tests/start.spec.ts", line: 1, column: 1, score: 19, test: true },
       { path: "src/agent.ts", line: 20, column: 1, score: 16, test: false },

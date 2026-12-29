@@ -14,5 +14,5 @@
     "incremental": true,
     "tsBuildInfoFile": ".tsbuildinfo"
   },
-  "include": ["src", "packages/harness/src"]
+  "include": ["src", "packages/harness/src", "scripts"]
 }

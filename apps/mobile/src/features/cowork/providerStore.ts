@@ -31,9 +31,9 @@ type ProviderStoreState = {
   setApiKey(provider: string, methodId: string, apiKey: string): Promise<boolean>;
   setConfig(provider: string, methodId: string, values: Record<string, string>): Promise<boolean>;
   copyApiKey(provider: string, sourceProvider: string): Promise<void>;
-  authorize(provider: string, methodId: string): Promise<void>;
-  logout(provider: string): Promise<void>;
-  callback(provider: string, methodId: string, code?: string): Promise<boolean>;
+  authorize(provider: ProviderCatalogEntry["id"], methodId: string): Promise<void>;
+  logout(provider: ProviderCatalogEntry["id"]): Promise<void>;
+  callback(provider: ProviderCatalogEntry["id"], methodId: string, code?: string): Promise<boolean>;
   clear(): void;
 };
 
@@ -228,12 +228,12 @@ export const useProviderStore = create<ProviderStoreState>((set, get) => ({
     }
   },
 
-  async authorize(provider: string, methodId: string) {
+  async authorize(provider: ProviderCatalogEntry["id"], methodId: string) {
     try {
       const { client, cwd } = getClientAndCwd();
       const result = await callParsedControlMethod(client, "cowork/provider/auth/authorize", {
         cwd,
-        provider: provider as any,
+        provider,
         methodId,
       });
       if (result.event.type === "provider_auth_challenge") {
@@ -264,12 +264,12 @@ export const useProviderStore = create<ProviderStoreState>((set, get) => ({
     }
   },
 
-  async logout(provider: string) {
+  async logout(provider: ProviderCatalogEntry["id"]) {
     try {
       const { client, cwd } = getClientAndCwd();
       const result = await callParsedControlMethod(client, "cowork/provider/auth/logout", {
         cwd,
-        provider: provider as any,
+        provider,
       });
       set({
         lastAuthChallenge: null,
@@ -287,13 +287,13 @@ export const useProviderStore = create<ProviderStoreState>((set, get) => ({
     }
   },
 
-  async callback(provider: string, methodId: string, code?: string) {
+  async callback(provider: ProviderCatalogEntry["id"], methodId: string, code?: string) {
     set({ error: null });
     try {
       const { client, cwd } = getClientAndCwd();
       const result = await callParsedControlMethod(client, "cowork/provider/auth/callback", {
         cwd,
-        provider: provider as any,
+        provider,
         methodId,
         ...(code ? { code } : {}),
       });

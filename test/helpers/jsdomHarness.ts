@@ -76,11 +76,10 @@ function restoreGlobalProperty({ key, descriptor }: SavedGlobalDescriptor) {
     delete (globalThis as any).window;
     return;
   }
-  // Between harnesses there is no DOM. Animation libraries keep their own
-  // frameloop alive across unmounts (motion-dom re-schedules from a projection
-  // node), so a straggler frame scheduled by one test file would otherwise run
-  // during the next one and throw `document is not defined`. Hand back an inert
-  // scheduler until another harness installs a real one.
+  // Between harnesses there is no DOM. A straggler frame scheduled by one test
+  // file could otherwise run during the next one and throw `document is not
+  // defined`. Hand back an inert scheduler until another harness installs a
+  // real one.
   if (key === "requestAnimationFrame") {
     (globalThis as any).requestAnimationFrame = () => 0;
     return;

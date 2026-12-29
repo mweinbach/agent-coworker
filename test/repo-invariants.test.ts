@@ -20,7 +20,9 @@ function trackedFilesUnder(prefixes: string[]): string[] {
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
   });
-  return out.split("\n").filter(Boolean);
+  return out
+    .split("\n")
+    .filter((rel) => rel.length > 0 && fs.existsSync(path.join(REPO_ROOT, rel)));
 }
 
 function productionRustLines(source: string): Array<{ line: number; text: string }> {

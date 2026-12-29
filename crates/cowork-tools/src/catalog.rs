@@ -18,7 +18,7 @@ use crate::context::{
 };
 use crate::fs_tools::{EditTool, ReadTool, WriteTool};
 use crate::html_render::{HtmlPreviewTool, HtmlRenderTool};
-use crate::interactive::{AskUserQuestionTool, SkillTool, TodoWriteTool};
+use crate::interactive::{AskUserQuestionTool, ShowFileTool, SkillTool, TodoWriteTool};
 use crate::mcp_tools::{
     DEFAULT_TOOL_SEARCH_LIMIT, MAX_TOOL_SEARCH_LIMIT, McpCallTool, McpToolSearchTool,
     SearchableToolEntry, mcp_access_enabled, score_and_paginate_tools_with_options,
@@ -149,6 +149,7 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
     }
     if !ctx.in_task_context && ctx.can_ask_user && ctx.session_kind == SessionKind::Root {
         register(Arc::new(AskUserQuestionTool));
+        register(Arc::new(ShowFileTool));
     }
     if ctx.in_task_context && ctx.task_bridge.is_some() {
         register(Arc::new(TaskUpdateTool));

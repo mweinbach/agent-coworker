@@ -28,7 +28,7 @@ use cowork_protocol::{
     JsonRpcLiteClientResponse, JsonRpcLiteError, JsonRpcLiteId, JsonRpcLiteNotification,
     JsonRpcLiteOutbound, JsonRpcLiteRequest, JsonRpcLiteResponse, PersistedJournalEventView,
     SessionErrorNotification, SessionTodosNotification, ThreadTurnProjector, TurnInterruptParams,
-    TurnRetrySpec, TurnStartParams, TurnSteerParams, TurnToolsMode, error_codes,
+    TurnRetrySpec, TurnStartParams, TurnSteerParams, TurnToolsMode, VIEW_SHOW, error_codes,
 };
 use cowork_providers::bedrock::BedrockAuthConfig;
 use cowork_providers::chat_completions::lmstudio::{
@@ -535,6 +535,12 @@ impl HarnessEventSink for ServerHarnessEventSink {
         runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
     }
 
+    fn view_show_ready(&self) -> bool {
+        self.runtime
+            .upgrade()
+            .is_some_and(|runtime| runtime.has_desktop_thread_subscriber(&self.thread_id))
+    }
+
     fn send_server_request(&self, request_id: &str, method: &str, params: Value) {
         if capture_replayed_request(request_id, method, &params) {
             return;
@@ -542,6 +548,16 @@ impl HarnessEventSink for ServerHarnessEventSink {
         let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
+        if method == VIEW_SHOW {
+            let fallback = self.fallback_conn_id.lock().clone();
+            let outbound = JsonRpcLiteOutbound::ServerRequest(JsonRpcLiteRequest {
+                id: JsonRpcLiteId::String(request_id.to_owned()),
+                method: method.to_owned(),
+                params: Some(params),
+            });
+            runtime.broadcast_view_show(&self.thread_id, fallback.as_deref(), &outbound);
+            return;
+        }
         if let Some(live_session) = self.live_session.upgrade() {
             let mut live = live_session.lock();
             if method == "item/tool/requestUserInput" {

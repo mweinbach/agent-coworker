@@ -6,9 +6,12 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use cowork_storage::SessionKind;
+
 use crate::context::{
     ASK_SKIP_TOKEN, BuiltinTool, StructuredQuestionOption, StructuredUserQuestion, ToolError,
-    ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult, normalize_and_validate_args,
+    ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult, assert_read_path_allowed,
+    normalize_and_validate_args, resolve_tool_path,
 };
 use crate::replaced_skills::{
     current_skill_name, global_skill_replacement, plugin_skill_replacement,
@@ -193,6 +196,258 @@ impl BuiltinTool for AskUserQuestionTool {
             "answer": answer,
             "skipped": answer == ASK_SKIP_TOKEN,
         })))
+    }
+}
+
+pub struct ShowFileTool;
+
+const SHOW_FILE_DESCRIPTION: &str = "Show the user a file of this project: open it beside the chat, go to a place in it and select that. Use it when they ask to see something, when you talk about one spot in a file, or to present a file you made. Works for PDFs, workbooks, presentations, Word documents, text, Markdown, code and pictures. Give at most the place that fits the file. It never changes the file or the user's unsaved edits, and doesn't interrupt them while they type. Don't call it for every file you read or edit. The user sees one place at a time, so name others in your answer. It is only for the user's eyes: to read a file yourself, use the other tools.";
+
+const SHOW_FILE_NOT_OPEN: &str = "Not shown: the user doesn't have this chat open in the desktop app now. Tell them the file's path and the place instead.";
+
+struct ShowSpot {
+    page: Option<u64>,
+    slide: Option<u64>,
+    range: String,
+    text: String,
+    line: Option<u64>,
+    last_line: Option<u64>,
+}
+
+fn count_of(args: &Value, key: &str) -> ToolResult<Option<u64>> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let n = v
+        .as_u64()
+        .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()));
+    match n {
+        Some(n) if n >= 1 => Ok(Some(n)),
+        _ => Err(ToolError::InvalidArguments(format!(
+            "{key} has to be a whole number from 1."
+        ))),
+    }
+}
+
+/// `"14"` and `"14-20"`.
+fn lines_in(text: &str) -> ToolResult<(u64, Option<u64>)> {
+    let normalized = text.replace('–', "-");
+    let mut numbers = Vec::new();
+    for part in normalized.split('-') {
+        numbers.push(part.trim().parse::<u64>().unwrap_or(0));
+    }
+    if numbers.is_empty() || numbers.len() > 2 || numbers.contains(&0) {
+        return Err(ToolError::InvalidArguments(
+            "lines has to look like \"14\" or \"14-20\".".to_owned(),
+        ));
+    }
+    if numbers.len() == 1 {
+        return Ok((numbers[0], None));
+    }
+    Ok((numbers[0].min(numbers[1]), Some(numbers[0].max(numbers[1]))))
+}
+
+fn spot_in(args: &Value) -> ToolResult<ShowSpot> {
+    let mut spot = ShowSpot {
+        page: count_of(args, "page")?,
+        slide: count_of(args, "slide")?,
+        range: args
+            .get("range")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        text: args
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        line: None,
+        last_line: None,
+    };
+    if let Some(stripped) = spot.range.strip_prefix('=') {
+        spot.range = stripped.trim().to_owned();
+    }
+    if spot.range.len() > 1024 {
+        return Err(ToolError::InvalidArguments("range is too long.".to_owned()));
+    }
+    if spot.text.len() > 4096 {
+        return Err(ToolError::InvalidArguments(
+            "text is too long. The first sentence of the passage is enough.".to_owned(),
+        ));
+    }
+    let lines = args
+        .get("lines")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !lines.is_empty() {
+        let (first, last) = lines_in(lines)?;
+        spot.line = Some(first);
+        spot.last_line = last;
+    }
+    Ok(spot)
+}
+
+/// The file by the name that the app knows it by, which starts with the project folder as the app opened it.
+fn shown_path(ctx: &ToolExecutionContext, path: &str) -> ToolResult<String> {
+    if path.trim().is_empty() {
+        return Err(ToolError::InvalidArguments("path is required".to_owned()));
+    }
+    let candidate = resolve_tool_path(path, &ctx.working_directory)?;
+    let allowed = assert_read_path_allowed(&candidate, ctx)?;
+    let meta = std::fs::metadata(&allowed).map_err(|_| {
+        ToolError::InvalidArguments(format!("'{path}' is a folder. showFile opens one file."))
+    })?;
+    if meta.is_dir() || !meta.is_file() {
+        return Err(ToolError::InvalidArguments(format!(
+            "'{path}' is a folder. showFile opens one file."
+        )));
+    }
+    let root = cowork_config::canonicalize_sync(&ctx.working_directory);
+    if !cowork_config::is_inside(&root, &allowed) {
+        return Err(ToolError::InvalidArguments(format!(
+            "The app only opens files of this project. '{path}' is outside of it."
+        )));
+    }
+    if root == ctx.working_directory {
+        return Ok(allowed.to_string_lossy().into_owned());
+    }
+    match allowed.strip_prefix(&root) {
+        Ok(rel) => Ok(ctx
+            .working_directory
+            .join(rel)
+            .to_string_lossy()
+            .into_owned()),
+        Err(_) => Ok(allowed.to_string_lossy().into_owned()),
+    }
+}
+
+fn view_from_spot(path: String, spot: &ShowSpot) -> Value {
+    let mut view = Map::new();
+    view.insert("path".to_owned(), Value::String(path));
+    if let Some(n) = spot.page {
+        view.insert("page".to_owned(), json!(n));
+    }
+    if let Some(n) = spot.slide {
+        view.insert("slide".to_owned(), json!(n));
+    }
+    if !spot.range.is_empty() {
+        view.insert("range".to_owned(), Value::String(spot.range.clone()));
+    }
+    if !spot.text.is_empty() {
+        view.insert("text".to_owned(), Value::String(spot.text.clone()));
+    }
+    if let Some(n) = spot.line {
+        view.insert("line".to_owned(), json!(n));
+    }
+    if let Some(n) = spot.last_line {
+        view.insert("lastLine".to_owned(), json!(n));
+    }
+    Value::Object(view)
+}
+
+#[async_trait]
+impl BuiltinTool for ShowFileTool {
+    fn name(&self) -> &str {
+        "showFile"
+    }
+
+    fn description(&self) -> &str {
+        SHOW_FILE_DESCRIPTION
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The file, relative to the project folder or absolute."
+                },
+                "page": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "PDF or Word: the page to go to, from 1."
+                },
+                "slide": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Presentation: the slide to go to, from 1."
+                },
+                "range": {
+                    "type": "string",
+                    "description": "Workbook or CSV: the cells to select, such as \"Budget!B2:C9\" or \"B2\", or only the name of a sheet."
+                },
+                "lines": {
+                    "type": "string",
+                    "description": "Text or code: the lines to select, such as \"14\" or \"14-20\"."
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Exact words from the file to find and select, such as a sentence. With page or slide, the match there comes first."
+                }
+            },
+            "required": ["path"]
+        })
+    }
+
+    async fn execute(
+        &self,
+        raw_args: Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResult<ToolOutput> {
+        if ctx.session_kind != SessionKind::Root || !ctx.can_ask_user {
+            return Err(ToolError::InvalidArguments(
+                "showFile only works in a chat with the user.".to_owned(),
+            ));
+        }
+        let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
+        let given = args.get("path").and_then(Value::as_str).unwrap_or("");
+        let path = shown_path(ctx, given)?;
+        let spot = spot_in(&Value::Object(args))?;
+        let view = view_from_spot(path.clone(), &spot);
+        let handler = ctx.approval_handler.as_ref();
+        let answer = match handler {
+            Some(h) => h.show_file(view).await,
+            None => Err(String::new()),
+        };
+        let name = Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path.as_str());
+        match answer {
+            Err(_) => Ok(ToolOutput::Text(SHOW_FILE_NOT_OPEN.to_owned())),
+            Ok(v) => {
+                let detail = v.get("detail").and_then(Value::as_str).unwrap_or("");
+                let at = if detail.is_empty() {
+                    ".".to_owned()
+                } else {
+                    format!(": {detail}")
+                };
+                match v.get("status").and_then(Value::as_str).unwrap_or("") {
+                    "shown" => Ok(ToolOutput::Text(format!(
+                        "The user now sees {name} beside the chat{at}"
+                    ))),
+                    "opened" => Ok(ToolOutput::Text(format!(
+                        "{name} is open beside the chat, but not at the place you asked for{at}"
+                    ))),
+                    "offered" => Ok(ToolOutput::Text(format!(
+                        "The user is busy in the app, so nothing moved. They got a button that shows {name}{at}"
+                    ))),
+                    "later" => Ok(ToolOutput::Text(format!(
+                        "The user is in another chat. {name} opens when they come back to this one{at}"
+                    ))),
+                    _ => Err(ToolError::Execution(format!(
+                        "{name} could not be shown{at}"
+                    ))),
+                }
+            }
+        }
     }
 }
 
@@ -1279,6 +1534,7 @@ impl BuiltinTool for SkillTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn read_confined_text_file_enforces_size_cap() {
@@ -1375,5 +1631,111 @@ mod tests {
             encode_confined_icon_data_url(&root, "./icon.svg")
                 .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,"))
         );
+    }
+
+    struct ShowHost {
+        reply: Value,
+        last: std::sync::Mutex<Option<Value>>,
+    }
+
+    #[async_trait]
+    impl crate::context::ApprovalHandler for ShowHost {
+        async fn approve_command(
+            &self,
+            _: crate::context::ApprovalDecisionRequest,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn ask_user(&self, _: &str, _: Option<Vec<String>>) -> Result<String, String> {
+            Ok(String::new())
+        }
+        async fn show_file(&self, view: Value) -> Result<Value, String> {
+            *self.last.lock().unwrap() = Some(view);
+            Ok(self.reply.clone())
+        }
+    }
+
+    fn show_ctx(tmp: &tempfile::TempDir) -> (ToolExecutionContext, PathBuf) {
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let ws = root.join("project");
+        fs::create_dir_all(home.join(".cowork")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("notes.md"), "# Hello\n").unwrap();
+        (
+            ToolExecutionContext::new_for_tests(
+                home,
+                ws.clone(),
+                cowork_config::ProviderName::Openai,
+                "test",
+            ),
+            ws,
+        )
+    }
+
+    #[tokio::test]
+    async fn show_file_opens_a_project_file_and_reports_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut ctx, ws) = show_ctx(&tmp);
+        let host = Arc::new(ShowHost {
+            reply: json!({ "status": "shown", "detail": "notes.md" }),
+            last: std::sync::Mutex::new(None),
+        });
+        ctx.approval_handler = Some(host.clone());
+        let out = ShowFileTool
+            .execute(
+                json!({"path":"notes.md","lines":"1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let text = out.as_text().unwrap();
+        assert!(text.contains("The user now sees notes.md"), "{text}");
+        assert!(text.contains("notes.md"), "{text}");
+        let view = host.last.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            view["path"],
+            json!(ws.join("notes.md").to_string_lossy().into_owned())
+        );
+        assert_eq!(view["line"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn show_file_rejects_a_folder_and_bad_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _) = show_ctx(&tmp);
+        let folder = ShowFileTool
+            .execute(json!({"path":"."}).as_object().unwrap().clone(), &ctx)
+            .await
+            .unwrap_err();
+        assert!(folder.to_string().contains("folder"), "{folder}");
+        let lines = ShowFileTool
+            .execute(
+                json!({"path":"notes.md","lines":"nope"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(lines.to_string().contains("14"), "{lines}");
+    }
+
+    #[tokio::test]
+    async fn show_file_without_a_window_tells_the_assistant_to_name_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _) = show_ctx(&tmp);
+        let out = ShowFileTool
+            .execute(
+                json!({"path":"notes.md"}).as_object().unwrap().clone(),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.as_text().unwrap(), SHOW_FILE_NOT_OPEN);
     }
 }

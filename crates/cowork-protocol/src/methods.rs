@@ -408,12 +408,15 @@ pub const NOTIFICATION_METHODS: &[&str] = &[
     "cowork/workspace/fileChanged",
 ];
 
+/// Open a project file beside the chat. Sent only to a `cowork-desktop` client that follows
+/// the thread; never replayed. See `docs/websocket-protocol.md`.
+pub const VIEW_SHOW: &str = "cowork/view/show";
+
 /// Server-to-client interactive JSON-RPC-lite request methods (`id` + `method`).
 pub const SERVER_REQUEST_METHODS: &[&str] = &[
     "item/tool/requestUserInput",
     "item/commandExecution/requestApproval",
-    // Only the Blood server sends it.
-    "cowork/view/show",
+    VIEW_SHOW,
 ];
 
 /// Returns the canonical minified JSON Schema document (`ws_jsonrpc_schema.json`, embedded at

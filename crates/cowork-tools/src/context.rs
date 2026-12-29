@@ -112,6 +112,9 @@ impl ToolOutput {
     }
 }
 
+/// Returned by [`ApprovalHandler::show_file`] when no `cowork-desktop` window follows the chat.
+pub const NO_DESKTOP_WINDOW: &str = "No window of the desktop app has this chat open.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalDecisionRequest {
     /// What is asked, for something that is no command of a shell. Only Cowork itself writes
@@ -170,6 +173,12 @@ pub trait ApprovalHandler: Send + Sync {
             answers.insert(q.id, ans);
         }
         Ok(answers)
+    }
+
+    /// Open a project file beside the chat. Not a question: nothing waits for the user.
+    /// The default is that no desktop window has this chat open.
+    async fn show_file(&self, _view: Value) -> Result<Value, String> {
+        Err(NO_DESKTOP_WINDOW.to_owned())
     }
 }
 

@@ -319,9 +319,13 @@ async fn dispatch_request(
                 );
             }
             flags.initialize_received = true;
-            flags.client_info = Some(parsed.client_info);
+            flags.client_info = Some(parsed.client_info.clone());
             flags.tool_retry_lineage = tool_retry_lineage;
         }
+        runtime.set_connection_shows_files(
+            &conn.connection_id,
+            parsed.client_info.name == "cowork-desktop",
+        );
         runtime.send_queue.set_connection_capabilities(
             &conn.connection_id,
             opt_out,

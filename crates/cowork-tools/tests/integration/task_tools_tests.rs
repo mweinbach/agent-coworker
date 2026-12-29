@@ -323,6 +323,7 @@ async fn task_toolset_gating_create_task_pause_and_review_task_lifecycle() {
     let chat_tools = create_builtin_tools(&chat_ctx);
     assert!(chat_tools.contains_key("createTask"));
     assert!(chat_tools.contains_key("AskUserQuestion"));
+    assert!(chat_tools.contains_key("showFile"));
     assert!(chat_tools.contains_key("todoWrite"));
     assert!(chat_tools.contains_key("list_threads"));
     assert!(!chat_tools.contains_key("taskUpdate"));
@@ -370,6 +371,7 @@ async fn task_toolset_gating_create_task_pause_and_review_task_lifecycle() {
     assert!(task_tools.contains_key("reviewTask"));
     assert!(!task_tools.contains_key("createTask"));
     assert!(!task_tools.contains_key("AskUserQuestion"));
+    assert!(!task_tools.contains_key("showFile"));
     assert!(!task_tools.contains_key("todoWrite"));
     assert!(!task_tools.contains_key("list_threads"));
 

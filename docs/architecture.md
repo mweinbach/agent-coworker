@@ -96,7 +96,7 @@ Built-in capabilities exposed to the agent:
 | `webSearch`    | Search the web                               | No                |
 | `webFetch`     | Fetch web content                            | No                |
 | `AskUserQuestion` | Ask user questions                        | No                |
-| `showFile`     | Open a file for the user in the desktop app, at a page, cells, a slide, or a passage (Blood) | No |
+| `showFile`     | Open a file for the user in the desktop app, at a page, cells, a slide, or a passage | No |
 | `todoWrite`    | Update progress list                         | No                |
 | `spawnAgent`   | Delegate to a child agent                    | No                |
 | `skill`        | Load skill instructions                      | No                |

@@ -776,6 +776,8 @@ fn adopt_stored_child_agent_state(
 pub(crate) struct WsSinkEntry {
     pub(crate) tx: mpsc::Sender<String>,
     pub(crate) ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when `initialize` names the client `cowork-desktop`.
+    pub(crate) shows_files: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) overflow_cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -1176,6 +1178,7 @@ impl ServerRuntimeState {
             WsSinkEntry {
                 tx,
                 ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                shows_files: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 overflow_cancel: overflow_cancel.clone(),
             },
         );
@@ -1189,6 +1192,29 @@ impl ServerRuntimeState {
                 .ready
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    pub fn set_connection_shows_files(&self, connection_id: &str, shows: bool) {
+        if let Some(entry) = self.ws_sinks.read().get(connection_id) {
+            entry
+                .shows_files
+                .store(shows, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// A `cowork-desktop` window that follows `thread_id` and has finished `initialized`.
+    pub fn has_desktop_thread_subscriber(&self, thread_id: &str) -> bool {
+        let recipients: Vec<String> = self
+            .get_live_thread(thread_id)
+            .map(|arc| arc.lock().subscribers.iter().cloned().collect())
+            .unwrap_or_default();
+        let sinks = self.ws_sinks.read();
+        recipients.iter().any(|cid| {
+            sinks.get(cid).is_some_and(|entry| {
+                entry.shows_files.load(std::sync::atomic::Ordering::Acquire)
+                    && entry.ready.load(std::sync::atomic::Ordering::Acquire)
+            })
+        })
     }
 
     pub fn ready_ws_connection_ids(&self) -> Vec<String> {
@@ -1312,6 +1338,37 @@ impl ServerRuntimeState {
             return;
         };
         self.send_value_to_connection(connection_id, &payload);
+    }
+
+    /// Sends `cowork/view/show` only to desktop subscribers of this thread.
+    pub(crate) fn broadcast_view_show(
+        &self,
+        thread_id: &str,
+        fallback_connection_id: Option<&str>,
+        outbound: &JsonRpcLiteOutbound,
+    ) {
+        let mut recipients: Vec<String> = self
+            .get_live_thread(thread_id)
+            .map(|arc| arc.lock().subscribers.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(fb) = fallback_connection_id
+            && !recipients.iter().any(|c| c == fb)
+        {
+            recipients.push(fb.to_owned());
+        }
+        recipients.retain(|cid| {
+            self.ws_sinks.read().get(cid).is_some_and(|entry| {
+                entry.shows_files.load(std::sync::atomic::Ordering::Acquire)
+                    && entry.ready.load(std::sync::atomic::Ordering::Acquire)
+            })
+        });
+        if recipients.is_empty() {
+            return;
+        }
+        let Ok(payload) = serde_json::to_value(outbound) else {
+            return;
+        };
+        self.broadcast_value_to_connections(&recipients, &payload);
     }
 
     pub(crate) fn broadcast_to_thread(

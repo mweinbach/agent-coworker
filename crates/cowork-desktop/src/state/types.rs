@@ -2501,6 +2501,8 @@ pub struct AppState {
     pub lmstudio_start_modal: Option<LmStudioStartModalState>,
     pub pending_external_url: Option<String>,
     pub pending_confirm_dialog: Option<ConfirmDialogRequest>,
+    /// `cowork/view/show` requests waiting for the user to come back to that chat.
+    pub(crate) later_view_shows: HashMap<String, super::view_show::LaterViewShow>,
     pub active_file_preview: Option<FilePreviewState>,
     pub preview_ui: crate::views::preview::PreviewUiState,
     pub toasts: Vec<NotificationRecord>,
@@ -2727,6 +2729,7 @@ impl Default for AppState {
             lmstudio_start_modal: None,
             pending_external_url: None,
             pending_confirm_dialog: None,
+            later_view_shows: HashMap::new(),
             active_file_preview: None,
             preview_ui: crate::views::preview::PreviewUiState::default(),
             toasts: Vec::new(),

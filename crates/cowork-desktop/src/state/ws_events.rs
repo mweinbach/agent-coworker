@@ -1883,6 +1883,10 @@ fn apply_ws_server_request_impl(
     else {
         return;
     };
+    if method == "cowork/view/show" {
+        crate::state::view_show::apply(state, workspace_id, id, &params);
+        return;
+    }
     let rt = state.thread_runtime_by_id.entry(thread_id).or_default();
     if !workspace_id.is_empty() {
         rt.workspace_id = Some(workspace_id.to_string());

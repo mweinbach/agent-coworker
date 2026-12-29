@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cowork_config::sync::Mutex;
-use cowork_protocol::{JsonRpcLiteError, SessionLogNotification, error_codes};
+use cowork_protocol::{JsonRpcLiteError, SessionLogNotification, VIEW_SHOW, error_codes};
 use cowork_tools::{
-    ASK_SKIP_TOKEN, ApprovalDecisionRequest, ApprovalHandler, StructuredUserQuestion,
+    ASK_SKIP_TOKEN, ApprovalDecisionRequest, ApprovalHandler, NO_DESKTOP_WINDOW,
+    StructuredUserQuestion,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
@@ -29,6 +30,11 @@ const ASK_TIMEOUT_MESSAGE: &str = "Ask prompt timed out without a response.";
 pub trait HarnessEventSink: Send + Sync {
     fn send_notification(&self, method: &str, params: Value);
     fn send_server_request(&self, request_id: &str, method: &str, params: Value);
+
+    /// True when a `cowork-desktop` window follows this thread and can take `cowork/view/show`.
+    fn view_show_ready(&self) -> bool {
+        false
+    }
 
     /// Called once per model call (one harness step, after all of its retry attempts settle),
     /// so the owner can trace it. Everything is borrowed: a sink that does not trace pays
@@ -75,6 +81,11 @@ enum PendingPrompt {
         params: Value,
         tx: oneshot::Sender<Result<String, String>>,
     },
+    ViewShow {
+        method: String,
+        params: Value,
+        tx: oneshot::Sender<Result<Value, String>>,
+    },
 }
 
 struct CompletedReceipt {
@@ -115,6 +126,10 @@ pub struct InteractionManager {
     state: Mutex<InteractionState>,
     /// `None` disables the abandoned-prompt backstop.
     prompt_timeout: Option<Duration>,
+    /// How long a desktop window has to take `cowork/view/show`.
+    view_show_take: Duration,
+    /// How long that window has to open the file.
+    view_show_open: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -180,7 +195,16 @@ impl InteractionManager {
                 receipts: VecDeque::new(),
             }),
             prompt_timeout: Some(DEFAULT_PROMPT_TIMEOUT),
+            view_show_take: Duration::from_millis(1_500),
+            view_show_open: Duration::from_millis(20_000),
         }
+    }
+
+    /// Overrides how long `showFile` waits for a desktop window and for the file to open.
+    pub fn with_view_show_timeouts(mut self, take: Duration, open: Duration) -> Self {
+        self.view_show_take = take;
+        self.view_show_open = open;
+        self
     }
 
     /// Overrides the abandoned-prompt timeout (default [`DEFAULT_PROMPT_TIMEOUT`]). `None` or a
@@ -262,6 +286,7 @@ impl InteractionManager {
             match prompt {
                 PendingPrompt::Approval { .. } => has_approval = true,
                 PendingPrompt::UserInput { .. } => has_ask = true,
+                PendingPrompt::ViewShow { .. } => {}
             }
         }
         (has_approval, has_ask)
@@ -273,11 +298,12 @@ impl InteractionManager {
             .lock()
             .pending
             .iter()
-            .map(|(id, p)| match p {
+            .filter_map(|(id, p)| match p {
                 PendingPrompt::Approval { method, params, .. }
                 | PendingPrompt::UserInput { method, params, .. } => {
-                    (id.clone(), method.clone(), params.clone())
+                    Some((id.clone(), method.clone(), params.clone()))
                 }
+                PendingPrompt::ViewShow { .. } => None,
             })
             .collect();
         for (id, method, params) in items {
@@ -289,24 +315,33 @@ impl InteractionManager {
         let _emit = self.emit_lock.lock();
         let drained: Vec<(String, PendingPrompt)> = self.state.lock().pending.drain().collect();
         for (req_id, prompt) in drained {
-            let fallback_response = match prompt {
+            match prompt {
                 PendingPrompt::Approval { tx, .. } => {
                     let _ = tx.send(Err(reason.to_owned()));
-                    json!({ "kind": "approval", "approved": false })
+                    self.sink.send_notification(
+                        "serverRequest/resolved",
+                        json!({
+                            "threadId": self.thread_id,
+                            "requestId": req_id,
+                            "response": { "kind": "approval", "approved": false },
+                        }),
+                    );
                 }
                 PendingPrompt::UserInput { tx, .. } => {
                     let _ = tx.send(Err(reason.to_owned()));
-                    json!({ "kind": "ask", "answer": ASK_SKIP_TOKEN })
+                    self.sink.send_notification(
+                        "serverRequest/resolved",
+                        json!({
+                            "threadId": self.thread_id,
+                            "requestId": req_id,
+                            "response": { "kind": "ask", "answer": ASK_SKIP_TOKEN },
+                        }),
+                    );
                 }
-            };
-            self.sink.send_notification(
-                "serverRequest/resolved",
-                json!({
-                    "threadId": self.thread_id,
-                    "requestId": req_id,
-                    "response": fallback_response,
-                }),
-            );
+                PendingPrompt::ViewShow { tx, .. } => {
+                    let _ = tx.send(Err(reason.to_owned()));
+                }
+            }
         }
     }
 
@@ -336,6 +371,7 @@ impl InteractionManager {
                     "ask" => parse_single_user_input_answer(result)
                         .ok()
                         .map(|answer| json!({ "kind": "ask", "answer": answer })),
+                    "view" => Some(parse_view_shown(result)),
                     _ => None,
                 };
                 if candidate.as_ref() == Some(&prev.normalized_response) {
@@ -352,6 +388,13 @@ impl InteractionManager {
             }
 
             let Some(entry) = state.pending.remove(request_id) else {
+                // A late `cowork/view/show` reply is not a client mistake.
+                if request_id.starts_with("show_") {
+                    return Ok(json!({
+                        "requestId": request_id,
+                        "status": "already_applied",
+                    }));
+                }
                 return Err(JsonRpcLiteError::new(
                     error_codes::INVALID_REQUEST,
                     format!("Unknown or expired server requestId '{request_id}'."),
@@ -406,6 +449,17 @@ impl InteractionManager {
                         }
                     }
                 }
+                PendingPrompt::ViewShow { tx, .. } => {
+                    let shown = parse_view_shown(result);
+                    let _ = tx.send(Ok(shown.clone()));
+                    // Not journaled and not a question: a late extra reply is not a conflict.
+                    drop(state);
+                    return Ok(json!({
+                        "requestId": request_id,
+                        "status": "applied",
+                        "response": { "kind": "view", "shown": shown },
+                    }));
+                }
             };
 
             if state.receipts.len() >= MAX_RECEIPT_LEDGER_SIZE {
@@ -419,14 +473,16 @@ impl InteractionManager {
             normalized_response
         };
 
-        self.sink.send_notification(
-            "serverRequest/resolved",
-            json!({
-                "threadId": self.thread_id,
-                "requestId": request_id,
-                "response": normalized_response,
-            }),
-        );
+        if normalized_response.get("kind").and_then(Value::as_str) != Some("view") {
+            self.sink.send_notification(
+                "serverRequest/resolved",
+                json!({
+                    "threadId": self.thread_id,
+                    "requestId": request_id,
+                    "response": normalized_response,
+                }),
+            );
+        }
 
         Ok(json!({
             "requestId": request_id,
@@ -521,7 +577,8 @@ impl InteractionManager {
     fn insert_and_emit_prompt(&self, request_id: &str, prompt: PendingPrompt) {
         let (method, params) = match &prompt {
             PendingPrompt::Approval { method, params, .. }
-            | PendingPrompt::UserInput { method, params, .. } => (method.clone(), params.clone()),
+            | PendingPrompt::UserInput { method, params, .. }
+            | PendingPrompt::ViewShow { method, params, .. } => (method.clone(), params.clone()),
         };
         let _emit = self.emit_lock.lock();
         let mut state = self.state.lock();
@@ -668,6 +725,28 @@ fn parse_single_user_input_answer(result: &Value) -> Result<String, String> {
     Err("User input response must include 'answer', text 'content', or 'skipped: true'.".to_owned())
 }
 
+fn parse_view_shown(result: &Value) -> Value {
+    let status = result.get("status").and_then(Value::as_str).unwrap_or("");
+    let detail = result
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match status {
+        "shown" | "opened" | "offered" | "later" | "failed" => {
+            let mut shown = json!({ "status": status });
+            if let Some(detail) = detail {
+                shown["detail"] = Value::String(detail.to_owned());
+            }
+            shown
+        }
+        _ => json!({
+            "status": "failed",
+            "detail": "The app couldn't show it."
+        }),
+    }
+}
+
 #[async_trait]
 impl ApprovalHandler for InteractionManager {
     async fn approve_command(&self, req: ApprovalDecisionRequest) -> Result<bool, String> {
@@ -801,6 +880,51 @@ impl ApprovalHandler for InteractionManager {
         }
         Ok(out)
     }
+
+    async fn show_file(&self, view: Value) -> Result<Value, String> {
+        let take = self.view_show_take;
+        let began = Instant::now();
+        while !self.sink.view_show_ready() {
+            if began.elapsed() >= take {
+                return Err(NO_DESKTOP_WINDOW.to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let request_id = format!("show_{}", Uuid::new_v4());
+        let method = VIEW_SHOW.to_owned();
+        let mut params = Map::new();
+        params.insert("threadId".to_owned(), Value::String(self.thread_id.clone()));
+        if let Some(ref tid) = self.turn_id {
+            params.insert("turnId".to_owned(), Value::String(tid.clone()));
+        }
+        params.insert("requestId".to_owned(), Value::String(request_id.clone()));
+        match view {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    params.entry(key).or_insert(value);
+                }
+            }
+            _ => return Err("Invalid request.".to_owned()),
+        }
+        let params = Value::Object(params);
+
+        let (tx, rx) = oneshot::channel();
+        self.insert_and_emit_prompt(&request_id, PendingPrompt::ViewShow { method, params, tx });
+
+        match tokio::time::timeout(self.view_show_open, rx).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => Err("Turn interrupted.".to_owned()),
+            Err(_) => {
+                let _emit = self.emit_lock.lock();
+                self.state.lock().pending.remove(&request_id);
+                Ok(json!({
+                    "status": "opened",
+                    "detail": "It is still opening."
+                }))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -811,6 +935,7 @@ mod tests {
     struct RecordingSink {
         notifications: Mutex<Vec<(String, Value)>>,
         requests: Mutex<Vec<(String, String, Value)>>,
+        view_show: AtomicBool,
     }
 
     impl HarnessEventSink for RecordingSink {
@@ -821,6 +946,9 @@ mod tests {
             self.requests
                 .lock()
                 .push((request_id.to_owned(), method.to_owned(), params));
+        }
+        fn view_show_ready(&self) -> bool {
+            self.view_show.load(Ordering::Acquire)
         }
     }
 
@@ -1191,5 +1319,79 @@ mod tests {
         assert_eq!(result, Err("cancelled".to_owned()));
         assert_eq!(im.pending_flags(), (false, false));
         assert_eq!(*sink.events.lock(), vec!["emit", "resolved"]);
+    }
+
+    #[tokio::test]
+    async fn show_file_fails_when_no_desktop_window_follows_the_chat() {
+        let (sink, im) = manager(None);
+        let im = im.with_view_show_timeouts(Duration::from_millis(20), Duration::from_millis(50));
+        let result = im.show_file(json!({ "path": "/project/notes.md" })).await;
+        assert_eq!(result, Err(NO_DESKTOP_WINDOW.to_owned()));
+        assert!(sink.requests.lock().is_empty());
+        assert_eq!(im.pending_flags(), (false, false));
+    }
+
+    #[tokio::test]
+    async fn show_file_sends_only_a_view_show_request_and_applies_the_client_reply() {
+        let (sink, im) = manager(None);
+        sink.view_show.store(true, Ordering::Release);
+        let waiter = {
+            let im = Arc::new(im);
+            let handle = Arc::clone(&im);
+            let join = tokio::spawn(async move {
+                handle
+                    .show_file(json!({ "path": "/project/notes.md", "line": 14 }))
+                    .await
+            });
+            (im, join)
+        };
+        let request_id = loop {
+            if let Some((id, method, params)) = sink.requests.lock().first().cloned() {
+                assert_eq!(method, VIEW_SHOW);
+                assert_eq!(params["threadId"], "thread-1");
+                assert_eq!(params["path"], "/project/notes.md");
+                assert_eq!(params["line"], 14);
+                assert!(id.starts_with("show_"), "{id}");
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(waiter.0.pending_flags(), (false, false));
+        let applied = waiter
+            .0
+            .resolve_client_response(
+                &request_id,
+                &json!({ "status": "shown", "detail": "line 14" }),
+            )
+            .unwrap();
+        assert_eq!(applied["status"], "applied");
+        let result = waiter.1.await.unwrap().unwrap();
+        assert_eq!(result, json!({ "status": "shown", "detail": "line 14" }));
+        assert!(sink.resolved_for(&request_id).is_empty());
+        assert!(!waiter.0.has_pending());
+    }
+
+    #[tokio::test]
+    async fn show_file_is_not_replayed_and_a_late_reply_is_not_a_client_error() {
+        let (sink, im) = manager(None);
+        sink.view_show.store(true, Ordering::Release);
+        let im = Arc::new(im);
+        let join = {
+            let im = Arc::clone(&im);
+            tokio::spawn(async move { im.show_file(json!({ "path": "/project/a.rs" })).await })
+        };
+        let request_id = loop {
+            if let Some(id) = sink.requests.lock().first().map(|r| r.0.clone()) {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+        im.replay_pending_requests();
+        assert_eq!(sink.requests.lock().len(), 1);
+        im.resolve_client_response(&request_id, &json!({ "status": "opened" }))
+            .unwrap();
+        assert_eq!(join.await.unwrap().unwrap()["status"], "opened");
+        let late = im.resolve_client_response(&request_id, &json!({ "status": "shown" }));
+        assert_eq!(late.unwrap()["status"], "already_applied");
     }
 }

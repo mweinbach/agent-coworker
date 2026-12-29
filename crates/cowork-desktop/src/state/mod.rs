@@ -65,6 +65,7 @@ mod thread_changes;
 mod toasts;
 mod transport;
 mod types;
+mod view_show;
 mod ws_events;
 mod ws_responses;
 

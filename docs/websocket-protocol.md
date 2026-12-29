@@ -1179,7 +1179,7 @@ The remainder of this document describes the JSON-RPC method and notification pa
 
 Changes in `7.54`:
 
-- The Blood server asks a desktop client with `cowork/view/show` to open a file beside the chat, at a page, cells, a slide, lines, or a passage. The Rust server does not send it.
+- The server asks a desktop client with `cowork/view/show` to open a file beside the chat, at a page, cells, a slide, lines, or a passage. The client replies `shown`, `opened`, `offered`, `later`, or `failed`. The request is not a question and is never replayed.
 
 Changes in `7.53`:
 

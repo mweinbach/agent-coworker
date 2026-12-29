@@ -16,7 +16,7 @@
 /// replaces the session's checklist only after validating the whole call.
 ///
 /// Intentional differences from Rust
-/// - `showFile` opens a file for the user in the desktop app, see [[tool_core.Host.show]].
+/// - `showFile` is in both; Blood still navigates to the place (page, cells, slide, passage).
 /// - Keep all question fields at the client boundary. Mask secret replies even from an old
 ///   client. Dismissal, cancellation or a reply without an answer stops the program.
 /// - No durable Task mode. The retired built-in is always hidden. A bundled skill must

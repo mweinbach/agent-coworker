@@ -33,7 +33,7 @@ pub use envelope::{
     parse_client_message, parse_client_message_value,
 };
 pub use methods::{
-    NOTIFICATION_METHODS, REQUEST_METHODS, RESULT_METHODS, SERVER_REQUEST_METHODS,
+    NOTIFICATION_METHODS, REQUEST_METHODS, RESULT_METHODS, SERVER_REQUEST_METHODS, VIEW_SHOW,
     export_websocket_jsonrpc_schema, export_websocket_jsonrpc_schema_json,
 };
 pub use notifications::{

@@ -1,5 +1,5 @@
 //! Built-in agent tools (`bash`, `read`/`write`/`edit`, in-process `glob`/`grep`,
-//! SSRF-safe `webFetch`/`webSearch`, `AskUserQuestion`, `todoWrite`, `skill`,
+//! SSRF-safe `webFetch`/`webSearch`, `AskUserQuestion`, `showFile`, `todoWrite`, `skill`,
 //! SQLite + Markdown memory, `threadManagement`, git `WorktreeService`,
 //! `.cowork-scratchpad` overflow spilling, and `deferredToolSearch`).
 
@@ -54,8 +54,8 @@ pub use context::{
     BeforeToolInvocationHook, BuiltinTool, CodeModeCallEvent, CodeModeCallEventSink,
     CostTrackerBridge, DnsOverrideFn, HtmlPreviewBridge, HtmlPreviewConsoleMessage,
     HtmlPreviewRequest, HtmlPreviewResponse, McpSampler, McpSamplingMessage, McpSamplingRequest,
-    McpSamplingResponse, StructuredQuestionOption, StructuredUserQuestion, TaskToolBridge,
-    ThreadControlBridge, TodosUpdatedCallback, ToolError, ToolExecutionContext,
+    McpSamplingResponse, NO_DESKTOP_WINDOW, StructuredQuestionOption, StructuredUserQuestion,
+    TaskToolBridge, ThreadControlBridge, TodosUpdatedCallback, ToolError, ToolExecutionContext,
     ToolExecutionPolicy, ToolOutput, ToolResult, WorkflowProgressCallback,
     assert_read_path_allowed, assert_write_path_allowed, canonicalize_with_missing_tail,
     cowork_home_read_roots, create_read_path_checker, lexical_tool_path,
@@ -65,13 +65,14 @@ pub use context::{
 pub use fs_tools::{EditTool, ReadTool, WriteTool};
 pub use html_render::{delete_session_html_renders, html_renders_dir, read_html_render_file};
 pub use interactive::{
-    AskUserQuestionTool, DiscoveredSkill, ParsedSkillFrontmatter, SkillInterfaceMetadata,
-    SkillScope, SkillTool, TodoWriteTool, confine_skill_dir, discover_skills,
-    discover_skills_for_config, encode_confined_icon_data_url, frame_untrusted_skill_body,
-    is_builtin_skill_feature_gated, is_valid_skill_slug, parse_and_validate_skill_md,
-    parse_skill_frontmatter, read_confined_file_bytes, read_confined_text_file,
-    read_skill_agent_interface_metadata, read_skill_md_confined, render_skill_body_for_model,
-    resolve_scoped_skill_dir, skill_dir_must_stay_in_root, split_yaml_frontmatter,
+    AskUserQuestionTool, DiscoveredSkill, ParsedSkillFrontmatter, ShowFileTool,
+    SkillInterfaceMetadata, SkillScope, SkillTool, TodoWriteTool, confine_skill_dir,
+    discover_skills, discover_skills_for_config, encode_confined_icon_data_url,
+    frame_untrusted_skill_body, is_builtin_skill_feature_gated, is_valid_skill_slug,
+    parse_and_validate_skill_md, parse_skill_frontmatter, read_confined_file_bytes,
+    read_confined_text_file, read_skill_agent_interface_metadata, read_skill_md_confined,
+    render_skill_body_for_model, resolve_scoped_skill_dir, skill_dir_must_stay_in_root,
+    split_yaml_frontmatter,
 };
 pub use mcp_tools::{
     DEFAULT_TOOL_SEARCH_LIMIT, LoadedMcpBuiltinToolAdapter, MAX_TOOL_SEARCH_LIMIT, McpCallTool,
@@ -127,7 +128,7 @@ pub use workflow::{
 pub use worktree::{CreatedWorktree, WorktreeCreateOptions, WorktreeService};
 
 /// Canonical built-in tool identifiers registered by the harness.
-pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 59] = [
+pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 60] = [
     "bash",
     "read",
     "write",
@@ -165,6 +166,7 @@ pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 59] = [
     "webFetch",
     "webSearch",
     "AskUserQuestion",
+    "showFile",
     "todoWrite",
     "skill",
     "memory",

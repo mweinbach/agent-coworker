@@ -323,6 +323,7 @@ fn reduce_nav_impl(state: &mut AppState, action: NavAction) {
                 state.persist_state();
                 already_persisted = true;
             }
+            crate::state::view_show::open_later_if_any(state, &thread_id);
             let needs_hydrate = state
                 .thread_runtime_by_id
                 .get(&thread_id)

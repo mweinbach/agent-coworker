@@ -639,3 +639,76 @@ fn stop_names_the_turn_and_reports_a_failure() {
     assert_eq!(notice.title, "Couldn’t stop the response");
     assert_eq!(notice.tone, NotificationTone::Error);
 }
+
+fn view_show_reply(state: &AppState) -> Option<Value> {
+    state
+        .services
+        .emitted_ws_commands
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            WsCommand::SendServerResponse { result, .. } => Some(result.clone()),
+            _ => None,
+        })
+}
+
+#[test]
+fn view_show_opens_the_file_on_the_active_thread() {
+    let mut state = state_with_chat(true);
+    state.nav.update(NavigationPatch {
+        active_thread_id: Some(Some("th-1".into())),
+        ..Default::default()
+    });
+    state.apply_ws_server_request(
+        "ws-1",
+        JsonRpcLiteId::String("show_1".into()),
+        "cowork/view/show",
+        json!({ "threadId": "th-1", "path": "/tmp/demo/notes.md" }),
+    );
+    assert!(state.services.emitted_native_commands.iter().any(
+        |c| matches!(c, NativeCommand::ReadFilePreview { path, .. } if path.contains("notes.md"))
+    ));
+    assert_eq!(view_show_reply(&state).unwrap()["status"], "shown");
+}
+
+#[test]
+fn view_show_on_another_thread_replies_later_and_opens_when_the_user_comes_back() {
+    let mut state = state_with_chat(true);
+    state.nav.update(NavigationPatch {
+        active_thread_id: Some(Some("th-other".into())),
+        ..Default::default()
+    });
+    state.apply_ws_server_request(
+        "ws-1",
+        JsonRpcLiteId::String("show_2".into()),
+        "cowork/view/show",
+        json!({ "threadId": "th-1", "path": "/tmp/demo/notes.md" }),
+    );
+    assert_eq!(view_show_reply(&state).unwrap()["status"], "later");
+    assert!(state.later_view_shows.contains_key("th-1"));
+    assert!(state.services.emitted_native_commands.is_empty());
+
+    state.dispatch(Action::Navigate(NavAction::OpenThread("th-1".into())));
+    assert!(state.services.emitted_native_commands.iter().any(
+        |c| matches!(c, NativeCommand::ReadFilePreview { path, .. } if path.contains("notes.md"))
+    ));
+    assert!(!state.later_view_shows.contains_key("th-1"));
+}
+
+#[test]
+fn view_show_rejects_a_path_outside_the_project() {
+    let mut state = state_with_chat(true);
+    state.nav.update(NavigationPatch {
+        active_thread_id: Some(Some("th-1".into())),
+        ..Default::default()
+    });
+    state.apply_ws_server_request(
+        "ws-1",
+        JsonRpcLiteId::String("show_3".into()),
+        "cowork/view/show",
+        json!({ "threadId": "th-1", "path": "/etc/passwd" }),
+    );
+    let reply = view_show_reply(&state).unwrap();
+    assert_eq!(reply["status"], "failed");
+    assert!(state.services.emitted_native_commands.is_empty());
+}

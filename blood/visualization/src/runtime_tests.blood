@@ -161,10 +161,6 @@ fn prop_json(node: protocol.genui.UiNode, key: str) -> str {
     }
 }
 
-fn json_val(raw: str) -> std.json.Value fails { std.json.Bad } {
-    std.json.Value.parse(raw)?
-}
-
 // ---------------------------------------------------------------------------
 // Tests ported from crates/cowork-visualization/src/runtime.rs
 // ---------------------------------------------------------------------------
@@ -286,7 +282,7 @@ test "select and chips composites support uncontrolled state" {
             after_sel.state,
             theme,
             720.0,
-            .Some(protocol.genui.UiEvent { handler: chips_h, payload: json_val(r#"["a","c"]"#)? }),
+            .Some(protocol.genui.UiEvent { handler: chips_h, payload: std.json.Value.parse(r#"["a","c"]"#)? }),
         )?
         let .Some(sel_el) = find_element(after_chips.tree, "Select") else { assert false; return }
         assert prop_json(sel_el, "value") == r#""two""#

@@ -311,7 +311,7 @@ pub fn validate_svg(html: str) -> ValidatedSvg fails { SvgError } {
         }
 
         if node_attr(node, "id") is .Some(raw_id) {
-            let trimmed_id = trim_view(raw_id)
+            let trimmed_id = raw_id.trim_view()
             if ids.contains_str(trimmed_id) {
                 fail svg_err("SVG IDs must be unique")
             }
@@ -354,7 +354,7 @@ pub fn validate_svg(html: str) -> ValidatedSvg fails { SvgError } {
                 fail svg_err("A <filter> can have at most 16 primitives")
             }
             if node_attr(node, "id") is .Some(raw_fid) {
-                let fid = trim_view(raw_fid).to_owned()
+                let fid = raw_fid.trim_view().to_owned()
                 filter_metas.push(build_filter_meta(move fid, node, prims))
             }
         }
@@ -445,10 +445,10 @@ pub fn parse_dimensions(width: Option<str>, height: Option<str>, view_box: Optio
             let .Some(hs) = height else {
                 fail svg_err("Specify both width and height, or just viewBox")
             }
-            let .Some(wv) = parse_svg_number(strip_px(trim_view(ws))) else {
+            let .Some(wv) = parse_svg_number(strip_px(ws.trim_view())) else {
                 fail svg_err("Expected SVG dimensions in pixels")
             }
-            let .Some(hv) = parse_svg_number(strip_px(trim_view(hs))) else {
+            let .Some(hv) = parse_svg_number(strip_px(hs.trim_view())) else {
                 fail svg_err("Expected SVG dimensions in pixels")
             }
             w = wv
@@ -667,34 +667,34 @@ priv fn valid_color_matrix(node: XmlNode) -> bool {
     let kind_opt = node_attr(node, "type")
     let vals_opt = node_attr(node, "values")
     let kind: str = match kind_opt {
-        .Some(k) => trim_view(k).to_owned(),
+        .Some(k) => k.trim_view().to_owned(),
         .None => "matrix",
     }
     match kind {
         "matrix" => {
             let .Some(raw) = vals_opt else { return false }
-            match count_numbers_in_range(trim_view(raw), -100.0, 100.0, 20) {
+            match count_numbers_in_range(raw.trim_view(), -100.0, 100.0, 20) {
                 .Some(c) => c == 20,
                 .None => false,
             }
         }
         "saturate" => {
             let .Some(raw) = vals_opt else { return true }
-            match count_numbers_in_range(trim_view(raw), 0.0, 10.0, 20) {
+            match count_numbers_in_range(raw.trim_view(), 0.0, 10.0, 20) {
                 .Some(c) => c == 1,
                 .None => false,
             }
         }
         "hueRotate" => {
             let .Some(raw) = vals_opt else { return true }
-            match count_numbers_in_range(trim_view(raw), -360.0, 360.0, 20) {
+            match count_numbers_in_range(raw.trim_view(), -360.0, 360.0, 20) {
                 .Some(c) => c == 1,
                 .None => false,
             }
         }
         "luminanceToAlpha" => {
             let .Some(raw) = vals_opt else { return true }
-            trim_view(raw).is_empty()
+            raw.trim_view().is_empty()
         }
         _ => false,
     }
@@ -757,7 +757,7 @@ priv fn validate_points(val: str, mut budget: Budget) -> bool {
 }
 
 priv fn validate_attribute(tag: str, name: str, raw_val: str, mut budget: Budget) -> bool {
-    let val = trim_view(raw_val)
+    let val = raw_val.trim_view()
     if tag == "figure" {
         return false
     }
@@ -902,7 +902,7 @@ priv fn is_valid_font_family(val: str) -> bool {
     let start: u64 = 0
     loop {
         let end = find_byte_at(val, start, ',') ?? n
-        let part = trim_view(val[start..end])
+        let part = val[start..end].trim_view()
         let family: view str = if part.len() >= 2 && part.byte(0) == '\'' && part.byte(part.len() - 1) == '\'' {
             part[1..part.len() - 1]
         } else if part.len() >= 2 && part.byte(0) == '"' && part.byte(part.len() - 1) == '"' {
@@ -967,13 +967,13 @@ priv fn parse_declarations(css: str, record_budget: bool, mut budget: Budget) ->
     let filter_id: str = ""
     loop {
         let end = find_byte_at(css, start, ';') ?? n
-        let decl = trim_view(css[start..end])
+        let decl = css[start..end].trim_view()
         if !decl.is_empty() {
             let .Some(colon) = find_byte_at(decl, 0, ':') else {
                 return .None
             }
-            let name = trim_view(decl[0..colon])
-            let val = trim_view(decl[colon + 1..decl.len()])
+            let name = decl[0..colon].trim_view()
+            let val = decl[colon + 1..decl.len()].trim_view()
             if count >= MAX_DECLS_PER_BLOCK || !is_valid_property(name, val) {
                 return .None
             }
@@ -1030,7 +1030,7 @@ priv fn validate_stylesheet(css: str, mut budget: Budget, collect_rules: bool, m
         let s_start = pos
         loop {
             let comma = find_byte_at_range(css, s_start, open_brace, ',') ?? open_brace
-            let sel = trim_view(css[s_start..comma])
+            let sel = css[s_start..comma].trim_view()
             let stripped: view str = if !sel.is_empty() && (sel.byte(0) == '.' || sel.byte(0) == '#') {
                 sel[1..sel.len()]
             } else {
@@ -1105,7 +1105,7 @@ priv fn is_valid_rgb_args(args: str, has_alpha: bool) -> bool {
         if idx >= expected {
             return false
         }
-        let tok = trim_view(args[start..end])
+        let tok = args[start..end].trim_view()
         if tok.is_empty() {
             return false
         }
@@ -1307,8 +1307,6 @@ priv fn read_path_flag(s: str, from: u64) -> Option<FlagScan> {
     .Some(FlagScan { next })
 }
 
-// Reads up to `max_args` SVG numbers inside `(...)`, returning the count read
-// and the values in a fixed-size `[f64; 3]` plus the index right after `)`.
 @derive(Copy)
 priv struct FnArgs3 {
     count: u64,
@@ -1740,7 +1738,7 @@ priv fn parse_filter_dim(node: XmlNode, attr: str) -> (bool, f64, bool) {
     let .Some(raw) = node_attr(node, attr) else {
         return (false, 0.0, false)
     }
-    let val = trim_view(raw)
+    let val = raw.trim_view()
     if val.ends_with("%") {
         let p: view str = val[0..val.len() - 1]
         if parse_svg_number(p) is .Some(v) {
@@ -1754,7 +1752,7 @@ priv fn parse_filter_dim(node: XmlNode, attr: str) -> (bool, f64, bool) {
 
 priv fn build_filter_meta(move id: str, node: XmlNode, prim_count: u64) -> FilterMeta {
     let user_space = match node_attr(node, "filterUnits") {
-        .Some(u) => trim_view(u) == "userSpaceOnUse",
+        .Some(u) => u.trim_view() == "userSpaceOnUse",
         .None => false,
     }
     let (has_w, w, w_pct) = parse_filter_dim(node, "width")
@@ -1802,21 +1800,21 @@ priv fn resolve_paint_style(node: XmlNode, parent: PaintStyle, rules: Vec<CssRul
 
     // Presentation attributes (lowest author specificity).
     if node_attr(node, "fill") is .Some(v) {
-        has_fill = trim_view(v) != "none"
+        has_fill = v.trim_view() != "none"
     }
     if node_attr(node, "stroke") is .Some(v) {
-        has_stroke = trim_view(v) != "none"
+        has_stroke = v.trim_view() != "none"
     }
     if node_attr(node, "stroke-dasharray") is .Some(v) {
-        has_dasharray = trim_view(v) != "none"
+        has_dasharray = v.trim_view() != "none"
     }
     if node_attr(node, "opacity") is .Some(v) {
-        if parse_svg_number(trim_view(v)) is .Some(ov) {
+        if parse_svg_number(v.trim_view()) is .Some(ov) {
             opacity_lt_one = ov < 1.0
         }
     }
     if node_attr(node, "filter") is .Some(v) {
-        let tv = trim_view(v)
+        let tv = v.trim_view()
         filter_id = match local_url(tv) {
             .Some(id) => id.to_owned(),
             .None => "",
@@ -1825,11 +1823,11 @@ priv fn resolve_paint_style(node: XmlNode, parent: PaintStyle, rules: Vec<CssRul
 
     // Matching stylesheet rules by specificity: tag (0), .class (1), #id (2).
     let id_val: str = match node_attr(node, "id") {
-        .Some(v) => trim_view(v).to_owned(),
+        .Some(v) => v.trim_view().to_owned(),
         .None => "",
     }
     let class_val: str = match node_attr(node, "class") {
-        .Some(v) => trim_view(v).to_owned(),
+        .Some(v) => v.trim_view().to_owned(),
         .None => "",
     }
     for tier_u in 0..3 {
@@ -1849,7 +1847,7 @@ priv fn resolve_paint_style(node: XmlNode, parent: PaintStyle, rules: Vec<CssRul
     // Inline `style` attribute overrides presentation attributes and stylesheet rules.
     if node_attr(node, "style") is .Some(v) {
         let scratch = budget_new()
-        if parse_declarations(trim_view(v), false, mut scratch) is .Some(s) {
+        if parse_declarations(v.trim_view(), false, mut scratch) is .Some(s) {
             if s.fill_state == 0 { has_fill = false } else if s.fill_state == 1 { has_fill = true }
             if s.stroke_state == 0 { has_stroke = false } else if s.stroke_state == 1 { has_stroke = true }
             if s.dasharray_state == 0 { has_dasharray = false } else if s.dasharray_state == 1 { has_dasharray = true }
@@ -1863,7 +1861,7 @@ priv fn resolve_paint_style(node: XmlNode, parent: PaintStyle, rules: Vec<CssRul
 
 priv fn attr_px_f64(node: XmlNode, name: str) -> f64 {
     let .Some(raw) = node_attr(node, name) else { return 0.0 }
-    parse_svg_number(strip_px(trim_view(raw))) ?? 0.0
+    parse_svg_number(strip_px(raw.trim_view())) ?? 0.0
 }
 
 priv fn charge_filter_layer(mut ctx: PaintCtx, filter_id: str, sbw: f64, sbh: f64, has_obj_bbox: bool, filters: Vec<FilterMeta>) fails { SvgError } {
@@ -2013,7 +2011,7 @@ priv fn walk_paint_node(
         dash_len = std.f64.hypot(x2 - x1, y2 - y1)
     } else if tag == "polyline" || tag == "polygon" {
         if node_attr(node, "points") is .Some(raw_pts) {
-            let pts = trim_view(raw_pts)
+            let pts = raw_pts.trim_view()
             let pos = skip_ascii_ws(pts, 0)
             let first = true
             let fx: f64 = 0.0
@@ -2041,7 +2039,7 @@ priv fn walk_paint_node(
         }
     } else if tag == "path" {
         if node_attr(node, "d") is .Some(raw_d) {
-            let m = measure_path(trim_view(raw_d))
+            let m = measure_path(raw_d.trim_view())
             box2 = m.bbox
             dash_len = m.control_len
         }
@@ -2261,7 +2259,7 @@ priv fn validate_outer_html_attrs(tag: str, raw: str) fails { SvgError } {
         }
         let val_slice: view str = raw[val_start..val_end]
         let lower_val = std.text.ascii_lower_str(val_slice.to_owned())
-        let trimmed_lower = trim_view(lower_val)
+        let trimmed_lower = lower_val.trim_view()
         let allowed_name = if tag == "style" {
             name == "type" && trimmed_lower == "text/css"
         } else if tag == "meta" {
@@ -2376,7 +2374,7 @@ priv fn filter_outer_html_css(raw: str) -> str fails { SvgError } {
         let s_start = pos
         loop {
             let comma = find_byte_at_range(stripped, s_start, open_brace, ',') ?? open_brace
-            let sel = trim_view(stripped[s_start..comma])
+            let sel = stripped[s_start..comma].trim_view()
             if is_kept_svg_selector(sel) {
                 kept_sels.push(sel.to_owned())
             }
@@ -2390,11 +2388,11 @@ priv fn filter_outer_html_css(raw: str) -> str fails { SvgError } {
             let d_start = open_brace + 1
             loop {
                 let semi = find_byte_at_range(stripped, d_start, close_brace, ';') ?? close_brace
-                let decl = trim_view(stripped[d_start..semi])
+                let decl = stripped[d_start..semi].trim_view()
                 if !decl.is_empty() {
                     if find_byte_at(decl, 0, ':') is .Some(colon) {
-                        let dname = trim_view(decl[0..colon])
-                        let dval = trim_view(decl[colon + 1..decl.len()])
+                        let dname = decl[0..colon].trim_view()
+                        let dval = decl[colon + 1..decl.len()].trim_view()
                         if is_valid_property(dname, dval) {
                             kept_decls.push(decl.to_owned())
                         }
@@ -3395,11 +3393,6 @@ priv fn skip_ascii_ws(s: str, from: u64) -> u64 {
         i += 1
     }
     i
-}
-
-// ASCII-only trim (`std.text.trim_view`), matching XML 1.0/CSS whitespace.
-priv fn trim_view(s: str) -> view str {
-    s.trim_view()
 }
 
 priv fn is_ascii_blank(s: str) -> bool {

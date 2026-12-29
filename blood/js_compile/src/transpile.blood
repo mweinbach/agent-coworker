@@ -929,7 +929,7 @@ priv fn check_tok_unsupported(
                 && after_p < end && toks[after_p].kind == TK_LPAREN
                 && lookup_binding(scopes, "Symbol") is .None {
                 findings.push(Finding {
-                    start: p_start(toks, p),
+                    start: t.start,
                     message: "Symbol(...) is not supported; only built-in symbols such as Symbol.iterator exist",
                 })
                 return
@@ -1004,8 +1004,6 @@ priv fn check_tok_unsupported(
         }
     }
 }
-
-priv fn p_start(toks: Vec<Tok>, i: u64) -> u64 { toks[i].start }
 
 priv fn is_prop_key_or_decl(source: str, toks: Vec<Tok>, p: u64, end: u64) -> bool {
     if p + 1 < end && toks[p + 1].kind == TK_COLON {

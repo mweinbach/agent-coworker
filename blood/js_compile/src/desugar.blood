@@ -146,7 +146,7 @@ priv fn scan_range(
                     }
                 }
                 if is_enum_start(src, toks, i + 1, hi) {
-                    let (next, repl) = lower_enum(src, toks, i, i + 1, hi, is_mod_export, .None, true, rec_depth + 1)?
+                    let (next, repl) = lower_enum(src, toks, i, i + 1, hi, is_mod_export, .None, rec_depth + 1)?
                     edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
                     i = next
                     stmt_pos = true
@@ -187,7 +187,7 @@ priv fn scan_range(
             }
             // `enum` / `const enum`
             if is_enum_start(src, toks, i, hi) {
-                let (next, repl) = lower_enum(src, toks, i, i, hi, false, .None, false, rec_depth + 1)?
+                let (next, repl) = lower_enum(src, toks, i, i, hi, false, .None, rec_depth + 1)?
                 edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
                 i = next
                 stmt_pos = true
@@ -320,7 +320,6 @@ priv fn lower_enum(
     hi: u64,
     is_mod_export: bool,
     outer_ns: Option<str>,
-    is_ns_export: bool,
     rec_depth: u64,
 ) -> (u64, str) fails { CompileError } {
     if rec_depth > MAX_DESUGAR_DEPTH {
@@ -406,12 +405,8 @@ priv fn lower_enum(
     }
 
     let prefix = if is_mod_export { "export " } else { "" }
-    let arg = if is_ns_export {
-        if outer_ns is .Some(outer) {
-            "${name} = ${outer}.${name} || (${outer}.${name} = {})"
-        } else {
-            "${name} || (${name} = {})"
-        }
+    let arg = if outer_ns is .Some(outer) {
+        "${name} = ${outer}.${name} || (${outer}.${name} = {})"
     } else {
         "${name} || (${name} = {})"
     }
@@ -1316,7 +1311,7 @@ priv fn lower_ns_body(body_src: str, ns_name: str, rec_depth: u64) -> str fails 
                 continue
             }
             if is_enum_start(body_src, toks, i + 1, end) {
-                let (next, repl) = lower_enum(body_src, toks, i, i + 1, end, false, .Some(ns_name.clone()), true, rec_depth + 1)?
+                let (next, repl) = lower_enum(body_src, toks, i, i + 1, end, false, .Some(ns_name.clone()), rec_depth + 1)?
                 edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
                 i = next
                 continue
@@ -1378,7 +1373,7 @@ priv fn lower_ns_body(body_src: str, ns_name: str, rec_depth: u64) -> str fails 
         }
         // Non-exported statement: advance one statement and desugar nested constructs.
         if is_enum_start(body_src, toks, i, end) {
-            let (next, repl) = lower_enum(body_src, toks, i, i, end, false, .None, false, rec_depth + 1)?
+            let (next, repl) = lower_enum(body_src, toks, i, i, end, false, .None, rec_depth + 1)?
             edits.push(Edit { start: t.start, end: toks[next - 1].end, text: repl })
             i = next
             continue
@@ -1595,7 +1590,7 @@ priv fn sync_mutable_ns_exports(src: str, ns_name: str, mut_names: Set<str>) -> 
             if !after_dot && !is_decl_name && mut_names.contains(name) && !is_shadowed(scopes, name) && i + 1 < end {
                 let nxt = toks[i + 1]
                 if nxt.kind == TK_UPDATE && !nxt.had_newline {
-                    // Only rewrite when used as an expression/statement; preserve pre-increment value via `+ 0` delta.
+                    // Preserve the pre-update value by undoing the update after mirroring it to the namespace.
                     let is_inc = tok_text(src, nxt) == "++"
                     let undo = if is_inc { "- 1" } else { "+ 1" }
                     edits.push(Edit { start: t.start, end: t.start, text: "(" })

@@ -77,8 +77,21 @@ priv layer CmListedCatalog(move infos: Vec<CodeModeToolInfo>): CodeModeCatalog {
         .Ok(std.json.Value.Object { keys: move keys, values: move values })
     }
 
-    fn tool_names() -> Vec<str> { code_mode_tool_names_from(infos.view_of()) }
-    fn string_parameter(name: str) -> Option<str> { code_mode_string_parameter_from(infos.view_of(), name) }
+    fn tool_names() -> Vec<str> {
+        let out: Vec<str> = Vec.with_capacity<str>(infos.len())
+        for tool in infos.view_of() {
+            out.push(tool.name.clone())
+        }
+        out
+    }
+    fn string_parameter(name: str) -> Option<str> {
+        for tool in infos.view_of() {
+            if tool.name == name {
+                return code_mode_string_parameter(tool.input_schema)
+            }
+        }
+        .None
+    }
     fn is_cancelled() -> bool { false }
     fn waited_ns() -> u64 { 0 }
 }

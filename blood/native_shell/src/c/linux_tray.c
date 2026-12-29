@@ -20,7 +20,7 @@ typedef struct { long tag; char label[96]; bool rule; } Row;
 
 static DBusConnection *g_bus;
 static char g_name[64];
-static bool g_on, g_placed;
+static bool g_placed;
 static Row g_rows[MAX_ROWS];
 static int g_count;
 static dbus_uint32_t g_revision = 1;
@@ -334,8 +334,7 @@ void cowork_tray_pump(void) {
 }
 
 uint64_t cowork_shell_tray(uint64_t on, const uint8_t *rows, size_t len) {
-    g_on = on != 0;
-    if (!g_on) { disconnect(); return 1; }
+    if (!on) { disconnect(); return 1; }
     g_count = 0;
     size_t at = 0;
     while (at < len && g_count < MAX_ROWS) {

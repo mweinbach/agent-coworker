@@ -831,7 +831,6 @@ function __clone(value, seen, depth) {
 }
 
 function __harden() {
-  const fnProto = __getProto(function(){});
   try { delete globalThis.eval; } catch (_) {}
   try { __defineProperty(globalThis, "eval", { value: undefined, writable: false, configurable: false }); } catch (_) {}
   try { __defineProperty(globalThis, "Function", { value: undefined, writable: false, configurable: false }); } catch (_) {}
@@ -1956,9 +1955,8 @@ function __serializeSvgNode(el, depth, isRoot, scaledDims) {
     if (!props.viewBox && scaledDims.vb) {
       attrs += ' viewBox="' + scaledDims.vb + '"';
     }
-  } else if (isRoot && !hasWidth && !hasHeight && props.viewBox) {
-    // Keep viewBox as supplied; svg.rs resolves dimensions from it.
   }
+  // If only viewBox is supplied on the root SVG, keep it as-is; svg.rs resolves dimensions from it.
   const inner = __serializeSvgNode(el.children, depth + 1, false, null);
   if (!inner) return "<" + tag + attrs + "/>";
   return "<" + tag + attrs + ">" + inner + "</" + tag + ">";

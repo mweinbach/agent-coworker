@@ -44,3 +44,10 @@ test "a chat taken over from its messages alone doesn't show the note" {
         assert !wire.encode<protocol.TurnItem>(shown.turns[0].items[0]).contains("viewing") && kept[0].encode().contains("Line 3")
     }
 }
+
+test "the model hears that a dismissed file is still open" {
+    let open_file = viewing_note(protocol.ViewedFile { path: "/w/a.xlsx" })
+    let note = viewing_note(protocol.ViewedFile { path: "/w/a.xlsx", dismissed: .Some(true) })
+    assert note.contains("path=\"/w/a.xlsx\" dismissed=\"true\"") && note.contains("still open") && !note.contains("<place>")
+    assert !open_file.contains("dismissed")
+}

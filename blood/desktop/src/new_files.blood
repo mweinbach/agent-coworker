@@ -168,9 +168,7 @@ fn tree_head(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !s.project_folder() || s.browser.folder == "" { return }
     v.row("files-head",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v =>
         caption(mut v,"name",host_path.file_name(s.root) ?? s.root.clone(),p.dim,13.0,1,true)
-        glyph(mut v,p,"file","file-plus","New file",false,.File(.Create("",.File)))
-        glyph(mut v,p,"folder","folder-plus","New folder",false,.File(.Create("",.Folder)))
-        menu_button(mut v,p,s,"new-more","chevron-down","More kinds of files") { new_items("",.None) }
+        menu_button(mut v,p,s,"new","plus","New file or folder") { new_items("",.None) }
     }
     // An entry of the project folder itself stands above the tree, so that it shows wherever that is scrolled to.
     if s.browser.making is .Some(making) && making.folder == s.browser.folder {

@@ -148,13 +148,18 @@ priv fn LivePages.dress(mut l: LivePages, window: u64, p: Paint) needs { native_
 /// The names that pages know the colours by, see `HTML_RENDER_THEME_GUIDE`.
 fn Paint.page_theme(p: Paint) -> str {
     let share: f32 = if p.dark { 0.16 } else { 0.10 }
-    let colors: [(str,ui.Color); 29] = [
+    let on_solid = if p.dark { p.bg } else { p.on_strong }
+    let ink_share: f32 = if p.dark { 0.60 } else { 0.55 }
+    let colors: [(str,ui.Color); 36] = [
         ("background",p.bg),("foreground",p.text),("muted",p.soft),("muted-foreground",p.dim),("card",p.panel),("card-foreground",p.text),
         ("popover",p.popup),("popover-foreground",p.text),("secondary",p.input),("secondary-foreground",p.text),("border",p.edge),("ring",p.focus),
-        ("primary",p.send),("primary-foreground",p.on_strong),("accent",p.accent),("accent-foreground",if p.dark { p.bg } else { p.on_strong }),("accent-surface",p.accent_soft),
-        ("destructive",p.danger),("destructive-foreground",if p.dark { p.bg } else { p.on_strong }),("destructive-surface",p.tint(p.danger,share)),
-        ("warning",p.warning),("warning-foreground",if p.dark { p.bg } else { p.on_strong }),("warning-surface",p.tint(p.warning,share)),
-        ("success",p.green),("success-foreground",p.green),("info",p.info),("info-foreground",p.info),("code-background",p.code),("code-foreground",p.text),
+        ("primary",p.send),("primary-foreground",p.on_strong),
+        ("accent",p.accent),("accent-foreground",on_solid),("accent-surface",p.accent_soft),("accent-surface-foreground",ui.Color.over_srgb(p.text,p.accent,ink_share)),
+        ("destructive",p.danger),("destructive-foreground",on_solid),("destructive-surface",p.tint(p.danger,share)),("destructive-surface-foreground",ui.Color.over_srgb(p.text,p.danger,ink_share)),
+        ("warning",p.warning),("warning-foreground",on_solid),("warning-surface",p.tint(p.warning,share)),("warning-surface-foreground",ui.Color.over_srgb(p.text,p.warning,ink_share)),
+        ("success",p.green),("success-foreground",on_solid),("success-surface",p.tint(p.green,share)),("success-surface-foreground",ui.Color.over_srgb(p.text,p.green,ink_share)),
+        ("info",p.info),("info-foreground",on_solid),("info-surface",p.tint(p.info,share)),("info-surface-foreground",ui.Color.over_srgb(p.text,p.info,ink_share)),
+        ("code-background",p.code),("code-foreground",p.text),
     ]
     let names: Vec<(str,std.json.Value)> = []
     for (name,ink) in colors { names.push(("--$name",loose.text(hex(ink)))) }

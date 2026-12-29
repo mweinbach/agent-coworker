@@ -43,9 +43,11 @@ pub const OPEN_IMAGE_METHOD: &str = "cowork/notifications/open-image";
 pub const HTML_RENDER_THEME_GUIDE: &str = "\
 Use theme CSS variables on :root, not fixed colors: \
 --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, \
---primary, --accent, --destructive, --warning, --success, --info, --code-background \
-(most have a matching -foreground; accent, destructive, and warning also have -surface), \
+--primary, --accent, --destructive, --warning, --success, --info, --code-background, \
 --chart-1 to --chart-6, --radius, --font-sans, --font-mono. \
+Each fill has a matching -foreground for text on that solid fill (never pair -foreground with a \
+tinted -surface). accent, destructive, warning, success, and info also provide -surface tints and \
+high-contrast -surface-foreground text tokens (or use --foreground for neutral body text on a tint). \
 The base sheet sets background, text, and font.";
 
 pub const HTML_RENDER_LAYOUT_GUIDE: &str = "\
@@ -70,10 +72,16 @@ const DEFAULT_THEME_CSS: &str = ":root{color-scheme:dark;\
 --card:#1d1d21;--card-foreground:#ececef;--popover:#1f1f24;--popover-foreground:#ececef;\
 --secondary:#26262b;--secondary-foreground:#ececef;--border:#2f2f36;--ring:#60a5fa;\
 --primary:#ececef;--primary-foreground:#161618;--accent:#60a5fa;--accent-foreground:#0b1220;\
---accent-surface:rgba(96,165,250,0.14);--destructive:#f87171;--destructive-foreground:#1f0a0a;\
---destructive-surface:rgba(248,113,113,0.14);--warning:#fbbf24;--warning-foreground:#1f1605;\
---warning-surface:rgba(251,191,36,0.14);--success:#10b981;--success-foreground:#34d399;\
---info:#3b82f6;--info-foreground:#60a5fa;--code-background:#1c1c20;--code-foreground:#e4e4e7;\
+--accent-surface:rgba(96,165,250,0.14);--accent-surface-foreground:#93c5fd;\
+--destructive:#f87171;--destructive-foreground:#1f0a0a;\
+--destructive-surface:rgba(248,113,113,0.14);--destructive-surface-foreground:#fca5a5;\
+--warning:#fbbf24;--warning-foreground:#1f1605;\
+--warning-surface:rgba(251,191,36,0.14);--warning-surface-foreground:#fcd34d;\
+--success:#10b981;--success-foreground:#052e16;\
+--success-surface:rgba(16,185,129,0.14);--success-surface-foreground:#6ee7b7;\
+--info:#3b82f6;--info-foreground:#0b1220;\
+--info-surface:rgba(59,130,246,0.14);--info-surface-foreground:#93c5fd;\
+--code-background:#1c1c20;--code-foreground:#e4e4e7;\
 --chart-1:#60a5fa;--chart-2:#2dd4bf;--chart-3:#fbbf24;--chart-4:#c084fc;--chart-5:#fb7185;\
 --chart-6:#a3e635;--radius:10px;\
 --font-sans:-apple-system,BlinkMacSystemFont,\"Segoe UI\",system-ui,sans-serif;\
@@ -83,10 +91,16 @@ const DEFAULT_THEME_CSS: &str = ":root{color-scheme:dark;\
 --card:#fafafa;--card-foreground:#18181b;--popover:#ffffff;--popover-foreground:#18181b;\
 --secondary:#f4f4f5;--secondary-foreground:#18181b;--border:#e4e4e7;--ring:#2563eb;\
 --primary:#18181b;--primary-foreground:#ffffff;--accent:#2563eb;--accent-foreground:#ffffff;\
---accent-surface:rgba(37,99,235,0.1);--destructive:#dc2626;--destructive-foreground:#ffffff;\
---destructive-surface:rgba(220,38,38,0.1);--warning:#d97706;--warning-foreground:#ffffff;\
---warning-surface:rgba(217,119,6,0.1);--success:#10b981;--success-foreground:#047857;\
---info:#3b82f6;--info-foreground:#1d4ed8;--code-background:#f4f4f5;--code-foreground:#18181b;\
+--accent-surface:rgba(37,99,235,0.1);--accent-surface-foreground:#1d4ed8;\
+--destructive:#dc2626;--destructive-foreground:#ffffff;\
+--destructive-surface:rgba(220,38,38,0.1);--destructive-surface-foreground:#b91c1c;\
+--warning:#d97706;--warning-foreground:#ffffff;\
+--warning-surface:rgba(217,119,6,0.1);--warning-surface-foreground:#92400e;\
+--success:#10b981;--success-foreground:#ffffff;\
+--success-surface:rgba(16,185,129,0.1);--success-surface-foreground:#047857;\
+--info:#3b82f6;--info-foreground:#ffffff;\
+--info-surface:rgba(59,130,246,0.1);--info-surface-foreground:#1d4ed8;\
+--code-background:#f4f4f5;--code-foreground:#18181b;\
 --chart-1:#2563eb;--chart-2:#0d9488;--chart-3:#d97706;--chart-4:#9333ea;--chart-5:#e11d48;\
 --chart-6:#65a30d}}";
 
@@ -1401,5 +1415,21 @@ mod tests {
         assert_eq!(decode_css_escapes("a\\\nb\\\r\nc"), "abc");
         assert_eq!(decode_css_escapes(r"100\76  h"), "100v h");
         assert_eq!(decode_css_escapes("café\\é\\"), "caféé");
+    }
+
+    #[test]
+    fn default_theme_defines_surface_and_surface_foreground_for_all_semantic_tokens() {
+        for role in ["accent", "destructive", "warning", "success", "info"] {
+            for suffix in ["", "-foreground", "-surface", "-surface-foreground"] {
+                let needle = format!("--{role}{suffix}:");
+                assert_eq!(
+                    DEFAULT_THEME_CSS.matches(&needle).count(),
+                    2,
+                    "expected dark and light definitions for {needle}"
+                );
+            }
+        }
+        assert!(HTML_RENDER_THEME_GUIDE.contains("-surface-foreground"));
+        assert!(HTML_RENDER_THEME_GUIDE.contains("never pair -foreground with a tinted -surface"));
     }
 }

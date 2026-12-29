@@ -1379,53 +1379,99 @@ fn theme_payload(t: &ThemeTokens) -> (String, String, u64) {
     } else {
         ["#0d9488", "#d97706", "#9333ea", "#e11d48", "#65a30d"]
     };
+    let on_solid = color_to_css(if t.dark { t.app_bg } else { Color::WHITE });
+    let tint_alpha = if t.dark { 0.16 } else { 0.10 };
+    let mut vars = serde_json::Map::new();
+    for (k, v) in [
+        ("--background", bg_css.clone()),
+        ("--foreground", color_to_css(t.text_base)),
+        ("--muted", color_to_css(t.fill_soft)),
+        ("--muted-foreground", color_to_css(t.text_muted)),
+        ("--card", color_to_css(t.card_bg)),
+        ("--card-foreground", color_to_css(t.text_base)),
+        ("--popover", color_to_css(t.popover_bg)),
+        ("--popover-foreground", color_to_css(t.text_base)),
+        ("--secondary", color_to_css(t.elevated_bg)),
+        ("--secondary-foreground", color_to_css(t.text_base)),
+        ("--border", color_to_css(t.border)),
+        ("--ring", color_to_css(t.focus_ring)),
+        ("--primary", color_to_css(t.cta_bg)),
+        ("--primary-foreground", color_to_css(t.cta_on)),
+        ("--accent", accent_css.clone()),
+        ("--accent-foreground", color_to_css(t.accent_on)),
+        ("--accent-surface", color_to_css(t.accent_soft)),
+        (
+            "--accent-surface-foreground",
+            surface_foreground_css(t.accent, t.dark),
+        ),
+        ("--destructive", color_to_css(t.danger)),
+        ("--destructive-foreground", color_to_css(t.danger_fg)),
+        (
+            "--destructive-surface",
+            color_to_css(t.danger.alpha(tint_alpha)),
+        ),
+        (
+            "--destructive-surface-foreground",
+            surface_foreground_css(t.danger, t.dark),
+        ),
+        ("--warning", color_to_css(t.warning)),
+        ("--warning-foreground", on_solid.clone()),
+        (
+            "--warning-surface",
+            color_to_css(t.warning.alpha(tint_alpha)),
+        ),
+        (
+            "--warning-surface-foreground",
+            surface_foreground_css(t.warning, t.dark),
+        ),
+        ("--success", color_to_css(t.success)),
+        ("--success-foreground", on_solid.clone()),
+        (
+            "--success-surface",
+            color_to_css(t.success.alpha(tint_alpha)),
+        ),
+        (
+            "--success-surface-foreground",
+            surface_foreground_css(t.success, t.dark),
+        ),
+        ("--info", color_to_css(t.info)),
+        ("--info-foreground", on_solid),
+        ("--info-surface", color_to_css(t.info.alpha(tint_alpha))),
+        (
+            "--info-surface-foreground",
+            surface_foreground_css(t.info, t.dark),
+        ),
+        ("--code-background", color_to_css(t.code_bg)),
+        ("--code-foreground", color_to_css(t.text_base)),
+        ("--chart-1", accent_css),
+        ("--chart-2", chart_rest[0].to_owned()),
+        ("--chart-3", chart_rest[1].to_owned()),
+        ("--chart-4", chart_rest[2].to_owned()),
+        ("--chart-5", chart_rest[3].to_owned()),
+        ("--chart-6", chart_rest[4].to_owned()),
+        ("--radius", "10px".to_owned()),
+        ("--font-sans", HTML_RENDER_DEFAULT_SANS.to_owned()),
+        ("--font-mono", HTML_RENDER_DEFAULT_MONO.to_owned()),
+    ] {
+        vars.insert(k.to_owned(), serde_json::Value::String(v));
+    }
     let payload = json!({
         "appearance": appearance,
-        "variables": {
-            "--background": bg_css,
-            "--foreground": color_to_css(t.text_base),
-            "--muted": color_to_css(t.fill_soft),
-            "--muted-foreground": color_to_css(t.text_muted),
-            "--card": color_to_css(t.card_bg),
-            "--card-foreground": color_to_css(t.text_base),
-            "--popover": color_to_css(t.popover_bg),
-            "--popover-foreground": color_to_css(t.text_base),
-            "--secondary": color_to_css(t.elevated_bg),
-            "--secondary-foreground": color_to_css(t.text_base),
-            "--border": color_to_css(t.border),
-            "--ring": color_to_css(t.focus_ring),
-            "--primary": color_to_css(t.cta_bg),
-            "--primary-foreground": color_to_css(t.cta_on),
-            "--accent": accent_css,
-            "--accent-foreground": color_to_css(t.accent_on),
-            "--accent-surface": color_to_css(t.accent_soft),
-            "--destructive": color_to_css(t.danger),
-            "--destructive-foreground": color_to_css(t.danger_fg),
-            "--destructive-surface": color_to_css(t.danger.alpha(if t.dark { 0.16 } else { 0.10 })),
-            "--warning": color_to_css(t.warning),
-            "--warning-foreground": color_to_css(if t.dark { t.app_bg } else { Color::WHITE }),
-            "--warning-surface": color_to_css(t.warning.alpha(if t.dark { 0.16 } else { 0.10 })),
-            "--success": color_to_css(t.success),
-            "--success-foreground": color_to_css(t.success),
-            "--info": color_to_css(t.info),
-            "--info-foreground": color_to_css(t.info),
-            "--code-background": color_to_css(t.code_bg),
-            "--code-foreground": color_to_css(t.text_base),
-            "--chart-1": accent_css,
-            "--chart-2": chart_rest[0],
-            "--chart-3": chart_rest[1],
-            "--chart-4": chart_rest[2],
-            "--chart-5": chart_rest[3],
-            "--chart-6": chart_rest[4],
-            "--radius": "10px",
-            "--font-sans": HTML_RENDER_DEFAULT_SANS,
-            "--font-mono": HTML_RENDER_DEFAULT_MONO,
-        }
+        "variables": vars,
     });
     let json_str = payload.to_string();
     let mut h = DefaultHasher::new();
     json_str.hash(&mut h);
     (json_str, bg_css, h.finish())
+}
+
+fn surface_foreground_css(c: Color, dark: bool) -> String {
+    let mix = |ch: f32| -> u8 {
+        let s = linear_to_srgb_channel(ch).clamp(0.0, 1.0);
+        let target = if dark { s * 0.60 + 0.40 } else { s * 0.55 };
+        (target * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    format!("#{:02x}{:02x}{:02x}", mix(c.r), mix(c.g), mix(c.b))
 }
 
 /// Decodes a `data:image/...;base64,...` URI into raw image bytes (capped at 10 MiB).

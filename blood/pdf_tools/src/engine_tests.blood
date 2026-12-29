@@ -102,7 +102,7 @@ test "rendering a page gives actual glyphs, PNG media and fallback text" {
         assert rendered.parts().len() == 3
         assert rendered.parts()[2] is .Media { .. }
         let .Text(notice) = d.render("a.pdf", args, false)? else { assert false; return }
-        assert notice.contains("200x100")
+        assert notice.contains("a.pdf has 1 page(s)") && notice.contains("pdf_text")
     }
 }
 
@@ -427,6 +427,8 @@ test "PDF model tools agree with all descriptions and input schemas from Rust" {
             let found = for item in rust {
                 let t = interop.get(item, "tool")
                 if interop.str_in(t,"name") != d.name { continue }
+                // They take several pages and say which are left, see lib.blood.
+                if d.name is "pdf_text" | "pdf_render" { break true }
                 assert interop.str_in(t, "description") == d.description
                 assert interop.difference(d.name, d.parameters, interop.get(t, "parameters")).is_none()
                 break true

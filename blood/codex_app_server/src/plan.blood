@@ -21,11 +21,13 @@ pub fn Plan.of(request: inference.StepRequest, setup: Setup) -> Plan {
     let tools = tools_for(request, !rights.target_paths.is_empty())
     let sandbox = sandbox_of(rights, setup, !tools.is_empty())
     let groups = inference.hidden_groups(tools, request.hidden_tools())
+    let own: OwnTools = if tools_off { .Off } else if searches_web(request, sandbox.web_search) { .Search } else { .NoSearch }
     let wired: Vec<std.json.Value> = []
     for t in tools { if !groups.any({ g => g.has(t.name) }) { wired.push(wire_tool(codex_name(t.name), t, false)) } }
     for g in groups { wired.push(wire_group(g)) }
     Plan {
-        config: config_of(request, sandbox.web_search), instructions: instructions_of(request.system_prompt, tools, groups, setup.runtime, tools_off),
+        config: config_of(request, sandbox.web_search),
+        instructions: instructions_of(request.system_prompt, tools, groups, setup.runtime, own),
         allowed: if tools_off { .Some([]) } else { request.allowed_tools.clone() }, tools: wired,
         names: [t.name.clone() for t in tools], sandbox, request: request.clone(),
         setup: setup.clone(),
@@ -33,8 +35,9 @@ pub fn Plan.of(request: inference.StepRequest, setup: Setup) -> Plan {
 }
 
 priv fn wire_tool(name: str, t: inference.ToolDefinition, is_hidden: bool) -> std.json.Value {
+    let about = if draws(t.name) { "${t.description} ${PICTURES_IN_SCRIPT}" } else { t.description.clone() }
     let fields: Vec<(str, std.json.Value)> = [
-        ("type", loose.text("function")), ("name", loose.text(name)), ("description", loose.text(t.description)), ("inputSchema", t.parameters.clone()),
+        ("type", loose.text("function")), ("name", loose.text(name)), ("description", loose.text(about)), ("inputSchema", t.parameters.clone()),
     ]
     if is_hidden { fields.push(("deferLoading", loose.flag(true))) }
     loose.object(fields)
@@ -47,6 +50,9 @@ priv fn wire_group(g: inference.ToolGroup) -> std.json.Value {
         ("tools", loose.list([wire_tool(name_in_group(g.name, t.name), t, true) for t in g.tools])),
     ])
 }
+
+/// The instructions say how, see [[instructions_of]], but models write scripts with the tool in view.
+priv const PICTURES_IN_SCRIPT: str = "In an `exec` script, pass each line of the result that starts with `data:image/` to `image()` to see it."
 
 /// `initialize`, the first request to the program. `version` is Cowork's.
 pub fn hello(version: str) -> std.json.Value {
@@ -76,6 +82,17 @@ pub fn Plan.without_servers(p: Plan, answer: std.json.Value) -> Plan {
     for name in servers.keys_view() { off.push(name, loose.object([("enabled", loose.flag(false))])) }
     let all = config_core.object_of(p.config) ?? Map.new()
     all.insert("mcp_servers", off.finish())
+    let out = p.clone()
+    out.config = config_core.object_value(all)
+    out
+}
+
+/// The plan for the Codex that answered [[hello]] with `greeting`. For most models, the switches in `features` don't turn its
+/// child agents off, but this setting does.
+pub fn Plan.without_agents(p: Plan, greeting: std.json.Value) -> Plan {
+    if !can_turn_agents_off(greeting) { return p.clone() }
+    let all = config_core.object_of(p.config) ?? Map.new()
+    all.insert("agents", loose.object([("enabled", loose.flag(false))]))
     let out = p.clone()
     out.config = config_core.object_value(all)
     out

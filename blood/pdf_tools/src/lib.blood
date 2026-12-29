@@ -15,6 +15,9 @@
 ///   Pages are drawn with the fonts in the file, and with similar ones for those
 ///   that aren't in it. Vertical text, optional content, blending, gradients (one
 ///   color stands for them), JPEG 2000 and JBIG2 pictures aren't drawn yet.
+/// - pdf_render draws up to eight pages in one call, and pdf_text reads as many as fit
+///   into one answer. Both say which of the asked pages are left. Rust draws one page,
+///   and reads ten without saying that there are more.
 /// - [[Viewer]] is an open file for a window. It leaves out what it can't read,
 ///   where the tools refuse the page.
 /// - LocalOcr matches clean, separated printed English letters and numbers. Scans

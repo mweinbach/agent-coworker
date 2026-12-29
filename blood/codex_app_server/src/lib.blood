@@ -11,6 +11,7 @@
 /// there each time it looks for a line from Codex.
 ///
 /// Different from Rust on purpose:
+/// - Codex's scripts are told how to show a picture in the result of one of our tools, and [[Ask.Run]] says whether a script calls.
 /// - The next turn of a session goes to the app server that has its thread loaded, if nothing about the thread has
 ///   changed. Rust starts a new one for every turn. That costs the start each time, and from the second turn on
 ///   the scripts of code mode don't show, because Codex only sends them for threads that it started itself.
@@ -24,15 +25,20 @@
 ///   any. A question about another turn is refused.
 /// - Hidden tools are in namespaces, one for each MCP server. Codex hides no others. Rust sends every tool at once, and adds
 ///   a search of Cowork's own.
+/// - The instructions only promise Codex's web search if the turn has it. Rust's always do.
 /// - A script of Codex's may ask the user with our `AskUserQuestion` too, so the instructions don't say "directly". As long
 ///   as the user thinks, [[holds_for_user]] keeps Codex from telling the model that the script is still running.
 /// - `execCommandApproval` and `applyPatchApproval` are refused. They come from an API that we don't use, and Codex
 ///   wouldn't understand Rust's answer.
+/// - Codex's own memories, list of skills and child agents are off, and it doesn't add the project's `AGENTS.md` a second
+///   time. Nothing turns off the user's own `AGENTS.md` in Codex's folder. In Rust, most models have all of these.
 /// - If the folder to work in doesn't exist, the error says so.
 /// - Only the names that Codex 0.180 uses are read. Rust also knows older ones.
 /// - A preview of exactly 32 KiB isn't called truncated.
 /// - A mark for a source, and the space in scripts, is ASCII. If a script ends in the middle of a template string,
 ///   the tools in there count.
+/// - A script that runs code kept by an earlier one, as in `eval(load("cmd"))`, isn't named after the tools that it names
+///   itself. If it names none, it doesn't show when a tool of its shows.
 /// - If the settings or the lists of connectors can't be read, that is an error. Rust then shows all connectors as
 ///   enabled, or none.
 ///

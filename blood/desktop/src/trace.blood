@@ -42,13 +42,27 @@ priv fn trace_words(mut v: ui.View<Msg>, p: Paint, line: TraceLine, room: f32) {
 
 priv fn words(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) { caption(mut v,key,text,ink,15.0,0,false) }
 
-/// The three dots of a turn that works. Each goes round a small circle, a little behind the one before it.
+/// The three dots of a turn that works. They take turns to light up and swell a little, like those of someone typing in Messages.
 fn working_dots(mut v: ui.View<Msg>, p: Paint) {
-    v.canvas_static("dots",ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+    let (turn,wheel,wide) = (2.0944f32,60.0f32,4.6f32)
+    let rest = ui.canvas.StrokeStyle { width: 3.8, ink: ui.Color.mix_srgb(p.bg,p.accent,0.35), caps: ui.CAP_ROUND }
+    // The light is on the rim of a wheel that turns behind the dots, too big to see it move. Two arcs that meet head to
+    // head, each with a fading tail, make it come and go softly. A third of a turn lies between two dots.
+    let light = ui.canvas.StrokeStyle { width: 8.0, ink: p.accent, tail_feather_px: 1.5*wheel*turn, drift: .Spin { rad_per_s: 3.0*turn/1.2 } }
+    let round = v.style(ui.Style { corners: .Circle, clip_children: true })
+    v.row("dots",ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, gap: 1.8 }) { mut v =>
+        v.decorative()
         for i in 0..3 {
-            let x = 4.6+5.4*i.to_f32()
-            let from = -0.68*i.to_f32()
-            c.arc(ui.canvas.Pt.new(x,10.0),1.7,from,from+0.02,ui.canvas.StrokeStyle { width: 3.8, ink: ui.Color.mix_srgb(p.bg,p.accent,0.85), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 5.1 } })
+            v.stack("dot-$i",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: wide }, style: round }) { mut v =>
+                v.canvas_static("light",ui.Size { w: wide, h: wide }) { mut c =>
+                    let mid = wide/2.0
+                    c.line(ui.canvas.Pt.new(mid,mid),ui.canvas.Pt.new(mid+0.01,mid),rest)
+                    let at = -turn*i.to_f32()
+                    let hub = ui.canvas.Pt.new(mid,mid+wheel)
+                    c.arc(hub,wheel,at-turn,at,light)
+                    c.arc(hub,wheel,at+turn,at,light)
+                }
+            }
         }
     }
 }
@@ -211,10 +225,10 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
             }
         }
         if d.command != "" { command_block(s,mut v,p,d.command,wide) }
+        if d.code_text != "" { code_panel(s,mut v,p,"code",d,key,wide) }
         if d.output != "" { set_text(mut v,"output",d.output,Type { ink: p.dim, ..mono },wide) }
         if d.meta != "" { passage(mut v,"meta",d.meta,Type { size: 12.5, height: 18.0, ink: p.dim }) }
         if d.path != "" { set_text(mut v,"path",d.path,p.trace(p.text),wide) }
-        if d.code_text != "" { code_panel(s,mut v,p,"code",d,key,wide) }
         if !d.facts.is_empty() {
             v.col("facts",ui.Box { gap: 6.0 }) { mut v =>
                 for i in 0..d.facts.len() {

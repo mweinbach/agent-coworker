@@ -42,10 +42,10 @@ priv fn skill_hints(ctx: tool_core.Context) -> Vec<(str, str)> needs { std.sys.F
     out
 }
 
-priv fn web_search(id: protocol.ProviderId, options: Map<str, std.json.Value>) -> prompts.WebSearch {
+priv fn web_search(ctx: tool_core.Context, id: protocol.ProviderId, options: Map<str, std.json.Value>) -> prompts.WebSearch {
     let backend = config_core.local_web_search_provider(options)
     match id {
-        .CodexCli => if (config_core.codex_web_search_backend(options) ?? .Native) == .Native { .Codex } else { .Local(backend) }
+        .CodexCli => if (config_core.codex_web_search_backend(options) ?? .Native) != .Native { .Local(backend) } else if codex_searches(ctx) { .Codex } else { .CodexOff }
         .Google => if config_core.google_native_web_search(options) { .Gemini } else { .GeminiLocal(backend) }
         _ => .Local(backend)
     }
@@ -91,7 +91,7 @@ priv fn base_prompt(home: Home, data: storage.SessionData, p: PromptInput, skill
     let facts = prompts.Facts {
         working_directory: p.ctx.cwd.clone(), date, year, model_name: data.model.clone(), skills: skills.clone(), sees_images: p.ctx.supports_images,
         memory: if !p.ctx.enable_memory || !p.ctx.is_root { .Off } else if p.ctx.advanced_memory { .Advanced } else { .Notes },
-        web: web_search(data.provider, options_for(data)?),
+        web: web_search(p.ctx, data.provider, options_for(data)?),
     }
     let name = if data.provider is .Lmstudio { "system-models/local.md" } else { "system.md" }
     if registry.get(data.provider, data.model) is .Some(known) {

@@ -99,6 +99,8 @@ fn page_keys(mut v: ui.View<Msg>) {
 fn show_focus(s: State, mut v: ui.View<Msg>, p: Paint) {
     let id = s.keys.shown
     if v.is_probe || id.is_none() { return }
+    // After Escape in a sheet nothing is chosen, so nothing takes text either.
+    if s.sheet.is_open() && s.sheet.cleared && s.sheet.drawing.is_none() && id == s.sheet.key_of("formula").child("text") { return }
     let .Some(node) = v.decl.find(id) else { return }
     let i = node.to_u64()
     let writes = for f in v.fields { if f.id == id { break true } } else { false }

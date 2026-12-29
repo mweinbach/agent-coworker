@@ -3,7 +3,7 @@ namespace providers
 
 /// The user and Cowork's tools. `log` is the script's folder.
 priv layer ClaudeDesk(log: str): agent_program.HostTools needs { std.sys.Fs } {
-    fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput { agent_program.ToolOutput.text("${name} got ${args.encode()}") }
+    fn run(name: str, args: std.json.Value, _in_script: bool) -> agent_program.ToolOutput { agent_program.ToolOutput.text("${name} got ${args.encode()}") }
     /// Bash never, and `Read` only once the script has reported the change before it.
     fn approves(method: str, params: std.json.Value) -> bool {
         match loose.string_at(params, "tool_name") ?? "" {

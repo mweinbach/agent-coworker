@@ -15,12 +15,13 @@ fn from_provider(block: inference.ContentBlock, id: protocol.ProviderId) -> bool
     kind != "direct"
 }
 
-priv fn from_agent(turn: tools.Turn, name: str, args: std.json.Value) -> agent_program.ToolOutput needs { tools.Effects } {
+priv fn from_agent(turn: tools.Turn, name: str, args: std.json.Value, in_script: bool) -> agent_program.ToolOutput needs { tools.Effects } {
     if name.len() > 512 || name.trim() == "" || !args.is_object() || tool_core.Host.cancelled() || args.encode().len() > 2_097_152 {
         return agent_program.ToolOutput.failed("Invalid or cancelled tool request.")
     }
     let .Ok(id) = try fresh_id() else { return agent_program.ToolOutput.failed("No tool call id.") }
-    let replies = turn.replies([tool_catalog.Call { id, name: name.clone(), args: args.clone() }])
+    let call = tool_catalog.Call { id, name: name.clone(), args: args.clone() }
+    let replies = if in_script { turn.script_reply(call) } else { turn.replies([call]) }
     if replies.len() != 1 { return agent_program.ToolOutput.failed("No tool result.") }
     match replies[0].answer {
         .Ok(value) => agent_program.ToolOutput { parts: value.parts() }
@@ -31,9 +32,9 @@ priv fn from_agent(turn: tools.Turn, name: str, args: std.json.Value) -> agent_p
 /// Run an agent's dynamic tools under the very same session policy. Its own tools are held to that policy too, see
 /// [[native_approves]].
 priv layer Bridge(turn: tools.Turn, ctx: tool_core.Context, off: bool): agent_program.HostTools needs { tools.Effects, std.sys.Fs } {
-    fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput {
+    fn run(name: str, args: std.json.Value, in_script: bool) -> agent_program.ToolOutput {
         if off { return agent_program.ToolOutput.failed("Tools disabled.") }
-        from_agent(turn,name,args)
+        from_agent(turn,name,args,in_script)
     }
     fn approves(method: str, params: std.json.Value) -> bool {
         !off && method.len() <= 512 && params.encode().len() <= 2_097_152 && native_approves(ctx,method,params)
@@ -53,7 +54,10 @@ fn attach(turn: tools.Turn, ctx: tool_core.Context, mut request: inference.StepR
         return
     }
     turn.attach(mut request)
-    request.allowed_tools = .Some([d.name.clone() for d in request.tools])
+    let names = [d.name.clone() for d in request.tools]
+    // The catalog leaves our search out where Codex has its own, and Codex only keeps its own if the list has the name.
+    if codex_searches(ctx) { names.push("webSearch") }
+    request.allowed_tools = .Some(names)
     if ctx.can_ask && ctx.provider == protocol.ProviderId.AntigravityAcp.text() { request.options.insert(inference.CAN_ASK_OPTION.clone(),loose.flag(true)) }
     if ctx.policy.restricts() { request.options.insert(inference.OWN_SHELL_OPTION.clone(),loose.flag(true)) }
 }

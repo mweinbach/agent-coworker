@@ -3,7 +3,7 @@
 namespace desktop
 
 @derive(Copy, Eq)
-enum StepKind { Read, Edit, Create, Command, Search, WebSearch, Fetch, Plan, Subagent, WaitAgent, Ask, Other }
+enum StepKind { Read, Edit, Create, Command, Search, WebSearch, Fetch, Plan, Subagent, WaitAgent, Ask, Script, WaitScript, FindTools, Other }
 
 @derive(Copy, Eq)
 /// `Stopped` is a step that its turn ended without: the user stopped it or the app closed.
@@ -74,7 +74,10 @@ fn step_kind(tool: str) -> StepKind {
         "office_to_pdf" => return .Create
         "pdf_text" | "pdf_render" | "pdf_find" | "doc_render" | "sheet_render" | "slides_render" => return .Read
         "read_thread" => return .Other
-        "toolsearch" | "tool_search" | "codemode" | "code_mode" => return .Other
+        "toolsearch" | "tool_search" => return .FindTools
+        "codemode" | "code_mode" | "codeexecution" | "code_execution" => return .Script
+        "codemodewait" | "code_mode_wait" => return .WaitScript
+        "web__run" => return .WebSearch
         _ => {}
     }
     if shows_html(tool) || name.starts_with("native") || name.contains("mcp") { return .Other }
@@ -90,8 +93,6 @@ fn step_kind(tool: str) -> StepKind {
 }
 
 fn shows_html(tool: str) -> bool { protocol.html_render.is_html_render_tool_name(tool) || protocol.html_render.is_html_preview_tool_name(tool) }
-
-fn code_mode(tool: str) -> bool { lower(tool) is "codemode" | "code_mode" }
 
 /// "web_search" and "webSearch" read "Web search" and "Web Search".
 fn tool_title(tool: str) -> str {
@@ -113,12 +114,13 @@ fn tool_title(tool: str) -> str {
     }
     if protocol.html_render.is_html_render_tool_name(tool) { return "Render HTML" }
     if protocol.html_render.is_html_preview_tool_name(tool) { return "Preview HTML" }
-    let from: u64 = if tool.starts_with("tool:") || tool.starts_with("tool.") || tool.starts_with("tool_") { 5 } else { 0 }
+    // `mcp__linear__list_issues` reads "Linear list issues".
+    let from: u64 = if tool.starts_with("mcp__") || tool.starts_with("tool:") || tool.starts_with("tool.") || tool.starts_with("tool_") { 5 } else { 0 }
     let words = ""
     let small = false
     for c in tool[from..].chars() {
         let upper = c >= 'A' && c <= 'Z'
-        if c == '_' || c == '-' { words.push(" "); small = false; continue }
+        if c == '_' || c == '-' { if !words.ends_with(" ") { words.push(" ") }; small = false; continue }
         if upper && small { words.push(" ") }
         std.text.push_char(mut words,c)
         small = c >= 'a' && c <= 'z'
@@ -232,8 +234,6 @@ priv fn shell_words(line: str) -> Vec<str> {
     words
 }
 
-priv fn script_in(input: std.json.Value) -> str { pick(input,["code","source"]) }
-
 priv fn step_object(kind: StepKind, tool: str, input: std.json.Value) -> str {
     match kind {
         .Read | .Create | .Edit => base_name(step_path(input))
@@ -241,7 +241,7 @@ priv fn step_object(kind: StepKind, tool: str, input: std.json.Value) -> str {
             let about = first_line(pick(input,["description"]))
             if about != "" { return about }
             let line = first_line(command_in(input))
-            if line != "" { line } else if script_in(input) != "" { "Code Mode script" } else { "a command" }
+            if line != "" { line } else { "a command" }
         }
         .WebSearch => { let many = queries(input); if many.is_empty() { pick(input,["query","q"]) } else { few(many) } }
         .Fetch => {
@@ -281,7 +281,7 @@ priv fn subject(tool: str, input: std.json.Value) -> str {
         _ => {}
     }
     if shows_html(tool) { return pick(input,["title","path"]) }
-    pick(input,["path","file_path","file","url","query","command","question"])
+    pick(input,["path","file_path","file","url","query","command","question","skillName","pattern","q","title","name"])
 }
 
 fn Step.verb(s: Step) -> str {
@@ -300,6 +300,9 @@ fn Step.verb(s: Step) -> str {
         .Subagent => if done { "Ran subagent" } else { "Running subagent" }
         .WaitAgent => if done { "Waited for subagent" } else { "Waiting for subagent" }
         .Ask => if done { "Asked" } else { "Asking" }
+        .Script => if done || s.state == .Failed { "Ran script" } else { "Running script" }
+        .WaitScript => if done { "Waited for script" } else { "Waiting for script" }
+        .FindTools => if done { "Looked for tools" } else { "Looking for tools" }
         .Other => tool_title(s.tool)
     }
 }
@@ -309,7 +312,8 @@ priv fn attempt(kind: StepKind) -> Option<str> {
     match kind {
         .Read => .Some("read"), .Edit => .Some("edit"), .Create => .Some("create"), .Search => .Some("search"),
         .WebSearch => .Some("search the web"), .Fetch => .Some("fetch"), .Plan => .Some("update plan"), .Ask => .Some("ask"),
-        .WaitAgent => .Some("wait for subagent"), .Subagent => .Some("run subagent"), .Command | .Other => .None,
+        .WaitAgent => .Some("wait for subagent"), .Subagent => .Some("run subagent"),
+        .WaitScript => .Some("wait for script"), .FindTools => .Some("look for tools"), .Command | .Script | .Other => .None,
     }
 }
 
@@ -319,6 +323,7 @@ fn Step.phrase(s: Step) -> str {
         .Read => "Reading file", .Edit => "Editing file", .Create => "Creating file", .Command => "Running command",
         .Search => "Searching", .WebSearch => "Searching the web", .Fetch => "Fetching page", .Plan => "Updating plan",
         .Subagent => "Running subagent", .WaitAgent => "Waiting for subagent", .Ask => "Waiting for your answer",
+        .Script => "Running script", .WaitScript => "Waiting for script", .FindTools => "Looking for tools",
         .Other => "Running ${tool_title(s.tool)}",
     }
 }
@@ -334,7 +339,7 @@ fn Tally.add(mut t: Tally, step: Step) {
         t.failed += 1
         if !t.tried.contains(step.kind) { t.tried.push(step.kind) }
     }
-    let done = step.state == .Done || (step.kind == .Command && step.state == .Failed)
+    let done = step.state == .Done || (step.kind is .Command | .Script && step.state == .Failed)
     let is_file = step.kind is .Read | .Edit | .Create && step.name != ""
     let more: u64 = if is_file && t.files.any({ own => own.0 == step.kind && own.1 == step.name }) { 0 } else { 1 }
     if is_file && more == 1 { t.files.push((step.kind,step.name.clone())) }
@@ -370,6 +375,8 @@ priv fn tried_clause(kind: StepKind, count: u64, name: str) -> str {
         .Search => return if count == 1 { "tried to search files" } else { "tried to search files $count times" }
         .WebSearch => return if count == 1 { "tried to search the web" } else { "tried to search the web $count times" }
         .Plan => return "tried to update plan"
+        .Script => ("run","a script","scripts"), .WaitScript => ("wait for","a script","scripts")
+        .FindTools => return "tried to look for tools"
     }
     if count == 1 { "tried to $what ${if name == "" { one } else { name }}" } else { "tried to $what $count $many" }
 }
@@ -383,6 +390,7 @@ priv fn clause(kind: StepKind, count: u64, past: bool, name: str, files: bool) -
             return if count == 1 { words } else { "$words $count times" }
         }
         .Plan => return if past { "updated plan" } else { "updating plan" }
+        .FindTools => return if past { "looked for tools" } else { "looking for tools" }
         _ => {}
     }
     let (was,is,one,many) = match kind {
@@ -390,7 +398,8 @@ priv fn clause(kind: StepKind, count: u64, past: bool, name: str, files: bool) -
         .Create => ("created","creating","a file","files"), .Command => ("ran","running","a command","commands"),
         .Fetch => ("fetched","fetching","a page","pages"), .Subagent => ("ran","running","a subagent","subagents"),
         .WaitAgent => ("waited for","waiting for","a subagent","subagents"),
-        .Ask => ("asked","asking","a question","questions"), _ => ("used","using","a tool","tools"),
+        .Ask => ("asked","asking","a question","questions"), .Script => ("ran","running","a script","scripts"),
+        .WaitScript => ("waited for","waiting for","a script","scripts"), _ => ("used","using","a tool","tools"),
     }
     let verb = if past { was } else { is }
     if count == 1 { "$verb ${if name == "" { one } else { name }}" } else { "$verb $count $many" }
@@ -410,19 +419,20 @@ fn step_in(data: std.json.Value) -> Step {
     let tool = shorten(pick(data,["tool","toolName","name"]),200)
     let input = first_of(data,["args","arguments","input"])
     let output = first_of(data,["result","output"])
-    let kind = step_kind(tool)
+    let code = script_code(tool,input)
+    let kind = if code != "" || is_code_tool(tool) { script_kind(tool,code) } else { step_kind(tool) }
     let state: StepState = match pick(data,["state","status"]) {
         "pending" | "approval-requested" => .Waiting
         "running" | "inProgress" | "in_progress" | "input-streaming" | "input-available" => .Running
         "failed" | "error" | "output-error" => .Failed
         "declined" | "output-denied" => .Denied
-        _ => .Done
+        _ => if code != "" && script_failed(output) { .Failed } else { .Done }
     }
     let error = pick(data,["error"])
     if error == "" { error = pick(get(data,"error"),["message"]) }
-    if error == "" && state == .Failed { error = output.as_str() ?? pick(output,["error"]) }
+    if error == "" && state == .Failed && code == "" { error = output.as_str() ?? pick(output,["error"]) }
     let step = Step {
-        tool: if tool == "" { "tool" } else { tool.clone() }, kind, state, object: shorten(step_object(kind,tool,input),400),
+        tool: if tool == "" { "tool" } else { tool.clone() }, kind, state, object: shorten(if code == "" { step_object(kind,tool,input) } else { first_line(script_object(kind,code)).clone() },400),
         error: shorten(plain_error(error),8192),
         cut: (get(data,"outputTruncated").as_bool() ?? false) || (get(output,"outputTruncated").as_bool() ?? false),
     }
@@ -583,11 +593,15 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
     let name = lower(step.tool)
     let d = Detail {}
     let error = step.error != ""
+    let code = script_code(step.tool,input)
+    if code != "" || step.kind == .WaitScript {
+        d.show_code("JavaScript","javascript",code)
+        d.output = ends_of(script_output(output),8000)
+    }
     match step.kind {
         .Command => {
             d.command = shorten(command_in(input),RAW_LIMIT)
-            if d.command == "" { d.show_code("JavaScript","javascript",script_in(input)) }
-            d.output = ends_of(text_output(output),8000)
+            if code == "" { d.output = ends_of(text_output(output),8000) }
             let parts: Vec<str> = []
             let exit = first_of(output,["exitCode","exit_code"])
             if !exit.is_null() && !error { parts.push("Exit code ${exit.as_str() ?? exit.encode()}") }
@@ -598,12 +612,11 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
         .Read => d.path = middle(step_path(input),160)
         .Edit | .Create => if is_office_tool(name) && step.state == .Done { d.fact("Changes",if name.starts_with("slides_") { slide_changes(input) } else { office_report(text_output(output)) }) }
         _ => {
-            if code_mode(step.tool) { d.show_code("JavaScript","javascript",script_in(input)) }
-            else if shows_html(step.tool) { d.show_code("HTML","html",pick(input,["html"])) }
+            if shows_html(step.tool) { d.show_code("HTML","html",pick(input,["html"])) }
         }
     }
     if !(step.kind is .Command | .Read | .Edit | .Create) { d.call_facts(name,input) }
-    if !error && step.kind != .Command { d.result_facts(name,output,step.state == .Done) }
+    if !error && code == "" && !(step.kind is .Command | .WaitScript) { d.result_facts(name,output,step.state == .Done) }
     d.read_patch(patch_text(.Null,input,output),step,input)
     d.raw = pretty(args,result,step.error)
     d
@@ -680,7 +693,7 @@ fn middle(path: str, most: u64) -> str {
     "${path[..path.floor_char_boundary(half)]}…${path[from..]}"
 }
 
-priv fn text_output(output: std.json.Value) -> str {
+fn text_output(output: std.json.Value) -> str {
     if output.as_str() is .Some(text) { return text }
     let out = pick(output,["stdout","output","aggregatedOutput"])
     let err = pick(output,["stderr"])

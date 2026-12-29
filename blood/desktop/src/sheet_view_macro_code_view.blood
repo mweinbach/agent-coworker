@@ -190,7 +190,7 @@ priv fn code_footer(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
                 let label = match what { .Module => "Name of the new module", .Class => "Name of the new class", .Rename => "New name" }
                 caption(mut v,"question",label,p.text,14.0,0,false)
                 v.col("name",ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug }) { mut v =>
-                    filled_field(mut v,p,label,label,c.name,true) { move change => .Macro(.Coder(.NameText(move change))) }
+                    filled_field(mut v,p,label,label,c.name,.Framed) { move change => .Macro(.Coder(.NameText(move change))) }
                     v.on_key(.Enter,ui.Mods {},code_msg(.GiveName))
                 }
                 dialog_button(mut v,p,"no-name","Cancel",.Soft,true,code_msg(.StopAsking))

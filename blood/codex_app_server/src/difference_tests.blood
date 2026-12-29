@@ -19,6 +19,24 @@ priv fn call_of(tool: str, turn: str) -> std.json.Value {
     loose.object([("threadId", loose.text("thread")), ("turnId", loose.text(turn)), ("tool", loose.text(tool)), ("arguments", loose.object([]))])
 }
 
+test "a call from a script is known by its id" {
+    let plan = Plan.of(asking(.None), SETUP)
+    for (id, wanted) in [("exec-6e58f799", true), ("call_1", false)] {
+        let call = config_core.object_of(call_of("find", "turn")) ?? Map.new()
+        call.insert("callId", loose.text(id))
+        assert plan.ask("thread", "turn", "item/tool/call", config_core.object_value(call)) is .Run { in_script, .. } && in_script == wanted
+    }
+}
+
+test "scripts learn how to show pictures when a tool gives some" {
+    let request = asking(.None)
+    assert !Plan.of(request, SETUP).new_thread().encode().contains("data:image/")
+    request.tools.push(inference.ToolDefinition { name: "pdf_render", description: "Draws.", parameters: .Null })
+    let thread = Plan.of(request, SETUP).new_thread()
+    assert (loose.string_at(thread, "developerInstructions") ?? "").contains(ABOUT_PICTURES)
+    assert (loose.string_at(loose.items_of(at(thread, "dynamicTools"))[1], "description") ?? "") == "Draws. ${PICTURES_IN_SCRIPT}"
+}
+
 test "only tools of the turn run, and only for this turn" {
     // Without a list of allowed tools.
     let plan = Plan.of(asking(.None), SETUP)
@@ -90,4 +108,77 @@ test "each server in Codex's own settings is turned off by its name" {
     for none in ["{}", "{\"config\":{\"mcp_servers\":null}}", "[]"] {
         assert plan.without_servers(std.json.Value.parse(none)?).config.encode() == "{\"a\":true,\"mcp_servers\":{}}"
     }
+}
+
+/// A turn that may use the network or not, with these tools and these options of Codex.
+priv fn searching(allowed: Vec<str>, options: str, network: bool) -> std.json.Value fails { std.json.Bad } {
+    let request = asking(.Some(allowed.clone()))
+    if allowed.contains("ours") { request.tools.push(inference.ToolDefinition { name: "webSearch", description: "", parameters: .Null }) }
+    request.options.insert(ID.clone(), std.json.Value.parse(options)?)
+    Plan.of(request, Setup { cwd: "/w", rights: .Some(Rights { reach: .WorkspaceWrite, network }) }).new_thread()
+}
+
+test "the instructions promise a web search only if the turn has it" {
+    for (options, network, mode, searches) in [
+        ("{}", true, "", true), (r#"{"webSearchMode":"live"}"#, true, "live", true), (r#"{"webSearchMode":"disabled"}"#, true, "disabled", false),
+        (r#"{"webSearchMode":"live"}"#, false, "disabled", false),
+    ] {
+        let sent = searching(["find", "webSearch"], options, network)?
+        let said = loose.string_at(sent, "developerInstructions") ?? ""
+        assert (loose.string_at(at(sent, "config"), "web_search") ?? "") == mode
+        assert said.contains("native web search/fetch") == searches && said.contains(SEARCH_IS_OFF) != searches
+    }
+    let without = searching(["find"], "{}", true)?
+    assert at(at(without, "config"), "web_search") == loose.text("disabled")
+    assert (loose.string_at(without, "developerInstructions") ?? "").contains(SEARCH_IS_OFF)
+    let ours = loose.string_at(searching(["ours", "webSearch"], r#"{"webSearchMode":"disabled"}"#, true)?, "developerInstructions") ?? ""
+    assert ours.contains(SEARCH_IS_OURS) && !ours.contains(SEARCH_IS_OFF)
+}
+
+test "a turn has nothing that the user set up for Codex itself" {
+    let config = at(Plan.of(asking(.None), SETUP).new_thread(), "config")
+    assert at(at(config, "features"), "memories") == loose.flag(false) && at(config, "project_doc_max_bytes").as_u64() == .Some(0)
+    assert at(config, "memories").encode() == r#"{"use_memories":false,"generate_memories":false}"#
+    assert at(config, "skills").encode() == r#"{"include_instructions":false}"#
+}
+
+test "child agents are off in each Codex that knows the setting" {
+    let plan = Plan.of(asking(.None), SETUP)
+    for (said, is_known) in [
+        ("agent-coworker/0.180.0 (Mac OS 26.1.0; arm64) unknown (agent-coworker; 1.2.3)", true), ("agent-coworker/0.145.0 (x)", true), ("agent-coworker/1.0.0", true),
+        ("agent-coworker/0.146.0-alpha.2 (x)", true), ("agent-coworker/0.145.0-alpha.2 (x)", false), ("agent-coworker/0.144.9 (x)", false), ("agent-coworker", false), ("a/b.c.d", false),
+        ("", false),
+    ] {
+        let config = plan.without_agents(loose.object([("userAgent", loose.text(said))])).config
+        assert at(config, "agents").encode() == (if is_known { r#"{"enabled":false}"# } else { "null" })
+        assert at(config, "features") == at(plan.config, "features")
+    }
+    assert plan.without_agents(.Null).config == plan.config
+}
+
+/// The names that show after scripts began, one tool ran and the scripts ended.
+priv fn shown_by(codes: [str], ran: str) -> Vec<str> {
+    let scripts = Scripts {}
+    let out: Vec<inference.StreamEvent> = []
+    for i in 0..codes.len() { scripts.add(loose.object([("type", loose.text("custom_tool_call")), ("call_id", loose.text("e$i")), ("name", loose.text("exec")), ("input", loose.text(codes[i]))]), mut out) }
+    if ran == "command" { scripts.saw_command() } else if ran != "" {
+        assert !scripts.takes_tool(loose.object([("id", loose.text("d")), ("type", loose.text("dynamicToolCall")), ("tool", loose.text(ran))]), false)
+    }
+    for i in 0..codes.len() { scripts.add(loose.object([("type", loose.text("custom_tool_call_output")), ("call_id", loose.text("e$i")), ("output", loose.text("ok"))]), mut out) }
+    let names: Vec<str> = []
+    for e in out { if e is .ToolCallStart { name, .. } { names.push(name.clone()) } }
+    names
+}
+
+priv const KEPT: str = "const run = eval(load('cmd')); text(await run('ls'))"
+
+test "a script that runs kept code shows only if nothing of it does" {
+    assert shown_by([KEPT], "command").is_empty() && shown_by([KEPT], "find").is_empty()
+    assert shown_by([KEPT], "") == ["codeExecution"]
+    // Nobody can say which one it was.
+    assert shown_by([KEPT, KEPT], "command").len() == 2 && shown_by([KEPT, KEPT], "find").len() == 2
+    assert shown_by(["${KEPT}; await tools.list_mcp_resources({})"], "command") == ["codeExecution"]
+    // Without kept code all is as before.
+    assert shown_by(["text('hi')"], "command") == ["codeExecution"]
+    assert shown_by(["await tools.exec_command({cmd: 'ls'})"], "command").is_empty()
 }

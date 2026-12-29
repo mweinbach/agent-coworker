@@ -143,7 +143,7 @@ priv fn drop_bench(move b: std.sync.Shared<std.sync.Mutex<SkillBench>>) { std.sy
 /// Codex and Claude Code run every step themselves, and come here for the tools. Nothing of their own is approved.
 priv layer SkillHost(ctx: tool_core.Context, task: SkillTask, bench: std.sync.Shared<std.sync.Mutex<SkillBench>>): agent_program.HostTools
     needs { tools.Effects, std.sys.Fs } {
-    fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput { bench_run(ctx,task,bench,name,args) }
+    fn run(name: str, args: std.json.Value, _in_script: bool) -> agent_program.ToolOutput { bench_run(ctx,task,bench,name,args) }
     fn approves(_method: str, _params: std.json.Value) -> bool { false }
     fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { loose.object([]) }
 }

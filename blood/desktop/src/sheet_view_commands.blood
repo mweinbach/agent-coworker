@@ -99,7 +99,7 @@ fn SheetView.set_op(v: SheetView, area: sheet_model.Area, values: Vec<Vec<str>>)
 
 /// Changes the look of the selected cells. `look` has the members of the operation.
 fn State.sheet_format(mut s: State, look: str) needs { drawing_fonts.FontFiles } {
-    if s.sheet.text_file || !s.sheet_commit() { return }
+    if s.sheet.text_file || s.sheet.cleared || !s.sheet_commit() { return }
     let op = sheet_op("format").text("range",s.sheet.place(s.sheet.area()))
     op.body.push(",$look")
     let _ = s.sheet_change(op.done())
@@ -236,6 +236,7 @@ fn SheetView.cells_text(v: SheetView, area: sheet_model.Area) -> Option<str> {
 
 fn SheetView.copy_cells(mut v: SheetView, cut: bool) {
     if v.drawing.is_some() { v.copy_drawing(cut); return }
+    if v.cleared { return }
     let area = v.area()
     let .Some(text) = v.cells_text(area) else { v.notice = "That is too much to copy at once. Choose fewer cells."; return }
     v.clipboard = .Some(text.clone())
@@ -300,7 +301,7 @@ fn State.paste_cells(mut s: State, text: str, plain: bool) needs { drawing_fonts
     if s.sheet.read_only { return }
     if !(s.sheet.entry is .None) { let _ = s.sheet.field.paste(text); s.sheet.typed(); return }
     if s.paste_drawing(text) { return }
-    if s.sheet.drawing.is_some() { return }
+    if !s.sheet.has_cells() { return }
     let area = s.sheet.area()
     let own = if s.sheet.copied is .Some(c) { c.path == s.sheet.path && c.text == text.replace("\r\n","\n") && s.sheet.book().sheet_index(c.sheet).is_some() } else { false }
     if !own {
@@ -576,8 +577,9 @@ fn SheetView.table_here(v: SheetView) -> Option<str> {
 fn State.ask_about_cells(mut s: State) needs { drawing_fonts.FontFiles } {
     let v = s.sheet
     let area = v.area()
-    let context = "In \"${host_path.relative_link(s.root,v.path)}\", look at ${v.place(area)}:\n"
-    if v.cells_text(area) is .Some(text) {
+    let file = "In \"${host_path.relative_link(s.root,v.path)}\", look at"
+    let context = if v.cleared { "$file the sheet ${quoted(v.page().name)}.\n" } else { "$file ${v.place(area)}:\n" }
+    if v.cleared {} else if v.cells_text(area) is .Some(text) {
         if text.len() > MAX_ASKED { context.push(text[..text.floor_char_boundary(MAX_ASKED)]); context.push("\n[The rest of the selection is left out.]") }
         else { context.push(text) }
     } else { context.push("[The selection is too large to include.]") }
@@ -672,7 +674,7 @@ fn State.end_rename(mut s: State, keep: bool) needs { drawing_fonts.FontFiles } 
 priv fn State.add_sheet(mut s: State) needs { drawing_fonts.FontFiles } {
     let n = s.sheet.book().sheets.len()+1
     while s.sheet.book().sheet_index("Sheet$n").is_some() { n += 1 }
-    if s.sheet_change(sheet_op("add_sheet").text("name","Sheet$n").number("position",(s.sheet.sheet+2).to_f64()).done()) { s.turn_to_sheet(s.sheet.sheet+1) }
+    if s.sheet_change(sheet_op("add_sheet").text("name","Sheet$n").number("position",(s.sheet.sheet+2).to_f64()).done()) { s.turn_to_sheet(s.sheet.sheet+1); s.sheet.choose(CellSpot {},CellSpot {}) }
 }
 
 /// Finds the cells that have a text. `jump` goes to the first one after the selected cell.
@@ -719,7 +721,7 @@ fn SheetView.next_hit(mut v: SheetView, back: bool) {
     let n = v.find.hits.len()
     if n == 0 { return }
     // The first press goes to the match at the selection, later ones move on.
-    if v.find.hits[v.find.at] == v.picked.at { v.find.at = if back { (v.find.at+n-1)%n } else { (v.find.at+1)%n } }
+    if !v.cleared && v.find.hits[v.find.at] == v.picked.at { v.find.at = if back { (v.find.at+n-1)%n } else { (v.find.at+1)%n } }
     v.show_hit()
 }
 
@@ -759,6 +761,7 @@ fn SheetView.sum_up(mut v: SheetView) {
     if v.facts == v.stamp { return }
     v.facts = v.stamp
     v.totals = ""
+    if v.cleared { return }
     let area = v.area()
     let used = v.page().used_area() ?? return
     if area.cells() == 1 { return }

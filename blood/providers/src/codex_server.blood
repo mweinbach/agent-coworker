@@ -146,6 +146,8 @@ pub shareable service CodexServers {
 pub shareable service CodexPool {
     /// Puts `next` in the place of the one that waits for `chat`, and returns that.
     fn swap(chat: str, move next: Option<CodexServer>) -> Option<CodexServer>;
+    /// Keeps `s` for `chat` only if [[CodexPool.era]] is still `since`, closing it otherwise along with any replaced server.
+    fn give_if_era(chat: str, since: u64, move s: CodexServer);
     /// How often [[CodexPool.end_all]] was called. A server from before that has the old login.
     fn era() -> u64;
     /// Closes all. See [[CodexServers.end_idle]].
@@ -157,31 +159,49 @@ priv const MOST_IDLE: u64 = 4
 
 priv linear struct IdleCodex { chat: str, server: CodexServer }
 
-pub layer KeptCodexServers: CodexPool needs { std.sys.Clock, std.sys.Process } {
-    let idle: std.sync.Mutex<Vec<IdleCodex>> = std.sync.Mutex.new(Vec.new_linear<IdleCodex>())
-    let ends: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
-    defer close_pool(move idle)
+priv linear struct PoolState {
+    idle: Vec<IdleCodex>,
+    ends: u64 = 0,
+}
 
-    fn era() -> u64 { ends.with { mut n => n } }
+pub layer KeptCodexServers: CodexPool needs { std.sys.Clock, std.sys.Process } {
+    let state: std.sync.Mutex<PoolState> = std.sync.Mutex.new(PoolState { idle: Vec.new_linear<IdleCodex>() })
+    defer close_pool(move state)
+
+    fn era() -> u64 { state.with { mut p => p.ends } }
 
     fn swap(chat: str, move next: Option<CodexServer>) -> Option<CodexServer> {
-        let (old, extra) = idle.with { mut all =>
-            let old = take_idle(mut all, position(all, chat))
-            let extra = if next.is_some() && all.len() >= MOST_IDLE { take_idle(mut all, .Some(0)) } else { Option.None<CodexServer> }
-            match move next {
-                .Some(server) => all.push(IdleCodex { chat: chat.clone(), server })
-                .None => {}
-            }
-            (old, extra)
-        }
+        let (old, extra) = state.with { mut p => swap_locked(mut p.idle, chat, move next) }
         close_any(move extra)
         old
     }
 
-    fn end_all() {
-        ends.with { mut n => n += 1 }
-        close_idle(idle.with { mut all => std.mem.replace(mut all, Vec.new_linear<IdleCodex>()) })
+    fn give_if_era(chat: str, since: u64, move s: CodexServer) {
+        let (old, extra) = state.with { mut p =>
+            let next: Option<CodexServer> = .Some(s)
+            if p.ends != since { (next, Option.None<CodexServer>) } else { swap_locked(mut p.idle, chat, move next) }
+        }
+        close_any(move old)
+        close_any(move extra)
     }
+
+    fn end_all() {
+        let gone = state.with { mut p =>
+            p.ends += 1
+            std.mem.replace(mut p.idle, Vec.new_linear<IdleCodex>())
+        }
+        close_idle(gone)
+    }
+}
+
+priv fn swap_locked(mut all: Vec<IdleCodex>, chat: str, move next: Option<CodexServer>) -> (Option<CodexServer>, Option<CodexServer>) {
+    let old = take_idle(mut all, position(all, chat))
+    let extra = if next.is_some() && all.len() >= MOST_IDLE { take_idle(mut all, .Some(0)) } else { Option.None<CodexServer> }
+    match move next {
+        .Some(server) => all.push(IdleCodex { chat: chat.clone(), server })
+        .None => {}
+    }
+    (old, extra)
 }
 
 priv fn position(all: Vec<IdleCodex>, chat: str) -> Option<u64> {
@@ -207,7 +227,10 @@ priv fn close_idle(move all: Vec<IdleCodex>) needs { std.sys.Clock, std.sys.Proc
     }
 }
 
-priv fn close_pool(move idle: std.sync.Mutex<Vec<IdleCodex>>) needs { std.sys.Clock, std.sys.Process } { close_idle(std.sync.Mutex.into_inner(move idle)) }
+priv fn close_pool(move state: std.sync.Mutex<PoolState>) needs { std.sys.Clock, std.sys.Process } {
+    let PoolState { idle, .. } = std.sync.Mutex.into_inner(move state)
+    close_idle(idle)
+}
 
 /// The app server of one chat, out of the pool. `since` is the [[CodexPool.era]] when the turn begins.
 pub layer ChatCodex(chat: str, since: u64): CodexServers needs { CodexPool, std.sys.Clock, std.sys.Process } {
@@ -221,7 +244,7 @@ pub layer ChatCodex(chat: str, since: u64): CodexServers needs { CodexPool, std.
         }
     }
 
-    fn give(move s: CodexServer) { if CodexPool.era() == since { close_any(CodexPool.swap(chat, .Some(s))) } else { s.close() } }
+    fn give(move s: CodexServer) { CodexPool.give_if_era(chat, since, move s) }
 
     fn end_idle() { close_any(CodexPool.swap(chat, .None)) }
 }

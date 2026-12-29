@@ -617,6 +617,15 @@ test "only so many app servers wait, and none that started before a new login" {
             assert [line.clone() for line in d.log() if line == "end"].len() == 5
             provide { ChatCodex("late", before) } { assert turn_with(codex, asking([user("Hi")]), [], 0).error() == "" }
             assert [line.clone() for line in d.log() if line == "end"].len() == 6
+            let stale = CodexServer.start(codex)?
+            let stale_era = CodexPool.era()
+            CodexPool.end_all()
+            CodexPool.give_if_era("stale", stale_era, move stale)
+            match CodexPool.swap("stale", .None) {
+                .Some(one) => { one.close(); assert false }
+                .None => {}
+            }
+            assert [line.clone() for line in d.log() if line == "end"].len() == 7
         }
     }
 }

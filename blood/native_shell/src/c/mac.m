@@ -102,6 +102,24 @@ static void take_drops(NSWindow *win) {
     [win registerForDraggedTypes:@[ NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF ]];
 }
 
+static BOOL g_leaving;
+static __weak NSWindow *g_leaving_window;
+static id g_exit_watch;
+static void (*g_fail_exit)(id, SEL, NSWindow *);
+
+static void stop_leaving(void) {
+    id watch = g_exit_watch;
+    g_leaving = NO;
+    g_leaving_window = nil;
+    g_exit_watch = nil;
+    if (watch) [NSNotificationCenter.defaultCenter removeObserver:watch];
+}
+
+static void failed_exit_full_screen(id self, SEL _cmd, NSWindow *win) {
+    if (win && win == g_leaving_window) stop_leaving();
+    if (g_fail_exit) g_fail_exit(self, _cmd, win);
+}
+
 // `ui` gives closing a window and quitting the app the same message. An app of macOS lives on without its window, so
 // closing window 0 comes as an event of its own, and what reaches `ui` is only a wish to quit.
 static BOOL should_close(id self, SEL _cmd, NSWindow *win) {
@@ -111,13 +129,12 @@ static BOOL should_close(id self, SEL _cmd, NSWindow *win) {
         return NO;
     }
     // Hiding a window that fills the screen would leave its empty space behind, so it gets small first.
-    static BOOL leaving;
-    if (leaving) return NO;
-    leaving = YES;
-    __block id watch = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *note) {
-        leaving = NO;
-        [NSNotificationCenter.defaultCenter removeObserver:watch];
-        watch = nil;
+    if (g_leaving && g_leaving_window == win) return NO;
+    stop_leaving();
+    g_leaving = YES;
+    g_leaving_window = win;
+    g_exit_watch = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *note) {
+        stop_leaving();
         cowork_push(&g_queue, "close", number_of(note.object), "", 0);
     }];
     [win toggleFullScreen:nil];
@@ -147,7 +164,19 @@ static void answer(id object, SEL message, IMP with, const char *name) {
 }
 
 static void keep_app_open(NSWindow *win) {
-    answer(win.delegate, @selector(windowShouldClose:), (IMP)should_close, "CoworkWindowDelegate");
+    id delegate = win.delegate;
+    SEL fail_exit = @selector(windowDidFailToExitFullScreen:);
+    if (delegate) {
+        Class base = object_getClass(delegate);
+        if (strcmp(class_getName(base), "CoworkWindowDelegate") != 0 && !g_fail_exit && class_getInstanceMethod(base, fail_exit)) {
+            g_fail_exit = (void (*)(id, SEL, NSWindow *))[delegate methodForSelector:fail_exit];
+        }
+        answer(delegate, @selector(windowShouldClose:), (IMP)should_close, "CoworkWindowDelegate");
+        Class made = object_getClass(delegate);
+        if (!strcmp(class_getName(made), "CoworkWindowDelegate")) {
+            class_addMethod(made, fail_exit, (IMP)failed_exit_full_screen, "v@:@");
+        }
+    }
     SEL reopen = @selector(applicationShouldHandleReopen:hasVisibleWindows:);
     id app = NSApp.delegate;
     if (!g_reopen && [app respondsToSelector:reopen]) {
@@ -326,7 +355,11 @@ uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title
 
 void cowork_shell_forget(uint64_t window) {
     cowork_pages_forget(window);
-    if (window < COWORK_WINDOWS) { g_windows[window] = nil; g_buttons[window] = (CoworkButtons){ 0 }; }
+    if (window < COWORK_WINDOWS) {
+        if (window == 0 || (g_windows[window] && g_windows[window] == g_leaving_window)) stop_leaving();
+        g_windows[window] = nil;
+        g_buttons[window] = (CoworkButtons){ 0 };
+    }
 }
 
 // AppKit counts up from the bottom of the main screen.

@@ -556,6 +556,7 @@ fn Calc.apply(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: E
     let own = e.deeper()?
     own.variables = c.lambdas[at].variables
     own.origin = .None
+    errdefer { let _ = c.release(mark, lambdas, .Missing) }
     for i in 0..c.lambdas[at].params.len() {
         let name = c.lambdas[at].params[i]
         if i >= args.len() && !c.lambdas[at].optional[i] { fail .Error(.Value) }

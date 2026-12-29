@@ -358,7 +358,7 @@ fn Calc.distributions_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> s
                 return number(if first == 2.0 { 1.0 } else { 0.0 })
             }
             let all = first * x + second
-            number(binomial_part(first / 2.0, (first + second) / 2.0, first * x / all, second / all) * first * second / (2.0 * (first + second) * x) * (second / all) * (all / second))
+            number(binomial_part(first / 2.0, (first + second) / 2.0, first * x / all, second / all) * first * second / (2.0 * (first + second) * x))
         }
         .FInv | .FInvRt | .Finv => {
             let share = share_at(v, 0)?

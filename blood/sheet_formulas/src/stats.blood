@@ -34,7 +34,7 @@ fn Calc.stats_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_mod
             let alpha = to_number(v[0])?
             let deviation = to_number(v[1])?
             let size = to_number(v[2])?
-            if deviation <= 0.0 || size < 1.0 { fail .Error(.Num) }
+            if alpha <= 0.0 || alpha >= 1.0 || deviation <= 0.0 || size < 1.0 { fail .Error(.Num) }
             number(normal_quantile(1.0 - alpha / 2.0)? * deviation / std.f64.sqrt(std.f64.trunc(size)))
         }
         .ExponDist | .Expondist => {

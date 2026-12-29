@@ -25,7 +25,18 @@ test "roman numerals in shorter forms" {
     check_all([
         ("ROMAN(499,0)", "\"CDXCIX\""), ("ROMAN(499,1)", "\"LDVLIV\""), ("ROMAN(499,2)", "\"XDIX\""), ("ROMAN(499,3)", "\"VDIV\""), ("ROMAN(499,4)", "\"ID\"")
         ("ROMAN(499,TRUE)", "\"CDXCIX\""), ("ROMAN(499,FALSE)", "\"ID\""), ("ROMAN(499,5)", "#VALUE!"), ("ROMAN(2013)", "\"MMXIII\""), ("ROMAN(0)", "\"\""), ("ROMAN(3999)", "\"MMMCMXCIX\"")
+        ("ARABIC(\"CDXCIX\")", "499"), ("ARABIC(\"LDVLIV\")", "499"), ("ARABIC(\"XDIX\")", "499"), ("ARABIC(\"VDIV\")", "499"), ("ARABIC(\"ID\")", "499"), ("ARABIC(\"IM\")", "999"), ("ARABIC(\"-id\")", "-499")
     ])?
+}
+
+test "failing lambdas release bound variables and held cells" {
+    let book = sales()
+    let calculator = Calculator.new(1_000_000, SOME_TIME)
+    let key = Key.new(0, 0, 0)
+    assert calculator.answer(book, key, "SCAN(SEQUENCE(10),SEQUENCE(3),LAMBDA(acc,x,extra,1))") is .Some(.Values(array)) && array.data.len() == 3 && array.data[0] == .Error(.Value)
+    assert calculator.calc.held == 0 && calculator.calc.variables.is_empty() && calculator.calc.lambdas.len() == 1
+    assert calculator.answer(book, key, "MAP(SEQUENCE(3),LAMBDA(x,LET(f,LAMBDA(z,z+1),y,SEQUENCE(10),1/0)))") is .Some(.Values(other)) && other.data.len() == 3 && other.data[0] == .Error(.Div0)
+    assert calculator.calc.held == 0 && calculator.calc.variables.is_empty() && calculator.calc.lambdas.len() == 1
 }
 
 test "what CELL says about a format" {

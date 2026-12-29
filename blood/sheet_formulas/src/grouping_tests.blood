@@ -56,6 +56,7 @@ test "groups of rows" {
         ("GROUPBY(A2:B7,D2:D7,SUM,0,0,-3)", "2018,accessory,100;2018,Bike,30;2018,Clothing,2;2017,Bike,30;2017,Clothing,1")
         ("GROUPBY(A2:B7,D2:D7,SUM,0,0,-3,,1)", "2018,accessory,100;2017,Bike,30;2018,Bike,30;2018,Clothing,2;2017,Clothing,1")
         ("GROUPBY(A2:B7,D2:D7,SUM,0,2,1,,1)", "#VALUE!"), ("GROUPBY(B2:B7,D2:D7,SUM,0,2)", "#VALUE!"), ("GROUPBY(B2:B6,D2:D7,SUM)", "#VALUE!")
+        ("GROUPBY(A2:B7,D2:D7,SUM,0,-1E300,,,1)", "#VALUE!"), ("GROUPBY(A2:B7,D2:D7,SUM,0,0,-1E300)", "#VALUE!")
         ("GROUPBY(B1:B7,D1:D7,SUM,,,,A1:A7=2017)", "Bike,30;Clothing,1;Total,31"), ("GROUPBY(B2:B7,D2:D7,SUM,,,,A2:A7=1)", "#CALC!")
         ("GROUPBY(B2:B7,D2:E7,SUM,,0)", "accessory,100,6;Bike,60,6;Clothing,3,9")
         ("GROUPBY(B2:B7,D2:D7,HSTACK(SUM,AVERAGE,LAMBDA(x,ROWS(x))))", ",SUM,AVERAGE,CUSTOM;accessory,100,100,1;Bike,60,20,3;Clothing,3,1.5,2;Total,163,27.166666667,6")

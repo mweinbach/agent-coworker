@@ -97,7 +97,7 @@ pub fn Shift.position(s: Shift, index: u32) -> Option<u32> {
 pub fn Shift.origin(s: Shift, index: u32) -> u32 {
     if index < s.at { return index }
     if s.delete { return std.num.min(index.to_u64() + s.count.to_u64(), s.limit().to_u64() - 1).to_u32() }
-    if index > s.count { index - s.count } else { 0 }
+    if index - s.at >= s.count { index - s.count } else { s.at }
 }
 
 /// The first and last row or column of an area.
@@ -112,11 +112,12 @@ pub fn Shift.span(s: Shift, span: Span) -> Option<Span> {
         let new = s.position(first) ?? return .None
         return .Some(Span { first: new, last: s.position(last) ?? s.limit() - 1 })
     }
-    let end = std.num.min(s.at.to_u64() + s.count.to_u64(), std.u32.MAX.to_u64()).to_u32()
-    let new_first = if first < s.at { first } else { std.num.max(first, end) - s.count }
+    let end = s.at.to_u64() + s.count.to_u64()
+    if first.to_u64() >= s.at.to_u64() && last.to_u64() < end { return .None }
+    let new_first = if first < s.at { first } else { (std.num.max(first.to_u64(), end) - s.count.to_u64()).to_u32() }
     let new_last = last
     if last >= s.at {
-        if last < end {
+        if last.to_u64() < end {
             if s.at == 0 { return .None }
             new_last = s.at - 1
         } else {

@@ -25,11 +25,13 @@ const RUST_FUNCTIONS: u64 = 305
 const ROUGH: [str; 5] = ["ACOT(", "BINOM.DIST(", "PDURATION(", "POISSON.DIST(", "SIN("]
 
 /// Where Rust is wrong, see "Different from Rust on purpose".
-const WRONG_IN_RUST: [str; 13] = [
+/// Also: BB0191 (CONFIDENCE / CONFIDENCE.NORM require 0 < alpha < 1) and BB0194 (NUMBERVALUE rejects `.` when neither separator is `.`).
+const WRONG_IN_RUST: [str; 17] = [
     "NETWORKDAYS.INTL(0,60,\"1111111\")", "NETWORKDAYS.INTL(45292,60,\"1111111\")", "TIMEVALUE(\"24:00\")"
     "TEXTAFTER(\"straße ΣΑΣ\",{\"a\",TRUE;#N/A,0},0,0)", "TEXTAFTER(\"\",{1,2;3,4},5,TRUE)", "TEXTAFTER(\"O'Neil mc-donald 2nd\",Z90:Z95,-2)"
     "TEXTAFTER(\"O'Neil mc-donald 2nd\",{1;2})", "TEXTBEFORE(\"\",Z90:Z95,1.9,1,TRUE,\"North\")", "TEXTBEFORE(\"\",{1,2,3})", "TEXTBEFORE(G3,A1:D6)"
     "VLOOKUP(A2,A1:C6,3,H2)", "MAP(B2:B6,LAMBDA(a,b,a-b))", "SWITCH(2.5,SEQUENCE(2,3),3.25,-3.7,1)"
+    "CONFIDENCE(1,4,4)", "CONFIDENCE(SEQUENCE(2,3),12,2)", "CONFIDENCE.NORM(TRUE,10,5)", "NUMBERVALUE(A1:D6,\",\")"
 ]
 
 /// What Rust leaves as it was, but not Blood.

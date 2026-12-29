@@ -59,7 +59,7 @@ fn Calc.text_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet
             let count = whole_at(v, 1, 0.0)?
             if count < 0 { fail .Error(.Value) }
             if text.is_empty() { return .Text("") }
-            if count.to_u64() > sheet_model.MAX_CELL_CHARS / text.len() { fail .Error(.Value) }
+            if count.to_u64() > sheet_model.MAX_CELL_CHARS / units(text) { fail .Error(.Value) }
             .Text(std.text.repeat(text, count.to_u64()))
         }
         .Concatenate => {
@@ -84,7 +84,7 @@ fn Calc.text_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet
         .Find => {
             let wanted = to_text(v[0])?
             let text = to_text(v[1])?
-            let from = place_of_character(text, start_at(v, text)?)
+            let from = place_of_unit(text, start_at(v, text)?)
             let at = text.find_from(wanted, from) catch { NotFound { .. } => fail .Error(.Value) }
             number(units(text[0..at]).to_f64() + 1.0)
         }
@@ -93,8 +93,14 @@ fn Calc.text_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet
             let text = to_text(v[1])?
             let start = start_at(v, text)?
             let letters = small_letters(text)
+            let from: u64 = 0
+            let seen: u64 = 0
+            while seen < start && from < letters.len() {
+                seen += if letters[from] > 0xFFFF { 2 } else { 1 }
+                from += 1
+            }
             c.spend(letters.len() * pattern.parts.len() / 1024)?
-            let at = pattern.find(letters, start) ?? fail .Error(.Value)
+            let at = pattern.find(letters, from) ?? fail .Error(.Value)
             let place: f64 = 1.0
             for i in 0..at { place = place + (if letters[i] > 0xFFFF { 2.0 } else { 1.0 }) }
             number(place)
@@ -253,18 +259,23 @@ fn first_letter(text: str) -> u32 fails { Stop } {
     std.text.decode_char(text, 0).c
 }
 
-/// Where FIND and SEARCH start, in characters from zero.
+/// Where FIND and SEARCH start, in UTF-16 units from zero.
 fn start_at(v: [sheet_model.Value], text: str) -> u64 fails { Stop } {
     let start = whole_at(v, 2, 1.0)?
-    if start < 1 || start.to_u64() > std.text.char_count(text) + 1 { fail .Error(.Value) }
+    if start < 1 || start.to_u64() > units(text) + 1 { fail .Error(.Value) }
     (start - 1).to_u64()
 }
 
-/// The byte where a character starts.
-fn place_of_character(text: str, count: u64) -> u64 {
+/// The byte where a UTF-16 position starts, moving past a split surrogate pair.
+fn place_of_unit(text: str, count: u64) -> u64 {
     if std.text.is_ascii(text) { return std.num.min(count, text.len()) }
     let at: u64 = 0
-    for _ in 0..count { if at < text.len() { at += std.text.decode_char(text, at).len } }
+    let seen: u64 = 0
+    while seen < count && at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        at += decoded.len
+        seen += if decoded.c > 0xFFFF { 2 } else { 1 }
+    }
     at
 }
 
@@ -304,7 +315,7 @@ fn number_value(v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
     let plain = ""
     for c in text.chars() {
         if c == group || std.text.is_whitespace(std.text.Char(c)) { continue }
-        if c == point { plain.push(".") } else { plain.push_scalar(c) }
+        if c == point { plain.push(".") } else if c == 46 { fail .Error(.Value) } else { plain.push_scalar(c) }
     }
     if plain.is_empty() { return .Number(0.0) }
     number(text_to_number(plain) ?? fail .Error(.Value))

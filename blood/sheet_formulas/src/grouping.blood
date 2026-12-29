@@ -109,7 +109,7 @@ fn Calc.grouping_calls(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workb
         let relation = c.number_of(book, e, args, 7, 0.0)?
         if relation != 0.0 && relation != 1.0 { fail .Error(.Value) }
         row_groups.is_flat = relation == 1.0
-        if row_groups.is_flat && row_groups.depth.abs() > 1 { fail .Error(.Value) }
+        if row_groups.is_flat && row_groups.depth.unsigned_abs() > 1 { fail .Error(.Value) }
     }
     let m = Measures { values, functions, names, is_stacked, rows }
     if has_rows { c.make_groups(mut s, book, e, mut row_groups, m)? } else { all_in_one(mut row_groups, m) }
@@ -156,8 +156,8 @@ fn Calc.sort_numbers(mut c: Calc, book: sheet_model.Workbook, args: [Operand], a
 fn Calc.make_groups(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, mut g: Groups, m: Measures) fails { Stop } {
     let levels = g.fields.cols
     if g.depth.unsigned_abs() > levels.to_u64() { fail .Error(.Value) }
-    let last = (levels + m.count()).to_i64()
-    for n in g.sort { if n.abs() > last { fail .Error(.Value) } }
+    let last = levels.to_u64() + m.count().to_u64()
+    for n in g.sort { if n.unsigned_abs() > last { fail .Error(.Value) } }
     g.parents.push(m.rows.clone())
     c.add_level(mut s, book, e, mut g, m, m.rows, 0, 0)?
     if g.is_flat { c.sort_flat(mut s, book, e, mut g, m)? }

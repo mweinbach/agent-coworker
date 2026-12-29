@@ -204,42 +204,33 @@ fn roman(given: i64, form: i64) -> str {
     out
 }
 
-struct RomanDigit { value: i64, letters: str }
-
-const ROMAN: [RomanDigit; 13] = [
-    RomanDigit { value: 1000, letters: "M" }
-    RomanDigit { value: 900, letters: "CM" }
-    RomanDigit { value: 500, letters: "D" }
-    RomanDigit { value: 400, letters: "CD" }
-    RomanDigit { value: 100, letters: "C" }
-    RomanDigit { value: 90, letters: "XC" }
-    RomanDigit { value: 50, letters: "L" }
-    RomanDigit { value: 40, letters: "XL" }
-    RomanDigit { value: 10, letters: "X" }
-    RomanDigit { value: 9, letters: "IX" }
-    RomanDigit { value: 5, letters: "V" }
-    RomanDigit { value: 4, letters: "IV" }
-    RomanDigit { value: 1, letters: "I" }
-]
+fn roman_value(b: u8) -> Option<i64> {
+    match b {
+        'M' => .Some(1000)
+        'D' => .Some(500)
+        'C' => .Some(100)
+        'L' => .Some(50)
+        'X' => .Some(10)
+        'V' => .Some(5)
+        'I' => .Some(1)
+        _ => .None
+    }
+}
 
 fn arabic(written: str) -> sheet_model.Value fails { Stop } {
     let given = sheet_model.trim(written).to_owned()
     let text = std.text.ascii_upper_str(given)
+    let b: [u8] = text
     let at: u64 = if text.starts_with("-") { 1 } else { 0 }
     let sign = if at == 1 { -1.0 } else { 1.0 }
     let total = 0.0
-    while at < text.len() {
-        let found = for i in 0..ROMAN.len() {
-            if std.text.matches_at(text, at, ROMAN[i].letters) {
-                total += ROMAN[i].value.to_f64()
-                at += ROMAN[i].letters.len()
-                break true
-            }
-        } else {
-            false
-        }
-        if !found { fail .Error(.Value) }
+    let prev = 0.0
+    for i in at..b.len() {
+        let value = (roman_value(b[i]) ?? fail .Error(.Value)).to_f64()
+        total += if prev < value { -prev } else { prev }
+        prev = value
     }
+    total += prev
     number(sign * total)
 }
 

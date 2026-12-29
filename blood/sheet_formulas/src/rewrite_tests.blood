@@ -40,8 +40,11 @@ test "inserted and deleted rows move references" {
     // Nothing traps when more is taken away than there is.
     let all = Shift { at: 5, count: std.u32.MAX, delete: true }
     assert structure_shift("A9+A2+A2:A9", "Data", true, all) == "#REF!+A2+A2:A5"
+    assert structure_shift("A7:A9", "Data", true, all) == "#REF!"
     assert all.origin(9) == sheet_model.MAX_ROWS - 1
     assert insert_rows(0, std.u32.MAX).position(1) == .None
+    let inserted = insert_rows(5, 2)
+    assert inserted.origin(4) == 4 && inserted.origin(5) == 5 && inserted.origin(6) == 5 && inserted.origin(7) == 5 && inserted.origin(8) == 6
 }
 
 test "sheets are renamed everywhere" {

@@ -1,0 +1,12 @@
+/// `doc_fixtures`: shared helpers for building and checking Word documents in tests.
+///
+/// Only `test_deps` should name it.
+Package {
+    name: "doc_fixtures"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "office_files" }
+        Dep { name: "doc_files" }
+    ]
+}

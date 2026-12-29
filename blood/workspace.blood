@@ -48,6 +48,7 @@ Workspace {
         "mcp_files",
         "drawing",
         "office_fixtures",
+        "doc_fixtures",
         "office_files",
         "code_pages",
         "office_locks",

@@ -21,5 +21,6 @@ Package {
     test_caps: [.Fs, .Scheduler]
     test_deps: [
         Dep { name: "office_fixtures", caps: [.Fs] }
+        Dep { name: "doc_fixtures" }
     ]
 }

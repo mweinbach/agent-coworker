@@ -1,43 +1,27 @@
 /// An open document with fonts, and what every test asks of one.
 namespace doc_session
 
-const NAMESPACES: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\""
+const NAMESPACES: str = doc_fixtures.NAMESPACES
 
-const RELS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const RELS: str = doc_fixtures.RELS
 
 /// A document with this body, and with these parts that belong to it: the kind, and what is in its root.
-fn document_with(body: str, others: [(str, str)]) -> Vec<u8> fails { office_files.Error } {
-    let relations = ""
-    let parts: Vec<(str, str)> = []
-    for i in 0..others.len {
-        let (kind, inner) = others[i]
-        let mark = match kind { "header" => "hdr", "footer" => "ftr", _ => kind }
-        relations.push("<Relationship Id=\"r$kind\" Type=\"$RELS/$kind\" Target=\"$kind.xml\"/>")
-        parts.push(("word/$kind.xml", "<w:$mark $NAMESPACES>$inner</w:$mark>"))
-    }
-    parts.push(("word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$relations</Relationships>"))
-    parts.push(("word/document.xml", "<w:document $NAMESPACES><w:body>$body</w:body></w:document>"))
-    office_files.build_package(parts)?
-}
+fn document_with(body: str, others: [(str, str)]) -> Vec<u8> fails { office_files.Error } { doc_fixtures.document_with(body, others)? }
 
-fn run(text: str) -> str { "<w:r><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+fn run(text: str) -> str { doc_fixtures.run(text) }
 
-fn para(text: str) -> str { "<w:p>${run(text)}</w:p>" }
+fn para(text: str) -> str { doc_fixtures.para(text) }
 
 /// A paragraph with these properties.
-fn para_with(props: str, text: str) -> str { "<w:p><w:pPr>$props</w:pPr>${run(text)}</w:p>" }
+fn para_with(props: str, text: str) -> str { doc_fixtures.para_with(props, text) }
 
-fn times(count: u64, text: str) -> str {
-    let out = ""
-    for _ in 0..count { out.push(text) }
-    out
-}
+fn times(count: u64, text: str) -> str { doc_fixtures.times(count, text) }
 
-fn cell_of(inner: str) -> str { "<w:tc>$inner</w:tc>" }
+fn cell_of(inner: str) -> str { doc_fixtures.cell_of(inner) }
 
-fn row_of(cells: str) -> str { "<w:tr>$cells</w:tr>" }
+fn row_of(cells: str) -> str { doc_fixtures.row_of(cells) }
 
-fn table_of(rows: str) -> str { "<w:tbl>$rows</w:tbl>" }
+fn table_of(rows: str) -> str { doc_fixtures.table_of(rows) }
 
 fn fonts() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
 

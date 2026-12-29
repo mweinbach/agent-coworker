@@ -1,0 +1,110 @@
+/// `doc_fixtures`: shared helpers for building and checking Word documents in tests.
+namespace doc_fixtures
+
+pub const NAMESPACES: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\""
+
+pub const RELS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// A document with this body, and with these parts that belong to it: the kind, and what is in its root.
+pub fn document_with(body: str, others: [(str, str)]) -> Vec<u8> fails { office_files.Error } {
+    let relations = ""
+    let parts: Vec<(str, str)> = []
+    for i in 0..others.len {
+        let (kind, inner) = others[i]
+        let mark = match kind { "header" => "hdr", "footer" => "ftr", _ => kind }
+        relations.push("<Relationship Id=\"r$kind\" Type=\"$RELS/$kind\" Target=\"$kind.xml\"/>")
+        parts.push(("word/$kind.xml", "<w:$mark $NAMESPACES>$inner</w:$mark>"))
+    }
+    parts.push(("word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$relations</Relationships>"))
+    parts.push(("word/document.xml", "<w:document $NAMESPACES><w:body>$body</w:body></w:document>"))
+    office_files.build_package(parts)?
+}
+
+pub fn run(text: str) -> str { "<w:r><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+
+pub fn para(text: str) -> str { "<w:p>${run(text)}</w:p>" }
+
+/// A paragraph with these properties.
+pub fn para_with(props: str, text: str) -> str { "<w:p><w:pPr>$props</w:pPr>${run(text)}</w:p>" }
+
+pub fn times(count: u64, text: str) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+pub fn cell_of(inner: str) -> str { "<w:tc>$inner</w:tc>" }
+
+pub fn row_of(cells: str) -> str { "<w:tr>$cells</w:tr>" }
+
+pub fn table_of(rows: str) -> str { "<w:tbl>$rows</w:tbl>" }
+
+/// What a document shows, much like Markdown.
+pub fn shown_text(d: doc_files.Docx) -> str {
+    let out = shown_blocks(d.body_blocks())
+    for kind in ["footnotes", "endnotes"] {
+        for note in d.notes(kind).list { if note.id != "-1" && note.id != "0" { out.push("\n[^${note.id}]: ${shown_line(note.blocks)}\n") } }
+    }
+    out
+}
+
+priv fn shown_blocks(blocks: Vec<doc_files.Block>) -> str {
+    let out = ""
+    let was_list = false
+    for block in blocks {
+        let is_list = false
+        let text = ""
+        if block.para() is .Some(para) {
+            text = shown_para(para)
+            if para.props.outline is .Some(level) { text = "${"######"[0..std.num.min(level + 1, 6)]} $text" }
+            else if para.label is .Some(label) {
+                is_list = true
+                let indent = "                  "[0..2 * (para.props.num_level ?? 0)]
+                text = if label.is_bullet { "$indent- $text" } else { "$indent${label.text} $text" }
+            }
+        } else if block.table() is .Some(table) { text = shown_table(table) }
+        // An empty paragraph shows nothing.
+        if text.trim().is_empty() { continue }
+        if !out.is_empty() && !(was_list && is_list) { out.push("\n") }
+        out.push(text)
+        out.push("\n")
+        was_list = is_list
+    }
+    out
+}
+
+priv fn shown_para(para: doc_files.Para) -> str {
+    let out = ""
+    for piece in para.pieces {
+        match piece.kind {
+            .Object(i) => out.push("[picture: ${para.objects[i.to_u64()].alt}]")
+            .Footnote => out.push("[^${para.detail_of(piece) ?? "?"}]")
+            .Text | .Tab | .Break | .Field => out.push(para.text[piece.start..piece.end])
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn shown_line(blocks: Vec<doc_files.Block>) -> str {
+    let out = ""
+    for block in blocks {
+        let text = if block.para() is .Some(para) { shown_para(para) } else { "table" }
+        if !out.is_empty() && !text.is_empty() { out.push(" / ") }
+        out.push(text.trim())
+    }
+    out
+}
+
+priv fn shown_table(table: doc_files.Table) -> str {
+    let out = ""
+    for r in 0..table.rows.len() {
+        out.push("|")
+        for cell in table.rows[r].cells {
+            out.push(if cell.rows == 0 { " ^ |" } else { " ${shown_line(cell.blocks)} |" })
+            for _ in 1..cell.span { out.push(" < |") }
+        }
+        out.push("\n")
+    }
+    "${out.trim()}"
+}

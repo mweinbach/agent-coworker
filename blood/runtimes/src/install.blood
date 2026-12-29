@@ -65,7 +65,7 @@ priv fn install_checked(i: Install, setup: Setup) -> runtime_core.Runtime
     if kind_at(place) is .Some(kind) && !(kind is .Dir) { fail failed("Expected runtime directory at ${place}") }
     if !i.force && (try check_installed(place, setup, false)) is .Ok(there) && there.version == version {
         set_current(setup, there)?
-        prune(root, setup, i.keep)
+        prune(setup, i.keep)
         return there
     }
 
@@ -90,7 +90,7 @@ priv fn install_checked(i: Install, setup: Setup) -> runtime_core.Runtime
     let nodes = walk(stage)?
     check_files(stage, nodes, signed, setup.host)?
     let ready = replace(root, version, stage, Tree { nodes, signed }, setup)?
-    prune(root, setup, i.keep)
+    prune(setup, i.keep)
     ready
 }
 
@@ -208,7 +208,7 @@ fn recover_if_needed(setup: Setup) needs { std.sys.Fs, std.os.Libc, std.sys.Cloc
 }
 
 /// Keeps the current version and the newest others, `keep` in all. What is in use stays too.
-priv fn prune(root: str, setup: Setup, keep: u64) needs { std.sys.Fs } {
+priv fn prune(setup: Setup, keep: u64) needs { std.sys.Fs } {
     let now = if current(setup) is .Some(p) { p.version.clone() } else { "" }
     let dirs = installed_dirs(setup).filter { d => is_file(config.join(d, "runtime.json")) }
     let left = keep

@@ -2,8 +2,6 @@
 /// launches a browser or invokes an installer. See Session for an isolated disk-backed exercise.
 namespace updater
 
-pub const RELEASE_NOTES_URL: str = "https://github.com/${OWNER}/${REPO}/releases/latest"
-pub const DEFAULT_FEED_URL: str = "${RELEASE_NOTES_URL}/download/latest.json"
 pub const STARTUP_DELAY_SECONDS: u64 = 10
 pub const POLL_INTERVAL_SECONDS: u64 = 6 * 3600
 
@@ -45,8 +43,6 @@ pub struct State {
     pub total_bytes: Option<u64> = .None,
     pub bytes_per_second: Option<u64> = .None,
 }
-
-pub fn version_banner(version: str) -> str { "cowork ${version} (stable)" }
 
 pub fn initial(config: Config) -> State {
     let base = State { status: "idle", current_version: config.current_version.clone(), packaged: config.packaged }

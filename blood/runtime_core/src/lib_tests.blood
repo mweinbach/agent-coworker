@@ -56,6 +56,12 @@ priv fn runtime() -> Runtime {
 
 priv fn env_of(pairs: [(str, str)], os: std.os.Os) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from_in(if os is .Windows { .AsciiFold } else { .Exact }, pairs)? }
 
+priv fn env_entries(env: std.sys.EnvMap) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [(std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value)) for e in env.entries_bytes()]
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    all
+}
+
 test "the runtime comes first" {
     let o = ShellEnv { base: env_of([("PATH", "/usr/bin:/rt/bin:/x"), ("NODE_OPTIONS", "--max-old-space-size=9"), ("NODE_PATH", "/n"), ("SECRET_THING", "1"), ("COWORK_DESKTOP_PARENT_MANAGED", "1")], .Linux)?, runtime: .Some(runtime()), is_sandboxed: false, scratch: "/tmp", cowork_home: .Some("/home/a/.cowork") }
     let env = o.build(.Linux)
@@ -67,7 +73,7 @@ test "the runtime comes first" {
     assert env.get("SECRET_THING") == .Some("1") && env.get("COWORK_DESKTOP_PARENT_MANAGED") == .None
     // Once more changes nothing.
     let again = ShellEnv { base: env.clone(), runtime: .Some(runtime()), is_sandboxed: false, scratch: "/tmp", cowork_home: .Some("/home/a/.cowork") }.build(.Linux)
-    assert redact_env(again) == redact_env(env)
+    assert env_entries(again) == env_entries(env)
 }
 
 test "a sandbox gets no secrets" {
@@ -129,7 +135,6 @@ test "secrets in text" {
         ("nothing here: sk-short", "nothing here: sk-short"), ("é PASSWORD=ü é", "é PASSWORD=[REDACTED] é"), ("", ""),
     ]
     for (text, expected) in cases { assert redact_secrets(text) == expected }
-    assert redact_env(env_of([("Z", "1"), ("MY_AUTH", "x"), ("A", "https://u:p@h/")], .Linux)?) == [("A", "https://u:[REDACTED]@h/"), ("MY_AUTH", "[REDACTED]"), ("Z", "1")]
 }
 
 test "commands get the user's environment without logins and Cowork's own settings" {

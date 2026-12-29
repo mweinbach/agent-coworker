@@ -371,6 +371,12 @@ test "office and text exports are real packages with untrusted cell text and pag
     }
 }
 
+fn document_text(ctx: tool_core.Context, file: str) -> str needs {
+    std.sys.Fs, tool_core.Host, tool_files.FileSys
+} fails { tool_core.Error } {
+    text_from_bytes(tool_files.read_bytes(ctx, file, INPUT_LIMIT)?)?
+}
+
 test "dispatcher reads and writes real checked files and treats dry_run as a preview" {
     provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost, LocalOcr } {
         let tmp = std.r#test.TempDir.with_prefix("pdf-tools")?

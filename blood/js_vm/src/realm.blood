@@ -63,10 +63,6 @@ priv const MAX_EPOCH_MS_FOR_NS: i64 = 9_223_372_036_854
 /// `i64::MAX as f64` (`2^63`), used to match Rust's `f.abs() < (i64::MAX as f64)`.
 priv const I64_MAX_AS_F64: f64 = 9_223_372_036_854_775_808.0
 
-/// Reserved name matching Rust's keepalive global (unused by sync `ps.run_pure`,
-/// shadowed to `undefined` inside isolated wrappers for parity).
-pub const KEEPALIVE_GLOBAL: str = "__cowork_keepalive"
-
 /// Error message thrown on `Date()`, `new Date()`, and `Date.now()` in `WorkflowTraps` mode.
 pub const WORKFLOW_CLOCK_DENY_MESSAGE: str = "Date(), new Date(), and Date.now() are not available in workflow scripts: it would break journal resume. Derive the value from args or the call index instead."
 
@@ -299,7 +295,7 @@ pub fn compute_limits(
         timeout_ms: .Some(timeout_ms),
         slice_ms,
         max_array_length: .None,
-        max_source_bytes: .Some(if min_src == 0 { 1 } else { min_src }),
+        max_source_bytes: .Some(min_src),
         max_value_depth: .Some(MAX_VALUE_DEPTH_LIMIT),
         max_heap_bytes,
         max_output_bytes: .Some(DEFAULT_PS_MAX_OUTPUT_BYTES),

@@ -21,9 +21,10 @@ pub fn normalize(path: str) -> str { std.path.normalize_in(std.path.host_flavor(
 pub fn relative(base: str, path: str) -> str { std.path.relative_in(std.path.host_flavor(), base, path) }
 
 /// `path` below `base` with `/` between the names, as Markdown links and people's messages have it.
-pub fn relative_link(base: str, path: str) -> str { with_slashes(relative(base, path)) }
-
-fn with_slashes(path: str) -> str { if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() } }
+pub fn relative_link(base: str, path: str) -> str {
+    let rel = relative(base, path)
+    if std.os.target() is .Windows { rel.replace("\\", "/") } else { rel }
+}
 
 /// Whether two paths name one entry, looking only at the text. Windows ignores case.
 pub fn same(a: str, b: str) -> bool {

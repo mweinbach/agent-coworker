@@ -171,8 +171,6 @@ fn read_tree(bytes: [u8]) -> Tree fails { Error } {
     r.finish()
 }
 
-fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
-
 fn TreeReader.token(mut r: TreeReader, token: xml.Token, b: [u8]) fails { Error } {
     match token.kind {
         .StartTag | .EmptyTag => {
@@ -180,14 +178,14 @@ fn TreeReader.token(mut r: TreeReader, token: xml.Token, b: [u8]) fails { Error 
             if token.kind is .EmptyTag { r.end() }
         }
         .EndTag => {
-            if r.open.is_empty() || r.open[r.open.len() - 1].0 != text_of(token.qualified(b)) { fail svg_error("an end tag does not fit") }
+            if r.open.is_empty() || r.open[r.open.len() - 1].0 != std.text.from_utf8_lossy(token.qualified(b)) { fail svg_error("an end tag does not fit") }
             r.end()
         }
         .Text => r.text(xml.decode(token.content(b)), token.content(b))?
-        .Cdata => r.text(text_of(token.content(b)), token.content(b))?
+        .Cdata => r.text(std.text.from_utf8_lossy(token.content(b)), token.content(b))?
         .Comment => r.counted()?
         .Declaration => {
-            let what = text_of(token.content(b))
+            let what = std.text.from_utf8_lossy(token.content(b))
             if what.contains("ENTITY") { fail svg_error("it declares entities") }
             if !r.tree.nodes.is_empty() || r.done { fail svg_error("a declaration is in the wrong place") }
         }
@@ -220,7 +218,7 @@ fn TreeReader.start(mut r: TreeReader, token: xml.Token, b: [u8]) fails { Error 
     let attrs = token.attrs(b)
     loop {
         let .Some(a) = attrs.next(b) else { break }
-        let (prefix, local) = (text_of(a.prefix(b)), text_of(a.local(b)))
+        let (prefix, local) = (std.text.from_utf8_lossy(a.prefix(b)), std.text.from_utf8_lossy(a.local(b)))
         if prefix == "xmlns" {
             r.spaces.push(Space { depth, prefix: local, uri: a.value(b) })
         } else if prefix.is_empty() && local == "xmlns" {
@@ -228,10 +226,10 @@ fn TreeReader.start(mut r: TreeReader, token: xml.Token, b: [u8]) fails { Error 
         }
         if r.spaces.len() > 10_000 { fail svg_error("it has too many namespaces") }
     }
-    let prefix = text_of(token.prefix(b))
+    let prefix = std.text.from_utf8_lossy(token.prefix(b))
     let uri = ""
     if r.space(prefix) is .Some(found) { uri = found.to_owned() } else if !prefix.is_empty() { fail svg_error("the namespace $prefix is unknown") }
-    let name = text_of(token.local(b))
+    let name = std.text.from_utf8_lossy(token.local(b))
     let level = r.before.len() - 1
     let (older, before) = r.before[level]
     r.before[level].0 = older + 1
@@ -257,7 +255,7 @@ fn TreeReader.start(mut r: TreeReader, token: xml.Token, b: [u8]) fails { Error 
         }
     }
     if r.tree.nodes.is_empty() { fail svg_error("it has no element svg") }
-    r.open.push((text_of(token.qualified(b)), made))
+    r.open.push((std.text.from_utf8_lossy(token.qualified(b)), made))
     r.before.push((0, .None))
 }
 
@@ -266,7 +264,7 @@ fn TreeReader.attributes(r: TreeReader, token: xml.Token, b: [u8], mut node: Nod
     let attrs = token.attrs(b)
     loop {
         let .Some(a) = attrs.next(b) else { break }
-        let (prefix, name) = (text_of(a.prefix(b)), text_of(a.local(b)))
+        let (prefix, name) = (std.text.from_utf8_lossy(a.prefix(b)), std.text.from_utf8_lossy(a.local(b)))
         let is_link = false
         if prefix.is_empty() {
             if name == "xmlns" { continue }

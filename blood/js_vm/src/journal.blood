@@ -500,7 +500,7 @@ pub fn WorkflowJournal.open(
     ensure_unlinked_cowork_path(opts.project_cowork_dir, journal_file)?
 
     let prior_entries: Vec<WorkflowJournalEntry> = match prior_file {
-        .Some(pf) => read_journal_entries(pf),
+        .Some(pf) => read_journal_entries_bounded(pf, MAX_WORKFLOW_JOURNAL_BYTES),
         .None => [],
     }
     let cached = build_replay_cache(move prior_entries)
@@ -632,10 +632,6 @@ pub fn WorkflowJournal.append(
 
 /// No-op flush (each [[WorkflowJournal.append]] writes directly to the OS descriptor).
 pub fn WorkflowJournal.flush(_j: WorkflowJournal) {}
-
-priv fn read_journal_entries(file_path: str) -> Vec<WorkflowJournalEntry> needs { std.sys.Fs } {
-    read_journal_entries_bounded(file_path, MAX_WORKFLOW_JOURNAL_BYTES)
-}
 
 priv fn read_journal_entries_bounded(
     file_path: str,
@@ -785,16 +781,12 @@ pub fn validate_json_value(schema: std.json.Value, parsed: std.json.Value) -> Ve
     if !schema.is_object() { fail schema_err("schema must be an object") }
     let seen_refs: Vec<str> = []
     check_subschema(schema, schema, 0, mut seen_refs)?
-    issues_for(schema, parsed)
+    validate_known_json_value(schema, parsed)
 }
 
-/// [[issues_for]] for a schema that was already checked. Built-in tools skip compiling the schema
+/// Checks a value against a schema that was already checked. Built-in tools skip compiling the schema
 /// again on every call.
 pub fn validate_known_json_value(schema: std.json.Value, parsed: std.json.Value) -> Vec<str> {
-    issues_for(schema, parsed)
-}
-
-priv fn issues_for(schema: std.json.Value, parsed: std.json.Value) -> Vec<str> {
     let issues: Vec<str> = []
     let budget = SchemaBudget { limit: BASE_SCHEMA_STEPS + value_count(parsed) * SCHEMA_STEPS_PER_VALUE }
     validate_subschema(schema, schema, parsed, "", 0, mut budget, mut issues)
@@ -826,7 +818,7 @@ pub fn validate_against_json_schema(
             issues: ["the block was not valid JSON: ${e.format()}"],
         }
     }
-    let issues = issues_for(schema, parsed)
+    let issues = validate_known_json_value(schema, parsed)
     if issues.is_empty() {
         SchemaValidation.Ok { value: parsed }
     } else {

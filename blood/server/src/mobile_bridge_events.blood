@@ -232,7 +232,7 @@ fn mobile_poll(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Client
     let reader = bridge.with_mutex { mut b => b.reader(stream) }
     let .Some(snapshot) = reader else { return bridge.with_mutex({ mut b => b.read_stream(stream,now) }) }
     let state = Peer { ready: true, agent_owner: snapshot.peer.agent_owner.clone(), muted: snapshot.peer.muted.clone(), watches: snapshot.peer.watches.clone() }
-    let mail = agent_events(home,mut state,sticky)
+    let mail = agent_events(home,mut state)
     if !mail.is_empty() {
         bridge.with_mutex { mut b =>
             let _ = b.change(stream.device) { mut d =>

@@ -72,8 +72,6 @@ fn Book.call(mut d: Book, name: str, op: str, a: std.json.Value, inputs: Inputs)
     }
 }
 
-fn read_policy(args: std.json.Value) -> bool { flag(args, "dry_run", false) }
-
 fn Inputs.include(mut files: Inputs, ctx: tool_core.Context, raw: str) needs {
     std.sys.Fs, tool_core.Host, tool_files.FileSys
 } fails { tool_core.Error } {
@@ -132,7 +130,7 @@ fn checked_password(ctx: tool_core.Context, v: std.json.Value) -> Vec<u8> needs 
 fn operation_files(ctx: tool_core.Context, name: str, op: str, args: std.json.Value) -> (str, bool, bool) fails { tool_core.Error } {
     let external = (name == "pdf_export" && op == "convert") || (name == "pdf_document" && op == "extract_attachment")
     let source = flag(args,"in_place",false)
-    let dry = read_policy(args)
+    let dry = flag(args, "dry_run", false)
     let edit = modification(name,op)
     if !edit && !external { return ("", false, false) }
     if ctx.read_only && (external || !dry) { fail tool_core.error("$name '$op' writes a file and is not allowed in a read-only role.") }

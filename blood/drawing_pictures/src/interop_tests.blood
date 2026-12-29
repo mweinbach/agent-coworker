@@ -208,7 +208,6 @@ test "metafiles and PICT are drawn as in Rust" {
 
 test "text in metafiles and PICT is drawn as in Rust" {
     provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
-        if !has_text() { return }
         let wrong = ""
         for name in ["emf-text.emf", "wmf-text.wmf", "pict-text.pict"] {
             let differs = picture_is_wrong(name)?

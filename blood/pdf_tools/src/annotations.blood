@@ -4,10 +4,8 @@ fn Book.dict_values(d: Book, key: u64) -> Vec<u64> {
     [id for (_, id) in d.objects[key].entries.entries_cloned()]
 }
 
-fn remove_one(items: [u64], target: u64) -> Vec<u64> { [entry for entry in items if entry != target] }
-
 fn Book.unlink(mut d: Book, slot: u64, key: str, target: u64) {
-    let rest = remove_one(d.items(slot, key), target)
+    let rest = [entry for entry in d.items(slot, key) if entry != target]
     if rest.is_empty() { d.set(slot, key, 0) } else { d.put_list(slot, key, move rest) }
 }
 
@@ -52,13 +50,11 @@ fn Book.add_annotation(mut d: Book, page: u64, g: Geometry, subtype: str, box: B
     a
 }
 
-fn point_pair(entry: std.json.Value) -> (f64, f64) fails { tool_core.Error } { point_data(entry)? }
-
 fn Book.point_list(mut d: Book, input: [std.json.Value], g: Geometry, mut bounds: Option<Box>) -> u64 fails { tool_core.Error } {
     if input.len < 2 || input.len > 3000 { fail tool_core.error("A stroke needs 2 to 3,000 points.") }
     let points: Vec<u64> = []
     for point in input {
-        let (x, y) = point_pair(point)?
+        let (x, y) = point_data(point)?
         let (a, b) = g.pdf.xy(x, y)
         points.push(d.num(a)); points.push(d.num(b))
         let visible = box_at(x - 2.0, y - 2.0, 4.0, 4.0)
@@ -385,7 +381,7 @@ fn Book.signature(mut d: Book, a: std.json.Value) -> std.json.Value fails { tool
             if pts.len() < 2 || pts.len() > 4096 { fail tool_core.error("A stroke needs two to 4096 points.") }
             let v: Vec<(f64, f64)> = []
             for pair in pts {
-                let pt = point_pair(pair)?
+                let pt = point_data(pair)?
                 v.push(pt)
                 let small = box_at(pt.0, pt.1, 0.05, 0.05)
                 extent = .Some(if extent is .Some(prev) { prev.join(small) } else { small })

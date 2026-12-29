@@ -694,9 +694,6 @@ pub fn sign_v4(params: SigV4Params, body: [u8], creds: Credentials) -> SigV4Outp
                     params.settings.session_token_name_override.clone()
                 }
                 let tok_val: view str = creds.session_token.expose()
-                if !is_valid_header_value(tok_val) {
-                    fail auth_err("AWS session token contains invalid HTTP header characters")
-                }
                 out_headers.push(HttpHeader { name: move tok_name, value: tok_val.to_owned(), sensitive: true })
             }
         }

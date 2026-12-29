@@ -95,8 +95,8 @@ pub struct Attrs {
 @deriver(wire.derive_json, attrs: wire.Attrs, uses: [
     wire.rules, wire.shape, wire.field, wire.finish, wire.constant, wire.choice, wire.union,
     wire.check_keys, wire.required, wire.optional, wire.optional_or_null, wire.defaulted, wire.always, wire.rest_of, wire.word_of, wire.tag_of,
-    wire.attempt, wire.explain, wire.try_decode, wire.furthest,
-    wire.open_object, wire.close_object, wire.put_key, wire.put_optional, wire.put_unless_default, wire.put_rest, wire.put_rest_except, wire.put_text, wire.put_literal,
+    wire.try_decode, wire.furthest,
+    wire.open_object, wire.close_object, wire.put_key, wire.put_optional, wire.put_unless_default, wire.put_rest_except, wire.put_text, wire.put_literal,
     wire.Format,
 ])
 pub trait Json {

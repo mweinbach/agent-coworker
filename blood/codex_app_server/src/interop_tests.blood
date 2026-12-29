@@ -33,7 +33,7 @@ test "sandboxes are the same" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         for c in cases("sandboxes")? {
-            let .Some(rights) = rights_in(interop.get(c, "rights")) else { return }
+            let .Some(rights) = rights_in(interop.get(c, "rights")) else { assert false; return }
             let s = sandbox_of(rights, setup_in(c, interop.str_in(c, "cwd")), true)
             let made = loose.object([("mode", loose.text(s.mode)), ("policy", s.policy), ("approvals", loose.text(s.approvals)), ("webSearch", loose.flag(s.web_search))])
             interop.check_same(c.encode(), made, interop.get(c, "made"))

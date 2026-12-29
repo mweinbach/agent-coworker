@@ -229,25 +229,6 @@ pub fn code_mode_search_query(params: std.json.Value) -> str {
     }
 }
 
-/// Extracts tool names from a list of [[CodeModeToolInfo]] descriptors.
-pub fn code_mode_tool_names_from(tools: [CodeModeToolInfo]) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity<str>(tools.len())
-    for tool in tools {
-        out.push(tool.name.clone())
-    }
-    out
-}
-
-/// Looks up `name` in `tools` and returns [[code_mode_string_parameter]] for its `input_schema`.
-pub fn code_mode_string_parameter_from(tools: [CodeModeToolInfo], name: str) -> Option<str> {
-    for tool in tools {
-        if tool.name == name {
-            return code_mode_string_parameter(tool.input_schema)
-        }
-    }
-    .None
-}
-
 /// Returns `true` when `name` appears in [[RESERVED_CODE_MODE_TOOL_NAMES]].
 pub fn is_reserved_code_mode_tool(name: str) -> bool {
     for reserved in RESERVED_CODE_MODE_TOOL_NAMES {

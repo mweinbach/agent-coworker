@@ -45,14 +45,14 @@ struct Place {
 }
 
 /// Fails if a file of a project's is behind a link. The project's folder itself may be.
-fn check_unlinked(dirs: config.ConfigDirs, anchor: str, path: str) needs { std.sys.Fs } fails { mcp_core.Error } {
+fn check_unlinked(anchor: str, path: str) needs { std.sys.Fs } fails { mcp_core.Error } {
     let root = std.path.parent_in(std.path.host_flavor(), anchor) catch { NotFound { .. } => anchor.clone() }
     if !config.is_confined_below(root, path) { fail error("Refusing to follow a link in the project's MCP path ${path}") }
 }
 
 /// The text of the file. None if there is no such file.
 fn Place.read(p: Place, dirs: config.ConfigDirs) -> Option<str> needs { std.sys.Fs } fails { mcp_core.Error } {
-    if p.scope is .Workspace { check_unlinked(dirs, dirs.project_cowork, p.path)? }
+    if p.scope is .Workspace { check_unlinked(dirs.project_cowork, p.path)? }
     try { .Some(config.read_text_bounded(p.real(), if p.is_secret { MOST_CREDENTIALS } else { MOST_CONFIG })?) } catch {
         e => if e.kind is .NotFound { .None } else { fail error("Failed to read ${p.path}: ${reason(e.kind)}") }
     }
@@ -63,7 +63,7 @@ priv fn Place.real(p: Place) -> str needs { std.sys.Fs } { if p.scope is .User &
 
 /// Changes the file while no other Cowork can. `change` gets its text, or none.
 fn Place.change<E>(p: Place, dirs: config.ConfigDirs, change: (Option<str>) -> str fails E) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error, E } {
-    if p.scope is .Workspace { check_unlinked(dirs, dirs.project_cowork, p.path)? }
+    if p.scope is .Workspace { check_unlinked(dirs.project_cowork, p.path)? }
     let lock = config.FileLock.acquire(p.path, config.file_lock_root(dirs.user.root), config.FileLockOptions {}) catch {
         std.sys.IoError { kind, .. } => fail error("Can't lock ${p.path}: ${reason(kind)}")
         e => fail error(e.message())

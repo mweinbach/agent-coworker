@@ -206,7 +206,6 @@ fn shape_piece(
             if joined && !joins_previous(c) && !goes_on {
                 let found = face_for(mut f, look, styles[run], b, at, c, size)
                 face = found.0
-                place = found.1
                 joined = face == item.face
                 // A face with several scripts shapes each by its own rules.
                 if joined && (writing != PLAIN_WRITING || c >= 0x590) {

@@ -56,10 +56,6 @@ priv fn drive_next(state: std.sync.Mutex<Session>, mail: Mail) -> (u64, js_vm.Wo
     state.with { mut s => s.receive_reply(mail.pending, mail.events)? }
 }
 
-priv fn child_service(ctx: tool_core.Context, mail: Mail) needs { Effects } {
-    worker(ctx, mail.pending, mail.events)
-}
-
 /// PsychoScript polls Clock at fuel checks even inside an agent-free loop. Advance past the
 /// maximum workflow deadline on interruption. dispatch discards the VM outcome for a cancelled turn.
 priv layer TurnClock: std.sys.Clock needs { std.sys.Clock, tool_core.Host } {
@@ -85,7 +81,7 @@ fn dispatch(move state: std.sync.Mutex<Session>, ctx: tool_core.Context, opts: j
     defer release_mail(move mail)
     let result = scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _i in 0..width { workers.push(fork { child_service(ctx, mail) }) }
+        for _i in 0..width { workers.push(fork { worker(ctx, mail.pending, mail.events) }) }
         let value = evaluate(state, mail, opts)
         mail.pending.close()
         std.tasks.scope_token().cancel()

@@ -1,18 +1,6 @@
 namespace config
 
 @derive(Copy, Eq, wire.Json)
-pub enum FlagId {
-    MenuBar,
-    RemoteAccess,
-    WorkspacePicker,
-    WorkspaceLifecycle,
-    OpenAiNativeConnectors,
-    Canvas,
-    Tasks,
-    Workflows,
-}
-
-@derive(Copy, Eq, wire.Json)
 pub struct FeatureFlags {
     pub menu_bar: bool = true,
     pub remote_access: bool = false,
@@ -37,86 +25,6 @@ pub struct FlagOverrides {
     @wire.Json(optional) pub canvas: Option<bool> = .None,
     @wire.Json(optional) pub tasks: Option<bool> = .None,
     @wire.Json(optional) pub workflows: Option<bool> = .None,
-}
-
-/// How the settings page describes a flag.
-@derive(Eq, wire.Json)
-pub struct FlagInfo {
-    pub id: FlagId,
-    pub label: str,
-    pub description: str,
-    pub default_enabled: bool,
-    @wire.Json(optional) pub env_override: Option<str> = .None,
-    @wire.Json(optional) pub packaged_availability: Option<PackagedAvailability> = .None,
-    @wire.Json(optional) pub restart_required: Option<bool> = .None,
-}
-
-@derive(Copy, Eq, wire.Json)
-@wire.Json(case: "kebab")
-pub enum PackagedAvailability { Normal, ForcedOff }
-
-/// All flags, in the order the settings page shows them.
-pub fn feature_flag_infos() -> Vec<FlagInfo> {
-    [
-        FlagInfo {
-            id: .MenuBar,
-            label: "Menu bar / tray",
-            description: "Keep Cowork available from the macOS menu bar or Windows system tray, including the quick chat global shortcut.",
-            default_enabled: true,
-        },
-        FlagInfo {
-            id: .RemoteAccess,
-            label: "Remote access",
-            description: "Enable phone pairing and relay access while the desktop app is open.",
-            default_enabled: false,
-            env_override: .Some("COWORK_ENABLE_REMOTE_ACCESS"),
-            packaged_availability: .Some(.Normal),
-            restart_required: .Some(true),
-        },
-        FlagInfo {
-            id: .WorkspacePicker,
-            label: "Workspace picker",
-            description: "Show multi-workspace switching UI in desktop settings, onboarding, and sidebar flows.",
-            default_enabled: true,
-        },
-        FlagInfo {
-            id: .WorkspaceLifecycle,
-            label: "Workspace lifecycle actions",
-            description: "Allow adding, removing, reordering, and restarting workspaces from the desktop UI.",
-            default_enabled: true,
-        },
-        FlagInfo {
-            id: .OpenAiNativeConnectors,
-            label: "OpenAI native connectors",
-            description: "Enable the OpenAI Native Connectors settings view and Codex apps tooling.",
-            default_enabled: false,
-            packaged_availability: .Some(.Normal),
-            restart_required: .Some(true),
-        },
-        FlagInfo {
-            id: .Canvas,
-            label: "Canvas",
-            description: "Work alongside the agent on documents in the right sidebar. Allows real-time edits, commenting, and collaborative writing.",
-            default_enabled: false,
-            env_override: .Some("COWORK_ENABLE_CANVAS"),
-        },
-        FlagInfo {
-            id: .Tasks,
-            label: "Tasks",
-            description: "Enable the durable Tasks workspace surfaces (task list, task view, new task), the createTask agent tool, and the task/* routes.",
-            default_enabled: false,
-            env_override: .Some("COWORK_ENABLE_TASKS"),
-            restart_required: .Some(true),
-        },
-        FlagInfo {
-            id: .Workflows,
-            label: "Workflows",
-            description: "Enable the `workflow` agent tool: deterministic multi-agent orchestration driven by a sandboxed script.",
-            default_enabled: false,
-            env_override: .Some("COWORK_ENABLE_WORKFLOWS"),
-            restart_required: .Some(true),
-        },
-    ]
 }
 
 /// The flags in effect. For remote access, canvas and tasks the environment beats the saved choice.

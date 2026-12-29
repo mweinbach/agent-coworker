@@ -79,7 +79,7 @@ pub fn improve_skill(home: Home, task: SkillTask) -> SkillEdits needs { Services
     ctx.policy = .ReadOnly { network: false }
     limit_codex(home,ctx,mut auth.programs)
     let bench = std.sync.Shared.new_mutex<SkillBench>(SkillBench {})
-    defer drop_bench(move bench)
+    defer std.sync.Shared.release_mutex(move bench)
     let keys = tool_keys(home)
     let offer = skill_tools()
     let names = [t.name.clone() for t in offer]
@@ -137,8 +137,6 @@ pub fn improve_skill(home: Home, task: SkillTask) -> SkillEdits needs { Services
     }
     fail invalid("The model did not finish within $SKILL_STEPS steps.")
 }
-
-priv fn drop_bench(move b: std.sync.Shared<std.sync.Mutex<SkillBench>>) { std.sync.Shared.release_mutex(move b) }
 
 /// Codex and Claude Code run every step themselves, and come here for the tools. Nothing of their own is approved.
 priv layer SkillHost(ctx: tool_core.Context, task: SkillTask, bench: std.sync.Shared<std.sync.Mutex<SkillBench>>): agent_program.HostTools

@@ -64,8 +64,7 @@ priv fn write_new(path: str, text: str, mode: Option<u32>) needs { std.sys.Fs } 
         std.sys.Fs.sync(fd, .Stable)?
         // The umask may have taken bits away. Ignore errors on filesystems without POSIX mode bits.
         if mode is .Some(m) {
-            let applied = try { std.sys.set_file_mode(fd, m)?; true } catch { std.sys.IoError { .. } => false }
-            let _ = applied
+            let _ = try std.sys.set_file_mode(fd, m)
         }
     }
     if wrote is .Err(e) {

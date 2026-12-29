@@ -40,7 +40,7 @@ fn Pen.draw_plot(mut d: Pen, chart: Chart, c: ChartRoom, mut out: Vec<drawing.Op
     }
     area.w = std.f64.max(area.w, 4.0)
     area.h = std.f64.max(area.h, 4.0)
-    d.push_titles(titles, chart, plot, c.whole, room, area, mut out)
+    push_titles(titles, chart, plot, c.whole, room, area, mut out)
     d.paint_box(chart.plot_look, area, mut out)
     d.push_grid(chart, plot, area, mut out)
     let p = Plotter { plot, area, labels: [] }

@@ -132,7 +132,6 @@ fn Pen.draw_legend(mut d: Pen, chart: Chart, legend: Legend, mut c: ChartRoom, m
     if !is_wide { if own_w is .Some(w) { limit = std.f64.max(w * c.whole.w, size * 3.0) } }
     let room_w = if own_w is .Some(w) { std.f64.max(w * c.whole.w, size * 3.0) } else { c.room.w }
     let widths: Vec<f64> = []
-    let names: Vec<str> = []
     let layouts: Vec<u64> = []
     let widest: f64 = 0.0
     // Names below each other start at the same place.
@@ -146,7 +145,6 @@ fn Pen.draw_legend(mut d: Pen, chart: Chart, legend: Legend, mut c: ChartRoom, m
         let set = d.set_lines(style, name, room, if is_wide { 1 } else { MAX_NAME_LINES }, .Left)
         let own = std.f64.min(used + d.texts.all[set].layout.width, limit)
         layouts.push(set)
-        names.push(name)
         widths.push(own)
         widest = std.f64.max(widest, own)
     }

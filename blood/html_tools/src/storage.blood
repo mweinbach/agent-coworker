@@ -63,7 +63,7 @@ pub fn read_html_render_file(ctx: tool_core.Context, attachment_id: str) -> Opti
 
 /// For callers that have a session in addition to an ID. A different session, even on the same
 /// machine and workspace, cannot claim the render.
-pub fn read_for_session(ctx: tool_core.Context, attachment_id: str) -> Option<Vec<u8>> needs {
+fn read_for_session(ctx: tool_core.Context, attachment_id: str) -> Option<Vec<u8>> needs {
     tool_files.FileSys, tool_core.Host, std.sys.Fs,
 } {
     if !protocol.html_render.is_valid_attachment_id(attachment_id) || ctx.session_id.trim() == "" { return .None }

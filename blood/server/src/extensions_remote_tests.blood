@@ -132,13 +132,14 @@ test "a skill installs from GitHub, stays on its branch and updates to the next 
                 // A preview needs no more than what describes the skills.
                 assert !state.with({ mut s => s.asked.any({ a => a.ends_with(".txt") || a.contains("plugin") }) })
 
+                state.with { mut s => s.asked.clear() }
                 let .SkillsInstall(saved) = git_reply(home,"skills/install",r#"{"sourceInput":"acme/tools/skills","targetScope":"project","selectedSkillNames":["one"],"overwrite":false}"#,env)? else { fail harness.busy() }
                 let row = saved.event.catalog.effective_skills[0]
                 assert saved.event.catalog.installations.len() == 1 && row.description == "First version"
                 let .Some(o) = row.origin else { assert false; return .Err(harness.busy()) }
                 assert o.kind is .Github && o.commit_sha == .Some(FIRST.clone()) && o.ref == .Some("HEAD") && o.subdir == .Some("skills/one")
                 assert extension_file(config.join(row.root_dir,"ref/a file.txt"))
-                assert !state.with({ mut s => s.asked.any({ a => a.contains(FIRST) && a.contains("/two/") && a.contains("ref") }) })
+                assert !state.with({ mut s => s.asked.any({ a => a.contains(FIRST) && a.contains("/two/") }) })
 
                 let id = loose.object([("installationId",loose.text(row.installation_id))]).encode()
                 let .SkillsInstallationCheckUpdate(same) = git_reply(home,"skills/installation/checkUpdate",id,env)? else { fail harness.busy() }

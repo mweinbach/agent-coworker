@@ -5,9 +5,9 @@ namespace drawing_math
 @derive(Copy, Eq, Show)
 pub enum Case { Same, Any }
 
-/// One character of a row of runs: the run and the place where it is, and what it stands for.
+/// One character of a row of runs: its run, and what it stands for.
 @derive(Copy)
-struct Letter { run: u64, from: u64, to: u64, plain: u32, own: u32 }
+struct Letter { run: u64, plain: u32, own: u32 }
 
 /// Replaces text in the equations at or below an element, and tells how often. `x` as someone types it is also found where the
 /// file has the 𝑥 that Unicode has for equations, and a hyphen where it has a minus. The new letters look like the first of the
@@ -70,7 +70,7 @@ fn letters_of(x: office_files.Xml, row: [office_files.NodeId], case: Case) -> Ve
         let place: u64 = 0
         while place < text.len() {
             let own = std.text.decode_char(text, place)
-            out.push(Letter { run: i, from: place, to: place + own.len, plain: small_letter(plain_letter(own.c), case), own: own.c })
+            out.push(Letter { run: i, plain: small_letter(plain_letter(own.c), case), own: own.c })
             place += own.len
         }
     }

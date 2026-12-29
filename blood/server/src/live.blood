@@ -112,8 +112,8 @@ fn live_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sha
     frames
 }
 
-fn flush_agents(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
+fn flush_agents(c: model_http.Caller, home: harness.Home, mut peer: Peer)
     -> bool needs { Socket, harness.Disk, AgentPool } {
-    for frame in agent_events(home,mut peer,sticky) { if !send_text(c,frame) { return false } }
+    for frame in agent_events(home,mut peer) { if !send_text(c,frame) { return false } }
     true
 }

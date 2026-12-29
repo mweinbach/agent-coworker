@@ -80,7 +80,7 @@ test "charts say the same as in Rust" {
     provide { std.sys.Host } {
         let (wanted, parts) = (office_fixtures.json("${AREA}charts.json")?, office_fixtures.json("${AREA}sample.json")?)
         let wrong: Vec<str> = []
-        let .Object { keys: names, .. } = wanted else { return }
+        let .Object { keys: names, .. } = wanted else { assert false; return }
         let pen = Pen.empty()
         provide { drawing_fonts.FontFiles.Nothing } {
             for i in 0..names.len() {

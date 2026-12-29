@@ -104,7 +104,7 @@ test "bedrock endpoint URL validation, region extraction, and explicit endpoint 
         "https://vpce-0abc123.bedrock-runtime-fips.us-gov-west-1.vpce.amazonaws.com",
     ]
     for i in 0..good.len() {
-        assert is_valid_bedrock_bearer_endpoint_url(good[i])
+        assert is_valid_bedrock_bearer_request_url(good[i], false)
     }
     let bad: Vec<str> = [
         "http://bedrock-runtime.us-east-1.amazonaws.com",
@@ -126,7 +126,7 @@ test "bedrock endpoint URL validation, region extraction, and explicit endpoint 
         "https://bedrock-runtime.us-east-1.amazonaws.com#frag",
     ]
     for i in 0..bad.len() {
-        assert !is_valid_bedrock_bearer_endpoint_url(bad[i])
+        assert !is_valid_bedrock_bearer_request_url(bad[i], false)
     }
 
     assert bedrock_region_from_endpoint("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/") == .Some("us-gov-west-1")
@@ -143,24 +143,6 @@ test "bedrock endpoint URL validation, region extraction, and explicit endpoint 
     assert is_aws_owned_endpoint_host("bedrock-runtime.us-east-1.amazonaws.com")
     assert is_aws_owned_endpoint_host("bedrock.cn-north-1.amazonaws.com.cn")
     assert !is_aws_owned_endpoint_host("example.com")
-}
-
-test "mask_bedrock_field_values matches Rust redaction floor" {
-    let raw = env_with([
-        ("region", " us-east-1 "),
-        ("profile", "dev"),
-        ("accessKeyId", "AKIAIOSFODNN7EXAMPLE"),
-        ("secretAccessKey", "abcdefghi"),
-        ("apiKey", "123456789012"),
-        ("sessionToken", "0123456789abcdefghij"),
-    ])
-    let masked = mask_bedrock_field_values(raw)
-    assert masked.get_cloned("region") == .Some("us-east-1")
-    assert masked.get_cloned("profile") == .Some("dev")
-    assert masked.get_cloned("accessKeyId") == .Some("AKIA...MPLE")
-    assert masked.get_cloned("secretAccessKey") == .Some("••••••••")
-    assert masked.get_cloned("apiKey") == .Some("••••...12")
-    assert masked.get_cloned("sessionToken") == .Some("0123...ghij")
 }
 
 test "CredentialCache evicts expired entries and caps at 32 oldest-first" {
@@ -1162,10 +1144,10 @@ test "XML parser rejects invalid XML 1.0 char refs, mismatched prefixes, and tra
     }
 }
 
-test "profile_cache_key covers env/SSO content, profile_meta includes sso_region, HttpRequest.show redacts, scrub and wipe work" {
-    let k_base = profile_cache_key("/h", "p", "us-east-1", .Some("[profile p]\n"), .None, Map.new(), .None)
-    let k_sts = profile_cache_key("/h", "p", "us-east-1", .Some("[profile p]\n"), .None, env_with([("AWS_ENDPOINT_URL_STS", "https://sts.local")]), .None)
-    let k_sso = profile_cache_key("/h", "p", "us-east-1", .Some("[profile p]\n"), .None, Map.new(), .Some("{\"accessToken\":\"a\"}"))
+test "hash_profile_cache_key covers env/SSO content, profile_meta includes sso_region, HttpRequest.show redacts, scrub and wipe work" {
+    let k_base = hash_profile_cache_key("/h", "p", "us-east-1", .Some("[profile p]\n"), .None, Map.new(), false, "")
+    let k_sts = hash_profile_cache_key("/h", "p", "us-east-1", .Some("[profile p]\n"), .None, env_with([("AWS_ENDPOINT_URL_STS", "https://sts.local")]), false, "")
+    let k_sso = hash_profile_cache_key("/h", "p", "us-east-1", .Some("[profile p]\n"), .None, Map.new(), true, "{\"accessToken\":\"a\"}")
     assert k_base != k_sts
     assert k_base != k_sso
     assert k_sts != k_sso

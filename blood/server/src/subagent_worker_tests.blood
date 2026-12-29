@@ -83,14 +83,12 @@ test "background worker runs a child on the real harness and a loopback-only pro
         assert summary.latest_assistant_text == .Some("Offline result")
         assert summary.session_usage is .Some(u) && u.total_tokens == 11
         assert summary.last_turn_usage is .Some(t) && t.prompt_tokens == 8
-        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
-        defer close_agent_clients(move sticky)
         let peer = Peer { agent_owner: "watch", ready: true, initialized: true }
-        let frames = agent_events(home,mut peer,sticky)
+        let frames = agent_events(home,mut peer)
         assert frames.any({ raw => raw.contains("agentStatus") && raw.contains("completed") })
         assert frames.any({ raw => raw.contains("turn/completed") })
         // Its usage reaches the window as well, though the journal has no place for it.
         assert frames.any({ raw => raw.contains("cowork/session/turnUsage") && raw.contains(ticket.agent) })
-        assert agent_events(home,mut peer,sticky).is_empty()
+        assert agent_events(home,mut peer).is_empty()
     }
 }

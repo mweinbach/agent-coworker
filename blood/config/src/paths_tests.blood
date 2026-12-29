@@ -96,6 +96,5 @@ test "protected folders are found by name, whatever the case where case doesn't 
 }
 
 test "the page token is Rust's" {
-    assert html_render_token("tok", "att") == sha256_hex("cowork-html-render-v1:tok:att")
-    assert html_render_token("tok", "att").len() == 64
+    assert html_render_token("tok", "att") == "6675dc27081ccd3df532f52a89e0dd717700a626faccb883ede27730a9640039"
 }

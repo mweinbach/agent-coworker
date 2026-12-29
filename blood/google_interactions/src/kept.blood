@@ -3,32 +3,32 @@ namespace google_interactions
 
 /// What Google has of a conversation.
 @derive(Eq)
-pub struct Kept {
+struct Kept {
     /// The last answer, which stands for everything before it too.
-    pub interaction_id: str,
+    interaction_id: str,
     /// How many of the request's messages that is.
-    pub messages: u64,
+    messages: u64,
     /// The prompt and our tools as the conversation began. Every request repeats them, or Google's cache is lost.
-    pub system_prompt: str,
-    pub tools: Vec<inference.ToolDefinition>,
+    system_prompt: str,
+    tools: Vec<inference.ToolDefinition>,
     /// Google refused its own tools before.
-    pub without_native_tools: bool = false,
+    without_native_tools: bool = false,
     /// What the model still has to be told about the prompt and the tools.
-    pub change: Option<Change> = .None,
+    change: Option<Change> = .None,
     /// Whether the prompt or the tools aren't what they were at the beginning.
-    pub has_changed: bool = false,
+    has_changed: bool = false,
     /// Whether the last thing Google has is something the model said. Only then can rules come next.
-    pub ends_with_answer: bool,
+    ends_with_answer: bool,
 }
 
 /// New rules and tools in the middle of a conversation.
 @derive(Eq)
-pub struct Change {
-    pub texts: Vec<str> = [],
+struct Change {
+    texts: Vec<str> = [],
     /// The names of the tools that are gone.
-    pub removed: Vec<str> = [],
+    removed: Vec<str> = [],
     /// A tool that isn't the same any more is in both lists. Google takes the removed ones first.
-    pub added: Vec<inference.ToolDefinition> = [],
+    added: Vec<inference.ToolDefinition> = [],
 }
 
 fn Change.is_empty(c: Change) -> bool { c.texts.len() == 0 && c.removed.len() == 0 && c.added.len() == 0 }

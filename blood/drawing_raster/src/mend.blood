@@ -7,7 +7,7 @@ namespace drawing_raster
 struct Codes { counts: [u8; 16], symbols: Vec<u8> }
 
 @derive(Copy)
-struct JpegPart { id: u8, across: u64, down: u64, dc: u64, ac: u64 }
+struct JpegPart { id: u8, across: u64, down: u64 }
 
 /// Reads the bits of a scan. `used` bits of the byte at `at` are done.
 @derive(Copy)
@@ -138,7 +138,7 @@ fn mended_jpeg(data: [u8]) -> Option<Vec<u8>> {
                     let sides = part[7 + i * 3].to_u64()
                     let (across, down) = (sides >> 4, sides & 15)
                     if across == 0 || down == 0 || across > 4 || down > 4 { return .None }
-                    parts.push(JpegPart { id: part[6 + i * 3], across, down, dc: 0, ac: 0 })
+                    parts.push(JpegPart { id: part[6 + i * 3], across, down })
                 }
             }
             0xdd => if part.len >= 2 { interval = big_u16(part, 0) }

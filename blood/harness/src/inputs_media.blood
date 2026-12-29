@@ -252,8 +252,3 @@ pub fn resolve_input_at(home: Home, data: storage.SessionData, input: TurnInput,
     let input_for_turn = prepare_input_at(home, data, input, id)?
     move input_for_turn.user
 }
-
-pub fn resolve_input(data: storage.SessionData, input: TurnInput, id: str) -> inference.Message needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
-    let home = Home { cwd: data.working_directory.clone(), root: config.join(data.working_directory,".cowork"), provider: data.provider, model: data.model.clone() }
-    resolve_input_at(home,data,input,id)?
-}

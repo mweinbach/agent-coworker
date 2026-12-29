@@ -15,9 +15,6 @@ namespace harness
 @derive(Copy,Eq)
 priv enum NativeKind { Read, Search, Write, Shell, ShellControl, WebSearch, Mcp, Subagent, Skill, AskUser, Session }
 
-@derive(Copy)
-priv enum NativeAnswer { Allowed, Ask }
-
 priv struct NativeCall { name: str, kind: NativeKind, input: std.json.Value, paths: Vec<str> = [], title: str = "" }
 
 priv const FILE_KEYS: [str; 18] = [

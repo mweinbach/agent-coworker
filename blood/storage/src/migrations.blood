@@ -1,8 +1,6 @@
 /// Brings `sessions.db` up to schema version 29, from any earlier version either build wrote.
 namespace storage
 
-pub const LATEST_SCHEMA_VERSION: u32 = 29
-
 /// Imports `sessions/*.json` from before `sessions.db`. It runs last, because it needs every column.
 pub const LEGACY_IMPORT_VERSION: u32 = 2
 

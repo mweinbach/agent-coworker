@@ -19,6 +19,5 @@ test "memory slugs and folder keys match TypeScript" {
         assert listed_slug("foo.md.md") == .Some("foo.md")
         assert listed_slug("MEMORY.MD") == .None
         assert listed_slug("🚀") == .None
-        assert slugify("a b_c/9") == "a-b-c-9"
     }
 }

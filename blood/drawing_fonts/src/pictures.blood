@@ -40,7 +40,7 @@ pub struct GlyphPicture {
 const MAX_STRIKES: u64 = 256
 const PNG_SIGNATURE: u64 = 0x89504e47
 
-fn read_picture_table(d: [u8], tables: [Table], glyphs: u64, far: Option<FarTable>) -> PictureTable {
+fn read_picture_table(d: [u8], tables: [Table], far: Option<FarTable>) -> PictureTable {
     let near = table_of(tables, SBIX)
     let list = table_of(tables, CBLC)
     if near.is_some() || (far.is_some() && list.is_none()) {

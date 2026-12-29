@@ -122,7 +122,6 @@ fn Tree.is_linear(t: Tree, node: u64) -> bool {
         if at == 0 { return true }
         at = t.nodes[at].parent
     }
-    true
 }
 
 /// The input that a step names. A name that nobody has given means the step before.

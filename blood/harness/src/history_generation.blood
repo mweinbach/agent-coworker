@@ -229,7 +229,6 @@ fn extract_memory_history(home: Home, data: storage.SessionData, folder: Option<
     let through = start
     for i in 0..batches.len() {
         let batch = batches[i]
-        if batch.transcript == "" { through = batch.through; continue }
         let known = provide { tool_core.NoHost } { known_notes(home,folder) }
         let reply = match MemoryExtractor.extract(batch.prompt(i+1,known.view_of())) {
             .Ok(said) => said

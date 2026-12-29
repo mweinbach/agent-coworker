@@ -546,11 +546,8 @@ priv fn resolve_container_uri(env: Map<str, str>) -> str fails { AuthError } {
         }
         let sep = if rel.starts_with("/") { "" } else { "/" }
         let full = "${ECS_CONTAINER_CREDENTIALS_HOST}${sep}${rel}"
-        let parsed = try { parse_url(full)? } catch {
+        let _ = try { parse_url(full)? } catch {
             AuthError { message } => fail auth_err("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI is not a valid URI: ${message}")
-        }
-        if parsed.has_fragment {
-            fail auth_err("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must not contain a fragment")
         }
         return full
     }
@@ -943,7 +940,7 @@ priv fn parse_sso_oidc_refresh_response(
     }
     let updated = CachedSsoToken.empty()
     updated.access_token = std.Redacted.new(move new_at)
-    updated.expires_at_ms = sat_add_i64(now_ms, sat_mul_i64(exp_in, 1_000))
+    updated.expires_at_ms = std.i64.saturating_add(now_ms, std.i64.saturating_mul(exp_in, 1_000))
     updated.client_id = previous.client_id.clone()
     updated.has_client_id = previous.has_client_id
     updated.client_secret = clone_redacted(previous.client_secret)

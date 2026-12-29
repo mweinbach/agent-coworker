@@ -259,7 +259,8 @@ fn Book.layers(mut d: Book, op: str, a: std.json.Value) -> std.json.Value fails 
         let off = d.items(config,"OFF")
         let locked = d.items(config,"Locked")
         let layers = d.items(catalog,"OCGs")
-        let default_state = option_name(d.tag(config,"BaseState"),"ON")
+        let default_state = d.tag(config,"BaseState")
+        if default_state.is_empty() { default_state = "ON" }
         if layers.len + on.len + off.len + locked.len > 4000 { fail tool_core.error(TOO_BIG) }
         let pages = std.BTreeMap.new<u64,Vec<u64>>()
         let spent: u64 = 0
@@ -343,7 +344,6 @@ fn Book.layers(mut d: Book, op: str, a: std.json.Value) -> std.json.Value fails 
         ("visible",loose.flag(!included(d.items(conf, "OFF"), layer))), ("locked",loose.flag(included(d.items(conf,"Locked"),layer)))])
     if op == "add_layer" { result } else { changed(result, "updated", loose.flag(true)) }
 }
-fn option_name(s: str, fallback: str) -> str { if s.is_empty() { fallback.clone() } else { s.clone() } }
 
 fn Book.document_ocr(mut d: Book, a: std.json.Value) -> std.json.Value needs { Ocr, tool_core.Host } fails { tool_core.Error } {
     let force = args_present(a,"pages")

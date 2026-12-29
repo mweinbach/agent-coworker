@@ -18,7 +18,7 @@ test "all that the user sent during a step goes into the next one" {
         let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
         defer std.sync.Shared.release_mutex(move heard)
         let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(job.record.session_id,job.id) })
-        defer dispose(move sink)
+        defer std.sync.Shared.release_mutex(move sink)
         let budget: u64 = 1_000_000
         let messages: Vec<inference.Message> = []
         provide { Queued(waiting) } {

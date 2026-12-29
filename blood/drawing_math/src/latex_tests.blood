@@ -34,8 +34,7 @@ test "other ways to write the same" {
         (r"\mathrm{sin}x", r"\sin x"), (r"{\bf v}w", r"\mathbf{v}w"), (r"a % comment", "a"), (r"\left<x\right>", r"\left\langle x\right\rangle"), (r"x''", "x''"), (r"\label{e}x\nonumber", "x"), (r"\displaystyle x", "x"),
     ]
     for (text, wanted) in pairs {
-        let own = "${text.replace("$$x$$", "$$x$$")}"
-        assert_text(parse_latex(own)?.to_latex(), wanted)
+        assert_text(parse_latex(text)?.to_latex(), wanted)
     }
     assert parse_latex(r"\[x\]")?.is_display
     assert !parse_latex(r"\(x\)")?.is_display

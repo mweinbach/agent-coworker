@@ -233,7 +233,7 @@ priv fn is_git_listing(path: str, roots: Vec<str>, kind: protocol.ImportListKind
     false
 }
 
-priv struct GitTree { commit: str, paths: Vec<str>, bytes: u64, links: u64 }
+priv struct GitTree { commit: str, paths: Vec<str>, links: u64 }
 
 /// The files below the folder of `s`, at the commit that its version means now.
 priv fn GitHub.tree(g: GitHub, s: GitSource) -> GitTree needs { GitIo } fails { protocol.Fault } {
@@ -245,7 +245,7 @@ priv fn GitHub.tree(g: GitHub, s: GitSource) -> GitTree needs { GitIo } fails { 
     let doc = g.json("${g.api}/repos/${s.slug()}/git/trees/$commit?recursive=1",what)?
     // A part of the list would install a part of a skill.
     if loose.member(doc,"truncated") is .Some(v) && v.as_bool() == .Some(true) { fail extension_error("${s.slug()} has too many files to install from.") }
-    let out = GitTree { commit, paths: [], bytes: 0, links: 0 }
+    let out = GitTree { commit, paths: [], links: 0 }
     let head = if s.folder == "" { "" } else { "${s.folder}/" }
     for item in loose.items_of(loose.member(doc,"tree") ?? .Null) {
         let path = loose.string_at(item,"path") ?? ""

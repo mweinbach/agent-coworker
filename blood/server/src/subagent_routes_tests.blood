@@ -72,12 +72,10 @@ test "all public child methods share a durable owner and a bounded turn queue" {
         let other = harness.load_child_job(home,harness.ChildClaim { parent: parent.clone(), agent: ticket.agent.clone(), turn: second.turn.clone(), message: second.message.clone() })?
         harness.save(home,other,harness.Finished { messages: [], text: "Done", success: true })?
         assert agent_done(home,second)?.is_none()
-        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
-        defer close_agent_clients(move sticky)
         let peer = Peer { agent_owner: "socket-a", ready: true, initialized: true }
-        let received = agent_events(home,mut peer,sticky)
+        let received = agent_events(home,mut peer)
         assert received.any({ frame => frame.contains("agentWaitResult") && frame.contains("completed") })
-        assert agent_events(home,mut peer,sticky).is_empty()
+        assert agent_events(home,mut peer).is_empty()
         let available = wait_agents(home,waited)?
         assert !available.timed_out && available.ready_agent_ids == [ticket.agent.clone()]
         let .Some(closed) = subagent_route(home,.SessionAgentClose(ids.clone()),.Number(4))? else { assert false; return }

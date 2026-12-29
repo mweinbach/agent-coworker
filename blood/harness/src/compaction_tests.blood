@@ -79,7 +79,7 @@ test "A single context recovery retains all instructions and the complete latest
     assert !c.fit(rows, MAX_HISTORY_BYTES + 1)
     assert c.fit(rows, 0)
     assert !c.active()
-    assert c.overflow(inference.CallError { message: "maximum context length" })
+    assert is_context_overflow(inference.CallError { message: "maximum context length" })
     assert is_context_overflow(inference.CallError.in_stream("context_length_exceeded","input"))
     assert !is_context_overflow(inference.CallError { message: "context window exceeded", status: .Some(401) })
     assert !is_context_overflow(inference.CallError.network("rate limit or request timed out"))

@@ -107,6 +107,7 @@ priv fn tell(sink: std.sync.Shared<std.sync.Mutex<Collected>>, notices: Vec<prot
     sink.with_mutex { mut s => s.emit(notices) }
 }
 
+// Blood 0.0.26 rejects `defer std.sync.Shared.release_mutex(...)` directly inside a `layer`.
 priv fn dispose(move sink: std.sync.Shared<std.sync.Mutex<Collected>>) { std.sync.Shared.release_mutex(move sink) }
 
 priv layer Events(move saved: std.sync.Shared<std.sync.Mutex<Collected>>, move provider: str): inference.StreamOutput needs { Delivery } {
@@ -180,7 +181,7 @@ pub fn run_with_access(home: Home, j: Job, control: ToolAccess) -> Completion ne
     let sink = std.sync.Shared.new_mutex<Collected>(Collected {
         project: inference.TurnProjector.new(j.record.session_id,j.id), retries: Attempts { targets: j.retry_targets.clone() },
     })
-    defer dispose(move sink)
+    defer std.sync.Shared.release_mutex(move sink)
     let result = tools.with_turn<Result<Finished,protocol.Fault>>(plan.setup) { turn =>
         try converse(home, j, plan, auth, turn, sink)
     } catch { e => fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR,"Could not prepare the tools. ${e.message}") }
@@ -317,7 +318,7 @@ priv fn converse(
             try providers.step(spec, request, plan.catalog, home.proxies(), mut aws, auth.programs)
         }
         add_taken(mut budget,mut messages,heard) catch { f => { stop = .Some(Stop.of_fault(f)); break } }
-        if answer is .Err(e) && compact.overflow(e) && compact.recover(messages.view_of()) && round < rounds {
+        if answer is .Err(e) && is_context_overflow(e) && compact.recover(messages.view_of()) && round < rounds {
             state.continuation = .None
             continue
         }

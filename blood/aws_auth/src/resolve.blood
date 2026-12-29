@@ -62,7 +62,7 @@ pub fn CredentialCache.get(c: CredentialCache, key: str, now_ms: i64, mono_ms: i
     for i in 0..c.entries.len() {
         if c.entries[i].key == key {
             let expires_soon = c.entries[i].credentials.has_expiry
-                && sat_sub_i64(c.entries[i].credentials.expires_at_ms, now_ms) <= CREDENTIALS_REFRESH_MARGIN_MS
+                && std.i64.saturating_sub(c.entries[i].credentials.expires_at_ms, now_ms) <= CREDENTIALS_REFRESH_MARGIN_MS
             if mono_ms < c.entries[i].refresh_at_mono_ms && !expires_soon {
                 return .Some(c.entries[i].credentials.clone_creds())
             }
@@ -151,7 +151,7 @@ pub fn CredentialCache.cache_credentials(
     mono_ms: i64,
 ) -> Credentials fails { AuthError } {
     let ttl_ms: i64 = if credentials.has_expiry {
-        let remaining = sat_sub_i64(credentials.expires_at_ms, now_ms)
+        let remaining = std.i64.saturating_sub(credentials.expires_at_ms, now_ms)
         if remaining <= 0 {
             credentials.wipe()
             fail auth_err("the credential source returned already-expired credentials")
@@ -159,11 +159,11 @@ pub fn CredentialCache.cache_credentials(
         if remaining <= CREDENTIALS_REFRESH_MARGIN_MS {
             return credentials
         }
-        sat_sub_i64(remaining, CREDENTIALS_REFRESH_MARGIN_MS)
+        std.i64.saturating_sub(remaining, CREDENTIALS_REFRESH_MARGIN_MS)
     } else {
         CREDENTIALS_NON_EXPIRING_TTL_MS
     }
-    let refresh_at_mono_ms = sat_add_i64(mono_ms, ttl_ms)
+    let refresh_at_mono_ms = std.i64.saturating_add(mono_ms, ttl_ms)
     if refresh_at_mono_ms <= mono_ms {
         return credentials
     }
@@ -226,25 +226,6 @@ priv fn push_profile_env_keys(mut b: std.bytes.Bytes, env: Map<str, str>) {
     ]
     for i in 0..keys.len() {
         push_env_trimmed_len_prefixed(mut b, env, keys[i])
-    }
-}
-
-/// Deterministic SHA-256 cache key covering `home_dir`, `profile_name`,
-/// `sts_region`, the exact `~/.aws/config` and `~/.aws/credentials` contents,
-/// credential/endpoint-affecting environment variables, and the relevant SSO
-/// cache file contents (when present).
-pub fn profile_cache_key(
-    home_dir: str,
-    profile_name: str,
-    sts_region: str,
-    config_ini: Option<str>,
-    credentials_ini: Option<str>,
-    env: Map<str, str>,
-    sso_cache_content: Option<str>,
-) -> str {
-    match sso_cache_content {
-        .Some(c) => hash_profile_cache_key(home_dir, profile_name, sts_region, config_ini, credentials_ini, env, true, c),
-        .None => hash_profile_cache_key(home_dir, profile_name, sts_region, config_ini, credentials_ini, env, false, ""),
     }
 }
 
@@ -1152,7 +1133,7 @@ priv fn handle_sso_cache_content(
     }
     let is_session = s.plan.sso_session_name.is_some()
     let expired = tok.expires_at_ms <= s.now_ms
-    let expires_soon = sat_sub_i64(tok.expires_at_ms, SSO_TOKEN_REFRESH_BUFFER_MS) <= s.now_ms
+    let expires_soon = std.i64.saturating_sub(tok.expires_at_ms, SSO_TOKEN_REFRESH_BUFFER_MS) <= s.now_ms
     let refreshable = is_session && tok.can_refresh(s.now_ms)
     s.sso_token.wipe()
     s.sso_token = move tok

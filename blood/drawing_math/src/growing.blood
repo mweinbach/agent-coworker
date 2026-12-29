@@ -10,7 +10,7 @@ fn Setter.grown(mut s: Setter, mut r: drawing_text.FontReader, sign: str, need: 
     if !is_sound(need) || has >= need { return (p, false) }
     let size = s.size(look, level)
     let color = s.color(look)
-    let biggest = p.clone_glyph()
+    let biggest = p.glyph
     if p.glyph is .Some(g) {
         if s.growth(r, g.face, g.id, goes) is .Some(growth) {
             let scale = g.size / std.f64.max(r.book().units_per_em(g.face), 1.0)
@@ -30,8 +30,6 @@ fn Setter.grown(mut s: Setter, mut r: drawing_text.FontReader, sign: str, need: 
     if outline is .Some(found) { return (drawn_outline(found.0, found.1, need, Look { size, rule: s.constants.rule, color }, goes), true) }
     (stretched(r, move p, need, goes), true)
 }
-
-fn Piece.clone_glyph(p: Piece) -> Option<OneGlyph> { p.glyph }
 
 fn Setter.growth(s: Setter, r: drawing_text.FontReader, face: drawing.FaceId, glyph: u32, goes: Direction) -> Option<Growth> {
     let table = r.book().font(face).table("MATH")?

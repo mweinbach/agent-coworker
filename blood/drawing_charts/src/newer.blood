@@ -548,9 +548,8 @@ fn short_number(value: f64) -> str {
 /// The width of automatic bins, by the rule of Scott. The numbers are in order.
 fn usual_width(all: Vec<f64>, reach: f64) -> f64 {
     let count = all.len().to_f64()
-    let (mean, spread) = spread_of(all)
+    let (_, spread) = spread_of(all)
     let width = 3.5 * spread / std.f64.cbrt(count)
-    let _ = mean
     if !(width > 0.0) || !drawing.is_finite(width) { return reach }
     // Two digits are enough.
     let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(width)) - 1.0)

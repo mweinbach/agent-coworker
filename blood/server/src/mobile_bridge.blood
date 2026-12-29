@@ -257,7 +257,7 @@ priv fn too_many_watches(d: MobileDevice, input: protocol.Incoming) -> bool {
     d.peer.watches.len() >= MOBILE_THREADS
 }
 
-priv fn MobileDevice.route(mut d: MobileDevice, home: harness.Home, device: str, input: protocol.Incoming, raw: str,
+priv fn MobileDevice.route(mut d: MobileDevice, home: harness.Home, input: protocol.Incoming, raw: str,
     control: Option<Vec<str>>, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> MobileReply needs { LiveEffects } {
     if input is .Notification { method, params } {
         let problem: Option<protocol.Fault> = .None
@@ -384,7 +384,7 @@ fn mobile_rpc(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients
                 let error = protocol.refuse(.Some(id.clone()),harness.invalid("Too many watched threads or invalid thread id."))
                 reply = .Some(MobileReply { status: 200, body: error })
             } else {
-                reply = .Some(d.route(home,device,message,data,control,sticky))
+                reply = .Some(d.route(home,message,data,control,sticky))
             }
         }
         b.keep(device,move d)

@@ -69,6 +69,7 @@ impl IsolatedServerEnv {
             base.join("desktop").to_string_lossy().into_owned(),
         );
         env.insert("COWORK_DISABLE_RUNTIME".into(), "1".into());
+        env.insert("COWORK_APPLE_FOUNDATION_TITLES".into(), "0".into());
         // Spawned server binaries must not download the models.dev catalog in tests.
         env.insert("COWORK_MODELS_DEV_REFRESH".into(), "0".into());
         env.insert("COWORK_DISABLE_BROWSER_OPEN".into(), "1".into());

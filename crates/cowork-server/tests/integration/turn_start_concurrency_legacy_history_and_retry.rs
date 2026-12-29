@@ -131,6 +131,7 @@ impl Env {
             home.join(".cowork").to_string_lossy().into_owned(),
         );
         env.insert("COWORK_DISABLE_RUNTIME".into(), "1".into());
+        env.insert("COWORK_APPLE_FOUNDATION_TITLES".into(), "0".into());
         env.insert("COWORK_RUNTIME_ALLOW_NETWORK".into(), "0".into());
         env.insert(
             "PATH".into(),

@@ -48,6 +48,7 @@ impl IsolatedEnv {
         env.insert("COWORK_ELECTRON_USER_DATA_DIR".into(), userdata.clone());
         env.insert("COWORK_DESKTOP_USER_DATA_DIR".into(), userdata);
         env.insert("COWORK_DISABLE_RUNTIME".into(), "1".into());
+        env.insert("COWORK_APPLE_FOUNDATION_TITLES".into(), "0".into());
         env.insert("COWORK_RUNTIME_ALLOW_NETWORK".into(), "0".into());
         env.insert("COWORK_DISABLE_BROWSER_OPEN".into(), "1".into());
         // Keep every discovery/status path on an unused loopback port.

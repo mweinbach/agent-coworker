@@ -96,6 +96,7 @@ async fn direct_mode_ticket_hosts_include_the_lan_address() {
         env.insert(key.into(), userdata_dir.to_string_lossy().into_owned());
     }
     env.insert("COWORK_DISABLE_RUNTIME".into(), "1".into());
+    env.insert("COWORK_APPLE_FOUNDATION_TITLES".into(), "0".into());
     env.insert("COWORK_RUNTIME_ALLOW_NETWORK".into(), "0".into());
     env.insert("COWORK_OPENTUNNEL_DISABLE".into(), "1".into());
     env.insert("LM_STUDIO_BASE_URL".into(), "http://127.0.0.1:9".into());

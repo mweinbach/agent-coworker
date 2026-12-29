@@ -1128,6 +1128,7 @@ describe("raw loop attempts and repair", () => {
                   OPENAI_API_KEY: "sk-test-live-repair",
                   OPENAI_BASE_URL: `http://127.0.0.1:${String(port)}/v1`,
                   COWORK_DISABLE_NETWORK_TELEMETRY: "1",
+                  COWORK_APPLE_FOUNDATION_TITLES: "0",
                 },
               }),
             log: () => {
@@ -1233,6 +1234,7 @@ describe("raw loop isolated server home", () => {
         USERPROFILE: devHome,
         COWORK_HOME_OVERRIDE: devHome,
         COWORK_DISABLE_NETWORK_TELEMETRY: "1",
+        COWORK_APPLE_FOUNDATION_TITLES: "0",
         LM_STUDIO_BASE_URL: model.baseUrl,
       },
     });

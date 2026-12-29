@@ -69,6 +69,7 @@ impl Iso {
             base.join("desktop").to_string_lossy().into_owned(),
         );
         env.insert("COWORK_DISABLE_RUNTIME".into(), "1".into());
+        env.insert("COWORK_APPLE_FOUNDATION_TITLES".into(), "0".into());
         env.insert("COWORK_RUNTIME_ALLOW_NETWORK".into(), "0".into());
         env.insert("AGENT_PROVIDER".into(), "openai".into());
         env.insert("COWORK_WEB_DESKTOP_SERVICE".into(), "1".into());

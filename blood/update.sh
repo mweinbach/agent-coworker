@@ -7,8 +7,10 @@
 #   - pdf, svg, ui and xml, using the release of the compiler that just got installed
 # It also turns the JSON files in ../config into Blood code for `config_core`, the files in ../prompts into Blood code for
 # `prompts`, and Noto Sans into Blood code for `drawing_fonts`.
-# Git ignores all of it. Set BLOOD_VERSION=X.Y.Z to try an older compiler.
+# Git ignores all of it. Set BLOOD_VERSION=X.Y.Z to try another compiler.
 set -euo pipefail
+# 0.0.26 renamed and removed things that the port uses. Held here until the port builds with it; then drop this line.
+export BLOOD_VERSION="${BLOOD_VERSION:-0.0.25}"
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 root="${BLOOD_HOME:-$HOME/.blood}"
@@ -71,6 +73,10 @@ done
 tar -xzf "$tmp/blood.tar.gz" -C "$tmp" "blood-$version/pkg/ui/desktop"
 mv "$tmp/blood-$version/pkg/ui/desktop" pkg/ui_desktop
 perl -pi -e 's/\bui\.desktop/ui_desktop/g; s{pkg/ui/desktop/}{pkg/ui_desktop/}g' pkg/ui_desktop/*.blood
+# `walk` reads Git's settings with this part of `git` since Blood 0.0.26.
+if tar -xzf "$tmp/blood.tar.gz" -C "$tmp" "blood-$version/pkg/git/config" 2>/dev/null; then
+  mv "$tmp/blood-$version/pkg/git/config" pkg/git_config
+fi
 
 "$blood" pkg lock
 

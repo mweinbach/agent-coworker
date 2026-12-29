@@ -241,7 +241,7 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
                 }
             }
         }
-        if !step.pictures.is_empty() { trace_pictures(s,mut v,p,step.pictures,wide) }
+        if !step.pictures.is_empty() { gallery(s,mut v,p,step.pictures,std.num.min(420.0,wide)) }
         if step.cut { line(mut v,"Output truncated",p.warning,12.5) }
         if !d.patch.is_empty() { change_view(mut v,p,d,step.state == .Done,step.split,s.row_number(at),wide) }
         if step.raw { code_panel(s,mut v,p,"raw",d,key,wide) }
@@ -426,11 +426,6 @@ priv fn half(mut v: ui.View<Msg>, p: Paint, key: str, l: PatchLine, left: bool, 
         sign(mut v,p,l.kind,t)
         set_text(mut v,"line",l.text,t,width-64.0)
     }
-}
-
-/// The pictures that a step read or found, at most 420 by 280.
-priv fn trace_pictures(s: State, mut v: ui.View<Msg>, p: Paint, pictures: Vec<Picture>, width: f32) {
-    gallery(s,mut v,p,pictures,std.num.min(420.0,width))
 }
 
 /// What a press in a group does.

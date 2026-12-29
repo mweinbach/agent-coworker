@@ -90,7 +90,7 @@ test "links open files of the project and headings, ask before the web, and stay
         assert document_target(root,t.folder,"../../../etc/passwd").is_none() && document_target(root,t.folder,"javascript:alert").is_none()
         assert s.preview.text.top == 0.0
         s.press(s.spot(0,6),1)
-        let first = s.preview.text.top_place() ?? return
+        let .Some(first) = s.preview.text.top_place() else { assert false; return }
         assert s.preview.text.top > 1000.0
         assert s.preview.text.read.parts[first.place.part].text is "Far away" | "Line 199"
         s.act(.Reading(.Edge(false)))
@@ -136,18 +136,19 @@ test "another width or zoom and a changed file keep the place that was read" {
         s.settle_text()
         s.act(.Reading(.Scroll { dx: 0.0, dy: 9000.0, sway: 0 }))
         s.settle_text()
-        let before = (s.preview.text.top_place() ?? return).place.part
+        let .Some(first) = s.preview.text.top_place() else { assert false; return }
+        let before = first.place.part
         assert before > 50
         s.preview.text.pane = ui.Size { w: 900.0, h: 300.0 }
         s.settle_text()
-        assert (s.preview.text.top_place() ?? return).place.part == before
+        assert s.preview.text.top_place() is .Some(at_resize) && at_resize.place.part == before
         s.act(.Zoom(50))
         s.settle_text()
-        assert (s.preview.text.top_place() ?? return).place.part == before
+        assert s.preview.text.top_place() is .Some(at_zoom) && at_zoom.place.part == before
         body.push("One more.")
         s.accept_job(.Document { stamp: s.browser.stamp, result: try document(s.preview.path,std.bytes.of_str(body)) })
         s.settle_text()
-        assert (s.preview.text.top_place() ?? return).place.part == before && s.preview.zoom == 150
+        assert s.preview.text.top_place() is .Some(at_reload) && at_reload.place.part == before && s.preview.zoom == 150
     }
 }
 

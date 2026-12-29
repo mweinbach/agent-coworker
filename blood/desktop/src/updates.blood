@@ -156,10 +156,10 @@ fn update_worker(own: Option<self_update.Own>, asks: std.sync.Channel<UpdateAsk>
 }
 
 /// What is left to do once the window is gone.
-struct Leaving { ready: Option<self_update.Ready> = .None, restart: bool = false, busy: bool = false, home: str = "", from: str = "" }
+struct Leaving { ready: Option<self_update.Ready> = .None, restart: bool = false, busy: bool = false, home: str = "" }
 
 fn State.leaving(s: State) -> Leaving {
-    Leaving { ready: s.update.ready.clone(), restart: s.update.restart, busy: s.update.busy, home: s.home.clone(), from: s.release.current_version.clone() }
+    Leaving { ready: s.update.ready.clone(), restart: s.update.restart, busy: s.update.busy, home: s.home.clone() }
 }
 
 /// Puts the update in place, and opens the app again if that was asked for. It opens again after a failure too, to say so.

@@ -2,7 +2,7 @@ namespace desktop
 
 priv fn requests(s: State, method: str) -> u64 { s.effects.count({ e => e is .Send(f) && f.contains(method) }) }
 
-/// Rows `from..to` of a list of `total` chats. Every tenth one is pinned.
+/// Rows `from..to` of a list of `total` chats. Chat 250 is pinned.
 priv fn rows(from: u64, to: u64, total: u64) -> std.json.Value {
     let all: Vec<std.json.Value> = []
     for i in from..to {

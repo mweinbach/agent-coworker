@@ -190,8 +190,8 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
             if turn == "" { v.row("rest",ui.Box { pad: ui.Insets.xy(12.0,8.0) }) { mut v => caption(mut v,"count","${g.total-g.from-g.rows.len()} more rows",q.dim,13.0,0,false) }; return }
             v.row("foot",ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
                 caption(mut v,"count","${g.from+1}–${g.from+g.rows.len()} of ${g.total}",q.dim,12.0,0,true)
-                tone_button(mut v,q,"before","Prev","",.Quiet,if g.page == 0 || turn == "" { .None } else { .Some(b.does(turn,number(g.page-1))) })
-                tone_button(mut v,q,"after","Next","",.Quiet,if g.page+1 >= g.pages || turn == "" { .None } else { .Some(b.does(turn,number(g.page+1))) })
+                tone_button(mut v,q,"before","Prev","",.Quiet,if g.page == 0 { .None } else { .Some(b.does(turn,number(g.page-1))) })
+                tone_button(mut v,q,"after","Next","",.Quiet,if g.page+1 >= g.pages { .None } else { .Some(b.does(turn,number(g.page+1))) })
             }
         }
     }

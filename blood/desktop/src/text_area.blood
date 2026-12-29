@@ -222,20 +222,19 @@ fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hin
         // The frame clips only what is inside it, and the words lie over it.
         v.col("lines",ui.Box { h: .Fill, style: v.style(ui.Style { radius: 8.0, clip_children: true }), pad: ui.Insets.xy(10.0,if a.secret { 6.0 } else { 8.0 }) }) { mut v =>
             v.decorative()
-            if value == "" && !on { area_line(mut v,p,0,hint,p.faint) }
+            if value == "" && !on { area_line(mut v,0,hint,p.faint) }
             for i in top..std.num.min(l.lines.len(),top+a.rows) {
                 let (start,end) = l.lines[i]
                 v.stack_ix(i+1,ui.Box { h: .Fixed { pt: AREA_LINE } }) { mut v =>
                     if on { selected_part(mut v,p,l,places,i,shown,face) }
-                    area_line(mut v,p,0,shown[start..end],p.text)
+                    area_line(mut v,0,shown[start..end],p.text)
                 }
             }
         }
     }
 }
 
-priv fn area_line(mut v: ui.View<Msg>, p: Paint, i: u64, words: str, ink: ui.Color) {
-    let _ = p
+priv fn area_line(mut v: ui.View<Msg>, i: u64, words: str, ink: ui.Color) {
     let style = v.style(ui.Style { color: .Some(ink), font: font(14.0,0) })
     v.text_box("text-$i",words,.Fixed { pt: 4000.0 },.Fixed { pt: AREA_LINE },style)
 }

@@ -226,7 +226,7 @@ test "a renamed folder takes its open files, folders and attachments along" {
 
 test "a new name never replaces a file, even one that differs only in case" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("rename-") ?? return
+        let dir = std.r#test.TempDir.with_prefix("rename-")?
         let root = std.sys.Fs.resolve(dir.path()) ?? "/"
         let (small,big) = (std.path.join(root,"note.txt"),std.path.join(root,"Note.txt"))
         assert (try std.sys.write_text(small,"small")).is_ok()
@@ -252,7 +252,7 @@ test "a file that another app would run asks first" {
         for name in ["setup.command","Tool.APP","a.bat","link.desktop","note.pdf.exe","x.lnk","run.sh","evil.exe. "] { assert runs_by_name("/p/$name") }
         for name in ["Budget.xlsx","brief.docx","photo.png","notes.md","page.html","README","data.json"] { assert !runs_by_name("/p/$name") }
         if std.os.target() is .Windows { return }
-        let dir = std.r#test.TempDir.with_prefix("open-") ?? return
+        let dir = std.r#test.TempDir.with_prefix("open-")?
         let root = std.sys.Fs.resolve(dir.path()) ?? "/"
         let (note,tool) = (std.path.join(root,"note.txt"),std.path.join(root,"tool"))
         for path in [note.clone(),tool.clone()] { assert (try std.sys.write_text(path,"#!/bin/sh")).is_ok() }

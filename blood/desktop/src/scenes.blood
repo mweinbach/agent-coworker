@@ -150,10 +150,7 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
                 if n == 0 || n > 512 { return .None }
                 select.frames = n
             }
-            _ => {
-                if key == "--scene" || i < 2 || value.starts_with("--") { return .None }
-                return .None
-            }
+            _ => return .None
         }
         i += 1
     }

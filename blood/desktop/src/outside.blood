@@ -62,15 +62,21 @@ fn State.open_files(s: State) -> Vec<str> {
 /// notices, so that only times and size can be compared.
 priv fn State.has_version(s: State, path: str, version: std.json.Value) -> bool {
     if path != s.open_path() { return false }
-    let own = if s.slides.is_open() { s.slides.file.version.clone() ?? .Null }
-        else if s.word_open() && s.word.doc[0].file.version is .Some(v) { std.json.Value.parse(wire.encode(v)) ?? .Null }
-        else { std.json.Value.Null }
-    if own is .Null { return false }
-    for name in ["modifiedAtMs","changeTimeMs","size"] {
-        let (a,b) = (get(own,name).as_f64(),get(version,name).as_f64())
-        if a.is_none() || a != b { return false }
+    if s.slides.is_open() {
+        let own = s.slides.file.version.clone() ?? .Null
+        if own is .Null { return false }
+        for name in ["modifiedAtMs","changeTimeMs","size"] {
+            let (a,b) = (get(own,name).as_f64(),get(version,name).as_f64())
+            if a.is_none() || a != b { return false }
+        }
+        return true
     }
-    true
+    if s.word_open() && s.word.doc[0].file.version is .Some(v) {
+        return get(version,"modifiedAtMs").as_f64() == .Some(v.modified_at_ms)
+            && get(version,"changeTimeMs").as_f64() == .Some(v.change_time_ms)
+            && get(version,"size").as_f64() == .Some(v.size.to_f64())
+    }
+    false
 }
 
 /// Reads again what changed, a few times a second at most. True if the window has to be drawn again.

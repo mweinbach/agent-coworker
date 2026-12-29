@@ -59,7 +59,7 @@ fn State.popup_action(mut s: State, move action: PopupAction) -> Option<Msg> {
             // A second press on the control closes it again.
             if s.popup.key == popup.key && popup.key != "" { s.popup = Popup {}; return .None }
             s.popup = move popup
-            s.popup.chosen = s.popup.first_row()
+            s.popup.chosen = first_open(s.popup.items)
             .None
         }
         .Close => { s.popup = Popup {}; .None }
@@ -117,10 +117,6 @@ priv fn first_open(items: Vec<MenuItem>) -> u64 {
     for i in 0..items.len() { if items[i].checked && !items[i].disabled { return i } }
     for i in 0..items.len() { if !items[i].disabled { return i } }
     0
-}
-
-priv fn Popup.first_row(o: Popup) -> u64 {
-    first_open(o.items)
 }
 
 fn Popup.step(mut o: Popup, down: bool) {

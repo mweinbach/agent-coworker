@@ -184,7 +184,7 @@ test "closing a file with edits asks first, and they wait in a tab that doesn't 
     s.act(.ViewFile(path.clone()))
     assert s.edit_open() && s.words() == "xOne"
     s.act(.Rail(.Close(.File(path.clone()))))
-    assert s.preview.path == path && s.preview.editing[0].leave.is_some()
+    assert s.preview.path == path && s.preview.editing[0].leave
     s.act(.Edit(.Leave { saves: false }))
     assert s.preview.path != path && !s.pending_file_changes()
 }

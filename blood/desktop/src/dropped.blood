@@ -162,18 +162,18 @@ priv fn read_one(root: str, path: str) -> Taken needs { std.sys.Fs, native_shell
     let shown = shorten(name,80)
     let .Ok(stat) = try std.sys.Fs.stat(path) else { return .Refused("$shown could not be read.") }
     let inside = path != root && allowed(root,path) && !path.contains("`")
-    if stat.kind == .Dir { return if inside { .Inside(place_in(root,path)) } else { .Folder(shown) } }
+    if stat.kind == .Dir { return if inside { .Inside(host_path.relative_link(root,path)) } else { .Folder(shown) } }
     if stat.kind != .File { return .Refused("$shown is not a file.") }
     if stat.len == 0 { return .Refused("$shown is empty.") }
     // The agent opens the files of the project itself, but a recording or a PDF it takes better with the message.
     let goes = !inside || copied_type(name).starts_with("audio/") || copied_type(name).starts_with("video/") || copied_type(name) == "application/pdf"
-    if stat.len > MAX_COPY_BYTES { return if inside { .Inside(place_in(root,path)) } else { .Refused("$shown is larger than 100 MB. Copy it into the project and mention it instead.") } }
-    if stat.len > MAX_DROPPED { return if goes { .There { name: tidy_name(name), path: path.clone() } } else { .Inside(place_in(root,path)) } }
+    if stat.len > MAX_COPY_BYTES { return if inside { .Inside(host_path.relative_link(root,path)) } else { .Refused("$shown is larger than 100 MB. Copy it into the project and mention it instead.") } }
+    if stat.len > MAX_DROPPED { return if goes { .There { name: tidy_name(name), path: path.clone() } } else { .Inside(host_path.relative_link(root,path)) } }
     let .Ok(read) = try std.sys.Fs.read_regular_bounded(path,MAX_DROPPED) else { return .Refused("$shown could not be read.") }
     let bytes = read.view_of()
     if inside && attachment_name(root,path).is_some() && attachment_type(name,bytes).is_some() { return .Own(path.clone()) }
     if is_photo(name,bytes) { if native_shell.Photos.as_jpeg(bytes) is .Some(jpeg) { return fit_file(with_ending(tidy_name(name),"jpg"),jpeg.view_of()) } }
-    if inside && !goes && !model_pictures.is_picture(bytes) { return .Inside(place_in(root,path)) }
+    if inside && !goes && !model_pictures.is_picture(bytes) { return .Inside(host_path.relative_link(root,path)) }
     match fit_file(name,bytes) {
         .There { name, .. } => .There { name, path: path.clone() }
         other => other
@@ -202,8 +202,6 @@ fn copied_type(name: str) -> str {
         _ => "application/octet-stream"
     }
 }
-
-priv fn place_in(root: str, path: str) -> str { host_path.relative_link(root,path) }
 
 /// A file from outside in the form that a message takes, or `There` when it has to be copied.
 fn fit_file(name: str, bytes: [u8]) -> Taken {

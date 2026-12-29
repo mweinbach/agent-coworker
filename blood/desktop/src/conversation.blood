@@ -54,9 +54,9 @@ enum ChatAction {
     Live(LiveEdit),
     /// The sources of the reply in a row, of all replies, and the page behind another mark.
     Sources(u64), AllSources, Cited(str),
-    /// The transcript of a helper: the wheel, the way to its end, and its whole prompt.
     /// Stops the turn, with or without its helpers.
     Stop(bool),
+    /// The transcript of a helper: the wheel, the way to its end, and its whole prompt.
     HelperScroll(f32), HelperLatest, Prompt,
     /// The wheel over something that has its own use for the pointer, in either transcript.
     Roll(f32),

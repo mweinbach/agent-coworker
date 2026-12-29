@@ -21,7 +21,7 @@ struct Pages {
     servers: ServersPage = ServersPage {},
     memory: MemoryPage = MemoryPage {},
     archive: Archive = Archive {},
-    /// How many seconds the local time is ahead of UTC. None until the computer said it.
+    /// How many seconds the local time is ahead of UTC.
     zone: i64 = 0,
     /// The settings list is open over the page in a narrow window.
     list_open: bool = false,

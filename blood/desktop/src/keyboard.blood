@@ -67,13 +67,11 @@ fn State.keys_action(mut s: State, action: KeyAction) {
     }
 }
 
-/// Keeps a row in view that the arrow keys chose.
-priv fn State.see_row(mut s: State, id: ui.Id) { s.keys.look = id; s.keys.looks = 0 }
-
 fn State.see_menu_row(mut s: State) {
     if !s.popup.is_open() || s.popup.card != .None { return }
     let (place,row) = if s.popup.branch.is_some() { ("beside",s.popup.twig) } else { ("place",s.popup.chosen) }
-    s.see_row(in_window("popup").child(place).child("panel").child("rows").child("row-$row"))
+    s.keys.look = in_window("popup").child(place).child("panel").child("rows").child("row-$row")
+    s.keys.looks = 0
 }
 
 /// The keys of the window. They belong to a layer of their own above everything, because a card that covers the window
@@ -149,12 +147,6 @@ priv fn restyle(mut v: ui.View<Msg>, node: u64, style: ui.Style) {
 
 priv fn takes_input(d: ui.engine.Decl, node: u64) -> bool {
     for m in d.marks { if m.input_mask != 0u16 && m.node.to_u64() == node { return true } }
-    false
-}
-
-/// Whether a mark says that this only paints.
-priv fn is_ornament(d: ui.engine.Decl, node: u64) -> bool {
-    for m in d.marks { if m.decorative && m.node.to_u64() == node { return true } }
     false
 }
 

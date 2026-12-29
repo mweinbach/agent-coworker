@@ -441,7 +441,6 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
     let about = if !s.setup_online() { "Connect to your project server to check providers." }
         else if s.setup.return_page.is_some() { "Your chats and project settings stay as they are." }
         else if n > 0 { "Continue to choose your model, or connect another provider." }
-        else if s.setup_models.grants.providers.is_empty() { "Choose where your models come from. One is enough, and you can add more later." }
         else { "Choose where your models come from. One is enough, and you can add more later." }
     let asks = s.setup_online() && s.setup_models.requested.is_some()
     if !asks { setup_title(mut v,p,"Connect a model",about,state,n > 0) }

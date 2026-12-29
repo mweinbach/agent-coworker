@@ -12,7 +12,7 @@ enum Section { Models, Tools, Defaults, Memory, Access, Backups, Chats, Usage, P
 enum Link { Offline, Starting, Open }
 
 @derive(Copy, Eq)
-enum Input { Compose, Search, Answer, Path, Title, Secret, Model, Find, Name, MobileAddress, BackupFilter, FindModel }
+enum Input { Compose, Search, Answer, Path, Title, Model, Find, Name, MobileAddress, BackupFilter, FindModel }
 
 @derive(Copy,Eq)
 enum Mode { Main, Quick, Utility, Thread }
@@ -333,7 +333,6 @@ enum Msg {
     Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
     Sheet(SheetAction),
     Browse(str), ViewFile(str), SaveCopy, Zoom(i32), CloseFile,
-    SearchText,
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_fonts.FontFiles } {
@@ -484,7 +483,6 @@ fn State.act(mut s: State, move msg: Msg) {
         .RedoFile => if s.edit_open() { s.edit_action(.Pane(.Undo(true))) }
         .SaveCopy => if s.pdf_open() { s.save_pdf(false) } else if s.word_open() { s.word_action(.File(.SaveAs)) }
         .CloseFile => if s.open_path() != "" { let path = s.open_path(); s.act(.Rail(.Close(.File(path)))) }
-        .SearchText => {}
 
         .Navigate(page) => {
             s.show_topics = false
@@ -554,7 +552,6 @@ fn State.act(mut s: State, move msg: Msg) {
                 .FindModel => { s.picker.query.set(value); s.first_model() }
                 .MobileAddress => { s.remote.review = .None; s.remote.address.set(shorten(value,32)) }
                 .Compose => s.set_draft(value)
-                .Secret => {}
             }
         }
         .Compose(value) => { s.starter_files.clear(); s.set_draft(value) }

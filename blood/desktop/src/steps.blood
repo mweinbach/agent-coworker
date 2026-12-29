@@ -686,9 +686,6 @@ priv fn without_ids(line: str) -> str {
     out
 }
 
-/// At most this much code is coloured and shown. The copy button has all of it.
-priv const CODE_LIMIT: u64 = 100000
-
 /// A long output without its middle: what went wrong is mostly in the last lines.
 priv fn ends_of(text: str, most: u64) -> str {
     if text.len() <= most { return text.clone() }

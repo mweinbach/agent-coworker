@@ -8,7 +8,7 @@
 /// The slide editor keeps its slides in a list and has no grid of them.
 /// Unlike the Rust desktop, retry actions identify one failed call at a time.
 /// Retrying preserves the draft and attachments and never reuses a tool decision.
-/// Chat search covers the visible history page. Paging keeps the open draft.
+/// Chat search covers the background-fetched list of the open folder and known chats from other folders. Paging keeps the open draft.
 /// First launch opens guided setup over New chat. Dismissing the guide keeps the
 /// sidecar stopped until the user opens a workspace or requests a private chat.
 /// In this preview each provider grant expires when the window closes. Only a

@@ -21,9 +21,6 @@ enum LineEnd { Lf, Crlf, Cr }
 /// What a file holds, with plain line ends, and all that it takes to write it the same way.
 struct TextSource { text: str, hash: str, coding: TextCoding = .Utf8, ends: LineEnd = .Lf, is_mixed: bool = false }
 
-@derive(Copy,Eq)
-enum TextLeave { Close }
-
 struct EditFind { words: str = "", with: str = "", hits: Vec<u64> = [] }
 
 /// A text that is being edited.
@@ -46,7 +43,7 @@ struct TextEdit {
     /// The letters don't fit into the encoding.
     needs_utf8: bool = false,
     error: str = "",
-    leave: Option<TextLeave> = .None,
+    leave: bool = false,
     find: Option<EditFind> = .None,
     /// What waits for the window.
     wants_focus: bool = false, wants_paste: bool = false,
@@ -293,7 +290,7 @@ fn State.text_hash(s: State) -> str { if !s.preview.editing.is_empty() { s.previ
 fn State.stop_edit(mut s: State) {
     if !s.edit_open() { return }
     s.preview.editing[0].is_shown = false
-    s.preview.editing[0].leave = .None
+    s.preview.editing[0].leave = false
     s.preview.editing[0].pane.held = false
     let first = s.preview.editing[0].pane.first_byte()
     let text = s.preview.editing[0].pane.text.clone()
@@ -401,7 +398,7 @@ fn State.edit_action(mut s: State, move a: TextEdits) {
             s.preview.editing[0].wants_focus = true
             if !s.browser.busy { s.preview.editing[0].error = "Reconnect to the project to read this file again." }
         }
-        .Stay => { s.preview.editing[0].leave = .None; s.preview.editing[0].wants_focus = true }
+        .Stay => { s.preview.editing[0].leave = false; s.preview.editing[0].wants_focus = true }
         // With a changed file on disk the question was whether to overwrite it.
         .Leave { saves } => if saves { s.save_text(s.preview.editing[0].is_stale) } else { s.preview.editing.clear(); s.preview.dirty = false; s.forget_preview() }
         .Dismiss => { s.preview.editing[0].error = ""; s.preview.editing[0].needs_utf8 = false }
@@ -430,7 +427,7 @@ priv fn State.text_changed(mut s: State) {
 
 priv fn State.text_status(mut s: State) {
     s.preview.dirty = s.preview.editing[0].is_dirty() || s.preview.editing[0].is_saving
-    if !s.preview.editing[0].is_dirty() { s.preview.editing[0].leave = .None }
+    if !s.preview.editing[0].is_dirty() { s.preview.editing[0].leave = false }
 }
 
 priv fn State.edit_pane_action(mut s: State, move what: PaneDo) {
@@ -439,8 +436,8 @@ priv fn State.edit_pane_action(mut s: State, move what: PaneDo) {
         .Zoom(closer) => { s.act(.Zoom(if closer { 5 } else { -5 })); return }
         .Paste { room } => { s.preview.editing[0].pane.room = room.clone(); s.preview.editing[0].wants_paste = true; return }
         .Menu { x, y, at } => {
-            let p = s.preview.editing[0].pane.clone_places()
-            if at < p.0 || at > p.1 || p.0 == p.1 { s.preview.editing[0].pane.select(at,at) }
+            let (from,to) = (s.preview.editing[0].pane.from(),s.preview.editing[0].pane.to())
+            if at < from || at > to || from == to { s.preview.editing[0].pane.select(at,at) }
             s.popup = Popup { key: "context edit", at: ui.Rect.new(x,y,0.0,0.0), items: edit_menu(s.preview.editing[0]) }
             return
         }
@@ -459,8 +456,6 @@ priv fn State.edit_pane_action(mut s: State, move what: PaneDo) {
     }
     if is_menu && s.preview.editing[0].pane.away { s.preview.editing[0].wants_focus = true }
 }
-
-priv fn EditPane.clone_places(p: EditPane) -> (u64,u64) { (p.from(),p.to()) }
 
 priv fn edit_menu(e: TextEdit) -> Vec<MenuItem> {
     let none = e.pane.from() == e.pane.to()
@@ -565,7 +560,7 @@ priv fn State.save_text(mut s: State, overwrites: bool) {
     let coding = s.preview.editing[0].coding
     let text = s.preview.editing[0].pane.text.clone()
     let bytes = coding.bytes(s.preview.editing[0].ends.put(text)) catch {
-        code_pages.Lost { .. } => { s.preview.editing[0].needs_utf8 = true; s.preview.editing[0].leave = .None; s.preview.editing[0].error = "$NO_LETTER"; return }
+        code_pages.Lost { .. } => { s.preview.editing[0].needs_utf8 = true; s.preview.editing[0].leave = false; s.preview.editing[0].error = "$NO_LETTER"; return }
     }
     s.preview.editing[0].needs_utf8 = false
     s.preview.editing[0].error = ""
@@ -589,14 +584,14 @@ fn State.write_text(mut s: State, w: TextWrite) needs { std.sys.Fs } {
             s.preview.editing[0].is_reloading = false
             s.preview.editing[0].is_mixed = false
             s.preview.editing[0].was_saved = true
-            let leaves = s.preview.editing[0].leave.is_some() && !s.preview.editing[0].is_dirty()
+            let leaves = s.preview.editing[0].leave && !s.preview.editing[0].is_dirty()
             s.text_status()
             if leaves { s.forget_preview() }
         }
         .Err(FileError { message }) => {
             s.preview.editing[0].is_stale = message == "$TEXT_CONFLICT"
             s.preview.editing[0].error = if message == "$TEXT_CONFLICT" { "" } else { message }
-            s.preview.editing[0].leave = .None
+            s.preview.editing[0].leave = false
             s.text_status()
         }
     }
@@ -650,7 +645,7 @@ fn State.text_arrived(mut s: State, mut d: Document) -> bool {
 fn State.leave_text(mut s: State) {
     if s.preview.editing.is_empty() { s.forget_preview(); return }
     if !s.preview.editing[0].is_shown { s.start_edit() }
-    s.preview.editing[0].leave = .Some(.Close)
+    s.preview.editing[0].leave = true
     s.file_opened()
 }
 

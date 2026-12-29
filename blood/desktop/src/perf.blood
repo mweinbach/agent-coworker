@@ -97,7 +97,6 @@ priv fn run_case(name: str, o: PerfOptions) -> bool needs { PerfHost } {
         let _ = r.sh.present_offscreen(mut r.w,.Rebuild { cause: .Msg },true)
         if !r.sh.screenshot(host_path.join(o.pictures,"$name.png")) { std.sys.Stdio.eprintln("Could not write the picture of $name."); return false }
     }
-    t.commits = std.num.min(t.commits,std.u64.MAX)
     let sorted = t.cpu.clone()
     sorted.sort()
     if sorted.is_empty() { std.sys.Stdio.eprintln("$name took no steps."); return false }
@@ -154,7 +153,7 @@ priv fn over_budget(name: str, sorted: Vec<u64>, median: u64, commits: u64) -> s
 }
 
 priv fn Rig.open(o: PerfOptions) -> Rig needs { PerfHost } {
-    let s = perf_state(o.items)
+    let s = perf_state()
     let letters = std.sys.Fs.read(math_font()) ?? []
     let r = Rig {
         d: AllWindows { main: move s }, w: ui.Scene.open<Msg>(8192,1280.0,820.0),
@@ -420,14 +419,13 @@ priv fn Rig.play(mut r: Rig, name: str, mut t: Samples, items: u64) needs { Perf
             r.start_long()
             let left = name == "sidebar_toggle"
             for _ in 0..6 {
-                let (first,turns) = (t.cpu.len(),t.turns.len())
+                let first = t.cpu.len()
                 let more = r.time(mut t) { mut r => r.act(if left { .Sidebar } else { .Inspector }) }
                 while more && t.cpu.len()-first < PERF_REST { more = r.time(mut t) { mut _r => {} } }
                 let took: u64 = 0
                 for i in first..t.cpu.len() { took += t.cpu[i] }
                 t.rest.push(took)
                 t.turns.push(t.cpu.len()-first)
-                if t.turns.len() != turns+1 { return }
             }
         }
         "overlays" => r.play_overlays(mut t)
@@ -560,7 +558,7 @@ priv fn read_perf_table(path: str, stamp: u64) -> Completion {
 priv fn perf_chat(i: u64) -> str { "th-perf-$i" }
 
 /// The window of the reference: six projects with 60 chats, 12 providers with 84 models, 40 skills, 4 plugins and 100 files.
-priv fn perf_state(_items: u64) -> State {
+priv fn perf_state() -> State {
     let s = State { root: PERF_ROOT, active: "", link: .Open, launch: "fixture", model: "claude-sonnet-4-5", provider: "anthropic", ready_once: true, dark: true }
     s.path.set(s.root)
     let names = ["Perf Project","Core Harness","Protocol SDK","Desktop Rune","Mobile Client","Docs & Specs"]

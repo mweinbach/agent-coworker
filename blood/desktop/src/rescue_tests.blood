@@ -1,8 +1,6 @@
 /// The app dies while files have changes, and the next launch gives them back.
 namespace desktop
 
-priv const NOTES: str = "/work/Notes.md"
-
 /// The window with a text file open, as the next launch has it.
 priv fn launched(home: str, name: str, body: str) -> State {
     let s = fixture("scene")
@@ -105,9 +103,9 @@ test "changes of another version of the file say so, and saving asks" {
         next.passes(2000)
         assert next.preview.editing[0].pane.text == "My One\n" && next.preview.editing[0].is_stale
         next.act(.Edit(.Save { overwrites: false }))
-        let hash = ""
-        for e in next.effects { if e is .WriteText(w) { hash = w.hash.clone() } }
-        assert hash != sha_name(std.bytes.of_str("One, from someone else\n").view_of())
+        let hash: Option<str> = .None
+        for e in next.effects { if e is .WriteText(w) { hash = .Some(w.hash.clone()) } }
+        assert hash is .Some(h) && h != sha_name(std.bytes.of_str("One, from someone else\n").view_of())
     }
 }
 

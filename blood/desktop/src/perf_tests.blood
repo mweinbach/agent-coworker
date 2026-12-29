@@ -9,7 +9,7 @@ test "the speed comparison counts like the reference" {
 }
 
 test "the long chat of the speed comparison has the rows of the reference" {
-    let s = perf_state(400)
+    let s = perf_state()
     assert s.chats.len() == 20 && s.providers.len() == 12 && s.browser.items.len() == 20
     s.act(.Select(perf_chat(0)))
     let ask = ""

@@ -87,7 +87,6 @@ fn State.open_file(mut s: State, path: str) {
     if !s.flush_editor() { return }
     if s.unpark(full) { return }
     if !s.can_read_files(false) { return }
-    if !allowed(s.root,full) { s.error = "Choose a path inside this project."; return }
     if s.browser.busy && s.browser.again != "" { s.give_way() }
     if s.browser.busy { s.error = "Wait for the previous file to open."; return }
     if is_slides_path(full) { s.error = ""; s.open_slides(full); return }
@@ -437,7 +436,7 @@ fn file_tree(s: State, mut v: ui.View<Msg>, p: Paint) {
         if s.browser.items.is_empty() { empty_tree(s,mut v,p); return }
         tree_rows(s,s.browser.items,0,mut t,mut v,p)
         t.close_gap(mut v)
-        if t.left == 0 { tree_line(mut v,p,"more",0) { mut v => action(mut v,p,"show","Show more",.Muted,.File(.More)) } }
+        if t.left == 0 { tree_line(mut v,"more",0) { mut v => action(mut v,p,"show","Show more",.Muted,.File(.More)) } }
     }
 }
 
@@ -490,7 +489,7 @@ priv fn tree_note(mut v: ui.View<Msg>, p: Paint, words: str) {
     v.row("note",ui.Box { pad: ui.Insets.all(8.0) }) { mut v => paragraph(mut v,"words",words,p.dim) }
 }
 
-priv fn tree_line(mut v: ui.View<Msg>, _p: Paint, key: str, depth: u64, body: |mut ui.View<Msg>| -> ()) {
+priv fn tree_line(mut v: ui.View<Msg>, key: str, depth: u64, body: |mut ui.View<Msg>| -> ()) {
     v.row(key,ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets { left: 24.0+16.0*depth.to_f32() } }) { mut v => body(mut v) }
 }
 
@@ -505,8 +504,8 @@ priv fn tree_rows(s: State, items: Vec<Entry>, depth: u64, mut t: TreeDraw, mut 
         let makes = s.browser.making is .Some(making) && making.folder == e.path
         if makes && s.browser.making is .Some(making) { let _ = t.shows(s,mut v,true); making_row(s,making,depth+1,mut v,p) }
         match s.browser.inside.get_view(e.path) {
-            .None => if t.shows(s,mut v) { tree_line(mut v,p,"loading ${e.path}",depth) { mut v => caption(mut v,"words","Loading…",p.faint,14.0,0,false) } }
-            .Some(inner) => if inner.is_empty() { if !makes && t.shows(s,mut v) { tree_line(mut v,p,"empty ${e.path}",depth) { mut v => caption(mut v,"words","Empty folder",p.faint,14.0,0,false) } } }
+            .None => if t.shows(s,mut v) { tree_line(mut v,"loading ${e.path}",depth) { mut v => caption(mut v,"words","Loading…",p.faint,14.0,0,false) } }
+            .Some(inner) => if inner.is_empty() { if !makes && t.shows(s,mut v) { tree_line(mut v,"empty ${e.path}",depth) { mut v => caption(mut v,"words","Empty folder",p.faint,14.0,0,false) } } }
                 else { tree_rows(s,inner,depth+1,mut t,mut v,p) }
         }
     }

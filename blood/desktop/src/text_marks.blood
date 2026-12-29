@@ -648,10 +648,8 @@ priv fn State.colour_marks(mut s: State, mut w: ui.Scene<Msg>, texts: Vec<MarkTe
     for m in made { all.push(m) }
     let least = made[0].node.to_u64()
     for m in made { least = std.num.min(least,m.node.to_u64()) }
-    let sorted: Vec<ui.engine.PaintAt> = []
     all.sort_by { a, b => if a.node < b.node { .Less } else if a.node > b.node { .Greater } else { .Equal } }
-    for m in all { sorted.push(m) }
-    w.draft.decl.paints = move sorted
+    w.draft.decl.paints = move all
     w.draft.memo_edit(least)
 }
 

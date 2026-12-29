@@ -36,7 +36,7 @@ fn PdfDoc.on_text(d: PdfDoc, x: f32, y: f32) -> bool {
     let .Some(layer) = d.layer_of(page) else { return false }
     let .Some(i) = layer.near(px,py) else { return false }
     let c = layer.chars[i].rect
-    let size = std.num.min(c.h,if c.h > c.w*4.0 { c.h } else { std.num.max(c.w,c.h) })
+    let size = c.h
     px >= c.x-size*0.4 && px <= c.x+c.w+size*0.4 && py >= c.y-size*0.1 && py <= c.y+c.h+size*0.1
 }
 

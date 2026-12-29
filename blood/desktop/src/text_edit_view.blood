@@ -68,7 +68,7 @@ priv fn replace_bar(find: EditFind, mut v: ui.View<Msg>, p: Paint) {
 
 /// Questions and problems. The words are those of the other editors.
 priv fn edit_notes(e: TextEdit, mut v: ui.View<Msg>, p: Paint) {
-    if e.leave.is_some() {
+    if e.leave {
         let ask = if e.is_stale { "This file changed on disk since it was opened. Overwrite it with your changes before closing?" } else { "Save your changes before closing?" }
         note_box(mut v,p,"leave",if e.is_saving { "Saving…" } else { ask }) { mut v =>
             action(mut v,p,"stay","Keep editing",.Quiet,.Edit(.Stay))
@@ -78,7 +78,7 @@ priv fn edit_notes(e: TextEdit, mut v: ui.View<Msg>, p: Paint) {
             }
         }
     }
-    if e.is_stale && e.leave.is_none() {
+    if e.is_stale && !e.leave {
         note_box(mut v,p,"stale","$TEXT_CONFLICT") { mut v =>
             action(mut v,p,"reload","Reload",.Soft,.Edit(.Reload))
             action(mut v,p,"overwrite","Overwrite",.Primary,.Edit(.Save { overwrites: true }))

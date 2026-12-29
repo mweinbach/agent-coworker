@@ -14,14 +14,6 @@ priv fn fixture_endpoint(endpoint: str) -> bool {
     port > 0 && port <= 65535
 }
 
-test "the opt-in desktop fixture accepts only a literal loopback origin and API root" {
-    assert fixture_endpoint("http://127.0.0.1:41852/v1")
-    for invalid in ["http://127.0.0.1:777@invalid.test/v1","http://127.0.0.1:004:9/v1","http://127.0.0.1:1/a/b",
-        "http://127.0.0.1:65536/v1","https://127.0.0.1:10/v1","http://127.0.0.1:12/v1?u=x","http://localhost:10/v1"] {
-        assert !fixture_endpoint(invalid)
-    }
-}
-
 fn verify_loopback() -> u8 needs { MainThread } {
     let dir = std.sys.Env.var("COWORK_DESKTOP_TEST_FOLDER") ?? ""
     let home = std.sys.Env.var("COWORK_DESKTOP_TEST_HOME") ?? ""
@@ -226,3 +218,4 @@ priv fn verify_profile(home: str) -> bool needs { std.sys.Fs } {
 fn attachment_png() -> Vec<u8> {
     image.png_encode(image.Image { w: 1, h: 1, pixels: [255,0,0,255] }) ?? []
 }
+

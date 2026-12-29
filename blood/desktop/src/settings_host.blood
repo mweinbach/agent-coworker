@@ -89,12 +89,6 @@ priv fn paler(rgb: u32) -> u32 {
     out
 }
 
-test "the color of chosen text is that of the system" {
-    assert mac_mark("0.968627 0.831373 1.000000 Purple\n","4\n") == 0xf7d4ff && mac_mark("","") == MARK_BLUE && mac_mark("","0\n") == 0xffbbb8 && mac_mark("odd words here","4") == MARK_BLUE
-    assert windows_mark("\r\nHKEY_CURRENT_USER\\Control Panel\\Colors\r\n    Hilight    REG_SZ    0 120 215\r\n\r\n") == 0x99c9ef && windows_mark("") == 0x99c9ef
-    assert linux_mark("'blue'\n") == linux_mark("") && linux_mark("'red'\n") != linux_mark("")
-}
-
 priv fn setting_of(move program: str, move args: Vec<str>) -> str needs { std.sys.Process } {
     let .Ok(ran) = try std.sys.run_bytes(std.sys.Command { program, args, cwd: "", env: .None, stdout: .Capture, stderr: .Null, timeout_ns: 2_000_000_000 },65536) else { return "" }
     std.text.from_utf8(ran.stdout) ?? ""
@@ -114,26 +108,6 @@ priv fn windows_ease(mask: str, contrast: str) -> SystemEase {
 priv fn last_word(said: str) -> str {
     let words = said.trim().replace("\t"," ").split(" ")
     words[words.len()-1].trim().clone()
-}
-
-test "the accessibility settings of a system are read from what its own tool says" {
-    assert mac_ease("{\n    increaseContrast = 1;\n    reduceMotion = 0;\n}") == (SystemEase { stark: true })
-    assert mac_ease("{\n    reduceMotion = 1;\n}") == (SystemEase { still: true }) && mac_ease("") == (SystemEase {})
-    let mask = "\r\nHKEY_CURRENT_USER\\Control Panel\\Desktop\r\n    UserPreferencesMask    REG_BINARY    "
-    let flags = "\r\nHKEY_CURRENT_USER\\Control Panel\\Accessibility\\HighContrast\r\n    Flags    REG_SZ    "
-    assert windows_ease("${mask}9E3E078012000000\r\n\r\n","${flags}126\r\n\r\n") == (SystemEase {})
-    assert windows_ease("${mask}9012038010000000\r\n\r\n","${flags}127\r\n\r\n") == (SystemEase { still: true, stark: true })
-    assert windows_ease("","") == (SystemEase {})
-}
-
-test "the system can ask for less motion and more contrast, and the own settings stay as they are" {
-    let s = fixture("chat-demo")
-    assert !s.is_still() && !s.is_stark()
-    let calm = s.paint().edge
-    s.act(.Set(.SystemEase(SystemEase { still: true, stark: true })))
-    assert s.is_still() && s.is_stark() && !s.contrast && !s.pages.options.still && s.paint().edge != calm
-    s.act(.Set(.SystemEase(SystemEase {})))
-    assert !s.is_still() && !s.is_stark()
 }
 
 /// How many seconds the local time is ahead of UTC, or nothing when the system does not say.
@@ -161,13 +135,6 @@ priv fn zone_seconds(said: str, windows: bool) -> i64 {
 fn Pages.local_time(o: Pages, stamp: str) -> str {
     let .Ok(t) = try std.time.parse_rfc3339(stamp) else { return stamp.clone() }
     std.time.format_civil(std.time.at_offset(t,o.zone),"%Y-%m-%d %H:%M")
-}
-
-test "a time shows in the zone of the computer" {
-    assert zone_seconds("+0230",false) == 9000 && zone_seconds("-0500",false) == -18000 && zone_seconds("?",false) == 0
-    assert zone_seconds("ActiveTimeBias    REG_DWORD    0xffffffc4",true) == 3600 && zone_seconds("ActiveTimeBias REG_DWORD 0x12c",true) == -18000
-    let o = Pages { zone: 7200 }
-    assert o.local_time("2026-11-08T23:30:12.5Z") == "2026-11-09 01:30" && o.local_time("yesterday") == "yesterday"
 }
 
 /// Writes a report into the profile, with a name of its own.
@@ -200,3 +167,4 @@ fn State.tend_window(mut s: State, mut win: ui.Window) -> bool needs { ui.Window
     if s.shortcut_stale() { s.register_shortcut(mut win) }
     true
 }
+

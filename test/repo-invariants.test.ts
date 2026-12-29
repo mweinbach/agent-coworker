@@ -308,4 +308,17 @@ describe("repository architecture and config invariants", () => {
     );
     expect(portPlans).toEqual([]);
   });
+
+  test("Blood desktop tests live in dedicated test files to avoid transitive widening", () => {
+    const offenders = trackedFilesUnder(["blood/desktop/src"]).filter((rel) => {
+      if (!rel.endsWith(".blood")) return false;
+      const base = path.basename(rel);
+      if (base.endsWith("_tests.blood") || base.endsWith("_test.blood") || base === "tests.blood") {
+        return false;
+      }
+      const text = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      return /^test "/m.test(text);
+    });
+    expect(offenders).toEqual([]);
+  });
 });

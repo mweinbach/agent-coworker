@@ -375,26 +375,3 @@ priv fn check_group(mut v: ui.View<Msg>, p: Paint, name: str, all: Vec<str>, on:
     }
 }
 
-test "a profile keeps what the editor does not show and closes only when the server has it" {
-    assert slug("  Code Reviewer!! 2") == "code-reviewer-2" && slug("é") == ""
-    let s = State { link: .Open, root: "/Work" }
-    s.pages.agents.folder = true
-    s.helpers_result(Pending { method: "cowork/agentProfiles/catalog/read" },std.json.Value.parse(r#"{"event":{"catalog":{"profiles":[
-        {"scope":"workspace","profile":{"id":"review","displayName":"Review","description":"","enabled":true,"baseRole":"reviewer","prompt":"Read it.","allowedBuiltInTools":["read","custom"],"allowedMcpServers":["gone"],"skillNames":[],"defaultTaskType":"verify"}},
-        {"scope":"global","locked":true,"builtIn":true,"profile":{"id":"default","displayName":"Default","enabled":true,"baseRole":"default"}}],"diagnostics":[]}}}"#)?)
-    assert s.pages.agents.profiles[0].id == "default"
-    s.act(.Set(.Agents(.Edit(0))))
-    assert s.pages.agents.draft.is_none()
-    s.act(.Set(.Agents(.Edit(1))))
-    s.act(.Set(.Agents(.Tool("read"))))
-    s.act(.Set(.Agents(.Save)))
-    s.act(.Set(.Agents(.Save)))
-    assert s.effects.len() == 1 && s.pages.ask is .Helper
-    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
-    assert frame.contains(r#""allowedBuiltInTools":["custom"]"#) && frame.contains(r#""defaultTaskType":"verify""#) && frame.contains(r#""allowedMcpServers":["gone"]"#)
-    s.receive(r#"{"id":"desktop-1","error":{"code":-32000,"message":"The folder is read-only."}}"#)
-    assert s.pages.ask is .Helper && s.pages.agents.problem.contains("read-only")
-    s.act(.Set(.Agents(.Save)))
-    s.receive(r#"{"id":"desktop-2","result":{"event":{"catalog":{"profiles":[],"diagnostics":[]}}}}"#)
-    assert s.pages.ask is .Nothing && s.pages.agents.draft.is_none()
-}

@@ -1,0 +1,7 @@
+namespace desktop
+
+test "a question about a file says whether the file is in the project" {
+    let d = Decision { id: .Number(1), request: "r", ticket: 1, thread: "t", command: "apply_patch /work/app/a.md", file: true }
+    assert d.words("/work/app").1 == "Approval needed"
+    for root in ["/work/ap","/other",""] { assert d.words(root).1 == "Outside project" }
+}

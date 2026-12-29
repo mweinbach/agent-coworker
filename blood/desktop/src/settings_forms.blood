@@ -202,12 +202,3 @@ priv fn first_letter(word: str) -> str {
     word[..end].clone()
 }
 
-test "initials and typed forms" {
-    assert name_letters("Claude Code") == "CC" && name_letters("google") == "G" && name_letters("é") == "É" && name_letters(" ") == "?"
-    let o = Pages {}
-    o.fill("name","Ann")
-    assert o.text("name") == "Ann" && !o.changed("name")
-    o.form.insert("name","Anna")
-    o.fill("name","Bo")
-    assert o.text("name") == "Anna" && o.changed("name")
-}

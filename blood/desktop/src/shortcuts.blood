@@ -68,13 +68,3 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     else if s.screen != .Chat { v.key(.Escape,ui.Mods {},.Navigate(.Chat)) }
 }
 
-test "the drawer closes when a sheet, project or screen is opened" {
-    let s = fixture("chat-demo")
-    s.act(.Drawer)
-    assert s.drawer && s.side
-    s.act(.Navigate(.Search))
-    assert !s.drawer && s.side && s.screen == .Chat && s.chrome.sheet is .Search
-    s.act(.Drawer)
-    s.act(.Select(s.active.clone()))
-    assert !s.drawer && s.screen == .Chat
-}

@@ -1,0 +1,25 @@
+namespace desktop
+
+test "approval review rejects control sequences, hidden bidi, oversized and blank commands" {
+    assert reviewable_command("echo 'release'\ncheck_status")
+    for blocked in ["a\u{1b}b","echo x\r\necho y","echo \u{202e}test","a\u{200b}b","a\u{2060}b","rm \u{3164}"," ","\n".repeat(130)] {
+        assert !reviewable_command(blocked)
+    }
+}
+
+test "a delayed transcript copy cannot select the same position in another thread" {
+    let s = fixture("chat-demo")
+    let row = s.feed.rows[0]
+    let key = RowKey { index: 0, item: row.item.clone(), turn: row.turn.clone(), gen: s.generation }
+    let expected = row.text.clone()
+    s.inspect_reply(key)
+    assert s.reading.is_some()
+    s.act(.ExitReader)
+    assert s.reading.is_none()
+    s.copy_reply(key,.None)
+    assert s.copy_request == .Some(expected)
+    s.copy_request = .None
+    s.generation += 1
+    s.act(.CopyText(move key))
+    assert s.copy_request.is_none()
+}

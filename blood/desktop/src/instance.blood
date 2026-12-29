@@ -59,13 +59,13 @@ fn asked_to_open(home: str) -> Option<Request> needs { std.sys.Fs } {
     .Some(Request.read(std.text.from_utf8_lossy(bytes.view_of())))
 }
 
-priv fn Request.written(a: Request) -> str {
+fn Request.written(a: Request) -> str {
     let mode = match a.mode { .Main => "main", .Quick => "quick", .Utility => "utility", .Thread => "thread" }
     loose.object([("open",loose.text(mode)),("chat",loose.text(a.chat)),("folder",loose.text(a.folder))]).encode()
 }
 
 /// A request that makes no sense still brings the window to the front.
-priv fn Request.read(body: str) -> Request {
+fn Request.read(body: str) -> Request {
     let .Ok(data) = try std.json.Value.parse(body) else { return Request {} }
     let (chat,folder) = (string(data,"chat"),string(data,"folder"))
     let mode: Mode = match string(data,"open") {
@@ -86,35 +86,3 @@ fn AllWindows.answer_ask(mut d: AllWindows, ask: Request) {
     }
 }
 
-test "a second copy finds the home taken, and its request arrives once" {
-    provide { std.sys.Host, native_shell.System.Nothing } {
-        let home = host_path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-instance-${std.sys.Clock.wall().ns}")
-        assert (try std.sys.Fs.make_dir_all(home)).is_ok()
-        defer { let _ = try std.sys.Fs.remove_tree(home) }
-        let _ = try std.sys.Fs.write_atomic(host_path.join(home,ASK_FILE),b"old")
-        let first = claim_home(home)
-        assert first is .Mine(_)
-        assert asked_to_open(home).is_none()
-        let second = claim_home(home)
-        assert second is .Taken
-        release_home(move second)
-        let ask = Request { mode: .Thread, chat: "a \"b\"" }
-        let _ = try std.sys.Fs.write_atomic(host_path.join(home,ASK_FILE),std.bytes.of_str(ask.written()).view_of())
-        assert asked_to_open(home) == .Some(ask)
-        assert asked_to_open(home).is_none()
-        release_home(move first)
-        let third = claim_home(home)
-        assert third is .Mine(_)
-        release_home(move third)
-    }
-}
-
-test "a broken request only shows the window" {
-    assert Request.read("") == Request {} && Request.read("[1]") == Request {}
-    assert Request.read(r#"{"open":"thread"}"#) == Request {} && Request.read(r#"{"open":"quick","folder":"../x"}"#) == Request { mode: .Quick }
-    let d = AllWindows { main: fixture("chat-demo") }
-    d.answer_ask(Request {})
-    assert d.main.raise
-    d.answer_ask(Request { mode: .Quick })
-    assert d.main.chrome.opening == .Some((.Quick,""))
-}

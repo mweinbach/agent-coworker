@@ -1,0 +1,45 @@
+namespace desktop
+
+test "a launch from the Finder opens the last project, and otherwise connects the providers without one" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let one = tmp.join("one")?
+        let two = tmp.join("two")?
+        for dir in [one.clone(),two.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        let s = State { home: tmp.path().clone(), projects: [one.clone(),two.clone()], profile_loaded: true, setup: Setup { status: .Completed } }
+        assert s.launch_folder("/") == one && s.launch_folder(two) == two
+        s.track_project(two)
+        s.store_preferences()
+        let next = State { home: tmp.path().clone() }
+        next.restore_preferences()
+        next.prepare_project(next.launch_folder("/"),false)
+        assert next.root == two && !next.one_off && next.projects == [one.clone(),two.clone()]
+        std.sys.Fs.remove(two)?
+        assert next.launch_folder("/") == ""
+        // Nothing set up: the app waits.
+        let idle = State { home: tmp.path().clone(), setup: Setup { status: .Completed } }
+        idle.prepare_project(idle.launch_folder("/"),false)
+        idle.connect_at_launch()
+        assert idle.choosing_first_project && idle.root == ""
+        idle.allowed.providers.push(.Google)
+        idle.connect_at_launch()
+        assert !idle.choosing_first_project && idle.one_off && idle.reconnect && idle.projects.is_empty() && idle.screen == .Chat
+    }
+}
+
+test "opening the Models settings connects without a project and stays there" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        for msg in [Msg.Navigate(.Settings),.Settings(.Models)] {
+            let s = State { home: tmp.path().clone(), setup: Setup { status: .Completed } }
+            s.prepare_project("",false)
+            s.settings = .Models
+            s.act(msg.clone())
+            assert s.screen == .Settings && s.settings == .Models && s.effects.any(|e| e is .QuickHome)
+            s.open_quick_home()
+            assert s.screen == .Settings && s.one_off && s.reconnect && s.root != ""
+        }
+    }
+}

@@ -1,0 +1,8 @@
+namespace desktop
+
+test "the pages take the shortcuts of the window as it reports them" {
+    let cmd = ui.Mods { cmd: true }
+    let d = PdfDoc { id: 1, path: "", hash: "", status: PdfStatus {} }
+    assert pdf_key(d,.Char { ch: 's' },cmd) is .Some(.Save { .. }) && pdf_key(d,.Char { ch: 'f' },cmd) is .Some(.Find(.Open))
+    assert pdf_key(d,.Char { ch: 'z' },ui.Mods { cmd: true, shift: true }) is .Some(.Redo) && pdf_key(d,.Char { ch: 's' },ui.Mods {}).is_none()
+}

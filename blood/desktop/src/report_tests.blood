@@ -1,0 +1,34 @@
+namespace desktop
+
+test "a streaming report retains its chart while Markdown continues and converges with replay" {
+    let f = Feed {}
+    let offset: u64 = 0
+    for end in 1..REVIEW_FENCES.len()+1 {
+        if !REVIEW_FENCES.is_char_boundary(end) { continue }
+        f.stream("turn","message",.Agent,REVIEW_FENCES[offset..end])
+        offset = end
+    }
+    assert f.has_report()
+    assert f.rows[0].preview_end + 1 == REVIEW_FENCES.len()
+    f.stream("turn","message",.Agent,"## Follow-up\n\nThe last check covers Montréal.")
+    assert f.has_report() && f.rows[0].preview_end < f.rows[0].text.len()
+    f.record("turn","message",.Agent,"Cowork","","",true)
+    assert f.has_report()
+    assert f.rows[0].preview_end == 0 && f.rows[0].blocks.len() > 4
+    f.record("turn","message",.Agent,"Cowork","A replacement.","",true)
+    assert f.rows[0].blocks.len() == 1 && f.rows[0].blocks[0].report.is_none()
+}
+
+test "incomplete reports, unmatched axes, non-numeric points and action programs stay inert" {
+    for invalid in [
+        r#"{"type":"chart","kind":"line","title":"X","labels":[],"series":[]}"#,
+        r#"{"type":"chart","kind":"line","title":"X","labels":["a"],"series":[{"name":"s","values":[1,2]}]}"#,
+        r#"{"type":"chart","kind":"line","title":"X","labels":["a"],"series":[{"name":"s","values":["bad"]}]}"#,
+        r#"{"type":"action","text":"send"}"#, "{}", "null", "[]",
+    ] { assert report_in(invalid) is .None | .Some(.Broken { .. }) }
+    let f = Feed {}
+    f.stream("turn","m",.Agent,"```ui\n{\"type\":\"card\",\"title\":\"Test\",\"body\":\"Read this\"}\n``")
+    assert f.rows[0].blocks.is_empty()
+    f.stream("turn","m",.Agent,"` actually raw text\n")
+    assert f.rows[0].blocks.is_empty()
+}

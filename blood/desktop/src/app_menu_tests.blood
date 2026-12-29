@@ -1,0 +1,31 @@
+namespace desktop
+
+test "each item of the menu bar finds its message, and rules have no number" {
+    let s = fixture("chat-demo")
+    let menus = app_menus(s,true)
+    let bar = menu_bar(menus)
+    let seen: u64 = 0
+    for menu in bar.menus {
+        for item in menu.items {
+            if item is .Pick { number, enabled, .. } {
+                assert number == seen
+                assert menu_message(menus,number).is_some() == enabled
+                seen += 1
+            }
+        }
+    }
+    assert seen == 14 && menu_message(menus,seen).is_none()
+    assert menu_message(menus,2) is .Some(.New)
+    assert bar.menus[1].items[1] == .Pick { number: 3, label: "Open Quick Chat", key: "n", mods: native_shell.CMD+native_shell.SHIFT, enabled: true, checked: false }
+}
+
+test "the menu button opens every menu, and a choice in one does what it says" {
+    let s = fixture("chat-demo")
+    s.act(.Popup(.Open(app_popup(s,ui.Rect.zero()))))
+    assert s.popup.items.len() == 4 && s.popup.items[1].label == "View" && s.popup.items[1].more[0].checked
+    let was = s.side
+    assert s.popup_action(.Pick(1)).is_none() && s.popup.branch == .Some(1)
+    let .Some(msg) = s.popup_action(.PickTwig(0)) else { assert false; return }
+    s.act(move msg)
+    assert s.side != was && !s.popup.is_open()
+}

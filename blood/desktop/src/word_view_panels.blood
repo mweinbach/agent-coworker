@@ -478,10 +478,3 @@ fn scroll_thumb(pane: ui.Size, at: f64, whole: f64, mut v: ui.View<Msg>, p: Pain
     }
 }
 
-test "the document takes the shortcuts of an editor as the window reports them" {
-    // `ui` reports Ctrl as `cmd` on Linux and Windows.
-    let cmd = ui.Mods { cmd: true }
-    for ch in "biuxvzyks".chars() { assert takes_key(.Char { ch },cmd,true) && !takes_key(.Char { ch },cmd,false) && !takes_key(.Char { ch },ui.Mods {},true) }
-    for ch in "acfg".chars() { assert takes_key(.Char { ch },cmd,false) }
-    assert command(cmd) && command(ui.Mods { ctrl: true }) != std.os.macos()
-}

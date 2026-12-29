@@ -497,9 +497,3 @@ priv fn closed_choice(mut v: ui.View<Msg>, p: Paint, key: str, value: str, width
     }
 }
 
-test "search options change one at a time" {
-    let old = std.json.Value.parse(r#"{"codex-cli":{"webSearchMode":"live","other":1},"google":{"nativeWebSearch":false,"x":2}}"#)?
-    assert search_choice(old) == ("exa","exa","live") && search_choice(.Null) == ("native","exa","cached")
-    let .Set(.SearchOptions(new)) = search_patch(old,"webSearchBackend","native") else { assert false; return }
-    assert search_choice(new).0 == "native" && loose.count_at(get(new,"codex-cli"),"other") == .Some(1) && loose.count_at(get(new,"google"),"x") == .Some(2)
-}

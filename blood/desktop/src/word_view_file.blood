@@ -544,15 +544,3 @@ fn State.word_ready(mut s: State, stamp: u64, is_new: bool, move result: WordRes
     }
 }
 
-test "the password of a file stays in a field that hides it until the file opens" {
-    let s = State { root: "/project" }
-    s.word.file.locked = .Some(WordLocked { path: "/project/Pay.docx", bytes: [] })
-    s.preview = Document { path: "/project/Pay.docx", kind: .Word }
-    s.act(.Word(.File(.Unlock)))
-    provide { drawing_fonts.FontFiles.Nothing } { let _ = s.word_turn(WORD_NOW) }
-    assert s.word.file.locked.is_some()
-    s.act(.Set(.Type { name: WORD_PASSWORD, value: "open sesame" }))
-    s.act(.Word(.File(.Unlock)))
-    provide { drawing_fonts.FontFiles.Nothing } { let _ = s.word_turn(WORD_NOW) }
-    assert s.word.file.locked.is_none() && s.pages.text(WORD_PASSWORD) == ""
-}

@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::context::{
-    BuiltinTool, DnsOverrideFn, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput,
-    ToolResult, assert_write_path_allowed, normalize_and_validate_args,
+    BuiltinTool, DnsOverrideFn, InternedToolSchema, ToolError, ToolExecutionContext,
+    ToolExecutionPolicy, ToolOutput, ToolResult, assert_write_path_allowed,
 };
 use crate::document_text::DocumentKind;
 use crate::mutation::{ExistingRead, StagedContent, with_file_mutation_staged};
@@ -661,20 +661,9 @@ async fn download_response_to_workspace(
     )))
 }
 
-pub struct WebFetchTool;
-
-#[async_trait]
-impl BuiltinTool for WebFetchTool {
-    fn name(&self) -> &str {
-        "webFetch"
-    }
-
-    fn description(&self) -> &str {
-        "Fetch a public HTTP/HTTPS URL with DNS-pinned SSRF protection, converting HTML pages to clean Markdown, preserving direct text responses, or saving supported image and document downloads (PDF, Office, images; max 50MB) into the workspace Downloads folder and returning the saved path."
-    }
-
-    fn input_schema(&self) -> Value {
-        json!({
+fn interned_web_fetch_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
             "type": "object",
             "properties": {
                 "url": {
@@ -689,7 +678,25 @@ impl BuiltinTool for WebFetchTool {
                 }
             },
             "required": ["url"]
-        })
+        }))
+    });
+    &SCHEMA
+}
+
+pub struct WebFetchTool;
+
+#[async_trait]
+impl BuiltinTool for WebFetchTool {
+    fn name(&self) -> &str {
+        "webFetch"
+    }
+
+    fn description(&self) -> &str {
+        "Fetch a public HTTP/HTTPS URL with DNS-pinned SSRF protection, converting HTML pages to clean Markdown, preserving direct text responses, or saving supported image and document downloads (PDF, Office, images; max 50MB) into the workspace Downloads folder and returning the saved path."
+    }
+
+    fn input_schema(&self) -> Value {
+        interned_web_fetch_schema().schema().clone()
     }
 
     fn execution_policy(&self) -> ToolExecutionPolicy {
@@ -707,7 +714,7 @@ impl BuiltinTool for WebFetchTool {
             ));
         }
 
-        let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
+        let args = interned_web_fetch_schema().normalize_args(raw_args)?;
         let raw_url = args
             .get("url")
             .and_then(Value::as_str)
@@ -1003,6 +1010,75 @@ const DEFAULT_PERPLEXITY_IMAGE_SEARCH_MODEL: &str = "openai/gpt-6-luna";
 const WEB_SEARCH_TYPES: [&str; 5] = ["web", "fast", "people", "image", "image_search"];
 const WEB_SEARCH_RECENCY: [&str; 5] = ["hour", "day", "week", "month", "year"];
 const PERPLEXITY_IMAGE_FORMATS: [&str; 6] = ["bmp", "gif", "jpeg", "png", "webp", "svg"];
+
+fn interned_web_search_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query string."
+                },
+                "searchType": {
+                    "type": "string",
+                    "enum": WEB_SEARCH_TYPES,
+                    "description": "Optional search mode. Use \"image\" (or \"image_search\") for Perplexity image search; \"fast\" or \"people\" select Perplexity's lower-latency or people search index (default: \"web\")."
+                },
+                "includeImages": {
+                    "type": "boolean",
+                    "description": "When true with Perplexity web search, also runs image search and returns structured image results in `images` and `imageCount`."
+                },
+                "imageFormats": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": PERPLEXITY_IMAGE_FORMATS },
+                    "description": "Optional Perplexity image search format filter (e.g. [\"jpeg\", \"png\"], up to 10)."
+                },
+                "safeSearch": {
+                    "type": "boolean",
+                    "description": "Optional Perplexity image search safe-search filter (defaults to true)."
+                },
+                "recency": {
+                    "type": "string",
+                    "enum": WEB_SEARCH_RECENCY,
+                    "description": "Optional publication recency filter supported by Perplexity web search."
+                },
+                "country": {
+                    "type": "string",
+                    "description": "Optional 2-letter ISO 3166-1 alpha-2 country code (e.g. \"US\") for Perplexity web search."
+                },
+                "type": {
+                    "type": "string",
+                    "enum": EXA_SEARCH_TYPES,
+                    "description": "Optional Exa-only search type for more deliberate retrieval. Ignored by other web search providers."
+                },
+                "category": {
+                    "type": "string",
+                    "enum": EXA_SEARCH_CATEGORY_INPUTS,
+                    "description": "Optional Exa-only result category for focused search. Ignored by other web search providers."
+                },
+                "maxResults": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "description": "Maximum search results to return (default: 10; clamped to 20 for web search and 30 for Perplexity image/people search)."
+                },
+                "includeDomains": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional allowlist of domains to restrict search results."
+                },
+                "excludeDomains": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional blocklist of domains to exclude."
+                }
+            },
+            "required": ["query"]
+        }))
+    });
+    &SCHEMA
+}
 
 /// Mirrors `normalizeExaCategory` in `webSearch.ts`.
 fn normalize_exa_category(category: &str) -> &str {
@@ -1473,69 +1549,7 @@ impl BuiltinTool for WebSearchTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Search query string."
-                },
-                "searchType": {
-                    "type": "string",
-                    "enum": WEB_SEARCH_TYPES,
-                    "description": "Optional search mode. Use \"image\" (or \"image_search\") for Perplexity image search; \"fast\" or \"people\" select Perplexity's lower-latency or people search index (default: \"web\")."
-                },
-                "includeImages": {
-                    "type": "boolean",
-                    "description": "When true with Perplexity web search, also runs image search and returns structured image results in `images` and `imageCount`."
-                },
-                "imageFormats": {
-                    "type": "array",
-                    "items": { "type": "string", "enum": PERPLEXITY_IMAGE_FORMATS },
-                    "description": "Optional Perplexity image search format filter (e.g. [\"jpeg\", \"png\"], up to 10)."
-                },
-                "safeSearch": {
-                    "type": "boolean",
-                    "description": "Optional Perplexity image search safe-search filter (defaults to true)."
-                },
-                "recency": {
-                    "type": "string",
-                    "enum": WEB_SEARCH_RECENCY,
-                    "description": "Optional publication recency filter supported by Perplexity web search."
-                },
-                "country": {
-                    "type": "string",
-                    "description": "Optional 2-letter ISO 3166-1 alpha-2 country code (e.g. \"US\") for Perplexity web search."
-                },
-                "type": {
-                    "type": "string",
-                    "enum": EXA_SEARCH_TYPES,
-                    "description": "Optional Exa-only search type for more deliberate retrieval. Ignored by other web search providers."
-                },
-                "category": {
-                    "type": "string",
-                    "enum": EXA_SEARCH_CATEGORY_INPUTS,
-                    "description": "Optional Exa-only result category for focused search. Ignored by other web search providers."
-                },
-                "maxResults": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 30,
-                    "description": "Maximum search results to return (default: 10; clamped to 20 for web search and 30 for Perplexity image/people search)."
-                },
-                "includeDomains": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional allowlist of domains to restrict search results."
-                },
-                "excludeDomains": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional blocklist of domains to exclude."
-                }
-            },
-            "required": ["query"]
-        })
+        interned_web_search_schema().schema().clone()
     }
 
     fn execution_policy(&self) -> ToolExecutionPolicy {
@@ -1577,7 +1591,7 @@ impl BuiltinTool for WebSearchTool {
             raw_args.insert("includeImages".to_owned(), val);
         }
 
-        let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
+        let args = interned_web_search_schema().normalize_args(raw_args)?;
         let query = sanitize_web_search_query(
             args.get("query")
                 .and_then(Value::as_str)

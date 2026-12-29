@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use cowork_config::ProviderName;
 use cowork_inference::ToolDefinition;
@@ -13,8 +13,8 @@ use crate::agent_tools::all_subagent_tools;
 use crate::bash::BashTool;
 use crate::code_mode_tool::{CatalogToolSearchTool, CodeModeTool, is_reserved_code_mode_tool};
 use crate::context::{
-    BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
-    normalize_and_validate_args,
+    BuiltinTool, InternedToolSchema, ToolError, ToolExecutionContext, ToolExecutionPolicy,
+    ToolOutput, ToolResult,
 };
 use crate::fs_tools::{EditTool, ReadTool, WriteTool};
 use crate::html_render::{HtmlPreviewTool, HtmlRenderTool};
@@ -39,6 +39,63 @@ use cowork_config::web_search_options::{
 pub const MAX_PARALLEL_READ_BATCH: usize = 4;
 
 pub type ToolMap = BTreeMap<String, Arc<dyn BuiltinTool>>;
+
+fn interned_tool_search_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Keywords, tool name, or '*' to search for (leave empty or '*' to browse available tools)."
+                },
+                "namespace": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Optional MCP server name (e.g. 'executor') to restrict results to that server's tools."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_TOOL_SEARCH_LIMIT,
+                    "description": "Maximum number of matching tools to return (default: 5, max: 50)."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Pagination offset (default: 0)."
+                },
+                "includeSchema": {
+                    "type": "boolean",
+                    "description": "Whether to include each tool's full JSON `inputSchema` (default: true). Set to false for compact browsing."
+                }
+            }
+        }))
+    });
+    &SCHEMA
+}
+
+fn interned_tool_call_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Exact tool name discovered via toolSearch."
+                },
+                "arguments": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Arguments object matching the target tool's inputSchema."
+                }
+            },
+            "required": ["name"]
+        }))
+    });
+    &SCHEMA
+}
 
 /// TS `createTools`' `includeLegacyWebSearch` (`src/tools/index.ts`): the custom
 /// Exa/Parallel/Perplexity `webSearch` tool is omitted when Gemini's native Google Search is
@@ -363,54 +420,11 @@ impl DeferredToolCatalog {
     }
 
     pub fn tool_search_schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "maxLength": 1000,
-                    "description": "Keywords, tool name, or '*' to search for (leave empty or '*' to browse available tools)."
-                },
-                "namespace": {
-                    "type": "string",
-                    "maxLength": 200,
-                    "description": "Optional MCP server name (e.g. 'executor') to restrict results to that server's tools."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_TOOL_SEARCH_LIMIT,
-                    "description": "Maximum number of matching tools to return (default: 5, max: 50)."
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Pagination offset (default: 0)."
-                },
-                "includeSchema": {
-                    "type": "boolean",
-                    "description": "Whether to include each tool's full JSON `inputSchema` (default: true). Set to false for compact browsing."
-                }
-            }
-        })
+        interned_tool_search_schema().schema().clone()
     }
 
     pub fn tool_call_schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Exact tool name discovered via toolSearch."
-                },
-                "arguments": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Arguments object matching the target tool's inputSchema."
-                }
-            },
-            "required": ["name"]
-        })
+        interned_tool_call_schema().schema().clone()
     }
 
     pub fn initial_tool_definitions(&self) -> Vec<ToolDefinition> {
@@ -449,7 +463,7 @@ impl DeferredToolCatalog {
         &self,
         raw_args: &Map<String, Value>,
     ) -> ToolResult<ToolSearchResult> {
-        let args = normalize_and_validate_args(&Self::tool_search_schema(), raw_args)?;
+        let args = interned_tool_search_schema().normalize_args(raw_args.clone())?;
         let query = args
             .get("query")
             .and_then(Value::as_str)
@@ -509,7 +523,7 @@ impl DeferredToolCatalog {
         raw_args: &Map<String, Value>,
         ctx: &ToolExecutionContext,
     ) -> ToolResult<ToolOutput> {
-        let args = normalize_and_validate_args(&Self::tool_call_schema(), raw_args)?;
+        let args = interned_tool_call_schema().normalize_args(raw_args.clone())?;
         let target_name = args
             .get("name")
             .and_then(Value::as_str)

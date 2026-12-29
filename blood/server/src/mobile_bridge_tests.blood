@@ -350,3 +350,44 @@ test "a device that overflows with no stream open can start over" {
         assert bridge.with_mutex({ mut b => b.devices.get_view("phone") is .Some(d) && !d.out.closed })
     }
 }
+
+priv fn answer_next_skill(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, frame: str) -> bool needs { std.tasks.Tasks } {
+    for _i in 0..500 {
+        let next = sticky.with_mutex { mut c => c.next_skill() }
+        if next is .Some(.Asked(ask)) {
+            sticky.with_mutex { mut c => c.answer_late(ask.to,frame.clone()) }
+            return true
+        }
+        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => return false }
+    }
+    false
+}
+
+test "mobile rpc waits for skills improvement run and restore responses" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
+        let dir = std.r#test.TempDir.with_prefix("mobile-skills")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = mobile_sample(dir.path())
+        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer dispose_live(move sticky)
+        let bridge = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
+        defer dispose_mobile(move bridge)
+        let base = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
+        provide { RuntimeResources(base),model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,KeptProviderLogins(.None),providers.KeptCodexServers } {
+            ready_mobile(home,sticky,bridge,"phone",paired())
+            for (req,ok_body) in [
+                (r#"{"id":10,"method":"cowork/skills/improvement/run","params":{}}"#,r#"{"id":10,"result":{"ok":true}}"#),
+                (r#"{"id":11,"method":"cowork/skills/improvement/restore","params":{"skillName":"demo"}}"#,r#"{"id":11,"result":{"ok":true}}"#),
+            ] {
+                let expected = ok_body.clone()
+                let reply = scope {
+                    let worker = fork { answer_next_skill(sticky,expected) }
+                    let got = mobile_rpc(home,sticky,bridge,"phone",paired(),req)
+                    assert worker.join_ok()
+                    got
+                }
+                assert reply.status == 200 && reply.body == ok_body
+            }
+        }
+    }
+}

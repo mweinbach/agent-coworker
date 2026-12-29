@@ -225,7 +225,9 @@ priv fn patch_sheet(ctx: tool_core.Context, p: protocol.SpreadsheetPatchParams, 
     if p.operations.is_empty() { return .None }
     let limit = if spreadsheet_files.read_kind(path) == .Some(.Csv) { spreadsheet_files.MAX_CSV_BYTES } else { office_files.MAX_PACKAGE }
     let original = tool_files.snapshot(ctx,path,limit) catch { _ => fail sheet_error(.OutsideWorkspace,OFFICE_OUTSIDE) }
-    if original.truncated || original.path != path || !original.exists { fail sheet_error(.ParseError,OFFICE_LARGE) }
+    if !original.exists { fail sheet_error(.NotFound,OFFICE_MISSING) }
+    if original.path != path { fail sheet_error(.WriteError,OFFICE_CHANGED) }
+    if original.truncated { fail sheet_error(.ParseError,OFFICE_LARGE) }
     if p.expected_file_version is .Some(expected) {
         let current = checked_version(ctx,path) catch { _ => fail sheet_error(.WriteError,OFFICE_CHANGED) }
         if current.fingerprint != expected.fingerprint { fail sheet_error(.WriteError,spreadsheet_files.FILE_CHANGED) }

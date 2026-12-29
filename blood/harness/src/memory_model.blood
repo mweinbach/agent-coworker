@@ -48,6 +48,7 @@ priv fn learn_from(home: Home, thread: str) needs { Services } fails { protocol.
     if usage(row)?.is_over() || memory_is_full(home) { return }
     let done = provide { ModelMemory(home.clone(),row.data.clone(),models.clone()) } { extract_memory_history(home,row.data,.None,start)? }
     if done.through > start { remember_progress(home,thread,done.through)? }
+    if done.problem != "" { fail invalid(done.problem) }
 }
 
 /// Reads a whole chat again because the person asked for it.

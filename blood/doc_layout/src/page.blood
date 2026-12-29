@@ -59,8 +59,7 @@ pub fn Pages.page(
     while at < p.painted.len() && !(p.painted[at].id == id && p.painted[at].text == text && p.painted[at].opened == opened && p.painted[at].epoch == p.epoch && p.painted[at].has_places == p.options.places) { at += 1 }
     if at < p.painted.len() {
         if p.painted.try_remove(at) is .Some(known) {
-            let kept = known.clone()
-            p.painted.push(move kept)
+            p.painted.push(move known)
         }
         let last = p.painted.len() - 1
         p.painted[last].page.index = index

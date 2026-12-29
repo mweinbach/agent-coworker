@@ -86,7 +86,7 @@ pub struct Row {
 struct FilledRow { row: Row, contents: Vec<str> }
 
 fn write_margin(mut out: str, name: str, side: Option<i64>) {
-    if side is .Some(by) { out.push("<w:$name w:w=\"${between(by, 0, MAX_TWIPS)}\" w:type=\"dxa\"/>") }
+    if side is .Some(by) { out.push("<w:$name w:w=\"${std.num.clamp(by, 0, MAX_TWIPS)}\" w:type=\"dxa\"/>") }
 }
 
 fn Margins.write(m: Margins, tag: str, mut out: str) {
@@ -101,10 +101,10 @@ fn Margins.write(m: Margins, tag: str, mut out: str) {
 
 fn FloatingTable.write(f: FloatingTable, mut out: str) {
     out.push("<w:tblpPr")
-    number(mut out, "w:topFromText", between(f.distance.top, 0, MAX_TWIPS))
-    number(mut out, "w:leftFromText", between(f.distance.left, 0, MAX_TWIPS))
-    number(mut out, "w:bottomFromText", between(f.distance.bottom, 0, MAX_TWIPS))
-    number(mut out, "w:rightFromText", between(f.distance.right, 0, MAX_TWIPS))
+    number(mut out, "w:topFromText", std.num.clamp(f.distance.top, 0, MAX_TWIPS))
+    number(mut out, "w:leftFromText", std.num.clamp(f.distance.left, 0, MAX_TWIPS))
+    number(mut out, "w:bottomFromText", std.num.clamp(f.distance.bottom, 0, MAX_TWIPS))
+    number(mut out, "w:rightFromText", std.num.clamp(f.distance.right, 0, MAX_TWIPS))
     attribute(mut out, "w:vertAnchor", f.vertical)
     attribute(mut out, "w:horzAnchor", f.horizontal)
     write_position(mut out, "w:tblpX", "w:tblpXSpec", f.x)
@@ -205,7 +205,7 @@ fn FilledRow.settle(mut f: FilledRow) {
     let texts = std.mem.take(mut f.contents)
     for i in 0..texts.len() {
         let cell = if i < given.len() { std.mem.replace(mut given[i], Cell {}) } else { Cell {} }
-        cell.width = between(cell.width, MIN_CELL, MAX_TWIPS)
+        cell.width = std.num.clamp(cell.width, MIN_CELL, MAX_TWIPS)
         if cell.is_merged_left && !cells.is_empty() {
             let last = cells.len() - 1
             cells[last].width += cell.width
@@ -257,12 +257,12 @@ fn write_table(move given: Vec<FilledRow>, mut next_id: u64, mut out: str) {
     if look.float is .Some(place) { place.write(mut out) }
     if look.is_rtl { out.push("<w:bidiVisual/>") }
     if look.percent is .Some(share) {
-        out.push("<w:tblW w:w=\"${between(share, 50, 5000)}\" w:type=\"pct\"/>")
+        out.push("<w:tblW w:w=\"${std.num.clamp(share, 50, 5000)}\" w:type=\"pct\"/>")
     } else {
         out.push("<w:tblW w:w=\"0\" w:type=\"auto\"/>")
     }
     text_value(mut out, "jc", look.align)
-    if look.spacing is .Some(space) { out.push("<w:tblCellSpacing w:w=\"${between(space, 0, MAX_TWIPS)}\" w:type=\"dxa\"/>") }
+    if look.spacing is .Some(space) { out.push("<w:tblCellSpacing w:w=\"${std.num.clamp(space, 0, MAX_TWIPS)}\" w:type=\"dxa\"/>") }
     out.push("<w:tblInd w:w=\"$left\" w:type=\"dxa\"/>")
     look.borders.write_table(mut out)
     if !look.has_autofit { out.push("<w:tblLayout w:type=\"fixed\"/>") }

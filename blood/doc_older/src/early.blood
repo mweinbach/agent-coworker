@@ -151,8 +151,6 @@ struct KnownFormats { paras: Vec<Format>, chars: Vec<Format> }
 /// some tables stay as they are.
 struct Converter {
     out: Vec<u8>
-    /// How many bytes of the old file there are.
-    old_size: u64
     pieces: Vec<Piece>
     /// The new place in the text for each old one. Paragraphs end with two characters, of which one stays.
     moved: Vec<u32> = []
@@ -162,7 +160,7 @@ struct Converter {
 
 priv fn new_form(bytes: [u8]) -> File fails { doc_files.Error } {
     if bytes.len > 0x3fffffff { fail error("The document is too large.") }
-    let c = Converter { out: zeroed(HEAD_SIZE), old_size: bytes.len, pieces: [] }
+    let c = Converter { out: zeroed(HEAD_SIZE), pieces: [] }
     c.out.push_bytes(bytes)
     let f = File { is_old: true, language: (u16_at(bytes, 6) ?? 0).to_u16() }
     let old_starts: [u64; 9] = [0; 9]

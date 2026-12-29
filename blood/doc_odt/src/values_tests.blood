@@ -20,9 +20,9 @@ test "borders" {
 }
 
 test "names of shapes, their turns, and what is cut away" {
-    assert preset_of("rectangle") == "rect"
-    assert preset_of("right-arrow") == "rightArrow"
-    assert preset_of("no such shape") == "rect"
+    assert known_shape("rectangle") == .Some("rect")
+    assert known_shape("right-arrow") == .Some("rightArrow")
+    assert known_shape("no such shape") == .None
     let turned = transform("rotate (1.5707963) translate (1in 3in)")
     assert turned.x == 914400
     assert turned.y == 3 * 914400

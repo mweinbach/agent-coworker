@@ -46,11 +46,6 @@ fn missing(text: str, parts: [str]) -> str {
 
 fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
 
-fn message_of(bytes: [u8]) -> str {
-    let _ = read(bytes) catch { doc_files.Error { message } => return message }
-    ""
-}
-
 test "the last cell that Word takes has the text of all after it" {
     let row = "\\trowd"
     for i in 1u64..=505 { row.push("\\cellx${i * 20}") }

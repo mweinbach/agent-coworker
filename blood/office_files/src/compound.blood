@@ -8,7 +8,6 @@ pub const MAX_COMPOUND_DEPTH: u64 = 32
 priv const MINI_SECTOR: u64 = 64
 /// Streams shorter than this are in the mini stream.
 priv const MINI_LIMIT: u64 = 4096
-priv const LAST_SECTOR: u32 = 0xfffffffa
 priv const DIFAT_SECTOR: u32 = 0xfffffffc
 priv const FAT_SECTOR: u32 = 0xfffffffd
 priv const END_OF_CHAIN: u32 = 0xfffffffe

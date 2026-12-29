@@ -88,14 +88,6 @@ fn with_body(xml: str, body: str) -> str {
     "${xml[0..start + 8]}$body${xml[stop..]}"
 }
 
-fn count_paras(blocks: Vec<doc_files.Block>) -> u64 {
-    let out: u64 = 0
-    for block in blocks {
-        if block.table() is .Some(t) { for row in t.rows { for cell in row.cells { out += count_paras(cell.blocks) } } } else { out += 1 }
-    }
-    out
-}
-
 /// The text with how it looks, and nothing about how the file writes that.
 fn outline(blocks: Vec<doc_files.Block>, mut out: str) {
     for block in blocks {

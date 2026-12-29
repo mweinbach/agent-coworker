@@ -457,7 +457,7 @@ priv fn Stream.add_field_mark(mut s: Stream, x: office_files.Xml, node: office_f
         for id in s.active { if id != start { left.push(id) } }
         s.active = left
         if s.typed is .Some(typed) {
-            let count = chars_in(typed.text)
+            let count = std.text.char_count(typed.text)
             let fault = if typed.text.contains("\u{fffc}") { "Only text can go in this form field." } else if typed.limit > 0 && count > typed.limit { "Only ${count_word(typed.limit, "character")} fit in this form field." } else { "" }
             if !s.is_open() { s.choices.push(Choice { control: typed.field.clone(), text: typed.text.clone(), fault, prompt: .None }) }
             s.typed = .None

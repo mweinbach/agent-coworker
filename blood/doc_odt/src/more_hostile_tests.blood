@@ -4,7 +4,7 @@ namespace doc_odt
 /// Like [[outcome]], for a text with this object, used so many times.
 fn outcome_with(object: str, times: u64) -> str {
     let one = frame("O", "")
-    let parts = parts_of("", "<text:p>${repeated(one, times)}</text:p>", "")
+    let parts = parts_of("", "<text:p>${std.text.repeat(one, times)}</text:p>", "")
     let _ = parts.insert("O/content.xml", object.clone())
     let made = read(zipped(parts, [])) catch { doc_files.Error { message } => return message }
     let size = made.parts.body.xml.len()
@@ -20,31 +20,31 @@ test "equations without an end" {
         let ends = ""
         for i in 0..parts.len() { ends.push("</${parts[parts.len() - 1 - i]}>") }
         let deep = 370 / parts.len()
-        let made = outcome_with("<math>${repeated("<$tag>", deep)}<mi>x</mi>${repeated(ends, deep)}</math>", 1)
+        let made = outcome_with("<math>${std.text.repeat("<$tag>", deep)}<mi>x</mi>${std.text.repeat(ends, deep)}</math>", 1)
         assert "$tag: $made" == "$tag: short"
-        let deeper = outcome_with("<math>${repeated("<$tag>", 50000)}<mi>x</mi>${repeated(ends, 50000)}</math>", 1)
+        let deeper = outcome_with("<math>${std.text.repeat("<$tag>", 50000)}<mi>x</mi>${std.text.repeat(ends, 50000)}</math>", 1)
         assert "$tag: $deeper" == "$tag: short"
     }
 }
 
 test "equations with too much in them" {
-    let scripts = outcome_with("<math><mmultiscripts><mi>x</mi>${repeated("<mi>i</mi><mi>j</mi>", 100000)}</mmultiscripts></math>", 1)
+    let scripts = outcome_with("<math><mmultiscripts><mi>x</mi>${std.text.repeat("<mi>i</mi><mi>j</mi>", 100000)}</mmultiscripts></math>", 1)
     assert scripts == doc_files.TOO_LONG
-    let sums = outcome_with("<math>${repeated("<mo>\u{2211}</mo>", 100000)}</math>", 1)
+    let sums = outcome_with("<math>${std.text.repeat("<mo>\u{2211}</mo>", 100000)}</math>", 1)
     assert sums == doc_files.TOO_LONG || sums == "long" || sums == "short"
-    assert outcome_with("<math>${repeated("<mo>(</mo>", 50000)}<mi>x</mi>${repeated("<mo>)</mo>", 50000)}</math>", 1) == doc_files.TOO_LONG
+    assert outcome_with("<math>${std.text.repeat("<mo>(</mo>", 50000)}<mi>x</mi>${std.text.repeat("<mo>)</mo>", 50000)}</math>", 1) == doc_files.TOO_LONG
 }
 
 test "one object used many times" {
-    let large = "<math>${repeated("<mi>x</mi>", 20000)}</math>"
+    let large = "<math>${std.text.repeat("<mi>x</mi>", 20000)}</math>"
     assert outcome_with(large, 5000) == doc_files.TOO_LONG
-    assert outcome_with("<x>${repeated("<p>text</p>", 50000)}</x>", 5000) == doc_files.TOO_LONG
+    assert outcome_with("<x>${std.text.repeat("<p>text</p>", 50000)}</x>", 5000) == doc_files.TOO_LONG
     assert outcome_with("no XML", 1000) == "short"
 }
 
 test "sheets that say they are huge" {
     let cell = "<table:table-cell table:number-columns-repeated=\"1000000000\"><text:p>x</text:p></table:table-cell>"
-    let sheet = "<office:document-content $NAMES><office:body><office:spreadsheet>${repeated("<table:table>${repeated("<table:table-row table:number-rows-repeated=\"1000000000\">$cell</table:table-row>", 100)}</table:table>", 20)}</office:spreadsheet></office:body></office:document-content>"
+    let sheet = "<office:document-content $NAMES><office:body><office:spreadsheet>${std.text.repeat("<table:table>${std.text.repeat("<table:table-row table:number-rows-repeated=\"1000000000\">$cell</table:table-row>", 100)}</table:table>", 20)}</office:spreadsheet></office:body></office:document-content>"
     assert outcome_with(sheet, 1) == "long"
 }
 
@@ -55,7 +55,7 @@ test "formulas without an end" {
         circle.push("<draw:equation draw:name=\"f$i\" draw:formula=\"?f${(i + 1) % 3000}+1\"/>")
         twice.push("<draw:equation draw:name=\"f${i + 1}\" draw:formula=\"?f$i *?f$i +?f$i\"/>")
     }
-    for formulas in [circle, twice, "<draw:equation draw:name=\"f1\" draw:formula=\"${repeated("(", 100000)}1\"/>", "<draw:equation draw:name=\"f1\" draw:formula=\"${repeated("-", 100000)}1/0*(1e308*1e308)\"/>", "<draw:equation draw:name=\"f1\" draw:formula=\"${repeated("abs(", 1000)}sqrt(-1)\"/>"] {
+    for formulas in [circle, twice, "<draw:equation draw:name=\"f1\" draw:formula=\"${std.text.repeat("(", 100000)}1\"/>", "<draw:equation draw:name=\"f1\" draw:formula=\"${std.text.repeat("-", 100000)}1/0*(1e308*1e308)\"/>", "<draw:equation draw:name=\"f1\" draw:formula=\"${std.text.repeat("abs(", 1000)}sqrt(-1)\"/>"] {
         let path = "M ?f1 ?f2999 L ?f2 ?f3 T ?f1 ?f2 ?f3 ?f4 ?f5 ?f6 G 1e300 1e300 1e300 1e300 A 0 0 0 0 0 0 0 0 Z N"
         let made = outcome("", "<text:p><draw:custom-shape><draw:enhanced-geometry draw:enhanced-path=\"$path\">$formulas</draw:enhanced-geometry></draw:custom-shape></text:p>", "")
         assert made == "medium"
@@ -63,10 +63,10 @@ test "formulas without an end" {
 }
 
 test "outlines with a million points" {
-    let points = repeated("1,2 ", 1000000)
+    let points = std.text.repeat("1,2 ", 1000000)
     assert outcome("", "<text:p><draw:polygon draw:points=\"$points\"/></text:p>", "") != "short"
-    assert outcome("", "<text:p><draw:path svg:d=\"M0 0 ${repeated("a9 9 9 11.1.1", 200000)}\"/></text:p>", "") == "long"
-    assert outcome("", "<text:p><draw:path svg:d=\"${repeated("Mm", 200000)}\"/><draw:path svg:d=\"M1e999 -1e999A1 1 1 1\"/><draw:path svg:d=\"M1 1A1e-300 1e300 9e99 1 1 2 2\"/></text:p>", "") != ""
+    assert outcome("", "<text:p><draw:path svg:d=\"M0 0 ${std.text.repeat("a9 9 9 11.1.1", 200000)}\"/></text:p>", "") == "long"
+    assert outcome("", "<text:p><draw:path svg:d=\"${std.text.repeat("Mm", 200000)}\"/><draw:path svg:d=\"M1e999 -1e999A1 1 1 1\"/><draw:path svg:d=\"M1 1A1e-300 1e300 9e99 1 1 2 2\"/></text:p>", "") != ""
 }
 
 test "scratched objects and shapes do no harm" {

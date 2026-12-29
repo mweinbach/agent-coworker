@@ -14,15 +14,15 @@ fn refusal(text: str) -> str {
 test "changes are read with their defaults" {
     let ops = ops_of(r#"[{"op":"insert","at":"end","blocks":[{"type":"table","rows":[["a",1.50,null,{"text":2,"column_span":3,"fill":"FF0000"}]]},"#.concat(
         r#"{"type":"list","items":["one",{"text":"two","level":1}],"start":null}]},{"op":"resolve_comment","comment":"1"},{"op":"join_blocks","block":"x"}]"#))?
-    let .Insert(insert) = ops[0] else { return }
-    let .Table(table) = insert.blocks[0] else { return }
+    let .Insert(insert) = ops[0] else { fail error("no insert") }
+    let .Table(table) = insert.blocks[0] else { fail error("no table") }
     assert table.header
     assert table.rows[0][1].runs == plain("1.5")
     assert table.rows[0][2].runs.is_empty()
     assert table.rows[0][3].columns == 3
     assert table.rows[0][3].rows == 1
     assert table.rows[0][3].format.fill == .Some("FF0000")
-    let .List(list) = insert.blocks[1] else { return }
+    let .List(list) = insert.blocks[1] else { fail error("no list") }
     assert list.items[1].level == 1
     assert ops[1] == .ResolveComment(ResolveCommentOp { comment: "1", resolved: true })
     assert ops[2] == .JoinBlocks("x")

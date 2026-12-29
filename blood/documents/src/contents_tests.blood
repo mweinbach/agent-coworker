@@ -57,7 +57,7 @@ test "the pages are right when their numbers make the table longer" {
         let fonts = new_fonts()
         for width in 50..76 {
             let text = ""
-            for n in 10..60 { text.push("# $n${repeated("m", width / 2)} ${repeated("i", width)}\n\n${repeated("short\n\n", 14)}") }
+            for n in 10..60 { text.push("# $n${std.text.repeat("m", width / 2)} ${std.text.repeat("i", width)}\n\n${std.text.repeat("short\n\n", 14)}") }
             let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(text), page: doc_edit.PageSpec { size: .Some("a5") } }
             assert wrong_entry(create(mut fonts, spec, doc_edit.EditOptions {}, quiet())?.bytes, 50)? == ""
         }

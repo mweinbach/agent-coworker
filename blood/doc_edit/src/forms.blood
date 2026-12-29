@@ -789,14 +789,13 @@ priv fn Editor.tick_control(mut e: Editor, place: FieldPlace, on: bool) fails { 
         e.docx.package.trees[tree].insert(box, 0, mark)
     }
     let glyph = glyph_of(e.xml(tree), box, on)
-    let at = e.fill_control(tree, place.node, [Run { text: "x" }])?
+    let _ = e.fill_control(tree, place.node, [Run { text: "x" }])?
     // The letter stands for the box, which can need a font of its own.
     let .Some(content) = e.xml(tree).child(place.node, "sdtContent") else { return }
     for run in runs_of(e.xml(tree), content) {
         if is_within(e.xml(tree), run, ["del", "moveFrom"]) { continue }
         put_glyph(mut e.docx.package.trees[tree], run, glyph)?
     }
-    let _ = at
 }
 
 priv fn is_symbol_font(font: str) -> bool {
@@ -947,7 +946,7 @@ priv fn Editor.fill_text_field(mut e: Editor, place: FieldPlace, wanted: str) fa
         text = in_case(text, e.xml(tree).val(input, "format") ?? "")
         if e.xml(tree).child(input, "maxLength") is .Some(limit) {
             let most = e.xml(tree).whole(limit, "val") ?? 0
-            if most > 0 && chars_in(text) > most { fail error("Only ${count_word(most, "character")} fit in this form field.") }
+            if most > 0 && std.text.char_count(text) > most { fail error("Only ${count_word(most, "character")} fit in this form field.") }
         }
     }
     let broken = "This form field isn't complete, so it can't be filled in."

@@ -32,8 +32,6 @@ pub fn bookmark_name(name: str) -> str {
     "${cut_to(name, 31)}_${digest[..8]}"
 }
 
-fn between(n: i64, low: i64, high: i64) -> i64 { std.num.clamp(n, low, high) }
-
 /// ` name="value"`. All that is not a number goes through here, so that nothing from a file can add elements.
 fn attribute(mut out: str, name: str, value: str) {
     out.push(" ")

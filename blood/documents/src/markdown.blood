@@ -294,7 +294,7 @@ priv fn MarkdownWriter.write_code(mut w: MarkdownWriter, blocks: [doc_files.Bloc
                 .Break => text.push("\n")
                 _ => {
                     let atoms: Vec<Atom> = []
-                    w.push_piece(mut atoms, p, piece, .Paragraph)
+                    w.push_piece(mut atoms, p, piece)
                     for atom in atoms { if atom.kind == .Comment { remarks.push(atom.text.clone()) } else { text.push(atom.text) } }
                 }
             }
@@ -571,7 +571,7 @@ priv fn MarkdownWriter.atoms_in(mut w: MarkdownWriter, p: doc_files.Para, spot: 
         let own = w.ruby_of(piece)
         if ruby is .Some(old) { if own != ruby { w.push_reading(mut out, old) } }
         ruby = own
-        w.push_piece(mut out, p, piece, spot)
+        w.push_piece(mut out, p, piece)
     }
     if ruby is .Some(old) { w.push_reading(mut out, old) }
     if spot != .Paragraph { trim_first(mut out) }
@@ -625,7 +625,7 @@ priv fn MarkdownWriter.looks_of(mut w: MarkdownWriter, p: doc_files.Para, piece:
     (out, if !w.is_mono && !base.is_mono && is_monospaced(run.font.clone()) { .Code } else { .Text })
 }
 
-priv fn MarkdownWriter.push_piece(mut w: MarkdownWriter, mut out: Vec<Atom>, p: doc_files.Para, piece: doc_files.Piece, spot: Spot) {
+priv fn MarkdownWriter.push_piece(mut w: MarkdownWriter, mut out: Vec<Atom>, p: doc_files.Para, piece: doc_files.Piece) {
     let link = if p.link_of(piece) is .Some(address) { "$address" } else { "" }
     // Places that Word made for a table of contents or a reference mean nothing to a reader.
     if link.starts_with("#_") { link = "" }

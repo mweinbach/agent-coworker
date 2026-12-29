@@ -101,4 +101,4 @@ test "charts that Word can't show like this are pictures, and odd ones do no har
     assert chart_xml(chart_file("chart:bar", "", plot_of_many(2), many))? == ""
 }
 
-fn plot_of_many(count: u64) -> str { repeated("<chart:series $TEA/>", count) }
+fn plot_of_many(count: u64) -> str { std.text.repeat("<chart:series $TEA/>", count) }

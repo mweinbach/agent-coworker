@@ -60,13 +60,13 @@ test "a page that was kept shows the new heading in its header" {
         reading.update(mut docx)
         pages.update(mut made, mut docx, reading.content, Options {})
         pages.finish(mut made, docx, reading.content)
-        if pages.page(mut made, docx, reading.content, 1) is .Some(page) { assert squeezed(page).starts_with("One") }
+        if pages.page(mut made, docx, reading.content, 1) is .Some(page) { assert squeezed(page).starts_with("One") } else { assert false; return }
         let node = docx.package.trees[docx.main].find(docx.body(), "t") ?? docx.body()
         docx.package.trees[docx.main].set_text(node, "Uno")
         reading.update(mut docx)
         pages.update(mut made, mut docx, reading.content, Options {})
         pages.finish(mut made, docx, reading.content)
-        if pages.page(mut made, docx, reading.content, 1) is .Some(page) { assert squeezed(page).starts_with("Uno") }
+        if pages.page(mut made, docx, reading.content, 1) is .Some(page) { assert squeezed(page).starts_with("Uno") } else { assert false; return }
     }
 }
 

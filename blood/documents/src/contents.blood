@@ -98,8 +98,6 @@ priv fn is_entry(docx: doc_files.Docx, x: office_files.Xml, node: office_files.N
     if docx.formats.styles.get(x.attr(style, "val") ?? "") is .Some(s) { std.text.lower(s.name).starts_with("toc") } else { false }
 }
 
-fn from_edit(e: doc_edit.Error) -> Error { Error { message: e.message.clone(), kind: e.kind } }
-
 /// Runs operations on a `.docx`, all or none of them, and numbers its tables of contents by its pages. See [[doc_edit.apply]].
 pub fn apply(
     mut fonts: drawing_text.TextFonts, bytes: [u8], ops: Vec<doc_edit.Op>, move options: doc_edit.EditOptions, progress: office_files.Progress,

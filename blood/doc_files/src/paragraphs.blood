@@ -86,10 +86,10 @@ fn Draft.end_comment(mut d: Draft, id: str) {
     }
 }
 
-/// The place of a text at the end of a list, where it goes unless it is there already.
 /// The place of what was put last into a list. No file has so much that this is too small.
 fn last_place(count: u64) -> u32 { (count - 1).to_u32() }
 
+/// The place of a text at the end of a list, where it goes unless it is there already.
 fn place_in(mut list: Vec<str>, text: str) -> u32 {
     if list.is_empty() || list[list.len() - 1] != text { list.push("$text") }
     last_place(list.len())

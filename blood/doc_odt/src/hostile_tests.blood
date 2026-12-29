@@ -1,12 +1,7 @@
 /// Files that lie or are damaged: they may fail to open, but nothing may trap, hang, or grow without end.
 namespace doc_odt
 
-/// Something many times over.
-fn repeated(text: str, times: u64) -> str {
-    std.text.repeat(text, times)
-}
-
-fn nested(tag: str, name: str, depth: u64) -> str { "${repeated("<$tag>", depth)}${repeated("</$name>", depth)}" }
+fn nested(tag: str, name: str, depth: u64) -> str { "${std.text.repeat("<$tag>", depth)}${std.text.repeat("</$name>", depth)}" }
 
 /// Reads and writes a document of these pieces. Says how long its body is, or what is wrong with it.
 fn outcome(styles: str, body: str, shared: str) -> str {
@@ -40,8 +35,8 @@ test "hundreds of thousands of styles" {
 test "columns, rows and spaces a billion times" {
     let wide = "<table:table><table:table-column table:number-columns-repeated=\"1000000000\"/><table:table-row table:number-rows-repeated=\"1000000000\"><table:table-cell table:number-columns-repeated=\"1000000000\" table:number-rows-spanned=\"1000000000\" table:number-columns-spanned=\"1000000000\"><text:p>x</text:p></table:table-cell></table:table-row></table:table>"
     assert outcome("", wide, "") == "medium" || outcome("", wide, "") == doc_files.TOO_LONG || outcome("", wide, "") == "long"
-    assert outcome("", repeated(wide, 100), "") != "short"
-    assert outcome("", repeated("<text:p><text:s text:c=\"1000000000\"/></text:p>", 100), "") == "medium"
+    assert outcome("", std.text.repeat(wide, 100), "") != "short"
+    assert outcome("", std.text.repeat("<text:p><text:s text:c=\"1000000000\"/></text:p>", 100), "") == "medium"
     assert outcome("", "<text:p><text:s text:c=\"99999999999999999999999999\"/>x</text:p>", "") == "short"
 }
 
@@ -81,7 +76,7 @@ test "a small file whose changes would fill the memory" {
     let regions = ""
     for i in 0..30 {
         let note = "<text:note text:note-class=\"footnote\"><text:note-body><text:p>x<text:change text:change-id=\"r${i + 1}\"/></text:p></text:note-body></text:note>"
-        regions.push("<text:changed-region text:id=\"r$i\"><text:deletion><text:p>${repeated(note, 8)}</text:p></text:deletion></text:changed-region>")
+        regions.push("<text:changed-region text:id=\"r$i\"><text:deletion><text:p>${std.text.repeat(note, 8)}</text:p></text:deletion></text:changed-region>")
     }
     let made = outcome("", "<text:tracked-changes>$regions</text:tracked-changes><text:p><text:change text:change-id=\"r0\"/></text:p>", "")
     assert made == doc_files.TOO_LONG
@@ -90,7 +85,7 @@ test "a small file whose changes would fill the memory" {
 test "page styles that follow each other in a circle" {
     let pages = "<office:automatic-styles><style:page-layout style:name=\"L\"><style:page-layout-properties fo:page-width=\"-3cm\" fo:page-height=\"1e300cm\" fo:margin=\"400cm\"/></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name=\"Standard\" style:page-layout-name=\"L\" style:next-style-name=\"Other\"/><style:master-page style:name=\"Other\" style:page-layout-name=\"L\" style:next-style-name=\"Standard\"/><style:master-page style:name=\"Self\" style:page-layout-name=\"Gone\" style:next-style-name=\"Self\"/></office:master-styles>"
     let styles = "<style:style style:name=\"P\" style:family=\"paragraph\" style:master-page-name=\"Self\"/><style:style style:name=\"Q\" style:family=\"paragraph\" style:master-page-name=\"Standard\"/>"
-    assert outcome(styles, repeated("<text:p text:style-name=\"P\">x</text:p><text:p text:style-name=\"Q\">y</text:p>", 50), pages) == "medium"
+    assert outcome(styles, std.text.repeat("<text:p text:style-name=\"P\">x</text:p><text:p text:style-name=\"Q\">y</text:p>", 50), pages) == "medium"
 }
 
 test "headers and pages without an end" {
@@ -119,7 +114,7 @@ test "pictures outside of the archive" {
 }
 
 test "pictures that unpack to more than the file may have" {
-    let content = parts_of("", repeated("<text:p><draw:frame svg:width=\"1in\" svg:height=\"1in\"><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame></text:p>", 300), "").get_cloned("content.xml") ?? ""
+    let content = parts_of("", std.text.repeat("<text:p><draw:frame svg:width=\"1in\" svg:height=\"1in\"><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame></text:p>", 300), "").get_cloned("content.xml") ?? ""
     let big: Vec<u8> = Vec.filled(60000000, 0)
     let made = read(zipped_as(content, "Pictures/a.png", big))?
     assert made.notes == ["300 pictures are left out because they can't be read."]
@@ -131,7 +126,7 @@ test "pictures that unpack to more than the file may have" {
 test "a picture that is there a thousand times is in the document once" {
     provide { std.sys.Host } {
         let frame = "<draw:frame svg:width=\"1in\" svg:height=\"1in\"><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame>"
-        let made = read(zipped(parts_of("", "<text:p>${repeated(frame, 1000)}</text:p>", ""), picture()))?
+        let made = read(zipped(parts_of("", "<text:p>${std.text.repeat(frame, 1000)}</text:p>", ""), picture()))?
         assert count_in(made.parts.body.xml, "r:embed=\"rIdM0\"") == 1000
         assert !made.parts.body.xml.contains("rIdM1\"")
     }
@@ -159,11 +154,11 @@ test "transforms and lengths that are no numbers" {
 }
 
 test "attributes and names without an end" {
-    let long = repeated("n", 1000000)
+    let long = std.text.repeat("n", 1000000)
     assert outcome("<style:style style:name=\"$long\" style:family=\"paragraph\"/>", "<text:p text:style-name=\"$long\"><text:bookmark text:name=\"$long\"/>x</text:p>", "<office:styles><style:style style:name=\"$long\" style:family=\"text\"/></office:styles>") != "long"
-    let tabs = repeated("<style:tab-stop style:position=\"1in\"/>", 100000)
+    let tabs = std.text.repeat("<style:tab-stop style:position=\"1in\"/>", 100000)
     let styles = "<style:style style:name=\"P\" style:family=\"paragraph\"><style:paragraph-properties><style:tab-stops>$tabs</style:tab-stops></style:paragraph-properties></style:style>"
-    let made = outcome(styles, repeated("<text:p text:style-name=\"P\">x</text:p>", 10000), "")
+    let made = outcome(styles, std.text.repeat("<text:p text:style-name=\"P\">x</text:p>", 10000), "")
     assert made == "long" || made == doc_files.TOO_LONG
 }
 

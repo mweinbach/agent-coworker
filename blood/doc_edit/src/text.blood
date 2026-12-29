@@ -34,14 +34,11 @@ priv fn text_around(e: Editor, tree: u64, para: doc_files.Para, part: Stretch) -
     .None
 }
 
-priv fn chars_in(text: str) -> u64 { std.text.char_count(text) }
-
-/// Makes sure that a run ends at an offset.
 priv fn Editor.boundary(mut e: Editor, at: doc_files.At, offset: u64) fails { Error } {
     let para = e.para(at)
     for p in para.pieces {
         if p.start < offset && offset < p.end && p.kind is .Text {
-            let _ = cut_text(mut e.docx.package.trees[at.tree], p.node, chars_in(para.text[p.start..offset]), chars_in(para.text[p.start..p.end]))?
+            let _ = cut_text(mut e.docx.package.trees[at.tree], p.node, std.text.char_count(para.text[p.start..offset]), std.text.char_count(para.text[p.start..p.end]))?
             para = e.para(at)
             break
         }
@@ -425,7 +422,7 @@ priv fn Editor.type_into(mut e: Editor, at: doc_files.At, para: doc_files.Para, 
         let is_inside = p.start < offset && offset < p.end
         let is_open = p.link is .None && p.field is .None
         if !is_inside && !is_open || e.track && !e.is_in_own_insertion(at.tree, p.run) || !e.xml(at.tree).is(p.node, "t") { return false }
-        let from = chars_in(para.text[p.start..offset])
+        let from = std.text.char_count(para.text[p.start..offset])
         splice(mut e.docx.package.trees[at.tree], p.node, from, from, run.text)
         return true
     }
@@ -507,7 +504,7 @@ priv fn Editor.take_text(mut e: Editor, at: doc_files.At, before: doc_files.Para
         if text_around(e, at.tree, para, part) is .Some(i) {
             let p: view doc_files.Piece = para.pieces[i]
             if p.start < part.start || part.end < p.end {
-                splice(mut e.docx.package.trees[at.tree], p.node, chars_in(para.text[p.start..part.start]), chars_in(para.text[p.start..part.end]), "")
+                splice(mut e.docx.package.trees[at.tree], p.node, std.text.char_count(para.text[p.start..part.start]), std.text.char_count(para.text[p.start..part.end]), "")
                 return
             }
         }
@@ -642,7 +639,7 @@ priv fn Editor.put_range(mut e: Editor, at: doc_files.At, wanted: Stretch, new: 
     if !e.track && is_plain(new) {
         if text_around(e, at.tree, para, part) is .Some(i) {
             let p: view doc_files.Piece = para.pieces[i]
-            splice(mut e.docx.package.trees[at.tree], p.node, chars_in(para.text[p.start..part.start]), chars_in(para.text[p.start..part.end]), new)
+            splice(mut e.docx.package.trees[at.tree], p.node, std.text.char_count(para.text[p.start..part.start]), std.text.char_count(para.text[p.start..part.end]), new)
             return
         }
     }
@@ -805,9 +802,9 @@ priv fn Editor.replace_inside(mut e: Editor, at: doc_files.At, para: doc_files.P
     let node = p.node
     let part = edit.part
     // What is left of the text, as edits after this one may have taken some.
-    let left = chars_in(shown_text(e.xml(at.tree), node))
-    let before = chars_in(para.text[p.start..part.start])
-    let end = before + chars_in(para.text[part.start..part.end])
+    let left = std.text.char_count(shown_text(e.xml(at.tree), node))
+    let before = std.text.char_count(para.text[p.start..part.start])
+    let end = before + std.text.char_count(para.text[part.start..part.end])
     let follower: Option<office_files.NodeId> = .None
     if end < left {
         let rest = cut_text(mut e.docx.package.trees[at.tree], node, end, left)?
@@ -855,10 +852,10 @@ priv fn text_with(shown: str, whole: str, start: u64, edits: Vec<TextEdit>, whic
     let place = start
     for i in which.start..which.end {
         let part = edits[i].part
-        let from = text_place(shown[copied..], chars_in(whole[place..part.start])) + copied
+        let from = text_place(shown[copied..], std.text.char_count(whole[place..part.start])) + copied
         out.push(shown[copied..from])
         out.push(edits[i].text)
-        copied = text_place(shown[from..], chars_in(whole[part.start..part.end])) + from
+        copied = text_place(shown[from..], std.text.char_count(whole[part.start..part.end])) + from
         place = part.end
     }
     out.push(shown[copied..])
@@ -920,8 +917,8 @@ priv fn Editor.run_end(mut e: Editor, tree: u64, para: doc_files.Para, offset: u
     let p: view doc_files.Piece = para.pieces[place]
     if p.start < offset {
         if !(p.kind is .Text) { return }
-        let left = chars_in(shown_text(e.xml(tree), p.node))
-        let before = chars_in(para.text[p.start..offset])
+        let left = std.text.char_count(shown_text(e.xml(tree), p.node))
+        let before = std.text.char_count(para.text[p.start..offset])
         if before >= left { return }
         let rest = cut_text(mut e.docx.package.trees[tree], p.node, before, left)?
         let _ = split_run(mut e.docx.package.trees[tree], p.run, rest)?

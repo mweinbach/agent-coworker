@@ -1,4 +1,4 @@
-/// The tests of the pages in Rust.
+/// Tests for page layout.
 namespace doc_layout
 
 const NAMESPACES: str = doc_fixtures.NAMESPACES

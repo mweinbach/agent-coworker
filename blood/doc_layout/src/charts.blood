@@ -183,7 +183,7 @@ fn Shelf.diagram(
     if stored.is_none() && slide_files.diagram_nodes(slide_files.root_of(tree)).is_empty() {
         return DrawnGraphic.gray("A diagram without anything to draw is drawn as a gray box.")
     }
-    let deck = diagram_deck(docx, data_id, data, drawing_id, stored, at) catch {
+    let deck = diagram_deck(docx, data, drawing_id, stored, at) catch {
         office_files.Error { .. } => return DrawnGraphic.gray("A diagram that can't be read is drawn as a gray box.")
     }
     s.draw_slide(mut fonts, move deck, "diagram") ?? DrawnGraphic.gray("A diagram that can't be read is drawn as a gray box.")
@@ -223,7 +223,7 @@ fn one_slide(docx: doc_files.Docx, inner: str, w: i64, h: i64) -> office_files.P
 
 /// A slide that shows a diagram of the document.
 fn diagram_deck(
-    docx: doc_files.Docx, data_id: str, data: str, drawing_id: str, stored: Option<str>, at: DrawingAt,
+    docx: doc_files.Docx, data: str, drawing_id: str, stored: Option<str>, at: DrawingAt,
 ) -> office_files.Package fails { office_files.Error } {
     let (w, h) = (emu_of(at.width), emu_of(at.height))
     let frame = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"2\" name=\"\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"$w\" cy=\"$h\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\"><dgm:relIds xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" r:dm=\"cowork1\"/></a:graphicData></a:graphic></p:graphicFrame>"

@@ -32,7 +32,7 @@ priv const PLAIN_PROPS: [str; 19] = [
 /// What makes a table look different, other than its style.
 priv const TABLE_LOOKS: [str; 5] = ["tblBorders", "tcBorders", "shd", "jc", "vAlign"]
 
-/// The formatting in the properties of something. A property that is turned off isn't one.
+/// The formatting in the properties of something.
 priv fn props_in(x: office_files.Xml, props: Option<office_files.NodeId>) -> std.BTreeSet<str> {
     let out: std.BTreeSet<str> = std.BTreeSet.new()
     let .Some(holder) = props else { return out }

@@ -97,7 +97,7 @@ fn number_style(d: doc_files.Docx) -> drawing_text.TextStyle {
     style_of(look, .None)
 }
 
-/// Draws the numbers of the lines on a page whose text goes down by `shifts`, for each item.
+/// Draws the numbers of the lines on a page at the given `baselines` for each item.
 fn Painter.line_numbers(
     mut c: Painter, mut fonts: drawing_text.FontReader, p: Pages, s: Source, index: u64, baselines: Vec<Vec<f64>>,
 ) {

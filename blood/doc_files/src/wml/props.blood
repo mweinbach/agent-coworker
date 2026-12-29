@@ -35,8 +35,8 @@ fn Border.write(b: Border, tag: str, mut out: str) {
     }
     out.push("<w:$tag")
     attribute(mut out, "w:val", b.style)
-    number(mut out, "w:sz", between(b.size.to_i64(), 2, 96))
-    number(mut out, "w:space", between(b.space.to_i64(), 0, 31))
+    number(mut out, "w:sz", std.num.clamp(b.size.to_i64(), 2, 96))
+    number(mut out, "w:space", std.num.clamp(b.space.to_i64(), 0, 31))
     attribute(mut out, "w:color", b.color.text())
     if b.has_shadow { out.push(" w:shadow=\"1\"") }
     out.push("/>")
@@ -172,7 +172,7 @@ pub struct Chars {
 }
 
 /// A value inside what a file takes.
-fn within(value: Option<i64>, low: i64, high: i64) -> Option<i64> { .Some(between(value?, low, high)) }
+fn within(value: Option<i64>, low: i64, high: i64) -> Option<i64> { .Some(std.num.clamp(value?, low, high)) }
 
 /// As in the tables of fonts themselves.
 priv const MAX_FONT_NAME: u64 = 31
@@ -283,15 +283,15 @@ fn Frame.write(f: Frame, mut out: str) {
     out.push("<w:framePr")
     if f.drop_cap is .Some(cap) {
         attribute(mut out, "w:dropCap", if cap.is_in_margin { "margin" } else { "drop" })
-        number(mut out, "w:lines", between(cap.lines, 1, 10))
+        number(mut out, "w:lines", std.num.clamp(cap.lines, 1, 10))
     }
-    if f.width is .Some(w) { number(mut out, "w:w", between(w, 0, MAX_TWIPS)) }
+    if f.width is .Some(w) { number(mut out, "w:w", std.num.clamp(w, 0, MAX_TWIPS)) }
     if f.height is .Some(h) {
-        number(mut out, "w:h", between(h.twips, 0, MAX_TWIPS))
+        number(mut out, "w:h", std.num.clamp(h.twips, 0, MAX_TWIPS))
         attribute(mut out, "w:hRule", if h.is_exact { "exact" } else { "atLeast" })
     }
-    if f.space_h is .Some(by) { number(mut out, "w:hSpace", between(by, 0, MAX_TWIPS)) }
-    if f.space_v is .Some(by) { number(mut out, "w:vSpace", between(by, 0, MAX_TWIPS)) }
+    if f.space_h is .Some(by) { number(mut out, "w:hSpace", std.num.clamp(by, 0, MAX_TWIPS)) }
+    if f.space_v is .Some(by) { number(mut out, "w:vSpace", std.num.clamp(by, 0, MAX_TWIPS)) }
     if f.wrap is .Some(name) { attribute(mut out, "w:wrap", name) }
     if f.horizontal is .Some(name) { attribute(mut out, "w:hAnchor", name) }
     if f.vertical is .Some(name) { attribute(mut out, "w:vAnchor", name) }
@@ -361,12 +361,12 @@ pub fn Para.xml(p: Para) -> str {
     switch(mut out, "suppressAutoHyphens", p.no_hyphens)
     switch(mut out, "bidi", p.rtl)
     let spacing = ""
-    if p.before is .Some(by) { number(mut spacing, "w:before", between(by, 0, MAX_TWIPS)) }
-    if p.after is .Some(by) { number(mut spacing, "w:after", between(by, 0, MAX_TWIPS)) }
+    if p.before is .Some(by) { number(mut spacing, "w:before", std.num.clamp(by, 0, MAX_TWIPS)) }
+    if p.after is .Some(by) { number(mut spacing, "w:after", std.num.clamp(by, 0, MAX_TWIPS)) }
     if p.before_auto is .Some(on) { number(mut spacing, "w:beforeAutospacing", if on { 1 } else { 0 }) }
     if p.after_auto is .Some(on) { number(mut spacing, "w:afterAutospacing", if on { 1 } else { 0 }) }
     if p.line is .Some(l) {
-        number(mut spacing, "w:line", between(l.value, 1, MAX_TWIPS))
+        number(mut spacing, "w:line", std.num.clamp(l.value, 1, MAX_TWIPS))
         attribute(mut spacing, "w:lineRule", l.rule)
     }
     if !spacing.is_empty() { out.push("<w:spacing$spacing/>") }

@@ -39,14 +39,6 @@ test "paragraphs are not joined over a block of custom XML" {
     assert e.between(from, to) is .None
 }
 
-/// Everything in the body, without its last settings.
-fn inside_body(d: doc_files.Docx) -> str {
-    let x: view office_files.Xml = d.package.trees[d.main]
-    let out = ""
-    for node in x.elements(d.body()) { if !x.is(node, "sectPr") { out.push(x.outer(node)) } }
-    out
-}
-
 fn links_in_changes(d: doc_files.Docx) -> u64 {
     let x: view office_files.Xml = d.package.trees[d.main]
     let count: u64 = 0

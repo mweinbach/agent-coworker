@@ -375,19 +375,13 @@ test "every kind of inline is read" {
     assert p.text() == "LOUD\n\tend"
 }
 
-fn repeated(text: str, count: u64) -> str {
-    let out = ""
-    for _ in 0..count { out.push(text) }
-    out
-}
-
 test "a very large or hostile page is pasted in time" {
     let pages = [
-        repeated("<ul><li>a<ol><li>b</li></ol></li></ul>", 3000),
-        "<table>${repeated("<tr>${repeated("<td>1</td>", 30)}</tr>", 300)}</table>",
-        repeated("<table><tr><td>", 500),
-        repeated("<table><tr><td colspan=1000 rowspan=1000>x</td><td>y", 50),
-        repeated("<a href='https://example.com/'>x</a><p>", 4000),
+        std.text.repeat("<ul><li>a<ol><li>b</li></ol></li></ul>", 3000),
+        "<table>${std.text.repeat("<tr>${std.text.repeat("<td>1</td>", 30)}</tr>", 300)}</table>",
+        std.text.repeat("<table><tr><td>", 500),
+        std.text.repeat("<table><tr><td colspan=1000 rowspan=1000>x</td><td>y", 50),
+        std.text.repeat("<a href='https://example.com/'>x</a><p>", 4000),
     ]
     for page in pages {
         let e = editor_of(sample("x")?)?

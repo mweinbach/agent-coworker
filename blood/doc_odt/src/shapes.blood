@@ -14,41 +14,6 @@ struct Area { x: i64 = 0, y: i64 = 0, width: i64 = 0, height: i64 = 0 }
 /// What a drawing shows, with its size.
 struct Content { shown: doc_files.wml.DrawingContent, width: i64, height: i64 }
 
-/// A shape of the format under the name that newer documents have for it. Only the ones that Rust knows, as `sheet_ods` becomes
-/// the same workbooks. [[odf.known_shape]] has all of them.
-pub fn preset_of(name: str) -> str {
-    match name {
-        "round-rectangle" | "ooxml-roundRect" => "roundRect"
-        "ellipse" | "ooxml-ellipse" => "ellipse"
-        "isosceles-triangle" | "ooxml-triangle" => "triangle"
-        "right-triangle" => "rtTriangle"
-        "parallelogram" => "parallelogram"
-        "trapezoid" => "trapezoid"
-        "diamond" | "ooxml-diamond" => "diamond"
-        "hexagon" => "hexagon"
-        "octagon" => "octagon"
-        "pentagon" => "pentagon"
-        "cross" => "plus"
-        "right-arrow" | "ooxml-rightArrow" => "rightArrow"
-        "left-arrow" | "ooxml-leftArrow" => "leftArrow"
-        "up-arrow" => "upArrow"
-        "down-arrow" => "downArrow"
-        "left-right-arrow" => "leftRightArrow"
-        "up-down-arrow" => "upDownArrow"
-        "star5" => "star5"
-        "heart" => "heart"
-        "smiley" => "smileyFace"
-        "can" => "can"
-        "cube" => "cube"
-        "rectangular-callout" => "wedgeRectCallout"
-        "round-rectangular-callout" => "wedgeRoundRectCallout"
-        _ => {
-            if !name.starts_with("mso-spt") { return "rect" }
-            if odf.whole(name[7..], 65535) is .Some(kind) { doc_files.wml.preset(kind) } else { "rect" }
-        }
-    }
-}
-
 /// What newer documents call a shape. See [[odf.known_shape]].
 pub fn known_shape(name: str) -> Option<str> { odf.known_shape(name) }
 

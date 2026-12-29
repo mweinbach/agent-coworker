@@ -25,7 +25,6 @@ priv const INTEGRAL: u64 = 15
 priv const LARGE_SUM: u64 = 22
 priv const LIMIT: u64 = 23
 priv const BRACE: u64 = 24
-priv const BRACKET: u64 = 25
 priv const DIVISION: u64 = 26
 priv const BELOW: u64 = 27
 priv const ABOVE: u64 = 28

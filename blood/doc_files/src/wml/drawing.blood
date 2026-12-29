@@ -83,9 +83,9 @@ pub struct Drawing {
     pub anchor: Option<Anchor> = .None
 }
 
-fn size_of(value: i64) -> i64 { between(value, 1, MAX_SIZE) }
+fn size_of(value: i64) -> i64 { std.num.clamp(value, 1, MAX_SIZE) }
 
-fn room_of(value: i64) -> i64 { between(value, 0, MAX_SIZE) }
+fn room_of(value: i64) -> i64 { std.num.clamp(value, 0, MAX_SIZE) }
 
 /// Adds the pictures that it shows.
 fn Drawing.find_media(d: Drawing, depth: u64, mut media: std.BTreeSet<u64>) {
@@ -151,8 +151,8 @@ fn Drawing.write_name(d: Drawing, tag: str, mut next_id: u64, mut out: str) {
 
 /// `depth` is the number of groups around it. What is in groups beyond [[MAX_GROUPS]] is left out.
 fn Drawing.write(d: Drawing, given_x: i64, given_y: i64, depth: u64, mut next_id: u64, mut out: str) {
-    let x = between(given_x, -MAX_SIZE, MAX_SIZE)
-    let y = between(given_y, -MAX_SIZE, MAX_SIZE)
+    let x = std.num.clamp(given_x, -MAX_SIZE, MAX_SIZE)
+    let y = std.num.clamp(given_y, -MAX_SIZE, MAX_SIZE)
     match d.content {
         .Picture(p) => {
             out.push("<pic:pic><pic:nvPicPr>")
@@ -160,10 +160,10 @@ fn Drawing.write(d: Drawing, given_x: i64, given_y: i64, depth: u64, mut next_id
             out.push("<pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rIdM${p.media}\"/>")
             if p.crop != (Sides {}) {
                 out.push("<a:srcRect")
-                number(mut out, "l", between(p.crop.left, -1000000, 99000))
-                number(mut out, "t", between(p.crop.top, -1000000, 99000))
-                number(mut out, "r", between(p.crop.right, -1000000, 99000))
-                number(mut out, "b", between(p.crop.bottom, -1000000, 99000))
+                number(mut out, "l", std.num.clamp(p.crop.left, -1000000, 99000))
+                number(mut out, "t", std.num.clamp(p.crop.top, -1000000, 99000))
+                number(mut out, "r", std.num.clamp(p.crop.right, -1000000, 99000))
+                number(mut out, "b", std.num.clamp(p.crop.bottom, -1000000, 99000))
                 out.push("/>")
             }
             out.push("<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>")
@@ -208,7 +208,7 @@ fn Shape.write(s: Shape, mut out: str) {
     out.push("><a:avLst/></a:prstGeom>")
     if s.fill is .Some(color) { write_solid(mut out, color) } else { out.push("<a:noFill/>") }
     if s.line is .Some(line) {
-        out.push("<a:ln w=\"${between(line.width, 1, MAX_SIZE)}\">")
+        out.push("<a:ln w=\"${std.num.clamp(line.width, 1, MAX_SIZE)}\">")
         write_solid(mut out, line.color)
         if s.dash is .Some(kind) {
             out.push("<a:prstDash")
@@ -239,7 +239,7 @@ fn Place.write(p: Place, tag: str, mut out: str) {
     attribute(mut out, "relativeFrom", p.from)
     out.push(">")
     match p.position {
-        .Offset(by) => out.push("<wp:posOffset>${between(by, -MAX_SIZE, MAX_SIZE)}</wp:posOffset>")
+        .Offset(by) => out.push("<wp:posOffset>${std.num.clamp(by, -MAX_SIZE, MAX_SIZE)}</wp:posOffset>")
         .Align(to) => out.push("<wp:align>${escaped(to)}</wp:align>")
     }
     out.push("</$tag>")

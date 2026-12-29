@@ -375,7 +375,6 @@ priv fn read_run(v: std.json.Value) -> Run fails { Error } {
     Run { text: words, format: format_beside(v, "text")? }
 }
 
-/// Reads character formatting.
 /// Reads a new document.
 pub fn read_new_document(v: std.json.Value) -> NewDocument fails { Error } {
     object(v, "struct NewDocument")?
@@ -390,6 +389,7 @@ pub fn read_new_document(v: std.json.Value) -> NewDocument fails { Error } {
     }
 }
 
+/// Reads character formatting.
 pub fn text_format(v: std.json.Value) -> TextFormat fails { Error } { format_beside(v, "")? }
 
 priv fn format_beside(v: std.json.Value, other: str) -> TextFormat fails { Error } {

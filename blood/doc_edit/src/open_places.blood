@@ -246,7 +246,7 @@ fn Editor.fill_gap(mut e: Editor, at: doc_files.At, para: doc_files.Para, openin
         let last: Option<doc_files.Piece> = .None
         for p in para.pieces { if p.run == run && p.start < p.end { last = .Some(p) } }
         if last is .Some(p) { if p.kind is .Text && e.xml(at.tree).is(p.node, "t") {
-            let end = chars_in(para.text[p.start..p.end])
+            let end = std.text.char_count(para.text[p.start..p.end])
             splice(mut e.docx.package.trees[at.tree], p.node, end, end, runs[0].text)
             return
         } }

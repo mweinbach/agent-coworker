@@ -61,8 +61,8 @@ test "pages of a long document arrive later" {
         let content = o.d.content()
         let all = Pages.all(mut o.fonts, mut o.d, content, WITH_PLACES)
         for i in 0..done {
-            let .Some(a) = o.pages.page(mut o.fonts, o.d, o.r.content, i) else { continue }
-            let .Some(b) = all.page(mut o.fonts, o.d, content, i) else { continue }
+            let .Some(a) = o.pages.page(mut o.fonts, o.d, o.r.content, i) else { assert false; return }
+            let .Some(b) = all.page(mut o.fonts, o.d, content, i) else { assert false; return }
             assert a.page == b.page
             assert a.lines == b.lines
         }
@@ -167,7 +167,7 @@ test "pictures made of shapes, and broken ones" {
     for op in steps_on(placed.pages[0]) { if op is .Picture(p) { ids.push(p.picture) } }
     // It is read once.
     assert ids.len() == 2 && ids[0] == ids[1]
-    let .Some(stored) = placed.pictures.get_view(ids[0]) else { return }
+    let .Some(stored) = placed.pictures.get_view(ids[0]) else { assert false; return }
     assert stored.picture.rgba[0] == 255 && stored.picture.rgba[1] == 0 && stored.picture.rgba[3] == 255
     assert placed.notes == ["A picture in PNG format could not be drawn; a gray box stands in for it."]
 }

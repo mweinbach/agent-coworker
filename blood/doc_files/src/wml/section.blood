@@ -81,11 +81,11 @@ fn Section.settled(s: Section) -> (i64, i64, Sides) {
     let height = if s.height >= MIN_ROOM && s.height <= MAX_TWIPS { s.height } else { 15840 }
     let m = Sides {
         top: length(s.margins.top),
-        left: between(s.margins.left, 0, MAX_TWIPS),
+        left: std.num.clamp(s.margins.left, 0, MAX_TWIPS),
         bottom: length(s.margins.bottom),
-        right: between(s.margins.right, 0, MAX_TWIPS),
+        right: std.num.clamp(s.margins.right, 0, MAX_TWIPS),
     }
-    if m.left + m.right + between(s.gutter, 0, MAX_TWIPS) + MIN_ROOM > width {
+    if m.left + m.right + std.num.clamp(s.gutter, 0, MAX_TWIPS) + MIN_ROOM > width {
         m.left = width / 10
         m.right = width / 10
     }
@@ -117,9 +117,9 @@ pub fn Section.xml(s: Section) -> str {
     out.push("<w:pgSz w:w=\"$width\" w:h=\"$height\"")
     if s.is_landscape { out.push(" w:orient=\"landscape\"") }
     out.push("/><w:pgMar w:top=\"${margins.top}\" w:right=\"${margins.right}\" w:bottom=\"${margins.bottom}\" w:left=\"${margins.left}\"")
-    number(mut out, "w:header", between(s.header, 0, MAX_TWIPS))
-    number(mut out, "w:footer", between(s.footer, 0, MAX_TWIPS))
-    number(mut out, "w:gutter", between(s.gutter, 0, MAX_TWIPS))
+    number(mut out, "w:header", std.num.clamp(s.header, 0, MAX_TWIPS))
+    number(mut out, "w:footer", std.num.clamp(s.footer, 0, MAX_TWIPS))
+    number(mut out, "w:gutter", std.num.clamp(s.gutter, 0, MAX_TWIPS))
     out.push("/>")
     let start = "pgBorders"
     attribute(mut start, "w:display", s.borders_on)
@@ -127,8 +127,8 @@ pub fn Section.xml(s: Section) -> str {
     s.borders.write("pgBorders", start, .None, .None, mut out)
     if s.line_numbers is .Some(n) {
         out.push("<w:lnNumType")
-        number(mut out, "w:countBy", between(n.every, 1, 100))
-        number(mut out, "w:start", between(n.start, 0, 65535))
+        number(mut out, "w:countBy", std.num.clamp(n.every, 1, 100))
+        number(mut out, "w:start", std.num.clamp(n.start, 0, 65535))
         if n.distance > 0 { number(mut out, "w:distance", length(n.distance)) }
         attribute(mut out, "w:restart", n.restart)
         out.push("/>")
@@ -146,7 +146,7 @@ pub fn Section.xml(s: Section) -> str {
     if s.grid is .Some(g) {
         out.push("<w:docGrid")
         attribute(mut out, "w:type", g.kind)
-        number(mut out, "w:linePitch", between(g.pitch, 1, MAX_TWIPS))
+        number(mut out, "w:linePitch", std.num.clamp(g.pitch, 1, MAX_TWIPS))
         out.push("/>")
     }
     out.push("</w:sectPr>")
@@ -161,12 +161,12 @@ fn Section.write_columns(s: Section, mut out: str) {
     if count < 2 { return }
     out.push("<w:cols w:num=\"$count\"")
     if s.has_column_line { out.push(" w:sep=\"1\"") }
-    number(mut out, "w:space", between(s.column_gap, 0, MAX_TWIPS))
+    number(mut out, "w:space", std.num.clamp(s.column_gap, 0, MAX_TWIPS))
     if s.uneven.len() != count {
         out.push("/>")
         return
     }
     out.push(" w:equalWidth=\"0\">")
-    for c in s.uneven { out.push("<w:col w:w=\"${between(c.width, 1, MAX_TWIPS)}\" w:space=\"${between(c.space, 0, MAX_TWIPS)}\"/>") }
+    for c in s.uneven { out.push("<w:col w:w=\"${std.num.clamp(c.width, 1, MAX_TWIPS)}\" w:space=\"${std.num.clamp(c.space, 0, MAX_TWIPS)}\"/>") }
     out.push("</w:cols>")
 }

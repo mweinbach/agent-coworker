@@ -185,8 +185,8 @@ pub fn placeable(bytes: [u8], area: [i64; 4], units_per_inch: i64) -> Vec<u8> {
     push_short(mut out, 0xcdd7, mut sum)
     push_short(mut out, 0x9ac6, mut sum)
     push_short(mut out, 0, mut sum)
-    for side in area { push_short(mut out, between(side, -32768, 32767), mut sum) }
-    push_short(mut out, between(units_per_inch, 1, 65535), mut sum)
+    for side in area { push_short(mut out, std.num.clamp(side, -32768, 32767), mut sum) }
+    push_short(mut out, std.num.clamp(units_per_inch, 1, 65535), mut sum)
     push_short(mut out, 0, mut sum)
     push_short(mut out, 0, mut sum)
     out.push_u16_le(sum)

@@ -1,16 +1,10 @@
 namespace documents
 
-fn repeated(text: str, times: u64) -> str {
-    let out = ""
-    for _ in 0..times { out.push(text) }
-    out
-}
-
 test "a heading stays with the text after it" {
     provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         // Text that leaves room for one more line or so at the bottom of the page.
         for lines in 24..34 {
-            let file = document("${repeated("x\n\n", lines)}# Head\n\nfirst\n\n# Other")?
+            let file = document("${std.text.repeat("x\n\n", lines)}# Head\n\nfirst\n\n# Other")?
             let starts = starts_of(file)?
             let all = open(file)?.docx.body_blocks()
             assert starts.get_cloned("${all[lines].id()}") == starts.get_cloned("${all[lines + 1].id()}")
@@ -50,7 +44,7 @@ test "a cell inside a cell inside a cell ends somewhere" {
 /// Chapters that are longer than a page, with a picture of what is on which page.
 fn chapters(count: u64) -> str {
     let out = ""
-    for n in 1..count + 1 { out.push("# Chapter $n\n\n${repeated("Some words that fill a line of this page more or less, and then some more of them. ", 20)}\n\n${repeated("short\n\n", 25)}") }
+    for n in 1..count + 1 { out.push("# Chapter $n\n\n${std.text.repeat("Some words that fill a line of this page more or less, and then some more of them. ", 20)}\n\n${std.text.repeat("short\n\n", 25)}") }
     out
 }
 
@@ -59,7 +53,7 @@ test "pages read alone are the same as those of the whole document" {
         let fonts = new_fonts()
         let rows = ""
         for n in 0..150 { rows.push("| row $n | $n |\n") }
-        let file = document("${chapters(6)}| a | b |\n|---|---|\n$rows\n${repeated("a very long paragraph ", 2500)}\n\n${chapters(6)}")?
+        let file = document("${chapters(6)}| a | b |\n|---|---|\n$rows\n${std.text.repeat("a very long paragraph ", 2500)}\n\n${chapters(6)}")?
         let full = Layout.new(mut fonts, open(file)?, doc_layout.Options {})
         full.finish(mut fonts, quiet())?
         let count = full.pages.len()

@@ -79,7 +79,7 @@ fn invalid(why: str) -> Error { error("Invalid Office ZIP package: $why") }
 
 fn u16_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
 fn u32_at(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
-/// Zero for a number that no file of today needs, which the checks then refuse.
+/// Returns `std.u64.MAX / 4` when the upper 32 bits are non-zero so bounds checks refuse it without overflow.
 fn u64_at(b: [u8], at: u64) -> u64 { if u32_at(b, at + 4) == 0 { u32_at(b, at) } else { std.u64.MAX / 4 } }
 
 /// Finds the end record: the last one whose comment fits in the file.

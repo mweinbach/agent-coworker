@@ -119,15 +119,16 @@ fn read_or_draw(
 
 /// The `ranges` of a call, after its `range` if it has both. Empty without `ranges`.
 fn ranges_of(args: std.json.Value) -> Vec<str> fails { tool_core.Error } {
+    let items = loose.items_of(loose.member(args, "ranges") ?? .Null)
     let out: Vec<str> = []
-    for item in loose.items_of(loose.member(args, "ranges") ?? .Null) {
-        let text = item.as_str() ?? ""
-        if text.trim().is_empty() { fail tool_core.error("'ranges' needs texts such as 'Budget!A1:F40'.") }
-        out.push(text.trim().clone())
+    if items.is_empty() { return out }
+    if items.len() > 50 { fail tool_core.error("Pass at most 50 ranges.") }
+    if text_arg(args, "range") is .Some(first) { out.push(first) }
+    for item in items {
+        let text = (item.as_str() ?? "").trim().clone()
+        if text.is_empty() { fail tool_core.error("'ranges' needs texts such as 'Budget!A1:F40'.") }
+        if !out.contains(text) { out.push(text) }
     }
-    if out.is_empty() { return out }
-    if out.len() > 50 { fail tool_core.error("Pass at most 50 ranges.") }
-    if text_arg(args, "range") is .Some(first) { if !out.contains(first) { out.insert(0, first) } }
     out
 }
 

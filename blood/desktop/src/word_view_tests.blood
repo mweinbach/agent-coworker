@@ -291,3 +291,22 @@ test "a document that changed on disk can be written over with what the user has
         assert s.last_request().contains("sha256:other")
     }
 }
+
+test "the pointer over a chart tells the values there until something else happens" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("default")
+        assert s.word_scene("word-chart",[],ui.Size { w: 1200.0, h: 800.0 })
+        let .Some(tip) = s.word.doc[0].tip else { assert false; return }
+        assert tip.reading.title == "March" && [row.value.clone() for row in tip.reading.rows] == ["6","6"]
+        let (x,y) = s.word.doc[0].chart_spot(0.3,0.4)
+        s.word_does(.Hover { x, y })
+        assert s.word.doc[0].tip is .Some(now) && now.reading.title == "February" && now.reading.rows[0].name == "Finch Films"
+        // The page goes on under the pointer.
+        s.word_does(.Scroll { dx: 0.0, dy: 5000.0 })
+        s.word_does(.Hover { x: -1.0, y: -1.0 })
+        assert s.word.doc[0].tip.is_none()
+        s.word_does(.Hover { x, y })
+        s.word_does(.Type("x"))
+        assert s.word.doc[0].tip.is_none()
+    }
+}

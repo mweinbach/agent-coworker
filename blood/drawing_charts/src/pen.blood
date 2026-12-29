@@ -16,6 +16,10 @@ pub struct Pen {
     priv texts: TextMemory
     /// The pictures of the chart in hand.
     priv shown: Vec<PictureFill> = []
+    /// Whether it only finds out where the points are, see [[Pen.marks]]. Then nothing is painted.
+    priv is_marking: bool = false
+    priv marks: Vec<Mark> = []
+    priv marked_area: Option<drawing.Rect> = .None
 }
 
 pub fn Pen.new(move fonts: drawing_text.TextFonts) -> Pen { Pen { fonts, pictures: drawing.Pictures.new(), texts: TextMemory.new() } }
@@ -224,10 +228,11 @@ fn Pen.paint(mut d: Pen, look: Look, path: drawing.Path, area: drawing.Rect, mut
 }
 
 fn Pen.fill(mut d: Pen, paint: Paint, path: drawing.Path, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    if d.is_marking { return }
     fill_path(paint, d.shown, path, area, .Normal, mut d.pictures, mut d.spare, mut out)
 }
 
-fn Pen.trace(d: Pen, line: Line, path: drawing.Path, mut out: Vec<drawing.Op>) { draw_line(line, d.shown, path, mut out) }
+fn Pen.trace(d: Pen, line: Line, path: drawing.Path, mut out: Vec<drawing.Op>) { if !d.is_marking { draw_line(line, d.shown, path, mut out) } }
 
 fn Pen.straight(d: Pen, line: Line, from: drawing.Point, to: drawing.Point, mut out: Vec<drawing.Op>) {
     let path = drawing.Path {}

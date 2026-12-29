@@ -1,0 +1,132 @@
+// What a chart says about the point under the pointer. The charts are 400 by 300 points large.
+
+namespace drawing_charts
+
+fn marks_of(source: str) -> ChartMarks fails { office_files.Error } {
+    let pen = Pen.empty()
+    let chart = chart_from(source)?
+    provide { drawing_fonts.FontFiles.Nothing } { pen.marks(chart, 400.0, 300.0) }
+}
+
+/// A reading in one line: the title, and then each name with its value. The point under the pointer has a star.
+fn said(r: Option<Reading>) -> str {
+    let .Some(own) = r else { return "nothing" }
+    let parts: Vec<str> = [own.title.clone()]
+    for row in own.rows { parts.push("${row.name}=${row.value}${if row.is_picked { "*" } else { "" }}") }
+    std.text.join(parts, " | ")
+}
+
+fn named_series(index: u64, name: str, data: str) -> str { series_xml(index, "", data).replace("<c:v>S$index</c:v>", "<c:v>$name</c:v>") }
+
+fn two_series() -> str { "${named_series(0, "Required", named("2026|2027|2028", "10|20|30"))}${named_series(1, "Low supply", named("2026|2027|2028", "5|6|7"))}" }
+
+/// What it says in the middle of a rectangle.
+fn ChartMarks.about(m: ChartMarks, r: drawing.Rect) -> str { said(m.find(r.x + r.w / 2.0, r.y + r.h / 2.0)) }
+
+test "a column says its category and what the others there are" {
+    let source = chart_xml("${column_chart(two_series(), "")}${usual_axes()}", "")
+    let (seen, m) = (see_xml(source)?, marks_of(source)?)
+    let (first, second) = (seen.shapes(0), seen.shapes(1))
+    assert m.about(first[1]) == "2027 | Required=20* | Low supply=6"
+    assert m.about(second[2]) == "2028 | Required=30 | Low supply=7*"
+    // Above a short column it's still the one below.
+    assert said(m.find(second[0].x + second[0].w / 2.0, first[2].y)) == "2026 | Required=10 | Low supply=5*"
+    // The names of the axis and the edge of the chart say nothing.
+    assert m.find(first[0].x, 299.0).is_none() && m.find(1.0, 1.0).is_none() && m.find(-5.0, 5000.0).is_none()
+    let .Some(r) = m.find(first[1].x + 1.0, first[1].y + 1.0) else { return assert false }
+    assert r.spots.len() == 1 && r.spots[0].box == .Some(first[1]) && r.rows[0].color == .Some(Scheme.plain().accent(0))
+}
+
+test "bars from left to right go by their height" {
+    let axes = usual_axes().replace("<c:axPos val=\"b\"/>", "<c:axPos val=\"?\"/>").replace("<c:axPos val=\"l\"/>", "<c:axPos val=\"b\"/>").replace("<c:axPos val=\"?\"/>", "<c:axPos val=\"l\"/>")
+    let source = chart_xml("${column_chart(two_series(), "").replace("\"col\"", "\"bar\"")}$axes", "")
+    let (seen, m) = (see_xml(source)?, marks_of(source)?)
+    let bars = seen.shapes(1)
+    assert bars[0].w < bars[0].h * 6.0 && m.about(bars[0]) == "2026 | Required=10 | Low supply=5*"
+    assert said(m.find(seen.shapes(0)[2].x + seen.shapes(0)[2].w - 2.0, bars[0].y + bars[0].h / 2.0)) == "2026 | Required=10 | Low supply=5*"
+}
+
+test "a line says the point next to the pointer, and marks all of that category" {
+    let source = chart_xml("${line_chart(two_series(), "")}${usual_axes()}", "")
+    let m = marks_of(source)?
+    let .Some(area) = m.area else { return assert false }
+    let middle = area.x + area.w / 2.0
+    assert said(m.find(middle + 20.0, area.y + 2.0)) == "2027 | Required=20* | Low supply=6"
+    assert said(m.find(middle - 20.0, area.y + area.h - 2.0)) == "2027 | Required=20 | Low supply=6*"
+    assert said(m.find(area.x + 1.0, area.y + 2.0)) == "2026 | Required=10* | Low supply=5"
+    let .Some(r) = m.find(middle, area.y + 2.0) else { return assert false }
+    // The one under the pointer is drawn last.
+    assert r.spots.len() == 2 && r.spots[1].is_picked && !r.spots[0].is_picked && is_near(r.spots[1].at.x, middle, 1.0) && r.spots[1].at.y < r.spots[0].at.y
+}
+
+test "a series without a value there is left out" {
+    let source = chart_xml("${line_chart("${named_series(0, "A", named("x|y", "1|2"))}${named_series(1, "B", named("x|y", "|4"))}", "")}${usual_axes()}", "")
+    let m = marks_of(source)?
+    let .Some(area) = m.area else { return assert false }
+    assert said(m.find(area.x + 2.0, area.y + 2.0)) == "x | A=1" && said(m.find(area.x + area.w - 2.0, area.y + 2.0)) == "y | A=2 | B=4*"
+}
+
+test "stacked areas say the one that the pointer is in" {
+    let areas = line_chart(two_series(), "").replace("lineChart", "areaChart").replace("\"standard\"", "\"stacked\"")
+    let source = chart_xml("$areas${usual_axes()}", "")
+    let m = marks_of(source)?
+    let .Some(area) = m.area else { return assert false }
+    // The largest is 37 of 40.
+    assert said(m.find(area.x + area.w - 3.0, area.y + area.h * 0.5)) == "2028 | Required=30* | Low supply=7"
+    assert said(m.find(area.x + area.w - 3.0, area.y + area.h * 0.15)) == "2028 | Required=30 | Low supply=7*"
+}
+
+test "slices say their share" {
+    let pie = "<c:pieChart>${named_series(0, "Costs", named("Rent|Food", "75|25"))}</c:pieChart>"
+    let m = marks_of(chart_xml(pie, ""))?
+    assert said(m.find(230.0, 150.0)) == "Rent | Costs=75 | Share=75.0%"
+    assert said(m.find(170.0, 100.0)) == "Food | Costs=25 | Share=25.0%"
+    assert m.find(3.0, 3.0).is_none()
+    // Labels make the pie be laid out twice.
+    let labeled = marks_of(chart_xml(pie.replace("<c:cat>", "<c:dLbls><c:showCatName val=\"1\"/></c:dLbls><c:cat>"), ""))?
+    assert labeled.all.len() == 2
+    let split = marks_of(chart_xml(pie.replace("pieChart>", "ofPieChart>").replace("<c:ofPieChart>", "<c:ofPieChart><c:ofPieType val=\"bar\"/>"), ""))?
+    assert split.all.len() == 3 && split.all.any({ k => k.point == 2 })
+    for i in 0..split.all.len() { if split.all[i].point == 2 { assert said(.Some(split.read(i))) == "Other | Costs=25 | Share=25.0%" } }
+}
+
+test "bubbles say their numbers, and nothing far from them" {
+    let m = marks_of(bubbles(""))?
+    assert m.all.len() == 2
+    let at = m.all[0].at
+    assert said(m.find(at.x + 8.0, at.y)) == "S0 | X=1 | Y=1 | Size=100"
+    let .Some(area) = m.area else { return assert false }
+    assert m.find(area.x + 2.0, area.y + 2.0).is_none()
+}
+
+test "the newer kinds say theirs too" {
+    let data = "${newer_names(names_level("Start|Sales|Costs|End"))}${newer_numbers("val", "100|50|-30|120")}"
+    let source = newer_xml(data, newer_series("waterfall", "<cx:subtotals><cx:idx val=\"0\"/><cx:idx val=\"3\"/></cx:subtotals>"), NEWER_AXES)
+    let (seen, m) = (see_xml(source)?, marks_of(source)?)
+    assert m.about(seen.shapes(0)[0]) == "Sales | Increase=50"
+    assert m.about(seen.shapes(1)[0]) == "Costs | Decrease=-30"
+    let tree = "${newer_names("${names_level("a|b|c")}${names_level("One|One|Two")}")}${newer_numbers("size", "60|20|20")}"
+    for kind in ["treemap", "sunburst"] {
+        let own = marks_of(newer_xml(tree, newer_series(kind, ""), ""))?
+        let texts: Vec<str> = [said(.Some(own.read(i))) for i in 0..own.all.len()]
+        assert texts.contains("One › a | Series 1=60 | Share=60.0%") && texts.contains("Two › c | Series 1=20 | Share=20.0%")
+    }
+    let boxes = marks_of(newer_xml("${newer_names(names_level("a|a|a|a|a"))}${newer_numbers("val", "1|2|3|4|5")}", newer_series("boxWhisker", "<cx:visibility meanMarker=\"1\"/><cx:statistics quartileMethod=\"inclusive\"/>"), NEWER_AXES))?
+    assert said(.Some(boxes.read(0))) == "a · Series 1 | Highest=5 | Third quartile=4 | Median=3 | Mean=3 | First quartile=2 | Lowest=1"
+}
+
+test "surfaces and radars have points too" {
+    let m = marks_of(surface("surfaceChart", "", ""))?
+    assert m.all.len() > 3 && m.find(200.0, 150.0).is_some()
+    let radar = marks_of(chart_xml("<c:radarChart><c:radarStyle val=\"marker\"/>${two_series()}$AXES</c:radarChart>${usual_axes()}", ""))?
+    let at = radar.all[1].at
+    assert said(radar.find(at.x, at.y)) == "2027 | Required=20* | Low supply=6"
+}
+
+test "finding out where the points are paints nothing" {
+    let source = chart_xml("${column_chart(two_series(), "")}${usual_axes()}", "")
+    let pen = Pen.empty()
+    let chart = chart_from(source)?
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = pen.marks(chart, 400.0, 300.0) }
+    assert pen.pictures.len() == 0 && !pen.is_marking && pen.marks.is_empty()
+}

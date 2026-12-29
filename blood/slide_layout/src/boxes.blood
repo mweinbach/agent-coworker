@@ -42,6 +42,8 @@ pub struct ShapeBox {
     pub fill: Option<drawing.Color> = .None
     pub has_line: bool = false
     pub text: Option<TextFit> = .None
+    /// The part that a chart is in.
+    pub chart: Option<str> = .None
     /// Of a table.
     pub grid: Option<Grid> = .None
     pub merged: Vec<slide_files.MergedCell> = []

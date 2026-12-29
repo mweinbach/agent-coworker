@@ -175,7 +175,13 @@ fn Pen.draw_surface(mut d: Pen, chart: Chart, g: u64, c: ChartRoom, mut out: Vec
         box = drawing.Rect.new(area.x + left, area.y + up.style.size * 0.5, std.f64.max(area.w - left - right, 1.0), std.f64.max(area.h - under - up.style.size * 0.5, 1.0))
     }
     d.paint_box(chart.plot_look, box, mut out)
-    d.push_surface(chart, group, box, across, up, mut out)
+    if d.is_marking {
+        for r in some_of(group.series.len()) { for k in some_of(chart.categories.len()) {
+            let at = drawing.Point.at(box.x + box.w * share_of(k, chart.categories.len(), across.is_reversed), box.y + box.h * (1.0 - share_of(r, group.series.len(), up.is_reversed)))
+            d.mark(SeriesPlace { group: g, series: r }, k, at, .Dot(0.0))
+        } }
+        d.marked_area = .Some(box)
+    } else { d.push_surface(chart, group, box, across, up, mut out) }
     d.paint_box(Look { line: across.line.clone() }, box, mut out)
     for (set, kind) in titles {
         let at = match kind {

@@ -1,0 +1,362 @@
+// Where the points of a chart are, for whoever shows what is under the pointer.
+
+namespace drawing_charts
+
+/// What stands for a point on the paper.
+enum MarkShape {
+    /// A place with so much around it.
+    Dot(f64)
+    Box(drawing.Rect)
+    Slice(Slice)
+    /// The edge of an area. It reaches to the place on its other side.
+    Edge(drawing.Point)
+}
+
+/// Where a point of a series is drawn.
+struct Mark {
+    series: SeriesPlace
+    /// Its place in the series. That behind the last one is the slice for all small ones.
+    point: u64
+    /// Its place in [[Group.tree]].
+    node: Option<u64> = .None
+    at: drawing.Point
+    shape: MarkShape
+}
+
+/// No screen has room for more points that can be told from each other.
+const MAX_MARKS: u64 = 200_000
+/// How close to a point the pointer is on it, in points.
+const ON_POINT: f64 = 6.0
+/// How far from a point in a chart without categories it still counts.
+const NEAR_POINT: f64 = 14.0
+/// The rows of a [[Reading]].
+const MAX_READING_ROWS: u64 = 12
+
+/// Where the points of a chart are, when it's drawn in a size. [[Pen.marks]] makes one, and [[ChartMarks.find]] asks it.
+pub struct ChartMarks {
+    priv chart: Chart
+    priv all: Vec<Mark>
+    /// The plot of a chart with axes.
+    priv area: Option<drawing.Rect>
+    /// Whether its categories go from bottom to top.
+    priv is_flat: bool
+}
+
+/// What a chart says at a place.
+@derive(Eq, Show)
+pub struct Reading {
+    /// The category, or whatever names the point.
+    pub title: str = ""
+    pub rows: Vec<ReadingRow> = []
+    /// How many series more have a value here.
+    pub more: u64 = 0
+    /// What can be marked on the chart, with the point under the pointer last.
+    pub spots: Vec<ReadingSpot> = []
+    /// The ends of a line through the points of a category.
+    pub guide: Option<(drawing.Point, drawing.Point)> = .None
+}
+
+@derive(Eq, Show)
+pub struct ReadingRow {
+    /// Empty when there is nothing to tell apart.
+    pub name: str = ""
+    pub value: str
+    pub color: Option<drawing.Color> = .None
+    /// Whether it's the point under the pointer, when others are next to it.
+    pub is_picked: bool = false
+}
+
+/// A place on the chart that belongs to a [[Reading]].
+@derive(Eq, Show)
+pub struct ReadingSpot { pub at: drawing.Point, pub color: drawing.Color, pub box: Option<drawing.Rect> = .None, pub is_picked: bool = false }
+
+/// Remembers where a point is, while someone asks for that.
+fn Pen.mark(mut d: Pen, series: SeriesPlace, point: u64, at: drawing.Point, move shape: MarkShape) {
+    if d.is_marking && d.marks.len() < MAX_MARKS { d.marks.push(Mark { series, point, at, shape }) }
+}
+
+fn Pen.mark_node(mut d: Pen, group: u64, node: u64, at: drawing.Point, move shape: MarkShape) {
+    if d.is_marking && d.marks.len() < MAX_MARKS { d.marks.push(Mark { series: SeriesPlace { group, series: 0 }, point: 0, node: .Some(node), at, shape }) }
+}
+
+fn middle_of(r: drawing.Rect) -> drawing.Point { drawing.Point.at(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// Finds out where the points of a chart are when [[Pen.draw]] draws it in this size. It lays the chart out in the same way, and
+/// so costs as much of [[Pen.spare]].
+pub fn Pen.marks(mut d: Pen, chart: Chart, w: f64, h: f64) -> ChartMarks needs { drawing_fonts.FontFiles } {
+    d.marks = []
+    d.marked_area = .None
+    d.is_marking = true
+    let unseen: Vec<drawing.Op> = []
+    d.draw(chart, drawing.Rect.new(0.0, 0.0, w, h), mut unseen)
+    d.is_marking = false
+    let is_flat = chart.groups.any { g => g.kind.is_bars() && (if chart.value_axis(g) is .Some(i) { !chart.axes[i].is_vertical } else { false }) }
+    ChartMarks { chart: chart.clone(), all: std.mem.replace(mut d.marks, []), area: d.marked_area, is_flat }
+}
+
+/// Whether a point is in the slice.
+fn Slice.holds(s: Slice, p: drawing.Point) -> bool {
+    let (x, y) = (p.x - s.center.x, p.y - s.center.y)
+    let far = length_of(x, y)
+    if far > s.outer || far < s.inner { return false }
+    let whole = std.f64.PI * 2.0
+    let turn = std.f64.atan2(x, 0.0 - y) - s.from
+    turn -= std.f64.floor(turn / whole) * whole
+    turn <= s.to - s.from
+}
+
+fn holds(r: drawing.Rect, p: drawing.Point) -> bool { p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h }
+
+/// Whether it's about this chart as it is now.
+pub fn ChartMarks.is_of(m: ChartMarks, chart: Chart) -> bool { m.chart == chart }
+
+/// What is at a place of the chart, or closest to it. None where the chart has nothing to say.
+pub fn ChartMarks.find(m: ChartMarks, x: f64, y: f64) -> Option<Reading> {
+    let at = m.mark_at(drawing.Point.at(x, y))?
+    .Some(m.read(at))
+}
+
+fn ChartMarks.mark_at(m: ChartMarks, p: drawing.Point) -> Option<u64> {
+    let close: Option<u64> = .None
+    let far = std.f64.INFINITY
+    let shape: Option<u64> = .None
+    for i in 0..m.all.len() {
+        let own: view Mark = m.all[i]
+        match own.shape {
+            .Dot(reach) => {
+                let way = length_of(own.at.x - p.x, own.at.y - p.y)
+                // Of two at the same place, the upper one shows.
+                if way <= far {
+                    far = way
+                    close = .Some(i)
+                }
+                if reach > ON_POINT && way <= reach { shape = .Some(i) }
+            }
+            .Edge(_) => {
+                let way = length_of(own.at.x - p.x, own.at.y - p.y)
+                if way <= far {
+                    far = way
+                    close = .Some(i)
+                }
+            }
+            .Box(box) => if holds(box, p) { shape = .Some(i) }
+            .Slice(slice) => if slice.holds(p) { shape = .Some(i) }
+        }
+    }
+    if far <= ON_POINT { return close }
+    if shape.is_some() { return shape }
+    if m.area is .Some(area) { if !holds(area, p) { return .None } }
+    let kind = m.chart.groups[(m.all.get_view(0)?).series.group].kind
+    if m.area.is_some() && m.chart.groups.any({ g => !g.kind.has_number_x() }) { if m.nearest_in_category(p) is .Some(i) { return .Some(i) } }
+    let most = if kind == .Surface { std.f64.INFINITY } else { NEAR_POINT }
+    if far <= most { close } else { .None }
+}
+
+/// Of the points of the category next to the pointer, the one closest to it.
+fn ChartMarks.nearest_in_category(m: ChartMarks, p: drawing.Point) -> Option<u64> {
+    let best: Option<u64> = .None
+    let (across, up, end) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    for i in 0..m.all.len() {
+        let own: view Mark = m.all[i]
+        if m.chart.groups[own.series.group].kind.has_number_x() { continue }
+        let (a, u): (f64, f64) = if m.is_flat { (std.f64.abs(own.at.y - p.y), std.f64.abs(own.at.x - p.x)) } else { (std.f64.abs(own.at.x - p.x), std.f64.abs(own.at.y - p.y)) }
+        // How far the pointer is from what is drawn, and from the end that says the value.
+        let e = u
+        match own.shape {
+            .Box(box) => u = if m.is_flat { std.f64.max(std.f64.max(box.x - p.x, p.x - box.x - box.w), 0.0) } else { std.f64.max(std.f64.max(box.y - p.y, p.y - box.y - box.h), 0.0) }
+            .Edge(other) => if (p.y - own.at.y) * (p.y - other.y) <= 0.0 { u = 0.0 }
+            _ => {}
+        }
+        let is_better = if std.f64.abs(a - across) > 0.01 { a < across } else if u != up { u < up } else { e <= end }
+        if !is_better { continue }
+        best = .Some(i)
+        across = a
+        up = u
+        end = e
+    }
+    best
+}
+
+fn Chart.name_of(c: Chart, at: SeriesPlace) -> str {
+    let own: view Series = c.groups[at.group].series[at.series]
+    if own.name.trim() != "" { return own.name.clone() }
+    // The only series needs no name.
+    let count: u64 = 0
+    for g in c.groups { count += g.series.len() }
+    if count > 1 { own.usual_name() } else { "" }
+}
+
+/// The names of a category from the inner to the outer one.
+fn Chart.category_title(c: Chart, point: u64) -> str {
+    let out = c.categories.get_cloned(point) ?? ""
+    if out.trim() == "" { out = "${point + 1}" }
+    for level in c.category_levels {
+        let name: Option<str> = .None
+        for span in level { if span.from <= point { name = .Some(span.name.clone()) } }
+        if name is .Some(outer) { if outer.trim() != "" { out.push(", $outer") } }
+    }
+    out
+}
+
+/// That of the fill, or else of the line.
+fn Look.any_color(look: Look, pictures: [PictureFill]) -> Option<drawing.Color> {
+    let fill = look.fill.color(pictures)
+    if fill.is_some() { fill } else { look.line.paint.color(pictures) }
+}
+
+/// The color that a point is known by.
+fn Chart.color_of(c: Chart, at: SeriesPlace, point: u64) -> Option<drawing.Color> {
+    let group: view Group = c.groups[at.group]
+    let series: view Series = group.series[at.series]
+    if group.kind.is_line() {
+        if series.is_joined && !group.is_filled { if series.look.line.paint.color(c.pictures) is .Some(color) { return .Some(color) } }
+        let marker = series.marker.clone()
+        if series.points.get_view(point) is .Some(own) { if own.marker.is_some() { marker = own.marker.clone() } }
+        if marker is .Some(own) {
+            let color = own.look.any_color(c.pictures)
+            if color.is_some() { return color }
+        }
+    }
+    c.point_look(at, point).any_color(c.pictures)
+}
+
+/// The title of an axis, or a name for it.
+fn Chart.axis_name(c: Chart, axis: Option<u64>, usual: str) -> str {
+    if axis is .Some(i) { if c.axes[i].title is .Some(title) {
+        let text = title.text.text().replace("\n", " ").trim()
+        if text != "" && text.len() <= 40 { return text }
+    } }
+    usual.clone()
+}
+
+/// The kinds that show one point alone.
+fn stands_alone(k: ChartKind) -> bool { k.has_number_x() || k.is_round() || k == .Box || k == .Treemap || k == .Sunburst || k == .Surface || k == .Map }
+
+fn ChartMarks.read(m: ChartMarks, index: u64) -> Reading {
+    let mark: view Mark = m.all[index]
+    let c: view Chart = m.chart
+    let group: view Group = c.groups[mark.series.group]
+    let series: view Series = group.series[mark.series.series]
+    let color = c.color_of(mark.series, mark.point)
+    let name = c.name_of(mark.series)
+    let out = Reading {}
+    let format: view str = series.values.format
+    if mark.node is .Some(i) {
+        let node: view TreeNode = group.tree[i]
+        out.title = node.name.clone()
+        let parent = node.parent
+        // A tree is not so deep, but one from a file could be.
+        for _ in 0..16 {
+            let .Some(up) = parent else { break }
+            out.title = "${group.tree[up].name} › ${out.title}"
+            parent = group.tree[up].parent
+        }
+        let look = c.node_look(group, node)
+        color = look.fill.color(c.pictures)
+        out.rows.push(ReadingRow { name, value: format_number(node.size, format), color })
+        let total: f64 = 0.0
+        for n in group.tree { if n.depth == 0 { total += n.size } }
+        if total > 0.0 { out.rows.push(ReadingRow { name: "Share", value: share_text(node.size / total) }) }
+    } else if group.kind.has_number_x() {
+        out.title = name
+        if out.title == "" { out.title = series.usual_name() }
+        let xs = if series.xs is .Some(own) { own.format.clone() } else { "" }
+        if series.x_at(mark.point) is .Some(x) { out.rows.push(ReadingRow { name: c.axis_name(c.category_axis(group), "X"), value: format_number(x, xs), color: Option<drawing.Color>.None }) }
+        if series.values.at(mark.point) is .Some(y) { out.rows.push(ReadingRow { name: c.axis_name(c.value_axis(group), "Y"), value: format_number(y, format) }) }
+        if series.sizes.at(mark.point) is .Some(size) { out.rows.push(ReadingRow { name: "Size", value: format_number(size, series.sizes.format) }) }
+        if !out.rows.is_empty() { out.rows[0].color = color }
+    } else if group.kind.is_round() {
+        let sizes: Vec<Option<f64>> = [c.slice_size(series, i) for i in 0..series.values.values.len()]
+        let share: f64 = 0.0
+        if mark.point < sizes.len() {
+            out.title = c.category_title(mark.point)
+            out.rows.push(ReadingRow { name, value: format_number(series.values.at(mark.point) ?? 0.0, format), color })
+            if shares_of(sizes) is .Some(all) { share = all[mark.point] ?? 0.0 }
+        } else {
+            // What the second plot of a pie shows in parts.
+            out.title = "Other"
+            let sum: f64 = 0.0
+            for own in m.all { if own.series == mark.series && own.point < sizes.len() { if own.at.x > mark.at.x + mark.reach() { sum += sizes[own.point] ?? 0.0 } } }
+            let whole: f64 = 0.0
+            for v in sizes { whole += v ?? 0.0 }
+            if whole > 0.0 { share = sum / whole }
+            out.rows.push(ReadingRow { name, value: format_number(sum, format), color: .Some(c.automatic_color(mark.point)) })
+        }
+        out.rows.push(ReadingRow { name: "Share", value: share_text(share) })
+    } else if group.kind == .Box {
+        out.title = c.category_title(mark.point)
+        if series.boxes.get_view(mark.point) is .Some(.Some(box)) {
+            let parts: Vec<(str, f64)> = [("Highest", box.high), ("Third quartile", box.third), ("Median", box.median)]
+            if box.mean is .Some(mean) { parts.push(("Mean", mean)) }
+            parts.push(("First quartile", box.first))
+            parts.push(("Lowest", box.low))
+            if name != "" { out.title = "${out.title} · $name" }
+            for (label, v) in parts { out.rows.push(ReadingRow { name: label.clone(), value: format_number(v, format) }) }
+            if !box.outside.is_empty() { out.rows.push(ReadingRow { name: if box.outside.len() == 1 { "Outlier" } else { "Outliers" }, value: if box.outside.len() <= 3 { std.text.join([format_number(v, format) for v in box.outside], ", ") } else { "${box.outside.len()}" } }) }
+        }
+    } else if stands_alone(group.kind) {
+        out.title = c.category_title(mark.point)
+        let value = if series.values.at(mark.point) is .Some(v) { format_number(v, format) } else { series.cell_texts.get_cloned(mark.point) ?? "" }
+        // The colors of a surface are those of its heights, and not of its series.
+        out.rows.push(ReadingRow { name, value, color: if group.kind == .Surface { .None } else { color } })
+    } else { m.read_category(mark, mut out) }
+    if out.spots.is_empty() { if m.spot_of(index) is .Some(spot) { out.spots.push(spot) } }
+    out
+}
+
+fn Mark.reach(m: Mark) -> f64 { if m.shape is .Slice(s) { s.outer } else { 0.0 } }
+
+fn share_text(share: f64) -> str { format_number(share, "0.0%") }
+
+/// What all series say about the category of a point.
+fn ChartMarks.read_category(m: ChartMarks, mark: Mark, mut out: Reading) {
+    let c: view Chart = m.chart
+    out.title = c.category_title(mark.point)
+    for g in 0..c.groups.len() {
+        if stands_alone(c.groups[g].kind) { continue }
+        for s in 0..c.groups[g].series.len() {
+            let series: view Series = c.groups[g].series[s]
+            let .Some(value) = series.values.at(mark.point) else { continue }
+            let at = SeriesPlace { group: g, series: s }
+            out.rows.push(ReadingRow { name: c.name_of(at), value: format_number(value, series.values.format), color: c.color_of(at, mark.point), is_picked: at == mark.series })
+        }
+    }
+    if out.rows.len() == 1 { out.rows[0].is_picked = false }
+    if out.rows.len() > MAX_READING_ROWS {
+        // The point itself is always among them.
+        let picked = out.rows.find_index({ r => r.is_picked }) ?? 0
+        let from = std.num.min(picked.saturating_sub(MAX_READING_ROWS / 2), out.rows.len() - MAX_READING_ROWS)
+        out.more = out.rows.len() - MAX_READING_ROWS
+        out.rows = out.rows.slice(from, from + MAX_READING_ROWS)
+    }
+    let own: Option<ReadingSpot> = .None
+    for i in 0..m.all.len() {
+        let other: view Mark = m.all[i]
+        if other.point != mark.point || out.spots.len() >= 64 { continue }
+        let is_picked = other.series == mark.series
+        // The bars next to it stay as they are.
+        if !is_picked && other.shape is .Box(_) { continue }
+        let .Some(spot) = m.spot_of(i) else { continue }
+        if is_picked { own = .Some(spot) } else {
+            spot.is_picked = false
+            out.spots.push(spot)
+        }
+    }
+    if own is .Some(spot) { out.spots.push(spot) }
+    // Bars show by themselves which category it is.
+    if !(mark.shape is .Box(_)) { if m.area is .Some(a) {
+        out.guide = .Some(if m.is_flat { (drawing.Point.at(a.x, mark.at.y), drawing.Point.at(a.x + a.w, mark.at.y)) } else { (drawing.Point.at(mark.at.x, a.y), drawing.Point.at(mark.at.x, a.y + a.h)) })
+    } }
+}
+
+fn ChartMarks.spot_of(m: ChartMarks, index: u64) -> Option<ReadingSpot> {
+    let mark: view Mark = m.all[index]
+    let color = m.chart.color_of(mark.series, mark.point) ?? drawing.BLACK
+    match mark.shape {
+        .Dot(reach) => .Some(ReadingSpot { at: mark.at, color, box: if reach > ON_POINT { .Some(drawing.Rect.new(mark.at.x - reach, mark.at.y - reach, reach * 2.0, reach * 2.0)) } else { .None }, is_picked: true })
+        .Edge(_) => .Some(ReadingSpot { at: mark.at, color, is_picked: true })
+        .Box(box) => .Some(ReadingSpot { at: mark.at, color, box: .Some(box), is_picked: true })
+        // A slice has no simple shape to mark.
+        .Slice(_) => .None
+    }
+}

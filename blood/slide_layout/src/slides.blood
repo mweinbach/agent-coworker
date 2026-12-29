@@ -310,6 +310,7 @@ fn Drawer.draw_frame(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
         }
         .Chart(part) => {
             shape.kind = "chart"
+            shape.chart = part.clone()
             if part is .Some(own) {
                 let words = d.draw_chart(mut p, r, own, nest, area.w, area.h, mut local)
                 if about.words.is_empty() && !about.is_decorative { whole = .Some(drawing.Tag.of(.Figure).describe(words)) }

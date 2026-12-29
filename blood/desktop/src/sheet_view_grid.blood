@@ -376,10 +376,13 @@ fn sheet_grid(s: State, mut v: ui.View<Msg>, p: Paint) {
             headings(g,mut v,p.on(p.well),panes)
             sheet_note_box(g,mut v,p)
             drawing_card(s,mut v,p)
+            if g.hover is .Some(h) { if !s.popup.is_open() { chart_tip(mut v,p,h.reading,h.x,h.y,ui.Rect.new(0.0,0.0,g.size.w,g.size.h)) } }
         }
     }
     let busy = !(g.drag is .None)
-    v.on_input() { move e => sheet_input(move e,busy) }
+    let on_chart = g.hover.is_some()
+    let charts = g.chart_boxes()
+    v.on_input() { move e => sheet_input(move e,busy,on_chart,charts) }
     v.describe(0u8,"${g.page().name}, ${g.area()}")
 }
 
@@ -489,6 +492,7 @@ priv fn pane_marks(s: State, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(whole.x+whole.w-3.5,whole.y+whole.h-3.5,7.0,7.0), fill: ink })
         }
         if !(g.entry is .None) { cell_editor(g,mut v,active,ink) }
+        hover_marks(g,mut v,pane)
         drawing_frame(g,mut v,pane,ink)
     }
 }

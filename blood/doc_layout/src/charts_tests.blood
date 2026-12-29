@@ -70,6 +70,26 @@ test "charts are drawn in the text, in text boxes and in groups, with the colors
     }
 }
 
+test "a chart says its values where someone points, wherever it is on the page" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let box = "<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"3810000\" cy=\"1905000\"/></a:xfrm><a:prstGeom prst=\"rect\"/></wps:spPr><wps:txbx><w:txbxContent><w:p>${drawing_of(chart_link("c1"), 200, 100)}</w:p></w:txbxContent></wps:txbx></wps:wsp>"
+        for inner in [chart_link("c1"), box] {
+            let file = document_of("${para("before")}<w:p>${drawing_of(inner, 300, 150)}</w:p>", [("c1", "chart", "charts/chart1.xml")], [("word/charts/chart1.xml", bar_chart(["Alpha", "Beta"], ["3", "5"]))])?
+            let docx = doc_files.Docx.open(file)?
+            let content = docx.content()
+            let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+            let pages = Pages.all(mut fonts, mut docx, content, Options {})
+            let .Some(page) = pages.page(mut fonts, docx, content, 0) else { assert false; return }
+            assert page.charts.len() == 1
+            let area = page.charts[0].area
+            assert area.x >= 72.0 && area.y > 72.0
+            let .Some((reading, at)) = pages.read_chart_at(mut fonts, docx, content, 0, area.x + area.w * 0.75, area.y + area.h * 0.6) else { assert false; return }
+            assert at == area && reading.title == "Beta" && reading.rows.len() == 1 && reading.rows[0].value == "5"
+            assert pages.read_chart_at(mut fonts, docx, content, 0, area.x - 5.0, area.y + 20.0).is_none()
+        }
+    }
+}
+
 test "the newer kinds of charts are drawn" {
     let chart = "<cx:chartSpace $GRAPH_NAMES><cx:chartData><cx:data id=\"0\"><cx:strDim type=\"cat\"><cx:lvl ptCount=\"2\"><cx:pt idx=\"0\">Start</cx:pt><cx:pt idx=\"1\">Gain</cx:pt></cx:lvl></cx:strDim><cx:numDim type=\"val\"><cx:lvl ptCount=\"2\"><cx:pt idx=\"0\">10</cx:pt><cx:pt idx=\"1\">5</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId=\"waterfall\"><cx:dataId val=\"0\"/></cx:series></cx:plotAreaRegion><cx:axis id=\"0\"><cx:catScaling/><cx:tickLabels/></cx:axis></cx:plotArea></cx:chart></cx:chartSpace>"
     let one = drawing_of("<cx:chart $GRAPH_NAMES r:id=\"x1\"/>", 200, 100).replace("<w:r>", "").replace("</w:r>", "")

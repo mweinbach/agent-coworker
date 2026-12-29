@@ -366,3 +366,29 @@ test "Control goes by words in a text outside macOS, and Command to the end of t
     }
     assert text_mods(.Home,held,false).cmd && !text_mods(.Left,ui.Mods {},false).opt
 }
+
+test "the pointer over a chart tells the values there, and leaving it ends that" {
+    provide { ui.WindowHost, drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = new_stand()
+        let s = open_review(mut stand)
+        s.does(mut stand,.Go(2))
+        let a = Pane.new(s)
+        s.answer_slides(mut stand)
+        a.show(s)
+        let .Some(stage) = a.w.rect_of(s.slides.stage_key()) else { assert false; return }
+        s.slides.stage = (stage.w,stage.h)
+        s.slides.pose_on_chart(0.6,0.5)
+        let .Some((x,y)) = s.slides.hover else { assert false; return }
+        let (px,py) = ((stage.x+x).to_f64(),(stage.y+y).to_f64())
+        a.event(mut s,ui.engine.EV_MOVE,px,py)
+        // The points of the chart come from the desk.
+        s.answer_slides(mut stand)
+        a.show(s)
+        let .Some(tip) = s.slides.tip else { assert false; return }
+        assert tip.reading.title.starts_with("Q") && [row.name.clone() for row in tip.reading.rows] == ["Subscriptions","Services"]
+        a.event(mut s,ui.engine.EV_MOVE,px+3.0,py)
+        assert s.slides.tip.is_some() && s.slides.outbox.is_empty()
+        a.event(mut s,ui.engine.EV_MOVE,(stage.x+4.0).to_f64(),(stage.y+4.0).to_f64())
+        assert s.slides.tip.is_none()
+    }
+}

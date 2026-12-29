@@ -26,7 +26,7 @@ fn slides_view(s: State, mut v: ui.View<Msg>, p: Paint) {
             slide_list(s,mut v,p)
             v.rect("list-edge",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
             v.col("middle",ui.Box { h: .Fill }) { mut v =>
-                slide_stage(d,mut v,p)
+                slide_stage(d,mut v,p,s.popup.is_open())
                 hairline(mut v,"below-stage",p)
                 notes_view(s,mut v,p,width-SLIDE_LIST-1.0-(if d.motion.open && !under { MOTION_WIDTH+1.0 } else { 0.0 }))
             }
@@ -397,7 +397,7 @@ fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>
     v.col(key,ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v => body(mut v) }
 }
 
-priv fn slide_stage(d: Slides, mut v: ui.View<Msg>, p: Paint) {
+priv fn slide_stage(d: Slides, mut v: ui.View<Msg>, p: Paint, is_covered: bool) {
     let (w,h) = d.stage
     let (ox,oy,z) = d.fit(w.to_f64(),h.to_f64())
     let size = ui.Size { w: (d.facts.w*z).to_f32(), h: (d.facts.h*z).to_f32() }
@@ -419,14 +419,15 @@ priv fn slide_stage(d: Slides, mut v: ui.View<Msg>, p: Paint) {
         }
         let place = StagePlace { ox, oy, z, w, h }
         if d.show.kind == .Rehearsal {} else if d.typing.is_some() { typing_marks(d,mut v,p,place) } else { selection_marks(d,mut v,p,place) }
+        if d.tip is .Some(tip) { if !is_covered { tip.show(mut v,p,ui.Size { w, h }) } }
     }
     v.on_input() { move e =>
         // A click on a rehearsal only ends it.
         if d.show.kind == .Rehearsal { return if e.kind is .Down { .. } { .Send(.Slides(.Show(.End))) } else { .Pass } }
         match e.kind {
             .Down { button: .Right, .. } => .Send(.Slides(.ShapeMenu(e)))
-            // Without a drag, a move only matters when it changes the cursor.
-            .Move if d.gesture.is_none() && d.pointer == d.pointer_for(e) => .Take
+            // Without a drag, a move only matters over a chart and when it changes the cursor.
+            .Move if d.gesture.is_none() && d.tip.is_none() && d.pointer == d.pointer_for(e) && !d.is_over_chart(e) => .Take
             .Move | .Down { .. } | .Up { .. } | .Cancel | .Leave | .Wheel { .. } | .Text { .. } | .Composing { .. } => .Send(.Slides(.Stage(e)))
             .Key { key: .F { n: 10 }, .. } if e.mods.shift && d.typing.is_none() => .Send(.Slides(.KeyMenu { x: e.rect.x+e.rect.w*0.4, y: e.rect.y+e.rect.h*0.3 }))
             .Key { key, .. } => if d.takes_key(key,e.mods) { .Send(.Slides(.Stage(e))) } else { .Pass }

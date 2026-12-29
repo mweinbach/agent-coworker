@@ -149,6 +149,8 @@ struct SheetView {
     drawing: Option<u64> = .None,
     filter: FilterCard = FilterCard {},
     chart: ChartFields = ChartFields {},
+    /// What the chart under the pointer says there.
+    hover: Option<ChartHover> = .None,
     slicers: SlicerState = SlicerState {},
     look_open: bool = false,
     pivots: PivotPanel = PivotPanel {},
@@ -262,6 +264,7 @@ fn SheetView.settle(mut v: SheetView) needs { drawing_fonts.FontFiles } {
     v.canvas[0].update(v.file[0].book(),mut v.fonts[0],moment) catch { sheet_layout.Error { message } => { v.notice = message.clone() } }
     v.stamp += 1
     v.facts = 0
+    v.hover = .None
     if v.drawing is .Some(i) && i >= v.page().drawings.len() { v.drawing = .None }
     if v.text_file && v.raw { v.read_raw() }
 }

@@ -9,6 +9,7 @@ sheet-view-select
 sheet-view-type
 sheet-view-menu
 sheet-view-chart
+sheet-view-chart-hover
 sheet-view-chart-kinds
 sheet-view-chart-look
 sheet-view-chart-color
@@ -188,6 +189,12 @@ priv fn State.pose_sheet(mut s: State, pose: str) needs { drawing_fonts.FontFile
         }
         "menu" => s.popup = Popup { key: "sheet-cells", at: ui.Rect.new(420.0,380.0,0.0,0.0), items: s.sheet.cell_items(), width: 230.0 }
         "chart" => s.sheet.pick_drawing(0)
+        "chart-hover" => {
+            s.sheet.size = ui.Size { w: 1000.0, h: 600.0 }
+            let r = s.sheet.in_grid(s.sheet.drawing_frame_at(0))
+            s.sheet.pointer = (r.x+r.w*0.5,r.y+r.h*0.6)
+            s.sheet.point_at_chart()
+        }
         "chart-kinds" => { s.sheet.pick_drawing(0); s.popup = Popup { key: "sheet-chart-kind", at: ui.Rect.new(150.0,470.0,30.0,30.0), items: s.sheet.kind_items() } }
         "chart-look" => { s.sheet.pick_drawing(0); s.sheet.look_open = true }
         "chart-color" => { s.sheet.pick_drawing(0); s.sheet.look_open = true; s.popup = Popup { key: "sheet-series-0", at: ui.Rect.new(260.0,520.0,30.0,30.0), card: .SheetSeries(0), width: SWATCHES_WIDE } }

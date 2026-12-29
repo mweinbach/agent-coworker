@@ -16,6 +16,7 @@
 ///   [[Chart.settle]]. It can also be made without a file, from [[Chart.plain]], and needs [[Chart.settle]] too.
 /// - [[Chart.on_paper]] gives a chart the white background of Excel when its file says nothing about that. [[Chart.scales]] says
 ///   where the axes of a chart begin and end.
+/// - [[Pen.marks]] says where the points of a chart are, and [[ChartMarks.find]] what a card beside the pointer tells about the one there.
 /// - Pictures in fills are in `chart.pictures`, each with the id of its relation. The caller decodes them and sets
 ///   [[PictureFill.shown]].
 /// - [[Pen.draw]] draws, and [[Pen.notes]] says in plain words what is missing. Patterns make pictures in [[Pen.pictures]],

@@ -392,13 +392,12 @@ fn SheetView.series_colors(g: SheetView, c: sheet_model.Chart) -> Vec<sheet_layo
     sheet_layout.chart_colors(c,g.book(),mut formats)
 }
 
-/// The settings of the chosen drawing, below it when there is room, or above, or over its end.
-fn drawing_card(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let g = s.sheet
-    let .Some(i) = g.drawing else { return }
-    if g.read_only || !(g.drag is .None) { return }
+/// Where the settings of the chosen drawing are: below it when there is room, or above, or over its end.
+priv fn SheetView.card_box(g: SheetView) -> Option<ui.Rect> {
+    let i = g.drawing?
+    if g.read_only || !(g.drag is .None) { return .None }
     let r = g.in_grid(g.drawing_frame_at(i))
-    if r.x > g.size.w || r.y > g.size.h || r.x+r.w < g.side() || r.y+r.h < HEADING { return }
+    if r.x > g.size.w || r.y > g.size.h || r.x+r.w < g.side() || r.y+r.h < HEADING { return .None }
     let slicer = g.page().drawings[i].kind is .Slicer(_)
     let own: f32 = if g.picked_chart().is_some() { 540.0 } else if slicer { 460.0 } else { 220.0 }
     let wide = std.num.max(std.num.min(own,g.size.w-24.0),120.0)
@@ -408,7 +407,16 @@ fn drawing_card(s: State, mut v: ui.View<Msg>, p: Paint) {
     let above = r.y-tall-10.0
     let top = if below <= last { below } else if above >= HEADING { above } else { last }
     let left = std.num.max(std.num.min(r.x,g.size.w-wide-16.0),g.side()+4.0)
-    v.col("card-place",ui.Box { h: .Fill, pad: ui.Insets { left, top: std.num.max(top,0.0) } }) { mut v =>
+    .Some(ui.Rect.new(left,std.num.max(top,0.0),wide,tall))
+}
+
+/// The settings of the chosen drawing.
+fn drawing_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    let (.Some(i),.Some(place)) = (g.drawing,g.card_box()) else { return }
+    let slicer = g.page().drawings[i].kind is .Slicer(_)
+    let (wide,tall) = (place.w,place.h)
+    v.col("card-place",ui.Box { h: .Fill, pad: ui.Insets { left: place.x, top: place.y } }) { mut v =>
         let panel = floating(mut v,p,10.0)
         let q = p.on(p.popup)
         v.col("card",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, style: panel }) { mut v =>
@@ -475,4 +483,45 @@ priv fn chart_look(s: State, c: sheet_model.Chart, mut v: ui.View<Msg>, p: Paint
             opens_popup(mut v) { at => Popup { key: "sheet-series-$i", at, card: .SheetSeries(i), width: SWATCHES_WIDE } }
         }
     }
+}
+
+/// What the chart under the pointer says. `x` and `y` are where the pointer is in the grid.
+struct ChartHover { drawing: u64, reading: drawing_charts.Reading, x: f32, y: f32 }
+
+/// Where charts are in the grid, as far as they are in sight.
+fn SheetView.chart_boxes(v: SheetView) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    if v.size.w <= 0.0 || v.canvas.is_empty() { return out }
+    let list = v.page().drawings
+    for pane in v.panes() {
+        for i in 0..list.len() {
+            // Those of the newer kinds are only a name in the workbook.
+            if !(list[i].kind is .Chart(_) | .Other(_)) || out.len() >= 200 { continue }
+            let r = v.in_pane(pane,v.drawing_frame_at(i),0.0)
+            if r.w > 0.0 && r.h > 0.0 { out.push(ui.Rect.new(pane.x+r.x,pane.y+r.y,r.w,r.h)) }
+        }
+    }
+    out
+}
+
+/// Asks the chart under the pointer what it says there.
+fn SheetView.point_at_chart(mut v: SheetView) needs { drawing_fonts.FontFiles } {
+    v.hover = .None
+    let (x,y) = v.pointer
+    if !(v.drag is .None) || v.ask != .None || v.canvas.is_empty() || x < v.side() || y < HEADING || x >= v.size.w || y >= v.size.h || (v.text_file && v.raw) { return }
+    if v.card_box() is .Some(card) { if is_within(card,x,y) { return } }
+    let (px,py) = v.paper_at(x,y)
+    if v.grip_at(px,py).is_some() { return }
+    let .Some(i) = v.drawing_at(px,py) else { return }
+    let r = v.drawing_frame_at(i)
+    let .Some(reading) = v.canvas[0].read_chart_at(v.file[0].book(),mut v.fonts[0],i,px-r.x,py-r.y) else { return }
+    v.hover = .Some(ChartHover { drawing: i, reading, x, y })
+}
+
+/// Marks the point of a chart that the pointer is at.
+fn hover_marks(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane) {
+    let .Some(h) = g.hover else { return }
+    if h.drawing >= g.page().drawings.len() { return }
+    let r = g.drawing_frame_at(h.drawing)
+    chart_spots(mut v,h.reading,(r.x-pane.left)*g.unit(),(r.y-pane.top)*g.unit(),g.unit())
 }

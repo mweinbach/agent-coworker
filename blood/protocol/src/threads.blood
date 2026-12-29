@@ -68,8 +68,6 @@ pub struct ViewedFile {
     @wire.Json(optional) pub unsaved: Option<bool> = .None,
     /// The file is open, but the user looks at the chat only.
     @wire.Json(optional) pub hidden: Option<bool> = .None,
-    /// The user pressed the x beside the file in the message box. It is still open, but nothing says where they are in it.
-    @wire.Json(optional) pub dismissed: Option<bool> = .None,
     /// The files in the other tabs.
     @wire.Json(optional, non_empty, max: 4096, max_items: 32) pub other_tabs: Option<Vec<str>> = .None,
 }

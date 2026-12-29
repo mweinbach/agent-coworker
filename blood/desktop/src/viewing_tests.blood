@@ -58,20 +58,6 @@ test "sending a message again keeps its id when something else is selected by th
     assert get(first,"viewing").encode() != get(again,"viewing").encode()
 }
 
-test "a file that the user dismisses is still told as open, without their place in it, and another file is told in full" {
-    let s = note_open()
-    s.act(.Rail(.Unsee(s.viewed_file())))
-    s.act(.Compose("Hello"))
-    s.act(.Send)
-    let sent = s.params_sent("turn/start")
-    let seen = get(sent,"viewing")
-    assert string(seen,"path") == "/Example/Launch notes/plan.md" && get(seen,"dismissed").as_bool() == .Some(true)
-    assert get(seen,"place").is_null() && get(seen,"paragraph").is_null() && get(seen,"selection").is_null() && !get(seen,"otherTabs").is_null()
-    let _ = wire.decode<protocol.TurnStartParams>(sent)?
-    s.unseen = "/Example/Launch notes/other.md"
-    assert get(s.viewing(),"dismissed").is_null() && string(s.viewing(),"selection") == "the <north> wall"
-}
-
 test "a file behind the chat is told as such, and behind another tab not at all" {
     let s = note_open()
     s.files_open = false

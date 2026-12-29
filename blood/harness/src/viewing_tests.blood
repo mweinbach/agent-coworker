@@ -49,10 +49,3 @@ test "the checklist is a note of the app too" {
     let note = checklist_note([protocol.Todo { content: "a < b", status: .InProgress, active_form: "" }])
     assert note.contains("<todo status=\"in_progress\">a &lt; b</todo>") && is_app_note(note) && !is_app_note("<b>")
 }
-
-test "the model hears that a dismissed file is still open" {
-    let open_file = viewing_note(protocol.ViewedFile { path: "/w/a.xlsx" })
-    let note = viewing_note(protocol.ViewedFile { path: "/w/a.xlsx", dismissed: .Some(true) })
-    assert note.contains("path=\"/w/a.xlsx\" dismissed=\"true\"") && note.contains("still open") && !note.contains("<place>")
-    assert !open_file.contains("dismissed")
-}

@@ -317,6 +317,9 @@ test "non_empty preserves a larger min" {
     assert why<MinNonEmpty>(r#"{"code":"abcd"}"#) == ".code: a string of at least 5 characters"
     assert why<MinNonEmpty>(r#"{"code":"abcde"}"#) == "ok"
     assert schema<MinNonEmpty>().get("properties")?.get("code")?.get("minLength")?.as_i64() == .Some(5)
+    assert (Rules { min: .Some(1) }).broken_by_text(" ").is_none()
+    assert (Rules { min: .Some(1) }).broken_by_text("") == .Some("a non-empty string")
+    assert (Rules { min: .Some(2), non_empty: true }).broken_by_text("   ") == .Some("a non-empty string")
 }
 
 test "furthest handles empty lists and prefers deeper paths" {

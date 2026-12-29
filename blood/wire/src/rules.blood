@@ -16,6 +16,7 @@ pub struct Rules {
     pub min_items: Option<i64> = Option.None,
     pub max_items: Option<i64> = Option.None,
     pub unique: bool = false,
+    pub non_empty: bool = false,
 }
 
 pub fn Rules.none() -> Rules { Rules {} }
@@ -34,15 +35,18 @@ pub fn rules(
     min_items: Option<i64>,
     max_items: Option<i64>,
     unique: bool,
+    non_empty: bool,
 ) -> Rules {
-    Rules { min, max, above, format, min_items, max_items, unique }
+    Rules { min, max, above, format, min_items, max_items, unique, non_empty }
 }
 
 /// What `s` breaks, or nothing.
 pub fn Rules.broken_by_text(r: Rules, s: str) -> Option<str> {
+    if r.non_empty && std.text.trim_view(s).is_empty() { return .Some("a non-empty string") }
     if r.min is .Some(min) {
-        if min > 0 && std.text.trim_view(s).is_empty() { return .Some("a non-empty string") }
-        if min > 1 && std.text.char_count(s).to_i64() < min { return .Some("a string of at least ${min} characters") }
+        if min > 0 && std.text.char_count(s).to_i64() < min {
+            return .Some(if min == 1 { "a non-empty string" } else { "a string of at least ${min} characters" })
+        }
     }
     if r.max is .Some(max) {
         // A string never has more Unicode scalar values than UTF-8 bytes, so most need no count.

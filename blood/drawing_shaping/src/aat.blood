@@ -843,10 +843,10 @@ priv fn read_kerx(mut a: Aat, move data: Vec<u8>) {
         let start = at + 12
         let t = AatTable { machine: Machine {}, coverage, flags: 0, tuples: u32_at(data, at + 8) }
         match coverage & 0xff {
-            0 => t.machine = Machine { does: .Pairs, start, end }
-            1 => t.machine = read_machine(data, start, end, .KernList)
+            0 => if start + 16 <= end { t.machine = Machine { does: .Pairs, start, end } }
+            1 => if start + 20 <= end { t.machine = read_machine(data, start, end, .KernList) }
             2 => t.machine = Machine { does: .PairClasses, start, end }
-            4 => t.machine = read_machine(data, start, end, .KernAttach)
+            4 => if start + 20 <= end { t.machine = read_machine(data, start, end, .KernAttach) }
             6 => t.machine = Machine { does: .PairIndices, start, end }
             _ => {}
         }
@@ -858,7 +858,7 @@ priv fn read_kerx(mut a: Aat, move data: Vec<u8>) {
             t.digest = full_digest()
         }
         if t.machine.does == .Pairs {
-            let count = std.num.min(u32_at(data, start).to_u64(), (end - start) / 6)
+            let count = std.num.min(u32_at(data, start).to_u64(), (end - start - 16) / 6)
             t.lefts = pair_index(data, start + 16, count)
         }
         a.kerns.push(t)
@@ -876,7 +876,7 @@ priv fn kerx_table(data: [u8], t: AatTable, at: u64) -> u64 {
 
 priv fn first_pair(data: [u8], t: AatTable, key: u32) -> u64 {
     let start = t.machine.start
-    let count = std.num.min(u32_at(data, start).to_u64(), (t.machine.end - start) / 6)
+    let count = std.num.min(u32_at(data, start).to_u64(), (t.machine.end - start - 16) / 6)
     start + 16 + pair_from(data, start + 16, count, t.lefts, key) * 6
 }
 
@@ -936,6 +936,7 @@ priv fn kerx_by_index(data: [u8], t: AatTable, left: u32, right: u32) -> i32 {
     if at + size > end { return 0 }
     let value = if size == 2 { i16_at(data, at) } else { signed32(u32_at(data, at)) }
     if t.tuples == 0 { return value }
+    if start + 24 > end { return 0 }
     let vector = kerx_table(data, t, 20)
     if value < 0 || vector == NOWHERE { return 0 }
     vector += value.to_u64() / 2 * 2
@@ -1033,6 +1034,7 @@ priv fn anchor_point(a: Aat, glyph: u32, index: u64) -> (i32, i32) {
 priv fn attach_by_kern(f: Face, data: [u8], t: AatTable, mut m: Memory, s: Step, mut b: Buffer) {
     if m.marked && s.a != 0xffff && b.at < b.len {
         let start = t.machine.start
+        if start + 20 > t.machine.end { return }
         let how = u32_at(data, start + 16)
         let list = start + (how & 0xffffff).to_u64()
         let pos = b.pos[b.at]

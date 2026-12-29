@@ -96,7 +96,7 @@ priv fn shift_thai_marks<G: Glyphs>(g: G, mut b: Buffer) {
         above = next_above
         below = next_below
         let shift = if up != .Stay { up } else { down }
-        unsafe_to_break(mut b, base, i)
+        unsafe_to_break(mut b, base, i + 1)
         let target = if shift == .Cut { base } else { i }
         b.info[target].glyph = shifted_thai(g, b.info[target].glyph, shift)
     }

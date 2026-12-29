@@ -72,7 +72,7 @@ priv fn place_hangul_tone<G: Glyphs>(g: G, mut b: Buffer, start: u64, end: u64) 
     let flat = has_no_width(g, c)
     if start < end && end == b.out_len {
         let at = b.at
-        unsafe_to_break_out(mut b, start, at)
+        unsafe_to_break_out(mut b, start, at + 1)
         next_glyph(mut b)
         if !flat && b.ok {
             merge_out_clusters(mut b, start, end + 1)
@@ -132,7 +132,7 @@ priv fn pass_syllable<G: Glyphs>(g: G, mut b: Buffer, c: u32, start: u64) -> u64
         if g.glyph(letters[0]) != 0 && g.glyph(letters[1]) != 0 && (last == 0 || g.glyph(letters[2]) != 0) {
             let count: u64 = if last != 0 { 3 } else { 2 }
             replace_glyphs(mut b, 1, letters[0..count])
-            if has_glyph && last == 0 {
+            if last == 0 && is_hangul_t(next) {
                 next_glyph(mut b)
                 count += 1
             }

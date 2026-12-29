@@ -164,7 +164,7 @@ priv fn place_marks_around<G: Glyphs>(f: Face, p: Plan, g: G, mut b: Buffer, bas
         }
         if comps > 1 {
             let comp = lig_comp(mark).to_i32() - 1
-            if id == 0 || id != lig_id(mark) || comp >= comps { comp = comps - 1 }
+            if id == 0 || id != lig_id(mark) || comp < 0 || comp >= comps { comp = comps - 1 }
             if last_comp != comp {
                 last_comp = comp
                 last_class = 255

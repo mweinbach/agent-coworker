@@ -101,6 +101,7 @@ priv fn add_circles<G: Glyphs>(g: G, mut b: Buffer, broken: u8, category: u8, re
     while b.at < b.len && b.ok {
         let info = b.info[b.at]
         if info.syllable == last || info.syllable & 0x0f != broken {
+            last = info.syllable
             next_glyph(mut b)
             continue
         }

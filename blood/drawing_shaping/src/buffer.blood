@@ -516,7 +516,9 @@ priv fn unsafe_to_break_out(mut b: Buffer, start: u64, end: u64) {
         return
     }
     let last = std.num.min(end, b.len)
-    if end < start || end - start > 255 || start > b.out_len || last < b.at { return }
+    if start > b.out_len || last < b.at { return }
+    let span = (b.out_len - start) + (last - b.at)
+    if span < 2 || span > 255 { return }
     let cluster = NO_CLUSTER
     if b.at < last { cluster = std.num.min(b.info[b.at].cluster, b.info[last - 1].cluster) }
     if start < b.out_len {

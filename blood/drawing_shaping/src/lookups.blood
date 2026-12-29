@@ -590,9 +590,9 @@ priv fn would_apply(l: Layout, lookup: Lookup, glyphs: [u32], alone: bool) -> bo
     for i in lookup.first..lookup.end {
         let s = l.subtables[i]
         if !digest_has(s.digest, glyphs[0]) { continue }
-        // As in HarfBuzz, rules by class and by coverage don't ask whether the first glyph is covered.
+        // As in HarfBuzz, rules by class don't ask whether the first glyph is covered.
         let index = coverage_of(l.data, s.coverage, glyphs[0])
-        if index == NOT_COVERED && s.kind != .ClassRules && s.kind != .CoverageRule { continue }
+        if index == NOT_COVERED && s.kind != .ClassRules { continue }
         let applies = match s.kind {
             .Ligature => ligature_would_apply(l.data, s, index, glyphs)
             .GlyphRules => rules_would_apply(l.data, s, index, glyphs, alone)
@@ -600,7 +600,10 @@ priv fn would_apply(l: Layout, lookup: Lookup, glyphs: [u32], alone: bool) -> bo
                 let input = offset16(l.data, s.at, s.at + if s.a == 0 { 4 } else { 6 })
                 rules_would_apply(l.data, s, class_of(l.data, input, glyphs[0]).to_u64(), glyphs, alone)
             }
-            .CoverageRule => rule_would_apply(l.data, coverage_rule(l.data, s), glyphs, alone)
+            .CoverageRule => {
+                let r = coverage_rule(l.data, s)
+                r.records != 0 && rule_would_apply(l.data, r, glyphs, alone)
+            }
             _ => glyphs.len() == 1
         }
         if applies { return true }

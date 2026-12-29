@@ -208,3 +208,16 @@ test "asks count ignores archived chats in elsewhere" {
     ])
     assert s.asks() == 1
 }
+
+test "shell commits once, then does no work while idle" {
+    let s = State { root: "/tmp/project", link: .Open }
+    let w = ui.Scene.open<Msg>(1536,1200.0,800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert sh.presented == 1
+    assert w.a11y_count() > 12
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+    assert sh.presented == 1
+    w.input_with(mut s,.Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } },draw,on_scene)
+    assert s.screen == .Chat
+}

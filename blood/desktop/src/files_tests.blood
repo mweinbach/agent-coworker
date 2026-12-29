@@ -1,0 +1,16 @@
+namespace desktop
+
+test "a path is only a text in PowerShell" {
+    assert powershell_text("C:\\It's; $$(x) \u{2019}\u{201b}.txt") == "'C:\\It''s; $$(x) \u{2019}\u{2019}\u{201b}\u{201b}.txt'"
+}
+
+test "workspace documents in Markdown stay inside the sidecar" {
+    assert project_attachment("plan/Outline.docx")
+    assert project_attachment("Q4.xlsx")
+    for bad in ["", "../Private.txt", "content/../Secret.md","https://invalid/data.csv","file:///tmp/part.pdf",
+        "/dev/null", "C:/Windows/private.txt", "//server/share.md", "Notes.md?download", "%2E%2E/other.tsv"] {
+        assert !project_attachment(bad)
+    }
+    let blocks = rich_text("[Preview](docs/report.docx)")
+    assert blocks.len() == 1 && blocks[0].spans[0].link == "docs/report.docx"
+}

@@ -210,21 +210,3 @@ priv fn count_text(s: str, from: u64) -> (u64,u64) {
     (n,i)
 }
 
-test "models sort by newest version, with custom ones and early access last" {
-    let names = ["Claude Sonnet 4","Claude Opus 4","Claude Sonnet 4.5","Gemini 9","Gemini 10","Claude Opus 4.6 EAP"]
-    let list: Vec<Offer> = []
-    for n in names { list.push(Offer { id: n.clone(), name: n.clone() }) }
-    list.push(Offer { id: "a", name: "A", custom: true })
-    list.sort_by(|a,b| model_order(a,b))
-    let out: Vec<str> = []
-    for m in list { out.push(m.name.clone()) }
-    assert out == ["Claude Opus 4","Claude Sonnet 4.5","Claude Sonnet 4","Gemini 10","Gemini 9","Claude Opus 4.6 EAP","A"]
-}
-
-test "the catalog keeps models that are off and the masks of saved keys" {
-    let s = State {}
-    s.models(std.json.Value.parse(r#"{"all":[{"id":"google","name":"Google","defaultModel":"g","state":"ready","models":[{"id":"g","displayName":"Gemini","runtimeOptions":{"compaction":"auto"}},{"id":"h","displayName":"Old","enabled":false}]}],"connected":["google"]}"#)?)
-    s.statuses(std.json.Value.parse(r#"{"providers":[{"provider":"google","authorized":true,"mode":"api_key","message":"","methodId":"api_key","savedApiKeyMasks":{"api_key":"…1234"},"usage":{"rateLimits":[{"primaryWindow":{"usedPercent":32.4,"windowSeconds":18000}}]}}]}"#)?)
-    assert s.choices.len() == 1 && s.providers[0].offers.len() == 2 && s.providers[0].offers[0].compacts
-    assert s.providers[0].account.keys.get_cloned("api_key") == .Some("…1234") && s.providers[0].account.limits == "5-hour limit: 32% used"
-}

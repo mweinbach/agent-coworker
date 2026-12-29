@@ -1,0 +1,11 @@
+namespace desktop
+
+test "the typeface is written once, and a damaged file is replaced" {
+    provide { std.sys.MemFs } {
+        assert interface_fonts("/home").len() == 6
+        let path = "/home/fonts/Inter-Medium.ttf"
+        std.sys.Fs.write(path,std.bytes.of_str("broken"))?
+        assert typeface_files("/home/fonts").len() == 5
+        assert std.sys.Fs.read(path)?.view_of() == INTER_MEDIUM[..]
+    }
+}

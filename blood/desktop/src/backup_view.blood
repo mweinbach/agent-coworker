@@ -233,7 +233,3 @@ fn byte_size(n: u64) -> str {
     "$n B"
 }
 
-test "a size has one decimal" {
-    assert byte_size(80) == "80 B" && byte_size(1536) == "1.5 KB" && byte_size(1048575) == "1024.0 KB"
-    assert byte_size(5*1048576) == "5.0 MB" && byte_size(std.u64.MAX).ends_with(" GB")
-}

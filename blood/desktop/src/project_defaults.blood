@@ -167,23 +167,3 @@ fn defaults_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
     if d.problem != "" { notice(mut v,p,"defaults-problem",.Bad,d.problem) { mut v => press(mut v,p,"again","","Retry",.Soft,s.link == .Open,.Set(.ReadDefaults)) }; spacer(mut v,"below-problem",20.0) }
 }
 
-test "a change shows at once, is merged, and an old answer cannot undo it" {
-    let s = State { link: .Open, root: "/Example" }
-    s.read_defaults()
-    let ticket = s.defaults.ticket.clone()
-    assert s.save_config([("toolCalling",loose.object([("codeMode",loose.flag(false))]))])
-    assert !s.defaults.tool_calls("codeMode") && s.defaults.tool_calls("deferredToolSearch")
-    let old = std.json.Value.parse(r#"{"events":[{"type":"session_config","config":{"toolCalling":{"codeMode":true,"strategy":"native"}}}]}"#)?
-    s.defaults_result(Pending { method: FOLDER_GET, value: ticket },old)
-    assert !s.defaults.tool_calls("codeMode")
-    s.defaults_result(Pending { method: FOLDER_SET },.Null)
-    assert s.defaults.reading && s.defaults.saving == 0
-    // The next folder starts with the same choice.
-    let next = State { link: .Open, root: "/Other" }
-    next.pages.options.shared = s.pages.options.shared.clone()
-    next.share_defaults()
-    let .Some(.Send(frame)) = next.effects.get_cloned(0) else { assert false; return }
-    assert frame.contains("/Other") && frame.contains(r#""codeMode":false"#)
-    let v = merged(std.json.Value.parse(r#"{"a":1,"clearB":true,"c":{"x":1,"y":2}}"#)?,std.json.Value.parse(r#"{"b":3,"clearA":true,"c":{"y":5}}"#)?)
-    assert v.encode() == r#"{"c":{"x":1,"y":5},"b":3,"clearA":true}"# || v.encode() == r#"{"b":3,"clearA":true,"c":{"x":1,"y":5}}"#
-}

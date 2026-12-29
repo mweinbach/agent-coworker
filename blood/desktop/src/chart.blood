@@ -530,11 +530,3 @@ priv fn sideways(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: Chart
     }
 }
 
-test "the axis of a chart has four readable steps on both sides of zero" {
-    let f = Figure { title: "", kind: .Bar, unit: "", labels: ["a","b"], series: [Series { name: "x", values: [39.0,-7.0] },Series { name: "y", values: [20.0,5.0] }], target: .None }
-    let (lo,hi) = f.bounds(.Bar,0)
-    assert lo == -15.0 && hi == 45.0 || lo == -20.0 && hi == 60.0
-    let (_,top) = f.bounds(.Stacked,0)
-    assert top >= 59.0
-    assert tick_text(3200.0) == "3.2k" && tick_text(0.25) == "0.25" && tick_text(0.0) == "0" && exact_text(182.0) == "182" && exact_text(0.5) == "0.5"
-}

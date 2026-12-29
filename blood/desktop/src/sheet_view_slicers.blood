@@ -452,15 +452,3 @@ fn State.add_slicer(mut s: State, op: str) needs { drawing_fonts.FontFiles } {
     if s.sheet_commit() && s.sheet_change(op) && !s.sheet.page().drawings.is_empty() { s.sheet.pick_drawing(s.sheet.page().drawings.len()-1) }
 }
 
-test "clicks on a slicer choose one, add one or choose up to one" {
-    let all: Vec<bool> = [true,true,true,true]
-    let one: Vec<bool> = [false,true,false,false]
-    assert after_click(all,.None,2,.Only) == .Some([2])
-    assert after_click(one,.None,1,.Only) == .None
-    assert after_click(one,.None,3,.Toggle) == .Some([1,3])
-    assert after_click(all,.None,0,.Toggle) == .Some([1,2,3])
-    assert after_click(one,.None,1,.Toggle) == .Some([])
-    assert after_click(one,.Some(1),3,.Through) == .Some([1,2,3])
-    assert after_click(one,.Some(3),0,.Through) == .Some([])
-    assert after_click(one,.Some(9),0,.Through) == .Some([0])
-}

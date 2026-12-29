@@ -1,0 +1,19 @@
+namespace desktop
+
+test "a shortcut survives being saved, and one that would swallow typing is refused" {
+    let .Some(c) = Chord.read(USUAL_CHORD) else { assert false; return }
+    assert c.text() == USUAL_CHORD && c.mods.cmd && c.mods.shift
+    let f = Chord { mods: ui.Mods {}, key: .F { n: 5 } }
+    assert Chord.read(f.text()) == .Some(f)
+    for bad in ["","A","Shift+A","CommandOrControl","CommandOrControl+A+B","CommandOrControl+Euro","+++"] { assert Chord.read(bad).is_none() }
+    let s = State {}
+    s.act(.Set(.Shortcut(.Toggle)))
+    assert s.shortcut_stale() == has_global_shortcuts()
+    s.act(.Set(.Shortcut(.Record(true))))
+    s.act(.Set(.Shortcut(.Take(Chord { mods: ui.Mods {}, key: .Char { ch: 'k' } }))))
+    assert s.pages.shortcut.on && s.pages.shortcut.problem != "" && s.pages.options.shortcut == USUAL_CHORD
+    s.act(.Set(.Shortcut(.Take(Chord { mods: ui.Mods { opt: true }, key: .Char { ch: 'k' } }))))
+    assert !s.pages.shortcut.on && s.pages.options.shortcut == "Option+K"
+    s.act(.Set(.Shortcut(.Clear)))
+    assert chord_label(s.pages.options.shortcut) == "Unset"
+}

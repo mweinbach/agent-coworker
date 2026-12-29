@@ -1,0 +1,18 @@
+namespace desktop
+
+test "a long hidden text scrolls with the caret" {
+    assert dots_in(100.0,10.0) == 10 && dots_in(3.0,10.0) == 1
+    assert first_dot(0,4,10) == 0
+    assert first_dot(0,108,10) == 98
+    assert first_dot(98,103,10) == 98
+    assert first_dot(98,40,10) == 40
+    let key = "é".repeat(300)
+    assert dot_place(key,600,290,10) == 30
+    assert dot_place(key,0,290,10) == 0
+    assert real_place(key,30,290,true) == 600
+    assert real_place(key,3,290,true) == 582
+    let s = fixture("dark")
+    s.act(.Set(.Type { name: "secret key", value: key.clone() }))
+    s.typing_action(.Press { name: "secret key", at: 582, extend: false, top: 290 })
+    assert s.pages.typing.at == 582 && s.pages.typing.top == 290 && s.pages.typing.drag
+}

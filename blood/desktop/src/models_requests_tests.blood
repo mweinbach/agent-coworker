@@ -1,0 +1,35 @@
+namespace desktop
+
+test "a key goes out once, leaves no copy behind, and models change at once" {
+    let s = State { link: .Open, root: "/Example", server: "mine" }
+    s.signin_methods(std.json.Value.parse(r#"{"methods":{"openai":[{"id":"api_key","label":"API key","type":"api"}],"bedrock":[{"id":"aws","label":"Keys","type":"api","fields":[{"id":"accessKeyId","label":"Access key","required":true},{"id":"secret","label":"Secret","kind":"password","required":true,"secret":true}]}]}}"#)?)
+    s.models(std.json.Value.parse(r#"{"all":[{"id":"openai","name":"OpenAI","defaultModel":"a","models":[{"id":"a","displayName":"A"},{"id":"b","displayName":"B"},{"id":"c","displayName":"C","enabled":false}]}],"connected":["openai"],"default":{}}"#)?)
+    s.act(.Set(.Models(.Open("openai"))))
+    s.act(.Set(.Type { name: "secret key openai api_key", value: "sk-example" }))
+    s.act(.Set(.Models(.SaveKey("openai","api_key"))))
+    assert s.pending_auth
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    assert frame.contains("sk-example")
+    for (_,p) in s.pending.entries_cloned() { assert p.value == "openai" }
+    s.auth_result(std.json.Value.parse(r#"{"type":"provider_auth_result","provider":"openai","ok":true}"#)?,"openai")
+    assert s.pages.text("secret key openai api_key") == ""
+
+    assert s.choices.len() == 2
+    s.act(.Set(.Type { name: "model search", value: "b" }))
+    s.act(.Set(.Models(.TurnAll("openai",false))))
+    assert s.choices.len() == 1 && s.choices[0].id == "a"
+    s.act(.Set(.Models(.UseProvider("openai"))))
+    assert s.default_model() == ("openai","a") && s.defaults.text("preferredChildModelRef") == "openai:a"
+
+    // Every needed field has to have something.
+    let .Some(m) = s.auth_method("bedrock","aws") else { assert false; return }
+    s.act(.Set(.Type { name: "config bedrock aws accessKeyId", value: "AK" }))
+    assert !s.config_ready("bedrock",m)
+    s.act(.Set(.Type { name: "secret config bedrock aws secret", value: "x" }))
+    assert s.config_ready("bedrock",m)
+    s.act(.Set(.Models(.Open("bedrock"))))
+    assert s.pages.text("secret config bedrock aws secret") == ""
+    s.signin_methods(std.json.Value.parse(r#"{"methods":{"bedrock":[{"id":"aws_default","label":"AWS default credentials","type":"api","fields":[{"id":"region","label":"AWS region"}]}]}}"#)?)
+    let .Some(own) = s.auth_method("bedrock","aws_default") else { assert false; return }
+    assert s.config_ready("bedrock",own)
+}

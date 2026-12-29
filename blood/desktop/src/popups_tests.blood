@@ -1,0 +1,6 @@
+namespace desktop
+
+test "menus write the keys the way the system does" {
+    assert chord("⌘⇧V") == if std.os.macos() { "⌘⇧V" } else { "Ctrl+Shift+V" }
+    assert chord(chord("⌥⌘F")) == chord("⌥⌘F") && chord("R") == "R"
+}

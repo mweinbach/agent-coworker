@@ -1,0 +1,21 @@
+namespace desktop
+
+test "a quote is found over line breaks, other quotation marks and other capitals" {
+    let text = "First line.\nThe “total”  cost\nis 5 – 7 dollars."
+    assert find_passage(text,"the \"total\" cost is 5 - 7",0) is .Some((from,to)) && text[from..to] == "The “total”  cost\nis 5 – 7"
+    assert find_passage(text,"line",0) is .Some((6,10))
+    assert find_passage(text,"line",7).is_none()
+    assert find_passage(text,"  ",0).is_none() && find_passage("","a",0).is_none()
+    assert find_passage(text,"dollars. And",0).is_none()
+}
+
+test "a long quote is also looked for by its first line and its first words" {
+    assert quote_parts("  one two ") == ["one two"]
+    assert quote_parts("a b\n\nc") == ["a b\n\nc","a b"]
+    assert quote_parts("1 2 3 4 5 6 7 8 9") == ["1 2 3 4 5 6 7 8 9","1 2 3 4 5 6 7 8"]
+    assert quote_parts(" \n ").is_empty()
+}
+
+test "the signs of Markdown don't count" {
+    assert without_markdown("## The **big** one\n- `a` b") == "The big one\na b"
+}

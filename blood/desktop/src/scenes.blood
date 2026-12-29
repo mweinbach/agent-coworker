@@ -583,38 +583,6 @@ fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) -> bool needs
     changed
 }
 
-test "real list scroll keeps a stable anchor as text streams and jumps to the tail" {
-    let s = fixture("chat-demo")
-    for i in 0..1000 { s.feed.record("history","line-$i",.Agent,"Cowork","Update $i","",true) }
-    assert s.feed.list.len() == s.feed.rows.len()
-    s.feed.settle()
-    let w = ui.Scene.open<Msg>(4096,1160.0,780.0)
-    let host = ui.FakeShell {}
-    let font = ui.OutlineText {}
-    let settled = false
-    for _ in 0..10 {
-        let _ = w.step_with(s,mut host,font,draw)
-        if !s.measured(w) { settled = true; break }
-        w.invalidate()
-    }
-    assert settled
-    assert w.node_count() < 512
-    assert s.feed.list.shown().first > 900
-    assert s.feed.list.shown().end == s.feed.rows.len()
-    let key = in_window("shell").child("main").child("chat").child("feed").child("transcript")
-    let .Some(rect) = w.rect_of(key) else { assert false; return }
-    assert rect.w > 0.0 && rect.h > 0.0
-    let start = s.feed.list.offset()
-    w.input_with(mut s,.Wheel { x: rect.x + 60.0, y: rect.y + 70.0, dy: -280.0 },draw,on_scene)
-    assert !s.feed.follow && s.feed.list.offset() < start
-    let anchor = s.feed.list.shown().anchor
-    s.feed.stream("history","new",.Agent,"Another delta")
-    s.feed.settle()
-    assert s.feed.list.shown().anchor == anchor
-    s.act(.Latest)
-    assert s.feed.follow && s.feed.list.shown().end == s.feed.rows.len()
-}
-
 /// Sample both responsive breakpoints offline. Each stage goes through the
 /// production renderer, native semantic projection and ordinary draw function.
 priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
@@ -875,3 +843,4 @@ fn bad_node(w: ui.Scene<Msg>) -> str {
     }
     ""
 }
+

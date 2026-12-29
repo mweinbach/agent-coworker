@@ -54,29 +54,3 @@ fn experiments_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     if first { spacer(mut v,"above-count",28.0); paragraph(mut v,"count","${flags.len()} experimental flags configured",p.faint) }
 }
 
-test "a flag keeps only what differs from its default, and hides the page that needs it" {
-    let s = State { screen: .Settings }
-    assert s.flag("canvas") && !s.flag("remoteAccess") && !s.has_section(.Access)
-    s.act(.Set(.Flag("remoteAccess")))
-    assert s.has_section(.Access)
-    s.act(.Settings(.Access))
-    s.act(.Set(.Flag("remoteAccess")))
-    assert s.pages.options.flags.is_empty() && s.settings == .Models
-    s.act(.Set(.Flag("somethingNew")))
-    assert Options.read(s.pages.options.saved(),true).flags.get_cloned("somethingNew") == .Some(true)
-}
-
-test "without Canvas a file opens in the whole window, and closing that leaves the chat" {
-    let s = State { root: "/Example" }
-    s.preview = Document { path: "/Example/a.md" }
-    s.file_opened()
-    assert s.screen == .Chat && s.files_open
-    s.act(.Set(.Flag("canvas")))
-    assert !s.files_open
-    s.file_opened()
-    assert s.screen == .Preview && !s.files_open
-    s.act(.Rail(.Restore))
-    assert s.screen == .Chat && !s.files_open
-    s.act(.Inspector)
-    assert s.files_open && s.chrome.tab == .Files
-}

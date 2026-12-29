@@ -1,0 +1,60 @@
+namespace desktop
+
+test "a fact is made once, an edit keeps its id, and a failed save keeps the dialog" {
+    let s = State { link: .Open, root: "/Work" }
+    s.memory_result(Pending { method: "cowork/memory/list" },std.json.Value.parse(r#"{"event":{"type":"memory_list","memories":[
+        {"id":"b","scope":"workspace","content":"two"},{"id":"hot","scope":"workspace","content":"one"},{"id":"a","scope":"user","content":"three"}]}}"#)?)
+    assert s.pages.memory.facts[0].id == "hot" && s.pages.memory.facts[1].id == "a"
+    s.act(.Set(.Memory(.New { file: false })))
+    s.pages.reset_text("memory text"," Ship on Friday ")
+    s.act(.Set(.Memory(.Save)))
+    assert s.effects.is_empty() && s.pages.memory.fault != ""
+    s.act(.Set(.Memory(.Everywhere(true))))
+    s.act(.Set(.Memory(.Save)))
+    let .Some(.Send(made)) = s.effects.get_cloned(0) else { assert false; return }
+    let p = get(std.json.Value.parse(made)?,"params")
+    assert string(p,"scope") == "user" && string(p,"id") == "hot" && string(p,"mode") == "create" && string(p,"content") == "Ship on Friday"
+    s.receive(r#"{"id":"desktop-1","error":{"code":-32000,"message":"The store is busy."}}"#)
+    assert s.pages.ask is .Memory && s.pages.memory.fault.contains("busy") && !s.pages.memory.saving
+    s.act(.Set(.Memory(.Edit { file: false, at: 2 })))
+    s.act(.Set(.Memory(.Save)))
+    let .Some(.Send(changed)) = s.effects.get_cloned(1) else { assert false; return }
+    assert changed.contains(r#""id":"b""#) && changed.contains(r#""mode":"upsert""#)
+}
+
+test "skill improvement follows the server, one skill can run, and a failure stays readable" {
+    let s = State { link: .Open, root: "/Work" }
+    s.act(.Set(.Memory(.RunOne("notes"))))
+    let .Some(.Send(run)) = s.effects.get_cloned(0) else { assert false; return }
+    assert run.contains("cowork/skills/improvement/run") && run.contains(r#""skillName":"notes""#)
+    s.receive(r#"{"method":"cowork/control/event","params":{"type":"skill_improvement_status","busy":true,"blockReason":"Skill improvement is already running.",
+        "pendingJobs":[{"skillName":"notes","usageCount":2,"status":"running","runAt":"2026-11-02T09:30:00Z"}]}}"#)
+    let c = s.pages.memory.skills
+    assert c.loaded && c.busy && c.running() && c.jobs[0].uses == 2
+    s.receive(r#"{"id":"desktop-1","error":{"code":-32000,"message":"The disk is full."}}"#)
+    s.receive(r#"{"method":"cowork/control/event","params":{"type":"skill_improvement_status","busy":false,"pendingJobs":[],
+        "runHistory":[{"skillName":"notes","status":"failed","message":"Failed.","error":"No key.","finishedAt":"2026-11-02T09:31:00Z"}]}}"#)
+    assert s.pages.memory.skills.problem.contains("full") && !s.pages.memory.skills.running() && s.pages.memory.skills.runs[0].words == "No key."
+    s.act(.Set(.Memory(.ReadSkills)))
+    assert s.pages.memory.skills.problem == ""
+}
+
+test "files that chats could not read turn saved memory on, and the server starts again after the change" {
+    let s = State { link: .Open, root: "/Work" }
+    assert s.memory_use() == "auto"
+    s.pages.options.memory = "off"
+    s.act(.Set(.Memory(.Files)))
+    assert s.pages.options.memory == "auto" && s.defaults.restart && !s.reconnect
+    s.defaults_result(Pending { method: FOLDER_SET },.Null)
+    assert s.reconnect && s.setup_models.grants.memory == .Some("auto")
+}
+
+test "a new memory file does not take the place of one with the same name" {
+    let s = State { link: .Open, root: "/Work" }
+    s.pages.memory.files.push(MemoryFile { slug: "tea", name: "Tea", about: "", kind: "user", text: "", updated: "" })
+    s.act(.Set(.Memory(.New { file: true })))
+    s.pages.reset_text("memory name"," tea ")
+    s.pages.reset_text("memory text","New")
+    s.act(.Set(.Memory(.Save)))
+    assert s.effects.is_empty() && s.pages.memory.fault.contains("exists already")
+}

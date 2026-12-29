@@ -226,6 +226,7 @@ describe("docs checker parity", () => {
     expect(manifest.methods.serverRequests).toEqual([
       "item/tool/requestUserInput",
       "item/commandExecution/requestApproval",
+      "cowork/view/show",
     ]);
   });
 

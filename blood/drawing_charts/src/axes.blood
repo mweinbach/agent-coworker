@@ -291,7 +291,7 @@ fn Pen.levels_depth(mut d: Pen, chart: Chart, axis: Axis) -> f64 needs { drawing
     (d.line_height(axis.style) + LABEL_GAP) * chart.category_levels.len().to_f64()
 }
 
-fn Pen.push_titles(mut d: Pen, titles: Vec<AxisTitle>, chart: Chart, plot: Plot, whole: drawing.Rect, room: drawing.Rect, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+fn push_titles(titles: Vec<AxisTitle>, chart: Chart, plot: Plot, whole: drawing.Rect, room: drawing.Rect, area: drawing.Rect, mut out: Vec<drawing.Op>) {
     // Titles on the same side stand next to each other.
     let used = Margins {}
     for t in titles {

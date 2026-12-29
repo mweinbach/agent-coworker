@@ -106,7 +106,6 @@ fn GlyphFiles.read(mut files: GlyphFiles, font: drawing_fonts.Font, glyph: u32) 
     if size > files.room { return .None }
     files.room -= size
     let read = if own is .Some(b) { try read_tree(b) } else { try read_tree(bytes) }
-    if read.is_err() { return .None }
     let .Some(tree) = move read.ok() else { return .None }
     files.takes_color = !tree.has(0, "color")
     if files.takes_color { tree.nodes[0].attrs.push(Attr { name: "color", value: "" }) }

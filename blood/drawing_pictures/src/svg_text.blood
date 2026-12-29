@@ -355,7 +355,6 @@ fn marks_of(style: Style, mut fonts: drawing_text.TextFonts) -> Marks needs { dr
     let em = fonts.book.units_per_em(face)
     let m = Marks { up: lines.ascent, down: lines.descent, small: 0.0, under: -1.0 / 9.0, thick: 1.0 / 12.0, through: 0.0, sub: 0.2, super_: 0.4 }
     m.small = (m.up + m.down) * 0.45
-    m.through = m.small / 2.0
     let none: [u8] = []
     let os2 = fonts.book.font(face).table("OS/2") ?? none
     let post = fonts.book.font(face).table("post") ?? none

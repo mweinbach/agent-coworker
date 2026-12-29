@@ -98,7 +98,7 @@ fn open_tables(move data: Vec<u8>, at: u64, move tables: Vec<Table>, far: Option
     let charmap = if table_of(tables, CMAP) is .Some(c) { read_charmap(data, c) } else { Charmap {} }
     let outlines = read_outlines(data, tables, head)
     let lines = read_lines(data, tables)
-    let pictures = read_picture_table(data, tables, glyphs, far)
+    let pictures = read_picture_table(data, tables, far)
     .Some(Font {
         data, at, tables, units_per_em: em, glyphs, axes, charmap, widths, own_widths, outlines, gvar, width_store, width_map, lines, pictures
     })

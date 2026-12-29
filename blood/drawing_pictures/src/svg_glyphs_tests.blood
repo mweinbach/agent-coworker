@@ -138,7 +138,7 @@ test "fonts with letters of strangers" {
         "", "<", "<g id=\"glyph$a\"/>", "<g id=\"glyph$a\"><text font-family=\"Drawn\" font-size=\"900\">A</text></g>", "<g id=\"glyph$a\"><use xlink:href=\"#glyph$a\"/></g>",
         "<g id=\"glyph$a\"><image width=\"900\" height=\"900\" xlink:href=\"data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' width='900' height='900'>&lt;text font-family='Drawn' font-size='900'>A&lt;/text>&lt;/svg>\"/></g>",
         "<g id=\"glyph$a\"><rect x=\"-1e30\" width=\"1e31\" height=\"1e30\" fill=\"var(--color0,var(--color1,var(\"/></g>", "<g id=\"glyph$a\"><rect $SQUARE fill=\"var(--color99999999999999999999)\"/></g>",
-        "${repeated("<g>", 5000)}<g id=\"glyph$a\"><rect $SQUARE/></g>${repeated("</g>", 5000)}", "<filter id=\"f\"><feTurbulence numOctaves=\"9\" baseFrequency=\".1\"/></filter>${repeated("<g id=\"glyph$a\" filter=\"url(#f)\"><rect $SQUARE/></g>", 50)}",
+        "${std.text.repeat("<g>", 5000)}<g id=\"glyph$a\"><rect $SQUARE/></g>${std.text.repeat("</g>", 5000)}", "<filter id=\"f\"><feTurbulence numOctaves=\"9\" baseFrequency=\".1\"/></filter>${std.text.repeat("<g id=\"glyph$a\" filter=\"url(#f)\"><rect $SQUARE/></g>", 50)}",
     ] { assert text_pixels(drawn_font(inside, false), "AAB", drawing.BLACK)?.width == 200 }
 }
 

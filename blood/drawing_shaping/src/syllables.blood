@@ -17,7 +17,6 @@ priv struct SyllableMachine {
 priv const END_AFTER: u16 = 1
 priv const FOUND_AFTER: u16 = 2
 priv const FOUND_BEFORE: u16 = 3
-priv const FOUND_LAST: u16 = 4
 priv const END_AFTER_AS: u16 = 5
 priv const FOUND_AS: u16 = 6
 

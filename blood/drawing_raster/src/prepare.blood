@@ -79,7 +79,6 @@ fn made_smaller(picture: drawing.Picture, solid: bool, across: u64, down: u64) -
 
 const EVEN_OF_TWO: u64 = 0x00ff_00ff_00ff_00ff
 const TWOS: u64 = 0x0002_0002
-const ONES: u64 = 0x0001_0001
 const EVEN: u64 = 0x00ff_00ff
 
 /// Half as wide and high, each pixel from four. At an odd end, the last row and column count twice.

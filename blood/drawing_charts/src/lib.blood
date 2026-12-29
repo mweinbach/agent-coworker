@@ -46,7 +46,7 @@
 /// - Categories have the names of all their levels.
 /// - Colors of series are those of the chart's own style.
 /// - Long names are turned, shortened or left out, and stay within the chart.
-/// - Formats of numbers show at most 18 decimals, and round halves up as Excel does: 12.5 % is 13 % with `0%`. In Rust it is
+/// - Formats of numbers show at most 12 decimals, and round halves up as Excel does: 12.5 % is 13 % with `0%`. In Rust it is
 ///   12 %. A code that is longer than Excel allows counts as `General`.
 /// - There are limits: 100,000 points of a series that is read from the file, 2,000,000 that a caller puts in, and what a page may cost. A line with more points than its place can show
 ///   has fewer corners, and still its highest and lowest ones.

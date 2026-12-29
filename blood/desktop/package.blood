@@ -41,6 +41,7 @@ Package {
         Dep { name: "sheet_edit" }
         Dep { name: "sheet_formulas" }
         Dep { name: "sheet_macros" }
+        Dep { name: "sheet_pivots" }
         Dep { name: "macro_forms" }
         Dep { name: "vba" }
         Dep { name: "vba_projects" }
@@ -53,6 +54,7 @@ Package {
         Dep { name: "client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.authority", source: .Blood }
         Dep { name: "ui_desktop", allow_ffi: true }
         Dep { name: "markdown" }
         Dep { name: "native_shell", allow_ffi: true }

@@ -254,7 +254,9 @@ describe("main CI workflow", () => {
     expect(steps.join("\n")).toContain(
       "--check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json",
     );
-    expect(steps.join("\n")).toContain("blood build windows_check.main --emit ir");
+    expect(steps.join("\n")).toMatch(
+      /for program in windows_check server desktop cli .*; do\n\s+blood build "\$program\.main" --emit ir/,
+    );
     expect(workflow).not.toContain("pull_request.number != 413");
   });
 

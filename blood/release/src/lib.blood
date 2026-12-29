@@ -1,6 +1,6 @@
 /// Offline desktop release tools. No transport, publishing or subprocesses.
 ///
-/// Build release.main as cowork-release. [[run]] receives the arguments after the program name.
+/// Build release_tool.main as cowork-release. [[run]] receives the arguments after the program name.
 /// The shipping keygen, public-key, pack, manifest and verify CLI forms work. Only public-key and signed
 /// manifest consult COWORK_UPDATER_SIGNING_KEY. Verification takes an independent --public-key.
 /// A fragment comes from scripts/desktop_rune_release_manifest.ts. [[assemble]] signs the pinned

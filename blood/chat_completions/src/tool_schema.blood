@@ -5,24 +5,116 @@ namespace chat_completions
 priv const MAX_SCHEMA_BYTES: u64 = 4_096
 priv const MAX_SCHEMAS_BYTES: u64 = 12_288
 
+/// Compact JSON byte length of `v`, without building the encoded string.
+priv fn json_byte_len(v: std.json.Value) -> u64 {
+    match v {
+        .Null => 4
+        .Bool { value } => if value { 4 } else { 5 }
+        .Number { value } => value.text.len()
+        .Str { value } => std.json.str_encoded_len(value)
+        .List { items } => {
+            let n: u64 = 2
+            let count = items.len()
+            if count > 0 { n += count - 1 }
+            for i in 0..count { n += json_byte_len(items[i]) }
+            n
+        }
+        .Object { keys, values } => {
+            let n: u64 = 2
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            if count > 0 { n += count - 1 }
+            for i in 0..count { n += std.json.str_encoded_len(keys[i]) + 1 + json_byte_len(values[i]) }
+            n
+        }
+    }
+}
+
+/// True when [[plain_schema]] would emit a different tree (`$schema`, tuple `items`, `prefixItems`).
+priv fn needs_plain(schema: std.json.Value) -> bool {
+    match schema {
+        .List { items } => {
+            for i in 0..items.len() { if needs_plain(items[i]) { return true } }
+            false
+        }
+        .Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                if keys[i] is r"$schema" | "additionalItems" | "prefixItems" { return true }
+                if keys[i] == "items" && (values[i].is_array() || values[i].is_bool()) { return true }
+                if needs_plain(values[i]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn any_needs_plain(tools: [inference.ToolDefinition]) -> bool {
+    for t in tools { if needs_plain(t.parameters) { return true } }
+    false
+}
+
+/// True when [[without_limits]] would drop a keyword Fireworks can't compile.
+priv fn needs_limits(schema: std.json.Value) -> bool {
+    match schema {
+        .List { items } => {
+            for i in 0..items.len() { if needs_limits(items[i]) { return true } }
+            false
+        }
+        .Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                match keys[i] {
+                    "maxItems" | "maxLength" | "minItems" | "minLength" | "pattern" | "oneOf" => return true
+                    "properties" if values[i].is_object() => {
+                        let .Object { values: nested, .. } = values[i] else { continue }
+                        for j in 0..nested.len() { if needs_limits(nested[j]) { return true } }
+                    }
+                    _ => if needs_limits(values[i]) { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn kept_tool(t: inference.ToolDefinition, move parameters: std.json.Value) -> inference.ToolDefinition {
+    inference.ToolDefinition { name: t.name.clone(), description: t.description.clone(), parameters }
+}
+
+/// Schema Fireworks will compile, without walking a tree that is already compatible.
+priv fn fireworks_schema(parameters: std.json.Value) -> std.json.Value {
+    let schema = if needs_plain(parameters) { plain_schema(parameters) } else { parameters.clone() }
+    if needs_limits(schema) { without_limits(schema) } else { schema }
+}
+
 /// The tools as `provider` accepts them.
 pub fn accepted_tools(quirks: Quirks, tools: [inference.ToolDefinition]) -> Vec<inference.ToolDefinition> {
     if !quirks.small_schemas {
-        return [inference.ToolDefinition { parameters: plain_schema(t.parameters), ..t.clone() } for t in tools]
+        if !any_needs_plain(tools) { return [t.clone() for t in tools] }
+        return [kept_tool(t, move plain_schema(t.parameters)) for t in tools]
     }
     let any = any_object()
-    let any_len = any.encode().len()
+    let any_len = json_byte_len(any)
     let used: u64 = 0
     let out: Vec<inference.ToolDefinition> = []
     for i in 0..tools.len() {
         // Every tool after this one gets at least room for the schema that allows anything.
         let left = MAX_SCHEMAS_BYTES.saturating_sub(used + (tools.len() - i - 1) * any_len)
         let most = std.num.min(MAX_SCHEMA_BYTES, left)
-        let schema = without_limits(plain_schema(tools[i].parameters))
-        if schema.encode().len() > most { schema = names_only(tools[i].parameters) }
-        if schema.encode().len() > most { schema = any.clone() }
-        used += schema.encode().len()
-        out.push(inference.ToolDefinition { parameters: schema, ..tools[i].clone() })
+        let schema = fireworks_schema(tools[i].parameters)
+        let n = json_byte_len(schema)
+        if n > most {
+            schema = names_only(tools[i].parameters)
+            n = json_byte_len(schema)
+        }
+        if n > most {
+            schema = any.clone()
+            n = any_len
+        }
+        used += n
+        out.push(kept_tool(tools[i], move schema))
     }
     out
 }
@@ -30,6 +122,7 @@ pub fn accepted_tools(quirks: Quirks, tools: [inference.ToolDefinition]) -> Vec<
 /// The schema without `$schema` and with one schema for all items of a list, because few providers know
 /// lists that have a schema for each position.
 pub fn plain_schema(schema: std.json.Value) -> std.json.Value {
+    if !needs_plain(schema) { return schema.clone() }
     if schema.is_array() { return loose.list([plain_schema(x) for x in loose.items_of(schema)]) }
     let .Object { keys, values } = schema else { return schema.clone() }
     let out: Map<str, std.json.Value> = Map.new()
@@ -85,6 +178,7 @@ priv fn one_schema(schemas: Vec<std.json.Value>) -> Option<std.json.Value> {
 /// The schema without what Fireworks can't compile: limits on length, patterns, and `oneOf`, which becomes
 /// `anyOf`.
 fn without_limits(schema: std.json.Value) -> std.json.Value {
+    if !needs_limits(schema) { return schema.clone() }
     if schema.is_array() { return loose.list([without_limits(x) for x in loose.items_of(schema)]) }
     let .Object { keys, values } = schema else { return schema.clone() }
     let out: Map<str, std.json.Value> = Map.new()

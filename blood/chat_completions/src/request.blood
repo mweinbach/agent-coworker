@@ -24,7 +24,7 @@ pub fn body(quirks: Quirks, request: inference.StepRequest, url: str) -> std.jso
 
     let id = quirks.provider
     if !request.tools_are_off() && request.tools.len() > 0 {
-        body.insert("tools", loose.list([tool_json(t) for t in accepted_tools(quirks, request.tools)]))
+        body.insert("tools", loose.list(tool_jsons(quirks, request.tools)))
         if request.option(id, ["toolChoice", "tool_choice"]) is .Some(choice) {
             if request.word(id, ["toolChoice", "tool_choice"]) is .Some(word) { body.insert("tool_choice", loose.text(word)) }
             else if choice.is_object() { body.insert("tool_choice", choice) }
@@ -92,6 +92,12 @@ priv fn tool_json(t: inference.ToolDefinition) -> std.json.Value {
         ("type", loose.text("function")),
         ("function", loose.object([("name", loose.text(t.name)), ("description", loose.text(t.description)), ("parameters", t.parameters.clone())])),
     ])
+}
+
+/// JSON tools for a request. Compatible schemas go on the wire without an intermediate clone.
+priv fn tool_jsons(quirks: Quirks, tools: [inference.ToolDefinition]) -> Vec<std.json.Value> {
+    if !quirks.small_schemas && !any_needs_plain(tools) { return [tool_json(t) for t in tools] }
+    [tool_json(t) for t in accepted_tools(quirks, tools)]
 }
 
 priv fn messages_json(quirks: Quirks, request: inference.StepRequest, url: str) -> Vec<std.json.Value> {

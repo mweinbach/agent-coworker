@@ -1,0 +1,69 @@
+/// Checks that compatible schemas skip a rewrite and that JSON byte counts match compact encode.
+namespace chat_completions
+
+priv fn parse(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn tool(parameters: std.json.Value) -> inference.ToolDefinition {
+    inference.ToolDefinition { name: "read", description: "Read a file.", parameters: parameters.clone() }
+}
+
+test "compact JSON byte length matches encode without building the string" {
+    for text in [
+        "null", "true", "false", "0", "-1.5", "[]", "{}", r#""""#, r#""a""#,
+        r#""quote \" and \\ slash / and \n""#, r#"{"type":"object","properties":{},"additionalProperties":true}"#,
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"p"}},"required":["path"]}"#,
+        r#"[1,{"a":true,"b":[null,"x"]},false]"#,
+    ] {
+        let v = parse(text)?
+        assert json_byte_len(v) == v.encode().len()
+    }
+}
+
+test "compatible object schemas do not need a Draft-07 rewrite" {
+    let schema = parse(r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path"]}"#)?
+    assert !needs_plain(schema)
+    let .Some(quirks) = Quirks.of(.Together) else { assert false; return }
+    let got = accepted_tools(quirks, [tool(schema)])
+    assert got.len() == 1
+    assert loose.same(got[0].parameters, schema)
+    assert got[0].name == "read"
+}
+
+test "prefixItems and $schema still rewrite" {
+    let schema = parse(r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"array","prefixItems":[{"type":"string"},{"type":"string"}]}"#)?
+    assert needs_plain(schema)
+    let .Some(quirks) = Quirks.of(.Together) else { assert false; return }
+    let got = accepted_tools(quirks, [tool(schema)])
+    assert got.len() == 1
+    assert !loose.same(got[0].parameters, schema)
+    assert got[0].parameters.get_view(r"$schema").is_none()
+}
+
+test "a property named pattern is not a Fireworks limit" {
+    let schema = parse(r#"{"type":"object","properties":{"pattern":{"type":"string"}}}"#)?
+    assert !needs_limits(schema)
+    assert needs_limits(parse(r#"{"type":"string","pattern":"^a"}"#)?)
+}
+
+pub fn bench_accepted_plain_tools(mut b: std.perf.Bencher) -> u64 {
+    let schema = parse(r#"{"type":"object","properties":{"filePath":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["filePath"]}"#) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let tools = [tool(schema), tool(schema), tool(schema), tool(schema), tool(schema)]
+    let .Some(quirks) = Quirks.of(.Together) else { return 0 }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(accepted_tools(quirks, tools).len()) }
+    acc
+}
+
+pub fn bench_json_byte_len(mut b: std.perf.Bencher) -> u64 {
+    let schema = parse(r#"{"type":"object","properties":{"filePath":{"type":"string","description":"Path to read."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["filePath"],"additionalProperties":false}"#) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(json_byte_len(schema)) }
+    acc
+}
+
+pub fn bench_json_encode_len(mut b: std.perf.Bencher) -> u64 {
+    let schema = parse(r#"{"type":"object","properties":{"filePath":{"type":"string","description":"Path to read."},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["filePath"],"additionalProperties":false}"#) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(schema.encode().len()) }
+    acc
+}

@@ -24,6 +24,11 @@ must_be() {
   [ "$(sha "$1")" = "$2" ] || { echo "$1 isn't the file that we expect" >&2; exit 1; }
 }
 
+stamp="src/.noto_sans.blood.sha256"
+if [ "${COWORK_EMBED_FORCE:-0}" != "1" ] && [ -f src/noto_sans.blood ] && [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$crate_sha" ]; then
+  exit 0
+fi
+
 fonts=
 for dir in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$crate"/assets; do
   if [ -e "$dir/NotoSans-Regular.ttf" ]; then fonts=$dir; fi
@@ -46,8 +51,13 @@ fi
     file=$fonts/NotoSans-$file.ttf
     must_be "$file" "$want"
     printf '\nconst NOTO_%s_BYTES: [u8; %d] = b"' "$name" "$(wc -c <"$file")"
-    od -An -v -tx1 <"$file" | tr -cd '0-9a-f' | sed 's/../\\x&/g'
+    LC_ALL=C od -An -v -tx1 <"$file" | LC_ALL=C tr -cd '0-9a-f' | LC_ALL=C sed 's/../\\x&/g'
     printf '"\nconst NOTO_%s: Vec<u8> = NOTO_%s_BYTES.to_vec()\n' "$name" "$name"
   done
 } >src/noto_sans.blood.tmp
-mv src/noto_sans.blood.tmp src/noto_sans.blood
+if cmp -s src/noto_sans.blood.tmp src/noto_sans.blood 2>/dev/null; then
+  rm -f src/noto_sans.blood.tmp
+else
+  mv src/noto_sans.blood.tmp src/noto_sans.blood
+fi
+printf '%s\n' "$crate_sha" >"$stamp"

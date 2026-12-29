@@ -44,23 +44,13 @@ const PIECES: [str; 32] = [
     "-",
 ]
 
-fn hex_text(bytes: [u8]) -> str {
-    let digits = "0123456789abcdef"
-    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
-    for i in 0..bytes.len {
-        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
-        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
-    }
-    out.to_str() catch { std.Malformed { .. } => "?" }
-}
-
 fn part_shown(name: str, bytes: [u8]) -> str {
     if name.ends_with(".xml") || name.ends_with(".rels") { return std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "no text" } }
-    hex_text(bytes)
+    office_fixtures.hex_text(bytes)
 }
 
 /// Long texts are kept as their SHA-256.
-fn kept(text: str) -> str { if text.len() > 1500 { "${text.len()} bytes, ${hex_text(std.crypto.sha256(std.bytes.of_str(text)))}" } else { text.clone() } }
+fn kept(text: str) -> str { if text.len() > 1500 { "${text.len()} bytes, ${office_fixtures.hex_text(std.crypto.sha256(std.bytes.of_str(text)))}" } else { text.clone() } }
 
 fn field(v: std.json.Value, name: str) -> std.json.Value { try { v.get(name)? } catch { NotFound => std.json.Value.Null } }
 
@@ -221,7 +211,7 @@ fn compare_damaged(first: u64) -> str needs { std.sys.Fs } fails { std.sys.IoErr
             // The damage makes one long name of several fonts, which Word doesn't take.
             // `charsets`: Rust keeps control bytes before a Symbol glyph; `notes` 19/26: Rust treats stray `\ftnalt` outside a note as an endnote.
             if (name == "styles" && seed == 15) || (name == "textutil_html" && seed == 2) || name == "charsets" || (name == "notes" && (seed == 19 || seed == 26)) { continue }
-            let made = hex_text(std.crypto.sha256(std.bytes.of_str(everything(name, damaged(whole, seed)))))
+            let made = office_fixtures.hex_text(std.crypto.sha256(std.bytes.of_str(everything(name, damaged(whole, seed)))))
             if !made.starts_with(wanted[seed]) { wrong.push("$name-$seed") }
             checked += 1
         }

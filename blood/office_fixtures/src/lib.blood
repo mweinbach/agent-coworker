@@ -49,3 +49,47 @@ fn around(text: str, at: u64) -> str {
     let part: str = text[from..to].clone()
     part.replace("\n", "\\n").clone()
 }
+
+/// Lowercase hexadecimal text of bytes.
+pub fn hex_text(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len * 2)
+    for i in 0..data.len {
+        out.push_byte(digits.byte((data[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((data[i] & 15).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+/// The font "Drawn", whose letters are red squares with a blue circle, as SVG.
+pub fn drawn_letters() -> std.BTreeMap<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    files.insert("drawn.ttf", bytes("interop/drawing_text/drawn.ttf")?)
+    files
+}
+
+/// How many pixels in RGBA bytes are red and how many are blue.
+pub fn red_and_blue(rgba: [u8], width: u64, height: u64) -> (u64, u64) {
+    let (red, blue) = (0u64, 0u64)
+    for i in 0..width * height {
+        let (r, g, b) = (rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2])
+        if r > 230 && g < 30 && b < 30 { red += 1 }
+        if b > 230 && g < 30 && r < 30 { blue += 1 }
+    }
+    (red, blue)
+}
+
+/// Whether a PDF has a font whose letters are drawn, which its packed objects say.
+pub fn has_drawn_font(pdf: [u8]) -> bool {
+    let (start, word) = (b"stream\n", b"/Type3")
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(pdf, from, pdf.len, start) + start.len
+        if at + 2 >= pdf.len { return false }
+        from = at
+        // A stream of zlib starts with two bytes of its own.
+        if pdf[at] != 0x78 { continue }
+        let found = try std.compress.deflate.inflate_consumed(pdf[at + 2..pdf.len], std.compress.deflate.Options {}, std.compress.deflate.WINDOW)
+        if found is .Ok(one) { if std.bytes.find(one.bytes, 0, one.bytes.len(), word) < one.bytes.len() { return true } }
+    }
+}

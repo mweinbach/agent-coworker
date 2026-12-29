@@ -1,28 +1,18 @@
 /// Compares with the decks that Rust makes, see `crates/cowork-office/src/blood_interop/slide_older.rs`.
 namespace slide_older
 
-fn hex_text(bytes: [u8]) -> str {
-    let digits = "0123456789abcdef"
-    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
-    for i in 0..bytes.len {
-        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
-        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
-    }
-    out.to_str() catch { std.Malformed { .. } => "?" }
-}
-
 /// A part as text. Pictures that were made anew are compared by their pixels, as programs pack them in their own ways.
 fn part_shown(name: str, bytes: Vec<u8>) -> str {
     if name.ends_with(".png") {
-        let picture = drawing_raster.decode(bytes) catch { drawing_raster.Error { .. } => return hex_text(bytes) }
-        return "${picture.width} by ${picture.height}: ${hex_text(picture.rgba)}"
+        let picture = drawing_raster.decode(bytes) catch { drawing_raster.Error { .. } => return office_fixtures.hex_text(bytes) }
+        return "${picture.width} by ${picture.height}: ${office_fixtures.hex_text(picture.rgba)}"
     }
     if name.ends_with(".xml") || name.ends_with(".rels") { return std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "no text" } }
-    hex_text(bytes)
+    office_fixtures.hex_text(bytes)
 }
 
 /// Long parts are kept as their SHA-256.
-fn kept(text: str) -> str { if text.len() > 1500 { "${text.len()} bytes, ${hex_text(std.crypto.sha256(std.bytes.of_str(text)))}" } else { text.clone() } }
+fn kept(text: str) -> str { if text.len() > 1500 { "${text.len()} bytes, ${office_fixtures.hex_text(std.crypto.sha256(std.bytes.of_str(text)))}" } else { text.clone() } }
 
 /// Parts that differ on purpose, see the list of the package. The macros have the same content in another order, and PICT is
 /// only drawn when there is something that draws it.

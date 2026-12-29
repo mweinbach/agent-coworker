@@ -63,15 +63,7 @@ fn zipped(parts: std.BTreeMap<str, str>, picture: [u8]) -> Vec<u8> {
 
 fn picture() -> Vec<u8> needs { std.sys.Fs } { office_fixtures.bytes("interop/doc_odt/a.png") catch { std.sys.IoError { .. } => [] } }
 
-fn hex_text(bytes: [u8]) -> str {
-    let digits = "0123456789abcdef"
-    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
-    for i in 0..bytes.len {
-        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
-        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
-    }
-    out.to_str() catch { std.Malformed { .. } => "?" }
-}
+fn hex_text(bytes: [u8]) -> str { office_fixtures.hex_text(bytes) }
 
 /// The new document part by part, and what is said about it.
 struct Made { parts: std.BTreeMap<str, str>, notes: Vec<str> }
@@ -85,7 +77,7 @@ fn made_of(given: [u8]) -> Made fails { doc_files.Error } {
     let parts: std.BTreeMap<str, str> = std.BTreeMap.new()
     for name in archive.names() {
         let content = archive.read(name) catch { office_files.Error { message, .. } => fail doc_files.Error { message } }
-        let text = std.text.from_utf8_slice(content) catch { std.Malformed { .. } => hex_text(content) }
+        let text = std.text.from_utf8_slice(content) catch { std.Malformed { .. } => office_fixtures.hex_text(content) }
         parts.insert(name.clone(), text)
     }
     Made { parts: move parts, notes }
@@ -216,7 +208,7 @@ test "damaged documents become those of Rust" {
         for i in 0..given.len() {
             for seed in 0..COPIES {
                 let made = all_of(given[i].name, zipped(damaged_copy(given[i], seed), shape))
-                let sum = hex_text(std.crypto.sha256(std.bytes.of_str(made)))
+                let sum = office_fixtures.hex_text(std.crypto.sha256(std.bytes.of_str(made)))
                 if sum[..32] != wanted[i * COPIES + seed] && !is_other_on_purpose(given[i].name, seed) { wrong.push("${given[i].name} $seed") }
             }
         }

@@ -27,80 +27,37 @@ pub struct Line {
 
 pub fn Line.solid(color: drawing.Color, width: f64) -> Line { Line { paint: Paint.Solid(color), width } }
 
-/// A line can be this wide, in points.
-const MAX_LINE_WIDTH: f64 = 1584.0
-/// More dashes in a pattern are left out.
-const MAX_DASHES: u64 = 16
-
 /// Adds what an `ln` says to what is known already.
 pub fn Line.apply(mut l: Line, r: Reading, mut notes: Remarks, ln: Element, placeholder: Option<drawing.Color>) {
-    if ln.attr("w") is .Some(w) { l.width = std.f64.clamp(points_of(w), 0.0, MAX_LINE_WIDTH) }
     if Paint.child(r, mut notes, ln, placeholder) is .Some(paint) { l.paint = paint.clone() }
-    if ln.attr("cap") is .Some(cap) { l.cap = if cap == "rnd" { .Round } else if cap == "sq" { .Square } else { .Butt } }
-    let next = ln.first()
-    while next is .Some(e) {
-        l.apply_part(e)
-        next = e.next()
+    let chart_line = drawing_charts.Line {
+        width: l.width, dash: std.mem.take(mut l.dash), cap: l.cap, join: l.join,
+        head: to_chart_head(l.head), tail: to_chart_head(l.tail),
     }
+    chart_line.apply_shape(chart_element(ln))
+    l.width = chart_line.width
+    l.cap = chart_line.cap
+    l.join = chart_line.join
+    l.head = from_chart_head(chart_line.head)
+    l.tail = from_chart_head(chart_line.tail)
+    l.dash = chart_line.dash
 }
 
-fn Line.apply_part(mut l: Line, e: Element) {
-    let kind = e.local()
-    if kind == "round" { l.join = .Round }
-    else if kind == "bevel" { l.join = .Bevel }
-    else if kind == "miter" { l.join = .Miter }
-    else if kind == "prstDash" { l.dash = preset_dash(e.attr("val") ?? "solid") }
-    else if kind == "custDash" {
-        l.dash = []
-        for dash in e.all("ds") {
-            if l.dash.len() >= 2 * MAX_DASHES { break }
-            l.dash.push(share_in(dash, "d", 1.0))
-            l.dash.push(share_in(dash, "sp", 1.0))
-        }
-    }
-    else if kind == "headEnd" { l.head = read_head(e) }
-    else if kind == "tailEnd" { l.tail = read_head(e) }
+priv fn to_chart_head(head: Option<Head>) -> Option<drawing_charts.Head> {
+    let .Some(own) = head else { return .None }
+    .Some(drawing_charts.Head { kind: own.kind.clone(), width: own.width, length: own.length })
 }
 
-fn preset_dash(name: str) -> Vec<f64> {
-    match name {
-        "dot" => [1.0, 3.0]
-        "sysDot" => [1.0, 1.0]
-        "dash" => [4.0, 3.0]
-        "sysDash" => [3.0, 1.0]
-        "lgDash" => [8.0, 3.0]
-        "dashDot" => [4.0, 3.0, 1.0, 3.0]
-        "sysDashDot" => [3.0, 1.0, 1.0, 1.0]
-        "lgDashDot" => [8.0, 3.0, 1.0, 3.0]
-        "lgDashDotDot" => [8.0, 3.0, 1.0, 3.0, 1.0, 3.0]
-        "sysDashDotDot" => [3.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-        _ => []
-    }
+priv fn from_chart_head(head: Option<drawing_charts.Head>) -> Option<Head> {
+    let .Some(own) = head else { return .None }
+    .Some(Head { kind: own.kind.clone(), width: own.width, length: own.length })
 }
-
-fn read_head(e: Element) -> Option<Head> {
-    let kind = e.attr("type") ?? "none"
-    if kind == "none" { return .None }
-    .Some(Head { kind, width: head_size(e.attr("w") ?? ""), length: head_size(e.attr("len") ?? "") })
-}
-
-fn head_size(name: str) -> f64 { if name == "sm" { 2.0 } else if name == "lg" { 5.0 } else { 3.0 } }
 
 pub fn Line.is_visible(l: Line) -> bool { l.paint.is_visible() }
 
 /// How to draw the line in a color, which is [[Paint.color]] of its paint or that of its picture. The dashes are in points.
 pub fn Line.stroke(l: Line, color: drawing.Color) -> drawing.Stroke {
-    // PowerPoint draws a line without width as thin as the screen allows.
-    let width = std.f64.max(l.width, 0.25)
-    // Round ends grow each dash by the width of the line.
-    let is_grown = l.cap == .Round
-    let dash: Vec<f64> = []
-    for i in 0..l.dash.len() {
-        let d = l.dash[i]
-        if is_grown { d = if i % 2 == 0 { std.f64.max(d - 1.0, 0.01) } else { d + 1.0 } }
-        dash.push(std.f64.max(d * width, 0.01))
-    }
-    drawing.Stroke { color, width, dash, cap: l.cap, join: l.join }
+    drawing_charts.Line { width: l.width, dash: l.dash.clone(), cap: l.cap, join: l.join }.stroke(color)
 }
 
 /// A shadow or a glow behind a shape.

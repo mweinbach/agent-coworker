@@ -96,3 +96,5 @@ pub fn Element.is_on(e: Element, tag: str) -> bool {
 
 /// All text in this element.
 pub fn Element.text(e: Element) -> str { e.tree.all_text(e.id) }
+
+priv fn chart_element(e: Element) -> drawing_charts.Element { drawing_charts.Element { tree: e.tree, id: e.id } }

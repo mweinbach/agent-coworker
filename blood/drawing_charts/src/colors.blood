@@ -5,7 +5,7 @@ pub const COLOR_SLOTS: [str; 12] = [
     "dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink",
 ]
 
-const DEFAULT_COLORS: [drawing.Color; 12] = [
+pub const DEFAULT_COLORS: [drawing.Color; 12] = [
     drawing.Color { r: 0, g: 0, b: 0 },
     drawing.Color { r: 255, g: 255, b: 255 },
     drawing.Color { r: 0x44, g: 0x54, b: 0x6a },
@@ -25,7 +25,7 @@ const DEFAULT_COLORS: [drawing.Color; 12] = [
 pub struct Hsl { pub h: f64, pub s: f64, pub l: f64 }
 
 /// Colors that do not depend on a theme.
-fn fixed_color(e: Element) -> Option<drawing.Color> {
+pub fn fixed_color(e: Element) -> Option<drawing.Color> {
     let kind = e.local()
     if kind == "srgbClr" { return drawing.Color.from_hex(e.attr("val")?) }
     if kind == "sysClr" {

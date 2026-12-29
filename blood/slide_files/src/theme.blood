@@ -21,7 +21,7 @@ pub struct Theme {
 /// What a deck without a theme has.
 pub fn Theme.plain() -> Theme {
     let colors: Vec<drawing.Color> = []
-    for color in DEFAULT_COLORS { colors.push(color) }
+    for color in drawing_charts.DEFAULT_COLORS { colors.push(color) }
     Theme { colors, major: Fonts { latin: "Calibri" }, minor: Fonts { latin: "Calibri" } }
 }
 
@@ -34,7 +34,7 @@ pub fn Theme.read(root: Element) -> Theme {
         for i in 0..COLOR_SLOTS.len() {
             let .Some(slot) = scheme.child(COLOR_SLOTS[i]) else { continue }
             let .Some(value) = slot.first() else { continue }
-            if fixed_color(value) is .Some(color) { theme.colors[i] = color }
+            if drawing_charts.fixed_color(chart_element(value)) is .Some(color) { theme.colors[i] = color }
         }
     }
     if base.path(["fontScheme", "majorFont"]) is .Some(set) { read_fonts(set, mut theme.major) }
@@ -123,18 +123,10 @@ pub fn Scheme.accent(s: Scheme, index: u64) -> drawing.Color { s.named("accent${
 
 /// The color in an element such as `solidFill`. `placeholder` stands in for `phClr`, the color that a shape gives to a style.
 pub fn Scheme.child_color(s: Scheme, parent: Element, placeholder: Option<drawing.Color>) -> Option<drawing.Color> {
-    let next = parent.first()
-    while next is .Some(e) {
-        if s.color(e, placeholder) is .Some(color) { return .Some(color) }
-        next = e.next()
-    }
-    .None
+    drawing_charts.child_color_with(chart_element(parent), placeholder) { name => s.named(name) }
 }
 
 /// The color that an element such as `srgbClr` or `schemeClr` says, with all its changes.
 pub fn Scheme.color(s: Scheme, e: Element, placeholder: Option<drawing.Color>) -> Option<drawing.Color> {
-    if !e.is("schemeClr") { return .Some(adjust(fixed_color(e)?, e)) }
-    let name = e.attr("val")?
-    let base = if name == "phClr" { placeholder ?? drawing.BLACK } else { s.named(name)? }
-    .Some(adjust(base, e))
+    drawing_charts.read_color_with(chart_element(e), placeholder) { name => s.named(name) }
 }

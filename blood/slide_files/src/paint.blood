@@ -128,21 +128,12 @@ pub fn Paint.read(r: Reading, mut notes: Remarks, e: Element, placeholder: Optio
     .None
 }
 
-const MAX_STOPS: u64 = 512
-
 fn read_gradient(scheme: Scheme, e: Element, placeholder: Option<drawing.Color>) -> Option<Paint> {
     let stops: Vec<drawing.GradientStop> = []
-    let seen: u64 = 0
-    let next = e.child("gsLst")?.first()
-    while next is .Some(gs) {
-        if gs.is("gs") {
-            if seen >= MAX_STOPS { break }
-            seen += 1
-            let offset = percent_of(gs.attr("pos") ?? "")
-            let color = scheme.child_color(gs, placeholder)
-            if offset is .Some(at) { if color is .Some(c) { stops.push(drawing.GradientStop { offset: std.f64.clamp(at, 0.0, 1.0), color: c }) } }
+    for (offset, gs) in drawing_charts.gradient_stops(chart_element(e))? {
+        if scheme.child_color(Element { tree: gs.tree, id: gs.id }, placeholder) is .Some(color) {
+            stops.push(drawing.GradientStop { offset, color })
         }
-        next = gs.next()
     }
     stops.sort_by { a, b => order_of(a.offset, b.offset) }
     if stops.is_empty() { return .Some(Paint.None) }
@@ -151,12 +142,11 @@ fn read_gradient(scheme: Scheme, e: Element, placeholder: Option<drawing.Color>)
 }
 
 fn read_focus(e: Element) -> Focus {
-    if e.child("path") is .Some(path) {
-        let to = inset_rect(path.child("fillToRect"))
-        return if path.attr_is("path", "circle") { .Circle(to) } else { .Box(to) }
+    match drawing_charts.read_focus(chart_element(e)) {
+        .Linear(f) => .Linear(LinearFocus { angle: f.angle, is_scaled: f.is_scaled })
+        .Circle(to) => .Circle(to)
+        .Box(to) => .Box(to)
     }
-    let .Some(line) = e.child("lin") else { return .Linear(LinearFocus { angle: 0.0, is_scaled: false }) }
-    .Linear(LinearFocus { angle: (line.number("ang") ?? 0.0) / 60000.0, is_scaled: line.flag("scaled") ?? false })
 }
 
 fn read_picture(r: Reading, mut notes: Remarks, e: Element) -> Option<Paint> {
@@ -253,25 +243,18 @@ pub fn Paint.is_visible(p: Paint) -> bool {
 
 /// The paint for a part of a shape that is lighter or darker than the rest.
 pub fn Paint.shaded(p: Paint, shade: Shade) -> Paint {
+    let own_shade = to_chart_shade(shade)
     match p {
-        .Solid(color) => .Solid(shade_color(color, shade))
+        .Solid(color) => .Solid(drawing_charts.shade_color(color, own_shade))
         .Gradient(g) => {
             let stops: Vec<drawing.GradientStop> = []
-            for stop in g.stops { stops.push(drawing.GradientStop { offset: stop.offset, color: shade_color(stop.color, shade) }) }
+            for stop in g.stops { stops.push(drawing.GradientStop { offset: stop.offset, color: drawing_charts.shade_color(stop.color, own_shade) }) }
             .Gradient(Gradient { stops, focus: g.focus })
         }
         _ => p.clone()
     }
 }
 
-fn shade_color(c: drawing.Color, shade: Shade) -> drawing.Color {
-    let (target, amount) = match shade {
-        .Lighten => (drawing.WHITE, 0.4f64)
-        .LightenLess => (drawing.WHITE, 0.2f64)
-        .Darken => (drawing.BLACK, 0.4f64)
-        .DarkenLess => (drawing.BLACK, 0.2f64)
-        _ => return c
-    }
-    let mixed = mix(c, target, amount)
-    drawing.Color { r: mixed.r, g: mixed.g, b: mixed.b, a: c.a }
+priv fn to_chart_shade(shade: Shade) -> drawing_charts.Shade {
+    match shade { .Normal => .Normal, .None => .None, .Lighten => .Lighten, .LightenLess => .LightenLess, .Darken => .Darken, .DarkenLess => .DarkenLess }
 }

@@ -34,8 +34,13 @@ const MAX_DASHES: u64 = 16
 
 /// Adds what an `ln` says to what is known already.
 pub fn Line.apply(mut l: Line, scheme: Scheme, mut found: Findings, ln: Element, placeholder: Option<drawing.Color>) {
-    if ln.attr("w") is .Some(w) { l.width = std.f64.clamp(points_of(w), 0.0, MAX_LINE_WIDTH) }
     if Paint.child(scheme, mut found, ln, placeholder) is .Some(paint) { l.paint = paint.clone() }
+    l.apply_shape(ln)
+}
+
+/// Applies the width, cap, join, dashes and arrowheads of an `ln` element, leaving its paint unchanged.
+pub fn Line.apply_shape(mut l: Line, ln: Element) {
+    if ln.attr("w") is .Some(w) { l.width = std.f64.clamp(points_of(w), 0.0, MAX_LINE_WIDTH) }
     if ln.attr("cap") is .Some(cap) { l.cap = if cap == "rnd" { .Round } else if cap == "sq" { .Square } else { .Butt } }
     let next = ln.first()
     while next is .Some(e) {

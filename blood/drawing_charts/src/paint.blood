@@ -134,19 +134,28 @@ pub fn Paint.read(scheme: Scheme, mut found: Findings, e: Element, placeholder: 
 
 const MAX_STOPS: u64 = 512
 
-fn read_gradient(scheme: Scheme, e: Element, placeholder: Option<drawing.Color>) -> Option<Paint> {
-    let stops: Vec<drawing.GradientStop> = []
+/// The `(offset, element)` stops in a `gradFill`'s `gsLst`, up to `MAX_STOPS`.
+pub fn gradient_stops(e: Element) -> Option<Vec<(f64, Element)>> {
+    let out: Vec<(f64, Element)> = []
     let seen: u64 = 0
     let next = e.child("gsLst")?.first()
     while next is .Some(gs) {
         if gs.is("gs") {
             if seen >= MAX_STOPS { break }
             seen += 1
-            let offset = percent_of(gs.attr("pos") ?? "")
-            let color = scheme.child_color(gs, placeholder)
-            if offset is .Some(at) { if color is .Some(c) { stops.push(drawing.GradientStop { offset: std.f64.clamp(at, 0.0, 1.0), color: c }) } }
+            if percent_of(gs.attr("pos") ?? "") is .Some(at) {
+                out.push((std.f64.clamp(at, 0.0, 1.0), gs))
+            }
         }
         next = gs.next()
+    }
+    .Some(out)
+}
+
+fn read_gradient(scheme: Scheme, e: Element, placeholder: Option<drawing.Color>) -> Option<Paint> {
+    let stops: Vec<drawing.GradientStop> = []
+    for (offset, gs) in gradient_stops(e)? {
+        if scheme.child_color(gs, placeholder) is .Some(color) { stops.push(drawing.GradientStop { offset, color }) }
     }
     stops.sort_by { a, b => order_of(a.offset, b.offset) }
     if stops.is_empty() { return .Some(Paint.None) }
@@ -154,7 +163,7 @@ fn read_gradient(scheme: Scheme, e: Element, placeholder: Option<drawing.Color>)
     .Some(Paint.Gradient(Gradient { stops, focus: read_focus(e) }))
 }
 
-fn read_focus(e: Element) -> Focus {
+pub fn read_focus(e: Element) -> Focus {
     if e.child("path") is .Some(path) {
         let to = inset_rect(path.child("fillToRect"))
         return if path.attr_is("path", "circle") { .Circle(to) } else { .Box(to) }
@@ -237,7 +246,7 @@ pub fn Paint.shaded(p: Paint, shade: Shade) -> Paint {
     }
 }
 
-fn shade_color(c: drawing.Color, shade: Shade) -> drawing.Color {
+pub fn shade_color(c: drawing.Color, shade: Shade) -> drawing.Color {
     let (target, amount) = match shade {
         .Lighten => (drawing.WHITE, 0.4f64)
         .LightenLess => (drawing.WHITE, 0.2f64)

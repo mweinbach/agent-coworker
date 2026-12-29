@@ -51,7 +51,7 @@ priv fn shown_path(ctx: tool_core.Context, path: str) -> str needs { std.sys.Fs 
     let root = config.canonicalize(ctx.cwd)
     if !config.is_inside(root,real) { fail tool_core.error("The app only opens files of this project. '$path' is outside of it.") }
     if root == ctx.cwd { return real }
-    host_path.join(ctx.cwd,std.path.relative(root,real))
+    host_path.join(ctx.cwd,host_path.relative(root,real))
 }
 
 fn show_file(ctx: tool_core.Context, args: std.json.Value) -> tool_core.Output

@@ -145,7 +145,8 @@ come back.
 
 The chat knows which file is open beside it, where you are in the file and what you
 selected, so "make this shorter" is enough. The message box shows what it knows,
-and its x leaves that file out. The app saves your changes to the file before the
+and its x keeps your place and selection to yourself: the assistant then only
+hears that the file is open and that you dismissed it. The app saves your changes to the file before the
 message goes out. If the chat is busy, the message joins the running turn.
 
 ## Defaults for new chats

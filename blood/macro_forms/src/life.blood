@@ -61,7 +61,12 @@ priv fn take_cell<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba
     let cell = HasForms.source_value(mut m, ask, source)?
     let value = vba.plain(mut m, ask, cell)?
     // A cell with something that the control cannot show leaves the control as it is.
-    let _kept = try edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<bool, vba.Fault> => try put_value(mut p, h, value) }
+    edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<(), vba.Fault> =>
+        match try put_value(mut p, h, value) {
+            .Ok(_) => .Ok(())
+            .Err(fault) => if fault.kind == .Limit { .Err(fault) } else { .Ok(()) }
+        }
+    }?
 }
 
 /// Chooses the row with the value that a list has from its designer.

@@ -241,3 +241,19 @@ test "a person can work in a form for long" {
     assert shown.lines() == "after"
     assert shown.person.number == 3_001
 }
+
+test "take_cell reports count_part memory failures" {
+    let box = control("Box", .ComboBox(vba_projects.List { column_count: 2, bound_column: 1, text_column: 2 }), 0)
+    box.row_source = "Data!H2:I2"
+    box.control_source = "Data!A1"
+    let sources: Vec<vba.Source> = [vba.Source { name: "Entry", kind: .Form, text: "", is_predeclared: true }]
+    let m = new_table(form([box]), sources)
+    m.app.cells.insert(place_of("H2") ?? 0, .Text("k"))
+    m.app.cells.insert(place_of("I2") ?? 0, .Text(std.text.repeat("x", 20_000)))
+    assert (try load_new(mut m, { (r: vba.Request) -> vba.Reply => match r { .IsStopped => .Bool(false), .Elapsed => .Count(0), _ => .Done } }, "Entry", vba.NONE, false)).is_ok()
+    m.app.cells.insert(place_of("A1") ?? 0, .Text("k"))
+    let room = vba.MAX_MEMORY - m.heap.memory() - 10_000
+    assert (try m.heap.keep(room)).is_ok()
+    let done = try take_cell(mut m, { (r: vba.Request) -> vba.Reply => match r { .IsStopped => .Bool(false), .Elapsed => .Count(0), _ => .Done } }, 0, 0)
+    assert (if done is .Err(fault) { fault.kind == .Limit } else { false })
+}

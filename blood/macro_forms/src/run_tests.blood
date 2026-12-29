@@ -398,3 +398,32 @@ test "long texts of a form count steps" {
     assert long.failure() == ""
     assert long.machine.steps - short.machine.steps > 100_000
 }
+
+test "jagged rows read and write past ten columns" {
+    let code = "Sub Main()
+    Dim a(0 To 0, 0 To 11)
+    a(0, 11) = \"far\"
+    Entry.One.List = a
+    Entry.One.AddItem \"short\"
+    Debug.Print IsNull(Entry.One.List(1, 11))
+    Entry.One.List(1, 11) = \"ok\"
+    Debug.Print Entry.One.List(1, 11)
+    On Error Resume Next
+    x = Entry.One.List(1, 12)
+    Debug.Print Err.Number
+End Sub"
+    assert run_with(form([list_box("One", 0)]), "", code, []).words() == "True ok 381"
+}
+
+test "only a MultiPage exposes its own pages as members" {
+    let frame = control("Box", .Frame(vba_projects.Surface {}), 1)
+    frame.children = [text_box("C", 0)]
+    let code = "Sub Main()
+    Debug.Print Entry.Pages.First.Name
+    On Error Resume Next
+    Err.Clear: x = Entry.Box.C: Debug.Print Err.Number
+    Err.Clear: x = Entry.Box.Box: Debug.Print Err.Number
+    Err.Clear: x = Entry.Pages.OnFirst: Debug.Print Err.Number
+End Sub"
+    assert run_with(form([page_box(), frame]), "", code, []).words() == "First 438 438 438"
+}

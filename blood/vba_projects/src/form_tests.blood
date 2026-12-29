@@ -544,6 +544,14 @@ test "names of fonts are in the encoding of the project" {
     assert form.look.font.name.starts_with(read.look.font.name)
 }
 
+test "an empty font name stays empty" {
+    let label = Control.new("Label1", .Label)
+    label.look.font.name = ""
+    assert round_trip(form_with([label]))?.controls[0].look.font.name == ""
+    let usual = Control.new("Label2", .Label)
+    assert round_trip(form_with([usual]))?.controls[0].look.font.name == Font {}.name
+}
+
 test "damaged and cut projects with forms never trap" {
     let good = sample_project_with_forms(entry_module()[..], [full_form()])?
     let dice = Dice { seed: 7 }

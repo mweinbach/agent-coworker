@@ -80,12 +80,16 @@ priv fn clear_rows(mut rows: Rows, mut h: vba.Heap) {
     rows.version += 1
 }
 
-priv fn get_cell(rows: Rows, row: i32, column: i32) -> vba.Value fails { vba.Fault } {
+priv fn get_cell(rows: Rows, mut h: vba.Heap, row: i32, column: i32) -> vba.Value fails { vba.Fault } {
     if row < 0 || row.to_u64() >= rows.cells.len() { fail no_row() }
     if column < 0 { fail vba.Fault.new(381) }
     let cells = rows.cells[row.to_u64()]
-    if column.to_u64() < cells.len() { return cells[column.to_u64()] }
-    if column.to_u64() >= ADDED_COLUMNS { fail no_column() }
+    let c = column.to_u64()
+    if c < cells.len() { return cells[c] }
+    if c >= ADDED_COLUMNS {
+        h.charge(rows.cells.len() / 16)?
+        if c >= width_of(rows) { fail no_column() }
+    }
     .Null
 }
 
@@ -146,6 +150,7 @@ priv fn rows_of(mut h: vba.Heap, array: u32, is_turned: bool) -> Vec<Vec<vba.Val
     let out: Vec<Vec<vba.Value>> = []
     match own.dimensions.len() {
         1 => {
+            if own.items.len() > MAX_ROWS { fail vba.Fault.new(7) }
             h.check(own.items.len() * (ROW_BYTES + CELL_BYTES))?
             for v in own.items { out.push([v]) }
         }

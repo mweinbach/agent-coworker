@@ -234,8 +234,16 @@ test "names that are doubled in a project" {
 
 test "text of all modules together has a limit" {
     let big = std.text.repeat("' ${std.text.repeat("x", 1000)}\n", 9000)
-    let one = sample_project([("A", .Standard, big.clone())])?
+    let one = sample_project([("A", .Standard, "' mark\n$big")])?
     assert modules_in(one)?[0].source.len() > 9000000
+    let edited = changed(one.clone(), [
+        .Replace { module: "A", find: "' mark", replace: "' step1" },
+        .Replace { module: "A", find: "' step1", replace: "' step2" },
+        change_rename("A", "B"),
+    ])?
+    let after = modules_in(edited)?
+    assert after.len() == 1 && after[0].name == "B" && after[0].source.starts_with("' step2\n")
+    assert error_of(try { change_code(one, [change_set("A", "' changed\n$big"), change_add("B", .Standard, big.clone())], .None)? }).contains("too long")
     assert error_of(try { parse_project(sample_project([("A", .Standard, big.clone()), ("B", .Standard, big)])?)? }) == TOO_LARGE
 }
 

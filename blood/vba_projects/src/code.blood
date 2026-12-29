@@ -88,8 +88,12 @@ pub fn change_code(move project: Vec<u8>, changes: [CodeChange], password: Optio
 struct Coder {
     parts: Parts,
     is_changed: bool = false,
-    /// How much text all modules together may still have.
-    left: u64 = MAX_SOURCE_BYTES,
+    /// How much text unpacking existing modules may still give.
+    read_left: u64 = MAX_SOURCE_BYTES,
+    /// How much text written modules may still add, beyond what they replaced.
+    write_left: u64 = MAX_SOURCE_BYTES,
+    /// Unpacked sizes of streams already written by this coder, by stream key.
+    written: std.BTreeMap<str, u64>,
 }
 
 /// Takes the compiled code away from every module, so that only text is left.
@@ -110,7 +114,7 @@ fn Coder.new(move parts: Parts) -> Coder fails { Error } {
         parts.storage.set(path, text)
     }
     parts.dir.forget_offsets()
-    Coder { parts }
+    Coder { parts, written: std.BTreeMap.new() }
 }
 
 fn Coder.write(mut coder: Coder) -> Vec<u8> fails { Error } {
@@ -181,8 +185,11 @@ fn Coder.store(mut coder: Coder, path: str, source: str) fails { Error } {
         coder.check_line(at, line)?
     }
     let bytes = coder.parts.dir.encode(source) catch { code_pages.Lost { .. } => fail error("The macros would be too long.") }
-    if bytes.len() > coder.left { fail error("The macros would be too long.") }
-    coder.left -= bytes.len()
+    let key = key_of_path(path)
+    let previous = coder.written.get_cloned(key) ?? 0
+    if bytes.len() > coder.write_left + previous { fail error("The macros would be too long.") }
+    coder.write_left = coder.write_left + previous - bytes.len()
+    coder.written.insert(key, bytes.len())
     coder.parts.storage.set(path, pack(bytes))
     coder.is_changed = true
 }
@@ -195,22 +202,34 @@ fn text_to_compare(source: str) -> str {
     text[..end].clone()
 }
 
-fn Coder.source(mut coder: Coder, entry: Entry) -> str fails { Error } { coder.parts.source(entry, mut coder.left)? }
+fn Coder.source(mut coder: Coder, entry: Entry) -> str fails { Error } {
+    let key = key_of_path(module_path(entry.stream)?)
+    if coder.written.contains(key) {
+        let left = MAX_SOURCE_BYTES
+        return coder.parts.source(entry, mut left)?
+    }
+    coder.parts.source(entry, mut coder.read_left)?
+}
 
 fn Coder.set(mut coder: Coder, module: str, code: str) fails { Error } {
     let entry = coder.find(module)?.entry
     let old = coder.source(entry)?
+    coder.set_with(entry, old, code)?
+}
+
+fn Coder.set_with(mut coder: Coder, entry: Entry, old: str, code: str) fails { Error } {
     if text_to_compare(old) == text_to_compare(code) { return }
     coder.store(module_path(entry.stream)?, merge_code(old, code))?
 }
 
 fn Coder.replace(mut coder: Coder, module: str, find: str, with: str) fails { Error } {
     let entry = coder.find(module)?.entry
-    let code = shown_text(coder.source(entry)?)
+    let old = coder.source(entry)?
+    let code = shown_text(old)
     let wanted = find.replace("\r\n", "\n")
     let count = if wanted == "" { 0 } else { std.text.count(code, wanted) }
     if count != 1 { fail error("The text to replace is in “${entry.name}” $count times. It has to be there exactly once.") }
-    coder.set(module, code.replace(wanted, with))?
+    coder.set_with(entry, old, code.replace(wanted, with))?
 }
 
 fn Coder.add(mut coder: Coder, name: str, kind: ModuleKind, code: str) fails { Error } {
@@ -241,8 +260,10 @@ fn Coder.rename(mut coder: Coder, module: str, name: str) fails { Error } {
     let stream = coder.free_stream(own, entry.stream)
     coder.parts.dir.rename(found.at, own, stream)?
     coder.parts.list.rename(entry.name, coder.parts.dir.encode_name(own)?)
+    let old_path = module_path(entry.stream)?
     let path = module_path(stream)?
-    coder.parts.storage.rename(module_path(entry.stream)?, path)
+    coder.parts.storage.rename(old_path, path)
+    if coder.written.remove(key_of_path(old_path)) is .Some(size) { coder.written.insert(key_of_path(path), size) }
     coder.store(path, renamed_text(source, own))?
 }
 
@@ -255,7 +276,9 @@ fn Coder.remove(mut coder: Coder, module: str) fails { Error } {
     }
     coder.parts.dir.remove(found.at)?
     coder.parts.list.remove(entry.name)
-    coder.parts.storage.remove(module_path(entry.stream)?)
+    let path = module_path(entry.stream)?
+    coder.parts.storage.remove(path)
+    if coder.written.remove(key_of_path(path)) is .Some(size) { coder.write_left += size }
     // The design of a form is a storage of its own. A name that leads elsewhere isn't followed.
     if kind == .Form && !is_bad_name(entry.name) && !is_same_name(entry.name, "VBA") { coder.parts.storage.remove(entry.name) }
     coder.is_changed = true

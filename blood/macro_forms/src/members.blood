@@ -259,7 +259,9 @@ priv fn control_call<A: vba.Application + HasForms>(
             // `Frame1.Label1` is not a member, but `MultiPage1.Page1` is one.
             let s = form_at(m, slot)
             let .Some(inside) = named(s, name) else { fail vba.Fault.new(438) }
-            if !chain(s, .Some(inside)).contains(at) { fail vba.Fault.new(438) }
+            if class != .MultiPage || s.parts[inside.to_u64()].class != .Page || s.parts[inside.to_u64()].parent != .Some(at) {
+                fail vba.Fault.new(438)
+            }
             return control_piece(mut m, slot, inside)?
         }
     }
@@ -321,11 +323,21 @@ priv fn list_member<A: vba.Application + HasForms>(
         return read_part(mut m, slot, at) { (p: Part, mut h: vba.Heap) -> Result<vba.Value, vba.Fault> => try all_rows(p.rows, mut h, is_turned) }?
     }
     let a = vba.to_long(m.heap, first)?
-    if !is_turned { return get_cell(part_at(m, slot, at).rows, a, if second is .Missing { 0 } else { vba.to_long(m.heap, second)? })? }
-    if !(second is .Missing) { return get_cell(part_at(m, slot, at).rows, vba.to_long(m.heap, second)?, a)? }
-    // Without a row it is the chosen one.
-    let .Some(row) = part_at(m, slot, at).row else { return .Null }
-    get_cell(part_at(m, slot, at).rows, row.to_i32(), a)?
+    let row: i32 = 0
+    let col: i32 = 0
+    if !is_turned {
+        row = a
+        col = if second is .Missing { 0 } else { vba.to_long(m.heap, second)? }
+    } else if !(second is .Missing) {
+        row = vba.to_long(m.heap, second)?
+        col = a
+    } else {
+        // Without a row it is the chosen one.
+        let .Some(chosen) = part_at(m, slot, at).row else { return .Null }
+        row = chosen.to_i32()
+        col = a
+    }
+    read_part(mut m, slot, at) { (p: Part, mut h: vba.Heap) -> Result<vba.Value, vba.Fault> => try get_cell(p.rows, mut h, row, col) }?
 }
 
 /// The number of a row that a macro gives, from 0 on.

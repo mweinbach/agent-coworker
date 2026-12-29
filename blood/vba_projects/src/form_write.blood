@@ -147,7 +147,9 @@ fn push_text_font(mut out: Vec<u8>, control: Control) fails { Error } {
     let name = if control.look.font.name == usual.name { "" } else { control.look.font.name.clone() }
     let fields = Fields {}
     // A name that is empty is another name too, and it has no letters.
-    if control.look.font.name != usual.name { fields.length(0, name) }
+    if control.look.font.name != usual.name {
+        if name.is_empty() { fields.put_long(0, 0) } else { fields.length(0, name) }
+    }
     fields.long(1, font_flags(control.look.font) | if control.look.font.is_bold() { 1 } else { 0 }, 0)
     fields.long(2, (control.look.font.size * 20.0).round().to_f64().to_u32_sat(), 160)
     fields.byte(4, control.look.font.char_set.to_i32(), usual.char_set.to_i32())

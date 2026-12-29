@@ -111,7 +111,8 @@ test "signatures are found among the properties" {
     for at in 0..properties.len() / 4 {
         let bad = properties.clone()
         bad.put_u32_le(at * 4, 0xffffffff)
-        assert !(at == 11 && signature_size(bad) is .Some(_))
+        let found = signature_size(bad)
+        assert !(at == 11 && found is .Some(_))
     }
 }
 

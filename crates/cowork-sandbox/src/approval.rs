@@ -231,24 +231,314 @@ const POWERSHELL_SAFE_PREFIXES: &[&str] = &[
 ///
 /// Callers should evaluate dangerous patterns against BOTH the raw command and this normalized
 /// representation so normalization can only strengthen detection, never weaken it.
-pub fn normalize_shell_command_for_classification(command: &str, platform: &str) -> String {
-    let posix_escapes = platform != "win32";
-    let segments = split_shell_segments(command, posix_escapes);
+/// A single shell command segment after quote/escape unwrapping, leading wrapper stripping
+/// (`env`, `command`, `exec`, ...), executable basename extraction, and `git` global-option
+/// normalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedShellSegment {
+    pub separator: &'static str,
+    pub words: Vec<String>,
+}
+
+struct PendingHeredoc {
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
+}
+
+fn parse_heredoc_spec(chars: &[char], after_op: usize) -> Option<(PendingHeredoc, usize)> {
+    let mut i = after_op;
+    let strip_tabs = if i < chars.len() && chars[i] == '-' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+        i += 1;
+    }
+    let start = i;
+    let mut delim = String::new();
+    let mut quoted = false;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                    i += 1;
+                } else if q == '"' && ch == '\\' && i + 1 < chars.len() {
+                    delim.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    delim.push(ch);
+                    i += 1;
+                }
+            }
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quoted = true;
+                    quote = Some(ch);
+                    i += 1;
+                } else if ch == '\\' && i + 1 < chars.len() && chars[i + 1] != '\n' {
+                    quoted = true;
+                    delim.push(chars[i + 1]);
+                    i += 2;
+                } else if ch.is_whitespace()
+                    || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+                {
+                    break;
+                } else {
+                    delim.push(ch);
+                    i += 1;
+                }
+            }
+        }
+    }
+    if i == start || quote.is_some() || delim.is_empty() {
+        return None;
+    }
+    Some((
+        PendingHeredoc {
+            delimiter: delim,
+            strip_tabs,
+            quoted,
+        },
+        i,
+    ))
+}
+
+fn extract_heredoc_substitutions(body: &[String]) -> String {
+    let joined = body.join("\n");
+    let chars: Vec<char> = joined.chars().collect();
+    let len = chars.len();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < len {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
+            let start = i + 2;
+            let mut j = start;
+            let mut depth = 1usize;
+            while j < len && depth > 0 {
+                if chars[j] == '\\' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '(' {
+                    depth += 1;
+                } else if chars[j] == ')' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            let end = if depth == 0 { j - 1 } else { j };
+            let inner: String = chars[start..end].iter().collect();
+            out.push_str(&inner);
+            out.push('\n');
+            i = j;
+            continue;
+        }
+        if ch == '`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < len && chars[j] != '`' {
+                if chars[j] == '\\' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                j += 1;
+            }
+            let inner: String = chars[start..j].iter().collect();
+            out.push_str(&inner);
+            out.push('\n');
+            i = (j + 1).min(len);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn line_invokes_shell_interpreter(line: &str) -> bool {
+    for (_, words) in split_shell_segments(line, true) {
+        let normalized = normalize_segment_words(words, true);
+        let Some(first) = normalized.first() else {
+            continue;
+        };
+        let lower = first.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash" | "csh" | "tcsh"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Removes POSIX heredoc bodies that are passed as stdin data rather than executed as shell
+/// commands, so literal text (such as Python `anchor="rm"` inside `python3 - <<'EOF'`) does not
+/// trip command-approval regexes.
+///
+/// Unquoted heredocs still have any `$(...)` or backtick command substitutions extracted and kept
+/// so `cat <<EOF` containing `$(rm -rf /)` stays visible. Unterminated heredocs are preserved as
+/// written (fail-closed). On Windows this returns the command unchanged.
+pub fn strip_inert_shell_heredocs(command: &str, platform: &str) -> String {
+    if platform == "win32" || !command.contains("<<") {
+        return command.to_owned();
+    }
+    let lines: Vec<&str> = command.split('\n').collect();
     let mut out = String::with_capacity(command.len());
-    for (sep, words) in segments {
-        if !sep.is_empty() {
+    let mut quote: Option<char> = None;
+    let mut line_idx = 0usize;
+    let mut pending: std::collections::VecDeque<PendingHeredoc> = std::collections::VecDeque::new();
+
+    while line_idx < lines.len() {
+        let line = lines[line_idx];
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0usize;
+        let mut at_word_start = true;
+        while i < chars.len() {
+            let ch = chars[i];
+            match quote {
+                Some('\'') => {
+                    if ch == '\'' {
+                        quote = None;
+                    }
+                    at_word_start = false;
+                    i += 1;
+                }
+                Some('"') => {
+                    if ch == '"' {
+                        quote = None;
+                        i += 1;
+                    } else if ch == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    at_word_start = false;
+                }
+                Some(_) => unreachable!(),
+                None => {
+                    if ch == '\\' && i + 1 < chars.len() {
+                        at_word_start = false;
+                        i += 2;
+                    } else if ch == '\'' || ch == '"' {
+                        quote = Some(ch);
+                        at_word_start = false;
+                        i += 1;
+                    } else if ch == '#' && at_word_start {
+                        break;
+                    } else if ch == '<'
+                        && i + 1 < chars.len()
+                        && chars[i + 1] == '<'
+                        && chars.get(i + 2) != Some(&'<')
+                    {
+                        if let Some((spec, next_i)) = parse_heredoc_spec(&chars, i + 2) {
+                            pending.push_back(spec);
+                            i = next_i;
+                        } else {
+                            i += 2;
+                        }
+                        at_word_start = false;
+                    } else {
+                        at_word_start =
+                            ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '`');
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        let keep_shell_heredoc = !pending.is_empty() && line_invokes_shell_interpreter(line);
+
+        out.push_str(line);
+        let has_newline = line_idx + 1 < lines.len();
+        if has_newline {
+            out.push('\n');
+        }
+        line_idx += 1;
+
+        while has_newline && let Some(spec) = pending.pop_front() {
+            let mut body_lines: Vec<String> = Vec::new();
+            let mut scan = line_idx;
+            let mut found = false;
+            while scan < lines.len() {
+                let raw = lines[scan].strip_suffix('\r').unwrap_or(lines[scan]);
+                let candidate = if spec.strip_tabs {
+                    raw.trim_start_matches('\t')
+                } else {
+                    raw
+                };
+                if candidate == spec.delimiter {
+                    found = true;
+                    break;
+                }
+                body_lines.push(lines[scan].to_owned());
+                scan += 1;
+            }
+            if !found {
+                // Unterminated heredoc: fail closed by keeping the remainder unchanged.
+                for (offset, rem) in lines[line_idx..].iter().enumerate() {
+                    if offset > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(rem);
+                }
+                return out;
+            }
+            if keep_shell_heredoc {
+                for body_line in &body_lines {
+                    out.push_str(body_line);
+                    out.push('\n');
+                }
+            } else if !spec.quoted && !body_lines.is_empty() {
+                out.push_str(&extract_heredoc_substitutions(&body_lines));
+            }
+            line_idx = scan + 1;
+        }
+    }
+
+    out
+}
+
+pub fn split_normalized_shell_segments(
+    command: &str,
+    platform: &str,
+) -> Vec<NormalizedShellSegment> {
+    let posix_escapes = platform != "win32";
+    let stripped = strip_inert_shell_heredocs(command, platform);
+    split_shell_segments(&stripped, posix_escapes)
+        .into_iter()
+        .map(|(separator, words)| NormalizedShellSegment {
+            separator,
+            words: normalize_segment_words(words, posix_escapes),
+        })
+        .collect()
+}
+
+pub fn normalize_shell_command_for_classification(command: &str, platform: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    for seg in split_normalized_shell_segments(command, platform) {
+        if !seg.separator.is_empty() {
             if !out.is_empty() && !out.ends_with(' ') {
                 out.push(' ');
             }
-            out.push_str(sep);
+            out.push_str(seg.separator);
             out.push(' ');
         }
-        let normalized_words = normalize_segment_words(words, posix_escapes);
-        if !normalized_words.is_empty() {
+        if !seg.words.is_empty() {
             if !out.is_empty() && !out.ends_with(' ') {
                 out.push(' ');
             }
-            out.push_str(&normalized_words.join(" "));
+            out.push_str(&seg.words.join(" "));
         }
     }
     out
@@ -789,10 +1079,11 @@ pub fn classify_command_detailed(
 ) -> CommandApprovalClassification {
     let platform = platform_override.unwrap_or(host_platform());
     let trimmed = command.trim();
+    let stripped = strip_inert_shell_heredocs(trimmed, platform);
     let normalized = normalize_shell_command_for_classification(trimmed, platform);
 
     for pat in posix_dangerous_patterns() {
-        if pat.regex.is_match(trimmed) || pat.regex.is_match(&normalized) {
+        if pat.regex.is_match(&stripped) || pat.regex.is_match(&normalized) {
             return CommandApprovalClassification {
                 risk_level: CommandRiskLevel::Dangerous,
                 reason_code: if reason == Some("sandbox_denied") {
@@ -925,5 +1216,35 @@ mod tests {
                 "expected Safe for {cmd:?}, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn heredoc_bodies_are_stripped_unless_unquoted_subst_or_shell() {
+        let py = "python3 - <<'EOF'\ntxt(anchor=\"rm\")\n# rm -rf /\nEOF";
+        let stripped = strip_inert_shell_heredocs(py, "macos");
+        assert!(!stripped.contains("anchor"), "{stripped:?}");
+        assert!(!stripped.contains("rm -rf"), "{stripped:?}");
+        assert_eq!(
+            classify_command_detailed(py, None, Some("macos")).risk_level,
+            CommandRiskLevel::Review
+        );
+
+        let unquoted = "cat <<EOF\nhello rm -rf /\n$(rm -rf /)\nEOF";
+        assert_eq!(
+            classify_command_detailed(unquoted, None, Some("linux")).risk_level,
+            CommandRiskLevel::Dangerous
+        );
+
+        let shell_doc = "bash <<'EOF'\nrm -rf /\nEOF";
+        assert_eq!(
+            classify_command_detailed(shell_doc, None, Some("linux")).risk_level,
+            CommandRiskLevel::Dangerous
+        );
+
+        let unterminated = "python3 - <<'EOF'\nrm -rf /\n";
+        assert_eq!(
+            classify_command_detailed(unterminated, None, Some("linux")).risk_level,
+            CommandRiskLevel::Dangerous
+        );
     }
 }

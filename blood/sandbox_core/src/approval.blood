@@ -86,10 +86,11 @@ pub fn classify(command: str, reason: Option<str>, os: std.os.Os) -> Classified 
 
 /// Looks at the command as written and in its plain form, which can only find more.
 priv fn dangerous_pattern(text: str, os: std.os.Os) -> Option<str> {
-    let plain = plain_command(text, os)
-    for p in DANGEROUS { if matches(p, text, plain) { return .Some(p.label.clone()) } }
+    let stripped = strip_inert_heredocs(text, os)
+    let plain = plain_command(stripped, os)
+    for p in DANGEROUS { if matches(p, stripped, plain) { return .Some(p.label.clone()) } }
     if !(os is .Windows) { return .None }
-    for p in DANGEROUS_ON_WINDOWS { if matches(p, text, plain) { return .Some(p.label.clone()) } }
+    for p in DANGEROUS_ON_WINDOWS { if matches(p, stripped, plain) { return .Some(p.label.clone()) } }
     .None
 }
 
@@ -98,11 +99,21 @@ priv fn matches(p: Pattern, text: str, plain: str) -> bool {
     regex.is_match(m, text) || regex.is_match(m, plain)
 }
 
+/// Normalized command segments (`words` per simple command), with inert heredoc bodies stripped.
+pub fn plain_segments(command: str, os: std.os.Os) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for s in split_command(strip_inert_heredocs(command, os), os) {
+        let words = plain_words(s.words, os)
+        if !words.is_empty() { out.push(words) }
+    }
+    out
+}
+
 /// `command` without what hides the words that matter: quotes, assignments in front, `env` and the like, folders of
 /// programs, and Git's options before its subcommand. What `$(...)` runs becomes a command of its own.
 pub fn plain_command(command: str, os: std.os.Os) -> str {
     let out = ""
-    for s in split_command(command, os) {
+    for s in split_command(strip_inert_heredocs(command, os), os) {
         if s.after != "" {
             if out != "" { out.push(" ") }
             out.push(s.after)

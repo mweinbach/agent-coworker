@@ -132,7 +132,12 @@ priv fn answer(stdout: str, stderr: str, code: i32) -> tool_core.Output {
 
 priv fn output(done: sandbox.Outcome, secs: u64) -> tool_core.Output {
     let (code, stderr): (i32, str) = match done.trouble {
-        .Some(.TimedOut) => (124, "Command timed out after ${secs}s. The child process was terminated.")
+        .Some(.TimedOut) => {
+            let notice = "Command timed out after ${secs}s. The child process was terminated."
+            let trimmed = done.stderr.trim()
+            let msg = if trimmed.is_empty() || trimmed == "Command timed out" { notice } else if done.stderr.ends_with("\n") { done.stderr.concat(notice) } else { "${done.stderr}\n${notice}" }
+            (124, msg)
+        }
         .Some(.Stopped) => (130, if done.stderr.is_empty() { "Command aborted." } else { done.stderr.clone() })
         _ => (done.exit_code, done.stderr.clone())
     }

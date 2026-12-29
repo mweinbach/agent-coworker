@@ -44,7 +44,8 @@ use serde::{Deserialize, Serialize};
 
 pub use approval::{
     CommandApprovalClassification, CommandApprovalReasonCode, CommandRiskLevel,
-    classify_command_detailed, normalize_shell_command_for_classification,
+    NormalizedShellSegment, classify_command_detailed, normalize_shell_command_for_classification,
+    split_normalized_shell_segments, strip_inert_shell_heredocs,
 };
 pub use bwrap::{BwrapBuildOptions, build_bwrap_command, resolve_sandbox_exec_binary};
 pub use cli::{

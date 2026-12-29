@@ -1,20 +1,21 @@
 /// The review table shared with the old desktop app. Like Rust, it only adds prompts to the sandbox's dangerous patterns.
 namespace shell_tools
 
-priv const REVIEW: [str; 14] = [
-    r"\bgit\s+reset\s+--hard\b", r"\bgit\s+clean\b", r"\bgit\s+push\b",
+priv const STRUCTURAL: [str; 3] = [
     r"\b(curl|wget|iwr|invoke-webrequest|invoke-restmethod|irm)\b[\s\S]*\|\s*(sudo\s+)?((ba|z|c|k|tc|da)?sh|fish|python\d?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b",
     r"\b(iex|invoke-expression)\s*\(\s*(iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget)\b",
-    r"\bdd\b[\s\S]*\bof=", r"\bfind\b[\s\S]*\s-delete\b", r"\bshred\b", r"\bmkfs(\.\w+)?\b",
-    r">\s*/dev/(sd|nvme|disk|hd|mapper)", r"\bnpm\s+publish\b", r"\brm\b",
-    r"\b(cat|less|more|tail|head)\s+(/etc/shadow|[^;&|]*\.ssh/)", r"\bch(mod|own)\s+-[^\s]*R|\btruncate\b",
+    r">\s*/dev/(sd|nvme|disk|hd|mapper)",
 ]
 
-priv const POWERSHELL: [str; 8] = [
-    r"\b(remove-item|rm|ri|del|erase|rd|rmdir)\b", r"\bformat-volume\b", r"\bclear-disk\b", r"\bremove-partition\b",
-    r"\b(stop-computer|restart-computer)\b", r"\bclear-content\b", r"\bset-executionpolicy\b",
-    r"\b(get-content|gc|type|cat)\b[^\n|;&]*[\\/]\.ssh[\\/]",
+priv const SIMPLE_REVIEW: [str; 3] = ["rm", "shred", "truncate"]
+priv const WRAPPED: [str; 4] = ["sudo", "doas", "time", "timeout"]
+priv const POSIX_SHELLS: [str; 9] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"]
+priv const READERS: [str; 5] = ["cat", "less", "more", "tail", "head"]
+priv const PS_REVIEW: [str; 13] = [
+    "remove-item", "ri", "del", "erase", "rd", "rmdir", "format-volume", "clear-disk",
+    "remove-partition", "stop-computer", "restart-computer", "clear-content", "set-executionpolicy",
 ]
+priv const PS_READERS: [str; 4] = ["get-content", "gc", "type", "cat"]
 
 priv fn matches(patterns: [str], text: str, plain: str) -> bool {
     for p in patterns {
@@ -24,13 +25,133 @@ priv fn matches(patterns: [str], text: str, plain: str) -> bool {
     false
 }
 
-/// The plain form also catches quoted names, wrappers and options before Git's subcommand.
-pub fn matches_ts_approval_patterns(command: str, os: std.os.Os) -> bool {
-    let text = command.trim()
-    if text == "" { return false }
-    let plain = sandbox_core.plain_command(text, os)
-    matches(REVIEW, text, plain) || (os is .Windows && matches(POWERSHELL, text, plain))
+priv fn in_list(needle: str, items: [str]) -> bool {
+    for x in items { if x == needle { return true } }
+    false
 }
+
+priv fn base_lower(word: str) -> str {
+    let from: u64 = 0
+    for i in 0..word.len() { if word.byte(i) == '/' || word.byte(i) == '\\' { from = i + 1 } }
+    let low = std.text.ascii_lower_str(word[from..].clone())
+    if low.ends_with(".exe") { low[0..(low.len() - 4)].clone() } else { low }
+}
+
+priv fn slice_from(words: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < words.len() { out.push(words[i].clone()); i += 1 }
+    out
+}
+
+priv fn segment_matches(words: Vec<str>, os: std.os.Os, depth: u64) -> bool {
+    if words.is_empty() || depth >= 4 { return false }
+    let cmd = base_lower(words[0])
+    if in_list(cmd, WRAPPED) {
+        let i: u64 = 1
+        while i < words.len() && words[i].starts_with("-") {
+            let f = words[i]
+            i += 1
+            if f == "--" { break }
+            let takes = (cmd == "sudo" && in_list(f, ["-u", "-g", "-h", "-p", "-C", "-D", "-T", "-U"]))
+                || (cmd == "doas" && (f == "-u" || f == "-C"))
+                || (cmd == "timeout" && in_list(f, ["-k", "-s", "--kill-after", "--signal"]))
+            if takes && i < words.len() { i += 1 }
+        }
+        if cmd == "timeout" && i < words.len() { i += 1 }
+        return segment_matches(slice_from(words, i), os, depth + 1)
+    }
+    if cmd == "xargs" {
+        let i: u64 = 1
+        while i < words.len() && words[i].starts_with("-") {
+            let f = words[i]
+            i += 1
+            if f == "--" { break }
+            if in_list(f, ["-I", "-J", "-L", "-n", "-P", "-s", "-d", "-a"]) && i < words.len() { i += 1 }
+        }
+        return segment_matches(slice_from(words, i), os, depth + 1)
+    }
+    if cmd == "eval" && words.len() > 1 { return check_depth(std.text.join(slice_from(words, 1), " "), os, depth + 1) }
+    if in_list(cmd, POSIX_SHELLS) {
+        let i: u64 = 1
+        while i < words.len() {
+            let a = words[i]
+            if a == "--" || !a.starts_with("-") { break }
+            if !a.starts_with("--") && a.contains("c") {
+                return i + 1 < words.len() && check_depth(words[i + 1], os, depth + 1)
+            }
+            i += 1
+        }
+        return false
+    }
+    if cmd == "pwsh" || cmd == "powershell" {
+        let i: u64 = 1
+        while i < words.len() {
+            let a = std.text.ascii_lower_str(words[i])
+            if a == "-c" || a == "-command" || a == "/c" {
+                return i + 1 < words.len() && check_depth(words[i + 1], os, depth + 1)
+            }
+            i += 1
+        }
+        return false
+    }
+    if in_list(cmd, SIMPLE_REVIEW) || cmd == "mkfs" || cmd.starts_with("mkfs.") { return true }
+    if cmd == "git" && words.len() > 1 {
+        let sub = std.text.ascii_lower_str(words[1])
+        if sub == "clean" || sub == "push" { return true }
+        if sub == "reset" {
+            for a in slice_from(words, 2) { if std.text.ascii_lower_str(a) == "--hard" { return true } }
+        }
+    }
+    if cmd == "npm" && words.len() > 1 && std.text.ascii_lower_str(words[1]) == "publish" { return true }
+    if cmd == "dd" {
+        for a in slice_from(words, 1) { if std.text.ascii_lower_str(a).starts_with("of=") { return true } }
+    }
+    if cmd == "find" {
+        let i: u64 = 1
+        while i < words.len() {
+            let a = words[i]
+            if a == "-delete" { return true }
+            if in_list(a, ["-exec", "-execdir", "-ok", "-okdir"]) && segment_matches(slice_from(words, i + 1), os, depth + 1) { return true }
+            i += 1
+        }
+    }
+    if cmd == "chmod" || cmd == "chown" {
+        for a in slice_from(words, 1) {
+            if std.text.ascii_lower_str(a) == "--recursive" || (a.starts_with("-") && !a.starts_with("--") && (a.contains("R") || a.contains("r"))) { return true }
+        }
+    }
+    if in_list(cmd, READERS) {
+        for a in slice_from(words, 1) {
+            let low = std.text.ascii_lower_str(a)
+            if low == "/etc/shadow" || low.contains(".ssh/") { return true }
+        }
+    }
+    if !(os is .Windows) { return false }
+    if in_list(cmd, PS_REVIEW) { return true }
+    if in_list(cmd, PS_READERS) {
+        for a in slice_from(words, 1) {
+            let low = std.text.ascii_lower_str(a)
+            if low.contains(r"\.ssh\") || low.contains("/.ssh/") { return true }
+        }
+    }
+    false
+}
+
+priv fn check_depth(command: str, os: std.os.Os, depth: u64) -> bool {
+    let text = command.trim()
+    if text == "" || depth >= 4 { return false }
+    let stripped = sandbox_core.strip_inert_heredocs(text, os)
+    let plain = sandbox_core.plain_command(stripped, os)
+    if matches(STRUCTURAL, stripped, plain) { return true }
+    for seg in sandbox_core.plain_segments(stripped, os) {
+        if segment_matches(seg, os, depth) { return true }
+    }
+    false
+}
+
+/// Command-name rules run only in command position on normalized segments, with inert heredoc bodies stripped.
+pub fn matches_ts_approval_patterns(command: str, os: std.os.Os) -> bool { check_depth(command, os, 0) }
 
 fn review(command: str, os: std.os.Os) -> Option<sandbox_core.Classified> {
     let found = sandbox_core.classify(command, .None, os)

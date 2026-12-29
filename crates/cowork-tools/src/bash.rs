@@ -10,7 +10,8 @@ use cowork_env::{
 use cowork_sandbox::{
     CommandRiskLevel, SandboxCommand, SandboxDenialCategory, SandboxErrorCode,
     SandboxExecutionRequest, SandboxPolicy, SandboxRunner, SandboxType, classify_command_detailed,
-    host_platform, normalize_shell_command_for_classification,
+    host_platform, normalize_shell_command_for_classification, split_normalized_shell_segments,
+    strip_inert_shell_heredocs,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -294,12 +295,20 @@ impl BuiltinTool for BashTool {
         }
 
         let (exit_code, mut stderr) = match run_res.error_code {
-            Some(SandboxErrorCode::Timeout) => (
-                124,
-                format!(
+            Some(SandboxErrorCode::Timeout) => {
+                let notice = format!(
                     "Command timed out after {timeout_secs}s. The child process was terminated."
-                ),
-            ),
+                );
+                let trimmed = run_res.stderr.trim();
+                let stderr = if trimmed.is_empty() || trimmed == "Command timed out" {
+                    notice
+                } else if run_res.stderr.ends_with('\n') {
+                    format!("{}{notice}", run_res.stderr)
+                } else {
+                    format!("{}\n{notice}", run_res.stderr)
+                };
+                (124, stderr)
+            }
             Some(SandboxErrorCode::AbortErr) => (
                 130,
                 if run_res.stderr.is_empty() {
@@ -338,57 +347,226 @@ fn take_lock_error(slot: &Mutex<Option<ToolError>>) -> Option<ToolError> {
 /// auto-approve: its shared `dangerous` + `review` tables, plus the PowerShell tables on win32.
 /// Everything else was auto-approved (the OS sandbox is the confinement boundary), so this
 /// keeps prompt parity without prompting for routine commands like `ls` or `cargo test`.
-/// Lookahead-based TS patterns are widened to lookahead-free forms (a false prompt is cheap).
+///
+/// Command-name rules (`rm`, `truncate`, `git push`, etc.) are checked strictly in command
+/// position on normalized segments (with inert POSIX heredoc bodies stripped), so literal data
+/// like Pillow's `anchor="rm"` inside `python3 - <<'EOF'` or `echo "rm"` does not prompt.
+/// Cross-segment pipe/redirect rules still inspect the heredoc-stripped and normalized text, and
+/// nested shell invocations (`sh -c`, `eval`, `xargs`, `sudo`, `doas`, `time`) are inspected too.
 pub fn matches_ts_approval_patterns(command: &str, platform: &str) -> bool {
-    static SHARED_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static POWERSHELL_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    matches_ts_approval_patterns_depth(command, platform, 0)
+}
+
+fn matches_ts_approval_patterns_depth(command: &str, platform: &str, depth: u8) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    static STRUCTURAL_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let normalized = normalize_shell_command_for_classification(trimmed, platform);
-    let shared = SHARED_RE.get_or_init(|| {
+    let stripped = strip_inert_shell_heredocs(trimmed, platform);
+    let normalized = normalize_shell_command_for_classification(&stripped, platform);
+    let structural = STRUCTURAL_RE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)",
-            // dangerous
-            r"\bgit\s+reset\s+--hard\b",
-            r"|\bgit\s+clean\b",
-            r"|\bgit\s+push\b",
-            r"|\b(?:curl|wget|iwr|invoke-webrequest|invoke-restmethod|irm)\b[\s\S]*\|\s*(?:sudo\s+)?(?:(?:ba|z|c|k|tc|da)?sh|fish|python\d?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b",
+            r"\b(?:curl|wget|iwr|invoke-webrequest|invoke-restmethod|irm)\b[\s\S]*\|\s*(?:sudo\s+)?(?:(?:ba|z|c|k|tc|da)?sh|fish|python\d?|perl|ruby|node|iex|invoke-expression|pwsh|powershell)\b",
             r"|\b(?:iex|invoke-expression)\s*\(\s*(?:iwr|irm|invoke-webrequest|invoke-restmethod|curl|wget)\b",
-            r"|\bdd\b[\s\S]*\bof=",
-            r"|\bfind\b[\s\S]*\s-delete\b",
-            r"|\bshred\b",
-            r"|\bmkfs(?:\.\w+)?\b",
             r"|>\s*/dev/(?:sd|nvme|disk|hd|mapper)",
-            // review
-            r"|\bnpm\s+publish\b",
-            r"|\brm\b",
-            r"|\b(?:cat|less|more|tail|head)\s+(?:/etc/shadow|[^;&|]*\.ssh/)",
-            r"|\bch(?:mod|own)\s+-[^\s]*R",
-            r"|\btruncate\b",
         ))
-        .expect("valid shared approval regex")
+        .expect("valid shared structural approval regex")
     });
-    if shared.is_match(trimmed) || shared.is_match(&normalized) {
+    if structural.is_match(&stripped) || structural.is_match(&normalized) {
         return true;
     }
+    let segments = split_normalized_shell_segments(&stripped, platform);
+    segments
+        .iter()
+        .any(|seg| segment_matches_approval(&seg.words, platform, depth))
+}
+
+fn segment_matches_approval(words: &[String], platform: &str, depth: u8) -> bool {
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let cmd = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let cmd = cmd.strip_suffix(".exe").unwrap_or(&cmd);
+    let args = &words[1..];
+
+    if matches!(cmd, "sudo" | "doas" | "time" | "timeout") {
+        let mut i = 0usize;
+        while i < args.len() && args[i].starts_with('-') {
+            let flag = args[i].as_str();
+            i += 1;
+            if flag == "--" {
+                break;
+            }
+            if matches!(
+                (cmd, flag),
+                (
+                    "sudo",
+                    "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-T" | "-U"
+                ) | ("doas", "-u" | "-C")
+                    | ("timeout", "-k" | "-s" | "--kill-after" | "--signal")
+            ) && i < args.len()
+            {
+                i += 1;
+            }
+        }
+        if cmd == "timeout" && i < args.len() {
+            // Skip the duration positional argument.
+            i += 1;
+        }
+        return i < args.len() && segment_matches_approval(&args[i..], platform, depth + 1);
+    }
+
+    if cmd == "xargs" {
+        let mut i = 0usize;
+        while i < args.len() && args[i].starts_with('-') {
+            let flag = args[i].as_str();
+            i += 1;
+            if flag == "--" {
+                break;
+            }
+            if matches!(flag, "-I" | "-J" | "-L" | "-n" | "-P" | "-s" | "-d" | "-a")
+                && i < args.len()
+            {
+                i += 1;
+            }
+        }
+        return i < args.len() && segment_matches_approval(&args[i..], platform, depth + 1);
+    }
+
+    if cmd == "eval" && !args.is_empty() {
+        return matches_ts_approval_patterns_depth(&args.join(" "), platform, depth + 1);
+    }
+
+    if matches!(
+        cmd,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash" | "csh" | "tcsh"
+    ) {
+        let mut i = 0usize;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c') {
+                return args.get(i + 1).is_some_and(|script| {
+                    matches_ts_approval_patterns_depth(script, platform, depth + 1)
+                });
+            }
+            if !a.starts_with('-') {
+                break;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    if matches!(cmd, "pwsh" | "powershell") {
+        let mut i = 0usize;
+        while i < args.len() {
+            let lower = args[i].to_ascii_lowercase();
+            if matches!(lower.as_str(), "-c" | "-command" | "/c") {
+                return args.get(i + 1).is_some_and(|script| {
+                    matches_ts_approval_patterns_depth(script, platform, depth + 1)
+                });
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    match cmd {
+        "rm" | "shred" | "truncate" => return true,
+        _ if cmd == "mkfs" || cmd.starts_with("mkfs.") => return true,
+        "git" => {
+            let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
+                return false;
+            };
+            if sub == "clean" || sub == "push" {
+                return true;
+            }
+            if sub == "reset" && args[1..].iter().any(|a| a.eq_ignore_ascii_case("--hard")) {
+                return true;
+            }
+        }
+        "npm" => {
+            if args
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("publish"))
+            {
+                return true;
+            }
+        }
+        "dd" => {
+            if args
+                .iter()
+                .any(|a| a.len() >= 3 && a[..3].eq_ignore_ascii_case("of="))
+            {
+                return true;
+            }
+        }
+        "find" => {
+            for (i, a) in args.iter().enumerate() {
+                if a == "-delete" {
+                    return true;
+                }
+                if matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                    && i + 1 < args.len()
+                    && segment_matches_approval(&args[i + 1..], platform, depth + 1)
+                {
+                    return true;
+                }
+            }
+        }
+        "chmod" | "chown" => {
+            if args.iter().any(|a| {
+                a.eq_ignore_ascii_case("--recursive")
+                    || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains(['R', 'r']))
+            }) {
+                return true;
+            }
+        }
+        "cat" | "less" | "more" | "tail" | "head"
+            if args.iter().any(|a| {
+                let lower = a.to_ascii_lowercase();
+                lower == "/etc/shadow" || lower.contains(".ssh/")
+            }) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+
     if platform != "win32" {
         return false;
     }
-    let powershell = POWERSHELL_RE.get_or_init(|| {
-        Regex::new(concat!(
-            r"(?i)",
-            r"\b(?:remove-item|rm|ri|del|erase|rd|rmdir)\b",
-            r"|\bformat-volume\b",
-            r"|\bclear-disk\b",
-            r"|\bremove-partition\b",
-            r"|\b(?:stop-computer|restart-computer)\b",
-            r"|\bclear-content\b",
-            r"|\bset-executionpolicy\b",
-            r"|\b(?:get-content|gc|type|cat)\b[^\n|;&]*[\\/]\.ssh[\\/]",
-        ))
-        .expect("valid powershell approval regex")
-    });
-    powershell.is_match(trimmed) || powershell.is_match(&normalized)
+
+    match cmd {
+        "remove-item"
+        | "ri"
+        | "del"
+        | "erase"
+        | "rd"
+        | "rmdir"
+        | "format-volume"
+        | "clear-disk"
+        | "remove-partition"
+        | "stop-computer"
+        | "restart-computer"
+        | "clear-content"
+        | "set-executionpolicy" => true,
+        "get-content" | "gc" | "type" | "cat" => args.iter().any(|a| {
+            let lower = a.to_ascii_lowercase();
+            lower.contains("\\.ssh\\") || lower.contains("/.ssh/")
+        }),
+        _ => false,
+    }
 }

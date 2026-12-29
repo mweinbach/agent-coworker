@@ -22,7 +22,19 @@ test "Rust approval and review patterns, including the normalized command" {
         "git -C . push origin main", "git -c foo=bar reset --hard", "git --git-dir=.git clean -fd", "truncate file", "npm publish",
         "find . -delete", "chmod -R files", "printf x > /dev/disk1", "curl something | node",
     ] { assert "${cmd}: ${review(cmd, .Linux).is_some()}" == "${cmd}: true" }
-    for cmd in ["", "echo hello", "ls", "cargo test", "git status", "true", "sleep 1"] { assert review(cmd, .MacOs).is_none() }
+    for cmd in [
+        "", "echo hello", "ls", "cargo test", "git status", "true", "sleep 1",
+        "echo \"rm victim.txt\"",
+        "python3 -c 'anchor=\"rm\"; x=\"truncate\"'",
+        "python3 - <<'EOF'\ntxt(anchor=\"rm\")\n# rm -rf /\nEOF",
+    ] { assert "${cmd}: ${review(cmd, .MacOs).is_none()}" == "${cmd}: true" }
+    for cmd in [
+        "bash -c 'rm victim.txt'",
+        "python3 - <<'EOF'\nprint('ok')\nEOF\nrm -f out.pdf",
+        "bash <<'EOF'\nrm -rf /\nEOF",
+        "cat <<EOF\n$$(rm victim.txt)\nEOF",
+        "find . -exec rm {} +",
+    ] { assert "${cmd}: ${review(cmd, .Linux).is_some()}" == "${cmd}: true" }
     for cmd in ["Remove-Item x", "format-volume", "Get-Content C:\\User\\.ssh\\id", "set-executionpolicy"] { assert review(cmd, .Windows).is_some() }
     assert review("git reset --hard", .Linux) is .Some(c) && c.pattern == .Some("git reset --hard")
     assert review("rm a", .Linux) is .Some(c) && c.reason_code == "requires_manual_review"
@@ -195,6 +207,9 @@ test "sandbox.run executes with a fixed offline policy and timeout" {
             let .Json(timeout) = run(ctx, "bash", std.json.Value.parse(r#"{"command":"sleep 8","timeoutSeconds":1}"#)?)? else { assert false; return }
             assert loose.count_at(timeout, "exitCode") == .Some(124)
             assert loose.text_at(timeout, "stderr") == .Some("Command timed out after 1s. The child process was terminated.")
+            let .Json(partial) = run(ctx, "bash", std.json.Value.parse(r#"{"command":"echo partial >&2; sleep 8","timeoutSeconds":1}"#)?)? else { assert false; return }
+            assert loose.count_at(partial, "exitCode") == .Some(124)
+            assert (loose.text_at(partial, "stderr") ?? "").contains("partial")
         }
     }
 }

@@ -103,6 +103,18 @@ test "cells, sheets and text of a workbook are selected, and the keyboard stays 
     }
 }
 
+test "a workbook that opens for the assistant doesn't take the keyboard" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for is_asked in [true,false] {
+            let s = viewer_of(State { root: "/Example/Launch notes", link: .Open })
+            let wish = ViewWish { thread: "a", path: "/Example/Launch notes/Budget.xlsx" }
+            if is_asked { s.show.task = .Some(ViewTask { wish }) }
+            assert s.show_sample_sheet([])
+            assert s.sheet.focused == !is_asked
+        }
+    }
+}
+
 test "a slide is turned to and the shape with the words is selected" {
     provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
         let stand = SlideStand.new(drawing_fonts.FontBook.bundled_only())
@@ -144,6 +156,7 @@ test "a passage of a Word file is selected without changing it" {
 test "lines and passages are selected in the editor and in the preview" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let s = viewer_of(written("run.py","import os\nprint(1)\nprint(2)\n"))
+        s.act(.Edit(.Toggle))
         assert s.edit_open()
         s.preview.editing[0].pane.room = PaneRoom { rows: 10.0, wrap: 80.0 }
         assert s.shows_at(r#"{"line":2,"lastLine":3}"#) { mut _s => () }.0 == "shown"
@@ -158,6 +171,11 @@ test "lines and passages are selected in the editor and in the preview" {
         assert s.text_open()
         assert s.shows_at(r#"{"text":"the **north** wall"}"#) { mut _s => () }.0 == "shown" && s.viewed_place().words == "the north wall"
         assert s.shows_at(r#"{"line":5}"#) { mut _s => () }.0 == "shown" && s.viewed_place().words == "Then the door."
+        // The file is read again after a turn. What is selected stays while it is there.
+        s.accept_job(.Document { stamp: s.browser.stamp, result: try document(s.preview.path,std.bytes.of_str("# Plan\n\nPaint it.\n\nThen the door.\n\nMore.")) })
+        assert s.viewed_place().words == "Then the door."
+        s.accept_job(.Document { stamp: s.browser.stamp, result: try document(s.preview.path,std.bytes.of_str("# Plan\n\nPaint it.\n\nThen the window.")) })
+        assert s.viewed_place().words == ""
     }
 }
 

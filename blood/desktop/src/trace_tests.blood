@@ -259,10 +259,14 @@ test "a tool that has code of its own is no script, and names of tools read as w
 test "a file that was shown is named with its place, and counts like a file" {
     let one = step_from(r#"{"type":"toolCall","toolName":"showFile","state":"output-available","args":{"path":"/w/Budget.xlsx","range":"Q3!B2:C9"},"result":"The user now sees Budget.xlsx"}"#)
     assert one.kind == .Show && one.verb() == "Showed" && one.object == "Budget.xlsx, Q3!B2:C9" && one.name == "Budget.xlsx"
-    let two = step_from(r#"{"type":"toolCall","toolName":"mcp__cowork__showFile","state":"input-available","args":{"path":"Report.pdf","page":3}}"#)
+    let two = step_from(r#"{"type":"toolCall","toolName":"showFile","state":"input-available","args":{"path":"Report.pdf","page":3}}"#)
     assert two.kind == .Show && two.verb() == "Showing" && two.object == "Report.pdf, page 3" && two.phrase() == "Showing file"
     let t = Tally {}
     t.add(one)
     t.add(one)
     assert t.sentence() == "Showed Budget.xlsx"
+    let kept = step_from(r#"{"type":"toolCall","toolName":"showFile","state":"completed","args":{"path":"/w/Budget.xlsx","range":"B2"},"result":"The user is busy in the app, so nothing moved."}"#)
+    let held = Tally {}
+    held.add(kept)
+    assert kept.verb() == "Offered to show" && held.sentence() == "Offered to show Budget.xlsx"
 }

@@ -245,7 +245,7 @@ priv fn State.step_view(mut s: State, mut task: ViewTask, now: u64) -> ViewFound
             task.asked = true
             if s.error != "" { let why = std.mem.replace(mut s.error,move before); return .Not(why) }
             s.error = move before
-            // Whoever opens a workbook wants to type in it. Whoever is shown one stays where they are.
+            // A workbook that was open before comes back at once, and with the keyboard.
             s.sheet.stay_away()
             return .Wait
         }
@@ -259,7 +259,14 @@ priv fn State.step_view(mut s: State, mut task: ViewTask, now: u64) -> ViewFound
 }
 
 /// Doesn't take the keyboard after the file opened.
-priv fn SheetView.stay_away(mut v: SheetView) { v.focus_on.clear(); v.refocus = false }
+fn SheetView.stay_away(mut v: SheetView) {
+    if !v.focus_on.is_empty() { v.focused = false }
+    v.focus_on.clear()
+    v.refocus = false
+}
+
+/// Whether the assistant is opening this file.
+fn State.is_shown(s: State, path: str) -> bool { s.show.task is .Some(task) && task.wish.path == path }
 
 priv const NEEDS_PASSWORD: str = "It needs its password first."
 

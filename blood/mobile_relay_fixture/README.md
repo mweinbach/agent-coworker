@@ -7,7 +7,7 @@ From a prepared `blood/` workspace, build in a disposable output directory.
 ```sh
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-blood build mobile_relay_fixture.main -o "$scratch/relay-fixture"
+blood build mobile_relay_fixture.main --dev -o "$scratch/relay-fixture"
 "$scratch/relay-fixture" --loopback
 ```
 

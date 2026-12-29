@@ -83,8 +83,3 @@ priv fn update_bar(mut v: ui.View<Msg>, p: Paint, share: f32) {
         v.rect("done",ui.Box { w: .Fixed { pt: std.num.max(4.0,wide*std.num.clamp(share,0.0,1.0)) }, h: .Fill, style: done })
     }
 }
-
-/// The line at the bottom of the sidebar, once a new version only waits for the app to close.
-fn update_offer(s: State, mut v: ui.View<Msg>, p: Paint) {
-    if s.update.ready.is_some() { side_link(mut v,p,"update","rotate-cw","Restart to update",false,.Set(.Update(.Restart))) }
-}

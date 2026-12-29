@@ -123,7 +123,7 @@ priv fn State.hear_update(mut s: State, move what: UpdateNews) {
 struct UpdateLane { asks: std.sync.Channel<UpdateAsk>, news: std.sync.Channel<UpdateNews> }
 
 fn update_worker(own: Option<self_update.Own>, asks: std.sync.Channel<UpdateAsk>, news: std.sync.Channel<UpdateNews>)
-    needs { self_update.Web, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    needs { self_update.Web, std.sys.Fs, std.sys.Random } {
     let .Some(o) = own else { return }
     o.tidy()
     loop {

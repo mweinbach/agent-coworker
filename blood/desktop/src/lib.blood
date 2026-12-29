@@ -79,9 +79,9 @@ bundle MainThread = { std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.
 
 /// A single event loop owns the window and the state. The socket task only owns
 /// bytes. Reconnect drops the old task and its questions before creating a new one.
-priv fn run(args: [str], own: Option<self_update.Own>, lane: UpdateLane, mut leave: Leaving) -> u8 needs { MainThread } {
+priv fn run(args: [str], copy: Option<self_update.Own>, lane: UpdateLane, mut leave: Leaving) -> u8 needs { MainThread } {
     let s = State {}
-    s.meet_updates(own)
+    s.meet_updates(copy)
     let startup = client.Startup {}
     let i: u64 = 0
     while i < args.len {

@@ -8,16 +8,30 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 
 const [channel, version, sequence, tag, notesFile, out, ...files] = process.argv.slice(2);
-if (!/^(stable|dev)$/.test(channel ?? "") || !/^\d+\.\d+\.\d+$/.test(version ?? "") || !/^[1-9]\d{0,14}$/.test(sequence ?? "") || !tag || files.length === 0) {
-  console.error("Usage: node sign-feed.mjs CHANNEL VERSION SEQUENCE TAG NOTES_FILE OUT TARGET=FILE...");
+if (
+  !/^(stable|dev)$/.test(channel ?? "") ||
+  !/^\d+\.\d+\.\d+$/.test(version ?? "") ||
+  !/^[1-9]\d{0,14}$/.test(sequence ?? "") ||
+  !tag ||
+  files.length === 0
+) {
+  console.error(
+    "Usage: node sign-feed.mjs CHANNEL VERSION SEQUENCE TAG NOTES_FILE OUT TARGET=FILE...",
+  );
   process.exit(2);
 }
 const seed = Buffer.from((process.env.COWORK_UPDATER_SIGNING_KEY ?? "").trim(), "base64");
-if (seed.length !== 32) throw new Error("COWORK_UPDATER_SIGNING_KEY is not a base64 seed of 32 bytes");
-const key = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]), format: "der", type: "pkcs8" });
+if (seed.length !== 32)
+  throw new Error("COWORK_UPDATER_SIGNING_KEY is not a base64 seed of 32 bytes");
+const key = createPrivateKey({
+  key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]),
+  format: "der",
+  type: "pkcs8",
+});
 const publicKey = createPublicKey(key);
 const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
-if (raw !== (process.env.COWORK_UPDATER_PUBKEY ?? "").trim()) throw new Error("COWORK_UPDATER_SIGNING_KEY does not belong to COWORK_UPDATER_PUBKEY");
+if (raw !== (process.env.COWORK_UPDATER_PUBKEY ?? "").trim())
+  throw new Error("COWORK_UPDATER_SIGNING_KEY does not belong to COWORK_UPDATER_PUBKEY");
 
 const targets = {};
 for (const pair of files.sort()) {
@@ -25,13 +39,26 @@ for (const pair of files.sort()) {
   const target = pair.slice(0, at);
   const path = pair.slice(at + 1);
   const name = basename(path);
-  if (!/^[a-z0-9_-]+$/.test(target) || !/^[A-Za-z0-9._-]+$/.test(name) || targets[target]) throw new Error(`Not a target and a file: ${pair}`);
+  if (!/^[a-z0-9_-]+$/.test(target) || !/^[A-Za-z0-9._-]+$/.test(name) || targets[target])
+    throw new Error(`Not a target and a file: ${pair}`);
   const bytes = readFileSync(path);
   const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const fields = ["rune-update-v1", "target", "cowork", "desktop-blood", channel, sequence, version, target, String(bytes.length), `sha256:${sha256}`];
+  const fields = [
+    "rune-update-v1",
+    "target",
+    "cowork",
+    "desktop-blood",
+    channel,
+    sequence,
+    version,
+    target,
+    String(bytes.length),
+    `sha256:${sha256}`,
+  ];
   const message = Buffer.from(fields.map((f) => `${f}\0`).join(""));
   const signature = sign(null, message, key);
-  if (!verify(null, message, publicKey, signature)) throw new Error("The signature does not verify");
+  if (!verify(null, message, publicKey, signature))
+    throw new Error("The signature does not verify");
   targets[target] = {
     url: `https://github.com/mweinbach/agent-coworker/releases/download/${tag}/${name}`,
     size: bytes.length,

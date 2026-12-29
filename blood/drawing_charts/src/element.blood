@@ -37,16 +37,6 @@ pub fn Element.parent(e: Element) -> Option<Element> {
     .Some(Element { tree: e.tree, id: e.tree.parent(e.id)? })
 }
 
-pub fn Element.elements(e: Element) -> Vec<Element> {
-    let all: Vec<Element> = []
-    let next = e.first()
-    while next is .Some(one) {
-        all.push(one)
-        next = one.next()
-    }
-    all
-}
-
 /// The elements directly in this one that have a name.
 pub fn Element.all(e: Element, tag: str) -> Vec<Element> {
     let all: Vec<Element> = []
@@ -58,20 +48,10 @@ pub fn Element.all(e: Element, tag: str) -> Vec<Element> {
     all
 }
 
-/// The first element with this name, which may be this one or anywhere in it.
-pub fn Element.find(e: Element, tag: str) -> Option<Element> {
-    if e.is(tag) { return .Some(e) }
-    .Some(Element { tree: e.tree, id: e.tree.find(e.id, tag)? })
-}
-
-pub fn Element.is_empty(e: Element) -> bool { e.tree.first_element(e.id).is_none() }
-
 /// An attribute without a prefix.
 pub fn Element.attr(e: Element, name: str) -> Option<str> { e.tree.attr(e.id, name) }
 
 pub fn Element.attr_is(e: Element, name: str, value: str) -> bool { e.tree.attr_is(e.id, name, value) }
-
-pub fn Element.has(e: Element, name: str) -> bool { e.tree.has_attr(e.id, name) }
 
 /// An attribute that names a relation, such as `r:id`.
 pub fn Element.rel_id(e: Element, name: str) -> Option<str> { e.tree.rel_id(e.id, name) }

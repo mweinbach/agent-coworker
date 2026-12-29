@@ -1,5 +1,6 @@
 namespace mcp
 
+// Waits briefly for the exited child process before writing (`blood lint[sleep_in_test]` rejects `Clock.sleep` in test bodies).
 priv fn let_it_end() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(300)) }
 
 test "a program that ends before we write says why, too" {

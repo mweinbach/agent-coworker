@@ -174,7 +174,7 @@ struct Revised { area: sheet_model.Area, gone: Vec<str>, lost_slicers: Vec<str> 
 struct Stored { area: Option<sheet_model.Area> = .None, lost_slicers: Vec<str> = [] }
 
 /// Changes a pivot table, first as `prepare` does and then as wished.
-fn Editor.revise_pivot(mut e: Editor, move found: FoundPivot, r: Revision, prepare: |mut sheet_model.Pivot, sheet_model.PivotCache| -> ()) -> Revised fails { Error } {
+fn Editor.revise_pivot(mut e: Editor, move found: FoundPivot, r: Revision, prepare: (mut sheet_model.Pivot, sheet_model.PivotCache) -> ()) -> Revised fails { Error } {
     let FoundPivot { sheet, pivot: old } = found
     let known = e.cache_of(old).to_owned()
     let change = e.load_cache(known, r.source, false)?

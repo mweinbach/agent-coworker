@@ -16,8 +16,6 @@ pub struct RelationUse { pub node: NodeId, pub name: str, pub id: str }
 
 pub fn Xml.root(x: Xml) -> NodeId { NodeId { at: x.root } }
 
-pub fn Xml.dialect(x: Xml) -> Dialect { x.dialect }
-
 /// Whether the part uses the namespaces of the strict standard.
 pub fn Xml.is_strict(x: Xml) -> bool { x.is_strict }
 

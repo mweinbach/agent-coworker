@@ -95,7 +95,7 @@ fn rescued_notes(home: str) -> Vec<RescueNote> needs { std.sys.Fs } {
         let read: Option<str> = try { std.text.from_utf8_slice(std.sys.Fs.read_regular_bounded_nofollow(host_path.join(folder,name),MAX_NOTE)?.view_of())? }
         if move read is .Some(body) && rescue_note(slot,body) is .Some(note) {
             // Without its document there is nothing to give back.
-            if names.contains(note.body) { out.push(note) } else { let _ = try std.sys.Fs.remove(host_path.join(folder,name)) }
+            if names.contains(note.body) { out.push(note) } else { let _ = (try std.sys.Fs.remove(host_path.join(folder,name))).is_ok() }
         }
     }
     // A document without a note is the rest of a copy that was just being written or dropped.
@@ -104,7 +104,7 @@ fn rescued_notes(home: str) -> Vec<RescueNote> needs { std.sys.Fs } {
         let slot = name.split(".")[0].clone()
         let is_known = out.any({ n => n.slot == slot })
         if out.any({ n => n.body == name }) || (!is_known && names.contains("$slot.json")) { continue }
-        let _ = try std.sys.Fs.remove(host_path.join(folder,name))
+        let _ = (try std.sys.Fs.remove(host_path.join(folder,name))).is_ok()
     }
     out.sort_by({ a, b => b.at.cmp(a.at) })
     out
@@ -124,7 +124,7 @@ fn RescueTask.run(move t: RescueTask, home: str) -> Option<RescueNews> needs { s
             }
             // The copy that the note still leads to stays when the new one can't be written.
             let extra = if done.is_ok() { old } else { note.body.clone() }
-            if extra != "" && (extra != note.body || done.is_err()) { let _ = try std.sys.Fs.remove(host_path.join(folder,extra)) }
+            if extra != "" && (extra != note.body || done.is_err()) { let _ = (try std.sys.Fs.remove(host_path.join(folder,extra))).is_ok() }
             .Some(.Kept { slot: note.slot.clone(), ok: done.is_ok() })
         }
         .Move(note) => {
@@ -136,12 +136,12 @@ fn RescueTask.run(move t: RescueTask, home: str) -> Option<RescueNews> needs { s
             let .Some(old) = rescue_note(note.slot,before) else { return .None }
             own.sha = old.sha.clone()
             own.body = old.body.clone()
-            let _ = try put_private(host_path.join(folder,name),std.bytes.of_str(own.encode()).view_of())
+            let _ = (try put_private(host_path.join(folder,name),std.bytes.of_str(own.encode()).view_of())).is_ok()
             .None
         }
         .Forget(note) => {
-            let _ = try std.sys.Fs.remove(host_path.join(folder,"${note.slot}.json"))
-            if note.body != "" { let _ = try std.sys.Fs.remove(host_path.join(folder,note.body)) }
+            let _ = (try std.sys.Fs.remove(host_path.join(folder,"${note.slot}.json"))).is_ok()
+            if note.body != "" { let _ = (try std.sys.Fs.remove(host_path.join(folder,note.body))).is_ok() }
             .None
         }
         .Read(note) => .Some(.Read { slot: note.slot.clone(), bytes: rescued_bytes(folder,note) })
@@ -160,13 +160,13 @@ priv fn put_back(folder: str, note: RescueNote) -> str needs { std.sys.Fs } {
     let .Some(bytes) = rescued_bytes(folder,note) else { return "The copy of these changes is damaged." }
     let to = note.target.clone()
     if (try std.sys.Fs.lstat(to)).is_ok() { return "There is a file called ${last_name(to)} again. Open it to get your changes back, or move it away first." }
-    let _ = try std.sys.Fs.make_dir_all(host_path.parent(to) ?? "")
+    let _ = (try std.sys.Fs.make_dir_all(host_path.parent(to) ?? "")).is_ok()
     // This refuses a file that came meanwhile.
     let file = std.sys.Fs.open(to,.CreateNew) catch { std.sys.IoError { .. } => return "Could not write ${last_name(to)}. The folder may be read-only." }
     let done = try std.sys.Fs.write_all(file,bytes.view_of())
     std.sys.Fs.close_quiet(move file)
     if done.is_ok() { return "" }
-    let _ = try std.sys.Fs.remove(to)
+    let _ = (try std.sys.Fs.remove(to)).is_ok()
     "Could not write ${last_name(to)}. Check that the disk isn't full."
 }
 

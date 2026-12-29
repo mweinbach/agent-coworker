@@ -241,20 +241,3 @@ pub fn Paint.is_visible(p: Paint) -> bool {
     color.a > 0
 }
 
-/// The paint for a part of a shape that is lighter or darker than the rest.
-pub fn Paint.shaded(p: Paint, shade: Shade) -> Paint {
-    let own_shade = to_chart_shade(shade)
-    match p {
-        .Solid(color) => .Solid(drawing_charts.shade_color(color, own_shade))
-        .Gradient(g) => {
-            let stops: Vec<drawing.GradientStop> = []
-            for stop in g.stops { stops.push(drawing.GradientStop { offset: stop.offset, color: drawing_charts.shade_color(stop.color, own_shade) }) }
-            .Gradient(Gradient { stops, focus: g.focus })
-        }
-        _ => p.clone()
-    }
-}
-
-priv fn to_chart_shade(shade: Shade) -> drawing_charts.Shade {
-    match shade { .Normal => .Normal, .None => .None, .Lighten => .Lighten, .LightenLess => .LightenLess, .Darken => .Darken, .DarkenLess => .DarkenLess }
-}

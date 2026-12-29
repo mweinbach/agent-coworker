@@ -37,23 +37,6 @@ pub fn check(formula: str) fails { Error } {
     let _ = code.try_compile(formula, 0, 0) catch { w => fail Error { message: w.message(formula) } }
 }
 
-/// Whether one of these functions is called anywhere in a formula. A formula that cannot be read calls none.
-pub fn calls(formula: str, names: [str]) -> bool {
-    let code = Code.new()
-    let program = code.compile(formula, 0, 0)
-    if program == UNREADABLE { return false }
-    for n in code.nodes {
-        for name in names {
-            match n.part {
-                .Call | .Lazy | .Bad => { if function_name(n.op.to_u64()) == name { return true } }
-                .Named => { if std.text.eq_ignore_ascii_case(code.text(n.a), name) { return true } }
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
 /// Whether the result of a formula is cells, whatever is in them: a reference, a name, a part of a table, a call that gives a
 /// reference, or a combination of these.
 pub fn is_reference(formula: str) -> bool {

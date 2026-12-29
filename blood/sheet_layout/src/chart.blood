@@ -13,8 +13,6 @@ fn plotted(value: Option<f64>) -> Option<f64> {
     .Some(std.f64.clamp(v, 0.0 - MAX_VALUE, MAX_VALUE))
 }
 
-fn value_at(values: [Option<f64>], index: u64) -> Option<f64> { if index < values.len { plotted(values[index]) } else { .None } }
-
 fn series_color(theme: sheet_model.Theme, index: u64) -> drawing.Color {
     let base = theme.colors[4 + index % 6]
     match index / 6 % 3 {

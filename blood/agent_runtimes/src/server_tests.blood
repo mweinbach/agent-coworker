@@ -22,7 +22,7 @@ fn moved(path: str, to: str) -> Page { Page { path: path.clone(), status: "302 F
 
 /// What `work` returns, and the paths that it asked the server for. Both closures get the server's address. They can't
 /// `assert`.
-fn with_server<T: std.Portable>(pages: |str| -> Vec<Page>, work: |str| -> T) -> (T, Vec<str>)
+fn with_server<T: std.Portable>(pages: str -> Vec<Page>, work: str -> T) -> (T, Vec<str>)
     needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)

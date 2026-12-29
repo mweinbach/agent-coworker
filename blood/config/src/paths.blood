@@ -154,12 +154,6 @@ pub fn same_workspace(a: str, b: str) -> bool needs { std.sys.Fs } {
     same_path(x, y)
 }
 
-/// One key for all spellings of a path, for finding duplicates.
-pub fn canonical_key(path: str) -> str needs { std.sys.Fs } {
-    let real = canonicalize(path)
-    if ignores_case(std.os.target()) { std.text.lower(real) } else { real }
-}
-
 /// Whether a link stands anywhere in `path`.
 pub fn has_link(path: str) -> bool needs { std.sys.Fs } {
     let at = absolute(path)
@@ -299,10 +293,6 @@ fn env_text(env: std.sys.EnvMap, name: str) -> Option<str> {
 /// Where this system keeps settings of applications.
 pub fn system_config_dir(env: std.sys.EnvMap) -> Option<str> {
     SystemDir { windows: "APPDATA", mac: "Library/Application Support", xdg: "XDG_CONFIG_HOME", other: ".config" }.find(env)
-}
-
-pub fn system_data_dir(env: std.sys.EnvMap) -> Option<str> {
-    SystemDir { windows: "LOCALAPPDATA", mac: "Library/Application Support", xdg: "XDG_DATA_HOME", other: ".local/share" }.find(env)
 }
 
 /// What a system folder is called on each system: a variable on Windows, a folder in the home folder

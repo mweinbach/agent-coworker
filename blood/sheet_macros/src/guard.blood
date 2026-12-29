@@ -125,8 +125,6 @@ fn Book.lookup_steps(b: Book, index: u64) -> u64 {
 /// Places in a list that are looked through in one step.
 const PLACES_OF_STEP: u64 = 32
 
-fn Book.is_unlocked(b: Book, style: u32) -> bool { b.editor.book.style(style).unlocked }
-
 /// Whether everybody may change these cells of a protected sheet.
 fn Book.is_open(b: Book, index: u64, area: sheet_model.Area) -> bool { sheet_edit.is_open_area(b.editor.book, index, area) }
 

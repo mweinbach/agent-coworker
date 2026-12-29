@@ -242,7 +242,7 @@ fn Candidate.good(c: Candidate) -> bool { c.id != "" && c.problems.is_empty() }
 fn State.install_ready(s: State) -> bool {
     let i = s.extensions.install
     if !i.found || i.busy || !s.install_fresh() { return false }
-    if i.plugin { i.items.count(|c| c.good()) == 1 } else { !i.chosen.is_empty() }
+    if i.plugin { i.items.count({ c => c.good() }) == 1 } else { !i.chosen.is_empty() }
 }
 
 priv fn State.confirm_install(mut s: State) {
@@ -359,11 +359,11 @@ fn Registry.read_plugins(mut x: Registry, cat: std.json.Value) {
         rows.push(Extension {
             id, title: shorten(string(item,"name"),96), label: title_of(item), scope: shorten(string(item,"scope"),24), enabled,
             description: shorten(string(item,"description"),600), update: get(item,"updateAvailable").as_bool() ?? false,
-            reason: shorten(string(item,"updateCheckReason"),400), skills: skills.len(), replaced: skills.count(|k| string(k,"replacedBy") != ""),
+            reason: shorten(string(item,"updateCheckReason"),400), skills: skills.len(), replaced: skills.count({ k => string(k,"replacedBy") != "" }),
             servers: loose.items_of(get(item,"mcpServers")).len(), apps: loose.items_of(get(item,"apps")).len(), problems: messages(get(item,"warnings")),
         })
     }
-    rows.sort_by(|a,b| by_name(a.label,b.label))
+    rows.sort_by({ a,b => by_name(a.label,b.label) })
     x.plugins = move rows
     x.plugin_offers = listings(get(cat,"availablePlugins"))
     x.warnings = messages(get(cat,"warnings"))
@@ -390,7 +390,7 @@ fn Registry.read_skills(mut x: Registry, event: std.json.Value) {
             over: shorten(string(item,"shadowedByScope"),24), origin: shorten(from,400), problems: messages(get(item,"diagnostics")),
         })
     }
-    rows.sort_by(|a,b| if (a.state == "effective") != (b.state == "effective") { if a.state == "effective" { .Less } else { .Greater } } else { by_name(a.label,b.label) })
+    rows.sort_by({ a,b => if (a.state == "effective") != (b.state == "effective") { if a.state == "effective" { .Less } else { .Greater } } else { by_name(a.label,b.label) } })
     x.skills = move rows
     x.skill_offers = listings(get(cat,"availableSkills"))
     x.blocked = if get(event,"mutationBlocked").as_bool() ?? false { shorten(string(event,"mutationBlockedReason"),400) } else { "" }

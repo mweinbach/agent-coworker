@@ -87,8 +87,6 @@ pub struct ChartAxis {
     pub reversed: bool = false
 }
 
-pub fn ChartAxis.has_labels(axis: ChartAxis) -> bool { !axis.hidden && !axis.bare }
-
 @derive(Eq, Show)
 pub struct Chart {
     pub part: str = ""

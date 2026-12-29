@@ -11,15 +11,6 @@ fn areas_in(list: str) -> Vec<sheet_model.Area> {
     found
 }
 
-fn list_of(areas: [sheet_model.Area]) -> str {
-    let out = ""
-    for i in 0..areas.len {
-        if i > 0 { out.push(" ") }
-        out.push("${areas[i]}")
-    }
-    out
-}
-
 /// The area around several others. Formulas of rules are written for its first cell.
 fn around(areas: [sheet_model.Area]) -> Option<sheet_model.Area> {
     if areas.len == 0 { return .None }
@@ -125,7 +116,7 @@ fn Editor.clear_rules(mut e: Editor, sheet: u64, kind: str, area: sheet_model.Ar
         }
         // Formulas are written for the first cell of a rule, which can be cut out.
         shift_rule(mut e.file.texts[at].frame, rule, now.top.to_i64() - first.top.to_i64(), now.left.to_i64() - first.left.to_i64())
-        set_rule_areas(mut e.file.texts[at].frame, rule, list_of(left))
+        set_rule_areas(mut e.file.texts[at].frame, rule, sheet_model.area_list(left))
     }
 }
 

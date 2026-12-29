@@ -294,10 +294,10 @@ priv fn BackupRequest.matches(q: BackupRequest, rows: Vec<Snapshot>) -> bool {
         .List => true
         // Both a manual save and a restore add a checkpoint. An echoed
         // pre-mutation list is not sufficient evidence that either happened.
-        .Save | .Restore => rows.any(|r| r.key == q.key && r.checkpoints > q.previous_count && r.status == .Ready)
-        .DeleteCheckpoint => rows.any(|r| r.key.session == q.key.session && r.checkpoints < q.previous_count)
-            && !rows.any(|r| r.key == q.key)
-        .DeleteEntry => !rows.any(|r| r.key.session == q.key.session)
+        .Save | .Restore => rows.any({ r => r.key == q.key && r.checkpoints > q.previous_count && r.status == .Ready })
+        .DeleteCheckpoint => rows.any({ r => r.key.session == q.key.session && r.checkpoints < q.previous_count })
+            && !rows.any({ r => r.key == q.key })
+        .DeleteEntry => !rows.any({ r => r.key.session == q.key.session })
         .Delta => false
     }
 }

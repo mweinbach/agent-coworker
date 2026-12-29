@@ -9,7 +9,7 @@ const CONTROL_CELLS: [str; 2] = ["linkedCell", "listFillRange"]
 const BOX_FORMULAS: [str; 5] = ["FmlaLink", "FmlaRange", "FmlaGroup", "FmlaTxbx", "FmlaPict"]
 
 /// Changes the formulas in attributes with one of these names, and says whether there were any.
-fn change_attrs(mut x: office_files.Xml, from: office_files.NodeId, names: [str], change: |str| -> Option<str>) -> bool {
+fn change_attrs(mut x: office_files.Xml, from: office_files.NodeId, names: [str], change: str -> Option<str>) -> bool {
     let news: Vec<(office_files.NodeId, str, str)> = []
     let nodes = x.descendants(from)
     nodes.push(from)
@@ -37,7 +37,7 @@ fn newer_lists(x: office_files.Xml, name: str) -> Vec<office_files.NodeId> {
 }
 
 /// Changes the cells that the controls of a sheet write to and take their lists from.
-fn Editor.rewrite_controls(mut e: Editor, sheet: u64, change: |str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_controls(mut e: Editor, sheet: u64, change: str -> Option<str>) fails { Error } {
     let at = e.text(sheet)?
     for controls in newer_lists(e.file.texts[at].frame, "controls") {
         if change_attrs(mut e.file.texts[at].frame, controls, CONTROL_CELLS, { text => change(text) }) { let _ = e.change_frame(sheet)? }

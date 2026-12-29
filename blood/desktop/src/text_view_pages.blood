@@ -31,7 +31,7 @@ struct FindSteps { next: Msg, previous: Msg, close: Msg }
 
 /// The bar that finds words in a document. `words` are those in the field and how many hits there are.
 @inline
-fn search_bar(mut v: ui.View<Msg>, p: Paint, words: (str,str), has: bool, move steps: FindSteps, say: |move str| -> Msg) {
+fn search_bar(mut v: ui.View<Msg>, p: Paint, words: (str,str), has: bool, move steps: FindSteps, say: (move str) -> Msg) {
     let (typed,count) = words
     v.row("find-bar",ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         let spec = field_style(mut v,p,typed == "")

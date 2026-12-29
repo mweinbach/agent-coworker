@@ -210,7 +210,7 @@ fn skill_state(home: harness.Home) -> SkillState needs { std.sys.Fs } fails { pr
 
 /// Reads, changes and saves the file while no other server can. A damaged one is kept beside it, and the originals are
 /// found again by the notes next to them.
-fn change_skill_state<T>(home: harness.Home, f: |mut SkillState| -> T) -> T needs { harness.Disk } fails { protocol.Fault } {
+fn change_skill_state<T>(home: harness.Home, f: (mut SkillState) -> T) -> T needs { harness.Disk } fails { protocol.Fault } {
     let path = skill_state_path(home)
     config.ensure_private_dir(skill_dir(home)) catch { _ => fail extension_error("Could not make the folder for skill improvements.") }
     let lock = config.FileLock.acquire(path,config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 5000 }) catch {

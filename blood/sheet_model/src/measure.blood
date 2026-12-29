@@ -63,7 +63,7 @@ fn MergedColumns.has(m: MergedColumns, row: u32, col: u32) -> bool { col.to_u64(
 
 /// The widths that show all of each column's content, for the columns that have any. `measure` gives the width in points of a
 /// line of text in a font, since this package has no fonts.
-pub fn fitting_widths(book: Workbook, index: u32, area: Area, measure: |str, Font| -> f64) -> Vec<ColumnWidth> {
+pub fn fitting_widths(book: Workbook, index: u32, area: Area, measure: (str, Font) -> f64) -> Vec<ColumnWidth> {
     let sheet = book.sheets[index.to_u64()]
     let formats = FormatCache {}
     let icons: Vec<Area> = []

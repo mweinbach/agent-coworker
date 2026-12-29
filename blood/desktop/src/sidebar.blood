@@ -61,7 +61,7 @@ fn sidebar_history(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 /// A row with a round fill when it is chosen. `body` starts `left` points in.
-fn side_row(mut v: ui.View<Msg>, p: Paint, key: str, chosen: bool, left: f32, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+fn side_row(mut v: ui.View<Msg>, p: Paint, key: str, chosen: bool, left: f32, move msg: Msg, body: (mut ui.View<Msg>) -> ()) {
     let style = v.style(ui.Style {
         bg: .Some(if chosen { p.select } else { p.well }), hover_bg: .Some(if chosen { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0,
     })

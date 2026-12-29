@@ -7,7 +7,7 @@ priv fn authenticated(peer: Endpoint) -> Vec<(str,str)> {
 }
 
 /// `owner` writes a line to the server that this worker started, and gives the next one that the server printed.
-fn Worker.communicate(w: Worker, o: Options, peer: Endpoint, owner: |Option<str>| -> Option<str>) needs { Socket } fails { Error } {
+fn Worker.communicate(w: Worker, o: Options, peer: Endpoint, owner: Option<str> -> Option<str>) needs { Socket } fails { Error } {
     let config = http.WsDialConfig {
         allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000,
         client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE },
@@ -66,7 +66,7 @@ priv fn read_frame(mut socket: http.WsConn) -> Option<str> needs { Socket } fail
     }
 }
 
-priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint, owner: |Option<str>| -> Option<str>) needs { Socket, http.HostLookup } fails { Error } {
+priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint, owner: Option<str> -> Option<str>) needs { Socket, http.HostLookup } fails { Error } {
     // Projects that the server has not answered about yet.
     let asked: Vec<str> = []
     while !w.stopped() {

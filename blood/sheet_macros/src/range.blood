@@ -619,7 +619,7 @@ fn styles_in(b: Book, range: Range) -> Vec<u32> fails { vba.Fault } {
 }
 
 /// What the looks of all cells of a range have in common, or Null when they differ.
-fn common(mut m: vba.Machine<Excel>, range: Range, read: |sheet_model.Style| -> Trait) -> vba.Value fails { vba.Fault } {
+fn common(mut m: vba.Machine<Excel>, range: Range, read: sheet_model.Style -> Trait) -> vba.Value fails { vba.Fault } {
     let styles = styles_in(m.app.book, range)?
     let first = read(m.app.book.editor.book.style(styles[0]))
     for i in 1..styles.len() { if read(m.app.book.editor.book.style(styles[i])) != first { return .Null } }

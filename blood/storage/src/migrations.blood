@@ -32,10 +32,10 @@ pub fn migrate(mut db: bsqlite.Database, sessions_dir: str) -> Vec<u32> needs { 
     for version in STEPS {
         if applied.contains(version) { continue }
         let now = config.now_iso()
-        db.transaction_immediate(|mut tx: bsqlite.Database| {
+        db.transaction_immediate { mut tx =>
             apply(mut tx, version)?
             mark(mut tx, version, now)?
-        })?
+        }?
         added.push(version)
     }
     // If the folder can't be read right now, the next open tries again.
@@ -182,9 +182,9 @@ priv fn unmark_incomplete_research(mut db: bsqlite.Database) needs { std.sys.Fs 
     let applied = applied_versions(mut db)?
     if !applied.contains(13) && !applied.contains(14) && !applied.contains(15) { return }
     let columns = table_columns(mut db, "research")?
-    db.transaction_immediate(|mut tx: bsqlite.Database| {
+    db.transaction_immediate { mut tx =>
         if columns.is_empty() { run(mut tx, "DELETE FROM schema_migrations WHERE version = 13")? }
         if !columns.contains("plan_pending") { run(mut tx, "DELETE FROM schema_migrations WHERE version = 14")? }
         if !columns.contains("workspace_path") { run(mut tx, "DELETE FROM schema_migrations WHERE version = 15")? }
-    })?
+    }?
 }

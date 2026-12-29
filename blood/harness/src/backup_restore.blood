@@ -98,11 +98,11 @@ priv fn install_restore(paths: RestoreStage, original: BackupImage, wanted: Back
         placing = false
     }
     if committed is .Err(reason) {
-        if placing { let _ = try restore_step(stage,RESTORE_PLACING,RESTORE_MOVING) }
+        if placing { let _ = (try restore_step(stage,RESTORE_PLACING,RESTORE_MOVING)).is_ok() }
         if !undo_swaps(root,before,after,saved,placed) {
             fail invalid("Restore failed and rollback could not finish. Inspect ${stage} before changing this workspace.")
         }
-        let _ = try restore_step(stage,RESTORE_MOVING,RESTORE_DONE)
+        let _ = (try restore_step(stage,RESTORE_MOVING,RESTORE_DONE)).is_ok()
         let _ = remove_stage(stage)
         fail reason
     }

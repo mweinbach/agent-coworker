@@ -211,7 +211,7 @@ fn Editor.lift_totals(mut e: Editor, sheet: u64, table: TableFile, area: sheet_m
 /// Fits the columns and the filter of a table to its new area. `place` says where a column of the sheet goes. Gives the
 /// columns that are new, with the names they got.
 fn refit_table(
-    mut x: office_files.Xml, old: sheet_model.Area, new: sheet_model.Area, filtered: sheet_model.Area, place: |u32| -> Option<u32>,
+    mut x: office_files.Xml, old: sheet_model.Area, new: sheet_model.Area, filtered: sheet_model.Area, place: u32 -> Option<u32>,
 ) -> Vec<(u32, str)> fails { Error } {
     if filter_in(x) is .Some(filter) {
         x.set_attr(filter, "ref", "$filtered")

@@ -39,7 +39,7 @@ fn look(progress: office_files.Progress) fails { Error } { if progress.is_stoppe
 /// from zero, in the order that they get. Of a range of more than 2,000 pages, only the first ones are there. It fails with
 /// [[office_files.STOPPED]] soon after another task stopped it, and compresses on several threads.
 pub fn OpenBook.to_pdf(
-    o: OpenBook, mut fonts: drawing_text.TextFonts, clock: Clock, progress: office_files.Progress, choose: |u64| -> Result<Vec<u64>, Error>,
+    o: OpenBook, mut fonts: drawing_text.TextFonts, clock: Clock, progress: office_files.Progress, choose: u64 -> Result<Vec<u64>, Error>,
 ) -> Pdf needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     look(progress)?
     let printing = sheet_layout.Printing.new(o.book, mut fonts)

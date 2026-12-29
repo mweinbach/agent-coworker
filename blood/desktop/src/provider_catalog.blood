@@ -95,7 +95,7 @@ fn State.models(mut s: State, event: std.json.Value) {
                 custom: string(options,"source") == "custom", thinks, efforts, effort, compacts: string(options,"compaction") == "auto",
             })
         }
-        provider.offers.sort_by(|a,b| model_order(a,b))
+        provider.offers.sort_by({ a,b => model_order(a,b) })
         s.providers.push(move provider)
     }
     s.list_choices()
@@ -117,7 +117,7 @@ fn State.list_choices(mut s: State) {
 /// LM Studio also lists models that cannot chat.
 fn speaks(id: str) -> bool {
     let name = id.lower()
-    !["embed","rerank","whisper","tts"].any(|w| name.contains(w))
+    !["embed","rerank","whisper","tts"].any({ w => name.contains(w) })
 }
 
 fn State.statuses(mut s: State, event: std.json.Value) {

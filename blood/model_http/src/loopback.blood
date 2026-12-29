@@ -105,7 +105,7 @@ pub fn Loopback.next(l: Loopback) -> Option<Caller> needs { std.sys.Net, std.sys
 }
 
 /// Handles each caller with `each`, many at once, until the scope is cancelled.
-pub fn Loopback.serve(l: Loopback, each: |mut Caller| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+pub fn Loopback.serve(l: Loopback, each: (mut Caller) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     // A task can't be given a connection directly, so each takes one from here.
     let waiting: std.sync.Channel<Caller> = std.sync.Channel.unbounded()
     scope {
@@ -134,7 +134,7 @@ pub const MOST_CALLERS: u64 = 128
 
 /// For a long-lived service, bound the number of concurrent handlers. A handler stays for the next caller, so completed
 /// calls never leave a task handle behind. There are only as many as callers were connected at once.
-pub fn Loopback.serve_pool(l: Loopback, each: |mut Caller| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+pub fn Loopback.serve_pool(l: Loopback, each: (mut Caller) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let waiting: std.sync.Channel<Caller> = std.sync.Channel.new(1)
     // Handlers without a caller, less the callers without a handler.
     let free: std.sync.Atomic<i64> = std.sync.Atomic.new(0)

@@ -130,7 +130,7 @@ pub fn SheetText.delete_cols(mut s: SheetText, at: u32, count: u32) fails { Erro
 }
 
 /// Changes all rows, one block after the other.
-fn SheetText.each_row_apart(mut s: SheetText, change: |mut RowParts| -> ()) fails { Error } {
+fn SheetText.each_row_apart(mut s: SheetText, change: (mut RowParts) -> ()) fails { Error } {
     s.must_be_loaded()?
     for at in 0..s.places.len() {
         let was_open = s.blocks[s.places[at].block.to_u64()].held is .Open
@@ -313,7 +313,7 @@ fn FormulaWalk.next(mut w: FormulaWalk, text: str, tags: Tags) -> bool fails { E
 
 /// Changes the text of formulas, in the form of the file, and gives the cells whose formula is another one now. `change`
 /// gives nothing for a formula that stays. Followers of a shared formula have no text, so it doesn't get them.
-pub fn SheetText.change_formulas(mut s: SheetText, change: |str| -> Option<str>) -> Vec<(u32, u32)> fails { Error } {
+pub fn SheetText.change_formulas(mut s: SheetText, change: str -> Option<str>) -> Vec<(u32, u32)> fails { Error } {
     s.must_be_loaded()?
     let changed: Vec<(u32, u32)> = []
     for at in 0..s.places.len() {

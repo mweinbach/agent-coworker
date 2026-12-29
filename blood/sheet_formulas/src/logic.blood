@@ -357,7 +357,7 @@ fn Calc.fill(
     e: Env
     rows: u32
     cols: u32
-    call: |mut Calc, mut Vec<Operand>, u32, u32| -> Result<Operand, Stop>
+    call: (mut Calc, mut Vec<Operand>, u32, u32) -> Result<Operand, Stop>
 ) -> Operand fails { Stop } {
     let cells = rows.to_u64() * cols.to_u64()
     if cells > MAX_ARRAY_CELLS { fail .TooMuchWork }

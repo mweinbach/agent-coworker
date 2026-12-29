@@ -65,13 +65,13 @@ test "all 17 tools have Rust's schemas, ids, descriptions and execution policies
     }
 }
 
-test "direct and combined thread calls share aliases, defaults and whole-history forks" {
+test "direct and combined thread calls share defaults and whole-history forks" {
     provide { std.sys.Host, tool_core.NoHost, NoAgents, EchoThreads } {
         let ctx = here()
         for (method, input) in [
             ("read_thread", "{}"),
             ("fork_thread", r#"{"threadId":null}"#),
-            ("send_message_to_thread", r#"{"message":"hi","prompt":null}"#),
+            ("send_message_to_thread", r#"{"prompt":"hi"}"#),
             ("set_thread_title", r#"{"title":"updated"}"#),
             ("set_thread_pinned", r#"{"pinned":true}"#),
             ("set_thread_archived", r#"{"archived":false}"#),
@@ -84,14 +84,10 @@ test "direct and combined thread calls share aliases, defaults and whole-history
             let explicit = put(args, "threadId", loose.text("old"))
             assert loose.string_at(recorded(ctx, method, explicit.encode())?, "threadId") == .Some("old")
         }
-        for input in [
-            r#"{"message":"hi"}"#, r#"{"prompt":"hi","message":" hi "}"#, r#"{"prompt":"hi","message":null}"#, r#"{"prompt":"hi"}"#,
-        ] {
-            let entry = prepare("send_message_to_thread", std.json.Value.parse(input)?)?
-            assert loose.same(entry, std.json.Value.parse(r#"{"prompt":"hi"}"#)?)
-        }
-        assert rejects(ctx, "send_message_to_thread", r#"{"message":"hi","prompt":"hello"}"#)?
-        assert rejects(ctx, "threadManagement", r#"{"action":"send_message_to_thread","prompt":"x","message":"y"}"#)?
+        let entry = prepare("send_message_to_thread", std.json.Value.parse(r#"{"prompt":"hi"}"#)?)?
+        assert loose.same(entry, std.json.Value.parse(r#"{"prompt":"hi"}"#)?)
+        assert rejects(ctx, "send_message_to_thread", r#"{"message":"hi"}"#)?
+        assert rejects(ctx, "threadManagement", r#"{"action":"send_message_to_thread","message":"hi"}"#)?
         assert rejects(ctx, "threadManagement", r#"{"action":"send_message_to_thread"}"#)?
         assert rejects(ctx, "threadManagement", r#"{"action":"set_thread_pinned"}"#)?
         assert rejects(ctx, "fork_thread", r#"{"fromTurnIndex":0}"#)?

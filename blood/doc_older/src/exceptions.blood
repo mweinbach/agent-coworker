@@ -77,7 +77,7 @@ pub fn Exceptions.fill(e: Exceptions, move xml: str) -> str {
     out
 }
 
-priv fn replace_each(xml: str, sign: str, mut out: str, new: (u64) -> str) {
+priv fn replace_each(xml: str, sign: str, mut out: str, new: u64 -> str) {
     let from: u64 = 0
     let scan: u64 = 0
     while (try xml.find_from(sign, scan)) is .Ok(place) {

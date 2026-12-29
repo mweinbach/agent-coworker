@@ -93,7 +93,7 @@ test "the mouse puts the caret, chooses words, paragraphs and stretches, and for
         s.word_does(.Drag { x: to_x, y })
         s.word_does(.Release)
         assert s.word.doc[0].session.selected_text() == "quoted for one day of "
-        assert s.word.doc[0].marks.any(|m| m.kind == .Selected)
+        assert s.word.doc[0].marks.any({ m => m.kind == .Selected })
         // The pointer moves on without the button.
         s.word_does(.Drag { x, y })
         assert s.word.doc[0].session.selected_text() == "quoted for one day of "

@@ -40,7 +40,7 @@ fn push_text_or_null(mut out: std.bytes.Bytes, text: Option<str>) {
 }
 
 /// Adds the JSON of each item with commas between them, in brackets.
-fn push_list<T>(mut out: std.bytes.Bytes, items: [T], add: |mut std.bytes.Bytes, T| -> () fails E) fails E {
+fn push_list<T>(mut out: std.bytes.Bytes, items: [T], add: (mut std.bytes.Bytes, T) -> () fails E) fails E {
     out.push_byte('[')
     for i in 0..items.len {
         if i > 0 { out.push_byte(',') }

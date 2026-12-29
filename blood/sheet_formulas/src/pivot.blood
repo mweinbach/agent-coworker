@@ -58,7 +58,7 @@ fn Calc.shown(mut c: Calc, book: sheet_model.Workbook, place: Place, found: Opti
 pub struct PivotChoice { pub field: str, pub item: sheet_model.Value }
 
 /// The names of the items of a field, one after the other.
-fn each_label(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, see: |u32, str| -> bool) {
+fn each_label(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, see: (u32, str) -> bool) {
     let at = field.to_u64()
     if at >= pivot.fields.len() || at >= cache.fields.len() { return }
     let formats: Option<sheet_model.LabelFormats> = .Some(sheet_model.LabelFormats.new(cache.fields[at].format))

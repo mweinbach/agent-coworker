@@ -595,7 +595,7 @@ fn Editor.shared_formula(mut e: Editor, sheet: u64, id: str) -> Option<sheet_fil
 
 /// Shows `look` the workbook with the values that its formulas have after the operations so far, when those in `area` can
 /// be other ones than the model has. Everything is as before afterwards.
-fn Editor.look_ahead(mut e: Editor, sheet: u64, area: sheet_model.Area, look: |mut Editor| -> ()) fails { Error } {
+fn Editor.look_ahead(mut e: Editor, sheet: u64, area: sheet_model.Area, look: (mut Editor) -> ()) fails { Error } {
     if !e.needs_values(sheet, area)? {
         look(mut e)
         return

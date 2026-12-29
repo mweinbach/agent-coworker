@@ -131,9 +131,6 @@ fn open_view(bytes: [u8], password: [u8]) -> Book fails { tool_core.Error } {
 
 pub fn Viewer.len(v: Viewer) -> u64 { v.book.pages.len() }
 
-/// The fonts to write with into fields.
-pub fn Viewer.write_with(mut v: Viewer, move fonts: drawing_text.TextFonts) { v.book.pens = move fonts }
-
 /// Changes what the author of the file asked readers to leave alone. The person decides that.
 pub fn Viewer.lift(mut v: Viewer) { v.is_lifted = true }
 

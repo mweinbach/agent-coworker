@@ -214,7 +214,7 @@ priv fn Rig.rest(mut r: Rig) -> u64 needs { PerfHost } {
 }
 
 /// Times what a step does together with the turn after it.
-priv fn Rig.time(mut r: Rig, mut t: Samples, step: |mut Rig| -> ()) -> bool needs { PerfHost } {
+priv fn Rig.time(mut r: Rig, mut t: Samples, step: (mut Rig) -> ()) -> bool needs { PerfHost } {
     let (commits,paints) = (r.commits,r.paints)
     let began = std.sys.Clock.now()
     step(mut r)
@@ -233,7 +233,7 @@ priv fn Rig.time(mut r: Rig, mut t: Samples, step: |mut Rig| -> ()) -> bool need
 }
 
 /// The same, and then how long it takes until everything is at rest.
-priv fn Rig.time_rest(mut r: Rig, mut t: Samples, step: |mut Rig| -> ()) needs { PerfHost } {
+priv fn Rig.time_rest(mut r: Rig, mut t: Samples, step: (mut Rig) -> ()) needs { PerfHost } {
     let _ = r.time(mut t,step)
     let took: u64 = 0
     for n in 1..=PERF_REST {

@@ -59,12 +59,6 @@ pub fn FormulaText.set_attr(mut f: FormulaText, name: str, value: str) { f.attrs
 
 pub fn FormulaText.remove_attr(mut f: FormulaText, name: str) { f.attrs = with_attr(f.attrs, name, .None) }
 
-/// The index of its style.
-pub fn CellText.style(c: CellText) -> u32 {
-    let .Some(own) = c.attr("s") else { return 0 }
-    low_bits(count_of(own) ?? 0)
-}
-
 /// Sets its style. Style 0 needs no attribute.
 pub fn CellText.set_style(mut c: CellText, style: u32) { if style == 0 { c.remove_attr("s") } else { c.set_attr("s", "$style") } }
 

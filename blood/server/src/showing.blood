@@ -68,7 +68,7 @@ fn show_watchers(job: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Client
         clients.generation += 1
     }
     let result = await_shown(job,sticky,id)
-    sticky.with_mutex { mut clients => clients.shows.retain(|s| s.id != id) }
+    sticky.with_mutex { mut clients => clients.shows.retain({ s => s.id != id }) }
     result
 }
 

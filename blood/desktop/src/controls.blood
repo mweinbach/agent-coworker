@@ -86,7 +86,7 @@ fn press(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: T
 }
 
 /// One of a few choices, all visible and equally wide where there is room.
-fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pick: |u64| -> Msg) {
+fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pick: u64 -> Msg) {
     let frame = v.style(ui.Style { bg: .Some(if p.dark { p.well } else { p.soft }), radius: 9.0 })
     let wide: f32 = 0.0
     for l in labels { wide = std.num.max(wide,v.measure_text(l,font(14.0,0))+28.0) }
@@ -133,7 +133,7 @@ fn middle_text(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, wide: f3
 
 /// The name of a group of settings and a line about all of them, with buttons at the right.
 /// `above` parts it from the group before.
-fn section_header(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: str, above: f32, controls: |mut ui.View<Msg>| -> ()) {
+fn section_header(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: str, above: f32, controls: (mut ui.View<Msg>) -> ()) {
     v.row(key,ui.Box { gap: 16.0, align: .End, justify: .SpaceBetween, pad: ui.Insets { top: above, bottom: 4.0 } }) { mut v =>
         v.col("text",ui.Box { gap: 2.0, max_w: 580.0 }) { mut v =>
             line(mut v,title,p.text,15.0,1)
@@ -161,7 +161,7 @@ fn page_width(v: ui.View<Msg>) -> f32 {
 }
 
 /// Draws the setting, with its control at the right.
-fn setting(mut v: ui.View<Msg>, p: Paint, key: str, r: Setting, control: |mut ui.View<Msg>| -> ()) {
+fn setting(mut v: ui.View<Msg>, p: Paint, key: str, r: Setting, control: (mut ui.View<Msg>) -> ()) {
     if !r.first { hairline(mut v,"$key-line",p) }
     let pad = ui.Insets.xy(0.0,16.0)
     let below = r.wide > 0.0 && page_width(v)-r.wide-24.0 < 208.0
@@ -184,21 +184,8 @@ fn setting(mut v: ui.View<Msg>, p: Paint, key: str, r: Setting, control: |mut ui
     v.end(move whole)
 }
 
-/// A thing in a list: a tile, its name and a line about it in `words`, and its controls at the right.
-fn list_row(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), controls: |mut ui.View<Msg>| -> ()) {
-    let (title,about) = words
-    v.row(key,ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0,12.0) }) { mut v =>
-        if picture != "" { tile(mut v,p,"tile",picture) }
-        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
-            caption(mut v,"title",title,p.text,14.0,0,true)
-            if about != "" { caption(mut v,"about",about,p.dim,14.0,0,true) }
-        }
-        controls(mut v)
-    }
-}
-
 /// Something to know, washed in the colour of its state.
-fn notice(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue, words: str, controls: |mut ui.View<Msg>| -> ()) {
+fn notice(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue, words: str, controls: (mut ui.View<Msg>) -> ()) {
     let ink = hue(p,h)
     let ground = if h == .Plain { p.soft } else { p.tint(ink,0.12) }
     let style = v.style(ui.Style { bg: .Some(ground), radius: 8.0 })
@@ -210,12 +197,12 @@ fn notice(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue, words: str, controls:
 }
 
 /// What a page shows when it has nothing: a title and a line about it in `words`.
-fn empty_state(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), controls: |mut ui.View<Msg>| -> ()) {
+fn empty_state(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), controls: (mut ui.View<Msg>) -> ()) {
     empty_within(mut v,p,key,picture,words,std.num.min(420.0,v.vp().w-96.0)) { mut v => controls(mut v) }
 }
 
 /// The same where there are only `wide` points for its words.
-fn empty_within(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), wide: f32, controls: |mut ui.View<Msg>| -> ()) {
+fn empty_within(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), wide: f32, controls: (mut ui.View<Msg>) -> ()) {
     let (title,about) = words
     v.col(key,ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(24.0) }) { mut v =>
         symbol(mut v,"icon",picture,24.0,p.dim)
@@ -232,7 +219,7 @@ fn search_field(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, f: ui.TextFi
     search_text(mut v,p,key,hint,f.value) { move value => .Text { input, value: move value } }
 }
 
-fn search_text(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, value: str, change: |move str| -> Msg) {
+fn search_text(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, value: str, change: (move str) -> Msg) {
     let frame = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
     v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, style: frame, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 4.0 } }) { mut v =>
         symbol(mut v,"icon","search",15.0,p.dim)

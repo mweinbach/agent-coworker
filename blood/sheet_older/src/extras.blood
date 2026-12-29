@@ -107,7 +107,7 @@ pub fn bar_extension(bars: [SheetBar]) -> Option<Element> {
         if bars[i].areas.is_empty() { continue }
         let .Some(look) = bars[i].look.element() else { continue }
         let rule = Element.new("x14:cfRule").with("type", "dataBar").with("id", bars[i].look.id).with_child(look)
-        let places = Element.new("xm:sqref").with_text(area_list(bars[i].areas))
+        let places = Element.new("xm:sqref").with_text(sheet_model.area_list(bars[i].areas))
         list.push(Element.new("x14:conditionalFormatting").with("xmlns:xm", FORMULAS_2006).with_child(rule).with_child(places))
     }
     if list.children.is_empty() { .None } else { .Some(extension(RULES_URI, list)) }

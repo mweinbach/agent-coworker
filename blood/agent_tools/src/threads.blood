@@ -44,24 +44,12 @@ pub fn thread_definitions(ctx: tool_core.Context) -> Vec<inference.ToolDefinitio
 }
 
 priv const NO_CUTOFF: str = "fork_thread does not support fromTurnIndex: a fork always copies the source thread's full history. Omit fromTurnIndex."
-priv const PROMPT_CONFLICT: str = "send_message_to_thread received both prompt and message with different text. Pass prompt only (message is a deprecated alias for prompt)."
 priv const NO_CREATE_REF: str = "create_thread does not support a worktree base ref: new worktrees start from the workspace's current HEAD. Omit ref."
 priv const BRANCH_CONFLICT: str = "create_thread received different branchName values in environment and at the top level. Pass one."
 
-fn prepare_thread(name: str, args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
+fn prepare_thread(_name: str, args: std.json.Value) -> std.json.Value fails { tool_core.Error } {
     if loose.value_at(args, "fromTurnIndex").is_some() { fail tool_core.error(NO_CUTOFF) }
-    let sending = name == "send_message_to_thread" ||
-        (name == "threadManagement" && loose.string_at(args, "action") == .Some("send_message_to_thread"))
-    if !sending || args.get_view("message").is_none() { return args.clone() }
-    let folded = put(args, "message", .Null)
-    let .Some(alias) = loose.value_at(args, "message") else { return folded }
-    let .Some(prompt) = loose.value_at(args, "prompt") else { return put(folded, "prompt", alias) }
-    let same = match (prompt.as_str(), alias.as_str()) {
-        (.Some(p), .Some(m)) => p.trim() == m.trim()
-        _ => prompt == alias
-    }
-    if !same { fail tool_core.error(PROMPT_CONFLICT) }
-    folded
+    args.clone()
 }
 
 /// The create bridge takes a string and a separate branch. Fork keeps the whole object. A base

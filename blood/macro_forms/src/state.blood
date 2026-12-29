@@ -262,9 +262,6 @@ pub fn Forms.forget_cells(mut f: Forms) {
 /// Whether a form is on the screen.
 pub fn Forms.has_shown(f: Forms) -> bool { top_form(f) is .Some(_) }
 
-/// Whether the forms of the file have this name.
-pub fn Forms.has_design(f: Forms, name: str) -> bool { f.design_names.contains(std.text.lower(name)) }
-
 priv fn keep_picture(mut f: Forms, mut look: vba_projects.Look) -> u32 {
     let picture = std.mem.replace(mut look.picture, .None)
     let .Some(own) = picture else { return 0 }

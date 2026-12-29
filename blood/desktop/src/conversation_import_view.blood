@@ -25,7 +25,7 @@ fn import_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
         }
         let foot = if width < 380.0 { v.open_col("answer",ui.Box { gap: 8.0 }) } else { v.open_row("answer",ui.Box { gap: 8.0, justify: .SpaceBetween }) }
-        let ready = i.stage is .Setup | .Found | .Choosing | .Complete && i.sources.any(|src| src.enabled)
+        let ready = i.stage is .Setup | .Found | .Choosing | .Complete && i.sources.any({ src => src.enabled })
         press(mut v,p,"scan","","Scan & preview",.Soft,ready,.ConversationImport(.Scan))
         v.row("go",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
             press(mut v,p,"close","","Close",.Quiet,!applying,.ConversationImport(.Finish))
@@ -44,7 +44,7 @@ priv fn import_sources(i: ConversationImport, mut v: ui.View<Msg>, p: Paint, wid
     let boxes = if width < 380.0 { v.open_col("sources",ui.Box {}) } else { v.open_row("sources",ui.Box { gap: 14.0 }) }
     for k in 0..i.sources.len() { tick_row(mut v,p,"source-$k",i.sources[k].name,Flip { on: i.sources[k].enabled, can },.ConversationImport(.Source(k))) }
     v.end(move boxes)
-    if !i.sources.any(|src| src.enabled) { return }
+    if !i.sources.any({ src => src.enabled }) { return }
     page_text(mut v,"where","Cowork reads only exports inside this project. Copy them here first, then enter their paths.",p.dim)
     let found: Vec<(str,Hue)> = []
     for k in 0..i.sources.len() {

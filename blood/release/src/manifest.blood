@@ -14,7 +14,7 @@ pub struct Settings {
 pub struct Output { pub body: str, pub count: u64 }
 
 /// The target map imposes the same order as Rune, regardless of the build jobs' completion order.
-pub fn assemble(settings: Settings, fragments: [str], sign: |str| -> Option<str>) -> Output fails { updater.Error } {
+pub fn assemble(settings: Settings, fragments: [str], sign: str -> Option<str>) -> Output fails { updater.Error } {
     let version = updater.version_of(settings.version)?
     let prefix = updater.prefix(settings.owner, settings.repo, settings.tag.trim())?
     if fragments.len == 0 || fragments.len > updater.MAX_TARGETS { fail updater.refused("Invalid updater fragment count") }

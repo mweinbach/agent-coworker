@@ -22,9 +22,6 @@ pub struct SharedStrings {
 @inline
 pub fn SharedStrings.len(s: SharedStrings) -> u64 { s.ends.len() }
 
-@inline
-pub fn SharedStrings.is_empty(s: SharedStrings) -> bool { s.ends.is_empty() }
-
 /// The text with a number.
 @inline
 pub fn SharedStrings.get(s: SharedStrings, index: u64) -> Option<view str> {

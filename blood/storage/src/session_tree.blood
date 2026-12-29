@@ -31,14 +31,6 @@ pub fn SessionDb.delete_tree(mut db: SessionDb, session_id: str, if_archived_at:
     deleted
 }
 
-/// Deletes rows a late writer added for sessions that are already gone. It never looks for more ids.
-pub fn SessionDb.sweep_deleted(mut db: SessionDb, session_ids: [str]) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
-} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
-    let now = config.now_iso()
-    db.write("sweep_deleted_session_rows", |mut tx: bsqlite.Database| { delete_rows(mut tx, session_ids, now)? })?
-}
-
 /// Whether `session_id` was deleted. Ids are never reused, so this stays true.
 pub fn SessionDb.is_deleted(mut db: SessionDb, session_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     db.read(|mut tx: bsqlite.Database| -> bool {

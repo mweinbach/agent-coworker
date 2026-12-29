@@ -818,7 +818,7 @@ fn Calc.each(
     book: sheet_model.Workbook
     e: Env
     args: [Operand]
-    run: |mut Calc, [sheet_model.Value]| -> Result<sheet_model.Value, Stop>
+    run: (mut Calc, [sheet_model.Value]) -> Result<sheet_model.Value, Stop>
 ) -> Operand fails { Stop } {
     let any_many = false
     for i in 0..args.len() { any_many = any_many || is_many(args[i], e.arrays) }
@@ -837,7 +837,7 @@ fn Calc.each_position(
     book: sheet_model.Workbook
     e: Env
     args: [Operand]
-    run: |mut Calc, [sheet_model.Value]| -> Result<sheet_model.Value, Stop>
+    run: (mut Calc, [sheet_model.Value]) -> Result<sheet_model.Value, Stop>
 ) -> Operand fails { Stop } {
     let loaded: Vec<Array> = []
     let rows: u32 = 1

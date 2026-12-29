@@ -478,9 +478,6 @@ pub fn Pages.number(p: Pages, page: u64) -> Option<str> {
     .Some(doc_files.format_number(p.sheets[page].number, p.section_of(page).number_format))
 }
 
-/// Whether [[Pages.check]] is quick and keeps what it paints.
-pub fn Pages.is_short(p: Pages) -> bool { p.sheets.len() <= MAX_PAINTED }
-
 /// The first and the last page of a block of the body.
 pub fn Pages.span(p: Pages, block: u64) -> Option<(u64, u64)> {
     if block >= p.entries.len() || p.sheets.is_empty() { return .None }

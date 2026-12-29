@@ -95,7 +95,7 @@ priv fn worth_hiding(tools: [ToolDefinition]) -> Vec<str> {
 }
 
 /// In an order that is the same in each turn, or the provider's cache is of no use.
-priv fn names_of(tools: [ToolDefinition], which: |ToolDefinition| -> bool) -> Vec<str> {
+priv fn names_of(tools: [ToolDefinition], which: ToolDefinition -> bool) -> Vec<str> {
     let out: Vec<str> = []
     for t in tools { if which(t) { out.push(t.name.clone()) } }
     out.sort()

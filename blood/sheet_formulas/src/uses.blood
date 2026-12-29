@@ -3,7 +3,7 @@ namespace sheet_formulas
 
 /// Visits the cells that a formula names, also those behind defined names, until the closure gives false. Gives whether it
 /// got to the end.
-fn Calc.each_use(mut c: Calc, book: sheet_model.Workbook, key: Key, program: u32, see: |mut Calc, Place| -> bool) -> bool {
+fn Calc.each_use(mut c: Calc, book: sheet_model.Workbook, key: Key, program: u32, see: (mut Calc, Place) -> bool) -> bool {
     let p = c.code.programs[program.to_u64()]
     c.each_use_between(book, key, p.start.to_u64(), p.start.to_u64() + p.len.to_u64(), see)
 }
@@ -15,7 +15,7 @@ fn Calc.each_use_between(
     key: Key
     first: u64
     last: u64
-    see: |mut Calc, Place| -> bool
+    see: (mut Calc, Place) -> bool
 ) -> bool {
     let names: Vec<u32> = []
     let done: u64 = 0

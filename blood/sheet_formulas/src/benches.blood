@@ -82,7 +82,7 @@ fn bench_formulas() -> Vec<str> {
     all
 }
 
-fn bench_each(mut b: std.perf.Bencher, change: |mut str, str| -> bool) -> u64 {
+fn bench_each(mut b: std.perf.Bencher, change: (mut str, str) -> bool) -> u64 {
     let all = bench_formulas()
     let out = ""
     let acc: u64 = 0

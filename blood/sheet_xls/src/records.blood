@@ -235,8 +235,6 @@ fn has_bit(flags: u32, bit: u32) -> bool { flags >> bit & 1 != 0 }
 /// Sets an attribute to 1 if something is on.
 fn set_if(mut e: sheet_older.Element, name: str, is_on: bool) { if is_on { e.set(name, "1") } }
 
-fn push_some(mut e: sheet_older.Element, part: Option<sheet_older.Element>) { if part is .Some(own) { e.push(own.clone()) } }
-
 /// Four digits, such as `00AF`, the way older versions wrote passwords.
 fn short_password(check: u16) -> str {
     let out = std.bytes.Bytes.new()

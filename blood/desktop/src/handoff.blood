@@ -176,7 +176,7 @@ priv fn criteria_table(mut v: ui.View<Msg>, p: Paint, h: Handoff, only: bool, wi
     }
 }
 
-priv fn two_sides(mut v: ui.View<Msg>, width: f32, name: |mut ui.View<Msg>| -> (), left: |mut ui.View<Msg>| -> (), right: |mut ui.View<Msg>| -> ()) {
+priv fn two_sides(mut v: ui.View<Msg>, width: f32, name: (mut ui.View<Msg>) -> (), left: (mut ui.View<Msg>) -> (), right: (mut ui.View<Msg>) -> ()) {
     let room = width-34.0
     let stacked = room < 400.0
     let first = if stacked { room } else { room*0.28 }

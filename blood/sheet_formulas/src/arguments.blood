@@ -22,7 +22,7 @@ fn Calc.number_of(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operan
 
 /// Visits the cells of an area that are stored, row by row.
 @inline
-fn Calc.visit<E>(mut c: Calc, book: sheet_model.Workbook, place: Place, see: |u32, sheet_model.Cell| -> () fails E) fails { Stop, E } {
+fn Calc.visit<E>(mut c: Calc, book: sheet_model.Workbook, place: Place, see: (u32, sheet_model.Cell) -> () fails E) fails { Stop, E } {
     let rows = c.open(book, place)?
     for row in rows.range(place.area.top, place.area.bottom) {
         let cells = rows.row(row).cells_in(place.area.left, place.area.right)
@@ -32,7 +32,7 @@ fn Calc.visit<E>(mut c: Calc, book: sheet_model.Workbook, place: Place, see: |u3
 }
 
 /// Visits the values of an operand. The flag is true for a value written right into the formula.
-fn Calc.visit_values<E>(mut c: Calc, book: sheet_model.Workbook, operand: Operand, see: |sheet_model.Value, bool| -> () fails E) fails { Stop, E } {
+fn Calc.visit_values<E>(mut c: Calc, book: sheet_model.Workbook, operand: Operand, see: (sheet_model.Value, bool) -> () fails E) fails { Stop, E } {
     match operand {
         .Value(value) => see(value, true)?
         .Missing | .Held(_) => see(.Empty, true)?
@@ -55,7 +55,7 @@ fn Calc.visit_values<E>(mut c: Calc, book: sheet_model.Workbook, operand: Operan
 }
 
 /// Visits numbers as SUM does: text and logical values in cells do not count.
-fn Calc.visit_numbers(mut c: Calc, book: sheet_model.Workbook, args: [Operand], see: |f64| -> ()) fails { Stop } {
+fn Calc.visit_numbers(mut c: Calc, book: sheet_model.Workbook, args: [Operand], see: f64 -> ()) fails { Stop } {
     for i in 0..args.len() {
         match args[i] {
             .Value(value) => see(to_serial(value, book.date1904)?)
@@ -123,7 +123,7 @@ fn Calc.area_arg(mut c: Calc, operand: Operand) -> Place fails { Stop } {
 }
 
 /// An array whose values are made one by one.
-fn Calc.build(mut c: Calc, rows: u32, cols: u32, make: |u32, u32| -> sheet_model.Value) -> Operand fails { Stop } {
+fn Calc.build(mut c: Calc, rows: u32, cols: u32, make: (u32, u32) -> sheet_model.Value) -> Operand fails { Stop } {
     let cells = rows.to_u64() * cols.to_u64()
     if cells > MAX_ARRAY_CELLS { fail .TooMuchWork }
     if cells == 0 { fail .Error(.Calc) }

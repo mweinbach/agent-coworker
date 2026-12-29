@@ -94,7 +94,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
         if s.error != "" || s.prompt.is_some() { return false }
         if !sent && s.pending.is_empty() && s.link is .Open {
             if !previewed && !previewing {
-                if !s.browser.items.any(|entry| entry.name == "Desktop fixture.md") {
+                if !s.browser.items.any({ entry => entry.name == "Desktop fixture.md" }) {
                     s.error = "The workspace listing did not include the test file."
                     return false
                 }
@@ -104,7 +104,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
                 let .Ok(job) = try s.work.pop() else { s.error = "The preview was not scheduled."; return false }
                 let .Inspect { stamp, path, bytes } = move job else { return false }
                 s.accept_job(.Document { stamp, result: try document(path,move bytes) })
-                if !s.preview.text.read.parts.any(|part| part.text.contains("Native preview")) {
+                if !s.preview.text.read.parts.any({ part => part.text.contains("Native preview") }) {
                     s.error = "The preview did not render the local document."
                     return false
                 }

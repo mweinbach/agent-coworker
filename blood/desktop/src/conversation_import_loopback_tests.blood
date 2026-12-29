@@ -84,7 +84,7 @@ test "conversation import uses isolated exports and the real desktop worker only
                 let id = s.chats[j].id.clone()
                 s.act(.Select(id.clone()))
                 assert import_replies(mut s,w)
-                assert s.active == id && !s.loading && s.feed.rows.any(|row| row.text.contains("synthetic import question"))
+                assert s.active == id && !s.loading && s.feed.rows.any({ row => row.text.contains("synthetic import question") })
             }
             std.sys.Stdio.eprintln("Conversation import loopback passed. Two synthetic chats saved, refreshed, skipped on rescan and opened from history.")
         }

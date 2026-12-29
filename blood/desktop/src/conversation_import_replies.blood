@@ -69,7 +69,7 @@ fn State.read_import_preview(mut s: State, v: std.json.Value) -> bool {
         if item.get_view("warnings") is .Some(.List { items: notes }) && notes.len() > 32 { return false }
         let .Ok(chat) = try wire.decode<protocol.ImportedConversation>(item) else { return false }
         let source = import_tag(chat.source)
-        if !s.importer.sources.any(|src| src.enabled && src.available && src.kind == source) { return false }
+        if !s.importer.sources.any({ src => src.enabled && src.available && src.kind == source }) { return false }
         let fp = chat.fingerprint
         if fp.is_empty() || fp.len() > 128 || import_label(fp,128) != fp || seen.contains(fp) { return false }
         seen.insert(fp.clone(),rows.len())

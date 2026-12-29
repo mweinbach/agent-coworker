@@ -198,7 +198,7 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
 }
 
 /// The frame of code and terminals: a line with a name and a copy button, and the text.
-priv fn code_frame(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, picture: str, title: str, copy: str, body: |mut ui.View<Msg>, Paint| -> ()) {
+priv fn code_frame(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, picture: str, title: str, copy: str, body: (mut ui.View<Msg>, Paint) -> ()) {
     let q = p.on(p.code)
     let mark = "${b.key}#${n.id}"
     v.col("code",ui.Box { style: v.style(ui.Style { bg: .Some(p.code), radius: 8.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>

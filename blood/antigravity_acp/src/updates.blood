@@ -43,7 +43,7 @@ pub fn Updates.new(turn: str, session: str) -> Updates { Updates { turn: turn.cl
 
 /// Reads the `params` of one notice and adds what it means to `out`. `ours` gives the tool of Cowork's for the name
 /// that Antigravity uses, if there is one.
-pub fn Updates.add(mut u: Updates, params: std.json.Value, ours: |str| -> Option<str>, mut out: Vec<inference.StreamEvent>) {
+pub fn Updates.add(mut u: Updates, params: std.json.Value, ours: str -> Option<str>, mut out: Vec<inference.StreamEvent>) {
     if loose.string_at(params, "sessionId") is .Some(id) { if id != u.session { return } }
     let update = loose.member(params, "update") ?? params.clone()
     if kind_of(update) is "agent_thought_chunk" | "agent_message_chunk" | "tool_call" { u.refused = .None }
@@ -129,7 +129,7 @@ priv fn Updates.end_text(mut u: Updates, mut out: Vec<inference.StreamEvent>) {
     u.text.next += 1
 }
 
-priv fn Updates.use_tool(mut u: Updates, id: str, update: std.json.Value, ours: |str| -> Option<str>, mut out: Vec<inference.StreamEvent>) {
+priv fn Updates.use_tool(mut u: Updates, id: str, update: std.json.Value, ours: str -> Option<str>, mut out: Vec<inference.StreamEvent>) {
     let c = u.calls.remove(id) ?? Call {}
     if !c.ended {
         if update is .Object { keys, values } {
@@ -160,7 +160,7 @@ priv fn Updates.use_tool(mut u: Updates, id: str, update: std.json.Value, ours: 
 }
 
 /// Whether the call has another name now.
-priv fn Call.rename(mut c: Call, update: std.json.Value, ours: |str| -> Option<str>) -> bool {
+priv fn Call.rename(mut c: Call, update: std.json.Value, ours: str -> Option<str>) -> bool {
     // An update can leave out what the first notice said, such as the name of the wrapper.
     let fields = config_core.object_value(c.fields)
     let known = unwrapped(fields)

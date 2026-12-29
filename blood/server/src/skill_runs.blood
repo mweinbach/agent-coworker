@@ -44,7 +44,7 @@ fn skill_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clien
                 sticky.with_mutex { mut c => c.answer_late(ask.to,frame) }
             }
             .None => if std.sys.Clock.now() > checked + SKILL_CHECK_NS {
-                if skill_is_due(home) && !chats_running(sticky) { let _ = try run_skills(home,sticky,.Due) }
+                if skill_is_due(home) && !chats_running(sticky) { let _ = (try run_skills(home,sticky,.Due)).is_ok() }
                 checked = std.sys.Clock.now()
             }
         }
@@ -327,7 +327,7 @@ fn restore_skill(home: harness.Home, name: str) needs { ExtensionIo } fails { pr
         }
         change_skill_state<()>(home) { mut s => let _ = s.backups.shift_remove(b.key) }?
         let _ = config.removed(backup_note_path(home,b.key))
-        let _ = try remove_installation(kept)
+        let _ = (try remove_installation(kept)).is_ok()
     }
 }
 

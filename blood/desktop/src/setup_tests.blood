@@ -84,7 +84,7 @@ test "skip requires confirmation and can be undone or reopened without any works
     assert s.screen == .Settings && s.settings == .Desktop
     s.act(.Navigate(.Onboarding))
     assert s.setup.step == 0 && s.setup.status == .Pending && s.screen == .Onboarding
-    assert s.effects.all(|e| e is .Remember)
+    assert s.effects.all({ e => e is .Remember })
     skip_guide(mut s)
     s.effects.clear()
     s.act(.Navigate(.Projects))
@@ -154,7 +154,7 @@ test "setup handles native shortcuts before opening a window on disk" {
     win.invalidate()
     let _ = win.step_with(s,mut host,ui.OutlineText {},draw)
     win.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw,on_scene)
-    assert s.root == "" && s.effects.any(|e| e is .OpenTyped { path: "/Example/Chosen folder", make: false })
+    assert s.root == "" && s.effects.any({ e => e is .OpenTyped { path: "/Example/Chosen folder", make: false } })
     s.act(.Workspace("/Example/Chosen folder"))
     assert !s.choosing_first_project && s.root == "/Example/Chosen folder" && s.screen == .Onboarding
     assert s.setup.step == 1 && !s.setup_can_continue() && s.reconnect
@@ -200,7 +200,7 @@ test "setup first chat starters are editable unsent drafts and preserve existing
     s.act(.Setup(.Starter(0)))
     assert s.model == chosen.model && s.provider == chosen.provider && s.next_model == chosen.model
     assert s.screen == .Chat && s.draft_text() == choices[0].2 && s.setup.status == .Completed
-    assert !s.effects.any(|e| e is .Send(_)) && !s.starting && !s.waiting
+    assert !s.effects.any({ e => e is .Send(_) }) && !s.starting && !s.waiting
     let another = fixture("setup-starters")
     another.set_draft("Do not replace me.")
     another.act(.Setup(.Starter(1)))

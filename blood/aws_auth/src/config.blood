@@ -187,13 +187,6 @@ pub fn parse_aws_config(config_ini: Option<str>, credentials_ini: Option<str>) -
     }
 }
 
-pub fn AwsProfileSet.empty() -> AwsProfileSet {
-    AwsProfileSet {
-        profiles: Map.new(),
-        sso_sessions: Map.new(),
-    }
-}
-
 pub fn AwsProfileSet.wipe(mut ps: AwsProfileSet) {
     for i in 0..ps.profiles.len() {
         ps.profiles.with_value_mut(i) { mut inner => wipe_str_map(mut inner) }

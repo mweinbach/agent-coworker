@@ -74,12 +74,6 @@ fn Slide.strip(s: Slide, area: sheet_model.Area, first: u32, last: u32) -> sheet
     if s.columns { sheet_model.Area.new(area.top, first, area.bottom, last) } else { sheet_model.Area.new(first, area.left, last, area.right) }
 }
 
-/// The cells that are added or taken away.
-fn Slide.gap(s: Slide) -> sheet_model.Area {
-    if s.columns { sheet_model.Area.new(s.first, s.at, s.last, s.at + s.count - 1) }
-        else { sheet_model.Area.new(s.at, s.first, s.at + s.count - 1, s.last) }
-}
-
 /// Whether an area has only columns whose cells slide, or only such rows.
 fn Slide.holds(s: Slide, area: sheet_model.Area) -> bool {
     if s.columns { area.top >= s.first && area.bottom <= s.last } else { area.left >= s.first && area.right <= s.last }
@@ -173,7 +167,7 @@ fn Slide.moved_corner(s: Slide, c: sheet_formulas.Corner, to: u32) -> sheet_form
 /// Goes over the references of a formula to one sheet. `change` gives what stands in their place, or none for one that is lost.
 /// Writes the new formula to `out` and says so when any is another one now. A formula that can't be read stays as it is.
 fn change_references(
-    mut out: str, formula: str, sheet: str, own_sheet: bool, change: |sheet_formulas.Reference| -> Option<sheet_formulas.Reference>,
+    mut out: str, formula: str, sheet: str, own_sheet: bool, change: sheet_formulas.Reference -> Option<sheet_formulas.Reference>,
 ) -> bool {
     out.clear()
     let tokens = sheet_formulas.tokenize(formula) catch { sheet_formulas.Error { .. } => return false }
@@ -354,13 +348,13 @@ fn store_parts(mut x: office_files.Xml, rules: [SlidRule]) fails { office_files.
                 x.detach(copy)
                 let areas = own.parts[0].areas.clone()
                 for area in own.parts[1].areas { areas.push(area) }
-                set_rule_areas(mut x, own.item, list_of(areas))
+                set_rule_areas(mut x, own.item, sheet_model.area_list(areas))
                 continue
             }
         }
         for n in 0..items.len() {
             let part: view SlidPart = own.parts[n]
-            let list = list_of(part.areas)
+            let list = sheet_model.area_list(part.areas)
             if (rule_areas(x, items[n]) ?? "") != list { set_rule_areas(mut x, items[n], list) }
             let nodes = formulas_in(x, items[n], RULE_FORMULAS)
             for k in 0..std.num.min(nodes.len(), part.texts.len()) { if x.text(nodes[k]) != part.texts[k] { x.set_text(nodes[k], part.texts[k]) } }

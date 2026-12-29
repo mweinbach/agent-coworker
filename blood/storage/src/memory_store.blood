@@ -139,7 +139,7 @@ priv fn MemoryStore.scopes(store: MemoryStore, scope: Option<MemoryScope>) -> Ve
 priv fn MemoryStore.with_read<T>(
     store: MemoryStore,
     scope: MemoryScope,
-    body: |mut bsqlite.Database| -> T from { body } fails E,
+    body: (mut bsqlite.Database) -> T from { body } fails E,
 ) -> Option<T> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError, E } {
     let path = if scope is .User { store.user_db } else { store.workspace_db }
     let dir = std.path.parent_in(std.path.host_flavor(), path) catch {
@@ -178,7 +178,7 @@ priv fn MemoryStore.with_read<T>(
 priv fn MemoryStore.with_db<T>(
     store: MemoryStore,
     scope: MemoryScope,
-    body: |mut bsqlite.Database| -> T from { body } fails E,
+    body: (mut bsqlite.Database) -> T from { body } fails E,
 ) -> T needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError, E } {
     let path = if scope is .User { store.user_db } else { store.workspace_db }
     let dir = std.path.parent_in(std.path.host_flavor(), path) catch {
@@ -274,7 +274,7 @@ fn import_markdown(mut db: bsqlite.Database, dir: str, root: str, max_file: u64,
         if content.is_empty() { continue }
         found.push(Memory { id: id.clone(), scope: .User, content, created_at: now.clone(), updated_at: now.clone() })
     }
-    db.transaction_immediate(|mut tx: bsqlite.Database| {
+    db.transaction_immediate { mut tx =>
         // Another process may have been faster.
         if imported(mut tx)? { return }
         for m in found {
@@ -282,7 +282,7 @@ fn import_markdown(mut db: bsqlite.Database, dir: str, root: str, max_file: u64,
             if tx.query_params("SELECT 1 FROM memories WHERE id = ?1", [text(m.id)])?.is_empty() { add_memory(mut tx, m)? }
         }
         run(mut tx, "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_import_done', '1')")?
-    })?
+    }?
 }
 
 priv fn find_markdown(dir: str, prefix: str, root: str, mut seen: Set<str>, mut out: Vec<(str, str)>) needs { std.sys.Fs } fails {

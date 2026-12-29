@@ -310,13 +310,13 @@ fn Editor.has_visible_besides(e: Editor, sheet: u64) -> bool {
 }
 
 /// Calculates formulas again that are `wanted`, or that use a name whose formula is.
-fn Editor.touch_users(mut e: Editor, wanted: |str| -> bool) { e.touch_users_in("") { formula => wanted(formula) } }
+fn Editor.touch_users(mut e: Editor, wanted: str -> bool) { e.touch_users_in("") { formula => wanted(formula) } }
 
 /// Calculates the formulas again that use a table.
 fn Editor.touch_table_users(mut e: Editor, table: str) { e.touch_users_in(table) { formula => sheet_formulas.uses_name(formula, table) } }
 
 /// The same as [[Editor.touch_users]]. With the name of a table, formulas in it that leave out this name are users too.
-fn Editor.touch_users_in(mut e: Editor, table: str, wanted: |str| -> bool) {
+fn Editor.touch_users_in(mut e: Editor, table: str, wanted: str -> bool) {
     let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
     let names: Vec<(str, str)> = []
     if x.child(x.root(), "definedNames") is .Some(list) {

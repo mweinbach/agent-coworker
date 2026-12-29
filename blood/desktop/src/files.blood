@@ -412,7 +412,7 @@ fn post_alert(chat: str, mut posted: Map<str,str>) -> bool needs { std.sys.Proce
 /// Each alert has a name of its own. While Cowork is in front, macOS only lists one that has the name of an alert that
 /// it still lists, and doesn't show it.
 fn send_alert(chat: str, mut posted: Map<str,str>) -> bool needs { std.sys.Clock, ui_desktop.Host } {
-    if posted.remove(chat) is .Some(old) { let _ = try ui_desktop.dismiss_notification(old) }
+    if posted.remove(chat) is .Some(old) { let _ = (try ui_desktop.dismiss_notification(old)).is_ok() }
     let name = "$ALERT${std.sys.Clock.wall().ns}:$chat"
     if (try ui_desktop.notify(ui_desktop.Notification { title: "Cowork", body: ALERT_WORDS, identifier: .Some(name.clone()) })).is_err() { return false }
     posted.insert(chat.clone(),name)
@@ -489,7 +489,7 @@ priv fn tree_note(mut v: ui.View<Msg>, p: Paint, words: str) {
     v.row("note",ui.Box { pad: ui.Insets.all(8.0) }) { mut v => paragraph(mut v,"words",words,p.dim) }
 }
 
-priv fn tree_line(mut v: ui.View<Msg>, key: str, depth: u64, body: |mut ui.View<Msg>| -> ()) {
+priv fn tree_line(mut v: ui.View<Msg>, key: str, depth: u64, body: (mut ui.View<Msg>) -> ()) {
     v.row(key,ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets { left: 24.0+16.0*depth.to_f32() } }) { mut v => body(mut v) }
 }
 
@@ -557,7 +557,7 @@ priv fn rename_entry(s: State, e: Entry, depth: u64, mut v: ui.View<Msg>, p: Pai
 }
 
 /// A row of the tree with a field for a name. `ends` are what Enter and Escape do.
-fn name_row(s: State, key: str, label: str, depth: u64, move ends: (Msg,Msg), mut v: ui.View<Msg>, p: Paint, icon: |mut ui.View<Msg>| -> ()) {
+fn name_row(s: State, key: str, label: str, depth: u64, move ends: (Msg,Msg), mut v: ui.View<Msg>, p: Paint, icon: (mut ui.View<Msg>) -> ()) {
     let bad = s.browser.rename_error != ""
     let (done,cancel) = move ends
     v.col(key,ui.Box { gap: 2.0 }) { mut v =>
@@ -623,20 +623,5 @@ fn project_attachment(path: str) -> bool {
 fn State.scan_starters(mut s: State) {
     if !s.project_folder() || s.link != .Open || s.reconnect || s.pending.len() > 16 { return }
     s.list_folder("",true)
-}
-
-fn starters_from_project(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let shown: u64 = 0
-    for i in 0..std.num.min(128,s.browser.items.len()) {
-        let e = s.browser.items[i]
-        if e.folder || e.bytes > MAX_FILE || !project_attachment(e.name) { continue }
-        if shown == 0 { line(mut v,"From this project",p.dim,13.0,1) }
-        v.row_ix(i,ui.Box { gap: 8.0, align: .Center, max_w: 692.0 }) { mut v =>
-            nav(mut v,p,"file",shorten(e.name,52),false,.ViewFile(e.path.clone()))
-            action(mut v,p,"add","Attach",.Soft,.File(.Attach(e.path.clone())))
-        }
-        shown += 1
-        if shown == 3 { break }
-    }
 }
 

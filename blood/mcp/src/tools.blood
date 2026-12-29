@@ -54,7 +54,7 @@ fn Connection.list_tools(c: Connection) needs { Host, Io } fails { Failure } {
 }
 
 /// Reads all pages of a list until `each` says false. False if there are too many.
-fn Connection.each_page(c: Connection, method: str, who: Who, each: (std.json.Value) -> bool) -> bool needs { Host, Io } fails { Failure } {
+fn Connection.each_page(c: Connection, method: str, who: Who, each: std.json.Value -> bool) -> bool needs { Host, Io } fails { Failure } {
     let seen: Set<str> = Set.new()
     let params: std.json.Value = .Null
     for _ in 0..MOST_PAGES {

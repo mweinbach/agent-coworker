@@ -123,9 +123,6 @@ pub fn Cues.of(timeline: Timeline) -> Cues {
 /// The effects on a shape or any part of it, in the order of [[Timeline.effects]].
 pub fn Cues.places(c: Cues, shape: str) -> Vec<EffectPlace> { c.by_shape.get_cloned(shape) ?? [] }
 
-/// Whether any effect is on a shape or a part of it.
-pub fn Cues.has(c: Cues, shape: str) -> bool { c.by_shape.contains(shape) }
-
 /// An effect that something takes part in, and when it starts for it.
 @derive(Copy, Eq)
 struct Cue { effect: u64, begin: f64 }
@@ -144,9 +141,6 @@ pub struct Cast {
     priv runs: Vec<Run> = [],
     priv cues: Vec<Cue> = [],
 }
-
-/// Whether nothing ever changes it.
-pub fn Cast.is_empty(c: Cast) -> bool { c.cues.is_empty() }
 
 /// The effects on a part of a shape itself. Those on the whole shape are asked for apart, because they move all parts together.
 pub fn Cues.part(c: Cues, timeline: Timeline, shape: str, part: Part) -> Cast {

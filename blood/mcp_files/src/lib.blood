@@ -62,7 +62,7 @@ fn Place.read(p: Place, dirs: config.ConfigDirs) -> Option<str> needs { std.sys.
 priv fn Place.real(p: Place) -> str needs { std.sys.Fs } { if p.scope is .User && !p.is_secret { config.canonicalize(p.path) } else { p.path.clone() } }
 
 /// Changes the file while no other Cowork can. `change` gets its text, or none.
-fn Place.change<E>(p: Place, dirs: config.ConfigDirs, change: (Option<str>) -> str fails E) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error, E } {
+fn Place.change<E>(p: Place, dirs: config.ConfigDirs, change: Option<str> -> str fails E) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error, E } {
     if p.scope is .Workspace { check_unlinked(dirs.project_cowork, p.path)? }
     let lock = config.FileLock.acquire(p.path, config.file_lock_root(dirs.user.root), config.FileLockOptions {}) catch {
         std.sys.IoError { kind, .. } => fail error("Can't lock ${p.path}: ${reason(kind)}")

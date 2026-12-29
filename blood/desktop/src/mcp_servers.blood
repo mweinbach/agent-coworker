@@ -166,7 +166,7 @@ priv fn State.save_server(mut s: State) {
             // The server would replace the other one, and give this one its saved key.
             let name = s.pages.text("server name").trim()
             let place = if d.folder { "workspace" } else { "user" }
-            if name != d.old && s.pages.servers.list.view_of().any(|c| c.name == name && c.source == place) {
+            if name != d.old && s.pages.servers.list.view_of().any({ c => c.name == name && c.source == place }) {
                 s.pages.servers.fault = "A connector with this name exists already."
                 return
             }
@@ -186,7 +186,7 @@ priv fn server_base(raw: std.json.Value) -> std.json.Value { copied(raw,LIST_ONL
 /// An object with the fields of `v` that are not in `out_names`.
 priv fn copied(v: std.json.Value, out_names: [str]) -> std.json.ObjectBuilder {
     let o = std.json.object()
-    if v is .Object { keys, values } { for i in 0..std.num.min(keys.len(),values.len()) { let key = keys[i]; if !out_names.any(|x| x == key) { o.push(key,values[i].clone()) } } }
+    if v is .Object { keys, values } { for i in 0..std.num.min(keys.len(),values.len()) { let key = keys[i]; if !out_names.any({ x => x == key }) { o.push(key,values[i].clone()) } } }
     o
 }
 
@@ -194,7 +194,7 @@ priv fn copied(v: std.json.Value, out_names: [str]) -> std.json.ObjectBuilder {
 priv fn server_config(o: Pages, d: ServerDraft) -> Result<std.json.Value,str> {
     let name = o.text("server name").trim()
     if name == "" { return .Err("Server name is required.") }
-    if name.len() > 128 || std.bytes.of_str(name).any(|c| !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+    if name.len() > 128 || std.bytes.of_str(name).any({ c => !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') }) {
         return .Err("Server name may contain only letters, digits, '.', '_', or '-'.")
     }
     let retries = o.text("server retries").trim()
@@ -314,7 +314,7 @@ priv fn split_args(words: str) -> Option<Vec<str>> {
 priv fn joined_args(args: Vec<str>) -> str {
     let out: Vec<str> = []
     for a in args {
-        let plain = a != "" && !std.bytes.of_str(a).any(|c| c <= 32 || c == '"' || c == '\'' || c == '\\')
+        let plain = a != "" && !std.bytes.of_str(a).any({ c => c <= 32 || c == '"' || c == '\'' || c == '\\' })
         out.push(if plain { a.clone() } else { "\"${a.replace("\\","\\\\").replace("\"","\\\"")}\"" })
     }
     std.text.join(out," ")
@@ -325,7 +325,7 @@ fn ServersPage.adopt(mut o: ServersPage, event: std.json.Value) {
     o.loaded = true
     o.problem = ""
     for item in loose.items_of(get(event,"servers")) { if o.list.len() < 1024 { if Connector.read(item) is .Some(c) { o.list.push(move c) } } }
-    o.list.sort_by(|a,b| { let (x,y) = (source_rank(a.source),source_rank(b.source)); if x != y { if x < y { .Less } else { .Greater } } else { a.name.lower().cmp(b.name.lower()) } })
+    o.list.sort_by({ a,b => let (x,y) = (source_rank(a.source),source_rank(b.source)); if x != y { if x < y { .Less } else { .Greater } } else { a.name.lower().cmp(b.name.lower()) } })
     o.warnings.clear()
     for w in strings(event,"warnings",20) { o.warnings.push(shorten(w,400)) }
     for f in loose.items_of(get(event,"files")) { if o.warnings.len() < 20 && string(f,"parseError") != "" { o.warnings.push(shorten("${string(f,"path")}: ${string(f,"parseError")}",400)) } }

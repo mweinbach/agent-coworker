@@ -10,7 +10,7 @@ priv fn can_pick_starters(s: State) -> bool {
 }
 
 fn State.pick_starter_files(mut s: State) {
-    if can_pick_starters(s) && !s.effects.any(|e| e is .StarterFiles) { s.effects.push(.StarterFiles) }
+    if can_pick_starters(s) && !s.effects.any({ e => e is .StarterFiles }) { s.effects.push(.StarterFiles) }
 }
 
 /// The picker returns absolute paths. Retain only relative names and keep
@@ -73,8 +73,8 @@ fn landing_hints(s: State) -> Vec<(str,str,str)> {
             "Write a concise brief of the main points in the selected project files.",files)))
         return move cards
     }
-    if has_project(s) && s.browser.folder == s.root && s.browser.items.any(|e| !e.folder
-        && e.name is "Cargo.toml" | "package.json" | "go.mod" | "pyproject.toml" | "CMakeLists.txt") {
+    if has_project(s) && s.browser.folder == s.root && s.browser.items.any({ e => !e.folder
+        && e.name is "Cargo.toml" | "package.json" | "go.mod" | "pyproject.toml" | "CMakeLists.txt" }) {
         return [
             ("Summarize this repo","Get oriented in the codebase",
                 "Summarize this repository: structure, main technologies, and how to get started."),
@@ -200,7 +200,7 @@ priv fn starter_picker(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
     let selected = !s.starter_files.is_empty()
     let style = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 7.0 })
     // A folder with nothing in it has no files to choose.
-    let empty = s.browser.folder == s.root && !s.browser.items.any(|e| !e.name.starts_with("."))
+    let empty = s.browser.folder == s.root && !s.browser.items.any({ e => !e.name.starts_with(".") })
     v.row("selection",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 4.0 }) { mut v =>
         if selected {
             let label = label_style(mut v,p.dim,13.0)

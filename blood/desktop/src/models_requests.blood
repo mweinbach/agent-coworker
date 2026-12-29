@@ -65,7 +65,7 @@ fn State.model_options(s: State, provider: str) -> Vec<(str,str)> {
 
 /// Whether every needed field of a provider's form has something in it. The computer's own AWS sign-in needs none.
 fn State.config_ready(s: State, provider: str, m: SignIn) -> bool {
-    !m.fields.any(|f| f.required && s.pages.text(config_form(provider,m.method,f)).trim() == "")
+    !m.fields.any({ f => f.required && s.pages.text(config_form(provider,m.method,f)).trim() == "" })
 }
 
 fn State.models_action(mut s: State, move a: ModelsAction) {
@@ -77,7 +77,7 @@ fn State.models_action(mut s: State, move a: ModelsAction) {
             s.pages.ask = .Nothing
             // A search could hide the row that opens.
             let _ = s.pages.form.remove("provider search")
-            if s.providers.any(|x| x.id == id && s.awaits_access(x)) { s.review_access(id); return }
+            if s.providers.any({ x => x.id == id && s.awaits_access(x) }) { s.review_access(id); return }
             // So that it opens in view, however long the list is.
             s.pages.models.lead = id.clone()
             s.open_provider(id)
@@ -135,7 +135,7 @@ fn State.models_action(mut s: State, move a: ModelsAction) {
         .UseProvider(id) => {
             let usual = if s.provider_named(id) is .Some(p) { p.model.clone() } else { "" }
             let list = s.model_options(id)
-            let model = if list.any(|x| x.0 == usual) { usual } else if list.is_empty() { "" } else { list[0].0.clone() }
+            let model = if list.any({ x => x.0 == usual }) { usual } else if list.is_empty() { "" } else { list[0].0.clone() }
             if model == "" { s.error = "Turn on a model of ${s.provider_title(id)} first."; return }
             s.use_default(id,model)
         }
@@ -176,7 +176,7 @@ priv fn State.open_provider(mut s: State, id: str) {
     s.pages.models.method = ""
     if !s.pending_auth { s.challenge = .None }
     s.pages.models.open = id.clone()
-    if s.providers.any(|x| x.id == id && s.awaits_access(x)) { return }
+    if s.providers.any({ x => x.id == id && s.awaits_access(x) }) { return }
     if client_app(id) != "" && !s.pages.models.runtimes.contains(id) { s.check_runtime(id,false) }
     if id == "lmstudio" && s.pages.models.studio.is_none() && !s.pages.options.no_studio { s.studio_request(STUDIO) }
 }
@@ -192,7 +192,7 @@ fn State.awaits_access(s: State, x: Provider) -> bool { s.must_allow(x.id) && !s
 /// Opens the page that says what a provider would do. Behind it, the provider is open and first in the list.
 fn State.review_access(mut s: State, id: str) {
     s.start_setup(true)
-    if s.screen != .Onboarding || !s.providers.any(|x| x.id == id) { return }
+    if s.screen != .Onboarding || !s.providers.any({ x => x.id == id }) { return }
     s.show_in_setup(id)
     s.provider_permission(.Request)
     s.setup_models.direct = s.setup_models.requested.is_some()
@@ -246,7 +246,7 @@ priv fn State.check_runtime(mut s: State, id: str, latest: bool) { s.runtime_req
 
 priv fn State.runtime_request(mut s: State, method: str, id: str, more: (str,std.json.Value)) {
     let r = s.pages.models.runtimes.get_cloned(id) ?? Runtime {}
-    if r.busy || s.link != .Open || !s.providers.any(|p| p.id == id) { return }
+    if r.busy || s.link != .Open || !s.providers.any({ p => p.id == id }) { return }
     r.busy = s.issue(method,loose.object([("provider",loose.text(id)),more.clone()]),"",id)
     s.pages.models.runtimes.insert(id.clone(),move r)
 }

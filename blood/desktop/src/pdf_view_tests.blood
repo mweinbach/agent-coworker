@@ -83,7 +83,7 @@ test "words of a PDF are chosen and copied, and links go to pages and ask before
         assert t.s.pdf.doc[0].here == 2
         t.does(.Go(0))
         t.press(240.0,317.0,1)
-        assert t.s.effects.any(|e| e is .OpenUrl("https://example.com/rooms"))
+        assert t.s.effects.any({ e => e is .OpenUrl("https://example.com/rooms") })
     }
 }
 

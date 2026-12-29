@@ -57,7 +57,7 @@ pub fn Sheet.add_scenarios(mut sheet: Sheet, s: Scenarios, mut book: Book) {
         let at = chosen ?? continue
         if at < places.len() && places[at] is .Some(place) { out.set(name, "$place") }
     }
-    if !s.results.is_empty() { out.set("sqref", area_list(s.results[..std.num.min(s.results.len(), MAX_SCENARIO_CELLS)])) }
+    if !s.results.is_empty() { out.set("sqref", sheet_model.area_list(s.results[..std.num.min(s.results.len(), MAX_SCENARIO_CELLS)])) }
     for element in own { out.push(element.clone()) }
     if !out.children.is_empty() { sheet.add(out) }
 }

@@ -11,14 +11,13 @@ test "terminal permissions stop at -- and cannot modify another sidecar" {
 }
 
 test "flags can be combined and -- protects all later prompts" {
-    let a = parse_args(["-cyp8765","--dir=/docs","--","--provider"] )?
+    let a = parse_args(["-yp8765","--dir=/docs","--","--provider"] )?
     assert a.options.yolo && a.options.port == 8765 && a.options.dir == "/docs"
     assert a.prompt == .Some("--provider")
     assert parse_args(["-d.","-p=0"])?.options.dir == "."
     assert parse_args(["--port","65535"])?.options.port == 65535
     assert parse_args(["--","help"])?.prompt == .Some("help")
     assert parse_args(["help"])?.help == HELP
-    assert parse_args(["migrate-agent-config"])?.migrate
     for bad in ["--dir=", "--dir", "--port=-1", "--port=65536", "-p1234567890123456789012345", "-你", "--unknown"] {
         assert (try parse_args([bad.clone()])).is_err()
     }

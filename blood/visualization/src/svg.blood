@@ -11,8 +11,6 @@ pub const VISUALIZATION_MAX_SIDE: u32 = 1600
 pub const VISUALIZATION_MAX_PIXELS: u32 = 1_200_000
 /// Canonical default SVG XML namespace URI.
 pub const SVG_NAMESPACE: str = "http://www.w3.org/2000/svg"
-/// Default bundled font family expected for sanitized SVG text rendering.
-pub const DEFAULT_FONT_FAMILY: str = "Noto Sans"
 /// Total abstract rasterization work budget matching `svg.rs::paint_budget`.
 pub const PAINT_BUDGET_LIMIT: f64 = 16_000_000.0
 

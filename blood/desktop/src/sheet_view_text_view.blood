@@ -231,7 +231,7 @@ priv fn pane_key(key: ui.KeyIn, mods: ui.Mods, one_line: bool, move room: PaneRo
 }
 
 /// A text that can be changed, `w` wide and `h` high. `send` gets what is done in it.
-fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: PaneLook, send: |move PaneDo| -> Msg) {
+fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: PaneLook, send: (move PaneDo) -> Msg) {
     let face = font(look.size,look.face)
     let each = if look.is_hidden { v.measure_text("•",face)+1.0 } else { std.num.max(v.measure_text("MMMMMMMMMM",face)/10.0,1.0) }
     let has_lines = look.is_code

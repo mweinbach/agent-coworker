@@ -29,7 +29,7 @@ fn State.signin_methods(mut s: State, event: std.json.Value) {
                 let valid = for pos in 0..fields.len() {
                     let x = fields[pos]
                     let name = string(x,"id")
-                    if name.is_empty() || name.len() > 64 || form.any(|it| it.id == name) || invalid_credential(name) {
+                    if name.is_empty() || name.len() > 64 || form.any({ it => it.id == name }) || invalid_credential(name) {
                         break false
                     }
                     let title = shorten(string(x,"label"),80)
@@ -221,7 +221,7 @@ priv fn config_values(method: SignIn, input: str) -> Option<std.json.Value> {
     for i in 0..keys.len() {
         let name = keys[i]
         let .Some(v) = values[i].as_str() else { return .None }
-        if !method.fields.any(|field| field.id == name) || invalid_credential(v) || !used.insert(name.clone()) { return .None }
+        if !method.fields.any({ field => field.id == name }) || invalid_credential(v) || !used.insert(name.clone()) { return .None }
         params.push(name,loose.text(v))
     }
     for field in method.fields {

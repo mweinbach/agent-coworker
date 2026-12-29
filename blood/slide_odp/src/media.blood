@@ -6,8 +6,6 @@ const MAX_PICTURES: u64 = 20000
 const MAX_UNPACKED: u64 = 67108864
 /// A clear picture of one point, for programs that can't show what is over it.
 const CLEAR_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII="
-/// 96 points to the inch.
-const POINT: i64 = 9525
 const SVG_EXTENSION: str = "<a:extLst><a:ext uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\"><asvg:svgBlip xmlns:asvg=\"http://schemas.microsoft.com/office/drawing/2016/SVG/main\" r:embed=\""
 
 /// A picture in the new file.

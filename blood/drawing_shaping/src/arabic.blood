@@ -2,14 +2,7 @@
 
 namespace drawing_shaping
 
-// What a letter becomes, in `GlyphInfo.extra`. The first seven are the features of `ARABIC_FEATURES`.
-priv const FORM_ISOL: u8 = 0
-priv const FORM_FINA: u8 = 1
-priv const FORM_FIN2: u8 = 2
-priv const FORM_FIN3: u8 = 3
-priv const FORM_MEDI: u8 = 4
-priv const FORM_MED2: u8 = 5
-priv const FORM_INIT: u8 = 6
+// What a letter becomes, in `GlyphInfo.extra`. Indices 0..6 match `ARABIC_FEATURES`.
 priv const FORM_NONE: u8 = 7
 /// A piece of a mark that is stretched over a word, and one that is repeated for that.
 priv const STRETCH_FIXED: u8 = 8

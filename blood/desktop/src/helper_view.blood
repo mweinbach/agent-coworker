@@ -210,7 +210,7 @@ fn State.lend_pictures(mut s: State) {
 }
 
 /// Runs `work` for the helper with the pictures and the numbers of the window.
-fn State.with_helper(mut s: State, work: |mut State| -> ()) {
+fn State.with_helper(mut s: State, work: (mut State) -> ()) {
     let h = s.helper.pop() ?? return
     let own = std.mem.replace(mut h.shots,std.mem.replace(mut s.shots,Shots {}))
     h.serial = s.serial

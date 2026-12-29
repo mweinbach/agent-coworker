@@ -117,7 +117,7 @@ pub fn Scheme.color(s: Scheme, e: Element, placeholder: Option<drawing.Color>) -
 }
 
 /// The color in an element such as `solidFill`, resolving scheme color names through `named`.
-pub fn child_color_with(parent: Element, placeholder: Option<drawing.Color>, named: |str| -> Option<drawing.Color>) -> Option<drawing.Color> {
+pub fn child_color_with(parent: Element, placeholder: Option<drawing.Color>, named: str -> Option<drawing.Color>) -> Option<drawing.Color> {
     let next = parent.first()
     while next is .Some(e) {
         if read_color_with(e, placeholder, named) is .Some(color) { return .Some(color) }
@@ -127,7 +127,7 @@ pub fn child_color_with(parent: Element, placeholder: Option<drawing.Color>, nam
 }
 
 /// The color that an element such as `srgbClr` or `schemeClr` says, with all its changes, resolving scheme color names through `named`.
-pub fn read_color_with(e: Element, placeholder: Option<drawing.Color>, named: |str| -> Option<drawing.Color>) -> Option<drawing.Color> {
+pub fn read_color_with(e: Element, placeholder: Option<drawing.Color>, named: str -> Option<drawing.Color>) -> Option<drawing.Color> {
     if !e.is("schemeClr") { return .Some(adjust(fixed_color(e)?, e)) }
     let name = e.attr("val")?
     let base = if name == "phClr" { placeholder ?? drawing.BLACK } else { named(name)? }

@@ -131,7 +131,7 @@ fn Editor.reorder_outline(mut e: Editor, sheet: u64, kind: LineKind, first: u32,
 struct StayingBorders { looks: std.BTreeMap<(u32, u32), u32> }
 
 /// Notes the looks of the cells in rows or columns that move.
-fn Editor.staying_borders(mut e: Editor, sheet: u64, area: sheet_model.Area, moves: |u32, u32| -> bool) -> StayingBorders {
+fn Editor.staying_borders(mut e: Editor, sheet: u64, area: sheet_model.Area, moves: (u32, u32) -> bool) -> StayingBorders {
     let found = StayingBorders { looks: std.BTreeMap.new() }
     for own in e.cells_in(sheet, area) {
         if !moves(own.0, own.1) { continue }
@@ -141,7 +141,7 @@ fn Editor.staying_borders(mut e: Editor, sheet: u64, area: sheet_model.Area, mov
 }
 
 /// Gives sorted cells the borders that their place had. All other looks came along with the cells.
-fn Editor.put_back_borders(mut e: Editor, sheet: u64, area: sheet_model.Area, old: StayingBorders, moves: |u32, u32| -> bool) fails { Error } {
+fn Editor.put_back_borders(mut e: Editor, sheet: u64, area: sheet_model.Area, old: StayingBorders, moves: (u32, u32) -> bool) fails { Error } {
     let places: std.BTreeSet<(u32, u32)> = std.BTreeSet.new()
     old.looks.for_each() { at, _ => { let _ = places.insert(at) } }
     for own in e.cells_in(sheet, area) { if moves(own.0, own.1) { let _ = places.insert(own) } }

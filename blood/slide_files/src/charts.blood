@@ -94,10 +94,6 @@ pub struct ChartGroup {
     pub id: office_files.NodeId,
 }
 
-pub fn ChartGroup.is_stacked(g: ChartGroup) -> bool { g.grouping.contains("tacked") }
-
-pub fn ChartGroup.is_percent(g: ChartGroup) -> bool { g.grouping == "percentStacked" }
-
 /// The data of a chart and how it's put together. What it looks like is read from [[Chart.root]] when it's asked for.
 pub struct Chart {
     /// The `chartSpace`.
@@ -111,13 +107,8 @@ pub struct Chart {
     priv plot: office_files.NodeId,
 }
 
-/// An element of the chart by the place that a group, series or axis has.
-pub fn Chart.at(c: Chart, id: office_files.NodeId) -> Element { Element { tree: c.root.tree, id } }
-
 /// The `chart`, with the title, the legend and the plot area.
 pub fn Chart.body(c: Chart) -> Element { Element { tree: c.root.tree, id: c.chart } }
-
-pub fn Chart.plot_area(c: Chart) -> Element { Element { tree: c.root.tree, id: c.plot } }
 
 /// The values that a file keeps for a reference to cells.
 fn cache_of(e: Element) -> Option<Element> {

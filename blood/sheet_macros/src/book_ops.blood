@@ -290,25 +290,10 @@ fn Book.finish(mut b: Book, ask: vba.Request -> vba.Reply) -> Vec<std.json.Value
     out
 }
 
-/// The topic of the question for the width of a text, which [[text_question]] reads.
+/// The topic of the question for the width of a text, answered in points as digits.
 pub const TEXT_WIDTH: str = "text_width"
 
-/// A text whose width in points the host is asked for, as an answer in digits.
-@derive(Eq, Show)
-pub struct TextQuestion { pub text: str, pub font: str, pub size: f64, pub bold: bool, pub italic: bool }
-
-/// What a host is asked with the topic [[TEXT_WIDTH]].
-pub fn text_question(content: str) -> Option<TextQuestion> {
-    let v = std.json.Value.parse(content) catch { std.json.Bad { .. } => { return .None } }
-    let size = 11.0
-    if v.get_view("size") is .Some(own) { size = own.as_f64() ?? size }
-    let (bold, italic) = (false, false)
-    if v.get_view("bold") is .Some(own) { bold = own.as_bool() ?? false }
-    if v.get_view("italic") is .Some(own) { italic = own.as_bool() ?? false }
-    .Some(TextQuestion { text: field_text(v, "text") ?? "", font: field_text(v, "font") ?? "", size, bold, italic })
-}
-
-/// The width of a text in points, from the host, which knows the fonts. `text_question` reads what it is asked.
+/// The width of a text in points, from the host, which knows the fonts.
 fn text_width(text: str, font: sheet_model.Font, ask: vba.Request -> vba.Reply) -> f64 {
     let size = font.size
     let usual = std.text.char_count(text).to_f64() * size * 0.55

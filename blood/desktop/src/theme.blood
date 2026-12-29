@@ -153,11 +153,6 @@ fn surface(mut v: ui.View<Msg>, p: Paint, bg: ui.Color, radius: f32 = 12.0) -> u
 
 fn spacer(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key,.Fill,.Fixed { pt: h }) }
 
-fn rule(mut v: ui.View<Msg>, key: str, p: Paint) {
-    let style = fill(mut v,ui.Color.mix_srgb(p.bg,p.rim,0.8))
-    v.rect(key,ui.Box { h: .Fixed { pt: 1.0 }, style })
-}
-
 /// One height for the title bar of every screen. It matches the band that
 /// macOS reserves for a unified toolbar, so the window controls share its centre.
 const BAR: f32 = 52.0
@@ -206,7 +201,7 @@ fn trace_outline(mut d: ui.engine.Decl, points: [f32], size: f32, ink: ui.Color,
 
 /// A square drawing of outlines. A canvas of `ui` first clears room for 256 strokes, about 36 KB, and a screen has
 /// hundreds of icons. This one writes its few strokes where the frame keeps them.
-fn outlines(mut v: ui.View<Msg>, key: str, size: f32, body: |mut ui.engine.Decl| -> ()) {
+fn outlines(mut v: ui.View<Msg>, key: str, size: f32, body: (mut ui.engine.Decl) -> ()) {
     let (node,from) = ui.canvas_begin(mut v,key,ui.Size { w: size, h: size })
     if !v.is_probe { body(mut v.decl) }
     let to = v.decl.strokes.len().to_u32()

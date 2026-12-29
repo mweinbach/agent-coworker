@@ -343,7 +343,7 @@ priv fn SheetView.draw_tiles(mut v: SheetView, mut win: ui.Window) -> bool needs
 
 /// Puts something at a place in a stack, also partly outside of it.
 @inline
-fn place_at(mut v: ui.View<Msg>, key: str, r: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
+fn place_at(mut v: ui.View<Msg>, key: str, r: ui.Rect, body: (mut ui.View<Msg>) -> ()) {
     if r.x+r.w > 0.0 && r.y+r.h > 0.0 {
         v.col(key,ui.Box { w: .Fixed { pt: r.x+r.w }, h: .Fixed { pt: r.y+r.h }, align: .End, justify: .End }) { mut v => body(mut v) }
     }

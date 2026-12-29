@@ -10,7 +10,7 @@ pub const LOST: str = "#REF!"
 
 /// Goes over a formula. `change` gets the references, names, tables and functions, and either writes something in their
 /// place and says so, or writes nothing. A formula that cannot be read stays as it is.
-fn each_token_into(mut out: str, formula: str, change: |mut str, Token| -> bool) -> bool {
+fn each_token_into(mut out: str, formula: str, change: (mut str, Token) -> bool) -> bool {
     out.clear()
     if is_too_long(formula) { return false }
     let (at, from) = (0u64, 0u64)
@@ -42,7 +42,7 @@ fn each_token_into(mut out: str, formula: str, change: |mut str, Token| -> bool)
 fn Token.has_name(t: Token) -> bool { t.tok is .Reference(_) | .Name | .Table | .Function }
 
 /// Whether `is_it` finds a token in a formula that can be read.
-fn has_token(formula: str, is_it: |Token| -> bool) -> bool {
+fn has_token(formula: str, is_it: Token -> bool) -> bool {
     if is_too_long(formula) { return false }
     let at: u64 = 0
     let is_found = false

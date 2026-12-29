@@ -212,7 +212,7 @@ fn f_shares(x: f64, first: f64, second: f64) -> Shares {
 
 /// The first number above zero where a distribution reaches a share. The numbers are ordered like their bits, so 64 steps
 /// are enough to find it to the last digit. The smaller of both sides is the one with the digits.
-fn reach(share: f64, side: Side, at: |f64| -> Shares) -> f64 {
+fn reach(share: f64, side: Side, at: f64 -> Shares) -> f64 {
     let low: u64 = 0
     let high = std.f64.MAX.to_bits()
     while low < high {

@@ -13,7 +13,7 @@ fn State.opening_turn(mut s: State, now: u64) -> bool {
     if !s.browser.busy || s.browser.again != "" { s.opening.is_shown = false; s.opening.stamp = 0; return was_shown }
     if s.opening.stamp != s.browser.stamp { s.opening.stamp = s.browser.stamp; s.opening.since = now; s.opening.is_shown = false; return was_shown }
     // The server gives a file in one piece. After that the worker reads it.
-    let is_here = !s.pending.keys_cloned().any(|id| s.pending.get_view(id) is .Some(q) && q.method == "fs/preview")
+    let is_here = !s.pending.keys_cloned().any({ id => s.pending.get_view(id) is .Some(q) && q.method == "fs/preview" })
     let is_changed = is_here != s.opening.is_here
     s.opening.is_here = is_here
     s.opening.is_shown = now.saturating_sub(s.opening.since) >= QUIET_MS

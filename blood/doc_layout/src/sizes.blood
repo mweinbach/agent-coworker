@@ -37,12 +37,6 @@ struct Halt {
     is_again: bool = false
 }
 
-fn entries_of(blocks: Vec<doc_files.Block>) -> Vec<Entry> {
-    let out: Vec<Entry> = Vec.with_capacity(blocks.len())
-    for b in blocks { out.push(Entry { stamp: b.stamp() }) }
-    out
-}
-
 /// What it takes to lay out text of the body, or of a note after it.
 ///
 /// Without the grid of a section, which only counts for the heights of lines. See [[Pages.pitch_at]].

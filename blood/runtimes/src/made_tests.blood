@@ -75,7 +75,7 @@ fn no_scripts() -> bool { std.os.target() is .Windows }
 struct Page { path: str, body: Vec<u8> = [], to: str = "" }
 
 /// What `work` returns, and the paths that it asked the server for. It can't `assert`.
-fn with_server<T: std.Portable>(pages: |str| -> Vec<Page>, work: |str| -> T) -> (T, Vec<str>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+fn with_server<T: std.Portable>(pages: str -> Vec<Page>, work: str -> T) -> (T, Vec<str>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?

@@ -3,7 +3,6 @@ namespace sheet_model
 
 /// Excel's column width when a sheet does not set one, in characters.
 pub const DEFAULT_COLUMN_CHARS: f64 = 9.140625
-pub const DEFAULT_ROW_POINTS: f64 = 15.0
 
 @derive(Copy, Eq, Show)
 pub struct ColumnSpan {
@@ -491,12 +490,4 @@ pub fn Sheet.merge_at(s: Sheet, row: u32, col: u32) -> Option<Area> {
         if m.contains(row, col) { return .Some(m) }
     }
     .None
-}
-
-/// A copy of everything but the rows. For an earlier state to go back to, together with [[Rows.start_watching]].
-pub fn Sheet.clone_without_rows(mut s: Sheet) -> Sheet {
-    let rows = std.mem.take(mut s.rows)
-    let copy = s.clone()
-    s.rows = rows
-    copy
 }

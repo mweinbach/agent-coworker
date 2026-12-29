@@ -376,8 +376,8 @@ fn Tally.add(mut t: Tally, step: Step) {
 
 fn Tally.sentence(t: Tally) -> str {
     let clauses: Vec<str> = []
-    let files = t.kinds.any(|k| { let (kind,_,_) = k; kind == .Search })
-    let ran = t.kinds.any(|k| { let (kind,_,_) = k; kind == .Command })
+    let files = t.kinds.any({ k => let (kind,_,_) = k; kind == .Search })
+    let ran = t.kinds.any({ k => let (kind,_,_) = k; kind == .Command })
     for i in 0..t.kinds.len() {
         let (kind,count,past) = t.kinds[i]
         let name = if i == 0 { t.name } else { "" }

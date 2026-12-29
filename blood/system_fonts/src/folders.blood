@@ -18,7 +18,7 @@ pub struct Places {
 }
 
 /// The places of this user, from the variables of the environment. `variable` gives one by its name.
-pub fn Places.from_env(system: System, variable: (view str) -> Option<str>) -> Places {
+pub fn Places.from_env(system: System, variable: view str -> Option<str>) -> Places {
     let p = Places { system }
     if system == .Windows {
         p.home = variable("USERPROFILE")

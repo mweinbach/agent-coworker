@@ -173,9 +173,6 @@ fn keep_figure(mut out: Vec<Figure>, mut now: Figure) {
 @derive(Copy, Eq, Show)
 enum Corner { Miter, MiterClip, Round, Bevel }
 
-/// How a line is drawn.
-struct LineStyle { width: f64, cap: drawing.LineCap, corner: Corner, limit: f64, dash: Vec<f64>, offset: f64 }
-
 /// The most dashes in a picture.
 const MAX_SVG_DASHES: u64 = 100_000
 
@@ -224,15 +221,6 @@ fn dashed(all: Vec<Figure>, dash: [f64], offset: f64, mut left: u64) -> Option<V
         keep_figure(mut out, mut now)
     }
     .Some(out)
-}
-
-fn figures_path(all: [Figure]) -> drawing.Path {
-    let path = drawing.Path {}
-    for f in all {
-        for i in 0..f.points.len() { path.segments.push(if i == 0 { .Move(f.points[i].at) } else { .Line(f.points[i].at) }) }
-        if f.closed { path.segments.push(.Close) }
-    }
-    path
 }
 
 /// The two sides of a line on the way along it.

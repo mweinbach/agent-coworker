@@ -27,7 +27,7 @@ fn State.recall_allowed(mut s: State) needs { std.sys.Fs } {
     for id in client.saved_connections(client.small_file(host_path.join(s.home,".cowork/auth/connections.json"))) { s.remember_provider(id) }
     s.allow_again()
     // The server doesn't start with a program that is gone. It then looks for another one.
-    s.setup_models.grants.programs.retain(|p| std.sys.Fs.exists(p.1) ?? false)
+    s.setup_models.grants.programs.retain({ p => std.sys.Fs.exists(p.1) ?? false })
 }
 
 fn State.allow_again(mut s: State) {
@@ -47,7 +47,7 @@ fn State.remember_provider(mut s: State, id: protocol.ProviderId) {
 }
 
 fn State.remember_program(mut s: State, id: protocol.ProviderId, path: str) {
-    s.allowed.programs.retain(|p| p.0 != id)
+    s.allowed.programs.retain({ p => p.0 != id })
     s.allowed.programs.push((id,path.clone()))
     s.keep_allowed()
 }
@@ -76,13 +76,13 @@ fn State.provider_signed(mut s: State, name: str, is_in: bool) {
         return
     }
     if s.allowed.providers.contains(id) {
-        s.allowed.providers.retain(|x| x != id)
-        s.allowed.programs.retain(|p| p.0 != id)
+        s.allowed.providers.retain({ x => x != id })
+        s.allowed.programs.retain({ p => p.0 != id })
         s.keep_allowed()
     }
     if client_name(id) != "" && s.setup_models.enabled(name) {
-        s.setup_models.grants.providers.retain(|x| x != id)
-        s.setup_models.grants.programs.retain(|p| p.0 != id)
+        s.setup_models.grants.providers.retain({ x => x != id })
+        s.setup_models.grants.programs.retain({ p => p.0 != id })
         // A turn that runs may finish. The next start of the server is without it.
         if !s.at_work() { s.reconnect = true }
     }

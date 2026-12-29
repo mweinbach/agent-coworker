@@ -331,7 +331,7 @@ fn Editor.grow_rules(mut e: Editor, sheet: u64, g: Grown, name: str) fails { Err
         let new = old.clone()
         if !is_line { for i in 0..new.len() { if g.area(new[i]) is .Some(own) { new[i] = own } } }
         let (before, now) = (around(old) ?? continue, around(new) ?? continue)
-        if new != old { lists.push((item, list_of(new))) }
+        if new != old { lists.push((item, sheet_model.area_list(new))) }
         for node in formulas_in(x, item, RULE_FORMULAS) {
             let text = x.text(node)
             let own = if before.top == now.top && before.left == now.left { text.clone() } else { told_for(text, (before.top, before.left), (now.top, now.left)) }

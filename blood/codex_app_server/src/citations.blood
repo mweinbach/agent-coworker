@@ -182,7 +182,7 @@ priv fn mark_end(s: str, at: u64) -> Option<u64> {
     if turn > at + 4 && word > turn && end > word { .Some(end) } else { .None }
 }
 
-priv fn run_end(b: [u8], from: u64, is: |u8| -> bool) -> u64 {
+priv fn run_end(b: [u8], from: u64, is: u8 -> bool) -> u64 {
     let end = from
     while end < b.len() && is(b[end]) { end += 1 }
     end

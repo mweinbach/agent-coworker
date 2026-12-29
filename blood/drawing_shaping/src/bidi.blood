@@ -26,14 +26,6 @@ pub struct BidiParagraph {
     pub level: u8
 }
 
-/// A stretch of text in one direction.
-@derive(Copy, Eq, Show)
-pub struct BidiRun {
-    pub start: u64
-    pub end: u64
-    pub level: u8
-}
-
 /// Resolves the levels of `text`. Without `base`, each paragraph takes the direction of its first strong character.
 pub fn bidi(text: str, base: Option<u8>) -> Bidi {
     let size = text.len()
@@ -81,14 +73,6 @@ pub fn bidi(text: str, base: Option<u8>) -> Bidi {
     }
     if start < size { out.add_paragraph(text, start, size, level ?? LEVEL_LTR, plain, isolated) }
     out
-}
-
-/// Whether some of it goes from right to left.
-pub fn Bidi.has_rtl(b: Bidi) -> bool {
-    for level in b.levels {
-        if level & 1 == 1 { return true }
-    }
-    false
 }
 
 /// The levels of the bytes `start..end`, a line of a paragraph with the level `paragraph`: separators, and the space at the
@@ -147,25 +131,6 @@ pub fn reorder_visual(levels: [u8]) -> Vec<u64> {
         }
         high -= 1
     }
-    out
-}
-
-/// The runs of a line in the order in which they are shown. `levels` are those of [[Bidi.line_levels]] or of a whole text,
-/// and the runs count from their start.
-pub fn visual_runs(levels: [u8]) -> Vec<BidiRun> {
-    let runs: Vec<BidiRun> = []
-    let run_levels: Vec<u8> = []
-    let start: u64 = 0
-    for i in 1..levels.len() + 1 {
-        if i < levels.len() && levels[i] == levels[start] { continue }
-        if start < levels.len() {
-            runs.push(BidiRun { start, end: i, level: levels[start] })
-            run_levels.push(levels[start])
-        }
-        start = i
-    }
-    let out: Vec<BidiRun> = Vec.with_capacity(runs.len())
-    for at in reorder_visual(run_levels) { out.push(runs[at]) }
     out
 }
 

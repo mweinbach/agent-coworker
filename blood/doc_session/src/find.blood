@@ -131,7 +131,7 @@ pub fn Session.matches(s: Session, query: str) -> Vec<Match> { s.find_all(query,
 
 /// The first paragraph where `look` finds something, as the bytes that it gives. With `from_here` only those from the one with
 /// the caret on count.
-pub fn Session.first_where(s: Session, from_here: bool, look: |str| -> Option<(u64, u64)>) -> Option<Match> {
+pub fn Session.first_where(s: Session, from_here: bool, look: str -> Option<(u64, u64)>) -> Option<Match> {
     let own = s.focus().block.clone()
     let is_on = !from_here
     let out: Option<Match> = .None

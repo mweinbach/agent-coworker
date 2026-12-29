@@ -210,7 +210,7 @@ pub struct Fresh {
 
 /// Reads the source again. `keeps` says for a field whether a pivot table still names its items, so that they keep their
 /// numbers.
-pub fn from_source(old: sheet_model.PivotCache, book: sheet_model.Workbook, keeps: |u32| -> bool) -> Fresh fails { Error } {
+pub fn from_source(old: sheet_model.PivotCache, book: sheet_model.Workbook, keeps: u32 -> bool) -> Fresh fails { Error } {
     let .Ranges(parts) = old.source else { return from_cells(old, old.source, book, keeps)? }
     let gathered = gather(book, parts, old)?
     from_cells(old, gathered.source, gathered.book, keeps)?
@@ -240,7 +240,7 @@ fn has_calculated(cache: sheet_model.PivotCache, field: u32) -> bool {
     false
 }
 
-fn from_cells(old: sheet_model.PivotCache, source: sheet_model.PivotSource, book: sheet_model.Workbook, keeps: |u32| -> bool) -> Fresh fails { Error } {
+fn from_cells(old: sheet_model.PivotCache, source: sheet_model.PivotSource, book: sheet_model.Workbook, keeps: u32 -> bool) -> Fresh fails { Error } {
     let place = source_area(book, source)?
     let area = place.area
     let sheet = sheet_at(book, place.sheet)

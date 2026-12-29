@@ -250,7 +250,10 @@ pub fn encode_png(picture: drawing.Picture) -> Vec<u8> fails { Error } {
     if !is_whole(picture) { fail Error { message: "The picture has no size." } }
     if gray_rows(picture) is .Some(rows) { return gray_png(picture.width, picture.height, rows) }
     let source = image.Image { w: picture.width.to_u32(), h: picture.height.to_u32(), pixels: picture.rgba.clone() }
-    try { image.png_encode(source)? } catch { _ => { fail Error { message: "The picture is too large." } } }
+    image.png_encode(source) catch {
+        image.Error.PixelLimit { .. } => fail Error { message: "The picture is too large." }
+        image.Error.Malformed | image.Error.Unsupported => fail Error { message: "The picture could not be encoded as PNG." }
+    }
 }
 
 /// The rows of a gray picture as a PNG stores them, or nothing if it has colors, or isn't flat enough to do without filters.

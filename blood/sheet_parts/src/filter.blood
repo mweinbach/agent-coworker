@@ -325,7 +325,7 @@ fn FilterTest.has_value(
 }
 
 /// Whether each row between the header and the totals of a table passes the filters of the columns that count.
-pub fn passing(book: sheet_model.Workbook, sheet: sheet_model.Sheet, table: sheet_model.Table, now: f64, counts: |u32| -> bool) -> Vec<bool> {
+pub fn passing(book: sheet_model.Workbook, sheet: sheet_model.Sheet, table: sheet_model.Table, now: f64, counts: u32 -> bool) -> Vec<bool> {
     let .Some(data) = table.data_area() else { return [] }
     let passes: Vec<bool> = Vec.filled((data.bottom - data.top).to_u64() + 1, true)
     let formats = sheet_model.FormatCache.new()

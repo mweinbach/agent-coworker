@@ -5,8 +5,6 @@
 /// screen shows its file when the user comes back to it.
 namespace desktop
 
-const SHOW_VIEW: str = "cowork/view/show"
-
 /// How long the last key in a file counts as being at work there, in seconds.
 priv const AT_WORK: u64 = 5
 /// How long the button stays, in seconds.

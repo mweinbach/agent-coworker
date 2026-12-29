@@ -102,7 +102,7 @@ priv const ACCEPTORS: u64 = 64
 /// The caller cancels its surrounding scope to wake the listening socket and all pending I/O.
 /// Keep long-lived handlers cancellation-aware too. Each handler gets one decoded request
 /// and can respond once with answer(), or stream SSE with begin(), send() and finish().
-pub fn Listener.serve(l: Listener, each: |mut Connection, Request| -> ())
+pub fn Listener.serve(l: Listener, each: (mut Connection, Request) -> ())
     needs { Socket, std.sys.Random, std.tasks.Tasks } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()

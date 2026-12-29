@@ -5,7 +5,7 @@ test "models sort by newest version, with custom ones and early access last" {
     let list: Vec<Offer> = []
     for n in names { list.push(Offer { id: n.clone(), name: n.clone() }) }
     list.push(Offer { id: "a", name: "A", custom: true })
-    list.sort_by(|a,b| model_order(a,b))
+    list.sort_by({ a,b => model_order(a,b) })
     let out: Vec<str> = []
     for m in list { out.push(m.name.clone()) }
     assert out == ["Claude Opus 4","Claude Sonnet 4.5","Claude Sonnet 4","Gemini 10","Gemini 9","Claude Opus 4.6 EAP","A"]

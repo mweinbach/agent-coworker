@@ -219,7 +219,7 @@ pub fn inside_table(formula: str, table: str) -> str {
 }
 
 /// Replaces the parts of a table by what `place` says they are. What it does not know stays.
-pub fn plain_table(formula: str, table: str, place: |str| -> Option<str>) -> str {
+pub fn plain_table(formula: str, table: str, place: str -> Option<str>) -> str {
     let is_whole = names_whole_table(formula, table)
     let out = ""
     let is_changed = each_token_into(mut out, formula) {

@@ -192,7 +192,7 @@ fn RawField.read(record: Record) -> Option<RawField> {
 }
 
 /// Reads a formula with the fields and items that it names.
-fn read_pivot_formula(mut records: PivotRecords, fields: [str], items: |u16, u16| -> Option<str>) -> Option<str> {
+fn read_pivot_formula(mut records: PivotRecords, fields: [str], items: (u16, u16) -> Option<str>) -> Option<str> {
     let record = records.must(0xF9)?
     let joined = record.joined()
     let r = sheet_older.ByteReader.new(joined)

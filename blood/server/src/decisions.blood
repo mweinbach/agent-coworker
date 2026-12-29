@@ -28,7 +28,7 @@ priv fn is_project_file(folder: Option<str>, path: str) -> bool {
     let (base,place) = (config.LexicalPath.parse(root,flavor),config.LexicalPath.parse(path,flavor))
     if base.root == "" { return false }
     let .Some(names) = place.names_below(base) else { return false }
-    !names.is_empty() && !names.any(|n| std.text.ascii_lower_str(n) is ".git" | ".cowork")
+    !names.is_empty() && !names.any({ n => std.text.ascii_lower_str(n) is ".git" | ".cowork" })
 }
 
 /// One counter per turn, including requests made by tools running on other workers.

@@ -92,7 +92,7 @@ fn common_levels(before: sheet_model.PivotLine, line: sheet_model.PivotLine) -> 
 struct PivotPoint { at: u64, names: Vec<str>, same: u64 }
 
 /// The lines that are neither totals nor openings. `label` gives the text of a level on a line.
-fn points_in(lines: [sheet_model.PivotLine], label: |u64, u64| -> str) -> Vec<PivotPoint> {
+fn points_in(lines: [sheet_model.PivotLine], label: (u64, u64) -> str) -> Vec<PivotPoint> {
     let out: Vec<PivotPoint> = []
     let names: Vec<str> = []
     let same: u64 = 0

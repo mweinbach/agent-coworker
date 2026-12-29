@@ -48,7 +48,7 @@ fn secret_field(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, 
 }
 
 /// A select with (value, label) pairs. A value that is not among them shows as it is.
-fn select_box(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, options: [(str,str)], value: str, width: f32, make: |str| -> Msg) {
+fn select_box(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, options: [(str,str)], value: str, width: f32, make: str -> Msg) {
     let shown = value.clone()
     for (id,name) in options { if id == value { shown = name.clone() } }
     if shown == "" { shown = "Choose…" }
@@ -80,7 +80,7 @@ fn tick(mut v: ui.View<Msg>, p: Paint, on: bool) {
 }
 
 /// The parts of a page. They become a select in a narrow window.
-fn tabs(s: State, mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, open: |u64| -> Msg) {
+fn tabs(s: State, mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, open: u64 -> Msg) {
     if v.vp().w >= SETTINGS_WIDE { segments(mut v,p,key,labels,at) { i => open(i) }; return }
     choice_box(mut v,p,s,key,"Page section",labels[at],224.0) {
         let items: Vec<MenuItem> = []
@@ -93,7 +93,7 @@ fn tabs(s: State, mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u6
 fn field_name(mut v: ui.View<Msg>, p: Paint, key: str, name: str) { caption(mut v,key,name,p.dim,12.0,1,true) }
 
 /// Several lines of a form with a name above.
-fn labelled(mut v: ui.View<Msg>, p: Paint, key: str, name: str, body: |mut ui.View<Msg>| -> ()) {
+fn labelled(mut v: ui.View<Msg>, p: Paint, key: str, name: str, body: (mut ui.View<Msg>) -> ()) {
     v.col(key,ui.Box { gap: 4.0 }) { mut v =>
         field_name(mut v,p,"name",name)
         body(mut v)
@@ -113,7 +113,7 @@ fn list_search(s: State, mut v: ui.View<Msg>, p: Paint, name: str, hint: str, wi
 /// Whether one of the texts has all of what was typed.
 fn search_hits(words: str, texts: [str]) -> bool {
     let q = words.trim().lower()
-    q == "" || texts.any(|t| t.lower().contains(q))
+    q == "" || texts.any({ t => t.lower().contains(q) })
 }
 
 /// What the form holds unless someone typed something else since it was filled.
@@ -132,7 +132,7 @@ fn Pages.reset_text(mut o: Pages, name: str, value: str) {
 
 /// Something in a list: its letters, its name with `marks` after it, a line about it, and controls that are `needs` wide.
 /// The controls go below the words in a narrow window. `open` is for a click on the words.
-fn item_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Vec<(str,Hue)>, needs: f32, move open: Option<Msg> = .None, controls: |mut ui.View<Msg>| -> ()) {
+fn item_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Vec<(str,Hue)>, needs: f32, move open: Option<Msg> = .None, controls: (mut ui.View<Msg>) -> ()) {
     let (name,about) = words
     let whole = page_width(v)
     let below = whole-needs < 300.0

@@ -102,7 +102,7 @@ priv linear struct Bench { s: State, w: ui.Scene<Msg>, host: ui.FakeShell, lines
 
 /// Shows the workbook of `s` and lets `use` work with it.
 @inline
-priv fn at_bench(move s: State, steps: |mut Bench, std.sync.Channel<MacroStart>, std.sync.Channel<MacroNews>| -> ()) needs { std.tasks.Tasks, std.sys.Clock } {
+priv fn at_bench(move s: State, steps: (mut Bench, std.sync.Channel<MacroStart>, std.sync.Channel<MacroNews>) -> ()) needs { std.tasks.Tasks, std.sys.Clock } {
     let starts = std.sync.Channel.unbounded<MacroStart>()
     let news = std.sync.Channel.unbounded<MacroNews>()
     let b = Bench { s, w: ui.Scene.open<Msg>(4096,1280.0,820.0), host: ui.FakeShell {}, lines: Vec.new_linear<BenchLine>() }

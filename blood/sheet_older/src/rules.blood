@@ -4,16 +4,6 @@ namespace sheet_older
 /// The namespace of what Excel 2010 added.
 pub const NEWER: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
 
-/// Ranges as one attribute has them.
-pub fn area_list(areas: [sheet_model.Area]) -> str {
-    let out = ""
-    for i in 0..areas.len {
-        if i > 0 { out.push(" ") }
-        out.push("${areas[i]}")
-    }
-    out
-}
-
 /// A cell by its row and column, which count from zero.
 @derive(Copy, Eq, Ord, Show)
 pub struct CellAt { pub row: u32 = 0, pub col: u32 = 0 }
@@ -253,7 +243,7 @@ pub fn Validation.element(v: Validation) -> Element {
     set_words(mut e, "error", v.error)
     set_words(mut e, "promptTitle", v.prompt_title)
     set_words(mut e, "prompt", v.prompt)
-    e.set("sqref", area_list(v.areas))
+    e.set("sqref", sheet_model.area_list(v.areas))
     for i in 0..std.num.min(v.formulas.len(), 2) { e.push(Element.new("formula${i + 1}").with_text(v.formulas[i])) }
     e
 }
@@ -263,7 +253,7 @@ fn set_words(mut e: Element, name: str, text: str) { if !text.is_empty() { e.set
 /// The formats for some ranges, as the sheet has them.
 pub fn conditional_formats(areas: [sheet_model.Area], rules: [Rule]) -> Option<Element> {
     if areas.len == 0 || rules.len == 0 { return .None }
-    let e = Element.new("conditionalFormatting").with("sqref", area_list(areas))
+    let e = Element.new("conditionalFormatting").with("sqref", sheet_model.area_list(areas))
     for i in 0..rules.len { e.push(rules[i].element()) }
     .Some(e)
 }

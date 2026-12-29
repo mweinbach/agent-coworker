@@ -143,5 +143,5 @@ test "New chat keeps a pending landing draft, while folder changes isolate text 
     assert s.draft_text() == "Keep the heading\n\nSecond line" && s.attachments == [note.clone()]
     s.act(.Workspace("/Sample/Two"))
     assert s.draft_text() == "Other project's idea" && s.attachments.is_empty()
-    assert !s.effects.any(|e| e is .Send(_) | .File { .. } | .Attach | .StarterFiles)
+    assert !s.effects.any({ e => e is .Send(_) | .File { .. } | .Attach | .StarterFiles })
 }

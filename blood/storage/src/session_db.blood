@@ -132,7 +132,7 @@ priv fn checkpointed(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
 pub fn SessionDb.write<T>(
     mut db: SessionDb,
     operation: str,
-    body: |mut bsqlite.Database| -> T from { body } fails E,
+    body: (mut bsqlite.Database) -> T from { body } fails E,
 ) -> T needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
     Error, bsqlite.Error, std.os.Errno, std.sys.IoError, E
 } {
@@ -154,7 +154,7 @@ pub fn SessionDb.write<T>(
 /// Runs `body` on one snapshot of the committed data.
 pub fn SessionDb.read<T>(
     mut db: SessionDb,
-    body: |mut bsqlite.Database| -> T from { body } fails E,
+    body: (mut bsqlite.Database) -> T from { body } fails E,
 ) -> T needs { std.sys.Fs } fails { bsqlite.Error, E } {
     let slot = std.mem.replace(mut db.reader, .None)
     match move slot {

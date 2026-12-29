@@ -9,7 +9,7 @@ fn Editor.changes(mut e: Editor, text: str) -> Vec<sheet_model.CondRule> fails {
     e.book.sheets[0].conditional.clone()
 }
 
-fn areas_of(rule: sheet_model.CondRule) -> str { list_of(rule.areas) }
+fn areas_of(rule: sheet_model.CondRule) -> str { sheet_model.area_list(rule.areas) }
 
 /// The kinds of rules and their cells, in the order in which they count.
 fn order_of(rules: [sheet_model.CondRule]) -> str {

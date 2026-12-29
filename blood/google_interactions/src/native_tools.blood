@@ -118,7 +118,7 @@ fn tool_choice(request: inference.StepRequest) -> Option<str> {
 ///
 /// What is dropped leaves an empty list or a null, so that the options in `google` still count for more than
 /// those in `vertex` and at the top.
-pub fn keep_mcp_servers(options: Map<str, std.json.Value>, keep: |Option<str>| -> bool) -> Map<str, std.json.Value> {
+pub fn keep_mcp_servers(options: Map<str, std.json.Value>, keep: Option<str> -> bool) -> Map<str, std.json.Value> {
     let out = options.clone()
     for section in ["google", "vertex"] {
         if config_core.section(options, section) is .Some(own) { out.insert(section.clone(), config_core.object_value(kept_servers(own, keep))) }
@@ -126,7 +126,7 @@ pub fn keep_mcp_servers(options: Map<str, std.json.Value>, keep: |Option<str>| -
     kept_servers(out, keep)
 }
 
-priv fn kept_servers(options: Map<str, std.json.Value>, keep: |Option<str>| -> bool) -> Map<str, std.json.Value> {
+priv fn kept_servers(options: Map<str, std.json.Value>, keep: Option<str> -> bool) -> Map<str, std.json.Value> {
     let out = options.clone()
     for name in ["nativeMcpServers", "native_mcp_servers"] {
         let .Some(list) = options.get_cloned(name) else { continue }

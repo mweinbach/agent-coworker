@@ -416,7 +416,7 @@ fn Cut.move_ranges(cut: Cut, mut x: office_files.Xml) {
             area = cut.moved(area)
             is_changed = true
         }
-        if is_changed { x.set_attr(item, "sqref", list_of(areas)) }
+        if is_changed { x.set_attr(item, "sqref", sheet_model.area_list(areas)) }
     }
 }
 

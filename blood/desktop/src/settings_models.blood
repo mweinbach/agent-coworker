@@ -5,7 +5,7 @@ namespace desktop
 fn models_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.link != .Open { return }
     press(mut v,p,"refresh","refresh-ccw",if s.asking("cowork/provider/catalog/read") { "Refreshing…" } else { "Refresh status" },.Soft,!s.asking("cowork/provider/catalog/read"),.Set(.Models(.Refresh)))
-    if s.providers.any(|x| !s.connected(x)) { press(mut v,p,"new","plus","New provider",.Primary,true,.Set(.Ask(.NewProvider))) }
+    if s.providers.any({ x => !s.connected(x) }) { press(mut v,p,"new","plus","New provider",.Primary,true,.Set(.Ask(.NewProvider))) }
 }
 
 /// Connected ones first, then the one that was picked in the dialog, then the order of the provider list.
@@ -22,13 +22,13 @@ fn provider_order(s: State) -> Vec<u64> {
 }
 
 priv fn provider_matches(x: Provider, q: str) -> bool {
-    search_hits(q,[x.id.clone(),x.name.clone()]) || x.offers.any(|m| search_hits(q,[m.id.clone(),m.name.clone()]))
+    search_hits(q,[x.id.clone(),x.name.clone()]) || x.offers.any({ m => search_hits(q,[m.id.clone(),m.name.clone()]) })
 }
 
 fn models_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     connection_notice(s,mut v,p)
     let q = s.pages.text("provider search")
-    let on = s.providers.count(|x| s.connected(x))
+    let on = s.providers.count({ x => s.connected(x) })
     v.row("find",ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.col("box",ui.Box { w: .Fill, max_w: 320.0 }) { mut v =>
             search_text(mut v,p,"search","Provider or model ID",q) { move value => .Set(.Type { name: "provider search", value: move value }) }
@@ -142,7 +142,7 @@ priv fn provider_card(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
 fn page_note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) { paragraph(mut v,key,words,ink,12.0) }
 
 /// Controls beside each other, or below in a narrow window.
-fn beside(mut v: ui.View<Msg>, key: str, needs: f32, body: |mut ui.View<Msg>| -> ()) {
+fn beside(mut v: ui.View<Msg>, key: str, needs: f32, body: (mut ui.View<Msg>) -> ()) {
     let whole = if page_width(v)-32.0 < needs { v.open_col(key,ui.Box { gap: 8.0 }) } else { v.open_row(key,ui.Box { gap: 8.0, align: .End }) }
     body(mut v)
     v.end(move whole)
@@ -220,7 +220,7 @@ priv fn key_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<
             press(mut v,p,"copy","copy",if twin == "opencode-go" { "Use OpenCode Go key" } else { "Use OpenCode Zen key" },.Soft,can,.Set(.Models(.CopyKey(x.id.clone(),twin))))
         }
     }
-    if all.any(|m| search_key(m.method)) {
+    if all.any({ m => search_key(m.method) }) {
         let saved: u64 = 0
         for m in all { if search_key(m.method) && x.account.keys.contains(m.method) { saved += 1 } }
         beside(mut v,"search-keys",560.0) { mut v =>
@@ -268,7 +268,7 @@ priv fn config_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: V
 fn config_form(provider: str, method: str, f: FormItem) -> str { "${if f.secret { "secret " } else { "" }}config $provider $method ${f.id}" }
 
 priv fn oauth_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<SignIn>, can: bool) {
-    if !all.any(|m| !m.api) { return }
+    if !all.any({ m => !m.api }) { return }
     v.col("oauth",ui.Box { gap: 8.0 }) { mut v =>
         caption(mut v,"words","OAuth sign-in",p.dim,13.0,0,true)
         for i in 0..all.len() {
@@ -317,7 +317,7 @@ priv fn runtime_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, manag
 }
 
 priv fn enabled_models(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
-    let on = x.offers.count(|m| m.on)
+    let on = x.offers.count({ m => m.on })
     hairline(mut v,"models-line",p)
     v.col("models",ui.Box { gap: 8.0 }) { mut v =>
         v.row("top",ui.Box { gap: 12.0, align: .Center }) { mut v =>
@@ -386,7 +386,7 @@ priv fn studio_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     }
     let rows: Vec<(str,str,bool)> = []
     for m in x.offers { if speaks(m.id) { rows.push((m.id.clone(),m.name.clone(),true)) } }
-    for id in s.pages.options.hidden_models { if speaks(id) && !x.offers.any(|m| m.id == id) { rows.push((id.clone(),id.clone(),false)) } }
+    for id in s.pages.options.hidden_models { if speaks(id) && !x.offers.any({ m => m.id == id }) { rows.push((id.clone(),id.clone(),false)) } }
     if rows.is_empty() { return }
     v.col("local",ui.Box { gap: 6.0 }) { mut v =>
         caption(mut v,"title","Discovered local models",p.dim,13.0,0,true)
@@ -405,14 +405,14 @@ priv fn studio_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
 }
 
 /// Two controls next to each other, or below each other in a narrow window.
-priv fn side_by_side(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+priv fn side_by_side(mut v: ui.View<Msg>, key: str, body: (mut ui.View<Msg>) -> ()) {
     let pad = ui.Insets.xy(0.0,14.0)
     let whole = if page_width(v) < 520.0 { v.open_col(key,ui.Box { gap: 12.0, pad }) } else { v.open_row(key,ui.Box { gap: 24.0, pad }) }
     body(mut v)
     v.end(move whole)
 }
 
-priv fn named(mut v: ui.View<Msg>, p: Paint, name: str, body: |mut ui.View<Msg>| -> ()) {
+priv fn named(mut v: ui.View<Msg>, p: Paint, name: str, body: (mut ui.View<Msg>) -> ()) {
     v.col(name,ui.Box { gap: 6.0 }) { mut v => caption(mut v,"name",name,p.text,14.0,0,true); body(mut v) }
 }
 
@@ -458,7 +458,7 @@ priv fn model_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0, clip_children: true })
     let total: f32 = 0.0
-    for x in s.providers { if s.connected(x) { total += 28.0*x.offers.count(|m| m.on).to_f32() } }
+    for x in s.providers { if s.connected(x) { total += 28.0*x.offers.count({ m => m.on }).to_f32() } }
     v.scroll("allowed",ui.Box { h: .Fixed { pt: std.num.clamp(total+12.0,40.0,260.0) }, style, pad: ui.Insets.all(6.0) }) { mut v =>
         for x in s.providers {
             if !s.connected(x) { continue }
@@ -502,10 +502,10 @@ fn model_list_dialog(s: State, mut v: ui.View<Msg>, p: Paint, id: str) {
     let google = id == "google"
     let own = !(client_app(id) != "" || id == "lmstudio")
     dialog(mut v,p,"model-list","Manage ${x.title()} models",640.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
-        page_text(mut v,"about","${x.offers.count(|m| m.on)} of ${x.offers.len()} enabled. Enabled models appear in model pickers; disabling never blocks a model that is already selected.${if google { " Right-click a model to set context compaction." } else { "" }}",p.dim)
+        page_text(mut v,"about","${x.offers.count({ m => m.on })} of ${x.offers.len()} enabled. Enabled models appear in model pickers; disabling never blocks a model that is already selected.${if google { " Right-click a model to set context compaction." } else { "" }}",p.dim)
         let q = s.pages.text("model search")
-        let on = x.offers.any(|m| m.on && search_hits(q,[m.id.clone(),m.name.clone()]))
-        let off = x.offers.any(|m| !m.on && search_hits(q,[m.id.clone(),m.name.clone()]))
+        let on = x.offers.any({ m => m.on && search_hits(q,[m.id.clone(),m.name.clone()]) })
+        let off = x.offers.any({ m => !m.on && search_hits(q,[m.id.clone(),m.name.clone()]) })
         search_text(mut v,p,"search","Search models…",q) { move value => .Set(.Type { name: "model search", value: move value }) }
         let busy = s.asking("cowork/provider/catalog/read")
         button_flow(mut v,p,"all",[

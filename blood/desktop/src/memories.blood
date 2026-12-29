@@ -156,7 +156,7 @@ priv fn State.save_memory(mut s: State) {
     let fields: Vec<(str,std.json.Value)> = []
     if d.file {
         if d.old != "" { fields.push(("slug",loose.text(d.old))) }
-        else if s.pages.memory.files.view_of().any(|f| f.name.trim().lower() == name.lower()) {
+        else if s.pages.memory.files.view_of().any({ f => f.name.trim().lower() == name.lower() }) {
             s.pages.memory.fault = "A memory with this name exists already."
             return
         }
@@ -166,7 +166,7 @@ priv fn State.save_memory(mut s: State) {
         fields.push(("body",move body))
     } else {
         let id = if d.old != "" { d.old.clone() } else if name == "" { HOT.clone() } else { move name }
-        if d.old == "" && s.pages.memory.facts.view_of().any(|f| f.id == id && f.everywhere == d.everywhere) {
+        if d.old == "" && s.pages.memory.facts.view_of().any({ f => f.id == id && f.everywhere == d.everywhere }) {
             s.pages.memory.fault = if id == HOT { "One fact is always included already. Edit that one, or give this one a title." } else { "A fact with this title exists already." }
             return
         }
@@ -205,11 +205,11 @@ fn MemoryPage.read_facts(mut m: MemoryPage, event: std.json.Value) {
         if id == "" || m.facts.len() >= 4096 { continue }
         m.facts.push(Fact { id, everywhere: string(x,"scope") == "user", text: string(x,"content"), updated: shorten(string(x,"updatedAt"),64) })
     }
-    m.facts.sort_by(|a,b| {
+    m.facts.sort_by { a,b =>
         if (a.id == HOT) != (b.id == HOT) { return if a.id == HOT { .Less } else { .Greater } }
         if a.everywhere != b.everywhere { return if a.everywhere { .Less } else { .Greater } }
         a.id.lower().cmp(b.id.lower())
-    })
+    }
 }
 
 fn MemoryPage.read_files(mut m: MemoryPage, event: std.json.Value) {

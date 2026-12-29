@@ -230,7 +230,7 @@ fn SheetReader.read_selection(mut s: SheetReader, mut r: sheet_older.ByteReader)
     if sheet_older.pane_name(pane) is .Some(name) && name != "topLeft" { e.set("pane", name) }
     e.set("activeCell", cell.name())
     if active > 0 && active < count { e.set("activeCellId", "$active") }
-    e.set("sqref", sheet_older.area_list(areas))
+    e.set("sqref", sheet_model.area_list(areas))
     s.own.views[at].push(e)
     .Some(())
 }

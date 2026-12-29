@@ -44,7 +44,7 @@ fn older_notice(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
 priv fn new_kind(g: SheetView, macros: bool) -> str { host_path.extension(sheet_older.new_path(g.path,1,macros)) ?? "" }
 
 @inline
-priv fn older_question(mut v: ui.View<Msg>, p: Paint, words: str, buttons: |mut ui.View<Msg>| -> ()) {
+priv fn older_question(mut v: ui.View<Msg>, p: Paint, words: str, buttons: (mut ui.View<Msg>) -> ()) {
     v.col("older",ui.Box { style: v.style(ui.Style { bg: .Some(p.soft) }), gap: 7.0, pad: ui.Insets.all(10.0) }) { mut v =>
         paragraph(mut v,"text",words,p.text,13.0)
         v.row("buttons",ui.Box { align: .Center, gap: 6.0 }) { mut v => buttons(mut v) }

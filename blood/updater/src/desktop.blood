@@ -95,8 +95,6 @@ pub fn Plan.size(p: Plan) -> u64 { p.selected.size }
 
 pub fn Plan.checkpoint(p: Plan) -> Checkpoint { p.mark.clone() }
 
-pub fn Plan.state(p: Plan) -> State { p.view.clone() }
-
 pub struct Check { pub state: State, pub plan: Option<Plan> = .None }
 
 /// No writes. Missing feed/target and a build without trust settings are distinct from a failed verification.

@@ -168,11 +168,6 @@ pub fn Chain.layout_root(c: Chain, d: Deck) -> Option<Element> {
     .Some(root_of(d.package.trees[own.tree]))
 }
 
-pub fn Chain.master_root(c: Chain, d: Deck) -> Option<Element> {
-    let .Some(own) = c.master else { return .None }
-    .Some(root_of(d.package.trees[own.tree]))
-}
-
 /// The layout's name.
 pub fn Chain.layout_name(c: Chain, d: Deck) -> Option<str> { name_of_layout(c.layout_root(d)?) }
 

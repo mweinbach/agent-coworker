@@ -79,7 +79,7 @@ fn hand_over(mut source: office_files.Xml, mut target: office_files.Xml, items: 
         if !own.goes.is_empty() {
             let copy = target.import(source, own.item)?
             drop_marks(mut target, copy)
-            set_rule_areas(mut target, copy, list_of(own.goes))
+            set_rule_areas(mut target, copy, sheet_model.area_list(own.goes))
             let lists: Vec<office_files.NodeId> = []
             for old in lists_around(source, own.item) {
                 // Only the list itself, but where it stands, as names can be declared further up.
@@ -96,7 +96,7 @@ fn hand_over(mut source: office_files.Xml, mut target: office_files.Xml, items: 
 
 /// Puts an item on other cells, or takes it out with its lists when it has none.
 fn set_newer_areas(mut x: office_files.Xml, item: office_files.NodeId, areas: [sheet_model.Area]) {
-    if areas.len > 0 { return set_rule_areas(mut x, item, list_of(areas)) }
+    if areas.len > 0 { return set_rule_areas(mut x, item, sheet_model.area_list(areas)) }
     let node = item
     loop {
         let holder = x.parent(node)
@@ -116,7 +116,7 @@ fn Editor.move_newer_ranges(mut e: Editor, cut: Cut) fails { Error } {
         let old = areas_in(rule_areas(x, item) ?? "")
         let new: Vec<sheet_model.Area> = []
         for area in old { new.push(if cut.from.covers(area) { cut.moved(area) } else { area }) }
-        if new != old { news.push((item, list_of(new))) }
+        if new != old { news.push((item, sheet_model.area_list(new))) }
     }
     if news.is_empty() { return }
     let _ = e.change_frame(cut.source)?
@@ -157,7 +157,7 @@ fn Editor.move_scenarios(mut e: Editor, cut: Cut) fails { Error } {
     let results: Vec<sheet_model.Area> = []
     let old = areas_in(x.attr(list, "sqref") ?? "")
     for area in old { results.push(if cut.from.covers(area) { cut.moved(area) } else { area }) }
-    if results != old { news.push((list, "sqref", list_of(results))) }
+    if results != old { news.push((list, "sqref", sheet_model.area_list(results))) }
     for scenario in x.all(list, "scenario") {
         let taken: std.BTreeSet<str> = std.BTreeSet.new()
         let cells: Vec<(office_files.NodeId, sheet_model.Area)> = []
@@ -265,7 +265,7 @@ fn Cut.move_old_controls(c: Cut, mut x: office_files.Xml) -> bool {
 
 /// Changes the sources on a sheet that others consolidate: `change` gets the elements that name it. One that has no cells
 /// after that goes away.
-fn Editor.rewrite_sources(mut e: Editor, sheet: str, change: |mut office_files.Xml, office_files.NodeId| -> ()) fails { Error } {
+fn Editor.rewrite_sources(mut e: Editor, sheet: str, change: (mut office_files.Xml, office_files.NodeId) -> ()) fails { Error } {
     for i in 0..e.file.sheets.len() {
         if !e.file.sheets[i].has_grid { continue }
         let at = e.text(i)?

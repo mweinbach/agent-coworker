@@ -60,7 +60,7 @@ pub fn ToolOutput.failed(text: str) -> ToolOutput { ToolOutput { parts: [.Text {
 
 /// The parts as the program wants them. `image` gets the media type and the data in Base64. Text and such images are
 /// all we pass on: a link or a path would make the program open a file or fetch a page that nobody approved.
-pub fn ToolOutput.items(o: ToolOutput, text: |str| -> std.json.Value, image: |str, str| -> std.json.Value) -> Vec<std.json.Value> {
+pub fn ToolOutput.items(o: ToolOutput, text: str -> std.json.Value, image: (str, str) -> std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     for part in o.parts {
         match part {

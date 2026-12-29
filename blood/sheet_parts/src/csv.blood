@@ -404,26 +404,15 @@ pub fn read_values(bytes: [u8], file_name: str, progress: office_files.Progress)
 /// A text file as a workbook with one sheet and columns that fit. `measure` gives the width in points of a line of text in a
 /// font.
 pub fn read_csv(
-    bytes: [u8], file_name: str, progress: office_files.Progress, measure: |str, sheet_model.Font| -> f64,
+    bytes: [u8], file_name: str, progress: office_files.Progress, measure: (str, sheet_model.Font) -> f64,
 ) -> sheet_model.Workbook fails { Error } {
     let book = read_values(bytes, file_name, progress)?
     fit_columns(mut book) { text, font => measure(text, font) }
     book
 }
 
-/// A workbook around the rows of a text file.
-pub fn finish_book(
-    move sheet: sheet_model.Sheet, move styles: Vec<sheet_model.Style>, measure: |str, sheet_model.Font| -> f64,
-) -> sheet_model.Workbook {
-    let book = sheet_model.Workbook.new(.Csv)
-    book.styles = styles
-    book.sheets.push(sheet)
-    fit_columns(mut book) { text, font => measure(text, font) }
-    book
-}
-
 /// A text file has no widths, so the columns of its sheet get the room that their first rows need.
-pub fn fit_columns(mut book: sheet_model.Workbook, measure: |str, sheet_model.Font| -> f64) {
+pub fn fit_columns(mut book: sheet_model.Workbook, measure: (str, sheet_model.Font) -> f64) {
     let area = sheet_model.Area.new(0, 0, ROWS_TO_FIT - 1, sheet_model.MAX_COLS - 1)
     let widths = sheet_model.fitting_widths(book, 0, area) { text, font => measure(text, font) }
     let columns: Vec<sheet_model.ColumnSpan> = []

@@ -239,7 +239,7 @@ priv fn sheet_find_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 /// A line about the file over the whole width, with buttons at its end.
 @inline
-fn sheet_note(mut v: ui.View<Msg>, p: Paint, key: str, ink: ui.Color, words: str, buttons: |mut ui.View<Msg>| -> ()) {
+fn sheet_note(mut v: ui.View<Msg>, p: Paint, key: str, ink: ui.Color, words: str, buttons: (mut ui.View<Msg>) -> ()) {
     let style = v.style(ui.Style { bg: .Some(p.tint(ink,0.12)) })
     v.row(key,ui.Box { style, align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, right: 8.0, top: 6.0, bottom: 6.0 } }) { mut v =>
         symbol(mut v,"icon","circle-alert",16.0,ink)

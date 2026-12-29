@@ -114,9 +114,6 @@ fn AreaIndex.at(x: AreaIndex, row: u32, col: u32) -> Option<sheet_model.Area> {
     match x.first(sheet_model.Area.cell(row, col)) { .Some(at) => .Some(x.areas[at]), .None => .None }
 }
 
-/// How many areas there are.
-fn AreaIndex.len(x: AreaIndex) -> u64 { x.areas.len() - x.gone }
-
 /// The areas in the order of the list.
 fn AreaIndex.list(x: AreaIndex) -> Vec<sheet_model.Area> {
     let all: Vec<sheet_model.Area> = Vec.with_capacity(x.areas.len())

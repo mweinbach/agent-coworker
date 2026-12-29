@@ -17,7 +17,7 @@ fn moved_list(list: str, shift: Slide) -> Option<str> {
         if sheet_model.Area.parse(word) is .Some(area) {
             let moved = shift.areas(area)
             if moved.is_empty() { continue }
-            new = list_of(moved)
+            new = sheet_model.area_list(moved)
         }
         if is_any { out.push(" ") }
         out.push(new)
@@ -708,7 +708,7 @@ fn Editor.shift_parts(mut e: Editor, sheet: u64, shift: Slide, own: Option<str>)
 }
 
 /// Moves notes and comments to where `place` says their cell is now. Without a place they go away.
-fn Editor.move_comments(mut e: Editor, sheet: u64, place: |u32, u32| -> Option<(u32, u32)>) fails { Error } {
+fn Editor.move_comments(mut e: Editor, sheet: u64, place: (u32, u32) -> Option<(u32, u32)>) fails { Error } {
     for link in e.relations(e.file.sheets[sheet].part)? {
         if link.is_external || !e.file.package.has(link.path) { continue }
         if link.is("vmlDrawing") {
@@ -736,7 +736,7 @@ fn Editor.move_comments(mut e: Editor, sheet: u64, place: |u32, u32| -> Option<(
 }
 
 /// Moves the boxes that show notes to where `place` says their cell is now, and says whether any did.
-fn move_notes(mut x: office_files.Xml, place: |u32, u32| -> Option<(u32, u32)>) -> bool {
+fn move_notes(mut x: office_files.Xml, place: (u32, u32) -> Option<(u32, u32)>) -> bool {
     let is_changed = false
     for shape in x.elements(x.root()) {
         let .Some((row, col)) = cell_of_box(x, shape) else { continue }
@@ -912,7 +912,7 @@ fn fit_filter(mut x: office_files.Xml, root: office_files.NodeId, area: sheet_mo
 
 /// Fits a table's list of columns to its new area and gives the columns that are new, with the names they got.
 fn resize_columns(
-    mut x: office_files.Xml, old: sheet_model.Area, new: sheet_model.Area, place: |u32| -> Option<u32>,
+    mut x: office_files.Xml, old: sheet_model.Area, new: sheet_model.Area, place: u32 -> Option<u32>,
 ) -> Vec<(u32, str)> fails { Error } {
     let list = x.child(x.root(), "tableColumns") ?? fail error("A table has no list of columns.")
     let slots: Vec<Option<office_files.NodeId>> = Vec.filled(new.cols().to_u64(), .None)

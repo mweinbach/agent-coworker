@@ -70,7 +70,7 @@ fn read_facts(paths: config.CoworkPaths) -> model_catalog.GoogleFacts needs { st
 }
 
 /// Changes the file, unless `change` says that there is nothing new.
-priv fn ModelSources.change_facts(from: ModelSources, change: |mut model_catalog.GoogleFacts| -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+priv fn ModelSources.change_facts(from: ModelSources, change: (mut model_catalog.GoogleFacts) -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
     let path = facts_path(from.paths)
     let lock = config.FileLock.acquire(path, config.file_lock_root(from.paths.root), config.FileLockOptions {})?
     defer lock.release()

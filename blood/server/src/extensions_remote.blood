@@ -79,7 +79,7 @@ priv fn Extensions.remote_source(x: Extensions, input: str) -> Option<GitSource>
 }
 
 priv fn Extensions.with_copy(
-    x: Extensions, g: GitHub, s: GitSource, kind: protocol.ImportListKind, part: GitPart, body: |Extensions| -> Result<protocol.Reply,protocol.Fault>,
+    x: Extensions, g: GitHub, s: GitSource, kind: protocol.ImportListKind, part: GitPart, body: Extensions -> Result<protocol.Reply,protocol.Fault>,
 ) -> Option<protocol.Reply> needs { GitIo } fails { protocol.Fault } {
     let copy = g.fetch_copy(x.home,s,kind,part)?
     defer drop_git_copy(copy)

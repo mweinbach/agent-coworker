@@ -169,17 +169,6 @@ pub struct EditReport {
     pub notes: Vec<str> = []
 }
 
-pub struct Edited { pub bytes: Vec<u8>, pub report: EditReport }
-
-/// Applies operations to the bytes of a file, or none when one of them fails. `measure` is as in [[Editor.edit]].
-pub fn edit_xlsx(
-    move bytes: Vec<u8>, ops: [EditOp], moment: sheet_formulas.Moment, measure: |str, sheet_model.Font| -> f64,
-) -> Edited fails { Error } {
-    let e = Editor.open(move bytes, moment.now, office_files.Progress.new())?
-    let report = e.edit(ops, moment) { text, font => measure(text, font) }?
-    Edited { bytes: e.save()?, report }
-}
-
 fn of_file(e: sheet_files.Error) -> Error { Error { message: e.message.clone() } }
 
 fn of_package(e: office_files.Error) -> Error { Error { message: e.message.clone() } }
@@ -254,7 +243,7 @@ fn Editor.add_state(mut e: Editor) {
 /// Applies all operations, or none when one of them fails. `moment` is the time for formulas and filters, and `measure`
 /// gives the width of a text in points, for columns that take the width of their content.
 pub fn Editor.edit(
-    mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment, measure: |str, sheet_model.Font| -> f64,
+    mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment, measure: (str, sheet_model.Font) -> f64,
 ) -> EditReport fails { Error } {
     let fonts = std.mem.take(mut e.fonts) ?? drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
     e.set_font_kind(false)
@@ -285,7 +274,7 @@ fn Editor.set_font_kind(mut e: Editor, is_own: bool) {
 
 fn Editor.edit_all(
     mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment, mut fonts: drawing_text.TextFonts
-    measure: |mut drawing_text.TextFonts, str, sheet_model.Font| -> f64,
+    measure: (mut drawing_text.TextFonts, str, sheet_model.Font) -> f64,
 ) -> EditReport needs { drawing_fonts.FontFiles } fails { Error } {
     e.begin(ops, moment)?
     let report = e.run(ops, mut fonts) { mut own, text, font => measure(mut own, text, font) } catch {
@@ -316,7 +305,7 @@ fn Editor.begin(mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment) fai
 }
 
 fn Editor.run(
-    mut e: Editor, ops: [EditOp], mut fonts: drawing_text.TextFonts, measure: |mut drawing_text.TextFonts, str, sheet_model.Font| -> f64,
+    mut e: Editor, ops: [EditOp], mut fonts: drawing_text.TextFonts, measure: (mut drawing_text.TextFonts, str, sheet_model.Font) -> f64,
 ) -> EditReport needs { drawing_fonts.FontFiles } fails { Error } {
     // What changes in charts from here on is found by comparing with this state.
     e.refresh_charts([])?
@@ -431,7 +420,7 @@ fn Editor.apply(mut e: Editor, action: Action, mut fonts: drawing_text.TextFonts
 
 /// What has to happen once after all operations: headers of tables, slicers, formulas, charts, and widths.
 fn Editor.settle(
-    mut e: Editor, before: Before, mut report: EditReport, measure: |str, sheet_model.Font| -> f64,
+    mut e: Editor, before: Before, mut report: EditReport, measure: (str, sheet_model.Font) -> f64,
 ) fails { Error } {
     e.sync_tables() catch { Error { message } => fail error("$message Nothing was changed.") }
     e.settle_slicers(before.lost_slicers)?

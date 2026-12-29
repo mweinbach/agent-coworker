@@ -154,7 +154,7 @@ priv fn workspace_step(s: State, mut v: ui.View<Msg>, p: Paint) {
     let chosen = s.setup_workspace()
     let known: Vec<str> = []
     for path in s.projects { if project_path(path) { known.push(path.clone()) } }
-    let more = known.any(|path| path != s.root)
+    let more = known.any({ path => path != s.root })
     setup_title(mut v,p,if chosen { "Your project" } else if more { "Choose a project" } else { "Add a project" },
         if chosen { "Cowork reads and writes files in this folder. You can add more projects at any time." }
         else if more { "Pick one of your projects, or add another folder." }

@@ -111,7 +111,7 @@ test "a newer file that Office locks by itself opens as another deck, and others
 }
 
 /// The streams of a locked file, one of them changed.
-fn with_stream(bytes: [u8], name: str, change: |mut Vec<u8>| -> ()) -> Vec<u8> fails { office_files.Error } {
+fn with_stream(bytes: [u8], name: str, change: (mut Vec<u8>) -> ()) -> Vec<u8> fails { office_files.Error } {
     let file = office_files.CompoundFile.open(bytes.to_vec())?
     let own = file.read(name)?
     change(mut own)

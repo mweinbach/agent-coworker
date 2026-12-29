@@ -51,7 +51,7 @@ priv fn open(address: str, own: Own, most: u64) -> model_http.Download needs { W
 priv fn refused(message: str) -> inference.CallError { inference.CallError { message: message.clone(), kind: .Refused } }
 
 /// Downloads the package, checks it and unpacks it beside the app. `tell` hears how far it is, and stops it with false.
-pub fn Offer.prepare(o: Offer, tell: |updater.State| -> bool) -> Ready needs { Web, std.sys.Fs, std.sys.Random } fails { Failure } {
+pub fn Offer.prepare(o: Offer, tell: updater.State -> bool) -> Ready needs { Web, std.sys.Fs, std.sys.Random } fails { Failure } {
     let root = o.own.root()?
     let (_,program) = o.plan.layout() catch { updater.Error { message } => fail failed("${message}.") }
     let in_place = o.own.package.target.starts_with("windows-")
@@ -78,7 +78,7 @@ pub fn Offer.prepare(o: Offer, tell: |updater.State| -> bool) -> Ready needs { W
     fail failed("The update isn't the version that it was announced as, so Cowork didn't install it.")
 }
 
-priv fn Offer.download(o: Offer, path: str, tell: |updater.State| -> bool) needs { Web, std.sys.Fs } fails { Failure, inference.CallError, std.sys.IoError } {
+priv fn Offer.download(o: Offer, path: str, tell: updater.State -> bool) needs { Web, std.sys.Fs } fails { Failure, inference.CallError, std.sys.IoError } {
     let from = if o.own.env.get("COWORK_UPDATE_FEED") is .Some(feed) { "${feed[0..std.text.rfind(feed, "/") ?? 0]}/${updater.asset_name(o.plan.file_name()) ?? ""}" } else { o.plan.url() }
     if !tell(o.plan.progress(0, .None)) { fail failed(STOPPED) }
     let file = open(from, o.own, o.plan.size())?

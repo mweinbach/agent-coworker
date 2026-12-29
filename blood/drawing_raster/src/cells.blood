@@ -53,10 +53,6 @@ fn Area.grown(a: Area, by: f64) -> Area {
     Area { left: a.left - by, top: a.top - by, right: a.right + by, bottom: a.bottom + by }
 }
 
-fn Area.contains(a: Area, b: Area) -> bool {
-    a.left <= b.left && a.top <= b.top && a.right >= b.right && a.bottom >= b.bottom
-}
-
 /// A line that waits for its rows. It goes down from `x` at `y` to `y_end`, both in [[STEPS]].
 @derive(Copy)
 struct Line { x: f64, slope: f64, x_end: f64, y: i32, y_end: i32, up: bool, next: u32 }

@@ -226,9 +226,6 @@ fn Sheet.make_check(s: Sheet, block: u64, cursor: Cursor) -> Check {
     }
 }
 
-/// The block of the body that something belongs to, if it's one.
-fn Sheet.block_of(s: Sheet, item: Item) -> Option<u64> { if item.note == 0 { .Some(s.first + item.block) } else { .None } }
-
 /// Replaces a part of a list. Lists are long and the change is mostly small.
 fn splice<T>(mut list: Vec<T>, from: u64, end: u64, move new: Vec<T>) {
     let (old, count) = (end - from, new.len())

@@ -40,7 +40,7 @@ struct MovedRow { to: u32, from: u64, end: u64 }
 
 /// Moves the cells of an area to other rows. The rest of the rows stays. Formulas are as far from the cells that they name as
 /// before: `shift` gets their text and the number of rows that they moved.
-pub fn SheetText.reorder(mut s: SheetText, area: sheet_model.Area, order: Order, shift: |str, i64| -> str) fails { Error } {
+pub fn SheetText.reorder(mut s: SheetText, area: sheet_model.Area, order: Order, shift: (str, i64) -> str) fails { Error } {
     s.must_be_loaded()?
     if s.places.is_empty() { return }
     let start = s.place_of(area.top)
@@ -76,7 +76,7 @@ fn Order.moves_any(o: Order) -> bool {
 
 /// The cells of an area whose rows move, each row as an element.
 fn SheetText.take_rows(
-    s: SheetText, start: u64, end: u64, area: sheet_model.Area, order: Order, shift: |str, i64| -> str,
+    s: SheetText, start: u64, end: u64, area: sheet_model.Area, order: Order, shift: (str, i64) -> str,
 ) -> (str, Vec<MovedRow>) fails { Error } {
     let out = std.bytes.Bytes.new()
     let rows: Vec<MovedRow> = []
@@ -118,7 +118,7 @@ fn SheetText.take_rows(
 
 /// Adds a cell with a formula, which moves. False for a cell without one.
 fn push_shifted(
-    mut out: std.bytes.Bytes, text: str, place: CellPlace, to: u32, from: u32, shift: |str, i64| -> str, s: SheetText,
+    mut out: std.bytes.Bytes, text: str, place: CellPlace, to: u32, from: u32, shift: (str, i64) -> str, s: SheetText,
 ) -> bool fails { Error } {
     let bytes: [u8] = text
     if std.bytes.find(bytes, place.from, place.to, "<${s.tags.formula}") == place.to { return false }

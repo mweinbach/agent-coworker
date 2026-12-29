@@ -306,7 +306,7 @@ fn Painter.line(
     rows: Vec<Row>
     at: u64
     levels: Vec<sheet_model.PivotAxis>
-    place: |u64| -> Corner
+    place: u64 -> Corner
 ) {
     let row = rows[at]
     match row.line.kind {
@@ -505,7 +505,7 @@ fn merge_labels(
     lines: Vec<Row>
     levels: Vec<sheet_model.PivotAxis>
     mut out: Vec<sheet_model.Area>
-    area: |u64, u64, Option<u64>| -> Option<sheet_model.Area>
+    area: (u64, u64, Option<u64>) -> Option<sheet_model.Area>
 ) {
     let found: Vec<(u64, u64, Option<u64>)> = []
     for at in 0..lines.len() {

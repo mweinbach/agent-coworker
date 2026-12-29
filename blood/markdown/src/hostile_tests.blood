@@ -124,7 +124,7 @@ priv const MAX_TRIES: u64 = 40
 /// Eight times the text may take about eight times as long. With the square it would be 64 times.
 ///
 /// Other programs can only make it slower, so the best of the times count, and there are more of them while they say too much.
-priv fn check_growth(make: (u64) -> str) needs { std.test.Asserts } {
+priv fn check_growth(make: u64 -> str) needs { std.test.Asserts } {
     let small = make(8_000)
     let large = make(64_000)
     let _ = events_of(large)

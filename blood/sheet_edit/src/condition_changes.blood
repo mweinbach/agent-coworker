@@ -142,7 +142,7 @@ fn set_place(mut x: office_files.Xml, rule: office_files.NodeId, place: u64) {
 
 /// Puts a rule into the tree of a sheet, and gives its element.
 fn Editor.put_condition(mut e: Editor, at: u64, rule: NewRule, areas: [sheet_model.Area]) -> office_files.NodeId fails { Error } {
-    let made: Result<office_files.NodeId, office_files.Error> = try add_rule(mut e.file.texts[at].frame, rule, list_of(areas))
+    let made: Result<office_files.NodeId, office_files.Error> = try add_rule(mut e.file.texts[at].frame, rule, sheet_model.area_list(areas))
     match made { .Ok(item) => item, .Err(office_files.Error { message }) => fail error(message) }
 }
 
@@ -270,7 +270,7 @@ fn move_rule(mut x: office_files.Xml, item: sheet_files.RuleItem, areas: [sheet_
         if old is .Some(first) && around(areas) is .Some(now) {
             shift_rule(mut x, rule, now.top.to_i64() - first.top.to_i64(), now.left.to_i64() - first.left.to_i64())
         }
-        set_rule_areas(mut x, block, list_of(areas))
+        set_rule_areas(mut x, block, sheet_model.area_list(areas))
     }
 }
 

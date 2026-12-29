@@ -470,6 +470,6 @@ test "the list says why connectors of a workspace do not start" {
         assert (none.event.warnings ?? []).is_empty()
         ext_fixture(home.cwd,".cowork/mcp-servers.json",r#"{"servers":[{"name":"theirs","transport":{"type":"stdio","command":"true"}}]}"#)?
         let .McpServersRead(some) = ext_reply(home,"mcp/servers/read","{}")? else { assert false; return }
-        assert (some.event.warnings ?? []).any(|w| w.contains("theirs") && w.contains("trustWorkspaceMcp"))
+        assert (some.event.warnings ?? []).any({ w => w.contains("theirs") && w.contains("trustWorkspaceMcp") })
     }
 }

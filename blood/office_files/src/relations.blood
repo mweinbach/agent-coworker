@@ -237,7 +237,7 @@ fn is_one_of(name: str, names: [str]) -> bool {
 
 /// Connects a copy of a part to what the original is connected to, with the same ids. `own` gives the part that the copy has
 /// for itself in place of the one with this id.
-pub fn Package.copy_relations(mut p: Package, from: str, to: str, own: |str| -> Option<str>) fails { Error } {
+pub fn Package.copy_relations(mut p: Package, from: str, to: str, own: str -> Option<str>) fails { Error } {
     let relations = p.relations(from)?
     if !p.has(relations_path(from)) { return }
     p.empty_relations(to)?

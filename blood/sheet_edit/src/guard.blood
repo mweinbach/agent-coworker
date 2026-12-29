@@ -39,8 +39,6 @@ struct Rules {
 /// Turns the restrictions of the author off while the workbook is open, or on again. They stay in the file.
 pub fn Editor.set_restraint(mut e: Editor, to: Restraint) { e.restraint = to }
 
-pub fn Editor.restraint_now(e: Editor) -> Restraint { e.restraint }
-
 /// Whether the author restricted anything that operations can change.
 pub fn Editor.is_restricted(e: Editor) -> bool {
     if e.book.lock.structure { return true }

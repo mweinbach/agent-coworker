@@ -276,7 +276,7 @@ fn check_signs(flows: [f64]) fails { Stop } {
 
 /// The rate where `value` crosses zero: the method of Newton from the guess, and then a search of a wide span. `cells` is the
 /// work of one try, before it is divided by [[STEPS]].
-fn Calc.root(mut c: Calc, guess: f64, cells: u64, value: |f64| -> f64) -> f64 fails { Stop } {
+fn Calc.root(mut c: Calc, guess: f64, cells: u64, value: f64 -> f64) -> f64 fails { Stop } {
     let work = cells / STEPS
     let x = guess
     for _ in 0..60 {

@@ -5,23 +5,16 @@
 namespace drawing_shaping
 
 // What a character is, in the Indic scripts, Khmer and Myanmar.
-priv const KIND_CONSONANT: u8 = 1
-priv const KIND_VOWEL: u8 = 2
 priv const KIND_NUKTA: u8 = 3
 priv const KIND_HALANT: u8 = 4
 priv const KIND_ZWNJ: u8 = 5
 priv const KIND_ZWJ: u8 = 6
-priv const KIND_MATRA: u8 = 7
 priv const KIND_MODIFIER: u8 = 8
 priv const KIND_VEDIC: u8 = 9
-priv const KIND_PLACEHOLDER: u8 = 10
 priv const KIND_CIRCLE: u8 = 11
-priv const KIND_REGISTER: u8 = 12
 priv const KIND_MATRA_AFTER: u8 = 13
 priv const KIND_REPHA: u8 = 14
 priv const KIND_RA: u8 = 15
-priv const KIND_MEDIAL: u8 = 16
-priv const KIND_STACKED: u8 = 18
 priv const KIND_VOWEL_BELOW: u8 = 21
 priv const KIND_VOWEL_BEFORE: u8 = 22
 priv const KIND_ASAT: u8 = 32

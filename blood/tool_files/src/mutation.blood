@@ -148,7 +148,7 @@ fn Target.recheck(t: Target, dir: Folder, name: str) needs { FileSys, std.sys.Fs
 
 /// The parent directory stays open through the rename. The last callback is the last approval,
 /// cancellation and path check. Cleanup only removes a staging file that still belongs to us.
-fn staged(t: Target, bytes: [u8], how: Change, ready: || -> Result<(), tool_core.Error> from { ready }) needs {
+fn staged(t: Target, bytes: [u8], how: Change, ready: () -> Result<(), tool_core.Error> from { ready }) needs {
     FileSys, std.sys.Fs, tool_core.Host
 } fails { tool_core.Error } {
     if bytes.len > MAX_BUFFER { fail tool_core.error("File contents exceed the $MAX_BUFFER-byte size limit.") }

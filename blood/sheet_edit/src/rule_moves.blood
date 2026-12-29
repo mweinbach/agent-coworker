@@ -143,11 +143,11 @@ fn Cut.apply_rules(
             }
             let moved: Vec<sheet_model.Area> = []
             for area in own.goes { moved.push(cut.moved(area)) }
-            set_rule_areas(mut x, going, list_of(moved))
+            set_rule_areas(mut x, going, sheet_model.area_list(moved))
         }
         if !own.is_split || !is_whole {
             for (node, text) in own.news { x.set_text(node, text) }
-            if own.is_split { set_rule_areas(mut x, own.item, list_of(own.stays)) }
+            if own.is_split { set_rule_areas(mut x, own.item, sheet_model.area_list(own.stays)) }
         }
         if own.goes.is_empty() {
             if own.is_split && is_whole { drop_rule(mut x, own.item) }

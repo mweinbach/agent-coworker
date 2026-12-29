@@ -139,8 +139,6 @@ enum ReadEnd {
 
 fn unreadable_cells(why: str) -> Error { error("The sheet's cells cannot be read. $why") }
 
-fn unreadable(e: office_files.Error) -> Error { unreadable_cells(e.message) }
-
 /// Where a formula stands in its text: without white space at the ends and equals signs before it.
 fn formula_span(text: str) -> (u64, u64) {
     let from = text.len() - sheet_model.trim_start(text).len()

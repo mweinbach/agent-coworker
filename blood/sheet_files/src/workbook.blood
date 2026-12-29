@@ -206,9 +206,6 @@ pub fn XlsxFile.styles_xml(f: XlsxFile) -> view office_files.Xml {
     match f.styles_tree { .Some(tree) => f.package.trees[tree], .None => f.blank }
 }
 
-/// The texts that the cells of all sheets share.
-pub fn XlsxFile.strings(f: XlsxFile) -> view SharedStrings { f.strings }
-
 /// Whether dates count from 1904 instead of 1900.
 pub fn XlsxFile.date1904(f: XlsxFile) -> bool {
     let x: view office_files.Xml = f.package.trees[f.workbook]
@@ -272,7 +269,7 @@ pub fn XlsxFile.read_together(
 fn XlsxFile.try_rows(mut f: XlsxFile, grid: GridText, mut reading: Reading) -> Result<(), Error> { try f.read_rows(grid, mut reading) }
 
 fn XlsxFile.read_sheets(
-    mut f: XlsxFile, progress: office_files.Progress, read_rows: |mut XlsxFile, GridText, mut Reading| -> Result<(), Error>,
+    mut f: XlsxFile, progress: office_files.Progress, read_rows: (mut XlsxFile, GridText, mut Reading) -> Result<(), Error>,
 ) -> sheet_model.Workbook fails { Error } {
     let book = sheet_model.Workbook.new(.Xlsx)
     f.count_looks()
@@ -408,7 +405,7 @@ fn XlsxFile.shared_text(f: XlsxFile, part: str) -> Option<u64> {
 
 fn XlsxFile.read_grid(
     mut f: XlsxFile, index: u64, mut reading: Reading, progress: office_files.Progress
-    read_rows: |mut XlsxFile, GridText, mut Reading| -> Result<(), Error>,
+    read_rows: (mut XlsxFile, GridText, mut Reading) -> Result<(), Error>,
 ) fails { Error } {
     let text = f.grid_text(index)?
     reading.bytes += text.len()

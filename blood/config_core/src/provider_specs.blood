@@ -102,9 +102,6 @@ pub fn ProviderSpecs.of(s: ProviderSpecs, p: protocol.ProviderId) -> view Provid
     s.items[at]
 }
 
-/// The provider's name in system prompts.
-pub fn ProviderSpec.prompt_name(s: ProviderSpec) -> str { s.prompt_display_name.clone() ?? s.display_name.clone() }
-
 /// Whether users may add their own model ids.
 pub fn supports_custom_models(p: protocol.ProviderId) -> bool {
     !(p is .Lmstudio | .CodexCli | .ClaudeSdk | .AntigravityAcp)

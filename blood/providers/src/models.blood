@@ -232,7 +232,7 @@ priv fn ModelSources.ask(from: ModelSources, o: Outlook, q: ModelsQuestion, logi
 fn not_installed(spec: config_core.ProviderSpec) -> inference.CallError { inference.CallError { message: "${spec.display_name} isn't installed." } }
 
 /// Stops `list` after `ms`, with the program that it started.
-priv fn in_time(spec: config_core.ProviderSpec, ms: u64, list: || -> Result<Vec<config.CachedModel>, inference.CallError>) -> Vec<config.CachedModel>
+priv fn in_time(spec: config_core.ProviderSpec, ms: u64, list: () -> Result<Vec<config.CachedModel>, inference.CallError>) -> Vec<config.CachedModel>
     needs { std.tasks.Tasks } fails { inference.CallError } {
     scope {
         let both = std.tasks.scope_token()
@@ -253,7 +253,7 @@ priv fn in_time(spec: config_core.ProviderSpec, ms: u64, list: || -> Result<Vec<
 }
 
 /// Runs `list` and stops the alarm.
-priv fn until_done(both: std.tasks.CancelToken, list: || -> Result<Vec<config.CachedModel>, inference.CallError>) -> Vec<config.CachedModel>
+priv fn until_done(both: std.tasks.CancelToken, list: () -> Result<Vec<config.CachedModel>, inference.CallError>) -> Vec<config.CachedModel>
     needs { std.tasks.Tasks } fails { inference.CallError } {
     defer both.cancel()
     list()?

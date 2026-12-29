@@ -18,7 +18,7 @@ fn sheet_tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, pr
 
 /// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.
 @inline
-fn sheet_tool_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, press: ToolLook, move msg: Msg, extra: |mut ui.View<Msg>| -> ()) {
+fn sheet_tool_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, press: ToolLook, move msg: Msg, extra: (mut ui.View<Msg>) -> ()) {
     if !press.usable {
         v.row(key,ui.Box { w: .Fixed { pt: SHEET_TOOL }, h: .Fixed { pt: SHEET_TOOL }, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
@@ -39,7 +39,7 @@ fn sheet_tool_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: st
 
 /// A square button that opens a menu below it.
 @inline
-fn sheet_tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, usable: bool, items: || -> Vec<MenuItem>) {
+fn sheet_tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, usable: bool, items: () -> Vec<MenuItem>) {
     sheet_tool_with(mut v,p,key,name,label,ToolLook { on: s.popup.key == key, usable },.Popup(.Close)) { mut v =>
         opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } }
     }
@@ -47,7 +47,7 @@ fn sheet_tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str,
 
 /// A quiet button with a word and an arrow, which opens a menu below it.
 @inline
-fn small_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, word: str, usable: bool, items: || -> Vec<MenuItem>) {
+fn small_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, word: str, usable: bool, items: () -> Vec<MenuItem>) {
     small_opener(mut v,p,key,word,ToolLook { on: s.popup.key == key, usable })
     if usable { opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } } }
 }
@@ -69,7 +69,7 @@ fn small_opener(mut v: ui.View<Msg>, p: Paint, key: str, word: str, press: ToolL
 enum FieldLook { Plain, Framed, Off }
 
 /// A field that is only a soft fill until it is typed in.
-fn filled_field(mut v: ui.View<Msg>, p: Paint, label: str, hint: str, field: ui.TextField, look: FieldLook, send: |move ui.FieldChange| -> SheetAction) {
+fn filled_field(mut v: ui.View<Msg>, p: Paint, label: str, hint: str, field: ui.TextField, look: FieldLook, send: (move ui.FieldChange) -> SheetAction) {
     let empty = field.value == ""
     let style = v.style(ui.Style {
         bg: .Some(if look == .Framed { p.input } else { p.soft }), color: .Some(if empty { p.dim } else { p.text }), caret_ink: .Some(if look == .Off { ui.Color.clear() } else { p.accent }), radius: 8.0,

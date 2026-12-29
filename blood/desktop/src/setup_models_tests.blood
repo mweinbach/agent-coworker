@@ -465,7 +465,7 @@ test "the integrated setup screen walks live reducer frames all the way to a dra
         assert tree.pressed() == next
         tree.input_with(mut s,.Up { x,y },draw,on_scene)
     }
-    assert s.screen == .Chat && s.setup.status == .Completed && !s.effects.any(|e| e is .Send(raw) && (raw.contains("turn/start") || raw.contains("thread/start")))
+    assert s.screen == .Chat && s.setup.status == .Completed && !s.effects.any({ e => e is .Send(raw) && (raw.contains("turn/start") || raw.contains("thread/start")) })
     assert !s.quick_send.is_some() && !s.waiting && !s.starting && s.active == ""
 }
 
@@ -520,7 +520,7 @@ test "onboarding on an isolated local sidecar lists providers with no grants and
             assert s.pending.len() == 3 && setup_round_trip(mut s,w)
             assert s.setup.step == 2 && !s.setup_connected() && !s.setup_can_continue()
             assert s.setup_models.grants.empty() && s.challenge.is_none() && s.active == ""
-            assert s.providers.any(|row| row.id == "openai") && s.providers.any(|row| row.id == "claude-sdk")
+            assert s.providers.any({ row => row.id == "openai" }) && s.providers.any({ row => row.id == "claude-sdk" })
             s.act(.SetupModel(.Expand("openai")))
             s.act(.SetupModel(.Request))
             assert s.setup_models.requested == .Some(.Openai) && s.effects.is_empty() && !s.reconnect
@@ -568,7 +568,7 @@ test "opening provider access from Models preserves the project, current convers
 }
 
 priv fn live_reads(s: State) -> u64 {
-    s.effects.count(|e| e is .Send(f) && f.contains("cowork/provider/catalog/read") && f.contains(r#""refresh":true"#))
+    s.effects.count({ e => e is .Send(f) && f.contains("cowork/provider/catalog/read") && f.contains(r#""refresh":true"#) })
 }
 
 test "a new key asks the provider for its models, also while another list is on its way" {
@@ -652,7 +652,7 @@ test "the default can be a model that the provider has and pickers leave out" {
     s.act(.SetupModel(.Model(d.provider.clone(),"gpt-early")))
     let sent: Vec<str> = [f.clone() for e in s.effects if e is .Send(f)]
     assert sent.len() == 2 && sent[0].contains("model/setEnabled") && sent[1].contains("gpt-early") && sent[1].contains("cowork/session/defaults/apply")
-    assert s.choices.any(|m| m.id == "gpt-early")
+    assert s.choices.any({ m => m.id == "gpt-early" })
 }
 
 test "Configure shows a provider that a search had hidden" {

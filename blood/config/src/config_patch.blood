@@ -105,7 +105,7 @@ priv fn json_of<T: wire.Json>(x: T) -> std.json.Value {
 priv fn change_config_file(
     dir: str,
     user: CoworkPaths,
-    change: |Map<str, std.json.Value>| -> Map<str, std.json.Value>,
+    change: Map<str, std.json.Value> -> Map<str, std.json.Value>,
 ) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
     let path = join(dir, "config.json")
     let lock = FileLock.acquire(path, file_lock_root(user.root), FileLockOptions {})?

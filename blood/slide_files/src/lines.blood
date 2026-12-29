@@ -25,8 +25,6 @@ pub struct Line {
     pub tail: Option<Head> = .None,
 }
 
-pub fn Line.solid(color: drawing.Color, width: f64) -> Line { Line { paint: Paint.Solid(color), width } }
-
 /// Adds what an `ln` says to what is known already.
 pub fn Line.apply(mut l: Line, r: Reading, mut notes: Remarks, ln: Element, placeholder: Option<drawing.Color>) {
     if Paint.child(r, mut notes, ln, placeholder) is .Some(paint) { l.paint = paint.clone() }
@@ -54,11 +52,6 @@ priv fn from_chart_head(head: Option<drawing_charts.Head>) -> Option<Head> {
 }
 
 pub fn Line.is_visible(l: Line) -> bool { l.paint.is_visible() }
-
-/// How to draw the line in a color, which is [[Paint.color]] of its paint or that of its picture. The dashes are in points.
-pub fn Line.stroke(l: Line, color: drawing.Color) -> drawing.Stroke {
-    drawing_charts.Line { width: l.width, dash: l.dash.clone(), cap: l.cap, join: l.join }.stroke(color)
-}
 
 /// A shadow or a glow behind a shape.
 @derive(Eq, Show)
@@ -106,11 +99,3 @@ pub fn read_effects(r: Reading, mut notes: Remarks, effects: Element) -> Vec<Sha
     out
 }
 
-/// How a shadow that is larger or smaller than its shape is stretched. It grows from the side of `area` that it is aligned
-/// to. None when it has the size of the shape.
-pub fn Shadow.stretch(s: Shadow, area: drawing.Rect) -> Option<drawing.Transform> {
-    if s.scale.x == 1.0 && s.scale.y == 1.0 { return .None }
-    let x = area.x + area.w * if s.align == "ctr" { 0.5 } else if s.align.contains("l") { 0.0 } else if s.align.contains("r") { 1.0 } else { 0.5 }
-    let y = area.y + area.h * if s.align == "ctr" { 0.5 } else if s.align.contains("t") { 0.0 } else if s.align.contains("b") { 1.0 } else { 0.5 }
-    .Some(drawing.Transform { sx: s.scale.x, sy: s.scale.y, tx: x - x * s.scale.x, ty: y - y * s.scale.y })
-}

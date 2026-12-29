@@ -143,7 +143,7 @@ fn bring_rules(mut source: office_files.Xml, mut target: office_files.Xml, copie
             if old is .Some(before) && new is .Some(now) {
                 shift_rule(mut target, rule, now.top.to_i64() - before.top.to_i64(), now.left.to_i64() - before.left.to_i64())
             }
-            set_rule_areas(mut target, block, list_of(places))
+            set_rule_areas(mut target, block, sheet_model.area_list(places))
         }
         target.set_attr(made.1, "priority", "${priority + i}")
         if own.item.is_newer {

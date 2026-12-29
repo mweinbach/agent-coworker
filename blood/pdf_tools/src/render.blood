@@ -5,8 +5,6 @@ namespace pdf_tools
 const PAGE_PIXELS: u64 = 60000000
 const IMAGE_PIXELS: u64 = 40000000
 
-fn Book.image_bytes(d: Book, id: u64) -> [u8] from { d } { d.objects[id].bytes.view_of() }
-
 /// How the numbers of a pixel make a color.
 struct Space {
     /// How many numbers a pixel has.

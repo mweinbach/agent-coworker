@@ -719,7 +719,7 @@ pub fn TextFile.save(f: TextFile) -> Vec<u8> { f.lines.to_bytes() }
 
 /// Gives columns the room that the first rows need, as the file has no widths. `measure` gives the width of a line of text in
 /// points. This costs nothing when these rows are as they were the last time.
-pub fn TextFile.fit_columns(mut f: TextFile, measure: |str, sheet_model.Font| -> f64) {
+pub fn TextFile.fit_columns(mut f: TextFile, measure: (str, sheet_model.Font) -> f64) {
     let rows: Vec<(u64, u32)> = []
     for block in f.editor.book.sheets[0].rows.blocks() {
         if block.first() >= FITTED_ROWS { break }

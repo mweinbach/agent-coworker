@@ -122,7 +122,7 @@ fn Bond.price(b: Bond, yield: f64) -> f64 {
 }
 
 /// The yield where a price that falls with it is `wanted`.
-fn yield_of(wanted: f64, frequency: f64, price: |f64| -> f64) -> f64 fails { Stop } {
+fn yield_of(wanted: f64, frequency: f64, price: f64 -> f64) -> f64 fails { Stop } {
     let low = -frequency * (1.0 - 1e-9)
     let high = 1.0
     while price(high) > wanted {

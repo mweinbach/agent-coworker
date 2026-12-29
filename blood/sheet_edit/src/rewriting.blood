@@ -13,39 +13,39 @@ const COLUMN_FORMULAS: [str; 2] = ["calculatedColumnFormula", "totalsRowFormula"
 
 /// Changes the formulas of the whole workbook: in cells, names, rules, tables, text boxes, and charts. `change` gets the
 /// sheet a formula is on, if any, and gives nothing for one that stays.
-fn Editor.rewrite_formulas(mut e: Editor, effect: Effect, change: |Option<u64>, str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_formulas(mut e: Editor, effect: Effect, change: (Option<u64>, str) -> Option<str>) fails { Error } {
     e.rewrite_sheets(effect) { sheet, text => change(.Some(sheet), text) }?
     e.rewrite_shared() { text => change(.None, text) }?
 }
 
-fn Editor.rewrite_sheets(mut e: Editor, effect: Effect, change: |u64, str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_sheets(mut e: Editor, effect: Effect, change: (u64, str) -> Option<str>) fails { Error } {
     for sheet in 0..e.file.sheets.len() {
         if e.file.sheets[sheet].has_grid { e.rewrite_sheet(sheet, effect) { text => change(sheet, text) }? }
     }
 }
 
 /// The same for what belongs to no sheet: names and charts.
-fn Editor.rewrite_shared(mut e: Editor, change: |str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_shared(mut e: Editor, change: str -> Option<str>) fails { Error } {
     e.rewrite_names() { text => change(text) }
     e.rewrite_charts() { text => change(text) }?
 }
 
 /// The same for all that belongs to one sheet.
-fn Editor.rewrite_sheet(mut e: Editor, sheet: u64, effect: Effect, change: |str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_sheet(mut e: Editor, sheet: u64, effect: Effect, change: str -> Option<str>) fails { Error } {
     e.rewrite_cells(sheet, effect) { text => change(text) }?
     e.rewrite_rules(sheet) { text => change(text) }?
     e.rewrite_sheet_parts(sheet) { text => change(text) }?
 }
 
 /// The same for the tables, text boxes and controls of a sheet.
-fn Editor.rewrite_sheet_parts(mut e: Editor, sheet: u64, change: |str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_sheet_parts(mut e: Editor, sheet: u64, change: str -> Option<str>) fails { Error } {
     for table in e.tables(sheet)? { e.rewrite_part(sheet, table.part, COLUMN_FORMULAS) { text => change(text) }? }
     e.rewrite_text_links(sheet) { text => change(text) }?
     e.rewrite_controls(sheet) { text => change(text) }?
 }
 
 /// Changes the formulas in the cells of a sheet, in the file and the model.
-fn Editor.rewrite_cells(mut e: Editor, sheet: u64, effect: Effect, change: |str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_cells(mut e: Editor, sheet: u64, effect: Effect, change: str -> Option<str>) fails { Error } {
     if e.book.sheets[sheet].rows.formula_count() == 0 { return }
     let at = e.own_text(sheet)?
     e.split_groups(sheet, at) { text => change(text) }?
@@ -76,7 +76,7 @@ fn Editor.show_formula(mut e: Editor, sheet: u64, row: u32, col: u32, text: str)
 
 /// Writes out the shared formulas that a change does something to. A group can only stay together when nothing in it changes.
 /// `at` is the place of the sheet's text.
-fn Editor.split_groups(mut e: Editor, sheet: u64, at: u64, change: |str| -> Option<str>) fails { Error } {
+fn Editor.split_groups(mut e: Editor, sheet: u64, at: u64, change: str -> Option<str>) fails { Error } {
     e.know_marks(sheet)?
     let ids: Vec<str> = []
     if e.states[sheet].marks is .Some(marks) { ids = marks.groups.keys_cloned() }
@@ -96,7 +96,7 @@ fn Editor.split_groups(mut e: Editor, sheet: u64, at: u64, change: |str| -> Opti
 }
 
 /// Changes the formulas of the rules of a sheet.
-fn Editor.rewrite_rules(mut e: Editor, sheet: u64, change: |str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_rules(mut e: Editor, sheet: u64, change: str -> Option<str>) fails { Error } {
     let at = e.text(sheet)?
     let news = new_formulas(e.file.texts[at].frame, RULE_FORMULAS) { text => change(text) }
     if news.is_empty() { return }
@@ -105,7 +105,7 @@ fn Editor.rewrite_rules(mut e: Editor, sheet: u64, change: |str| -> Option<str>)
 }
 
 /// Changes the formulas in a part that belongs to a sheet.
-fn Editor.rewrite_part(mut e: Editor, sheet: u64, part: str, names: [str], change: |str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_part(mut e: Editor, sheet: u64, part: str, names: [str], change: str -> Option<str>) fails { Error } {
     let at = e.tree(part)?
     let news = new_formulas(e.file.package.trees[at], names) { text => change(text) }
     if news.is_empty() { return }
@@ -114,7 +114,7 @@ fn Editor.rewrite_part(mut e: Editor, sheet: u64, part: str, names: [str], chang
 }
 
 /// The elements with one of these names whose formula becomes another one, with that.
-fn new_formulas(x: office_files.Xml, names: [str], change: |str| -> Option<str>) -> Vec<(office_files.NodeId, str)> {
+fn new_formulas(x: office_files.Xml, names: [str], change: str -> Option<str>) -> Vec<(office_files.NodeId, str)> {
     let news: Vec<(office_files.NodeId, str)> = []
     for node in formulas_in(x, x.root(), names) {
         let old = x.text(node)
@@ -124,7 +124,7 @@ fn new_formulas(x: office_files.Xml, names: [str], change: |str| -> Option<str>)
 }
 
 /// Text boxes and shapes can show what a cell has.
-fn Editor.rewrite_text_links(mut e: Editor, sheet: u64, change: |str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_text_links(mut e: Editor, sheet: u64, change: str -> Option<str>) fails { Error } {
     for part in e.drawings_of(sheet)? {
         let at = e.tree(part)?
         let news: Vec<(office_files.NodeId, str)> = []
@@ -151,7 +151,7 @@ fn Editor.drawings_of(e: Editor, sheet: u64) -> Vec<str> fails { Error } {
 }
 
 /// Changes the formulas of the defined names.
-fn Editor.rewrite_names(mut e: Editor, change: |str| -> Option<str>) {
+fn Editor.rewrite_names(mut e: Editor, change: str -> Option<str>) {
     let at = e.file.workbook
     let news = new_formulas(e.file.package.trees[at], ["definedName"]) { text => change(text) }
     if news.is_empty() { return }
@@ -160,7 +160,7 @@ fn Editor.rewrite_names(mut e: Editor, change: |str| -> Option<str>) {
 }
 
 /// Changes the references of all charts, also of those on chart sheets.
-fn Editor.rewrite_charts(mut e: Editor, change: |str| -> Option<str>) fails { Error } {
+fn Editor.rewrite_charts(mut e: Editor, change: str -> Option<str>) fails { Error } {
     let holders: Option<std.BTreeMap<str, Vec<u64>>> = .None
     for part in e.file.package.names() {
         if !part.contains("/charts/") || !part.ends_with(".xml") || part.contains("_rels") { continue }
@@ -191,7 +191,7 @@ fn Editor.chart_sheets(e: Editor) -> std.BTreeMap<str, Vec<u64>> fails { Error }
 }
 
 /// Changes where pivot tables read their data from a sheet: `change` gets the elements that name it.
-fn Editor.rewrite_pivots(mut e: Editor, sheet: str, change: |mut office_files.Xml, office_files.NodeId| -> ()) fails { Error } {
+fn Editor.rewrite_pivots(mut e: Editor, sheet: str, change: (mut office_files.Xml, office_files.NodeId) -> ()) fails { Error } {
     for part in e.pivot_caches()? {
         let at = e.tree(part)?
         let places: Vec<office_files.NodeId> = []

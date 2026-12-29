@@ -18,7 +18,7 @@ pub impl drawing_shaping.Glyphs for PlainGlyphs {
 fn check_drawing_shaping() {
     let text = "One, two"
     let direction = drawing_shaping.bidi(text, .None)
-    let _ = drawing_shaping.visual_runs(direction.line_levels(0, text.len(), 0))
+    let _ = drawing_shaping.reorder_visual(direction.line_levels(0, text.len(), 0))
     let _ = drawing_shaping.line_breaks(text)
     let _ = drawing_shaping.graphemes(text)
     let _ = drawing_shaping.words(text)

@@ -69,12 +69,12 @@ priv fn SessionDb.bring_session(mut db: SessionDb, mut other: SessionDb, id: str
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
     let parts: Vec<(str, bsqlite.RowSet)> = []
-    other.read(|mut tx: bsqlite.Database| {
+    other.read { mut tx =>
         parts.push(("sessions", tx.query_params("SELECT * FROM sessions WHERE session_id = ?1", [text(id)])?))
         for (table, key) in PARTS {
             parts.push((table.clone(), tx.query_params("SELECT * FROM ${table} WHERE ${key} = ?1", [text(id)])?))
         }
-    })?
+    }?
     db.write("bring_session", |mut tx: bsqlite.Database| {
         for (table, rows) in parts {
             for i in 0..rows.len() {

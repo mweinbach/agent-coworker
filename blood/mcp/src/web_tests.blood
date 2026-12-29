@@ -193,7 +193,7 @@ fn drop_far(move far: std.sync.Mutex<Far>) { let _ = std.sync.Mutex.into_inner(m
 
 /// Connects to `path` and makes `calls`, each a tool and its arguments. `change` changes the server before the last one.
 /// Returns the answers, what the server saw, and what the user did.
-priv fn visit(path: str, key: str, calls: Vec<(str, str)>, change: |mut Far| -> ()) -> (Vec<str>, str, str) needs {
+priv fn visit(path: str, key: str, calls: Vec<(str, str)>, change: (mut Far) -> ()) -> (Vec<str>, str, str) needs {
     std.os.Libc, model_http.Tls, model_http.Connections, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
 } fails { std.sys.IoError, std.json.Bad, inference.CallError } {
     let tmp = std.r#test.TempDir.with_prefix("mcp")?

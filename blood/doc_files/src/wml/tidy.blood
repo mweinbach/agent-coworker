@@ -53,7 +53,7 @@ fn marks_in(text: str) -> Vec<Mark> {
     let out: Vec<Mark> = []
     let b: [u8] = text
     let at: u64 = 0
-    while std.text.find_byte_from(text, at, |c| c == '<') is .Some(found) {
+    while std.text.find_byte_from(text, at, { c => c == '<' }) is .Some(found) {
         at = found + 1
         if mark_at(b, found) is .Some(mark) {
             out.push(mark)
@@ -179,7 +179,7 @@ fn NestedNotes.words(mut n: NestedNotes, kind: MarkKind, id: u64, way: Vec<(bool
     let b: [u8] = xml
     let out = ""
     let at: u64 = 0
-    while std.text.find_byte_from(xml, at, |c| c == '<') is .Some(found) {
+    while std.text.find_byte_from(xml, at, { c => c == '<' }) is .Some(found) {
         at = found + 1
         let rest = b[found..]
         if std.bytes.starts_with(rest, b"<w:t xml:space=\"preserve\">") {
@@ -219,7 +219,7 @@ fn NestedNotes.write_out(mut n: NestedNotes, mut text: str, way: Vec<(bool, u64)
     let done: u64 = 0
     let at: u64 = 0
     let runs: Vec<OpenRun> = []
-    while std.text.find_byte_from(text, at, |c| c == '<') is .Some(place) {
+    while std.text.find_byte_from(text, at, { c => c == '<' }) is .Some(place) {
         at = place + 1
         let rest = b[place..]
         if std.bytes.starts_with(rest, b"<w:r>") {

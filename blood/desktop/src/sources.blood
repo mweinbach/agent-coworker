@@ -258,7 +258,7 @@ fn sources_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 @inline
-priv fn class_row(mut v: ui.View<Msg>, p: Paint, key: str, look: (str,Hue), title: str, about: str, last: |mut ui.View<Msg>| -> ()) {
+priv fn class_row(mut v: ui.View<Msg>, p: Paint, key: str, look: (str,Hue), title: str, about: str, last: (mut ui.View<Msg>) -> ()) {
     let (picture,h) = look
     v.row(key,ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         let tile = v.style(ui.Style { bg: .Some(if h == .Accent { p.accent_soft } else { p.soft }), radius: 6.0 })

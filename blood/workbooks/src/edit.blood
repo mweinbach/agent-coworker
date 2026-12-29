@@ -33,8 +33,8 @@ pub fn edit_file_together(
 fn edit_by(
     move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, permission: Permission
     clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts
-    read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>
-    save: |mut sheet_edit.Editor| -> Result<Vec<u8>, sheet_edit.Error>,
+    read: (mut sheet_files.XlsxFile) -> Result<sheet_model.Workbook, sheet_files.Error>
+    save: (mut sheet_edit.Editor) -> Result<Vec<u8>, sheet_edit.Error>,
 ) -> EditedFile needs { drawing_fonts.FontFiles } fails { Error } {
     let change: MacroChange = .None
     for op in ops { if op.name == sheet_edit.CHANGE_MACROS { change = .Changes } }

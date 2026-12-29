@@ -318,7 +318,7 @@ fn SheetReader.read_selection(mut s: SheetReader, mut r: ByteReader) -> Option<(
     if pane_name(pane) is .Some(name) && name != "topLeft" { e.set("pane", name.clone()) }
     e.set("activeCell", at.name())
     if active > 0 && active.to_u64() < areas.len() { e.set("activeCellId", "$active") }
-    e.set("sqref", area_list(areas))
+    e.set("sqref", sheet_model.area_list(areas))
     s.own.views[last].push(e)
     .Some(())
 }
@@ -485,7 +485,7 @@ fn SheetReader.read_range(mut s: SheetReader, mut r: ByteReader, is_scrambled: b
     let e = Element.new("protectedRange")
     if is_scrambled { read_password(mut r, spins, "", mut e)? }
     if password != 0 { e.set("password", short_password(password)) }
-    e.set("sqref", area_list(areas))
+    e.set("sqref", sheet_model.area_list(areas))
     e.set("name", title)
     if people is .Some(own) { e.set("securityDescriptor", own.clone()) }
     if !areas.is_empty() { s.ranges.push(e) }
@@ -502,7 +502,7 @@ fn SheetReader.read_ignored(mut s: SheetReader, mut r: ByteReader) -> Option<()>
     let flags = r.u32()?
     let areas = read_areas(mut r)?
     if areas.is_empty() { return .None }
-    let e = Element.new("ignoredError").with("sqref", area_list(areas))
+    let e = Element.new("ignoredError").with("sqref", sheet_model.area_list(areas))
     for i in 0..9u32 { e.set_if(IGNORED[i.to_u64()], has_bit(flags, i)) }
     s.ignored.push(e)
     .Some(())

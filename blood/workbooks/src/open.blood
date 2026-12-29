@@ -168,7 +168,7 @@ pub fn open_together(
 /// `read` reads the .xlsx.
 fn open_by(
     move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts
-    read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>,
+    read: (mut sheet_files.XlsxFile) -> Result<sheet_model.Workbook, sheet_files.Error>,
 ) -> OpenBook needs { drawing_fonts.FontFiles } fails { Error } {
     let found = look_at(bytes, file_name, progress)?
     if found.kind == .Csv {
@@ -207,7 +207,7 @@ fn open_found(
 
 fn open_found_by(
     mut found: Found, move new: Option<sheet_older.Converted>, file_name: str, clock: Clock, progress: office_files.Progress
-    read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>,
+    read: (mut sheet_files.XlsxFile) -> Result<sheet_model.Workbook, sheet_files.Error>,
 ) -> OpenBook fails { Error } {
     let .Some(converted) = new else {
         return open_package_by(found.take_package()?, file_name, clock, progress) { mut file => read(mut file) }?
@@ -223,7 +223,7 @@ fn open_found_by(
 
 fn open_package_by(
     move package: office_files.Package, file_name: str, clock: Clock, progress: office_files.Progress
-    read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>,
+    read: (mut sheet_files.XlsxFile) -> Result<sheet_model.Workbook, sheet_files.Error>,
 ) -> OpenBook fails { Error } {
     let file = sheet_files.XlsxFile.from_package(package, progress) catch { sheet_files.Error { message } => fail plain(message) }
     // Slicers with a filter such as "this month" show what fits now.

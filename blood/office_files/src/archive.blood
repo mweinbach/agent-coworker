@@ -304,7 +304,7 @@ fn count_chars(text: str) -> u64 {
 pub struct Media { pub path: str, pub mime_type: str, pub size_bytes: u64, pub sha256: str }
 
 /// The parts whose names start with `prefix` and that `wants` picks, in the order of their names.
-pub fn Archive.read_media(mut a: Archive, prefix: str, wants: |str| -> bool) -> Vec<Media> fails { Error } {
+pub fn Archive.read_media(mut a: Archive, prefix: str, wants: str -> bool) -> Vec<Media> fails { Error } {
     let names: Vec<str> = []
     for i in 0..a.entries.len() {
         let name = a.entries[i].name.clone()

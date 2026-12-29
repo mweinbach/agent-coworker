@@ -306,7 +306,7 @@ fn Paper.upload(mut p: Paper, mut win: ui.Window) -> bool needs { ui.WindowHost 
 /// Puts something at a place of the pane, also partly outside of it. The layout knows no negative places, so what lies above or
 /// left of the pane is cut off in a smaller box, which holds it by its other corner.
 @inline
-fn put_at(mut v: ui.View<Msg>, key: str, at: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
+fn put_at(mut v: ui.View<Msg>, key: str, at: ui.Rect, body: (mut ui.View<Msg>) -> ()) {
     let (x,y) = (std.num.min(at.x,0.0),std.num.min(at.y,0.0))
     v.col(key,ui.Box { h: .Fill, pad: ui.Insets { left: at.x-x, top: at.y-y } }) { mut v =>
         v.col("cut",ui.Box { w: .Fixed { pt: at.w+x }, h: .Fixed { pt: at.h+y }, justify: .End, align: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v =>

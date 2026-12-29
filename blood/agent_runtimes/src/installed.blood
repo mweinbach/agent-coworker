@@ -105,7 +105,7 @@ priv fn without_v(name: str) -> str { if name.starts_with("v") { name[1..].clone
 fn may_run(path: str, roots: [str]) -> bool needs { std.sys.Fs } { is_program(path) && !is_in_any(path, roots) }
 
 /// The first of `programs` that may run and has a version that is `good`.
-fn first_with_version(programs: [str], ask: VersionQuestion, mut known: KnownVersions, read: |str| -> Option<str>, good: |str| -> bool) -> Option<Found>
+fn first_with_version(programs: [str], ask: VersionQuestion, mut known: KnownVersions, read: str -> Option<str>, good: str -> bool) -> Option<Found>
     needs { std.sys.Fs, std.sys.Process } {
     let seen: Set<str> = Set.new()
     for p in programs {

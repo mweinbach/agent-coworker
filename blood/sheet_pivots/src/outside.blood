@@ -141,7 +141,7 @@ pub fn align_dates(mut book: sheet_model.Workbook, place: SourceArea, date1904: 
 }
 
 /// Refuses a file without a column that a pivot table shows. It is most likely the wrong file.
-pub fn check_fields(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, file: str, has: |str| -> bool) fails { Error } {
+pub fn check_fields(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, file: str, has: str -> bool) fails { Error } {
     for i in 0..cache.fields.len() {
         let field = i.to_u32()
         let is_used = pivot.is_on_axis(field)

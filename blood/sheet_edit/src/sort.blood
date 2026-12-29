@@ -195,7 +195,7 @@ fn Editor.sort(mut e: Editor, op: SortCells) -> str fails { Error } {
 }
 
 /// Writes out the shared formulas of cells that move.
-fn Editor.split_shared_in(mut e: Editor, sheet: u64, moves: |u32, u32| -> bool) fails { Error } {
+fn Editor.split_shared_in(mut e: Editor, sheet: u64, moves: (u32, u32) -> bool) fails { Error } {
     e.know_marks(sheet)?
     let ids: Vec<str> = []
     if e.states[sheet].marks is .Some(marks) {

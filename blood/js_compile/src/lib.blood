@@ -36,10 +36,6 @@ pub enum WorkflowCompileResult {
     },
 }
 
-pub fn WorkflowCompileResult.is_ok(r: WorkflowCompileResult) -> bool {
-    r is WorkflowCompileResult.Ok { .. }
-}
-
 /// Lowercase 64-character SHA-256 hex digest of `text`'s UTF-8 bytes.
 pub fn sha256_hex(text: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))

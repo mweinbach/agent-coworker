@@ -141,11 +141,6 @@ pub struct IsolateLimits {
     pub freeze_intrinsics: bool = true,
 }
 
-/// Returns [[IsolateLimits]] populated with defaults.
-pub fn IsolateLimits.default() -> IsolateLimits {
-    IsolateLimits {}
-}
-
 /// Options controlling [[eval_isolated_module]].
 @derive(Eq, Show)
 pub struct VmEvalOptions {

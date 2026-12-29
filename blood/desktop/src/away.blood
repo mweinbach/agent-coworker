@@ -18,7 +18,7 @@ fn State.leave_chat(mut s: State) {
         if s.chat_at(id) is .Some(at) { s.chats[at].busy = true }
     } else if s.link is .Open { s.ask("thread/unsubscribe",thread_params(id),id) }
     // A subagent's question outlasts the turn.
-    s.away_asks.retain(|a| a.chat != id)
+    s.away_asks.retain({ a => a.chat != id })
     if s.prompt is .Some(d) && !d.sent { s.note_away_ask(id,d.request,d.turn) }
     for q in s.questions.clone() { s.note_away_ask(id,q.request,q.turn) }
     s.mark_away(id)
@@ -58,7 +58,7 @@ fn State.away_event(mut s: State, method: str, thread: str, p: std.json.Value) -
     if thread == s.active { return false }
     if method is "serverRequest/resolved" | "turn/completed" {
         let settled = if method == "turn/completed" { "" } else { string(p,"requestId") }
-        s.away_asks.retain(|a| a.chat != thread || (if settled == "" { a.turn == "" } else { a.request != settled }))
+        s.away_asks.retain({ a => a.chat != thread || (if settled == "" { a.turn == "" } else { a.request != settled }) })
         s.mark_away(thread)
     }
     if !s.away.contains(thread) { return false }

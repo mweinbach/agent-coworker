@@ -214,8 +214,6 @@ pub fn Slicer.named(name: str) -> Slicer {
 
 pub fn Slicer.is_timeline(s: Slicer) -> bool { s.face is .Timeline(_) }
 
-pub fn Slicer.kind_name(s: Slicer) -> str { if s.is_timeline() { "Timeline" } else { "Slicer" } }
-
 /// Whether it leaves anything out at the moment.
 pub fn Slicer.is_filtering(s: Slicer) -> bool {
     match s.face {

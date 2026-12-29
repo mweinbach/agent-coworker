@@ -112,8 +112,8 @@ pub fn OpenFile.save_together(mut f: OpenFile, progress: office_files.Progress) 
 }
 
 fn OpenFile.save_by(
-    mut f: OpenFile, save_changed: |mut sheet_edit.Editor| -> Result<Vec<u8>, sheet_edit.Error>
-    save_same: |mut sheet_files.XlsxFile| -> Result<Vec<u8>, sheet_files.Error>,
+    mut f: OpenFile, save_changed: (mut sheet_edit.Editor) -> Result<Vec<u8>, sheet_edit.Error>
+    save_same: (mut sheet_files.XlsxFile) -> Result<Vec<u8>, sheet_files.Error>,
 ) -> Vec<u8> fails { Error } {
     if !f.editor.is_empty() {
         match save_changed(mut f.editor[0]) {

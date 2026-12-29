@@ -213,13 +213,6 @@ pub fn Rows.formula_count(r: Rows) -> u64 {
     n
 }
 
-pub fn Rows.has_errors(r: Rows) -> bool {
-    for b in r.blocks {
-        if b.facts.errors > 0 { return true }
-    }
-    false
-}
-
 /// The blocks from top to bottom. This is the quickest way to read everything:
 /// `for b in rows.blocks() { for i in 0..b.len() { b.number(i), b.row(i) } }`.
 @inline
@@ -584,14 +577,14 @@ pub fn Rows.remove_cell(mut r: Rows, row: u32, col: u32) -> Option<Cell> {
 }
 
 /// Changes a row in any way, and adds it when it is missing. Its cells have to stay sorted by column.
-pub fn Rows.edit_row(mut r: Rows, row: u32, change: |mut Row| -> ()) {
+pub fn Rows.edit_row(mut r: Rows, row: u32, change: (mut Row) -> ()) {
     let place = r.make_row(row)
     r.touch(place.block)
     r.blocks[place.block].edit(r.texts, place.at) { mut data => change(mut data) }
 }
 
 /// Changes the stored rows from `first` to `last`. `change` gets the number of each.
-pub fn Rows.edit_rows(mut r: Rows, first: u32, last: u32, change: |u32, mut Row| -> ()) {
+pub fn Rows.edit_rows(mut r: Rows, first: u32, last: u32, change: (u32, mut Row) -> ()) {
     if r.blocks.is_empty() { return }
     let block = r.block_of(first)
     while block < r.blocks.len() && r.starts[block] <= last {
@@ -608,7 +601,7 @@ pub fn Rows.edit_rows(mut r: Rows, first: u32, last: u32, change: |u32, mut Row|
     }
 }
 
-fn Block.edit(mut b: Block, texts: Texts, at: u64, change: |mut Row| -> ()) {
+fn Block.edit(mut b: Block, texts: Texts, at: u64, change: (mut Row) -> ()) {
     let had_cells = !b.rows[at].cells.is_empty()
     for cell in b.rows[at].cells { b.facts.drop_cell(cell) }
     change(mut b.rows[at])
@@ -656,16 +649,6 @@ fn Rows.drop_block(mut r: Rows, block: u64) {
     let old = r.blocks.remove(block) catch { NotFound { .. } => return }
     r.starts.remove_copy(block) catch { NotFound { .. } => return }
     if old.key < r.watched_from { r.watched.old.push(old) }
-}
-
-/// Drops the rows for which `keep` is false.
-pub fn Rows.retain(mut r: Rows, keep: |u32, Row| -> bool) {
-    let gone: Vec<u32> = []
-    for place in r.iter() {
-        if !keep(place.number, r.row(place)) { gone.push(place.number) }
-    }
-    gone.reverse()
-    for row in gone { let _ = r.take_row(row) }
 }
 
 /// The first block that has nothing above `row`. A block with rows on both sides is cut.
@@ -748,7 +731,7 @@ pub fn Rows.delete_cols(mut r: Rows, at: u32, count: u32) {
 
 /// Changes formulas. `change` gets each one with an empty text for the new one, and says whether it wrote that. Blocks in
 /// which nothing changes stay as they are.
-pub fn Rows.change_formulas(mut r: Rows, change: |str, mut str| -> bool) {
+pub fn Rows.change_formulas(mut r: Rows, change: (str, mut str) -> bool) {
     let found: Vec<FormulaChange> = []
     let (old, text) = ("", "")
     for block in 0..r.blocks.len() {
@@ -780,9 +763,3 @@ pub fn Rows.change_formulas(mut r: Rows, change: |str, mut str| -> bool) {
 @derive(Copy)
 struct FormulaChange { at: u64, place: u64, id: u32 }
 
-/// Works out what is asked often, such as the used area, once for all. Worth it after a lot was taken away.
-pub fn Rows.settle(mut r: Rows) {
-    for i in 0..r.blocks.len() {
-        if !r.blocks[i].facts.is_tight { r.blocks[i].facts = r.blocks[i].count() }
-    }
-}

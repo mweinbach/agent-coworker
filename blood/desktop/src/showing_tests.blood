@@ -27,7 +27,7 @@ priv fn State.replied(s: State, id: str) -> (str,str) {
 }
 
 /// Asks for a place in the open file, and gives what the assistant hears.
-priv fn State.shows_at(mut s: State, place: str, work: |mut State| -> ()) -> (str,str) needs { drawing_fonts.FontFiles } {
+priv fn State.shows_at(mut s: State, place: str, work: (mut State) -> ()) -> (str,str) needs { drawing_fonts.FontFiles } {
     s.effects.clear()
     s.show = ViewShow { wide: 1600.0 }
     s.want_view(wish_for(s,place),.Some(.Text(ASKED)),false)

@@ -32,7 +32,7 @@ pub linear struct Download {
 
 /// Waits until the file begins. We send nothing that is secret, so a redirect may lead to another server: `follow` gets where
 /// we are and where the redirect leads, and returns the URL to go to or fails.
-pub fn Download.open(ask: DownloadAsk, follow: |std.url.Url, str| -> Result<std.url.Url, inference.CallError>) -> Download
+pub fn Download.open(ask: DownloadAsk, follow: (std.url.Url, str) -> Result<std.url.Url, inference.CallError>) -> Download
     needs { Tls, Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
     let what = ask.what.clone()
     let at = ask.url.clone()

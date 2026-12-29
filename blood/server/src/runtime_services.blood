@@ -203,7 +203,7 @@ bundle RuntimeIoWithoutHost = {
 }
 bundle RuntimeIo = { RuntimeIoWithoutHost, tool_core.Host }
 
-fn with_host_runtime<T>(setup: runtimes.Setup, ctx: tool_core.Context, body: (Option<runtime_core.Runtime>) -> T) -> T
+fn with_host_runtime<T>(setup: runtimes.Setup, ctx: tool_core.Context, body: Option<runtime_core.Runtime> -> T) -> T
     needs { RuntimeIo, RuntimeSettings } fails { protocol.Fault } {
     if !needs_shell(ctx) { return body(.None) }
     if tool_core.Host.cancelled() || std.tasks.scope_cancelled() { fail harness.invalid("Turn interrupted.") }

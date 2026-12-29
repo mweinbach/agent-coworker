@@ -39,7 +39,7 @@ priv fn look_of(event: protocol.ProviderCatalogEvent, id: protocol.ProviderId) -
 
 /// Runs `act` with the address of a server, which answers each request for what begins like one of `routes`. An empty
 /// answer never comes. Returns what `act` did, and the requests in the order they came.
-priv fn served<T>(routes: Vec<(str, Vec<u8>)>, act: |str| -> T) -> (T, Vec<str>)
+priv fn served<T>(routes: Vec<(str, Vec<u8>)>, act: str -> T) -> (T, Vec<str>)
     needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)

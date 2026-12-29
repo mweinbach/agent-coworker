@@ -38,7 +38,7 @@ pub fn FileChanges.close(move f: FileChanges) {
 /// Whether the call may go ahead: runs `allows` when it's our turn. If it's allowed and `changes` files, nothing else is decided until
 /// [[FileChanges.ended]] gets the same `call`. A change without an ID can't be waited for, so it is refused.
 /// Also false if the scope is cancelled first.
-pub fn FileChanges.decide(f: FileChanges, call: str, changes: bool, allows: || -> bool) -> bool needs { std.tasks.Tasks } {
+pub fn FileChanges.decide(f: FileChanges, call: str, changes: bool, allows: () -> bool) -> bool needs { std.tasks.Tasks } {
     let id = call.trim()
     if changes && id == "" { return false }
     let my_turn = f.wait_until() { mut s => s.start_deciding() }
@@ -59,7 +59,7 @@ pub fn FileChanges.ended(f: FileChanges, call: str) {
 }
 
 /// Runs one of Cowork's tools that may change files. None if the scope was cancelled before its turn came.
-pub fn FileChanges.run_ours<T>(f: FileChanges, tool: || -> T) -> Option<T> needs { std.tasks.Tasks } {
+pub fn FileChanges.run_ours<T>(f: FileChanges, tool: () -> T) -> Option<T> needs { std.tasks.Tasks } {
     let started = f.wait_until() { mut s => s.start_ours() }
     if !started { return .None }
     defer f.state.with { mut s => s.ours -= 1 }
@@ -69,7 +69,7 @@ pub fn FileChanges.run_ours<T>(f: FileChanges, tool: || -> T) -> Option<T> needs
 /// The program has ended, and so have its calls.
 pub fn FileChanges.all_ended(f: FileChanges) { f.state.with { mut s => s.calls.clear() } }
 
-priv fn FileChanges.wait_until(f: FileChanges, takes: |mut Changes| -> bool) -> bool needs { std.tasks.Tasks } {
+priv fn FileChanges.wait_until(f: FileChanges, takes: (mut Changes) -> bool) -> bool needs { std.tasks.Tasks } {
     loop {
         if std.tasks.scope_cancelled() { return false }
         let taken = f.state.with { mut s => takes(mut s) }

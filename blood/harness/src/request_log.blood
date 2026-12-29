@@ -52,7 +52,7 @@ fn LoggedStep.lines(s: LoggedStep, requests: Vec<protocol.TurnUsage>, now: str) 
 /// A log that can't be written never stops a turn.
 fn log_requests(home: Home, step: LoggedStep, requests: Vec<protocol.TurnUsage>) needs { std.sys.Clock, std.sys.Fs } {
     if requests.is_empty() { return }
-    let _ = try append_log(home,step.lines(requests,config.now_iso()))
+    let _ = (try append_log(home,step.lines(requests,config.now_iso()))).is_ok()
 }
 
 priv fn append_log(home: Home, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {

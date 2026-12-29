@@ -70,12 +70,6 @@ priv fn missing_servers(errors: [code_mode.ServerError]) -> str {
     out
 }
 
-pub fn Catalog.behind(c: Catalog, p: inference.ToolPlan) -> Vec<inference.ToolDefinition> {
-    let out: Vec<inference.ToolDefinition> = []
-    for name in p.behind { if c.find(name) is .Some(t) { out.push(t.to_owned()) } }
-    out
-}
-
 priv fn calling(p: inference.ToolPlan, settings: protocol.ToolCallingConfig, endpoint: protocol.ModelCapabilities, visible: u64, waits: bool) -> Calling {
     let hidden = p.behind.len() + p.native.deferred.len()
     let code = match p.path {

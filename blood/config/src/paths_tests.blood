@@ -2,6 +2,9 @@ namespace config
 
 fn env_of(pairs: Vec<(str, str)>) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(pairs)? }
 
+/// `path` as this system writes it.
+fn native(path: str) -> str { if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() } }
+
 test "windows_compare_key ignores the verbatim prefix and case" {
     assert windows_compare_key(r"\\?\C:\Repo\A.txt") == windows_compare_key(r"c:\repo\a.txt")
 }

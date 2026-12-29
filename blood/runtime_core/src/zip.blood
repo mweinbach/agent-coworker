@@ -80,7 +80,7 @@ pub fn ZipTable.entries(t: ZipTable, bytes: [u8]) -> Vec<ZipEntry> fails { Refus
         at += size
     }
     if at != bytes.len() { fail not_a_zip("its table is broken") }
-    all.sort_by(|a, b| a.at.cmp(b.at))
+    all.sort_by({ a, b => a.at.cmp(b.at) })
     let free: u64 = 0
     for e in all {
         if e.at < free || t.at - std.num.min(e.at, t.at) < ZIP_HEADER || e.packed > t.at - e.at - ZIP_HEADER { fail not_a_zip("the entry ${e.item.path} overlaps something") }

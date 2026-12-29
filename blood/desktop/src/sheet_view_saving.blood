@@ -119,7 +119,7 @@ fn State.take_sheet_back(mut s: State) {
 }
 
 /// Does something with the workbook of a request, which can be in a tab that doesn't show.
-fn State.with_sheet(mut s: State, id: u64, body: |mut State| -> ()) {
+fn State.with_sheet(mut s: State, id: u64, body: (mut State) -> ()) {
     if s.sheet.id == id { body(mut s); return }
     for path in s.chrome.parked.keys_cloned() {
         let here = if s.chrome.parked.get_view(path) is .Some(d) && d.sheet is .Some(own) { own.view().id == id } else { false }

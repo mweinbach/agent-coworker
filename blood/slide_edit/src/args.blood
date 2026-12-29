@@ -302,7 +302,8 @@ fn prefixes_in(x: office_files.Xml, top: office_files.NodeId) -> std.BTreeSet<st
 /// Declares on an element what the elements around `old` declare for it, for when it goes elsewhere: between `old` and the root,
 /// or up to and with the root when it leaves the file.
 fn keep_names(mut x: office_files.Xml, node: office_files.NodeId, old: office_files.NodeId, leaves_file: bool) {
-    let (root, seen, used) = (x.root(), std.BTreeSet.new<str>(), std.Vec.new<std.BTreeSet<str>>())
+    let (root, seen) = (x.root(), std.BTreeSet.new<str>())
+    let used: Vec<std.BTreeSet<str>> = []
     for e in x.ancestors(old) {
         if e == old || (e == root && !leaves_file) || !x.raw(e).contains("xmlns") { continue }
         if used.is_empty() { used.push(prefixes_in(x, node)) }

@@ -197,8 +197,3 @@ fn standalone(bundled_skills_dir: Option<str>, cowork_home: str, working_directo
     tool_core.check_cancelled()?
     catalog.skills
 }
-
-pub fn discover_skills(bundled_skills_dir: Option<str>, cowork_home: str, working_directory: str) -> std.BTreeMap<str, DiscoveredSkill>
-    needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { tool_core.Error } {
-    standalone(bundled_skills_dir, cowork_home, working_directory, Catalog {})?
-}

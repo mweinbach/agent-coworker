@@ -343,17 +343,6 @@ pub fn call_tool(setup: Setup, session: str, tool: mcp_core.NamedTool, arguments
     fail error(is_gone)
 }
 
-/// The icons that the connected servers have, by the server's name.
-pub fn known_icons(working: str) -> Map<str, Vec<mcp_core.Icon>> needs { Servers, Io } {
-    let out: Map<str, Vec<mcp_core.Icon>> = Map.new()
-    Servers.all_of(config.canonicalize(working)).drain_with { move c =>
-        let (name, icons) = std.sync.Shared.with(c) { it => (it.server.name.clone(), mcp_core.icons_of(it.greeting().server_info)) }
-        if !icons.is_empty() { out.insert(name, icons) }
-        let_go(move c)
-    }
-    out
-}
-
 /// Ends the server's connections in all workspaces, so that the next turn makes new ones. For when the user signed in, or
 /// changed, switched off or removed the server: its program should not run until the next turn finds that out.
 pub fn forget_server(name: str) needs { Servers } { Servers.forget(.Server { server: name.trim() }) }

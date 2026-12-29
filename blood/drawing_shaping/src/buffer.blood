@@ -31,9 +31,7 @@ priv const UNICODE_DELETED: u16 = 0x800
 
 // General categories, as `harfrust` numbers them.
 priv const GC_FORMAT: u8 = 1
-priv const GC_UNASSIGNED: u8 = 2
 priv const GC_LOWERCASE: u8 = 5
-priv const GC_MODIFIER: u8 = 6
 priv const GC_OTHER_LETTER: u8 = 7
 priv const GC_TITLECASE: u8 = 8
 priv const GC_UPPERCASE: u8 = 9

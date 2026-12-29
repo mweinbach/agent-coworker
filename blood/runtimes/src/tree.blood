@@ -36,7 +36,7 @@ fn walk(root: str) -> Vec<Node> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks
         if std.tasks.scope_cancelled() { fail stopped() }
         todo = next
     }
-    all.sort_by(|a, b| a.path.cmp(b.path))
+    all.sort_by({ a, b => a.path.cmp(b.path) })
     all
 }
 

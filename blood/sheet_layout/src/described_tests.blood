@@ -420,7 +420,7 @@ fn sheet_from(v: std.json.Value) -> sheet_model.Sheet {
 }
 
 /// Does something with every part of a list.
-fn each(v: std.json.Value, key: str, take: |std.json.Value| -> ()) {
+fn each(v: std.json.Value, key: str, take: std.json.Value -> ()) {
     let .Some(all) = v.get_view(key) else { return }
     for i in 0..all.len() { if all.at_view(i) is .Some(one) { take(one) } }
 }

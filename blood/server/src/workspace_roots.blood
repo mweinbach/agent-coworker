@@ -43,7 +43,7 @@ fn is_chat_folder(path: str, base: str) -> bool {
     if (try host_path.parent(path)) != .Ok(config.join(base,"chats")) { return false }
     let name = host_path.file_name(path) ?? return false
     let id = name.strip_prefix("oneoff-") ?? return false
-    id.len() == 32 && std.bytes.of_str(id).all(|c| c >= 48 && c <= 57 || c >= 97 && c <= 102)
+    id.len() == 32 && std.bytes.of_str(id).all({ c => c >= 48 && c <= 57 || c >= 97 && c <= 102 })
 }
 
 fn launch_roots(args: Args, base: str) -> Option<Roots> needs { std.sys.Fs } {

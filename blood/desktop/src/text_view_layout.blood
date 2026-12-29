@@ -210,7 +210,7 @@ priv fn TextPart.fitting(p: TextPart, mut k: TextWidths, from: u64, to: u64, wid
 }
 
 /// Lays out the parts from the next one on, until `is_enough` says so. True when all have their place.
-fn TextLayout.go_on(mut l: TextLayout, mut k: TextWidths, read: TextRead, pictures: std.BTreeMap<str,TextShot>, folder: str, is_enough: |TextLayout| -> bool) -> bool needs { ui.WindowHost } {
+fn TextLayout.go_on(mut l: TextLayout, mut k: TextWidths, read: TextRead, pictures: std.BTreeMap<str,TextShot>, folder: str, is_enough: TextLayout -> bool) -> bool needs { ui.WindowHost } {
     if l.next == 0 { l.height = TEXT_HEAD+(if read.is_short { 20.0 } else { 0.0 }) }
     while l.next < read.parts.len() {
         if is_enough(l) { return false }

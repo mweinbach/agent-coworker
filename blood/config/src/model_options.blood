@@ -2,9 +2,6 @@
 /// the whole request, so options are only carried over when the model is known to reason.
 namespace config
 
-/// Every reasoning effort, from least to most.
-pub const REASONING_EFFORTS: [str; 8] = config_core.REASONING_EFFORTS
-
 pub fn is_reasoning_effort(word: str) -> bool { config_core.is_reasoning_effort(word) }
 
 /// Takes a previous model's reasoning settings out of the user's `options` where the new model, whose

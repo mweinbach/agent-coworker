@@ -147,7 +147,7 @@ priv fn word_restrictions(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
 
 /// Words with their buttons in a line below.
 @inline
-fn note_box(mut v: ui.View<Msg>, p: Paint, key: str, words: str, controls: |mut ui.View<Msg>| -> ()) {
+fn note_box(mut v: ui.View<Msg>, p: Paint, key: str, words: str, controls: (mut ui.View<Msg>) -> ()) {
     v.col(key,ui.Box { gap: 7.0, pad: ui.Insets.xy(14.0,9.0), style: fill(mut v,p.soft) }) { mut v =>
         let on = p.on(p.soft)
         paragraph(mut v,"words",words,on.text,13.0)

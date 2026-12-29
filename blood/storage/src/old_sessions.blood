@@ -28,7 +28,7 @@ priv fn import_old_sessions(mut db: bsqlite.Database, dir: str) -> bool needs { 
         let .Some(raw) = raw else { continue }
         let .Some(root) = stored_json(raw) else { continue }
         let .Some(old) = old_session(root) else { continue }
-        db.transaction_immediate(|mut tx: bsqlite.Database| { import_one(mut tx, old)? })?
+        db.transaction_immediate { mut tx => import_one(mut tx, old)? }?
     }
     true
 }

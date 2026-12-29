@@ -50,7 +50,7 @@ priv fn serve(listener: std.os.Fd, s: Shelf) needs { std.sys.Net } {
 }
 
 /// What `work` returns while a server has `s`. It gets the address of the feed.
-priv fn with_shelf<T: std.Portable>(s: Shelf, work: |str| -> T) -> T needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn with_shelf<T: std.Portable>(s: Shelf, work: str -> T) -> T needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?

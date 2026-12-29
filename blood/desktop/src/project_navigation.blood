@@ -46,8 +46,8 @@ fn State.project_action(mut s: State, move action: ProjectAction) {
             if path == s.root {
                 // A folder that is gone can't be left by itself, so a quick chat takes its place.
                 s.request_quick_chat(false)
-                if !s.effects.any(|e| e is .QuickHome) { return }
-                s.projects.retain(|x| x != path)
+                if !s.effects.any({ e => e is .QuickHome }) { return }
+                s.projects.retain({ x => x != path })
                 s.prune_known()
                 s.effects.push(.Remember)
             } else {

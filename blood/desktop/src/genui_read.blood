@@ -127,12 +127,6 @@ fn Node.text(n: Node) -> str {
     out
 }
 
-/// Its label, or the words inside.
-fn Node.label(n: Node) -> str {
-    let text = n.first(["label","title","value"])
-    if text == "" { n.text().trim() } else { text }
-}
-
 /// All props as one document, for what the data blocks read too.
 priv fn Node.document(n: Node) -> std.json.Value {
     let o = std.json.object()

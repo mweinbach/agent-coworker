@@ -152,8 +152,6 @@ priv fn thing_type<A: vba.Application + HasForms>(m: vba.Machine<A>, thing: vba.
 
 priv fn no_control(name: str) -> vba.Fault { vba.Fault.with(-2_147_024_809, "There is no control \"$name\".") }
 
-priv fn too_many_controls() -> vba.Fault { vba.Fault.limit("The form has too many controls.") }
-
 /// The control on the form or inside of another one that a macro names, or gives the number of.
 priv fn found_control<A: vba.Application + HasForms>(
     mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, inside: Option<u32>, index: vba.Value

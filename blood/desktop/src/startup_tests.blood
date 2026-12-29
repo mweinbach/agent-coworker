@@ -37,7 +37,7 @@ test "opening the Models settings connects without a project and stays there" {
             s.prepare_project("",false)
             s.settings = .Models
             s.act(msg.clone())
-            assert s.screen == .Settings && s.settings == .Models && s.effects.any(|e| e is .QuickHome)
+            assert s.screen == .Settings && s.settings == .Models && s.effects.any({ e => e is .QuickHome })
             s.open_quick_home()
             assert s.screen == .Settings && s.one_off && s.reconnect && s.root != ""
         }

@@ -51,7 +51,7 @@ pub bundle Effects = {
 /// The whole tool lifetime of one turn, including its VM and the steps that consume it.
 /// The callback can attach the offer to fresh requests, execute a batch and collect activation
 /// and interruption events. A new endpoint or a change of settings requires a new turn.
-pub fn with_turn<T>(setup: Setup, body: (Turn) -> T) -> T needs { Effects } fails { tool_core.Error } {
+pub fn with_turn<T>(setup: Setup, body: Turn -> T) -> T needs { Effects } fails { tool_core.Error } {
     let ctx = setup.ctx
     let have = setup.features
     have.mcp = have.mcp && mcp_tools.access_enabled(ctx)
@@ -136,8 +136,6 @@ priv fn batch(t: Turn, source: tool_catalog.Caller, calls: [tool_catalog.Call], 
 pub fn Turn.activated(t: Turn) -> Vec<str> { program_tools.names(t.slot) }
 
 pub fn Turn.pending(t: Turn) -> bool { program_tools.waiting(t.slot) }
-
-pub fn Turn.cancel(t: Turn) { program_tools.interrupt(t.slot) }
 
 /// Start with a fresh request. Apply the agent's profile to native server configuration as well
 /// as the servers dispatched through the local registry. No credentials are looked up here.

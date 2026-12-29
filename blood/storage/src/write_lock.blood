@@ -177,7 +177,7 @@ pub fn sweep_locks(root_dir: str) needs { std.sys.Fs } {
     let all = try { std.sys.Fs.list(locks)? } catch { std.sys.IoError { .. } => return }
     for entry in all {
         let left = ["new", "stale", "release"].any { kind => entry.name.starts_with("session-db-write.lock.${kind}.") }
-        if left { let _ = try std.sys.Fs.remove_tree(config.join(locks, entry.name)) }
+        if left { let _ = (try std.sys.Fs.remove_tree(config.join(locks, entry.name))).is_ok() }
     }
 }
 

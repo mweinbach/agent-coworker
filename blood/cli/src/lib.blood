@@ -19,9 +19,7 @@ fn fatal(message: str) -> Error { Error { message: message.clone(), fatal: true 
 
 const MAX_INPUT: u64 = 1024 * 1024
 
-const HELP: str = "Cowork interactive AI coworker CLI\n\nUsage: cowork [OPTIONS] [PROMPT] [COMMAND]\n\nCommands:\n  migrate-agent-config  Migrate legacy .agent configuration into .cowork\n  help                  Print this message\n\nOptions:\n  -d, --dir <DIR>    Workspace directory to open\n  -p, --port <PORT>  Loopback port for the local server (default 0 selects a free port)\n  -c, --cli          Compatibility flag for the interactive CLI\n  -y, --yolo         Disable interactive approvals for local experiments\n      --server PATH  Path to the sibling cowork-server executable\n      --attach FILE  Attach using a private server_listening JSON startup file\n      --url URL      Attach to ws://127.0.0.1:PORT/ws\n      --home DIR     Folder for chats, settings and keys, also settable via COWORK_HOME_OVERRIDE.\n                     The default is that of the app, ~/.cowork-blood-desktop, with the providers allowed there\n      --allow-provider-settings  Allow local provider setup\n      --allow-downloads         Get the runtime, agent programs and model facts\n      --enable-provider NAME    Allow this provider for the session\n      --provider-program NAME=FILE  Use an installed CLI by absolute path\n      --enable-tools            Enable the local tool catalog\n      --memory MODE             Read saved context and choose writes (review, auto) or keep it off (default)\n      --enable-mcp              Allow explicitly configured MCP servers\n  -h, --help         Print help\n  -V, --version      Print version\n\nSupply a quoted prompt for one turn, or no prompt for the REPL.\n"
-
-const MIGRATE_HELP: str = "Migrate legacy .agent configuration directories into .cowork\n\nUsage: cowork migrate-agent-config\n"
+const HELP: str = "Cowork interactive AI coworker CLI\n\nUsage: cowork [OPTIONS] [PROMPT] [COMMAND]\n\nCommands:\n  help                  Print this message\n\nOptions:\n  -d, --dir <DIR>    Workspace directory to open\n  -p, --port <PORT>  Loopback port for the local server (default 0 selects a free port)\n  -y, --yolo         Disable interactive approvals for local experiments\n      --server PATH  Path to the sibling cowork-server executable\n      --attach FILE  Attach using a private server_listening JSON startup file\n      --url URL      Attach to ws://127.0.0.1:PORT/ws\n      --home DIR     Folder for chats, settings and keys, also settable via COWORK_HOME_OVERRIDE.\n                     The default is that of the app, ~/.cowork-blood-desktop, with the providers allowed there\n      --allow-provider-settings  Allow local provider setup\n      --allow-downloads         Get the runtime, agent programs and model facts\n      --enable-provider NAME    Allow this provider for the session\n      --provider-program NAME=FILE  Use an installed CLI by absolute path\n      --enable-tools            Enable the local tool catalog\n      --memory MODE             Read saved context and choose writes (review, auto) or keep it off (default)\n      --enable-mcp              Allow explicitly configured MCP servers\n  -h, --help         Print help\n  -V, --version      Print version\n\nSupply a quoted prompt for one turn, or no prompt for the REPL.\n"
 
 const COMMANDS: str = "Available commands:\n  Enter text to chat. You can interrupt a running turn with Ctrl+C.\n  /help                  Show commands\n  /sessions              List threads in this workspace\n  /resume <id>           Load a previous thread and its transcript\n  /new                   Start a new thread\n  /restart               Restart the server and resume\n  /cwd <dir>             Change workspace and restart\n  /provider [name]       Show or switch provider\n  /model [id]            Show or switch model\n  /reasoning <level>     Set reasoning effort (none|minimal|light|low|medium|high|xhigh|max)\n  /verbosity <level>     low, medium, high\n  /reasoning-summary     auto, concise, detailed\n  /code-mode on|off      Toggle Code Mode\n  /tool-search on|off    Toggle deferred tool search\n  /tool-calling          Inspect, set auto/native/harness, or check [refresh]\n  /tools /skills /mcp    List workspace resources\n  /connect [provider]    Show connections or use a provider's sign-in method\n  /clear                 Clear the terminal\n  /clear-hard-cap        Clear this session's hard cap\n  /exit                  End the session\n"
 
@@ -30,7 +28,6 @@ struct Arguments {
     prompt: Option<str> = .None,
     help: str = "",
     version: bool = false,
-    migrate: bool = false,
     ready_file: str = "",
 }
 
@@ -50,14 +47,8 @@ fn parse_args(args: [str]) -> Arguments fails { Error } {
             if arg == "--version" || arg == "-V" { parsed.version = true; return parsed }
             if parsed.prompt.is_none() && arg == "help" {
                 if i == args.len || args[i] == "help" { parsed.help = HELP.clone() }
-                else if args[i] == "migrate-agent-config" { parsed.help = MIGRATE_HELP.clone() }
                 else { fail error("Unrecognized help topic.") }
                 return parsed
-            }
-            if parsed.prompt.is_none() && arg == "migrate-agent-config" {
-                if i == args.len { parsed.migrate = true; return parsed }
-                if args[i] == "-h" || args[i] == "--help" { parsed.help = MIGRATE_HELP.clone(); return parsed }
-                fail error("Unexpected argument for migrate-agent-config.")
             }
             if arg.starts_with("-") && arg != "-" {
                 let rest = arg[1..].clone()
@@ -73,17 +64,16 @@ fn parse_args(args: [str]) -> Arguments fails { Error } {
                         "-home" => "--home"
                         "-url" => "--url"
                         "-attach" => "--attach"
-                        "-cli" | "c" => "--cli"
                         "-yolo" | "y" => "--yolo"
                         "h" => { parsed.help = HELP.clone(); return parsed }
                         "V" => { parsed.version = true; return parsed }
                         _ => fail error("Unknown option. Run cowork --help.")
                     }
                     rest = rest[end..].clone()
-                    if !used.insert(flag.clone()) && flag != "--cli" && flag != "--yolo" { fail error("Duplicate option: $flag.") }
-                    if flag == "--yolo" || flag == "--cli" {
+                    if !used.insert(flag.clone()) && flag != "--yolo" { fail error("Duplicate option: $flag.") }
+                    if flag == "--yolo" {
                         if long && rest != "" { fail error("$flag does not accept a value.") }
-                        if flag == "--yolo" { parsed.options.yolo = true }
+                        parsed.options.yolo = true
                         continue
                     }
                     let missing = error("A value is required for $flag.")

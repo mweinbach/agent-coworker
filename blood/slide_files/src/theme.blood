@@ -118,9 +118,6 @@ pub fn Scheme.named(s: Scheme, name: str) -> Option<drawing.Color> {
     .None
 }
 
-/// The accent color for the series or point with this number. After six they start again.
-pub fn Scheme.accent(s: Scheme, index: u64) -> drawing.Color { s.named("accent${index % 6 + 1}") ?? drawing.BLACK }
-
 /// The color in an element such as `solidFill`. `placeholder` stands in for `phClr`, the color that a shape gives to a style.
 pub fn Scheme.child_color(s: Scheme, parent: Element, placeholder: Option<drawing.Color>) -> Option<drawing.Color> {
     drawing_charts.child_color_with(chart_element(parent), placeholder) { name => s.named(name) }

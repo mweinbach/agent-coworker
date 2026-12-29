@@ -16,16 +16,17 @@ styles=(
   "BOLD_ITALIC BoldItalic 15f37f93e3394e4f15d8439d3c591280356983bb9b46db45844a81f1ec62f6ae"
 )
 
-sha() {
-  if command -v sha256sum >/dev/null; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -d ' ' -f 1
-}
+# shellcheck source=../embed_lib.sh
+source ../embed_lib.sh
+
+sha() { sha_stdin <"$1"; }
 
 must_be() {
   [ "$(sha "$1")" = "$2" ] || { echo "$1 isn't the file that we expect" >&2; exit 1; }
 }
 
 stamp="src/.noto_sans.blood.sha256"
-want_hash="$(printf '%s\n' "$crate_sha" "$(sha embed.sh)" | (if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi) | cut -d ' ' -f 1)"
+want_hash="$(printf '%s\n' "$crate_sha" "$(sha ../embed_lib.sh)" "$(sha embed.sh)" | sha_stdin)"
 if [ "${COWORK_EMBED_FORCE:-0}" != "1" ] && [ -f src/noto_sans.blood ] && [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$want_hash" ]; then
   exit 0
 fi

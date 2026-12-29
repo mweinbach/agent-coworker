@@ -213,7 +213,7 @@ fn SheetView.cannot_run(v: SheetView) -> str {
 fn SheetView.place_now(v: SheetView) -> (str,sheet_model.Area) { (v.page().name.clone(),v.area()) }
 
 /// Changes what runs, where it is.
-fn SheetMacros.with_run(mut m: SheetMacros, body: |mut MacroRun| -> ()) {
+fn SheetMacros.with_run(mut m: SheetMacros, body: (mut MacroRun) -> ()) {
     let .Some(run) = std.mem.replace(mut m.run,.None) else { return }
     body(mut run)
     m.run = .Some(move run)

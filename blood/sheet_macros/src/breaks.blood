@@ -18,10 +18,6 @@ fn break_lines(t: vba.Thing) -> BreakLines { if t.a == 1 { .Rows } else { .Colum
 
 fn break_of(t: vba.Thing) -> PageBreak { PageBreak { sheet: t.id, lines: break_lines(t), at: t.b.to_u32() } }
 
-fn breaks_value(mut m: vba.Machine<Excel>, sheet: u32, lines: BreakLines) -> vba.Value {
-    new_object(mut m, vba.Thing { kind: BREAKS, id: sheet, a: break_kind(lines) })
-}
-
 fn break_value(mut m: vba.Machine<Excel>, own: PageBreak) -> vba.Value {
     new_object(mut m, vba.Thing { kind: BREAK, id: own.sheet, a: break_kind(own.lines), b: own.at.to_u64() })
 }

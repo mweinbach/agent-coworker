@@ -162,7 +162,7 @@ fn topics(s: State) -> Vec<(str,Vec<(Section,str)>)> {
 }
 
 /// Whether the settings list has this page now.
-fn State.has_section(s: State, page: Section) -> bool { topics(s).any(|group| group.1.any(|entry| entry.0 == page)) }
+fn State.has_section(s: State, page: Section) -> bool { topics(s).any({ group => group.1.any({ entry => entry.0 == page }) }) }
 
 priv fn topic_links(s: State, mut v: ui.View<Msg>, p: Paint) {
     let open = s.settings_page()

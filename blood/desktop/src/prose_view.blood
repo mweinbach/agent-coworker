@@ -87,7 +87,7 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
 }
 
 /// Draws lines of several pieces. `sides` has the places of pieces that aren't simply one after the other.
-priv fn set_rows(mut v: ui.View<Msg>, key: str, lines: Vec<Vec<Piece>>, sides: Vec<Turned>, side: markdown.Alignment, tall: (u64) -> f32, draw: |mut ui.View<Msg>, str, Piece| -> ()) {
+priv fn set_rows(mut v: ui.View<Msg>, key: str, lines: Vec<Vec<Piece>>, sides: Vec<Turned>, side: markdown.Alignment, tall: u64 -> f32, draw: (mut ui.View<Msg>, str, Piece) -> ()) {
     v.col(key,ui.Box { min_w: ONE_PARAGRAPH }) { mut v =>
         for i in 0..lines.len() {
             let h = ui.Sizing.Fixed { pt: tall(i) }
@@ -748,9 +748,3 @@ fn copy_chip(mut v: ui.View<Msg>, p: Paint, key: str, label: str, copied: bool, 
 
 /// Which copy button was pressed last.
 fn copy_name(key: RowKey, part: Option<u64>) -> str { "${key.turn}/${key.item}/${if part is .Some(i) { i+1 } else { 0 }}" }
-
-/// Blocks of a document, outside of a chat.
-fn render_block(s: State, b: Block, mut v: ui.View<Msg>, p: Paint) {
-    let width = std.num.min(900.0,std.num.max(200.0,v.vp().w-120.0))
-    prose_block(s,mut v,p,b,0,Prose { width, key: RowKey { index: 0, gen: 0, turn: "", item: "" } },p.body())
-}

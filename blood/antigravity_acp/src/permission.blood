@@ -60,7 +60,7 @@ priv fn Question.is_readable(q: Question) -> bool { if q.input is .Some(x) { x.i
 
 /// The tool of Cowork's that this is about. `ours` gives it for the name that Antigravity uses, if there is one. Those
 /// need no permission here, because Cowork asks by itself when it runs them.
-pub fn Question.our_tool(q: Question, ours: |str| -> Option<str>) -> Option<str> {
+pub fn Question.our_tool(q: Question, ours: str -> Option<str>) -> Option<str> {
     // One of Antigravity's own tools can't pass for ours.
     if !q.is_readable() || !like_kind(q.kind ?? "").is_empty() { return .None }
     let .Some(name) = q.name else { return .None }

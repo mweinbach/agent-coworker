@@ -101,9 +101,6 @@ const EFFECTS: [EffectKind; 41] = [
     EffectKind { name: "custom_path", label: "Custom path", class: .Path, preset: 0, duration: 2.0 },
 ]
 
-/// Every direction, for tool descriptions.
-pub const DIRECTIONS: str = "fly, wipe: from_bottom, from_left, from_right, from_top (fly also from_top_left and the other corners); float, line, arc: up, down (line and arc also left, right); split: vertical_in, vertical_out, horizontal_in, horizontal_out; circle, box, diamond, plus: in, out; random_bars, blinds: horizontal, vertical; checkerboard: across, down; wheel: 1, 2, 3, 4, 8 spokes; zoom: object_center, slide_center; spin: clockwise, counterclockwise"
-
 /// Every effect that people can choose. Those that bring a shape in come first.
 pub fn effect_kinds() -> Vec<EffectKind> {
     let out: Vec<EffectKind> = []

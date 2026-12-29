@@ -103,7 +103,7 @@ fn merged(a: std.json.Value, b: std.json.Value) -> std.json.Value {
     if a is .Object { keys: old, values: olds } {
         for i in 0..std.num.min(old.len(),olds.len()) {
             let key = old[i]
-            if keys.view_of().any(|k| k == key || k == clear_name(key) || clear_name(k) == key) { continue }
+            if keys.view_of().any({ k => k == key || k == clear_name(key) || clear_name(k) == key }) { continue }
             out.push(key,olds[i].clone())
         }
     }

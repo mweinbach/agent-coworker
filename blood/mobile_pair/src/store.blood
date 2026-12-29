@@ -205,7 +205,7 @@ priv fn Store.save(store: Store, records: Records) needs { std.sys.Fs } fails { 
 /// Each mutation reads again under the advisory lock and publishes with an atomic rename.
 /// A corrupt or oversized file fails closed. Only a missing file means "no devices".
 @inline
-fn Store.update<R>(store: Store, f: |mut Records| -> (R, bool) from { f }) -> R from { f } needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+fn Store.update<R>(store: Store, f: (mut Records) -> (R, bool) from { f }) -> R from { f } needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     store.check_dir()?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(store.lock), .ReadWriteCreateNoFollow, config.PRIVATE_FILE_MODE) catch {
         std.sys.IoError { .. } => fail Error.Store

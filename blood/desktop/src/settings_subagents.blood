@@ -146,7 +146,7 @@ priv fn State.save_helper(mut s: State) {
     let name = s.pages.text("agent name").trim()
     let id = s.helper_id(h)
     if s.pages.agents.saving || name == "" || id == "" || id == "default" { return }
-    if h.id == "" && s.pages.agents.profiles.any(|x| x.id == id && x.folder == h.folder) {
+    if h.id == "" && s.pages.agents.profiles.any({ x => x.id == id && x.folder == h.folder }) {
         s.pages.agents.problem = "There is already a subagent with the id $id. Choose another name."
         return
     }
@@ -178,7 +178,7 @@ fn State.helpers_result(mut s: State, r: Pending, reply: std.json.Value) {
     let catalog = get(get(reply,"event"),"catalog")
     let a = SubagentsPage { folder: s.pages.agents.folder, loaded: true, draft: std.mem.take(mut s.pages.agents.draft), saving: s.pages.agents.saving }
     for item in loose.items_of(get(catalog,"profiles")) { if a.profiles.len() < 1024 { if SavedHelper.read(item) is .Some(h) { a.profiles.push(move h) } } }
-    a.profiles.sort_by(|x,y| if x.fixed() != y.fixed() { if x.fixed() { .Less } else { .Greater } } else { x.name.lower().cmp(y.name.lower()) })
+    a.profiles.sort_by({ x,y => if x.fixed() != y.fixed() { if x.fixed() { .Less } else { .Greater } } else { x.name.lower().cmp(y.name.lower()) } })
     for d in loose.items_of(get(catalog,"diagnostics")) {
         if a.warnings.len() < 5 { a.warnings.push(shorten("[${string(d,"scope")}] ${string(d,"path")}: ${string(d,"message")}",400)) }
     }
@@ -350,7 +350,7 @@ priv fn known(names: [str], used: [str]) -> Vec<str> {
 }
 
 /// Boxes to tick in columns, with a name and how many are on.
-priv fn check_group(mut v: ui.View<Msg>, p: Paint, name: str, all: Vec<str>, on: Vec<str>, width: f32, make: |str| -> Msg) {
+priv fn check_group(mut v: ui.View<Msg>, p: Paint, name: str, all: Vec<str>, on: Vec<str>, width: f32, make: str -> Msg) {
     if all.is_empty() { return }
     let columns = std.num.max(1,(width/150.0).to_u64())
     v.col(name,ui.Box { gap: 6.0 }) { mut v =>

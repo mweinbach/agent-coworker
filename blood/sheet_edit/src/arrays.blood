@@ -75,7 +75,7 @@ fn Editor.copy_checks(
             let node = copy.import(x, check) catch { office_files.Error { message } => fail error(message) }
             copy.append(root, node)
             shift_rule(mut copy, node, own.top.to_i64() - first.top.to_i64(), own.left.to_i64() - first.left.to_i64())
-            copy.set_attr(node, "sqref", list_of(places))
+            copy.set_attr(node, "sqref", sheet_model.area_list(places))
             for attr in copy.attrs(node) { if attr.local() == "uid" { copy.remove_attr(node, attr.name) } }
             new.push(copy.outer(node))
         }

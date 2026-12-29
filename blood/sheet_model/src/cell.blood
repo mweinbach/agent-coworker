@@ -194,11 +194,6 @@ pub fn Row.cells_in(r: Row, left: u32, right: u32) -> [Cell] {
     r.cells.view_of()[from..std.num.max(from, to)]
 }
 
-/// Whether nothing is known about the row.
-pub fn Row.is_blank(r: Row) -> bool {
-    r.cells.is_empty() && r.height.is_none() && !r.custom_height && !r.hidden && !r.collapsed && r.level == 0 && r.style.is_none()
-}
-
 /// Puts something in between. `at` is a place in the list or its end.
 fn insert_at<T>(mut list: Vec<T>, at: u64, move x: T) {
     let done = try list.insert(at, x)

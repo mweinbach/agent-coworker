@@ -132,7 +132,7 @@ test "quick chat creation uses the preview profile only and never becomes a rece
         s.reconnect = false
         s.ready()
         assert s.quick_send.is_none() && !s.starting && s.draft.value == "An edit before the connection came up"
-        assert s.effects.all(|e| !(e is .Send(raw)) || !raw.contains("thread/start"))
+        assert s.effects.all({ e => !(e is .Send(raw)) || !raw.contains("thread/start") })
         assert private_chat_folder(data,"../text").is_none()
         assert private_chat_folder(data,"g".repeat(32)).is_none()
         let legacy = State { home: data.clone() }
@@ -151,7 +151,7 @@ test "quick chat creation uses the preview profile only and never becomes a rece
         assert legacy.projects.is_empty() && legacy.launch == previous
         legacy.reconnect = false
         legacy.ready()
-        assert legacy.screen == .Models && legacy.effects.all(|e| !(e is .Send(frame)) || !frame.contains("thread/start"))
+        assert legacy.screen == .Models && legacy.effects.all({ e => !(e is .Send(frame)) || !frame.contains("thread/start") })
         let folders = std.sys.Fs.list(unknown)?
         assert folders.is_empty()
     }
@@ -234,7 +234,7 @@ test "a hidden sidebar and folded folders are still so after a relaunch, however
     let s = State { root: "/Example" }
     s.act(.Sidebar)
     for i in 0..300 { s.act(.Chrome(.Fold("folder /Example/${"long ".repeat(60)}$i"))) }
-    assert s.effects.len() == 301 && s.effects.all(|e| e is .Remember)
+    assert s.effects.len() == 301 && s.effects.all({ e => e is .Remember })
     let body = s.preference_body()
     assert body.len() > 65536
     let next = State {}

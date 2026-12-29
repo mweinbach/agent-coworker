@@ -88,13 +88,6 @@ pub fn Packed.blocks(part: Packed, text: [u8], progress: Progress) -> Option<Blo
 /// Bytes of the text.
 pub fn PackedSource.len(s: PackedSource) -> u64 { s.seams[s.seams.len() - 1].at }
 
-/// Bytes that it takes up.
-pub fn PackedSource.packed_len(s: PackedSource) -> u64 {
-    let sum = s.deflated.len() + s.seams.len() * 24
-    for window in s.windows { sum += window.before.packed_len() + 48 }
-    sum
-}
-
 /// The place of the first seam that is not before `at`, or of the last one.
 fn PackedSource.seam_from(s: PackedSource, at: u64) -> u64 {
     let (low, high) = (0u64, s.seams.len() - 1)

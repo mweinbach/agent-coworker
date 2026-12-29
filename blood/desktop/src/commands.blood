@@ -60,18 +60,18 @@ fn State.command_to_send(s: State) -> Option<CommandCall> {
     while end < text.len() && !(text.byte(end) is ' ' | '\n' | '\t' | '\r') { end += 1 }
     let word = text[1..end].clone()
     let wanted = std.text.ascii_lower_str(word)
-    let .Some(found) = s.server_commands().find(|one| std.text.ascii_lower_str(one.name) == wanted) else { return .None }
+    let .Some(found) = s.server_commands().find({ one => std.text.ascii_lower_str(one.name) == wanted }) else { return .None }
     .Some(CommandCall { name: found.name.clone(), arguments: text[end..].trim() })
 }
 
-fn is_command(raw: str) -> bool { shortcuts().any(|entry| entry.0 == raw) }
+fn is_command(raw: str) -> bool { shortcuts().any({ entry => entry.0 == raw }) }
 
 fn State.run_command(mut s: State, name: str) {
     if s.has_draft_lines() { return }
     if name != s.draft.value && !(name.starts_with(s.draft.value) && s.draft.value.starts_with("/")) { return }
     if !is_command(name) {
         // What it should do comes after it.
-        if s.server_commands().any(|one| "/${one.name}" == name) { s.draft.set("$name ") }
+        if s.server_commands().any({ one => "/${one.name}" == name }) { s.draft.set("$name ") }
         return
     }
     if name == "/new" && (s.waiting || s.starting || s.prompt.is_some() || s.running != "") { return }
@@ -98,7 +98,7 @@ fn State.pin_mention(mut s: State, kind: str, id: str, revision: u64) {
         "skill" => s.extensions.skills.clone()
         _ => return
     }
-    let .Some(row) = entries.find(|entry| entry.id == id && entry.enabled) else { return }
+    let .Some(row) = entries.find({ entry => entry.id == id && entry.enabled }) else { return }
     if row.title == "" || row.title.len() > 96 || row.title.contains("\u{0}") { return }
     let reference = Mention { kind: kind.clone(), name: row.title.clone() }
     if !s.references.contains(reference) { s.references.push(move reference) }

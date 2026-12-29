@@ -83,7 +83,7 @@ test "fork refuses linked session data instead of repairing or journaling the li
 }
 
 /// The store, only as long as `body` runs. Windows lets nobody else open it meanwhile.
-fn with_db<T>(home: Home, body: |mut storage.SessionDb| -> T from { body } fails E) -> T needs { Disk } fails { protocol.Fault, E } {
+fn with_db<T>(home: Home, body: (mut storage.SessionDb) -> T from { body } fails E) -> T needs { Disk } fails { protocol.Fault, E } {
     let db = management_db(home)?
     defer storage.SessionDb.close(move db)
     body(mut db)?

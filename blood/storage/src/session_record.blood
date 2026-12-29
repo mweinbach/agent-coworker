@@ -152,7 +152,7 @@ priv fn stored_title(mut tx: bsqlite.Database, session_id: str) -> Option<Sessio
 pub fn SessionDb.save_session_adjusted(
     mut db: SessionDb,
     change: SessionChange,
-    adjust: |Option<SessionRecord>, mut SessionData| -> (),
+    adjust: (Option<SessionRecord>, mut SessionData) -> (),
 ) -> Option<SavedSession> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
     Error, bsqlite.Error, std.os.Errno, std.sys.IoError
 } {

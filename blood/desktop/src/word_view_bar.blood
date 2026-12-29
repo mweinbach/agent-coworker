@@ -100,7 +100,7 @@ priv fn bar_item(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint, item: BarI
 }
 
 @inline
-priv fn left_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, items: || -> Vec<MenuItem>) {
+priv fn left_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, items: () -> Vec<MenuItem>) {
     glyph_popup(mut v,p,key,name,label,s.popup.key == "word-$key") { at => Popup { key: "word-$key", at, items: items() } }
 }
 
@@ -110,7 +110,7 @@ priv fn card_button(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str
 
 /// A choice as the toolbar has them: filled, without an edge.
 @inline
-priv fn bar_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, value: str, width: f32, items: || -> Vec<MenuItem>) {
+priv fn bar_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, value: str, width: f32, items: () -> Vec<MenuItem>) {
     let is_open = s.popup.key == "word-$key"
     let style = v.style(ui.Style {
         bg: .Some(if is_open { p.pressed } else { p.soft }), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.edge_strong), radius: 8.0,

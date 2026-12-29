@@ -220,7 +220,7 @@ fn Editor.look_at_slicers(mut e: Editor) {
 const MAX_TOLD_WIDTHS: u64 = 30
 
 /// Gives columns the width of what they show now.
-fn Editor.fit_columns(mut e: Editor, mut report: EditReport, measure: |str, sheet_model.Font| -> f64) fails { Error } {
+fn Editor.fit_columns(mut e: Editor, mut report: EditReport, measure: (str, sheet_model.Font) -> f64) fails { Error } {
     for own in std.mem.take(mut e.fit) {
         let sheet = own.sheet.to_u64()
         let widths = sheet_model.fitting_widths(e.book, own.sheet, own.area) { text, font => measure(text, font) }

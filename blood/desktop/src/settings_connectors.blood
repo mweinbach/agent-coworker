@@ -193,9 +193,9 @@ priv fn server_extras(s: State, mut v: ui.View<Msg>, p: Paint, d: ServerDraft, n
 fn apps_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     let a = s.pages.servers.apps
     section_header(mut v,p,"apps","ChatGPT apps for Codex","Enable ChatGPT apps from the Codex app-server for the current folder or chat.",0.0) { mut v => nothing(mut v) }
-    let on = a.list.count(|x| x.enabled)
+    let on = a.list.count({ x => x.enabled })
     spacer(mut v,"above-state",10.0)
-    if a.loaded { name_flow(mut v,p,"",[(if a.signed_in { "Codex authenticated" } else { "Codex sign-in required" },if a.signed_in { .Good } else { .Warning }),("$on enabled",.Plain),("${a.list.count(|x| x.reachable)} connected",.Plain)],page_width(v)) }
+    if a.loaded { name_flow(mut v,p,"",[(if a.signed_in { "Codex authenticated" } else { "Codex sign-in required" },if a.signed_in { .Good } else { .Warning }),("$on enabled",.Plain),("${a.list.count({ x => x.reachable })} connected",.Plain)],page_width(v)) }
     if a.problem != "" { spacer(mut v,"above-problem",8.0); notice(mut v,p,"problem",.Bad,a.problem) { mut v => nothing(mut v) } }
     if a.note != "" { spacer(mut v,"above-note",8.0); notice(mut v,p,"note",.Plain,a.note) { mut v => nothing(mut v) } }
     if a.list.is_empty() {

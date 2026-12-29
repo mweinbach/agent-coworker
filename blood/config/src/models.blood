@@ -306,8 +306,6 @@ pub fn ModelRegistry.of_models(models: Vec<SupportedModel>) -> ModelRegistry {
     out
 }
 
-pub fn ModelRegistry.all(r: ModelRegistry) -> [SupportedModel] { r.models.view_of() }
-
 /// A provider's models as lists show them: our own with the default first, then those only models.dev has.
 pub fn ModelRegistry.provider_models(r: ModelRegistry, provider: protocol.ProviderId) -> Vec<SupportedModel> {
     let out = r.models.filter { m => m.provider == provider }

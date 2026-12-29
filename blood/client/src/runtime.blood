@@ -86,9 +86,6 @@ pub fn Options.attached(o: Options, line: str) -> Options fails { Error } {
 /// `path` is the program that runs, as the system says it.
 struct Runtime { path: str = "", argv0: str = "", env: std.sys.EnvMap = std.sys.EnvMap.empty() }
 
-/// What the packager says about the program that runs. Nothing for a build from the sources.
-pub fn installed() -> Option<config.Installed> needs { std.sys.Fs, std.sys.Process } { config.installed(std.sys.Process.self_path() ?? "") }
-
 /// The version of the program that runs.
 pub fn own_version() -> str needs { std.sys.Fs, std.sys.Process } { config.installed_version(std.sys.Process.self_path() ?? "") }
 

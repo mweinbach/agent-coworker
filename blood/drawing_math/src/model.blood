@@ -238,5 +238,3 @@ pub fn Math.is_empty(m: Math) -> bool {
     true
 }
 
-/// A run with one look of letters.
-fn run_of(text: str, shape: Shape) -> Item { .Run(MathRun { text: text.clone(), letters: Letters { shape } }) }

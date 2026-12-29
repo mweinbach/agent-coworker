@@ -30,7 +30,7 @@ priv fn format_of(fd: std.os.Fd, file: str) -> Format needs { std.sys.Fs } fails
 }
 
 /// Calls `take` with everything in the archive, in order. If it returns false for a `Begin`, there are no `Bytes` and no `End`.
-priv fn read_archive(fd: std.os.Fd, format: Format, take: |Part| -> Result<bool, runtime_core.Refused>)
+priv fn read_archive(fd: std.os.Fd, format: Format, take: Part -> Result<bool, runtime_core.Refused>)
     needs { std.sys.Fs } fails { Error, runtime_core.Refused, std.sys.IoError } {
     match format {
         .Zip => read_zip(fd, take)?
@@ -47,7 +47,7 @@ priv fn bytes_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs
     out.into_vec()
 }
 
-priv fn read_zip(fd: std.os.Fd, take: |Part| -> Result<bool, runtime_core.Refused>) needs { std.sys.Fs } fails { Error, runtime_core.Refused, std.sys.IoError } {
+priv fn read_zip(fd: std.os.Fd, take: Part -> Result<bool, runtime_core.Refused>) needs { std.sys.Fs } fails { Error, runtime_core.Refused, std.sys.IoError } {
     let len = std.sys.Fs.size(fd)?
     let tail = std.num.min(len, runtime_core.ZIP_TAIL)
     let table = runtime_core.zip_table(bytes_at(fd, len - tail, tail)?, len)?
@@ -82,7 +82,7 @@ priv fn read_zip(fd: std.os.Fd, take: |Part| -> Result<bool, runtime_core.Refuse
     }
 }
 
-priv fn unpack_into(mut gzip: std.compress.gzip.Decoder, packed: [u8], take: |Part| -> Result<bool, runtime_core.Refused>) fails { runtime_core.Refused } {
+priv fn unpack_into(mut gzip: std.compress.gzip.Decoder, packed: [u8], take: Part -> Result<bool, runtime_core.Refused>) fails { runtime_core.Refused } {
     let given = packed.len()
     loop {
         let out: Vec<u8> = []
@@ -96,7 +96,7 @@ priv fn unpack_into(mut gzip: std.compress.gzip.Decoder, packed: [u8], take: |Pa
 
 priv fn not_unpacked(why: str) -> runtime_core.Refused { runtime_core.unsafe_archive("it can't be unpacked: ${why}") }
 
-priv fn read_tar(fd: std.os.Fd, take: |Part| -> Result<bool, runtime_core.Refused>) needs { std.sys.Fs } fails { Error, runtime_core.Refused, std.sys.IoError } {
+priv fn read_tar(fd: std.os.Fd, take: Part -> Result<bool, runtime_core.Refused>) needs { std.sys.Fs } fails { Error, runtime_core.Refused, std.sys.IoError } {
     let zstd = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(MOST_UNPACKED, MOST_WINDOW))
     // Names that differ in case are for `Contents`, which knows on which system that matters.
     let options = tar.Options.extract()

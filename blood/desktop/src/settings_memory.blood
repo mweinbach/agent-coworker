@@ -37,7 +37,7 @@ priv fn profile_part(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 /// A select of the connected models, by provider. Without a value the server chooses.
-priv fn model_choice(s: State, mut v: ui.View<Msg>, p: Paint, name: (str,str), usual: str, value: str, choose: |str| -> Msg) {
+priv fn model_choice(s: State, mut v: ui.View<Msg>, p: Paint, name: (str,str), usual: str, value: str, choose: str -> Msg) {
     let shown = if value == "" { usual.clone() } else { value.clone() }
     for m in s.choices { if "${m.provider}:${m.id}" == value { shown = m.label.clone() } }
     choice_box(mut v,p,s,name.0,name.1,shown,240.0) {

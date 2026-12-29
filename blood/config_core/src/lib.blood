@@ -1,10 +1,6 @@
 /// Pure configuration types, bundled catalogs, and formatting helpers shared across packages.
 namespace config_core
 
-/// Environment variable set on child processes spawned by the desktop host; stripped before launching
-/// managed external provider runtimes.
-pub const PARENT_MANAGED_ENV_VAR: str = "COWORK_DESKTOP_PARENT_MANAGED"
-
 /// The name Node gives this system, as stored data and prompts use it.
 pub fn host_platform() -> str {
     match std.os.target() {

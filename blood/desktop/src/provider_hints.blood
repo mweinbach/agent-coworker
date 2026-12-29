@@ -50,7 +50,7 @@ fn allow_first(name: str) -> str { "Allow $name first, then send your message ag
 fn State.asks_for_model(mut s: State, early: bool = false) -> bool {
     if s.mode != .Main || s.server != "" || (s.providers.is_empty() && !early) { return false }
     let id = s.provider.clone()
-    let known = s.providers.any(|x| x.id == id)
+    let known = s.providers.any({ x => x.id == id })
     let any = !s.setup_models.grants.providers.is_empty()
     if any && !(known && s.must_allow(id)) { return false }
     if any && s.active == "" {
@@ -60,7 +60,7 @@ fn State.asks_for_model(mut s: State, early: bool = false) -> bool {
             let models = s.model_options(x.id)
             if models.is_empty() { continue }
             s.provider = x.id.clone()
-            s.model = if models.any(|m| m.0 == x.model) { x.model.clone() } else { models[0].0.clone() }
+            s.model = if models.any({ m => m.0 == x.model }) { x.model.clone() } else { models[0].0.clone() }
             s.pages.models.unsettled = true
             return false
         }

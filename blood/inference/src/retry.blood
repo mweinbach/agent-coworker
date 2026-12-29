@@ -99,8 +99,8 @@ pub fn run_step<T: std.Portable>(
     policy: RequestPolicy, attempt: (u64, mut Gate) -> Result<T, CallError>,
 ) -> T needs { StreamOutput, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { CallError } {
     let .Some(ms) = policy.step_timeout_ms else { return try_until_done(policy, attempt)? }
-    // This is `with_timeout`, which Blood 0.0.19 can't compile where the result's type is generic. The step
-    // comes first, because without a free thread a fork runs to its end right here.
+    // Inline timeout race (no generic `with_timeout` in std). The step comes first, because without a
+    // free thread a fork runs to its end right here.
     scope {
         let outer = std.tasks.scope_token()
         scope {

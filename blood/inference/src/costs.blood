@@ -103,7 +103,7 @@ pub fn CostTracker.resume(stored: protocol.SessionUsage) -> CostTracker {
     CostTracker { usage: u, counted, unknown }
 }
 
-priv fn sum_of(turns: Vec<protocol.UsageTurn>, count: |protocol.UsageTurn| -> Option<u64>) -> Option<u64> {
+priv fn sum_of(turns: Vec<protocol.UsageTurn>, count: protocol.UsageTurn -> Option<u64>) -> Option<u64> {
     let total: Option<u64> = .None
     for t in turns { total = more(total, count(t)) }
     total
@@ -131,7 +131,7 @@ pub fn CostTracker.is_over(t: CostTracker) -> bool { t.usage.budget_status.stop_
 /// The steps of a turn become one entry. In a step with several models, each is billed at its own price
 /// and those without one at the price of `step.model`.
 pub fn CostTracker.record(
-    mut t: CostTracker, step: Step, price_of: |str| -> Option<protocol.ModelPricing>,
+    mut t: CostTracker, step: Step, price_of: str -> Option<protocol.ModelPricing>,
 ) -> Vec<BudgetAlert> needs { std.sys.Clock } {
     let now = now_iso()
     for share in shares_of(step, price_of) {
@@ -299,7 +299,7 @@ priv fn cost_of(u: protocol.TurnUsage, price: Option<protocol.ModelPricing>) -> 
 
 /// The step split into what is billed on its own, `step.model` first. Without a split that adds up to the
 /// step's usage and has another model with a price, that is the whole step.
-priv fn shares_of(step: Step, price_of: |str| -> Option<protocol.ModelPricing>) -> Vec<ModelShare> {
+priv fn shares_of(step: Step, price_of: str -> Option<protocol.ModelPricing>) -> Vec<ModelShare> {
     let whole: Vec<ModelShare> = [ModelShare { model: step.model.clone(), usage: step.usage.clone() }]
     let sum_usage: Option<protocol.TurnUsage> = .None
     let main: Option<protocol.TurnUsage> = .None

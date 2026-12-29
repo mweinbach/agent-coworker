@@ -68,7 +68,7 @@ fn ConversationImport.homeless(i: ConversationImport) -> u64 {
 }
 
 fn ConversationImport.can_validate(i: ConversationImport) -> bool {
-    i.selected() > 0 && i.homeless() == 0 && !i.rows.any(|row| row.selected && row.imported)
+    i.selected() > 0 && i.homeless() == 0 && !i.rows.any({ row => row.selected && row.imported })
 }
 
 priv fn ConversationImport.edit(mut i: ConversationImport) {
@@ -82,7 +82,7 @@ priv fn State.import_path(s: State, raw: str) -> Option<str> {
     if raw.is_empty() || raw.len() > 4096 || raw.trim() != raw || (raw.contains("\\") && !(std.os.target() is .Windows)) || raw.contains("://") { return .None }
     if !import_single_line(raw) { return .None }
     let parts = std.text.replace(raw,"\\","/").splitn("/",50)
-    if parts.len() > 49 || parts.any(|part| part is "." | "..") { return .None }
+    if parts.len() > 49 || parts.any({ part => part is "." | ".." }) { return .None }
     let path = if host_path.is_abs(raw) { raw.clone() } else { host_path.join(s.root,raw) }
     if std.os.target() is .Windows { path = host_path.normalize(path) }
     if !allowed(s.root,path) || path == s.root || allowed(s.home,path) { return .None }
@@ -208,7 +208,7 @@ fn State.import_reply(mut s: State, p: Pending, v: std.json.Value) {
         method if method == IMPORT_LIST && i.stage == .Listing => {
             if s.importer.discovery(v) {
                 s.importer.stage = .Found
-                if s.importer.sources.any(|src| src.available) { s.request_import(IMPORT_PREVIEW,.Reading) }
+                if s.importer.sources.any({ src => src.available }) { s.request_import(IMPORT_PREVIEW,.Reading) }
             }
             else {
                 s.importer.stage = .Setup

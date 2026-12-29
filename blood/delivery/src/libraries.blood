@@ -50,7 +50,7 @@ fn beside_itself(path: str) -> Option<Patch> needs { std.sys.Fs } fails { update
     let .Some(start) = at else { fail odd }
     if length > 16_777_216 { fail odd }
     let text = part(fd,start,length)?
-    if !needed.any(|n| word(text,n) == WGPU) { return .None }
+    if !needed.any({ n => word(text,n) == WGPU }) { return .None }
     let .Some(folder) = search else { fail updater.refused("${path} needs ${WGPU} but has no library folder. Link it with -rpath.") }
     let old = word(text,folder)
     if old == HERE { return .None }

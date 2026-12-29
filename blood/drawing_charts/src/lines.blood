@@ -119,39 +119,6 @@ pub struct Shadow {
     pub align: str,
 }
 
-const MAX_BLUR: f64 = 200.0
-const MAX_SHADOWS: u64 = 32
-
-/// The shadows and glows in an `effectLst`, in the order they are drawn, all of them below the shape.
-pub fn read_effects(scheme: Scheme, mut found: Findings, effects: Element, placeholder: Option<drawing.Color>) -> Vec<Shadow> {
-    let out: Vec<Shadow> = []
-    let next = effects.first()
-    while next is .Some(e) {
-        if out.len() >= MAX_SHADOWS { break }
-        let kind = e.local()
-        if kind == "outerShdw" {
-            let angle = (e.number("dir") ?? 0.0) / 60000.0 * std.f64.PI / 180.0
-            let distance = length_in(e, "dist")
-            out.push(Shadow {
-                color: scheme.child_color(e, placeholder) ?? drawing.BLACK.with_alpha(0.4),
-                offset: drawing.Point.at(distance * std.f64.cos(angle), distance * std.f64.sin(angle)),
-                blur: std.f64.clamp(length_in(e, "blurRad"), 0.0, MAX_BLUR),
-                scale: drawing.Point.at(share_in(e, "sx", 1.0), share_in(e, "sy", 1.0)),
-                align: e.attr("algn") ?? "b",
-            })
-        } else if kind == "glow" {
-            out.push(Shadow {
-                color: scheme.child_color(e, placeholder) ?? drawing.BLACK, offset: drawing.Point {}, blur: std.f64.clamp(length_in(e, "rad"), 0.0, MAX_BLUR),
-                scale: drawing.Point.at(1.0, 1.0), align: "ctr",
-            })
-        } else if kind == "innerShdw" { found.note("Inner shadows are not drawn.") }
-        else if kind == "reflection" { found.note("Reflections are not drawn.") }
-        else if kind == "softEdge" { found.note("Soft edges are drawn sharp.") }
-        next = e.next()
-    }
-    out
-}
-
 /// How a shadow that is larger or smaller than its shape is stretched. It grows from the side of `area` that it is aligned
 /// to. None when it has the size of the shape.
 pub fn Shadow.stretch(s: Shadow, area: drawing.Rect) -> Option<drawing.Transform> {

@@ -429,7 +429,7 @@ pub fn Package.packed(p: Package, name: str) -> Option<Packed> {
 }
 
 /// A package with only some of the parts, as they are now: what a clipboard needs. It is of the same [[Package.origin]].
-pub fn Package.excerpt(p: Package, wants: |str| -> bool) -> Package fails { Error } {
+pub fn Package.excerpt(p: Package, wants: str -> bool) -> Package fails { Error } {
     let out = Package.bare(Archive.empty(p.dialect.family()), p.dialect)
     out.origin = p.origin
     for name in p.names() { if wants(name) { out.take_content(p, p.must_find(name)?, name)? } }

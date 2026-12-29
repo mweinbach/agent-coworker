@@ -64,8 +64,6 @@ fn section(m: Map<str, std.json.Value>, key: str) -> Option<Map<str, std.json.Va
 
 fn text_at(m: Map<str, std.json.Value>, key: str) -> Option<str> { config_core.text_at(m, key) }
 
-pub fn bool_like(v: std.json.Value) -> Option<bool> { config_core.bool_like(v) }
-
 pub fn bool_like_text(raw: str) -> Option<bool> { config_core.bool_like_text(raw) }
 
 fn bool_like_at(m: Map<str, std.json.Value>, key: str) -> Option<bool> { config_core.bool_like_at(m, key) }

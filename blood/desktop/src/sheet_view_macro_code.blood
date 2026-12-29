@@ -102,7 +102,7 @@ priv fn SheetMacros.open_module(mut m: SheetMacros, name: str) {
 }
 
 /// Changes the shown text in place.
-priv fn Coder.with_text(mut c: Coder, body: |mut EditPane| -> ()) {
+priv fn Coder.with_text(mut c: Coder, body: (mut EditPane) -> ()) {
     let .Some(pane) = c.texts.remove(c.module) else { return }
     body(mut pane)
     c.texts.insert(c.module.clone(),move pane)

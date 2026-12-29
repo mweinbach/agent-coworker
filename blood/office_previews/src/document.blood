@@ -234,7 +234,7 @@ fn heading_level(style: str) -> Option<u32> {
 }
 
 /// The names of the parts that `wants` picks by their names in small letters, sorted.
-fn pick_parts(a: office_files.Archive, wants: |str| -> bool) -> Vec<str> {
+fn pick_parts(a: office_files.Archive, wants: str -> bool) -> Vec<str> {
     let out: Vec<str> = []
     for name in a.names() { if wants(std.text.ascii_lower_str(name)) { out.push(name.clone()) } }
     out.sort()

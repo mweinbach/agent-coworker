@@ -243,7 +243,7 @@ fn tool_dialog(s: State, mut v: ui.View<Msg>, p: Paint, which: ToolDialog) {
 fn dialog_width(v: ui.View<Msg>, most: f32) -> f32 { std.num.min(most,v.vp().w-32.0)-40.0 }
 
 /// A part of a dialog that scrolls when it is taller than `most`.
-fn dialog_scroll(mut v: ui.View<Msg>, key: str, most: f32, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+fn dialog_scroll(mut v: ui.View<Msg>, key: str, most: f32, gap: f32, body: (mut ui.View<Msg>) -> ()) {
     v.scroll(key,ui.Box { max_h: std.num.clamp(v.vp().h-230.0,120.0,most), gap }) { mut v => body(mut v) }
 }
 
@@ -339,7 +339,7 @@ priv fn found_items(mut v: ui.View<Msg>, p: Paint, i: Install) {
     dialog_scroll(mut v,"found",210.0,10.0) { mut v =>
         for k in 0..i.notes.len() { notice(mut v,p,"note-$k",.Warning,i.notes[k]) { mut v => nothing(mut v) } }
         if i.items.is_empty() { page_text(mut v,"none","No installable items found in this source.",p.dim) }
-        else if i.plugin && i.items.count(|c| c.good()) > 1 { notice(mut v,p,"several",.Warning,"This source contains several plugins. Enter the path or URL of the plugin you want to install.") { mut v => nothing(mut v) } }
+        else if i.plugin && i.items.count({ c => c.good() }) > 1 { notice(mut v,p,"several",.Warning,"This source contains several plugins. Enter the path or URL of the plugin you want to install.") { mut v => nothing(mut v) } }
         for k in 0..i.items.len() {
             let c = i.items[k]
             v.col_ix(k,ui.Box { gap: 4.0 }) { mut v =>

@@ -60,7 +60,7 @@ fn small_letters(text: str) -> Vec<u32> {
 fn Pattern.length(p: Pattern, text: [u32], whole: bool) -> Option<u64> { match_length(p.parts, text.len(), whole) { i => text[i] } }
 
 @inline
-fn match_length(parts: [u32], len: u64, whole: bool, letter: |u64| -> u32) -> Option<u64> {
+fn match_length(parts: [u32], len: u64, whole: bool, letter: u64 -> u32) -> Option<u64> {
     let t: u64 = 0
     let p: u64 = 0
     // Where the last `*` was, and what it stands for so far.
@@ -239,7 +239,7 @@ fn Calc.matching<E>(
     book: sheet_model.Workbook
     tests: [Condition]
     values: Option<Place>
-    see: |mut Calc, Spot| -> () fails E
+    see: (mut Calc, Spot) -> () fails E
 ) -> u64 fails { Stop, E } {
     let first = tests[0].place.area
     for i in 1..tests.len() {

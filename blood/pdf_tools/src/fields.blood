@@ -34,7 +34,6 @@ pub struct PageField {
 }
 
 const READ_ONLY: u64 = 1
-const MULTILINE: u64 = 1 << 12
 const SECRET: u64 = 1 << 13
 const STAYS_ON: u64 = 1 << 14
 const FREE_COMBO: u64 = 1 << 18

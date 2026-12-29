@@ -55,7 +55,7 @@ fn Slides.font_menu(d: Slides) -> Vec<MenuItem> {
     let out: Vec<MenuItem> = [slides_item("Theme heading font",.Format(loose.object([("font",loose.text("heading"))]))),slides_item("Theme body font",.Format(loose.object([("font",loose.text("body"))])))]
     let group: Option<str> = .Some("")
     // A font of the deck that isn't in the list comes first.
-    if own != "" && !TEXT_FONTS.any(|name| name == own) { out.push(slides_item(own,.Format(loose.object([("font",loose.text(own))])),MenuItem { checked: true, group: std.mem.take(mut group), ..plain_item() })) }
+    if own != "" && !TEXT_FONTS.any({ name => name == own }) { out.push(slides_item(own,.Format(loose.object([("font",loose.text(own))])),MenuItem { checked: true, group: std.mem.take(mut group), ..plain_item() })) }
     for name in TEXT_FONTS { out.push(slides_item(name,.Format(loose.object([("font",loose.text(name))])),MenuItem { checked: name == own, group: std.mem.take(mut group), ..plain_item() })) }
     out
 }

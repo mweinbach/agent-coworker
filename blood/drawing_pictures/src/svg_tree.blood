@@ -56,8 +56,6 @@ struct Tree {
     first_by_id: std.BTreeMap<str, u64>
 }
 
-fn Tree.name(t: Tree, node: u64) -> view str { t.nodes[node].name }
-
 /// The value of the element's own attribute.
 fn Tree.get(t: Tree, node: u64, name: str) -> Option<view str> {
     for i in 0..t.nodes[node].attrs.len() { if t.nodes[node].attrs[i].name == name { return .Some(t.nodes[node].attrs[i].value) } }

@@ -19,9 +19,6 @@ pub fn from_hsl(hsl: Hsl, alpha: u8) -> drawing.Color {
 /// Mixes two colors, `amount` of the second.
 pub fn mix(a: drawing.Color, b: drawing.Color, amount: f64) -> drawing.Color { drawing_charts.mix(a, b, amount) }
 
-/// How light a color looks, from 0 to 1.
-pub fn luminance(c: drawing.Color) -> f64 { drawing_charts.luminance(c) }
-
 /// The contrast of two colors as WCAG defines it, from 1 to 21.
 pub fn contrast(a: drawing.Color, b: drawing.Color) -> f64 { drawing_charts.contrast(a, b) }
 

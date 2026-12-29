@@ -138,7 +138,7 @@ fn state_look(state: str) -> (str,Hue,str) {
 
 /// A group of the tab: its picture and name, then what it holds. A line above parts it from the one before.
 @inline
-fn part(mut v: ui.View<Msg>, p: Paint, key: str, name: str, title: str, mut first: bool, body: |mut ui.View<Msg>| -> ()) {
+fn part(mut v: ui.View<Msg>, p: Paint, key: str, name: str, title: str, mut first: bool, body: (mut ui.View<Msg>) -> ()) {
     if !first { hairline(mut v,"above-$key",p) }
     first = false
     v.col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>

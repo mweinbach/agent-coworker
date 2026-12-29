@@ -79,10 +79,6 @@ pub fn Reference.area(r: Reference) -> sheet_model.Area {
     sheet_model.Area.new(r.first.row ?? 0, r.first.col ?? 0, last.row ?? sheet_model.MAX_ROWS - 1, last.col ?? sheet_model.MAX_COLS - 1)
 }
 
-pub fn Reference.is_whole_columns(r: Reference) -> bool { r.first.row.is_none() }
-
-pub fn Reference.is_whole_rows(r: Reference) -> bool { r.first.col.is_none() }
-
 pub fn Corner.push(c: Corner, mut s: str) {
     if c.col is .Some(col) {
         if c.col_fixed { s.push("$$") }

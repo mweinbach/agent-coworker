@@ -4,12 +4,6 @@ namespace doc_edit
 /// Whether a character stands for something that an edit of the words around it keeps: a picture, a note, or a break.
 pub fn is_kept(c: u32) -> bool { c == 0xfffc || c == 0xc || c == 0xb }
 
-/// Whether something kept is in a text.
-fn has_kept(text: str) -> bool {
-    for c in text.chars() { if is_kept(c) { return true } }
-    false
-}
-
 /// The runs of a paragraph in order, without those in text boxes.
 fn runs_of(x: office_files.Xml, para: office_files.NodeId) -> Vec<office_files.NodeId> {
     let out: Vec<office_files.NodeId> = []

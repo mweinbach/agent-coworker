@@ -1,7 +1,7 @@
 namespace workflow_tools
 
 priv layer Probe: js_vm.WorkflowVmBridge, js_vm.WorkflowAgentQueue {
-    let calls: std.sync.Mutex<Vec<(u64, str)>> = std.sync.Mutex.new(Vec.new<(u64, str)>())
+    let calls: std.sync.Mutex<Vec<(u64, str)>> = std.sync.Mutex.new([])
     fn on_meta(_meta: js_vm.WorkflowMeta) fails { js_vm.WorkflowBridgeError } {}
     fn on_phase(_phase: str) fails { js_vm.WorkflowBridgeError } {}
     fn on_log(_message: str) {}

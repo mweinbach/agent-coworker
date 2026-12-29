@@ -145,7 +145,7 @@ fn Interner.place(mut n: Interner, hash: u64, at: u64) -> bool {
 @derive(Copy)
 enum Known { Number(u32), Free(u64), Crowded }
 
-fn Interner.look(n: Interner, hash: u64, is_it: |sheet_model.CacheItem| -> bool) -> Known {
+fn Interner.look(n: Interner, hash: u64, is_it: sheet_model.CacheItem -> bool) -> Known {
     let mask = n.slots.len() - 1
     let slot = slot_of(hash, mask)
     let most = if n.slots.len() < MAX_SLOTS { MAX_TRIES } else { n.slots.len() }

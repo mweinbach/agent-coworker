@@ -9,7 +9,6 @@ priv const MAX_XML_PICTURE: u64 = 67108864
 priv const MAX_XML_BANDS: u64 = 1200
 
 priv const OLD_WORD: str = "http://schemas.microsoft.com/office/word/2003/wordml"
-priv const RELATIONS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 priv const WORD_TYPE: str = "application/vnd.openxmlformats-officedocument.wordprocessingml"
 priv const DECLARED: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:w10=\"urn:schemas-microsoft-com:office:word\""
 

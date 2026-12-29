@@ -34,7 +34,7 @@ fn dialog_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone
 
 /// A dialog that can stay open when someone clicks beside it: `beside` says what that and Escape do, `close` what its cross does.
 @inline
-fn macro_window(mut v: ui.View<Msg>, p: Paint, title: str, about: str, width: f32, close: Option<MacroDo>, beside: bool, body: |mut ui.View<Msg>, Paint| -> ()) {
+fn macro_window(mut v: ui.View<Msg>, p: Paint, title: str, about: str, width: f32, close: Option<MacroDo>, beside: bool, body: (mut ui.View<Msg>, Paint) -> ()) {
     let vp = v.vp()
     v.stack("sheet-macros",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
         if close is .Some(what) { v.key(.Escape,ui.Mods {},macro_msg(what.clone())) }
@@ -65,7 +65,7 @@ fn close_button(mut v: ui.View<Msg>, p: Paint, move msg: Msg, size: f32 = CONTRO
 
 /// The buttons at the end of a dialog.
 @inline
-fn macro_actions(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+fn macro_actions(mut v: ui.View<Msg>, body: (mut ui.View<Msg>) -> ()) {
     v.row("actions",ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v => v.space(); body(mut v) }
 }
 

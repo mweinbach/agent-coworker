@@ -197,7 +197,7 @@ fn Line.cells(l: Line) -> Option<Place> {
 }
 
 /// Visits the values of the same kind as `wanted` with their position, until the closure gives false.
-fn Calc.scan(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: sheet_model.Value, see: |u32, sheet_model.Value| -> bool) fails { Stop } {
+fn Calc.scan(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: sheet_model.Value, see: (u32, sheet_model.Value) -> bool) fails { Stop } {
     if l.cells() is .Some(place) {
         let rows = c.open(book, place)?
         let kind: sheet_model.CellKind = match wanted {
@@ -700,7 +700,7 @@ fn number_form_code(plain: str, has_currency: bool) -> str {
 }
 
 /// Answers something about the formula of each cell.
-fn Calc.each_formula(mut c: Calc, book: sheet_model.Workbook, e: Env, arg: Operand, answer: |Option<str>| -> sheet_model.Value) -> Operand fails { Stop } {
+fn Calc.each_formula(mut c: Calc, book: sheet_model.Workbook, e: Env, arg: Operand, answer: Option<str> -> sheet_model.Value) -> Operand fails { Stop } {
     let place = clip(book, reference_in(arg)?)
     if place.sheet.to_u64() >= book.sheets.len() { fail .Error(.Ref) }
     let rows = book.sheets[place.sheet.to_u64()].rows

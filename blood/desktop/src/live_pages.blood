@@ -297,7 +297,7 @@ fn live_page(s: State, mut v: ui.View<Msg>, p: Paint, page: protocol.html_render
     }
 }
 
-priv fn page_card(mut v: ui.View<Msg>, p: Paint, page: protocol.html_render.HtmlRenderRef, note: str, buttons: |mut ui.View<Msg>| -> ()) {
+priv fn page_card(mut v: ui.View<Msg>, p: Paint, page: protocol.html_render.HtmlRenderRef, note: str, buttons: (mut ui.View<Msg>) -> ()) {
     let frame = surface(mut v,p,p.bg)
     v.row("card",ui.Box { style: frame, align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0,10.0) }) { mut v =>
         symbol(mut v,"icon","globe",18.0,p.dim)

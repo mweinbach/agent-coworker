@@ -222,3 +222,13 @@ pub fn decode_column_width(width: f64) -> (f64, f64) {
 
 /// Column widths count digits of the default font, which are seven pixels wide at 96 dpi.
 pub fn chars_to_points(chars: f64) -> f64 { decode_column_width(chars).0 * 0.75 }
+
+/// Ranges separated by single spaces, as OOXML `sqref` attributes write them.
+pub fn area_list(areas: [Area]) -> str {
+    let out = ""
+    for i in 0..areas.len {
+        if i > 0 { out.push(" ") }
+        out.push("${areas[i]}")
+    }
+    out
+}

@@ -45,13 +45,6 @@ pub fn Math.to_xml(m: Math, look: XmlLook) -> str {
     w.out
 }
 
-/// The parts of an equation as they are inside of `m:oMath`, without that.
-pub fn Math.to_inner_xml(m: Math, look: XmlLook) -> str {
-    let w = XmlWriter { look: look.clone() }
-    for line in m.lines { w.items(line.items) }
-    w.out
-}
-
 struct XmlWriter { look: XmlLook, out: str = "" }
 
 fn escaped(text: str) -> str { office_files.escape(text, .Word) }

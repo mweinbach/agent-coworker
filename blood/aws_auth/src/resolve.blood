@@ -696,10 +696,6 @@ pub fn ResolveSession.last_warning(s: ResolveSession) -> Option<str> {
     }
 }
 
-pub fn ResolveSession.step_kind(s: ResolveSession) -> StepKind {
-    s.step
-}
-
 // ---------------------------------------------------------------------------
 // Internal transitions
 // ---------------------------------------------------------------------------

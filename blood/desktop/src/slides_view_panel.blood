@@ -57,7 +57,7 @@ priv fn motion_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, ready
 
 /// A control with its name before it.
 @inline
-priv fn motion_line(mut v: ui.View<Msg>, p: Paint, key: str, name: str, control: |mut ui.View<Msg>| -> ()) {
+priv fn motion_line(mut v: ui.View<Msg>, p: Paint, key: str, name: str, control: (mut ui.View<Msg>) -> ()) {
     v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { mut v =>
         motion_name(mut v,p,name)
         control(mut v)
@@ -71,7 +71,7 @@ priv fn motion_name(mut v: ui.View<Msg>, p: Paint, name: str) {
 }
 
 @inline
-priv fn motion_choice(s: State, mut v: ui.View<Msg>, p: Paint, key: str, name: str, value: str, room: f32, items: || -> Vec<MenuItem>) {
+priv fn motion_choice(s: State, mut v: ui.View<Msg>, p: Paint, key: str, name: str, value: str, room: f32, items: () -> Vec<MenuItem>) {
     let line = "line-$key"
     v.row(line,ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { mut v =>
         motion_name(mut v,p,name)
@@ -129,7 +129,7 @@ priv fn motion_field(d: Slides, mut v: ui.View<Msg>, p: Paint, field: MotionFiel
 }
 
 @inline
-priv fn motion_section(mut v: ui.View<Msg>, p: Paint, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+priv fn motion_section(mut v: ui.View<Msg>, p: Paint, key: str, title: str, body: (mut ui.View<Msg>) -> ()) {
     v.col(key,ui.Box { gap: 8.0 }) { mut v =>
         caption(mut v,"title",title,p.text,14.0,1,true)
         body(mut v)

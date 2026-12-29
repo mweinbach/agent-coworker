@@ -85,7 +85,7 @@ fn rule_words(kind: sheet_model.CondKind) -> str {
 }
 
 fn push_sheet(
-    mut out: str, book: sheet_model.Workbook, sheet: sheet_model.Sheet, preview: bool, pivot_words: |sheet_model.Pivot| -> str,
+    mut out: str, book: sheet_model.Workbook, sheet: sheet_model.Sheet, preview: bool, pivot_words: sheet_model.Pivot -> str,
 ) {
     let used = sheet.used_area()
     out.push("\nSheet \"${one_line(sheet.name)}\": ")
@@ -168,7 +168,7 @@ fn errors_of(sheet: sheet_model.Sheet) -> str {
 }
 
 /// Every sheet with its size, tables, charts, rules, errors, and first rows. `pivot_words` describes a pivot table on one line.
-pub fn overview(book: sheet_model.Workbook, pivot_words: |sheet_model.Pivot| -> str) -> str {
+pub fn overview(book: sheet_model.Workbook, pivot_words: sheet_model.Pivot -> str) -> str {
     let out = "${book.kind.label()} workbook with ${book.sheets.len()} sheet(s).\n"
     let names = Listing {}
     for n in book.names {

@@ -185,9 +185,6 @@ fn space_between(left: Kind, right: Kind) -> Space {
     }
 }
 
-/// Signs that are drawn big and have limits.
-fn is_big_sign(c: u32) -> bool { is_integral(c) || is_between(c, 0x220F, 0x2211) || is_between(c, 0x22C0, 0x22C3) || is_between(c, 0x2A00, 0x2A0B) || is_between(c, 0x2A1D, 0x2A21) }
-
 fn is_integral(c: u32) -> bool { is_between(c, 0x222B, 0x2233) || is_between(c, 0x2A0C, 0x2A1C) }
 
 /// The first character of a text, or 0.

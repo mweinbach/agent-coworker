@@ -99,7 +99,7 @@ priv fn cached_copies(home: harness.Home) -> u64 needs { std.sys.Fs } {
 }
 
 @inline
-priv fn with_fake_git(check: |harness.Home, std.sys.EnvMap, std.sync.Mutex<FakeGit>| -> Result<(),protocol.Fault>) -> Result<(),protocol.Fault>
+priv fn with_fake_git(check: (harness.Home, std.sys.EnvMap, std.sync.Mutex<FakeGit>) -> Result<(),protocol.Fault>) -> Result<(),protocol.Fault>
     needs { GitIo, std.sys.Env } {
     let .Ok(tmp) = try std.r#test.TempDir.with_prefix("ext-github") else { return .Err(harness.busy()) }
     defer std.r#test.TempDir.close_quiet(move tmp)

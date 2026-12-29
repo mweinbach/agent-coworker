@@ -94,7 +94,7 @@ priv fn slides_waiting(d: Slides, mut v: ui.View<Msg>, p: Paint) {
 enum SecretDo { Type(str), Back(bool), Enter, Paste }
 
 /// The library's fields show what is typed, so the password has one of its own.
-fn hidden_field(word: str, mut v: ui.View<Msg>, p: Paint, send: |move SecretDo| -> Msg) {
+fn hidden_field(word: str, mut v: ui.View<Msg>, p: Paint, send: (move SecretDo) -> Msg) {
     let frame = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(p.edge_strong), border_w: 1.0, clip_children: true })
     v.row("password",ui.Box { h: .Fixed { pt: 34.0 }, style: frame, align: .Center, gap: 1.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         let dots = ""
@@ -131,7 +131,7 @@ priv fn tool_rule(mut v: ui.View<Msg>, p: Paint, key: str) {
 
 /// A word that opens a menu.
 @inline
-fn tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, words: str, ready: bool, items: || -> Vec<MenuItem>) {
+fn tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, words: str, ready: bool, items: () -> Vec<MenuItem>) {
     if !ready {
         v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: TOOL }, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v => caption(mut v,"word",words,off_ink(p),13.0,1,false) }
         return
@@ -152,7 +152,7 @@ fn tool_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on
 
 /// The same, where `extra` adds to the button itself, as [[opens_popup]] has to.
 @inline
-priv fn tool_glyph_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg, extra: |mut ui.View<Msg>| -> ()) {
+priv fn tool_glyph_with(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg, extra: (mut ui.View<Msg>) -> ()) {
     let style = v.style(ui.Style {
         bg: .Some(if on { p.select } else { p.ground }), hover_bg: .Some(if on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 7.0,
         font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
@@ -181,7 +181,7 @@ priv fn tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on:
 
 /// A square tool that opens a popup.
 @inline
-fn tool_opens(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, ready: bool, make: |ui.Rect| -> Popup) {
+fn tool_opens(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, ready: bool, make: ui.Rect -> Popup) {
     if !ready { tool_off(mut v,p,key,name); return }
     tool_glyph_with(mut v,p,key,name,label,s.popup.key == key,.Popup(.Close)) { mut v => opens_popup(mut v) { at => make(at) } }
 }
@@ -306,7 +306,7 @@ priv fn slides_notices(d: Slides, mut v: ui.View<Msg>, p: Paint, narrow: bool) {
 }
 
 @inline
-priv fn slides_question(mut v: ui.View<Msg>, p: Paint, narrow: bool, key: str, words: str, controls: |mut ui.View<Msg>| -> ()) {
+priv fn slides_question(mut v: ui.View<Msg>, p: Paint, narrow: bool, key: str, words: str, controls: (mut ui.View<Msg>) -> ()) {
     v.col(key,ui.Box { style: fill(mut v,p.soft) }) { mut v =>
         let on = p.on(p.soft)
         if narrow { v.col("words",ui.Box { pad: ui.Insets { left: 14.0, top: 9.0, right: 14.0 } }) { mut v => paragraph(mut v,"text",words,on.text,13.0) } }
@@ -393,7 +393,7 @@ priv fn thumb_event(d: Slides, i: u64, move e: ui.InputEvent, row: f32) -> ui.Re
 
 /// Puts something at a place in a stack.
 @inline
-fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: (mut ui.View<Msg>) -> ()) {
     v.col(key,ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v => body(mut v) }
 }
 

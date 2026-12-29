@@ -122,7 +122,7 @@ fn read_panes(x: office_files.Xml, id: office_files.NodeId, mut view: Element) {
         let e = Element.new("selection")
         if number < 3 { e.set("pane", PANES[number].clone()) }
         e.set("activeCell", cell.name())
-        e.set("sqref", if has_cell && areas.len() <= 1000 { area_list(areas) } else { cell.name() })
+        e.set("sqref", if has_cell && areas.len() <= 1000 { sheet_model.area_list(areas) } else { cell.name() })
         view.push(e)
     }
 }

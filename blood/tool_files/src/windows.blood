@@ -54,7 +54,7 @@ fn windows_replace(stage: str, path: str) needs { FileSys } fails { tool_core.Er
 }
 
 /// Virus scanners and the search index open new files for a moment. Tries for about half a second.
-priv fn when_free(attempt: || -> u32) -> u32 needs { FileSys } {
+priv fn when_free(attempt: () -> u32) -> u32 needs { FileSys } {
     let gle = attempt()
     if !(std.os.target() is .Windows) { return gle }
     let wait: u32 = 10

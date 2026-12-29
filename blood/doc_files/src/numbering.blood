@@ -138,8 +138,6 @@ pub fn Numbering.level_for_style(n: Numbering, num_id: i64, style: str) -> Optio
     .None
 }
 
-pub fn Numbering.has(n: Numbering, num_id: i64) -> bool { n.lists.contains(num_id) }
-
 @derive(Copy, Eq, Ord)
 struct Started { list: i64, level: u64 }
 

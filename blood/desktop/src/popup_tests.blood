@@ -167,3 +167,28 @@ test "buttons with only an icon open their menus with a click, and a second clic
         }
     }
 }
+
+test "the model picker opens at the message box, also when a file or another column stands beside the chat" {
+    let trigger = in_window("shell").child("main").child("chat").child("composer").child("actions").child("model")
+    for (wide,side,tab) in [(1920.0f32,true,RailTab.File("/Example/Launch notes/plan.md")),(1920.0,false,.File("/Example/Launch notes/plan.md")),(1920.0,true,.Context),(1920.0,true,.Files)] {
+        for open in [true,false] {
+            let s = note_open()
+            s.side = side
+            s.chrome.tab = tab.clone()
+            s.files_open = open
+            let d = Desk { w: ui.Scene.open<Msg>(8192,wide,1000.0), host: ui.FakeShell {} }
+            d.w.prefer(.Instant)
+            let _ = d.w.step_with(s,mut d.host,ui.OutlineText {},draw)
+            let .Some(at) = d.w.rect_of(trigger) else { assert false; return }
+            d.w.input_with(mut s,.Down { x: at.x+at.w/2.0, y: at.y+at.h/2.0 },draw,on_scene)
+            assert s.popup.key == "composer-model"
+            d.w.invalidate()
+            let _ = d.w.step_with(s,mut d.host,ui.OutlineText {},draw)
+            let .Some(card) = d.w.rect_of(in_window("shell").child("main").child("chat").child("composer")) else { assert false; return }
+            let .Some(panel) = d.w.rect_of(in_window("popup").child("place").child("panel")) else { assert false; return }
+            let off = panel.x+panel.w-card.x-card.w
+            assert off > -1.0 && off < 1.0
+            assert panel.y+panel.h <= card.y
+        }
+    }
+}

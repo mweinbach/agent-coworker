@@ -1111,7 +1111,10 @@ fn send_interaction_server_response_impl(
             rt.interaction_errors.remove(iid);
         }
     }
-    state.emit_client_transcript_approval_response(thread_id, &id, item_id.as_deref(), &result);
+    // Only a question that waited for the person is an approval. `cowork/view/show` isn't one.
+    if let Some(item_id) = item_id.as_deref() {
+        state.emit_client_transcript_approval_response(thread_id, &id, Some(item_id), &result);
+    }
     state.send_ws(WsCommand::SendServerResponse {
         workspace_id,
         id,

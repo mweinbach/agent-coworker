@@ -145,7 +145,7 @@ fn inspect(ctx: tool_core.Context, page: str, width: u32, appearance: Option<str
     }
     let captures: Vec<(Option<str>, PreviewResponse)> = []
     for t in targets {
-        let res = run_one_preview(page, width, t.clone(), click.clone())
+        let res = run_one_preview(page, width, t, click)
         alive()?
         match res {
             .Ok(r) => captures.push((t.clone(), r))

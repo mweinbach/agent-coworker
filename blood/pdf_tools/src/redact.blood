@@ -285,7 +285,7 @@ fn Book.sweep_value(mut d: Book, slot: u64, kind: str, mut c: Cleanup, mut touch
     if text.starts_with("D:") || !c.judge.knows(text)? { return }
     let clean = c.judge.cleaned(text)?
     c.strings += 1
-    c.note(kind, clean.clone())
+    c.note(kind, clean)
     d.objects[slot].bytes = pdf_string(clean)
     touched.push(holder)
 }

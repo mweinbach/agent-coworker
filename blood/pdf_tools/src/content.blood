@@ -337,12 +337,13 @@ fn Book.stamp(mut d: Book, a: std.json.Value, op: str) -> std.json.Value needs {
     let total_text: u64 = 0
     for i in pages {
         tool_core.check_cancelled()?
-        let expanded = if stamp {
+        let filled = if stamp {
             text.replace("{page}", "${i + 1}").replace("{pages}", "${d.pages.len()}").replace("{file}", file_name)
-        } else { text.clone() }
-        if expanded.len() > 32768 { fail tool_core.error(TOO_BIG) }
-        let lines = expanded.split("\n")
-        total_text += expanded.len() + lines.len() * 100
+        } else { "" }
+        let length = if stamp { filled.len() } else { text.len() }
+        if length > 32768 { fail tool_core.error(TOO_BIG) }
+        let lines = if stamp { filled.split("\n") } else { text.split("\n") }
+        total_text += length + lines.len() * 100
         if total_text > MAX_TEXT { fail tool_core.error(TOO_BIG) }
         let max_chars: u64 = 0
         for idx in 0..lines.len() { max_chars = std.num.max(max_chars, lines[idx].char_count()) }

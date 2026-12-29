@@ -16,6 +16,9 @@ use cowork_tools::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+// bwrap re-executes the current binary as `__sandbox-exec --linux-seccomp`; dispatch it pre-libtest.
+cowork_sandbox::install_sandbox_exec_test_hook!();
+
 struct RecordingApprover {
     approve: bool,
     requests: Mutex<Vec<ApprovalDecisionRequest>>,

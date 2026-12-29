@@ -66,13 +66,9 @@ pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
             if n == 0 { return true }
             let seen_a: Set<str> = Set.new<str>()
             let seen_b: Set<str> = Set.new<str>()
-            let unique = true
-            for i in 0..n {
-                if !seen_a.insert(keys[i].clone()) || !seen_b.insert(others[i].clone()) {
-                    unique = false
-                    break
-                }
-            }
+            let unique = for i in 0..n {
+                if !seen_a.insert(keys[i].clone()) || !seen_b.insert(others[i].clone()) { break false }
+            } else { true }
             if unique {
                 for i in 0..n {
                     let .Some(y) = b.get_view(keys[i]) else { return false }
@@ -84,14 +80,12 @@ pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
             let used: Vec<bool> = Vec.with_capacity<bool>(n)
             for _i in 0..n { used.push(false) }
             for i in 0..n {
-                let matched = false
-                for j in 0..n {
+                let matched = for j in 0..n {
                     if !used[j] && others[j] == keys[i] && same(values[i], other_values[j]) {
                         used[j] = true
-                        matched = true
-                        break
+                        break true
                     }
-                }
+                } else { false }
                 if !matched { return false }
             }
             true

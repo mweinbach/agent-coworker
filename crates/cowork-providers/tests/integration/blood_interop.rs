@@ -325,8 +325,14 @@ fn tools() -> Value {
     .iter()
     .map(|tools| {
         let accepted = |p| {
-            let kept = sanitize_tools_for_provider(p, &definitions(tools));
-            Value::Array(kept.into_iter().map(|t| t.parameters).collect())
+            let definitions = definitions(tools);
+            let kept = sanitize_tools_for_provider(p, &definitions);
+            Value::Array(
+                kept.into_owned()
+                    .into_iter()
+                    .map(|t| t.parameters)
+                    .collect(),
+            )
         };
         json!({"tools": tools, "together": accepted(ProviderName::Together), "fireworks": accepted(ProviderName::Fireworks)})
     })

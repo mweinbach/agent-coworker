@@ -4,6 +4,7 @@ pub mod schema_sanitizer;
 pub mod sse_decoder;
 pub mod think_tags;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -767,7 +768,7 @@ impl ProviderTransport for ChatCompletionsTransport {
         let api_key = self.resolve_api_key(request.api_key.as_deref(), allow_ambient_env)?;
         let endpoint = self.resolve_endpoint(request.base_url.as_deref());
         let sanitized_tools = if request_disables_all_tools(&request.provider_options) {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         } else {
             sanitize_tools_for_provider(self.provider, &request.tools)
         };

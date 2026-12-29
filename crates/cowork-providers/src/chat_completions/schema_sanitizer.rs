@@ -1,9 +1,12 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::LazyLock;
 
 use cowork_config::ProviderName;
 use cowork_config::sync::RwLock;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::transport::ToolDefinition;
 
@@ -12,7 +15,7 @@ pub const FIREWORKS_TOTAL_TOOL_SCHEMA_MAX_BYTES: usize = 12288;
 
 const NORMALIZED_SCHEMA_CACHE_MAX_ENTRIES: usize = 512;
 
-static NORMALIZED_SCHEMA_CACHE: LazyLock<RwLock<HashMap<String, Value>>> =
+static NORMALIZED_SCHEMA_CACHE: LazyLock<RwLock<HashMap<[u8; 32], Value>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 fn collapse_tuple_items(items: Vec<Value>) -> Option<Value> {
@@ -29,10 +32,58 @@ fn collapse_tuple_items(items: Vec<Value>) -> Option<Value> {
     Some(json!({ "anyOf": items }))
 }
 
+/// True when Draft-07 / 2020-12 constructs would make
+/// [`normalize_tool_json_schema_uncached`] emit a different tree.
+fn schema_needs_normalization(schema: &Value) -> bool {
+    match schema {
+        Value::Array(arr) => arr.iter().any(schema_needs_normalization),
+        Value::Object(obj) => {
+            if obj
+                .keys()
+                .any(|k| matches!(k.as_str(), "$schema" | "additionalItems" | "prefixItems"))
+            {
+                return true;
+            }
+            obj.iter().any(|(k, v)| {
+                if k == "items" {
+                    matches!(v, Value::Array(_) | Value::Bool(_)) || schema_needs_normalization(v)
+                } else {
+                    schema_needs_normalization(v)
+                }
+            })
+        }
+        _ => false,
+    }
+}
+
+/// SHA-256 of compact JSON, streamed into the hasher so the cache never stores or
+/// SipHashes a full schema string on every provider step.
+fn schema_cache_key(schema: &Value) -> Option<[u8; 32]> {
+    struct Sha256Writer(Sha256);
+
+    impl Write for Sha256Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut w = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut w, schema).ok()?;
+    Some(w.0.finalize().into())
+}
+
 /// Normalizes Draft-07 / Draft 2020-12 JSON Schema constructs (`$schema`, `prefixItems`, tuple
 /// `items`, `additionalItems`) into broadly compatible OpenAI tool schema syntax.
 pub fn normalize_tool_json_schema(schema: &Value) -> Value {
-    let Ok(cache_key) = serde_json::to_string(schema) else {
+    if !schema_needs_normalization(schema) {
+        return schema.clone();
+    }
+    let Some(cache_key) = schema_cache_key(schema) else {
         return normalize_tool_json_schema_uncached(schema);
     };
     if let Some(cached) = NORMALIZED_SCHEMA_CACHE.read().get(&cache_key) {
@@ -42,7 +93,7 @@ pub fn normalize_tool_json_schema(schema: &Value) -> Value {
     let mut cache = NORMALIZED_SCHEMA_CACHE.write();
     if cache.len() >= NORMALIZED_SCHEMA_CACHE_MAX_ENTRIES
         && !cache.contains_key(&cache_key)
-        && let Some(evict_key) = cache.keys().next().cloned()
+        && let Some(evict_key) = cache.keys().next().copied()
     {
         cache.remove(&evict_key);
     }
@@ -230,26 +281,50 @@ fn build_relaxed_object_schema() -> Value {
 }
 
 fn json_byte_len(val: &Value) -> usize {
-    serde_json::to_string(val)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX)
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    if serde_json::to_writer(&mut counter, val).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
 }
 
 /// Sanitizes tool definitions according to provider-specific schema constraints (`4KB` per tool and
 /// `12KB` total UTF-8 JSON bytes for `fireworks` and `firepass`).
-pub fn sanitize_tools_for_provider(
+///
+/// Compatible OpenAI-style schemas are returned by reference so a typical step does not clone
+/// every tool name, description, and parameter tree before the request body is built.
+pub fn sanitize_tools_for_provider<'a>(
     provider: ProviderName,
-    tools: &[ToolDefinition],
-) -> Vec<ToolDefinition> {
+    tools: &'a [ToolDefinition],
+) -> Cow<'a, [ToolDefinition]> {
     if !matches!(provider, ProviderName::Fireworks | ProviderName::Firepass) {
-        return tools
+        if !tools
             .iter()
-            .map(|t| ToolDefinition {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                parameters: normalize_tool_json_schema(&t.parameters),
-            })
-            .collect();
+            .any(|t| schema_needs_normalization(&t.parameters))
+        {
+            return Cow::Borrowed(tools);
+        }
+        return Cow::Owned(
+            tools
+                .iter()
+                .map(|t| ToolDefinition {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    parameters: normalize_tool_json_schema(&t.parameters),
+                })
+                .collect(),
+        );
     }
 
     let relaxed = build_relaxed_object_schema();
@@ -292,5 +367,162 @@ pub fn sanitize_tools_for_provider(
         });
     }
 
-    out
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::time::Instant;
+
+    use serde_json::json;
+
+    use super::{
+        json_byte_len, normalize_tool_json_schema, normalize_tool_json_schema_uncached,
+        sanitize_tools_for_provider, schema_cache_key, schema_needs_normalization,
+    };
+    use crate::transport::ToolDefinition;
+    use cowork_config::ProviderName;
+
+    fn builtin_like_schema() -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "filePath": { "type": "string", "description": "Path to read" },
+                "offset": { "type": "integer", "minimum": 1 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 20000 },
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string" },
+                        "nullable": { "type": ["string", "null"] }
+                    }
+                }
+            },
+            "required": ["filePath"],
+            "additionalProperties": false
+        })
+    }
+
+    fn tuple_schema(marker: &str) -> serde_json::Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "array",
+            "prefixItems": [
+                { "type": "string", "description": marker },
+                { "type": "number" }
+            ]
+        })
+    }
+
+    #[test]
+    fn identity_schemas_skip_rewrite_and_match_uncached() {
+        let schema = builtin_like_schema();
+        assert!(!schema_needs_normalization(&schema));
+        let normalized = normalize_tool_json_schema(&schema);
+        assert_eq!(normalized, schema);
+        assert_eq!(normalized, normalize_tool_json_schema_uncached(&schema));
+    }
+
+    #[test]
+    fn tuple_schemas_are_rewritten_and_cached_by_hash() {
+        let schema = tuple_schema("pair");
+        assert!(schema_needs_normalization(&schema));
+        let first = normalize_tool_json_schema(&schema);
+        assert!(first.get("$schema").is_none());
+        assert!(first.get("prefixItems").is_none());
+        assert_eq!(first["items"]["anyOf"].as_array().unwrap().len(), 2);
+        assert_eq!(first["maxItems"], json!(2));
+
+        let clone = schema.clone();
+        let second = normalize_tool_json_schema(&clone);
+        assert_eq!(first, second);
+        assert_eq!(
+            schema_cache_key(&schema).unwrap(),
+            schema_cache_key(&clone).unwrap()
+        );
+    }
+
+    #[test]
+    fn compatible_tools_are_returned_by_reference() {
+        let tools = vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: builtin_like_schema(),
+        }];
+        match sanitize_tools_for_provider(ProviderName::Openai, &tools) {
+            Cow::Borrowed(borrowed) => assert_eq!(borrowed, tools.as_slice()),
+            Cow::Owned(_) => {
+                panic!("already-normalized OpenAI-compatible tools must not be cloned")
+            }
+        }
+        assert!(
+            matches!(
+                sanitize_tools_for_provider(ProviderName::Fireworks, &tools),
+                Cow::Owned(_)
+            ),
+            "Fireworks still owns a sanitized copy"
+        );
+    }
+
+    #[test]
+    fn json_byte_len_matches_serialized_len() {
+        let schema = builtin_like_schema();
+        assert_eq!(
+            json_byte_len(&schema),
+            serde_json::to_string(&schema).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn identity_skip_and_borrow_beat_string_keys_and_clones() {
+        let mut identity = builtin_like_schema();
+        identity["properties"]["filePath"]["description"] = json!("x".repeat(2048));
+
+        let start = Instant::now();
+        for _ in 0..2_000 {
+            let _ = serde_json::to_string(&identity).unwrap();
+        }
+        let string_key_elapsed = start.elapsed();
+
+        let start = Instant::now();
+        for _ in 0..2_000 {
+            assert!(!schema_needs_normalization(&identity));
+        }
+        let identity_check_elapsed = start.elapsed();
+
+        let tools: Vec<ToolDefinition> = (0..40)
+            .map(|i| ToolDefinition {
+                name: format!("tool_{i}"),
+                description: "d".repeat(120),
+                parameters: identity.clone(),
+            })
+            .collect();
+
+        let start = Instant::now();
+        for _ in 0..500 {
+            let borrowed = sanitize_tools_for_provider(ProviderName::Openai, &tools);
+            assert!(matches!(borrowed, Cow::Borrowed(_)));
+        }
+        let borrow_elapsed = start.elapsed();
+
+        let start = Instant::now();
+        for _ in 0..500 {
+            let _owned: Vec<ToolDefinition> = tools.to_vec();
+        }
+        let clone_elapsed = start.elapsed();
+
+        eprintln!(
+            "schema sanitize: 2000 identity checks {:?}; 2000 string keys {:?}; 500 borrowed catalogs {:?}; 500 cloned catalogs {:?}",
+            identity_check_elapsed, string_key_elapsed, borrow_elapsed, clone_elapsed
+        );
+        assert!(
+            identity_check_elapsed < string_key_elapsed,
+            "walking compatible schemas ({identity_check_elapsed:?}) should beat serializing them as HashMap keys ({string_key_elapsed:?})"
+        );
+        assert!(
+            borrow_elapsed < clone_elapsed,
+            "returning compatible tools by reference ({borrow_elapsed:?}) should beat cloning the catalog ({clone_elapsed:?})"
+        );
+    }
 }

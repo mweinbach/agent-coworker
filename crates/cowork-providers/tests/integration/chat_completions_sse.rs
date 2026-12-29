@@ -388,7 +388,7 @@ fn sanitizes_fireworks_and_firepass_tool_schemas_within_size_caps() {
 
         // Every individual tool schema is <= 4096 bytes and cumulative fits <= 12288 bytes
         let mut total_bytes = 0usize;
-        for tool in &sanitized {
+        for tool in sanitized.iter() {
             let b = serde_json::to_string(&tool.parameters).unwrap().len();
             assert!(
                 b <= FIREWORKS_TOOL_SCHEMA_MAX_BYTES,

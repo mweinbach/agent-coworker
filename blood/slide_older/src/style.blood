@@ -415,15 +415,13 @@ const ALIGNS: [str; 7] = ["l", "ctr", "r", "just", "dist", "thaiDist", "justLow"
 const FONT_ALIGNS: [str; 4] = ["base", "t", "ctr", "b"]
 const TAB_ALIGNS: [str; 4] = ["l", "ctr", "r", "dec"]
 
-fn within(v: i64, low: i64, high: i64) -> i64 { std.num.clamp(v, low, high) }
-
 /// The attributes of an `a:pPr` element.
 fn para_attributes(level: u64, set: Para, all: Para) -> str {
     let out = ""
     if set.left.is_some() || set.indent.is_some() {
         let left = (all.left ?? 0).to_i32()
         let hang = (all.indent ?? 0).to_i32() - left
-        out.push(" marL=\"${within(emu(left), 0, 51206400)}\" indent=\"${within(emu(hang), -51206400, 51206400)}\"")
+        out.push(" marL=\"${std.num.clamp(emu(left), 0, 51206400)}\" indent=\"${std.num.clamp(emu(hang), -51206400, 51206400)}\"")
     }
     if level > 0 { out.push(" lvl=\"$level\"") }
     if set.align is .Some(align) { out.push(" algn=\"${ALIGNS[if align < 7 { align.to_u64() } else { 0 }]}\"") }

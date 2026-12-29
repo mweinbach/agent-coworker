@@ -146,7 +146,7 @@ fn cell_chains(own: Vec<u64>, template: Template, uses: Uses, row: u64, column: 
 fn border_xml(tag: str, raw: str) -> str {
     let words: Vec<str> = []
     for piece in raw.split(" ") { if !piece.is_empty() { words.push(piece.clone()) } }
-    if words.is_empty() || words[0] == "none" || words.contains("hidden") || words.contains("none") { return "" }
+    if words.is_empty() || words.contains("hidden") || words.contains("none") { return "" }
     let (width, color, style) = (9525i64, BLACK, "solid")
     for piece in words {
         if odf.color(piece) is .Some(found) { color = found } else if odf.emu(piece) is .Some(length) { width = std.num.clamp(length, 0, 20116800) } else { style = piece.clone() }

@@ -7,8 +7,6 @@ namespace slide_edit
 
 const LEFT_OUT: str = "left out, PowerPoint makes it when it opens the file"
 
-const DRAWING_LINK: str = "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing"
-
 /// The part with the data of the diagram in a frame. None for other shapes.
 fn Editor.diagram_of(mut ed: Editor, spot: Spot) -> Option<str> { slide_files.diagram_data(ed.deck.package, spot.part, at(ed.deck.package.trees[spot.tree], spot.node)) }
 
@@ -223,12 +221,9 @@ fn Editor.replace_in_diagrams(mut ed: Editor, part: str, find: str, with: str, c
     let tree = ed.tree_at(part)?
     if tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "relIds").is_empty() { return 0 }
     let count: u64 = 0
-    let done: std.BTreeSet<str> = std.BTreeSet.new()
     for own in list_shapes(ed.deck.package.trees[tree]) {
         let spot = Spot { part: part.clone(), tree, node: own.node, id: own.id.clone() }
         let .Some(shared) = ed.diagram_of(spot) else { continue }
-        // Diagrams of a slide that share their data are one text until one of them is changed alone.
-        if done.contains(shared) { continue }
         let nodes = ed.nodes_of(shared) catch { office_files.Error { .. } => continue }
         let inner = ed.tree_at(shared)?
         let has = false
@@ -238,7 +233,6 @@ fn Editor.replace_in_diagrams(mut ed: Editor, part: str, find: str, with: str, c
         let own_tree = ed.edited(data)?
         for node in ed.nodes_of(data)? { for p in node_lines(ed.deck.package.trees[own_tree], node.point) { count += replace_in(mut ed.deck.package.trees[own_tree], p, find, with, case)? } }
         let _ = ed.redraw_diagram(spot, data, nodes)?
-        done.insert(data)
     }
     count
 }

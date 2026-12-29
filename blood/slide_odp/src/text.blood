@@ -33,8 +33,6 @@ struct Written {
     xml: str = ""
     count: u64 = 0
     has_text: bool = false
-    /// Whether an equation is in it, which older programs have to get as text.
-    has_math: bool = false
 }
 
 /// A paragraph that is being written.

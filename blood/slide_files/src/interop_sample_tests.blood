@@ -78,7 +78,7 @@ test "text settings on every level are the same as in Rust" {
         let root = chain.slide_root(deck)
         let shapes: Vec<str> = []
         let ids = ShapeIds.new()
-        let .Some(tree) = shape_tree(root) else { return }
+        let .Some(tree) = shape_tree(root) else { assert false; return }
         for shape in tree.all("sp") {
             let id = ids.next(own_id(shape))
             let .Some(look) = ShapeLook.read(r, mut notes, shape, Surroundings { space: Space.root() }) else { continue }
@@ -205,7 +205,7 @@ test "shapes are the same as in Rust" {
         compare_text(mut wrong, "boxes", joined(found.boxes), field(wanted, "boxes"), 0.002)
         compare_text(mut wrong, "shadows", joined(found.shadows), field(wanted, "shadows"), 0.002)
         let ids = ShapeIds.new()
-        let .Some(tree) = shape_tree(chain.slide_root(deck)) else { return }
+        let .Some(tree) = shape_tree(chain.slide_root(deck)) else { assert false; return }
         for shape in tree.all("sp") {
             let id = ids.next(own_id(shape))
             let .Some(properties) = shape.child("spPr") else { continue }
@@ -232,7 +232,7 @@ test "tables are the same as in Rust" {
         let r = Reading.of(deck, chain)
         let notes = Remarks.new()
         let wrong: Vec<str> = []
-        let .Some(tree) = shape_tree(chain.slide_root(deck)) else { return }
+        let .Some(tree) = shape_tree(chain.slide_root(deck)) else { assert false; return }
         let index: u64 = 0
         for frame in tree.all("graphicFrame") {
             let own = item(wanted, index)
@@ -301,7 +301,7 @@ test "the data of charts is the same as in Rust" {
         let chain = deck.chain("ppt/slides/charts.xml")?
         let r = Reading.of(deck, chain)
         let wrong: Vec<str> = []
-        let .Object { keys: names, .. } = wanted else { return }
+        let .Object { keys: names, .. } = wanted else { assert false; return }
         for i in 0..names.len() {
             let name = names[i]
             let own = field(wanted, name)

@@ -50,7 +50,7 @@ fn plain_address(raw: str) -> str {
     let out: Vec<u8> = []
     let at: u64 = 0
     while at < b.len {
-        if b[at] == '%' && at + 2 < b.len + 0 && at + 3 <= b.len {
+        if b[at] == '%' && at + 3 <= b.len {
             let (high, low) = (hex_digit(b[at + 1]), hex_digit(b[at + 2]))
             if high < 16 && low < 16 {
                 out.push(high * 16 + low)

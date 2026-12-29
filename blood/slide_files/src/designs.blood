@@ -138,7 +138,6 @@ fn plain_ornament(kind: str, place: Box, color: str) -> str {
 fn Design.ornament(d: Design) -> str {
     match d.motif {
         .Strip => plain_ornament("rect", Box.at(0.0, 0.0, 20.0, DESIGN_HEIGHT), d.motif_color)
-        // The circle stays inside the page, so that nothing sticks out of a picture of the slide.
         .Circle => plain_ornament("ellipse", Box.at(DESIGN_WIDTH - 330.0, DESIGN_HEIGHT - 300.0, 420.0, 420.0), "${d.motif_color}/55")
         .Rule => plain_ornament("rect", Box.at(79.0, 72.0, 96.0, 6.0), d.motif_color)
     }

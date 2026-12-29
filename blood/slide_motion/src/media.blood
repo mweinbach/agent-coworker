@@ -336,11 +336,11 @@ pub fn MediaWish.write_shape(w: MediaWish, mut tree: office_files.Xml, shape: of
     // The format fixes the order: trim, fade, then bookmarks.
     if !w.trim.is_empty() {
         let e = tree.ensure_after(form, "$prefix:trim", [])
-        set_ends(mut tree, form, e, "st", "end", w.trim)
+        set_ends(mut tree, e, "st", "end", w.trim)
     }
     if !w.fade.is_empty() {
         let e = tree.ensure_after(form, "$prefix:fade", ["trim"])
-        set_ends(mut tree, form, e, "in", "out", w.fade)
+        set_ends(mut tree, e, "in", "out", w.fade)
     }
     let .Some(bookmarks) = w.bookmarks else { return }
     tree.remove_all(form, ["bmkLst"])
@@ -355,7 +355,7 @@ pub fn MediaWish.write_shape(w: MediaWish, mut tree: office_files.Xml, shape: of
     tree.insert_after_tags(form, list, ["trim", "fade"])
 }
 
-fn set_ends(mut tree: office_files.Xml, form: office_files.NodeId, e: office_files.NodeId, first: str, last: str, to: NewEnds) {
+fn set_ends(mut tree: office_files.Xml, e: office_files.NodeId, first: str, last: str, to: NewEnds) {
     set_end(mut tree, e, first, to.start)
     set_end(mut tree, e, last, to.end)
     if tree.attrs(e).is_empty() { tree.detach(e) }

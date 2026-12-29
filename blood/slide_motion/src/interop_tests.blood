@@ -404,11 +404,6 @@ fn Stand.motion(mut s: Stand, tail: str) -> Option<Motion> {
     .Some(Motion.of(s.deck, chain))
 }
 
-fn Stand.told(mut s: Stand, tail: str, name: str) -> std.json.Value {
-    let .Some(motion) = s.motion(tail) else { return .Null }
-    field(motion.json(), name)
-}
-
 /// What comes after the content of a slide.
 fn tail_of(tree: office_files.Xml) -> str fails { office_files.Error } {
     let source = tree.write()?

@@ -105,7 +105,6 @@ test "custom outlines that make no sense do no harm" {
     let made = custom_shape(root_of(tree), 10.0, 10.0)
     assert made.outlines.len() == 1
     for p in points_in(made.outlines[0].path) { assert drawing.is_finite(p.x) && std.f64.abs(p.y) <= 1000000.0 }
-    // The last point is the pen again, as a closed figure has none.
     let scope = Scope.new(10.0, 20.0)
     assert scope.formula("*/ 6 7 0") == 0.0 && scope.formula("") == 0.0 && scope.formula("pin 1 0 5") == 1.0 && scope.formula("nope 1 2 3") == 0.0
     assert scope.formula("?: 0 1 2") == 2.0 && scope.formula("*/ ss 2 1") == 20.0 && scope.get("wd7") == 0.0 && scope.get("inf") == 0.0

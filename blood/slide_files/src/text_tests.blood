@@ -34,7 +34,7 @@ test "the slide number shows where a field asks for it" {
     let chain = deck.chain("ppt/slides/slide1.xml")?
     let r = Reading.of(deck, chain)
     let notes = Remarks.new()
-    let .Some(paragraph) = chain.slide_root(deck).find("p") else { return }
+    let .Some(paragraph) = chain.slide_root(deck).find("p") else { assert false; return }
     let texts: Vec<str> = []
     for number in [Option<u64>.Some(12), Option<u64>.None] {
         let text = ""
@@ -84,7 +84,7 @@ test "a shape keeps a point where it is when it moves" {
 test "a shape out of its group stays where it was" {
     let group = xml_of("<a:xfrm rot=\"1800000\"><a:off x=\"1270000\" y=\"1270000\"/><a:ext cx=\"2540000\" cy=\"1270000\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"5080000\" cy=\"2540000\"/></a:xfrm>")?
     let shape = xml_of("<a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"5080000\" cy=\"2540000\"/></a:xfrm>")?
-    let (.Some(outer), .Some(inner)) = (read_xfrm(root_of(group)), read_xfrm(root_of(shape))) else { return }
+    let (.Some(outer), .Some(inner)) = (read_xfrm(root_of(group)), read_xfrm(root_of(shape))) else { assert false; return }
     assert outer.release(inner) == outer.placed
 }
 
@@ -97,7 +97,7 @@ test "an edit opens and changes one slide of a large deck" {
     // The slide, its layout, its master and its theme.
     assert deck.package.trees.len() == trees + 4
     let before = deck.version()
-    let .Some(names) = chain.slide_root(deck).find("cNvPr") else { return }
+    let .Some(names) = chain.slide_root(deck).find("cNvPr") else { assert false; return }
     let node = names.id
     deck.package.trees[chain.slide.tree].set_attr(node, "name", "New")
     assert deck.package.changed_parts(before) == .Some([part.clone()])
@@ -137,8 +137,8 @@ test "a diagram shows the drawing that is stored with it" {
         let chain = deck.chain(part)?
         let r = Reading.of(deck, chain)
         let notes = Remarks.new()
-        let .Some(shape) = chain.slide_root(deck).find("graphicFrame") else { return }
-        let .Some(frame) = Frame.read(r, mut notes, shape, Space.root()) else { return }
+        let .Some(shape) = chain.slide_root(deck).find("graphicFrame") else { assert false; return }
+        let .Some(frame) = Frame.read(r, mut notes, shape, Space.root()) else { assert false; return }
         assert frame.placed.rect == drawing.Rect.new(0.0, 0.0, 10.0, 10.0)
         let drawn: Option<str> = if frame.content is .Diagram(own) { own.clone() } else { .Some("no diagram") }
         assert drawn == if has_drawing { .Some("ppt/diagrams/drawing1.xml") } else { .None }
@@ -205,8 +205,8 @@ test "an embedded object from PowerPoint 2007 shows the picture in its older dra
     let chain = deck.chain("ppt/slides/slide1.xml")?
     let r = Reading.of(deck, chain)
     let notes = Remarks.new()
-    let .Some(shape) = chain.slide_root(deck).find("graphicFrame") else { return }
-    let .Some(own) = Frame.read(r, mut notes, shape, Space.root()) else { return }
+    let .Some(shape) = chain.slide_root(deck).find("graphicFrame") else { assert false; return }
+    let .Some(own) = Frame.read(r, mut notes, shape, Space.root()) else { assert false; return }
     let shown = match own.content { .Object(.Some(.Picture(fill))) => fill.part.clone(), _ => "nothing" }
     assert shown == "ppt/media/image1.emf" && notes.all.is_empty()
 }

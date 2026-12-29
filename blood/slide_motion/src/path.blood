@@ -60,8 +60,6 @@ pub fn MotionPath.new(move legs: Vec<Leg>) -> MotionPath {
     MotionPath { legs: move legs, marks: move marks }
 }
 
-fn is_letter(b: u8) -> bool { std.text.is_ascii_alpha(b) }
-
 /// The words of a path: its letters and numbers.
 @derive(Copy)
 struct PathWords { text: view str, at: u64 = 0 }
@@ -73,7 +71,7 @@ fn PathWords.skip(mut w: PathWords) {
 /// The letter that comes next, or 0 when it is something else.
 fn PathWords.letter(mut w: PathWords) -> u8 {
     w.skip()
-    if w.at < w.text.len() && is_letter(w.text.byte(w.at)) { w.text.byte(w.at) } else { 0 }
+    if w.at < w.text.len() && std.text.is_ascii_alpha(w.text.byte(w.at)) { w.text.byte(w.at) } else { 0 }
 }
 
 fn PathWords.number(mut w: PathWords) -> Option<f64> {
@@ -84,7 +82,7 @@ fn PathWords.number(mut w: PathWords) -> Option<f64> {
         let b = w.text.byte(w.at)
         if b == ',' || std.text.is_ascii_space(b) { break }
         // An E inside a number such as 4.2E-6 is not the end of the path.
-        if is_letter(b) && !((b == 'e' || b == 'E') && (std.text.is_ascii_digit(before) || before == '.')) { break }
+        if std.text.is_ascii_alpha(b) && !((b == 'e' || b == 'E') && (std.text.is_ascii_digit(before) || before == '.')) { break }
         before = b
         w.at += 1
     }

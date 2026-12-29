@@ -1,8 +1,6 @@
 /// Goes through all that the packages below do with a file: convert, read, draw, change, save and open again.
 namespace presentations
 
-const OLD_FILES: str = "interop/slide_older/source"
-
 fn new_name(bytes: [u8]) -> str fails { Error } { if open(bytes, TODAY)?.deck.has_macros() { "new.pptm" } else { "new.pptx" } }
 
 /// What a file has that PowerPoint would repair, and the file it was made of has not. A copy of a slide has the faults of the first.

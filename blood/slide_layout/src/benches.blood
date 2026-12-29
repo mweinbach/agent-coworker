@@ -103,7 +103,7 @@ fn bench_picture_deck() -> slide_files.Deck fails { office_files.Error } {
             for v in [x * 255 / 4000, y * 255 / 3000, seed % 64, 255] { rgba.push(v.to_u8()) }
         }
     }
-    let png: Vec<u8> = drawing_raster.encode_png(drawing.Picture { width: 4000, height: 3000, rgba }) catch { drawing_raster.Error { .. } => [] }
+    let png: Vec<u8> = drawing_raster.encode_png(drawing.Picture { width: 4000, height: 3000, rgba }) catch { drawing_raster.Error { message } => fail office_files.Error { message } }
     let deck = bench_deck([bench_shape(10, bench_xfrm(10, 10, 600, 450), "<a:blipFill><a:blip r:embed=\"rId2\"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>", "<a:p/>")])?
     deck.package.add_part("ppt/media/image1.png", "image/png", png)?
     let _ = deck.package.relate("ppt/slides/slide1.xml", "image", .Part("ppt/media/image1.png"))?

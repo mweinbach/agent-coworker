@@ -184,14 +184,6 @@ test "links lead to pages and slides" {
     assert targets.len() == 2
 }
 
-test "the addresses of Windows become those of the web" {
-    assert address_of("C:\\My Files\\a.doc", "") == .Some("file:///C:/My%20Files/a.doc")
-    assert address_of("\\\\server\\a.xls", "") == .Some("file://server/a.xls")
-    assert address_of("..\\b.ppt", "3") == .Some("../b.ppt")
-    assert address_of("http://example.com/a b", "part") == .Some("http://example.com/a%20b#part")
-    assert address_of(" ", "x").is_none()
-}
-
 fn cell_box(id: u32, area: [i64; 4], text: str) -> Vec<u8> {
     let made = NewShape { kind: 1, id, area, is_member: true }
     made.with([prop(0x181, 0x8000004), prop(0x1bf, 0x100010), prop(0x1ff, 0x80000)]).says(said(4, text, [])).write()

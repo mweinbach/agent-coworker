@@ -5,7 +5,6 @@ const MEDIA_LINK: str = "http://schemas.microsoft.com/office/2007/relationships/
 const CHART_SPACE: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 /// Lines of an object that are shown when there is no picture of it.
 const MAX_OBJECT_LINES: u64 = 200
-/// Trees of objects are read one at a time, and never inside of each other.
 const PICTURE_LOCKS: str = "<a:picLocks noChangeAspect=\"1\"/>"
 
 /// What is in a frame, by kind.
@@ -191,7 +190,7 @@ fn Writer.missing_picture(mut w: Writer, mut s: Sheet, shape: Shape, inside: Con
     if words.is_empty() { .None } else { .Some(Shown { xml: words, box: place.seen() }) }
 }
 
-/// The first element of an object. Its file is one more of the trees until [[Writer.close_object]].
+/// The first element of an object. When read from a nested file, it is pushed onto `w.files.trees` until [[Writer.object]] truncates it.
 fn Writer.open_object(mut w: Writer, holder: odf.Node) -> Option<odf.Node> {
     if w.files.first(holder) is .Some(inside) {
         let name = w.files.name(inside)

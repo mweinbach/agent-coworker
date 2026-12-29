@@ -116,7 +116,7 @@ fn Writer.body_xml(mut w: Writer, own: odf.Attributes, box: Box) -> str {
     if turn != 0 { out.push(" rot=\"$turn\"") }
     let mode = said(own, "writing-mode")
     let way = match mode {
-        "tb-rl" | "tb" | "page" => if mode == "page" { "" } else { "eaVert" }
+        "tb-rl" | "tb" => "eaVert"
         "tb-rl90" => "vert"
         "bt-lr" => "vert270"
         "tb-lr" => "mongolianVert"
@@ -228,7 +228,7 @@ fn Writer.plain_shape(mut w: Writer, mut s: Sheet, shape: Shape) -> Option<Shown
             .Named(name) => preset_xml(name, [])
             .Xml(xml) => xml.clone()
         }
-        if kind == "rect" || kind == "caption" {
+        if kind == "rect" {
             let radius = length_of(shape.own, "corner-radius") ?? (w.files.emu(shape.node, "corner-radius") ?? 0)
             let short = std.num.min(width, height)
             geometry.xml = if radius > 0 && short > 0 { preset_xml("roundRect", [("adj", std.num.clamp(nearest(radius.to_f64() / short.to_f64() * 100000.0, 1e9), 0, 50000))]) } else { preset_xml("rect", []) }

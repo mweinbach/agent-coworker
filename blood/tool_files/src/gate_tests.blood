@@ -101,7 +101,10 @@ test "readRoots, child scope, scratchpad and quick chats have Rust's separate ru
         let good = config.join(scratchpad(chat), "one.txt")
         assert spill_path(chat, good)? == good && read_path(chat, good)? == good
         assert (try write_path(chat, good)).is_err()
-        assert (try write_path(chat, "ordinary")).is_err()
+        let out = config.join(chat.cwd, "output/chart.py")
+        assert write_path(chat, out)? == out
+        assert write_path(chat, "ordinary")? == config.join(chat.cwd, "ordinary")
+        assert (try write_path(chat, "${chat.cwd}/../two/out")).is_err()
         assert (try spill_path(chat, "${chat.cwd}/../two/$SCRATCH/file")).is_err()
     }
 }

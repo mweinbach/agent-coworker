@@ -693,6 +693,13 @@ async fn one_off_chat_scratchpad_spill_succeeds_while_blocking_direct_writes_and
         .expect("read tool must access spilled one-off scratchpad file");
     assert!(read_out.as_text().unwrap().contains("line-of-mcp-output"));
 
+    // Ordinary writes in the chat's own workspace (e.g. its `output/` folder) are allowed.
+    let output_script = chat_ws.join("output").join("generate_charts.py");
+    assert_eq!(
+        cowork_tools::assert_write_path_allowed(&output_script, &ctx).unwrap(),
+        output_script
+    );
+
     // Direct model-driven writes into the scratchpad or sibling chat stay blocked.
     assert!(
         cowork_tools::assert_write_path_allowed(&file_path, &ctx).is_err(),
@@ -707,6 +714,11 @@ async fn one_off_chat_scratchpad_spill_succeeds_while_blocking_direct_writes_and
             &ctx,
         )
         .is_err()
+    );
+    assert!(
+        cowork_tools::assert_write_path_allowed(&sibling_ws.join("output").join("x.txt"), &ctx)
+            .is_err(),
+        "write to a sibling one-off chat must remain denied"
     );
 
     // A workspace directly inside `cowork_home` (not `<cowork_home>/chats/<id>`) cannot spill.

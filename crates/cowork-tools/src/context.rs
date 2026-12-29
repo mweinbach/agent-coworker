@@ -1130,7 +1130,15 @@ fn assert_write_path_allowed_impl(
     }
     let in_one_off_scratchpad =
         allow_harness_scratchpad && is_in_current_one_off_chat_scratchpad(&resolved, ctx);
-    if is_within_ignore_ascii_case(&resolved, &ctx.cowork_home) && !in_one_off_scratchpad {
+    // A one-off chat's own workspace lives under `<cowork_home>/chats/<id>`; writes inside it
+    // (including `output/`) are ordinary workspace writes. Credentials, `.cowork` metadata
+    // (checked above), other state, and sibling chats remain blocked.
+    let in_one_off_workspace =
+        current_one_off_chat_workspace(ctx).is_some_and(|ws| is_within(&resolved, &ws));
+    if is_within_ignore_ascii_case(&resolved, &ctx.cowork_home)
+        && !in_one_off_scratchpad
+        && !in_one_off_workspace
+    {
         return Err(ToolError::PathDenied(format!(
             "Write access to protected Cowork state directory is blocked: {}",
             resolved.display()

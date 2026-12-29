@@ -40,11 +40,26 @@ fn State.side_width(s: State, w: f32) -> f32 {
     std.num.min(s.chrome.side_width,std.num.max(SIDE_MIN,w-CHAT_MIN-column))
 }
 
-/// The width of the right column while it is open. `left` is what the sidebar leaves.
+/// The width of the right column while it is open. `left` is what the sidebar leaves. It follows from the tabs that are
+/// open and not from the one that shows, so going from tab to tab leaves the chat where it is.
 fn State.rail_width(s: State, left: f32) -> f32 {
-    if s.chrome.tab is .File(_) { return std.num.clamp(if s.chrome.file_width > 0.0 { s.chrome.file_width } else { left*0.623 },FILE_MIN,std.num.max(FILE_MIN,left-CHAT_MIN-1.0)) }
-    let least = if s.chrome.tab is .Agent { .. } { std.num.max(HELPER_WIDTH,s.chrome.rail_width) } else { s.chrome.rail_width }
-    std.num.clamp(least,RAIL_MIN,std.num.max(RAIL_MIN,std.num.min(RAIL_MAX,left-CHAT_MIN-20.0)))
+    let room = left-CHAT_MIN-1.0
+    if s.rail_holds_file() {
+        let least = if s.chrome.tab is .File(_) { FILE_MIN } else { RAIL_MIN }
+        let want = std.num.max(FILE_MIN,if s.chrome.file_width > 0.0 { s.chrome.file_width } else { left*0.623 })
+        return std.num.clamp(want,least,std.num.max(least,room))
+    }
+    let helper = false
+    for tab in s.chrome.rail { if tab is .Agent { .. } { helper = true } }
+    let want = if helper { std.num.max(HELPER_WIDTH,s.chrome.rail_width) } else { s.chrome.rail_width }
+    std.num.clamp(want,RAIL_MIN,std.num.max(RAIL_MIN,std.num.min(RAIL_MAX,room-19.0)))
+}
+
+/// Whether files stand in the right column, which then has the width for them on every tab. A maximized one doesn't.
+priv fn State.rail_holds_file(s: State) -> bool {
+    if s.screen == .Preview || !s.flag("canvas") { return false }
+    for tab in s.chrome.rail { if tab is .File(_) { return true } }
+    false
 }
 
 /// Whether there is anything for the right column. The small windows only show a helper in it.
@@ -78,7 +93,7 @@ fn State.rail_action(mut s: State, move action: RailAction) {
     match move action {
         .Show(tab) => s.show_tab(tab)
         .Close(tab) => s.close_tab(tab)
-        .Width(w) => if s.chrome.tab is .File(_) { s.chrome.file_width = std.num.clamp(w,FILE_MIN,4000.0) } else { s.chrome.rail_width = std.num.clamp(w,RAIL_MIN,RAIL_MAX) }
+        .Width(w) => if s.rail_holds_file() { s.chrome.file_width = std.num.clamp(w,FILE_MIN,4000.0) } else { s.chrome.rail_width = std.num.clamp(w,RAIL_MIN,RAIL_MAX) }
         .Maximize => if s.open_path() != "" { s.screen = .Preview; s.files_open = false }
         .Restore => { s.screen = .Chat; s.files_open = s.flag("canvas") }
         .Over(on) => { s.chrome.rail_over = on; if on { s.drawer = false; s.show_tab_contents() } }

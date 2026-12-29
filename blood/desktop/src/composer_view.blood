@@ -35,7 +35,8 @@ fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, pane: f32, w
             let hint = s.composer_hint(first)
             v.row("hint",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => if hint != "" && own >= 440.0 { caption(mut v,"words",hint,ground.dim,13.0,0,true) } }
             let locked = s.running != "" || s.waiting || s.starting || s.loading || offline
-            let right = v.width()-(pane-own)/2.0
+            // The right edge of the card in the window. A file or another column can stand between it and the window's edge.
+            let right = s.frame(v.width()).side+(pane+own)/2.0
             // What is left of the row for the name of the model, beside the clip and the send button.
             let room = own-(if s.running != "" { 168.0 } else { 132.0 })-(if offline { 80.0 } else { 0.0 })
             if !s.efforts().is_empty() { room -= v.measure_text(effort_words(s.effort()).0,font(13.0,0))+16.0 }
@@ -198,7 +199,7 @@ priv fn State.draft_hint(s: State, landing: bool, short: bool) -> str {
     if landing { "Ask anything, @ for skills or / for commands" } else { "Reply, @ for skills or / for commands" }
 }
 
-/// What is left of the composer's right edge, for a pop-up that covers the height of the card.
+/// From the control to the composer's right edge, over the height of the card, for a pop-up that lines up with the card.
 priv fn over_card(at: ui.Rect, above: f32, right: f32) -> ui.Rect { ui.Rect.new(at.x,at.y-above,std.num.max(at.w,right-at.x),at.h+above+11.0) }
 
 priv fn trigger_style(mut v: ui.View<Msg>, p: Paint, open: bool, off: bool) -> ui.StyleId {

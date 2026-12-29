@@ -887,6 +887,7 @@ mod tests {
             referenced_plugins: Vec::new(),
             deferred_tool_search_enabled: false,
             code_mode_enabled: false,
+            runtime_summary: None,
             template_context,
         }
     }

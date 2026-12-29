@@ -140,6 +140,7 @@ fn plugin_without_plugin_md_or_readme_resolves_to_its_bundled_skills() {
         referenced_plugins: vec![expected],
         deferred_tool_search_enabled: false,
         code_mode_enabled: false,
+        runtime_summary: None,
         template_context: Default::default(),
     });
     assert!(prompt.contains(

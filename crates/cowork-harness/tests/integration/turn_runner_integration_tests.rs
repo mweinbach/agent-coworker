@@ -250,6 +250,7 @@ fn layered_system_prompt_assembles_agents_claude_workspace_map_skills_and_mentio
         referenced_plugins: mentions.referenced_plugins,
         deferred_tool_search_enabled: true,
         code_mode_enabled: false,
+        runtime_summary: None,
         template_context: Default::default(),
     });
 

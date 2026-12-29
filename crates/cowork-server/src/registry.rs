@@ -863,6 +863,7 @@ pub struct ServerRuntimeState {
     pub(crate) skill_watcher_seq: std::sync::atomic::AtomicU64,
     pub(crate) agent_controls: RwLock<HashMap<String, Arc<cowork_harness::AgentControl>>>,
     runtime_env_overlay: RwLock<HashMap<String, String>>,
+    runtime_summary: RwLock<Option<String>>,
     /// Managed runtime refused by [`Self::effective_tool_env`]'s integrity re-check; its
     /// entries stay stripped from every later tool env.
     runtime_refused_dir: RwLock<Option<PathBuf>>,
@@ -1070,6 +1071,7 @@ impl ServerRuntimeState {
             skill_watcher_seq: std::sync::atomic::AtomicU64::new(0),
             agent_controls: RwLock::new(HashMap::new()),
             runtime_env_overlay: RwLock::new(HashMap::new()),
+            runtime_summary: RwLock::new(None),
             runtime_refused_dir: RwLock::new(None),
             runtime_trusted_keys: RwLock::new(cowork_env::TrustedKeyRing::with_official_defaults()),
             runtime_lease: Mutex::new(None),
@@ -5385,6 +5387,12 @@ impl ServerRuntimeState {
         Ok(CreationPreflightResult { ready, checks })
     }
 
+    /// Returns a concise summary of the active bundled runtime's binaries and Python packages
+    /// for inclusion in the system prompt, or `None` when no verified runtime is active.
+    pub fn current_runtime_summary(&self) -> Option<String> {
+        self.runtime_summary.read().clone()
+    }
+
     /// The environment handed to tools: the host env plus the managed runtime's PATH/env
     /// overlay. The runtime tree is re-verified first (`prepareTurnToolEnv` parity), through
     /// the attestation fast path keyed on its tree-state digest, so an untouched runtime costs
@@ -5409,6 +5417,7 @@ impl ServerRuntimeState {
                     let mut current = self.runtime_env_overlay.write();
                     if current.get("COWORK_RUNTIME_DIR") == Some(&runtime_dir) {
                         current.clear();
+                        *self.runtime_summary.write() = None;
                         *self.runtime_refused_dir.write() = Some(PathBuf::from(&runtime_dir));
                     }
                 }
@@ -5507,7 +5516,7 @@ impl ServerRuntimeState {
                 Ok((prepared, lease)) => {
                     *this.runtime_lease.lock() = lease;
                     let cowork_home = this.homedir.join(".cowork");
-                    let canonical_env =
+                    let mut canonical_env =
                         cowork_env::build_canonical_shell_env(cowork_env::ShellEnvOptions {
                             base_env: &this.env,
                             runtime: Some(&prepared),
@@ -5517,7 +5526,22 @@ impl ServerRuntimeState {
                             sandboxed: false,
                             cowork_home: Some(&cowork_home),
                         });
+                    if !canonical_env.contains_key("FONTCONFIG_FILE")
+                        && !canonical_env.contains_key("FONTCONFIG_PATH")
+                        && let Some(fc_file) = ensure_runtime_fontconfig_file(
+                            &prepared.root_dir,
+                            &cowork_home,
+                            &this.homedir,
+                        )
+                    {
+                        canonical_env.insert(
+                            "FONTCONFIG_FILE".to_owned(),
+                            fc_file.to_string_lossy().into_owned(),
+                        );
+                    }
+                    let summary = summarize_prepared_runtime(&prepared);
                     *this.runtime_env_overlay.write() = canonical_env;
+                    *this.runtime_summary.write() = summary;
                     let mut st = this.startup_state.lock();
                     st.ready = true;
                     st.error = None;
@@ -5653,6 +5677,190 @@ impl ServerRuntimeState {
 /// Removes a refused managed runtime from a tool env (TS `removeRuntimeEnv`): every
 /// `COWORK_RUNTIME_*` variable, `PATH`/`NODE_PATH` entries inside `runtime_dir`, and
 /// `NODE_OPTIONS` imports that load files from it.
+fn xml_escape_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Returns a `fonts.conf` path for bundled tools such as Poppler's `pdftoppm` so they neither
+/// complain about a missing default config nor read an incompatible host Fontconfig cache.
+fn ensure_runtime_fontconfig_file(
+    runtime_dir: &Path,
+    cowork_home: &Path,
+    homedir: &Path,
+) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    for bundled in [
+        runtime_dir.join("dependencies/etc/fonts/fonts.conf"),
+        runtime_dir.join("dependencies/native/fontconfig/etc/fonts/fonts.conf"),
+    ] {
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    if cfg!(target_os = "linux") {
+        let sys = PathBuf::from("/etc/fonts/fonts.conf");
+        if sys.is_file() {
+            return Some(sys);
+        }
+    }
+    let fc_dir = cowork_home.join("cache").join("fontconfig");
+    std::fs::create_dir_all(&fc_dir).ok()?;
+    let conf_path = fc_dir.join("fonts.conf");
+    let mut font_dirs: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        vec![
+            PathBuf::from("/System/Library/Fonts"),
+            PathBuf::from("/Library/Fonts"),
+            homedir.join("Library").join("Fonts"),
+        ]
+    } else {
+        vec![
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+            homedir.join(".local/share/fonts"),
+        ]
+    };
+    font_dirs.retain(|d| d.is_dir());
+    let mut xml = String::from(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<fontconfig>\n",
+    );
+    for dir in font_dirs {
+        xml.push_str("  <dir>");
+        xml.push_str(&xml_escape_text(&dir.to_string_lossy()));
+        xml.push_str("</dir>\n");
+    }
+    xml.push_str("  <cachedir>");
+    xml.push_str(&xml_escape_text(&fc_dir.to_string_lossy()));
+    xml.push_str("</cachedir>\n</fontconfig>\n");
+    if std::fs::read_to_string(&conf_path).ok().as_deref() != Some(xml.as_str()) {
+        std::fs::write(&conf_path, xml.as_bytes()).ok()?;
+    }
+    Some(conf_path)
+}
+
+fn discover_python_dist_packages(python_exe: &Path) -> Vec<String> {
+    let Some(py_root) = python_exe.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let mut site_dirs = Vec::new();
+    let win_site = py_root.join("Lib").join("site-packages");
+    if win_site.is_dir() {
+        site_dirs.push(win_site);
+    }
+    if let Ok(lib_entries) = std::fs::read_dir(py_root.join("lib")) {
+        for entry in lib_entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("python") {
+                let candidate = entry.path().join("site-packages");
+                if candidate.is_dir() {
+                    site_dirs.push(candidate);
+                }
+            }
+        }
+    }
+    let mut pkgs = std::collections::BTreeSet::new();
+    for dir in site_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let raw = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = raw.strip_suffix(".dist-info") {
+                let pkg = stem.split('-').next().unwrap_or(stem);
+                if !pkg.is_empty() && !pkg.starts_with('_') {
+                    pkgs.insert(pkg.replace('_', "-"));
+                }
+            }
+        }
+    }
+    pkgs.into_iter().collect()
+}
+
+fn summarize_prepared_runtime(prepared: &cowork_env::PreparedRuntime) -> Option<String> {
+    let mut bins = std::collections::BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(&prepared.paths.bin) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.is_empty() && !name.starts_with('.') {
+                bins.insert(name);
+            }
+        }
+    }
+    let has_node = prepared.paths.node.is_file();
+    if has_node {
+        bins.insert("node".to_owned());
+    }
+    let has_npx = prepared
+        .paths
+        .node
+        .parent()
+        .is_some_and(|d| d.join("npx").is_file() || d.join("npx.cmd").is_file())
+        || prepared.paths.bin.join("npx").is_file();
+    let has_pnpm = bins.contains("pnpm") || bins.contains("pnpm.cmd");
+    if prepared.paths.python.is_file() {
+        bins.insert("python3".to_owned());
+    }
+    if prepared.paths.git.as_ref().is_some_and(|p| p.is_file()) {
+        bins.insert("git".to_owned());
+    }
+    if prepared.paths.uv.as_ref().is_some_and(|p| p.is_file()) {
+        bins.insert("uv".to_owned());
+    }
+    let py_pkgs = discover_python_dist_packages(&prepared.paths.python);
+    if bins.is_empty() && py_pkgs.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    if !bins.is_empty() {
+        let list: Vec<&str> = bins.iter().map(String::as_str).collect();
+        lines.push(format!(
+            "Preinstalled CLI tools on PATH: {}.",
+            list.join(", ")
+        ));
+    }
+    if has_node && !has_npx {
+        if has_pnpm {
+            lines.push(
+                "Bundled `node` ships with `pnpm` rather than `npx`/`npm`; prefer `node` or `pnpm dlx` to avoid picking up a mismatched system `npx`.".to_owned(),
+            );
+        } else {
+            lines.push(
+                "Bundled `node` does not include `npx`/`npm`; `npx` on PATH may resolve to a different system Node version.".to_owned(),
+            );
+        }
+    }
+    if !py_pkgs.is_empty() {
+        const MAX_LISTED: usize = 40;
+        let shown: Vec<&str> = py_pkgs
+            .iter()
+            .take(MAX_LISTED)
+            .map(String::as_str)
+            .collect();
+        let suffix = if py_pkgs.len() > MAX_LISTED {
+            format!(" (+{} more)", py_pkgs.len() - MAX_LISTED)
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "Preinstalled Python packages: {}{suffix}.",
+            shown.join(", ")
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
 fn strip_runtime_tool_env(env: &mut HashMap<String, String>, runtime_dir: &Path) {
     let platform = cowork_sandbox::host_platform();
     let runtime_dir_str = runtime_dir.to_string_lossy().into_owned();
@@ -7797,6 +8005,35 @@ mod tests {
         #[cfg(not(unix))]
         {
             assert_eq!(name, "cowork-session-backups");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_fontconfig_and_python_package_discovery_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("rt");
+        let cowork_home = tmp.path().join("home/.cowork");
+        let homedir = tmp.path().join("home");
+        let site = rt_dir.join("dependencies/python/lib/python3.12/site-packages");
+        let bin = rt_dir.join("dependencies/python/bin");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(site.join("reportlab-4.2.5.dist-info")).unwrap();
+        std::fs::create_dir_all(site.join("pillow-11.0.0.dist-info")).unwrap();
+        std::fs::create_dir_all(site.join("my_pkg-1.0.dist-info")).unwrap();
+        let pkgs = discover_python_dist_packages(&bin.join("python3"));
+        assert_eq!(pkgs, vec!["my-pkg", "pillow", "reportlab"]);
+
+        let fc = ensure_runtime_fontconfig_file(&rt_dir, &cowork_home, &homedir).unwrap();
+        assert!(fc.is_file());
+        let xml = std::fs::read_to_string(&fc).unwrap();
+        assert!(xml.contains("<fontconfig>"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(fc.starts_with(&cowork_home));
+            assert!(xml.contains("<cachedir>"));
+            assert!(xml.contains("/System/Library/Fonts"));
         }
     }
 }

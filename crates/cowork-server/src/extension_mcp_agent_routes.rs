@@ -499,6 +499,7 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             referenced_plugins: Vec::new(),
             deferred_tool_search_enabled: deferred_tool_search,
             code_mode_enabled,
+            runtime_summary: runtime.current_runtime_summary(),
             template_context: child_template_ctx,
         });
 

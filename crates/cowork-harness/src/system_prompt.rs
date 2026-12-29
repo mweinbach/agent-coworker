@@ -39,6 +39,8 @@ pub struct SystemPromptBuildOptions {
     pub referenced_plugins: Vec<ReferencedPluginContext>,
     pub deferred_tool_search_enabled: bool,
     pub code_mode_enabled: bool,
+    /// Optional concise summary of the bundled runtime's preinstalled binaries and packages.
+    pub runtime_summary: Option<String>,
     /// Values for the bundled system template's `{{...}}` variables.
     pub template_context: PromptTemplateContext,
 }
@@ -928,6 +930,12 @@ pub fn build_layered_system_prompt(opts: &SystemPromptBuildOptions) -> String {
         opts.sandbox_mode_label,
         if opts.network_enabled { "enabled" } else { "disabled" }
     ));
+
+    if let Some(summary) = opts.runtime_summary.as_deref().map(str::trim)
+        && !summary.is_empty()
+    {
+        sections.push(format!("## Bundled Runtime\n{summary}"));
+    }
 
     sections.push(
         "## Office and PDF Files\nBuilt-in tools read, edit, create, and render Word, Excel, PowerPoint, and PDF files. Load the matching skill, or find the tools with tool search. Do not use LibreOffice, Python, or Node for these files. Render each file that you change and check the pictures before you deliver it.".to_owned(),

@@ -2528,6 +2528,7 @@ impl ServerRuntimeState {
             referenced_plugins: mentions.referenced_plugins,
             deferred_tool_search_enabled: effective_tool_calling.deferred_tool_search,
             code_mode_enabled: effective_tool_calling.code_mode,
+            runtime_summary: self.current_runtime_summary(),
             template_context: PromptTemplateContext {
                 model_display_name: session_model.map(|m| m.display_name.clone()),
                 knowledge_cutoff: session_model.map(|m| m.knowledge_cutoff.clone()),

@@ -228,6 +228,7 @@ fn har_20_collect_project_instructions_rejects_symlinks_and_template_traversal()
         referenced_plugins: Vec::new(),
         deferred_tool_search_enabled: false,
         code_mode_enabled: false,
+        runtime_summary: None,
         template_context: PromptTemplateContext::default(),
     });
     assert!(

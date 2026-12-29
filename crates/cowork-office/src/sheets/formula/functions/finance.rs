@@ -62,7 +62,7 @@ pub const FUNCTIONS: &[Function] = &[
         }
         let guess = number_at(v, 5, 0.1)?;
         Ok(number(root(guess, |r| {
-            future(r, periods, paid, now, begins) + later
+            future(r, periods, paid, now, begins) - later
         })?))
     }),
     operands("NPV", 2, 255, |env, args| {

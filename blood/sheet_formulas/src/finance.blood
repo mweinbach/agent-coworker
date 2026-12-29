@@ -102,7 +102,7 @@ fn Calc.loan_part(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.
         _ => {
             if first <= 0.0 { fail .Error(.Num) }
             let guess = number_or(v, 5, 0.1)?
-            number(c.root(guess, 1) { rate => future(rate, first, second, third, begins) + later }?)
+            number(c.root(guess, 1) { rate => future(rate, first, second, third, begins) - later }?)
         }
     }
 }

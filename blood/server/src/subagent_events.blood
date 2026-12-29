@@ -135,7 +135,7 @@ priv fn comes_from_journal(peer: Peer, frame: str) -> bool {
     peer.watches.any({ w => w.thread == thread })
 }
 
-fn agent_events(home: harness.Home, mut peer: Peer, _sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Vec<str>
+fn agent_events(home: harness.Home, mut peer: Peer) -> Vec<str>
     needs { harness.Disk, AgentPool } {
     if peer.agent_owner.is_empty() || !peer.ready || peer.http { return [] }
     let shared = AgentPool.shared()

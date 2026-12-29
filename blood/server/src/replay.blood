@@ -151,7 +151,7 @@ fn next_input(mut c: model_http.Caller, mut state: model_http.Messages, home: ha
     sticky: std.sync.Shared<std.sync.Mutex<Clients>>, mut store: harness.Reader) -> Option<str> needs { Socket, TurnRuntime, LiveEffects } {
     if peer.watches.is_empty() && peer.agent_owner.is_empty() { return c.next_message(mut state,MOST_MESSAGE) }
     loop {
-        if std.tasks.scope_cancelled() || !flush_agents(c,home,mut peer,sticky) || !flush_live(c,home,mut peer,sticky,mut store) { return .None }
+        if std.tasks.scope_cancelled() || !flush_agents(c,home,mut peer) || !flush_live(c,home,mut peer,sticky,mut store) { return .None }
         match c.poll_message(mut state,MOST_MESSAGE) {
             .Idle => { let _ = c.wait_input(std.sys.Clock.now() + (if peer.busy { 10_000_000 } else { 40_000_000 })) }
             .Closed => return .None

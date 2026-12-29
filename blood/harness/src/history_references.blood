@@ -145,10 +145,3 @@ pub fn reference_prompt(text: str, refs: Vec<protocol.TurnReference>, ctx: tool_
         resolved_references(tokens,refs,catalog)?
     }
 }
-
-pub fn TurnInput.apply_references(t: TurnInput, ctx: tool_core.Context, mut user: inference.Message) needs {
-    Disk, tool_files.FileSys
-} fails { protocol.Fault } {
-    let prompt = reference_prompt(t.text,t.references,ctx)?
-    if prompt != "" { user.content.push(.Text { text: prompt }) }
-}

@@ -170,8 +170,6 @@ pub fn is_context_overflow(e: inference.CallError) -> bool {
     false
 }
 
-pub fn Compaction.overflow(_c: Compaction, e: inference.CallError) -> bool { is_context_overflow(e) }
-
 /// Keep complete exchanges. The most recent user instruction, all previous user
 /// instructions and the newest tool batch always remain. No edits to canonical rows.
 pub fn Compaction.recover(mut c: Compaction, messages: [inference.Message]) -> bool {

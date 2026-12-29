@@ -51,15 +51,13 @@ pub fn child_env(ours: std.sys.EnvMap, strip: [str], set: Map<str, str>, workspa
         let upper = std.text.ascii_upper_str(name)
         if begins_with_one(upper, strip) || begins_with_one(upper, KEYS) || begins_with_one(upper, FUNCTIONS) || config_core.one_of(upper, NEVER) { continue }
         let .Some(kept) = safe_value(upper, value, workspace) else { continue }
-        out = if kept == value { put_bytes(move out, e.key, e.value) } else { put(move out, name, kept) }
+        out = if kept == value { put_bytes(move out, e.key, e.value) } else { put_bytes(move out, name, kept) }
     }
-    set.for_each { name, value => out = put(std.mem.replace(mut out, std.sys.EnvMap.empty()), name, value) }
+    set.for_each { name, value => out = put_bytes(std.mem.replace(mut out, std.sys.EnvMap.empty()), name, value) }
     out
 }
 
 /// Leaves out what no environment can hold.
-priv fn put(move m: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap { put_bytes(move m, name, value) }
-
 priv fn put_bytes(move m: std.sys.EnvMap, name: [u8], value: [u8]) -> std.sys.EnvMap {
     let same = m.clone()
     m.set_bytes(name, value) catch { std.Malformed { .. } => same }

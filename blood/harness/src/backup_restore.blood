@@ -4,8 +4,6 @@
 /// by finally/defer cleanup and blocks all subsequent mutations, just as in Rust.
 namespace harness
 
-priv fn restore_guard_name(id: str) -> str { ".restore-rollback-${id}" }
-
 priv fn empty_restore_dir(root: str, path: str) needs { std.sys.Fs } fails { protocol.Fault } {
     managed_path(root,path)?
     if managed_stat(path)?.is_some() { fail invalid("Restore staging path already exists.") }
@@ -124,7 +122,7 @@ fn restore_checkpoint(
     }
     let desired = target.verified_image(dir,expected)?
     let original = backup_workspace(home.cwd)?
-    let guard = config.join(home.cwd,restore_guard_name(fresh_id()?))
+    let guard = config.join(home.cwd,".restore-rollback-${fresh_id()?}")
     let stage = config.join(guard,"after")
     let recovery = config.join(guard,"before")
     empty_restore_dir(home.cwd,guard)?

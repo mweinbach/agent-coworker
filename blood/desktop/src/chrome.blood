@@ -131,6 +131,9 @@ const MAX_TOASTS: u64 = 5
 const MIN_SCALE: i32 = 800
 const MAX_SCALE: i32 = 1600
 
+/// How large the interface of the window is now, 1 being the usual size.
+fn Chrome.interface_size(c: Chrome) -> f64 { c.scale_now.to_f64()/1000.0 }
+
 /// What the window looks like next time.
 fn Chrome.saved(c: Chrome) -> std.json.Value {
     let folded: Vec<std.json.Value> = []

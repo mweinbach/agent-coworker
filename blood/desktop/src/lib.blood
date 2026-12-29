@@ -404,6 +404,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         // Outside of macOS the window grows and shrinks along with what is in it, so it gets its size back.
         let before = native_shell.System.frame(id)
         let _ = slot.sh.set_ui_scale(s.chrome.scale.to_u64())
+        native_shell.System.scale_buttons(id,s.chrome.interface_size())
         if !std.os.macos() && before is .Some((at,state)) && state == .Normal { let _ = native_shell.System.place(id,at,false) }
         dirty = true
     }

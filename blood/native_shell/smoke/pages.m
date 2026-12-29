@@ -1,5 +1,5 @@
 // Puts a page in a window as the desktop does, and checks what `blood test` can't: that it loads, tells its height, stays
-// where it is put, and leaves the wheel to what lies below it. Takes the port of server.py.
+// where it is put, and leaves the wheel to what lies below it. Also that the buttons of a window follow the interface. Takes the port of server.py.
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 #include "../src/c/shell.h"
@@ -61,6 +61,49 @@ static NSView *wheel(NSWindow *win, NSPoint point, int dx, int dy, double at) {
     return [win.contentView hitTest:point];
 }
 
+// The middle of a button of the window, from its top left corner.
+static NSPoint middle_of(NSWindow *win, NSWindowButton kind) {
+    NSButton *button = [win standardWindowButton:kind];
+    NSRect r = [button convertRect:button.bounds toView:nil];
+    return NSMakePoint(NSMidX(r), NSHeight(win.frame) - NSMidY(r));
+}
+
+static BOOL are_at(NSWindow *win, const NSPoint *usual, double scale) {
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSPoint at = middle_of(win, i);
+        if (fabs(at.x - usual[i].x * scale) > 0.6 || fabs(at.y - usual[i].y * scale) > 0.6) { printf("button %lu is at %g,%g\n", (unsigned long)i, at.x, at.y); return NO; }
+    }
+    return YES;
+}
+
+// The buttons of a window follow the size of the interface.
+static void check_buttons(void) {
+    NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 80, 700, 400) styleMask:mask backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    win.toolbar = [[NSToolbar alloc] initWithIdentifier:@"buttons"];
+    win.toolbarStyle = NSWindowToolbarStyleUnified;
+    Shell *shell = [Shell new];
+    shell.shellHandle = 6;
+    win.delegate = shell;
+    [win makeKeyAndOrderFront:nil];
+    check(cowork_shell_adopt(6, 2, NULL, 0) == 1, @"a window with buttons is known");
+    NSPoint usual[3] = { middle_of(win, 0), middle_of(win, 1), middle_of(win, 2) };
+    cowork_shell_buttons(2, 1.6);
+    check(are_at(win, usual, 1.6), @"the buttons of a window move with a larger interface");
+    [win setContentSize:NSMakeSize(820, 460)];
+    check(are_at(win, usual, 1.6), @"and stay there when the window gets another size");
+    win.title = @"Another title";
+    [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    check(are_at(win, usual, 1.6), @"or another title");
+    cowork_shell_buttons(2, 0.8);
+    check(are_at(win, usual, 0.8), @"a smaller interface brings them closer");
+    cowork_shell_buttons(2, 1);
+    check(are_at(win, usual, 1) && NSEqualSizes([win standardWindowButton:0].frame.size, [win standardWindowButton:0].bounds.size), @"and the usual one puts them back");
+    cowork_shell_forget(2);
+    [win close];
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) return 2;
@@ -118,6 +161,7 @@ int main(int argc, char **argv) {
         check(wait_for(@"page\n1\n8\nloaded") != nil, @"and loads with the rules of the first");
         cowork_shell_forget(1);
         check(win.contentView.subviews.count == 1, @"a window that goes takes its pages along");
+        check_buttons();
     }
     @autoreleasepool {
         NSData *photo = argc > 2 ? [NSData dataWithContentsOfFile:@(argv[2])] : nil;

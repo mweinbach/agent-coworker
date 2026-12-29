@@ -3,6 +3,14 @@ namespace codex_app_server
 
 priv const RUNTIME_HEADING: str = "## Cowork Runtime"
 
+/// Codex joins the parts of a result into one text for a script.
+priv const ABOUT_PICTURES: str = "In an `exec` script, the result of a Cowork dynamic tool is one string, where each picture is a line that starts with `data:image/`. Only `image()` lets you see it, so show such a result with `for (const line of result.split(\"\\n\")) line.startsWith(\"data:image/\") ? image(line) : text(line)`. Ask for all pages, slides, or ranges you need in one call."
+
+fn gives_pictures(name: str) -> bool { draws(name) || name is "read" | "html_preview" }
+
+/// Whether the tool is there to draw pages, slides or sheets. `html_render` shows a page to the user.
+fn draws(name: str) -> bool { name.ends_with("_render") && name != "html_render" }
+
 /// The system prompt with what is different under Codex in front. `tools` are ours, and those in `groups` are hidden.
 fn instructions_of(system: str, tools: Vec<inference.ToolDefinition>, groups: Vec<inference.ToolGroup>, runtime: Option<Runtime>, tools_off: bool) -> str {
     // It's about our own shell tool.
@@ -27,6 +35,7 @@ fn instructions_of(system: str, tools: Vec<inference.ToolDefinition>, groups: Ve
         }
         lines.push("Use only the listed Cowork dynamic tools for capabilities described in their tool definitions.")
     }
+    if tools.any({ t => gives_pictures(t.name) }) { lines.push(ABOUT_PICTURES.clone()) }
     if tools.any({ t => inference.asks_user(t.name) }) { lines.push("For user clarification, call Cowork's dynamic `AskUserQuestion` tool.") }
     lines.push("Never call the native `request_user_input` tool, which is unavailable on Cowork's Default-mode turns.")
     if tools.any({ t => codex_name(t.name).starts_with(inference.SERVER_GROUP) }) {

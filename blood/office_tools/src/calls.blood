@@ -98,8 +98,9 @@ fn read_or_draw(
                     with_formats: flag(args, "formats"), show,
                 }
                 let opened = workbooks.open(move own.bytes, own.path, clock(), progress)?
-                let answer = workbooks.answer(opened.book, question)?
-                if question.range.is_none() && question.sheet.is_none() && question.find.is_none() && opened.has_macros() {
+                let several = ranges_of(args)?
+                let answer = if several.is_empty() { workbooks.answer(opened.book, question)? } else { workbooks.answer_ranges(opened.book, question, several)? }
+                if several.is_empty() && question.range.is_none() && question.sheet.is_none() && question.find.is_none() && opened.has_macros() {
                     answer.push("\nThe file has macros. sheet_macros shows them.")
                 }
                 file_text(with_notes(answer, own.notes))
@@ -113,6 +114,20 @@ fn read_or_draw(
         tool_core.Error { message } => fail tool_core.error(message)
     }
     tool_core.check_cancelled()?
+    out
+}
+
+/// The `ranges` of a call, after its `range` if it has both. Empty without `ranges`.
+fn ranges_of(args: std.json.Value) -> Vec<str> fails { tool_core.Error } {
+    let out: Vec<str> = []
+    for item in loose.items_of(loose.member(args, "ranges") ?? .Null) {
+        let text = item.as_str() ?? ""
+        if text.trim().is_empty() { fail tool_core.error("'ranges' needs texts such as 'Budget!A1:F40'.") }
+        out.push(text.trim().clone())
+    }
+    if out.is_empty() { return out }
+    if out.len() > 50 { fail tool_core.error("Pass at most 50 ranges.") }
+    if text_arg(args, "range") is .Some(first) { if !out.contains(first) { out.insert(0, first) } }
     out
 }
 

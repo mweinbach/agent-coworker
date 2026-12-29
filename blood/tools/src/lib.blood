@@ -95,8 +95,12 @@ priv fn close(move turn: Turn) {
 /// [[Turn.provider_call]]. The registry and the VM are shared for the entire turn, including any
 /// follow-up steps. Entering a batch reuses the turn’s server list and schemas. A call can reconnect to its own server.
 pub fn Turn.replies(t: Turn, calls: [tool_catalog.Call]) -> Vec<tool_catalog.Reply> needs { Effects } {
-    batch(t, .Model, calls)
+    batch(t, .Model, calls, false)
 }
+
+/// A call from a script that the model wrote and that runs outside of our VM, in Codex. The script may use what the model may, and
+/// gets long results whole.
+pub fn Turn.script_reply(t: Turn, call: tool_catalog.Call) -> Vec<tool_catalog.Reply> needs { Effects } { batch(t, .Model, [call.clone()], true) }
 
 /// How many of the first calls [[Turn.replies]] runs at the same time. A caller that shows each answer
 /// as soon as it's there passes only those.
@@ -104,7 +108,7 @@ pub fn Turn.together(t: Turn, calls: [tool_catalog.Call]) -> u64 needs { Effects
     provide { mcp_tools.ForTurn(t.discovered.clone()) } {
         provide { Programs(t.table.share()) } {
             provide { program_tools.Active(t.slot.share()) } {
-                provide { Execute(t.table.share(), .Model) } { tool_catalog.together(calls) }
+                provide { Execute(t.table.share(), .Model, false) } { tool_catalog.together(calls) }
             }
         }
     }
@@ -112,16 +116,16 @@ pub fn Turn.together(t: Turn, calls: [tool_catalog.Call]) -> u64 needs { Effects
 
 pub fn Turn.provider_call(t: Turn, call: tool_catalog.Call) -> Result<tool_core.Output, tool_core.Error> needs { Effects } {
     if (try tool_core.check_shape(call.args)) is .Err(e) { return .Err(e) }
-    let out = batch(t, .ProviderCode, [call.clone()])
+    let out = batch(t, .ProviderCode, [call.clone()], true)
     if out.is_empty() { return .Err(tool_core.error("Missing provider tool result.")) }
     out[0].answer.clone()
 }
 
-priv fn batch(t: Turn, source: tool_catalog.Caller, calls: [tool_catalog.Call]) -> Vec<tool_catalog.Reply> needs { Effects } {
+priv fn batch(t: Turn, source: tool_catalog.Caller, calls: [tool_catalog.Call], in_script: bool) -> Vec<tool_catalog.Reply> needs { Effects } {
     provide { mcp_tools.ForTurn(t.discovered.clone()) } {
         provide { Programs(t.table.share()) } {
             provide { program_tools.Active(t.slot.share()) } {
-                provide { Execute(t.table.share(), source) } { tool_catalog.batch(calls) }
+                provide { Execute(t.table.share(), source, in_script) } { tool_catalog.batch(calls) }
             }
         }
     }

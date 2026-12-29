@@ -1,5 +1,7 @@
 namespace desktop
 
+// Most tests use a clock that stands still: a program gets 100 ms, which a busy machine can take for a small one.
+
 /// A window with a chat, whose worker answers at once.
 struct ChatWindow { w: ui.Scene<Msg>, host: ui.FakeShell }
 
@@ -64,7 +66,7 @@ priv fn view_of(source: str) -> Node needs { std.sys.Clock } {
 }
 
 test "a view in the chat answers presses and keeps its state through a new theme and a new reading of the chat" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Test } {
         let s = fixture("genui-toggle")
         let d = ChatWindow.new(mut s)
         assert d.says("Not reviewed")
@@ -83,7 +85,7 @@ test "a view in the chat answers presses and keeps its state through a new theme
 }
 
 test "a press that comes while a program runs is not lost" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Test } {
         let s = fixture("genui-card")
         let d = ChatWindow.new(mut s)
         let key = s.live.blocks[0].key.clone()
@@ -106,7 +108,7 @@ test "a press that comes while a program runs is not lost" {
 }
 
 test "a program that fails can be explained and given back to the assistant" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Test } {
         let s = fixture("genui-broken")
         s.link = .Offline
         let d = ChatWindow.new(mut s)
@@ -118,7 +120,7 @@ test "a program that fails can be explained and given back to the assistant" {
 }
 
 test "a view that is still being written shows what is there, and a broken end keeps it" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Test } {
         let s = fixture("genui-streaming")
         let d = ChatWindow.new(mut s)
         assert d.says("Canary share") && d.says("Updating preview…")
@@ -129,7 +131,7 @@ test "a view that is still being written shows what is there, and a broken end k
 }
 
 test "a button with a prompt sends it, or leaves it in the composer when a draft waits" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Test } {
         let s = fixture("genui")
         s.link = .Open
         s.running = ""
@@ -147,7 +149,7 @@ test "a button with a prompt sends it, or leaves it in the composer when a draft
 }
 
 test "a table is sorted by its numbers, filtered and cut into pages" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Test } {
         let table = r#"<Table sortKey="ms" sortDir="desc" pageSize={2} copyCsv query="QUERY" columns={["name", { key: "ms", numeric: true }]} rows={[["a", "9 ms"], ["b, c", "1,200 ms"], ["d", null], ["e", { value: "88 ms", tone: "danger" }]]} />"#
         let n = view_of(table.replace("QUERY",""))
         let .Some(g) = n.grid else { assert false; return }
@@ -182,7 +184,7 @@ test "what a program says is read once, with tones and links that are safe" {
 }
 
 test "a calendar knows its months and moves by days" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Test } {
         let s = fixture("genui-date")
         let d = ChatWindow.new(mut s)
         assert d.says("March 2026") && d.says("Release on 2026-03-18")
@@ -197,7 +199,7 @@ test "a calendar knows its months and moves by days" {
 }
 
 test "a date field and a list of choices open in the window and close after a choice" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Test } {
         let s = fixture("genui-controls")
         let d = ChatWindow.new(mut s)
         assert d.press(mut s,"Release day") && s.popup.card == .Date && d.says("March 2026")
@@ -222,7 +224,7 @@ test "a code holds short texts in a small square and long ones in a larger one" 
 }
 
 test "words in a warning keep their look, and a formula with doubled backslashes is read" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Test } {
         let n = view_of("<Callout>Has <strong>bold</strong> and <code>code</code></Callout>")
         assert n.note.len() == 1 && n.note[0].spans.any({ x => x.bold && x.text == "bold" }) && n.note[0].spans.any({ x => x.code })
         assert single_backslashes(r"\\int_0^1 \\frac{1}{3}") == r"\int_0^1 \frac{1}{3}"

@@ -48,10 +48,25 @@ priv fn measure(value: std.json.Value, depth: u64, mut left: u64) fails { Error 
 
 priv fn names(v: std.json.Value, name: str) -> bool {
     if v is .List { items } {
-        for i in 0..items.len() { if items[i].as_str() == .Some(name.clone()) { return true } }
+        for i in 0..items.len() { if items[i].as_str_view() == .Some(name) { return true } }
         return false
     }
-    v.as_str() == .Some(name.clone())
+    v.as_str_view() == .Some(name)
+}
+
+priv fn has_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true
+        .List { items } => {
+            for i in 0..items.len() { if has_null(items[i]) { return true } }
+            false
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() { if has_null(values[i]) { return true } }
+            false
+        }
+        _ => false
+    }
 }
 
 /// Providers sometimes send null for every optional property they wanted to omit. A required null,
@@ -88,11 +103,30 @@ priv fn check_schema(schema: std.json.Value, value: std.json.Value) fails { Erro
     if !issues.is_empty() { fail error("Invalid tool arguments: ${issues[0]}") }
 }
 
+priv fn check_known_schema(schema: std.json.Value, value: std.json.Value) fails { Error } {
+    let issues = js_vm.validate_known_json_value(schema, value)
+    if !issues.is_empty() { fail error("Invalid tool arguments: ${issues[0]}") }
+}
+
+priv fn cleaned_args(schema: std.json.Value, args: std.json.Value) -> std.json.Value {
+    if has_null(args) { without_optional_nulls(schema, args) } else { args.clone() }
+}
+
 pub fn validate(schema: std.json.Value, args: std.json.Value) -> std.json.Value fails { Error } {
     if !args.is_object() { fail error("Tool arguments must be a JSON object") }
     check_shape(schema)?
     check_shape(args)?
-    let clean = without_optional_nulls(schema, args)
+    let clean = cleaned_args(schema, args)
     check_schema(schema, clean)?
+    clean
+}
+
+/// For a built-in tool whose schema was already checked. Skips walking the schema for size and
+/// well-formedness on every call.
+pub fn validate_known(schema: std.json.Value, args: std.json.Value) -> std.json.Value fails { Error } {
+    if !args.is_object() { fail error("Tool arguments must be a JSON object") }
+    check_shape(args)?
+    let clean = cleaned_args(schema, args)
+    check_known_schema(schema, clean)?
     clean
 }

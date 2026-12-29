@@ -9,7 +9,16 @@ test "a call checks required, nullable, unknown and nested arguments" {
     assert (try verify(schema, raw)).is_err()
     for text in [r#"{"path":null}"#, r#"{"path":"a","count":0}"#, r#"{"path":"a","extra":1}"#, "[]", "1", "{}"] {
         assert (try validate(schema, std.json.Value.parse(text)?)).is_err()
+        assert (try validate_known(schema, std.json.Value.parse(text)?)).is_err()
     }
+}
+
+test "a known schema matches the full check and skips optional nulls the same way" {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"},"count":{"type":"integer","minimum":1},"note":{"type":["null","string"]},"options":{"type":"object","properties":{"on":{"type":"boolean"}}}},"required":["path"],"additionalProperties":false}"#)?
+    let raw = std.json.Value.parse(r#"{"path":"a","count":null,"note":null,"options":{"on":null}}"#)?
+    assert loose.same(validate_known(schema, raw)?, validate(schema, raw)?)
+    let clean = std.json.Value.parse(r#"{"path":"a"}"#)?
+    assert loose.same(validate_known(schema, clean)?, validate(schema, clean)?)
 }
 
 test "text, JSON and pictures keep their kind" {

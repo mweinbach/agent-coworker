@@ -608,6 +608,17 @@ test "validate_against_json_schema checks malformed schemas, missing envelopes, 
     assert std.text.join(failures, "; ") == ""
 }
 
+test "a known schema matches the full validator on a well-formed object" {
+    let schema = parse_json(r#"{"type":"object","properties":{"path":{"type":"string"},"count":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}"#)?
+    for text in [r#"{"path":"a"}"#, r#"{"path":"a","count":2}"#, r#"{"path":1}"#, r#"{}"#, r#"{"path":"a","extra":true}"#] {
+        let value = parse_json(text)?
+        let full = validate_json_value(schema, value)?
+        let known = validate_known_json_value(schema, value)
+        assert full.len() == known.len()
+        for i in 0..full.len() { assert full[i] == known[i] }
+    }
+}
+
 test "large results are checked in full" {
     let big = "["
     for i in 0..150_000 { big.push(if i == 0 { "1" } else { ",1" }) }

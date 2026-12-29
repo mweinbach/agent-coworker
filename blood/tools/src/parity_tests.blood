@@ -42,10 +42,10 @@ test "the registry accounts for every entry of Rust's union of tool catalogs" {
                 matched += 1
             }
         }
-        // Rust can't open a file for the user.
+        // showFile is in both catalogs.
         assert names.contains("showFile")
-        assert matched+1 == own.defs.len()
-        assert matched == 61
+        assert matched == own.defs.len()
+        assert matched == 62
     }
 }
 

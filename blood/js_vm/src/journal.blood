@@ -788,6 +788,12 @@ pub fn validate_json_value(schema: std.json.Value, parsed: std.json.Value) -> Ve
     issues_for(schema, parsed)
 }
 
+/// [[issues_for]] for a schema that was already checked. Built-in tools skip compiling the schema
+/// again on every call.
+pub fn validate_known_json_value(schema: std.json.Value, parsed: std.json.Value) -> Vec<str> {
+    issues_for(schema, parsed)
+}
+
 priv fn issues_for(schema: std.json.Value, parsed: std.json.Value) -> Vec<str> {
     let issues: Vec<str> = []
     let budget = SchemaBudget { limit: BASE_SCHEMA_STEPS + value_count(parsed) * SCHEMA_STEPS_PER_VALUE }

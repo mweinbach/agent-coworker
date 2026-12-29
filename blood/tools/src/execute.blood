@@ -58,7 +58,7 @@ priv fn direct_call(r: Registry, source: tool_catalog.Caller, call: tool_catalog
         for d in r.helpers {
             if name != d.name { continue }
             tool_core.before(name)?
-            let args = tool_core.validate(d.parameters, call.args)?
+            let args = tool_core.validate_known(d.parameters, call.args)?
             let answer = program_tools.run(ctx, name, args)?
             return publish_answer(r, ctx, call, move answer, false)?
         }
@@ -91,7 +91,7 @@ priv fn invoke_tool(r: Registry, ctx: tool_core.Context, source: tool_catalog.Ca
         .Web => web_tools.prepare(name, input)
         _ => tool_core.aliases(name, input)
     }
-    let args = tool_core.validate(d.parameters, normalized)?
+    let args = tool_core.validate_known(d.parameters, normalized)?
     match family {
         .Files => provide { PdfReader } { file_tools.run(ctx, name, args)? }
         .Shell => shell_tools.run_with_runtime(ctx, name, args, r.runtime)?

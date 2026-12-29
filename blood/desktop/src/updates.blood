@@ -186,10 +186,17 @@ fn State.recall_update(mut s: State) needs { std.sys.Fs } {
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
 
-/// `cowork-desktop --update` does without a window what the app does with one, and says each step. With `--open` the new version
-/// opens then, and gets the arguments after that.
+/// `cowork-desktop --update` does without a window what the app does with one, and says each step. It stays on the
+/// channel that this copy came from, unless `--channel` names another. With `--open` the new version opens then, and gets the
+/// arguments after that.
 fn update_now(args: [str]) -> u8 needs { self_update.Web, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio } {
-    let .Some(own) = self_update.Own.find(std.sys.Env.snapshot()) else { say("This is a development build, so it has no updates."); return 1 }
+    let .Some(found) = self_update.Own.find(std.sys.Env.snapshot()) else { say("This is a development build, so it has no updates."); return 1 }
+    let (own,rest) = (found,args.to_vec())
+    if args.len() > 0 && args[0] == "--channel" {
+        let .Some(channel) = updater.Channel.parse(if args.len() > 1 { args[1] } else { "" }) else { std.sys.Stdio.eprintln("The channels are stable and dev."); return 2 }
+        own.channel = channel
+        rest = args[2..args.len()].to_vec()
+    }
     own.tidy()
     let done = try {
         let found = self_update.look(own)?
@@ -199,7 +206,7 @@ fn update_now(args: [str]) -> u8 needs { self_update.Web, std.sys.Fs, std.sys.Ra
         say("downloaded ${ready.version}")
         ready.apply()?
         say("updated to ${ready.version}")
-        if args.len() > 0 && args[0] == "--open" && !self_update.start(ready.root,ready.target,args[1..args.len()]) { fail self_update.Failure { message: "The new version didn't open." } }
+        if rest.len() > 0 && rest[0] == "--open" && !self_update.start(ready.root,ready.target,rest[1..rest.len()]) { fail self_update.Failure { message: "The new version didn't open." } }
     }
     match done { .Ok(_) => 0, .Err(e) => { std.sys.Stdio.eprintln(e.message); 1 } }
 }

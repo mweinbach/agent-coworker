@@ -78,7 +78,7 @@ A package made with `--channel`, `--sequence` and `--public-key` updates itself.
 
 - **Channels.** `stable` reads `cowork-blood-stable.json` of the latest release, and `dev` reads `cowork-blood-dev.json` of the prerelease `blood-dev-channel`. The choice is in **Settings, Updates**. A copy starts on the channel that it came from. The signatures name the app and the channel, so a build of one never passes for one of the other, or for the Rust app.
 - **Newer** means built later: the feed and `cowork-package.json` have the same `sequence`, the time of the build. Someone who goes from dev to stable keeps the newer build until the next stable release, because an older version refuses chats that a newer one has converted.
-- **By hand.** `cowork-desktop --update` does the same without a window and says each step. `COWORK_UPDATE_FEED` names another feed, with the packages beside it, for tests. The signature still has to fit the key in the package.
+- **By hand.** `cowork-desktop --update` does the same without a window and says each step. It stays on the channel that the copy came from, unless `--channel stable` or `--channel dev` follows. `COWORK_UPDATE_FEED` names another feed, with the packages beside it, for tests. The signature still has to fit the key in the package.
 - **Without those three options**, or from a folder that Cowork can't write to, the app says so and has to be replaced by hand. That includes `blood-dev-2026.12.28`, which came before all this.
 
 `node delivery/try-update.mjs PACKAGE ARCHIVE TARGET VERSION SEQUENCE` lets an older copy of a package update itself on this computer, with a key made for it. The package `self_update` does the work, and `updater` decides what is acceptable.

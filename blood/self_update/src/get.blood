@@ -6,7 +6,7 @@ pub struct Offer { priv plan: updater.Plan, priv own: Own }
 
 pub struct Look { pub state: updater.State, pub offer: Option<Offer> = .None }
 
-/// What the state says when a channel has no feed yet.
+/// What the state says when a channel has no feed yet, or nothing for this computer in it.
 pub const UNPUBLISHED: str = "unpublished"
 
 bundle Web = { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock }
@@ -21,6 +21,8 @@ pub fn look(own: Own) -> Look needs { Web } fails { Failure } {
     }
     let found = updater.check(config, body) catch { updater.Error { message } => fail failed("Cowork didn't accept the update it was offered. ${message}.") }
     let state = found.state.clone()
+    // This copy can update itself, or it would have stopped above. So only a package for its platform is missing.
+    if state.status == "disabled" { return Look { state: updater.State { status: UNPUBLISHED, ..base.clone() } } }
     let .Some(plan) = found.plan else { return Look { state } }
     Look { state, offer: .Some(Offer { plan, own: own.clone() }) }
 }

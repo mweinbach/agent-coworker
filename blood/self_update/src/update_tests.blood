@@ -134,6 +134,12 @@ test "nothing changes when an offer is older, of another channel, broken or stop
             assert short == broken
             let gone = with_shelf(Shelf { file: "other", ..news.clone() }) { feed => update(dev, feed) }?
             assert gone == "The download of the update broke off. Cowork will try again later."
+            let elsewhere = with_shelf(news.clone()) { feed =>
+                let own = own_at(dev, feed)
+                let got = try look(Own { package: config.Installed { target: "linux-arm64-appdir", ..own.package.clone() }, ..own.clone() })
+                match got { .Ok(l) => l.state.status, .Err(e) => e.message }
+            }?
+            assert elsewhere == UNPUBLISHED
             let stopped = with_shelf(news.clone()) { feed =>
                 let got = try { (look(own_at(dev, feed))?.offer ?? fail failed("no offer")).prepare({ _ => false })? }
                 match got { .Ok(_) => "ready", .Err(e) => e.message }

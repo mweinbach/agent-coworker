@@ -1185,7 +1185,7 @@ impl BuiltinTool for RecallMemoryTool {
             std::sync::Arc::new(AdvancedMemoryStore::new(
                 ctx.cowork_home.clone(),
                 ctx.working_directory.clone(),
-                ctx.cowork_home.join("workspaces").join("chats"),
+                ctx.cowork_home.join("chats"),
             ))
         });
 
@@ -1325,7 +1325,7 @@ impl BuiltinTool for ManageMemoryTool {
             std::sync::Arc::new(AdvancedMemoryStore::new(
                 ctx.cowork_home.clone(),
                 ctx.working_directory.clone(),
-                ctx.cowork_home.join("workspaces").join("chats"),
+                ctx.cowork_home.join("chats"),
             ))
         });
 

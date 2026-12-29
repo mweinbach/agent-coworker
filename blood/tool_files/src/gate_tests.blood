@@ -106,6 +106,22 @@ test "readRoots, child scope, scratchpad and quick chats have Rust's separate ru
         assert write_path(chat, "ordinary")? == config.join(chat.cwd, "ordinary")
         assert (try write_path(chat, "${chat.cwd}/../two/out")).is_err()
         assert (try spill_path(chat, "${chat.cwd}/../two/$SCRATCH/file")).is_err()
+        let wt = tool_core.Context.local(config.join(base.cowork_home, "worktrees/repo-a"), ctx.home)
+        std.sys.Fs.make_dir_all(wt.cwd)?
+        let wt_out = config.join(wt.cwd, "src/main.rs")
+        assert write_path(wt, wt_out)? == wt_out
+        assert (try write_path(wt, config.join(wt.cwd, ".git/HEAD"))).is_err()
+        assert (try write_path(wt, "${wt.cwd}/../repo-b/main.rs")).is_err()
+        let wt_scratch = config.join(scratchpad(wt), "s.txt")
+        assert spill_path(wt, wt_scratch)? == wt_scratch
+        if std.os.target() is .MacOs {
+            let raw_tmp = tmp.path()
+            if raw_tmp.starts_with("/var/") || raw_tmp.starts_with("/tmp/") {
+                let var_chat = tool_core.Context.local(config.join(raw_tmp, "home/.cowork/chats/one"), config.join(raw_tmp, "home"))
+                assert write_path(var_chat, "output/b.txt")? == config.join(chat.cwd, "output/b.txt")
+                assert spill_path(var_chat, config.join(scratchpad(var_chat), "s.txt"))? == config.join(scratchpad(chat), "s.txt")
+            }
+        }
     }
 }
 

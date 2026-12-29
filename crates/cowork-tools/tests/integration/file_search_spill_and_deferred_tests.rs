@@ -737,5 +737,46 @@ async fn one_off_chat_scratchpad_spill_succeeds_while_blocking_direct_writes_and
     };
     assert_eq!(denied_notice["spilledToDisk"], json!(false));
 
+    // Managed Git worktrees under `<cowork_home>/worktrees/<id>` follow the same rule.
+    let wt_ws = cowork_home.join("worktrees").join("repo-feat-1234");
+    let wt_sibling = cowork_home.join("worktrees").join("repo-other-5678");
+    fs::create_dir_all(&wt_ws).unwrap();
+    fs::create_dir_all(&wt_sibling).unwrap();
+    let wt_ws = fs::canonicalize(&wt_ws).unwrap();
+    let wt_sibling = fs::canonicalize(&wt_sibling).unwrap();
+    let wt_ctx = make_ctx(&home, &wt_ws);
+    let wt_file = wt_ws.join("src").join("lib.rs");
+    assert_eq!(
+        cowork_tools::assert_write_path_allowed(&wt_file, &wt_ctx).unwrap(),
+        wt_file
+    );
+    assert!(
+        cowork_tools::assert_write_path_allowed(&wt_ws.join(".git").join("HEAD"), &wt_ctx).is_err()
+    );
+    assert!(
+        cowork_tools::assert_write_path_allowed(&wt_ws.join(".cowork").join("state.json"), &wt_ctx)
+            .is_err()
+    );
+    assert!(cowork_tools::assert_write_path_allowed(&wt_sibling.join("lib.rs"), &wt_ctx).is_err());
+    let wt_spill = maybe_spill_tool_output(
+        "mcpCall",
+        "call-wt-1",
+        ToolOutput::Text("line-of-worktree-output\n".repeat(2_000)),
+        &wt_ctx,
+        Some(DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS),
+    )
+    .unwrap();
+    let ToolOutput::Json(wt_notice) = wt_spill else {
+        panic!("expected overflow notice JSON");
+    };
+    assert!(wt_notice.get("spilledToDisk").is_none(), "{wt_notice}");
+    assert!(
+        cowork_tools::assert_write_path_allowed(
+            &wt_ws.join("x"),
+            &make_ctx(&home, &cowork_home.join("worktrees"))
+        )
+        .is_err()
+    );
+
     let _ = fs::remove_dir_all(&base);
 }

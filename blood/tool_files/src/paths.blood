@@ -177,20 +177,24 @@ priv fn check_read(ctx: tool_core.Context, real: str) needs { std.sys.Fs } fails
 priv fn check_write(ctx: tool_core.Context, path: str, how: Access) needs { std.sys.Fs } fails { tool_core.Error } {
     let flavor = std.path.host_flavor()
     let work = config.canonicalize(ctx.cwd)
+    let norm_cwd = std.path.normalize_in(flavor, ctx.cwd)
     let key = config.LexicalPath.parse(path, flavor)
     let base = config.LexicalPath.parse(work, flavor)
-    let scratch = how == .Spill && under_one(path, [config.join(work, SCRATCH)])
+    let base_lex = config.LexicalPath.parse(norm_cwd, flavor)
+    let scratch = how == .Spill && (under_one(path, [config.join(work, SCRATCH)]) || under_one(path, [config.join(norm_cwd, SCRATCH)]))
     if !scratch {
-        let first = if key.is_inside(base) { base.names.len() } else { 0 }
+        let first = if key.is_inside(base) { base.names.len() } else if key.is_inside(base_lex) { base_lex.names.len() } else { 0 }
         for i in first..key.names.len() {
             let name = std.text.ascii_lower_str(key.names[i])
             if name is ".git" | ".cowork" { fail tool_core.error("Write access to protected '$name' directory is blocked: $path") }
         }
     }
     if in_home(ctx, path) {
-        let quick = (try host_path.parent(work)) == .Ok(config.canonicalize(config.join(ctx.cowork_home, "chats")))
-        let own = quick && under_one(path, [work])
-        if !(scratch && quick) && !own { fail tool_core.error("Write access to protected Cowork state directory is blocked: $path") }
+        let parent = try host_path.parent(work)
+        let managed = parent == .Ok(config.canonicalize(config.join(ctx.cowork_home, "chats")))
+            || parent == .Ok(config.canonicalize(config.join(ctx.cowork_home, "worktrees")))
+        let own = managed && (under_one(path, [work]) || under_one(path, [norm_cwd]))
+        if !own { fail tool_core.error("Write access to protected Cowork state directory is blocked: $path") }
     }
     let inputs = config.join(ctx.cwd, ".ModelScratchpad/workflows/inputs")
     if under_any_case(path, inputs) || under_any_case(path, config.canonicalize(inputs)) {

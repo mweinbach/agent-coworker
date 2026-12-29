@@ -86,6 +86,7 @@ priv fn protect_in(mut d: Draft, w: sandbox_core.Writable, mut held: Vec<str>) n
         // On macOS a rule for the name is enough.
         if needs_places() && w.guards_below && SandboxState.hold(entry, .Folder) {
             held.push(entry.clone())
+            d.settled.push(entry.clone())
             // Cowork may put its logins into the second one while the command runs.
             if name == ".cowork" { d.plan.hidden.push(sandbox_core.Hidden { path: entry, kind: .Folder }) } else { d.plan.read_only.push(sandbox_core.ReadOnly { path: entry }) }
             continue

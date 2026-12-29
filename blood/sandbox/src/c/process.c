@@ -78,6 +78,7 @@ int64_t cowork_sandbox_end(const char *mark, size_t len) {
         pid_t *pids = room > 256 ? calloc((size_t)room, sizeof *pids) : NULL;
         if (!pids) return -1;
         int count = proc_listallpids(pids, room * (int)sizeof *pids);
+        if (count < 0) { free(pids); return -1; }
         bool found = false;
         for (int i = 0; i < count; i++) {
             if (pids[i] <= 1 || pids[i] == getpid() || !is_marked(pids[i], name, other)) continue;

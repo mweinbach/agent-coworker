@@ -181,7 +181,7 @@ test "chats of other projects can't be read, not even what comes to be there lat
             let r = w.request(quick, "cat note ../../sessions.db; echo x >new && echo y >../two/new; ls ../..")?
             r.cwd = quick.cwd.clone()
             let done = run(r, false)
-            assert done.stdout.starts_with("note") && !done.stdout.contains("secret") && !done.stdout.contains("memories") || on_macos()
+            assert done.stdout.starts_with("note") && !done.stdout.contains("secret") && (!done.stdout.contains("memories") || on_macos())
             assert names_in(quick.cwd)? == "new note" && names_in("${own}/chats/two")? == ""
             // Nothing of it changed.
             assert std.sys.Fs.read_text("${own}/sessions.db")? == "secret" && names_in("${own}/sessions")? == "a.json"

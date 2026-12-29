@@ -42,13 +42,26 @@ priv fn trace_words(mut v: ui.View<Msg>, p: Paint, line: TraceLine, room: f32) {
 
 priv fn words(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) { caption(mut v,key,text,ink,15.0,0,false) }
 
-/// The three dots of a turn that works. Each goes round a small circle, a little behind the one before it.
+/// The three dots of a turn that works. They stay where they are while a soft light goes over them from left to right.
 fn working_dots(mut v: ui.View<Msg>, p: Paint) {
-    v.canvas_static("dots",ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+    let (dot,step,glow,soft) = (4.0f32,6.0f32,12.0f32,3.0f32)
+    // The light starts left of the dots, so that it comes in whole.
+    let way = glow+2.0*step+dot+soft
+    let style = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(p.bg,p.accent,0.35)), corners: .Circle, clip_children: true })
+    let light = ui.canvas.StrokeStyle { width: dot, ink: p.accent.with_alpha(0.7), s1: glow/way, tail_feather_px: glow, drift: .Slide { period_ns: 1_300_000_000 } }
+    v.row("dots",ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, gap: step-dot }) { mut v =>
+        v.decorative()
         for i in 0..3 {
-            let x = 4.6+5.4*i.to_f32()
-            let from = -0.68*i.to_f32()
-            c.arc(ui.canvas.Pt.new(x,10.0),1.7,from,from+0.02,ui.canvas.StrokeStyle { width: 3.8, ink: ui.Color.mix_srgb(p.bg,p.accent,0.85), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 5.1 } })
+            // Each dot cuts its own round piece out of the same light.
+            v.stack("dot-$i",ui.Box { w: .Fixed { pt: dot }, h: .Fixed { pt: dot }, style }) { mut v =>
+                v.canvas_static("light",ui.Size { w: dot, h: dot }) { mut c =>
+                    // Only the tail of a stroke can fade. Two paler ones, one behind the other, soften the front too.
+                    for k in 0..2 {
+                        let from = -glow-step*i.to_f32()-soft*k.to_f32()
+                        c.line(ui.canvas.Pt.new(from,dot/2.0),ui.canvas.Pt.new(from+way,dot/2.0),light)
+                    }
+                }
+            }
         }
     }
 }

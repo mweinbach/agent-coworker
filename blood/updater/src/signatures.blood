@@ -1,12 +1,14 @@
 /// Rune's signing domain and ten NUL-terminated fields in byte order.
 namespace updater
 
-pub fn signing_message(sequence: u64, version: str, key: str, size: u64, sha256: str) -> str fails { Error } {
+pub fn signing_message(sequence: u64, version: str, key: str, size: u64, sha256: str, line: Line = Line {}) -> str fails { Error } {
     check_field(version, "version")?
     check_field(key, "target key")?
     if size == 0 || size > MAX_PAYLOAD { fail refused("Invalid target size") }
+    check_field(line.artifact, "artifact")?
+    check_field(line.channel, "channel")?
     let hash = digest(sha256)?
-    "rune-update-v1\0target\0${APP}\0${ARTIFACT}\0${CHANNEL}\0${sequence}\0${version}\0${key}\0${size}\0sha256:${hash}\0"
+    "rune-update-v1\0target\0${APP}\0${line.artifact}\0${line.channel}\0${sequence}\0${version}\0${key}\0${size}\0sha256:${hash}\0"
 }
 
 pub fn decode_public_key(text: str) -> [u8; 32] fails { Error } {

@@ -74,7 +74,9 @@ fn stage(r: Request, p: Platform, root: str) needs { std.sys.Fs } fails { update
     if system is .Mac { std.sys.Fs.create_dir(updater.join(root,"Contents/Resources"))? }
     if include_icon { copy(icon,updater.join(root,resource),0o644,16*1024*1024)? }
     // The programs read their version here. A signed Mac bundle has no place for it beside them.
-    let own = config.Installed { version: r.version.clone(), target: match system { .Mac => "darwin-${cpu}", .Windows => r.platform.clone(), .Linux => "" } }
+    let from = r.origin
+    let target = match system { .Mac => "darwin-${cpu}", .Windows => r.platform.clone(), .Linux => if from.is_none() { "" } else { "${r.platform}-appdir" } }
+    let own = config.Installed { version: r.version.clone(), target, channel: from.channel.clone(), sequence: from.sequence, public_key: from.public_key.clone() }
     write_readable(updater.join(if system is .Mac { updater.join(root,"Contents/Resources") } else { bin.clone() },config.PACKAGE_FILE),own.body())?
     match system {
         .Mac => write_readable(updater.join(root,"Contents/Info.plist"),plist(r.version,include_icon))?

@@ -1,0 +1,104 @@
+/// The feed and the package, from the release page.
+namespace self_update
+
+/// An offer that is newer than the copy that runs.
+pub struct Offer { priv plan: updater.Plan, priv own: Own }
+
+pub struct Look { pub state: updater.State, pub offer: Option<Offer> = .None }
+
+/// What the state says when a channel has no feed yet, or nothing for this computer in it.
+pub const UNPUBLISHED: str = "unpublished"
+
+bundle Web = { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+pub fn look(own: Own) -> Look needs { Web } fails { Failure } {
+    let config = own.config()
+    let base = updater.initial(config)
+    if base.status == "disabled" { return Look { state: base } }
+    let body = feed(own) catch {
+        inference.CallError { status: .Some(404), .. } => return Look { state: updater.State { status: UNPUBLISHED, ..base.clone() } }
+        inference.CallError { .. } => fail failed("Cowork couldn't check for updates. See if you're online, and try again.")
+    }
+    let found = updater.check(config, body) catch { updater.Error { message } => fail failed("Cowork didn't accept the update it was offered. ${message}.") }
+    let state = found.state.clone()
+    // This copy can update itself, or it would have stopped above. So only a package for its platform is missing.
+    if state.status == "disabled" { return Look { state: updater.State { status: UNPUBLISHED, ..base.clone() } } }
+    let .Some(plan) = found.plan else { return Look { state } }
+    Look { state, offer: .Some(Offer { plan, own: own.clone() }) }
+}
+
+priv fn feed(own: Own) -> str needs { Web } fails { inference.CallError } {
+    let file = open(own.env.get("COWORK_UPDATE_FEED") ?? own.channel.feed_url(), own, updater.MAX_JSON)?
+    defer file.close()
+    let all = std.bytes.Bytes.new()
+    while file.next()? is .Some(piece) { all.push_bytes(piece) }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+priv fn open(address: str, own: Own, most: u64) -> model_http.Download needs { Web } fails { inference.CallError } {
+    let url = std.url.parse(address) catch { std.Malformed { .. } => fail refused("not an address") }
+    if url.scheme != "https" && !runtime_core.is_loopback(url) { fail refused("not a secure address") }
+    let ask = model_http.DownloadAsk {
+        what: "The update", url: url.clone(), user_agent: "cowork", proxies: model_http.ProxySettings.from_env(own.env),
+        limits: model_http.DownloadLimits { headers_ms: 20_000, idle_ms: 30_000, most_bytes: most },
+    }
+    model_http.Download.open(ask) { at, to =>
+        let next = runtime_core.redirected(url, at, to) catch { runtime_core.Refused { message } => return .Err(refused(message)) }
+        .Ok(next)
+    }?
+}
+
+priv fn refused(message: str) -> inference.CallError { inference.CallError { message: message.clone(), kind: .Refused } }
+
+/// Downloads the package, checks it and unpacks it beside the app. `tell` hears how far it is, and stops it with false.
+pub fn Offer.prepare(o: Offer, tell: |updater.State| -> bool) -> Ready needs { Web, std.sys.Fs, std.sys.Random } fails { Failure } {
+    let root = o.own.root()?
+    let (_,program) = o.plan.layout() catch { updater.Error { message } => fail failed("${message}.") }
+    let in_place = o.own.package.target.starts_with("windows-")
+    let work = new_work(work_parent(root, in_place))?
+    errdefer { std.sys.Fs.remove_tree(work) ?? () }
+    let payload = config.join(work, "package")
+    try { o.download(payload, tell)? } catch {
+        Failure { message } => fail failed(message)
+        inference.CallError { .. } => fail failed("The download of the update broke off. Cowork will try again later.")
+        std.sys.IoError { .. } => fail failed("Cowork couldn't save the update. Check that the disk isn't full.")
+    }
+    let tree = config.join(work, NEW)
+    let _ = o.plan.unpack(payload, tree) catch {
+        updater.Error { .. } => fail failed("The update didn't arrive as it was signed, so Cowork didn't install it.")
+        std.sys.IoError { .. } => fail failed("Cowork couldn't unpack the update. Check that the disk isn't full.")
+    }
+    std.sys.Fs.remove(payload) ?? ()
+    let mark = o.plan.checkpoint()
+    // The release page and the package have to agree, or the app would offer the same update again and again.
+    let inside = config.installed(config.join(tree, program))
+    if inside is .Some(p) && p.version == mark.version && p.target == mark.target && p.sequence == mark.sequence && p.channel == o.own.channel.id() {
+        return Ready { root, work, version: mark.version, target: mark.target }
+    }
+    fail failed("The update isn't the version that it was announced as, so Cowork didn't install it.")
+}
+
+priv fn Offer.download(o: Offer, path: str, tell: |updater.State| -> bool) needs { Web, std.sys.Fs } fails { Failure, inference.CallError, std.sys.IoError } {
+    let from = if o.own.env.get("COWORK_UPDATE_FEED") is .Some(feed) { "${feed[0..std.text.rfind(feed, "/") ?? 0]}/${updater.asset_name(o.plan.file_name()) ?? ""}" } else { o.plan.url() }
+    if !tell(o.plan.progress(0, .None)) { fail failed(STOPPED) }
+    let file = open(from, o.own, o.plan.size())?
+    defer file.close()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let begun = std.sys.Clock.now()
+    let (got, shown) = (0u64, begun)
+    while file.next()? is .Some(piece) {
+        std.sys.Fs.write_all(fd, piece)?
+        got += piece.len()
+        let now = std.sys.Clock.now()
+        if now - shown < 200_000_000 { continue }
+        shown = now
+        let ms = (now - begun) / 1_000_000
+        if !tell(o.plan.progress(got, .Some(got * 1000 / std.num.max(ms, 1)))) { fail failed(STOPPED) }
+    }
+}
+
+priv const STOPPED: str = "The update was stopped."
+
+/// What the app shows once [[Offer.prepare]] is done.
+pub fn Offer.ready_state(o: Offer) -> updater.State { o.plan.ready() }

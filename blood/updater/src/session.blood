@@ -51,12 +51,13 @@ pub fn Session.check_for_updates(mut s: Session, body: str) fails { Error } {
 
 /// Only full release artifacts. Linux packages are retained as files and never handed to a system installer.
 @derive(Copy)
-priv enum Format { Bundle, WindowsTree, AppImage, Debian }
+priv enum Format { Bundle, AppDir, WindowsTree, AppImage, Debian }
 
 priv fn Plan.format(p: Plan) -> Format fails { Error } {
     match p.mark.target {
         "darwin-aarch64" | "darwin-x86_64" => .Bundle
         "windows-x86_64" | "windows-aarch64" => .WindowsTree
+        "linux-x86_64-appdir" | "linux-aarch64-appdir" => .AppDir
         "linux-x86_64-appimage" | "linux-aarch64-appimage" => .AppImage
         "linux-x86_64-deb" | "linux-aarch64-deb" => .Debian
         _ => fail refused("Unsupported update target")
@@ -64,7 +65,9 @@ priv fn Plan.format(p: Plan) -> Format fails { Error } {
 }
 
 priv fn Format.layout(kind: Format) -> Layout {
-    if kind is .Bundle {
+    if kind is .AppDir {
+        Layout { prefix: "Cowork.AppDir", program: "Cowork.AppDir/usr/bin/cowork-desktop", executable: true }
+    } else if kind is .Bundle {
         Layout { prefix: "Cowork.app", program: "Cowork.app/Contents/MacOS/Cowork", executable: true }
     } else {
         Layout { prefix: "", program: "cowork-desktop.exe", links: false }
@@ -77,7 +80,7 @@ pub fn Plan.dry_run(p: Plan, dir: str) -> Stats needs { std.sys.Fs } fails { Err
     let path = join(dir,p.selected.file_name)
     verify_file(p.selected,path)?
     match kind {
-        .Bundle | .WindowsTree => read_archive(path,.None,Layout { expected: .Some(p.selected.clone()), ..kind.layout() })?
+        .Bundle | .AppDir | .WindowsTree => read_archive(path,.None,Layout { expected: .Some(p.selected.clone()), ..kind.layout() })?
         .AppImage | .Debian => check_installer(path,p.selected.size,kind)?
     }
 }
@@ -97,14 +100,26 @@ priv fn check_installer(path: str, size: u64, kind: Format) -> Stats needs { std
     Stats { files: 1, bytes: size }
 }
 
+/// Unpacks a downloaded payload into the new folder `tree`, in one pass that also compares it with the signed size and
+/// digest. Nothing stays if they differ.
+pub fn Plan.unpack(p: Plan, file: str, tree: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } { p.populate(file,tree)? }
+
+/// The path of the app's program inside of what [[Plan.unpack]] made, and of the folder that takes the place of the old one.
+pub fn Plan.layout(p: Plan) -> (str,str) fails { Error } {
+    let kind = p.format()?
+    if !(kind is .Bundle | .AppDir | .WindowsTree) { fail refused("This package needs an installer") }
+    let l = kind.layout()
+    (l.prefix.clone(),l.program.clone())
+}
+
 priv fn Plan.populate(p: Plan, file: str, tree: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let kind = p.format()?
-    if kind is .Bundle | .WindowsTree {
+    if kind is .Bundle | .AppDir | .WindowsTree {
         let policy = Layout { expected: .Some(p.selected.clone()), ..kind.layout() }
         let result = extract(file, tree, policy)?
         let executable = std.sys.Fs.lstat(join(tree,policy.program))?
         if !(executable.kind is .File) || executable.len == 0 { fail refused("Update has no desktop program") }
-        if kind is .Bundle && !(std.os.target() is .Windows) && executable.mode & 0o111 == 0 { fail refused("Application isn't executable") }
+        if kind is .Bundle | .AppDir && !(std.os.target() is .Windows) && executable.mode & 0o111 == 0 { fail refused("Application isn't executable") }
         return result
     }
     let result = check_installer(file,p.selected.size,kind)?

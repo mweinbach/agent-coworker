@@ -47,6 +47,7 @@ enum SettingAction {
     /// Part of the folder's settings: how much tool output stays in the chat.
     Overflow(std.json.Value),
     MakeReport, ShowReport, OpenLogs, CopySummary, ReadServer,
+    Update(UpdateAction),
 }
 
 fn State.setting_action(mut s: State, move action: SettingAction) {
@@ -103,6 +104,7 @@ fn State.setting_action(mut s: State, move action: SettingAction) {
         .OpenLogs => s.effects.push(.OpenLogs)
         .CopySummary => { s.copy_request = .Some(s.report_summary()); s.pages.report.note = "Diagnostic summary copied to clipboard." }
         .ReadServer => s.read_server()
+        .Update(a) => s.update_action(a)
     }
 }
 
@@ -157,6 +159,9 @@ struct Options {
     /// LM Studio is left out, or these models of it.
     no_studio: bool = false,
     hidden_models: Vec<str> = [],
+    /// Where new versions come from. None is the channel of this copy.
+    update_channel: Option<updater.Channel> = .None,
+    auto_update: bool = true,
     /// Flags that differ from their default, and flags that this version does not know.
     flags: std.BTreeMap<str,bool> = std.BTreeMap.new(),
 }
@@ -185,6 +190,7 @@ fn Options.saved(o: Options) -> std.json.Value {
         ("memory",loose.text(o.memory)), ("yolo",loose.flag(o.yolo)),
         ("perFolder",loose.flag(o.per_folder)), ("shared",if o.shared.encode().len() > 32768 { .Null } else { o.shared.clone() }),
         ("noStudio",loose.flag(o.no_studio)), ("hiddenModels",loose.list(texts(o.hidden_models))),
+        ("updateChannel",if o.update_channel is .Some(c) { loose.text(c.id()) } else { .Null }), ("autoUpdate",loose.flag(o.auto_update)),
     ])
 }
 
@@ -205,6 +211,8 @@ fn Options.read(v: std.json.Value, dark: bool) -> Options {
     o.shared = get(v,"shared")
     o.no_studio = get(v,"noStudio").as_bool() ?? false
     o.hidden_models = strings(v,"hiddenModels",512)
+    o.update_channel = updater.Channel.parse(string(v,"updateChannel"))
+    o.auto_update = get(v,"autoUpdate").as_bool() ?? true
     let keys = string(v,"shortcut")
     if v.get_view("shortcut").is_some() && (keys == "" || Chord.read(keys).is_some()) { o.shortcut = keys }
     let on = strings(v,"telemetry",16)

@@ -16,6 +16,9 @@ pub struct Config {
     pub repo: str = REPO,
     pub rollout_bucket: u64 = 0,
     pub floor: Option<Checkpoint> = .None,
+    pub line: Line = Line {},
+    /// When this copy was built, as the number that its release was signed with. 0 for a copy that doesn't say.
+    pub sequence: u64 = 0,
 }
 
 /// The caller keeps this across checks in trusted storage. Never reset it when an install is rolled back.
@@ -89,6 +92,11 @@ pub struct Plan {
 
 pub fn Plan.file_name(p: Plan) -> str { p.selected.file_name.clone() }
 
+/// Where the payload is. [[check]] has compared it with the only place that it may be.
+pub fn Plan.url(p: Plan) -> str { p.selected.url.clone() }
+
+pub fn Plan.size(p: Plan) -> u64 { p.selected.size }
+
 pub fn Plan.checkpoint(p: Plan) -> Checkpoint { p.mark.clone() }
 
 pub fn Plan.state(p: Plan) -> State { p.view.clone() }
@@ -101,13 +109,14 @@ pub struct Check { pub state: State, pub plan: Option<Plan> = .None }
 pub fn check(config: Config, body: str) -> Check fails { Error } {
     let base = initial(config)
     if base.status == "disabled" { return Check { state: move base } }
-    let manifest = verify_manifest(body,config.public_key,"")?
+    let manifest = verify_manifest(body,config.public_key,"",config.line)?
     let .Some(selected) = manifest.targets.get_cloned(config.target) else { return Check { state: unpublished(config) } }
     // Both tag styles are published by scripts/assemble_rune_release.ts. The URL is outside
     // the target signature. Restrict it to one encoded file in this exact repository and version.
     let asset = asset_name(selected.file_name)?
-    let ordinary = prefix(config.owner, config.repo, "v${manifest.version}")?
-    let desktop = prefix(config.owner, config.repo, "desktop-rune-v${manifest.version}")?
+    let (one,other) = if config.line.channel == Channel.Dev.id() { ("blood-dev-","blood-dev-") } else { ("v","desktop-rune-v") }
+    let ordinary = prefix(config.owner, config.repo, "${one}${manifest.version}")?
+    let desktop = prefix(config.owner, config.repo, "${other}${manifest.version}")?
     if selected.url != "${ordinary}${asset}" && selected.url != "${desktop}${asset}" { fail refused("Unexpected payload location") }
     let mark = Checkpoint {
         target: config.target.clone(), sequence: manifest.sequence, sha256: selected.sha256.clone(), version: manifest.version.clone(),
@@ -115,7 +124,9 @@ pub fn check(config: Config, body: str) -> Check fails { Error } {
     if config.floor is .Some(previous) { monotonic(previous,mark)? }
     if config.rollout_bucket >= 100 { fail refused("Invalid rollout bucket") }
     let current = version_of(config.current_version)?
-    let newer = is_newer(manifest.version,current)?
+    // Channels number their versions differently, so between two of them only the time of the build says which is newer.
+    // An older one is never offered: it may refuse chats that this copy has converted.
+    let newer = if config.sequence > 0 { manifest.sequence > config.sequence } else { is_newer(manifest.version,current)? }
     if !newer || (!manifest.required && config.rollout_bucket >= manifest.rollout_percent) {
         return Check { state: State { status: "up-to-date", version: .Some(config.current_version.clone()), ..base.clone() } }
     }
@@ -143,7 +154,7 @@ pub fn Plan.progress(p: Plan, received: u64, rate: Option<u64>) -> State {
     }
 }
 
-fn Plan.ready(p: Plan) -> State { State { status: "downloaded", download_progress: .Some(100.0), ..p.view.clone() } }
+pub fn Plan.ready(p: Plan) -> State { State { status: "downloaded", download_progress: .Some(100.0), ..p.view.clone() } }
 
 /// The feed's SemVer policy compares numeric components and prerelease identifiers. Build metadata has no precedence.
 /// Fail closed for invalid versions. No lexical fallback or overflow to a smaller version.

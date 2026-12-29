@@ -20,7 +20,7 @@ priv fn usage(cmd: str) -> str {
         "keygen" | "public-key" => ""
         "pack" => " --src <SRC> --out <OUT> [--root-prefix <ROOT_PREFIX>] [--level <LEVEL>]"
         "manifest" => " --fragments-dir <DIR> --version <VERSION> --tag <TAG> [--owner <OWNER>] [--repo <REPO>] --sequence <SEQUENCE> [--notes <NOTES>] --out <OUT> [--unsigned]"
-        "verify" => " --manifest <MANIFEST> --public-key <PUBLIC_KEY> [--dir <DIR>] [--version <VERSION>] [--tag <TAG>] [--owner <OWNER>] [--repo <REPO>] [--require-targets <TARGETS,...>]"
+        "verify" => " --manifest <MANIFEST> --public-key <PUBLIC_KEY> [--dir <DIR>] [--version <VERSION>] [--tag <TAG>] [--owner <OWNER>] [--repo <REPO>] [--require-targets <TARGETS,...>] [--channel <CHANNEL>]"
         _ => return USAGE
     }
     "Usage: cowork-release ${cmd}${args}"
@@ -42,7 +42,7 @@ priv fn accepts(cmd: str, key: str) -> bool {
     match cmd {
         "pack" => key is "--src" | "--out" | "--root-prefix" | "--level"
         "manifest" => key is "--fragments-dir" | "--version" | "--tag" | "--owner" | "--repo" | "--sequence" | "--notes" | "--out" | "--unsigned"
-        "verify" => key is "--manifest" | "--public-key" | "--dir" | "--version" | "--tag" | "--owner" | "--repo" | "--require-targets"
+        "verify" => key is "--manifest" | "--public-key" | "--dir" | "--version" | "--tag" | "--owner" | "--repo" | "--require-targets" | "--channel"
         _ => false
     }
 }

@@ -9,6 +9,12 @@ pub struct Installed {
     pub version: str,
     /// The name of its downloads in a release, such as `windows-x86_64`. Empty for a package that can't update itself.
     pub target: str,
+    /// The channel that it came from: `stable`, `dev` or nothing.
+    pub channel: str = "",
+    /// When it was built. A release is signed with the same number.
+    pub sequence: u64 = 0,
+    /// The key that signs its updates. Without one it can't update itself.
+    pub public_key: str = "",
 }
 
 /// `program` is the path of a program of Cowork.
@@ -36,6 +42,10 @@ pub fn Installed.body(i: Installed) -> str {
     let o = std.json.object()
     o.push("version", .Str { value: i.version.clone() })
     o.push("target", .Str { value: i.target.clone() })
+    if i.channel != "" { o.push("channel", .Str { value: i.channel.clone() }) }
+    // As text, since a number of JSON has no room for all of 64 bits.
+    if i.sequence > 0 { o.push("sequence", .Str { value: "${i.sequence}" }) }
+    if i.public_key != "" { o.push("publicKey", .Str { value: i.public_key.clone() }) }
     o.finish().encode()
 }
 
@@ -45,7 +55,12 @@ priv fn Installed.read(body: str) -> Option<Installed> {
     if version == "" || version.len() > 64 || !plain(version) { return .None }
     let target = text_of(v, "target")
     if target.len() > 64 || !plain(target) { return .None }
-    .Some(Installed { version, target })
+    // A package from before there were channels has none of these.
+    let channel = text_of(v, "channel")
+    let sequence = std.num.parse_u64(text_of(v, "sequence")) ?? 0
+    let public_key = text_of(v, "publicKey")
+    if channel.len() > 32 || !plain(channel) || public_key.len() > 64 { return .None }
+    .Some(Installed { version, target, channel, sequence, public_key })
 }
 
 priv fn text_of(v: std.json.Value, key: str) -> str {
@@ -62,7 +77,8 @@ test "a packaged program knows its version, beside it, through a link and in a M
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
-        let app = Installed { version: "1.4.0", target: "darwin-aarch64" }
+        let app = Installed { version: "1.4.0", target: "darwin-aarch64", channel: "dev", sequence: 1_797_433_266, public_key: "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=" }
+        assert Installed.read(r#"{"version":"1.4.0","target":"darwin-aarch64"}"#) == .Some(Installed { version: "1.4.0", target: "darwin-aarch64" })
         for at in ["bin", "App/Contents/MacOS", "App/Contents/Helpers", "App/Contents/Resources", "plain"] { std.sys.Fs.make_dir_all(join(tmp.path(), at))? }
         for at in ["bin/cowork", "App/Contents/Helpers/cowork", "plain/cowork"] { std.sys.write_text(join(tmp.path(), at), "x")? }
         std.sys.write_text(join(tmp.path(), "bin/$PACKAGE_FILE"), app.body())?

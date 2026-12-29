@@ -46,13 +46,13 @@ Omit the flag to test layouts with inert binaries or on another operating system
 
 ## Publish a dev build
 
-`.github/workflows/blood-dev-release.yml` builds Blood for Mac, Windows and Linux from main and puts the packages on the releases page as the prerelease `blood-dev-VERSION`. No installed Cowork takes it for an update: apps read `latest.json` of GitHub's latest release, a prerelease is never that one, and it has no update feed of its own. `sign-macos.sh` signs the Mac app with the certificate of the Rust releases and has Apple notarize it.
+`.github/workflows/blood-dev-release.yml` builds Blood for Mac, Windows and Linux from main and puts the packages on the releases page as the prerelease `blood-dev-VERSION`. Copies of the Blood app on the dev channel update themselves to it. The Rust app and the stable channel aren't offered it: they read GitHub's latest release, and a prerelease is never that one. The feed is signed by `sign-feed.mjs` with the key of the Rust releases (`COWORK_UPDATER_SIGNING_KEY`), and replaced last. `sign-macos.sh` signs the Mac app with the certificate of the Rust releases and has Apple notarize it.
 
 ```sh
 gh api -X POST repos/OWNER/REPO/actions/workflows/blood-dev-release.yml/dispatches -f ref=main -f 'inputs[publish]=true'
 ```
 
-Leave `publish` out to build, sign and start the packages without publishing them.
+Leave `publish` out to build, sign, start and update the packages without publishing them. There is no workflow for Blood's stable channel yet, so nobody has been offered anything on it.
 
 ## Inputs and layouts
 
@@ -62,9 +62,9 @@ The command takes the platform, a numeric `major.minor.patch` version, an input 
 | --- | --- | --- |
 | `macos-aarch64`, `macos-x86_64` | `Cowork Blood.app` with its own identifier, Info.plist and Contents/Resources | `.app.tar.zst` rooted at `Cowork.app`, with `darwin-<cpu>` |
 | `windows-aarch64`, `windows-x86_64` | `Cowork Blood` with all three .exe files and `vcruntime140.dll` at its root | `.tar.zst` at the install-directory root, with `windows-<cpu>` |
-| `linux-aarch64`, `linux-x86_64` | `Cowork.AppDir` with `AppRun`, a desktop entry and the three programs in `usr/bin`, with `libwgpu_native.so` | A development `.AppDir.tar.zst` checked by private extraction. Only prebuilt `Cowork.AppImage` and `Cowork.deb` inputs generate native `linux-<cpu>-appimage` and `linux-<cpu>-deb` targets |
+| `linux-aarch64`, `linux-x86_64` | `Cowork.AppDir` with `AppRun`, a desktop entry and the three programs in `usr/bin`, with `libwgpu_native.so` | A development `.AppDir.tar.zst` checked by private extraction. With an update channel its target is `linux-<cpu>-appdir`. Only prebuilt `Cowork.AppImage` and `Cowork.deb` inputs generate native `linux-<cpu>-appimage` and `linux-<cpu>-deb` targets |
 
-Each package has a `cowork-package.json` with its version and update target, beside the programs or in `Contents/Resources` on a Mac. The programs read it for `--version`, and the app shows it under **Settings → Updates**.
+Each package has a `cowork-package.json` with its version and update target, and with its channel, sequence and public key if it can update itself, beside the programs or in `Contents/Resources` on a Mac. The programs read it for `--version`, and the app shows it under **Settings → Updates**.
 
 The Windows programs need Microsoft's `vcruntime140.dll`, which a new computer doesn't have. Put it beside them in the input directory, from `VC\Redist\MSVC\<version>\<x64 or arm64>\Microsoft.VC*.CRT` in the folder of Visual Studio. The packager refuses to work without it.
 
@@ -74,7 +74,14 @@ The Mac launch program is `Contents/MacOS/Cowork`. Its sibling is `cowork-server
 
 ## Update and uninstall
 
-A package can't update itself, as it has no release key. Quit Cowork and put the new version in the place of the old one. Chats, settings and keys are in `~/.cowork-blood-desktop`, outside the package, and the new version opens them. An older version refuses chats that a newer one has converted.
+A package made with `--channel`, `--sequence` and `--public-key` updates itself. Shortly after it opens, and then every hour (dev) or six hours (stable), the app reads the signed feed of its channel. It downloads a newer build beside itself, checks it, and takes its place when Cowork closes, or right away with **Restart to update**. Chats, settings and keys are in `~/.cowork-blood-desktop`, outside the package, and the new version opens them.
+
+- **Channels.** `stable` reads `cowork-blood-stable.json` of the latest release, and `dev` reads `cowork-blood-dev.json` of the prerelease `blood-dev-channel`. The choice is in **Settings, Updates**. A copy starts on the channel that it came from. The signatures name the app and the channel, so a build of one never passes for one of the other, or for the Rust app.
+- **Newer** means built later: the feed and `cowork-package.json` have the same `sequence`, the time of the build. Someone who goes from dev to stable keeps the newer build until the next stable release, because an older version refuses chats that a newer one has converted.
+- **By hand.** `cowork-desktop --update` (close Cowork first) does the same without a window and says each step. It stays on the channel that the copy came from, unless `--channel stable` or `--channel dev` follows. `COWORK_UPDATE_FEED` names another feed, with the packages beside it, for tests. The signature still has to fit the key in the package.
+- **Without those three options**, or from a folder that Cowork can't write to, the app says so and has to be replaced by hand. That includes `blood-dev-2026.12.28`, which came before all this.
+
+`node delivery/try-update.mjs PACKAGE ARCHIVE TARGET VERSION SEQUENCE` lets an older copy of a package update itself on this computer, with a key made for it. The package `self_update` does the work, and `updater` decides what is acceptable.
 
 To uninstall, delete the package. Your data stays for the next installation. To remove that too, delete `~/.cowork-blood-desktop`. Projects keep a `.cowork` folder with their own settings. If you came from the Rust app, its `~/.cowork` isn't touched by either.
 

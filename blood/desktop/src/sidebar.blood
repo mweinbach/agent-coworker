@@ -28,6 +28,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, drawe
                 }
                 hairline(mut v,"rule",p)
                 spacer(mut v,"above-settings",4.0)
+                update_offer(s,mut v,p)
                 side_link(mut v,p,"settings","side-settings","Settings",s.screen == .Settings,.Navigate(.Settings))
             }
             if !drawer { divider(mut v,p) }
@@ -68,6 +69,11 @@ fn side_row(mut v: ui.View<Msg>, p: Paint, key: str, chosen: bool, left: f32, mo
         v.on_click(move msg)
         body(mut v)
     }
+}
+
+/// The line at the bottom of the sidebar, once a new version only waits for the app to close.
+priv fn update_offer(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.update.ready.is_some() { side_link(mut v,p,"update","rotate-cw","Restart to update",false,.Set(.Update(.Restart))) }
 }
 
 priv fn side_link(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chosen: bool, move msg: Msg, muted: bool = false) {

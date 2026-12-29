@@ -32,6 +32,13 @@ file-starters
 diagnostics
 settings-general
 settings-updates
+settings-updates-newest
+settings-updates-loading
+settings-updates-ready
+settings-updates-manual
+settings-updates-stable
+settings-updates-problem
+update-offer
 markdown
 reconnecting
 preview-error
@@ -350,7 +357,7 @@ fn fixture(name: str) -> State {
         "settings-backups" | "settings-backups-empty" | "settings-backups-many" | "backup-restore" => s.backup_fixture(name)
         "settings-usage" | "usage-models" | "usage-sessions" | "usage-workspaces" | "usage-stopped" | "usage-estimates" | "usage-empty" | "usage-limit" | "usage-error" => s.usage_scene(name)
         "settings" | "settings-general" => s.screen = .Settings
-        "settings-updates" => { s.screen = .Settings; s.settings = .Updates }
+        "settings-updates" | "settings-updates-newest" | "settings-updates-loading" | "settings-updates-ready" | "settings-updates-manual" | "settings-updates-stable" | "settings-updates-problem" | "update-offer" => s.updates_scene(name)
         "credential-error" | "account-switch" => {
             s.screen = .Settings
             s.settings = .Models

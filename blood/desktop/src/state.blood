@@ -21,7 +21,7 @@ struct State {
     mode: Mode = .Main,
     root: str = "",
     release: updater.Config = developer_build(),
-    release_result: Option<updater.State> = .None,
+    update: UpdateDesk = UpdateDesk {},
     profile_loaded: bool = false,
     previous_exit_unclean: bool = false,
     collector: Marker = .Disabled,
@@ -280,7 +280,6 @@ enum Effect {
     Remember,
     /// Writes the chats of every folder into the desktop home.
     KeepChats,
-    CheckRelease,
     OpenUrl(str),
     /// Asks for the address of a page that the server stored, and opens one in the browser.
     Page(str), ShowPage(str),
@@ -331,7 +330,7 @@ enum Msg {
     Rename, Pin(bool), Archive(bool), Fork, Retry, Trace, ToggleTools, ToggleArchived,
     UseModel(u64), SetModel, SettingsSave, Attach, Attached(str), Detach(u64),
     Workspace(str), OpenTyped(bool), ChooseFolder, Reconnect, Approve(u64,bool), Answer(u64,AnswerMove),
-    Theme(bool), Accent(Accent), Contrast, CheckRelease, Quit, Dismiss,
+    Theme(bool), Accent(Accent), Contrast, Quit, Dismiss,
     Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
     Sheet(SheetAction),
     Browse(str), ViewFile(str), SaveCopy, Zoom(i32), CloseFile,
@@ -467,8 +466,8 @@ fn State.act(mut s: State, move msg: Msg) {
             else { s.quit = true }
         }
         .ConfirmClose => if s.verifying_exit { s.quit = true }
-        .KeepOpen => s.verifying_exit = false
-        .ResolveTurn => { s.verifying_exit = false; s.screen = .Chat }
+        .KeepOpen => { s.verifying_exit = false; s.update.restart = false }
+        .ResolveTurn => { s.verifying_exit = false; s.update.restart = false; s.screen = .Chat }
         .Scroll(delta) => { s.chat.rolled = true; s.feed.pan(delta) }
         .Latest => { s.feed.follow = true; s.feed.settle() }
         .ToggleDetails => s.feed.expanded = !s.feed.expanded
@@ -619,7 +618,6 @@ fn State.act(mut s: State, move msg: Msg) {
         .Accent(accent) => { s.accent = accent; s.lend_look(); s.effects.push(.Remember) }
         .Contrast => { s.contrast = !s.contrast; s.lend_look(); s.effects.push(.Remember) }
         .SettingsSave => s.effects.push(.Remember)
-        .CheckRelease => s.effects.push(.CheckRelease)
         .Attach => s.effects.push(.Attach)
         .Attached(path) => {
             if attachment_name(s.root,path).is_none() { s.error = "Choose a file in this project with a short, single-line name."; return }

@@ -8,6 +8,7 @@ pub struct Settings {
     pub owner: str = updater.OWNER,
     pub repo: str = updater.REPO,
     pub notes: str = "",
+    pub line: updater.Line = updater.Line {},
 }
 
 pub struct Output { pub body: str, pub count: u64 }
@@ -36,7 +37,7 @@ pub fn assemble(settings: Settings, fragments: [str], sign: |str| -> Option<str>
             let hash = updater.digest(updater.text_field(node, "sha256")?)?
             if targets.contains(key) { fail updater.refused("Duplicate update target") }
             let path = updater.asset_name(name)?
-            let message = updater.signing_message(settings.sequence, version, key, size, hash)?
+            let message = updater.signing_message(settings.sequence, version, key, size, hash, settings.line)?
             let target = updater.Target {
                 url: "${prefix}${path}", file_name: move name, size, sha256: move hash, signature: sign(message) ?? "",
             }
@@ -46,19 +47,19 @@ pub fn assemble(settings: Settings, fragments: [str], sign: |str| -> Option<str>
     if targets.is_empty() { fail updater.refused("Manifest must contain at least one target") }
     let notes = settings.notes.trim()
     if notes.len() > 64 * 1024 { fail updater.refused("Release notes are too long") }
-    let body = write_manifest(settings.sequence, version, notes, targets)?
+    let body = write_manifest(settings, version, notes, targets)?
     if body.len() > updater.MAX_JSON { fail updater.refused("Release metadata is too large") }
     Output { body, count: targets.len() }
 }
 
-priv fn write_manifest(sequence: u64, version: str, notes: str, targets: std.BTreeMap<str, updater.Target>) -> str fails { updater.Error } {
+priv fn write_manifest(settings: Settings, version: str, notes: str, targets: std.BTreeMap<str, updater.Target>) -> str fails { updater.Error } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_u64("schema", 1)
     w.field_str("app", updater.APP)
-    w.field_str("artifact", updater.ARTIFACT)
-    w.field_str("channel", updater.CHANNEL)
-    w.field_u64("sequence", sequence)
+    w.field_str("artifact", settings.line.artifact)
+    w.field_str("channel", settings.line.channel)
+    w.field_u64("sequence", settings.sequence)
     w.key("release")
     w.begin_object()
     w.field_str("version", version)

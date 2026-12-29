@@ -20,6 +20,19 @@ pub struct Request {
     pub binaries: str,
     pub destination: str,
     pub icon: str = "",
+    pub origin: Origin = Origin {},
+}
+
+/// What a package needs to update itself: its channel, the number that its release is signed with, and the public key.
+pub struct Origin { pub channel: str = "", pub sequence: u64 = 0, pub public_key: str = "" }
+
+fn Origin.is_none(o: Origin) -> bool { o.channel == "" && o.sequence == 0 && o.public_key == "" }
+
+/// All of it or nothing. With only a part, the app would find out on someone's computer.
+fn Origin.check(o: Origin) fails { updater.Error } {
+    if o.is_none() { return }
+    if updater.Channel.parse(o.channel).is_none() || o.sequence == 0 { fail updater.refused("Expected --channel stable or dev, and a --sequence") }
+    let _ = updater.decode_public_key(o.public_key)?
 }
 
 pub struct Programs { pub desktop: str, pub server: str, pub cli: str }
@@ -71,6 +84,7 @@ fn assemble(request: Request) -> Installation needs { std.sys.Fs, std.sys.Random
     if !host_path.is_abs(dest) { fail updater.refused("Provide an absolute path to a NEW scratch directory") }
     let p = platform(request.platform)?
     check_version(request.version)?
+    request.origin.check()?
     if !(std.sys.Fs.lstat(request.binaries)?.kind is .Dir) { fail updater.refused("Expected a real binary directory") }
     std.sys.Fs.create_dir_mode(dest, 0o700)?
     errdefer { std.sys.Fs.remove_tree(dest) ?? () }

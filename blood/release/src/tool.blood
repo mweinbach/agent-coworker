@@ -98,9 +98,14 @@ priv fn verify_file_set(a: Options) needs { std.sys.Fs, std.sys.Stdio } fails { 
     let prefix = if a.values.get_cloned("--tag") is .Some(tag) {
         updater.prefix(a.value("--owner",updater.OWNER), a.value("--repo",updater.REPO), tag)?
     } else { "" }
+    // The feeds of the Blood app say their channel. Without one it's the feed of the Rust app.
+    let line = if a.values.get_cloned("--channel") is .Some(id) {
+        let channel = updater.Channel.parse(id) ?? fail updater.refused("Unknown channel ${id}")
+        channel.line()
+    } else { updater.Line {} }
     let params = updater.Verification {
         public_key: a.value("--public-key",""), expected_version: a.values.get_cloned("--version"),
-        expected_prefix: prefix, require_targets: a.required.clone(),
+        expected_prefix: prefix, require_targets: a.required.clone(), line,
     }
     let report = updater.verify(updater.metadata(path)?, dir, params)?
     std.sys.Stdio.eprintln("[cowork-release] verified ${path} v${report.version} (${report.targets.len()} target(s): ${std.text.join(report.targets,", ")})")

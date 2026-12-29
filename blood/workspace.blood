@@ -125,6 +125,7 @@ Workspace {
         "desktop",
         "cli",
         "updater",
+        "self_update",
         "release",
         "release_tool",
         "delivery",

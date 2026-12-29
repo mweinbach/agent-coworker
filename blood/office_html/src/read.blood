@@ -602,12 +602,17 @@ fn Reader.open_table_part(mut r: Reader, name: str) -> bool {
     if r.tables.len() == 0 {
         // Excel can leave out the table around its rows.
         if name != "tr" && !is_cell(name) { return false }
+        if r.stack.len() + 8 > MAX_DEPTH {
+            r.is_cut = true
+            r.end_paragraph()
+            return false
+        }
         r.open(Tag { name: "table" })
     }
     r.close_open("td")
     r.close_open("th")
     if !is_cell(name) { r.close_open("tr") }
-    if r.tables.len() == 0 { return true }
+    if r.tables.len() == 0 { return false }
     let table = r.tables.len() - 1
     if name == "thead" { r.tables[table].in_head = true }
     if name == "tr" || is_cell(name) && !r.tables[table].has_row {

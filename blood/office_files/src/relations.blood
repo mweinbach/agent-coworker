@@ -199,6 +199,7 @@ pub fn Package.set_relations(mut p: Package, owner: str, all: [NewRelation]) fai
 
 /// Changes where a relation leads. Nothing happens without it.
 pub fn Package.retarget(mut p: Package, owner: str, id: str, to: To) fails { Error } {
+    if !p.has(relations_path(owner)) { return }
     let list = p.open_relations(owner)?
     let wanted = p.written_target(owner, to)
     for node in p.trees[list].elements(p.trees[list].root()) {

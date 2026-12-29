@@ -263,3 +263,16 @@ test "media are listed with their types" {
     assert all[1].sha256 == "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
     assert a.read_media("ppt/media/") { name => name.ends_with("b.jpg") }?.len() == 1
 }
+
+test "comments over the u16 limit are refused" {
+    let max_comment: Vec<u8> = Vec.filled(65535, 'c')
+    let w = ArchiveWriter.new()
+    w.add("a.txt", "a", false)
+    let ok = ArchiveWriter.finish(move w, max_comment)?
+    assert Archive.open(move ok, .Office)?.comment().len == 65535
+    let too_long: Vec<u8> = Vec.filled(65536, 'c')
+    let w = ArchiveWriter.new()
+    w.add("a.txt", "a", false)
+    let refused = try { ArchiveWriter.finish(move w, too_long)? }
+    assert refused is .Err(Error { message: "The file comment is too large." })
+}

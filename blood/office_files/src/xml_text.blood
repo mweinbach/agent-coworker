@@ -151,7 +151,13 @@ fn push_unescaped(mut out: std.bytes.Bytes, b: [u8], from: u64, to: u64) {
         out.push_bytes(b[at..start])
         if start == to { return }
         // The longest entity is `&#x10FFFF;`, and zeros may come before the number.
-        let end = std.bytes.find_byte(b, start, std.num.min(to, start + 40), ';')
+        let limit = std.num.min(to, start + 40)
+        let end = std.bytes.find_byte(b, start, limit, ';')
+        if end == limit {
+            out.push_byte('&')
+            at = start + 1
+            continue
+        }
         match entity(b[start + 1..end]) {
             .Some(c) => {
                 let text = std.text.from_scalar(c)

@@ -409,3 +409,19 @@ test "old drawings with loose line breaks can be read" {
     let is_refused = try { let _ = p.read_xml("a.xml")?; false } catch { Error { .. } => true }
     assert is_refused
 }
+
+test "a newly added lowercase content types part is written once" {
+    let p = Package.open(build_package([("a.xml", "<a/>")])?, .Word)?
+    p.set("[content_types].xml", "<Types/>")
+    let saved = p.save()?
+    let names = Archive.open(move saved, .Office)?.names()
+    assert names == ["a.xml", "[content_types].xml"]
+}
+
+test "retargeting a missing relation does not create a rels part" {
+    let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/_rels/.rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/></Types>"
+    let p = Package.open(build_package([(CONTENT_TYPES, types.clone()), ("_rels/.rels", "<Relationships/>"), ("a.xml", "<a/>")])?, .Word)?
+    p.retarget("a.xml", "rId1", .Address("https://example.com"))?
+    assert !p.has("_rels/a.xml.rels")
+    assert p.text(CONTENT_TYPES)? == types
+}

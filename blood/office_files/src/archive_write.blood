@@ -135,6 +135,7 @@ pub fn ArchiveWriter.len(w: ArchiveWriter) -> u64 { w.out.len() + w.directory.le
 /// The whole file, with a comment that is usually empty.
 pub fn ArchiveWriter.finish(move w: ArchiveWriter, comment: [u8]) -> Vec<u8> fails { Error } {
     if w.count > MAX_ENTRIES { fail error("The file has too many parts.") }
+    if comment.len > 65535 { fail error("The file comment is too large.") }
     if w.len() + comment.len > MAX_PACKAGE { fail error("The file would become too large to open again.") }
     let start = w.out.len().to_u32()
     let size = w.directory.len().to_u32()

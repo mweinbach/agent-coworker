@@ -1,0 +1,16 @@
+namespace odf
+
+fn equation_of(body: str) -> str fails { office_files.Error } {
+    let source = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\">$body</math>"
+    let f = Files { trees: [office_files.Xml.parse(source, .Word)?] }
+    let work = Work {}
+    equation(f, mut work, f.root(0)) ?? "none"
+}
+
+test "math runs keep supplementary-plane Unicode symbols" {
+    let made = equation_of("<mi>\u{1d465}</mi><mo>+</mo><mi>\u{211d}</mi><mi>\u{1d49c}</mi><mtext>a\u{fffe}\u{ffff}\u{2062}b\tc\nd</mtext>")?
+    assert made.contains("<m:t xml:space=\"preserve\">\u{1d465}</m:t>")
+    assert made.contains("<m:t xml:space=\"preserve\">\u{211d}</m:t>")
+    assert made.contains("<m:t xml:space=\"preserve\">\u{1d49c}</m:t>")
+    assert made.contains("<m:t xml:space=\"preserve\">ab c d</m:t>")
+}

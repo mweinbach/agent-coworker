@@ -33,3 +33,17 @@ test "what no reader makes is written too" {
     assert html.contains("<thead><tr></tr></thead></table>")
     let _ = read(html)
 }
+
+test "continuation after a nested list stays in its item" {
+    let outer = ListMark { list: 1, level: 0 }
+    let inner = ListMark { list: 2, level: 1 }
+    let cont = ListMark { list: 1, level: 0, continues: true }
+    let rich = Rich {
+        blocks: [
+            .Paragraph(Paragraph { list: .Some(outer), inlines: [text_of("a", Look {})] }),
+            .Paragraph(Paragraph { list: .Some(inner), inlines: [text_of("sub", Look {})] }),
+            .Paragraph(Paragraph { list: .Some(cont), inlines: [text_of("b", Look {})] }),
+        ],
+    }
+    assert write(rich) == "<ul><li><p>a</p><ul><li><p>sub</p></li></ul><p>b</p></li></ul>"
+}

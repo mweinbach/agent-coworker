@@ -188,11 +188,35 @@ pub fn Xml.text_node(mut x: Xml, text: str) -> NodeId { x.new_node(.Text, 0, esc
 /// the file uses.
 pub fn Xml.fragment(mut x: Xml, text: str) -> NodeId fails { Error } {
     if text.len() > MAX_XML_BYTES { fail error("The XML is too large.") }
+    if x.present_nodes() >= MAX_XML_NODES { fail error("The XML has too many elements.") }
+    let part = Xml {
+        source: "", dialect: x.dialect, nodes: [], texts: [], names: [Name { full: "", tag: "" }],
+        name_places: std.BTreeMap.new(), root: 0, root_at: Range {},
+        prefixes: [], is_strict: false, history: History.new(),
+    }
+    let (part_root, _) = part.read(text, false)?
+    if x.present_nodes() + part.nodes.len() > MAX_XML_NODES { fail error("The XML has too many elements.") }
     x.start_change()
-    let first = x.nodes.len()
-    let (root, _) = x.read(text, false)?
-    for i in first..x.nodes.len() { if x.nodes[i].kind == .Element { x.adopt_prefixes(i.to_u32()) } }
-    .{ at: root }
+    let offset = x.nodes.len().to_u32()
+    let text_offset = x.texts.len().to_u32()
+    let names: Vec<u32> = Vec.filled(part.names.len(), 0)
+    for i in 1..part.names.len() {
+        names[i] = x.intern(part.names[i].full.clone(), part.names[i].tag.clone())
+    }
+    for i in 0..part.texts.len() { x.texts.push(part.texts[i].clone()) }
+    for i in 0..part.nodes.len() {
+        let moved = part.nodes[i]
+        if moved.kind == .Element { moved.name = names[moved.name.to_u64()] }
+        moved.from += text_offset
+        if moved.parent != NONE { moved.parent += offset }
+        if moved.first != NONE { moved.first += offset }
+        if moved.last != NONE { moved.last += offset }
+        if moved.next != NONE { moved.next += offset }
+        if moved.before != NONE { moved.before += offset }
+        let _ = x.push_node(moved)
+    }
+    for i in offset.to_u64()..x.nodes.len() { if x.nodes[i].kind == .Element { x.adopt_prefixes(i.to_u32()) } }
+    .{ at: part_root + offset }
 }
 
 /// Writes the names in a new tag with the prefixes of the file.

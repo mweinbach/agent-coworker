@@ -53,6 +53,10 @@ test "white space becomes one space" {
 
 test "text of XML" {
     assert unescape("a &amp;&lt;&#65;&#x42;&apos; &nbsp; &bad; & b") == "a &<AB' &nbsp; &bad; & b"
+    assert unescape("&amp &#65 &#x42 &amp;") == "&amp &#65 &#x42 &"
+    assert plain_text("&amp\r;") == "&amp\n;"
+    let long_ref = "&#${std.text.repeat("0", 36)}65x"
+    assert unescape(long_ref) == long_ref
     assert plain_text("a\r\nb<![CDATA[<&amp;]]>&gt;\r") == "a\nb<&amp;>\n"
     assert local_name("w:p") == "p"
     assert local_name("p") == "p"

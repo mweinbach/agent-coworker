@@ -420,3 +420,35 @@ test "a node that was undone is not in the document" {
     assert x.restore(later)
     assert x.is_attached(made)
 }
+
+test "strict namespaces are detected on default xmlns and unindexed prefixes" {
+    let sheet_xml = Xml.parse("<worksheet xmlns=\"http://purl.oclc.org/ooxml/spreadsheetml/main\"/>", .Sheet)?
+    assert sheet_xml.is_strict()
+    let slide_xml = Xml.parse("<p:sld xmlns:p=\"http://purl.oclc.org/ooxml/presentationml/main\"/>", .Slide)?
+    assert slide_xml.is_strict()
+    let word_default = Xml.parse("<document xmlns=\"http://purl.oclc.org/ooxml/wordprocessingml/main\"/>", .Word)?
+    assert word_default.is_strict()
+    let transitional = Xml.parse("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>", .Sheet)?
+    assert !transitional.is_strict()
+    let attr_only = Xml.parse("<worksheet other=\"http://purl.oclc.org/ooxml/spreadsheetml/main\"/>", .Sheet)?
+    assert !attr_only.is_strict()
+}
+
+test "a failed fragment leaves the tree unchanged and keeps redo history" {
+    let x = Xml.parse("<a><b/></a>", .Word)?
+    let start = x.version()
+    let root = x.root()
+    x.set_attr(root, "k", "1")
+    let after = x.version()
+    assert x.restore(start)
+    let nodes_before = x.nodes.len()
+    let texts_before = x.texts.len()
+    let failed = try { x.fragment("<w:p><w:r></w:p>")? }
+    assert failed is .Err(Error { .. })
+    assert x.is_unchanged()
+    assert x.nodes.len() == nodes_before
+    assert x.texts.len() == texts_before
+    assert x.has_version(after)
+    assert x.restore(after)
+    assert x.attr(root, "k") == .Some("1")
+}

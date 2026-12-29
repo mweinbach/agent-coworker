@@ -95,3 +95,11 @@ test "tables too deep are read as text" {
     assert words(nested.text()) == "aaaaaaaaabbbbbbbbb"
     assert read("${"<i>".repeat(150)}<table><tr><td>a</table>b").text() == "a\nb"
 }
+
+test "bare table parts near max depth do not wedge later tables" {
+    let rich = read("${"<i>".repeat(195)}<tr><td>a</td></tr>${"</i>".repeat(195)}<table><tr><td>b</td></tr></table>")
+    assert rich.is_cut
+    let tables: u64 = 0
+    for block in rich.blocks { if block is .Table(_) { tables += 1 } }
+    assert tables == 1
+}

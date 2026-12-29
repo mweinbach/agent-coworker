@@ -343,12 +343,14 @@ fn Xml.read_root(mut x: Xml) {
     let a = Attributes.new(tag)
     while a.next() {
         let key = tag[a.key.from..a.key.to]
-        if !key.starts_with("xmlns:") { continue }
+        let is_default = key == "xmlns"
+        if !is_default && !key.starts_with("xmlns:") { continue }
         let uri = unescape(tag[a.value.from..a.value.to])
+        if uri.starts_with("http://purl.oclc.org/ooxml/") { is_strict = true }
+        if is_default { continue }
         let space = space_of_uri(uri)
         if space == NO_SPACE { continue }
         if prefixes[space] == "" { prefixes[space] = "${key[6..]}" }
-        if uri.starts_with("http://purl.oclc.org/ooxml/") { is_strict = true }
     }
     x.prefixes = prefixes
     x.is_strict = is_strict

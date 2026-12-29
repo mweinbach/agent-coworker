@@ -476,11 +476,16 @@ pub fn Package.save_with(p: Package, new: [NewPart]) -> Vec<u8> fails { Error } 
     let entries = p.archive.entries.len()
     for i in 0..entries { p.write_part(mut w, i, new, own)? }
     // Readers expect the types first.
+    let types_at: Option<u64> = .None
     if p.places.get_cloned(std.text.ascii_lower_str(CONTENT_TYPES)) is .Some(at) {
-        if at.to_u64() >= entries { p.write_part(mut w, at.to_u64(), new, own)? }
+        let index = at.to_u64()
+        if index >= entries {
+            p.write_part(mut w, index, new, own)?
+            types_at = .Some(index)
+        }
     }
     let added: Vec<(str, u64)> = []
-    for i in entries..p.parts.len() { if p.parts[i].name != CONTENT_TYPES { added.push(("${p.parts[i].name}", i)) } }
+    for i in entries..p.parts.len() { if types_at != .Some(i) { added.push(("${p.parts[i].name}", i)) } }
     added.sort()
     for i in 0..added.len() { p.write_part(mut w, added[i].1, new, own)? }
     let archive = Archive.open(w.finish(p.archive.comment())?, p.archive.family())?

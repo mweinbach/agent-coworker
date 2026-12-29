@@ -75,8 +75,8 @@ fn write_blocks(mut out: std.bytes.Bytes, blocks: Vec<Block>) {
 /// Writes what is between the items of `lists` that are open and a paragraph with this mark.
 fn begin_item(mut out: std.bytes.Bytes, mut lists: Vec<ListMark>, mark: ListMark) {
     let depth = mark.level.to_u64() + 1
-    if mark.continues && lists.len() == depth { return }
     end_lists(mut out, mut lists, depth)
+    if mark.continues && lists.len() == depth { return }
     if lists.len() == depth {
         let above = lists[depth - 1]
         let goes_on = above.ordered == mark.ordered && above.list == mark.list && mark.start.is_none()

@@ -5,7 +5,7 @@ description: Use when a Word document (.docx, .docm) is the input or the result,
 
 # Word documents
 
-Everything here runs on built-in tools. Do not write scripts, install packages, or look for LibreOffice, Pandoc, or Python libraries. If the `doc_*` tools are not in your tool list, find them with `toolSearch`.
+Everything here runs on built-in tools. Do not write scripts, install packages, or look for LibreOffice, Pandoc, or Python libraries. If the `doc_*` tools are not in your tool list, search for them first. Some tools stay hidden until you look for them.
 
 ## Workflow
 

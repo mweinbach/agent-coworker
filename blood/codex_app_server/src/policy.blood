@@ -66,6 +66,7 @@ fn has_no_tools(request: inference.StepRequest) -> bool { request.tools_are_off(
 
 const SHELL_TOOLS: [str; 2] = ["bash", "shell"]
 const FILE_TOOLS: [str; 2] = ["write", "edit"]
+const SEARCH_TOOLS: [str; 2] = ["webSearch", "web_search"]
 const QUESTION_TOOLS: [str; 2] = ["AskUserQuestion", "ask_user_question"]
 
 /// Whether the turn may use one of the tools `names`. Without a list it may use all.

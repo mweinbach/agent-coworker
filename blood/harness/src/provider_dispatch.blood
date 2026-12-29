@@ -53,7 +53,10 @@ fn attach(turn: tools.Turn, ctx: tool_core.Context, mut request: inference.StepR
         return
     }
     turn.attach(mut request)
-    request.allowed_tools = .Some([d.name.clone() for d in request.tools])
+    let names = [d.name.clone() for d in request.tools]
+    // The catalog leaves our search out where Codex has its own, and Codex only keeps its own if the list has the name.
+    if codex_searches(ctx) { names.push("webSearch") }
+    request.allowed_tools = .Some(names)
     if ctx.can_ask && ctx.provider == protocol.ProviderId.AntigravityAcp.text() { request.options.insert(inference.CAN_ASK_OPTION.clone(),loose.flag(true)) }
     if ctx.policy.restricts() { request.options.insert(inference.OWN_SHELL_OPTION.clone(),loose.flag(true)) }
 }

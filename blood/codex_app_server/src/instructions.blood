@@ -1,20 +1,34 @@
 /// What Codex is told besides the messages.
 namespace codex_app_server
 
+const SEARCH_IS_OURS: str = "Codex's native web search is off for this turn. Search with Cowork's `webSearch` tool."
+const SEARCH_IS_OFF: str = "Web search is off for this turn. Don't offer to search the web or claim that you did."
 priv const RUNTIME_HEADING: str = "## Cowork Runtime"
 
+/// What Codex's own tools may do in a turn.
+@derive(Copy, Eq)
+enum OwnTools { Off, NoSearch, Search }
+
 /// The system prompt with what is different under Codex in front. `tools` are ours, and those in `groups` are hidden.
-fn instructions_of(system: str, tools: Vec<inference.ToolDefinition>, groups: Vec<inference.ToolGroup>, runtime: Option<Runtime>, tools_off: bool) -> str {
+fn instructions_of(
+    system: str, tools: Vec<inference.ToolDefinition>, groups: Vec<inference.ToolGroup>, runtime: Option<Runtime>, own: OwnTools,
+) -> str {
     // It's about our own shell tool.
     let rest = without_section(system, "## Shell Execution Policy")
-    if tools_off {
+    if own is .Off {
         return "## Codex App-Server Tool Boundary\n\nTools are disabled for this turn.\nDo not call any tools or attempt shell, file, web, or MCP actions; respond directly in plain text.\n\n${rest}"
     }
     let lines: Vec<str> = [
         "## Codex App-Server Tool Boundary", "",
-        "Codex app-server handles shell, filesystem, sandboxing, approvals, and native web search/fetch for this turn.",
-        "Use Codex-native tools for local files, commands, and web access.",
     ]
+    if own is .Search {
+        lines.push("Codex app-server handles shell, filesystem, sandboxing, approvals, and native web search/fetch for this turn.")
+        lines.push("Use Codex-native tools for local files, commands, and web access.")
+    } else {
+        lines.push("Codex app-server handles shell, filesystem, sandboxing, and approvals for this turn.")
+        lines.push("Use Codex-native tools for local files and commands.")
+        lines.push(if tools.any({ t => t.name == "webSearch" }) { SEARCH_IS_OURS.clone() } else { SEARCH_IS_OFF.clone() })
+    }
     if tools.is_empty() {
         lines.push("No Cowork dynamic tools are available for this turn.")
     } else {

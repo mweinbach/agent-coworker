@@ -18,6 +18,8 @@ pub enum WebSearch {
     /// Cowork's own tool, which calls this service.
     Local(config_core.WebSearchBackend),
     Codex,
+    /// Codex, when it may not search in this session.
+    CodexOff,
     Gemini,
     /// Gemini with Cowork's own tool.
     GeminiLocal(config_core.WebSearchBackend),
@@ -177,19 +179,20 @@ priv fn service_name(backend: config_core.WebSearchBackend) -> str {
 priv fn WebSearch.explain(w: WebSearch, text: str) -> str {
     let backend = match w {
         .Local(b) | .GeminiLocal(b) => b
-        .Codex | .Gemini => config_core.WebSearchBackend.Exa
+        .Codex | .CodexOff | .Gemini => config_core.WebSearchBackend.Exa
     }
     let name = service_name(backend)
     let advice = "- The local webSearch tool uses ${name}. If its API key is missing, ask the user to save one in Providers > Tool Providers."
     if backend == .Perplexity { advice.push(" It can also search for pictures with `searchType: \"image\"`, or with `includeImages: true` alongside a web query.") }
     let lines: Vec<str> = []
     for line in text.split("\n") {
-        lines.push(if line.contains("For the Google provider in this app, webSearch ") { advice.clone() } else { line.clone() })
+        if !line.contains("For the Google provider in this app, webSearch ") { lines.push(line.clone()) } else if !(w is .Codex | .CodexOff) { lines.push(advice.clone()) }
     }
     let out = std.text.join(lines, "\n").replace("Exa-extracted content", "${name}-extracted content")
     match w {
         .Local(_) => {}
         .Codex => out.push("\n\n## Codex Web Search Backend\n\nCodex owns web search and page fetching in this session.\n\n- Use Codex-native web search and fetch for current information and for reading pages.\n- Don't call Cowork's local webSearch or webFetch tools. They are for other providers.")
+        .CodexOff => out.push("\n\n## Web Search Is Off\n\nWeb search and page fetching are turned off in this session.\n\n- Ignore the guidance about webSearch, webFetch and Codex's own web search.\n- Don't offer to look something up online or claim that you did.\n- If a task needs current information, say that web search is turned off in Cowork.")
         .Gemini => out.push("\n\n## Gemini Native Web Tools\n\nThis session uses Google Search and URL Context from the provider.\n\n- Use Gemini's built-in web search instead of the local `webSearch` tool.\n- Use Gemini's built-in URL Context instead of the local `webFetch` for reading ordinary pages.\n- Prefer the provider's own citations when they are available. Don't add a \"Sources:\" section to make up for them.\n- Use local file tools only when the task needs content saved in the workspace.")
         .GeminiLocal(_) => out.push("\n\n## Gemini Web Search Fallback\n\nThis session searches the web with Cowork's local webSearch tool and ${name}.\n\n- Use the local webSearch tool instead of Gemini's built-in Google Search.\n- Use the local webFetch when you need a whole page or have to download a file.\n- Don't assume that the provider's citations or URL Context are available.")
     }

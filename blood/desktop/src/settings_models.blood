@@ -198,10 +198,10 @@ priv fn key_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<
         for i in 0..keys.len() { if keys[i].method == s.pages.models.method { at = i } }
         let m = keys[at]
         let mask = x.account.keys.get_cloned(m.method) ?? ""
+        let names: Vec<str> = []
+        for k in keys { names.push(k.label.clone()) }
         v.col("key",ui.Box { gap: 6.0 }) { mut v =>
             if keys.len() > 1 {
-                let names: Vec<str> = []
-                for k in keys { names.push(k.label.clone()) }
                 segments(mut v,p,"which",names,at) { i => .Set(.Models(.Method(keys[i].method.clone()))) }
             }
             v.row("name",ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -245,7 +245,7 @@ priv fn config_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: V
     if forms.is_empty() { return }
     let at: u64 = 0
     for i in 0..forms.len() { if forms[i].method == s.pages.models.method { at = i } }
-    let m = forms[at]
+    let m = forms[at].clone()
     v.col("config",ui.Box { gap: 8.0 }) { mut v =>
         if forms.len() > 1 {
             let names: Vec<str> = []

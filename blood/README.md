@@ -137,6 +137,7 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `program_tools/` | `program_tools` | `crates/cowork-tools/` | Code mode, waiting, tool lookup, deferred calls and VM suspension |
 | `interactive_tools/` | `interactive_tools` | `crates/cowork-tools/` | Questions, todos, skills, discovery and prompts |
 | `html_preview/` | `html_preview` | `crates/cowork-server/` | Draws a page out of sight with macOS's WebKit, in a process of its own |
+| `html_preview_alone/` | `html_preview_alone` | New | That process without a server, for CI |
 | `html_tools/` | `html_tools` | `crates/cowork-tools/` | HTML artifacts and the preview service |
 | `agent_tools/` | `agent_tools` | `crates/cowork-tools/` | Session calls, subagents, threads and checked Git worktrees |
 | `workflow_tools/` | `workflow_tools` | `crates/cowork-tools/` | Workflow programs, child scheduling, replay, limits and costs |
@@ -153,14 +154,15 @@ Tests run one package at a time, because a single `blood test` over all of them 
 | `desktop/` | `desktop` | `crates/cowork-desktop/` | [Native Blood desktop preview and scene runner](desktop/README.md) |
 | `cli/` | `cli` | `crates/cowork-cli` | Native interactive and one-shot CLI |
 | `release/` | `release` | `crates/cowork-release` | Offline release packaging, signing and verification |
+| `release_tool/` | `release_tool` | `crates/cowork-release` | The program `cowork-release` around `release` |
 | `delivery/` | `delivery` | Desktop release packaging | [Stage a preview bundle and check local update and rollback](delivery/README.md) |
 | `updater/` | `updater` | Desktop updater | Verify manifests, version policy and archives in isolation |
-| `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package that `server.main` and `desktop.main` don't cover on their own, for the Linux → Windows `--emit ir` CI check |
+| `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package that the programs don't cover on their own, for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
 The packages for Office are listed in [docs/blood-office.md](../docs/blood-office.md), with who does what. They get a row here when they are done.
 
-To add one, create a folder with a `package.blood`, list it in `workspace.blood` (which `./packages.sh` and CI pick up automatically), import a reachable entry point in `windows_check/` so Windows cross-compilation checks it, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
+To add one, create a folder with a `package.blood`, list it in `workspace.blood` (which `./packages.sh` and CI pick up automatically), import a reachable entry point in `windows_check/` so Windows cross-compilation checks it (a program goes in the list of the CI step instead, and no package may list it in `deps`), and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
 
 ## Test the database against Rust
 
@@ -342,7 +344,7 @@ scratch=$(mktemp -d)
 mkdir "$scratch/home" "$scratch/work"
 (cd blood && blood build cli.main -o "$scratch/cowork" --all-errors)
 (cd blood && blood build server.main -o "$scratch/cowork-server" --all-errors)
-(cd blood && blood build release.main -o "$scratch/cowork-release" --all-errors)
+(cd blood && blood build release_tool.main -o "$scratch/cowork-release" --all-errors)
 "$scratch/cowork" --help
 "$scratch/cowork-release" --help
 "$scratch/cowork" --dir "$scratch/work" --home "$scratch/home"

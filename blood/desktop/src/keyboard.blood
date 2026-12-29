@@ -148,7 +148,7 @@ priv fn restyle(mut v: ui.View<Msg>, node: u64, style: ui.Style) {
 }
 
 priv fn takes_input(d: ui.engine.Decl, node: u64) -> bool {
-    for m in d.marks { if m.input_handler && m.node.to_u64() == node { return true } }
+    for m in d.marks { if m.input_mask != 0u16 && m.node.to_u64() == node { return true } }
     false
 }
 
@@ -195,7 +195,7 @@ fn key_stops(w: ui.Scene<Msg>) -> Vec<KeyStop> {
         if i >= marks.len() { continue }
         if m.decorative { marks[i] |= MARK_ORNAMENT }
         if (m.flags & ui.DISABLED) != 0u8 { marks[i] |= MARK_OFF }
-        if m.input_handler { marks[i] |= MARK_INPUT }
+        if m.input_mask != 0u16 { marks[i] |= MARK_INPUT }
     }
     let i = first
     while i < d.len() && i < shown.presented.len() {

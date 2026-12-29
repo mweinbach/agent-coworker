@@ -1,12 +1,5 @@
-/// Offline entry point for cowork-release. Verification and unsigned assembly never look up a signing seed.
+/// The commands of cowork-release. Verification and unsigned assembly never look up a signing seed.
 namespace release
-
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        run(args.view_of())
-    }
-}
 
 /// Arguments exclude the program name. Parsing is separate so the verifier cannot fall back to a signing key.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } {

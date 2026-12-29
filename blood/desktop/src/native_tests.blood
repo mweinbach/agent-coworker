@@ -104,7 +104,7 @@ test "a window comes back where it can be reached" {
 }
 
 test "the kept place is the one of the normal window" {
-    let points = ui.app.Size { w: 1000.0, h: 700.0 }
+    let points = ui.Size { w: 1000.0, h: 700.0 }
     let .Some(normal) = WindowPlace.after(.None,area(10,20,2000,1400),.Normal,points) else { assert false; return }
     let .Some(large) = WindowPlace.after(.Some(normal),area(0,0,2880,1800),.Maximized,points) else { assert false; return }
     assert large.maximized && large.at == normal.at

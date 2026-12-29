@@ -59,16 +59,24 @@ priv fn motion_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, ready
 @inline
 priv fn motion_line(mut v: ui.View<Msg>, p: Paint, key: str, name: str, control: |mut ui.View<Msg>| -> ()) {
     v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { mut v =>
-        let style = v.style(ui.Style { color: .Some(p.dim), font: font(13.0,0), text_trim: .Cap })
-        v.text_box("name",name,.Fixed { pt: MOTION_LABEL },.Fixed { pt: 20.0 },style)
-        v.decorative()
+        motion_name(mut v,p,name)
         control(mut v)
     }
 }
 
+priv fn motion_name(mut v: ui.View<Msg>, p: Paint, name: str) {
+    let style = v.style(ui.Style { color: .Some(p.dim), font: font(13.0,0), text_trim: .Cap })
+    v.text_box("name",name,.Fixed { pt: MOTION_LABEL },.Fixed { pt: 20.0 },style)
+    v.decorative()
+}
+
 @inline
 priv fn motion_choice(s: State, mut v: ui.View<Msg>, p: Paint, key: str, name: str, value: str, room: f32, items: || -> Vec<MenuItem>) {
-    motion_line(mut v,p,"line-$key",name) { mut v => choice_box(mut v,p,s,key,name,value,room-MOTION_LABEL-8.0) { items() } }
+    let line = "line-$key"
+    v.row(line,ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        motion_name(mut v,p,name)
+        choice_box(mut v,p,s,key,name,value,room-MOTION_LABEL-8.0) { items() }
+    }
 }
 
 priv fn motion_check(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move action: MotionAction) {

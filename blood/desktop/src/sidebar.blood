@@ -266,7 +266,8 @@ priv fn State.rows_at_most(s: State, others: u64) -> f32 { (ROW+1.0)*(std.num.mi
 priv fn section_rows(s: State, g: ChatSection, mut v: ui.View<Msg>, p: Paint) {
     let key = "section ${g.id}"
     let shut = s.chrome.folded.contains(key)
-    v.col(key,ui.Box { gap: 1.0 }) { mut v =>
+    let list = key.clone()
+    v.col(list,ui.Box { gap: 1.0 }) { mut v =>
         side_row(mut v,p,"head",false,10.0,.Chrome(.Fold(key.clone()))) { mut v =>
             caption(mut v,"label",g.name,p.dim,13.0,1,false)
             fold_mark(mut v,p,"chevron",!shut,14.0,p.dim)

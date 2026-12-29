@@ -297,12 +297,12 @@ fn draft_edge_keys(s: State, mut v: ui.View<Msg>) {
     for right in [false,true] {
         let edge = if right { last } else { first }
         let key: ui.KeyIn = if right { .Right } else { .Left }
-        if far || (edge && k.empty()) { v.on_key(key,ui.Mods {},.Marks(.Step { right, extend: false, word: false })) }
+        if far || (edge && k.is_empty()) { v.on_key(key,ui.Mods {},.Marks(.Step { right, extend: false, word: false })) }
         if far || edge {
             v.on_key(key,ui.Mods { shift: true },.Marks(.Step { right, extend: true, word: false }))
             v.on_key(key,ui.Mods { shift: true, ..word_mods() },.Marks(.Step { right, extend: true, word: true }))
         }
-        if far || !edge || !k.empty() { continue }
+        if far || !edge || !k.is_empty() { continue }
         v.on_key(key,word_mods(),.Marks(.Step { right, extend: false, word: true }))
         let gone: ui.KeyIn = if right { .Delete } else { .Backspace }
         v.on_key(gone,ui.Mods {},.Marks(.Erase { right, word: false }))

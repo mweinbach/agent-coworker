@@ -2,10 +2,9 @@
 /// `crates/cowork-server/src/html_preview.rs` and `native/html_preview_macos.m`.
 ///
 /// WebKit runs in a process of its own, which is the server's own program started with [[html_preview.HELPER]].
-/// `main` is that process alone, so that CI can try it without a server. Only macOS has a WebKit for it.
+/// `html_preview_alone` is that process without a server, so that CI can try it. Only macOS has a WebKit for it.
 Package {
     name: "html_preview"
-    entry: "html_preview.main"
     src: "src"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

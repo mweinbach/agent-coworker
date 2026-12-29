@@ -38,7 +38,7 @@ priv fn plain_source(source: str) -> str {
 // Working with the forms. Everything that changes one goes through these.
 
 /// Works with the forms and the heap.
-priv fn edit<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, work: (mut Forms, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
+priv fn edit<A: vba.Application + HasForms, R: std.Storable>(mut m: vba.Machine<A>, work: (mut Forms, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
     let out: Option<Result<R, vba.Fault>> = .None
     HasForms.change_forms(mut m) { (mut f: Forms, mut h: vba.Heap) -> () => { out = .Some(work(mut f, mut h)) } }
     (out ?? .Err(vba.Fault.new(51)))?
@@ -50,7 +50,7 @@ priv fn change<A: vba.Application + HasForms>(mut m: vba.Machine<A>, work: (mut 
 }
 
 /// Changes a form, but not its controls.
-priv fn edit_form<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, slot: u64, work: (mut FormState, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
+priv fn edit_form<A: vba.Application + HasForms, R: std.Storable>(mut m: vba.Machine<A>, slot: u64, work: (mut FormState, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
     edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<R, vba.Fault> =>
         f.changes += 1
         let result = work(mut f.slots[slot], mut h)
@@ -60,7 +60,7 @@ priv fn edit_form<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, slot:
 }
 
 /// Changes a control.
-priv fn edit_part<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, slot: u64, at: u32, work: (mut Part, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
+priv fn edit_part<A: vba.Application + HasForms, R: std.Storable>(mut m: vba.Machine<A>, slot: u64, at: u32, work: (mut Part, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
     edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<R, vba.Fault> =>
         f.changes += 1
         let i = at.to_u64()
@@ -73,7 +73,7 @@ priv fn edit_part<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, slot:
 }
 
 /// Looks at a control while the heap can take new values.
-priv fn read_part<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, slot: u64, at: u32, work: (Part, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
+priv fn read_part<A: vba.Application + HasForms, R: std.Storable>(mut m: vba.Machine<A>, slot: u64, at: u32, work: (Part, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
     edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<R, vba.Fault> => work(f.slots[slot].parts[at.to_u64()], mut h) }?
 }
 

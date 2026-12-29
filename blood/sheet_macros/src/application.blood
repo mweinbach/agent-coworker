@@ -225,7 +225,7 @@ fn application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, nam
             let at = sheet_model.Area.cell(0, 0)
             if given[4].is_object() { at = m.app.book.ranges.first(range_of_value(m.heap, given[4]) ?? fail vba.Fault.new(13))? }
             let from = long_of(mut m, ask, given[1], 1)?
-            let to = long_of(mut m, ask, given[2], 1)?
+            let to = long_of(mut m, ask, given[2], from)?
             let is_changed = !given[3].is_missing()
             if from == -4150 && (to == 1 || is_changed) { converted = from_r1c1(plain, at.top, at.left) }
             if is_changed { converted = with_fixed_parts(converted, long_of(mut m, ask, given[3], 1)?)? }

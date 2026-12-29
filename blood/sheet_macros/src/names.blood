@@ -72,12 +72,13 @@ fn names_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u3
         "" | "item" => {
             let given = args.bind(["index", "indexlocal", "refersto"])?
             let found: Option<KnownName> = .None
-            if given[0].is_missing() && !given[2].is_missing() {
+            let key = if given[0].is_missing() { given[1] } else { given[0] }
+            if key.is_missing() && !given[2].is_missing() {
                 let formula = name_formula(mut m, ask, given[2])?
                 let wanted = without_equals(formula)
                 for at in names_in(mut m, ask, sheet)? { if found.is_none() && m.app.book.editor.book.names[at].formula == wanted { found = .Some(known_name(m, at)) } }
             } else {
-                let index = vba.plain(mut m, ask, given[0])?
+                let index = vba.plain(mut m, ask, key)?
                 if index is .Text(text) {
                     let own = m.heap.str_of(text).to_owned()
                     found = find_name(mut m, ask, own, sheet)?

@@ -4,7 +4,9 @@ namespace sheet_macros
 /// The sheets of a list, which a word has as numbers with commas between them.
 fn listed_sheets(e: Excel, word: u64) -> Vec<u32> {
     let out: Vec<u32> = []
-    for part in e.word_at(word).split(",") { out.push((std.num.parse_u64(part) catch { std.Malformed { .. } => NO_SHEET.to_u64(), std.Overflow { .. } => NO_SHEET.to_u64() }).to_u32()) }
+    let text = e.word_at(word)
+    if text.is_empty() { return out }
+    for part in text.split(",") { out.push((std.num.parse_u64(part) catch { std.Malformed { .. } => NO_SHEET.to_u64(), std.Overflow { .. } => NO_SHEET.to_u64() }).to_u32()) }
     out
 }
 

@@ -935,15 +935,19 @@ fn show_item(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Th
         if step == count { fail vba.Fault.application("At least one item of \"${m.app.word_at(t.a)}\" has to be shown.") }
         m.app.pivots.shown = (start + step) % count
     }
+    let became_several = false
     if only is .Some(number) {
         // A filter with a single item becomes one with several.
         vba.charge_steps(mut m, ask, count / 16)?
         for page in mut m.app.pivots.open[0].pivot.pages { if page.field == own.field { page.item = .None } }
         for item in mut m.app.pivots.open[0].pivot.fields[i].items { item.hidden = item.item != number }
+        became_several = !m.app.pivots.open[0].pivot.fields[i].several
+        m.app.pivots.open[0].pivot.fields[i].several = true
     }
     m.app.pivots.open[0].pivot.fields[i].items[at].hidden = !show
     m.app.pivots.open[0].drop_filters(own.field)
     let change = m.app.pivots.open[0].change_of(own.field)
     change.items = true
+    if became_several { change.several = true }
     m.app.pivots.open[0].fields.insert(own.field, change)
 }

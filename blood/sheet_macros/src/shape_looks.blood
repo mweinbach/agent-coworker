@@ -232,7 +232,7 @@ fn part_fact(mut m: vba.Machine<Excel>, shape: sheet_model.Shape, own: PartOf, n
         }
         .Text => match name {
             "" | "text" | "caption" => new_text(mut m, some_letters(shape.text, own.letters))
-            "count" | "length" => .Long(std.text.char_count(shape.text).to_i32())
+            "count" | "length" => .Long(std.text.char_count(some_letters(shape.text, own.letters)).to_i32())
             _ => { fail no_member() }
         }
         .Paragraph => match name {

@@ -12,7 +12,7 @@ const SEVERAL_STEPS: [str; 14] = [
 
 fn range_do(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
     // Without a destination, cells are only remembered.
-    let is_kept = is_in(name, ["copy", "cut"]) && args.values.is_empty()
+    let is_kept = is_in(name, ["copy", "cut"]) && args.is_empty()
     if is_kept || !is_in(name, SEVERAL_STEPS) { return range_step(mut m, ask, range, name, mut args)? }
     let id = m.app.book.ranges.sheet(range)?
     let start = m.app.book.begin(ask)?

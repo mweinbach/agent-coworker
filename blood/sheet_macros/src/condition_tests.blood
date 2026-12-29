@@ -136,3 +136,10 @@ test "a protected sheet keeps its conditional formats" {
         assert rules.len() == 3 && count == 0
     }
 }
+
+test "null parts remove earlier keys from an open change operation" {
+    let avg = "{\"op\":\"conditional_format\",\"range\":\"Data!A1:A9\",\"rule\":{\"type\":\"average\"},\"format\":{\"bold\":true}}"
+    let (said, rules, count) = rules_after(avg, "Set a = Range(\"A1:A9\").FormatConditions(1)\na.AboveBelow = xlEqualAboveAverage\na.NumStdDev = 2\nDebug.Print a.AboveBelow & \" \" & a.NumStdDev")?
+    assert said == "4 2"
+    assert count == 1 && rules[0].contains("\"deviations\":2") && !rules[0].contains("\"equal\"")
+}

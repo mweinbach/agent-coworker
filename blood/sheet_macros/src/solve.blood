@@ -220,7 +220,10 @@ fn fill_progression(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id
 fn series_end(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, stop: vba.Value) -> f64 fails { vba.Fault } {
     let value = vba.plain(mut m, ask, stop)?
     if value is .Date(v) && m.app.book.editor.book.date1904 { return v - DAYS_1904 }
-    if value is .Text(id) && (try std.num.parse_f64(m.heap.str_of(id).trim())) is .Err(_) { return vba.to_date(m.heap, value, m.heap.this_year)? }
+    if value is .Text(id) && (try std.num.parse_f64(m.heap.str_of(id).trim())) is .Err(_) {
+        let day = vba.to_date(m.heap, value, m.heap.this_year)?
+        return day - if m.app.book.editor.book.date1904 { DAYS_1904 } else { 0.0 }
+    }
     vba.to_double(m.heap, value)?
 }
 

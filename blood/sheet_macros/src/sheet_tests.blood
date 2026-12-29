@@ -61,3 +61,7 @@ test "planned macros run one after the other, each on its own" {
     let off = "Dim t\nt = Now\nApplication.OnTime t - 1 / 86400, \"Second\", , False"
     assert planned(off)? == ["true 0 ", "true none first", "true none first"]
 }
+
+test "an empty sheet list has no sheets" {
+    assert heard_after("", "Debug.Print Sheets(Array()).Count\nSheets(Array()).Select\nDebug.Print Err.Number")? == " 0 | 0 "
+}

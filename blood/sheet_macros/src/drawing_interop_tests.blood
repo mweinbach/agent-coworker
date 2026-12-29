@@ -34,10 +34,18 @@ const DRAWN_SCALES: [(str, str, str); 10] = [
     ("axes", "\"minor\":1.0,", "\"minor\":0.4,")
 ]
 
+/// Where Blood does what is right instead of Rust's bug. In `boxes`, Rust leaked `copied = Some(at)` when `ChartObject.Cut` failed,
+/// so the next `Paste` succeeded and emitted `copy_drawing`; Blood fails `Cut` before touching the clipboard.
+const OTHER_IN_DRAWINGS: [(str, str, str); 2] = [
+    ("boxes", "\"438 Macros cannot cut shapes here. Copy the shape, paste it, and delete it.\",\"fine\"", "\"438 Macros cannot cut shapes here. Copy the shape, paste it, and delete it.\",\"1004 There are no copied cells to paste. Macros cannot use the clipboard.\"")
+    ("boxes", ",{\"op\":\"copy_drawing\",\"sheet\":\"Plain\",\"name\":\"Two\",\"nth\":1,\"to\":\"Plain!A30\"}", "")
+]
+
 fn with_drawn_scales(wanted: std.json.Value) -> std.json.Value fails { std.json.Bad } {
     let name = if wanted.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
     let text = wanted.encode()
     for (case, old, new) in DRAWN_SCALES { if case == name { text = text.replace(old, new) } }
+    for (case, old, new) in OTHER_IN_DRAWINGS { if case == name { text = text.replace(old, new) } }
     std.json.Value.parse(text)?
 }
 

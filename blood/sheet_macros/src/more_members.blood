@@ -303,7 +303,20 @@ fn differences(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: 
     let found: Vec<sheet_model.Area> = []
     for area in m.app.book.ranges.all(range)? {
         // Everything outside of the used cells is empty, but may be compared with a cell that is not.
-        let seen = used.union(sheet_model.Area.cell(to.top, to.left)).intersect(area) ?? continue
+        let bounds = if by_rows {
+            if to.left >= used.left && to.left <= used.right {
+                sheet_model.Area.new(used.top, area.left, used.bottom, area.right)
+            } else {
+                used
+            }
+        } else {
+            if to.top >= used.top && to.top <= used.bottom {
+                sheet_model.Area.new(area.top, used.left, area.bottom, used.right)
+            } else {
+                used
+            }
+        }
+        let seen = bounds.intersect(area) ?? continue
         vba.charge_steps(mut m, ask, seen.cells() / 2)?
         for row in seen.top..=seen.bottom {
             for col in seen.left..=seen.right {
@@ -343,8 +356,14 @@ fn create_names(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range:
     let inner = area
     if sides[0] { inner.top += 1 }
     if sides[1] { inner.left += 1 }
-    if sides[2] && inner.bottom > 0 { inner.bottom -= 1 }
-    if sides[3] && inner.right > 0 { inner.right -= 1 }
+    if sides[2] {
+        if inner.top >= inner.bottom { fail vba.Fault.application("The range has only labels.") }
+        inner.bottom -= 1
+    }
+    if sides[3] {
+        if inner.left >= inner.right { fail vba.Fault.application("The range has only labels.") }
+        inner.right -= 1
+    }
     if inner.top > inner.bottom || inner.left > inner.right { fail vba.Fault.application("The range has only labels.") }
     let labels: Vec<(sheet_model.Area, sheet_model.Area)> = []
     for side in 0..4u64 {

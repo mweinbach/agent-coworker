@@ -127,5 +127,6 @@ test "a filter keeps whether several items can be chosen in it" {
             ("f.EnableMultiplePageItems = True", "True(All)3"), ("f.CurrentPage = \"East\"", "FalseEast1"), ("f.CurrentPage = \"East\"\nf.EnableMultiplePageItems = True", "True(All)1")
             ("f.EnableMultiplePageItems = True\nf.PivotItems(1).Visible = False\nf.EnableMultiplePageItems = False", "False(All)3")
         ] { assert pivot_lines("$page$code$again")? == wanted }
+        assert pivot_lines("${page}f.CurrentPage = \"East\"\nf.PivotItems(\"North\").Visible = True\nDebug.Print f.EnableMultiplePageItems")? == "True"
     }
 }

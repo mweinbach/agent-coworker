@@ -264,7 +264,7 @@ fn change_rule(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.
     let given = std.json.object().finish()
     let old = open_change(m)
     if old is .Some(at) { if m.app.book.log[at].get_view(key) is .Some(own) { given = own.to_owned() } }
-    for own in changes { if !own.value.is_null() { set_field(mut given, own.key, own.value) } }
+    given = with_parts(given, changes)
     put_change(mut m, ask, key, given)?
     if m.app.open_rule is .Some(own) {
         let new = own.clone()

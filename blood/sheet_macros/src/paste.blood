@@ -136,6 +136,8 @@ fn cells_to_paste(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sour
     let index = m.app.book.index(sheet)?
     let beside = areas.len() > 1 && is_beside(areas)
     let count: u64 = 0
+    let row_offset: u64 = 0
+    let col_offset: u64 = 0
     for given in areas {
         let area = used_part(m, sheet, given)?
         count += area.cells()
@@ -152,9 +154,9 @@ fn cells_to_paste(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sour
                         if m.app.book.editor.book.sheets[index].rows.formula(cell) is .Some(found) {
                             let formula = found.to_owned()
                             let new = if how.turns {
-                                turned(formula, CellAt { row, col }, CellAt { row: origin.row + (col - area.left), col: origin.col + (row - area.top) })
+                                turned(formula, CellAt { row, col }, CellAt { row: origin.row + col_offset.to_u32() + (col - area.left), col: origin.col + row_offset.to_u32() + (row - area.top) })
                             } else {
-                                sheet_formulas.copy_shift(formula, origin.row.to_i64() - area.top.to_i64(), origin.col.to_i64() - area.left.to_i64())
+                                sheet_formulas.copy_shift(formula, origin.row.to_i64() + row_offset.to_i64() - area.top.to_i64(), origin.col.to_i64() + col_offset.to_i64() - area.left.to_i64())
                             }
                             out.bytes += new.len()
                             own.formula = .Some(new)
@@ -167,6 +169,7 @@ fn cells_to_paste(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sour
             let at = (row - area.top).to_u64()
             if beside && at < out.rows.len() { for own in line { out.rows[at].push(own.clone()) } } else { out.rows.push(line) }
         }
+        if beside { col_offset += area.cols().to_u64() } else { row_offset += area.rows().to_u64() }
     }
     if how.turns {
         let turned_rows: Vec<Vec<PastedCell>> = []

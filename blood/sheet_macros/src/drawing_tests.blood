@@ -303,3 +303,13 @@ test "macros on charts and drawings that are damaged end like others" {
         assert wrong.is_empty()
     }
 }
+
+test "shape character counts honor subrange and cut leaves clipboard intact" {
+    provide { std.sys.Host } {
+        let book = drawn_book()?
+        let text_code = "Set s = Sheets(\"Other\").Shapes(1)\ns.TextFrame.Characters.Text = \"abcdef\"\nDebug.Print s.TextFrame.Characters(2, 3).Count & \" \" & s.TextFrame.Characters(2, 3).Length & \" \" & s.TextFrame.Characters(2, 3).Text"
+        assert drawn_told(book.clone(), text_code).starts_with("3 3 bcd|")
+        let cut_code = "Set s = Sheets(\"Other\").Shapes(1)\nRange(\"A1\").Value = \"kept\"\nRange(\"A1\").Copy\nOn Error Resume Next\ns.Cut\nv = Err.Number\nErr.Clear\nActiveSheet.Paste Range(\"B1\")\nDebug.Print v & \" \" & Range(\"B1\").Value"
+        assert drawn_told(book, cut_code).starts_with("438 kept|")
+    }
+}

@@ -51,12 +51,16 @@ Rows(1).UseStandardHeight = True\nColumns(1).UseStandardWidth = True\nDebug.Prin
     let table = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[1,2,3],[1,5,3],[9,9,9]]}"
     let different = "Debug.Print Range(\"A1:C3\").RowDifferences(Range(\"A1\")).Address & \" \" & Range(\"A1:C3\").ColumnDifferences(Range(\"A1\")).Address\nRange(\"A3:C3\").RowDifferences Range(\"A3\")"
     assert printed(table, different)? == "$$B$$1:$$C$$2 $$B$$2,$$A$$3:$$C$$3|1004: No cells were found."
+    assert printed("{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[1]]}", "Debug.Print Range(\"A1:C1\").RowDifferences(Range(\"A1\")).Address & \" \" & Range(\"A1:A3\").ColumnDifferences(Range(\"A1\")).Address")? == "$$B$$1:$$C$$1 $$A$$2:$$A$$3"
 }
 
 test "names are made from labels and listed" {
     let table = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"Q1 sales\",\"2024\"],[1,2],[3,4]]}"
     let code = "Range(\"A1:B3\").CreateNames Top:=True\nDebug.Print Application.Sum(Range(\"Q1_sales\")) & Range(\"_2024\").Address\nRange(\"D1\").ListNames\nDebug.Print Range(\"D1\").Value & Range(\"E2\").Value"
     assert printed(table, code)? == "4$$B$$2:$$B$$3|_2024=Data!$$A$$2:$$A$$3"
+    assert printed("{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"a\",\"b\",\"c\"]]}", "Range(\"A1:C1\").CreateNames Bottom:=True")? == "1004: The range has only labels."
+    assert printed("{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"a\"],[\"b\"],[\"c\"]]}", "Range(\"A1:A3\").CreateNames Right:=True")? == "1004: The range has only labels."
+    assert printed("", "ActiveWorkbook.Names.Add \"Foo\", Range(\"A1\")\nDebug.Print ActiveWorkbook.Names.Item(IndexLocal:=\"Foo\").Name & ActiveWorkbook.Names.Item(IndexLocal:=1).Name")? == "FooFoo"
 }
 
 test "a link into an empty cell shows where it leads" {
@@ -88,6 +92,7 @@ test "references of a formula are fixed or not as wanted" {
         assert printed("", shown.replace("@", kind))? == wanted
     }
     assert printed("", "Debug.Print Application.ConvertFormula(\"=R[1]C\", xlR1C1, xlR1C1, xlAbsolute, Range(\"B2\"))")? == "=R3C2"
+    assert printed("", "Debug.Print Application.ConvertFormula(\"=R[1]C\", xlR1C1, , xlAbsolute, Range(\"B2\")) & \" \" & Application.ConvertFormula(\"=R[1]C\", xlR1C1)")? == "=R3C2 =R[1]C"
 }
 
 test "cells that show money are read as Currency" {
@@ -218,4 +223,33 @@ test "a macro counts with the digits that a workbook shows, and hears what its a
     p.trees[x].set_attr(sharing, "readOnlyRecommended", "1")
     let done = s.perform({ r => quiet_answer(r) }, task(p.save()?, "Main")).result?
     assert std.json.encode(json_list(done.ops)).contains("now 1.3TrueTrueFalse")
+}
+
+test "multi-area formula paste shifts each area from its destination" {
+    let stacked = "Range(\"B1\").Formula = \"=A1+1\"\nRange(\"B3\").Formula = \"=A3+1\"\nRange(\"B1,B3\").Copy\nRange(\"D1\").PasteSpecial Paste:=xlPasteFormulas, SkipBlanks:=True\nDebug.Print Range(\"D1\").Formula & \" \" & Range(\"D2\").Formula"
+    assert printed("", stacked)? == "=C1+1 =C2+1"
+    let beside = "Range(\"A2\").Formula = \"=A1+1\"\nRange(\"C2\").Formula = \"=C1+1\"\nRange(\"A2,C2\").Copy\nRange(\"E2\").PasteSpecial Paste:=xlPasteFormulas, SkipBlanks:=True\nDebug.Print Range(\"E2\").Formula & \" \" & Range(\"F2\").Formula"
+    assert printed("", beside)? == "=E1+1 =F1+1"
+    let turned_code = "Range(\"A1\").Formula = \"=B1\"\nRange(\"A3\").Formula = \"=B3\"\nRange(\"A1,A3\").Copy\nRange(\"D10\").PasteSpecial Paste:=xlPasteFormulas, Transpose:=True\nDebug.Print Range(\"D10\").Formula & \" \" & Range(\"E10\").Formula"
+    assert printed("", turned_code)? == "=D11 =E11"
+}
+
+test "named Destination on copy keeps rollback protection" {
+    let code = "Range(\"A1\").Value = 1\nRange(\"A3\").Value = 2\nRange(\"B1\").Locked = False\nActiveSheet.Protect\nOn Error Resume Next\nRange(\"A1,A3\").Copy Destination:=Range(\"B1\")\nDebug.Print Err.Number & \" \" & IsEmpty(Range(\"B1\").Value)"
+    assert printed("", code)? == "1004 True"
+}
+
+test "series_end adjusts text dates for 1904 date system" {
+    let p = office_files.Package.open(sheet_files.blank_xlsx(["Data", "Other"])?, .Sheet)?
+    let x = p.open_xml("xl/workbook.xml")?
+    let root = p.trees[x].root()
+    let pr = p.trees[x].ensure(root, "workbookPr", sheet_files.WORKBOOK_ORDER)
+    p.trees[x].set_attr(pr, "date1904", "1")
+    let bytes = p.save()?
+    let heard = Heard {}
+    let code = "Sub Main()\nRange(\"A1\").Value = #1/1/2024#\nRange(\"A1\").DataSeries xlColumns, xlChronological, xlDay, 1, \"1/3/2024\"\nDebug.Print Range(\"A2\").Value & \" \" & Range(\"A3\").Value & \" \" & IsEmpty(Range(\"A4\").Value)\nEnd Sub"
+    if (try code_of(modules_with(code)).run(bytes, "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, RUN_LIMITS, 7)) is .Err(fault) {
+        heard.lines.push("${fault.number}: ${fault.text}")
+    }
+    assert std.text.join(heard.lines, "|") == "1/2/2024 1/3/2024 True"
 }

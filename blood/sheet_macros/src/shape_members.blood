@@ -333,9 +333,9 @@ fn shape_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, 
         }
         "copy" | "cut" | "copypicture" => {
             let _ = args.all()
+            if name == "cut" { fail vba.Fault.with(438, "Macros cannot cut shapes here. Copy the shape, paste it, and delete it.") }
             m.app.drawings.copied = .Some(at)
             m.app.copy_later(.None)
-            if name == "cut" { fail vba.Fault.with(438, "Macros cannot cut shapes here. Copy the shape, paste it, and delete it.") }
             .Bool(true)
         }
         // Old code asks for the same shape in several ways.

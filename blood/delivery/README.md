@@ -15,6 +15,7 @@ Run this from the repository root on Apple silicon after preparing the Blood wor
   mkdir -p "$scratch/bin" "$scratch/home/.blood/bin" "$scratch/tmp"
   ln -s "$HOME/.blood/default/blood" "$scratch/home/.blood/bin/blood"
   env -i HOME="$scratch/home" XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}" \
+    ${BLOOD_CACHE_DIR:+"BLOOD_CACHE_DIR=$BLOOD_CACHE_DIR"} \
     TMPDIR="$scratch/tmp" SCRATCH="$scratch" \
     PATH="$scratch/home/.blood/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
     BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local /bin/sh -eu -c '

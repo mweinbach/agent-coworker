@@ -27,6 +27,9 @@ fn Book.space(mut d: Book, id: u64) -> Space fails { tool_core.Error } {
     let list = d.objects[id].values.clone()
     if list.is_empty() { fail tool_core.error("Unsupported color space for PDF image.") }
     match d.name_of(list[0]) {
+        "DeviceRGB" | "RGB" if list.len() == 1 => return Space { parts: 3 }
+        "DeviceGray" | "G" if list.len() == 1 => return Space {}
+        "DeviceCMYK" | "CMYK" if list.len() == 1 => return Space { parts: 4 }
         "CalRGB" => return Space { parts: 3 }
         "CalGray" => return Space {}
         "ICCBased" => if list.len() > 1 {

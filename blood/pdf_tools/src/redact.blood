@@ -10,10 +10,10 @@ const REDACTED: str = "[redacted]"
 @derive(std.Default)
 struct Judge { query: Option<Query> = .None, terms: Vec<str> = [] }
 
-fn Judge.spans(j: Judge, text: str) -> Vec<(u64, u64)> {
+fn Judge.spans(j: Judge, text: str) -> Vec<(u64, u64)> fails { tool_core.Error } {
     let out: Vec<(u64, u64)> = []
     if text.is_empty() { return out }
-    if j.query is .Some(q) { out = (try q.spans(text)).ok() ?? [] }
+    if j.query is .Some(q) { out = q.spans(text)? }
     for t in j.terms {
         let at: u64 = 0
         while (try text.find_from(t, at)) is .Ok(found) { out.push((found, found + t.len())); at = found + t.len() }
@@ -22,13 +22,13 @@ fn Judge.spans(j: Judge, text: str) -> Vec<(u64, u64)> {
     out
 }
 
-fn Judge.knows(j: Judge, text: str) -> bool { !j.spans(text).is_empty() }
+fn Judge.knows(j: Judge, text: str) -> bool fails { tool_core.Error } { !j.spans(text)?.is_empty() }
 
 /// The text without what must not stay.
-fn Judge.cleaned(j: Judge, text: str) -> str {
+fn Judge.cleaned(j: Judge, text: str) -> str fails { tool_core.Error } {
     let out = ""
     let at: u64 = 0
-    for (lo, hi) in j.spans(text) {
+    for (lo, hi) in j.spans(text)? {
         if hi <= at { continue }
         if lo >= at { out.push(text[at..lo]); out.push(REDACTED) }
         at = hi
@@ -235,7 +235,7 @@ fn Book.clean_annotations(mut d: Book, index: u64, areas: Areas, mut c: Cleanup)
             c.fields += 1
             continue
         }
-        let shows = !is_under && c.judge.knows((try d.drawn_text(id, g)).ok() ?? "")
+        let shows = !is_under && c.judge.knows(d.drawn_text(id, g)?)?
         if is_under || shows { d.drop_annotation(page, id); c.annotations += 1 }
     }
 }
@@ -259,18 +259,18 @@ fn Book.sweep(mut d: Book, mut c: Cleanup, skipped: [u64]) fails { tool_core.Err
             let list = d.objects[id].values.clone()
             // The colors of a palette can be written as a string.
             if list.is_empty() || one_of(d.name_of(list[0]), ["Indexed", "I", "Lab", "Separation", "DeviceN"]) { continue }
-            for slot in list { if slot < seen.len() { d.sweep_value(slot, kind, mut c, mut touched, id); todo.push((slot, kind.clone())) } }
+            for slot in list { if slot < seen.len() { d.sweep_value(slot, kind, mut c, mut touched, id)?; todo.push((slot, kind.clone())) } }
             continue
         }
         if d.get(id, "EF") != 0 { attached += 1 }
         for (key, slot) in d.objects[id].entries.entries_cloned() {
             if slot >= seen.len() || one_of(key, CODED_KEYS) { continue }
             let what = match key { "Outlines" => "bookmark", "AcroForm" => "field", "StructTreeRoot" => "tag", "Annots" => "annotation", "Names" | "Dests" => "name", _ => kind.clone() }
-            d.sweep_value(slot, what, mut c, mut touched, id)
+            d.sweep_value(slot, what, mut c, mut touched, id)?
             if d.objects[slot].kind == .Stream && one_of(key, ["Metadata", "JS", "RC", "RV", "XFA", "Contents"]) && d.tag(slot, "Type") != "Page" && d.tag(id, "Type") != "Page" {
                 d.decoded = 0
-                let said = std.text.from_utf8_slice((try d.unpack(slot)).ok() ?? []) ?? ""
-                if c.judge.knows(said) { d.wipe(slot); c.strings += 1; c.note(what, key) }
+                let said = pdf_text_string(d.unpack(slot)?)
+                if c.judge.knows(said)? { d.wipe(slot); c.strings += 1; c.note(what, key) }
             }
             todo.push((slot, what))
         }
@@ -279,13 +279,14 @@ fn Book.sweep(mut d: Book, mut c: Cleanup, skipped: [u64]) fails { tool_core.Err
     d.redraw_fields(touched, mut c)?
 }
 
-fn Book.sweep_value(mut d: Book, slot: u64, kind: str, mut c: Cleanup, mut touched: Vec<u64>, holder: u64) {
+fn Book.sweep_value(mut d: Book, slot: u64, kind: str, mut c: Cleanup, mut touched: Vec<u64>, holder: u64) fails { tool_core.Error } {
     if d.objects[slot].kind != .String { return }
     let text = pdf_text_string(d.objects[slot].bytes)
-    if text.starts_with("D:") || !c.judge.knows(text) { return }
+    if text.starts_with("D:") || !c.judge.knows(text)? { return }
+    let clean = c.judge.cleaned(text)?
     c.strings += 1
-    c.note(kind, c.judge.cleaned(text))
-    d.objects[slot].bytes = pdf_string(c.judge.cleaned(text))
+    c.note(kind, clean.clone())
+    d.objects[slot].bytes = pdf_string(clean)
     touched.push(holder)
 }
 
@@ -296,8 +297,10 @@ fn Book.redraw_fields(mut d: Book, touched: [u64], mut c: Cleanup) fails { tool_
         let tells = touched.len > 0 || c.fields > 0
         for part in d.one_or_more(form, "XFA") {
             if d.objects[part].kind != .Stream { continue }
-            d.decoded = 0
-            if c.judge.knows(std.text.from_utf8_slice((try d.unpack(part)).ok() ?? []) ?? "") { tells = true }
+            if !tells {
+                d.decoded = 0
+                if c.judge.knows(pdf_text_string(d.unpack(part)?))? { tells = true }
+            }
         }
         if tells { d.set(form, "XFA", 0) }
     }
@@ -309,11 +312,11 @@ fn Book.redraw_fields(mut d: Book, touched: [u64], mut c: Cleanup) fails { tool_
             let field = d.field_of(id)
             let is_changed = included(touched, field) || included(touched, id) || included(touched, d.get(id, "MK"))
             if is_changed { d.set(field, "RV", 0); d.redraw(field, id) }
-            if c.judge.knows((try d.drawn_text(id, g)).ok() ?? "") {
+            if c.judge.knows(d.drawn_text(id, g)?)? {
                 // Its drawing still shows it, whatever its value is.
                 d.set(id, "AP", 0)
                 if !is_changed { d.redraw(field, id) }
-                if c.judge.knows((try d.drawn_text(id, g)).ok() ?? "") { d.drop_field(field) }
+                if c.judge.knows(d.drawn_text(id, g)?)? { d.drop_field(field) }
                 c.fields += 1
             }
         }

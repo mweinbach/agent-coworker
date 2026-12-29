@@ -77,7 +77,7 @@ fn Interpreter.add_resource(mut m: Interpreter, mut d: Book, kind: str, slot: u6
     name
 }
 
-fn Interpreter.open_mark(mut m: Interpreter, op: Operand, args: [Operand], d: Book, page: Scene) {
+fn Interpreter.open_mark(mut m: Interpreter, op: Operand, args: [Operand], d: Book, page: Scene) fails { tool_core.Error } {
     let mark = Marked { start: m.start, end: op.end, tag: if args.len > 0 { args[0].word.clone() } else { "Span" } }
     if op.word == "BDC" && args.len > 1 {
         if args[1].kind == .Name { mark.properties = d.get(d.get(m.resources, "Properties"), args[1].word) } else { mark.is_inline = true }
@@ -86,7 +86,7 @@ fn Interpreter.open_mark(mut m: Interpreter, op: Operand, args: [Operand], d: Bo
         }
         if mark.properties != 0 && d.get(mark.properties, "MCID") != 0 { mark.number = .Some(d.dim(mark.properties, "MCID")) }
     }
-    for arg in args { if arg.kind == .Bytes && page.knife.judge.knows(pdf_text_string(arg.bytes)) { mark.touched = true; m.cuts.is_cosmetic = false } }
+    for arg in args { if arg.kind == .Bytes && page.knife.judge.knows(pdf_text_string(arg.bytes))? { mark.touched = true; m.cuts.is_cosmetic = false } }
     m.cuts.open.push(move mark)
 }
 
@@ -375,7 +375,7 @@ fn Interpreter.cut(mut m: Interpreter, op: Operand, args: [Operand], mut d: Book
             // Without its letters it would limit nothing at all.
             if m.cuts.clips_cut && !m.cuts.clips_kept { m.replace(op, "ET 0 0 0 0 re W n") }
         }
-        "BDC" | "BMC" => m.open_mark(op, args, d, page)
+        "BDC" | "BMC" => m.open_mark(op, args, d, page)?
         "EMC" => m.close_mark(mut d, mut page.knife)
         "m" | "l" | "c" | "v" | "y" | "h" | "re" => m.cuts.path.push((m.start, op.end))
         "W" | "W*" => { m.cuts.path.push((m.start, op.end)); m.cuts.even_clip = op.word == "W*" }
@@ -572,18 +572,19 @@ fn Interpreter.cut_image(mut m: Interpreter, op: Operand, slot: u64, mut d: Book
 }
 
 /// How many numbers a pixel of a picture has.
-fn Book.parts_of(mut d: Book, id: u64) -> u64 {
+fn Book.parts_of(mut d: Book, id: u64) -> u64 fails { tool_core.Error } {
     if d.is_stencil(id) { return 1 }
     let space = d.get(id, "ColorSpace")
     let list = d.objects[space].values.clone()
     if !list.is_empty() {
         match d.name_of(list[0]) {
-            "DeviceN" => return if list.len() > 1 { std.num.max(d.objects[list[1]].values.len(), 1) } else { 1 }
+            "DeviceN" => if list.len() > 1 && !d.objects[list[1]].values.is_empty() { return d.objects[list[1]].values.len() }
             "Lab" => return 3
             _ => {}
         }
     }
-    ((try d.space(space)).ok() ?? Space {}).parts
+    let s = d.space(space) catch { _ => fail tool_core.error("$CANT_CUT (unsupported color space).") }
+    s.parts
 }
 
 /// The pixels of a picture that an area touches, by rows: row, first and end.
@@ -641,7 +642,7 @@ fn Book.blackened(mut d: Book, id: u64, t: Matrix, zones: [Box]) -> u64 fails { 
         d.put_int(copy, "BitsPerComponent", 8)
         let space = d.get(id, "ColorSpace")
         let list = d.objects[space].values.clone()
-        if !list.is_empty() && !one_of(d.name_of(list[0]), ["ICCBased", "CalRGB", "CalGray", "Lab"]) && d.parts_of(id) == 1 {
+        if !list.is_empty() && !one_of(d.name_of(list[0]), ["ICCBased", "CalRGB", "CalGray", "Lab"]) && d.parts_of(id)? == 1 {
             d.pack(copy, [rgba[i * 4] for i in 0..w * h])
         } else {
             let made = image.Image { w: header.w, h: header.h, pixels: move rgba }
@@ -655,7 +656,7 @@ fn Book.blackened(mut d: Book, id: u64, t: Matrix, zones: [Box]) -> u64 fails { 
         if w == 0 || h == 0 || w > 60000 || h > 60000 { fail tool_core.error("$CANT_CUT.") }
         let is_mask = d.is_stencil(id)
         let bits = if is_mask { 1u64 } else { std.num.clamp(d.dim(id, "BitsPerComponent"), 1, 16) }
-        let pixel = bits * d.parts_of(id)
+        let pixel = bits * d.parts_of(id)?
         let row = (w * pixel + 7) / 8
         if row * h > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
         for _ in data.len()..row * h { data.push(0) }

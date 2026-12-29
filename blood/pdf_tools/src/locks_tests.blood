@@ -119,3 +119,43 @@ test "redaction paints over the pixels of a picture inside of a page with text" 
         assert black > 0 && black < image.width
     }
 }
+
+test "redaction fails closed on unsupported color spaces, unreadable streams, and query errors" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Public")?)?
+        let rgb_name = d.name("DeviceRGB")
+        let rgb_arr = d.array([rgb_name])
+        let img = d.stream(b"\xff\x00\x00".to_vec())
+        d.put_name(img, "Type", "XObject")
+        d.put_name(img, "Subtype", "Image")
+        d.put_int(img, "Width", 1)
+        d.put_int(img, "Height", 1)
+        d.put_int(img, "BitsPerComponent", 8)
+        d.set(img, "ColorSpace", rgb_arr)
+        assert d.parts_of(img)? == 3
+
+        let bad_icc = d.stream(b"x".to_vec())
+        d.put_int(bad_icc, "N", 5)
+        let icc_name = d.name("ICCBased")
+        let bad_arr = d.array([icc_name, bad_icc])
+        d.set(img, "ColorSpace", bad_arr)
+        assert (try d.parts_of(img)).is_err()
+
+        let utf16: Vec<u8> = [0xfe, 0xff, 0, 83, 0, 101, 0, 99, 0, 114, 0, 101, 0, 116]
+        let meta = d.stream(move utf16)
+        d.set(d.root, "Metadata", meta)
+        let c = Cleanup { judge: Judge { terms: ["Secret"] }, keeps_hidden: false }
+        d.sweep(mut c, [])?
+        assert c.strings == 1
+
+        let bad_meta = d.stream(b"raw".to_vec())
+        d.put_name(bad_meta, "Filter", "NoSuchFilter")
+        d.set(d.root, "Metadata", bad_meta)
+        let c2 = Cleanup { judge: Judge { terms: ["Secret"] }, keeps_hidden: false }
+        assert (try d.sweep(mut c2, [])).is_err()
+
+        let zq = query_of(example_args(r#"{"query":"Secret|\\b","regex":true}"#))?
+        let zj = Judge { query: .Some(move zq) }
+        assert (try zj.spans("hello")).is_err()
+    }
+}

@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use cowork_config::ModelRegistry;
@@ -11,9 +11,9 @@ use serde_json::{Map, Value, json};
 pub(crate) use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
 
 use crate::context::{
-    BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
-    assert_read_path_allowed, assert_write_path_allowed, lexical_tool_path,
-    normalize_and_validate_args, resolve_tool_path,
+    BuiltinTool, InternedToolSchema, ToolError, ToolExecutionContext, ToolExecutionPolicy,
+    ToolOutput, ToolResult, assert_read_path_allowed, assert_write_path_allowed, lexical_tool_path,
+    resolve_tool_path,
 };
 use crate::document_text::{DocumentKind, stream_document_text};
 use crate::mutation::{ExistingRead, StagedContent, with_file_mutation_staged};
@@ -39,6 +39,95 @@ const MAX_WRITE_CONTENT_CHARS: usize = 2_000_000;
 const MAX_EDIT_STRING_CHARS: usize = 2_000_000;
 /// `edit.ts`: `MAX_EDIT_FILE_BYTES`.
 const MAX_EDIT_FILE_BYTES: u64 = 10_000_000;
+
+fn interned_read_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
+            "type": "object",
+            "properties": {
+                "filePath": {
+                    "type": "string",
+                    "description": "Path to the file to read (absolute or relative to the working directory). Text files, images, .docx, .xlsx, .pptx, and .pdf are supported."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based starting line number (default: 1). For Office and PDF files, lines are those of the extracted text."
+                },
+                "columnOffset": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based starting character in the first returned line (default: 1)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_READ_LIMIT,
+                    "description": "Maximum number of lines to return (default: 2000, max: 20000)."
+                }
+            },
+            "required": ["filePath"]
+        }))
+    });
+    &SCHEMA
+}
+
+fn interned_write_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
+            "type": "object",
+            "properties": {
+                "filePath": {
+                    "type": "string",
+                    "description": "Path to the file to write (absolute or relative to the working directory)."
+                },
+                "content": {
+                    "type": "string",
+                    "maxLength": MAX_WRITE_CONTENT_CHARS,
+                    "description": "Content to write: the full file for overwrite, or the chunk to add for append."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["overwrite", "append"],
+                    "default": "overwrite",
+                    "description": "Use overwrite for a full replacement, or append to add a chunk"
+                }
+            },
+            "required": ["filePath", "content"]
+        }))
+    });
+    &SCHEMA
+}
+
+fn interned_edit_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
+            "type": "object",
+            "properties": {
+                "filePath": {
+                    "type": "string",
+                    "description": "Path to the existing file to edit."
+                },
+                "oldString": {
+                    "type": "string",
+                    "maxLength": MAX_EDIT_STRING_CHARS,
+                    "description": "Exact text to locate in the file."
+                },
+                "newString": {
+                    "type": "string",
+                    "maxLength": MAX_EDIT_STRING_CHARS,
+                    "description": "Replacement text."
+                },
+                "replaceAll": {
+                    "type": "boolean",
+                    "description": "Replace every occurrence instead of requiring oldString to be unique (default: false)."
+                }
+            },
+            "required": ["filePath", "oldString", "newString"]
+        }))
+    });
+    &SCHEMA
+}
 
 pub struct ReadTool;
 
@@ -659,32 +748,7 @@ impl BuiltinTool for ReadTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "filePath": {
-                    "type": "string",
-                    "description": "Path to the file to read (absolute or relative to the working directory). Text files, images, .docx, .xlsx, .pptx, and .pdf are supported."
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "1-based starting line number (default: 1). For Office and PDF files, lines are those of the extracted text."
-                },
-                "columnOffset": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "1-based starting character in the first returned line (default: 1)."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_READ_LIMIT,
-                    "description": "Maximum number of lines to return (default: 2000, max: 20000)."
-                }
-            },
-            "required": ["filePath"]
-        })
+        interned_read_schema().schema().clone()
     }
 
     fn execution_policy(&self) -> ToolExecutionPolicy {
@@ -703,7 +767,7 @@ impl BuiltinTool for ReadTool {
         {
             raw_args.insert("filePath".to_owned(), alias);
         }
-        let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
+        let args = interned_read_schema().normalize_args(raw_args)?;
         let raw_path = args
             .get("filePath")
             .and_then(Value::as_str)
@@ -875,27 +939,7 @@ impl BuiltinTool for WriteTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "filePath": {
-                    "type": "string",
-                    "description": "Path to the file to write (absolute or relative to the working directory)."
-                },
-                "content": {
-                    "type": "string",
-                    "maxLength": MAX_WRITE_CONTENT_CHARS,
-                    "description": "Content to write: the full file for overwrite, or the chunk to add for append."
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": ["overwrite", "append"],
-                    "default": "overwrite",
-                    "description": "Use overwrite for a full replacement, or append to add a chunk"
-                }
-            },
-            "required": ["filePath", "content"]
-        })
+        interned_write_schema().schema().clone()
     }
 
     async fn execute(
@@ -911,7 +955,7 @@ impl BuiltinTool for WriteTool {
             raw_args.insert("filePath".to_owned(), alias);
         }
         assert_string_arg_max(&raw_args, "content", MAX_WRITE_CONTENT_CHARS)?;
-        let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
+        let args = interned_write_schema().normalize_args(raw_args)?;
         let raw_path = args
             .get("filePath")
             .and_then(Value::as_str)
@@ -1055,30 +1099,7 @@ impl BuiltinTool for EditTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "filePath": {
-                    "type": "string",
-                    "description": "Path to the existing file to edit."
-                },
-                "oldString": {
-                    "type": "string",
-                    "maxLength": MAX_EDIT_STRING_CHARS,
-                    "description": "Exact text to locate in the file."
-                },
-                "newString": {
-                    "type": "string",
-                    "maxLength": MAX_EDIT_STRING_CHARS,
-                    "description": "Replacement text."
-                },
-                "replaceAll": {
-                    "type": "boolean",
-                    "description": "Replace every occurrence instead of requiring oldString to be unique (default: false)."
-                }
-            },
-            "required": ["filePath", "oldString", "newString"]
-        })
+        interned_edit_schema().schema().clone()
     }
 
     async fn execute(
@@ -1111,7 +1132,7 @@ impl BuiltinTool for EditTool {
         assert_string_arg_max(&raw_args, "oldString", MAX_EDIT_STRING_CHARS)?;
         assert_string_arg_max(&raw_args, "newString", MAX_EDIT_STRING_CHARS)?;
 
-        let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
+        let args = interned_edit_schema().normalize_args(raw_args)?;
         let raw_path = args
             .get("filePath")
             .and_then(Value::as_str)

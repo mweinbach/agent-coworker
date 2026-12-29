@@ -520,9 +520,43 @@ pub fn normalize_and_validate_args(
     schema: &Value,
     raw_args: &Map<String, Value>,
 ) -> ToolResult<Map<String, Value>> {
-    let mut value = Value::Object(raw_args.clone());
+    normalize_args_with_validator(
+        schema,
+        &*cached_jsonschema_validator(schema)?,
+        raw_args.clone(),
+    )
+}
+
+/// Process-lifetime JSON Schema plus its compiled validator for hot builtin tools.
+pub struct InternedToolSchema {
+    schema: Value,
+    validator: jsonschema::Validator,
+}
+
+impl InternedToolSchema {
+    pub fn new(schema: Value) -> Self {
+        let validator = jsonschema::validator_for(&schema)
+            .expect("builtin tool schema must be valid JSON Schema");
+        Self { schema, validator }
+    }
+
+    pub fn schema(&self) -> &Value {
+        &self.schema
+    }
+
+    /// Takes owned arguments so the Map is not cloned before validation.
+    pub fn normalize_args(&self, raw_args: Map<String, Value>) -> ToolResult<Map<String, Value>> {
+        normalize_args_with_validator(&self.schema, &self.validator, raw_args)
+    }
+}
+
+fn normalize_args_with_validator(
+    schema: &Value,
+    validator: &jsonschema::Validator,
+    raw_args: Map<String, Value>,
+) -> ToolResult<Map<String, Value>> {
+    let mut value = Value::Object(raw_args);
     strip_null_optional_properties(schema, &mut value);
-    let validator = cached_jsonschema_validator(schema)?;
     if let Err(err) = validator.validate(&value) {
         return Err(ToolError::InvalidArguments(format!(
             "Invalid tool arguments: {err}"
@@ -1370,8 +1404,8 @@ mod validator_cache_tests {
     use serde_json::json;
 
     use super::{
-        cached_jsonschema_validator, normalize_and_validate_args, schema_cache_key,
-        strip_null_optional_properties,
+        InternedToolSchema, cached_jsonschema_validator, normalize_and_validate_args,
+        schema_cache_key, strip_null_optional_properties,
     };
 
     fn representative_schema() -> serde_json::Value {
@@ -1470,5 +1504,50 @@ mod validator_cache_tests {
             Some("a.rs")
         );
         assert!(!ok.contains_key("offset"));
+    }
+
+    #[test]
+    fn interned_schema_skips_hashing_and_matches_cached_validation() {
+        let interned = InternedToolSchema::new(representative_schema());
+        let ok = interned
+            .normalize_args(
+                json!({ "filePath": "a.rs", "offset": null })
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            ok.get("filePath").and_then(serde_json::Value::as_str),
+            Some("a.rs")
+        );
+        assert!(!ok.contains_key("offset"));
+
+        let start = Instant::now();
+        for _ in 0..2_000 {
+            interned
+                .normalize_args(json!({ "filePath": "a.rs" }).as_object().unwrap().clone())
+                .unwrap();
+        }
+        let interned_elapsed = start.elapsed();
+
+        let start = Instant::now();
+        for _ in 0..2_000 {
+            normalize_and_validate_args(
+                interned.schema(),
+                json!({ "filePath": "a.rs" }).as_object().unwrap(),
+            )
+            .unwrap();
+        }
+        let hashed_elapsed = start.elapsed();
+
+        eprintln!(
+            "interned args: 2000 interned {:?}; 2000 hashed {:?}",
+            interned_elapsed, hashed_elapsed
+        );
+        assert!(
+            interned_elapsed < hashed_elapsed,
+            "interned validation ({interned_elapsed:?}) should beat hashed schema keys ({hashed_elapsed:?})"
+        );
     }
 }

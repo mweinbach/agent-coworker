@@ -29,6 +29,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -40,9 +41,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::context::{
-    BuiltinTool, PathFlavor, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput,
-    ToolResult, assert_read_path_allowed, create_read_path_checker, lexical_tool_path,
-    normalize_and_validate_args,
+    BuiltinTool, InternedToolSchema, PathFlavor, ToolError, ToolExecutionContext,
+    ToolExecutionPolicy, ToolOutput, ToolResult, assert_read_path_allowed,
+    create_read_path_checker, lexical_tool_path,
 };
 use crate::document_text::{DocumentKind, stream_document_text};
 use crate::fs_tools::CheckedOpenError;
@@ -515,20 +516,9 @@ fn sort_newest_first(files: &mut [(SystemTime, String)]) {
     files.sort_by(|a, b| Reverse(a.0).cmp(&Reverse(b.0)).then_with(|| a.1.cmp(&b.1)));
 }
 
-pub struct GlobTool;
-
-#[async_trait]
-impl BuiltinTool for GlobTool {
-    fn name(&self) -> &str {
-        "glob"
-    }
-
-    fn description(&self) -> &str {
-        "Find files matching a glob pattern. Returns paths sorted by modification time."
-    }
-
-    fn input_schema(&self) -> Value {
-        json!({
+fn interned_glob_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
             "type": "object",
             "properties": {
                 "pattern": {
@@ -549,7 +539,67 @@ impl BuiltinTool for GlobTool {
             },
             "required": ["pattern"],
             "additionalProperties": false
-        })
+        }))
+    });
+    &SCHEMA
+}
+
+fn interned_grep_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Regex pattern"
+                },
+                "path": {
+                    "type": "string",
+                    "description": "File or directory to search"
+                },
+                "fileGlob": {
+                    "type": "string",
+                    "description": "Glob to filter files (e.g. *.ts)"
+                },
+                "contextLines": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_GREP_CONTEXT_LINES,
+                    "description": "Context lines around matches"
+                },
+                "caseSensitive": {
+                    "type": "boolean",
+                    "default": true
+                },
+                "timeoutSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_GREP_TIMEOUT_SECS,
+                    "description": format!(
+                        "Maximum time for the search in seconds. Defaults to {DEFAULT_GREP_TIMEOUT_SECS}s; max {MAX_GREP_TIMEOUT_SECS}s."
+                    )
+                }
+            },
+            "required": ["pattern"]
+        }))
+    });
+    &SCHEMA
+}
+
+pub struct GlobTool;
+
+#[async_trait]
+impl BuiltinTool for GlobTool {
+    fn name(&self) -> &str {
+        "glob"
+    }
+
+    fn description(&self) -> &str {
+        "Find files matching a glob pattern. Returns paths sorted by modification time."
+    }
+
+    fn input_schema(&self) -> Value {
+        interned_glob_schema().schema().clone()
     }
 
     fn execution_policy(&self) -> ToolExecutionPolicy {
@@ -561,7 +611,7 @@ impl BuiltinTool for GlobTool {
         raw_args: Map<String, Value>,
         ctx: &ToolExecutionContext,
     ) -> ToolResult<ToolOutput> {
-        let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
+        let args = interned_glob_schema().normalize_args(raw_args)?;
         let raw_pattern = args
             .get("pattern")
             .and_then(Value::as_str)
@@ -1462,42 +1512,7 @@ impl BuiltinTool for GrepTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "pattern": {
-                    "type": "string",
-                    "description": "Regex pattern"
-                },
-                "path": {
-                    "type": "string",
-                    "description": "File or directory to search"
-                },
-                "fileGlob": {
-                    "type": "string",
-                    "description": "Glob to filter files (e.g. *.ts)"
-                },
-                "contextLines": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": MAX_GREP_CONTEXT_LINES,
-                    "description": "Context lines around matches"
-                },
-                "caseSensitive": {
-                    "type": "boolean",
-                    "default": true
-                },
-                "timeoutSeconds": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_GREP_TIMEOUT_SECS,
-                    "description": format!(
-                        "Maximum time for the search in seconds. Defaults to {DEFAULT_GREP_TIMEOUT_SECS}s; max {MAX_GREP_TIMEOUT_SECS}s."
-                    )
-                }
-            },
-            "required": ["pattern"]
-        })
+        interned_grep_schema().schema().clone()
     }
 
     fn execution_policy(&self) -> ToolExecutionPolicy {
@@ -1509,7 +1524,7 @@ impl BuiltinTool for GrepTool {
         raw_args: Map<String, Value>,
         ctx: &ToolExecutionContext,
     ) -> ToolResult<ToolOutput> {
-        let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
+        let args = interned_grep_schema().normalize_args(raw_args)?;
         let pattern = args
             .get("pattern")
             .and_then(Value::as_str)

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,13 +16,35 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::context::{
-    ApprovalDecisionRequest, BuiltinTool, ToolError, ToolExecutionContext, ToolOutput, ToolResult,
-    normalize_and_validate_args, protected_credential_roots,
+    ApprovalDecisionRequest, BuiltinTool, InternedToolSchema, ToolError, ToolExecutionContext,
+    ToolOutput, ToolResult, protected_credential_roots,
 };
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 300;
 const MAX_TIMEOUT_SECONDS: u64 = 600;
 const MAX_BUFFER_BYTES: usize = 10 * 1024 * 1024;
+
+fn interned_schema() -> &'static InternedToolSchema {
+    static SCHEMA: LazyLock<InternedToolSchema> = LazyLock::new(|| {
+        InternedToolSchema::new(json!({
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The shell command to execute."
+                },
+                "timeoutSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_TIMEOUT_SECONDS,
+                    "description": "Maximum runtime in seconds before the command process group is terminated (default: 300, max: 600)."
+                }
+            },
+            "required": ["command"]
+        }))
+    });
+    &SCHEMA
+}
 
 pub struct BashTool;
 
@@ -49,22 +71,7 @@ impl BuiltinTool for BashTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "The shell command to execute."
-                },
-                "timeoutSeconds": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_TIMEOUT_SECONDS,
-                    "description": "Maximum runtime in seconds before the command process group is terminated (default: 300, max: 600)."
-                }
-            },
-            "required": ["command"]
-        })
+        interned_schema().schema().clone()
     }
 
     async fn execute(
@@ -81,7 +88,7 @@ impl BuiltinTool for BashTool {
             );
         }
 
-        let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
+        let args = interned_schema().normalize_args(raw_args)?;
         let command = args
             .get("command")
             .and_then(Value::as_str)

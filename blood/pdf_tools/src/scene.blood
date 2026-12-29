@@ -225,6 +225,29 @@ fn ink(args: [Operand], n: u64) -> drawing.Color {
     rgb(gray, gray, gray)
 }
 
+fn current_point(path: drawing.Path) -> Option<drawing.Point> {
+    let i = path.segments.len()
+    while i > 0 {
+        i -= 1
+        match path.segments[i] {
+            .Move(p) => return .Some(p),
+            .Line(p) => return .Some(p),
+            .Quad(_, p) => return .Some(p),
+            .Cubic(_, _, p) => return .Some(p),
+            .Close => {
+                // After Close, PDF's current point returns to the start of the closed subpath.
+                let j = i
+                while j > 0 {
+                    j -= 1
+                    if path.segments[j] is .Move(start) { return .Some(start) }
+                    if path.segments[j] is .Close { break }
+                }
+            },
+        }
+    }
+    .None
+}
+
 fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Book, mut page: Scene) fails { tool_core.Error } {
     let word = op.word
     let t = m.state.matrix
@@ -296,7 +319,9 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
         "c" | "v" | "y" => {
             let v = t.point(argument(args, 4), argument(args, 3))
             let z = t.point(x, y)
-            let control = if word == "c" { t.point(argument(args, 6), argument(args, 5)) } else { v }
+            let control = if word == "c" { t.point(argument(args, 6), argument(args, 5)) }
+                else if word == "v" { current_point(m.path) ?? v }
+                else { v }
             m.path.cubic_to(control, if word == "y" { z } else { v }, z)
         },
         "h" => m.path.close(),

@@ -530,6 +530,7 @@ fn Viewer.apply(mut v: Viewer, e: PdfEdit) fails { tool_core.Error } {
             }
             .Rotate { page } => {
                 let _ = v.book.page_ops("rotate", loose.object([("pages", jt("${page + 1}")), ("degrees", jn(90))]), Inputs {})?
+                let _ = v.scans.remove(v.book.pages[page])
                 v.changed(v.book.pages[page])
             }
             .RemovePage { page } => { let _ = v.book.page_ops("delete", loose.object([("pages", jt("${page + 1}"))]), Inputs {})? }

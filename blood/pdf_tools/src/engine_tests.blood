@@ -470,3 +470,63 @@ test "checked publication asks the host, refuses existing copies and verifies ne
         assert std.sys.Fs.read(path)? == source
     }
 }
+
+test "pdf core regression checks for links, media, layers, viewer, cells, curves and widget scripts" {
+    provide { tool_core.NoHost } {
+        let d = open_pdf(sample_pdf("Core")?)?
+        // BB0139: gotor accepts dest or goto_page (not both).
+        let _ = d.annotations("add_link", example_args(r#"{"page":1,"rect":[10,10,30,20],"gotor":"other.pdf","dest":"chapter2"}"#))?
+        let _ = d.annotations("add_link", example_args(r#"{"page":1,"rect":[10,25,30,35],"gotor":"other.pdf","goto_page":3}"#))?
+        let links = many(d.annotations("list_links", .Null)?, "links")
+        assert links.len() == 2 && string(links[0], "kind") == "GoToR" && string(links[0], "dest") == "chapter2"
+        assert string(links[1], "kind") == "GoToR" && string(links[1], "file") == "other.pdf"
+        assert (try d.annotations("add_link", example_args(r#"{"page":1,"rect":[10,40,30,50],"gotor":"other.pdf","dest":"ch1","goto_page":2}"#))).is_err()
+
+        // BB0140: add_media rejects unsupported poster and layer options instead of ignoring them.
+        let files = Inputs {}
+        files.files.insert("sound.mp3", [0x49,0x44,0x33,0x03,0x00,0x00,0x00,0x00,0x00,0x00])
+        assert (try d.add_media(example_args(r#"{"kind":"screen","page":1,"rect":[1,2,10,20],"path":"sound.mp3","poster":"thumb.png"}"#), files)).is_err()
+        assert (try d.add_media(example_args(r#"{"kind":"screen","page":1,"rect":[1,2,10,20],"path":"sound.mp3","layer":"dup"}"#), files)).is_err()
+
+        // BB0141: delete_layer allows deleting duplicate-named layers by id.
+        let l1 = d.layers("add_layer", example_args(r#"{"name":"dup"}"#))?
+        let l2 = d.layers("add_layer", example_args(r#"{"name":"dup"}"#))?
+        assert (try d.layers("delete_layer", example_args(r#"{"layer":"dup"}"#))).is_err()
+        let _ = d.layers("delete_layer", l1)?
+        let left = many(d.layers("layers", .Null)?, "layers")
+        assert left.len() == 1 && string(left[0], "id") == string(l2, "layer")
+
+        // BB0142: open_dest writes a /GoTo action dictionary instead of a bare string.
+        let _ = d.viewer(example_args(r#"{"open_dest":"chapter1"}"#))?
+        let rc = open_pdf(d.write()?)?
+        let open_action = rc.get(rc.root, "OpenAction")
+        assert rc.objects[open_action].kind == .Dict
+        assert rc.tag(open_action, "S") == "GoTo" && rc.text(open_action, "D") == "chapter1"
+
+        // BB0149: as_cell parses 0 and 0.x as numbers while preserving leading zeros as text.
+        assert as_cell("0") == .Number(0.0)
+        assert as_cell("0.5") == .Number(0.5)
+        assert as_cell("-0.5") == .Number(-0.5)
+        assert as_cell("01") == .Text("01")
+        assert as_cell("007") == .Text("007")
+        assert as_cell("-01") == .Text("-01")
+
+        // BB0152: PDF `v` operator uses the current point as its first control point.
+        let cdoc = open_pdf(sample_pdf("curve")?)?
+        cdoc.set_contents(cdoc.pages[0], std.bytes.of_str("10 20 m 30 40 50 60 v S\n"))
+        let cs = cdoc.scene(cdoc.pages[0])?
+        assert cs.steps.len() == 1
+        let .Shape(mark) = cs.steps[0] else { assert false; return }
+        assert mark.path.segments.len() == 2
+        assert mark.path.segments[1] == .Cubic(drawing.Point.at(10.0, 80.0), drawing.Point.at(30.0, 60.0), drawing.Point.at(50.0, 40.0))
+
+        // BB0153: read_scripts includes widget-level /AA and /A scripts.
+        let fdoc = open_pdf(sample_pdf("Form")?)?
+        let ffiles = Inputs {}
+        let _ = fdoc.forms("add", example_args(r#"{"field":{"name":"btn","kind":"button","page":1,"rect":[10,10,60,30]}}"#), ffiles)?
+        let _ = fdoc.forms("set_script", example_args(r#"{"name":"btn","event":"mouse_up","code":"app.alert('hi')"}"#), ffiles)?
+        let _ = fdoc.forms("set_script", example_args(r#"{"name":"btn","event":"action","code":"var a=1"}"#), ffiles)?
+        let fscripts = many(fdoc.scripts("scripts", example_args(r#"{"source":true}"#), ffiles)?, "scripts")
+        assert fscripts.len() == 2
+    }
+}

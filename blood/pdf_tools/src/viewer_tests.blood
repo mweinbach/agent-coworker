@@ -112,3 +112,17 @@ test "streams with older filters are read" {
     assert unpack_lzw([0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01], 100, true)? == [45u8, 45, 45, 45, 45, 65, 45, 45, 45, 66].to_vec()
     assert unpredict([2, 1, 2, 3, 2, 1, 1, 1], 12, 3, 1, 8)? == [1u8, 2, 3, 2, 3, 4].to_vec()
 }
+
+test "rotating a page drops cached OCR words" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let v = small_view()?
+        let page = v.book.pages[0]
+        v.scans.insert(page, [Word { text: "SCANNED", left: 10.0, right: 80.0, top: 20.0, bottom: 35.0 }])
+        v.changed(page)
+        let .Some(before) = v.layer(0) else { fail tool_core.error("no layer") }
+        assert before.text.contains("SCANNED")
+        v.edit([.Rotate { page: 0 }])?
+        let .Some(after) = v.layer(0) else { fail tool_core.error("no layer") }
+        assert !after.text.contains("SCANNED") && v.scans.get_cloned(page).is_none()
+    }
+}

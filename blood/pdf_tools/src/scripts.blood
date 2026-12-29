@@ -139,7 +139,12 @@ fn Book.read_scripts(mut d: Book, args: std.json.Value) -> std.json.Value fails 
     let forms = d.form_index()?
     let roots: Vec<(u64, str, str)> = [(catalog, "document", "")]
     for p in 0..d.pages.len() { roots.push((d.pages[p], "page", "${p+1}")) }
-    for (name, id) in forms.fields.entries_cloned() { roots.push((id, "field", name.clone())) }
+    for (name, id) in forms.fields.entries_cloned() {
+        roots.push((id, "field", name.clone()))
+        for kid in forms.widgets.get_cloned(id) ?? [] {
+            if kid != id { roots.push((kid, "field", name.clone())) }
+        }
+    }
     for (owner, kind, name) in roots {
         for (key, id) in d.objects[d.get(owner, "AA")].entries.entries_cloned() {
             d.script_row([id], kind, name, key, source, mut scripts)?

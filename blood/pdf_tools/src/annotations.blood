@@ -282,7 +282,8 @@ fn Book.list_marks(d: Book, args: std.json.Value, links: bool) -> std.json.Value
 
 fn Book.set_target(mut d: Book, id: u64, a: std.json.Value) fails { tool_core.Error } {
     let kinds = ["uri", "goto_page", "dest", "named", "gotor", "launch", "sound", "rendition", "rendition_file", "layer_on", "layer_off", "layer_toggle"]
-    let keys = [k.clone() for k in kinds if args_present(a, k)]
+    let gotor = args_present(a, "gotor")
+    let keys = [k.clone() for k in kinds if args_present(a, k) && !(gotor && (k == "dest" || k == "goto_page"))]
     if keys.is_empty() && d.get(id, "A") == 0 { fail tool_core.error("Give uri, goto_page, dest or named.") }
     if !keys.is_empty() {
         if keys.len() != 1 { fail tool_core.error("Give one PDF link target.") }
@@ -316,6 +317,7 @@ fn Book.set_target(mut d: Book, id: u64, a: std.json.Value) fails { tool_core.Er
             "gotor" => {
                 d.put_name(target, "S", "GoToR")
                 d.put_text(target, "F", required(a, "gotor")?)
+                if args_present(a, "dest") && args_present(a, "goto_page") { fail tool_core.error("Give dest or goto_page for gotor, not both.") }
                 if args_present(a, "dest") { d.put_text(target, "D", required(a, "dest")?) }
                 else {
                     let first = integer(a, "goto_page", 1)

@@ -169,6 +169,8 @@ fn Book.media(d: Book, v: std.json.Value) -> std.json.Value fails { tool_core.Er
 }
 
 fn Book.add_media(mut d: Book, v: std.json.Value, files: Inputs) -> std.json.Value fails { tool_core.Error } {
+    if args_present(v, "poster") { fail tool_core.error("The 'poster' option is not supported for add_media.") }
+    if args_present(v, "layer") { fail tool_core.error("The 'layer' option is not supported for add_media.") }
     let p = d.page(v)?
     let page = d.pages[p]
     let path = required(v,"path")?
@@ -286,8 +288,6 @@ fn Book.layers(mut d: Book, op: str, a: std.json.Value) -> std.json.Value fails 
     let conf = d.child(props,"D")?
     let layer = if op == "add_layer" { d.link() } else { d.lookup_layer(required(a,"layer")?)? }
     if op == "delete_layer" {
-        let list = d.items(props,"OCGs").to_vec()
-        for other in list { if other != layer && d.text(other,"Name") == d.text(layer, "Name") { fail tool_core.error("Layer names conflict.") } }
         for p in d.pages {
             let res = d.inherited(p,"Resources")?
             for old in d.dict_values(d.get(res,"Properties")) { if old == layer { fail tool_core.error("Remove the page's layer references first.") } }

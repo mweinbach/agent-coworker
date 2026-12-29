@@ -290,8 +290,12 @@ fn Book.viewer(mut d: Book, a: std.json.Value) -> std.json.Value fails { tool_co
         let v = loose.object([("fit", field(a,"open_fit")),("top",field(a,"open_top")),("zoom",field(a,"open_zoom"))])
         let action = d.local_dest(d.pages[i], v)?
         d.set(root, "OpenAction", action)
-    } else if args_present(a, "open_dest") { d.put_text(root, "OpenAction", required(a, "open_dest")?) }
-    else if args_present(a, "open_uri") {
+    } else if args_present(a, "open_dest") {
+        let action = d.link()
+        d.put_name(action, "S", "GoTo")
+        d.put_text(action, "D", required(a, "open_dest")?)
+        d.set(root, "OpenAction", action)
+    } else if args_present(a, "open_uri") {
         let u = required(a, "open_uri")?
         if !u.starts_with("https://") && !u.starts_with("http://") { fail tool_core.error("Viewer links must use HTTPS or HTTP.") }
         let action = d.link()

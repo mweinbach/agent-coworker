@@ -166,16 +166,17 @@ fn Book.flow_markdown(mut d: Book, pages: [Flow], args: std.json.Value, folder: 
                 out.push("\n\n")
             }
         }
-        if folder.is_empty() { continue }
-        for i in 0..p.pictures.len() {
-            if pictures.len() >= 250 { fail tool_core.error("Export at most 250 images at a time.") }
-            let name = "page-${p.page}-image-${i + 1}.png"
-            let data = png(d.picture(p.pictures[i].1)?)?
-            total += data.len()
-            if total > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
-            let href = folder.replace("%", "%25").replace(" ", "%20").replace("(", "%28").replace(")", "%29")
-            out.push("\n![Page ${p.page} figure ${i+1}]($href/$name)\n\n")
-            pictures.push(Figure { name, data })
+        if !folder.is_empty() {
+            for i in 0..p.pictures.len() {
+                if pictures.len() >= 250 { fail tool_core.error("Export at most 250 images at a time.") }
+                let name = "page-${p.page}-image-${i + 1}.png"
+                let data = png(d.picture(p.pictures[i].1)?)?
+                total += data.len()
+                if total > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+                let href = folder.replace("%", "%25").replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+                out.push("\n![Page ${p.page} figure ${i+1}]($href/$name)\n\n")
+                pictures.push(Figure { name, data })
+            }
         }
         if out.len() > MAX_TEXT { fail tool_core.error(TOO_BIG) }
     }
@@ -199,7 +200,8 @@ fn word_copy(pages: [Flow]) -> Vec<u8> fails { tool_core.Error } {
 
 fn as_cell(s: str) -> sheet_model.Value {
     let t = s.trim()
-    if t.len() <= 16 && !t.starts_with("0") && !(t.starts_with("-0") && !t.starts_with("-0.")) && t.len() > 0 {
+    let bad_zero = (t.starts_with("0") && t != "0" && !t.starts_with("0.")) || (t.starts_with("-0") && !t.starts_with("-0."))
+    if !t.is_empty() && t.len() <= 16 && !bad_zero {
         if (try std.num.parse_f64(t)) is .Ok(n) && drawing.is_finite(n) { return .Number(n) }
     }
     .Text(t)

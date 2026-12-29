@@ -1,21 +1,17 @@
 /// Umbrella entry keeping every first-party Blood package reachable for Windows IR emission. A build only
 /// compiles what `main` can reach, so each package's biggest entry points are called here.
 ///
-/// The server and the desktop app aren't here. CI builds `server.main` and `desktop.main` for Windows on their own, because
-/// all at once needs more memory than its machine has.
+/// The programs aren't here. CI builds each of them for Windows on its own: a package that another one lists in `deps`
+/// can't have a `main` that provides `std.sys.Host`, and all at once needs more memory than its machine has.
 namespace windows_check
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() == 999_999 {
-            provide { std.tasks.PoolTasks } { let _ = cli.run_cli(args.view_of()) }
             let _ = release.run(args.view_of())
-            let _ = delivery.run(args.view_of())
             let _ = wire.Format.DateTime.describe()
             let _ = protocol.WEBSOCKET_PROTOCOL_VERSION
-            let _ = protocol_schema.run_cli(args.view_of())
-            provide { std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys } { let _ = mobile_relay_fixture.loopback(args.view_of()) }
             check_js()
             provide { spreadsheet_files.FileTraitsSys, spreadsheet_files.SystemTraits } { check_office() }
             check_code_mode()

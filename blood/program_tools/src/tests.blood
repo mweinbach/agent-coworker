@@ -266,7 +266,7 @@ priv fn check_stop() needs { Turn } fails { tool_core.Error } {
 
 
 test "an inline scheduler runs ordinary programs and rejects yielding without starting work" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, tool_core.NoHost, SampleTools } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, tool_core.NoHost, SampleTools } {
         let setup = code_mode.CodeModeSetup { can_wait: true }
         let checked = with_turn<Result<(), tool_core.Error>>(inference.ToolPlan { path: .OurCode }, sample_tools(), [], setup) { move slot =>
             provide { Active(move slot) } { try inline_example() }

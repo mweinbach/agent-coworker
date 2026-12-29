@@ -1,0 +1,9 @@
+/// The helper of `html_preview` without a server around it, so that CI can try it (`html_preview/smoke.sh`).
+Package {
+    name: "html_preview_alone"
+    entry: "html_preview_alone.main"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [Dep { name: "html_preview", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }]
+    ffi: Ffi {}
+}

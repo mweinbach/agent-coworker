@@ -9,8 +9,6 @@
 # `prompts`, and Noto Sans into Blood code for `drawing_fonts`.
 # Git ignores all of it. Set BLOOD_VERSION=X.Y.Z to try another compiler.
 set -euo pipefail
-# 0.0.26 renamed and removed things that the port uses. Held here until the port builds with it; then drop this line.
-export BLOOD_VERSION="${BLOOD_VERSION:-0.0.25}"
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 root="${BLOOD_HOME:-$HOME/.blood}"

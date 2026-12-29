@@ -404,12 +404,12 @@ priv fn window_name(s: State) -> str {
     match s.mode { .Main | .Utility => "Cowork", .Quick => "Quick Chat", .Thread => if s.active == "" { "Chat unavailable" } else { shorten(s.page_title(),120) } }
 }
 
-priv fn declare(mut sh: ui.app.Shell<u64,Msg>, id: u64, name: str, mode: Mode, last: Option<ui.app.Size>, visible: bool) {
+priv fn declare(mut sh: ui.app.Shell<u64,Msg>, id: u64, name: str, mode: Mode, last: Option<ui.Size>, visible: bool) {
     let size = last ?? match mode {
-        .Quick => ui.app.Size { w: 740.0, h: 490.0 }
-        .Thread => ui.app.Size { w: 896.0, h: 708.0 }
-        .Utility => ui.app.Size { w: 514.0, h: 578.0 }
-        .Main => ui.app.Size { w: 1200.0, h: 800.0 }
+        .Quick => ui.Size { w: 740.0, h: 490.0 }
+        .Thread => ui.Size { w: 896.0, h: 708.0 }
+        .Utility => ui.Size { w: 514.0, h: 578.0 }
+        .Main => ui.Size { w: 1200.0, h: 800.0 }
     }
     sh.window_with(id,name,ui.app.WindowSpec { kind: .Standard { initial_size: size, toolbar: .Unified {}, close: .Ask, visible }, capacity: 8192 })
     sh.on_close(.Quit)

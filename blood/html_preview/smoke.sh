@@ -6,7 +6,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
-blood build html_preview.main -o "$out/preview" --dev
+blood build html_preview_alone.main -o "$out/preview" --dev
 
 # A color, a script, an image inside the page, and some that would need the network or a file.
 page='<!doctype html><html><body style=\"margin:0;background:#ff0000\"><div style=\"height:600px\"></div><img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==\"><img src=\"https://example.com/a.png\"><img src=\"file:///etc/hosts\"><iframe srcdoc=\"<script>parent.console.log(typeof RTCPeerConnection)</script>\"></iframe><script>console.log(\"half \\ud83d\", typeof RTCPeerConnection);fetch(\"https://example.com/\").then(function(){console.log(\"ONLINE\")},function(){console.log(\"offline\")})</script></body></html>'

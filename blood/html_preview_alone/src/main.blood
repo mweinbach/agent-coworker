@@ -1,0 +1,3 @@
+namespace html_preview_alone
+
+pub fn main() -> u8 { provide { std.sys.Host, html_preview.PreviewSys } { html_preview.serve() } }

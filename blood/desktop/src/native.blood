@@ -19,7 +19,7 @@ struct Native {
     met: Vec<(u64,bool)> = [],
     place: Option<WindowPlace> = .None,
     /// The size to open with. It counts in points, for a desktop that doesn't tell where a window is.
-    first_size: Option<ui.app.Size> = .None,
+    first_size: Option<ui.Size> = .None,
     /// Where the window went, and since when it is there.
     moved: Option<(WindowPlace,u64)> = .None,
     looked: u64 = 0,
@@ -102,7 +102,7 @@ fn fit_on_screen(at: native_shell.Area, areas: Vec<native_shell.Area>) -> native
 fn Native.restore(mut n: Native, home: str) needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(host_path.join(home,PLACE_FILE),4096) catch { std.sys.IoError { .. } => return }
     let .Some(place) = read_place(std.text.from_utf8_lossy(bytes.view_of())) else { return }
-    n.first_size = .Some(ui.app.Size { w: place.wide, h: place.high })
+    n.first_size = .Some(ui.Size { w: place.wide, h: place.high })
     n.place = .Some(place)
 }
 
@@ -124,7 +124,7 @@ fn WindowPlace.written(p: WindowPlace) -> str {
 }
 
 /// What the window has now, over what was kept. Only a normal window has a place to go back to.
-fn WindowPlace.after(old: Option<WindowPlace>, at: native_shell.Area, state: native_shell.WindowState, points: ui.app.Size) -> Option<WindowPlace> {
+fn WindowPlace.after(old: Option<WindowPlace>, at: native_shell.Area, state: native_shell.WindowState, points: ui.Size) -> Option<WindowPlace> {
     match state {
         .Normal => .Some(WindowPlace { at, maximized: false, wide: points.w, high: points.h })
         .Maximized => .Some(if old is .Some(p) { WindowPlace { maximized: true, ..p } } else { WindowPlace { at, maximized: true, wide: points.w, high: points.h } })
@@ -140,7 +140,7 @@ priv fn AllWindows.keep_place(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>, 
     let vp = slot.session.scene.slab.v.vp()
     r.restore_slot(i,move slot)
     let scale = d.main.chrome.scale_now.to_f32()/1000.0
-    let points = ui.app.Size { w: (vp.w*scale).round(), h: (vp.h*scale).round() }
+    let points = ui.Size { w: (vp.w*scale).round(), h: (vp.h*scale).round() }
     let seen: Option<WindowPlace> = if native_shell.System.frame(0) is .Some((at,state)) { WindowPlace.after(d.native.place,at,state,points) }
         else if d.native.found(0) { .None }
         else { WindowPlace.after(.None,native_shell.Area { x: 0, y: 0, w: points.w.to_i64(), h: points.h.to_i64() },.Normal,points) }

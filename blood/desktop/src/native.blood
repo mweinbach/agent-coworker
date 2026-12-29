@@ -74,6 +74,8 @@ fn AllWindows.meet_windows(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> 
         if found && id == 0 && d.native.place is .Some(place) {
             let _ = native_shell.System.place(0,fit_on_screen(place.at,native_shell.System.areas()),place.maximized)
         }
+        let size = if id == 0 { d.main.chrome.interface_size() } else if d.at(id) is .Some(at) { d.small[at].chrome.interface_size() } else { 1.0 }
+        native_shell.System.scale_buttons(id,size)
         d.native.met.push((id,found))
         any = true
     }

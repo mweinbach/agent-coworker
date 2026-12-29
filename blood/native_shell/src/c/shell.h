@@ -39,6 +39,9 @@ uint64_t cowork_shell_order(uint64_t window, uint64_t what);
 // Where the top edge of a window takes clicks: x, y, width and height of each spot, in a picture that is `wide` points
 // wide. Only Windows needs it, which otherwise drags the window from there.
 void cowork_shell_clickable(uint64_t window, double wide, const double *at, size_t len);
+// How large the interface of a window is, 1 being the usual size. macOS draws the buttons of the window itself, and makes
+// them as large. The other systems do nothing.
+void cowork_shell_buttons(uint64_t window, double scale);
 // Lines of "menu TAB name", or "item TAB number TAB label TAB key TAB modifiers TAB flags". See `Menu` in lib.blood.
 uint64_t cowork_shell_menus(const uint8_t *spec, size_t len);
 // Rows are "number TAB label" lines, and an empty line is a rule. Answers 0 while there is no place for an icon.

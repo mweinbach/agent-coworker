@@ -203,6 +203,109 @@ static void follow_keys(void) {
     if (number_of(NSApp.keyWindow) < COWORK_WINDOWS) g_writing = NSApp.keyWindow;
 }
 
+// The buttons that close, minimize and zoom a window. macOS only knows one size for them, so when the interface is larger or
+// smaller than usual, they are stretched and moved to where that size of the title bar has them. A button that is stretched by
+// its bounds still draws, lights up and takes clicks itself. In full screen they are in a bar of the system and stay as they are.
+
+typedef struct {
+    double scale;       // 0 until the interface has another size than usual
+    BOOL known;
+    NSRect usual[3];    // where macOS puts them, from the top left corner of the window. Only right when `known`
+    BOOL away;          // in full screen, or on the way there
+} CoworkButtons;
+
+static CoworkButtons g_buttons[COWORK_WINDOWS];
+
+static NSButton *button_of(NSWindow *win, int i) {
+    static const NSWindowButton kinds[3] = { NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton };
+    return [win standardWindowButton:kinds[i]];
+}
+
+static BOOL is_near(NSRect a, NSRect b) {
+    return fabs(a.origin.x - b.origin.x) < 0.01 && fabs(a.origin.y - b.origin.y) < 0.01 && fabs(a.size.width - b.size.width) < 0.01 && fabs(a.size.height - b.size.height) < 0.01;
+}
+
+static void put_buttons(NSWindow *win, const CoworkButtons *b, double scale) {
+    BOOL moved = NO;
+    double dot = win.backingScaleFactor, size = scale;
+    // Before macOS 26 a button that has less than two pixels to a point draws the picture for two, and cuts it off. That is
+    // every smaller one, and on a screen that isn't Retina the larger ones too. Those keep their size and only move.
+    if (size * dot < 2) { if (@available(macOS 26.0, *)) {} else size = 1; }
+    for (int i = 0; i < 3; i++) {
+        NSButton *button = button_of(win, i);
+        NSView *bar = button.superview;
+        if (!bar) return;
+        // Whole pixels, or the edge of the picture in it is cut off.
+        NSRect usual = b->usual[i];
+        CGFloat w = ceil(usual.size.width * size * dot - 0.01) / dot, h = ceil(usual.size.height * size * dot - 0.01) / dot;
+        CGFloat x = round((NSMidX(usual) * scale - w / 2) * dot) / dot, y = round((NSMidY(usual) * scale - h / 2) * dot) / dot;
+        NSRect to = NSMakeRect(x, bar.isFlipped ? y : NSHeight(bar.bounds) - y - h, w, h);
+        NSSize inner = NSMakeSize(w / size, h / size);
+        if (is_near(button.frame, to) && fabs(button.bounds.size.width - inner.width) < 0.01 && fabs(button.bounds.size.height - inner.height) < 0.01) continue;
+        button.frame = to;
+        [button setBoundsSize:inner];
+        moved = YES;
+    }
+    // The frame of the window tells the buttons when the pointer is over them, and only looks for their places here.
+    if (moved) for (NSView *view = button_of(win, 0); view; view = view.superview) [view updateTrackingAreas];
+}
+
+static void fit_buttons(NSWindow *win) {
+    uint64_t window = number_of(win);
+    if (window == COWORK_WINDOWS) return;
+    CoworkButtons *b = &g_buttons[window];
+    if (b->scale == 0 || b->away) return;
+    for (int i = 0; i < 3 && !b->known; i++) {
+        NSButton *button = button_of(win, i);
+        if (!button.superview) return;
+        b->usual[i] = [button convertRect:button.bounds toView:nil];
+        b->usual[i].origin.y = NSHeight(win.frame) - NSMaxY(b->usual[i]);
+    }
+    b->known = YES;
+    put_buttons(win, b, b->scale);
+}
+
+// macOS puts the buttons back when it lays out a title bar, such as for a new title, and tells nobody.
+static void look_at_buttons(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info) {
+    (void)observer; (void)activity; (void)info;
+    for (int i = 0; i < COWORK_WINDOWS; i++) if (g_buttons[i].scale != 0) fit_buttons(g_windows[i]);
+}
+
+static void follow_buttons(void) {
+    static BOOL following;
+    if (following) return;
+    following = YES;
+    // Just before what changed reaches the screen, which has the number 2000000.
+    CFRunLoopObserverRef observer = CFRunLoopObserverCreate(NULL, kCFRunLoopBeforeWaiting | kCFRunLoopExit, true, 1999000, look_at_buttons, NULL);
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+    CFRelease(observer);
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:NSWindowDidResizeNotification object:nil queue:nil usingBlock:^(NSNotification *note) { fit_buttons(note.object); }];
+    [center addObserverForName:NSWindowWillEnterFullScreenNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        uint64_t window = number_of(note.object);
+        if (window == COWORK_WINDOWS) return;
+        if (g_buttons[window].known) put_buttons(note.object, &g_buttons[window], 1);
+        g_buttons[window].away = YES;
+    }];
+    void (^back)(NSNotification *) = ^(NSNotification *note) {
+        uint64_t window = number_of(note.object);
+        if (window == COWORK_WINDOWS) return;
+        g_buttons[window].away = NO;
+        fit_buttons(note.object);
+    };
+    [center addObserverForName:NSWindowDidExitFullScreenNotification object:nil queue:nil usingBlock:back];
+    // `ui` posts this one when a window can not fill the screen after all.
+    [center addObserverForName:@"BloodUiWindowDidFailToEnterFullScreenNotification" object:nil queue:nil usingBlock:back];
+}
+
+void cowork_shell_buttons(uint64_t window, double scale) {
+    NSWindow *win = window_at(window);
+    if (!win || !(scale >= 0.5 && scale <= 4)) return;
+    if (g_buttons[window].scale == 0 && scale == 1) return;
+    g_buttons[window].scale = scale;
+    fit_buttons(win);
+}
+
 uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title, size_t title_len) {
     (void)title; (void)title_len;
     if (window >= COWORK_WINDOWS || !NSApp) return 0;
@@ -213,6 +316,7 @@ uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title
             if ([[delegate valueForKey:@"shellHandle"] unsignedLongLongValue] != host) continue;
             g_windows[window] = win;
             take_drops(win);
+            follow_buttons();
             if (window == 0) { keep_app_open(win); show_alerts_in_front(); follow_keys(); }
             return 1;
         }
@@ -222,7 +326,7 @@ uint64_t cowork_shell_adopt(uint64_t host, uint64_t window, const uint8_t *title
 
 void cowork_shell_forget(uint64_t window) {
     cowork_pages_forget(window);
-    if (window < COWORK_WINDOWS) g_windows[window] = nil;
+    if (window < COWORK_WINDOWS) { g_windows[window] = nil; g_buttons[window] = (CoworkButtons){ 0 }; }
 }
 
 // AppKit counts up from the bottom of the main screen.

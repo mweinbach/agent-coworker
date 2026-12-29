@@ -77,6 +77,8 @@ pub service System {
     /// Where the top edge of a window takes clicks, in a picture that is `wide` points wide. Windows drags the window
     /// with the rest of that edge. The other systems need no telling.
     fn clickable(window: u64, wide: f32, spots: Vec<Spot>)
+    /// Makes the buttons that macOS draws in a window as large as its interface, 1 being the usual size.
+    fn scale_buttons(window: u64, scale: f64)
     /// Sets the menu bar of the system, where there is one. See [[MenuBar]].
     fn menus(bar: MenuBar) -> bool
     /// Shows the tray icon with these rows, or takes it away. False while the desktop has no place for one.
@@ -137,6 +139,8 @@ pub shareable extern service SystemSys {
     fn order(window: u64, what: u64) -> u64 = "cowork_shell_order"
     @target(os = "macos", os = "linux", os = "windows")
     fn clickable(window: u64, wide: f64, at: [f64]) = "cowork_shell_clickable"
+    @target(os = "macos", os = "linux", os = "windows")
+    fn buttons(window: u64, scale: f64) = "cowork_shell_buttons"
     @target(os = "macos", os = "linux", os = "windows")
     fn menus(spec: [u8]) -> u64 = "cowork_shell_menus"
     @target(os = "macos", os = "linux", os = "windows")
@@ -209,6 +213,8 @@ pub layer System.Live: System needs { SystemSys } {
         SystemSys.clickable(window, wide.to_f64(), n)
     }
 
+    fn scale_buttons(window: u64, scale: f64) { SystemSys.buttons(window, scale) }
+
     fn menus(bar: MenuBar) -> bool { SystemSys.menus(bar.encoded()) == 1 }
 
     fn tray(on: bool, rows: Vec<Option<(u64, str)>>) -> bool { SystemSys.tray(if on { 1 } else { 0 }, encode_rows(rows)) == 1 }
@@ -256,6 +262,7 @@ pub layer System.Nothing: System {
     fn areas() -> Vec<Area> { [] }
     fn order(_window: u64, _what: Order) -> bool { false }
     fn clickable(_window: u64, _wide: f32, _spots: Vec<Spot>) {}
+    fn scale_buttons(_window: u64, _scale: f64) {}
     fn menus(_bar: MenuBar) -> bool { false }
     fn tray(on: bool, _rows: Vec<Option<(u64, str)>>) -> bool { !on }
     fn clipboard_files() -> Vec<str> { [] }

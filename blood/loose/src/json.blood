@@ -60,11 +60,39 @@ pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
             for i in 0..xs.len() { if !same(xs[i], ys[i]) { return false } }
             true
         }
-        (.Object { keys, values }, .Object { keys: others, .. }) => {
+        (.Object { keys, values }, .Object { keys: others, values: other_values }) => {
             if keys.len() != others.len() { return false }
-            for i in 0..keys.len() {
-                let .Some(y) = b.get_view(keys[i]) else { return false }
-                if !same(values[i], y) { return false }
+            let n = keys.len()
+            if n == 0 { return true }
+            let seen_a: Set<str> = Set.new<str>()
+            let seen_b: Set<str> = Set.new<str>()
+            let unique = true
+            for i in 0..n {
+                if !seen_a.insert(keys[i].clone()) || !seen_b.insert(others[i].clone()) {
+                    unique = false
+                    break
+                }
+            }
+            if unique {
+                for i in 0..n {
+                    let .Some(y) = b.get_view(keys[i]) else { return false }
+                    if !same(values[i], y) { return false }
+                }
+                return true
+            }
+            // Duplicate keys: match entries 1-to-1 so equality stays symmetric and reflexive.
+            let used: Vec<bool> = Vec.with_capacity<bool>(n)
+            for _i in 0..n { used.push(false) }
+            for i in 0..n {
+                let matched = false
+                for j in 0..n {
+                    if !used[j] && others[j] == keys[i] && same(values[i], other_values[j]) {
+                        used[j] = true
+                        matched = true
+                        break
+                    }
+                }
+                if !matched { return false }
             }
             true
         }

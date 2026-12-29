@@ -50,3 +50,17 @@ test "counts that don't fit stay at the largest number" {
         assert t.snapshot().turns[0].usage.total_tokens == std.u64.MAX
     }
 }
+
+test "resuming a 0-turn snapshot without cost breakdown keeps future breakdowns" {
+    provide { std.sys.Clock.Test } {
+        let stored = CostTracker.new("s", Budget {}).snapshot()
+        stored.cost_breakdown = .None
+        let t = CostTracker.resume(stored)
+        let _ = t.record(step(1, 1_000_000)) { _ => .Some(CHEAP) }
+        let snap = t.snapshot()
+        assert snap.cost_tracking_available
+        assert snap.estimated_total_cost_usd == .Some(1.0)
+        let .Some(b) = snap.cost_breakdown else { assert false; return }
+        assert b.input_cost_usd == 1.0
+    }
+}

@@ -92,7 +92,11 @@ pub fn CostTracker.resume(stored: protocol.SessionUsage) -> CostTracker {
         u.estimated_total_cost_usd = .None
         u.cost_breakdown = .None
     } else if u.cost_breakdown is .None {
-        if u.estimated_total_cost_usd is .Some(cost) { u.cost_breakdown = .Some(protocol.CostBreakdown { other_cost_usd: cost }) }
+        if u.estimated_total_cost_usd is .Some(cost) {
+            u.cost_breakdown = .Some(protocol.CostBreakdown { other_cost_usd: cost })
+        } else {
+            u.cost_breakdown = .Some(protocol.CostBreakdown {})
+        }
     }
     u.cost_tracking_available = u.cost_tracking_available && u.estimated_total_cost_usd is .Some(_)
     let counted: Vec<str> = if turns > 0 { [model_key(u.turns[turns - 1].provider, u.turns[turns - 1].model)] } else { [] }

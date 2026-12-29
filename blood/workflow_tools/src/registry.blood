@@ -144,8 +144,10 @@ pub fn list(ctx: tool_core.Context) -> std.json.Value needs { Files, std.sys.Clo
             if !file.ends_with(".ts") { continue }
             let name = file[..file.len() - 3].clone()
             if !valid_name(name) || selected.contains(name) { continue }
-            let .Ok(st) = try std.sys.Fs.lstat(config.join(dir, file)) else { continue }
-            if st.kind != .File { continue }
+            match (try std.sys.Fs.lstat(config.join(dir, file))) {
+                .Err(e) => if e.kind is .NotFound { continue }
+                .Ok(_) => {}
+            }
             if selected.len() >= 512 { fail tool_core.error("Workflow catalog exceeds 512 definitions.") }
             selected.insert(name.clone(), root.clone())
         }

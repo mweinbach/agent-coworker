@@ -215,3 +215,12 @@ test "tools that Google refused in an earlier step stay out when it forgot the a
     let .Some(again) = next.after(refusal("previous_interaction_id is invalid")) else { fail std.Malformed { at: 0 } }
     assert at(again.body(), "previous_interaction_id") == .Null && at(again.body(), "tools") == .Null
 }
+
+test "type image without mimeType still redacts inline bytes" {
+    let data = std.text.repeat("A", 300)
+    let raw = loose.object([("results", loose.list([loose.object([("type", loose.text("image")), ("data", loose.text(data))])]))])
+    let shown = shown_result("nativeWebSearch", "c1", Map.new(), .Some(raw), false)
+    assert at(shown, "images").at_view(0) is .Some(img) && loose.string_at(img, "data") == .Some(data)
+    assert at(shown, "results").at_view(0) is .Some(r) && loose.string_at(r, "data") == .Some("[inline image bytes projected in images]")
+    assert at(shown, "raw.results").at_view(0) is .Some(rr) && loose.string_at(rr, "data") == .Some("[inline image bytes projected in images]")
+}

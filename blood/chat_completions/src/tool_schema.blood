@@ -15,9 +15,15 @@ priv fn needs_plain(schema: std.json.Value) -> bool {
         .Object { keys, values } => {
             let count = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0..count {
-                if keys[i] is r"$schema" | "additionalItems" | "prefixItems" { return true }
-                if keys[i] == "items" && (values[i].is_array() || values[i].is_bool()) { return true }
-                if needs_plain(values[i]) { return true }
+                match keys[i] {
+                    r"$schema" | "additionalItems" | "prefixItems" => return true
+                    "items" if values[i].is_array() || values[i].is_bool() => return true
+                    r"$defs" | "definitions" | "dependentSchemas" | "patternProperties" | "properties" if values[i].is_object() => {
+                        let .Object { values: nested, .. } = values[i] else { continue }
+                        for j in 0..nested.len() { if needs_plain(nested[j]) { return true } }
+                    }
+                    _ => if needs_plain(values[i]) { return true }
+                }
             }
             false
         }
@@ -103,7 +109,17 @@ pub fn plain_schema(schema: std.json.Value) -> std.json.Value {
     let .Object { keys, values } = schema else { return schema.clone() }
     let out: Map<str, std.json.Value> = Map.new()
     for i in 0..keys.len() {
-        if !(keys[i] is r"$schema" | "additionalItems" | "prefixItems" | "items") { out.insert(keys[i].clone(), plain_schema(values[i])) }
+        match keys[i] {
+            r"$schema" | "additionalItems" | "prefixItems" | "items" => {}
+            r"$defs" | "definitions" | "dependentSchemas" | "patternProperties" | "properties" if values[i].is_object() => {
+                // Its keys are names, and one may be called `$schema` or `prefixItems`.
+                let entries = config_core.object_of(values[i]) ?? Map.new()
+                let kept: Map<str, std.json.Value> = Map.new()
+                entries.for_each { name, x => kept.insert(name.clone(), plain_schema(x)) }
+                out.insert(keys[i].clone(), config_core.object_value(kept))
+            }
+            _ => out.insert(keys[i].clone(), plain_schema(values[i]))
+        }
     }
     let items = schema.get_view("items")
     let by_position: Option<Vec<std.json.Value>> = .None

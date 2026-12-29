@@ -38,3 +38,31 @@ test "registry names and strict cross-action checks" {
     ] { assert (try request(std.json.Value.parse(bad)?)).is_err() }
     assert (try request(std.json.Value.parse(r#"{"action":"list","dryRun":null}"#)?)).is_ok()
 }
+
+test "symlinked higher-priority workflow shadows lower-priority definition in list" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("workflow-symlink-shadow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let ctx = tool_core.Context.local(config.join(base, "ws"), config.join(base, "home"))
+        ctx.strictness.yolo = true
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        std.sys.Fs.make_dir_all(ctx.home)?
+        let script = r#"
+            export const meta = { name: "version", description: "global", phases: ["build"] };
+            export default async function () { return "global"; }
+        "#
+        let target = config.join(base, "target.ts")
+        std.sys.write_text(target, script)?
+        let _ = save(ctx, "version", .UserWorkflows, script, false)?
+        let _ = save(ctx, "version", .ProjectWorkflows, script, false)?
+        let (item, _) = resolve(ctx, "version")?
+        std.sys.Fs.remove(item.path)?
+        std.sys.Fs.symlink(target, item.path)?
+        assert (try resolve(ctx, "version")).is_err()
+        let listed = list(ctx)?
+        assert listed.get("workflows")?.len() == 0
+        assert listed.get("diagnostics")?.len() == 1
+    }
+}

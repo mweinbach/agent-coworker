@@ -45,6 +45,19 @@ test "a property named pattern is not a Fireworks limit" {
     assert needs_limits(parse(r#"{"type":"string","pattern":"^a"}"#)?)
 }
 
+test "properties named after Draft-2020 keywords are preserved by plain_schema" {
+    let schema = parse(r#"{"type":"object","properties":{"$schema":{"type":"string"},"additionalItems":{"type":"boolean"},"prefixItems":{"type":"array","items":{"type":"string"}},"items":{"type":"boolean"}}}"#)?
+    assert !needs_plain(schema)
+    let wrapped = parse(r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"$schema":{"type":"string"},"additionalItems":{"type":"boolean"},"prefixItems":{"type":"array","items":{"type":"string"}},"items":{"type":"boolean"}}}"#)?
+    let out = plain_schema(wrapped)
+    assert out.get_view(r"$schema").is_none()
+    let .Some(props) = out.get_view("properties") else { assert false; return }
+    assert props.get_view(r"$schema").is_some()
+    assert props.get_view("additionalItems").is_some()
+    assert props.get_view("prefixItems").is_some()
+    assert props.get_view("items").is_some()
+}
+
 pub fn bench_accepted_plain_tools(mut b: std.perf.Bencher) -> u64 {
     let schema = parse(r#"{"type":"object","properties":{"filePath":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["filePath"]}"#) catch { std.json.Bad { .. } => std.json.Value.Null }
     let tools = [tool(schema), tool(schema), tool(schema), tool(schema), tool(schema)]

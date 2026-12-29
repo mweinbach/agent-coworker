@@ -168,7 +168,7 @@ priv fn without_bytes(v: std.json.Value) -> std.json.Value {
     if v.is_array() { return loose.list([without_bytes(x) for x in loose.items_of(v)]) }
     let .Object { keys, values } = v else { return v.clone() }
     let o = std.json.object()
-    let is_image = is_image_type(mime_of(v))
+    let is_image = loose.string_at(v, "type") == .Some("image") || is_image_type(mime_of(v))
     for i in 0..keys.len() {
         let is_long = (values[i].as_str() ?? "").len() > 256
         o.push(keys[i], if is_image && keys[i] == "data" && is_long { loose.text("[inline image bytes projected in images]") } else { without_bytes(values[i]) })

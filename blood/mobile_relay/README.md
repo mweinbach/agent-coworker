@@ -32,6 +32,6 @@ The only possible upstream is `127.0.0.1` at the existing listener's private `re
 
 ## Verification boundary
 
-Run `blood check mobile_relay/ mobile_relay_fixture/`, `blood lint mobile_relay/ mobile_relay_fixture/` and `blood test mobile_relay/ mobile_relay_fixture/` serially from the prepared Blood workspace. The fixture README describes the separate binary. Live service policy, public routing, real provisioning, physical-device interoperability and automatic renewal are unverified. Keep the feature opt-in and use a disposable offline origin. The bundled TLS implementation remains pre-alpha and unaudited.
+Run `blood check --all-errors`, `./check.sh lint --pkg mobile_relay --pkg mobile_relay_fixture` and `./check.sh test --pkg mobile_relay --pkg mobile_relay_fixture` (avoids compiling `server/` reverse-deps via bare folder targets) from the prepared Blood workspace. The fixture README describes the separate binary. Live service policy, public routing, real provisioning, physical-device interoperability and automatic renewal are unverified. Keep the feature opt-in and use a disposable offline origin. The bundled TLS implementation remains pre-alpha and unaudited.
 
 Run the [local pairing rehearsal](../mobile_relay_fixture/README.md) to exercise both TLS layers, revocation, shutdown and grant retirement. It has its own disposable issuer and no option to contact a public service. A successful local rehearsal provides no evidence about current availability of the public issuer or a physical phone.

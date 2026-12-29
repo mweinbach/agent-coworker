@@ -15,19 +15,32 @@ pub fn partial_object(text: str) -> Map<str, std.json.Value> {
 ///   everything around it.
 /// - A key without its value is left out.
 /// - `tr` is already `true`, and `1.` is already `1`.
-pub fn partial_json(text: str) -> std.json.Value {
+pub fn partial_json(text: str) -> std.json.Value { partial_json_state(text).0 }
+
+/// The value so far, and the top-level object key whose string is still open.
+/// A truncated or invalid escape clears that key so the next chunk parses the whole text.
+fn partial_json_state(text: str) -> (std.json.Value, Option<str>) {
     let whole = text.trim()
     let nothing = std.json.object().finish()
-    if whole == "" { return nothing }
+    if whole == "" { return (nothing, .None) }
     // Incomplete JSON never parses. Skip the failing parse on each streamed chunk.
     if ends_like_json(whole) {
         let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(whole)?) } catch {
             std.json.Bad { .. } => .None
         }
-        if parsed is .Some(v) { return v }
+        if parsed is .Some(v) { return (v, .None) }
     }
     let r = Partial { text: whole }
-    r.value(0) ?? nothing
+    r.value_open(0) ?? (nothing, .None)
+}
+
+/// Decoded characters that continue an unclosed JSON string. None if a quote closed it, or an
+/// escape is incomplete or invalid — parse the whole text again.
+fn string_continuation(extra: str) -> Option<str> {
+    if extra.is_empty() { return .Some("") }
+    let r = Partial { text: extra.clone() }
+    let s = r.string_body()
+    if s.closed || s.truncated { .None } else { .Some(s.text) }
 }
 
 /// A finished JSON value ends with one of these. Growing tool-call text usually does not.
@@ -55,33 +68,47 @@ priv fn Partial.skip(mut r: Partial, commas: bool) -> bool {
 }
 
 priv fn Partial.value(mut r: Partial, depth: u64) -> Option<std.json.Value> {
+    let .Some((v, _)) = r.value_open(depth) else { return .None }
+    .Some(v)
+}
+
+priv fn Partial.value_open(mut r: Partial, depth: u64) -> Option<(std.json.Value, Option<str>)> {
     if r.skip(false) { return .None }
     match r.text.byte(r.at) {
         '{' => if depth < MAX_DEPTH { .Some(r.object(depth + 1)) } else { .None }
-        '[' => if depth < MAX_DEPTH { .Some(r.list(depth + 1)) } else { .None }
-        '"' => .Some(std.json.Value.Str { value: r.string() })
-        't' => r.word("true", std.json.Value.Bool { value: true })
-        'f' => r.word("false", std.json.Value.Bool { value: false })
-        'n' => r.word("null", std.json.Value.Null)
-        _ => r.number()
+        '[' => if depth < MAX_DEPTH { .Some((r.list(depth + 1), .None)) } else { .None }
+        '"' => .Some((std.json.Value.Str { value: r.string().text }, .None))
+        't' => r.word("true", std.json.Value.Bool { value: true }).map() { move v => (v, .None) }
+        'f' => r.word("false", std.json.Value.Bool { value: false }).map() { move v => (v, .None) }
+        'n' => r.word("null", std.json.Value.Null).map() { move v => (v, .None) }
+        _ => r.number().map() { move v => (v, .None) }
     }
 }
 
-priv fn Partial.object(mut r: Partial, depth: u64) -> std.json.Value {
+priv fn Partial.object(mut r: Partial, depth: u64) -> (std.json.Value, Option<str>) {
     let out: Map<str, std.json.Value> = Map.new()
+    let unclosed: Option<str> = .None
     r.at += 1
     while !r.skip(true) {
         if r.text.byte(r.at) != '"' {
             if r.text.byte(r.at) == '}' { r.at += 1 }
             break
         }
-        let key = r.string()
+        let key = r.string().text
         if r.skip(false) || r.text.byte(r.at) != ':' { break }
         r.at += 1
-        let .Some(v) = r.value(depth) else { break }
-        out.insert(key, v)
+        if r.skip(false) { break }
+        if r.text.byte(r.at) == '"' {
+            let s = r.string()
+            out.insert(key.clone(), std.json.Value.Str { value: s.text })
+            unclosed = if s.closed || s.truncated { .None } else { .Some(key) }
+        } else {
+            let .Some(v) = r.value(depth) else { break }
+            out.insert(key, v)
+            unclosed = .None
+        }
     }
-    config_core.object_value(out)
+    (config_core.object_value(out), unclosed)
 }
 
 priv fn Partial.list(mut r: Partial, depth: u64) -> std.json.Value {
@@ -95,27 +122,34 @@ priv fn Partial.list(mut r: Partial, depth: u64) -> std.json.Value {
     list_value(out)
 }
 
+priv struct CutStr { text: str, closed: bool, truncated: bool }
+
 /// The string that starts here, or as much of it as there is.
-priv fn Partial.string(mut r: Partial) -> str {
+priv fn Partial.string(mut r: Partial) -> CutStr {
     r.at += 1
+    r.string_body()
+}
+
+/// The rest of a string that is already open, or as much of it as there is.
+priv fn Partial.string_body(mut r: Partial) -> CutStr {
     let out = ""
     let from = r.at
     while r.peek() is .Some(c) {
         if c == '"' {
             out.push(r.text[from..r.at])
             r.at += 1
-            return out
+            return CutStr { text: out, closed: true, truncated: false }
         }
         if c != '\\' { r.at += 1; continue }
         out.push(r.text[from..r.at])
         if !r.escape(mut out) {
             r.at = r.text.len()
-            return out
+            return CutStr { text: out, closed: false, truncated: true }
         }
         from = r.at
     }
     out.push(r.text[from..r.at])
-    out
+    CutStr { text: out, closed: false, truncated: false }
 }
 
 /// Adds the character an escape stands for. False if the escape is broken or not all there.

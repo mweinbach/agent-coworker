@@ -24,6 +24,19 @@ test "unclosed strings and broken arrays still follow the existing rules" {
     assert partial_json("{").encode() == "{}"
 }
 
+test "an unclosed top-level string can take more bytes without parsing again" {
+    let (first, open) = partial_json_state(r#"{"path":"a.txt","content":"ab"#)
+    assert open == .Some("content")
+    assert string_continuation("cd\\n").is_some()
+    assert string_continuation("cd\"").is_none()
+    assert string_continuation("cd\\").is_none()
+    let more = string_continuation("cd") ?? ""
+    assert more == "cd"
+    let got = partial_object(r#"{"path":"a.txt","content":"abcd"#)
+    assert got.get("content")?.as_str() == .Some("abcd")
+    let _ = first
+}
+
 priv fn growing_call() -> str {
     let body = r#"{"path":"sample.txt","content":""#
     for _ in 0..800 { body.push("abcdefghij") }

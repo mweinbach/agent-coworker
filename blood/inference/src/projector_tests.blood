@@ -67,3 +67,32 @@ test "empty TextEnd closes already-shown message and duplicate ToolResult is ign
     // Duplicate ToolResult is ignored.
     assert p.add(.ToolResult { key: "k1", name: "bash", result: std.json.Value.Null }).is_empty()
 }
+
+test "a closing quote in a later piece is still the whole object" {
+    let p = TurnProjector.new("th", "t")
+    let _ = p.add(.ToolCallDelta { key: "k", name: "write", delta: "{\"path\":\"a.txt\",\"content\":\"" })
+    let _ = p.add(.ToolCallDelta { key: "k", name: "write", delta: "hi" })
+    let _ = p.add(.ToolCallDelta { key: "k", name: "write", delta: "\",\"offset\":1}" })
+    let last = p.add(.TurnCompleted { status: "completed" })
+    let .ItemCompleted(n) = last[0].clone() else { assert false; return }
+    let .ToolCall { args, .. } = n.item else { assert false; return }
+    assert text_of(args ?? std.json.Value.Null, ["content"]) == .Some("hi")
+    assert text_of(args ?? std.json.Value.Null, ["path"]) == .Some("a.txt")
+    assert (args ?? std.json.Value.Null).get("offset")?.as_f64() == .Some(1.0)
+}
+
+const GROWING_PIECE: str = "0123456789abcdef0123456789abcdef"
+
+/// Streaming a write-sized argument used to clone the raw JSON and then the TurnItem on every preview.
+pub fn bench_project_growing_write(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let p = TurnProjector.new("th", "t")
+        acc = acc.wrapping_add(p.add(.ToolCallDelta { key: "k", name: "write", delta: "{\"text\":\"" }).len())
+        for _ in 0u64..2048 {
+            acc = acc.wrapping_add(p.add(.ToolCallDelta { key: "k", name: "write", delta: GROWING_PIECE.clone() }).len())
+        }
+        acc = acc.wrapping_add(p.add(.TurnCompleted { status: "completed" }).len())
+    }
+    acc
+}

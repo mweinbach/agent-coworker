@@ -338,12 +338,6 @@ fn Coder.is_free_stream(coder: Coder, stream: str, old: str) -> bool {
     is_same_name(stream, old) || !coder.parts.storage.has("VBA/$stream")
 }
 
-/// Whether a procedure or a variable cannot have this name. The VBA editor takes some words that it does not take for
-/// modules, and brackets make a name of any word.
-pub fn is_keyword(word: str) -> bool {
-    is_reserved(word) && !std.text.eq_ignore_ascii_case(word, "Any") && !std.text.eq_ignore_ascii_case(word, "Date")
-}
-
 fn is_reserved(word: str) -> bool {
     let small = " ${std.text.ascii_lower_str(word)} "
     word != "" && !word.contains(" ") && RESERVED.contains(small)

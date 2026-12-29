@@ -115,7 +115,7 @@ fn Reader.build_chart(mut r: Reader, x: office_files.Xml, root: office_files.Nod
     } else if kind.has_axes() { for is_secondary in [false, true] { if has_axes_for(groups, is_secondary) { c.axes(kind, is_secondary) } } }
     if x.child(area, "wall") is .Some(wall) {
         let look = c.props(wall)
-        c.out.push("<c:spPr>${c.fill(look)}${line_xml(look, false)}</c:spPr>")
+        c.out.push("<c:spPr>${fill_xml(look, c.styles) ?? NO_FILL}${line_xml(look, false)}</c:spPr>")
     }
     c.out.push("</c:plotArea>")
     if x.child(root, "legend") is .Some(legend) { c.add_legend(legend) }
@@ -244,8 +244,6 @@ fn turn_of(angle: Option<f64>) -> str {
 }
 
 fn Chart.props(mut c: Chart, e: office_files.NodeId) -> Props { c.styles.props("chart", attr(c.x, e, "chart:style-name")) }
-
-fn Chart.fill(c: Chart, look: Props) -> str { fill_xml(look, c.styles) ?? NO_FILL }
 
 fn Chart.value(mut c: Chart, name: str, value: str) { c.out.push("<c:$name val=\"$value\"/>") }
 

@@ -8,7 +8,6 @@ const MAX_CHAIN: u32 = 400
 priv struct Scope {
     module: u64
     at: u64
-    routine: u64
     /// Variables that had a place before the slots.
     declared: u32
     slots: u32
@@ -105,7 +104,7 @@ priv fn open_scope<A: Application>(mut m: Machine<A>, ask: Request -> Reply, rou
     }
     let count = m.modules[module].procedures[at].locals.len()
     let s = Scope {
-        module, at, routine, declared: count.to_u32(), slots: m.modules[module].procedures[at].slots, operands: [], kinds: [], problems: []
+        module, at, declared: count.to_u32(), slots: m.modules[module].procedures[at].slots, operands: [], kinds: [], problems: []
         late: [], constants: Map.new(), depth: 0, step: 0, leaves: false
     }
     let values: Vec<Value> = []
@@ -316,7 +315,7 @@ priv fn kind_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s:
         .Number => kind_of_number(m.trees.numbers[node.a.to_u64()])
         .Name => {
             let found = bind(mut m, mut s, Name { at: node.a }) catch { Fault { .. } => { return VARIANT } }
-            if found is .Procedure { module, at: place } { return result_kind(mut m, ask, module.to_u64(), place) }
+            if found is .Procedure { module, at: place } { return result_kind(m, module.to_u64(), place) }
             let variable = variable_of(mut m, ask, s, found) catch { Fault { .. } => { return VARIANT } }
             if variable is .Some(v) { return v.kind }
             match found {
@@ -426,7 +425,7 @@ priv fn kind_of_number(v: Value) -> Kind {
 }
 
 /// The kind of what a function gives.
-priv fn result_kind<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, at: u32) -> Kind {
+priv fn result_kind<A: Application>(m: Machine<A>, module: u64, at: u32) -> Kind {
     let p = m.modules[module].procedures[at.to_u64()]
     if !p.has_result() || p.locals.is_empty() || p.locals[0].kind.form != .Plain || p.locals[0].is_array { return VARIANT }
     p.locals[0].kind.kind
@@ -973,7 +972,7 @@ priv fn target<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: 
     match node.kind {
         .Name => { target_name(mut m, ask, mut s, Name { at: node.a }, .None, at)? }
         .With => { emit(mut m, Op { code: .PlaceWith, c: slot_place(s, node.a) }) }
-        .Member => { target_member(mut m, ask, mut s, node, .None, at)? }
+        .Member => { target_member(mut m, ask, mut s, node, .None)? }
         .Item => {
             target(mut m, ask, mut s, node.a)?
             push_text(mut m, m.names.shown(Name { at: node.b }).to_owned())
@@ -985,7 +984,7 @@ priv fn target<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: 
             let list = Arguments { first: node.b, count: node.c }
             match callee.kind {
                 .Name => { target_name(mut m, ask, mut s, Name { at: callee.a }, .Some(list), at)? }
-                .Member => { target_member(mut m, ask, mut s, callee, .Some(list), at)? }
+                .Member => { target_member(mut m, ask, mut s, callee, .Some(list))? }
                 _ => { target(mut m, ask, mut s, node.a)?; index_place(mut m, ask, mut s, list)? }
             }
         }
@@ -1029,7 +1028,7 @@ priv fn target_binding<A: Application>(mut m: Machine<A>, ask: Request -> Reply,
     emit(mut m, Op { code: .PlaceValue })
 }
 
-priv fn target_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, node: Node, arguments: Option<Arguments>, at: u32) fails { Fault } {
+priv fn target_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, node: Node, arguments: Option<Arguments>) fails { Fault } {
     let name = Name { at: node.b }
     let list = arguments ?? Arguments { first: 0, count: 0 }
     if through_prefix(mut m, mut s, node.a, name)? is .Some(found) { return target_binding(mut m, ask, mut s, name, found, arguments)? }

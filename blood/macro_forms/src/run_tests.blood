@@ -17,12 +17,6 @@ fn Shown.cell(s: Shown, name: str) -> str {
     match cell { .Number(n) => "${n.to_i64()}", .Truth(b) => if b { "TRUE" } else { "FALSE" }, .Text(t) => t }
 }
 
-fn Shown.value(s: Shown, name: str) -> str {
-    if s.person.screen.forms.is_empty() { return "no form" }
-    let .Some(p) = s.person.screen.forms[0].named(name) else { return "no control" }
-    p.control.value.clone()
-}
-
 fn control(name: str, move kind: vba_projects.ControlKind, tab_index: i16) -> vba_projects.Control {
     let c = vba_projects.Control.new(name, move kind)
     c.width = 72.0

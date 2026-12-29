@@ -25,17 +25,6 @@ const CHART_PART: u32 = 220
 
 fn is_shape_part(kind: u32) -> bool { kind & 0xffff >= SHAPE_PART && kind & 0xffff < SHAPE_PART + LOOK_PARTS.len().to_u32() }
 
-/// Members of a range. Charts and shapes have none there.
-fn drawing_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
-    let _ = m.app.book.ranges.first(range)?
-    .None
-}
-
-fn put_drawing_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) -> bool fails { vba.Fault } {
-    let _ = m.app.book.ranges.first(range)?
-    false
-}
-
 /// Members of a sheet: its lists of charts and shapes. With an argument they give one of them.
 fn drawing_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
     let list = if name == "shapes" { vba.Thing { kind: SHAPES, id: sheet } } else if name == "chartobjects" { vba.Thing { kind: CHART_OBJECTS, id: sheet } } else {
@@ -131,7 +120,6 @@ fn is_a_drawing_thing(e: Excel, t: vba.Thing, class: str) -> bool {
     match t.kind {
         SHAPE => is_in(class, ["button", "textbox", "picture", "rectangle", "oval", "line"])
         CHART_OBJECT => class == "shape"
-        CHART_PART => is_a_chart_part(t, class)
         _ => if is_shape_part(t.kind) { is_a_look_part(part_in(t).part, class) } else { false }
     }
 }

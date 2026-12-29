@@ -146,27 +146,28 @@ test "what does not fit together says so" {
 test "groups that lead in a circle are no trouble" {
     let s = Sample.sales("{\"rows\": [\"Day\"], \"values\": [\"Sales\"], \"fields\": {\"Day\": {\"group\": {\"by\": [\"months\", \"years\"]}}}}")?
     let parts = s.table.parts
-    let tried: u64 = 0
     for base in 0..8 {
         for par in 0..8 {
             let at = parts.cache.find("<fieldGroup")?
             let end = parts.cache.find_from(">", at)?
             let text = "${parts.cache[0..at]}<fieldGroup base=\"$base\" par=\"$par\"${parts.cache[end..parts.cache.len()]}"
             let _ = try_all(with_part(parts, 1, text), s.book)
-            tried += 1
         }
     }
-    assert tried == 64
 }
 
 test "formulas that grow without end are given up" {
     let s = Sample.sales(BY_REGION)?
-    // Each field uses the one before twice.
-    let wish = "{\"calculated\": {\"F0\": \"Sales+Units\""
-    for i in 1..30 { wish.push(", \"F$i\": \"F${i - 1}*F${i - 1}+F${i - 1}*F${i - 1}\"") }
-    wish.push("}, \"values\": [\"F7\", \"F29\"]}")
+    // Each field uses the one before four times; zero-pad names so lexicographical wish order defines each before use.
+    let wish = "{\"calculated\": {\"F00\": \"Sales+Units\""
+    for i in 1..30 {
+        let cur = if i < 10 { "F0$i" } else { "F$i" }
+        let prev = if i - 1 < 10 { "F0${i - 1}" } else { "F${i - 1}" }
+        wish.push(", \"$cur\": \"$prev*$prev+$prev*$prev\"")
+    }
+    wish.push("}, \"values\": [\"F07\", \"F29\"]}")
     let started = s.error(wish)
-    assert !started.is_empty()
+    assert started.contains("cannot be worked out here.")
 }
 
 test "a table with more cells than a sheet is refused" {
@@ -194,9 +195,34 @@ test "wrong wishes are refused in words" {
     let kinds = ["null", "true", "-1", "1e300", "\"x\"", "[]", "[[]]", "{}", "{\"x\": 1}", "[null]", "[{\"field\": 5}]"]
     let names = ["rows", "columns", "filters", "values", "fields", "calculated", "layout", "subtotals", "blank_lines", "style", "merge_labels", "captions", "nothing"]
     let s = Sample.sales(BY_REGION)?
-    for name in names { for value in kinds { assert !s.error("{\"$name\": $value}").is_empty() } }
+    for name in names {
+        for value in kinds {
+            let is_valid = match name {
+                "rows" | "columns" | "filters" | "values" => value == "null" || value == "[]"
+                "fields" | "calculated" => value == "{}"
+                "layout" | "subtotals" | "style" => value == "null"
+                "blank_lines" | "merge_labels" => value == "null" || value == "true"
+                _ => false
+            }
+            if is_valid { continue }
+            let message = s.error("{\"$name\": $value}")
+            assert message != "it worked" && !message.is_empty()
+        }
+    }
     let inner = ["group", "sort", "sort_by", "sort_in", "hide", "show", "order", "filter", "calculated", "names", "subtotal", "collapse", "name"]
-    for name in inner { for value in kinds { assert !s.error("{\"fields\": {\"Region\": {\"$name\": $value}}}").is_empty() } }
+    for name in inner {
+        for value in kinds {
+            let is_valid = match name {
+                "group" | "sort" | "sort_by" => value == "null"
+                "sort_in" | "calculated" => value == "null" || value == "{}"
+                "hide" | "show" | "order" | "filter" => value == "null" || value == "[]"
+                _ => false
+            }
+            if is_valid { continue }
+            let message = s.error("{\"fields\": {\"Region\": {\"$name\": $value}}}")
+            assert message != "it worked" && !message.is_empty()
+        }
+    }
 }
 
 test "items_with_data is all false when a field has no data column" {

@@ -279,7 +279,6 @@ fn align_shapes(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, shapes
     let is_down = side >= 3
     let share = mod_floor(side.to_i64(), 3).to_f64() / 2.0
     let (start_name, size_name) = if is_down { ("top", "height") } else { ("left", "width") }
-    let starts: Vec<f64> = []
     let sizes: Vec<f64> = []
     let (start, end) = (std.f64.INFINITY, 0.0 - std.f64.INFINITY)
     for own in shapes {
@@ -287,7 +286,6 @@ fn align_shapes(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, shapes
         let size = number_from(mut m, ask, own, size_name)?
         start = std.f64.min(start, at)
         end = std.f64.max(end, at + size)
-        starts.push(at)
         sizes.push(size)
     }
     for i in 0..shapes.len {

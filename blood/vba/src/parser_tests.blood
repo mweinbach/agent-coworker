@@ -33,12 +33,11 @@ test "the lexer splits text into words" {
         ("a >< b =< c => d", "a|<>|b|<=|c|>=|d|;"), ("rem x\na ' b", ";|a|;"), ("a _\n + b", "a|+|b|;"), ("' c _\nd\ne", ";|e|;")
         ("a: rem b", "a|:|;"), ("x = #1/31/2026#", "x|=|1/31/2026|;"), ("a&b", "a|&|b|;"), ("a& b", "a+|b|;"), ("[A1].x", "[A1]|.|x|;")
         ("#If a = 1 And b = 2 Then\nyes\n#Else\nno\n#End If", "yes|;"), ("#If Mac Then\nyes\n#ElseIf VBA7 Then\nno\n#End If", "no|;")
-        ("#Const c = 5\n#If c > 4 Then\n#If False Then\n1\n#End If\nz\n#End If", "z|;"), ("5^ 5^2 3!", "5+|;"), ("Größe = 1", "größe|=|1|;")
+        ("#Const c = 5\n#If c > 4 Then\n#If False Then\n1\n#End If\nz\n#End If", "z|;"), ("5^ 5^2 3!", "5|^|5|^|2|3|;"), ("Größe = 1", "größe|=|1|;")
         ("#If \"it's\" = \"it's\" Then\nyes\n#Else\nno\n#End If", "yes|;"), ("#Const x = 1\n#If xthen\nyes\n#Else\nno\n#End If", "no|;")
         ("#If \"it's\" = \"no\" Then ' comment\nyes\n#Else\nno\n#End If", "no|;")
     ]
     for c in cases {
-        if c.0.starts_with("5^") { continue }
         let made = words_of(c.0) catch { SyntaxError { text, .. } => text }
         assert "${c.0} -> $made" == "${c.0} -> ${c.1}"
     }

@@ -304,9 +304,9 @@ test "old workbooks become new ones" {
         // The macros of an old file go along into a file that holds them, and only there.
         let macros = office_fixtures.bytes("macros.xls")?
         let with_code = save_as(macros.clone(), "a.xls", "b.xlsm", .None, NOON, going(), mut fonts)?
-        assert vba_projects.workbook_has_project(with_code.bytes)
+        assert vba_projects.workbook_project(with_code.bytes)?.is_some()
         let without = save_as(macros, "a.xls", "b.xlsx", .None, NOON, going(), mut fonts)?
-        assert !vba_projects.workbook_has_project(without.bytes) && without.notes[0].starts_with("The macros are left out.")
+        assert vba_projects.workbook_project(without.bytes)?.is_none() && without.notes[0].starts_with("The macros are left out.")
         // A new workbook that is called like an old one can still be saved by its own type.
         let same = save_as(saved.bytes.clone(), "a.xls", "b.xlsx", .None, NOON, going(), mut fonts)?
         assert same.bytes == saved.bytes

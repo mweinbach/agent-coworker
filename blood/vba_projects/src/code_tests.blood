@@ -312,9 +312,9 @@ test "mistakes in changed modules are told" {
 }
 
 test "words of VBA are no names" {
-    assert is_keyword("double")
-    assert is_keyword("True")
-    for word in ["Date", "any", "Name", "", "sub then", "Su"] { assert !is_keyword(word) }
+    assert is_reserved("double")
+    assert is_reserved("True")
+    for word in ["Name", "", "sub then", "Su"] { assert !is_reserved(word) }
     assert is_reserved("date")
 }
 

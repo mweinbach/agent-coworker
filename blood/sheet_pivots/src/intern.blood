@@ -43,9 +43,6 @@ fn mixed(value: u64, seed: u64) -> u64 {
 @inline
 fn number_bits(v: f64) -> u64 { (v + 0.0).to_bits() }
 
-/// What two texts have in common when only their case differs.
-fn folded(text: str) -> str { std.text.lower(text) }
-
 fn is_plain(b: [u8]) -> bool {
     for i in 0..b.len { if b[i] >= 0x80 { return false } }
     true
@@ -54,7 +51,7 @@ fn is_plain(b: [u8]) -> bool {
 fn text_hash(text: str, seed: u64) -> u64 {
     let b: [u8] = text
     if !is_plain(b) {
-        let own = folded(text)
+        let own = std.text.lower(text)
         return folded_hash(own, seed)
     }
     folded_hash(b, seed)
@@ -87,7 +84,7 @@ fn is_same_text(a: str, b: str) -> bool {
         if is_same { return true }
     }
     if is_plain(x) && is_plain(y) { return false }
-    folded(a) == folded(b)
+    std.text.lower(a) == std.text.lower(b)
 }
 
 fn item_hash(item: sheet_model.CacheItem, seed: u64) -> u64 {

@@ -83,7 +83,7 @@ const WRONG_KIND: str = "The new file has to end in .xlsx, or in .xlsm to keep m
 
 fn fit_kind(bytes: [u8], name: str) -> Fitted fails { Error, office_files.Error } {
     let .Some(wanted) = type_for(name) else { fail error(WRONG_KIND) }
-    if is_compound_file(bytes) { fail error(WRONG_KIND) }
+    if office_files.is_compound(bytes) { fail error(WRONG_KIND) }
     let package = office_files.Package.open(bytes.to_vec(), .Sheet)?
     if package.has("content.xml") && !package.has("[Content_Types].xml") { fail error(WRONG_KIND) }
     let main = "xl/workbook.xml"

@@ -51,8 +51,6 @@ fn list_table_value(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, na
     new_object(mut m, table_thing(TABLE, key))
 }
 
-fn table_name(m: vba.Machine<Excel>, key: u64) -> str { m.app.sheet_state.lists.tables[key].name.clone() }
-
 /// Finds a table that a macro has.
 fn table_at(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64) -> TableAt fails { vba.Fault } {
     m.app.book.refresh_for_names(ask)?

@@ -70,13 +70,6 @@ pub fn workbook_project(move bytes: Vec<u8>) -> Option<Vec<u8>> fails { Error } 
     }
 }
 
-/// Whether an Excel file has macros, without reading them.
-pub fn workbook_has_project(move bytes: Vec<u8>) -> bool {
-    if office_files.is_compound(bytes) { return has_project(bytes) }
-    let part = try { workbook_project(bytes)? }
-    part is .Ok(.Some(_))
-}
-
 /// The part of a workbook that holds its project.
 pub fn project_part(package: office_files.Package) -> Option<str> fails { office_files.Error } {
     if package.related("", "officeDocument")? is .Some(workbook) {

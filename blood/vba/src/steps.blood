@@ -389,7 +389,7 @@ priv fn raise_event<A: Application>(mut m: Machine<A>, ask: Request -> Reply, op
     for i in first..m.stack.len() { values.push(m.stack[i]) }
     let me = current_object(m)
     if me != NONE {
-        for l in listeners(mut m, ask, m.sites[op.a.to_u64()].text.clone(), { (id: u32) -> bool => id == me })? {
+        for l in listeners(m, m.sites[op.a.to_u64()].text.clone(), { (id: u32) -> bool => id == me })? {
             let base = m.stack.len()
             m.stack.push(.Empty)
             for v in values { m.stack.push(v) }

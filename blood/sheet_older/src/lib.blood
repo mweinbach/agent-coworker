@@ -83,6 +83,3 @@ pub struct Converted {
     pub notes: Vec<str>
     pub has_macros: bool
 }
-
-/// Whether the bytes are an OLE compound file: an .xls workbook or an encrypted package.
-pub fn is_compound_file(bytes: [u8]) -> bool { office_files.is_compound(bytes) }

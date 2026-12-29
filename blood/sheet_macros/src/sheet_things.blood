@@ -86,8 +86,3 @@ fn columns_without_rules(area: sheet_model.Area, rules: [sheet_model.FilterColum
 fn delete_table_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) -> bool fails { vba.Fault } {
     delete_rows_of_table(mut m, ask, sheet, area)?
 }
-
-/// The link of a cell as an object, for the event about it.
-fn link_value(mut m: vba.Machine<Excel>, sheet: u32, area: sheet_model.Area) -> vba.Value fails { vba.Fault } {
-    link_object(mut m, sheet, area)?
-}

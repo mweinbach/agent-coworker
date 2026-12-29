@@ -686,6 +686,5 @@ fn open_disturbed(seed: u64) needs { std.sys.Fs } fails { std.sys.IoError, offic
 test "damaged binary pivot tables give a sound workbook" {
     provide { std.sys.Host } {
         open_disturbed(77)?
-        assert true
     }
 }

@@ -81,8 +81,6 @@ fn chart_part_type(t: vba.Thing) -> str {
     if own.look != .Whole { chart_look_type(own.look) } else { CHART_PART_TYPES[t.a & 0xff].clone() }
 }
 
-fn is_a_chart_part(t: vba.Thing, class: str) -> bool { false }
-
 fn is_same_chart_part(a: vba.Thing, b: vba.Thing) -> bool { a.id == b.id && a.a == b.a && a.b == b.b }
 
 fn is_series_part(kind: ChartPartKind) -> bool {

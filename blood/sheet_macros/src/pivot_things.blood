@@ -16,11 +16,6 @@ fn pivot_group_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, ran
     if name == "group" || name == "ungroup" { group_pivot(mut m, ask, range, name == "group", mut args)? } else { false }
 }
 
-fn put_pivot_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) -> bool fails { vba.Fault } {
-    let _ = m.app.book.ranges.first(range)?
-    false
-}
-
 /// Members of a sheet.
 fn pivot_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
     match name {

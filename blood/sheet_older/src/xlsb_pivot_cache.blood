@@ -99,15 +99,14 @@ fn read_pivot_place(mut r: ByteReader, flags: PlaceFlags, around: CacheAround, n
     let file: Option<str> = .None
     if link != "" { file = .Some(target_of(link_with_id(around.links, link)?)) }
     let is_own = file.is_none()
-    let place: sheet_model.PivotSource = .Range { sheet: if is_own { names.sheet_now(sheet) } else { "$sheet" }, area: sheet_model.Area {} }
-    if flags.is_name {
+    let place: sheet_model.PivotSource = if flags.is_name {
         let name = counted_text(mut r)?
         if flags.is_built_in && !name.starts_with("_xlnm.") { name = "_xlnm.$name" }
         if is_own { name = names.place_now(if sheet.is_empty() { "$name" } else { "${sheet_formulas.quote_sheet(sheet)}!$name" }) }
-        place = .Name(name)
+        .Name(name)
     } else {
         let area = read_area(mut r)?
-        place = .Range { sheet: if is_own { names.sheet_now(sheet) } else { "$sheet" }, area }
+        .Range { sheet: if is_own { names.sheet_now(sheet) } else { "$sheet" }, area }
     }
     .Some(if move file is .Some(path) { .File { file: path, place: .Some(std.Box.new(place)) } } else { place })
 }

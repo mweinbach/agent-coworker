@@ -347,14 +347,14 @@ fn call_all(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, calls: [vb
 /// The procedures of variables declared WithEvents that have this thing in them.
 fn source_listeners(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, event: str, source: vba.Thing) -> Vec<vba.Listener> fails { vba.Fault } {
     let known: Vec<u32> = []
-    let _ = vba.listeners(mut m, ask, event, { (id: u32) -> bool => {
+    let _ = vba.listeners(m, event, { (id: u32) -> bool => {
         known.push(id)
         false
     } })?
     if known.is_empty() { return [] }
     let same: Vec<u32> = []
     for id in known { if m.heap.thing_of(.Object(id)) is .Some(t) { if m.app.is_same_thing(t, source) { same.push(id) } } }
-    vba.listeners(mut m, ask, event, { (id: u32) -> bool => same.contains(id) })?
+    vba.listeners(m, event, { (id: u32) -> bool => same.contains(id) })?
 }
 
 /// Runs the procedures for something that a person did. True when one of them said no.
@@ -390,7 +390,7 @@ fn happened(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, event: Eve
             return is_no(raise_sheet(mut m, ask, active, "beforerightclick", [target, no])?)
         }
         .FollowHyperlink(row, col) => {
-            let link = link_value(mut m, active, cell_of(row, col)?)?
+            let link = link_object(mut m, active, cell_of(row, col)?)?
             let _ = raise_sheet(mut m, ask, active, "followhyperlink", [link])?
         }
         .Chart(own) => { return chart_happened(mut m, ask, active, own)? }

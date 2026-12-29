@@ -123,11 +123,9 @@ fn Frame.area(f: Frame) -> Bounds {
     Bounds { left: std.num.max(left, 0.0), top: std.num.max(top, 0.0), right: left + width, bottom: top + height }
 }
 
-fn hex_of(color: [u8; 3]) -> str { sheet_older.rgb_text(color) }
-
 fn solid(color: [u8; 3], opacity: f64) -> str {
     let alpha = if opacity < 1.0 { "<a:alpha val=\"${whole(std.num.max(opacity, 0.0) * 100_000.0)}\"/>" } else { "" }
-    "<a:solidFill><a:srgbClr val=\"${hex_of(color)}\">$alpha</a:srgbClr></a:solidFill>"
+    "<a:solidFill><a:srgbClr val=\"${sheet_older.rgb_text(color)}\">$alpha</a:srgbClr></a:solidFill>"
 }
 
 /// What fills a shape. Nothing when the file does not say. LibreOffice leaves out that a color fills it.
@@ -141,7 +139,7 @@ fn fill_xml(props: Props, styles: Styles) -> Option<str> {
 }
 
 fn Gradient.element(g: Gradient) -> Option<str> {
-    let (first, last) = (hex_of(g.start?), hex_of(g.end?))
+    let (first, last) = (sheet_older.rgb_text(g.start?), sheet_older.rgb_text(g.end?))
     let way = "<a:lin ang=\"${whole((90.0 - g.angle).rem_euclid(360.0) * 60_000.0)}\" scaled=\"0\"/>"
     if g.is_round {
         way = r#"<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>"#

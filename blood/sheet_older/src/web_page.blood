@@ -115,7 +115,6 @@ struct WebPage {
     links: Vec<Link> = []
     /// What Excel wrote about the workbook in comments.
     options: Vec<office_files.Xml> = []
-    title: str = ""
     pictures: u64 = 0
     has_frames: bool = false
 }
@@ -413,11 +412,7 @@ fn WebPage.open_tag(mut page: WebPage, tag: PageTag, mut r: XmlBook) fails { off
             page.has_frames = true
             return
         }
-        "title" => {
-            if page.title.is_empty() { page.title = sheet_model.trim(page_text_of(tag.body, false)).to_owned() }
-            return
-        }
-        "style" | "xml" | "script" | "noscript" | "template" | "svg" | "math" | "object" | "iframe" | "meta" | "link" | "base" | "html" | "head" => return
+        "title" | "style" | "xml" | "script" | "noscript" | "template" | "svg" | "math" | "object" | "iframe" | "meta" | "link" | "base" | "html" | "head" => return
         "textarea" => return page.add_text(page_text_of(tag.body, false))
         "select" => return page.add_text(chosen_option(tag.body))
         "input" => {
@@ -450,7 +445,6 @@ fn WebPage.open_tag(mut page: WebPage, tag: PageTag, mut r: XmlBook) fails { off
     if is_block(tag.name) { page.add_break(false, mut r)? }
     if is_single(tag.name) || page.open.len() >= MAX_OPEN { return }
     let look = page.look_in(page.now(), tag)
-    // The comments of a page are at its end, and belong to cells above.
     page.open.push(OpenElement { name: tag.name.clone(), look })
 }
 
@@ -743,9 +737,8 @@ fn WebPage.content(page: WebPage, cell: WebCell, look: PlainLook, mut r: XmlBook
             out.code = code
             return out
         }
-        let small = std.text.ascii_lower_str(text)
         if text == "TRUE" || text == "FALSE" {
-            out.content = .Bool(small == "true")
+            out.content = .Bool(text == "TRUE")
             return out
         }
         if sheet_model.ErrorKind.parse(text) is .Some(_) {

@@ -266,7 +266,7 @@ fn condition_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vb
             let out = text_part("set", ICON_SETS[place_of(vba.to_long(m.heap, value)?, ICON_SETS.len())?])
             out.push(LookPart { key: "points", value: .Null })
             // Without them, the old points stay when there are as many.
-            if words.own.is_none() { out[1].value = json_list(usual_points(field_text(words.rule, "set") ?? "", out[0].value.as_str() ?? "")) }
+            if words.own.is_none() { out[1].value = json_list(usual_points(out[0].value.as_str() ?? "")) }
             out
         }
         "numberformat" => {

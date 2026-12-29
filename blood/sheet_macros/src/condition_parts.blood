@@ -65,8 +65,8 @@ fn made_point(kind: str, value: Option<f64>) -> std.json.Value {
 
 fn icons_in(set: str) -> u64 { if set.starts_with("5") { 5 } else if set.starts_with("4") { 4 } else { 3 } }
 
-/// Where the icons of a set begin when nobody said it. `old` is the set before, or the same one.
-fn usual_points(_old: str, set: str) -> Vec<std.json.Value> {
+/// Where the icons of a set begin when nobody said it.
+fn usual_points(set: str) -> Vec<std.json.Value> {
     let count = icons_in(set)
     let out: Vec<std.json.Value> = []
     for i in 0..count { out.push(made_point("percent", .Some(((i * 200 + count) / (count * 2)).to_f64()))) }
@@ -90,7 +90,7 @@ fn points_in(rule: std.json.Value) -> Vec<std.json.Value> {
             }
             out
         }
-        "icons" => usual_points("", field_text(rule, "set") ?? "")
+        "icons" => usual_points(field_text(rule, "set") ?? "")
         "data_bar" => {
             for key in ["min", "max"] {
                 let own: std.json.Value = if rule.get_view(key) is .Some(given) { given.to_owned() } else { .Null }

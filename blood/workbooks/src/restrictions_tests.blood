@@ -42,7 +42,7 @@ test "whoever reads a workbook hears what its author wants" {
     assert all[0].contains("A password is needed") && all[1].starts_with("The list of sheets is protected")
     // A question about a range has them, too.
     let rows = answer(locked, Question { range: .Some("A!A1:B2") })?
-    assert !rows.contains("is protected") || rows.contains("ask them first.\n")
+    assert rows.contains("is protected") && rows.contains("ask them first.\n")
     assert answer(locked, Question {})?.ends_with("Edits refuse changes that the author doesn't allow. Restrictions can be overridden, but only when the user says so: ask them first.\n")
     assert restrictions(read(sheet_files.blank_xlsx(["A"])?, "a.xlsx", NOON, going())?).is_empty()
 }

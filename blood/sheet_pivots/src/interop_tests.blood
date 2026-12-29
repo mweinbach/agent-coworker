@@ -479,7 +479,6 @@ test "chains of changes give what Rust gives" {
                     put_row(mut book, (at.as_u64() ?? 0).to_u32(), values)
                 }
                 let made = ""
-                let text = ""
                 let cells_at: u64 = 0
                 let wish = step.get("wish")?
                 let refresh = step.get("refresh")?.as_bool() ?? false
@@ -490,7 +489,6 @@ test "chains of changes give what Rust gives" {
                         if own.name == "layout" { cells_at = at }
                         if !made.is_empty() { made.push(" ") }
                         made.push(short_hash(own.text))
-                        text.push("=== ${own.name}\n${own.text}\n")
                     }
                 } catch {
                     Error { message } => { made = "error: $message" }

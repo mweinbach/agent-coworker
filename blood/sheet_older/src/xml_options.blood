@@ -100,7 +100,7 @@ fn read_panes(x: office_files.Xml, id: office_files.NodeId, mut view: Element) {
             col: if across > 0 { cell_index(.Some(child_count(x, id, "LeftColumnRightPane") ?? after_left), sheet_model.MAX_COLS) } else { left }
         }
         view.push(Pane { across: across.to_f64(), down: down.to_f64(), first, active: active.to_u16(), is_frozen }.element())
-    } else { active = 3 }
+    }
     let .Some(panes) = named_child(x, id, "Panes") else { return }
     let seen: [bool; 4] = [false, false, false, false]
     for own in x.elements(panes) {

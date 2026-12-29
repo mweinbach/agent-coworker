@@ -57,7 +57,7 @@ priv fn tell_change(mut m: Machine<Shop>, ask: Request -> Reply, thing: Thing) f
         let args = Args.new([cells])
         call_listener(mut m, ask, l, mut args)?
     }
-    for l in listeners(mut m, ask, "change", { _id => true })? {
+    for l in listeners(m, "change", { _id => true })? {
         let args = Args.new([cells, .Bool(false)])
         call_listener(mut m, ask, l, mut args)?
         if to_bool(m.heap, args.values[1])? { note(mut m, "Somebody said no.") }
@@ -145,7 +145,10 @@ impl Application for Shop {
                 "hide" => { m.app.dialogs.clear(); return .Empty }
                 "show" => {
                     m.app.dialogs.push(thing.a.to_u32())
-                    let _ignored = call_own(mut m, ask, thing.a.to_u32(), "ok_click", Args.new([]))?
+                    if own_listener(m, thing.a.to_u32(), "ok_click") is .Some(l) {
+                        let args = Args.new([])
+                        call_listener(mut m, ask, l, mut args)?
+                    }
                     return .Empty
                 }
                 _ => { fail Fault.new(438) }

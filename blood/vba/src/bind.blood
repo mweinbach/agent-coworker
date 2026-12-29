@@ -274,18 +274,15 @@ priv fn constant_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply,
                 let argument = m.trees.written[node.b.to_u64() + i].node
                 if argument == NONE { m.stack.push(.Missing); continue }
                 let v = try constant_value(mut m, ask, module, argument, locals)
-                match v { .Ok(value) => { m.stack.push(value) }, .Err(e) => { cut_stack(mut m, first); fail e } }
+                match v { .Ok(value) => { m.stack.push(value) }, .Err(e) => { m.stack.truncate(first); fail e } }
             }
             let result = try call_function(mut m, ask, function, first, NONE)
-            cut_stack(mut m, first)
+            m.stack.truncate(first)
             result?
         }
         _ => { fail invalid(m, "A constant has a value that is not constant.") }
     }
 }
-
-/// Takes everything from a place on off the stack. Nothing there counts as held.
-priv fn cut_stack<A: Application>(mut m: Machine<A>, to: u64) { m.stack.truncate(to) }
 
 /// The value of a constant of a module.
 priv fn constant_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, at: u32) -> Value fails { Fault } {

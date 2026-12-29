@@ -234,16 +234,6 @@ pub fn forget_default<A: Application>(mut m: Machine<A>, module: u32) {
 
 // For the application: calling code of the macro.
 
-/// Runs a procedure of an object of a class or form when it has one with this name, such as `userform_click`.
-pub fn call_own<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, args: Args) -> Option<Value> fails { Fault } {
-    let object = m.heap.objects[id.to_u64()].value
-    if object.kind != .Instance { return .None }
-    let module = object.module.to_u64()
-    let at = own_sub(m, module, name)
-    if at == 0 { return .None }
-    .Some(invoke_with(mut m, ask, routine_of(m, module, at - 1), id, args, .None)?)
-}
-
 /// Runs a Sub or Function of a module by the names of both in lower case. Nothing when there is none.
 pub fn call_module<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: str, name: str, args: Args) -> Option<Value> fails { Fault } {
     let .Some(at) = module_named(m, module) else { return .None }
@@ -262,7 +252,7 @@ pub struct Listener { routine: u32, object: u32 }
 
 /// The procedures of variables declared WithEvents that listen to an event, whose name is in lower case. `is_source` says for the
 /// object in the variable whether the event is about it.
-pub fn listeners<A: Application>(mut m: Machine<A>, ask: Request -> Reply, event: str, is_source: u32 -> bool) -> Vec<Listener> fails { Fault } {
+pub fn listeners<A: Application>(m: Machine<A>, event: str, is_source: u32 -> bool) -> Vec<Listener> fails { Fault } {
     let out: Vec<Listener> = []
     for found in heard_objects(m, event)? { if is_source(found.object) { out.push(found.listener) } }
     out

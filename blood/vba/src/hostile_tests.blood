@@ -73,22 +73,20 @@ priv fn times(text: str, count: u64) -> str {
 }
 
 test "deep and long code does not fill the stack" {
-    let wrong: u64 = 0
-    let cases: Vec<(str, str)> = [
-        ("x = ${times("(", 100_000)}1${times(")", 100_000)}", "deep"), ("x = ${times("-", 100_000)}1", "deep"), ("x = ${times("Not ", 100_000)}1", "deep")
-        ("x = 1${times(" + 1", 100_000)}", "long"), ("x = 1${times(" ^ 1", 50_000)}", "long"), ("x = \"a\"${times(" & \"a\"", 50_000)}", "long")
-        ("x = a${times(".b", 100_000)}", "long"), ("x = a${times("(1)", 100_000)}", "long"), ("x = ${times("Abs(", 50_000)}1${times(")", 50_000)}", "deep")
-        ("a${times(".b", 100_000)} = 5", "long"), ("x = a${times("!b", 100_000)}", "long"), (times("If x Then\n", 50_000), "deep"), (times("If x Then ", 50_000), "deep")
-        (times("With x\n", 50_000), "deep"), (times("For i = 1 To 2\n", 50_000), "deep"), (times("Do\n", 50_000), "deep"), (times("Select Case 1\nCase 1\n", 20_000), "deep")
-        ("${times("x = 1: ", 100_000)}", "many"), ("Dim ${times("a, ", 1000)}b", "names"), ("x = Array(${times("1, ", 100_000)}1)", "many")
-        ("x = \"${times("y", 1_000_000)}\"", "text"), (times("x: ", 10_000), "labels"), ("Print ${times("; ", 10_000)}", "print")
+    let cases: Vec<str> = [
+        "x = ${times("(", 100_000)}1${times(")", 100_000)}", "x = ${times("-", 100_000)}1", "x = ${times("Not ", 100_000)}1"
+        "x = 1${times(" + 1", 100_000)}", "x = 1${times(" ^ 1", 50_000)}", "x = \"a\"${times(" & \"a\"", 50_000)}"
+        "x = a${times(".b", 100_000)}", "x = a${times("(1)", 100_000)}", "x = ${times("Abs(", 50_000)}1${times(")", 50_000)}"
+        "a${times(".b", 100_000)} = 5", "x = a${times("!b", 100_000)}", times("If x Then\n", 50_000), times("If x Then ", 50_000)
+        times("With x\n", 50_000), times("For i = 1 To 2\n", 50_000), times("Do\n", 50_000), times("Select Case 1\nCase 1\n", 20_000)
+        "${times("x = 1: ", 100_000)}", "Dim ${times("a, ", 1000)}b", "x = Array(${times("1, ", 100_000)}1)"
+        "x = \"${times("y", 1_000_000)}\"", times("x: ", 10_000), "Print ${times("; ", 10_000)}"
     ]
     for c in cases {
-        let end = end_of("Sub Test()\n${c.0}\nEnd Sub\nSub After()\nEnd Sub")
+        let end = end_of("Sub Test()\n$c\nEnd Sub\nSub After()\nEnd Sub")
         // What is said depends on the case. Here it only has to come back.
         assert end.len() < 2000
     }
-    assert wrong == 0
 }
 
 test "procedures inside of each other stop before the stack is full" {

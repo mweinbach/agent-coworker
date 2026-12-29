@@ -99,7 +99,7 @@ fn next_declaration(text: str, mut at: u64) -> Option<Declaration> {
     .None
 }
 
-/// The words of a value. Spaces in parentheses and quotation marks don't end one.
+/// The words of a value. Spaces in parentheses don't end one.
 fn css_words(value: str) -> Vec<str> {
     let out: Vec<str> = []
     let from: u64 = 0

@@ -10,7 +10,7 @@ fn pdf_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
         if d.lock is .Some(lock) { pdf_password(lock,mut v,p); return }
         pdf_toolbar(d,mut v,p)
         hairline(mut v,"bar-line",p)
-        if d.find is .Some(find) { search_bar(mut v,p,(find.words.clone(),find.count()),!find.found.is_empty(),FindSteps { next: .Pdf(.Find(.Next)), previous: .Pdf(.Find(.Previous)), close: .Pdf(.Find(.Close)) }) { move words => .Pdf(.Words(words)) } }
+        if d.find is .Some(find) && !find.is_quiet { search_bar(mut v,p,(find.words.clone(),find.count()),!find.found.is_empty(),FindSteps { next: .Pdf(.Find(.Next)), previous: .Pdf(.Find(.Previous)), close: .Pdf(.Find(.Close)) }) { move words => .Pdf(.Words(words)) } }
         if d.is_editing || d.is_dirty() || d.is_stale || d.error != "" { pdf_edit_bar(d,mut v,p); hairline(mut v,"edit-line",p) }
         pdf_notices(d,mut v,p)
         if d.picked is .Some(picked) { if d.note(picked) is .Some(note) { pdf_note_bar(picked,note,mut v,p); hairline(mut v,"note-line",p) } }

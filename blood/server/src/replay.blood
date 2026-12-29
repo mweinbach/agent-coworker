@@ -107,6 +107,9 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
         for late in sticky.with_mutex({ mut clients => clients.answers_for(peer.agent_owner) }) { if !send_text(c,late) { return false } }
     }
     for data in news.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
+    let (shows,showed) = sticky.with_mutex { mut clients => clients.to_show(peer) }
+    peer.showed = showed
+    for data in shows { if !send_text(c,data) { return false } }
     peer.heard = news.heard
     peer.busy = news.busy
     let i: u64 = 0

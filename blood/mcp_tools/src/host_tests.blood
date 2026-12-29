@@ -32,6 +32,7 @@ layer User(move log: std.sync.Shared<std.sync.Mutex<Events>>): tool_core.Host {
         }
     }
     fn emit(kind: str, data: std.json.Value) { std.sync.Shared.with_mutex(log) { mut s => s.notices.push((kind.clone(), data.clone())) } }
+    fn show(_view: std.json.Value) -> Result<std.json.Value,str> { .Err("There is no window.") }
     fn stop_after_step() {}
 }
 

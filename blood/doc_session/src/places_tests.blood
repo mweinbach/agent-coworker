@@ -245,6 +245,23 @@ test "a search does not divide characters" {
     assert d.s.matches("").is_empty() && d.s.matches("a.e").is_empty()
 }
 
+priv fn one_at_start(text: str) -> Option<(u64, u64)> { if text.starts_with("one") { .Some((0, 3)) } else { .None } }
+
+test "the first paragraph with a passage is looked for from the caret on, or in all" {
+    let d = desk_of(document_with("${para("one here")}${para("two")}${para("one there")}", [])?)?
+    let found = d.s.first_where(false) { text => one_at_start(text) }
+    let .Some(first) = found else { fail error("nothing found") }
+    d.s.select(first)
+    assert d.s.paragraph() == "one here"
+    d.select((1, 0), (1, 0))
+    let after = d.s.first_where(true) { text => one_at_start(text) }
+    let .Some(next) = after else { fail error("nothing found") }
+    d.s.select(next)
+    assert d.s.paragraph() == "one there"
+    let none = d.s.first_where(false) { _text => .None }
+    assert none.is_none()
+}
+
 test "all matches of a paragraph are replaced at once" {
     let d = desk_of(document_with("${para(times(30, "one two "))}${para("nothing")}${para("One")}", [])?)?
     assert d.s.replace_all("one", "1")? == 31

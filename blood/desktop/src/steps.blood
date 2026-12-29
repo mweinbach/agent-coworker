@@ -3,7 +3,7 @@
 namespace desktop
 
 @derive(Copy, Eq)
-enum StepKind { Read, Edit, Create, Command, Search, WebSearch, Fetch, Plan, Subagent, WaitAgent, Ask, Other }
+enum StepKind { Read, Edit, Create, Command, Search, WebSearch, Fetch, Plan, Subagent, WaitAgent, Ask, Show, Other }
 
 @derive(Copy, Eq)
 /// `Stopped` is a step that its turn ended without: the user stopped it or the app closed.
@@ -71,6 +71,7 @@ fn step_kind(tool: str) -> StepKind {
         "spawnagent" | "spawn_agent" => return .Subagent
         "waitforagent" | "wait_for_agent" => return .WaitAgent
         "askuserquestion" | "ask_user_question" | "ask_user" | "request_user_input" => return .Ask
+        "showfile" => return .Show
         "office_to_pdf" => return .Create
         "pdf_text" | "pdf_render" | "pdf_find" | "doc_render" | "sheet_render" | "slides_render" => return .Read
         "read_thread" => return .Other
@@ -107,6 +108,7 @@ fn tool_title(tool: str) -> str {
         "write" | "write_file" | "writefile" => return "Write file"
         "edit" | "edit_file" | "editfile" => return "Edit file"
         "todowrite" | "todo_write" => return "Plan checklist"
+        "showfile" => return "Show file"
         "spawnagent" | "spawn_agent" => return "Subagent"
         "waitforagent" | "wait_for_agent" => return "Wait for subagent"
         _ => {}
@@ -253,6 +255,7 @@ priv fn step_object(kind: StepKind, tool: str, input: std.json.Value) -> str {
             if items.len() > 1 { "$first +${items.len()-1} more" } else { first }
         }
         .Plan => ""
+        .Show => { let place = shown_place(input); if place == "" { base_name(step_path(input)) } else { "${base_name(step_path(input))}, $place" } }
         .Ask => {
             let one = first_line(pick(input,["question"]))
             if one != "" { return one }
@@ -263,6 +266,18 @@ priv fn step_object(kind: StepKind, tool: str, input: std.json.Value) -> str {
         }
         _ => first_line(subject(tool,input))
     }
+}
+
+/// Where in a file the assistant took the user.
+priv fn shown_place(input: std.json.Value) -> str {
+    let range = pick(input,["range"])
+    if range != "" { return shorten(range,80) }
+    if get(input,"page").as_u64() is .Some(n) { return "page $n" }
+    if get(input,"slide").as_u64() is .Some(n) { return "slide $n" }
+    let lines = pick(input,["lines"])
+    if lines != "" { return if lines.contains("-") { "lines $lines" } else { "line $lines" } }
+    let words = first_line(pick(input,["text"]))
+    if words == "" { "" } else { "“${shorten(words,60)}”" }
 }
 
 /// What a tool without a kind of its own works on.
@@ -300,6 +315,7 @@ fn Step.verb(s: Step) -> str {
         .Subagent => if done { "Ran subagent" } else { "Running subagent" }
         .WaitAgent => if done { "Waited for subagent" } else { "Waiting for subagent" }
         .Ask => if done { "Asked" } else { "Asking" }
+        .Show => if done { "Showed" } else { "Showing" }
         .Other => tool_title(s.tool)
     }
 }
@@ -308,7 +324,7 @@ fn Step.verb(s: Step) -> str {
 priv fn attempt(kind: StepKind) -> Option<str> {
     match kind {
         .Read => .Some("read"), .Edit => .Some("edit"), .Create => .Some("create"), .Search => .Some("search"),
-        .WebSearch => .Some("search the web"), .Fetch => .Some("fetch"), .Plan => .Some("update plan"), .Ask => .Some("ask"),
+        .WebSearch => .Some("search the web"), .Fetch => .Some("fetch"), .Plan => .Some("update plan"), .Ask => .Some("ask"), .Show => .Some("show"),
         .WaitAgent => .Some("wait for subagent"), .Subagent => .Some("run subagent"), .Command | .Other => .None,
     }
 }
@@ -318,7 +334,7 @@ fn Step.phrase(s: Step) -> str {
     match s.kind {
         .Read => "Reading file", .Edit => "Editing file", .Create => "Creating file", .Command => "Running command",
         .Search => "Searching", .WebSearch => "Searching the web", .Fetch => "Fetching page", .Plan => "Updating plan",
-        .Subagent => "Running subagent", .WaitAgent => "Waiting for subagent", .Ask => "Waiting for your answer",
+        .Subagent => "Running subagent", .WaitAgent => "Waiting for subagent", .Ask => "Waiting for your answer", .Show => "Showing file",
         .Other => "Running ${tool_title(s.tool)}",
     }
 }
@@ -335,7 +351,7 @@ fn Tally.add(mut t: Tally, step: Step) {
         if !t.tried.contains(step.kind) { t.tried.push(step.kind) }
     }
     let done = step.state == .Done || (step.kind == .Command && step.state == .Failed)
-    let is_file = step.kind is .Read | .Edit | .Create && step.name != ""
+    let is_file = step.kind is .Read | .Edit | .Create | .Show && step.name != ""
     let more: u64 = if is_file && t.files.any({ own => own.0 == step.kind && own.1 == step.name }) { 0 } else { 1 }
     if is_file && more == 1 { t.files.push((step.kind,step.name.clone())) }
     for i in 0..t.kinds.len() {
@@ -366,7 +382,7 @@ priv fn tried_clause(kind: StepKind, count: u64, name: str) -> str {
     let (what,one,many) = match kind {
         .Read => ("read","a file","files"), .Edit => ("edit","a file","files"), .Create => ("create","a file","files"),
         .Fetch => ("fetch","a page","pages"), .Subagent => ("run","a subagent","subagents"), .WaitAgent => ("wait for","a subagent","subagents"),
-        .Command => ("run","a command","commands"), .Ask => ("ask","a question","questions"), .Other => ("use","a tool","tools"),
+        .Command => ("run","a command","commands"), .Ask => ("ask","a question","questions"), .Show => ("show","a file","files"), .Other => ("use","a tool","tools"),
         .Search => return if count == 1 { "tried to search files" } else { "tried to search files $count times" }
         .WebSearch => return if count == 1 { "tried to search the web" } else { "tried to search the web $count times" }
         .Plan => return "tried to update plan"
@@ -390,7 +406,7 @@ priv fn clause(kind: StepKind, count: u64, past: bool, name: str, files: bool) -
         .Create => ("created","creating","a file","files"), .Command => ("ran","running","a command","commands"),
         .Fetch => ("fetched","fetching","a page","pages"), .Subagent => ("ran","running","a subagent","subagents"),
         .WaitAgent => ("waited for","waiting for","a subagent","subagents"),
-        .Ask => ("asked","asking","a question","questions"), _ => ("used","using","a tool","tools"),
+        .Ask => ("asked","asking","a question","questions"), .Show => ("showed","showing","a file","files"), _ => ("used","using","a tool","tools"),
     }
     let verb = if past { was } else { is }
     if count == 1 { "$verb ${if name == "" { one } else { name }}" } else { "$verb $count $many" }
@@ -430,7 +446,7 @@ fn step_in(data: std.json.Value) -> Step {
         let title = pick(data,["title"])
         step.object = shorten(if title == "" { pick(output,["title"]) } else { title },400)
     }
-    step.name = match kind { .Read | .Edit | .Create => step.object.clone(), .Other => tool_title(step.tool), _ => "" }
+    step.name = match kind { .Read | .Edit | .Create => step.object.clone(), .Show => shorten(base_name(step_path(input)),400), .Other => tool_title(step.tool), _ => "" }
     if lower(step.tool).contains("agent") {
         step.agent = pick(output,["agentId","agent_id","id"])
         if step.agent == "" { step.agent = pick(input,["agentId","agent_id","id"]) }
@@ -595,7 +611,7 @@ fn detail_in(step: Step, args: str, result: str) -> Detail {
             if folder != "" { parts.push("Directory ${middle(folder,64)}") }
             d.meta = std.text.join(parts," · ")
         }
-        .Read => d.path = middle(step_path(input),160)
+        .Read | .Show => d.path = middle(step_path(input),160)
         .Edit | .Create => if is_office_tool(name) && step.state == .Done { d.fact("Changes",if name.starts_with("slides_") { slide_changes(input) } else { office_report(text_output(output)) }) }
         _ => {
             if code_mode(step.tool) { d.show_code("JavaScript","javascript",script_in(input)) }

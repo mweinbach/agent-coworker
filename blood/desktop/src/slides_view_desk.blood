@@ -68,6 +68,8 @@ enum SlideAsk {
     Unguard,
     /// Takes a slide apart for a show.
     Scene { want: SceneWant },
+    /// The first of these quotes that a slide has, from this slide on.
+    Find { slide: str, words: Vec<str> },
     Close,
 }
 
@@ -120,6 +122,8 @@ enum SlideAnswer {
     Renewed { facts: DeckFacts, guard: slide_files.Guard },
     Kept { bytes: Option<Vec<u8>>, mark: u64 },
     Recovered { facts: DeckFacts },
+    /// The slide and the shape with the words, or nothing.
+    Found { slide: str, shape: str },
     /// The slide for a player, and its pictures for a [[Projector]].
     Scene { scene: SlideScene, parts: Option<SceneParts> },
     Closed,
@@ -604,6 +608,7 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
             o.trim()
             .Renewed { facts: o.facts(), guard: o.ed.deck.guard() }
         }
+        .Find { slide, words } => { let (on,shape) = o.find_words(slide,words); .Found { slide: on, shape } }
         .Unguard => {
             o.ed.deck.unguard()?
             o.settle(mut d.count,[])?
@@ -615,6 +620,23 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
         }
         _ => fail office_files.Error { message: "No presentation is open." }
     }
+}
+
+/// The slide and the shape that have the first of these quotes. The search begins at a slide and goes around.
+fn OpenDeck.find_words(mut d: OpenDeck, start: str, quotes: Vec<str>) -> (str,str) {
+    let all = d.ed.all_slides() catch { office_files.Error { .. } => return ("","") }
+    let first = all.find_index { s => s.id == start } ?? 0
+    for words in quotes {
+        for i in 0..all.len() {
+            let slide: view slide_files.SlideRef = all[(first+i)%all.len()]
+            let tree = d.ed.deck.package.read_xml(slide.part) catch { office_files.Error { .. } => continue }
+            for shape in slide_edit.list_shapes(tree) {
+                if tree.is(shape.node,"grpSp") { continue }
+                if find_passage(slide_files.words_in(slide_files.Element { tree, id: shape.node }),words,0).is_some() { return (slide.id.clone(),shape.id.clone()) }
+            }
+        }
+    }
+    ("","")
 }
 
 /// Starts over with the raster when it knows the letters and pictures of another deck, which have the same numbers.

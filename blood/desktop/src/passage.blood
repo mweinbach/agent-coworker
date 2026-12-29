@@ -1,0 +1,110 @@
+/// Finds words that someone quoted. A quote rarely has the line breaks, the quotation marks and the capitals of the text that
+/// it is from, so none of these count.
+namespace desktop
+
+/// A shorter quote says too little about where it is from.
+priv const FEW_WORDS: u64 = 8
+
+/// One sign as it is compared: small letters, and one kind of space, quotation mark and dash.
+priv fn plain_sign(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c+32 }
+    if c is 0x20 | 0x09 | 0x0a | 0x0d | 0xa0 | 0x2009 | 0x202f { return ' ' }
+    if c is 0x201c | 0x201d | 0x201e | 0xab | 0xbb { return '"' }
+    if c is 0x2018 | 0x2019 | 0x201a { return '\'' }
+    if c is 0x2010 | 0x2011 | 0x2012 | 0x2013 | 0x2014 | 0x2212 { return '-' }
+    c
+}
+
+/// The signs of a quote, with one space for each gap.
+priv fn plain_signs(words: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in words.trim_view().chars() {
+        let sign = plain_sign(c)
+        if sign == ' ' && !out.is_empty() && out[out.len()-1] == ' ' { continue }
+        out.push(sign)
+    }
+    out
+}
+
+/// Where the quote ends, when it begins at this byte.
+priv fn passage_end(text: str, from: u64, signs: Vec<u32>) -> Option<u64> {
+    let at = from
+    for sign in signs {
+        if at >= text.len() { return .None }
+        let c = std.text.decode_char(text,at)
+        if plain_sign(c.c) != sign { return .None }
+        at += c.len
+        if sign != ' ' { continue }
+        while at < text.len() {
+            let more = std.text.decode_char(text,at)
+            if plain_sign(more.c) != ' ' { break }
+            at += more.len
+        }
+    }
+    .Some(at)
+}
+
+/// The first place at or after `start` that has the words, as its first byte and the one after its last.
+fn find_passage(text: str, words: str, start: u64) -> Option<(u64,u64)> {
+    let signs = plain_signs(words)
+    if signs.is_empty() { return .None }
+    let at = text.floor_char_boundary(std.num.min(start,text.len()))
+    while at < text.len() {
+        let c = std.text.decode_char(text,at)
+        if plain_sign(c.c) == signs[0] { if passage_end(text,at,signs) is .Some(end) { return .Some((at,end)) } }
+        at += c.len
+    }
+    .None
+}
+
+/// What to look for, one after the other: the whole quote, its first line, and its first words. A quote can go over the end
+/// of a paragraph, and the last words of one are the ones that get left out or changed.
+fn quote_parts(words: str) -> Vec<str> {
+    let whole = words.trim()
+    let out: Vec<str> = []
+    if whole == "" { return out }
+    out.push(whole.clone())
+    for line in whole.lines() {
+        let own = line.trim()
+        if own == "" { continue }
+        if own != whole { out.push(own.clone()) }
+        let short: Vec<str> = []
+        for word in own.split(" ") { if word != "" && short.len() < FEW_WORDS { short.push(word.clone()) } }
+        let start = std.text.join(short," ")
+        if short.len() == FEW_WORDS && !out.contains(start) { out.push(start) }
+        break
+    }
+    out
+}
+
+/// A quote from the source of a Markdown file, without the signs that its preview doesn't show.
+fn without_markdown(words: str) -> str {
+    let out = ""
+    for line in words.lines() {
+        let own = line.trim()
+        while own.starts_with("#") || own.starts_with(">") || own.starts_with("- ") || own.starts_with("* ") { own = own[1..].trim() }
+        if out != "" { out.push("\n") }
+        out.push(own.replace("**","").replace("`","").replace("__",""))
+    }
+    out
+}
+
+test "a quote is found over line breaks, other quotation marks and other capitals" {
+    let text = "First line.\nThe “total”  cost\nis 5 – 7 dollars."
+    assert find_passage(text,"the \"total\" cost is 5 - 7",0) is .Some((from,to)) && text[from..to] == "The “total”  cost\nis 5 – 7"
+    assert find_passage(text,"line",0) is .Some((6,10))
+    assert find_passage(text,"line",7).is_none()
+    assert find_passage(text,"  ",0).is_none() && find_passage("","a",0).is_none()
+    assert find_passage(text,"dollars. And",0).is_none()
+}
+
+test "a long quote is also looked for by its first line and its first words" {
+    assert quote_parts("  one two ") == ["one two"]
+    assert quote_parts("a b\n\nc") == ["a b\n\nc","a b"]
+    assert quote_parts("1 2 3 4 5 6 7 8 9") == ["1 2 3 4 5 6 7 8 9","1 2 3 4 5 6 7 8"]
+    assert quote_parts(" \n ").is_empty()
+}
+
+test "the signs of Markdown don't count" {
+    assert without_markdown("## The **big** one\n- `a` b") == "The big one\na b"
+}

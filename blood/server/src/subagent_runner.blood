@@ -93,6 +93,7 @@ priv layer BackgroundTurn(job: AgentTicket, move notes: std.sync.Shared<std.sync
 
     fn stopped() -> bool { agent_halted(job) }
     fn stop_after_step() { agent_stop(job) }
+    fn show(_id: str, _frame: str) -> Result<std.json.Value,str> { .Err(NO_WINDOW) }
     fn ask(key: str, encoded: str) -> Result<std.json.Value,str> {
         await_notes(notes)
         ask_agent(job,key,if job.root { encoded.clone() } else { as_parent(encoded,job.parent) })

@@ -4,6 +4,8 @@ namespace server
 
 pub shareable service Decisions {
     fn ask(id: str, frame: str) -> Result<std.json.Value, str>;
+    /// Asks the windows that can show a file. An error is that there is none.
+    fn show(id: str, frame: str) -> Result<std.json.Value, str>;
     fn stopped() -> bool;
     fn notify(method: str, frame: str) -> bool;
     fn stop_after_step();
@@ -58,6 +60,10 @@ pub layer Interactive(thread_id: str, turn_id: str, folder: Option<str>): tool_c
 
     fn ask(questions: std.json.Value) -> Result<std.json.Value, str> {
         ask_user(thread_id, turn_id, next, questions)
+    }
+
+    fn show(view: std.json.Value) -> Result<std.json.Value, str> {
+        show_view(thread_id, turn_id, "show_${turn_id}_${next.fetch_add(1, .SeqCst)}", view)
     }
 }
 

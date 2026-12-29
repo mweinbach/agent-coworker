@@ -129,6 +129,20 @@ priv fn Session.find_all(s: Session, query: str, most: u64) -> Vec<Match> {
 /// The matches in the text that the caret is in, in reading order. At most 10,000.
 pub fn Session.matches(s: Session, query: str) -> Vec<Match> { s.find_all(query, MAX_MATCHES) }
 
+/// The first paragraph where `look` finds something, as the bytes that it gives. With `from_here` only those from the one with
+/// the caret on count.
+pub fn Session.first_where(s: Session, from_here: bool, look: |str| -> Option<(u64, u64)>) -> Option<Match> {
+    let own = s.focus().block.clone()
+    let is_on = !from_here
+    let out: Option<Match> = .None
+    s.each_in_story() { p =>
+        if p.id == own { is_on = true }
+        if !is_on || out.is_some() { return }
+        if look(p.text) is .Some((start, end)) { out = .Some(Match { block: p.id.clone(), start, end }) }
+    }
+    out
+}
+
 /// The first of these matches, which are in reading order, that is not before the selection.
 pub fn Session.next_match(s: Session, found: Vec<Match>) -> Option<u64> {
     let Selected { from, first, .. } = s.range()

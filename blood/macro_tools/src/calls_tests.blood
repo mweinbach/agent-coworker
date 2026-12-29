@@ -40,6 +40,7 @@ layer Person: tool_core.Host {
     fn approve_file(_path: str, _reason: Option<str>) -> bool { true }
     fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("The model cannot request a password.") }
     fn emit(_kind: str, _data: std.json.Value) {}
+    fn show(_view: std.json.Value) -> Result<std.json.Value,str> { .Err("There is no window.") }
     fn stop_after_step() {}
 }
 

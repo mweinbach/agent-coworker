@@ -20,6 +20,7 @@ priv layer Yes: tool_core.Host {
         .Ok(parsed(r#"{"answers":{"question":" APPROVE "}}"#))
     }
     fn emit(_kind: str, _data: std.json.Value) {}
+    fn show(_view: std.json.Value) -> Result<std.json.Value,str> { .Err("There is no window.") }
     fn stop_after_step() {}
 }
 

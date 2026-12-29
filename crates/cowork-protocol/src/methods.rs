@@ -412,6 +412,8 @@ pub const NOTIFICATION_METHODS: &[&str] = &[
 pub const SERVER_REQUEST_METHODS: &[&str] = &[
     "item/tool/requestUserInput",
     "item/commandExecution/requestApproval",
+    // Only the Blood server sends it.
+    "cowork/view/show",
 ];
 
 /// Returns the canonical minified JSON Schema document (`ws_jsonrpc_schema.json`, embedded at

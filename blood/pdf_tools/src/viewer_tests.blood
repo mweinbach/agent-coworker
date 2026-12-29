@@ -17,6 +17,16 @@ test "the characters of a page are found and lie where they are drawn" {
     assert v.find(0, "missing").is_empty() && v.find(4, "hello").is_empty()
 }
 
+test "words are found across a line break and with other quotes and dashes" {
+    let program = "BT /F1 12 Tf 10 70 Td (It's a \"net-zero\" plan) Tj 0 -20 Td (for 2028 \\(draft\\)) Tj ET\n"
+    let v = Viewer.open(rust_report(program, "", "0 0 200 100"), drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))?
+    let .Some(layer) = v.layer(0) else { fail tool_core.error("no layer") }
+    for words in ["plan for 2028", "PLAN\n  for", "It’s a “net–zero”", " (draft) "] { assert v.find(0, words).len() == 1 }
+    let found = v.find(0, "plan for")
+    assert layer.words(found[0].from, found[0].to) == "plan\nfor"
+    assert v.find(0, "p.an").is_empty() && v.find(0, "planfor").is_empty()
+}
+
 test "text is chosen by places, words and lines" {
     let v = small_view()?
     let .Some(layer) = v.layer(0) else { fail tool_core.error("no layer") }

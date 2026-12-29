@@ -25,6 +25,12 @@ layer ClientHost(move record: std.sync.Shared<std.sync.Mutex<Client>>): tool_cor
         }
     }
     fn emit(kind: str, data: std.json.Value) { record.with_mutex { mut r => r.emitted.push((kind.clone(), data.clone())) } }
+    fn show(view: std.json.Value) -> Result<std.json.Value, str> {
+        record.with_mutex { mut r =>
+            r.asked.push(view.clone())
+            r.reply.clone()
+        }
+    }
     fn stop_after_step() { record.with_mutex { mut r => r.stops += 1 } }
 }
 

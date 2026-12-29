@@ -1,0 +1,238 @@
+/// The assistant shows a file: who gets the request, when the screen stays as it is, and what each viewer selects.
+namespace desktop
+
+priv const ASKED: str = "show_1"
+
+priv fn wish_for(s: State, text: str) -> ViewWish {
+    let p = std.json.Value.parse(text) ?? .Null
+    ViewWish { thread: s.active.clone(), path: s.open_path(), ..view_wish(with_path(p)) ?? ViewWish {} }
+}
+
+/// Only what these tests read of it, so the path can be any.
+priv fn with_path(p: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("threadId",loose.text("x"))
+    o.push("path",loose.text("/x"))
+    if p is .Object { keys, values } { for i in 0..keys.len() { o.push(keys[i],values[i]) } }
+    o.finish()
+}
+
+/// The status and the detail that went back for a request, and nothing if there is no answer yet.
+priv fn State.replied(s: State, id: str) -> (str,str) {
+    for e in s.effects { if e is .Send(frame) {
+        let sent = std.json.Value.parse(frame) ?? .Null
+        if string(sent,"id") == id { return (string(get(sent,"result"),"status"),string(get(sent,"result"),"detail")) }
+    } }
+    ("","")
+}
+
+/// Asks for a place in the open file, and gives what the assistant hears.
+priv fn State.shows_at(mut s: State, place: str, work: |mut State| -> ()) -> (str,str) needs { drawing_fonts.FontFiles } {
+    s.effects.clear()
+    s.show = ViewShow { wide: 1600.0 }
+    s.want_view(wish_for(s,place),.Some(.Text(ASKED)),false)
+    for i in 0..40 {
+        let _ = s.show_turn_of_view(1_000+i*200)
+        work(mut s)
+        if !s.shows_soon() { return s.replied(ASKED) }
+    }
+    s.replied(ASKED)
+}
+
+priv fn viewer_of(move s: State) -> State {
+    s.screen = .Preview
+    s.link = .Open
+    if s.active == "" { s.active = "a" }
+    s
+}
+
+priv fn State.does_pdf_jobs(mut s: State, mut desk: PdfDesk) needs { std.sys.Clock } {
+    for _ in 0..400 {
+        let .Some(job) = s.next_pdf_job() else { return }
+        let doc = job.doc
+        let answer = provide { drawing_fonts.FontFiles.Nothing, pdf_tools.LocalOcr } { desk.answer(move job,[]) }
+        s.pdf_answer(doc,move answer)
+    }
+}
+
+test "a passage of a PDF is found over its line break, selected, and the find bar stays away" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let s = viewer_of(fixture("scene"))
+        let desk = PdfDesk {}
+        s.read_pdf("${s.root}/Visit.pdf",std.bytes.of_str(sample_report()))
+        s.does_pdf_jobs(mut desk)
+        let _ = s.pdf.doc[0].place_in(ui.Size { w: 660.0, h: 700.0 },1.0)
+        s.does_pdf_jobs(mut desk)
+        let (status,place) = s.shows_at(r#"{"page":3}"#) { mut s => s.does_pdf_jobs(mut desk) }
+        assert status == "shown" && place.lower().contains("page 3") && s.pdf.doc[0].here == 2
+        let (status,_) = s.shows_at(r#"{"text":"can be held for a week. They promise a first cut"}"#) { mut s => s.does_pdf_jobs(mut desk) }
+        assert status == "shown" && s.pdf.doc[0].here == 0 && s.pdf.doc[0].find.is_none()
+        let .Some(range) = s.pdf.doc[0].range else { assert false; return }
+        assert range.from.page == 0 && range.to.at-range.from.at > 40
+        assert string(s.viewing(),"selection").contains("held for a week")
+        let (status,why) = s.shows_at(r#"{"page":9}"#) { mut s => s.does_pdf_jobs(mut desk) }
+        assert status == "opened" && why.starts_with("It has only 3 pages.")
+        let (status,why) = s.shows_at(r#"{"text":"no such words"}"#) { mut s => s.does_pdf_jobs(mut desk) }
+        assert status == "opened" && why.starts_with(NOT_THERE) && s.pdf.doc[0].find.is_none()
+        // A search of the user is left alone when a page is enough.
+        s.pdf_action(.Find(.Open))
+        let _ = s.shows_at(r#"{"page":2}"#) { mut s => s.does_pdf_jobs(mut desk) }
+        assert s.pdf.doc[0].find.is_some()
+    }
+}
+
+test "cells, sheets and text of a workbook are selected, and the keyboard stays in the message" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = State { root: "/Example/Launch notes", link: .Open }
+        assert s.show_sample_sheet([])
+        s = viewer_of(move s)
+        s.sheet.size = ui.Size { w: 800.0, h: 500.0 }
+        s.sheet.settle()
+        let (status,place) = s.shows_at(r#"{"range":"Notes!B2:C4"}"#) { mut _s => () }
+        assert status == "shown" && place == "Notes!B2:C4" && s.sheet.sheet == 1
+        assert s.shows_at(r#"{"range":"budget!a3"}"#) { mut _s => () }.1 == "Budget!A3"
+        assert s.shows_at(r#"{"range":"'Orders'"}"#) { mut _s => () }.0 == "shown" && s.sheet.sheet == 2
+        assert !s.sheet.refocus && s.sheet.entry == .None
+        let (status,why) = s.shows_at(r#"{"range":"Q9!B2"}"#) { mut _s => () }
+        assert status == "opened" && why.contains("no sheet \"Q9\"") && why.contains("\"Budget\"")
+        assert s.shows_at(r#"{"range":"nonsense here"}"#) { mut _s => () }.0 == "opened"
+        s.sheet.choose(CellSpot { row: 0, col: 0 },CellSpot { row: 0, col: 0 })
+        let first = s.sheet.book().shown(sheet_at(s.sheet.book(),0),sheet_at(s.sheet.book(),0).cell(0,0) ?? return,mut sheet_model.FormatCache.new()).text
+        assert s.shows_at("{\"text\":${loose.text(first).encode()}}") { mut _s => () }.0 == "shown"
+        assert s.shows_at(r#"{"slide":2}"#) { mut _s => () } .0 == "opened"
+    }
+}
+
+test "a slide is turned to and the shape with the words is selected" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs, std.tasks.PoolTasks } {
+        let stand = SlideStand.new(drawing_fonts.FontBook.bundled_only())
+        let s = fixture("slides-editor")
+        s.link = .Open
+        s.fill_slides_scene("slides-editor",mut stand)
+        s = viewer_of(move s)
+        let words = ""
+        if s.slides.view is .Some(v) { for shape in v.shapes { if words == "" { words = shape.id.clone() } } }
+        assert words != ""
+        s.effects.clear()
+        for (place,index) in [(r#"{"slide":4}"#,3u64),(r#"{"page":1}"#,0u64)] {
+            s.show = ViewShow { wide: 1600.0 }
+            s.effects.clear()
+            s.want_view(wish_for(s,place),.Some(.Text(ASKED)),false)
+            for i in 0..20 { let _ = s.show_turn_of_view(1_000+i*200); s.answer_slides(mut stand) }
+            assert s.replied(ASKED).0 == "shown" && s.slides.index() == index
+        }
+        s.want_view(wish_for(s,r#"{"slide":99}"#),.Some(.Text("late")),false)
+        for i in 0..40 { let _ = s.show_turn_of_view(1_000+i*200); s.answer_slides(mut stand) }
+        let (status,why) = s.replied("late")
+        assert status == "opened" && why.starts_with("It has only 5 slides.")
+    }
+}
+
+test "a passage of a Word file is selected without changing it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = viewer_of(fixture("word"))
+        let _ = s.word_turn(WORD_NOW)
+        s.word.pane = ui.Size { w: 800.0, h: 600.0 }
+        assert s.shows_at(r#"{"text":"choose finch films"}"#) { mut s => let _ = s.word_turn(WORD_NOW) }.0 == "shown"
+        assert s.word.doc[0].session.selected_text() == "Choose Finch Films" && !s.preview.dirty
+        assert s.shows_at(r#"{"page":1}"#) { mut s => let _ = s.word_turn(WORD_NOW) }.0 == "shown"
+        assert s.shows_at(r#"{"range":"A1"}"#) { mut s => let _ = s.word_turn(WORD_NOW) }.0 == "opened"
+        assert s.shows_at(r#"{"text":"nowhere to be seen"}"#) { mut s => let _ = s.word_turn(WORD_NOW) }.1.starts_with(NOT_THERE)
+    }
+}
+
+test "lines and passages are selected in the editor and in the preview" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = viewer_of(written("run.py","import os\nprint(1)\nprint(2)\n"))
+        assert s.edit_open()
+        s.preview.editing[0].pane.room = PaneRoom { rows: 10.0, wrap: 80.0 }
+        assert s.shows_at(r#"{"line":2,"lastLine":3}"#) { mut _s => () }.0 == "shown"
+        assert s.preview.editing[0].pane.selected() == "print(1)\nprint(2)"
+        assert s.shows_at(r#"{"text":"PRINT(2)"}"#) { mut _s => () }.0 == "shown" && s.preview.editing[0].pane.selected() == "print(2)"
+        let (status,why) = s.shows_at(r#"{"line":40}"#) { mut _s => () }
+        assert status == "opened" && why.starts_with("It has only 3 lines.")
+        let s = note_open()
+        s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"plan.md"),std.bytes.of_str("# Plan\n\nPaint the **north** wall.\n\nThen the door.")) })
+        s = viewer_of(move s)
+        s.preview.text.pane = ui.Size { w: 424.0, h: 300.0 }
+        assert s.text_open()
+        assert s.shows_at(r#"{"text":"the **north** wall"}"#) { mut _s => () }.0 == "shown" && s.viewed_place().words == "the north wall"
+        assert s.shows_at(r#"{"line":5}"#) { mut _s => () }.0 == "shown" && s.viewed_place().words == "Then the door."
+    }
+}
+
+// Who gets it, and when
+
+priv fn ask_to_show(thread: str, path: str) -> str {
+    r#"{"id":"show_1","method":"cowork/view/show","params":{"threadId":"CHAT","turnId":"t","requestId":"show_1","path":"PATH","page":2}}"#.replace("CHAT",thread).replace("PATH",path)
+}
+
+priv fn at_a_chat() -> AllWindows {
+    let d = AllWindows { main: State { link: .Open, root: "/Example/Notes", ready_once: true, active: "a" } }
+    d.main.chats = [Chat { id: "a", title: "First" },Chat { id: "b", title: "Second" }]
+    d.main.screen = .Chat
+    d.main.show.wide = 1600.0
+    d
+}
+
+test "the request goes to the chat on the screen, and one for another chat waits for it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = at_a_chat()
+        d.receive(ask_to_show("a","/Example/Notes/Visit.pdf"))
+        assert d.main.shows_soon() && d.main.replied(ASKED).0 == ""
+        let d = at_a_chat()
+        d.receive(ask_to_show("b","/Example/Notes/Visit.pdf"))
+        assert !d.main.shows_soon() && d.main.replied(ASKED).0 == "later"
+        let _ = d.main.show_turn_of_view(1)
+        assert !d.main.shows_soon()
+        d.main.active = "b"
+        let _ = d.main.show_turn_of_view(2)
+        assert d.main.shows_soon() && d.main.show.later.len() == 0
+        // A chat in its own small window shows files in the main one.
+        let d = at_a_chat()
+        d.open(.Thread,"b")
+        d.receive(ask_to_show("b","/Example/Notes/Visit.pdf"))
+        assert d.main.show.task is .Some(task) && task.from_small && !d.small[0].chrome.toasts.is_empty()
+        let d = at_a_chat()
+        d.receive(ask_to_show("a","/Example/Other/Visit.pdf"))
+        assert d.main.replied(ASKED).0 == "failed" && !d.main.shows_soon()
+    }
+}
+
+test "going to another chat while the file opens keeps it for later" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = at_a_chat()
+        d.receive(ask_to_show("a","/Example/Notes/Visit.pdf"))
+        d.main.active = "b"
+        let _ = d.main.show_turn_of_view(1)
+        assert d.main.replied(ASKED).0 == "later" && !d.main.shows_soon() && d.main.show.later.contains("a")
+    }
+}
+
+test "someone who is busy gets a button, and nothing moves until they press it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = at_a_chat()
+        d.main.chrome.now = 1_000
+        d.main.screen = .Settings
+        d.receive(ask_to_show("a","/Example/Notes/Visit.pdf"))
+        assert d.main.replied(ASKED).0 == "offered" && !d.main.shows_soon() && d.main.screen == .Settings
+        assert d.main.chrome.toasts.any({ t => t.key == "show-file" && t.about == "Page 2" })
+        d.main.screen = .Chat
+        d.main.act(.Rail(.ShowPlace))
+        assert d.main.shows_soon() && !d.main.chrome.toasts.any({ t => t.key == "show-file" })
+        // Typing in one file keeps another one away.
+        let s = note_open()
+        s.chrome.now = 1_000
+        s.show.typed = 999
+        s.show.wide = 1600.0
+        assert s.is_busy_for(std.path.join(s.root,"other.md")).starts_with("They are typing in plan.md")
+        s.chrome.now = 1_010
+        assert s.is_busy_for(std.path.join(s.root,"other.md")) == ""
+        // Beside the chat a file takes nothing away. Over a half-written message it would.
+        s.files_open = false
+        s.act(.Compose("Half a mess"))
+        assert s.is_busy_for(std.path.join(s.root,"other.md")) == ""
+        s.show.wide = 500.0
+        assert s.is_busy_for(std.path.join(s.root,"other.md")).starts_with("They are writing a message")
+    }
+}

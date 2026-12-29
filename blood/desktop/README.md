@@ -148,6 +148,16 @@ selected, so "make this shorter" is enough. The message box shows what it knows,
 and its x leaves that file out. The app saves your changes to the file before the
 message goes out. If the chat is busy, the message joins the running turn.
 
+### When the assistant shows you a file
+
+Ask to see something, and the assistant can open the file beside the chat and select
+the place: a page or passage of a PDF or Word file, cells of a workbook, a slide,
+or lines of a text file. The keyboard stays where it is, so you can keep typing.
+If you are busy elsewhere, such as typing in another file or presenting, nothing
+moves and a notice offers a Show button. If you are in another chat, the file opens
+when you come back. Only the desktop app can do this. From the command line or a
+phone, the assistant tells you the file and the place instead.
+
 ## Defaults for new chats
 
 Settings → Project defaults reads the effective configuration of the project.

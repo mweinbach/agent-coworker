@@ -291,3 +291,28 @@ test "only a trailing comment adds a line" {
     let commented = wrap_jsx_expr_parens("a // why")
     assert !commented.contains("//") && commented.ends_with(")")
 }
+
+test "child JSX expressions inside props keep tag_open state balanced" {
+    assert repair_streaming_source("<Card header={<div>{title}</div>}>")[0] == "<Card header={<div>{title}</div>}></Card>"
+    assert repair_streaming_source("<Card header={<div>{title}</div>} />")[0] == "<Card header={<div>{title}</div>} />"
+    assert repair_streaming_source("<Card header={<Box icon={<span>{label}</span>} />}>")[0] == "<Card header={<Box icon={<span>{label}</span>} />}></Card>"
+
+    let prop_semi = insert_jsx_semicolons("<Card header={<div>{title}</div>} />\nconst a = 1\n<Text>{a}</Text>")
+    assert prop_semi == "<Card header={<div>{title}</div>} />;\nconst a = 1;\n<Text>{a}</Text>"
+
+    let prop_src = "function Card(p) { return p.header }\nfunction Text(p) { return p.children }\nconst title = 'hi'\n<Card header={<div>{title}</div>} />\nconst a = 7\n<Text>{a}</Text>"
+    let prop_out = unwrap_ok(render_ui_json(prop_src))
+    assert prop_out.contains(r#""hi""#) && prop_out.contains("7")
+}
+
+test "insert_jsx_semicolons skips TSX type arguments on component tags" {
+    let gen_semi = insert_jsx_semicolons("function Box(p) { return p.id }\n<Box<string> id=\"z\" />\nconst a = 1\n<Text>{a}</Text>")
+    assert gen_semi == "function Box(p) { return p.id };\n<Box<string> id=\"z\" />;\nconst a = 1;\n<Text>{a}</Text>"
+
+    let nested_semi = insert_jsx_semicolons("<Box<Record<string, (x: number) => void>> id=\"n\" />\nconst b = 2\n<Text>{b}</Text>")
+    assert nested_semi == "<Box<Record<string, (x: number) => void>> id=\"n\" />;\nconst b = 2;\n<Text>{b}</Text>"
+
+    let tsx_after = "function Box(p) { return p.id }\nfunction Text(p) { return p.children }\n<Box<'\\é'> id=\"z\" />\nconst a = 42\n<Text>{a}</Text>"
+    let tsx_after_out = unwrap_ok(render_ui_json(tsx_after))
+    assert tsx_after_out.contains(r#""z""#) && tsx_after_out.contains("42")
+}

@@ -93,10 +93,13 @@ pub fn strip_typescript(source: str, filename: str) -> str fails { CompileIssues
                 let is_named_fn = (tok_is(desugared, n2, "function") && i + 3 < end && toks[i + 3].kind == TK_IDENT)
                     || (tok_is(desugared, n2, "function") && i + 4 < end && toks[i + 3].kind == TK_STAR && toks[i + 4].kind == TK_IDENT)
                     || (tok_is(desugared, n2, "async") && i + 4 < end && tok_is(desugared, toks[i + 3], "function") && toks[i + 4].kind == TK_IDENT)
-                    || (tok_is(desugared, n2, "class") && i + 3 < end && toks[i + 3].kind == TK_IDENT)
+                    || (tok_is(desugared, n2, "class") && i + 3 < end && toks[i + 3].kind == TK_IDENT
+                        && !tok_is(desugared, toks[i + 3], "extends") && !tok_is(desugared, toks[i + 3], "implements"))
+                    || (tok_is(desugared, n2, "abstract") && i + 4 < end && tok_is(desugared, toks[i + 3], "class") && toks[i + 4].kind == TK_IDENT
+                        && !tok_is(desugared, toks[i + 4], "extends") && !tok_is(desugared, toks[i + 4], "implements"))
                 let is_iface = tok_is(desugared, n2, "interface") && i + 3 < end && toks[i + 3].kind == TK_IDENT
                 if is_iface {
-                    let next = skip_interface(toks, i + 2, end)
+                    let next = skip_interface(desugared, toks, i + 2, end)
                     let span_end = toks[next - 1].end
                     mask_edits.push(Edit { start: t.start, end: span_end, text: blank_span(desugared, t.start, span_end) })
                     i = next
@@ -579,7 +582,19 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
             if q < end && toks[q].kind == TK_LPAREN {
                 let after_p = skip_balanced_tok(toks, q)
                 let pe = if after_p > 0 && after_p - 1 < end { after_p - 1 } else { end }
-                collect_param_names(source, toks, q + 1, pe, mut pending_params)
+                let fn_params: Vec<str> = []
+                collect_param_names(source, toks, q + 1, pe, mut fn_params)
+                let s = Scope { bindings: Map.new<str, u8>() }
+                if is_expr {
+                    for pi in 0..pending_params.len() { s.bindings.insert(pending_params[pi].clone(), BIND_OTHER) }
+                }
+                for fi in 0..fn_params.len() {
+                    s.bindings.insert(fn_params[fi].clone(), BIND_OTHER)
+                    pending_params.push(fn_params[fi].clone())
+                }
+                scopes.push(move s)
+                check_pattern_defaults(source, toks, q + 1, pe, true, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
+                let _ = scopes.pop() catch { NotFound { .. } => Scope { bindings: Map.new<str, u8>() } }
                 p = if after_p < end { after_p } else { end }
                 continue
             }
@@ -608,14 +623,16 @@ pub fn unsupported_syntax_issues(source: str, leading_lines: u64) -> Vec<Compile
                 let pe = if after_p > 0 && after_p - 1 < end { after_p - 1 } else { end }
                 let arrow_params: Vec<str> = []
                 collect_param_names(source, toks, p + 1, pe, mut arrow_params)
+                let s = Scope { bindings: Map.new<str, u8>() }
+                for ai in 0..arrow_params.len() { s.bindings.insert(arrow_params[ai].clone(), BIND_OTHER) }
+                scopes.push(move s)
+                check_pattern_defaults(source, toks, p + 1, pe, true, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
                 if after_p + 1 < end && toks[after_p + 1].kind == TK_LBRACE {
+                    let _ = scopes.pop() catch { NotFound { .. } => Scope { bindings: Map.new<str, u8>() } }
                     for ai in 0..arrow_params.len() { pending_params.push(arrow_params[ai].clone()) }
                 } else {
-                    // Expression-bodied arrow: push a tiny single-expression scope via recursive check.
+                    // Expression-bodied arrow: reuse the pushed single-expression scope.
                     let expr_end = find_arrow_expr_end(source, toks, after_p + 1, end)
-                    let s = Scope { bindings: Map.new<str, u8>() }
-                    for ai in 0..arrow_params.len() { s.bindings.insert(arrow_params[ai].clone(), BIND_OTHER) }
-                    scopes.push(move s)
                     check_arrow_expr(source, toks, after_p + 1, expr_end, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
                     let _ = scopes.pop() catch { NotFound { .. } => Scope { bindings: Map.new<str, u8>() } }
                     p = expr_end
@@ -756,6 +773,94 @@ priv fn check_syntax_form_at(
         return 1
     }
     0
+}
+
+priv fn check_pattern_defaults(
+    source: str,
+    toks: Vec<Tok>,
+    lo: u64,
+    hi: u64,
+    is_array_or_params: bool,
+    scopes: Vec<Scope>,
+    mutated: Set<str>,
+    mut proxy_guarded: bool,
+    mut findings: Vec<Finding>,
+    mut proxy_findings: Vec<Finding>,
+) {
+    let i = lo
+    while i < hi {
+        let k = toks[i].kind
+        if k == TK_COMMA || k == TK_ELLIPSIS { i += 1; continue }
+        if is_array_or_params {
+            if k == TK_LBRACE || k == TK_LBRACKET {
+                let after = skip_balanced_tok(toks, i)
+                let pe = if after > 0 && after - 1 < hi { after - 1 } else { hi }
+                check_pattern_defaults(source, toks, i + 1, pe, k == TK_LBRACKET, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
+                i = if after < hi { after } else { hi }
+            } else {
+                i += 1
+            }
+        } else {
+            // Object destructuring pattern: `{ key: pat = def, shorthand = def, [expr]: pat = def }`
+            if k == TK_LBRACKET {
+                let ak = skip_balanced_tok(toks, i)
+                let ke = if ak > 0 && ak - 1 < hi { ak - 1 } else { hi }
+                check_arrow_expr(source, toks, i + 1, ke, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
+                i = if ak < hi { ak } else { hi }
+                if i < hi && toks[i].kind == TK_COLON {
+                    i += 1
+                    if i < hi && (toks[i].kind == TK_LBRACE || toks[i].kind == TK_LBRACKET) {
+                        let av = skip_balanced_tok(toks, i)
+                        let ve = if av > 0 && av - 1 < hi { av - 1 } else { hi }
+                        check_pattern_defaults(source, toks, i + 1, ve, toks[i].kind == TK_LBRACKET, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
+                        i = if av < hi { av } else { hi }
+                    } else if i < hi {
+                        i += 1
+                    }
+                }
+            } else if k == TK_STR || k == TK_NUM || k == TK_IDENT {
+                i += 1
+                if i < hi && toks[i].kind == TK_COLON {
+                    i += 1
+                    if i < hi && (toks[i].kind == TK_LBRACE || toks[i].kind == TK_LBRACKET) {
+                        let av = skip_balanced_tok(toks, i)
+                        let ve = if av > 0 && av - 1 < hi { av - 1 } else { hi }
+                        check_pattern_defaults(source, toks, i + 1, ve, toks[i].kind == TK_LBRACKET, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
+                        i = if av < hi { av } else { hi }
+                    } else if i < hi {
+                        i += 1
+                    }
+                }
+            } else {
+                i += 1
+                continue
+            }
+        }
+        // Check optional `= default_expr` up to the next top-level `,`.
+        if i < hi && toks[i].kind == TK_EQ {
+            let def_lo = i + 1
+            let j = def_lo
+            while j < hi && toks[j].kind != TK_COMMA {
+                if toks[j].kind == TK_LPAREN || toks[j].kind == TK_LBRACKET || toks[j].kind == TK_LBRACE {
+                    let a = skip_balanced_tok(toks, j)
+                    j = if a < hi { a } else { hi }
+                    continue
+                }
+                j += 1
+            }
+            check_arrow_expr(source, toks, def_lo, j, scopes, mutated, mut proxy_guarded, mut findings, mut proxy_findings)
+            i = j
+        } else {
+            while i < hi && toks[i].kind != TK_COMMA {
+                if toks[i].kind == TK_LPAREN || toks[i].kind == TK_LBRACKET || toks[i].kind == TK_LBRACE {
+                    let a = skip_balanced_tok(toks, i)
+                    i = if a < hi { a } else { hi }
+                    continue
+                }
+                i += 1
+            }
+        }
+    }
 }
 
 priv fn check_arrow_expr(
@@ -1102,7 +1207,7 @@ priv fn is_type_only_export(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> bool {
 priv fn skip_type_only_export(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> u64 {
     let n1 = toks[i + 1]
     if tok_is(src, n1, "declare") { return skip_ambient(src, toks, i + 2, hi) }
-    if tok_is(src, n1, "interface") { return skip_interface(toks, i + 1, hi) }
+    if tok_is(src, n1, "interface") { return skip_interface(src, toks, i + 1, hi) }
     if tok_is(src, n1, "type") {
         if toks[i + 2].kind == TK_LBRACE || toks[i + 2].kind == TK_STAR {
             return skip_export_or_import_clause(toks, i + 1, hi)
@@ -1173,7 +1278,7 @@ priv fn collect_and_rewrite_exports(
             if tok_is(src, n1, "default") && i + 2 < hi {
                 let n2 = toks[i + 2]
                 if tok_is(src, n2, "interface") && i + 3 < hi && toks[i + 3].kind == TK_IDENT {
-                    let next = skip_interface(toks, i + 2, hi)
+                    let next = skip_interface(src, toks, i + 2, hi)
                     edits.push(Edit { start: t.start, end: toks[next - 1].end, text: blank_span(src, t.start, toks[next - 1].end) })
                     i = next
                     continue
@@ -1287,7 +1392,7 @@ pub fn advance_top_level_stmt(src: str, toks: Vec<Tok>, i: u64, hi: u64) -> u64 
         return skip_ambient(src, toks, i + 1, hi)
     }
     if tok_is(src, t, "interface") && i + 1 < hi && !toks[i + 1].had_newline && toks[i + 1].kind == TK_IDENT {
-        return skip_interface(toks, i, hi)
+        return skip_interface(src, toks, i, hi)
     }
     if tok_is(src, t, "type") && i + 2 < hi && !toks[i + 1].had_newline && toks[i + 1].kind == TK_IDENT {
         let an = skip_opt_generics(src, toks, i + 2, hi)

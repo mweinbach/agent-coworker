@@ -601,3 +601,117 @@ test "an enum member named in object shorthand reads the enum" {
     }
     assert unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});")) == "[3,4,4]"
 }
+
+test "w1_js_desugar regressions: nested class expr, ternary super, ns sync, generics, default exports, and param defaults" {
+    let ts = """
+        class Outer {
+            x = class Inner {
+                constructor(public a: number) {}
+            };
+            o = { constructor(v: number) { return v; } };
+            z = this.o.constructor(5);
+            w = this.o?.constructor(6);
+        }
+        class TernBase {
+            constructor(public a: number) {}
+        }
+        class TernRet extends TernBase {
+            constructor(flag: boolean, public p: number) {
+                const alt = { a: 99, p: 88 };
+                return flag ? alt : super(7);
+            }
+        }
+        class TernConst extends TernBase {
+            constructor(flag: boolean, public p: number) {
+                const alt = { a: 99, p: 88 };
+                const res = flag ? alt : super(7);
+                return res;
+            }
+        }
+        interface HasA<T> { get(): T; }
+        interface ExtObj extends HasA<{ a: number }> { x: number; }
+        type Box<T> = { v: T };
+        namespace TypeOnlyGen {
+            export interface Foo extends HasA<{ a: number }> { x: number; }
+            export interface Bar<T extends { a: number }> { t: T; }
+            export type Nested = Box<Box<number>>;
+        }
+        declare const declNested: Box<Box<number>>;
+        namespace GenNs {
+            export interface Foo extends HasA<{ a: number }> { x: number; }
+            export type T2 = Box<Box<number>>;
+            export type T3 = Box<Box<Box<number>>>
+            export let x = 0;
+            export let y = 0;
+            export let lx = 100;
+            export let sum = 0;
+            for (let lx = 0; lx < 3; lx++) { sum += lx; }
+            for (const lx of [10, 20]) { sum += lx; }
+            export const lxAfterLoop = lx;
+            lx = 77;
+            export let m = 0;
+            m = 1
+                + 2;
+            export let rx = 50;
+            export function retObj(rx: number): { a: number } { rx = 1; return { a: rx }; }
+            export function applyDestr(o: any, a: any) {
+                ({ x = 5 } = o);
+                ({ x = (y = 9) } = {});
+                const tmp = x;
+                ([x = 6] = a);
+                return [tmp, x];
+            }
+            export let gv: Box<Box<number>> = { v: { v: 7 } };
+            export const gv3: Box<Box<Box<number>>> = { v: { v: { v: 9 } } };
+            export function bumpGv() { gv = { v: { v: 8 } }; }
+            export const ok = 1;
+        }
+        const outer = new Outer();
+        const tr1 = new TernRet(true, 3);
+        const tr2 = new TernRet(false, 3);
+        const tc1 = new TernConst(true, 4);
+        const tc2 = new TernConst(false, 4);
+        const ro = GenNs.retObj(9).a;
+        const destr = GenNs.applyDestr({}, []);
+        GenNs.bumpGv();
+        return {
+            outer: [new outer.x(4).a, outer.z, outer.w],
+            tr: [tr1.a, tr1.p, tr2.a, tr2.p],
+            tc: [tc1.a, tc1.p, tc2.a, tc2.p],
+            ns: [GenNs.lxAfterLoop, GenNs.lx, GenNs.sum, GenNs.m, ro, GenNs.rx, destr, GenNs.y, GenNs.gv.v.v, GenNs.gv3.v.v.v, GenNs.ok],
+        };
+    """
+    let js = match (try compile_code_mode_function(ts)) {
+        .Ok(v) => v
+        .Err(CompileError { message }) => {
+            assert message == ""
+            ""
+        }
+    }
+    assert !js.contains("TypeOnlyGen")
+    let res = unwrap_ok(eval_async_js_json("${js}\nreturn await __cowork_main({});"))
+    assert res == r#"{"outer":[4,5,6],"tr":[99,88,7,3],"tc":[99,88,7,4],"ns":[100,77,33,3,1,50,[9,6],9,8,9,1]}"#
+
+    // BB0118: export default anonymous extends class & export default abstract class.
+    let anon_js = try { strip_typescript("class Base { v = 11; }\nexport default class extends Base {}", "anon.ts")? } catch { CompileIssues { .. } => { assert false; "" } }
+    assert !anon_js.contains("__cw_ed") && anon_js.contains("export default class extends Base")
+    let anon_lowered = lower_es_module_to_function(anon_js, ISOLATED_IMPORT_DENY_MESSAGE)?
+    assert unwrap_ok(eval_async_js_json("${anon_lowered}\nconst __ns = await __cowork_module();\nreturn new __ns.default().v;")) == "11"
+
+    let abs_js = try { strip_typescript("export default abstract class Abs { ok() { return 12; } }", "abs.ts")? } catch { CompileIssues { .. } => { assert false; "" } }
+    assert !abs_js.contains("__cw_ed") && abs_js.contains("export default") && abs_js.contains("class Abs")
+
+    // BB0119: default parameter expressions are validated while binding names are not flagged.
+    let sym_issues = compile_issues("export default async function run() { function f(x = Symbol('a')) { return x; } return f; }")
+    assert sym_issues.len() == 1 && sym_issues[0].contains("Symbol(...)")
+    let arrow_issues = compile_issues("export default async function run() { const g = (p = new Proxy({}, {})) => p; return g; }")
+    assert arrow_issues.len() == 1 && arrow_issues[0].contains("Proxy")
+    let target_issues = compile_issues("export default async function run() { function f(x = new.target) { return x; } return f; }")
+    assert target_issues.len() == 1 && target_issues[0].contains("new.target")
+    let destr_issues = compile_issues("export default async function run() { function f({ a = Symbol('a') } = {}) { return a; } return f; }")
+    assert destr_issues.len() == 1 && destr_issues[0].contains("Symbol(...)")
+    assert compile_issues("export default async function run() { const g = (Proxy = 1) => Proxy; return g(); }").len() == 0
+    assert compile_issues("export default async function run() { function f({ Proxy = 1 } = {}) { return Proxy; } return f(); }").len() == 0
+    let shadow_guard = compile_issues("export default async function run() { function f(Proxy, y = typeof Proxy) { return y; } return new Proxy({}, {}); }")
+    assert shadow_guard.len() == 1 && shadow_guard[0].contains("Proxy")
+}
